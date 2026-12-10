@@ -197,7 +197,7 @@ related:
     - the free-list trunk with `max_batch`, and the tail trunk and free page count in page 0 ([TS-05](storage.md#ts-05-files-and-pages) Free space);
     - the garbage tree, the degree trees and the default lookup indexes ([TS-05](storage.md#ts-05-files-and-pages) Create);
     - the WAL record stream ([TS-09](transactions-and-recovery.md#ts-09-wal-and-group-commit)).
-  - **No migration from format version 1.** Opening a version-1 database fails with "migration required" and changes no file; migration of it fails with an error and changes no file. Steps 1 to 6 below, and FR-OPS-011 and FR-OPS-012, do not apply to version 1 (FR-OPS-004).
+  - **No migration from format version 1.** Opening a version-1 database fails with "migration required" (`MigrationRequired`, GQLSTATUS 51N40) before it writes, creates or removes anything, `tmp/` included; migration of it fails with `MigrationPath` naming no crate version (51N41), "no crate version is known that migrates it", after taking `LOCK` and reading `CONTROL`, and changes no file (`migrate_with`, `src/ops/migrate.rs`; test `a_format_1_database_is_refused_and_left_byte_for_byte_unchanged`, `src/storage/engine/tests.rs`). Steps 1 to 6 below, and FR-OPS-011 and FR-OPS-012, do not apply to version 1 (FR-OPS-004).
   - **Migration** from N−1 to N runs on the closed location:
     1. Take `LOCK`; if the database is open, fail.
     2. If `CONTROL` does not show a clean shutdown, fail, asking for the database to be opened and closed with the previous crate version.

@@ -15,18 +15,21 @@ use crate::tx::commit::Ids;
 
 const CAP: u64 = 32 << 20;
 
-/// The test-only format 0 (TS-28, rmp #19): format 1 less the page number
-/// binding of task #23 (TS-12), the smallest page-format difference. Its
-/// page checksum is the CRC-32C of bytes 4 to 8 191 alone.
+/// The test-only format 0 (TS-28, rmp #19): the current format less the
+/// page number binding of task #23 (TS-12), the smallest page-format
+/// difference. It stands for the format before the current one; the real
+/// format 1 has no migration (rmp #75). Its page checksum is the CRC-32C of
+/// bytes 4 to 8 191 alone.
 pub(crate) fn verify0(p: &[u8], _page_no: u64) -> bool {
     u32::from_le_bytes(p[0..4].try_into().unwrap()) == crc32c::crc32c(&p[4..])
 }
 
-/// Format 0 to 1 needs no change of the page body: the caller seals each
-/// page with the format-1 checksum.
+/// Format 0 to the current one needs no change of the page body: the
+/// caller seals each page with the current checksum.
 pub(crate) fn convert0(_p: &mut [u8], _page_no: u64) {}
 
-/// The formats of a test build: format 0 and its step to format 1.
+/// The formats of a test build: format 0 and its step to the current
+/// format.
 pub(crate) const TEST_FORMATS: Formats = Formats {
     current: FORMAT_VERSION,
     steps: &[Step {
@@ -40,10 +43,10 @@ pub(crate) const TEST_FORMATS: Formats = Formats {
     ],
 };
 
-/// Rewrites the cleanly closed format-1 database at `dir` in format 0:
-/// every page below the page count gets the format-0 checksum, page 0 and
-/// both `CONTROL` slots format version 0. Each page must pass its format-1
-/// checksum first, so the database was intact.
+/// Rewrites the cleanly closed current-format database at `dir` in format
+/// 0: every page below the page count gets the format-0 checksum, page 0
+/// and both `CONTROL` slots format version 0. Each page must pass its
+/// current checksum first, so the database was intact.
 pub(crate) fn downgrade_to_format_0(dir: &Path) {
     let control = FsStorage.open(&dir.join(CONTROL)).unwrap();
     let mut both = vec![0u8; 2 * SLOT_SIZE];
@@ -85,7 +88,7 @@ fn sink() -> Arc<RecordingSink> {
     Arc::new(RecordingSink::default())
 }
 
-/// A cleanly closed format-1 database of one tree with 2 000 entries over
+/// A cleanly closed current-format database of one tree with 2 000 entries over
 /// several pages, its tree, entries and authoritative `CONTROL` record.
 pub(crate) fn closed_database(
     dir: &Path,
@@ -291,7 +294,7 @@ fn a_format_two_versions_older_names_the_intermediate_crate_version() {
         matches!(
             r,
             Err(Error::NewerFormat {
-                found: 1,
+                found: FORMAT_VERSION,
                 supported: 0
             })
         ),
@@ -304,6 +307,7 @@ fn a_format_two_versions_older_names_the_intermediate_crate_version() {
 /// [`crate::test_support::NoFlush`] on a device of `cap` bytes:
 /// `available_space` is `cap` less the lengths of the files in the
 /// directory, so removing a file gives its space back, as on a file system.
+/// The empty `tmp/` folder (TS-05) counts nothing.
 struct Device {
     cap: u64,
 }
@@ -314,6 +318,7 @@ impl Device {
             .list(dir)
             .unwrap()
             .iter()
+            .filter(|n| !dir.join(n).is_dir())
             .map(|n| FsStorage.open(&dir.join(n)).unwrap().len().unwrap())
             .sum()
     }
@@ -334,6 +339,9 @@ impl Storage for Device {
     }
     fn list(&self, dir: &Path) -> io::Result<Vec<std::ffi::OsString>> {
         crate::test_support::NoFlush.list(dir)
+    }
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        crate::test_support::NoFlush.create_dir(path)
     }
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
         crate::test_support::NoFlush.sync_dir(dir)

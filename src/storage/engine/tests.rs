@@ -66,10 +66,10 @@ fn create_then_open_round_trip() {
         let e = Engine::create(d, fs(), CAP, crate::test_support::OWNER, s.clone()).unwrap();
         assert_eq!(
             names(d),
-            ["CONTROL", "LOCK", "data-1", "wal-1-0000000000000000"]
+            ["CONTROL", "LOCK", "data-1", "tmp", "wal-1-0000000000000000"]
         );
         let c = *e.control().lock().unwrap().current();
-        assert_eq!((c.format_version, c.page_size, c.generation), (1, 8192, 1));
+        assert_eq!((c.format_version, c.page_size, c.generation), (2, 8192, 1));
         assert_eq!(c.uuid[6] >> 4, 4, "version 4 UUID");
         assert_eq!(e.data().reserved_pages(), MIN_EXTENT_PAGES);
         let m = s.snapshot();
@@ -126,7 +126,7 @@ fn create_replaces_what_an_interrupted_create_left() {
         let e = create(d);
         assert_eq!(
             names(d),
-            ["CONTROL", "LOCK", "data-1", "wal-1-0000000000000000"]
+            ["CONTROL", "LOCK", "data-1", "tmp", "wal-1-0000000000000000"]
         );
         assert_header_page(&e);
     }
@@ -245,10 +245,10 @@ fn page_zero_version_differing_from_control_is_corruption() {
     for dir in test_dirs() {
         let d = dir.path();
         drop(create(d));
-        patch_header(d, |h| h.format_version = 2);
+        patch_header(d, |h| h.format_version = FORMAT_VERSION + 1);
         let err = open(d).err().unwrap();
         assert!(matches!(err, Error::Corruption(_)), "{err}");
-        assert!(err.to_string().contains("format version 2"), "{err}");
+        assert!(err.to_string().contains("format version 3"), "{err}");
     }
 }
 
@@ -283,8 +283,8 @@ fn newer_format_fails_and_changes_nothing() {
             matches!(
                 err,
                 Error::NewerFormat {
-                    found: 2,
-                    supported: 1
+                    found: 3,
+                    supported: 2
                 }
             ),
             "{err}"
@@ -293,30 +293,50 @@ fn newer_format_fails_and_changes_nothing() {
     }
 }
 
+/// rmp #75: a format-version-1 database (both `CONTROL` slots and page 0
+/// say version 1) is refused by open with the distinct "migration
+/// required" error, and by migration with [`Error::MigrationPath`] naming
+/// no crate version, since no migration from version 1 exists (TS-28);
+/// every file keeps every byte, no file is removed (`data-9`, which a
+/// successful open removes) and none is created (`tmp/`, which a
+/// successful open creates).
 #[test]
-fn older_format_requires_migration() {
+fn a_format_1_database_is_refused_and_left_byte_for_byte_unchanged() {
     for dir in test_dirs() {
         let d = dir.path();
         drop(create(d));
+        FsStorage.create(&d.join("data-9")).unwrap();
+        std::fs::remove_dir(d.join(crate::storage::spill::TMP)).unwrap();
         for slot in [0, 1] {
-            patch_slot(&d.join(CONTROL), slot, |c| {
-                c.format_version = FORMAT_VERSION - 1
-            });
+            patch_slot(&d.join(CONTROL), slot, |c| c.format_version = 1);
         }
+        patch_header(d, |h| h.format_version = 1);
         let before = snapshot(d);
         let err = open(d).err().unwrap();
         assert!(
             matches!(
                 err,
                 Error::MigrationRequired {
-                    found: 0,
-                    required: 1
+                    found: 1,
+                    required: 2
                 }
             ),
             "{err}"
         );
         assert!(err.to_string().starts_with("migration required"), "{err}");
-        assert_eq!(snapshot(d), before);
+        assert_eq!(snapshot(d), before, "open changed a file");
+        let err = crate::ops::migrate::migrate(d, &FsStorage).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::MigrationPath {
+                    found: 1,
+                    crate_version: None
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(snapshot(d), before, "migration changed a file");
     }
 }
 
@@ -359,7 +379,7 @@ fn open_removes_other_generations_data_and_wal_segment_files() {
         }
         open(d).unwrap();
         let mut expected: Vec<&str> =
-            ["CONTROL", "LOCK", "data-1", "wal-1-0000000000000000"].into();
+            ["CONTROL", "LOCK", "data-1", "tmp", "wal-1-0000000000000000"].into();
         expected.extend(kept);
         expected.sort_unstable();
         assert_eq!(names(d), expected);
@@ -398,7 +418,10 @@ fn open_with_lock_missing_fails_and_creates_nothing() {
         assert!(matches!(err, Error::LockMissing), "{err}");
         assert!(err.to_string().contains("LOCK is missing"), "{err}");
         assert_eq!(snapshot(d), before, "every file keeps every byte");
-        assert_eq!(names(d), ["CONTROL", "data-1", "wal-1-0000000000000000"]);
+        assert_eq!(
+            names(d),
+            ["CONTROL", "data-1", "tmp", "wal-1-0000000000000000"]
+        );
     }
 }
 
@@ -430,7 +453,10 @@ fn lock_deleted_under_an_open_handle_refuses_a_second_open() {
         let out = child::run(&test, "expect-lock-missing", &[(DIR, d.as_os_str())]);
         assert!(out.status.success(), "{out:?}");
         assert_eq!(snapshot(d), before, "every file keeps every byte");
-        assert_eq!(names(d), ["CONTROL", "data-1", "wal-1-0000000000000000"]);
+        assert_eq!(
+            names(d),
+            ["CONTROL", "data-1", "tmp", "wal-1-0000000000000000"]
+        );
         a.check().unwrap();
         assert_header_page(&a);
     }
@@ -449,7 +475,10 @@ fn open_with_data_file_missing_is_corruption_and_creates_nothing() {
         assert!(matches!(err, Error::Corruption(_)), "{err}");
         assert!(err.to_string().contains("data-1 is missing"), "{err}");
         assert_eq!(snapshot(d), before, "every file keeps every byte");
-        assert_eq!(names(d), ["CONTROL", "LOCK", "wal-1-0000000000000000"]);
+        assert_eq!(
+            names(d),
+            ["CONTROL", "LOCK", "tmp", "wal-1-0000000000000000"]
+        );
     }
 }
 

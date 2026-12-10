@@ -77,6 +77,12 @@ impl Storage for FsStorage {
         Ok(names)
     }
 
+    /// `std::fs::create_dir`: fails with `AlreadyExists` when `path`
+    /// exists (`EEXIST`).
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        fs::create_dir(path)
+    }
+
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
         File::open(dir)?.sync_all()
     }
@@ -247,6 +253,22 @@ mod tests {
         FsStorage.sync_dir(d).unwrap();
         assert_eq!(FsStorage.list(d).unwrap(), ["c"]);
         assert!(FsStorage.available_space(d).unwrap() > 0);
+    }
+
+    /// rmp #74: `create_dir` makes a directory that `list` then serves; on
+    /// an existing directory it fails with `AlreadyExists`, which the crate
+    /// accepts, and changes nothing.
+    #[test]
+    fn create_dir_on_an_existing_directory_reports_already_exists() {
+        let dir = crate::test_support::graph_dir();
+        let tmp = dir.path().join("tmp");
+        FsStorage.create_dir(&tmp).unwrap();
+        FsStorage.create(&tmp.join("f")).unwrap();
+        assert_eq!(
+            FsStorage.create_dir(&tmp).err().unwrap().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(FsStorage.list(&tmp).unwrap(), ["f"]);
     }
 
     #[test]

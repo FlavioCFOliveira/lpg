@@ -50,8 +50,10 @@ fn put_i128(out: &mut Vec<u8>, v: i128) {
     out.extend_from_slice(&((v as u128) ^ (1 << 127)).to_be_bytes());
 }
 
-/// `b` escaped and terminated (module documentation).
-fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
+/// `b` escaped and terminated (module documentation). The catalog's name
+/// keys use it too, so that they are prefix-free (TS-17, format version
+/// 2).
+pub(crate) fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
     for &x in b {
         out.push(x);
         if x == 0 {

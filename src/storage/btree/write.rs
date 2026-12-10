@@ -30,7 +30,7 @@ use std::collections::HashSet;
 
 use super::bulk::{Install, build_key, encode_ranges};
 use super::node::{
-    self, Applied, Change, Edit, MAX_INLINE, MAX_KEY, NONE, OVERFLOW_CAP, Place, Stamps, Value,
+    self, Applied, Change, Edit, MAX_INLINE, NONE, OVERFLOW_CAP, Place, Stamps, Value,
 };
 use super::{
     DIRECTORY, Keys, LogState, NewTree, PageWriter, Saved, Scratch, Step, Store, Tree, Undo, Write,
@@ -289,7 +289,8 @@ impl Store<'_> {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] for a key over 1 024 bytes, with nothing
+    /// [`Error::InvalidArgument`] for a key over 1 024 bytes, or a stamped
+    /// key over 1 016 bytes ([`super::check_key_size`]), with nothing
     /// changed; ENOSPC or [`Error::MemoryLimit`], undone, with the database
     /// usable; any other error, undone, with the unusable latch set.
     pub(crate) fn apply_batch(
@@ -342,9 +343,7 @@ impl Store<'_> {
         installs: &[(Install, Option<Tree>)],
     ) -> Result<Vec<Tree>> {
         self.health.check()?;
-        if batch.iter().any(|w| w.key.len() > MAX_KEY) {
-            return Err(Error::InvalidArgument("key longer than 1 024 bytes"));
-        }
+        batch.iter().try_for_each(super::check_key_size)?;
         if batch
             .iter()
             .any(|w| w.tree.is_pending() && !create.iter().any(|t| t.id == w.tree.id))

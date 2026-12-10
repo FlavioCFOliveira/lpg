@@ -107,6 +107,15 @@ pub(crate) mod wal;
 )]
 pub(crate) mod sort;
 
+#[cfg_attr(
+    not(test),
+    allow(
+        dead_code,
+        reason = "runs get their first non-test callers with rmp #86 and #87"
+    )
+)]
+pub(crate) mod spill;
+
 #[cfg(test)]
 pub(crate) mod fault;
 
@@ -176,6 +185,16 @@ pub trait Storage: Send + Sync {
     ///
     /// Fails with any I/O error of the implementation.
     fn list(&self, dir: &Path) -> io::Result<Vec<OsString>>;
+
+    /// Creates the directory `path`. Its only use is the database's `tmp/`
+    /// folder of spill files (TS-05), which is never synced, so the new
+    /// name needs no [`Storage::sync_dir`].
+    ///
+    /// # Errors
+    ///
+    /// Fails with [`io::ErrorKind::AlreadyExists`] if `path` exists, which
+    /// the crate accepts, or with any other I/O error.
+    fn create_dir(&self, path: &Path) -> io::Result<()>;
 
     /// Makes the creations, removals and renames in a directory durable.
     ///

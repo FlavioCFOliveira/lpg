@@ -226,12 +226,14 @@ fn the_temporary_file_bytes_of_a_spilling_sort_are_counted() {
     let runs = sorted.files();
     assert!(runs > 1, "precondition: the sort spills runs");
     let written = fault.bytes(Kind::WriteAt, SORT_TEMP);
+    // The runs are spill files in the database's `tmp/` (rmp #74).
+    let tmp = dir.path().join(crate::storage::spill::TMP);
     let lengths: u64 = fault
-        .list(dir.path())
+        .list(&tmp)
         .unwrap()
         .iter()
         .filter(|n| is_sort_temp(n))
-        .map(|n| fault.open(&dir.path().join(n)).unwrap().len().unwrap())
+        .map(|n| fault.open(&tmp.join(n)).unwrap().len().unwrap())
         .sum();
     assert_eq!(drain(&mut sorted).len(), 3_000);
     let read = fault.bytes(Kind::ReadAt, SORT_TEMP);

@@ -9,7 +9,7 @@
 //! - **Runs.** Records are copied into an arena with an index of their
 //!   offsets. When either is full, the index is sorted (keys compared in
 //!   place, no allocation) and the records are written in that order to a
-//!   temporary file through the storage trait (TS-03), the run.
+//!   spill file ([`super::spill`]), the run.
 //! - **Merge.** If everything fit in memory, the arena is returned in index
 //!   order and no file is written. Otherwise runs are combined by a k-way
 //!   merge on a binary heap. Each open run needs one read buffer; if the
@@ -21,169 +21,80 @@
 //!   temporary file and merges them with a fixed fan-in
 //!   (`SORTER_MAX_MERGE_COUNT` = 16, R-SQLITE `src/vdbesort.c:310`) in
 //!   several passes when needed.
-//! - **Files.** Temporary files are named `<prefix>-<n>` in the caller's
-//!   directory and are removed when the sort ends, whether it succeeds or
-//!   fails (the [`Drop`] of [`Sorter`] and [`Sorted`]). They are never
-//!   synced: like PostgreSQL's logical tapes (`logtape.c`), they hold no
-//!   state a crash must keep. A file of the same name left by a sort that a
-//!   crash interrupted is replaced. The sort of a database
-//!   ([`Engine::sorter`]) keeps its files in the database location under
-//!   the fixed prefix [`SORT_TEMP`], and open removes every such file, as
-//!   PostgreSQL removes temporary files at startup (`RemovePgTempFiles`,
-//!   R-PG `src/backend/postmaster/postmaster.c:1332`).
+//! - **Files.** Runs are spill files: blocks with a CRC-32C each, never
+//!   synced, removed when the sort ends, whether it succeeds or fails (the
+//!   [`Drop`] of each [`SpillFile`]), and at once when a write fails. Like
+//!   PostgreSQL's logical tapes (`logtape.c`), they hold no state a crash
+//!   must keep. The sort of a database ([`Engine::sorter`]) keeps them in
+//!   the database's `tmp/` as `sort-<n>` (TS-05 Spill files), which open
+//!   empties. A sort in a caller's directory ([`Sorter::new`]) names them
+//!   `<prefix>-<n>` and replaces a file of the same name, left by a sort a
+//!   crash interrupted.
+//! - **Reads.** A run is read whole blocks at a time into its read buffer,
+//!   each block checked against its CRC-32C before its records are used; a
+//!   failed check fails the sort, not the database.
 //!
 //! A run record is a 2-byte key length, a 4-byte value length, the key and
-//! the value, integers little-endian. Records of equal keys are all kept, in
-//! no particular order; the bulk build rejects them.
+//! the value, integers little-endian ([`super::spill::put_record`]).
+//! Records of equal keys are all kept, in no particular order; the bulk
+//! build rejects them.
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::ffi::OsStr;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
+use super::Storage;
 use super::btree::MAX_KEY;
 use super::engine::Engine;
 use super::error::{Error, Result};
 use super::memory::Reservation;
 use super::pool::Pool;
-use super::{Storage, StorageFile};
+use super::spill::{
+    BLOCK, RECORD_HEAD, SpillDir, SpillFile, SpillWriter, put_record, record, record_head,
+    record_len,
+};
 
-/// Prefix of the temporary files of a database's sorts:
-/// `sort-temp-<sort>-<run>` in the database location.
-pub(crate) const SORT_TEMP: &str = "sort-temp-";
+/// The kind of the spill files of a database's sorts (TS-05 Names).
+const SORT_KIND: &str = "sort";
 
-/// Whether `name` is a temporary file of a database's sort.
+/// Prefix of the spill files of a database's sorts: `sort-<n>` in its
+/// `tmp/`.
+pub(crate) const SORT_TEMP: &str = "sort-";
+
+/// Whether `name` is a spill file of a database's sort.
 pub(crate) fn is_sort_temp(name: &OsStr) -> bool {
     name.to_str().is_some_and(|n| n.starts_with(SORT_TEMP))
 }
 
 /// Bytes of a record header.
-const HEAD: usize = 6;
+const HEAD: usize = RECORD_HEAD;
 /// Smallest reservation a sort accepts.
 pub(crate) const MIN_MEMORY: u64 = 64 << 10;
-/// Smallest read buffer of one run during a merge.
-const MIN_READ: usize = 4 << 10;
+/// Smallest read buffer of one run during a merge: one block.
+const MIN_READ: usize = BLOCK;
 /// Bytes per index entry.
 const INDEX_ENTRY: usize = std::mem::size_of::<usize>();
 /// Memory one heap entry may hold besides its read buffer: the key copy
 /// (at most 1 024 bytes, TS-05) and the entry itself.
 const HEAP_ENTRY: usize = 1024 + 64;
 
-fn put_record(out: &mut Vec<u8>, key: &[u8], value: &[u8]) {
-    out.extend_from_slice(&(key.len() as u16).to_le_bytes());
-    out.extend_from_slice(&(value.len() as u32).to_le_bytes());
-    out.extend_from_slice(key);
-    out.extend_from_slice(value);
-}
-
-/// The key and value of the record at `at` in `b`, and its length.
-fn record(b: &[u8], at: usize) -> (&[u8], &[u8], usize) {
-    let k = usize::from(u16::from_le_bytes([b[at], b[at + 1]]));
-    let v = u32::from_le_bytes(b[at + 2..at + 6].try_into().expect("4 bytes")) as usize;
-    let key = &b[at + HEAD..at + HEAD + k];
-    let value = &b[at + HEAD + k..at + HEAD + k + v];
-    (key, value, HEAD + k + v)
-}
-
-/// The length of the record whose header starts `b` (at least [`HEAD`]
-/// bytes).
-fn record_len(b: &[u8]) -> usize {
-    HEAD + usize::from(u16::from_le_bytes([b[0], b[1]]))
-        + u32::from_le_bytes(b[2..6].try_into().expect("4 bytes")) as usize
-}
-
-/// A run written to a temporary file.
-struct Run {
-    path: PathBuf,
-    len: u64,
-}
-
-/// The temporary files of one sort, removed when dropped.
-struct Files<'a> {
-    storage: &'a dyn Storage,
-    dir: PathBuf,
-    prefix: String,
-    next: u64,
-    live: Vec<PathBuf>,
-}
-
-impl Files<'_> {
-    fn create(&mut self) -> Result<(PathBuf, Box<dyn StorageFile>)> {
-        let path = self.dir.join(format!("{}-{}", self.prefix, self.next));
-        self.next += 1;
-        let file = match self.storage.create(&path) {
-            // Left by a sort a crash interrupted: it holds no state.
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                self.storage.remove(&path)?;
-                self.storage.create(&path)?
-            }
-            r => r?,
-        };
-        self.live.push(path.clone());
-        Ok((path, file))
-    }
-
-    fn remove(&mut self, path: &Path) -> Result<()> {
-        self.live.retain(|p| p != path);
-        self.storage.remove(path)?;
-        Ok(())
-    }
-}
-
-impl Drop for Files<'_> {
-    fn drop(&mut self) {
-        for p in self.live.drain(..) {
-            // Nothing to report from a drop: a file left behind holds no
-            // database state.
-            let _ = self.storage.remove(&p);
-        }
-    }
-}
-
-/// Writes records to a run file through a buffer of fixed capacity.
-struct RunWriter<'b> {
-    file: Box<dyn StorageFile>,
-    buf: &'b mut Vec<u8>,
-    at: u64,
-}
-
-impl RunWriter<'_> {
-    fn add(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        if self.buf.len() + HEAD + key.len() + value.len() > self.buf.capacity() {
-            self.flush()?;
-        }
-        if HEAD + key.len() + value.len() > self.buf.capacity() {
-            // A record longer than the buffer goes out on its own.
-            let mut one = Vec::with_capacity(HEAD + key.len() + value.len());
-            put_record(&mut one, key, value);
-            self.file.write_at(&one, self.at)?;
-            self.at += one.len() as u64;
-            return Ok(());
-        }
-        put_record(self.buf, key, value);
-        Ok(())
-    }
-
-    fn flush(&mut self) -> Result<()> {
-        if !self.buf.is_empty() {
-            self.file.write_at(self.buf, self.at)?;
-            self.at += self.buf.len() as u64;
-            self.buf.clear();
-        }
-        Ok(())
-    }
+/// Writes the record `(key, value)` to `w`.
+fn write_record(w: &mut SpillWriter<'_>, key: &[u8], value: &[u8]) -> Result<()> {
+    w.write(&record_head(key, value))?;
+    w.write(key)?;
+    w.write(value)
 }
 
 /// An external merge sort in progress.
 pub(crate) struct Sorter<'a> {
-    files: Files<'a>,
+    dir: SpillDir<'a>,
     /// The accountant's bytes for every buffer below.
     budget: Reservation,
     arena: Vec<u8>,
     index: Vec<usize>,
     out: Vec<u8>,
-    runs: Vec<Run>,
+    runs: Vec<SpillFile<'a>>,
     /// Longest record seen.
     longest: usize,
     records: u64,
@@ -191,34 +102,22 @@ pub(crate) struct Sorter<'a> {
 
 impl Engine {
     /// Starts a sort of this database, reserving `memory` bytes as a sort
-    /// buffer (TS-08). Its temporary files are `sort-temp-<sort>-<run>` in
-    /// the database location, with a number `<sort>` unique in this open;
-    /// open removes any left by a crash.
+    /// buffer (TS-08). Its runs are spill files `sort-<n>` in the database's
+    /// `tmp/` (TS-05 Spill files), which open empties.
     ///
     /// # Errors
     ///
     /// As [`Sorter::new`].
     pub(crate) fn sorter(&self, memory: u64) -> Result<Sorter<'_>> {
-        let core = self.core();
-        let n = core
-            .sorts
-            .fetch_add(1, crate::sync::atomic::Ordering::Relaxed);
-        Sorter::new(
-            &*core.storage,
-            &core.location,
-            &format!("{SORT_TEMP}{n}"),
-            &core.pool,
-            memory,
-        )
+        Sorter::with_dir(self.spill_dir(SORT_KIND), &self.core().pool, memory)
     }
 }
 
 impl<'a> Sorter<'a> {
-    /// Starts a sort whose temporary files are `<prefix>-<n>` in `dir`,
-    /// reserving `memory` bytes from `pool`'s accountant as a sort buffer
-    /// (TS-08). No other sort may use `prefix` in `dir` at the same time: a
-    /// file of the same name is taken to be a leftover of a crash and
-    /// replaced.
+    /// Starts a sort whose runs are `<prefix>-<n>` in `dir`, reserving
+    /// `memory` bytes from `pool`'s accountant as a sort buffer (TS-08). No
+    /// other sort may use `prefix` in `dir` at the same time: a file of the
+    /// same name is taken to be a leftover of a crash and replaced.
     ///
     /// # Errors
     ///
@@ -231,26 +130,30 @@ impl<'a> Sorter<'a> {
         pool: &Pool,
         memory: u64,
     ) -> Result<Sorter<'a>> {
+        let dir = SpillDir::caller(storage, dir, prefix, pool.sink().clone());
+        Sorter::with_dir(dir, pool, memory)
+    }
+
+    /// [`Sorter::new`] with its runs created in `dir`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Sorter::new`].
+    fn with_dir(dir: SpillDir<'a>, pool: &Pool, memory: u64) -> Result<Sorter<'a>> {
         if memory < MIN_MEMORY {
             return Err(Error::InvalidArgument("sort memory below 64 KiB"));
         }
         let budget = pool.reserve(memory)?;
         let m = usize::try_from(memory).map_err(|_| Error::InvalidArgument("sort memory"))?;
-        // An eighth for the run writer's buffer, the rest for the arena and
-        // its index, sized for records of 32 bytes on average; smaller
-        // records end a run when the index is full.
-        let out = (m / 8).min(1 << 20);
+        // An eighth for the run writer's buffer, in whole blocks, the rest
+        // for the arena and its index, sized for records of 32 bytes on
+        // average; smaller records end a run when the index is full.
+        let out = (m / 8).min(1 << 20) / BLOCK * BLOCK;
         let rest = m - out;
         let index = rest / 4 / INDEX_ENTRY;
         let arena = rest - index * INDEX_ENTRY;
         Ok(Sorter {
-            files: Files {
-                storage,
-                dir: dir.to_path_buf(),
-                prefix: prefix.to_owned(),
-                next: 0,
-                live: Vec::new(),
-            },
+            dir,
             budget,
             arena: Vec::with_capacity(arena),
             index: Vec::with_capacity(index),
@@ -271,7 +174,7 @@ impl<'a> Sorter<'a> {
         self.arena.capacity() + self.index.capacity() * INDEX_ENTRY + self.out.capacity()
     }
 
-    /// Temporary files written so far.
+    /// Runs written so far.
     pub(crate) fn runs(&self) -> usize {
         self.runs.len()
     }
@@ -319,18 +222,14 @@ impl<'a> Sorter<'a> {
             return Ok(());
         }
         self.sort_index();
-        let (path, file) = self.files.create()?;
-        let mut w = RunWriter {
-            file,
-            buf: &mut self.out,
-            at: 0,
-        };
+        let mut w = SpillWriter::new(self.dir.create()?, std::mem::take(&mut self.out))?;
         for &at in &self.index {
             let (k, v, _) = record(&self.arena, at);
-            w.add(k, v)?;
+            write_record(&mut w, k, v)?;
         }
-        w.flush()?;
-        self.runs.push(Run { path, len: w.at });
+        let (run, out) = w.finish()?;
+        self.out = out;
+        self.runs.push(run);
         self.arena.clear();
         self.index.clear();
         Ok(())
@@ -340,7 +239,8 @@ impl<'a> Sorter<'a> {
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] if a run cannot be written or read;
+    /// [`Error::Io`] if a run cannot be written or read, including an
+    /// `InvalidData` error for a block that fails its CRC-32C;
     /// [`Error::MemoryLimit`] if the reservation cannot hold two read
     /// buffers for the longest record.
     pub(crate) fn finish(mut self) -> Result<Sorted<'a>> {
@@ -348,7 +248,6 @@ impl<'a> Sorter<'a> {
             self.sort_index();
             return Ok(Sorted {
                 inner: Inner::Memory { at: 0 },
-                files: self.files,
                 arena: self.arena,
                 index: self.index,
                 _budget: self.budget,
@@ -361,7 +260,9 @@ impl<'a> Sorter<'a> {
         let memory = self.allocated();
         self.arena = Vec::new();
         self.index = Vec::new();
-        let read = self.longest.max(MIN_READ);
+        // A refill keeps the part of a record already read and adds at
+        // least one whole block.
+        let read = (self.longest + BLOCK).max(MIN_READ);
         let fan_in = memory / (read + HEAP_ENTRY);
         if fan_in < 2 {
             return Err(Error::MemoryLimit {
@@ -377,31 +278,24 @@ impl<'a> Sorter<'a> {
                     requested: (2 * (read + HEAP_ENTRY)) as u64,
                 });
             }
-            let inputs: Vec<Run> = self.runs.drain(..group).collect();
+            let inputs: Vec<SpillFile<'a>> = self.runs.drain(..group).collect();
             let buf = left / group - HEAP_ENTRY;
-            let mut m = Merge::open(&self.files, &inputs, buf)?;
-            let (path, file) = self.files.create()?;
-            let mut w = RunWriter {
-                file,
-                buf: &mut self.out,
-                at: 0,
-            };
+            let mut m = Merge::open(inputs, buf)?;
+            let mut w = SpillWriter::new(self.dir.create()?, std::mem::take(&mut self.out))?;
             while let Some((k, v)) = m.next()? {
-                w.add(k, v)?;
+                write_record(&mut w, k, v)?;
             }
-            w.flush()?;
+            let (run, out) = w.finish()?;
+            self.out = out;
+            // Removes the merged runs.
             drop(m);
-            for r in &inputs {
-                self.files.remove(&r.path)?;
-            }
-            self.runs.push(Run { path, len: w.at });
+            self.runs.push(run);
         }
         self.out = Vec::new();
         let buf = memory / self.runs.len() - HEAP_ENTRY;
-        let merge = Merge::open(&self.files, &self.runs, buf)?;
+        let merge = Merge::open(std::mem::take(&mut self.runs), buf)?;
         Ok(Sorted {
             inner: Inner::Merge(merge),
-            files: self.files,
             arena: Vec::new(),
             index: Vec::new(),
             _budget: self.budget,
@@ -410,51 +304,48 @@ impl<'a> Sorter<'a> {
     }
 }
 
-/// A run being read through a buffer.
-struct Reader {
-    file: Box<dyn StorageFile>,
-    len: u64,
-    /// File offset of `buf[0]`.
-    base: u64,
+/// A run being read through a buffer of whole blocks.
+struct Reader<'a> {
+    run: SpillFile<'a>,
+    /// The next block to read.
+    next: u64,
     buf: Vec<u8>,
     /// Offset in `buf` of the current record.
     at: usize,
 }
 
-impl Reader {
+impl Reader<'_> {
     /// Makes the record at the current position whole in the buffer.
     /// Returns `false` at the end of the run.
     fn fill(&mut self) -> Result<bool> {
-        let have = self.buf.len() - self.at;
-        if have >= HEAD && have >= record_len(&self.buf[self.at..]) {
-            return Ok(true);
+        loop {
+            let have = self.buf.len() - self.at;
+            if have >= HEAD && have >= record_len(&self.buf[self.at..]) {
+                return Ok(true);
+            }
+            let left = self.run.blocks() - self.next;
+            if left == 0 {
+                if have == 0 {
+                    return Ok(false);
+                }
+                return Err(Error::Io(std::io::Error::other(
+                    "sort run file ends inside a record",
+                )));
+            }
+            // Move the partial record to the front and read whole blocks
+            // after it.
+            self.buf.copy_within(self.at.., 0);
+            self.buf.truncate(have);
+            self.at = 0;
+            let n = (((self.buf.capacity() - have) / BLOCK) as u64).min(left);
+            if n == 0 {
+                return Err(Error::Io(std::io::Error::other(
+                    "sort read buffer smaller than a record and a block",
+                )));
+            }
+            self.run.read_blocks(self.next, n, &mut self.buf)?;
+            self.next += n;
         }
-        let file_at = self.base + self.at as u64;
-        if file_at >= self.len {
-            return Ok(false);
-        }
-        // Move the partial record to the front and read after it.
-        self.buf.copy_within(self.at.., 0);
-        self.buf.truncate(have);
-        self.base = file_at;
-        self.at = 0;
-        let want = (self.buf.capacity() - have).min((self.len - file_at) as usize - have);
-        let old = self.buf.len();
-        self.buf.resize(old + want, 0);
-        let n = self
-            .file
-            .read_at(&mut self.buf[old..], file_at + old as u64)?;
-        if n < want {
-            return Err(Error::Io(std::io::Error::other(
-                "sort run file shorter than written",
-            )));
-        }
-        if self.buf.len() < HEAD || self.buf.len() < record_len(&self.buf) {
-            return Err(Error::Io(std::io::Error::other(
-                "sort run file ends inside a record",
-            )));
-        }
-        Ok(true)
     }
 
     fn current(&self) -> (&[u8], &[u8]) {
@@ -496,28 +387,27 @@ impl Ord for Head {
     }
 }
 
-/// A k-way merge of runs.
-struct Merge {
-    readers: Vec<Reader>,
+/// A k-way merge of runs. Dropping it removes them.
+struct Merge<'a> {
+    readers: Vec<Reader<'a>>,
     heap: BinaryHeap<Head>,
     /// The run whose record was returned last; it advances on the next call.
     last: Option<usize>,
     spare: Vec<Vec<u8>>,
 }
 
-impl Merge {
-    fn open(files: &Files<'_>, runs: &[Run], buf: usize) -> Result<Merge> {
+impl<'a> Merge<'a> {
+    fn open(runs: Vec<SpillFile<'a>>, buf: usize) -> Result<Merge<'a>> {
         let mut m = Merge {
             readers: Vec::with_capacity(runs.len()),
             heap: BinaryHeap::with_capacity(runs.len()),
             last: None,
             spare: Vec::new(),
         };
-        for (i, r) in runs.iter().enumerate() {
+        for (i, run) in runs.into_iter().enumerate() {
             let mut reader = Reader {
-                file: files.storage.open(&r.path)?,
-                len: r.len,
-                base: 0,
+                run,
+                next: 0,
                 buf: Vec::with_capacity(buf),
                 at: 0,
             };
@@ -552,16 +442,15 @@ impl Merge {
     }
 }
 
-enum Inner {
+enum Inner<'a> {
     Memory { at: usize },
-    Merge(Merge),
+    Merge(Merge<'a>),
 }
 
-/// The records of a finished sort, in key order. Its temporary files are
-/// removed when it is dropped.
+/// The records of a finished sort, in key order. Its runs are removed when
+/// it is dropped.
 pub(crate) struct Sorted<'a> {
-    inner: Inner,
-    files: Files<'a>,
+    inner: Inner<'a>,
     arena: Vec<u8>,
     index: Vec<usize>,
     _budget: Reservation,
@@ -578,7 +467,8 @@ impl Sorted<'_> {
     ///
     /// # Errors
     ///
-    /// [`Error::Io`] if a run cannot be read.
+    /// [`Error::Io`] if a run cannot be read, including an `InvalidData`
+    /// error for a block that fails its CRC-32C.
     pub(crate) fn next_record(&mut self) -> Result<Option<(&[u8], &[u8])>> {
         match &mut self.inner {
             Inner::Memory { at } => {
@@ -614,9 +504,25 @@ impl Sorted<'_> {
         })
     }
 
-    /// Temporary files still present.
+    /// Run files still present.
     pub(crate) fn files(&self) -> usize {
-        self.files.live.len()
+        match &self.inner {
+            Inner::Memory { .. } => 0,
+            Inner::Merge(m) => m.readers.len(),
+        }
+    }
+
+    /// The paths of the run files still present (tests: the CRC check).
+    #[cfg(test)]
+    pub(crate) fn file_paths(&self) -> Vec<std::path::PathBuf> {
+        match &self.inner {
+            Inner::Memory { .. } => Vec::new(),
+            Inner::Merge(m) => m
+                .readers
+                .iter()
+                .map(|r| r.run.path().to_path_buf())
+                .collect(),
+        }
     }
 }
 

@@ -179,6 +179,7 @@ The transport abstraction is the bound `tokio::io::AsyncRead + AsyncWrite + Unpi
     - query execution: `db.query.execution.success` and `db.query.execution.failure` (counters), `db.query.execution.latency.millis` (histogram of successful executions, in milliseconds);
     - data counts: `neo4j.count.node`, `neo4j.count.relationship` and `neo4j.count.relationship_types` (gauges; the last is the number of edge-type tokens);
     - indexes: `index.<kind>.queried` and `index.<kind>.populated` (counters), with `<kind>` `lookup`, `range` or `point` as in Neo4j, and `single_property` or `composite` for the two kinds Neo4j does not have (lpg names).
+    - store size (Sprint 8, rmp #74): `store.spill_bytes` (counter, in bytes, lpg name): the length of each spill file, added when the file is removed ([TS-05](storage.md#ts-05-files-and-pages) Spill files), in the `store.` group of the store-size gauges (`src/obs/mod.rs`).
   - **Events.** `tracing` events per request carry the query text and `tx_metadata`, never parameter values.
     - Target `lpg::query`: one span per request, with fields `query`, `tx_metadata`, `principal`, `transaction_id`. Events at `INFO`: `start`; `success` with `elapsed_ms`, `peak_memory_bytes`, `buffer_hits`, `buffer_misses`; `fail` with `gqlstatus` and `message`.
     - Target `lpg::transaction`: events at `INFO` for `start`, `commit` and `rollback`, with `transaction_id`, `principal` and `tx_metadata`.

@@ -8,7 +8,7 @@
 //!
 //! | Key | Value | Stamps |
 //! |---|---|---|
-//! | `0x01`, parent id (8, big-endian), name (UTF-8) | kind (1), object id (8, LE), owner length (varint), owner, definition | stamped |
+//! | `0x01`, parent id (8, big-endian), escaped name | kind (1), object id (8, LE), owner length (varint), owner, definition | stamped |
 //! | `0x02`, object id (8, big-endian) | parent id (8, LE), name | stamped |
 //! | `0x03`, token kind (1), name | token id (8, LE) | none |
 //! | `0x04`, token id (8, big-endian) | token kind (1), name | none |
@@ -22,6 +22,14 @@
 //! (FR-CAT-001). Directory nesting is bounded only by the key size: each
 //! name entry holds one name, at most [`MAX_NAME`] bytes (BR-GQL-002 item
 //! IL020, user decision 2026-10-07).
+//!
+//! **Escaped names** (format version 2; TS-17, design D1). The name in a
+//! name key is the UTF-8 bytes with 0x00 written as 0x00 0xFF and ended by
+//! 0x00 0x00, the string escape of the index key encoding
+//! ([`crate::types::key`]). Name keys are then prefix-free ("ab" is no
+//! longer a prefix of "abc"), so a version entry, its base key and 8 more
+//! bytes, sorts before every other name key (TS-06 Version entries). The
+//! escape keeps the order of names: a proper prefix still sorts first.
 //!
 //! **Definitions.** A graph's: its node, edge and adjacency tree
 //! identifiers and its graph type's object identifier (0 for none), each 8
@@ -104,9 +112,20 @@ pub(crate) const CATALOG_TREE: u64 = 1;
 pub(crate) const STATS_TREE: u64 = 2;
 /// The node, edge and adjacency trees of the default graph.
 pub(crate) const DEFAULT_GRAPH_TREES: [u64; 3] = [3, 4, 5];
-/// The trees `create` writes: catalog, statistics, the default graph's.
+/// The garbage tree's identifier, reserved by `create` in format version 2
+/// (TS-05 Create; TS-14 Garbage collection; its use is rmp #80).
+pub(crate) const GARBAGE_TREE: u64 = 6;
+/// The default graph's degree tree, reserved by `create` in format
+/// version 2 (TS-17 Degree tree; its use is rmp #83).
+pub(crate) const DEFAULT_DEGREE_TREE: u64 = 7;
+/// The trees of the default graph's node-label and edge-type lookup
+/// indexes, reserved by `create` in format version 2 (TS-18 Default lookup
+/// indexes; their definitions and use are rmp #82).
+pub(crate) const DEFAULT_LOOKUP_TREES: [u64; 2] = [8, 9];
+/// The trees `create` writes: catalog, statistics, the default graph's,
+/// and the four reserved above.
 #[cfg(test)]
-pub(crate) const CREATED_TREES: u64 = 5;
+pub(crate) const CREATED_TREES: u64 = 9;
 /// The root directory: the parent of top-level objects. It has no entry.
 pub(crate) const ROOT: u64 = 0;
 /// The default schema's object identifier (FR-DB-005).
@@ -122,9 +141,15 @@ pub(crate) const DEFAULT_SCHEMA: &str = "public";
 /// `/public/lpg` (user decision 2026-10-08, rmp #31): named after the
 /// product, as Neo4j and Memgraph name their default database.
 pub(crate) const DEFAULT_GRAPH: &str = "lpg";
-/// The longest name, in bytes: a name key is the kind byte, the parent
-/// identifier and the name, at most 1 024 bytes (TS-05 Key size).
-pub(crate) const MAX_NAME: usize = 1024 - 9;
+/// The longest name, in bytes, each 0x00 byte counted twice: a name key is
+/// the kind byte, the parent identifier and the escaped name with its
+/// 2-byte terminator, at most 1 016 bytes, the stamped-key limit (TS-05
+/// Key size, format version 2).
+pub(crate) const MAX_NAME: usize = crate::storage::btree::MAX_STAMPED_KEY - 9 - 2;
+/// The longest token name, in bytes: a token key is the kind byte, the
+/// token kind and the name; token entries are unstamped (TS-17 Tokens),
+/// so the 1 024-byte limit applies. The value is that of format version 1.
+const MAX_TOKEN_NAME: usize = 1014;
 /// The longest owner principal, in bytes: it lies in the name entry's
 /// value, which `create` writes into one leaf.
 pub(crate) const MAX_OWNER: usize = 1024;
@@ -200,13 +225,42 @@ pub(crate) struct Object {
     pub(crate) definition: Definition,
 }
 
-/// The name key of `name` in `parent`.
+/// The name key of `name` in `parent`, with the name escaped (module
+/// documentation, "Escaped names").
 pub(crate) fn name_key(parent: u64, name: &str) -> Vec<u8> {
-    let mut k = Vec::with_capacity(9 + name.len());
+    let mut k = Vec::with_capacity(9 + name_len(name) + 2);
     k.push(NAME);
     k.extend_from_slice(&parent.to_be_bytes());
-    k.extend_from_slice(name.as_bytes());
+    crate::types::key::put_bytes(&mut k, name.as_bytes());
     k
+}
+
+/// The length of `name` as [`MAX_NAME`] counts it: its bytes, each 0x00
+/// counted twice, as the escape writes it.
+fn name_len(name: &str) -> usize {
+    name.len() + name.bytes().filter(|&b| b == 0).count()
+}
+
+/// The name an escaped name `b` holds, or `None` unless `b` is exactly one
+/// escaped name and its terminator.
+fn unescape_name(b: &[u8]) -> Option<String> {
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != 0 {
+            out.push(b[i]);
+            i += 1;
+            continue;
+        }
+        match *b.get(i + 1)? {
+            0xFF => out.push(0),
+            0 if i + 2 == b.len() => return String::from_utf8(out).ok(),
+            _ => return None,
+        }
+        i += 2;
+    }
+    // No terminator.
+    None
 }
 
 /// The prefix of the name keys of `parent`'s children.
@@ -253,7 +307,7 @@ fn decode_object(key: &[u8], value: &[u8]) -> Option<Object> {
         return None;
     }
     let parent = u64::from_be_bytes(key[1..9].try_into().ok()?);
-    let name = String::from_utf8(key[9..].to_vec()).ok()?;
+    let name = unescape_name(&key[9..])?;
     let kind = Kind::from_byte(*value.first()?)?;
     let id = le(value.get(1..9)?)?;
     let mut at = 9;
@@ -312,8 +366,11 @@ pub(crate) type TreeEntries = Vec<(Vec<u8>, Vec<u8>)>;
 /// The catalog entries and the trees that `create` writes into `data-1`
 /// (TS-17 Creation): the catalog tree with the default schema and default
 /// graph, owned by `owner`; the empty statistics tree; the default graph's
-/// empty node, edge and adjacency trees. Tree `i` of the result is tree
-/// `i + 1`.
+/// empty node, edge and adjacency trees; and the empty trees whose
+/// identifiers format version 2 reserves: the garbage tree, the default
+/// graph's degree tree and its two lookup-index trees ([`GARBAGE_TREE`],
+/// [`DEFAULT_DEGREE_TREE`], [`DEFAULT_LOOKUP_TREES`]). Tree `i` of the
+/// result is tree `i + 1`.
 ///
 /// # Errors
 ///
@@ -361,6 +418,11 @@ pub(crate) fn bootstrap(owner: &str) -> Result<Vec<(Keys, TreeEntries)>> {
         (Keys::Prefix, Vec::new()),
         (Keys::Prefix, Vec::new()),
         (Keys::Fields, Vec::new()),
+        // Format version 2: trees 6 to 9.
+        (Keys::Prefix, Vec::new()),
+        (Keys::Prefix, Vec::new()),
+        (Keys::Prefix, Vec::new()),
+        (Keys::Prefix, Vec::new()),
     ])
 }
 
@@ -684,8 +746,10 @@ type SchemaDefs = BTreeMap<u64, SchemaDef>;
 /// - the cache ([`Catalog::objects`], [`Catalog::schema`]) equals those
 ///   entries;
 /// - each tree they name (a graph's node, edge and adjacency trees, an
-///   index's tree and side tree), the catalog tree and the statistics tree
-///   is a live tree of the directory;
+///   index's tree and side tree), the catalog tree, the statistics tree
+///   and the four trees format version 2 reserves ([`GARBAGE_TREE`],
+///   [`DEFAULT_DEGREE_TREE`], [`DEFAULT_LOOKUP_TREES`]) is a live tree of
+///   the directory;
 /// - each live tree of the directory is one of those, or one of `raw`,
 ///   the trees a test created outside the catalog
 ///   ([`Engine::create_trees`]).
@@ -749,6 +813,12 @@ pub(crate) fn check(
     let mut named: BTreeMap<u64, String> = BTreeMap::new();
     named.insert(CATALOG_TREE, "the catalog".into());
     named.insert(STATS_TREE, "the statistics".into());
+    // Reserved by format version 2; no catalog entry names them yet.
+    named.insert(GARBAGE_TREE, "the garbage tree".into());
+    named.insert(DEFAULT_DEGREE_TREE, "the default degree tree".into());
+    for t in DEFAULT_LOOKUP_TREES {
+        named.insert(t, "a default lookup index".into());
+    }
     for o in objects.values() {
         if let Definition::Graph(g) = &o.definition {
             for t in [g.nodes, g.edges, g.adj] {
@@ -944,10 +1014,10 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] for a name longer than [`MAX_NAME`]
-    /// bytes; errors of [`Engine::commit`].
+    /// [`Error::InvalidArgument`] for a name longer than 1 014 bytes;
+    /// errors of [`Engine::commit`].
     pub(crate) fn token(&self, kind: TokenKind, name: &str) -> Result<u64> {
-        if name.len() > MAX_NAME - 1 {
+        if name.len() > MAX_TOKEN_NAME {
             return Err(Error::InvalidArgument(
                 "a token name longer than 1 014 bytes",
             ));
@@ -1130,9 +1200,9 @@ impl Transaction {
         definition: impl FnOnce(&mut Self) -> Result<Definition>,
     ) -> Result<u64> {
         self.check_active()?;
-        if name.is_empty() || name.len() > MAX_NAME {
+        if name.is_empty() || name_len(name) > MAX_NAME {
             return Err(Error::InvalidArgument(
-                "a catalog name is empty or longer than 1 015 bytes",
+                "a catalog name is empty or longer than 1 005 bytes",
             ));
         }
         if owner.is_empty() || owner.len() > MAX_OWNER {

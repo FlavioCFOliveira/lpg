@@ -28,8 +28,11 @@
 //!
 //! **Format steps.** Each supported migration is one [`Step`]: the format it
 //! reads, the page check of that format, and the page conversion. This crate
-//! writes the first format version, 1, so it has no step; tests define the
-//! test-only format 0 and its step ([`Formats`]).
+//! writes format version 2 and has no step: there is no migration from
+//! format version 1 (TS-28, FR-OPS-004; user decision of 2026-12-10), so a
+//! version-1 database fails with [`Error::MigrationPath`] naming no crate
+//! version, and nothing changes. Tests define the test-only format 0 and
+//! its step to the current format ([`Formats`]).
 
 use std::io;
 use std::path::Path;
@@ -89,7 +92,8 @@ impl Formats {
     }
 }
 
-/// The formats of this crate: version 1, written by this crate version.
+/// The formats of this crate: version 2, written by this crate version,
+/// with no step from version 1.
 pub(crate) const FORMATS: Formats = Formats {
     current: FORMAT_VERSION,
     steps: &[],
@@ -133,7 +137,8 @@ pub(crate) fn migrate(location: &Path, storage: &dyn Storage) -> Result<Option<M
 /// `LOCK` (TS-27); [`Error::Locked`] if the database is open;
 /// [`Error::NewerFormat`] for a newer format (FR-OPS-013);
 /// [`Error::MigrationPath`] for a format two or more versions older
-/// (FR-OPS-012); [`Error::NotCleanlyClosed`]; ENOSPC when
+/// (FR-OPS-012), or one version older without a step (format version 1),
+/// with nothing changed; [`Error::NotCleanlyClosed`]; ENOSPC when
 /// `available_space` is below what step 4 writes, with nothing changed but
 /// the removal of files an interrupted migration left;
 /// [`Error::Corruption`] for a page that fails the old format's check;
@@ -172,9 +177,17 @@ pub(crate) fn migrate_with(
         });
     }
     let Some(step) = formats.steps.iter().find(|st| st.from == found).copied() else {
+        // The crate version that writes `found + 1` migrates `found`, except
+        // when that is this build, which has no step for it: then no crate
+        // version does (format version 1, TS-28).
+        let crate_version = if found + 1 == formats.current {
+            None
+        } else {
+            formats.crate_version(found + 1)
+        };
         return Err(Error::MigrationPath {
             found,
-            crate_version: formats.crate_version(found + 1),
+            crate_version,
         });
     };
     // Step 2.

@@ -726,6 +726,17 @@ impl Storage for FaultStorage {
         Ok(names)
     }
 
+    /// Passed to the wrapped storage. The crate syncs no directory it
+    /// creates (the database's `tmp/`, TS-05), so the creation is not a
+    /// pending change: a simulated crash keeps the directory, which open
+    /// accepts either way.
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        if lock(&self.state).dead {
+            return Err(Errno::IO.into());
+        }
+        self.inner.create_dir(path)
+    }
+
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
         let mut st = lock(&self.state);
         st.log.push(Call::SyncDir(dir.to_path_buf()));

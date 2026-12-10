@@ -703,6 +703,12 @@ impl Pool {
         Ok(true)
     }
 
+    /// The database's metrics sink: spill files report their bytes to it
+    /// ([`super::spill`]).
+    pub(crate) fn sink(&self) -> &Arc<dyn MetricsSink> {
+        &self.sink
+    }
+
     /// Reserves `bytes` for another user of the memory cap (TS-08). When
     /// the accountant refuses, the pool frees frames, clean ones first, then
     /// dirty ones whose page LSN is durable, down to its floor.

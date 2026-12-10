@@ -22,13 +22,15 @@
 //! it stores its whole key. Every other entry stores the length of the
 //! prefix it shares with the previous key and only the rest. Each entry is
 //! `shared` varint, `unshared` varint, `tag` varint, the entry's stamps, the
-//! `unshared` key bytes, then the value. The tag is `value_len << 3 | bits`
-//! (TS-06 Stamp encoding): bit 0 marks a value in an overflow chain, bit 1 a
-//! present `created_ts`, bit 2 a present `deleted_ts`. Present stamps follow
-//! the tag as varints, `created_ts` first; a present stamp is never 0. An
-//! inline value's bytes follow the key; a value in an overflow chain is
-//! followed by the first overflow page as 8 bytes. Unstamped trees never set
-//! bits 1 and 2. The offsets of the
+//! `unshared` key bytes, then the value. The tag is `value_len << 4 | bits`
+//! (TS-06 Stamp encoding, format version 2): bit 0 marks a value in an
+//! overflow chain, bit 1 a present `created_ts`, bit 2 a present
+//! `deleted_ts`, bit 3 a version entry. Bit 3 is reserved: until version
+//! entries are written (rmp #77), a leaf entry with bit 3 is malformed.
+//! Present stamps follow the tag as varints, `created_ts` first; a present
+//! stamp is never 0. An inline value's bytes follow the key; a value in an
+//! overflow chain is followed by the first overflow page as 8 bytes.
+//! Unstamped trees never set bits 1 and 2. The offsets of the
 //! restart points are `u16`s at the end of the page, restart `i` at
 //! `PAGE_SIZE - 2 * (i + 1)`, so adding a restart point never moves the
 //! others.
@@ -460,8 +462,8 @@ impl Value<'_> {
     /// the page number. The stamp bits never change the tag's length.
     fn encoded_len(&self) -> usize {
         match *self {
-            Value::Inline(v) => varint_len((v.len() as u64) << 3) + v.len(),
-            Value::Overflow { len, .. } => varint_len((len << 3) | 1) + 8,
+            Value::Inline(v) => varint_len((v.len() as u64) << TAG_SHIFT) + v.len(),
+            Value::Overflow { len, .. } => varint_len((len << TAG_SHIFT) | TAG_OVERFLOW) + 8,
         }
     }
 }
@@ -472,6 +474,11 @@ const TAG_OVERFLOW: u64 = 1;
 const TAG_CREATED: u64 = 2;
 /// Tag bit of a present `deleted_ts`.
 const TAG_DELETED: u64 = 4;
+/// Tag bit of a version entry (TS-06 Version entries, format version 2):
+/// reserved for rmp #77; no entry sets it yet.
+pub(crate) const TAG_VERSION: u64 = 8;
+/// The tag's shift of the value length, past the four bits above.
+pub(crate) const TAG_SHIFT: u32 = 4;
 
 /// The MVCC stamps of a leaf entry (TS-06 Stamps, TS-14): commit
 /// timestamps, 0 when absent. Commit timestamps start at 1, so 0 is never
@@ -601,6 +608,10 @@ fn raw_entry(p: &[u8], at: usize, end: usize) -> Option<RawEntry> {
         let t = get_varint(p, &mut o, end)?;
         (usize::try_from(s).ok()?, usize::try_from(u).ok()?, t)
     };
+    if tag & TAG_VERSION != 0 {
+        // Reserved until version entries exist (rmp #77).
+        return None;
+    }
     let mut stamps = Stamps::NONE;
     if tag & TAG_CREATED != 0 {
         stamps.created = get_varint(p, &mut o, end).filter(|&t| t != 0)?;
@@ -616,7 +627,7 @@ fn raw_entry(p: &[u8], at: usize, end: usize) -> Option<RawEntry> {
     let key = o..o + unshared;
     o += unshared;
     let value = if tag & TAG_OVERFLOW == 0 {
-        let len = usize::try_from(tag >> 3).ok()?;
+        let len = usize::try_from(tag >> TAG_SHIFT).ok()?;
         if len > MAX_INLINE || len > end - o {
             return None;
         }
@@ -629,7 +640,7 @@ fn raw_entry(p: &[u8], at: usize, end: usize) -> Option<RawEntry> {
         let first = u64_at(p, o);
         o += 8;
         RawValue::Overflow {
-            len: tag >> 3,
+            len: tag >> TAG_SHIFT,
             first,
         }
     };
@@ -1010,8 +1021,8 @@ fn encode_parts(out: &mut Vec<u8>, slot: u64, stored: &[u8], value: Value<'_>, s
     put_varint(out, slot);
     put_varint(out, stored.len() as u64);
     let tag = match value {
-        Value::Inline(v) => (v.len() as u64) << 3,
-        Value::Overflow { len, .. } => (len << 3) | TAG_OVERFLOW,
+        Value::Inline(v) => (v.len() as u64) << TAG_SHIFT,
+        Value::Overflow { len, .. } => (len << TAG_SHIFT) | TAG_OVERFLOW,
     };
     put_varint(out, tag | stamps.bits());
     if stamps.created != 0 {
@@ -1865,6 +1876,24 @@ mod tests {
         };
         assert!(write_leaf(&mut p, at, &es, 0..es.len(), &mut enc));
         p
+    }
+
+    /// rmp #75, TS-06 Stamp encoding (format version 2): the tag is
+    /// `value_len << 4 | bits`, and an entry with bit 3, reserved for
+    /// version entries, is malformed until they exist.
+    #[test]
+    fn the_tag_shifts_the_value_length_by_four_and_bit_3_is_reserved() {
+        let mut p = leaf_with(&[b"k"]);
+        let mut buf = Vec::new();
+        // The body starts after the 50-byte header (no high key): `shared`
+        // 0, `unshared` 1, then the tag of a 1-byte inline value.
+        assert_eq!(p[50..53], [0, 1, 1 << TAG_SHIFT]);
+        assert!(matches!(
+            leaf_get(&p, b"k", &mut buf),
+            Some(Found::Hit(Value::Inline(b"v"), Stamps::NONE))
+        ));
+        p[52] |= TAG_VERSION as u8;
+        assert!(leaf_get(&p, b"k", &mut buf).is_none());
     }
 
     #[test]

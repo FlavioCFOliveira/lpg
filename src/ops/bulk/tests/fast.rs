@@ -564,7 +564,7 @@ fn a_spilling_fast_load_stays_within_the_cap_and_counts_its_temporary_bytes() {
     assert!(e.accountant().peak() <= CAP);
     assert!(
         !fault
-            .list(d.path())
+            .list(&d.path().join(crate::storage::spill::TMP))
             .unwrap()
             .iter()
             .any(|n| crate::storage::sort::is_sort_temp(n))

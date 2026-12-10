@@ -58,8 +58,9 @@
 use std::collections::BTreeMap;
 
 use super::{
-    Entity, Online, SchemaDef, SchemaKind, State, check_constraint, decode_element, element_tree,
-    index_keys, prefix_of, read_side, schema_key, side, stat, tree_of, validate,
+    Entity, Online, SchemaDef, SchemaKind, State, check_constraint, check_index_key,
+    decode_element, element_tree, index_keys, prefix_of, read_side, schema_key, side, stat,
+    tree_of, validate,
 };
 use crate::catalog::CATALOG_TREE;
 use crate::storage::btree::bulk::SortedEntries;
@@ -432,7 +433,7 @@ fn scan_and_install(
                 return false;
             };
             for key in index_keys(def, id, &el) {
-                if let Err(x) = sorter.push(&key, &[]) {
+                if let Err(x) = check_index_key(&key).and_then(|()| sorter.push(&key, &[])) {
                     err = Some(x);
                     return false;
                 }
@@ -759,7 +760,7 @@ impl Engine {
             }
             if let (Some(ix), Some(s)) = (&owned, sorter.as_mut()) {
                 for key in index_keys(ix, eid, &el) {
-                    if let Err(x) = s.push(&key, &[]) {
+                    if let Err(x) = check_index_key(&key).and_then(|()| s.push(&key, &[])) {
                         err = Some(x);
                         return false;
                     }

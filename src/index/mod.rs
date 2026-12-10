@@ -70,7 +70,7 @@ pub(crate) use build::{Builds, restart_builds};
 
 use crate::catalog::stats::{Delta, StatKey};
 use crate::catalog::{CATALOG_TREE, Kind, name_key};
-use crate::storage::btree::{MAX_KEY, Store, Tree};
+use crate::storage::btree::{MAX_STAMPED_KEY, Store, Tree};
 use crate::storage::engine::{Core, Engine};
 use crate::storage::error::{Error, Missing, Result, Violation};
 use crate::storage::graph::{EdgeRecord, Graph, decode_edge, element_key, element_of};
@@ -473,6 +473,22 @@ fn values(def: &SchemaDef, el: &Element) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Checks an index key against the stamped-key limit: index trees are
+/// stamped, so a key leaves 8 bytes for a version entry (TS-05 Key size,
+/// format version 2).
+///
+/// # Errors
+///
+/// [`Error::InvalidArgument`] for a key longer than 1 016 bytes.
+pub(crate) fn check_index_key(key: &[u8]) -> Result<()> {
+    if key.len() > MAX_STAMPED_KEY {
+        return Err(Error::InvalidArgument(
+            "a value too large for an index key of 1 016 bytes",
+        ));
+    }
+    Ok(())
+}
+
 /// The keys of element `id`, `el`, in index `def` (module documentation).
 pub(crate) fn index_keys(def: &SchemaDef, id: u64, el: &Element) -> Vec<Vec<u8>> {
     let tail = id.to_be_bytes();
@@ -718,7 +734,8 @@ fn unique_violation(store: &Store<'_>, tree: Tree, change: &Change) -> Result<bo
 /// # Errors
 ///
 /// [`Error::ConstraintViolation`]; [`Error::InvalidArgument`] for an index
-/// key longer than 1 024 bytes or a malformed record in the write set;
+/// key longer than 1 016 bytes (TS-05 Key size: index trees are stamped)
+/// or a malformed record in the write set;
 /// storage errors.
 pub(crate) fn derive(core: &Core, store: &Store<'_>, tx: &Transaction, ts: u64) -> Result<Derived> {
     let mut d = Derived::default();
@@ -778,11 +795,7 @@ pub(crate) fn derive(core: &Core, store: &Store<'_>, tx: &Transaction, ts: u64) 
                             .collect();
                         let c = changes.entry(def.id).or_default();
                         for k in after.difference(&before) {
-                            if k.len() > MAX_KEY {
-                                return Err(Error::InvalidArgument(
-                                    "a value too large for an index key of 1 024 bytes",
-                                ));
-                            }
+                            check_index_key(k)?;
                             c.added.insert(k.clone());
                         }
                         c.removed.extend(before.difference(&after).cloned());

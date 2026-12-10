@@ -1227,3 +1227,38 @@ fn a_field_delta_tree_answers_like_a_prefix_tree() {
     compare(&e, &m, &mut rng);
     assert_check_ok(&e.store());
 }
+
+/// rmp #75, TS-05 Key size (format version 2): a stamped write's key is at
+/// most 1 016 bytes, so that a version entry (base key and 8 bytes) fits
+/// the 1 024-byte limit. A 1 017-byte stamped key fails the whole batch
+/// with `InvalidArgument` and changes nothing; 1 016 bytes stamped and
+/// 1 024 bytes unstamped are accepted.
+#[test]
+fn a_stamped_key_of_1_017_bytes_fails_with_invalid_argument() {
+    let dir = crate::test_support::graph_dir();
+    let e = engine(dir.path(), 16 << 20);
+    let s = e.store();
+    let tree = s.create_tree().unwrap();
+    let (k1017, k1016, k1024) = (vec![1u8; 1017], vec![2u8; 1016], vec![3u8; 1024]);
+    let write = |key, stamp| Write {
+        tree,
+        key,
+        value: Some(b"v"),
+        stamp,
+    };
+    assert_eq!(MAX_STAMPED_KEY, 1016);
+    let before = (e.data().page_count(), s.check().unwrap().trees);
+    let r = s.apply(&[write(b"ok".as_slice(), 5), write(&k1017, 5)]);
+    assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
+    let mut out = Vec::new();
+    assert!(
+        !s.get(tree, b"ok", &mut out).unwrap(),
+        "batch was partly applied"
+    );
+    assert_eq!((e.data().page_count(), s.check().unwrap().trees), before);
+    s.apply(&[write(&k1016, 5), write(&k1024, 0)]).unwrap();
+    assert!(s.get(tree, &k1016, &mut out).unwrap());
+    assert!(s.get(tree, &k1024, &mut out).unwrap());
+    e.check().unwrap();
+    assert_check_ok(&s);
+}

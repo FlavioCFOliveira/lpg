@@ -63,6 +63,7 @@ use crate::storage::engine::{CONTROL, Engine, Tuning, data_name};
 use crate::storage::error::Error;
 use crate::storage::fault::{Call, Crash, Fault, FaultStorage, Kind};
 use crate::storage::sort::{MIN_MEMORY, is_sort_temp};
+use crate::storage::spill::TMP;
 use crate::storage::wal::parse_segment_name;
 use crate::storage::{FsStorage, Storage};
 use crate::test_support::seed;
@@ -579,7 +580,9 @@ fn verify(w: Workload, r: &Run, s: &State, arm: Arm, what: &str) {
                 .open(r.db.path())
                 .unwrap_or_else(|e| panic!("{what}: reopen: {e}"));
             assert_prefix(&e, s, what);
-            let names = FsStorage.list(r.db.path()).unwrap();
+            // Through the fault storage, which hides the files it keeps to
+            // undo an unsynced removal; `tmp/` is never synced (TS-05).
+            let names = r.fault.list(&r.db.path().join(TMP)).unwrap();
             assert!(
                 !names.iter().any(|n| is_sort_temp(n)),
                 "{what}: open left sort files: {names:?}"
@@ -610,7 +613,7 @@ fn verify(w: Workload, r: &Run, s: &State, arm: Arm, what: &str) {
                 .unwrap_or_else(|e| panic!("{what}: reopen: {e}"));
             let loaded = fast_matches_model(&e, what);
             assert!(!s.loaded || loaded, "{what}: a returned fast load is lost");
-            let names = FsStorage.list(r.db.path()).unwrap();
+            let names = r.fault.list(&r.db.path().join(TMP)).unwrap();
             assert!(
                 !names.iter().any(|n| is_sort_temp(n)),
                 "{what}: open left sort files: {names:?}"

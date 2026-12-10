@@ -56,6 +56,30 @@ use super::wal::{Counters, OpenGroup};
 
 pub(crate) use node::MAX_KEY;
 
+/// Upper bound of a stamped tree's base key, in bytes (TS-05 Key size,
+/// format version 2): [`MAX_KEY`] less the 8 bytes a version entry appends
+/// to its base key (TS-06 Version entries, design D1).
+pub(crate) const MAX_STAMPED_KEY: usize = MAX_KEY - 8;
+
+/// The key-size check of a batch write (TS-05 Key size): any key is at
+/// most [`MAX_KEY`] bytes, and the key of a stamped write, a write of the
+/// transaction layer to a stamped tree, at most [`MAX_STAMPED_KEY`].
+///
+/// # Errors
+///
+/// [`Error::InvalidArgument`] for a longer key.
+pub(crate) fn check_key_size(w: &Write<'_>) -> Result<()> {
+    if w.key.len() > MAX_KEY {
+        return Err(Error::InvalidArgument("key longer than 1 024 bytes"));
+    }
+    if w.stamp != 0 && w.key.len() > MAX_STAMPED_KEY {
+        return Err(Error::InvalidArgument(
+            "stamped key longer than 1 016 bytes",
+        ));
+    }
+    Ok(())
+}
+
 /// A tree: its identifier and its root page, which never moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Tree {

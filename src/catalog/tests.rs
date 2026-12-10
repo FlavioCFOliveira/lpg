@@ -787,6 +787,107 @@ mod catalog {
         tx.commit().unwrap();
         assert_intact(&e);
     }
+
+    /// rmp #75: name keys are prefix-free (escaped names, format version
+    /// 2): names that are prefixes of each other, "ab" and "abc", and
+    /// names holding 0x00 bytes list, resolve and drop correctly, in one
+    /// transaction, after commit and after a reopen; listing keeps name
+    /// order ("ab" before "abc").
+    #[test]
+    fn names_that_are_prefixes_of_each_other_list_resolve_and_drop() {
+        let (d, e) = db();
+        let names = ["ab", "abc", "a", "ab\0", "ab\0c", "abd"];
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let ids: Vec<u64> = names
+            .iter()
+            .map(|n| tx.create_schema(ROOT, n, OWNER).unwrap())
+            .collect();
+        let g = tx.create_graph(ids[1], "abc", OWNER, None).unwrap();
+        tx.commit().unwrap();
+        let check = |e: &Engine, present: &[&str]| {
+            let mut tx = e.begin(Isolation::Snapshot).unwrap();
+            let listed: Vec<String> = tx
+                .children(ROOT)
+                .unwrap()
+                .into_iter()
+                .map(|o| o.name)
+                .filter(|n| n != DEFAULT_SCHEMA)
+                .collect();
+            let mut want: Vec<String> = present.iter().map(|s| (*s).to_owned()).collect();
+            want.sort();
+            assert_eq!(listed, want);
+            for (n, id) in names.iter().zip(&ids) {
+                let got = tx.resolve(&[n]).unwrap().map(|o| o.id);
+                assert_eq!(got, present.contains(n).then_some(*id), "{n:?}");
+            }
+            tx.abort();
+        };
+        check(&e, &names);
+        let mut tx = e.begin(Isolation::Snapshot).unwrap();
+        assert_eq!(tx.resolve(&["abc", "abc"]).unwrap().unwrap().id, g);
+        assert!(tx.resolve(&["ab", "abc"]).unwrap().is_none());
+        tx.abort();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        assert!(tx.drop_object(ids[1], "abc").unwrap());
+        assert!(tx.drop_object(ROOT, "abc").unwrap());
+        assert!(tx.drop_object(ROOT, "ab\0").unwrap());
+        assert!(!tx.drop_object(ROOT, "abc").unwrap());
+        tx.commit().unwrap();
+        let left = ["ab", "a", "ab\0c", "abd"];
+        check(&e, &left);
+        assert_intact(&e);
+        drop(e);
+        let e = reopen(d.path());
+        check(&e, &left);
+        assert_intact(&e);
+    }
+
+    /// rmp #75: the longest name counts each 0x00 byte twice, so that its
+    /// escaped key stays within the stamped-key limit (1 016 bytes).
+    #[test]
+    fn a_name_with_zero_bytes_counts_them_twice_against_the_limit() {
+        let (_d, e) = db();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let fits = format!("{}{}", "\0".repeat(5), "n".repeat(MAX_NAME - 10));
+        assert!(tx.create_schema(ROOT, &fits, OWNER).is_ok());
+        let over = format!("{}{}", "\0".repeat(5), "n".repeat(MAX_NAME - 9));
+        assert!(matches!(
+            tx.create_schema(ROOT, &over, OWNER),
+            Err(Error::InvalidArgument(_))
+        ));
+        tx.commit().unwrap();
+        assert_eq!(
+            name_key(ROOT, &fits).len(),
+            crate::storage::btree::MAX_STAMPED_KEY
+        );
+    }
+
+    /// rmp #75: `create` makes the four trees whose identifiers format
+    /// version 2 reserves, empty, and the integrity check accepts them.
+    #[test]
+    fn create_reserves_the_garbage_degree_and_lookup_trees() {
+        let (_d, e) = db();
+        let store = e.store();
+        for id in [GARBAGE_TREE, DEFAULT_DEGREE_TREE]
+            .into_iter()
+            .chain(DEFAULT_LOOKUP_TREES)
+        {
+            let t = store
+                .tree(id)
+                .unwrap()
+                .unwrap_or_else(|| panic!("tree {id}"));
+            let mut n = 0;
+            store
+                .scan_prefix(t, b"", |_, _| {
+                    n += 1;
+                    true
+                })
+                .unwrap();
+            assert_eq!(n, 0, "tree {id} is not empty");
+        }
+        assert_eq!(store.tree(CREATED_TREES + 1).unwrap(), None);
+        assert_intact(&e);
+    }
 }
 
 /// `loom` model of the token latch (TS-17 Tokens): two threads that need

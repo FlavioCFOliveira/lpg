@@ -496,6 +496,9 @@ fn audit_a_restore_never_replaces_a_database_created_after_its_first_check() {
         fn list(&self, d: &Path) -> std::io::Result<Vec<OsString>> {
             FsStorage.list(d)
         }
+        fn create_dir(&self, p: &Path) -> std::io::Result<()> {
+            FsStorage.create_dir(p)
+        }
         fn sync_dir(&self, _: &Path) -> std::io::Result<()> {
             Ok(())
         }
@@ -579,6 +582,9 @@ fn audit_a_restore_meeting_a_database_created_and_still_open_leaves_it_intact() 
         }
         fn list(&self, d: &Path) -> std::io::Result<Vec<OsString>> {
             FsStorage.list(d)
+        }
+        fn create_dir(&self, p: &Path) -> std::io::Result<()> {
+            FsStorage.create_dir(p)
         }
         fn sync_dir(&self, _: &Path) -> std::io::Result<()> {
             Ok(())

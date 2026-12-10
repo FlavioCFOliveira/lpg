@@ -123,20 +123,32 @@ pub(crate) fn test_dirs() -> Vec<tempfile::TempDir> {
 
 /// Every file of `dir` with its full content, read through [`FsStorage`],
 /// sorted by name. Comparing two snapshots compares every byte, which is
-/// stronger than comparing digests.
+/// stronger than comparing digests. A subdirectory (the database's `tmp/`,
+/// TS-05) is one entry named `<name>/` with no bytes, followed by its own
+/// entries named `<name>/<entry>`.
 pub(crate) fn snapshot(dir: &Path) -> Vec<(OsString, Vec<u8>)> {
-    FsStorage
-        .list(dir)
-        .expect("list directory")
-        .into_iter()
-        .map(|name| {
-            let file = FsStorage.open(&dir.join(&name)).expect("open file");
-            let mut bytes = vec![0; file.len().expect("file length") as usize];
-            let n = file.read_at(&mut bytes, 0).expect("read file");
-            assert_eq!(n, bytes.len());
-            (name, bytes)
-        })
-        .collect()
+    let mut out = Vec::new();
+    snapshot_into(dir, &OsString::new(), &mut out);
+    out
+}
+
+fn snapshot_into(dir: &Path, prefix: &OsString, out: &mut Vec<(OsString, Vec<u8>)>) {
+    for name in FsStorage.list(dir).expect("list directory") {
+        let path = dir.join(&name);
+        let mut shown = prefix.clone();
+        shown.push(&name);
+        if std::fs::metadata(&path).expect("file metadata").is_dir() {
+            shown.push("/");
+            out.push((shown.clone(), Vec::new()));
+            snapshot_into(&path, &shown, out);
+            continue;
+        }
+        let file = FsStorage.open(&path).expect("open file");
+        let mut bytes = vec![0; file.len().expect("file length") as usize];
+        let n = file.read_at(&mut bytes, 0).expect("read file");
+        assert_eq!(n, bytes.len());
+        out.push((shown, bytes));
+    }
 }
 
 /// [`FsStorage`] without the device flush: `sync_data` and `sync_dir` do
@@ -213,6 +225,10 @@ impl Storage for NoFlush {
 
     fn list(&self, dir: &Path) -> io::Result<Vec<OsString>> {
         FsStorage.list(dir)
+    }
+
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        FsStorage.create_dir(path)
     }
 
     fn sync_dir(&self, _dir: &Path) -> io::Result<()> {

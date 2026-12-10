@@ -1352,6 +1352,9 @@ impl crate::storage::Storage for SlowSync {
     fn list(&self, d: &Path) -> std::io::Result<Vec<std::ffi::OsString>> {
         crate::test_support::NoFlush.list(d)
     }
+    fn create_dir(&self, p: &Path) -> std::io::Result<()> {
+        crate::test_support::NoFlush.create_dir(p)
+    }
     fn sync_dir(&self, _: &Path) -> std::io::Result<()> {
         Ok(())
     }

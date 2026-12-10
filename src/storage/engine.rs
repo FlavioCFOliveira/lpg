@@ -46,7 +46,7 @@ use super::memory::MemoryAccountant;
 use super::page::PAGE_SIZE;
 use super::pool::{DEFAULT_FLOOR_PERMILLE, Pool, Sizing};
 use super::recovery;
-use super::sort::is_sort_temp;
+use super::spill::clear_tmp;
 use super::wal::{ClosedGroup, OpenGroup, TEMP_SEGMENT, Wal};
 use super::{Storage, StorageLock};
 use crate::catalog::{self, Catalog};
@@ -55,8 +55,11 @@ use crate::tx::commit::{IdCounters, Ids};
 use crate::tx::gc;
 use crate::tx::mvcc::Mvcc;
 
-/// The on-disk format version this crate reads and writes (TS-28).
-pub(crate) const FORMAT_VERSION: u32 = 1;
+/// The on-disk format version this crate reads and writes (TS-28). Format
+/// version 2 (rmp #75; TS-28 "Format version 2") has no migration from
+/// version 1: open refuses version 1 with [`Error::MigrationRequired`]
+/// before it writes anything.
+pub(crate) const FORMAT_VERSION: u32 = 2;
 
 /// Name of the lock target (TS-27).
 pub(crate) const LOCK: &str = "LOCK";
@@ -127,14 +130,13 @@ pub(crate) fn file_set_generation(name: &OsStr) -> Option<u64> {
 /// Whether create or open removes `name` from a location whose live
 /// generation is `live` (`None` for a location without `CONTROL`): a file
 /// of the file set of any other generation, a segment or a `CONTROL` whose
-/// creation a crash interrupted before its rename (TS-09, TS-05), or the run
-/// file of an interrupted sort ([`super::sort`]). Only names the crate
-/// creates match; `LOCK` and [`BACKUP_END`] never do.
+/// creation a crash interrupted before its rename (TS-09, TS-05). Only
+/// names the crate creates match; `LOCK` and [`BACKUP_END`] never do. Spill
+/// files lie in `tmp/`, which create and open empty ([`clear_tmp`]).
 fn is_leftover(name: &OsStr, live: Option<u64>) -> bool {
     file_set_generation(name).is_some_and(|g| Some(g) != live)
         || name == TEMP_SEGMENT
         || name == CONTROL_TMP
-        || is_sort_temp(name)
 }
 
 /// Checkpoint triggers (TS-11): every `interval` or every `commits`
@@ -203,8 +205,9 @@ pub(crate) struct Core {
     pub(crate) catalog: Catalog,
     pub(crate) sink: Arc<dyn MetricsSink>,
     pub(crate) recovered: RecoveryStats,
-    /// Sorts started in this open: the number of the next one's files.
-    pub(crate) sorts: AtomicU64,
+    /// Spill files created in this open: the `<n>` of the next one's name
+    /// `<kind>-<n>` in `tmp/` (TS-05 Spill files).
+    pub(crate) spill_names: AtomicU64,
     /// Held by a backup and by the bulk build of a fast initial load for
     /// their whole run: they exclude each other (TS-26, FR-OPS-001). A
     /// fast load that finds it held waits ([`Core::backup_or_load`]); a
@@ -444,6 +447,9 @@ impl Engine {
                 s.remove(&location.join(name))?;
             }
         }
+        // The spill folder, emptied so that no stale file collides with a
+        // spill file name (TS-05 Leftovers); never synced.
+        clear_tmp(s, location)?;
         let health = Arc::new(Health::default());
         let data = Datafile::create(
             s,
@@ -481,9 +487,9 @@ impl Engine {
     /// would let a second handle open the database while the first still
     /// holds the lock on the deleted file; read both `CONTROL` slots and check
     /// the format version; remove the data files and WAL segments of every
-    /// other generation, a leftover temporary segment, a leftover
-    /// `CONTROL.tmp` and the temporary files of interrupted sorts
-    /// ([`super::sort`]); recover from the WAL ([`super::recovery`]), which
+    /// other generation, a leftover temporary segment and a leftover
+    /// `CONTROL.tmp`; create `tmp/` if missing and remove every spill file
+    /// in it ([`super::spill`]); recover from the WAL ([`super::recovery`]), which
     /// must reach the `stop` of a [`BACKUP_END`] left by a restore; read
     /// page 0 of `data-<g>` and check it holds the same version; run the
     /// open checkpoint (TS-13 step 8) and start the threads; then remove
@@ -580,9 +586,7 @@ impl Engine {
             }
             // Files of other generations (TS-05); a segment or a `CONTROL`
             // whose creation a crash interrupted before its rename (TS-09,
-            // TS-05); the run files of a sort a crash interrupted, as
-            // PostgreSQL removes temporary files at startup (R-PG
-            // `src/backend/postmaster/postmaster.c:1332`).
+            // TS-05).
             if is_leftover(&name, Some(c.generation)) {
                 s.remove(&location.join(name))?;
                 removed = true;
@@ -591,6 +595,11 @@ impl Engine {
         if removed {
             s.sync_dir(location)?;
         }
+        // The spill files a crash left, as PostgreSQL removes temporary
+        // files at startup (R-PG `src/backend/postmaster/postmaster.c:1332`,
+        // `RemovePgTempFiles`); before `start`, whose index builds may
+        // spill.
+        clear_tmp(s, location)?;
         let engine = Engine::start(
             location,
             storage.clone(),
@@ -705,7 +714,7 @@ impl Engine {
             catalog: Catalog::default(),
             sink,
             recovered,
-            sorts: AtomicU64::new(0),
+            spill_names: AtomicU64::new(0),
             backup_or_load: Mutex::new(()),
             #[cfg(test)]
             load_waits: AtomicU64::new(0),

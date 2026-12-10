@@ -984,11 +984,7 @@ impl SortedEntries for Elements<'_, '_> {
             };
             for d in self.indexes {
                 for key in index_keys(d, id, &el) {
-                    if key.len() > MAX_KEY {
-                        return Err(StorageError::InvalidArgument(
-                            "a value too large for an index key of 1 024 bytes",
-                        ));
-                    }
+                    crate::index::check_index_key(&key)?;
                     if d.kind == crate::index::SchemaKind::Lookup {
                         self.keys
                             .push(&[&d.id.to_be_bytes()[..], &key].concat(), &[])?;
