@@ -669,12 +669,12 @@ impl Engine {
             sink.clone(),
             DEFAULT_FLOOR_PERMILLE,
         )?;
-        let free = FreeList::load(&pool, header.free_list_head, header.page_count)?;
+        let (free, last_batch) = FreeList::load(&pool, &header)?;
         let log = LogState {
             group: OpenGroup::new(1, rec.wal_end, Vec::new(), rec.counters),
             counters: rec.counters,
         };
-        let trees = Trees::new(&header, free, log);
+        let trees = Trees::new(&header, free, last_batch, log);
         let recovered = RecoveryStats {
             groups: rec.groups,
             pages: rec.pages,

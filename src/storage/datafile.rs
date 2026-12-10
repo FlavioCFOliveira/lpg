@@ -8,14 +8,20 @@
 //! | 24 | 8 | magic `LPGDATA\0` |
 //! | 32 | 4 | format version |
 //! | 36 | 4 | zero |
-//! | 40 | 8 | first trunk page of the free list (0: none) |
+//! | 40 | 8 | head trunk of the free list (0: none) |
 //! | 48 | 8 | next tree identifier |
 //! | 56 | 8 | page count: pages `0..page_count` are in use or free-listed |
+//! | 64 | 8 | tail trunk of the free list (0: none) |
+//! | 72 | 8 | free page count: listed pages not yet taken, trunks excluded |
 //!
-//! The page count is not among the fields TS-05 lists. Without it, the
-//! pages that are reserved but unused could not be told from used ones
-//! after a reopen. SQLite keeps the same field ("size of the database in
-//! pages", R-SQLITE `src/btreeInt.h`, file header offset 28).
+//! Without the page count, the pages that are reserved but unused could
+//! not be told from used ones after a reopen. SQLite keeps the same field
+//! ("size of the database in pages", R-SQLITE `src/btreeInt.h`, file header
+//! offset 28), and also the first free-list trunk and the number of free
+//! pages (offsets 32 and 36; as ported by R-TURSO @ `1ce6968`
+//! `core/storage/sqlite3_ondisk.rs:334-336`). The free-list fields are the
+//! whole in-memory state of the free list
+//! ([`super::freelist::Cursors`]).
 //!
 //! **Growth.** The file grows only by [`Datafile::ensure`], in extents of
 //! 64 MiB or 1 % of the file, whichever is larger, each reserved with
@@ -65,8 +71,12 @@ pub(crate) struct Bootstrap<'a> {
 pub(crate) struct Header {
     /// On-disk format version; must equal `CONTROL`'s (TS-05).
     pub(crate) format_version: u32,
-    /// First trunk page of the persisted free list; 0 if empty.
+    /// Head trunk of the persisted free list; 0 if empty.
     pub(crate) free_list_head: u64,
+    /// Tail trunk of the persisted free list; 0 if empty.
+    pub(crate) free_list_tail: u64,
+    /// Pages listed in the free list and not yet taken, trunks excluded.
+    pub(crate) free_pages: u64,
     /// Next tree identifier (TS-05).
     pub(crate) next_tree_id: u64,
     /// Pages in use or on the free list.
@@ -82,16 +92,20 @@ impl Header {
         buf[40..48].copy_from_slice(&self.free_list_head.to_le_bytes());
         buf[48..56].copy_from_slice(&self.next_tree_id.to_le_bytes());
         buf[56..64].copy_from_slice(&self.page_count.to_le_bytes());
+        buf[64..72].copy_from_slice(&self.free_list_tail.to_le_bytes());
+        buf[72..80].copy_from_slice(&self.free_pages.to_le_bytes());
         page::seal(buf, 0);
     }
 
-    /// Writes the free-list head, next tree identifier and page count into
-    /// the header page image `buf`, leaving its page header and the other
-    /// fields alone. The image is sealed when written.
+    /// Writes the free-list fields, next tree identifier and page count
+    /// into the header page image `buf`, leaving its page header and the
+    /// other fields alone. The image is sealed when written.
     pub(crate) fn write_fields(&self, buf: &mut [u8]) {
         buf[40..48].copy_from_slice(&self.free_list_head.to_le_bytes());
         buf[48..56].copy_from_slice(&self.next_tree_id.to_le_bytes());
         buf[56..64].copy_from_slice(&self.page_count.to_le_bytes());
+        buf[64..72].copy_from_slice(&self.free_list_tail.to_le_bytes());
+        buf[72..80].copy_from_slice(&self.free_pages.to_le_bytes());
     }
 
     /// Reads a verified header page image.
@@ -111,6 +125,8 @@ impl Header {
             free_list_head: u64_at(40),
             next_tree_id: u64_at(48),
             page_count: u64_at(56),
+            free_list_tail: u64_at(64),
+            free_pages: u64_at(72),
         })
     }
 }
@@ -168,6 +184,8 @@ impl Datafile {
         Header {
             format_version,
             free_list_head: 0,
+            free_list_tail: 0,
+            free_pages: 0,
             next_tree_id: 1 + n,
             page_count: 2 + n,
         }
@@ -551,6 +569,8 @@ mod tests {
             Header {
                 format_version: 1,
                 free_list_head: 0,
+                free_list_tail: 0,
+                free_pages: 0,
                 next_tree_id: 1,
                 page_count: 2
             }
@@ -765,6 +785,8 @@ mod tests {
         Header {
             format_version: 1,
             free_list_head: 0,
+            free_list_tail: 0,
+            free_pages: 0,
             next_tree_id: 1,
             page_count: MIN_EXTENT_PAGES + 1,
         }

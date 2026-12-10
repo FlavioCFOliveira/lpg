@@ -1,60 +1,75 @@
-//! Free space (TS-05): the persisted free list, the in-memory free-page
-//! set and the reader registry that decides when a freed page may be
-//! reused.
+//! Free space (TS-05): the persisted free list and the reader registry
+//! that decides when a freed page may be reused.
 //!
-//! **Persisted list.** A chain of trunk pages; page 0 holds the first
-//! (TS-05). Each trunk holds free page numbers and the next trunk, as
-//! SQLite's free-list trunks (R-SQLITE `src/btreeInt.h:206-215`). Trunk
-//! layout after the page header, integers little-endian:
+//! **Persisted list.** A FIFO chain of trunk pages. Page 0 holds the head
+//! and tail trunks and the number of listed pages ([`Cursors`],
+//! [`super::datafile::Header`]). Each trunk holds free page numbers and the
+//! next trunk, as SQLite's free-list trunks (R-SQLITE `src/btreeInt.h:206-215`).
+//! Trunk layout after the page header, integers little-endian:
 //!
 //! | Offset | Size | Field |
 //! |---|---|---|
 //! | 24 | 8 | next trunk (0: last) |
 //! | 32 | 4 | entries in this trunk |
-//! | 36 | 4 | entries already taken (non-zero only in the first trunk) |
-//! | 40 | 8 × [`TRUNK_CAP`] | free page numbers |
+//! | 36 | 4 | entries already taken (non-zero only in the head trunk) |
+//! | 40 | 8 | `max_batch`: the newest write batch that listed a page here |
+//! | 48 | 8 × [`TRUNK_CAP`] | free page numbers |
 //!
-//! The list is a queue: a freed page is appended to the last trunk, and
-//! allocation takes from the first. SQLite instead pushes and pops at the
-//! first trunk, and turns a freed page into a new trunk at once
+//! The list is a queue: a freed page is appended to the tail trunk, and
+//! allocation takes from the head trunk. SQLite instead pushes and pops at
+//! the first trunk, and turns a freed page into a new trunk at once
 //! (`freePage2`, `src/btree.c`). Here a freed page may still be in a
-//! reader's hands, so it may not be written until the reuse rule allows
-//! it; and since pages are freed in commit order, the pages the rule allows
-//! are always a prefix of the queue, so allocation needs no search.
+//! reader's hands, so it never becomes a trunk: a new tail trunk is a page
+//! of the reserve. Pages are freed in batch order, so `max_batch` never
+//! decreases along the chain, and the pages the reuse rule allows are a
+//! prefix of the queue: allocation needs no search.
+//!
+//! **No set in memory** (TS-05, design D5). The list's memory is its
+//! [`Cursors`], the free-list fields of page 0. Allocation reads the head
+//! trunk and freeing the tail trunk, through the pool; open reads only
+//! those two ([`FreeList::load`]). LMDB likewise keeps its free pages on
+//! disk, in a tree keyed by the freeing transaction, and reads only records
+//! older than its oldest reader (R-LMDB @ `ba47717`
+//! `libraries/liblmdb/mdb.c:2651-2665, 2808-2830`); redb keeps a table of
+//! the pages each transaction freed and drains it in key order up to its
+//! oldest reader (R-REDB @ `2007711` `docs/design.md:15, 390-394`,
+//! `src/transactions.rs:2311-2375`).
 //!
 //! **Reuse** (TS-05). A page freed by the write batch numbered `c` enters
-//! the persisted list in that batch, and may be reused once every tree
-//! read operation registered in [`Readers`] has registered a value of at
-//! least `c`. Snapshots do not take part: a transaction holds no page
-//! number between two tree read operations and no old version refers to a
-//! page, so snapshots bound garbage collection only, through their own
-//! registry of this kind (TS-05 Reuse, TS-14 Snapshot registry). At open
-//! no reader exists, so every listed page is reusable. A trunk page whose
-//! entries are all taken is reused at once: readers never hold trunk pages.
+//! the persisted list in that batch, and may be reused once every tree read
+//! operation registered in [`Readers`] has registered a value of at least
+//! `c`. The rule is applied per trunk: the head trunk's pages are reusable
+//! when its `max_batch` is at most the lowest registered value, so at most
+//! one trunk waits longer than a per-page rule would make it. Snapshots do
+//! not take part: a transaction holds no page number between two tree read
+//! operations and no old version refers to a freed page, so snapshots bound
+//! garbage collection only, through their own registry of this kind (TS-05
+//! Reuse, TS-14 Snapshot registry). Batch numbers persist across opens: the
+//! first batch after an open is numbered one above the tail trunk's
+//! `max_batch`, and no reader exists at open, so every listed page is
+//! reusable. A trunk page whose entries are all taken is reused at once:
+//! readers never hold trunk pages.
 //!
-//! **In-memory set.** The listed pages in queue order, with the batch that
-//! freed each, run-length encoded. Outside the memory cap (TS-08).
-//!
-//! **Journal.** Each change to the in-memory state is journalled from
-//! [`FreeList::begin`] on, so that [`FreeList::rollback`] can restore it
-//! when a batch is undone (TS-16 step 6); the trunk pages themselves are
-//! restored from their page copies.
+//! **Undo.** Trunks and page 0 are pages, restored from their page copies
+//! when a batch is undone (TS-16 step 6); [`FreeList::rollback`] restores
+//! the cursors that [`FreeList::begin`] saved.
 
 use crate::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use crate::sync::{Arc, Mutex, PoisonError};
 use std::cell::Cell;
-use std::collections::VecDeque;
 
 use super::btree::PageWriter;
+use super::datafile::Header;
 use super::error::{Error, Result};
 use super::page::{self, PAGE_SIZE, PageType};
 use super::pool::Pool;
 
 const NEXT: usize = page::HEADER_LEN;
 const COUNT: usize = NEXT + 8;
-const FIRST: usize = COUNT + 4;
-const ENTRIES: usize = FIRST + 4;
-/// Page numbers one trunk holds.
+const TAKEN: usize = COUNT + 4;
+const MAX_BATCH: usize = TAKEN + 4;
+const ENTRIES: usize = MAX_BATCH + 8;
+/// Page numbers one trunk holds: 1 018.
 pub(crate) const TRUNK_CAP: usize = (PAGE_SIZE - ENTRIES) / 8;
 
 fn u32_at(p: &[u8], at: usize) -> u32 {
@@ -65,312 +80,353 @@ fn u64_at(p: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(p[at..at + 8].try_into().expect("8 bytes"))
 }
 
-/// The fields of a trunk page.
+fn put_u32(p: &mut [u8], at: usize, v: u32) {
+    p[at..at + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put_u64(p: &mut [u8], at: usize, v: u64) {
+    p[at..at + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+/// The fixed fields of a trunk page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Fields {
+    next: u64,
+    count: u32,
+    taken: u32,
+    max_batch: u64,
+}
+
+/// Reads the fixed fields of a trunk page, or describes why it is
+/// malformed.
+fn fields(p: &[u8]) -> std::result::Result<Fields, String> {
+    if page::page_type(p) != Some(PageType::FreeListTrunk) {
+        return Err("not a free-list trunk page".into());
+    }
+    let f = Fields {
+        next: u64_at(p, NEXT),
+        count: u32_at(p, COUNT),
+        taken: u32_at(p, TAKEN),
+        max_batch: u64_at(p, MAX_BATCH),
+    };
+    if f.count as usize > TRUNK_CAP || f.taken > f.count {
+        return Err(format!("trunk counts {}/{} out of range", f.taken, f.count));
+    }
+    Ok(f)
+}
+
+fn corrupt_trunk(trunk: u64, what: &str) -> Error {
+    Error::Corruption(format!("free-list trunk {trunk}: {what}"))
+}
+
+/// The fields of a trunk page and the pages it lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TrunkView {
     /// Next trunk, 0 for the last.
     pub(crate) next: u64,
     /// Entries already taken.
-    pub(crate) first: u32,
+    pub(crate) taken: u32,
+    /// The newest write batch that listed a page in this trunk.
+    pub(crate) max_batch: u64,
     /// Free pages listed and not yet taken.
     pub(crate) pages: Vec<u64>,
 }
 
 /// Decodes a trunk page, or describes why it is malformed.
 pub(crate) fn decode_trunk(p: &[u8]) -> std::result::Result<TrunkView, String> {
-    if page::page_type(p) != Some(PageType::FreeListTrunk) {
-        return Err("not a free-list trunk page".into());
-    }
-    let count = u32_at(p, COUNT) as usize;
-    let first = u32_at(p, FIRST);
-    if count > TRUNK_CAP || first as usize > count {
-        return Err(format!("trunk counts {first}/{count} out of range"));
-    }
-    let pages = (first as usize..count)
+    let f = fields(p)?;
+    let pages = (f.taken as usize..f.count as usize)
         .map(|i| u64_at(p, ENTRIES + 8 * i))
         .collect();
     Ok(TrunkView {
-        next: u64_at(p, NEXT),
-        first,
+        next: f.next,
+        taken: f.taken,
+        max_batch: f.max_batch,
         pages,
     })
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Trunk {
-    page: u64,
-    count: u32,
+/// The free-list fields of page 0 (TS-05): the whole in-memory state of
+/// the free list.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Cursors {
+    /// The head trunk, where allocation takes pages; 0 if the list is empty.
+    pub(crate) head: u64,
+    /// The tail trunk, where freed pages are appended; 0 if the list is
+    /// empty.
+    pub(crate) tail: u64,
+    /// Listed pages not yet taken, trunk pages not included.
+    pub(crate) pages: u64,
 }
 
-/// One journalled change of the in-memory state.
-#[derive(Debug, Clone, Copy)]
-enum Op {
-    /// The first trunk, emptied, was taken; `first` was its value.
-    PopTrunk { trunk: Trunk, first: u32 },
-    /// The oldest listed page was taken; it carried `tag`.
-    PopPage { page: u64, tag: u64 },
-    /// The last trunk gained an entry.
-    GrowBack,
-    /// A trunk was appended; `first` was its value before.
-    PushTrunk { first: u32 },
-    /// A page was appended to the list.
-    PushPage,
+impl Cursors {
+    /// The cursors page 0 holds.
+    pub(crate) fn of(h: &Header) -> Cursors {
+        Cursors {
+            head: h.free_list_head,
+            tail: h.free_list_tail,
+            pages: h.free_pages,
+        }
+    }
 }
 
-/// The free list of one database: the persisted chain's shape and the
-/// in-memory set. Changed only by the single writer.
+/// The free list of one database: the cursors of the persisted chain.
+/// Changed only by the single writer.
 #[derive(Debug, Default)]
 pub(crate) struct FreeList {
-    trunks: VecDeque<Trunk>,
-    /// Entries of the first trunk already taken.
-    first: u32,
-    /// Listed free pages, in queue order.
-    pages: VecDeque<u64>,
-    /// `(batch that freed them, run length)` over `pages`.
-    tags: VecDeque<(u64, u64)>,
-    /// Changes since [`FreeList::begin`].
-    journal: Vec<Op>,
-}
-
-/// The in-memory state of a free list, for comparisons in tests.
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FreeState {
-    trunks: Vec<(u64, u32)>,
-    first: u32,
-    pages: Vec<u64>,
-    tags: Vec<(u64, u64)>,
+    now: Cursors,
+    /// The cursors at [`FreeList::begin`].
+    saved: Cursors,
 }
 
 impl FreeList {
-    /// Reads the persisted list starting at trunk `head` (TS-05). Every
-    /// listed page is reusable: no reader exists at open.
+    /// Opens the list that page 0 (`h`) describes, reading its head and tail
+    /// trunks and no other page (TS-05 Open). Returns it with the tail
+    /// trunk's `max_batch`, the newest batch number the list holds, 0 if
+    /// the list is empty: the batch counter continues from it.
     ///
     /// # Errors
     ///
-    /// [`Error::Corruption`] for a malformed trunk, a page number at or
-    /// above `page_count`, or a cycle; errors of [`Pool::fetch`].
-    pub(crate) fn load(pool: &Pool, head: u64, page_count: u64) -> Result<FreeList> {
-        let mut list = FreeList::default();
-        let mut trunk = head;
-        while trunk != 0 {
-            if trunk >= page_count || list.trunks.len() as u64 >= page_count {
-                return Err(Error::Corruption(format!(
-                    "free-list trunk {trunk} out of range or chain cycles"
-                )));
+    /// [`Error::Corruption`] for a malformed head or tail trunk, a trunk at
+    /// or above the page count, a tail that links on, or a page count that
+    /// does not match the trunks; errors of [`Pool::fetch`].
+    pub(crate) fn load(pool: &Pool, h: &Header) -> Result<(FreeList, u64)> {
+        let c = Cursors::of(h);
+        let bad = |what: String| Error::Corruption(format!("free list in page 0: {what}"));
+        let list = FreeList { now: c, saved: c };
+        if c.head == 0 {
+            if c.tail != 0 || c.pages != 0 {
+                return Err(bad(format!("{c:?} has a tail or pages but no head")));
             }
-            let pin = pool.fetch(trunk)?;
+            return Ok((list, 0));
+        }
+        if c.tail == 0 || c.head >= h.page_count || c.tail >= h.page_count {
+            return Err(bad(format!(
+                "{c:?} out of range of the page count {}",
+                h.page_count
+            )));
+        }
+        let read = |t: u64| -> Result<Fields> {
+            let pin = pool.fetch(t)?;
             let g = pin.read()?;
-            let t = decode_trunk(&g)
-                .map_err(|e| Error::Corruption(format!("free-list trunk {trunk}: {e}")))?;
-            if !list.trunks.is_empty() && t.first != 0 {
-                return Err(Error::Corruption(format!(
-                    "free-list trunk {trunk} is not the first but has taken entries"
-                )));
-            }
-            if let Some(&bad) = t.pages.iter().find(|&&p| p == 0 || p >= page_count) {
-                return Err(Error::Corruption(format!(
-                    "free-list trunk {trunk} lists page {bad} outside the file"
-                )));
-            }
-            if list.trunks.is_empty() {
-                list.first = t.first;
-            }
-            list.trunks.push_back(Trunk {
-                page: trunk,
-                count: t.first + t.pages.len() as u32,
-            });
-            list.push_pages(&t.pages, 0);
-            trunk = t.next;
+            fields(&g).map_err(|e| corrupt_trunk(t, &e))
+        };
+        let head = read(c.head)?;
+        let tail = if c.tail == c.head {
+            head
+        } else {
+            read(c.tail)?
+        };
+        let in_head = u64::from(head.count - head.taken);
+        let consistent = tail.next == 0
+            && if c.head == c.tail {
+                c.pages == in_head
+            } else {
+                head.next != 0
+                    && tail.taken == 0
+                    && head.max_batch <= tail.max_batch
+                    && c.pages >= in_head + u64::from(tail.count)
+            };
+        if !consistent {
+            return Err(bad(format!(
+                "{c:?} does not match head trunk {head:?} and tail trunk {tail:?}"
+            )));
         }
-        Ok(list)
+        Ok((list, tail.max_batch))
     }
 
-    /// Starts a new journal: the changes of one batch.
+    /// Starts a new batch: saves the cursors for [`FreeList::rollback`].
     pub(crate) fn begin(&mut self) {
-        self.journal.clear();
+        self.saved = self.now;
     }
 
-    /// Undoes every change since [`FreeList::begin`], newest first.
+    /// Restores the cursors saved by [`FreeList::begin`]; the trunks and
+    /// page 0 are restored from their page copies (TS-16 step 6 undo).
     pub(crate) fn rollback(&mut self) {
-        while let Some(op) = self.journal.pop() {
-            match op {
-                Op::PopTrunk { trunk, first } => {
-                    self.trunks.push_front(trunk);
-                    self.first = first;
-                }
-                Op::PopPage { page, tag } => {
-                    self.pages.push_front(page);
-                    self.first -= 1;
-                    match self.tags.front_mut() {
-                        Some((t, n)) if *t == tag => *n += 1,
-                        _ => self.tags.push_front((tag, 1)),
-                    }
-                }
-                Op::GrowBack => {
-                    self.trunks.back_mut().expect("journalled trunk").count -= 1;
-                }
-                Op::PushTrunk { first } => {
-                    self.trunks.pop_back();
-                    self.first = first;
-                }
-                Op::PushPage => {
-                    self.pages.pop_back();
-                    let (_, n) = self.tags.back_mut().expect("journalled page has a tag");
-                    *n -= 1;
-                    if *n == 0 {
-                        self.tags.pop_back();
-                    }
-                }
-            }
-        }
+        self.now = self.saved;
     }
 
-    /// The in-memory state, for comparisons in tests.
-    #[cfg(test)]
-    pub(crate) fn state(&self) -> FreeState {
-        FreeState {
-            trunks: self.trunks.iter().map(|t| (t.page, t.count)).collect(),
-            first: self.first,
-            pages: self.pages.iter().copied().collect(),
-            tags: self.tags.iter().copied().collect(),
-        }
+    /// The current cursors.
+    pub(crate) fn cursors(&self) -> Cursors {
+        self.now
     }
 
-    fn push_pages(&mut self, pages: &[u64], tag: u64) {
-        if pages.is_empty() {
-            return;
-        }
-        self.pages.extend(pages);
-        match self.tags.back_mut() {
-            Some((t, n)) if *t == tag => *n += pages.len() as u64,
-            _ => self.tags.push_back((tag, pages.len() as u64)),
-        }
+    /// Writes the cursors into the fields of page 0.
+    pub(crate) fn set_header(&self, h: &mut Header) {
+        h.free_list_head = self.now.head;
+        h.free_list_tail = self.now.tail;
+        h.free_pages = self.now.pages;
     }
 
-    /// The first trunk page, for page 0; 0 if the list is empty.
-    pub(crate) fn head(&self) -> u64 {
-        self.trunks.front().map_or(0, |t| t.page)
-    }
-
-    /// Trunk pages in chain order.
-    pub(crate) fn trunk_pages(&self) -> impl Iterator<Item = u64> + '_ {
-        self.trunks.iter().map(|t| t.page)
-    }
-
-    /// Listed free pages in queue order.
-    pub(crate) fn pages(&self) -> impl Iterator<Item = u64> + '_ {
-        self.pages.iter().copied()
-    }
-
-    /// Listed pages that the reuse rule allows now, given `horizon`, the
-    /// lowest value a reader registered (`u64::MAX` if none).
-    pub(crate) fn reusable(&self, horizon: u64) -> u64 {
-        self.tags
-            .iter()
-            .take_while(|(t, _)| *t <= horizon)
-            .map(|(_, n)| n)
-            .sum()
-    }
-
-    /// Takes a page: an emptied first trunk, else the oldest listed page if
-    /// the reuse rule allows it, else the next reserved page of the data
-    /// file. The caller initialises the page.
+    /// Takes a page: the head trunk if all its entries are taken, else the
+    /// head trunk's next entry if its `max_batch` is at most `fence`, the
+    /// lowest value a reader registered (`u64::MAX` if none), else the next
+    /// reserved page of the data file. The caller initialises the page.
     ///
     /// # Errors
     ///
-    /// ENOSPC if no page is free and no reserved page is left; page errors.
-    pub(crate) fn allocate(&mut self, horizon: u64, pw: &mut PageWriter<'_>) -> Result<u64> {
-        if let Some(&t) = self.trunks.front()
-            && self.first == t.count
-        {
-            // The trunk is part of the list until this batch ends, and an
-            // undo puts it back: it is copied first, also when it is not in
-            // the pool (TS-16 step 6 undo).
-            pw.mark(t.page)?;
-            self.journal.push(Op::PopTrunk {
-                trunk: t,
-                first: self.first,
-            });
-            self.trunks.pop_front();
-            self.first = 0;
-            pw.header_changed();
-            return Ok(t.page);
-        }
-        if let Some((tag, n)) = self.tags.front_mut()
-            && *tag <= horizon
-        {
-            let tag = *tag;
-            *n -= 1;
-            if *n == 0 {
-                self.tags.pop_front();
+    /// [`Error::Corruption`] for a malformed head trunk or an entry outside
+    /// the file; ENOSPC if no page is free and no reserved page is left;
+    /// page errors.
+    pub(crate) fn allocate(&mut self, fence: u64, pw: &mut PageWriter<'_>) -> Result<u64> {
+        let head = self.now.head;
+        if head != 0 {
+            let page_count = pw.page_count();
+            let (f, entry) = {
+                let pin = pw.fetch(head)?;
+                let g = pin.read()?;
+                let f = fields(&g).map_err(|e| corrupt_trunk(head, &e))?;
+                let entry = (f.taken < f.count).then(|| u64_at(&g, ENTRIES + 8 * f.taken as usize));
+                (f, entry)
+            };
+            if (f.next == 0) != (head == self.now.tail) || f.next >= page_count {
+                return Err(corrupt_trunk(head, "chain does not end at the tail trunk"));
             }
-            let page = self.pages.pop_front().expect("tags cover pages");
-            self.journal.push(Op::PopPage { page, tag });
-            self.first += 1;
-            let head = self.trunks.front().expect("a listed page has a trunk").page;
-            let pin = pw.change(head)?;
-            pin.write()?[FIRST..FIRST + 4].copy_from_slice(&self.first.to_le_bytes());
-            return Ok(page);
+            match entry {
+                None => {
+                    // The trunk is part of the list until this batch ends,
+                    // and an undo puts it back: it is copied first, also
+                    // when it is not in the pool (TS-16 step 6 undo).
+                    pw.mark(head)?;
+                    self.now.head = f.next;
+                    if f.next == 0 {
+                        self.now.tail = 0;
+                    }
+                    pw.header_changed();
+                    return Ok(head);
+                }
+                Some(p) if f.max_batch <= fence => {
+                    if p == 0 || p >= page_count || self.now.pages == 0 {
+                        return Err(corrupt_trunk(
+                            head,
+                            &format!("lists page {p} with {} listed", self.now.pages),
+                        ));
+                    }
+                    let pin = pw.change(head)?;
+                    put_u32(&mut pin.write()?, TAKEN, f.taken + 1);
+                    self.now.pages -= 1;
+                    pw.header_changed();
+                    return Ok(p);
+                }
+                Some(_) => {}
+            }
         }
         pw.allocate_reserved()
     }
 
-    /// Appends `page`, freed by batch `tag`, to the list. A new trunk, if
-    /// one is needed, is allocated with `horizon`.
+    /// Appends `page`, freed by write batch `batch`, to the tail trunk and
+    /// sets its `max_batch` to `batch`. A full or missing tail trunk is
+    /// replaced by a new one taken from the reserve: a freed page never
+    /// becomes a trunk (TS-05 Free).
     ///
     /// # Errors
     ///
-    /// As [`FreeList::allocate`].
-    pub(crate) fn free(
-        &mut self,
-        page: u64,
-        tag: u64,
-        horizon: u64,
-        pw: &mut PageWriter<'_>,
-    ) -> Result<()> {
-        if let Some(t) = self.trunks.back_mut()
-            && (t.count as usize) < TRUNK_CAP
-        {
-            let pin = pw.change(t.page)?;
-            {
-                let mut g = pin.write()?;
-                let at = ENTRIES + 8 * t.count as usize;
-                g[at..at + 8].copy_from_slice(&page.to_le_bytes());
-                t.count += 1;
-                g[COUNT..COUNT + 4].copy_from_slice(&t.count.to_le_bytes());
+    /// [`Error::Corruption`] for a malformed tail trunk; ENOSPC if the
+    /// reserve cannot be extended; page errors.
+    pub(crate) fn free(&mut self, page: u64, batch: u64, pw: &mut PageWriter<'_>) -> Result<()> {
+        let tail = self.now.tail;
+        if tail != 0 {
+            let pin = pw.change(tail)?;
+            let mut g = pin.write()?;
+            let f = fields(&g).map_err(|e| corrupt_trunk(tail, &e))?;
+            if (f.count as usize) < TRUNK_CAP {
+                put_u64(&mut g, ENTRIES + 8 * f.count as usize, page);
+                put_u32(&mut g, COUNT, f.count + 1);
+                put_u64(&mut g, MAX_BATCH, batch);
+                drop(g);
+                self.now.pages += 1;
+                pw.header_changed();
+                return Ok(());
             }
-            self.journal.push(Op::GrowBack);
-            self.push_pages(&[page], tag);
-            self.journal.push(Op::PushPage);
-            return Ok(());
         }
-        let trunk = self.allocate(horizon, pw)?;
-        let pin = pw.create(trunk)?;
+        let trunk = pw.allocate_reserved()?;
         {
+            let pin = pw.create(trunk)?;
             let mut g = pin.write()?;
             page::init(&mut g, PageType::FreeListTrunk, 0);
-            g[COUNT..COUNT + 4].copy_from_slice(&1u32.to_le_bytes());
-            g[ENTRIES..ENTRIES + 8].copy_from_slice(&page.to_le_bytes());
+            put_u32(&mut g, COUNT, 1);
+            put_u64(&mut g, MAX_BATCH, batch);
+            put_u64(&mut g, ENTRIES, page);
         }
-        match self.trunks.back() {
-            Some(last) => {
-                let pin = pw.change(last.page)?;
-                pin.write()?[NEXT..NEXT + 8].copy_from_slice(&trunk.to_le_bytes());
-            }
-            None => pw.header_changed(),
+        if tail == 0 {
+            self.now.head = trunk;
+        } else {
+            // Already copied above.
+            let pin = pw.change(tail)?;
+            put_u64(&mut pin.write()?, NEXT, trunk);
         }
-        self.journal.push(Op::PushTrunk { first: self.first });
-        if self.trunks.is_empty() {
-            self.first = 0;
-        }
-        self.trunks.push_back(Trunk {
-            page: trunk,
-            count: 1,
-        });
-        self.push_pages(&[page], tag);
-        self.journal.push(Op::PushPage);
+        self.now.tail = trunk;
+        self.now.pages += 1;
+        pw.header_changed();
         Ok(())
+    }
+}
+
+/// The whole persisted free list, read trunk by trunk, for tests.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FreeState {
+    /// The in-memory cursors.
+    pub(crate) cursors: Cursors,
+    /// `(page, taken, max_batch)` of each trunk, in chain order.
+    pub(crate) trunks: Vec<(u64, u32, u64)>,
+    /// Listed pages not yet taken, in queue order, each with its trunk's
+    /// `max_batch`.
+    pages: Vec<(u64, u64)>,
+}
+
+#[cfg(test)]
+impl FreeState {
+    /// Reads the chain of `list` from its head trunk.
+    ///
+    /// # Panics
+    ///
+    /// On a malformed trunk or a chain longer than its page count allows.
+    pub(crate) fn read(pool: &Pool, list: &FreeList) -> FreeState {
+        let mut s = FreeState {
+            cursors: list.now,
+            trunks: Vec::new(),
+            pages: Vec::new(),
+        };
+        let mut t = list.now.head;
+        while t != 0 {
+            assert!(
+                s.trunks.len() as u64 <= list.now.pages + 1,
+                "free-list chain cycles"
+            );
+            let pin = pool.fetch(t).expect("fetch trunk");
+            let v = decode_trunk(&pin.read().expect("read trunk")).expect("trunk");
+            s.trunks.push((t, v.taken, v.max_batch));
+            s.pages.extend(v.pages.iter().map(|&p| (p, v.max_batch)));
+            t = v.next;
+        }
+        s
+    }
+
+    /// A copy, for comparisons.
+    pub(crate) fn state(&self) -> FreeState {
+        self.clone()
+    }
+
+    /// The head trunk; 0 if the list is empty.
+    pub(crate) fn head(&self) -> u64 {
+        self.cursors.head
+    }
+
+    /// Trunk pages in chain order.
+    pub(crate) fn trunk_pages(&self) -> impl Iterator<Item = u64> + '_ {
+        self.trunks.iter().map(|t| t.0)
+    }
+
+    /// Listed free pages in queue order.
+    pub(crate) fn pages(&self) -> impl Iterator<Item = u64> + '_ {
+        self.pages.iter().map(|p| p.0)
+    }
+
+    /// Listed pages that the reuse rule allows now, given `fence`, the
+    /// lowest value a reader registered (`u64::MAX` if none).
+    pub(crate) fn reusable(&self, fence: u64) -> u64 {
+        self.pages.iter().take_while(|p| p.1 <= fence).count() as u64
     }
 }
 

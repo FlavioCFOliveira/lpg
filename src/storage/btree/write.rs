@@ -38,14 +38,14 @@ use super::{
 };
 use crate::storage::datafile::Header;
 use crate::storage::error::{Error, Result};
-use crate::storage::freelist::{FreeList, Readers};
+use crate::storage::freelist::{FreeList, Readers, TRUNK_CAP};
 use crate::storage::page::{self, PageType};
 use crate::storage::pool::PinnedPage;
 use crate::storage::wal::Wal;
 
-/// Page numbers one free-list trunk holds (TS-05: 8 KiB less a 40-byte
+/// Page numbers one free-list trunk holds (TS-05: 8 KiB less a 48-byte
 /// header, 8 bytes each).
-const TRUNK_ENTRIES: u64 = 1019;
+const TRUNK_ENTRIES: u64 = TRUNK_CAP as u64;
 
 impl Store<'_> {
     /// Height of `tree`: the root's level + 1.
@@ -59,7 +59,7 @@ impl Store<'_> {
     /// first creates `new_trees` trees and then applies `batch`:
     ///
     /// E = 2 × (⌈B / 4 KiB⌉ + T) + Σ h + Σ over trees deleted from (h + 1)
-    /// + ⌈d / 1 019⌉,
+    /// + ⌈d / 1 018⌉,
     ///
     /// with each new tree counted as one 16-byte directory entry and one
     /// root page. E is not a bound (TS-05); the apply meets an overrun.
@@ -638,7 +638,7 @@ impl<'a> Apply<'a> {
             let pin = self.pw.change(0)?;
             let mut g = pin.write()?;
             let mut h = Header::decode(&g)?;
-            h.free_list_head = self.free.head();
+            self.free.set_header(&mut h);
             h.next_tree_id = *self.next_tree_id;
             h.page_count = self.store.data.page_count();
             h.write_fields(&mut g);
@@ -813,9 +813,8 @@ impl<'a> Apply<'a> {
 
     /// Frees page `p`, which this batch has unlinked.
     fn free_page(&mut self, p: u64) -> Result<()> {
-        let horizon = self.readers.horizon();
         self.pw.undo.freed.insert(p);
-        self.free.free(p, self.batch, horizon, &mut self.pw)
+        self.free.free(p, self.batch, &mut self.pw)
     }
 
     /// Writes `value` to a new overflow chain and returns its first page.

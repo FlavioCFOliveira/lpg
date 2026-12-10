@@ -70,7 +70,7 @@ pub(crate) fn pass(core: &Core) -> Result<Pass> {
     let store = core.store();
     let mvcc = &core.mvcc;
     let published = core.wal.progress.published_ts();
-    // The batch's pages: one free-list trunk per 1 019 freed pages and the
+    // The batch's pages: one free-list trunk per 1 018 freed pages and the
     // splits of a few deletes; the reserve is not a bound (TS-05), an
     // overrun extends the file under the latch.
     let queued = {

@@ -243,8 +243,8 @@ fn a_page_in_a_tree_and_the_free_list_is_reported() {
         {
             let pin = e.pool().fetch(trunk).unwrap();
             let mut g = pin.write().unwrap();
-            // First listed entry (offset 40) becomes a tree leaf.
-            g[40..48].copy_from_slice(&victim.to_le_bytes());
+            // First listed entry (offset 48) becomes a tree leaf.
+            g[48..56].copy_from_slice(&victim.to_le_bytes());
         }
         let r = s.check().unwrap();
         assert!(

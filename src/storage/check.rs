@@ -40,7 +40,7 @@ use super::btree::node::{self, NONE, Value};
 use super::btree::{DIRECTORY, Store, Tree};
 use super::datafile::Header;
 use super::error::{Error, Result};
-use super::freelist::decode_trunk;
+use super::freelist::{Cursors, decode_trunk};
 use super::page::{self, PAGE_SIZE, PageType};
 
 /// Problems reported before the check stops listing them.
@@ -156,7 +156,7 @@ impl Checker<'_, '_> {
         }
     }
 
-    fn check_header(&mut self, free_head: u64, next_tree_id: u64) -> Result<Option<Header>> {
+    fn check_header(&mut self, free: Cursors, next_tree_id: u64) -> Result<Option<Header>> {
         self.claim(0, Owner::Header, "the file");
         if !self.load(0)? {
             return Ok(None);
@@ -167,11 +167,11 @@ impl Checker<'_, '_> {
                 Ok(None)
             }
             Ok(h) => {
-                let mem = (free_head, next_tree_id, self.report.page_count);
-                let disk = (h.free_list_head, h.next_tree_id, h.page_count);
+                let mem = (free, next_tree_id, self.report.page_count);
+                let disk = (Cursors::of(&h), h.next_tree_id, h.page_count);
                 if mem != disk {
                     self.problem(format!(
-                        "page 0 holds (free-list head, next tree id, page count) = {disk:?}, \
+                        "page 0 holds (free list, next tree id, page count) = {disk:?}, \
                          the open database {mem:?}"
                     ));
                 }
@@ -180,54 +180,62 @@ impl Checker<'_, '_> {
         }
     }
 
-    fn check_free_list(
-        &mut self,
-        head: u64,
-        expected_pages: &[u64],
-        expected_trunks: &[u64],
-    ) -> Result<()> {
-        let mut trunk = head;
-        let mut pages = Vec::new();
-        let mut trunks = Vec::new();
-        let mut first_trunk = true;
+    /// Streams the free list from its head trunk (TS-05 Free space): each
+    /// trunk and listed page is claimed once, only the head trunk has taken
+    /// entries, `max_batch` never decreases along the chain and is at most
+    /// `applied`, the last batch applied, the chain ends at page 0's tail
+    /// trunk, and the listed pages add up to page 0's free page count. One
+    /// trunk is held in memory at a time.
+    fn check_free_list(&mut self, h: &Header, applied: u64) -> Result<()> {
+        let mut trunk = h.free_list_head;
+        let (mut last, mut trunks, mut listed, mut batch) = (NONE, 0u64, 0u64, 0u64);
         while trunk != NONE {
             if !self.claim(trunk, Owner::Trunk, "the free-list chain") {
                 break;
             }
-            trunks.push(trunk);
+            trunks += 1;
+            last = trunk;
             if !self.load(trunk)? {
                 break;
             }
-            match decode_trunk(&self.buf) {
+            let t = match decode_trunk(&self.buf) {
                 Err(e) => {
                     self.problem(format!("free-list trunk {trunk}: {e}"));
                     break;
                 }
-                Ok(t) => {
-                    if !first_trunk && t.first != 0 {
-                        self.problem(format!(
-                            "free-list trunk {trunk} is not first but has taken entries"
-                        ));
-                    }
-                    for &p in &t.pages {
-                        // A free page keeps a valid image (TS-05), which
-                        // migration reads (TS-28): its checksum is verified,
-                        // one page at a time through `self.buf` (`t` holds
-                        // the trunk's entries).
-                        if self.claim(p, Owner::Free, &format!("free-list trunk {trunk}")) {
-                            self.load(p)?;
-                        }
-                    }
-                    pages.extend(t.pages);
-                    trunk = t.next;
+                Ok(t) => t,
+            };
+            if trunks > 1 && t.taken != 0 {
+                self.problem(format!(
+                    "free-list trunk {trunk} is not first but has taken entries"
+                ));
+            }
+            if t.max_batch < batch || t.max_batch > applied {
+                self.problem(format!(
+                    "free-list trunk {trunk} has max_batch {} after {batch}, last applied {applied}",
+                    t.max_batch
+                ));
+            }
+            batch = t.max_batch;
+            for &p in &t.pages {
+                // A free page keeps a valid image (TS-05), which migration
+                // reads (TS-28): its checksum is verified, one page at a
+                // time through `self.buf` (`t` holds the trunk's entries).
+                if self.claim(p, Owner::Free, &format!("free-list trunk {trunk}")) {
+                    self.load(p)?;
                 }
             }
-            first_trunk = false;
+            listed += t.pages.len() as u64;
+            trunk = t.next;
         }
-        self.report.trunk_pages = trunks.len() as u64;
-        self.report.free_pages = pages.len() as u64;
-        if pages != expected_pages || trunks != expected_trunks {
-            self.problem("the persisted free list differs from the in-memory free-page set".into());
+        self.report.trunk_pages = trunks;
+        self.report.free_pages = listed;
+        if trunk == NONE && (last, listed) != (h.free_list_tail, h.free_pages) {
+            self.problem(format!(
+                "the free list ends at trunk {last} with {listed} pages; page 0 holds \
+                 tail {} and {} pages",
+                h.free_list_tail, h.free_pages
+            ));
         }
         Ok(())
     }
@@ -489,11 +497,8 @@ impl Store<'_> {
             bad_checksum: false,
             buf: vec![0u8; PAGE_SIZE],
         };
-        let free = st.free_list();
-        let expected_pages: Vec<u64> = free.pages().collect();
-        let expected_trunks: Vec<u64> = free.trunk_pages().collect();
-        if let Some(h) = c.check_header(free.head(), st.next_tree_id())? {
-            c.check_free_list(h.free_list_head, &expected_pages, &expected_trunks)?;
+        if let Some(h) = c.check_header(st.free_cursors(), st.next_tree_id())? {
+            c.check_free_list(&h, self.applied())?;
         }
         let entries = c.check_tree(DIRECTORY, true)?;
         for (k, v) in entries {

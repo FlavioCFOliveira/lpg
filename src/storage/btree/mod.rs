@@ -48,7 +48,7 @@ pub(crate) use node::{Keys, Stamps};
 
 use super::datafile::{Datafile, Header};
 use super::error::{Error, Health, Result};
-use super::freelist::{FreeList, Readers, Registered};
+use super::freelist::{Cursors, FreeList, Readers, Registered};
 use super::memory::Reservation;
 use super::page::{self, PageType};
 use super::pool::{PinnedPage, Pool};
@@ -343,6 +343,11 @@ impl<'p> PageWriter<'p> {
         self.header = true;
     }
 
+    /// Pages in use or on the free list: the data file's page count.
+    pub(crate) fn page_count(&self) -> u64 {
+        self.data.page_count()
+    }
+
     /// Takes the next reserved, unused page of the data file, raising the
     /// page count in page 0. If the reserve is used up, the file is
     /// extended here, under the commit latch (TS-16 step 6 Overrun).
@@ -459,8 +464,10 @@ pub(crate) struct Trees {
 
 impl Trees {
     /// Tree state for a database whose page 0 holds `header`; `free` is
-    /// its loaded free list and `log` its WAL state after recovery.
-    pub(crate) fn new(header: &Header, free: FreeList, log: LogState) -> Trees {
+    /// its loaded free list, `last_batch` the newest batch number that list
+    /// holds ([`FreeList::load`]), and `log` its WAL state after recovery.
+    /// Batch numbers continue from `last_batch` (TS-05 Open).
+    pub(crate) fn new(header: &Header, free: FreeList, last_batch: u64, log: LogState) -> Trees {
         Trees {
             write: Mutex::new(WriteState {
                 free,
@@ -473,7 +480,7 @@ impl Trees {
             }),
             drawn: AtomicU64::new(header.next_tree_id),
             readers: Readers::default(),
-            applied: AtomicU64::new(0),
+            applied: AtomicU64::new(last_batch),
             #[cfg(test)]
             fence_waits: AtomicU64::new(0),
         }
@@ -482,13 +489,14 @@ impl Trees {
     /// Takes the write latch. A latch poisoned by a panic sets the unusable
     /// latch of `health`, and so does a panic while the returned guard is
     /// held (see [`CommitLatch`]).
-    fn lock<'a>(&'a self, health: &'a Health) -> CommitLatch<'a> {
+    fn lock<'a>(&'a self, pool: &'a Pool, health: &'a Health) -> CommitLatch<'a> {
         let guard = self.write.lock().unwrap_or_else(|poisoned| {
             let _ = health.fail(Error::Unusable);
             poisoned.into_inner()
         });
         CommitLatch {
             guard,
+            pool,
             health,
             panicking: crate::sync::thread::panicking(),
         }
@@ -509,6 +517,9 @@ impl Trees {
 /// flag (`library/std/src/sync/poison.rs`, `Flag::done`).
 pub(crate) struct CommitLatch<'a> {
     guard: MutexGuard<'a, WriteState>,
+    /// The pool of the trees, for reading the free list in tests.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pool: &'a Pool,
     health: &'a Health,
     /// Whether the thread was already unwinding when the latch was taken.
     panicking: bool,
@@ -525,6 +536,14 @@ impl Deref for CommitLatch<'_> {
 impl DerefMut for CommitLatch<'_> {
     fn deref_mut(&mut self) -> &mut WriteState {
         &mut self.guard
+    }
+}
+
+#[cfg(test)]
+impl CommitLatch<'_> {
+    /// The whole persisted free list, read from its head trunk.
+    pub(crate) fn free_list(&self) -> super::freelist::FreeState {
+        super::freelist::FreeState::read(self.pool, &self.guard.free)
     }
 }
 
@@ -872,7 +891,7 @@ impl<'e> Store<'e> {
 
     /// Takes the write latch: the single writer (TS-16 commit latch).
     pub(crate) fn lock(&self) -> CommitLatch<'e> {
-        self.trees.lock(self.health)
+        self.trees.lock(self.pool, self.health)
     }
 
     /// Tests only: whether no thread holds the commit latch now.
@@ -885,12 +904,19 @@ impl<'e> Store<'e> {
     pub(crate) fn horizon(&self) -> u64 {
         self.trees.readers.horizon()
     }
+
+    /// The number of the last write batch whose apply step has finished.
+    pub(crate) fn applied(&self) -> u64 {
+        self.trees
+            .applied
+            .load(crate::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 impl WriteState {
-    /// The free list.
-    pub(crate) fn free_list(&self) -> &FreeList {
-        &self.free
+    /// The cursors of the free list.
+    pub(crate) fn free_cursors(&self) -> Cursors {
+        self.free.cursors()
     }
 
     /// The WAL state.

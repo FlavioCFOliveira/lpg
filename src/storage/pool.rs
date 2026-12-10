@@ -826,6 +826,16 @@ impl Pool {
         self.sink.counter(PAGE_FAULTS, misses - published.1);
         *published = (hits, misses);
     }
+
+    /// Tests only: the page reads through [`Pool::fetch`] so far, hits and
+    /// misses.
+    #[cfg(test)]
+    pub(crate) fn fetches(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.hits.load(Ordering::Relaxed) + s.misses.load(Ordering::Relaxed))
+            .sum()
+    }
 }
 
 impl Drop for Pool {
