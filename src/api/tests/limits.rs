@@ -357,12 +357,15 @@ fn row_and_byte_limits_fail_the_statement_that_crosses_them() {
 
 /// FR-LIM-007 through statements: a transaction whose writes would exceed
 /// the memory cap fails with 51N72 at the statement that needs the memory,
-/// is aborted, and none of its writes is visible. FR-LIM-005: a long
-/// reader holds old versions while statements replace large values; the
-/// statement that needs memory beyond the cap fails with 51N72, and the
-/// reader still reads its snapshot. The accountant never exceeds the cap.
+/// is aborted, and none of its writes is visible. FR-LIM-005 (rmp #77): a
+/// long reader keeps old versions while statements replace large values
+/// until the old versions take more than the cap; they are version entries
+/// on disk, so no statement fails, and the reader still reads its
+/// snapshot. The accountant never exceeds the cap. Until rmp #77 the
+/// statement that needed memory for old versions beyond the cap failed
+/// with 51N72.
 #[test]
-fn writes_and_old_versions_at_the_cap_fail_with_51n72() {
+fn writes_at_the_cap_fail_with_51n72_and_old_versions_beyond_it_fail_nothing() {
     both(|| async {
         const SMALL: u64 = 8 << 20;
         let d = graph_dir();
@@ -411,16 +414,16 @@ fn writes_and_old_versions_at_the_cap_fail_with_51n72() {
             .await
             .unwrap();
         assert_eq!(read_zeros(&rt).await, Some(vec![Value::Int(40)]));
-        let mut failure = None;
-        for round in 1..200u32 {
+        let mut replaced = 0u64;
+        let mut round = 0u32;
+        while replaced <= SMALL + SMALL / 4 {
+            round += 1;
             let c = char::from_digit(round % 10, 10).unwrap();
-            if let Err(e) = rows_with(&s, "MATCH (n:V) SET n.s = $s", param("s", big(c))).await {
-                failure = Some(e);
-                break;
-            }
+            rows_with(&s, "MATCH (n:V) SET n.s = $s", param("s", big(c)))
+                .await
+                .unwrap_or_else(|e| panic!("round {round}: {e}"));
+            replaced += 40 * 20_000;
         }
-        let e = failure.expect("the cap was never reached");
-        assert_eq!(e.code(), "51N72", "{e}");
         assert_eq!(
             read_zeros(&rt).await,
             Some(vec![Value::Int(40)]),

@@ -47,46 +47,48 @@ fn leaves(e: &Engine, t: Tree) -> Vec<Vec<(Vec<u8>, Stamps)>> {
     out
 }
 
-/// An old version a running snapshot needs is never freed; once that
-/// transaction ends, a pass frees it and the accountant returns exactly
-/// its bytes.
+/// An old version a running snapshot needs is never removed; once that
+/// transaction ends, a pass removes its version entry (TS-06), with the
+/// overflow chain it owns, and the integrity check passes after each pass.
 #[test]
-fn an_old_version_is_kept_while_a_snapshot_needs_it_and_freed_after() {
+fn an_old_version_is_kept_while_a_snapshot_needs_it_and_removed_after() {
     let (_d, e) = db();
     let t = tree(&e);
     pause_gc(&e);
-    commit_puts(&e, t, &[(b"k", b"v1")]);
+    let big = vec![1u8; 5000];
+    commit_puts(&e, t, &[(b"k", &big)]);
     let mut r = e.begin(Isolation::Snapshot).unwrap();
     commit_puts(&e, t, &[(b"k", b"v2")]);
-    let versions = &e.core().mvcc.versions;
-    assert_eq!(versions.len(), 1);
-    let held = versions.bytes();
-    assert!(held > 0);
+    assert_eq!(version_entries(&e), 1);
+    let free = free_pages(&e).len();
     for _ in 0..3 {
         let p = gc(&e);
-        assert_eq!(p.versions, 0);
+        assert_eq!(p.removed, 0);
         assert!(p.horizon <= r.snapshot());
-        assert_eq!(r.get(t, b"k").unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(r.get(t, b"k").unwrap(), Some(big.clone()));
+        check(&e);
     }
     r.commit().unwrap();
-    let before = e.accountant().used();
-    assert_eq!(gc(&e).versions, 1);
-    assert_eq!(versions.len(), 0);
-    assert_eq!(versions.bytes(), 0);
-    assert_eq!(before - e.accountant().used(), held);
+    assert_eq!(gc(&e).removed, 1);
+    assert_eq!(version_entries(&e), 0);
+    // The value's chain, 5 000 bytes in one overflow page, is free again.
+    assert_eq!(free_pages(&e).len(), free + 1);
+    check(&e);
+    assert_eq!(read(&e, t, b"k"), Some(b"v2".to_vec()));
 }
 
 /// The collector's thread runs a pass after commits: with no snapshot left,
-/// the old version a commit created is freed without a pass by the test.
+/// the version entry a commit created is removed without a pass by the
+/// test.
 #[test]
-fn the_collector_frees_old_versions_after_commits() {
+fn the_collector_removes_old_versions_after_commits() {
     let (_d, e) = db();
     let t = tree(&e);
     commit_puts(&e, t, &[(b"k", b"v1")]);
     commit_puts(&e, t, &[(b"k", b"v2")]);
     // Woken by the commits; polled without timing.
-    crate::test_support::wait_until("the collector frees the old version", || {
-        e.core().mvcc.versions.len() == 0
+    crate::test_support::wait_until("the collector removes the old version", || {
+        version_entries(&e) == 0
     });
     assert_eq!(read(&e, t, b"k"), Some(b"v2".to_vec()));
 }
@@ -521,7 +523,9 @@ fn freeing_a_dropped_tree_twice_in_one_batch_frees_its_pages_once() {
 
 /// A key deleted, then put again, is kept by the pass that finds its old
 /// delete stamp queued (audit Round A, M11): the pass removes an entry
-/// only if it still carries a delete stamp at or below the horizon.
+/// only if it still carries a delete stamp at or below the horizon. The
+/// put kept the deleted entry as a version entry (TS-06, rmp #77), which
+/// the same pass removes.
 #[test]
 fn a_key_put_again_after_its_delete_survives_the_pass() {
     let (_d, e) = db();
@@ -532,9 +536,11 @@ fn a_key_put_again_after_its_delete_survives_the_pass() {
     tx.delete(t, b"k").unwrap();
     tx.commit().unwrap();
     commit_puts(&e, t, &[(b"k", b"2")]);
-    assert_eq!(e.core().mvcc.gc().deleted.len(), 1);
+    assert_eq!(e.core().mvcc.gc().deleted.len(), 2);
+    assert_eq!(version_entries(&e), 1);
     let p = gc(&e);
-    assert_eq!(p.removed, 0);
+    assert_eq!(p.removed, 1);
+    assert_eq!(version_entries(&e), 0);
     assert_eq!(read(&e, t, b"k"), Some(b"2".to_vec()));
     check(&e);
 }

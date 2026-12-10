@@ -18,7 +18,6 @@ mod index {
     use crate::tx::Isolation;
     use crate::tx::conflict::WriteKeys;
     use crate::tx::tests::{db, pause_gc, reopen, until_waiting};
-    use crate::tx::versions::version_bytes;
     use crate::types::spatial::Srid;
     use crate::types::total_cmp;
 
@@ -2639,12 +2638,13 @@ mod index {
         assert_queries_after_writers(&e, &k, &[id]);
     }
 
-    /// As above, for the before-images of the index entries a commit puts
-    /// again over a delete-stamped entry (TS-14): the pool evicts for them.
-    /// Measured with `accountant.try_reserve` at that step (2026-10-08):
-    /// the commit fails with `MemoryLimit { requested: 113 }`.
+    /// As above, for a commit that puts index entries again over
+    /// delete-stamped entries: it keeps each replaced entry as a version
+    /// entry on disk (TS-06, rmp #77), reserves nothing for it, and
+    /// commits on a full cache. Until rmp #77 it reserved a before-image
+    /// for each, for which the pool evicted.
     #[test]
-    fn a_commit_that_puts_index_entries_again_on_a_full_cache_evicts_for_their_before_images() {
+    fn a_commit_that_puts_index_entries_again_on_a_full_cache_commits() {
         let (_d, e, k, id) = small_cap_db();
         let nodes = deleted_at_one(&e, &k);
         fill_cache(&e, &k);
@@ -2657,9 +2657,11 @@ mod index {
 
     /// The memory cap still holds at both steps: when the pool has too
     /// little left to evict, a commit fails at the step that reserves the
-    /// write keys of its index entries, or at a before-image of an index
-    /// entry put again, with the memory-limit error for exactly those
-    /// bytes, applies nothing, and leaves the database usable. The free
+    /// bytes of its batch or the write keys of its index entries, with the
+    /// memory-limit error for exactly those bytes, applies nothing, and
+    /// leaves the database usable. A commit that puts index entries again
+    /// reserves nothing more: their old versions are version entries on
+    /// disk (TS-06, rmp #77). The free
     /// bytes below count every write key as held until step 6 ends, so Qw
     /// is unbounded here: above Qw, step 5 folds the commit's keys into
     /// summaries and releases most of their charge (TS-15 Summaries).
@@ -2692,10 +2694,11 @@ mod index {
         let at = |v| ids.iter().map(|&n| (n, v)).collect::<Vec<_>>();
         let more = charge(&at(5)) + charge(&at(1));
         assert_ne!(batch, more);
-        let image = version_bytes(&key_of(&e, id, &k, ids[0], 1), 0);
-        // The batch, the write keys and half the before-images free.
-        let free = batch + more + 1000 * image;
-        assert_eq!(commit_with_free(&e, set_p(&e, &k, &ids, 1), free), image);
+        // The batch and half the write keys free.
+        assert_eq!(
+            commit_with_free(&e, set_p(&e, &k, &ids, 1), batch + more / 2),
+            more
+        );
         assert!(!e.core().health.is_unusable());
         assert_queries_after_writers(&e, &k, &[id]);
         set_p(&e, &k, &ids, 1).commit().unwrap();

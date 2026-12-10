@@ -1,6 +1,6 @@
 //! The MVCC state shared by the transactions of one database (TS-14): the
-//! snapshot registries, the old-version store, the committed write-key
-//! sets, the lock table and the work of garbage collection.
+//! snapshot registries, the committed write-key sets, the lock table and
+//! the work of garbage collection.
 //!
 //! **Snapshot registry** (TS-14). A slot registry with the protocol of the
 //! page-reuse registry ([`Readers`]). Every atomic operation, and the store
@@ -28,7 +28,6 @@ use std::collections::VecDeque;
 
 use super::conflict::Committed;
 use super::lock::LockTable;
-use super::versions::Versions;
 use crate::storage::btree::Tree;
 #[cfg(test)]
 use crate::storage::freelist::Registered;
@@ -86,8 +85,6 @@ pub(crate) struct Mvcc {
     pub(crate) snapshots: Readers,
     /// Snapshots of running serializable transactions.
     pub(crate) serializable: Readers,
-    /// The old-version store.
-    pub(crate) versions: Versions,
     /// Committed write-key sets.
     pub(crate) committed: Committed,
     /// The lock table.
@@ -119,7 +116,6 @@ pub(crate) struct Mvcc {
 impl std::fmt::Debug for Mvcc {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Mvcc")
-            .field("versions", &self.versions)
             .field("committed", &self.committed)
             .finish_non_exhaustive()
     }

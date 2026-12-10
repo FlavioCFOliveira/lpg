@@ -4,12 +4,12 @@
 //! `gc_interval` (30 seconds by default, [`crate::storage::engine::Tuning`]),
 //! under the commit latch, never on an unusable database. With the horizon
 //! H, the oldest snapshot ([`super::mvcc::horizon`]), it:
-//! - frees the old versions replaced at or below H ([`super::versions`]);
 //! - frees the write-key sets of commits at or below the oldest snapshot of
 //!   any running serializable transaction, and the summaries whose
 //!   `max_ts` is at or below it ([`super::conflict`], TS-15 Retention);
 //! - removes the entries whose `deleted_ts` is at or below H, which no
-//!   snapshot sees any more, and frees the pages of the trees dropped at or
+//!   snapshot sees any more, version entries (TS-06) among them, with
+//!   their overflow chains, and frees the pages of the trees dropped at or
 //!   below H, as one internal batch that joins the open WAL group without a
 //!   commit timestamp and does not wait for it (TS-09 Members); leaves the
 //!   batch rewrites drop their frozen `created_ts` (TS-06).
@@ -19,7 +19,8 @@
 //! 3115`; `src/flags/general.cpp:105`). PostgreSQL logs pruning as its own
 //! WAL record outside any commit (R-PG `src/backend/access/heap/pruneheap.c:1354-1359`).
 //!
-//! **Work queues.** Commits queue their delete stamps and dropped trees.
+//! **Work queues.** Commits queue their delete stamps, the version entries
+//! they insert and the trees they drop.
 //! A pass that fails after taking its work from the queues, in a read or
 //! in its batch, puts that work back, so a later pass does it.
 //! The queues are in memory: a clean close runs a last pass with no
@@ -44,8 +45,6 @@ use crate::storage::error::Result;
 pub(crate) struct Pass {
     /// The horizon used.
     pub(crate) horizon: u64,
-    /// Old versions freed.
-    pub(crate) versions: usize,
     /// Committed write-key sets and summaries freed.
     pub(crate) write_keys: usize,
     /// Delete-stamped entries removed.
@@ -85,7 +84,6 @@ pub(crate) fn pass(core: &Core) -> Result<Pass> {
     let horizon = mvcc::horizon(&mvcc.snapshots, published);
     let mut out = Pass {
         horizon,
-        versions: mvcc.versions.collect(horizon),
         write_keys: mvcc
             .committed
             .collect(mvcc::horizon(&mvcc.serializable, published)),
@@ -210,10 +208,10 @@ fn remove(
     Ok(Some((removable.len(), frees.len(), seq)))
 }
 
-/// Queues the work a crash may have left: every delete-stamped entry and
-/// every dropped tree, found by scanning the directory and every tree it
-/// lists. Runs once, at the start of the thread, after an open that
-/// recovered from a crash.
+/// Queues the work a crash may have left: every delete-stamped entry,
+/// version entries included, and every dropped tree, found by scanning
+/// the directory and every tree it lists. Runs once, at the start of the
+/// thread, after an open that recovered from a crash.
 ///
 /// # Errors
 ///
@@ -235,7 +233,7 @@ pub(crate) fn seed(core: &Core) -> Result<()> {
             dropped.push((d, t));
             continue;
         }
-        store.scan_prefix_stamped(t, b"", |k, _, st| {
+        store.scan_prefix_all(t, b"", |k, _, st| {
             if st.deleted != 0 {
                 deleted.push((st.deleted, t, Box::<[u8]>::from(k)));
             }

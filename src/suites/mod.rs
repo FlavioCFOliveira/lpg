@@ -90,8 +90,9 @@ fn mount_of(dir: &std::path::Path) -> (String, String) {
 /// The crash oracle of the garbage collector (TS-14, audit Round A N3):
 /// once the reopened database's seed scan has run, a pass with no snapshot
 /// open leaves no entry of any live tree with a delete stamp at or below
-/// its horizon. Entries the seed scan missed would stay forever, since the
-/// commit queues that found them were lost with the process.
+/// its horizon, version entries (TS-06) included. Entries the seed scan
+/// missed would stay forever, since the commit queues that found them
+/// were lost with the process.
 ///
 /// # Panics
 ///
@@ -117,7 +118,7 @@ fn assert_stamps_collected(e: &crate::storage::engine::Engine, what: &str) {
         .unwrap();
     for t in trees {
         store
-            .scan_prefix_stamped(t, b"", |k, _, st| {
+            .scan_prefix_all(t, b"", |k, _, st| {
                 assert!(
                     st.deleted == 0 || st.deleted > pass.horizon,
                     "{what}: tree {} key {k:?} keeps delete stamp {} at or below the horizon {}",
@@ -188,7 +189,7 @@ fn assert_no_stamp_above(e: &crate::storage::engine::Engine, what: &str) {
         .unwrap();
     for t in trees {
         store
-            .scan_prefix_stamped(t, b"", |k, _, st| {
+            .scan_prefix_all(t, b"", |k, _, st| {
                 assert!(
                     st.created <= ts && st.deleted <= ts,
                     "{what}: tree {} key {k:?} stamped {st:?}, above the recovered commit_ts {ts}",

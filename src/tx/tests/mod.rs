@@ -106,16 +106,42 @@ pub(crate) fn all(tx: &mut Transaction, t: Tree) -> Vec<(Vec<u8>, Vec<u8>)> {
     out
 }
 
-/// Every physical entry of `t` with its stamps.
+/// Every physical entry of `t` with its stamps, version entries (TS-06)
+/// included.
 pub(crate) fn raw(e: &Engine, t: Tree) -> Vec<(Vec<u8>, Vec<u8>, Stamps)> {
     let mut out = Vec::new();
     e.store()
-        .scan_prefix_stamped(t, b"", |k, v, s| {
+        .scan_prefix_all(t, b"", |k, v, s| {
             out.push((k.to_vec(), v.to_vec(), s));
             true
         })
         .unwrap();
     out
+}
+
+/// The version entries (TS-06) of every live tree of the database.
+pub(crate) fn version_entries(e: &Engine) -> usize {
+    use crate::storage::btree::decode_directory_entry;
+    let store = e.store();
+    let mut trees = Vec::new();
+    store
+        .scan_prefix(DIRECTORY, b"", |k, v| {
+            if let (Ok(id), Some((root, 0))) = (<[u8; 8]>::try_from(k), decode_directory_entry(v)) {
+                trees.push(Tree::new(u64::from_be_bytes(id), root));
+            }
+            true
+        })
+        .unwrap();
+    let mut n = 0;
+    for t in trees {
+        store
+            .scan_prefix_all(t, b"", |_, _, st| {
+                n += usize::from(st.version);
+                true
+            })
+            .unwrap();
+    }
+    n
 }
 
 /// Waits, without timing, until `n` lock requests wait; panics after

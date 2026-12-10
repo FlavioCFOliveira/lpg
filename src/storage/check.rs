@@ -18,7 +18,9 @@
 //!   order with the right-most page linking nowhere, and overflow chains.
 //!   These are PostgreSQL amcheck's invariants (R-PG
 //!   `contrib/amcheck/verify_nbtree.c`: item order, high key, parent key
-//!   against child high key, sibling links).
+//!   against child high key, sibling links). Each version entry has a
+//!   delete stamp and follows the current entry of its base key (TS-06
+//!   Version entries).
 //! - **Membership.** Every page below the page count is in exactly one of:
 //!   page 0, a tree, the free list (trunk or listed page), the record of a
 //!   bulk build (pages it owns that no tree uses,
@@ -37,7 +39,7 @@
 
 use super::btree::bulk::{decode_build_key, decode_ranges};
 use super::btree::node::{self, NONE, Value};
-use super::btree::{DIRECTORY, Store, Tree};
+use super::btree::{DIRECTORY, Store, Tree, version_base};
 use super::datafile::Header;
 use super::error::{Error, Result};
 use super::freelist::{Cursors, decode_trunk};
@@ -106,6 +108,9 @@ struct Checker<'s, 'e> {
     report: Report,
     bad_checksum: bool,
     buf: Vec<u8>,
+    /// The key of the last entry, not a version entry, of the tree being
+    /// checked, in key order: the base key its version entries follow.
+    base: Option<Vec<u8>>,
 }
 
 /// Per-level state of a tree walk: the last page seen and its right link.
@@ -264,6 +269,7 @@ impl Checker<'_, '_> {
         }
         let height = u32::from(node::level(&self.buf)) + 1;
         stats.height = height;
+        self.base = None;
         let mut last: LevelLast = vec![None; height as usize];
         let from = format!("the directory entry of tree {}", tree.id());
         self.visit(
@@ -356,7 +362,26 @@ impl Checker<'_, '_> {
         if level == 0 {
             let mut chains = Vec::new();
             let mut collected = Vec::new();
+            // Version entries (TS-06, TS-12): each has a delete stamp and
+            // follows the current entry of its base key.
+            let mut versions_bad = Vec::new();
+            let base = &mut self.base;
             match node::leaf_entries(&page, |_, e| {
+                if e.stamps.version {
+                    if e.stamps.deleted == 0 {
+                        versions_bad.push(format!("version entry {:?} has no delete stamp", e.key));
+                    }
+                    if base.is_none() || base.as_deref() != version_base(e.key) {
+                        versions_bad.push(format!(
+                            "version entry {:?} has no current entry for its base key",
+                            e.key
+                        ));
+                    }
+                } else {
+                    let b = base.get_or_insert_with(Vec::new);
+                    b.clear();
+                    b.extend_from_slice(e.key);
+                }
                 keys.push(e.key.to_vec());
                 match e.value {
                     Value::Overflow { len, first } => chains.push((len, first)),
@@ -378,6 +403,9 @@ impl Checker<'_, '_> {
                         + node::high_key(&page).map_or(0, <[u8]>::len)
                         + v.used_bytes()) as u64;
                 }
+            }
+            for msg in versions_bad {
+                self.problem(format!("{here}: {msg}"));
             }
             if let Some(c) = collect.as_deref_mut() {
                 c.extend(collected);
@@ -496,6 +524,7 @@ impl Store<'_> {
             },
             bad_checksum: false,
             buf: vec![0u8; PAGE_SIZE],
+            base: None,
         };
         if let Some(h) = c.check_header(st.free_cursors(), st.next_tree_id())? {
             c.check_free_list(&h, self.applied())?;

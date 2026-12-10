@@ -16,12 +16,13 @@
 //! 5. **Register the write-key set** (TS-15 Write keys), folded into
 //!    summaries above Qw (TS-15 Summaries).
 //! 6. **Apply** the batch built from the write set, every entry stamped
-//!    with `commit_ts` (TS-06 Stamps). Before any page changes, the
-//!    before-image of each replaced entry moves into the old-version store,
-//!    into memory reserved when the write entered the write set (TS-14), so
-//!    a reader that finds the page changed finds the version. A failure is
-//!    undone ([`crate::storage::btree::Store::apply_batch`]), and the undo
-//!    also removes the versions and withdraws the write keys.
+//!    with `commit_ts` (TS-06 Stamps). Each put over an existing entry
+//!    first keeps that entry as a version entry in the same tree, then
+//!    overwrites it (TS-06 Version entries, apply order), so a reader whose
+//!    snapshot is older always finds a visible entry. A failure is undone
+//!    ([`crate::storage::btree::Store::apply_batch`]): the version entries
+//!    are page changes, restored with the pages; the undo also withdraws
+//!    the write keys.
 //! 7. **Join** the open WAL group, then release the latch.
 //! 8. **Wait** until the group is durable (FR-TX-002).
 //! 9. **Publish**: the WAL writer publishes each group's timestamps once the
@@ -31,15 +32,14 @@
 //! Snapshot-isolation transactions run every step except 4.
 //!
 //! Without the transaction layer, a commit's input is the whole batch, and
-//! it runs steps 2, 3 and 6-9 only, with no before-images (TS-16 Batch):
-//! [`Engine::commit`], used by the storage tests and the bulk build.
+//! it runs steps 2, 3 and 6-9 only (TS-16 Batch): [`Engine::commit`], used
+//! by the storage tests and the bulk build.
 
 use std::time::Instant;
 
 use crate::sync::atomic::{AtomicU64, Ordering};
 
 use super::conflict::WriteKeys;
-use super::versions::version_bytes;
 use super::{Isolation, Transaction};
 use crate::catalog::Effects;
 use crate::index::Derived;
@@ -410,9 +410,7 @@ impl Engine {
             mvcc.committed
                 .register(ts, WriteKeys::new(keys), key_charge, core.accountant.cap());
             // Step 6.
-            let r = self.apply_transaction(
-                store, st, wal, tx, charge, ts, &dir_keys, &derived, &install,
-            );
+            let r = self.apply_transaction(store, st, wal, tx, ts, &dir_keys, &derived, &install);
             if r.is_err() {
                 mvcc.committed.withdraw(ts);
             }
@@ -421,11 +419,11 @@ impl Engine {
         Ok(committed.commit_ts)
     }
 
-    /// TS-16 step 6 of transaction `tx` at `ts`, under the latch: moves the
-    /// before-images into the old-version store, with bytes from `charge`
-    /// reserved when the writes entered the write set; applies the stamped
-    /// batch; queues the delete stamps and dropped trees for garbage
-    /// collection. Undone on failure.
+    /// TS-16 step 6 of transaction `tx` at `ts`, under the latch: applies
+    /// the stamped batch, which keeps a version entry of each entry a put
+    /// replaces (TS-06 Version entries); queues the delete stamps, the
+    /// version entries and the dropped trees for garbage collection. Undone
+    /// on failure.
     #[expect(
         clippy::too_many_arguments,
         reason = "the latched state and the transaction's batch"
@@ -436,7 +434,6 @@ impl Engine {
         st: &mut WriteState,
         wal: &Wal,
         tx: &Transaction,
-        charge: &mut Reservation,
         ts: u64,
         dir_keys: &[[u8; 8]],
         derived: &Derived,
@@ -444,81 +441,6 @@ impl Engine {
     ) -> Result<()> {
         let core = self.core();
         let mvcc = &core.mvcc;
-        // The before-images, before any page changes.
-        let mut pushed: Vec<(u64, &[u8])> = Vec::new();
-        let mut value = Vec::new();
-        let mut r = Ok(());
-        for ((tree, key), p) in &tx.writes {
-            if p.value.is_none() || p.tree.is_pending() {
-                // A delete is a stamp: the page keeps the value, which older
-                // snapshots read there. A tree this commit creates holds no
-                // entry yet.
-                continue;
-            }
-            let stamps = match store.get_stamped(p.tree, key, &mut value) {
-                Ok(Some(stamps)) => stamps,
-                // A creation: its before-image is "absent".
-                Ok(None) => continue,
-                Err(e) => {
-                    r = Err(e);
-                    break;
-                }
-            };
-            let bytes = version_bytes(key, value.len());
-            let mut c = charge.split(bytes);
-            if c.bytes() < bytes {
-                // Reserved at write time for the entry the snapshot saw; the
-                // locks keep it unchanged, so this is not expected, but a
-                // shortfall is reserved, never ignored.
-                let more = bytes - c.bytes();
-                match core.pool.reserve(more) {
-                    Ok(extra) => c.absorb(extra),
-                    Err(e) => {
-                        r = Err(e);
-                        break;
-                    }
-                }
-            }
-            mvcc.versions
-                .push(*tree, key, std::mem::take(&mut value), stamps, ts, c);
-            pushed.push((*tree, key));
-        }
-        // The before-images of the index entries this commit puts again
-        // over a delete-stamped entry (TS-14); their memory is reserved
-        // now, since the write set did not hold them.
-        if r.is_ok() {
-            for w in &derived.writes {
-                if w.value.is_none() || w.stamp == 0 {
-                    continue;
-                }
-                let stamps = match store.get_stamped(w.tree, &w.key, &mut value) {
-                    Ok(Some(stamps)) => stamps,
-                    Ok(None) => continue,
-                    Err(e) => {
-                        r = Err(e);
-                        break;
-                    }
-                };
-                let bytes = version_bytes(&w.key, value.len());
-                // The pool evicts before it refuses (TS-08).
-                let c = match core.pool.reserve(bytes) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        r = Err(e);
-                        break;
-                    }
-                };
-                mvcc.versions.push(
-                    w.tree.id(),
-                    &w.key,
-                    std::mem::take(&mut value),
-                    stamps,
-                    ts,
-                    c,
-                );
-                pushed.push((w.tree.id(), &w.key));
-            }
-        }
         let dir_values: Vec<[u8; 16]> = tx
             .drops
             .iter()
@@ -526,58 +448,50 @@ impl Engine {
             .collect();
         // The catalog-cache and statistics changes of this commit, read from
         // the committed state before any page changes (TS-17).
-        let r = r.and_then(|()| Effects::of(core, store, tx, &derived.stats));
-        let r = r.and_then(|effects| {
-            // Leaves this batch rewrites drop the stamps every snapshot
-            // sees (TS-14).
-            let horizon = super::mvcc::horizon(&mvcc.snapshots, core.wal.progress.published_ts());
-            st.set_freeze_horizon(horizon);
-            let mut batch = batch_of(tx, ts, dir_keys, &dir_values);
-            batch.extend(derived.writes.iter().map(|w| Write {
-                tree: w.tree,
-                key: &w.key,
-                value: w.value.as_deref(),
-                stamp: w.stamp,
-            }));
-            // A fast initial load's trees are hidden from older snapshots
-            // before the batch changes a page (TS-26 step 6, Catalog
-            // version; `catalog::Loaded::mark`).
-            let marks = core.catalog.loaded.mark(&tx.loaded_trees, ts);
-            let r = store
-                .apply_batch_installing(st, Some(wal), &batch, &tx.created, install)
-                .map(drop);
-            if r.is_err() {
-                core.catalog.loaded.restore(marks);
-            }
-            st.set_freeze_horizon(0);
-            r.map(|()| effects)
-        });
-        match r {
-            Ok(effects) => {
-                effects.publish(core);
-                let mut q = mvcc.gc();
-                for ((_, key), p) in &tx.writes {
-                    if p.value.is_none() {
-                        q.deleted.push_back((ts, p.tree, key.as_slice().into()));
-                    }
-                }
-                for w in &derived.writes {
-                    if w.value.is_none() && w.stamp != 0 {
-                        q.deleted.push_back((ts, w.tree, w.key.as_slice().into()));
-                    }
-                }
-                for t in &tx.drops {
-                    q.dropped.push_back((ts, *t));
-                }
-                Ok(())
-            }
-            Err(e) => {
-                for (tree, key) in pushed.iter().rev() {
-                    mvcc.versions.undo(*tree, key, ts);
-                }
-                Err(e)
+        let effects = Effects::of(core, store, tx, &derived.stats)?;
+        // Leaves this batch rewrites drop the stamps every snapshot sees
+        // (TS-14).
+        let horizon = super::mvcc::horizon(&mvcc.snapshots, core.wal.progress.published_ts());
+        st.set_freeze_horizon(horizon);
+        let mut batch = batch_of(tx, ts, dir_keys, &dir_values);
+        batch.extend(derived.writes.iter().map(|w| Write {
+            tree: w.tree,
+            key: &w.key,
+            value: w.value.as_deref(),
+            stamp: w.stamp,
+        }));
+        // A fast initial load's trees are hidden from older snapshots before
+        // the batch changes a page (TS-26 step 6, Catalog version;
+        // `catalog::Loaded::mark`).
+        let marks = core.catalog.loaded.mark(&tx.loaded_trees, ts);
+        let r = store
+            .apply_batch_installing(st, Some(wal), &batch, &tx.created, install)
+            .map(drop);
+        st.set_freeze_horizon(0);
+        if let Err(e) = r {
+            core.catalog.loaded.restore(marks);
+            return Err(e);
+        }
+        effects.publish(core);
+        let versions = st.take_versions();
+        let mut q = mvcc.gc();
+        for ((_, key), p) in &tx.writes {
+            if p.value.is_none() {
+                q.deleted.push_back((ts, p.tree, key.as_slice().into()));
             }
         }
+        for w in &derived.writes {
+            if w.value.is_none() && w.stamp != 0 {
+                q.deleted.push_back((ts, w.tree, w.key.as_slice().into()));
+            }
+        }
+        // Each version entry is delete-stamped: collected like any other
+        // delete-stamped entry, with its overflow chain.
+        q.deleted.extend(versions);
+        for t in &tx.drops {
+            q.dropped.push_back((ts, *t));
+        }
+        Ok(())
     }
 }
 

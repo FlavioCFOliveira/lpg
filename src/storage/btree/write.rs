@@ -30,7 +30,7 @@ use std::collections::HashSet;
 
 use super::bulk::{Install, build_key, encode_ranges};
 use super::node::{
-    self, Applied, Change, Edit, MAX_INLINE, NONE, OVERFLOW_CAP, Place, Stamps, Value,
+    self, Applied, Change, Edit, Found, MAX_INLINE, NONE, OVERFLOW_CAP, Place, Stamps, Value,
 };
 use super::{
     DIRECTORY, Keys, LogState, NewTree, PageWriter, Saved, Scratch, Step, Store, Tree, Undo, Write,
@@ -373,15 +373,9 @@ impl Store<'_> {
                 };
                 let w = Write { tree, ..*w };
                 match (w.value, w.stamp) {
-                    (Some(v), created) => a.put_stamped(
-                        w.tree,
-                        w.key,
-                        v,
-                        Stamps {
-                            created,
-                            deleted: 0,
-                        },
-                    )?,
+                    (Some(v), created) => {
+                        a.put_stamped(w.tree, w.key, v, Stamps::new(created, 0))?;
+                    }
                     (None, 0) => a.delete(w.tree, w.key)?,
                     (None, deleted) => a.restamp(w.tree, w.key, deleted)?,
                 }
@@ -412,6 +406,7 @@ impl Store<'_> {
         };
         st.free.begin();
         st.undo.clear();
+        st.versions.clear();
         let WriteState {
             free,
             next_tree_id,
@@ -420,6 +415,7 @@ impl Store<'_> {
             log,
             fence,
             freeze,
+            versions,
         } = st;
         let r = {
             let mut a = Apply {
@@ -438,6 +434,7 @@ impl Store<'_> {
                 store: *self,
                 fence,
                 freeze: *freeze,
+                versions: &mut *versions,
             };
             body(&mut a).and_then(|()| a.finish())
         };
@@ -495,6 +492,8 @@ impl Store<'_> {
                 log.group.rollback(group_mark);
                 extend_fence(fence, batch, &undo.taken);
                 undo.clear();
+                // The undo restored the pages that held them.
+                versions.clear();
                 // The fence's batch number: readers registered from now on
                 // started after the undo.
                 self.trees.applied.store(batch, Ordering::SeqCst);
@@ -625,6 +624,8 @@ pub(super) struct Apply<'a> {
     /// A leaf this batch rewrites drops every `created_ts` at or below it
     /// ([`super::WriteState::freeze`]).
     freeze: u64,
+    /// The version entries this batch inserts ([`super::WriteState::versions`]).
+    versions: &'a mut Vec<(u64, Tree, Box<[u8]>)>,
 }
 
 impl<'a> Apply<'a> {
@@ -914,6 +915,13 @@ impl<'a> Apply<'a> {
     }
 
     /// Puts `value` under `key` in `tree` with `stamps`.
+    ///
+    /// A stamped put, whose `created_ts` is the commit timestamp `c`, over
+    /// an existing entry keeps that entry as a version entry (TS-06
+    /// Version entries, design D1), in this order: it reads the current
+    /// entry, inserts the version entry, then overwrites the current entry
+    /// ([`Apply::keep_version`]). The version entry takes over the replaced
+    /// value's overflow chain, which is therefore not freed here.
     pub(super) fn put_stamped(
         &mut self,
         tree: Tree,
@@ -933,6 +941,23 @@ impl<'a> Apply<'a> {
             },
             None => Value::Inline(value),
         };
+        let kept = if stamps.created != 0 {
+            self.keep_version(tree, key, stamps.created)?
+        } else {
+            None
+        };
+        #[cfg(test)]
+        if kept.is_some()
+            && let Some(hook) = self
+                .store
+                .trees
+                .after_version
+                .lock()
+                .unwrap_or_else(crate::sync::PoisonError::into_inner)
+                .as_ref()
+        {
+            hook(&self.store, tree, key);
+        }
         self.descend(tree, key)?;
         let leaf = self.s.path.last().expect("path holds the leaf").page;
         let (applied, _) = self.change_leaf(key, Change::Put(stored, stamps))?;
@@ -941,8 +966,95 @@ impl<'a> Apply<'a> {
             Applied::Full => self.split_apply(tree, key, Change::Put(stored, stamps))?,
             Applied::NotFound => return Err(self.corrupt(leaf, "a put found nothing to apply")),
         };
-        if let Some(f) = freed {
-            self.free_overflow(f)?;
+        match kept {
+            // The version entry owns the chain now.
+            Some(chain) if chain == freed => {}
+            Some(_) => {
+                return Err(self.corrupt(leaf, "the replaced entry changed under the latch"));
+            }
+            None => {
+                if let Some(f) = freed {
+                    self.free_overflow(f)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Steps 1 and 2 of the apply order of a stamped put of `key` in
+    /// `tree` by the commit at `c` (TS-06 Version entries): reads the
+    /// current entry and, if there is one, inserts its version entry, key
+    /// `key ‖ BE64(u64::MAX − c)`, with its value or overflow reference
+    /// and stamps `(created, deleted)`: its own delete stamp if it has one,
+    /// else `c`. A concurrent reader with a snapshot below `c` finds a
+    /// visible entry at every point: the current entry until step 3
+    /// overwrites it, the version entry after (PostgreSQL likewise
+    /// inserts the new tuple before it sets the old one's `xmax`, R-PG
+    /// `src/backend/access/heap/heapam.c:4234-4242`, `heap_update`).
+    /// Returns `None` if `key` has no entry, else `Some` of the overflow
+    /// chain the version entry took over.
+    fn keep_version(&mut self, tree: Tree, key: &[u8], c: u64) -> Result<Option<Option<u64>>> {
+        self.descend(tree, key)?;
+        let leaf = self.s.path.last().expect("path holds the leaf").page;
+        let (chain, len, stamps) = {
+            let pin = self.pw.fetch(leaf)?;
+            let g = pin.read()?;
+            let Some(found) = node::leaf_get(&g, key, &mut self.s.key) else {
+                return Err(self.corrupt(leaf, "malformed leaf"));
+            };
+            match found {
+                Found::Miss => return Ok(None),
+                Found::Hit(Value::Inline(v), st) => {
+                    self.s.old.clear();
+                    self.s.old.extend_from_slice(v);
+                    (None, 0, st)
+                }
+                Found::Hit(Value::Overflow { len, first }, st) => (Some(first), len, st),
+            }
+        };
+        if stamps.version {
+            return Err(self.corrupt(leaf, "a version entry under a base key"));
+        }
+        let vst = Stamps {
+            created: stamps.created,
+            deleted: if stamps.deleted != 0 {
+                stamps.deleted
+            } else {
+                c
+            },
+            version: true,
+        };
+        let vkey = super::version_key(key, c);
+        let old = std::mem::take(&mut self.s.old);
+        let value = match chain {
+            Some(first) => Value::Overflow { len, first },
+            None => Value::Inline(&old),
+        };
+        let r = self.insert_new(tree, &vkey, value, vst);
+        self.s.old = old;
+        r?;
+        self.versions.push((vst.deleted, tree, vkey.into()));
+        Ok(Some(chain))
+    }
+
+    /// Inserts `key`, absent from `tree`, with `value` and `stamps`.
+    fn insert_new(
+        &mut self,
+        tree: Tree,
+        key: &[u8],
+        value: Value<'_>,
+        stamps: Stamps,
+    ) -> Result<()> {
+        self.descend(tree, key)?;
+        let leaf = self.s.path.last().expect("path holds the leaf").page;
+        let (applied, _) = self.change_leaf(key, Change::Put(value, stamps))?;
+        let freed = match applied {
+            Applied::Done(freed) => freed,
+            Applied::Full => self.split_apply(tree, key, Change::Put(value, stamps))?,
+            Applied::NotFound => return Err(self.corrupt(leaf, "a put found nothing to apply")),
+        };
+        if freed.is_some() {
+            return Err(self.corrupt(leaf, "a version entry existed already"));
         }
         Ok(())
     }

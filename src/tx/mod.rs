@@ -12,17 +12,19 @@
 //!   registered with the protocol of `mvcc` (TS-14 Snapshot registry).
 //! - **Reads** merge the write set over the snapshot. A page entry is
 //!   visible when its `created_ts` is at or below the snapshot and its
-//!   `deleted_ts` is absent or above it; an entry created after the
-//!   snapshot is replaced by the newest older version in the old-version
-//!   store (`versions`), if any (TS-14).
+//!   `deleted_ts` is absent or above it. Of the entries of one key, the
+//!   current entry and then its version entries from newest to oldest,
+//!   the first visible one is read (TS-06 Version entries, TS-14 Old
+//!   versions; `Store::get_visible`, `Store::scan_range_visible`).
 //! - **Writes** take an X lock on the key and an S lock on its tree (TS-15
 //!   Lock table), waiting while another transaction holds a conflicting
 //!   lock (FR-TX-005). Once the lock is held, an entry changed after the
 //!   snapshot fails the write with `Error::Serialization` (TS-15
-//!   Write-write rule). Each write reserves its bytes, its before-image,
-//!   its write key and its lock entries from the memory accountant (TS-14);
-//!   a refused reservation fails the operation with
-//!   `Error::MemoryLimit` (FR-LIM-005, FR-LIM-007).
+//!   Write-write rule). Each write reserves its bytes, its write key and
+//!   its lock entries from the memory accountant (TS-14); a refused
+//!   reservation fails the operation with `Error::MemoryLimit`
+//!   (FR-LIM-007). The old version a write replaces is kept on disk, as a
+//!   version entry, and reserves nothing (FR-LIM-005).
 //! - **Failures** of an operation with `Error::Serialization`,
 //!   `Error::Deadlock` or `Error::MemoryLimit` abort the transaction:
 //!   its locks are released at once, and every later operation fails with
@@ -49,7 +51,6 @@ pub(crate) mod conflict;
 pub(crate) mod gc;
 pub(crate) mod lock;
 pub(crate) mod mvcc;
-pub(crate) mod versions;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -58,7 +59,6 @@ use std::collections::{BTreeMap, HashMap};
 
 use conflict::{Interval, ReadSet, WriteKeys};
 use lock::{Granted, Mode, Resource, TxId};
-use versions::{Older, version_bytes, visible};
 
 use crate::storage::btree::{DIRECTORY, Keys, MAX_KEY, NewTree, Tree};
 use crate::storage::engine::Engine;
@@ -141,7 +141,7 @@ pub(crate) struct Transaction {
     /// commit: snapshots older than the commit read them empty (TS-26
     /// step 6, [`crate::catalog::Loaded`]).
     pub(crate) loaded_trees: Vec<u64>,
-    /// The memory of the write set, before-images, write keys and lock
+    /// The memory of the write set, write keys and lock
     /// entries (TS-14).
     pub(crate) charge: Option<Reservation>,
     trees: HashMap<u64, TreeUse>,
@@ -470,14 +470,13 @@ impl Transaction {
             },
             mode,
         )?;
-        self.unchanged(tree, key).map(drop)
+        self.unchanged(tree, key)
     }
 
     /// The write-write rule for `key` of `tree`, whose lock is held: fails
     /// the transaction with [`Error::Serialization`] if the committed entry
-    /// was created or delete-stamped after the snapshot. Returns the
-    /// committed entry's value length, if any.
-    fn unchanged(&mut self, tree: Tree, key: &[u8]) -> Result<Option<usize>> {
+    /// was created or delete-stamped after the snapshot.
+    fn unchanged(&mut self, tree: Tree, key: &[u8]) -> Result<()> {
         let mut v = Vec::new();
         let stamps = match self.engine.store().get_stamped(tree, key, &mut v) {
             Ok(s) => s,
@@ -488,7 +487,7 @@ impl Transaction {
         {
             return Err(self.fail(Error::Serialization));
         }
-        Ok(stamps.map(|_| v.len()))
+        Ok(())
     }
 
     /// Takes `res` in `mode`, reserving the lock entry (TS-14, TS-08).
@@ -518,20 +517,14 @@ impl Transaction {
             return Ok(None);
         };
         self.entries_read += 1;
-        Ok(match visible(stamps, self.snapshot) {
-            Some(true) => Some(v),
-            Some(false) => None,
-            None => match self
-                .engine
-                .core()
-                .mvcc
-                .versions
-                .find(tree.id(), key, self.snapshot)
-            {
-                Older::Value(v) => Some(v),
-                Older::Absent => None,
-            },
-        })
+        if stamps.created <= self.snapshot {
+            return Ok(stamps.visible_at(self.snapshot).then_some(v));
+        }
+        // Created after the snapshot: the version entries that follow it.
+        match store.get_visible(tree, key, self.snapshot, &mut v) {
+            Ok(found) => Ok(found.map(|_| v)),
+            Err(e) => Err(self.fail(e)),
+        }
     }
 
     /// The value of `key` in `tree` at the snapshot, with this
@@ -625,34 +618,21 @@ impl Transaction {
         self.active()?;
         self.use_tree(tree, false)?;
         // Committed entries visible at the snapshot, copied first: the scan
-        // calls back without page latches, and the old-version store is
-        // read for entries newer than the snapshot.
+        // calls back without page latches. For each key it takes the
+        // current entry or the version entry the snapshot sees.
         let mut committed: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
-        let core = self.engine.core();
         let s = self.snapshot;
-        let mut delivered = 0u64;
         let r = if tree.is_pending() || self.hidden(tree.id()) {
-            Ok(())
+            Ok(0)
         } else {
             self.engine
                 .store()
-                .scan_range_stamped(tree, lo, hi, |k, v, st| {
-                    delivered += 1;
-                    let value = match visible(st, s) {
-                        Some(true) => Some(v.to_vec()),
-                        Some(false) => None,
-                        None => match core.mvcc.versions.find(tree.id(), k, s) {
-                            Older::Value(v) => Some(v),
-                            Older::Absent => None,
-                        },
-                    };
-                    if let Some(v) = value {
-                        committed.push((k.to_vec(), Some(v)));
-                    }
+                .scan_range_visible(tree, lo, hi, s, |k, v, _| {
+                    committed.push((k.to_vec(), Some(v.to_vec())));
                     committed.len() < limit
                 })
         };
-        self.entries_read += delivered;
+        let r = r.map(|passed| self.entries_read += passed);
         if let Err(e) = r {
             return Err(self.fail(e));
         }
@@ -733,7 +713,7 @@ impl Transaction {
         let first = !self.writes.contains_key(&(tree.id(), key.to_vec()));
         if first && tree.is_pending() {
             // A tree this transaction creates: no other transaction can
-            // see it, and its entries have no before-image.
+            // see it, and its entries replace none.
             self.reserve(WriteKeys::charge_of(key))?;
         } else if first {
             self.lock(
@@ -746,11 +726,11 @@ impl Transaction {
             // The write-write rule (TS-15): with the lock held, no other
             // transaction can change the entry; one that changed it after
             // the snapshot has committed and published.
-            let committed = self.unchanged(tree, key)?;
-            // The before-image this write will move into the old-version
-            // store, and its write key (TS-14).
-            let before = committed.map_or(0, |len| version_bytes(key, len));
-            self.reserve(before + WriteKeys::charge_of(key))?;
+            self.unchanged(tree, key)?;
+            // Its write key (TS-14). The version entry the commit keeps of
+            // the replaced entry is on disk and reserves nothing (TS-06
+            // Version entries, FR-LIM-005).
+            self.reserve(WriteKeys::charge_of(key))?;
         }
         self.reserve(key.len() as u64 + value_len as u64 + WRITE_OVERHEAD)?;
         // The committed version the snapshot sees: the value a delete

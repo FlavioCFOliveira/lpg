@@ -25,12 +25,11 @@
 //! `unshared` key bytes, then the value. The tag is `value_len << 4 | bits`
 //! (TS-06 Stamp encoding, format version 2): bit 0 marks a value in an
 //! overflow chain, bit 1 a present `created_ts`, bit 2 a present
-//! `deleted_ts`, bit 3 a version entry. Bit 3 is reserved: until version
-//! entries are written (rmp #77), a leaf entry with bit 3 is malformed.
+//! `deleted_ts`, bit 3 a version entry (TS-06 Version entries, rmp #77).
 //! Present stamps follow the tag as varints, `created_ts` first; a present
 //! stamp is never 0. An inline value's bytes follow the key; a value in an
 //! overflow chain is followed by the first overflow page as 8 bytes.
-//! Unstamped trees never set bits 1 and 2. The offsets of the
+//! Unstamped trees never set bits 1 to 3. The offsets of the
 //! restart points are `u16`s at the end of the page, restart `i` at
 //! `PAGE_SIZE - 2 * (i + 1)`, so adding a restart point never moves the
 //! others.
@@ -474,8 +473,7 @@ const TAG_OVERFLOW: u64 = 1;
 const TAG_CREATED: u64 = 2;
 /// Tag bit of a present `deleted_ts`.
 const TAG_DELETED: u64 = 4;
-/// Tag bit of a version entry (TS-06 Version entries, format version 2):
-/// reserved for rmp #77; no entry sets it yet.
+/// Tag bit of a version entry (TS-06 Version entries, format version 2).
 pub(crate) const TAG_VERSION: u64 = 8;
 /// The tag's shift of the value length, past the four bits above.
 pub(crate) const TAG_SHIFT: u32 = 4;
@@ -484,12 +482,16 @@ pub(crate) const TAG_SHIFT: u32 = 4;
 /// timestamps, 0 when absent. Commit timestamps start at 1, so 0 is never
 /// one. An absent `created` means the entry is visible to every snapshot
 /// ("frozen", or an unstamped tree); an absent `deleted` means it is live.
+/// `version` marks a version entry (tag bit 3): an old version of the entry
+/// whose key is this key less its last 8 bytes (TS-06 Version entries).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Stamps {
     /// `created_ts`; in the node and edge trees, the record's `version_ts`.
     pub(crate) created: u64,
     /// `deleted_ts`.
     pub(crate) deleted: u64,
+    /// A version entry.
+    pub(crate) version: bool,
 }
 
 impl Stamps {
@@ -497,12 +499,30 @@ impl Stamps {
     pub(crate) const NONE: Stamps = Stamps {
         created: 0,
         deleted: 0,
+        version: false,
     };
 
-    /// The tag bits of the present stamps.
+    /// Stamps of an entry that is not a version entry.
+    pub(crate) const fn new(created: u64, deleted: u64) -> Stamps {
+        Stamps {
+            created,
+            deleted,
+            version: false,
+        }
+    }
+
+    /// Whether the entry is visible to snapshot `s`: created at or below
+    /// it, and not deleted at or below it (TS-14; PostgreSQL's `xmin`/`xmax`
+    /// test, R-PG `src/backend/access/heap/heapam_visibility.c:939`).
+    pub(crate) fn visible_at(self, s: u64) -> bool {
+        self.created <= s && (self.deleted == 0 || self.deleted > s)
+    }
+
+    /// The tag bits of the present stamps and of a version entry.
     fn bits(self) -> u64 {
         (if self.created != 0 { TAG_CREATED } else { 0 })
             | (if self.deleted != 0 { TAG_DELETED } else { 0 })
+            | (if self.version { TAG_VERSION } else { 0 })
     }
 
     /// Bytes of the present stamps.
@@ -608,11 +628,10 @@ fn raw_entry(p: &[u8], at: usize, end: usize) -> Option<RawEntry> {
         let t = get_varint(p, &mut o, end)?;
         (usize::try_from(s).ok()?, usize::try_from(u).ok()?, t)
     };
-    if tag & TAG_VERSION != 0 {
-        // Reserved until version entries exist (rmp #77).
-        return None;
-    }
-    let mut stamps = Stamps::NONE;
+    let mut stamps = Stamps {
+        version: tag & TAG_VERSION != 0,
+        ..Stamps::NONE
+    };
     if tag & TAG_CREATED != 0 {
         stamps.created = get_varint(p, &mut o, end).filter(|&t| t != 0)?;
     }
@@ -1878,11 +1897,10 @@ mod tests {
         p
     }
 
-    /// rmp #75, TS-06 Stamp encoding (format version 2): the tag is
-    /// `value_len << 4 | bits`, and an entry with bit 3, reserved for
-    /// version entries, is malformed until they exist.
+    /// rmp #75, #77, TS-06 Stamp encoding (format version 2): the tag is
+    /// `value_len << 4 | bits`, and bit 3 marks a version entry.
     #[test]
-    fn the_tag_shifts_the_value_length_by_four_and_bit_3_is_reserved() {
+    fn the_tag_shifts_the_value_length_by_four_and_bit_3_marks_a_version_entry() {
         let mut p = leaf_with(&[b"k"]);
         let mut buf = Vec::new();
         // The body starts after the 50-byte header (no high key): `shared`
@@ -1893,7 +1911,30 @@ mod tests {
             Some(Found::Hit(Value::Inline(b"v"), Stamps::NONE))
         ));
         p[52] |= TAG_VERSION as u8;
-        assert!(leaf_get(&p, b"k", &mut buf).is_none());
+        let version = Stamps {
+            version: true,
+            ..Stamps::NONE
+        };
+        assert!(matches!(
+            leaf_get(&p, b"k", &mut buf),
+            Some(Found::Hit(Value::Inline(b"v"), st)) if st == version
+        ));
+        // Encoding sets the bit back, and the length of the tag is the
+        // same: the bit is below the shifted length.
+        let mut es = Entries::default();
+        es.push_stamped(b"k", Value::Inline(b"v"), version);
+        let q = {
+            let mut q = vec![0u8; PAGE_SIZE];
+            let at = Place {
+                tree: 1,
+                level: 0,
+                high_key: None,
+                right: NONE,
+            };
+            assert!(write_leaf(&mut q, at, &es, 0..1, &mut Encoder::default()));
+            q
+        };
+        assert_eq!(q[50..53], p[50..53]);
     }
 
     #[test]
@@ -2154,20 +2195,15 @@ mod tests {
                     1 => rng.random_range(128..1 << 20),
                     _ => rng.random_range(1 << 20..1 << 42),
                 };
-                let stamps = match rng.random_range(0..4) {
+                let stamps = match rng.random_range(0..5) {
                     0 => Stamps::NONE,
-                    1 => Stamps {
-                        created: stamp(&mut rng),
-                        deleted: 0,
+                    1 => Stamps::new(stamp(&mut rng), 0),
+                    2 => Stamps::new(stamp(&mut rng), stamp(&mut rng)),
+                    3 => Stamps {
+                        version: true,
+                        ..Stamps::new(stamp(&mut rng), stamp(&mut rng))
                     },
-                    2 => Stamps {
-                        created: stamp(&mut rng),
-                        deleted: stamp(&mut rng),
-                    },
-                    _ => Stamps {
-                        created: 0,
-                        deleted: stamp(&mut rng),
-                    },
+                    _ => Stamps::new(0, stamp(&mut rng)),
                 };
                 // 0: put, 1: delete, 2: delete stamp.
                 let kind = if model.is_empty() {
@@ -2534,10 +2570,7 @@ mod tests {
                     let n = rng.random_range(0..model.len());
                     key = model.keys().nth(n).unwrap().clone();
                 }
-                let stamps = Stamps {
-                    created: rng.random_range(0..1 << 30),
-                    deleted: 0,
-                };
+                let stamps = Stamps::new(rng.random_range(0..1 << 30), 0);
                 let restamp = rng.random_range(1..1 << 30);
                 let change = match kind {
                     0 => Change::Put(Value::Inline(&[]), stamps),

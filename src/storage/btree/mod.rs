@@ -80,6 +80,89 @@ pub(crate) fn check_key_size(w: &Write<'_>) -> Result<()> {
     Ok(())
 }
 
+/// The key of the version entry of `base` replaced by the commit at `r`:
+/// `base ‖ BE64(u64::MAX − r)`, so the newest version sorts first, right
+/// after `base` (TS-06 Version entries, design D1).
+pub(crate) fn version_key(base: &[u8], r: u64) -> Vec<u8> {
+    let mut k = Vec::with_capacity(base.len() + 8);
+    k.extend_from_slice(base);
+    k.extend_from_slice(&(u64::MAX - r).to_be_bytes());
+    k
+}
+
+/// The base key of the version entry `key`: `key` less its last 8 bytes;
+/// `None` for a key shorter than 8 bytes, which no version entry has.
+pub(crate) fn version_base(key: &[u8]) -> Option<&[u8]> {
+    key.len().checked_sub(8).map(|n| &key[..n])
+}
+
+/// What a scan does with an entry, decided from its key and stamps before
+/// its value is read, so that a skipped value in an overflow chain is
+/// never read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    /// Read the value and pass the entry on.
+    Take,
+    /// Pass over the entry.
+    Skip,
+    /// End the scan.
+    Stop,
+}
+
+/// The snapshot rule of a scan (TS-06 Version entries): of the entries of
+/// one base key, the current entry followed by its version entries from
+/// newest to oldest, the first one visible to snapshot `s` is taken and
+/// the others are skipped. A version entry whose current entry the scan
+/// did not pass (its base key is below the scan's start) is skipped.
+/// PostgreSQL walks a HOT chain the same way and returns its first member
+/// visible to the snapshot (R-PG `src/backend/access/heap/heapam_indexscan.c:226-238`,
+/// `heap_hot_search_buffer`).
+struct Visible {
+    s: u64,
+    /// The key of the last current entry passed.
+    base: Option<Vec<u8>>,
+    /// An entry of `base` was taken.
+    done: bool,
+    /// Current entries passed.
+    passed: u64,
+}
+
+impl Visible {
+    fn new(s: u64) -> Visible {
+        Visible {
+            s,
+            base: None,
+            done: false,
+            passed: 0,
+        }
+    }
+
+    fn pick(&mut self, k: &[u8], st: Stamps) -> Pick {
+        if !st.version {
+            self.passed += 1;
+            let b = self.base.get_or_insert_with(Vec::new);
+            b.clear();
+            b.extend_from_slice(k);
+            self.done = st.visible_at(self.s);
+        } else if self.done || self.base.as_deref() != version_base(k) {
+            return Pick::Skip;
+        } else {
+            self.done = st.visible_at(self.s);
+        }
+        if self.done { Pick::Take } else { Pick::Skip }
+    }
+}
+
+/// The key a snapshot read reports for an entry it took: the base key of a
+/// version entry, else the key itself.
+fn reported(k: &[u8], st: Stamps) -> &[u8] {
+    if st.version {
+        version_base(k).unwrap_or(k)
+    } else {
+        k
+    }
+}
+
 /// A tree: its identifier and its root page, which never moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct Tree {
@@ -162,7 +245,8 @@ pub(crate) fn dropped_directory_entry(root: u64, dropped: u64) -> [u8; 16] {
 ///
 /// With a `stamp` (TS-06 Stamps, TS-14), the write is the transaction
 /// layer's: a put stores the entry with `created_ts` = `stamp` and no
-/// delete stamp, and a delete sets the entry's `deleted_ts` to `stamp`,
+/// delete stamp, keeping the entry it replaces as a version entry (TS-06
+/// Version entries), and a delete sets the entry's `deleted_ts` to `stamp`,
 /// keeping the entry until garbage collection removes it. Without one
 /// (`stamp` 0), a put stores an unstamped entry and a delete removes the
 /// entry: the Sprint 1 batches, the unstamped trees and garbage collection.
@@ -406,6 +490,10 @@ struct Scratch {
     pv: Pivots,
     pv2: Pivots,
     path: Vec<Step>,
+    /// Key reconstruction buffer of the writer's point reads.
+    key: Vec<u8>,
+    /// The inline value of an entry kept as a version entry.
+    old: Vec<u8>,
 }
 
 /// One page of a root-to-leaf path: the page and its child position in the
@@ -441,7 +529,16 @@ pub(crate) struct WriteState {
     /// rewrites drops every `created_ts` at or below it. 0 drops none.
     /// Set under the latch by the transaction layer before each batch.
     freeze: u64,
+    /// The version entries the last batch inserted, as `(deleted_ts, tree,
+    /// key)` (TS-06 Version entries), for garbage collection; empty after
+    /// a failed batch.
+    versions: Vec<(u64, Tree, Box<[u8]>)>,
 }
+
+/// A hook of [`Trees::after_version`]: called with the store, the tree and
+/// the base key being updated.
+#[cfg(test)]
+pub(crate) type VersionHook = Box<dyn Fn(&Store<'_>, Tree, &[u8]) + Send + Sync>;
 
 /// The tree state of one database.
 pub(crate) struct Trees {
@@ -460,6 +557,12 @@ pub(crate) struct Trees {
     /// fence, so a test can see the wait without timing it.
     #[cfg(test)]
     pub(crate) fence_waits: AtomicU64,
+    /// Tests only: run by a stamped put over an existing entry after it has
+    /// inserted the version entry and before it overwrites the current
+    /// entry (TS-06 Version entries, apply order), with the commit latch
+    /// held and no page latch.
+    #[cfg(test)]
+    pub(crate) after_version: Mutex<Option<VersionHook>>,
 }
 
 impl Trees {
@@ -477,12 +580,15 @@ impl Trees {
                 log,
                 fence: None,
                 freeze: 0,
+                versions: Vec::new(),
             }),
             drawn: AtomicU64::new(header.next_tree_id),
             readers: Readers::default(),
             applied: AtomicU64::new(last_batch),
             #[cfg(test)]
             fence_waits: AtomicU64::new(0),
+            #[cfg(test)]
+            after_version: Mutex::new(None),
         }
     }
 
@@ -738,6 +844,10 @@ impl<'e> Store<'e> {
 
     /// [`Store::scan_prefix`] that also passes each entry's stamps.
     ///
+    /// Like every raw tree scan, it passes current entries only and skips
+    /// version entries (TS-06 Version entries): [`Store::scan_prefix_all`]
+    /// passes both, and [`Store::scan_range_visible`] applies a snapshot.
+    ///
     /// # Errors
     ///
     /// As [`Store::get`].
@@ -748,10 +858,41 @@ impl<'e> Store<'e> {
         f: impl FnMut(&[u8], &[u8], Stamps) -> bool,
     ) -> Result<()> {
         let mut f = f;
-        self.scan_from(tree, prefix, prefix, |k, v, st| {
-            super::counters::entry();
-            f(k, v, st)
-        })
+        self.scan_from(
+            tree,
+            prefix,
+            prefix,
+            |_, st| if st.version { Pick::Skip } else { Pick::Take },
+            |k, v, st| {
+                super::counters::entry();
+                f(k, v, st)
+            },
+        )
+    }
+
+    /// [`Store::scan_prefix_stamped`] that also passes version entries,
+    /// marked by [`Stamps::version`]: the seed scan of garbage collection
+    /// and the test oracles.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::get`].
+    pub(crate) fn scan_prefix_all(
+        &self,
+        tree: Tree,
+        prefix: &[u8],
+        mut f: impl FnMut(&[u8], &[u8], Stamps) -> bool,
+    ) -> Result<()> {
+        self.scan_from(
+            tree,
+            prefix,
+            prefix,
+            |_, _| Pick::Take,
+            |k, v, st| {
+                super::counters::entry();
+                f(k, v, st)
+            },
+        )
     }
 
     /// [`Store::scan_prefix_stamped`] over the keys `k` with `lo <= k`
@@ -769,22 +910,130 @@ impl<'e> Store<'e> {
         mut f: impl FnMut(&[u8], &[u8], Stamps) -> bool,
     ) -> Result<()> {
         let common = hi.map_or(0, |h| node::common_prefix(lo, h));
-        self.scan_from(tree, &lo[..common], lo, |k, v, st| {
-            if hi.is_some_and(|h| k >= h) {
-                return false;
-            }
-            super::counters::entry();
-            f(k, v, st)
-        })
+        self.scan_from(
+            tree,
+            &lo[..common],
+            lo,
+            |k, st| {
+                if hi.is_some_and(|h| k >= h) {
+                    Pick::Stop
+                } else if st.version {
+                    Pick::Skip
+                } else {
+                    Pick::Take
+                }
+            },
+            |k, v, st| {
+                super::counters::entry();
+                f(k, v, st)
+            },
+        )
+    }
+
+    /// The scan of a snapshot (TS-06 Version entries): for every base key
+    /// `k` with `lo <= k` and, if `hi` is given, `k < hi`, in key order,
+    /// calls `f(k, value, stamps)` with the first of its entries (the
+    /// current entry, then its version entries from newest to oldest) that
+    /// snapshot `s` sees, if any, until `f` returns `false`. Returns the
+    /// current entries passed, visible or not; each counts as one entry
+    /// read (PROFILE, rmp #45), and version entries count as none.
+    ///
+    /// A version entry is inserted before the current entry it keeps is
+    /// overwritten (TS-06 apply order), so a scan that passes the current
+    /// entry before an update and its version entry after it takes only
+    /// the current entry, and one that passes the overwritten current
+    /// entry finds the version entry after it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::get`].
+    pub(crate) fn scan_range_visible(
+        &self,
+        tree: Tree,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+        s: u64,
+        mut f: impl FnMut(&[u8], &[u8], Stamps) -> bool,
+    ) -> Result<u64> {
+        let common = hi.map_or(0, |h| node::common_prefix(lo, h));
+        let mut vis = Visible::new(s);
+        self.scan_from(
+            tree,
+            &lo[..common],
+            lo,
+            |k, st| {
+                // A version entry follows its base key, which was below
+                // `hi` if the entry is taken.
+                if !st.version {
+                    if hi.is_some_and(|h| k >= h) {
+                        return Pick::Stop;
+                    }
+                    super::counters::entry();
+                }
+                vis.pick(k, st)
+            },
+            |k, v, st| f(reported(k, st), v, st),
+        )?;
+        Ok(vis.passed)
+    }
+
+    /// The value of `key` in `tree` that snapshot `s` sees, which replaces
+    /// the contents of `out`: the first entry of `key` visible to `s`, the
+    /// current entry or one of its version entries (TS-06 Version
+    /// entries). Returns its stamps, `None` if `s` sees no entry.
+    ///
+    /// The current entry is read first, as [`Store::get_stamped`] reads
+    /// it; the version entries are read only when it was created after
+    /// `s`. Every version entry was deleted at or before the creation of
+    /// the current entry that follows it, so a snapshot at or above that
+    /// creation sees none of them.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::get`].
+    pub(crate) fn get_visible(
+        &self,
+        tree: Tree,
+        key: &[u8],
+        s: u64,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<Stamps>> {
+        match self.get_stamped(tree, key, out)? {
+            None => return Ok(None),
+            Some(st) if st.created <= s => return Ok(st.visible_at(s).then_some(st)),
+            Some(_) => {}
+        }
+        let mut vis = Visible::new(s);
+        let mut found = None;
+        self.scan_from(
+            tree,
+            key,
+            key,
+            |k, st| {
+                if !st.version && k != key {
+                    return Pick::Stop;
+                }
+                vis.pick(k, st)
+            },
+            |_, v, st| {
+                out.clear();
+                out.extend_from_slice(v);
+                found = Some(st);
+                false
+            },
+        )?;
+        Ok(found)
     }
 
     /// The scan of the keys with `prefix` at or above `start`, which starts
-    /// with `prefix`.
+    /// with `prefix`. `pick` decides, before an entry's value is read,
+    /// whether `f` receives it ([`Pick`]).
     fn scan_from(
         &self,
         tree: Tree,
         prefix: &[u8],
         start: &[u8],
+        mut pick: impl FnMut(&[u8], Stamps) -> Pick,
         mut f: impl FnMut(&[u8], &[u8], Stamps) -> bool,
     ) -> Result<()> {
         debug_assert!(start.starts_with(prefix));
@@ -803,6 +1052,11 @@ impl<'e> Store<'e> {
         loop {
             for i in 0..copied.len() {
                 let (k, v, st) = copied.get(i);
+                match pick(k, st) {
+                    Pick::Take => {}
+                    Pick::Skip => continue,
+                    Pick::Stop => return Ok(()),
+                }
                 let v = match v {
                     Value::Inline(v) => v,
                     Value::Overflow { len, first } => {
@@ -938,6 +1192,12 @@ impl WriteState {
     /// [`WriteState::freeze`]); 0 freezes nothing.
     pub(crate) fn set_freeze_horizon(&mut self, horizon: u64) {
         self.freeze = horizon;
+    }
+
+    /// Takes the version entries the last batch inserted, as `(deleted_ts,
+    /// tree, key)` ([`WriteState::versions`]).
+    pub(crate) fn take_versions(&mut self) -> Vec<(u64, Tree, Box<[u8]>)> {
+        std::mem::take(&mut self.versions)
     }
 }
 
