@@ -693,7 +693,19 @@ fn the_cleaner_thread_refills_the_reserve_after_misses() {
         e.pool().free_frames(),
         e.pool().headroom()
     );
-    assert!(e.pool().counts.free_takes.load(Ordering::Relaxed) > 0);
+    // With the reserve full, a miss takes a free frame first. A miss during
+    // the reads above takes one only if the thread happened to run in
+    // between, which depends on scheduling.
+    let takes = e.pool().counts.free_takes.load(Ordering::Relaxed);
+    let absent = pages
+        .clone()
+        .find(|&p| e.pool().resident(p).is_none())
+        .expect("pages three times the cap are not all resident");
+    check(&e.pool().fetch(absent).unwrap().read().unwrap(), absent);
+    assert_eq!(
+        e.pool().counts.free_takes.load(Ordering::Relaxed),
+        takes + 1
+    );
     // A reservation takes the free frames' buffers first: no page leaves.
     let resident = || {
         pages
