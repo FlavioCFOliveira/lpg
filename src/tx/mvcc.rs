@@ -86,6 +86,10 @@ pub(crate) struct GcTrace {
     /// [`crate::storage::error::Error::MemoryLimit`] once `free_steps`
     /// holds this many steps, as a crash between two steps would stop it.
     pub(crate) stop_after_steps: usize,
+    /// Each internal batch of a pass waits until its WAL group is durable
+    /// before the next one, so the pass's WAL calls do not depend on the
+    /// writer's timing (the fault suite's call counts).
+    pub(crate) settle: bool,
 }
 
 /// The MVCC state of one database.

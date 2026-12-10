@@ -355,8 +355,11 @@ fn setup(w: Workload, r: &Run) -> State {
         }
         Workload::Transactions => {
             // The workload runs the collector's passes itself, so that its
-            // calls are the same in every run.
+            // calls are the same in every run; each internal batch of a
+            // pass gets its own WAL group, which the WAL writer's timing
+            // would otherwise decide (rmp #80).
             crate::tx::tests::pause_gc(&e);
+            e.core().mvcc.gc_trace().settle = true;
             let side = e.create_trees(1).unwrap()[0];
             e.token(crate::catalog::TokenKind::Label, "L").unwrap();
             e.token(crate::catalog::TokenKind::EdgeType, "T").unwrap();

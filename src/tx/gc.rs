@@ -184,8 +184,12 @@ pub(crate) fn pass(core: &Core) -> Result<Pass> {
             })?;
             out.removed += deletes.len();
             out.group = Some(seq);
+            drop(st);
+            #[cfg(test)]
+            settle(core, seq)?;
+        } else {
+            drop(st);
         }
-        drop(st);
         for (dropped, id) in drops {
             if let Some(seq) = free_dropped(core, &store, horizon, id, dropped, &mut out)? {
                 out.group = Some(seq);
@@ -289,6 +293,9 @@ fn free_dropped(
             Ok(())
         })?;
         group = Some(seq);
+        drop(st);
+        #[cfg(test)]
+        settle(core, seq)?;
         #[cfg(test)]
         core.mvcc.note_free_step(step.1)?;
         if step.0 {
@@ -321,6 +328,26 @@ fn internal_batch(
     let seq = log.group.seq();
     core.wal.note_member(seq);
     Ok(seq)
+}
+
+/// Tests only: with [`super::mvcc::GcTrace::settle`], waits, without the
+/// commit latch, until group `seq`, which an internal batch of the pass
+/// joined, is durable, so that each batch of a pass has a group of its
+/// own. A pass is several internal batches with the latch released between
+/// them, and the WAL writer closes a group as soon as a member has joined
+/// it, so how the batches share groups, and with them the WAL writes and
+/// syncs, depends on scheduling; a fault sweep that counts calls needs
+/// them fixed (rmp #80 FINDING).
+///
+/// # Errors
+///
+/// The WAL writer's failure.
+#[cfg(test)]
+fn settle(core: &Core, seq: u64) -> Result<()> {
+    if core.mvcc.gc_trace().settle {
+        core.wal.wait_durable(seq)?;
+    }
+    Ok(())
 }
 
 /// The tree identifier of a dropped tree's garbage entry.
