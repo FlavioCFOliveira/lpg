@@ -19,6 +19,7 @@ mod audit;
 mod fast;
 mod formats;
 mod framework;
+mod import_spill;
 
 /// Every request is allowed.
 fn allow(_: &[crate::auth::Request]) -> Result<(), Error> {

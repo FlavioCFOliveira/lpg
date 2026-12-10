@@ -11,19 +11,21 @@
 //! **Transactional import** (TS-26): one transaction through
 //! `create_node` and `create_edge` (`src/storage/graph.rs`); it adds all
 //! its records or none, and its writes with their old versions must fit
-//! the memory cap (FR-LIM-007). Its identifier map, and the uniqueness
-//! values it checks within the input, are charged to the cap
-//! ([`Charge`]). Each record is checked before it is written: duplicate
+//! the memory cap (FR-LIM-007). Its identifier map, its skipped
+//! identifiers and the uniqueness values it checks within the input are
+//! one [`SpillMap`] each ([`ImportMap`]; design Q4 of M-S8Q, rmp #92),
+//! each with a workspace of its own ([`MapWorkspace`]): they spill to
+//! `tmp/` at its quota instead of failing at the cap. Each record is checked before it is written: duplicate
 //! input identifiers, unknown or skipped endpoints, and the graph's
 //! constraints (existence, type and node-key existence per record,
 //! uniqueness against the committed data and within the input), so that
 //! a skipped record never reaches the commit's own checks.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use super::dump::{self, Scope};
 use super::model::{
-    Charge, Constraints, DUPLICATE_ID, ENTRY_OVERHEAD, Invalid, Report, SKIPPED_ENDPOINT, Tokens,
+    Constraints, DUPLICATE_ID, ENTRY_OVERHEAD, Invalid, Report, SKIPPED_ENDPOINT, Tokens,
     UNKNOWN_ENDPOINT, resolve,
 };
 use super::{
@@ -37,6 +39,10 @@ use crate::index::{Entity, SchemaDef, State, schema_key};
 use crate::storage::btree::Keys;
 use crate::storage::engine::Engine;
 use crate::storage::error::Error as StorageError;
+use crate::storage::memory::Reservation;
+use crate::storage::spill::{Budget, OP_KIND, RUN_KEY, SpillMap};
+use crate::sync::Arc;
+use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::tx::{Isolation, Transaction};
 
 use super::model::Source;
@@ -198,15 +204,232 @@ fn run_with(
     }
 }
 
-/// The identifier map and checks of one transactional import.
+/// The memory of one import map: a reservation from the accountant,
+/// counted against the transaction's memory limit, that grows in chunks
+/// of [`crate::query::exec::CHUNK`] bytes up to the operator quota Q_op =
+/// min(64 MiB, cap / 16, limit / 16). These are the rules of a
+/// statement's operator workspace (TS-20 Memory,
+/// `crate::query::exec::Workspace`), which needs a statement that the
+/// import does not have. A refusal past Q_op, at the cap (51N72) or at the
+/// memory limit (51N73) makes the map spill; only
+/// [`MapWorkspace::must_grow`] fails.
+#[derive(Default)]
+struct MapWorkspace {
+    res: Option<Reservation>,
+    /// The transaction's operator counter the reservation is added to.
+    counted: Option<Arc<AtomicU64>>,
+    /// Bytes granted to the map.
+    used: u64,
+}
+
+impl MapWorkspace {
+    fn reserved(&self) -> u64 {
+        self.res.as_ref().map_or(0, Reservation::bytes)
+    }
+
+    /// Q_op of transaction `tx`, as `Workspace::quota` computes it, or the
+    /// tests' override.
+    fn quota(tx: &Transaction) -> u64 {
+        let core = tx.engine().core();
+        #[cfg(test)]
+        if let Some(q) = *core
+            .spill_quota_override
+            .lock()
+            .unwrap_or_else(crate::sync::PoisonError::into_inner)
+        {
+            return q;
+        }
+        let q = (core.accountant.cap() / 16).min(crate::query::exec::MAX_QUOTA);
+        tx.memory_limit.map_or(q, |l| q.min(l / 16))
+    }
+
+    /// Reserves `need` more: first against the transaction's memory limit,
+    /// then from the pool, which evicts before it refuses.
+    fn reserve(&mut self, tx: &Transaction, need: u64) -> Result<(), StorageError> {
+        tx.check_memory(need)?;
+        let r = tx.engine().core().pool.reserve(need)?;
+        // Relaxed: the counter is a sum that only the memory-limit checks
+        // of this transaction read, as `Workspace` adds to it.
+        self.counted
+            .get_or_insert_with(|| tx.operator_bytes.clone())
+            .fetch_add(need, Ordering::Relaxed);
+        match &mut self.res {
+            Some(h) => h.absorb(r),
+            None => self.res = Some(r),
+        }
+        Ok(())
+    }
+
+    /// Grants `bytes` more within Q_op, as `Workspace::try_grow` does;
+    /// `false` when refused.
+    fn try_grow(&mut self, tx: &Transaction, bytes: u64) -> Result<bool, Error> {
+        let Some(want) = self.used.checked_add(bytes) else {
+            return Ok(false);
+        };
+        let have = self.reserved();
+        if want <= have {
+            self.used = want;
+            return Ok(true);
+        }
+        let quota = Self::quota(tx);
+        if want > quota {
+            return Ok(false);
+        }
+        let need = (want - have)
+            .max(crate::query::exec::CHUNK)
+            .min(quota - have);
+        match self.reserve(tx, need) {
+            Ok(()) => {
+                self.used = want;
+                Ok(true)
+            }
+            Err(StorageError::MemoryLimit { .. } | StorageError::TransactionMemoryLimit { .. }) => {
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Grants `bytes` more that the map cannot work without, past Q_op.
+    ///
+    /// # Errors
+    ///
+    /// 51N73 at the transaction's memory limit, 51N72 at the cap.
+    fn must_grow(&mut self, tx: &Transaction, bytes: u64) -> Result<(), Error> {
+        let want = self
+            .used
+            .checked_add(bytes)
+            .ok_or(StorageError::MemoryLimit { requested: bytes })?;
+        let have = self.reserved();
+        if want > have {
+            self.reserve(tx, want - have)?;
+        }
+        self.used = want;
+        Ok(())
+    }
+}
+
+impl Drop for MapWorkspace {
+    fn drop(&mut self) {
+        if let (Some(r), Some(c)) = (self.res.take(), &self.counted) {
+            c.fetch_sub(r.bytes(), Ordering::Relaxed);
+        }
+    }
+}
+
+/// A [`MapWorkspace`] lent to its [`SpillMap`] with the transaction.
+struct MapBudget<'w, 't> {
+    ws: &'w mut MapWorkspace,
+    tx: &'t Transaction,
+}
+
+impl Budget for MapBudget<'_, '_> {
+    type Error = Error;
+
+    fn try_grow(&mut self, bytes: u64) -> Result<bool, Error> {
+        self.ws.try_grow(self.tx, bytes)
+    }
+
+    fn must_grow(&mut self, bytes: u64) -> Result<(), Error> {
+        self.ws.must_grow(self.tx, bytes)
+    }
+}
+
+/// One map of a transactional import (design Q4 of M-S8Q, row 12): a
+/// [`SpillMap`] with its own [`MapWorkspace`]. A key longer than
+/// [`RUN_KEY`] bytes, the run format's limit, stays in memory, charged
+/// past the quota, as every key was before rmp #92, so that an input
+/// identifier or a uniqueness prefix that long is accepted as before.
+struct ImportMap {
+    spill: SpillMap,
+    long: HashMap<Vec<u8>, Vec<u8>>,
+    ws: MapWorkspace,
+    /// The value of the last lookup.
+    value: Vec<u8>,
+}
+
+impl ImportMap {
+    fn new(engine: &Engine) -> ImportMap {
+        ImportMap {
+            spill: SpillMap::new(engine.spill_dir(OP_KIND)),
+            long: HashMap::new(),
+            ws: MapWorkspace::default(),
+            value: Vec::new(),
+        }
+    }
+
+    /// The value of `key`, if the map holds it.
+    ///
+    /// # Errors
+    ///
+    /// 50N00 when a spill file cannot be read or fails its check.
+    fn get(&mut self, key: &[u8]) -> Result<Option<&[u8]>, Error> {
+        if key.len() > RUN_KEY {
+            return Ok(self.long.get(key).map(Vec::as_slice));
+        }
+        if self.spill.get(key, &mut self.value)? {
+            Ok(Some(&self.value))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Whether the map holds `key`.
+    ///
+    /// # Errors
+    ///
+    /// As [`ImportMap::get`].
+    fn contains(&mut self, key: &[u8]) -> Result<bool, Error> {
+        Ok(self.get(key)?.is_some())
+    }
+
+    /// Sets `key` to `value`, its memory granted in transaction `tx`.
+    ///
+    /// # Errors
+    ///
+    /// 51N72, 51N73 for memory the map cannot work without; 50N00 when a
+    /// spill file cannot be written or read (ENOSPC included).
+    fn insert(&mut self, key: &[u8], value: &[u8], tx: &Transaction) -> Result<(), Error> {
+        if key.len() > RUN_KEY {
+            if !self.long.contains_key(key) {
+                self.ws
+                    .must_grow(tx, (key.len() + value.len()) as u64 + ENTRY_OVERHEAD)?;
+                self.long.insert(key.to_vec(), value.to_vec());
+            }
+            return Ok(());
+        }
+        self.spill.insert(
+            key,
+            value,
+            &mut MapBudget {
+                ws: &mut self.ws,
+                tx,
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: whether the identifier map, the skipped identifiers and
+    /// the unique keys of the last transactional import on this thread
+    /// spilled.
+    pub(super) static SPILLED: std::cell::Cell<[bool; 3]> =
+        const { std::cell::Cell::new([false; 3]) };
+}
+
+/// The maps and checks of one transactional import.
 struct State_<'r, 's> {
     report: &'r mut Report<'s>,
     tokens: Tokens,
     constraints: Constraints,
-    map: HashMap<(String, String), u64>,
-    skipped: HashSet<(String, String)>,
-    unique: HashSet<Vec<u8>>,
-    charge: Charge,
+    /// `(space, id)` keys ([`super::fast::id_key`]) to element
+    /// identifiers, 8 bytes little-endian.
+    map: ImportMap,
+    /// The `(space, id)` keys of skipped nodes, with empty values.
+    skipped: ImportMap,
+    /// The owned-index prefixes taken in this import, with empty values.
+    unique: ImportMap,
 }
 
 impl State_<'_, '_> {
@@ -215,19 +438,37 @@ impl State_<'_, '_> {
         self.report.invalid(inv)
     }
 
-    /// The owned-index prefixes of `el` already taken in this import.
-    fn unique_taken(&self, keys: &[(u64, Vec<u8>)]) -> bool {
-        keys.iter()
-            .any(|(_, k)| self.unique.contains(crate::index::prefix_of(k)))
+    /// Whether an owned-index prefix of `keys` is already taken in this
+    /// import.
+    fn unique_taken(&mut self, keys: &[(u64, Vec<u8>)]) -> Result<bool, Error> {
+        for (_, k) in keys {
+            if self.unique.contains(crate::index::prefix_of(k))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
-    fn take_unique(&mut self, keys: Vec<(u64, Vec<u8>)>) -> Result<(), Error> {
+    fn take_unique(&mut self, keys: &[(u64, Vec<u8>)], tx: &Transaction) -> Result<(), Error> {
         for (_, k) in keys {
-            let p = crate::index::prefix_of(&k).to_vec();
-            self.charge.add(p.len() as u64 + ENTRY_OVERHEAD)?;
-            self.unique.insert(p);
+            self.unique.insert(crate::index::prefix_of(k), &[], tx)?;
         }
         Ok(())
+    }
+}
+
+/// Tests only: records which maps spilled when the import ends, whether it
+/// succeeds or stops at an error ([`SPILLED`]).
+#[cfg(test)]
+impl Drop for State_<'_, '_> {
+    fn drop(&mut self) {
+        SPILLED.with(|s| {
+            s.set([
+                self.map.spill.spilled(),
+                self.skipped.spill.spilled(),
+                self.unique.spill.spilled(),
+            ]);
+        });
     }
 }
 
@@ -250,10 +491,9 @@ pub(crate) fn transactional(
         report,
         tokens: Tokens::new(engine),
         constraints: Constraints::of(engine, graph),
-        map: HashMap::new(),
-        skipped: HashSet::new(),
-        unique: HashSet::new(),
-        charge: Charge::new(engine),
+        map: ImportMap::new(engine),
+        skipped: ImportMap::new(engine),
+        unique: ImportMap::new(engine),
     };
     let (mut nodes, mut edges) = (0u64, 0u64);
     source.nodes(&mut |item| {
@@ -261,15 +501,13 @@ pub(crate) fn transactional(
             Ok(n) => n,
             Err(inv) => return st.invalid(inv),
         };
-        let key = n.id.as_ref().map(|id| (n.space.clone(), id.clone()));
-        let fail = |st: &mut State_<'_, '_>, e: Error| -> Result<(), Error> {
+        let key = n.id.as_ref().map(|id| super::fast::id_key(&n.space, id));
+        let fail = |st: &mut State_<'_, '_>, tx: &Transaction, e: Error| -> Result<(), Error> {
             if let Some(k) = &key
-                && !st.map.contains_key(k)
-                && !st.skipped.contains(k)
+                && !st.map.contains(k)?
+                && !st.skipped.contains(k)?
             {
-                st.charge
-                    .add((k.0.len() + k.1.len()) as u64 + ENTRY_OVERHEAD)?;
-                st.skipped.insert(k.clone());
+                st.skipped.insert(k, &[], tx)?;
             }
             st.invalid(Invalid {
                 file: n.file.clone(),
@@ -279,7 +517,7 @@ pub(crate) fn transactional(
             })
         };
         if let Some(k) = &key
-            && (st.map.contains_key(k) || st.skipped.contains(k))
+            && (st.map.contains(k)? || st.skipped.contains(k)?)
         {
             return st.invalid(Invalid::new(
                 &n.file,
@@ -292,30 +530,29 @@ pub(crate) fn transactional(
         let r = match resolve(&mut st.tokens, TokenKind::Label, &n.labels, &n.props) {
             Ok(r) => r,
             Err((e, true)) => return Err(e),
-            Err((e, false)) => return fail(&mut st, e),
+            Err((e, false)) => return fail(&mut st, tx, e),
         };
         let el = r.element();
         if let Err(e) = st.constraints.check(Entity::Node, &el) {
-            return fail(&mut st, e);
+            return fail(&mut st, tx, e);
         }
         let keys = st.constraints.unique_keys(Entity::Node, 0, &el);
-        if st.unique_taken(&keys) {
+        if st.unique_taken(&keys)? {
             return fail(
                 &mut st,
+                tx,
                 StorageError::ConstraintViolation(crate::storage::error::Violation::ValueInUse)
                     .into(),
             );
         }
         let id = match tx.create_node(&g, &r.tokens, &r.props) {
             Ok(id) => id,
-            Err(e @ StorageError::ConstraintViolation(_)) => return fail(&mut st, e.into()),
+            Err(e @ StorageError::ConstraintViolation(_)) => return fail(&mut st, tx, e.into()),
             Err(e) => return Err(e.into()),
         };
-        st.take_unique(keys)?;
-        if let Some(k) = key {
-            st.charge
-                .add((k.0.len() + k.1.len()) as u64 + 8 + ENTRY_OVERHEAD)?;
-            st.map.insert(k, id);
+        st.take_unique(&keys, tx)?;
+        if let Some(k) = &key {
+            st.map.insert(k, &id.to_le_bytes(), tx)?;
         }
         nodes += 1;
         Ok(())
@@ -334,11 +571,17 @@ pub(crate) fn transactional(
             })
         };
         let mut ends = [0u64; 2];
-        for (i, k) in [&e.start, &e.end].into_iter().enumerate() {
-            match st.map.get(k) {
-                Some(&id) => ends[i] = id,
+        for (i, (space, id)) in [&e.start, &e.end].into_iter().enumerate() {
+            let k = super::fast::id_key(space, id);
+            let found = st.map.get(&k)?.map(|v| {
+                // Every value of the identifier map is an 8-byte element
+                // identifier, and a spill file's blocks are checked.
+                u64::from_le_bytes(v.try_into().expect("an 8-byte identifier map value"))
+            });
+            match found {
+                Some(id) => ends[i] = id,
                 None => {
-                    let why = if st.skipped.contains(k) {
+                    let why = if st.skipped.contains(&k)? {
                         SKIPPED_ENDPOINT
                     } else {
                         UNKNOWN_ENDPOINT
@@ -365,7 +608,7 @@ pub(crate) fn transactional(
             return invalid(&mut st, err);
         }
         let keys = st.constraints.unique_keys(Entity::Edge, 0, &el);
-        if st.unique_taken(&keys) {
+        if st.unique_taken(&keys)? {
             return invalid(
                 &mut st,
                 StorageError::ConstraintViolation(crate::storage::error::Violation::ValueInUse)
@@ -379,7 +622,7 @@ pub(crate) fn transactional(
             }
             Err(err) => return Err(err.into()),
         }
-        st.take_unique(keys)?;
+        st.take_unique(&keys, tx)?;
         edges += 1;
         Ok(())
     })?;

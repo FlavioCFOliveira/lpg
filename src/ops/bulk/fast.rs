@@ -238,7 +238,7 @@ impl<'a> Fields<'a> {
 /// The sort key of an input identifier in its id space: the space's
 /// length, the space and the identifier, so that equal pairs are equal
 /// keys and nothing else is.
-fn id_key(space: &str, id: &str) -> Vec<u8> {
+pub(super) fn id_key(space: &str, id: &str) -> Vec<u8> {
     let mut k = Vec::with_capacity(5 + space.len() + id.len());
     k.push(0);
     k.extend_from_slice(&(space.len() as u32).to_be_bytes());
