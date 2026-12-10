@@ -50,6 +50,7 @@ use std::ops::{Deref, DerefMut};
 use node::{Encoder, Entries, Found, NONE, Pivots, Value};
 
 pub(crate) use node::{Keys, Stamps};
+pub(crate) use write::FREE_BATCH_PAGES;
 
 use super::datafile::{Datafile, Header};
 use super::error::{Error, Health, Result};
@@ -62,10 +63,17 @@ use super::wal::{Counters, OpenGroup, Wal};
 
 pub(crate) use node::MAX_KEY;
 
+/// The bytes a garbage-tree key puts before the key of its target: the
+/// delete stamp and the tree identifier, 8 bytes big-endian each (TS-14
+/// Garbage tree, design D6).
+pub(crate) const GARBAGE_PREFIX: usize = 16;
+
 /// Upper bound of a stamped tree's base key, in bytes (TS-05 Key size,
 /// format version 2): [`MAX_KEY`] less the 8 bytes a version entry appends
-/// to its base key (TS-06 Version entries, design D1).
-pub(crate) const MAX_STAMPED_KEY: usize = MAX_KEY - 8;
+/// to its base key (TS-06 Version entries, design D1) and the
+/// [`GARBAGE_PREFIX`] bytes its garbage entry puts before that key (TS-14
+/// Garbage tree, design D6).
+pub(crate) const MAX_STAMPED_KEY: usize = MAX_KEY - 8 - GARBAGE_PREFIX;
 
 /// The key-size check of a batch write (TS-05 Key size): any key is at
 /// most [`MAX_KEY`] bytes, and the key of a stamped write, a write of the
@@ -80,7 +88,7 @@ pub(crate) fn check_key_size(w: &Write<'_>) -> Result<()> {
     }
     if w.stamp != 0 && w.key.len() > MAX_STAMPED_KEY {
         return Err(Error::InvalidArgument(
-            "stamped key longer than 1 016 bytes",
+            "stamped key longer than 1 000 bytes",
         ));
     }
     Ok(())
@@ -100,6 +108,28 @@ pub(crate) fn version_key(base: &[u8], r: u64) -> Vec<u8> {
 /// `None` for a key shorter than 8 bytes, which no version entry has.
 pub(crate) fn version_base(key: &[u8]) -> Option<&[u8]> {
     key.len().checked_sub(8).map(|n| &key[..n])
+}
+
+/// The key of the garbage-tree entry of the entry `key` of tree `tree`
+/// delete-stamped at `deleted` (TS-14 Garbage tree, design D6): `deleted`
+/// and `tree`, 8 bytes big-endian each, then `key`. The entry of a tree
+/// dropped at `deleted` has tree 0 ([`DIRECTORY`]) and the dropped tree's
+/// identifier, 8 bytes big-endian, as its key.
+pub(crate) fn garbage_key(deleted: u64, tree: u64, key: &[u8]) -> Vec<u8> {
+    let mut k = Vec::with_capacity(GARBAGE_PREFIX + key.len());
+    k.extend_from_slice(&deleted.to_be_bytes());
+    k.extend_from_slice(&tree.to_be_bytes());
+    k.extend_from_slice(key);
+    k
+}
+
+/// The delete stamp, tree identifier and target key of the garbage-tree
+/// key `k` ([`garbage_key`]); `None` for a key shorter than
+/// [`GARBAGE_PREFIX`] bytes.
+pub(crate) fn decode_garbage_key(k: &[u8]) -> Option<(u64, u64, &[u8])> {
+    let deleted = u64::from_be_bytes(k.get(..8)?.try_into().ok()?);
+    let tree = u64::from_be_bytes(k.get(8..GARBAGE_PREFIX)?.try_into().ok()?);
+    Some((deleted, tree, &k[GARBAGE_PREFIX..]))
 }
 
 /// What a scan does with an entry, decided from its key and stamps before
@@ -223,19 +253,43 @@ impl Tree {
 
 /// The root page and drop timestamp of a directory entry: the root as 8
 /// little-endian bytes, followed, once a commit has dropped the tree, by
-/// that commit's timestamp as 8 more. Garbage collection frees the tree's
-/// pages and removes the entry once no snapshot below the drop remains
-/// (TS-14). `None` for a malformed entry.
+/// that commit's timestamp as 8 more, the drop marker. Garbage collection
+/// frees the tree's pages in steps once no snapshot below the drop remains
+/// (TS-14); while it does, the marker is followed by the byte 1 and the
+/// walk cursor ([`drop_cursor`]). `None` for a malformed entry.
 pub(crate) fn decode_directory_entry(v: &[u8]) -> Option<(u64, u64)> {
     match v.len() {
         8 => Some((u64::from_le_bytes(v.try_into().ok()?), 0)),
-        16 => {
+        16.. => {
             let root = u64::from_le_bytes(v[..8].try_into().ok()?);
-            let dropped = u64::from_le_bytes(v[8..].try_into().ok()?);
-            (dropped != 0).then_some((root, dropped))
+            let dropped = u64::from_le_bytes(v[8..16].try_into().ok()?);
+            let tail_ok = v.len() == 16 || v[16] == 1;
+            (dropped != 0 && tail_ok).then_some((root, dropped))
         }
         _ => None,
     }
+}
+
+/// The walk cursor of a dropped tree whose pages garbage collection is
+/// freeing (TS-14 Freeing a dropped tree, design D6): every subtree whose
+/// keys all lie below it has been freed, its pages included. `None` while
+/// no page is freed yet, or for an entry that is not a drop marker.
+pub(crate) fn drop_cursor(v: &[u8]) -> Option<&[u8]> {
+    (v.len() > 16 && v[16] == 1).then(|| &v[17..])
+}
+
+/// A tree, its drop timestamp (0 if live) and, while garbage collection
+/// frees it, its walk cursor ([`Store::tree_drop_state`]).
+pub(crate) type DropState = (Tree, u64, Option<Vec<u8>>);
+
+/// The directory entry of a tree rooted at `root`, dropped at `dropped`,
+/// whose pages are freed below the walk cursor `cursor` ([`drop_cursor`]).
+pub(crate) fn freeing_directory_entry(root: u64, dropped: u64, cursor: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(17 + cursor.len());
+    v.extend_from_slice(&dropped_directory_entry(root, dropped));
+    v.push(1);
+    v.extend_from_slice(cursor);
+    v
 }
 
 /// The directory entry of a tree rooted at `root` dropped by the commit at
@@ -663,10 +717,6 @@ pub(crate) struct WriteState {
     /// rewrites drops every `created_ts` at or below it. 0 drops none.
     /// Set under the latch by the transaction layer before each batch.
     freeze: u64,
-    /// The version entries the last batch inserted, as `(deleted_ts, tree,
-    /// key)` (TS-06 Version entries), for garbage collection; empty after
-    /// a failed batch.
-    versions: Vec<(u64, Tree, Box<[u8]>)>,
 }
 
 /// A hook of [`Trees::after_version`]: called with the store, the tree and
@@ -684,6 +734,9 @@ pub(crate) struct Trees {
     /// identifiers. The header's field is the high-water mark of the trees
     /// created, raised under the latch.
     drawn: AtomicU64,
+    /// The root page of the garbage tree (TS-14 Garbage tree), set once at
+    /// open ([`Trees::set_garbage`]); 0 until then.
+    garbage: AtomicU64,
     readers: Readers,
     /// Number of the last write batch whose apply step has finished.
     applied: AtomicU64,
@@ -714,15 +767,34 @@ impl Trees {
                 log,
                 fence: None,
                 freeze: 0,
-                versions: Vec::new(),
             }),
             drawn: AtomicU64::new(header.next_tree_id),
+            garbage: AtomicU64::new(0),
             readers: Readers::default(),
             applied: AtomicU64::new(last_batch),
             #[cfg(test)]
             fence_waits: AtomicU64::new(0),
             #[cfg(test)]
             after_version: Mutex::new(None),
+        }
+    }
+
+    /// Records the root page of the garbage tree, tree
+    /// [`crate::catalog::GARBAGE_TREE`] (TS-14 Garbage tree), before the
+    /// first batch of an open.
+    pub(crate) fn set_garbage(&self, root: u64) {
+        self.garbage
+            .store(root, crate::sync::atomic::Ordering::Release);
+    }
+
+    /// The garbage tree, once [`Trees::set_garbage`] has run.
+    pub(crate) fn garbage(&self) -> Option<Tree> {
+        match self.garbage.load(crate::sync::atomic::Ordering::Acquire) {
+            0 => None,
+            root => Some(Tree {
+                id: crate::catalog::GARBAGE_TREE,
+                root,
+            }),
         }
     }
 
@@ -920,6 +992,30 @@ impl<'e> Store<'e> {
         }
     }
 
+    /// The stamps of `key` in `tree`, without its value: `None` if `key`
+    /// is absent.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::get`].
+    pub(crate) fn get_stamps(&self, tree: Tree, key: &[u8]) -> Result<Option<Stamps>> {
+        if key.len() > MAX_KEY {
+            return Ok(None);
+        }
+        let _reg = self.reader();
+        KEY_BUF.with(|buf| {
+            let mut buf = buf.borrow_mut();
+            self.at_leaf(tree, key, |p, page_no| {
+                match node::leaf_get(p, key, &mut buf)
+                    .ok_or_else(|| self.corrupt(page_no, "malformed leaf"))?
+                {
+                    Found::Miss => Ok(None),
+                    Found::Hit(_, st) => Ok(Some(st)),
+                }
+            })
+        })
+    }
+
     /// Appends the `len` bytes of the overflow chain starting at `first` to
     /// `out`, holding one page latch at a time.
     fn read_overflow(&self, tree: Tree, len: u64, first: u64, out: &mut Vec<u8>) -> Result<()> {
@@ -1005,8 +1101,7 @@ impl<'e> Store<'e> {
     }
 
     /// [`Store::scan_prefix_stamped`] that also passes version entries,
-    /// marked by [`Stamps::version`]: the seed scan of garbage collection
-    /// and the test oracles.
+    /// marked by [`Stamps::version`]: the test oracles.
     ///
     /// # Errors
     ///
@@ -1199,6 +1294,29 @@ impl<'e> Store<'e> {
         Ok(Some((Tree { id, root }, dropped)))
     }
 
+    /// [`Store::tree_status`] with the walk cursor of a dropped tree whose
+    /// pages garbage collection is freeing ([`drop_cursor`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::tree`].
+    pub(crate) fn tree_drop_state(&self, id: u64) -> Result<Option<DropState>> {
+        let mut v = Vec::with_capacity(16);
+        if id == 0 {
+            return Ok(Some((DIRECTORY, 0, None)));
+        }
+        if !self.get(DIRECTORY, &id.to_be_bytes(), &mut v)? {
+            return Ok(None);
+        }
+        let (root, dropped) = decode_directory_entry(&v)
+            .ok_or_else(|| self.corrupt(DIRECTORY.root, "malformed directory entry"))?;
+        Ok(Some((
+            Tree { id, root },
+            dropped,
+            drop_cursor(&v).map(<[u8]>::to_vec),
+        )))
+    }
+
     /// Whether `tree` is one empty leaf: its root is a leaf without
     /// entries, so the tree has no other page.
     ///
@@ -1277,12 +1395,6 @@ impl WriteState {
     /// [`WriteState::freeze`]); 0 freezes nothing.
     pub(crate) fn set_freeze_horizon(&mut self, horizon: u64) {
         self.freeze = horizon;
-    }
-
-    /// Takes the version entries the last batch inserted, as `(deleted_ts,
-    /// tree, key)` ([`WriteState::versions`]).
-    pub(crate) fn take_versions(&mut self) -> Vec<(u64, Tree, Box<[u8]>)> {
-        std::mem::take(&mut self.versions)
     }
 }
 

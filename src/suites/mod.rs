@@ -88,25 +88,35 @@ fn mount_of(dir: &std::path::Path) -> (String, String) {
 }
 
 /// The crash oracle of the garbage collector (TS-14, audit Round A N3):
-/// once the reopened database's seed scan has run, a pass with no snapshot
-/// open leaves no entry of any live tree with a delete stamp at or below
-/// its horizon, version entries (TS-06) included. Entries the seed scan
-/// missed would stay forever, since the commit queues that found them
-/// were lost with the process.
+/// on the reopened database, a pass with no snapshot open leaves no entry
+/// of any live tree with a delete stamp at or below its horizon, version
+/// entries (TS-06) included, and leaves the garbage tree without an entry
+/// at or below it. An entry without its garbage entry would stay forever,
+/// since nothing scans the trees for garbage (TS-14 Garbage tree).
 ///
 /// # Panics
 ///
-/// If the seed scan does not succeed within
-/// [`crate::test_support::WAIT_BOUND`], the pass fails, or an entry keeps
-/// a collectable delete stamp.
+/// If the pass fails, an entry keeps a collectable delete stamp or the
+/// garbage tree keeps a collectable entry.
 fn assert_stamps_collected(e: &crate::storage::engine::Engine, what: &str) {
-    use crate::storage::btree::{DIRECTORY, Tree, decode_directory_entry};
-    use crate::sync::atomic::Ordering;
-    crate::test_support::wait_until(&format!("{what}: the seed scan"), || {
-        !e.core().mvcc.unseeded.load(Ordering::SeqCst)
-    });
+    use crate::storage::btree::{DIRECTORY, Tree, decode_directory_entry, decode_garbage_key};
     let pass = crate::tx::gc::pass(e.core()).unwrap_or_else(|err| panic!("{what}: pass: {err}"));
     let store = e.store();
+    let garbage = store
+        .trees
+        .garbage()
+        .expect("the garbage tree is known after open");
+    store
+        .scan_prefix(garbage, b"", |k, _| {
+            let d = decode_garbage_key(k).map_or(0, |(d, _, _)| d);
+            assert!(
+                d > pass.horizon,
+                "{what}: garbage entry {k:?} at or below the horizon {}",
+                pass.horizon
+            );
+            true
+        })
+        .unwrap();
     let mut trees = Vec::new();
     store
         .scan_prefix(DIRECTORY, b"", |k, v| {

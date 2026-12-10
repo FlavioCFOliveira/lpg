@@ -844,7 +844,7 @@ mod catalog {
     }
 
     /// rmp #75: the longest name counts each 0x00 byte twice, so that its
-    /// escaped key stays within the stamped-key limit (1 016 bytes).
+    /// escaped key stays within the stamped-key limit (1 000 bytes).
     #[test]
     fn a_name_with_zero_bytes_counts_them_twice_against_the_limit() {
         let (_d, e) = db();

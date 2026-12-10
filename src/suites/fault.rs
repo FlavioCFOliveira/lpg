@@ -565,8 +565,8 @@ fn verify(w: Workload, r: &Run, s: &State, arm: Arm, what: &str) {
                 "{what}: a returned index creation is lost"
             );
             assert_intact(&e, what);
-            // The open recovered: the collector's seed scan finds the
-            // delete stamps and the dropped tree again, and its pass
+            // The open recovered: the collector's first pass finds the
+            // delete stamps and the dropped tree in the garbage tree and
             // removes them; the result passes the integrity check.
             let (side, _) = s.side.as_ref().unwrap();
             crate::test_support::wait_until(&format!("{what}: the dropped tree is freed"), || {

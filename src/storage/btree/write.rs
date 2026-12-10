@@ -48,6 +48,23 @@ use crate::storage::wal::{OpenGroup, Wal};
 /// header, 8 bytes each).
 const TRUNK_ENTRIES: u64 = TRUNK_CAP as u64;
 
+/// The pages one internal batch frees from a dropped tree (TS-14 Freeing a
+/// dropped tree, design D6).
+pub(crate) const FREE_BATCH_PAGES: u64 = 1024;
+
+/// The state of one step of the walk that frees a dropped tree
+/// ([`Apply::free_walk`]).
+struct Walk {
+    /// Pages freed by this step.
+    freed: u64,
+    /// Inner pages the step may still free after its last leaf without
+    /// another check: the levels above the leaves.
+    reserve: u64,
+    /// The upper bound of the last subtree the step freed whole; `None`
+    /// before the first, or after the right-most.
+    cursor: Option<Vec<u8>>,
+}
+
 impl Store<'_> {
     /// Height of `tree`: the root's level + 1.
     fn height(&self, tree: Tree) -> Result<u64> {
@@ -94,6 +111,20 @@ impl Store<'_> {
             .map(|w| (w.key.len() + w.value.map_or(0, <[u8]>::len)) as u64)
             .sum::<u64>()
             + 16 * new_trees as u64;
+        // A stamped write can add a garbage entry (TS-14 Garbage tree): a
+        // delete stamp's own, or a version entry's.
+        let stamped = batch.iter().filter(|w| w.stamp != 0);
+        let bytes = bytes
+            + stamped
+                .clone()
+                .map(|w| (w.key.len() + 8 + super::GARBAGE_PREFIX) as u64)
+                .sum::<u64>();
+        if let Some(g) = self.trees.garbage()
+            && stamped.count() > 0
+            && !trees.contains(&g)
+        {
+            trees.push(g);
+        }
         let deletes = batch.iter().filter(|w| w.value.is_none()).count() as u64;
         let mut e = 2 * (bytes.div_ceil(4096) + trees.len() as u64) + new_trees as u64;
         for &t in &trees {
@@ -254,11 +285,10 @@ impl Store<'_> {
     }
 
     /// An internal batch of garbage collection (TS-14, TS-09 Members) under
-    /// the commit latch `st`: removes the entries `deletes` and frees every
-    /// page of the trees `free_trees`, whose directory entries it removes.
-    /// It draws no commit timestamp; with `wal`, its pages take frame
-    /// positions in the open group, which the caller then joins. Any
-    /// failure is undone.
+    /// the commit latch `st`: removes the entries `deletes`, then the
+    /// garbage-tree entries `garbage` (TS-14 Garbage tree). It draws no
+    /// commit timestamp; with `wal`, its pages take frame positions in the
+    /// open group, which the caller then joins. Any failure is undone.
     ///
     /// # Errors
     ///
@@ -268,18 +298,55 @@ impl Store<'_> {
         st: &mut WriteState,
         wal: Option<&Wal>,
         deletes: &[(Tree, &[u8])],
-        free_trees: &[Tree],
+        garbage: &[&[u8]],
     ) -> Result<()> {
         self.health.check()?;
         self.run(st, wal, |a| {
             for &(tree, key) in deletes {
                 a.delete(tree, key)?;
             }
-            for &tree in free_trees {
-                a.free_tree(tree)?;
+            if let Some(g) = a.garbage {
+                for key in garbage {
+                    a.delete(g, key)?;
+                }
             }
             Ok(())
         })
+    }
+
+    /// One internal batch of garbage collection that frees pages of
+    /// `tree`, dropped at `dropped`, under the commit latch `st` (TS-14
+    /// Freeing a dropped tree, design D6): a post-order walk from the root
+    /// that skips the subtrees below `cursor`, already freed, and frees at
+    /// most `budget` pages ([`FREE_BATCH_PAGES`]); a leaf whose own pages
+    /// exceed the budget is freed whole when it is the step's first. Each
+    /// leaf takes with it the garbage entries of its delete-stamped
+    /// entries. If pages remain, the new cursor goes into the drop marker
+    /// ([`super::freeing_directory_entry`]); the step that frees the root
+    /// removes the directory entry and the tree's garbage entry. Returns
+    /// whether the tree is freed and the pages this step freed. Any failure
+    /// is undone.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::apply_batch`]; [`Error::Corruption`] for a page out of
+    /// place.
+    pub(crate) fn free_dropped_step(
+        &self,
+        st: &mut WriteState,
+        wal: Option<&Wal>,
+        tree: Tree,
+        dropped: u64,
+        cursor: Option<&[u8]>,
+        budget: u64,
+    ) -> Result<(bool, u64)> {
+        self.health.check()?;
+        let mut out = (false, 0);
+        self.run(st, wal, |a| {
+            out = a.free_tree_step(tree, dropped, cursor, budget)?;
+            Ok(())
+        })?;
+        Ok(out)
     }
 
     /// TS-16 step 6 under the commit latch `st`: creates `new_trees` empty
@@ -291,7 +358,7 @@ impl Store<'_> {
     /// # Errors
     ///
     /// [`Error::InvalidArgument`] for a key over 1 024 bytes, or a stamped
-    /// key over 1 016 bytes ([`super::check_key_size`]), with nothing
+    /// key over 1 000 bytes ([`super::check_key_size`]), with nothing
     /// changed; ENOSPC or [`Error::MemoryLimit`], undone, with the database
     /// usable; any other error, undone, with the unusable latch set.
     pub(crate) fn apply_batch(
@@ -408,7 +475,6 @@ impl Store<'_> {
         };
         st.free.begin();
         st.undo.clear();
-        st.versions.clear();
         let WriteState {
             free,
             next_tree_id,
@@ -417,7 +483,6 @@ impl Store<'_> {
             log,
             fence,
             freeze,
-            versions,
         } = st;
         let r = {
             let mut a = Apply {
@@ -441,7 +506,7 @@ impl Store<'_> {
                 store: *self,
                 fence,
                 freeze: *freeze,
-                versions: &mut *versions,
+                garbage: self.trees.garbage(),
             };
             body(&mut a).and_then(|()| a.finish())
         };
@@ -494,8 +559,6 @@ impl Store<'_> {
                 log.group.rollback(group_mark);
                 extend_fence(fence, batch, &undo.taken);
                 undo.clear();
-                // The undo restored the pages that held them.
-                versions.clear();
                 // The fence's batch number: readers registered from now on
                 // started after the undo.
                 self.trees.applied.store(batch, Ordering::SeqCst);
@@ -644,8 +707,9 @@ pub(super) struct Apply<'a> {
     /// A leaf this batch rewrites drops every `created_ts` at or below it
     /// ([`super::WriteState::freeze`]).
     freeze: u64,
-    /// The version entries this batch inserts ([`super::WriteState::versions`]).
-    versions: &'a mut Vec<(u64, Tree, Box<[u8]>)>,
+    /// The garbage tree, which receives an entry for each delete stamp this
+    /// batch sets and loses it with the stamp (TS-14 Garbage tree).
+    garbage: Option<Tree>,
 }
 
 impl<'a> Apply<'a> {
@@ -773,21 +837,165 @@ impl<'a> Apply<'a> {
         }
     }
 
-    /// Frees every page of `tree`, a dropped tree no snapshot can read any
-    /// more, and removes its directory entry (TS-14 Garbage collection).
-    /// The pages are found from the root: inner pages, leaves and the
-    /// overflow chains of leaf entries. A tree read operation that still
-    /// holds one of them keeps it from reuse ([`super::super::freelist`]).
-    /// A tree whose directory entry is already gone was freed before: its
-    /// pages are not freed again.
-    fn free_tree(&mut self, tree: Tree) -> Result<()> {
-        if !self.remove(DIRECTORY, &tree.id.to_be_bytes())? {
-            return Ok(());
+    /// Adds the garbage entry of the entry `key` of `tree` delete-stamped at
+    /// `deleted` (TS-14 Garbage tree). Nothing for the garbage tree itself,
+    /// which is unstamped, or before the garbage tree is known.
+    fn garbage_put(&mut self, deleted: u64, tree: Tree, key: &[u8]) -> Result<()> {
+        match self.garbage {
+            Some(g) if g != tree => self.put(g, &super::garbage_key(deleted, tree.id, key), &[]),
+            _ => Ok(()),
         }
-        self.free_pages(tree, false)
     }
 
-    /// Frees every page of `tree`, its root too unless `keep_root`.
+    /// Removes the garbage entry of the entry `key` of tree `tree`
+    /// delete-stamped at `deleted`, if present.
+    fn garbage_delete(&mut self, deleted: u64, tree: u64, key: &[u8]) -> Result<()> {
+        match self.garbage {
+            Some(g) if g.id != tree => self.delete(g, &super::garbage_key(deleted, tree, key)),
+            _ => Ok(()),
+        }
+    }
+
+    /// The step of [`Store::free_dropped_step`] inside its batch.
+    fn free_tree_step(
+        &mut self,
+        tree: Tree,
+        dropped: u64,
+        cursor: Option<&[u8]>,
+        budget: u64,
+    ) -> Result<(bool, u64)> {
+        let height = {
+            let pin = self.pw.fetch(tree.root)?;
+            let g = pin.read()?;
+            if page::tree(&g) != tree.id {
+                return Err(self.corrupt(tree.root, "root of another tree"));
+            }
+            u64::from(node::level(&g)) + 1
+        };
+        let mut w = Walk {
+            freed: 0,
+            reserve: height - 1,
+            cursor: None,
+        };
+        let id = tree.id.to_be_bytes();
+        if self.free_walk(tree, tree.root, None, cursor, budget, &mut w)? {
+            self.delete(DIRECTORY, &id)?;
+            self.garbage_delete(dropped, DIRECTORY.id, &id)?;
+            return Ok((true, w.freed));
+        }
+        let Some(c) = w.cursor else {
+            return Err(self.corrupt(tree.root, "a free step stopped before any subtree"));
+        };
+        self.put(
+            DIRECTORY,
+            &id,
+            &super::freeing_directory_entry(tree.root, dropped, &c),
+        )?;
+        Ok((false, w.freed))
+    }
+
+    /// Frees the subtree of `tree` rooted at page `p`, whose keys lie below
+    /// `upper` (`None`: no bound), in post order, skipping the subtrees
+    /// whose upper bound is at or below `cursor`, which earlier steps
+    /// freed. A leaf is freed with its overflow chains and the garbage
+    /// entries of its delete-stamped entries only if the step's pages stay
+    /// within `budget`, the levels above it included (`w.reserve`), or if
+    /// it is the step's first. An inner page is freed right after its last
+    /// child. Returns whether the subtree is freed whole.
+    ///
+    /// LMDB frees a dropped tree by the same cursor walk, leaves before
+    /// their parents (R-LMDB `libraries/liblmdb/mdb.c:12462-12540`,
+    /// `mdb_drop0`), but in one transaction; here the walk stops at the
+    /// budget and resumes from its cursor. The first leaf is always taken,
+    /// as PostgreSQL VACUUM stores at least one page's dead items however
+    /// low its memory bound (R-PG @ `71e406c`
+    /// `src/backend/access/heap/vacuumlazy.c:1348-1357`), so every step
+    /// progresses.
+    fn free_walk(
+        &mut self,
+        tree: Tree,
+        p: u64,
+        upper: Option<&[u8]>,
+        cursor: Option<&[u8]>,
+        budget: u64,
+        w: &mut Walk,
+    ) -> Result<bool> {
+        let mut children: Vec<(u64, Option<Vec<u8>>)> = Vec::new();
+        let mut chains: Vec<(u64, u64)> = Vec::new();
+        let mut stamped: Vec<(u64, Vec<u8>)> = Vec::new();
+        let leaf = {
+            let pin = self.pw.fetch(p)?;
+            let g = pin.read()?;
+            if page::tree(&g) != tree.id {
+                return Err(self.corrupt(p, "page of another tree"));
+            }
+            match page::page_type(&g) {
+                Some(PageType::Inner) => {
+                    let mut kids = vec![node::leftmost(&g)];
+                    let mut seps: Vec<Vec<u8>> = Vec::new();
+                    node::inner_entries(&g, |k, c| {
+                        seps.push(k.to_vec());
+                        kids.push(c);
+                    })
+                    .map_err(|e| self.corrupt(p, &e))?;
+                    let mut seps = seps.into_iter();
+                    children = kids
+                        .into_iter()
+                        .map(|c| (c, seps.next().or_else(|| upper.map(<[u8]>::to_vec))))
+                        .collect();
+                    false
+                }
+                Some(PageType::Leaf) => {
+                    node::leaf_entries(&g, |_, e| {
+                        if let Value::Overflow { len, first } = e.value {
+                            chains.push((first, len));
+                        }
+                        if e.stamps.deleted != 0 {
+                            stamped.push((e.stamps.deleted, e.key.to_vec()));
+                        }
+                    })
+                    .map_err(|e| self.corrupt(p, &e))?;
+                    true
+                }
+                _ => return Err(self.corrupt(p, "not a tree page")),
+            }
+        };
+        if leaf {
+            let pages = 1 + chains
+                .iter()
+                .map(|&(_, len)| len.div_ceil(OVERFLOW_CAP as u64))
+                .sum::<u64>();
+            if w.freed > 0 && w.freed + pages + w.reserve > budget {
+                return Ok(false);
+            }
+            for (deleted, key) in stamped {
+                self.garbage_delete(deleted, tree.id, &key)?;
+            }
+            for (first, _) in chains {
+                self.free_overflow(first)?;
+            }
+            self.free_page(p)?;
+            w.freed += pages;
+            return Ok(true);
+        }
+        for (c, u) in children {
+            if let (Some(k), Some(u)) = (cursor, u.as_deref())
+                && u <= k
+            {
+                continue;
+            }
+            if !self.free_walk(tree, c, u.as_deref(), cursor, budget, w)? {
+                return Ok(false);
+            }
+            w.cursor = u;
+        }
+        self.free_page(p)?;
+        w.freed += 1;
+        Ok(true)
+    }
+
+    /// Frees every page of `tree`, its root too unless `keep_root`, with
+    /// the garbage entries of its delete-stamped entries.
     fn free_pages(&mut self, tree: Tree, keep_root: bool) -> Result<()> {
         let mut stack = vec![tree.root];
         let mut pages = Vec::new();
@@ -808,13 +1016,21 @@ impl<'a> Apply<'a> {
                 }
                 Some(PageType::Leaf) => {
                     let mut chains = Vec::new();
+                    let mut stamped = Vec::new();
                     node::leaf_entries(&g, |_, e| {
                         if let Value::Overflow { first, .. } = e.value {
                             chains.push(first);
                         }
+                        if e.stamps.deleted != 0 {
+                            stamped.push((e.stamps.deleted, e.key.to_vec()));
+                        }
                     })
                     .map_err(|e| self.corrupt(p, &e))?;
                     drop(g);
+                    drop(pin);
+                    for (deleted, key) in stamped {
+                        self.garbage_delete(deleted, tree.id, &key)?;
+                    }
                     for first in chains {
                         let mut o = first;
                         while o != NONE {
@@ -1064,7 +1280,12 @@ impl<'a> Apply<'a> {
         let r = self.insert_new(tree, &vkey, value, vst);
         self.s.old = old;
         r?;
-        self.versions.push((vst.deleted, tree, vkey.into()));
+        // The delete stamp moves with the entry: so does its garbage entry
+        // (TS-14 Garbage tree).
+        if stamps.deleted != 0 {
+            self.garbage_delete(stamps.deleted, tree.id, key)?;
+        }
+        self.garbage_put(vst.deleted, tree, &vkey)?;
         Ok(Some(chain))
     }
 
@@ -1117,17 +1338,39 @@ impl<'a> Apply<'a> {
     }
 
     /// Sets the delete stamp of `key` in `tree` to `deleted`, keeping the
-    /// entry (TS-14); nothing if `key` is absent.
+    /// entry (TS-14); nothing if `key` is absent. The garbage entry of the
+    /// stamp is added, and that of a delete stamp it replaces removed
+    /// (TS-14 Garbage tree).
     pub(super) fn restamp(&mut self, tree: Tree, key: &[u8], deleted: u64) -> Result<()> {
         self.descend(tree, key)?;
+        let before = {
+            let leaf = self.s.path.last().expect("path holds the leaf").page;
+            let pin = self.pw.fetch(leaf)?;
+            let g = pin.read()?;
+            match node::leaf_get(&g, key, &mut self.s.key)
+                .ok_or_else(|| self.corrupt(leaf, "malformed leaf"))?
+            {
+                Found::Miss => None,
+                Found::Hit(_, st) => Some(st.deleted),
+            }
+        };
         let (applied, _) = self.change_leaf(key, Change::Restamp(deleted))?;
         match applied {
-            Applied::Done(_) | Applied::NotFound => Ok(()),
+            Applied::Done(_) | Applied::NotFound => {}
             // The encoding of an entry grew, or restart points moved under
             // a frozen rewrite: split it.
-            Applied::Full => self
-                .split_apply(tree, key, Change::Restamp(deleted))
-                .map(drop),
+            Applied::Full => {
+                self.split_apply(tree, key, Change::Restamp(deleted))?;
+            }
+        }
+        match before {
+            Some(old) if old != deleted => {
+                if old != 0 {
+                    self.garbage_delete(old, tree.id, key)?;
+                }
+                self.garbage_put(deleted, tree, key)
+            }
+            _ => Ok(()),
         }
     }
 

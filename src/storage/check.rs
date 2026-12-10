@@ -21,6 +21,14 @@
 //!   against child high key, sibling links). Each version entry has a
 //!   delete stamp and follows the current entry of its base key (TS-06
 //!   Version entries).
+//! - **Garbage completeness** (TS-14 Garbage tree, design D6). Every
+//!   entry with a delete stamp, version entries included, and every
+//!   dropped tree has its garbage-tree entry, and the garbage tree holds no
+//!   other entry: each entry found probes the garbage tree, and the count
+//!   of garbage entries must equal the count of what they stand for. A
+//!   dropped tree that garbage collection is freeing is walked from its
+//!   cursor (TS-05 Directory entry): the subtrees below it are freed, so
+//!   their sibling links and version entries are not checked.
 //! - **Membership.** Every page below the page count is in exactly one of:
 //!   page 0, a tree, the free list (trunk or listed page), the record of a
 //!   bulk build (pages it owns that no tree uses,
@@ -39,7 +47,11 @@
 
 use super::btree::bulk::{decode_build_key, decode_ranges};
 use super::btree::node::{self, NONE, Value};
-use super::btree::{DIRECTORY, Store, Tree, version_base};
+use std::collections::HashMap;
+
+use super::btree::{
+    DIRECTORY, Store, Tree, decode_garbage_key, drop_cursor, garbage_key, version_base,
+};
 use super::datafile::Header;
 use super::error::{Error, Result};
 use super::freelist::{Cursors, decode_trunk};
@@ -111,6 +123,15 @@ struct Checker<'s, 'e> {
     /// The key of the last entry, not a version entry, of the tree being
     /// checked, in key order: the base key its version entries follow.
     base: Option<Vec<u8>>,
+    /// The garbage tree, probed for each delete-stamped entry.
+    garbage: Option<Tree>,
+    /// The walk cursor of the dropped tree being checked, while garbage
+    /// collection frees it: the subtrees whose keys all lie below it are
+    /// freed and not visited.
+    freed_below: Option<Vec<u8>>,
+    /// Delete-stamped entries found, each with its garbage entry or a
+    /// problem reported.
+    stamped: u64,
 }
 
 /// Per-level state of a tree walk: the last page seen and its right link.
@@ -363,11 +384,20 @@ impl Checker<'_, '_> {
             let mut chains = Vec::new();
             let mut collected = Vec::new();
             // Version entries (TS-06, TS-12): each has a delete stamp and
-            // follows the current entry of its base key.
+            // follows the current entry of its base key. In a tree being
+            // freed, the current entry may be in a freed leaf.
             let mut versions_bad = Vec::new();
+            let mut deleted = Vec::new();
+            let probe = self
+                .garbage
+                .filter(|g| g.id() != id && id != DIRECTORY.id());
+            let check_versions = self.freed_below.is_none();
             let base = &mut self.base;
             match node::leaf_entries(&page, |_, e| {
-                if e.stamps.version {
+                if probe.is_some() && e.stamps.deleted != 0 {
+                    deleted.push((e.stamps.deleted, e.key.to_vec()));
+                }
+                if e.stamps.version && check_versions {
                     if e.stamps.deleted == 0 {
                         versions_bad.push(format!("version entry {:?} has no delete stamp", e.key));
                     }
@@ -407,6 +437,16 @@ impl Checker<'_, '_> {
             for msg in versions_bad {
                 self.problem(format!("{here}: {msg}"));
             }
+            if let Some(g) = probe {
+                for (d, k) in deleted {
+                    self.stamped += 1;
+                    if self.store.get_stamps(g, &garbage_key(d, id, &k))?.is_none() {
+                        self.problem(format!(
+                            "{here}: entry {k:?} delete-stamped at {d} has no garbage entry"
+                        ));
+                    }
+                }
+            }
             if let Some(c) = collect.as_deref_mut() {
                 c.extend(collected);
             }
@@ -434,6 +474,11 @@ impl Checker<'_, '_> {
                 Some(keys[i - 1].as_slice())
             };
             let hi = keys.get(i).map(Vec::as_slice).or(high);
+            if let (Some(freed), Some(h)) = (self.freed_below.as_deref(), hi)
+                && h <= freed
+            {
+                continue;
+            }
             self.visit(
                 tree,
                 c,
@@ -504,6 +549,60 @@ impl Checker<'_, '_> {
     }
 }
 
+impl Checker<'_, '_> {
+    /// Garbage completeness (module documentation): every dropped tree of
+    /// `listed` has its garbage entry; every garbage entry names a tree of
+    /// `listed`, and a dropped tree's entry its drop timestamp; and the
+    /// garbage entries number the delete-stamped entries found plus the
+    /// dropped trees. Streams the garbage tree; holds one entry at a time.
+    fn check_garbage(&mut self, g: Tree, listed: &HashMap<u64, u64>) -> Result<()> {
+        let mut drops = 0u64;
+        for (&id, &d) in listed {
+            if d != 0 {
+                drops += 1;
+                if self
+                    .store
+                    .get_stamps(g, &garbage_key(d, DIRECTORY.id(), &id.to_be_bytes()))?
+                    .is_none()
+                {
+                    self.problem(format!("dropped tree {id} has no garbage entry"));
+                }
+            }
+        }
+        let mut entries = 0u64;
+        let mut bad = Vec::new();
+        self.store.scan_prefix(g, b"", |k, _| {
+            entries += 1;
+            match decode_garbage_key(k) {
+                None => bad.push(format!("garbage entry {k:?} is malformed")),
+                Some((d, 0, key)) => {
+                    let id = <[u8; 8]>::try_from(key).map(u64::from_be_bytes);
+                    if !id.is_ok_and(|id| listed.get(&id) == Some(&d)) {
+                        bad.push(format!("garbage entry {k:?} names no tree dropped at {d}"));
+                    }
+                }
+                Some((_, t, _)) => {
+                    if !listed.contains_key(&t) {
+                        bad.push(format!("garbage entry {k:?} names tree {t}, not listed"));
+                    }
+                }
+            }
+            bad.len() < MAX_PROBLEMS
+        })?;
+        for msg in bad {
+            self.problem(msg);
+        }
+        if entries != self.stamped + drops {
+            self.problem(format!(
+                "the garbage tree holds {entries} entries, for {} delete-stamped entries \
+                 and {drops} dropped trees",
+                self.stamped
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Store<'_> {
     /// Checks the whole database (TS-12) and reports every problem found.
     /// A checksum failure also sets the unusable latch, as on any read.
@@ -525,11 +624,16 @@ impl Store<'_> {
             bad_checksum: false,
             buf: vec![0u8; PAGE_SIZE],
             base: None,
+            garbage: self.trees.garbage(),
+            freed_below: None,
+            stamped: 0,
         };
         if let Some(h) = c.check_header(st.free_cursors(), st.next_tree_id())? {
             c.check_free_list(&h, self.applied())?;
         }
         let entries = c.check_tree(DIRECTORY, true)?;
+        // Every tree of the directory, with its drop timestamp (0: live).
+        let mut listed: HashMap<u64, u64> = HashMap::new();
         for (k, v) in entries {
             if let Some(owner) = decode_build_key(&k) {
                 let Some(ranges) = decode_ranges(&v) else {
@@ -559,7 +663,14 @@ impl Store<'_> {
                     "directory lists tree {id}, not below the next tree id"
                 ));
             }
+            let dropped = super::btree::decode_directory_entry(&v).map_or(0, |(_, d)| d);
+            listed.insert(id, dropped);
+            c.freed_below = drop_cursor(&v).map(<[u8]>::to_vec);
             c.check_tree(Tree::new(id, root), false)?;
+            c.freed_below = None;
+        }
+        if let Some(g) = c.garbage {
+            c.check_garbage(g, &listed)?;
         }
         for p in 0..page_count {
             if c.owners[p as usize] == Owner::None {

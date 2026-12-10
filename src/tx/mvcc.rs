@@ -1,6 +1,7 @@
 //! The MVCC state shared by the transactions of one database (TS-14): the
 //! snapshot registries, the committed write-key sets, the lock table and
-//! the work of garbage collection.
+//! the wake-up of garbage collection, whose work is in the garbage tree
+//! ([`super::gc`]).
 //!
 //! **Snapshot registry** (TS-14). A slot registry with the protocol of the
 //! page-reuse registry ([`Readers`]). Every atomic operation, and the store
@@ -24,11 +25,8 @@
 //! "older than the oldest snapshot of any active serializable
 //! transaction").
 
-use std::collections::VecDeque;
-
 use super::conflict::Committed;
 use super::lock::LockTable;
-use crate::storage::btree::Tree;
 #[cfg(test)]
 use crate::storage::freelist::Registered;
 use crate::storage::freelist::{Detached, Readers};
@@ -65,17 +63,29 @@ pub(crate) fn horizon(registry: &Readers, published: &AtomicU64) -> u64 {
     p.min(registry.horizon())
 }
 
-/// Work queued for garbage collection, and the thread's wake-up.
+/// The wake-up of the garbage-collection thread.
 #[derive(Debug, Default)]
-pub(crate) struct GcQueue {
-    /// Delete-stamped entries: `(deleted_ts, tree, key)`, in commit order.
-    pub(crate) deleted: VecDeque<(u64, Tree, Box<[u8]>)>,
-    /// Dropped trees: `(drop_ts, tree)`, in commit order.
-    pub(crate) dropped: VecDeque<(u64, Tree)>,
+pub(crate) struct GcSignal {
     /// A commit ended since the last pass.
     pub(crate) notified: bool,
     /// The thread must stop.
     pub(crate) stop: bool,
+}
+
+/// Tests only: what the passes did, for the bounds TS-14 states.
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(crate) struct GcTrace {
+    /// The most garbage entries one chunk held.
+    pub(crate) chunk_entries: usize,
+    /// The most bytes one chunk charged.
+    pub(crate) chunk_bytes: u64,
+    /// The pages each step of a dropped tree's free freed, in order.
+    pub(crate) free_steps: Vec<u64>,
+    /// When non-zero, the pass fails with
+    /// [`crate::storage::error::Error::MemoryLimit`] once `free_steps`
+    /// holds this many steps, as a crash between two steps would stop it.
+    pub(crate) stop_after_steps: usize,
 }
 
 /// The MVCC state of one database.
@@ -89,28 +99,26 @@ pub(crate) struct Mvcc {
     pub(crate) committed: Committed,
     /// The lock table.
     pub(crate) locks: LockTable,
-    /// Garbage-collection work and wake-up.
-    gc: Mutex<GcQueue>,
+    /// Garbage-collection wake-up.
+    gc: Mutex<GcSignal>,
     gc_cv: Condvar,
     /// The next transaction identifier.
     next_tx: AtomicU64,
-    /// The open recovered from a crash and the seed scan of garbage
-    /// collection has not succeeded yet ([`super::gc::seed`]): a clean
-    /// close must not set the clean-shutdown flag, so the next open scans
-    /// again.
-    pub(crate) unseeded: crate::sync::atomic::AtomicBool,
     /// Tests only: while `true`, the thread `lpg-gc` skips its passes, so
     /// a test runs them itself ([`super::gc::pass`]) at chosen points. The
     /// thread holds the lock across its check and its pass, so a test that
     /// sets the flag under it waits for a pass in flight to end.
     #[cfg(test)]
     pub(crate) gc_paused: Mutex<bool>,
-    /// Tests only: the next pass that takes work from the queues fails
-    /// with [`crate::storage::error::Error::MemoryLimit`] before its first
-    /// read, as [`crate::storage::pool::Pool::fetch`] does when every frame
-    /// is pinned or dirty (TS-30 R10).
+    /// Tests only: the next pass fails with
+    /// [`crate::storage::error::Error::MemoryLimit`] before its first read
+    /// of the garbage tree, as [`crate::storage::pool::Pool::fetch`] does
+    /// when every frame is pinned or dirty (TS-30 R10).
     #[cfg(test)]
     pub(crate) gc_fail_read: crate::sync::atomic::AtomicBool,
+    /// Tests only: what the passes did ([`GcTrace`]).
+    #[cfg(test)]
+    pub(crate) gc_trace: Mutex<GcTrace>,
 }
 
 impl std::fmt::Debug for Mvcc {
@@ -127,10 +135,41 @@ impl Mvcc {
         self.next_tx.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// The garbage-collection queue, locked.
-    pub(crate) fn gc(&self) -> MutexGuard<'_, GcQueue> {
-        // Queue updates are single pushes and pops.
+    /// The garbage-collection wake-up, locked.
+    fn gc(&self) -> MutexGuard<'_, GcSignal> {
+        // Updates are single stores.
         self.gc.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Tests only: the trace of the passes ([`GcTrace`]), locked.
+    #[cfg(test)]
+    pub(crate) fn gc_trace(&self) -> MutexGuard<'_, GcTrace> {
+        self.gc_trace.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Tests only: records a chunk of `entries` garbage entries charging
+    /// `bytes`.
+    #[cfg(test)]
+    pub(crate) fn note_chunk(&self, entries: usize, bytes: u64) {
+        let mut t = self.gc_trace();
+        t.chunk_entries = t.chunk_entries.max(entries);
+        t.chunk_bytes = t.chunk_bytes.max(bytes);
+    }
+
+    /// Tests only: records a free step of `pages` pages; fails once the
+    /// steps reach [`GcTrace::stop_after_steps`].
+    ///
+    /// # Errors
+    ///
+    /// [`crate::storage::error::Error::MemoryLimit`] at the stop.
+    #[cfg(test)]
+    pub(crate) fn note_free_step(&self, pages: u64) -> crate::storage::error::Result<()> {
+        let mut t = self.gc_trace();
+        t.free_steps.push(pages);
+        if t.stop_after_steps != 0 && t.free_steps.len() >= t.stop_after_steps {
+            return Err(crate::storage::error::Error::MemoryLimit { requested: 0 });
+        }
+        Ok(())
     }
 
     /// Wakes the garbage collector after a commit (TS-14: it runs after

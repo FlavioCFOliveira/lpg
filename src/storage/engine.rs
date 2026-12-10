@@ -29,7 +29,7 @@
 //! - **Drop** without close stops the threads without a checkpoint; the
 //!   flag stays clear, so the next open recovers (FR-DB-009).
 
-use crate::sync::atomic::{AtomicU64, Ordering};
+use crate::sync::atomic::AtomicU64;
 use crate::sync::thread::JoinHandle;
 use crate::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::ffi::OsStr;
@@ -767,6 +767,13 @@ impl Engine {
             _wal_buffers: wal_buffers,
             _lock: lock,
         });
+        // The garbage tree, which every batch that sets a delete stamp
+        // writes (TS-14 Garbage tree).
+        let garbage = core.store().tree(catalog::GARBAGE_TREE)?.ok_or_else(|| {
+            core.health
+                .fail(Error::Corruption("the garbage tree is missing".into()))
+        })?;
+        core.trees.set_garbage(garbage.root());
         // Step 7: the catalog and the statistics.
         catalog::open(&core, rec.counters.commit_ts)?;
         // Step 8.
@@ -795,10 +802,9 @@ impl Engine {
         let core = engine.core.clone();
         engine.spawn("lpg-checkpoint", move || checkpoint::run_thread(&core))?;
         let core = engine.core.clone();
-        let seed = !c.clean_shutdown;
-        core.mvcc.unseeded.store(seed, Ordering::SeqCst);
+        let first = !c.clean_shutdown;
         engine.spawn("lpg-gc", move || {
-            gc::run_thread(&core, tuning.gc_interval, seed);
+            gc::run_thread(&core, tuning.gc_interval, first);
         })?;
         // The pages of builds a crash interrupted, still owned by their
         // records, are released (`storage::btree::bulk`). ENOSPC or the
@@ -873,16 +879,16 @@ impl Engine {
     /// releases `LOCK`. No commit can be running: `close` takes the engine
     /// by value.
     ///
-    /// The clean-shutdown flag also tells the next open that no garbage is
-    /// left to find (`tx::gc` work queues). When the last pass fails with
-    /// the database usable (ENOSPC or [`Error::MemoryLimit`], undone), or
-    /// the seed scan of a crash-open never succeeded, the close still
-    /// completes, with the flag clear: the next open recovers and scans for
-    /// the garbage again. Shutdown does not depend on garbage collection in
-    /// Memgraph (its storage destructor stops the collector without a last
-    /// pass, R-MG @ `847e224` `src/storage/v2/inmemory/storage.cpp:545-563`)
-    /// or PostgreSQL (the shutdown checkpoint runs no vacuum, R-PG @
-    /// `1f22453` `src/backend/access/transam/xlog.c:7381-7420`).
+    /// The garbage the last pass leaves is in the garbage tree (TS-14), so
+    /// the clean-shutdown flag does not depend on it: a last pass that
+    /// fails with the database usable (ENOSPC or [`Error::MemoryLimit`],
+    /// undone) leaves its garbage entries for the next open's passes, and
+    /// the close completes with the flag set. Shutdown does not depend on
+    /// garbage collection in Memgraph (its storage destructor stops the
+    /// collector without a last pass, R-MG @ `847e224`
+    /// `src/storage/v2/inmemory/storage.cpp:545-563`) or PostgreSQL (the
+    /// shutdown checkpoint runs no vacuum, R-PG @ `1f22453`
+    /// `src/backend/access/transam/xlog.c:7381-7420`).
     ///
     /// # Errors
     ///
@@ -893,7 +899,7 @@ impl Engine {
     pub(crate) fn close(mut self) -> Result<()> {
         self.stop_checkpointer();
         self.core.health.check()?;
-        let mut clean = !self.core.mvcc.unseeded.load(Ordering::SeqCst);
+        let mut clean = true;
         // The builds have stopped: pages a failed release left in a build
         // record are released now. If that fails too, the shutdown is not
         // clean, so the next open releases them, and migration, which needs
@@ -904,16 +910,16 @@ impl Engine {
             Err(_) if !self.core.health.is_unusable() => clean = false,
             Err(e) => return Err(e),
         }
-        // No transaction is left, so the last pass removes every queued
-        // delete stamp and dropped tree; its group is made durable before
-        // the final checkpoint (TS-14; `tx::gc`).
+        // No transaction is left, so the last pass removes every entry of
+        // the garbage tree; its groups are made durable before the final
+        // checkpoint (TS-14; `tx::gc`).
         match gc::pass(&self.core) {
             Ok(p) => {
                 if let Some(seq) = p.group {
                     self.core.wal.wait_durable(seq)?;
                 }
             }
-            Err(_) if !self.core.health.is_unusable() => clean = false,
+            Err(_) if !self.core.health.is_unusable() => {}
             Err(e) => return Err(e),
         }
         checkpoint::run(&self.core, clean)?;

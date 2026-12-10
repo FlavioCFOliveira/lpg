@@ -1228,27 +1228,29 @@ fn a_field_delta_tree_answers_like_a_prefix_tree() {
     assert_check_ok(&e.store());
 }
 
-/// rmp #75, TS-05 Key size (format version 2): a stamped write's key is at
-/// most 1 016 bytes, so that a version entry (base key and 8 bytes) fits
-/// the 1 024-byte limit. A 1 017-byte stamped key fails the whole batch
-/// with `InvalidArgument` and changes nothing; 1 016 bytes stamped and
-/// 1 024 bytes unstamped are accepted.
+/// rmp #75 and #80, TS-05 Key size (format version 2): a stamped write's
+/// key is at most 1 000 bytes, so that a version entry (base key and 8
+/// bytes) and its garbage entry (16 more bytes) fit the 1 024-byte limit.
+/// A 1 001-byte stamped key fails the whole batch with `InvalidArgument`
+/// and changes nothing; 1 000 bytes stamped and 1 024 bytes unstamped are
+/// accepted, and a version entry of the 1 000-byte key and its garbage
+/// entry are written.
 #[test]
-fn a_stamped_key_of_1_017_bytes_fails_with_invalid_argument() {
+fn a_stamped_key_of_1_001_bytes_fails_with_invalid_argument() {
     let dir = crate::test_support::graph_dir();
     let e = engine(dir.path(), 16 << 20);
     let s = e.store();
     let tree = s.create_tree().unwrap();
-    let (k1017, k1016, k1024) = (vec![1u8; 1017], vec![2u8; 1016], vec![3u8; 1024]);
+    let (k1001, k1000, k1024) = (vec![1u8; 1001], vec![2u8; 1000], vec![3u8; 1024]);
     let write = |key, stamp| Write {
         tree,
         key,
         value: Some(b"v"),
         stamp,
     };
-    assert_eq!(MAX_STAMPED_KEY, 1016);
+    assert_eq!(MAX_STAMPED_KEY, 1000);
     let before = (e.data().page_count(), s.check().unwrap().trees);
-    let r = s.apply(&[write(b"ok".as_slice(), 5), write(&k1017, 5)]);
+    let r = s.apply(&[write(b"ok".as_slice(), 5), write(&k1001, 5)]);
     assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
     let mut out = Vec::new();
     assert!(
@@ -1256,9 +1258,23 @@ fn a_stamped_key_of_1_017_bytes_fails_with_invalid_argument() {
         "batch was partly applied"
     );
     assert_eq!((e.data().page_count(), s.check().unwrap().trees), before);
-    s.apply(&[write(&k1016, 5), write(&k1024, 0)]).unwrap();
-    assert!(s.get(tree, &k1016, &mut out).unwrap());
+    s.apply(&[write(&k1000, 5), write(&k1024, 0)]).unwrap();
+    assert!(s.get(tree, &k1000, &mut out).unwrap());
     assert!(s.get(tree, &k1024, &mut out).unwrap());
+    // A put over the 1 000-byte key keeps a 1 008-byte version entry,
+    // whose garbage key has 1 024 bytes.
+    s.apply(&[write(&k1000, 6)]).unwrap();
+    let g = s
+        .trees
+        .garbage()
+        .expect("the garbage tree is known after open");
+    let gkey = crate::storage::btree::garbage_key(
+        6,
+        tree.id(),
+        &crate::storage::btree::version_key(&k1000, 6),
+    );
+    assert_eq!(gkey.len(), 1024);
+    assert!(s.get(g, &gkey, &mut out).unwrap());
     e.check().unwrap();
     assert_check_ok(&s);
 }

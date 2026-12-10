@@ -38,7 +38,7 @@
 //! many nodes of the label as transactions committed, the printed ones
 //! among them; the element, catalog-object and token counters are above
 //! every printed identifier; every printed drop is dropped, and once the
-//! collector's seed scan and pass have freed the dropped trees, no entry
+//! collector's first pass has freed the dropped trees, no entry
 //! keeps a delete stamp at or below the horizon of a pass with no snapshot
 //! open; the integrity check, graphs included, passes again, and the
 //! statistics equal a recount.
@@ -821,9 +821,9 @@ fn check_transactions(e: &Engine, iter: u64, txs: &Printed, drops: &[u64]) {
             "iteration {iter}: printed drop of tree {id} lost"
         );
     }
-    // The open recovered: the collector's seed scan and pass free the
-    // dropped trees and remove the delete-stamped entries; then the
-    // integrity check passes again.
+    // The open recovered: the collector's first pass, through the garbage
+    // tree, frees the dropped trees and removes the delete-stamped entries;
+    // then the integrity check passes again.
     crate::test_support::wait_until(
         &format!("iteration {iter}: the dropped trees are freed"),
         || {

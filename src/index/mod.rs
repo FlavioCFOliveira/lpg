@@ -509,11 +509,11 @@ fn values(def: &SchemaDef, el: &Element) -> Option<Vec<u8>> {
 ///
 /// # Errors
 ///
-/// [`Error::InvalidArgument`] for a key longer than 1 016 bytes.
+/// [`Error::InvalidArgument`] for a key longer than 1 000 bytes.
 pub(crate) fn check_index_key(key: &[u8]) -> Result<()> {
     if key.len() > MAX_STAMPED_KEY {
         return Err(Error::InvalidArgument(
-            "a value too large for an index key of 1 016 bytes",
+            "a value too large for an index key of 1 000 bytes",
         ));
     }
     Ok(())
@@ -776,7 +776,7 @@ fn unique_violation(store: &Store<'_>, tree: Tree, change: &Change) -> Result<bo
 /// # Errors
 ///
 /// [`Error::ConstraintViolation`]; [`Error::InvalidArgument`] for an index
-/// key longer than 1 016 bytes (TS-05 Key size: index trees are stamped)
+/// key longer than 1 000 bytes (TS-05 Key size: index trees are stamped)
 /// or a malformed record in the write set;
 /// storage errors.
 pub(crate) fn derive(core: &Core, store: &Store<'_>, tx: &Transaction, ts: u64) -> Result<Derived> {

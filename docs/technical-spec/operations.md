@@ -193,7 +193,7 @@ related:
   - **At open.** An older version fails with "migration required". A newer version fails without writing anything.
   - **Format version 2** is the current version (FR-OPS-004; user decision 2026-12-10, sprint 8 DECISION comment 89; design task T2, [M-S8D](../evidence/sprint-8/03-storage-core-design.md)). It adds, under one version:
     - version entries and tag bit 3 ([TS-06](storage.md#ts-06-graph-layout));
-    - stamped base keys of at most 1 016 bytes and escaped catalog names ([TS-05](storage.md#ts-05-files-and-pages) Key size, [TS-17](catalog-and-indexes.md#ts-17-catalog-and-statistics));
+    - stamped base keys of at most 1 000 bytes and escaped catalog names ([TS-05](storage.md#ts-05-files-and-pages) Key size, [TS-17](catalog-and-indexes.md#ts-17-catalog-and-statistics));
     - the free-list trunk with `max_batch`, and the tail trunk and free page count in page 0 ([TS-05](storage.md#ts-05-files-and-pages) Free space);
     - the garbage tree, the degree trees and the default lookup indexes ([TS-05](storage.md#ts-05-files-and-pages) Create);
     - the WAL record stream ([TS-09](transactions-and-recovery.md#ts-09-wal-and-group-commit)).

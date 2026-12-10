@@ -148,7 +148,7 @@ pub(crate) const DEFAULT_SCHEMA: &str = "public";
 pub(crate) const DEFAULT_GRAPH: &str = "lpg";
 /// The longest name, in bytes, each 0x00 byte counted twice: a name key is
 /// the kind byte, the parent identifier and the escaped name with its
-/// 2-byte terminator, at most 1 016 bytes, the stamped-key limit (TS-05
+/// 2-byte terminator, at most 1 000 bytes, the stamped-key limit (TS-05
 /// Key size, format version 2).
 pub(crate) const MAX_NAME: usize = crate::storage::btree::MAX_STAMPED_KEY - 9 - 2;
 /// The longest token name, in bytes: a token key is the kind byte, the
@@ -1212,7 +1212,7 @@ impl Transaction {
         self.check_active()?;
         if name.is_empty() || name_len(name) > MAX_NAME {
             return Err(Error::InvalidArgument(
-                "a catalog name is empty or longer than 1 005 bytes",
+                "a catalog name is empty or longer than 989 bytes",
             ));
         }
         if owner.is_empty() || owner.len() > MAX_OWNER {

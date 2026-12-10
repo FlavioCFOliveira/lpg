@@ -518,9 +518,10 @@ fn a_reader_between_the_version_insert_and_the_overwrite_reads_the_old_value() {
 }
 
 /// rmp #77, TS-16 step 6 undo: a batch that fails after it has inserted a
-/// version entry (the second page copy of the batch fails, after the first
+/// version entry (the third page copy of the batch fails, after the first
 /// leaf, which receives the version entry of a value in an overflow chain,
-/// has changed) is undone with its pages: no version entry is left, every
+/// and the garbage-tree leaf, which receives its garbage entry (rmp #80),
+/// have changed) is undone with its pages: no version entry is left, every
 /// entry and value is as before, the old chain belongs to the current
 /// entry again (the integrity check's membership), and the next commit
 /// succeeds.
@@ -550,7 +551,7 @@ fn an_undone_batch_leaves_no_version_entry() {
     let pool = e.pool();
     let n = pool.copy_calls.load(crate::sync::atomic::Ordering::SeqCst);
     pool.fail_copy
-        .store(n + 2, crate::sync::atomic::Ordering::SeqCst);
+        .store(n + 3, crate::sync::atomic::Ordering::SeqCst);
     let mut tx = e.begin(Isolation::Serializable).unwrap();
     tx.put(t, &keys[0], b"small now").unwrap();
     tx.put(t, &keys[599], b"changed").unwrap();
@@ -594,11 +595,13 @@ fn crash_storage(dir: &std::path::Path) -> Arc<dyn crate::storage::Storage> {
 /// opens a snapshot reader after each commit, replaces every value four
 /// times, prints the last commit timestamp once it is durable, then waits,
 /// holding its readers, until the parent kills it (SIGKILL). After the
-/// reopen, before garbage collection runs (its seed scan made to fail),
-/// every version entry the child wrote is still there and is garbage:
-/// deleted at or below the recovered commit timestamp, so no new snapshot
-/// can read it. A new snapshot reads the last values, and the integrity
-/// check passes. The seed scan and a pass then remove every version entry.
+/// reopen, before garbage collection runs (its thread starts paused,
+/// `gc::PAUSED_AT_START`), every version entry the child wrote is still
+/// there and is garbage: deleted at or below the recovered commit
+/// timestamp, so no new snapshot can read it. A new snapshot reads the
+/// last values, and the integrity check passes, garbage completeness
+/// included (TS-12). A pass then removes every version entry, found
+/// through the garbage tree (rmp #80).
 /// Runs on persistent storage, ext4 and XFS, when `LPG_LAB_EXT4` and
 /// `LPG_LAB_XFS` are set ([`crate::test_support::test_dirs`]), else in
 /// `/tmp/lpgram`.
@@ -655,7 +658,7 @@ fn a_crash_with_live_readers_leaves_only_garbage_version_entries() {
             .filter_map(|w| w.parse().ok())
             .collect();
         let (t, last) = (Tree::new(f[0], f[1]), f[2]);
-        crate::tx::gc::FAIL_SEED
+        crate::tx::gc::PAUSED_AT_START
             .lock()
             .unwrap()
             .push(d.path().to_path_buf());
@@ -687,14 +690,13 @@ fn a_crash_with_live_readers_leaves_only_garbage_version_entries() {
         assert_eq!(all(&mut r, t).len(), KEYS as usize);
         r.commit().unwrap();
         e.check().unwrap();
+        let problems = e.store().check().unwrap().problems;
+        assert!(problems.is_empty(), "{problems:?}");
         pause_gc(&e);
-        crate::tx::gc::seed(e.core()).unwrap();
         let p = crate::tx::gc::pass(e.core()).unwrap();
         assert!(p.removed >= versions.len(), "{p:?}");
         assert_eq!(version_entries(&e), 0);
-        // Until here the collector's own seed scan, whenever its thread
-        // starts, fails: only this test removes the entries.
-        crate::tx::gc::FAIL_SEED
+        crate::tx::gc::PAUSED_AT_START
             .lock()
             .unwrap()
             .retain(|p| p != d.path());

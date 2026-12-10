@@ -29,6 +29,12 @@
 //!    group is durable, in group order ([`crate::storage::wal::Progress`]).
 //! 10. **Release the locks** (TS-15), then wake garbage collection.
 //!
+//! Step 6 also writes the garbage entries of the batch (TS-14 Garbage
+//! tree): the B+tree writer adds one for each delete stamp it sets, a
+//! version entry's included, and moves it with the stamp
+//! (`src/storage/btree/write.rs`); the batch adds one for each tree the
+//! transaction drops. Each is therefore logged and atomic with its stamp.
+//!
 //! Snapshot-isolation transactions run every step except 4.
 //!
 //! Without the transaction layer, a commit's input is the whole batch, and
@@ -46,7 +52,7 @@ use crate::index::Derived;
 use crate::obs::names::transactions::{COMMIT_LATENCY, COMMITTED, FAILED_COMMITS};
 use crate::storage::btree::bulk::{Built, Install};
 use crate::storage::btree::{
-    CommitLatch, DIRECTORY, Store, Tree, Write, WriteState, dropped_directory_entry,
+    CommitLatch, DIRECTORY, Store, Tree, Write, WriteState, dropped_directory_entry, garbage_key,
 };
 use crate::storage::engine::Engine;
 use crate::storage::error::{Error, Result};
@@ -344,7 +350,16 @@ impl Engine {
         // Step 2, with placeholder stamps and drop entries: the estimate
         // counts key and value bytes only, and is not a bound (TS-05).
         let placeholder = vec![[0u8; 16]; tx.drops.len()];
-        let estimate = batch_of(tx, 1, &dir_keys, &placeholder);
+        let garbage_placeholder: Vec<Vec<u8>> =
+            dir_keys.iter().map(|k| garbage_key(1, 0, k)).collect();
+        let estimate = batch_of(
+            tx,
+            1,
+            &dir_keys,
+            &placeholder,
+            store.trees.garbage(),
+            &garbage_placeholder,
+        );
         // Step 3. The identifier counters are read under the latch: they
         // cover every identifier this transaction drew (TS-07). A bulk
         // build's pages stay owned by its record until this commit installs
@@ -421,9 +436,9 @@ impl Engine {
 
     /// TS-16 step 6 of transaction `tx` at `ts`, under the latch: applies
     /// the stamped batch, which keeps a version entry of each entry a put
-    /// replaces (TS-06 Version entries); queues the delete stamps, the
-    /// version entries and the dropped trees for garbage collection. Undone
-    /// on failure.
+    /// replaces (TS-06 Version entries) and writes the garbage entry of
+    /// each delete stamp and dropped tree (TS-14 Garbage tree). Undone on
+    /// failure.
     #[expect(
         clippy::too_many_arguments,
         reason = "the latched state and the transaction's batch"
@@ -441,6 +456,7 @@ impl Engine {
     ) -> Result<()> {
         let core = self.core();
         let mvcc = &core.mvcc;
+        let garbage_keys: Vec<Vec<u8>> = dir_keys.iter().map(|k| garbage_key(ts, 0, k)).collect();
         let dir_values: Vec<[u8; 16]> = tx
             .drops
             .iter()
@@ -453,7 +469,14 @@ impl Engine {
         // (TS-14).
         let horizon = super::mvcc::horizon(&mvcc.snapshots, core.wal.progress.published_ts());
         st.set_freeze_horizon(horizon);
-        let mut batch = batch_of(tx, ts, dir_keys, &dir_values);
+        let mut batch = batch_of(
+            tx,
+            ts,
+            dir_keys,
+            &dir_values,
+            store.trees.garbage(),
+            &garbage_keys,
+        );
         batch.extend(derived.writes.iter().map(|w| Write {
             tree: w.tree,
             key: &w.key,
@@ -473,36 +496,21 @@ impl Engine {
             return Err(e);
         }
         effects.publish(core);
-        let versions = st.take_versions();
-        let mut q = mvcc.gc();
-        for ((_, key), p) in &tx.writes {
-            if p.value.is_none() {
-                q.deleted.push_back((ts, p.tree, key.as_slice().into()));
-            }
-        }
-        for w in &derived.writes {
-            if w.value.is_none() && w.stamp != 0 {
-                q.deleted.push_back((ts, w.tree, w.key.as_slice().into()));
-            }
-        }
-        // Each version entry is delete-stamped: collected like any other
-        // delete-stamped entry, with its overflow chain.
-        q.deleted.extend(versions);
-        for t in &tx.drops {
-            q.dropped.push_back((ts, *t));
-        }
         Ok(())
     }
 }
 
 /// The batch of transaction `tx` committing at `ts` (TS-16 Batch): every
 /// pending write stamped with `ts`, then the directory entries `dir_values`
-/// under `dir_keys` of the trees it drops.
+/// under `dir_keys` of the trees it drops and, in the garbage tree
+/// `garbage`, their garbage entries `garbage_keys` (TS-14 Garbage tree).
 fn batch_of<'a>(
     tx: &'a Transaction,
     ts: u64,
     dir_keys: &'a [[u8; 8]],
     dir_values: &'a [[u8; 16]],
+    garbage: Option<Tree>,
+    garbage_keys: &'a [Vec<u8>],
 ) -> Vec<Write<'a>> {
     let mut batch: Vec<Write<'a>> = tx
         .writes
@@ -521,6 +529,14 @@ fn batch_of<'a>(
             value: Some(v),
             stamp: 0,
         });
+    }
+    if let Some(g) = garbage {
+        batch.extend(garbage_keys.iter().map(|k| Write {
+            tree: g,
+            key: k,
+            value: Some(&[]),
+            stamp: 0,
+        }));
     }
     batch
 }
