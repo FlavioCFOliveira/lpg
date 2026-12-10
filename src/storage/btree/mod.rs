@@ -23,14 +23,18 @@
 //! - **Page changes.** Every change goes through [`PageWriter`]. Before the
 //!   first change of an existing page in a batch, it copies the page into
 //!   memory reserved from the accountant, and, when the batch is logged,
-//!   gives the page its frame position in the open WAL group and sets its
-//!   page LSN in the same latched write (TS-09, TS-16 step 6). A failed
+//!   gives the page a page LSN in the open WAL group in the same latched
+//!   write (TS-09, TS-16 step 6). A leaf change that does not split and a
+//!   change of page 0's fields are logged as operation records; every other
+//!   change, and a page's first change after the redo point, is logged as a
+//!   full-page image when the batch ends (TS-09 Records, TS-10). A failed
 //!   batch is undone from the copies ([`write`](mod@write)).
 //!
 //! Keys are byte strings compared byte-wise, at most 1 024 bytes (TS-05).
 
 pub(crate) mod bulk;
 pub(crate) mod node;
+pub(crate) mod redo;
 mod write;
 
 #[cfg(test)]
@@ -52,7 +56,8 @@ use super::freelist::{Cursors, FreeList, Readers, Registered};
 use super::memory::Reservation;
 use super::page::{self, PageType};
 use super::pool::{PinnedPage, Pool};
-use super::wal::{Counters, OpenGroup};
+use super::wal::record::Encoded;
+use super::wal::{Counters, OpenGroup, Wal};
 
 pub(crate) use node::MAX_KEY;
 
@@ -275,12 +280,33 @@ pub(crate) enum Saved {
     Free,
 }
 
+/// How the WAL covers the changes a logged batch made to one page (TS-09
+/// Records, TS-10).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Cover {
+    /// No record yet; holds the page LSN before the batch.
+    Fresh(u64),
+    /// The page's last change in the batch has its operation record.
+    Logged,
+    /// A full-page image of the page's final image is logged when the
+    /// batch ends; later changes in the batch log nothing.
+    Image,
+}
+
+/// One page a batch changed: how its undo restores it and how the WAL
+/// covers its changes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Touched {
+    saved: Saved,
+    cover: Cover,
+}
+
 /// The undo state of one batch (TS-16 step 6): the pages it changed, in
 /// first-change order, and the copy of each one that was in the pool.
 #[derive(Default)]
 pub(crate) struct Undo {
-    /// How each changed page is restored.
-    touched: HashMap<u64, Saved>,
+    /// How each changed page is restored and logged.
+    touched: HashMap<u64, Touched>,
     /// Changed pages in first-change order.
     order: Vec<u64>,
     /// Page copies, one page each, with the page's dirty state before the
@@ -305,6 +331,19 @@ impl Undo {
     }
 }
 
+/// The WAL side of a logged batch: the open group, the WAL that writes
+/// its frames out when its buffer fills, and the full-page horizon.
+pub(crate) struct BatchLog<'p> {
+    pub(crate) group: &'p mut OpenGroup,
+    pub(crate) wal: &'p Wal,
+    /// The full-page horizon (TS-10): a page whose LSN is at most this is
+    /// logged as a full-page image on its first change.
+    pub(crate) horizon: u64,
+    /// Whether the full-page rule applies; only the TS-10 ablation tests
+    /// turn it off (`TestPoints::no_fpi` of the WAL).
+    pub(crate) fpi_rule: bool,
+}
+
 /// Gives access to the pages of a write batch and records each change: the
 /// only path by which tree, free-list and header pages change.
 pub(crate) struct PageWriter<'p> {
@@ -312,8 +351,8 @@ pub(crate) struct PageWriter<'p> {
     data: &'p Datafile,
     undo: &'p mut Undo,
     header: bool,
-    /// The open WAL group when the batch is logged.
-    group: Option<&'p mut OpenGroup>,
+    /// The WAL side when the batch is logged.
+    log: Option<BatchLog<'p>>,
 }
 
 impl<'p> PageWriter<'p> {
@@ -332,37 +371,69 @@ impl<'p> PageWriter<'p> {
         Ok(())
     }
 
-    /// The page LSN of `p` in a logged batch: its frame position in the
-    /// open group plus one frame (TS-09); 0 in an unlogged batch (tests).
-    fn page_lsn(&mut self, p: u64) -> u64 {
-        self.group.as_deref_mut().map_or(0, |g| g.page_lsn(p))
+    /// The page LSN a page takes in a logged batch until its record is
+    /// made: above the open group's start, so that eviction cannot write it
+    /// before the group is durable (TS-09); 0 in an unlogged batch (tests).
+    fn provisional_lsn(&self) -> u64 {
+        self.log.as_ref().map_or(0, |l| l.group.provisional_lsn())
     }
 
-    /// Records that page `p` changes in this batch. Before its first
-    /// change, the page and its dirty state are copied into memory reserved
-    /// from the accountant and, in a logged batch, the page is given its
-    /// page LSN in the open group, in one write-latched step, so that
-    /// eviction cannot write it before its group is durable (TS-09).
+    /// Records that page `p` changes in this batch, with its change logged
+    /// as a full-page image when the batch ends. Before its first change,
+    /// the page and its dirty state are copied into memory reserved from
+    /// the accountant and, in a logged batch, the page is given a page LSN
+    /// in the open group, in one write-latched step, so that eviction cannot
+    /// write it before its group is durable (TS-09).
     ///
     /// # Errors
     ///
     /// [`Error::MemoryLimit`] if the copy does not fit the cap; errors of
     /// [`Pool::fetch`].
     pub(crate) fn mark(&mut self, p: u64) -> Result<()> {
+        if let Some(t) = self.undo.touched.get_mut(&p) {
+            t.cover = Cover::Image;
+            return Ok(());
+        }
+        self.first_change(p, false)
+    }
+
+    /// Records that page `p` changes in this batch by changes the caller
+    /// logs as operation records ([`PageWriter::log`]): a leaf change that
+    /// does not split, or page 0's fields. A page already changed in the
+    /// batch keeps how it is covered.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageWriter::mark`].
+    fn mark_logged(&mut self, p: u64) -> Result<()> {
         if self.undo.touched.contains_key(&p) {
             return Ok(());
         }
+        self.first_change(p, true)
+    }
+
+    /// The first change of page `p` in this batch: its copy, its cover and,
+    /// in a logged batch, its provisional page LSN.
+    fn first_change(&mut self, p: u64, logged: bool) -> Result<()> {
         self.reserve_copy()?;
         let pin = self.pool.fetch(p)?;
         let (mut g, was_dirty) = pin.write_noting_dirty()?;
         self.undo.copies.push((Box::from(&g[..]), was_dirty));
-        self.undo
-            .touched
-            .insert(p, Saved::Copy(self.undo.copies.len() - 1));
+        let cover = if logged {
+            Cover::Fresh(page::lsn(&g))
+        } else {
+            Cover::Image
+        };
+        self.undo.touched.insert(
+            p,
+            Touched {
+                saved: Saved::Copy(self.undo.copies.len() - 1),
+                cover,
+            },
+        );
         self.undo.order.push(p);
-        if self.group.is_some() {
-            let lsn = self.page_lsn(p);
-            page::set_lsn(&mut g, lsn);
+        if self.log.is_some() {
+            page::set_lsn(&mut g, self.provisional_lsn());
         }
         Ok(())
     }
@@ -371,6 +442,56 @@ impl<'p> PageWriter<'p> {
     pub(crate) fn change(&mut self, p: u64) -> Result<PinnedPage<'p>> {
         self.mark(p)?;
         self.pool.fetch(p)
+    }
+
+    /// Records and pins page `p`, whose changes the caller logs as
+    /// operation records ([`PageWriter::mark_logged`]).
+    pub(crate) fn change_logged(&mut self, p: u64) -> Result<PinnedPage<'p>> {
+        self.mark_logged(p)?;
+        self.pool.fetch(p)
+    }
+
+    /// In a logged batch, makes room in the open group's buffer for a
+    /// record of `need` bytes, before the caller latches the page it
+    /// changes ([`Wal::make_room`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Wal::make_room`].
+    pub(crate) fn make_room(&mut self, need: usize) -> Result<()> {
+        match self.log.as_mut() {
+            Some(l) => l.wal.make_room(l.group, need),
+            None => Ok(()),
+        }
+    }
+
+    /// Logs `rec`, the operation record of the change just made to page
+    /// `p`, whose write latch the caller holds as `g`, and sets the page
+    /// LSN to the record's end. Nothing is logged when the batch is not
+    /// logged, or when the page is covered by a full-page image: already,
+    /// or now, because this is its first change after the full-page
+    /// horizon (TS-10). The caller made room for the record
+    /// ([`PageWriter::make_room`]).
+    pub(crate) fn log(&mut self, p: u64, g: &mut [u8], rec: &Encoded<'_>) {
+        let Some(l) = self.log.as_mut() else {
+            return;
+        };
+        let t = self
+            .undo
+            .touched
+            .get_mut(&p)
+            .expect("a logged page was marked");
+        match t.cover {
+            Cover::Image => return,
+            Cover::Fresh(before) if l.fpi_rule && before <= l.horizon => {
+                t.cover = Cover::Image;
+                return;
+            }
+            _ => {}
+        }
+        let end = l.group.append(rec);
+        page::set_lsn(g, end);
+        t.cover = Cover::Logged;
     }
 
     /// Records and pins page `p`, newly taken, without reading it: its frame
@@ -401,7 +522,9 @@ impl<'p> PageWriter<'p> {
     /// [`Error::MemoryLimit`] if a copy does not fit the cap; errors of
     /// [`Pool::create`].
     pub(crate) fn create(&mut self, p: u64) -> Result<PinnedPage<'p>> {
-        if !self.undo.touched.contains_key(&p) {
+        if let Some(t) = self.undo.touched.get_mut(&p) {
+            t.cover = Cover::Image;
+        } else {
             let saved = if self.undo.freed.contains(&p) {
                 let (pin, dirty) = match self.pool.resident(p) {
                     Some(found) => found,
@@ -414,10 +537,16 @@ impl<'p> PageWriter<'p> {
             } else {
                 Saved::Free
             };
-            self.undo.touched.insert(p, saved);
+            self.undo.touched.insert(
+                p,
+                Touched {
+                    saved,
+                    cover: Cover::Image,
+                },
+            );
             self.undo.order.push(p);
         }
-        let lsn = self.page_lsn(p);
+        let lsn = self.provisional_lsn();
         self.pool.create(p, lsn)
     }
 
@@ -504,13 +633,17 @@ struct Step {
     idx: usize,
 }
 
-/// The WAL state kept under the commit latch: the open group and the
-/// counters of the last commit applied.
+/// The WAL state kept under the commit latch: the open group, the
+/// counters of the last commit applied and the full-page horizon.
 pub(crate) struct LogState {
     /// The open WAL group (TS-09).
     pub(crate) group: OpenGroup,
     /// Counters after the last commit that joined a group.
     pub(crate) counters: Counters,
+    /// The full-page horizon: the redo point of the latest checkpoint
+    /// (TS-10), set by the checkpoint under the latch when it fixes the
+    /// redo point (TS-11 step 1).
+    pub(crate) horizon: u64,
 }
 
 /// State changed only by the writer, under the write latch.

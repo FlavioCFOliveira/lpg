@@ -12,7 +12,7 @@
 //! If anything fails, the copies are written back, newest first change
 //! first, and the in-memory state the batch changed is restored: the free
 //! list (from its journal), the next tree identifier, the data file's page
-//! count and the open group's frame positions. The pages the batch took
+//! count and the open group's record stream. The pages the batch took
 //! return to the free list or the reserve; the next batch that takes one of
 //! them first waits for every tree read operation that started before the
 //! undo. This is SQLite's rollback journal kept in memory (R-SQLITE
@@ -33,15 +33,16 @@ use super::node::{
     self, Applied, Change, Edit, Found, MAX_INLINE, NONE, OVERFLOW_CAP, Place, Stamps, Value,
 };
 use super::{
-    DIRECTORY, Keys, LogState, NewTree, PageWriter, Saved, Scratch, Step, Store, Tree, Undo, Write,
-    WriteState,
+    BatchLog, Cover, DIRECTORY, Keys, NewTree, PageWriter, Saved, Scratch, Step, Store, Tree, Undo,
+    Write, WriteState,
 };
 use crate::storage::datafile::Header;
 use crate::storage::error::{Error, Result};
 use crate::storage::freelist::{FreeList, Readers, TRUNK_CAP};
 use crate::storage::page::{self, PageType};
 use crate::storage::pool::PinnedPage;
-use crate::storage::wal::Wal;
+use crate::storage::wal::record::{self, Encoded};
+use crate::storage::wal::{OpenGroup, Wal};
 
 /// Page numbers one free-list trunk holds (TS-05: 8 KiB less a 48-byte
 /// header, 8 bytes each).
@@ -397,6 +398,7 @@ impl Store<'_> {
         let saved_tree_id = st.next_tree_id;
         let saved_page_count = self.data.page_count();
         let group_mark = st.log.group.mark();
+        let horizon = st.log.horizon;
         // Once durable, every commit that freed a page this batch can take
         // is durable (TS-16 step 6 undo, item 3).
         let freed_durable = if wal.is_some() {
@@ -424,7 +426,12 @@ impl Store<'_> {
                     data: self.data,
                     undo,
                     header: false,
-                    group: wal.map(|_| &mut log.group),
+                    log: wal.map(|w| BatchLog {
+                        group: &mut log.group,
+                        wal: w,
+                        horizon,
+                        fpi_rule: fpi_rule(w),
+                    }),
                 },
                 free,
                 next_tree_id,
@@ -440,23 +447,18 @@ impl Store<'_> {
         };
         #[cfg(test)]
         let r = r.and_then(|()| wal.map_or(Ok(()), |w| w.points.run_batch(undo.freed.len())));
-        // The segments this group will reach exist before the commit joins
-        // it, so that ENOSPC there fails only this commit (TS-09). Then the
-        // latch is checked again: a failure elsewhere while this batch ran
-        // (another thread's checksum or I/O error) fails it (TS-12), before
-        // any image enters the group.
+        // The full-page images close the batch's records. The segments this
+        // group will reach then exist before the commit joins it, so that
+        // ENOSPC there fails only this commit (TS-09). Then the latch is
+        // checked again: a failure elsewhere while this batch ran (another
+        // thread's checksum or I/O error) fails it (TS-12) before it joins.
         let r = r
+            .and_then(|()| wal.map_or(Ok(()), |w| self.log_images(undo, &mut log.group, w)))
             .and_then(|()| wal.map_or(Ok(()), |w| w.ensure_through(log.group.end())))
-            .and_then(|()| self.health.check())
-            .and_then(|()| {
-                if wal.is_some() {
-                    self.capture(undo, log)
-                } else {
-                    Ok(())
-                }
-            });
+            .and_then(|()| self.health.check());
         match r {
             Ok(()) => {
+                log.group.end_batch();
                 undo.clear();
                 // Readers that start from now on see this batch applied.
                 self.trees.applied.store(batch, Ordering::SeqCst);
@@ -505,35 +507,39 @@ impl Store<'_> {
         }
     }
 
-    /// Copies the final image of every page the batch changed into the
-    /// open group (TS-09 Capture). The pages are dirty with a page LSN above
-    /// the durable LSN, so they are still in the pool.
-    ///
-    /// All pages are pinned and latched before the first image is copied,
-    /// so a failure leaves every frame slot of the group unchanged: a slot
-    /// of a page that an earlier commit of the same group changed keeps that
-    /// commit's image.
+    /// Ends the records of a logged batch (TS-09 Records, TS-10): logs a
+    /// full-page image of the final image of every page the batch covers
+    /// by one ([`Cover::Image`]), in first-change order, and sets its page
+    /// LSN to the image's end; gives a page the batch latched but did not
+    /// change ([`Cover::Fresh`]) its page LSN back. The pages are dirty with
+    /// a page LSN above the durable LSN, so they are still in the pool.
+    /// Each image is a separate record; a failure leaves earlier ones in
+    /// the stream, which the undo of the batch gives back.
     ///
     /// # Errors
     ///
     /// [`Error::Corruption`] if a changed page is no longer in the pool;
-    /// [`Error::Unusable`] for a poisoned latch.
-    fn capture(&self, undo: &Undo, log: &mut LogState) -> Result<()> {
-        let pins = undo
-            .order
-            .iter()
-            .map(|&p| {
-                self.pool.resident(p).map(|(pin, _)| pin).ok_or_else(|| {
-                    Error::Corruption(format!("page {p} changed by the batch left the pool"))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let guards = pins
-            .iter()
-            .map(|pin| pin.read_for_capture())
-            .collect::<Result<Vec<_>>>()?;
-        for (&p, g) in undo.order.iter().zip(&guards) {
-            log.group.capture(p, g);
+    /// [`Error::Unusable`]; errors of [`Wal::make_room`].
+    fn log_images(&self, undo: &Undo, group: &mut OpenGroup, wal: &Wal) -> Result<()> {
+        for &p in &undo.order {
+            let cover = undo.touched[&p].cover;
+            if cover == Cover::Logged {
+                continue;
+            }
+            if cover == Cover::Image {
+                wal.make_room(group, record::FPI_LEN)?;
+            }
+            let (pin, _) = self.pool.resident(p).ok_or_else(|| {
+                Error::Corruption(format!("page {p} changed by the batch left the pool"))
+            })?;
+            let mut g = pin.write()?;
+            match cover {
+                Cover::Fresh(before) => page::set_lsn(&mut g, before),
+                _ => {
+                    let end = group.append(&Encoded::fpi(p, &g));
+                    page::set_lsn(&mut g, end);
+                }
+            }
         }
         Ok(())
     }
@@ -561,7 +567,7 @@ impl Store<'_> {
         let mut first = Ok(());
         for &p in undo.order.iter().rev() {
             let restore = || -> Result<()> {
-                match undo.touched[&p] {
+                match undo.touched[&p].saved {
                     Saved::Copy(i) => {
                         let pin = match self.pool.resident(p) {
                             Some((pin, _)) => pin,
@@ -591,6 +597,20 @@ impl Store<'_> {
         }
         first
     }
+}
+
+/// Whether the full-page rule applies to batches logged in `wal` (TS-10):
+/// always, except in the ablation tests ([`crate::storage::wal::TestPoints::no_fpi`]).
+#[cfg(test)]
+fn fpi_rule(wal: &Wal) -> bool {
+    !wal.points.no_fpi.load(Ordering::Relaxed)
+}
+
+/// Whether the full-page rule applies to batches logged in `_wal` (TS-10):
+/// always.
+#[cfg(not(test))]
+fn fpi_rule(_wal: &Wal) -> bool {
+    true
 }
 
 /// After an undo, the pages the undone batch took join the reuse fence
@@ -633,16 +653,26 @@ impl<'a> Apply<'a> {
         Error::Corruption(format!("page {p}: {what}"))
     }
 
-    /// Writes the fields of page 0 if this batch changed them.
+    /// Writes the fields of page 0 if this batch changed them, logging an
+    /// `HDR_SET` record for each field whose value changed (TS-09 Records).
     fn finish(&mut self) -> Result<()> {
         if self.pw.header {
-            let pin = self.pw.change(0)?;
+            self.pw
+                .make_room(usize::from(record::HDR_COUNT) * record::HDR_LEN)?;
+            let pin = self.pw.change_logged(0)?;
             let mut g = pin.write()?;
             let mut h = Header::decode(&g)?;
+            let before = header_fields(&h);
             self.free.set_header(&mut h);
             h.next_tree_id = *self.next_tree_id;
             h.page_count = self.store.data.page_count();
             h.write_fields(&mut g);
+            for (i, (old, new)) in before.into_iter().zip(header_fields(&h)).enumerate() {
+                if old != new {
+                    let field = u8::try_from(i).expect("five fields");
+                    self.pw.log(0, &mut g, &Encoded::hdr_set(field, new));
+                }
+            }
         }
         Ok(())
     }
@@ -890,27 +920,28 @@ impl<'a> Apply<'a> {
     /// Applies `change` for `key` to the leaf at the end of `self.s.path`,
     /// in place. When the leaf holds a `created_ts` at or below the batch's
     /// horizon, the whole leaf is rewritten without it (TS-14: stamps are
-    /// frozen when a page is next rewritten). Returns the outcome and
-    /// whether the leaf is now empty.
+    /// frozen when a page is next rewritten; [`node::leaf_change`]). A
+    /// change made is logged as its leaf record, with every input of
+    /// [`node::leaf_change`], so that redo repeats it (TS-09 Determinism).
+    /// Returns the outcome and whether the leaf is now empty.
     fn change_leaf(&mut self, key: &[u8], change: Change<'_>) -> Result<(Applied, bool)> {
         let leaf = self.s.path.last().expect("path holds the leaf").page;
-        let pin = self.pw.change(leaf)?;
+        let rec = Encoded::leaf(leaf, self.freeze, key, change);
+        self.pw.make_room(rec.len())?;
+        let pin = self.pw.change_logged(leaf)?;
         let mut g = pin.write()?;
-        let rewrite = node::leaf_has_frozen(&g, self.freeze)
-            .ok_or_else(|| self.corrupt(leaf, "malformed leaf"))?;
-        let applied = if rewrite {
-            node::leaf_rewrite(
-                &mut g,
-                key,
-                change,
-                &mut self.s.es,
-                &mut self.s.enc,
-                self.freeze,
-            )
-        } else {
-            node::leaf_apply(&mut g, key, change, &mut self.s.enc)
-        }
+        let applied = node::leaf_change(
+            &mut g,
+            key,
+            change,
+            &mut self.s.es,
+            &mut self.s.enc,
+            self.freeze,
+        )
         .ok_or_else(|| self.corrupt(leaf, "malformed leaf"))?;
+        if matches!(applied, Applied::Done(_)) {
+            self.pw.log(leaf, &mut g, &rec);
+        }
         Ok((applied, node::count(&g) == 0))
     }
 
@@ -1398,4 +1429,16 @@ impl<'a> Apply<'a> {
         }
         Ok(())
     }
+}
+
+/// The fields of page 0 that `HDR_SET` sets, in field order (TS-09
+/// Records; [`Header::write_fields`] offsets 40 to 72).
+fn header_fields(h: &Header) -> [u64; 5] {
+    [
+        h.free_list_head,
+        h.next_tree_id,
+        h.page_count,
+        h.free_list_tail,
+        h.free_pages,
+    ]
 }

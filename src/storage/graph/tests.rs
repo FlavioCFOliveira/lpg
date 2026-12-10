@@ -767,13 +767,16 @@ mod graph {
         let final_counts = e.core().catalog.stats().counts().clone();
         drop(e);
         let e = reopen(d.path());
+        // The tree held `saved`; the open's checkpoint saved the counts it
+        // recovered (TS-11 Open, rmp #79).
+        assert_ne!(saved, final_counts, "precondition: the counts moved");
         assert_eq!(
             crate::catalog::stats::load(e.core())
                 .unwrap()
                 .counts()
                 .clone(),
-            saved,
-            "precondition: the tree holds the older counts"
+            final_counts,
+            "the open's checkpoint saved the recovered counts"
         );
         assert_eq!(
             *e.core().catalog.stats().counts(),

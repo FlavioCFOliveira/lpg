@@ -9,11 +9,12 @@
 //! of both [`Engine::create`] and [`Engine::open`]; there is no default
 //! (FR-LIM-003).
 //!
-//! - **Open** runs TS-13 steps 1–3 here, steps 4–6 in [`super::recovery`],
-//!   then step 8: it creates the first WAL segment if the log was empty and
-//!   runs a checkpoint, whose `CONTROL` slot clears the clean-shutdown flag
-//!   and whose sequence number becomes this open's salt (TS-09). Only then
-//!   do the threads start.
+//! - **Open** runs TS-13 steps 1–3 here, steps 4–6 in [`super::recovery`]
+//!   (pass 1 before the buffer pool exists, pass 2 through it), then step
+//!   8: it creates the first WAL segment if the log was empty and runs a
+//!   checkpoint, whose `CONTROL` slot clears the clean-shutdown flag and
+//!   whose sequence number becomes this open's salt (TS-09). Only then do
+//!   the threads start.
 //! - **Create** writes the files of TS-05, `data-1` with the catalog tree
 //!   holding the default schema and default graph owned by the principal it
 //!   receives, the statistics tree and the default graph's trees (TS-17
@@ -42,12 +43,14 @@ use super::control::{Control, ControlSlots};
 use super::datafile::Datafile;
 use super::error::{Error, Health, Result};
 use super::freelist::FreeList;
-use super::memory::MemoryAccountant;
+use super::memory::{MemoryAccountant, Reservation};
 use super::page::PAGE_SIZE;
 use super::pool::{DEFAULT_FLOOR_PERMILLE, Pool, Sizing};
 use super::recovery;
 use super::spill::clear_tmp;
-use super::wal::{ClosedGroup, OpenGroup, TEMP_SEGMENT, Wal};
+use super::wal::{
+    ClosedGroup, FRAME_SIZE, OpenGroup, PAYLOAD, TEMP_SEGMENT, Wal, group_buffer_frames,
+};
 use super::{Storage, StorageLock};
 use crate::catalog::{self, Catalog};
 use crate::obs::MetricsSink;
@@ -140,14 +143,16 @@ fn is_leftover(name: &OsStr, live: Option<u64>) -> bool {
 }
 
 /// Checkpoint triggers (TS-11): every `interval` or every `commits`
-/// commits, whichever comes first; and the period of garbage collection
-/// (TS-14).
+/// commits, whichever comes first, or when the WAL written since the redo
+/// point reaches `wal_bytes`; and the period of garbage collection (TS-14).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Tuning {
     /// Time between periodic checkpoints.
     pub(crate) checkpoint_interval: Duration,
     /// Commits between checkpoints.
     pub(crate) checkpoint_commits: u64,
+    /// WAL bytes since the redo point that start a checkpoint.
+    pub(crate) checkpoint_wal_bytes: u64,
     /// Time between periodic garbage-collection passes; commits also wake
     /// the collector.
     pub(crate) gc_interval: Duration,
@@ -155,23 +160,38 @@ pub(crate) struct Tuning {
 
 impl Default for Tuning {
     /// Neo4j's `db.checkpoint.interval.time` and `db.checkpoint.interval.tx`
-    /// defaults, 15 minutes and 100 000 transactions (TS-11), and
-    /// Memgraph's garbage-collection period, 30 seconds (TS-14).
+    /// defaults, 15 minutes and 100 000 transactions (TS-11); the WAL
+    /// volume at which PostgreSQL's defaults request a checkpoint, 512 MiB
+    /// ([`CHECKPOINT_WAL_BYTES`]); and Memgraph's garbage-collection period,
+    /// 30 seconds (TS-14).
     fn default() -> Tuning {
         Tuning {
             checkpoint_interval: Duration::from_secs(15 * 60),
             checkpoint_commits: 100_000,
+            checkpoint_wal_bytes: CHECKPOINT_WAL_BYTES,
             gc_interval: Duration::from_secs(30),
         }
     }
 }
 
+/// The WAL volume trigger of TS-11, 512 MiB: the WAL written since the
+/// redo point at which PostgreSQL's defaults request a checkpoint.
+/// PostgreSQL derives `CheckPointSegments` = ⌊`max_wal_size` / (1 +
+/// `checkpoint_completion_target`)⌋ segments (R-PG @ `71e406c`
+/// `src/backend/access/transam/xlog.c:2255-2281`), ⌊64 / 1.9⌋ = 33 with its
+/// defaults of 1 GB and 0.9 and 16 MiB segments
+/// (`src/backend/utils/misc/postgresql.conf.sample:281, 284`), and requests
+/// the checkpoint once the WAL reaches `CheckPointSegments − 1` segments
+/// past the redo point's (`XLogCheckpointNeeded`, `xlog.c:2364-2372`): 32
+/// segments of 16 MiB.
+pub(crate) const CHECKPOINT_WAL_BYTES: u64 = 32 * (16 << 20);
+
 /// What recovery did at open.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct RecoveryStats {
-    /// Groups replayed.
+    /// Valid groups from the redo point to the WAL end.
     pub(crate) groups: u64,
-    /// Page images written.
+    /// Page records redone (TS-13 step 6).
     pub(crate) pages: u64,
     /// WAL bytes from the redo point to the WAL end.
     pub(crate) bytes: u64,
@@ -235,6 +255,8 @@ pub(crate) struct Core {
     pub(crate) skip_reserve: crate::sync::atomic::AtomicBool,
     /// The online index builds of this open (TS-18).
     pub(crate) builds: crate::index::Builds,
+    /// The accountant's bytes for the two WAL group buffers (TS-08).
+    _wal_buffers: Reservation,
     /// Declared last, so it is released after every file is closed.
     _lock: Box<dyn StorageLock>,
 }
@@ -641,7 +663,8 @@ impl Engine {
         min_wal_end: u64,
     ) -> Result<Engine> {
         let c = *control.current();
-        let rec = recovery::recover(&*storage, location, c.generation, &c, &data)?;
+        // Step 4 and pass 1.
+        let rec = recovery::scan(&*storage, location, c.generation, &c)?;
         if rec.wal_end < min_wal_end {
             // PostgreSQL: "WAL ends before end of online backup" (R-PG
             // `src/backend/access/transam/xlog.c:6598`).
@@ -650,16 +673,9 @@ impl Engine {
                 rec.wal_end
             )));
         }
-        let header = data.load_header()?;
-        if header.format_version != c.format_version {
-            return Err(Error::Corruption(format!(
-                "data file format version {} differs from CONTROL version {}",
-                header.format_version, c.format_version
-            )));
-        }
         let data = Arc::new(data);
         let accountant = MemoryAccountant::with_sink(memory_cap, sink.clone());
-        // Every page in the data file is durable up to the WAL end.
+        // Every record up to the WAL end is durable.
         let durable_lsn = Arc::new(AtomicU64::new(rec.wal_end));
         let pool = Pool::new(
             data.clone(),
@@ -669,15 +685,39 @@ impl Engine {
             sink.clone(),
             DEFAULT_FLOOR_PERMILLE,
         )?;
+        // Pass 2, through the pool. Its pages reach the data file before
+        // page 0 is read; the open checkpoint syncs them.
+        let redone = recovery::redo(&rec, &pool, &data)?;
+        if redone > 0 {
+            pool.write_dirty()?;
+        }
+        let header = data.load_header()?;
+        if header.format_version != c.format_version {
+            return Err(Error::Corruption(format!(
+                "data file format version {} differs from CONTROL version {}",
+                header.format_version, c.format_version
+            )));
+        }
+        // The open group's buffer and the writer's, reserved once for the
+        // life of the open (TS-08, TS-09 Open-group buffer).
+        let frames = group_buffer_frames(memory_cap);
+        let wal_buffers = pool.reserve(2 * (frames * FRAME_SIZE + PAYLOAD) as u64)?;
         let (free, last_batch) = FreeList::load(&pool, &header)?;
         let log = LogState {
-            group: OpenGroup::new(1, rec.wal_end, Vec::new(), rec.counters),
+            group: OpenGroup::new(
+                1,
+                rec.wal_end,
+                Vec::with_capacity(frames * FRAME_SIZE),
+                frames,
+                rec.counters,
+            ),
             counters: rec.counters,
+            horizon: rec.redo_point,
         };
         let trees = Trees::new(&header, free, last_batch, log);
         let recovered = RecoveryStats {
             groups: rec.groups,
-            pages: rec.pages,
+            pages: redone,
             bytes: rec.bytes,
             empty_log: rec.empty_log,
             clean: c.clean_shutdown,
@@ -724,6 +764,7 @@ impl Engine {
             #[cfg(test)]
             skip_reserve: crate::sync::atomic::AtomicBool::new(false),
             builds: crate::index::Builds::default(),
+            _wal_buffers: wal_buffers,
             _lock: lock,
         });
         // Step 7: the catalog and the statistics.
@@ -747,6 +788,8 @@ impl Engine {
             core.wal.run_writer(
                 |spare| core.close_group(spare),
                 || core.checkpoints.request_precreate(),
+                |end| core.checkpoints.note_wal(end),
+                Vec::with_capacity(frames * FRAME_SIZE),
             );
         })?;
         let core = engine.core.clone();

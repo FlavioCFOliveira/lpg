@@ -1187,7 +1187,7 @@ pub(crate) fn write_leaf(
 }
 
 /// A change to one key of a leaf.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Change<'a> {
     /// Insert or replace the value, with these stamps.
     Put(Value<'a>, Stamps),
@@ -1533,6 +1533,27 @@ pub(crate) fn leaf_rewrite(
     let ok = write_leaf(p, place, es, 0..n, enc);
     debug_assert!(ok, "fit checked above");
     Some(Applied::Done(freed))
+}
+
+/// Applies `change` for `key` to a leaf in place, as a write batch does
+/// and as redo of a leaf record does (TS-09 Determinism): when the leaf
+/// holds a `created_ts` at or below `horizon`, the whole leaf is rewritten
+/// without it ([`leaf_rewrite`]); otherwise only the entries the change
+/// moves are re-encoded ([`leaf_apply`]). The outcome depends only on the
+/// page and the arguments. `None` for a malformed leaf.
+pub(crate) fn leaf_change(
+    p: &mut [u8],
+    key: &[u8],
+    change: Change<'_>,
+    es: &mut Entries,
+    enc: &mut Encoder,
+    horizon: u64,
+) -> Option<Applied> {
+    if leaf_has_frozen(p, horizon)? {
+        leaf_rewrite(p, key, change, es, enc, horizon)
+    } else {
+        leaf_apply(p, key, change, enc)
+    }
 }
 
 /// The shortest separator `s` with `left < s <= right`: the prefix of

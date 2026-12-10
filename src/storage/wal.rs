@@ -1,5 +1,5 @@
-//! The write-ahead log (TS-09): frames, segments, the open group and the
-//! writer thread `lpg-wal`.
+//! The write-ahead log (TS-09): frames, the record stream, segments, the
+//! open group and the writer thread `lpg-wal`.
 //!
 //! **Frames.** Every frame is [`FRAME_SIZE`] bytes: a [`FRAME_HEADER`]-byte
 //! header and an 8 KiB payload. Integers are little-endian.
@@ -7,22 +7,30 @@
 //! | Offset | Size | Field |
 //! |---|---|---|
 //! | 0 | 4 | CRC-32C of bytes 4..[`FRAME_SIZE`] |
-//! | 4 | 1 | kind: 1 page image, 2 commit |
-//! | 5 | 3 | zero |
+//! | 4 | 1 | kind: 1 records, 2 commit (the last frame of a group) |
+//! | 5 | 2 | commit frame: offset of the `COMMIT` record in the payload; else 0 |
+//! | 7 | 1 | zero |
 //! | 8 | 8 | LSN: the frame's position in the frame stream |
 //! | 16 | 8 | salt of the open that wrote the frame |
-//! | 24 | 8 | page number (page frame); 0 (commit frame) |
-//! | 32 | 8192 | page image (page frame); commit record (commit frame) |
+//! | 24 | 8 | commit frame: LSN of the group's first frame; else 0 |
+//! | 32 | 8192 | payload: the group's record stream ([`record`]) |
 //!
-//! The commit record, at offset 32: the LSN of the group's first frame,
-//! the group's first and last commit timestamps, then the next element,
-//! catalog-object and token identifiers (8 bytes each); the rest is zero.
-//!
-//! A frame is valid when its CRC-32C matches, its kind is known and its LSN
+//! A frame is valid when its CRC-32C matches, its kind is known, a commit
+//! frame's record offset leaves room for the `COMMIT` record, and its LSN
 //! equals its position. A group is valid when its commit frame is valid,
 //! records the group's start as its first LSN, every frame from the start
 //! is valid and carries the commit frame's salt, and the salt is at least
 //! the salt of the group before it (TS-09).
+//!
+//! **Record stream.** The payloads of a group's frames, in order, form one
+//! byte stream of records ([`record`]); a record may span frames. The
+//! stream ends with the `COMMIT` record, in the last frame, whose rest is
+//! zero. The page LSN a record gives its page is the LSN just after the
+//! record's last byte (its end LSN). PostgreSQL's records continue across
+//! WAL pages the same way (`xlp_rem_len`, R-PG @ `71e406c`
+//! `src/include/access/xlog_internal.h:46-50, 75`), and its `XLogInsert`
+//! returns the end of the record as the page LSN
+//! (`src/backend/access/transam/xloginsert.c:474-477`).
 //!
 //! **Segments.** Files `wal-<g>-<lsn>` of [`SEGMENT_SIZE`] bytes, each
 //! holding [`SEGMENT_FRAMES`] frames; the bytes after the last frame are not
@@ -30,19 +38,24 @@
 //! ends in it, and it is made durable (`sync_data`, then `sync_dir`) before
 //! it is used (TS-09 creation order).
 //!
-//! **Group commit.** A committer, under the commit latch, gives each page it
-//! changes the next frame position of the open group (page LSN = position +
-//! one frame), and at the end of its apply copies the page's final image
-//! into the group. The writer thread takes the commit latch only to swap
-//! the open group for an empty one, then fills the frame headers, writes
-//! the group with one `write_at` per segment it touches, and calls
-//! `sync_data` on each. Only then does it advance the durable LSN and wake
-//! the committers of the group. Group k+1 is therefore written only after
-//! the `sync_data` of group k has returned. While the writer syncs one
-//! group, later committers join the next: the batching of PostgreSQL's
+//! **Group commit.** A committer, under the commit latch, appends the
+//! records of its changes to the open group's buffer, a fixed number of
+//! frames reserved at open ([`group_buffer_frames`]). When the buffer
+//! would overflow, the committer writes the completed frames to their
+//! segment positions once the previous group is durable, without a sync
+//! ([`Wal::make_room`]). The writer thread takes the commit latch only to
+//! swap the open group for an empty one, then appends the `COMMIT` record,
+//! fills the frame headers, writes the rest of the group with one
+//! `write_at` per segment it touches, and calls `sync_data` on every
+//! segment the group touched. Only then does it advance the durable LSN and
+//! wake the committers of the group. Group k+1 is therefore written only
+//! after the `sync_data` of group k has returned. While the writer syncs
+//! one group, later committers join the next: the batching of PostgreSQL's
 //! `XLogFlush` (R-PG `src/backend/access/transam/xlog.c:2893-2899`) and of
 //! InnoDB's log writer and flusher threads (R-INNO `log/log0write.cc`,
-//! "Background redo log threads").
+//! "Background redo log threads"). A checkpoint closes and writes the open
+//! group itself, under the commit latch ([`Wal::write_open_group`], TS-11
+//! step 1).
 //!
 //! **Gather window** (task #15). The committers a durable group wakes
 //! rejoin only after the writer has closed the next group, so without a
@@ -71,7 +84,7 @@
 
 use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -85,12 +98,20 @@ use crate::obs::names::transaction_log::{
     APPEND_BATCH_SIZE, APPENDED_BYTES, FLUSHES, FRAMES, GROUPS, SEGMENTS_CREATED, SIZE,
 };
 
+pub(crate) mod record;
+
+use record::{COMMIT_LEN, Encoded};
+
 /// Bytes of a frame header.
 pub(crate) const FRAME_HEADER: usize = 32;
-/// Bytes of one frame: header and one page.
-pub(crate) const FRAME_SIZE: usize = FRAME_HEADER + PAGE_SIZE;
+/// Bytes of one frame: header and payload.
+pub(crate) const FRAME_SIZE: usize = FRAME_HEADER + PAYLOAD;
 /// [`FRAME_SIZE`] as `u64`, for LSN arithmetic.
 pub(crate) const FRAME_BYTES: u64 = FRAME_SIZE as u64;
+/// Bytes of a frame's payload: record-stream bytes per frame.
+pub(crate) const PAYLOAD: usize = PAGE_SIZE;
+/// [`PAYLOAD`] as `u64`.
+const PAYLOAD_BYTES: u64 = PAYLOAD as u64;
 /// Bytes of a segment file (TS-09).
 pub(crate) const SEGMENT_SIZE: u64 = 16 << 20;
 /// Frames in one segment: ⌊16 MiB / frame size⌋.
@@ -98,10 +119,23 @@ pub(crate) const SEGMENT_FRAMES: u64 = SEGMENT_SIZE / FRAME_BYTES;
 /// LSNs one segment holds.
 pub(crate) const SEGMENT_SPAN: u64 = SEGMENT_FRAMES * FRAME_BYTES;
 
-/// Frame kind of a page image.
-pub(crate) const KIND_PAGE: u8 = 1;
-/// Frame kind of a commit frame.
+/// Frame kind of a frame that is not the last of its group.
+pub(crate) const KIND_RECORDS: u8 = 1;
+/// Frame kind of a commit frame, the last of its group.
 pub(crate) const KIND_COMMIT: u8 = 2;
+
+/// Bytes the open group's buffer and the writer's buffer take together,
+/// at most (TS-08, TS-09 Open-group buffer).
+pub(crate) const GROUP_BUFFERS: u64 = 1 << 20;
+
+/// Frames each of the two group buffers holds for memory cap `cap`: half of
+/// the smaller of [`GROUP_BUFFERS`] and `cap / 16`, and at least 4, so that
+/// a frame being filled, the longest record and the `COMMIT` record always
+/// fit after a flush.
+pub(crate) fn group_buffer_frames(cap: u64) -> usize {
+    let bytes = GROUP_BUFFERS.min(cap / 16) / 2;
+    ((bytes / FRAME_BYTES) as usize).max(4)
+}
 
 /// Bytes of the zero buffer a new segment is written from.
 const ZERO_CHUNK: usize = 1 << 20;
@@ -120,6 +154,18 @@ static ZERO_FRAME: [u8; FRAME_SIZE] = [0; FRAME_SIZE];
 fn grow_frames(frames: &mut Vec<u8>, len: usize) {
     while frames.len() < len {
         frames.extend_from_slice(&ZERO_FRAME);
+    }
+}
+
+/// The stream offset where a record of header size `header` starts when
+/// `len` stream bytes are taken: `len`, or the next frame boundary when
+/// fewer than `header` bytes are left in the frame ([`record`] Placement).
+fn placed(len: u64, header: usize) -> u64 {
+    let used = len % PAYLOAD_BYTES;
+    if used != 0 && PAYLOAD_BYTES - used < header as u64 {
+        len - used + PAYLOAD_BYTES
+    } else {
+        len
     }
 }
 
@@ -180,7 +226,8 @@ fn put_u64(b: &mut [u8], at: usize, v: u64) {
     b[at..at + 8].copy_from_slice(&v.to_le_bytes());
 }
 
-/// The commit record of a commit frame.
+/// The commit record of a group, with the group's first LSN from its
+/// commit frame's header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct CommitRecord {
     /// LSN of the group's first frame.
@@ -195,57 +242,60 @@ pub(crate) struct CommitRecord {
 /// The decoded header of a valid frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct FrameHead {
-    /// [`KIND_PAGE`] or [`KIND_COMMIT`].
+    /// [`KIND_RECORDS`] or [`KIND_COMMIT`].
     pub(crate) kind: u8,
     /// Salt of the open that wrote it.
     pub(crate) salt: u64,
-    /// Page number of a page frame.
-    pub(crate) page: u64,
+    /// Commit frame: offset of the `COMMIT` record in the payload.
+    pub(crate) commit_at: usize,
+    /// Commit frame: LSN of the group's first frame.
+    pub(crate) first_lsn: u64,
 }
 
 /// Writes the header and checksum of frame `f` (exactly [`FRAME_SIZE`]
-/// bytes), whose payload is already in place.
-pub(crate) fn seal_frame(f: &mut [u8], kind: u8, lsn: u64, salt: u64, page: u64) {
+/// bytes), whose payload is already in place. A commit frame records the
+/// offset `commit_at` of its `COMMIT` record and its group's first LSN
+/// `first_lsn`; a records frame passes 0 for both.
+pub(crate) fn seal_frame(
+    f: &mut [u8],
+    kind: u8,
+    lsn: u64,
+    salt: u64,
+    commit_at: usize,
+    first_lsn: u64,
+) {
     debug_assert_eq!(f.len(), FRAME_SIZE);
     f[4] = kind;
-    f[5..8].fill(0);
+    let at = u16::try_from(commit_at).expect("an offset in the payload");
+    f[5..7].copy_from_slice(&at.to_le_bytes());
+    f[7] = 0;
     put_u64(f, 8, lsn);
     put_u64(f, 16, salt);
-    put_u64(f, 24, page);
+    put_u64(f, 24, first_lsn);
     let crc = crc32c::crc32c(&f[4..]);
     f[0..4].copy_from_slice(&crc.to_le_bytes());
 }
 
-/// Writes a commit record into the payload of frame `f`.
-pub(crate) fn put_commit(f: &mut [u8], r: &CommitRecord) {
-    let p = &mut f[FRAME_HEADER..];
-    p.fill(0);
-    put_u64(p, 0, r.first_lsn);
-    put_u64(p, 8, r.first_ts);
-    put_u64(p, 16, r.counters.commit_ts);
-    put_u64(p, 24, r.counters.next_element_id);
-    put_u64(p, 32, r.counters.next_catalog_id);
-    put_u64(p, 40, r.counters.next_token_id);
-}
-
-/// The commit record of a commit frame `f`.
-pub(crate) fn commit_record(f: &[u8]) -> CommitRecord {
-    let p = &f[FRAME_HEADER..];
-    CommitRecord {
-        first_lsn: u64_at(p, 0),
-        first_ts: u64_at(p, 8),
-        counters: Counters {
-            commit_ts: u64_at(p, 16),
-            next_element_id: u64_at(p, 24),
-            next_catalog_id: u64_at(p, 32),
-            next_token_id: u64_at(p, 40),
-        },
+/// The commit record of a valid commit frame `f` with header `h`, or `None`
+/// if the bytes at its record offset are not a `COMMIT` record.
+pub(crate) fn commit_record(f: &[u8], h: &FrameHead) -> Option<CommitRecord> {
+    let at = FRAME_HEADER + h.commit_at;
+    match record::decode(&f[at..at + COMMIT_LEN])? {
+        record::Record::Commit {
+            first_ts, counters, ..
+        } => Some(CommitRecord {
+            first_lsn: h.first_lsn,
+            first_ts,
+            counters,
+        }),
+        _ => None,
     }
 }
 
 /// The header of frame `f` read at position `lsn`, or `None` if the frame
 /// is not valid there: a short read, a checksum mismatch, an unknown kind,
-/// or an LSN other than `lsn` (TS-09).
+/// a commit-record offset with no room for the record, or an LSN other
+/// than `lsn` (TS-09).
 pub(crate) fn decode_frame(f: &[u8], lsn: u64) -> Option<FrameHead> {
     if f.len() != FRAME_SIZE {
         return None;
@@ -255,30 +305,44 @@ pub(crate) fn decode_frame(f: &[u8], lsn: u64) -> Option<FrameHead> {
         return None;
     }
     let kind = f[4];
-    if kind != KIND_PAGE && kind != KIND_COMMIT {
-        return None;
-    }
-    Some(FrameHead {
+    let commit_at = usize::from(u16::from_le_bytes([f[5], f[6]]));
+    let ok = match kind {
+        KIND_RECORDS => commit_at == 0,
+        KIND_COMMIT => commit_at + COMMIT_LEN <= PAYLOAD,
+        _ => false,
+    };
+    ok.then(|| FrameHead {
         kind,
         salt: u64_at(f, 16),
-        page: u64_at(f, 24),
+        commit_at,
+        first_lsn: u64_at(f, 24),
     })
 }
 
-/// The open group: the pages committers have changed since the writer last
-/// closed a group, each with its frame position and, once its commit has
-/// joined, its final image. Changed only under the commit latch.
+/// The open group: the record stream committers have appended since the
+/// writer last closed a group. Changed only under the commit latch.
+///
+/// Its buffer holds the frames from frame `base` of the group on; the
+/// frames before `base` have been written to their segments by
+/// [`Wal::make_room`]. The last frame in the buffer may be partly filled.
 pub(crate) struct OpenGroup {
     /// Number of this group: 1 for the first group of an open.
     seq: u64,
     /// LSN of the group's first frame.
     start: u64,
-    /// Page of each frame position, in position order.
-    pages: Vec<u64>,
-    /// Frame index of each page in `pages`.
-    index: HashMap<u64, u32>,
-    /// One frame-sized slot per page; the payload holds the page image.
+    /// Frame slots from frame `base` on; each payload holds stream bytes.
     frames: Vec<u8>,
+    /// Frame slots the buffer may hold.
+    cap: usize,
+    /// Index in the group of the first frame in `frames`.
+    base: u64,
+    /// Stream bytes taken, padding included.
+    len: u64,
+    /// Stream offset where the batch in progress started.
+    batch: Option<u64>,
+    /// The stream bytes, from the start of their frame, before the batch's
+    /// start, once that frame has been written out; for an undo.
+    saved: Vec<u8>,
     /// Commits that have joined.
     commits: u64,
     /// Internal batches that have joined (TS-09 Members).
@@ -290,16 +354,25 @@ pub(crate) struct OpenGroup {
 }
 
 impl OpenGroup {
-    /// An empty group numbered `seq`, starting at `start`, reusing the
-    /// allocation of `frames`.
-    pub(crate) fn new(seq: u64, start: u64, mut frames: Vec<u8>, counters: Counters) -> OpenGroup {
+    /// An empty group numbered `seq`, starting at `start`, with a buffer of
+    /// `cap` frame slots that reuses the allocation of `frames`.
+    pub(crate) fn new(
+        seq: u64,
+        start: u64,
+        mut frames: Vec<u8>,
+        cap: usize,
+        counters: Counters,
+    ) -> OpenGroup {
         frames.clear();
         OpenGroup {
             seq,
             start,
-            pages: Vec::new(),
-            index: HashMap::new(),
             frames,
+            cap,
+            base: 0,
+            len: 0,
+            batch: None,
+            saved: Vec::new(),
             commits: 0,
             batches: 0,
             first_ts: 0,
@@ -312,33 +385,108 @@ impl OpenGroup {
         self.seq
     }
 
-    /// The page LSN of `page` in this group: its frame position plus one
-    /// frame. The page takes the next position on its first change in the
-    /// group and keeps it afterwards (TS-09).
-    pub(crate) fn page_lsn(&mut self, page: u64) -> u64 {
-        let i = match self.index.get(&page) {
-            Some(&i) => i,
-            None => {
-                let i = u32::try_from(self.pages.len()).expect("fewer than 2^32 pages per group");
-                self.pages.push(page);
-                self.index.insert(page, i);
-                i
+    /// LSN of the group's first frame.
+    pub(crate) fn start(&self) -> u64 {
+        self.start
+    }
+
+    /// The LSN just after stream byte `o - 1`: the end LSN of a record
+    /// that ends at stream offset `o`, with `o > 0`.
+    fn lsn_after(&self, o: u64) -> u64 {
+        debug_assert!(o > 0);
+        let last = o - 1;
+        self.start
+            + (last / PAYLOAD_BYTES) * FRAME_BYTES
+            + FRAME_HEADER as u64
+            + last % PAYLOAD_BYTES
+            + 1
+    }
+
+    /// A page LSN for a page this group changes before its record is made:
+    /// above the start of the group, so not durable before the group is,
+    /// and at most its end (TS-09 Page LSN).
+    pub(crate) fn provisional_lsn(&self) -> u64 {
+        self.start + 1
+    }
+
+    /// Frames the group takes if closed now, its commit frame included.
+    fn frame_count(&self) -> u64 {
+        (placed(self.len, COMMIT_LEN) + COMMIT_LEN as u64).div_ceil(PAYLOAD_BYTES)
+    }
+
+    /// Whether the buffer holds a record of `need` bytes more, and the
+    /// `COMMIT` record after it.
+    pub(crate) fn has_room(&self, need: usize) -> bool {
+        let end = placed(self.len, record::HEADER) + need as u64;
+        let frames = (placed(end, COMMIT_LEN) + COMMIT_LEN as u64).div_ceil(PAYLOAD_BYTES);
+        frames - self.base <= self.cap as u64
+    }
+
+    /// Appends the record `rec` to the stream and returns its end LSN. The
+    /// caller has made room for it ([`Wal::make_room`]).
+    pub(crate) fn append(&mut self, rec: &Encoded<'_>) -> u64 {
+        debug_assert!(self.has_room(rec.len()), "room made before the append");
+        let mut at = placed(self.len, record::HEADER);
+        let end = at + rec.len() as u64;
+        grow_frames(
+            &mut self.frames,
+            (end.div_ceil(PAYLOAD_BYTES) - self.base) as usize * FRAME_SIZE,
+        );
+        for part in rec.parts() {
+            let mut b = part;
+            while !b.is_empty() {
+                let frame = (at / PAYLOAD_BYTES - self.base) as usize;
+                let off = (at % PAYLOAD_BYTES) as usize;
+                let n = b.len().min(PAYLOAD - off);
+                let pos = frame * FRAME_SIZE + FRAME_HEADER + off;
+                self.frames[pos..pos + n].copy_from_slice(&b[..n]);
+                b = &b[n..];
+                at += n as u64;
             }
-        };
-        self.start + (u64::from(i) + 1) * FRAME_BYTES
-    }
-
-    /// The number of positions taken, for [`OpenGroup::rollback`].
-    pub(crate) fn mark(&self) -> usize {
-        self.pages.len()
-    }
-
-    /// Gives back every position taken since `mark` (TS-16 step 6 undo).
-    pub(crate) fn rollback(&mut self, mark: usize) {
-        for p in self.pages.drain(mark..) {
-            self.index.remove(&p);
         }
-        self.frames.truncate(self.pages.len() * FRAME_SIZE);
+        self.len = end;
+        self.lsn_after(end)
+    }
+
+    /// Starts a batch and returns its mark, for [`OpenGroup::rollback`].
+    pub(crate) fn mark(&mut self) -> u64 {
+        self.batch = Some(self.len);
+        self.saved.clear();
+        self.len
+    }
+
+    /// Ends the batch in progress: its records stay.
+    pub(crate) fn end_batch(&mut self) {
+        self.batch = None;
+        self.saved.clear();
+    }
+
+    /// Gives back every stream byte taken since `mark` (TS-16 step 6 undo).
+    /// Frames already written out from there on hold bytes that no valid
+    /// group will ever cover: they are rewritten before this group's commit
+    /// frame is written, or lie after it as frames of a group that is never
+    /// closed.
+    pub(crate) fn rollback(&mut self, mark: u64) {
+        let frame = mark / PAYLOAD_BYTES;
+        let off = (mark % PAYLOAD_BYTES) as usize;
+        if frame >= self.base {
+            let keep = (mark.div_ceil(PAYLOAD_BYTES) - self.base) as usize;
+            self.frames.truncate(keep * FRAME_SIZE);
+            if off != 0 {
+                let at = (frame - self.base) as usize * FRAME_SIZE + FRAME_HEADER;
+                self.frames[at + off..at + PAYLOAD].fill(0);
+            }
+        } else {
+            debug_assert_eq!(self.saved.len(), off, "the batch's frame was saved");
+            self.frames.clear();
+            self.base = frame;
+            if off != 0 {
+                grow_frames(&mut self.frames, FRAME_SIZE);
+                self.frames[FRAME_HEADER..FRAME_HEADER + off].copy_from_slice(&self.saved);
+            }
+        }
+        self.len = mark;
+        self.end_batch();
     }
 
     /// The lowest durable LSN at which every member (commit or internal
@@ -355,19 +503,16 @@ impl OpenGroup {
         }
     }
 
-    /// The WAL end after this group if it were closed now: its page frames
-    /// and its commit frame.
+    /// The WAL end after this group if it were closed now: its frames and
+    /// its commit frame.
     pub(crate) fn end(&self) -> u64 {
-        self.start + (self.pages.len() as u64 + 1) * FRAME_BYTES
+        self.start + self.frame_count() * FRAME_BYTES
     }
 
-    /// Copies `image`, the final image of `page` in the joining commit, into
-    /// the page's frame slot (TS-09 Capture).
-    pub(crate) fn capture(&mut self, page: u64, image: &[u8]) {
-        let i = self.index[&page] as usize;
-        grow_frames(&mut self.frames, self.pages.len() * FRAME_SIZE);
-        let at = i * FRAME_SIZE + FRAME_HEADER;
-        self.frames[at..at + PAGE_SIZE].copy_from_slice(image);
+    /// Stream bytes taken (tests).
+    #[cfg(test)]
+    pub(crate) fn stream_len(&self) -> u64 {
+        self.len
     }
 
     /// Records that a commit with timestamp `commit_ts` joined, leaving the
@@ -386,21 +531,39 @@ impl OpenGroup {
         self.batches += 1;
     }
 
-    /// Whether any commit has joined.
-    pub(crate) fn has_commits(&self) -> bool {
-        self.commits > 0
-    }
-
     /// Whether any member, a commit or an internal batch, has joined: the
     /// writer then closes the group (TS-09 Members).
     pub(crate) fn has_members(&self) -> bool {
         self.commits > 0 || self.batches > 0
     }
 
+    /// The completed frames not yet written out: `(first index, count)`.
+    fn completed(&self) -> (u64, u64) {
+        (self.base, self.len / PAYLOAD_BYTES - self.base)
+    }
+
+    /// Drops the first `n` frames of the buffer, written out: before they
+    /// go, the bytes before the batch's start in its frame are saved for an
+    /// undo.
+    fn drop_written(&mut self, n: u64) {
+        if let Some(m) = self.batch {
+            let frame = m / PAYLOAD_BYTES;
+            if frame >= self.base && frame < self.base + n {
+                let at = (frame - self.base) as usize * FRAME_SIZE + FRAME_HEADER;
+                let off = (m % PAYLOAD_BYTES) as usize;
+                self.saved.clear();
+                self.saved.extend_from_slice(&self.frames[at..at + off]);
+            }
+        }
+        self.frames.drain(..n as usize * FRAME_SIZE);
+        self.base += n;
+    }
+
     /// Closes the group: the next group, numbered one higher, starts at this
     /// group's end with the allocation of `spare`.
     pub(crate) fn close(&mut self, spare: Vec<u8>) -> ClosedGroup {
-        let next = OpenGroup::new(self.seq + 1, self.end(), spare, self.counters);
+        debug_assert!(self.batch.is_none(), "no batch in progress at a close");
+        let next = OpenGroup::new(self.seq + 1, self.end(), spare, self.cap, self.counters);
         let g = std::mem::replace(self, next);
         // A group without commits records an empty range of commit
         // timestamps, its first above its last (TS-09 Members).
@@ -412,37 +575,68 @@ impl OpenGroup {
         ClosedGroup {
             seq: g.seq,
             start: g.start,
-            pages: g.pages,
             frames: g.frames,
+            base: g.base,
+            len: g.len,
             commits: g.commits,
             first_ts,
             counters: g.counters,
         }
     }
+
+    /// Gives the buffer `frames` back to a group that has no record yet.
+    fn reuse(&mut self, mut frames: Vec<u8>) {
+        debug_assert_eq!(self.len, 0);
+        frames.clear();
+        self.frames = frames;
+    }
 }
 
-/// A group the writer has taken from the commit latch.
+/// A group the writer, or a checkpoint, has taken from the commit latch.
 pub(crate) struct ClosedGroup {
     seq: u64,
     start: u64,
-    pages: Vec<u64>,
     frames: Vec<u8>,
+    base: u64,
+    len: u64,
     commits: u64,
     first_ts: u64,
     counters: Counters,
 }
 
 impl ClosedGroup {
-    /// The WAL end after this group.
-    fn end(&self) -> u64 {
-        self.start + (self.pages.len() as u64 + 1) * FRAME_BYTES
+    /// Index in the group of its commit frame.
+    fn commit_frame(&self) -> u64 {
+        placed(self.len, COMMIT_LEN) / PAYLOAD_BYTES
     }
 
-    /// Fills every frame header and the commit frame, with `salt`.
+    /// The WAL end after this group.
+    fn end(&self) -> u64 {
+        self.start + (self.commit_frame() + 1) * FRAME_BYTES
+    }
+
+    /// LSN of the first frame still to write.
+    fn write_from(&self) -> u64 {
+        self.start + self.base * FRAME_BYTES
+    }
+
+    /// Appends the `COMMIT` record and fills every frame header still to
+    /// write, with `salt`.
     fn seal(&mut self, salt: u64) {
-        let n = self.pages.len();
-        grow_frames(&mut self.frames, (n + 1) * FRAME_SIZE);
-        self.frames.truncate((n + 1) * FRAME_SIZE);
+        let at = placed(self.len, COMMIT_LEN);
+        let last = at / PAYLOAD_BYTES;
+        let n = (last + 1 - self.base) as usize;
+        grow_frames(&mut self.frames, n * FRAME_SIZE);
+        self.frames.truncate(n * FRAME_SIZE);
+        let commit_at = (at % PAYLOAD_BYTES) as usize;
+        let rec = Encoded::commit(self.first_ts, &self.counters, 0);
+        let pos = (n - 1) * FRAME_SIZE + FRAME_HEADER + commit_at;
+        let mut w = pos;
+        for part in rec.parts() {
+            self.frames[w..w + part.len()].copy_from_slice(part);
+            w += part.len();
+        }
+        let (base, start) = (self.base, self.start);
         for (i, f) in self
             .frames
             .as_chunks_mut::<FRAME_SIZE>()
@@ -450,29 +644,16 @@ impl ClosedGroup {
             .iter_mut()
             .enumerate()
         {
-            let lsn = self.start + i as u64 * FRAME_BYTES;
-            if i < n {
-                debug_assert_eq!(
-                    super::page::lsn(&f[FRAME_HEADER..]),
-                    lsn + FRAME_BYTES,
-                    "page image carries its frame's page LSN"
-                );
-                seal_frame(f, KIND_PAGE, lsn, salt, self.pages[i]);
+            let index = base + i as u64;
+            let lsn = start + index * FRAME_BYTES;
+            if index < last {
+                seal_frame(f, KIND_RECORDS, lsn, salt, 0, 0);
             } else {
-                put_commit(
-                    f,
-                    &CommitRecord {
-                        first_lsn: self.start,
-                        first_ts: self.first_ts,
-                        counters: self.counters,
-                    },
-                );
-                seal_frame(f, KIND_COMMIT, lsn, salt, 0);
+                seal_frame(f, KIND_COMMIT, lsn, salt, commit_at, start);
             }
         }
     }
 }
-
 /// The segment files, by first LSN.
 type SegmentMap = BTreeMap<u64, Arc<dyn StorageFile>>;
 
@@ -567,7 +748,8 @@ impl Progress {
     }
 
     /// The durable LSN and the counters of the last durable group, read
-    /// together.
+    /// together (the `loom` model of publish order).
+    #[cfg(loom)]
     pub(crate) fn durable_point(&self) -> (u64, Counters) {
         let f = self.flow();
         (self.durable_lsn(), f.durable_counters)
@@ -824,7 +1006,10 @@ pub(crate) struct TestPoints {
     /// In a commit, after its apply step and before it joins the open
     /// group, with the commit latch held (TS-16 between steps 6 and 7).
     pub(crate) after_apply: Mutex<Option<Hook>>,
-    /// In a checkpoint's step 2, before each wait of the revisit loop.
+    /// In a checkpoint, once step 1 has fixed the redo point and released
+    /// the commit latch, before step 3 writes pages.
+    pub(crate) checkpoint_fixed: Mutex<Option<Hook>>,
+    /// In a checkpoint's step 3, before each wait of the revisit loop.
     pub(crate) checkpoint_revisit: Mutex<Option<Hook>>,
     /// In a backup, after step 1, with the backup-or-load latch held.
     pub(crate) backup_started: Mutex<Option<Hook>>,
@@ -836,10 +1021,15 @@ pub(crate) struct TestPoints {
     /// [`crate::storage::btree::bulk`]).
     pub(crate) bulk_page: Mutex<Option<Hook>>,
     /// In every logged write batch, after its body has changed its pages
-    /// and before its images are captured, with the commit latch held: the
+    /// and before its full-page images are logged, with the commit latch held: the
     /// point where a reader without the latch can see the batch half done,
     /// and where an error makes the batch undo itself (TS-16 step 6).
     pub(crate) batch_body: Mutex<Option<BatchHook>>,
+    /// Ablation of the full-page rule (TS-10): when set, a logged batch
+    /// logs a leaf or header change as its operation record even on the
+    /// page's first change after the redo point. Only the torn-page tests
+    /// set it, to show that recovery then fails.
+    pub(crate) no_fpi: crate::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -976,12 +1166,6 @@ impl Wal {
     /// The durable LSN.
     pub(crate) fn durable_lsn(&self) -> u64 {
         self.progress.durable_lsn()
-    }
-
-    /// The durable LSN and the counters of the last durable group, read
-    /// together (TS-11 step 1: the redo point and what a checkpoint saves).
-    pub(crate) fn durable_point(&self) -> (u64, Counters) {
-        self.progress.durable_point()
     }
 
     /// The highest published commit timestamp (TS-16 step 9), loaded
@@ -1122,32 +1306,33 @@ impl Wal {
         Ok(())
     }
 
-    /// Writes the frames of `g` (sealed) and syncs every segment they touch.
-    fn write_group(&self, g: &ClosedGroup) -> io::Result<u64> {
-        let segs: Vec<(u64, Arc<dyn StorageFile>)> = {
-            let map = self.segments();
-            let first = map
-                .range(..=g.start)
-                .next_back()
-                .map(|(&k, _)| k)
-                .unwrap_or(g.start);
-            map.range(first..g.end())
-                .map(|(&k, f)| (k, Arc::clone(f)))
-                .collect()
-        };
-        let mut lsn = g.start;
-        let end = g.end();
-        let mut touched = Vec::new();
-        for (first, file) in &segs {
+    /// The segments that hold an LSN in `from..to`, by first LSN.
+    fn segments_in(&self, from: u64, to: u64) -> Vec<(u64, Arc<dyn StorageFile>)> {
+        let map = self.segments();
+        let first = map
+            .range(..=from)
+            .next_back()
+            .map(|(&k, _)| k)
+            .unwrap_or(from);
+        map.range(first..to)
+            .map(|(&k, f)| (k, Arc::clone(f)))
+            .collect()
+    }
+
+    /// Writes `frames`, sealed frame slots for the LSNs from `from` on, to
+    /// their segments, one `write_at` per segment.
+    fn write_frames(&self, from: u64, frames: &[u8]) -> io::Result<()> {
+        let end = from + frames.len() as u64;
+        let mut lsn = from;
+        for (first, file) in self.segments_in(from, end) {
             let limit = first + SEGMENT_SPAN;
             if lsn >= limit || lsn >= end {
                 continue;
             }
             let stop = limit.min(end);
-            let from = (lsn - g.start) as usize;
-            let to = (stop - g.start) as usize;
-            file.write_at(&g.frames[from..to], lsn - first)?;
-            touched.push(file);
+            let a = (lsn - from) as usize;
+            let b = (stop - from) as usize;
+            file.write_at(&frames[a..b], lsn - first)?;
             lsn = stop;
         }
         if lsn != end {
@@ -1155,26 +1340,150 @@ impl Wal {
                 "no WAL segment holds LSN {lsn:#x}; the creation order was broken"
             )));
         }
-        for file in &touched {
+        Ok(())
+    }
+
+    /// Writes the frames of `g` (sealed) that are still in its buffer, then
+    /// syncs every segment the group touched, those of the frames
+    /// [`Wal::make_room`] wrote out included. Returns the syncs made.
+    fn write_group(&self, g: &ClosedGroup) -> io::Result<u64> {
+        self.write_frames(g.write_from(), &g.frames)?;
+        let touched = self.segments_in(g.start, g.end());
+        for (_, file) in &touched {
             file.sync_data()?;
         }
         Ok(touched.len() as u64)
     }
 
+    /// Seals, writes and syncs the closed group `g`, then records it
+    /// durable and wakes its committers. Returns its buffer and its end.
+    /// The caller has seen every earlier group durable.
+    ///
+    /// # Errors
+    ///
+    /// A failed write or sync, as [`Error::Io`]: the unusable latch is set
+    /// and every waiter fails.
+    fn persist(&self, mut g: ClosedGroup) -> Result<(Vec<u8>, u64)> {
+        g.seal(self.salt());
+        match self.write_group(&g) {
+            Ok(syncs) => {
+                let end = g.end();
+                // The group's metrics are sent before its commits are woken,
+                // so a commit that has returned is counted (FR-OBS-001); the
+                // flow latch below orders them before every waiter's return.
+                let frames = (end - g.start) / FRAME_BYTES;
+                self.sink.counter(GROUPS, 1);
+                self.sink.counter(FRAMES, frames);
+                self.sink.counter(APPENDED_BYTES, frames * FRAME_BYTES);
+                self.sink.counter(FLUSHES, syncs);
+                self.sink.histogram(APPEND_BATCH_SIZE, g.commits);
+                self.progress
+                    .group_durable(g.seq, end, g.counters, g.commits);
+                Ok((g.frames, end))
+            }
+            Err(e) => {
+                // The database is unusable now (TS-12), so the waiters'
+                // error must not read as the ENOSPC that `Engine::commit`
+                // documents as "nothing applied, database usable"
+                // (FR-REC-007): a full device is reported as another kind,
+                // its cause kept in the message.
+                let kind = match e.kind() {
+                    io::ErrorKind::StorageFull => io::ErrorKind::Other,
+                    k => k,
+                };
+                let msg = format!("the WAL group write failed: {e}; the database is unusable");
+                let _ = self.health.fail(Error::Io(e));
+                self.fail_waiters(kind, msg.clone());
+                Err(Error::Io(io::Error::new(kind, msg)))
+            }
+        }
+    }
+
+    /// TS-11 step 1, called with the commit latch held: waits until every
+    /// group before the open group is durable, then, if a member has joined
+    /// the open group, closes it, writes and syncs it, and records it
+    /// durable. Afterwards the open group is empty and starts at the
+    /// durable LSN, which is the WAL end: the redo point. The latch keeps
+    /// members out meanwhile; the writer, which closes groups only under
+    /// the latch, finds the group gone.
+    ///
+    /// # Errors
+    ///
+    /// The writer's failure; a failed write or sync, which sets the
+    /// unusable latch (as [`Wal::persist`]); ENOSPC or [`Error::Io`] while
+    /// a segment is created.
+    pub(crate) fn write_open_group(&self, group: &mut OpenGroup) -> Result<()> {
+        self.progress.wait_durable(group.seq - 1)?;
+        if !group.has_members() {
+            return Ok(());
+        }
+        self.ensure_through(group.end())?;
+        self.health.check()?;
+        let closed = group.close(Vec::new());
+        let (frames, _) = self.persist(closed)?;
+        group.reuse(frames);
+        Ok(())
+    }
+
+    /// Makes room in the open group's buffer for a record of `need` bytes
+    /// and the `COMMIT` record after it. Called by a committer with the
+    /// commit latch held, before it latches the page the record changes.
+    /// When the buffer is full, the completed frames are sealed and written
+    /// to their segment positions, unsynced, once every earlier group is
+    /// durable (TS-09 Ordering); the writer syncs them with the rest of the
+    /// group.
+    ///
+    /// # Errors
+    ///
+    /// The writer's failure; ENOSPC or [`Error::Io`] while a segment is
+    /// created (as [`Wal::ensure_through`]); a failed write, which sets the
+    /// unusable latch.
+    pub(crate) fn make_room(&self, group: &mut OpenGroup, need: usize) -> Result<()> {
+        if group.has_room(need) {
+            return Ok(());
+        }
+        self.progress.wait_durable(group.seq - 1)?;
+        let (first, n) = group.completed();
+        let from = group.start + first * FRAME_BYTES;
+        self.ensure_through(from + n * FRAME_BYTES)?;
+        self.health.check()?;
+        let salt = self.salt();
+        let bytes = n as usize * FRAME_SIZE;
+        for (i, f) in group.frames[..bytes]
+            .as_chunks_mut::<FRAME_SIZE>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            seal_frame(f, KIND_RECORDS, from + i as u64 * FRAME_BYTES, salt, 0, 0);
+        }
+        self.write_frames(from, &group.frames[..bytes])
+            .map_err(|e| self.health.fail(e.into()))?;
+        group.drop_written(n);
+        if !group.has_room(need) {
+            return Err(self.health.fail(Error::Corruption(format!(
+                "a WAL record of {need} bytes does not fit an empty group buffer"
+            ))));
+        }
+        Ok(())
+    }
+
     /// The writer loop of thread `lpg-wal` (TS-09 Writer). `close` takes the
     /// commit latch and closes the open group, reusing the given buffer.
-    /// `precreate` asks another thread to run [`Wal::precreate`]. Returns
-    /// when [`Wal::stop`] is called and every joined group is durable, or
-    /// after a failure.
+    /// `precreate` asks another thread to run [`Wal::precreate`]. `written`
+    /// receives the WAL end after each durable group (the volume trigger of
+    /// TS-11). Returns when [`Wal::stop`] is called and every joined group
+    /// is durable, or after a failure.
     pub(crate) fn run_writer(
         &self,
         mut close: impl FnMut(Vec<u8>) -> Option<ClosedGroup>,
         precreate: impl Fn(),
+        written: impl Fn(u64),
+        mut spare: Vec<u8>,
     ) {
         // A panic of this thread fails every waiter instead of leaving it
         // blocked: no group can become durable any more.
         let _guard = FailWaitersOnPanic(self);
-        let mut spare = Vec::new();
         // Half the duration of the last group's write and sync: the longest
         // gather window (module documentation).
         let mut window = Duration::ZERO;
@@ -1195,7 +1504,7 @@ impl Wal {
             }
             #[cfg(test)]
             TestPoints::run(&self.points.before_close);
-            let Some(mut g) = close(std::mem::take(&mut spare)) else {
+            let Some(g) = close(std::mem::take(&mut spare)) else {
                 // `close` refuses a group once the database is unusable
                 // (TS-12): its commits fail instead of becoming durable.
                 if self.health.is_unusable() {
@@ -1204,44 +1513,17 @@ impl Wal {
                 }
                 continue;
             };
-            g.seal(self.salt());
             let started = Instant::now();
-            match self.write_group(&g) {
-                Ok(syncs) => {
+            match self.persist(g) {
+                Ok((frames, end)) => {
                     window = started.elapsed() / 2;
-                    let end = g.end();
-                    // The group's metrics are sent before its commits are
-                    // woken, so a commit that has returned is counted
-                    // (FR-OBS-001); the flow latch below orders them before
-                    // every waiter's return.
-                    let frames = g.pages.len() as u64 + 1;
-                    self.sink.counter(GROUPS, 1);
-                    self.sink.counter(FRAMES, frames);
-                    self.sink.counter(APPENDED_BYTES, frames * FRAME_BYTES);
-                    self.sink.counter(FLUSHES, syncs);
-                    self.sink.histogram(APPEND_BATCH_SIZE, g.commits);
-                    self.progress
-                        .group_durable(g.seq, end, g.counters, g.commits);
-                    spare = g.frames;
+                    spare = frames;
                     if self.needs_precreate(end) {
                         precreate();
                     }
+                    written(end);
                 }
-                Err(e) => {
-                    // The database is unusable now (TS-12), so the waiters'
-                    // error must not read as the ENOSPC that `Engine::commit`
-                    // documents as "nothing applied, database usable"
-                    // (FR-REC-007): a full device is reported as another
-                    // kind, its cause kept in the message.
-                    let kind = match e.kind() {
-                        io::ErrorKind::StorageFull => io::ErrorKind::Other,
-                        k => k,
-                    };
-                    let msg = format!("the WAL group write failed: {e}; the database is unusable");
-                    let _ = self.health.fail(Error::Io(e));
-                    self.fail_waiters(kind, msg);
-                    return;
-                }
+                Err(_) => return,
             }
         }
     }

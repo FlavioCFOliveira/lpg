@@ -16,7 +16,7 @@ related:
   - **Backup** is physical and full, and runs through the Rust API only.
     - If a fast initial load is running, the backup fails with an error (FR-OPS-001).
     - Steps:
-      1. Force a checkpoint and take `start` = its redo point. Hold WAL recycling at `start`, and hold the full-page horizon at `start` until the backup ends, so later checkpoints do not move it ([TS-10](transactions-and-recovery.md#ts-10-torn-page-protection); design D4, [M-S8D](../evidence/sprint-8/03-storage-core-design.md)).
+      1. Force a checkpoint and take `start` = its redo point. Hold WAL recycling at `start`. The full-page horizon needs no hold: every page changed after `start` logs a full image at its first change after it, because the horizon only grows from `start` ([TS-10](transactions-and-recovery.md#ts-10-torn-page-protection) Backup; rmp #79 corrects design D4, [M-S8D](../evidence/sprint-8/03-storage-core-design.md), which held it).
       2. Copy `CONTROL` and every page of `data-<g>` through the storage trait.
       3. Flush the WAL, take `stop` and the length of `data-<g>`, and copy the WAL from `start` to `stop`.
       4. Release WAL recycling.

@@ -34,7 +34,7 @@
 use std::collections::BTreeMap;
 
 use super::STATS_TREE;
-use crate::storage::btree::Write;
+use crate::storage::btree::{Write, WriteState};
 use crate::storage::engine::Core;
 use crate::storage::error::{Error, Result};
 
@@ -289,35 +289,48 @@ pub(crate) fn load(core: &Core) -> Result<Stats> {
     Ok(st)
 }
 
-/// Saves the statistics (TS-11 Statistics first): under the commit latch,
-/// the changes since the last save, with the last commit timestamp
-/// applied, as one internal batch that joins the open WAL group without a
-/// timestamp (TS-09 Members). Returns the group to wait for, or `None` if
-/// nothing changed.
+/// Makes the reserve of unused pages cover a statistics save (TS-11 step
+/// 1), before the commit latch is taken: a few splits and trunks. The
+/// reserve is not a bound (TS-05); an overrun extends the file under the
+/// latch.
 ///
 /// # Errors
 ///
-/// ENOSPC or [`Error::MemoryLimit`], undone, with the database usable;
-/// any other error, undone, with the database unusable.
-pub(crate) fn save(core: &Core) -> Result<Option<u64>> {
+/// ENOSPC, with nothing changed.
+pub(crate) fn reserve(core: &Core) -> Result<()> {
+    let n = core.catalog.stats().counts.len() as u64;
+    core.data.ensure(4 + n / 128)
+}
+
+/// Saves the statistics (TS-11 step 1) under the commit latch `st`: the
+/// changes since the last save, with S, the last commit timestamp applied,
+/// as one internal batch that joins the open WAL group without a timestamp
+/// (TS-09 Members). `before` runs once there is something to save, before
+/// any page changes; an error it returns ends the save. Returns whether a
+/// batch joined.
+///
+/// # Errors
+///
+/// Errors of `before`; ENOSPC or [`Error::MemoryLimit`], undone, with the
+/// database usable; any other error, undone, with the database unusable.
+pub(crate) fn save(
+    core: &Core,
+    st: &mut WriteState,
+    before: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
     core.health.check()?;
     let store = core.store();
     let tree = store.tree(STATS_TREE)?.ok_or_else(|| {
         core.health
             .fail(Error::Corruption("the statistics tree is missing".into()))
     })?;
-    // The batch's pages: a few splits and trunks; the reserve is not a
-    // bound (TS-05), an overrun extends the file under the latch.
-    let n = core.catalog.stats().counts.len() as u64;
-    core.data.ensure(4 + n / 128)?;
-    let mut st = store.lock();
-    core.health.check()?;
     let ts = st.log_ref().counters.commit_ts;
     let mut stats = core.catalog.stats();
     let changes = stats.changes(ts);
     if changes.is_empty() {
-        return Ok(None);
+        return Ok(false);
     }
+    before()?;
     let batch: Vec<Write<'_>> = changes
         .iter()
         .map(|(k, v)| Write {
@@ -327,12 +340,12 @@ pub(crate) fn save(core: &Core) -> Result<Option<u64>> {
             stamp: 0,
         })
         .collect();
-    store.apply_batch(&mut st, Some(&core.wal), &batch, 0)?;
+    store.apply_batch(st, Some(&core.wal), &batch, 0)?;
     stats.mark_saved(ts);
     drop(stats);
     let log = st.log();
     log.group.join_batch();
     let seq = log.group.seq();
     core.wal.note_member(seq);
-    Ok(Some(seq))
+    Ok(true)
 }

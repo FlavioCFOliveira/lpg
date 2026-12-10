@@ -278,8 +278,8 @@ Graphs far larger than memory are a primary target. Efficiency is judged with th
     | User | Bound | Specified in |
     |---|---|---|
     | Cache slots and page table; the cleaner's free list and the rings are slots of the pool | `cap / 8 KiB` slots | above |
-    | WAL open-group buffer | 1 MiB, reserved once at open | [TS-09](transactions-and-recovery.md#ts-09-wal-and-group-commit) |
-    | Recovery | the pool and one record buffer | [TS-13](transactions-and-recovery.md#ts-13-recovery) |
+    | WAL group buffers | the open group's and the writer's: together the smaller of 1 MiB and a sixteenth of the cap, at least 4 frames each, reserved once at open | [TS-09](transactions-and-recovery.md#ts-09-wal-and-group-commit) |
+    | Recovery | the pool, one frame and one record buffer | [TS-13](transactions-and-recovery.md#ts-13-recovery) |
     | Write sets | Q in memory, plus one buffer per run, at most 8 runs | [TS-14](transactions-and-recovery.md#ts-14-mvcc) |
     | Lock table | one entry per lock; bounded per transaction by escalation | [TS-15](transactions-and-recovery.md#ts-15-serializable-isolation-and-write-locks) |
     | Read sets | merging | [TS-15](transactions-and-recovery.md#ts-15-serializable-isolation-and-write-locks) |

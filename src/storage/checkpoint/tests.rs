@@ -410,3 +410,58 @@ fn recycling_makes_each_rename_and_removal_durable_before_the_next() {
     let e = Engine::open(d, fault.clone(), CAP, sink()).unwrap();
     assert_state(&e, tree, &model);
 }
+
+/// TS-11 trigger, AC of rmp #79: a checkpoint starts once the WAL written
+/// since the redo point reaches the volume trigger, and not before; with
+/// the time and commit triggers out of reach. The default is PostgreSQL's,
+/// 512 MiB ([`crate::storage::engine::CHECKPOINT_WAL_BYTES`]).
+#[test]
+fn the_wal_volume_since_the_redo_point_triggers_a_checkpoint() {
+    assert_eq!(
+        Tuning::default().checkpoint_wal_bytes,
+        32 * crate::storage::wal::SEGMENT_SIZE
+    );
+    let dir = test_dirs().remove(0);
+    let s = Arc::new(RecordingSink::default());
+    let volume = 2 << 20;
+    let tuning = Tuning {
+        checkpoint_interval: Duration::from_secs(3600),
+        checkpoint_commits: u64::MAX,
+        checkpoint_wal_bytes: volume,
+        ..Tuning::default()
+    };
+    let e = Engine::create_tuned(
+        dir.path(),
+        fs(),
+        CAP,
+        crate::test_support::OWNER,
+        s.clone(),
+        tuning,
+    )
+    .unwrap();
+    let tree = e.create_trees(1).unwrap()[0];
+    let events = || s.snapshot().counter(checkpointing::EVENTS);
+    let opened = events();
+    let redo = read_control(dir.path()).0.redo_point;
+    // 200 000-byte values: their overflow pages are new pages, logged as
+    // full images, so each commit writes about 200 kB of WAL.
+    let v = vec![7u8; 200_000];
+    let mut i = 0u32;
+    while e.wal().durable_lsn() - redo < volume - 300_000 {
+        e.commit(&[put(tree, &i.to_be_bytes(), &v)], Ids::default())
+            .unwrap();
+        i += 1;
+    }
+    assert_eq!(events(), opened, "a checkpoint below the volume trigger");
+    while e.wal().durable_lsn() - redo < volume {
+        e.commit(&[put(tree, &i.to_be_bytes(), &v)], Ids::default())
+            .unwrap();
+        i += 1;
+    }
+    wait_for("the volume checkpoint", Duration::from_secs(10), || {
+        events() > opened
+    });
+    let (c, _) = read_control(dir.path());
+    assert!(c.redo_point >= redo + volume, "{:#x}", c.redo_point);
+    e.check().unwrap();
+}

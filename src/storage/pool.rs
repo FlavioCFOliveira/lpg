@@ -981,18 +981,6 @@ impl PinnedPage<'_> {
         }
         Ok(())
     }
-
-    /// The shared latch without the unusable check, for the capture of a
-    /// batch's final images (TS-09): the pages are pinned and their images
-    /// are in memory, so no failure of another component can make them
-    /// unreadable.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Unusable`] if the latch is poisoned.
-    pub(crate) fn read_for_capture(&self) -> Result<RwLockReadGuard<'_, Box<[u8]>>> {
-        self.frame().latch.read().map_err(|_| self.pool.poisoned())
-    }
 }
 
 impl Drop for PinnedPage<'_> {

@@ -289,6 +289,23 @@ impl Run {
     }
 }
 
+/// The oracle of a failed checkpoint: a checkpoint that fails and leaves
+/// the database usable failed with ENOSPC or a refused memory reservation
+/// in its statistics batch or in the creation of a segment for its group,
+/// undone, with no `CONTROL` written (TS-11 Statistics batch failure);
+/// every other failure, a failed write with ENOSPC included, leaves the
+/// database unusable (TS-12). Returns whether the workload goes on.
+fn checkpoint_failed(e: &Engine, err: &Error) -> bool {
+    if e.check().is_err() {
+        return false;
+    }
+    assert!(
+        err.is_no_space() || matches!(err, Error::MemoryLimit { .. }),
+        "a failed checkpoint left the database usable: {err}"
+    );
+    true
+}
+
 /// Prepares `w` without any fault armed.
 fn setup(w: Workload, r: &Run) -> State {
     let (e, tree, mut base) = r.create();
@@ -305,7 +322,6 @@ fn setup(w: Workload, r: &Run) -> State {
     };
     let pre = match w {
         Workload::Commits => 0,
-        // Enough WAL to fill the first segment, with about 25 dirty pages.
         Workload::Checkpoint => 100,
         _ => 5,
     };
@@ -313,6 +329,18 @@ fn setup(w: Workload, r: &Run) -> State {
         let b = batch(c);
         commit(&e, tree, &b).unwrap();
         apply(&mut base, &b);
+    }
+    if w == Workload::Checkpoint {
+        // Enough WAL to fill the first segment, with about 25 dirty pages:
+        // a leaf change is a record of about 460 bytes (TS-09 Records), so
+        // 18 commits each rewrite every batch key 80 times with its value.
+        let again: Vec<(Vec<u8>, Option<Vec<u8>>)> = (0..80)
+            .flat_map(|_| (0..KEYS).step_by(STRIDE))
+            .map(|i| (key(i), base.get(&key(i)).cloned()))
+            .collect();
+        for _ in 0..18 {
+            commit(&e, tree, &again).unwrap();
+        }
     }
     // A segment created ahead of use is created now, not during the run.
     e.wal().precreate();
@@ -402,11 +430,10 @@ fn run(w: Workload, r: &Run, s: &mut State, arm: Arm) {
         Workload::Commits => {
             let e = s.engine.as_ref().unwrap();
             for c in 1..=60 {
-                if c == 10 && e.checkpoint().is_err() {
-                    assert!(
-                        e.check().is_err(),
-                        "a failed checkpoint left the database usable"
-                    );
+                if c == 10
+                    && let Err(err) = e.checkpoint()
+                    && !checkpoint_failed(e, &err)
+                {
                     return;
                 }
                 let b = batch(c);
@@ -1242,11 +1269,9 @@ fn run_transactions(s: &mut State, arm: Arm) {
             // (TS-11).
             if let Err(err) = e.checkpoint() {
                 assert!(armed, "unexpected failure: {err}");
-                assert!(
-                    e.check().is_err(),
-                    "a failed checkpoint left the database usable"
-                );
-                return;
+                if !checkpoint_failed(e, &err) {
+                    return;
+                }
             }
         }
         if c % 6 == 0 {
@@ -1695,7 +1720,7 @@ fn open(dir: &Path) -> Result<Engine, Error> {
 /// The groups of the WAL segment `path`, as `(first LSN, end LSN)`, from
 /// LSN 0 to the first frame that is not valid.
 fn groups(path: &Path) -> Vec<(u64, u64)> {
-    use crate::storage::wal::{FRAME_BYTES, FRAME_SIZE, KIND_COMMIT, commit_record, decode_frame};
+    use crate::storage::wal::{FRAME_BYTES, FRAME_SIZE, KIND_COMMIT, decode_frame};
     let f = FsStorage.open(path).unwrap();
     let mut out = Vec::new();
     let mut buf = vec![0u8; FRAME_SIZE];
@@ -1708,7 +1733,7 @@ fn groups(path: &Path) -> Vec<(u64, u64)> {
             return out;
         };
         if h.kind == KIND_COMMIT {
-            out.push((commit_record(&buf).first_lsn, lsn + FRAME_BYTES));
+            out.push((h.first_lsn, lsn + FRAME_BYTES));
         }
         lsn += FRAME_BYTES;
     }
