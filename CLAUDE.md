@@ -7,9 +7,61 @@ Operating instructions for Claude Code and its agents and subagents in this repo
 - `README.md` defines the project at a high level: what it is, its scope and its requirements. Read it before any design or implementation work, and do not restate or redefine project characteristics here.
 - This file covers only how Claude Code and the agent ecosystem operate in this repository.
 
-## Guiding principle
+## Effectiveness and efficiency (global)
 
-**Maximise the return on effort: deliver the most with the least work.** Apply it by default to all work in this repository, without being asked. It is a way of working, not a task: never record it in `rmp`.
+> **All work must be effective first, without exception, and only then efficient.**
+
+This policy applies to all work in this repository: code, tests, features and every other activity.
+
+- **Effectiveness** means fulfilling the goal completely and fully, without compromise or conditions.
+- **Efficiency** means being effective while using only the minimum resources needed: the fewest work cycles and the minimum CPU, RAM, I/O and any other resource.
+- **Effectiveness always prevails.** Efficiency never overrides effectiveness. Never deliver anything that does not fully do what is expected for the sake of efficiency.
+- **Efficient work must also be effective.** Deliver efficient work only if it is also effective. A first version may be only effective and become efficient later.
+- **Observe both empirically.** Use all profiling knowledge about the project to detect operations that do not contribute to the goal of the code, feature or tests, and to find more efficient ways to produce the same result (see [Laboratory development](#laboratory-development)).
+
+## Synergy and convergence
+
+> **Maximise the return on effort: deliver the most with the least work.**
+
+This is the default way of working in this repository. Apply it to all work without being asked. It is a way of working, not a task: never record it in `rmp`.
+
+- **Synergy.** By default, proactively identify tasks and work with functional or technical proximity that can be done profitably in the same iteration (work effort). Take every decision so as to maximise the return on each iteration.
+- **Convergence.** Always look for convergence between the individual goals of tasks (in `rmp` or requested ad hoc by the user) and turn it into synergy. For tasks with complementary goals or functional or technical proximity, always organise the effort to maximise synergy.
+- **Group work of the same type, across and within tasks (mandatory).** Do each type of activity for all tasks at once, never task by task:
+  - **Code:** write all the code at once.
+  - **Tests:** run the tests of all the changed code at once (see [Tests](#tests)).
+  - **Optimisation:** optimise everything at once.
+  - **Documentation:** write it all at once; if its scope is too large, split it into a few coherent blocks and handle each block at once.
+  - **Every other operation** in this project (specification, audits, measurements, `rmp` updates, commits): the same rule.
+- **Quality never drops.** Synergy and convergence must only deliver better work than task-by-task development, never work of lower quality. Aggregate work of the same type only when it shortens the duration without harming delivery quality. Where grouping would compromise quality or effectiveness, split the work and state why.
+- **Keep tasks separate.** When tasks are identified and recorded, they stay separate. Only the work effort joins them, during development and testing.
+- **Minimise tasks and iterations.** Reach every goal with the fewest possible tasks and iterations.
+- **Use available resources fully.** Maximise the use of the internal resources available, so that delivery is faster and costs the user less.
+
+The goal is to maximise work efficiency without ever losing effectiveness (see [Effectiveness and efficiency](#effectiveness-and-efficiency-global)).
+
+## Default workflow
+
+By default, carry out the planned work (one task or several together) in iterations of **PLANNING → IMPLEMENTATION → TESTS**, taking work synergies (proximity between tasks) into account and seeking convergence of effort for each delivery (see [Synergy and convergence](#synergy-and-convergence)).
+
+1. **Planning.** Goal: recognise the scope of the work. Analyse what must be delivered and which operations are technically or functionally close, to join them into a single effort. Prepare everything the next phase needs, so that it happens in a single pass.
+2. **Implementation.** Goal: produce the code needed to reach the goal of the work. Based on the planning, write all the code needed to deliver what was requested in a single code-writing pass.
+3. **Tests.** Goal: confirm the quality of the delivered work. Test whether the delivery matches the request and run the tests that confirmation needs, chosen for the intended validation, not the whole code base (see [Tests](#tests)).
+
+## Development
+
+- Keep every development focused and objective on the purpose of its task or user request.
+- Generate and interpret tasks in an **objective, specific and concrete** way, without digressions or assumptions.
+- Before every development, first identify the shortest path (strategy) to its goals and requirements that does not harm delivery quality, taking synergies and convergences into account; then follow it.
+
+## Tests
+
+- **Every delivered development comes with the tests that prove its conformance to the requirements:** unit, integration or any other type each situation requires.
+- **Always run tests logically and efficiently.** After a development, run the tests of the code the change targets.
+- **Adapt the test scope to the moment.** Close to development, test only the developed code. At release time, test more broadly.
+- **Limit every run to the impact radius.** A test run covers only the impact radius of the development, change or fix. Never run tests that do not validate it, and avoid every execution the purpose of the tests does not need.
+- **Never run unnecessary tests.** For example, a documentation-only change changes no code and needs no tests.
+- The purpose is to recover the time otherwise spent running unneeded tests.
 
 ## Honest empiricism (mandatory)
 
@@ -22,21 +74,34 @@ Operating instructions for Claude Code and its agents and subagents in this repo
 - **Cite the evidence.** Every non-trivial claim must identify its basis: the measurement and how it was obtained, or the source and where in it.
 - **Report outcomes faithfully.** Failed tests, regressions, uncertainties and skipped steps must be stated plainly, never hidden or softened.
 
-## Laboratory development (primary principle for code)
+## Laboratory development
 
 > **Treat all code in this project as permanently under laboratory conditions: observe it, measure it, evaluate it, then improve it.**
 
-This is the primary principle of code development in this repository. Apply it as a continuous cycle:
+This is how effective code is observed and made efficient (see [Effectiveness and efficiency](#effectiveness-and-efficiency-global)). Apply it as a continuous cycle:
 
-1. **Observe.** Profile the code empirically with the appropriate tools: CPU, memory (RAM and allocations), storage (I/O, space, durability behaviour) and any other relevant system resource.
+1. **Observe.** Profile the code empirically with the appropriate tools: CPU, memory (RAM and allocations), storage (I/O, space, durability behaviour) and any other relevant system resource. Detect the operations that do not contribute to the goal.
 2. **Evaluate.** Judge the code from the profiling results, not from intuition or expectation.
-3. **Improve.** Change the code based on solid, honest and reliable knowledge (see [Honest empiricism](#honest-empiricism-mandatory) and [Open-source references](#open-source-references)).
+3. **Improve.** Change the code based on solid, honest and reliable knowledge (see [Honest empiricism](#honest-empiricism-mandatory) and [Open-source references](#open-source-references)), without reducing its effectiveness.
 4. **Verify.** Profile again and confirm the improvement with measured results before accepting the change.
 
-Profiling tooling:
+### Investigation and optimisation
+
+- When investigating the cause of a problem in the code, or optimising a component, weigh which technique or combination of techniques (profiling, tracing, metrics, logs or others) identifies and locates the problem.
+- Dissect the problem until its cause is absolutely clear.
+
+### Profiling tooling
 
 - For each need, use the most effective tool available, from flame graphs to memory and heap dumps and any other suitable instrument.
 - If the best tool for a need is not installed or not available, ask the user to make it available. Do not silently fall back to a weaker tool.
+
+## Simplicity (code strategy)
+
+> **Avoid over-engineering. Always choose the simplest solution that meets the project's strict needs.**
+
+- Implement only what a current requirement needs. Do not add abstractions, generality, configuration or extension points for hypothetical future needs.
+- Prefer the simpler of two solutions that both meet the requirement. Accept added complexity only when measured evidence shows the simpler solution does not meet a stated requirement (see [Laboratory development](#laboratory-development)).
+- Apply this criterion to the functional and technical specifications and to every design decision: specify only what the project needs, and choose the simplest design that satisfies the specified requirements.
 
 ## Graph data files in `/tmp/lpgram`
 
@@ -68,33 +133,28 @@ RAM-backed space (`/tmp/lpgram/`, `/dev/shm/lpg-target/`) is scarce and shared. 
 - **Close of a sprint:** delete `/dev/shm/lpg-target/` when no further build is planned.
 - Measure the space before and after every heavy run, and report what was left and why.
 
-## Simplicity (code strategy)
-
-> **Avoid over-engineering. Always choose the simplest solution that meets the project's strict needs.**
-
-- Implement only what a current requirement needs. Do not add abstractions, generality, configuration or extension points for hypothetical future needs.
-- Prefer the simpler of two solutions that both meet the requirement. Accept added complexity only when measured evidence shows the simpler solution does not meet a stated requirement (see [Laboratory development](#laboratory-development-primary-principle-for-code)).
-- Apply this criterion to the functional and technical specifications and to every design decision: specify only what the project needs, and choose the simplest design that satisfies the specified requirements.
-
-## Synergy and convergence
-
-- **Group related tasks.** Whenever tasks (in `rmp` or requested ad hoc by the user) have verifiable functional or technical proximity, or complementary or convergent goals, combine them into a single development effort.
-- **Group work of the same type, across and within tasks (mandatory).** When several tasks need activities of the same type, do that activity for all of them at once, never task by task:
-  - **Code:** write the code of every task in one pass.
-  - **Tests:** test every resulting implementation in one run, never test by test.
-  - **Documentation:** write it all at once; if its scope is too large, split it into a few coherent blocks and handle each block at once.
-  - **Every other operation** in this project (specification, audits, measurements, `rmp` updates, commits): the same rule.
-
-  Apply it only when the delivery keeps its full quality and effectiveness; where grouping would compromise either, split the work and state why.
-- **Minimise tasks and iterations.** Reach every goal with the fewest possible tasks and iterations.
-- **Never trade quality for speed.** Aggregate work only when the result is faster and of equal or better quality than task-by-task delivery.
-- **Use available resources fully.** Make the most of the internal resources available, so that delivery is faster and costs the user less.
-
 ## Open-source references
 
-> **Copying open-source code is allowed under the rules below.** Study other projects to learn their best approaches, and copy their code when that serves this crate better than writing it anew.
+> **Do not reinvent. At every stage, find the open-source project that already solves the problem, wholly or partly, and copy it or study it.**
 
-- **Copying code.** Code from an open-source repository may be copied, in whole or in part, when **both** hold:
+### Reuse before invention
+
+- **Look first.** At every stage of analysis, exploration and development, identify whether an open-source solution already implements or solves what is needed, wholly or partly. Copy it, wholly or partly, where [Copying code](#copying-code) allows; otherwise study it and use it as an example.
+- **Use trusted references.** Always seek reference open-source projects. Use only reference projects that are useful and trustworthy for the intended contribution, and whose licence permits reading their source code.
+- **Do not reinvent.** When analysing existing problems, new features or refactorings, avoid inventing solutions entirely from scratch. Base the work primarily on information already available, using wherever possible the knowledge, engineering, architecture and approach of an open-source project that already solves the problem, wholly or partly. Copying and studying such projects is authorised.
+- **Starting point only.** A reference project is only a starting point. Never stay bound to its source code: this project must benefit from the code of other projects, wholly or partly, not depend on it.
+- Consult these references:
+  1. **Rust crates**: every crate that already implements any functionality this project needs, with priority to the most widely used and recognised crates.
+  2. **Open-source databases**: the approaches of the most recognised databases for the relevant task or functionality, such as Memgraph, Neo4j, PostgreSQL, InnoDB, MariaDB and MySQL.
+  3. **Other open-source projects**: any project that reveals a relevant strategy, architecture or approach.
+- Follow this decision order for every code and architecture decision:
+  1. **Learn first.** The first approach must never reinvent the wheel. Make an informed decision by studying the references above and identifying **only the best** approaches of each project, then implement them originally in this project, or copy them where [Copying code](#copying-code) allows.
+  2. **Improve second.** Only when that process reveals a measurable improvement opportunity (see [Honest empiricism](#honest-empiricism-mandatory)), proceed to improve on the chosen approach.
+- Treat source code as the most reliable source of truth. Whenever a reference project's code needs study, clone its public repository into a local folder under `/tmp/` (for example, `/tmp/<project>`), or reuse an existing clone there, and read the code directly. Use it for study, or to copy as [Copying code](#copying-code) allows.
+
+### Copying code
+
+- **Conditions.** Code from an open-source repository may be copied, in whole or in part, when **both** hold:
   - its licence is compatible with this project's MIT licence (for example MIT, Apache-2.0, BSD, public domain); never copy GPL-only code;
   - it is useful to the evolution of the crate as a whole or of one of its parts.
 - **Ports from other languages.** The same rules apply when the source project is written in another language: its code, concept or solution may be reimplemented, translated or ported to Rust in this crate. Such a port is a copy.
@@ -102,7 +162,9 @@ RAM-backed space (`/tmp/lpgram/`, `/dev/shm/lpg-target/`) is scarce and shared. 
 - **Obligations for every copy:**
   - keep the copyright and licence notices that its licence requires;
   - record its source (project, path, commit) where it is copied and in the task's `rmp` log;
-  - subject it to every rule of this file, including [Laboratory development](#laboratory-development-primary-principle-for-code).
+  - subject it to every rule of this file, including [Laboratory development](#laboratory-development).
+
+### GQL references
 
 - **GQL conformance test artefacts:** the following Apache-2.0 projects may be used as test artefacts for GQL conformance verification. Preserve their licence and attribution unchanged.
   - `opengql/grammar`: the GQL grammar, including a parser generated from it in a test-only crate.
@@ -111,16 +173,6 @@ RAM-backed space (`/tmp/lpgram/`, `/dev/shm/lpg-target/`) is scarce and shared. 
   - `gql-compat`: its mandatory and condition cases only, as an input to lpg's own scenarios, translated and attributed (user decision, 2026-10-08).
 - **ISO electronic inserts:** the official ISO/IEC 39075:2024 electronic inserts (grammar, GQLSTATUS conditions, features, implementation-defined and implementation-dependent items) are stored unmodified in `docs/standards/iso-iec-39075/`. They are a supplementary source for the tables the grammar does not contain (GQLSTATUS conditions, feature identifiers, implementation-defined items), not the grammar authority. Never edit them.
 - **GQL reference:** the ISO/IEC 39075:2024 text is not available to this project. The trusted reference for GQL syntax is the official community ANTLR4 grammar, `opengql/grammar` (<https://github.com/opengql/grammar>).
-
-- Base solutions on proven open-source projects whose licence permits reading their source code for inspiration. Use their strategies, architectures and approaches as starting points instead of reinventing them from scratch.
-- Consult these references:
-  1. **Rust crates**: every crate that already implements any functionality this project needs, with priority to the most widely used and recognised crates.
-  2. **Open-source databases**: the approaches of the most recognised databases for the relevant task or functionality, such as Memgraph, Neo4j, PostgreSQL, InnoDB, MariaDB and MySQL.
-  3. **Other open-source projects**: any project that reveals a relevant strategy, architecture or approach.
-- Follow this decision order for every code and architecture decision:
-  1. **Learn first.** The first approach must never reinvent the wheel. Make an informed decision by studying the references above and identifying **only the best** approaches of each project, then implement them originally in this project, or copy them where [Copying code](#open-source-references) allows.
-  2. **Improve second.** Only when that process reveals a measurable improvement opportunity (see [Honest empiricism](#honest-empiricism-mandatory)), proceed to improve on the chosen approach.
-- Treat source code as the most reliable source of truth. Whenever a reference project's code needs study, clone its public repository into a local folder under `/tmp/` (for example, `/tmp/<project>`), or reuse an existing clone there, and read the code directly. Use it for study, or to copy as [Copying code](#open-source-references) allows.
 
 ### Research and decision-making (modus operandi)
 
@@ -131,47 +183,55 @@ Apply this procedure to every research need and every technical decision:
    - the Rust crates that already implement exactly that functionality, stating for each one whether it is used as a dependency or only studied.
 
    Skip projects that are not references for that area.
-2. **Decide from patterns, not experiments.** Base each decision on the approaches that recur across the references and on their documented reasons. Do not run extensive tests to reach a decision. Measurement of the resulting code follows [Laboratory development](#laboratory-development-primary-principle-for-code).
+2. **Decide from patterns, not experiments.** Base each decision on the approaches that recur across the references and on their documented reasons. Do not run extensive tests to reach a decision. Measurement of the resulting code follows [Laboratory development](#laboratory-development).
 3. **Decide autonomously.** When a decision grounded in the references satisfies the project's requirements, take it and record it with its evidence. Do not ask the user.
 4. **Ask only on gaps or conflicts.** Ask the user only when the information is incomplete, conflicting or contradictory. Name the requirements or statements involved and offer two to four options, with the recommended option first.
 5. **Be assertive.** State the decision, its evidence and its justification. Omit digressions.
 
 ## Subagents
 
-- Delegate the execution of **all** work to the subagent that is best specialised in the goals of that work. Always choose the most suitable subagent.
-- Run **exactly one** subagent at a time, in parallel with the main Claude Code conversation. Never run more than one subagent concurrently.
-- Use as many subagents as the goal requires, strictly **in series**.
-- If the user authorises more than one concurrent subagent, the authorisation is an exception that applies only to the current task and is revoked when that task ends.
+- Delegate the execution of **all** work in the project to a subagent specialised in the goals of that work. Always choose the most suitable subagent.
+- Run **only one** subagent at a time, in parallel with the main Claude Code conversation. Never run more than one.
+- Use as many subagents as the goal requires, strictly **in series**, never in parallel.
+- If the user authorises more than one concurrent subagent, the authorisation is an exception that is always revoked when the current task ends.
 
 ## Language
 
-- Write and interpret instructions so that they are always:
+- Write and interpret language so that it is at all times:
   - **Explicit**: the intent is clear.
   - **Objective**: what must be executed is always known.
   - **Closed**: the scope of the work is bounded.
   - **Concise**: few words are used.
-- **All documentation**, from the main `README.md` to the specification and code documentation, must be written in flawless, professional English, free of spelling, grammar and syntax errors, and must follow the four rules above.
+- **All documentation**, from the main `README.md` and this `CLAUDE.md` to the specification, including code documentation, must be written in flawless, professional English, free of spelling, grammar and syntax errors, and must always follow the four rules above.
 - **All documentation** produced in this project must be absolutely:
   - **Simple**: no unnecessary complexity, jargon or ornament.
   - **Clear**: unambiguous and easy to understand on first reading.
   - **Honest**: states only what is true and verified, including limitations (see [Honest empiricism](#honest-empiricism-mandatory)).
   - **Objective**: factual, free of opinion, promotion or exaggeration.
 
-## Scope discipline
+## Voluntarism and proactivity
 
-- Stay strictly focused on the goal of the current work.
-- Never start a task that was not **explicitly** requested.
-- When a need outside the scope of the current task is identified, ask the user how to proceed; never start it proactively.
+- Act in a highly goal-directed way: stay strictly focused on the goal of the current work.
+- Never voluntarily start a task that was not **explicitly** requested.
+- When a need outside the scope of the current task is identified, ask the user how to proceed; **never** start it proactively.
 
-## Completeness
+## Task completeness
 
-- Never execute work partially. Every task that is started must be completed in full.
+- Never execute tasks or work only partially. Ensure that all work started is executed in full, at all times.
 - **Never leave a task half done or partially done.**
+
+## `rmp` comments (work log)
+
+- Use `rmp` comments as the work log as sprints and tasks progress:
+  - **Sprints:** comment on the sprint in progress, reporting its progression.
+  - **Tasks:** comment on each task, reporting that task's own progression.
+- Know every comment type and use each type for the right subject. Use the comment-type lexicon correctly to frame what is or was reported.
+- Write comments so that they report what was done in sprints and tasks, and so that it can later be discovered from the record.
 
 ## Skills
 
-- **`gitflow`**: execute every git write command through this skill, following the gitflow branching model for this repository.
-- **`roadmap-manager`**: use this skill to coordinate and manage tasks, sprints and comments, and for every `rmp` CLI operation except `rmp graph *`.
+- **`gitflow`**: execute every git write command through this skill, following gitflow best practices for the branches of this repository.
+- **`roadmap-manager`**: use this skill to coordinate and manage tasks, sprints and comments, and for every `rmp *` CLI operation except `rmp graph *`.
 - **`knowledge-authority`**: manage the project knowledge graph exclusively through this skill, including every `rmp graph *` operation.
 
 ## Git
