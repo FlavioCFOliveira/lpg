@@ -126,11 +126,30 @@ impl Store<'_> {
             trees.push(g);
         }
         let deletes = batch.iter().filter(|w| w.value.is_none()).count() as u64;
+        self.estimate_parts(&trees, &deleted, bytes, deletes, new_trees)
+    }
+
+    /// The TS-05 estimate E ([`Store::estimate`]) from its parts: the trees
+    /// written, the trees deleted from, the key, value and garbage-entry
+    /// bytes, the deletes and the trees created (the large path's L1, which
+    /// streams a spilled write set, rmp #87).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::estimate`].
+    pub(crate) fn estimate_parts(
+        &self,
+        trees: &[Tree],
+        deleted: &[Tree],
+        bytes: u64,
+        deletes: u64,
+        new_trees: usize,
+    ) -> Result<u64> {
         let mut e = 2 * (bytes.div_ceil(4096) + trees.len() as u64) + new_trees as u64;
-        for &t in &trees {
+        for &t in trees {
             e += self.height(t)?;
         }
-        for &t in &deleted {
+        for &t in deleted {
             e += self.height(t)? + 1;
         }
         Ok(e + deletes.div_ceil(TRUNK_ENTRIES))
@@ -458,6 +477,154 @@ impl Store<'_> {
             Ok(())
         })?;
         Ok(created)
+    }
+
+    /// One internal batch of a large commit at `ts` (TS-16 Large path, L5,
+    /// and its re-apply at open), under the commit latch `st`: creates
+    /// each tree of `create` that the directory does not list, then applies
+    /// each write of `ops` whose effect is absent, decided by stamps, never
+    /// by page LSN: a stamped put iff the current entry's `created_ts` is not
+    /// `ts`, a stamped delete iff the entry exists and its `deleted_ts` is
+    /// not `ts`; an unstamped put or delete always (it writes or removes a
+    /// whole entry, so applying it twice leaves what once does). A write to
+    /// a [`Tree::pending`] tree goes to the tree of that identifier that
+    /// this batch or the directory holds. It draws no commit timestamp; with
+    /// `wal`, its pages join the open group, which the caller then joins
+    /// ([`super::super::wal::OpenGroup::join_batch`]). Any failure is undone.
+    /// Returns the trees of `create`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::apply_batch`].
+    pub(crate) fn apply_logical(
+        &self,
+        st: &mut WriteState,
+        wal: Option<&Wal>,
+        create: &[NewTree],
+        ops: &[Write<'_>],
+        ts: u64,
+    ) -> Result<Vec<Tree>> {
+        self.health.check()?;
+        ops.iter().try_for_each(super::check_key_size)?;
+        let mut created: Vec<Tree> = Vec::with_capacity(create.len());
+        self.run(st, wal, |a| {
+            for &t in create {
+                created.push(match a.store.tree(t.id)? {
+                    Some(have) => have,
+                    None => a.create_tree(t)?,
+                });
+            }
+            for w in ops {
+                let tree = if w.tree.is_pending() {
+                    match created.iter().find(|t| t.id == w.tree.id) {
+                        Some(t) => *t,
+                        None => a.store.tree(w.tree.id)?.ok_or_else(|| {
+                            Error::Corruption(format!(
+                                "a large commit writes tree {} that it did not create",
+                                w.tree.id
+                            ))
+                        })?,
+                    }
+                } else {
+                    w.tree
+                };
+                if w.stamp != 0 {
+                    let cur = a.store.get_stamps(tree, w.key)?;
+                    let done = match (w.value, cur) {
+                        (Some(_), Some(s)) => s.created == w.stamp,
+                        (None, Some(s)) => s.deleted == w.stamp,
+                        (None, None) => true,
+                        (Some(_), None) => false,
+                    };
+                    if done {
+                        continue;
+                    }
+                }
+                match (w.value, w.stamp) {
+                    (Some(v), created) => {
+                        a.put_stamped(tree, w.key, v, Stamps::new(created, 0))?;
+                    }
+                    (None, 0) => a.delete(tree, w.key)?,
+                    (None, deleted) => a.restamp(tree, w.key, deleted)?,
+                }
+            }
+            Ok(())
+        })?;
+        debug_assert!(ops.iter().all(|w| w.stamp == 0 || w.stamp == ts));
+        Ok(created)
+    }
+
+    /// The most pages one [`Store::apply_logical`] batch of `ops` creating
+    /// `creates` trees can take (TS-05 Reserve; the L1 bound of rmp #87,
+    /// proven in its task log and checked by a property test):
+    ///
+    /// B = Σ over trees t of m_t × (h_t + m_t + 1) + Σ over puts of
+    /// ⌈len / OVERFLOW_CAP⌉ for a value longer than [`node::MAX_INLINE`] +
+    /// 2 × (unstamped writes) + 2 × creates,
+    ///
+    /// where m_t counts the leaf changes the batch makes in tree t (a
+    /// stamped put: the version entry and the overwrite, and one garbage
+    /// entry in the garbage tree; a stamped delete: the stamp and its
+    /// garbage entry; an unstamped write: one; a tree creation: one
+    /// directory entry) and h_t is t's height before the batch. One leaf
+    /// change splits at most one page per level and the root (h + 1 pages,
+    /// two for a root that splits, which also raises the height by one); so
+    /// the height during the batch is at most h_t + m_t. A version entry
+    /// takes over the replaced value's overflow chain, so only a new value
+    /// takes overflow pages; an unstamped write replaces or removes a whole
+    /// entry and frees its overflow chain, whose pages go to the free list's
+    /// tail trunk, which takes a new trunk page from the reserve when it is
+    /// full: at most two per unstamped write whose replaced chain has at
+    /// most [`crate::storage::freelist::TRUNK_CAP`] pages. A large commit's
+    /// unstamped writes are directory, garbage, side-tree and degree
+    /// entries, whose values are inline, so the condition holds. A creation
+    /// takes its root; its directory entry's leaf change is counted in m.
+    ///
+    /// # Errors
+    ///
+    /// Errors of [`super::super::pool::Pool::fetch`] while reading heights.
+    pub(crate) fn logical_bound(&self, ops: &[Write<'_>], creates: usize) -> Result<u64> {
+        let mut m: std::collections::BTreeMap<u64, (Tree, u64)> = std::collections::BTreeMap::new();
+        let mut bound = 2 * creates as u64;
+        let mut count = |t: Tree, n: u64| m.entry(t.id).or_insert((t, 0)).1 += n;
+        if creates > 0 {
+            count(DIRECTORY, creates as u64);
+        }
+        let garbage = self.trees.garbage();
+        for w in ops {
+            match (w.value, w.stamp) {
+                (Some(v), s) => {
+                    count(w.tree, if s != 0 { 2 } else { 1 });
+                    if s == 0 {
+                        bound += 2;
+                    }
+                    if s != 0
+                        && let Some(g) = garbage
+                    {
+                        count(g, 1);
+                    }
+                    if v.len() > node::MAX_INLINE {
+                        bound += (v.len() as u64).div_ceil(node::OVERFLOW_CAP as u64);
+                    }
+                }
+                (None, 0) => {
+                    count(w.tree, 1);
+                    bound += 2;
+                }
+                (None, _) => {
+                    count(w.tree, 1);
+                    if let Some(g) = garbage {
+                        count(g, 1);
+                    }
+                }
+            }
+        }
+        for (_, (t, n)) in m {
+            // A tree the batch creates starts as one leaf.
+            let h = if t.is_pending() { 1 } else { self.height(t)? };
+            bound += n * (h + n + 1);
+        }
+        Ok(bound)
     }
 
     /// Runs one write batch under the write latch `st`, undoing it on

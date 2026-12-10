@@ -355,9 +355,10 @@ fn row_and_byte_limits_fail_the_statement_that_crosses_them() {
     });
 }
 
-/// FR-LIM-007 through statements: a transaction whose writes would exceed
-/// the memory cap fails with 51N72 at the statement that needs the memory,
-/// is aborted, and none of its writes is visible. FR-LIM-005 (rmp #77): a
+/// FR-LIM-007 through statements: a transaction whose writes exceed the
+/// memory cap succeeds, its write set spilled to private files (rmp #87);
+/// rolled back, none of its writes is visible. Until rmp #87 it failed
+/// with 51N72 at the statement that needed the memory. FR-LIM-005 (rmp #77): a
 /// long reader keeps old versions while statements replace large values
 /// until the old versions take more than the cap; they are version entries
 /// on disk, so no statement fails, and the reader still reads its
@@ -365,7 +366,7 @@ fn row_and_byte_limits_fail_the_statement_that_crosses_them() {
 /// statement that needed memory for old versions beyond the cap failed
 /// with 51N72.
 #[test]
-fn writes_at_the_cap_fail_with_51n72_and_old_versions_beyond_it_fail_nothing() {
+fn writes_beyond_the_cap_spill_and_old_versions_beyond_it_fail_nothing() {
     both(|| async {
         const SMALL: u64 = 8 << 20;
         let d = graph_dir();
@@ -379,20 +380,13 @@ fn writes_at_the_cap_fail_with_51n72_and_old_versions_beyond_it_fail_nothing() {
         let s = session(&db, OWNER).await;
         let big = |c: char| Value::string(&c.to_string().repeat(20_000));
         // FR-LIM-007.
+        // 12 MB of records under an 8 MiB cap.
         let tx = s.begin(TransactionOptions::default()).await.unwrap();
-        let mut failed = None;
-        for i in 0..2000 {
-            if let Err(e) = tx
-                .execute("INSERT (:Large {s: $s})", param("s", big('a')))
+        for _ in 0..600 {
+            tx.execute("INSERT (:Large {s: $s})", param("s", big('a')))
                 .await
-            {
-                failed = Some((i, e));
-                break;
-            }
+                .unwrap();
         }
-        let (i, e) = failed.expect("the cap was never reached");
-        assert!(i > 0, "the first insert failed: {e}");
-        assert_eq!(e.code(), "51N72", "{e}");
         tx.rollback().await.unwrap();
         assert_eq!(int(&s, "MATCH (n:Large) RETURN count(*) AS c").await, 0);
         // FR-LIM-005.

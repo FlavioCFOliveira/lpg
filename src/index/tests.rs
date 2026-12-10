@@ -16,7 +16,6 @@ mod index {
     use crate::sync::{Arc, Mutex, mpsc};
     use crate::test_support::{OWNER, graph_dir, mid_batch, seed};
     use crate::tx::Isolation;
-    use crate::tx::conflict::WriteKeys;
     use crate::tx::tests::{db, pause_gc, reopen, until_waiting};
     use crate::types::spatial::Srid;
     use crate::types::total_cmp;
@@ -2562,18 +2561,6 @@ mod index {
         }
     }
 
-    /// The index key of node `node` with `L.p = v`.
-    fn key_of(e: &Engine, id: u64, k: &Tokens, node: u64, v: i64) -> Vec<u8> {
-        let def = e.core().catalog.schema()[&id].clone();
-        let el = Element {
-            tokens: vec![k.l],
-            props: vec![(k.p, Value::Int(v))],
-        };
-        let mut keys = index_keys(&def, node, &el);
-        assert_eq!(keys.len(), 1);
-        keys.remove(0)
-    }
-
     /// A transaction that creates 2 000 nodes of `L` with `p` in 0..5, and
     /// their nodes.
     fn create_indexed(e: &Engine, k: &Tokens) -> (Transaction, Vec<(u64, i64)>) {
@@ -2612,10 +2599,10 @@ mod index {
         nodes
     }
 
-    /// The bytes requested by the memory-limit error of a commit made while
-    /// every byte the pool can give up is held except `free` and 8 pages,
-    /// the room the pool needs for the pages the commit reads.
-    fn commit_with_free(e: &Engine, tx: Transaction, free: u64) -> u64 {
+    /// The result of the commit of `tx` made while every byte the pool can
+    /// give up is held except `free` and 8 pages, the room the pool needs
+    /// for the pages the commit reads.
+    fn commit_with_free(e: &Engine, tx: Transaction, free: u64) -> Result<Option<u64>> {
         // A checkpoint first: no frame becomes evictable while the hog is
         // held because its page LSN becomes durable.
         e.checkpoint().unwrap();
@@ -2623,10 +2610,7 @@ mod index {
         release(&mut hog, free + 8 * 8192);
         let r = tx.commit();
         drop(hog);
-        match r {
-            Err(Error::MemoryLimit { requested }) => requested,
-            r => panic!("expected a memory-limit error: {r:?}"),
-        }
+        r
     }
 
     /// Audit round 3 H1, TS-08, FR-LIM-007: with the cache full up to the
@@ -2663,55 +2647,58 @@ mod index {
         assert_queries_after_writers(&e, &k, &[id]);
     }
 
-    /// The memory cap still holds at both steps: when the pool has too
-    /// little left to evict, a commit fails at the step that reserves the
-    /// bytes of its batch or the write keys of its index entries, with the
-    /// memory-limit error for exactly those bytes, applies nothing, and
-    /// leaves the database usable. A commit that puts index entries again
-    /// reserves nothing more: their old versions are version entries on
-    /// disk (TS-06, rmp #77). The free
-    /// bytes below count every write key as held until step 6 ends, so Qw
-    /// is unbounded here: above Qw, step 5 folds the commit's keys into
-    /// summaries and releases most of their charge (TS-15 Summaries).
+    /// The memory cap still holds when a commit's memory is starved
+    /// (FR-LIM-003, FR-LIM-007, TS-16 Path): a batch of 2 000 index entries
+    /// exceeds one eighth of the pool's frames at a 4 MiB cap, so it takes
+    /// the large path (rmp #87), whose derived writes spill. With little
+    /// memory free beyond what the pool cannot evict, the commit either
+    /// fails with the memory-limit error, applying nothing and leaving the
+    /// database usable, or commits; with 1 MiB free it commits. The
+    /// accountant never passes the cap. Until rmp #87 the same commit
+    /// failed on the small path at the reservation of its batch or of its
+    /// index entries' write keys.
     #[test]
-    fn an_indexed_commit_over_the_cap_still_fails_at_both_steps() {
-        crate::tx::conflict::FORCED_QW.with(|f| f.set(Some(u64::MAX)));
+    fn an_indexed_commit_with_starved_memory_holds_the_cap() {
         let (_d, e, k, id) = small_cap_db();
-        crate::tx::conflict::FORCED_QW.with(|f| f.set(None));
-        let charge = |nodes: &[(u64, i64)]| -> u64 {
-            nodes
-                .iter()
-                .map(|&(n, v)| WriteKeys::charge_of(&key_of(&e, id, &k, n, v)))
-                .sum()
+        let cap = e.core().accountant.cap();
+        let count = |e: &Engine| {
+            let mut tx = e.begin(Isolation::Snapshot).unwrap();
+            let g = graph(&mut tx);
+            let n = scan(&mut tx, &g, Entity::Node).len();
+            tx.abort();
+            n
         };
-        // Nothing beyond the pool's room free: the commit fails at its
-        // first reservation, the bytes of its batch's index entries.
-        let (tx, nodes) = create_indexed(&e, &k);
-        let batch = commit_with_free(&e, tx, 0);
-        let more = charge(&nodes);
-        assert_ne!(batch, more);
-        // The batch and half the write keys free.
-        let (tx, nodes) = create_indexed(&e, &k);
-        assert_eq!(charge(&nodes), more);
-        assert_eq!(commit_with_free(&e, tx, batch + more / 2), more);
-        assert!(!e.core().health.is_unusable());
-        assert_queries_after_writers(&e, &k, &[id]);
-        // `p = 1` put again over 2 000 delete-stamped entries.
-        let ids = deleted_at_one(&e, &k);
-        let batch = commit_with_free(&e, set_p(&e, &k, &ids, 1), 0);
-        let at = |v| ids.iter().map(|&n| (n, v)).collect::<Vec<_>>();
-        let more = charge(&at(5)) + charge(&at(1));
-        assert_ne!(batch, more);
-        // The batch and half the write keys free.
-        assert_eq!(
-            commit_with_free(&e, set_p(&e, &k, &ids, 1), batch + more / 2),
-            more
-        );
-        assert!(!e.core().health.is_unusable());
-        assert_queries_after_writers(&e, &k, &[id]);
-        set_p(&e, &k, &ids, 1).commit().unwrap();
+        let mut committed = 0;
+        for free in [0, 64 << 10, 256 << 10, 1 << 20] {
+            let before = count(&e);
+            let (tx, _) = create_indexed(&e, &k);
+            match commit_with_free(&e, tx, free) {
+                Ok(_) => {
+                    committed += 1;
+                    assert_eq!(count(&e), before + 2000, "free {free}");
+                }
+                Err(Error::MemoryLimit { .. }) => {
+                    assert_eq!(count(&e), before, "free {free}: a failed commit applied");
+                    assert!(free < 1 << 20, "free {free}: refused");
+                }
+                Err(x) => panic!("free {free}: {x:?}"),
+            }
+            assert!(!e.core().health.is_unusable());
+            assert!(e.accountant().peak() <= cap);
+            assert_queries_after_writers(&e, &k, &[id]);
+            // `p = 1` put again over the delete-stamped entries of a
+            // previous value.
+            let ids = deleted_at_one(&e, &k);
+            let r = commit_with_free(&e, set_p(&e, &k, &ids, 1), free);
+            assert!(
+                r.is_ok() || matches!(r, Err(Error::MemoryLimit { .. })) && free < 1 << 20,
+                "free {free}: {r:?}"
+            );
+            assert!(!e.core().health.is_unusable());
+            assert_queries_after_writers(&e, &k, &[id]);
+        }
+        assert!(committed >= 1);
         assert_intact(&e);
-        assert_queries_after_writers(&e, &k, &[id]);
     }
 }
 

@@ -268,9 +268,48 @@ fn every_record_kind_round_trips_and_malformed_records_are_rejected() {
     bad = Encoded::hdr_set(1, 5).to_vec();
     bad[4] = 99;
     assert_eq!(decode(&bad), None, "unknown kind");
-    for kind in [record::L_PUT, record::L_DEL, record::L_DONE] {
+    // The logical records of a large commit (rmp #87) round-trip; a part
+    // past its value's length is malformed.
+    let put = Encoded::l_put(7, 9, b"key", 10, 4, b"abc").to_vec();
+    assert_eq!(
+        decode(&put),
+        Some(Record::Logical {
+            tree: 7,
+            stamp: 9,
+            put: true,
+            key: b"key",
+            total: 10,
+            offset: 4,
+            part: b"abc",
+        })
+    );
+    assert_eq!(
+        decode(&Encoded::l_put(7, 9, b"key", 6, 4, b"abc").to_vec()),
+        None
+    );
+    assert_eq!(
+        decode(&Encoded::l_del(7, 0, b"k").to_vec()),
+        Some(Record::Logical {
+            tree: 7,
+            stamp: 0,
+            put: false,
+            key: b"k",
+            total: 0,
+            offset: 0,
+            part: b"",
+        })
+    );
+    assert_eq!(
+        decode(&Encoded::l_tree(12, 1).to_vec()),
+        Some(Record::LTree { id: 12, keys: 1 })
+    );
+    assert_eq!(
+        decode(&Encoded::l_done(44).to_vec()),
+        Some(Record::LDone { ts: 44 })
+    );
+    for kind in [record::L_PUT, record::L_DEL, record::L_DONE, record::L_TREE] {
         bad[4] = kind;
-        assert_eq!(decode(&bad), Some(Record::Skipped(kind)));
+        assert_eq!(decode(&bad), None, "an HDR_SET body under kind {kind}");
     }
 }
 

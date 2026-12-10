@@ -381,6 +381,41 @@ impl LockTable {
         }
     }
 
+    /// Releases every lock `tx` holds on a resource `pick` selects (lock
+    /// escalation, TS-15 Escalation) and grants the waiting requests this
+    /// allows. Returns the charges of the locks released
+    /// ([`Resource::charge`]).
+    pub(crate) fn release_where(&self, tx: TxId, pick: impl Fn(&Resource) -> bool) -> u64 {
+        let mut t = self.table();
+        let Some(owned) = t.owned.remove(&tx) else {
+            return 0;
+        };
+        let (gone, keep): (Vec<Resource>, Vec<Resource>) = owned.into_iter().partition(|r| pick(r));
+        t.owned.insert(tx, keep);
+        let mut woke = false;
+        let mut released = 0;
+        for res in gone {
+            if let Some(e) = t.entries.get_mut(&res)
+                && e.held(tx).is_some()
+            {
+                e.granted.retain(|g| g.0 != tx);
+                released += res.charge();
+            }
+            woke |= t.grant_waiters(&res);
+            if t.entries
+                .get(&res)
+                .is_some_and(|e| e.granted.is_empty() && e.waiting.is_empty())
+            {
+                t.entries.remove(&res);
+            }
+        }
+        drop(t);
+        if woke {
+            self.cv.notify_all();
+        }
+        released
+    }
+
     /// The number of waiting requests, so a test can see a request wait
     /// without timing it.
     #[cfg(test)]

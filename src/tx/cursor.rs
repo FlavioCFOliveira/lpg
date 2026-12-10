@@ -26,8 +26,6 @@
 //!   for idle cursors for the same reason, R-PG @ `71e406c`
 //!   `src/backend/access/nbtree/README:450-455`).
 
-use std::ops::Bound;
-
 use super::conflict::Interval;
 use super::{Isolation, Transaction};
 use crate::storage::btree::Tree;
@@ -106,11 +104,10 @@ impl Transaction {
         self.use_tree(tree, false)?;
         let committed = !(tree.is_pending() || self.hidden(tree.id()));
         let common = hi.map_or(0, |h| common_prefix(lo, h));
-        let own = self
-            .writes
-            .range((tree.id(), lo.to_vec())..)
-            .next()
-            .is_some_and(|((t, k), _)| *t == tree.id() && hi.is_none_or(|h| k.as_slice() < h));
+        let own = match self.writes.seek(tree.id(), lo, true, hi) {
+            Ok(w) => w.is_some(),
+            Err(e) => return Err(self.abort_with(e)),
+        };
         Ok(TxCursor {
             tree,
             lo: lo.to_vec(),
@@ -178,18 +175,9 @@ impl TxCursor<'_> {
             }
             let tid = self.tree.id();
             let own = if self.own {
-                let lower = if self.own_inclusive {
-                    Bound::Included(&self.own_pos)
-                } else {
-                    Bound::Excluded(&self.own_pos)
-                };
-                let hi = self.hi.as_deref();
                 self.tx
                     .writes
-                    .range::<(u64, Vec<u8>), _>((lower, Bound::Unbounded))
-                    .next()
-                    .filter(|((t, k), _)| *t == tid && hi.is_none_or(|h| k.as_slice() < h))
-                    .map(|((_, k), p)| (k, p.value.as_deref()))
+                    .seek(tid, &self.own_pos.1, self.own_inclusive, self.hi.as_deref())?
             } else {
                 None
             };
@@ -205,21 +193,19 @@ impl TxCursor<'_> {
             };
             if own_first {
                 let (ok, ov) = own.expect("an own entry");
-                if self.peek && self.ck == **ok {
+                if self.peek && self.ck == ok {
                     // The write replaces the committed entry.
                     self.peek = false;
                 }
                 self.own_pos.1.clear();
-                self.own_pos.1.extend_from_slice(ok);
+                self.own_pos.1.extend_from_slice(&ok);
                 self.own_inclusive = false;
                 let Some(v) = ov else {
                     // A delete hides the key.
                     continue;
                 };
-                self.key.clear();
-                self.key.extend_from_slice(ok);
-                self.value.clear();
-                self.value.extend_from_slice(v);
+                self.key = ok;
+                self.value = v;
             } else {
                 std::mem::swap(&mut self.key, &mut self.ck);
                 std::mem::swap(&mut self.value, &mut self.cv);
@@ -368,8 +354,12 @@ impl TxCursor<'_> {
     /// Whether the transaction's write set holds a write of `key` in
     /// `tree`: an index scan leaves out the committed entries of an element
     /// the transaction changed (TS-18 Own writes).
-    pub(crate) fn writes(&self, tree: Tree, key: &[u8]) -> bool {
-        self.tx.writes.contains_key(&(tree.id(), key.to_vec()))
+    ///
+    /// # Errors
+    ///
+    /// I/O errors of a spilled write set's runs.
+    pub(crate) fn writes(&self, tree: Tree, key: &[u8]) -> Result<bool> {
+        self.tx.writes.contains(tree.id(), key)
     }
 
     /// The page-reuse registrations the cursor's leaf scan has taken (tests

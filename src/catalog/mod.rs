@@ -940,18 +940,11 @@ impl Effects {
     /// # Errors
     ///
     /// Storage errors reading the committed state.
-    pub(crate) fn of(
-        core: &Core,
-        store: &Store<'_>,
-        tx: &Transaction,
-        index_stats: &stats::Delta,
-    ) -> Result<Effects> {
+    pub(crate) fn of(core: &Core, tx: &Transaction, derived: &stats::Delta) -> Result<Effects> {
         let mut e = Effects::default();
-        for ((tree, key), p) in tx.writes.range((CATALOG_TREE, Vec::new())..) {
-            if *tree != CATALOG_TREE {
-                break;
-            }
-            match (key.first(), &p.value) {
+        let mut c = tx.writes.cursor(CATALOG_TREE, &[], &core.pool)?;
+        while let Some((_, key, value)) = c.next()? {
+            match (key.first(), value) {
                 (Some(&NAME), Some(v)) => {
                     let o = decode_object(key, v).ok_or(Error::InvalidArgument(
                         "a malformed catalog entry in a write set",
@@ -977,8 +970,7 @@ impl Effects {
                 _ => {}
             }
         }
-        e.stats = crate::storage::graph::stats_delta(core, store, tx)?;
-        e.stats.merge(index_stats);
+        e.stats.merge(derived);
         e.stats.merge(&tx.schema_stats);
         e.dropped_graphs.clone_from(&tx.dropped_graphs);
         Ok(e)

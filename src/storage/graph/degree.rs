@@ -3,17 +3,20 @@
 //! `(count, last commit_ts)` (8 bytes each, little-endian), with entries
 //! only for the nodes whose total degree reached [`DEGREE_THRESHOLD`].
 //!
-//! - **Commit** ([`derive()`]), under the commit latch, from the write set's
-//!   adjacency entries: a node with degree entries gets ±1 per entry its
+//! - **Commit** ([`super::derive`]), from the write set's adjacency
+//!   entries, before the commit latch with its reads validated under it, or
+//!   under it (TS-16): a node with degree entries gets ±1 per entry its
 //!   commit creates or deletes at `(node, direction, type)`, with the
 //!   commit's timestamp; a node without them whose commit adds edges is
 //!   counted by one scan of its adjacency prefix, which holds fewer than
 //!   [`DEGREE_THRESHOLD`] live entries, and gets its entries when its total
 //!   reaches the threshold. A node keeps them while it lives, at any count;
 //!   the commit that deletes the node deletes them. No snapshot reads the
-//!   tree: only committers, under the latch, and the integrity check.
+//!   tree: only committers and the integrity check. The degree writes are
+//!   write keys of their commit, so a pre-latch read of a node's entries is
+//!   validated against them (TS-16 Pre-latch phase).
 //! - **Label changes** read a dense node's entries instead of its adjacency
-//!   ([`super::stats_delta`]).
+//!   ([`super::derive`]).
 //! - **Re-apply** ([`reapply`]): a change applies to an entry only if the
 //!   entry's last `commit_ts` is below the commit's, so a delta applied
 //!   twice counts once.
@@ -28,10 +31,8 @@
 
 use std::collections::BTreeMap;
 
-use super::{Adj, Graph, IN, corrupt, decode_adj, element_of};
-use crate::index::{Derived, DerivedWrite};
+use super::{Graph, IN, corrupt, decode_adj};
 use crate::storage::btree::{Store, Tree};
-use crate::storage::engine::Core;
 use crate::storage::error::{Error, Result};
 use crate::tx::Transaction;
 
@@ -174,108 +175,6 @@ pub(crate) fn adjacency_counts(store: &Store<'_>, adj: Tree, node: u64) -> Resul
         return Err(corrupt("malformed adjacency key"));
     }
     Ok((out, total))
-}
-
-/// The degree-tree writes of `tx`'s commit at `ts` (module documentation),
-/// appended to `d` with their write keys (TS-15 Write keys), under the
-/// commit latch, from the latest committed state before the batch.
-///
-/// # Errors
-///
-/// Storage errors; [`Error::Corruption`] for a malformed committed entry;
-/// [`Error::InvalidArgument`] for a malformed key in the write set.
-pub(crate) fn derive(
-    _core: &Core,
-    store: &Store<'_>,
-    tx: &Transaction,
-    ts: u64,
-    d: &mut Derived,
-) -> Result<()> {
-    for g in &tx.graphs {
-        let writes = |t: Tree| {
-            tx.writes
-                .range((t.id(), Vec::new())..)
-                .take_while(move |((id, _), _)| *id == t.id())
-        };
-        // Per node, the change of each `(direction, type)`.
-        let mut deltas: BTreeMap<u64, BTreeMap<(u8, u64), i64>> = BTreeMap::new();
-        for ((_, key), p) in writes(g.adj) {
-            let a: Adj =
-                decode_adj(key).ok_or(Error::InvalidArgument("a malformed adjacency key"))?;
-            *deltas
-                .entry(a.node)
-                .or_default()
-                .entry((a.dir, a.ty))
-                .or_insert(0) += if p.value.is_some() { 1 } else { -1 };
-        }
-        let mut deleted = Vec::new();
-        if !g.nodes.is_pending() {
-            for ((_, key), p) in writes(g.nodes) {
-                if p.value.is_none() {
-                    deleted.push(
-                        element_of(key).ok_or(Error::InvalidArgument("a malformed node key"))?,
-                    );
-                }
-            }
-        }
-        if deltas.is_empty() && deleted.is_empty() {
-            continue;
-        }
-        let tree = tree(store, tx, g)?;
-        let mut put = |k: [u8; DEGREE_KEY_LEN], v: Option<[u8; 16]>| {
-            d.keys.push((tree.id(), k[..].into()));
-            d.writes.push(DerivedWrite {
-                tree,
-                key: k.to_vec(),
-                value: v.map(|v| v.to_vec()),
-                stamp: 0,
-            });
-        };
-        // A deleted node's entries go with it; its edges are deleted by the
-        // same commit.
-        for &node in &deleted {
-            for &(dir, ty) in entries(store, tree, node)?.keys() {
-                put(key(node, dir, ty), None);
-            }
-            deltas.remove(&node);
-        }
-        for (node, per) in deltas {
-            let have = entries(store, tree, node)?;
-            if !have.is_empty() {
-                for ((dir, ty), delta) in per {
-                    if delta == 0 {
-                        continue;
-                    }
-                    let old = have.get(&(dir, ty)).copied().unwrap_or((0, 0));
-                    if let Some((c, last)) = reapply(old, delta, ts) {
-                        put(key(node, dir, ty), Some(value(c, last)));
-                    }
-                }
-                continue;
-            }
-            // A node without entries has fewer live adjacency entries than
-            // the threshold, so only a commit that adds edges can bring it
-            // there, and the scan reads fewer than the threshold.
-            let net: i64 = per.values().sum();
-            if net <= 0 {
-                continue;
-            }
-            let (mut counts, total) = adjacency_counts(store, g.adj, node)?;
-            if total.saturating_add_signed(net) < DEGREE_THRESHOLD {
-                continue;
-            }
-            for ((dir, ty), delta) in per {
-                let c = counts.entry((dir, ty)).or_insert(0);
-                *c = c.saturating_add_signed(delta);
-            }
-            for ((dir, ty), c) in counts {
-                if c > 0 {
-                    put(key(node, dir, ty), Some(value(c, ts)));
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 /// The degree part of the integrity check (TS-12) of graph `gid`, with its

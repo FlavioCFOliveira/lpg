@@ -13,8 +13,18 @@
 //! | `LEAF_STAMP` | 4 | page, freeze horizon, `deleted`, key length (`u16`), key |
 //! | `HDR_SET` | 5 | page (0), field (`u8`: 0 free-list head, 1 next tree identifier, 2 page count, 3 free-list tail, 4 free pages), value (`u64`) |
 //! | `STATS_DELTA` | 6 | flags (`u8`, bit 0 save marker), commit timestamp (a marker's: S), then the items, at most [`STATS_ITEMS_MAX`] bytes ([`crate::catalog::stats::records`]) |
-//! | `L_PUT`, `L_DEL`, `L_DONE` | 7, 8, 9 | reserved (rmp #87) |
+//! | `L_PUT` | 7 | tree, stamp (0 or the commit timestamp), key length (`u16`), value length (`u32`), offset of this part in the value (`u32`), key, part of the value |
+//! | `L_DEL` | 8 | tree, stamp (0: remove the entry; else set this delete stamp), key length (`u16`), key |
+//! | `L_DONE` | 9 | the commit timestamp of a large commit whose apply ended |
 //! | `COMMIT` | 10 | first and last commit timestamps, next element, catalog-object and token identifiers, flags (`u8`, bit 0 large) |
+//! | `L_TREE` | 11 | tree identifier, key kind (`u8`: 0 prefix, 1 fields) of a tree a large commit creates |
+//!
+//! `L_PUT`, `L_DEL` and `L_TREE` are the logical records of a large commit
+//! (TS-16 Large path), in its own group, before its `COMMIT` record (flag
+//! bit 0); a value longer than one record allows is split into parts in
+//! consecutive `L_PUT` records. Redo applies none of them to a page; a
+//! large commit without its `L_DONE` is re-applied from them after redo
+//! (TS-13).
 //!
 //! **Placement.** A record's 5-byte header never spans two frames: when
 //! fewer than 5 bytes are left in a frame, they stay zero and the record
@@ -41,14 +51,20 @@ pub(crate) const HDR_SET: u8 = 5;
 /// `STATS_DELTA`: a commit's statistics changes, or a statistics save's
 /// marker (TS-17); collected by redo, not applied to a page.
 pub(crate) const STATS_DELTA: u8 = 6;
-/// `L_PUT`, reserved for rmp #87; skipped by redo.
+/// `L_PUT`: a large commit's put, or one part of it.
 pub(crate) const L_PUT: u8 = 7;
-/// `L_DEL`, reserved for rmp #87; skipped by redo.
+/// `L_DEL`: a large commit's delete or delete stamp.
 pub(crate) const L_DEL: u8 = 8;
-/// `L_DONE`, reserved for rmp #87; skipped by redo.
+/// `L_DONE`: the end of a large commit's apply.
 pub(crate) const L_DONE: u8 = 9;
 /// `COMMIT`: the commit record of a group.
 pub(crate) const COMMIT: u8 = 10;
+/// `L_TREE`: a tree a large commit creates.
+pub(crate) const L_TREE: u8 = 11;
+/// Flag bit of a `COMMIT` record: the group is a large commit's.
+pub(crate) const COMMIT_LARGE: u8 = 1;
+/// Bytes of an `L_PUT` record before its key.
+pub(crate) const L_PUT_HEAD: usize = HEADER + 8 + 8 + 2 + 4 + 4;
 
 /// Bytes of a record header: length and kind.
 pub(crate) const HEADER: usize = 5;
@@ -124,8 +140,35 @@ pub(crate) enum Record<'a> {
         /// Flags; bit 0: a large commit (rmp #87).
         flags: u8,
     },
-    /// A reserved kind that redo skips.
-    Skipped(u8),
+    /// `L_PUT` or `L_DEL`.
+    Logical {
+        /// The tree.
+        tree: u64,
+        /// The stamp: 0, or the commit timestamp.
+        stamp: u64,
+        /// A put (`L_PUT`) rather than a delete.
+        put: bool,
+        /// The key.
+        key: &'a [u8],
+        /// A put's whole value length.
+        total: u32,
+        /// The offset of `part` in the value.
+        offset: u32,
+        /// This record's part of the value.
+        part: &'a [u8],
+    },
+    /// `L_TREE`.
+    LTree {
+        /// The tree identifier.
+        id: u64,
+        /// Its key kind: 0 prefix, 1 fields.
+        keys: u8,
+    },
+    /// `L_DONE`.
+    LDone {
+        /// The large commit's timestamp.
+        ts: u64,
+    },
 }
 
 impl Record<'_> {
@@ -134,7 +177,11 @@ impl Record<'_> {
         match *self {
             Record::Fpi { page, .. } | Record::Leaf { page, .. } => Some(page),
             Record::HdrSet { .. } => Some(0),
-            Record::Commit { .. } | Record::StatsDelta { .. } | Record::Skipped(_) => None,
+            Record::Commit { .. }
+            | Record::StatsDelta { .. }
+            | Record::Logical { .. }
+            | Record::LTree { .. }
+            | Record::LDone { .. } => None,
         }
     }
 }
@@ -261,6 +308,59 @@ impl<'a> Encoded<'a> {
         e.push(&[if saved { STATS_SAVED } else { 0 }]);
         e.push(&ts.to_le_bytes());
         e.tails[0] = items;
+        e.finish()
+    }
+
+    /// `L_PUT` of part `part`, at `offset`, of a value of `total` bytes put
+    /// under `key` in `tree` with stamp `stamp`.
+    pub(crate) fn l_put(
+        tree: u64,
+        stamp: u64,
+        key: &'a [u8],
+        total: u32,
+        offset: u32,
+        part: &'a [u8],
+    ) -> Encoded<'a> {
+        let mut e = Encoded::start(L_PUT, None);
+        e.push(&tree.to_le_bytes());
+        e.push(&stamp.to_le_bytes());
+        e.push(
+            &u16::try_from(key.len())
+                .expect("keys are short")
+                .to_le_bytes(),
+        );
+        e.push(&total.to_le_bytes());
+        e.push(&offset.to_le_bytes());
+        e.tails = [key, part];
+        e.finish()
+    }
+
+    /// `L_DEL` of `key` in `tree` with stamp `stamp`.
+    pub(crate) fn l_del(tree: u64, stamp: u64, key: &'a [u8]) -> Encoded<'a> {
+        let mut e = Encoded::start(L_DEL, None);
+        e.push(&tree.to_le_bytes());
+        e.push(&stamp.to_le_bytes());
+        e.push(
+            &u16::try_from(key.len())
+                .expect("keys are short")
+                .to_le_bytes(),
+        );
+        e.tails[0] = key;
+        e.finish()
+    }
+
+    /// `L_TREE` of tree `id` with key kind `keys`.
+    pub(crate) fn l_tree(id: u64, keys: u8) -> Encoded<'a> {
+        let mut e = Encoded::start(L_TREE, None);
+        e.push(&id.to_le_bytes());
+        e.push(&[keys]);
+        e.finish()
+    }
+
+    /// `L_DONE` of the large commit at `ts`.
+    pub(crate) fn l_done(ts: u64) -> Encoded<'a> {
+        let mut e = Encoded::start(L_DONE, None);
+        e.push(&ts.to_le_bytes());
         e.finish()
     }
 
@@ -427,7 +527,49 @@ pub(crate) fn decode(b: &[u8]) -> Option<Record<'_>> {
                 items: c.b,
             });
         }
-        L_PUT | L_DEL | L_DONE => return Some(Record::Skipped(kind)),
+        L_PUT | L_DEL => {
+            let tree = c.u64()?;
+            let stamp = c.u64()?;
+            let klen = usize::from(c.u16()?);
+            if kind == L_DEL {
+                Record::Logical {
+                    tree,
+                    stamp,
+                    put: false,
+                    key: c.take(klen)?,
+                    total: 0,
+                    offset: 0,
+                    part: &[],
+                }
+            } else {
+                let total = u32::from_le_bytes(c.take(4)?.try_into().ok()?);
+                let offset = u32::from_le_bytes(c.take(4)?.try_into().ok()?);
+                let key = c.take(klen)?;
+                let part = c.b;
+                c.b = &[];
+                if u64::from(offset) + part.len() as u64 > u64::from(total) {
+                    return None;
+                }
+                Record::Logical {
+                    tree,
+                    stamp,
+                    put: true,
+                    key,
+                    total,
+                    offset,
+                    part,
+                }
+            }
+        }
+        L_TREE => {
+            let id = c.u64()?;
+            let keys = c.u8()?;
+            if keys > 1 {
+                return None;
+            }
+            Record::LTree { id, keys }
+        }
+        L_DONE => Record::LDone { ts: c.u64()? },
         _ => return None,
     };
     c.b.is_empty().then_some(r)

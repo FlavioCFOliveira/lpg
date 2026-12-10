@@ -379,11 +379,13 @@ fn a_damaged_dump_fails_and_adds_nothing() {
     }
 }
 
-/// rmp #57 acceptance (FR-IMP-002, FR-LIM-007): an import needing more
-/// memory than the cap fails with 51N72 and the graph is unchanged; the
-/// accountant's peak never exceeds the cap.
+/// FR-IMP-002, FR-LIM-007: a transactional import whose records exceed the
+/// memory cap (13 MB of records under an 8 MiB cap) succeeds, its write
+/// set spilled to private files and committed on the large path (rmp #87);
+/// every node is present and the accountant's peak never exceeds the cap.
+/// Until rmp #87 it failed with 51N72 and changed nothing (rmp #57).
 #[test]
-fn an_import_beyond_the_memory_cap_fails_and_changes_nothing() {
+fn an_import_beyond_the_memory_cap_spills_and_commits() {
     const CAP: u64 = 8 << 20;
     let (d, e) = crate::tx::tests::db_with_cap(CAP);
     let dir = files_dir(&d, "x");
@@ -402,9 +404,18 @@ fn an_import_beyond_the_memory_cap_fails_and_changes_nothing() {
         &["big.jsonl".into()],
         "r",
     );
-    let err = import(&e, &req).unwrap_err();
-    assert!(matches!(err.code(), "51N72" | "51N73"), "{err}");
-    assert!(content(&e, DEFAULT_GRAPH_ID).nodes.is_empty());
+    let summary = import(&e, &req).unwrap();
+    assert_eq!(summary.nodes, 800);
+    let mut tx = e.begin(crate::tx::Isolation::Snapshot).unwrap();
+    let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+    let mut n = 0;
+    tx.scan_prefix(g.nodes, b"", |_, _| {
+        n += 1;
+        true
+    })
+    .unwrap();
+    tx.abort();
+    assert_eq!(n, 800, "nodes after the import");
     assert!(
         e.accountant().peak() <= CAP,
         "peak {} > cap {CAP}",

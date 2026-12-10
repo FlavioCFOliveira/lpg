@@ -30,7 +30,7 @@
 //!   little-endian), the key and the value ([`put_record`]): the format of
 //!   sorter runs, runs and row spools.
 //! - **Runs** ([`RunWriter`], [`RunReader`]). Records sorted by key, keys of
-//!   at most 1 024 bytes, then one 8-byte offset per record, then a footer:
+//!   at most [`RUN_KEY`] bytes (a 1 024-byte key and its tree), then one 8-byte offset per record, then a footer:
 //!   record count, offset-array position, first and last key, then the
 //!   footer length and its CRC-32C. A point lookup is a binary search over
 //!   the offset array; a range cursor starts at a lower bound. Both read
@@ -81,6 +81,9 @@ pub(crate) const PAYLOAD: usize = BLOCK - BLOCK_HEAD;
 pub(crate) const WRITE_BUFFER: usize = 64 << 10;
 /// Bytes of a record header: key length (u32) and value length (u32).
 pub(crate) const RECORD_HEAD: usize = 8;
+/// The longest key of a run: a B+tree key (TS-05 Key size) behind the
+/// 8-byte identifier of its tree, the key of a write-set entry (rmp #87).
+pub(crate) const RUN_KEY: usize = MAX_KEY + 8;
 
 /// The error of a spill file whose bytes are not what was written: not
 /// [`Error::Corruption`], which is the database's, because no database
@@ -486,13 +489,13 @@ impl SpillWriter {
 
 /// Memory a [`RunWriter`] reserves: its write buffer, the one-block buffer
 /// of its offsets, and the first and last keys.
-pub(crate) const RUN_WRITER_MEMORY: usize = WRITE_BUFFER + BLOCK + 2 * MAX_KEY;
+pub(crate) const RUN_WRITER_MEMORY: usize = WRITE_BUFFER + BLOCK + 2 * RUN_KEY;
 /// Memory a [`RunReader`] or a [`RunCursor`] reserves: one block, a key and
 /// the footer.
-pub(crate) const RUN_READER_MEMORY: usize = BLOCK + 3 * MAX_KEY + 64;
+pub(crate) const RUN_READER_MEMORY: usize = BLOCK + 3 * RUN_KEY + 64;
 /// Longest footer: count, offset-array position, two key lengths and two
 /// keys.
-const MAX_FOOTER: usize = 8 + 8 + 2 + MAX_KEY + 2 + MAX_KEY;
+const MAX_FOOTER: usize = 8 + 8 + 2 + RUN_KEY + 2 + RUN_KEY;
 
 /// Writes a run: records in strictly increasing key order.
 ///
@@ -540,8 +543,8 @@ impl RunWriter {
             data,
             offsets,
             count: 0,
-            first: Vec::with_capacity(MAX_KEY),
-            last: Vec::with_capacity(MAX_KEY),
+            first: Vec::with_capacity(RUN_KEY),
+            last: Vec::with_capacity(RUN_KEY),
             _memory: memory,
         })
     }
@@ -550,11 +553,11 @@ impl RunWriter {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] for a key longer than 1 024 bytes, a
+    /// [`Error::InvalidArgument`] for a key longer than [`RUN_KEY`] bytes, a
     /// value of 4 GiB or more, or a key not above the previous one;
     /// [`Error::Io`] if a file cannot be written.
     pub(crate) fn add(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        if key.len() > MAX_KEY || u32::try_from(value.len()).is_err() {
+        if key.len() > RUN_KEY || u32::try_from(value.len()).is_err() {
             return Err(Error::InvalidArgument("run record too long"));
         }
         if self.count > 0 && key <= self.last.as_slice() {
@@ -796,7 +799,7 @@ impl RunReader {
             first,
             last,
             cache,
-            scratch: Vec::with_capacity(MAX_KEY),
+            scratch: Vec::with_capacity(RUN_KEY),
             _memory: memory,
         })
     }
@@ -845,6 +848,55 @@ impl RunReader {
         Ok(true)
     }
 
+    /// [`RunReader::get`] through `&self`, with a block cache of this call.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunReader::get`].
+    pub(crate) fn lookup(&self, key: &[u8], value: &mut Vec<u8>) -> Result<bool> {
+        let mut k = Vec::new();
+        Ok(self.seek(key, true, &mut k, value)? && k == key)
+    }
+
+    /// The first record whose key is at least `key` (above it, unless
+    /// `inclusive`) into `k` and `v`; `false` if there is none. Reads
+    /// through a block cache of this call.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunReader::get`].
+    pub(crate) fn seek(
+        &self,
+        key: &[u8],
+        inclusive: bool,
+        k: &mut Vec<u8>,
+        v: &mut Vec<u8>,
+    ) -> Result<bool> {
+        if self.index.count == 0 || key > self.last.as_slice() {
+            return Ok(false);
+        }
+        let mut cache = Block::new();
+        let mut i = if key <= self.first.as_slice() {
+            0
+        } else {
+            self.index.lower_bound(&mut cache, &self.file, key, k)?
+        };
+        loop {
+            if i == self.index.count {
+                return Ok(false);
+            }
+            let pos = self.index.offset(&mut cache, &self.file, i)?;
+            let (kl, vl) = cache.head(&self.file, pos)?;
+            cache.read_vec(&self.file, pos + RECORD_HEAD as u64, kl, k)?;
+            if !inclusive && k.as_slice() == key {
+                i += 1;
+                continue;
+            }
+            cache.read_vec(&self.file, pos + (RECORD_HEAD + kl) as u64, vl, v)?;
+            return Ok(true);
+        }
+    }
+
     /// A cursor over the records whose key is at least `lower`, in key
     /// order, with its own block cache reserved from `pool`.
     ///
@@ -868,7 +920,7 @@ impl RunReader {
 
     fn cursor(&self, lower: &[u8], memory: Option<Reservation>) -> Result<RunCursor<'_>> {
         let mut cache = Block::new();
-        let mut scratch = Vec::with_capacity(MAX_KEY);
+        let mut scratch = Vec::with_capacity(RUN_KEY);
         let next = self
             .index
             .lower_bound(&mut cache, &self.file, lower, &mut scratch)?;
@@ -1025,6 +1077,68 @@ impl Budget for Fixed {
             return Err(Error::MemoryLimit { requested: more });
         }
         self.used = t;
+        Ok(())
+    }
+}
+
+/// A budget that grants bytes from the pool up to a quota, for a user
+/// with no budget of its own: a large commit's derived writes and an index
+/// scan's own keys (rmp #87). [`Budget::try_grow`] refuses above the quota
+/// or when the cap does; [`Budget::must_grow`] reserves past the quota.
+pub(crate) struct Quota<'p> {
+    pool: &'p Pool,
+    res: Option<Reservation>,
+    quota: u64,
+}
+
+impl<'p> Quota<'p> {
+    /// A budget of at most `quota` bytes from `pool`.
+    pub(crate) fn new(pool: &'p Pool, quota: u64) -> Quota<'p> {
+        Quota {
+            pool,
+            res: None,
+            quota,
+        }
+    }
+
+    fn held(&self) -> u64 {
+        self.res.as_ref().map_or(0, Reservation::bytes)
+    }
+
+    /// The bytes granted, for a user that keeps them after it stops
+    /// asking.
+    pub(crate) fn into_reservation(self) -> Option<Reservation> {
+        self.res
+    }
+
+    fn take(&mut self, r: Reservation) {
+        match self.res.as_mut() {
+            Some(c) => c.absorb(r),
+            None => self.res = Some(r),
+        }
+    }
+}
+
+impl Budget for Quota<'_> {
+    type Error = Error;
+
+    fn try_grow(&mut self, bytes: u64) -> Result<bool> {
+        if self.held().saturating_add(bytes) > self.quota {
+            return Ok(false);
+        }
+        match self.pool.reserve(bytes) {
+            Ok(r) => {
+                self.take(r);
+                Ok(true)
+            }
+            Err(Error::MemoryLimit { .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn must_grow(&mut self, bytes: u64) -> Result<()> {
+        let r = self.pool.reserve(bytes)?;
+        self.take(r);
         Ok(())
     }
 }
@@ -1321,8 +1435,8 @@ const FREEZE: u64 = (RUN_WRITER_MEMORY + RUN_READER_MEMORY) as u64;
 /// them; at a refusal the map is frozen as a run ([`RunWriter`]) and
 /// emptied. A lookup reads the map, then the runs from the newest to the
 /// oldest. When more than [`MAX_RUNS`] runs exist they are merged into one,
-/// the newest value of each key kept. Keys are at most 1 024 bytes, the
-/// run format's limit (TS-05 Key size). Its files are removed when it is
+/// the newest value of each key kept. Keys are at most [`RUN_KEY`] bytes, the
+/// run format's limit. Its files are removed when it is
 /// dropped.
 pub(crate) struct SpillMap {
     dir: SpillDir,
@@ -1375,7 +1489,7 @@ impl SpillMap {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] for a key longer than 1 024 bytes or a
+    /// [`Error::InvalidArgument`] for a key longer than [`RUN_KEY`] bytes or a
     /// value of 4 GiB or more; [`Error::Io`] if a run cannot be written or
     /// read (ENOSPC included); the budget's errors.
     pub(crate) fn insert<B: Budget>(
@@ -1384,7 +1498,7 @@ impl SpillMap {
         value: &[u8],
         b: &mut B,
     ) -> std::result::Result<(), B::Error> {
-        if key.len() > MAX_KEY || u32::try_from(value.len()).is_err() {
+        if key.len() > RUN_KEY || u32::try_from(value.len()).is_err() {
             return Err(Error::InvalidArgument("a spill map entry too long").into());
         }
         let cost = match self.mem.get(key) {
@@ -1444,12 +1558,30 @@ impl SpillMap {
         Ok(())
     }
 
+    /// Freezes the in-memory entries, if any, and returns the bytes of the
+    /// grant the map no longer uses; its runs' readers stay granted. For a
+    /// user that stops inserting: a write set at its large commit (rmp
+    /// #87), whose workspace then finds the memory the entries held.
+    ///
+    /// # Errors
+    ///
+    /// As [`SpillMap::insert`].
+    pub(crate) fn release<B: Budget>(&mut self, b: &mut B) -> std::result::Result<u64, B::Error> {
+        if !self.mem.is_empty() {
+            self.freeze(b)?;
+        }
+        let keep = self.used();
+        let freed = self.granted.saturating_sub(keep);
+        self.granted = keep;
+        Ok(freed)
+    }
+
     /// Merges every run into one, keeping the newest value of each key.
     fn compact<B: Budget>(&mut self, b: &mut B) -> std::result::Result<(), B::Error> {
         let n = self.runs.len();
         // Each run's reader and cursor, the record each cursor holds, a
         // writer and the new run's reader.
-        let need = (2 * n * RUN_READER_MEMORY + n * (MAX_KEY + self.longest)) as u64 + FREEZE;
+        let need = (2 * n * RUN_READER_MEMORY + n * (RUN_KEY + self.longest)) as u64 + FREEZE;
         if need > self.granted {
             grow(b, need - self.granted)?;
             self.granted = need;
@@ -1465,7 +1597,7 @@ impl SpillMap {
             heads.push(c.next_into(&mut k, &mut v)?.then_some((k, v)));
         }
         let mut w = RunWriter::uncharged(&mut self.dir)?;
-        let mut key = Vec::with_capacity(MAX_KEY);
+        let mut key = Vec::with_capacity(RUN_KEY);
         loop {
             // The smallest key; among equal keys, the newest run's value.
             let mut pick: Option<usize> = None;
@@ -1521,6 +1653,123 @@ impl SpillMap {
         Ok(false)
     }
 
+    /// Whether the map has frozen a run.
+    pub(crate) fn spilled(&self) -> bool {
+        !self.runs.is_empty()
+    }
+
+    /// The entries still in memory, in key order: every entry when the map
+    /// has not spilled ([`SpillMap::spilled`]).
+    pub(crate) fn mem(&self) -> &std::collections::BTreeMap<Vec<u8>, Vec<u8>> {
+        &self.mem
+    }
+
+    /// Removes `key` from the in-memory entries; returns whether it was
+    /// there. A map that has spilled keeps older values in its runs: its
+    /// user writes a marker value instead (`tx::writeset`).
+    pub(crate) fn remove_mem(&mut self, key: &[u8]) -> bool {
+        match self.mem.remove(key) {
+            Some(v) => {
+                self.mem_bytes -= (key.len() + v.len()) as u64 + MAP_ENTRY;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// [`SpillMap::get`] through `&self`, each run read through a block
+    /// cache of its own call: lookups while a [`MapCursor`] borrows the map.
+    ///
+    /// # Errors
+    ///
+    /// As [`SpillMap::get`].
+    pub(crate) fn lookup(&self, key: &[u8], value: &mut Vec<u8>) -> Result<bool> {
+        if let Some(v) = self.mem.get(key) {
+            value.clear();
+            value.extend_from_slice(v);
+            return Ok(true);
+        }
+        for r in self.runs.iter().rev() {
+            if r.lookup(key, value)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The smallest key at or above `key` (above it, unless `inclusive`),
+    /// with its newest value, into `k` and `v`; `false` if there is none.
+    ///
+    /// # Errors
+    ///
+    /// As [`SpillMap::get`].
+    pub(crate) fn seek(
+        &self,
+        key: &[u8],
+        inclusive: bool,
+        k: &mut Vec<u8>,
+        v: &mut Vec<u8>,
+    ) -> Result<bool> {
+        use std::ops::Bound;
+        let lower = if inclusive {
+            Bound::Included(key)
+        } else {
+            Bound::Excluded(key)
+        };
+        let mut found = false;
+        if let Some((mk, mv)) = self.mem.range::<[u8], _>((lower, Bound::Unbounded)).next() {
+            k.clear();
+            k.extend_from_slice(mk);
+            v.clear();
+            v.extend_from_slice(mv);
+            found = true;
+        }
+        // Newest run first: an older run wins only with a smaller key.
+        let (mut rk, mut rv) = (Vec::new(), Vec::new());
+        for r in self.runs.iter().rev() {
+            if r.seek(key, inclusive, &mut rk, &mut rv)? && (!found || rk < *k) {
+                std::mem::swap(k, &mut rk);
+                std::mem::swap(v, &mut rv);
+                found = true;
+            }
+        }
+        Ok(found)
+    }
+
+    /// A cursor over the entries whose key is at least `lower`, in key
+    /// order, the newest value of each key, its run cursors' memory
+    /// reserved from `pool` (TS-08).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::MemoryLimit`]; as [`SpillMap::get`].
+    pub(crate) fn cursor(&self, lower: &[u8], pool: &Pool) -> Result<MapCursor<'_>> {
+        let n = self.runs.len();
+        let memory = if n > 0 {
+            Some(pool.reserve((n * (RUN_READER_MEMORY + RUN_KEY + self.longest)) as u64)?)
+        } else {
+            None
+        };
+        let mut runs = Vec::with_capacity(n);
+        // Newest first, so that the first of equal keys is the newest.
+        for r in self.runs.iter().rev() {
+            let mut c = r.range_uncharged(lower)?;
+            let (mut k, mut v) = (Vec::new(), Vec::new());
+            let head = c.next_into(&mut k, &mut v)?;
+            runs.push((c, head.then_some((k, v))));
+        }
+        Ok(MapCursor {
+            mem: self
+                .mem
+                .range::<[u8], _>((std::ops::Bound::Included(lower), std::ops::Bound::Unbounded))
+                .peekable(),
+            runs,
+            key: Vec::new(),
+            value: Vec::new(),
+            _memory: memory,
+        })
+    }
+
     /// The paths of the map's run files (tests).
     #[cfg(test)]
     pub(crate) fn file_paths(&self) -> Vec<PathBuf> {
@@ -1528,6 +1777,76 @@ impl SpillMap {
             .iter()
             .map(|r| r.file.path().to_path_buf())
             .collect()
+    }
+}
+
+/// A run's cursor and the record it holds.
+type RunHead<'m> = (RunCursor<'m>, Option<(Vec<u8>, Vec<u8>)>);
+
+/// A cursor of [`SpillMap::cursor`]: a k-way merge of the in-memory
+/// entries and of one cursor per run, the in-memory value winning, then
+/// the newest run's.
+pub(crate) struct MapCursor<'m> {
+    mem: std::iter::Peekable<std::collections::btree_map::Range<'m, Vec<u8>, Vec<u8>>>,
+    /// Each run's cursor and the record it holds, newest run first.
+    runs: Vec<RunHead<'m>>,
+    key: Vec<u8>,
+    value: Vec<u8>,
+    _memory: Option<Reservation>,
+}
+
+impl MapCursor<'_> {
+    /// The next entry, or `None` after the last.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunReader::get`].
+    pub(crate) fn next(&mut self) -> Result<Option<(&[u8], &[u8])>> {
+        // The smallest key: the in-memory head first, then runs newest
+        // first, so the first holder of the smallest key is the newest.
+        let mut best: Option<&[u8]> = self.mem.peek().map(|(k, _)| k.as_slice());
+        let mut from_run = None;
+        for (i, (_, head)) in self.runs.iter().enumerate() {
+            if let Some((k, _)) = head
+                && best.is_none_or(|b| k.as_slice() < b)
+            {
+                best = Some(k);
+                from_run = Some(i);
+            }
+        }
+        let Some(best) = best else {
+            return Ok(None);
+        };
+        let best = best.to_vec();
+        match from_run {
+            None => {
+                let (k, v) = self.mem.next().expect("peeked");
+                self.key.clone_from(k);
+                self.value.clone_from(v);
+            }
+            Some(i) => {
+                let (c, head) = &mut self.runs[i];
+                let (k, v) = head.take().expect("a head");
+                self.key = k;
+                self.value = v;
+                // The run moves to its next record.
+                let (mut k, mut v) = (Vec::new(), Vec::new());
+                *head = c.next_into(&mut k, &mut v)?.then_some((k, v));
+            }
+        }
+        // Older copies of the key go.
+        for (c, head) in &mut self.runs {
+            if head.as_ref().is_some_and(|(k, _)| *k == best) {
+                let (mut k, mut v) = head.take().unwrap_or_default();
+                *head = c.next_into(&mut k, &mut v)?.then_some((k, v));
+            }
+        }
+        Ok(Some((&self.key, &self.value)))
+    }
+
+    /// The entry the last [`MapCursor::next`] returned.
+    pub(crate) fn current(&self) -> (&[u8], &[u8]) {
+        (&self.key, &self.value)
     }
 }
 

@@ -278,6 +278,35 @@ pub(crate) struct Core {
     /// changes read ([`crate::storage::graph::stats_delta`]).
     #[cfg(test)]
     pub(crate) label_change_reads: AtomicU64,
+    /// Tests only: lock escalations (TS-15 Escalation).
+    #[cfg(test)]
+    pub(crate) escalations: AtomicU64,
+    /// Tests only: commits whose pre-latch derivation was computed again
+    /// under the latch (TS-16 Pre-latch phase).
+    #[cfg(test)]
+    pub(crate) rederived: AtomicU64,
+    /// Tests only: buffer pool misses of the committing thread while it
+    /// held the commit latch, in the last transaction commit.
+    #[cfg(test)]
+    pub(crate) latched_misses: AtomicU64,
+    /// Tests only: commits on the large path (TS-16 Large path).
+    #[cfg(test)]
+    pub(crate) large_commits: AtomicU64,
+    /// Tests only: a small-path commit refused memory fails instead of
+    /// being retried on the large path, so a test sees its undo.
+    #[cfg(test)]
+    pub(crate) no_large_retry: crate::sync::atomic::AtomicBool,
+    /// Tests only: skip the validation of pre-latch reads (ablation).
+    #[cfg(test)]
+    pub(crate) skip_prelatch_validation: crate::sync::atomic::AtomicBool,
+    /// Tests only: run once between a commit's pre-latch phase and its
+    /// latch.
+    #[cfg(test)]
+    pub(crate) prelatch_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Tests only: the point at which a large commit fails as a crash
+    /// would stop it ([`crate::tx::commit::LargeCrash`]).
+    #[cfg(test)]
+    pub(crate) large_crash: Mutex<Option<crate::tx::commit::LargeCrash>>,
     /// The online index builds of this open (TS-18).
     pub(crate) builds: crate::index::Builds,
     /// The accountant's bytes for the two WAL group buffers (TS-08).
@@ -713,7 +742,8 @@ impl Engine {
         // Pass 2, through the pool. Its pages reach the data file before
         // page 0 is read; the open checkpoint syncs them.
         let mut replay = catalog::stats::Replay::default();
-        let redone = recovery::redo(&rec, &pool, &data, &mut replay)?;
+        let mut large = None;
+        let redone = recovery::redo(&rec, &pool, &data, &mut replay, &mut large)?;
         if redone > 0 {
             pool.write_dirty()?;
         }
@@ -796,6 +826,22 @@ impl Engine {
             recounts: AtomicU64::new(0),
             #[cfg(test)]
             label_change_reads: AtomicU64::new(0),
+            #[cfg(test)]
+            escalations: AtomicU64::new(0),
+            #[cfg(test)]
+            rederived: AtomicU64::new(0),
+            #[cfg(test)]
+            latched_misses: AtomicU64::new(0),
+            #[cfg(test)]
+            large_commits: AtomicU64::new(0),
+            #[cfg(test)]
+            no_large_retry: crate::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            skip_prelatch_validation: crate::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            prelatch_hook: Mutex::new(None),
+            #[cfg(test)]
+            large_crash: Mutex::new(None),
             builds: crate::index::Builds::default(),
             _wal_buffers: wal_buffers,
             _lock: lock,
@@ -807,6 +853,12 @@ impl Engine {
                 .fail(Error::Corruption("the garbage tree is missing".into()))
         })?;
         core.trees.set_garbage(garbage.root());
+        // A large commit whose apply a crash interrupted is applied again
+        // from its logical records, before the catalog is read (TS-16 Large
+        // path, re-apply).
+        if let Some(l) = large {
+            crate::tx::commit::reapply(&core, l)?;
+        }
         // Step 7: the catalog and the statistics.
         catalog::open(&core, replay)?;
         // Step 8.

@@ -314,3 +314,72 @@ fn loom_cycle_through_a_waiting_request_fails_the_requester() {
         assert!(lt.is_empty());
     });
 }
+
+/// `loom` model of lock escalation (TS-15 Escalation, rmp #87): T1 holds
+/// graph S and X on key a; T2 asks for X on a and waits. T1 upgrades its
+/// graph lock to X, then releases its key locks (`release_where`). In every
+/// interleaving T2 is granted a while T1 still holds graph X, and nothing
+/// is left once both end.
+#[cfg(loom)]
+#[test]
+fn loom_escalation_releases_key_locks_to_their_waiters() {
+    use crate::sync::Arc;
+    use crate::sync::atomic::{AtomicBool, Ordering};
+    loom::model(|| {
+        let lt = Arc::new(LockTable::default());
+        let graph = Resource::Graph(1);
+        lt.lock(1, &graph, Mode::S).unwrap();
+        lt.lock(1, &key("a"), Mode::X).unwrap();
+        let escalated = Arc::new(AtomicBool::new(false));
+        let t2 = {
+            let (lt, escalated) = (Arc::clone(&lt), Arc::clone(&escalated));
+            loom::thread::spawn(move || {
+                lt.lock(2, &key("a"), Mode::X).unwrap();
+                let after = escalated.load(Ordering::SeqCst);
+                lt.release_all(2);
+                after
+            })
+        };
+        lt.lock(1, &graph, Mode::X).unwrap();
+        escalated.store(true, Ordering::SeqCst);
+        let released = lt.release_where(1, |r| matches!(r, Resource::Key { .. }));
+        assert_eq!(released, key("a").charge());
+        assert!(t2.join().unwrap(), "T2 was granted before the escalation");
+        lt.release_all(1);
+        assert!(lt.is_empty());
+    });
+}
+
+/// `loom` model of an escalation that closes a cycle: T1 holds graph S and
+/// X on key a; T2 holds graph S and asks for X on a; T1 asks for graph X.
+/// In every interleaving exactly one of the two requests fails with
+/// `Deadlock`, and the other is granted once the failed transaction
+/// releases its locks.
+#[cfg(loom)]
+#[test]
+fn loom_escalation_against_a_waiting_writer_fails_exactly_one_request() {
+    use crate::sync::Arc;
+    loom::model(|| {
+        let lt = Arc::new(LockTable::default());
+        let graph = Resource::Graph(1);
+        lt.lock(1, &graph, Mode::S).unwrap();
+        lt.lock(1, &key("a"), Mode::X).unwrap();
+        lt.lock(2, &graph, Mode::S).unwrap();
+        let t2 = {
+            let lt = Arc::clone(&lt);
+            loom::thread::spawn(move || {
+                let r = lt.lock(2, &key("a"), Mode::X);
+                lt.release_all(2);
+                r.is_err()
+            })
+        };
+        let r = lt.lock(1, &graph, Mode::X);
+        if r.is_ok() {
+            lt.release_where(1, |r| matches!(r, Resource::Key { .. }));
+        }
+        lt.release_all(1);
+        let failed = usize::from(r.is_err()) + usize::from(t2.join().unwrap());
+        assert_eq!(failed, 1);
+        assert!(lt.is_empty());
+    });
+}

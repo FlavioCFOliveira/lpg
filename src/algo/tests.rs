@@ -906,27 +906,64 @@ fn write_mode_and_signatures() {
         );
         db.close().await.unwrap();
 
-        // A write-back the memory cap refuses: big node records, and only
-        // a little more than the projection's first chunk left.
+        // A write-back with big node records and only a little more than the
+        // projection's first chunk left: its writes spill (FR-ALG-003,
+        // FR-LIM-007, rmp #87), so the statement succeeds; its large commit's
+        // minimum workspace (a cursor per spilled run) does not fit, so the
+        // commit fails with 51N72 and writes nothing (FR-LIM-008). With the
+        // memory free again, the same write-back commits. Until rmp #87 the
+        // statement itself failed with 51N72.
         let (_d, db, s) = new_db(CAP).await;
         let big = Value::string(&"x".repeat(20_000));
         let text = format!("INSERT {}", vec!["(:Heavy {s: $s})"; 20].join(", "));
         rows(&s, &text, param("s", big)).await.unwrap();
         let engine = db.engine_handle();
+        let acc = engine.accountant();
+        let scored = |s: &Session| {
+            let s = s.clone();
+            async move {
+                rows(
+                    &s,
+                    "MATCH (n:Heavy) WHERE n.pr IS NOT NULL RETURN count(*) AS c",
+                    Parameters::new(),
+                )
+                .await
+                .unwrap()[0][0]
+                    .clone()
+            }
+        };
         let mut taken = Vec::new();
         while let Ok(r) = engine.core().pool.reserve(64 << 10) {
             taken.push(r);
         }
         // 256 KiB free: the run's 128 KiB chunk fits, 20 × 20 KB of new
-        // records do not.
+        // records do not, so the write set spills.
         taken.truncate(taken.len() - 4);
         let t = s.begin(TransactionOptions::default()).await.unwrap();
-        let e = fails(&t, "CALL gds.pageRank.write($c)", param("c", w)).await;
+        let row = drain(
+            t.execute("CALL gds.pageRank.write($c)", param("c", w.clone()))
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(row[0][7], int(20), "nodePropertiesWritten");
+        let e = t.commit().await.unwrap_err();
         assert_eq!(e.code(), "51N72", "{e}");
-        let _ = t.rollback().await;
+        assert_eq!(scored(&s).await, int(0), "the failed commit wrote nothing");
+        assert!(acc.peak() <= acc.cap());
         drop(taken);
-        assert_eq!(count(&s).await, int(0));
-        let acc = engine.accountant();
+        let t = s.begin(TransactionOptions::default()).await.unwrap();
+        let row = drain(
+            t.execute("CALL gds.pageRank.write($c)", param("c", w))
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(row[0][7], int(20), "nodePropertiesWritten");
+        t.commit().await.unwrap();
+        assert_eq!(scored(&s).await, int(20), "every :Heavy node has its score");
         assert!(acc.peak() <= acc.cap());
         db.close().await.unwrap();
     });

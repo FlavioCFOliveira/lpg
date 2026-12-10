@@ -29,7 +29,11 @@
 //!   The counters are the maximum of `CONTROL` and the valid groups'
 //!   `COMMIT` records. The `STATS_DELTA` records change no page: they are
 //!   collected for open's statistics ([`crate::catalog::stats::Replay`],
-//!   TS-17), which no recount replaces.
+//!   TS-17), which no recount replaces. The logical records of a large
+//!   commit (`L_PUT`, `L_DEL`, `L_TREE`) change no page; a large commit
+//!   whose `L_DONE` the WAL does not hold is returned ([`LargeCommit`]) and
+//!   re-applied from them after redo ([`crate::tx::commit::reapply`],
+//!   TS-16 Large path).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -297,33 +301,37 @@ impl Stream<'_> {
     }
 }
 
-/// Runs pass 2 (TS-13 step 6): redoes every page record from R to E,
-/// which [`scan`] found, through `pool`, extending `data` where an `FPI`
-/// names a page beyond its end, and adds every `STATS_DELTA` record to
-/// `stats`, in WAL order. Returns the page records applied.
-///
-/// # Errors
-///
-/// [`Error::Corruption`] for a malformed record, a page number beyond the
-/// largest data file, or a record that does not apply to its page;
-/// errors of [`crate::catalog::stats::Replay::add`];
-/// [`Error::MemoryLimit`] if the frame and record buffers do not fit the
-/// cap; ENOSPC if the data file cannot be extended; errors of the pool.
-pub(crate) fn redo(
-    scanned: &Scanned,
-    pool: &Pool,
-    data: &Datafile,
-    stats: &mut crate::catalog::stats::Replay,
-) -> Result<u64> {
-    if scanned.wal_end == scanned.redo_point {
-        return Ok(0);
-    }
-    let _buffers = pool.reserve((FRAME_SIZE + MAX_RECORD) as u64)?;
+/// A large commit found by redo without its `L_DONE` (TS-13, TS-16 Large
+/// path): its group's logical records are re-applied after redo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LargeCommit {
+    /// LSN of the group's first frame, where its logical records start.
+    pub(crate) start: u64,
+    /// LSN of the group's commit frame.
+    pub(crate) commit: u64,
+    /// Its commit timestamp.
+    pub(crate) ts: u64,
+}
+
+/// What [`walk`] passes on.
+enum Event<'a> {
+    /// A record, decoded, and its end LSN.
+    Record(&'a Record<'a>, u64),
+    /// The `COMMIT` record of a group whose commit frame is at LSN `lsn`.
+    Commit(Record<'a>, u64),
+}
+
+/// Reads the record stream of the valid groups from `from` to `to`, one
+/// frame and one record at a time, and passes each record and each group's
+/// `COMMIT` record to `f`.
+fn walk(
+    reader: Reader<'_>,
+    from: u64,
+    to: u64,
+    mut f: impl FnMut(Event<'_>) -> Result<()>,
+) -> Result<()> {
     let mut s = Stream {
-        reader: Reader {
-            segments: &scanned.segments,
-            end: u64::MAX,
-        },
+        reader,
         loaded: u64::MAX,
         frame: vec![0u8; FRAME_SIZE],
         head: wal::FrameHead {
@@ -334,17 +342,19 @@ pub(crate) fn redo(
         },
     };
     let mut rec = Vec::with_capacity(MAX_RECORD);
-    let mut scratch = Scratch::default();
-    let mut applied = 0;
     // `lsn` is the frame being read, `off` the position in its payload.
-    let mut lsn = scanned.redo_point;
+    let mut lsn = from;
     let mut off = 0;
-    while lsn < scanned.wal_end {
+    while lsn < to {
         s.load(lsn)?;
         if s.head.kind == KIND_COMMIT && off >= s.head.commit_at {
             if off != s.head.commit_at {
                 return Err(corrupt(lsn, "a record runs into the COMMIT record"));
             }
+            let at = FRAME_HEADER + s.head.commit_at;
+            let c = record::decode(&s.frame[at..at + record::COMMIT_LEN])
+                .ok_or_else(|| corrupt(lsn, "a malformed COMMIT record"))?;
+            f(Event::Commit(c, lsn))?;
             // The group ends; the next starts at the next frame.
             lsn += FRAME_BYTES;
             off = 0;
@@ -386,15 +396,183 @@ pub(crate) fn redo(
             }
         }
         let r = record::decode(&rec).ok_or_else(|| corrupt(lsn, "a malformed record"))?;
-        if let Record::StatsDelta { saved, ts, items } = r {
-            stats.add(saved, ts, items)?;
-            continue;
+        f(Event::Record(&r, end))?;
+    }
+    Ok(())
+}
+
+/// Runs pass 2 (TS-13 step 6): redoes every page record from R to E,
+/// which [`scan`] found, through `pool`, extending `data` where an `FPI`
+/// names a page beyond its end, and adds every `STATS_DELTA` record to
+/// `stats`, in WAL order. A large commit whose `L_DONE` the WAL does not
+/// hold is put in `large` (TS-16 Large path). Returns the page records
+/// applied.
+///
+/// # Errors
+///
+/// [`Error::Corruption`] for a malformed record, a page number beyond the
+/// largest data file, or a record that does not apply to its page;
+/// errors of [`crate::catalog::stats::Replay::add`];
+/// [`Error::MemoryLimit`] if the frame and record buffers do not fit the
+/// cap; ENOSPC if the data file cannot be extended; errors of the pool.
+pub(crate) fn redo(
+    scanned: &Scanned,
+    pool: &Pool,
+    data: &Datafile,
+    stats: &mut crate::catalog::stats::Replay,
+    large: &mut Option<LargeCommit>,
+) -> Result<u64> {
+    if scanned.wal_end == scanned.redo_point {
+        return Ok(0);
+    }
+    let _buffers = pool.reserve((FRAME_SIZE + MAX_RECORD) as u64)?;
+    let reader = Reader {
+        segments: &scanned.segments,
+        end: u64::MAX,
+    };
+    let mut scratch = Scratch::default();
+    let mut applied = 0;
+    walk(reader, scanned.redo_point, scanned.wal_end, |ev| match ev {
+        Event::Commit(
+            Record::Commit {
+                counters, flags, ..
+            },
+            lsn,
+        ) => {
+            if flags & record::COMMIT_LARGE != 0 {
+                // The large commit's group starts at the commit frame's
+                // recorded first LSN, read with the frame.
+                *large = Some(LargeCommit {
+                    start: 0,
+                    commit: lsn,
+                    ts: counters.commit_ts,
+                });
+            }
+            Ok(())
         }
-        if apply(&r, end, pool, data, &mut scratch)? {
-            applied += 1;
+        Event::Commit(..) => Ok(()),
+        Event::Record(Record::StatsDelta { saved, ts, items }, _) => stats.add(*saved, *ts, items),
+        Event::Record(Record::LDone { ts }, _) => {
+            if large.is_some_and(|l| l.ts == *ts) {
+                *large = None;
+            }
+            Ok(())
         }
+        Event::Record(r, end) => {
+            if apply(r, end, pool, data, &mut scratch)? {
+                applied += 1;
+            }
+            Ok(())
+        }
+    })?;
+    if let Some(l) = large.as_mut() {
+        // The first LSN of the large commit's group, from its commit frame.
+        let mut buf = vec![0u8; FRAME_SIZE];
+        let head = Reader {
+            segments: &scanned.segments,
+            end: u64::MAX,
+        }
+        .frame(l.commit, &mut buf)?
+        .ok_or_else(|| corrupt(l.commit, "a large commit's frame changed during recovery"))?;
+        l.start = head.first_lsn;
     }
     Ok(applied)
+}
+
+/// The logical records of the large commit `l` (TS-16 Large path), in log
+/// order, read from the WAL segments of `core`'s generation: each `L_TREE`
+/// as `Logical::Tree`, each `L_DEL` and each `L_PUT` whose parts are
+/// complete as `Logical::Op`. A put's value is held whole (it was held
+/// whole in the committing transaction's write set).
+///
+/// # Errors
+///
+/// As [`redo`]; [`Error::Io`] opening a segment.
+pub(crate) fn logical_records(
+    core: &super::engine::Core,
+    l: LargeCommit,
+    mut f: impl FnMut(Logical<'_>) -> Result<()>,
+) -> Result<()> {
+    let mut segments = BTreeMap::new();
+    for first in core.wal.segment_lsns() {
+        if first + SEGMENT_SPAN > l.start && first <= l.commit {
+            segments.insert(first, core.storage.open(&core.wal.segment_path(first))?);
+        }
+    }
+    let _buffers = core.pool.reserve((FRAME_SIZE + MAX_RECORD) as u64)?;
+    let reader = Reader {
+        segments: &segments,
+        end: u64::MAX,
+    };
+    let mut value: Vec<u8> = Vec::new();
+    walk(reader, l.start, l.commit + FRAME_BYTES, |ev| match ev {
+        Event::Record(Record::LTree { id, keys }, _) => f(Logical::Tree {
+            id: *id,
+            keys: *keys,
+        }),
+        Event::Record(
+            Record::Logical {
+                tree,
+                stamp,
+                put,
+                key,
+                total,
+                offset,
+                part,
+            },
+            _,
+        ) => {
+            if !put {
+                return f(Logical::Op {
+                    tree: *tree,
+                    key,
+                    value: None,
+                    stamp: *stamp,
+                });
+            }
+            if *offset == 0 {
+                value.clear();
+            }
+            if value.len() as u64 != u64::from(*offset) {
+                return Err(Error::Corruption(
+                    "a large commit's value part out of order".into(),
+                ));
+            }
+            value.extend_from_slice(part);
+            if value.len() as u64 == u64::from(*total) {
+                return f(Logical::Op {
+                    tree: *tree,
+                    key,
+                    value: Some(&value),
+                    stamp: *stamp,
+                });
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    })
+}
+
+/// A logical record of a large commit ([`logical_records`]).
+pub(crate) enum Logical<'a> {
+    /// A tree it creates.
+    Tree {
+        /// The identifier.
+        id: u64,
+        /// The key kind: 0 prefix, 1 fields.
+        keys: u8,
+    },
+    /// A put (`value` `Some`) or a delete of `key` in `tree`, with `stamp`.
+    Op {
+        /// The tree.
+        tree: u64,
+        /// The key.
+        key: &'a [u8],
+        /// The whole value of a put.
+        value: Option<&'a [u8]>,
+        /// 0 or the commit timestamp.
+        stamp: u64,
+    },
 }
 
 fn corrupt(lsn: u64, what: &str) -> Error {
@@ -406,7 +584,7 @@ fn corrupt(lsn: u64, what: &str) -> Error {
 fn apply(r: &Record<'_>, end: u64, pool: &Pool, data: &Datafile, s: &mut Scratch) -> Result<bool> {
     let Some(p) = r.page() else {
         return match r {
-            Record::Skipped(_) => Ok(false),
+            Record::Logical { .. } | Record::LTree { .. } | Record::LDone { .. } => Ok(false),
             _ => Err(Error::Corruption(format!(
                 "a COMMIT record before the end of its group, ending at {end:#x}"
             ))),

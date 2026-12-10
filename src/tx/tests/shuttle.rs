@@ -126,3 +126,64 @@ fn shuttle_batches_and_checkpoints_under_random_schedules() {
         1000,
     );
 }
+
+/// Two writers of one graph whose write sets spill (rmp #87, TS-15
+/// Escalation, TS-16 Large path) and a reader, under 200 random schedules:
+/// each writer escalates to graph X; when the upgrades cross, deadlock
+/// detection fails one; at least one commits on the large path; the
+/// reader never waits (a wait it could not leave would be a deadlock that
+/// `shuttle` reports); the graph then holds exactly the committed nodes,
+/// and the integrity check passes.
+#[test]
+fn shuttle_spilled_writers_escalate_and_readers_never_wait() {
+    use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
+    ::shuttle::check_random(
+        || {
+            let (_d, e) = db();
+            let l = e.token(TokenKind::Label, "L").unwrap();
+            // One OS thread runs every `shuttle` thread: the quota holds
+            // for both writers.
+            FORCED_WS_QUOTA.with(|q| q.set(Some(2048)));
+            let committed = ::shuttle::thread::scope(|s| {
+                let writers: Vec<_> = (0..2)
+                    .map(|_| {
+                        let e = &e;
+                        s.spawn(move || {
+                            let mut tx = e.begin(Isolation::Serializable).unwrap();
+                            let r = tx.graph(DEFAULT_GRAPH_ID).and_then(|g| {
+                                (0..6).try_for_each(|_| tx.create_node(&g, &[l], &[]).map(drop))
+                            });
+                            match r.and_then(|()| tx.commit().map(drop)) {
+                                Ok(()) => 1u64,
+                                Err(Error::Deadlock | Error::Aborted | Error::Serialization) => 0,
+                                Err(other) => panic!("{other:?}"),
+                            }
+                        })
+                    })
+                    .collect();
+                s.spawn(|| {
+                    let mut r = e.begin(Isolation::Snapshot).unwrap();
+                    let g = r.graph(DEFAULT_GRAPH_ID).unwrap();
+                    r.scan_prefix(g.nodes, b"", |_, _| true).unwrap();
+                    r.commit().unwrap();
+                });
+                writers.into_iter().map(|h| h.join().unwrap()).sum::<u64>()
+            });
+            FORCED_WS_QUOTA.with(|q| q.set(None));
+            assert!(committed >= 1);
+            let mut r = e.begin(Isolation::Snapshot).unwrap();
+            let g = r.graph(DEFAULT_GRAPH_ID).unwrap();
+            let mut n = 0;
+            r.scan_prefix(g.nodes, b"", |_, _| {
+                n += 1;
+                true
+            })
+            .unwrap();
+            r.commit().unwrap();
+            assert_eq!(n, 6 * committed);
+            assert!(e.check_integrity().unwrap().is_empty());
+            e.close().unwrap();
+        },
+        200,
+    );
+}

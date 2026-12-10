@@ -639,6 +639,39 @@ fn a_spill_map_equals_a_btreemap_model_with_1_to_20_runs() {
             let absent = (ops as u32 + k).to_be_bytes();
             assert!(!map.get(&absent, &mut got).unwrap());
         }
+        // The merge cursor and `seek` (rmp #87) give the model's entries
+        // in key order, the newest value of each key, from any bound.
+        let mut c = map.cursor(&[], e.pool()).unwrap();
+        let mut all = Vec::new();
+        while let Some((k, v)) = c.next().unwrap() {
+            all.push((k.to_vec(), v.to_vec()));
+        }
+        drop(c);
+        assert!(
+            all.iter().map(|(k, v)| (k, v)).eq(model.iter()),
+            "{target} runs: cursor"
+        );
+        let mid = model.keys().nth(model.len() / 2).unwrap().clone();
+        let mut c = map.cursor(&mid, e.pool()).unwrap();
+        assert_eq!(
+            c.next().unwrap().map(|(k, _)| k.to_vec()),
+            Some(mid.clone())
+        );
+        drop(c);
+        let (mut k, mut v) = (Vec::new(), Vec::new());
+        let after = model
+            .range((
+                std::ops::Bound::Excluded(mid.clone()),
+                std::ops::Bound::Unbounded,
+            ))
+            .next();
+        assert_eq!(
+            map.seek(&mid, false, &mut k, &mut v).unwrap(),
+            after.is_some()
+        );
+        if let Some((ak, av)) = after {
+            assert_eq!((&k, &v), (ak, av), "{target} runs: seek");
+        }
         if target <= MAX_RUNS {
             assert!(b.peak <= b.quota, "{} > {}", b.peak, b.quota);
         }

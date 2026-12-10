@@ -705,7 +705,7 @@ fn redo_alone(
     .unwrap();
     let mut applied = 0;
     let info = allocation_counter::measure(|| {
-        applied = super::redo(&scanned, &pool, &data, &mut Default::default()).unwrap();
+        applied = super::redo(&scanned, &pool, &data, &mut Default::default(), &mut None).unwrap();
     });
     (pool, data, scanned, applied, info)
 }

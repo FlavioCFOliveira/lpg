@@ -351,6 +351,8 @@ pub(crate) struct OpenGroup {
     first_ts: u64,
     /// Counters after the last commit that joined.
     counters: Counters,
+    /// The `COMMIT` record's flags ([`record::COMMIT_LARGE`]).
+    flags: u8,
 }
 
 impl OpenGroup {
@@ -377,7 +379,14 @@ impl OpenGroup {
             batches: 0,
             first_ts: 0,
             counters,
+            flags: 0,
         }
+    }
+
+    /// Marks the group as a large commit's: its `COMMIT` record carries
+    /// [`record::COMMIT_LARGE`] (TS-16 Large path).
+    pub(crate) fn mark_large(&mut self) {
+        self.flags |= record::COMMIT_LARGE;
     }
 
     /// The group number.
@@ -581,6 +590,7 @@ impl OpenGroup {
             commits: g.commits,
             first_ts,
             counters: g.counters,
+            flags: g.flags,
         }
     }
 
@@ -602,6 +612,7 @@ pub(crate) struct ClosedGroup {
     commits: u64,
     first_ts: u64,
     counters: Counters,
+    flags: u8,
 }
 
 impl ClosedGroup {
@@ -629,7 +640,7 @@ impl ClosedGroup {
         grow_frames(&mut self.frames, n * FRAME_SIZE);
         self.frames.truncate(n * FRAME_SIZE);
         let commit_at = (at % PAYLOAD_BYTES) as usize;
-        let rec = Encoded::commit(self.first_ts, &self.counters, 0);
+        let rec = Encoded::commit(self.first_ts, &self.counters, self.flags);
         let pos = (n - 1) * FRAME_SIZE + FRAME_HEADER + commit_at;
         let mut w = pos;
         for part in rec.parts() {
@@ -706,6 +717,11 @@ pub(crate) struct Progress {
     published: AtomicU64,
     /// The durable LSN, read by eviction (TS-08).
     durable_lsn: Arc<AtomicU64>,
+    /// The commit timestamp of a large commit whose apply runs, 0 for
+    /// none: its group is durable before its pages change, so nothing at or
+    /// above it is published until the apply ends (TS-16 Large path, L4 to
+    /// L6).
+    held: AtomicU64,
 }
 
 impl Progress {
@@ -721,6 +737,7 @@ impl Progress {
             durable_cv: Condvar::new(),
             published: AtomicU64::new(counters.commit_ts),
             durable_lsn,
+            held: AtomicU64::new(0),
         }
     }
 
@@ -821,12 +838,32 @@ impl Progress {
             // Groups become durable in order, so timestamps are published
             // in order (TS-16 step 9). After the durable state above, so a
             // published timestamp is never above the durable counters.
-            self.published
-                .fetch_max(counters.commit_ts, Ordering::SeqCst);
+            let held = self.held.load(Ordering::SeqCst);
+            let ts = if held != 0 && counters.commit_ts >= held {
+                held - 1
+            } else {
+                counters.commit_ts
+            };
+            self.published.fetch_max(ts, Ordering::SeqCst);
             f.pending = f.pending.saturating_sub(commits);
             f.gather_target = commits + f.pending;
         }
         self.durable_cv.notify_all();
+    }
+
+    /// Holds back the publication of commit timestamp `ts` and above, for
+    /// a large commit at `ts` whose group becomes durable before its apply
+    /// (TS-16 Large path, L4). Called under the commit latch.
+    pub(crate) fn hold(&self, ts: u64) {
+        self.held.store(ts, Ordering::SeqCst);
+    }
+
+    /// Ends [`Progress::hold`] and publishes `ts` (TS-16 Large path, L6).
+    /// Called under the commit latch, after the apply.
+    pub(crate) fn publish_held(&self, ts: u64) {
+        let _f = self.flow();
+        self.held.store(0, Ordering::SeqCst);
+        self.published.fetch_max(ts, Ordering::SeqCst);
     }
 
     /// Counts a commit that has just joined group `seq` (TS-16 step 7).

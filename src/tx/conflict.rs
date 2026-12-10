@@ -487,6 +487,32 @@ impl Committed {
         }
     }
 
+    /// Registers the write keys of a large commit at `commit_ts` as one
+    /// summary per tree, from its lowest to its highest key in `ranges`,
+    /// charged by `charge` (TS-15 Summaries: a large commit's keys are
+    /// summarised at once, design D3). A summary holds every key between
+    /// its bounds, so it hides no conflict.
+    pub(crate) fn register_ranges(
+        &self,
+        commit_ts: u64,
+        ranges: &BTreeMap<u64, (Vec<u8>, Vec<u8>)>,
+        charge: Reservation,
+    ) {
+        let keys: Vec<(u64, Box<[u8]>)> = ranges
+            .iter()
+            .flat_map(|(t, (lo, hi))| [(*t, lo.as_slice().into()), (*t, hi.as_slice().into())])
+            .collect();
+        self.state().fold(commit_ts, &WriteKeys::new(keys), charge);
+    }
+
+    /// The charge of [`Committed::register_ranges`] for `ranges`.
+    pub(crate) fn ranges_charge(ranges: &BTreeMap<u64, (Vec<u8>, Vec<u8>)>) -> u64 {
+        ranges
+            .values()
+            .map(|(lo, hi)| WriteKeys::charge_of(lo) + WriteKeys::charge_of(hi))
+            .sum()
+    }
+
     /// Withdraws the write keys of the commit at `commit_ts`, which is
     /// being undone (TS-16 step 6 undo, item 4). Keys already folded stay
     /// in their summaries until retention drops them: a summary of an

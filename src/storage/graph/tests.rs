@@ -1255,7 +1255,12 @@ mod graph {
                 (g.adj, Keys::Fields, &mut adj),
             ],
         );
+        // The write set's in-memory part is bounded by its quota (TS-14
+        // Private write sets, rmp #87): 1 MiB here, so that the transient
+        // heap of the 10^5 delete holds at most that much of it.
+        const QUOTA: u64 = 1 << 20;
         let delete = |node: u64, degree: u64| {
+            crate::tx::FORCED_WS_QUOTA.with(|q| q.set(Some(QUOTA)));
             let mut tx = e.begin(Isolation::Serializable).unwrap();
             assert_eq!(tx.expand(&g, node, OUT, None).unwrap().len() as u64, degree);
             let mut ok = false;
@@ -1266,6 +1271,7 @@ mod graph {
             assert!(tx.expand(&g, node, IN, None).unwrap().is_empty());
             let held = tx.memory_held();
             tx.commit().unwrap();
+            crate::tx::FORCED_WS_QUOTA.with(|q| q.set(None));
             let transient = info.bytes_max - info.bytes_current.max(0) as u64;
             println!(
                 "degree {degree}: transient heap {transient} bytes, peak {}, write set and locks charged {held}",
@@ -1301,7 +1307,7 @@ mod graph {
         assert!(tx.edge(&g, first + FEW).unwrap().is_none());
         tx.abort();
         assert!(
-            at_many <= at_few + (64 << 10),
+            at_many <= at_few + QUOTA + (256 << 10),
             "transient heap {at_few} bytes at degree 10^3, {at_many} at 10^5"
         );
     }

@@ -20,11 +20,21 @@
 //!   Lock table), waiting while another transaction holds a conflicting
 //!   lock (FR-TX-005). Once the lock is held, an entry changed after the
 //!   snapshot fails the write with `Error::Serialization` (TS-15
-//!   Write-write rule). Each write reserves its bytes, its write key and
-//!   its lock entries from the memory accountant (TS-14); a refused
-//!   reservation fails the operation with `Error::MemoryLimit`
-//!   (FR-LIM-007). The old version a write replaces is kept on disk, as a
-//!   version entry, and reserves nothing (FR-LIM-005).
+//!   Write-write rule). Each write reserves its write key and its lock
+//!   entries from the memory accountant (TS-14); a refused reservation
+//!   fails the operation with `Error::MemoryLimit`. The write itself goes
+//!   to the private write set (`writeset`), in memory up to
+//!   Q = min(64 MiB, cap / 8), then frozen to private spill files when the
+//!   quota, the memory cap or the transaction's memory limit refuses more
+//!   (FR-LIM-007, TS-14 Private write sets). The old version a write
+//!   replaces is kept on disk, as a version entry, and reserves nothing
+//!   (FR-LIM-005).
+//! - **Lock escalation** (TS-15 Escalation). When the write set first
+//!   spills, the transaction takes the graph lock X of every graph it
+//!   writes and releases its key, existence and unique-value locks on that
+//!   graph; later writes of an escalated graph take none. The write
+//!   keys charged so far are released too: a spilled transaction commits
+//!   on the large path, which registers its write keys as summaries.
 //! - **Failures** of an operation with `Error::Serialization`,
 //!   `Error::Deadlock` or `Error::MemoryLimit` abort the transaction:
 //!   its locks are released at once, and every later operation fails with
@@ -52,11 +62,12 @@ pub(crate) mod cursor;
 pub(crate) mod gc;
 pub(crate) mod lock;
 pub(crate) mod mvcc;
+pub(crate) mod writeset;
 
 #[cfg(test)]
 pub(crate) mod tests;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, HashSet};
 
 use conflict::{Interval, ReadSet, WriteKeys};
 use lock::{Granted, Mode, Resource, TxId};
@@ -66,8 +77,10 @@ use crate::storage::engine::Engine;
 use crate::storage::error::{Error, Result};
 use crate::storage::freelist::Detached;
 use crate::storage::memory::Reservation;
+use crate::storage::spill::Budget;
 use crate::sync::Arc;
 use crate::sync::atomic::{AtomicU64, Ordering};
+use writeset::WriteSet;
 
 /// The isolation level of a transaction (FR-TX-003, FR-TX-004).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -79,16 +92,93 @@ pub enum Isolation {
     Snapshot,
 }
 
-/// Bytes a pending write is charged with beyond its key and value.
+/// Bytes a derived batch entry or a tree drop is charged with beyond its
+/// key and value (TS-16 Batch).
 const WRITE_OVERHEAD: u64 = 64;
 
-/// A pending write of the write set.
-#[derive(Debug)]
-pub(crate) struct Pending {
-    /// The tree written.
-    pub(crate) tree: Tree,
-    /// The value to put, or `None` for a delete stamp.
-    pub(crate) value: Option<Vec<u8>>,
+/// The kind of a write set's spill files (TS-05 Names).
+pub(crate) const WS_KIND: &str = "ws";
+
+/// The largest in-memory write set, 64 MiB (TS-08 Quotas, design D2:
+/// PostgreSQL's `logical_decoding_work_mem` default, R-PG @ `71e406c`
+/// `src/backend/utils/misc/postgresql.conf.sample:151`).
+const WS_QUOTA_MAX: u64 = 64 << 20;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: the write-set quota of the transactions that write on
+    /// this thread while it is set, in place of min(64 MiB, cap / 8).
+    pub(crate) static FORCED_WS_QUOTA: std::cell::Cell<Option<u64>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The write-set quota Q for memory cap `cap`: min(64 MiB, cap / 8)
+/// (TS-08 Quotas; provisional, as the pool minimum).
+pub(crate) fn ws_quota(cap: u64) -> u64 {
+    #[cfg(test)]
+    if let Some(q) = FORCED_WS_QUOTA.with(std::cell::Cell::get) {
+        return q;
+    }
+    WS_QUOTA_MAX.min(cap / 8)
+}
+
+/// The budget of a write set (TS-08 Quotas): it grants bytes, reserved
+/// from the pool and held in the transaction's charge, while the write set
+/// holds at most its quota, the cap admits them and the transaction stays
+/// within its memory limit; a refusal makes the write set spill
+/// (FR-LIM-007: also at the transaction's memory limit, 51N73).
+struct WsBudget<'a> {
+    pool: &'a crate::storage::pool::Pool,
+    charge: &'a mut Option<Reservation>,
+    granted: &'a mut u64,
+    limit: Option<u64>,
+    operator_bytes: &'a AtomicU64,
+    quota: u64,
+}
+
+impl WsBudget<'_> {
+    fn over_limit(&self, bytes: u64) -> bool {
+        let held = self.charge.as_ref().map_or(0, Reservation::bytes)
+            + self.operator_bytes.load(Ordering::Relaxed);
+        self.limit.is_some_and(|l| held.saturating_add(bytes) > l)
+    }
+
+    fn take(&mut self, r: Reservation, bytes: u64) {
+        match self.charge.as_mut() {
+            Some(c) => c.absorb(r),
+            None => *self.charge = Some(r),
+        }
+        *self.granted += bytes;
+    }
+}
+
+impl Budget for WsBudget<'_> {
+    type Error = Error;
+
+    fn try_grow(&mut self, bytes: u64) -> Result<bool> {
+        if self.granted.saturating_add(bytes) > self.quota || self.over_limit(bytes) {
+            return Ok(false);
+        }
+        match self.pool.reserve(bytes) {
+            Ok(r) => {
+                self.take(r, bytes);
+                Ok(true)
+            }
+            Err(Error::MemoryLimit { .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn must_grow(&mut self, bytes: u64) -> Result<()> {
+        if self.over_limit(bytes) {
+            return Err(Error::TransactionMemoryLimit {
+                limit: self.limit.unwrap_or(0),
+            });
+        }
+        let r = self.pool.reserve(bytes)?;
+        self.take(r, bytes);
+        Ok(())
+    }
 }
 
 /// What a transaction knows of a tree it used.
@@ -119,8 +209,17 @@ pub(crate) struct Transaction {
     /// serializable, `mvcc.serializable`; [`Transaction::end`] withdraws
     /// them.
     regs: Option<(Detached, Option<Detached>)>,
-    /// The private write set, by `(tree, key)`.
-    pub(crate) writes: BTreeMap<(u64, Vec<u8>), Pending>,
+    /// The private write set, by `(tree, key)` (`writeset`).
+    pub(crate) writes: WriteSet,
+    /// Bytes of write keys reserved for the write set's keys while it has
+    /// not spilled (TS-14).
+    wk_bytes: u64,
+    /// Bytes the write set's budget has granted ([`ws_quota`]).
+    ws_granted: u64,
+    /// Graphs whose lock this transaction escalated to X (TS-15
+    /// Escalation), and their node, edge and adjacency trees.
+    pub(crate) escalated: Vec<u64>,
+    escalated_trees: HashSet<u64>,
     /// Trees dropped by this transaction.
     pub(crate) drops: Vec<Tree>,
     /// Trees created by this transaction, created when it commits.
@@ -198,7 +297,11 @@ impl Engine {
             isolation,
             snapshot,
             regs: Some((reg, ser)),
-            writes: BTreeMap::new(),
+            writes: WriteSet::new(self.spill_dir(WS_KIND)),
+            wk_bytes: 0,
+            ws_granted: 0,
+            escalated: Vec::new(),
+            escalated_trees: HashSet::new(),
             drops: Vec::new(),
             created: Vec::new(),
             graphs: Vec::new(),
@@ -276,7 +379,12 @@ impl Transaction {
     fn end(&mut self) {
         let core = self.engine.core();
         core.mvcc.locks.release_all(self.id);
-        self.writes.clear();
+        // Dropping the old write set removes its spill files.
+        self.writes = WriteSet::new(self.engine.spill_dir(WS_KIND));
+        self.wk_bytes = 0;
+        self.ws_granted = 0;
+        self.escalated.clear();
+        self.escalated_trees.clear();
         self.drops.clear();
         self.created.clear();
         self.graphs.clear();
@@ -491,9 +599,171 @@ impl Transaction {
         Ok(())
     }
 
-    /// Takes `res` in `mode`, reserving the lock entry (TS-14, TS-08).
-    fn lock(&mut self, res: Resource, mode: Mode) -> Result<()> {
+    /// Whether an escalated graph lock covers `res` (TS-15 Escalation):
+    /// a key of one of the graph's element or adjacency trees, a node's
+    /// existence, or a value of one of its constraints.
+    fn escalation_covers(&self, res: &Resource) -> bool {
+        if self.escalated.is_empty() {
+            return false;
+        }
+        match res {
+            Resource::Key { tree, .. } => self.escalated_trees.contains(tree),
+            Resource::Existence { graph, .. } => self.escalated.contains(graph),
+            Resource::Unique { constraint, .. } => self
+                .engine
+                .core()
+                .catalog
+                .schema()
+                .get(constraint)
+                .is_some_and(|d| self.escalated.contains(&d.graph)),
+            _ => false,
+        }
+    }
+
+    /// Escalates this transaction's lock on graph `g` to X (TS-15
+    /// Escalation): takes `graph X`, which waits for the graph's other
+    /// writers (every writer holds `graph S`) and may fail with
+    /// [`Error::Deadlock`]; then releases the transaction's key locks on
+    /// the graph's node, edge and adjacency trees, its existence locks and
+    /// the unique-value locks of the graph's constraints, and their
+    /// charges. Readers take no lock, so they never wait.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Transaction::lock_resource`], which abort.
+    pub(crate) fn escalate(&mut self, g: &crate::storage::graph::Graph) -> Result<()> {
+        if self.escalated.contains(&g.id) {
+            return Ok(());
+        }
+        self.lock(Resource::Graph(g.id), Mode::X)?;
+        let trees = [g.nodes.id(), g.edges.id(), g.adj.id()];
         let core = self.engine.core();
+        let constraints: HashSet<u64> = core
+            .catalog
+            .schema()
+            .values()
+            .filter(|d| d.graph == g.id)
+            .map(|d| d.id)
+            .collect();
+        let released = core.mvcc.locks.release_where(self.id, |r| match r {
+            Resource::Key { tree, .. } => trees.contains(tree),
+            Resource::Existence { graph, .. } => *graph == g.id,
+            Resource::Unique { constraint, .. } => constraints.contains(constraint),
+            _ => false,
+        });
+        if let Some(c) = self.charge.as_mut() {
+            c.shrink(released);
+        }
+        self.escalated.push(g.id);
+        self.escalated_trees.extend(trees);
+        #[cfg(test)]
+        core.escalations.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// After the write set's first spill: releases the write keys reserved
+    /// for it and escalates every graph written (TS-15 Escalation).
+    fn on_spill(&mut self) -> Result<()> {
+        if let Some(c) = self.charge.as_mut() {
+            c.shrink(self.wk_bytes);
+        }
+        self.wk_bytes = 0;
+        let graphs = self.graphs.clone();
+        for g in &graphs {
+            self.escalate(g)?;
+        }
+        Ok(())
+    }
+
+    /// Records `value` (`Some`) or a delete stamp (`None`) for `key` in
+    /// the write set; `new` tells that the key held no write. A refused
+    /// reservation or a failed spill aborts.
+    fn write_entry(
+        &mut self,
+        tree: Tree,
+        key: &[u8],
+        value: Option<&[u8]>,
+        new: bool,
+    ) -> Result<()> {
+        let was = self.writes.spilled();
+        let core = self.engine.core();
+        let mut b = WsBudget {
+            pool: &core.pool,
+            charge: &mut self.charge,
+            granted: &mut self.ws_granted,
+            limit: self.memory_limit,
+            operator_bytes: &self.operator_bytes,
+            quota: ws_quota(core.accountant.cap()),
+        };
+        if let Err(e) = self.writes.insert(tree, key, value, new, &mut b) {
+            return Err(self.fail(e));
+        }
+        if !was && self.writes.spilled() {
+            self.on_spill()?;
+        }
+        Ok(())
+    }
+
+    /// Before a large commit (TS-16 Large path): freezes the spilled write
+    /// set's entries still in memory and gives the grant they held back to
+    /// the pool, so that the commit's workspace (run cursors, the derived
+    /// writes' map) finds memory even when the write set took every byte
+    /// the pool could give.
+    ///
+    /// # Errors
+    ///
+    /// Errors of writing the run.
+    pub(crate) fn release_write_set_memory(&mut self) -> Result<()> {
+        let core = self.engine.core();
+        let mut b = WsBudget {
+            pool: &core.pool,
+            charge: &mut self.charge,
+            granted: &mut self.ws_granted,
+            limit: self.memory_limit,
+            operator_bytes: &self.operator_bytes,
+            quota: ws_quota(core.accountant.cap()),
+        };
+        let freed = self.writes.release(&mut b)?;
+        if let Some(c) = self.charge.as_mut() {
+            c.shrink(freed);
+        }
+        self.ws_granted = self.ws_granted.saturating_sub(freed);
+        Ok(())
+    }
+
+    /// Removes the write of `key` in `tree`, which holds one.
+    fn cancel_entry(&mut self, tree: Tree, key: &[u8]) -> Result<()> {
+        let core = self.engine.core();
+        let mut b = WsBudget {
+            pool: &core.pool,
+            charge: &mut self.charge,
+            granted: &mut self.ws_granted,
+            limit: self.memory_limit,
+            operator_bytes: &self.operator_bytes,
+            quota: ws_quota(core.accountant.cap()),
+        };
+        if let Err(e) = self.writes.cancel(tree, key, &mut b) {
+            return Err(self.fail(e));
+        }
+        Ok(())
+    }
+
+    /// The write set's write of `key` in `tree`; a failed run read aborts.
+    fn own_write(&mut self, tree: Tree, key: &[u8]) -> Result<Option<Option<Vec<u8>>>> {
+        match self.writes.get(tree.id(), key) {
+            Ok(w) => Ok(w),
+            Err(e) => Err(self.fail(e)),
+        }
+    }
+
+    /// Takes `res` in `mode`, reserving the lock entry (TS-14, TS-08),
+    /// unless an escalated graph lock covers it.
+    fn lock(&mut self, res: Resource, mode: Mode) -> Result<()> {
+        if self.escalation_covers(&res) {
+            return Ok(());
+        }
+        let core = self.engine.core();
+
         match core.mvcc.locks.lock(self.id, &res, mode) {
             // An upgrade changes the mode of an entry already charged.
             Ok(Granted::Already | Granted::Upgraded) => Ok(()),
@@ -539,8 +809,8 @@ impl Transaction {
         self.active()?;
         self.use_tree(tree, false)?;
         self.record(tree, Interval::point(key))?;
-        if let Some(p) = self.writes.get(&(tree.id(), key.to_vec())) {
-            return Ok(p.value.clone());
+        if let Some(w) = self.own_write(tree, key)? {
+            return Ok(w);
         }
         self.read_committed(tree, key)
     }
@@ -557,8 +827,8 @@ impl Transaction {
     pub(crate) fn get_locked(&mut self, tree: Tree, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.active()?;
         self.use_tree(tree, false)?;
-        if let Some(p) = self.writes.get(&(tree.id(), key.to_vec())) {
-            return Ok(p.value.clone());
+        if let Some(w) = self.own_write(tree, key)? {
+            return Ok(w);
         }
         self.read_committed(tree, key)
     }
@@ -652,21 +922,20 @@ impl Transaction {
     }
 
     /// Prepares a write of `key` in `tree`: locks the tree S and the key X,
-    /// applies the write-write rule and reserves the write's memory, the
-    /// first time this transaction writes the key. Returns whether the key
-    /// has a committed version at the snapshot.
-    fn prepare_write(&mut self, tree: Tree, key: &[u8], value_len: usize) -> Result<bool> {
+    /// applies the write-write rule and reserves the write key, the first
+    /// time this transaction writes the key. Returns whether the key has a
+    /// committed version at the snapshot, and whether this is its first
+    /// write.
+    fn prepare_write(&mut self, tree: Tree, key: &[u8]) -> Result<(bool, bool)> {
         self.active()?;
         if key.len() > MAX_KEY {
             return Err(Error::InvalidArgument("key longer than 1 024 bytes"));
         }
         self.use_tree(tree, true)?;
-        let first = !self.writes.contains_key(&(tree.id(), key.to_vec()));
-        if first && tree.is_pending() {
-            // A tree this transaction creates: no other transaction can
-            // see it, and its entries replace none.
-            self.reserve(WriteKeys::charge_of(key))?;
-        } else if first {
+        let first = self.own_write(tree, key)?.is_none();
+        if first && !tree.is_pending() {
+            // A tree this transaction creates is visible to no other one,
+            // and its entries replace none: no lock, no write-write rule.
             self.lock(
                 Resource::Key {
                     tree: tree.id(),
@@ -676,17 +945,21 @@ impl Transaction {
             )?;
             // The write-write rule (TS-15): with the lock held, no other
             // transaction can change the entry; one that changed it after
-            // the snapshot has committed and published.
+            // the snapshot has committed and published. Under an escalated
+            // graph lock no other writer of the graph runs.
             self.unchanged(tree, key)?;
+        }
+        if first && !self.writes.spilled() {
             // Its write key (TS-14). The version entry the commit keeps of
             // the replaced entry is on disk and reserves nothing (TS-06
             // Version entries, FR-LIM-005).
-            self.reserve(WriteKeys::charge_of(key))?;
+            let wk = WriteKeys::charge_of(key);
+            self.reserve(wk)?;
+            self.wk_bytes += wk;
         }
-        self.reserve(key.len() as u64 + value_len as u64 + WRITE_OVERHEAD)?;
         // The committed version the snapshot sees: the value a delete
         // removes, and whether a put over a pending delete creates.
-        Ok(self.read_committed(tree, key)?.is_some())
+        Ok((self.read_committed(tree, key)?.is_some(), first))
     }
 
     /// Puts `value` under `key` in `tree`, in the write set.
@@ -695,28 +968,12 @@ impl Transaction {
     ///
     /// [`Error::InvalidArgument`] for a key over 1 024 bytes, which does
     /// not abort; [`Error::Serialization`], [`Error::Deadlock`],
-    /// [`Error::MemoryLimit`], which abort; [`Error::TreeDropped`];
-    /// [`Error::Aborted`]; storage errors.
+    /// [`Error::MemoryLimit`], [`Error::TransactionMemoryLimit`] (a write
+    /// set that cannot spill), which abort; [`Error::TreeDropped`];
+    /// [`Error::Aborted`]; storage errors, a failed spill included.
     pub(crate) fn put(&mut self, tree: Tree, key: &[u8], value: &[u8]) -> Result<()> {
-        self.prepare_write(tree, key, value.len())?;
-        let old = self.writes.insert(
-            (tree.id(), key.to_vec()),
-            Pending {
-                tree,
-                value: Some(value.to_vec()),
-            },
-        );
-        self.release_pending(old);
-        Ok(())
-    }
-
-    /// Returns the bytes of a pending write that a later write of the same
-    /// key replaced.
-    fn release_pending(&mut self, old: Option<Pending>) {
-        if let (Some(old), Some(c)) = (old, self.charge.as_mut()) {
-            let len = old.value.map_or(0, |v| v.len());
-            c.shrink(len as u64);
-        }
+        let (_, first) = self.prepare_write(tree, key)?;
+        self.write_entry(tree, key, Some(value), first)
     }
 
     /// Deletes `key` from `tree`, in the write set. Returns whether the key
@@ -731,23 +988,18 @@ impl Transaction {
         self.active()?;
         self.use_tree(tree, false)?;
         self.record(tree, Interval::point(key))?;
-        let own = self
-            .writes
-            .get(&(tree.id(), key.to_vec()))
-            .map(|p| p.value.is_some());
+        let own = self.own_write(tree, key)?.map(|w| w.is_some());
         if own.is_none() && self.read_committed(tree, key)?.is_none() {
             return Ok(false);
         }
         let was = own.unwrap_or(true);
-        let committed = self.prepare_write(tree, key, 0)?;
-        let old = if committed {
-            self.writes
-                .insert((tree.id(), key.to_vec()), Pending { tree, value: None })
+        let (committed, first) = self.prepare_write(tree, key)?;
+        if committed {
+            self.write_entry(tree, key, None, first)?;
         } else {
             // Created by this transaction: the delete undoes the creation.
-            self.writes.remove(&(tree.id(), key.to_vec()))
-        };
-        self.release_pending(old);
+            self.cancel_entry(tree, key)?;
+        }
         Ok(was)
     }
 
@@ -767,16 +1019,7 @@ impl Transaction {
                 return Err(Error::TreeDropped(tree.id()));
             }
             self.created.retain(|t| t.id != tree.id());
-            let keys: Vec<(u64, Vec<u8>)> = self
-                .writes
-                .range((tree.id(), Vec::new())..)
-                .take_while(|((t, _), _)| *t == tree.id())
-                .map(|(k, _)| k.clone())
-                .collect();
-            for k in keys {
-                let old = self.writes.remove(&k);
-                self.release_pending(old);
-            }
+            self.writes.void_tree(tree.id());
             return Ok(());
         }
         self.lock(Resource::Tree(tree.id()), Mode::X)?;

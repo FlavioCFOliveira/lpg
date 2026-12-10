@@ -22,7 +22,11 @@ mod hermitage;
 #[cfg(not(any(loom, shuttle)))]
 mod isolation;
 #[cfg(not(any(loom, shuttle)))]
+mod large;
+#[cfg(not(any(loom, shuttle)))]
 mod mvcc;
+#[cfg(not(any(loom, shuttle)))]
+mod prelatch;
 #[cfg(all(shuttle, not(loom)))]
 mod shuttle;
 #[cfg(not(any(loom, shuttle)))]

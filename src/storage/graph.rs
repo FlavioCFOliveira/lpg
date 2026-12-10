@@ -43,17 +43,19 @@
 //! its snapshot does not see (R-PG @ `1f22453`
 //! `src/backend/utils/adt/ri_triggers.c:2683-2699`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::catalog::stats::{Delta, StatKey};
 use crate::catalog::{Definition, Kind, TokenKind};
-use crate::index::{Element, Entity};
+use crate::index::{Derived, DerivedWrite, Element, Entity};
 use crate::storage::btree::node::ADJ_KEY_LEN;
 use crate::storage::btree::{Store, Tree};
 use crate::storage::engine::{Core, Engine};
 use crate::storage::error::{Error, Missing, Result};
 use crate::tx::Transaction;
+use crate::tx::conflict::Interval;
 use crate::tx::lock::{Mode, Resource};
+use crate::tx::writeset::WsCursor;
 use crate::types::Value;
 use crate::types::record;
 
@@ -179,7 +181,7 @@ fn encode_node(labels: &[u64], props: &[(u64, Value)]) -> Result<Vec<u8>> {
     Ok(v)
 }
 
-fn encode_edge(src: u64, dst: u64, ty: u64, props: &[(u64, Value)]) -> Result<Vec<u8>> {
+pub(crate) fn encode_edge(src: u64, dst: u64, ty: u64, props: &[(u64, Value)]) -> Result<Vec<u8>> {
     let mut v = Vec::with_capacity(32);
     v.extend_from_slice(&src.to_be_bytes());
     v.extend_from_slice(&dst.to_be_bytes());
@@ -262,6 +264,11 @@ impl Transaction {
         }
         if !self.graphs.iter().any(|x| x.id == g.id) {
             self.graphs.push(*g);
+        }
+        // A write set that has spilled holds the graph X lock of every graph
+        // it writes (TS-15 Escalation).
+        if self.writes.spilled() {
+            self.escalate(g)?;
         }
         Ok(())
     }
@@ -706,27 +713,18 @@ impl Transaction {
 // Statistics (TS-17).
 
 /// The labels of node `node` in the latest committed state (none for an
-/// absent or deleted node), read under the commit latch.
-fn committed_labels(
-    store: &Store<'_>,
-    nodes: Tree,
-    node: u64,
-    cache: &mut HashMap<u64, Vec<u64>>,
-) -> Result<Vec<u64>> {
-    if let Some(l) = cache.get(&node) {
-        return Ok(l.clone());
+/// absent or deleted node).
+fn committed_labels(store: &Store<'_>, nodes: Tree, node: u64) -> Result<Vec<u64>> {
+    if nodes.is_pending() {
+        return Ok(Vec::new());
     }
-    let mut labels = Vec::new();
-    if !nodes.is_pending() {
-        let mut v = Vec::new();
-        if let Some(st) = store.get_stamped(nodes, &element_key(node), &mut v)?
-            && st.deleted == 0
-        {
-            labels = record::decode_labels(&v).ok_or_else(|| corrupt("malformed node record"))?;
+    let mut v = Vec::new();
+    match store.get_stamped(nodes, &element_key(node), &mut v)? {
+        Some(st) if st.deleted == 0 => {
+            record::decode_labels(&v).ok_or_else(|| corrupt("malformed node record"))
         }
+        _ => Ok(Vec::new()),
     }
-    cache.insert(node, labels.clone());
-    Ok(labels)
 }
 
 fn add_edges(d: &mut Delta, graph: u64, labels: &[u64], (dir, ty): (u8, u64), by: i64) {
@@ -746,123 +744,269 @@ fn add_edges(d: &mut Delta, graph: u64, labels: &[u64], (dir, ty): (u8, u64), by
     }
 }
 
-/// The statistics changes of `tx`'s commit (TS-17 Statistics), read under
-/// the commit latch from its write set and the latest committed state,
-/// before its pages change: node counts move from each written node's
-/// labels before the commit to its labels after; an adjacency entry the
-/// commit creates counts with its node's labels after, one it deletes with
-/// its node's labels before; and every other adjacency entry of a node
-/// whose labels change moves from the labels before to the labels after,
-/// counted from the node's degree entries when it has them ([`degree`]),
-/// less the entries the commit deletes, else read from its adjacency
-/// prefix, fewer than [`degree::DEGREE_THRESHOLD`] live entries.
+/// Adds the degree write of `value` (`None`: delete) under `key` in the
+/// degree tree `t`, a write key of the commit (TS-15).
+fn push_degree(
+    d: &mut Derived<'_>,
+    t: Tree,
+    key: [u8; degree::DEGREE_KEY_LEN],
+    value: Option<[u8; 16]>,
+) -> Result<()> {
+    d.push(
+        DerivedWrite {
+            tree: t,
+            key: key.to_vec(),
+            value: value.map(|v| v.to_vec()),
+            stamp: 0,
+        },
+        true,
+    )
+}
+
+/// The next node write of a write-set cursor: the node and its write.
+fn next_node(c: &mut WsCursor<'_>) -> Result<Option<(u64, Option<Vec<u8>>)>> {
+    match c.next()? {
+        Some((_, k, v)) => {
+            let node = element_of(k).ok_or(Error::InvalidArgument("a malformed node key"))?;
+            Ok(Some((node, v.map(<[u8]>::to_vec))))
+        }
+        None => Ok(None),
+    }
+}
+
+/// The next adjacency write of a write-set cursor: the entry and whether
+/// it is a put.
+fn next_adj(c: &mut WsCursor<'_>) -> Result<Option<(Adj, bool)>> {
+    match c.next()? {
+        Some((_, k, v)) => {
+            let a = decode_adj(k).ok_or(Error::InvalidArgument("a malformed adjacency key"))?;
+            Ok(Some((a, v.is_some())))
+        }
+        None => Ok(None),
+    }
+}
+
+/// The statistics and degree-tree changes of `tx`'s commit at `ts` (TS-17
+/// Statistics, Degree tree), added to `d`, read from the write set and
+/// the latest committed state before the commit's pages change.
+///
+/// One pass per graph merges the write set's node writes and adjacency
+/// writes by node (adjacency keys start with their node), holding one
+/// node's state, so memory does not grow with the write set (TS-16 Large
+/// path):
+/// - node counts move from each written node's labels before the commit to
+///   its labels after; an adjacency entry the commit creates counts with
+///   its node's labels after, one it deletes with its labels before;
+/// - every other adjacency entry of a node whose labels change moves from
+///   the labels before to the labels after, counted from the node's degree
+///   entries when it has them, less the entries the commit deletes, else
+///   read from its adjacency prefix, fewer than
+///   [`degree::DEGREE_THRESHOLD`] live entries, leaving out the keys the
+///   commit writes;
+/// - a node with degree entries gets ±1 per entry its commit creates or
+///   deletes at `(node, direction, type)`, with the commit's timestamp; a
+///   node without them whose commit adds edges is counted by one scan of
+///   its adjacency prefix and gets its entries when its total reaches the
+///   threshold; a deleted node's entries are deleted ([`degree`]).
+///
+/// The labels of a written node are stable under its key's X lock. The
+/// labels of an endpoint the commit does not write, and a node's degree
+/// entries and adjacency prefix, are not: a pre-latch derivation records
+/// them in `d.watch` (TS-16 Pre-latch phase).
 ///
 /// # Errors
 ///
-/// Storage errors; [`Error::Corruption`] for a malformed committed record;
-/// [`Error::InvalidArgument`] for a malformed record or key in the write
-/// set.
-pub(crate) fn stats_delta(core: &Core, store: &Store<'_>, tx: &Transaction) -> Result<Delta> {
-    #[cfg(not(test))]
-    let _ = core;
-    let mut d = Delta::default();
+/// Storage errors; [`Error::Corruption`] for a malformed committed record
+/// or entry; [`Error::InvalidArgument`] for a malformed record or key in
+/// the write set.
+pub(crate) fn derive(
+    core: &Core,
+    store: &Store<'_>,
+    tx: &Transaction,
+    ts: u64,
+    d: &mut Derived<'_>,
+) -> Result<()> {
+    let pool = &core.pool;
     for g in &tx.graphs {
-        let writes = |t: Tree| {
-            tx.writes
-                .range((t.id(), Vec::new())..)
-                .take_while(move |((id, _), _)| *id == t.id())
-        };
-        let mut before: HashMap<u64, Vec<u64>> = HashMap::new();
-        let mut after: HashMap<u64, Vec<u64>> = HashMap::new();
-        let mut cache = HashMap::new();
-        for ((_, key), p) in writes(g.nodes) {
-            let node = element_of(key).ok_or(Error::InvalidArgument("a malformed node key"))?;
-            let b = committed_labels(store, g.nodes, node, &mut cache)?;
-            let a = match &p.value {
-                Some(v) => record::decode_labels(v)
-                    .ok_or(Error::InvalidArgument("a malformed node record"))?,
-                None => Vec::new(),
+        let mut nodes = tx.writes.cursor(g.nodes.id(), &[], pool)?;
+        let mut adj = tx.writes.cursor(g.adj.id(), &[], pool)?;
+        let mut nh = next_node(&mut nodes)?;
+        let mut ah = next_adj(&mut adj)?;
+        let mut dtree: Option<Tree> = None;
+        let prefix = |node: u64| Interval::prefix(&node.to_be_bytes());
+        loop {
+            let node = match (&nh, &ah) {
+                (None, None) => break,
+                (Some((n, _)), None) => *n,
+                (None, Some((a, _))) => a.node,
+                (Some((n, _)), Some((a, _))) => (*n).min(a.node),
             };
-            for &label in &b {
-                d.add(StatKey::Nodes { graph: g.id, label }, -1);
-            }
-            for &label in &a {
-                d.add(StatKey::Nodes { graph: g.id, label }, 1);
-            }
-            before.insert(node, b);
-            after.insert(node, a);
-        }
-        let mut own = HashSet::new();
-        // Committed entries this commit deletes, per node and `(direction,
-        // type)`.
-        let mut own_deletes: HashMap<(u64, u8, u64), u64> = HashMap::new();
-        for ((_, key), p) in writes(g.adj) {
-            let a = decode_adj(key).ok_or(Error::InvalidArgument("a malformed adjacency key"))?;
-            own.insert(key.as_slice());
-            if p.value.is_none() {
-                *own_deletes.entry((a.node, a.dir, a.ty)).or_insert(0) += 1;
-            }
-            let labels = match (&p.value, after.get(&a.node), before.get(&a.node)) {
-                (Some(_), Some(l), _) | (None, _, Some(l)) => l.clone(),
-                _ => committed_labels(store, g.nodes, a.node, &mut cache)?,
+            let written = if nh.as_ref().is_some_and(|(n, _)| *n == node) {
+                let w = nh.take().map(|(_, v)| v);
+                nh = next_node(&mut nodes)?;
+                w
+            } else {
+                None
             };
-            add_edges(
-                &mut d,
-                g.id,
-                &labels,
-                (a.dir, a.ty),
-                if p.value.is_some() { 1 } else { -1 },
-            );
-        }
-        if g.adj.is_pending() {
-            continue;
-        }
-        let mut degrees = None;
-        for (node, b) in &before {
-            let a = &after[node];
-            if a == b {
-                continue;
-            }
-            let tree = match degrees {
-                Some(t) => t,
-                None => *degrees.insert(degree::tree(store, tx, g)?),
-            };
-            let dense = degree::entries(store, tree, *node)?;
-            #[cfg(test)]
-            core.label_change_reads
-                .fetch_add(dense.len() as u64, crate::sync::atomic::Ordering::Relaxed);
-            if !dense.is_empty() {
-                for (&(dir, ty), &(count, _)) in &dense {
-                    let gone = own_deletes.get(&(*node, dir, ty)).copied().unwrap_or(0);
-                    let others = i64::try_from(count.saturating_sub(gone))
-                        .map_err(|_| corrupt("a degree count out of range"))?;
-                    add_edges(&mut d, g.id, b, (dir, ty), -others);
-                    add_edges(&mut d, g.id, a, (dir, ty), others);
+            let (before, after) = match &written {
+                Some(v) => {
+                    let b = committed_labels(store, g.nodes, node)?;
+                    let a = match v {
+                        Some(v) => record::decode_labels(v)
+                            .ok_or(Error::InvalidArgument("a malformed node record"))?,
+                        None => Vec::new(),
+                    };
+                    for &label in &b {
+                        d.stats.add(StatKey::Nodes { graph: g.id, label }, -1);
+                    }
+                    for &label in &a {
+                        d.stats.add(StatKey::Nodes { graph: g.id, label }, 1);
+                    }
+                    (Some(b), Some(a))
                 }
-                continue;
-            }
-            let mut bad = false;
-            store.scan_prefix_stamped(g.adj, &node.to_be_bytes(), |k, _, st| {
-                #[cfg(test)]
-                core.label_change_reads
-                    .fetch_add(1, crate::sync::atomic::Ordering::Relaxed);
-                if st.deleted == 0 && !own.contains(k) {
-                    match decode_adj(k) {
-                        Some(e) => {
-                            add_edges(&mut d, g.id, b, (e.dir, e.ty), -1);
-                            add_edges(&mut d, g.id, a, (e.dir, e.ty), 1);
-                        }
-                        None => bad = true,
+                None => (None, None),
+            };
+            // The committed labels of an endpoint the commit does not write.
+            let mut endpoint: Option<Vec<u64>> = None;
+            let mut deltas: BTreeMap<(u8, u64), i64> = BTreeMap::new();
+            let mut own_deletes: BTreeMap<(u8, u64), u64> = BTreeMap::new();
+            while let Some((a, put)) = ah.filter(|(a, _)| a.node == node) {
+                let known = matches!(
+                    (put, &after, &before),
+                    (true, Some(_), _) | (false, _, Some(_))
+                );
+                if !known && endpoint.is_none() {
+                    endpoint = Some(committed_labels(store, g.nodes, node)?);
+                    if !g.nodes.is_pending() {
+                        d.watch(pool, g.nodes.id(), Interval::point(&element_key(node)))?;
                     }
                 }
-                true
-            })?;
-            if bad {
-                return Err(corrupt("malformed adjacency key"));
+                let labels = match (put, &after, &before) {
+                    (true, Some(l), _) | (false, _, Some(l)) => l.as_slice(),
+                    _ => endpoint.as_deref().expect("read above"),
+                };
+                let by = if put { 1 } else { -1 };
+                add_edges(&mut d.stats, g.id, labels, (a.dir, a.ty), by);
+                *deltas.entry((a.dir, a.ty)).or_insert(0) += by;
+                if !put {
+                    *own_deletes.entry((a.dir, a.ty)).or_insert(0) += 1;
+                }
+                ah = next_adj(&mut adj)?;
+            }
+            let mut tree = || -> Result<Tree> {
+                match dtree {
+                    Some(t) => Ok(t),
+                    None => Ok(*dtree.insert(degree::tree(store, tx, g)?)),
+                }
+            };
+            if let (Some(b), Some(a)) = (&before, &after)
+                && a != b
+                && !g.adj.is_pending()
+            {
+                let t = tree()?;
+                d.watch(pool, t.id(), prefix(node))?;
+                d.watch(pool, g.adj.id(), prefix(node))?;
+                let dense = degree::entries(store, t, node)?;
+                #[cfg(test)]
+                core.label_change_reads
+                    .fetch_add(dense.len() as u64, crate::sync::atomic::Ordering::Relaxed);
+                if !dense.is_empty() {
+                    for (&(dir, ty), &(count, _)) in &dense {
+                        let gone = own_deletes.get(&(dir, ty)).copied().unwrap_or(0);
+                        let others = i64::try_from(count.saturating_sub(gone))
+                            .map_err(|_| corrupt("a degree count out of range"))?;
+                        add_edges(&mut d.stats, g.id, b, (dir, ty), -others);
+                        add_edges(&mut d.stats, g.id, a, (dir, ty), others);
+                    }
+                } else {
+                    let mut bad = false;
+                    let mut failed = None;
+                    let stats = &mut d.stats;
+                    store.scan_prefix_stamped(g.adj, &node.to_be_bytes(), |k, _, st| {
+                        #[cfg(test)]
+                        core.label_change_reads
+                            .fetch_add(1, crate::sync::atomic::Ordering::Relaxed);
+                        if st.deleted != 0 {
+                            return true;
+                        }
+                        match tx.writes.contains(g.adj.id(), k) {
+                            Ok(true) => {}
+                            Ok(false) => match decode_adj(k) {
+                                Some(e) => {
+                                    add_edges(stats, g.id, b, (e.dir, e.ty), -1);
+                                    add_edges(stats, g.id, a, (e.dir, e.ty), 1);
+                                }
+                                None => bad = true,
+                            },
+                            Err(x) => failed = Some(x),
+                        }
+                        !bad && failed.is_none()
+                    })?;
+                    if let Some(x) = failed {
+                        return Err(x);
+                    }
+                    if bad {
+                        return Err(corrupt("malformed adjacency key"));
+                    }
+                }
+            }
+            // The degree tree (TS-17 Degree tree).
+            let deleted = matches!(written, Some(None)) && !g.nodes.is_pending();
+            if !deleted && deltas.values().all(|&x| x == 0) {
+                continue;
+            }
+            let t = tree()?;
+            d.watch(pool, t.id(), prefix(node))?;
+            let have = degree::entries(store, t, node)?;
+            if deleted {
+                // A deleted node's entries go with it; its edges are deleted
+                // by the same commit.
+                for &(dir, ty) in have.keys() {
+                    push_degree(d, t, degree::key(node, dir, ty), None)?;
+                }
+                continue;
+            }
+            if !have.is_empty() {
+                for (&(dir, ty), &delta) in &deltas {
+                    if delta == 0 {
+                        continue;
+                    }
+                    let old = have.get(&(dir, ty)).copied().unwrap_or((0, 0));
+                    if let Some((c, last)) = degree::reapply(old, delta, ts) {
+                        push_degree(
+                            d,
+                            t,
+                            degree::key(node, dir, ty),
+                            Some(degree::value(c, last)),
+                        )?;
+                    }
+                }
+                continue;
+            }
+            // A node without entries has fewer live adjacency entries than
+            // the threshold, so only a commit that adds edges can bring it
+            // there, and the scan reads fewer than the threshold.
+            let net: i64 = deltas.values().sum();
+            if net <= 0 {
+                continue;
+            }
+            d.watch(pool, g.adj.id(), prefix(node))?;
+            let (mut counts, total) = degree::adjacency_counts(store, g.adj, node)?;
+            if total.saturating_add_signed(net) < degree::DEGREE_THRESHOLD {
+                continue;
+            }
+            for (&(dir, ty), &delta) in &deltas {
+                let c = counts.entry((dir, ty)).or_insert(0);
+                *c = c.saturating_add_signed(delta);
+            }
+            for ((dir, ty), c) in counts {
+                if c > 0 {
+                    push_degree(d, t, degree::key(node, dir, ty), Some(degree::value(c, ts)))?;
+                }
             }
         }
     }
-    Ok(d)
+    Ok(())
 }
 
 /// The exact statistics of the latest committed state

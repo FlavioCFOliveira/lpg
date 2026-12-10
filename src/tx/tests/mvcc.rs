@@ -233,31 +233,34 @@ fn old_versions_beyond_the_cap_fail_nothing_and_charge_no_memory() {
     e.check().unwrap();
 }
 
-/// FR-LIM-007: a transaction whose writes exceed the cap fails at the
-/// write that does not fit; nothing it wrote is visible and its memory is
-/// returned.
+/// FR-LIM-007: a transaction whose writes exceed the cap succeeds: its
+/// write set spills to private files (rmp #87); the accountant never
+/// passes the cap; when it ends without committing, nothing it wrote is
+/// visible, its memory is returned and its files are removed. Until rmp
+/// #87 the transaction failed at the write that did not fit.
 #[test]
-fn a_transaction_beyond_the_cap_fails_and_changes_nothing() {
+fn a_transaction_beyond_the_cap_spills_and_an_abort_changes_nothing() {
     const SMALL: u64 = 8 << 20;
-    let (_d, e) = db_with_cap(SMALL);
+    let (d, e) = db_with_cap(SMALL);
     let t = tree(&e);
     commit_puts(&e, t, &[(b"keep", b"1")]);
     let used = e.accountant().used();
     let mut tx = e.begin(Isolation::Serializable).unwrap();
     let v = vec![1u8; 100_000];
-    let mut written = 0u32;
-    let err = loop {
-        match tx.put(t, &written.to_be_bytes(), &v) {
-            Ok(()) => written += 1,
-            Err(e) => break e,
-        }
-        assert!(written < 1000, "the cap was never reached");
-    };
-    assert!(matches!(err, Error::MemoryLimit { .. }), "{err:?}");
-    assert!(written > 10);
+    for i in 0..200u32 {
+        tx.put(t, &i.to_be_bytes(), &v).unwrap();
+    }
+    assert!(tx.writes.spilled(), "20 MB of writes under an 8 MiB cap");
+    assert_eq!(tx.get(t, &7u32.to_be_bytes()).unwrap(), Some(v.clone()));
     drop(tx);
     assert!(e.accountant().used() <= used);
     assert!(e.accountant().peak() <= SMALL);
+    assert_eq!(
+        std::fs::read_dir(d.path().join(crate::storage::spill::TMP))
+            .map(|r| r.count())
+            .unwrap_or(0),
+        0
+    );
     let mut r = e.begin(Isolation::Serializable).unwrap();
     assert_eq!(all(&mut r, t), kv(&[("keep", "1")]));
 }
@@ -274,6 +277,10 @@ fn a_failed_page_copy_leaves_no_stamp_and_no_old_version() {
     pause_gc(&e);
     let pages = raw(&e, t);
     let sets = e.core().mvcc.committed.len();
+    // The small path's failure is reported, not retried on the large path.
+    e.core()
+        .no_large_retry
+        .store(true, crate::sync::atomic::Ordering::Relaxed);
     let pool = e.pool();
     let n = pool.copy_calls.load(crate::sync::atomic::Ordering::SeqCst);
     pool.fail_copy
@@ -548,6 +555,9 @@ fn an_undone_batch_leaves_no_version_entry() {
     *e.store().trees.after_version.lock().unwrap() = Some(Box::new(move |_, _, _| {
         count.fetch_add(1, crate::sync::atomic::Ordering::SeqCst);
     }));
+    e.core()
+        .no_large_retry
+        .store(true, crate::sync::atomic::Ordering::Relaxed);
     let pool = e.pool();
     let n = pool.copy_calls.load(crate::sync::atomic::Ordering::SeqCst);
     pool.fail_copy
