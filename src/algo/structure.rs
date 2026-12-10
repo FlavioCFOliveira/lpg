@@ -43,11 +43,13 @@ use petgraph::graph::{DiGraph, NodeIndex, UnGraph};
 use petgraph::visit::IntoNeighbors;
 
 use super::config::{Def, Key, NODE_WRITE, REL_WRITE, Ty};
+use super::derived::Derived;
 use super::kernels::{self, id_value};
-use super::projection::{Any, Ix, Orientation, Projection, with_projection};
-use super::{EDGE_PROP_WRITE_COLUMNS, Entry, Output, REL_WRITE_COLUMNS, Run, WriteKind};
+use super::projection::{DiskProjection, Ix, Orientation, RunCsr, with_projection};
+use super::{EDGE_PROP_WRITE_COLUMNS, Entry, OutRows, Output, REL_WRITE_COLUMNS, Run, WriteKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
+use crate::storage::spill::array::Equal;
 use crate::types::Value;
 
 const ISO_KEYS: &[Key] = &[
@@ -136,7 +138,7 @@ pub(crate) const REDUCTION: Entry = Entry {
 };
 
 fn one_row(r: &mut Run<'_, '_>, row: Vec<Value>) -> Result<Output, Error> {
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     r.emit(&mut rows, row)?;
     Ok(Output::Rows {
         rows,
@@ -147,12 +149,12 @@ fn one_row(r: &mut Run<'_, '_>, row: Vec<Value>) -> Result<Output, Error> {
 /// The edges of a projection as one weighted edge per node pair, the
 /// weight the number of parallel edges (module documentation), over the
 /// stored direction; under `UNDIRECTED` each pair is unordered.
-fn counted<I: Ix>(p: &Projection<I>) -> Vec<(usize, usize, u32)> {
+fn counted<I: Ix>(p: &DiskProjection<I>) -> Vec<(usize, usize, u32)> {
     let undirected = p.orientation == Orientation::Undirected;
     let mut pairs: Vec<(usize, usize)> = Vec::new();
     for u in 0..p.node_count() {
-        for slot in p.fwd.row[u]..p.fwd.row[u + 1] {
-            let v = p.fwd.col[slot].index();
+        for (v, _) in p.forward(u) {
+            let v = v.index();
             pairs.push(if undirected {
                 (u.min(v), u.max(v))
             } else {
@@ -175,14 +177,20 @@ fn counted<I: Ix>(p: &Projection<I>) -> Vec<(usize, usize, u32)> {
 /// whether the second is isomorphic to an induced subgraph of the first.
 fn vf2(r: &mut Run<'_, '_>, subgraph: bool) -> Result<Output, Error> {
     let other = r.other.expect("a second projection");
-    let (a, na, undirected) = with_projection!(r.graph, p => (counted(p), p.node_count(), p.orientation == Orientation::Undirected));
-    let (b, nb) = match other {
-        Any::Small(p) => (counted(p), p.node_count()),
-        Any::Large(p) => (counted(p), p.node_count()),
-    };
+    // Class C (design Q5 §5.6): the bound of both in-memory graphs and of
+    // the pair lists `counted` sorts, reserved before anything is read.
+    let (na, ma) = with_projection!(r.graph, p => (p.node_count(), p.edge_count()));
+    let (nb, mb) = with_projection!(other, p => (p.node_count(), p.edge_count()));
+    r.mem.grow(
+        (na + nb) * 64
+            + (ma + mb) * (48 + 2 * size_of::<usize>())
+            + (na.saturating_mul(na) + nb.saturating_mul(nb)) / 8
+            + 64,
+    )?;
+    let (a, undirected) =
+        with_projection!(r.graph, p => (counted(p), p.orientation == Orientation::Undirected));
+    let b = with_projection!(other, p => counted(p));
     trace!("counted", "{undirected} {a:?} {b:?}");
-    r.mem
-        .grow((na + nb) * 64 + (a.len() + b.len()) * 48 + (na * na + nb * nb) / 8 + 64)?;
     let em = |x: &u32, y: &u32| x == y;
     let nm = |_: &(), _: &()| true;
     let iso = if undirected {
@@ -239,7 +247,7 @@ fn run_bipartite(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 
 /// rustworkx's `two_color` (module documentation): the side of each
 /// node, or `None` when the projection is not bipartite.
-fn two_color<I: Ix>(p: &Projection<I>) -> Option<Vec<u8>> {
+fn two_color<I: Ix>(p: &DiskProjection<I>) -> Option<Vec<u8>> {
     let n = p.node_count();
     let mut colors: Vec<Option<u8>> = vec![None; n];
     for node in 0..n {
@@ -272,10 +280,10 @@ fn two_color<I: Ix>(p: &Projection<I>) -> Option<Vec<u8>> {
     Some(colors.into_iter().map(|c| c.expect("coloured")).collect())
 }
 
-fn bipartite<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn bipartite<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     r.mem.grow(3 * p.node_count() * size_of::<usize>())?;
     let sides = two_color(p);
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     if let Some(sides) = &sides {
         for (v, side) in sides.iter().enumerate() {
             r.emit(
@@ -294,34 +302,55 @@ fn run_tournament(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => tournament(p, r))
 }
 
-fn tournament<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn tournament<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
-    let edges: Vec<(usize, usize)> = (0..n)
-        .flat_map(|u| p.out(u).map(move |(v, _)| (u, v.index())))
-        .collect();
-    r.mem.grow(edges.len() * 48 + n * 8)?;
-    // graphalgs `is_tournament`.
-    let mut set = std::collections::HashSet::new();
-    let mut is_tournament = 2 * edges.len() == n * n.saturating_sub(1);
-    if is_tournament {
-        for &(s, t) in &edges {
-            if s == t || set.contains(&(t, s)) || set.contains(&(s, t)) {
+    // graphalgs `is_tournament`: `n (n − 1) / 2` edges, no self-loop and
+    // no node pair joined twice in either direction. The edges are sorted
+    // by unordered pair on disk (design Q5 §5.6) instead of a hash set:
+    // a pair seen twice is adjacent in the sorted order.
+    let mut pairs = RunCsr::new(r.mem, n, false, Equal::Keep);
+    let mut m = 0usize;
+    let mut is_tournament = true;
+    for u in 0..n {
+        r.mem.st.tick()?;
+        for (v, _) in p.out(u) {
+            let v = v.index();
+            m += 1;
+            if u == v {
                 is_tournament = false;
-                break;
             }
-            set.insert((s, t));
+            pairs.push(r.mem, u.min(v), u.max(v), m as u64, 0)?;
         }
     }
-    // graphalgs `is_tournament_transitive`: no three nodes x → y → z → x.
+    p.check()?;
+    is_tournament &= 2 * m == n * n.saturating_sub(1);
+    let pairs = Derived::new(pairs.finish(r.mem)?, p.sticky_arc());
+    if is_tournament {
+        'pairs: for a in 0..n {
+            let mut last = None;
+            for b in pairs.of(a) {
+                if last == Some(b) {
+                    is_tournament = false;
+                    break 'pairs;
+                }
+                last = Some(b);
+            }
+        }
+        pairs.check()?;
+    }
+    drop(pairs);
+    // graphalgs `is_tournament_transitive`: no three nodes x → y → z → x,
+    // over the sorted successor lists on disk.
     let mut transitive = is_tournament;
     if is_tournament {
+        let t = super::derived::targets(p, r.mem)?;
         'outer: for x in 0..n {
-            for y in 0..n {
-                if x == y || !set.contains(&(x, y)) {
+            for y in t.of(x) {
+                if y == x {
                     continue;
                 }
-                for z in 0..n {
-                    if z != y && z != x && set.contains(&(y, z)) && set.contains(&(z, x)) {
+                for z in t.of(y) {
+                    if z != y && z != x && t.of(z).contains(x) {
                         transitive = false;
                         break 'outer;
                     }
@@ -331,6 +360,7 @@ fn tournament<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, E
                 r.mem.check_now()?;
             }
         }
+        t.check()?;
     }
     one_row(r, vec![Value::Bool(is_tournament), Value::Bool(transitive)])
 }
@@ -386,7 +416,7 @@ fn run_reduction(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 /// The transitive closure (`closure`) or reduction of the projection
 /// (module documentation).
 fn closure_reduction<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     r: &mut Run<'_, '_>,
     closure: bool,
 ) -> Result<Output, Error> {
@@ -402,7 +432,7 @@ fn closure_reduction<I: Ix>(
         ));
     }
     r.mem
-        .grow(n.saturating_mul(n).saturating_mul(8) / 4 + p.edge_ids.len() * 16)?;
+        .grow(n.saturating_mul(n).saturating_mul(8) / 4 + p.edge_count() * 16)?;
     // petgraph's `dag_to_toposorted_adjacency_list`, each predecessor once.
     let mut list: List<(), usize> = List::with_capacity(n);
     let mut position = vec![0usize; n];
@@ -433,7 +463,7 @@ fn closure_reduction<I: Ix>(
         }
     }
     pairs.sort_unstable();
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for (u, v) in pairs {
         let mut row = vec![id_value(p, u), id_value(p, v)];
         if !closure {
@@ -453,7 +483,7 @@ fn closure_reduction<I: Ix>(
     })
 }
 
-impl<I: Ix> Projection<I> {
+impl<I: Ix> DiskProjection<I> {
     /// The other ends of `v`'s edges in direction `d` of the run's
     /// orientation, as dense indexes.
     fn neighbors_directed_dense(&self, v: usize, d: Direction) -> impl Iterator<Item = usize> + '_ {

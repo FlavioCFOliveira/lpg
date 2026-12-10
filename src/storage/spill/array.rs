@@ -1,0 +1,501 @@
+//! Block arrays and the CSR builder (TS-25 Projection; design Q5 §5.1 and
+//! §5.4 of M-S8Q; rmp #93, #94).
+//!
+//! - **[`BlockArray`].** A fixed-width array (`u32`, `u64` or `f64`,
+//!   little-endian) in one spill file: the blocks of a [`SpillFile`],
+//!   [`BLOCK`] bytes each, [`PAYLOAD`] bytes of elements then the length
+//!   and CRC-32C of the block. Both widths divide [`PAYLOAD`] (511 eight-byte
+//!   or 1 022 four-byte elements per block), so element `i` lies whole in
+//!   block `i / per_block`. It is written once, in order, through a
+//!   writer whose buffer is one block ([`ArrayWriter`]), and then only read:
+//!   by positioned reads of whole blocks into a buffer of the caller, each
+//!   block checked against its CRC-32C before an element is used, with no
+//!   cache shared between readers, as PostgreSQL's temporary files keep a
+//!   private block buffer per open file and are not read through shared
+//!   buffers (R-PG @ `71e406c` `src/backend/storage/file/buffile.c:104`).
+//!   Readers on several threads share one array: [`StorageFile::read_at`]
+//!   takes `&self`. Every block read is counted ([`BlockArray::reads`]).
+//! - **[`CsrBuilder`].** A compressed sparse row array (`row` offsets,
+//!   `col` targets and an optional 64-bit payload, petgraph 0.8.3's `Csr`
+//!   layout) built from `(u, v, tie, payload)` entries in any order by one
+//!   external sort keyed `u ‖ v ‖ tie` ([`super::super::sort::Sorter`]):
+//!   entries come out by source, then target, then `tie`, which the caller
+//!   chooses (a sequence number to keep its push order, or a forward
+//!   position). Entries of equal `(u, v)` are kept, deduplicated (the
+//!   first by `tie`) or merged by summing their payloads, read as `f64`
+//!   bits, in `tie` order.
+
+use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::super::sort::Sorter;
+use super::{BLOCK, BLOCK_HEAD, Budget, PAYLOAD, SpillDir, SpillFile, SpillWriter, damaged};
+use crate::storage::error::{Error, Result};
+
+/// A fixed-width element of a [`BlockArray`].
+pub(crate) trait Elem: Copy + Default + Send + Sync + 'static {
+    /// Bytes of one element.
+    const WIDTH: usize;
+    /// Writes the element, little-endian, to `out[..WIDTH]`.
+    fn put(self, out: &mut [u8]);
+    /// Reads an element from `b[..WIDTH]`.
+    fn take(b: &[u8]) -> Self;
+}
+
+impl Elem for u32 {
+    const WIDTH: usize = 4;
+    fn put(self, out: &mut [u8]) {
+        out[..4].copy_from_slice(&self.to_le_bytes());
+    }
+    fn take(b: &[u8]) -> u32 {
+        u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    }
+}
+
+impl Elem for u64 {
+    const WIDTH: usize = 8;
+    fn put(self, out: &mut [u8]) {
+        out[..8].copy_from_slice(&self.to_le_bytes());
+    }
+    fn take(b: &[u8]) -> u64 {
+        let mut x = [0u8; 8];
+        x.copy_from_slice(&b[..8]);
+        u64::from_le_bytes(x)
+    }
+}
+
+impl Elem for f64 {
+    const WIDTH: usize = 8;
+    fn put(self, out: &mut [u8]) {
+        out[..8].copy_from_slice(&self.to_bits().to_le_bytes());
+    }
+    fn take(b: &[u8]) -> f64 {
+        f64::from_bits(u64::take(b))
+    }
+}
+
+/// A block array (module documentation).
+pub(crate) struct BlockArray<T> {
+    /// `None` for an array with no element.
+    file: Option<SpillFile>,
+    len: u64,
+    reads: AtomicU64,
+    _t: PhantomData<T>,
+}
+
+impl<T> std::fmt::Debug for BlockArray<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlockArray")
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: Elem> BlockArray<T> {
+    /// Elements per block.
+    pub(crate) const PER_BLOCK: u64 = (PAYLOAD / T::WIDTH) as u64;
+
+    /// The number of elements.
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether the array has no element.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Blocks read so far.
+    pub(crate) fn reads(&self) -> u64 {
+        // Relaxed: a statistic, read after the readers are joined.
+        self.reads.load(Ordering::Relaxed)
+    }
+
+    /// The path of the array's file, if it has one.
+    pub(crate) fn path(&self) -> Option<&std::path::Path> {
+        self.file.as_ref().map(SpillFile::path)
+    }
+
+    /// Reads block `b` into `buf` and returns its payload bytes, checked.
+    fn block<'b>(&self, b: u64, buf: &'b mut [u8; BLOCK]) -> Result<&'b [u8]> {
+        let file = self
+            .file
+            .as_ref()
+            .ok_or(Error::InvalidArgument("a read of an empty block array"))?;
+        let at = b * BLOCK as u64;
+        if at >= file.len() {
+            return Err(Error::InvalidArgument("a block array read past its end"));
+        }
+        let phys = usize::try_from((file.len() - at).min(BLOCK as u64))
+            .map_err(|_| Error::InvalidArgument("a block array read"))?;
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        let got = file.handle()?.read_at(&mut buf[..phys], at)?;
+        if got < phys || phys <= BLOCK_HEAD {
+            return Err(damaged("a spill file is shorter than written"));
+        }
+        let len = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        let crc = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
+        let payload = &buf[BLOCK_HEAD..phys];
+        if len != payload.len() || crc32c::crc32c(payload) != crc {
+            return Err(damaged("a spill file block fails its length or CRC-32C"));
+        }
+        Ok(payload)
+    }
+
+    /// Element `i`: one block read.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] past the end; an `InvalidData`
+    /// [`Error::Io`] for a short read or a block that fails its CRC-32C;
+    /// any other I/O error.
+    pub(crate) fn get(&self, i: u64) -> Result<T> {
+        if i >= self.len {
+            return Err(Error::InvalidArgument("a block array index past its end"));
+        }
+        let mut buf = [0u8; BLOCK];
+        let p = self.block(i / Self::PER_BLOCK, &mut buf)?;
+        let off = (i % Self::PER_BLOCK) as usize * T::WIDTH;
+        Ok(T::take(&p[off..]))
+    }
+
+    /// Elements `start .. start + out.len()` into `out`, one read per
+    /// block.
+    ///
+    /// # Errors
+    ///
+    /// As [`BlockArray::get`].
+    pub(crate) fn read(&self, start: u64, out: &mut [T]) -> Result<()> {
+        if out.is_empty() {
+            return Ok(());
+        }
+        let end = start
+            .checked_add(out.len() as u64)
+            .filter(|e| *e <= self.len)
+            .ok_or(Error::InvalidArgument("a block array range past its end"))?;
+        let mut buf = [0u8; BLOCK];
+        let mut i = start;
+        let mut w = 0;
+        while i < end {
+            let b = i / Self::PER_BLOCK;
+            let p = self.block(b, &mut buf)?;
+            let first = (i % Self::PER_BLOCK) as usize;
+            let last = ((b + 1) * Self::PER_BLOCK).min(end);
+            for k in 0..(last - i) as usize {
+                out[w + k] = T::take(&p[(first + k) * T::WIDTH..]);
+            }
+            w += (last - i) as usize;
+            i = last;
+        }
+        Ok(())
+    }
+
+    /// A reader of the elements from `start` on, in order, through one
+    /// block buffer of its own.
+    pub(crate) fn cursor(&self, start: u64) -> Cursor<'_, T> {
+        Cursor {
+            a: self,
+            next: start,
+            buf: Vec::new(),
+            first: u64::MAX,
+        }
+    }
+}
+
+/// A reader of a [`BlockArray`] in order ([`BlockArray::cursor`]): one
+/// block read per block of elements. Its buffer, one block, is allocated
+/// at the first read; the caller accounts for it.
+pub(crate) struct Cursor<'a, T> {
+    a: &'a BlockArray<T>,
+    next: u64,
+    /// The decoded elements of the block that holds element `first`.
+    buf: Vec<T>,
+    first: u64,
+}
+
+impl<T: Elem> Cursor<'_, T> {
+    /// The next element, `None` after the last.
+    ///
+    /// # Errors
+    ///
+    /// As [`BlockArray::get`].
+    pub(crate) fn next_elem(&mut self) -> Result<Option<T>> {
+        if self.next >= self.a.len {
+            return Ok(None);
+        }
+        let per = BlockArray::<T>::PER_BLOCK;
+        let b = self.next / per;
+        if self.first != b * per {
+            let n = (self.a.len - b * per).min(per) as usize;
+            self.buf.clear();
+            self.buf.resize(n, T::default());
+            self.a.read(b * per, &mut self.buf)?;
+            self.first = b * per;
+        }
+        let x = self.buf[(self.next - self.first) as usize];
+        self.next += 1;
+        Ok(Some(x))
+    }
+
+    /// The position of the next element.
+    pub(crate) fn position(&self) -> u64 {
+        self.next
+    }
+}
+
+/// Bytes an [`ArrayWriter`] holds: its one-block buffer.
+pub(crate) const ARRAY_WRITER_MEMORY: usize = BLOCK;
+
+/// Writes a [`BlockArray`] in order through a buffer of one block.
+pub(crate) struct ArrayWriter<T> {
+    w: Option<SpillWriter>,
+    dir_file: Option<SpillFile>,
+    len: u64,
+    _t: PhantomData<T>,
+}
+
+impl<T: Elem> ArrayWriter<T> {
+    /// A writer of a new spill file of `dir` named with `suffix`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] from the storage.
+    pub(crate) fn new(dir: &mut SpillDir, suffix: &str) -> Result<ArrayWriter<T>> {
+        let file = dir.create_suffixed(suffix)?;
+        Ok(ArrayWriter {
+            w: None,
+            dir_file: Some(file),
+            len: 0,
+            _t: PhantomData,
+        })
+    }
+
+    /// Elements written.
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Appends `x`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] from the storage, ENOSPC included; the file is then
+    /// removed.
+    pub(crate) fn push(&mut self, x: T) -> Result<()> {
+        if self.w.is_none() {
+            let file = self
+                .dir_file
+                .take()
+                .ok_or(Error::InvalidArgument("an array writer after an error"))?;
+            self.w = Some(SpillWriter::new(file, Vec::with_capacity(BLOCK))?);
+        }
+        let mut b = [0u8; 8];
+        x.put(&mut b);
+        self.w.as_mut().expect("a writer").write(&b[..T::WIDTH])?;
+        self.len += 1;
+        Ok(())
+    }
+
+    /// Ends the array.
+    ///
+    /// # Errors
+    ///
+    /// As [`ArrayWriter::push`].
+    pub(crate) fn finish(self) -> Result<BlockArray<T>> {
+        let file = match self.w {
+            Some(w) => Some(w.finish()?.0),
+            // No element: the empty file is removed with `dir_file`.
+            None => None,
+        };
+        Ok(BlockArray {
+            file,
+            len: self.len,
+            reads: AtomicU64::new(0),
+            _t: PhantomData,
+        })
+    }
+}
+
+/// How a [`CsrBuilder`] treats entries of equal source and target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Equal {
+    /// Every entry is kept.
+    Keep,
+    /// The first entry (by `tie`) is kept.
+    Dedupe,
+    /// One entry, whose payload is the sum of theirs in `tie` order.
+    Sum,
+}
+
+/// A compressed sparse row array on disk ([`CsrBuilder`]).
+#[derive(Debug)]
+pub(crate) struct DiskCsr {
+    /// `n + 1` offsets.
+    pub(crate) row: BlockArray<u64>,
+    pub(crate) col: BlockArray<u64>,
+    /// The payload of each entry, if the builder had one: `f64` bits or
+    /// an integer, as the caller wrote it.
+    pub(crate) w: Option<BlockArray<u64>>,
+}
+
+impl DiskCsr {
+    /// The number of nodes.
+    pub(crate) fn nodes(&self) -> u64 {
+        self.row.len().saturating_sub(1)
+    }
+
+    /// The number of entries.
+    pub(crate) fn entries(&self) -> u64 {
+        self.col.len()
+    }
+
+    /// The entry range of node `v`.
+    ///
+    /// # Errors
+    ///
+    /// As [`BlockArray::get`].
+    pub(crate) fn range(&self, v: u64) -> Result<(u64, u64)> {
+        let mut r = [0u64; 2];
+        self.row.read(v, &mut r)?;
+        Ok((r[0], r[1]))
+    }
+}
+
+/// Builds a [`DiskCsr`] (module documentation).
+pub(crate) struct CsrBuilder {
+    sorter: Sorter,
+    n: u64,
+    payload: bool,
+    equal: Equal,
+}
+
+impl CsrBuilder {
+    /// A builder of a CSR over `n` nodes whose sorter runs go to `sorter`;
+    /// with a 64-bit payload per entry if `payload`.
+    pub(crate) fn new(sorter: Sorter, n: u64, payload: bool, equal: Equal) -> CsrBuilder {
+        CsrBuilder {
+            sorter,
+            n,
+            payload,
+            equal,
+        }
+    }
+
+    /// Adds the entry `u → v` with tie-breaker `tie` and payload `w`
+    /// (ignored without a payload; `f64` bits for [`Equal::Sum`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Sorter::push_in`].
+    pub(crate) fn push<B: Budget>(
+        &mut self,
+        u: u64,
+        v: u64,
+        tie: u64,
+        w: u64,
+        b: &mut B,
+    ) -> std::result::Result<(), B::Error> {
+        let mut key = [0u8; 24];
+        key[..8].copy_from_slice(&u.to_be_bytes());
+        key[8..16].copy_from_slice(&v.to_be_bytes());
+        key[16..].copy_from_slice(&tie.to_be_bytes());
+        let value = w.to_le_bytes();
+        let value: &[u8] = if self.payload { &value } else { &[] };
+        self.sorter.push_in(&key, value, b)
+    }
+
+    /// Sorts the entries and writes the arrays to files of `dir`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Sorter::finish_in`] and [`ArrayWriter::push`];
+    /// [`Error::InvalidArgument`] for an entry whose source is not below
+    /// `n`.
+    pub(crate) fn finish<B: Budget>(
+        self,
+        dir: &mut SpillDir,
+        b: &mut B,
+    ) -> std::result::Result<DiskCsr, B::Error> {
+        let mut sorted = self.sorter.finish_in(b)?;
+        let mut row = ArrayWriter::<u64>::new(dir, "row")?;
+        let mut col = ArrayWriter::<u64>::new(dir, "col")?;
+        let mut w = if self.payload {
+            Some(ArrayWriter::<u64>::new(dir, "w")?)
+        } else {
+            None
+        };
+        // The entry waiting for one of a different `(u, v)`.
+        let mut pending: Option<(u64, u64, u64)> = None;
+        let mut next_row = 0u64;
+        let mut flush = |e: (u64, u64, u64),
+                         row: &mut ArrayWriter<u64>,
+                         col: &mut ArrayWriter<u64>,
+                         w: &mut Option<ArrayWriter<u64>>|
+         -> Result<()> {
+            while next_row <= e.0 {
+                row.push(col.len())?;
+                next_row += 1;
+            }
+            col.push(e.1)?;
+            if let Some(w) = w {
+                w.push(e.2)?;
+            }
+            Ok(())
+        };
+        while let Some((k, v)) = sorted.next_record()? {
+            b.tick()?;
+            let u = u64::take_be(&k[..8]);
+            let t = u64::take_be(&k[8..16]);
+            if u >= self.n {
+                return Err(Error::InvalidArgument("a CSR entry past the last node").into());
+            }
+            let x = if self.payload { u64::take(v) } else { 0 };
+            match pending {
+                Some((pu, pv, pw)) if pu == u && pv == t => match self.equal {
+                    Equal::Keep => {
+                        flush((pu, pv, pw), &mut row, &mut col, &mut w)?;
+                        pending = Some((u, t, x));
+                    }
+                    Equal::Dedupe => {}
+                    Equal::Sum => {
+                        let sum = f64::from_bits(pw) + f64::from_bits(x);
+                        pending = Some((pu, pv, sum.to_bits()));
+                    }
+                },
+                Some(e) => {
+                    flush(e, &mut row, &mut col, &mut w)?;
+                    pending = Some((u, t, x));
+                }
+                None => pending = Some((u, t, x)),
+            }
+        }
+        if let Some(e) = pending {
+            flush(e, &mut row, &mut col, &mut w)?;
+        }
+        while next_row <= self.n {
+            row.push(col.len())?;
+            next_row += 1;
+        }
+        Ok(DiskCsr {
+            row: row.finish()?,
+            col: col.finish()?,
+            w: w.map(ArrayWriter::finish).transpose()?,
+        })
+    }
+}
+
+/// Big-endian reads of sort keys.
+trait TakeBe {
+    fn take_be(b: &[u8]) -> Self;
+}
+
+impl TakeBe for u64 {
+    fn take_be(b: &[u8]) -> u64 {
+        let mut x = [0u8; 8];
+        x.copy_from_slice(&b[..8]);
+        u64::from_be_bytes(x)
+    }
+}
+
+#[cfg(test)]
+mod tests;

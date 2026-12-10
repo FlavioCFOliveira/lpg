@@ -599,9 +599,10 @@ fn worker_counts_of_the_structure_families() {
     });
 }
 
-/// rmp #69 (FR-LIM-001): ALG-181 on a graph whose cycles exceed a small
-/// transaction memory limit, and ALG-190 under a limit below its search
-/// state, fail with 51N73; the accountant's peak never exceeds the cap.
+/// rmp #69, #94 (FR-LIM-001): ALG-181 on a graph whose cycles exceed a
+/// small transaction memory limit returns every cycle, spooled to `tmp/`
+/// (design Q4 of M-S8Q); ALG-190 under a limit below its search state
+/// fails with 51N73 (class C); the accountant's peak never exceeds the cap.
 #[test]
 fn cycle_and_isomorphism_outputs_respect_the_memory_cap() {
     current(async {
@@ -638,8 +639,10 @@ fn cycle_and_isomorphism_outputs_respect_the_memory_cap() {
             .sum();
         assert_eq!(ok.len(), count, "the circuits of K8");
         let bytes: u64 = ok.iter().map(|r| crate::query::exec::row_bytes(r)).sum();
-        let small = 1 << 20;
-        assert!(bytes > small);
+        // Above the run's fixed reservations (128 KiB chunks, TS-20 Memory)
+        // and the output spool's headroom, below the rows.
+        let small = 3 << 19;
+        assert!(bytes > small, "{bytes} B of rows");
         let iso = with(
             &with(&k, "otherNodeLabels", txt("K")),
             "otherRelationshipTypes",
@@ -665,10 +668,17 @@ fn cycle_and_isomorphism_outputs_respect_the_memory_cap() {
                 e
             }
         };
-        let e = fails("gds.elementaryCircuits.stream", k.clone(), small).await;
-        assert_eq!(e.code(), "51N73", "181: {e}");
+        let mut limits = l.f.s.limits();
+        limits.memory = Some(small);
+        l.f.s.set_limits(limits);
+        let spooled = l
+            .once("gds.elementaryCircuits.stream", &[], k.clone())
+            .await;
+        limits.memory = None;
+        l.f.s.set_limits(limits);
+        assert_eq!(spooled, ok, "181 under a {small} B limit");
         eprintln!(
-            "LAB 181: {} circuits, {bytes} B of rows; a {small} B limit fails with 51N73",
+            "LAB 181: {} circuits, {bytes} B of rows, spooled under a {small} B limit",
             ok.len()
         );
         assert_eq!(

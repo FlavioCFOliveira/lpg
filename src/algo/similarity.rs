@@ -67,12 +67,14 @@ use std::sync::{Mutex, PoisonError};
 use rand::RngExt;
 
 use super::config::{Def, Key, REL_WRITE, Ty};
-use super::projection::{Ix, Orientation, Projection, with_projection};
+use super::derived::Derived;
+use super::projection::{DiskProjection, Ix, RunCsr, with_projection};
 use super::sched::rng;
-use super::{Entry, Output, Run, WriteKind};
+use super::{Entry, OutRows, Output, Run, WriteKind};
 use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
+use crate::storage::spill::array::Equal;
 use crate::types::Value;
 
 fn invalid(what: &str) -> Error {
@@ -263,7 +265,7 @@ pub(crate) const KNN_FILTERED: Entry = Entry {
 };
 
 /// The nodes a filter key admits, by dense index; `None` for no filter.
-fn filter<I: Ix>(p: &Projection<I>, r: &Run<'_, '_>, key: &str) -> Option<Vec<bool>> {
+fn filter<I: Ix>(p: &DiskProjection<I>, r: &Run<'_, '_>, key: &str) -> Option<Vec<bool>> {
     if !r.cfg.has(key) {
         return None;
     }
@@ -289,15 +291,8 @@ fn filter<I: Ix>(p: &Projection<I>, r: &Run<'_, '_>, key: &str) -> Option<Vec<bo
 }
 
 /// The similarity distribution of a write mode's summary.
-fn distribution(rows: &[Vec<Value>]) -> Value {
-    let xs: Vec<f64> = rows
-        .iter()
-        .filter_map(|r| match r[2] {
-            Value::Float(x) => Some(x),
-            _ => None,
-        })
-        .collect();
-    super::distribution(&xs)
+fn distribution(xs: &[f64]) -> Value {
+    super::distribution(xs)
 }
 
 /// A similarity metric of ALG-105.
@@ -391,7 +386,7 @@ fn similarity(m: Metric, a: &[usize], wa: &[f64], b: &[usize], wb: &[f64], weigh
 }
 
 /// The components of the undirected projection (union-find), by node.
-fn components<I: Ix>(p: &Projection<I>) -> Vec<usize> {
+fn components<I: Ix>(p: &DiskProjection<I>) -> Vec<usize> {
     let n = p.node_count();
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(parent: &mut [usize], mut v: usize) -> usize {
@@ -441,7 +436,7 @@ fn run_node_similarity(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => node_similarity(p, r))
 }
 
-fn node_similarity<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn node_similarity<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let cfg = r.cfg;
     if cfg.given("topK") && cfg.given("bottomK") {
         return Err(invalid("topK and bottomK cannot be combined"));
@@ -480,42 +475,34 @@ fn node_similarity<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Outp
     } else {
         None
     };
-    // The vectors: sorted distinct targets and their weights.
-    let m = p.edge_ids.len()
-        * if p.orientation == Orientation::Undirected {
-            2
-        } else {
-            1
-        };
-    r.mem
-        .grow(n * (3 * size_of::<usize>() + 2) + m * (size_of::<usize>() + size_of::<f64>()))?;
-    let mut row = Vec::with_capacity(n + 1);
-    let mut col: Vec<usize> = Vec::new();
-    let mut wts: Vec<f64> = Vec::new();
-    let mut admitted = vec![false; n];
-    row.push(0);
-    for (v, ok) in admitted.iter_mut().enumerate() {
-        let mut es: Vec<(usize, usize)> = p
-            .out(v)
-            .map(|(w, slot)| (w.index(), slot))
-            .filter(|(w, _)| *w != v)
-            .collect();
-        // The first parallel edge is the one of lowest element
-        // identifier, as GDS keeps the first in relationship order
-        // (measured, rmp #65: cosine of zipf60 nodes 0 and 25).
-        es.sort_unstable_by_key(|(w, slot)| (*w, p.edge_id(*slot)));
-        es.dedup_by_key(|(w, _)| *w);
-        let degree = es.len() as i64;
-        if degree >= lo && degree <= hi {
-            *ok = true;
-            for (w, slot) in es {
-                col.push(w);
-                wts.push(if weighted { p.edge_prop(0, slot) } else { 1.0 });
+    // The vectors: sorted distinct targets and their weights, a derived CSR
+    // on disk (design Q5 §5.4): one sort keyed `v ‖ w ‖ edge id`, the
+    // first entry of each pair kept, so the first parallel edge is the one
+    // of lowest element identifier, as GDS keeps the first in relationship
+    // order (measured, rmp #65: cosine of zipf60 nodes 0 and 25); the
+    // payload is the edge's weight.
+    let mut vectors = RunCsr::new(r.mem, n, true, Equal::Dedupe);
+    for v in 0..n {
+        r.mem.st.tick()?;
+        for (w, slot) in p.out(v) {
+            let w = w.index();
+            if w != v {
+                let x = if weighted { p.edge_prop(0, slot) } else { 1.0 };
+                vectors.push(r.mem, v, w, p.edge_id(slot), x.to_bits())?;
             }
         }
-        row.push(col.len());
     }
+    p.check()?;
+    let vectors = Derived::new(vectors.finish(r.mem)?, p.sticky_arc());
+    r.mem.grow(n * 2)?;
+    let admitted: Vec<bool> = (0..n)
+        .map(|v| {
+            let degree = vectors.of(v).len() as i64;
+            degree >= lo && degree <= hi
+        })
+        .collect();
     let comp = if cfg.bool("useComponents") {
+        r.mem.grow(n * size_of::<usize>())?;
         Some(components(p))
     } else {
         None
@@ -523,29 +510,50 @@ fn node_similarity<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Outp
     let is_source = |v: usize| admitted[v] && sources_ok.as_ref().is_none_or(|f| f[v]);
     let is_target = |v: usize| admitted[v] && targets_ok.as_ref().is_none_or(|f| f[v]);
     let targets: Vec<usize> = (0..n).filter(|v| is_target(*v)).collect();
-    r.mem.grow(r.sched.worker_count() * targets.len() * 16)?;
-    let (row, col, wts, targets) = (&row, &col, &wts, &targets);
+    // Kept until the merge: each source's best `k` (after `keep_best`, its
+    // list is shrunk), and its entry in the block's output. Per worker:
+    // one source's candidates and two vectors read from disk (each at most
+    // the largest degree).
+    let max_degree = (0..n).map(|v| vectors.of(v).len()).max().unwrap_or(0);
+    r.sched.reduce_workers(
+        r.mem,
+        n * (k.min(targets.len()) * 16 + 48),
+        targets.len() * 32 + max_degree * 32,
+    )?;
+    let (vectors, targets) = (&vectors, &targets);
+    let read = |v: usize, col: &mut Vec<usize>, w: &mut Vec<f64>| {
+        col.clear();
+        w.clear();
+        let mut it = vectors.of(v).with_payload();
+        while let Some((c, x)) = it.next_pair() {
+            col.push(c);
+            w.push(f64::from_bits(x));
+        }
+    };
     let per_block = r.sched.map(|_, range| {
         let mut out: Vec<(usize, Vec<(f64, usize)>)> = Vec::new();
+        let (mut a, mut wa, mut b, mut wb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for s in range.filter(|s| is_source(*s)) {
-            let (a, wa) = (&col[row[s]..row[s + 1]], &wts[row[s]..row[s + 1]]);
+            read(s, &mut a, &mut wa);
             let mut list = Vec::new();
             for &t in targets {
                 if t == s || comp.as_ref().is_some_and(|c| c[s] != c[t]) {
                     continue;
                 }
-                let (b, wb) = (&col[row[t]..row[t + 1]], &wts[row[t]..row[t + 1]]);
-                let x = similarity(metric, a, wa, b, wb, weighted);
+                read(t, &mut b, &mut wb);
+                let x = similarity(metric, &a, &wa, &b, &wb, weighted);
                 if x >= cutoff {
                     list.push((x, t));
                 }
             }
             keep_best(&mut list, k, top_k);
+            list.shrink_to_fit();
             trace!("source", "{s} {list:?}");
             out.push((s, list));
         }
         out
     })?;
+    vectors.check()?;
     let compared = per_block.iter().map(Vec::len).sum::<usize>();
     let mut pairs: Vec<(f64, usize, usize)> = per_block
         .into_iter()
@@ -563,18 +571,20 @@ fn node_similarity<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Outp
         });
         pairs.truncate(nn);
     }
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
+    r.mem.grow(pairs.len() * size_of::<f64>())?;
+    let xs: Vec<f64> = pairs.iter().map(|p| p.0).collect();
     for (x, s, t) in pairs {
         r.emit(
             &mut rows,
             vec![
-                Value::Int(p.ids[s].cast_signed()),
-                Value::Int(p.ids[t].cast_signed()),
+                Value::Int(p.id(s).cast_signed()),
+                Value::Int(p.id(t).cast_signed()),
                 Value::Float(x),
             ],
         )?;
     }
-    let dist = distribution(&rows);
+    let dist = distribution(&xs);
     Ok(Output::Rows {
         rows,
         extra: vec![
@@ -641,11 +651,11 @@ fn pearson_raw(a: &[f64], b: &[f64]) -> f64 {
 }
 
 /// The properties and metrics of a KNN run.
-struct Props<'p> {
-    vectors: Vec<(&'p super::projection::Vectors, KnnMetric)>,
+struct Props {
+    vectors: Vec<(super::projection::Vectors, KnnMetric)>,
 }
 
-impl Props<'_> {
+impl Props {
     fn similarity(&self, u: usize, v: usize) -> f64 {
         let mut sum = 0.0;
         for (vs, m) in &self.vectors {
@@ -706,13 +716,13 @@ fn run_knn(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => knn(p, r))
 }
 
-fn knn<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn knn<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let cfg = r.cfg;
     let n = p.node_count();
     let names = cfg.props("nodeProperties");
     let mut vectors = Vec::new();
     for (i, (name, metric)) in names.iter().enumerate() {
-        let vs = &p.vectors[i];
+        let vs = p.vectors(i, r.mem)?;
         let m = match metric.as_deref() {
             None if vs.scalar => KnnMetric::Scalar,
             None | Some("COSINE") => KnnMetric::Cosine,
@@ -753,8 +763,10 @@ fn knn<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let max_iterations = cfg.int("maxIterations").cast_unsigned();
     let delta = cfg.float("deltaThreshold");
     let sched = r.sched;
-    r.mem.grow(
-        n * k * size_of::<Nb>() * 3 + n * 4 * k * size_of::<usize>() + sched.worker_count() * n * 8,
+    sched.reduce_workers(
+        r.mem,
+        n * k * size_of::<Nb>() * 3 + n * 4 * k * size_of::<usize>(),
+        n * 8,
     )?;
     // Initial samples.
     let targets_ref = &targets;
@@ -920,7 +932,8 @@ fn knn<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
         }
     }
     let cutoff = cfg.float("similarityCutoff");
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
+    let mut xs: Vec<f64> = Vec::new();
     let mut compared = 0u64;
     for v in 0..n {
         if sources_ok.as_ref().is_some_and(|f| !f[v]) {
@@ -929,18 +942,19 @@ fn knn<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
         compared += 1;
         for nb in &lists[v] {
             if nb.sim >= cutoff {
+                r.mem.push(&mut xs, nb.sim)?;
                 r.emit(
                     &mut rows,
                     vec![
-                        Value::Int(p.ids[v].cast_signed()),
-                        Value::Int(p.ids[nb.id].cast_signed()),
+                        Value::Int(p.id(v).cast_signed()),
+                        Value::Int(p.id(nb.id).cast_signed()),
                         Value::Float(nb.sim),
                     ],
                 )?;
             }
         }
     }
-    let dist = distribution(&rows);
+    let dist = distribution(&xs);
     let int = |x: u64| Value::Int(i64::try_from(x).unwrap_or(i64::MAX));
     Ok(Output::Rows {
         rows,

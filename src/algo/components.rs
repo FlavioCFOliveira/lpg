@@ -80,10 +80,13 @@ use std::sync::Arc;
 use petgraph::unionfind::UnionFind;
 
 use super::config::{Def, Key, NODE_WRITE, Ty};
+use super::derived::Derived;
 use super::kernels::{self, id_value};
-use super::projection::{Ix, Projection, with_projection};
-use super::{Entry, NODE_WRITE_COLUMNS, Output, Run, WriteKind};
+use super::mem::Mem;
+use super::projection::{DiskProjection, Ix, RunCsr, with_projection};
+use super::{Entry, NODE_WRITE_COLUMNS, OutRows, Output, Run, WriteKind};
 use crate::error::Error;
+use crate::storage::spill::array::Equal;
 use crate::types::Value;
 
 const WEIGHT: Key = Key::new("relationshipWeightProperty", Ty::Str, Def::Absent);
@@ -284,7 +287,7 @@ fn consecutive(ids: &[i64]) -> Vec<i64> {
 /// The `(nodeId, componentId)` rows of `ids` and the ComponentWrite
 /// summary values.
 fn component_rows<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     r: &mut Run<'_, '_>,
     ids: &[i64],
 ) -> Result<Output, Error> {
@@ -293,7 +296,7 @@ fn component_rows<I: Ix>(
     } else {
         ids.to_vec()
     };
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for (v, c) in ids.iter().enumerate() {
         r.emit(&mut rows, vec![id_value(p, v), Value::Int(*c)])?;
     }
@@ -316,7 +319,7 @@ fn run_wcc(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 /// The labels of ALG-083's rounds (module documentation) and the number
 /// of rounds.
 pub(crate) fn wcc_labels<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     r: &mut Run<'_, '_>,
     threshold: Option<f64>,
 ) -> Result<(Vec<usize>, usize), Error> {
@@ -341,14 +344,9 @@ pub(crate) fn wcc_labels<I: Ix>(
             let mut changed = false;
             for (o, v) in out.iter_mut().zip(range) {
                 let mut m = prev[v];
-                for i in p.fwd.row[v]..p.fwd.row[v + 1] {
-                    if keep(i) {
-                        m = m.min(prev[p.fwd.col[i].index()]);
-                    }
-                }
-                for j in p.rev.row[v]..p.rev.row[v + 1] {
-                    if keep(p.rev_slot[j]) {
-                        m = m.min(prev[p.rev.col[j].index()]);
+                for (t, slot) in p.forward(v).chain(p.reverse(v)) {
+                    if keep(slot) {
+                        m = m.min(prev[t.index()]);
                     }
                 }
                 changed |= m != prev[v];
@@ -380,7 +378,7 @@ pub(crate) fn wcc_labels<I: Ix>(
     Ok((labels, rounds))
 }
 
-fn wcc<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn wcc<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let weighted = r.cfg.has("relationshipWeightProperty");
     let threshold = weighted.then(|| r.cfg.float("threshold"));
     let (labels, rounds) = wcc_labels(p, r, threshold)?;
@@ -391,7 +389,7 @@ fn wcc<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let _ = rounds;
     let ids: Vec<i64> = if r.cfg.has("seedProperty") {
         let seed = |v: usize| {
-            let x = p.node_props[0][v];
+            let x = p.node_prop(0, v);
             (x.is_finite() && x >= 0.0).then_some(x as i64)
         };
         let max = (0..p.node_count()).filter_map(seed).max().unwrap_or(-1);
@@ -426,7 +424,7 @@ fn run_connected(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => connected(p, r))
 }
 
-fn connected<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn connected<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
     r.mem.grow(3 * n * size_of::<usize>())?;
     let mut uf = UnionFind::<usize>::new(n);
@@ -443,7 +441,7 @@ fn connected<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
         smallest[*c] = smallest[*c].min(v);
     }
     let ids: Vec<i64> = rep.iter().map(|c| smallest[*c] as i64).collect();
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for (v, c) in ids.iter().enumerate() {
         r.emit(&mut rows, vec![id_value(p, v), Value::Int(*c)])?;
     }
@@ -455,7 +453,7 @@ fn connected<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
 
 /// The strongly connected components of the projection, each labelled
 /// by its smallest node index, and the components themselves.
-fn scc_labels<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Vec<Vec<usize>>, Error> {
+fn scc_labels<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Vec<Vec<usize>>, Error> {
     let n = p.node_count();
     r.mem.grow(6 * n * size_of::<usize>())?;
     let mut comps: Vec<Vec<usize>> = petgraph::algo::tarjan_scc(p)
@@ -475,7 +473,7 @@ fn run_scc(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => scc(p, r))
 }
 
-fn scc<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn scc<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let comps = scc_labels(p, r)?;
     let mut ids = vec![0i64; p.node_count()];
     for c in &comps {
@@ -490,7 +488,7 @@ fn run_condensation(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => condensation(p, r))
 }
 
-fn condensation<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn condensation<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let comps = scc_labels(p, r)?;
     let n = p.node_count();
     let mut of = vec![0usize; n];
@@ -499,20 +497,25 @@ fn condensation<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output,
             of[*v] = i;
         }
     }
-    let mut succ: Vec<Vec<usize>> = vec![Vec::new(); comps.len()];
+    // The component edges, deduplicated through one sort keyed `a ‖ b`
+    // (design Q5 §5.6) instead of a list per component.
+    let mut succ = RunCsr::new(r.mem, comps.len(), false, Equal::Dedupe);
+    let mut seq = 0u64;
     for v in 0..n {
+        r.mem.st.tick()?;
         for (w, _) in p.out(v) {
             let (a, b) = (of[v], of[w.index()]);
             if a != b {
-                succ[a].push(b);
+                succ.push(r.mem, a, b, seq, 0)?;
+                seq += 1;
             }
         }
     }
-    let mut rows = Vec::new();
+    p.check()?;
+    let succ = Derived::new(succ.finish(r.mem)?, p.sticky_arc());
+    let mut rows = OutRows::new();
     for (i, c) in comps.iter().enumerate() {
-        let s = &mut succ[i];
-        s.sort_unstable();
-        s.dedup();
+        let s: Vec<usize> = succ.of(i).iter().collect();
         trace!("succ", "{i} {s:?}");
         let row = vec![
             Value::Int(i as i64),
@@ -556,7 +559,7 @@ pub(crate) fn biconnected_edges(s: &kernels::Simple) -> Vec<Vec<(usize, usize)>>
         time += 1;
         let mut stack: Vec<(usize, usize)> = vec![(root, 0)];
         while let Some(&mut (v, ref mut next)) = stack.last_mut() {
-            if let Some(&w) = s.of(v).get(*next) {
+            if let Some(w) = s.of(v).get(*next) {
                 *next += 1;
                 if w == parent[v] {
                     continue;
@@ -598,20 +601,20 @@ pub(crate) fn biconnected_edges(s: &kernels::Simple) -> Vec<Vec<(usize, usize)>>
     out
 }
 
-fn biconnected<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn biconnected<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let s = kernels::simple(p, r.mem)?;
     let n = p.node_count();
-    r.mem.grow(4 * n * size_of::<usize>() + s.col.len() * 16)?;
+    r.mem.grow(4 * n * size_of::<usize>() + s.entries() * 16)?;
     let comps = biconnected_edges(&s);
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for (i, comp) in comps.iter().enumerate() {
         for (a, b) in comp {
             r.emit(
                 &mut rows,
                 vec![
                     Value::Int(i as i64),
-                    Value::Node(p.ids[*a]),
-                    Value::Node(p.ids[*b]),
+                    Value::Node(p.id(*a)),
+                    Value::Node(p.id(*b)),
                 ],
             )?;
         }
@@ -635,9 +638,18 @@ pub(crate) struct LowLink {
 
 /// [`LowLink`] of `p`: the first edge from a node back to its parent is
 /// the tree edge; every other edge to a visited node is a back edge.
-pub(crate) fn low_link<I: Ix>(p: &Projection<I>) -> LowLink {
+///
+/// The sorted target lists are a derived CSR on disk (design Q5 §5.4);
+/// the five arrays are node state.
+///
+/// # Errors
+///
+/// As [`super::derived::sorted_edges`]; the projection's read errors.
+pub(crate) fn low_link<I: Ix>(p: &DiskProjection<I>, mem: &mut Mem<'_>) -> Result<LowLink, Error> {
     const NONE: usize = usize::MAX;
     let n = p.node_count();
+    let adj = super::derived::sorted_edges(p, mem)?;
+    mem.grow(5 * n * size_of::<usize>())?;
     let mut ll = LowLink {
         tin: vec![NONE; n],
         low: vec![NONE; n],
@@ -645,13 +657,6 @@ pub(crate) fn low_link<I: Ix>(p: &Projection<I>) -> LowLink {
         size: vec![1; n],
         root: vec![NONE; n],
     };
-    let adj: Vec<Vec<usize>> = (0..n)
-        .map(|v| {
-            let mut t: Vec<usize> = p.out(v).map(|(w, _)| w.index()).collect();
-            t.sort_unstable();
-            t
-        })
-        .collect();
     let mut time = 0;
     for start in 0..n {
         if ll.tin[start] != NONE {
@@ -664,7 +669,7 @@ pub(crate) fn low_link<I: Ix>(p: &Projection<I>) -> LowLink {
         // (node, next neighbour position, parent edge skipped)
         let mut stack: Vec<(usize, usize, bool)> = vec![(start, 0, false)];
         while let Some(&mut (v, ref mut next, ref mut skipped)) = stack.last_mut() {
-            if let Some(&w) = adj[v].get(*next) {
+            if let Some(w) = adj.of(v).get(*next) {
                 *next += 1;
                 if w == ll.parent[v] && !*skipped {
                     *skipped = true;
@@ -694,18 +699,18 @@ pub(crate) fn low_link<I: Ix>(p: &Projection<I>) -> LowLink {
             }
         }
     }
-    ll
+    adj.check()?;
+    Ok(ll)
 }
 
 fn run_articulation_points(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => articulation_points(p, r))
 }
 
-fn articulation_points<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn articulation_points<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
-    r.mem
-        .grow(6 * n * size_of::<usize>() + p.edge_ids.len() * 2 * size_of::<usize>())?;
-    let ll = low_link(p);
+    r.mem.grow(n * size_of::<usize>())?;
+    let ll = low_link(p, r.mem)?;
     // The pieces each node's removal leaves.
     let mut pieces: Vec<Vec<usize>> = vec![Vec::new(); n];
     for c in 0..n {
@@ -717,7 +722,7 @@ fn articulation_points<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<
             pieces[v].push(ll.size[c]);
         }
     }
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     let mut count = 0i64;
     for (v, piece) in pieces.iter_mut().enumerate() {
         let is_root = ll.root[v] == v;
@@ -765,12 +770,11 @@ fn run_bridges(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => bridges(p, r))
 }
 
-fn bridges<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn bridges<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
-    r.mem
-        .grow(6 * n * size_of::<usize>() + p.edge_ids.len() * 2 * size_of::<usize>())?;
-    let ll = low_link(p);
-    let mut rows = Vec::new();
+    r.mem.grow(n * size_of::<usize>())?;
+    let ll = low_link(p, r.mem)?;
+    let mut rows = OutRows::new();
     for c in 0..n {
         let v = ll.parent[c];
         if v == usize::MAX || ll.low[c] <= ll.tin[v] {
@@ -799,7 +803,7 @@ fn run_kcore(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 /// ALG-093's core values (module documentation) and its number of
 /// peeling rounds.
 pub(crate) fn core_values<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     r: &mut Run<'_, '_>,
 ) -> Result<(Vec<usize>, usize), Error> {
     const NONE: usize = usize::MAX;
@@ -872,14 +876,14 @@ pub(crate) fn core_values<I: Ix>(
     Ok((core, rounds))
 }
 
-fn kcore<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn kcore<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let (core, rounds) = core_values(p, r)?;
     #[cfg(test)]
     if let Some(k) = &r.sched.probe {
         super::sched::probe::record_rounds(k, "kcore", rounds);
     }
     let _ = rounds;
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for (v, c) in core.iter().enumerate() {
         r.emit(&mut rows, vec![id_value(p, v), Value::Int(*c as i64)])?;
     }

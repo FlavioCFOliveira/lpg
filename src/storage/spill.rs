@@ -195,6 +195,16 @@ impl SpillDir {
     /// [`Error::Io`]: `AlreadyExists` for a name collision in `tmp/`,
     /// ENOSPC, or any other error of the storage.
     pub(crate) fn create(&mut self) -> Result<SpillFile> {
+        self.create_suffixed("")
+    }
+
+    /// Creates the next spill file, its name followed by `-<suffix>` when
+    /// `suffix` is not empty (`proj-<n>-<array>`, TS-05 Names).
+    ///
+    /// # Errors
+    ///
+    /// As [`SpillDir::create`].
+    pub(crate) fn create_suffixed(&mut self, suffix: &str) -> Result<SpillFile> {
         let (name, replace) = match &mut self.names {
             // Relaxed: the counter only has to hand out each value once,
             // which every atomic read-modify-write guarantees.
@@ -209,6 +219,11 @@ impl SpillDir {
                 *next += 1;
                 (format!("{prefix}-{}", *next - 1), true)
             }
+        };
+        let name = if suffix.is_empty() {
+            name
+        } else {
+            format!("{name}-{suffix}")
         };
         let path = self.dir.join(name);
         let file = match self.storage.create(&path) {
@@ -1304,8 +1319,11 @@ impl RowSpool {
             }
             // The buffer doubles. A buffer of the write size stays granted
             // beside it, so that the switch to a file needs no more memory.
+            // While it moves, the old buffer and the new one are both held
+            // (rmp #95: the allocation counter measures the copy).
             let target = (buf.len() + need).max(2 * buf.capacity()).max(BLOCK);
-            let more = ((target + WRITE_BUFFER) as u64).saturating_sub(self.granted);
+            let more =
+                ((target + buf.capacity() + WRITE_BUFFER) as u64).saturating_sub(self.granted);
             if more == 0 || b.try_grow(more)? {
                 self.granted += more;
                 buf.reserve_exact(target - buf.len());
@@ -1850,5 +1868,6 @@ impl MapCursor<'_> {
     }
 }
 
+pub(crate) mod array;
 #[cfg(test)]
 pub(crate) mod tests;

@@ -18,6 +18,12 @@
 //!   writing the next one, so round *k* reads only round *k*−1.
 //! * **Randomness.** Block *b* draws from `ChaCha8Rng::seed_from_u64(seed)`
 //!   after `set_stream(b)` ([`rng`]).
+//! * **Spooled blocks** ([`Sched::map_spooled`], rmp #94). An entry whose
+//!   blocks produce rows of unbounded size writes each block's rows to a
+//!   spool of its own ([`BlockRows`]); the blocks run in rounds of
+//!   `workers` blocks, and after each round their spools are appended to
+//!   the run's output in block order, so the row order does not depend on
+//!   completion order (design Q6 of M-S8Q).
 //! * **Cancellation.** Before each block a worker runs the statement's
 //!   status check; the first failure stops every worker at its next block
 //!   and becomes the run's error.
@@ -33,9 +39,13 @@ use std::ops::Range;
 use rand::SeedableRng;
 use rand::rngs::ChaCha8Rng;
 
+use super::OutRows;
+use super::mem::Mem;
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::exec::Check;
+use crate::storage::spill::{Budget, OP_KIND, RowSpool};
+use crate::types::Value;
 // `std` directly, not `crate::sync`: no model checker runs the
 // scheduler, whose threads are `std::thread::scope` threads.
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -59,12 +69,12 @@ pub(crate) fn rng(seed: u64, block: usize) -> ChaCha8Rng {
 }
 
 /// The scheduler of one run (module documentation).
-#[derive(Clone)]
 pub(crate) struct Sched {
     n: usize,
     size: usize,
     blocks: usize,
-    workers: usize,
+    /// Lowered by [`Sched::reduce_workers`] (design Q5 §5.5).
+    workers: AtomicUsize,
     concurrency: usize,
     parallel: bool,
     check: Option<Check>,
@@ -73,13 +83,29 @@ pub(crate) struct Sched {
     pub(crate) probe: Option<String>,
 }
 
+impl Clone for Sched {
+    fn clone(&self) -> Sched {
+        Sched {
+            n: self.n,
+            size: self.size,
+            blocks: self.blocks,
+            workers: AtomicUsize::new(self.worker_count()),
+            concurrency: self.concurrency,
+            parallel: self.parallel,
+            check: self.check.clone(),
+            #[cfg(test)]
+            probe: self.probe.clone(),
+        }
+    }
+}
+
 impl std::fmt::Debug for Sched {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Sched")
             .field("n", &self.n)
             .field("size", &self.size)
             .field("blocks", &self.blocks)
-            .field("workers", &self.workers)
+            .field("workers", &self.worker_count())
             .finish_non_exhaustive()
     }
 }
@@ -100,7 +126,7 @@ impl Sched {
             n,
             size,
             blocks,
-            workers,
+            workers: AtomicUsize::new(workers),
             concurrency,
             parallel,
             check,
@@ -114,11 +140,15 @@ impl Sched {
     /// same `concurrency`, status check and probe key.
     #[must_use]
     pub(crate) fn resized(&self, n: usize) -> Sched {
-        Sched {
+        let s = Sched {
             #[cfg(test)]
             probe: self.probe.clone(),
             ..Sched::new(n, self.concurrency, self.parallel, self.check.clone())
-        }
+        };
+        // A reduced worker count stays reduced.
+        let k = s.worker_count().min(self.worker_count());
+        s.workers.store(k, Ordering::Relaxed);
+        s
     }
 
     /// The number of blocks.
@@ -130,13 +160,38 @@ impl Sched {
     /// The number of workers a call starts.
     #[cfg(test)]
     pub(crate) fn workers(&self) -> usize {
-        self.workers
+        self.worker_count()
     }
 
     /// The number of workers a call starts, for the memory a run
     /// reserves per worker.
     pub(crate) fn worker_count(&self) -> usize {
-        self.workers
+        // Relaxed: set before the run's workers start, by the thread that
+        // starts them.
+        self.workers.load(Ordering::Relaxed)
+    }
+
+    /// Reserves `shared` bytes plus `per_worker` bytes for each worker,
+    /// lowering the number of workers down to one while the memory refuses
+    /// (design Q5 §5.5 of M-S8Q). Results do not change: blocks depend on
+    /// the node count only (module documentation).
+    ///
+    /// # Errors
+    ///
+    /// As [`Mem::grow`], with one worker.
+    pub(crate) fn reduce_workers(
+        &self,
+        mem: &mut Mem<'_>,
+        shared: usize,
+        per_worker: usize,
+    ) -> Result<(), Error> {
+        let mut k = self.worker_count();
+        while k > 1 && !mem.fits(shared.saturating_add(k.saturating_mul(per_worker))) {
+            k -= 1;
+        }
+        mem.grow(shared.saturating_add(k.saturating_mul(per_worker)))?;
+        self.workers.store(k, Ordering::Relaxed);
+        Ok(())
     }
 
     /// The node indexes of block `b`.
@@ -213,7 +268,7 @@ impl Sched {
     ) -> Result<(), Error> {
         let mut start = 0;
         while start < self.blocks {
-            let end = (start + self.workers).min(self.blocks);
+            let end = (start + self.worker_count()).min(self.blocks);
             let results: Vec<Mutex<Option<R>>> = (start..end).map(|_| Mutex::new(None)).collect();
             self.run(start..end, |b| {
                 let r = f(b, self.range(b));
@@ -236,6 +291,66 @@ impl Sched {
 
     /// Runs block body `f` for every block of `blocks` on the run's
     /// workers (module documentation).
+    /// Runs `f` on every block with the block's own row spool
+    /// ([`BlockRows`]) and appends the spools to `out` in block order
+    /// (module documentation). A block's spool may hold up to Q_op /
+    /// `workers` bytes in memory, reserved from the memory cap, before it
+    /// writes to a spill file of `tmp/`.
+    ///
+    /// # Errors
+    ///
+    /// The first error of a block, in block order; as [`Sched::fold`]; the
+    /// spools' storage and memory errors.
+    pub(crate) fn map_spooled(
+        &self,
+        mem: &mut Mem<'_>,
+        out: &mut OutRows,
+        f: impl Fn(usize, Range<usize>, &mut BlockRows) -> Result<(), Error> + Sync,
+    ) -> Result<(), Error> {
+        let quota = {
+            let cx = crate::query::exec::Cx {
+                tx: &mut *mem.tx,
+                st: &mut *mem.st,
+            };
+            crate::query::exec::Workspace::quota(&cx)
+        };
+        let limit = quota / self.worker_count().max(1) as u64;
+        let mut start = 0;
+        while start < self.blocks {
+            let end = (start + self.worker_count()).min(self.blocks);
+            let mut slots: Vec<Mutex<Option<Result<BlockRows, Error>>>> = Vec::new();
+            for _ in start..end {
+                let res = mem.tx.engine().core().pool.reserve(0)?;
+                slots.push(Mutex::new(Some(Ok(BlockRows {
+                    spool: RowSpool::new(mem.tx.engine().spill_dir(OP_KIND)),
+                    budget: BlockBudget {
+                        res,
+                        limit,
+                        used: 0,
+                    },
+                    buf: Vec::new(),
+                }))));
+            }
+            self.run(start..end, |b| {
+                let mut slot = slots[b - start]
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(Ok(mut rows)) = slot.take() {
+                    *slot = Some(f(b, self.range(b), &mut rows).map(|()| rows));
+                }
+            })?;
+            for m in slots {
+                let rows = m
+                    .into_inner()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .expect("every block ran")?;
+                out.append(mem, rows)?;
+            }
+            start = end;
+        }
+        Ok(())
+    }
+
     fn run(&self, blocks: Range<usize>, f: impl Fn(usize) + Sync) -> Result<(), Error> {
         let first = blocks.start;
         let last = blocks.end;
@@ -274,7 +389,7 @@ impl Sched {
         let key = self.probe.as_deref();
         #[cfg(not(test))]
         let key = None;
-        let k = self.workers.min(last - first).max(1);
+        let k = self.worker_count().min(last - first).max(1);
         if let Err(e) = workers(k, key, body) {
             fail(e);
         }
@@ -282,6 +397,60 @@ impl Sched {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+}
+
+/// The rows of one block of [`Sched::map_spooled`]: a [`RowSpool`] whose
+/// memory is a reservation of the memory cap bounded per block.
+pub(crate) struct BlockRows {
+    pub(crate) spool: RowSpool,
+    pub(crate) budget: BlockBudget,
+    buf: Vec<u8>,
+}
+
+impl BlockRows {
+    /// Appends `row`.
+    ///
+    /// # Errors
+    ///
+    /// The spool's storage errors (ENOSPC included); 51N72 when the cap
+    /// refuses the spool's minimum.
+    pub(crate) fn emit(&mut self, row: &[Value]) -> Result<(), Error> {
+        self.buf.clear();
+        crate::types::record::encode_row(row, &mut self.buf)
+            .map_err(|_| crate::query::expr::internal("an algorithm row too large to spool"))?;
+        Ok(self.spool.push(&self.buf, &mut self.budget)?)
+    }
+}
+
+/// The budget of one block's spool: a reservation of the memory cap that
+/// grants up to `limit` bytes, then refuses so that the spool writes to its
+/// file; its minimum is granted past `limit` while the cap allows it.
+#[derive(Debug)]
+pub(crate) struct BlockBudget {
+    res: crate::storage::memory::Reservation,
+    limit: u64,
+    used: u64,
+}
+
+impl Budget for BlockBudget {
+    type Error = crate::storage::error::Error;
+
+    fn try_grow(&mut self, bytes: u64) -> Result<bool, Self::Error> {
+        let t = self.used.saturating_add(bytes);
+        if t > self.limit || !self.res.try_extend(bytes) {
+            return Ok(false);
+        }
+        self.used = t;
+        Ok(true)
+    }
+
+    fn must_grow(&mut self, bytes: u64) -> Result<(), Self::Error> {
+        if !self.res.try_extend(bytes) {
+            return Err(crate::storage::error::Error::MemoryLimit { requested: bytes });
+        }
+        self.used = self.used.saturating_add(bytes);
+        Ok(())
     }
 }
 
@@ -301,6 +470,8 @@ pub(crate) fn workers(
     let seen = probe::Scope::default();
     #[cfg(test)]
     let sink = super::trace::current();
+    #[cfg(test)]
+    let heap = std::sync::atomic::AtomicU64::new(0);
     #[cfg(not(test))]
     let _ = key;
     std::thread::scope(|s| {
@@ -310,21 +481,47 @@ pub(crate) fn workers(
             let seen = &seen;
             #[cfg(test)]
             let sink = sink.clone();
-            std::thread::Builder::new()
-                .name(format!("lpg-algo-{w}"))
-                .spawn_scoped(s, move || {
-                    #[cfg(test)]
-                    seen.enter();
-                    #[cfg(test)]
-                    super::trace::adopt(sink);
-                    body(w);
-                })
-                .map_err(|_| {
-                    Error::new(
-                        codes::C50N00,
-                        "internal error: an algorithm worker thread could not start",
-                    )
-                })?;
+            #[cfg(test)]
+            let heap = &heap;
+            let spawned = {
+                let spawn = || {
+                    std::thread::Builder::new()
+                        .name(format!("lpg-algo-{w}"))
+                        .spawn_scoped(s, move || {
+                            #[cfg(test)]
+                            seen.enter();
+                            #[cfg(test)]
+                            super::trace::adopt(sink);
+                            // The worker's heap peak (rmp #95 acceptance: a run's
+                            // reservation covers its heap growth, every thread).
+                            #[cfg(test)]
+                            {
+                                let info = allocation_counter::measure(|| body(w));
+                                heap.fetch_add(info.bytes_max, Ordering::Relaxed);
+                            }
+                            #[cfg(not(test))]
+                            body(w);
+                        })
+                        .map_err(|_| {
+                            Error::new(
+                                codes::C50N00,
+                                "internal error: an algorithm worker thread could not start",
+                            )
+                        })
+                };
+                // The thread's bookkeeping is allocated here and freed by the
+                // thread itself; counted here it would never be returned
+                // (the allocation counter is per thread).
+                #[cfg(test)]
+                {
+                    let mut out = None;
+                    allocation_counter::opt_out(|| out = Some(spawn()));
+                    out.expect("the spawn ran")
+                }
+                #[cfg(not(test))]
+                spawn()
+            };
+            spawned?;
         }
         Ok::<(), Error>(())
     })?;
@@ -332,6 +529,8 @@ pub(crate) fn workers(
     if let Some(key) = key {
         probe::record(key, seen.count());
     }
+    #[cfg(test)]
+    probe::WORKER_HEAP.with(|c| c.set(c.get().max(heap.into_inner())));
     Ok(())
 }
 
@@ -347,6 +546,17 @@ pub(crate) mod probe {
     use std::thread::ThreadId;
 
     static COUNTS: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
+    thread_local! {
+        /// The largest sum of the worker threads' heap peaks over the
+        /// calls this thread made since [`take_worker_heap`] (rmp #95).
+        pub(crate) static WORKER_HEAP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The largest worker heap sum since the last call, which resets it.
+    pub(crate) fn take_worker_heap() -> u64 {
+        WORKER_HEAP.with(|c| c.replace(0))
+    }
 
     /// The threads seen by one call.
     #[derive(Default)]

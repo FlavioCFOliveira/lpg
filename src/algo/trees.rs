@@ -84,8 +84,8 @@
 
 use super::config::{Def, Key, REL_WRITE, Ty, WRITE_PROPERTY};
 use super::kernels::{self, IndexedHeap, NONE, id_value, node_index};
-use super::projection::{Ix, Orientation, Projection, with_projection};
-use super::{Entry, Output, Run, WriteKind};
+use super::projection::{DiskProjection, Ix, Orientation, with_projection};
+use super::{Entry, OutRows, Output, Run, WriteKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::types::Value;
@@ -248,7 +248,7 @@ fn maximise(r: &Run<'_, '_>) -> bool {
 }
 
 /// The edges of `v` in GDS's adjacency order: by target, then edge.
-fn sorted_out<I: Ix>(p: &Projection<I>, v: usize) -> Vec<(usize, usize)> {
+fn sorted_out<I: Ix>(p: &DiskProjection<I>, v: usize) -> Vec<(usize, usize)> {
     let mut out: Vec<(usize, usize)> = p.out(v).map(|(t, slot)| (t.index(), slot)).collect();
     out.sort_unstable();
     out
@@ -256,7 +256,7 @@ fn sorted_out<I: Ix>(p: &Projection<I>, v: usize) -> Vec<(usize, usize)> {
 
 /// Prim's algorithm from `source` (module documentation), on an
 /// [`IndexedHeap`] with decrease-key over the edges by target.
-pub(crate) fn prim<I: Ix>(p: &Projection<I>, source: usize, weighted: bool, max: bool) -> Tree {
+pub(crate) fn prim<I: Ix>(p: &DiskProjection<I>, source: usize, weighted: bool, max: bool) -> Tree {
     let n = p.node_count();
     let mut t = Tree {
         parent: vec![NONE; n],
@@ -300,12 +300,12 @@ pub(crate) fn prim<I: Ix>(p: &Projection<I>, source: usize, weighted: bool, max:
 /// The rows of `tree`: each node with its parent and edge weight, in
 /// index order; the root's row only in the stream mode.
 fn tree_rows<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     r: &mut Run<'_, '_>,
     tree: &Tree,
     with_root: bool,
-) -> Result<(Vec<Vec<Value>>, f64, usize), Error> {
-    let mut rows = Vec::new();
+) -> Result<(OutRows, f64, usize), Error> {
+    let mut rows = OutRows::new();
     let mut total = 0.0;
     let mut count = 0;
     for v in 0..p.node_count() {
@@ -336,11 +336,11 @@ fn run_spanning_tree(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => spanning_tree(p, r))
 }
 
-fn spanning_tree<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn spanning_tree<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let source = node_index(p, r.cfg.get("sourceNode"), "sourceNode")?;
     let n = p.node_count();
     r.mem
-        .grow(n * (4 * size_of::<usize>() + 2 * size_of::<f64>()) + p.edge_ids.len() * 32)?;
+        .grow(n * (4 * size_of::<usize>() + 2 * size_of::<f64>()) + p.edge_count() * 32)?;
     let tree = prim(
         p,
         source,
@@ -472,16 +472,16 @@ pub(crate) fn k_tree(mst: &Tree, source: usize, k: usize, max: bool) -> (Vec<boo
     (included, root)
 }
 
-fn k_spanning_tree<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn k_spanning_tree<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let source = node_index(p, r.cfg.get("sourceNode"), "sourceNode")?;
     let k = usize::try_from(r.cfg.int("k")).unwrap_or(usize::MAX);
     let n = p.node_count();
     r.mem
-        .grow(n * (9 * size_of::<usize>() + 3 * size_of::<f64>()) + p.edge_ids.len() * 32)?;
+        .grow(n * (9 * size_of::<usize>() + 3 * size_of::<f64>()) + p.edge_count() * 32)?;
     let max = maximise(r);
     let mst = prim(p, source, r.cfg.has("relationshipWeightProperty"), max);
     let (included, root) = k_tree(&mst, source, k, max);
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for (v, inside) in included.iter().enumerate() {
         let value = if *inside { root } else { v };
         r.emit(&mut rows, vec![id_value(p, v), id_value(p, value)])?;
@@ -578,7 +578,10 @@ fn run_count_spanning_trees(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => count_spanning_trees(p, r))
 }
 
-fn count_spanning_trees<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn count_spanning_trees<I: Ix>(
+    p: &DiskProjection<I>,
+    r: &mut Run<'_, '_>,
+) -> Result<Output, Error> {
     let n = p.node_count();
     let root = if r.cfg.has("rootNode") {
         node_index(p, r.cfg.get("rootNode"), "rootNode")?
@@ -621,7 +624,7 @@ fn count_spanning_trees<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result
             )
         })?
     };
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     r.emit(&mut rows, vec![Value::Int(count)])?;
     Ok(Output::Rows {
         rows,
@@ -646,7 +649,7 @@ fn better(a: Dist, b: Dist) -> bool {
 
 /// ALG-153's tree (module documentation) and its number of rounds.
 pub(crate) fn steiner_tree<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     r: &mut Run<'_, '_>,
     source: usize,
     targets: &[usize],
@@ -753,7 +756,7 @@ pub(crate) fn steiner_tree<I: Ix>(
 /// GDS's simple rerouting, then the cut of branches without a target
 /// (module documentation).
 fn reroute_tree<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     tree: &mut Tree,
     source: usize,
     is_target: &[bool],
@@ -821,7 +824,7 @@ fn reroute_tree<I: Ix>(
     }
 }
 
-fn steiner<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn steiner<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let source = node_index(p, r.cfg.get("sourceNode"), "sourceNode")?;
     let mut targets = Vec::new();
     for id in r.cfg.nodes("targetNodes") {
@@ -1131,15 +1134,15 @@ pub(crate) fn strong_pruning(
     out
 }
 
-fn prize_steiner<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn prize_steiner<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
     let weighted = r.cfg.has("relationshipWeightProperty");
     let mut edges: Vec<(usize, usize, f64)> = Vec::new();
     r.mem
-        .grow(n * (12 * size_of::<usize>() + 4 * size_of::<f64>()) + p.edge_ids.len() * 64)?;
+        .grow(n * (12 * size_of::<usize>() + 4 * size_of::<f64>()) + p.edge_count() * 64)?;
     for u in 0..n {
-        for slot in p.fwd.row[u]..p.fwd.row[u + 1] {
-            let v = p.fwd.col[slot].index();
+        for (v, slot) in p.forward(u) {
+            let v = v.index();
             if u != v {
                 edges.push((u.max(v), u.min(v), kernels::cost(p, weighted, slot)));
             }
@@ -1147,7 +1150,7 @@ fn prize_steiner<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output
     }
     // GDS's edge order: by the larger end, then adjacency order.
     edges.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-    let prizes = &p.node_props[0];
+    let prizes = &p.node_values(0, r.mem)?;
     let (members, tree_edges) = gw_growth(prizes, &edges);
     r.mem.check_now()?;
     let tree = strong_pruning(prizes, &edges, &members, &tree_edges);

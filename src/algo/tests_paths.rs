@@ -1982,10 +1982,10 @@ fn worker_counts_of_the_family() {
     });
 }
 
-/// rmp #64 (FR-LIM-001): ALG-028 and ALG-031 on a graph whose output
-/// exceeds a small transaction memory limit fail with 51N73 and abort the
-/// transaction; with a larger limit they succeed and their rows exceed the
-/// small one; the accountant's peak never exceeds the cap.
+/// rmp #64, #94 (FR-LIM-001): ALG-028, whose rows exceed a small
+/// transaction memory limit, and ALG-031 return every row under that
+/// limit, because their rows are spooled to `tmp/` (design Q4 of M-S8Q);
+/// the accountant's peak never exceeds the cap.
 #[test]
 fn exponential_outputs_respect_the_memory_cap() {
     current(async {
@@ -2040,12 +2040,20 @@ fn exponential_outputs_respect_the_memory_cap() {
                 base.clone(),
             ),
         ];
-        let small = 1 << 19;
+        // Above the run's fixed reservations (the 128 KiB chunks of the
+        // build's sorts, the spool and the run, TS-20 Memory) and the
+        // spool's headroom, below the rows of ALG-028.
+        let small = 5 << 19;
         for (proc, args, config) in &calls {
             let ok = l.once(proc, args, config.clone()).await;
             assert_eq!(ok.len(), 4_096, "{proc}");
             let bytes: u64 = ok.iter().map(|r| crate::query::exec::row_bytes(r)).sum();
-            assert!(bytes > small, "{proc}: {bytes} bytes of rows");
+            // ALG-028's rows exceed the limit; ALG-031's are checked under it
+            // the same way.
+            assert!(
+                *proc != "gds.allShortestPathsBetweenNodes.stream" || bytes > small,
+                "{proc}: {bytes} bytes of rows"
+            );
             let mut limits = l.f.s.limits();
             limits.memory = Some(small);
             l.f.s.set_limits(limits);
@@ -2058,25 +2066,18 @@ fn exponential_outputs_respect_the_memory_cap() {
             }
             ps.insert("c".into(), config.clone());
             list.push("$c".into());
-            let e = match tx
-                .execute(&format!("CALL {proc}({})", list.join(", ")), ps)
-                .await
-            {
-                Err(e) => e,
-                Ok(st) => drain(st).await.expect_err("over the limit"),
-            };
-            assert_eq!(e.code(), "51N73", "{proc}: {e}");
-            let e2 = tx
-                .execute("MATCH (n) RETURN n", Parameters::new())
-                .await
-                .unwrap_err();
-            assert_eq!(e2.code(), "25N05");
+            let got = drain(
+                tx.execute(&format!("CALL {proc}({})", list.join(", ")), ps)
+                    .await
+                    .unwrap_or_else(|e| panic!("{proc}: {e}")),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{proc} under {small} B: {e}"));
+            assert_eq!(first_difference(&ok, &got), None, "{proc}");
             let _ = tx.rollback().await;
             limits.memory = None;
             l.f.s.set_limits(limits);
-            eprintln!(
-                "LAB {proc}: 4 096 rows, {bytes} B of rows; a {small} B limit fails with 51N73"
-            );
+            eprintln!("LAB {proc}: 4 096 rows, {bytes} B of rows, spooled under a {small} B limit");
         }
         let engine = l.f.db.engine_handle();
         let acc = engine.accountant();

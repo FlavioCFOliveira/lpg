@@ -49,8 +49,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::kernels::{self, id_value, node_index};
-use super::projection::{Ix, Projection, with_projection};
-use super::{Arg, ArgDefault, Entry, Output, Run};
+use super::projection::{DiskProjection, Ix, with_projection};
+use super::{Arg, ArgDefault, Entry, OutRows, Output, Run};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::types::Value;
@@ -115,7 +115,7 @@ fn run_cycles(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 /// of the component, and the edges that are not tree edges, as sorted
 /// pairs.
 fn spanning_tree<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     root: usize,
     visited: &mut [bool],
     parent: &mut [usize],
@@ -211,9 +211,13 @@ fn combine(mask: u64, fundamentals: &[Vec<usize>]) -> Option<Vec<usize>> {
     (seen.len() == adj.len() && cycle.len() > 2).then_some(cycle)
 }
 
-fn cycles<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn cycles<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
-    r.mem.grow(4 * n * size_of::<usize>())?;
+    // Class C (design Q5 §5.6): the non-tree edge set and the pair map
+    // hold up to one entry per edge (a B-tree entry with its share of a
+    // node: 64 bytes), reserved before the search.
+    r.mem
+        .grow(4 * n * size_of::<usize>() + p.edge_count() * 64)?;
     let mut visited = vec![false; n];
     let mut parent = vec![kernels::NONE; n];
     let mut depth = vec![0usize; n];
@@ -247,8 +251,9 @@ fn cycles<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error
             }
             if let Some(c) = combine(mask, &fundamentals) {
                 trace!("cycle", "{mask} {c:?}");
-                r.mem.grow(c.len() * size_of::<usize>())?;
-                found.push(c);
+                // The cycle's buffer and its vector header (rmp #95).
+                r.mem.grow((c.capacity() + 3) * size_of::<usize>())?;
+                r.mem.push(&mut found, c)?;
             }
         }
     }
@@ -271,12 +276,12 @@ fn cycles<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error
             found.push(vec![a, b]);
         }
     }
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for (id, c) in found.iter().enumerate() {
         for v in c {
             r.emit(
                 &mut rows,
-                vec![Value::Int(id as i64), Value::Node(p.ids[*v])],
+                vec![Value::Int(id as i64), Value::Node(p.id(*v))],
             )?;
         }
     }
@@ -296,16 +301,17 @@ enum Task {
     Unblock(usize),
 }
 
-fn circuits<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn circuits<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
-    r.mem
-        .grow(4 * n * size_of::<usize>() + p.edge_ids.len() * size_of::<usize>())?;
-    let succ: Vec<Vec<usize>> = (0..n).map(|v| kernels::targets(p, v)).collect();
-    let mut rows = Vec::new();
+    // The sorted successor lists on disk (design Q5 §5.4); `blocked`,
+    // `is_pred` and the path in memory.
+    let succ = super::derived::targets(p, r.mem)?;
+    r.mem.grow(4 * n * size_of::<usize>())?;
+    let mut rows = OutRows::new();
     let mut blocked = vec![false; n];
     let mut steps = 0usize;
     for s in 0..n {
-        let is_pred: Vec<bool> = (0..n).map(|x| succ[x].binary_search(&s).is_ok()).collect();
+        let is_pred: Vec<bool> = (0..n).map(|x| succ.of(x).contains(s)).collect();
         let mut path: Vec<usize> = Vec::new();
         let mut tasks = vec![Task::Search(s)];
         while let Some(task) = tasks.pop() {
@@ -332,7 +338,7 @@ fn circuits<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Err
                         ];
                         r.emit(&mut rows, row)?;
                     }
-                    for &w in &succ[v] {
+                    for w in succ.of(v) {
                         if w > s && !blocked[w] {
                             tasks.push(Task::Search(w));
                         }
@@ -366,21 +372,18 @@ pub(crate) fn metres(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
 }
 
 /// The distance matrix of the projected nodes `points`.
-fn distances<I: Ix>(p: &Projection<I>, points: &[usize]) -> Result<Vec<Vec<f64>>, Error> {
-    let (lat, lng) = (&p.node_props[0], &p.node_props[1]);
-    if points.iter().any(|v| lat[*v].is_nan() || lng[*v].is_nan()) {
+fn distances<I: Ix>(p: &DiskProjection<I>, points: &[usize]) -> Result<Vec<Vec<f64>>, Error> {
+    let lat: Vec<f64> = points.iter().map(|v| p.node_prop(0, *v)).collect();
+    let lng: Vec<f64> = points.iter().map(|v| p.node_prop(1, *v)).collect();
+    p.check()?;
+    if lat.iter().chain(&lng).any(|x| x.is_nan()) {
         return Err(invalid("every point needs a numeric lat and lng property"));
     }
     let k = points.len();
     let mut dm = vec![vec![0.0; k]; k];
     for i in 0..k {
         for j in i + 1..k {
-            let d = metres(
-                lat[points[i]],
-                lng[points[i]],
-                lat[points[j]],
-                lng[points[j]],
-            );
+            let d = metres(lat[i], lng[i], lat[j], lng[j]);
             dm[i][j] = d;
             dm[j][i] = d;
         }
@@ -392,7 +395,7 @@ fn run_tsp(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => tsp(p, r))
 }
 
-fn tsp<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn tsp<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let points: Vec<usize> = match &r.args[0] {
         Value::List(l) => l
             .iter()
@@ -429,13 +432,13 @@ fn tsp<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
         "greedy" => greedy(&dm),
         _ => christofides(&dm),
     };
-    let node = |i: usize| Value::Node(p.ids[points[i]]);
+    let node = |i: usize| Value::Node(p.id(points[i]));
     let sources: Vec<Value> = order[..order.len().saturating_sub(1)]
         .iter()
         .map(|i| node(*i))
         .collect();
     let destinations: Vec<Value> = order.iter().skip(1).map(|i| node(*i)).collect();
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     r.emit(
         &mut rows,
         vec![
@@ -673,7 +676,7 @@ pub(crate) fn savings(dm: &[Vec<f64>], vehicles: usize) -> Vec<Vec<usize>> {
     let k = dm.len();
     let mut routes: Vec<Option<Vec<usize>>> = (0..k).map(|i| (i > 0).then(|| vec![i])).collect();
     let mut of: Vec<usize> = (0..k).collect();
-    let mut s: Vec<(f64, usize, usize)> = Vec::new();
+    let mut s: Vec<(f64, usize, usize)> = Vec::with_capacity(k * k.saturating_sub(1) / 2);
     for i in 1..k {
         for j in i + 1..k {
             s.push((dm[0][i] + dm[0][j] - dm[i][j], i, j));
@@ -732,7 +735,7 @@ pub(crate) fn savings(dm: &[Vec<f64>], vehicles: usize) -> Vec<Vec<usize>> {
     out
 }
 
-fn vrp<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn vrp<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let depot = node_index(p, &r.args[0], "depot_node")?;
     let vehicles = match &r.args[1] {
         Value::Null => 1,
@@ -746,21 +749,26 @@ fn vrp<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
         }
     };
     let n = p.node_count();
-    r.mem.grow(n.saturating_mul(n).saturating_mul(16))?;
+    // Class C (design Q5 §5.6): the distance matrix (8 B per pair), the
+    // savings list (24 B per unordered pair) and the scratch of its stable
+    // sort (up to the list's length), measured by `algo::mem_check`
+    // (rmp #95).
+    r.mem
+        .grow(n.saturating_mul(n).saturating_mul(32) + n * 64)?;
     // Index 0 is the depot, then the other nodes in index order.
     let mut points = vec![depot];
     points.extend((0..n).filter(|v| *v != depot));
     let dm = distances(p, &points)?;
     let routes = savings(&dm, vehicles);
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for route in routes {
         let mut prev = 0;
         for v in route.iter().chain(std::iter::once(&0)) {
             r.emit(
                 &mut rows,
                 vec![
-                    Value::Node(p.ids[points[prev]]),
-                    Value::Node(p.ids[points[*v]]),
+                    Value::Node(p.id(points[prev])),
+                    Value::Node(p.id(points[*v])),
                 ],
             )?;
             prev = *v;

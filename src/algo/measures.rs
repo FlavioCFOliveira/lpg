@@ -57,8 +57,8 @@ use nalgebra::DMatrix;
 
 use super::config::{Def, Key, Ty};
 use super::kernels::{self, Simple, id_value};
-use super::projection::{Ix, Orientation, Projection, with_projection};
-use super::{Entry, Output, Run};
+use super::projection::{DiskProjection, Ix, Orientation, with_projection};
+use super::{Entry, OutRows, Output, Run};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::types::Value;
@@ -172,7 +172,7 @@ pub(crate) const LAPLACIAN: Entry = Entry {
 
 /// The nodes whose projected degree exceeds `maxDegree`, and fails on a
 /// `labelFilter` (not supported: its GDS semantics are unverified).
-fn excluded<I: Ix>(p: &Projection<I>, r: &Run<'_, '_>) -> Result<Vec<bool>, Error> {
+fn excluded<I: Ix>(p: &DiskProjection<I>, r: &Run<'_, '_>) -> Result<Vec<bool>, Error> {
     if !r.cfg.names("labelFilter").is_empty() {
         return Err(Error::new(
             codes::C22N11,
@@ -200,16 +200,16 @@ fn triangle_counts(s: &Simple, ex: &[bool], r: &mut Run<'_, '_>) -> Result<Vec<i
             #[cfg(test)]
             let mut each = Vec::new();
             for w in nv {
-                if ex[*w] {
+                if ex[w] {
                     continue;
                 }
                 let c = if any {
-                    common(nv, s.of(*w), ex)
+                    common(nv, s.of(w), ex)
                 } else {
-                    kernels::intersect_count(nv, s.of(*w))
+                    super::derived::intersect_count(nv, s.of(w))
                 };
                 #[cfg(test)]
-                each.push((*w, c));
+                each.push((w, c));
                 twice += c;
             }
             *o = (twice / 2) as i64;
@@ -219,32 +219,27 @@ fn triangle_counts(s: &Simple, ex: &[bool], r: &mut Run<'_, '_>) -> Result<Vec<i
     Ok(t)
 }
 
-/// The common elements of two ascending slices that `ex` keeps.
-fn common(a: &[usize], b: &[usize], ex: &[bool]) -> usize {
-    let (mut i, mut j, mut c) = (0, 0, 0);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => i += 1,
-            std::cmp::Ordering::Greater => j += 1,
-            std::cmp::Ordering::Equal => {
-                c += usize::from(!ex[a[i]]);
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    c
+/// The common elements of two ascending sequences that `ex` keeps.
+fn common(
+    a: impl IntoIterator<Item = usize>,
+    b: impl IntoIterator<Item = usize>,
+    ex: &[bool],
+) -> usize {
+    super::derived::intersect_count(
+        a.into_iter().filter(|x| !ex[*x]),
+        b.into_iter().filter(|x| !ex[*x]),
+    )
 }
 
 fn run_triangle_count(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => triangle_count(p, r))
 }
 
-fn triangle_count<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn triangle_count<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let ex = excluded(p, r)?;
     let s = kernels::simple(p, r.mem)?;
     let t = triangle_counts(&s, &ex, r)?;
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for (v, c) in t.iter().enumerate() {
         r.emit(&mut rows, vec![id_value(p, v), Value::Int(*c)])?;
     }
@@ -262,7 +257,7 @@ fn run_triangles(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => triangles(p, r))
 }
 
-fn triangles<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn triangles<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let ex = excluded(p, r)?;
     let s = kernels::simple(p, r.mem)?;
     let parts = r.sched.map(|_, range| {
@@ -273,20 +268,20 @@ fn triangles<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
             }
             let na = s.of(a);
             for (i, b) in na.iter().enumerate() {
-                if *b <= a || ex[*b] {
+                if b <= a || ex[b] {
                     continue;
                 }
-                let nb = s.of(*b);
-                for c in &na[i + 1..] {
-                    if !ex[*c] && nb.binary_search(c).is_ok() {
-                        out.push((a, *b, *c));
+                let nb = s.of(b);
+                for c in na.from(i + 1) {
+                    if !ex[c] && nb.contains(c) {
+                        out.push((a, b, c));
                     }
                 }
             }
         }
         out
     })?;
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for (a, b, c) in parts.into_iter().flatten() {
         r.emit(
             &mut rows,
@@ -303,11 +298,11 @@ fn run_local_clustering(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => local_clustering(p, r))
 }
 
-fn local_clustering<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn local_clustering<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
     let s = kernels::simple(p, r.mem)?;
     let t: Vec<f64> = if r.cfg.has("triangleCountProperty") {
-        p.node_props[0].clone()
+        p.node_values(0, r.mem)?
     } else {
         let ex = vec![false; n];
         triangle_counts(&s, &ex, r)?
@@ -331,7 +326,7 @@ fn local_clustering<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Out
             trace!("lcc", "{v} {tv:?} {d:?} {:?}", *o);
         }
     })?;
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for (v, x) in lcc.iter().enumerate() {
         r.emit(&mut rows, vec![id_value(p, v), Value::Float(*x)])?;
     }
@@ -355,7 +350,7 @@ fn run_eccentricity(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 
 /// graphalgs's breadth-first distances from `s`: infinity where `s` does
 /// not reach.
-fn bfs_distances<I: Ix>(p: &Projection<I>, s: usize) -> Vec<f64> {
+fn bfs_distances<I: Ix>(p: &DiskProjection<I>, s: usize) -> Vec<f64> {
     let mut dist = vec![f64::INFINITY; p.node_count()];
     let mut queue = VecDeque::new();
     dist[s] = 0.0;
@@ -372,7 +367,7 @@ fn bfs_distances<I: Ix>(p: &Projection<I>, s: usize) -> Vec<f64> {
     dist
 }
 
-fn eccentricity<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn eccentricity<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
     let weighted = r.cfg.has("relationshipWeightProperty");
     r.mem.grow(4 * n * size_of::<f64>())?;
@@ -396,7 +391,7 @@ fn eccentricity<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output,
         trace!("dist", "{v} {dist:?}");
         ecc.push(dist.into_iter().fold(0.0f64, f64::max));
     }
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for (v, e) in ecc.iter().enumerate() {
         r.emit(&mut rows, vec![id_value(p, v), Value::Float(*e)])?;
     }
@@ -417,7 +412,7 @@ fn run_girth(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 
 /// The length of the shortest cycle (module documentation), infinite
 /// without one.
-pub(crate) fn girth_of<I: Ix>(p: &Projection<I>) -> f64 {
+pub(crate) fn girth_of<I: Ix>(p: &DiskProjection<I>) -> f64 {
     const NONE: usize = usize::MAX;
     let n = p.node_count();
     let undirected = p.orientation == Orientation::Undirected;
@@ -477,10 +472,10 @@ pub(crate) fn girth_of<I: Ix>(p: &Projection<I>) -> f64 {
     }
 }
 
-fn girth<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn girth<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     r.mem.grow(4 * p.node_count() * size_of::<usize>())?;
     let g = girth_of(p);
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     r.emit(&mut rows, vec![Value::Float(g)])?;
     Ok(Output::Rows {
         rows,
@@ -494,7 +489,7 @@ fn run_laplacian(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 
 /// graphalgs's `laplacian_matrix` over the projection (module
 /// documentation).
-pub(crate) fn laplacian_of<I: Ix>(p: &Projection<I>, weighted: bool) -> DMatrix<f64> {
+pub(crate) fn laplacian_of<I: Ix>(p: &DiskProjection<I>, weighted: bool) -> DMatrix<f64> {
     let n = p.node_count();
     let mut kirch = DMatrix::from_element(n, n, 0.0f64);
     let mut diagonal = vec![0.0f64; n];
@@ -516,13 +511,13 @@ pub(crate) fn laplacian_of<I: Ix>(p: &Projection<I>, weighted: bool) -> DMatrix<
     kirch
 }
 
-fn laplacian<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn laplacian<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
     r.mem
         .grow(n.saturating_mul(n).saturating_mul(size_of::<f64>()) + n * size_of::<f64>())?;
     let weighted = r.cfg.has("relationshipWeightProperty");
     let m = laplacian_of(p, weighted);
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for i in 0..n {
         if i % 64 == 0 {
             r.mem.check_now()?;

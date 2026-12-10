@@ -369,47 +369,181 @@ fn node_arg(v: &Value, name: &str) -> Result<u64, Error> {
     }
 }
 
-/// The edges of `node` in `dir` with type `ty`: `(neighbour, edge)`.
-fn edges(
+/// Adjacency entries read per chunk by a [`Stream`].
+const STREAM_CHUNK: usize = 64;
+
+/// The adjacency entries of one node in one direction, of one type or of
+/// every type, read in tree order (`(node, dir, type, nbr, edge)`, TS-06)
+/// one chunk at a time through [`crate::tx::Transaction::expand_chunk`]:
+/// for one type, in ascending neighbour order.
+struct Stream {
+    node: u64,
+    dir: u8,
+    ty: Option<u64>,
+    /// The key to resume from; `None` before the first chunk.
+    from: Option<Vec<u8>>,
+    done: bool,
+    buf: Vec<crate::storage::graph::Adj>,
+    at: usize,
+}
+
+impl Stream {
+    fn new(node: u64, dir: u8, ty: Option<u64>) -> Stream {
+        Stream {
+            node,
+            dir,
+            ty,
+            from: None,
+            done: false,
+            buf: Vec::with_capacity(STREAM_CHUNK),
+            at: 0,
+        }
+    }
+
+    /// The next entry, without taking it.
+    fn peek(
+        &mut self,
+        cx: &mut ReadContext<'_>,
+    ) -> Result<Option<crate::storage::graph::Adj>, Error> {
+        while self.at == self.buf.len() {
+            if self.done {
+                return Ok(None);
+            }
+            self.buf.clear();
+            self.at = 0;
+            let g = cx.st.graphs[cx.graph];
+            let next = cx.tx.expand_chunk(
+                &g,
+                self.node,
+                self.dir,
+                self.ty,
+                self.from.as_deref(),
+                STREAM_CHUNK,
+                &mut self.buf,
+            )?;
+            match next {
+                Some(k) => self.from = Some(k),
+                None => self.done = true,
+            }
+        }
+        Ok(Some(self.buf[self.at]))
+    }
+
+    fn take(&mut self) {
+        self.at += 1;
+    }
+}
+
+/// The adjacency of a node in a direction of a link-prediction call as
+/// streams each in ascending neighbour order (design Q5 §5.6, A\*): one
+/// per direction and type. Without a type, the types of each direction
+/// are found by one pass over its entries (their number is bounded by the
+/// catalog's edge types, not by the degree).
+fn streams(
     cx: &mut ReadContext<'_>,
     node: u64,
     dir: Direction,
     ty: Option<Option<u64>>,
-) -> Result<Vec<(u64, u64)>, Error> {
-    let g = cx.st.graphs[cx.graph];
+) -> Result<Vec<Stream>, Error> {
     let ty = match ty {
         // A type no edge has: no edge.
         Some(None) => return Ok(Vec::new()),
         Some(Some(t)) => Some(t),
         None => None,
     };
+    let dirs: &[u8] = match dir {
+        Direction::Out => &[OUT],
+        Direction::In => &[IN],
+        Direction::Both => &[OUT, IN],
+    };
     let mut out = Vec::new();
-    for d in match dir {
-        Direction::Out => &[OUT][..],
-        Direction::In => &[IN][..],
-        Direction::Both => &[OUT, IN][..],
-    } {
-        for a in cx.tx.expand(&g, node, *d, ty)? {
-            out.push((a.nbr, a.edge));
+    for d in dirs {
+        match ty {
+            Some(t) => out.push(Stream::new(node, *d, Some(t))),
+            None => {
+                let mut all = Stream::new(node, *d, None);
+                let mut last = None;
+                while let Some(a) = all.peek(cx)? {
+                    all.take();
+                    if last != Some(a.ty) {
+                        out.push(Stream::new(node, *d, Some(a.ty)));
+                        last = Some(a.ty);
+                    }
+                }
+            }
         }
     }
     Ok(out)
 }
 
-/// The distinct neighbours of `node`, itself excluded, and its degree.
-fn neighbours(
+/// The degree of `node`: its edges in `dir` of type `ty`, a self-loop
+/// once under `BOTH` (module documentation), counted while streaming.
+fn degree(
     cx: &mut ReadContext<'_>,
     node: u64,
     dir: Direction,
     ty: Option<Option<u64>>,
-) -> Result<(BTreeSet<u64>, usize), Error> {
-    let es = edges(cx, node, dir, ty)?;
-    let degree = es.iter().map(|(_, e)| *e).collect::<BTreeSet<u64>>().len();
-    let set = es.iter().map(|(n, _)| *n).filter(|n| *n != node).collect();
-    Ok((set, degree))
+) -> Result<usize, Error> {
+    let mut n = 0;
+    for mut s in streams(cx, node, dir, ty)? {
+        while let Some(a) = s.peek(cx)? {
+            s.take();
+            // Under BOTH a self-loop has an OUT and an IN entry: one edge.
+            if !(dir == Direction::Both && a.dir == IN && a.nbr == node) {
+                n += 1;
+            }
+        }
+    }
+    Ok(n)
 }
 
-/// ALG-112 to ALG-115 and ALG-117 (module documentation).
+/// The distinct neighbours of a node, itself excluded, in ascending
+/// order: a k-way merge of its [`streams`].
+struct Neighbours {
+    node: u64,
+    streams: Vec<Stream>,
+    last: Option<u64>,
+}
+
+impl Neighbours {
+    fn new(
+        cx: &mut ReadContext<'_>,
+        node: u64,
+        dir: Direction,
+        ty: Option<Option<u64>>,
+    ) -> Result<Neighbours, Error> {
+        Ok(Neighbours {
+            node,
+            streams: streams(cx, node, dir, ty)?,
+            last: None,
+        })
+    }
+
+    fn next(&mut self, cx: &mut ReadContext<'_>) -> Result<Option<u64>, Error> {
+        loop {
+            let mut best: Option<(u64, usize)> = None;
+            for (i, s) in self.streams.iter_mut().enumerate() {
+                if let Some(a) = s.peek(cx)?
+                    && best.is_none_or(|(b, _)| a.nbr < b)
+                {
+                    best = Some((a.nbr, i));
+                }
+            }
+            let Some((x, i)) = best else {
+                return Ok(None);
+            };
+            self.streams[i].take();
+            if x != self.node && self.last != Some(x) {
+                self.last = Some(x);
+                return Ok(Some(x));
+            }
+        }
+    }
+}
+
+/// ALG-112 to ALG-115 and ALG-117 (module documentation). Memory: the
+/// chunk buffers of the streams, independent of the degrees (design Q5
+/// §5.6, A\*).
 fn link(cx: &mut ReadContext<'_>, args: &[Value], m: Measure) -> Result<Value, Error> {
     let a = node_arg(&args[0], "node1")?;
     let b = node_arg(&args[1], "node2")?;
@@ -441,34 +575,51 @@ fn link(cx: &mut ReadContext<'_>, args: &[Value], m: Measure) -> Result<Value, E
             _ => return Err(invalid(&format!("unexpected configuration key: {k}"))),
         }
     }
-    let (na, da) = neighbours(cx, a, dir, ty)?;
-    let (nb, db) = neighbours(cx, b, dir, ty)?;
     let score = match m {
-        Measure::Preferential => (da * db) as f64,
-        Measure::Total => na.union(&nb).count() as f64,
-        Measure::Common | Measure::AdamicAdar | Measure::Resource => {
-            if a == b {
+        Measure::Preferential => (degree(cx, a, dir, ty)? * degree(cx, b, dir, ty)?) as f64,
+        Measure::Total | Measure::Common | Measure::AdamicAdar | Measure::Resource => {
+            if a == b && m != Measure::Total {
                 0.0
             } else {
-                let common: Vec<u64> = na.intersection(&nb).copied().collect();
-                match m {
-                    Measure::Common => common.len() as f64,
-                    _ => {
-                        let mut sum = 0.0;
-                        for c in common {
-                            let d = edges(cx, c, dir, ty)?
-                                .iter()
-                                .map(|(_, e)| *e)
-                                .collect::<BTreeSet<u64>>()
-                                .len() as f64;
-                            sum += if m == Measure::AdamicAdar {
-                                1.0 / d.ln()
-                            } else {
-                                1.0 / d
-                            };
+                let mut na = Neighbours::new(cx, a, dir, ty)?;
+                let mut nb = Neighbours::new(cx, b, dir, ty)?;
+                let (mut x, mut y) = (na.next(cx)?, nb.next(cx)?);
+                let (mut union, mut common, mut sum) = (0usize, 0usize, 0.0f64);
+                loop {
+                    match (x, y) {
+                        (None, None) => break,
+                        (Some(i), Some(j)) if i == j => {
+                            union += 1;
+                            common += 1;
+                            if matches!(m, Measure::AdamicAdar | Measure::Resource) {
+                                let d = degree(cx, i, dir, ty)? as f64;
+                                sum += if m == Measure::AdamicAdar {
+                                    1.0 / d.ln()
+                                } else {
+                                    1.0 / d
+                                };
+                            }
+                            x = na.next(cx)?;
+                            y = nb.next(cx)?;
                         }
-                        sum
+                        (Some(i), Some(j)) if i < j => {
+                            union += 1;
+                            x = na.next(cx)?;
+                        }
+                        (Some(_), None) => {
+                            union += 1;
+                            x = na.next(cx)?;
+                        }
+                        _ => {
+                            union += 1;
+                            y = nb.next(cx)?;
+                        }
                     }
+                }
+                match m {
+                    Measure::Total => union as f64,
+                    Measure::Common => common as f64,
+                    _ => sum,
                 }
             }
         }

@@ -103,6 +103,13 @@ impl MemoryAccountant {
         self.peak.load(Ordering::Relaxed)
     }
 
+    /// Restarts [`MemoryAccountant::peak`] at the bytes reserved now (tests:
+    /// the peak of one algorithm run, rmp #95).
+    #[cfg(test)]
+    pub(crate) fn reset_peak(&self) {
+        self.peak.store(self.used(), Ordering::Relaxed);
+    }
+
     /// Adds `bytes` to the reserved total if the total stays within the
     /// cap. Returns whether it did. The caller must [`release`] the same
     /// amount later.

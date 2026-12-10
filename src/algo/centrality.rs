@@ -81,13 +81,14 @@
 
 use std::collections::BinaryHeap;
 
+use petgraph::visit::{EdgeRef, IntoEdgesDirected};
 use rand::{Rng, RngExt};
 
 use super::config::{Def, Key, Ty};
 use super::kernels::MinScored;
-use super::projection::{Ix, Projection, with_projection};
+use super::projection::{DiskProjection, Ix, with_projection};
 use super::sched::{Sched, rng};
-use super::{Arg, ArgDefault, Entry, Output, Run, SCORE, WriteKind};
+use super::{Arg, ArgDefault, Entry, OutRows, Output, Run, SCORE, WriteKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::types::Value;
@@ -257,7 +258,7 @@ fn run_degree(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => degree(p, r))
 }
 
-fn degree<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn degree<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let weighted = r.cfg.str("relationshipWeightProperty").is_some();
     let mut values = r.mem.vec(p.node_count(), 0.0f64)?;
     r.sched.fill(&mut values, |_, range, out| {
@@ -281,7 +282,12 @@ fn run_betweenness(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 }
 
 /// The sources of a betweenness run (module documentation).
-fn sources<I: Ix>(p: &Projection<I>, sched: &Sched, size: Option<usize>, seed: u64) -> Vec<usize> {
+fn sources<I: Ix>(
+    p: &DiskProjection<I>,
+    sched: &Sched,
+    size: Option<usize>,
+    seed: u64,
+) -> Vec<usize> {
     let n = p.node_count();
     let Some(size) = size.filter(|s| *s < n) else {
         return (0..n).collect();
@@ -316,8 +322,8 @@ struct Brandes {
     delta: Vec<f64>,
     dist: Vec<f64>,
     settled: Vec<bool>,
-    /// Predecessors on shortest paths, one entry per edge.
-    preds: Vec<Vec<usize>>,
+    /// The position of each settled node in `stack` (weighted runs).
+    pos: Vec<usize>,
     stack: Vec<usize>,
     touched: Vec<usize>,
 }
@@ -329,7 +335,7 @@ impl Brandes {
             delta: vec![0.0; n],
             dist: vec![f64::INFINITY; n],
             settled: vec![false; n],
-            preds: vec![Vec::new(); n],
+            pos: vec![0; n],
             stack: Vec::with_capacity(n),
             touched: Vec::new(),
         }
@@ -346,7 +352,7 @@ impl Brandes {
     /// `divisor` (module documentation).
     fn add<I: Ix>(
         &mut self,
-        p: &Projection<I>,
+        p: &DiskProjection<I>,
         s: usize,
         weighted: bool,
         divisor: f64,
@@ -357,7 +363,6 @@ impl Brandes {
             self.delta[v] = 0.0;
             self.dist[v] = f64::INFINITY;
             self.settled[v] = false;
-            self.preds[v].clear();
         }
         self.stack.clear();
         self.touch(s);
@@ -371,6 +376,7 @@ impl Brandes {
                     continue;
                 }
                 self.settled[u] = true;
+                self.pos[u] = self.stack.len();
                 self.stack.push(u);
                 for (w, slot) in p.out(u) {
                     let w = w.index();
@@ -382,12 +388,9 @@ impl Brandes {
                         self.touch(w);
                         self.dist[w] = next;
                         self.sigma[w] = self.sigma[u];
-                        self.preds[w].clear();
-                        self.preds[w].push(u);
                         heap.push(MinScored(next, w));
                     } else if next == self.dist[w] {
                         self.sigma[w] += self.sigma[u];
-                        self.preds[w].push(u);
                     }
                 }
             }
@@ -407,7 +410,6 @@ impl Brandes {
                     }
                     if self.dist[w] == du + 1.0 {
                         self.sigma[w] += self.sigma[u];
-                        self.preds[w].push(u);
                     }
                 }
             }
@@ -415,9 +417,33 @@ impl Brandes {
         for i in (0..self.stack.len()).rev() {
             let w = self.stack[i];
             let coeff = (1.0 + self.delta[w]) / self.sigma[w];
-            for k in 0..self.preds[w].len() {
-                let v = self.preds[w][k];
-                self.delta[v] += self.sigma[v] * coeff;
+            // The predecessors of `w`, recomputed from its incoming edges
+            // instead of kept per edge (design Q5 §5.6): an edge `v → w`
+            // is on a shortest path when the forward pass followed it with
+            // `dist[v] + c == dist[w]` — weighted, only from a `v` settled
+            // before `w`, as the pass skips settled targets. Each such edge
+            // adds `sigma[v] · coeff` to `delta[v]` once, as each entry of
+            // the former predecessor list did; the additions to one
+            // `delta[v]` are equal values, so their order within `w` does
+            // not change the sums, and the order over `w` (the stack) is
+            // unchanged: the deltas are bit-identical.
+            if weighted {
+                for e in p.edges_directed(I::new(w), petgraph::Direction::Incoming) {
+                    let v = e.source().index();
+                    if self.settled[v]
+                        && self.pos[v] < i
+                        && self.dist[v] + *e.weight() == self.dist[w]
+                    {
+                        self.delta[v] += self.sigma[v] * coeff;
+                    }
+                }
+            } else {
+                for (v, _) in p.inc(w) {
+                    let v = v.index();
+                    if self.dist[v] + 1.0 == self.dist[w] {
+                        self.delta[v] += self.sigma[v] * coeff;
+                    }
+                }
             }
             if w != s {
                 acc[w] += self.delta[w] / divisor;
@@ -430,7 +456,7 @@ impl Brandes {
     }
 }
 
-fn betweenness<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn betweenness<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
     let weighted = r.cfg.str("relationshipWeightProperty").is_some();
     let size = match r.cfg.get("samplingSize") {
@@ -444,12 +470,12 @@ fn betweenness<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, 
     } else {
         1.0
     };
-    // Per worker: a partial array and Brandes's state (predecessors at
-    // most one per edge).
-    let m = p.edge_ids.len() * if divisor == 2.0 { 2 } else { 1 };
-    r.mem.grow(
-        r.sched.worker_count() * (n * (5 * size_of::<f64>() + size_of::<Vec<usize>>()) + m * 8)
-            + src.len() * size_of::<usize>(),
+    // Per worker: a partial array and Brandes's state (`sigma`, `delta`,
+    // `dist`, `settled`, `pos`, `stack`); no predecessor lists.
+    r.sched.reduce_workers(
+        r.mem,
+        src.len() * size_of::<usize>(),
+        n * (4 * size_of::<f64>() + 2 * size_of::<usize>() + 1),
     )?;
     let mut acc = r.mem.vec(n, 0.0f64)?;
     let src = &src;
@@ -484,7 +510,7 @@ fn betweenness<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, 
 /// edges (module documentation), with `dist` all `u32::MAX` on entry
 /// and on return.
 fn reverse_depths<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     v: usize,
     dist: &mut [u32],
     queue: &mut Vec<usize>,
@@ -518,13 +544,13 @@ fn reverse_depths<I: Ix>(
 
 /// One value per node from the depth counts of its reverse BFS.
 fn by_depths<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     r: &mut Run<'_, '_>,
     value: impl Fn(&[u64]) -> f64 + Sync,
 ) -> Result<Output, Error> {
     let n = p.node_count();
-    r.mem
-        .grow(r.sched.worker_count() * n * (size_of::<u32>() + 2 * size_of::<usize>()))?;
+    r.sched
+        .reduce_workers(r.mem, 0, n * (size_of::<u32>() + 2 * size_of::<usize>()))?;
     let mut values = r.mem.vec(n, 0.0f64)?;
     r.sched.fill(&mut values, |_, range, out| {
         let mut dist = vec![u32::MAX; n];
@@ -585,7 +611,7 @@ fn float_arg(v: &Value, name: &str) -> Result<f64, Error> {
     }
 }
 
-fn katz<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn katz<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let alpha = float_arg(&r.args[0], "alpha")?;
     let epsilon = float_arg(&r.args[1], "epsilon")?;
     let n = p.node_count();
@@ -594,7 +620,7 @@ fn katz<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> 
     let mut next = r.mem.vec(n, 0.0f64)?;
     let mut ur = r.mem.vec(n, 0.0f64)?;
     let mut order: Vec<usize> = r.mem.vec(n, 0usize)?;
-    if !p.edge_ids.is_empty() {
+    if p.edge_count() > 0 {
         let max = (0..n).map(|v| p.out_degree(v)).max().unwrap_or(0) as f64;
         let gamma = max / (1.0 - alpha * alpha * max);
         let mut k: i32 = 0;
@@ -618,9 +644,9 @@ fn katz<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> 
             }
         }
     }
-    let mut rows = Vec::new();
-    for (id, x) in p.ids.iter().zip(&c) {
-        r.emit(&mut rows, vec![Value::Node(*id), Value::Float(*x)])?;
+    let mut rows = OutRows::new();
+    for (id, x) in p.ids().zip(&c) {
+        r.emit(&mut rows, vec![Value::Node(id), Value::Float(*x)])?;
     }
     Ok(Output::Rows {
         rows,
@@ -638,7 +664,7 @@ fn l2(sched: &Sched, xs: &mut [f64]) -> Result<f64, Error> {
     Ok(parts.iter().sum::<f64>().sqrt())
 }
 
-fn hits<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn hits<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     for key in ["authProperty", "hubProperty"] {
         // GDS `HitsConfig.validateAuthProperty`, `validateHubProperty`.
         if r.cfg
@@ -713,7 +739,7 @@ fn hits<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> 
         std::sync::Arc::<str>::from(r.cfg.str("authProperty").unwrap_or("auth")),
         std::sync::Arc::<str>::from(r.cfg.str("hubProperty").unwrap_or("hub")),
     );
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for v in 0..n {
         let values = Value::Record(
             vec![
@@ -722,7 +748,7 @@ fn hits<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> 
             ]
             .into(),
         );
-        r.emit(&mut rows, vec![Value::Int(p.ids[v].cast_signed()), values])?;
+        r.emit(&mut rows, vec![Value::Int(p.id(v).cast_signed()), values])?;
     }
     Ok(Output::Rows {
         rows,
@@ -761,7 +787,7 @@ struct Cascades {
 impl Cascades {
     /// The mean number of nodes the cascades from `set` activate, the set
     /// included; `seen` is all false on entry and on return.
-    fn spread<I: Ix>(&self, p: &Projection<I>, set: &[usize], seen: &mut [bool]) -> f64 {
+    fn spread<I: Ix>(&self, p: &DiskProjection<I>, set: &[usize], seen: &mut [bool]) -> f64 {
         let mut total = 0u64;
         let mut queue = Vec::new();
         for j in 0..self.count {
@@ -793,7 +819,7 @@ impl Cascades {
     }
 }
 
-fn celf<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn celf<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
     let k = usize::try_from(r.cfg.int("seedSetSize"))
         .unwrap_or(usize::MAX)
@@ -803,8 +829,8 @@ fn celf<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> 
         seed: r.cfg.seed(),
         count: r.cfg.int("monteCarloSimulations").cast_unsigned(),
     };
-    r.mem
-        .grow(r.sched.worker_count() * n * (1 + size_of::<usize>()) + n * size_of::<usize>())?;
+    r.sched
+        .reduce_workers(r.mem, n * size_of::<usize>(), n * (1 + size_of::<usize>()))?;
     let mut single = r.mem.vec(n, 0.0f64)?;
     r.sched.fill(&mut single, |_, range, out| {
         let mut seen = vec![false; n];
@@ -830,7 +856,7 @@ fn celf<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> 
     trace!("single", "{single:?}");
     let mut heap: BinaryHeap<Item> = (0..n).map(|v| Item(single[v], 0, v)).collect();
     let mut set: Vec<usize> = Vec::with_capacity(k);
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     let mut total = 0.0;
     let mut seen = vec![false; n];
     while set.len() < k {
@@ -844,7 +870,7 @@ fn celf<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> 
             total += gain;
             r.emit(
                 &mut rows,
-                vec![Value::Int(p.ids[v].cast_signed()), Value::Float(gain)],
+                vec![Value::Int(p.id(v).cast_signed()), Value::Float(gain)],
             )?;
             continue;
         }

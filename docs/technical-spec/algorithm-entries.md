@@ -127,7 +127,96 @@ Rule: TS-25 Memory ([algorithms.md](algorithms.md#ts-25-graph-algorithms)). Sour
 - **B\***: B after the stated rewrite, which removes a structure of O(E) or O(N²).
 - **C**: needs memory beyond node state: O(E) mutable state, an in-memory petgraph graph, or a dense N² structure. It reserves the stated bound before computing and fails with 51N72 or 51N73 when the bound does not fit (FR-ALG-004).
 
-`c_alg`, the bytes of per-node state per node of each entry, is not derived here: the memory-closure task (rmp #95) measures it and adds it to this table.
+`c_alg`, the heap bytes a run adds per projected node, was measured by the memory-closure task (rmp #95) at the default `concurrency` of 4: the heap difference between two seeded random graphs of n = 250 and n = 1 000 (m = n), divided by 750, so that the fixed buffers cancel ([evidence](../evidence/sprint-8/algo-disk-projection-memory.md) §4, which also gives the reservation per node and the entries not measured). It includes per-worker arrays and the output spool's memory.
+
+| ALG | Procedure | c_alg (B/node) | reserved / n at n = 1 000 (B/node) |
+|---|---|---|---|
+| 001 | `gds.bfs.stream` | 0.0 | 131.1 |
+| 002 | `gds.dfs.stream` | 0.0 | 131.1 |
+| 003 | `neighbors.at_hop` | 0.0 | 131.1 |
+| 003 | `neighbors.by_hop` | 0.2 | 131.1 |
+| 004 | `gds.pathExpand.stream` | 0.1 | 131.1 |
+| 004 | `gds.pathSubgraphAll.stream` | 73.4 | 131.1 |
+| 004 | `gds.pathSubgraphNodes.stream` | 35.5 | 131.1 |
+| 006 | `gds.randomWalk.stream` | 0.0 | 540.7 |
+| 007 | `gds.dag.topologicalSort.stream` | 32.7 | 131.1 |
+| 008 | `graph_util.ancestors` | 1.1 | 131.1 |
+| 008 | `graph_util.descendants` | 1.0 | 131.1 |
+| 009 | `gds.hasPathConnecting.stream` | 0.0 | 131.1 |
+| 011 | `gds.dominatorsSimpleFast.stream` | 9.0 | 131.1 |
+| 013 | `gds.unweightedShortestPaths.stream` | 24.0 | 131.1 |
+| 014 | `gds.allShortestPaths.dijkstra.stream` | 24.0 | 131.1 |
+| 014 | `gds.shortestPath.dijkstra.stream` | 25.0 | 0.0 |
+| 015 | `gds.bidirectionalDijkstra.stream` | 50.0 | 131.1 |
+| 018 | `gds.shortestPath.astar.stream` | 16.0 | 131.1 |
+| 019 | `gds.bellmanFord.stream` | 87.5 | 131.1 |
+| 020 | `gds.findNegativeCycle.stream` | 16.0 | 0.0 |
+| 021 | `gds.spfa.stream` | 40.0 | 131.1 |
+| 023 | `gds.allShortestPaths.delta.stream` | 24.0 | 262.1 |
+| 024 | `gds.johnson.stream` | 363.0 | 924.3 |
+| 027 | `gds.allShortestPaths.stream` | 416.7 | 901.1 |
+| 028 | `gds.allShortestPathsBetweenNodes.stream` | 25.0 | 131.1 |
+| 029 | `gds.shortestPath.yens.stream` | 25.0 | 210.1 |
+| 030 | `gds.kShortestPath.stream` | 8.0 | 131.1 |
+| 032 | `gds.dag.longestPath.stream` | 116.1 | 262.1 |
+| 034 | `gds.degree.stream` | 8.0 | 0.0 |
+| 035 | `gds.betweenness.stream` | 221.5 | 204.0 |
+| 038 | `gds.closeness.stream` | 32.9 | 131.1 |
+| 039 | `gds.closeness.harmonic.stream` | 32.9 | 131.1 |
+| 040 | `gds.eigenvector.stream` | 56.0 | 0.0 |
+| 041 | `katz_centrality.get` | 91.9 | 131.1 |
+| 042 | `gds.pageRank.stream` | 61.5 | 0.0 |
+| 043 | `gds.pageRank.stream` | 61.5 | 0.0 |
+| 044 | `gds.articleRank.stream` | 61.5 | 0.0 |
+| 045 | `gds.hits.stream` | 114.4 | 262.1 |
+| 059 | `gds.influenceMaximization.celf.stream` | 37.1 | 131.1 |
+| 061 | `gds.louvain.stream` | 109.5 | 989.6 |
+| 062 | `gds.leiden.stream` | 315.9 | 1005.6 |
+| 063 | `gds.labelPropagation.stream` | 110.7 | 262.1 |
+| 064 | `gds.sllpa.stream` | 176.0 | 393.2 |
+| 065 | `gds.modularityOptimization.stream` | 113.3 | 262.1 |
+| 076 | `cugraph.spectral_clustering.get` | 20040.0 | 24593.5 |
+| 077 | `cugraph.balanced_cut_clustering.get` | 20040.0 | 24593.5 |
+| 078 | `gds.maxkcut.stream` | 109.0 | 262.1 |
+| 080 | `gds.kmeans.stream` | 69.0 | 131.1 |
+| 081 | `gds.hdbscan.stream` | 304.4 | 262.1 |
+| 082 | `gds.conductance.stream` | 16.0 | 131.1 |
+| 082 | `gds.modularity.stream` | 16.0 | 131.1 |
+| 083 | `gds.wcc.stream` | 55.4 | 131.1 |
+| 084 | `gds.connectedComponents.stream` | 51.3 | 131.1 |
+| 085 | `gds.scc.stream` | 114.6 | 131.1 |
+| 086 | `gds.condensation.stream` | 40.6 | 131.1 |
+| 089 | `biconnected_components.get` | 103.4 | 262.1 |
+| 090 | `gds.articulationPoints.stream` | 97.8 | 262.1 |
+| 091 | `gds.bridges.stream` | 97.8 | 262.1 |
+| 093 | `gds.kcore.stream` | 20.1 | 131.1 |
+| 105 | `gds.nodeSimilarity.filtered.stream` | 16.2 | 448.2 |
+| 105 | `gds.nodeSimilarity.stream` | 41.3 | 475.1 |
+| 106 | `gds.knn.filtered.stream` | 618.9 | 456.5 |
+| 106 | `gds.knn.stream` | 614.9 | 579.4 |
+| 120 | `gds.triangleCount.stream` | 104.4 | 262.1 |
+| 120 | `gds.triangles` | 104.5 | 262.1 |
+| 121 | `gds.localClusteringCoefficient.stream` | 103.4 | 262.1 |
+| 123 | `gds.eccentricity.stream` | 57.2 | 131.1 |
+| 128 | `gds.girth.stream` | 15.7 | 131.1 |
+| 143 | `gds.laplacianMatrix.stream` | 11550.5 | 9920.9 |
+| 147 | `gds.spanningTree.stream` | 55.3 | 262.1 |
+| 151 | `gds.countSpanningTrees.stream` | 19968.0 | 24005.1 |
+| 153 | `gds.steinerTree.stream` | 65.0 | 262.1 |
+| 154 | `gds.prizeSteinerTree.stream` | 200.6 | 262.1 |
+| 155 | `gds.maxFlow.stream` | 113.5 | 146.2 |
+| 157 | `gds.maxFlow.minCost.stream` | 113.5 | 162.3 |
+| 161 | `gds.maximumMatching.stream` | 103.4 | 262.1 |
+| 163 | `bipartite_matching.max` | 103.4 | 262.1 |
+| 173 | `graph_coloring.color_graph` | 103.4 | 262.1 |
+| 174 | `gds.dsaturColoring.stream` | 175.3 | 262.1 |
+| 176 | `gds.k1coloring.stream` | 103.4 | 262.1 |
+| 177 | `gds.greedyFeedbackArcSet.stream` | 229.2 | 269.1 |
+| 178 | `set_cover.greedy` | 0.0 | 131.1 |
+| 187 | `tsp.solve` | 0.0 | 131.1 |
+| 194 | `gds.isBipartiteUndirected.stream` | 2.0 | 0.0 |
+| 203 | `gds.isTournament.stream` | 0.0 | 131.1 |
+| 204 | `gds.isDegreeSequenceGraphlike.stream` | 0.0 | 131.1 |
 
 **A: 10 entries (A\*: 5). B: 44. B\*: 24. C: 19.** ALG-004 and ALG-173 are mixed and counted by their main procedure: `gds.pathSubgraphAll` of ALG-004 and the strategy `saturation_largest_first` of ALG-173 are class C (FR-ALG-004).
 
@@ -219,10 +308,10 @@ Rule: TS-25 Memory ([algorithms.md](algorithms.md#ts-25-graph-algorithms)). Sour
 | 176 | K-1 colouring | B\* | disk undirected `Simple` + colours O(N) | `matching.rs:870-930` |
 | 177 | Greedy feedback arc set | C | petgraph `DiGraph` copy: n·128 + m·96 B reserved | `matching.rs:959-980` |
 | 178 | Set cover | A | argument lists (64 B per pair) | `matching.rs:1004-1030` |
-| 180 | Cycle detection | C | non-tree edge set and pair map O(E) | `cycles.rs:214-260` |
+| 180 | Cycle detection | C | non-tree edge set and pair map O(E), reserved at 64 B per edge before the search; each cycle found charged with its buffer | `cycles.rs` `cycles` |
 | 181 | Simple-cycle enumeration | B\* | successor copy `succ` O(E) → derived sorted CSR; `blocked`, `is_pred` O(N) | `cycles.rs:299-320` |
 | 187 | Travelling salesman | A | k×k distances, k = number of argument points: 16·k² B | `cycles.rs:395-426` |
-| 188 | Vehicle routing | C | n×n distances over all projected nodes: 16·N² B | `cycles.rs:735-752` |
+| 188 | Vehicle routing | C | n×n distances over all projected nodes (8 B per pair), the savings list (24 B per unordered pair) and its sort scratch: 32·N² + 64·N B, measured (rmp #95) | `cycles.rs` `vrp`, `savings` |
 | 189 | Graph isomorphism | C | petgraph `DiGraph`/`UnGraph` copies of both graphs O(N + E) | `structure.rs:176-226` |
 | 190 | Subgraph isomorphism | C | same | same |
 | 194 | Bipartiteness | B | colours O(N) | `structure.rs:242-276` |

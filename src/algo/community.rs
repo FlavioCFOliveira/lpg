@@ -204,21 +204,27 @@ use std::sync::Arc;
 use rand::RngExt;
 
 use super::config::{Def, Key, Ty};
-use super::projection::{Ix, Orientation, Projection, with_projection};
+use super::derived::Derived;
+use super::mem::Mem;
+use super::projection::{DiskProjection, Ix, Orientation, RunCsr, with_projection};
 use super::sched::{Sched, rng};
-use super::{Entry, Output, Run, WriteKind};
+use super::{Entry, OutRows, Output, Run, WriteKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
+use crate::storage::spill::array::Equal;
 use crate::types::Value;
 
 /// The weighted undirected graph of a community run (module
 /// documentation): neighbours other than the node itself, sorted, with
-/// merged weights.
-#[derive(Debug, Clone)]
+/// merged weights. The adjacency is a compressed sparse row array on disk
+/// (design Q5 §5.4 of M-S8Q): one [`super::projection::RunCsr`] sort keyed
+/// `u ‖ v ‖ seq`, whose sequence numbers are the push order of the
+/// in-memory lists of commit `57c9f23`, so the weights of equal pairs are
+/// summed in the same order and `w`, `k` and `2m` are bit-identical. The
+/// per-node arrays (`A[v][v]`, `k`) are node state, in memory.
+#[derive(Debug)]
 pub(crate) struct Net {
-    row: Vec<usize>,
-    col: Vec<usize>,
-    w: Vec<f64>,
+    adj: Derived,
     /// `A[v][v]`.
     selfw: Vec<f64>,
     /// `k[v]`.
@@ -228,63 +234,72 @@ pub(crate) struct Net {
 }
 
 impl Net {
-    /// The net of a projection (module documentation).
-    pub(crate) fn of<I: Ix>(p: &Projection<I>, weighted: bool) -> Net {
+    /// The net of a projection (module documentation); an edge weight
+    /// that is NaN weighs `nan_weight` when given (spectral clustering).
+    ///
+    /// # Errors
+    ///
+    /// As [`super::projection::RunCsr`]; the projection's read errors.
+    pub(crate) fn of<I: Ix>(
+        p: &DiskProjection<I>,
+        mem: &mut Mem<'_>,
+        weighted: bool,
+        nan_weight: Option<f64>,
+    ) -> Result<Net, Error> {
         let n = p.node_count();
         let loop_factor = if p.orientation == Orientation::Undirected {
             1.0
         } else {
             2.0
         };
-        let mut lists: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-        let mut selfw = vec![0.0; n];
+        let mut selfw = mem.vec(n, 0.0f64)?;
+        let mut b = RunCsr::new(mem, n, true, Equal::Sum);
+        let mut seq = 0u64;
         for u in 0..n {
+            mem.st.tick()?;
             for (v, slot) in p.out(u) {
                 let v = v.index();
-                let w = if weighted { p.edge_prop(0, slot) } else { 1.0 };
+                let mut w = if weighted { p.edge_prop(0, slot) } else { 1.0 };
+                if let Some(x) = nan_weight
+                    && w.is_nan()
+                {
+                    w = x;
+                }
                 if u == v {
                     selfw[u] += loop_factor * w;
                 } else {
-                    lists[u].push((v, w));
-                    lists[v].push((u, w));
+                    b.push(mem, u, v, seq, w.to_bits())?;
+                    b.push(mem, v, u, seq + 1, w.to_bits())?;
+                    seq += 2;
                 }
             }
         }
-        Net::from_lists(lists, selfw)
+        p.check()?;
+        let adj = Derived::new(b.finish(mem)?, p.sticky_arc());
+        Net::with(adj, selfw, mem)
     }
 
-    fn from_lists(mut lists: Vec<Vec<(usize, f64)>>, selfw: Vec<f64>) -> Net {
-        let n = lists.len();
-        let mut row = Vec::with_capacity(n + 1);
-        let mut col = Vec::new();
-        let mut w = Vec::new();
-        row.push(0);
-        for l in &mut lists {
-            l.sort_by_key(|x| x.0);
-            let mut last = usize::MAX;
-            for (v, x) in l.drain(..) {
-                if v == last {
-                    *w.last_mut().expect("a previous entry") += x;
-                } else {
-                    col.push(v);
-                    w.push(x);
-                    last = v;
-                }
+    /// The net of the adjacency `adj` and loop weights `selfw`: `k` and
+    /// `2m` computed.
+    fn with(adj: Derived, selfw: Vec<f64>, mem: &mut Mem<'_>) -> Result<Net, Error> {
+        let n = selfw.len();
+        let mut k = mem.vec(n, 0.0f64)?;
+        for (v, kv) in k.iter_mut().enumerate() {
+            let mut it = adj.of(v).with_payload();
+            let mut sum = 0.0f64;
+            while let Some((_, x)) = it.next_pair() {
+                sum += f64::from_bits(x);
             }
-            row.push(col.len());
+            *kv = sum + selfw[v];
         }
-        let k: Vec<f64> = (0..n)
-            .map(|v| w[row[v]..row[v + 1]].iter().sum::<f64>() + selfw[v])
-            .collect();
+        adj.check()?;
         let two_m = k.iter().sum();
-        Net {
-            row,
-            col,
-            w,
+        Ok(Net {
+            adj,
             selfw,
             k,
             two_m,
-        }
+        })
     }
 
     /// The number of nodes.
@@ -294,30 +309,34 @@ impl Net {
 
     /// The neighbours of `v` with their weights.
     pub(crate) fn adj(&self, v: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
-        let r = self.row[v]..self.row[v + 1];
-        self.col[r.clone()]
-            .iter()
-            .copied()
-            .zip(self.w[r].iter().copied())
+        let mut it = self.adj.of(v).with_payload();
+        std::iter::from_fn(move || it.next_pair().map(|(u, x)| (u, f64::from_bits(x))))
     }
 
-    /// `A[u][v]` for all pairs, as a dense matrix (spectral clustering).
+    /// `A[u][v]` (spectral clustering).
     pub(crate) fn weight(&self, u: usize, v: usize) -> f64 {
         if u == v {
             return self.selfw[u];
         }
-        let r = self.row[u]..self.row[u + 1];
-        match self.col[r.clone()].binary_search(&v) {
-            Ok(i) => self.w[r.start + i],
-            Err(_) => 0.0,
-        }
+        self.adj.payload(u, v).map_or(0.0, f64::from_bits)
+    }
+
+    /// The first read error of the net's adjacency or its projection.
+    ///
+    /// # Errors
+    ///
+    /// That error.
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        self.adj.check()
     }
 
     /// The net of `part`'s `count` communities: each community one node.
-    fn aggregate(&self, part: &[usize], count: usize) -> Net {
-        let mut lists: Vec<Vec<(usize, f64)>> = vec![Vec::new(); count];
-        let mut selfw = vec![0.0; count];
+    fn aggregate(&self, mem: &mut Mem<'_>, part: &[usize], count: usize) -> Result<Net, Error> {
+        let mut selfw = mem.vec(count, 0.0f64)?;
+        let mut b = RunCsr::new(mem, count, true, Equal::Sum);
+        let mut seq = 0u64;
         for u in 0..self.len() {
+            mem.st.tick()?;
             let cu = part[u];
             selfw[cu] += self.selfw[u];
             for (v, w) in self.adj(u) {
@@ -325,11 +344,14 @@ impl Net {
                 if cu == cv {
                     selfw[cu] += w;
                 } else {
-                    lists[cu].push((cv, w));
+                    b.push(mem, cu, cv, seq, w.to_bits())?;
+                    seq += 1;
                 }
             }
         }
-        Net::from_lists(lists, selfw)
+        self.check()?;
+        let adj = Derived::new(b.finish(mem)?, self.adj.sticky());
+        Net::with(adj, selfw, mem)
     }
 
     /// The greedy colour classes (module documentation), each sorted.
@@ -356,11 +378,6 @@ impl Net {
             classes[c].push(v);
         }
         classes
-    }
-
-    /// The bytes of the arrays.
-    fn bytes(&self) -> usize {
-        self.row.len() * 8 + self.col.len() * 8 + self.w.len() * 8 + self.k.len() * 16
     }
 
     /// Modularity of `part` (module documentation).
@@ -778,16 +795,15 @@ fn weighted(r: &Run<'_, '_>) -> bool {
 /// The initial partition: singletons, or the nodes grouped by the value
 /// of `seedProperty` (the first node property projected) when given; a
 /// NaN seed keeps its node alone.
-fn initial<I: Ix>(p: &Projection<I>, r: &Run<'_, '_>) -> Vec<usize> {
+fn initial<I: Ix>(p: &DiskProjection<I>, r: &Run<'_, '_>) -> Vec<usize> {
     let n = p.node_count();
     if !r.cfg.has("seedProperty") {
         return (0..n).collect();
     }
-    let seeds = &p.node_props[0];
     let mut first: BTreeMap<u64, usize> = BTreeMap::new();
     (0..n)
         .map(|v| {
-            let s = seeds[v];
+            let s = p.node_prop(0, v);
             if s.is_nan() {
                 v
             } else {
@@ -799,7 +815,7 @@ fn initial<I: Ix>(p: &Projection<I>, r: &Run<'_, '_>) -> Vec<usize> {
 
 /// The community identifiers of `labels` (module documentation): the
 /// first node's element identifier, or `0, 1, …` with `consecutiveIds`.
-fn ids<I: Ix>(p: &Projection<I>, labels: &[usize], consecutive: bool) -> Vec<i64> {
+fn ids<I: Ix>(p: &DiskProjection<I>, labels: &[usize], consecutive: bool) -> Vec<i64> {
     let mut first: BTreeMap<usize, i64> = BTreeMap::new();
     labels
         .iter()
@@ -809,7 +825,7 @@ fn ids<I: Ix>(p: &Projection<I>, labels: &[usize], consecutive: bool) -> Vec<i64
             *first.entry(*c).or_insert(if consecutive {
                 next
             } else {
-                p.ids[v].cast_signed()
+                p.id(v).cast_signed()
             })
         })
         .collect()
@@ -873,18 +889,18 @@ fn count(labels: &[usize]) -> i64 {
 
 /// The rows of a partition: `(nodeId, communityId)`.
 fn partition_rows<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     r: &mut Run<'_, '_>,
     labels: &[usize],
-) -> Result<Vec<Vec<Value>>, Error> {
+) -> Result<OutRows, Error> {
     let ids = ids(p, labels, r.cfg.bool("consecutiveIds"));
     let keep = kept(r, labels);
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for v in 0..labels.len() {
         if keep[v] {
             r.emit(
                 &mut rows,
-                vec![Value::Int(p.ids[v].cast_signed()), Value::Int(ids[v])],
+                vec![Value::Int(p.id(v).cast_signed()), Value::Int(ids[v])],
             )?;
         }
     }
@@ -899,9 +915,22 @@ struct Levels {
     converged: bool,
 }
 
+/// Bytes of one entry of a B-tree map of a level (a community or a node
+/// key with its value, and its share of a node).
+const LEVEL_MAP_ENTRY: usize = 64;
+
+/// The node state of one level of ALG-061 or 062 on a net of `c` nodes
+/// over `n` projected nodes (rmp #95): the level's membership and its
+/// community identifiers (`n` each), the colouring (a colour per node and
+/// the classes) and the totals of the local move (`c` each), and the
+/// modularity and renumbering maps (at most `c` entries each).
+fn level_bytes(n: usize, c: usize) -> usize {
+    n * 2 * size_of::<usize>() + c * (4 * size_of::<usize>() + 3 * LEVEL_MAP_ENTRY)
+}
+
 /// The rows and summary of a level-based run.
 fn level_output<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     r: &mut Run<'_, '_>,
     run: Levels,
 ) -> Result<Output, Error> {
@@ -916,7 +945,7 @@ fn level_output<I: Ix>(
     let final_ids = ids(p, &last, consecutive);
     let keep = kept(r, &last);
     let intermediate = r.cfg.bool("includeIntermediateCommunities");
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for v in 0..n {
         if !keep[v] {
             continue;
@@ -935,7 +964,7 @@ fn level_output<I: Ix>(
         r.emit(
             &mut rows,
             vec![
-                Value::Int(p.ids[v].cast_signed()),
+                Value::Int(p.id(v).cast_signed()),
                 inter,
                 Value::Int(final_ids[v]),
             ],
@@ -980,11 +1009,11 @@ fn check_levels_config(r: &Run<'_, '_>) -> Result<(), Error> {
     Ok(())
 }
 
-fn louvain<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn louvain<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     check_levels_config(r)?;
     let n = p.node_count();
-    let net = Net::of(p, weighted(r));
-    r.mem.grow(3 * net.bytes() + n * 24)?;
+    let net = Net::of(p, r.mem, weighted(r), None)?;
+    r.mem.grow(n * 24)?;
     let max_levels = usize::try_from(r.cfg.int("maxLevels")).unwrap_or(usize::MAX);
     let rounds = usize::try_from(r.cfg.int("maxIterations")).unwrap_or(usize::MAX);
     let tolerance = r.cfg.float("tolerance");
@@ -995,8 +1024,11 @@ fn louvain<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
     let mut modularities = Vec::new();
     let mut converged = false;
     let mut sched = r.sched.resized(net.len());
+    // The output's maps (`kept`, `ids`: at most one B-tree entry per node).
+    r.mem.grow(n * 2 * LEVEL_MAP_ENTRY)?;
     while levels.len() < max_levels {
         r.mem.check_now()?;
+        r.mem.grow(level_bytes(n, net.len()))?;
         let (_, moved, _) = local_move(&net, &sched, &mut part, 1.0, rounds, tolerance)?;
         let c = renumber(&mut part);
         if !moved && !levels.is_empty() {
@@ -1016,7 +1048,7 @@ fn louvain<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
         for v in &mut node_of {
             *v = part[*v];
         }
-        net = net.aggregate(&part, c);
+        net = net.aggregate(r.mem, &part, c)?;
         part = (0..c).collect();
         sched = r.sched.resized(c);
     }
@@ -1035,11 +1067,11 @@ fn run_leiden(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => leiden(p, r))
 }
 
-fn leiden<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn leiden<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     check_levels_config(r)?;
     let n = p.node_count();
-    let mut net = Net::of(p, weighted(r));
-    r.mem.grow(3 * net.bytes() + n * 32)?;
+    let mut net = Net::of(p, r.mem, weighted(r), None)?;
+    r.mem.grow(n * 32)?;
     let max_levels = usize::try_from(r.cfg.int("maxLevels")).unwrap_or(usize::MAX);
     let gamma = r.cfg.float("gamma");
     let theta = r.cfg.float("theta");
@@ -1052,7 +1084,10 @@ fn leiden<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error
     let mut converged = false;
     let mut sched = r.sched.resized(net.len());
     let rounds = usize::MAX;
+    r.mem.grow(n * 2 * LEVEL_MAP_ENTRY)?;
     while levels.len() < max_levels {
+        r.mem
+            .grow(level_bytes(n, net.len()) + net.len() * size_of::<usize>())?;
         r.mem.check_now()?;
         let (_, moved, _) = local_move(&net, &sched, &mut part, gamma, rounds, 0.0)?;
         let c = renumber(&mut part);
@@ -1089,7 +1124,7 @@ fn leiden<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error
         for v in &mut node_of {
             *v = refined[*v];
         }
-        net = net.aggregate(&refined, rc);
+        net = net.aggregate(r.mem, &refined, rc)?;
         part = next;
         sched = r.sched.resized(rc);
     }
@@ -1272,8 +1307,8 @@ fn approximate_exponent(x: f64) -> f64 {
 fn run_modularity_optimization(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => {
         let n = p.node_count();
-        let net = Net::of(p, weighted(r));
-        r.mem.grow(2 * net.bytes() + n * 16)?;
+        let net = Net::of(p, r.mem, weighted(r), None)?;
+        r.mem.grow(n * 16)?;
         let mut part = initial(p, r);
         let rounds = usize::try_from(r.cfg.int("maxIterations")).unwrap_or(usize::MAX);
         let tolerance = r.cfg.float("tolerance");
@@ -1299,11 +1334,11 @@ fn run_label_propagation(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => label_propagation(p, r))
 }
 
-fn label_propagation<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn label_propagation<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
     let w = weighted(r);
-    let net = Net::of(p, false);
-    r.mem.grow(net.bytes() + n * 24)?;
+    let net = Net::of(p, r.mem, false, None)?;
+    r.mem.grow(n * 24)?;
     let classes = net.colours();
     drop(net);
     let seeded = r.cfg.has("seedProperty");
@@ -1313,14 +1348,14 @@ fn label_propagation<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Ou
     let mut label: Vec<i64> = (0..n)
         .map(|v| {
             if seeded {
-                let s = p.node_props[0][v];
+                let s = p.node_prop(0, v);
                 if s.is_nan() {
-                    p.ids[v].cast_signed()
+                    p.id(v).cast_signed()
                 } else {
                     s as i64
                 }
             } else {
-                p.ids[v].cast_signed()
+                p.id(v).cast_signed()
             }
         })
         .collect();
@@ -1348,7 +1383,7 @@ fn label_propagation<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Ou
                         .map(|(u, slot)| {
                             let u = u.index();
                             let ew = if w { p.edge_prop(0, slot) } else { 1.0 };
-                            let nw = node_weight.map_or(1.0, |i| p.node_props[i][u]);
+                            let nw = node_weight.map_or(1.0, |i| p.node_prop(i, u));
                             (current[u], ew * nw)
                         })
                         .collect();
@@ -1406,7 +1441,7 @@ fn label_propagation<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Ou
     let consecutive = r.cfg.bool("consecutiveIds");
     let keep = kept(r, &parts);
     let consecutive_ids = ids(p, &parts, true);
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for v in 0..n {
         if keep[v] {
             let id = if consecutive {
@@ -1416,7 +1451,7 @@ fn label_propagation<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Ou
             };
             r.emit(
                 &mut rows,
-                vec![Value::Int(p.ids[v].cast_signed()), Value::Int(id)],
+                vec![Value::Int(p.id(v).cast_signed()), Value::Int(id)],
             )?;
         }
     }
@@ -1444,7 +1479,7 @@ fn run_sllpa(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => sllpa(p, r))
 }
 
-fn sllpa<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn sllpa<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
     let steps = usize::try_from(r.cfg.int("maxIterations")).unwrap_or(usize::MAX);
     let min_strength = r.cfg.float("minAssociationStrength");
@@ -1461,7 +1496,7 @@ fn sllpa<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error>
     let gens: Vec<std::sync::Mutex<rand::rngs::ChaCha8Rng>> = (0..blocks)
         .map(|b| std::sync::Mutex::new(rng(seed, b)))
         .collect();
-    let classes = Net::of(p, false).colours();
+    let classes = Net::of(p, r.mem, false, None)?.colours();
     // The slots each node has written.
     let mut written = vec![1usize; n];
     for step in 1..steps {
@@ -1528,7 +1563,7 @@ fn sllpa<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error>
             );
         }
     }
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     let key = Arc::<str>::from("communityIds");
     for (v, slots) in memory.iter().enumerate() {
         let mut m = slots.clone();
@@ -1546,10 +1581,10 @@ fn sllpa<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error>
         kept.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         let ids: Vec<Value> = kept
             .iter()
-            .map(|(_, l)| Value::Int(p.ids[*l].cast_signed()))
+            .map(|(_, l)| Value::Int(p.id(*l).cast_signed()))
             .collect();
         let values = Value::Record(vec![(key.clone(), Value::List(ids.into()))].into());
-        r.emit(&mut rows, vec![Value::Int(p.ids[v].cast_signed()), values])?;
+        r.emit(&mut rows, vec![Value::Int(p.id(v).cast_signed()), values])?;
     }
     Ok(Output::Rows {
         rows,
@@ -1717,7 +1752,7 @@ fn cut_search(
     }
 }
 
-fn max_k_cut<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn max_k_cut<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
     let k = usize::try_from(r.cfg.int("k")).unwrap_or(usize::MAX);
     if k > 127 {
@@ -1740,8 +1775,8 @@ fn max_k_cut<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
         ));
     }
     let seed = r.cfg.seed();
-    let net = Net::of(p, weighted(r));
-    r.mem.grow(2 * net.bytes() + n * 32)?;
+    let net = Net::of(p, r.mem, weighted(r), None)?;
+    r.mem.grow(n * 32)?;
     let classes = net.colours();
     let sched = r.sched;
     // The construction and the perturbations are sequential: one
@@ -1833,8 +1868,8 @@ fn max_k_cut<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
         }
     }
     let part = best.map(|b| b.1).unwrap_or_default();
-    let mut rows = Vec::new();
-    for (id, c) in p.ids.iter().zip(&part) {
+    let mut rows = OutRows::new();
+    for (id, c) in p.ids().zip(&part) {
         r.emit(
             &mut rows,
             vec![Value::Int(id.cast_signed()), Value::Int(*c as i64)],
@@ -1850,10 +1885,10 @@ fn max_k_cut<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
 /// integer, `None` for NaN, and for a negative value unless `negative`
 /// (GDS's modularity counts every value, `ModularityCalculator.create`;
 /// its conductance skips a negative one, `Conductance.java:276-280`).
-fn communities<I: Ix>(p: &Projection<I>, negative: bool) -> Vec<Option<i64>> {
-    p.node_props[0]
-        .iter()
-        .map(|x| (!x.is_nan() && (negative || *x >= 0.0)).then_some(*x as i64))
+fn communities<I: Ix>(p: &DiskProjection<I>, negative: bool) -> Vec<Option<i64>> {
+    (0..p.node_count())
+        .map(|v| p.node_prop(0, v))
+        .map(|x| (!x.is_nan() && (negative || x >= 0.0)).then_some(x as i64))
         .collect()
 }
 
@@ -1863,7 +1898,7 @@ type Counts = BTreeMap<i64, (f64, f64)>;
 
 /// [`Counts`] by blocks merged in block order, and the total weight.
 fn counts<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     r: &Run<'_, '_>,
     comm: &[Option<i64>],
 ) -> Result<(Counts, f64), Error> {
@@ -1903,7 +1938,7 @@ fn run_modularity(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => {
         let comm = communities(p, true);
         let (m, total) = counts(p, r, &comm)?;
-        let mut rows = Vec::new();
+        let mut rows = OutRows::new();
         for (c, (inside, all)) in m {
             let q = (inside - all * all * (1.0 / total)) / total;
             r.emit(&mut rows, vec![Value::Int(c), Value::Float(q)])?;
@@ -1916,7 +1951,7 @@ fn run_conductance(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => {
         let comm = communities(p, false);
         let (m, _) = counts(p, r, &comm)?;
-        let mut rows = Vec::new();
+        let mut rows = OutRows::new();
         for (c, (inside, all)) in m {
             let external = all - inside;
             if all > 0.0 {
