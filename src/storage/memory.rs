@@ -181,6 +181,17 @@ impl Reservation {
         drop(self.split(bytes));
     }
 
+    /// Adds `bytes` from the same accountant to this reservation, or
+    /// returns `false`, holding what it held, if they do not fit the cap.
+    #[must_use]
+    pub(crate) fn try_extend(&mut self, bytes: u64) -> bool {
+        let ok = self.accountant.try_charge(bytes);
+        if ok {
+            self.bytes += bytes;
+        }
+        ok
+    }
+
     /// Takes over the bytes of `other`, a reservation from the same
     /// accountant, so that one guard releases both.
     pub(crate) fn absorb(&mut self, mut other: Reservation) {

@@ -233,3 +233,23 @@ pub(crate) fn encode_all(values: &[Value]) -> Vec<u8> {
     }
     out
 }
+
+/// Appends the sort key of `v` for `ORDER BY` (TS-20 Sort): its key
+/// encoding, with every byte complemented for a descending key. The
+/// encodings are self-delimiting, hence prefix-free: two distinct
+/// encodings first differ at a position inside both, and complementing
+/// reverses that byte comparison, so the bytes of a descending key order
+/// as `crate::query::expr::sort_cmp` with `descending` set.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "first non-test callers come with #87-#92")
+)]
+pub(crate) fn encode_order(v: &Value, descending: bool, out: &mut Vec<u8>) {
+    let start = out.len();
+    encode(v, out);
+    if descending {
+        for b in &mut out[start..] {
+            *b = !*b;
+        }
+    }
+}

@@ -23,7 +23,11 @@
 //! * **Memory** (#39 point 8): sort, aggregation and distinct reserve
 //!   through the buffer pool and the memory accountant in chunks of the
 //!   larger of the shortfall and [`CHUNK`] bytes ([`Held`]); a refusal
-//!   fails the statement with 51N72 and the transaction is aborted.
+//!   fails the statement with 51N72 and the transaction is aborted. A
+//!   spillable operator holds a [`Workspace`] instead (rmp #86): growth
+//!   past its quota, or refused by the cap or the transaction's memory
+//!   limit, returns `false` and the operator spills; only its minimum
+//!   workspace fails the statement.
 //! * **Writes** ([`write`]) are blocking: an `INSERT`, `SET` or `REMOVE`
 //!   reads all its input before it writes, so a statement sees the
 //!   binding table of the one before it and its own writes do not feed its
@@ -42,6 +46,8 @@
 
 mod ops;
 pub(crate) mod profile;
+#[cfg(test)]
+mod spill_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 pub(crate) mod write;
@@ -334,6 +340,196 @@ impl Held {
 impl Drop for Held {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// The largest quota of an operator workspace: 64 MiB (TS-08 Quotas).
+pub(crate) const MAX_QUOTA: u64 = 64 << 20;
+
+/// The minimum workspace of a spilling operator: the sorter's minimum
+/// (64 KiB) and one spill-file buffer (64 KiB), reserved at its first
+/// spill (TS-20 Memory).
+pub(crate) const MIN_WORKSPACE: u64 =
+    crate::storage::sort::MIN_MEMORY + crate::storage::spill::WRITE_BUFFER as u64;
+
+/// The memory of a spillable operator (design Q1 of M-S8Q, rmp #86;
+/// TS-20 Memory): a reservation from the accountant, charged to the
+/// transaction's memory limit, that grows in chunks of [`CHUNK`] bytes up
+/// to the operator quota Q_op = min(64 MiB, cap / 16). Unlike [`Held`], a
+/// refused growth does not fail the statement: [`Workspace::try_grow`]
+/// returns `false` past Q_op, when the cap refuses (51N72) and when the
+/// transaction's memory limit refuses (51N73), and the operator spills.
+/// Only [`Workspace::must_grow`], the operator's minimum, fails. The
+/// spill primitives ([`crate::storage::sort::Sorter`],
+/// [`crate::storage::spill::RowSpool`],
+/// [`crate::storage::spill::SpillMap`]) ask it through
+/// [`Workspace::budget`].
+#[derive(Debug, Default)]
+pub(crate) struct Workspace {
+    res: Option<Reservation>,
+    /// The transaction's operator counter its reservation is added to
+    /// (the memory limit, rmp #49).
+    counted: Option<crate::sync::Arc<crate::sync::atomic::AtomicU64>>,
+    /// Bytes granted to the operator's buffers.
+    used: u64,
+    /// The most bytes reserved at once (PROFILE's peak memory).
+    peak: u64,
+}
+
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "first non-test callers come with #87-#92")
+)]
+impl Workspace {
+    /// The operator quota of the database of `cx`: min(64 MiB, cap / 16),
+    /// or the tests' override.
+    pub(crate) fn quota(cx: &Cx<'_>) -> u64 {
+        let core = cx.tx.engine().core();
+        #[cfg(test)]
+        if let Some(q) = *core
+            .spill_quota_override
+            .lock()
+            .unwrap_or_else(crate::sync::PoisonError::into_inner)
+        {
+            return q;
+        }
+        (core.accountant.cap() / 16).min(MAX_QUOTA)
+    }
+
+    /// Bytes reserved now.
+    pub(crate) fn reserved(&self) -> u64 {
+        self.res.as_ref().map_or(0, Reservation::bytes)
+    }
+
+    /// Bytes granted to the operator's buffers.
+    pub(crate) fn used(&self) -> u64 {
+        self.used
+    }
+
+    /// The most bytes reserved at once.
+    pub(crate) fn peak(&self) -> u64 {
+        self.peak
+    }
+
+    /// Reserves `need` more: first against the transaction's memory limit,
+    /// then from the pool, which evicts before it refuses.
+    fn reserve(&mut self, cx: &mut Cx<'_>, need: u64) -> Result<(), StorageError> {
+        cx.tx.check_memory(need)?;
+        let r = cx.tx.engine().core().pool.reserve(need)?;
+        let c = self
+            .counted
+            .get_or_insert_with(|| cx.tx.operator_bytes.clone());
+        c.fetch_add(need, crate::sync::atomic::Ordering::Relaxed);
+        match &mut self.res {
+            Some(h) => h.absorb(r),
+            None => self.res = Some(r),
+        }
+        self.peak = self.peak.max(self.reserved());
+        cx.st.peak_memory = cx.st.peak_memory.max(cx.tx.memory_held());
+        Ok(())
+    }
+
+    /// Grants `bytes` more to the operator, reserving the larger of the
+    /// shortfall and [`CHUNK`] when the reservation does not cover them,
+    /// never past the quota. Returns `false`, holding what it held, past
+    /// the quota or when the cap or the transaction's memory limit refuses:
+    /// the operator then spills.
+    ///
+    /// # Errors
+    ///
+    /// Errors of the pool other than a refusal: an unusable database, an
+    /// I/O error while it freed a slot.
+    pub(crate) fn try_grow(&mut self, cx: &mut Cx<'_>, bytes: u64) -> Result<bool, Error> {
+        let Some(want) = self.used.checked_add(bytes) else {
+            return Ok(false);
+        };
+        let have = self.reserved();
+        if want <= have {
+            self.used = want;
+            return Ok(true);
+        }
+        let quota = Workspace::quota(cx);
+        if want > quota {
+            return Ok(false);
+        }
+        let need = (want - have).max(CHUNK).min(quota - have);
+        match self.reserve(cx, need) {
+            Ok(()) => {
+                self.used = want;
+                Ok(true)
+            }
+            Err(StorageError::MemoryLimit { .. } | StorageError::TransactionMemoryLimit { .. }) => {
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Grants `bytes` more that the operator cannot work without, past the
+    /// quota; the reservation is at least [`MIN_WORKSPACE`] afterwards.
+    ///
+    /// # Errors
+    ///
+    /// 51N73 when the transaction's memory limit refuses, 51N72 when the
+    /// cap refuses (FR-LIM-001); as [`Workspace::try_grow`].
+    pub(crate) fn must_grow(&mut self, cx: &mut Cx<'_>, bytes: u64) -> Result<(), Error> {
+        let want = self
+            .used
+            .checked_add(bytes)
+            .ok_or(StorageError::MemoryLimit { requested: bytes })?;
+        let target = want.max(MIN_WORKSPACE);
+        let have = self.reserved();
+        if target > have {
+            self.reserve(cx, target - have)?;
+        }
+        self.used = want;
+        Ok(())
+    }
+
+    /// The workspace as the budget of a spill primitive, with the
+    /// statement's status check as its tick.
+    pub(crate) fn budget<'w, 'c, 'a>(
+        &'w mut self,
+        cx: &'c mut Cx<'a>,
+    ) -> WorkspaceBudget<'w, 'c, 'a> {
+        WorkspaceBudget { ws: self, cx }
+    }
+
+    /// Releases everything.
+    pub(crate) fn release(&mut self) {
+        if let (Some(r), Some(c)) = (self.res.take(), &self.counted) {
+            c.fetch_sub(r.bytes(), crate::sync::atomic::Ordering::Relaxed);
+        }
+        self.used = 0;
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// A [`Workspace`] lent to a spill primitive with the statement it serves
+/// ([`Workspace::budget`]).
+pub(crate) struct WorkspaceBudget<'w, 'c, 'a> {
+    ws: &'w mut Workspace,
+    cx: &'c mut Cx<'a>,
+}
+
+impl crate::storage::spill::Budget for WorkspaceBudget<'_, '_, '_> {
+    type Error = Error;
+
+    fn try_grow(&mut self, bytes: u64) -> Result<bool, Error> {
+        self.ws.try_grow(self.cx, bytes)
+    }
+
+    fn must_grow(&mut self, bytes: u64) -> Result<(), Error> {
+        self.ws.must_grow(self.cx, bytes)
+    }
+
+    fn tick(&mut self) -> Result<(), Error> {
+        self.cx.st.tick()
     }
 }
 

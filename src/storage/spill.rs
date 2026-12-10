@@ -26,14 +26,33 @@
 //! - **[`SpillWriter`]** appends through a buffer the caller sizes and
 //!   accounts: [`WRITE_BUFFER`] for a run, the sort buffer's share for the
 //!   sorter ([`super::sort`]).
-//! - **Runs** ([`RunWriter`], [`RunReader`]). Records sorted by key, each in
-//!   the sorter's record format (2-byte key length, 4-byte value length,
-//!   key, value, little-endian), then one 8-byte offset per record, then a
-//!   footer: record count, offset-array position, first and last key, then
-//!   the footer length and its CRC-32C. A point lookup is a binary search
-//!   over the offset array; a range cursor starts at a lower bound. Both
-//!   read through a cache of one block. The footer at the end of the file
+//! - **Records.** A key length and a value length (`u32` each,
+//!   little-endian), the key and the value ([`put_record`]): the format of
+//!   sorter runs, runs and row spools.
+//! - **Runs** ([`RunWriter`], [`RunReader`]). Records sorted by key, keys of
+//!   at most 1 024 bytes, then one 8-byte offset per record, then a footer:
+//!   record count, offset-array position, first and last key, then the
+//!   footer length and its CRC-32C. A point lookup is a binary search over
+//!   the offset array; a range cursor starts at a lower bound. Both read
+//!   through a cache of one block. The footer at the end of the file
 //!   follows LevelDB's table layout (R-LEVELDB `doc/table_format.md:14, 46`).
+//! - **Budgets** ([`Budget`]; design Q1 of M-S8Q, rmp #86). A user that can
+//!   spill asks its budget for memory before it allocates: a refusal
+//!   (`Ok(false)`, at the quota, the cap or the transaction's memory limit)
+//!   makes it spill and continue in what it holds; only its minimum
+//!   workspace is asked for with [`Budget::must_grow`], which fails when it
+//!   is refused. DataFusion's operators spill the same way when
+//!   `MemoryReservation::try_grow` fails (R-DF @ `7a36ea4`
+//!   `datafusion/execution/src/memory_pool/mod.rs:70-72`,
+//!   `physical-plan/src/sorts/sort.rs:1220-1250`). A statement's operator
+//!   uses its workspace (`crate::query::exec::Workspace`); an index build or
+//!   a fast load a [`Fixed`] budget reserved when it starts.
+//! - **[`RowSpool`]**: a first-in first-out spool of records, in memory up
+//!   to its budget, then in one spill file, as PostgreSQL's `BufFile`
+//!   (R-PG `src/backend/storage/file/buffile.c:4-20`).
+//! - **[`SpillMap`]**: an ordered byte map, newest value wins, in memory up
+//!   to its budget, then frozen as runs, compacted into one above 8 runs
+//!   (design D2 of M-S8D).
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -41,10 +60,10 @@ use std::path::{Path, PathBuf};
 use crate::obs::MetricsSink;
 use crate::obs::names::store_size::SPILL_BYTES;
 use crate::sync::Arc;
-use crate::sync::atomic::{AtomicU64, Ordering};
+use crate::sync::atomic::Ordering;
 
 use super::btree::MAX_KEY;
-use super::engine::Engine;
+use super::engine::{Core, Engine};
 use super::error::{Error, Result};
 use super::memory::Reservation;
 use super::pool::Pool;
@@ -60,8 +79,8 @@ const BLOCK_HEAD: usize = 8;
 pub(crate) const PAYLOAD: usize = BLOCK - BLOCK_HEAD;
 /// The write buffer of a run (TS-05: 64 KiB per file being written).
 pub(crate) const WRITE_BUFFER: usize = 64 << 10;
-/// Bytes of a record header: key length (u16) and value length (u32).
-pub(crate) const RECORD_HEAD: usize = 6;
+/// Bytes of a record header: key length (u32) and value length (u32).
+pub(crate) const RECORD_HEAD: usize = 8;
 
 /// The error of a spill file whose bytes are not what was written: not
 /// [`Error::Corruption`], which is the database's, because no database
@@ -73,8 +92,8 @@ fn damaged(what: &'static str) -> Error {
 /// The header of the record `(key, value)`.
 pub(crate) fn record_head(key: &[u8], value: &[u8]) -> [u8; RECORD_HEAD] {
     let mut h = [0u8; RECORD_HEAD];
-    h[..2].copy_from_slice(&(key.len() as u16).to_le_bytes());
-    h[2..].copy_from_slice(&(value.len() as u32).to_le_bytes());
+    h[..4].copy_from_slice(&(key.len() as u32).to_le_bytes());
+    h[4..].copy_from_slice(&(value.len() as u32).to_le_bytes());
     h
 }
 
@@ -87,8 +106,8 @@ pub(crate) fn put_record(out: &mut Vec<u8>, key: &[u8], value: &[u8]) {
 
 /// The key and value lengths of the record header `h`.
 fn head_lens(h: &[u8]) -> (usize, usize) {
-    let k = usize::from(u16::from_le_bytes([h[0], h[1]]));
-    let v = u32::from_le_bytes([h[2], h[3], h[4], h[5]]) as usize;
+    let k = u32::from_le_bytes([h[0], h[1], h[2], h[3]]) as usize;
+    let v = u32::from_le_bytes([h[4], h[5], h[6], h[7]]) as usize;
     (k, v)
 }
 
@@ -126,13 +145,12 @@ pub(crate) fn clear_tmp(storage: &dyn Storage, location: &Path) -> Result<()> {
 }
 
 /// How a [`SpillDir`] names its files.
-enum Names<'a> {
+enum Names {
     /// `<kind>-<n>` with `n` from the database's per-open counter, in
-    /// `tmp/`, which open emptied: a collision is a bug.
-    Shared {
-        counter: &'a AtomicU64,
-        kind: &'static str,
-    },
+    /// `tmp/`, which open emptied: a collision is a bug. The handle keeps
+    /// the core, so that a statement's operator can own its files (TS-20
+    /// Memory, Ownership).
+    Shared { core: Arc<Core>, kind: &'static str },
     /// `<prefix>-<n>` in a directory of the caller (tests and the
     /// laboratory), which no open empties: a file of the same name is a
     /// leftover of a crashed run and is replaced.
@@ -140,22 +158,22 @@ enum Names<'a> {
 }
 
 /// Where one user creates its spill files, and how they are named.
-pub(crate) struct SpillDir<'a> {
-    storage: &'a dyn Storage,
+pub(crate) struct SpillDir {
+    storage: Arc<dyn Storage>,
     dir: PathBuf,
-    names: Names<'a>,
+    names: Names,
     sink: Arc<dyn MetricsSink>,
 }
 
-impl<'a> SpillDir<'a> {
+impl SpillDir {
     /// Files `<prefix>-<n>` in the caller's directory `dir`, with `n` from
     /// 0 (tests and the laboratory).
     pub(crate) fn caller(
-        storage: &'a dyn Storage,
+        storage: Arc<dyn Storage>,
         dir: &Path,
         prefix: &str,
         sink: Arc<dyn MetricsSink>,
-    ) -> SpillDir<'a> {
+    ) -> SpillDir {
         SpillDir {
             storage,
             dir: dir.to_path_buf(),
@@ -173,12 +191,15 @@ impl<'a> SpillDir<'a> {
     ///
     /// [`Error::Io`]: `AlreadyExists` for a name collision in `tmp/`,
     /// ENOSPC, or any other error of the storage.
-    pub(crate) fn create(&mut self) -> Result<SpillFile<'a>> {
+    pub(crate) fn create(&mut self) -> Result<SpillFile> {
         let (name, replace) = match &mut self.names {
             // Relaxed: the counter only has to hand out each value once,
             // which every atomic read-modify-write guarantees.
-            Names::Shared { counter, kind } => (
-                format!("{kind}-{}", counter.fetch_add(1, Ordering::Relaxed)),
+            Names::Shared { core, kind } => (
+                format!(
+                    "{kind}-{}",
+                    core.spill_names.fetch_add(1, Ordering::Relaxed)
+                ),
                 false,
             ),
             Names::Own { prefix, next } => {
@@ -195,7 +216,7 @@ impl<'a> SpillDir<'a> {
             r => r?,
         };
         Ok(SpillFile {
-            storage: self.storage,
+            storage: self.storage.clone(),
             path,
             file: Some(file),
             len: 0,
@@ -207,23 +228,20 @@ impl<'a> SpillDir<'a> {
 impl Engine {
     /// The spill files of kind `kind` (TS-05 Names: `ws`, `sort`, `op`,
     /// `proj`) in this database's `tmp/`.
-    pub(crate) fn spill_dir(&self, kind: &'static str) -> SpillDir<'_> {
-        let core = self.core();
+    pub(crate) fn spill_dir(&self, kind: &'static str) -> SpillDir {
+        let core = self.core_arc();
         SpillDir {
-            storage: &*core.storage,
+            storage: core.storage.clone(),
             dir: core.location.join(TMP),
-            names: Names::Shared {
-                counter: &core.spill_names,
-                kind,
-            },
             sink: core.sink.clone(),
+            names: Names::Shared { core, kind },
         }
     }
 }
 
 /// One spill file: its blocks and its removal.
-pub(crate) struct SpillFile<'a> {
-    storage: &'a dyn Storage,
+pub(crate) struct SpillFile {
+    storage: Arc<dyn Storage>,
     path: PathBuf,
     /// `None` once removed.
     file: Option<Box<dyn StorageFile>>,
@@ -232,7 +250,7 @@ pub(crate) struct SpillFile<'a> {
     sink: Arc<dyn MetricsSink>,
 }
 
-impl SpillFile<'_> {
+impl SpillFile {
     /// The file's path.
     pub(crate) fn path(&self) -> &Path {
         &self.path
@@ -318,7 +336,7 @@ impl SpillFile<'_> {
     }
 }
 
-impl Drop for SpillFile<'_> {
+impl Drop for SpillFile {
     fn drop(&mut self) {
         self.discard();
     }
@@ -350,8 +368,8 @@ fn compact(b: &mut [u8], start: usize) -> Option<usize> {
 
 /// Appends a stream of bytes to a [`SpillFile`] in blocks, through a
 /// buffer of whole blocks.
-pub(crate) struct SpillWriter<'a> {
-    file: SpillFile<'a>,
+pub(crate) struct SpillWriter {
+    file: SpillFile,
     buf: Vec<u8>,
     /// Bytes of `buf` used: its capacity rounded down to whole blocks.
     cap: usize,
@@ -361,14 +379,14 @@ pub(crate) struct SpillWriter<'a> {
     payload: u64,
 }
 
-impl<'a> SpillWriter<'a> {
+impl SpillWriter {
     /// A writer of `file` through `buf`, whose capacity, rounded down to
     /// whole blocks, it uses and never exceeds.
     ///
     /// # Errors
     ///
     /// [`Error::InvalidArgument`] if `buf` cannot hold one block.
-    pub(crate) fn new(file: SpillFile<'a>, mut buf: Vec<u8>) -> Result<SpillWriter<'a>> {
+    pub(crate) fn new(file: SpillFile, mut buf: Vec<u8>) -> Result<SpillWriter> {
         let cap = buf.capacity() / BLOCK * BLOCK;
         if cap == 0 {
             return Err(Error::InvalidArgument(
@@ -457,7 +475,7 @@ impl<'a> SpillWriter<'a> {
     /// # Errors
     ///
     /// As [`SpillWriter::write`].
-    pub(crate) fn finish(mut self) -> Result<(SpillFile<'a>, Vec<u8>)> {
+    pub(crate) fn finish(mut self) -> Result<(SpillFile, Vec<u8>)> {
         if let Some(h) = self.open {
             self.seal(h);
         }
@@ -468,10 +486,10 @@ impl<'a> SpillWriter<'a> {
 
 /// Memory a [`RunWriter`] reserves: its write buffer, the one-block buffer
 /// of its offsets, and the first and last keys.
-const RUN_WRITER_MEMORY: usize = WRITE_BUFFER + BLOCK + 2 * MAX_KEY;
+pub(crate) const RUN_WRITER_MEMORY: usize = WRITE_BUFFER + BLOCK + 2 * MAX_KEY;
 /// Memory a [`RunReader`] or a [`RunCursor`] reserves: one block, a key and
 /// the footer.
-const RUN_READER_MEMORY: usize = BLOCK + 3 * MAX_KEY + 64;
+pub(crate) const RUN_READER_MEMORY: usize = BLOCK + 3 * MAX_KEY + 64;
 /// Longest footer: count, offset-array position, two key lengths and two
 /// keys.
 const MAX_FOOTER: usize = 8 + 8 + 2 + MAX_KEY + 2 + MAX_KEY;
@@ -481,16 +499,18 @@ const MAX_FOOTER: usize = 8 + 8 + 2 + MAX_KEY + 2 + MAX_KEY;
 /// The offsets go to a second spill file while the records are written,
 /// and are copied after them by [`RunWriter::finish`], so the writer's
 /// memory does not grow with the record count.
-pub(crate) struct RunWriter<'a> {
-    data: SpillWriter<'a>,
-    offsets: SpillWriter<'a>,
+pub(crate) struct RunWriter {
+    data: SpillWriter,
+    offsets: SpillWriter,
     count: u64,
     first: Vec<u8>,
     last: Vec<u8>,
-    _memory: Reservation,
+    /// `None` when the caller accounts for the writer's memory
+    /// ([`RunWriter::uncharged`]).
+    _memory: Option<Reservation>,
 }
 
-impl<'a> RunWriter<'a> {
+impl RunWriter {
     /// Starts a run in `dir`, reserving its buffers from `pool`'s
     /// accountant (TS-08).
     ///
@@ -498,8 +518,22 @@ impl<'a> RunWriter<'a> {
     ///
     /// [`Error::MemoryLimit`] if the reservation does not fit the cap;
     /// [`Error::Io`] if a file cannot be created.
-    pub(crate) fn new(dir: &mut SpillDir<'a>, pool: &Pool) -> Result<RunWriter<'a>> {
+    pub(crate) fn new(dir: &mut SpillDir, pool: &Pool) -> Result<RunWriter> {
         let memory = pool.reserve(RUN_WRITER_MEMORY as u64)?;
+        RunWriter::start(dir, Some(memory))
+    }
+
+    /// Starts a run in `dir` whose memory, [`RUN_WRITER_MEMORY`] bytes, the
+    /// caller has reserved from its workspace (a [`SpillMap`]).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Io`] if a file cannot be created.
+    pub(crate) fn uncharged(dir: &mut SpillDir) -> Result<RunWriter> {
+        RunWriter::start(dir, None)
+    }
+
+    fn start(dir: &mut SpillDir, memory: Option<Reservation>) -> Result<RunWriter> {
         let data = SpillWriter::new(dir.create()?, Vec::with_capacity(WRITE_BUFFER))?;
         let offsets = SpillWriter::new(dir.create()?, Vec::with_capacity(BLOCK))?;
         Ok(RunWriter {
@@ -546,7 +580,7 @@ impl<'a> RunWriter<'a> {
     /// # Errors
     ///
     /// [`Error::Io`] if a file cannot be written or read back.
-    pub(crate) fn finish(mut self) -> Result<SpillFile<'a>> {
+    pub(crate) fn finish(mut self) -> Result<SpillFile> {
         let offsets_at = self.data.payload_len();
         let (offsets, mut buf) = self.offsets.finish()?;
         for b in 0..offsets.blocks() {
@@ -587,7 +621,7 @@ impl Block {
     }
 
     /// Fills `out` from payload position `pos` of `file`.
-    fn read(&mut self, file: &SpillFile<'_>, pos: u64, out: &mut [u8]) -> Result<()> {
+    fn read(&mut self, file: &SpillFile, pos: u64, out: &mut [u8]) -> Result<()> {
         let mut done = 0;
         while done < out.len() {
             let p = pos + done as u64;
@@ -614,7 +648,7 @@ impl Block {
     /// `len` bytes from payload position `pos` of `file` into `out`.
     fn read_vec(
         &mut self,
-        file: &SpillFile<'_>,
+        file: &SpillFile,
         pos: u64,
         len: usize,
         out: &mut Vec<u8>,
@@ -624,14 +658,14 @@ impl Block {
         self.read(file, pos, out)
     }
 
-    fn u64_at(&mut self, file: &SpillFile<'_>, pos: u64) -> Result<u64> {
+    fn u64_at(&mut self, file: &SpillFile, pos: u64) -> Result<u64> {
         let mut b = [0u8; 8];
         self.read(file, pos, &mut b)?;
         Ok(u64::from_le_bytes(b))
     }
 
     /// The key and value lengths of the record at `pos`.
-    fn head(&mut self, file: &SpillFile<'_>, pos: u64) -> Result<(usize, usize)> {
+    fn head(&mut self, file: &SpillFile, pos: u64) -> Result<(usize, usize)> {
         let mut h = [0u8; RECORD_HEAD];
         self.read(file, pos, &mut h)?;
         Ok(head_lens(&h))
@@ -646,7 +680,7 @@ struct RunIndex {
 
 impl RunIndex {
     /// The payload position of record `i`.
-    fn offset(&self, cache: &mut Block, file: &SpillFile<'_>, i: u64) -> Result<u64> {
+    fn offset(&self, cache: &mut Block, file: &SpillFile, i: u64) -> Result<u64> {
         let pos = cache.u64_at(file, self.offsets_at + 8 * i)?;
         if pos >= self.offsets_at {
             return Err(damaged("a run offset past its records"));
@@ -659,7 +693,7 @@ impl RunIndex {
     fn lower_bound(
         &self,
         cache: &mut Block,
-        file: &SpillFile<'_>,
+        file: &SpillFile,
         key: &[u8],
         scratch: &mut Vec<u8>,
     ) -> Result<u64> {
@@ -680,17 +714,18 @@ impl RunIndex {
 }
 
 /// Reads a run written by [`RunWriter`].
-pub(crate) struct RunReader<'a> {
-    file: SpillFile<'a>,
+pub(crate) struct RunReader {
+    file: SpillFile,
     index: RunIndex,
     first: Vec<u8>,
     last: Vec<u8>,
     cache: Block,
     scratch: Vec<u8>,
-    _memory: Reservation,
+    /// `None` when the caller accounts for the reader's memory.
+    _memory: Option<Reservation>,
 }
 
-impl<'a> RunReader<'a> {
+impl RunReader {
     /// Opens the run in `file`, reading and checking its footer, and
     /// reserves its block cache from `pool`'s accountant.
     ///
@@ -698,8 +733,22 @@ impl<'a> RunReader<'a> {
     ///
     /// [`Error::MemoryLimit`]; an `InvalidData` [`Error::Io`] if the file
     /// is not a whole run; any other I/O error.
-    pub(crate) fn open(file: SpillFile<'a>, pool: &Pool) -> Result<RunReader<'a>> {
+    pub(crate) fn open(file: SpillFile, pool: &Pool) -> Result<RunReader> {
         let memory = pool.reserve(RUN_READER_MEMORY as u64)?;
+        RunReader::read(file, Some(memory))
+    }
+
+    /// Opens the run in `file`, whose memory, [`RUN_READER_MEMORY`] bytes,
+    /// the caller has reserved from its workspace (a [`SpillMap`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`RunReader::open`], [`Error::MemoryLimit`] excepted.
+    pub(crate) fn uncharged(file: SpillFile) -> Result<RunReader> {
+        RunReader::read(file, None)
+    }
+
+    fn read(file: SpillFile, memory: Option<Reservation>) -> Result<RunReader> {
         let mut cache = Block::new();
         let len = file.payload_len();
         if len < 8 {
@@ -802,8 +851,22 @@ impl<'a> RunReader<'a> {
     /// # Errors
     ///
     /// [`Error::MemoryLimit`]; as [`RunReader::get`].
-    pub(crate) fn range(&self, lower: &[u8], pool: &Pool) -> Result<RunCursor<'_, 'a>> {
+    pub(crate) fn range(&self, lower: &[u8], pool: &Pool) -> Result<RunCursor<'_>> {
         let memory = pool.reserve(RUN_READER_MEMORY as u64)?;
+        self.cursor(lower, Some(memory))
+    }
+
+    /// [`RunReader::range`] with its memory, [`RUN_READER_MEMORY`] bytes,
+    /// reserved by the caller.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunReader::get`].
+    pub(crate) fn range_uncharged(&self, lower: &[u8]) -> Result<RunCursor<'_>> {
+        self.cursor(lower, None)
+    }
+
+    fn cursor(&self, lower: &[u8], memory: Option<Reservation>) -> Result<RunCursor<'_>> {
         let mut cache = Block::new();
         let mut scratch = Vec::with_capacity(MAX_KEY);
         let next = self
@@ -825,17 +888,17 @@ impl<'a> RunReader<'a> {
 }
 
 /// A cursor of [`RunReader::range`].
-pub(crate) struct RunCursor<'r, 'a> {
-    run: &'r RunReader<'a>,
+pub(crate) struct RunCursor<'r> {
+    run: &'r RunReader,
     cache: Block,
     /// Index of the next record.
     next: u64,
     /// Payload position of the next record.
     pos: u64,
-    _memory: Reservation,
+    _memory: Option<Reservation>,
 }
 
-impl RunCursor<'_, '_> {
+impl RunCursor<'_> {
     /// Puts the next record in `key` and `value` and returns `true`, or
     /// returns `false` after the last.
     ///
@@ -860,5 +923,613 @@ impl RunCursor<'_, '_> {
     }
 }
 
+/// The kind of the spill files of a statement's operators: sorter runs,
+/// row spools and maps (TS-05 Names).
+pub(crate) const OP_KIND: &str = "op";
+
+/// The memory of a user that can spill (module documentation).
+pub(crate) trait Budget {
+    /// The error the user returns: the storage's, or a statement's.
+    type Error: From<Error>;
+
+    /// Asks for `bytes` more. `Ok(false)` refuses them: the user spills and
+    /// continues within what it holds.
+    ///
+    /// # Errors
+    ///
+    /// A failure other than a refusal: the database became unusable, or an
+    /// I/O error while the pool freed a slot.
+    fn try_grow(&mut self, bytes: u64) -> std::result::Result<bool, Self::Error>;
+
+    /// Asks for `bytes` more that the user cannot work without: its
+    /// minimum workspace, or the buffers of its longest record. Granted
+    /// past the quota.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::MemoryLimit`] (51N72) or [`Error::TransactionMemoryLimit`]
+    /// (51N73) when they are refused; as [`Budget::try_grow`].
+    fn must_grow(&mut self, bytes: u64) -> std::result::Result<(), Self::Error>;
+
+    /// Called once per record by a loop that does not return to its caller
+    /// (a merge pass, a freeze): a statement's status check.
+    ///
+    /// # Errors
+    ///
+    /// The check's error (25N14 when the statement is cancelled).
+    fn tick(&mut self) -> std::result::Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+/// Asks `b` for `bytes`, past its quota if it refuses them.
+///
+/// # Errors
+///
+/// As [`Budget::must_grow`].
+pub(crate) fn grow<B: Budget>(b: &mut B, bytes: u64) -> std::result::Result<(), B::Error> {
+    if !b.try_grow(bytes)? {
+        b.must_grow(bytes)?;
+    }
+    Ok(())
+}
+
+/// A budget reserved whole when its user starts: the sorter of an index
+/// build or a fast load (TS-08). [`Budget::must_grow`] past it, for a
+/// record longer than it allows, charges the accountant directly.
+#[derive(Debug)]
+pub(crate) struct Fixed {
+    res: Reservation,
+    used: u64,
+}
+
+impl Fixed {
+    /// Reserves `bytes` from `pool`'s accountant.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::MemoryLimit`] if they do not fit the cap.
+    pub(crate) fn reserve(pool: &Pool, bytes: u64) -> Result<Fixed> {
+        Ok(Fixed {
+            res: pool.reserve(bytes)?,
+            used: 0,
+        })
+    }
+
+    /// Bytes reserved.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.res.bytes()
+    }
+}
+
+impl Budget for Fixed {
+    type Error = Error;
+
+    fn try_grow(&mut self, bytes: u64) -> Result<bool> {
+        match self.used.checked_add(bytes) {
+            Some(t) if t <= self.res.bytes() => {
+                self.used = t;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    fn must_grow(&mut self, bytes: u64) -> Result<()> {
+        let t = self
+            .used
+            .checked_add(bytes)
+            .ok_or(Error::MemoryLimit { requested: bytes })?;
+        let more = t.saturating_sub(self.res.bytes());
+        if more > 0 && !self.res.try_extend(more) {
+            return Err(Error::MemoryLimit { requested: more });
+        }
+        self.used = t;
+        Ok(())
+    }
+}
+
+/// A spill file of records read in order through a buffer of whole
+/// blocks, each block checked against its CRC-32C before its records are
+/// used. The buffer must hold the longest record and one block.
+pub(crate) struct RecordReader {
+    file: SpillFile,
+    /// The next block to read.
+    next: u64,
+    buf: Vec<u8>,
+    /// Offset in `buf` of the current record.
+    at: usize,
+}
+
+impl RecordReader {
+    /// A reader of `file` from its start, through `buf`, whose capacity it
+    /// keeps.
+    pub(crate) fn new(file: SpillFile, mut buf: Vec<u8>) -> RecordReader {
+        buf.clear();
+        RecordReader {
+            file,
+            next: 0,
+            buf,
+            at: 0,
+        }
+    }
+
+    /// The file read.
+    pub(crate) fn file(&self) -> &SpillFile {
+        &self.file
+    }
+
+    /// Makes the record at the current position whole in the buffer.
+    /// Returns `false` at the end of the file.
+    ///
+    /// # Errors
+    ///
+    /// An `InvalidData` [`Error::Io`] for a block that fails its CRC-32C, a
+    /// file that ends inside a record or a buffer too small for a record;
+    /// any other I/O error.
+    pub(crate) fn fill(&mut self) -> Result<bool> {
+        loop {
+            let have = self.buf.len() - self.at;
+            if have >= RECORD_HEAD && have >= record_len(&self.buf[self.at..]) {
+                return Ok(true);
+            }
+            let left = self.file.blocks() - self.next;
+            if left == 0 {
+                if have == 0 {
+                    return Ok(false);
+                }
+                return Err(damaged("a spill file ends inside a record"));
+            }
+            // Move the partial record to the front and read whole blocks
+            // after it.
+            self.buf.copy_within(self.at.., 0);
+            self.buf.truncate(have);
+            self.at = 0;
+            let n = (((self.buf.capacity() - have) / BLOCK) as u64).min(left);
+            if n == 0 {
+                return Err(damaged(
+                    "a spill read buffer smaller than a record and a block",
+                ));
+            }
+            self.file.read_blocks(self.next, n, &mut self.buf)?;
+            self.next += n;
+        }
+    }
+
+    /// The key and value of the current record, made whole by
+    /// [`RecordReader::fill`].
+    pub(crate) fn current(&self) -> (&[u8], &[u8]) {
+        let (k, v, _) = record(&self.buf, self.at);
+        (k, v)
+    }
+
+    /// Moves past the current record.
+    pub(crate) fn advance(&mut self) {
+        let (_, _, n) = record(&self.buf, self.at);
+        self.at += n;
+    }
+}
+
+/// The states of a [`RowSpool`].
+enum Spool {
+    /// Records in memory, in the record format.
+    Memory(Vec<u8>),
+    /// Records written to a file.
+    Writing(SpillWriter),
+    /// The records in memory, read from offset `at`.
+    ReadMemory { buf: Vec<u8>, at: usize },
+    /// The records read back from their file; `started` once one was
+    /// returned, so that the next call moves past it.
+    ReadFile { reader: RecordReader, started: bool },
+    /// Between two states, and after a failure.
+    Failed,
+}
+
+/// A first-in first-out spool of records (design Q4 of M-S8Q, rmp #86):
+/// [`RowSpool::push`] appends records in memory while its budget grants
+/// them; at the first refusal it writes them, and every later record, to
+/// one spill file. [`RowSpool::next`] then returns them in the order they
+/// were pushed, from memory or from the file through one buffer; a record
+/// cannot be pushed once reading has started. Its file is removed when it
+/// is dropped. A statement's operators encode rows into records with the
+/// row codec ([`crate::types::record::encode_row`]).
+pub(crate) struct RowSpool {
+    dir: SpillDir,
+    /// Bytes the budget granted: the buffers below never hold more.
+    granted: u64,
+    state: Spool,
+    records: u64,
+    /// The longest record, header included.
+    longest: usize,
+}
+
+impl RowSpool {
+    /// An empty spool whose file, if it needs one, is created in `dir`.
+    pub(crate) fn new(dir: SpillDir) -> RowSpool {
+        RowSpool {
+            dir,
+            granted: 0,
+            state: Spool::Memory(Vec::new()),
+            records: 0,
+            longest: 0,
+        }
+    }
+
+    /// Records pushed.
+    pub(crate) fn len(&self) -> u64 {
+        self.records
+    }
+
+    /// Whether the records are in a spill file.
+    pub(crate) fn spilled(&self) -> bool {
+        matches!(self.state, Spool::Writing(_) | Spool::ReadFile { .. })
+    }
+
+    /// Appends `rec`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] for a record of 4 GiB or more or once
+    /// reading has started; [`Error::Io`] if the file cannot be created or
+    /// written (ENOSPC included, which removes the file); the budget's
+    /// errors.
+    pub(crate) fn push<B: Budget>(
+        &mut self,
+        rec: &[u8],
+        b: &mut B,
+    ) -> std::result::Result<(), B::Error> {
+        if u32::try_from(rec.len()).is_err() {
+            return Err(Error::InvalidArgument("a spool record of 4 GiB or more").into());
+        }
+        let need = RECORD_HEAD + rec.len();
+        if let Spool::Memory(buf) = &mut self.state {
+            if buf.len() + need <= buf.capacity() {
+                put_record(buf, rec, &[]);
+                self.count(need);
+                return Ok(());
+            }
+            // The buffer doubles. A buffer of the write size stays granted
+            // beside it, so that the switch to a file needs no more memory.
+            let target = (buf.len() + need).max(2 * buf.capacity()).max(BLOCK);
+            let more = ((target + WRITE_BUFFER) as u64).saturating_sub(self.granted);
+            if more == 0 || b.try_grow(more)? {
+                self.granted += more;
+                buf.reserve_exact(target - buf.len());
+                put_record(buf, rec, &[]);
+                self.count(need);
+                return Ok(());
+            }
+            self.spill_to_file(b)?;
+        }
+        match &mut self.state {
+            Spool::Writing(w) => {
+                w.write(&record_head(rec, &[]))?;
+                w.write(rec)?;
+                self.count(need);
+                Ok(())
+            }
+            _ => Err(Error::InvalidArgument("a spool record pushed after reading began").into()),
+        }
+    }
+
+    fn count(&mut self, need: usize) {
+        self.records += 1;
+        self.longest = self.longest.max(need);
+    }
+
+    /// Writes the records in memory to a new file, which takes every later
+    /// record.
+    fn spill_to_file<B: Budget>(&mut self, b: &mut B) -> std::result::Result<(), B::Error> {
+        let Spool::Memory(buf) = std::mem::replace(&mut self.state, Spool::Failed) else {
+            return Err(Error::InvalidArgument("a spool switched to a file twice").into());
+        };
+        let need = (buf.capacity() + WRITE_BUFFER) as u64;
+        if self.granted < need {
+            b.must_grow(need - self.granted)?;
+            self.granted = need;
+        }
+        let mut w = SpillWriter::new(self.dir.create()?, Vec::with_capacity(WRITE_BUFFER))?;
+        w.write(&buf)?;
+        drop(buf);
+        self.state = Spool::Writing(w);
+        Ok(())
+    }
+
+    /// The next record in push order, or `None` after the last. The first
+    /// call ends the pushes.
+    ///
+    /// # Errors
+    ///
+    /// An `InvalidData` [`Error::Io`] for a block that fails its CRC-32C;
+    /// any other I/O error; the budget's errors, for the buffer of a record
+    /// longer than the write buffer.
+    pub(crate) fn next<B: Budget>(
+        &mut self,
+        b: &mut B,
+    ) -> std::result::Result<Option<&[u8]>, B::Error> {
+        match std::mem::replace(&mut self.state, Spool::Failed) {
+            Spool::Memory(buf) => self.state = Spool::ReadMemory { buf, at: 0 },
+            Spool::Writing(w) => {
+                let (file, mut buf) = w.finish()?;
+                let need = (self.longest + BLOCK).max(WRITE_BUFFER);
+                if need > buf.capacity() {
+                    drop(buf);
+                    if need as u64 > self.granted {
+                        grow(b, need as u64 - self.granted)?;
+                        self.granted = need as u64;
+                    }
+                    buf = Vec::with_capacity(need);
+                }
+                self.state = Spool::ReadFile {
+                    reader: RecordReader::new(file, buf),
+                    started: false,
+                };
+            }
+            other => self.state = other,
+        }
+        match &mut self.state {
+            Spool::ReadMemory { buf, at } => {
+                if *at == buf.len() {
+                    return Ok(None);
+                }
+                let (k, _, n) = record(buf, *at);
+                *at += n;
+                Ok(Some(k))
+            }
+            Spool::ReadFile { reader, started } => {
+                if *started {
+                    reader.advance();
+                }
+                if !reader.fill()? {
+                    *started = false;
+                    return Ok(None);
+                }
+                *started = true;
+                Ok(Some(reader.current().0))
+            }
+            _ => Err(Error::InvalidArgument("a spool read after a failure").into()),
+        }
+    }
+
+    /// The path of the spool's file, if it has one (tests).
+    #[cfg(test)]
+    pub(crate) fn file_path(&self) -> Option<PathBuf> {
+        match &self.state {
+            Spool::Writing(w) => Some(w.file.path().to_path_buf()),
+            Spool::ReadFile { reader, .. } => Some(reader.file().path().to_path_buf()),
+            _ => None,
+        }
+    }
+}
+
+/// Runs a [`SpillMap`] keeps before it compacts them into one (design D2
+/// of M-S8D: more than 8 runs are compacted).
+pub(crate) const MAX_RUNS: usize = 8;
+
+/// Bytes a [`SpillMap`] charges for an entry besides its key and value
+/// bytes: the two `Vec` headers (48 bytes) and the B-tree node space
+/// around them. A test measures the heap and inline bytes per entry and
+/// checks that this covers them (`spill/tests.rs`).
+pub(crate) const MAP_ENTRY: u64 = 96;
+
+/// Memory a [`SpillMap`] keeps free to freeze its entries: a run writer and
+/// the new run's reader.
+const FREEZE: u64 = (RUN_WRITER_MEMORY + RUN_READER_MEMORY) as u64;
+
+/// An ordered byte map, the newest value of a key winning (design Q4 of
+/// M-S8Q, rmp #86): entries stay in a `BTreeMap` while the budget grants
+/// them; at a refusal the map is frozen as a run ([`RunWriter`]) and
+/// emptied. A lookup reads the map, then the runs from the newest to the
+/// oldest. When more than [`MAX_RUNS`] runs exist they are merged into one,
+/// the newest value of each key kept. Keys are at most 1 024 bytes, the
+/// run format's limit (TS-05 Key size). Its files are removed when it is
+/// dropped.
+pub(crate) struct SpillMap {
+    dir: SpillDir,
+    /// Bytes the budget granted: the entries, the run readers and the free
+    /// space of a freeze never hold more.
+    granted: u64,
+    mem: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+    /// The charge of the entries in `mem`.
+    mem_bytes: u64,
+    /// The runs, oldest first.
+    runs: Vec<RunReader>,
+    /// The longest value inserted.
+    longest: usize,
+    /// Runs frozen, compactions excluded (tests).
+    #[cfg(test)]
+    written: usize,
+}
+
+impl SpillMap {
+    /// An empty map whose runs, if it needs them, are created in `dir`.
+    pub(crate) fn new(dir: SpillDir) -> SpillMap {
+        SpillMap {
+            dir,
+            granted: 0,
+            mem: std::collections::BTreeMap::new(),
+            mem_bytes: 0,
+            runs: Vec::new(),
+            longest: 0,
+            #[cfg(test)]
+            written: 0,
+        }
+    }
+
+    /// Runs written and not yet compacted.
+    pub(crate) fn runs(&self) -> usize {
+        self.runs.len()
+    }
+
+    /// Bytes the map holds: its entries and its run readers.
+    fn used(&self) -> u64 {
+        self.mem_bytes + (self.runs.len() * RUN_READER_MEMORY) as u64
+    }
+
+    /// Bytes missing to hold `cost` more and still freeze.
+    fn deficit(&self, cost: u64) -> u64 {
+        (self.used() + cost + FREEZE).saturating_sub(self.granted)
+    }
+
+    /// Sets `key` to `value`, replacing an earlier value.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] for a key longer than 1 024 bytes or a
+    /// value of 4 GiB or more; [`Error::Io`] if a run cannot be written or
+    /// read (ENOSPC included); the budget's errors.
+    pub(crate) fn insert<B: Budget>(
+        &mut self,
+        key: &[u8],
+        value: &[u8],
+        b: &mut B,
+    ) -> std::result::Result<(), B::Error> {
+        if key.len() > MAX_KEY || u32::try_from(value.len()).is_err() {
+            return Err(Error::InvalidArgument("a spill map entry too long").into());
+        }
+        let cost = match self.mem.get(key) {
+            Some(old) => (value.len() as u64).saturating_sub(old.len() as u64),
+            None => (key.len() + value.len()) as u64 + MAP_ENTRY,
+        };
+        let short = self.deficit(cost);
+        if short > 0 {
+            if b.try_grow(short)? {
+                self.granted += short;
+            } else {
+                if !self.mem.is_empty() {
+                    self.freeze(b)?;
+                }
+                // The map is empty now: the entry is new.
+                let short = self.deficit((key.len() + value.len()) as u64 + MAP_ENTRY);
+                if short > 0 {
+                    grow(b, short)?;
+                    self.granted += short;
+                }
+            }
+        }
+        self.longest = self.longest.max(value.len());
+        match self.mem.get_mut(key) {
+            Some(old) => {
+                self.mem_bytes = self.mem_bytes + value.len() as u64 - old.len() as u64;
+                *old = value.to_vec();
+            }
+            None => {
+                self.mem_bytes += (key.len() + value.len()) as u64 + MAP_ENTRY;
+                self.mem.insert(key.to_vec(), value.to_vec());
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the entries as the newest run and empties the map; compacts
+    /// the runs when more than [`MAX_RUNS`] exist.
+    fn freeze<B: Budget>(&mut self, b: &mut B) -> std::result::Result<(), B::Error> {
+        // The free space of a freeze is part of the grant (`deficit`).
+        let mut w = RunWriter::uncharged(&mut self.dir)?;
+        for (k, v) in &self.mem {
+            w.add(k, v)?;
+            b.tick()?;
+        }
+        let run = RunReader::uncharged(w.finish()?)?;
+        self.runs.push(run);
+        self.mem.clear();
+        self.mem_bytes = 0;
+        #[cfg(test)]
+        {
+            self.written += 1;
+        }
+        if self.runs.len() > MAX_RUNS {
+            self.compact(b)?;
+        }
+        Ok(())
+    }
+
+    /// Merges every run into one, keeping the newest value of each key.
+    fn compact<B: Budget>(&mut self, b: &mut B) -> std::result::Result<(), B::Error> {
+        let n = self.runs.len();
+        // Each run's reader and cursor, the record each cursor holds, a
+        // writer and the new run's reader.
+        let need = (2 * n * RUN_READER_MEMORY + n * (MAX_KEY + self.longest)) as u64 + FREEZE;
+        if need > self.granted {
+            grow(b, need - self.granted)?;
+            self.granted = need;
+        }
+        let old = std::mem::take(&mut self.runs);
+        let mut cursors = old
+            .iter()
+            .map(|r| r.range_uncharged(&[]))
+            .collect::<Result<Vec<_>>>()?;
+        let mut heads: Vec<Option<(Vec<u8>, Vec<u8>)>> = Vec::with_capacity(n);
+        for c in &mut cursors {
+            let (mut k, mut v) = (Vec::new(), Vec::new());
+            heads.push(c.next_into(&mut k, &mut v)?.then_some((k, v)));
+        }
+        let mut w = RunWriter::uncharged(&mut self.dir)?;
+        let mut key = Vec::with_capacity(MAX_KEY);
+        loop {
+            // The smallest key; among equal keys, the newest run's value.
+            let mut pick: Option<usize> = None;
+            for (i, h) in heads.iter().enumerate() {
+                let Some((k, _)) = h else { continue };
+                let newer_or_smaller = match pick.and_then(|p| heads[p].as_ref()) {
+                    Some((pk, _)) => k <= pk,
+                    None => true,
+                };
+                if newer_or_smaller {
+                    pick = Some(i);
+                }
+            }
+            let Some((k, v)) = pick.and_then(|p| heads[p].as_ref()) else {
+                break;
+            };
+            w.add(k, v)?;
+            key.clear();
+            key.extend_from_slice(k);
+            for (c, h) in cursors.iter_mut().zip(heads.iter_mut()) {
+                if h.as_ref().is_some_and(|(k, _)| *k == key) {
+                    let (mut k, mut v) = h.take().unwrap_or_default();
+                    *h = c.next_into(&mut k, &mut v)?.then_some((k, v));
+                }
+            }
+            b.tick()?;
+        }
+        let run = RunReader::uncharged(w.finish()?)?;
+        drop(cursors);
+        drop(old);
+        self.runs.push(run);
+        Ok(())
+    }
+
+    /// Puts the newest value of `key` in `value` and returns `true`, or
+    /// returns `false` if the map does not hold `key`.
+    ///
+    /// # Errors
+    ///
+    /// An `InvalidData` [`Error::Io`] for a block that fails its CRC-32C;
+    /// any other I/O error.
+    pub(crate) fn get(&mut self, key: &[u8], value: &mut Vec<u8>) -> Result<bool> {
+        if let Some(v) = self.mem.get(key) {
+            value.clear();
+            value.extend_from_slice(v);
+            return Ok(true);
+        }
+        for r in self.runs.iter_mut().rev() {
+            if r.get(key, value)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The paths of the map's run files (tests).
+    #[cfg(test)]
+    pub(crate) fn file_paths(&self) -> Vec<PathBuf> {
+        self.runs
+            .iter()
+            .map(|r| r.file.path().to_path_buf())
+            .collect()
+    }
+}
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

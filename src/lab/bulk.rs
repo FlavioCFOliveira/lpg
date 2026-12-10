@@ -72,7 +72,8 @@ fn bulk() {
         let mut s = Sampler::uniform((n / 10).max(1), 17);
         let p0 = Probe::now();
         let t = Instant::now();
-        let mut sorter = Sorter::new(&FsStorage, tmp.path(), "bulk", e.pool(), sort).unwrap();
+        let mut sorter =
+            Sorter::new(Arc::new(FsStorage), tmp.path(), "bulk", e.pool(), sort).unwrap();
         for i in 0..n {
             sorter.push(&adj(&mut s, i), &[]).unwrap();
         }

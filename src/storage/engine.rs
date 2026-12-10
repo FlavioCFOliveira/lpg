@@ -241,6 +241,10 @@ pub(crate) struct Core {
     /// Spill files created in this open: the `<n>` of the next one's name
     /// `<kind>-<n>` in `tmp/` (TS-05 Spill files).
     pub(crate) spill_names: AtomicU64,
+    /// Tests only: replaces the quota of every operator workspace (Q_op,
+    /// TS-20 Memory), so that any input spills.
+    #[cfg(test)]
+    pub(crate) spill_quota_override: crate::sync::Mutex<Option<u64>>,
     /// Held by a backup and by the bulk build of a fast initial load for
     /// their whole run: they exclude each other (TS-26, FR-OPS-001). A
     /// fast load that finds it held waits ([`Core::backup_or_load`]); a
@@ -778,6 +782,8 @@ impl Engine {
             sink,
             recovered,
             spill_names: AtomicU64::new(0),
+            #[cfg(test)]
+            spill_quota_override: crate::sync::Mutex::new(None),
             backup_or_load: Mutex::new(()),
             #[cfg(test)]
             load_waits: AtomicU64::new(0),
