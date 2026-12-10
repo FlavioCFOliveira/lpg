@@ -25,7 +25,7 @@ pub(crate) mod temporal;
 pub(crate) mod zone_links;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::cmp::Ordering;
 

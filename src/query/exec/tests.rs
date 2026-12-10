@@ -795,11 +795,12 @@ mod execution {
         assert!(c.profile().is_none());
     }
 
-    /// FR-LIM-003: a sort and an aggregation over an input larger than the
-    /// memory cap fail with 51N72, the transaction is aborted, and the
-    /// accountant never exceeds the cap.
+    /// FR-LIM-003, FR-LIM-008 (rmp #89, #90): a sort and an aggregation
+    /// over an input larger than the memory cap spill to disk instead of
+    /// failing, return every row, never take the accountant past the cap,
+    /// and leave no spill file.
     #[test]
-    fn a_sort_and_an_aggregation_beyond_the_cap_fail_and_abort() {
+    fn a_sort_and_an_aggregation_beyond_the_cap_spill_and_succeed() {
         const CAP: u64 = 8 << 20;
         for text in [
             "MATCH (a), (b) RETURN a, b ORDER BY a",
@@ -809,14 +810,19 @@ mod execution {
             insert_nodes(&e, 400, "N");
             let mut tx = e.begin(Isolation::Serializable).unwrap();
             let mut c = run(text, &mut tx, &session(), &Params::new()).unwrap();
-            let err = collect(&mut c, &mut tx).unwrap_err();
-            assert_eq!(err.code(), "51N72", "{text}: {err}");
-            assert!(
-                tx.check_active().is_err(),
-                "{text}: the transaction is aborted"
-            );
-            let next = run("MATCH (a) RETURN a", &mut tx, &session(), &Params::new()).unwrap_err();
-            assert_eq!(next.code(), "25N05");
+            let r = collect(&mut c, &mut tx).unwrap_or_else(|err| panic!("{text}: {err}"));
+            drop(c);
+            assert_eq!(r.len(), 160_000, "{text}");
+            if text.contains("ORDER BY") {
+                assert!(
+                    r.windows(2)
+                        .all(|w| crate::query::expr::sort_cmp(&w[0][0], &w[1][0], false).is_le()),
+                    "{text}: sorted"
+                );
+            } else {
+                assert!(r.iter().all(|row| row[2] == Value::Int(1)), "{text}");
+            }
+            tx.commit().unwrap();
             let acc = &e.core().accountant;
             assert!(
                 acc.peak() <= acc.cap(),
@@ -824,6 +830,12 @@ mod execution {
                 acc.peak(),
                 acc.cap()
             );
+            let core = e.core();
+            let tmp = core
+                .storage
+                .list(&core.location.join(crate::storage::spill::TMP))
+                .unwrap();
+            assert!(tmp.is_empty(), "{text}: {tmp:?}");
         }
     }
 }

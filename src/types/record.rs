@@ -577,10 +577,6 @@ const RECORD_DEPTH: u32 = 64;
 
 /// The deepest nesting of lists and records the row codec decodes: deeper
 /// than the parser's nesting limit (256, `crate::query::parser::MAX_DEPTH`).
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "first non-test callers come with #87-#92")
-)]
 pub(crate) const ROW_DEPTH: u32 = 1024;
 
 /// Appends `v` in the value payload of the record encoding (TS-21 Row
@@ -590,10 +586,6 @@ pub(crate) const ROW_DEPTH: u32 = 1024;
 /// # Errors
 ///
 /// As [`encode`].
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "first non-test callers come with #87-#92")
-)]
 pub(crate) fn encode_value(v: &Value, out: &mut Vec<u8>) -> Result<(), TooLarge> {
     put_value(out, v)
 }
@@ -601,10 +593,6 @@ pub(crate) fn encode_value(v: &Value, out: &mut Vec<u8>) -> Result<(), TooLarge>
 /// Decodes the value [`encode_value`] wrote at the start of `b`, and
 /// returns it with the bytes it took. `None` for malformed bytes or a
 /// nesting deeper than [`ROW_DEPTH`].
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "first non-test callers come with #87-#92")
-)]
 pub(crate) fn decode_value(b: &[u8]) -> Option<(Value, usize)> {
     let mut r = Reader {
         b,
@@ -621,10 +609,6 @@ pub(crate) fn decode_value(b: &[u8]) -> Option<(Value, usize)> {
 /// # Errors
 ///
 /// As [`encode`].
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "first non-test callers come with #87-#92")
-)]
 pub(crate) fn encode_row(row: &[Value], out: &mut Vec<u8>) -> Result<(), TooLarge> {
     u32::try_from(row.len()).map_err(|_| TooLarge::Size)?;
     put_varint(out, row.len() as u64);
@@ -636,10 +620,6 @@ pub(crate) fn encode_row(row: &[Value], out: &mut Vec<u8>) -> Result<(), TooLarg
 
 /// Decodes a row [`encode_row`] wrote, which must take all of `b`. `None`
 /// for malformed bytes.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "first non-test callers come with #87-#92")
-)]
 pub(crate) fn decode_row(b: &[u8]) -> Option<Vec<Value>> {
     let mut r = Reader {
         b,

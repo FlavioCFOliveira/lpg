@@ -23,7 +23,7 @@ fn engine(dir: &Path, storage: Arc<dyn Storage>, cap: u64) -> Engine {
 }
 
 /// A statement's state with no plan, and the status check `check`.
-fn state(check: Option<super::Check>) -> State {
+pub(super) fn state(check: Option<super::Check>) -> State {
     State {
         width: 0,
         params: Vec::new(),

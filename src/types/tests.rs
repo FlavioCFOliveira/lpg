@@ -31,7 +31,7 @@ fn point(srid: Srid, c: &[f64]) -> Value {
 
 /// One value of every approved type (BR-GQL-002, user decision
 /// 2026-10-07), nested ones included.
-fn every_type() -> Vec<Value> {
+pub(crate) fn every_type() -> Vec<Value> {
     vec![
         Value::Null,
         Value::Bool(false),
@@ -1058,7 +1058,7 @@ fn identical(a: &Value, b: &Value) -> bool {
 /// and records whose field order is not sorted, paths, zoned date-times
 /// with a named zone and with an offset, and points with −0.0 and
 /// subnormal coordinates.
-fn codec_edge_values() -> Vec<Value> {
+pub(crate) fn codec_edge_values() -> Vec<Value> {
     let f = |bits: u64| Value::Float(f64::from_bits(bits));
     let rec = |fields: Vec<(&str, Value)>| {
         Value::Record(

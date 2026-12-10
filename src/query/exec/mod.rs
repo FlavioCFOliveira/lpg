@@ -20,14 +20,14 @@
 //!   transaction becomes owned in rmp #47). [`Cursor::set_check`] installs
 //!   the status check the cursor calls before each batch and that loops
 //!   call every [`CHECK_EVERY`] iterations (#39 point 9; wired by #49).
-//! * **Memory** (#39 point 8): sort, aggregation and distinct reserve
+//! * **Memory** (#39 point 8): an operator that holds rows reserves
 //!   through the buffer pool and the memory accountant in chunks of the
 //!   larger of the shortfall and [`CHUNK`] bytes ([`Held`]); a refusal
-//!   fails the statement with 51N72 and the transaction is aborted. A
-//!   spillable operator holds a [`Workspace`] instead (rmp #86): growth
-//!   past its quota, or refused by the cap or the transaction's memory
-//!   limit, returns `false` and the operator spills; only its minimum
-//!   workspace fails the statement.
+//!   fails the statement with 51N72 and the transaction is aborted. Sort,
+//!   aggregation and distinct hold a [`Workspace`] instead (rmp #86, #89,
+//!   #90): growth past its quota, or refused by the cap or the
+//!   transaction's memory limit, returns `false` and the operator spills
+//!   to disk; only its minimum workspace fails the statement.
 //! * **Writes** ([`write`]) are blocking: an `INSERT`, `SET` or `REMOVE`
 //!   reads all its input before it writes, so a statement sees the
 //!   binding table of the one before it and its own writes do not feed its
@@ -46,6 +46,8 @@
 
 mod ops;
 pub(crate) mod profile;
+#[cfg(test)]
+mod spill_ops_tests;
 #[cfg(test)]
 mod spill_tests;
 #[cfg(test)]
@@ -355,7 +357,8 @@ pub(crate) const MIN_WORKSPACE: u64 =
 /// The memory of a spillable operator (design Q1 of M-S8Q, rmp #86;
 /// TS-20 Memory): a reservation from the accountant, charged to the
 /// transaction's memory limit, that grows in chunks of [`CHUNK`] bytes up
-/// to the operator quota Q_op = min(64 MiB, cap / 16). Unlike [`Held`], a
+/// to the operator quota Q_op = min(64 MiB, cap / 16, limit / 16), the
+/// last term only with a transaction memory limit. Unlike [`Held`], a
 /// refused growth does not fail the statement: [`Workspace::try_grow`]
 /// returns `false` past Q_op, when the cap refuses (51N72) and when the
 /// transaction's memory limit refuses (51N73), and the operator spills.
@@ -374,15 +377,30 @@ pub(crate) struct Workspace {
     used: u64,
     /// The most bytes reserved at once (PROFILE's peak memory).
     peak: u64,
+    /// The share of the operator quota this workspace may use: one
+    /// `parts`-th (0 and 1 mean all of it).
+    parts: u64,
 }
 
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "first non-test callers come with #87-#92")
-)]
 impl Workspace {
+    /// A workspace limited to one `parts`-th of the operator quota, for an
+    /// operator that keeps several sorters alive at once (TS-20 Memory:
+    /// two sorters take half of the quota each).
+    pub(crate) fn part(parts: u64) -> Workspace {
+        Workspace {
+            res: None,
+            counted: None,
+            used: 0,
+            peak: 0,
+            parts,
+        }
+    }
+
     /// The operator quota of the database of `cx`: min(64 MiB, cap / 16),
-    /// or the tests' override.
+    /// and at most a sixteenth of the transaction's memory limit when it
+    /// has one (rmp #89, #90: an operator that grew to the limit would
+    /// leave nothing to the transaction's reservations that cannot spill,
+    /// such as its cursors); or the tests' override.
     pub(crate) fn quota(cx: &Cx<'_>) -> u64 {
         let core = cx.tx.engine().core();
         #[cfg(test)]
@@ -393,7 +411,8 @@ impl Workspace {
         {
             return q;
         }
-        (core.accountant.cap() / 16).min(MAX_QUOTA)
+        let q = (core.accountant.cap() / 16).min(MAX_QUOTA);
+        cx.tx.memory_limit.map_or(q, |l| q.min(l / 16))
     }
 
     /// Bytes reserved now.
@@ -402,6 +421,7 @@ impl Workspace {
     }
 
     /// Bytes granted to the operator's buffers.
+    #[cfg(test)]
     pub(crate) fn used(&self) -> u64 {
         self.used
     }
@@ -448,7 +468,7 @@ impl Workspace {
             self.used = want;
             return Ok(true);
         }
-        let quota = Workspace::quota(cx);
+        let quota = Workspace::quota(cx) / self.parts.max(1);
         if want > quota {
             return Ok(false);
         }

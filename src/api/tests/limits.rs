@@ -214,7 +214,9 @@ fn a_cancel_stops_expansion_sort_and_aggregation_within_k_iterations() {
 
 /// FR-LIM-001, FR-LIM-003: a statement over the transaction's memory
 /// limit fails with 51N73 and aborts its transaction, whose earlier writes
-/// are not visible; the accountant never exceeds the cap.
+/// are not visible; the accountant never exceeds the cap. FR-LIM-007,
+/// FR-LIM-008 (rmp #89): a sort over the limit spills instead and returns
+/// every row; a write operator, which cannot spill yet, still fails.
 #[test]
 fn a_statement_over_the_memory_limit_fails_and_earlier_writes_vanish() {
     both(|| async {
@@ -229,8 +231,8 @@ fn a_statement_over_the_memory_limit_fails_and_earlier_writes_vanish() {
                 .join(", ")
         );
         rows(&s, &text).await;
-        let tx = s
-            .begin(TransactionOptions {
+        let limited = || async {
+            s.begin(TransactionOptions {
                 limits: Some(Limits {
                     memory: Some(1 << 20),
                     ..Limits::default()
@@ -238,10 +240,10 @@ fn a_statement_over_the_memory_limit_fails_and_earlier_writes_vanish() {
                 ..TransactionOptions::default()
             })
             .await
-            .unwrap();
-        tx.execute("INSERT (:Early), (:Early)", Parameters::new())
-            .await
-            .unwrap();
+            .unwrap()
+        };
+        // The sort spills at the limit and returns all 90 000 rows.
+        let tx = limited().await;
         let mut st = tx
             .execute(
                 "MATCH (a:M), (b:M) RETURN a.v AS x ORDER BY x",
@@ -249,9 +251,24 @@ fn a_statement_over_the_memory_limit_fails_and_earlier_writes_vanish() {
             )
             .await
             .unwrap();
-        let e = st.next().await.unwrap_err();
-        assert_eq!(e.code(), "51N73", "{e}");
+        let mut n = 0usize;
+        while st.next().await.unwrap().is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 300 * 300);
         drop(st);
+        tx.rollback().await.unwrap();
+        // A write operator holds its whole input and fails at the limit.
+        let tx = limited().await;
+        tx.execute("INSERT (:Early), (:Early)", Parameters::new())
+            .await
+            .unwrap();
+        // A write statement runs when it is executed.
+        let e = tx
+            .execute("MATCH (a:M), (b:M) INSERT (:W {v: a.v})", Parameters::new())
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "51N73", "{e}");
         assert_eq!(
             tx.execute("RETURN 1 AS x", Parameters::new())
                 .await

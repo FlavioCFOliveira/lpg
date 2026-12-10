@@ -23,18 +23,27 @@
 //! check every 1 024 iterations. DataFusion @ `54a4bbf`
 //! `physical-plan/src/sorts/sort.rs` (reservation per batch) and Kuzu @
 //! `89f0263` `src/processor/operator/` were studied.
+//!
+//! Sort, aggregation and distinct spill to disk instead of failing when
+//! their workspace refuses to grow (rmp #89, #90; TS-20 Sort, Aggregation
+//! spill, Distinct spill), with results identical to the in-memory path:
+//! the sort is an external sort, aggregation and distinct switch to a
+//! sorted mode built on the same sorter.
 
 use crate::obs::names::indexes;
 use std::collections::{HashMap, VecDeque};
 
 use super::profile::{Profiled, Profiler};
 use super::write;
-use super::{BATCH, Batch, CHECK_EVERY, Cx, Held, Operator, row_bytes};
+use super::{BATCH, Batch, Cx, Held, Operator, Workspace, row_bytes};
 use crate::error::Error;
 use crate::query::aggregate::{Accumulator, AggKind};
-use crate::query::expr::{Expr, Slot, condition, eval, is_true, sort_cmp};
+use crate::query::expr::{Expr, Slot, condition, eval, is_true};
 use crate::query::plan::{Node, Op, Seek};
+use crate::storage::error::Error as StorageError;
 use crate::storage::graph::{Adj, element_of};
+use crate::storage::sort::{Sorted, Sorter};
+use crate::types::record::{TooLarge, decode_row, decode_value, encode_row, encode_value};
 use crate::types::{Value, key};
 
 /// Rows produced and not yet returned; a call returns at most [`BATCH`].
@@ -189,20 +198,25 @@ pub(super) fn build(n: &Node, prof: &mut Option<Profiler>) -> Box<dyn Operator> 
             post: post.clone(),
             having: having.clone(),
             out: Queue::default(),
-            held: Held::default(),
+            sorted: None,
+            ws: Workspace::default(),
+            peak: 0,
             done: false,
         }),
         Op::Distinct(slots) => Box::new(Distinct {
             child: child(),
             slots: slots.clone(),
             seen: std::collections::HashSet::new(),
-            held: Held::default(),
+            ws: Workspace::default(),
+            seq: 0,
+            phase: DistinctPhase::Hash,
+            peak: 0,
         }),
         Op::Sort(keys) => Box::new(Sort {
             child: child(),
             keys: keys.clone(),
-            out: Queue::default(),
-            held: Held::default(),
+            ws: Workspace::default(),
+            sorted: None,
             done: false,
         }),
         Op::Insert { graph, pattern } => write::insert(child(), *graph, pattern.clone()),
@@ -804,103 +818,615 @@ impl Operator for Project {
     }
 }
 
+/// Whether the tests force the sorted mode at input row `seq`.
+#[cfg(test)]
+fn forced(seq: u64) -> bool {
+    spy::SPILL_AT_ROW.with(|c| c.get().is_some_and(|n| seq >= n))
+}
+
+#[cfg(not(test))]
+fn forced(_: u64) -> bool {
+    false
+}
+
+/// Counts an entry into a sorted mode (tests).
+fn entered_sorted_mode() {
+    #[cfg(test)]
+    spy::SORTED_MODES.with(|c| c.set(c.get() + 1));
+}
+
+/// The error of a row that the row codec cannot encode.
+fn too_large(_: TooLarge) -> Error {
+    StorageError::InvalidArgument("a row too large or with a value out of range to spill").into()
+}
+
+/// The error of a spilled record that does not decode: the spill file is
+/// damaged (an I/O error, as a block that fails its CRC-32C).
+fn corrupt() -> Error {
+    StorageError::Io(std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        "a spilled record that does not decode",
+    ))
+    .into()
+}
+
+/// A new sorter of a statement's operator, with its workspace of half the
+/// operator quota (TS-20 Memory: two sorters alive at once).
+fn half_sorter(cx: &Cx<'_>) -> (Sorter, Workspace) {
+    (cx.tx.engine().op_sorter(), Workspace::part(2))
+}
+
+/// Ends the input of `s` and returns its records in key order.
+fn finish_sort(s: Sorter, ws: &mut Workspace, cx: &mut Cx<'_>) -> Result<Sorted, Error> {
+    #[cfg(test)]
+    spy::RUNS.with(|c| c.set(c.get() + s.runs() as u64));
+    s.finish_in(&mut ws.budget(cx))
+}
+
+/// Decodes up to [`BATCH`] rows of `sorted`, whose values are rows of the
+/// row codec, into a batch; `None` when it has no record left.
+fn emit_sorted(sorted: &mut Sorted, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
+    let mut b = Batch::new(cx.st.width);
+    while !b.is_full() {
+        let Some((_, v)) = sorted.next_record()? else {
+            break;
+        };
+        let row = decode_row(v).ok_or_else(corrupt)?;
+        if row.len() != cx.st.width {
+            return Err(corrupt());
+        }
+        b.push_owned(row);
+        cx.st.tick()?;
+    }
+    Ok((!b.is_empty()).then_some(b))
+}
+
+/// Splits `n` bytes off the front of `b`.
+fn split_off(b: &[u8], n: usize) -> Result<(&[u8], &[u8]), Error> {
+    if b.len() < n {
+        return Err(corrupt());
+    }
+    Ok(b.split_at(n))
+}
+
+/// Reads a little-endian `u32` length at the front of `b`.
+fn read_len(b: &[u8]) -> Result<(usize, &[u8]), Error> {
+    let (n, rest) = split_off(b, 4)?;
+    let n = u32::from_le_bytes(n.try_into().map_err(|_| corrupt())?);
+    Ok((n as usize, rest))
+}
+
+/// Appends a big-endian `u32`, the class field of a sort key.
+fn put_be32(out: &mut Vec<u8>, n: usize) -> Result<(), Error> {
+    let n = u32::try_from(n).map_err(|_| corrupt())?;
+    out.extend_from_slice(&n.to_be_bytes());
+    Ok(())
+}
+
+/// Appends `row` in the row codec, preceded by its length as a
+/// little-endian `u32`.
+fn put_row(out: &mut Vec<u8>, row: &[Value]) -> Result<(), Error> {
+    let at = out.len();
+    out.extend_from_slice(&[0; 4]);
+    encode_row(row, out).map_err(too_large)?;
+    let n = u32::try_from(out.len() - at - 4).map_err(|_| too_large(TooLarge::Size))?;
+    out[at..at + 4].copy_from_slice(&n.to_le_bytes());
+    Ok(())
+}
+
+/// The length of a group key as a little-endian `u32`, the head of the
+/// value of a record of sorter A.
+fn key_len(gk: &[u8]) -> Result<[u8; 4], Error> {
+    Ok(u32::try_from(gk.len())
+        .map_err(|_| too_large(TooLarge::Size))?
+        .to_le_bytes())
+}
+
+/// One group of an aggregation: its key values, its accumulators and the
+/// input row number of its first row.
+struct Group {
+    kv: Vec<Value>,
+    accs: Vec<Accumulator>,
+    first: u64,
+}
+
+/// The two sorters of a sorted mode, each with its workspace (TS-20
+/// Aggregation spill, Distinct spill). For an aggregation, **A** receives
+/// the inputs of the `DISTINCT` aggregates and **B** the continuation
+/// states and the rows; for a distinct, **A** receives the markers and the
+/// rows and **B**, empty until the end of the input, holds its minimum.
+struct Pair {
+    a: Sorter,
+    wa: Workspace,
+    b: Sorter,
+    wb: Workspace,
+}
+
+/// Tag of a continuation-state record in sorter B.
+const STATE: u8 = 0;
+/// Tag of a row record in sorter B.
+const ROW: u8 = 1;
+
 /// `EagerAggregation`: groups by the keys (implicit grouping), then
 /// computes the aggregates, the items over them and `HAVING`.
+///
+/// Groups and accumulators live in a hash table charged to a workspace
+/// (TS-20 Memory). When the workspace refuses to grow, the operator
+/// switches for good to its sorted mode (rmp #90; TS-20 Aggregation
+/// spill), as PostgreSQL's hash aggregation enters its spill mode
+/// (R-PG @ `71e406c` `src/backend/executor/nodeAgg.c:197-227, 1870-1912`)
+/// but without merging partial states, so that every accumulator sees
+/// exactly the inputs of the in-memory path, in the same order:
+///
+/// * each group becomes a continuation state in sorter B, keyed
+///   `K ‖ 0 ‖ BE64(0)` (`K` the key encoding of its key values), and each
+///   key of its `DISTINCT` sets a marker in sorter A, keyed
+///   `K ‖ BE32(i) ‖ vk ‖ BE64(0)`;
+/// * each later row (number `n`) goes to B keyed `K ‖ 0 ‖ BE64(n)` with
+///   the inputs of the other aggregates, and each non-null input of a
+///   `DISTINCT` aggregate `i` to A keyed `K ‖ BE32(i) ‖ vk ‖ BE64(n)`;
+/// * at the end of the input, the first record of each `(K, i, vk)` of A
+///   that is not a marker goes to B keyed `K ‖ BE32(1 + i) ‖ BE64(n)`: the
+///   first occurrence of each value not seen before the switch;
+/// * B is then read group by group (state, rows in input order, then each
+///   `DISTINCT` aggregate's new values in input order), and each output
+///   row goes to sorter C keyed by the group's first row number, so groups
+///   come out in order of first appearance, as from the hash table.
+///
+/// A and B, then B and C, are alive at once: each has half the quota.
 struct Aggregate {
     child: Box<dyn Operator>,
     keys: Vec<(Slot, Expr)>,
     aggs: Vec<(Slot, AggKind, bool, Expr)>,
     post: Vec<(Slot, Expr)>,
     having: Option<Expr>,
+    /// The output of the hash mode.
     out: Queue,
-    held: Held,
+    /// The output of the sorted mode: sorter C and its workspace.
+    sorted: Option<(Sorted, Workspace)>,
+    /// The workspace of the hash table.
+    ws: Workspace,
+    /// The most bytes the operator's workspaces reserved at once.
+    peak: u64,
     done: bool,
+}
+
+impl Aggregate {
+    /// Records the bytes reserved now: the hash table's and `extra`.
+    fn sample(&mut self, extra: u64) {
+        self.peak = self.peak.max(self.ws.reserved() + extra);
+    }
+
+    /// The output row of a group, `None` if `HAVING` rejects it.
+    fn output(
+        &self,
+        kv: Vec<Value>,
+        accs: &[Accumulator],
+        base: &[Value],
+        cx: &mut Cx<'_>,
+    ) -> Result<Option<Vec<Value>>, Error> {
+        let width = cx.st.width;
+        let mut row = if base.len() == width {
+            base.to_vec()
+        } else {
+            vec![Value::Null; width]
+        };
+        for ((s, _), v) in self.keys.iter().zip(kv) {
+            row[*s] = v;
+        }
+        for ((s, _, _, _), a) in self.aggs.iter().zip(accs) {
+            row[*s] = a.finish()?;
+        }
+        for (s, e) in &self.post {
+            let v = eval(e, &row, cx)?;
+            row[*s] = v;
+        }
+        if let Some(h) = &self.having
+            && !is_true(&eval(h, &row, cx)?)
+        {
+            return Ok(None);
+        }
+        Ok(Some(row))
+    }
+
+    /// Reads the whole input and prepares the output.
+    fn run(&mut self, cx: &mut Cx<'_>) -> Result<(), Error> {
+        // Groups in order of first appearance, by the order keys of their
+        // key values (equal values have equal keys).
+        let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
+        let mut groups: Vec<Group> = Vec::new();
+        let mut spill: Option<Pair> = None;
+        let mut seq = 0u64;
+        let mut buf = Vec::new();
+        while let Some(b) = self.child.next_batch(cx)? {
+            for row in b.rows() {
+                cx.st.tick()?;
+                seq += 1;
+                let mut kv = Vec::with_capacity(self.keys.len());
+                for (_, e) in &self.keys {
+                    kv.push(eval(e, row, cx)?);
+                }
+                let k = key::encode_all(&kv);
+                // The first aggregate whose input of this row goes to the
+                // sorted mode: 0 unless the switch comes in the middle of
+                // the row.
+                let mut from = 0;
+                if spill.is_none() && forced(seq) {
+                    spill = Some(self.switch(cx, &mut index, &mut groups)?);
+                }
+                if spill.is_none() {
+                    let at = match index.get(&k) {
+                        Some(i) => Some(*i),
+                        None => {
+                            let bytes =
+                                row_bytes(&kv) + k.len() as u64 + 64 * self.aggs.len() as u64 + 48;
+                            if self.ws.try_grow(cx, bytes)? {
+                                let accs = self
+                                    .aggs
+                                    .iter()
+                                    .map(|(_, kind, d, _)| Accumulator::new(*kind, *d))
+                                    .collect();
+                                index.insert(k.clone(), groups.len());
+                                groups.push(Group {
+                                    kv: kv.clone(),
+                                    accs,
+                                    first: seq,
+                                });
+                                Some(groups.len() - 1)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(at) = at {
+                        // The growth of an accumulator (a new DISTINCT
+                        // value, a larger MIN or MAX value) is asked before
+                        // its update. If it is refused, the aggregates
+                        // before it keep this row's input in the state and
+                        // the row's other inputs go to the sorted mode.
+                        let mut split = None;
+                        for (i, (_, _, _, e)) in self.aggs.iter().enumerate() {
+                            let v = eval(e, row, cx)?;
+                            let acc = &mut groups[at].accs[i];
+                            let g = acc.growth(&v);
+                            if g > 0 && !self.ws.try_grow(cx, g)? {
+                                split = Some(i);
+                                break;
+                            }
+                            acc.update(&v)?;
+                        }
+                        let Some(i) = split else {
+                            continue;
+                        };
+                        from = i;
+                    }
+                    spill = Some(self.switch(cx, &mut index, &mut groups)?);
+                }
+                let s = spill.as_mut().expect("the sorted mode");
+                self.route(cx, s, &k, &kv, row, seq, from, &mut buf)?;
+            }
+            if let Some(s) = &spill {
+                let extra = s.wa.reserved() + s.wb.reserved();
+                self.sample(extra);
+            }
+        }
+        match spill {
+            Some(s) => self.finish_sorted(cx, s),
+            None => self.finish_hash(cx, groups),
+        }
+    }
+
+    /// Emits the groups of the hash table.
+    fn finish_hash(&mut self, cx: &mut Cx<'_>, mut groups: Vec<Group>) -> Result<(), Error> {
+        if groups.is_empty() && self.keys.is_empty() {
+            groups.push(Group {
+                kv: Vec::new(),
+                accs: self
+                    .aggs
+                    .iter()
+                    .map(|(_, kind, d, _)| Accumulator::new(*kind, *d))
+                    .collect(),
+                first: 0,
+            });
+        }
+        let base = cx.st.argument();
+        for g in groups {
+            cx.st.tick()?;
+            if let Some(row) = self.output(g.kv, &g.accs, &base, cx)? {
+                self.out.push(row);
+            }
+        }
+        Ok(())
+    }
+
+    /// Switches to the sorted mode: writes every group as a continuation
+    /// state to B and the keys of its `DISTINCT` sets as markers to A, and
+    /// frees the hash table.
+    ///
+    /// The hash table's reservation is given back first and the minimum
+    /// workspaces of A and B are reserved before either grows: the switch
+    /// comes when the quota, the cap or the transaction's memory limit
+    /// refused, so the sorters' minimum must not wait for memory the
+    /// table holds, and A must not take B's minimum. The table's own
+    /// memory, at most the quota, is freed when the dump ends.
+    fn switch(
+        &mut self,
+        cx: &mut Cx<'_>,
+        index: &mut HashMap<Vec<u8>, usize>,
+        groups: &mut Vec<Group>,
+    ) -> Result<Pair, Error> {
+        self.sample(0);
+        self.ws.release();
+        let (a, mut wa) = half_sorter(cx);
+        let (b, mut wb) = half_sorter(cx);
+        wa.must_grow(cx, 0)?;
+        wb.must_grow(cx, 0)?;
+        let mut s = Pair { a, wa, b, wb };
+        let mut k = Vec::new();
+        let mut v = Vec::new();
+        for (gk, at) in index.drain() {
+            let g = &groups[at];
+            k.clear();
+            k.extend_from_slice(&gk);
+            put_be32(&mut k, 0)?;
+            k.extend_from_slice(&0u64.to_be_bytes());
+            v.clear();
+            v.push(STATE);
+            put_row(&mut v, &g.kv)?;
+            v.extend_from_slice(&g.first.to_le_bytes());
+            for acc in &g.accs {
+                acc.encode_state(&mut v).map_err(too_large)?;
+            }
+            s.b.push_in(&k, &v, &mut s.wb.budget(cx))?;
+            let klen = key_len(&gk)?;
+            for (i, acc) in g.accs.iter().enumerate() {
+                for vk in acc.distinct_keys() {
+                    k.clear();
+                    k.extend_from_slice(&gk);
+                    put_be32(&mut k, i)?;
+                    k.extend_from_slice(vk);
+                    k.extend_from_slice(&0u64.to_be_bytes());
+                    s.a.push_in(&k, &klen, &mut s.wa.budget(cx))?;
+                }
+            }
+        }
+        *groups = Vec::new();
+        *index = HashMap::new();
+        self.sample(s.wa.reserved() + s.wb.reserved());
+        entered_sorted_mode();
+        Ok(s)
+    }
+
+    /// Writes input row `seq` of the sorted mode, from aggregate `from`
+    /// on (the earlier ones took this row in the hash table): its key
+    /// values and the inputs of the aggregates without a distinct set to
+    /// B, each non-null input of a `DISTINCT` aggregate to A.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the row, its group key and values, and the sorted mode"
+    )]
+    fn route(
+        &self,
+        cx: &mut Cx<'_>,
+        s: &mut Pair,
+        gk: &[u8],
+        kv: &[Value],
+        row: &[Value],
+        seq: u64,
+        from: usize,
+        buf: &mut Vec<u8>,
+    ) -> Result<(), Error> {
+        let klen = key_len(gk)?;
+        let mut inputs = Vec::new();
+        for (i, (_, kind, d, e)) in self.aggs.iter().enumerate().skip(from) {
+            let v = eval(e, row, cx)?;
+            if kind.dedupes(*d) {
+                if v.is_null() {
+                    continue;
+                }
+                buf.clear();
+                buf.extend_from_slice(gk);
+                put_be32(buf, i)?;
+                key::encode(&v, buf);
+                buf.extend_from_slice(&seq.to_be_bytes());
+                let mut val = klen.to_vec();
+                encode_value(&v, &mut val).map_err(too_large)?;
+                s.a.push_in(buf, &val, &mut s.wa.budget(cx))?;
+            } else {
+                inputs.push(v);
+            }
+        }
+        buf.clear();
+        buf.extend_from_slice(gk);
+        put_be32(buf, 0)?;
+        buf.extend_from_slice(&seq.to_be_bytes());
+        let mut val = vec![ROW];
+        put_row(&mut val, kv)?;
+        val.extend_from_slice(&u32::try_from(from).map_err(|_| corrupt())?.to_le_bytes());
+        encode_row(&inputs, &mut val).map_err(too_large)?;
+        s.b.push_in(buf, &val, &mut s.wb.budget(cx))
+    }
+
+    /// Applies the inputs of a row record (after its key values: the first
+    /// aggregate it feeds, then the inputs) to the aggregates without a
+    /// distinct set, in their order.
+    fn apply_row(&self, accs: &mut [Accumulator], rest: &[u8]) -> Result<(), Error> {
+        let (from, inputs) = read_len(rest)?;
+        let inputs = decode_row(inputs).ok_or_else(corrupt)?;
+        let mut it = inputs.iter();
+        for ((_, kind, d, _), acc) in self.aggs.iter().zip(accs.iter_mut()).skip(from) {
+            if !kind.dedupes(*d) {
+                acc.update(it.next().ok_or_else(corrupt)?)?;
+            }
+        }
+        if it.next().is_some() {
+            return Err(corrupt());
+        }
+        Ok(())
+    }
+
+    /// Ends the sorted mode: deduplicates A into B, reads B group by group
+    /// and sorts the output rows by first appearance in C.
+    fn finish_sorted(&mut self, cx: &mut Cx<'_>, s: Pair) -> Result<(), Error> {
+        let Pair {
+            a,
+            mut wa,
+            mut b,
+            mut wb,
+        } = s;
+        let mut sa = finish_sort(a, &mut wa, cx)?;
+        let mut prev: Option<Vec<u8>> = None;
+        let mut k = Vec::new();
+        while let Some((key, val)) = sa.next_record()? {
+            cx.st.tick()?;
+            let (prefix, seq) = split_off(key, key.len().checked_sub(8).ok_or_else(corrupt)?)?;
+            if prev.as_deref() == Some(prefix) {
+                continue;
+            }
+            prev = Some(prefix.to_vec());
+            if seq == [0u8; 8] {
+                // A marker: the value was applied before the switch.
+                continue;
+            }
+            let (klen, v) = read_len(val)?;
+            let (gk, rest) = split_off(prefix, klen)?;
+            let (i, _) = split_off(rest, 4)?;
+            let i = u32::from_be_bytes(i.try_into().map_err(|_| corrupt())?) as usize;
+            k.clear();
+            k.extend_from_slice(gk);
+            put_be32(&mut k, i + 1)?;
+            k.extend_from_slice(seq);
+            b.push_in(&k, v, &mut wb.budget(cx))?;
+        }
+        self.sample(wa.reserved() + wb.reserved());
+        drop(sa);
+        wa.release();
+        // C's minimum, while A's memory is free (as at the switch).
+        let (mut c, mut wc) = half_sorter(cx);
+        wc.must_grow(cx, 0)?;
+        let mut sb = finish_sort(b, &mut wb, cx)?;
+        let base = cx.st.argument();
+        let mut cur: Option<(Vec<u8>, Group)> = None;
+        let mut row_buf = Vec::new();
+        while let Some((key, val)) = sb.next_record()? {
+            cx.st.tick()?;
+            let (gk, rest) = split_off(key, key.len().checked_sub(12).ok_or_else(corrupt)?)?;
+            let (class, seq) = rest.split_at(4);
+            let class = u32::from_be_bytes(class.try_into().map_err(|_| corrupt())?) as usize;
+            let seq = u64::from_be_bytes(seq.try_into().map_err(|_| corrupt())?);
+            if cur.as_ref().is_none_or(|(k, _)| k.as_slice() != gk) {
+                if let Some((_, g)) = cur.take() {
+                    self.emit_group(g, &base, &mut c, &mut wc, &mut row_buf, cx)?;
+                }
+                // The first record of a group is its state or its first row.
+                let (&tag, v) = val.split_first().ok_or_else(corrupt)?;
+                if class != 0 {
+                    return Err(corrupt());
+                }
+                let (n, v) = read_len(v)?;
+                let (kvb, mut v) = split_off(v, n)?;
+                let kv = decode_row(kvb).ok_or_else(corrupt)?;
+                let g = match tag {
+                    STATE => {
+                        let (first, rest) = split_off(v, 8)?;
+                        let first = u64::from_le_bytes(first.try_into().map_err(|_| corrupt())?);
+                        v = rest;
+                        let mut accs = Vec::with_capacity(self.aggs.len());
+                        for _ in &self.aggs {
+                            let (acc, n) = Accumulator::decode_state(v).ok_or_else(corrupt)?;
+                            accs.push(acc);
+                            v = &v[n..];
+                        }
+                        if !v.is_empty() {
+                            return Err(corrupt());
+                        }
+                        Group { kv, accs, first }
+                    }
+                    ROW => {
+                        let mut accs: Vec<Accumulator> = self
+                            .aggs
+                            .iter()
+                            .map(|(_, kind, d, _)| Accumulator::new(*kind, *d))
+                            .collect();
+                        self.apply_row(&mut accs, v)?;
+                        Group {
+                            kv,
+                            accs,
+                            first: seq,
+                        }
+                    }
+                    _ => return Err(corrupt()),
+                };
+                cur = Some((gk.to_vec(), g));
+                continue;
+            }
+            let (_, g) = cur.as_mut().expect("a group");
+            if class == 0 {
+                let (&tag, v) = val.split_first().ok_or_else(corrupt)?;
+                if tag != ROW {
+                    return Err(corrupt());
+                }
+                let (n, v) = read_len(v)?;
+                let (_, inputs) = split_off(v, n)?;
+                self.apply_row(&mut g.accs, inputs)?;
+            } else {
+                let acc = g.accs.get_mut(class - 1).ok_or_else(corrupt)?;
+                let (v, n) = decode_value(val).ok_or_else(corrupt)?;
+                if n != val.len() {
+                    return Err(corrupt());
+                }
+                acc.update_deduped(&v)?;
+            }
+        }
+        if let Some((_, g)) = cur.take() {
+            self.emit_group(g, &base, &mut c, &mut wc, &mut row_buf, cx)?;
+        }
+        self.sample(wb.reserved() + wc.reserved());
+        drop(sb);
+        wb.release();
+        let sc = finish_sort(c, &mut wc, cx)?;
+        self.sample(wc.reserved());
+        self.sorted = Some((sc, wc));
+        Ok(())
+    }
+
+    /// Writes the output row of group `g`, unless `HAVING` rejects it, to
+    /// sorter C keyed by its first row number.
+    fn emit_group(
+        &self,
+        g: Group,
+        base: &[Value],
+        c: &mut Sorter,
+        wc: &mut Workspace,
+        buf: &mut Vec<u8>,
+        cx: &mut Cx<'_>,
+    ) -> Result<(), Error> {
+        let first = g.first;
+        if let Some(row) = self.output(g.kv, &g.accs, base, cx)? {
+            buf.clear();
+            encode_row(&row, buf).map_err(too_large)?;
+            c.push_in(&first.to_be_bytes(), buf, &mut wc.budget(cx))?;
+        }
+        Ok(())
+    }
 }
 
 impl Operator for Aggregate {
     fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
         if !self.done {
             self.done = true;
-            // Groups in order of first appearance, by the order keys of
-            // their key values (equal values have equal keys).
-            let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
-            let mut groups: Vec<(Vec<Value>, Vec<Accumulator>)> = Vec::new();
-            while let Some(b) = self.child.next_batch(cx)? {
-                for row in b.rows() {
-                    cx.st.tick()?;
-                    let mut kv = Vec::with_capacity(self.keys.len());
-                    for (_, e) in &self.keys {
-                        kv.push(eval(e, row, cx)?);
-                    }
-                    let k = key::encode_all(&kv);
-                    let at = match index.get(&k) {
-                        Some(i) => *i,
-                        None => {
-                            let accs: Vec<Accumulator> = self
-                                .aggs
-                                .iter()
-                                .map(|(_, kind, d, _)| Accumulator::new(*kind, *d))
-                                .collect();
-                            self.held.grow(
-                                cx,
-                                row_bytes(&kv) + k.len() as u64 + 64 * accs.len() as u64 + 48,
-                            )?;
-                            index.insert(k, groups.len());
-                            groups.push((kv, accs));
-                            groups.len() - 1
-                        }
-                    };
-                    for (i, (_, _, _, e)) in self.aggs.iter().enumerate() {
-                        let v = eval(e, row, cx)?;
-                        let acc = &mut groups[at].1[i];
-                        let before = acc.held();
-                        acc.update(&v)?;
-                        let after = acc.held();
-                        if after > before {
-                            self.held.grow(cx, after - before)?;
-                        }
-                    }
-                }
+            self.run(cx)?;
+        }
+        if let Some((c, _)) = &mut self.sorted {
+            let b = emit_sorted(c, cx)?;
+            if b.is_none() {
+                self.sorted = None;
             }
-            if groups.is_empty() && self.keys.is_empty() {
-                groups.push((
-                    Vec::new(),
-                    self.aggs
-                        .iter()
-                        .map(|(_, kind, d, _)| Accumulator::new(*kind, *d))
-                        .collect(),
-                ));
-            }
-            let width = cx.st.width;
-            let base = cx.st.argument();
-            for (kv, accs) in groups {
-                cx.st.tick()?;
-                let mut row = if base.len() == width {
-                    base.clone()
-                } else {
-                    vec![Value::Null; width]
-                };
-                for ((s, _), v) in self.keys.iter().zip(kv) {
-                    row[*s] = v;
-                }
-                for ((s, _, _, _), a) in self.aggs.iter().zip(accs) {
-                    row[*s] = a.finish()?;
-                }
-                for (s, e) in &self.post {
-                    let v = eval(e, &row, cx)?;
-                    row[*s] = v;
-                }
-                if let Some(h) = &self.having
-                    && !is_true(&eval(h, &row, cx)?)
-                {
-                    continue;
-                }
-                self.out.push(row);
-            }
+            return Ok(b);
         }
         let b = self.out.take(cx.st.width);
         if self.out.is_empty() {
-            self.held.release();
+            self.ws.release();
         }
         Ok(b)
     }
@@ -908,39 +1434,167 @@ impl Operator for Aggregate {
     fn reset(&mut self) {
         self.child.reset();
         self.out.clear();
-        self.held.release();
+        self.sorted = None;
+        self.ws.release();
         self.done = false;
     }
 
     fn held(&self) -> u64 {
-        self.held.peak()
+        self.peak.max(self.ws.peak())
     }
 }
 
+/// The phase of a [`Distinct`].
+enum DistinctPhase {
+    /// First occurrences are emitted as they come; the keys seen are in a
+    /// hash set.
+    Hash,
+    /// The sorted mode: rows go to sorter A; sorter B, empty, holds its
+    /// minimum workspace.
+    Spill(Box<Pair>),
+    /// The later first occurrences, in input order, from sorter B (its
+    /// workspace is held until the phase ends).
+    Emit(Box<(Sorted, Workspace)>),
+    /// Exhausted.
+    Done,
+}
+
 /// Removes duplicate rows over its slots.
+///
+/// The keys seen live in a hash set charged to a workspace (TS-20
+/// Memory). When the workspace refuses to grow, the operator switches for
+/// good to its sorted mode (rmp #90; TS-20 Distinct spill): every key seen
+/// becomes a marker `K ‖ BE64(0)` in sorter A and every later row (number
+/// `n`) a record `K ‖ BE64(n)`; at the end of the input, the first record
+/// of each `K` that is not a marker, a first occurrence, goes to sorter B
+/// keyed `BE64(n)`, which returns them in input order after the rows
+/// already emitted. PostgreSQL's `Unique` likewise keeps the first row of
+/// each run of equal rows in sorted input (R-PG @ `71e406c`
+/// `src/backend/executor/nodeUnique.c:1-12`).
 struct Distinct {
     child: Box<dyn Operator>,
     slots: Vec<Slot>,
     seen: std::collections::HashSet<Vec<u8>>,
-    held: Held,
+    ws: Workspace,
+    /// Input rows read.
+    seq: u64,
+    phase: DistinctPhase,
+    /// The most bytes the operator's workspaces reserved at once.
+    peak: u64,
+}
+
+impl Distinct {
+    /// Switches to the sorted mode: writes every key seen as a marker to
+    /// sorter A and frees the hash set. As for an aggregation, the set's
+    /// reservation is given back first and the minimum workspaces of A and
+    /// B are reserved before A grows.
+    fn switch(&mut self, cx: &mut Cx<'_>) -> Result<(), Error> {
+        self.peak = self.peak.max(self.ws.reserved());
+        self.ws.release();
+        let (mut a, mut wa) = half_sorter(cx);
+        let (b, mut wb) = half_sorter(cx);
+        wa.must_grow(cx, 0)?;
+        wb.must_grow(cx, 0)?;
+        let mut k = Vec::new();
+        for key in self.seen.drain() {
+            k.clear();
+            k.extend_from_slice(&key);
+            k.extend_from_slice(&0u64.to_be_bytes());
+            a.push_in(&k, &[], &mut wa.budget(cx))?;
+        }
+        self.seen = std::collections::HashSet::new();
+        self.peak = self.peak.max(wa.reserved() + wb.reserved());
+        self.phase = DistinctPhase::Spill(Box::new(Pair { a, wa, b, wb }));
+        entered_sorted_mode();
+        Ok(())
+    }
+
+    /// Ends the sorted mode: keeps the first record of each key of A that
+    /// is not a marker and sorts them by row number in B.
+    fn finish(
+        &mut self,
+        (a, mut wa): (Sorter, Workspace),
+        (mut b, mut wb): (Sorter, Workspace),
+        cx: &mut Cx<'_>,
+    ) -> Result<(), Error> {
+        let mut sa = finish_sort(a, &mut wa, cx)?;
+        let mut prev: Option<Vec<u8>> = None;
+        while let Some((key, val)) = sa.next_record()? {
+            cx.st.tick()?;
+            let (k, seq) = split_off(key, key.len().checked_sub(8).ok_or_else(corrupt)?)?;
+            if prev.as_deref() == Some(k) {
+                continue;
+            }
+            prev = Some(k.to_vec());
+            if seq == [0u8; 8] {
+                // A marker: the row was emitted before the switch.
+                continue;
+            }
+            b.push_in(seq, val, &mut wb.budget(cx))?;
+        }
+        self.peak = self.peak.max(wa.reserved() + wb.reserved());
+        drop(sa);
+        wa.release();
+        let sb = finish_sort(b, &mut wb, cx)?;
+        self.peak = self.peak.max(wb.reserved());
+        self.phase = DistinctPhase::Emit(Box::new((sb, wb)));
+        Ok(())
+    }
 }
 
 impl Operator for Distinct {
     fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
         loop {
+            match &mut self.phase {
+                DistinctPhase::Emit(e) => {
+                    let r = emit_sorted(&mut e.0, cx)?;
+                    if r.is_none() {
+                        self.phase = DistinctPhase::Done;
+                    }
+                    return Ok(r);
+                }
+                DistinctPhase::Done => return Ok(None),
+                DistinctPhase::Hash | DistinctPhase::Spill(_) => {}
+            }
             let Some(b) = self.child.next_batch(cx)? else {
-                return Ok(None);
+                match std::mem::replace(&mut self.phase, DistinctPhase::Done) {
+                    DistinctPhase::Spill(p) => {
+                        let Pair { a, wa, b, wb } = *p;
+                        self.finish((a, wa), (b, wb), cx)?;
+                        continue;
+                    }
+                    _ => return Ok(None),
+                }
             };
             let mut out = Batch::new(b.width());
+            let mut rec = Vec::new();
             for row in b.rows() {
                 cx.st.tick()?;
+                self.seq += 1;
                 let vals: Vec<Value> = self.slots.iter().map(|s| row[*s].clone()).collect();
-                let k = key::encode_all(&vals);
-                if !self.seen.contains(&k) {
-                    self.held.grow(cx, k.len() as u64 + 48)?;
-                    self.seen.insert(k);
-                    out.push(row);
+                let mut k = key::encode_all(&vals);
+                if matches!(self.phase, DistinctPhase::Hash) {
+                    if forced(self.seq) {
+                        self.switch(cx)?;
+                    } else if self.seen.contains(&k) {
+                        continue;
+                    } else if self.ws.try_grow(cx, k.len() as u64 + 48)? {
+                        self.seen.insert(k);
+                        out.push(row);
+                        continue;
+                    } else {
+                        self.switch(cx)?;
+                    }
                 }
+                if let DistinctPhase::Spill(p) = &mut self.phase {
+                    k.extend_from_slice(&self.seq.to_be_bytes());
+                    rec.clear();
+                    encode_row(row, &mut rec).map_err(too_large)?;
+                    p.a.push_in(&k, &rec, &mut p.wa.budget(cx))?;
+                }
+            }
+            if let DistinctPhase::Spill(p) = &self.phase {
+                self.peak = self.peak.max(p.wa.reserved() + p.wb.reserved());
             }
             if !out.is_empty() {
                 return Ok(Some(out));
@@ -951,20 +1605,32 @@ impl Operator for Distinct {
     fn reset(&mut self) {
         self.child.reset();
         self.seen.clear();
-        self.held.release();
+        self.ws.release();
+        self.seq = 0;
+        self.phase = DistinctPhase::Hash;
     }
 
     fn held(&self) -> u64 {
-        self.held.peak()
+        self.peak.max(self.ws.peak())
     }
 }
 
 /// Sorts its input by its keys (stable), NULL last ascending (IS001).
+///
+/// An external sort (rmp #89; TS-20 Sort): every row goes to one sorter
+/// with the operator's workspace, keyed by the sort keys of its key values
+/// ([`key::encode_order`], every byte complemented for a descending key)
+/// and then its input row number `BE64(n)`, so equal keys keep the input
+/// order; its value is the row in the row codec. When the rows fit the
+/// workspace the sorter sorts them in memory and writes no file;
+/// otherwise it writes runs and merges them (PostgreSQL `tuplesort.c`,
+/// DataFusion `ExternalSorter`, see [`crate::storage::sort`]). The rows
+/// come back decoded, a batch at a time.
 struct Sort {
     child: Box<dyn Operator>,
     keys: Vec<(Expr, bool)>,
-    out: Queue,
-    held: Held,
+    ws: Workspace,
+    sorted: Option<Sorted>,
     done: bool,
 }
 
@@ -972,60 +1638,63 @@ impl Operator for Sort {
     fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
         if !self.done {
             self.done = true;
-            let mut rows: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
+            let mut sorter = cx.tx.engine().op_sorter();
+            let mut seq = 0u64;
+            let mut k = Vec::new();
+            let mut v = Vec::new();
             while let Some(b) = self.child.next_batch(cx)? {
                 for row in b.rows() {
                     cx.st.tick()?;
-                    let mut ks = Vec::with_capacity(self.keys.len());
-                    for (e, _) in &self.keys {
-                        ks.push(eval(e, row, cx)?);
+                    k.clear();
+                    for (e, desc) in &self.keys {
+                        key::encode_order(&eval(e, row, cx)?, *desc, &mut k);
                     }
-                    self.held.grow(cx, row_bytes(row) + row_bytes(&ks))?;
-                    rows.push((ks, row.to_vec()));
+                    k.extend_from_slice(&seq.to_be_bytes());
+                    seq += 1;
+                    v.clear();
+                    encode_row(row, &mut v).map_err(too_large)?;
+                    sorter.push_in(&k, &v, &mut self.ws.budget(cx))?;
                 }
             }
-            let keys = &self.keys;
-            let mut n = 0usize;
-            let mut checked: Result<(), Error> = Ok(());
-            rows.sort_by(|a, b| {
-                n += 1;
-                if n.is_multiple_of(CHECK_EVERY) && checked.is_ok() {
-                    checked = cx
-                        .st
-                        .check
-                        .as_ref()
-                        .map_or(Ok(()), |c| c(cx.st.iterations + n));
-                }
-                for (i, (_, desc)) in keys.iter().enumerate() {
-                    let o = sort_cmp(&a.0[i], &b.0[i], *desc);
-                    if o.is_ne() {
-                        return o;
-                    }
-                }
-                std::cmp::Ordering::Equal
-            });
-            // The comparisons are the sort's loop iterations.
-            cx.st.iterations += n;
-            checked?;
-            for (_, r) in rows {
-                self.out.push(r);
-            }
+            self.sorted = Some(finish_sort(sorter, &mut self.ws, cx)?);
         }
-        let b = self.out.take(cx.st.width);
-        if self.out.is_empty() {
-            self.held.release();
+        let Some(s) = &mut self.sorted else {
+            return Ok(None);
+        };
+        let b = emit_sorted(s, cx)?;
+        if b.is_none() {
+            self.sorted = None;
+            self.ws.release();
         }
         Ok(b)
     }
 
     fn reset(&mut self) {
         self.child.reset();
-        self.out.clear();
-        self.held.release();
+        self.sorted = None;
+        self.ws.release();
         self.done = false;
     }
 
     fn held(&self) -> u64 {
-        self.held.peak()
+        self.ws.peak()
+    }
+}
+
+/// Test hooks of the spilling operators (rmp #89, #90).
+#[cfg(test)]
+pub(crate) mod spy {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// `Aggregate` and `Distinct` switch to their sorted mode before
+        /// this input row (counted from 1), as if their workspace had
+        /// refused to grow there.
+        pub(crate) static SPILL_AT_ROW: Cell<Option<u64>> = const { Cell::new(None) };
+        /// Times an `Aggregate` or a `Distinct` entered its sorted mode.
+        pub(crate) static SORTED_MODES: Cell<u64> = const { Cell::new(0) };
+        /// Runs written by the operators' sorters, counted when each ends
+        /// its input.
+        pub(crate) static RUNS: Cell<u64> = const { Cell::new(0) };
     }
 }
