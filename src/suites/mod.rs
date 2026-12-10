@@ -209,7 +209,8 @@ fn assert_no_stamp_above(e: &crate::storage::engine::Engine, what: &str) {
 /// Starts the index builds [`open_held`] held and waits for each; every
 /// index is then ONLINE, so the integrity check compares it with the data
 /// (TS-12). Returns the identifiers of the indexes the workload created:
-/// every index but the default graph's default lookup indexes (TS-18).
+/// every index but the lookup indexes, which `create` and every graph
+/// creation add by default (TS-18); no workload creates a lookup index.
 ///
 /// # Panics
 ///
@@ -217,15 +218,15 @@ fn assert_no_stamp_above(e: &crate::storage::engine::Engine, what: &str) {
 fn finish_builds(e: &crate::storage::engine::Engine, what: &str) -> Vec<u64> {
     use crate::index::State;
     crate::index::restart_builds(e).unwrap_or_else(|x| panic!("{what}: restart builds: {x}"));
-    let ids: Vec<u64> = e
+    let defs: Vec<(u64, crate::index::SchemaKind)> = e
         .core()
         .catalog
         .schema()
         .values()
         .filter(|d| d.kind.is_index())
-        .map(|d| d.id)
+        .map(|d| (d.id, d.kind))
         .collect();
-    for &id in &ids {
+    for &(id, _) in &defs {
         e.wait_index(id)
             .unwrap_or_else(|x| panic!("{what}: build of index {id}: {x}"));
         assert_eq!(
@@ -234,7 +235,8 @@ fn finish_builds(e: &crate::storage::engine::Engine, what: &str) -> Vec<u64> {
             "{what}: index {id}"
         );
     }
-    ids.into_iter()
-        .filter(|id| !crate::catalog::DEFAULT_LOOKUP_IDS.contains(id))
+    defs.into_iter()
+        .filter(|&(_, kind)| kind != crate::index::SchemaKind::Lookup)
+        .map(|(id, _)| id)
         .collect()
 }
