@@ -520,6 +520,20 @@ impl<'p> PageWriter<'p> {
         }
     }
 
+    /// In a logged batch, logs `rec`, a record that changes no page (TS-09
+    /// Records), after making room for it; nothing otherwise.
+    ///
+    /// # Errors
+    ///
+    /// As [`Wal::make_room`].
+    pub(crate) fn log_record(&mut self, rec: &Encoded<'_>) -> Result<()> {
+        if let Some(l) = self.log.as_mut() {
+            l.wal.make_room(l.group, rec.len())?;
+            l.group.append(rec);
+        }
+        Ok(())
+    }
+
     /// Logs `rec`, the operation record of the change just made to page
     /// `p`, whose write latch the caller holds as `g`, and sets the page
     /// LSN to the record's end. Nothing is logged when the batch is not

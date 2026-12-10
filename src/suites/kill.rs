@@ -835,7 +835,7 @@ fn check_transactions(e: &Engine, iter: u64, txs: &Printed, drops: &[u64]) {
     super::assert_stamps_collected(e, &format!("iteration {iter}"));
     let p = e.check_integrity_except(&[BATCH_TREE, TX_TREE]).unwrap();
     assert!(p.is_empty(), "iteration {iter} after collection: {p:?}");
-    let stats = e.core().catalog.stats().counts().clone();
+    let stats = e.core().catalog.stats().exact();
     assert!(
         stats == crate::storage::graph::recount(e.core()).unwrap(),
         "iteration {iter}: the statistics differ from a recount"

@@ -27,7 +27,7 @@ mod graph {
 
     /// The statistics equal an exact recount of the latest committed state.
     fn assert_stats_exact(e: &Engine, what: &str) {
-        let got = e.core().catalog.stats().counts().clone();
+        let got = e.core().catalog.stats().exact();
         let want = recount(e.core()).unwrap();
         assert!(got == want, "{what}: statistics {got:?}, recount {want:?}");
     }
@@ -307,9 +307,9 @@ mod graph {
                 let g = tx.graph(id).unwrap();
                 assert!(!g.nodes.is_pending());
                 assert_eq!(tx.edge(&g, ab).unwrap().unwrap().src, a);
-                // Its node, edge and adjacency trees and the trees of its
-                // two default lookup indexes (TS-18).
-                assert_eq!(directory(&e), trees + 5);
+                // Its node, edge, adjacency and degree trees and the trees
+                // of its two default lookup indexes (TS-18).
+                assert_eq!(directory(&e), trees + 6);
             } else {
                 assert!(matches!(tx.graph(id), Err(Error::NotFound(_))));
                 assert_eq!(directory(&e), trees, "an aborted graph left a tree");
@@ -697,8 +697,12 @@ mod graph {
     /// TS-17 Statistics, TS-11, TS-13 step 7: the statistics equal a full
     /// recount after a seeded workload on two graphs (one then dropped),
     /// survive a clean reopen without a recount, and after a drop without
-    /// close, whose statistics tree holds older counts, are recounted
-    /// before open returns and equal a recount again.
+    /// close, whose statistics tree holds older counts, are rebuilt by open
+    /// from the logged `STATS_DELTA` records, with no recount (rmp #83,
+    /// counted), and equal a recount again. Distinct keys and update
+    /// counters, which the background job changes in memory only, are
+    /// compared as the commits left them: the job may have run before the
+    /// crash.
     #[test]
     fn statistics_equal_a_recount_after_a_seeded_workload_a_clean_reopen_and_a_crash_reopen() {
         let seed = seed();
@@ -759,29 +763,32 @@ mod graph {
             workload_tx(&e, &mut rng, DEFAULT_GRAPH_ID, &l, &t);
         }
         e.checkpoint().unwrap();
-        let saved = e.core().catalog.stats().counts().clone();
+        let saved = e.core().catalog.stats().exact();
         let mut changed = false;
         for _ in 0..40 {
             workload_tx(&e, &mut rng, DEFAULT_GRAPH_ID, &l, &t);
-            changed |= *e.core().catalog.stats().counts() != saved;
+            changed |= e.core().catalog.stats().exact() != saved;
         }
         assert!(changed, "precondition: the counts moved after the save");
-        let final_counts = e.core().catalog.stats().counts().clone();
+        let final_counts = e.core().catalog.stats().exact();
         drop(e);
         let e = reopen(d.path());
+        assert_eq!(
+            e.core().recounts.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "open recounted"
+        );
+        assert!(e.recovered().stats_records > 0, "precondition: replayed");
         // The tree held `saved`; the open's checkpoint saved the counts it
         // recovered (TS-11 Open, rmp #79).
         assert_ne!(saved, final_counts, "precondition: the counts moved");
         assert_eq!(
-            crate::catalog::stats::load(e.core())
-                .unwrap()
-                .counts()
-                .clone(),
+            crate::catalog::stats::load(e.core()).unwrap().exact(),
             final_counts,
             "the open's checkpoint saved the recovered counts"
         );
         assert_eq!(
-            *e.core().catalog.stats().counts(),
+            e.core().catalog.stats().exact(),
             final_counts,
             "seed {seed}"
         );
@@ -1053,7 +1060,7 @@ mod graph {
         assert!(tx.delete_node(&g, n, false).unwrap());
         tx.commit().expect("a count below zero fails nothing");
         assert!(!e.core().health.is_unusable());
-        assert!(e.core().catalog.stats().counts().is_empty());
+        assert!(e.core().catalog.stats().exact().is_empty());
         assert_stats_exact(&e, "clamped");
         assert_intact(&e);
     }
@@ -1350,7 +1357,7 @@ fn shuttle_graph_writers_and_checkpoints_keep_the_statistics_exact() {
                 });
             });
             let exact = |e: &Engine| {
-                let got = e.core().catalog.stats().counts().clone();
+                let got = e.core().catalog.stats().exact();
                 assert_eq!(got, recount(e.core()).unwrap());
                 let p = e.check_integrity().unwrap();
                 assert!(p.is_empty(), "{p:?}");

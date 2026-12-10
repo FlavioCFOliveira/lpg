@@ -142,7 +142,7 @@ related:
        - the adjacency keys (`adj_key`), and each index's keys (`index_keys`).
 
        On the sorted runs, check the constraints already defined on the graph; uniqueness is checked on adjacent sorted keys (`UniqueSorted`, `src/index/build.rs:554-575`, a port of PostgreSQL's `enforceUnique`). Each violation is an invalid record, handled by the abort-or-skip option (FR-IMP-004). An edge whose endpoint was skipped is invalid as well.
-    3. Build the node, edge and adjacency trees bottom-up, filled to 90 %, into pages taken in logged runs and owned by the build's record ([TS-05](storage.md#ts-05-files-and-pages) Build pages).
+    3. Build the node, edge and adjacency trees bottom-up, filled to 90 %, into pages taken in logged runs and owned by the build's record ([TS-05](storage.md#ts-05-files-and-pages) Build pages), then the degree tree, from the degree entries of every node whose sorted adjacency keys reach T ([TS-17](catalog-and-indexes.md#ts-17-catalog-and-statistics) Degree tree; `flush_degree`, `src/ops/bulk/fast.rs`).
     4. Then build every index already defined on the graph bottom-up from sorted runs. The label or edge-type lookup tree is built only if that index exists.
     5. `sync_data`.
     6. Write one WAL group that installs the tree roots, the new allocation state, the statistics and a new version of the graph's catalog entry.

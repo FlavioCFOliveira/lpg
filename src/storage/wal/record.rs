@@ -12,7 +12,7 @@
 //! | `LEAF_DEL` | 3 | page, freeze horizon, key length (`u16`), key |
 //! | `LEAF_STAMP` | 4 | page, freeze horizon, `deleted`, key length (`u16`), key |
 //! | `HDR_SET` | 5 | page (0), field (`u8`: 0 free-list head, 1 next tree identifier, 2 page count, 3 free-list tail, 4 free pages), value (`u64`) |
-//! | `STATS_DELTA` | 6 | reserved (rmp #83) |
+//! | `STATS_DELTA` | 6 | flags (`u8`, bit 0 save marker), commit timestamp (a marker's: S), then the items, at most [`STATS_ITEMS_MAX`] bytes ([`crate::catalog::stats::records`]) |
 //! | `L_PUT`, `L_DEL`, `L_DONE` | 7, 8, 9 | reserved (rmp #87) |
 //! | `COMMIT` | 10 | first and last commit timestamps, next element, catalog-object and token identifiers, flags (`u8`, bit 0 large) |
 //!
@@ -38,7 +38,8 @@ pub(crate) const LEAF_DEL: u8 = 3;
 pub(crate) const LEAF_STAMP: u8 = 4;
 /// `HDR_SET`: one field of page 0.
 pub(crate) const HDR_SET: u8 = 5;
-/// `STATS_DELTA`, reserved for rmp #83; skipped by redo.
+/// `STATS_DELTA`: a commit's statistics changes, or a statistics save's
+/// marker (TS-17); collected by redo, not applied to a page.
 pub(crate) const STATS_DELTA: u8 = 6;
 /// `L_PUT`, reserved for rmp #87; skipped by redo.
 pub(crate) const L_PUT: u8 = 7;
@@ -66,6 +67,13 @@ pub(crate) const HDR_LEN: usize = PAGE_HEADER + 1 + 8;
 pub(crate) const HDR_FIELDS: usize = 40;
 /// Number of `HDR_SET` fields.
 pub(crate) const HDR_COUNT: u8 = 5;
+/// Bytes of a `STATS_DELTA` record's fixed fields: header, flags and
+/// commit timestamp.
+pub(crate) const STATS_HEAD: usize = HEADER + 1 + 8;
+/// The most item bytes one `STATS_DELTA` record holds: 8 191, which keeps
+/// the record within [`MAX_RECORD`].
+pub(crate) const STATS_ITEMS_MAX: usize = MAX_RECORD - STATS_HEAD;
+const STATS_SAVED: u8 = 1;
 
 const FLAG_VERSION: u8 = 1;
 const FLAG_OVERFLOW: u8 = 2;
@@ -98,6 +106,15 @@ pub(crate) enum Record<'a> {
         /// Its value.
         value: u64,
     },
+    /// `STATS_DELTA`.
+    StatsDelta {
+        /// A statistics save's marker rather than a commit's changes.
+        saved: bool,
+        /// The commit timestamp; a marker's S.
+        ts: u64,
+        /// The items.
+        items: &'a [u8],
+    },
     /// `COMMIT`.
     Commit {
         /// First commit timestamp of the group.
@@ -117,7 +134,7 @@ impl Record<'_> {
         match *self {
             Record::Fpi { page, .. } | Record::Leaf { page, .. } => Some(page),
             Record::HdrSet { .. } => Some(0),
-            Record::Commit { .. } | Record::Skipped(_) => None,
+            Record::Commit { .. } | Record::StatsDelta { .. } | Record::Skipped(_) => None,
         }
     }
 }
@@ -233,6 +250,17 @@ impl<'a> Encoded<'a> {
         let mut e = Encoded::start(HDR_SET, Some(0));
         e.push(&[field]);
         e.push(&value.to_le_bytes());
+        e.finish()
+    }
+
+    /// `STATS_DELTA` at commit timestamp `ts` with `items`, at most
+    /// [`STATS_ITEMS_MAX`] bytes; with `saved`, a save marker at S `ts`.
+    pub(crate) fn stats_delta(saved: bool, ts: u64, items: &'a [u8]) -> Encoded<'a> {
+        debug_assert!(items.len() <= STATS_ITEMS_MAX);
+        let mut e = Encoded::start(STATS_DELTA, None);
+        e.push(&[if saved { STATS_SAVED } else { 0 }]);
+        e.push(&ts.to_le_bytes());
+        e.tails[0] = items;
         e.finish()
     }
 
@@ -384,7 +412,22 @@ pub(crate) fn decode(b: &[u8]) -> Option<Record<'_>> {
                 flags: c.u8()?,
             }
         }
-        STATS_DELTA | L_PUT | L_DEL | L_DONE => return Some(Record::Skipped(kind)),
+        STATS_DELTA => {
+            let flags = c.u8()?;
+            if flags & !STATS_SAVED != 0 {
+                return None;
+            }
+            let ts = c.u64()?;
+            if c.b.len() > STATS_ITEMS_MAX {
+                return None;
+            }
+            return Some(Record::StatsDelta {
+                saved: flags == STATS_SAVED,
+                ts,
+                items: c.b,
+            });
+        }
+        L_PUT | L_DEL | L_DONE => return Some(Record::Skipped(kind)),
         _ => return None,
     };
     c.b.is_empty().then_some(r)

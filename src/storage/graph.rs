@@ -57,6 +57,7 @@ use crate::tx::lock::{Mode, Resource};
 use crate::types::Value;
 use crate::types::record;
 
+pub(crate) mod degree;
 #[cfg(test)]
 mod tests;
 
@@ -83,6 +84,9 @@ pub(crate) struct Graph {
     pub(crate) edges: Tree,
     /// The adjacency tree.
     pub(crate) adj: Tree,
+    /// The degree tree's identifier ([`degree`]): read and written only
+    /// by committers under the commit latch.
+    pub(crate) degree: u64,
 }
 
 /// One adjacency entry.
@@ -240,6 +244,7 @@ impl Transaction {
             nodes: self.tree(d.nodes)?,
             edges: self.tree(d.edges)?,
             adj: self.tree(d.adj)?,
+            degree: d.degree,
         })
     }
 
@@ -724,14 +729,17 @@ fn committed_labels(
     Ok(labels)
 }
 
-fn add_edges(d: &mut Delta, graph: u64, labels: &[u64], a: &Adj, by: i64) {
+fn add_edges(d: &mut Delta, graph: u64, labels: &[u64], (dir, ty): (u8, u64), by: i64) {
+    if by == 0 {
+        return;
+    }
     for &label in labels {
         d.add(
             StatKey::Edges {
                 graph,
                 label,
-                ty: a.ty,
-                dir: a.dir,
+                ty,
+                dir,
             },
             by,
         );
@@ -745,14 +753,18 @@ fn add_edges(d: &mut Delta, graph: u64, labels: &[u64], a: &Adj, by: i64) {
 /// commit creates counts with its node's labels after, one it deletes with
 /// its node's labels before; and every other adjacency entry of a node
 /// whose labels change moves from the labels before to the labels after,
-/// read from the node's adjacency prefix inside the serial section.
+/// counted from the node's degree entries when it has them ([`degree`]),
+/// less the entries the commit deletes, else read from its adjacency
+/// prefix, fewer than [`degree::DEGREE_THRESHOLD`] live entries.
 ///
 /// # Errors
 ///
 /// Storage errors; [`Error::Corruption`] for a malformed committed record;
 /// [`Error::InvalidArgument`] for a malformed record or key in the write
 /// set.
-pub(crate) fn stats_delta(_core: &Core, store: &Store<'_>, tx: &Transaction) -> Result<Delta> {
+pub(crate) fn stats_delta(core: &Core, store: &Store<'_>, tx: &Transaction) -> Result<Delta> {
+    #[cfg(not(test))]
+    let _ = core;
     let mut d = Delta::default();
     for g in &tx.graphs {
         let writes = |t: Tree| {
@@ -781,9 +793,15 @@ pub(crate) fn stats_delta(_core: &Core, store: &Store<'_>, tx: &Transaction) -> 
             after.insert(node, a);
         }
         let mut own = HashSet::new();
+        // Committed entries this commit deletes, per node and `(direction,
+        // type)`.
+        let mut own_deletes: HashMap<(u64, u8, u64), u64> = HashMap::new();
         for ((_, key), p) in writes(g.adj) {
             let a = decode_adj(key).ok_or(Error::InvalidArgument("a malformed adjacency key"))?;
             own.insert(key.as_slice());
+            if p.value.is_none() {
+                *own_deletes.entry((a.node, a.dir, a.ty)).or_insert(0) += 1;
+            }
             let labels = match (&p.value, after.get(&a.node), before.get(&a.node)) {
                 (Some(_), Some(l), _) | (None, _, Some(l)) => l.clone(),
                 _ => committed_labels(store, g.nodes, a.node, &mut cache)?,
@@ -792,25 +810,47 @@ pub(crate) fn stats_delta(_core: &Core, store: &Store<'_>, tx: &Transaction) -> 
                 &mut d,
                 g.id,
                 &labels,
-                &a,
+                (a.dir, a.ty),
                 if p.value.is_some() { 1 } else { -1 },
             );
         }
         if g.adj.is_pending() {
             continue;
         }
+        let mut degrees = None;
         for (node, b) in &before {
             let a = &after[node];
             if a == b {
                 continue;
             }
+            let tree = match degrees {
+                Some(t) => t,
+                None => *degrees.insert(degree::tree(store, tx, g)?),
+            };
+            let dense = degree::entries(store, tree, *node)?;
+            #[cfg(test)]
+            core.label_change_reads
+                .fetch_add(dense.len() as u64, crate::sync::atomic::Ordering::Relaxed);
+            if !dense.is_empty() {
+                for (&(dir, ty), &(count, _)) in &dense {
+                    let gone = own_deletes.get(&(*node, dir, ty)).copied().unwrap_or(0);
+                    let others = i64::try_from(count.saturating_sub(gone))
+                        .map_err(|_| corrupt("a degree count out of range"))?;
+                    add_edges(&mut d, g.id, b, (dir, ty), -others);
+                    add_edges(&mut d, g.id, a, (dir, ty), others);
+                }
+                continue;
+            }
             let mut bad = false;
             store.scan_prefix_stamped(g.adj, &node.to_be_bytes(), |k, _, st| {
+                #[cfg(test)]
+                core.label_change_reads
+                    .fetch_add(1, crate::sync::atomic::Ordering::Relaxed);
                 if st.deleted == 0 && !own.contains(k) {
                     match decode_adj(k) {
                         Some(e) => {
-                            add_edges(&mut d, g.id, b, &e, -1);
-                            add_edges(&mut d, g.id, a, &e, 1);
+                            add_edges(&mut d, g.id, b, (e.dir, e.ty), -1);
+                            add_edges(&mut d, g.id, a, (e.dir, e.ty), 1);
                         }
                         None => bad = true,
                     }
@@ -825,16 +865,20 @@ pub(crate) fn stats_delta(_core: &Core, store: &Store<'_>, tx: &Transaction) -> 
     Ok(d)
 }
 
-/// The exact statistics of the latest committed state: one scan of each
-/// live graph's node tree and of the adjacency prefix of each labelled
-/// node, and one of each ONLINE index (TS-17 After a crash). Runs at open, before any transaction, so it
-/// needs no snapshot.
+/// The exact statistics of the latest committed state
+/// ([`crate::catalog::stats::StatKey::is_exact`]): one scan of each live
+/// graph's node tree and of the adjacency prefix of each labelled node,
+/// and one of each ONLINE index. Open never runs it (TS-17); the integrity
+/// check runs it under the commit latch, so it needs no snapshot.
 ///
 /// # Errors
 ///
 /// Storage errors; [`Error::Corruption`] for a malformed record or key or
 /// a graph tree that the directory does not list.
 pub(crate) fn recount(core: &Core) -> Result<BTreeMap<StatKey, u64>> {
+    #[cfg(test)]
+    core.recounts
+        .fetch_add(1, crate::sync::atomic::Ordering::Relaxed);
     let store = core.store();
     let graphs: Vec<(u64, u64, u64)> = core
         .catalog
@@ -1024,12 +1068,16 @@ impl Engine {
     /// - each adjacency entry belongs to an edge record that it matches;
     /// - a live edge's endpoints are live nodes of the graph; a deleted
     ///   edge's endpoint, if present, was not deleted before it;
+    /// - each node's degree entries match its adjacency entries, and a
+    ///   node without them is below the threshold ([`degree::check`]);
     /// - the catalog cache equals the catalog tree's latest committed
     ///   entries, each tree they name is live, and each live tree is named
     ///   by them ([`crate::catalog::check`]);
     /// - each ONLINE index matches the data in both directions
     ///   ([`crate::index::check`]);
-    /// - the statistics equal an exact recount ([`recount`]): a count that
+    /// - the statistics each commit keeps exact equal an exact recount
+    ///   ([`recount`]; distinct keys and update counters follow the
+    ///   background job and are not compared): a count that
     ///   a commit would take below zero is clamped
     ///   ([`crate::catalog::stats::Stats::apply`]) and reported here, as
     ///   Neo4j's consistency checker compares its counts store with the
@@ -1086,9 +1134,12 @@ impl Engine {
             .collect();
         for (gid, d) in graphs {
             let tree = |id| store.tree(id);
-            let (Some(nodes), Some(edges), Some(adj)) =
-                (tree(d.nodes)?, tree(d.edges)?, tree(d.adj)?)
-            else {
+            let (Some(nodes), Some(edges), Some(adj), Some(degrees)) = (
+                tree(d.nodes)?,
+                tree(d.edges)?,
+                tree(d.adj)?,
+                tree(d.degree)?,
+            ) else {
                 p.push(format!("graph {gid}: a tree of the graph is missing"));
                 continue;
             };
@@ -1097,14 +1148,16 @@ impl Engine {
                 nodes,
                 edges,
                 adj,
+                degree: d.degree,
             };
             check_graph(&store, gid, &g, &mut p)?;
+            degree::check(&store, gid, (nodes, adj, degrees), &mut |m| p.push(m))?;
         }
         crate::index::check(core, &mut |m| p.push(m))?;
         match recount(core) {
             Ok(want) => {
-                let st = core.catalog.stats();
-                let got = st.counts();
+                let got = core.catalog.stats().exact();
+                let got = &got;
                 for k in got.keys().chain(want.keys()).collect::<BTreeSet<_>>() {
                     let (a, b) = (got.get(k), want.get(k));
                     if a != b {

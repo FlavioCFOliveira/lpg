@@ -569,7 +569,8 @@ mod catalog {
         assert_eq!(old.expand(&graph, a, 0, None).unwrap().len(), 1);
         old.abort();
         let p = gc();
-        assert_eq!(p.trees, 5);
+        // Node, edge, adjacency and degree trees, and two lookup trees.
+        assert_eq!(p.trees, 6);
         for t in trees {
             assert!(e.store().tree(t.id()).unwrap().is_none());
         }

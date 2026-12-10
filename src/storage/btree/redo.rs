@@ -53,7 +53,7 @@ pub(crate) fn redo(
             let at = HDR_FIELDS + 8 * usize::from(field);
             page[at..at + 8].copy_from_slice(&value.to_le_bytes());
         }
-        Record::Commit { .. } | Record::Skipped(_) => {
+        Record::Commit { .. } | Record::StatsDelta { .. } | Record::Skipped(_) => {
             return Err("not a page record".into());
         }
     }

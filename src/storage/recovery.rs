@@ -27,7 +27,9 @@
 //!   record up to E is durable, so the pool evicts as it needs. Memory: the
 //!   pool, one frame and one record buffer, charged to the accountant.
 //!   The counters are the maximum of `CONTROL` and the valid groups'
-//!   `COMMIT` records.
+//!   `COMMIT` records. The `STATS_DELTA` records change no page: they are
+//!   collected for open's statistics ([`crate::catalog::stats::Replay`],
+//!   TS-17), which no recount replaces.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -297,15 +299,22 @@ impl Stream<'_> {
 
 /// Runs pass 2 (TS-13 step 6): redoes every page record from R to E,
 /// which [`scan`] found, through `pool`, extending `data` where an `FPI`
-/// names a page beyond its end. Returns the page records applied.
+/// names a page beyond its end, and adds every `STATS_DELTA` record to
+/// `stats`, in WAL order. Returns the page records applied.
 ///
 /// # Errors
 ///
 /// [`Error::Corruption`] for a malformed record, a page number beyond the
 /// largest data file, or a record that does not apply to its page;
+/// errors of [`crate::catalog::stats::Replay::add`];
 /// [`Error::MemoryLimit`] if the frame and record buffers do not fit the
 /// cap; ENOSPC if the data file cannot be extended; errors of the pool.
-pub(crate) fn redo(scanned: &Scanned, pool: &Pool, data: &Datafile) -> Result<u64> {
+pub(crate) fn redo(
+    scanned: &Scanned,
+    pool: &Pool,
+    data: &Datafile,
+    stats: &mut crate::catalog::stats::Replay,
+) -> Result<u64> {
     if scanned.wal_end == scanned.redo_point {
         return Ok(0);
     }
@@ -377,6 +386,10 @@ pub(crate) fn redo(scanned: &Scanned, pool: &Pool, data: &Datafile) -> Result<u6
             }
         }
         let r = record::decode(&rec).ok_or_else(|| corrupt(lsn, "a malformed record"))?;
+        if let Record::StatsDelta { saved, ts, items } = r {
+            stats.add(saved, ts, items)?;
+            continue;
+        }
         if apply(&r, end, pool, data, &mut scratch)? {
             applied += 1;
         }

@@ -155,7 +155,7 @@ fn assert_intact(e: &Engine, what: &str) {
     let p = e.check_integrity_except(&raw).unwrap();
     assert!(p.is_empty(), "{what}: {p:?}");
     // TS-17: after any open, the statistics are exact.
-    let stats = e.core().catalog.stats().counts().clone();
+    let stats = e.core().catalog.stats().exact();
     assert!(
         stats == crate::storage::graph::recount(e.core()).unwrap(),
         "{what}: the statistics differ from a recount"

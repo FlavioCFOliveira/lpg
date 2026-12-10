@@ -22,7 +22,8 @@
 //!   Creation), then opens the location as open does: its log is empty and
 //!   its flag set.
 //! - **Open** also loads the catalog (tokens, cache, statistics) before its
-//!   checkpoint, recounting the statistics after a crash (TS-13 step 7;
+//!   checkpoint, adding to the statistics the `STATS_DELTA` records that
+//!   recovery collected, with no recount (TS-13 step 7;
 //!   [`crate::catalog::open`]).
 //! - **Close** stops the checkpointer, runs the final checkpoint with the
 //!   flag set, stops the writer, then releases `LOCK` (TS-11). An unusable
@@ -208,6 +209,9 @@ pub(crate) struct RecoveryStats {
     pub(crate) empty_log: bool,
     /// Whether `CONTROL` recorded a clean shutdown.
     pub(crate) clean: bool,
+    /// `STATS_DELTA` records of commits that open added to the statistics
+    /// (TS-17).
+    pub(crate) stats_records: u64,
 }
 
 /// The state of one open database, shared with its threads.
@@ -262,6 +266,14 @@ pub(crate) struct Core {
     /// Tests only: skip TS-16 step 2, so that the apply meets an overrun.
     #[cfg(test)]
     pub(crate) skip_reserve: crate::sync::atomic::AtomicBool,
+    /// Tests only: exact statistics recounts run
+    /// ([`crate::storage::graph::recount`]).
+    #[cfg(test)]
+    pub(crate) recounts: AtomicU64,
+    /// Tests only: adjacency and degree entries the statistics of label
+    /// changes read ([`crate::storage::graph::stats_delta`]).
+    #[cfg(test)]
+    pub(crate) label_change_reads: AtomicU64,
     /// The online index builds of this open (TS-18).
     pub(crate) builds: crate::index::Builds,
     /// The accountant's bytes for the two WAL group buffers (TS-08).
@@ -696,7 +708,8 @@ impl Engine {
         )?;
         // Pass 2, through the pool. Its pages reach the data file before
         // page 0 is read; the open checkpoint syncs them.
-        let redone = recovery::redo(&rec, &pool, &data)?;
+        let mut replay = catalog::stats::Replay::default();
+        let redone = recovery::redo(&rec, &pool, &data, &mut replay)?;
         if redone > 0 {
             pool.write_dirty()?;
         }
@@ -730,6 +743,7 @@ impl Engine {
             bytes: rec.bytes,
             empty_log: rec.empty_log,
             clean: c.clean_shutdown,
+            stats_records: replay.records(),
         };
         let wal = Wal::new(
             location,
@@ -772,6 +786,10 @@ impl Engine {
             install_waits: AtomicU64::new(0),
             #[cfg(test)]
             skip_reserve: crate::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            recounts: AtomicU64::new(0),
+            #[cfg(test)]
+            label_change_reads: AtomicU64::new(0),
             builds: crate::index::Builds::default(),
             _wal_buffers: wal_buffers,
             _lock: lock,
@@ -784,7 +802,7 @@ impl Engine {
         })?;
         core.trees.set_garbage(garbage.root());
         // Step 7: the catalog and the statistics.
-        catalog::open(&core, rec.counters.commit_ts)?;
+        catalog::open(&core, replay)?;
         // Step 8.
         if rec.empty_log {
             core.wal.create_first(rec.wal_end)?;

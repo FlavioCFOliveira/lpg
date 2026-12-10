@@ -25,6 +25,26 @@
 //! [`crate::types::spatial::canonical`] point. The distinct-key count of
 //! an index counts the keys without their element ([`prefix_of`]).
 //!
+//! **Statistics** (TS-17). A commit changes an ONLINE index's entry count
+//! and update counter by the keys it adds and removes, with no read of the
+//! index. Its distinct keys are recounted by a background job
+//! ([`refresh_distinct`]) on the thread `lpg-gc`, after a pass, once the
+//! update counter exceeds 50 plus a tenth of the entries
+//! ([`crate::catalog::stats::distinct_due`]): one cursor pass over the
+//! index at a snapshot, through the buffer pool's ring
+//! ([`ScanMode::Bulk`]), compares each key's prefix with the previous one,
+//! with constant memory. This is the pattern of PostgreSQL's autovacuum,
+//! whose worker processes run ANALYZE in the background once a table's
+//! changes since the last one exceed its threshold, and decide vacuum and
+//! analyze in one pass over the tables (R-PG @ `71e406c`
+//! `src/backend/postmaster/autovacuum.c:2143-2147, 2919-2922, 3274-3331`),
+//! and of Turso's ANALYZE, which counts the distinct prefixes of an index
+//! in one ordered scan by comparing each entry with the previous one
+//! (R-TURSO @ `1ce6968` `core/translate/analyze.rs:492-616`,
+//! `core/stats.rs:417-452`). PostgreSQL samples rows (Vitter's reservoir,
+//! `src/backend/commands/analyze.c:1336-1394`); lpg counts exactly, since
+//! a sorted index gives the exact count in one pass.
+//!
 //! **Maintenance** ([`derive`], TS-18 step 2). No index entry is written at
 //! write time: under the commit latch, before the write keys are registered
 //! (TS-16 step 5), the committer derives, from each record its write set
@@ -74,6 +94,8 @@ use crate::storage::btree::{MAX_STAMPED_KEY, Store, Tree};
 use crate::storage::engine::{Core, Engine};
 use crate::storage::error::{Error, Missing, Result, Violation};
 use crate::storage::graph::{EdgeRecord, Graph, decode_edge, element_key, element_of};
+use crate::sync::Arc;
+use crate::tx::Isolation;
 use crate::tx::Transaction;
 use crate::tx::cursor::ScanMode;
 use crate::tx::lock::{Mode, Resource};
@@ -674,36 +696,22 @@ struct Change {
     removed: HashSet<Vec<u8>>,
 }
 
-/// The statistics change of index `def` in `tree` when its latest
-/// committed state loses `removed` and gains `added` (TS-17).
-fn index_stats(
-    store: &Store<'_>,
-    def: &SchemaDef,
-    tree: Tree,
-    added: &BTreeSet<Vec<u8>>,
-    removed: &HashSet<Vec<u8>>,
-    d: &mut Delta,
-) -> Result<()> {
+/// The statistics change of index `def` when its latest committed state
+/// loses `removed` keys and gains `added` (TS-17): its entries, and its
+/// update counter by both. Nothing is read: the distinct keys are the
+/// background job's ([`refresh_distinct`]).
+fn index_stats(def: &SchemaDef, added: usize, removed: usize, d: &mut Delta) {
     d.add(
         stat(def.graph, def.id, false),
-        added.len() as i64 - removed.len() as i64,
+        added as i64 - removed as i64,
     );
-    let prefixes: BTreeSet<&[u8]> = added
-        .iter()
-        .chain(removed.iter())
-        .map(|k| prefix_of(k))
-        .collect();
-    let none = HashSet::new();
-    for p in prefixes {
-        let before = live_with_prefix(store, tree, p, &none)?;
-        let after =
-            added.iter().any(|k| prefix_of(k) == p) || live_with_prefix(store, tree, p, removed)?;
-        d.add(
-            stat(def.graph, def.id, true),
-            i64::from(after) - i64::from(before),
-        );
-    }
-    Ok(())
+    d.add(
+        StatKey::Updates {
+            graph: def.graph,
+            index: def.id,
+        },
+        (added + removed) as i64,
+    );
 }
 
 /// The latest committed version of record `key` of `tree`, live.
@@ -918,9 +926,8 @@ pub(crate) fn derive(core: &Core, store: &Store<'_>, tx: &Transaction, ts: u64) 
                         .add(stat(def.graph, def.id, true), distinct.len() as i64);
                     Tree::pending(def.tree)
                 } else {
-                    let t = tree_of(store, def.tree)?;
-                    index_stats(store, def, t, &c.added, &c.removed, &mut d.stats)?;
-                    t
+                    index_stats(def, c.added.len(), c.removed.len(), &mut d.stats);
+                    tree_of(store, def.tree)?
                 };
                 for k in &c.removed {
                     d.keys.push((t.id(), k.as_slice().into()));
@@ -1080,7 +1087,7 @@ fn switch(core: &Core, store: &Store<'_>, on: &Online, d: &mut Derived) -> Resul
         .add(stat(def.graph, def.id, false), on.entries as i64);
     d.stats
         .add(stat(def.graph, def.id, true), on.distinct as i64);
-    index_stats(store, &def, t, &c.added, &c.removed, &mut d.stats)?;
+    index_stats(&def, c.added.len(), c.removed.len(), &mut d.stats);
     d.writes.extend(target.into_writes());
     Ok(())
 }
@@ -1108,8 +1115,9 @@ pub(crate) fn count(store: &Store<'_>, tree: Tree) -> Result<(u64, u64)> {
     Ok((entries, distinct))
 }
 
-/// The statistics of every ONLINE index of the catalog cache, recounted
-/// (TS-17 After a crash; [`crate::storage::graph::recount`]).
+/// The entry counts of every ONLINE index of the catalog cache, recounted
+/// ([`crate::storage::graph::recount`]): the index statistics every commit
+/// keeps exact.
 ///
 /// # Errors
 ///
@@ -1121,14 +1129,122 @@ pub(crate) fn recount(core: &Core, counts: &mut BTreeMap<StatKey, u64>) -> Resul
         .iter()
         .filter(|s| s.kind.is_index() && s.state == State::Online)
     {
-        let (entries, distinct) = count(&store, tree_of(&store, def.tree)?)?;
-        for (k, n) in [(false, entries), (true, distinct)] {
-            if n > 0 {
-                counts.insert(stat(def.graph, def.id, k), n);
-            }
+        let (entries, _) = count(&store, tree_of(&store, def.tree)?)?;
+        if entries > 0 {
+            counts.insert(stat(def.graph, def.id, false), entries);
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Distinct-key recounts (TS-17; module documentation).
+
+/// The distinct keys of index tree `tree` as `tx`'s snapshot sees it: one
+/// cursor pass through the buffer pool's ring ([`ScanMode::Bulk`]),
+/// counting each key whose prefix ([`prefix_of`]) differs from the
+/// previous key's. Memory: the cursor's leaf and one prefix.
+///
+/// # Errors
+///
+/// Errors of [`Transaction::cursor`] and of the cursor.
+pub(crate) fn count_distinct(tx: &mut Transaction, tree: u64) -> Result<u64> {
+    let tree = tx.tree(tree)?;
+    let mut c = tx.cursor(tree, b"", None, ScanMode::Bulk)?;
+    let mut last: Vec<u8> = Vec::new();
+    let mut n = 0u64;
+    while let Some((k, _)) = c.next()? {
+        let p = prefix_of(k);
+        if n == 0 || last != p {
+            n += 1;
+            last.clear();
+            last.extend_from_slice(p);
+        }
+    }
+    Ok(n)
+}
+
+/// Recounts the distinct keys of each ONLINE index that is due
+/// ([`crate::catalog::stats::distinct_due`]), or of every ONLINE index
+/// with `all`, each at a snapshot of its own ([`count_distinct`]), and
+/// records the count with the update counter it saw
+/// ([`crate::catalog::stats::Stats::set_distinct`]), unless the index was
+/// dropped meanwhile. Returns the indexes recounted.
+///
+/// # Errors
+///
+/// Errors of [`Engine::begin`] and [`count_distinct`]; an index whose tree
+/// a commit dropped meanwhile is skipped.
+pub(crate) fn refresh_distinct(core: &Arc<Core>, all: bool) -> Result<usize> {
+    let defs: Vec<SchemaDef> = core
+        .catalog
+        .schema()
+        .values()
+        .filter(|s| s.kind.is_index() && s.state == State::Online)
+        .cloned()
+        .collect();
+    let due: Vec<SchemaDef> = {
+        let st = core.catalog.stats();
+        defs.into_iter()
+            .filter(|s| {
+                let updates = st.get(&StatKey::Updates {
+                    graph: s.graph,
+                    index: s.id,
+                });
+                all || crate::catalog::stats::distinct_due(
+                    updates,
+                    st.get(&stat(s.graph, s.id, false)),
+                )
+            })
+            .collect()
+    };
+    let mut done = 0;
+    for def in due {
+        let updates = StatKey::Updates {
+            graph: def.graph,
+            index: def.id,
+        };
+        // Read before the snapshot: an update counted here and visible
+        // to the snapshot is counted once.
+        let seen = core.catalog.stats().get(&updates);
+        let engine = Engine::handle(core.clone());
+        let mut tx = engine.begin(Isolation::Snapshot)?;
+        let r = count_distinct(&mut tx, def.tree);
+        tx.abort();
+        let n = match r {
+            Ok(n) => n,
+            Err(Error::TreeDropped(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        // The statistics latch first, then the definitions: a commit that
+        // drops the index changes the definitions, then the statistics
+        // (`Effects::publish`), so the count is never recorded for an index
+        // whose statistics are gone.
+        let mut st = core.catalog.stats();
+        if core
+            .catalog
+            .schema()
+            .get(&def.id)
+            .is_some_and(|s| s.state == State::Online)
+        {
+            st.set_distinct(def.graph, def.id, n, seen);
+            done += 1;
+        }
+    }
+    Ok(done)
+}
+
+impl Engine {
+    /// Recounts the distinct keys of every ONLINE index now
+    /// ([`refresh_distinct`]), for tests that compare them.
+    ///
+    /// # Errors
+    ///
+    /// As [`refresh_distinct`].
+    #[cfg(test)]
+    pub(crate) fn refresh_distinct(&self) -> Result<usize> {
+        refresh_distinct(&self.core_arc(), true)
+    }
 }
 
 /// The index-against-data check of TS-12 (storage.md: "each entry of an

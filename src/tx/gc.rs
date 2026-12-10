@@ -1,4 +1,8 @@
-//! Garbage collection (TS-14) on the thread `lpg-gc` (TS-02).
+//! Garbage collection (TS-14) on the thread `lpg-gc` (TS-02), which also
+//! runs the distinct-key recounts that are due after each pass (TS-17,
+//! [`crate::index::refresh_distinct`]), as PostgreSQL's autovacuum workers
+//! run ANALYZE beside VACUUM (R-PG @ `71e406c`
+//! `src/backend/postmaster/autovacuum.c:2143-2147`).
 //!
 //! A pass runs when the thread starts after an open that recovered from a
 //! crash, after commits (they notify the thread) and every `gc_interval`
@@ -377,7 +381,7 @@ pub(crate) static PAUSED_AT_START: std::sync::Mutex<Vec<std::path::PathBuf>> =
 /// is unusable, it only waits for the stop. After a clean close the last
 /// pass has left nothing at or below any later horizon, unless it failed;
 /// what a failed pass left waits for the first commit or interval.
-pub(crate) fn run_thread(core: &Core, interval: Duration, first: bool) {
+pub(crate) fn run_thread(core: &crate::sync::Arc<Core>, interval: Duration, first: bool) {
     #[cfg(all(test, not(any(loom, shuttle))))]
     if PAUSED_AT_START
         .lock()
@@ -410,5 +414,7 @@ pub(crate) fn run_thread(core: &Core, interval: Duration, first: bool) {
             continue;
         }
         let _ = pass(core);
+        // A failed recount leaves its counter: the next wake retries it.
+        let _ = crate::index::refresh_distinct(core, false);
     }
 }

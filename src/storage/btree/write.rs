@@ -392,12 +392,15 @@ impl Store<'_> {
         batch: &[Write<'_>],
         create: &[NewTree],
     ) -> Result<Vec<Tree>> {
-        self.apply_batch_installing(st, wal, batch, create, &[])
+        self.apply_batch_installing(st, wal, batch, create, &[], &[])
     }
 
     /// [`Store::apply_batch_new`] that, first in the same batch, installs
     /// the bulk-built tree `install`, as [`Store::install_tree`] does: a constraint's owned index, committed
     /// with the constraint ([`crate::tx::Transaction::commit_installing`]).
+    /// In a logged batch, `records`, records that change no page (the
+    /// commit's `STATS_DELTA` records, TS-17), come first in the stream;
+    /// an undo gives them back with the rest.
     ///
     /// # Errors
     ///
@@ -409,6 +412,7 @@ impl Store<'_> {
         batch: &[Write<'_>],
         create: &[NewTree],
         installs: &[(Install, Option<Tree>)],
+        records: &[Encoded<'_>],
     ) -> Result<Vec<Tree>> {
         self.health.check()?;
         batch.iter().try_for_each(super::check_key_size)?;
@@ -420,6 +424,9 @@ impl Store<'_> {
         }
         let mut created: Vec<Tree> = Vec::with_capacity(create.len());
         self.run(st, wal, |a| {
+            for r in records {
+                a.pw.log_record(r)?;
+            }
             for (i, old) in installs {
                 match old {
                     Some(old) => a.install_into(*old, i.root)?,

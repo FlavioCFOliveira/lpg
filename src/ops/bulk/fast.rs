@@ -21,7 +21,10 @@
 //!    as [`crate::index::build::UniqueSorted`] does (a port of PostgreSQL's
 //!    `enforceUnique`). Each violation is an invalid record (FR-IMP-004).
 //! 3. **Trees** bottom-up, filled to 90 %, into pages the builds own
-//!    ([`Engine::bulk_build_pages_into`]): node, edge and adjacency trees.
+//!    ([`Engine::bulk_build_pages_into`]): node, edge and adjacency trees,
+//!    and the degree tree, with the entries of every node whose degree
+//!    reaches the threshold, counted from the sorted adjacency keys (TS-17
+//!    Degree tree).
 //! 4. **Indexes**: every index defined on the graph, from its sorted keys.
 //! 5. `sync_data` of the data file (each build).
 //! 6. **Install**: one commit ([`Transaction::commit_installing_all`])
@@ -782,7 +785,9 @@ pub(crate) fn load(
         drop(src);
         built.push((b, g.edges));
     }
-    // The adjacency tree, with the edge statistics of labelled endpoints.
+    // The adjacency tree, with the edge statistics of labelled endpoints
+    // and the degree entries of dense nodes.
+    let mut degrees = l.sorter()?;
     {
         let mut src = Adjacency {
             sorted: adj.finish()?,
@@ -790,10 +795,18 @@ pub(crate) fn load(
             current: None,
             graph,
             stats: &mut stats,
+            degree: None,
+            degrees: &mut degrees,
         };
         let b = engine.bulk_build_pages_into(&mut src, g.adj.id(), Keys::Fields)?;
         drop(src);
         built.push((b, g.adj));
+    }
+    {
+        let mut sorted = degrees.finish()?;
+        let b = engine.bulk_build_pages_into(&mut sorted, g.degree, Keys::Prefix)?;
+        drop(sorted);
+        built.push((b, tx.tree(g.degree)?));
     }
     // Step 4: each index in identifier order, from its run of the one
     // sorted key stream, with its statistics.
@@ -1002,24 +1015,57 @@ impl SortedEntries for Elements<'_, '_> {
     }
 }
 
+/// One node's adjacency counts per `(direction, type)`, and their total.
+type NodeDegree = (u64, BTreeMap<(u8, u64), u64>, u64);
+
 /// The sorted adjacency keys as a bulk build's source; each key at a
 /// labelled node adds to the `(label, type, direction)` statistics, the
-/// labels read in the same node order from `labels`.
+/// labels read in the same node order from `labels`; each node whose
+/// adjacency reaches the degree threshold gets its degree entries in
+/// `degrees`, in key order.
 struct Adjacency<'a, 's> {
     sorted: Sorted<'s>,
     labels: Sorted<'s>,
     current: Option<(u64, Vec<u64>)>,
     graph: u64,
     stats: &'a mut crate::catalog::stats::Delta,
+    /// The counts of the node whose keys are being read.
+    degree: Option<NodeDegree>,
+    degrees: &'a mut Sorter<'s>,
+}
+
+impl Adjacency<'_, '_> {
+    /// Writes the degree entries of the node counted so far, if dense.
+    fn flush_degree(&mut self) -> StorageResult<()> {
+        use crate::storage::graph::degree;
+        if let Some((node, counts, total)) = self.degree.take()
+            && total >= degree::DEGREE_THRESHOLD
+        {
+            for ((dir, ty), c) in counts {
+                self.degrees
+                    .push(&degree::key(node, dir, ty), &degree::value(c, 0))?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl SortedEntries for Adjacency<'_, '_> {
     fn next_entry(&mut self) -> StorageResult<Option<(&[u8], &[u8])>> {
         let Some((k, _)) = self.sorted.next_record()? else {
+            self.flush_degree()?;
             return Ok(None);
         };
         debug_assert_eq!(k.len(), ADJ_KEY_LEN);
         let a = crate::storage::graph::decode_adj(k).expect("built by the load");
+        if self.degree.as_ref().is_some_and(|d| d.0 != a.node) {
+            self.flush_degree()?;
+        }
+        let d = self
+            .degree
+            .get_or_insert_with(|| (a.node, BTreeMap::new(), 0));
+        *d.1.entry((a.dir, a.ty)).or_insert(0) += 1;
+        d.2 += 1;
         while self.current.as_ref().is_none_or(|(n, _)| *n < a.node) {
             match self.labels.next_record()? {
                 Some((lk, lv)) => {

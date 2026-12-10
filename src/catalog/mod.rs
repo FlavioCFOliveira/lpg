@@ -115,8 +115,9 @@ pub(crate) const DEFAULT_GRAPH_TREES: [u64; 3] = [3, 4, 5];
 /// The garbage tree's identifier, reserved by `create` in format version 2
 /// (TS-05 Create; TS-14 Garbage collection; its use is rmp #80).
 pub(crate) const GARBAGE_TREE: u64 = 6;
-/// The default graph's degree tree, reserved by `create` in format
-/// version 2 (TS-17 Degree tree; its use is rmp #83).
+/// The default graph's degree tree, created by `create` in format
+/// version 2 and named by the default graph's definition (TS-17 Degree
+/// tree).
 pub(crate) const DEFAULT_DEGREE_TREE: u64 = 7;
 /// The trees of the default graph's node-label and edge-type lookup
 /// indexes, created by `create` in format version 2 (TS-18 Default lookup
@@ -200,6 +201,8 @@ pub(crate) struct GraphDef {
     pub(crate) adj: u64,
     /// The graph type's object identifier, 0 for none.
     pub(crate) graph_type: u64,
+    /// The degree tree's identifier (TS-17 Degree tree).
+    pub(crate) degree: u64,
 }
 
 /// What an object's entry defines.
@@ -294,7 +297,7 @@ fn encode_object(o: &Object) -> Vec<u8> {
         Definition::None => {}
         Definition::GraphType(d) => v.extend_from_slice(d),
         Definition::Graph(g) => {
-            for x in [g.nodes, g.edges, g.adj, g.graph_type] {
+            for x in [g.nodes, g.edges, g.adj, g.graph_type, g.degree] {
                 v.extend_from_slice(&x.to_le_bytes());
             }
         }
@@ -336,11 +339,12 @@ fn decode_object(key: &[u8], value: &[u8]) -> Option<Object> {
     let definition = match kind {
         Kind::Directory | Kind::Schema if rest.is_empty() => Definition::None,
         Kind::GraphType => Definition::GraphType(rest.to_vec()),
-        Kind::Graph if rest.len() == 32 => Definition::Graph(GraphDef {
+        Kind::Graph if rest.len() == 40 => Definition::Graph(GraphDef {
             nodes: le(&rest[0..8])?,
             edges: le(&rest[8..16])?,
             adj: le(&rest[16..24])?,
             graph_type: le(&rest[24..32])?,
+            degree: le(&rest[32..40])?,
         }),
         _ => return None,
     };
@@ -409,6 +413,7 @@ pub(crate) fn bootstrap(owner: &str) -> Result<Vec<(Keys, TreeEntries)>> {
                 edges,
                 adj,
                 graph_type: 0,
+                degree: DEFAULT_DEGREE_TREE,
             }),
         },
     ];
@@ -756,10 +761,10 @@ type SchemaDefs = BTreeMap<u64, SchemaDef>;
 /// catalog tree, not from the cache:
 /// - the cache ([`Catalog::objects`], [`Catalog::schema`]) equals those
 ///   entries;
-/// - each tree they name (a graph's node, edge and adjacency trees, an
-///   index's tree and side tree), the catalog tree, the statistics tree
-///   and the two trees format version 2 reserves without a catalog entry
-///   ([`GARBAGE_TREE`], [`DEFAULT_DEGREE_TREE`]) is a live tree of the
+/// - each tree they name (a graph's node, edge, adjacency and degree
+///   trees, an index's tree and side tree), the catalog tree, the
+///   statistics tree and the garbage tree, which format version 2 fixes
+///   without a catalog entry ([`GARBAGE_TREE`]), is a live tree of the
 ///   directory;
 /// - each live tree of the directory is one of those, or one of `raw`,
 ///   the trees a test created outside the catalog
@@ -824,14 +829,14 @@ pub(crate) fn check(
     let mut named: BTreeMap<u64, String> = BTreeMap::new();
     named.insert(CATALOG_TREE, "the catalog".into());
     named.insert(STATS_TREE, "the statistics".into());
-    // Fixed by format version 2; no catalog entry names them yet. The
-    // default graph's lookup-index trees are named by their definitions,
-    // like every index tree, so a dropped one is no longer expected.
+    // Fixed by format version 2 with no catalog entry. The default graph's
+    // degree tree and lookup-index trees are named by its definition and
+    // theirs, like every graph's and index's trees, so a dropped one is no
+    // longer expected.
     named.insert(GARBAGE_TREE, "the garbage tree".into());
-    named.insert(DEFAULT_DEGREE_TREE, "the default degree tree".into());
     for o in objects.values() {
         if let Definition::Graph(g) = &o.definition {
-            for t in [g.nodes, g.edges, g.adj] {
+            for t in [g.nodes, g.edges, g.adj, g.degree] {
                 named.insert(t, format!("graph {}", o.id));
             }
         }
@@ -863,14 +868,14 @@ pub(crate) fn check(
 
 /// TS-13 step 7 for the catalog, at open, before any transaction: loads
 /// the tokens and the catalog cache from the latest committed entries, and
-/// the statistics from the statistics tree, recounted when the recovered
-/// commit timestamp `recovered_ts` is above the one they include.
+/// the statistics from the statistics tree, to which it adds `replay`, the
+/// `STATS_DELTA` records recovery collected (TS-17; no recount).
 ///
 /// # Errors
 ///
-/// [`Error::Corruption`] for a malformed entry or a missing tree; storage
-/// errors.
-pub(crate) fn open(core: &Core, recovered_ts: u64) -> Result<()> {
+/// [`Error::Corruption`] for a malformed entry, a missing tree, or a
+/// statistics tree that contradicts `replay`; storage errors.
+pub(crate) fn open(core: &Core, replay: stats::Replay) -> Result<()> {
     let store = core.store();
     let tree = catalog_tree(&store)?;
     let defs = definitions(&store, tree)?;
@@ -900,13 +905,9 @@ pub(crate) fn open(core: &Core, recovered_ts: u64) -> Result<()> {
     };
     *core.catalog.objects() = objects;
     *core.catalog.schema() = schema;
-    let st = stats::load(core)?;
+    let mut st = stats::load(core)?;
+    replay.apply(&mut st).map_err(|e| core.health.fail(e))?;
     *core.catalog.stats() = st;
-    if core.catalog.stats().saved_ts() < recovered_ts {
-        // TS-17 After a crash: an exact recount before open returns.
-        let counts = crate::storage::graph::recount(core)?;
-        core.catalog.stats().replace(counts);
-    }
     Ok(())
 }
 
@@ -981,6 +982,12 @@ impl Effects {
         e.stats.merge(&tx.schema_stats);
         e.dropped_graphs.clone_from(&tx.dropped_graphs);
         Ok(e)
+    }
+
+    /// The item bodies of the `STATS_DELTA` records that log the
+    /// statistics changes of the commit ([`stats::records`]).
+    pub(crate) fn stats_records(&self) -> Vec<Vec<u8>> {
+        stats::records(&self.stats, &self.dropped_graphs, &self.schema_dropped)
     }
 
     /// Applies the effects to the catalog cache and the statistics.
@@ -1340,11 +1347,13 @@ impl Transaction {
             let nodes = tx.create_tree(Keys::Prefix)?.id();
             let edges = tx.create_tree(Keys::Prefix)?.id();
             let adj = tx.create_tree(Keys::Fields)?.id();
+            let degree = tx.create_tree(Keys::Prefix)?.id();
             Ok(Definition::Graph(GraphDef {
                 nodes,
                 edges,
                 adj,
                 graph_type: graph_type.unwrap_or(0),
+                degree,
             }))
         })
         .and_then(|id| {
@@ -1412,7 +1421,7 @@ impl Transaction {
                 // Its indexes and constraints go with it (FR-IDX-003).
                 self.drop_graph_schema(o.id)?;
                 if let Definition::Graph(g) = o.definition {
-                    for id in [g.nodes, g.edges, g.adj] {
+                    for id in [g.nodes, g.edges, g.adj, g.degree] {
                         let tree = self.tree(id)?;
                         self.drop_tree(tree)?;
                     }

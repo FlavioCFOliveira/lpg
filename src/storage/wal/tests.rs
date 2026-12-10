@@ -268,15 +268,36 @@ fn every_record_kind_round_trips_and_malformed_records_are_rejected() {
     bad = Encoded::hdr_set(1, 5).to_vec();
     bad[4] = 99;
     assert_eq!(decode(&bad), None, "unknown kind");
-    for kind in [
-        record::STATS_DELTA,
-        record::L_PUT,
-        record::L_DEL,
-        record::L_DONE,
-    ] {
+    for kind in [record::L_PUT, record::L_DEL, record::L_DONE] {
         bad[4] = kind;
         assert_eq!(decode(&bad), Some(Record::Skipped(kind)));
     }
+}
+
+/// rmp #83 (TS-09 Records, TS-17): a `STATS_DELTA` record round-trips with
+/// its flags, timestamp and items; a save marker is told apart; unknown
+/// flags, and items beyond `STATS_ITEMS_MAX`, are malformed.
+#[test]
+fn a_stats_delta_record_round_trips_and_rejects_bad_flags() {
+    let items = vec![7u8; record::STATS_ITEMS_MAX];
+    for (saved, ts, items) in [
+        (false, 9, &items[..]),
+        (true, 4, &[][..]),
+        (false, 1, &b"N"[..]),
+    ] {
+        let b = Encoded::stats_delta(saved, ts, items).to_vec();
+        assert_eq!(b.len(), record::STATS_HEAD + items.len());
+        assert!(b.len() <= record::MAX_RECORD);
+        assert_eq!(decode(&b), Some(Record::StatsDelta { saved, ts, items }));
+    }
+    let mut bad = Encoded::stats_delta(false, 3, b"x").to_vec();
+    bad[record::HEADER] = 2;
+    assert_eq!(decode(&bad), None, "unknown flag");
+    let mut long = Encoded::stats_delta(false, 3, &items).to_vec();
+    long.push(0);
+    let n = u32::try_from(long.len()).unwrap();
+    long[..4].copy_from_slice(&n.to_le_bytes());
+    assert_eq!(decode(&long), None, "items beyond the limit");
 }
 
 /// Bytes of a `LEAF_PUT` record with an inline value, before its key and

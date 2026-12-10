@@ -57,6 +57,7 @@ use crate::storage::btree::{
 use crate::storage::engine::Engine;
 use crate::storage::error::{Error, Result};
 use crate::storage::memory::Reservation;
+use crate::storage::wal::record::Encoded;
 use crate::storage::wal::{Counters, Wal};
 
 /// High-water marks of the identifier counters a commit raises (TS-05):
@@ -383,7 +384,9 @@ impl Engine {
             }
             // The index and constraint changes of this commit, from the
             // latest committed definitions (TS-18 step 2).
-            let derived = crate::index::derive(core, store, tx, ts)?;
+            let mut derived = crate::index::derive(core, store, tx, ts)?;
+            // The degree-tree writes of its edge changes (TS-17).
+            crate::storage::graph::degree::derive(core, store, tx, ts, &mut derived)?;
             // TS-16 Batch: the derived entries join the batch, so their bytes
             // are reserved now, as a write-set entry's are when it is added
             // (`Transaction::prepare_write`), and released when step 6 ends.
@@ -463,8 +466,15 @@ impl Engine {
             .map(|t| dropped_directory_entry(t.root(), ts))
             .collect();
         // The catalog-cache and statistics changes of this commit, read from
-        // the committed state before any page changes (TS-17).
+        // the committed state before any page changes (TS-17), and their
+        // `STATS_DELTA` records, which the batch logs before its page
+        // records, so that an undo gives them back with it.
         let effects = Effects::of(core, store, tx, &derived.stats)?;
+        let stats_items = effects.stats_records();
+        let stats_records: Vec<Encoded<'_>> = stats_items
+            .iter()
+            .map(|items| Encoded::stats_delta(false, ts, items))
+            .collect();
         // Leaves this batch rewrites drop the stamps every snapshot sees
         // (TS-14).
         let horizon = super::mvcc::horizon(&mvcc.snapshots, core.wal.progress.published_ts());
@@ -488,7 +498,7 @@ impl Engine {
         // `catalog::Loaded::mark`).
         let marks = core.catalog.loaded.mark(&tx.loaded_trees, ts);
         let r = store
-            .apply_batch_installing(st, Some(wal), &batch, &tx.created, install)
+            .apply_batch_installing(st, Some(wal), &batch, &tx.created, install, &stats_records)
             .map(drop);
         st.set_freeze_horizon(0);
         if let Err(e) = r {
