@@ -2659,10 +2659,15 @@ mod index {
     /// little left to evict, a commit fails at the step that reserves the
     /// write keys of its index entries, or at a before-image of an index
     /// entry put again, with the memory-limit error for exactly those
-    /// bytes, applies nothing, and leaves the database usable.
+    /// bytes, applies nothing, and leaves the database usable. The free
+    /// bytes below count every write key as held until step 6 ends, so Qw
+    /// is unbounded here: above Qw, step 5 folds the commit's keys into
+    /// summaries and releases most of their charge (TS-15 Summaries).
     #[test]
     fn an_indexed_commit_over_the_cap_still_fails_at_both_steps() {
+        crate::tx::conflict::FORCED_QW.with(|f| f.set(Some(u64::MAX)));
         let (_d, e, k, id) = small_cap_db();
+        crate::tx::conflict::FORCED_QW.with(|f| f.set(None));
         let charge = |nodes: &[(u64, i64)]| -> u64 {
             nodes
                 .iter()

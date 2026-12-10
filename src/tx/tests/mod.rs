@@ -1,6 +1,6 @@
 //! Tests of the transaction layer: MVCC (TS-14, rmp #27), isolation and
 //! locks (TS-15, #28, with the Hermitage scenarios and Elle histories),
-//! garbage collection (#29).
+//! garbage collection (#29), summaries of committed write-key sets (#76).
 
 use std::time::Duration;
 
@@ -23,6 +23,8 @@ mod isolation;
 mod mvcc;
 #[cfg(all(shuttle, not(loom)))]
 mod shuttle;
+#[cfg(not(any(loom, shuttle)))]
+mod summaries;
 
 /// Memory cap of these tests: 32 MiB.
 pub(crate) const CAP: u64 = 32 << 20;

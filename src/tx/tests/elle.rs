@@ -16,7 +16,13 @@ use crate::test_support::seed;
 
 /// Runs `threads` threads of `txs` transactions each at `iso` on `keys`
 /// keys and records them; `list` picks list-append, else rw-register.
-fn workload(iso: Isolation, list: bool, threads: usize, txs: usize, keys: u64) -> History {
+pub(super) fn workload(
+    iso: Isolation,
+    list: bool,
+    threads: usize,
+    txs: usize,
+    keys: u64,
+) -> History {
     let (_d, e) = db();
     let t = tree(&e);
     let h = History::default();
@@ -492,7 +498,13 @@ fn run_graph_ops(e: &Engine, k: &GraphKeys, iso: Isolation, plan: &mut Plan) -> 
 
 /// [`workload`] on the graph ([`GraphKeys`]), with the transactions of
 /// [`Templates`].
-fn graph_workload(iso: Isolation, list: bool, threads: usize, txs: usize, keys: u64) -> History {
+pub(super) fn graph_workload(
+    iso: Isolation,
+    list: bool,
+    threads: usize,
+    txs: usize,
+    keys: u64,
+) -> History {
     let (_d, e) = db();
     let k = graph_keys(&e, keys);
     let h = History::default();

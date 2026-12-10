@@ -14,7 +14,7 @@ use crate::tx::lock::{Mode, Resource};
 /// commits, the other fails with `Serialization` (GQLSTATUS 25N11) and its
 /// write is never visible; under snapshot isolation both commit.
 #[test]
-fn write_skew_fails_one_transaction_under_serializable_and_none_under_snapshot() {
+pub(super) fn write_skew_fails_one_transaction_under_serializable_and_none_under_snapshot() {
     for iso in [Isolation::Serializable, Isolation::Snapshot] {
         let (_d, e) = db();
         let t = tree(&e);
@@ -48,7 +48,7 @@ fn write_skew_fails_one_transaction_under_serializable_and_none_under_snapshot()
 /// FR-TX-009: T1 reads n and writes m; T2 changes n and commits; T1's
 /// commit fails and m's change is never visible.
 #[test]
-fn a_commit_whose_read_was_overwritten_fails_validation() {
+pub(super) fn a_commit_whose_read_was_overwritten_fails_validation() {
     let (_d, e) = db();
     let t = tree(&e);
     commit_puts(&e, t, &[(b"n", b"1"), (b"m", b"1")]);
@@ -232,7 +232,7 @@ fn sixteen_threads_with_disjoint_writes_all_commit_and_survive_reopen() {
 /// each of its operations exactly once, the commit was attempted once and
 /// failed once, and its write is not applied.
 #[test]
-fn a_failed_transaction_ran_its_operations_once() {
+pub(super) fn a_failed_transaction_ran_its_operations_once() {
     let d = graph_dir();
     let sink = Arc::new(RecordingSink::default());
     let e = Engine::create_tuned(
@@ -280,7 +280,7 @@ fn a_failed_transaction_ran_its_operations_once() {
 /// of `t` recorded a read of its directory entry, which the drop writes,
 /// so T1 fails validation (TS-15).
 #[test]
-fn a_drop_committed_after_a_read_of_the_tree_fails_the_readers_commit() {
+pub(super) fn a_drop_committed_after_a_read_of_the_tree_fails_the_readers_commit() {
     let (_d, e) = db();
     let t = tree(&e);
     let u = tree(&e);
@@ -302,7 +302,7 @@ fn a_drop_committed_after_a_read_of_the_tree_fails_the_readers_commit() {
 /// first. Write skew: T1 must fail validation, and its write of j is never
 /// visible.
 #[test]
-fn deleting_an_absent_key_conflicts_with_its_concurrent_insert() {
+pub(super) fn deleting_an_absent_key_conflicts_with_its_concurrent_insert() {
     let (_d, e) = db();
     let t = tree(&e);
     let mut t1 = e.begin(Isolation::Serializable).unwrap();

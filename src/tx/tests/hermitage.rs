@@ -412,7 +412,7 @@ fn g_single_read_skew_is_prevented() {
 /// serializable isolation the second commit fails; under snapshot
 /// isolation both commit, the anomaly snapshot isolation allows.
 #[test]
-fn g2_item_write_skew_fails_only_under_serializable() {
+pub(super) fn g2_item_write_skew_fails_only_under_serializable() {
     for (iso, kind) in cases() {
         let (_d, e, data) = setup(kind);
         let t = &data;
@@ -440,7 +440,7 @@ fn g2_item_write_skew_fails_only_under_serializable() {
 /// isolation the second commit fails, since its predicate read covers the
 /// first's insert; under snapshot isolation both commit.
 #[test]
-fn g2_anti_dependency_cycles_fail_only_under_serializable() {
+pub(super) fn g2_anti_dependency_cycles_fail_only_under_serializable() {
     for (iso, kind) in cases() {
         let (_d, e, data) = setup(kind);
         let t = &data;

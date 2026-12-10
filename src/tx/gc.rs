@@ -6,7 +6,8 @@
 //! H, the oldest snapshot ([`super::mvcc::horizon`]), it:
 //! - frees the old versions replaced at or below H ([`super::versions`]);
 //! - frees the write-key sets of commits at or below the oldest snapshot of
-//!   any running serializable transaction ([`super::conflict`]);
+//!   any running serializable transaction, and the summaries whose
+//!   `max_ts` is at or below it ([`super::conflict`], TS-15 Retention);
 //! - removes the entries whose `deleted_ts` is at or below H, which no
 //!   snapshot sees any more, and frees the pages of the trees dropped at or
 //!   below H, as one internal batch that joins the open WAL group without a
@@ -45,7 +46,7 @@ pub(crate) struct Pass {
     pub(crate) horizon: u64,
     /// Old versions freed.
     pub(crate) versions: usize,
-    /// Committed write-key sets freed.
+    /// Committed write-key sets and summaries freed.
     pub(crate) write_keys: usize,
     /// Delete-stamped entries removed.
     pub(crate) removed: usize,

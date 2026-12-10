@@ -11,9 +11,10 @@
 //!    under the latch never stores its timestamp, so the next commit draws
 //!    the same value and the published timestamps have no gap.
 //! 4. **Serializable only:** validate the read set against the write keys
-//!    of every commit after the snapshot (TS-15); an overlap fails with
-//!    [`Error::Serialization`] (GQLSTATUS 25N11).
-//! 5. **Register the write-key set** (TS-15 Write keys).
+//!    of every commit after the snapshot, exact or summarised (TS-15); an
+//!    overlap fails with [`Error::Serialization`] (GQLSTATUS 25N11).
+//! 5. **Register the write-key set** (TS-15 Write keys), folded into
+//!    summaries above Qw (TS-15 Summaries).
 //! 6. **Apply** the batch built from the write set, every entry stamped
 //!    with `commit_ts` (TS-06 Stamps). Before any page changes, the
 //!    before-image of each replaced entry moves into the old-version store,
@@ -407,7 +408,7 @@ impl Engine {
             }
             keys.extend(derived.keys.iter().cloned());
             mvcc.committed
-                .register(ts, WriteKeys::new(keys), key_charge);
+                .register(ts, WriteKeys::new(keys), key_charge, core.accountant.cap());
             // Step 6.
             let r = self.apply_transaction(
                 store, st, wal, tx, charge, ts, &dir_keys, &derived, &install,
