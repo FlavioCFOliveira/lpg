@@ -458,7 +458,12 @@ fn database(
             return Err(not_empty());
         }
     }
-    if !core.catalog.schema().is_empty() || !super::fast::is_empty(engine, DEFAULT_GRAPH_ID)? {
+    // The default graph's lookup indexes, which every new database has
+    // (TS-18 Default lookup indexes), do not count: the dump's definitions
+    // replace them.
+    if core.catalog.schema().values().any(|d| !default_lookup(d))
+        || !super::fast::is_empty(engine, DEFAULT_GRAPH_ID)?
+    {
         return Err(not_empty());
     }
     let mut objects = d.catalog.objects.clone();
@@ -539,7 +544,11 @@ fn database(
         if root != [DEFAULT_SCHEMA_ID] || public != [DEFAULT_GRAPH_ID] {
             return Err(not_empty());
         }
-        if !tx.schema_defs(DEFAULT_GRAPH_ID)?.is_empty() {
+        if tx
+            .schema_defs(DEFAULT_GRAPH_ID)?
+            .iter()
+            .any(|d| !default_lookup(d))
+        {
             return Err(not_empty());
         }
         let g = tx.graph(DEFAULT_GRAPH_ID)?;
@@ -582,6 +591,16 @@ fn database(
                 }
             };
             ids.insert(o.id, new);
+        }
+        // The lookup indexes the target graphs have, the default graph's
+        // and those `create_graph` gave each new graph, give way to the
+        // dump's definitions, so the restored graphs have exactly the
+        // source's indexes (TS-18 Default lookup indexes).
+        for o in objects.iter().filter(|o| o.kind == Kind::Graph) {
+            let graph = ids[&o.id];
+            for def in tx.schema_defs(graph)? {
+                tx.drop_schema(graph, def.id)?;
+            }
         }
         let mut def_ids: HashMap<u64, u64> = HashMap::new();
         for s in &d.definitions {
@@ -645,4 +664,11 @@ fn database(
         summary.edges += e;
     }
     Ok(summary)
+}
+
+/// Whether `d` is a lookup index of the default graph, as a new database
+/// has (TS-18 Default lookup indexes): a database import into a new
+/// database replaces them by the dump's definitions.
+fn default_lookup(d: &SchemaDef) -> bool {
+    d.graph == DEFAULT_GRAPH_ID && d.kind == crate::index::SchemaKind::Lookup
 }

@@ -67,6 +67,11 @@ pub(crate) const OUT: u8 = 0;
 /// target.
 pub(crate) const IN: u8 = 1;
 
+/// Adjacency entries a node delete reads and deletes per chunk, and an
+/// expansion reads per chunk (TS-14 Cursors, design D9): 1 024, the batch
+/// size of the executor (TS-20).
+pub(crate) const ADJ_CHUNK: usize = 1024;
+
 /// The trees of one graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Graph {
@@ -453,19 +458,37 @@ impl Transaction {
             return Ok(false);
         };
         self.schema(g, &labels)?;
-        let mut edges = BTreeSet::new();
-        self.scan_prefix(g.adj, &id.to_be_bytes(), |k, _| {
-            if let Some(a) = decode_adj(k) {
-                edges.insert(a.edge);
+        // The node's edges, deleted in chunks of `ADJ_CHUNK` (TS-14
+        // Cursors): each chunk's cursor starts after the last key of the
+        // one before, so the deletes a chunk adds to the write set are
+        // merged into the next one and never disturb its iteration. A
+        // self-loop's second entry finds its edge already deleted.
+        let range = crate::tx::conflict::Interval::prefix(&id.to_be_bytes());
+        let mut from = range.lo.clone();
+        let mut edges = Vec::with_capacity(ADJ_CHUNK);
+        loop {
+            edges.clear();
+            let mut bad = false;
+            let resume =
+                self.scan_chunk(g.adj, &from, range.hi.as_deref(), ADJ_CHUNK, |k, _| {
+                    match decode_adj(k) {
+                        Some(a) => edges.push(a.edge),
+                        None => bad = true,
+                    }
+                    !bad
+                })?;
+            if bad {
+                return Err(corrupt("malformed adjacency key"));
             }
-            true
-        })?;
-        if !edges.is_empty() {
-            if !detach {
+            if !edges.is_empty() && !detach {
                 return Err(Error::EdgesStillExist);
             }
-            for e in edges {
+            for &e in &edges {
                 self.delete_edge(g, e)?;
+            }
+            match resume {
+                Some(r) => from = r,
+                None => break,
             }
         }
         if !g.adj.is_pending() {
@@ -606,12 +629,13 @@ impl Transaction {
     /// The adjacency entries of `node` in `g` in direction `dir`, of type
     /// `ty` or of every type, as the snapshot sees them with this
     /// transaction's changes: one descent and a scan of the prefix (TS-06
-    /// Expansion).
+    /// Expansion), read in chunks ([`Transaction::expand_chunk`]). The
+    /// result holds every entry; the executor's `Expand` reads chunk by
+    /// chunk instead (TS-20).
     ///
     /// # Errors
     ///
-    /// Errors of [`Transaction::scan_prefix`]; [`Error::Corruption`] for a
-    /// malformed key.
+    /// As [`Transaction::expand_chunk`].
     pub(crate) fn expand(
         &mut self,
         g: &Graph,
@@ -620,18 +644,56 @@ impl Transaction {
         ty: Option<u64>,
     ) -> Result<Vec<Adj>> {
         let mut out = Vec::new();
-        let mut bad = false;
-        self.scan_prefix(g.adj, &adj_prefix(node, Some(dir), ty), |k, _| {
-            match decode_adj(k) {
-                Some(a) => out.push(a),
-                None => bad = true,
+        let mut from = None;
+        loop {
+            from = self.expand_chunk(g, node, dir, ty, from.as_deref(), ADJ_CHUNK, &mut out)?;
+            if from.is_none() {
+                return Ok(out);
             }
-            true
-        })?;
+        }
+    }
+
+    /// Appends to `out` at most `limit` adjacency entries of `node` in `g`
+    /// in direction `dir`, of type `ty` or of every type, as the snapshot
+    /// sees them with this transaction's changes, from key `from` (`None`:
+    /// the first), through a cursor that holds one leaf (TS-14 Cursors).
+    /// Returns the key to resume from, `None` when the node's entries are
+    /// done.
+    ///
+    /// # Errors
+    ///
+    /// Errors of [`Transaction::scan_chunk`]; [`Error::Corruption`] for a
+    /// malformed key.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn expand_chunk(
+        &mut self,
+        g: &Graph,
+        node: u64,
+        dir: u8,
+        ty: Option<u64>,
+        from: Option<&[u8]>,
+        limit: usize,
+        out: &mut Vec<Adj>,
+    ) -> Result<Option<Vec<u8>>> {
+        let range = crate::tx::conflict::Interval::prefix(&adj_prefix(node, Some(dir), ty));
+        let mut bad = false;
+        let resume = self.scan_chunk(
+            g.adj,
+            from.unwrap_or(&range.lo),
+            range.hi.as_deref(),
+            limit,
+            |k, _| {
+                match decode_adj(k) {
+                    Some(a) => out.push(a),
+                    None => bad = true,
+                }
+                !bad
+            },
+        )?;
         if bad {
             return Err(corrupt("malformed adjacency key"));
         }
-        Ok(out)
+        Ok(resume)
     }
 }
 

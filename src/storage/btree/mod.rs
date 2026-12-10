@@ -35,6 +35,7 @@
 pub(crate) mod bulk;
 pub(crate) mod node;
 pub(crate) mod redo;
+pub(crate) mod scan;
 mod write;
 
 #[cfg(test)]
@@ -105,7 +106,7 @@ pub(crate) fn version_base(key: &[u8]) -> Option<&[u8]> {
 /// its value is read, so that a skipped value in an overflow chain is
 /// never read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Pick {
+pub(crate) enum Pick {
     /// Read the value and pass the entry on.
     Take,
     /// Pass over the entry.
@@ -1089,25 +1090,15 @@ impl<'e> Store<'e> {
         mut f: impl FnMut(&[u8], &[u8], Stamps) -> bool,
     ) -> Result<u64> {
         let common = hi.map_or(0, |h| node::common_prefix(lo, h));
-        let mut vis = Visible::new(s);
+        let mut rule = scan::SnapshotRule::new(s, hi);
         self.scan_from(
             tree,
             &lo[..common],
             lo,
-            |k, st| {
-                // A version entry follows its base key, which was below
-                // `hi` if the entry is taken.
-                if !st.version {
-                    if hi.is_some_and(|h| k >= h) {
-                        return Pick::Stop;
-                    }
-                    super::counters::entry();
-                }
-                vis.pick(k, st)
-            },
+            |k, st| rule.pick(k, st),
             |k, v, st| f(reported(k, st), v, st),
         )?;
-        Ok(vis.passed)
+        Ok(rule.passed())
     }
 
     /// The value of `key` in `tree` that snapshot `s` sees, which replaces
@@ -1160,7 +1151,9 @@ impl<'e> Store<'e> {
 
     /// The scan of the keys with `prefix` at or above `start`, which starts
     /// with `prefix`. `pick` decides, before an entry's value is read,
-    /// whether `f` receives it ([`Pick`]).
+    /// whether `f` receives it ([`Pick`]). It reads one leaf at a time
+    /// through a [`scan::LeafScan`], which registers for page reuse again
+    /// every [`scan::REREGISTER_LEAVES`] leaves.
     fn scan_from(
         &self,
         tree: Tree,
@@ -1169,54 +1162,13 @@ impl<'e> Store<'e> {
         mut pick: impl FnMut(&[u8], Stamps) -> Pick,
         mut f: impl FnMut(&[u8], &[u8], Stamps) -> bool,
     ) -> Result<()> {
-        debug_assert!(start.starts_with(prefix));
-        let _reg = self.reader();
-        let mut copied = Copied::default();
-        let mut key_buf = Vec::new();
-        let mut value = Vec::new();
-        // The scan's position: every key below it has been passed.
-        let mut from = start.to_vec();
-        // The first leaf is found by descent; later ones by right links.
-        let mut next = self.at_leaf(tree, start, |p, page_no| {
-            copied
-                .take(p, &mut from, prefix, &mut key_buf)
-                .ok_or_else(|| self.corrupt(page_no, "malformed leaf"))
-        })?;
-        loop {
-            for i in 0..copied.len() {
-                let (k, v, st) = copied.get(i);
-                match pick(k, st) {
-                    Pick::Take => {}
-                    Pick::Skip => continue,
-                    Pick::Stop => return Ok(()),
-                }
-                let v = match v {
-                    Value::Inline(v) => v,
-                    Value::Overflow { len, first } => {
-                        value.clear();
-                        self.read_overflow(tree, len, first, &mut value)?;
-                        &value[..]
-                    }
-                };
-                if !f(k, v, st) {
-                    return Ok(());
-                }
+        let mut scan = scan::Scan::new(self, scan::LeafScan::new(tree, prefix, start));
+        while let Some((k, v, st)) = scan.next(&mut pick)? {
+            if !f(k, v, st) {
+                break;
             }
-            let Some(page_no) = next else {
-                return Ok(());
-            };
-            let pin = self.pool.fetch(page_no)?;
-            let g = pin.read()?;
-            if page::page_type(&g) != Some(PageType::Leaf) || page::tree(&g) != tree.id {
-                return Err(self.corrupt(
-                    page_no,
-                    "right link to a page that is not a leaf of this tree",
-                ));
-            }
-            next = copied
-                .take(&g, &mut from, prefix, &mut key_buf)
-                .ok_or_else(|| self.corrupt(page_no, "malformed leaf"))?;
         }
+        Ok(())
     }
 
     /// Finds `tree id` in the directory.
@@ -1349,6 +1301,13 @@ enum CopiedValue {
 impl Copied {
     fn len(&self) -> usize {
         self.items.len()
+    }
+
+    /// The bytes the copy holds on the heap.
+    fn heap_bytes(&self) -> usize {
+        self.bytes.capacity()
+            + self.items.capacity()
+                * std::mem::size_of::<(std::ops::Range<usize>, CopiedValue, Stamps)>()
     }
 
     fn get(&self, i: usize) -> (&[u8], Value<'_>, Stamps) {

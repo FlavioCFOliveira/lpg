@@ -20,6 +20,7 @@ use crate::storage::engine::Engine;
 use crate::storage::error::Error as StorageError;
 use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
+use crate::tx::cursor::ScanMode;
 use crate::tx::{Isolation, Transaction};
 use crate::types::{DayToSecond, Value, ZonedDateTime};
 
@@ -628,19 +629,18 @@ impl DbInner {
         let e = self.engine_handle()?;
         let mut problems = e.store().check()?.problems;
         problems.extend(e.check_graphs()?);
-        // The data counts (TS-24): every node and edge the snapshot sees.
+        // The data counts (TS-24): every node and edge the snapshot sees,
+        // counted by bulk cursors, which hold one leaf (TS-14 Cursors).
         let mut tx = e.begin(Isolation::Snapshot)?;
         let (mut nodes, mut edges) = (0u64, 0u64);
         for g in tx.graph_ids()? {
             let g = tx.graph(g)?;
-            tx.scan_range(g.nodes, b"", None, |_, _| {
-                nodes += 1;
-                true
-            })?;
-            tx.scan_range(g.edges, b"", None, |_, _| {
-                edges += 1;
-                true
-            })?;
+            for (tree, n) in [(g.nodes, &mut nodes), (g.edges, &mut edges)] {
+                let mut c = tx.cursor(tree, b"", None, ScanMode::Bulk)?;
+                while c.next()?.is_some() {
+                    *n += 1;
+                }
+            }
         }
         tx.abort();
         let types = e

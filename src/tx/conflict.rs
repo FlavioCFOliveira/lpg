@@ -84,7 +84,9 @@ pub(crate) struct ReadSet {
 
 impl ReadSet {
     /// Records `iv` as a read of `tree`, reserving its bytes with
-    /// `reserve` (the buffer pool's, which evicts before it refuses, TS-08).
+    /// `reserve` (the buffer pool's, which evicts before it refuses, TS-08);
+    /// an `iv` that starts where the tree's last interval ends widens that
+    /// interval instead.
     /// When the reservation fails, the intervals of the tree with the most
     /// intervals are replaced by one interval from their lowest `lo` to
     /// their highest `hi`, and the reservation is tried again, tree by tree
@@ -101,6 +103,17 @@ impl ReadSet {
         tree: u64,
         iv: Interval,
     ) -> Result<()> {
+        // A read that starts where the tree's last one ends widens it: a
+        // chunked scan resumes from the key after its last chunk, so its
+        // chunks keep one interval (TS-14 Cursors).
+        let contiguous = self
+            .trees
+            .get(&tree)
+            .and_then(|v| v.last())
+            .is_some_and(|last| last.hi.as_deref() == Some(iv.lo.as_slice()));
+        if contiguous {
+            return self.extend_last(reserve, tree, iv.hi.as_deref());
+        }
         let bytes = iv.charge();
         loop {
             match reserve(bytes) {
@@ -122,9 +135,60 @@ impl ReadSet {
         }
     }
 
+    /// Raises the upper bound of the last interval recorded for `tree` to
+    /// `hi` (`None`: unbounded), if `hi` is above it, reserving the bytes
+    /// it adds: a transaction cursor widens its one interval as it moves
+    /// (TS-14 Cursors). A merge (above) may have replaced that interval by
+    /// a wider one; raising it then only widens it further.
+    ///
+    /// # Errors
+    ///
+    /// As [`ReadSet::add`]; [`Error::InvalidArgument`] if no interval of
+    /// `tree` is recorded.
+    pub(crate) fn extend_last(
+        &mut self,
+        reserve: impl Fn(u64) -> Result<Reservation>,
+        tree: u64,
+        hi: Option<&[u8]>,
+    ) -> Result<()> {
+        let Some(last) = self.trees.get_mut(&tree).and_then(|v| v.last_mut()) else {
+            return Err(Error::InvalidArgument("no read interval to extend"));
+        };
+        let raise = match (&last.hi, hi) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some(old), Some(new)) => new > old.as_slice(),
+        };
+        if !raise {
+            return Ok(());
+        }
+        let before = last.hi.as_ref().map_or(0, Vec::len) as u64;
+        let after = hi.map_or(0, <[u8]>::len) as u64;
+        if after > before {
+            let r = reserve(after - before)?;
+            match &mut self.charge {
+                Some(c) => c.absorb(r),
+                None => self.charge = Some(r),
+            }
+        } else if let Some(c) = &mut self.charge {
+            c.shrink(before - after);
+        }
+        match (&mut last.hi, hi) {
+            (Some(h), Some(new)) => {
+                h.clear();
+                h.extend_from_slice(new);
+            }
+            (h, None) => *h = None,
+            (h, Some(new)) => *h = Some(new.to_vec()),
+        }
+        Ok(())
+    }
+
     /// Merges the intervals of the tree with the most intervals into one,
     /// releasing the bytes saved. Returns `false` if every tree holds one.
-    fn merge_largest(&mut self) -> bool {
+    /// A transaction cursor whose reservation the pool refuses merges this
+    /// way before it fails (TS-15 Merging, TS-14 Cursors).
+    pub(crate) fn merge_largest(&mut self) -> bool {
         let Some((&tree, ivs)) = self
             .trees
             .iter()

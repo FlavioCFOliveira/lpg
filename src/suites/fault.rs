@@ -1467,7 +1467,11 @@ fn fast_matches_model(e: &Engine, what: &str) -> bool {
         .catalog
         .schema()
         .values()
-        .filter(|d| d.graph == crate::catalog::DEFAULT_GRAPH_ID && d.kind.is_index())
+        .filter(|d| {
+            d.graph == crate::catalog::DEFAULT_GRAPH_ID
+                && d.kind.is_index()
+                && !crate::catalog::DEFAULT_LOOKUP_IDS.contains(&d.id)
+        })
         .map(|d| d.id)
         .collect();
     assert_eq!(indexes.len(), 2, "{what}: the owned and the range index");

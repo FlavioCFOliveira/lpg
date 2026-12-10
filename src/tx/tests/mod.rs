@@ -12,6 +12,8 @@ use crate::sync::Arc;
 use crate::test_support::{graph_dir, no_flush};
 
 #[cfg(not(any(loom, shuttle)))]
+mod cursor;
+#[cfg(not(any(loom, shuttle)))]
 mod elle;
 #[cfg(not(any(loom, shuttle)))]
 mod gc;

@@ -532,7 +532,8 @@ mod catalog {
         check(&reopen(d.path()));
     }
 
-    /// TS-17 Dropping a graph: the dropped graph's three trees stay while a
+    /// TS-17 Dropping a graph: the dropped graph's three trees, and the
+    /// trees of its two default lookup indexes (TS-18), stay while a
     /// snapshot older than the drop runs, which still reads its nodes;
     /// once that snapshot ends, garbage collection frees them, and the
     /// integrity check passes.
@@ -568,7 +569,7 @@ mod catalog {
         assert_eq!(old.expand(&graph, a, 0, None).unwrap().len(), 1);
         old.abort();
         let p = gc();
-        assert_eq!(p.trees, 3);
+        assert_eq!(p.trees, 5);
         for t in trees {
             assert!(e.store().tree(t.id()).unwrap().is_none());
         }

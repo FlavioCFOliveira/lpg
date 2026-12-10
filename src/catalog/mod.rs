@@ -119,9 +119,13 @@ pub(crate) const GARBAGE_TREE: u64 = 6;
 /// version 2 (TS-17 Degree tree; its use is rmp #83).
 pub(crate) const DEFAULT_DEGREE_TREE: u64 = 7;
 /// The trees of the default graph's node-label and edge-type lookup
-/// indexes, reserved by `create` in format version 2 (TS-18 Default lookup
-/// indexes; their definitions and use are rmp #82).
+/// indexes, created by `create` in format version 2 (TS-18 Default lookup
+/// indexes, rmp #82).
 pub(crate) const DEFAULT_LOOKUP_TREES: [u64; 2] = [8, 9];
+/// The catalog object identifiers of the default graph's node-label and
+/// edge-type lookup indexes (TS-17 Creation, TS-18 Default lookup
+/// indexes).
+pub(crate) const DEFAULT_LOOKUP_IDS: [u64; 2] = [3, 4];
 /// The trees `create` writes: catalog, statistics, the default graph's,
 /// and the four reserved above.
 #[cfg(test)]
@@ -132,8 +136,9 @@ pub(crate) const ROOT: u64 = 0;
 pub(crate) const DEFAULT_SCHEMA_ID: u64 = 1;
 /// The default graph's object identifier (FR-DB-005).
 pub(crate) const DEFAULT_GRAPH_ID: u64 = 2;
-/// The next catalog-object identifier after create.
-pub(crate) const FIRST_OBJECT_ID: u64 = 3;
+/// The next catalog-object identifier after create: above the default
+/// schema, the default graph and its two lookup indexes.
+pub(crate) const FIRST_OBJECT_ID: u64 = 5;
 /// The default schema's name (user decision 2026-10-08, rmp #31): GQL
 /// fixes no name; PostgreSQL names its default schema `public`.
 pub(crate) const DEFAULT_SCHEMA: &str = "public";
@@ -365,12 +370,13 @@ pub(crate) type TreeEntries = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// The catalog entries and the trees that `create` writes into `data-1`
 /// (TS-17 Creation): the catalog tree with the default schema and default
-/// graph, owned by `owner`; the empty statistics tree; the default graph's
-/// empty node, edge and adjacency trees; and the empty trees whose
-/// identifiers format version 2 reserves: the garbage tree, the default
-/// graph's degree tree and its two lookup-index trees ([`GARBAGE_TREE`],
-/// [`DEFAULT_DEGREE_TREE`], [`DEFAULT_LOOKUP_TREES`]). Tree `i` of the
-/// result is tree `i + 1`.
+/// graph, owned by `owner`, and the default graph's two lookup-index
+/// definitions, ONLINE ([`DEFAULT_LOOKUP_IDS`]); the empty statistics
+/// tree; the default graph's empty node, edge and adjacency trees; and the
+/// empty trees whose identifiers format version 2 fixes: the garbage tree,
+/// the default graph's degree tree and its two lookup-index trees
+/// ([`GARBAGE_TREE`], [`DEFAULT_DEGREE_TREE`], [`DEFAULT_LOOKUP_TREES`]).
+/// Tree `i` of the result is tree `i + 1`.
 ///
 /// # Errors
 ///
@@ -410,6 +416,11 @@ pub(crate) fn bootstrap(owner: &str) -> Result<Vec<(Keys, TreeEntries)>> {
     for o in &objects {
         entries.push((name_key(o.parent, &o.name), encode_object(o)));
         entries.push((reverse_key(o.id).to_vec(), reverse_value(o.parent, &o.name)));
+    }
+    for d in
+        crate::index::default_lookups(DEFAULT_GRAPH_ID, DEFAULT_LOOKUP_IDS, DEFAULT_LOOKUP_TREES)
+    {
+        entries.push((crate::index::schema_key(d.graph, d.id).to_vec(), d.encode()));
     }
     entries.sort();
     Ok(vec![
@@ -747,9 +758,9 @@ type SchemaDefs = BTreeMap<u64, SchemaDef>;
 ///   entries;
 /// - each tree they name (a graph's node, edge and adjacency trees, an
 ///   index's tree and side tree), the catalog tree, the statistics tree
-///   and the four trees format version 2 reserves ([`GARBAGE_TREE`],
-///   [`DEFAULT_DEGREE_TREE`], [`DEFAULT_LOOKUP_TREES`]) is a live tree of
-///   the directory;
+///   and the two trees format version 2 reserves without a catalog entry
+///   ([`GARBAGE_TREE`], [`DEFAULT_DEGREE_TREE`]) is a live tree of the
+///   directory;
 /// - each live tree of the directory is one of those, or one of `raw`,
 ///   the trees a test created outside the catalog
 ///   ([`Engine::create_trees`]).
@@ -813,12 +824,11 @@ pub(crate) fn check(
     let mut named: BTreeMap<u64, String> = BTreeMap::new();
     named.insert(CATALOG_TREE, "the catalog".into());
     named.insert(STATS_TREE, "the statistics".into());
-    // Reserved by format version 2; no catalog entry names them yet.
+    // Fixed by format version 2; no catalog entry names them yet. The
+    // default graph's lookup-index trees are named by their definitions,
+    // like every index tree, so a dropped one is no longer expected.
     named.insert(GARBAGE_TREE, "the garbage tree".into());
     named.insert(DEFAULT_DEGREE_TREE, "the default degree tree".into());
-    for t in DEFAULT_LOOKUP_TREES {
-        named.insert(t, "a default lookup index".into());
-    }
     for o in objects.values() {
         if let Definition::Graph(g) = &o.definition {
             for t in [g.nodes, g.edges, g.adj] {
@@ -1298,7 +1308,9 @@ impl Transaction {
 
     /// Creates the graph `name` in schema `schema`, owned by `owner`, of
     /// graph type `graph_type` (none: an open graph), with its node, edge
-    /// and adjacency trees, created by the same commit (TS-17 Graphs).
+    /// and adjacency trees and its node-label and edge-type lookup
+    /// indexes, ONLINE with empty trees, created by the same commit (TS-17
+    /// Graphs, TS-18 Default lookup indexes).
     ///
     /// # Errors
     ///
@@ -1335,6 +1347,30 @@ impl Transaction {
                 graph_type: graph_type.unwrap_or(0),
             }))
         })
+        .and_then(|id| {
+            self.create_default_lookups(id)?;
+            Ok(id)
+        })
+    }
+
+    /// Writes the node-label and edge-type lookup index definitions of
+    /// graph `graph`, which this transaction creates, ONLINE with trees it
+    /// creates (TS-18 Default lookup indexes).
+    fn create_default_lookups(&mut self, graph: u64) -> Result<()> {
+        let mut ids = [0u64; 2];
+        let mut trees = [0u64; 2];
+        for i in 0..2 {
+            ids[i] = match self.engine().core().ids.catalog() {
+                Ok(id) => id,
+                Err(e) => return Err(self.abort_with(e)),
+            };
+            trees[i] = self.create_tree(Keys::Prefix)?.id();
+        }
+        let t = self.catalog_tree()?;
+        for d in crate::index::default_lookups(graph, ids, trees) {
+            self.put(t, &crate::index::schema_key(graph, d.id), &d.encode())?;
+        }
+        Ok(())
     }
 
     /// Drops the object `name` of `parent`: its entries get a delete stamp,

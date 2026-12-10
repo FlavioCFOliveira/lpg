@@ -208,7 +208,8 @@ fn assert_no_stamp_above(e: &crate::storage::engine::Engine, what: &str) {
 
 /// Starts the index builds [`open_held`] held and waits for each; every
 /// index is then ONLINE, so the integrity check compares it with the data
-/// (TS-12). Returns the identifiers of the indexes.
+/// (TS-12). Returns the identifiers of the indexes the workload created:
+/// every index but the default graph's default lookup indexes (TS-18).
 ///
 /// # Panics
 ///
@@ -233,5 +234,7 @@ fn finish_builds(e: &crate::storage::engine::Engine, what: &str) -> Vec<u64> {
             "{what}: index {id}"
         );
     }
-    ids
+    ids.into_iter()
+        .filter(|id| !crate::catalog::DEFAULT_LOOKUP_IDS.contains(id))
+        .collect()
 }

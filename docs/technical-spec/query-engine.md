@@ -135,7 +135,7 @@ related:
     - No plan cache until a measurement shows parse and plan time matter.
   - **Execution.**
     - Pull-based, batch at a time (rmp #45, `src/query/exec/`): `next_batch` returns up to 1 024 rows of `Value`, held row after row in one vector, so an expression reads a row as a slice. The transaction and the statement state are passed to each call, so the cursor owns its operator tree and is `Send`.
-    - Scans read through transaction cursors ([TS-14](transactions-and-recovery.md#ts-14-mvcc) Cursors), up to 1 024 entries per batch, so the first batch comes after at most one batch per scan run. `Expand` keeps its cursor in its operator state and pulls a node's adjacency 1 024 entries at a time.
+    - Scans read through transaction cursors ([TS-14](transactions-and-recovery.md#ts-14-mvcc) Cursors), up to 1 024 entries per batch, so the first batch comes after at most one batch per scan run. `Expand` pulls a node's adjacency 1 024 entries at a time, through a cursor per batch, and keeps the key to resume from in its operator state (`Transaction::expand_chunk`), so its memory does not depend on the node's degree (rmp #81).
     - `INSERT`, `SET` and `REMOVE` read all their input before they write (Neo4j's `Eager`): a statement sees the binding table of the one before it, and its writes do not feed its own input.
     - A statement that fails aborts its transaction; later statements fail with 25N05 (a Bolt failure ends an explicit Neo4j transaction).
     - One thread per statement, through `spawn_blocking` per batch ([TS-02](architecture.md#ts-02-async-api-and-threading)). No intra-query parallelism (NFR-PERF-007).

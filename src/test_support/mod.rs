@@ -323,3 +323,86 @@ impl MidBatch {
             .expect("the commit reaches its batch");
     }
 }
+
+/// Drops the default graph's two default lookup indexes (TS-18 Default
+/// lookup indexes, rmp #82), for a test whose byte or count measurements
+/// are about other indexes only.
+///
+/// # Panics
+///
+/// If the drop fails.
+pub(crate) fn drop_default_lookups(e: &crate::storage::engine::Engine) {
+    let mut tx = e.begin(crate::tx::Isolation::Serializable).unwrap();
+    for id in crate::catalog::DEFAULT_LOOKUP_IDS {
+        assert!(
+            tx.drop_schema(crate::catalog::DEFAULT_GRAPH_ID, id)
+                .unwrap()
+        );
+    }
+    tx.commit().unwrap();
+}
+
+/// Sorted entries made from their ordinals by a function, the source of a
+/// bulk build that fills a graph's trees quickly in tests
+/// ([`install_generated`]).
+pub(crate) struct Generated<F> {
+    n: u64,
+    i: u64,
+    f: F,
+    key: Vec<u8>,
+    value: Vec<u8>,
+}
+
+impl<F: FnMut(u64, &mut Vec<u8>, &mut Vec<u8>)> Generated<F> {
+    /// `n` entries; `f(i, key, value)` writes entry `i` into the cleared
+    /// buffers, in strictly increasing key order.
+    pub(crate) fn new(n: u64, f: F) -> Generated<F> {
+        Generated {
+            n,
+            i: 0,
+            f,
+            key: Vec::new(),
+            value: Vec::new(),
+        }
+    }
+}
+
+impl<F: FnMut(u64, &mut Vec<u8>, &mut Vec<u8>)> crate::storage::btree::bulk::SortedEntries
+    for Generated<F>
+{
+    fn next_entry(&mut self) -> crate::storage::error::Result<Option<(&[u8], &[u8])>> {
+        if self.i == self.n {
+            return Ok(None);
+        }
+        self.key.clear();
+        self.value.clear();
+        (self.f)(self.i, &mut self.key, &mut self.value);
+        self.i += 1;
+        Ok(Some((&self.key, &self.value)))
+    }
+}
+
+/// Fills each empty tree of `targets` from its source, its leaves storing
+/// keys as given, and installs them all with one commit, as a fast initial
+/// load does (TS-26 steps 3 and 6). The entries are frozen: every snapshot
+/// sees them. No statistics and no index entry are written.
+///
+/// # Panics
+///
+/// If a build or the install fails.
+pub(crate) fn install_generated(
+    e: &crate::storage::engine::Engine,
+    targets: Vec<(
+        crate::storage::btree::Tree,
+        crate::storage::btree::Keys,
+        &mut dyn crate::storage::btree::bulk::SortedEntries,
+    )>,
+) {
+    let _latch = e.core().backup_or_load();
+    let mut built = Vec::new();
+    for (tree, keys, src) in targets {
+        built.push((e.bulk_build_pages_into(src, tree.id(), keys).unwrap(), tree));
+    }
+    let tx = e.begin(crate::tx::Isolation::Serializable).unwrap();
+    tx.commit_installing_all(built).unwrap();
+}

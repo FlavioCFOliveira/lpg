@@ -83,6 +83,17 @@ fn a_database_with_two_graphs_an_index_and_a_constraint_round_trips_through_a_du
         defs.iter()
             .any(|d| d.graph == second && d.kind == SchemaKind::Range && d.link != 0)
     );
+    // Each graph has the source's two default lookup indexes, not those
+    // the new database and the graph creation gave it as well (rmp #82).
+    for g in [DEFAULT_GRAPH_ID, second] {
+        let mut lookups: Vec<u8> = defs
+            .iter()
+            .filter(|d| d.graph == g && d.kind == SchemaKind::Lookup)
+            .map(|d| d.entity as u8)
+            .collect();
+        lookups.sort_unstable();
+        assert_eq!(lookups, [0, 1], "graph {g}");
+    }
     assert_intact(&e2, "imported database");
     // The constraint is enforced on the imported graph.
     let mut tx = e2.begin(Isolation::Serializable).unwrap();

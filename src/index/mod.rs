@@ -37,7 +37,7 @@
 //! ones, and the index keys end with the element, so two transactions never
 //! write one index key.
 //!
-//! **Reads** ([`Transaction::index_scan`], [`Transaction::index_within`])
+//! **Reads** ([`Transaction::index_scan_chunk`], [`Transaction::index_within`])
 //! use an index only from the snapshot that sees its definition ONLINE
 //! (TS-18), read its entries at the snapshot, record the ranges they read
 //! (TS-15 Read sets), and apply the transaction's own record changes.
@@ -75,6 +75,7 @@ use crate::storage::engine::{Core, Engine};
 use crate::storage::error::{Error, Missing, Result, Violation};
 use crate::storage::graph::{EdgeRecord, Graph, decode_edge, element_key, element_of};
 use crate::tx::Transaction;
+use crate::tx::cursor::ScanMode;
 use crate::tx::lock::{Mode, Resource};
 use crate::types::spatial::{self, Point};
 use crate::types::{Value, key, record};
@@ -327,6 +328,35 @@ pub(crate) struct SchemaDef {
     /// An index's owning constraint, a constraint's owned index; 0 for
     /// none.
     pub(crate) link: u64,
+}
+
+/// The default lookup indexes of graph `graph` (TS-18 Default lookup
+/// indexes, design D11): a node-label lookup index with identifier
+/// `ids[0]` and tree `trees[0]`, and an edge-type lookup index with
+/// identifier `ids[1]` and tree `trees[1]`, ONLINE from creation. Both are
+/// ordinary lookup indexes. PostgreSQL likewise declares the indexes of its
+/// system catalogs as ordinary indexes that bootstrap creates with the
+/// catalogs (R-PG @ `71e406c` `src/include/catalog/pg_class.h:162-163`;
+/// `src/backend/bootstrap/bootstrap.c:1121-1182`), and Turso creates a
+/// table's automatic index with the table (`/tmp/turso` @ `1ce6968`
+/// `core/schema.rs:4029`).
+pub(crate) fn default_lookups(graph: u64, ids: [u64; 2], trees: [u64; 2]) -> [SchemaDef; 2] {
+    let def = |id, entity, tree| SchemaDef {
+        id,
+        graph,
+        kind: SchemaKind::Lookup,
+        entity,
+        token: 0,
+        props: Vec::new(),
+        state: State::Online,
+        tree,
+        side: 0,
+        link: 0,
+    };
+    [
+        def(ids[0], Entity::Node, trees[0]),
+        def(ids[1], Entity::Edge, trees[1]),
+    ]
 }
 
 /// The catalog key of definition `id` of `graph`.
@@ -617,6 +647,18 @@ pub(crate) struct Online {
     pub(crate) distinct: u64,
 }
 
+/// This transaction's record changes as the keys of one index, derived
+/// once per index scan ([`Transaction::index_scan_chunk`]; TS-18 Own
+/// writes). Its size follows the write set's, which is held in memory and
+/// charged (TS-14 Private write sets).
+#[derive(Debug, Default)]
+pub(crate) struct OwnKeys {
+    /// The keys the changed elements give now.
+    added: BTreeSet<Vec<u8>>,
+    /// Whether the transaction changed any element of the index's entity.
+    changed: bool,
+}
+
 fn stat(graph: u64, index: u64, distinct: bool) -> StatKey {
     StatKey::Index {
         graph,
@@ -742,7 +784,7 @@ pub(crate) fn derive(core: &Core, store: &Store<'_>, tx: &Transaction, ts: u64) 
     if let Some(on) = &tx.online {
         switch(core, store, on, &mut d)?;
     }
-    let defs: Vec<SchemaDef> = {
+    let mut defs: Vec<SchemaDef> = {
         let cache = core.catalog.schema();
         cache
             .values()
@@ -750,6 +792,25 @@ pub(crate) fn derive(core: &Core, store: &Store<'_>, tx: &Transaction, ts: u64) 
             .cloned()
             .collect()
     };
+    // The ONLINE indexes this transaction creates, with empty trees, on a
+    // graph it writes: the default lookup indexes of a graph it creates
+    // (TS-18 Default lookup indexes). Their entries for its record changes
+    // are put by this commit.
+    for ((t, key), p) in tx.writes.range((CATALOG_TREE, vec![SCHEMA])..) {
+        if *t != CATALOG_TREE || key.first() != Some(&SCHEMA) {
+            break;
+        }
+        if let Some(v) = &p.value
+            && let Some(def) = SchemaDef::decode(key, v)
+            && def.kind.is_index()
+            && def.state == State::Online
+            && tx.graphs.iter().any(|g| g.id == def.graph)
+            && tx.created.iter().any(|c| c.id == def.tree)
+        {
+            defs.retain(|s| s.id != def.id);
+            defs.push(def);
+        }
+    }
     if defs.is_empty() {
         return Ok(d);
     }
@@ -761,7 +822,7 @@ pub(crate) fn derive(core: &Core, store: &Store<'_>, tx: &Transaction, ts: u64) 
                 .iter()
                 .filter(|s| s.graph == g.id && s.entity == entity)
                 .collect();
-            if these.is_empty() || tree.is_pending() {
+            if these.is_empty() {
                 continue;
             }
             let writes = tx
@@ -771,7 +832,12 @@ pub(crate) fn derive(core: &Core, store: &Store<'_>, tx: &Transaction, ts: u64) 
             for ((_, key), p) in writes {
                 let id =
                     element_of(key).ok_or(Error::InvalidArgument("a malformed element key"))?;
-                let old = committed_element(store, tree, entity, key, &mut buf)?;
+                // A tree this transaction creates has no committed record.
+                let old = if tree.is_pending() {
+                    None
+                } else {
+                    committed_element(store, tree, entity, key, &mut buf)?
+                };
                 let new = match &p.value {
                     Some(v) => Some(
                         decode_element(entity, v)
@@ -842,8 +908,20 @@ pub(crate) fn derive(core: &Core, store: &Store<'_>, tx: &Transaction, ts: u64) 
                 }
             }
             State::Online => {
-                let t = tree_of(store, def.tree)?;
-                index_stats(store, def, t, &c.added, &c.removed, &mut d.stats)?;
+                let t = if tx.created.iter().any(|t| t.id == def.tree) {
+                    // Created empty by this commit: no committed entry, so
+                    // every distinct prefix added is new.
+                    let distinct = c.added.iter().map(|k| prefix_of(k)).collect::<HashSet<_>>();
+                    d.stats
+                        .add(stat(def.graph, def.id, false), c.added.len() as i64);
+                    d.stats
+                        .add(stat(def.graph, def.id, true), distinct.len() as i64);
+                    Tree::pending(def.tree)
+                } else {
+                    let t = tree_of(store, def.tree)?;
+                    index_stats(store, def, t, &c.added, &c.removed, &mut d.stats)?;
+                    t
+                };
                 for k in &c.removed {
                     d.keys.push((t.id(), k.as_slice().into()));
                     d.writes.push(DerivedWrite {
@@ -1209,7 +1287,8 @@ impl Transaction {
     /// # Errors
     ///
     /// [`Error::NotFound`] if the snapshot does not see the index ONLINE;
-    /// errors of [`Transaction::scan_range`].
+    /// errors of [`Transaction::cursor`].
+    #[cfg(test)]
     pub(crate) fn index_scan(
         &mut self,
         g: &Graph,
@@ -1217,18 +1296,32 @@ impl Transaction {
         lo: &[u8],
         hi: Option<&[u8]>,
     ) -> Result<Vec<u64>> {
-        self.index_scan_chunk(g, id, lo, hi, usize::MAX)
+        self.index_scan_chunk(g, id, lo, hi, usize::MAX, &mut None)
             .map(|(v, _)| v)
     }
 
-    /// [`Transaction::index_scan`] that reads at most `limit` committed
-    /// index entries ([`Transaction::scan_chunk`]): the elements of the keys
+    /// The elements of index `id` of graph `g` whose keys, without the
+    /// index's own prefix (its identifier; none for a lookup index), lie
+    /// in `[lo, hi)`, `hi` `None` for the end of the index, in key order,
+    /// reading at most `limit` committed index entries: the index entries
+    /// the snapshot sees, with this transaction's record changes applied,
     /// up to the last one read, and the key (without the index's prefix)
-    /// to resume from, `None` when the range is done (rmp #45).
+    /// to resume from, `None` when the range is done (rmp #45). The range
+    /// read is recorded as a read (TS-15).
+    ///
+    /// The committed entries come from one cursor ([`Transaction::cursor`]),
+    /// which holds one leaf. This transaction's record changes are applied
+    /// once per scan, not once per chunk (TS-18 Own writes, design D2,
+    /// gap m5): the first call derives into `own` the index keys its
+    /// changed elements give now ([`OwnKeys`]); every call leaves out the
+    /// committed entries of those elements, found by a point lookup in the
+    /// write set, and merges the derived keys of its chunk in key order.
+    /// The caller keeps `own` for the scan's later chunks.
     ///
     /// # Errors
     ///
-    /// As [`Transaction::index_scan`].
+    /// [`Error::NotFound`] if the snapshot does not see the index ONLINE;
+    /// errors of [`Transaction::cursor`].
     pub(crate) fn index_scan_chunk(
         &mut self,
         g: &Graph,
@@ -1236,6 +1329,7 @@ impl Transaction {
         lo: &[u8],
         hi: Option<&[u8]>,
         limit: usize,
+        own: &mut Option<OwnKeys>,
     ) -> Result<(Vec<u64>, Option<Vec<u8>>)> {
         let (def, t) = self.online_index(g, id)?;
         let prefix = def.key_prefix();
@@ -1244,48 +1338,73 @@ impl Transaction {
             Some(h) => Some([&prefix[..], h].concat()),
             None => crate::tx::conflict::Interval::prefix(&prefix).hi,
         };
-        let mut keys: BTreeSet<Vec<u8>> = BTreeSet::new();
-        let resume = self.scan_chunk(t, &flo, fhi.as_deref(), limit, |k, _| {
-            keys.insert(k.to_vec());
-            true
-        })?;
-        let chunk_hi = resume.clone().or(fhi);
-        let in_range = |k: &[u8]| k >= flo.as_slice() && chunk_hi.as_deref().is_none_or(|h| k < h);
-        // This transaction's record changes, which no index entry holds
-        // until it commits.
         let elements = match def.entity {
             Entity::Node => g.nodes,
             Entity::Edge => g.edges,
         };
-        let own: Vec<(Vec<u8>, Option<Vec<u8>>)> = self
-            .writes
-            .range((elements.id(), Vec::new())..)
-            .take_while(|((t, _), _)| *t == elements.id())
-            .map(|((_, k), p)| (k.clone(), p.value.clone()))
-            .collect();
-        for (k, new) in own {
-            let Some(eid) = element_of(&k) else { continue };
-            let old = self.read_committed(elements, &k)?;
-            for (rec, add) in [(old, false), (new, true)] {
-                let Some(el) = rec.as_deref().and_then(|v| decode_element(def.entity, v)) else {
-                    continue;
-                };
-                for key in index_keys(&def, eid, &el) {
-                    if in_range(&key) {
-                        if add {
-                            keys.insert(key);
-                        } else {
-                            keys.remove(&key);
-                        }
-                    }
-                }
+        if own.is_none() {
+            *own = Some(self.own_keys(&def, elements)?);
+        }
+        let own = own.as_ref().expect("derived above");
+        let mut derived = own
+            .added
+            .range::<[u8], _>((
+                std::ops::Bound::Included(flo.as_slice()),
+                std::ops::Bound::Unbounded,
+            ))
+            .peekable();
+        let mut out = Vec::new();
+        let mut resume = None;
+        let mut n = 0usize;
+        let mut c = self.cursor(t, &flo, fhi.as_deref(), ScanMode::Normal)?;
+        while let Some((k, _)) = c.next()? {
+            n += 1;
+            let k = k.to_vec();
+            while let Some(d) = derived.next_if(|d| d.as_slice() < k.as_slice()) {
+                out.extend(element_of_key(d));
+            }
+            let e = element_of_key(&k);
+            let changed = own.changed && e.is_some_and(|e| c.writes(elements, &element_key(e)));
+            if !changed {
+                out.extend(e);
+            }
+            if n >= limit {
+                let mut r = k;
+                r.push(0);
+                resume = Some(r);
+                break;
             }
         }
+        drop(c);
+        let chunk_hi = resume.as_deref().or(fhi.as_deref());
+        while let Some(d) = derived.next_if(|d| chunk_hi.is_none_or(|h| d.as_slice() < h)) {
+            out.extend(element_of_key(d));
+        }
         let resume = resume.map(|r| r[prefix.len()..].to_vec());
-        Ok((
-            keys.iter().filter_map(|k| element_of_key(k)).collect(),
-            resume,
-        ))
+        Ok((out, resume))
+    }
+
+    /// The keys of index `def` that this transaction's record changes of
+    /// `elements` give now, in the index's whole key space: the own-write
+    /// part of an index scan (TS-18 Own writes). It
+    /// reads the write set only; the committed versions are not needed,
+    /// since the scan leaves out the committed entries of every changed
+    /// element.
+    fn own_keys(&self, def: &SchemaDef, elements: Tree) -> Result<OwnKeys> {
+        let mut own = OwnKeys::default();
+        let writes = self
+            .writes
+            .range((elements.id(), Vec::new())..)
+            .take_while(|((t, _), _)| *t == elements.id());
+        for ((_, k), p) in writes {
+            own.changed = true;
+            let Some(eid) = element_of(k) else { continue };
+            let Some(v) = &p.value else { continue };
+            let el = decode_element(def.entity, v)
+                .ok_or_else(|| Error::Corruption("malformed record in a write set".into()))?;
+            own.added.extend(index_keys(def, eid, &el));
+        }
+        Ok(own)
     }
 
     /// The elements of graph `g` whose property of point index `id` is a
@@ -1296,7 +1415,7 @@ impl Transaction {
     ///
     /// # Errors
     ///
-    /// As [`Transaction::index_scan`]; [`Error::InvalidArgument`] if `id`
+    /// As [`Transaction::index_scan_chunk`]; [`Error::InvalidArgument`] if `id`
     /// is not a point index.
     pub(crate) fn index_within(
         &mut self,
@@ -1311,6 +1430,10 @@ impl Transaction {
         }
         let srid = center.srid().code().to_be_bytes();
         let mut candidates = BTreeSet::new();
+        // One cursor per Hilbert range; this transaction's record changes
+        // are derived once for all of them (TS-14 Cursors, TS-18 Own
+        // writes).
+        let mut own = None;
         for (lo, hi) in spatial::distance_boxes(center, radius) {
             for (a, b) in spatial::box_ranges(&lo, &hi).unwrap_or_default() {
                 let from = [&srid[..], &a.to_be_bytes()].concat();
@@ -1318,7 +1441,9 @@ impl Transaction {
                     Some(n) => Some([&srid[..], &n.to_be_bytes()].concat()),
                     None => crate::tx::conflict::Interval::prefix(&srid).hi,
                 };
-                candidates.extend(self.index_scan(g, id, &from, to.as_deref())?);
+                let (ids, _) =
+                    self.index_scan_chunk(g, id, &from, to.as_deref(), usize::MAX, &mut own)?;
+                candidates.extend(ids);
             }
         }
         let tree = match def.entity {

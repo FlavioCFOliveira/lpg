@@ -48,6 +48,7 @@
 
 pub(crate) mod commit;
 pub(crate) mod conflict;
+pub(crate) mod cursor;
 pub(crate) mod gc;
 pub(crate) mod lock;
 pub(crate) mod mvcc;
@@ -596,13 +597,13 @@ impl Transaction {
         self.scan_chunk(tree, lo, hi, usize::MAX, f).map(drop)
     }
 
-    /// [`Transaction::scan_range`] that stops after `limit` committed
-    /// entries: the read of `[lo, k]`, `k` the last committed key it
-    /// returned, with this transaction's writes in that interval merged.
-    /// Returns the key to resume from (the smallest key above `k`), or
-    /// `None` when the range is done. A query scan reads in chunks this
-    /// way, so it holds and reads only what one batch needs (rmp #45,
-    /// FR-API-010).
+    /// [`Transaction::scan_range`] that stops after `limit` entries: the
+    /// read of `[lo, k]`, `k` the last key it returned. Returns the key to
+    /// resume from (the smallest key above `k`) when it returned `limit`
+    /// entries, else `None`: the range is done, or `f` stopped it. A query
+    /// scan reads in chunks this way, so it holds and reads only what one
+    /// batch needs (rmp #45, FR-API-010). It reads through a cursor
+    /// ([`Transaction::cursor`]), so it holds one leaf whatever `limit` is.
     ///
     /// # Errors
     ///
@@ -613,91 +614,41 @@ impl Transaction {
         lo: &[u8],
         hi: Option<&[u8]>,
         limit: usize,
+        f: impl FnMut(&[u8], &[u8]) -> bool,
+    ) -> Result<Option<Vec<u8>>> {
+        self.scan_chunk_in(cursor::ScanMode::Normal, tree, lo, hi, limit, f)
+    }
+
+    /// [`Transaction::scan_chunk`] through a cursor of `mode`: a chunk of a
+    /// whole-tree read (an export, a projection build) is read in
+    /// [`cursor::ScanMode::Bulk`] (TS-14 Cursors).
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::get`].
+    pub(crate) fn scan_chunk_in(
+        &mut self,
+        mode: cursor::ScanMode,
+        tree: Tree,
+        lo: &[u8],
+        hi: Option<&[u8]>,
+        limit: usize,
         mut f: impl FnMut(&[u8], &[u8]) -> bool,
     ) -> Result<Option<Vec<u8>>> {
-        self.active()?;
-        self.use_tree(tree, false)?;
-        // Committed entries visible at the snapshot, copied first: the scan
-        // calls back without page latches. For each key it takes the
-        // current entry or the version entry the snapshot sees.
-        let mut committed: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
-        let s = self.snapshot;
-        let r = if tree.is_pending() || self.hidden(tree.id()) {
-            Ok(0)
-        } else {
-            self.engine
-                .store()
-                .scan_range_visible(tree, lo, hi, s, |k, v, _| {
-                    committed.push((k.to_vec(), Some(v.to_vec())));
-                    committed.len() < limit
-                })
-        };
-        let r = r.map(|passed| self.entries_read += passed);
-        if let Err(e) = r {
-            return Err(self.fail(e));
-        }
-        // The interval read: up to the last committed key returned when the
-        // chunk is full, else the whole range.
-        let resume = if committed.len() >= limit {
-            committed.last().map(|(k, _)| {
-                let mut r = k.clone();
+        let mut c = self.cursor(tree, lo, hi, mode)?;
+        let mut n = 0usize;
+        while let Some((k, v)) = c.next()? {
+            if !f(k, v) {
+                return Ok(None);
+            }
+            n += 1;
+            if n >= limit {
+                let mut r = k.to_vec();
                 r.push(0);
-                r
-            })
-        } else {
-            None
-        };
-        let read_hi: Option<Vec<u8>> = match &resume {
-            Some(r) => Some(r.clone()),
-            None => hi.map(<[u8]>::to_vec),
-        };
-        self.record(
-            tree,
-            Interval {
-                lo: lo.to_vec(),
-                hi: read_hi.clone(),
-            },
-        )?;
-        // Merge the write set's entries of the interval over them.
-        let own: Vec<(&Vec<u8>, &Pending)> = self
-            .writes
-            .range((tree.id(), lo.to_vec())..)
-            .take_while(|((t, k), _)| {
-                *t == tree.id() && read_hi.as_deref().is_none_or(|h| k.as_slice() < h)
-            })
-            .map(|((_, k), p)| (k, p))
-            .collect();
-        let (mut i, mut j) = (0, 0);
-        loop {
-            let next = match (committed.get(i), own.get(j)) {
-                (None, None) => return Ok(resume),
-                (Some((ck, cv)), None) => {
-                    i += 1;
-                    (ck.as_slice(), cv.as_deref())
-                }
-                (None, Some((ok, op))) => {
-                    j += 1;
-                    (ok.as_slice(), op.value.as_deref())
-                }
-                (Some((ck, cv)), Some((ok, op))) => {
-                    if ck < *ok {
-                        i += 1;
-                        (ck.as_slice(), cv.as_deref())
-                    } else {
-                        if ck == *ok {
-                            i += 1;
-                        }
-                        j += 1;
-                        (ok.as_slice(), op.value.as_deref())
-                    }
-                }
-            };
-            if let (k, Some(v)) = next
-                && !f(k, v)
-            {
-                return Ok(resume);
+                return Ok(Some(r));
             }
         }
+        Ok(None)
     }
 
     /// Prepares a write of `key` in `tree`: locks the tree S and the key X,

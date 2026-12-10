@@ -26,6 +26,12 @@ mod index {
         assert!(p.is_empty(), "{p:?}");
     }
 
+    /// Whether every definition is a default lookup index (TS-18 Default
+    /// lookup indexes): a test that creates none sees only those.
+    fn only_default_lookups<'a>(mut defs: impl Iterator<Item = &'a SchemaDef>) -> bool {
+        defs.all(|d| d.kind == SchemaKind::Lookup && d.token == 0 && d.props.is_empty())
+    }
+
     fn graph(tx: &mut Transaction) -> Graph {
         tx.graph(DEFAULT_GRAPH_ID).unwrap()
     }
@@ -879,7 +885,7 @@ mod index {
         assert!(tx.drop_schema(DEFAULT_GRAPH_ID, ix).unwrap());
         tx.commit().unwrap();
         assert_eq!(counts(&e), (0, 0));
-        assert!(e.core().catalog.schema().is_empty());
+        assert!(only_default_lookups(e.core().catalog.schema().values()));
         assert_intact(&e);
     }
 
@@ -1065,18 +1071,18 @@ mod index {
                 matches!(r, Err(Error::ConstraintViolation(_))),
                 "{kind:?}: {r:?}"
             );
-            assert!(e.core().catalog.schema().is_empty());
+            assert!(only_default_lookups(e.core().catalog.schema().values()));
             let mut tx = e.begin(Isolation::Snapshot).unwrap();
-            assert!(tx.schema_defs(DEFAULT_GRAPH_ID).unwrap().is_empty());
+            assert!(only_default_lookups(
+                tx.schema_defs(DEFAULT_GRAPH_ID).unwrap().iter()
+            ));
             tx.abort();
-            assert!(
-                !e.core()
-                    .catalog
-                    .stats()
-                    .counts()
-                    .keys()
-                    .any(|s| matches!(s, StatKey::Index { .. }))
-            );
+            // No statistics of an owned index: those of the default lookup
+            // indexes only (TS-18).
+            assert!(!e.core().catalog.stats().counts().keys().any(|s| matches!(
+                s,
+                StatKey::Index { index, .. } if !crate::catalog::DEFAULT_LOOKUP_IDS.contains(index)
+            )));
             assert_eq!(
                 e.data().page_count(),
                 pages,
@@ -1105,8 +1111,8 @@ mod index {
         .unwrap();
         assert_eq!(
             e.core().catalog.schema().len(),
-            2,
-            "the constraint and its index"
+            4,
+            "the constraint and its index, and the two default lookup indexes"
         );
         assert_intact(&e);
     }
@@ -1791,7 +1797,7 @@ mod index {
                 }
                 e.wait_index(id)
                     .unwrap_or_else(|x| panic!("{at:?} graph {drop_graph}: {x}"));
-                assert!(e.core().catalog.schema().is_empty());
+                assert!(only_default_lookups(e.core().catalog.schema().values()));
                 assert_eq!(
                     entries(&e),
                     before,
@@ -1953,7 +1959,7 @@ mod index {
             &[k.q],
         );
         assert!(matches!(r, Err(Error::ConstraintViolation(_))), "{r:?}");
-        assert!(e.core().catalog.schema().is_empty());
+        assert!(only_default_lookups(e.core().catalog.schema().values()));
         let c = e
             .create_constraint(
                 DEFAULT_GRAPH_ID,
@@ -2488,6 +2494,8 @@ mod index {
     fn small_cap_db() -> (tempfile::TempDir, Engine, Tokens, u64) {
         let (d, e) = crate::tx::tests::db_with_cap(4 << 20);
         pause_gc(&e);
+        // The measured bytes are the range index's alone.
+        crate::test_support::drop_default_lookups(&e);
         let k = tokens(&e);
         let id = e
             .create_index(
@@ -2882,7 +2890,16 @@ mod crash {
                     "point {k}: page {pg} holds no valid image"
                 );
             }
-            let defs: Vec<SchemaDef> = e.core().catalog.schema().values().cloned().collect();
+            // The built index; the default graph's lookup indexes are not
+            // part of the build.
+            let defs: Vec<SchemaDef> = e
+                .core()
+                .catalog
+                .schema()
+                .values()
+                .filter(|d| !crate::catalog::DEFAULT_LOOKUP_IDS.contains(&d.id))
+                .cloned()
+                .collect();
             assert!(defs.len() <= 1, "point {k}");
             if let Some(def) = defs.first() {
                 if online == 0 || k <= online {

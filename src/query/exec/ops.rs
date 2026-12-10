@@ -148,6 +148,8 @@ pub(super) fn build(n: &Node, prof: &mut Option<Profiler>) -> Box<dyn Operator> 
             row: 0,
             adj: Vec::new(),
             pos: 0,
+            node: 0,
+            resume: None,
             out: Queue::default(),
             done: false,
         }),
@@ -285,6 +287,9 @@ struct Scan {
     /// once per run of the scan.
     metric: Option<&'static str>,
     counted: bool,
+    /// This transaction's record changes as index keys, derived at the
+    /// first chunk of an index read (TS-18 Own writes).
+    own: Option<crate::index::OwnKeys>,
 }
 
 impl Scan {
@@ -299,6 +304,7 @@ impl Scan {
             done: false,
             metric: None,
             counted: false,
+            own: None,
         }
     }
 
@@ -392,9 +398,14 @@ impl Operator for Scan {
             }
             ScanKind::Index { index, lo, hi } => {
                 let from = self.resume.take().unwrap_or_else(|| lo.clone());
-                let (v, r) = cx
-                    .tx
-                    .index_scan_chunk(&g, *index, &from, hi.as_deref(), BATCH)?;
+                let (v, r) = cx.tx.index_scan_chunk(
+                    &g,
+                    *index,
+                    &from,
+                    hi.as_deref(),
+                    BATCH,
+                    &mut self.own,
+                )?;
                 ids = v;
                 self.done = r.is_none();
                 self.resume = r;
@@ -414,9 +425,14 @@ impl Operator for Scan {
                         None => self.done = true,
                         Some((lo, hi)) => {
                             let from = self.resume.take().unwrap_or_else(|| lo.clone());
-                            let (v, r) =
-                                cx.tx
-                                    .index_scan_chunk(&g, *index, &from, hi.as_deref(), BATCH)?;
+                            let (v, r) = cx.tx.index_scan_chunk(
+                                &g,
+                                *index,
+                                &from,
+                                hi.as_deref(),
+                                BATCH,
+                                &mut self.own,
+                            )?;
                             ids = v;
                             self.done = r.is_none();
                             self.resume = r;
@@ -445,6 +461,7 @@ impl Operator for Scan {
 
     fn reset(&mut self) {
         self.resume = None;
+        self.own = None;
         self.range = None;
         self.arg = None;
         self.done = false;
@@ -465,15 +482,39 @@ struct Expand {
     bound_edge: bool,
     input: Option<Batch>,
     row: usize,
+    /// One chunk of the current row's adjacency, at most [`BATCH`]
+    /// entries (TS-20: a node's adjacency is pulled 1 024 entries at a
+    /// time), and the key its next chunk resumes from.
     adj: Vec<Adj>,
     pos: usize,
+    node: u64,
+    resume: Option<Vec<u8>>,
     out: Queue,
     done: bool,
+}
+
+impl Expand {
+    /// Reads the next chunk of node `self.node`'s adjacency from `from`.
+    fn chunk(&mut self, cx: &mut Cx<'_>, from: Option<&[u8]>) -> Result<(), Error> {
+        let g = cx.st.graphs[self.graph];
+        self.adj.clear();
+        self.pos = 0;
+        self.resume =
+            cx.tx
+                .expand_chunk(&g, self.node, self.dir, self.ty, from, BATCH, &mut self.adj)?;
+        Ok(())
+    }
 }
 
 impl Operator for Expand {
     fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
         while !self.out.full() && !self.done {
+            if self.pos >= self.adj.len()
+                && let Some(from) = self.resume.take()
+            {
+                self.chunk(cx, Some(&from))?;
+                continue;
+            }
             if self.pos < self.adj.len() {
                 let a = self.adj[self.pos];
                 self.pos += 1;
@@ -510,9 +551,10 @@ impl Operator for Expand {
             self.row += 1;
             self.pos = 0;
             self.adj.clear();
+            self.resume = None;
             if let Value::Node(id) = from {
-                let g = cx.st.graphs[self.graph];
-                self.adj = cx.tx.expand(&g, id, self.dir, self.ty)?;
+                self.node = id;
+                self.chunk(cx, None)?;
             }
         }
         Ok(self.out.take(cx.st.width))
@@ -523,6 +565,7 @@ impl Operator for Expand {
         self.input = None;
         self.row = 0;
         self.adj.clear();
+        self.resume = None;
         self.pos = 0;
         self.out.clear();
         self.done = false;

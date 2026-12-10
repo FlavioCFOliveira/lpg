@@ -227,10 +227,17 @@ fn scan(
     loop {
         mem.check_now()?;
         chunk.clear();
-        let next = mem.tx.scan_chunk(tree, &lo, None, SCAN_CHUNK, |k, v| {
-            chunk.push((k.to_vec(), v.to_vec()));
-            true
-        })?;
+        let next = mem.tx.scan_chunk_in(
+            crate::tx::cursor::ScanMode::Bulk,
+            tree,
+            &lo,
+            None,
+            SCAN_CHUNK,
+            |k, v| {
+                chunk.push((k.to_vec(), v.to_vec()));
+                true
+            },
+        )?;
         for (k, v) in &chunk {
             f(mem, k, v)?;
         }
