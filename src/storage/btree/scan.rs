@@ -30,6 +30,7 @@ use super::{Copied, Pick, Stamps, Store, Tree, Visible, reported};
 use crate::storage::error::Result;
 use crate::storage::freelist::Detached;
 use crate::storage::page::{self, PageType};
+use crate::storage::pool::Ring;
 
 /// An entry a scan returns: key, value and stamps, borrowed from the scan.
 pub(crate) type Entry<'a> = (&'a [u8], &'a [u8], Stamps);
@@ -73,6 +74,8 @@ pub(crate) struct LeafScan {
     leaves: u32,
     /// Registrations taken (tests of the re-registration).
     registrations: u64,
+    /// The ring of a bulk read ([`LeafScan::bulk`]).
+    ring: Option<Ring>,
 }
 
 impl LeafScan {
@@ -93,7 +96,16 @@ impl LeafScan {
             reg: None,
             leaves: 0,
             registrations: 0,
+            ring: None,
         }
+    }
+
+    /// Makes the scan a bulk read: it reads every page through a ring of
+    /// the buffer pool (TS-08 Ring, [`crate::storage::pool::Pool::fetch_in`]),
+    /// so a scan larger than the pool does not evict the pages others use.
+    pub(crate) fn bulk(mut self) -> LeafScan {
+        self.ring = Some(Ring::default());
+        self
     }
 
     /// The next entry that `pick` takes, as `(key, value, stamps)`, or
@@ -131,7 +143,13 @@ impl LeafScan {
             Value::Inline(v) => v,
             Value::Overflow { len, first } => {
                 self.value.clear();
-                store.read_overflow(self.tree, len, first, &mut self.value)?;
+                store.read_overflow_in(
+                    self.tree,
+                    len,
+                    first,
+                    &mut self.value,
+                    self.ring.as_mut(),
+                )?;
                 &self.value[..]
             }
         };
@@ -150,7 +168,7 @@ impl LeafScan {
         self.at = 0;
         let next = match right {
             Some(page_no) => {
-                let pin = store.pool.fetch(page_no)?;
+                let pin = store.pool.fetch_in(page_no, self.ring.as_mut())?;
                 let g = pin.read()?;
                 if page::page_type(&g) != Some(PageType::Leaf) || page::tree(&g) != self.tree.id {
                     return Err(store.corrupt(
@@ -176,7 +194,7 @@ impl LeafScan {
                     &mut self.key_buf,
                 );
                 let start = from.clone();
-                store.at_leaf(self.tree, &start, |p, page_no| {
+                store.at_leaf_in(self.tree, &start, self.ring.as_mut(), |p, page_no| {
                     copied
                         .take(p, from, prefix, key_buf)
                         .ok_or_else(|| store.corrupt(page_no, "malformed leaf"))
@@ -216,6 +234,7 @@ impl LeafScan {
             + self.value.capacity()
             + self.from.capacity()
             + self.prefix.capacity()) as u64
+            + self.ring.as_ref().map_or(0, Ring::heap_bytes)
     }
 
     /// The registrations this scan has taken.

@@ -39,6 +39,7 @@ pub(crate) fn tuning() -> Tuning {
         checkpoint_commits: u64::MAX,
         checkpoint_wal_bytes: u64::MAX,
         gc_interval: Duration::from_secs(3600),
+        cleaner: true,
     }
 }
 

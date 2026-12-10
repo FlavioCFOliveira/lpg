@@ -268,3 +268,123 @@ fn a_long_cursor_registers_again_every_64_leaves() {
         "the cursor withdrew its registration"
     );
 }
+
+/// Writes `n` entries with keys `key(0..n)` and 1 000-byte values that do
+/// not repeat, in batches small enough for the page copies of a 2 MiB cap.
+fn fill_tree(e: &Engine, t: Tree, n: u64) {
+    let s = e.store();
+    let keys: Vec<Vec<u8>> = (0..n).map(key).collect();
+    let values: Vec<Vec<u8>> = (0..n)
+        .map(|i| {
+            let mut x = i.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            (0..1000)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect()
+        })
+        .collect();
+    for (ks, vs) in keys.chunks(50).zip(values.chunks(50)) {
+        let w: Vec<Write<'_>> = ks
+            .iter()
+            .zip(vs)
+            .map(|(k, v)| Write {
+                tree: t,
+                key: k,
+                value: Some(v),
+                stamp: 0,
+            })
+            .collect();
+        s.apply(&w).unwrap();
+    }
+}
+
+/// The pool pages of tree `t` that are resident now, found without
+/// raising their usage.
+fn resident_pages(e: &Engine, t: Tree) -> Vec<u64> {
+    (0..e.data().page_count())
+        .filter(|&p| {
+            e.pool()
+                .resident(p)
+                .is_some_and(|(pin, _)| crate::storage::page::tree(&pin.read().unwrap()) == t.id())
+        })
+        .collect()
+}
+
+/// TS-08 Ring, TS-14 Cursors (rmp #84): a `Bulk` cursor over a tree ten
+/// times the pool keeps a pre-warmed hot set resident (resident-page
+/// count) and returns every entry; the same scan in `Normal` mode, the
+/// control, evicts the hot set.
+#[test]
+fn a_bulk_cursor_over_a_tree_ten_times_the_pool_keeps_the_hot_set() {
+    const CAP: u64 = 2 << 20;
+    let (_d, e) = db_with_cap(CAP);
+    pause_gc(&e);
+    let [big, hot] = e.create_trees(2).unwrap()[..] else {
+        unreachable!("two trees")
+    };
+    let n = 22_000;
+    fill_tree(&e, big, n);
+    fill_tree(&e, hot, 120);
+    e.checkpoint().unwrap();
+    let report = e.store().check().unwrap();
+    let leaves = report
+        .trees
+        .iter()
+        .find(|s| s.id == big.id())
+        .unwrap()
+        .leaves;
+    assert!(
+        leaves >= 10 * (CAP / crate::storage::page::PAGE_BYTES),
+        "{leaves} leaves are not ten times the pool"
+    );
+    let warm = |e: &Engine| {
+        let mut tx = e.begin(Isolation::Snapshot).unwrap();
+        for _ in 0..crate::storage::pool::MAX_USAGE {
+            assert_eq!(read(&mut tx, hot, &[], None).len(), 120);
+        }
+        tx.commit().unwrap();
+        resident_pages(e, hot)
+    };
+    let hot_pages = warm(&e);
+    assert!(hot_pages.len() > 10, "{hot_pages:?}");
+    let count = |e: &Engine| {
+        hot_pages
+            .iter()
+            .filter(|&&p| e.pool().resident(p).is_some())
+            .count()
+    };
+    let scan = |e: &Engine, mode: ScanMode| {
+        let mut tx = e.begin(Isolation::Snapshot).unwrap();
+        let mut c = tx.cursor(big, &[], None, mode).unwrap();
+        let mut i = 0;
+        while let Some((k, v)) = c.next().unwrap() {
+            assert_eq!(k, key(i));
+            assert_eq!(v.len(), 1000);
+            i += 1;
+        }
+        drop(c);
+        tx.commit().unwrap();
+        i
+    };
+    let reuses = e.pool().counts.ring_reuses.load(Ordering::Relaxed);
+    assert_eq!(scan(&e, ScanMode::Bulk), n);
+    assert_eq!(
+        count(&e),
+        hot_pages.len(),
+        "the bulk scan evicted hot pages"
+    );
+    assert!(e.pool().counts.ring_reuses.load(Ordering::Relaxed) - reuses > leaves / 2);
+    // Control: a normal scan evicts the hot set.
+    assert_eq!(scan(&e, ScanMode::Normal), n);
+    assert!(
+        count(&e) < hot_pages.len() / 2,
+        "the control scan kept {} of {} hot pages",
+        count(&e),
+        hot_pages.len()
+    );
+    assert!(e.accountant().peak() <= CAP);
+}

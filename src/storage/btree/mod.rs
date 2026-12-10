@@ -57,7 +57,7 @@ use super::error::{Error, Health, Result};
 use super::freelist::{Cursors, FreeList, Readers, Registered};
 use super::memory::Reservation;
 use super::page::{self, PageType};
-use super::pool::{PinnedPage, Pool};
+use super::pool::{PinnedPage, Pool, Ring};
 use super::wal::record::Encoded;
 use super::wal::{Counters, OpenGroup, Wal};
 
@@ -900,6 +900,18 @@ impl<'e> Store<'e> {
         key: &[u8],
         f: impl FnOnce(&[u8], u64) -> Result<R>,
     ) -> Result<R> {
+        self.at_leaf_in(tree, key, None, f)
+    }
+
+    /// [`Store::at_leaf`], reading through `ring` when given (a bulk read,
+    /// [`Pool::fetch_in`]).
+    fn at_leaf_in<R>(
+        &self,
+        tree: Tree,
+        key: &[u8],
+        mut ring: Option<&mut Ring>,
+        f: impl FnOnce(&[u8], u64) -> Result<R>,
+    ) -> Result<R> {
         let mut page_no = tree.root;
         // A level or right-link chain longer than the file is a cycle.
         let mut steps = 0u64;
@@ -908,7 +920,7 @@ impl<'e> Store<'e> {
             if steps > self.data.page_count() + 1 {
                 return Err(self.corrupt(page_no, "descent does not end"));
             }
-            let pin = self.pool.fetch(page_no)?;
+            let pin = self.pool.fetch_in(page_no, ring.as_deref_mut())?;
             let g = pin.read()?;
             if page::tree(&g) != tree.id {
                 return Err(self.corrupt(page_no, "page of another tree"));
@@ -1019,13 +1031,26 @@ impl<'e> Store<'e> {
     /// Appends the `len` bytes of the overflow chain starting at `first` to
     /// `out`, holding one page latch at a time.
     fn read_overflow(&self, tree: Tree, len: u64, first: u64, out: &mut Vec<u8>) -> Result<()> {
+        self.read_overflow_in(tree, len, first, out, None)
+    }
+
+    /// [`Store::read_overflow`], reading through `ring` when given (a bulk
+    /// read, [`Pool::fetch_in`]).
+    fn read_overflow_in(
+        &self,
+        tree: Tree,
+        len: u64,
+        first: u64,
+        out: &mut Vec<u8>,
+        mut ring: Option<&mut Ring>,
+    ) -> Result<()> {
         let start = out.len();
         let mut p = first;
         while ((out.len() - start) as u64) < len {
             if p == NONE {
                 return Err(self.corrupt(first, "overflow chain ends early"));
             }
-            let pin = self.pool.fetch(p)?;
+            let pin = self.pool.fetch_in(p, ring.as_deref_mut())?;
             let g = pin.read()?;
             if page::page_type(&g) != Some(PageType::Overflow) || page::tree(&g) != tree.id {
                 return Err(self.corrupt(p, "not an overflow page of this tree"));

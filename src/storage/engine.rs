@@ -4,8 +4,9 @@
 //! An [`Engine`] is one open database. Its [`Core`] holds `LOCK` for its
 //! whole life, the `CONTROL` file, the data file, the buffer pool, the
 //! memory accountant, the unusable latch, the trees, the WAL and the
-//! checkpoint state; the WAL writer thread `lpg-wal` and the checkpointer
-//! thread `lpg-checkpoint` share it. The memory cap is a required argument
+//! checkpoint state; the WAL writer thread `lpg-wal`, the checkpointer
+//! thread `lpg-checkpoint`, the garbage collector `lpg-gc` and the buffer
+//! cleaner `lpg-cleaner` share it. The memory cap is a required argument
 //! of both [`Engine::create`] and [`Engine::open`]; there is no default
 //! (FR-LIM-003).
 //!
@@ -156,6 +157,13 @@ pub(crate) struct Tuning {
     /// Time between periodic garbage-collection passes; commits also wake
     /// the collector.
     pub(crate) gc_interval: Duration,
+    /// Whether the buffer cleaner `lpg-cleaner` runs (TS-08 Cleaner).
+    /// Without it, misses evict through the synchronous sweep alone, as
+    /// PostgreSQL's backends do when `bgwriter_lru_maxpages = 0` turns its
+    /// background writer's cleaning off (R-PG @ `71e406c`
+    /// `src/backend/storage/buffer/bufmgr.c:3850-3855, 3915`). Tests that
+    /// count every write turn it off.
+    pub(crate) cleaner: bool,
 }
 
 impl Default for Tuning {
@@ -170,6 +178,7 @@ impl Default for Tuning {
             checkpoint_commits: 100_000,
             checkpoint_wal_bytes: CHECKPOINT_WAL_BYTES,
             gc_interval: Duration::from_secs(30),
+            cleaner: true,
         }
     }
 }
@@ -787,7 +796,7 @@ impl Engine {
         core.wal.set_salt(core.control().sequence());
         let mut engine = Engine {
             core,
-            threads: Vec::with_capacity(3),
+            threads: Vec::with_capacity(4),
             owner: true,
         };
         let core = engine.core.clone();
@@ -806,6 +815,10 @@ impl Engine {
         engine.spawn("lpg-gc", move || {
             gc::run_thread(&core, tuning.gc_interval, first);
         })?;
+        if tuning.cleaner {
+            let core = engine.core.clone();
+            engine.spawn("lpg-cleaner", move || core.pool.run_cleaner())?;
+        }
         // The pages of builds a crash interrupted, still owned by their
         // records, are released (`storage::btree::bulk`). ENOSPC or the
         // memory cap leaves a record in place, for a later release; the
@@ -847,12 +860,14 @@ impl Engine {
         Ok(())
     }
 
-    /// Stops the garbage collector, the checkpointer and the WAL writer and
-    /// waits for them. The writer first makes every joined group durable.
+    /// Stops the garbage collector, the checkpointer, the cleaner and the
+    /// WAL writer and waits for them. The writer first makes every joined
+    /// group durable.
     fn stop_threads(&mut self) {
         self.core.builds.stop();
         self.core.mvcc.stop_gc();
         self.core.checkpoints.stop();
+        self.core.pool.stop_cleaner();
         self.core.wal.stop();
         for t in self.threads.drain(..) {
             // A panicked thread has nothing left to stop.
@@ -860,14 +875,16 @@ impl Engine {
         }
     }
 
-    /// Stops the garbage collector and the checkpointer only (clean close,
-    /// before the last garbage-collection pass and the final checkpoint).
+    /// Stops the garbage collector, the checkpointer and the cleaner only
+    /// (clean close, before the last garbage-collection pass and the final
+    /// checkpoint, which writes every dirty frame itself).
     fn stop_checkpointer(&mut self) {
         // A stopped build leaves its index POPULATING: the next open builds
         // it again (TS-18 step 7).
         self.core.builds.stop();
         self.core.mvcc.stop_gc();
         self.core.checkpoints.stop();
+        self.core.pool.stop_cleaner();
         while self.threads.len() > 1 {
             let _ = self.threads.pop().expect("thread handle").join();
         }

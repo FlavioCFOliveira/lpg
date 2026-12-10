@@ -42,8 +42,9 @@ use crate::sync::atomic::Ordering;
 pub(crate) enum ScanMode {
     /// A range read: pages enter the pool as for any read.
     Normal,
-    /// A whole-tree read (integrity counts, exports, projections): the
-    /// ring strategy of TS-08 applies to it (rmp #84).
+    /// A whole-tree read (integrity counts, exports, projections): its
+    /// pages go through a ring of the buffer pool (TS-08 Ring,
+    /// [`LeafScan::bulk`]).
     Bulk,
 }
 
@@ -80,11 +81,6 @@ pub(crate) struct TxCursor<'t> {
     held: u64,
     /// Page-reuse registrations taken by leaf scans that have ended.
     registrations: u64,
-    #[expect(
-        dead_code,
-        reason = "read by the ring strategy of TS-08 (rmp #84); recorded now so callers pass it"
-    )]
-    mode: ScanMode,
     done: bool,
 }
 
@@ -119,7 +115,13 @@ impl Transaction {
             tree,
             lo: lo.to_vec(),
             hi: hi.map(<[u8]>::to_vec),
-            scan: committed.then(|| LeafScan::new(tree, &lo[..common], lo)),
+            scan: committed.then(|| {
+                let scan = LeafScan::new(tree, &lo[..common], lo);
+                match mode {
+                    ScanMode::Normal => scan,
+                    ScanMode::Bulk => scan.bulk(),
+                }
+            }),
             rule: SnapshotRule::new(self.snapshot, hi),
             peek: false,
             ck: Vec::new(),
@@ -134,7 +136,6 @@ impl Transaction {
             charge: None,
             held: 0,
             registrations: 0,
-            mode,
             done: false,
             tx: self,
         })

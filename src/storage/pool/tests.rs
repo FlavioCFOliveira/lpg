@@ -8,8 +8,8 @@ use rand::{RngExt, SeedableRng};
 use super::*;
 use crate::obs::names::cache::ACCOUNTED_BYTES;
 use crate::obs::recording::RecordingSink;
-use crate::storage::engine::{Engine, data_name};
-use crate::storage::fault::{Call, FaultStorage};
+use crate::storage::engine::{Engine, Tuning, data_name};
+use crate::storage::fault::{Call, FaultStorage, Kind};
 use crate::storage::page::{HEADER_LEN, PageType};
 use crate::storage::{FsStorage, Storage};
 use crate::test_support::test_dirs;
@@ -62,6 +62,64 @@ fn engine(dir: &Path, storage: Arc<dyn Storage>, cap: u64) -> (Engine, Arc<Recor
     let sink = Arc::new(RecordingSink::default());
     let e = Engine::create(dir, storage, cap, crate::test_support::OWNER, sink.clone()).unwrap();
     (e, sink)
+}
+
+/// No periodic checkpoint or garbage collection during a test; the
+/// cleaner runs if `cleaner`.
+fn quiet(cleaner: bool) -> Tuning {
+    Tuning {
+        checkpoint_interval: std::time::Duration::from_secs(3600),
+        checkpoint_commits: u64::MAX,
+        checkpoint_wal_bytes: u64::MAX,
+        gc_interval: std::time::Duration::from_secs(3600),
+        cleaner,
+    }
+}
+
+/// An engine with [`quiet`] tuning: tests that count every write or drive
+/// the cleaner's rounds themselves turn the cleaner thread off.
+fn quiet_engine(dir: &Path, storage: Arc<dyn Storage>, cap: u64, cleaner: bool) -> Engine {
+    Engine::create_tuned(
+        dir,
+        storage,
+        cap,
+        crate::test_support::OWNER,
+        Arc::new(RecordingSink::default()),
+        quiet(cleaner),
+    )
+    .unwrap()
+}
+
+/// Waits, for at most 30 s, until `done` holds, and returns whether it
+/// did (a poll of another thread's progress, not a timing assertion).
+fn eventually(mut done: impl FnMut() -> bool) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(30) {
+        if done() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    done()
+}
+
+/// Fetches every page of `pages` once, so that the pool is full.
+fn fill(e: &Engine, pages: std::ops::Range<u64>) {
+    for p in pages {
+        drop(e.pool().fetch(p).unwrap());
+    }
+}
+
+/// The `write_at` calls made so far at the offsets of `pages`.
+fn writes_at(fault: &FaultStorage, pages: &std::collections::HashSet<u64>) -> usize {
+    fault
+        .calls()
+        .iter()
+        .filter(|c| {
+            matches!(c, Call::WriteAt { path, offset, .. }
+                if path.ends_with(data_name(1)) && pages.contains(&(offset / PAGE_BYTES)))
+        })
+        .count()
 }
 
 #[test]
@@ -360,7 +418,8 @@ fn reserve_takes_clean_frames_before_dirty_ones() {
     const CAP: u64 = 1 << 20;
     let dir = test_dirs().remove(0);
     let fault = Arc::new(FaultStorage::new(Box::new(FsStorage)));
-    let (e, _) = engine(dir.path(), fault.clone(), CAP);
+    // Every write is counted: no cleaner.
+    let e = quiet_engine(dir.path(), fault.clone(), CAP, false);
     dirty_residents(&e);
     let pages = write_pages(e.data(), CAP / PAGE_BYTES / 2);
     for p in pages.clone() {
@@ -410,7 +469,8 @@ fn a_page_copy_reservation_takes_the_first_victim_dirty_or_clean() {
     const CAP: u64 = 1 << 20;
     let dir = test_dirs().remove(0);
     let fault = Arc::new(FaultStorage::new(Box::new(FsStorage)));
-    let (e, _) = engine(dir.path(), fault.clone(), CAP);
+    // Every write is counted: no cleaner.
+    let e = quiet_engine(dir.path(), fault.clone(), CAP, false);
     dirty_residents(&e);
     let pages = write_pages(e.data(), CAP / PAGE_BYTES / 2);
     for p in pages.clone() {
@@ -438,4 +498,430 @@ fn a_page_copy_reservation_takes_the_first_victim_dirty_or_clean() {
     assert!(e.pool().resident(clean).is_some(), "the clean frame stays");
     drop(copy);
     e.accountant().release(spare);
+}
+
+/// TS-08 Cleaner, WAL before data (rmp #84): with the WAL's durable LSN
+/// held back (the injected fault: a WAL group whose sync has not
+/// completed), the cleaner thread and direct rounds write every dirty frame
+/// whose page LSN is durable and never one whose page LSN is above it; each
+/// image it wrote carries a durable page LSN. Once the WAL catches up, the
+/// held frames are written too.
+#[test]
+fn the_cleaner_never_writes_a_page_whose_lsn_is_not_durable() {
+    const CAP: u64 = 1 << 20;
+    let dir = test_dirs().remove(0);
+    let fault = Arc::new(FaultStorage::new(Box::new(FsStorage)));
+    let e = quiet_engine(dir.path(), fault.clone(), CAP, true);
+    let pages = write_pages(e.data(), 4 * CAP / PAGE_BYTES);
+    fill(&e, pages.clone());
+    e.durable_lsn().store(50, Ordering::Release);
+    // Every resident page becomes dirty: odd pages with page LSN 100, not
+    // durable; even pages with page LSN 10, durable.
+    let mut held = std::collections::HashSet::new();
+    let mut durable = std::collections::HashSet::new();
+    for p in pages.clone() {
+        if let Some((pin, _)) = e.pool().resident(p) {
+            let mut w = pin.write().unwrap();
+            let lsn = if p % 2 == 1 { 100 } else { 10 };
+            page::set_lsn(&mut w, lsn);
+            w[HEADER_LEN] = 0xAB;
+            if lsn == 100 {
+                held.insert(p);
+            } else {
+                durable.insert(p);
+            }
+        }
+    }
+    assert!(
+        held.len() > 10 && durable.len() > 10,
+        "{held:?} {durable:?}"
+    );
+    let before_held = writes_at(&fault, &held);
+    let before_durable = writes_at(&fault, &durable);
+    // Misses drain the free list; the thread and direct rounds refill it.
+    let other = write_pages(e.data(), 2 * CAP / PAGE_BYTES);
+    for (i, p) in other.clone().enumerate() {
+        drop(e.pool().fetch(p).unwrap());
+        if i % 8 == 0 {
+            e.pool().clean().unwrap();
+        }
+    }
+    e.pool().wake_cleaner();
+    let rounds = e.pool().counts.rounds.load(Ordering::Relaxed);
+    assert!(eventually(|| e
+        .pool()
+        .counts
+        .rounds
+        .load(Ordering::Relaxed)
+        > rounds));
+    e.check().unwrap();
+    assert_eq!(
+        writes_at(&fault, &held),
+        before_held,
+        "a non-durable page was written"
+    );
+    assert!(
+        e.pool().counts.cleaner_writes.load(Ordering::Relaxed) > 0,
+        "the cleaner wrote nothing"
+    );
+    assert!(writes_at(&fault, &durable) > before_durable);
+    let mut buf = vec![0u8; PAGE_SIZE];
+    for &p in &durable {
+        if e.pool().resident(p).is_none() {
+            e.data().read_page(p, &mut buf).unwrap();
+            assert_eq!((page::lsn(&buf), buf[HEADER_LEN]), (10, 0xAB), "page {p}");
+        }
+    }
+    for &p in &held {
+        let (pin, dirty) = e.pool().resident(p).expect("a held frame stays");
+        assert!(dirty);
+        assert_eq!(page::lsn(&pin.read().unwrap()), 100);
+    }
+    // Once the WAL is durable up to 100, the held frames are written.
+    e.durable_lsn().store(100, Ordering::Release);
+    for p in other {
+        drop(e.pool().fetch(p).unwrap());
+        e.pool().clean().unwrap();
+    }
+    assert!(writes_at(&fault, &held) > before_held);
+    for &p in &held {
+        if e.pool().resident(p).is_none() {
+            e.data().read_page(p, &mut buf).unwrap();
+            assert_eq!((page::lsn(&buf), buf[HEADER_LEN]), (100, 0xAB), "page {p}");
+        }
+    }
+}
+
+/// TS-08 Cleaner, TS-12: a write of the cleaner thread that fails sets the
+/// unusable latch, and every later operation fails.
+#[test]
+fn a_cleaner_write_error_sets_the_unusable_latch() {
+    const CAP: u64 = 1 << 20;
+    let dir = test_dirs().remove(0);
+    let fault = Arc::new(FaultStorage::new(Box::new(FsStorage)));
+    let e = quiet_engine(dir.path(), fault.clone(), CAP, true);
+    let pages = write_pages(e.data(), 3 * CAP / PAGE_BYTES);
+    let n = CAP / PAGE_BYTES;
+    fill(&e, pages.start..pages.start + n);
+    // Every mapped frame becomes dirty with a durable page LSN (0), so the
+    // cleaner can free a frame only by writing it.
+    for p in 0..e.data().page_count() {
+        if let Some((pin, _)) = e.pool().resident(p) {
+            drop(pin.write().unwrap());
+        }
+    }
+    let sweeps = e.pool().counts.sweeps.load(Ordering::Relaxed);
+    fault.fail_write(fault.count(Kind::WriteAt) + 1);
+    // Misses take only free frames, which they never write, and dirty
+    // their page too; the cleaner, woken by each take, must write a frame
+    // to refill the list. This thread is the only taker.
+    let mut next = pages.start + n..pages.end;
+    while e.pool().free_frames() > 0 && e.check().is_ok() {
+        let p = next.next().expect("a page not yet loaded");
+        match e.pool().fetch(p) {
+            Ok(pin) => drop(pin.write()),
+            Err(Error::Unusable) => break,
+            Err(other) => panic!("{other}"),
+        }
+    }
+    e.pool().wake_cleaner();
+    assert!(eventually(|| e.check().is_err()), "the latch was not set");
+    assert_eq!(e.pool().counts.sweeps.load(Ordering::Relaxed), sweeps);
+    assert_eq!(e.pool().counts.cleaner_writes.load(Ordering::Relaxed), 0);
+    assert!(matches!(e.pool().fetch(pages.start), Err(Error::Unusable)));
+    assert!(matches!(e.pool().reserve(1), Err(Error::Unusable)));
+}
+
+/// TS-08 Cleaner: a round fills the free list up to its target only when
+/// the pool cannot grow; while the list holds frames, every miss takes one
+/// and runs no sweep; the miss after the last one sweeps.
+#[test]
+fn misses_take_free_frames_while_the_reserve_holds_some() {
+    const CAP: u64 = 1 << 20;
+    let dir = test_dirs().remove(0);
+    // Rounds are driven here: no cleaner thread.
+    let e = quiet_engine(dir.path(), crate::test_support::no_flush(), CAP, false);
+    let pages = write_pages(e.data(), 3 * CAP / PAGE_BYTES);
+    // A pool that can still grow keeps its pages: the round frees nothing.
+    drop(e.pool().fetch(pages.start).unwrap());
+    assert_eq!(e.pool().clean().unwrap(), 0);
+    assert_eq!(e.pool().free_frames(), 0);
+    let n = CAP / PAGE_BYTES;
+    fill(&e, pages.start..pages.start + n);
+    let cleaned = e.pool().clean().unwrap();
+    let target = e.pool().reserve_target();
+    // An eighth of the frames with a buffer, below `RESERVE_FRAMES` here.
+    assert_eq!(target as u64, e.pool().buffer_frames() / 8);
+    assert!(target > 8, "{target}");
+    assert_eq!(cleaned, target);
+    assert_eq!(e.pool().free_frames(), target);
+    let c = &e.pool().counts;
+    let (takes, sweeps) = (
+        c.free_takes.load(Ordering::Relaxed),
+        c.sweeps.load(Ordering::Relaxed),
+    );
+    let mut next = pages.start + n..pages.end;
+    for _ in 0..target {
+        let p = next.next().unwrap();
+        check(&e.pool().fetch(p).unwrap().read().unwrap(), p);
+    }
+    assert_eq!(c.free_takes.load(Ordering::Relaxed), takes + target as u64);
+    assert_eq!(c.sweeps.load(Ordering::Relaxed), sweeps);
+    assert_eq!(e.pool().free_frames(), 0);
+    let p = next.next().unwrap();
+    check(&e.pool().fetch(p).unwrap().read().unwrap(), p);
+    assert_eq!(c.sweeps.load(Ordering::Relaxed), sweeps + 1);
+    assert_eq!(c.free_takes.load(Ordering::Relaxed), takes + target as u64);
+}
+
+/// TS-08 Cleaner: the thread wakes when misses leave the free list below
+/// its target and refills it; a reservation gives back free frames before
+/// it evicts a page; the pool serves every page intact meanwhile.
+#[test]
+fn the_cleaner_thread_refills_the_reserve_after_misses() {
+    const CAP: u64 = 1 << 20;
+    let dir = test_dirs().remove(0);
+    let e = quiet_engine(dir.path(), crate::test_support::no_flush(), CAP, true);
+    let pages = write_pages(e.data(), 3 * CAP / PAGE_BYTES);
+    for p in pages.clone() {
+        check(&e.pool().fetch(p).unwrap().read().unwrap(), p);
+    }
+    let target = (e.pool().buffer_frames() / 8) as usize;
+    assert!(
+        eventually(|| e.pool().free_frames() == target),
+        "free list {} of {target}, headroom {}",
+        e.pool().free_frames(),
+        e.pool().headroom()
+    );
+    assert!(e.pool().counts.free_takes.load(Ordering::Relaxed) > 0);
+    // A reservation takes the free frames' buffers first: no page leaves.
+    let resident = || {
+        pages
+            .clone()
+            .filter(|&p| e.pool().resident(p).is_some())
+            .count()
+    };
+    let before = resident();
+    let spare = CAP - e.accountant().used();
+    let r = e.pool().reserve(spare + PAGE_BYTES).unwrap();
+    assert!(resident() <= before);
+    drop(r);
+    e.check().unwrap();
+    assert!(e.accountant().peak() <= CAP);
+}
+
+/// TS-08 Ring (rmp #84): a bulk read of pages ten times the pool through a
+/// ring keeps a hot set resident (resident-page count) and reuses its own
+/// frames; the same read without a ring evicts the hot set.
+#[test]
+fn a_ring_keeps_the_hot_set_and_a_plain_read_does_not() {
+    const CAP: u64 = 2 << 20;
+    let dir = test_dirs().remove(0);
+    // Without the thread, every eviction below is the read's own.
+    let e = quiet_engine(dir.path(), crate::test_support::no_flush(), CAP, false);
+    let ring_frames = e.pool().ring_frames();
+    assert_eq!(ring_frames, RING_FRAMES);
+    let hot = write_pages(e.data(), 16);
+    let cold = write_pages(e.data(), 10 * CAP / PAGE_BYTES);
+    for _ in 0..MAX_USAGE {
+        fill(&e, hot.clone());
+    }
+    let resident = || {
+        hot.clone()
+            .filter(|&p| e.pool().resident(p).is_some())
+            .count()
+    };
+    assert_eq!(resident(), hot.clone().count());
+    let c = &e.pool().counts;
+    let reuses = c.ring_reuses.load(Ordering::Relaxed);
+    let mut ring = Ring::default();
+    for _ in 0..2 {
+        // The hot pages first: hits of the bulk read, outside its ring.
+        for p in hot.clone().chain(cold.clone()) {
+            let pin = e.pool().fetch_in(p, Some(&mut ring)).unwrap();
+            check(&pin.read().unwrap(), p);
+        }
+    }
+    assert_eq!(
+        resident(),
+        hot.clone().count(),
+        "the ring evicted hot pages"
+    );
+    let n = cold.clone().count() as u64;
+    assert!(
+        c.ring_reuses.load(Ordering::Relaxed) - reuses >= 2 * n - ring_frames as u64,
+        "{} reuses",
+        c.ring_reuses.load(Ordering::Relaxed) - reuses
+    );
+    // A hit of the bulk read leaves the page's usage as it is; a plain hit
+    // raises it.
+    let usage = |pin: &PinnedPage<'_>| pin.frame().usage.load(Ordering::Relaxed);
+    let pin = e.pool().fetch_in(hot.start, Some(&mut ring)).unwrap();
+    pin.frame().usage.store(1, Ordering::Relaxed);
+    drop(pin);
+    let pin = e.pool().fetch_in(hot.start, Some(&mut ring)).unwrap();
+    assert_eq!(usage(&pin), 1);
+    drop(pin);
+    assert_eq!(usage(&e.pool().fetch(hot.start).unwrap()), 2);
+    // Control: the same read without a ring evicts the hot set.
+    for p in cold.clone() {
+        drop(e.pool().fetch(p).unwrap());
+    }
+    assert_eq!(resident(), 0, "the control read kept hot pages");
+}
+
+/// TS-08 Ring: once the ring is full, its oldest frame is reused after
+/// its write when it is dirty with a durable page LSN; when its page LSN is
+/// not durable, or another reader used it, it leaves the ring unwritten and
+/// its page stays. The pool here can grow, so replacement frames come from
+/// growth and no sweep interferes.
+#[test]
+fn a_dirty_or_shared_ring_frame_is_written_first_or_dropped() {
+    const CAP: u64 = 1 << 20;
+    let dir = test_dirs().remove(0);
+    let fault = Arc::new(FaultStorage::new(Box::new(FsStorage)));
+    let e = quiet_engine(dir.path(), fault.clone(), CAP, false);
+    let pages = write_pages(e.data(), 4 * CAP / PAGE_BYTES);
+    let k = e.pool().ring_frames() as u64;
+    let mut ring = Ring::default();
+    let mut next = pages.clone();
+    let loaded: Vec<u64> = (0..k).map(|_| next.next().unwrap()).collect();
+    for &p in &loaded {
+        drop(e.pool().fetch_in(p, Some(&mut ring)).unwrap());
+    }
+    e.durable_lsn().store(50, Ordering::Release);
+    let (held, durable, shared) = (loaded[0], loaded[1], loaded[2]);
+    for (p, lsn) in [(held, 100), (durable, 10)] {
+        let (pin, _) = e.pool().resident(p).unwrap();
+        page::set_lsn(&mut pin.write().unwrap(), lsn);
+        // `resident` counts a use; the ring's own reader made none.
+        pin.frame().usage.store(0, Ordering::Relaxed);
+    }
+    drop(e.pool().fetch(shared).unwrap());
+    let c = &e.pool().counts;
+    let (reuses, drops, sweeps) = (
+        c.ring_reuses.load(Ordering::Relaxed),
+        c.ring_drops.load(Ordering::Relaxed),
+        c.sweeps.load(Ordering::Relaxed),
+    );
+    let one = |p: u64| std::collections::HashSet::from([p]);
+    let (w_held, w_durable) = (
+        writes_at(&fault, &one(held)),
+        writes_at(&fault, &one(durable)),
+    );
+    for _ in 0..3 {
+        let p = next.next().unwrap();
+        check(
+            &e.pool()
+                .fetch_in(p, Some(&mut ring))
+                .unwrap()
+                .read()
+                .unwrap(),
+            p,
+        );
+    }
+    assert_eq!(c.ring_drops.load(Ordering::Relaxed), drops + 2);
+    assert_eq!(c.ring_reuses.load(Ordering::Relaxed), reuses + 1);
+    assert_eq!(c.sweeps.load(Ordering::Relaxed), sweeps);
+    // Not durable: dropped, unwritten, still resident and dirty.
+    assert_eq!(writes_at(&fault, &one(held)), w_held);
+    let (pin, dirty) = e.pool().resident(held).unwrap();
+    assert!(dirty);
+    assert_eq!(page::lsn(&pin.read().unwrap()), 100);
+    drop(pin);
+    // Durable: written once, then its frame reused.
+    assert_eq!(writes_at(&fault, &one(durable)), w_durable + 1);
+    assert!(e.pool().resident(durable).is_none());
+    let mut buf = vec![0u8; PAGE_SIZE];
+    e.data().read_page(durable, &mut buf).unwrap();
+    assert_eq!(page::lsn(&buf), 10);
+    // Used by another reader: dropped, its page stays.
+    assert!(e.pool().resident(shared).is_some());
+    e.check().unwrap();
+}
+
+/// `loom` model of the free-list hand-off (TS-08 Cleaner, TS-30 R11): a
+/// cleaner claims frames as its sweep does and puts them on the free list
+/// while two threads that miss take a free frame or, if none, claim one by
+/// the sweep's compare-and-swap. Under every interleaving no frame has two
+/// owners at once, every frame ends either on the list or with one owner,
+/// and the wake of a taker is never lost: the cleaner, which waits for
+/// exactly one wake, always finishes its round.
+#[cfg(loom)]
+#[test]
+fn loom_free_list_hand_off_gives_each_frame_one_owner() {
+    use crate::sync::atomic::AtomicU32;
+    // Four threads, two mutexes and a condition variable: preemptions are
+    // bounded as in the WAL models (`loom` 0.7.2 `src/model.rs`,
+    // `preemption_bound`). The unbounded search also passes (623.7 s,
+    // rmp #84 TEST comment).
+    let mut b = loom::model::Builder::new();
+    b.preemption_bound = Some(3);
+    b.check(|| {
+        const N: usize = 2;
+        let frames: Arc<[Frame]> = (0..N)
+            .map(|_| {
+                let f = Frame::empty();
+                f.pins.store(0, Ordering::Relaxed);
+                f
+            })
+            .collect();
+        let owners: Arc<[AtomicU32]> = (0..N).map(|_| AtomicU32::new(0)).collect();
+        let reserve = Arc::new(Reserve::new(N));
+        let own = |owners: &[AtomicU32], i: usize| {
+            assert_eq!(owners[i].fetch_add(1, Ordering::SeqCst), 0, "frame {i}");
+        };
+        let cleaner = {
+            let (frames, owners, reserve) = (frames.clone(), owners.clone(), reserve.clone());
+            loom::thread::spawn(move || {
+                assert!(reserve.wait(false));
+                for i in 0..N {
+                    let f = &frames[i];
+                    if f.pins
+                        .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        own(&owners, i);
+                        owners[i].fetch_sub(1, Ordering::SeqCst);
+                        reserve.put(f, i as u32);
+                    }
+                }
+            })
+        };
+        let taker = |frames: Arc<[Frame]>, owners: Arc<[AtomicU32]>, reserve: Arc<Reserve>| {
+            move || {
+                if let Some(i) = reserve.take(&frames) {
+                    own(&owners, i as usize);
+                    return;
+                }
+                for i in 0..N {
+                    if frames[i]
+                        .pins
+                        .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                        .is_ok()
+                    {
+                        own(&owners, i);
+                        return;
+                    }
+                }
+            }
+        };
+        let a = loom::thread::spawn(taker(frames.clone(), owners.clone(), reserve.clone()));
+        let b = loom::thread::spawn(taker(frames.clone(), owners.clone(), reserve.clone()));
+        a.join().unwrap();
+        b.join().unwrap();
+        cleaner.join().unwrap();
+        let listed = reserve.lock_list().clone();
+        for i in 0..N {
+            let on_list = listed.contains(&(i as u32));
+            let owned = owners[i].load(Ordering::SeqCst);
+            let pins = frames[i].pins.load(Ordering::SeqCst);
+            assert!(
+                (on_list && owned == 0 && pins == FREE)
+                    || (!on_list && owned == 1 && pins == 1)
+                    || (!on_list && owned == 0 && pins == 0),
+                "frame {i}: listed {on_list}, owners {owned}, pins {pins}"
+            );
+        }
+    });
 }
