@@ -1,7 +1,7 @@
 ---
 title: Query engine
 status: draft
-last-reviewed: 2026-10-11
+last-reviewed: 2026-12-10
 related:
   - architecture.md
   - catalog-and-indexes.md
@@ -135,18 +135,46 @@ related:
     - No plan cache until a measurement shows parse and plan time matter.
   - **Execution.**
     - Pull-based, batch at a time (rmp #45, `src/query/exec/`): `next_batch` returns up to 1 024 rows of `Value`, held row after row in one vector, so an expression reads a row as a slice. The transaction and the statement state are passed to each call, so the cursor owns its operator tree and is `Send`.
-    - Scans read in chunks of 1 024 entries (`Transaction::scan_chunk`), so the first batch comes after at most one chunk per scan run.
+    - Scans read through transaction cursors ([TS-14](transactions-and-recovery.md#ts-14-mvcc) Cursors), up to 1 024 entries per batch, so the first batch comes after at most one batch per scan run. `Expand` keeps its cursor in its operator state and pulls a node's adjacency 1 024 entries at a time.
     - `INSERT`, `SET` and `REMOVE` read all their input before they write (Neo4j's `Eager`): a statement sees the binding table of the one before it, and its writes do not feed its own input.
     - A statement that fails aborts its transaction; later statements fail with 25N05 (a Bolt failure ends an explicit Neo4j transaction).
     - One thread per statement, through `spawn_blocking` per batch ([TS-02](architecture.md#ts-02-async-api-and-threading)). No intra-query parallelism (NFR-PERF-007).
-    - Only blocking operators (sort, aggregation, distinct, the write operators) hold rows. Each reserves from the memory accountant ([TS-08](storage.md#ts-08-buffer-pool-and-memory-cap)) in chunks: when its held bytes no longer cover the rows it holds, it reserves the larger of the shortfall and 128 KiB. It releases everything when it ends.
+    - **Memory** (designs Q1 to Q4, [M-S8Q](../evidence/sprint-8/04-query-algo-design.md)). Blocking operators (sort, aggregation, distinct) and the write operators hold rows. Each holds a **workspace**: a reservation from the memory accountant ([TS-08](storage.md#ts-08-buffer-pool-and-memory-cap)) that grows in chunks (`CHUNK`, 128 KiB, `src/query/exec/mod.rs:69`): when its held bytes no longer cover the rows it holds, it reserves the larger of the shortfall and 128 KiB, first against the transaction memory limit, then from the pool, which evicts before it refuses. It releases everything when it ends.
+      - **Spill trigger.** `Workspace::try_grow` returns false, instead of failing, when the growth would pass Q_op ([TS-08](storage.md#ts-08-buffer-pool-and-memory-cap) Quotas), or when the memory cap (51N72) or the transaction memory limit (51N73) refuses it (FR-LIM-008; user decision 2026-12-10, sprint 8 DECISION comment 92). On false, the operator spills and continues within its minimum workspace: 128 KiB, the sorter's minimum (`MIN_MEMORY`, 64 KiB, `src/storage/sort.rs:64`) plus one spill-file buffer, reserved at its first spill. If the minimum workspace is refused, the statement fails with 51N72 or 51N73 (FR-LIM-001); ENOSPC fails it with the storage-full GQLSTATUS (FR-REC-007). Reservations of operators that cannot spill still fail as before.
+      - Every spillable operator of a plan has its own Q_op; an operator with two sorters alive at once splits it in halves. Every byte still passes the accountant, so the cap holds.
+      - **Ownership.** A cursor is `Send` and moves into `spawn_blocking` ([TS-02](architecture.md#ts-02-async-api-and-threading)), so a sorter and its spill files hold `Arc` handles to the storage and the accountant, not borrows.
+      - **Test override.** A crate-internal `spill_quota_override: Option<u64>`, set only by tests, replaces Q_op so that any input spills ([TS-30](quality-and-testing.md#ts-30-testing-and-conformance)).
+      - **Results.** A spilled operator processes rows in the order of the in-memory path, and no partial aggregate state is merged with another, so its results equal the in-memory results, row order and floating-point bits included (FR-LIM-008).
+    - **Sort** (Q2). `Sort` always feeds a sorter with Q_op; there is one code path. When the rows fit, the sorter returns its arena in order and writes no file; otherwise it writes runs and merges them ([TS-05](storage.md#ts-05-files-and-pages) Spill files).
+      - **Key.** For each sort key, `key::encode` of its value (`src/types/key.rs:134`), with every byte complemented for a descending key; then the row's sequence number `seq` in the operator's input, 8 bytes big-endian. The encoding gives the total order of `sort_cmp` with equal values as equal bytes ([TS-21](values-and-types.md#ts-21-values-and-types)), so NULL sorts last ascending and first descending, as before. The encodings are self-delimiting, hence prefix-free, so two distinct encodings first differ inside both, and complementing reverses that comparison exactly. `seq` makes keys unique and keeps the input order of equal keys, as the stable sort did.
+      - **Value.** The row in the row codec ([TS-21](values-and-types.md#ts-21-values-and-types) Row codec).
+      - **Sorter.** The key length is a `u32`, and the 1 024-byte key check applies only to index builds and fast loads; heap entries charge their actual key length. The arena grows by `try_grow` up to Q_op instead of reserving its whole budget at creation. A record larger than the arena is written as a run of its own. The merge checks the status once per merged record.
+      - The merged stream is decoded into batches. `LIMIT` (GQ13) is rejected by the binder, so there is no top-k path.
+    - **Aggregation** (Q3). The hash path in memory is kept. At the first refused `try_grow`, the operator switches for good to sorted mode, with three sorters, at most two alive at once:
+      1. **Spill point.** Each group gains `first_seq`, the `seq` of its first row. Each in-memory group is written to sorter B as a state record, key `K ‖ 0x00 ‖ BE64(0)`, value `(group values, first_seq, accumulator states without their distinct sets)`, where K is `key::encode_all` of the group values. Each value key `vk` of the distinct set of DISTINCT accumulator `i` is written to sorter A as a marker, key `K ‖ i ‖ vk ‖ BE64(0)`. The hash table is freed.
+      2. **Later rows** (`seq` n): to B, key `K ‖ 0x00 ‖ BE64(n)`, value `(group values, inputs of the non-DISTINCT accumulators)`; to A, for each DISTINCT accumulator `i` with a non-null input v, key `K ‖ i ‖ key::encode(v) ‖ BE64(n)`, value v.
+      3. **End of input.** Merge A; for each `(K, i, vk)` keep only the first record, drop it if it is a marker, else write it to B with key `K ‖ (1 + i) ‖ BE64(n)`.
+      4. **Finish.** Merge B group by group: the class-0x00 records first (the state record, then the rows in `seq` order) update the non-DISTINCT accumulators; then each class `1 + i` updates DISTINCT accumulator `i` in `seq` order. Then finish, post items and `HAVING` as in memory. The output row goes to sorter C, key `BE64(first_seq)`; streaming C returns the groups in order of first appearance, as the in-memory path does.
+
+      Each accumulator is advanced over exactly the inputs of the in-memory path, in the same order, so results are bit-identical. A global aggregation is one group with an empty K.
+
+      | State field | Encoding (little-endian) | Used by |
+      |---|---|---|
+      | `kind` | u8, checked on decode | all |
+      | `distinct` | u8 flag; the set itself becomes markers in A | all with DISTINCT |
+      | `count` | i64 | all |
+      | `total` | tag u8 (empty, integer, float, months, nanoseconds), then i64, f64 bits, i64 or i128 | `SUM` |
+      | `float_sum`, `mean`, `m2` | f64 bits each | `AVG`; `STDDEV_SAMP`, `STDDEV_POP` |
+      | `best` | flag, then the value in the row codec | `MIN`, `MAX` |
+    - **Distinct** (Q3). The in-memory set of seen keys is kept. At the first refused `try_grow`, each seen key K is written to sorter A as a marker `K ‖ BE64(0)` and the set is freed; each later row goes to A with key `K ‖ BE64(n)` and is not returned yet. At the end of input, A is merged: for each K, the first record is dropped if it is a marker, else written to sorter B with key `BE64(n)`; B is then streamed. The output sequence equals the in-memory one.
+    - **Write operators** (Q4). The input rows, the output rows and the written elements are each a `RowSpool` ([TS-05](storage.md#ts-05-files-and-pages) Spill files), charged to the workspace. The operator reads its whole input before its first write, as before; applies every row, appending each output row; runs the closed-graph-type check over the written elements in write order ([TS-17](catalog-and-indexes.md#ts-17-catalog-and-statistics) Closed graph types); and only then streams the output. The writes themselves go to the write set, which spills on its own ([TS-14](transactions-and-recovery.md#ts-14-mvcc)).
   - **Limits and cancellation.**
     - One atomic status per transaction. It is set by Rust API cancel, Bolt `RESET`, termination, and a tokio timer. The timer measures the time limit, or `tx_timeout`, from the start of the transaction (FR-API-007).
     - Operators check it once per batch, and every 1 024 iterations of a loop that can run longer than one batch, such as an expansion over one node's adjacency, a sort or an aggregation's input (K = 1 024).
     - **Limits** (FR-API-007, FR-LIM-002): time, memory, rows and bytes, each optional. None has a default.
       - A `Session` holds the limits its transactions inherit. `begin(options)` replaces any of them for that transaction. An auto-commit statement uses the session's.
       - Time: from the start of the transaction.
-      - Memory: the bytes the transaction holds from the accountant: its operators' reservations, its write set and the old versions its writes create (FR-LIM-007).
+      - Memory: the bytes the transaction holds from the accountant: its operators' reservations and the part of its write set held in memory (FR-API-007). A spillable operator or a write set that reaches it spills instead of failing (Memory, above; [TS-14](transactions-and-recovery.md#ts-14-mvcc)).
       - Rows and bytes: per statement, counted at the result sink. The bytes of a row are the sum of its values' sizes in the record encoding of [TS-21](values-and-types.md#ts-21-values-and-types) (header and payload).
     - Crossing any limit fails the statement and aborts the transaction.
     - **Built** (rmp #49). The status is `src/api/status.rs`: a cancel, termination or timeout moves it from active to its reason with a compare-and-swap, and a commit from active to committing the same way, so exactly one wins (a `loom` model checks it, and fails when the commit ignores the status). The cursor's check receives the statement's loop iteration count; a sort counts its comparisons as iterations and checks every 1 024 of them. The memory limit is checked by the kernel transaction (`Transaction::check_memory`): its write-set charge plus its statements' operator reservations, counted through a shared counter, must stay within the limit (51N73). Rows and bytes are counted by the result stream per batch; a batch that crosses a limit fails the statement with 51N66 and none of its rows is returned. A statement of an aborted transaction fails with 25N05 before it binds.
@@ -189,11 +217,12 @@ related:
     | IW025 (514) | Every catalog-modifying procedure is under transaction control, any number in one transaction. | FR-CAT-004, FR-PROC-002. |
 
     Not reached by the supported codes: IA013 (90, selective path patterns, G005, G015–G020), ID005 (150, `ELEMENTS`, GF04), ID017 (162, diagnostic records, GA08), ID076 (254, `ELEMENT_ID`, G100), IE001 (302, URIs: no `GQL.g4` rule takes one), IV015 (426, `<authorization identifier>` is used by no rule of either grammar), IW018 (494, lax casts: no `CAST`, GA05), IW022 (506, `NOT NULL` sites, GV90).
-- **Satisfies**: FR-API-007, FR-API-008, FR-API-009, FR-API-010, FR-CAT-003, FR-GQL-002, FR-GQL-004, BR-GQL-002, FR-LIM-001, FR-LIM-002, FR-LIM-004, FR-BOLT-015, FR-BOLT-021, FR-OBS-004, FR-OBS-005, FR-OBS-006, NFR-PERF-007.
+- **Satisfies**: FR-API-007, FR-API-008, FR-API-009, FR-API-010, FR-CAT-003, FR-GQL-002, FR-GQL-004, BR-GQL-002, FR-LIM-001, FR-LIM-002, FR-LIM-003, FR-LIM-004, FR-LIM-008, FR-REC-007, FR-BOLT-015, FR-BOLT-021, FR-OBS-004, FR-OBS-005, FR-OBS-006, NFR-PERF-007.
 - **Evidence** (M-QE §Q2–Q4, §Q7, with file and line references):
   - Memgraph: symbol table and pull cursors; cancellation checked every 20th call (Check interval, below).
   - Kuzu: binder; dynamic-programming join order up to 7 relationships; cost as a sum of cardinalities; default selectivities. Kuzu materialises the whole result before returning, which fails FR-API-010.
   - Neo4j: chunked memory reservations (`LocalMemoryTracker`) and the `PROFILE` columns.
+  - Spill (designs Q1 to Q4, [M-S8Q](../evidence/sprint-8/04-query-algo-design.md)). PostgreSQL gives each operator a fixed `work_mem`, default 4 MB (R-PG @ `71e406c` `src/backend/utils/misc/postgresql.conf.sample:147`); its hash aggregation enters a spill mode when the table exceeds the limit (`src/backend/executor/nodeAgg.c:197-200`), computes DISTINCT aggregates by sorting their input (`nodeAgg.c:33-39`), and has a test injection point that forces the spill (`hash-aggregate-spill-1000`, `nodeAgg.c:1891-1896`). DataFusion: "If the allocation fails, the operator must either first free memory (e.g. by spilling to local disk) and try again, or error" (R-DF @ `7a36ea4` `datafusion/execution/src/memory_pool/mod.rs:70-72`); its spilled aggregation replays sorted runs and merges states (`datafusion/physical-plan/src/aggregates/spill.rs:41-48`). DuckDB forces external aggregation with a debug setting (R-DUCK @ `7d751a9` `src/execution/aggregate/radix_ht_sink.cpp:23, 294`). The sorter follows PostgreSQL's `tuplesort.c` and logical tapes ([TS-05](storage.md#ts-05-files-and-pages) Evidence).
   - Chunk size. Neo4j's tracker reserves the larger of the request and its grab size from its pool (R-NEO `community/common/.../memory/LocalMemoryTracker.java:182-188`); the grab size is 2 MiB per transaction and 128 KiB per worker (`GraphDatabaseInternalSettings.java:1167-1178`). Under NFR-PERF-007 a statement is one worker, hence 128 KiB. DataFusion grows a reservation by the exact size of each batch (R-DF `datafusion/physical-plan/src/sorts/sort.rs:868-870`).
   - Check interval. Memgraph checks for abort on every 20th call, in cursor pulls and inside long loops (R-MG @ `847e224` `src/query/plan/operator.cpp:571-588`). Kuzu checks once per `getNextTuple`, that is once per vector of tuples (R-KUZU `src/processor/operator/physical_operator.cpp:186-189`). lpg's unit of work is the batch of 1 024 rows, so loops check at that granularity.
   - Limits. Neo4j's transaction timeout and per-transaction memory limit default to 0, meaning none (R-NEO `GraphDatabaseSettings.java:486-491, 1062-1068`), and a timeout the client gives for one transaction replaces the server's (`KernelImpl.java:105-119`). Neo4j has no result-size limit; the byte measure is lpg's own record encoding.
@@ -206,6 +235,17 @@ related:
   - Factorised vectors (Kuzu): little benefit on short reads, per Kuzu's own evaluation (D-KUZU §4.1, quoted in M-QE §Q3.1).
   - IDP join ordering (Neo4j): more complex, with no measured case that needs it.
   - Execution inline on tokio workers: page misses block.
+  - Failing an operator at the cap with 51N72 (the earlier rule): FR-LIM-008 requires a spill.
+  - Spilling only when the pool refuses, with no per-operator quota (DataFusion `GreedyMemoryPool`): one operator would evict the cache down to the pool minimum before it spills.
+  - A fair or dynamic division of memory among live operators (DataFusion `FairSpillPool`, DuckDB `TemporaryMemoryManager`): a registry of consumers and rebalancing that no requirement needs (NFR-SIMP-001).
+  - A separate in-memory sort path beside the spilled one: two paths to prove equal; the sorter's in-memory mode is the in-memory path.
+  - Sorting by comparing decoded values: a decode per comparison, and heap entries of unbounded size.
+  - A fixed-width normalised key prefix with a tie-break (DuckDB, unverified): a second comparison path for long strings.
+  - Merging partial aggregate states (DataFusion, DuckDB): float sums and Welford's `mean` and `m2` depend on update order, so merged partial states give other bits than the in-memory path.
+  - PostgreSQL's spill mode as it is, where groups already in memory keep absorbing rows: their DISTINCT sets and `MIN`/`MAX` values would grow past the quota (`nodeAgg.c:222-227`).
+  - Recursive hash partitioning (PostgreSQL `HASHAGG_MIN_PARTITIONS`, `HASHAGG_MAX_PARTITIONS`, `nodeAgg.c:293-300`), and grace-partitioned distinct: more file and recursion logic, while the sorter exists.
+  - Running a write operator's child again instead of spooling its input: writes are not idempotent, and procedures may not be deterministic.
+  - Returning rows of a write operator before the closed-graph-type check: a client could receive rows of a statement that then fails with G2000.
 
 ## Rule-to-feature table
 

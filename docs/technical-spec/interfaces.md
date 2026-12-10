@@ -1,7 +1,7 @@
 ---
 title: Interfaces
 status: draft
-last-reviewed: 2026-10-11
+last-reviewed: 2026-12-10
 related:
   - architecture.md
   - bolt.md
@@ -22,7 +22,7 @@ related:
 | `bolt::Client` (feature `bolt`) | `connect(connection, auth)`, then auto-commit queries, transactions, `PULL`, bookmarks | FR-BOLT-002, FR-BOLT-019 |
 | `Error` | GQLSTATUS code, message, cause | FR-BOLT-006 |
 
-- `memory_cap` bounds the memory the crate accounts for. Page images and the free-page set are outside it, so one database can use up to about 3× `memory_cap` ([TS-08](storage.md#ts-08-buffer-pool-and-memory-cap)).
+- `memory_cap` bounds the memory the crate accounts for. Outside it are only buffers whose size does not depend on the data, and the operating-system cache ([TS-08](storage.md#ts-08-buffer-pool-and-memory-cap) Outside the cap).
 - Every operation that performs I/O or waits is `async` ([TS-02](architecture.md#ts-02-async-api-and-threading)).
 - Operations that need a principal live on `Session` or `Transaction`, never on `Database`. Each of them is authorised and records an owner ([TS-23](#ts-23-authentication-and-authorisation)), and the catalog changes join a transaction (FR-CAT-004).
 - The exception is `create`: its required `owner` argument is the principal recorded as the owner of the default schema and default graph ([TS-17](catalog-and-indexes.md#ts-17-catalog-and-statistics); user decision 2026-10-07). `create` makes no authorisation request ([TS-23](#ts-23-authentication-and-authorisation)).
@@ -87,14 +87,15 @@ Each failure and its code (rmp task #39, point 5; rule above; D-N4STATUS). ISO l
 ## TS-03 Storage abstraction
 
 - **Decision**: a synchronous, dyn-compatible trait at file level, implemented by the application or by the crate's default.
-  - Store operations: `open`, `create`, `remove`, `rename`, `rename_noreplace`, `list`, `sync_dir`, `try_lock`, `available_space`.
+  - Store operations: `open`, `create`, `remove`, `rename`, `rename_noreplace`, `list`, `create_dir`, `sync_dir`, `try_lock`, `available_space`.
   - File operations: `read_at`, `write_at`, `sync_data`, `set_len`, `len`, `reserve(offset, len)`.
   - The default uses `std::fs` with `std::os::unix::fs::FileExt`, and `rustix` for `available_space` (`fstatvfs`), `reserve` (`fallocate`) and `rename_noreplace` (`renameat_with`). `std` offers none of the three.
   - **`rename_noreplace(from, to)`** (rmp #57 DECISIONs 464 and 476; `src/storage/mod.rs`, `src/storage/fs.rs`): renames atomically, and fails with `AlreadyExists` if `to` exists. Durable as `rename`, after `sync_dir`. Export files are committed with it ([TS-26](operations.md#ts-26-backup-restore-import-and-export) Export files).
     - The default implementation calls `renameat2` with `RENAME_NOREPLACE`. If the file system does not support the flag (`EINVAL`) or the kernel lacks the call (`ENOSYS`), it falls back, as tempfile 3.27.0 `persist` does, to `link`, which fails with `EEXIST` if `to` exists, then `unlink` of `from`; if the unlink fails, it removes `to` again before returning the error, so a failed call leaves no `to` (rmp #57 FINDING 472).
     - The trait's provided method fails with `Unsupported`: an implementation that cannot rename without replacing atomically must not pretend to.
-  - Every file the crate touches passes through the trait: `CONTROL`, `LOCK`, data, WAL, backup, restore, import, export, migration and sort files.
-- **Satisfies**: ABS-003, FR-STO-002, NFR-VER-004, FR-REC-006, FR-REC-007, FR-DB-006, FR-OPS-011.
+  - **`create_dir(path)`** (design D12, [M-S8D](../evidence/sprint-8/03-storage-core-design.md)): creates one directory. If it exists, the call fails with `AlreadyExists`, which callers accept. Its only use is the database's `tmp/` folder ([TS-05](storage.md#ts-05-files-and-pages) Spill files), which `list` and `remove` then serve. The default calls `std::fs::create_dir`; the fault-injecting storage and the test storages implement it too.
+  - Every file the crate touches passes through the trait: `CONTROL`, `LOCK`, data, WAL, backup, restore, import, export, migration and spill files.
+- **Satisfies**: ABS-003, FR-STO-002, NFR-VER-004, FR-REC-006, FR-REC-007, FR-DB-006, FR-OPS-011, FR-LIM-008.
 - **Evidence**:
   - redb `StorageBackend` (`len`, `read`, `set_len`, `sync_data`, `write`, `close`; R-REDB `src/db.rs:74`).
   - turso `IO` and `File` traits (R-TURSO `core/io/mod.rs:153, 424`).
@@ -103,12 +104,14 @@ Each failure and its code (rmp task #39, point 5; rule above; D-N4STATUS). ISO l
   - `rustix::fs::fstatvfs` and `rustix::fs::fallocate` are safe functions (D-RUSTIX); `rustix::fs::renameat_with` with `RenameFlags::NOREPLACE` is in rustix 1.1.5 (`src/fs/at.rs:302`).
   - Linux man-pages 6.17, `rename(2)` (2026-02-08): `RENAME_NOREPLACE` "Don't overwrite newpath of the rename. Return an error if newpath already exists"; `EEXIST` if it exists; `EINVAL` "The filesystem does not support one of the flags in flags"; `renameat2()` since Linux 3.15; the flag is supported on ext4 since Linux 3.15, tmpfs since 3.17, XFS since 4.0. `link(2)` (2026-02-11): `EEXIST` "newpath already exists".
   - The `tempfile` crate commits without replacing the same way: `renameat2` with `RENAME_NOREPLACE`, else `link` and `unlink` (3.27.0 `persist_noclobber`, `src/file/imp/unix.rs:111-127`).
+  - `create_dir`. `std::fs::create_dir` fails when "`path` already exists" (Rust 1.100.1 `library/std/src/fs.rs:3326`), and `EEXIST` maps to `ErrorKind::AlreadyExists` (`library/std/src/sys/io/error/unix.rs:150`). PostgreSQL creates its temporary-file directory on first use and ignores the error when it exists (R-PG @ `71e406c` `src/backend/storage/file/fd.c:1815-1828`).
 - **Crates**: `rustix` 1.1.5 (feature `fs`): dependency. `fs4` (which wraps `rustix` for `available_space`) and `nix`: not used.
 - **Rejected**:
   - An async trait: the engine core is synchronous ([TS-02](architecture.md#ts-02-async-api-and-threading)).
   - Block-level or memory-mapped I/O: mmap needs `unsafe` ([TS-08](storage.md#ts-08-buffer-pool-and-memory-cap)).
   - Reserving space by writing zeros: twice the writes for every extent.
   - Checking that the target is absent, then `rename`: a target created in between is replaced (measured, rmp #57 FINDING 457).
+  - `remove_dir`: `tmp/` is never removed; open empties it with `list` and `remove` ([TS-05](storage.md#ts-05-files-and-pages) Leftovers).
 
 ## Transport (ABS-001)
 

@@ -1,7 +1,7 @@
 ---
 title: Use cases
 status: draft
-last-reviewed: 2026-10-12
+last-reviewed: 2026-12-10
 related:
   - functional-requirements.md
   - non-functional-requirements.md
@@ -22,7 +22,7 @@ Each use case describes one main flow of the crate in terms of its [actors](scop
 - **Trigger**: The application requests create at a location, passing the memory cap ([FR-LIM-003](functional-requirements.md#resource-limits)) and the owner principal ([FR-DB-005](functional-requirements.md#database-lifecycle)).
 - **Preconditions**: The location holds no database.
 - **Main flow**:
-  1. The crate creates the database with a default schema and a default graph, both owned by the owner principal, and makes no authorisation request ([FR-DB-005](functional-requirements.md#database-lifecycle), [FR-AUTH-001](functional-requirements.md#authorisation)).
+  1. The crate creates the database with a default schema and a default graph, both owned by the owner principal, and makes no authorisation request ([FR-DB-005](functional-requirements.md#database-lifecycle), [FR-AUTH-001](functional-requirements.md#authorisation)). The default graph has a node-label lookup index and an edge-type lookup index ([FR-IDX-001](functional-requirements.md#indexes-and-constraints)).
   2. The crate returns a handle to the new, open database.
 - **Alternate flows**:
   - A1. The location holds a database: the crate fails with an error and leaves it unchanged ([FR-DB-003](functional-requirements.md#database-lifecycle)).
@@ -35,7 +35,7 @@ Each use case describes one main flow of the crate in terms of its [actors](scop
 - **Preconditions**: None; the alternate flows cover a location that holds no usable database.
 - **Main flow**:
   1. The crate verifies the log and the metadata ([FR-REC-008](functional-requirements.md#recovery)).
-  2. The crate runs recovery if the database was not closed cleanly ([FR-DB-009](functional-requirements.md#database-lifecycle), [UC-REC-001](#uc-rec-001-recover-after-a-crash)).
+  2. The crate runs recovery if the database was not closed cleanly ([FR-DB-009](functional-requirements.md#database-lifecycle), [UC-REC-001](#uc-rec-001-recover-after-a-crash)), and removes every file left in temporary storage ([FR-LIM-008](functional-requirements.md#resource-limits)).
   3. The crate returns a handle.
   4. The application registers its procedures and functions ([FR-PROC-003](functional-requirements.md#procedures-and-functions)).
 - **Alternate flows**:
@@ -43,7 +43,7 @@ Each use case describes one main flow of the crate in terms of its [actors](scop
   - A2. Another process has the database open: open is refused ([FR-DB-006](functional-requirements.md#database-lifecycle)).
   - A3. This process has the database open: open is refused ([FR-DB-007](functional-requirements.md#database-lifecycle)).
   - A4. Corruption is detected: open fails and reports it ([FR-REC-003](functional-requirements.md#recovery)). Exactly one of the two metadata copies is invalid: this is not corruption; open continues from the valid copy and a metric reports the event ([FR-REC-003](functional-requirements.md#recovery)).
-  - A5. The format is older or newer than the crate's: open fails ([FR-OPS-004](functional-requirements.md#operations), [FR-OPS-013](functional-requirements.md#operations)).
+  - A5. The format is older or newer than the crate's: open fails; for format version 1 the error states that migration is required ([FR-OPS-004](functional-requirements.md#operations), [FR-OPS-013](functional-requirements.md#operations)).
   - A6. The database's lock file is missing: open fails with an error that names the missing lock file, distinct from corruption, and creates nothing. Recreating the file could let a second handle open the database ([FR-DB-006](functional-requirements.md#database-lifecycle), [FR-DB-007](functional-requirements.md#database-lifecycle)) (user decision 2026-10-02).
 - **Postconditions**: The database is open through one handle.
 
@@ -71,7 +71,7 @@ Each use case describes one main flow of the crate in terms of its [actors](scop
 - **Alternate flows**:
   - A1. Another request of the session is running: the new request is refused ([FR-SES-004](functional-requirements.md#sessions)).
   - A2. Authorisation is refused: the statement fails ([FR-AUTH-001](functional-requirements.md#authorisation)).
-  - A3. A resource limit is exceeded: the statement fails and the transaction is aborted ([FR-LIM-001](functional-requirements.md#resource-limits)).
+  - A3. A resource limit is exceeded: the statement fails and the transaction is aborted ([FR-LIM-001](functional-requirements.md#resource-limits)). A spillable operator that reaches the memory cap or the transaction memory limit spills to temporary storage instead, and the statement continues ([FR-LIM-008](functional-requirements.md#resource-limits)).
   - A4. The application cancels: the statement fails and the transaction is aborted ([FR-API-009](functional-requirements.md#api)).
 - **Postconditions**: The application has the result or a GQLSTATUS error.
 
@@ -155,7 +155,7 @@ Each use case describes one main flow of the crate in terms of its [actors](scop
 - **Alternate flows**:
   - A1. A record is invalid: the crate aborts (default) or skips it, and reports it ([FR-IMP-004](functional-requirements.md#import-and-export)).
   - A2. The fast initial load targets a graph that is not empty: it fails.
-  - A3. A transactional import needs more memory than the cap: it fails and the graph is unchanged ([FR-IMP-002](functional-requirements.md#import-and-export), [FR-LIM-007](functional-requirements.md#resource-limits)).
+  - A3. A transactional import's writes and identifier maps exceed the memory cap: they move to temporary storage and the import continues ([FR-IMP-002](functional-requirements.md#import-and-export), [FR-LIM-007](functional-requirements.md#resource-limits), [FR-LIM-008](functional-requirements.md#resource-limits)).
   - A4. A backup is running when the fast initial load is requested: the load waits until the backup ends ([FR-OPS-001](functional-requirements.md#operations)).
   - A5. A native dump of a database is imported into a database whose catalog holds another object or whose default graph is not empty: the import fails with an error and the database is unchanged ([FR-IMP-003](functional-requirements.md#import-and-export)).
 - **Postconditions**: The graph contains the imported data, or is unchanged after an abort. A failed import of a native dump of a database leaves what [FR-IMP-003](functional-requirements.md#import-and-export) states.
@@ -202,11 +202,13 @@ Each use case describes one main flow of the crate in terms of its [actors](scop
 - **Trigger**: The application runs an algorithm with `CALL` or through the Rust API ([FR-ALG-002](functional-requirements.md#graph-algorithms)).
 - **Preconditions**: The database is open; a transaction is active.
 - **Main flow**:
-  1. The crate reads the graph, filtered by labels and edge types, from the transaction's snapshot ([FR-ALG-004](functional-requirements.md#graph-algorithms)).
-  2. The crate streams the results to the caller ([FR-ALG-003](functional-requirements.md#graph-algorithms)).
+  1. The crate reads the graph, filtered by labels and edge types, from the transaction's snapshot, and builds the algorithm projection on temporary storage ([FR-ALG-004](functional-requirements.md#graph-algorithms)).
+  2. The crate reserves the run's per-node state in memory, lowering the number of worker threads if their state does not fit ([FR-ALG-004](functional-requirements.md#graph-algorithms), [FR-ALG-006](functional-requirements.md#graph-algorithms)).
+  3. The crate streams the results to the caller ([FR-ALG-003](functional-requirements.md#graph-algorithms)).
 - **Alternate flows**:
   - A1. The caller chose write-back, for a procedure that has a write mode: the crate writes the results to properties, or to relationships where the procedure's reference writes relationships, in the caller's transaction ([FR-ALG-003](functional-requirements.md#graph-algorithms)).
   - A2. A resource limit is exceeded: the statement fails and the transaction is aborted ([FR-LIM-001](functional-requirements.md#resource-limits)).
+  - A3. The per-node state, or the memory that one of the entries named in [FR-ALG-004](functional-requirements.md#graph-algorithms) needs, exceeds the memory cap or the transaction memory limit: the statement fails before the algorithm starts computing, and no result is returned or written ([FR-ALG-004](functional-requirements.md#graph-algorithms)).
 - **Postconditions**: The caller has the results, or the written properties or relationships persist when the transaction commits.
 
 ### UC-OPS-005 Migrate the on-disk format
@@ -223,6 +225,7 @@ Each use case describes one main flow of the crate in terms of its [actors](scop
   - A2. The migration fails or must be undone: the application restores the pre-migration backup ([FR-OPS-013](functional-requirements.md#operations)).
   - A3. The free space is less than the database's size: migration fails before writing and the database is unchanged ([FR-OPS-011](functional-requirements.md#operations)).
   - A4. The database is open or was not closed cleanly: migration fails with an error ([FR-OPS-011](functional-requirements.md#operations)).
+  - A5. The database is in format version 1: migration fails with an error, because no migration from format version 1 exists ([FR-OPS-004](functional-requirements.md#operations)).
 - **Postconditions**: The database is in the current format.
 
 ### UC-REC-001 Recover after a crash
