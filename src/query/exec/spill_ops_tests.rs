@@ -64,19 +64,32 @@ mod support_spill {
         Mode { quota, at: None }
     }
 
-    /// Mode with an unlimited quota and the switch before row `at`.
+    /// The operator quota of the forced switches: half of the tests' cap
+    /// ([`crate::tx::tests::CAP`], 32 MiB). It must hold the hash mode of
+    /// the whole input, so that the switch comes at the forced row and not
+    /// earlier from a refused growth ([`differential`] checks it; the
+    /// in-memory runs of [`group_by_spilled_equals_in_memory`] reserved at
+    /// most 9.2 MiB over 203 seeds), and it must leave room under the cap:
+    /// with [`INF`] the sorters of the sorted mode grow until the cap
+    /// refuses them, and the reservations that cannot spill, such as a
+    /// cursor's read-ahead, then fail with 51N72 (rmp #90). The product's
+    /// quota, min(64 MiB, cap / 16), never allows that.
+    pub(super) const FORCED_QUOTA: u64 = crate::tx::tests::CAP / 2;
+
+    /// Mode with [`FORCED_QUOTA`] and the switch before row `at`.
     pub(super) fn at(at: u64) -> Mode {
         Mode {
-            quota: INF,
+            quota: FORCED_QUOTA,
             at: Some(at),
         }
     }
 
-    /// What the operators did during a run: sorted modes entered and runs
-    /// written.
+    /// What the operators did during a run: sorted modes entered, of
+    /// them those the switch hook forced, and runs written.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub(super) struct Spied {
         pub(super) sorted_modes: u64,
+        pub(super) forced: u64,
         pub(super) runs: u64,
     }
 
@@ -85,6 +98,7 @@ mod support_spill {
         *e.core().spill_quota_override.lock().unwrap() = Some(m.quota);
         spy::SPILL_AT_ROW.with(|c| c.set(m.at));
         spy::SORTED_MODES.with(|c| c.set(0));
+        spy::FORCED.with(|c| c.set(0));
         spy::RUNS.with(|c| c.set(0));
     }
 
@@ -93,6 +107,7 @@ mod support_spill {
         spy::SPILL_AT_ROW.with(|c| c.set(None));
         Spied {
             sorted_modes: spy::SORTED_MODES.with(std::cell::Cell::get),
+            forced: spy::FORCED.with(std::cell::Cell::get),
             runs: spy::RUNS.with(std::cell::Cell::get),
         }
     }
@@ -160,6 +175,7 @@ mod support_spill {
             s,
             Spied {
                 sorted_modes: 0,
+                forced: 0,
                 runs: 0
             },
             "{text}: the reference runs in memory"
@@ -180,6 +196,12 @@ mod support_spill {
             }
             if sorted && (m.at.is_some() || m.quota == 0) {
                 assert!(s.sorted_modes > 0, "{text} {m:?}: no sorted mode");
+            }
+            if sorted && m.at.is_some() && m.quota > 0 {
+                assert_eq!(
+                    s.forced, s.sorted_modes,
+                    "{text} {m:?}: a switch before the forced row"
+                );
             }
             if files && m.quota == 0 {
                 assert!(s.runs > 0, "{text} {m:?}: no run written");

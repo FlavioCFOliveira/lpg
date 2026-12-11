@@ -821,7 +821,11 @@ impl Operator for Project {
 /// Whether the tests force the sorted mode at input row `seq`.
 #[cfg(test)]
 fn forced(seq: u64) -> bool {
-    spy::SPILL_AT_ROW.with(|c| c.get().is_some_and(|n| seq >= n))
+    let f = spy::SPILL_AT_ROW.with(|c| c.get().is_some_and(|n| seq >= n));
+    if f {
+        spy::FORCED.with(|c| c.set(c.get() + 1));
+    }
+    f
 }
 
 #[cfg(not(test))]
@@ -1693,6 +1697,11 @@ pub(crate) mod spy {
         pub(crate) static SPILL_AT_ROW: Cell<Option<u64>> = const { Cell::new(None) };
         /// Times an `Aggregate` or a `Distinct` entered its sorted mode.
         pub(crate) static SORTED_MODES: Cell<u64> = const { Cell::new(0) };
+        /// Times [`SPILL_AT_ROW`] made an operator switch. An operator asks
+        /// only while it is in its hash mode, so a count equal to
+        /// [`SORTED_MODES`] means that no switch came earlier from a
+        /// refused growth.
+        pub(crate) static FORCED: Cell<u64> = const { Cell::new(0) };
         /// Runs written by the operators' sorters, counted when each ends
         /// its input.
         pub(crate) static RUNS: Cell<u64> = const { Cell::new(0) };
