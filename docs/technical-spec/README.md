@@ -42,7 +42,7 @@ Start with [architecture.md](architecture.md).
 - **Unverified.** A claim not confirmed in a source or a measurement is marked "unverified". The full list is in [quality-and-testing.md](quality-and-testing.md#unverified-points).
 - **Simplicity.** Only what a requirement needs is specified ([NFR-SIMP-001](../functional-spec/non-functional-requirements.md#simplicity)). An option, setting or extension point appears only when a requirement or a measurement demands it.
 - **Spelling.** British English ([NFR-DOC-001](../functional-spec/non-functional-requirements.md#documentation)).
-- **No copying.** Reference projects were read for study only; no code or text was copied ([`CLAUDE.md`](../../CLAUDE.md), "Open-source references").
+- **Copying.** Code may be copied or ported from a reference project only when its licence is compatible with MIT, never GPL, and the code is useful to the crate. Each copy keeps the notices its licence requires and records its source (project, path, commit) where it is copied and in the task's `rmp` log ([`CLAUDE.md`](../../CLAUDE.md), "Copying code").
 
 ## Terms
 
