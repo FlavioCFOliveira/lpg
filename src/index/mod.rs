@@ -1536,11 +1536,15 @@ pub(crate) fn refresh_distinct(core: &Arc<Core>, all: bool) -> Result<usize> {
             Err(Error::TreeDropped(_)) => continue,
             Err(e) => return Err(e),
         };
+        // At most two new statistics, charged before they are recorded
+        // (TS-08 Caches).
+        let grant = core.pool.reserve(2 * crate::catalog::stats::STAT_ENTRY)?;
         // The statistics latch first, then the definitions: a commit that
         // drops the index changes the definitions, then the statistics
         // (`Effects::publish`), so the count is never recorded for an index
         // whose statistics are gone.
         let mut st = core.catalog.stats();
+        let before = st.entries();
         if core
             .catalog
             .schema()
@@ -1550,6 +1554,9 @@ pub(crate) fn refresh_distinct(core: &Arc<Core>, all: bool) -> Result<usize> {
             st.set_distinct(def.graph, def.id, n, seen);
             done += 1;
         }
+        let delta = crate::catalog::stats::entries_delta(before, st.entries());
+        drop(st);
+        core.catalog.charge.settle(Some(grant), delta);
     }
     Ok(done)
 }

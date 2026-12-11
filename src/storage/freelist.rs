@@ -61,6 +61,7 @@ use std::cell::Cell;
 use super::btree::PageWriter;
 use super::datafile::Header;
 use super::error::{Error, Result};
+use super::memory::Reservation;
 use super::page::{self, PAGE_SIZE, PageType};
 use super::pool::Pool;
 
@@ -463,13 +464,38 @@ impl FreeState {
 /// the published timestamp) happens before the reader's next load: the
 /// mutex orders what the fences order in the first block, and the reader
 /// needs no fence. A `loom` model checks it.
+///
+/// **Memory** (TS-08, design D13). The first block has a fixed size and is
+/// not charged. Each overflow block is charged [`BLOCK_BYTES`] through the
+/// caller's [`Charge`], reserved before the block is allocated and held
+/// for the registry's life, as the blocks are. A refused charge fails the
+/// registration with the memory-limit error: the read fails, it never
+/// waits (FR-TX-006). DuckDB reserves the memory of every non-buffer user
+/// from its buffer pool the same way, evicting first and failing the
+/// caller when eviction cannot make room (`EvictBlocksOrThrow`, R-DUCK @
+/// `7d751a9` `src/storage/standard_buffer_manager.cpp:136-147, 806-813`).
 pub(crate) struct Readers {
     slots: Box<[Slot]>,
     /// Hands out the per-thread starting slots.
     next_hint: AtomicUsize,
-    /// Blocks appended when the first block was full.
-    more: Mutex<Vec<Arc<[Slot]>>>,
+    /// Blocks appended when the first block was full, each with its
+    /// charge.
+    more: Mutex<Vec<Block>>,
 }
+
+/// Reserves the bytes of a new overflow block of a [`Readers`] registry
+/// ([`super::pool::Pool::reserve`] in the engine). `None` for a registry
+/// whose blocks are not charged: the unit tests and models of the
+/// registry, which have no accountant.
+pub(crate) type Charge<'a> = Option<&'a dyn Fn(u64) -> Result<Reservation>>;
+
+/// Bytes charged for one overflow block: its slots, the `Arc` header and
+/// its entry in the block list.
+pub(crate) const BLOCK_BYTES: u64 =
+    (SLOTS * std::mem::size_of::<Slot>()) as u64 + 2 * std::mem::size_of::<usize>() as u64 + 64;
+
+/// An overflow block of a [`Readers`] registry and its charge.
+type Block = (Arc<[Slot]>, Option<Reservation>);
 
 #[repr(align(64))]
 struct Slot(AtomicU64);
@@ -559,19 +585,33 @@ impl Readers {
     /// `applied`, the number of the last batch whose apply has finished.
     /// The snapshot registry passes the highest published commit
     /// timestamp instead (TS-14 Snapshot registry). Never waits for
-    /// another registration to end.
-    pub(crate) fn enter(&self, applied: &AtomicU64) -> Registered<'_> {
-        let slot = match self.enter_detached(applied).slot {
+    /// another registration to end. `charge` reserves a new overflow
+    /// block's bytes (the type's documentation, Memory).
+    ///
+    /// # Errors
+    ///
+    /// The error of `charge`, when a new overflow block is needed and its
+    /// bytes do not fit the cap; nothing is registered.
+    pub(crate) fn enter(&self, applied: &AtomicU64, charge: Charge<'_>) -> Result<Registered<'_>> {
+        let slot = match self.enter_detached(applied, charge)?.slot {
             Held::First(i) => Taken::First(&self.slots[i].0),
             Held::More(b, i) => Taken::More(b, i),
         };
-        Registered { slot }
+        Ok(Registered { slot })
     }
 
     /// [`Readers::enter`] for a registration that borrows nothing: an
     /// owned transaction keeps its snapshot registration this way (TS-02
     /// "Owned transactions") and withdraws it with [`Readers::leave`].
-    pub(crate) fn enter_detached(&self, applied: &AtomicU64) -> Detached {
+    ///
+    /// # Errors
+    ///
+    /// As [`Readers::enter`].
+    pub(crate) fn enter_detached(
+        &self,
+        applied: &AtomicU64,
+        charge: Charge<'_>,
+    ) -> Result<Detached> {
         let mut i = HINT.with(|h| {
             if h.get() == usize::MAX {
                 h.set(self.next_hint.fetch_add(1, Ordering::Relaxed) % SLOTS);
@@ -591,17 +631,17 @@ impl Readers {
                 // (store-buffering with SeqCst fences on both sides).
                 fence(Ordering::SeqCst);
                 HINT.with(|h| h.set(i));
-                return Detached {
+                return Ok(Detached {
                     slot: Held::First(i),
-                };
+                });
             }
             i = (i + 1) % SLOTS;
         }
         // The overflow mutex orders it (the type's documentation).
-        let (block, j) = self.enter_more(value);
-        Detached {
+        let (block, j) = self.enter_more(value, charge)?;
+        Ok(Detached {
             slot: Held::More(block, j),
-        }
+        })
     }
 
     /// Withdraws a registration of [`Readers::enter_detached`].
@@ -615,23 +655,41 @@ impl Readers {
     }
 
     /// Stores `value` in a free overflow slot, appending a block if none
-    /// is free, under the overflow mutex.
-    fn enter_more(&self, value: u64) -> (Arc<[Slot]>, usize) {
+    /// is free, under the overflow mutex. The new block's charge is
+    /// reserved before the block is allocated, with the mutex released, so
+    /// that a reservation that evicts pages holds no registry latch; the
+    /// slots are searched again once it is taken back.
+    fn enter_more(&self, value: u64, charge: Charge<'_>) -> Result<(Arc<[Slot]>, usize)> {
+        let take = |more: &[Block]| {
+            more.iter().find_map(|(block, _)| {
+                block
+                    .iter()
+                    .position(|s| {
+                        s.0.compare_exchange(FREE, value, Ordering::SeqCst, Ordering::Relaxed)
+                            .is_ok()
+                    })
+                    .map(|j| (Arc::clone(block), j))
+            })
+        };
         let mut more = self.more.lock().unwrap_or_else(PoisonError::into_inner);
-        for block in more.iter() {
-            for (j, s) in block.iter().enumerate() {
-                if s.0
-                    .compare_exchange(FREE, value, Ordering::SeqCst, Ordering::Relaxed)
-                    .is_ok()
-                {
-                    return (Arc::clone(block), j);
-                }
+        if let Some(found) = take(&more) {
+            return Ok(found);
+        }
+        let mut reservation = None;
+        if let Some(charge) = charge {
+            drop(more);
+            reservation = Some(charge(BLOCK_BYTES)?);
+            more = self.more.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(found) = take(&more) {
+                // Another registration appended a block meanwhile; the
+                // reservation is released here.
+                return Ok(found);
             }
         }
         let block: Arc<[Slot]> = (0..SLOTS).map(|_| Slot::free()).collect();
         block[0].0.store(value, Ordering::SeqCst);
-        more.push(Arc::clone(&block));
-        (block, 0)
+        more.push((Arc::clone(&block), reservation));
+        Ok((block, 0))
     }
 
     /// The lowest registered value, or `u64::MAX` if no reader is
@@ -646,7 +704,7 @@ impl Readers {
             .unwrap_or(FREE);
         let more = self.more.lock().unwrap_or_else(PoisonError::into_inner);
         more.iter()
-            .flat_map(|b| b.iter())
+            .flat_map(|(b, _)| b.iter())
             .map(|s| s.0.load(Ordering::SeqCst))
             .fold(first, u64::min)
     }

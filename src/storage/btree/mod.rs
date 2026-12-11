@@ -985,7 +985,7 @@ impl<'e> Store<'e> {
         if key.len() > MAX_KEY {
             return Ok(None);
         }
-        let _reg = self.reader();
+        let _reg = self.reader()?;
         let hit = KEY_BUF.with(|buf| {
             let mut buf = buf.borrow_mut();
             self.at_leaf(tree, key, |p, page_no| {
@@ -1028,7 +1028,7 @@ impl<'e> Store<'e> {
         if key.len() > MAX_KEY {
             return Ok(None);
         }
-        let _reg = self.reader();
+        let _reg = self.reader()?;
         KEY_BUF.with(|buf| {
             let mut buf = buf.borrow_mut();
             self.at_leaf(tree, key, |p, page_no| {
@@ -1363,7 +1363,7 @@ impl<'e> Store<'e> {
     ///
     /// As [`Store::get`].
     pub(crate) fn is_empty_leaf(&self, tree: Tree) -> Result<bool> {
-        let _reg = self.reader();
+        let _reg = self.reader()?;
         let pin = self.pool.fetch(tree.root)?;
         let g = pin.read()?;
         if page::tree(&g) != tree.id {
@@ -1374,8 +1374,16 @@ impl<'e> Store<'e> {
 
     /// Registers a tree read operation that starts now (TS-05 Reuse); it
     /// ends when the result is dropped.
-    pub(crate) fn reader(&self) -> Registered<'e> {
-        self.trees.readers.enter(&self.trees.applied)
+    ///
+    /// # Errors
+    ///
+    /// [`Error::MemoryLimit`] when the registry needs an overflow block
+    /// and the pool cannot make room for its charge (TS-05 Registry).
+    pub(crate) fn reader(&self) -> Result<Registered<'e>> {
+        let pool = self.pool;
+        self.trees
+            .readers
+            .enter(&self.trees.applied, Some(&|b| pool.reserve(b)))
     }
 
     /// Draws a new tree identifier (see [`Trees::drawn`]).

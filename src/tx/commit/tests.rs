@@ -1631,3 +1631,109 @@ fn audit_enospc_on_the_group_write_is_not_reported_as_a_usable_enospc() {
         "the commit reports ENOSPC ({err}) while the database is unusable"
     );
 }
+
+/// rmp #88: dropping the database handle while its own checkpoint waits for
+/// a group to become durable (TS-11 step 3) ends: the drop stops the WAL
+/// writer only after the checkpointer has ended, so the group the
+/// checkpoint waits for is still written. Before the fix the writer could
+/// exit first and the drop waited for ever (a hang the RAM-bound test met
+/// after 2.45 million deletes). The interleaving is set by the pause points
+/// `checkpoint_fixed`, `after_apply`, `checkpoint_revisit` and
+/// `stops_requested`: the commit joins once the drop has asked the threads
+/// to stop and, if the writer was asked too, once the writer has exited,
+/// the order that hung. The drop runs on its own thread, bounded by
+/// [`crate::test_support::WAIT_BOUND`]. Without the fix this test fails at
+/// that bound (checked by reverting `Engine::stop_threads`).
+#[test]
+fn a_drop_while_a_checkpoint_waits_for_a_group_ends() {
+    use crate::storage::engine::Tuning;
+    use crate::sync::mpsc;
+    let dir = test_dirs().remove(0);
+    let tuning = Tuning {
+        checkpoint_interval: Duration::from_secs(3600),
+        checkpoint_commits: 1,
+        checkpoint_wal_bytes: u64::MAX,
+        gc_interval: Duration::from_secs(3600),
+        cleaner: false,
+    };
+    let e = Engine::create_tuned(
+        dir.path(),
+        fault(),
+        CAP,
+        crate::test_support::OWNER,
+        sink(),
+        tuning,
+    )
+    .unwrap();
+    let tree = e.create_trees(1).unwrap()[0];
+    // The engine's own checkpoint thread stops after step 1.
+    let (fixed_tx, fixed) = mpsc::channel::<()>();
+    let (go_tx, go) = mpsc::channel::<()>();
+    {
+        let (fixed_tx, go) = (Mutex::new(fixed_tx), Mutex::new(go));
+        *e.wal().points.checkpoint_fixed.lock().unwrap() = Some(Box::new(move || {
+            let _ = fixed_tx.lock().unwrap().send(());
+            let _ = go.lock().unwrap().recv();
+        }));
+    }
+    let (revisit_tx, revisit) = mpsc::channel::<()>();
+    {
+        let revisit_tx = Mutex::new(revisit_tx);
+        *e.wal().points.checkpoint_revisit.lock().unwrap() = Some(Box::new(move || {
+            let _ = revisit_tx.lock().unwrap().send(());
+        }));
+    }
+    // This commit wakes the checkpoint thread (`checkpoint_commits` 1).
+    e.commit(&[put(tree, b"k", b"0")], Ids::default()).unwrap();
+    fixed.recv().unwrap();
+    // The next commit changes its page under the latch, lets the checkpoint
+    // pass skip it, and joins its group only once the drop has begun.
+    let (ready_tx, ready) = mpsc::channel::<()>();
+    let (dropping_tx, dropping) = mpsc::channel::<()>();
+    {
+        let dropping_tx = Mutex::new(dropping_tx);
+        *e.wal().points.stops_requested.lock().unwrap() = Some(Box::new(move || {
+            let _ = dropping_tx.lock().unwrap().send(());
+        }));
+    }
+    {
+        let core = e.core_arc();
+        let state = Mutex::new(Some((go_tx, revisit, ready_tx, dropping)));
+        *e.wal().points.after_apply.lock().unwrap() = Some(Box::new(move || {
+            let Some((go_tx, revisit, ready_tx, dropping)) = state.lock().unwrap().take() else {
+                return;
+            };
+            go_tx.send(()).unwrap();
+            revisit.recv().unwrap();
+            ready_tx.send(()).unwrap();
+            let _ = dropping.recv();
+            if core.wal.progress.stop_requested() {
+                crate::test_support::wait_until("the WAL writer exits", || {
+                    !crate::test_support::thread_names()
+                        .iter()
+                        .any(|n| n == "lpg-wal")
+                });
+            }
+        }));
+    }
+    let committer = {
+        let h = Engine::handle(e.core_arc());
+        std::thread::spawn(move || h.commit(&[put(tree, b"k", b"1")], Ids::default()))
+    };
+    ready.recv().unwrap();
+    let (done_tx, done) = mpsc::channel::<()>();
+    let dropper = std::thread::spawn(move || {
+        drop(e);
+        let _ = done_tx.send(());
+    });
+    assert!(
+        done.recv_timeout(crate::test_support::WAIT_BOUND).is_ok(),
+        "the drop did not end within {:?}",
+        crate::test_support::WAIT_BOUND
+    );
+    dropper.join().unwrap();
+    assert!(
+        committer.join().unwrap().is_ok(),
+        "the commit became durable"
+    );
+}

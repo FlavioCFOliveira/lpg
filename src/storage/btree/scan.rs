@@ -184,7 +184,13 @@ impl LeafScan {
                 // Every entry of the leaves read so far has been used: the
                 // old registration protects nothing any more.
                 self.release(store);
-                self.reg = Some(store.trees.readers.enter_detached(&store.trees.applied));
+                let pool = store.pool;
+                self.reg = Some(
+                    store
+                        .trees
+                        .readers
+                        .enter_detached(&store.trees.applied, Some(&|b| pool.reserve(b)))?,
+                );
                 self.registrations += 1;
                 self.leaves = 0;
                 let (copied, from, prefix, key_buf) = (

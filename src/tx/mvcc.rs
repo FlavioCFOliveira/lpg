@@ -27,9 +27,10 @@
 
 use super::conflict::Committed;
 use super::lock::LockTable;
+use crate::storage::error::Result;
 #[cfg(test)]
 use crate::storage::freelist::Registered;
-use crate::storage::freelist::{Detached, Readers};
+use crate::storage::freelist::{Charge, Detached, Readers};
 use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
@@ -39,20 +40,32 @@ use crate::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 #[cfg(test)]
 pub(crate) fn begin<'a>(registry: &'a Readers, published: &AtomicU64) -> (Registered<'a>, u64) {
     // `Readers::enter` loads `published`, stores it with a SeqCst
-    // compare-and-swap and issues a SeqCst fence.
-    let reg = registry.enter(published);
+    // compare-and-swap and issues a SeqCst fence. Uncharged: a test
+    // registry has no accountant, so the registration cannot fail.
+    let reg = registry
+        .enter(published, None)
+        .expect("an uncharged registration cannot fail");
     let snapshot = published.load(Ordering::SeqCst);
     (reg, snapshot)
 }
 
 /// [`begin`] with a registration that borrows nothing, for an owned
 /// transaction (TS-02 "Owned transactions"); it is withdrawn with
-/// [`Readers::leave`] on `registry`.
-pub(crate) fn begin_detached(registry: &Readers, published: &AtomicU64) -> (Detached, u64) {
+/// [`Readers::leave`] on `registry`. `charge` reserves a new overflow
+/// block's bytes (TS-05 Registry).
+///
+/// # Errors
+///
+/// The error of `charge`; nothing is registered.
+pub(crate) fn begin_detached(
+    registry: &Readers,
+    published: &AtomicU64,
+    charge: Charge<'_>,
+) -> Result<(Detached, u64)> {
     // As `begin`.
-    let reg = registry.enter_detached(published);
+    let reg = registry.enter_detached(published, charge)?;
     let snapshot = published.load(Ordering::SeqCst);
-    (reg, snapshot)
+    Ok((reg, snapshot))
 }
 
 /// The horizon of `registry` (TS-14 Horizon): no running or starting

@@ -304,3 +304,43 @@ fn a_high_key_that_differs_from_the_parent_is_reported() {
         r.problems
     );
 }
+
+/// rmp #88: the membership state of the check is one bit per page, charged
+/// to the accountant for the check and released after it, and the check
+/// still finds every page of a built database exactly once.
+#[test]
+fn the_membership_bitmap_is_charged_for_the_check_only() {
+    let (_d, e) = crate::tx::tests::db();
+    let t = crate::tx::tests::tree(&e);
+    let keys: Vec<Vec<u8>> = (0..5_000u64).map(|i| adj_key(i, 0, 0, i, i)).collect();
+    for chunk in keys.chunks(500) {
+        let batch: Vec<Write<'_>> = chunk
+            .iter()
+            .map(|k| Write {
+                tree: t,
+                key: k,
+                value: Some(&[7u8; 40]),
+                stamp: 0,
+            })
+            .collect();
+        e.store().apply(&batch).unwrap();
+    }
+    let acc = e.accountant();
+    let before = acc.used();
+    acc.reset_peak();
+    let r = e.store().check().unwrap();
+    assert!(r.is_ok(), "{:?}", r.problems);
+    let bitmap = r.page_count.div_ceil(64) * 8;
+    assert!(
+        acc.peak() >= before + bitmap,
+        "peak {} before {before}",
+        acc.peak()
+    );
+    // What remains is cache slots the check grew the pool by, whole
+    // pages: the bitmap's bytes are not a page multiple, so none is held.
+    assert_eq!(
+        (acc.used() - before) % PAGE_BYTES,
+        0,
+        "released after the check"
+    );
+}

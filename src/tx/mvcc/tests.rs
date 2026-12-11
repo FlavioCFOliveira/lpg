@@ -48,7 +48,7 @@ fn loom_model(full: bool) {
     use crate::sync::atomic::AtomicBool;
     loom::model(move || {
         let reg = Arc::new(Readers::default());
-        let held = full.then(|| reg.enter(&AtomicU64::new(u64::MAX - 1)));
+        let held = full.then(|| reg.enter(&AtomicU64::new(u64::MAX - 1), None).unwrap());
         let published = Arc::new(AtomicU64::new(1));
         let h = Arc::new(AtomicU64::new(u64::MAX));
         let gc_done = Arc::new(AtomicBool::new(false));

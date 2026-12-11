@@ -280,13 +280,20 @@ impl Engine {
         core.health.check()?;
         let mvcc = &core.mvcc;
         let published = core.wal.progress.published_ts();
-        let (reg, snapshot) = mvcc::begin_detached(&mvcc.snapshots, published);
+        let reserve = |b| core.pool.reserve(b);
+        let (reg, snapshot) = mvcc::begin_detached(&mvcc.snapshots, published, Some(&reserve))?;
         // A serializable transaction also registers in the second registry
         // before its snapshot is read: the load below follows both
         // registrations' fences, so both registered values are at most the
         // snapshot.
         let (ser, snapshot) = if isolation == Isolation::Serializable {
-            let (r, s) = mvcc::begin_detached(&mvcc.serializable, published);
+            let (r, s) = match mvcc::begin_detached(&mvcc.serializable, published, Some(&reserve)) {
+                Ok(x) => x,
+                Err(e) => {
+                    mvcc.snapshots.leave(reg);
+                    return Err(e);
+                }
+            };
             (Some(r), s)
         } else {
             (None, snapshot)

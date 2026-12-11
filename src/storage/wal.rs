@@ -140,6 +140,12 @@ pub(crate) fn group_buffer_frames(cap: u64) -> usize {
 /// Bytes of the zero buffer a new segment is written from.
 const ZERO_CHUNK: usize = 1 << 20;
 
+/// The zeros a new segment is written from ([`Wal::create_segment`]). A
+/// zero-initialised static takes no heap and no charge: until then a 1 MiB
+/// `Vec` was allocated for each segment creation, outside the memory cap
+/// (design D13; rmp #88).
+static ZEROS: [u8; ZERO_CHUNK] = [0; ZERO_CHUNK];
+
 /// Name of a segment being created, before it is renamed to its segment
 /// name ([`Wal::create_segment`]). Not a segment name.
 pub(crate) const TEMP_SEGMENT: &str = "wal-temp";
@@ -964,6 +970,12 @@ impl Progress {
         self.flow().stop = true;
         self.writer_cv.notify_all();
     }
+
+    /// Whether the writer was asked to stop (tests).
+    #[cfg(test)]
+    pub(crate) fn stop_requested(&self) -> bool {
+        self.flow().stop
+    }
 }
 
 /// Figures of one checkpoint's step 5.
@@ -1048,6 +1060,9 @@ pub(crate) struct TestPoints {
     pub(crate) checkpoint_fixed: Mutex<Option<Hook>>,
     /// In a checkpoint's step 3, before each wait of the revisit loop.
     pub(crate) checkpoint_revisit: Mutex<Option<Hook>>,
+    /// In a drop of the database handle, once the threads have been asked
+    /// to stop and before the drop waits for any of them.
+    pub(crate) stops_requested: Mutex<Option<Hook>>,
     /// In a backup, after step 1, with the backup-or-load latch held.
     pub(crate) backup_started: Mutex<Option<Hook>>,
     /// In a backup, after the data file is copied and before `stop` is
@@ -1248,11 +1263,10 @@ impl Wal {
             Ok(f) => f,
             Err(e) => return Err(self.io_failure(e)),
         };
-        let zeros = vec![0u8; ZERO_CHUNK];
         let mut at = 0;
         let mut r = Ok(());
         while at < SEGMENT_SIZE && r.is_ok() {
-            r = file.write_at(&zeros, at);
+            r = file.write_at(&ZEROS, at);
             at += ZERO_CHUNK as u64;
         }
         let r = r.and_then(|()| file.sync_data());

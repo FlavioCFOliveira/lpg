@@ -96,9 +96,9 @@ fn registry_horizon_is_the_lowest_registered_value() {
     let r = Readers::default();
     let applied = AtomicU64::new(5);
     assert_eq!(r.horizon(), u64::MAX);
-    let a = r.enter(&applied);
+    let a = r.enter(&applied, None).unwrap();
     applied.store(9, Ordering::SeqCst);
-    let b = r.enter(&applied);
+    let b = r.enter(&applied, None).unwrap();
     assert_eq!(r.horizon(), 5);
     drop(a);
     assert_eq!(r.horizon(), 9);
@@ -109,7 +109,7 @@ fn registry_horizon_is_the_lowest_registered_value() {
         for _ in 0..8 {
             sc.spawn(|| {
                 for _ in 0..10_000 {
-                    let _g = r.enter(&applied);
+                    let _g = r.enter(&applied, None).unwrap();
                     assert!(r.horizon() <= 9);
                 }
             });
@@ -506,4 +506,49 @@ fn the_free_list_survives_a_crash_and_is_reused() {
     model.insert(b"e".to_vec(), v);
     assert_eq!(e.data().page_count(), before, "listed pages not reused");
     assert_state(&e, tree, &model);
+}
+
+/// rmp #88 (TS-05 Registry, TS-08): each overflow block of a registry is
+/// charged [`BLOCK_BYTES`] before it is allocated and for the registry's
+/// life; the first block is not charged; a refused charge fails the
+/// registration with nothing registered, and a later one that fits
+/// succeeds.
+#[test]
+fn registry_overflow_blocks_are_charged() {
+    use crate::storage::memory::MemoryAccountant;
+    let acc = MemoryAccountant::new(BLOCK_BYTES + BLOCK_BYTES / 2);
+    let charge = |b: u64| {
+        acc.try_reserve(b)
+            .ok_or(Error::MemoryLimit { requested: b })
+    };
+    let r = Readers::default();
+    let applied = AtomicU64::new(3);
+    // The first block: no charge.
+    let first: Vec<_> = (0..SLOTS)
+        .map(|_| r.enter(&applied, Some(&charge)).unwrap())
+        .collect();
+    assert_eq!((acc.used(), r.overflow_blocks()), (0, 0));
+    // The next registration appends a charged block, which holds them all.
+    let more: Vec<_> = (0..SLOTS)
+        .map(|_| r.enter(&applied, Some(&charge)).unwrap())
+        .collect();
+    assert_eq!((acc.used(), r.overflow_blocks()), (BLOCK_BYTES, 1));
+    // A second block does not fit the cap: refused, nothing registered.
+    applied.store(1, Ordering::SeqCst);
+    assert!(matches!(
+        r.enter(&applied, Some(&charge)),
+        Err(Error::MemoryLimit { .. })
+    ));
+    assert_eq!((acc.used(), r.overflow_blocks()), (BLOCK_BYTES, 1));
+    assert_eq!(r.horizon(), 3, "the refused registration left no value");
+    // A freed overflow slot is reused without a charge.
+    drop(more);
+    let again = r.enter(&applied, Some(&charge)).unwrap();
+    assert_eq!((acc.used(), r.overflow_blocks()), (BLOCK_BYTES, 1));
+    assert_eq!(r.horizon(), 1);
+    drop((first, again));
+    // The blocks stay, and so does their charge, until the registry goes.
+    assert_eq!(acc.used(), BLOCK_BYTES);
+    drop(r);
+    assert_eq!(acc.used(), 0);
 }

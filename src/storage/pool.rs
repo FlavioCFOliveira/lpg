@@ -142,6 +142,14 @@ impl Hasher for PageHasher {
 
 type PageMap = HashMap<u64, u32, BuildHasherDefault<PageHasher>>;
 
+/// Runs `f`, which allocates or frees one cache slot's buffer: outside the
+/// thread allocation counter in the RAM-bound test
+/// ([`super::memory::handed_off`]). A slot's buffer is allocated by the
+/// thread that misses and freed by whichever thread shrinks the pool.
+fn slot_buffer<R>(f: impl FnOnce() -> R) -> R {
+    super::memory::handed_off(f)
+}
+
 struct Frame {
     latch: RwLock<Box<[u8]>>,
     /// The page held, or [`NO_PAGE`]. Changed only by a thread that holds
@@ -1055,8 +1063,8 @@ impl Pool {
         drop(g);
         let f = &self.frames[frame as usize];
         // The slot is ours alone: unmapped, and its pin count is `EMPTY`.
-        *f.latch.write().unwrap_or_else(PoisonError::into_inner) =
-            vec![0u8; PAGE_SIZE].into_boxed_slice();
+        let buf = slot_buffer(|| vec![0u8; PAGE_SIZE].into_boxed_slice());
+        *f.latch.write().unwrap_or_else(PoisonError::into_inner) = buf;
         f.pins.store(1, Ordering::Release);
         Some(frame)
     }
@@ -1258,7 +1266,8 @@ impl Pool {
             }
             g.buffers -= 1;
         }
-        *f.latch.write().unwrap_or_else(PoisonError::into_inner) = Box::default();
+        let old = std::mem::take(&mut *f.latch.write().unwrap_or_else(PoisonError::into_inner));
+        slot_buffer(|| drop(old));
         f.usage.store(0, Ordering::Relaxed);
         // From our single pin straight to `EMPTY`: no sweep can claim it.
         f.pins.store(EMPTY, Ordering::Release);

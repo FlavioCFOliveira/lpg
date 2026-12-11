@@ -383,3 +383,29 @@ fn loom_escalation_against_a_waiting_writer_fails_exactly_one_request() {
         assert!(lt.is_empty());
     });
 }
+
+/// rmp #88: the entry map gives back its capacity once its locks are
+/// released, so slots no lock holds stay neither uncharged nor kept: a
+/// transaction that held 50 000 locks leaves at most [`KEEP_SLOTS`] slots
+/// after its release, and the map refills normally.
+#[cfg(not(any(loom, shuttle)))]
+#[test]
+fn released_locks_give_their_slots_back() {
+    let lt = LockTable::default();
+    let res = |i: u64| Resource::Existence { graph: 2, node: i };
+    for i in 0..50_000 {
+        assert_eq!(lt.lock(1, &res(i), Mode::X).unwrap(), Granted::Now);
+    }
+    assert!(lt.table().entries.capacity() >= 50_000);
+    lt.release_all(1);
+    assert!(lt.table().entries.capacity() <= KEEP_SLOTS * 2);
+    // Escalation's partial release shrinks too.
+    for i in 0..50_000 {
+        assert_eq!(lt.lock(2, &res(i), Mode::X).unwrap(), Granted::Now);
+    }
+    lt.lock(2, &Resource::Graph(2), Mode::X).unwrap();
+    lt.release_where(2, |r| matches!(r, Resource::Existence { .. }));
+    let t = lt.table();
+    assert_eq!(t.entries.len(), 1);
+    assert!(t.entries.capacity() <= KEEP_SLOTS * 2);
+}

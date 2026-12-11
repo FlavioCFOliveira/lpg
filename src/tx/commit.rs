@@ -401,8 +401,11 @@ impl Engine {
         let mvcc = &core.mvcc;
         // The pre-latch window: the write-key sets of every commit after
         // `p` stay registered until it ends (TS-15 Retention).
-        let (window, p) =
-            mvcc::begin_detached(&mvcc.serializable, core.wal.progress.published_ts());
+        let (window, p) = mvcc::begin_detached(
+            &mvcc.serializable,
+            core.wal.progress.published_ts(),
+            Some(&|b| core.pool.reserve(b)),
+        )?;
         let r = self.commit_small_from(tx, charge, built, p);
         mvcc.serializable.leave(window);
         r

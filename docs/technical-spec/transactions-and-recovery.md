@@ -298,7 +298,7 @@ related:
       - A pre-latch read point is registered as a serializable snapshot at p for the length of the pre-latch phase and the latch (`commit_small`, `src/tx/commit.rs`), so the horizon covers it (`src/tx/gc.rs`).
     - **Bound.** Qw, plus 8 summaries per tree of at most 2 × 1 024 + 48 bytes each as charged. With Qw forced to 0 or 100 bytes, the serializable conflict scenarios still fail, and under a serializable reader that never ends the charge stays within this bound over 10⁵ registrations (`src/tx/conflict.rs`, `src/tx/tests/summaries.rs`, rmp #76).
   - **No validation for** read-only transactions (FR-TX-010) or snapshot-isolation transactions (FR-TX-004).
-  - **Lock table.** Keyed by `(graph, resource)`, with X and S modes; locks are held until the commit ends.
+  - **Lock table.** Keyed by `(graph, resource)`, with X and S modes; locks are held until the commit ends. Each entry is charged while its lock is held; when the map holds less than a quarter of its capacity (above 1 024 slots), the release gives the capacity back, so the slots of a large transaction's locks do not stay allocated and uncharged after it (rmp #88).
 
     | Resource | Mode | Taken by |
     |---|---|---|

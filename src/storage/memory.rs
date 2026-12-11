@@ -157,6 +157,33 @@ impl MemoryAccountant {
     }
 }
 
+/// Tests only: while set, [`handed_off`] runs its closure outside the
+/// thread allocation counter (`allocation-counter`). Set by the RAM-bound
+/// test (rmp #88, `suites::ram_bound`).
+#[cfg(test)]
+pub(crate) static UNCOUNTED_HANDOFFS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Runs `f`, which allocates or frees memory that one thread allocates and
+/// another may free: a cache slot's buffer, a committed write-key set. The
+/// allocation counter counts only the calling thread's allocations and
+/// frees (`allocation_counter::measure`), so such memory would stay
+/// counted on the allocating thread after another thread freed it, and the
+/// measured peak would grow with the work done instead of with the memory
+/// held. In the RAM-bound test ([`UNCOUNTED_HANDOFFS`]) it is therefore not
+/// counted at either end; the accountant bounds it (the cache by the cap,
+/// the committed write-key sets by Qw and their summaries), and `VmHWM`
+/// still sees it. Elsewhere `f` simply runs.
+pub(crate) fn handed_off<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(test)]
+    if UNCOUNTED_HANDOFFS.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut out = None;
+        allocation_counter::opt_out(|| out = Some(f()));
+        return out.expect("the closure ran");
+    }
+    f()
+}
+
 /// Bytes reserved from a [`MemoryAccountant`]; released on drop.
 #[derive(Debug)]
 #[must_use = "dropping a reservation releases it at once"]

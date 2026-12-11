@@ -18,6 +18,7 @@ use std::path::PathBuf;
 
 mod fault;
 mod kill;
+mod ram_bound;
 
 /// The directories a suite runs in, each with the file system that holds
 /// it, and whether the run is the full one: the lab directories when set,

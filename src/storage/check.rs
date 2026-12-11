@@ -36,7 +36,12 @@
 //!   twice, or never, is reported, as SQLite's "2nd reference to page" and
 //!   "never used" (R-SQLITE `src/btree.c`, `checkRef`,
 //!   `sqlite3BtreeIntegrityCheck`). Pages at or above the page count are
-//!   the unused reserve and must not be referenced.
+//!   the unused reserve and must not be referenced. As SQLite's `aPgRef`,
+//!   the membership is one bit per page, reserved from the accountant for
+//!   the check (rmp #88): until then it was a 16-byte owner per page, heap
+//!   outside the cap that grew with the data file (3.7 MB at 1.9 GB, the
+//!   RAM-bound test). A page claimed twice is reported with its second
+//!   claimer.
 //!
 //! The cross-tree checks run after this one, under the commit latch
 //! ([`crate::storage::engine::Engine::check_graphs`]): adjacency against
@@ -55,6 +60,7 @@ use super::btree::{
 use super::datafile::Header;
 use super::error::{Error, Result};
 use super::freelist::{Cursors, decode_trunk};
+use super::memory::Reservation;
 use super::page::{self, PAGE_SIZE, PageType};
 
 /// Problems reported before the check stops listing them.
@@ -105,7 +111,6 @@ impl Report {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Owner {
-    None,
     Header,
     Tree(u64),
     Trunk,
@@ -116,7 +121,10 @@ enum Owner {
 
 struct Checker<'s, 'e> {
     store: &'s Store<'e>,
-    owners: Vec<Owner>,
+    /// One bit per page below the page count: claimed.
+    claimed: Vec<u64>,
+    /// The accountant's bytes for `claimed`.
+    _claimed_charge: Reservation,
     report: Report,
     bad_checksum: bool,
     buf: Vec<u8>,
@@ -146,21 +154,21 @@ impl Checker<'_, '_> {
 
     /// Claims page `p` for `who`. Returns whether the claim is the first.
     fn claim(&mut self, p: u64, who: Owner, from: &str) -> bool {
-        let Some(slot) = self.owners.get_mut(p as usize) else {
+        if p >= self.report.page_count {
             self.problem(format!(
                 "page {p}, referenced by {from}, is at or above the page count {}",
                 self.report.page_count
             ));
             return false;
-        };
-        if *slot != Owner::None {
-            let was = *slot;
+        }
+        let (word, bit) = ((p / 64) as usize, 1u64 << (p % 64));
+        if self.claimed[word] & bit != 0 {
             self.problem(format!(
-                "page {p} is in two places: {was:?} and {who:?} (referenced by {from})"
+                "page {p} is in two places: claimed again by {who:?} (referenced by {from})"
             ));
             return false;
         }
-        *slot = who;
+        self.claimed[word] |= bit;
         true
     }
 
@@ -609,14 +617,19 @@ impl Store<'_> {
     ///
     /// # Errors
     ///
-    /// I/O errors; [`Error::Unusable`] if the latch was already set.
+    /// I/O errors; [`Error::Unusable`] if the latch was already set;
+    /// [`Error::MemoryLimit`] if the membership bitmap (one bit per page)
+    /// does not fit the cap.
     pub(crate) fn check(&self) -> Result<Report> {
         self.health.check()?;
         let st = self.lock();
         let page_count = self.data.page_count();
+        let words = page_count.div_ceil(64);
+        let charge = self.pool.reserve(words * 8)?;
         let mut c = Checker {
             store: self,
-            owners: vec![Owner::None; page_count as usize],
+            claimed: vec![0; words as usize],
+            _claimed_charge: charge,
             report: Report {
                 page_count,
                 ..Report::default()
@@ -673,7 +686,7 @@ impl Store<'_> {
             c.check_garbage(g, &listed)?;
         }
         for p in 0..page_count {
-            if c.owners[p as usize] == Owner::None {
+            if c.claimed[(p / 64) as usize] & (1 << (p % 64)) == 0 {
                 c.problem(format!("page {p} is in no tree and not free"));
             }
         }

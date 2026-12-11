@@ -936,17 +936,31 @@ impl Engine {
         Ok(())
     }
 
-    /// Stops the garbage collector, the checkpointer, the cleaner and the
-    /// WAL writer and waits for them. The writer first makes every joined
-    /// group durable.
+    /// Stops the garbage collector, the checkpointer and the cleaner and
+    /// waits for them, then stops the WAL writer and waits for it. The
+    /// writer first makes every joined group durable.
+    ///
+    /// The writer stops last, as in [`Engine::close`]: a checkpoint in
+    /// progress may wait for a group to become durable (TS-11 step 3), and
+    /// the collector's last internal batch may join one after the stop is
+    /// asked. Stopping the writer with the others let it exit before such a
+    /// group joined; the checkpointer then waited for it for ever, and so
+    /// did the drop that joined it (rmp #88: a drop after 2.45 million
+    /// deletes hung in `Wal::wait_lsn`, `perf` on the stuck process).
     fn stop_threads(&mut self) {
         self.core.builds.stop();
         self.core.mvcc.stop_gc();
         self.core.checkpoints.stop();
         self.core.pool.stop_cleaner();
+        #[cfg(test)]
+        super::wal::TestPoints::run(&self.core.wal.points.stops_requested);
+        // The writer is the first thread started (`Engine::start`).
+        while self.threads.len() > 1 {
+            // A panicked thread has nothing left to stop.
+            let _ = self.threads.pop().expect("thread handle").join();
+        }
         self.core.wal.stop();
         for t in self.threads.drain(..) {
-            // A panicked thread has nothing left to stop.
             let _ = t.join();
         }
     }

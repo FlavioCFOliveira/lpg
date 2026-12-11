@@ -101,6 +101,7 @@ use crate::storage::datafile::Bootstrap;
 use crate::storage::engine::{Core, Engine};
 use crate::storage::error::{Error, Missing, Result};
 use crate::storage::graph::Graph;
+use crate::storage::memory::Reservation;
 use crate::sync::{Mutex, MutexGuard, PoisonError, RwLock};
 use crate::tx::Transaction;
 use crate::tx::commit::Ids;
@@ -596,6 +597,126 @@ impl Tokens {
 }
 
 // ---------------------------------------------------------------------------
+// Memory charges (TS-08 Caches, design D13).
+
+/// Bytes charged for one token besides its name, which both maps hold:
+/// the two `HashMap` buckets of 40 bytes each with their control bytes, at
+/// the lowest load after a table doubles (7/16), and the old and the new
+/// table of one map while it grows. `catalog::tests` measures the heap of
+/// [`Tokens`] against this charge.
+pub(crate) const TOKEN_ENTRY: u64 = 256;
+/// Bytes charged for one catalog object besides its name, owner and graph
+/// type bytes: an `Object` and its key (128 bytes) in a `BTreeMap` leaf of
+/// 11 slots at its lowest fill of 5 entries, with the inner nodes.
+pub(crate) const OBJECT_ENTRY: u64 = 384;
+/// Bytes charged for one index or constraint definition besides its
+/// property list, on the same rule as [`OBJECT_ENTRY`].
+pub(crate) const DEF_ENTRY: u64 = 256;
+/// Bytes charged once for the maps themselves: the first node of each
+/// `BTreeMap` (objects, definitions, the statistics counts and their saved
+/// copy) and the empty token tables.
+pub(crate) const CHARGE_BASE: u64 = 4096;
+
+/// The bytes charged for token `name` (both maps hold the name).
+pub(crate) fn token_bytes(name: &str) -> u64 {
+    TOKEN_ENTRY + 2 * name.len() as u64
+}
+
+/// The bytes charged for object `o`.
+pub(crate) fn object_bytes(o: &Object) -> u64 {
+    let def = match &o.definition {
+        Definition::GraphType(b) => b.len() as u64,
+        Definition::None | Definition::Graph(_) => 0,
+    };
+    OBJECT_ENTRY + o.name.len() as u64 + o.owner.len() as u64 + def
+}
+
+/// The bytes charged for definition `d`.
+pub(crate) fn def_bytes(d: &SchemaDef) -> u64 {
+    DEF_ENTRY + 8 * d.props.len() as u64
+}
+
+/// The memory the resident catalog structures are charged: the catalog
+/// cache, the definitions, the token maps and the statistics map (TS-08
+/// Caches, design D13).
+///
+/// Every change that can grow them first reserves an upper bound of its
+/// growth from the pool ([`crate::storage::pool::Pool::reserve`], which
+/// evicts pages first), where a refusal can still fail the operation with
+/// nothing changed: a token's creation before its commit, a commit's
+/// effects before its pages change ([`Effects::of`]), a statistics save
+/// before its batch and a distinct-key recount before it is recorded.
+/// After the change, [`Charged::settle`] adds that grant to the held
+/// reservation, adds the change's exact bytes to the footprint and gives
+/// back what the reservation holds beyond it. Open charges the loaded
+/// structures once ([`open`]). DataFusion resizes a consumer's reservation
+/// the same way, growing it fallibly before the memory is used and
+/// shrinking it after (`MemoryReservation::try_grow`, `shrink`, R-DF @
+/// `7a36ea4` `datafusion/execution/src/memory_pool/mod.rs:404, 471`);
+/// DuckDB reserves non-buffer memory from its buffer pool, evicting first
+/// (R-DUCK @ `7d751a9` `src/storage/standard_buffer_manager.cpp:136-147`).
+/// PostgreSQL keeps its catalog caches in their own memory context
+/// (`CacheMemoryContext`, R-PG @ `71e406c`
+/// `src/backend/utils/cache/catcache.c:726-737`), which counts them
+/// (`MemoryContextMemAllocated`, `src/backend/utils/mmgr/mcxt.c:815`) but
+/// caps nothing.
+#[derive(Debug, Default)]
+pub(crate) struct Charged {
+    state: Mutex<ChargeState>,
+}
+
+#[derive(Debug, Default)]
+struct ChargeState {
+    /// The reservation held for the structures.
+    held: Option<Reservation>,
+    /// The bytes the structures are charged now.
+    footprint: u64,
+}
+
+impl Charged {
+    /// Replaces the charge with `held`, which covers the whole footprint
+    /// (open, after loading).
+    fn set(&self, held: Reservation) {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.footprint = held.bytes();
+        s.held = Some(held);
+    }
+
+    /// Records a change of `delta` bytes, for which `grant`, an upper bound
+    /// of its growth, was reserved before the change; gives back what the
+    /// held reservation then exceeds the footprint by.
+    pub(crate) fn settle(&self, grant: Option<Reservation>, delta: i64) {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match (&mut s.held, grant) {
+            (Some(h), Some(g)) => h.absorb(g),
+            (held @ None, g) => *held = g,
+            (Some(_), None) => {}
+        }
+        s.footprint = s.footprint.saturating_add_signed(delta);
+        let held = s.held.as_ref().map_or(0, Reservation::bytes);
+        debug_assert!(
+            held >= s.footprint,
+            "catalog footprint {} above its charge {held}",
+            s.footprint
+        );
+        let footprint = s.footprint;
+        if let Some(h) = &mut s.held
+            && h.bytes() > footprint
+        {
+            h.shrink(h.bytes() - footprint);
+        }
+    }
+
+    /// The bytes charged now (tests).
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> u64 {
+        let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        debug_assert_eq!(s.held.as_ref().map_or(0, Reservation::bytes), s.footprint);
+        s.footprint
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The catalog state of an open database.
 
 /// The catalog state of one open database, in [`Core`].
@@ -613,6 +734,9 @@ pub(crate) struct Catalog {
     schema: Mutex<BTreeMap<u64, SchemaDef>>,
     /// The trees fast initial loads installed in this open.
     pub(crate) loaded: Loaded,
+    /// The memory charged for the tokens, the cache, the definitions and
+    /// the statistics.
+    pub(crate) charge: Charged,
 }
 
 /// The trees fast initial loads installed in this open, each with the
@@ -702,6 +826,23 @@ impl Catalog {
     /// The statistics, locked.
     pub(crate) fn stats(&self) -> MutexGuard<'_, stats::Stats> {
         self.stats.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The bytes the resident structures are charged, computed from all of
+    /// them ([`Charged`]).
+    pub(crate) fn footprint(&self) -> u64 {
+        let tokens: u64 = {
+            let m = self
+                .tokens
+                .maps
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            m.names.values().map(|(_, n)| token_bytes(n)).sum()
+        };
+        let objects: u64 = self.objects().values().map(object_bytes).sum();
+        let defs: u64 = self.schema().values().map(def_bytes).sum();
+        let stats = self.stats().entries() as u64 * stats::STAT_ENTRY;
+        CHARGE_BASE + tokens + objects + defs + stats
     }
 }
 
@@ -908,6 +1049,10 @@ pub(crate) fn open(core: &Core, replay: stats::Replay) -> Result<()> {
     let mut st = stats::load(core)?;
     replay.apply(&mut st).map_err(|e| core.health.fail(e))?;
     *core.catalog.stats() = st;
+    // The loaded structures are charged once, all together; a refusal
+    // fails the open (TS-08 Caches).
+    let held = core.pool.reserve(core.catalog.footprint())?;
+    core.catalog.charge.set(held);
     Ok(())
 }
 
@@ -932,6 +1077,9 @@ pub(crate) struct Effects {
     schema_put: Vec<SchemaDef>,
     /// Index and constraint definitions dropped: an index's statistics go.
     schema_dropped: Vec<u64>,
+    /// The upper bound of the growth of the resident structures, reserved
+    /// before any page changes ([`Charged`]).
+    grant: Option<Reservation>,
 }
 
 impl Effects {
@@ -973,6 +1121,14 @@ impl Effects {
         e.stats.merge(derived);
         e.stats.merge(&tx.schema_stats);
         e.dropped_graphs.clone_from(&tx.dropped_graphs);
+        // Each created object and definition may be new, and each changed
+        // statistic may be a new entry (TS-08 Caches).
+        let growth = e.created.iter().map(object_bytes).sum::<u64>()
+            + e.schema_put.iter().map(def_bytes).sum::<u64>()
+            + e.stats.len() as u64 * stats::STAT_ENTRY;
+        e.grant = (growth > 0)
+            .then(|| core.pool.reserve(growth))
+            .transpose()?;
         Ok(e)
     }
 
@@ -982,27 +1138,41 @@ impl Effects {
         stats::records(&self.stats, &self.dropped_graphs, &self.schema_dropped)
     }
 
-    /// Applies the effects to the catalog cache and the statistics.
+    /// Applies the effects to the catalog cache and the statistics, and
+    /// settles their charge ([`Charged`]).
     pub(crate) fn publish(self, core: &Core) {
+        let mut delta: i64 = 0;
+        let bytes = |b: u64| i64::try_from(b).unwrap_or(i64::MAX);
         {
             let mut objects = core.catalog.objects();
             for id in &self.dropped {
-                objects.remove(id);
+                if let Some(o) = objects.remove(id) {
+                    delta -= bytes(object_bytes(&o));
+                }
             }
             for o in self.created {
-                objects.insert(o.id, o);
+                delta += bytes(object_bytes(&o));
+                if let Some(old) = objects.insert(o.id, o) {
+                    delta -= bytes(object_bytes(&old));
+                }
             }
         }
         {
             let mut schema = core.catalog.schema();
             for id in &self.schema_dropped {
-                schema.remove(id);
+                if let Some(d) = schema.remove(id) {
+                    delta -= bytes(def_bytes(&d));
+                }
             }
             for d in self.schema_put {
-                schema.insert(d.id, d);
+                delta += bytes(def_bytes(&d));
+                if let Some(old) = schema.insert(d.id, d) {
+                    delta -= bytes(def_bytes(&old));
+                }
             }
         }
         let mut st = core.catalog.stats();
+        let before = st.entries();
         st.apply(&self.stats);
         for g in &self.dropped_graphs {
             st.remove_graph(*g);
@@ -1010,6 +1180,9 @@ impl Effects {
         for i in &self.schema_dropped {
             st.remove_index(*i);
         }
+        delta += stats::entries_delta(before, st.entries());
+        drop(st);
+        core.catalog.charge.settle(self.grant, delta);
     }
 }
 
@@ -1032,7 +1205,10 @@ impl Engine {
             ));
         }
         let core = self.core();
-        core.catalog.tokens.get_or_create(kind, name, || {
+        // The token's charge, reserved before it is created (TS-08 Caches).
+        let mut grant = None;
+        let id = core.catalog.tokens.get_or_create(kind, name, || {
+            grant = Some(core.pool.reserve(token_bytes(name))?);
             let id = core.ids.token()?;
             let tree = catalog_tree(&self.store())?;
             let entries = token_entries(kind, name, id);
@@ -1047,7 +1223,13 @@ impl Engine {
                 .collect();
             self.commit(&batch, core.ids.current())?;
             Ok(id)
-        })
+        })?;
+        if grant.is_some() {
+            core.catalog
+                .charge
+                .settle(grant, i64::try_from(token_bytes(name)).unwrap_or(i64::MAX));
+        }
+        Ok(id)
     }
 
     /// The identifier of the token `(kind, name)`, if it exists.

@@ -245,11 +245,30 @@ pub(crate) struct WriteKeys {
     keys: Vec<(u64, Box<[u8]>)>,
 }
 
+/// Frees the keys as [`WriteKeys::new`] allocated them (tests).
+#[cfg(test)]
+impl Drop for WriteKeys {
+    fn drop(&mut self) {
+        let keys = std::mem::take(&mut self.keys);
+        crate::storage::memory::handed_off(|| drop(keys));
+    }
+}
+
 impl WriteKeys {
     /// The write keys `keys`.
     pub(crate) fn new(mut keys: Vec<(u64, Box<[u8]>)>) -> WriteKeys {
         keys.sort();
         keys.dedup();
+        // The set is freed by whichever thread collects it (`Committed`):
+        // in the RAM-bound test it is copied into memory the thread
+        // counter does not see ([`crate::storage::memory::handed_off`]).
+        #[cfg(test)]
+        if crate::storage::memory::UNCOUNTED_HANDOFFS.load(std::sync::atomic::Ordering::Relaxed) {
+            let copy = crate::storage::memory::handed_off(|| {
+                keys.iter().map(|(t, k)| (*t, k.clone())).collect()
+            });
+            return WriteKeys { keys: copy };
+        }
         WriteKeys { keys }
     }
 

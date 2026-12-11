@@ -256,6 +256,12 @@ impl Delta {
             self.add(*k, *d);
         }
     }
+
+    /// The statistics it changes: at most this many entries are added to
+    /// [`Stats`] when it is applied.
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
 }
 
 /// The `STATS_DELTA` item bodies of a commit (TS-09 Records): its changes
@@ -406,6 +412,14 @@ impl Replay {
     }
 }
 
+/// Bytes charged for one entry of the statistics map, in [`Stats`]'s
+/// counts or in its saved copy (TS-08 Caches, design D13): a `StatKey` and
+/// its count (40 bytes) in a `BTreeMap` leaf of 11 slots, at its lowest
+/// fill of 5 entries after removals, with the inner nodes above it.
+/// `catalog::tests` measures the heap of maps built and thinned this way
+/// against this charge.
+pub(crate) const STAT_ENTRY: u64 = 128;
+
 /// The statistics of an open database.
 #[derive(Debug, Default)]
 pub(crate) struct Stats {
@@ -432,6 +446,12 @@ impl Stats {
             .filter(|(k, _)| k.is_exact())
             .map(|(k, v)| (*k, *v))
             .collect()
+    }
+
+    /// Entries held, in the counts and in the saved copy; each is charged
+    /// [`STAT_ENTRY`].
+    pub(crate) fn entries(&self) -> usize {
+        self.counts.len() + self.saved.len()
     }
 
     /// The count of statistic `k`.
@@ -509,7 +529,10 @@ impl Stats {
     /// Records that the statistics tree now holds the counts, at commit
     /// timestamp `ts`.
     pub(crate) fn mark_saved(&mut self, ts: u64) {
-        self.saved = self.counts.clone();
+        // The old copy goes before the new one is built, so the two never
+        // coexist beyond the charge ([`save`]).
+        self.saved.clear();
+        self.saved.extend(self.counts.iter().map(|(k, v)| (*k, *v)));
         self.saved_ts = ts;
     }
 
@@ -534,6 +557,12 @@ impl Stats {
         out.sort();
         out
     }
+}
+
+/// The bytes charged for a change of the statistics map from `before` to
+/// `after` entries ([`STAT_ENTRY`] each).
+pub(crate) fn entries_delta(before: usize, after: usize) -> i64 {
+    (after as i64 - before as i64) * STAT_ENTRY as i64
 }
 
 /// Loads the statistics tree (TS-13 step 7).
@@ -612,6 +641,13 @@ pub(crate) fn save(
         return Ok(false);
     }
     before()?;
+    // The saved copy becomes as large as the counts: its growth is charged
+    // before any page changes (TS-08 Caches).
+    let before_entries = stats.entries();
+    let growth = stats.counts.len().saturating_sub(stats.saved.len()) as u64 * STAT_ENTRY;
+    let grant = (growth > 0)
+        .then(|| core.pool.reserve(growth))
+        .transpose()?;
     let batch: Vec<Write<'_>> = changes
         .iter()
         .map(|(k, v)| Write {
@@ -624,6 +660,9 @@ pub(crate) fn save(
     let marker = [Encoded::stats_delta(true, ts, &[])];
     store.apply_batch_installing(st, Some(&core.wal), &batch, &[], &[], &marker)?;
     stats.mark_saved(ts);
+    core.catalog
+        .charge
+        .settle(grant, entries_delta(before_entries, stats.entries()));
     drop(stats);
     let log = st.log();
     log.group.join_batch();

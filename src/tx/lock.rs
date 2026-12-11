@@ -198,6 +198,26 @@ struct Table {
     owned: HashMap<TxId, Vec<Resource>>,
 }
 
+/// Entry slots below which the table keeps its capacity when it empties.
+const KEEP_SLOTS: usize = 1024;
+
+impl Table {
+    /// Gives back the entry map's capacity once it holds less than a
+    /// quarter of it. Each entry is charged only while its lock is held
+    /// ([`Resource::charge`]), and a hash map never gives its capacity back
+    /// by itself, so without this the table kept, uncharged, the slots of
+    /// the most locks one transaction ever held: 5.83 MB after deletes of
+    /// 5 000 nodes per transaction (rmp #88, heaptrack). The quarter gives
+    /// hysteresis, so a table that fills and empties repeatedly does not
+    /// reallocate on every release.
+    fn shrink(&mut self) {
+        let (len, cap) = (self.entries.len(), self.entries.capacity());
+        if cap > KEEP_SLOTS && cap > 4 * len {
+            self.entries.shrink_to(len.max(KEEP_SLOTS / 2));
+        }
+    }
+}
+
 impl Table {
     /// The transactions `tx` waits for, if it waits.
     fn waits_for(&self, tx: TxId, out: &mut Vec<TxId>) {
@@ -375,6 +395,7 @@ impl LockTable {
             }
         }
         t.waits_on.remove(&tx);
+        t.shrink();
         drop(t);
         if woke {
             self.cv.notify_all();
@@ -409,6 +430,7 @@ impl LockTable {
                 t.entries.remove(&res);
             }
         }
+        t.shrink();
         drop(t);
         if woke {
             self.cv.notify_all();
