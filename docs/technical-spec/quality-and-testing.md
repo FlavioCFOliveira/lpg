@@ -1,7 +1,7 @@
 ---
 title: Quality and testing
 status: draft
-last-reviewed: 2026-12-10
+last-reviewed: 2026-12-11
 related:
   - dependencies.md
   - ../functional-spec/non-functional-requirements.md
@@ -58,7 +58,7 @@ related:
     - **Redo determinism** (design D4). A property test checks `redo(before, record) == after`, byte for byte, for every page record kind on random pages, frozen-stamp rewrites included, with at least 20 rewrites per leaf kind in each run (`src/storage/btree/redo/tests.rs`). End to end, pass 2 of recovery, run alone after random batches under random freeze horizons, rebuilds every page the WAL names as the live pool held it (`redo_rebuilds_every_page_a_workload_changed_byte_for_byte`, `src/storage/recovery/tests.rs`) ([TS-09](transactions-and-recovery.md#ts-09-wal-and-group-commit) Records).
     - **Torn pages and the full-page rule** (TS-10). A leaf changed after a checkpoint, written in place and torn at 512-byte sectors by a crash, is rebuilt and every acknowledged commit is present; with the rule turned off (`TestPoints::no_fpi`, an ablation) the open fails on the torn page (`a_torn_page_after_a_checkpoint_needs_its_full_page_image`, `src/storage/recovery/tests.rs`). It runs in the lab directories when set, with real `sync_data`.
     - **Checkpoint order** (R3). The call log pins the order of [TS-11](transactions-and-recovery.md#ts-11-checkpoint): data `sync_data`, then the `CONTROL` write and its `sync_data`, then each recycling `rename` or `remove` with its `sync_dir`.
-    - **Seeds** (R5). Every seeded fault test draws a random seed unless the environment variable `LPG_SEED` is set, and prints the seed when it fails.
+    - **Seeds** (R5). Every seeded test draws from the seed chain of the Test framework (below) and prints a reproduce line when it fails. `LPG_SEED`, the earlier variable, is retired (rmp #107).
     - **Pause and fail points** (R10). Test-only points (`cfg(test)`) between the apply and the join of a commit, inside the checkpoint's revisit loop, and inside segment creation make interleavings deterministic. They replace sleeps and polling. A test installs a hook that runs at a named point.
       - In the code: `segment_created`, after a segment is created and its name is durable, and `before_close`, in the WAL writer after its health check and before it takes the commit latch to close a group (`TestPoints`, `src/storage/wal.rs:809-843`; run at `wal.rs:1061` and `wal.rs:1197`). Their first user is `audit_a_failed_capture_never_reaches_the_wal` (`src/tx/commit/tests.rs:709`).
       - `bulk_page`, in a bulk build after each page it writes, with no latch held (`src/storage/btree/bulk.rs:333`), and `batch_body`, in every logged write batch after its body has changed its pages and before its images are captured, with the commit latch held: a reader without the latch sees the batch half done there, and an error its hook returns makes the batch undo itself (`src/storage/btree/write.rs:443`).
@@ -108,6 +108,134 @@ related:
   - **Licences.** `cargo-deny` checks licences on every build of the dependency set.
   - **Performance.** The NFR-PERF-002 baseline (LDBC SNB Interactive and BI, micro-workloads; against Neo4j and Memgraph) runs on the reference hardware. Giant-graph efficiency is measured with the cache at 1 % and 10 % of the data (NFR-PERF-005, NFR-PERF-006). The M-LAYOUT harness is the starting point for the micro-workloads.
     - Sprint 3 defines the micro-workloads, each as a GQL text with its expected result, and checks their results. Their timing, and [unverified point 8](#unverified-points), move to Sprint 6 (user decision 2026-10-08, "Definir agora, medir no S6", rmp task #39).
+  - **Test framework** (sprint 9, rmp #97 to #112). Basis: the user's requirement of 2026-12-10 (sprint 9 UPDATE 94, DECISION 100) and NFR-VER-004. Design: sprint 9 FINDING 95, 96, 97 and 102, DECISION 98, 99 and 103. It follows Apache Lucene's test framework (`LuceneTestCase`), built on Carrot Search randomizedtesting, read at Lucene @ `3d903e3` and randomizedtesting @ `73e83d1` (both Apache-2.0); the concept map below names the origin of each part. Paths below starting with `L/` are under Lucene's `lucene/test-framework/src/java/org/apache/lucene/tests/`; paths starting with `R/` are under randomizedtesting's `randomized-runner/src/main/java/com/carrotsearch/randomizedtesting/`; other Lucene paths are relative to its repository root.
+    - **Principle.** One seed drives every random choice of a test: its inputs, environment, storage stack, faults and, under `shuttle`, its schedule. A failure prints its seed, and the seed reproduces the failure within the determinism scope below.
+    - **Place.** The `cfg(test)` module `src/test_support/` and its submodules. The tests are in-crate and use `pub(crate)` items, which a separate crate cannot reach.
+    - **Generator.** `rand::rngs::ChaCha8Rng` (`rand` 0.10.3, feature `chacha`; [dependencies.md](dependencies.md)), created with `SeedableRng::seed_from_u64`, whose output change rand_core treats as "a value-breaking change" (`rand_core-0.10.1/src/seedable_rng.rs:107-108`). Test code does not use `StdRng`: "any future library version may replace the algorithm" (`rand-0.10.3/src/rngs/std.rs:20`).
+    - **Seed chain** (`R/RandomizedRunner.java:352-374, 1449, 1698-1747`):
+
+      | Seed | Value |
+      |---|---|
+      | Root | `LPG_TEST_SEED`, else drawn from the operating system. |
+      | Test | root XOR `fmix64(murmur3(path))`. *path* is the libtest test name: the module path without the crate name, then the function name. |
+      | Iteration *i* | test XOR `fmix64(i)`. Iteration 0 runs on the test seed, since `fmix64(0)` = 0. |
+      | Stream | run seed XOR `fmix64(murmur3(label))`, for `ctx.stream(label)`. The run seed is the seed of the current iteration. |
+
+      - `fmix64` is MurmurHash3's 64-bit finaliser (`R/MurmurHash3.java:32-41`, `R/MixWithSuiteName.java:22-30`). `murmur3(text)` is the first 64-bit word of `MurmurHash3_x64_128` over the UTF-8 bytes, seed 0 (SMHasher `src/MurmurHash3.cpp`, public domain). `DefaultHasher` is never used.
+      - Each seed feeds `ChaCha8Rng::seed_from_u64`. `ctx.rng()` draws from the run seed.
+      - **Format.** Upper-case hexadecimal without leading zeros, printed as `ROOT:TEST` (`R/SeedUtils.java:32-70`). `LPG_TEST_SEED` accepts `ROOT` or `ROOT:TEST` in either case; with `ROOT:TEST`, `TEST` replaces the derived test seed. Any other text fails the test.
+    - **`TestContext`** (`src/test_support/random.rs`, rmp #98). Each test receives `&mut TestContext`. It is `!Send`, so it cannot be shared across threads.
+      - Draws: `rng()`; `stream(label)`; `at_least(n)`, uniform in [*n*·*m*, *n*·*m* + ⌊*n*·*m*/2⌋] with *m* = `LPG_TEST_MULTIPLIER`; `rarely()`, true with probability 1 %, 5 % when nightly; `usually()`, the negation of `rarely()`; `next_in(range)`; `pick(slice)`; `shuffle(slice)`; `fixed_seed(u64)`, which pins the test seed as randomizedtesting's `@Seed` does. Lucene's `rarely()` also adds *p*·ln *m* and caps the rate at 20 % (`L/util/LuceneTestCaseParent.java:1315-1320`); lpg does not.
+      - **Draw digest.** The context counts its draws and hashes them. With `LPG_TEST_DOUBLECHECK=1` the body runs twice on the same seed, and the test fails if the digests differ (Turso simulator `--doublecheck`).
+      - Lifecycle and factories: `temp_dir()`, `persistent_dir()` and `spawn(label, f)` (Lifecycle, below); `env()`, `new_storage()`, `new_engine()`, `new_database()` and `runtime()` (Environment, below).
+    - **`lpg_test!`**, a declarative macro. It expands to `#[test]` for a synchronous body, or to one test per tokio flavour (`current_thread`, `multi_thread`) for an async body, and passes `&mut TestContext`. It runs `LPG_TEST_ITERS` iterations. A test whose group is disabled returns at once and prints `SKIPPED <group>`.
+    - **Failure output**, printed by a drop guard of the test while it panics:
+      1. `REPRODUCE WITH: LPG_TEST_SEED=<ROOT:TEST> [non-default LPG_TEST_* values] cargo nextest run -p lpg -- --exact <path>`. `TEST` is the seed of the failing iteration, and the line omits `LPG_TEST_ITERS`, as Lucene's omits `tests.iters` (`L/util/TestEnvInfo.java:92-146`). nextest takes `--exact` among the arguments after `--` (<https://nexte.st/docs/running/>).
+      2. `NOTE: env …`: every choice of the environment, the storage stack and the wrappers (rmp #100 to #102).
+      3. `NOTE: <kernel> cpus=<n> rustc=<version> commit=<git HEAD>`.
+      4. When present: the workload step log (rmp #105) and the failing `shuttle` schedule (rmp #106).
+    - **Variables.** A switch is on when set to `1`.
+
+      | Variable | Default | Effect |
+      |---|---|---|
+      | `LPG_TEST_SEED` | drawn from the operating system | Root seed, `ROOT` or `ROOT:TEST`. |
+      | `LPG_TEST_ITERS` | 1 (`DEFAULT_ITERATIONS`, `R/RandomizedRunner.java:181`) | Iterations per test. |
+      | `LPG_TEST_MULTIPLIER` | 1; 2 when `LPG_TEST_NIGHTLY=1` (`L/util/LuceneTestCaseParent.java:263-269`) | *m* of `at_least`. |
+      | `LPG_TEST_NIGHTLY` | off | Group `nightly`; `rarely()` at 5 %. |
+      | `LPG_TEST_MONSTER` | off | Group `monster`. |
+      | `LPG_TEST_AWAITSFIX` | off | Group `awaitsfix`. |
+      | `LPG_TEST_DATASETS` | off | Group `datasets`: `1` runs the `quick` tier; `full` adds the `full` tier. |
+      | `LPG_TEST_VERBOSE` | off | `VerboseStorage` logs every call. |
+      | `LPG_TEST_LEAVE_TEMP` | off | `temp_dir()` is kept after the test, with its path printed. |
+      | `LPG_TEST_DOUBLECHECK` | off | Each body runs twice; the draw digests must be equal. |
+      | `LPG_TEST_STORAGE`, `LPG_TEST_CAP`, `LPG_TEST_TUNING`, `LPG_TEST_RUNTIME`, `LPG_TEST_ISOLATION` | chosen by `RandomEnv` | Pin the storage stack, the memory cap, `Tuning`, the tokio flavour and worker count, and the default isolation. |
+      | `LPG_TEST_CRANKY` | chosen by `RandomEnv` (`rarely` on) | Pins the cranky accountant's refusal rate. |
+      | `LPG_DATASETS_DIR` | `~/.cache/lpg/datasets` | Dataset cache, on persistent storage. |
+      | `LPG_LAB_EXT4`, `LPG_LAB_XFS` | unset | Persistent ext4 and XFS directories (Durability, above), used by `persistent_dir()`. |
+      | `NEXTEST` | set to `1` by nextest (<https://nexte.st/docs/configuration/env-vars/>) | Enables the descriptor check (Lifecycle, below). |
+      | `LPG_SEED` | retired | Replaced by `LPG_TEST_SEED` (rmp #107). |
+
+    - **Groups.** `nightly`, `monster`, `awaitsfix` and `datasets`, switched by their variables and off by default, as Lucene's `@Nightly`, `@Monster` and `@AwaitsFix` (`L/util/LuceneTestCase.java:137-169`). `monster` holds the scale runs (SNB SF1, DECISION 99), `awaitsfix` the tests of known open defects, and `datasets` the dataset suites. Dataset tiers are selected as Lucene selects its large `LineFileDocs` file, by a property: `LPG_TEST_DATASETS=1` runs the `quick` tier, `LPG_TEST_DATASETS=full` adds the `full` tier, and the `monster` tier also needs `LPG_TEST_MONSTER=1` (sprint 9 DECISION 130). The maximum failure count and timeouts are nextest's `--max-fail` and `slow-timeout`.
+    - **Lifecycle** (rmp #99; `L/util/LuceneTestCase.java:338-504`, `L/util/TemporaryFilesSupplier.java:208`; sprint 9 DECISION 130).
+      - `ctx.temp_dir()`: `/tmp/lpgram/<test>-<seed>`, **always removed** at the end of the test, after a failure too (user decision 2026-12-11, `CLAUDE.md` "RAM space discipline"); `LPG_TEST_LEAVE_TEMP=1` keeps it and prints its path. The evidence of a failure comes from re-running its seed. Lucene keeps temporary files after a failure (`TemporaryFilesSupplier.after`); lpg does not.
+      - `ctx.persistent_dir()`: a directory under `LPG_LAB_EXT4` or `LPG_LAB_XFS`, for a test that needs a real `fsync`. When neither is set, the test prints `SKIPPED persistent-storage` and returns, as a disabled group does (Lucene's `assumeTrue`).
+      - `ctx.spawn(label, f)`: a thread with its own `ctx.stream(label)`, joined at the end of the test. Its panic fails the test and names the label (`R/RandomizedRunner.java:124`).
+      - End-of-test checks, each failing the test with its own message: no thread the test started is alive (`test_support::thread_names`); no `Database` opened through the framework is open; the memory accountant of each framework engine is at zero; `tmp/` of each framework database holds no spill file; under nextest only (`NEXTEST` set, one process per test), the open descriptors in `/proc/self/fd` equal those at the start.
+    - **Environment** (rmp #100). `RandomEnv` is drawn once per test from `ctx.stream("env")`, with `usually()` for common values and `rarely()` for extreme ones.
+      - Choices: the storage stack (below); the memory cap, from the engine's minimum to a large value; `Tuning` (`checkpoint_commits`, `checkpoint_wal_bytes`, `checkpoint_interval`, `gc_interval`; `src/storage/engine.rs`); the spill quota override (`EngineCore::spill_quota_override`, rmp #86) when present; the tokio flavour and worker count; the default isolation (`Isolation::Serializable` or `Snapshot`); the algorithm `concurrency`; the asserting and cranky wrappers (below); *K* ingestion sessions (Datasets, below); *W* writers and *R* readers (Concurrent harness, below).
+      - Overrides: the `LPG_TEST_*` pins of the table above; a non-default override joins the reproduce command. `ctx.env().suppress(...)` excludes a choice, as `@SuppressCodecs` does.
+      - Factories: `ctx.new_storage()`, `ctx.new_engine()`, `ctx.new_database()` (create and open, owner `test_support::OWNER`) and `ctx.runtime()`. Every handle is registered for the lifecycle checks and the check on close.
+    - **Storage stack** (rmp #101, `src/test_support/storage/`). `FaultStorage`, without faults unless a test sets them, is always the top layer of a framework stack, so the check on close can crash every framework database, as Lucene's `newDirectory()` always returns a `MockDirectoryWrapper` (sprint 9 DECISION 130). `RandomEnv` picks the base (`FsStorage` or `NoFlush`) and adds each wrapper below usually and leaves it out rarely, and prints the stack in `NOTE: env`.
+      - `AssertingStorage` checks the contracts documented on `Storage` and `StorageFile` (`src/storage/mod.rs`): `list` returns sorted names; `read_at` returns fewer bytes only at end of file; `open` fails with `NotFound`, `create` and `rename_noreplace` with `AlreadyExists`; `create_dir` is used only for a database's `tmp/`; a `try_lock` guard releases on drop. A violation panics with the call log.
+      - `HandleTrackingStorage` records each open handle with its creation backtrace, fails the test if one is open at its end, and refuses more than 2 048 open handles (`HandleLimitFS`).
+      - `ExtrasStorage` adds files and a directory, with names the crate never creates, to each directory created; [TS-05](storage.md#ts-05-files-and-pages) Leftovers says the crate never removes them.
+      - `VerboseStorage` logs every call when `LPG_TEST_VERBOSE=1`.
+      - `FaultStorage` (Durability, above) draws from a `ctx.stream` instead of `StdRng`, and adds a seeded EIO rate on `read_at`, `write_at` and `sync_data`, and a separate rate on `open` and `create`, beside the *n*-th-call faults. Both rates are 0 unless a test sets them, as in Lucene, where `testRandomExceptions` sets 0.001 and 0.02 (`L/index/BaseIndexFileFormatTestCase.java:630, 650`).
+    - **Asserting and cranky wrappers** (rmp #102), all `cfg(test)` and reported in `NOTE: env`.
+      - `AssertingOperator`, around each operator built by `ops::build` when `RandomEnv` enables it (usually): a returned batch is never empty, and `reset` restarts from the beginning. Further rules apply only where the operator module documents them.
+      - Scan checks on `scan_prefix`, `scan_prefix_stamped`, `scan_prefix_all`, `scan_range_stamped` and `scan_range_visible`: keys strictly increase and lie inside the requested bounds; at most one visible entry per base key where [TS-06](storage.md#ts-06-graph-layout) Scans requires it.
+      - Cranky accountant: a seeded refusal rate for reservations, enabled rarely by `RandomEnv`; a refused reservation takes the existing 51N72 path.
+    - **Generators** (rmp #103, `src/test_support/gen/`). Each takes `&mut ChaCha8Rng` and is a pure function of its state: no global state, and no output order taken from `HashMap` iteration.
+      - Values and properties (moved from `src/test_support/values.rs` with unchanged coverage); names of labels, edge types and property keys, Unicode and reserved-word-like names included; graphs with uniform and Zipf degrees, self-loops, parallel edges, every orientation and mixed property types (from `src/lab/generator.rs`); index and constraint schemas (`IndexKind`, `ConstraintKind`); semantic GQL statements over a known schema, with their expected effect on the model (as Turso's `sql_generation/`); import files in each `Format` (CSV, JSON Lines, GraphML, dump), with seeded invalid records; B+tree keys and values with shared prefixes, up to the key limit.
+    - **Conformance suites** (rmp #104, `src/test_support/conformance/`). One suite per contract, instantiated for every implementation.
+      - `storage_conformance!(name, factory)`: every documented behaviour of `Storage` and `StorageFile` (error kinds, sorted `list`, short reads only at end of file, `set_len` zero-extension, `reserve`, `rename` replacing, `rename_noreplace` refusing atomically, `try_lock` exclusivity, `available_space`), plus seeded operation sequences checked against an in-memory model of files. Instantiated for `FsStorage`, `NoFlush`, `FaultStorage` and each wrapper.
+      - `format_conformance!(name, format)`: a generated graph is exported and imported, transactionally and by fast load, and equals the source (labels, types, properties, value types, floats by bits); seeded invalid records follow `OnInvalid`. Instantiated for each `Format`.
+      - `random_io_errors!(name, workload)`: commits, a checkpoint, an index build, a backup and an import, each over `FaultStorage` with a seeded error rate. Every error surfaces as its documented GQLSTATUS; after a reopen the integrity check passes and the state follows the oracle of both sweeps (Durability, above).
+    - **Workload driver** (rmp #105).
+      - `GraphModel` (`src/test_support/model.rs`): an in-memory graph with labels, types, properties, indexes and constraints that applies the GQL semantics of each generated statement; the reference.
+      - `RandomGraphWorkload` (`src/test_support/workload.rs`) drives a framework database through `Database`, `Session` and `Transaction` with seeded steps: generated statements, commit or rollback, explicit transactions under both isolations, index and constraint DDL, transactional imports, checkpoint triggers (small `Tuning`), close and reopen, backup and restore, and migration when available. A step log is printed on failure.
+      - Oracle after each step class: query results equal the model's; after a reopen, a full scan of every graph equals the model (labels, types, properties, value types, floats by bits).
+      - **Check on close**, for every framework database at the end of each test, without the test asking for it: a crash through `FaultStorage` in a seeded crash mode, a reopen, `check_integrity`, and the state equal to the model after a prefix of the acknowledged commits that includes all of them.
+    - **Concurrent harness** (rmp #106, `src/test_support/concurrent.rs`). `ConcurrentWorkload` runs *W* writer and *R* reader sessions, checkpoints, garbage-collection wake-ups, a backup and a transactional import, each on `ctx.spawn(label)`.
+      - Invariants at the end: the Elle check of the recorded list-append and rw-register history for the isolation used (Isolation, above); no read sees an uncommitted or aborted write; the final state equals the model replayed in commit order; `check_integrity` passes; the lifecycle checks pass.
+      - Under `--cfg shuttle` the same harness runs in `shuttle::check_random_with_seed(f, seed, iterations)` with the seed from the context, and a failing schedule is printed for `shuttle::replay` (`shuttle-schedulers-0.1.1/src/check.rs:45, 96`).
+      - `.config/stress-copies.sh` passes one `LPG_TEST_SEED` per copy.
+    - **Determinism scope.**
+      - Single-threaded code: exact. The same seed gives the same draws, environment and result.
+      - Real threads: each thread's draws are exact, since each has its own stream; the schedule is not, so a failure that depends on the interleaving may not reproduce from the seed.
+      - Schedules are exact only under `shuttle` with a seed (`check_random_with_seed`, `replay`); `shuttle` "is not sound" (Crates, below).
+      - `LPG_TEST_DOUBLECHECK=1` detects draws that depend on anything other than the seed, such as `HashMap` iteration order. The determinism audit (rmp #112) runs the whole suite with it and one fixed `LPG_TEST_SEED`; each difference is fixed, or, for threads outside `shuttle`, its non-exact part is named in an rmp `NOTE`.
+    - **Migration** (rmp #107). Every test-code site of `StdRng`, `rand::random`, `test_support::seed`, `LPG_SEED`, `thread_rng` and `rand::rng()` moves to `lpg_test!` with `ctx.rng()` or `ctx.stream(label)`, its directories to `temp_dir()` or `persistent_dir()`, and its databases to the factories where the test does not pin its configuration. A test whose assertions need a specific seed keeps it with `ctx.fixed_seed(...)`, or raises its loop with `at_least` until the assertion holds for every seed. `test_support::seed()` and every `LPG_SEED` reference are removed: **`LPG_SEED` is retired**. Production code is out of scope (`src/ops/bulk/files.rs` uses `rand::random` for a temporary name).
+    - **Datasets** (rmp #108 to #111; DECISION 99 and 103).
+      - **Repository rule** (user, 2026-12-10). No dataset content lives in the repository: no data files, samples, extracts, converted files, expected outputs or reports of record-level data. The repository holds only the catalogue and the code. `.gitignore` entries and a check in `.config/gates.sh` fail the gates if a file under the repository matches a catalogue name or lies in a `datasets/` directory and is not the catalogue.
+      - **Catalogue** `tests/datasets/catalogue.json`, metadata only. Per file: name, dataset, tier (`quick`, `full`, `monster`), URL, checksum (SHA-1 from the dados.gov.pt API for Portal BASE; SHA-256 pinned at the first verified fetch for LDBC), size as measured at that fetch, licence, source page.
+      - **Cache.** `LPG_DATASETS_DIR`, never under the repository and never in `/tmp/lpgram`. `.config/datasets.sh fetch <dataset> [tier]` downloads in parallel with `curl` (neutral User-Agent, no personal data, resume), checks the checksum, and fetches a corrupted file again.
+      - **Parallel preparation** (`src/test_support/datasets/`). Decompression and conversion to lpg's CSV import format ([TS-26](operations.md#ts-26-backup-restore-import-and-export)) run on a thread pool, one job per source file. Outputs are cached by catalogue checksum and reused; the merge is deterministic (sorted, deduplicated by key).
+      - **Bulk path.** One `ImportRequest` with `ImportMode::FastLoad` into an empty graph.
+      - **Parallel path.** *K* sessions import disjoint partitions with `ImportMode::Transactional` at once, nodes before the edges that need them, and retry a partition on a serialization conflict. lpg's importer stays single-threaded; making it parallel is a product change outside sprint 9.
+      - **Equivalence oracle.** Both paths give the same node and edge counts per label and type, and the same content digest over every element sorted by key.
+      - **Runs.** A dataset test without its files fails and prints the fetch command; the default run prints `SKIPPED datasets`. Database files go to `temp_dir()` for the `quick` tier and to `persistent_dir()` for `full` and `monster`; each run measures and reports its peak space. Conclusions go to `LPG_DATASETS_DIR/reports/`; only aggregate figures go to rmp comments.
+      - **Licences.** Portal BASE is `other-pd`. The LDBC data pages state no licence (unverified), so LDBC files are fetched for local tests only and never redistributed.
+
+      | Suite | Tiers | Oracle | Checks |
+      |---|---|---|---|
+      | Portal BASE, IMPIC (rmp #109) | `quick`: contracts of 2012; `full`: contracts 2012 to 2026, announcements, modifications, entities | A second pass over the raw JSON with `serde_json`, sharing no code with the converter: counts per label and type; contracts and summed `precoContratual` per contracting entity, awardee, CPV division and NUTS; contracts per procedure type and year; the awardees' degree distribution. | Both ingestion paths equal; every oracle figure equals a GQL query's result (floats by bits where both sum in the same order, else exact decimal text); WCC, degree and PageRank on the awardee co-award projection (`src/test_support/algo.rs`); the check on close. |
+      | LDBC SNB Interactive v1 (rmp #110) | `quick`: SF0.1 and the validation archive; `monster`: SF1 | `validation_params-sf0.1.csv`, produced with the Neo4j reference implementation (R-LDBCI `README.md` "Validation parameters"). | Replay in file order: each update runs, each read is compared (integers exact, floats by the reference's rounding, lists in order); the first mismatch prints its line, operation, expected and actual results and the reproduce line. SF1: both ingestion paths, and the read-only queries give the same results twice, on persistent storage. |
+      | LDBC Graphalytics (rmp #111) | `quick`: `example-{directed,undirected}`, `test-{bfs,cdlp,pr,lcc,wcc,sssp}-{directed,undirected}`; `full`: wiki-Talk, kgs, dota-league | Published reference outputs: exact for BFS and CDLP, equivalence for WCC, epsilon 10⁻⁴ for PR, LCC and SSSP (ldbc_graphalytics_docs @ `c0f8927` `tex/definition.tex:463-467`). | A definition audit per kernel first; each matching kernel is compared per vertex at `concurrency` 1 and at the `RandomEnv` value, SSSP on the small graphs, kgs and dota-league; a non-matching kernel is recorded with its measured difference and no test is weakened. `full` runs use the disk projection when present, a memory cap below its size, and persistent storage. |
+
+    - **Run profiles** (rmp #112, `.config/`): `nightly` (`LPG_TEST_NIGHTLY=1`, multiplier 2); `beast.sh <filter> <n>`, *n* runs with *n* root seeds or *n* runs of one seed, as Lucene's `beast` task with `tests.dups` (`help/tests.md:102-139`); `datasets` (fetch, then `LPG_TEST_DATASETS=1`). `.config/gates.sh` exports one random `LPG_TEST_SEED` per run, prints it, and runs the dataset guard. The stress profile (`cargo nextest run -p lpg --profile stress`) runs the concurrent harness.
+    - **Coverage audit** (rmp #112). A matrix maps every module under `src/` (`storage::*`, `tx::*`, `catalog`, `index`, `types`, `query::*`, `algo`, `ops::*`, `api`, `auth`, `obs`, `proc`, `gqlstatus`) to its framework entry points (generator, factory, wrapper, suite) and to at least one framework-driven test; a module with none gets a randomised test through the framework. Combined use is covered by the workload driver, the concurrent harness and the three dataset suites. rmp #112 adds the matrix and the final commands to this item.
+    - **Concept map.** Rows 1 to 11 are the parts of DECISION 98's concept map; rows 12 to 16 give the origin of the other parts.
+
+      | # | Lucene or randomizedtesting concept | Path | lpg part | Source |
+      |---|---|---|---|---|
+      | 1 | `random()`, `atLeast`, `rarely`, `usually` | `L/util/LuceneTestCaseParent.java:376, 1299-1330` | `TestContext` | DECISION 98 |
+      | 2 | Reproduce line and `NOTE:` lines | `L/util/RunListenerPrintReproduceInfo.java`, `L/util/TestEnvInfo.java` | Failure output of the drop guard | DECISION 98 |
+      | 3 | `SetupAndRestoreStaticEnv`, `newIndexWriterConfig` | `L/util/SetupAndRestoreStaticEnv.java`, `L/util/LuceneTestCaseParent.java:1698` | `RandomEnv` and the factories | DECISION 98 |
+      | 4 | `MockDirectoryWrapper`, `mockfile/*` | `L/store/MockDirectoryWrapper.java`; `L/mockfile/ExtrasFS.java`, `LeakFS.java`, `HandleLimitFS.java`, `HandleTrackingFS.java`, `VerboseFS.java`, `DisableFsyncFS.java` | Storage stack over `FaultStorage`; `NoFlush` stands for `DisableFsyncFS` | DECISION 98 |
+      | 5 | Check on close | `L/store/MockDirectoryWrapper.java:855-1001` (`close`) | Crash, reopen, `check_integrity`, model comparison | DECISION 98 |
+      | 6 | Asserting and cranky components | `L/codecs/asserting/`, `L/codecs/cranky/`, `L/index/AssertingLeafReader.java`, `L/search/AssertingScorer.java` | `AssertingOperator`, scan checks, cranky accountant | DECISION 98 |
+      | 7 | `RandomIndexWriter` | `L/index/RandomIndexWriter.java` | `RandomGraphWorkload` with `GraphModel` | DECISION 98 |
+      | 8 | `Base*TestCase` | `L/index/BaseIndexFileFormatTestCase.java`, `L/store/BaseDirectoryTestCase.java` | `storage_conformance!`, `format_conformance!`, `random_io_errors!` | DECISION 98 |
+      | 9 | `ThreadedIndexingAndSearchingTestCase` | `L/index/ThreadedIndexingAndSearchingTestCase.java` | `ConcurrentWorkload` | DECISION 98 |
+      | 10 | `LineFileDocs` | `L/util/LineFileDocs.java` | Dataset harness | DECISION 98 |
+      | 11 | `beast`, `tests.iters` | `help/tests.md:102-139`, `build-tools/build-infra/src/main/java/org/apache/lucene/gradle/plugins/java/TestsBeastingPlugin.java` | `LPG_TEST_ITERS`, `.config/beast.sh` | DECISION 98 |
+      | 12 | Seed chain, seed format, `@Seed` | `R/RandomizedRunner.java`, `R/MurmurHash3.java`, `R/SeedUtils.java`, `R/annotations/Seed.java` | Seed chain, `LPG_TEST_SEED`, `fixed_seed` | DECISION 98, rmp #98 |
+      | 13 | `@Nightly`, `@Monster`, `@AwaitsFix`, `tests.multiplier` | `L/util/LuceneTestCase.java:137-169`, `L/util/LuceneTestCaseParent.java:231-269` | Groups, `LPG_TEST_MULTIPLIER` | rmp #98 |
+      | 14 | Rule chain, temporary files, thread-leak control | `L/util/LuceneTestCase.java:338-504`, `L/util/TemporaryFilesSupplier.java`, `R/ThreadLeakControl.java` | Lifecycle rules; the temporary directory is removed after a failure too | rmp #99 |
+      | 15 | `TestUtil` random values | `L/util/TestUtil.java` | Generators | rmp #103 |
+      | 16 | `CheckHits` | `L/search/CheckHits.java` | Model oracle | rmp #105 |
+
 - **Satisfies**: NFR-VER-001, NFR-VER-002, NFR-VER-003, NFR-VER-004, NFR-VER-005, NFR-PLAT-004, NFR-DEP-002, FR-GQL-002, FR-LIM-003, NFR-PERF-002, NFR-PERF-005, NFR-PERF-006.
 - **Evidence**:
   - SQLite simulates OS crashes and power failure in a test VFS (R-SQLITE `src/test6.c`).
@@ -128,6 +256,7 @@ related:
   - Test order and heavy tests. nextest runs tests of higher `priority` first (`site/src/docs/configuration/test-priorities.md`), limits a test group's concurrency with `max-threads` (`test-groups.md`), and lets a test count as several threads with `threads-required` (`threads-required.md`), at nextest @ `b5e6fca`; `--partition` splits a run across machines and does not apply to one host. SQLite's test runner gives slow and very slow scripts a higher priority and runs its jobs on as many processes as there are cores (R-LIBSQL @ `d6c75af` `libsql-sqlite3/test/testrunner.tcl:165-200, 1026-1028`). Turso runs `loom` and `shuttle` in their own nextest profiles with one test thread each (R-TURSO @ `be5bab8` `.config/nextest.toml`).
   - The opengql grammar ships 14 sample files (M-QE §Q9).
   - neo4rs offers Bolt 4.x only ([S37]).
+  - Test framework: the study of Lucene @ `3d903e3` and randomizedtesting @ `73e83d1` (sprint 9 FINDING 95), the gap analysis of lpg (FINDING 96), and the dataset sources verified on 2026-12-10 (FINDING 97, 102); the paths read are in the Test framework's concept map.
 - **Crates**:
   - `antlr4rust` 0.6.0: dev dependency of the oracle crate.
   - `loom` 0.7.2 (MIT, 68.6 M downloads): dev dependency.
@@ -135,6 +264,7 @@ related:
   - `tempfile` 3.27.0: dev dependency.
   - `allocation-counter` 0.8.1 (MIT/Apache-2.0, no dependencies): dev dependency. It replaces the test binary's global allocator with one that counts allocations per thread; `measure` reports only the calling thread's (crate documentation, `src/lib.rs:137-138`), so background threads do not disturb it. A counting allocator of the crate's own needs `unsafe impl GlobalAlloc`, which `#![forbid(unsafe_code)]` rules out (DECISION 209 on rmp task #32).
   - Cucumber runners: not used, since a small runner suffices.
+  - Test framework: no new crate. `rand` 0.10.3 (`ChaCha8Rng`) and `shuttle` 0.9.5 (`check_random_with_seed` and `replay`, re-exported from `shuttle-schedulers` 0.1.1) are already in the dependency set.
 - **Rejected**:
   - Power-loss tests that need root (device-mapper targets) and loop mounts: the reference machine has no root access ([M-LAYOUT](../evidence/layout-bench/results.md) "Method"); the fault-injecting storage covers torn and lost writes without privileges.
   - Generating test sentences with grammarinator: it is a Python tool, while the generator is written in lpg (above), ported from gql-compat's grammar walk (rmp task #36); grammarinator is studied only. Its licence is BSD-3-Clause (`LICENSE.rst` @ `3a6a745`), not the `NOASSERTION` that the GitHub API reports (M-QE §Q9).
@@ -143,6 +273,11 @@ related:
   - An in-memory `Storage` or tmpfs for speed: 35 durability tests took 3.05 s on ext4 against 3.11 s on tmpfs (P-TEST §5.2).
   - TLA+ models of the WAL now: Turso's do not model process crashes (R-TURSO `tlaplus/multiprocess/MultiprocessWal.tla:38-40`); the sweeps above cover lpg's crash paths.
   - Antithesis: a commercial service.
+  - Test framework (DECISION 98): `proptest` or `quickcheck` as the base, a new dependency built on per-input strategies, while Lucene randomises the whole environment from one seed; a proc-macro test attribute, which brings `syn`; a custom harness (`harness = false`), which loses libtest and nextest filtering; re-implementing the maximum failure count and timeouts, which nextest has; shrinking, which Lucene does not have, since the seed reproduces the failure.
+  - Porting Lucene's `ShuffleFS`: `Storage::list` returns sorted names, so a shuffled listing breaks the contract; `AssertingStorage` checks the order instead (rmp #101).
+  - A committed dataset sample for the default run: superseded by the repository rule (DECISION 99).
+  - Keeping a test's temporary directory after a failure, as Lucene does, or moving it to disk: `CLAUDE.md` "RAM space discipline" requires its removal (user decision 2026-12-11, sprint 9 DECISION 130).
+  - Other datasets (DECISION 99): LDBC SNB SF1 and larger outside the `monster` tier (the same queries on 12 times the data); Graphalytics cit-Patents (no kernel beyond wiki-Talk's); SNB BI SF1 (no reference outputs listed); OpenFlights (ODbL share-alike, no oracle); ICIJ Offshore Leaks (no oracle); Neo4j Movies and Northwind (too small).
 
 ## Unverified points
 
