@@ -32,7 +32,7 @@ pub(crate) mod jsonl;
 pub(crate) mod model;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::path::PathBuf;
 

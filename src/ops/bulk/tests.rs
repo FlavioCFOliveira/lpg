@@ -22,20 +22,20 @@ mod framework;
 mod import_spill;
 
 /// Every request is allowed.
-fn allow(_: &[crate::auth::Request]) -> Result<(), Error> {
+pub(crate) fn allow(_: &[crate::auth::Request]) -> Result<(), Error> {
     Ok(())
 }
 
 /// A directory for export and report files inside the test's database
 /// directory (graph data files, CLAUDE.md).
-fn files_dir(d: &tempfile::TempDir, name: &str) -> PathBuf {
+pub(crate) fn files_dir(d: &tempfile::TempDir, name: &str) -> PathBuf {
     let p = d.path().join(name);
     std::fs::create_dir_all(&p).unwrap();
     p
 }
 
 /// Creates graph `name` in the default schema.
-fn new_graph(e: &Engine, name: &str) -> u64 {
+pub(crate) fn new_graph(e: &Engine, name: &str) -> u64 {
     let mut tx = e.begin(Isolation::Serializable).unwrap();
     let id = tx
         .create_graph(DEFAULT_SCHEMA_ID, name, OWNER, None)
@@ -45,7 +45,7 @@ fn new_graph(e: &Engine, name: &str) -> u64 {
 }
 
 /// Writes the generated graph into graph `graph` in one transaction.
-fn load_generated(e: &Engine, graph: u64, nodes: &[GenNode], edges: &[GenEdge]) {
+pub(crate) fn load_generated(e: &Engine, graph: u64, nodes: &[GenNode], edges: &[GenEdge]) {
     let mut tx = e.begin(Isolation::Serializable).unwrap();
     let g = tx.graph(graph).unwrap();
     let props = |p: &[(String, Value)]| -> Vec<(u64, Value)> {
@@ -80,16 +80,16 @@ fn load_generated(e: &Engine, graph: u64, nodes: &[GenNode], edges: &[GenEdge]) 
 /// `uid` with its sorted labels and properties; each edge by its `eid`
 /// with the `uid`s of its endpoints, its type and properties.
 #[derive(Debug)]
-struct Content {
-    nodes: Vec<NodeContent>,
-    edges: Vec<EdgeContent>,
-    ids: Vec<u64>,
+pub(crate) struct Content {
+    pub(crate) nodes: Vec<NodeContent>,
+    pub(crate) edges: Vec<EdgeContent>,
+    pub(crate) ids: Vec<u64>,
 }
 
 /// A node's `uid`, sorted labels and sorted properties.
-type NodeContent = (i64, Vec<String>, Vec<(String, Value)>);
+pub(crate) type NodeContent = (i64, Vec<String>, Vec<(String, Value)>);
 /// An edge's `eid`, its endpoints' `uid`s, type and sorted properties.
-type EdgeContent = (i64, i64, i64, String, Vec<(String, Value)>);
+pub(crate) type EdgeContent = (i64, i64, i64, String, Vec<(String, Value)>);
 
 fn uid(props: &[(String, Value)], key: &str) -> i64 {
     match props.iter().find(|(k, _)| k == key) {
@@ -98,7 +98,7 @@ fn uid(props: &[(String, Value)], key: &str) -> i64 {
     }
 }
 
-fn content(e: &Engine, graph: u64) -> Content {
+pub(crate) fn content(e: &Engine, graph: u64) -> Content {
     let mut tx = e.begin(Isolation::Snapshot).unwrap();
     let g = tx.graph(graph).unwrap();
     let mut nodes = Vec::new();
@@ -137,7 +137,7 @@ fn content(e: &Engine, graph: u64) -> Content {
     Content { nodes, edges, ids }
 }
 
-fn same_props(a: &[(String, Value)], b: &[(String, Value)]) -> bool {
+pub(crate) fn same_props(a: &[(String, Value)], b: &[(String, Value)]) -> bool {
     a.len() == b.len()
         && a.iter()
             .zip(b)
@@ -147,13 +147,13 @@ fn same_props(a: &[(String, Value)], b: &[(String, Value)]) -> bool {
 /// The two graphs hold the same nodes, edges, labels and property values,
 /// floats bit-equal (NaN for NaN), and share no element identifier
 /// (FR-IMP-005).
-fn assert_same(a: &Content, b: &Content, what: &str) {
+pub(crate) fn assert_same(a: &Content, b: &Content, what: &str) {
     assert_same_in(a, b, what, true);
 }
 
 /// [`assert_same`]; the identifiers are compared only with `same_db`, for
 /// two graphs of one database.
-fn assert_same_in(a: &Content, b: &Content, what: &str, same_db: bool) {
+pub(crate) fn assert_same_in(a: &Content, b: &Content, what: &str, same_db: bool) {
     assert_eq!(a.nodes.len(), b.nodes.len(), "{what}: node count");
     assert_eq!(a.edges.len(), b.edges.len(), "{what}: edge count");
     for (x, y) in a.nodes.iter().zip(&b.nodes) {
@@ -184,7 +184,13 @@ fn assert_same_in(a: &Content, b: &Content, what: &str, same_db: bool) {
 
 /// Exports graph `graph` to `format` in `dir`, as files named after
 /// `stem`; returns the file names.
-fn export_graph(e: &Engine, graph: u64, format: Format, dir: &Path, stem: &str) -> Vec<String> {
+pub(crate) fn export_graph(
+    e: &Engine,
+    graph: u64,
+    format: Format,
+    dir: &Path,
+    stem: &str,
+) -> Vec<String> {
     let names: Vec<String> = match format {
         Format::Csv => vec![format!("{stem}-nodes.csv"), format!("{stem}-edges.csv")],
         Format::JsonLines => vec![format!("{stem}.jsonl")],
@@ -199,7 +205,7 @@ fn export_graph(e: &Engine, graph: u64, format: Format, dir: &Path, stem: &str) 
 
 /// The request importing the files `names` of `format` from `dir` into
 /// the graph at `path`.
-fn request(
+pub(crate) fn request(
     format: Format,
     path: &str,
     dir: &Path,
@@ -225,12 +231,12 @@ fn request(
 }
 
 /// Imports with `req`.
-fn import(e: &Engine, req: &ImportRequest) -> Result<ImportSummary, Error> {
+pub(crate) fn import(e: &Engine, req: &ImportRequest) -> Result<ImportSummary, Error> {
     import::run(e, req, OWNER, None, &allow)
 }
 
 /// The lines of report `name` in `dir`.
-fn report_lines(dir: &Path, name: &str) -> Vec<serde_json::Value> {
+pub(crate) fn report_lines(dir: &Path, name: &str) -> Vec<serde_json::Value> {
     std::fs::read_to_string(dir.join(name))
         .unwrap()
         .lines()
@@ -238,7 +244,7 @@ fn report_lines(dir: &Path, name: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
-fn assert_intact(e: &Engine, what: &str) {
+pub(crate) fn assert_intact(e: &Engine, what: &str) {
     let p = e.check_integrity().unwrap();
     assert!(p.is_empty(), "{what}: {p:?}");
 }

@@ -1,9 +1,9 @@
 use rand::SeedableRng;
-use rand::rngs::StdRng;
+use rand::rngs::ChaCha8Rng;
 
 use super::*;
+use crate::test_support::r#gen::values::{offset_zoned, point, random_value, zoned};
 use crate::test_support::seed;
-use crate::test_support::values::{offset_zoned, point, random_value, zoned};
 use crate::types::{DayToSecond, Srid, ZonedTime};
 use jiff::civil::{Date, DateTime, Time};
 
@@ -313,7 +313,7 @@ fn type_names_are_case_sensitive_and_annotations_split_at_the_first_colon() {
 #[test]
 fn every_generated_value_round_trips_through_its_lexical_form() {
     for s in [1, seed()] {
-        let mut rng = StdRng::seed_from_u64(s);
+        let mut rng = ChaCha8Rng::seed_from_u64(s);
         for _ in 0..50_000 {
             let v = random_value(&mut rng, 0);
             let t = TypeName::of(&v);

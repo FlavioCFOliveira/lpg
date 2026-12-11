@@ -12,9 +12,10 @@
 //! - `read_at` returns fewer bytes than asked only at the end of the file
 //!   ([`StorageFile::read_at`]).
 //! - `open` of a missing file fails with `NotFound` ([`Storage::open`]).
-//! - `create` of an existing file and `rename_noreplace` onto an existing
-//!   name fail with `AlreadyExists` ([`Storage::create`],
-//!   [`Storage::rename_noreplace`]), so neither ever replaces a file.
+//! - `create` of an existing file and `rename_noreplace` of an existing
+//!   file onto an existing name fail with `AlreadyExists`
+//!   ([`Storage::create`], [`Storage::rename_noreplace`]), so neither ever
+//!   replaces a file.
 //! - `create_dir` is used only for a database's `tmp/`
 //!   ([`Storage::create_dir`]).
 //! - A `try_lock` guard releases the lock when dropped
@@ -226,6 +227,11 @@ impl Storage for AssertingStorage {
         s.record("rename_noreplace", from, [0; 2]);
         s.record("rename_noreplace to", to, [0; 2]);
         let existed = s.exists(to);
+        // With the source missing as well, the contract does not say which
+        // error comes first; `FsStorage` reports `NotFound` (the kernel
+        // looks the source up first), so only a present source must give
+        // `AlreadyExists` (found by `storage_conformance!`, rmp #104).
+        let source = s.exists(from);
         let r = s.inner.rename_noreplace(from, to);
         match &r {
             Ok(()) if existed => {
@@ -242,6 +248,7 @@ impl Storage for AssertingStorage {
             }
             Err(e)
                 if existed
+                    && source
                     && !matches!(
                         e.kind(),
                         io::ErrorKind::AlreadyExists | io::ErrorKind::Unsupported

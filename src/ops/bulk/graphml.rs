@@ -159,12 +159,12 @@ fn labels_text(labels: &[String]) -> String {
 
 /// Writes a GraphML document: its keys, then nodes and edges.
 pub(crate) struct GraphWriter<'w> {
-    w: &'w mut Writer,
+    w: &'w mut dyn Write,
     node_keys: BTreeMap<String, (String, KeyKind)>,
     edge_keys: BTreeMap<String, (String, KeyKind)>,
 }
 
-fn put(w: &mut Writer, s: &str) -> Result<(), Error> {
+fn put(w: &mut dyn Write, s: &str) -> Result<(), Error> {
     w.write_all(s.as_bytes()).map_err(io_error)
 }
 
@@ -174,7 +174,9 @@ impl<'w> GraphWriter<'w> {
     /// # Errors
     ///
     /// 22N11 for a property name XML cannot hold; I/O errors.
-    pub(crate) fn start(w: &'w mut Writer, a: &Analysis) -> Result<GraphWriter<'w>, Error> {
+    /// It writes to any [`Write`]: an export's file, or the bytes
+    /// of a generated import file (`src/test_support/gen/import.rs`).
+    pub(crate) fn start(w: &'w mut dyn Write, a: &Analysis) -> Result<GraphWriter<'w>, Error> {
         put(
             w,
             &format!(
@@ -185,7 +187,7 @@ impl<'w> GraphWriter<'w> {
             ),
         )?;
         let mut n = 0usize;
-        let mut keys = |props: &BTreeMap<String, Seen>, domain: &str, w: &mut Writer| {
+        let mut keys = |props: &BTreeMap<String, Seen>, domain: &str, w: &mut dyn Write| {
             let mut out = BTreeMap::new();
             for (name, seen) in props {
                 check_name("property name", name)?;

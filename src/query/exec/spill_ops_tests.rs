@@ -12,7 +12,7 @@
 
 use std::path::Path;
 
-use rand::rngs::StdRng;
+use rand::rngs::ChaCha8Rng;
 use rand::{RngExt, SeedableRng};
 
 use super::ops::spy;
@@ -30,7 +30,7 @@ use crate::storage::engine::Engine;
 use crate::storage::fault::{Fault, FaultStorage, Kind};
 use crate::storage::spill::TMP;
 use crate::sync::Arc;
-use crate::test_support::values::random_value;
+use crate::test_support::r#gen::values::random_value;
 use crate::test_support::{OWNER, graph_dir, seed};
 use crate::tx::Isolation;
 use crate::tx::tests::db_with_cap;
@@ -255,7 +255,7 @@ mod support_spill {
 /// The values of the sort tests: every type, the codec's edge values
 /// (NaN patterns, −0.0, subnormals, nested lists and records), seeded
 /// random values with frequent ties, and NULLs.
-fn sort_rows(rng: &mut StdRng, n: usize) -> Vec<Vec<(&'static str, Value)>> {
+fn sort_rows(rng: &mut ChaCha8Rng, n: usize) -> Vec<Vec<(&'static str, Value)>> {
     let fixed: Vec<Value> = every_type()
         .into_iter()
         .chain(codec_edge_values())
@@ -287,7 +287,7 @@ fn sort_rows(rng: &mut StdRng, n: usize) -> Vec<Vec<(&'static str, Value)>> {
 #[test]
 fn order_by_spilled_equals_in_memory() {
     let (_d, e) = db_with_cap(crate::tx::tests::CAP);
-    let mut rng = StdRng::seed_from_u64(seed());
+    let mut rng = ChaCha8Rng::seed_from_u64(seed());
     let mut rows = sort_rows(&mut rng, 3_000);
     for i in 0..6u32 {
         rows.push(vec![("v", big(5 - i)), ("w", Value::Int(i64::from(i % 2)))]);
@@ -314,7 +314,7 @@ fn order_by_spilled_equals_in_memory() {
 #[test]
 fn order_by_under_apply_spills_per_left_row() {
     let (_d, e) = db_with_cap(crate::tx::tests::CAP);
-    let mut rng = StdRng::seed_from_u64(seed());
+    let mut rng = ChaCha8Rng::seed_from_u64(seed());
     insert(&e, "S", &sort_rows(&mut rng, 2_000));
     insert(
         &e,
@@ -387,7 +387,7 @@ fn order_by_under_apply_spills_per_left_row() {
 #[test]
 fn profile_reports_the_sort_workspace_peak() {
     let (_d, e) = db_with_cap(crate::tx::tests::CAP);
-    let mut rng = StdRng::seed_from_u64(seed());
+    let mut rng = ChaCha8Rng::seed_from_u64(seed());
     insert(&e, "S", &sort_rows(&mut rng, 20_000));
     let text = "MATCH (n:S) RETURN n.v AS v ORDER BY v";
     let held = |m: Mode| {
@@ -424,7 +424,7 @@ fn profile_reports_the_sort_workspace_peak() {
 #[test]
 fn the_transaction_memory_limit_makes_the_operators_spill() {
     let (_d, e) = db_with_cap(crate::tx::tests::CAP);
-    let mut rng = StdRng::seed_from_u64(seed());
+    let mut rng = ChaCha8Rng::seed_from_u64(seed());
     let mut rows = sort_rows(&mut rng, 10_000);
     for (i, r) in rows.iter_mut().enumerate() {
         r.push(("g", Value::Int(i as i64)));
@@ -468,7 +468,7 @@ fn the_transaction_memory_limit_makes_the_operators_spill() {
 /// another order, integers whose `SUM` leaves the `INT64` range,
 /// durations of both kinds, values of every type with 100 KiB strings
 /// for `MIN`/`MAX`, and a unique value per row.
-fn agg_rows(rng: &mut StdRng, n: usize, groups: i64) -> Vec<Vec<(&'static str, Value)>> {
+fn agg_rows(rng: &mut ChaCha8Rng, n: usize, groups: i64) -> Vec<Vec<(&'static str, Value)>> {
     let floats = [1e16, 1.0, -1e16, 0.1, 3.0, -0.0, 1e-300, 2.5e15, -7.25];
     let ints = [i64::MAX - 10, 7, -3, i64::MAX / 2, 1, i64::MIN + 5];
     (0..n)
@@ -525,7 +525,7 @@ const AGG_QUERIES: [&str; 5] = [
 #[test]
 fn group_by_spilled_equals_in_memory() {
     let (_d, e) = db_with_cap(crate::tx::tests::CAP);
-    let mut rng = StdRng::seed_from_u64(seed());
+    let mut rng = ChaCha8Rng::seed_from_u64(seed());
     let n = 3_000u64;
     insert(&e, "G", &agg_rows(&mut rng, n as usize, 400));
     let modes = [
@@ -600,7 +600,7 @@ fn aggregates_are_bit_identical_with_the_switch_at_every_row() {
 #[test]
 fn distinct_spilled_equals_in_memory() {
     let (_d, e) = db_with_cap(crate::tx::tests::CAP);
-    let mut rng = StdRng::seed_from_u64(seed());
+    let mut rng = ChaCha8Rng::seed_from_u64(seed());
     let n = 3_000u64;
     let rows: Vec<Vec<(&str, Value)>> = (0..n)
         .map(|_| {
@@ -637,7 +637,7 @@ fn distinct_spilled_equals_in_memory() {
 /// original.
 #[test]
 fn every_aggregate_state_round_trips_bit_exactly() {
-    let mut rng = StdRng::seed_from_u64(seed());
+    let mut rng = ChaCha8Rng::seed_from_u64(seed());
     let kinds = [
         AggKind::CountStar,
         AggKind::Count,
@@ -758,7 +758,7 @@ fn a_type_error_fails_the_spilled_aggregation_alike() {
 fn tmp_is_empty_after_success_error_cancellation_and_abort() {
     let dir = graph_dir();
     let (fault, e) = fault_engine(dir.path(), 32 << 20);
-    let mut rng = StdRng::seed_from_u64(seed());
+    let mut rng = ChaCha8Rng::seed_from_u64(seed());
     let mut rows = sort_rows(&mut rng, 10_000);
     for (i, r) in rows.iter_mut().enumerate() {
         r.push(("g", Value::Int(i as i64 % 5_000)));

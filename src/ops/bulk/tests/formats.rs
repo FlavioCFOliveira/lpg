@@ -103,7 +103,8 @@ fn prop<'a>(props: &'a [(String, Value)], k: &str) -> &'a Value {
 /// with the lpg type attribute, and reads back as the point.
 #[test]
 fn fr_imp_006_a_point_to_graphml() {
-    let p = crate::test_support::values::point(crate::types::Srid::Wgs84_3D, &[1.5, -2.0, 3.25]);
+    let p =
+        crate::test_support::r#gen::values::point(crate::types::Srid::Wgs84_3D, &[1.5, -2.0, 3.25]);
     let (text, back) = one_node(Format::GraphMl, &[("loc", p.clone())]);
     assert!(
         text.contains(r#"attr.name="loc" attr.type="string" lpg:type="POINT""#),
@@ -203,7 +204,7 @@ fn fr_imp_006_an_integer_and_a_string_on_one_property_to_graphml_and_csv() {
 fn fr_imp_006_graphml_read_with_the_lpg_namespace_ignored() {
     let (d, e) = crate::tx::tests::db();
     let dir = files_dir(&d, "x");
-    let p = crate::test_support::values::point(crate::types::Srid::Cartesian2D, &[1.0, 2.0]);
+    let p = crate::test_support::r#gen::values::point(crate::types::Srid::Cartesian2D, &[1.0, 2.0]);
     let nodes = vec![GenNode {
         labels: vec![],
         props: vec![

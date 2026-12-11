@@ -106,54 +106,30 @@ pub(crate) const LABELS: [&str; 4] = ["A", "B", "C:D", "E;F\\"];
 pub(crate) const EDGE_TYPES_NAMED: [&str; 3] = ["R", "S:T", "U;V"];
 
 /// A property graph of `nodes` nodes and `edges` edges from `seed` (rmp
-/// #54): endpoints from a uniform [`Sampler`] (self-loops allowed), each
-/// node with a random subset of [`LABELS`] and each edge a type of
-/// [`EDGE_TYPES_NAMED`]; property `p<k>` holds values of kind `k`
-/// ([`crate::test_support::values::property_value`], every kind of IV011)
-/// on about half the elements, and, with `mixed`, property `mixed` holds
-/// values of a kind drawn per element. Property `uid` (nodes) and `eid`
-/// (edges) number the elements, so two graphs compare element by element.
+/// #54): uniform endpoints, each node with a random subset of [`LABELS`]
+/// and each edge a type of [`EDGE_TYPES_NAMED`]; property `p<k>` holds
+/// values of kind `k` ([`crate::test_support::r#gen::values::property_value`],
+/// every kind of IV011) on about half the elements, and, with `mixed`,
+/// property `mixed` holds values of a kind drawn per element. Property
+/// `uid` (nodes) and `eid` (edges) number the elements, so two graphs
+/// compare element by element. It is
+/// [`crate::test_support::r#gen::graph::graph`] on `ChaCha8Rng` seeded
+/// with `seed` (rmp #103 moved the generator there).
 pub(crate) fn property_graph(
     seed: u64,
     nodes: usize,
     edges: usize,
     mixed: bool,
 ) -> (Vec<GenNode>, Vec<GenEdge>) {
-    use crate::test_support::values::{PROPERTY_KINDS, mixed_property_value, property_value};
-    use crate::types::Value;
-    let mut rng = StdRng::seed_from_u64(seed);
-    let props = |rng: &mut StdRng, id: (&str, usize)| {
-        let mut p: Vec<(String, Value)> = vec![(id.0.to_owned(), Value::Int(id.1 as i64))];
-        for k in 0..PROPERTY_KINDS {
-            if rng.random_bool(0.5) {
-                p.push((format!("p{k}"), property_value(rng, k)));
-            }
-        }
-        if mixed && rng.random_bool(0.7) {
-            p.push(("mixed".to_owned(), mixed_property_value(rng)));
-        }
-        p
+    use crate::test_support::r#gen::graph::{Degree, GraphSpec, graph};
+    let spec = GraphSpec {
+        nodes,
+        edges,
+        degree: Degree::Uniform,
+        mixed,
+        names: 0,
     };
-    let ns: Vec<GenNode> = (0..nodes)
-        .map(|i| GenNode {
-            labels: LABELS
-                .iter()
-                .filter(|_| rng.random_bool(0.4))
-                .map(|l| (*l).to_owned())
-                .collect(),
-            props: props(&mut rng, ("uid", i)),
-        })
-        .collect();
-    let mut sampler = Sampler::uniform(nodes.max(1) as u64, seed ^ 0x9e37);
-    let es = (0..if nodes == 0 { 0 } else { edges })
-        .map(|i| GenEdge {
-            src: sampler.node() as usize,
-            dst: sampler.node() as usize,
-            ty: EDGE_TYPES_NAMED[rng.random_range(0..EDGE_TYPES_NAMED.len())].to_owned(),
-            props: props(&mut rng, ("eid", i)),
-        })
-        .collect();
-    (ns, es)
+    graph(&mut chacha(seed), &spec)
 }
 
 /// A graph of the Sprint 5 laboratory (rmp #61): nodes with labels, a
@@ -955,7 +931,7 @@ mod tests {
             a.0.iter()
                 .flat_map(|n| n.props.iter().map(|(k, _)| k.as_str()))
                 .collect();
-        for k in 0..crate::test_support::values::PROPERTY_KINDS {
+        for k in 0..crate::test_support::r#gen::values::PROPERTY_KINDS {
             assert!(keys.contains(format!("p{k}").as_str()), "p{k}");
         }
         assert!(keys.contains("mixed"));

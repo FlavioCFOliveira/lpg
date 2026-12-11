@@ -5,14 +5,14 @@ use std::cmp::Ordering;
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::{Offset, TimeZone};
 use jiff::{Timestamp, Zoned};
-use rand::rngs::StdRng;
+use rand::rngs::{ChaCha8Rng, StdRng};
 use rand::{RngExt, SeedableRng};
 
 use super::spatial::{self, Point, Srid, distance};
 use super::{DayToSecond, Value, ZonedDateTime, ZonedTime, key, record, temporal, total_cmp};
 use crate::sync::Arc;
+use crate::test_support::r#gen::values::random_value;
 use crate::test_support::seed;
-use crate::test_support::values::random_value;
 
 fn zoned(text: &str) -> Value {
     Value::ZonedDateTime(Box::new(ZonedDateTime::new(text.parse::<Zoned>().unwrap())))
@@ -195,7 +195,7 @@ fn a_fractional_instant_before_1970_round_trips_through_the_record_encoding() {
 /// printed; `LPG_SEED` overrides it.
 #[test]
 fn random_values_round_trip_through_the_record_encoding() {
-    let mut rng = StdRng::seed_from_u64(seed());
+    let mut rng = ChaCha8Rng::seed_from_u64(seed());
     for _ in 0..20_000 {
         let v = random_value(&mut rng, 0);
         let mut b = Vec::new();
@@ -359,7 +359,7 @@ fn enc(v: &Value) -> Vec<u8> {
 /// The seed is printed; `LPG_SEED` overrides it.
 #[test]
 fn key_bytes_sort_in_the_approved_order() {
-    let mut rng = StdRng::seed_from_u64(seed());
+    let mut rng = ChaCha8Rng::seed_from_u64(seed());
     let mut same_group = 0;
     for i in 0..200_000 {
         let a = random_value(&mut rng, 0);
@@ -1117,7 +1117,7 @@ pub(crate) fn codec_edge_values() -> Vec<Value> {
 fn the_row_codec_round_trips_every_value_bit_for_bit() {
     let mut values = every_type();
     values.extend(codec_edge_values());
-    let mut rng = StdRng::seed_from_u64(seed());
+    let mut rng = ChaCha8Rng::seed_from_u64(seed());
     values.extend((0..20_000).map(|_| random_value(&mut rng, 0)));
     let mut deep = Value::Int(1);
     for _ in 0..1_000 {
@@ -1171,7 +1171,7 @@ fn sort_key(values: &[Value], desc: &[bool], seq: u64) -> Vec<u8> {
 #[test]
 fn sort_keys_order_as_sort_cmp_in_both_directions() {
     use crate::query::expr::sort_cmp;
-    let mut rng = StdRng::seed_from_u64(seed());
+    let mut rng = ChaCha8Rng::seed_from_u64(seed());
     for desc in [false, true] {
         let mut ties = 0;
         for i in 0..200_000u64 {
