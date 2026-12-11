@@ -24,6 +24,7 @@ use crate::error::Error;
 use crate::index::SchemaDef;
 use crate::storage::engine::Engine;
 use crate::storage::graph::{Graph, decode_edge, element_of};
+use crate::tx::cursor::ScanMode;
 use crate::tx::{Isolation, Transaction};
 use crate::types::Value;
 use crate::types::lexical::{Contents, TypeName};
@@ -79,7 +80,7 @@ fn each_raw(
     let mut lo = Vec::new();
     loop {
         let mut chunk: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
-        let resume = tx.scan_chunk(tree, &lo, None, CHUNK, |k, v| {
+        let resume = tx.scan_chunk_in(ScanMode::Bulk, tree, &lo, None, CHUNK, |k, v| {
             chunk.push((k.to_vec(), v.to_vec()));
             true
         })?;

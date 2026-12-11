@@ -326,8 +326,8 @@ fn a_sorted_spill_feeds_the_build() {
     let mut m = model(10_000, seed());
     m.retain(|_, v| v.len() <= 120);
     let tmp = tempfile::tempdir_in(dir.path()).unwrap();
-    let storage = FsStorage;
-    let mut sorter = Sorter::new(&storage, tmp.path(), "bulk", e.pool(), 64 << 10).unwrap();
+    let mut sorter =
+        Sorter::new(Arc::new(FsStorage), tmp.path(), "bulk", e.pool(), 64 << 10).unwrap();
     for (k, v) in m.iter().rev() {
         sorter.push(k, v).unwrap();
     }

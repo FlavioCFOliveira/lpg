@@ -973,13 +973,12 @@ fn audit_a_page_taken_by_an_undone_batch_stays_readable_after_eviction() {
 }
 
 /// D2 (TS-16 steps 3-7): a panic under the commit latch makes the database
-/// unusable before the latch is released. The panicking thread had taken a
-/// frame position in the open group without capturing its image, and had
+/// unusable before the latch is released. The panicking thread had
+/// appended a record to the open group without changing its page, and had
 /// recorded a join; the WAL writer must not close that group, so the
 /// waiter fails, no WAL is written, and every later operation fails.
-/// Without the latch, a release build writes the group with the slot's
-/// empty image (measured 2026-10-03); a debug build stops earlier, at the
-/// `debug_assert` of `ClosedGroup::seal`.
+/// Without the latch, a release build wrote the group with a page slot's
+/// empty image (measured 2026-10-03, with the earlier page-image WAL).
 #[test]
 fn a_panic_under_the_commit_latch_makes_the_database_unusable() {
     let dir = test_dirs().remove(0);
@@ -991,7 +990,13 @@ fn a_panic_under_the_commit_latch_makes_the_database_unusable() {
         s.spawn(|| {
             let mut st = e.store().lock();
             let log = st.log();
-            log.group.page_lsn(tree.root());
+            log.group
+                .append(&crate::storage::wal::record::Encoded::leaf(
+                    tree.root(),
+                    0,
+                    b"never-applied",
+                    crate::storage::btree::node::Change::Delete,
+                ));
             let ts = log.counters.commit_ts + 1;
             let counters = log.counters;
             log.group.join(ts, counters);
@@ -1352,6 +1357,9 @@ impl crate::storage::Storage for SlowSync {
     fn list(&self, d: &Path) -> std::io::Result<Vec<std::ffi::OsString>> {
         crate::test_support::NoFlush.list(d)
     }
+    fn create_dir(&self, p: &Path) -> std::io::Result<()> {
+        crate::test_support::NoFlush.create_dir(p)
+    }
     fn sync_dir(&self, _: &Path) -> std::io::Result<()> {
         Ok(())
     }
@@ -1529,10 +1537,12 @@ fn commits_become_durable_while_a_segment_is_created_ahead_of_use() {
     }
 }
 
-/// TS-30 R10 pause points `after_apply` and `checkpoint_revisit`: a page a
-/// commit changed before it joined is skipped by a checkpoint, which waits
-/// for the commit's group and writes the page on its revisit (TS-11 step
-/// 2). The interleaving is set by the points, without sleeps.
+/// TS-30 R10 pause points `checkpoint_fixed`, `after_apply` and
+/// `checkpoint_revisit`: a page a commit changed after the checkpoint fixed
+/// its redo point, and before the commit joined, is skipped by the
+/// checkpoint, which waits for the commit's group and writes the page on
+/// its revisit (TS-11 step 3). The interleaving is set by the points,
+/// without sleeps.
 #[test]
 fn a_checkpoint_skips_a_page_changed_before_its_commit_joins_and_writes_it_on_the_revisit() {
     use crate::sync::mpsc;
@@ -1548,27 +1558,31 @@ fn a_checkpoint_skips_a_page_changed_before_its_commit_joins_and_writes_it_on_th
     *e.wal().points.checkpoint_revisit.lock().unwrap() = Some(Box::new(move || {
         let _ = revisit_tx.lock().unwrap().send(());
     }));
-    let checkpoint = Arc::new(Mutex::new(None));
+    // The checkpoint waits after step 1 until the commit has changed its
+    // page under the latch.
+    let (fixed_tx, fixed) = mpsc::channel::<()>();
+    let (go_tx, go) = mpsc::channel::<()>();
+    let (fixed_tx, go) = (Mutex::new(fixed_tx), Mutex::new(go));
+    *e.wal().points.checkpoint_fixed.lock().unwrap() = Some(Box::new(move || {
+        let _ = fixed_tx.lock().unwrap().send(());
+        let _ = go.lock().unwrap().recv();
+    }));
+    let h = {
+        let e = Arc::clone(&e);
+        std::thread::spawn(move || crate::storage::checkpoint::run(e.core(), false))
+    };
+    fixed.recv().unwrap();
     {
-        let (e2, checkpoint) = (Arc::clone(&e), Arc::clone(&checkpoint));
-        let revisit = Mutex::new(revisit);
+        let (go_tx, revisit) = (Mutex::new(go_tx), Mutex::new(revisit));
         *e.wal().points.after_apply.lock().unwrap() = Some(Box::new(move || {
             // Under the commit latch, the page is changed and not durable.
-            // Steps 1-5 only: the statistics batch of step 0 is built under
-            // the commit latch, which this commit holds (TS-11).
-            let e3 = Arc::clone(&e2);
-            let h = std::thread::spawn(move || crate::storage::checkpoint::run_open(e3.core()));
+            go_tx.lock().unwrap().send(()).unwrap();
             revisit.lock().unwrap().recv().unwrap();
-            *checkpoint.lock().unwrap() = Some(h);
         }));
     }
     e.commit(&[put(tree, b"k", b"1")], Ids::default()).unwrap();
     *e.wal().points.after_apply.lock().unwrap() = None;
-    let h = checkpoint
-        .lock()
-        .unwrap()
-        .take()
-        .expect("the checkpoint ran");
+    *e.wal().points.checkpoint_fixed.lock().unwrap() = None;
     let stats = h.join().unwrap().unwrap();
     assert!(stats.pages_waited >= 1, "{stats:?}");
     assert!(stats.pages_written >= 1, "{stats:?}");
@@ -1615,5 +1629,111 @@ fn audit_enospc_on_the_group_write_is_not_reported_as_a_usable_enospc() {
     assert!(
         !err.is_no_space(),
         "the commit reports ENOSPC ({err}) while the database is unusable"
+    );
+}
+
+/// rmp #88: dropping the database handle while its own checkpoint waits for
+/// a group to become durable (TS-11 step 3) ends: the drop stops the WAL
+/// writer only after the checkpointer has ended, so the group the
+/// checkpoint waits for is still written. Before the fix the writer could
+/// exit first and the drop waited for ever (a hang the RAM-bound test met
+/// after 2.45 million deletes). The interleaving is set by the pause points
+/// `checkpoint_fixed`, `after_apply`, `checkpoint_revisit` and
+/// `stops_requested`: the commit joins once the drop has asked the threads
+/// to stop and, if the writer was asked too, once the writer has exited,
+/// the order that hung. The drop runs on its own thread, bounded by
+/// [`crate::test_support::WAIT_BOUND`]. Without the fix this test fails at
+/// that bound (checked by reverting `Engine::stop_threads`).
+#[test]
+fn a_drop_while_a_checkpoint_waits_for_a_group_ends() {
+    use crate::storage::engine::Tuning;
+    use crate::sync::mpsc;
+    let dir = test_dirs().remove(0);
+    let tuning = Tuning {
+        checkpoint_interval: Duration::from_secs(3600),
+        checkpoint_commits: 1,
+        checkpoint_wal_bytes: u64::MAX,
+        gc_interval: Duration::from_secs(3600),
+        cleaner: false,
+    };
+    let e = Engine::create_tuned(
+        dir.path(),
+        fault(),
+        CAP,
+        crate::test_support::OWNER,
+        sink(),
+        tuning,
+    )
+    .unwrap();
+    let tree = e.create_trees(1).unwrap()[0];
+    // The engine's own checkpoint thread stops after step 1.
+    let (fixed_tx, fixed) = mpsc::channel::<()>();
+    let (go_tx, go) = mpsc::channel::<()>();
+    {
+        let (fixed_tx, go) = (Mutex::new(fixed_tx), Mutex::new(go));
+        *e.wal().points.checkpoint_fixed.lock().unwrap() = Some(Box::new(move || {
+            let _ = fixed_tx.lock().unwrap().send(());
+            let _ = go.lock().unwrap().recv();
+        }));
+    }
+    let (revisit_tx, revisit) = mpsc::channel::<()>();
+    {
+        let revisit_tx = Mutex::new(revisit_tx);
+        *e.wal().points.checkpoint_revisit.lock().unwrap() = Some(Box::new(move || {
+            let _ = revisit_tx.lock().unwrap().send(());
+        }));
+    }
+    // This commit wakes the checkpoint thread (`checkpoint_commits` 1).
+    e.commit(&[put(tree, b"k", b"0")], Ids::default()).unwrap();
+    fixed.recv().unwrap();
+    // The next commit changes its page under the latch, lets the checkpoint
+    // pass skip it, and joins its group only once the drop has begun.
+    let (ready_tx, ready) = mpsc::channel::<()>();
+    let (dropping_tx, dropping) = mpsc::channel::<()>();
+    {
+        let dropping_tx = Mutex::new(dropping_tx);
+        *e.wal().points.stops_requested.lock().unwrap() = Some(Box::new(move || {
+            let _ = dropping_tx.lock().unwrap().send(());
+        }));
+    }
+    {
+        let core = e.core_arc();
+        let state = Mutex::new(Some((go_tx, revisit, ready_tx, dropping)));
+        *e.wal().points.after_apply.lock().unwrap() = Some(Box::new(move || {
+            let Some((go_tx, revisit, ready_tx, dropping)) = state.lock().unwrap().take() else {
+                return;
+            };
+            go_tx.send(()).unwrap();
+            revisit.recv().unwrap();
+            ready_tx.send(()).unwrap();
+            let _ = dropping.recv();
+            if core.wal.progress.stop_requested() {
+                crate::test_support::wait_until("the WAL writer exits", || {
+                    !crate::test_support::thread_names()
+                        .iter()
+                        .any(|n| n == "lpg-wal")
+                });
+            }
+        }));
+    }
+    let committer = {
+        let h = Engine::handle(e.core_arc());
+        std::thread::spawn(move || h.commit(&[put(tree, b"k", b"1")], Ids::default()))
+    };
+    ready.recv().unwrap();
+    let (done_tx, done) = mpsc::channel::<()>();
+    let dropper = std::thread::spawn(move || {
+        drop(e);
+        let _ = done_tx.send(());
+    });
+    assert!(
+        done.recv_timeout(crate::test_support::WAIT_BOUND).is_ok(),
+        "the drop did not end within {:?}",
+        crate::test_support::WAIT_BOUND
+    );
+    dropper.join().unwrap();
+    assert!(
+        committer.join().unwrap().is_ok(),
+        "the commit became durable"
     );
 }

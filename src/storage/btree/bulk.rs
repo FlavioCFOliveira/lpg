@@ -266,7 +266,7 @@ pub(crate) trait SortedEntries {
     fn next_entry(&mut self) -> Result<Option<(&[u8], &[u8])>>;
 }
 
-impl SortedEntries for crate::storage::sort::Sorted<'_> {
+impl SortedEntries for crate::storage::sort::Sorted {
     fn next_entry(&mut self) -> Result<Option<(&[u8], &[u8])>> {
         self.next_record()
     }

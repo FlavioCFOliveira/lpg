@@ -100,9 +100,10 @@ use rand::rngs::ChaCha8Rng;
 
 use super::community::Net;
 use super::config::{Def, Key, Ty};
-use super::projection::{Ix, Projection, with_projection};
+use super::mem::Mem;
+use super::projection::{DiskProjection, Ix, with_projection};
 use super::sched::{Sched, rng};
-use super::{Arg, ArgDefault, Entry, Output, Run};
+use super::{Arg, ArgDefault, Entry, OutRows, Output, Run};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::types::Value;
@@ -321,8 +322,12 @@ pub(crate) fn kmeans(
 }
 
 /// The points of vector property `0`: `n × d`, row-major.
-fn points<I: Ix>(p: &Projection<I>, key: &str) -> Result<(Vec<f64>, usize), Error> {
-    let vs = &p.vectors[0];
+fn points<I: Ix>(
+    p: &DiskProjection<I>,
+    mem: &mut Mem<'_>,
+    key: &str,
+) -> Result<(Vec<f64>, usize, bool), Error> {
+    let vs = p.vectors(0, mem)?;
     let n = p.node_count();
     let d = (0..n).map(|v| vs.of(v).len()).max().unwrap_or(0);
     if d == 0 || (0..n).any(|v| vs.of(v).len() != d || vs.of(v).iter().any(|x| x.is_nan())) {
@@ -330,7 +335,7 @@ fn points<I: Ix>(p: &Projection<I>, key: &str) -> Result<(Vec<f64>, usize), Erro
             "every node needs the property {key}, numbers of one dimension"
         )));
     }
-    Ok((vs.val.clone(), d))
+    Ok((vs.val, d, vs.scalar))
 }
 
 /// ALG-080: `gds.kmeans.stream`, `gds.kmeans.write`.
@@ -389,18 +394,17 @@ fn run_kmeans(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => kmeans_entry(p, r))
 }
 
-fn kmeans_entry<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn kmeans_entry<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
-    let (x, d) = points(p, r.cfg.str("nodeProperty").unwrap_or_default())?;
-    if p.vectors[0].scalar {
+    let (x, d, scalar) = points(p, r.mem, r.cfg.str("nodeProperty").unwrap_or_default())?;
+    if scalar {
         // GDS `KmeansBaseConfig.nodePropertyTypeValidation`: a list of
         // numbers per node, not a number.
         return Err(invalid(
             "nodeProperty must hold a list of numbers per node, not a number",
         ));
     }
-    r.mem
-        .grow(x.len() * 8 + n * 32 + r.sched.worker_count() * 1024)?;
+    r.sched.reduce_workers(r.mem, x.len() * 8 + n * 32, 1024)?;
     let given: Vec<Vec<f64>> = match r.cfg.get("seedCentroids") {
         Value::List(l) => l
             .iter()
@@ -493,7 +497,7 @@ fn kmeans_entry<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output,
             })
             .collect()
     });
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     let mut total_d = 0.0;
     for i in 0..n {
         let c = res.assign[i];
@@ -505,7 +509,7 @@ fn kmeans_entry<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output,
         r.emit(
             &mut rows,
             vec![
-                Value::Int(p.ids[i].cast_signed()),
+                Value::Int(p.id(i).cast_signed()),
                 Value::Int(c as i64),
                 Value::Float(dist),
                 s,
@@ -585,16 +589,15 @@ fn run_hdbscan(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => hdbscan_entry(p, r))
 }
 
-fn hdbscan_entry<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn hdbscan_entry<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
-    let (x, d) = points(p, r.cfg.str("nodeProperty").unwrap_or_default())?;
+    let (x, d, _) = points(p, r.mem, r.cfg.str("nodeProperty").unwrap_or_default())?;
     let samples = usize::try_from(r.cfg.int("samples")).unwrap_or(usize::MAX);
     let min_size = usize::try_from(r.cfg.int("minClusterSize")).unwrap_or(usize::MAX);
     if samples > n {
         return Err(invalid("samples must be at most the number of nodes"));
     }
-    r.mem
-        .grow(x.len() * 8 + n * 80 + r.sched.worker_count() * n * 8)?;
+    r.sched.reduce_workers(r.mem, x.len() * 8 + n * 80, n * 8)?;
     // Core distances by blocks (module documentation).
     let mut core = vec![0.0f64; n];
     let xr = &x;
@@ -610,8 +613,8 @@ fn hdbscan_entry<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output
     })?;
     trace!("core", "{core:?}");
     let labels = hdbscan(&x, d, &core, min_size);
-    let mut rows = Vec::new();
-    for (id, label) in p.ids.iter().zip(&labels) {
+    let mut rows = OutRows::new();
+    for (id, label) in p.ids().zip(&labels) {
         r.emit(
             &mut rows,
             vec![Value::Int(id.cast_signed()), Value::Int(*label)],
@@ -972,21 +975,15 @@ fn rounded(x: f64) -> f64 {
 
 /// The weighted net of ALG-076 and 077: an edge without the property
 /// weighs 1.
-fn spectral_net<I: Ix>(p: &Projection<I>) -> Net {
-    if p.edge_props.is_empty() {
-        return Net::of(p, false);
+fn spectral_net<I: Ix>(p: &DiskProjection<I>, mem: &mut Mem<'_>) -> Result<Net, Error> {
+    if p.edge_props_len() == 0 {
+        return Net::of(p, mem, false, None);
     }
-    let mut q = p.clone();
-    for w in &mut q.edge_props[0] {
-        if w.is_nan() {
-            *w = 1.0;
-        }
-    }
-    Net::of(&q, true)
+    Net::of(p, mem, true, Some(1.0))
 }
 
 fn spectral<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     r: &mut Run<'_, '_>,
     normalised: bool,
 ) -> Result<Output, Error> {
@@ -1008,8 +1005,11 @@ fn spectral<I: Ix>(
         ));
     }
     let (k, e) = (k as usize, e as usize);
-    let net = spectral_net(p);
-    r.mem.grow(3 * n * n * 8 + n * e * 8)?;
+    // Class C (design Q5 §5.6): the dense matrices are reserved before
+    // anything is computed.
+    r.mem
+        .grow(3usize.saturating_mul(n).saturating_mul(n).saturating_mul(8) + n * e * 8)?;
+    let net = spectral_net(p, r.mem)?;
     let mut m = nalgebra::DMatrix::<f64>::zeros(n, n);
     let deg = &net.k;
     for u in 0..n {
@@ -1091,11 +1091,11 @@ fn spectral<I: Ix>(
         &mut g,
         r.sched,
     )?;
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for i in 0..n {
         r.emit(
             &mut rows,
-            vec![Value::Node(p.ids[i]), Value::Int(res.assign[i] as i64)],
+            vec![Value::Node(p.id(i)), Value::Int(res.assign[i] as i64)],
         )?;
     }
     Ok(Output::Rows {

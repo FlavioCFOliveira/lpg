@@ -314,3 +314,98 @@ fn loom_cycle_through_a_waiting_request_fails_the_requester() {
         assert!(lt.is_empty());
     });
 }
+
+/// `loom` model of lock escalation (TS-15 Escalation, rmp #87): T1 holds
+/// graph S and X on key a; T2 asks for X on a and waits. T1 upgrades its
+/// graph lock to X, then releases its key locks (`release_where`). In every
+/// interleaving T2 is granted a while T1 still holds graph X, and nothing
+/// is left once both end.
+#[cfg(loom)]
+#[test]
+fn loom_escalation_releases_key_locks_to_their_waiters() {
+    use crate::sync::Arc;
+    use crate::sync::atomic::{AtomicBool, Ordering};
+    loom::model(|| {
+        let lt = Arc::new(LockTable::default());
+        let graph = Resource::Graph(1);
+        lt.lock(1, &graph, Mode::S).unwrap();
+        lt.lock(1, &key("a"), Mode::X).unwrap();
+        let escalated = Arc::new(AtomicBool::new(false));
+        let t2 = {
+            let (lt, escalated) = (Arc::clone(&lt), Arc::clone(&escalated));
+            loom::thread::spawn(move || {
+                lt.lock(2, &key("a"), Mode::X).unwrap();
+                let after = escalated.load(Ordering::SeqCst);
+                lt.release_all(2);
+                after
+            })
+        };
+        lt.lock(1, &graph, Mode::X).unwrap();
+        escalated.store(true, Ordering::SeqCst);
+        let released = lt.release_where(1, |r| matches!(r, Resource::Key { .. }));
+        assert_eq!(released, key("a").charge());
+        assert!(t2.join().unwrap(), "T2 was granted before the escalation");
+        lt.release_all(1);
+        assert!(lt.is_empty());
+    });
+}
+
+/// `loom` model of an escalation that closes a cycle: T1 holds graph S and
+/// X on key a; T2 holds graph S and asks for X on a; T1 asks for graph X.
+/// In every interleaving exactly one of the two requests fails with
+/// `Deadlock`, and the other is granted once the failed transaction
+/// releases its locks.
+#[cfg(loom)]
+#[test]
+fn loom_escalation_against_a_waiting_writer_fails_exactly_one_request() {
+    use crate::sync::Arc;
+    loom::model(|| {
+        let lt = Arc::new(LockTable::default());
+        let graph = Resource::Graph(1);
+        lt.lock(1, &graph, Mode::S).unwrap();
+        lt.lock(1, &key("a"), Mode::X).unwrap();
+        lt.lock(2, &graph, Mode::S).unwrap();
+        let t2 = {
+            let lt = Arc::clone(&lt);
+            loom::thread::spawn(move || {
+                let r = lt.lock(2, &key("a"), Mode::X);
+                lt.release_all(2);
+                r.is_err()
+            })
+        };
+        let r = lt.lock(1, &graph, Mode::X);
+        if r.is_ok() {
+            lt.release_where(1, |r| matches!(r, Resource::Key { .. }));
+        }
+        lt.release_all(1);
+        let failed = usize::from(r.is_err()) + usize::from(t2.join().unwrap());
+        assert_eq!(failed, 1);
+        assert!(lt.is_empty());
+    });
+}
+
+/// rmp #88: the entry map gives back its capacity once its locks are
+/// released, so slots no lock holds stay neither uncharged nor kept: a
+/// transaction that held 50 000 locks leaves at most [`KEEP_SLOTS`] slots
+/// after its release, and the map refills normally.
+#[cfg(not(any(loom, shuttle)))]
+#[test]
+fn released_locks_give_their_slots_back() {
+    let lt = LockTable::default();
+    let res = |i: u64| Resource::Existence { graph: 2, node: i };
+    for i in 0..50_000 {
+        assert_eq!(lt.lock(1, &res(i), Mode::X).unwrap(), Granted::Now);
+    }
+    assert!(lt.table().entries.capacity() >= 50_000);
+    lt.release_all(1);
+    assert!(lt.table().entries.capacity() <= KEEP_SLOTS * 2);
+    // Escalation's partial release shrinks too.
+    for i in 0..50_000 {
+        assert_eq!(lt.lock(2, &res(i), Mode::X).unwrap(), Granted::Now);
+    }
+    lt.lock(2, &Resource::Graph(2), Mode::X).unwrap();
+    lt.release_where(2, |r| matches!(r, Resource::Existence { .. }));
+    let t = lt.table();
+    assert_eq!(t.entries.len(), 1);
+    assert!(t.entries.capacity() <= KEEP_SLOTS * 2);
+}

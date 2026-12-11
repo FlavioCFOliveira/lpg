@@ -214,7 +214,9 @@ fn a_cancel_stops_expansion_sort_and_aggregation_within_k_iterations() {
 
 /// FR-LIM-001, FR-LIM-003: a statement over the transaction's memory
 /// limit fails with 51N73 and aborts its transaction, whose earlier writes
-/// are not visible; the accountant never exceeds the cap.
+/// are not visible; the accountant never exceeds the cap. FR-LIM-007,
+/// FR-LIM-008 (rmp #89): a sort over the limit spills instead and returns
+/// every row; a write operator, which cannot spill yet, still fails.
 #[test]
 fn a_statement_over_the_memory_limit_fails_and_earlier_writes_vanish() {
     both(|| async {
@@ -229,8 +231,8 @@ fn a_statement_over_the_memory_limit_fails_and_earlier_writes_vanish() {
                 .join(", ")
         );
         rows(&s, &text).await;
-        let tx = s
-            .begin(TransactionOptions {
+        let limited = || async {
+            s.begin(TransactionOptions {
                 limits: Some(Limits {
                     memory: Some(1 << 20),
                     ..Limits::default()
@@ -238,10 +240,10 @@ fn a_statement_over_the_memory_limit_fails_and_earlier_writes_vanish() {
                 ..TransactionOptions::default()
             })
             .await
-            .unwrap();
-        tx.execute("INSERT (:Early), (:Early)", Parameters::new())
-            .await
-            .unwrap();
+            .unwrap()
+        };
+        // The sort spills at the limit and returns all 90 000 rows.
+        let tx = limited().await;
         let mut st = tx
             .execute(
                 "MATCH (a:M), (b:M) RETURN a.v AS x ORDER BY x",
@@ -249,9 +251,24 @@ fn a_statement_over_the_memory_limit_fails_and_earlier_writes_vanish() {
             )
             .await
             .unwrap();
-        let e = st.next().await.unwrap_err();
-        assert_eq!(e.code(), "51N73", "{e}");
+        let mut n = 0usize;
+        while st.next().await.unwrap().is_some() {
+            n += 1;
+        }
+        assert_eq!(n, 300 * 300);
         drop(st);
+        tx.rollback().await.unwrap();
+        // A write operator holds its whole input and fails at the limit.
+        let tx = limited().await;
+        tx.execute("INSERT (:Early), (:Early)", Parameters::new())
+            .await
+            .unwrap();
+        // A write statement runs when it is executed.
+        let e = tx
+            .execute("MATCH (a:M), (b:M) INSERT (:W {v: a.v})", Parameters::new())
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), "51N73", "{e}");
         assert_eq!(
             tx.execute("RETURN 1 AS x", Parameters::new())
                 .await
@@ -355,14 +372,18 @@ fn row_and_byte_limits_fail_the_statement_that_crosses_them() {
     });
 }
 
-/// FR-LIM-007 through statements: a transaction whose writes would exceed
-/// the memory cap fails with 51N72 at the statement that needs the memory,
-/// is aborted, and none of its writes is visible. FR-LIM-005: a long
-/// reader holds old versions while statements replace large values; the
-/// statement that needs memory beyond the cap fails with 51N72, and the
-/// reader still reads its snapshot. The accountant never exceeds the cap.
+/// FR-LIM-007 through statements: a transaction whose writes exceed the
+/// memory cap succeeds, its write set spilled to private files (rmp #87);
+/// rolled back, none of its writes is visible. Until rmp #87 it failed
+/// with 51N72 at the statement that needed the memory. FR-LIM-005 (rmp #77): a
+/// long reader keeps old versions while statements replace large values
+/// until the old versions take more than the cap; they are version entries
+/// on disk, so no statement fails, and the reader still reads its
+/// snapshot. The accountant never exceeds the cap. Until rmp #77 the
+/// statement that needed memory for old versions beyond the cap failed
+/// with 51N72.
 #[test]
-fn writes_and_old_versions_at_the_cap_fail_with_51n72() {
+fn writes_beyond_the_cap_spill_and_old_versions_beyond_it_fail_nothing() {
     both(|| async {
         const SMALL: u64 = 8 << 20;
         let d = graph_dir();
@@ -376,20 +397,13 @@ fn writes_and_old_versions_at_the_cap_fail_with_51n72() {
         let s = session(&db, OWNER).await;
         let big = |c: char| Value::string(&c.to_string().repeat(20_000));
         // FR-LIM-007.
+        // 12 MB of records under an 8 MiB cap.
         let tx = s.begin(TransactionOptions::default()).await.unwrap();
-        let mut failed = None;
-        for i in 0..2000 {
-            if let Err(e) = tx
-                .execute("INSERT (:Large {s: $s})", param("s", big('a')))
+        for _ in 0..600 {
+            tx.execute("INSERT (:Large {s: $s})", param("s", big('a')))
                 .await
-            {
-                failed = Some((i, e));
-                break;
-            }
+                .unwrap();
         }
-        let (i, e) = failed.expect("the cap was never reached");
-        assert!(i > 0, "the first insert failed: {e}");
-        assert_eq!(e.code(), "51N72", "{e}");
         tx.rollback().await.unwrap();
         assert_eq!(int(&s, "MATCH (n:Large) RETURN count(*) AS c").await, 0);
         // FR-LIM-005.
@@ -411,16 +425,16 @@ fn writes_and_old_versions_at_the_cap_fail_with_51n72() {
             .await
             .unwrap();
         assert_eq!(read_zeros(&rt).await, Some(vec![Value::Int(40)]));
-        let mut failure = None;
-        for round in 1..200u32 {
+        let mut replaced = 0u64;
+        let mut round = 0u32;
+        while replaced <= SMALL + SMALL / 4 {
+            round += 1;
             let c = char::from_digit(round % 10, 10).unwrap();
-            if let Err(e) = rows_with(&s, "MATCH (n:V) SET n.s = $s", param("s", big(c))).await {
-                failure = Some(e);
-                break;
-            }
+            rows_with(&s, "MATCH (n:V) SET n.s = $s", param("s", big(c)))
+                .await
+                .unwrap_or_else(|e| panic!("round {round}: {e}"));
+            replaced += 40 * 20_000;
         }
-        let e = failure.expect("the cap was never reached");
-        assert_eq!(e.code(), "51N72", "{e}");
         assert_eq!(
             read_zeros(&rt).await,
             Some(vec![Value::Int(40)]),

@@ -18,7 +18,17 @@
 //!   order with the right-most page linking nowhere, and overflow chains.
 //!   These are PostgreSQL amcheck's invariants (R-PG
 //!   `contrib/amcheck/verify_nbtree.c`: item order, high key, parent key
-//!   against child high key, sibling links).
+//!   against child high key, sibling links). Each version entry has a
+//!   delete stamp and follows the current entry of its base key (TS-06
+//!   Version entries).
+//! - **Garbage completeness** (TS-14 Garbage tree, design D6). Every
+//!   entry with a delete stamp, version entries included, and every
+//!   dropped tree has its garbage-tree entry, and the garbage tree holds no
+//!   other entry: each entry found probes the garbage tree, and the count
+//!   of garbage entries must equal the count of what they stand for. A
+//!   dropped tree that garbage collection is freeing is walked from its
+//!   cursor (TS-05 Directory entry): the subtrees below it are freed, so
+//!   their sibling links and version entries are not checked.
 //! - **Membership.** Every page below the page count is in exactly one of:
 //!   page 0, a tree, the free list (trunk or listed page), the record of a
 //!   bulk build (pages it owns that no tree uses,
@@ -26,7 +36,12 @@
 //!   twice, or never, is reported, as SQLite's "2nd reference to page" and
 //!   "never used" (R-SQLITE `src/btree.c`, `checkRef`,
 //!   `sqlite3BtreeIntegrityCheck`). Pages at or above the page count are
-//!   the unused reserve and must not be referenced.
+//!   the unused reserve and must not be referenced. As SQLite's `aPgRef`,
+//!   the membership is one bit per page, reserved from the accountant for
+//!   the check (rmp #88): until then it was a 16-byte owner per page, heap
+//!   outside the cap that grew with the data file (3.7 MB at 1.9 GB, the
+//!   RAM-bound test). A page claimed twice is reported with its second
+//!   claimer.
 //!
 //! The cross-tree checks run after this one, under the commit latch
 //! ([`crate::storage::engine::Engine::check_graphs`]): adjacency against
@@ -37,10 +52,15 @@
 
 use super::btree::bulk::{decode_build_key, decode_ranges};
 use super::btree::node::{self, NONE, Value};
-use super::btree::{DIRECTORY, Store, Tree};
+use std::collections::HashMap;
+
+use super::btree::{
+    DIRECTORY, Store, Tree, decode_garbage_key, drop_cursor, garbage_key, version_base,
+};
 use super::datafile::Header;
 use super::error::{Error, Result};
-use super::freelist::decode_trunk;
+use super::freelist::{Cursors, decode_trunk};
+use super::memory::Reservation;
 use super::page::{self, PAGE_SIZE, PageType};
 
 /// Problems reported before the check stops listing them.
@@ -91,7 +111,6 @@ impl Report {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Owner {
-    None,
     Header,
     Tree(u64),
     Trunk,
@@ -102,10 +121,25 @@ enum Owner {
 
 struct Checker<'s, 'e> {
     store: &'s Store<'e>,
-    owners: Vec<Owner>,
+    /// One bit per page below the page count: claimed.
+    claimed: Vec<u64>,
+    /// The accountant's bytes for `claimed`.
+    _claimed_charge: Reservation,
     report: Report,
     bad_checksum: bool,
     buf: Vec<u8>,
+    /// The key of the last entry, not a version entry, of the tree being
+    /// checked, in key order: the base key its version entries follow.
+    base: Option<Vec<u8>>,
+    /// The garbage tree, probed for each delete-stamped entry.
+    garbage: Option<Tree>,
+    /// The walk cursor of the dropped tree being checked, while garbage
+    /// collection frees it: the subtrees whose keys all lie below it are
+    /// freed and not visited.
+    freed_below: Option<Vec<u8>>,
+    /// Delete-stamped entries found, each with its garbage entry or a
+    /// problem reported.
+    stamped: u64,
 }
 
 /// Per-level state of a tree walk: the last page seen and its right link.
@@ -120,21 +154,21 @@ impl Checker<'_, '_> {
 
     /// Claims page `p` for `who`. Returns whether the claim is the first.
     fn claim(&mut self, p: u64, who: Owner, from: &str) -> bool {
-        let Some(slot) = self.owners.get_mut(p as usize) else {
+        if p >= self.report.page_count {
             self.problem(format!(
                 "page {p}, referenced by {from}, is at or above the page count {}",
                 self.report.page_count
             ));
             return false;
-        };
-        if *slot != Owner::None {
-            let was = *slot;
+        }
+        let (word, bit) = ((p / 64) as usize, 1u64 << (p % 64));
+        if self.claimed[word] & bit != 0 {
             self.problem(format!(
-                "page {p} is in two places: {was:?} and {who:?} (referenced by {from})"
+                "page {p} is in two places: claimed again by {who:?} (referenced by {from})"
             ));
             return false;
         }
-        *slot = who;
+        self.claimed[word] |= bit;
         true
     }
 
@@ -156,7 +190,7 @@ impl Checker<'_, '_> {
         }
     }
 
-    fn check_header(&mut self, free_head: u64, next_tree_id: u64) -> Result<Option<Header>> {
+    fn check_header(&mut self, free: Cursors, next_tree_id: u64) -> Result<Option<Header>> {
         self.claim(0, Owner::Header, "the file");
         if !self.load(0)? {
             return Ok(None);
@@ -167,11 +201,11 @@ impl Checker<'_, '_> {
                 Ok(None)
             }
             Ok(h) => {
-                let mem = (free_head, next_tree_id, self.report.page_count);
-                let disk = (h.free_list_head, h.next_tree_id, h.page_count);
+                let mem = (free, next_tree_id, self.report.page_count);
+                let disk = (Cursors::of(&h), h.next_tree_id, h.page_count);
                 if mem != disk {
                     self.problem(format!(
-                        "page 0 holds (free-list head, next tree id, page count) = {disk:?}, \
+                        "page 0 holds (free list, next tree id, page count) = {disk:?}, \
                          the open database {mem:?}"
                     ));
                 }
@@ -180,54 +214,62 @@ impl Checker<'_, '_> {
         }
     }
 
-    fn check_free_list(
-        &mut self,
-        head: u64,
-        expected_pages: &[u64],
-        expected_trunks: &[u64],
-    ) -> Result<()> {
-        let mut trunk = head;
-        let mut pages = Vec::new();
-        let mut trunks = Vec::new();
-        let mut first_trunk = true;
+    /// Streams the free list from its head trunk (TS-05 Free space): each
+    /// trunk and listed page is claimed once, only the head trunk has taken
+    /// entries, `max_batch` never decreases along the chain and is at most
+    /// `applied`, the last batch applied, the chain ends at page 0's tail
+    /// trunk, and the listed pages add up to page 0's free page count. One
+    /// trunk is held in memory at a time.
+    fn check_free_list(&mut self, h: &Header, applied: u64) -> Result<()> {
+        let mut trunk = h.free_list_head;
+        let (mut last, mut trunks, mut listed, mut batch) = (NONE, 0u64, 0u64, 0u64);
         while trunk != NONE {
             if !self.claim(trunk, Owner::Trunk, "the free-list chain") {
                 break;
             }
-            trunks.push(trunk);
+            trunks += 1;
+            last = trunk;
             if !self.load(trunk)? {
                 break;
             }
-            match decode_trunk(&self.buf) {
+            let t = match decode_trunk(&self.buf) {
                 Err(e) => {
                     self.problem(format!("free-list trunk {trunk}: {e}"));
                     break;
                 }
-                Ok(t) => {
-                    if !first_trunk && t.first != 0 {
-                        self.problem(format!(
-                            "free-list trunk {trunk} is not first but has taken entries"
-                        ));
-                    }
-                    for &p in &t.pages {
-                        // A free page keeps a valid image (TS-05), which
-                        // migration reads (TS-28): its checksum is verified,
-                        // one page at a time through `self.buf` (`t` holds
-                        // the trunk's entries).
-                        if self.claim(p, Owner::Free, &format!("free-list trunk {trunk}")) {
-                            self.load(p)?;
-                        }
-                    }
-                    pages.extend(t.pages);
-                    trunk = t.next;
+                Ok(t) => t,
+            };
+            if trunks > 1 && t.taken != 0 {
+                self.problem(format!(
+                    "free-list trunk {trunk} is not first but has taken entries"
+                ));
+            }
+            if t.max_batch < batch || t.max_batch > applied {
+                self.problem(format!(
+                    "free-list trunk {trunk} has max_batch {} after {batch}, last applied {applied}",
+                    t.max_batch
+                ));
+            }
+            batch = t.max_batch;
+            for &p in &t.pages {
+                // A free page keeps a valid image (TS-05), which migration
+                // reads (TS-28): its checksum is verified, one page at a
+                // time through `self.buf` (`t` holds the trunk's entries).
+                if self.claim(p, Owner::Free, &format!("free-list trunk {trunk}")) {
+                    self.load(p)?;
                 }
             }
-            first_trunk = false;
+            listed += t.pages.len() as u64;
+            trunk = t.next;
         }
-        self.report.trunk_pages = trunks.len() as u64;
-        self.report.free_pages = pages.len() as u64;
-        if pages != expected_pages || trunks != expected_trunks {
-            self.problem("the persisted free list differs from the in-memory free-page set".into());
+        self.report.trunk_pages = trunks;
+        self.report.free_pages = listed;
+        if trunk == NONE && (last, listed) != (h.free_list_tail, h.free_pages) {
+            self.problem(format!(
+                "the free list ends at trunk {last} with {listed} pages; page 0 holds \
+                 tail {} and {} pages",
+                h.free_list_tail, h.free_pages
+            ));
         }
         Ok(())
     }
@@ -256,6 +298,7 @@ impl Checker<'_, '_> {
         }
         let height = u32::from(node::level(&self.buf)) + 1;
         stats.height = height;
+        self.base = None;
         let mut last: LevelLast = vec![None; height as usize];
         let from = format!("the directory entry of tree {}", tree.id());
         self.visit(
@@ -348,7 +391,35 @@ impl Checker<'_, '_> {
         if level == 0 {
             let mut chains = Vec::new();
             let mut collected = Vec::new();
+            // Version entries (TS-06, TS-12): each has a delete stamp and
+            // follows the current entry of its base key. In a tree being
+            // freed, the current entry may be in a freed leaf.
+            let mut versions_bad = Vec::new();
+            let mut deleted = Vec::new();
+            let probe = self
+                .garbage
+                .filter(|g| g.id() != id && id != DIRECTORY.id());
+            let check_versions = self.freed_below.is_none();
+            let base = &mut self.base;
             match node::leaf_entries(&page, |_, e| {
+                if probe.is_some() && e.stamps.deleted != 0 {
+                    deleted.push((e.stamps.deleted, e.key.to_vec()));
+                }
+                if e.stamps.version && check_versions {
+                    if e.stamps.deleted == 0 {
+                        versions_bad.push(format!("version entry {:?} has no delete stamp", e.key));
+                    }
+                    if base.is_none() || base.as_deref() != version_base(e.key) {
+                        versions_bad.push(format!(
+                            "version entry {:?} has no current entry for its base key",
+                            e.key
+                        ));
+                    }
+                } else {
+                    let b = base.get_or_insert_with(Vec::new);
+                    b.clear();
+                    b.extend_from_slice(e.key);
+                }
                 keys.push(e.key.to_vec());
                 match e.value {
                     Value::Overflow { len, first } => chains.push((len, first)),
@@ -369,6 +440,19 @@ impl Checker<'_, '_> {
                     stats.leaf_bytes += (node::BODY
                         + node::high_key(&page).map_or(0, <[u8]>::len)
                         + v.used_bytes()) as u64;
+                }
+            }
+            for msg in versions_bad {
+                self.problem(format!("{here}: {msg}"));
+            }
+            if let Some(g) = probe {
+                for (d, k) in deleted {
+                    self.stamped += 1;
+                    if self.store.get_stamps(g, &garbage_key(d, id, &k))?.is_none() {
+                        self.problem(format!(
+                            "{here}: entry {k:?} delete-stamped at {d} has no garbage entry"
+                        ));
+                    }
                 }
             }
             if let Some(c) = collect.as_deref_mut() {
@@ -398,6 +482,11 @@ impl Checker<'_, '_> {
                 Some(keys[i - 1].as_slice())
             };
             let hi = keys.get(i).map(Vec::as_slice).or(high);
+            if let (Some(freed), Some(h)) = (self.freed_below.as_deref(), hi)
+                && h <= freed
+            {
+                continue;
+            }
             self.visit(
                 tree,
                 c,
@@ -468,34 +557,96 @@ impl Checker<'_, '_> {
     }
 }
 
+impl Checker<'_, '_> {
+    /// Garbage completeness (module documentation): every dropped tree of
+    /// `listed` has its garbage entry; every garbage entry names a tree of
+    /// `listed`, and a dropped tree's entry its drop timestamp; and the
+    /// garbage entries number the delete-stamped entries found plus the
+    /// dropped trees. Streams the garbage tree; holds one entry at a time.
+    fn check_garbage(&mut self, g: Tree, listed: &HashMap<u64, u64>) -> Result<()> {
+        let mut drops = 0u64;
+        for (&id, &d) in listed {
+            if d != 0 {
+                drops += 1;
+                if self
+                    .store
+                    .get_stamps(g, &garbage_key(d, DIRECTORY.id(), &id.to_be_bytes()))?
+                    .is_none()
+                {
+                    self.problem(format!("dropped tree {id} has no garbage entry"));
+                }
+            }
+        }
+        let mut entries = 0u64;
+        let mut bad = Vec::new();
+        self.store.scan_prefix(g, b"", |k, _| {
+            entries += 1;
+            match decode_garbage_key(k) {
+                None => bad.push(format!("garbage entry {k:?} is malformed")),
+                Some((d, 0, key)) => {
+                    let id = <[u8; 8]>::try_from(key).map(u64::from_be_bytes);
+                    if !id.is_ok_and(|id| listed.get(&id) == Some(&d)) {
+                        bad.push(format!("garbage entry {k:?} names no tree dropped at {d}"));
+                    }
+                }
+                Some((_, t, _)) => {
+                    if !listed.contains_key(&t) {
+                        bad.push(format!("garbage entry {k:?} names tree {t}, not listed"));
+                    }
+                }
+            }
+            bad.len() < MAX_PROBLEMS
+        })?;
+        for msg in bad {
+            self.problem(msg);
+        }
+        if entries != self.stamped + drops {
+            self.problem(format!(
+                "the garbage tree holds {entries} entries, for {} delete-stamped entries \
+                 and {drops} dropped trees",
+                self.stamped
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Store<'_> {
     /// Checks the whole database (TS-12) and reports every problem found.
     /// A checksum failure also sets the unusable latch, as on any read.
     ///
     /// # Errors
     ///
-    /// I/O errors; [`Error::Unusable`] if the latch was already set.
+    /// I/O errors; [`Error::Unusable`] if the latch was already set;
+    /// [`Error::MemoryLimit`] if the membership bitmap (one bit per page)
+    /// does not fit the cap.
     pub(crate) fn check(&self) -> Result<Report> {
         self.health.check()?;
         let st = self.lock();
         let page_count = self.data.page_count();
+        let words = page_count.div_ceil(64);
+        let charge = self.pool.reserve(words * 8)?;
         let mut c = Checker {
             store: self,
-            owners: vec![Owner::None; page_count as usize],
+            claimed: vec![0; words as usize],
+            _claimed_charge: charge,
             report: Report {
                 page_count,
                 ..Report::default()
             },
             bad_checksum: false,
             buf: vec![0u8; PAGE_SIZE],
+            base: None,
+            garbage: self.trees.garbage(),
+            freed_below: None,
+            stamped: 0,
         };
-        let free = st.free_list();
-        let expected_pages: Vec<u64> = free.pages().collect();
-        let expected_trunks: Vec<u64> = free.trunk_pages().collect();
-        if let Some(h) = c.check_header(free.head(), st.next_tree_id())? {
-            c.check_free_list(h.free_list_head, &expected_pages, &expected_trunks)?;
+        if let Some(h) = c.check_header(st.free_cursors(), st.next_tree_id())? {
+            c.check_free_list(&h, self.applied())?;
         }
         let entries = c.check_tree(DIRECTORY, true)?;
+        // Every tree of the directory, with its drop timestamp (0: live).
+        let mut listed: HashMap<u64, u64> = HashMap::new();
         for (k, v) in entries {
             if let Some(owner) = decode_build_key(&k) {
                 let Some(ranges) = decode_ranges(&v) else {
@@ -525,10 +676,17 @@ impl Store<'_> {
                     "directory lists tree {id}, not below the next tree id"
                 ));
             }
+            let dropped = super::btree::decode_directory_entry(&v).map_or(0, |(_, d)| d);
+            listed.insert(id, dropped);
+            c.freed_below = drop_cursor(&v).map(<[u8]>::to_vec);
             c.check_tree(Tree::new(id, root), false)?;
+            c.freed_below = None;
+        }
+        if let Some(g) = c.garbage {
+            c.check_garbage(g, &listed)?;
         }
         for p in 0..page_count {
-            if c.owners[p as usize] == Owner::None {
+            if c.claimed[(p / 64) as usize] & (1 << (p % 64)) == 0 {
                 c.problem(format!("page {p} is in no tree and not free"));
             }
         }

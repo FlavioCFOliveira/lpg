@@ -20,11 +20,22 @@
 //! `finish`) is that of Grafeo @ `3c23dbe`
 //! `crates/grafeo-core/src/execution/operators/accumulator.rs`, studied
 //! only.
+//!
+//! **State encoding** (rmp #90; TS-20 Aggregation spill). A spilling
+//! aggregation writes each group's accumulators as a continuation state
+//! ([`Accumulator::encode_state`]) and resumes them later
+//! ([`Accumulator::decode_state`]), bit for bit: the function, the
+//! `DISTINCT` flag, the count, the `SUM` total, the floats of `AVG` and
+//! the standard deviations as their bits, and the `MIN`/`MAX` value in
+//! the row codec. The set of distinct keys is not part of the state: the
+//! operator writes its keys separately ([`Accumulator::distinct_keys`])
+//! and later feeds only new values ([`Accumulator::update_deduped`]).
 
 use std::collections::BTreeSet;
 
 use super::expr::{as_f64, finite, invalid_type, type_name};
 use crate::error::Error;
+use crate::types::record::{TooLarge, decode_value, encode_value};
 use crate::types::{DayToSecond, Value, key, total_cmp};
 
 /// An aggregate function.
@@ -38,6 +49,34 @@ pub(crate) enum AggKind {
     Max,
     StddevSamp,
     StddevPop,
+}
+
+impl AggKind {
+    /// Every function, in the order of its state code.
+    const ALL: [AggKind; 8] = [
+        AggKind::CountStar,
+        AggKind::Count,
+        AggKind::Sum,
+        AggKind::Avg,
+        AggKind::Min,
+        AggKind::Max,
+        AggKind::StddevSamp,
+        AggKind::StddevPop,
+    ];
+
+    /// The code of the function in a state encoding.
+    fn code(self) -> u8 {
+        AggKind::ALL
+            .iter()
+            .position(|k| *k == self)
+            .map_or(0, |i| i as u8)
+    }
+
+    /// Whether the function with `distinct` keeps a set of distinct keys:
+    /// `COUNT(*)` ignores `DISTINCT`.
+    pub(crate) fn dedupes(self, distinct: bool) -> bool {
+        distinct && self != AggKind::CountStar
+    }
 }
 
 /// The running total of `SUM`.
@@ -80,14 +119,44 @@ impl Accumulator {
         }
     }
 
-    /// The bytes the accumulator holds beyond its own size: the keys of
-    /// its distinct values and its best value.
-    pub(crate) fn held(&self) -> u64 {
-        let d: usize = self
-            .distinct
-            .as_ref()
-            .map_or(0, |s| s.iter().map(|k| k.len() + 48).sum());
-        (d + self.best.as_ref().map_or(0, super::exec::value_bytes)) as u64
+    /// The bytes [`Accumulator::update`] with `v` would add to what the
+    /// accumulator holds beyond its own size (the key of a new distinct
+    /// value, 48 bytes besides; the growth of its best value), 0 if it
+    /// would add none. The aggregation asks its workspace for them before
+    /// the update, so it can switch to its sorted mode first (rmp #90).
+    pub(crate) fn growth(&self, v: &Value) -> u64 {
+        if self.kind == AggKind::CountStar || v.is_null() {
+            return 0;
+        }
+        let mut grow = 0i128;
+        if let Some(seen) = &self.distinct {
+            let mut k = Vec::new();
+            key::encode(v, &mut k);
+            if seen.contains(&k) {
+                return 0;
+            }
+            grow += (k.len() + 48) as i128;
+        }
+        if matches!(self.kind, AggKind::Min | AggKind::Max) && self.replaces(v) {
+            let size = |x: &Value| super::exec::value_bytes(x) as i128;
+            grow += size(v) - self.best.as_ref().map_or(0, size);
+        }
+        u64::try_from(grow.max(0)).unwrap_or(u64::MAX)
+    }
+
+    /// Whether `v` replaces the best value of `MIN` or `MAX`.
+    fn replaces(&self, v: &Value) -> bool {
+        match &self.best {
+            None => true,
+            Some(b) => {
+                let o = total_cmp(v, b);
+                if self.kind == AggKind::Min {
+                    o.is_lt()
+                } else {
+                    o.is_gt()
+                }
+            }
+        }
     }
 
     /// Adds one input value (for `COUNT(*)`, any value: a row).
@@ -112,22 +181,133 @@ impl Accumulator {
                 return Ok(());
             }
         }
+        self.apply(v)
+    }
+
+    /// Adds one input value known to be new to a `DISTINCT` accumulator:
+    /// as [`Accumulator::update`], without the set of distinct keys (a
+    /// spilling aggregation removes the duplicates by sorting, rmp #90).
+    ///
+    /// # Errors
+    ///
+    /// As [`Accumulator::update`].
+    pub(crate) fn update_deduped(&mut self, v: &Value) -> Result<(), Error> {
+        if self.kind == AggKind::CountStar {
+            self.count += 1;
+            return Ok(());
+        }
+        if v.is_null() {
+            return Ok(());
+        }
+        self.apply(v)
+    }
+
+    /// The keys of the distinct values seen so far, empty without
+    /// `DISTINCT`.
+    pub(crate) fn distinct_keys(&self) -> impl Iterator<Item = &[u8]> {
+        self.distinct.iter().flatten().map(Vec::as_slice)
+    }
+
+    /// Appends the state of the accumulator (module documentation): every
+    /// field but the set of distinct keys, integers little-endian, floats
+    /// as their bits.
+    ///
+    /// # Errors
+    ///
+    /// As [`encode_value`], for the `MIN`/`MAX` value.
+    pub(crate) fn encode_state(&self, out: &mut Vec<u8>) -> Result<(), TooLarge> {
+        out.push(self.kind.code());
+        out.push(u8::from(self.distinct.is_some()));
+        out.extend_from_slice(&self.count.to_le_bytes());
+        match self.total {
+            Total::Empty => out.push(0),
+            Total::Int(i) => {
+                out.push(1);
+                out.extend_from_slice(&i.to_le_bytes());
+            }
+            Total::Float(f) => {
+                out.push(2);
+                out.extend_from_slice(&f.to_bits().to_le_bytes());
+            }
+            Total::Months(m) => {
+                out.push(3);
+                out.extend_from_slice(&m.to_le_bytes());
+            }
+            Total::Nanos(n) => {
+                out.push(4);
+                out.extend_from_slice(&n.to_le_bytes());
+            }
+        }
+        for f in [self.float_sum, self.mean, self.m2] {
+            out.extend_from_slice(&f.to_bits().to_le_bytes());
+        }
+        match &self.best {
+            None => out.push(0),
+            Some(v) => {
+                out.push(1);
+                encode_value(v, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Decodes a state [`Accumulator::encode_state`] wrote at the start of
+    /// `b`, and returns it with the bytes it took; a `DISTINCT`
+    /// accumulator comes back with an empty set. `None` for malformed
+    /// bytes.
+    pub(crate) fn decode_state(b: &[u8]) -> Option<(Accumulator, usize)> {
+        let mut at = 0usize;
+        let mut take = |n: usize| -> Option<&[u8]> {
+            let s = b.get(at..at.checked_add(n)?)?;
+            at += n;
+            Some(s)
+        };
+        let word = |s: &[u8]| -> Option<[u8; 8]> { s.try_into().ok() };
+        let kind = *AggKind::ALL.get(usize::from(take(1)?[0]))?;
+        let distinct = match take(1)?[0] {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let count = i64::from_le_bytes(word(take(8)?)?);
+        let total = match take(1)?[0] {
+            0 => Total::Empty,
+            1 => Total::Int(i64::from_le_bytes(word(take(8)?)?)),
+            2 => Total::Float(f64::from_bits(u64::from_le_bytes(word(take(8)?)?))),
+            3 => Total::Months(i64::from_le_bytes(word(take(8)?)?)),
+            4 => Total::Nanos(i128::from_le_bytes(take(16)?.try_into().ok()?)),
+            _ => return None,
+        };
+        let mut floats = [0.0f64; 3];
+        for f in &mut floats {
+            *f = f64::from_bits(u64::from_le_bytes(word(take(8)?)?));
+        }
+        let has_best = take(1)?[0];
+        let best = match has_best {
+            0 => None,
+            1 => {
+                let (v, n) = decode_value(b.get(at..)?)?;
+                at += n;
+                Some(v)
+            }
+            _ => return None,
+        };
+        let mut acc = Accumulator::new(kind, distinct);
+        acc.count = count;
+        acc.total = total;
+        [acc.float_sum, acc.mean, acc.m2] = floats;
+        acc.best = best;
+        Some((acc, at))
+    }
+
+    /// Applies one non-null input value that the `DISTINCT` set, if any,
+    /// accepted.
+    fn apply(&mut self, v: &Value) -> Result<(), Error> {
         self.count += 1;
         match self.kind {
             AggKind::CountStar | AggKind::Count => {}
             AggKind::Min | AggKind::Max => {
-                let replace = match &self.best {
-                    None => true,
-                    Some(b) => {
-                        let o = total_cmp(v, b);
-                        if self.kind == AggKind::Min {
-                            o.is_lt()
-                        } else {
-                            o.is_gt()
-                        }
-                    }
-                };
-                if replace {
+                if self.replaces(v) {
                     self.best = Some(v.clone());
                 }
             }

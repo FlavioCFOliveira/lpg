@@ -726,6 +726,17 @@ impl Storage for FaultStorage {
         Ok(names)
     }
 
+    /// Passed to the wrapped storage. The crate syncs no directory it
+    /// creates (the database's `tmp/`, TS-05), so the creation is not a
+    /// pending change: a simulated crash keeps the directory, which open
+    /// accepts either way.
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        if lock(&self.state).dead {
+            return Err(Errno::IO.into());
+        }
+        self.inner.create_dir(path)
+    }
+
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
         let mut st = lock(&self.state);
         st.log.push(Call::SyncDir(dir.to_path_buf()));
@@ -793,8 +804,8 @@ impl FaultFile {
     }
 }
 
-impl StorageFile for FaultFile {
-    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+impl FaultFile {
+    fn logged_read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
         let mut st = self.state()?;
         st.call(Kind::ReadAt)?;
         let file = &st.files[&self.key];
@@ -814,7 +825,7 @@ impl StorageFile for FaultFile {
         Ok(got as usize)
     }
 
-    fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+    fn logged_write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
         let mut st = self.state()?;
         let path = st.files[&self.key].path.clone();
         st.log.push(Call::WriteAt {
@@ -844,6 +855,27 @@ impl StorageFile for FaultFile {
         *st.bytes.entry((Kind::WriteAt, name)).or_insert(0) += buf.len() as u64;
         st.passed(Kind::WriteAt);
         Ok(())
+    }
+}
+
+/// Runs `f`, a call's bookkeeping (its log entry, path copies, byte
+/// counts, the written data the fault state keeps), outside the thread
+/// allocation counter: it is the test double's memory, not that of the
+/// code under test, whose heap tests measure (`algo::mem_check`, rmp #132:
+/// it was 1.6 MB of the workers' measured heap in one pageRank run).
+fn uncounted<R>(f: impl FnOnce() -> R) -> R {
+    let mut out = None;
+    allocation_counter::opt_out(|| out = Some(f()));
+    out.expect("the closure ran")
+}
+
+impl StorageFile for FaultFile {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        uncounted(|| self.logged_read_at(buf, offset))
+    }
+
+    fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+        uncounted(|| self.logged_write_at(buf, offset))
     }
 
     fn sync_data(&self) -> io::Result<()> {

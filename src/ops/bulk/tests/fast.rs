@@ -2,6 +2,7 @@
 //! indexes built in the load, invalid records, the interlocks with
 //! writers, readers and backups, and snapshot visibility.
 
+use std::collections::BTreeMap;
 use std::sync::mpsc;
 
 use super::*;
@@ -139,6 +140,63 @@ fn a_fast_load_with_constraints_and_indexes_equals_the_input() {
     tx.abort();
     assert!(e.accountant().peak() <= CAP);
     println!("MEMORY fast load: peak={} cap={CAP}", e.accountant().peak());
+}
+
+/// rmp #82 acceptance (TS-18 Default lookup indexes, TS-26 step 4): a
+/// fast initial load into the default graph of a new database builds its
+/// two default lookup indexes: each label's and each edge type's entries
+/// are the nodes and edges a scan finds with it, and the integrity check
+/// (every ONLINE index against the data, the statistics against a recount)
+/// passes.
+#[test]
+fn a_fast_load_builds_the_default_lookup_indexes() {
+    let (d, e) = crate::tx::tests::db();
+    let dir = files_dir(&d, "x");
+    let want = generated_jsonl(&e, &dir, "in", 3, 300, 500);
+    import(&e, &fast("/public/lpg", &dir, "in.jsonl", "r")).unwrap();
+    assert_same(&want, &content(&e, DEFAULT_GRAPH_ID), "fast load");
+    assert_intact(&e, "fast load with the default lookup indexes");
+    let mut tx = e.begin(Isolation::Snapshot).unwrap();
+    let gr = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+    let defs = tx.schema_defs(DEFAULT_GRAPH_ID).unwrap();
+    let lookup = |en: Entity| {
+        defs.iter()
+            .find(|d| d.kind == SchemaKind::Lookup && d.entity == en)
+            .unwrap()
+            .id
+    };
+    let (node_ix, edge_ix) = (lookup(Entity::Node), lookup(Entity::Edge));
+    let mut labels: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    each_node(&e, &mut tx, &gr, &mut |n| {
+        for l in n.labels {
+            labels.entry(l).or_default().push(n.id);
+        }
+        Ok(())
+    })
+    .unwrap();
+    let mut types: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    each_edge(&e, &mut tx, &gr, &mut |ed| {
+        types.entry(ed.ty).or_default().push(ed.id);
+        Ok(())
+    })
+    .unwrap();
+    assert!(!labels.is_empty() && !types.is_empty());
+    for (ix, kind, by_scan) in [
+        (node_ix, TokenKind::Label, &labels),
+        (edge_ix, TokenKind::EdgeType, &types),
+    ] {
+        for (name, ids) in by_scan {
+            let tok = e.token(kind, name).unwrap();
+            let mut got = tx
+                .index_scan(&gr, ix, &tok.to_be_bytes(), Some(&(tok + 1).to_be_bytes()))
+                .unwrap();
+            got.sort_unstable();
+            let mut want = ids.clone();
+            want.sort_unstable();
+            assert_eq!(got, want, "{kind:?} {name}");
+        }
+    }
+    tx.abort();
 }
 
 /// rmp #58 acceptance: a duplicate input identifier, an edge to an unknown
@@ -564,7 +622,7 @@ fn a_spilling_fast_load_stays_within_the_cap_and_counts_its_temporary_bytes() {
     assert!(e.accountant().peak() <= CAP);
     assert!(
         !fault
-            .list(d.path())
+            .list(&d.path().join(crate::storage::spill::TMP))
             .unwrap()
             .iter()
             .any(|n| crate::storage::sort::is_sort_temp(n))

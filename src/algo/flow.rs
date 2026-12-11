@@ -70,8 +70,8 @@ use std::collections::BinaryHeap;
 
 use super::config::{Def, Key, REL_WRITE, Ty, WRITE_PROPERTY};
 use super::kernels::{MinScored, NONE, id_value, node_index};
-use super::projection::{Ix, Projection, with_projection};
-use super::{Entry, Output, Run, WriteKind};
+use super::projection::{DiskProjection, Ix, with_projection};
+use super::{Entry, OutRows, Output, Run, WriteKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::types::Value;
@@ -196,7 +196,7 @@ fn capacity(x: f64) -> f64 {
 
 /// The residual network of `p` (module documentation).
 pub(crate) fn network<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     sources: &[usize],
     targets: &[usize],
     cap: Option<usize>,
@@ -276,7 +276,7 @@ pub(crate) fn network<I: Ix>(
 }
 
 /// The source and target node indexes of a run.
-fn ends<I: Ix>(p: &Projection<I>, r: &Run<'_, '_>) -> Result<(Vec<usize>, Vec<usize>), Error> {
+fn ends<I: Ix>(p: &DiskProjection<I>, r: &Run<'_, '_>) -> Result<(Vec<usize>, Vec<usize>), Error> {
     let mut sources = Vec::new();
     for id in r.cfg.nodes("sourceNodes") {
         sources.push(node_index(p, &Value::Node(id), "sourceNodes")?);
@@ -291,11 +291,11 @@ fn ends<I: Ix>(p: &Projection<I>, r: &Run<'_, '_>) -> Result<(Vec<usize>, Vec<us
 /// The rows of a network's flows (module documentation): one per edge
 /// with flow, in edge order.
 fn flow_rows<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     r: &mut Run<'_, '_>,
     net: &Network,
-) -> Result<Vec<Vec<Value>>, Error> {
-    let mut rows = Vec::new();
+) -> Result<OutRows, Error> {
+    let mut rows = OutRows::new();
     for e in 0..net.m {
         let f = net.flow(e);
         if f > 0.0 {
@@ -411,11 +411,11 @@ pub(crate) fn push_relabel(net: &mut Network, r: &mut Run<'_, '_>) -> Result<usi
     Ok(rounds)
 }
 
-fn max_flow<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn max_flow<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let (sources, targets) = ends(p, r)?;
     let n = p.node_count();
     r.mem.grow(
-        Network::bytes(n, p.edge_ids.len()) + (n + 2) * (2 * size_of::<usize>() + size_of::<f64>()),
+        Network::bytes(n, p.edge_count()) + (n + 2) * (2 * size_of::<usize>() + size_of::<f64>()),
     )?;
     let cap = r.cfg.has("capacityProperty").then_some(0);
     let mut net = network(p, &sources, &targets, cap, None);
@@ -537,11 +537,11 @@ pub(crate) fn successive_shortest_paths(
     Ok(())
 }
 
-fn min_cost_flow<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn min_cost_flow<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let (sources, targets) = ends(p, r)?;
     let n = p.node_count();
     r.mem.grow(
-        Network::bytes(n, p.edge_ids.len())
+        Network::bytes(n, p.edge_count())
             + (n + 2) * (2 * size_of::<usize>() + 3 * size_of::<f64>()),
     )?;
     let has_cap = r.cfg.has("capacityProperty");

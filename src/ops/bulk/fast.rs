@@ -21,7 +21,10 @@
 //!    as [`crate::index::build::UniqueSorted`] does (a port of PostgreSQL's
 //!    `enforceUnique`). Each violation is an invalid record (FR-IMP-004).
 //! 3. **Trees** bottom-up, filled to 90 %, into pages the builds own
-//!    ([`Engine::bulk_build_pages_into`]): node, edge and adjacency trees.
+//!    ([`Engine::bulk_build_pages_into`]): node, edge and adjacency trees,
+//!    and the degree tree, with the entries of every node whose degree
+//!    reaches the threshold, counted from the sorted adjacency keys (TS-17
+//!    Degree tree).
 //! 4. **Indexes**: every index defined on the graph, from its sorted keys.
 //! 5. `sync_data` of the data file (each build).
 //! 6. **Install**: one commit ([`Transaction::commit_installing_all`])
@@ -235,7 +238,7 @@ impl<'a> Fields<'a> {
 /// The sort key of an input identifier in its id space: the space's
 /// length, the space and the identifier, so that equal pairs are equal
 /// keys and nothing else is.
-fn id_key(space: &str, id: &str) -> Vec<u8> {
+pub(super) fn id_key(space: &str, id: &str) -> Vec<u8> {
     let mut k = Vec::with_capacity(5 + space.len() + id.len());
     k.push(0);
     k.extend_from_slice(&(space.len() as u32).to_be_bytes());
@@ -262,7 +265,7 @@ struct Load<'e, 'r, 's> {
 }
 
 impl<'e> Load<'e, '_, '_> {
-    fn sorter(&self) -> Result<Sorter<'e>, Error> {
+    fn sorter(&self) -> Result<Sorter, Error> {
         Ok(self.engine.sorter(self.memory)?)
     }
 
@@ -339,7 +342,7 @@ impl<'e> Load<'e, '_, '_> {
     /// input-order resolution runs, merged with the candidates by ordinal,
     /// over those records only, its set of taken values charged to the
     /// cap. It grows with the conflicting records, not with the input.
-    fn check_unique(&mut self, u: UniqueSorts<'_>) -> Result<(), Error> {
+    fn check_unique(&mut self, u: UniqueSorts) -> Result<(), Error> {
         // Pass 1: the ordinals of the records in a group of two or more.
         let mut conflicting = self.sorter()?;
         {
@@ -409,12 +412,12 @@ impl<'e> Load<'e, '_, '_> {
 
 /// The sorts of [`Load::check_unique`]: the candidates by input ordinal,
 /// and their owned-index values by (value, ordinal).
-struct UniqueSorts<'e> {
-    candidates: Sorter<'e>,
-    values: Sorter<'e>,
+struct UniqueSorts {
+    candidates: Sorter,
+    values: Sorter,
 }
 
-impl UniqueSorts<'_> {
+impl UniqueSorts {
     /// Adds the record of element `id` with owned-index keys `keys`.
     fn add(&mut self, id: u64, m: &Meta, keys: &[(u64, Vec<u8>)]) -> Result<(), Error> {
         let ord = m.ord.to_be_bytes();
@@ -782,7 +785,9 @@ pub(crate) fn load(
         drop(src);
         built.push((b, g.edges));
     }
-    // The adjacency tree, with the edge statistics of labelled endpoints.
+    // The adjacency tree, with the edge statistics of labelled endpoints
+    // and the degree entries of dense nodes.
+    let mut degrees = l.sorter()?;
     {
         let mut src = Adjacency {
             sorted: adj.finish()?,
@@ -790,10 +795,18 @@ pub(crate) fn load(
             current: None,
             graph,
             stats: &mut stats,
+            degree: None,
+            degrees: &mut degrees,
         };
         let b = engine.bulk_build_pages_into(&mut src, g.adj.id(), Keys::Fields)?;
         drop(src);
         built.push((b, g.adj));
+    }
+    {
+        let mut sorted = degrees.finish()?;
+        let b = engine.bulk_build_pages_into(&mut sorted, g.degree, Keys::Prefix)?;
+        drop(sorted);
+        built.push((b, tx.tree(g.degree)?));
     }
     // Step 4: each index in identifier order, from its run of the one
     // sorted key stream, with its statistics.
@@ -887,7 +900,7 @@ fn resolved(l: &mut Load<'_, '_, '_>, m: &Meta, found: Option<u64>) -> Result<Op
 /// that failed a per-record check); the identifiers asked come in
 /// ascending order.
 fn lookup(
-    map: &mut Sorted<'_>,
+    map: &mut Sorted,
     cur: &mut Option<(Vec<u8>, u64)>,
     ident: &[u8],
 ) -> Result<Option<u64>, Error> {
@@ -915,23 +928,23 @@ fn lookup(
 /// elements, as a bulk build's source; each element's index keys go to
 /// their sorts, a node's labels to `labels`, an edge's adjacency keys to
 /// `adj`.
-struct Elements<'a, 's> {
-    sorted: Sorted<'s>,
+struct Elements<'a> {
+    sorted: Sorted,
     rejected: &'a HashSet<u64>,
     entity: Entity,
     indexes: &'a [SchemaDef],
     /// The one sort of every index's keys, each key led by its index's
     /// identifier (a lookup index's keys get it added).
-    keys: &'a mut Sorter<'s>,
-    labels: Option<&'a mut Sorter<'s>>,
-    adj: Option<&'a mut Sorter<'s>>,
+    keys: &'a mut Sorter,
+    labels: Option<&'a mut Sorter>,
+    adj: Option<&'a mut Sorter>,
     /// Nodes per label.
     counts: BTreeMap<u64, u64>,
     /// Elements written.
     n: u64,
 }
 
-impl SortedEntries for Elements<'_, '_> {
+impl SortedEntries for Elements<'_> {
     fn next_entry(&mut self) -> StorageResult<Option<(&[u8], &[u8])>> {
         loop {
             let Some((k, v)) = self.sorted.next_record()? else {
@@ -984,11 +997,7 @@ impl SortedEntries for Elements<'_, '_> {
             };
             for d in self.indexes {
                 for key in index_keys(d, id, &el) {
-                    if key.len() > MAX_KEY {
-                        return Err(StorageError::InvalidArgument(
-                            "a value too large for an index key of 1 024 bytes",
-                        ));
-                    }
+                    crate::index::check_index_key(&key)?;
                     if d.kind == crate::index::SchemaKind::Lookup {
                         self.keys
                             .push(&[&d.id.to_be_bytes()[..], &key].concat(), &[])?;
@@ -1006,24 +1015,57 @@ impl SortedEntries for Elements<'_, '_> {
     }
 }
 
+/// One node's adjacency counts per `(direction, type)`, and their total.
+type NodeDegree = (u64, BTreeMap<(u8, u64), u64>, u64);
+
 /// The sorted adjacency keys as a bulk build's source; each key at a
 /// labelled node adds to the `(label, type, direction)` statistics, the
-/// labels read in the same node order from `labels`.
-struct Adjacency<'a, 's> {
-    sorted: Sorted<'s>,
-    labels: Sorted<'s>,
+/// labels read in the same node order from `labels`; each node whose
+/// adjacency reaches the degree threshold gets its degree entries in
+/// `degrees`, in key order.
+struct Adjacency<'a> {
+    sorted: Sorted,
+    labels: Sorted,
     current: Option<(u64, Vec<u64>)>,
     graph: u64,
     stats: &'a mut crate::catalog::stats::Delta,
+    /// The counts of the node whose keys are being read.
+    degree: Option<NodeDegree>,
+    degrees: &'a mut Sorter,
 }
 
-impl SortedEntries for Adjacency<'_, '_> {
+impl Adjacency<'_> {
+    /// Writes the degree entries of the node counted so far, if dense.
+    fn flush_degree(&mut self) -> StorageResult<()> {
+        use crate::storage::graph::degree;
+        if let Some((node, counts, total)) = self.degree.take()
+            && total >= degree::DEGREE_THRESHOLD
+        {
+            for ((dir, ty), c) in counts {
+                self.degrees
+                    .push(&degree::key(node, dir, ty), &degree::value(c, 0))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl SortedEntries for Adjacency<'_> {
     fn next_entry(&mut self) -> StorageResult<Option<(&[u8], &[u8])>> {
         let Some((k, _)) = self.sorted.next_record()? else {
+            self.flush_degree()?;
             return Ok(None);
         };
         debug_assert_eq!(k.len(), ADJ_KEY_LEN);
         let a = crate::storage::graph::decode_adj(k).expect("built by the load");
+        if self.degree.as_ref().is_some_and(|d| d.0 != a.node) {
+            self.flush_degree()?;
+        }
+        let d = self
+            .degree
+            .get_or_insert_with(|| (a.node, BTreeMap::new(), 0));
+        *d.1.entry((a.dir, a.ty)).or_insert(0) += 1;
+        d.2 += 1;
         while self.current.as_ref().is_none_or(|(n, _)| *n < a.node) {
             match self.labels.next_record()? {
                 Some((lk, lv)) => {
@@ -1062,15 +1104,15 @@ impl SortedEntries for Adjacency<'_, '_> {
 
 /// The sorted keys of every index, each led by its index's identifier:
 /// the runs of consecutive indexes, read one after another.
-struct KeyStream<'s> {
-    sorted: Sorted<'s>,
+struct KeyStream {
+    sorted: Sorted,
     /// The first key of the next index's run, read past the end of the
     /// previous run.
     head: Option<Vec<u8>>,
     done: bool,
 }
 
-impl KeyStream<'_> {
+impl KeyStream {
     /// The next key if it belongs to index `index`.
     fn next_of(&mut self, index: u64) -> StorageResult<Option<Vec<u8>>> {
         if self.head.is_none() && !self.done {
@@ -1088,8 +1130,8 @@ impl KeyStream<'_> {
 
 /// The run of index `index` of a [`KeyStream`] as a bulk build's source,
 /// counting its entries and distinct keys (TS-17).
-struct Counted<'a, 's> {
-    stream: &'a mut KeyStream<'s>,
+struct Counted<'a> {
+    stream: &'a mut KeyStream,
     index: u64,
     /// Whether the stream added the index identifier (a lookup index).
     strip: bool,
@@ -1099,7 +1141,7 @@ struct Counted<'a, 's> {
     out: Vec<u8>,
 }
 
-impl SortedEntries for Counted<'_, '_> {
+impl SortedEntries for Counted<'_> {
     fn next_entry(&mut self) -> StorageResult<Option<(&[u8], &[u8])>> {
         let Some(k) = self.stream.next_of(self.index)? else {
             return Ok(None);

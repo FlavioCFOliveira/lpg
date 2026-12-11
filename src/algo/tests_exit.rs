@@ -59,6 +59,32 @@ const PARALLEL: [u16; 38] = [
 /// The nodes of the exit graph.
 const NODES: usize = 11;
 
+/// The edges of the exit graph (`Graph`).
+const EDGES: [(usize, usize, &str, f64); 22] = [
+    (0, 1, "D", 1.5),
+    (0, 2, "D", 2.25),
+    (1, 2, "D", 0.75),
+    (1, 3, "D", 3.0),
+    (2, 3, "D", 1.25),
+    (2, 4, "D", 4.5),
+    (3, 4, "D", 1.0),
+    (3, 5, "D", 2.5),
+    (4, 5, "D", 1.75),
+    (4, 6, "D", 3.25),
+    (5, 6, "D", 0.5),
+    (5, 7, "D", 2.0),
+    (6, 7, "D", 1.125),
+    (6, 8, "D", 2.75),
+    (7, 8, "D", 0.625),
+    (7, 9, "D", 3.5),
+    (8, 9, "D", 1.375),
+    (0, 9, "D", 9.0),
+    (9, 0, "C", 2.0),
+    (5, 3, "C", 1.0),
+    (8, 6, "C", 0.875),
+    (9, 10, "D", 1.0),
+];
+
 /// The transaction memory limit of the over-cap check.
 const LIMIT: u64 = 4096;
 
@@ -88,6 +114,23 @@ struct Graph {
 
 impl Graph {
     async fn new() -> Graph {
+        Graph::with_edges(
+            &EDGES,
+            NODES,
+            |a, b, w| if (a, b) == (9, 0) { -20.0 } else { w },
+        )
+        .await
+    }
+
+    /// A graph of `nodes` nodes of the exit graph's schema (uid, lat,
+    /// lng, vec, p, c; nodes past the eleventh repeat the first eleven's
+    /// values, shifted) with `edges`; `neg` gives an edge's `neg`
+    /// property from its endpoints and weight.
+    async fn with_edges(
+        edges: &[(usize, usize, &str, f64)],
+        nodes: usize,
+        neg: impl Fn(usize, usize, f64) -> f64,
+    ) -> Graph {
         let dir = graph_dir();
         let db = Database::create(
             dir.path(),
@@ -121,48 +164,34 @@ impl Graph {
         let prize = [3.0, 1.0, 4.0, 1.5, 5.0, 9.0, 2.0, 6.0, 5.5, 3.5, 2.5];
         let mut parts = Vec::new();
         let mut ps = Parameters::new();
-        for i in 0..11 {
+        for k in 0..nodes {
+            // Nodes past the eleventh repeat the first eleven's values,
+            // shifted.
+            let i = k % 11;
+            let shift = (k / 11) as f64;
             let label = if i < 5 { "G&A" } else { "G&B" };
             parts.push(format!(
-                "(n{i}:{label} {{uid: {i}, lat: {:e}, lng: {:e}, vec: $v{i}, p: {:e}, c: {}}})",
-                lat[i],
-                lng[i],
-                prize[i],
+                "(n{k}:{label} {{uid: {k}, lat: {:e}, lng: {:e}, vec: $v{k}, p: {:e}, c: {}}})",
+                lat[i] + shift * 0.01,
+                lng[i] - shift * 0.01,
+                prize[i] + shift,
                 usize::from(i >= 5)
             ));
             ps.insert(
-                format!("v{i}"),
-                Value::List(vec![Value::Float(vec[i][0]), Value::Float(vec[i][1])].into()),
+                format!("v{k}"),
+                Value::List(
+                    vec![
+                        Value::Float(vec[i][0] + shift),
+                        Value::Float(vec[i][1] - shift),
+                    ]
+                    .into(),
+                ),
             );
         }
-        let edges: [(usize, usize, &str, f64); 22] = [
-            (0, 1, "D", 1.5),
-            (0, 2, "D", 2.25),
-            (1, 2, "D", 0.75),
-            (1, 3, "D", 3.0),
-            (2, 3, "D", 1.25),
-            (2, 4, "D", 4.5),
-            (3, 4, "D", 1.0),
-            (3, 5, "D", 2.5),
-            (4, 5, "D", 1.75),
-            (4, 6, "D", 3.25),
-            (5, 6, "D", 0.5),
-            (5, 7, "D", 2.0),
-            (6, 7, "D", 1.125),
-            (6, 8, "D", 2.75),
-            (7, 8, "D", 0.625),
-            (7, 9, "D", 3.5),
-            (8, 9, "D", 1.375),
-            (0, 9, "D", 9.0),
-            (9, 0, "C", 2.0),
-            (5, 3, "C", 1.0),
-            (8, 6, "C", 0.875),
-            (9, 10, "D", 1.0),
-        ];
         for (i, (a, b, t, w)) in edges.iter().enumerate() {
             parts.push(format!(
                 "(n{a})-[:{t} {{weight: {w:e}, neg: {:e}, capacity: {}, cost: {}}}]->(n{b})",
-                if (*a, *b) == (9, 0) { -20.0 } else { *w },
+                neg(*a, *b, *w),
                 (i * 3) % 7 + 1,
                 (i * 5) % 4 + 1
             ));
@@ -189,7 +218,6 @@ impl Graph {
             key,
         }
     }
-
     fn n(&self, i: usize) -> Value {
         self.ids[i].clone()
     }
@@ -1026,4 +1054,169 @@ fn the_documented_entries_are_the_registered_ones() {
             want.join("\n")
         );
     }
+}
+
+/// Entries also run with `orientation` `REVERSE` and `UNDIRECTED` by
+/// [`every_entry_gives_the_recorded_rows_on_random_graphs`]: the entries
+/// the disk projection rewrote (rmp #94, design §5.6 B\*) and a sample of
+/// class B.
+const ORIENTED: [u16; 24] = [
+    4, 11, 24, 27, 29, 35, 42, 61, 62, 63, 64, 65, 78, 83, 85, 86, 90, 91, 120, 121, 163, 169, 171,
+    203,
+];
+
+/// A seeded random multigraph of the exit graph's schema: `n` nodes,
+/// `m` edges of types `D` and `C` between random ends, with parallel
+/// edges and self-loops; weights from a small set, so that ties occur;
+/// `neg` negative on about one edge in eight.
+async fn random_graph(seed: u64, n: usize, m: usize) -> Graph {
+    use rand::{Rng, SeedableRng};
+    let mut r = rand::rngs::ChaCha8Rng::seed_from_u64(seed);
+    let mut edges: Vec<(usize, usize, &str, f64)> = Vec::new();
+    while edges.len() < m {
+        let a = (r.next_u64() % n as u64) as usize;
+        let roll = r.next_u64() % 16;
+        let b = match roll {
+            0 => a,
+            1 if !edges.is_empty() => edges[(r.next_u64() % edges.len() as u64) as usize].1,
+            _ => (r.next_u64() % n as u64) as usize,
+        };
+        let t = if r.next_u64() % 4 == 0 { "C" } else { "D" };
+        let w = [0.5, 1.0, 1.5, 2.0, 2.25, 3.0][(r.next_u64() % 6) as usize];
+        edges.push((a, b, t, w));
+        if roll == 2 {
+            // A parallel edge.
+            edges.push((a, b, t, w + 1.0));
+        }
+    }
+    let flip = r.next_u64() as usize;
+    Graph::with_edges(&edges, n, move |a, b, w| {
+        if (a * 31 + b).wrapping_add(flip) % 8 == 0 {
+            -w
+        } else {
+            w
+        }
+    })
+    .await
+}
+
+/// rmp #94: every entry of the exit table gives the rows the in-memory
+/// projection gave (commit `57c9f23`), bit for bit and in the same order,
+/// on three seeded random multigraphs, and the rewritten entries also
+/// under `REVERSE` and `UNDIRECTED` ([`super::oracle`]: the stream runs
+/// are checked by `invoke`; the functions' rows here).
+#[test]
+fn every_entry_gives_the_recorded_rows_on_random_graphs() {
+    current(async {
+        for seed in [1u64, 2, 3] {
+            let g = random_graph(seed, 16, 34).await;
+            for call in table(&g) {
+                if call.proc.ends_with(".write") {
+                    continue;
+                }
+                let mut configs = vec![call.config.clone()];
+                if ORIENTED.contains(&call.alg)
+                    && let Some(c) = &call.config
+                {
+                    for o in ["REVERSE", "UNDIRECTED"] {
+                        configs.push(Some(crate::test_support::algo::with(
+                            c,
+                            "orientation",
+                            txt(o),
+                        )));
+                    }
+                }
+                for config in configs {
+                    let (text, ps) = text_of(&call, config.as_ref());
+                    let tx = g.s.begin(TransactionOptions::default()).await.unwrap();
+                    let out = match tx.execute(&text, ps).await {
+                        Ok(stream) => drain(stream).await,
+                        Err(e) => Err(e),
+                    };
+                    let _ = tx.rollback().await;
+                    if config.is_none() {
+                        let key = super::oracle::key(
+                            call.proc,
+                            &record(&[("seed", int(seed as i64))]),
+                            &call.args,
+                            0,
+                        );
+                        match &out {
+                            Ok(rows) => super::oracle::check(call.proc, key, Ok(rows)),
+                            Err(e) => super::oracle::check(call.proc, key, Err(e.code())),
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Entries whose time grows exponentially on a random graph, left out of
+/// [`lab_c_alg`]: 031 all simple paths, 169 maximal cliques, 171 clique
+/// counting, 180 cycles (every combination of up to 63 fundamental
+/// cycles), 181 elementary circuits, 189 and 190 isomorphism.
+const EXPONENTIAL: [u16; 7] = [31, 169, 171, 180, 181, 189, 190];
+
+/// Laboratory record (rmp #95): `c_alg`, the heap bytes per node that each
+/// entry's run adds, measured by the allocation counter of the memory
+/// check (`algo::mem_check`) on two seeded random graphs of the exit
+/// graph's schema, `n` = 250 and 1 000 with `m = n` (sparse, so that the
+/// exponential outputs stay small): `c_alg = (heap(1000) − heap(250)) /
+/// 750`, which cancels the fixed buffers; the reservation per node at
+/// `n` = 1 000 is printed beside it. Prints a Markdown table.
+#[test]
+#[ignore = "laboratory measurement"]
+fn lab_c_alg() {
+    use super::mem_check::{Figures, RECORD};
+    current(async {
+        let mut by_size: Vec<std::collections::BTreeMap<String, Figures>> = Vec::new();
+        for n in [250usize, 1000] {
+            let g = random_graph(21, n, n).await;
+            let mut got = std::collections::BTreeMap::new();
+            for call in table(&g) {
+                if call.proc.ends_with(".write")
+                    || call.config.is_none()
+                    || EXPONENTIAL.contains(&call.alg)
+                {
+                    continue;
+                }
+                *RECORD.lock().unwrap() = Some(Vec::new());
+                let (text, ps) = text_of(&call, call.config.as_ref());
+                let tx = g.s.begin(TransactionOptions::default()).await.unwrap();
+                let out = match tx.execute(&text, ps).await {
+                    Ok(stream) => drain(stream).await,
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = &out {
+                    eprintln!(
+                        "not measured: {:03} {} at n = {n}: {e}",
+                        call.alg, call.proc
+                    );
+                }
+                let ok = out.is_ok();
+                let _ = tx.rollback().await;
+                let runs = RECORD.lock().unwrap().take().unwrap_or_default();
+                if ok && let Some(f) = runs.into_iter().last() {
+                    got.insert(format!("{:03} {}", call.alg, call.proc), f);
+                }
+            }
+            by_size.push(got);
+        }
+        eprintln!("| ALG | Procedure | c_alg (B/node) | reserved / n at n = 1 000 (B/node) |");
+        eprintln!("|---|---|---|---|");
+        for (k, big) in &by_size[1] {
+            let Some(small) = by_size[0].get(k) else {
+                continue;
+            };
+            let dn = (big.n - small.n) as f64;
+            let c = (big.heap as f64 - small.heap as f64) / dn;
+            let (alg, proc) = k.split_once(' ').unwrap();
+            eprintln!(
+                "| {alg} | `{proc}` | {:.1} | {:.1} |",
+                c.max(0.0),
+                big.reserved as f64 / big.n as f64
+            );
+        }
+    });
 }

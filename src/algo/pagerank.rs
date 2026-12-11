@@ -62,7 +62,7 @@
 //! scheduler.
 
 use super::config::{Def, Key, Ty};
-use super::projection::{Ix, Projection, with_projection};
+use super::projection::{DiskProjection, Ix, with_projection};
 use super::sched::Sched;
 use super::{Entry, Output, RANK_WRITE, Run, SCORE};
 use crate::error::Error;
@@ -175,7 +175,7 @@ fn run_eigenvector(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 }
 
 fn page_rank<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     r: &mut Run<'_, '_>,
     variant: Variant,
 ) -> Result<Output, Error> {
@@ -237,7 +237,7 @@ fn page_rank<I: Ix>(
 /// Runs the supersteps (module documentation); the final state is in
 /// `prev`. Returns `ranIterations` and whether the run converged.
 fn supersteps<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     sched: &Sched,
     params: &Params,
     degree: &mut [f64],
@@ -348,7 +348,7 @@ fn trace_superstep(k: usize, state: &[NodeState]) {
 /// The degree array of a run: the out-degree, or the sum of the positive
 /// out-weights when weighted (GDS `DegreeCentrality` with `NATURAL`).
 fn degrees<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     sched: &Sched,
     weighted: bool,
     degree: &mut [f64],
@@ -372,7 +372,7 @@ fn degrees<I: Ix>(
 /// final ranks are in `prev`. `delta` holds a node's unnormalised value,
 /// which its messages carry.
 fn eigenvector<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     sched: &Sched,
     params: &Params,
     degree: &mut [f64],

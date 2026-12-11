@@ -1,47 +1,46 @@
-//! Checkpoints (TS-11): steps 1–5, the triggers and the thread
+//! Checkpoints (TS-11): steps 1–6, the triggers and the thread
 //! `lpg-checkpoint`.
 //!
-//! 0. **Statistics first.** The statistics are written to the statistics
-//!    tree as an internal batch built under the commit latch, and the
-//!    checkpoint waits until its group is durable, so its images lie below
-//!    the redo point ([`crate::catalog::stats::save`]). Crash safety alone
-//!    would not need the wait (step 2 writes the batch's pages once durable,
-//!    recovery replays every group from R, and open recounts statistics
-//!    older than the recovered commit); the wait keeps the redo point of a
-//!    clean close at the WAL end, so the next open replays nothing and a
-//!    migration may remove the WAL (TS-28). A batch that fails with the
-//!    database usable (ENOSPC, a refused memory reservation) is undone and
-//!    the checkpoint goes on: the statistics tree keeps an older timestamp,
-//!    which makes the open after a crash recount. The checkpoint at open
-//!    skips this step: the WAL writer does not run yet, and the statistics
-//!    were just loaded or recounted.
-//!
-//! 1. The redo point R is the durable LSN, read with the counters of the
-//!    same durable group: every group below R is durable.
-//! 2. Every dirty cache slot whose page LSN is durable is written. A slot
-//!    whose page LSN is not yet durable has its latest image in a group at
-//!    or after R, and that image holds every earlier change of the page; the
-//!    checkpoint waits until the durable LSN reaches it instead of writing
-//!    it, since recovery from R replays that group. PostgreSQL's
-//!    `FlushBuffer` instead forces the WAL up to the page LSN and writes the
-//!    page (R-PG `src/backend/storage/buffer/bufmgr.c:4565-4585`); here
-//!    only the WAL writer syncs the WAL, and a page that a commit keeps
-//!    changing is then never waited for twice. After the wait the skipped
-//!    slots are visited again and written if their page LSN is now
-//!    durable. An undone commit gives its frame positions back and puts
+//! 1. **Under the commit latch**: the statistics are written to the
+//!    statistics tree as an internal batch of the open group
+//!    ([`crate::catalog::stats::save`]); the checkpoint then waits until
+//!    every earlier group is durable, closes the open group if a member has
+//!    joined it, writes and syncs it itself ([`Wal::write_open_group`]), and
+//!    sets the redo point R to its end, the WAL end, and the full-page
+//!    horizon to R (TS-10). No member can join the group between the batch
+//!    and the close, so the batch lies below R and every later record lies
+//!    at or after R, made with the new horizon. R is a group boundary.
+//!    Holding the latch over one group write is the cost of fixing R there:
+//!    the large path does the same for its commit record (TS-16 L4). A
+//!    statistics batch that fails with the database usable (ENOSPC, a
+//!    refused memory reservation) is undone and ends the checkpoint without
+//!    writing `CONTROL` (TS-11 Statistics batch failure). The open's
+//!    checkpoint saves the statistics the same way: before its batch
+//!    changes a page, it writes a `CONTROL` slot whose sequence number is
+//!    the salt of the batch's frames, since the writer has not started yet
+//!    (TS-09 Salt).
+//! 2. R is durable once step 1 ends.
+//! 3. Every dirty cache slot whose page LSN is durable is written. A slot
+//!    whose page LSN is not yet durable was changed after R, and that change
+//!    logged a full-page image (TS-10); the checkpoint still waits until the
+//!    durable LSN reaches it and visits it again, because the batch that
+//!    changed it may be undone and put an older image back, which then must
+//!    be written. An undone commit gives its stream bytes back and puts
 //!    pages back to older images, so the visits repeat until one wait and
 //!    one visit see no undo.
-//! 3. `sync_data` of the data file.
-//! 4. The next `CONTROL` slot: R, the counters and the clean-shutdown flag.
-//! 5. Segments below R are recycled or removed ([`Wal::recycle`]).
+//! 4. `sync_data` of the data file.
+//! 5. The next `CONTROL` slot: R, the counters and the clean-shutdown flag.
+//! 6. Segments below R are recycled or removed ([`Wal::recycle`]).
 //!
 //! Each checkpoint also sends the buffer pool's hit and miss counts to the
 //! metrics sink ([`super::pool::Pool::publish_metrics`]).
 //!
 //! Checkpoints run one at a time. Triggers: every 15 minutes or every
-//! 100 000 commits, whichever comes first (the thread); at clean close and
-//! at open (the engine); on request ([`super::engine::Engine::checkpoint`]);
-//! at the start of a backup ([`run_held`]).
+//! 100 000 commits, whichever comes first, and when the WAL written since
+//! R reaches [`super::engine::CHECKPOINT_WAL_BYTES`] (the thread, woken by
+//! the WAL writer, [`Checkpoints::note_wal`]); at clean close and at open
+//! (the engine); on request ([`super::engine::Engine::checkpoint`]); at the
+//! start of a backup ([`run_held`]).
 //!
 //! The thread `lpg-checkpoint` also creates WAL segments ahead of use when
 //! the WAL writer asks for it ([`Checkpoints::request_precreate`]), so the
@@ -49,6 +48,7 @@
 //! D4).
 //!
 //! [`Wal::recycle`]: super::wal::Wal::recycle
+//! [`Wal::write_open_group`]: super::wal::Wal::write_open_group
 
 use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::sync::{Condvar, Mutex, MutexGuard, PoisonError};
@@ -67,13 +67,13 @@ use crate::obs::names::checkpointing::{
 pub(crate) struct Stats {
     /// The redo point recorded.
     pub(crate) redo: u64,
-    /// Pages written by step 2.
+    /// Pages written by step 3.
     pub(crate) pages_written: u64,
-    /// Slots whose page LSN step 2 waited for instead of writing them.
+    /// Slots whose page LSN step 3 waited for instead of writing them.
     pub(crate) pages_waited: u64,
-    /// Segments renamed by step 5.
+    /// Segments renamed by step 6.
     pub(crate) recycled: u64,
-    /// Segments removed by step 5.
+    /// Segments removed by step 6.
     pub(crate) removed: u64,
     /// Wall time.
     pub(crate) duration: Duration,
@@ -84,6 +84,9 @@ struct Trigger {
     stop: bool,
     /// Set by the WAL writer: create the next segment ahead of use.
     precreate: bool,
+    /// Set by the WAL writer: the WAL since the redo point reached the
+    /// volume trigger.
+    volume: bool,
 }
 
 /// The checkpoint state of one database.
@@ -94,6 +97,8 @@ pub(crate) struct Checkpoints {
     cv: Condvar,
     /// Commits since the last checkpoint started.
     commits: AtomicU64,
+    /// The redo point of the last checkpoint, read by the volume trigger.
+    redo: AtomicU64,
     tuning: Tuning,
 }
 
@@ -105,6 +110,7 @@ impl Checkpoints {
             trigger: Mutex::new(Trigger::default()),
             cv: Condvar::new(),
             commits: AtomicU64::new(0),
+            redo: AtomicU64::new(redo),
             tuning,
         }
     }
@@ -122,6 +128,22 @@ impl Checkpoints {
         }
     }
 
+    /// Called by the WAL writer after each durable group, with the WAL end
+    /// `end`: wakes the thread once the WAL written since the redo point
+    /// reaches the volume trigger (TS-11 Triggers).
+    pub(crate) fn note_wal(&self, end: u64) {
+        // Relaxed: a stale redo point only advances or delays one wake-up;
+        // the trigger's own latch orders the flag.
+        if end.saturating_sub(self.redo.load(Ordering::Relaxed)) >= self.tuning.checkpoint_wal_bytes
+        {
+            let mut t = self.trigger();
+            if !t.volume {
+                t.volume = true;
+                self.cv.notify_one();
+            }
+        }
+    }
+
     /// Asks the thread to create the next WAL segment ahead of use
     /// ([`super::wal::Wal::precreate`]).
     pub(crate) fn request_precreate(&self) {
@@ -136,30 +158,33 @@ impl Checkpoints {
     }
 }
 
-/// Runs one checkpoint (TS-11 steps 1–5). With `clean`, its `CONTROL` slot
+/// Runs one checkpoint (TS-11 steps 1–6). With `clean`, its `CONTROL` slot
 /// records a clean shutdown; only clean close passes it.
 ///
 /// # Errors
 ///
 /// [`super::error::Error::Unusable`]; an I/O error, which sets the unusable
-/// latch; the WAL writer's failure while step 2 waits for it.
+/// latch; the WAL writer's failure while step 1 or 3 waits for it; ENOSPC
+/// or [`super::error::Error::MemoryLimit`] of the statistics batch, undone,
+/// with the database usable and no `CONTROL` written.
 pub(crate) fn run(core: &Core, clean: bool) -> Result<Stats> {
-    run_with(core, clean, false, true)
+    run_with(core, clean, false, false)
 }
 
-/// The checkpoint of TS-13 step 8, before the WAL writer runs: without the
-/// statistics batch (step 0).
+/// The checkpoint of TS-13 step 8, before the WAL writer runs. A
+/// statistics batch first writes a `CONTROL` slot, whose sequence number
+/// becomes the salt of its frames (TS-09 Salt).
 ///
 /// # Errors
 ///
 /// As [`run`].
 pub(crate) fn run_open(core: &Core) -> Result<Stats> {
-    run_with(core, false, false, false)
+    run_with(core, false, false, true)
 }
 
 /// Runs one checkpoint at the start of a backup (TS-11 trigger, TS-26
 /// backup step 1) and holds WAL recycling at its redo point R: the hold is
-/// placed before step 5, under the checkpoint latch, so no checkpoint
+/// placed before step 6, under the checkpoint latch, so no checkpoint
 /// recycles a segment that holds an LSN at or above R until
 /// [`super::wal::Wal::release`]. Returns R in [`Stats::redo`].
 ///
@@ -167,10 +192,39 @@ pub(crate) fn run_open(core: &Core) -> Result<Stats> {
 ///
 /// As [`run`]; no hold is left after an error.
 pub(crate) fn run_held(core: &Core) -> Result<Stats> {
-    run_with(core, false, true, true)
+    run_with(core, false, true, false)
 }
 
-fn run_with(core: &Core, clean: bool, hold: bool, statistics: bool) -> Result<Stats> {
+/// Step 1, under the commit latch: the statistics batch, the close and
+/// write of the open group, and the redo point and full-page horizon.
+/// Returns R and the counters of the last commit below it.
+fn fix_redo_point(core: &Core, open: bool) -> Result<(u64, super::wal::Counters)> {
+    crate::catalog::stats::reserve(core)?;
+    let mut st = core.store().lock();
+    core.health.check()?;
+    crate::catalog::stats::save(core, &mut st, || {
+        if open {
+            // The writer has not started, so this open has no salt yet: a
+            // `CONTROL` slot written now gives one above every frame on
+            // disk, before the batch's frames exist (TS-09 Salt).
+            let mut control = core.control();
+            let c = *control.current();
+            control.write(Control {
+                clean_shutdown: false,
+                ..c
+            })?;
+            core.wal.set_salt(control.sequence());
+        }
+        Ok(())
+    })?;
+    let log = st.log();
+    core.wal.write_open_group(&mut log.group)?;
+    let redo = log.group.start();
+    log.horizon = redo;
+    Ok((redo, log.counters))
+}
+
+fn run_with(core: &Core, clean: bool, hold: bool, open: bool) -> Result<Stats> {
     let mut prev_redo = core
         .checkpoints
         .run
@@ -179,28 +233,26 @@ fn run_with(core: &Core, clean: bool, hold: bool, statistics: bool) -> Result<St
     core.health.check()?;
     let started = Instant::now();
     core.checkpoints.commits.store(0, Ordering::Relaxed);
-    // Step 0.
-    if statistics {
-        match crate::catalog::stats::save(core) {
-            Ok(Some(seq)) => core.wal.wait_durable(seq)?,
-            Ok(None) => {}
-            Err(_) if !core.health.is_unusable() => {}
-            Err(e) => return Err(e),
-        }
-    }
-    // Step 1.
-    let (redo, counters) = core.wal.durable_point();
-    // Step 2. Every slot dirty at the start is written, as PostgreSQL's
+    // Cleared first, so that a checkpoint that fails with the database
+    // usable is retried at the writer's next group, not at once; and again
+    // once R moved, for a group that saw the old R meanwhile.
+    core.checkpoints.trigger().volume = false;
+    // Steps 1 and 2.
+    let (redo, counters) = fix_redo_point(core, open)?;
+    core.checkpoints.redo.store(redo, Ordering::Relaxed);
+    core.checkpoints.trigger().volume = false;
+    #[cfg(test)]
+    super::wal::TestPoints::run(&core.wal.points.checkpoint_fixed);
+    // Step 3. Every slot dirty at the start is written, as PostgreSQL's
     // `BufferSync` writes every buffer dirty when the checkpoint began
     // (R-PG `src/backend/storage/buffer/bufmgr.c:3598-3640`), except a slot
-    // whose page LSN is not durable: its latest image is in a group at or
-    // after R. The skipped slots are visited again once their groups are
-    // durable, and written if their page LSN now is. A slot whose page LSN
-    // rose meanwhile holds a later change; its image at the LSN it was
-    // skipped with is durable after R. An undo puts pages back to older
-    // images and page LSNs, which may be at or below R: so the undo epoch
-    // is read before each pass, and the loop ends only after a wait and a
-    // revisit during which no commit was undone.
+    // whose page LSN is not durable: it was changed after R, which logged
+    // its full-page image (TS-10). The skipped slots are visited again once
+    // their groups are durable, and written if their page LSN now is: an
+    // undo puts pages back to older images and page LSNs, which may be at
+    // or below R. So the undo epoch is read before each pass, and the loop
+    // ends only after a wait and a revisit during which no commit was
+    // undone.
     let mut epoch = core.wal.undo_epoch();
     let mut skipped = Vec::new();
     let mut written = core.pool.checkpoint_pass(None, &mut skipped)?;
@@ -216,9 +268,9 @@ fn run_with(core: &Core, clean: bool, hold: bool, statistics: bool) -> Result<St
             break;
         }
     }
-    // Step 3.
-    core.data.sync()?;
     // Step 4.
+    core.data.sync()?;
+    // Step 5.
     {
         let mut control = core.control();
         let c = *control.current();
@@ -232,7 +284,7 @@ fn run_with(core: &Core, clean: bool, hold: bool, statistics: bool) -> Result<St
             ..c
         })?;
     }
-    // Step 5.
+    // Step 6.
     if hold {
         core.wal.hold(redo);
     }
@@ -271,9 +323,12 @@ fn run_with(core: &Core, clean: bool, hold: bool, statistics: bool) -> Result<St
 }
 
 /// The loop of thread `lpg-checkpoint`: a checkpoint every
-/// `checkpoint_interval`, or as soon as `checkpoint_commits` commits have
-/// been counted, until [`Checkpoints::stop`]. After a failed checkpoint
-/// the database is unusable, and the thread only waits for the stop.
+/// `checkpoint_interval`, as soon as `checkpoint_commits` commits have been
+/// counted, or once the WAL since the redo point reaches
+/// `checkpoint_wal_bytes`, until [`Checkpoints::stop`]. After a checkpoint
+/// that left the database unusable, the thread only waits for the stop; a
+/// checkpoint that failed with the database usable (its statistics batch,
+/// undone) is retried at the next trigger.
 pub(crate) fn run_thread(core: &Core) {
     let cp = &core.checkpoints;
     let mut last = Instant::now();
@@ -293,7 +348,9 @@ pub(crate) fn run_thread(core: &Core) {
                     continue;
                 }
                 if !broken {
-                    if cp.commits.load(Ordering::Relaxed) >= cp.tuning.checkpoint_commits {
+                    if t.volume
+                        || cp.commits.load(Ordering::Relaxed) >= cp.tuning.checkpoint_commits
+                    {
                         break;
                     }
                     let elapsed = last.elapsed();
@@ -310,7 +367,7 @@ pub(crate) fn run_thread(core: &Core) {
                 }
             }
         }
-        broken = run(core, false).is_err();
+        broken = run(core, false).is_err() && core.health.is_unusable();
         last = Instant::now();
     }
 }

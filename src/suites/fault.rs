@@ -63,6 +63,7 @@ use crate::storage::engine::{CONTROL, Engine, Tuning, data_name};
 use crate::storage::error::Error;
 use crate::storage::fault::{Call, Crash, Fault, FaultStorage, Kind};
 use crate::storage::sort::{MIN_MEMORY, is_sort_temp};
+use crate::storage::spill::TMP;
 use crate::storage::wal::parse_segment_name;
 use crate::storage::{FsStorage, Storage};
 use crate::test_support::seed;
@@ -154,7 +155,7 @@ fn assert_intact(e: &Engine, what: &str) {
     let p = e.check_integrity_except(&raw).unwrap();
     assert!(p.is_empty(), "{what}: {p:?}");
     // TS-17: after any open, the statistics are exact.
-    let stats = e.core().catalog.stats().counts().clone();
+    let stats = e.core().catalog.stats().exact();
     assert!(
         stats == crate::storage::graph::recount(e.core()).unwrap(),
         "{what}: the statistics differ from a recount"
@@ -288,6 +289,23 @@ impl Run {
     }
 }
 
+/// The oracle of a failed checkpoint: a checkpoint that fails and leaves
+/// the database usable failed with ENOSPC or a refused memory reservation
+/// in its statistics batch or in the creation of a segment for its group,
+/// undone, with no `CONTROL` written (TS-11 Statistics batch failure);
+/// every other failure, a failed write with ENOSPC included, leaves the
+/// database unusable (TS-12). Returns whether the workload goes on.
+fn checkpoint_failed(e: &Engine, err: &Error) -> bool {
+    if e.check().is_err() {
+        return false;
+    }
+    assert!(
+        err.is_no_space() || matches!(err, Error::MemoryLimit { .. }),
+        "a failed checkpoint left the database usable: {err}"
+    );
+    true
+}
+
 /// Prepares `w` without any fault armed.
 fn setup(w: Workload, r: &Run) -> State {
     let (e, tree, mut base) = r.create();
@@ -304,7 +322,6 @@ fn setup(w: Workload, r: &Run) -> State {
     };
     let pre = match w {
         Workload::Commits => 0,
-        // Enough WAL to fill the first segment, with about 25 dirty pages.
         Workload::Checkpoint => 100,
         _ => 5,
     };
@@ -312,6 +329,18 @@ fn setup(w: Workload, r: &Run) -> State {
         let b = batch(c);
         commit(&e, tree, &b).unwrap();
         apply(&mut base, &b);
+    }
+    if w == Workload::Checkpoint {
+        // Enough WAL to fill the first segment, with about 25 dirty pages:
+        // a leaf change is a record of about 460 bytes (TS-09 Records), so
+        // 18 commits each rewrite every batch key 80 times with its value.
+        let again: Vec<(Vec<u8>, Option<Vec<u8>>)> = (0..80)
+            .flat_map(|_| (0..KEYS).step_by(STRIDE))
+            .map(|i| (key(i), base.get(&key(i)).cloned()))
+            .collect();
+        for _ in 0..18 {
+            commit(&e, tree, &again).unwrap();
+        }
     }
     // A segment created ahead of use is created now, not during the run.
     e.wal().precreate();
@@ -326,8 +355,11 @@ fn setup(w: Workload, r: &Run) -> State {
         }
         Workload::Transactions => {
             // The workload runs the collector's passes itself, so that its
-            // calls are the same in every run.
+            // calls are the same in every run; each internal batch of a
+            // pass gets its own WAL group, which the WAL writer's timing
+            // would otherwise decide (rmp #80).
             crate::tx::tests::pause_gc(&e);
+            e.core().mvcc.gc_trace().settle = true;
             let side = e.create_trees(1).unwrap()[0];
             e.token(crate::catalog::TokenKind::Label, "L").unwrap();
             e.token(crate::catalog::TokenKind::EdgeType, "T").unwrap();
@@ -401,11 +433,10 @@ fn run(w: Workload, r: &Run, s: &mut State, arm: Arm) {
         Workload::Commits => {
             let e = s.engine.as_ref().unwrap();
             for c in 1..=60 {
-                if c == 10 && e.checkpoint().is_err() {
-                    assert!(
-                        e.check().is_err(),
-                        "a failed checkpoint left the database usable"
-                    );
+                if c == 10
+                    && let Err(err) = e.checkpoint()
+                    && !checkpoint_failed(e, &err)
+                {
                     return;
                 }
                 let b = batch(c);
@@ -537,8 +568,8 @@ fn verify(w: Workload, r: &Run, s: &State, arm: Arm, what: &str) {
                 "{what}: a returned index creation is lost"
             );
             assert_intact(&e, what);
-            // The open recovered: the collector's seed scan finds the
-            // delete stamps and the dropped tree again, and its pass
+            // The open recovered: the collector's first pass finds the
+            // delete stamps and the dropped tree in the garbage tree and
             // removes them; the result passes the integrity check.
             let (side, _) = s.side.as_ref().unwrap();
             crate::test_support::wait_until(&format!("{what}: the dropped tree is freed"), || {
@@ -579,7 +610,9 @@ fn verify(w: Workload, r: &Run, s: &State, arm: Arm, what: &str) {
                 .open(r.db.path())
                 .unwrap_or_else(|e| panic!("{what}: reopen: {e}"));
             assert_prefix(&e, s, what);
-            let names = FsStorage.list(r.db.path()).unwrap();
+            // Through the fault storage, which hides the files it keeps to
+            // undo an unsynced removal; `tmp/` is never synced (TS-05).
+            let names = r.fault.list(&r.db.path().join(TMP)).unwrap();
             assert!(
                 !names.iter().any(|n| is_sort_temp(n)),
                 "{what}: open left sort files: {names:?}"
@@ -610,7 +643,7 @@ fn verify(w: Workload, r: &Run, s: &State, arm: Arm, what: &str) {
                 .unwrap_or_else(|e| panic!("{what}: reopen: {e}"));
             let loaded = fast_matches_model(&e, what);
             assert!(!s.loaded || loaded, "{what}: a returned fast load is lost");
-            let names = FsStorage.list(r.db.path()).unwrap();
+            let names = r.fault.list(&r.db.path().join(TMP)).unwrap();
             assert!(
                 !names.iter().any(|n| is_sort_temp(n)),
                 "{what}: open left sort files: {names:?}"
@@ -1239,11 +1272,9 @@ fn run_transactions(s: &mut State, arm: Arm) {
             // (TS-11).
             if let Err(err) = e.checkpoint() {
                 assert!(armed, "unexpected failure: {err}");
-                assert!(
-                    e.check().is_err(),
-                    "a failed checkpoint left the database usable"
-                );
-                return;
+                if !checkpoint_failed(e, &err) {
+                    return;
+                }
             }
         }
         if c % 6 == 0 {
@@ -1439,7 +1470,11 @@ fn fast_matches_model(e: &Engine, what: &str) -> bool {
         .catalog
         .schema()
         .values()
-        .filter(|d| d.graph == crate::catalog::DEFAULT_GRAPH_ID && d.kind.is_index())
+        .filter(|d| {
+            d.graph == crate::catalog::DEFAULT_GRAPH_ID
+                && d.kind.is_index()
+                && !crate::catalog::DEFAULT_LOOKUP_IDS.contains(&d.id)
+        })
         .map(|d| d.id)
         .collect();
     assert_eq!(indexes.len(), 2, "{what}: the owned and the range index");
@@ -1692,7 +1727,7 @@ fn open(dir: &Path) -> Result<Engine, Error> {
 /// The groups of the WAL segment `path`, as `(first LSN, end LSN)`, from
 /// LSN 0 to the first frame that is not valid.
 fn groups(path: &Path) -> Vec<(u64, u64)> {
-    use crate::storage::wal::{FRAME_BYTES, FRAME_SIZE, KIND_COMMIT, commit_record, decode_frame};
+    use crate::storage::wal::{FRAME_BYTES, FRAME_SIZE, KIND_COMMIT, decode_frame};
     let f = FsStorage.open(path).unwrap();
     let mut out = Vec::new();
     let mut buf = vec![0u8; FRAME_SIZE];
@@ -1705,7 +1740,7 @@ fn groups(path: &Path) -> Vec<(u64, u64)> {
             return out;
         };
         if h.kind == KIND_COMMIT {
-            out.push((commit_record(&buf).first_lsn, lsn + FRAME_BYTES));
+            out.push((h.first_lsn, lsn + FRAME_BYTES));
         }
         lsn += FRAME_BYTES;
     }

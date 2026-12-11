@@ -248,3 +248,54 @@ fn every_category_but_bolt_reports_a_metric() {
         assert!(m.counter(indexes::LOOKUP_QUERIED) >= 1, "{m}");
     });
 }
+
+/// AC of rmp #79 (gap M9, TS-09 Expected volume): once the pages a commit
+/// changes have had their first change after the redo point, a lone commit
+/// of one edge between two existing nodes logs leaf and header records
+/// only, and its group is one frame: the `APPENDED_BYTES` metric grows by
+/// exactly one frame (8 224 bytes). The first edge's group, which logs the
+/// full images of those pages, is several frames.
+#[test]
+fn a_lone_single_edge_commit_writes_one_wal_frame() {
+    use crate::storage::wal::FRAME_BYTES;
+    current(async {
+        let d = graph_dir();
+        let sink = Arc::new(RecordingSink::default());
+        let auth = TestAuth::new();
+        let db = create_with(d.path(), &auth, &sink, CAP).await;
+        wait_builds(&db);
+        let s = session(&db, OWNER).await;
+        rows(
+            &s,
+            "INSERT (:M {v: 1}), (:M {v: 2}), (:M {v: 3}), (:M {v: 4})",
+        )
+        .await;
+        let log = |m: &crate::obs::recording::Metrics| {
+            (
+                m.counter(transaction_log::GROUPS),
+                m.counter(transaction_log::FRAMES),
+                m.counter(transaction_log::APPENDED_BYTES),
+            )
+        };
+        let edge = |a: i64, b: i64| {
+            format!("MATCH (a:M {{v: {a}}}), (b:M {{v: {b}}}) INSERT (a)-[:R]->(b)")
+        };
+        let before = log(&sink.snapshot());
+        rows(&s, &edge(1, 2)).await;
+        let first = log(&sink.snapshot());
+        rows(&s, &edge(3, 4)).await;
+        let second = log(&sink.snapshot());
+        assert!(
+            first.1 - before.1 > 1,
+            "the first edge's group: {first:?} {before:?}"
+        );
+        assert_eq!(
+            (second.0 - first.0, second.1 - first.1, second.2 - first.2),
+            (1, 1, FRAME_BYTES),
+            "one group of one frame"
+        );
+        assert_eq!(int(&s, "MATCH ()-[r:R]->() RETURN count(r) AS c").await, 2);
+        drop(s);
+        db.close().await.unwrap();
+    });
+}

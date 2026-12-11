@@ -155,6 +155,12 @@ pub mod names {
         /// Gauge: bytes of the data file reserved with `reserve` and not yet
         /// in use (TS-05).
         pub const RESERVED_UNUSED: &str = "store.size.reserved_unused";
+        /// Counter: bytes of the spill files in `tmp/` (TS-05 Spill files),
+        /// each file's length added when it is removed, as PostgreSQL adds
+        /// a temporary file's size to `temp_bytes` when it deletes the file
+        /// (R-PG `src/backend/storage/file/fd.c:1515-1521`,
+        /// `src/backend/utils/activity/pgstat_database.c:229`). lpg name.
+        pub const SPILL_BYTES: &str = "store.spill_bytes";
     }
 }
 
@@ -215,6 +221,7 @@ mod tests {
             store_size::FULL,
             store_size::DATABASE,
             store_size::RESERVED_UNUSED,
+            store_size::SPILL_BYTES,
             query_execution::SUCCESS,
             query_execution::FAILURE,
             query_execution::LATENCY_MILLIS,

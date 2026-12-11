@@ -5,7 +5,14 @@
 //!
 //! * A write operator is blocking: it reads all its input, then writes
 //!   row by row in the caller's transaction, then emits its rows (module
-//!   documentation of [`super`]).
+//!   documentation of [`super`]). Its input rows, its output rows and the
+//!   elements it wrote are each a [`RowSpool`] (design Q4 of M-S8Q, rmp
+//!   #91; TS-20 Write operators): in memory up to a third of the operator
+//!   quota each, then in a spill file of `tmp/`, read back in the order
+//!   they were appended, as PostgreSQL's `tuplestore.c` keeps tuples in
+//!   memory up to its limit and then in a `BufFile` (R-PG @ `71e406c`
+//!   `src/backend/utils/sort/tuplestore.c:16-23`). So neither the rows
+//!   nor the written elements are bounded by the memory cap.
 //! * **Closed graph types.** After a write operator on a graph of a closed
 //!   type has written every row, each element it created or changed is
 //!   checked against the type ([`crate::query::graph_type`]); one that no
@@ -22,8 +29,8 @@
 
 use std::collections::BTreeSet;
 
-use super::ops::Queue;
-use super::{Batch, Cx, Held, Operator, row_bytes};
+use super::ops::{corrupt, too_large};
+use super::{Batch, Cx, Operator, Workspace};
 use crate::catalog::{Definition, Kind, ROOT, TokenKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -33,7 +40,9 @@ use crate::query::bound::{
 use crate::query::expr::{Slot, eval, invalid_type, type_name};
 use crate::query::graph_type::GraphType;
 use crate::storage::graph::Graph;
+use crate::storage::spill::{OP_KIND, RowSpool};
 use crate::types::Value;
+use crate::types::record::{decode_row, encode_row};
 
 /// What a write operator writes.
 enum Kind_ {
@@ -42,13 +51,27 @@ enum Kind_ {
     Remove(Vec<(Slot, Name)>),
 }
 
-/// A write operator.
+/// The spools a write operator keeps alive at once (input, output and
+/// written elements); each workspace takes this share of the operator
+/// quota (TS-20 Memory).
+const SPOOLS: u64 = 3;
+
+/// A write operator (module documentation).
 struct Write {
     child: Box<dyn Operator>,
     graph: usize,
     kind: Kind_,
-    out: Queue,
-    held: Held,
+    /// The output rows, read back once every row is applied and checked.
+    out: Option<Box<RowSpool>>,
+    /// The workspace of the input spool.
+    wi: Workspace,
+    /// The workspace of the output spool.
+    wo: Workspace,
+    /// The sum of the peaks of the operator's workspaces: at least the
+    /// most bytes it reserved at once (PROFILE).
+    peak: u64,
+    /// The encoding buffer of one row.
+    buf: Vec<u8>,
     done: bool,
 }
 
@@ -81,8 +104,11 @@ fn write(child: Box<dyn Operator>, graph: usize, kind: Kind_) -> Box<dyn Operato
         child,
         graph,
         kind,
-        out: Queue::default(),
-        held: Held::default(),
+        out: None,
+        wi: Workspace::part(SPOOLS),
+        wo: Workspace::part(SPOOLS),
+        peak: 0,
+        buf: Vec::new(),
         done: false,
     })
 }
@@ -157,104 +183,103 @@ fn null_element() -> Error {
     )
 }
 
-impl Write {
-    /// Writes one row; records the elements written.
-    fn apply(
-        &self,
-        cx: &mut Cx<'_>,
-        g: &Graph,
-        mut row: Vec<Value>,
-        written: &mut Vec<Value>,
-    ) -> Result<Vec<Value>, Error> {
-        match &self.kind {
-            Kind_::Insert(p) => {
-                let mut ids = Vec::with_capacity(p.nodes.len());
-                for n in &p.nodes {
-                    if n.existing {
-                        match row[n.slot] {
-                            Value::Node(id) => ids.push(id),
-                            _ => return Err(null_element()),
-                        }
-                        continue;
+/// Writes one row of a write operator of `kind`; records the elements
+/// written.
+fn apply(
+    kind: &Kind_,
+    cx: &mut Cx<'_>,
+    g: &Graph,
+    mut row: Vec<Value>,
+    written: &mut Written,
+) -> Result<Vec<Value>, Error> {
+    match kind {
+        Kind_::Insert(p) => {
+            let mut ids = Vec::with_capacity(p.nodes.len());
+            for n in &p.nodes {
+                if n.existing {
+                    match row[n.slot] {
+                        Value::Node(id) => ids.push(id),
+                        _ => return Err(null_element()),
                     }
-                    let mut labels = Vec::with_capacity(n.labels.len());
-                    for l in &n.labels {
-                        labels.push(match l.token {
-                            Some(t) => t,
-                            None => cx.tx.token(TokenKind::Label, &l.name)?,
-                        });
-                    }
-                    let props = eval_props(cx, &n.props, &row)?;
-                    let id = cx.tx.create_node(g, &labels, &props)?;
-                    cx.st.counters.nodes_created += 1;
-                    cx.st.counters.properties_set += props.len() as u64;
-                    row[n.slot] = Value::Node(id);
-                    written.push(Value::Node(id));
-                    ids.push(id);
+                    continue;
                 }
-                for e in &p.edges {
-                    let ty = match e.ty.token {
+                let mut labels = Vec::with_capacity(n.labels.len());
+                for l in &n.labels {
+                    labels.push(match l.token {
                         Some(t) => t,
-                        None => cx.tx.token(TokenKind::EdgeType, &e.ty.name)?,
-                    };
-                    let props = eval_props(cx, &e.props, &row)?;
-                    let id = cx.tx.create_edge(g, ids[e.src], ids[e.dst], ty, &props)?;
-                    cx.st.counters.edges_created += 1;
-                    cx.st.counters.properties_set += props.len() as u64;
-                    row[e.slot] = Value::Edge(id);
-                    written.push(Value::Edge(id));
+                        None => cx.tx.token(TokenKind::Label, &l.name)?,
+                    });
                 }
+                let props = eval_props(cx, &n.props, &row)?;
+                let id = cx.tx.create_node(g, &labels, &props)?;
+                cx.st.counters.nodes_created += 1;
+                cx.st.counters.properties_set += props.len() as u64;
+                row[n.slot] = Value::Node(id);
+                written.push(cx, &Value::Node(id))?;
+                ids.push(id);
             }
-            Kind_::Set(items) => {
-                // The properties this SET has assigned in this row, by
-                // element; `None` stands for all of them (`SET n = {…}`).
-                let mut assigned: Vec<(Value, Option<u64>)> = Vec::new();
-                for item in items {
-                    match item {
-                        SetItem::Prop(s, k, e) => {
-                            let v = eval(e, &row, cx)?;
+            for e in &p.edges {
+                let ty = match e.ty.token {
+                    Some(t) => t,
+                    None => cx.tx.token(TokenKind::EdgeType, &e.ty.name)?,
+                };
+                let props = eval_props(cx, &e.props, &row)?;
+                let id = cx.tx.create_edge(g, ids[e.src], ids[e.dst], ty, &props)?;
+                cx.st.counters.edges_created += 1;
+                cx.st.counters.properties_set += props.len() as u64;
+                row[e.slot] = Value::Edge(id);
+                written.push(cx, &Value::Edge(id))?;
+            }
+        }
+        Kind_::Set(items) => {
+            // The properties this SET has assigned in this row, by
+            // element; `None` stands for all of them (`SET n = {…}`).
+            let mut assigned: Vec<(Value, Option<u64>)> = Vec::new();
+            for item in items {
+                match item {
+                    SetItem::Prop(s, k, e) => {
+                        let v = eval(e, &row, cx)?;
+                        if !v.is_null() {
+                            property_value(&v)?;
+                        }
+                        let key = key_token(cx, k)?;
+                        once(&mut assigned, &row[*s], Some(key))?;
+                        // A NULL element is left alone and counts no
+                        // property set (openCypher TCK `Set1.feature`
+                        // [8]: no side effects).
+                        if change(cx, g, &row[*s], |props| {
+                            props.retain(|(x, _)| *x != key);
                             if !v.is_null() {
-                                property_value(&v)?;
+                                props.push((key, v.clone()));
                             }
-                            let key = key_token(cx, k)?;
-                            once(&mut assigned, &row[*s], Some(key))?;
-                            // A NULL element is left alone and counts no
-                            // property set (openCypher TCK `Set1.feature`
-                            // [8]: no side effects).
-                            if change(cx, g, &row[*s], |props| {
-                                props.retain(|(x, _)| *x != key);
-                                if !v.is_null() {
-                                    props.push((key, v.clone()));
-                                }
-                            })? {
-                                cx.st.counters.properties_set += 1;
-                            }
-                            written.push(row[*s].clone());
+                        })? {
+                            cx.st.counters.properties_set += 1;
                         }
-                        SetItem::All(s, ps) => {
-                            let props = eval_props(cx, ps, &row)?;
-                            let n = props.len() as u64;
-                            once(&mut assigned, &row[*s], None)?;
-                            // As above (`Set4.feature` [5]).
-                            if change(cx, g, &row[*s], move |old| *old = props.clone())? {
-                                cx.st.counters.properties_set += n;
-                            }
-                            written.push(row[*s].clone());
+                        written.push(cx, &row[*s])?;
+                    }
+                    SetItem::All(s, ps) => {
+                        let props = eval_props(cx, ps, &row)?;
+                        let n = props.len() as u64;
+                        once(&mut assigned, &row[*s], None)?;
+                        // As above (`Set4.feature` [5]).
+                        if change(cx, g, &row[*s], move |old| *old = props.clone())? {
+                            cx.st.counters.properties_set += n;
                         }
+                        written.push(cx, &row[*s])?;
                     }
-                }
-            }
-            Kind_::Remove(items) => {
-                for (s, k) in items {
-                    if let Some(key) = k.token {
-                        change(cx, g, &row[*s], |props| props.retain(|(x, _)| *x != key))?;
-                    }
-                    written.push(row[*s].clone());
                 }
             }
         }
-        Ok(row)
+        Kind_::Remove(items) => {
+            for (s, k) in items {
+                if let Some(key) = k.token {
+                    change(cx, g, &row[*s], |props| props.retain(|(x, _)| *x != key))?;
+                }
+                written.push(cx, &row[*s])?;
+            }
+        }
     }
+    Ok(row)
 }
 
 /// Records that one SET assigns property `key` (all properties if `None`)
@@ -337,19 +362,145 @@ fn violation(what: String) -> Error {
     Error::new(codes::CG2000, format!("graph type violation: {what}"))
 }
 
+/// Bytes [`check_closed`] charges per element of its set of elements
+/// already checked: the 16-byte key and its share of the B-tree nodes. A
+/// leaf of `BTreeSet<(u8, u64)>` holds at most 11 keys in 192 bytes and at
+/// least 5 once split, so a key takes at most 38.4 bytes of leaves, and
+/// the internal nodes add less than 10; a test measures the heap per entry
+/// and checks that this covers it (`spill_write_tests.rs`).
+pub(crate) const SEEN_ENTRY: u64 = 48;
+
+/// The elements a write statement or an algorithm's write mode wrote, in
+/// write order with repeats, for the closed-graph-type check (module
+/// documentation). On a graph of an open type nothing is kept, since
+/// nothing is checked; on a closed type each node or edge is a 9-byte
+/// record (`0` for a node or `1` for an edge, then the identifier in big
+/// endian) of a [`RowSpool`] charged to its own workspace.
+pub(crate) struct Written {
+    spool: Option<Box<RowSpool>>,
+    ws: Workspace,
+    count: u64,
+}
+
+impl Written {
+    /// The written elements of a statement on graph `graph` of `cx` (an
+    /// index of its graphs); the workspace takes one `parts`-th of the
+    /// operator quota.
+    pub(crate) fn new(cx: &Cx<'_>, graph: usize, parts: u64) -> Written {
+        let spool = cx.st.graph_types[graph]
+            .is_some()
+            .then(|| Box::new(RowSpool::new(cx.tx.engine().spill_dir(OP_KIND))));
+        Written {
+            spool,
+            ws: Workspace::part(parts),
+            count: 0,
+        }
+    }
+
+    /// Records that `el` was written. A value that is no node or edge (a
+    /// NULL element) is counted, and not kept: the check skips it.
+    ///
+    /// # Errors
+    ///
+    /// The spool's storage errors (ENOSPC included); 51N72 or 51N73 when
+    /// the memory refuses its minimum workspace.
+    pub(crate) fn push(&mut self, cx: &mut Cx<'_>, el: &Value) -> Result<(), Error> {
+        self.count += 1;
+        let Some(spool) = &mut self.spool else {
+            return Ok(());
+        };
+        let (kind, id) = match *el {
+            Value::Node(id) => (0u8, id),
+            Value::Edge(id) => (1u8, id),
+            _ => return Ok(()),
+        };
+        let mut rec = [0u8; 9];
+        rec[0] = kind;
+        rec[1..].copy_from_slice(&id.to_be_bytes());
+        spool.push(&rec, &mut self.ws.budget(cx))
+    }
+
+    /// The elements recorded, repeats and NULLs included.
+    pub(crate) fn count(&self) -> u64 {
+        self.count
+    }
+
+    /// The bytes its workspace holds now (tests).
+    #[cfg(test)]
+    pub(crate) fn reserved(&self) -> u64 {
+        self.ws.reserved()
+    }
+
+    /// The most bytes its workspace reserved at once.
+    pub(crate) fn peak(&self) -> u64 {
+        self.ws.peak()
+    }
+
+    /// Runs the closed-graph-type check of graph `graph` of `cx` over the
+    /// recorded elements, if its type is closed ([`check_closed`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`check_closed`].
+    pub(crate) fn check(&mut self, cx: &mut Cx<'_>, g: &Graph, graph: usize) -> Result<(), Error> {
+        if let Some(gt) = cx.st.graph_types[graph].clone() {
+            check_closed(cx, g, &gt, self)?;
+        }
+        Ok(())
+    }
+}
+
 /// The closed-graph-type check of the elements a statement wrote
-/// (module documentation).
+/// (module documentation), in write order. Each element is checked once
+/// while the set of checked elements grows within the workspace; past a
+/// refusal, a repeat is checked again, which gives the same outcome: the
+/// check reads the statement's final state and writes nothing.
+///
+/// # Errors
+///
+/// G2000 for the first element in write order that no type describes;
+/// the spool's read errors.
 pub(crate) fn check_closed(
     cx: &mut Cx<'_>,
     g: &Graph,
     gt: &GraphType,
-    written: &[Value],
+    written: &mut Written,
 ) -> Result<(), Error> {
     cx.st.type_checks += 1;
+    let Written { spool, ws, .. } = written;
+    let Some(spool) = spool else {
+        return Ok(());
+    };
+    #[cfg(test)]
+    if spool.spilled() {
+        spy::SPILLED_WRITTEN.with(|c| c.set(c.get() + 1));
+    }
     let mut seen = BTreeSet::new();
-    for el in written {
-        match *el {
-            Value::Node(id) if seen.insert((0u8, id)) => {
+    let mut full = false;
+    loop {
+        let (kind, id) = {
+            let mut b = ws.budget(cx);
+            match spool.next(&mut b)? {
+                None => break,
+                Some(rec) => {
+                    let (&kind, id) = rec.split_first().ok_or_else(corrupt)?;
+                    let id: [u8; 8] = id.try_into().map_err(|_| corrupt())?;
+                    (kind, u64::from_be_bytes(id))
+                }
+            }
+        };
+        if seen.contains(&(kind, id)) {
+            continue;
+        }
+        if !full {
+            if ws.try_grow(cx, SEEN_ENTRY)? {
+                seen.insert((kind, id));
+            } else {
+                full = true;
+            }
+        }
+        match kind {
+            0 => {
                 let Some((labels, props)) = cx.tx.node(g, id)? else {
                     continue;
                 };
@@ -362,7 +513,7 @@ pub(crate) fn check_closed(
                     )));
                 }
             }
-            Value::Edge(id) if seen.insert((1u8, id)) => {
+            1 => {
                 let Some(e) = cx.tx.edge(g, id)? else {
                     continue;
                 };
@@ -382,50 +533,104 @@ pub(crate) fn check_closed(
                     )));
                 }
             }
-            _ => {}
+            _ => return Err(corrupt()),
         }
     }
     Ok(())
+}
+
+impl Write {
+    /// Spools the whole input, applies every row appending its output row
+    /// to the output spool, and runs the closed-graph-type check (module
+    /// documentation).
+    fn run(&mut self, cx: &mut Cx<'_>) -> Result<(), Error> {
+        let mut input = RowSpool::new(cx.tx.engine().spill_dir(OP_KIND));
+        while let Some(b) = self.child.next_batch(cx)? {
+            for row in b.rows() {
+                self.buf.clear();
+                encode_row(row, &mut self.buf).map_err(too_large)?;
+                input.push(&self.buf, &mut self.wi.budget(cx))?;
+            }
+        }
+        let g = cx.st.graphs[self.graph];
+        let mut written = Written::new(cx, self.graph, SPOOLS);
+        let out = self
+            .out
+            .insert(Box::new(RowSpool::new(cx.tx.engine().spill_dir(OP_KIND))));
+        loop {
+            let row = {
+                let mut b = self.wi.budget(cx);
+                match input.next(&mut b)? {
+                    None => break,
+                    Some(rec) => decode_row(rec).ok_or_else(corrupt)?,
+                }
+            };
+            cx.st.tick()?;
+            let r = apply(&self.kind, cx, &g, row, &mut written)?;
+            self.buf.clear();
+            encode_row(&r, &mut self.buf).map_err(too_large)?;
+            out.push(&self.buf, &mut self.wo.budget(cx))?;
+        }
+        #[cfg(test)]
+        {
+            if input.spilled() {
+                spy::SPILLED_INPUT.with(|c| c.set(c.get() + 1));
+            }
+            if out.spilled() {
+                spy::SPILLED_OUTPUT.with(|c| c.set(c.get() + 1));
+            }
+        }
+        drop(input);
+        let r = written.check(cx, &g, self.graph);
+        self.peak = self
+            .peak
+            .max(self.wi.peak() + self.wo.peak() + written.peak());
+        self.wi.release();
+        r
+    }
 }
 
 impl Operator for Write {
     fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
         if !self.done {
             self.done = true;
-            let mut rows = Vec::new();
-            while let Some(b) = self.child.next_batch(cx)? {
-                for row in b.rows() {
-                    self.held.grow(cx, row_bytes(row))?;
-                    rows.push(row.to_vec());
+            self.run(cx)?;
+        }
+        let Some(out) = &mut self.out else {
+            return Ok(None);
+        };
+        let mut batch = Batch::new(cx.st.width);
+        while !batch.is_full() {
+            let row = {
+                let mut b = self.wo.budget(cx);
+                match out.next(&mut b)? {
+                    None => break,
+                    Some(rec) => decode_row(rec).ok_or_else(corrupt)?,
                 }
+            };
+            if row.len() != cx.st.width {
+                return Err(corrupt());
             }
-            let g = cx.st.graphs[self.graph];
-            let mut written = Vec::new();
-            for row in rows {
-                cx.st.tick()?;
-                let r = self.apply(cx, &g, row, &mut written)?;
-                self.out.push(r);
-            }
-            if let Some(gt) = cx.st.graph_types[self.graph].clone() {
-                check_closed(cx, &g, &gt, &written)?;
-            }
+            batch.push_owned(row);
         }
-        let b = self.out.take(cx.st.width);
-        if self.out.is_empty() {
-            self.held.release();
+        if !batch.is_full() {
+            // The spool is exhausted: its file and its memory go now.
+            self.out = None;
+            self.wo.release();
         }
-        Ok(b)
+        Ok((!batch.is_empty()).then_some(batch))
     }
 
     fn reset(&mut self) {
         self.child.reset();
-        self.out.clear();
-        self.held.release();
+        self.out = None;
+        self.wi.release();
+        self.wo.release();
         self.done = false;
     }
 
     fn held(&self) -> u64 {
-        self.held.peak()
+        self.peak
     }
 }
 
@@ -605,5 +810,21 @@ impl Operator for Catalog {
 
     fn reset(&mut self) {
         self.done = false;
+    }
+}
+
+/// Test hooks of the write operators and write modes (rmp #91): spools
+/// that spilled to a file, counted when each is read back.
+#[cfg(test)]
+pub(crate) mod spy {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Input spools of write operators.
+        pub(crate) static SPILLED_INPUT: Cell<u64> = const { Cell::new(0) };
+        /// Output spools of write operators.
+        pub(crate) static SPILLED_OUTPUT: Cell<u64> = const { Cell::new(0) };
+        /// Spools of written elements, write operators' and write modes'.
+        pub(crate) static SPILLED_WRITTEN: Cell<u64> = const { Cell::new(0) };
     }
 }

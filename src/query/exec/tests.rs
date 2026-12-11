@@ -795,11 +795,12 @@ mod execution {
         assert!(c.profile().is_none());
     }
 
-    /// FR-LIM-003: a sort and an aggregation over an input larger than the
-    /// memory cap fail with 51N72, the transaction is aborted, and the
-    /// accountant never exceeds the cap.
+    /// FR-LIM-003, FR-LIM-008 (rmp #89, #90): a sort and an aggregation
+    /// over an input larger than the memory cap spill to disk instead of
+    /// failing, return every row, never take the accountant past the cap,
+    /// and leave no spill file.
     #[test]
-    fn a_sort_and_an_aggregation_beyond_the_cap_fail_and_abort() {
+    fn a_sort_and_an_aggregation_beyond_the_cap_spill_and_succeed() {
         const CAP: u64 = 8 << 20;
         for text in [
             "MATCH (a), (b) RETURN a, b ORDER BY a",
@@ -809,14 +810,19 @@ mod execution {
             insert_nodes(&e, 400, "N");
             let mut tx = e.begin(Isolation::Serializable).unwrap();
             let mut c = run(text, &mut tx, &session(), &Params::new()).unwrap();
-            let err = collect(&mut c, &mut tx).unwrap_err();
-            assert_eq!(err.code(), "51N72", "{text}: {err}");
-            assert!(
-                tx.check_active().is_err(),
-                "{text}: the transaction is aborted"
-            );
-            let next = run("MATCH (a) RETURN a", &mut tx, &session(), &Params::new()).unwrap_err();
-            assert_eq!(next.code(), "25N05");
+            let r = collect(&mut c, &mut tx).unwrap_or_else(|err| panic!("{text}: {err}"));
+            drop(c);
+            assert_eq!(r.len(), 160_000, "{text}");
+            if text.contains("ORDER BY") {
+                assert!(
+                    r.windows(2)
+                        .all(|w| crate::query::expr::sort_cmp(&w[0][0], &w[1][0], false).is_le()),
+                    "{text}: sorted"
+                );
+            } else {
+                assert!(r.iter().all(|row| row[2] == Value::Int(1)), "{text}");
+            }
+            tx.commit().unwrap();
             let acc = &e.core().accountant;
             assert!(
                 acc.peak() <= acc.cap(),
@@ -824,6 +830,12 @@ mod execution {
                 acc.peak(),
                 acc.cap()
             );
+            let core = e.core();
+            let tmp = core
+                .storage
+                .list(&core.location.join(crate::storage::spill::TMP))
+                .unwrap();
+            assert!(tmp.is_empty(), "{text}: {tmp:?}");
         }
     }
 }
@@ -1198,6 +1210,343 @@ mod memory {
         let (n, p) = peak("MATCH (a), (b) INSERT (a)-[:T]->(b) RETURN a", "Create");
         assert_eq!(n, 10_000);
         assert!(p >= crate::query::exec::CHUNK);
+    }
+
+    /// rmp #81 acceptance (TS-14 Cursors, TS-20, FR-LIM-003): `Expand`
+    /// pulls a node's adjacency 1 024 entries at a time through a cursor
+    /// that holds one leaf, so the peak heap of a statement that expands a
+    /// node of degree 10⁶ differs from that of a node of degree 10³ by at
+    /// most one leaf (allocation counter, this thread's heap). The 10⁶
+    /// adjacency entries are installed by a bulk build (TS-26 step 3);
+    /// `Expand` reads only the adjacency tree.
+    #[test]
+    fn expand_peak_memory_does_not_grow_with_the_degree() {
+        use crate::storage::btree::Keys;
+        use crate::storage::graph::{Adj, OUT, adj_key};
+        use crate::test_support::{Generated, install_generated};
+        let (_d, e) = crate::tx::tests::db_with_cap(64 << 20);
+        let small = e.token(TokenKind::Label, "Few").unwrap();
+        let large = e.token(TokenKind::Label, "Many").unwrap();
+        let t = e.token(TokenKind::EdgeType, "T").unwrap();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g = tx.graph(crate::catalog::DEFAULT_GRAPH_ID).unwrap();
+        let a = tx.create_node(&g, &[small], &[]).unwrap();
+        let b = tx.create_node(&g, &[large], &[]).unwrap();
+        tx.commit().unwrap();
+        assert!(a < b);
+        const SMALL: u64 = 1_000;
+        const LARGE: u64 = 1_000_000;
+        let mut src = Generated::new(SMALL + LARGE, |i, k, _| {
+            let (node, j) = if i < SMALL { (a, i) } else { (b, i - SMALL) };
+            k.extend_from_slice(&adj_key(Adj {
+                node,
+                dir: OUT,
+                ty: t,
+                nbr: 10_000_000 + j,
+                edge: 20_000_000 + i,
+            }));
+        });
+        install_generated(&e, vec![(g.adj, Keys::Fields, &mut src)]);
+        let peak = |label: &str, degree: u64| {
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            let text = format!("MATCH (x:{label})-[:T]->(y) RETURN count(*) AS c");
+            let mut rows = Vec::new();
+            let info = allocation_counter::measure(|| {
+                rows = super::support::rows_in(&mut tx, &text, &Params::new()).unwrap();
+            });
+            tx.abort();
+            assert_eq!(rows, vec![vec![Value::Int(degree as i64)]]);
+            info.bytes_max
+        };
+        // The buffer pool's frames are the cache, charged to the cap and
+        // not to the statement: both runs first load every page into the
+        // pool (64 MiB holds them), so the measured runs allocate no frame.
+        peak("Many", LARGE);
+        peak("Few", SMALL);
+        let at_small = peak("Few", SMALL);
+        let at_large = peak("Many", LARGE);
+        println!("peak heap: {at_small} bytes at degree 10^3, {at_large} at 10^6");
+        let leaf = crate::storage::page::PAGE_BYTES;
+        assert!(
+            at_large.abs_diff(at_small) <= leaf,
+            "peak heap {at_small} bytes at degree 10^3, {at_large} at 10^6"
+        );
+    }
+}
+
+mod lookup {
+    //! The default lookup indexes in queries (rmp #82; TS-18 Default lookup
+    //! indexes, TS-20 Planner).
+
+    use std::collections::BTreeSet;
+
+    use super::support::{rows_in, session};
+    use crate::catalog::{DEFAULT_GRAPH_ID, DEFAULT_SCHEMA_ID, TokenKind};
+    use crate::index::{Entity, SchemaKind, State};
+    use crate::query::exec::{Params, explain};
+    use crate::query::plan::Description;
+    use crate::storage::engine::Engine;
+    use crate::storage::graph::element_of;
+    use crate::test_support::OWNER;
+    use crate::tx::tests::db;
+    use crate::tx::{Isolation, Transaction};
+    use crate::types::{Value, record};
+
+    fn names(d: &Description, out: &mut Vec<String>) {
+        out.push(d.name.clone());
+        for c in &d.children {
+            names(c, out);
+        }
+    }
+
+    /// The operator names of `text`'s plan in `tx`.
+    fn plan(tx: &mut Transaction, text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        names(
+            &explain(text, tx, &session(), &Params::new()).unwrap(),
+            &mut out,
+        );
+        out
+    }
+
+    /// The nodes `MATCH (n:L) RETURN n` returns in `tx`.
+    fn matched(tx: &mut Transaction) -> BTreeSet<u64> {
+        rows_in(tx, "MATCH (n:L) RETURN n", &Params::new())
+            .unwrap()
+            .into_iter()
+            .map(|r| match r[0] {
+                Value::Node(id) => id,
+                ref v => panic!("{v:?}"),
+            })
+            .collect()
+    }
+
+    /// The nodes with label `l` that `tx` sees, by a scan of every node
+    /// record and a filter on its labels: what `AllNodesScan` with a label
+    /// filter returns.
+    fn scanned(tx: &mut Transaction, l: u64) -> BTreeSet<u64> {
+        let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+        let mut out = BTreeSet::new();
+        tx.scan_range(g.nodes, b"", None, |k, v| {
+            if record::decode_labels(v).unwrap().contains(&l) {
+                out.insert(element_of(k).unwrap());
+            }
+            true
+        })
+        .unwrap();
+        out
+    }
+
+    /// The default node-label lookup index of the default graph.
+    fn label_index(e: &Engine) -> u64 {
+        let mut tx = e.begin(Isolation::Snapshot).unwrap();
+        let d = tx
+            .schema_defs(DEFAULT_GRAPH_ID)
+            .unwrap()
+            .into_iter()
+            .find(|d| d.kind == SchemaKind::Lookup && d.entity == Entity::Node)
+            .unwrap();
+        tx.abort();
+        d.id
+    }
+
+    /// rmp #82 acceptance: `MATCH (n:L)` plans a label scan of the default
+    /// node-label lookup index, and returns the same nodes as a scan of
+    /// every node record filtered by label, at every snapshot of a history
+    /// that adds the label, removes it, adds it again (a version entry of
+    /// the index, TS-06) and deletes and creates nodes, also with the
+    /// reading transaction's own label changes; once the index is dropped,
+    /// the plan falls back to `AllNodesScan` with a filter, with the same
+    /// rows.
+    #[test]
+    fn label_scans_use_the_default_lookup_index_at_every_snapshot() {
+        let (_d, e) = db();
+        let l = e.token(TokenKind::Label, "L").unwrap();
+        let m = e.token(TokenKind::Label, "M").unwrap();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+        let ids: Vec<u64> = (0..300)
+            .map(|i| {
+                let labels: &[u64] = if i % 2 == 0 { &[l] } else { &[m] };
+                tx.create_node(&g, labels, &[]).unwrap()
+            })
+            .collect();
+        tx.commit().unwrap();
+        let mut snapshots = vec![e.begin(Isolation::Snapshot).unwrap()];
+        let step = |f: &dyn Fn(&mut Transaction, u64)| {
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            for &id in &ids {
+                f(&mut tx, id);
+            }
+            tx.commit().unwrap();
+        };
+        // Remove L from every fourth node.
+        step(&|tx, id| {
+            if id % 4 == ids[0] % 4 {
+                tx.remove_label(&g, id, l).unwrap();
+            }
+        });
+        snapshots.push(e.begin(Isolation::Snapshot).unwrap());
+        // Add it again, and to every third node that lacks it.
+        step(&|tx, id| {
+            let has = tx.node(&g, id).unwrap().unwrap().0.contains(&l);
+            if !has && (id % 4 == ids[0] % 4 || id % 3 == 0) {
+                tx.add_label(&g, id, l).unwrap();
+            }
+        });
+        snapshots.push(e.begin(Isolation::Snapshot).unwrap());
+        // The re-added label's entries keep their removed entries as
+        // version entries (TS-06), which the older snapshots read.
+        let tree = {
+            let mut tx = e.begin(Isolation::Snapshot).unwrap();
+            let d = tx
+                .schema_def(DEFAULT_GRAPH_ID, label_index(&e))
+                .unwrap()
+                .unwrap();
+            tx.abort();
+            e.store().tree(d.tree).unwrap().unwrap()
+        };
+        assert!(
+            crate::tx::tests::raw(&e, tree)
+                .iter()
+                .any(|(_, _, st)| st.version),
+            "no version entry in the lookup index"
+        );
+        // Delete some nodes and create others.
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        for &id in ids.iter().step_by(7) {
+            tx.delete_node(&g, id, true).unwrap();
+        }
+        for _ in 0..40 {
+            tx.create_node(&g, &[l, m], &[]).unwrap();
+        }
+        tx.commit().unwrap();
+        snapshots.push(e.begin(Isolation::Snapshot).unwrap());
+        let mut seen = Vec::new();
+        for mut s in snapshots {
+            assert!(plan(&mut s, "MATCH (n:L) RETURN n").contains(&"NodeByLabelScan".into()));
+            let got = matched(&mut s);
+            assert_eq!(got, scanned(&mut s, l));
+            seen.push(got);
+            s.abort();
+        }
+        assert!(
+            seen.windows(2).all(|w| w[0] != w[1]),
+            "each step changed the label's nodes"
+        );
+        // The reader's own label changes, applied once per scan.
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let mut want = scanned(&mut tx, l);
+        let gone = *want.iter().next().unwrap();
+        tx.remove_label(&g, gone, l).unwrap();
+        want.remove(&gone);
+        let added = tx.create_node(&g, &[l], &[]).unwrap();
+        want.insert(added);
+        assert_eq!(matched(&mut tx), want);
+        assert_eq!(scanned(&mut tx, l), want);
+        tx.abort();
+        // Dropped: the fallback.
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        assert!(tx.drop_schema(DEFAULT_GRAPH_ID, label_index(&e)).unwrap());
+        tx.commit().unwrap();
+        let mut tx = e.begin(Isolation::Snapshot).unwrap();
+        let p = plan(&mut tx, "MATCH (n:L) RETURN n");
+        assert!(!p.contains(&"NodeByLabelScan".into()), "{p:?}");
+        assert!(
+            p.contains(&"AllNodesScan".into()) && p.contains(&"Filter".into()),
+            "{p:?}"
+        );
+        assert_eq!(matched(&mut tx), seen[seen.len() - 1]);
+        tx.abort();
+        let problems = e.check_integrity().unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    /// rmp #82 acceptance (TS-18 Default lookup indexes, TS-17 Creation):
+    /// a new database lists both default lookup indexes of its default
+    /// graph ONLINE, and so does each graph created later, also one that
+    /// receives nodes and edges in its creating transaction; their entries
+    /// are those of the data (the integrity check compares every ONLINE
+    /// index with the data and the statistics with a recount), and they
+    /// stay after a reopen.
+    #[test]
+    fn a_new_database_and_each_new_graph_have_both_lookup_indexes_online() {
+        let (d, e) = db();
+        let lookups = |e: &Engine, graph: u64| {
+            let mut tx = e.begin(Isolation::Snapshot).unwrap();
+            let mut got: Vec<(Entity, State)> = tx
+                .schema_defs(graph)
+                .unwrap()
+                .into_iter()
+                .filter(|d| d.kind == SchemaKind::Lookup && d.token == 0)
+                .map(|d| (d.entity, d.state))
+                .collect();
+            tx.abort();
+            got.sort_by_key(|(en, _)| *en as u8);
+            got
+        };
+        let both = vec![(Entity::Node, State::Online), (Entity::Edge, State::Online)];
+        assert_eq!(lookups(&e, DEFAULT_GRAPH_ID), both);
+        let l = e.token(TokenKind::Label, "L").unwrap();
+        let t = e.token(TokenKind::EdgeType, "T").unwrap();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g1 = tx
+            .create_graph(DEFAULT_SCHEMA_ID, "g1", OWNER, None)
+            .unwrap();
+        let gr = tx.graph(g1).unwrap();
+        let a = tx.create_node(&gr, &[l], &[]).unwrap();
+        let b = tx.create_node(&gr, &[], &[]).unwrap();
+        let ab = tx.create_edge(&gr, a, b, t, &[]).unwrap();
+        // The creating transaction reads its own data through the indexes.
+        assert_eq!(matched_in(&mut tx, "g1"), [a].into());
+        tx.commit().unwrap();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g2 = tx
+            .create_graph(DEFAULT_SCHEMA_ID, "g2", OWNER, None)
+            .unwrap();
+        tx.commit().unwrap();
+        for g in [DEFAULT_GRAPH_ID, g1, g2] {
+            assert_eq!(lookups(&e, g), both, "graph {g}");
+        }
+        let check = |e: &Engine| {
+            let p = e.check_integrity().unwrap();
+            assert!(p.is_empty(), "{p:?}");
+            let mut tx = e.begin(Isolation::Snapshot).unwrap();
+            let gr = tx.graph(g1).unwrap();
+            let defs = tx.schema_defs(g1).unwrap();
+            let by = |en: Entity| defs.iter().find(|d| d.entity == en).unwrap().id;
+            let ty = t.to_be_bytes();
+            let next = (t + 1).to_be_bytes();
+            assert_eq!(
+                tx.index_scan(&gr, by(Entity::Edge), &ty, Some(&next))
+                    .unwrap(),
+                [ab]
+            );
+            assert_eq!(matched_in(&mut tx, "g1"), [a].into());
+            tx.abort();
+        };
+        check(&e);
+        e.close().unwrap();
+        let e = crate::tx::tests::reopen(d.path());
+        for g in [DEFAULT_GRAPH_ID, g1, g2] {
+            assert_eq!(lookups(&e, g), both, "graph {g} after the reopen");
+        }
+        check(&e);
+    }
+
+    /// The nodes of label `L` of graph `/public/<graph>` that `tx` sees,
+    /// through a label scan.
+    fn matched_in(tx: &mut Transaction, graph: &str) -> BTreeSet<u64> {
+        let text = format!("USE /public/{graph} MATCH (n:L) RETURN n");
+        assert!(plan(tx, &text).contains(&"NodeByLabelScan".into()));
+        rows_in(tx, &text, &Params::new())
+            .unwrap()
+            .into_iter()
+            .map(|r| match r[0] {
+                Value::Node(id) => id,
+                ref v => panic!("{v:?}"),
+            })
+            .collect()
     }
 }
 

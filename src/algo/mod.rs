@@ -12,9 +12,11 @@
 //!   table and a function from a [`Run`] to an [`Output`].
 //! * **Calls.** A `CALL` and [`crate::Session::run_algorithm`] reach
 //!   [`invoke`] through the same registry entry (FR-ALG-002). A run reads
-//!   the caller's snapshot into a projection reserved from the memory cap
-//!   ([`mem`]), computes, and releases the projection before it returns
-//!   its rows.
+//!   the caller's snapshot into a projection on disk ([`projection`]),
+//!   computes with its per-node state reserved from the memory cap
+//!   ([`mem`]), and removes the projection before it returns its rows. A
+//!   read error of the projection fails the run before any row is
+//!   returned or written ([`projection::Sticky`]).
 //! * **Modes** (FR-ALG-003, FR-ALG-007). Only the stream and write modes
 //!   exist, with no graph-name argument; any other mode name is no
 //!   registered routine and fails with 42N08. Stream is a `ReadOnly`
@@ -32,12 +34,13 @@
 //!   `algo-common/.../result/HistogramUtils.java` `centralitySummary`,
 //!   studied for the keys only).
 //!
-//! * **Row outputs** (rmp #64, #69). An entry whose result is not one
-//!   float per node returns [`Output::Rows`]: its stream rows, each
-//!   charged to the run's reservation as it is produced ([`Run::emit`]),
-//!   so an output larger than the memory cap fails the statement with
-//!   51N72 or 51N73 (FR-LIM-001); the reservation then shrinks to the
-//!   rows' share, which is released with the last row. Its write mode
+//! * **Row outputs** (rmp #64, #69, #94). An entry whose result is not
+//!   one float per node returns [`Output::Rows`]: its stream rows, encoded
+//!   with the row codec into a [`RowSpool`] as they are produced
+//!   ([`Run::emit`]), in memory up to the spool's operator workspace
+//!   (Q_op) and then in one spill file of `tmp/` (design Q4 of M-S8Q), so
+//!   an output larger than the memory cap does not fail the statement; the
+//!   rows are read back in the order they were produced. Its write mode
 //!   writes what the rows describe ([`WriteKind`]): node properties,
 //!   relationships of type `writeRelationshipType` (PathWrite, RelWrite)
 //!   or a flag on edges (EdgePropWrite).
@@ -71,12 +74,15 @@ mod community;
 mod components;
 pub(crate) mod config;
 mod cycles;
+mod derived;
 mod flow;
 mod functions;
 mod kernels;
 mod matching;
 mod measures;
 pub(crate) mod mem;
+#[cfg(test)]
+pub(crate) mod oracle;
 mod pagerank;
 mod paths;
 pub(crate) mod projection;
@@ -119,7 +125,9 @@ use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::proc::{Body, Parameter, Procs, ReadContext, Routine, Rows, Signature};
-use crate::query::exec::{Cx, Held};
+use crate::query::exec::write::Written;
+use crate::query::exec::{Cx, Held, Workspace};
+use crate::storage::spill::{Fixed, OP_KIND, RowSpool};
 use crate::types::Value;
 use config::{
     COMMON, Config, Key, NODE_LABELS, NODE_WRITE, ORIENTATION, RELATIONSHIP_TYPES, SEED,
@@ -467,20 +475,13 @@ pub(crate) struct Run<'r, 'm> {
 }
 
 impl Run<'_, '_> {
-    /// Appends `row` to `rows`, charging it to the run's reservation
-    /// first (module documentation).
+    /// Appends `row` to `rows` (module documentation).
     ///
     /// # Errors
     ///
-    /// As [`Mem::grow`].
-    pub(crate) fn emit(
-        &mut self,
-        rows: &mut Vec<Vec<Value>>,
-        row: Vec<Value>,
-    ) -> Result<(), Error> {
-        let bytes = crate::query::exec::row_bytes(&row) as usize;
-        self.mem.grow(bytes - size_of::<Vec<Value>>())?;
-        self.mem.push(rows, row)
+    /// As [`OutRows::push`].
+    pub(crate) fn emit(&mut self, rows: &mut OutRows, row: Vec<Value>) -> Result<(), Error> {
+        rows.push(self.mem, &row)
     }
 
     /// The token of name `name` of `kind`, `None` if no element has it.
@@ -489,16 +490,134 @@ impl Run<'_, '_> {
     }
 }
 
-/// The bytes [`Run::emit`] charged for `rows`.
-fn rows_bytes(rows: &[Vec<Value>]) -> usize {
-    rows.iter()
-        .map(|r| crate::query::exec::row_bytes(r) as usize - size_of::<Vec<Value>>())
-        .sum::<usize>()
-        + std::mem::size_of_val(rows)
+/// The rows of an entry, spooled (module documentation): a [`RowSpool`]
+/// of `op-<n>` files, encoded with the row codec, whose memory is an
+/// operator workspace while the run pushes them and a [`Fixed`]
+/// reservation for the buffer that reads them back.
+#[derive(Default)]
+pub(crate) struct OutRows {
+    /// Boxed: a spool is large, and [`Output`] holds an `OutRows`.
+    spool: Option<Box<RowSpool>>,
+    ws: Workspace,
+    len: usize,
+    buf: Vec<u8>,
+    /// The memory of the read buffer, once reading starts.
+    read: Option<Fixed>,
+}
+
+impl std::fmt::Debug for OutRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutRows")
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for OutRows {
+    /// Spools are compared by length only (tests compare decoded rows).
+    fn eq(&self, other: &OutRows) -> bool {
+        self.len == other.len
+    }
+}
+
+impl OutRows {
+    /// An empty spool; its file is created at the first spill.
+    pub(crate) fn new() -> OutRows {
+        OutRows::default()
+    }
+
+    /// The number of rows.
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Appends `row`.
+    ///
+    /// # Errors
+    ///
+    /// 22N11-free storage errors of the spool (ENOSPC included); 51N72 or
+    /// 51N73 when the memory refuses the spool's minimum.
+    pub(crate) fn push(&mut self, mem: &mut Mem<'_>, row: &[Value]) -> Result<(), Error> {
+        self.buf.clear();
+        crate::types::record::encode_row(row, &mut self.buf)
+            .map_err(|_| crate::query::expr::internal("an algorithm row too large to spool"))?;
+        let buf = std::mem::take(&mut self.buf);
+        let r = self.push_record(mem, &buf);
+        self.buf = buf;
+        r
+    }
+
+    /// Appends one encoded row.
+    fn push_record(&mut self, mem: &mut Mem<'_>, rec: &[u8]) -> Result<(), Error> {
+        let spool = match &mut self.spool {
+            Some(s) => s,
+            None => self
+                .spool
+                .insert(Box::new(RowSpool::new(mem.tx.engine().spill_dir(OP_KIND)))),
+        };
+        let mut b = mem.budget(&mut self.ws);
+        spool.push(rec, &mut b)?;
+        self.len += 1;
+        Ok(())
+    }
+
+    /// Appends the rows of `other`, a block's spool of
+    /// [`Sched::map_spooled`], in order.
+    ///
+    /// # Errors
+    ///
+    /// As [`OutRows::push`].
+    pub(crate) fn append(
+        &mut self,
+        mem: &mut Mem<'_>,
+        mut other: sched::BlockRows,
+    ) -> Result<(), Error> {
+        while let Some(rec) = other.spool.next(&mut other.budget)? {
+            let rec = rec.to_vec();
+            self.push_record(mem, &rec)?;
+        }
+        Ok(())
+    }
+
+    /// The next row, `None` after the last; the first call ends the
+    /// pushes. `pool` gives the read buffer's memory.
+    ///
+    /// # Errors
+    ///
+    /// The spool's read errors; 51N72 when the cap refuses the read
+    /// buffer.
+    pub(crate) fn next_row(
+        &mut self,
+        pool: &crate::storage::pool::Pool,
+    ) -> Result<Option<Vec<Value>>, Error> {
+        let Some(spool) = &mut self.spool else {
+            return Ok(None);
+        };
+        let b = match &mut self.read {
+            Some(b) => b,
+            None => self.read.insert(Fixed::reserve(pool, 0)?),
+        };
+        match spool.next(b)? {
+            None => Ok(None),
+            Some(rec) => crate::types::record::decode_row(rec)
+                .map(Some)
+                .ok_or_else(|| crate::query::expr::internal("a malformed spooled algorithm row")),
+        }
+    }
+
+    /// Every row, read back (tests and the stream-output oracle).
+    #[cfg(test)]
+    pub(crate) fn rows(mut self, pool: &crate::storage::pool::Pool) -> Vec<Vec<Value>> {
+        let mut out = Vec::new();
+        while let Some(r) = self.next_row(pool).expect("a readable spool") {
+            out.push(r);
+        }
+        out
+    }
 }
 
 /// What an entry computes.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(crate) enum Output {
     /// One float per projected node, by dense index; an iterative entry
     /// adds its iteration count and whether it converged.
@@ -510,7 +629,7 @@ pub(crate) enum Output {
     /// The stream rows, and the values of the write mode's columns that
     /// the rows do not give (`containsNegativeCycle`, `bipartite`).
     Rows {
-        rows: Vec<Vec<Value>>,
+        rows: OutRows,
         extra: Vec<(&'static str, Value)>,
     },
 }
@@ -726,35 +845,81 @@ pub(crate) fn invoke(
         None
     };
     let n = with_projection!(&graph, p => p.node_count());
+    // Every block's status check also fails with a projection's read
+    // error (module documentation).
+    let stickies: Vec<Arc<projection::Sticky>> = std::iter::once(graph.sticky())
+        .chain(other.as_ref().map(Any::sticky))
+        .collect();
+    let statement = mem.check();
+    let check: crate::query::exec::Check = crate::sync::Arc::new(move |i| {
+        for s in &stickies {
+            s.check()?;
+        }
+        statement.as_ref().map_or(Ok(()), |c| c(i))
+    });
     #[allow(unused_mut, reason = "the probe key is set under test only")]
-    let mut sched = Sched::new(n, cfg.concurrency(), e.parallel, mem.check());
+    let mut sched = Sched::new(n, cfg.concurrency(), e.parallel, Some(check));
     #[cfg(test)]
     {
         sched.probe = Some(mem.tx.engine().core().location.display().to_string());
     }
     let pre = millis(started);
     let computing = Instant::now();
-    let out = (e.run)(&mut Run {
+    #[cfg(test)]
+    let accounting = mem_check::Window::start(&mem);
+    #[allow(unused_mut, reason = "the measured closure assigns it under test")]
+    let mut run = || {
+        (e.run)(&mut Run {
+            mode,
+            graph: &graph,
+            cfg: &cfg,
+            sched: &sched,
+            mem: &mut mem,
+            args: positional,
+            other: other.as_ref(),
+        })
+    };
+    #[cfg(not(test))]
+    let out = run();
+    #[cfg(test)]
+    let out = {
+        let mut out = None;
+        let info = allocation_counter::measure(|| out = Some(run()));
+        let m = with_projection!(&graph, p => p.edge_count());
+        accounting.finish(&mem, e, n, m, info.bytes_max);
+        out.expect("the run ran")
+    };
+    // A read error of a projection fails the run, whatever the entry
+    // returned (module documentation).
+    let out = out.and_then(|o| {
+        graph.sticky().check()?;
+        if let Some(other) = &other {
+            other.sticky().check()?;
+        }
+        Ok(o)
+    });
+    #[cfg(test)]
+    let out = oracle_check(
+        e,
         mode,
-        graph: &graph,
-        cfg: &cfg,
-        sched: &sched,
-        mem: &mut mem,
-        args: positional,
-        other: other.as_ref(),
-    })?;
+        &mut mem,
+        &graph,
+        other.as_ref(),
+        &cfg,
+        positional,
+        out,
+    );
+    let out = out?;
     let compute = millis(computing);
     drop(other);
-    let ids = match graph {
-        Any::Small(p) => p.ids,
-        Any::Large(p) => p.ids,
-    };
     let (rows, extra) = match out {
         Output::NodeFloats {
             values,
             ran_iterations,
             did_converge,
         } => {
+            let ids = with_projection!(&graph, p => p.ids_vec(&mut mem))?;
+            drop(graph);
             let held = mem.finish(ids.len() * (size_of::<u64>() + size_of::<f64>()))?;
             return node_floats(
                 e,
@@ -771,18 +936,33 @@ pub(crate) fn invoke(
         }
         Output::Rows { rows, extra } => (rows, extra),
     };
-    drop(ids);
-    let held = mem.keep(rows_bytes(&rows));
+    drop(graph);
+    mem.keep(0);
+    let pool = cx.tx.engine().core_arc();
     match mode {
-        AlgoMode::Stream => Ok(Box::new(rows.into_iter().map(move |row| {
-            let _ = &held;
-            Ok(row)
-        }))),
+        AlgoMode::Stream => {
+            let mut rows = rows;
+            Ok(Box::new(std::iter::from_fn(move || {
+                rows.next_row(&pool.pool).transpose()
+            })))
+        }
         AlgoMode::Write => {
             let writing = Instant::now();
-            let written = write_rows(cx, &g, &cfg, e.write_kind, &rows)?;
-            drop(rows);
-            drop(held);
+            let mut rows = rows;
+            let mut failed = None;
+            let written = {
+                let mut it = std::iter::from_fn(|| match rows.next_row(&pool.pool) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        failed = Some(e);
+                        None
+                    }
+                });
+                write_back(|| write_rows(cx, &g, &cfg, e.write_kind, &mut it))?
+            };
+            if let Some(e) = failed {
+                return Err(e);
+            }
             let summary = Summary {
                 written: written.0,
                 rels_written: written.1,
@@ -802,6 +982,64 @@ pub(crate) fn invoke(
                 .map(|c| summary.column(c))
                 .collect::<Vec<_>>();
             Ok(Box::new(std::iter::once(Ok(row))))
+        }
+    }
+}
+
+/// Checks a stream run's outcome against the stream-output oracle
+/// ([`oracle`]) and returns it with its rows re-spooled.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments, reason = "the parts of one run")]
+fn oracle_check(
+    e: &Entry,
+    mode: AlgoMode,
+    mem: &mut Mem<'_>,
+    graph: &Any,
+    other: Option<&Any>,
+    cfg: &Config,
+    positional: &[Value],
+    out: Result<Output, Error>,
+) -> Result<Output, Error> {
+    if mode != AlgoMode::Stream {
+        return out;
+    }
+    let fp = with_projection!(graph, p => p.fingerprint())
+        ^ other.map_or(0, |o| {
+            with_projection!(o, p => p.fingerprint()).rotate_left(1)
+        });
+    let key = oracle::key(e.stream, &cfg.record(), positional, fp);
+    let pool = mem.tx.engine().core_arc();
+    match out {
+        Ok(Output::Rows { rows, extra }) => {
+            let all = rows.rows(&pool.pool);
+            oracle::check(e.stream, key, Ok(&all));
+            let mut again = OutRows::new();
+            for r in &all {
+                again.push(mem, r)?;
+            }
+            Ok(Output::Rows { rows: again, extra })
+        }
+        Ok(Output::NodeFloats {
+            values,
+            ran_iterations,
+            did_converge,
+        }) => {
+            let ids = with_projection!(graph, p => p.ids_vec(mem))?;
+            let rows: Vec<Vec<Value>> = ids
+                .iter()
+                .zip(&values)
+                .map(|(id, x)| vec![Value::Int(id.cast_signed()), Value::Float(*x)])
+                .collect();
+            oracle::check(e.stream, key, Ok(&rows));
+            Ok(Output::NodeFloats {
+                values,
+                ran_iterations,
+                did_converge,
+            })
+        }
+        Err(err) => {
+            oracle::check(e.stream, key, Err(err.code()));
+            Err(err)
         }
     }
 }
@@ -828,12 +1066,16 @@ fn node_floats(
         AlgoMode::Write => {
             let _arrays = held;
             let writing = Instant::now();
-            let pairs: Vec<(u64, Value)> = ids
-                .iter()
-                .zip(&values)
-                .map(|(id, x)| (*id, Value::Float(*x)))
-                .collect();
-            let written = write_node_values(cx, g, cfg, &pairs)?;
+            let written = write_back(|| {
+                write_node_values(
+                    cx,
+                    g,
+                    cfg,
+                    ids.iter()
+                        .zip(&values)
+                        .map(|(id, x)| (*id, Value::Float(*x))),
+                )
+            })?;
             let summary = Summary {
                 written,
                 rels_written: 0,
@@ -867,32 +1109,79 @@ fn stream_rows(ids: Vec<u64>, values: Vec<f64>, held: Held) -> Rows {
     }))
 }
 
-/// Sets property `writeProperty` of each node of `pairs` to its value,
-/// through the caller's write set; returns the number of nodes written.
+/// Runs the write-back `f`. Under test, records the calling thread's
+/// transient heap peak while it runs: the peak less what is still
+/// allocated when it ends ([`write_spy::HEAP`]).
+fn write_back<T>(f: impl FnOnce() -> T) -> T {
+    #[cfg(test)]
+    {
+        let mut out = None;
+        let info = allocation_counter::measure(|| out = Some(f()));
+        // Transient: what the pool's frames and the write set still hold
+        // afterwards is not counted.
+        let kept = u64::try_from(info.bytes_current).unwrap_or(0);
+        write_spy::HEAP.with(|c| c.set(info.bytes_max.saturating_sub(kept)));
+        out.expect("the write-back ran")
+    }
+    #[cfg(not(test))]
+    f()
+}
+
+/// Test hook of the write-back (rmp #91).
+#[cfg(test)]
+pub(crate) mod write_spy {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// The transient heap peak of the last write-back on this thread,
+        /// in bytes.
+        pub(crate) static HEAP: Cell<u64> = const { Cell::new(0) };
+    }
+}
+
+/// The statement context of a write mode, for the write operators'
+/// helpers.
+fn op_cx<'a>(cx: &'a mut ReadContext<'_>) -> Cx<'a> {
+    Cx {
+        tx: cx.tx,
+        st: cx.st,
+    }
+}
+
+/// The written elements of a write mode on the working graph
+/// ([`Written`]), with the whole operator quota.
+fn written(cx: &mut ReadContext<'_>) -> Written {
+    let graph = cx.graph;
+    Written::new(&op_cx(cx), graph, 1)
+}
+
+/// Sets property `writeProperty` of each node of `values` to its value,
+/// through the caller's write set, as `values` yields them: no list of the
+/// pairs is built (rmp #91). Returns the number of nodes written.
 fn write_node_values(
     cx: &mut ReadContext<'_>,
     g: &crate::storage::graph::Graph,
     cfg: &Config,
-    pairs: &[(u64, Value)],
+    values: impl Iterator<Item = (u64, Value)>,
 ) -> Result<u64, Error> {
     let name = cfg.str(config::WRITE_PROPERTY).unwrap_or_default();
     let key = cx.tx.token(TokenKind::PropertyKey, name)?;
-    let mut written = Vec::new();
-    for (i, (id, x)) in pairs.iter().enumerate() {
+    let mut written = written(cx);
+    for (i, (id, x)) in values.enumerate() {
         if i % crate::query::exec::CHECK_EVERY == 0 {
             cx.check()?;
         }
-        let Some((labels, mut props)) = cx.tx.node(g, *id)? else {
+        let Some((labels, mut props)) = cx.tx.node(g, id)? else {
             continue;
         };
         props.retain(|(k, _)| *k != key);
-        props.push((key, x.clone()));
-        cx.tx.set_node(g, *id, &labels, &props)?;
+        props.push((key, x));
+        cx.tx.set_node(g, id, &labels, &props)?;
         cx.st.counters.properties_set += 1;
-        written.push(Value::Node(*id));
+        written.push(&mut op_cx(cx), &Value::Node(id))?;
     }
-    check_closed(cx, g, &written)?;
-    Ok(written.len() as u64)
+    check_closed(cx, g, &mut written)?;
+    Ok(written.count())
 }
 
 /// Checks a closed graph type against the elements a write mode wrote,
@@ -900,16 +1189,10 @@ fn write_node_values(
 fn check_closed(
     cx: &mut ReadContext<'_>,
     g: &crate::storage::graph::Graph,
-    written: &[Value],
+    written: &mut Written,
 ) -> Result<(), Error> {
-    if let Some(gt) = cx.st.graph_types[cx.graph].clone() {
-        let mut c = Cx {
-            tx: cx.tx,
-            st: cx.st,
-        };
-        crate::query::exec::write::check_closed(&mut c, g, &gt, written)?;
-    }
-    Ok(())
+    let graph = cx.graph;
+    written.check(&mut op_cx(cx), g, graph)
 }
 
 /// The node element identifier in a row's column.
@@ -928,13 +1211,13 @@ fn write_rows(
     g: &crate::storage::graph::Graph,
     cfg: &Config,
     kind: WriteKind,
-    rows: &[Vec<Value>],
+    rows: &mut dyn Iterator<Item = Vec<Value>>,
 ) -> Result<(u64, u64, u64), Error> {
     match kind {
         WriteKind::NodeMap { id, map } => {
             let mut written = 0;
-            let mut nodes = Vec::new();
-            for (i, r) in rows.iter().enumerate() {
+            let mut nodes = self::written(cx);
+            for (i, r) in rows.enumerate() {
                 if i % crate::query::exec::CHECK_EVERY == 0 {
                     cx.check()?;
                 }
@@ -952,31 +1235,28 @@ fn write_rows(
                     written += 1;
                 }
                 cx.tx.set_node(g, node, &labels, &props)?;
-                nodes.push(Value::Node(node));
+                nodes.push(&mut op_cx(cx), &Value::Node(node))?;
             }
-            check_closed(cx, g, &nodes)?;
+            check_closed(cx, g, &mut nodes)?;
             Ok((written, 0, 0))
         }
         WriteKind::NodeField { id, map, field } => {
-            let pairs: Vec<(u64, Value)> = rows
-                .iter()
-                .filter_map(|r| {
-                    let Value::Record(fields) = &r[map] else {
-                        return None;
-                    };
-                    let v = fields.iter().find(|(k, _)| &**k == field)?.1.clone();
-                    Some((row_node(&r[id])?, v))
-                })
-                .collect();
-            Ok((write_node_values(cx, g, cfg, &pairs)?, 0, 0))
+            let values = rows.filter_map(|r| {
+                let Value::Record(fields) = &r[map] else {
+                    return None;
+                };
+                let v = fields.iter().find(|(k, _)| &**k == field)?.1.clone();
+                Some((row_node(&r[id])?, v))
+            });
+            Ok((write_node_values(cx, g, cfg, values)?, 0, 0))
         }
         WriteKind::RelsProp { src, dst, value } => {
             let name = cfg.str(WRITE_RELATIONSHIP_TYPE).unwrap_or_default();
             let ty = cx.tx.token(TokenKind::EdgeType, name)?;
             let prop = cfg.str(config::WRITE_PROPERTY).unwrap_or_default();
             let key = cx.tx.token(TokenKind::PropertyKey, prop)?;
-            let mut written = Vec::new();
-            for (i, r) in rows.iter().enumerate() {
+            let mut written = self::written(cx);
+            for (i, r) in rows.enumerate() {
                 if i % crate::query::exec::CHECK_EVERY == 0 {
                     cx.check()?;
                 }
@@ -986,29 +1266,26 @@ fn write_rows(
                 let id = cx.tx.create_edge(g, a, b, ty, &[(key, r[value].clone())])?;
                 cx.st.counters.edges_created += 1;
                 cx.st.counters.properties_set += 1;
-                written.push(Value::Edge(id));
+                written.push(&mut op_cx(cx), &Value::Edge(id))?;
             }
-            check_closed(cx, g, &written)?;
-            Ok((0, written.len() as u64, 0))
+            check_closed(cx, g, &mut written)?;
+            Ok((0, written.count(), 0))
         }
         WriteKind::NodeList { ids, value } => {
-            let mut pairs: Vec<(u64, Value)> = Vec::new();
-            for r in rows {
-                if let Value::List(l) = &r[ids] {
-                    pairs.extend(
-                        l.iter()
-                            .filter_map(|v| Some((row_node(v)?, r[value].clone()))),
-                    );
-                }
-            }
-            Ok((write_node_values(cx, g, cfg, &pairs)?, 0, 0))
+            // One row's list at a time: the pairs of a row, never all of
+            // them.
+            let values = rows.flat_map(|r| match &r[ids] {
+                Value::List(l) => l
+                    .iter()
+                    .filter_map(|v| Some((row_node(v)?, r[value].clone())))
+                    .collect(),
+                _ => Vec::new(),
+            });
+            Ok((write_node_values(cx, g, cfg, values)?, 0, 0))
         }
         WriteKind::NodeProp { id, value } => {
-            let pairs: Vec<(u64, Value)> = rows
-                .iter()
-                .filter_map(|r| Some((row_node(&r[id])?, r[value].clone())))
-                .collect();
-            Ok((write_node_values(cx, g, cfg, &pairs)?, 0, 0))
+            let values = rows.filter_map(|r| Some((row_node(&r[id])?, r[value].clone())));
+            Ok((write_node_values(cx, g, cfg, values)?, 0, 0))
         }
         WriteKind::Levels { id, levels, value } => {
             let column = if cfg.bool("includeIntermediateCommunities") {
@@ -1016,11 +1293,8 @@ fn write_rows(
             } else {
                 value
             };
-            let pairs: Vec<(u64, Value)> = rows
-                .iter()
-                .filter_map(|r| Some((row_node(&r[id])?, r[column].clone())))
-                .collect();
-            Ok((write_node_values(cx, g, cfg, &pairs)?, 0, 0))
+            let values = rows.filter_map(|r| Some((row_node(&r[id])?, r[column].clone())));
+            Ok((write_node_values(cx, g, cfg, values)?, 0, 0))
         }
         WriteKind::PathRels { .. } | WriteKind::Rels { .. } => {
             let name = cfg.str(WRITE_RELATIONSHIP_TYPE).unwrap_or_default();
@@ -1044,8 +1318,8 @@ fn write_rows(
                 WriteKind::Rels { src, dst } => (src, dst),
                 _ => (1, 2),
             };
-            let mut written = Vec::new();
-            for (i, r) in rows.iter().enumerate() {
+            let mut written = self::written(cx);
+            for (i, r) in rows.enumerate() {
                 if i % crate::query::exec::CHECK_EVERY == 0 {
                     cx.check()?;
                 }
@@ -1071,16 +1345,16 @@ fn write_rows(
                 let id = cx.tx.create_edge(g, a, b, ty, &props)?;
                 cx.st.counters.edges_created += 1;
                 cx.st.counters.properties_set += props.len() as u64;
-                written.push(Value::Edge(id));
+                written.push(&mut op_cx(cx), &Value::Edge(id))?;
             }
-            check_closed(cx, g, &written)?;
-            Ok((0, written.len() as u64, 0))
+            check_closed(cx, g, &mut written)?;
+            Ok((0, written.count(), 0))
         }
         WriteKind::EdgeFlag { edge } => {
             let name = cfg.str(config::WRITE_PROPERTY).unwrap_or_default();
             let key = cx.tx.token(TokenKind::PropertyKey, name)?;
-            let mut written = Vec::new();
-            for (i, r) in rows.iter().enumerate() {
+            let mut written = self::written(cx);
+            for (i, r) in rows.enumerate() {
                 if i % crate::query::exec::CHECK_EVERY == 0 {
                     cx.check()?;
                 }
@@ -1096,10 +1370,10 @@ fn write_rows(
                 props.push((key, Value::Bool(true)));
                 cx.tx.set_edge(g, id, &props)?;
                 cx.st.counters.properties_set += 1;
-                written.push(Value::Edge(id));
+                written.push(&mut op_cx(cx), &Value::Edge(id))?;
             }
-            check_closed(cx, g, &written)?;
-            Ok((0, 0, written.len() as u64))
+            check_closed(cx, g, &mut written)?;
+            Ok((0, 0, written.count()))
         }
     }
 }
@@ -1178,4 +1452,108 @@ fn distribution(values: &[f64]) -> Value {
         ]
         .into(),
     )
+}
+
+/// The memory check of every run under test (rmp #95 acceptance): the
+/// bytes the run's reservations added at their peak cover the heap the
+/// run grew by, measured by the allocation counter on the calling thread
+/// plus the sum of the worker threads' peaks, within
+/// [`mem_check::TOLERANCE`]. Reservations are counted by their guards
+/// (`MemoryAccountant::guarded_peak`), not by the accountant's total, in
+/// which the pool's evictions release frame charges as a reservation
+/// takes their place; the pool's slot buffers, which evictions free and
+/// misses allocate, are kept out of the heap count
+/// (`storage::memory::UNCOUNTED_RUNS`, rmp #132). While
+/// [`mem_check::RECORD`] is set, each run's figures are appended to it
+/// (`c_alg`, design Q5 §5.5).
+#[cfg(test)]
+pub(crate) mod mem_check {
+    use super::{Entry, Mem};
+
+    /// Heap growth a run may have beyond its reservations: fixed-size
+    /// buffers no reservation names (the block buffers of array readers,
+    /// 4 KiB each; scan chunks; the spools' record buffers; the scheduler's
+    /// per-block result slots and thread names).
+    pub(crate) const TOLERANCE: u64 = 256 << 10;
+
+    /// The figures of one run ([`RECORD`]).
+    #[derive(Debug, Clone)]
+    pub(crate) struct Figures {
+        pub(crate) n: usize,
+        pub(crate) reserved: u64,
+        pub(crate) heap: u64,
+        /// The growth of the run's own reservation ([`Mem::reserved`])
+        /// during the computation: its node state, without the output
+        /// spool's workspace or other guards (the RAM-bound test, rmp #96).
+        pub(crate) state: u64,
+    }
+
+    /// When `Some`, every run appends its figures (the `c_alg` measurement,
+    /// `tests_exit::lab_c_alg`).
+    pub(crate) static RECORD: std::sync::Mutex<Option<Vec<Figures>>> = std::sync::Mutex::new(None);
+
+    /// The bytes reservation guards held when a run started.
+    pub(crate) struct Window {
+        guarded: u64,
+        /// [`Mem::reserved`] when the run started.
+        held: u64,
+    }
+
+    impl Window {
+        pub(crate) fn start(mem: &Mem<'_>) -> Window {
+            let a = &mem.tx.engine().core().accountant;
+            a.reset_guarded_peak();
+            super::sched::probe::take_worker_heap();
+            crate::storage::memory::UNCOUNTED_RUNS
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Window {
+                guarded: a.guarded(),
+                held: mem.reserved(),
+            }
+        }
+
+        /// Checks and records the run of entry `e` on `n` nodes and `m`
+        /// edges whose calling thread's heap peak was `heap`.
+        ///
+        /// # Panics
+        ///
+        /// When the heap growth exceeds the reservation and the tolerance.
+        pub(crate) fn finish(self, mem: &Mem<'_>, e: &Entry, n: usize, m: usize, heap: u64) {
+            crate::storage::memory::UNCOUNTED_RUNS
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            let reserved = mem
+                .tx
+                .engine()
+                .core()
+                .accountant
+                .guarded_peak()
+                .saturating_sub(self.guarded);
+            let main = heap;
+            let workers = super::sched::probe::take_worker_heap();
+            let heap = main + workers;
+            if let Some(r) = RECORD
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_mut()
+            {
+                r.push(Figures {
+                    n,
+                    reserved,
+                    heap,
+                    state: mem.reserved().saturating_sub(self.held),
+                });
+            }
+            // A trace sink keeps a text per step, which no reservation
+            // covers (tests only).
+            if super::trace::on() {
+                return;
+            }
+            assert!(
+                heap <= reserved + TOLERANCE,
+                "{}: the run grew the heap by {heap} bytes ({main} on the calling thread, \
+                 {workers} on the workers), its reservations by {reserved} (n = {n}, m = {m})",
+                e.stream
+            );
+        }
+    }
 }

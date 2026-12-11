@@ -58,8 +58,9 @@
 use std::collections::BTreeMap;
 
 use super::{
-    Entity, Online, SchemaDef, SchemaKind, State, check_constraint, decode_element, element_tree,
-    index_keys, prefix_of, read_side, schema_key, side, stat, tree_of, validate,
+    Entity, Online, SchemaDef, SchemaKind, State, check_constraint, check_index_key,
+    decode_element, element_tree, index_keys, prefix_of, read_side, schema_key, side, stat,
+    tree_of, validate,
 };
 use crate::catalog::CATALOG_TREE;
 use crate::storage::btree::bulk::SortedEntries;
@@ -432,7 +433,7 @@ fn scan_and_install(
                 return false;
             };
             for key in index_keys(def, id, &el) {
-                if let Err(x) = sorter.push(&key, &[]) {
+                if let Err(x) = check_index_key(&key).and_then(|()| sorter.push(&key, &[])) {
                     err = Some(x);
                     return false;
                 }
@@ -560,16 +561,16 @@ fn commit_chunk(
 /// > ON AN "AS IS" BASIS, AND THE UNIVERSITY OF CALIFORNIA HAS NO OBLIGATIONS
 /// > TO PROVIDE MAINTENANCE, SUPPORT, UPDATES, ENHANCEMENTS, OR
 /// > MODIFICATIONS.
-pub(crate) struct UniqueSorted<'a> {
-    sorted: Sorted<'a>,
+pub(crate) struct UniqueSorted {
+    sorted: Sorted,
     last: Vec<u8>,
     first: bool,
     /// Distinct values so far.
     pub(crate) distinct: u64,
 }
 
-impl<'a> UniqueSorted<'a> {
-    fn new(sorted: Sorted<'a>) -> UniqueSorted<'a> {
+impl UniqueSorted {
+    fn new(sorted: Sorted) -> UniqueSorted {
         UniqueSorted {
             sorted,
             last: Vec::new(),
@@ -579,7 +580,7 @@ impl<'a> UniqueSorted<'a> {
     }
 }
 
-impl SortedEntries for UniqueSorted<'_> {
+impl SortedEntries for UniqueSorted {
     fn next_entry(&mut self) -> Result<Option<(&[u8], &[u8])>> {
         let Some((k, v)) = self.sorted.next_record()? else {
             return Ok(None);
@@ -759,7 +760,7 @@ impl Engine {
             }
             if let (Some(ix), Some(s)) = (&owned, sorter.as_mut()) {
                 for key in index_keys(ix, eid, &el) {
-                    if let Err(x) = s.push(&key, &[]) {
+                    if let Err(x) = check_index_key(&key).and_then(|()| s.push(&key, &[])) {
                         err = Some(x);
                         return false;
                     }

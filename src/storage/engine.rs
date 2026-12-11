@@ -4,23 +4,26 @@
 //! An [`Engine`] is one open database. Its [`Core`] holds `LOCK` for its
 //! whole life, the `CONTROL` file, the data file, the buffer pool, the
 //! memory accountant, the unusable latch, the trees, the WAL and the
-//! checkpoint state; the WAL writer thread `lpg-wal` and the checkpointer
-//! thread `lpg-checkpoint` share it. The memory cap is a required argument
+//! checkpoint state; the WAL writer thread `lpg-wal`, the checkpointer
+//! thread `lpg-checkpoint`, the garbage collector `lpg-gc` and the buffer
+//! cleaner `lpg-cleaner` share it. The memory cap is a required argument
 //! of both [`Engine::create`] and [`Engine::open`]; there is no default
 //! (FR-LIM-003).
 //!
-//! - **Open** runs TS-13 steps 1–3 here, steps 4–6 in [`super::recovery`],
-//!   then step 8: it creates the first WAL segment if the log was empty and
-//!   runs a checkpoint, whose `CONTROL` slot clears the clean-shutdown flag
-//!   and whose sequence number becomes this open's salt (TS-09). Only then
-//!   do the threads start.
+//! - **Open** runs TS-13 steps 1–3 here, steps 4–6 in [`super::recovery`]
+//!   (pass 1 before the buffer pool exists, pass 2 through it), then step
+//!   8: it creates the first WAL segment if the log was empty and runs a
+//!   checkpoint, whose `CONTROL` slot clears the clean-shutdown flag and
+//!   whose sequence number becomes this open's salt (TS-09). Only then do
+//!   the threads start.
 //! - **Create** writes the files of TS-05, `data-1` with the catalog tree
 //!   holding the default schema and default graph owned by the principal it
 //!   receives, the statistics tree and the default graph's trees (TS-17
 //!   Creation), then opens the location as open does: its log is empty and
 //!   its flag set.
 //! - **Open** also loads the catalog (tokens, cache, statistics) before its
-//!   checkpoint, recounting the statistics after a crash (TS-13 step 7;
+//!   checkpoint, adding to the statistics the `STATS_DELTA` records that
+//!   recovery collected, with no recount (TS-13 step 7;
 //!   [`crate::catalog::open`]).
 //! - **Close** stops the checkpointer, runs the final checkpoint with the
 //!   flag set, stops the writer, then releases `LOCK` (TS-11). An unusable
@@ -28,7 +31,7 @@
 //! - **Drop** without close stops the threads without a checkpoint; the
 //!   flag stays clear, so the next open recovers (FR-DB-009).
 
-use crate::sync::atomic::{AtomicU64, Ordering};
+use crate::sync::atomic::AtomicU64;
 use crate::sync::thread::JoinHandle;
 use crate::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::ffi::OsStr;
@@ -42,12 +45,14 @@ use super::control::{Control, ControlSlots};
 use super::datafile::Datafile;
 use super::error::{Error, Health, Result};
 use super::freelist::FreeList;
-use super::memory::MemoryAccountant;
+use super::memory::{MemoryAccountant, Reservation};
 use super::page::PAGE_SIZE;
 use super::pool::{DEFAULT_FLOOR_PERMILLE, Pool, Sizing};
 use super::recovery;
-use super::sort::is_sort_temp;
-use super::wal::{ClosedGroup, OpenGroup, TEMP_SEGMENT, Wal};
+use super::spill::clear_tmp;
+use super::wal::{
+    ClosedGroup, FRAME_SIZE, OpenGroup, PAYLOAD, TEMP_SEGMENT, Wal, group_buffer_frames,
+};
 use super::{Storage, StorageLock};
 use crate::catalog::{self, Catalog};
 use crate::obs::MetricsSink;
@@ -55,8 +60,11 @@ use crate::tx::commit::{IdCounters, Ids};
 use crate::tx::gc;
 use crate::tx::mvcc::Mvcc;
 
-/// The on-disk format version this crate reads and writes (TS-28).
-pub(crate) const FORMAT_VERSION: u32 = 1;
+/// The on-disk format version this crate reads and writes (TS-28). Format
+/// version 2 (rmp #75; TS-28 "Format version 2") has no migration from
+/// version 1: open refuses version 1 with [`Error::MigrationRequired`]
+/// before it writes anything.
+pub(crate) const FORMAT_VERSION: u32 = 2;
 
 /// Name of the lock target (TS-27).
 pub(crate) const LOCK: &str = "LOCK";
@@ -127,49 +135,73 @@ pub(crate) fn file_set_generation(name: &OsStr) -> Option<u64> {
 /// Whether create or open removes `name` from a location whose live
 /// generation is `live` (`None` for a location without `CONTROL`): a file
 /// of the file set of any other generation, a segment or a `CONTROL` whose
-/// creation a crash interrupted before its rename (TS-09, TS-05), or the run
-/// file of an interrupted sort ([`super::sort`]). Only names the crate
-/// creates match; `LOCK` and [`BACKUP_END`] never do.
+/// creation a crash interrupted before its rename (TS-09, TS-05). Only
+/// names the crate creates match; `LOCK` and [`BACKUP_END`] never do. Spill
+/// files lie in `tmp/`, which create and open empty ([`clear_tmp`]).
 fn is_leftover(name: &OsStr, live: Option<u64>) -> bool {
     file_set_generation(name).is_some_and(|g| Some(g) != live)
         || name == TEMP_SEGMENT
         || name == CONTROL_TMP
-        || is_sort_temp(name)
 }
 
 /// Checkpoint triggers (TS-11): every `interval` or every `commits`
-/// commits, whichever comes first; and the period of garbage collection
-/// (TS-14).
+/// commits, whichever comes first, or when the WAL written since the redo
+/// point reaches `wal_bytes`; and the period of garbage collection (TS-14).
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Tuning {
     /// Time between periodic checkpoints.
     pub(crate) checkpoint_interval: Duration,
     /// Commits between checkpoints.
     pub(crate) checkpoint_commits: u64,
+    /// WAL bytes since the redo point that start a checkpoint.
+    pub(crate) checkpoint_wal_bytes: u64,
     /// Time between periodic garbage-collection passes; commits also wake
     /// the collector.
     pub(crate) gc_interval: Duration,
+    /// Whether the buffer cleaner `lpg-cleaner` runs (TS-08 Cleaner).
+    /// Without it, misses evict through the synchronous sweep alone, as
+    /// PostgreSQL's backends do when `bgwriter_lru_maxpages = 0` turns its
+    /// background writer's cleaning off (R-PG @ `71e406c`
+    /// `src/backend/storage/buffer/bufmgr.c:3850-3855, 3915`). Tests that
+    /// count every write turn it off.
+    pub(crate) cleaner: bool,
 }
 
 impl Default for Tuning {
     /// Neo4j's `db.checkpoint.interval.time` and `db.checkpoint.interval.tx`
-    /// defaults, 15 minutes and 100 000 transactions (TS-11), and
-    /// Memgraph's garbage-collection period, 30 seconds (TS-14).
+    /// defaults, 15 minutes and 100 000 transactions (TS-11); the WAL
+    /// volume at which PostgreSQL's defaults request a checkpoint, 512 MiB
+    /// ([`CHECKPOINT_WAL_BYTES`]); and Memgraph's garbage-collection period,
+    /// 30 seconds (TS-14).
     fn default() -> Tuning {
         Tuning {
             checkpoint_interval: Duration::from_secs(15 * 60),
             checkpoint_commits: 100_000,
+            checkpoint_wal_bytes: CHECKPOINT_WAL_BYTES,
             gc_interval: Duration::from_secs(30),
+            cleaner: true,
         }
     }
 }
 
+/// The WAL volume trigger of TS-11, 512 MiB: the WAL written since the
+/// redo point at which PostgreSQL's defaults request a checkpoint.
+/// PostgreSQL derives `CheckPointSegments` = ⌊`max_wal_size` / (1 +
+/// `checkpoint_completion_target`)⌋ segments (R-PG @ `71e406c`
+/// `src/backend/access/transam/xlog.c:2255-2281`), ⌊64 / 1.9⌋ = 33 with its
+/// defaults of 1 GB and 0.9 and 16 MiB segments
+/// (`src/backend/utils/misc/postgresql.conf.sample:281, 284`), and requests
+/// the checkpoint once the WAL reaches `CheckPointSegments − 1` segments
+/// past the redo point's (`XLogCheckpointNeeded`, `xlog.c:2364-2372`): 32
+/// segments of 16 MiB.
+pub(crate) const CHECKPOINT_WAL_BYTES: u64 = 32 * (16 << 20);
+
 /// What recovery did at open.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct RecoveryStats {
-    /// Groups replayed.
+    /// Valid groups from the redo point to the WAL end.
     pub(crate) groups: u64,
-    /// Page images written.
+    /// Page records redone (TS-13 step 6).
     pub(crate) pages: u64,
     /// WAL bytes from the redo point to the WAL end.
     pub(crate) bytes: u64,
@@ -177,6 +209,9 @@ pub(crate) struct RecoveryStats {
     pub(crate) empty_log: bool,
     /// Whether `CONTROL` recorded a clean shutdown.
     pub(crate) clean: bool,
+    /// `STATS_DELTA` records of commits that open added to the statistics
+    /// (TS-17).
+    pub(crate) stats_records: u64,
 }
 
 /// The state of one open database, shared with its threads.
@@ -203,8 +238,13 @@ pub(crate) struct Core {
     pub(crate) catalog: Catalog,
     pub(crate) sink: Arc<dyn MetricsSink>,
     pub(crate) recovered: RecoveryStats,
-    /// Sorts started in this open: the number of the next one's files.
-    pub(crate) sorts: AtomicU64,
+    /// Spill files created in this open: the `<n>` of the next one's name
+    /// `<kind>-<n>` in `tmp/` (TS-05 Spill files).
+    pub(crate) spill_names: AtomicU64,
+    /// Tests only: replaces the quota of every operator workspace (Q_op,
+    /// TS-20 Memory), so that any input spills.
+    #[cfg(test)]
+    pub(crate) spill_quota_override: crate::sync::Mutex<Option<u64>>,
     /// Held by a backup and by the bulk build of a fast initial load for
     /// their whole run: they exclude each other (TS-26, FR-OPS-001). A
     /// fast load that finds it held waits ([`Core::backup_or_load`]); a
@@ -230,8 +270,59 @@ pub(crate) struct Core {
     /// Tests only: skip TS-16 step 2, so that the apply meets an overrun.
     #[cfg(test)]
     pub(crate) skip_reserve: crate::sync::atomic::AtomicBool,
+    /// Tests only: exact statistics recounts run
+    /// ([`crate::storage::graph::recount`]).
+    #[cfg(test)]
+    pub(crate) recounts: AtomicU64,
+    /// Tests only: adjacency and degree entries the statistics of label
+    /// changes read ([`crate::storage::graph::stats_delta`]).
+    #[cfg(test)]
+    pub(crate) label_change_reads: AtomicU64,
+    /// Tests only: lock escalations (TS-15 Escalation).
+    #[cfg(test)]
+    pub(crate) escalations: AtomicU64,
+    /// Tests only: commits whose pre-latch derivation was computed again
+    /// under the latch (TS-16 Pre-latch phase).
+    #[cfg(test)]
+    pub(crate) rederived: AtomicU64,
+    /// Tests only: buffer pool misses of the committing thread while it
+    /// held the commit latch, in the last transaction commit.
+    #[cfg(test)]
+    pub(crate) latched_misses: AtomicU64,
+    /// Tests only: commits on the large path (TS-16 Large path).
+    #[cfg(test)]
+    pub(crate) large_commits: AtomicU64,
+    /// Tests only: internal batches of a large commit's apply tried again
+    /// after a memory refusal (rmp #135).
+    #[cfg(test)]
+    pub(crate) large_retries: AtomicU64,
+    /// Tests only: internal batches of the last large commit's apply.
+    #[cfg(test)]
+    pub(crate) large_batches: AtomicU64,
+    /// Tests only: the last large commit's reserve: height bound, copy
+    /// pages, frame pages, and the bytes free under the cap before it
+    /// (rmp #135).
+    #[cfg(test)]
+    pub(crate) last_reserve: crate::sync::Mutex<Option<(u64, u64, u64, u64)>>,
+    /// Tests only: a small-path commit refused memory fails instead of
+    /// being retried on the large path, so a test sees its undo.
+    #[cfg(test)]
+    pub(crate) no_large_retry: crate::sync::atomic::AtomicBool,
+    /// Tests only: skip the validation of pre-latch reads (ablation).
+    #[cfg(test)]
+    pub(crate) skip_prelatch_validation: crate::sync::atomic::AtomicBool,
+    /// Tests only: run once between a commit's pre-latch phase and its
+    /// latch.
+    #[cfg(test)]
+    pub(crate) prelatch_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Tests only: the point at which a large commit fails as a crash
+    /// would stop it ([`crate::tx::commit::LargeCrash`]).
+    #[cfg(test)]
+    pub(crate) large_crash: Mutex<Option<crate::tx::commit::LargeCrash>>,
     /// The online index builds of this open (TS-18).
     pub(crate) builds: crate::index::Builds,
+    /// The accountant's bytes for the two WAL group buffers (TS-08).
+    _wal_buffers: Reservation,
     /// Declared last, so it is released after every file is closed.
     _lock: Box<dyn StorageLock>,
 }
@@ -444,6 +535,9 @@ impl Engine {
                 s.remove(&location.join(name))?;
             }
         }
+        // The spill folder, emptied so that no stale file collides with a
+        // spill file name (TS-05 Leftovers); never synced.
+        clear_tmp(s, location)?;
         let health = Arc::new(Health::default());
         let data = Datafile::create(
             s,
@@ -481,9 +575,9 @@ impl Engine {
     /// would let a second handle open the database while the first still
     /// holds the lock on the deleted file; read both `CONTROL` slots and check
     /// the format version; remove the data files and WAL segments of every
-    /// other generation, a leftover temporary segment, a leftover
-    /// `CONTROL.tmp` and the temporary files of interrupted sorts
-    /// ([`super::sort`]); recover from the WAL ([`super::recovery`]), which
+    /// other generation, a leftover temporary segment and a leftover
+    /// `CONTROL.tmp`; create `tmp/` if missing and remove every spill file
+    /// in it ([`super::spill`]); recover from the WAL ([`super::recovery`]), which
     /// must reach the `stop` of a [`BACKUP_END`] left by a restore; read
     /// page 0 of `data-<g>` and check it holds the same version; run the
     /// open checkpoint (TS-13 step 8) and start the threads; then remove
@@ -580,9 +674,7 @@ impl Engine {
             }
             // Files of other generations (TS-05); a segment or a `CONTROL`
             // whose creation a crash interrupted before its rename (TS-09,
-            // TS-05); the run files of a sort a crash interrupted, as
-            // PostgreSQL removes temporary files at startup (R-PG
-            // `src/backend/postmaster/postmaster.c:1332`).
+            // TS-05).
             if is_leftover(&name, Some(c.generation)) {
                 s.remove(&location.join(name))?;
                 removed = true;
@@ -591,6 +683,11 @@ impl Engine {
         if removed {
             s.sync_dir(location)?;
         }
+        // The spill files a crash left, as PostgreSQL removes temporary
+        // files at startup (R-PG `src/backend/postmaster/postmaster.c:1332`,
+        // `RemovePgTempFiles`); before `start`, whose index builds may
+        // spill.
+        clear_tmp(s, location)?;
         let engine = Engine::start(
             location,
             storage.clone(),
@@ -632,7 +729,8 @@ impl Engine {
         min_wal_end: u64,
     ) -> Result<Engine> {
         let c = *control.current();
-        let rec = recovery::recover(&*storage, location, c.generation, &c, &data)?;
+        // Step 4 and pass 1.
+        let rec = recovery::scan(&*storage, location, c.generation, &c)?;
         if rec.wal_end < min_wal_end {
             // PostgreSQL: "WAL ends before end of online backup" (R-PG
             // `src/backend/access/transam/xlog.c:6598`).
@@ -641,16 +739,9 @@ impl Engine {
                 rec.wal_end
             )));
         }
-        let header = data.load_header()?;
-        if header.format_version != c.format_version {
-            return Err(Error::Corruption(format!(
-                "data file format version {} differs from CONTROL version {}",
-                header.format_version, c.format_version
-            )));
-        }
         let data = Arc::new(data);
         let accountant = MemoryAccountant::with_sink(memory_cap, sink.clone());
-        // Every page in the data file is durable up to the WAL end.
+        // Every record up to the WAL end is durable.
         let durable_lsn = Arc::new(AtomicU64::new(rec.wal_end));
         let pool = Pool::new(
             data.clone(),
@@ -660,18 +751,45 @@ impl Engine {
             sink.clone(),
             DEFAULT_FLOOR_PERMILLE,
         )?;
-        let free = FreeList::load(&pool, header.free_list_head, header.page_count)?;
+        // Pass 2, through the pool. Its pages reach the data file before
+        // page 0 is read; the open checkpoint syncs them.
+        let mut replay = catalog::stats::Replay::default();
+        let mut large = None;
+        let redone = recovery::redo(&rec, &pool, &data, &mut replay, &mut large)?;
+        if redone > 0 {
+            pool.write_dirty()?;
+        }
+        let header = data.load_header()?;
+        if header.format_version != c.format_version {
+            return Err(Error::Corruption(format!(
+                "data file format version {} differs from CONTROL version {}",
+                header.format_version, c.format_version
+            )));
+        }
+        // The open group's buffer and the writer's, reserved once for the
+        // life of the open (TS-08, TS-09 Open-group buffer).
+        let frames = group_buffer_frames(memory_cap);
+        let wal_buffers = pool.reserve(2 * (frames * FRAME_SIZE + PAYLOAD) as u64)?;
+        let (free, last_batch) = FreeList::load(&pool, &header)?;
         let log = LogState {
-            group: OpenGroup::new(1, rec.wal_end, Vec::new(), rec.counters),
+            group: OpenGroup::new(
+                1,
+                rec.wal_end,
+                Vec::with_capacity(frames * FRAME_SIZE),
+                frames,
+                rec.counters,
+            ),
             counters: rec.counters,
+            horizon: rec.redo_point,
         };
-        let trees = Trees::new(&header, free, log);
+        let trees = Trees::new(&header, free, last_batch, log);
         let recovered = RecoveryStats {
             groups: rec.groups,
-            pages: rec.pages,
+            pages: redone,
             bytes: rec.bytes,
             empty_log: rec.empty_log,
             clean: c.clean_shutdown,
+            stats_records: replay.records(),
         };
         let wal = Wal::new(
             location,
@@ -705,7 +823,9 @@ impl Engine {
             catalog: Catalog::default(),
             sink,
             recovered,
-            sorts: AtomicU64::new(0),
+            spill_names: AtomicU64::new(0),
+            #[cfg(test)]
+            spill_quota_override: crate::sync::Mutex::new(None),
             backup_or_load: Mutex::new(()),
             #[cfg(test)]
             load_waits: AtomicU64::new(0),
@@ -714,11 +834,51 @@ impl Engine {
             install_waits: AtomicU64::new(0),
             #[cfg(test)]
             skip_reserve: crate::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            recounts: AtomicU64::new(0),
+            #[cfg(test)]
+            label_change_reads: AtomicU64::new(0),
+            #[cfg(test)]
+            escalations: AtomicU64::new(0),
+            #[cfg(test)]
+            rederived: AtomicU64::new(0),
+            #[cfg(test)]
+            latched_misses: AtomicU64::new(0),
+            #[cfg(test)]
+            large_commits: AtomicU64::new(0),
+            #[cfg(test)]
+            large_retries: AtomicU64::new(0),
+            #[cfg(test)]
+            large_batches: AtomicU64::new(0),
+            #[cfg(test)]
+            last_reserve: crate::sync::Mutex::new(None),
+            #[cfg(test)]
+            no_large_retry: crate::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            skip_prelatch_validation: crate::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            prelatch_hook: Mutex::new(None),
+            #[cfg(test)]
+            large_crash: Mutex::new(None),
             builds: crate::index::Builds::default(),
+            _wal_buffers: wal_buffers,
             _lock: lock,
         });
+        // The garbage tree, which every batch that sets a delete stamp
+        // writes (TS-14 Garbage tree).
+        let garbage = core.store().tree(catalog::GARBAGE_TREE)?.ok_or_else(|| {
+            core.health
+                .fail(Error::Corruption("the garbage tree is missing".into()))
+        })?;
+        core.trees.set_garbage(garbage.root());
+        // A large commit whose apply a crash interrupted is applied again
+        // from its logical records, before the catalog is read (TS-16 Large
+        // path, re-apply).
+        if let Some(l) = large {
+            crate::tx::commit::reapply(&core, l)?;
+        }
         // Step 7: the catalog and the statistics.
-        catalog::open(&core, rec.counters.commit_ts)?;
+        catalog::open(&core, replay)?;
         // Step 8.
         if rec.empty_log {
             core.wal.create_first(rec.wal_end)?;
@@ -730,7 +890,7 @@ impl Engine {
         core.wal.set_salt(core.control().sequence());
         let mut engine = Engine {
             core,
-            threads: Vec::with_capacity(3),
+            threads: Vec::with_capacity(4),
             owner: true,
         };
         let core = engine.core.clone();
@@ -738,16 +898,21 @@ impl Engine {
             core.wal.run_writer(
                 |spare| core.close_group(spare),
                 || core.checkpoints.request_precreate(),
+                |end| core.checkpoints.note_wal(end),
+                Vec::with_capacity(frames * FRAME_SIZE),
             );
         })?;
         let core = engine.core.clone();
         engine.spawn("lpg-checkpoint", move || checkpoint::run_thread(&core))?;
         let core = engine.core.clone();
-        let seed = !c.clean_shutdown;
-        core.mvcc.unseeded.store(seed, Ordering::SeqCst);
+        let first = !c.clean_shutdown;
         engine.spawn("lpg-gc", move || {
-            gc::run_thread(&core, tuning.gc_interval, seed);
+            gc::run_thread(&core, tuning.gc_interval, first);
         })?;
+        if tuning.cleaner {
+            let core = engine.core.clone();
+            engine.spawn("lpg-cleaner", move || core.pool.run_cleaner())?;
+        }
         // The pages of builds a crash interrupted, still owned by their
         // records, are released (`storage::btree::bulk`). ENOSPC or the
         // memory cap leaves a record in place, for a later release; the
@@ -789,27 +954,45 @@ impl Engine {
         Ok(())
     }
 
-    /// Stops the garbage collector, the checkpointer and the WAL writer and
-    /// waits for them. The writer first makes every joined group durable.
+    /// Stops the garbage collector, the checkpointer and the cleaner and
+    /// waits for them, then stops the WAL writer and waits for it. The
+    /// writer first makes every joined group durable.
+    ///
+    /// The writer stops last, as in [`Engine::close`]: a checkpoint in
+    /// progress may wait for a group to become durable (TS-11 step 3), and
+    /// the collector's last internal batch may join one after the stop is
+    /// asked. Stopping the writer with the others let it exit before such a
+    /// group joined; the checkpointer then waited for it for ever, and so
+    /// did the drop that joined it (rmp #88: a drop after 2.45 million
+    /// deletes hung in `Wal::wait_lsn`, `perf` on the stuck process).
     fn stop_threads(&mut self) {
         self.core.builds.stop();
         self.core.mvcc.stop_gc();
         self.core.checkpoints.stop();
+        self.core.pool.stop_cleaner();
+        #[cfg(test)]
+        super::wal::TestPoints::run(&self.core.wal.points.stops_requested);
+        // The writer is the first thread started (`Engine::start`).
+        while self.threads.len() > 1 {
+            // A panicked thread has nothing left to stop.
+            let _ = self.threads.pop().expect("thread handle").join();
+        }
         self.core.wal.stop();
         for t in self.threads.drain(..) {
-            // A panicked thread has nothing left to stop.
             let _ = t.join();
         }
     }
 
-    /// Stops the garbage collector and the checkpointer only (clean close,
-    /// before the last garbage-collection pass and the final checkpoint).
+    /// Stops the garbage collector, the checkpointer and the cleaner only
+    /// (clean close, before the last garbage-collection pass and the final
+    /// checkpoint, which writes every dirty frame itself).
     fn stop_checkpointer(&mut self) {
         // A stopped build leaves its index POPULATING: the next open builds
         // it again (TS-18 step 7).
         self.core.builds.stop();
         self.core.mvcc.stop_gc();
         self.core.checkpoints.stop();
+        self.core.pool.stop_cleaner();
         while self.threads.len() > 1 {
             let _ = self.threads.pop().expect("thread handle").join();
         }
@@ -821,16 +1004,16 @@ impl Engine {
     /// releases `LOCK`. No commit can be running: `close` takes the engine
     /// by value.
     ///
-    /// The clean-shutdown flag also tells the next open that no garbage is
-    /// left to find (`tx::gc` work queues). When the last pass fails with
-    /// the database usable (ENOSPC or [`Error::MemoryLimit`], undone), or
-    /// the seed scan of a crash-open never succeeded, the close still
-    /// completes, with the flag clear: the next open recovers and scans for
-    /// the garbage again. Shutdown does not depend on garbage collection in
-    /// Memgraph (its storage destructor stops the collector without a last
-    /// pass, R-MG @ `847e224` `src/storage/v2/inmemory/storage.cpp:545-563`)
-    /// or PostgreSQL (the shutdown checkpoint runs no vacuum, R-PG @
-    /// `1f22453` `src/backend/access/transam/xlog.c:7381-7420`).
+    /// The garbage the last pass leaves is in the garbage tree (TS-14), so
+    /// the clean-shutdown flag does not depend on it: a last pass that
+    /// fails with the database usable (ENOSPC or [`Error::MemoryLimit`],
+    /// undone) leaves its garbage entries for the next open's passes, and
+    /// the close completes with the flag set. Shutdown does not depend on
+    /// garbage collection in Memgraph (its storage destructor stops the
+    /// collector without a last pass, R-MG @ `847e224`
+    /// `src/storage/v2/inmemory/storage.cpp:545-563`) or PostgreSQL (the
+    /// shutdown checkpoint runs no vacuum, R-PG @ `1f22453`
+    /// `src/backend/access/transam/xlog.c:7381-7420`).
     ///
     /// # Errors
     ///
@@ -841,7 +1024,7 @@ impl Engine {
     pub(crate) fn close(mut self) -> Result<()> {
         self.stop_checkpointer();
         self.core.health.check()?;
-        let mut clean = !self.core.mvcc.unseeded.load(Ordering::SeqCst);
+        let mut clean = true;
         // The builds have stopped: pages a failed release left in a build
         // record are released now. If that fails too, the shutdown is not
         // clean, so the next open releases them, and migration, which needs
@@ -852,16 +1035,16 @@ impl Engine {
             Err(_) if !self.core.health.is_unusable() => clean = false,
             Err(e) => return Err(e),
         }
-        // No transaction is left, so the last pass removes every queued
-        // delete stamp and dropped tree; its group is made durable before
-        // the final checkpoint (TS-14; `tx::gc`).
+        // No transaction is left, so the last pass removes every entry of
+        // the garbage tree; its groups are made durable before the final
+        // checkpoint (TS-14; `tx::gc`).
         match gc::pass(&self.core) {
             Ok(p) => {
                 if let Some(seq) = p.group {
                     self.core.wal.wait_durable(seq)?;
                 }
             }
-            Err(_) if !self.core.health.is_unusable() => clean = false,
+            Err(_) if !self.core.health.is_unusable() => {}
             Err(e) => return Err(e),
         }
         checkpoint::run(&self.core, clean)?;

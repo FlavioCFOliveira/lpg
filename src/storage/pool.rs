@@ -19,6 +19,29 @@
 //!   the victim whether clean or dirty; a reservation for another user
 //!   first sweeps for clean frames only, then also takes dirty ones (TS-08
 //!   order).
+//! - **Cleaner** (design D10). The thread `lpg-cleaner` runs
+//!   [`Pool::run_cleaner`]: it keeps up to [`RESERVE_FRAMES`] frames, at
+//!   most an eighth of the frames that have a buffer, clean, unpinned and
+//!   unmapped on a free list. It turns its own clock hand, which ages
+//!   frames as the sweep does and frees each unpinned frame at usage 0,
+//!   after writing it if it is dirty with a durable page LSN. It works only
+//!   when the pool cannot grow, so it never drops cached pages while memory
+//!   is free. It wakes when a miss leaves the free list below its target
+//!   or finds it empty, and at least every [`CLEANER_PERIOD`]. A miss takes
+//!   a free frame first; the synchronous sweep stays the fallback, and a
+//!   sweep that finds no victim looks at the free list once more, since the
+//!   cleaner may have moved the last unpinned frames there meanwhile. Pattern: PostgreSQL's background writer, which cleans the
+//!   buffers the clock sweep will reach next so that backends find them
+//!   clean (`BgBufferSync`, R-PG @ `71e406c`
+//!   `src/backend/storage/buffer/bufmgr.c:3858-4139`), and which skips
+//!   pinned and recently used buffers (`SyncOneBuffer`, `bufmgr.c:4144-4190`).
+//! - **Ring** (design D10). A bulk read ([`Ring`]) loads pages into a ring
+//!   of at most [`RING_FRAMES`] frames, an eighth of the slots for a small
+//!   pool, and reuses its oldest frame for each later miss, so a scan
+//!   larger than the pool does not evict other pages. PostgreSQL's
+//!   `BAS_BULKREAD` strategy (R-PG @ `71e406c`
+//!   `src/backend/storage/buffer/freelist.c:444-461, 528, 625-770`;
+//!   `src/backend/storage/buffer/README:213-243`).
 //! - **WAL before data.** A dirty frame is written only when its page LSN is
 //!   at most the durable LSN, and only into reserved space (TS-05). Pinned
 //!   frames are never evicted, so the pages a commit pins (TS-16 step 6)
@@ -30,7 +53,24 @@
 //! - **Memory.** Page buffers are charged to the memory accountant, and so
 //!   are the frame table and page-table estimate, charged once at creation.
 //!   A floor of pages, by default 1 % of the cap, is charged at creation and
-//!   never given back, so the pool can always run (TS-08).
+//!   never given back, so the pool can always run (TS-08). A large
+//!   commit's apply grows frames beyond it from its frame credit
+//!   ([`Pool::set_frame_credit`], rmp #135).
+//! - **Admission** (rmp #137). While a frame credit is set, a pin by any
+//!   other thread is admitted only if the credit's owner can still reach
+//!   every frame it may need: buffers + credit pages >= need + the pins of
+//!   other threads. A pin that does not fit first tries one more buffer
+//!   from the accountant, else it fails with [`Error::MemoryLimit`]. Pins
+//!   are counted in striped counters ([`Pins`]), raised before a frame is
+//!   pinned and lowered after it is unpinned, so the count bounds the
+//!   frames other threads hold. A reservation for another user that would
+//!   free a buffer passes the same admission. Pattern: SQLite's page cache
+//!   refuses a new page once the pinned pages would eat into the minimum
+//!   other caches keep (`mxPinned`, R-SQLITE @ `1e167bc`
+//!   `src/pcache1.c:190, 916-923`); PostgreSQL caps each backend's pins to
+//!   its share of the pool (`MaxProportionalPins`, R-PG @ `71e406c`
+//!   `src/backend/storage/buffer/bufmgr.c:2711-2727, 4252`) and fails a
+//!   backend that finds no unpinned buffer (`freelist.c:265-276`).
 //!
 //! Hit and miss counts are kept per shard and sent to the metrics sink by
 //! [`Pool::publish_metrics`], which every checkpoint calls, so a hit makes
@@ -38,7 +78,8 @@
 
 use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::{
-    Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError,
+    Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    TryLockError, thread_local,
 };
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -61,8 +102,75 @@ pub(crate) const MAX_USAGE: u32 = 5;
 /// Default pool floor, in thousandths of the memory cap (TS-08: 1 %).
 pub(crate) const DEFAULT_FLOOR_PERMILLE: u64 = 10;
 
+/// Most frames the cleaner keeps on the free list: PostgreSQL's
+/// `bgwriter_lru_maxpages`, the most buffers its background writer makes
+/// clean ahead of the clock sweep in one round (R-PG @ `71e406c`
+/// `src/backend/utils/misc/postgresql.conf.sample:206`, used at
+/// `src/backend/storage/buffer/bufmgr.c:191, 4093`). The target is also at
+/// most an eighth of the frames that have a buffer, the cap PostgreSQL
+/// puts on every strategy ring (`src/backend/storage/buffer/freelist.c:528`),
+/// so a small pool, or one shrunk by reservations, keeps most of its frames
+/// for pages.
+pub(crate) const RESERVE_FRAMES: usize = 100;
+
+/// Most frames of a bulk read's ring: 256 KiB of 8 KiB pages, PostgreSQL's
+/// `BAS_BULKREAD` ring (R-PG @ `71e406c`
+/// `src/backend/storage/buffer/freelist.c:444-461`), at most an eighth of
+/// the slots (`freelist.c:528`).
+pub(crate) const RING_FRAMES: usize = 32;
+
+/// Longest time the cleaner sleeps between rounds: PostgreSQL's
+/// `bgwriter_delay` default (R-PG @ `71e406c`
+/// `src/backend/utils/misc/postgresql.conf.sample:205`).
+pub(crate) const CLEANER_PERIOD: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// Page number of a frame that holds no page.
 const NO_PAGE: u64 = u64::MAX;
+
+/// Pins the pool's own threads take outside admission while a frame
+/// credit is set (module documentation, Admission), one at a time each:
+/// the checkpoint pass's pin ([`Pool::checkpoint_pass`]) and the
+/// cleaner's claim of a frame ([`Pool::clean`]). The owner's need
+/// includes them.
+pub(crate) const SYSTEM_PINS: u64 = 2;
+
+/// Striped pin counters ([`Pins`]): a thread always uses the same one.
+#[cfg(not(loom))]
+const PIN_STRIPES: usize = 32;
+/// Under `loom` two stripes, so that the model's sums stay small.
+#[cfg(loom)]
+const PIN_STRIPES: usize = 2;
+
+/// Stripe of a pin that is not counted: the credit owner's, or a pin
+/// exempt from admission taken while a credit is set.
+const NO_STRIPE: u32 = u32::MAX;
+
+/// Polls of [`Pool::set_frame_credit`] for the pins taken before the
+/// credit was set to go, [`ACTIVATION_PAUSE`] apart: about one second.
+const ACTIVATION_POLLS: u32 = 1000;
+
+/// Pause between two polls of [`Pool::set_frame_credit`].
+const ACTIVATION_PAUSE: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// Source of thread tags; 0 means no thread. A plain `std` atomic: it
+/// only hands out distinct numbers, and a model checker's atomic cannot be
+/// a `static`.
+static NEXT_TAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+thread_local! {
+    /// The calling thread's tag: distinct for every thread of the process.
+    static TAG: u64 = NEXT_TAG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The calling thread's tag ([`TAG`]).
+fn thread_tag() -> u64 {
+    TAG.with(|t| *t)
+}
+
+/// Pin count of a frame on the free list. Like [`EMPTY`], a
+/// compare-and-swap from 0 can never succeed on it, so neither sweep nor a
+/// ring can claim a free frame: only [`Reserve::take`] hands it out.
+const FREE: u32 = u32::MAX - 1;
 
 /// Pin count of a slot without a page buffer. The sweep claims a frame
 /// with a compare-and-swap from 0 to 1, which can never succeed on this
@@ -90,6 +198,14 @@ impl Hasher for PageHasher {
 }
 
 type PageMap = HashMap<u64, u32, BuildHasherDefault<PageHasher>>;
+
+/// Runs `f`, which allocates or frees one cache slot's buffer: outside the
+/// thread allocation counter in the RAM-bound test
+/// ([`super::memory::handed_off`]). A slot's buffer is allocated by the
+/// thread that misses and freed by whichever thread shrinks the pool.
+fn slot_buffer<R>(f: impl FnOnce() -> R) -> R {
+    super::memory::handed_off(f)
+}
 
 struct Frame {
     latch: RwLock<Box<[u8]>>,
@@ -131,9 +247,368 @@ struct Shard {
 }
 
 /// Frames with a page buffer, and the slots without one.
-struct Growth {
-    buffers: u64,
+pub(crate) struct Growth {
+    pub(crate) buffers: u64,
     empty: Vec<u32>,
+    /// The frame credit of a committing thread ([`Pool::set_frame_credit`]):
+    /// memory reserved before a large commit's commit point for the frames
+    /// its apply may need (rmp #135). Only its owner ([`Pins`]) grows
+    /// frames from it.
+    pub(crate) credit: Option<Reservation>,
+    /// While a credit is set, the frames its owner may need at once,
+    /// [`SYSTEM_PINS`] included; 0 otherwise.
+    pub(crate) need: u64,
+}
+
+impl Growth {
+    /// A state with `buffers` buffers and no empty slot (models).
+    #[cfg(all(test, loom))]
+    pub(crate) fn with_buffers(buffers: u64) -> Growth {
+        Growth {
+            buffers,
+            empty: Vec::new(),
+            credit: None,
+            need: 0,
+        }
+    }
+
+    /// Whole pages left in the credit.
+    fn credit_pages(&self) -> u64 {
+        self.credit.as_ref().map_or(0, |c| c.bytes() / PAGE_BYTES)
+    }
+
+    /// Whether the owner of the credit still reaches `need` frames while
+    /// other threads pin `pinned` frames: every buffer they do not pin, and
+    /// every page of the credit.
+    pub(crate) fn covers(&self, pinned: u64) -> bool {
+        self.buffers + self.credit_pages() >= self.need + pinned
+    }
+
+    /// Whether the pool must keep every buffer it has: it is at its floor,
+    /// or one buffer fewer would leave a set credit's owner short of its
+    /// need while other threads pin what `pins` counts.
+    fn keeps(&self, floor: u64, pins: &Pins) -> bool {
+        self.buffers <= floor
+            || (self.credit.is_some()
+                && self.buffers - 1 + self.credit_pages() < self.need + pins.sum())
+    }
+}
+
+/// The pins counted for admission (module documentation, Admission), and
+/// the credit's guard.
+///
+/// A pin is counted in its thread's stripe before the frame is pinned and
+/// uncounted after the frame is unpinned, so the sum bounds the frames
+/// other threads pin. Each stripe word holds its count and the guard bit
+/// [`GUARD_BIT`]. Without a credit a pin is counted on a fast path by one
+/// `fetch_add` on its stripe; the activation sets the guard bit of every
+/// stripe by one `fetch_or` each, then sums them. Both are
+/// read-modify-writes of the same word, so in that word's modification
+/// order one comes first: either the activation's sum includes the pin, or
+/// the pin's `fetch_add` returns the guard bit and the pin is uncounted and
+/// goes through admission instead. The argument needs only the coherence
+/// of one location, not a store-load ordering across two (Dekker's
+/// pattern), which `loom` does not check with `SeqCst` accesses (`loom`
+/// 0.7.2 `README.md:66-74`, "Unsupported features"). `guard`, a copy of
+/// the bit for the owner's and admission's checks, and `owner` change only
+/// under the growth mutex, where admission also runs.
+pub(crate) struct Pins {
+    stripes: Box<[Stripe]>,
+    /// Whether a frame credit is set.
+    guard: AtomicBool,
+    /// The tag of the credit's owner ([`thread_tag`]), 0 without a credit.
+    owner: AtomicU64,
+}
+
+/// The guard bit of a stripe word ([`Pins`]); the count is below it.
+const GUARD_BIT: u64 = 1 << 63;
+
+/// One pin counter, on its own cache lines.
+#[repr(align(128))]
+struct Stripe(AtomicU64);
+
+impl Pins {
+    pub(crate) fn new() -> Pins {
+        Pins {
+            stripes: (0..PIN_STRIPES)
+                .map(|_| Stripe(AtomicU64::new(0)))
+                .collect(),
+            guard: AtomicBool::new(false),
+            owner: AtomicU64::new(0),
+        }
+    }
+
+    /// Heap bytes of the stripes.
+    fn heap_bytes() -> u64 {
+        (PIN_STRIPES * std::mem::size_of::<Stripe>()) as u64
+    }
+
+    /// The calling thread's stripe.
+    pub(crate) fn stripe() -> u32 {
+        (thread_tag() % PIN_STRIPES as u64) as u32
+    }
+
+    /// The pins counted now.
+    pub(crate) fn sum(&self) -> u64 {
+        self.stripes
+            .iter()
+            .map(|s| s.0.load(Ordering::SeqCst) & !GUARD_BIT)
+            .sum()
+    }
+
+    /// Counts a pin in `stripe`; returns the word before.
+    fn raise(&self, stripe: u32) -> u64 {
+        self.stripes[stripe as usize]
+            .0
+            .fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// Uncounts a pin of `stripe`, if it was counted.
+    pub(crate) fn lower(&self, stripe: u32) {
+        if stripe != NO_STRIPE {
+            self.stripes[stripe as usize]
+                .0
+                .fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Counts a pin in `stripe` if no credit is set, and says whether it
+    /// did.
+    pub(crate) fn count_unguarded(&self, stripe: u32) -> bool {
+        if self.raise(stripe) & GUARD_BIT == 0 {
+            return true;
+        }
+        self.lower(stripe);
+        false
+    }
+
+    /// Whether a credit is set and the calling thread owns it.
+    pub(crate) fn owned(&self) -> bool {
+        self.guard.load(Ordering::SeqCst) && self.owner.load(Ordering::SeqCst) == thread_tag()
+    }
+
+    /// Sets the guard for the calling thread; under the growth mutex. A
+    /// sum after it includes every pin counted on the fast path.
+    pub(crate) fn arm(&self) {
+        self.owner.store(thread_tag(), Ordering::SeqCst);
+        self.guard.store(true, Ordering::SeqCst);
+        for s in &self.stripes[..] {
+            s.0.fetch_or(GUARD_BIT, Ordering::SeqCst);
+        }
+    }
+
+    /// Clears the guard; under the growth mutex.
+    pub(crate) fn disarm(&self) {
+        for s in &self.stripes[..] {
+            s.0.fetch_and(!GUARD_BIT, Ordering::SeqCst);
+        }
+        self.guard.store(false, Ordering::SeqCst);
+        self.owner.store(0, Ordering::SeqCst);
+    }
+
+    /// Admission of one counted pin in `stripe`, with `g` the growth state
+    /// under its mutex: counted if no credit is set, or if `g` still covers
+    /// the owner's need with it. Returns whether it was.
+    pub(crate) fn admit(&self, g: &Growth, stripe: u32) -> bool {
+        if !self.guard.load(Ordering::SeqCst) || g.covers(self.sum() + 1) {
+            self.raise(stripe);
+            return true;
+        }
+        false
+    }
+}
+
+/// A pin's place in [`Pins`]: lowered when dropped, unless kept by a
+/// [`PinnedPage`].
+struct Ticket<'a> {
+    pins: &'a Pins,
+    stripe: u32,
+}
+
+impl Ticket<'_> {
+    /// Hands the stripe to the pinned page that now holds the pin.
+    fn keep(mut self) -> u32 {
+        std::mem::replace(&mut self.stripe, NO_STRIPE)
+    }
+}
+
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        self.pins.lower(self.stripe);
+    }
+}
+
+/// The cleaner's free list and the hand-off between the cleaner and the
+/// threads that miss (module documentation, Cleaner).
+///
+/// A frame on the list has a buffer, no page and the pin count [`FREE`],
+/// which no compare-and-swap claims; it changes only under the list's
+/// mutex, so each free frame has exactly one taker. A taker that leaves
+/// the list below its target, or finds it empty, wakes the cleaner. The
+/// wake is a flag under `state`'s mutex with a condition variable, so it
+/// is never lost; `pending` only spares the mutex while a wake is already
+/// on its way.
+pub(crate) struct Reserve {
+    list: Mutex<Vec<u32>>,
+    /// The highest target, [`RESERVE_FRAMES`] or an eighth of the slots.
+    max: usize,
+    /// The target of the last round: `max`, or an eighth of the frames
+    /// with a buffer if fewer.
+    target: AtomicUsize,
+    pending: AtomicBool,
+    state: Mutex<CleanerState>,
+    cv: Condvar,
+}
+
+#[derive(Default)]
+struct CleanerState {
+    wake: bool,
+    stop: bool,
+}
+
+impl Reserve {
+    pub(crate) fn new(max: usize) -> Reserve {
+        Reserve {
+            list: Mutex::new(Vec::with_capacity(max)),
+            max,
+            target: AtomicUsize::new(max),
+            pending: AtomicBool::new(false),
+            state: Mutex::new(CleanerState::default()),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn lock_list(&self) -> MutexGuard<'_, Vec<u32>> {
+        // A push or pop either completes or aborts the process.
+        self.list.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_state(&self) -> MutexGuard<'_, CleanerState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Frames on the free list.
+    pub(crate) fn len(&self) -> usize {
+        self.lock_list().len()
+    }
+
+    /// Puts frame `i`, pinned once by the caller, with a buffer and no
+    /// page, on the free list.
+    fn put(&self, f: &Frame, i: u32) {
+        let mut list = self.lock_list();
+        // Under the list's mutex: a taker sees `FREE` until it pops `i`.
+        f.pins.store(FREE, Ordering::Relaxed);
+        list.push(i);
+    }
+
+    /// Takes a free frame, pinned once by the caller; wakes the cleaner if
+    /// the list is left below its target or was empty.
+    fn take(&self, frames: &[Frame]) -> Option<u32> {
+        let mut list = self.lock_list();
+        let i = list.pop();
+        if let Some(i) = i {
+            frames[i as usize].pins.store(1, Ordering::Relaxed);
+        }
+        // Against the highest target: the last round's may be stale, and
+        // a wake only costs a round that finds nothing to do.
+        let low = list.len() < self.max;
+        drop(list);
+        if low {
+            self.wake();
+        }
+        i
+    }
+
+    /// Wakes the cleaner for a round.
+    pub(crate) fn wake(&self) {
+        // AcqRel: a waker that sees `true` knows the cleaner has not yet
+        // cleared it for a round that starts after its swap.
+        if self.pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.lock_state().wake = true;
+        self.cv.notify_one();
+    }
+
+    /// The cleaner's wait for its next round: returns `false` once the
+    /// cleaner must stop. Waits for a wake, for at most [`CLEANER_PERIOD`]
+    /// (neither model checker times out a wait), or until the stop; with
+    /// `forever`, for a wake or the stop only.
+    fn wait(&self, forever: bool) -> bool {
+        let mut st = self.lock_state();
+        if !st.wake && !st.stop {
+            st = if forever {
+                self.cv.wait(st).unwrap_or_else(PoisonError::into_inner)
+            } else {
+                self.cv
+                    .wait_timeout(st, CLEANER_PERIOD)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0
+            };
+        }
+        if st.stop {
+            return false;
+        }
+        st.wake = false;
+        drop(st);
+        // Cleared before the round looks at the list: a take after this
+        // point wakes the cleaner again.
+        self.pending.store(false, Ordering::Release);
+        true
+    }
+
+    /// Asks the cleaner to stop.
+    fn stop(&self) {
+        self.lock_state().stop = true;
+        self.cv.notify_all();
+    }
+}
+
+/// The frames of one bulk read (module documentation, Ring): their
+/// indices in load order, at most [`Pool::ring_frames`]; `next` is the
+/// slot of the oldest once the ring is full. It holds no pin; a frame of
+/// the ring is reused only if it is unpinned, at usage 0 and can be
+/// detached, as the sweep would take it.
+#[derive(Debug, Default)]
+pub(crate) struct Ring {
+    frames: Vec<u32>,
+    next: usize,
+}
+
+impl Ring {
+    /// The bytes the ring holds on the heap.
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        (self.frames.capacity() * std::mem::size_of::<u32>()) as u64
+    }
+}
+
+/// Tests only: what the cleaner, the free list and the rings did.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Counts {
+    /// Misses served by a free frame.
+    pub(crate) free_takes: AtomicU64,
+    /// Misses that ran the synchronous sweep.
+    pub(crate) sweeps: AtomicU64,
+    /// Frames the cleaner put on the free list.
+    pub(crate) cleaned: AtomicU64,
+    /// Dirty frames the cleaner wrote.
+    pub(crate) cleaner_writes: AtomicU64,
+    /// Rounds of the cleaner.
+    pub(crate) rounds: AtomicU64,
+    /// Ring frames reused for a bulk read's miss.
+    pub(crate) ring_reuses: AtomicU64,
+    /// Ring frames dropped because they could not be reused.
+    pub(crate) ring_drops: AtomicU64,
+    /// Frames grown from a frame credit.
+    pub(crate) credit_grows: AtomicU64,
+    /// Pins of other threads admitted while a frame credit was set, one
+    /// more buffer paying for some of them.
+    pub(crate) admitted: AtomicU64,
+    /// Pins of other threads refused while a frame credit was set.
+    pub(crate) refused: AtomicU64,
+    /// Polls of `set_frame_credit` that waited for earlier pins.
+    pub(crate) activation_waits: AtomicU64,
 }
 
 /// The buffer pool of one database.
@@ -141,7 +616,12 @@ pub(crate) struct Pool {
     frames: Box<[Frame]>,
     shards: Box<[Shard]>,
     hand: AtomicUsize,
+    /// The cleaner's own clock hand.
+    cleaner_hand: AtomicUsize,
     growth: Mutex<Growth>,
+    pins: Pins,
+    reserve: Reserve,
+    ring_frames: usize,
     floor_frames: u64,
     /// Bytes charged at creation: frame table, page-table estimate, floor.
     fixed_bytes: u64,
@@ -163,6 +643,8 @@ pub(crate) struct Pool {
     pub(crate) copy_calls: AtomicU64,
     #[cfg(test)]
     pub(crate) fail_copy: AtomicU64,
+    #[cfg(test)]
+    pub(crate) counts: Counts,
 }
 
 /// A pinned page. While it exists the frame is not evicted. Dropping it
@@ -170,6 +652,8 @@ pub(crate) struct Pool {
 pub(crate) struct PinnedPage<'a> {
     pool: &'a Pool,
     frame: u32,
+    /// Its stripe in [`Pins`], or [`NO_STRIPE`].
+    stripe: u32,
 }
 
 /// How a memory cap divides into pool slots and fixed charges.
@@ -205,7 +689,8 @@ impl Sizing {
         let table_bytes = SHARDS as u64 * (buckets * 17 + 16);
         // Each slot: its frame, and its index in the list of empty slots.
         let frame_bytes = u64::from(slots) * (std::mem::size_of::<Frame>() + 4) as u64;
-        let fixed_bytes = frame_bytes + table_bytes + floor_frames * PAGE_BYTES;
+        let fixed_bytes =
+            frame_bytes + table_bytes + Pins::heap_bytes() + floor_frames * PAGE_BYTES;
         if slots == 0 || fixed_bytes > cap {
             return Err(Error::InvalidArgument(
                 "memory_cap is too small for the buffer pool",
@@ -265,14 +750,21 @@ impl Pool {
             })
             .collect();
         let frames: Box<[Frame]> = (0..slots).map(|_| Frame::empty()).collect();
+        let eighth = slots as usize / 8;
         let pool = Pool {
             frames,
             shards,
             hand: AtomicUsize::new(0),
+            cleaner_hand: AtomicUsize::new(0),
             growth: Mutex::new(Growth {
                 buffers: 0,
                 empty: (0..slots).rev().collect(),
+                credit: None,
+                need: 0,
             }),
+            pins: Pins::new(),
+            reserve: Reserve::new(RESERVE_FRAMES.min(eighth)),
+            ring_frames: RING_FRAMES.min(eighth).max(1),
             floor_frames,
             fixed_bytes,
             accountant,
@@ -287,6 +779,8 @@ impl Pool {
             copy_calls: AtomicU64::new(0),
             #[cfg(test)]
             fail_copy: AtomicU64::new(0),
+            #[cfg(test)]
+            counts: Counts::default(),
         };
         Ok(pool)
     }
@@ -324,46 +818,171 @@ impl Pool {
     /// for a page outside the data file; [`Error::Corruption`] or
     /// [`Error::Io`] if the read fails, which sets the unusable latch;
     /// [`Error::MemoryLimit`] if every frame is pinned or dirty with a page
-    /// LSN that is not durable.
+    /// LSN that is not durable, or if a large commit's frame credit is set
+    /// and the pin does not fit beside it (module documentation, Admission).
     pub(crate) fn fetch(&self, page_no: u64) -> Result<PinnedPage<'_>> {
+        self.fetch_in(page_no, None)
+    }
+
+    /// [`Pool::fetch`], for a bulk read when `ring` is given (module
+    /// documentation, Ring): a hit does not raise the page's usage, and a
+    /// miss loads the page into the ring at usage 0, reusing the ring's
+    /// oldest frame once the ring is full ([`Pool::take_ring_frame`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Pool::fetch`].
+    pub(crate) fn fetch_in(&self, page_no: u64, ring: Option<&mut Ring>) -> Result<PinnedPage<'_>> {
         self.health.check()?;
         if page_no >= self.data.reserved_pages() {
             return Err(Error::InvalidArgument("page outside the data file"));
         }
+        let ticket = self.ticket()?;
         let shard = self.shard(page_no);
-        if let Some(frame) = self.pin_mapped(&read_map(shard), page_no) {
+        if let Some(frame) = self.pin_mapped_as(&read_map(shard), page_no, ring.is_none()) {
             shard.hits.fetch_add(1, Ordering::Relaxed);
             super::counters::hit();
-            return Ok(PinnedPage { pool: self, frame });
+            return Ok(PinnedPage {
+                pool: self,
+                frame,
+                stripe: ticket.keep(),
+            });
         }
-        self.load(shard, page_no)
+        self.load(shard, page_no, ring, ticket)
+    }
+
+    /// The ticket of a pin the calling thread is about to take (module
+    /// documentation, Admission): counted on the fast path without a
+    /// credit; not counted for the credit's owner; otherwise counted if
+    /// admitted, or if one more buffer from the accountant pays for it, a
+    /// buffer then put on the free list.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::MemoryLimit`] if the pin is not admitted and the accountant
+    /// gives no buffer.
+    fn ticket(&self) -> Result<Ticket<'_>> {
+        let stripe = Pins::stripe();
+        if let Some(t) = self.admitted_ticket(stripe) {
+            return Ok(t);
+        }
+        let mut g = self.lock_growth();
+        // The credit may have been cleared, or pins dropped, since.
+        if self.pins.admit(&g, stripe) {
+            return Ok(Ticket {
+                pins: &self.pins,
+                stripe,
+            });
+        }
+        // The buffers and the pins grow by one together: the owner's reach
+        // does not change.
+        let Some(frame) = self.grow_locked(&mut g) else {
+            #[cfg(test)]
+            self.counts.refused.fetch_add(1, Ordering::Relaxed);
+            return Err(Error::MemoryLimit {
+                requested: PAGE_BYTES,
+            });
+        };
+        self.pins.raise(stripe);
+        drop(g);
+        #[cfg(test)]
+        self.counts.admitted.fetch_add(1, Ordering::Relaxed);
+        let ticket = Ticket {
+            pins: &self.pins,
+            stripe,
+        };
+        self.fill_slot(frame);
+        self.reserve.put(&self.frames[frame as usize], frame);
+        Ok(ticket)
+    }
+
+    /// The ticket of the fast path, of the credit's owner, or of an
+    /// admitted pin in `stripe`; `None` if the pin is not admitted.
+    fn admitted_ticket(&self, stripe: u32) -> Option<Ticket<'_>> {
+        if self.pins.count_unguarded(stripe) {
+            return Some(Ticket {
+                pins: &self.pins,
+                stripe,
+            });
+        }
+        if self.pins.owned() {
+            return Some(Ticket {
+                pins: &self.pins,
+                stripe: NO_STRIPE,
+            });
+        }
+        let g = self.lock_growth();
+        let admitted = self.pins.admit(&g, stripe);
+        drop(g);
+        #[cfg(test)]
+        if admitted {
+            self.counts.admitted.fetch_add(1, Ordering::Relaxed);
+        }
+        // Built only if counted: dropping a ticket uncounts its pin.
+        if admitted {
+            Some(Ticket {
+                pins: &self.pins,
+                stripe,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// The ticket of a pin exempt from admission: the integrity check's
+    /// and an undo's (under the commit latch, so never beside another
+    /// thread's credit) and the checkpoint pass's ([`SYSTEM_PINS`]).
+    /// Counted only without a credit.
+    fn exempt_ticket(&self) -> Ticket<'_> {
+        let stripe = Pins::stripe();
+        let counted = self.pins.count_unguarded(stripe);
+        Ticket {
+            pins: &self.pins,
+            stripe: if counted { stripe } else { NO_STRIPE },
+        }
     }
 
     /// Pins the frame that holds `page_no` in `map`, if any, and counts a
     /// use. `map` is borrowed from a held shard latch.
     fn pin_mapped(&self, map: &PageMap, page_no: u64) -> Option<u32> {
+        self.pin_mapped_as(map, page_no, true)
+    }
+
+    /// [`Pool::pin_mapped`]; counts a use only if `used`.
+    fn pin_mapped_as(&self, map: &PageMap, page_no: u64, used: bool) -> Option<u32> {
         let &frame = map.get(&page_no)?;
         let f = &self.frames[frame as usize];
         f.pins.fetch_add(1, Ordering::Acquire);
         let usage = f.usage.load(Ordering::Relaxed);
-        if usage < MAX_USAGE {
+        if used && usage < MAX_USAGE {
             // A lost update between racing readers only undercounts a use.
             f.usage.store(usage + 1, Ordering::Relaxed);
         }
         Some(frame)
     }
 
-    /// Miss path: takes a frame, maps it to `page_no`, and reads the page
-    /// under the frame's write latch, so hits on the same page wait for the
-    /// read and then see its result.
-    fn load(&self, shard: &Shard, page_no: u64) -> Result<PinnedPage<'_>> {
-        let frame = self.take_frame()?;
+    /// Miss path: takes a frame, from `ring` for a bulk read, maps it to
+    /// `page_no`, and reads the page under the frame's write latch, so hits
+    /// on the same page wait for the read and then see its result. A page
+    /// loaded into a ring starts at usage 0, any other at 1.
+    fn load<'a>(
+        &'a self,
+        shard: &Shard,
+        page_no: u64,
+        ring: Option<&mut Ring>,
+        ticket: Ticket<'a>,
+    ) -> Result<PinnedPage<'a>> {
+        let bulk = ring.is_some();
+        let frame = match ring {
+            Some(r) => self.take_ring_frame(r)?,
+            None => self.take_frame()?,
+        };
         let f = &self.frames[frame as usize];
         // Uncontended: the frame is unmapped and pinned only by us.
         let mut buf = f.latch.write().map_err(|_| self.poisoned())?;
         {
             let mut map = write_map(shard);
-            if let Some(other) = self.pin_mapped(&map, page_no) {
+            if let Some(other) = self.pin_mapped_as(&map, page_no, !bulk) {
                 // Another thread loaded the page meanwhile; our frame stays
                 // free for the sweep.
                 drop(map);
@@ -374,11 +993,12 @@ impl Pool {
                 return Ok(PinnedPage {
                     pool: self,
                     frame: other,
+                    stripe: ticket.keep(),
                 });
             }
             map.insert(page_no, frame);
             f.page.store(page_no, Ordering::Relaxed);
-            f.usage.store(1, Ordering::Relaxed);
+            f.usage.store(u32::from(!bulk), Ordering::Relaxed);
         }
         shard.misses.fetch_add(1, Ordering::Relaxed);
         super::counters::miss();
@@ -393,7 +1013,11 @@ impl Pool {
             return Err(e);
         }
         drop(buf);
-        Ok(PinnedPage { pool: self, frame })
+        Ok(PinnedPage {
+            pool: self,
+            frame,
+            stripe: ticket.keep(),
+        })
     }
 
     /// Pins page `page_no`, newly allocated, without reading it: its frame
@@ -417,10 +1041,15 @@ impl Pool {
         if page_no >= self.data.reserved_pages() {
             return Err(Error::InvalidArgument("page outside the data file"));
         }
+        let ticket = self.ticket()?;
         let shard = self.shard(page_no);
         let mapped = self.pin_mapped(&read_map(shard), page_no);
         let pinned = match mapped {
-            Some(frame) => PinnedPage { pool: self, frame },
+            Some(frame) => PinnedPage {
+                pool: self,
+                frame,
+                stripe: ticket.keep(),
+            },
             None => {
                 let frame = self.take_frame()?;
                 let f = &self.frames[frame as usize];
@@ -431,12 +1060,17 @@ impl Pool {
                     PinnedPage {
                         pool: self,
                         frame: other,
+                        stripe: ticket.keep(),
                     }
                 } else {
                     map.insert(page_no, frame);
                     f.page.store(page_no, Ordering::Relaxed);
                     f.usage.store(1, Ordering::Relaxed);
-                    PinnedPage { pool: self, frame }
+                    PinnedPage {
+                        pool: self,
+                        frame,
+                        stripe: ticket.keep(),
+                    }
                 }
             }
         };
@@ -452,9 +1086,17 @@ impl Pool {
     /// is dirty. Reads nothing (for the integrity check and the undo of a
     /// failed batch).
     pub(crate) fn resident(&self, page_no: u64) -> Option<(PinnedPage<'_>, bool)> {
+        let ticket = self.exempt_ticket();
         let frame = self.pin_mapped(&read_map(self.shard(page_no)), page_no)?;
         let dirty = self.frames[frame as usize].dirty.load(Ordering::Acquire);
-        Some((PinnedPage { pool: self, frame }, dirty))
+        Some((
+            PinnedPage {
+                pool: self,
+                frame,
+                stripe: ticket.keep(),
+            },
+            dirty,
+        ))
     }
 
     /// Writes `image`, sealed, as page `page_no` straight to the data file
@@ -526,10 +1168,15 @@ impl Pool {
         let mut visit = |page_no: u64| -> Result<()> {
             // Pin through the page table, so the frame cannot be evicted
             // or remapped while it is written.
+            let ticket = self.exempt_ticket();
             let Some(frame) = self.pin_mapped(&read_map(self.shard(page_no)), page_no) else {
                 return Ok(());
             };
-            let pinned = PinnedPage { pool: self, frame };
+            let pinned = PinnedPage {
+                pool: self,
+                frame,
+                stripe: ticket.keep(),
+            };
             let f = pinned.frame();
             let buf = f.latch.read().map_err(|_| self.poisoned())?;
             if !f.dirty.load(Ordering::Acquire) {
@@ -572,11 +1219,27 @@ impl Pool {
     /// clean or dirty with a durable page LSN, as in PostgreSQL's sweep.
     /// (Clean frames first applies only to reservations, [`Pool::reserve`]:
     /// on the miss path it would keep dirty frames until a checkpoint.)
+    ///
+    /// A frame of the cleaner's free list comes before both: it holds no
+    /// page, so taking it evicts nothing now.
     fn take_frame(&self) -> Result<u32> {
+        if let Some(frame) = self.reserve.take(&self.frames) {
+            #[cfg(test)]
+            self.counts.free_takes.fetch_add(1, Ordering::Relaxed);
+            return Ok(frame);
+        }
         if let Some(frame) = self.grow() {
             return Ok(frame);
         }
+        #[cfg(test)]
+        self.counts.sweeps.fetch_add(1, Ordering::Relaxed);
         if let Some(frame) = self.sweep(true)? {
+            return Ok(frame);
+        }
+        if let Some(frame) = self.reserve.take(&self.frames) {
+            return Ok(frame);
+        }
+        if let Some(frame) = self.grow_from_credit() {
             return Ok(frame);
         }
         Err(Error::MemoryLimit {
@@ -584,23 +1247,326 @@ impl Pool {
         })
     }
 
+    /// Sets `r` as the frame credit of the calling thread, which may need
+    /// `frames` frames at once (rmp #135, #137). While it is set:
+    ///
+    /// - a miss of that thread that finds no free frame, no memory and no
+    ///   victim grows a frame from the credit;
+    /// - a pin by any other thread is admitted only if the owner still
+    ///   reaches `frames` + [`SYSTEM_PINS`] frames beside it, and a
+    ///   reservation of another user frees a buffer only under the same
+    ///   condition (module documentation, Admission).
+    ///
+    /// Pins other threads took before the call count from the start: if
+    /// they leave the owner short, the shortfall is first reserved from the
+    /// accountant into the credit; else the call waits, about one second at
+    /// most ([`ACTIVATION_POLLS`]), for them to go, while new pins are
+    /// refused. PostgreSQL's `LockBufferForCleanup` waits the same way for
+    /// the other pins on a buffer (R-PG @ `71e406c`
+    /// `src/backend/storage/buffer/bufmgr.c:6722`).
+    ///
+    /// PostgreSQL pins and locks every buffer a WAL-logged action needs
+    /// before its critical section, in which any error is a PANIC (R-PG @
+    /// `71e406c` `src/backend/access/transam/README:438-446`); a large
+    /// commit's apply runs after its commit point, so its frames are
+    /// reserved before it the same way.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::MemoryLimit`] if the owner is still short when the wait
+    /// ends; the credit is then cleared and `r` released.
+    pub(crate) fn set_frame_credit(&self, r: Reservation, frames: u64) -> Result<()> {
+        let mut g = self.lock_growth();
+        g.credit = Some(r);
+        g.need = frames + SYSTEM_PINS;
+        self.pins.arm();
+        let mut polls = 0;
+        loop {
+            let pinned = self.pins.sum();
+            if g.covers(pinned) {
+                return Ok(());
+            }
+            let short = (g.need + pinned - g.buffers - g.credit_pages()) * PAGE_BYTES;
+            if let Some(extra) = self.accountant.try_reserve(short) {
+                g.credit.as_mut().expect("set above").absorb(extra);
+                debug_assert!(g.covers(pinned));
+                return Ok(());
+            }
+            if polls == ACTIVATION_POLLS {
+                Self::clear_credit(&self.pins, &mut g);
+                return Err(Error::MemoryLimit { requested: short });
+            }
+            polls += 1;
+            drop(g);
+            #[cfg(test)]
+            self.counts.activation_waits.fetch_add(1, Ordering::Relaxed);
+            crate::sync::thread::pause(ACTIVATION_PAUSE);
+            g = self.lock_growth();
+        }
+    }
+
+    /// Clears the frame credit ([`Pool::set_frame_credit`]): the frames
+    /// grown from it become ordinary frames, charged to the accountant as
+    /// any other, and its remaining bytes are released.
+    pub(crate) fn clear_frame_credit(&self) {
+        Self::clear_credit(&self.pins, &mut self.lock_growth());
+    }
+
+    fn clear_credit(pins: &Pins, g: &mut Growth) {
+        pins.disarm();
+        g.credit = None;
+        g.need = 0;
+    }
+
+    /// Gives an empty slot a buffer charged to the calling thread's frame
+    /// credit, if it owns one with a page left ([`Pool::set_frame_credit`]).
+    fn grow_from_credit(&self) -> Option<u32> {
+        if !self.pins.owned() {
+            return None;
+        }
+        let mut g = self.lock_growth();
+        if g.credit_pages() == 0 {
+            return None;
+        }
+        let &frame = g.empty.last()?;
+        let page = g.credit.as_mut().expect("checked above").split(PAGE_BYTES);
+        // The page's bytes stay charged: they are the buffer's now, given
+        // back by `shrink_one` as any other buffer's.
+        page.into_charge();
+        g.empty.pop();
+        g.buffers += 1;
+        drop(g);
+        #[cfg(test)]
+        self.counts.credit_grows.fetch_add(1, Ordering::Relaxed);
+        self.fill_slot(frame);
+        Some(frame)
+    }
+
+    /// Frames of a bulk read's ring: [`RING_FRAMES`], at most an eighth of
+    /// the slots, at least one.
+    pub(crate) fn ring_frames(&self) -> usize {
+        self.ring_frames
+    }
+
+    /// The frame for a bulk read's miss (module documentation, Ring),
+    /// pinned once by the caller and unmapped. Until the ring is full, a
+    /// frame from [`Pool::take_frame`] joins it. Then its oldest frame is
+    /// reused if it is unpinned, at usage 0 (no other reader touched it
+    /// since) and detachable: clean, or dirty with a durable page LSN, in
+    /// which case it is written first ([`Pool::detach`]). Otherwise that
+    /// frame leaves the ring, and a frame from [`Pool::take_frame`] takes
+    /// its place, as PostgreSQL replaces a rejected ring buffer
+    /// (`GetBufferFromRing`, `StrategyRejectBuffer`, R-PG @ `71e406c`
+    /// `src/backend/storage/buffer/freelist.c:625-700, 751-770`).
+    fn take_ring_frame(&self, ring: &mut Ring) -> Result<u32> {
+        if ring.frames.len() >= self.ring_frames {
+            let i = ring.frames[ring.next];
+            let frame = if self.reuse(i)? {
+                #[cfg(test)]
+                self.counts.ring_reuses.fetch_add(1, Ordering::Relaxed);
+                i
+            } else {
+                #[cfg(test)]
+                self.counts.ring_drops.fetch_add(1, Ordering::Relaxed);
+                let frame = self.take_frame()?;
+                ring.frames[ring.next] = frame;
+                frame
+            };
+            ring.next = (ring.next + 1) % ring.frames.len();
+            return Ok(frame);
+        }
+        let frame = self.take_frame()?;
+        ring.frames.push(frame);
+        Ok(frame)
+    }
+
+    /// Claims ring frame `i` for reuse, as the sweep claims a victim:
+    /// pinned once by the caller and detached. Returns whether it did. A
+    /// frame that is pinned, on the free list, without a buffer or used by
+    /// another reader is not claimed.
+    fn reuse(&self, i: u32) -> Result<bool> {
+        let f = &self.frames[i as usize];
+        if f.usage.load(Ordering::Relaxed) != 0
+            || f.pins
+                .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+        {
+            return Ok(false);
+        }
+        // A reader pins before it counts its use; ours is now the only pin,
+        // so a use that is not seen here comes after a pin that `detach`
+        // sees under the shard latch.
+        if f.usage.load(Ordering::Relaxed) != 0 {
+            f.unpin();
+            return Ok(false);
+        }
+        match self.detach(f) {
+            Ok(true) => Ok(true),
+            Ok(false) => {
+                f.unpin();
+                Ok(false)
+            }
+            Err(e) => {
+                f.unpin();
+                Err(e)
+            }
+        }
+    }
+
+    /// Frames on the cleaner's free list.
+    pub(crate) fn free_frames(&self) -> usize {
+        self.reserve.len()
+    }
+
+    /// The cleaner's target for its free list, as its last round set it.
+    #[cfg(test)]
+    pub(crate) fn reserve_target(&self) -> usize {
+        self.reserve.target.load(Ordering::Relaxed)
+    }
+
+    /// The cleaner thread's loop (module documentation, Cleaner): a round
+    /// ([`Pool::clean`]) at each wake and at least every
+    /// [`CLEANER_PERIOD`], until [`Pool::stop_cleaner`]. An error of a
+    /// round sets the unusable latch, as any failed write does (TS-12);
+    /// the thread then only waits for the stop.
+    pub(crate) fn run_cleaner(&self) {
+        while self.reserve.wait(self.health.is_unusable()) {
+            if self.health.is_unusable() {
+                continue;
+            }
+            if let Err(e) = self.clean() {
+                let _ = self.health.fail(e);
+            }
+        }
+    }
+
+    /// Stops [`Pool::run_cleaner`].
+    pub(crate) fn stop_cleaner(&self) {
+        self.reserve.stop();
+    }
+
+    /// Wakes the cleaner for a round (tests).
+    #[cfg(test)]
+    pub(crate) fn wake_cleaner(&self) {
+        self.reserve.wake();
+    }
+
+    /// Frames the pool can still add without evicting: empty slots that
+    /// the floor or the accountant would give a buffer.
+    fn headroom(&self) -> usize {
+        let g = self.lock_growth();
+        let below_floor = self.floor_frames.saturating_sub(g.buffers);
+        let spare = self.accountant.cap().saturating_sub(self.accountant.used()) / PAGE_BYTES;
+        g.empty
+            .len()
+            .min(usize::try_from(below_floor + spare).unwrap_or(usize::MAX))
+    }
+
+    /// One round of the cleaner: fills the free list up to its target by
+    /// its own clock hand, unless the pool can still grow (module
+    /// documentation, Cleaner). As the sweep, it lowers the usage
+    /// of each unpinned frame it passes, and takes an unpinned frame at
+    /// usage 0, writing it first if it is dirty with a durable page LSN; a
+    /// frame whose page LSN is not durable stays (WAL before data, TS-08).
+    /// A round ends after one turn of the hand without a change of state.
+    /// Returns the frames it put on the free list.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unusable`] for a poisoned latch; an I/O error of a write,
+    /// which sets the unusable latch.
+    pub(crate) fn clean(&self) -> Result<usize> {
+        #[cfg(test)]
+        self.counts.rounds.fetch_add(1, Ordering::Relaxed);
+        let eighth = usize::try_from(self.lock_growth().buffers / 8).unwrap_or(usize::MAX);
+        let target = self.reserve.max.min(eighth);
+        self.reserve.target.store(target, Ordering::Relaxed);
+        let need = target.saturating_sub(self.reserve.len());
+        // While the pool can grow, misses take new buffers; a frame freed
+        // now would drop a cached page and leave memory unused.
+        if need == 0 || self.headroom() > 0 {
+            return Ok(0);
+        }
+        let n = self.frames.len();
+        let mut freed = 0;
+        let mut idle = 0;
+        while freed < need && idle < n {
+            let i = self.cleaner_hand.fetch_add(1, Ordering::Relaxed) % n;
+            let f = &self.frames[i];
+            if f.pins.load(Ordering::Relaxed) != 0 {
+                idle += 1;
+                continue;
+            }
+            let usage = f.usage.load(Ordering::Relaxed);
+            if usage > 0 {
+                f.usage.store(usage - 1, Ordering::Relaxed);
+                idle = 0;
+                continue;
+            }
+            if f.pins
+                .compare_exchange(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                .is_err()
+            {
+                idle += 1;
+                continue;
+            }
+            #[cfg(test)]
+            let dirty = f.dirty.load(Ordering::Acquire);
+            match self.detach(f) {
+                Ok(true) => {
+                    #[cfg(test)]
+                    {
+                        self.counts.cleaned.fetch_add(1, Ordering::Relaxed);
+                        if dirty {
+                            self.counts.cleaner_writes.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    self.reserve.put(f, i as u32);
+                    freed += 1;
+                    idle = 0;
+                }
+                Ok(false) => {
+                    f.unpin();
+                    idle += 1;
+                }
+                Err(e) => {
+                    f.unpin();
+                    return Err(e);
+                }
+            }
+        }
+        Ok(freed)
+    }
+
     /// Gives an empty slot a buffer if the floor or the accountant covers
     /// it.
     fn grow(&self) -> Option<u32> {
-        let mut g = self.lock_growth();
+        let frame = self.grow_locked(&mut self.lock_growth())?;
+        self.fill_slot(frame);
+        Some(frame)
+    }
+
+    /// Takes an empty slot for a buffer the floor or the accountant
+    /// covers, with `g` the growth state under its mutex; the caller fills
+    /// it ([`Pool::fill_slot`]).
+    fn grow_locked(&self, g: &mut Growth) -> Option<u32> {
         let &frame = g.empty.last()?;
         if g.buffers >= self.floor_frames && !self.accountant.try_charge(PAGE_BYTES) {
             return None;
         }
         g.empty.pop();
         g.buffers += 1;
-        drop(g);
+        Some(frame)
+    }
+
+    /// Gives the empty slot `frame`, just taken from the list of empty
+    /// slots, its buffer, pinned once by the caller.
+    fn fill_slot(&self, frame: u32) {
         let f = &self.frames[frame as usize];
         // The slot is ours alone: unmapped, and its pin count is `EMPTY`.
-        *f.latch.write().unwrap_or_else(PoisonError::into_inner) =
-            vec![0u8; PAGE_SIZE].into_boxed_slice();
+        let buf = slot_buffer(|| vec![0u8; PAGE_SIZE].into_boxed_slice());
+        *f.latch.write().unwrap_or_else(PoisonError::into_inner) = buf;
         f.pins.store(1, Ordering::Release);
-        Some(frame)
     }
 
     /// One clock sweep. Returns a victim pinned by the caller and detached
@@ -703,6 +1669,12 @@ impl Pool {
         Ok(true)
     }
 
+    /// The database's metrics sink: spill files report their bytes to it
+    /// ([`super::spill`]).
+    pub(crate) fn sink(&self) -> &Arc<dyn MetricsSink> {
+        &self.sink
+    }
+
     /// Reserves `bytes` for another user of the memory cap (TS-08). When
     /// the accountant refuses, the pool frees frames, clean ones first, then
     /// dirty ones whose page LSN is durable, down to its floor.
@@ -769,16 +1741,23 @@ impl Pool {
     /// whose page LSN is durable (TS-08 order for reservations); without
     /// it, only the second sweep runs, as on the miss path.
     fn shrink_one(&self, clean_first: bool) -> Result<bool> {
-        if self.lock_growth().buffers <= self.floor_frames {
+        // The victim's pin, taken by the sweep, passes admission like any
+        // other while a frame credit is set (module documentation,
+        // Admission).
+        let Some(_ticket) = self.admitted_ticket(Pins::stripe()) else {
+            return Ok(false);
+        };
+        if self.lock_growth().keeps(self.floor_frames, &self.pins) {
             return Ok(false);
         }
-        let mut victim = None;
+        // A free frame holds no page: giving its buffer back evicts nothing.
+        let mut victim = self.reserve.take(&self.frames);
         let passes: &[bool] = if clean_first { &[false, true] } else { &[true] };
         for &allow_dirty in passes {
-            victim = self.sweep(allow_dirty)?;
             if victim.is_some() {
                 break;
             }
+            victim = self.sweep(allow_dirty)?;
         }
         let Some(frame) = victim else {
             return Ok(false);
@@ -786,14 +1765,15 @@ impl Pool {
         let f = &self.frames[frame as usize];
         {
             let mut g = self.lock_growth();
-            if g.buffers <= self.floor_frames {
+            if g.keeps(self.floor_frames, &self.pins) {
                 drop(g);
                 f.unpin(); // stays a free frame with a buffer
                 return Ok(false);
             }
             g.buffers -= 1;
         }
-        *f.latch.write().unwrap_or_else(PoisonError::into_inner) = Box::default();
+        let old = std::mem::take(&mut *f.latch.write().unwrap_or_else(PoisonError::into_inner));
+        slot_buffer(|| drop(old));
         f.usage.store(0, Ordering::Relaxed);
         // From our single pin straight to `EMPTY`: no sweep can claim it.
         f.pins.store(EMPTY, Ordering::Release);
@@ -819,6 +1799,16 @@ impl Pool {
         self.sink.counter(HITS, hits - published.0);
         self.sink.counter(PAGE_FAULTS, misses - published.1);
         *published = (hits, misses);
+    }
+
+    /// Tests only: the page reads through [`Pool::fetch`] so far, hits and
+    /// misses.
+    #[cfg(test)]
+    pub(crate) fn fetches(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| s.hits.load(Ordering::Relaxed) + s.misses.load(Ordering::Relaxed))
+            .sum()
     }
 }
 
@@ -965,23 +1955,13 @@ impl PinnedPage<'_> {
         }
         Ok(())
     }
-
-    /// The shared latch without the unusable check, for the capture of a
-    /// batch's final images (TS-09): the pages are pinned and their images
-    /// are in memory, so no failure of another component can make them
-    /// unreadable.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Unusable`] if the latch is poisoned.
-    pub(crate) fn read_for_capture(&self) -> Result<RwLockReadGuard<'_, Box<[u8]>>> {
-        self.frame().latch.read().map_err(|_| self.pool.poisoned())
-    }
 }
 
 impl Drop for PinnedPage<'_> {
     fn drop(&mut self) {
         self.frame().unpin();
+        // After the unpin: the count bounds the frames pinned (`Pins`).
+        self.pool.pins.lower(self.stripe);
     }
 }
 

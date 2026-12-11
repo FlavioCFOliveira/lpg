@@ -1227,3 +1227,162 @@ fn a_field_delta_tree_answers_like_a_prefix_tree() {
     compare(&e, &m, &mut rng);
     assert_check_ok(&e.store());
 }
+
+/// rmp #75 and #80, TS-05 Key size (format version 2): a stamped write's
+/// key is at most 1 000 bytes, so that a version entry (base key and 8
+/// bytes) and its garbage entry (16 more bytes) fit the 1 024-byte limit.
+/// A 1 001-byte stamped key fails the whole batch with `InvalidArgument`
+/// and changes nothing; 1 000 bytes stamped and 1 024 bytes unstamped are
+/// accepted, and a version entry of the 1 000-byte key and its garbage
+/// entry are written.
+#[test]
+fn a_stamped_key_of_1_001_bytes_fails_with_invalid_argument() {
+    let dir = crate::test_support::graph_dir();
+    let e = engine(dir.path(), 16 << 20);
+    let s = e.store();
+    let tree = s.create_tree().unwrap();
+    let (k1001, k1000, k1024) = (vec![1u8; 1001], vec![2u8; 1000], vec![3u8; 1024]);
+    let write = |key, stamp| Write {
+        tree,
+        key,
+        value: Some(b"v"),
+        stamp,
+    };
+    assert_eq!(MAX_STAMPED_KEY, 1000);
+    let before = (e.data().page_count(), s.check().unwrap().trees);
+    let r = s.apply(&[write(b"ok".as_slice(), 5), write(&k1001, 5)]);
+    assert!(matches!(r, Err(Error::InvalidArgument(_))), "{r:?}");
+    let mut out = Vec::new();
+    assert!(
+        !s.get(tree, b"ok", &mut out).unwrap(),
+        "batch was partly applied"
+    );
+    assert_eq!((e.data().page_count(), s.check().unwrap().trees), before);
+    s.apply(&[write(&k1000, 5), write(&k1024, 0)]).unwrap();
+    assert!(s.get(tree, &k1000, &mut out).unwrap());
+    assert!(s.get(tree, &k1024, &mut out).unwrap());
+    // A put over the 1 000-byte key keeps a 1 008-byte version entry,
+    // whose garbage key has 1 024 bytes.
+    s.apply(&[write(&k1000, 6)]).unwrap();
+    let g = s
+        .trees
+        .garbage()
+        .expect("the garbage tree is known after open");
+    let gkey = crate::storage::btree::garbage_key(
+        6,
+        tree.id(),
+        &crate::storage::btree::version_key(&k1000, 6),
+    );
+    assert_eq!(gkey.len(), 1024);
+    assert!(s.get(g, &gkey, &mut out).unwrap());
+    e.check().unwrap();
+    assert_check_ok(&s);
+}
+
+/// rmp #77, TS-06 Version entries, at the tree level: stamped puts of one
+/// key at 5, 7 and 9, the value at 7 in an overflow chain, between two
+/// neighbours. The replaced entries are version entries right after the
+/// key, newest first, with stamps `(created, replacing commit)`; raw scans
+/// skip them; a snapshot read and a snapshot scan return the entry each
+/// snapshot sees, also when the scan starts inside the versions or ends
+/// before them. The integrity check passes, and reports each version entry
+/// whose current entry an unstamped delete removed.
+#[test]
+fn version_entries_follow_their_key_and_snapshot_reads_pick_the_visible_one() {
+    let dir = crate::test_support::graph_dir();
+    let e = engine(dir.path(), 16 << 20);
+    let s = e.store();
+    let tree = s.create_tree().unwrap();
+    let big = vec![7u8; 5000];
+    let values: [(u64, &[u8]); 3] = [(5, b"v5"), (7, &big), (9, b"v9")];
+    let write = |key, value, stamp| Write {
+        tree,
+        key,
+        value,
+        stamp,
+    };
+    s.apply(&[
+        write(b"j1".as_slice(), Some(b"J".as_slice()), 1),
+        write(b"l1", Some(b"L"), 1),
+    ])
+    .unwrap();
+    for (ts, v) in values {
+        s.apply(&[write(b"k1", Some(v), ts)]).unwrap();
+    }
+    let mut all = Vec::new();
+    s.scan_prefix_all(tree, b"", |k, v, st| {
+        all.push((k.to_vec(), v.to_vec(), st));
+        true
+    })
+    .unwrap();
+    let st = |created, deleted, version| Stamps {
+        created,
+        deleted,
+        version,
+    };
+    assert_eq!(
+        all,
+        vec![
+            (b"j1".to_vec(), b"J".to_vec(), st(1, 0, false)),
+            (b"k1".to_vec(), b"v9".to_vec(), st(9, 0, false)),
+            (version_key(b"k1", 9), big.clone(), st(7, 9, true)),
+            (version_key(b"k1", 7), b"v5".to_vec(), st(5, 7, true)),
+            (b"l1".to_vec(), b"L".to_vec(), st(1, 0, false)),
+        ]
+    );
+    assert_eq!(
+        scan(&s, tree, b""),
+        vec![
+            (b"j1".to_vec(), b"J".to_vec()),
+            (b"k1".to_vec(), b"v9".to_vec()),
+            (b"l1".to_vec(), b"L".to_vec()),
+        ]
+    );
+    let seen = |snap: u64| -> Option<Vec<u8>> {
+        values
+            .iter()
+            .rev()
+            .find(|(ts, _)| *ts <= snap)
+            .map(|(_, v)| v.to_vec())
+    };
+    for snap in 1..=10 {
+        let mut out = Vec::new();
+        let got = s
+            .get_visible(tree, b"k1", snap, &mut out)
+            .unwrap()
+            .map(|_| out);
+        assert_eq!(got, seen(snap), "snapshot {snap}");
+        let visible = |lo: &[u8], hi: Option<&[u8]>| {
+            let mut out = Vec::new();
+            let passed = s
+                .scan_range_visible(tree, lo, hi, snap, |k, v, _| {
+                    out.push((k.to_vec(), v.to_vec()));
+                    true
+                })
+                .unwrap();
+            (out, passed)
+        };
+        let mut want = vec![(b"j1".to_vec(), b"J".to_vec())];
+        want.extend(seen(snap).map(|v| (b"k1".to_vec(), v)));
+        want.push((b"l1".to_vec(), b"L".to_vec()));
+        let n = want.len();
+        assert_eq!(visible(b"", None), (want.clone(), 3), "snapshot {snap}");
+        assert_eq!(
+            visible(b"k1", Some(b"l1")).0,
+            want[1..n - 1],
+            "snapshot {snap}"
+        );
+        assert_eq!(visible(b"k1\0", None).0, want[n - 1..], "snapshot {snap}");
+    }
+    assert_check_ok(&s);
+    s.apply(&[write(b"k1", None, 0)]).unwrap();
+    let r = s.check().unwrap();
+    assert_eq!(r.problems.len(), 2, "{:#?}", r.problems);
+    assert!(
+        r.problems
+            .iter()
+            .all(|p| p.contains("has no current entry for its base key")),
+        "{:#?}",
+        r.problems
+    );
+}

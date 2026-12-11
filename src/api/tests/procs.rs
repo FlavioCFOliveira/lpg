@@ -307,7 +307,8 @@ fn registrations_are_lost_at_reopen() {
 /// FR-PROC-004: one graph, index, constraint and transaction are each
 /// listed with the specified columns; FR-CAT-001, FR-CAT-005: the catalog
 /// listing holds a directory, a schema, a graph type and two graphs;
-/// FR-IDX-001: the index listing shows five indexes with their kinds.
+/// FR-IDX-001: the index listing shows five indexes with their kinds, and
+/// each graph's two default lookup indexes (TS-18, rmp #82).
 #[test]
 fn the_show_procedures_list_their_objects_with_the_specified_columns() {
     both(|| async {
@@ -374,8 +375,35 @@ fn the_show_procedures_list_their_objects_with_the_specified_columns() {
                 "{n}: {got:?}"
             );
         }
-        // show_indexes: five, with their kinds, and the constraint's own.
-        let (cols, ix) = columns("CALL show_indexes()").await;
+        // show_indexes: five, with their kinds, and the constraint's own, on
+        // g1; and on each graph its two default lookup indexes, a node-label
+        // and an edge-type one (TS-18 Default lookup indexes).
+        let (cols, all) = columns("CALL show_indexes()").await;
+        for graph in ["/public/lpg", "/dir/s/g1", "/dir/s/g2"] {
+            let lookups: BTreeSet<String> = all
+                .iter()
+                .filter(|r| {
+                    r[9] == string(graph) && r[4] == string("LOOKUP") && r[2] == string("ONLINE")
+                })
+                .map(|r| format!("{:?}", r[5]))
+                .collect();
+            let want: BTreeSet<String> = [string("NODE"), string("RELATIONSHIP")]
+                .iter()
+                .map(|v| format!("{v:?}"))
+                .collect();
+            assert_eq!(lookups, want, "{graph}");
+        }
+        assert_eq!(
+            all.iter().filter(|r| r[9] != string(g)).count(),
+            4,
+            "only the default lookup indexes on the other graphs"
+        );
+        // g1's indexes but its default edge-type lookup index; its default
+        // node-label one has the shape of the lookup index created above.
+        let ix: Vec<Vec<Value>> = all
+            .into_iter()
+            .filter(|r| r[9] == string(g) && r[5] == string("NODE"))
+            .collect();
         assert_eq!(
             cols,
             [
@@ -409,7 +437,7 @@ fn the_show_procedures_list_their_objects_with_the_specified_columns() {
         .map(|(a, b)| (format!("{a:?}"), format!("{b:?}")))
         .collect();
         assert_eq!(shape, want);
-        assert_eq!(ix.iter().filter(|r| r[8] == Value::Null).count(), 5);
+        assert_eq!(ix.iter().filter(|r| r[8] == Value::Null).count(), 6);
         assert!(
             ix.iter()
                 .all(|r| r[2] == string("ONLINE") && r[3] == Value::Float(100.0))

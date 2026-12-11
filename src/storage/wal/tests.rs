@@ -1,15 +1,21 @@
 use std::path::Path;
 
+use super::record::{Record, decode};
 use super::*;
 use crate::storage::FsStorage;
-use crate::storage::page::{self as pg, PageType};
+use crate::storage::btree::node::{Change, Stamps, Value};
 
 /// A valid group found on disk.
 #[derive(Debug, Clone)]
 pub(crate) struct DiskGroup {
     pub(crate) start: u64,
     pub(crate) record: CommitRecord,
+    /// LSN of its commit frame.
+    pub(crate) commit: u64,
+    /// The page of each page record, in stream order.
     pub(crate) pages: Vec<u64>,
+    /// The kind of each record, in stream order, the `COMMIT` record last.
+    pub(crate) kinds: Vec<u8>,
 }
 
 /// The segments of generation `g` in `dir`, read through [`FsStorage`] (the
@@ -39,11 +45,39 @@ pub(crate) fn frame_at(segs: &BTreeMap<u64, Vec<u8>>, lsn: u64) -> Option<&[u8]>
     Some(&b[off..off + FRAME_SIZE])
 }
 
-fn sample_frame(lsn: u64, salt: u64, page: u64) -> Vec<u8> {
+/// The records of a group whose payloads, in order, are `stream`, and whose
+/// `COMMIT` record starts at stream offset `commit`: each as its bytes and
+/// its end offset in the stream, the `COMMIT` record last. Parses as
+/// recovery does (TS-09 Records, placement rule).
+pub(crate) fn stream_records(stream: &[u8], commit: usize) -> Vec<(Vec<u8>, usize)> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < commit {
+        let left = PAYLOAD - at % PAYLOAD;
+        if left < record::HEADER {
+            at += left;
+            continue;
+        }
+        let len = record::declared_len(&stream[at..]);
+        if len == 0 {
+            at += left;
+            continue;
+        }
+        out.push((stream[at..at + len].to_vec(), at + len));
+        at += len;
+    }
+    assert_eq!(at, commit, "the records end where the COMMIT record starts");
+    out.push((
+        stream[commit..commit + record::COMMIT_LEN].to_vec(),
+        commit + record::COMMIT_LEN,
+    ));
+    out
+}
+
+fn sample_frame(lsn: u64, salt: u64) -> Vec<u8> {
     let mut f = vec![0u8; FRAME_SIZE];
-    pg::init(&mut f[FRAME_HEADER..], PageType::Leaf, 7);
     f[FRAME_HEADER + 100] = 0x5A;
-    seal_frame(&mut f, KIND_PAGE, lsn, salt, page);
+    seal_frame(&mut f, KIND_RECORDS, lsn, salt, 0, 0);
     f
 }
 
@@ -74,13 +108,14 @@ fn segment_names_round_trip_and_reject_near_misses() {
 
 #[test]
 fn frames_round_trip_and_every_bit_flip_or_wrong_position_is_rejected() {
-    let f = sample_frame(5 * FRAME_BYTES, 9, 42);
+    let f = sample_frame(5 * FRAME_BYTES, 9);
     assert_eq!(
         decode_frame(&f, 5 * FRAME_BYTES),
         Some(FrameHead {
-            kind: KIND_PAGE,
+            kind: KIND_RECORDS,
             salt: 9,
-            page: 42
+            commit_at: 0,
+            first_lsn: 0,
         })
     );
     // At another position the LSN does not match (TS-09 recycled frames).
@@ -92,49 +127,263 @@ fn frames_round_trip_and_every_bit_flip_or_wrong_position_is_rejected() {
         g[bit / 8] ^= 1 << (bit % 8);
         assert_eq!(decode_frame(&g, 5 * FRAME_BYTES), None, "bit {bit}");
     }
-    // A commit frame carries its record.
+    // A commit frame carries its record at the offset its header records,
+    // and its group's first LSN.
     let mut c = vec![0u8; FRAME_SIZE];
-    let r = CommitRecord {
-        first_lsn: 3 * FRAME_BYTES,
-        first_ts: 4,
-        counters: Counters {
-            commit_ts: 6,
-            next_element_id: 7,
-            next_catalog_id: 8,
-            next_token_id: 9,
-        },
+    let counters = Counters {
+        commit_ts: 6,
+        next_element_id: 7,
+        next_catalog_id: 8,
+        next_token_id: 9,
     };
-    put_commit(&mut c, &r);
-    seal_frame(&mut c, KIND_COMMIT, 5 * FRAME_BYTES, 1, 0);
-    assert_eq!(decode_frame(&c, 5 * FRAME_BYTES).unwrap().kind, KIND_COMMIT);
-    assert_eq!(commit_record(&c), r);
+    let rec = Encoded::commit(4, &counters, 0).to_vec();
+    c[FRAME_HEADER + 300..FRAME_HEADER + 300 + rec.len()].copy_from_slice(&rec);
+    seal_frame(
+        &mut c,
+        KIND_COMMIT,
+        5 * FRAME_BYTES,
+        1,
+        300,
+        3 * FRAME_BYTES,
+    );
+    let h = decode_frame(&c, 5 * FRAME_BYTES).unwrap();
+    assert_eq!(
+        (h.kind, h.commit_at, h.first_lsn),
+        (KIND_COMMIT, 300, 3 * FRAME_BYTES)
+    );
+    assert_eq!(
+        commit_record(&c, &h),
+        Some(CommitRecord {
+            first_lsn: 3 * FRAME_BYTES,
+            first_ts: 4,
+            counters,
+        })
+    );
+    // A record offset with no room for the record is not valid; a records
+    // frame records none.
+    seal_frame(
+        &mut c,
+        KIND_COMMIT,
+        5 * FRAME_BYTES,
+        1,
+        PAYLOAD - COMMIT_LEN + 1,
+        0,
+    );
+    assert_eq!(decode_frame(&c, 5 * FRAME_BYTES), None);
+    seal_frame(&mut c, KIND_RECORDS, 5 * FRAME_BYTES, 1, 8, 0);
+    assert_eq!(decode_frame(&c, 5 * FRAME_BYTES), None);
 }
 
+/// TS-09 Records: every kind round-trips through its encoding, and a
+/// malformed record (wrong length, unknown kind, trailing bytes, an
+/// `HDR_SET` field out of range) is rejected.
 #[test]
-fn open_group_positions_rollback_and_close() {
-    let mut g = OpenGroup::new(1, 1000 * FRAME_BYTES, Vec::new(), Counters::default());
-    assert_eq!(g.page_lsn(7), 1001 * FRAME_BYTES);
-    assert_eq!(g.page_lsn(9), 1002 * FRAME_BYTES);
-    assert_eq!(
-        g.page_lsn(7),
-        1001 * FRAME_BYTES,
-        "a page keeps its position"
-    );
-    let m = g.mark();
-    assert_eq!(g.page_lsn(11), 1003 * FRAME_BYTES);
-    g.rollback(m);
-    assert_eq!(g.end(), 1003 * FRAME_BYTES);
-    assert_eq!(
-        g.page_lsn(12),
-        1003 * FRAME_BYTES,
-        "a rolled-back position is reused"
-    );
-    let mut img = vec![0u8; PAGE_SIZE];
-    for (p, lsn) in [(7, 1001), (9, 1002), (12, 1003)] {
-        pg::set_lsn(&mut img, lsn * FRAME_BYTES);
-        g.capture(p, &img);
+fn every_record_kind_round_trips_and_malformed_records_are_rejected() {
+    let image = vec![0xA5u8; PAGE_SIZE];
+    let stamps = Stamps {
+        created: 7,
+        deleted: 9,
+        version: true,
+    };
+    let encoded = [
+        Encoded::fpi(3, &image),
+        Encoded::leaf(4, 11, b"key", Change::Put(Value::Inline(b"value"), stamps)),
+        Encoded::leaf(
+            4,
+            0,
+            b"long",
+            Change::Put(
+                Value::Overflow {
+                    len: 9000,
+                    first: 77,
+                },
+                Stamps::new(5, 0),
+            ),
+        ),
+        Encoded::leaf(5, 12, b"gone", Change::Delete),
+        Encoded::leaf(6, 13, b"stamped", Change::Restamp(21)),
+        Encoded::hdr_set(2, 1234),
+        Encoded::commit(5, &Counters::default(), 0),
+    ];
+    let want = [
+        Record::Fpi {
+            page: 3,
+            image: &image,
+        },
+        Record::Leaf {
+            page: 4,
+            freeze: 11,
+            key: b"key",
+            change: Change::Put(Value::Inline(b"value"), stamps),
+        },
+        Record::Leaf {
+            page: 4,
+            freeze: 0,
+            key: b"long",
+            change: Change::Put(
+                Value::Overflow {
+                    len: 9000,
+                    first: 77,
+                },
+                Stamps::new(5, 0),
+            ),
+        },
+        Record::Leaf {
+            page: 5,
+            freeze: 12,
+            key: b"gone",
+            change: Change::Delete,
+        },
+        Record::Leaf {
+            page: 6,
+            freeze: 13,
+            key: b"stamped",
+            change: Change::Restamp(21),
+        },
+        Record::HdrSet {
+            field: 2,
+            value: 1234,
+        },
+        Record::Commit {
+            first_ts: 5,
+            counters: Counters::default(),
+            flags: 0,
+        },
+    ];
+    for (e, w) in encoded.iter().zip(want) {
+        let b = e.to_vec();
+        assert_eq!(b.len(), e.len());
+        assert_eq!(decode(&b), Some(w));
+        let mut longer = b.clone();
+        longer.push(0);
+        assert_eq!(decode(&longer), None, "{w:?} with a trailing byte");
+        assert_eq!(decode(&b[..b.len() - 1]), None, "{w:?} cut short");
     }
-    assert!(!g.has_commits());
+    assert_eq!(encoded[0].len(), record::FPI_LEN);
+    assert_eq!(encoded[5].len(), record::HDR_LEN);
+    assert_eq!(encoded[6].len(), record::COMMIT_LEN);
+    let mut bad = Encoded::hdr_set(1, 5).to_vec();
+    bad[record::PAGE_HEADER] = record::HDR_COUNT;
+    assert_eq!(decode(&bad), None, "field out of range");
+    bad = Encoded::hdr_set(1, 5).to_vec();
+    bad[4] = 99;
+    assert_eq!(decode(&bad), None, "unknown kind");
+    // The logical records of a large commit (rmp #87) round-trip; a part
+    // past its value's length is malformed.
+    let put = Encoded::l_put(7, 9, b"key", 10, 4, b"abc").to_vec();
+    assert_eq!(
+        decode(&put),
+        Some(Record::Logical {
+            tree: 7,
+            stamp: 9,
+            put: true,
+            key: b"key",
+            total: 10,
+            offset: 4,
+            part: b"abc",
+        })
+    );
+    assert_eq!(
+        decode(&Encoded::l_put(7, 9, b"key", 6, 4, b"abc").to_vec()),
+        None
+    );
+    assert_eq!(
+        decode(&Encoded::l_del(7, 0, b"k").to_vec()),
+        Some(Record::Logical {
+            tree: 7,
+            stamp: 0,
+            put: false,
+            key: b"k",
+            total: 0,
+            offset: 0,
+            part: b"",
+        })
+    );
+    assert_eq!(
+        decode(&Encoded::l_tree(12, 1).to_vec()),
+        Some(Record::LTree { id: 12, keys: 1 })
+    );
+    assert_eq!(
+        decode(&Encoded::l_done(44).to_vec()),
+        Some(Record::LDone { ts: 44 })
+    );
+    for kind in [record::L_PUT, record::L_DEL, record::L_DONE, record::L_TREE] {
+        bad[4] = kind;
+        assert_eq!(decode(&bad), None, "an HDR_SET body under kind {kind}");
+    }
+}
+
+/// rmp #83 (TS-09 Records, TS-17): a `STATS_DELTA` record round-trips with
+/// its flags, timestamp and items; a save marker is told apart; unknown
+/// flags, and items beyond `STATS_ITEMS_MAX`, are malformed.
+#[test]
+fn a_stats_delta_record_round_trips_and_rejects_bad_flags() {
+    let items = vec![7u8; record::STATS_ITEMS_MAX];
+    for (saved, ts, items) in [
+        (false, 9, &items[..]),
+        (true, 4, &[][..]),
+        (false, 1, &b"N"[..]),
+    ] {
+        let b = Encoded::stats_delta(saved, ts, items).to_vec();
+        assert_eq!(b.len(), record::STATS_HEAD + items.len());
+        assert!(b.len() <= record::MAX_RECORD);
+        assert_eq!(decode(&b), Some(Record::StatsDelta { saved, ts, items }));
+    }
+    let mut bad = Encoded::stats_delta(false, 3, b"x").to_vec();
+    bad[record::HEADER] = 2;
+    assert_eq!(decode(&bad), None, "unknown flag");
+    let mut long = Encoded::stats_delta(false, 3, &items).to_vec();
+    long.push(0);
+    let n = u32::try_from(long.len()).unwrap();
+    long[..4].copy_from_slice(&n.to_le_bytes());
+    assert_eq!(decode(&long), None, "items beyond the limit");
+}
+
+/// Bytes of a `LEAF_PUT` record with an inline value, before its key and
+/// value.
+const LEAF_PUT_HEAD: usize = record::PAGE_HEADER + 3 * 8 + 1 + 2 + 2;
+
+/// The open group's stream: end LSNs count the frame headers between, a
+/// record header never spans frames, a rollback gives the bytes back, and
+/// the closed group seals one frame per payload with the `COMMIT` record
+/// in the last, after zero padding when it does not fit.
+#[test]
+fn open_group_stream_rollback_and_close() {
+    let start = 1000 * FRAME_BYTES;
+    let mut g = OpenGroup::new(1, start, Vec::new(), 8, Counters::default());
+    assert_eq!(
+        g.end(),
+        start + FRAME_BYTES,
+        "an empty group is its commit frame"
+    );
+    let image = vec![0x11u8; PAGE_SIZE];
+    // An FPI fills the first payload and 13 bytes of the second.
+    let e1 = g.append(&Encoded::fpi(7, &image));
+    assert_eq!(e1, start + FRAME_BYTES + FRAME_HEADER as u64 + 13);
+    let m = g.mark();
+    let e2 = g.append(&Encoded::leaf(9, 0, b"k", Change::Delete));
+    assert!(e2 > e1);
+    g.rollback(m);
+    assert_eq!(g.stream_len(), m);
+    let e2b = g.append(&Encoded::leaf(9, 0, b"x", Change::Delete));
+    assert_eq!(e2b, e2, "a rolled-back position is reused");
+    g.end_batch();
+    // Fill the second payload to 3 bytes short of its end: the next
+    // header starts the third frame.
+    let used = (g.stream_len() % PAYLOAD as u64) as usize;
+    let filler = vec![0u8; PAYLOAD - used - 3 - LEAF_PUT_HEAD];
+    g.append(&Encoded::leaf(
+        2,
+        0,
+        b"",
+        Change::Put(Value::Inline(&filler), Stamps::NONE),
+    ));
+    assert_eq!(g.stream_len() % PAYLOAD as u64, PAYLOAD as u64 - 3);
+    let e3 = g.append(&Encoded::hdr_set(0, 5));
+    assert_eq!(
+        e3,
+        start + 2 * FRAME_BYTES + (FRAME_HEADER + record::HDR_LEN) as u64
+    );
     g.join(5, Counters::default());
     g.join(
         6,
@@ -144,24 +393,99 @@ fn open_group_positions_rollback_and_close() {
         },
     );
     let mut closed = g.close(Vec::new());
-    assert_eq!((g.seq(), g.end()), (2, 1005 * FRAME_BYTES));
+    assert_eq!((g.seq(), g.end()), (2, start + 4 * FRAME_BYTES));
     closed.seal(77);
-    assert_eq!(closed.frames.len(), 4 * FRAME_SIZE);
+    assert_eq!(closed.frames.len(), 3 * FRAME_SIZE);
+    let mut stream = Vec::new();
     for (i, f) in closed.frames.as_chunks::<FRAME_SIZE>().0.iter().enumerate() {
-        let h = decode_frame(f, (1000 + i as u64) * FRAME_BYTES).expect("valid frame");
+        let h = decode_frame(f, start + i as u64 * FRAME_BYTES).expect("valid frame");
         assert_eq!(h.salt, 77);
-        if i == 3 {
-            let r = commit_record(f);
+        stream.extend_from_slice(&f[FRAME_HEADER..]);
+        if i == 2 {
+            assert_eq!(h.kind, KIND_COMMIT);
+            assert_eq!(h.commit_at, record::HDR_LEN);
+            let r = commit_record(f, &h).unwrap();
             assert_eq!(
                 (r.first_lsn, r.first_ts, r.counters.commit_ts),
-                (1000 * FRAME_BYTES, 5, 6)
+                (start, 5, 6)
             );
         } else {
-            assert_eq!(h.page, [7, 9, 12][i]);
+            assert_eq!(h.kind, KIND_RECORDS);
         }
     }
+    let recs = stream_records(&stream, 2 * PAYLOAD + record::HDR_LEN);
+    let kinds: Vec<u8> = recs.iter().map(|(b, _)| b[4]).collect();
+    assert_eq!(
+        kinds,
+        [
+            record::FPI,
+            record::LEAF_DEL,
+            record::LEAF_PUT,
+            record::HDR_SET,
+            record::COMMIT
+        ]
+    );
+    // A COMMIT record that does not fit starts the next frame.
+    let mut g = OpenGroup::new(1, 0, Vec::new(), 8, Counters::default());
+    let filler = vec![0u8; PAYLOAD - 20 - LEAF_PUT_HEAD];
+    g.append(&Encoded::leaf(
+        2,
+        0,
+        b"",
+        Change::Put(Value::Inline(&filler), Stamps::NONE),
+    ));
+    assert_eq!(g.stream_len(), PAYLOAD as u64 - 20);
+    assert_eq!(g.end(), 2 * FRAME_BYTES);
 }
 
+/// An undo after the buffer's frames were written out restores the bytes
+/// before the batch's start in its frame, so the stream equals that of a
+/// group that never wrote out a frame.
+#[test]
+fn a_rollback_across_written_out_frames_restores_the_stream() {
+    let image = vec![0x22u8; PAGE_SIZE];
+    let mut a = OpenGroup::new(1, 0, Vec::new(), 4, Counters::default());
+    let mut b = OpenGroup::new(1, 0, Vec::new(), 64, Counters::default());
+    for g in [&mut a, &mut b] {
+        g.append(&Encoded::leaf(1, 0, b"before", Change::Delete));
+    }
+    let m = a.mark();
+    assert_eq!(b.mark(), m);
+    for i in 0..6u64 {
+        if !a.has_room(record::FPI_LEN) {
+            let (first, n) = a.completed();
+            assert!(n > 0 && first == a.base);
+            a.drop_written(n);
+        }
+        a.append(&Encoded::fpi(i, &image));
+        b.append(&Encoded::fpi(i, &image));
+    }
+    assert!(
+        a.base > m / PAYLOAD as u64,
+        "the batch's frame was written out"
+    );
+    a.rollback(m);
+    b.rollback(m);
+    for g in [&mut a, &mut b] {
+        g.append(&Encoded::leaf(1, 0, b"after", Change::Delete));
+    }
+    let mut ca = a.close(Vec::new());
+    let mut cb = b.close(Vec::new());
+    assert_eq!(ca.end(), cb.end());
+    ca.seal(1);
+    cb.seal(1);
+    let from = ca.base as usize * FRAME_SIZE;
+    assert_eq!(ca.frames[..], cb.frames[from..]);
+}
+
+#[test]
+fn group_buffers_hold_at_least_four_frames_and_at_most_1_mib() {
+    assert_eq!(group_buffer_frames(0), 4);
+    assert_eq!(group_buffer_frames(1 << 20), 4);
+    assert_eq!(group_buffer_frames(8 << 20), (256 << 10) / FRAME_SIZE);
+    assert_eq!(group_buffer_frames(1 << 40), (512 << 10) / FRAME_SIZE);
+    assert!(2 * group_buffer_frames(1 << 40) * FRAME_SIZE <= GROUP_BUFFERS as usize);
+}
 #[test]
 fn counters_max_is_per_field() {
     let a = Counters {
@@ -246,29 +570,44 @@ impl DurableScan {
         loop {
             let x = self.next;
             let mut lsn = x;
-            let mut pages = Vec::new();
+            let mut stream = Vec::new();
             let mut salts = Vec::new();
             loop {
                 let Some(h) = self.frame(lsn, &mut buf) else {
                     return;
                 };
-                if h.kind == KIND_PAGE {
-                    pages.push(h.page);
+                stream.extend_from_slice(&buf[FRAME_HEADER..]);
+                if h.kind == KIND_RECORDS {
                     salts.push(h.salt);
                     lsn += FRAME_BYTES;
                     continue;
                 }
-                let record = commit_record(&buf);
+                let Some(record) = commit_record(&buf, &h) else {
+                    return;
+                };
                 if record.first_lsn != x
                     || h.salt < self.min_salt
                     || salts.iter().any(|&s| s != h.salt)
                 {
                     return;
                 }
+                let commit = stream.len() - PAYLOAD + h.commit_at;
+                let recs = stream_records(&stream, commit);
+                let mut pages = Vec::new();
+                let mut kinds = Vec::new();
+                for (b, _) in &recs {
+                    let r = decode(b).expect("a valid group holds well-formed records");
+                    kinds.push(b[4]);
+                    if let Some(p) = r.page() {
+                        pages.push(p);
+                    }
+                }
                 self.groups.push(DiskGroup {
                     start: x,
                     record,
+                    commit: lsn,
                     pages,
+                    kinds,
                 });
                 self.min_salt = h.salt;
                 self.next = lsn + FRAME_BYTES;
@@ -368,5 +707,97 @@ fn loom_published_timestamps_increase_and_never_exceed_the_durable_ones() {
         progress.stop();
         writer.join().unwrap();
         assert_eq!(progress.published(), 2);
+    });
+}
+
+/// `loom` model of the waits rmp #79 adds under the commit latch (TS-09
+/// Open-group buffer, TS-11 step 1), over the real [`Progress`]: a
+/// committer whose buffer is full waits, holding the latch, until the
+/// group before its open group is durable ([`Wal::make_room`]); a
+/// checkpoint, holding the latch, waits for the same and then makes the
+/// open group durable itself ([`Wal::write_open_group`]); the writer closes
+/// groups under the latch and makes them durable outside it. In every
+/// interleaving nothing deadlocks, groups become durable in order, and
+/// each committer returns only once its group is durable.
+#[cfg(loom)]
+#[test]
+fn loom_waits_under_the_commit_latch_never_deadlock_and_keep_group_order() {
+    use crate::sync::{Arc, Mutex};
+    let mut b = loom::model::Builder::new();
+    b.preemption_bound = Some(PREEMPTIONS);
+    b.check(|| {
+        let progress = Arc::new(Progress::new(
+            Arc::new(AtomicU64::new(0)),
+            Counters::default(),
+        ));
+        // The commit latch over the open group: its number and members,
+        // and the highest group made durable, to check the order.
+        let latch = Arc::new(Mutex::new((1u64, 0u64)));
+        let order = Arc::new(Mutex::new(0u64));
+        let durable = |p: &Progress, order: &Mutex<u64>, seq: u64, commits: u64| {
+            let mut o = order.lock().unwrap();
+            assert_eq!(*o + 1, seq, "groups become durable in order");
+            *o = seq;
+            drop(o);
+            p.group_durable(seq, seq * FRAME_BYTES, Counters::default(), commits);
+        };
+        let committer = {
+            let (p, latch) = (Arc::clone(&progress), Arc::clone(&latch));
+            loom::thread::spawn(move || {
+                for _ in 0..2 {
+                    let mut l = latch.lock().unwrap();
+                    // A full buffer: the earlier group must be durable.
+                    p.wait_durable(l.0 - 1).unwrap();
+                    l.1 += 1;
+                    let seq = l.0;
+                    p.note_join(seq);
+                    drop(l);
+                    p.wait_durable(seq).unwrap();
+                }
+            })
+        };
+        let checkpoint = {
+            let (p, latch, order) = (
+                Arc::clone(&progress),
+                Arc::clone(&latch),
+                Arc::clone(&order),
+            );
+            loom::thread::spawn(move || {
+                let mut l = latch.lock().unwrap();
+                p.wait_durable(l.0 - 1).unwrap();
+                if l.1 > 0 {
+                    durable(&p, &order, l.0, l.1);
+                    l.0 += 1;
+                    l.1 = 0;
+                }
+            })
+        };
+        let writer = {
+            let (p, latch, order) = (
+                Arc::clone(&progress),
+                Arc::clone(&latch),
+                Arc::clone(&order),
+            );
+            loom::thread::spawn(move || {
+                while p.wait_for_group(Duration::ZERO) != Work::Stop {
+                    let taken = {
+                        let mut l = latch.lock().unwrap();
+                        (l.1 > 0).then(|| {
+                            let g = (l.0, l.1);
+                            l.0 += 1;
+                            l.1 = 0;
+                            g
+                        })
+                    };
+                    if let Some((seq, commits)) = taken {
+                        durable(&p, &order, seq, commits);
+                    }
+                }
+            })
+        };
+        committer.join().unwrap();
+        checkpoint.join().unwrap();
+        progress.stop();
+        writer.join().unwrap();
     });
 }

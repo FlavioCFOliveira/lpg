@@ -31,7 +31,7 @@ fn point(srid: Srid, c: &[f64]) -> Value {
 
 /// One value of every approved type (BR-GQL-002, user decision
 /// 2026-10-07), nested ones included.
-fn every_type() -> Vec<Value> {
+pub(crate) fn every_type() -> Vec<Value> {
     vec![
         Value::Null,
         Value::Bool(false),
@@ -1016,5 +1016,220 @@ fn duration_overflow_is_rejected() {
     );
     for text in ["P768614336404564651Y0M", "-P-768614336404564650Y-8M"] {
         assert_eq!(temporal::parse(&ym, text), None, "{text}");
+    }
+}
+
+/// Whether `a` and `b` are the same value bit for bit: floats and point
+/// coordinates by their bits (NaN payloads and −0.0 included), lists and
+/// records element by element, record fields in their order.
+fn identical(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Float(x), Value::Float(y)) => x.to_bits() == y.to_bits(),
+        (Value::List(x), Value::List(y)) => {
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| identical(p, q))
+        }
+        (Value::Record(x), Value::Record(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y.iter())
+                    .all(|((m, p), (n, q))| m == n && identical(p, q))
+        }
+        (Value::Point(x), Value::Point(y)) => {
+            x.srid() == y.srid()
+                && x.coords().len() == y.coords().len()
+                && x.coords()
+                    .iter()
+                    .zip(y.coords())
+                    .all(|(p, q)| p.to_bits() == q.to_bits())
+        }
+        (Value::ZonedDateTime(x), Value::ZonedDateTime(y)) => {
+            x == y
+                && x.zone_name() == y.zone_name()
+                && x.zoned.offset() == y.zoned.offset()
+                && x.zoned.timestamp() == y.zoned.timestamp()
+        }
+        _ => a == b,
+    }
+}
+
+/// The values the row codec must keep bit for bit, beyond [`every_type`]:
+/// NaN bit patterns (quiet, signalling, negative, with payloads, one that
+/// a 32-bit float holds), subnormals, the extreme integers, nested lists
+/// and records whose field order is not sorted, paths, zoned date-times
+/// with a named zone and with an offset, and points with −0.0 and
+/// subnormal coordinates.
+pub(crate) fn codec_edge_values() -> Vec<Value> {
+    let f = |bits: u64| Value::Float(f64::from_bits(bits));
+    let rec = |fields: Vec<(&str, Value)>| {
+        Value::Record(
+            fields
+                .into_iter()
+                .map(|(n, v)| (Arc::from(n), v))
+                .collect::<Vec<_>>()
+                .into(),
+        )
+    };
+    let list = |items: Vec<Value>| Value::List(items.into());
+    vec![
+        Value::Float(-0.0),
+        Value::Float(0.0),
+        f(0x7FF8_0000_0000_0000),
+        f(0x7FF8_0000_0000_0001),
+        f(0x7FF0_0000_0000_0001),
+        f(0xFFF8_0000_0000_0000),
+        f(0xFFF4_0000_DEAD_BEEF),
+        f(0x7FFF_FFFF_FFFF_FFFF),
+        f(1),
+        f(0x000F_FFFF_FFFF_FFFF),
+        f(0x8000_0000_0000_0001),
+        Value::Float(f64::MIN_POSITIVE),
+        Value::Float(f64::MAX),
+        Value::Float(f64::NEG_INFINITY),
+        Value::Int(i64::MIN),
+        Value::Int(i64::MAX),
+        Value::Int(-1),
+        list(vec![
+            list(vec![Value::Int(1), list(vec![]), Value::Null]),
+            rec(vec![("z", Value::Float(-0.0)), ("a", list(vec![f(1)]))]),
+        ]),
+        rec(vec![
+            ("b", Value::Int(2)),
+            ("a", rec(vec![("y", Value::Null), ("x", Value::Bool(true))])),
+            ("", Value::string("")),
+        ]),
+        Value::Path(Arc::from(&[7u64, 8, 9, 10, 11][..])),
+        Value::Path(Arc::from(&[u64::MAX][..])),
+        zoned("2026-10-25T01:30:00+00:00[Europe/Lisbon]"),
+        zoned("1969-12-31T23:59:59.999999999-05:00[America/New_York]"),
+        offset_zoned("1900-01-01T00:00:00.5", -(13 * 3600 + 59 * 60)),
+        point(Srid::Cartesian2D, &[-0.0, f64::from_bits(1)]),
+        point(Srid::Cartesian3D, &[1.5, -0.0, f64::MAX]),
+        point(Srid::Wgs84_2D, &[-179.999, 89.999]),
+    ]
+}
+
+/// rmp #86: the row codec (`encode_value`, `decode_value`, `encode_row`,
+/// `decode_row`) round-trips every value variant bit for bit: the values
+/// of [`every_type`], [`codec_edge_values`] and 20 000 seeded random
+/// values, alone and as rows; a list nested 1 000 deep; every proper
+/// prefix of an encoded row is rejected.
+#[test]
+fn the_row_codec_round_trips_every_value_bit_for_bit() {
+    let mut values = every_type();
+    values.extend(codec_edge_values());
+    let mut rng = StdRng::seed_from_u64(seed());
+    values.extend((0..20_000).map(|_| random_value(&mut rng, 0)));
+    let mut deep = Value::Int(1);
+    for _ in 0..1_000 {
+        deep = Value::List(vec![deep].into());
+    }
+    values.push(deep);
+    for v in &values {
+        let mut b = Vec::new();
+        record::encode_value(v, &mut b).unwrap();
+        let (back, n) = record::decode_value(&b).unwrap_or_else(|| panic!("{v:?}"));
+        assert_eq!(n, b.len(), "{v:?}");
+        assert!(identical(v, &back), "{v:?} came back as {back:?}");
+    }
+    for row in values.chunks(7) {
+        let mut b = Vec::new();
+        record::encode_row(row, &mut b).unwrap();
+        let back = record::decode_row(&b).unwrap();
+        assert_eq!(back.len(), row.len());
+        assert!(row.iter().zip(&back).all(|(a, b)| identical(a, b)));
+    }
+    let mut empty = Vec::new();
+    record::encode_row(&[], &mut empty).unwrap();
+    assert_eq!(record::decode_row(&empty), Some(Vec::new()));
+    let row = codec_edge_values();
+    let mut b = Vec::new();
+    record::encode_row(&row, &mut b).unwrap();
+    for n in 0..b.len() {
+        assert!(record::decode_row(&b[..n]).is_none(), "prefix {n}");
+    }
+    let mut longer = b.clone();
+    longer.push(0);
+    assert!(record::decode_row(&longer).is_none(), "trailing bytes");
+}
+
+/// The sort key of `values` under `desc` (TS-20 Sort): each value's order
+/// encoding, then `seq` in eight big-endian bytes.
+fn sort_key(values: &[Value], desc: &[bool], seq: u64) -> Vec<u8> {
+    let mut k = Vec::new();
+    for (v, &d) in values.iter().zip(desc) {
+        key::encode_order(v, d, &mut k);
+    }
+    k.extend_from_slice(&seq.to_be_bytes());
+    k
+}
+
+/// rmp #86: for 200 000 seeded pairs per direction, the byte order of the
+/// sort key (the key encoding, complemented for a descending key, then the
+/// sequence number) equals `sort_cmp`, ties broken by the sequence number;
+/// for 100 000 seeded pairs of composite keys of two or three values with
+/// mixed directions, it equals the `ORDER BY` order of the keys in turn.
+#[test]
+fn sort_keys_order_as_sort_cmp_in_both_directions() {
+    use crate::query::expr::sort_cmp;
+    let mut rng = StdRng::seed_from_u64(seed());
+    for desc in [false, true] {
+        let mut ties = 0;
+        for i in 0..200_000u64 {
+            let a = random_value(&mut rng, 0);
+            let b = match i % 4 {
+                // Equal values, so that the sequence number decides.
+                0 => a.clone(),
+                1 => {
+                    let mut b = random_value(&mut rng, 0);
+                    for _ in 0..64 {
+                        if b.group() == a.group() {
+                            break;
+                        }
+                        b = random_value(&mut rng, 0);
+                    }
+                    b
+                }
+                _ => random_value(&mut rng, 0),
+            };
+            let (sa, sb) = (rng.random_range(0..1_000u64), rng.random_range(0..1_000u64));
+            let o = sort_cmp(&a, &b, desc);
+            ties += usize::from(o == Ordering::Equal);
+            let want = o.then(sa.cmp(&sb));
+            let got = sort_key(std::slice::from_ref(&a), &[desc], sa).cmp(&sort_key(
+                std::slice::from_ref(&b),
+                &[desc],
+                sb,
+            ));
+            assert_eq!(got, want, "desc {desc}: {a:?} #{sa} vs {b:?} #{sb}");
+        }
+        assert!(ties >= 50_000, "{ties} ties");
+    }
+    for _ in 0..100_000 {
+        let n = rng.random_range(2..=3);
+        let desc: Vec<bool> = (0..n).map(|_| rng.random()).collect();
+        let a: Vec<Value> = (0..n).map(|_| random_value(&mut rng, 1)).collect();
+        let b: Vec<Value> = a
+            .iter()
+            .map(|v| {
+                if rng.random_range(0..3) == 0 {
+                    random_value(&mut rng, 1)
+                } else {
+                    v.clone()
+                }
+            })
+            .collect();
+        let want = a
+            .iter()
+            .zip(&b)
+            .zip(&desc)
+            .map(|((x, y), &d)| sort_cmp(x, y, d))
+            .find(|o| *o != Ordering::Equal)
+            .unwrap_or(Ordering::Equal)
+            .then(1u64.cmp(&2));
+        assert_eq!(
+            sort_key(&a, &desc, 1).cmp(&sort_key(&b, &desc, 2)),
+            want,
+            "{a:?} vs {b:?} {desc:?}"
+        );
     }
 }

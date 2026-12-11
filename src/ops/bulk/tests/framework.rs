@@ -83,6 +83,17 @@ fn a_database_with_two_graphs_an_index_and_a_constraint_round_trips_through_a_du
         defs.iter()
             .any(|d| d.graph == second && d.kind == SchemaKind::Range && d.link != 0)
     );
+    // Each graph has the source's two default lookup indexes, not those
+    // the new database and the graph creation gave it as well (rmp #82).
+    for g in [DEFAULT_GRAPH_ID, second] {
+        let mut lookups: Vec<u8> = defs
+            .iter()
+            .filter(|d| d.graph == g && d.kind == SchemaKind::Lookup)
+            .map(|d| d.entity as u8)
+            .collect();
+        lookups.sort_unstable();
+        assert_eq!(lookups, [0, 1], "graph {g}");
+    }
     assert_intact(&e2, "imported database");
     // The constraint is enforced on the imported graph.
     let mut tx = e2.begin(Isolation::Serializable).unwrap();
@@ -368,11 +379,13 @@ fn a_damaged_dump_fails_and_adds_nothing() {
     }
 }
 
-/// rmp #57 acceptance (FR-IMP-002, FR-LIM-007): an import needing more
-/// memory than the cap fails with 51N72 and the graph is unchanged; the
-/// accountant's peak never exceeds the cap.
+/// FR-IMP-002, FR-LIM-007: a transactional import whose records exceed the
+/// memory cap (13 MB of records under an 8 MiB cap) succeeds, its write
+/// set spilled to private files and committed on the large path (rmp #87);
+/// every node is present and the accountant's peak never exceeds the cap.
+/// Until rmp #87 it failed with 51N72 and changed nothing (rmp #57).
 #[test]
-fn an_import_beyond_the_memory_cap_fails_and_changes_nothing() {
+fn an_import_beyond_the_memory_cap_spills_and_commits() {
     const CAP: u64 = 8 << 20;
     let (d, e) = crate::tx::tests::db_with_cap(CAP);
     let dir = files_dir(&d, "x");
@@ -391,9 +404,18 @@ fn an_import_beyond_the_memory_cap_fails_and_changes_nothing() {
         &["big.jsonl".into()],
         "r",
     );
-    let err = import(&e, &req).unwrap_err();
-    assert!(matches!(err.code(), "51N72" | "51N73"), "{err}");
-    assert!(content(&e, DEFAULT_GRAPH_ID).nodes.is_empty());
+    let summary = import(&e, &req).unwrap();
+    assert_eq!(summary.nodes, 800);
+    let mut tx = e.begin(crate::tx::Isolation::Snapshot).unwrap();
+    let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+    let mut n = 0;
+    tx.scan_prefix(g.nodes, b"", |_, _| {
+        n += 1;
+        true
+    })
+    .unwrap();
+    tx.abort();
+    assert_eq!(n, 800, "nodes after the import");
     assert!(
         e.accountant().peak() <= CAP,
         "peak {} > cap {CAP}",

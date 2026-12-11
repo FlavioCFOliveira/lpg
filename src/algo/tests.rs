@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use super::config::{Config, SEED};
 use super::mem::Mem;
-use super::projection::{self, Any, Orientation, Projection, Spec};
+use super::projection::{self, Any, Arrays, DiskProjection, Orientation, Spec, ram};
 use super::sched::{self, Sched, probe};
 use super::{AlgoMode, ENTRIES, Run, pagerank};
 use crate::error::Error;
@@ -153,7 +153,13 @@ fn parameter_record_of_an_entry() {
 struct Probe {
     spec: Spec,
     orientation: Orientation,
-    out: Mutex<Option<Projection<u32>>>,
+    out: Mutex<Option<DiskProjection<u32>>>,
+    /// Disk projections written from the in-memory oracle's arrays: the
+    /// `REVERSE` and `UNDIRECTED` views, then the graph without its
+    /// self-loops.
+    views: Mutex<Vec<DiskProjection<u32>>>,
+    /// The arrays of the disk projection and of the in-memory oracle.
+    arrays: Mutex<Option<(Arrays, Arrays)>>,
     /// The PageRank outputs on the `u32` and the `usize` projection.
     ranks: Mutex<Vec<super::Output>>,
     /// The heap peak of the build on the statement's thread
@@ -193,33 +199,50 @@ impl ReadProcedure for Probe {
         let Any::Small(p) = built.expect("built")? else {
             panic!("a small projection");
         };
-        // PageRank on the same projection with `usize` indexes.
-        let wide = Projection::<usize> {
-            ids: p.ids.clone(),
-            fwd: projection::Csr {
-                row: p.fwd.row.clone(),
-                col: p.fwd.col.iter().map(|x| *x as usize).collect(),
-            },
-            rev: projection::Csr {
-                row: p.rev.row.clone(),
-                col: p.rev.col.iter().map(|x| *x as usize).collect(),
-            },
-            edge_ids: p.edge_ids.clone(),
-            rev_slot: p.rev_slot.clone(),
-            edge_props: p.edge_props.clone(),
-            node_props: p.node_props.clone(),
-            edge_types: p.edge_types.clone(),
-            labels: p.labels.clone(),
-            orientation: p.orientation,
-            vectors: p.vectors.clone(),
+        // rmp #93: every disk array equals the array of the in-memory
+        // builder of commit `57c9f23` on the same snapshot.
+        let ram::Any::Small(r) = ram::build(&mut mem, &g, &self.spec, self.orientation)? else {
+            panic!("a small oracle projection");
         };
+        *self.arrays.lock().unwrap() = Some((Arrays::of(&p), Arrays::of_ram(&r)));
+        let mut views = Vec::new();
+        for o in [Orientation::Reverse, Orientation::Undirected] {
+            let mut q = r.clone();
+            q.orientation = o;
+            views.push(projection::from_ram(&mut mem, &q)?);
+        }
+        views.push(projection::from_ram(&mut mem, &drop_self_loops(&r))?);
+        *self.views.lock().unwrap() = views;
+        // PageRank on the same projection with `usize` indexes.
+        let wide = ram::Projection::<usize> {
+            fwd: ram::Csr {
+                row: r.fwd.row.clone(),
+                col: r.fwd.col.iter().map(|x| *x as usize).collect(),
+            },
+            rev: ram::Csr {
+                row: r.rev.row.clone(),
+                col: r.rev.col.iter().map(|x| *x as usize).collect(),
+            },
+            ids: r.ids.clone(),
+            edge_ids: r.edge_ids.clone(),
+            rev_slot: r.rev_slot.clone(),
+            edge_props: r.edge_props.clone(),
+            node_props: r.node_props.clone(),
+            edge_types: r.edge_types.clone(),
+            labels: r.labels.clone(),
+            orientation: r.orientation,
+            vectors: r.vectors.clone(),
+        };
+        let n = p.node_count();
         let cfg = Config::parse(&empty(), &super::keys(&pagerank::ENTRY, AlgoMode::Stream))?;
         let mut outs = Vec::new();
-        for any in [Any::Small(p.clone()), Any::Large(wide)] {
-            let sched = Sched::new(p.ids.len(), 4, true, None);
+        let small = Any::Small(p);
+        let wide = Any::Large(projection::from_ram(&mut mem, &wide)?);
+        for any in [&small, &wide] {
+            let sched = Sched::new(n, 4, true, None);
             outs.push((pagerank::ENTRY.run)(&mut Run {
                 mode: AlgoMode::Stream,
-                graph: &any,
+                graph: any,
                 cfg: &cfg,
                 sched: &sched,
                 mem: &mut mem,
@@ -228,6 +251,7 @@ impl ReadProcedure for Probe {
             })?);
         }
         *self.ranks.lock().unwrap() = outs;
+        let Any::Small(p) = small else { unreachable!() };
         *self.out.lock().unwrap() = Some(p);
         drop(mem);
         // The warm build: the same projection, its pages in the pool.
@@ -254,6 +278,8 @@ async fn project(db: &Database, s: &Session, spec: Spec, orientation: Orientatio
         spec,
         orientation,
         out: Mutex::new(None),
+        views: Mutex::new(Vec::new()),
+        arrays: Mutex::new(None),
         ranks: Mutex::new(Vec::new()),
         heap: Mutex::new(0),
         reserved: Mutex::new(0),
@@ -264,6 +290,11 @@ async fn project(db: &Database, s: &Session, spec: Spec, orientation: Orientatio
     db.register_procedure(Signature::new(&name, vec![], &[]), p.clone())
         .unwrap();
     exec(s, &format!("CALL {name}()")).await;
+    let (disk, oracle) = p.arrays.lock().unwrap().take().expect("built");
+    assert_eq!(
+        disk, oracle,
+        "rmp #93: a disk array differs from the oracle's"
+    );
     p
 }
 
@@ -330,6 +361,8 @@ fn projection_keeps_the_multigraph_and_runs_petgraph() {
             assert_eq!((g.0, g.1), (w.0, w.1));
             assert!(g.2 == w.2 || (g.2.is_nan() && w.2.is_nan()));
         }
+        // Every read was a positioned block read, counted (design Q7).
+        assert!(p.reads() > 0);
         // Reverse rows are the same edges seen from their targets.
         let mut rev: Vec<(usize, usize)> = (0..4)
             .flat_map(|v| p.inc(v).map(move |(u, _)| (u as usize, v)))
@@ -345,26 +378,20 @@ fn projection_keeps_the_multigraph_and_runs_petgraph() {
             }
         }
         // Node property arrays: numbers, else NaN.
-        assert_eq!(p.node_props[0][a], 1.0);
-        assert_eq!(p.node_props[0][b], 2.5);
-        assert!(p.node_props[0][c].is_nan() && p.node_props[1][a].is_nan());
+        assert_eq!(p.node_prop(0, a), 1.0);
+        assert_eq!(p.node_prop(0, b), 2.5);
+        assert!(p.node_prop(0, c).is_nan() && p.node_prop(1, a).is_nan());
         // Orientation views: REVERSE swaps, UNDIRECTED sees both ends and
         // the self-loop twice.
-        let mut r = p.clone();
-        r.orientation = Orientation::Reverse;
+        let views = std::mem::take(&mut *probe.views.lock().unwrap());
+        let (r, u) = (&views[0], &views[1]);
         assert_eq!(r.out_degree(c), p.inc(c).count());
-        let mut u = p.clone();
-        u.orientation = Orientation::Undirected;
         assert_eq!(u.out_degree(c), 4, "a→c, b→c and c→c twice");
         assert_eq!(u.out_degree(a), 3);
-        // petgraph functions compile and run on the projection.
-        let dag = {
-            let mut q = p.clone();
-            // Without the self-loop the graph is acyclic.
-            q = drop_self_loops(&q);
-            q
-        };
-        let order = petgraph::algo::toposort(&dag, None).unwrap();
+        // petgraph functions compile and run on the projection; without
+        // the self-loop the graph is acyclic.
+        let dag = &views[2];
+        let order = petgraph::algo::toposort(dag, None).unwrap();
         assert_eq!(order.len(), 4);
         assert!(
             petgraph::algo::toposort(&p, None).is_err(),
@@ -372,7 +399,7 @@ fn projection_keeps_the_multigraph_and_runs_petgraph() {
         );
         let scc = petgraph::algo::kosaraju_scc(&p);
         assert_eq!(scc.len(), 4);
-        let (flow, _) = petgraph::algo::dinics(&dag, a as u32, c as u32);
+        let (flow, _) = petgraph::algo::dinics(dag, a as u32, c as u32);
         assert_eq!(flow, 1.0 + 5.0, "a→c (1) and a→b→c (min(3 + 4, 5))");
         // Edge-type filter: with every type, the T edge joins.
         let all = project(
@@ -385,9 +412,9 @@ fn projection_keeps_the_multigraph_and_runs_petgraph() {
             Orientation::Natural,
         )
         .await;
-        assert_eq!(all.out.lock().unwrap().as_ref().unwrap().edge_ids.len(), 6);
+        assert_eq!(all.out.lock().unwrap().as_ref().unwrap().edge_count(), 6);
         // PageRank: the same output on u32 and usize indexes.
-        let outs = probe.ranks.lock().unwrap().clone();
+        let outs = std::mem::take(&mut *probe.ranks.lock().unwrap());
         assert_eq!(outs.len(), 2);
         assert_eq!(outs[0], outs[1]);
         db.close().await.unwrap();
@@ -395,25 +422,28 @@ fn projection_keeps_the_multigraph_and_runs_petgraph() {
 }
 
 /// `p` without its self-loops, rebuilt from its forward rows.
-fn drop_self_loops(p: &Projection<u32>) -> Projection<u32> {
-    let n = p.node_count();
-    let mut fwd = projection::Csr {
+fn drop_self_loops(p: &ram::Projection<u32>) -> ram::Projection<u32> {
+    let n = p.ids.len();
+    let mut fwd = ram::Csr {
         row: vec![0],
         col: Vec::new(),
     };
     let mut edges = Vec::new();
     let mut props = Vec::new();
     for v in 0..n {
-        for (t, slot) in p.out(v) {
+        for slot in p.fwd.row[v]..p.fwd.row[v + 1] {
+            let t = p.fwd.col[slot];
             if t as usize != v {
                 fwd.col.push(t);
                 edges.push((v, t as usize, fwd.col.len() - 1));
-                props.push(p.edge_props[0][slot]);
+                if let Some(w) = p.edge_props.first() {
+                    props.push(w[slot]);
+                }
             }
         }
         fwd.row.push(fwd.col.len());
     }
-    let mut rev = projection::Csr {
+    let mut rev = ram::Csr {
         row: vec![0],
         col: Vec::new(),
     };
@@ -425,13 +455,17 @@ fn drop_self_loops(p: &Projection<u32>) -> Projection<u32> {
         }
         rev.row.push(rev.col.len());
     }
-    Projection {
+    ram::Projection {
         ids: p.ids.clone(),
         fwd,
         rev,
         edge_ids: (0..edges.len() as u64).collect(),
         rev_slot,
-        edge_props: vec![props],
+        edge_props: if p.edge_props.is_empty() {
+            Vec::new()
+        } else {
+            vec![props]
+        },
         node_props: Vec::new(),
         edge_types: Vec::new(),
         labels: (Vec::new(), Vec::new()),
@@ -906,27 +940,64 @@ fn write_mode_and_signatures() {
         );
         db.close().await.unwrap();
 
-        // A write-back the memory cap refuses: big node records, and only
-        // a little more than the projection's first chunk left.
+        // A write-back with big node records and only a little more than the
+        // projection's first chunk left: its writes spill (FR-ALG-003,
+        // FR-LIM-007, rmp #87), so the statement succeeds; its large commit's
+        // minimum workspace (a cursor per spilled run) does not fit, so the
+        // commit fails with 51N72 and writes nothing (FR-LIM-008). With the
+        // memory free again, the same write-back commits. Until rmp #87 the
+        // statement itself failed with 51N72.
         let (_d, db, s) = new_db(CAP).await;
         let big = Value::string(&"x".repeat(20_000));
         let text = format!("INSERT {}", vec!["(:Heavy {s: $s})"; 20].join(", "));
         rows(&s, &text, param("s", big)).await.unwrap();
         let engine = db.engine_handle();
+        let acc = engine.accountant();
+        let scored = |s: &Session| {
+            let s = s.clone();
+            async move {
+                rows(
+                    &s,
+                    "MATCH (n:Heavy) WHERE n.pr IS NOT NULL RETURN count(*) AS c",
+                    Parameters::new(),
+                )
+                .await
+                .unwrap()[0][0]
+                    .clone()
+            }
+        };
         let mut taken = Vec::new();
         while let Ok(r) = engine.core().pool.reserve(64 << 10) {
             taken.push(r);
         }
         // 256 KiB free: the run's 128 KiB chunk fits, 20 × 20 KB of new
-        // records do not.
+        // records do not, so the write set spills.
         taken.truncate(taken.len() - 4);
         let t = s.begin(TransactionOptions::default()).await.unwrap();
-        let e = fails(&t, "CALL gds.pageRank.write($c)", param("c", w)).await;
+        let row = drain(
+            t.execute("CALL gds.pageRank.write($c)", param("c", w.clone()))
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(row[0][7], int(20), "nodePropertiesWritten");
+        let e = t.commit().await.unwrap_err();
         assert_eq!(e.code(), "51N72", "{e}");
-        let _ = t.rollback().await;
+        assert_eq!(scored(&s).await, int(0), "the failed commit wrote nothing");
+        assert!(acc.peak() <= acc.cap());
         drop(taken);
-        assert_eq!(count(&s).await, int(0));
-        let acc = engine.accountant();
+        let t = s.begin(TransactionOptions::default()).await.unwrap();
+        let row = drain(
+            t.execute("CALL gds.pageRank.write($c)", param("c", w))
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(row[0][7], int(20), "nodePropertiesWritten");
+        t.commit().await.unwrap();
+        assert_eq!(scored(&s).await, int(20), "every :Heavy node has its score");
         assert!(acc.peak() <= acc.cap());
         db.close().await.unwrap();
     });
@@ -949,7 +1020,7 @@ fn lab_zipf_projection_memory() {
         let engine = db.engine_handle();
         let before = engine.accountant().peak();
         let probe = project(&db, &s, Spec::default(), Orientation::Natural).await;
-        let bytes = probe.out.lock().unwrap().as_ref().unwrap().bytes();
+        let bytes = probe.out.lock().unwrap().as_ref().unwrap().disk_bytes();
         let heap = *probe.heap.lock().unwrap();
         let reserved = *probe.reserved.lock().unwrap();
         let pool = *probe.pool.lock().unwrap();
@@ -1013,4 +1084,401 @@ async fn fails(t: &crate::Transaction, gql: &str, params: Parameters) -> Error {
         Err(e) => e,
         Ok(st) => drain(st).await.expect_err("the statement fails"),
     }
+}
+
+/// Loads a seeded graph of the laboratory generator (`n` nodes, `m`
+/// edges with `weight`, uniform ends, self-loops and parallel edges) into
+/// `s`'s database by the fast load.
+async fn load_lab(s: &Session, seed: u64, n: usize, m: usize) {
+    let files = tempfile::tempdir().expect("a directory for the CSV files");
+    let g = crate::lab::generator::power_law(seed, n, m, false, true);
+    crate::lab::generator::write_oracle(files.path(), &g);
+    crate::lab::generator::load_oracle(s, files.path()).await;
+}
+
+/// A seeded random multigraph in `s` (rmp #93 acceptance): `n` nodes with
+/// labels `A`, `B`, both or none, a numeric, non-numeric or missing `k`,
+/// a vector `v` (a list of floats, a number or missing); `m` edges of types `R` and
+/// `T` between random ends, with parallel edges and self-loops, and
+/// properties `w` (numeric or missing) and `x` (numeric or a string).
+async fn random_multigraph(s: &Session, seed: u64, n: usize, m: usize) {
+    use rand::{Rng, SeedableRng};
+    let mut r = rand::rngs::ChaCha8Rng::seed_from_u64(seed);
+    let mut parts = Vec::new();
+    let mut ps = Parameters::new();
+    for i in 0..n {
+        let label = ["", ":A", ":B", ":A&B"][(r.next_u64() % 4) as usize];
+        let k = match r.next_u64() % 4 {
+            0 => String::new(),
+            1 => ", k: 'text'".to_string(),
+            2 => format!(", k: {}", r.next_u64() % 100),
+            _ => format!(", k: {:e}", (r.next_u64() % 1000) as f64 / 8.0),
+        };
+        let v = match r.next_u64() % 3 {
+            0 => String::new(),
+            1 => format!(", v: {:e}", (r.next_u64() % 50) as f64 / 4.0),
+            _ => {
+                ps.insert(
+                    format!("v{i}"),
+                    Value::List(
+                        vec![
+                            Value::Float((r.next_u64() % 50) as f64 / 4.0),
+                            Value::Float((r.next_u64() % 9) as f64),
+                        ]
+                        .into(),
+                    ),
+                );
+                format!(", v: $v{i}")
+            }
+        };
+        parts.push(format!("(n{i}{label} {{uid: {i}{k}{v}}})"));
+    }
+    let mut made = 0;
+    while made < m {
+        let a = (r.next_u64() % n as u64) as usize;
+        let b = if r.next_u64() % 10 == 0 {
+            a
+        } else {
+            (r.next_u64() % n as u64) as usize
+        };
+        let t = if r.next_u64() % 3 == 0 { "T" } else { "R" };
+        let w = if r.next_u64() % 5 == 0 {
+            String::new()
+        } else {
+            format!("w: {:e}, ", (r.next_u64() % 16) as f64 / 4.0)
+        };
+        let x = if r.next_u64() % 4 == 0 {
+            "'s'".to_string()
+        } else {
+            format!("{}", r.next_u64() % 7)
+        };
+        // One edge in six gets a parallel twin.
+        let copies = if r.next_u64() % 6 == 0 { 2 } else { 1 };
+        for _ in 0..copies {
+            parts.push(format!("(n{a})-[:{t} {{{w}x: {x}}}]->(n{b})"));
+            made += 1;
+        }
+    }
+    let gql = format!("INSERT {}", parts.join(", "));
+    rows(s, &gql, ps)
+        .await
+        .unwrap_or_else(|e| panic!("{gql}: {e}"));
+}
+
+/// rmp #93: on seeded random multigraphs (labels, types, parallel edges,
+/// self-loops, edge and node properties, vectors), every array of the
+/// disk projection equals the array of the in-memory builder of commit
+/// `57c9f23`, under every orientation and label, type and property
+/// selection ([`project`] compares them).
+#[test]
+fn disk_arrays_equal_the_in_memory_builder_on_random_graphs() {
+    current(async {
+        for seed in [5u64, 6, 7] {
+            let (_d, db, s) = new_db(CAP).await;
+            random_multigraph(&s, seed, 40, 120).await;
+            let specs = [
+                Spec {
+                    edge_props: vec!["w".into(), "x".into()],
+                    node_props: vec!["k".into()],
+                    vector_props: vec!["v".into()],
+                    edge_types: true,
+                    node_labels: true,
+                    ..Spec::default()
+                },
+                Spec {
+                    labels: Some(vec!["A".into()]),
+                    types: Some(vec!["R".into()]),
+                    edge_props: vec!["w".into()],
+                    node_props: vec!["k".into(), "v".into()],
+                    ..Spec::default()
+                },
+                Spec {
+                    labels: Some(vec!["B".into(), "Z".into()]),
+                    types: Some(vec!["T".into(), "Z".into()]),
+                    ..Spec::default()
+                },
+                Spec {
+                    labels: Some(vec!["Z".into()]),
+                    ..Spec::default()
+                },
+            ];
+            for spec in specs {
+                for o in [
+                    Orientation::Natural,
+                    Orientation::Reverse,
+                    Orientation::Undirected,
+                ] {
+                    project(&db, &s, spec.clone(), o).await;
+                }
+            }
+            db.close().await.unwrap();
+        }
+    });
+}
+
+/// rmp #93: the projection build's heap does not grow with the edges: at
+/// a fixed node count, `m` and `4m` edges give the same heap peak within
+/// one block (allocation counter, on the warm build, whose pages are
+/// cached, so that the pool's own growth is left out), every sort
+/// spilling past an operator quota of 64 KiB.
+#[test]
+fn projection_heap_does_not_grow_with_the_edges() {
+    current(async {
+        let mut peaks = Vec::new();
+        for m in [24_000usize, 96_000] {
+            let (_d, db, s) = new_db(CAP).await;
+            *db.engine_handle()
+                .core()
+                .spill_quota_override
+                .lock()
+                .unwrap() = Some(64 << 10);
+            load_lab(&s, 3, 300, m).await;
+            let spec = Spec {
+                edge_props: vec!["weight".into()],
+                ..Spec::default()
+            };
+            let p = project(&db, &s, spec, Orientation::Natural).await;
+            assert_eq!(
+                p.out.lock().unwrap().as_ref().unwrap().edge_count(),
+                m,
+                "every edge projected"
+            );
+            // The pool's frames for the pages the scans read are charged by
+            // the pool itself and grow with the data, not with the build.
+            peaks.push(
+                p.heap
+                    .lock()
+                    .unwrap()
+                    .saturating_sub(*p.pool.lock().unwrap()),
+            );
+            db.close().await.unwrap();
+        }
+        eprintln!(
+            "rmp #93: build heap peak {} B at m, {} B at 4m",
+            peaks[0], peaks[1]
+        );
+        assert!(
+            peaks[1] <= peaks[0] + crate::storage::spill::BLOCK as u64,
+            "the build's heap grew with the edges: {peaks:?}"
+        );
+    });
+}
+
+/// rmp #93: a read failure of the projection in the middle of a run (the
+/// fault storage fails one positioned read) fails the statement: the
+/// stream returns no row, the write mode writes nothing, and `tmp/` is
+/// empty afterwards.
+#[test]
+fn a_read_failure_mid_run_fails_the_statement() {
+    use crate::storage::Storage;
+    use crate::storage::fault::{Fault, FaultStorage, Kind};
+    current(async {
+        let dir = graph_dir();
+        let fault = Arc::new(FaultStorage::new(Box::new(crate::storage::FsStorage)));
+        fault.skip_device_sync();
+        let db = Database::create(
+            dir.path(),
+            fault.clone(),
+            CAP,
+            OWNER,
+            Options::new(Arc::new(AllowAll)),
+        )
+        .await
+        .expect("create");
+        let s = db.session(OWNER, None, None).await.expect("session");
+        load_lab(&s, 4, 500, 1500).await;
+        let iterations = || record(&[("maxIterations", int(20)), ("tolerance", Value::Float(0.0))]);
+        let stream = || ("CALL gds.pageRank.stream($c)", param("c", iterations()));
+        let write = || {
+            (
+                "CALL gds.pageRank.write($c)",
+                param("c", with(&iterations(), "writeProperty", txt("pr"))),
+            )
+        };
+        // A successful run, its reads counted; the next run fails at the
+        // read half-way through, inside the iterations (the build reads a
+        // few hundred blocks, the 20 iterations tens of thousands).
+        let (gql, ps) = stream();
+        rows(&s, gql, ps.clone()).await.unwrap();
+        let before = fault.count(Kind::ReadAt);
+        assert_eq!(rows(&s, gql, ps).await.unwrap().len(), 500);
+        let per_run = fault.count(Kind::ReadAt) - before;
+        assert!(per_run > 1000, "{per_run} reads per run");
+        for (gql, ps) in [stream(), write()] {
+            fault.fail_nth(
+                Kind::ReadAt,
+                fault.count(Kind::ReadAt) + per_run / 2,
+                Fault::Eio,
+            );
+            let got = rows(&s, gql, ps).await;
+            assert!(got.is_err(), "{gql}: {} rows", got.map_or(0, |r| r.len()));
+            assert!(
+                fault
+                    .list(&dir.path().join(crate::storage::spill::TMP))
+                    .unwrap()
+                    .is_empty(),
+                "{gql}: tmp/ is empty"
+            );
+        }
+        let written = rows(
+            &s,
+            "MATCH (n) WHERE n.pr IS NOT NULL RETURN count(*)",
+            Parameters::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(written[0][0], int(0), "no write-back");
+        db.close().await.unwrap();
+    });
+}
+
+/// rmp #95: when the memory refuses per-worker state for `concurrency`
+/// workers, the run goes on with fewer (down to one) and returns the rows
+/// of an unrestricted run at `concurrency` 4. Betweenness keeps
+/// `49 n` bytes per worker; the transaction limit is lowered step by step
+/// until a run succeeds with fewer than four workers.
+#[test]
+fn worker_reduction_keeps_the_results() {
+    current(async {
+        let (_d, db, s) = new_db(CAP).await;
+        load_lab(&s, 5, 6000, 6000).await;
+        let gql = "CALL gds.betweenness.stream($c)";
+        let ps = |c: i64| {
+            param(
+                "c",
+                record(&[
+                    ("concurrency", int(c)),
+                    ("samplingSize", int(8)),
+                    ("samplingSeed", int(3)),
+                ]),
+            )
+        };
+        let key = probe_key(&db);
+        probe::take(&key);
+        // The unrestricted rows at `concurrency` 4 (the acceptance's
+        // reference); the restricted runs ask for 8 workers, so that one
+        // worker fewer frees more than the CALL operator's own charge for
+        // the 6 000 rows (TS-20).
+        let free = rows(&s, gql, ps(4)).await.unwrap();
+        assert_eq!(probe::take(&key), Some(4));
+        let mut reduced = None;
+        let mut limit: u64 = 6 << 20;
+        while limit > 64 << 10 {
+            let mut limits = s.limits();
+            limits.memory = Some(limit);
+            s.set_limits(limits);
+            let got = rows(&s, gql, ps(8)).await;
+            let workers = probe::take(&key);
+            eprintln!(
+                "limit {limit} B: {:?}, {workers:?} worker(s)",
+                got.as_ref().map(Vec::len).map_err(crate::Error::code)
+            );
+            if let Ok(got) = got
+                && workers.is_some_and(|w| w < 8)
+            {
+                assert_eq!(first_difference(&free, &got), None, "limit {limit} B");
+                reduced = Some((limit, workers));
+            }
+            limit = limit * 15 / 16;
+        }
+        let mut limits = s.limits();
+        limits.memory = None;
+        s.set_limits(limits);
+        let (limit, workers) = reduced.expect("a limit at which fewer workers ran");
+        eprintln!("rmp #95: {workers:?} worker(s) under a {limit} B limit, rows unchanged");
+        db.close().await.unwrap();
+    });
+}
+
+/// rmp #94: a sample of entries of each class runs under a transaction
+/// memory limit smaller than the projection's arrays on disk and returns
+/// the rows of the unrestricted run; a class-C entry whose bound exceeds
+/// the limit fails with the memory error before computing (rmp #95).
+#[test]
+fn a_sample_of_each_class_runs_under_a_limit_below_the_projection() {
+    current(async {
+        let (_d, db, s) = new_db(CAP).await;
+        let (n, m) = (4000u64, 80_000u64);
+        load_lab(&s, 9, n as usize, m as usize).await;
+        // The weighted projection's arrays: ids and two row arrays (8 B),
+        // forward and reverse targets (4 B), edge ids and `rev_slot` (8 B),
+        // the weight in both orders (8 B).
+        let disk = 8 * n + 2 * 8 * (n + 1) + 2 * 4 * m + 2 * 8 * m + 2 * 8 * m;
+        // The limit holds the fixed reservations of a run (the build's two
+        // sort workspaces, the output spool and the run's own chunk, 128
+        // KiB each, TS-20 Memory), one worker's state, and the CALL
+        // operator's charge for the rows it passes on (TS-20).
+        let limit: u64 = 2 << 20;
+        assert!(disk > limit, "{disk} B on disk, limit {limit} B");
+        let node = |uid: i64| {
+            let s = &s;
+            async move {
+                rows(
+                    s,
+                    "MATCH (n) WHERE n.uid = $u RETURN n",
+                    param("u", int(uid)),
+                )
+                .await
+                .unwrap()[0][0]
+                    .clone()
+            }
+        };
+        let (a, b) = (node(1).await, node(2).await);
+        let pair = |f: &str| {
+            let mut ps = Parameters::new();
+            ps.insert("a".into(), a.clone());
+            ps.insert("b".into(), b.clone());
+            ps.insert("c".into(), empty());
+            (format!("CALL {f}($a, $b, $c)"), ps)
+        };
+        let call = |f: &str, c: Value| (format!("CALL {f}($c)"), param("c", c));
+        let calls = [
+            ("A* 112", pair("gds.linkprediction.adamicAdar")),
+            ("A* 114", pair("gds.linkprediction.preferentialAttachment")),
+            (
+                "B 042",
+                call(
+                    "gds.pageRank.stream",
+                    record(&[("relationshipWeightProperty", txt("weight"))]),
+                ),
+            ),
+            ("B 083", call("gds.wcc.stream", empty())),
+            (
+                "B* 035",
+                call(
+                    "gds.betweenness.stream",
+                    record(&[("samplingSize", int(10)), ("samplingSeed", int(1))]),
+                ),
+            ),
+            ("B* 061", call("gds.louvain.stream", empty())),
+            ("B* 120", call("gds.triangleCount.stream", empty())),
+            ("B* 090", call("gds.articulationPoints.stream", empty())),
+        ];
+        for (what, (gql, ps)) in &calls {
+            let free = rows(&s, gql, ps.clone()).await.unwrap();
+            let mut limits = s.limits();
+            limits.memory = Some(limit);
+            s.set_limits(limits);
+            let got = rows(&s, gql, ps.clone()).await;
+            limits.memory = None;
+            s.set_limits(limits);
+            let got = got.unwrap_or_else(|e| panic!("{what} under {limit} B: {e}"));
+            assert_eq!(first_difference(&free, &got), None, "{what}");
+        }
+        // Class C: the Laplacian's n² matrix (128 MB) is refused at once.
+        let mut limits = s.limits();
+        limits.memory = Some(limit);
+        s.set_limits(limits);
+        let e = rows(
+            &s,
+            "CALL gds.laplacianMatrix.stream($c)",
+            param("c", empty()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.code(), "51N73", "{e}");
+        limits.memory = None;
+        s.set_limits(limits);
+        db.close().await.unwrap();
+    });
 }

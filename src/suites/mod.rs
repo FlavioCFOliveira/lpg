@@ -18,6 +18,7 @@ use std::path::PathBuf;
 
 mod fault;
 mod kill;
+mod ram_bound;
 
 /// The directories a suite runs in, each with the file system that holds
 /// it, and whether the run is the full one: the lab directories when set,
@@ -88,24 +89,35 @@ fn mount_of(dir: &std::path::Path) -> (String, String) {
 }
 
 /// The crash oracle of the garbage collector (TS-14, audit Round A N3):
-/// once the reopened database's seed scan has run, a pass with no snapshot
-/// open leaves no entry of any live tree with a delete stamp at or below
-/// its horizon. Entries the seed scan missed would stay forever, since the
-/// commit queues that found them were lost with the process.
+/// on the reopened database, a pass with no snapshot open leaves no entry
+/// of any live tree with a delete stamp at or below its horizon, version
+/// entries (TS-06) included, and leaves the garbage tree without an entry
+/// at or below it. An entry without its garbage entry would stay forever,
+/// since nothing scans the trees for garbage (TS-14 Garbage tree).
 ///
 /// # Panics
 ///
-/// If the seed scan does not succeed within
-/// [`crate::test_support::WAIT_BOUND`], the pass fails, or an entry keeps
-/// a collectable delete stamp.
+/// If the pass fails, an entry keeps a collectable delete stamp or the
+/// garbage tree keeps a collectable entry.
 fn assert_stamps_collected(e: &crate::storage::engine::Engine, what: &str) {
-    use crate::storage::btree::{DIRECTORY, Tree, decode_directory_entry};
-    use crate::sync::atomic::Ordering;
-    crate::test_support::wait_until(&format!("{what}: the seed scan"), || {
-        !e.core().mvcc.unseeded.load(Ordering::SeqCst)
-    });
+    use crate::storage::btree::{DIRECTORY, Tree, decode_directory_entry, decode_garbage_key};
     let pass = crate::tx::gc::pass(e.core()).unwrap_or_else(|err| panic!("{what}: pass: {err}"));
     let store = e.store();
+    let garbage = store
+        .trees
+        .garbage()
+        .expect("the garbage tree is known after open");
+    store
+        .scan_prefix(garbage, b"", |k, _| {
+            let d = decode_garbage_key(k).map_or(0, |(d, _, _)| d);
+            assert!(
+                d > pass.horizon,
+                "{what}: garbage entry {k:?} at or below the horizon {}",
+                pass.horizon
+            );
+            true
+        })
+        .unwrap();
     let mut trees = Vec::new();
     store
         .scan_prefix(DIRECTORY, b"", |k, v| {
@@ -117,7 +129,7 @@ fn assert_stamps_collected(e: &crate::storage::engine::Engine, what: &str) {
         .unwrap();
     for t in trees {
         store
-            .scan_prefix_stamped(t, b"", |k, _, st| {
+            .scan_prefix_all(t, b"", |k, _, st| {
                 assert!(
                     st.deleted == 0 || st.deleted > pass.horizon,
                     "{what}: tree {} key {k:?} keeps delete stamp {} at or below the horizon {}",
@@ -188,7 +200,7 @@ fn assert_no_stamp_above(e: &crate::storage::engine::Engine, what: &str) {
         .unwrap();
     for t in trees {
         store
-            .scan_prefix_stamped(t, b"", |k, _, st| {
+            .scan_prefix_all(t, b"", |k, _, st| {
                 assert!(
                     st.created <= ts && st.deleted <= ts,
                     "{what}: tree {} key {k:?} stamped {st:?}, above the recovered commit_ts {ts}",
@@ -207,7 +219,9 @@ fn assert_no_stamp_above(e: &crate::storage::engine::Engine, what: &str) {
 
 /// Starts the index builds [`open_held`] held and waits for each; every
 /// index is then ONLINE, so the integrity check compares it with the data
-/// (TS-12). Returns the identifiers of the indexes.
+/// (TS-12). Returns the identifiers of the indexes the workload created:
+/// every index but the lookup indexes, which `create` and every graph
+/// creation add by default (TS-18); no workload creates a lookup index.
 ///
 /// # Panics
 ///
@@ -215,15 +229,15 @@ fn assert_no_stamp_above(e: &crate::storage::engine::Engine, what: &str) {
 fn finish_builds(e: &crate::storage::engine::Engine, what: &str) -> Vec<u64> {
     use crate::index::State;
     crate::index::restart_builds(e).unwrap_or_else(|x| panic!("{what}: restart builds: {x}"));
-    let ids: Vec<u64> = e
+    let defs: Vec<(u64, crate::index::SchemaKind)> = e
         .core()
         .catalog
         .schema()
         .values()
         .filter(|d| d.kind.is_index())
-        .map(|d| d.id)
+        .map(|d| (d.id, d.kind))
         .collect();
-    for &id in &ids {
+    for &(id, _) in &defs {
         e.wait_index(id)
             .unwrap_or_else(|x| panic!("{what}: build of index {id}: {x}"));
         assert_eq!(
@@ -232,5 +246,8 @@ fn finish_builds(e: &crate::storage::engine::Engine, what: &str) -> Vec<u64> {
             "{what}: index {id}"
         );
     }
-    ids
+    defs.into_iter()
+        .filter(|&(_, kind)| kind != crate::index::SchemaKind::Lookup)
+        .map(|(id, _)| id)
+        .collect()
 }

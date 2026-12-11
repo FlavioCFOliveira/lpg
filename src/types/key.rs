@@ -50,8 +50,10 @@ fn put_i128(out: &mut Vec<u8>, v: i128) {
     out.extend_from_slice(&((v as u128) ^ (1 << 127)).to_be_bytes());
 }
 
-/// `b` escaped and terminated (module documentation).
-fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
+/// `b` escaped and terminated (module documentation). The catalog's name
+/// keys use it too, so that they are prefix-free (TS-17, format version
+/// 2).
+pub(crate) fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {
     for &x in b {
         out.push(x);
         if x == 0 {
@@ -230,4 +232,20 @@ pub(crate) fn encode_all(values: &[Value]) -> Vec<u8> {
         encode(v, &mut out);
     }
     out
+}
+
+/// Appends the sort key of `v` for `ORDER BY` (TS-20 Sort): its key
+/// encoding, with every byte complemented for a descending key. The
+/// encodings are self-delimiting, hence prefix-free: two distinct
+/// encodings first differ at a position inside both, and complementing
+/// reverses that byte comparison, so the bytes of a descending key order
+/// as `crate::query::expr::sort_cmp` with `descending` set.
+pub(crate) fn encode_order(v: &Value, descending: bool, out: &mut Vec<u8>) {
+    let start = out.len();
+    encode(v, out);
+    if descending {
+        for b in &mut out[start..] {
+            *b = !*b;
+        }
+    }
 }

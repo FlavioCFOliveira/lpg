@@ -8,7 +8,7 @@
 //!
 //! | Key | Value | Stamps |
 //! |---|---|---|
-//! | `0x01`, parent id (8, big-endian), name (UTF-8) | kind (1), object id (8, LE), owner length (varint), owner, definition | stamped |
+//! | `0x01`, parent id (8, big-endian), escaped name | kind (1), object id (8, LE), owner length (varint), owner, definition | stamped |
 //! | `0x02`, object id (8, big-endian) | parent id (8, LE), name | stamped |
 //! | `0x03`, token kind (1), name | token id (8, LE) | none |
 //! | `0x04`, token id (8, big-endian) | token kind (1), name | none |
@@ -22,6 +22,14 @@
 //! (FR-CAT-001). Directory nesting is bounded only by the key size: each
 //! name entry holds one name, at most [`MAX_NAME`] bytes (BR-GQL-002 item
 //! IL020, user decision 2026-10-07).
+//!
+//! **Escaped names** (format version 2; TS-17, design D1). The name in a
+//! name key is the UTF-8 bytes with 0x00 written as 0x00 0xFF and ended by
+//! 0x00 0x00, the string escape of the index key encoding
+//! ([`crate::types::key`]). Name keys are then prefix-free ("ab" is no
+//! longer a prefix of "abc"), so a version entry, its base key and 8 more
+//! bytes, sorts before every other name key (TS-06 Version entries). The
+//! escape keeps the order of names: a proper prefix still sorts first.
 //!
 //! **Definitions.** A graph's: its node, edge and adjacency tree
 //! identifiers and its graph type's object identifier (0 for none), each 8
@@ -93,6 +101,7 @@ use crate::storage::datafile::Bootstrap;
 use crate::storage::engine::{Core, Engine};
 use crate::storage::error::{Error, Missing, Result};
 use crate::storage::graph::Graph;
+use crate::storage::memory::Reservation;
 use crate::sync::{Mutex, MutexGuard, PoisonError, RwLock};
 use crate::tx::Transaction;
 use crate::tx::commit::Ids;
@@ -104,17 +113,34 @@ pub(crate) const CATALOG_TREE: u64 = 1;
 pub(crate) const STATS_TREE: u64 = 2;
 /// The node, edge and adjacency trees of the default graph.
 pub(crate) const DEFAULT_GRAPH_TREES: [u64; 3] = [3, 4, 5];
-/// The trees `create` writes: catalog, statistics, the default graph's.
+/// The garbage tree's identifier, reserved by `create` in format version 2
+/// (TS-05 Create; TS-14 Garbage collection; its use is rmp #80).
+pub(crate) const GARBAGE_TREE: u64 = 6;
+/// The default graph's degree tree, created by `create` in format
+/// version 2 and named by the default graph's definition (TS-17 Degree
+/// tree).
+pub(crate) const DEFAULT_DEGREE_TREE: u64 = 7;
+/// The trees of the default graph's node-label and edge-type lookup
+/// indexes, created by `create` in format version 2 (TS-18 Default lookup
+/// indexes, rmp #82).
+pub(crate) const DEFAULT_LOOKUP_TREES: [u64; 2] = [8, 9];
+/// The catalog object identifiers of the default graph's node-label and
+/// edge-type lookup indexes (TS-17 Creation, TS-18 Default lookup
+/// indexes).
+pub(crate) const DEFAULT_LOOKUP_IDS: [u64; 2] = [3, 4];
+/// The trees `create` writes: catalog, statistics, the default graph's,
+/// and the four reserved above.
 #[cfg(test)]
-pub(crate) const CREATED_TREES: u64 = 5;
+pub(crate) const CREATED_TREES: u64 = 9;
 /// The root directory: the parent of top-level objects. It has no entry.
 pub(crate) const ROOT: u64 = 0;
 /// The default schema's object identifier (FR-DB-005).
 pub(crate) const DEFAULT_SCHEMA_ID: u64 = 1;
 /// The default graph's object identifier (FR-DB-005).
 pub(crate) const DEFAULT_GRAPH_ID: u64 = 2;
-/// The next catalog-object identifier after create.
-pub(crate) const FIRST_OBJECT_ID: u64 = 3;
+/// The next catalog-object identifier after create: above the default
+/// schema, the default graph and its two lookup indexes.
+pub(crate) const FIRST_OBJECT_ID: u64 = 5;
 /// The default schema's name (user decision 2026-10-08, rmp #31): GQL
 /// fixes no name; PostgreSQL names its default schema `public`.
 pub(crate) const DEFAULT_SCHEMA: &str = "public";
@@ -122,9 +148,15 @@ pub(crate) const DEFAULT_SCHEMA: &str = "public";
 /// `/public/lpg` (user decision 2026-10-08, rmp #31): named after the
 /// product, as Neo4j and Memgraph name their default database.
 pub(crate) const DEFAULT_GRAPH: &str = "lpg";
-/// The longest name, in bytes: a name key is the kind byte, the parent
-/// identifier and the name, at most 1 024 bytes (TS-05 Key size).
-pub(crate) const MAX_NAME: usize = 1024 - 9;
+/// The longest name, in bytes, each 0x00 byte counted twice: a name key is
+/// the kind byte, the parent identifier and the escaped name with its
+/// 2-byte terminator, at most 1 000 bytes, the stamped-key limit (TS-05
+/// Key size, format version 2).
+pub(crate) const MAX_NAME: usize = crate::storage::btree::MAX_STAMPED_KEY - 9 - 2;
+/// The longest token name, in bytes: a token key is the kind byte, the
+/// token kind and the name; token entries are unstamped (TS-17 Tokens),
+/// so the 1 024-byte limit applies. The value is that of format version 1.
+const MAX_TOKEN_NAME: usize = 1014;
 /// The longest owner principal, in bytes: it lies in the name entry's
 /// value, which `create` writes into one leaf.
 pub(crate) const MAX_OWNER: usize = 1024;
@@ -170,6 +202,8 @@ pub(crate) struct GraphDef {
     pub(crate) adj: u64,
     /// The graph type's object identifier, 0 for none.
     pub(crate) graph_type: u64,
+    /// The degree tree's identifier (TS-17 Degree tree).
+    pub(crate) degree: u64,
 }
 
 /// What an object's entry defines.
@@ -200,13 +234,42 @@ pub(crate) struct Object {
     pub(crate) definition: Definition,
 }
 
-/// The name key of `name` in `parent`.
+/// The name key of `name` in `parent`, with the name escaped (module
+/// documentation, "Escaped names").
 pub(crate) fn name_key(parent: u64, name: &str) -> Vec<u8> {
-    let mut k = Vec::with_capacity(9 + name.len());
+    let mut k = Vec::with_capacity(9 + name_len(name) + 2);
     k.push(NAME);
     k.extend_from_slice(&parent.to_be_bytes());
-    k.extend_from_slice(name.as_bytes());
+    crate::types::key::put_bytes(&mut k, name.as_bytes());
     k
+}
+
+/// The length of `name` as [`MAX_NAME`] counts it: its bytes, each 0x00
+/// counted twice, as the escape writes it.
+fn name_len(name: &str) -> usize {
+    name.len() + name.bytes().filter(|&b| b == 0).count()
+}
+
+/// The name an escaped name `b` holds, or `None` unless `b` is exactly one
+/// escaped name and its terminator.
+fn unescape_name(b: &[u8]) -> Option<String> {
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != 0 {
+            out.push(b[i]);
+            i += 1;
+            continue;
+        }
+        match *b.get(i + 1)? {
+            0xFF => out.push(0),
+            0 if i + 2 == b.len() => return String::from_utf8(out).ok(),
+            _ => return None,
+        }
+        i += 2;
+    }
+    // No terminator.
+    None
 }
 
 /// The prefix of the name keys of `parent`'s children.
@@ -235,7 +298,7 @@ fn encode_object(o: &Object) -> Vec<u8> {
         Definition::None => {}
         Definition::GraphType(d) => v.extend_from_slice(d),
         Definition::Graph(g) => {
-            for x in [g.nodes, g.edges, g.adj, g.graph_type] {
+            for x in [g.nodes, g.edges, g.adj, g.graph_type, g.degree] {
                 v.extend_from_slice(&x.to_le_bytes());
             }
         }
@@ -253,7 +316,7 @@ fn decode_object(key: &[u8], value: &[u8]) -> Option<Object> {
         return None;
     }
     let parent = u64::from_be_bytes(key[1..9].try_into().ok()?);
-    let name = String::from_utf8(key[9..].to_vec()).ok()?;
+    let name = unescape_name(&key[9..])?;
     let kind = Kind::from_byte(*value.first()?)?;
     let id = le(value.get(1..9)?)?;
     let mut at = 9;
@@ -277,11 +340,12 @@ fn decode_object(key: &[u8], value: &[u8]) -> Option<Object> {
     let definition = match kind {
         Kind::Directory | Kind::Schema if rest.is_empty() => Definition::None,
         Kind::GraphType => Definition::GraphType(rest.to_vec()),
-        Kind::Graph if rest.len() == 32 => Definition::Graph(GraphDef {
+        Kind::Graph if rest.len() == 40 => Definition::Graph(GraphDef {
             nodes: le(&rest[0..8])?,
             edges: le(&rest[8..16])?,
             adj: le(&rest[16..24])?,
             graph_type: le(&rest[24..32])?,
+            degree: le(&rest[32..40])?,
         }),
         _ => return None,
     };
@@ -311,9 +375,13 @@ pub(crate) type TreeEntries = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// The catalog entries and the trees that `create` writes into `data-1`
 /// (TS-17 Creation): the catalog tree with the default schema and default
-/// graph, owned by `owner`; the empty statistics tree; the default graph's
-/// empty node, edge and adjacency trees. Tree `i` of the result is tree
-/// `i + 1`.
+/// graph, owned by `owner`, and the default graph's two lookup-index
+/// definitions, ONLINE ([`DEFAULT_LOOKUP_IDS`]); the empty statistics
+/// tree; the default graph's empty node, edge and adjacency trees; and the
+/// empty trees whose identifiers format version 2 fixes: the garbage tree,
+/// the default graph's degree tree and its two lookup-index trees
+/// ([`GARBAGE_TREE`], [`DEFAULT_DEGREE_TREE`], [`DEFAULT_LOOKUP_TREES`]).
+/// Tree `i` of the result is tree `i + 1`.
 ///
 /// # Errors
 ///
@@ -346,6 +414,7 @@ pub(crate) fn bootstrap(owner: &str) -> Result<Vec<(Keys, TreeEntries)>> {
                 edges,
                 adj,
                 graph_type: 0,
+                degree: DEFAULT_DEGREE_TREE,
             }),
         },
     ];
@@ -354,6 +423,11 @@ pub(crate) fn bootstrap(owner: &str) -> Result<Vec<(Keys, TreeEntries)>> {
         entries.push((name_key(o.parent, &o.name), encode_object(o)));
         entries.push((reverse_key(o.id).to_vec(), reverse_value(o.parent, &o.name)));
     }
+    for d in
+        crate::index::default_lookups(DEFAULT_GRAPH_ID, DEFAULT_LOOKUP_IDS, DEFAULT_LOOKUP_TREES)
+    {
+        entries.push((crate::index::schema_key(d.graph, d.id).to_vec(), d.encode()));
+    }
     entries.sort();
     Ok(vec![
         (Keys::Prefix, entries),
@@ -361,6 +435,11 @@ pub(crate) fn bootstrap(owner: &str) -> Result<Vec<(Keys, TreeEntries)>> {
         (Keys::Prefix, Vec::new()),
         (Keys::Prefix, Vec::new()),
         (Keys::Fields, Vec::new()),
+        // Format version 2: trees 6 to 9.
+        (Keys::Prefix, Vec::new()),
+        (Keys::Prefix, Vec::new()),
+        (Keys::Prefix, Vec::new()),
+        (Keys::Prefix, Vec::new()),
     ])
 }
 
@@ -518,6 +597,126 @@ impl Tokens {
 }
 
 // ---------------------------------------------------------------------------
+// Memory charges (TS-08 Caches, design D13).
+
+/// Bytes charged for one token besides its name, which both maps hold:
+/// the two `HashMap` buckets of 40 bytes each with their control bytes, at
+/// the lowest load after a table doubles (7/16), and the old and the new
+/// table of one map while it grows. `catalog::tests` measures the heap of
+/// [`Tokens`] against this charge.
+pub(crate) const TOKEN_ENTRY: u64 = 256;
+/// Bytes charged for one catalog object besides its name, owner and graph
+/// type bytes: an `Object` and its key (128 bytes) in a `BTreeMap` leaf of
+/// 11 slots at its lowest fill of 5 entries, with the inner nodes.
+pub(crate) const OBJECT_ENTRY: u64 = 384;
+/// Bytes charged for one index or constraint definition besides its
+/// property list, on the same rule as [`OBJECT_ENTRY`].
+pub(crate) const DEF_ENTRY: u64 = 256;
+/// Bytes charged once for the maps themselves: the first node of each
+/// `BTreeMap` (objects, definitions, the statistics counts and their saved
+/// copy) and the empty token tables.
+pub(crate) const CHARGE_BASE: u64 = 4096;
+
+/// The bytes charged for token `name` (both maps hold the name).
+pub(crate) fn token_bytes(name: &str) -> u64 {
+    TOKEN_ENTRY + 2 * name.len() as u64
+}
+
+/// The bytes charged for object `o`.
+pub(crate) fn object_bytes(o: &Object) -> u64 {
+    let def = match &o.definition {
+        Definition::GraphType(b) => b.len() as u64,
+        Definition::None | Definition::Graph(_) => 0,
+    };
+    OBJECT_ENTRY + o.name.len() as u64 + o.owner.len() as u64 + def
+}
+
+/// The bytes charged for definition `d`.
+pub(crate) fn def_bytes(d: &SchemaDef) -> u64 {
+    DEF_ENTRY + 8 * d.props.len() as u64
+}
+
+/// The memory the resident catalog structures are charged: the catalog
+/// cache, the definitions, the token maps and the statistics map (TS-08
+/// Caches, design D13).
+///
+/// Every change that can grow them first reserves an upper bound of its
+/// growth from the pool ([`crate::storage::pool::Pool::reserve`], which
+/// evicts pages first), where a refusal can still fail the operation with
+/// nothing changed: a token's creation before its commit, a commit's
+/// effects before its pages change ([`Effects::of`]), a statistics save
+/// before its batch and a distinct-key recount before it is recorded.
+/// After the change, [`Charged::settle`] adds that grant to the held
+/// reservation, adds the change's exact bytes to the footprint and gives
+/// back what the reservation holds beyond it. Open charges the loaded
+/// structures once ([`open`]). DataFusion resizes a consumer's reservation
+/// the same way, growing it fallibly before the memory is used and
+/// shrinking it after (`MemoryReservation::try_grow`, `shrink`, R-DF @
+/// `7a36ea4` `datafusion/execution/src/memory_pool/mod.rs:404, 471`);
+/// DuckDB reserves non-buffer memory from its buffer pool, evicting first
+/// (R-DUCK @ `7d751a9` `src/storage/standard_buffer_manager.cpp:136-147`).
+/// PostgreSQL keeps its catalog caches in their own memory context
+/// (`CacheMemoryContext`, R-PG @ `71e406c`
+/// `src/backend/utils/cache/catcache.c:726-737`), which counts them
+/// (`MemoryContextMemAllocated`, `src/backend/utils/mmgr/mcxt.c:815`) but
+/// caps nothing.
+#[derive(Debug, Default)]
+pub(crate) struct Charged {
+    state: Mutex<ChargeState>,
+}
+
+#[derive(Debug, Default)]
+struct ChargeState {
+    /// The reservation held for the structures.
+    held: Option<Reservation>,
+    /// The bytes the structures are charged now.
+    footprint: u64,
+}
+
+impl Charged {
+    /// Replaces the charge with `held`, which covers the whole footprint
+    /// (open, after loading).
+    fn set(&self, held: Reservation) {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.footprint = held.bytes();
+        s.held = Some(held);
+    }
+
+    /// Records a change of `delta` bytes, for which `grant`, an upper bound
+    /// of its growth, was reserved before the change; gives back what the
+    /// held reservation then exceeds the footprint by.
+    pub(crate) fn settle(&self, grant: Option<Reservation>, delta: i64) {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match (&mut s.held, grant) {
+            (Some(h), Some(g)) => h.absorb(g),
+            (held @ None, g) => *held = g,
+            (Some(_), None) => {}
+        }
+        s.footprint = s.footprint.saturating_add_signed(delta);
+        let held = s.held.as_ref().map_or(0, Reservation::bytes);
+        debug_assert!(
+            held >= s.footprint,
+            "catalog footprint {} above its charge {held}",
+            s.footprint
+        );
+        let footprint = s.footprint;
+        if let Some(h) = &mut s.held
+            && h.bytes() > footprint
+        {
+            h.shrink(h.bytes() - footprint);
+        }
+    }
+
+    /// The bytes charged now (tests).
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> u64 {
+        let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        debug_assert_eq!(s.held.as_ref().map_or(0, Reservation::bytes), s.footprint);
+        s.footprint
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The catalog state of an open database.
 
 /// The catalog state of one open database, in [`Core`].
@@ -535,6 +734,9 @@ pub(crate) struct Catalog {
     schema: Mutex<BTreeMap<u64, SchemaDef>>,
     /// The trees fast initial loads installed in this open.
     pub(crate) loaded: Loaded,
+    /// The memory charged for the tokens, the cache, the definitions and
+    /// the statistics.
+    pub(crate) charge: Charged,
 }
 
 /// The trees fast initial loads installed in this open, each with the
@@ -625,6 +827,23 @@ impl Catalog {
     pub(crate) fn stats(&self) -> MutexGuard<'_, stats::Stats> {
         self.stats.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// The bytes the resident structures are charged, computed from all of
+    /// them ([`Charged`]).
+    pub(crate) fn footprint(&self) -> u64 {
+        let tokens: u64 = {
+            let m = self
+                .tokens
+                .maps
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            m.names.values().map(|(_, n)| token_bytes(n)).sum()
+        };
+        let objects: u64 = self.objects().values().map(object_bytes).sum();
+        let defs: u64 = self.schema().values().map(def_bytes).sum();
+        let stats = self.stats().entries() as u64 * stats::STAT_ENTRY;
+        CHARGE_BASE + tokens + objects + defs + stats
+    }
 }
 
 /// The catalog tree's handle.
@@ -683,9 +902,11 @@ type SchemaDefs = BTreeMap<u64, SchemaDef>;
 /// catalog tree, not from the cache:
 /// - the cache ([`Catalog::objects`], [`Catalog::schema`]) equals those
 ///   entries;
-/// - each tree they name (a graph's node, edge and adjacency trees, an
-///   index's tree and side tree), the catalog tree and the statistics tree
-///   is a live tree of the directory;
+/// - each tree they name (a graph's node, edge, adjacency and degree
+///   trees, an index's tree and side tree), the catalog tree, the
+///   statistics tree and the garbage tree, which format version 2 fixes
+///   without a catalog entry ([`GARBAGE_TREE`]), is a live tree of the
+///   directory;
 /// - each live tree of the directory is one of those, or one of `raw`,
 ///   the trees a test created outside the catalog
 ///   ([`Engine::create_trees`]).
@@ -749,9 +970,14 @@ pub(crate) fn check(
     let mut named: BTreeMap<u64, String> = BTreeMap::new();
     named.insert(CATALOG_TREE, "the catalog".into());
     named.insert(STATS_TREE, "the statistics".into());
+    // Fixed by format version 2 with no catalog entry. The default graph's
+    // degree tree and lookup-index trees are named by its definition and
+    // theirs, like every graph's and index's trees, so a dropped one is no
+    // longer expected.
+    named.insert(GARBAGE_TREE, "the garbage tree".into());
     for o in objects.values() {
         if let Definition::Graph(g) = &o.definition {
-            for t in [g.nodes, g.edges, g.adj] {
+            for t in [g.nodes, g.edges, g.adj, g.degree] {
                 named.insert(t, format!("graph {}", o.id));
             }
         }
@@ -783,14 +1009,14 @@ pub(crate) fn check(
 
 /// TS-13 step 7 for the catalog, at open, before any transaction: loads
 /// the tokens and the catalog cache from the latest committed entries, and
-/// the statistics from the statistics tree, recounted when the recovered
-/// commit timestamp `recovered_ts` is above the one they include.
+/// the statistics from the statistics tree, to which it adds `replay`, the
+/// `STATS_DELTA` records recovery collected (TS-17; no recount).
 ///
 /// # Errors
 ///
-/// [`Error::Corruption`] for a malformed entry or a missing tree; storage
-/// errors.
-pub(crate) fn open(core: &Core, recovered_ts: u64) -> Result<()> {
+/// [`Error::Corruption`] for a malformed entry, a missing tree, or a
+/// statistics tree that contradicts `replay`; storage errors.
+pub(crate) fn open(core: &Core, replay: stats::Replay) -> Result<()> {
     let store = core.store();
     let tree = catalog_tree(&store)?;
     let defs = definitions(&store, tree)?;
@@ -820,13 +1046,13 @@ pub(crate) fn open(core: &Core, recovered_ts: u64) -> Result<()> {
     };
     *core.catalog.objects() = objects;
     *core.catalog.schema() = schema;
-    let st = stats::load(core)?;
+    let mut st = stats::load(core)?;
+    replay.apply(&mut st).map_err(|e| core.health.fail(e))?;
     *core.catalog.stats() = st;
-    if core.catalog.stats().saved_ts() < recovered_ts {
-        // TS-17 After a crash: an exact recount before open returns.
-        let counts = crate::storage::graph::recount(core)?;
-        core.catalog.stats().replace(counts);
-    }
+    // The loaded structures are charged once, all together; a refusal
+    // fails the open (TS-08 Caches).
+    let held = core.pool.reserve(core.catalog.footprint())?;
+    core.catalog.charge.set(held);
     Ok(())
 }
 
@@ -851,6 +1077,9 @@ pub(crate) struct Effects {
     schema_put: Vec<SchemaDef>,
     /// Index and constraint definitions dropped: an index's statistics go.
     schema_dropped: Vec<u64>,
+    /// The upper bound of the growth of the resident structures, reserved
+    /// before any page changes ([`Charged`]).
+    grant: Option<Reservation>,
 }
 
 impl Effects {
@@ -859,18 +1088,11 @@ impl Effects {
     /// # Errors
     ///
     /// Storage errors reading the committed state.
-    pub(crate) fn of(
-        core: &Core,
-        store: &Store<'_>,
-        tx: &Transaction,
-        index_stats: &stats::Delta,
-    ) -> Result<Effects> {
+    pub(crate) fn of(core: &Core, tx: &Transaction, derived: &stats::Delta) -> Result<Effects> {
         let mut e = Effects::default();
-        for ((tree, key), p) in tx.writes.range((CATALOG_TREE, Vec::new())..) {
-            if *tree != CATALOG_TREE {
-                break;
-            }
-            match (key.first(), &p.value) {
+        let mut c = tx.writes.cursor(CATALOG_TREE, &[], &core.pool)?;
+        while let Some((_, key, value)) = c.next()? {
+            match (key.first(), value) {
                 (Some(&NAME), Some(v)) => {
                     let o = decode_object(key, v).ok_or(Error::InvalidArgument(
                         "a malformed catalog entry in a write set",
@@ -896,34 +1118,61 @@ impl Effects {
                 _ => {}
             }
         }
-        e.stats = crate::storage::graph::stats_delta(core, store, tx)?;
-        e.stats.merge(index_stats);
+        e.stats.merge(derived);
         e.stats.merge(&tx.schema_stats);
         e.dropped_graphs.clone_from(&tx.dropped_graphs);
+        // Each created object and definition may be new, and each changed
+        // statistic may be a new entry (TS-08 Caches).
+        let growth = e.created.iter().map(object_bytes).sum::<u64>()
+            + e.schema_put.iter().map(def_bytes).sum::<u64>()
+            + e.stats.len() as u64 * stats::STAT_ENTRY;
+        e.grant = (growth > 0)
+            .then(|| core.pool.reserve(growth))
+            .transpose()?;
         Ok(e)
     }
 
-    /// Applies the effects to the catalog cache and the statistics.
+    /// The item bodies of the `STATS_DELTA` records that log the
+    /// statistics changes of the commit ([`stats::records`]).
+    pub(crate) fn stats_records(&self) -> Vec<Vec<u8>> {
+        stats::records(&self.stats, &self.dropped_graphs, &self.schema_dropped)
+    }
+
+    /// Applies the effects to the catalog cache and the statistics, and
+    /// settles their charge ([`Charged`]).
     pub(crate) fn publish(self, core: &Core) {
+        let mut delta: i64 = 0;
+        let bytes = |b: u64| i64::try_from(b).unwrap_or(i64::MAX);
         {
             let mut objects = core.catalog.objects();
             for id in &self.dropped {
-                objects.remove(id);
+                if let Some(o) = objects.remove(id) {
+                    delta -= bytes(object_bytes(&o));
+                }
             }
             for o in self.created {
-                objects.insert(o.id, o);
+                delta += bytes(object_bytes(&o));
+                if let Some(old) = objects.insert(o.id, o) {
+                    delta -= bytes(object_bytes(&old));
+                }
             }
         }
         {
             let mut schema = core.catalog.schema();
             for id in &self.schema_dropped {
-                schema.remove(id);
+                if let Some(d) = schema.remove(id) {
+                    delta -= bytes(def_bytes(&d));
+                }
             }
             for d in self.schema_put {
-                schema.insert(d.id, d);
+                delta += bytes(def_bytes(&d));
+                if let Some(old) = schema.insert(d.id, d) {
+                    delta -= bytes(def_bytes(&old));
+                }
             }
         }
         let mut st = core.catalog.stats();
+        let before = st.entries();
         st.apply(&self.stats);
         for g in &self.dropped_graphs {
             st.remove_graph(*g);
@@ -931,6 +1180,9 @@ impl Effects {
         for i in &self.schema_dropped {
             st.remove_index(*i);
         }
+        delta += stats::entries_delta(before, st.entries());
+        drop(st);
+        core.catalog.charge.settle(self.grant, delta);
     }
 }
 
@@ -944,16 +1196,19 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] for a name longer than [`MAX_NAME`]
-    /// bytes; errors of [`Engine::commit`].
+    /// [`Error::InvalidArgument`] for a name longer than 1 014 bytes;
+    /// errors of [`Engine::commit`].
     pub(crate) fn token(&self, kind: TokenKind, name: &str) -> Result<u64> {
-        if name.len() > MAX_NAME - 1 {
+        if name.len() > MAX_TOKEN_NAME {
             return Err(Error::InvalidArgument(
                 "a token name longer than 1 014 bytes",
             ));
         }
         let core = self.core();
-        core.catalog.tokens.get_or_create(kind, name, || {
+        // The token's charge, reserved before it is created (TS-08 Caches).
+        let mut grant = None;
+        let id = core.catalog.tokens.get_or_create(kind, name, || {
+            grant = Some(core.pool.reserve(token_bytes(name))?);
             let id = core.ids.token()?;
             let tree = catalog_tree(&self.store())?;
             let entries = token_entries(kind, name, id);
@@ -968,7 +1223,13 @@ impl Engine {
                 .collect();
             self.commit(&batch, core.ids.current())?;
             Ok(id)
-        })
+        })?;
+        if grant.is_some() {
+            core.catalog
+                .charge
+                .settle(grant, i64::try_from(token_bytes(name)).unwrap_or(i64::MAX));
+        }
+        Ok(id)
     }
 
     /// The identifier of the token `(kind, name)`, if it exists.
@@ -1130,9 +1391,9 @@ impl Transaction {
         definition: impl FnOnce(&mut Self) -> Result<Definition>,
     ) -> Result<u64> {
         self.check_active()?;
-        if name.is_empty() || name.len() > MAX_NAME {
+        if name.is_empty() || name_len(name) > MAX_NAME {
             return Err(Error::InvalidArgument(
-                "a catalog name is empty or longer than 1 015 bytes",
+                "a catalog name is empty or longer than 989 bytes",
             ));
         }
         if owner.is_empty() || owner.len() > MAX_OWNER {
@@ -1228,7 +1489,9 @@ impl Transaction {
 
     /// Creates the graph `name` in schema `schema`, owned by `owner`, of
     /// graph type `graph_type` (none: an open graph), with its node, edge
-    /// and adjacency trees, created by the same commit (TS-17 Graphs).
+    /// and adjacency trees and its node-label and edge-type lookup
+    /// indexes, ONLINE with empty trees, created by the same commit (TS-17
+    /// Graphs, TS-18 Default lookup indexes).
     ///
     /// # Errors
     ///
@@ -1258,13 +1521,39 @@ impl Transaction {
             let nodes = tx.create_tree(Keys::Prefix)?.id();
             let edges = tx.create_tree(Keys::Prefix)?.id();
             let adj = tx.create_tree(Keys::Fields)?.id();
+            let degree = tx.create_tree(Keys::Prefix)?.id();
             Ok(Definition::Graph(GraphDef {
                 nodes,
                 edges,
                 adj,
                 graph_type: graph_type.unwrap_or(0),
+                degree,
             }))
         })
+        .and_then(|id| {
+            self.create_default_lookups(id)?;
+            Ok(id)
+        })
+    }
+
+    /// Writes the node-label and edge-type lookup index definitions of
+    /// graph `graph`, which this transaction creates, ONLINE with trees it
+    /// creates (TS-18 Default lookup indexes).
+    fn create_default_lookups(&mut self, graph: u64) -> Result<()> {
+        let mut ids = [0u64; 2];
+        let mut trees = [0u64; 2];
+        for i in 0..2 {
+            ids[i] = match self.engine().core().ids.catalog() {
+                Ok(id) => id,
+                Err(e) => return Err(self.abort_with(e)),
+            };
+            trees[i] = self.create_tree(Keys::Prefix)?.id();
+        }
+        let t = self.catalog_tree()?;
+        for d in crate::index::default_lookups(graph, ids, trees) {
+            self.put(t, &crate::index::schema_key(graph, d.id), &d.encode())?;
+        }
+        Ok(())
     }
 
     /// Drops the object `name` of `parent`: its entries get a delete stamp,
@@ -1306,7 +1595,7 @@ impl Transaction {
                 // Its indexes and constraints go with it (FR-IDX-003).
                 self.drop_graph_schema(o.id)?;
                 if let Definition::Graph(g) = o.definition {
-                    for id in [g.nodes, g.edges, g.adj] {
+                    for id in [g.nodes, g.edges, g.adj, g.degree] {
                         let tree = self.tree(id)?;
                         self.drop_tree(tree)?;
                     }

@@ -16,8 +16,17 @@
 //! [TS-25]: ../../docs/technical-spec/algorithms.md
 
 use crate::error::Error;
-use crate::query::exec::{Check, Cx, Held, State};
+use crate::query::exec::{Check, Cx, Held, State, Workspace};
+use crate::storage::spill::Budget;
 use crate::tx::Transaction;
+
+/// Bytes of the transaction's memory limit that a spill primitive of a run
+/// (a projection or derived-graph sort, the output spool) leaves free when
+/// it grows past its minimum, and that the worker reduction leaves free:
+/// the steps after it need their own minimums (the next sort, the output
+/// spool's write buffer, the `CALL` operator's batch of rows, TS-20), and
+/// a primitive that took the last of the limit would fail them with 51N73.
+pub(crate) const HEADROOM: u64 = 512 << 10;
 
 /// The smallest number of elements an array grows by.
 const MIN_GROWTH: usize = 1024;
@@ -53,6 +62,22 @@ impl<'r> Mem<'r> {
         self.held.grow(&mut cx, bytes as u64)
     }
 
+    /// Whether `bytes` more would be granted now: within the transaction's
+    /// memory limit less [`HEADROOM`], and within the cap, the pool evicting
+    /// first (the probe of the worker reduction, design Q5 §5.5). Nothing
+    /// stays reserved.
+    pub(crate) fn fits(&mut self, bytes: usize) -> bool {
+        let bytes = bytes as u64;
+        if self
+            .tx
+            .check_memory(bytes.saturating_add(HEADROOM))
+            .is_err()
+        {
+            return false;
+        }
+        self.tx.engine().core().pool.reserve(bytes).is_ok()
+    }
+
     /// A vector of `n` copies of `x`, reserved first.
     ///
     /// # Errors
@@ -71,11 +96,23 @@ impl<'r> Mem<'r> {
     pub(crate) fn push<T>(&mut self, v: &mut Vec<T>, x: T) -> Result<(), Error> {
         if v.len() == v.capacity() {
             let add = v.capacity().max(MIN_GROWTH);
-            self.grow(add.saturating_mul(size_of::<T>()))?;
+            // The new capacity, while the old buffer is still held by the
+            // move: `add` for the growth and `capacity` for the copy.
+            self.grow((add + v.capacity()).saturating_mul(size_of::<T>()))?;
             v.reserve_exact(add);
         }
         v.push(x);
         Ok(())
+    }
+
+    /// The budget of a spill primitive of the run (a projection or
+    /// derived-graph sort, design Q5 §5.2; the output spool): operator
+    /// workspace `ws`, which refuses past Q_op, or within [`HEADROOM`] of
+    /// the transaction's memory limit, so that the primitive spills. The
+    /// primitives charge the move of a growing buffer themselves (the old
+    /// and the new allocation, rmp #95, #133).
+    pub(crate) fn budget<'a>(&'a mut self, ws: &'a mut Workspace) -> RunBudget<'a, 'r> {
+        RunBudget { mem: self, ws }
     }
 
     /// The statement's status check, for the workers.
@@ -125,5 +162,43 @@ impl<'r> Mem<'r> {
         out.grow(&mut cx, keep as u64)?;
         self.held.release();
         Ok(out)
+    }
+}
+
+/// A spill primitive's budget in a run ([`Mem::budget`]).
+pub(crate) struct RunBudget<'a, 'r> {
+    mem: &'a mut Mem<'r>,
+    ws: &'a mut Workspace,
+}
+
+impl Budget for RunBudget<'_, '_> {
+    type Error = Error;
+
+    fn try_grow(&mut self, bytes: u64) -> Result<bool, Error> {
+        if self
+            .mem
+            .tx
+            .check_memory(bytes.saturating_add(HEADROOM))
+            .is_err()
+        {
+            return Ok(false);
+        }
+        let mut cx = Cx {
+            tx: &mut *self.mem.tx,
+            st: &mut *self.mem.st,
+        };
+        self.ws.try_grow(&mut cx, bytes)
+    }
+
+    fn must_grow(&mut self, bytes: u64) -> Result<(), Error> {
+        let mut cx = Cx {
+            tx: &mut *self.mem.tx,
+            st: &mut *self.mem.st,
+        };
+        self.ws.must_grow(&mut cx, bytes)
+    }
+
+    fn tick(&mut self) -> Result<(), Error> {
+        self.mem.st.tick()
     }
 }

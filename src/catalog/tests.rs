@@ -532,7 +532,8 @@ mod catalog {
         check(&reopen(d.path()));
     }
 
-    /// TS-17 Dropping a graph: the dropped graph's three trees stay while a
+    /// TS-17 Dropping a graph: the dropped graph's three trees, and the
+    /// trees of its two default lookup indexes (TS-18), stay while a
     /// snapshot older than the drop runs, which still reads its nodes;
     /// once that snapshot ends, garbage collection frees them, and the
     /// integrity check passes.
@@ -568,7 +569,8 @@ mod catalog {
         assert_eq!(old.expand(&graph, a, 0, None).unwrap().len(), 1);
         old.abort();
         let p = gc();
-        assert_eq!(p.trees, 3);
+        // Node, edge, adjacency and degree trees, and two lookup trees.
+        assert_eq!(p.trees, 6);
         for t in trees {
             assert!(e.store().tree(t.id()).unwrap().is_none());
         }
@@ -787,6 +789,107 @@ mod catalog {
         tx.commit().unwrap();
         assert_intact(&e);
     }
+
+    /// rmp #75: name keys are prefix-free (escaped names, format version
+    /// 2): names that are prefixes of each other, "ab" and "abc", and
+    /// names holding 0x00 bytes list, resolve and drop correctly, in one
+    /// transaction, after commit and after a reopen; listing keeps name
+    /// order ("ab" before "abc").
+    #[test]
+    fn names_that_are_prefixes_of_each_other_list_resolve_and_drop() {
+        let (d, e) = db();
+        let names = ["ab", "abc", "a", "ab\0", "ab\0c", "abd"];
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let ids: Vec<u64> = names
+            .iter()
+            .map(|n| tx.create_schema(ROOT, n, OWNER).unwrap())
+            .collect();
+        let g = tx.create_graph(ids[1], "abc", OWNER, None).unwrap();
+        tx.commit().unwrap();
+        let check = |e: &Engine, present: &[&str]| {
+            let mut tx = e.begin(Isolation::Snapshot).unwrap();
+            let listed: Vec<String> = tx
+                .children(ROOT)
+                .unwrap()
+                .into_iter()
+                .map(|o| o.name)
+                .filter(|n| n != DEFAULT_SCHEMA)
+                .collect();
+            let mut want: Vec<String> = present.iter().map(|s| (*s).to_owned()).collect();
+            want.sort();
+            assert_eq!(listed, want);
+            for (n, id) in names.iter().zip(&ids) {
+                let got = tx.resolve(&[n]).unwrap().map(|o| o.id);
+                assert_eq!(got, present.contains(n).then_some(*id), "{n:?}");
+            }
+            tx.abort();
+        };
+        check(&e, &names);
+        let mut tx = e.begin(Isolation::Snapshot).unwrap();
+        assert_eq!(tx.resolve(&["abc", "abc"]).unwrap().unwrap().id, g);
+        assert!(tx.resolve(&["ab", "abc"]).unwrap().is_none());
+        tx.abort();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        assert!(tx.drop_object(ids[1], "abc").unwrap());
+        assert!(tx.drop_object(ROOT, "abc").unwrap());
+        assert!(tx.drop_object(ROOT, "ab\0").unwrap());
+        assert!(!tx.drop_object(ROOT, "abc").unwrap());
+        tx.commit().unwrap();
+        let left = ["ab", "a", "ab\0c", "abd"];
+        check(&e, &left);
+        assert_intact(&e);
+        drop(e);
+        let e = reopen(d.path());
+        check(&e, &left);
+        assert_intact(&e);
+    }
+
+    /// rmp #75: the longest name counts each 0x00 byte twice, so that its
+    /// escaped key stays within the stamped-key limit (1 000 bytes).
+    #[test]
+    fn a_name_with_zero_bytes_counts_them_twice_against_the_limit() {
+        let (_d, e) = db();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let fits = format!("{}{}", "\0".repeat(5), "n".repeat(MAX_NAME - 10));
+        assert!(tx.create_schema(ROOT, &fits, OWNER).is_ok());
+        let over = format!("{}{}", "\0".repeat(5), "n".repeat(MAX_NAME - 9));
+        assert!(matches!(
+            tx.create_schema(ROOT, &over, OWNER),
+            Err(Error::InvalidArgument(_))
+        ));
+        tx.commit().unwrap();
+        assert_eq!(
+            name_key(ROOT, &fits).len(),
+            crate::storage::btree::MAX_STAMPED_KEY
+        );
+    }
+
+    /// rmp #75: `create` makes the four trees whose identifiers format
+    /// version 2 reserves, empty, and the integrity check accepts them.
+    #[test]
+    fn create_reserves_the_garbage_degree_and_lookup_trees() {
+        let (_d, e) = db();
+        let store = e.store();
+        for id in [GARBAGE_TREE, DEFAULT_DEGREE_TREE]
+            .into_iter()
+            .chain(DEFAULT_LOOKUP_TREES)
+        {
+            let t = store
+                .tree(id)
+                .unwrap()
+                .unwrap_or_else(|| panic!("tree {id}"));
+            let mut n = 0;
+            store
+                .scan_prefix(t, b"", |_, _| {
+                    n += 1;
+                    true
+                })
+                .unwrap();
+            assert_eq!(n, 0, "tree {id} is not empty");
+        }
+        assert_eq!(store.tree(CREATED_TREES + 1).unwrap(), None);
+        assert_intact(&e);
+    }
 }
 
 /// `loom` model of the token latch (TS-17 Tokens): two threads that need
@@ -819,4 +922,204 @@ fn loom_two_creators_of_one_token_get_one_identifier() {
         assert_eq!(made.load(Ordering::SeqCst), 1);
         assert_eq!(tokens.get(TokenKind::Label, "L"), Some(ids[0]));
     });
+}
+
+/// The memory charges of the resident catalog structures (rmp #88, TS-08
+/// Caches, design D13).
+#[cfg(not(any(loom, shuttle)))]
+mod charge {
+    use std::collections::BTreeMap;
+
+    use super::super::stats::{STAT_ENTRY, StatKey};
+    use super::super::*;
+    use crate::index::{Entity, SchemaKind, State};
+    use crate::test_support::OWNER;
+    use crate::tx::Isolation;
+    use crate::tx::tests::{db_with_cap, reopen};
+
+    /// A pseudo-random sequence, the same on every run.
+    fn mix(i: u64) -> u64 {
+        i.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(17)
+    }
+
+    /// A `BTreeMap` grown to `n` entries, then thinned to 40 %: its heap
+    /// at the peak and after the thinning stays within the charge.
+    fn thinned<V>(n: u64, value: impl Fn(u64) -> V, charge: impl Fn(&V) -> u64, what: &str) {
+        let mut map = BTreeMap::new();
+        let mut full = 0;
+        let info = allocation_counter::measure(|| {
+            for i in 0..n {
+                let v = value(i);
+                full += charge(&v);
+                map.insert(mix(i), v);
+            }
+        });
+        println!("{what}: heap peak {} B, charge {full} B", info.bytes_max);
+        assert!(info.bytes_max <= CHARGE_BASE + full, "{what}");
+        let built = info.bytes_current;
+        let mut left = full;
+        let info = allocation_counter::measure(|| {
+            for i in (0..n).filter(|i| mix(*i) % 5 < 3) {
+                if let Some(v) = map.remove(&mix(i)) {
+                    left -= charge(&v);
+                }
+            }
+        });
+        let held = built + info.bytes_current;
+        println!("{what}: thinned heap {held} B, charge {left} B");
+        assert!(held <= (CHARGE_BASE + left) as i64, "{what} thinned");
+    }
+
+    /// The per-entry charges cover the heap of the structures they charge,
+    /// at their peak while they grow (hash tables while they double) and
+    /// after 60 % of a `BTreeMap`'s entries are removed, its lowest fill
+    /// (allocation counter, this thread's heap; maps built here with the
+    /// catalog's own types).
+    #[test]
+    fn the_entry_charges_cover_the_heap_of_the_structures() {
+        // Tokens: names of 1 to 64 bytes and more.
+        let names: Vec<String> = (0..20_000u64)
+            .map(|i| "t".repeat(1 + (mix(i) % 64) as usize) + &i.to_string())
+            .collect();
+        let charge: u64 = names.iter().map(|n| token_bytes(n)).sum();
+        let mut tokens = None;
+        let info = allocation_counter::measure(|| {
+            let t = Tokens::default();
+            for (i, n) in names.iter().enumerate() {
+                t.insert(TokenKind::PropertyKey, n, i as u64);
+            }
+            tokens = Some(t);
+        });
+        println!("tokens: heap peak {} B, charge {charge} B", info.bytes_max);
+        assert!(info.bytes_max <= CHARGE_BASE + charge);
+        drop(tokens);
+        thinned(
+            20_000,
+            |i| Object {
+                id: i,
+                parent: 1,
+                name: format!("graph{i}"),
+                kind: Kind::Graph,
+                owner: OWNER.to_owned(),
+                definition: Definition::Graph(GraphDef {
+                    nodes: i,
+                    edges: i,
+                    adj: i,
+                    graph_type: 0,
+                    degree: i,
+                }),
+            },
+            object_bytes,
+            "objects",
+        );
+        thinned(
+            20_000,
+            |i| SchemaDef {
+                id: i,
+                graph: 2,
+                kind: SchemaKind::Range,
+                entity: Entity::Node,
+                token: i,
+                props: vec![i, i + 1],
+                state: State::Online,
+                tree: i,
+                side: 0,
+                link: 0,
+            },
+            def_bytes,
+            "definitions",
+        );
+        // The statistics map: `StatKey`'s largest variant as the key.
+        let mut map = BTreeMap::new();
+        let n = 20_000u64;
+        let key = |i: u64| StatKey::Edges {
+            graph: 2,
+            label: mix(i),
+            ty: i,
+            dir: 0,
+        };
+        let info = allocation_counter::measure(|| {
+            for i in 0..n {
+                map.insert(key(i), i);
+            }
+        });
+        println!(
+            "stats: heap peak {} B, charge {} B",
+            info.bytes_max,
+            n * STAT_ENTRY
+        );
+        assert!(info.bytes_max <= CHARGE_BASE + n * STAT_ENTRY);
+        let built = info.bytes_current;
+        let mut left = n;
+        let info = allocation_counter::measure(|| {
+            for i in (0..n).filter(|i| mix(*i) % 5 < 3) {
+                map.remove(&key(i));
+                left -= 1;
+            }
+        });
+        let held = built + info.bytes_current;
+        println!(
+            "stats: thinned heap {held} B, charge {} B",
+            left * STAT_ENTRY
+        );
+        assert!(held <= (CHARGE_BASE + left * STAT_ENTRY) as i64);
+    }
+
+    /// The accountant holds exactly the footprint of the catalog's
+    /// resident structures after open, token creation, graph creation
+    /// (objects, lookup definitions), commits that add statistics, a
+    /// statistics save, drops and a reopen; the charge rises and falls with
+    /// them.
+    #[test]
+    fn the_catalog_structures_are_charged_through_every_change() {
+        let (d, e) = db_with_cap(crate::tx::tests::CAP);
+        let cat = &e.core().catalog;
+        let exact = |what: &str| {
+            assert_eq!(cat.charge.bytes(), cat.footprint(), "{what}");
+            cat.charge.bytes()
+        };
+        let at_open = exact("open");
+        let name = "a token name of 32 bytes........";
+        e.token(TokenKind::Label, name).unwrap();
+        assert_eq!(exact("token") - at_open, token_bytes(name));
+        // A token that exists is not charged again.
+        e.token(TokenKind::Label, name).unwrap();
+        assert_eq!(exact("same token") - at_open, token_bytes(name));
+        let before = exact("before graphs");
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let s = tx.create_schema(ROOT, "s", OWNER).unwrap();
+        for i in 0..50 {
+            tx.create_graph(s, &format!("g{i}"), OWNER, None).unwrap();
+        }
+        tx.commit().unwrap();
+        let with_graphs = exact("graphs");
+        // 51 objects and 100 lookup definitions at least.
+        assert!(with_graphs >= before + 51 * OBJECT_ENTRY + 100 * DEF_ENTRY);
+        // Labelled nodes add statistics entries.
+        let l = e.token(TokenKind::Label, "L").unwrap();
+        let after_token = exact("label token");
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+        for _ in 0..10 {
+            tx.create_node(&g, &[l], &[]).unwrap();
+        }
+        tx.commit().unwrap();
+        let with_stats = exact("statistics");
+        assert!(with_stats > after_token);
+        // A checkpoint saves the statistics: the saved copy is charged.
+        e.checkpoint().unwrap();
+        assert!(exact("saved") > with_stats);
+        // Dropping the graphs gives their charge back.
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        for i in 0..50 {
+            assert!(tx.drop_object(s, &format!("g{i}")).unwrap());
+        }
+        tx.commit().unwrap();
+        assert!(exact("dropped") < with_graphs);
+        drop(e);
+        let e = reopen(d.path());
+        let cat = &e.core().catalog;
+        assert_eq!(cat.charge.bytes(), cat.footprint(), "reopened");
+        assert!(e.accountant().used() >= cat.charge.bytes());
+    }
 }

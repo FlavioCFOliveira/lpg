@@ -16,15 +16,19 @@ mod index {
     use crate::sync::{Arc, Mutex, mpsc};
     use crate::test_support::{OWNER, graph_dir, mid_batch, seed};
     use crate::tx::Isolation;
-    use crate::tx::conflict::WriteKeys;
     use crate::tx::tests::{db, pause_gc, reopen, until_waiting};
-    use crate::tx::versions::version_bytes;
     use crate::types::spatial::Srid;
     use crate::types::total_cmp;
 
     pub(super) fn assert_intact(e: &Engine) {
         let p = e.check_integrity().unwrap();
         assert!(p.is_empty(), "{p:?}");
+    }
+
+    /// Whether every definition is a default lookup index (TS-18 Default
+    /// lookup indexes): a test that creates none sees only those.
+    fn only_default_lookups<'a>(mut defs: impl Iterator<Item = &'a SchemaDef>) -> bool {
+        defs.all(|d| d.kind == SchemaKind::Lookup && d.token == 0 && d.props.is_empty())
     }
 
     fn graph(tx: &mut Transaction) -> Graph {
@@ -880,7 +884,7 @@ mod index {
         assert!(tx.drop_schema(DEFAULT_GRAPH_ID, ix).unwrap());
         tx.commit().unwrap();
         assert_eq!(counts(&e), (0, 0));
-        assert!(e.core().catalog.schema().is_empty());
+        assert!(only_default_lookups(e.core().catalog.schema().values()));
         assert_intact(&e);
     }
 
@@ -1066,18 +1070,18 @@ mod index {
                 matches!(r, Err(Error::ConstraintViolation(_))),
                 "{kind:?}: {r:?}"
             );
-            assert!(e.core().catalog.schema().is_empty());
+            assert!(only_default_lookups(e.core().catalog.schema().values()));
             let mut tx = e.begin(Isolation::Snapshot).unwrap();
-            assert!(tx.schema_defs(DEFAULT_GRAPH_ID).unwrap().is_empty());
+            assert!(only_default_lookups(
+                tx.schema_defs(DEFAULT_GRAPH_ID).unwrap().iter()
+            ));
             tx.abort();
-            assert!(
-                !e.core()
-                    .catalog
-                    .stats()
-                    .counts()
-                    .keys()
-                    .any(|s| matches!(s, StatKey::Index { .. }))
-            );
+            // No statistics of an owned index: those of the default lookup
+            // indexes only (TS-18).
+            assert!(!e.core().catalog.stats().counts().keys().any(|s| matches!(
+                s,
+                StatKey::Index { index, .. } if !crate::catalog::DEFAULT_LOOKUP_IDS.contains(index)
+            )));
             assert_eq!(
                 e.data().page_count(),
                 pages,
@@ -1106,8 +1110,8 @@ mod index {
         .unwrap();
         assert_eq!(
             e.core().catalog.schema().len(),
-            2,
-            "the constraint and its index"
+            4,
+            "the constraint and its index, and the two default lookup indexes"
         );
         assert_intact(&e);
     }
@@ -1792,7 +1796,7 @@ mod index {
                 }
                 e.wait_index(id)
                     .unwrap_or_else(|x| panic!("{at:?} graph {drop_graph}: {x}"));
-                assert!(e.core().catalog.schema().is_empty());
+                assert!(only_default_lookups(e.core().catalog.schema().values()));
                 assert_eq!(
                     entries(&e),
                     before,
@@ -1954,7 +1958,7 @@ mod index {
             &[k.q],
         );
         assert!(matches!(r, Err(Error::ConstraintViolation(_))), "{r:?}");
-        assert!(e.core().catalog.schema().is_empty());
+        assert!(only_default_lookups(e.core().catalog.schema().values()));
         let c = e
             .create_constraint(
                 DEFAULT_GRAPH_ID,
@@ -2489,6 +2493,8 @@ mod index {
     fn small_cap_db() -> (tempfile::TempDir, Engine, Tokens, u64) {
         let (d, e) = crate::tx::tests::db_with_cap(4 << 20);
         pause_gc(&e);
+        // The measured bytes are the range index's alone.
+        crate::test_support::drop_default_lookups(&e);
         let k = tokens(&e);
         let id = e
             .create_index(
@@ -2522,6 +2528,17 @@ mod index {
         tx.abort();
     }
 
+    /// Runs `f` with a write-set quota of 3 MiB, so that the 2 000 writes of
+    /// its transaction stay in memory with their key locks and write keys
+    /// (rmp #130: the default quota, 512 KiB at a 4 MiB cap, covers the
+    /// locks too and would make it spill, releasing them).
+    fn unspilled<T>(f: impl FnOnce() -> T) -> T {
+        crate::tx::FORCED_WS_QUOTA.with(|c| c.set(Some(3 << 20)));
+        let r = f();
+        crate::tx::FORCED_WS_QUOTA.with(|c| c.set(None));
+        r
+    }
+
     /// Asserts that less than one page of the cap is free.
     fn assert_cache_full(e: &Engine) {
         let a = &e.core().accountant;
@@ -2553,18 +2570,6 @@ mod index {
                 hog.pop();
             }
         }
-    }
-
-    /// The index key of node `node` with `L.p = v`.
-    fn key_of(e: &Engine, id: u64, k: &Tokens, node: u64, v: i64) -> Vec<u8> {
-        let def = e.core().catalog.schema()[&id].clone();
-        let el = Element {
-            tokens: vec![k.l],
-            props: vec![(k.p, Value::Int(v))],
-        };
-        let mut keys = index_keys(&def, node, &el);
-        assert_eq!(keys.len(), 1);
-        keys.remove(0)
     }
 
     /// A transaction that creates 2 000 nodes of `L` with `p` in 0..5, and
@@ -2605,10 +2610,10 @@ mod index {
         nodes
     }
 
-    /// The bytes requested by the memory-limit error of a commit made while
-    /// every byte the pool can give up is held except `free` and 8 pages,
-    /// the room the pool needs for the pages the commit reads.
-    fn commit_with_free(e: &Engine, tx: Transaction, free: u64) -> u64 {
+    /// The result of the commit of `tx` made while every byte the pool can
+    /// give up is held except `free` and 8 pages, the room the pool needs
+    /// for the pages the commit reads.
+    fn commit_with_free(e: &Engine, tx: Transaction, free: u64) -> Result<Option<u64>> {
         // A checkpoint first: no frame becomes evictable while the hog is
         // held because its page LSN becomes durable.
         e.checkpoint().unwrap();
@@ -2616,10 +2621,7 @@ mod index {
         release(&mut hog, free + 8 * 8192);
         let r = tx.commit();
         drop(hog);
-        match r {
-            Err(Error::MemoryLimit { requested }) => requested,
-            r => panic!("expected a memory-limit error: {r:?}"),
-        }
+        r
     }
 
     /// Audit round 3 H1, TS-08, FR-LIM-007: with the cache full up to the
@@ -2632,70 +2634,95 @@ mod index {
     fn an_indexed_commit_on_a_full_cache_evicts_for_its_write_keys() {
         let (_d, e, k, id) = small_cap_db();
         fill_cache(&e, &k);
-        let (tx, _) = create_indexed(&e, &k);
+        let (tx, _) = unspilled(|| create_indexed(&e, &k));
         assert_cache_full(&e);
         tx.commit().unwrap();
         assert_intact(&e);
         assert_queries_after_writers(&e, &k, &[id]);
     }
 
-    /// As above, for the before-images of the index entries a commit puts
-    /// again over a delete-stamped entry (TS-14): the pool evicts for them.
-    /// Measured with `accountant.try_reserve` at that step (2026-10-08):
-    /// the commit fails with `MemoryLimit { requested: 113 }`.
+    /// As above, for a commit that puts index entries again over
+    /// delete-stamped entries: it keeps each replaced entry as a version
+    /// entry on disk (TS-06, rmp #77), reserves nothing for it, and
+    /// commits on a full cache. Until rmp #77 it reserved a before-image
+    /// for each, for which the pool evicted.
     #[test]
-    fn a_commit_that_puts_index_entries_again_on_a_full_cache_evicts_for_their_before_images() {
+    fn a_commit_that_puts_index_entries_again_on_a_full_cache_commits() {
         let (_d, e, k, id) = small_cap_db();
         let nodes = deleted_at_one(&e, &k);
         fill_cache(&e, &k);
-        let tx = set_p(&e, &k, &nodes, 1);
+        let tx = unspilled(|| set_p(&e, &k, &nodes, 1));
         assert_cache_full(&e);
         tx.commit().unwrap();
         assert_intact(&e);
         assert_queries_after_writers(&e, &k, &[id]);
     }
 
-    /// The memory cap still holds at both steps: when the pool has too
-    /// little left to evict, a commit fails at the step that reserves the
-    /// write keys of its index entries, or at a before-image of an index
-    /// entry put again, with the memory-limit error for exactly those
-    /// bytes, applies nothing, and leaves the database usable.
+    /// The memory cap still holds when a commit's memory is starved
+    /// (FR-LIM-003, FR-LIM-007, TS-16 Path): a batch of 2 000 index entries
+    /// exceeds one eighth of the pool's frames at a 4 MiB cap, so it takes
+    /// the large path (rmp #87), whose derived writes spill. With little
+    /// memory free beyond what the pool cannot evict, the commit either
+    /// fails with the memory-limit error, applying nothing and leaving the
+    /// database usable, or commits; with `ENOUGH` free, the reserve the
+    /// sound bound measures plus a margin, it commits (rmp #135; 1 MiB
+    /// until then, which no sound bound fits). The
+    /// accountant never passes the cap. Until rmp #87 the same commit
+    /// failed on the small path at the reservation of its batch or of its
+    /// index entries' write keys.
     #[test]
-    fn an_indexed_commit_over_the_cap_still_fails_at_both_steps() {
+    fn an_indexed_commit_with_starved_memory_holds_the_cap() {
+        // The free memory the sound reserve needs (rmp #135), measured: the
+        // apply's reserve at height bound 9 is 54 copy pages and 111 - 5
+        // credit frames, 160 pages (1 310 720 B), and the `set_p` commit
+        // takes 440 175 B before it (cursors, summaries, derivation), so it
+        // commits once 1 685 359 B are free beyond the hog's slack; the
+        // margin is 149 649 B, about 18 pages.
+        const ENOUGH: u64 = 1_835_008;
         let (_d, e, k, id) = small_cap_db();
-        let charge = |nodes: &[(u64, i64)]| -> u64 {
-            nodes
-                .iter()
-                .map(|&(n, v)| WriteKeys::charge_of(&key_of(&e, id, &k, n, v)))
-                .sum()
+        let cap = e.core().accountant.cap();
+        let count = |e: &Engine| {
+            let mut tx = e.begin(Isolation::Snapshot).unwrap();
+            let g = graph(&mut tx);
+            let n = scan(&mut tx, &g, Entity::Node).len();
+            tx.abort();
+            n
         };
-        // Nothing beyond the pool's room free: the commit fails at its
-        // first reservation, the bytes of its batch's index entries.
-        let (tx, nodes) = create_indexed(&e, &k);
-        let batch = commit_with_free(&e, tx, 0);
-        let more = charge(&nodes);
-        assert_ne!(batch, more);
-        // The batch and half the write keys free.
-        let (tx, nodes) = create_indexed(&e, &k);
-        assert_eq!(charge(&nodes), more);
-        assert_eq!(commit_with_free(&e, tx, batch + more / 2), more);
-        assert!(!e.core().health.is_unusable());
-        assert_queries_after_writers(&e, &k, &[id]);
-        // `p = 1` put again over 2 000 delete-stamped entries.
-        let ids = deleted_at_one(&e, &k);
-        let batch = commit_with_free(&e, set_p(&e, &k, &ids, 1), 0);
-        let at = |v| ids.iter().map(|&n| (n, v)).collect::<Vec<_>>();
-        let more = charge(&at(5)) + charge(&at(1));
-        assert_ne!(batch, more);
-        let image = version_bytes(&key_of(&e, id, &k, ids[0], 1), 0);
-        // The batch, the write keys and half the before-images free.
-        let free = batch + more + 1000 * image;
-        assert_eq!(commit_with_free(&e, set_p(&e, &k, &ids, 1), free), image);
-        assert!(!e.core().health.is_unusable());
-        assert_queries_after_writers(&e, &k, &[id]);
-        set_p(&e, &k, &ids, 1).commit().unwrap();
+        let mut committed = 0;
+        for free in [0, 64 << 10, 256 << 10, ENOUGH] {
+            let before = count(&e);
+            let (tx, _) = create_indexed(&e, &k);
+            match commit_with_free(&e, tx, free) {
+                Ok(_) => {
+                    committed += 1;
+                    assert_eq!(count(&e), before + 2000, "free {free}");
+                }
+                Err(Error::MemoryLimit { .. }) => {
+                    assert_eq!(count(&e), before, "free {free}: a failed commit applied");
+                    assert!(free < ENOUGH, "free {free}: refused");
+                }
+                Err(x) => panic!("free {free}: {x:?}"),
+            }
+            assert!(!e.core().health.is_unusable());
+            assert!(e.accountant().peak() <= cap);
+            assert_queries_after_writers(&e, &k, &[id]);
+            // `p = 1` put again over the delete-stamped entries of a
+            // previous value.
+            let ids = deleted_at_one(&e, &k);
+            let r = commit_with_free(&e, set_p(&e, &k, &ids, 1), free);
+            assert!(
+                r.is_ok() || matches!(r, Err(Error::MemoryLimit { .. })) && free < ENOUGH,
+                "free {free}: {r:?}"
+            );
+            assert!(!e.core().health.is_unusable());
+            assert_queries_after_writers(&e, &k, &[id]);
+            println!(
+                "free {free}: reserve {:?}",
+                e.core().last_reserve.lock().unwrap()
+            );
+        }
+        assert!(committed >= 1);
         assert_intact(&e);
-        assert_queries_after_writers(&e, &k, &[id]);
     }
 }
 
@@ -2874,7 +2901,16 @@ mod crash {
                     "point {k}: page {pg} holds no valid image"
                 );
             }
-            let defs: Vec<SchemaDef> = e.core().catalog.schema().values().cloned().collect();
+            // The built index; the default graph's lookup indexes are not
+            // part of the build.
+            let defs: Vec<SchemaDef> = e
+                .core()
+                .catalog
+                .schema()
+                .values()
+                .filter(|d| !crate::catalog::DEFAULT_LOOKUP_IDS.contains(&d.id))
+                .cloned()
+                .collect();
             assert!(defs.len() <= 1, "point {k}");
             if let Some(def) = defs.first() {
                 if online == 0 || k <= online {

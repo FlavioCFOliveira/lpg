@@ -106,10 +106,12 @@ use petgraph::visit::EdgeRef;
 
 use super::config::{Def, Key, PATH_WRITE as PATH_WRITE_KEYS, Ty};
 use super::kernels::{self, MinScored, NONE, Tree, id_value, node_index, path_row};
-use super::projection::{Ix, Projection, with_projection};
+use super::projection::{DiskProjection, Ix, with_projection};
+use super::sched::BlockRows;
 use super::traversal::{key_node, key_nodes};
 use super::{
-    Arg, ArgDefault, Entry, NODE_WRITE_COLUMNS, Output, PATH_ROWS, PATH_WRITE, Run, WriteKind,
+    Arg, ArgDefault, Entry, NODE_WRITE_COLUMNS, OutRows, Output, PATH_ROWS, PATH_WRITE, Run,
+    WriteKind,
 };
 use crate::catalog::TokenKind;
 use crate::error::Error;
@@ -418,8 +420,8 @@ fn weighted(r: &Run<'_, '_>) -> bool {
 
 /// Fails with 22N11 when an edge of the orientation costs a negative
 /// amount or NaN.
-fn non_negative<I: Ix>(p: &Projection<I>, weighted: bool) -> Result<(), Error> {
-    if weighted && p.edge_props[0].iter().any(|w| w.is_nan() || *w < 0.0) {
+fn non_negative<I: Ix>(p: &DiskProjection<I>, weighted: bool) -> Result<(), Error> {
+    if weighted && p.edge_values(0).any(|w| w.is_nan() || w < 0.0) {
         return Err(invalid(
             "the relationship weights must be numbers of at least 0",
         ));
@@ -428,8 +430,8 @@ fn non_negative<I: Ix>(p: &Projection<I>, weighted: bool) -> Result<(), Error> {
 }
 
 /// Fails with 22N11 when an edge costs NaN.
-fn numeric<I: Ix>(p: &Projection<I>, weighted: bool) -> Result<(), Error> {
-    if weighted && p.edge_props[0].iter().any(|w| w.is_nan()) {
+fn numeric<I: Ix>(p: &DiskProjection<I>, weighted: bool) -> Result<(), Error> {
+    if weighted && p.edge_values(0).any(|w| w.is_nan()) {
         return Err(invalid("a relationship weight is not a number"));
     }
     Ok(())
@@ -439,7 +441,7 @@ fn negative_cycle() -> Error {
     invalid("the projection holds a negative cycle")
 }
 
-fn rows_output(rows: Vec<Vec<Value>>) -> Output {
+fn rows_output(rows: OutRows) -> Output {
     Output::Rows {
         rows,
         extra: Vec::new(),
@@ -448,9 +450,9 @@ fn rows_output(rows: Vec<Vec<Value>>) -> Output {
 
 /// Emits the path row of `tree` to `target`, if reached.
 fn emit_tree_path<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     r: &mut Run<'_, '_>,
-    rows: &mut Vec<Vec<Value>>,
+    rows: &mut OutRows,
     tree: &Tree,
     target: usize,
 ) -> Result<(), Error> {
@@ -468,7 +470,7 @@ fn run_unweighted(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 
 /// A breadth-first tree from `source` over outgoing (`forward`) or
 /// incoming edges, each edge costing 1.
-fn bfs_tree<I: Ix>(p: &Projection<I>, source: usize, forward: bool) -> Tree {
+fn bfs_tree<I: Ix>(p: &DiskProjection<I>, source: usize, forward: bool) -> Tree {
     let mut t = Tree::new(p.node_count());
     t.dist[source] = 0.0;
     let mut queue = std::collections::VecDeque::from([source]);
@@ -488,7 +490,7 @@ fn bfs_tree<I: Ix>(p: &Projection<I>, source: usize, forward: bool) -> Tree {
     t
 }
 
-fn unweighted<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn unweighted<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
     let source = match r.cfg.get("sourceNode") {
         Value::Null => None,
@@ -499,7 +501,7 @@ fn unweighted<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, E
         v => Some(node_index(p, v, "targetNode")?),
     };
     r.mem.grow(kernels::dijkstra_bytes(n, 0))?;
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     match (source, target) {
         (Some(s), Some(t)) => {
             let tree = bfs_tree(p, s, true);
@@ -542,7 +544,7 @@ fn run_dijkstra(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => dijkstra_pairs(p, r))
 }
 
-fn dijkstra_pairs<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn dijkstra_pairs<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let w = weighted(r);
     non_negative(p, w)?;
     let s = key_node(p, r, "sourceNode")?;
@@ -558,10 +560,10 @@ fn dijkstra_pairs<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Outpu
     let mut seen = BTreeSet::new();
     targets.retain(|t| seen.insert(*t));
     r.mem
-        .grow(kernels::dijkstra_bytes(p.node_count(), p.edge_ids.len()))?;
+        .grow(kernels::dijkstra_bytes(p.node_count(), p.edge_count()))?;
     let cost = |slot| kernels::cost(p, w, slot);
     let tree = kernels::dijkstra(p, s, &cost, None);
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for t in targets {
         emit_tree_path(p, r, &mut rows, &tree, t)?;
     }
@@ -572,15 +574,15 @@ fn run_dijkstra_all(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => dijkstra_all(p, r))
 }
 
-fn dijkstra_all<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn dijkstra_all<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let w = weighted(r);
     non_negative(p, w)?;
     let s = key_node(p, r, "sourceNode")?;
     r.mem
-        .grow(kernels::dijkstra_bytes(p.node_count(), p.edge_ids.len()))?;
+        .grow(kernels::dijkstra_bytes(p.node_count(), p.edge_count()))?;
     let cost = |slot| kernels::cost(p, w, slot);
     let tree = kernels::dijkstra(p, s, &cost, None);
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for t in 0..p.node_count() {
         emit_tree_path(p, r, &mut rows, &tree, t)?;
     }
@@ -591,14 +593,14 @@ fn run_bidirectional(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => bidirectional_entry(p, r))
 }
 
-fn bidirectional_entry<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn bidirectional_entry<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let w = weighted(r);
     non_negative(p, w)?;
     let s = key_node(p, r, "sourceNode")?;
     let t = key_node(p, r, "targetNode")?;
     r.mem
-        .grow(2 * kernels::dijkstra_bytes(p.node_count(), p.edge_ids.len()))?;
-    let mut rows = Vec::new();
+        .grow(2 * kernels::dijkstra_bytes(p.node_count(), p.edge_count()))?;
+    let mut rows = OutRows::new();
     if let Some((nodes, slots, _)) = bidirectional(p, w, s, t) {
         let mut costs = vec![0.0];
         for slot in &slots {
@@ -614,7 +616,7 @@ fn bidirectional_entry<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<
 /// Bidirectional Dijkstra from `s` to `t` (module documentation): the
 /// path's nodes, edges and cost.
 fn bidirectional<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     w: bool,
     s: usize,
     t: usize,
@@ -716,19 +718,19 @@ pub(crate) fn haversine_nm(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     6371.0 * KM_TO_NM * 2.0 * a.sqrt().asin()
 }
 
-fn astar<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn astar<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let w = weighted(r);
     non_negative(p, w)?;
     let s = key_node(p, r, "sourceNode")?;
     let t = key_node(p, r, "targetNode")?;
-    let (lat, lon) = (&p.node_props[0], &p.node_props[1]);
+    let (lat, lon) = (&p.node_values(0, r.mem)?, &p.node_values(1, r.mem)?);
     if lat.iter().chain(lon.iter()).any(|x| x.is_nan()) {
         return Err(invalid(
             "every node needs a numeric latitude and longitude property",
         ));
     }
     r.mem
-        .grow(4 * kernels::dijkstra_bytes(p.node_count(), p.edge_ids.len()))?;
+        .grow(4 * kernels::dijkstra_bytes(p.node_count(), p.edge_count()))?;
     let found = petgraph::algo::astar(
         p,
         I::new(s),
@@ -736,7 +738,7 @@ fn astar<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error>
         |e| kernels::cost(p, w, e.id()),
         |v| haversine_nm(lat[v.index()], lon[v.index()], lat[t], lon[t]),
     );
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     trace!(
         "petgraph",
         "{:?}",
@@ -758,7 +760,7 @@ fn astar<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error>
 /// virtual source). Returns the tree and the nodes still changing in
 /// round `n`, which lie on or after a negative cycle (empty if none).
 fn bellman_ford_rounds<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     r: &mut Run<'_, '_>,
     w: bool,
     sources: &[usize],
@@ -855,7 +857,7 @@ pub(crate) mod rounds {
 /// The negative cycles the predecessors of `changing` lead to, each once,
 /// starting at its smallest node: nodes (closed) and edges.
 fn negative_cycles<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     w: bool,
     t: &Tree,
     changing: &[usize],
@@ -906,12 +908,12 @@ fn run_bellman_ford(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => bellman_ford(p, r))
 }
 
-fn bellman_ford<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn bellman_ford<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let w = weighted(r);
     numeric(p, w)?;
     let s = key_node(p, r, "sourceNode")?;
     let (tree, changing) = bellman_ford_rounds(p, r, w, &[s])?;
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     let cycles = if changing.is_empty() {
         Vec::new()
     } else {
@@ -949,12 +951,12 @@ fn run_negative_cycle(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => find_negative_cycle(p, r))
 }
 
-fn find_negative_cycle<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn find_negative_cycle<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let w = weighted(r);
     numeric(p, w)?;
     let s = key_node(p, r, "sourceNode")?;
     r.mem.grow(4 * p.node_count() * 16)?;
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     let found = petgraph::algo::find_negative_cycle(p, I::new(s));
     trace!(
         "petgraph",
@@ -980,7 +982,7 @@ fn run_spfa(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => spfa(p, r))
 }
 
-fn spfa<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn spfa<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let w = weighted(r);
     numeric(p, w)?;
     let s = key_node(p, r, "sourceNode")?;
@@ -1008,7 +1010,7 @@ fn spfa<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> 
     }
     t.dist[s] = 0.0;
     t.pred[s] = NONE;
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for v in 0..n {
         emit_tree_path(p, r, &mut rows, &t, v)?;
     }
@@ -1020,13 +1022,13 @@ fn run_delta(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 }
 
 /// Delta-stepping from `s` (module documentation).
-fn delta<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn delta<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let w = weighted(r);
     non_negative(p, w)?;
     let s = key_node(p, r, "sourceNode")?;
     let delta = r.cfg.float("delta");
     let n = p.node_count();
-    r.mem.grow(n * 64 + p.edge_ids.len() * 32)?;
+    r.mem.grow(n * 64 + p.edge_count() * 32)?;
     let mut t = Tree::new(n);
     t.dist[s] = 0.0;
     let bucket = |d: f64| (d / delta).floor() as u64;
@@ -1089,28 +1091,33 @@ fn delta<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error>
         // every request lands at its own distance's bucket, at least i.
         buckets.retain(|k, _| *k > i);
     }
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for v in 0..n {
         emit_tree_path(p, r, &mut rows, &t, v)?;
     }
     Ok(rows_output(rows))
 }
 
-/// Emits `(source, target, distance)` rows from per-source distance
-/// arrays, reachable targets only.
-fn emit_distances<I: Ix>(
-    p: &Projection<I>,
-    r: &mut Run<'_, '_>,
-    rows: &mut Vec<Vec<Value>>,
+/// Emits `(source, target, distance)` rows from a source's distance array,
+/// reachable targets only, into a block's spool
+/// ([`super::sched::Sched::map_spooled`]).
+fn emit_distances_block<I: Ix>(
+    p: &DiskProjection<I>,
+    out: &mut BlockRows,
     s: usize,
     dist: &[f64],
 ) -> Result<(), Error> {
-    for (t, d) in dist.iter().enumerate() {
+    let source = id_value(p, s);
+    for (t, d) in p.ids().zip(dist) {
         if d.is_finite() {
-            r.emit(rows, vec![id_value(p, s), id_value(p, t), Value::Float(*d)])?;
+            out.emit(&[
+                source.clone(),
+                Value::Int(t.cast_signed()),
+                Value::Float(*d),
+            ])?;
         }
     }
-    Ok(())
+    p.check()
 }
 
 fn run_johnson(r: &mut Run<'_, '_>) -> Result<Output, Error> {
@@ -1118,7 +1125,7 @@ fn run_johnson(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 }
 
 /// Johnson's all-pairs shortest paths (module documentation).
-fn johnson<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn johnson<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let w = weighted(r);
     numeric(p, w)?;
     let n = p.node_count();
@@ -1128,29 +1135,29 @@ fn johnson<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
     }
     let h = h.dist;
     trace!("potential", "{h:?}");
-    r.mem.grow(
-        n.saturating_mul(n).saturating_mul(size_of::<f64>())
-            + r.sched_workers() * kernels::dijkstra_bytes(n, p.edge_ids.len()),
+    // Per worker: one source's search; rows spooled per block (design Q5
+    // §5.6, `Sched::map_spooled`), no n² matrix.
+    r.sched.reduce_workers(
+        r.mem,
+        0,
+        kernels::dijkstra_bytes(n, p.edge_count()) + n * size_of::<bool>(),
     )?;
-    let blocks = r.sched.map(|_, range| {
-        range
-            .map(|s| {
-                let d = reweighted_dijkstra(p, s, &h, w);
-                trace!("source", "{s} {d:?}");
-                (s, d)
-            })
-            .collect::<Vec<_>>()
+    let mut rows = OutRows::new();
+    let sched = r.sched;
+    sched.map_spooled(r.mem, &mut rows, |_, range, out| {
+        for s in range {
+            let d = reweighted_dijkstra(p, s, &h, w);
+            trace!("source", "{s} {d:?}");
+            emit_distances_block(p, out, s, &d)?;
+        }
+        Ok(())
     })?;
-    let mut rows = Vec::new();
-    for (s, dist) in blocks.into_iter().flatten() {
-        emit_distances(p, r, &mut rows, s, &dist)?;
-    }
     Ok(rows_output(rows))
 }
 
 /// Dijkstra from `s` on Johnson's reweighted costs `c(u, x) + h(u) −
 /// h(x)` for the step from `u` to `x`, returning the true distances.
-fn reweighted_dijkstra<I: Ix>(p: &Projection<I>, s: usize, h: &[f64], w: bool) -> Vec<f64> {
+fn reweighted_dijkstra<I: Ix>(p: &DiskProjection<I>, s: usize, h: &[f64], w: bool) -> Vec<f64> {
     let n = p.node_count();
     let mut dist = vec![f64::INFINITY; n];
     let mut visited = vec![false; n];
@@ -1182,18 +1189,11 @@ fn reweighted_dijkstra<I: Ix>(p: &Projection<I>, s: usize, h: &[f64], w: bool) -
     dist
 }
 
-impl Run<'_, '_> {
-    /// The number of workers the run's scheduler starts.
-    pub(crate) fn sched_workers(&self) -> usize {
-        self.sched.worker_count()
-    }
-}
-
 fn run_floyd(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => floyd(p, r))
 }
 
-fn floyd<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn floyd<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let w = weighted(r);
     numeric(p, w)?;
     let n = p.node_count();
@@ -1217,7 +1217,7 @@ fn floyd<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error>
         .map(|((a, b), x)| ((a.index(), b.index()), x))
         .collect();
     pairs.sort_unstable_by_key(|x| x.0);
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for ((s, t), x) in pairs {
         r.emit(
             &mut rows,
@@ -1233,7 +1233,7 @@ fn run_seidel(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 
 /// Seidel's all-pairs shortest path lengths per connected component
 /// (module documentation).
-fn seidel<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn seidel<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
     let mut comp = r.mem.vec(n, NONE)?;
     let mut components: Vec<Vec<usize>> = Vec::new();
@@ -1282,7 +1282,7 @@ fn seidel<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error
             }
         }
     }
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for ((s, t), d) in dist {
         r.emit(
             &mut rows,
@@ -1339,37 +1339,35 @@ fn run_all_pairs(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 
 /// All-pairs shortest distances: one search per source, sources by
 /// blocks (module documentation).
-fn all_pairs<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn all_pairs<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let w = weighted(r);
     non_negative(p, w)?;
     let n = p.node_count();
-    r.mem.grow(
-        n.saturating_mul(n).saturating_mul(size_of::<f64>())
-            + r.sched_workers() * kernels::dijkstra_bytes(n, p.edge_ids.len()),
-    )?;
-    let blocks = r.sched.map(|_, range| {
-        range
-            .map(|s| {
-                let tree = if w {
-                    let cost = |slot| kernels::cost(p, w, slot);
-                    kernels::dijkstra(p, s, &cost, None)
-                } else {
-                    bfs_tree(p, s, true)
-                };
-                trace!("source", "{s} {:?}", tree.dist);
-                (s, tree.dist)
-            })
-            .collect::<Vec<_>>()
-    })?;
-    let mut rows = Vec::new();
-    for (s, mut dist) in blocks.into_iter().flatten() {
-        if !w {
-            // GDS's unweighted form (multi-source BFS) has no row from a
-            // node to itself; its weighted form has (measured, rmp #64).
-            dist[s] = f64::INFINITY;
+    // Per worker: one source's search; rows spooled per block (design Q5
+    // §5.6, `Sched::map_spooled`), no n² matrix.
+    r.sched
+        .reduce_workers(r.mem, 0, kernels::dijkstra_bytes(n, p.edge_count()))?;
+    let mut rows = OutRows::new();
+    let sched = r.sched;
+    sched.map_spooled(r.mem, &mut rows, |_, range, out| {
+        for s in range {
+            let mut tree = if w {
+                let cost = |slot| kernels::cost(p, w, slot);
+                kernels::dijkstra(p, s, &cost, None)
+            } else {
+                bfs_tree(p, s, true)
+            };
+            trace!("source", "{s} {:?}", tree.dist);
+            if !w {
+                // GDS's unweighted form (multi-source BFS) has no row from
+                // a node to itself; its weighted form has (measured, rmp
+                // #64).
+                tree.dist[s] = f64::INFINITY;
+            }
+            emit_distances_block(p, out, s, &tree.dist)?;
         }
-        emit_distances(p, r, &mut rows, s, &dist)?;
-    }
+        Ok(())
+    })?;
     Ok(rows_output(rows))
 }
 
@@ -1383,17 +1381,20 @@ fn run_all_shortest_between(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 /// `all_shortest_paths` builds them (`shortest_paths/generic.py`,
 /// `_build_paths_from_predecessors`; BSD-3-Clause, method only); paths
 /// are enumerated from the target back, with an explicit stack.
-fn all_shortest_between<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn all_shortest_between<I: Ix>(
+    p: &DiskProjection<I>,
+    r: &mut Run<'_, '_>,
+) -> Result<Output, Error> {
     let w = weighted(r);
     non_negative(p, w)?;
     let s = key_node(p, r, "sourceNode")?;
     let t = key_node(p, r, "targetNode")?;
     let n = p.node_count();
     r.mem
-        .grow(2 * kernels::dijkstra_bytes(n, p.edge_ids.len()) + p.edge_ids.len() * 16)?;
+        .grow(2 * kernels::dijkstra_bytes(n, p.edge_count()) + p.edge_count() * 16)?;
     let cost = |slot| kernels::cost(p, w, slot);
     let tree = kernels::dijkstra(p, s, &cost, None);
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     if tree.dist[t].is_infinite() {
         return Ok(rows_output(rows));
     }
@@ -1509,14 +1510,14 @@ impl Ord for Route {
     }
 }
 
-fn yens_entry<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn yens_entry<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let w = weighted(r);
     non_negative(p, w)?;
     let s = key_node(p, r, "sourceNode")?;
     let t = key_node(p, r, "targetNode")?;
     let k = usize::try_from(r.cfg.int("k")).unwrap_or(usize::MAX);
     let routes = yens(p, r, w, s, t, k)?;
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for route in routes {
         let mut costs = vec![0.0];
         for slot in &route.slots {
@@ -1531,7 +1532,7 @@ fn yens_entry<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, E
 
 /// Yen's `k` shortest paths from `s` to `t` (module documentation).
 fn yens<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     r: &mut Run<'_, '_>,
     w: bool,
     s: usize,
@@ -1539,9 +1540,12 @@ fn yens<I: Ix>(
     k: usize,
 ) -> Result<Vec<Route>, Error> {
     let n = p.node_count();
-    let m = p.edge_ids.len();
-    r.mem
-        .grow((r.sched_workers() + 1) * (kernels::dijkstra_bytes(n, m) + n + m))?;
+    let m = p.edge_count();
+    r.sched.reduce_workers(
+        r.mem,
+        kernels::dijkstra_bytes(n, m) + n,
+        kernels::dijkstra_bytes(n, m) + n,
+    )?;
     let cost = |slot| kernels::cost(p, w, slot);
     let first = kernels::dijkstra(p, s, &cost, Some(t));
     let Some((nodes, slots)) = first.walk(t) else {
@@ -1579,14 +1583,16 @@ fn yens<I: Ix>(
             for &(spur_node, i) in &spurs[lo..hi] {
                 let root_nodes = &previous.nodes[..i];
                 let root_slots = &previous.slots[..i];
-                let mut removed_edges = vec![false; m];
+                // The removed edges: at most one per route found, not a
+                // flag per edge (design Q5 §5.6).
+                let mut removed_edges: BTreeSet<usize> = BTreeSet::new();
                 for route in found {
                     if route.slots.len() > i
                         && route.nodes[..i] == *root_nodes
                         && route.slots[..i] == *root_slots
                         && route.nodes[i] == spur_node
                     {
-                        removed_edges[route.slots[i]] = true;
+                        removed_edges.insert(route.slots[i]);
                     }
                 }
                 let mut removed_nodes = vec![false; n];
@@ -1652,15 +1658,15 @@ fn yens<I: Ix>(
 
 /// Dijkstra from `s` to `t` without the removed nodes and edges.
 fn filtered_dijkstra<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     w: bool,
     s: usize,
     t: usize,
     removed_nodes: &[bool],
-    removed_edges: &[bool],
+    removed_edges: &BTreeSet<usize>,
 ) -> Tree {
     let cost = |slot: usize| {
-        if removed_edges[slot] {
+        if removed_edges.contains(&slot) {
             f64::INFINITY
         } else {
             kernels::cost(p, w, slot)
@@ -1701,7 +1707,7 @@ fn run_k_shortest(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => k_shortest(p, r))
 }
 
-fn k_shortest<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn k_shortest<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let w = weighted(r);
     non_negative(p, w)?;
     let s = key_node(p, r, "sourceNode")?;
@@ -1720,7 +1726,7 @@ fn k_shortest<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, E
     let mut pairs: Vec<(usize, f64)> = d.into_iter().map(|(v, c)| (v.index(), c)).collect();
     pairs.sort_unstable_by_key(|x| x.0);
     trace!("petgraph", "{pairs:?}");
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for (v, c) in pairs {
         r.emit(&mut rows, vec![id_value(p, v), Value::Float(c)])?;
     }
@@ -1742,7 +1748,7 @@ enum RelDir {
 }
 
 /// MAGE's `algo.all_simple_paths` (module documentation).
-fn all_simple<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn all_simple<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let start = node_index(p, &r.args[0], "start_node")?;
     let end = node_index(p, &r.args[1], "end_node")?;
     let names: Vec<String> = match &r.args[2] {
@@ -1841,7 +1847,7 @@ fn all_simple<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, E
                 if visited[x] {
                     continue;
                 }
-                let wanted = direction(p.edge_types[slot]);
+                let wanted = direction(p.edge_type(slot));
                 let current = if outgoing {
                     RelDir::Outgoing
                 } else {
@@ -1863,7 +1869,7 @@ fn all_simple<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, E
     let n = p.node_count();
     let mut visited = r.mem.vec(n, false)?;
     r.mem.grow(4 * n * size_of::<usize>())?;
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     let mut nodes = vec![start];
     let mut slots: Vec<usize> = Vec::new();
     let mut frames: Vec<(Vec<(usize, usize)>, usize)> = Vec::new();
@@ -1925,7 +1931,7 @@ fn run_longest_path(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 /// predecessors: GDS relaxes every edge out of a processed node,
 /// whatever its target (`DagLongestPath.java` `longestPathTraverse`;
 /// measured on `zipf60`, rmp #64).
-fn longest_path<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn longest_path<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let w = weighted(r);
     numeric(p, w)?;
     let levels = kernels::levels(p, r.sched, r.mem)?;
@@ -1982,7 +1988,7 @@ fn longest_path<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output,
             reached[v] = true;
         }
     }
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for v in (0..n).filter(|v| reached[*v]) {
         emit_tree_path(p, r, &mut rows, &t, v)?;
     }

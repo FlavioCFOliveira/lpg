@@ -323,6 +323,8 @@ pub(crate) fn value_size(v: &Value) -> u64 {
 struct Reader<'a> {
     b: &'a [u8],
     at: usize,
+    /// The deepest nesting of lists and records accepted.
+    max_depth: u32,
 }
 
 impl Reader<'_> {
@@ -398,7 +400,7 @@ impl Reader<'_> {
     fn payload(&mut self, h: u8, depth: u32) -> Option<Value> {
         // Nested lists and records are bounded: a format error, not a stack
         // overflow, ends a malformed one.
-        if depth > 64 {
+        if depth > self.max_depth {
             return None;
         }
         let (tag, class) = (h >> 3, h & 7);
@@ -532,7 +534,11 @@ fn read_labels(r: &mut Reader<'_>) -> Option<Vec<u64>> {
 /// The label tokens of a record, in ascending order, without decoding its
 /// properties (the statistics, TS-17). `None` for malformed label bytes.
 pub(crate) fn decode_labels(b: &[u8]) -> Option<Vec<u64>> {
-    read_labels(&mut Reader { b, at: 0 })
+    read_labels(&mut Reader {
+        b,
+        at: 0,
+        max_depth: RECORD_DEPTH,
+    })
 }
 
 /// A decoded record: its label tokens, and its properties as (key token,
@@ -543,7 +549,11 @@ pub(crate) type Decoded = (Vec<u64>, Vec<(u64, Value)>);
 /// for malformed bytes, a reserved tag included, or a named zone the
 /// operating system does not know.
 pub(crate) fn decode(b: &[u8]) -> Option<Decoded> {
-    let mut r = Reader { b, at: 0 };
+    let mut r = Reader {
+        b,
+        at: 0,
+        max_depth: RECORD_DEPTH,
+    };
     let labels = read_labels(&mut r)?;
     let mut props = Vec::new();
     let mut prev: Option<u64> = None;
@@ -560,4 +570,66 @@ pub(crate) fn decode(b: &[u8]) -> Option<Decoded> {
         prev = Some(k);
     }
     Some((labels, props))
+}
+
+/// The deepest nesting of lists and records a stored record may hold.
+const RECORD_DEPTH: u32 = 64;
+
+/// The deepest nesting of lists and records the row codec decodes: deeper
+/// than the parser's nesting limit (256, `crate::query::parser::MAX_DEPTH`).
+pub(crate) const ROW_DEPTH: u32 = 1024;
+
+/// Appends `v` in the value payload of the record encoding (TS-21 Row
+/// codec): its header byte, then its payload. The encoding is lossless:
+/// integers exact, floats bit-exact, record fields in their order.
+///
+/// # Errors
+///
+/// As [`encode`].
+pub(crate) fn encode_value(v: &Value, out: &mut Vec<u8>) -> Result<(), TooLarge> {
+    put_value(out, v)
+}
+
+/// Decodes the value [`encode_value`] wrote at the start of `b`, and
+/// returns it with the bytes it took. `None` for malformed bytes or a
+/// nesting deeper than [`ROW_DEPTH`].
+pub(crate) fn decode_value(b: &[u8]) -> Option<(Value, usize)> {
+    let mut r = Reader {
+        b,
+        at: 0,
+        max_depth: ROW_DEPTH,
+    };
+    let v = r.value(0)?;
+    Some((v, r.at))
+}
+
+/// Appends the row `row` (TS-21 Row codec): its slot count as a varint,
+/// then each slot as [`encode_value`] writes it.
+///
+/// # Errors
+///
+/// As [`encode`].
+pub(crate) fn encode_row(row: &[Value], out: &mut Vec<u8>) -> Result<(), TooLarge> {
+    u32::try_from(row.len()).map_err(|_| TooLarge::Size)?;
+    put_varint(out, row.len() as u64);
+    for v in row {
+        put_value(out, v)?;
+    }
+    Ok(())
+}
+
+/// Decodes a row [`encode_row`] wrote, which must take all of `b`. `None`
+/// for malformed bytes.
+pub(crate) fn decode_row(b: &[u8]) -> Option<Vec<Value>> {
+    let mut r = Reader {
+        b,
+        at: 0,
+        max_depth: ROW_DEPTH,
+    };
+    let n = usize::try_from(r.varint()?).ok()?;
+    let mut row = Vec::with_capacity(n.min(1024));
+    for _ in 0..n {
+        row.push(r.value(0)?);
+    }
+    (r.at == b.len()).then_some(row)
 }

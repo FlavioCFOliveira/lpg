@@ -27,7 +27,7 @@ mod graph {
 
     /// The statistics equal an exact recount of the latest committed state.
     fn assert_stats_exact(e: &Engine, what: &str) {
-        let got = e.core().catalog.stats().counts().clone();
+        let got = e.core().catalog.stats().exact();
         let want = recount(e.core()).unwrap();
         assert!(got == want, "{what}: statistics {got:?}, recount {want:?}");
     }
@@ -307,7 +307,9 @@ mod graph {
                 let g = tx.graph(id).unwrap();
                 assert!(!g.nodes.is_pending());
                 assert_eq!(tx.edge(&g, ab).unwrap().unwrap().src, a);
-                assert_eq!(directory(&e), trees + 3);
+                // Its node, edge, adjacency and degree trees and the trees
+                // of its two default lookup indexes (TS-18).
+                assert_eq!(directory(&e), trees + 6);
             } else {
                 assert!(matches!(tx.graph(id), Err(Error::NotFound(_))));
                 assert_eq!(directory(&e), trees, "an aborted graph left a tree");
@@ -695,8 +697,12 @@ mod graph {
     /// TS-17 Statistics, TS-11, TS-13 step 7: the statistics equal a full
     /// recount after a seeded workload on two graphs (one then dropped),
     /// survive a clean reopen without a recount, and after a drop without
-    /// close, whose statistics tree holds older counts, are recounted
-    /// before open returns and equal a recount again.
+    /// close, whose statistics tree holds older counts, are rebuilt by open
+    /// from the logged `STATS_DELTA` records, with no recount (rmp #83,
+    /// counted), and equal a recount again. Distinct keys and update
+    /// counters, which the background job changes in memory only, are
+    /// compared as the commits left them: the job may have run before the
+    /// crash.
     #[test]
     fn statistics_equal_a_recount_after_a_seeded_workload_a_clean_reopen_and_a_crash_reopen() {
         let seed = seed();
@@ -757,26 +763,32 @@ mod graph {
             workload_tx(&e, &mut rng, DEFAULT_GRAPH_ID, &l, &t);
         }
         e.checkpoint().unwrap();
-        let saved = e.core().catalog.stats().counts().clone();
+        let saved = e.core().catalog.stats().exact();
         let mut changed = false;
         for _ in 0..40 {
             workload_tx(&e, &mut rng, DEFAULT_GRAPH_ID, &l, &t);
-            changed |= *e.core().catalog.stats().counts() != saved;
+            changed |= e.core().catalog.stats().exact() != saved;
         }
         assert!(changed, "precondition: the counts moved after the save");
-        let final_counts = e.core().catalog.stats().counts().clone();
+        let final_counts = e.core().catalog.stats().exact();
         drop(e);
         let e = reopen(d.path());
         assert_eq!(
-            crate::catalog::stats::load(e.core())
-                .unwrap()
-                .counts()
-                .clone(),
-            saved,
-            "precondition: the tree holds the older counts"
+            e.core().recounts.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "open recounted"
+        );
+        assert!(e.recovered().stats_records > 0, "precondition: replayed");
+        // The tree held `saved`; the open's checkpoint saved the counts it
+        // recovered (TS-11 Open, rmp #79).
+        assert_ne!(saved, final_counts, "precondition: the counts moved");
+        assert_eq!(
+            crate::catalog::stats::load(e.core()).unwrap().exact(),
+            final_counts,
+            "the open's checkpoint saved the recovered counts"
         );
         assert_eq!(
-            *e.core().catalog.stats().counts(),
+            e.core().catalog.stats().exact(),
             final_counts,
             "seed {seed}"
         );
@@ -842,7 +854,9 @@ mod graph {
         let st = crate::catalog::stats::load(e.core()).unwrap();
         assert_eq!(st.saved_ts(), ts);
         assert_eq!(st.counts(), e.core().catalog.stats().counts());
-        assert_eq!(st.counts().len(), 1);
+        // The label's node count, and the entries and distinct keys of the
+        // default node-label lookup index (TS-18).
+        assert_eq!(st.counts().len(), 3);
         // Nothing changed: the next checkpoint writes no WAL.
         let is_wal = |p: &std::path::Path| p.file_name().and_then(parse_segment_name).is_some();
         let from = fault.calls().len();
@@ -1046,7 +1060,7 @@ mod graph {
         assert!(tx.delete_node(&g, n, false).unwrap());
         tx.commit().expect("a count below zero fails nothing");
         assert!(!e.core().health.is_unusable());
-        assert!(e.core().catalog.stats().counts().is_empty());
+        assert!(e.core().catalog.stats().exact().is_empty());
         assert_stats_exact(&e, "clamped");
         assert_intact(&e);
     }
@@ -1106,6 +1120,10 @@ mod graph {
     fn the_graph_check_stays_within_the_memory_cap() {
         let (_d, e) = crate::tx::tests::db_with_cap(4 << 20);
         pause_gc(&e);
+        // The graph check alone: the index check of the default lookup
+        // indexes holds one leaf of the edge-type index, whose copy grows
+        // with how full its leaves are, not with the graph (rmp #82).
+        crate::test_support::drop_default_lookups(&e);
         let ty = types(&e, 1)[0];
         let mut nodes = Vec::new();
         // Grows the graph to `n` nodes and `8 * n` edges.
@@ -1173,6 +1191,148 @@ mod graph {
         assert!(p[0].contains("belongs to no edge"), "{p:?}");
         assert_eq!(e.check_graphs().unwrap(), p);
     }
+
+    /// rmp #81 acceptance (TS-14 Cursors, design D9): a node delete reads
+    /// and deletes the node's edges in chunks of 1 024, each chunk's
+    /// cursor resuming after the last key of the one before. Without
+    /// `detach`, it fails after its first chunk, with a peak heap within
+    /// 64 KiB of that at degree 10³ (allocation counter). With `detach`,
+    /// deleting a node of degree 10⁵ succeeds and leaves no edge, and its
+    /// transient heap (its peak less what it keeps) is within the default
+    /// write-set quota Q plus [`DELETE_SLACK`] (rmp #130: Q covers the
+    /// write set and the key locks and write keys its first spill
+    /// releases, and each is charged its measured heap); its peak heap is
+    /// within the transaction's final charge, read set included, plus the
+    /// old buffer of the read set's last list doubling and the same slack
+    /// (rmp #136). The self-loops, two
+    /// adjacency entries each, are installed by a bulk build (TS-26 step
+    /// 3), without lookup-index entries, so the default lookup indexes are
+    /// dropped first.
+    #[test]
+    fn deleting_a_node_of_degree_ten_to_the_fifth_streams_its_edges() {
+        use crate::storage::btree::Keys;
+        use crate::test_support::{Generated, install_generated};
+        let (_d, e) = crate::tx::tests::db_with_cap(256 << 20);
+        pause_gc(&e);
+        crate::test_support::drop_default_lookups(&e);
+        let t = types(&e, 1)[0];
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g = graph(&mut tx);
+        let few = tx.create_node(&g, &[], &[]).unwrap();
+        let many = tx.create_node(&g, &[], &[]).unwrap();
+        tx.commit().unwrap();
+        const FEW: u64 = 1_000;
+        const MANY: u64 = 100_000;
+        let first = 1_000_000u64;
+        // Edge `first + i` is a self-loop of `few` for i < FEW, of `many`
+        // after.
+        let hub = |i: u64| if i < FEW { few } else { many };
+        let mut edges = Generated::new(FEW + MANY, |i, k, v| {
+            k.extend_from_slice(&element_key(first + i));
+            v.extend_from_slice(&encode_edge(hub(i), hub(i), t, &[]).unwrap());
+        });
+        // Per node, its OUT entries, then its IN entries.
+        let mut adj = Generated::new(2 * (FEW + MANY), |j, k, _| {
+            let (base, n) = if j < 2 * FEW {
+                (0, FEW)
+            } else {
+                (2 * FEW, MANY)
+            };
+            let (dir, i) = if j - base < n {
+                (OUT, j - base)
+            } else {
+                (IN, j - base - n)
+            };
+            let edge = first + if base == 0 { i } else { FEW + i };
+            let node = hub(edge - first);
+            k.extend_from_slice(&adj_key(Adj {
+                node,
+                dir,
+                ty: t,
+                nbr: node,
+                edge,
+            }));
+        });
+        install_generated(
+            &e,
+            vec![
+                (g.edges, Keys::Prefix, &mut edges),
+                (g.adj, Keys::Fields, &mut adj),
+            ],
+        );
+        let delete = |node: u64, degree: u64| {
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            assert_eq!(tx.expand(&g, node, OUT, None).unwrap().len() as u64, degree);
+            let mut ok = false;
+            let info = allocation_counter::measure(|| {
+                ok = tx.delete_node(&g, node, true).unwrap();
+            });
+            assert!(ok);
+            assert!(tx.expand(&g, node, IN, None).unwrap().is_empty());
+            let (held, reads) = (tx.memory_held(), tx.reads.charged());
+            let growth = tx.reads.last_growth();
+            tx.commit().unwrap();
+            let transient = info.bytes_max - info.bytes_current.max(0) as u64;
+            println!(
+                "degree {degree}: transient heap {transient} bytes, peak {}, kept {}, write set and locks charged {held}, read set charged {reads}, peak less both {}, last read-list doubling {growth}",
+                info.bytes_max,
+                info.bytes_current,
+                info.bytes_max as i64 - (held + reads) as i64
+            );
+            // rmp #136: with the read set charged its heap, the thread's
+            // peak is within what the transaction holds charged at the end,
+            // plus the old read-list buffer its last doubling held (charged
+            // during the doubling), plus the transient slack.
+            assert!(
+                info.bytes_max <= held + reads + growth + DELETE_SLACK,
+                "degree {degree}: peak {} B, charged {held} B + read set {reads} B + doubling {growth} B",
+                info.bytes_max
+            );
+            transient
+        };
+        // Without `detach`: the first chunk finds edges.
+        let refuse = |node: u64| {
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            let mut r = None;
+            let info = allocation_counter::measure(|| {
+                r = Some(tx.delete_node(&g, node, false));
+            });
+            assert!(matches!(r, Some(Err(Error::EdgesStillExist))), "{r:?}");
+            tx.abort();
+            info.bytes_max
+        };
+        refuse(few);
+        let (refused_few, refused_many) = (refuse(few), refuse(many));
+        println!(
+            "without detach: peak heap {refused_few} bytes at degree 10^3, {refused_many} at 10^5"
+        );
+        assert!(
+            refused_many <= refused_few + (64 << 10),
+            "peak heap {refused_few} bytes at degree 10^3, {refused_many} at 10^5"
+        );
+        let at_few = delete(few, FEW);
+        let at_many = delete(many, MANY);
+        let mut tx = e.begin(Isolation::Snapshot).unwrap();
+        assert!(tx.node(&g, many).unwrap().is_none());
+        assert!(tx.expand(&g, many, OUT, None).unwrap().is_empty());
+        assert!(tx.edge(&g, first + FEW).unwrap().is_none());
+        tx.abort();
+        let quota = crate::tx::ws_quota(256 << 20);
+        println!("degree 10^5: transient heap {at_many} bytes, quota {quota}");
+        assert!(
+            at_many <= quota + DELETE_SLACK,
+            "transient heap {at_few} bytes at degree 10^3, {at_many} at 10^5, quota {quota}"
+        );
+    }
+
+    /// The transient heap of the degree-10⁵ delete allowed beyond the
+    /// write-set quota (rmp #130 AC 2), and of its peak beyond the
+    /// transaction's charge (rmp #136): the freeze workspace, the chunk
+    /// reads' buffers and the per-call buffers. Measured: 140 211 B of
+    /// transient heap in all, against 74 612 043 B before rmp #130; a peak
+    /// of 78 748 904 B, 3 212 012 B above the final charge of 75 536 892 B,
+    /// with a last read-list doubling of 6 291 456 B (rmp #136).
+    const DELETE_SLACK: u64 = 256 << 10;
 }
 
 /// `shuttle` schedules of graph writers and checkpoints (TS-30
@@ -1225,7 +1385,7 @@ fn shuttle_graph_writers_and_checkpoints_keep_the_statistics_exact() {
                 });
             });
             let exact = |e: &Engine| {
-                let got = e.core().catalog.stats().counts().clone();
+                let got = e.core().catalog.stats().exact();
                 assert_eq!(got, recount(e.core()).unwrap());
                 let p = e.check_integrity().unwrap();
                 assert!(p.is_empty(), "{p:?}");

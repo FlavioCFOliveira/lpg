@@ -1,7 +1,7 @@
 ---
 title: Values and types
 status: draft
-last-reviewed: 2026-10-11
+last-reviewed: 2026-12-10
 related:
   - query-engine.md
   - bolt.md
@@ -19,7 +19,7 @@ related:
     - boxed: every zoned date-time, named or offset-only, and points (`src/types/mod.rs:59-63, 80`).
   - **Temporal.** Arithmetic, IANA time zones and the current time come from `jiff`. Zone rules are read from the operating system (`/usr/share/zoneinfo`, or `TZDIR`) through jiff's `tzdb-zoneinfo` feature (`Cargo.toml:15`). New sessions use UTC. Transaction, statement and realtime clocks read the system clock.
     - **Zone links** (`src/types/zone_links.rs`). Zone names are normalised through a table built into the crate before they enter an index key or the zoned date-time order (`normalize_zone`, `src/types/temporal.rs:51-59`). The table holds the 253 `Link` lines of IANA tzdata 2026e in its default build, without `backzone` (`etcetera` 1, `backward` 252; public domain). It is not read from the host: a host's `tzdata.zi` may be built with `backzone`, which makes some links zones (`src/types/temporal.rs:17-23`), so index keys would depend on the host.
-    - The table is part of format version 1. Changing it needs a new format version and a migration that rebuilds the index keys holding zone names ([TS-28](operations.md#ts-28-format-versioning-and-migration)).
+    - The table is part of the on-disk format. Changing it needs a new format version and a migration that rebuilds the index keys holding zone names ([TS-28](operations.md#ts-28-format-versioning-and-migration)).
     - **Zoned date-time flag.** `jiff` turns a zero offset into its UTC zone, which has a name (`TimeZone::fixed`, `iana_name`), so a runtime zoned date-time carries a `named` flag that keeps an offset-only `+00:00` value offset-only (`src/types/mod.rs:101-115`).
     - **Stored named zones.** Decoding a stored named zone keeps its name and its stored offset when the host lacks the zone or the zone's rules give another offset at that instant (`ZonedDateTime::stored`, `src/types/mod.rs:129-149`).
     - **`DURATION(DAY TO SECOND)`** holds seconds and nanoseconds; each day is folded into 86 400 seconds (`src/types/mod.rs:66-68, 172-181`).
@@ -34,7 +34,8 @@ related:
   - **Record encoding** in the node and edge trees (`src/types/record.rs:1-32`): sorted label tokens, then properties sorted by key token. Each property has a compact header (type tag, key-token delta, length class) and a minimum-width payload. Values above the inline threshold go to overflow pages ([TS-05](storage.md#ts-05-files-and-pages)).
     - **Header byte.** Type tag in the high five bits, length class in the low three. Tags: 0 null, 1 boolean, 2 integer, 3 float, 4 string, 5 byte string, 6 list, 7 record, 8 path, 9 node, 10 edge, 11 date, 12 local time, 13 local date-time, 14 zoned time, 15 zoned date-time, 16 `DURATION(YEAR TO MONTH)`, 17 `DURATION(DAY TO SECOND)`, 18 point; 19–27 reserved (Numeric types, below).
     - **Zoned date-time.** Class 0: the instant, then the offset. Class 1: the instant, then the zone name, then the offset. The instant is the floor of its Unix seconds (zigzag varint), then nanoseconds in `0..1e9` (varint), as Neo4j's property store keeps it (R-NEO `community/record-storage-engine/.../store/TemporalType.java:418-446`, `community/values/.../utils/TemporalValueWriterAdapter.java:68-80`).
-  - **Index key encoding.** Order-preserving bytes per type, separate from the record encoding.
+  - **Row codec** (design Q2, [M-S8Q](../evidence/sprint-8/04-query-algo-design.md)). Spill files hold rows and values in the record encoding's value payload (`put_value`, `src/types/record.rs:121`), exposed as `encode_value` and `decode_value`, and as `encode_row` and `decode_row`: a row is its slot count (varint), then each slot. The decoder accepts lists and records nested up to 1 024 deep (`ROW_DEPTH`), deeper than the parser's limit of 256; a stored record accepts 64. The payload is lossless: integers exact; floats bit-exact, narrowed to 4 bytes only when the narrowed value has the same bits (`record.rs:142-151`); record fields in their order; paths, nodes, edges, temporal and spatial values included. Spilled operators therefore return the values they read ([TS-20](query-engine.md#ts-20-binder-planner-and-execution) Memory).
+  - **Index key encoding.** Order-preserving bytes per type, separate from the record encoding. Every encoding is self-delimiting, so index keys, and the sort keys of [TS-20](query-engine.md#ts-20-binder-planner-and-execution), are prefix-free ([TS-05](storage.md#ts-05-files-and-pages) Key size).
   - **Lexical forms and type names**, used by import, export and literals. A lexical form is the text of a CSV field, of a GraphML `<data>` element and of the `"$value"` string of a JSON Lines tagged object; the type name is the text of an `lpg:<type name>` CSV column, of `"$lpg_type"` and of the GraphML type attribute ([TS-26](operations.md#ts-26-backup-restore-import-and-export)). One row per type of Runtime value; each example is a unit test that formats and parses it.
 
     | Type | Type name | Lexical form (written; read) | Source | Example |
@@ -75,7 +76,7 @@ related:
     | Temporal | IL024 (386), IA026 (130), ID048 (186) | Fractional seconds to nanoseconds (9 digits); no leap seconds; default time zone displacement UTC. |
     | Sizes | IL001 (342), IL002 (346), IL013 (366), IL015 (370) | Label-set and property-set cardinality, string length (in UTF-8 bytes) and the cardinality of lists and records are each bounded by a `u32` count or length field of the record encoding (2<sup>32</sup> − 1) and by the memory cap ([TS-08](storage.md#ts-08-buffer-pool-and-memory-cap)). An edge has exactly one edge type ([TS-06](storage.md#ts-06-graph-layout)), so its label set has one label. No other minimum is set: the minimum the standard requires is in its rules, which are not available (OQ-005). |
     | Transactions | ID006 (154), IE002 (306), IE004 (314) | Serializable by default; snapshot isolation is the one relaxation, selected per transaction through the Rust API only ([FR-TX-003, FR-TX-004](../functional-spec/functional-requirements.md#transactions); [TS-15](transactions-and-recovery.md#ts-15-serializable-isolation-and-write-locks)). Confirmed by the user on 2026-10-07. |
-    | Directory nesting | IL020 (378) | No fixed maximum depth. The 1 024-byte key limit ([TS-05](storage.md#ts-05-files-and-pages)) bounds each name, not the depth, because a catalog key holds the parent's identifier and the name ([TS-17](catalog-and-indexes.md#ts-17-catalog-and-statistics)). |
+    | Directory nesting | IL020 (378) | No fixed maximum depth. The 1 000-byte limit of a stamped key ([TS-05](storage.md#ts-05-files-and-pages) Key size) bounds each name, not the depth, because a catalog key holds the parent's identifier and the name ([TS-17](catalog-and-indexes.md#ts-17-catalog-and-statistics)). |
 
   - **Implementation-defined choices of 2026-10-08** (BR-GQL-002; the user approved the rule "Neo4j first, then Memgraph, else the reference the blocking task cites", rmp task #38). "zu" and the place of Memgraph are as in [TS-19](query-engine.md#ts-19-parser); tasks #42 and #43 cite zu. Neo4j paths are under R-NEO `community/`.
 
@@ -119,7 +120,7 @@ related:
 
     Not reached by the supported codes (TS-19): ID004 (146, constructors without values: GV45, GV50), ID057 (194) and ID058 (198) (`WITH ORDINALITY`, `WITH OFFSET`: GQ11, GQ24), ID062 (210, `LIMIT`, `OFFSET`, path counts: GQ12, GQ13, G016, G019, G020), ID069 (238, GF01–GF03), ID070 (242, GF12, GF13), ID099 (298, GF11).
   - **Points** (user decision 2026-10-08, OQ-006): points enter and leave only as values, through parameters, properties and results. Constructors, distance and the distance-within search that uses the point index are built-in procedures invoked with `CALL`: `point`, `point.distance`, `point.nodesWithinDistance`, `point.edgesWithinDistance` ([TS-24](interfaces.md#ts-24-procedures-functions-metrics-and-events)). Whether Point2D and Point3D conflict with the norm stays unverified (OQ-006).
-- **Satisfies**: FR-TYPE-001, FR-TYPE-002, FR-TYPE-004, FR-TYPE-006, FR-TYPE-007, FR-SES-003, FR-BOLT-005, BR-BOLT-001, FR-IMP-006, NFR-PERF-003, BR-GQL-002.
+- **Satisfies**: FR-TYPE-001, FR-TYPE-002, FR-TYPE-004, FR-TYPE-006, FR-TYPE-007, FR-SES-003, FR-BOLT-005, BR-BOLT-001, FR-IMP-006, NFR-PERF-003, BR-GQL-002, FR-LIM-008.
 - **Evidence**:
   - jiff reads `/usr/share/zoneinfo`, or `TZDIR`, by default on Unix, and bundles zone data only with the `tzdb-bundle-*` features (D-JIFF).
   - jiff 0.2.38: `TimeZone::fixed` returns `TimeZone::UTC` for a zero offset (`src/tz/timezone.rs:457-464`), and `iana_name` returns `"UTC"` for it and `None` for a fixed offset; it only canonicalises case and resolves no link (`src/tz/timezone.rs:652-679`).

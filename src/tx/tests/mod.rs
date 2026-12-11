@@ -1,6 +1,6 @@
 //! Tests of the transaction layer: MVCC (TS-14, rmp #27), isolation and
 //! locks (TS-15, #28, with the Hermitage scenarios and Elle histories),
-//! garbage collection (#29).
+//! garbage collection (#29), summaries of committed write-key sets (#76).
 
 use std::time::Duration;
 
@@ -12,6 +12,8 @@ use crate::sync::Arc;
 use crate::test_support::{graph_dir, no_flush};
 
 #[cfg(not(any(loom, shuttle)))]
+mod cursor;
+#[cfg(not(any(loom, shuttle)))]
 mod elle;
 #[cfg(not(any(loom, shuttle)))]
 mod gc;
@@ -20,9 +22,15 @@ mod hermitage;
 #[cfg(not(any(loom, shuttle)))]
 mod isolation;
 #[cfg(not(any(loom, shuttle)))]
+mod large;
+#[cfg(not(any(loom, shuttle)))]
 mod mvcc;
+#[cfg(not(any(loom, shuttle)))]
+mod prelatch;
 #[cfg(all(shuttle, not(loom)))]
 mod shuttle;
+#[cfg(not(any(loom, shuttle)))]
+mod summaries;
 
 /// Memory cap of these tests: 32 MiB.
 pub(crate) const CAP: u64 = 32 << 20;
@@ -33,7 +41,9 @@ pub(crate) fn tuning() -> Tuning {
     Tuning {
         checkpoint_interval: Duration::from_secs(3600),
         checkpoint_commits: u64::MAX,
+        checkpoint_wal_bytes: u64::MAX,
         gc_interval: Duration::from_secs(3600),
+        cleaner: true,
     }
 }
 
@@ -104,16 +114,42 @@ pub(crate) fn all(tx: &mut Transaction, t: Tree) -> Vec<(Vec<u8>, Vec<u8>)> {
     out
 }
 
-/// Every physical entry of `t` with its stamps.
+/// Every physical entry of `t` with its stamps, version entries (TS-06)
+/// included.
 pub(crate) fn raw(e: &Engine, t: Tree) -> Vec<(Vec<u8>, Vec<u8>, Stamps)> {
     let mut out = Vec::new();
     e.store()
-        .scan_prefix_stamped(t, b"", |k, v, s| {
+        .scan_prefix_all(t, b"", |k, v, s| {
             out.push((k.to_vec(), v.to_vec(), s));
             true
         })
         .unwrap();
     out
+}
+
+/// The version entries (TS-06) of every live tree of the database.
+pub(crate) fn version_entries(e: &Engine) -> usize {
+    use crate::storage::btree::decode_directory_entry;
+    let store = e.store();
+    let mut trees = Vec::new();
+    store
+        .scan_prefix(DIRECTORY, b"", |k, v| {
+            if let (Ok(id), Some((root, 0))) = (<[u8; 8]>::try_from(k), decode_directory_entry(v)) {
+                trees.push(Tree::new(u64::from_be_bytes(id), root));
+            }
+            true
+        })
+        .unwrap();
+    let mut n = 0;
+    for t in trees {
+        store
+            .scan_prefix_all(t, b"", |_, _, st| {
+                n += usize::from(st.version);
+                true
+            })
+            .unwrap();
+    }
+    n
 }
 
 /// Waits, without timing, until `n` lock requests wait; panics after

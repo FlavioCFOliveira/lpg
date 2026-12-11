@@ -54,12 +54,14 @@
 use rand::RngExt;
 
 use super::config::{Def, Key, Ty};
+use super::derived::Derived;
 use super::kernels::{self, NONE, id_value, node_index};
-use super::projection::{Ix, Projection, with_projection};
-use super::{Arg, ArgDefault, Entry, NODE_WRITE_COLUMNS, Output, Run, WriteKind};
+use super::projection::{DiskProjection, Ix, RunCsr, with_projection};
+use super::{Arg, ArgDefault, Entry, NODE_WRITE_COLUMNS, OutRows, Output, Run, WriteKind};
 use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
+use crate::storage::spill::array::Equal;
 use crate::types::Value;
 
 const TRAVERSE_COLUMNS: &[&str] = &["sourceNode", "nodeIds", "path"];
@@ -262,7 +264,7 @@ pub(crate) const DOMINATORS: Entry = Entry {
 
 /// The dense index of the node of configuration key `key`.
 pub(crate) fn key_node<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     r: &Run<'_, '_>,
     key: &str,
 ) -> Result<usize, Error> {
@@ -271,7 +273,7 @@ pub(crate) fn key_node<I: Ix>(
 
 /// The dense indexes of the nodes of a [`Ty::Nodes`] key.
 pub(crate) fn key_nodes<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     r: &Run<'_, '_>,
     key: &str,
 ) -> Result<Vec<usize>, Error> {
@@ -295,7 +297,11 @@ fn run_dfs(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => traverse(p, r, false))
 }
 
-fn traverse<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>, breadth: bool) -> Result<Output, Error> {
+fn traverse<I: Ix>(
+    p: &DiskProjection<I>,
+    r: &mut Run<'_, '_>,
+    breadth: bool,
+) -> Result<Output, Error> {
     let source = key_node(p, r, "sourceNode")?;
     let targets = key_nodes(p, r, "targetNodes")?;
     let depth = max_depth(r);
@@ -315,7 +321,7 @@ fn traverse<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>, breadth: bool) -> Res
         ),
         Value::Null,
     ];
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     r.emit(&mut rows, row)?;
     Ok(Output::Rows {
         rows,
@@ -401,7 +407,7 @@ impl HopTypes {
 /// level 0 is the start node; the loop stops after `distance` levels, or
 /// at the first empty level when `stop_empty`.
 fn hop_levels<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     r: &mut Run<'_, '_>,
     stop_empty: bool,
 ) -> Result<Option<Vec<Vec<usize>>>, Error> {
@@ -422,14 +428,14 @@ fn hop_levels<I: Ix>(
         for &v in levels.last().expect("a level") {
             if !types.incoming.is_empty() {
                 for (u, slot) in p.inc(v) {
-                    if HopTypes::admits(&types.incoming, p.edge_types[slot]) && !known[u.index()] {
+                    if HopTypes::admits(&types.incoming, p.edge_type(slot)) && !known[u.index()] {
                         set.push(u.index());
                     }
                 }
             }
             if !types.outgoing.is_empty() {
                 for (w, slot) in p.out(v) {
-                    if HopTypes::admits(&types.outgoing, p.edge_types[slot]) && !known[w.index()] {
+                    if HopTypes::admits(&types.outgoing, p.edge_type(slot)) && !known[w.index()] {
                         set.push(w.index());
                     }
                 }
@@ -454,11 +460,11 @@ fn run_at_hop(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => at_hop(p, r))
 }
 
-fn at_hop<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
-    let mut rows = Vec::new();
+fn at_hop<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+    let mut rows = OutRows::new();
     if let Some(levels) = hop_levels(p, r, true)? {
         for v in levels.last().expect("a level") {
-            r.emit(&mut rows, vec![Value::Node(p.ids[*v])])?;
+            r.emit(&mut rows, vec![Value::Node(p.id(*v))])?;
         }
     }
     Ok(Output::Rows {
@@ -471,11 +477,11 @@ fn run_by_hop(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => by_hop(p, r))
 }
 
-fn by_hop<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
-    let mut rows = Vec::new();
+fn by_hop<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+    let mut rows = OutRows::new();
     let levels = hop_levels(p, r, false)?.unwrap_or_default();
     for level in levels.iter().skip(1) {
-        let list: Vec<Value> = level.iter().map(|v| Value::Node(p.ids[*v])).collect();
+        let list: Vec<Value> = level.iter().map(|v| Value::Node(p.id(*v))).collect();
         r.emit(&mut rows, vec![Value::List(list.into())])?;
     }
     Ok(Output::Rows {
@@ -581,10 +587,10 @@ impl PathHelper {
             .map_or(Dir::None, |(_, d)| *d)
     }
 
-    fn label_bools<I: Ix>(&self, p: &Projection<I>, v: usize) -> LabelBools {
+    fn label_bools<I: Ix>(&self, p: &DiskProjection<I>, v: usize) -> LabelBools {
         let mut b = LabelBools::default();
         let has = |set: &[Option<u64>], l: u64| set.contains(&Some(l));
-        for &l in p.labels_of(v) {
+        for l in p.labels_of(v) {
             b.blacklisted |= has(&self.blacklist, l);
             b.terminated |= has(&self.termination, l);
             b.end_node |= has(&self.end_list, l);
@@ -624,7 +630,7 @@ impl PathHelper {
 }
 
 /// The edges of `v` on one side: (other node, forward position).
-fn side<I: Ix>(p: &Projection<I>, v: usize, outgoing: bool) -> Vec<(usize, usize)> {
+fn side<I: Ix>(p: &DiskProjection<I>, v: usize, outgoing: bool) -> Vec<(usize, usize)> {
     let adj = if outgoing { p.out(v) } else { p.inc(v) };
     adj.map(|(w, slot)| (w.index(), slot)).collect()
 }
@@ -632,12 +638,11 @@ fn side<I: Ix>(p: &Projection<I>, v: usize, outgoing: bool) -> Vec<(usize, usize
 /// MAGE `PathExpand`: every trail from the start nodes (module
 /// documentation).
 struct Expand<'a, I> {
-    p: &'a Projection<I>,
+    p: &'a DiskProjection<I>,
     h: PathHelper,
     nodes: Vec<usize>,
     slots: Vec<usize>,
-    used: Vec<bool>,
-    out: Vec<Value>,
+    out: OutRows,
 }
 
 impl<I: Ix> Expand<'_, I> {
@@ -659,9 +664,11 @@ impl<I: Ix> Expand<'_, I> {
         let mut out = Vec::new();
         for outgoing in [false, true] {
             for (w, slot) in side(self.p, v, outgoing) {
-                let ty = self.p.edge_types[slot];
+                let ty = self.p.edge_type(slot);
                 let wanted = self.h.direction(ty);
-                if (wanted == Dir::None && !self.h.any_directed(outgoing)) || self.used[slot] {
+                if (wanted == Dir::None && !self.h.any_directed(outgoing))
+                    || self.slots.contains(&slot)
+                {
                     continue;
                 }
                 let current = if outgoing {
@@ -701,8 +708,7 @@ impl<I: Ix> Expand<'_, I> {
             if size >= self.h.min_hops && size <= self.h.max_hops && self.h.labels_valid(b) {
                 trace!("emit", "{:?}", self.trail());
                 let path = kernels::path_value(self.p, &self.nodes, &self.slots);
-                r.mem.grow(crate::query::exec::value_bytes(&path))?;
-                self.out.push(path);
+                r.emit(&mut self.out, vec![path])?;
             }
             let next = if self.h.continue_expanding(b, size + 1) {
                 r.mem.check_now()?;
@@ -718,14 +724,12 @@ impl<I: Ix> Expand<'_, I> {
                 };
                 if let Some(&(w, slot)) = edges.get(*at) {
                     *at += 1;
-                    self.used[slot] = true;
                     self.nodes.push(w);
                     self.slots.push(slot);
                     break;
                 }
                 frames.pop();
-                if let Some(slot) = self.slots.pop() {
-                    self.used[slot] = false;
+                if self.slots.pop().is_some() {
                     self.nodes.pop();
                 }
             }
@@ -737,7 +741,7 @@ fn run_expand(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => expand(p, r))
 }
 
-fn expand<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn expand<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let mut starts = key_nodes(p, r, "start")?;
     starts.sort_unstable();
     starts.dedup();
@@ -756,33 +760,29 @@ fn expand<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error
     let mut h = PathHelper::new(r, &labels, &rels)?;
     h.min_hops = r.cfg.int("minHops");
     h.max_hops = r.cfg.int("maxHops");
-    let m = p.edge_ids.len();
-    r.mem.grow(m)?;
+    // The edges of the current trail are the trail's own `slots` (at most
+    // `maxHops`), not a flag per edge (design Q5 §5.6); the paths are
+    // spooled as they are found.
     let mut e = Expand {
         p,
         h,
         nodes: Vec::new(),
         slots: Vec::new(),
-        used: vec![false; m],
-        out: Vec::new(),
+        out: OutRows::new(),
     };
     for s in starts {
         e.nodes = vec![s];
         e.slots.clear();
         e.dfs(r)?;
     }
-    let mut rows = Vec::new();
-    for path in std::mem::take(&mut e.out) {
-        r.emit(&mut rows, vec![path])?;
-    }
     Ok(Output::Rows {
-        rows,
+        rows: e.out,
         extra: Vec::new(),
     })
 }
 
 /// MAGE `PathSubgraph::BFS`: the returned nodes, in MAGE's order.
-fn subgraph<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Vec<usize>, Error> {
+fn subgraph<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Vec<usize>, Error> {
     let mut starts = key_nodes(p, r, "startNode")?;
     starts.sort_unstable();
     starts.dedup();
@@ -842,7 +842,7 @@ fn subgraph<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Vec<usize>,
                 if visited[w] {
                     continue;
                 }
-                let ty = p.edge_types[slot];
+                let ty = p.edge_type(slot);
                 let wanted = h.direction(ty);
                 if (h.begin_sequence_at_start || hops != 0)
                     && wanted == Dir::None
@@ -879,11 +879,11 @@ fn run_subgraph_nodes(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => subgraph_nodes(p, r))
 }
 
-fn subgraph_nodes<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn subgraph_nodes<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let nodes = subgraph(p, r)?;
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for v in nodes {
-        r.emit(&mut rows, vec![Value::Node(p.ids[v])])?;
+        r.emit(&mut rows, vec![Value::Node(p.id(v))])?;
     }
     Ok(Output::Rows {
         rows,
@@ -895,7 +895,7 @@ fn run_subgraph_all(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => subgraph_all(p, r))
 }
 
-fn subgraph_all<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn subgraph_all<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let nodes = subgraph(p, r)?;
     let mut member = r.mem.vec(p.node_count(), false)?;
     for v in &nodes {
@@ -903,7 +903,7 @@ fn subgraph_all<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output,
     }
     // Each relationship once: under `UNDIRECTED` `out` lists an edge from
     // both ends (rmp #71).
-    let mut taken = r.mem.vec(p.edge_ids.len(), false)?;
+    let mut taken = r.mem.vec(p.edge_count(), false)?;
     let mut rels = Vec::new();
     for v in &nodes {
         for (w, slot) in p.out(*v) {
@@ -913,8 +913,8 @@ fn subgraph_all<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output,
             }
         }
     }
-    let list: Vec<Value> = nodes.iter().map(|v| Value::Node(p.ids[*v])).collect();
-    let mut rows = Vec::new();
+    let list: Vec<Value> = nodes.iter().map(|v| Value::Node(p.id(*v))).collect();
+    let mut rows = OutRows::new();
     r.emit(
         &mut rows,
         vec![Value::List(list.into()), Value::List(rels.into())],
@@ -938,7 +938,7 @@ struct Walk {
     weighted: bool,
 }
 
-fn random_walk<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn random_walk<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let mut starts = key_nodes(p, r, "sourceNodes")?;
     starts.sort_unstable();
     starts.dedup();
@@ -950,29 +950,34 @@ fn random_walk<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, 
         out: 1.0 / r.cfg.float("inOutFactor"),
         weighted: r.cfg.str("relationshipWeightProperty").is_some(),
     };
-    if w.weighted && p.edge_props[0].iter().any(|x| x.is_nan() || *x < 0.0) {
+    if w.weighted && p.edge_values(0).any(|x| x.is_nan() || x < 0.0) {
         return Err(invalid(
             "the relationship weights of a random walk must be numbers of at least 0",
         ));
     }
-    let count = if all { p.node_count() } else { starts.len() };
-    r.mem.grow(
-        count
-            .saturating_mul(w.per_node)
-            .saturating_mul(w.length)
-            .saturating_mul(2 * size_of::<usize>()),
+    // The walks are spooled block by block (design Q5 §5.6, 006): per
+    // worker, the nodes and edges of one walk.
+    r.sched.reduce_workers(
+        r.mem,
+        0,
+        w.length
+            .saturating_add(1)
+            .saturating_mul(4 * size_of::<usize>()),
     )?;
     let seed = r.cfg.seed();
-    let walks = r.sched.map(|b, range| {
+    let starts = &starts;
+    let w = &w;
+    let mut rows = OutRows::new();
+    let sched = r.sched;
+    sched.map_spooled(r.mem, &mut rows, |b, range, out| {
         let mut rng = super::sched::rng(seed, b);
-        let nodes: Vec<usize> = if all {
-            range.collect()
+        let lo = starts.partition_point(|v| *v < range.start);
+        let hi = starts.partition_point(|v| *v < range.end);
+        let nodes: Box<dyn Iterator<Item = usize>> = if all {
+            Box::new(range)
         } else {
-            let lo = starts.partition_point(|v| *v < range.start);
-            let hi = starts.partition_point(|v| *v < range.end);
-            starts[lo..hi].to_vec()
+            Box::new(starts[lo..hi].iter().copied())
         };
-        let mut out = Vec::new();
         for s in nodes {
             // GDS starts no walk from a node without outgoing edges
             // (`traversal/RandomWalkTask.java` `run`; rmp #71).
@@ -980,17 +985,14 @@ fn random_walk<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, 
                 continue;
             }
             for _ in 0..w.per_node {
-                out.push(one_walk(p, &w, s, &mut rng));
+                let (nodes, slots) = one_walk(p, w, s, &mut rng);
+                let ids: Vec<Value> = nodes.iter().map(|v| id_value(p, *v)).collect();
+                let path = kernels::path_value(p, &nodes, &slots);
+                out.emit(&[Value::List(ids.into()), path])?;
             }
         }
-        out
+        p.check()
     })?;
-    let mut rows = Vec::new();
-    for (nodes, slots) in walks.into_iter().flatten() {
-        let ids: Vec<Value> = nodes.iter().map(|v| id_value(p, *v)).collect();
-        let path = kernels::path_value(p, &nodes, &slots);
-        r.emit(&mut rows, vec![Value::List(ids.into()), path])?;
-    }
     Ok(Output::Rows {
         rows,
         extra: Vec::new(),
@@ -999,7 +1001,7 @@ fn random_walk<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, 
 
 /// One walk from `s`: its nodes and the edges taken.
 fn one_walk<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     w: &Walk,
     s: usize,
     rng: &mut rand::rngs::ChaCha8Rng,
@@ -1051,10 +1053,10 @@ fn run_topological_sort(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => topological_sort(p, r))
 }
 
-fn topological_sort<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn topological_sort<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let levels = kernels::levels(p, r.sched, r.mem)?;
     let with_distance = r.cfg.bool("computeMaxDistanceFromSource");
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for (k, level) in levels.iter().enumerate() {
         for v in level {
             let d = if with_distance {
@@ -1082,7 +1084,11 @@ fn run_descendants(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 /// The nodes reachable from the argument node over outgoing
 /// (`forward`) or incoming edges, in breadth-first order, without the
 /// node itself (module documentation).
-fn reach<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>, forward: bool) -> Result<Output, Error> {
+fn reach<I: Ix>(
+    p: &DiskProjection<I>,
+    r: &mut Run<'_, '_>,
+    forward: bool,
+) -> Result<Output, Error> {
     let start = node_index(p, &r.args[0], "node")?;
     let n = p.node_count();
     let mut seen = r.mem.vec(n, false)?;
@@ -1102,8 +1108,8 @@ fn reach<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>, forward: bool) -> Result
             }
         }
     }
-    let list: Vec<Value> = out.iter().map(|v| Value::Node(p.ids[*v])).collect();
-    let mut rows = Vec::new();
+    let list: Vec<Value> = out.iter().map(|v| Value::Node(p.id(*v))).collect();
+    let mut rows = OutRows::new();
     r.emit(&mut rows, vec![Value::List(list.into())])?;
     Ok(Output::Rows {
         rows,
@@ -1115,12 +1121,12 @@ fn run_has_path(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => has_path(p, r))
 }
 
-fn has_path<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn has_path<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let a = key_node(p, r, "sourceNode")?;
     let b = key_node(p, r, "targetNode")?;
     r.mem.grow(2 * p.node_count() * size_of::<usize>())?;
     let connected = petgraph::algo::has_path_connecting(p, I::new(a), I::new(b), None);
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     r.emit(
         &mut rows,
         vec![id_value(p, a), id_value(p, b), Value::Bool(connected)],
@@ -1135,7 +1141,7 @@ fn run_dominators(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => dominators(p, r))
 }
 
-fn dominators<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn dominators<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let root = key_node(p, r, "sourceNode")?;
     let n = p.node_count();
     r.mem.grow(8 * n * size_of::<usize>())?;
@@ -1151,8 +1157,13 @@ fn dominators<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, E
             trace!("idom", "{v} {}", x.index());
         }
     }
-    let mut frontier: Vec<Vec<usize>> = vec![Vec::new(); n];
+    // The dominance frontiers as `(v, u)` pairs, sorted and deduplicated
+    // by one sort keyed `v ‖ u` (design Q5 §5.6): their total can exceed
+    // `n`.
+    let mut frontier = RunCsr::new(r.mem, n, false, Equal::Dedupe);
+    let mut seq = 0u64;
     for u in (0..n).filter(|u| reached[*u]) {
+        r.mem.st.tick()?;
         let mut preds: Vec<usize> = p.inc(u).map(|(x, _)| x.index()).collect();
         preds.sort_unstable();
         preds.dedup();
@@ -1163,7 +1174,8 @@ fn dominators<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, E
                 }
                 while v != idom[u] {
                     trace!("frontier", "{v} gets {u}");
-                    frontier[v].push(u);
+                    frontier.push(r.mem, v, u, seq, 0)?;
+                    seq += 1;
                     if v == root {
                         break;
                     }
@@ -1172,17 +1184,17 @@ fn dominators<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, E
             }
         }
     }
-    let mut rows = Vec::new();
+    p.check()?;
+    let frontier = Derived::new(frontier.finish(r.mem)?, p.sticky_arc());
+    let mut rows = OutRows::new();
     for v in (0..n).filter(|v| reached[*v]) {
-        let mut f = std::mem::take(&mut frontier[v]);
-        f.sort_unstable();
-        f.dedup();
+        let f = frontier.of(v);
         let dom = if idom[v] == NONE {
             Value::Null
         } else {
             id_value(p, idom[v])
         };
-        let list: Vec<Value> = f.iter().map(|x| id_value(p, *x)).collect();
+        let list: Vec<Value> = f.iter().map(|x| id_value(p, x)).collect();
         r.emit(
             &mut rows,
             vec![id_value(p, v), dom, Value::List(list.into())],

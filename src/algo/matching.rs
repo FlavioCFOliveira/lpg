@@ -123,10 +123,11 @@ use rand::RngExt;
 
 use super::config::{Def, Key, NODE_WRITE, REL_WRITE, Ty};
 use super::kernels::{self, Simple, id_value};
-use super::projection::{Ix, Projection, with_projection};
+use super::projection::{DiskProjection, Ix, with_projection};
 use super::sched::rng;
 use super::{
-    Arg, ArgDefault, EDGE_PROP_WRITE_COLUMNS, Entry, Output, REL_WRITE_COLUMNS, Run, WriteKind,
+    Arg, ArgDefault, EDGE_PROP_WRITE_COLUMNS, Entry, OutRows, Output, REL_WRITE_COLUMNS, Run,
+    WriteKind,
 };
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -273,14 +274,14 @@ fn invalid(what: &str) -> Error {
 /// A petgraph `UnGraph` of the simple graph `s`.
 fn ungraph(s: &Simple) -> UnGraph<(), ()> {
     let n = s.len();
-    let mut g = UnGraph::with_capacity(n, s.col.len() / 2);
+    let mut g = UnGraph::with_capacity(n, s.entries() / 2);
     for _ in 0..n {
         g.add_node(());
     }
     for v in 0..n {
         for w in s.of(v) {
-            if v < *w {
-                g.add_edge(NodeIndex::new(v), NodeIndex::new(*w), ());
+            if v < w {
+                g.add_edge(NodeIndex::new(v), NodeIndex::new(w), ());
             }
         }
     }
@@ -296,10 +297,10 @@ fn run_maximum_matching(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => maximum_matching(p, r))
 }
 
-fn maximum_matching<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn maximum_matching<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let s = kernels::simple(p, r.mem)?;
     let n = p.node_count();
-    r.mem.grow(n * 64 + s.col.len() * 48)?;
+    r.mem.grow(n * 64 + s.entries() * 48)?;
     let g = ungraph(&s);
     trace!(
         "graph",
@@ -320,7 +321,7 @@ fn maximum_matching<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Out
             .map(|v| m.mate(NodeIndex::new(v)).map(|w| w.index()))
             .collect::<Vec<_>>()
     );
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for v in 0..n {
         if let Some(w) = m.mate(NodeIndex::new(v))
             && v < w.index()
@@ -354,12 +355,12 @@ pub(crate) fn bipartite_matching_size(s: &Simple, looped: bool) -> usize {
         let mut queue = VecDeque::from([start]);
         while let Some(v) = queue.pop_front() {
             for w in s.of(v) {
-                if color[*w] == color[v] {
+                if color[w] == color[v] {
                     return 0;
                 }
-                if color[*w] == NONE {
-                    color[*w] = 1 - color[v];
-                    queue.push_back(*w);
+                if color[w] == NONE {
+                    color[w] = 1 - color[v];
+                    queue.push_back(w);
                 }
             }
         }
@@ -378,7 +379,7 @@ pub(crate) fn bipartite_matching_size(s: &Simple, looped: bool) -> usize {
         let mut via: Vec<usize> = Vec::new();
         let mut found = None;
         while let Some(&mut (x, ref mut next)) = stack.last_mut() {
-            let Some(&y) = s.of(x).get(*next) else {
+            let Some(y) = s.of(x).get(*next) else {
                 stack.pop();
                 via.pop();
                 continue;
@@ -412,13 +413,13 @@ pub(crate) fn bipartite_matching_size(s: &Simple, looped: bool) -> usize {
     size
 }
 
-fn bipartite_matching<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn bipartite_matching<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let s = kernels::simple(p, r.mem)?;
     let n = p.node_count();
     r.mem.grow(n * 6 * size_of::<usize>())?;
     let looped = (0..n).any(|v| p.out(v).any(|(w, _)| w.index() == v));
     let size = bipartite_matching_size(&s, looped);
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     r.emit(&mut rows, vec![Value::Int(size as i64)])?;
     Ok(Output::Rows {
         rows,
@@ -464,16 +465,8 @@ fn bron_kerbosch(
     while let Some(v) = todo.pop() {
         p.retain(|w| *w != v);
         let nv = s.of(v);
-        let next_p: Vec<usize> = p
-            .iter()
-            .copied()
-            .filter(|w| nv.binary_search(w).is_ok())
-            .collect();
-        let next_x: Vec<usize> = x
-            .iter()
-            .copied()
-            .filter(|w| nv.binary_search(w).is_ok())
-            .collect();
+        let next_p: Vec<usize> = p.iter().copied().filter(|w| nv.contains(*w)).collect();
+        let next_x: Vec<usize> = x.iter().copied().filter(|w| nv.contains(*w)).collect();
         clique.push(v);
         bron_kerbosch(s, clique, next_p, next_x, found)?;
         clique.pop();
@@ -483,13 +476,13 @@ fn bron_kerbosch(
     Ok(())
 }
 
-fn maximal_cliques<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn maximal_cliques<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let s = kernels::simple(p, r.mem)?;
     let n = p.node_count();
     // The search state: at most `n` levels of two node lists.
     r.mem
         .grow(2 * n * n.min(1024) * size_of::<usize>() + n * size_of::<usize>())?;
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     let mut count = 0i64;
     let mut clique = Vec::new();
     // NetworkX's `find_cliques` yields no clique for the empty graph
@@ -540,7 +533,7 @@ fn extend_cliques(s: &Simple, cand: &[usize], size: usize, counts: &mut Vec<u64>
         let next: Vec<usize> = cand[i + 1..]
             .iter()
             .copied()
-            .filter(|w| nc.binary_search(w).is_ok())
+            .filter(|w| nc.contains(*w))
             .collect();
         if !next.is_empty() {
             extend_cliques(s, &next, k, counts);
@@ -556,7 +549,8 @@ pub(crate) fn clique_counts(s: &Simple, r: &mut Run<'_, '_>) -> Result<Vec<Vec<u
         for (o, v) in part.iter_mut().zip(range) {
             // Cliques of `k − 1` nodes among the neighbours: `k − 1 ≥ 2`.
             let mut counts = Vec::new();
-            extend_cliques(s, s.of(v), 0, &mut counts);
+            let nv: Vec<usize> = s.of(v).iter().collect();
+            extend_cliques(s, &nv, 0, &mut counts);
             trace!("cq", "{v} {counts:?}");
             *o = counts;
         }
@@ -564,7 +558,7 @@ pub(crate) fn clique_counts(s: &Simple, r: &mut Run<'_, '_>) -> Result<Vec<Vec<u
     Ok(out)
 }
 
-fn clique_counting<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn clique_counting<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let s = kernels::simple(p, r.mem)?;
     let counts = clique_counts(&s, r)?;
     let mut global: Vec<u64> = Vec::new();
@@ -587,7 +581,7 @@ fn clique_counting<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Outp
                 .into(),
         )
     };
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for (v, c) in counts.iter().enumerate() {
         r.emit(&mut rows, vec![id_value(p, v), ints(c)])?;
     }
@@ -606,8 +600,8 @@ pub(crate) fn greedy_colors(s: &Simple, order: &[usize]) -> Vec<usize> {
         used.clear();
         used.resize(s.of(*v).len() + 1, false);
         for w in s.of(*v) {
-            if colors[*w] < used.len() {
-                used[colors[*w]] = true;
+            if colors[w] < used.len() {
+                used[colors[w]] = true;
             }
         }
         colors[*v] = used.iter().position(|u| !u).unwrap_or(used.len());
@@ -651,17 +645,17 @@ pub(crate) fn strategy_order(s: &Simple, name: &str, seed: u64) -> Option<Vec<us
                 out.push_front(u);
                 removed[u] = true;
                 for w in s.of(u) {
-                    if removed[*w] {
+                    if removed[w] {
                         continue;
                     }
-                    let dw = deg[*w];
+                    let dw = deg[w];
                     let set = buckets.get_mut(&dw).expect("a bucket");
-                    set.remove(w);
+                    set.remove(&w);
                     if set.is_empty() {
                         buckets.remove(&dw);
                     }
-                    deg[*w] -= 1;
-                    buckets.entry(dw - 1).or_default().insert(*w);
+                    deg[w] -= 1;
+                    buckets.entry(dw - 1).or_default().insert(w);
                 }
             }
             out.into()
@@ -684,7 +678,7 @@ pub(crate) fn strategy_order(s: &Simple, name: &str, seed: u64) -> Option<Vec<us
                     set.push(v);
                     left.remove(&v);
                     for w in s.of(v) {
-                        left.remove(w);
+                        left.remove(&w);
                     }
                 }
                 set.sort_unstable();
@@ -711,7 +705,7 @@ pub(crate) fn strategy_order(s: &Simple, name: &str, seed: u64) -> Option<Vec<us
                     let mut stack: Vec<(usize, usize)> = vec![(source, 0)];
                     while let Some(&mut (v, ref mut next)) = stack.last_mut() {
                         match s.of(v).get(*next) {
-                            Some(&w) => {
+                            Some(w) => {
                                 *next += 1;
                                 if !seen[w] {
                                     seen[w] = true;
@@ -728,10 +722,10 @@ pub(crate) fn strategy_order(s: &Simple, name: &str, seed: u64) -> Option<Vec<us
                     let mut queue = VecDeque::from([source]);
                     while let Some(v) = queue.pop_front() {
                         for w in s.of(v) {
-                            if !seen[*w] {
-                                seen[*w] = true;
-                                out.push(*w);
-                                queue.push_back(*w);
+                            if !seen[w] {
+                                seen[w] = true;
+                                out.push(w);
+                                queue.push_back(w);
                             }
                         }
                     }
@@ -759,13 +753,13 @@ pub(crate) fn strategy_order(s: &Simple, name: &str, seed: u64) -> Option<Vec<us
                 }
                 let v = best.expect("a node");
                 let mut c = 0;
-                while s.of(v).iter().any(|w| colors[*w] == c) {
+                while s.of(v).iter().any(|w| colors[w] == c) {
                     c += 1;
                 }
                 colors[v] = c;
                 out.push(v);
                 for w in s.of(v) {
-                    distinct[*w].insert(c);
+                    distinct[w].insert(c);
                 }
             }
             out
@@ -778,7 +772,7 @@ fn run_greedy_coloring(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => greedy_coloring(p, r))
 }
 
-fn greedy_coloring<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn greedy_coloring<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let mut strategy = "largest_first".to_string();
     match &r.args[0] {
         Value::Null => {}
@@ -816,16 +810,20 @@ fn greedy_coloring<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Outp
     let s = kernels::simple(p, r.mem)?;
     let n = p.node_count();
     r.mem.grow(n * 16 * size_of::<usize>())?;
+    if matches!(strategy.as_str(), "saturation_largest_first" | "DSATUR") {
+        // Class C (design Q5 §5.6): each node's set of neighbour colours,
+        // up to one B-tree entry per simple-graph entry (64 bytes with its
+        // share of a node), reserved before the colouring.
+        r.mem
+            .grow(n * size_of::<std::collections::BTreeSet<usize>>() + s.entries() * 64)?;
+    }
     let order = strategy_order(&s, &strategy, r.cfg.seed())
         .ok_or_else(|| invalid(&format!("unknown strategy: {strategy}")))?;
     trace!("order", "{order:?}");
     let colors = greedy_colors(&s, &order);
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for (v, c) in colors.iter().enumerate() {
-        r.emit(
-            &mut rows,
-            vec![Value::Node(p.ids[v]), Value::Int(*c as i64)],
-        )?;
+        r.emit(&mut rows, vec![Value::Node(p.id(v)), Value::Int(*c as i64)])?;
     }
     Ok(Output::Rows {
         rows,
@@ -837,10 +835,10 @@ fn run_dsatur(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => dsatur(p, r))
 }
 
-fn dsatur<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn dsatur<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
     r.mem
-        .grow(n * 96 + p.edge_ids.len() * 2 * size_of::<(f64, usize)>())?;
+        .grow(n * 96 + p.edge_count() * 2 * size_of::<(f64, usize)>())?;
     let (colored, count) = petgraph::algo::dsatur_coloring(p);
     trace!(
         "dsatur",
@@ -849,7 +847,7 @@ fn dsatur<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error
             .map(|v| colored.get(&I::new(v)).copied())
             .collect::<Vec<_>>()
     );
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for v in 0..n {
         let c = colored.get(&I::new(v)).copied().unwrap_or(0);
         r.emit(&mut rows, vec![id_value(p, v), Value::Int(c as i64)])?;
@@ -893,14 +891,14 @@ pub(crate) fn jones_plassmann(
                     continue;
                 }
                 let nv = s.of(v);
-                if nv.iter().any(|w| prev[*w] == NONE && first(*w, v)) {
+                if nv.iter().any(|w| prev[w] == NONE && first(w, v)) {
                     continue;
                 }
                 used.clear();
                 used.resize(nv.len() + 1, false);
                 for w in nv {
-                    if prev[*w] < used.len() {
-                        used[prev[*w]] = true;
+                    if prev[w] < used.len() {
+                        used[prev[w]] = true;
                     }
                 }
                 *o = used.iter().position(|u| !u).unwrap_or(used.len());
@@ -923,7 +921,7 @@ pub(crate) fn jones_plassmann(
     Ok((colors, rounds))
 }
 
-fn k1_coloring<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn k1_coloring<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let s = kernels::simple_undirected(p, r.mem)?;
     let n = p.node_count();
     let (colors, _) = jones_plassmann(&s, r)?;
@@ -935,7 +933,7 @@ fn k1_coloring<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, 
         Value::Int(m) => usize::try_from(*m).unwrap_or(0),
         _ => 0,
     };
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for (v, c) in colors.iter().enumerate() {
         if size[c] >= min {
             r.emit(&mut rows, vec![id_value(p, v), Value::Int(*c as i64)])?;
@@ -956,7 +954,7 @@ fn run_feedback_arc_set(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => feedback_arc_set(p, r))
 }
 
-fn feedback_arc_set<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+fn feedback_arc_set<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
     let m: usize = (0..n).map(|v| p.out_degree(v)).sum();
     r.mem.grow(n * 128 + m * 96)?;
@@ -969,7 +967,7 @@ fn feedback_arc_set<I: Ix>(p: &Projection<I>, r: &mut Run<'_, '_>) -> Result<Out
             g.add_edge(NodeIndex::new(u), NodeIndex::new(v.index()), slot);
         }
     }
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     trace!(
         "graph",
         "{:?}",
@@ -1025,7 +1023,7 @@ fn run_set_cover(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let pairs = elements.len().min(sets.len());
     r.mem.grow(pairs * 64)?;
     let cover = greedy_cover(&elements[..pairs], &sets[..pairs]);
-    let mut rows = Vec::new();
+    let mut rows = OutRows::new();
     for s in cover {
         r.emit(&mut rows, vec![Value::Node(s)])?;
     }

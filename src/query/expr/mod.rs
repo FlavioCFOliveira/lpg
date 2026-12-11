@@ -834,7 +834,10 @@ impl Expr {
 }
 
 /// The rows' order of `ORDER BY` (IS001): the total order, NULL last
-/// ascending; descending reverses it.
+/// ascending; descending reverses it. The `Sort` operator orders by the
+/// key encoding, whose byte order equals this one (`key::encode_order`);
+/// this function is the reference of the tests.
+#[cfg(test)]
 pub(crate) fn sort_cmp(a: &Value, b: &Value, descending: bool) -> Ordering {
     let o = total_cmp(a, b);
     if descending { o.reverse() } else { o }

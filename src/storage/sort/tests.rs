@@ -40,7 +40,7 @@ fn records(n: usize, seed: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
         .collect()
 }
 
-fn drain(sorted: &mut Sorted<'_>) -> Vec<(Vec<u8>, Vec<u8>)> {
+fn drain(sorted: &mut Sorted) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut out = Vec::new();
     while let Some((k, v)) = sorted.next_record().unwrap() {
         out.push((k.to_vec(), v.to_vec()));
@@ -74,7 +74,7 @@ fn an_input_twenty_times_the_reservation_spills_runs_and_comes_back_sorted() {
     }
     let tmp = tempfile::tempdir_in(dir.path()).unwrap();
     let calls = fault.calls().len();
-    let mut sorter = Sorter::new(&*fault, tmp.path(), "sort", e.pool(), memory).unwrap();
+    let mut sorter = Sorter::new(fault.clone(), tmp.path(), "sort", e.pool(), memory).unwrap();
     assert_eq!(sorter.memory(), memory);
     for (k, v) in &input {
         sorter.push(k, v).unwrap();
@@ -98,9 +98,12 @@ fn an_input_twenty_times_the_reservation_spills_runs_and_comes_back_sorted() {
     assert!(fault.list(tmp.path()).unwrap().is_empty(), "files left");
 }
 
-/// The fan-in of the final merge at [`MIN_MEMORY`] with short records.
+/// The fan-in of the final merge at [`MIN_MEMORY`] with the records of
+/// [`records`]: keys of at most 44 bytes, records of at most 112 bytes
+/// (rmp #86: a heap entry charges the longest key, not 1 024 bytes).
 fn sorter_runs_bound() -> usize {
-    MIN_MEMORY as usize / (MIN_READ + HEAP_ENTRY)
+    let heap = 44 + HEAP_EXTRA;
+    (MIN_MEMORY as usize - heap) / ((HEAD + 44 + 60 + BLOCK).max(MIN_READ) + heap)
 }
 
 /// A sort that fits its reservation writes no file.
@@ -110,7 +113,7 @@ fn a_sort_that_fits_in_memory_writes_no_file() {
     let e = engine(dir.path(), crate::test_support::no_flush());
     let tmp = tempfile::tempdir_in(dir.path()).unwrap();
     let input = records(500, seed());
-    let mut sorter = Sorter::new(&FsStorage, tmp.path(), "s", e.pool(), 1 << 20).unwrap();
+    let mut sorter = Sorter::new(Arc::new(FsStorage), tmp.path(), "s", e.pool(), 1 << 20).unwrap();
     for (k, v) in &input {
         sorter.push(k, v).unwrap();
     }
@@ -134,7 +137,7 @@ fn a_failed_sort_removes_its_files_and_releases_its_memory() {
     let used = e.accountant().used();
     let input = records(20_000, seed());
     // The third run's first write fails.
-    let mut sorter = Sorter::new(&*fault, tmp.path(), "s", e.pool(), MIN_MEMORY).unwrap();
+    let mut sorter = Sorter::new(fault.clone(), tmp.path(), "s", e.pool(), MIN_MEMORY).unwrap();
     let mut armed = false;
     let mut err = None;
     for (k, v) in &input {
@@ -169,10 +172,16 @@ fn a_failed_sort_removes_its_files_and_releases_its_memory() {
 fn a_reservation_beyond_the_cap_fails() {
     let dir = test_dirs().remove(0);
     let e = engine(dir.path(), crate::test_support::no_flush());
-    let r = Sorter::new(&FsStorage, dir.path(), "s", e.pool(), 2 * CAP);
+    let r = Sorter::new(Arc::new(FsStorage), dir.path(), "s", e.pool(), 2 * CAP);
     assert!(matches!(r, Err(Error::MemoryLimit { .. })));
     assert!(matches!(
-        Sorter::new(&FsStorage, dir.path(), "s", e.pool(), MIN_MEMORY - 1),
+        Sorter::new(
+            Arc::new(FsStorage),
+            dir.path(),
+            "s",
+            e.pool(),
+            MIN_MEMORY - 1
+        ),
         Err(Error::InvalidArgument(_))
     ));
 }
@@ -197,7 +206,8 @@ fn audit_a_run_file_left_by_a_crashed_sort_does_not_fail_the_next_sort() {
         .write_at(&[1; 100], 0)
         .unwrap();
     let input = records(20_000, seed());
-    let mut sorter = Sorter::new(&FsStorage, tmp.path(), "s", e.pool(), MIN_MEMORY).unwrap();
+    let mut sorter =
+        Sorter::new(Arc::new(FsStorage), tmp.path(), "s", e.pool(), MIN_MEMORY).unwrap();
     for (k, v) in &input {
         sorter
             .push(k, v)
@@ -226,12 +236,14 @@ fn the_temporary_file_bytes_of_a_spilling_sort_are_counted() {
     let runs = sorted.files();
     assert!(runs > 1, "precondition: the sort spills runs");
     let written = fault.bytes(Kind::WriteAt, SORT_TEMP);
+    // The runs are spill files in the database's `tmp/` (rmp #74).
+    let tmp = dir.path().join(crate::storage::spill::TMP);
     let lengths: u64 = fault
-        .list(dir.path())
+        .list(&tmp)
         .unwrap()
         .iter()
         .filter(|n| is_sort_temp(n))
-        .map(|n| fault.open(&dir.path().join(n)).unwrap().len().unwrap())
+        .map(|n| fault.open(&tmp.join(n)).unwrap().len().unwrap())
         .sum();
     assert_eq!(drain(&mut sorted).len(), 3_000);
     let read = fault.bytes(Kind::ReadAt, SORT_TEMP);
@@ -245,4 +257,215 @@ fn the_temporary_file_bytes_of_a_spilling_sort_are_counted() {
     );
     // The merge reads every run back.
     assert_eq!(read, written);
+}
+
+use crate::storage::spill::tests::Quota;
+
+/// The records of `sorted`, drained.
+fn drain_all(mut sorted: Sorted) -> Vec<(Vec<u8>, Vec<u8>)> {
+    drain(&mut sorted)
+}
+
+/// rmp #86: a statement's sort takes keys longer than 1 024 bytes and
+/// longer than 65 535 bytes (a `u32` key length), sorts them correctly
+/// among short ones through spilled runs and a multi-run merge, while an
+/// index build's sort still rejects a key longer than 1 024 bytes.
+#[test]
+fn keys_longer_than_1024_and_65535_bytes_sort_in_a_statement_sort() {
+    let dir = crate::test_support::graph_dir();
+    let e = engine(dir.path(), crate::test_support::no_flush());
+    let mut rng = StdRng::seed_from_u64(seed());
+    let mut input = records(3_000, rng.random());
+    for i in 0..40u32 {
+        let len = if i % 2 == 0 {
+            rng.random_range(1_025..4_000)
+        } else {
+            rng.random_range(65_536..70_000)
+        };
+        let mut k = vec![0u8; len];
+        rng.fill(&mut k[..]);
+        // Long keys that share a long prefix compare past byte 65 535.
+        if i % 4 == 1 {
+            k[..65_536].fill(0x5A);
+        }
+        k.extend_from_slice(&(10_000 + i).to_be_bytes());
+        input.push((k, vec![i as u8; 10]));
+    }
+    let mut b = Quota::new(e.pool(), 256 << 10);
+    let mut sorter = e.op_sorter();
+    for (k, v) in &input {
+        sorter.push_in(k, v, &mut b).unwrap();
+    }
+    assert!(sorter.runs() > 2, "precondition: the sort spills");
+    let out = drain_all(sorter.finish_in(&mut b).unwrap());
+    let mut expected = input;
+    expected.sort();
+    assert!(out == expected, "long keys out of order");
+    let mut index_sort = e.sorter(MIN_MEMORY).unwrap();
+    assert!(matches!(
+        index_sort.push(&[1; 1_025], b""),
+        Err(Error::InvalidArgument(_))
+    ));
+    index_sort.push(&[1; 1_024], b"").unwrap();
+}
+
+/// rmp #86: a record larger than the sort's arena (values of 300 KiB and
+/// 1 MiB, under a budget of 128 KiB) is written as a run of its own and
+/// comes back in order; the merge asks for two buffers of the longest
+/// record past the quota. The files are removed afterwards.
+#[test]
+fn a_record_larger_than_the_arena_sorts() {
+    let dir = crate::test_support::graph_dir();
+    let e = engine(dir.path(), crate::test_support::no_flush());
+    let mut input = records(2_000, seed());
+    input.insert(500, (b"m-large".to_vec(), vec![3; 300 << 10]));
+    input.insert(1_500, (b"a-larger".to_vec(), vec![4; 1 << 20]));
+    let mut b = Quota::new(e.pool(), 128 << 10);
+    let mut sorter = e.op_sorter();
+    for (k, v) in &input {
+        sorter.push_in(k, v, &mut b).unwrap();
+        assert!(sorter.allocated() as u64 <= sorter.granted());
+    }
+    assert!(
+        sorter.granted() <= 128 << 10,
+        "the arena stayed within the quota"
+    );
+    let musts = b.musts;
+    let out = drain_all(sorter.finish_in(&mut b).unwrap());
+    assert!(
+        b.musts > musts,
+        "the merge asked for its read buffers past the quota"
+    );
+    let mut expected = input;
+    expected.sort();
+    assert!(out == expected, "a large record is out of order or lost");
+    let tmp = dir.path().join(crate::storage::spill::TMP);
+    assert!(FsStorage.list(&tmp).unwrap().is_empty(), "files left");
+}
+
+/// rmp #86: a statement's sort grows its reservation as it needs it and
+/// never past the quota: a three-record sort is granted the 64 KiB
+/// minimum and writes no file; an input 20 times the quota spills, the
+/// budget's reservation never exceeds the quota (checked on the accountant
+/// after every record), the buffers never exceed what was granted, the
+/// merge passes call the status check once per record, and the output is
+/// sorted.
+#[test]
+fn a_statement_sort_grows_within_its_quota() {
+    let dir = crate::test_support::graph_dir();
+    let e = engine(dir.path(), crate::test_support::no_flush());
+    let base = e.accountant().used();
+    let quota = 512 << 10;
+    let mut b = Quota::new(e.pool(), quota);
+    let mut small = e.op_sorter();
+    for (k, v) in records(3, seed()) {
+        small.push_in(&k, &v, &mut b).unwrap();
+    }
+    assert_eq!(small.granted(), MIN_MEMORY);
+    let sorted = small.finish_in(&mut b).unwrap();
+    assert_eq!(sorted.files(), 0);
+    drop(sorted);
+    drop(b);
+    let mut b = Quota::new(e.pool(), quota);
+    let mut input = Vec::new();
+    let mut sd = seed();
+    while input.len() < 20 * quota as usize / 80 {
+        input.extend(records(1_000, sd));
+        sd = sd.wrapping_add(1);
+    }
+    let mut sorter = e.op_sorter();
+    for (k, v) in &input {
+        sorter.push_in(k, v, &mut b).unwrap();
+        assert!(
+            e.accountant().used() - base <= quota,
+            "the reservation passed the quota"
+        );
+        assert!(sorter.allocated() as u64 <= sorter.granted());
+    }
+    assert!(sorter.runs() >= 10, "{} runs", sorter.runs());
+    let runs = sorter.runs();
+    let out = drain_all(sorter.finish_in(&mut b).unwrap());
+    assert!(b.peak <= quota, "{} > {quota}", b.peak);
+    println!(
+        "statement sort: {} records, {runs} runs, {} merge-pass ticks",
+        out.len(),
+        b.ticks
+    );
+    let mut expected = input;
+    expected.sort();
+    assert!(out == expected);
+    drop(b);
+    assert_eq!(e.accountant().used(), base);
+}
+
+/// A budget that grants up to `quota` bytes and only counts them: what a
+/// sort asked for, without a reservation behind it.
+struct Counted {
+    quota: u64,
+    granted: u64,
+}
+
+impl Budget for Counted {
+    type Error = Error;
+
+    fn try_grow(&mut self, bytes: u64) -> Result<bool> {
+        if self.granted + bytes > self.quota {
+            return Ok(false);
+        }
+        self.granted += bytes;
+        Ok(true)
+    }
+
+    fn must_grow(&mut self, bytes: u64) -> Result<()> {
+        self.granted += bytes;
+        Ok(())
+    }
+}
+
+/// rmp #133: every growth of a statement's sort is charged before its
+/// buffers move. The heap the sort holds during each push, measured with
+/// the allocation counter (whose `realloc` holds the old and the new
+/// buffer together, as a move does), never exceeds what the budget
+/// granted, across every doubling of the arena and the index from the
+/// 64 KiB minimum to several MiB.
+#[test]
+fn every_growth_of_a_statement_sort_is_charged_before_it_moves() {
+    let dir = crate::test_support::graph_dir();
+    let e = engine(dir.path(), crate::test_support::no_flush());
+    let mut b = Counted {
+        quota: 64 << 20,
+        granted: 0,
+    };
+    let mut sorter = e.op_sorter();
+    let mut sd = seed();
+    let mut bytes = 0usize;
+    let mut growths = 0;
+    let mut over = Vec::new();
+    while bytes < 3 << 20 {
+        for (k, v) in records(1_000, sd) {
+            let held = sorter.allocated() as u64;
+            let granted = sorter.granted();
+            let info = allocation_counter::measure(|| sorter.push_in(&k, &v, &mut b).unwrap());
+            let heap = held + info.bytes_max;
+            if sorter.granted() > granted {
+                growths += 1;
+                println!(
+                    "growth {growths}: heap {heap} B, charge {} B",
+                    sorter.granted()
+                );
+            }
+            if heap > sorter.granted() {
+                over.push((growths, heap, sorter.granted()));
+            }
+            assert_eq!(sorter.granted(), b.granted);
+            bytes += HEAD + k.len() + v.len();
+        }
+        sd = sd.wrapping_add(1);
+    }
+    assert_eq!(sorter.runs(), 0, "the input fits the budget");
+    assert!(growths >= 6, "{growths} growth steps");
+    assert!(
+        over.is_empty(),
+        "(growth, heap B, charge B) where the heap passed the charge: {over:?}"
+    );
 }

@@ -1,7 +1,7 @@
 ---
 title: Technical specification
 status: draft
-last-reviewed: 2026-10-12
+last-reviewed: 2026-12-10
 related:
   - ../../README.md
   - ../functional-spec/README.md
@@ -17,7 +17,7 @@ This folder states how the `lpg` crate is built. The [functional specification](
 |---|---|---|
 | [architecture.md](architecture.md) | Components, crate layout, threads, the async boundary. | TS-01, TS-02 |
 | [interfaces.md](interfaces.md) | The traits the application implements and the public API shape. | TS-03, TS-23, TS-24 |
-| [storage.md](storage.md) | Files, pages, graph layout, identifiers, buffer pool, checksums, the process lock. | TS-04 to TS-08, TS-12, TS-27 |
+| [storage.md](storage.md) | Files, pages, spill files, graph layout, identifiers, buffer pool, checksums, the process lock. | TS-04 to TS-08, TS-12, TS-27 |
 | [transactions-and-recovery.md](transactions-and-recovery.md) | WAL, torn pages, checkpoints, recovery, MVCC, serializable isolation, locks, commit. | TS-09 to TS-11, TS-13 to TS-16 |
 | [catalog-and-indexes.md](catalog-and-indexes.md) | Catalog, statistics, indexes, constraints. | TS-17, TS-18 |
 | [query-engine.md](query-engine.md) | Parser, feature classification of `GQL.g4`, binder, planner, execution, limits, EXPLAIN and PROFILE. | TS-19, TS-20 |
@@ -49,17 +49,24 @@ Start with [architecture.md](architecture.md).
 Functional terms are in the [functional glossary](../functional-spec/glossary.md). Technical terms used here:
 
 - **Cache slot**: a buffer-pool slot that holds one page in memory ([TS-08](storage.md#ts-08-buffer-pool-and-memory-cap)).
-- **Frame**: a fixed-size WAL record holding one page image or a group's commit record ([TS-09](transactions-and-recovery.md#ts-09-wal-and-group-commit)).
-- **Group**: the unit of durability in the WAL: page images of one or more members (commits and internal batches) plus one commit frame ([TS-09](transactions-and-recovery.md#ts-09-wal-and-group-commit)).
-- **Internal batch**: a logged page change made under the commit latch without a commit timestamp: a garbage-collection batch or a checkpoint's statistics batch ([TS-09](transactions-and-recovery.md#ts-09-wal-and-group-commit)).
+- **Degree tree**: the per-graph tree of edge counts per direction and type for nodes of high degree ([TS-17](catalog-and-indexes.md#ts-17-catalog-and-statistics)).
+- **Frame**: a fixed-size unit of the WAL whose payload carries a stream of records; a group's last frame carries its commit record ([TS-09](transactions-and-recovery.md#ts-09-wal-and-group-commit)).
+- **Full-page image (FPI)**: a WAL record holding a whole page, logged at the page's first change after the redo point ([TS-10](transactions-and-recovery.md#ts-10-torn-page-protection)).
+- **Garbage tree**: the per-database tree that lists every delete stamp and dropped tree by commit timestamp, for garbage collection ([TS-14](transactions-and-recovery.md#ts-14-mvcc)).
+- **Group**: the unit of durability in the WAL: the records of one or more members (commits and internal batches) and one commit record ([TS-09](transactions-and-recovery.md#ts-09-wal-and-group-commit)).
+- **Internal batch**: a logged page change made under the commit latch without a commit timestamp: a garbage-collection batch, a checkpoint's statistics batch, or a part of a large commit's apply ([TS-09](transactions-and-recovery.md#ts-09-wal-and-group-commit)).
+- **Large path, small path**: the two ways a commit is applied: after durability from logical records, for a spilled or large write set, or before durability with undo, for every other commit ([TS-16](transactions-and-recovery.md#ts-16-commit-protocol)).
 - **LSN**: log sequence number, a byte position in the WAL's stream of frames ([TS-09](transactions-and-recovery.md#ts-09-wal-and-group-commit)).
 - **NO-STEAL**: the rule that a change reaches disk only after its commit is durable, and is visible only after its commit is published ([TS-09](transactions-and-recovery.md#ts-09-wal-and-group-commit)).
 - **Redo point**: the LSN from which recovery replays the WAL ([TS-11](transactions-and-recovery.md#ts-11-checkpoint)).
+- **Spill file**: a private, non-durable file in the database's `tmp/` folder that holds data moved out of memory ([TS-05](storage.md#ts-05-files-and-pages)).
 - **Stamp**: the `created_ts` and `deleted_ts` commit timestamps carried by an entry of a stamped tree; in a node or edge record, `created_ts` holds the record's `version_ts` ([TS-06](storage.md#ts-06-graph-layout)).
+- **Version entry**: an old version of an entry, kept in the same tree right after the current entry ([TS-06](storage.md#ts-06-graph-layout)).
+- **Workspace**: the memory reservation of a spillable operator, bounded by its quota ([TS-20](query-engine.md#ts-20-binder-planner-and-execution)).
 
 ## Sources
 
-Checked between 2026-09-24 and 2026-10-08. Citations added on or after 2026-10-07 that use a later commit than the table below name it, as `R-PG @ 1f22453` (2026-10-07), `R-FJALL @ 17ae672` (2026-10-05), `R-MG @ 847e224` (2026-10-07) and `R-TURSO @ 8cc059b` (2026-10-07). Crate sources are cited by crate version, as `crossbeam-epoch 0.9.18`.
+Checked between 2026-09-24 and 2026-10-08. Citations added on or after 2026-10-07 that use a later commit than the table below name it, as `R-PG @ 1f22453` (2026-10-07), `R-FJALL @ 17ae672` (2026-10-05), `R-MG @ 847e224` (2026-10-07) and `R-TURSO @ 8cc059b` (2026-10-07). Citations of the Sprint 8 design, checked on 2026-12-10, name `R-PG @ 71e406c`, `R-TURSO @ 1ce6968`, `R-REDB @ 2007711`, `R-LEVELDB @ 2946558`, `R-DF @ 7a36ea4`, `R-DUCK @ 7d751a9` and `R-KUZU @ 89f0263`; Rust library sources are cited as `Rust 1.100.1`. Crate sources are cited by crate version, as `crossbeam-epoch 0.9.18`.
 
 ### Reference source code (shallow clones, read for study only)
 
@@ -156,3 +163,5 @@ Kept in the repository under [`docs/evidence/`](../evidence/README.md), which al
 | M-S4 | [evidence/planning/sprint-4-plan.md](../evidence/planning/sprint-4-plan.md) (2026-10-11) | Sprint 4 plan: specification gaps and their references (§3), reuse inventory (§4); Neo4j 2026.09.0 CSV import probe and GraphML probes with NetworkX 3.7 and xmlschema 4.3.2 (Appendix A). |
 | M-S5 | [evidence/planning/sprint-5-plan.md](../evidence/planning/sprint-5-plan.md) and [sprint-5-reuse-map.md](../evidence/planning/sprint-5-reuse-map.md) (2026-10-12) | Sprint 5 plan: specification gaps (§3), GDS 2026.09.0 probes (§0, §9); per-entry reuse sources, parallel evidence and petgraph `Csr` compile probe (reuse map §2, §3, §6). |
 | P-TEST | [evidence/research/research-04-turso-libsql.md](../evidence/research/research-04-turso-libsql.md) (2026-10-03) | Turso and libSQL kernel components and test dimensions compared with lpg Sprint 1, with file and line references; recommendations R1–R13; test-speed and flaky-test measurements (§5). |
+| M-S8D | [evidence/sprint-8/03-storage-core-design.md](../evidence/sprint-8/03-storage-core-design.md) (2026-12-10) | Sprint 8 storage-core design, decisions D1–D13 (old versions on disk, transaction spill and large commits, write-key summaries, WAL records, free list, garbage tree, statistics, commit concurrency, cursors, buffer pool, default lookup indexes, spill files, memory accounting), with references and file and line citations. Source study only: no code was run. |
+| M-S8Q | [evidence/sprint-8/04-query-algo-design.md](../evidence/sprint-8/04-query-algo-design.md) (2026-12-10) | Sprint 8 design of query-operator spill and disk-based algorithm projections, decisions Q1–Q7, and the memory classification of the 97 algorithm entries (§5.6). Source study only: no code was run. |

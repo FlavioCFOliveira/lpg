@@ -215,10 +215,15 @@ fn the_backup_hold_keeps_segments_from_its_start() {
     let load: Vec<Write<'_>> = keys.iter().map(|k| put(tree, k, &[0; 300])).collect();
     e.commit(&load, Ids::default()).unwrap();
     let start = checkpoint::run_held(e.core()).unwrap().redo;
-    // 25 commits of about 96 one-leaf pages: more than one segment of WAL.
+    // 25 commits of 120 leaf changes and a 700 000-byte value, whose
+    // overflow pages are new pages logged as full images (TS-09): more than
+    // one segment of WAL.
+    let big = vec![7u8; 700_000];
     for round in 0..25u8 {
         let v = [round; 300];
-        let batch: Vec<Write<'_>> = keys.iter().step_by(20).map(|k| put(tree, k, &v)).collect();
+        let name = [b'b', round];
+        let mut batch: Vec<Write<'_>> = keys.iter().step_by(20).map(|k| put(tree, k, &v)).collect();
+        batch.push(put(tree, &name, &big));
         e.commit(&batch, Ids::default()).unwrap();
     }
     assert!(e.wal().durable_lsn() >= start + SEGMENT_SPAN);

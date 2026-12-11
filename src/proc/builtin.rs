@@ -32,6 +32,7 @@ use crate::gqlstatus::codes;
 use crate::index::{Entity, SchemaDef, SchemaKind, State, decode_element};
 use crate::storage::graph::{Graph, element_key, element_of};
 use crate::tx::Transaction;
+use crate::tx::cursor::ScanMode;
 use crate::types::Value;
 use crate::types::spatial::{self, Point, Srid};
 
@@ -457,11 +458,11 @@ fn within(
             }
         }
         None => {
-            for (id, p) in elements(cx.tx, &g, entity, token, prop)? {
-                if let Some(dist) = spatial::distance(&center, &p).filter(|d| *d <= radius) {
+            within_scan(cx.tx, &g, entity, token, prop, |id, p| {
+                if let Some(dist) = spatial::distance(&center, p).filter(|d| *d <= radius) {
                     out.push(vec![wrap(id), Value::Float(dist)]);
                 }
-            }
+            })?;
         }
     }
     cx.st.scan_rows += out.len() as u64;
@@ -489,32 +490,26 @@ fn point_of(entity: Entity, v: &[u8], token: u64, prop: u64) -> Result<Option<Po
     })
 }
 
-/// The elements of `entity` in `g` with token `token` whose property
-/// `prop` is a point, with that point: a scan of every element.
-fn elements(
+/// Calls `f` with each element of `entity` in `g` with token `token`
+/// whose property `prop` is a point, and that point: a bulk cursor over
+/// every element, which holds one leaf, filtered as it reads (TS-14
+/// Cursors). Nothing is collected: until rmp #88 every such element was
+/// gathered in a `Vec` first, uncharged heap that grew with the graph.
+fn within_scan(
     tx: &mut Transaction,
     g: &Graph,
     entity: Entity,
     token: u64,
     prop: u64,
-) -> Result<Vec<(u64, Point)>, Error> {
-    let mut found = Vec::new();
-    let mut bad = false;
-    tx.scan_range(tree_of(g, entity), b"", None, |k, v| {
-        match element_of(k) {
-            Some(id) => found.push((id, v.to_vec())),
-            None => bad = true,
-        }
-        !bad
-    })?;
-    if bad {
-        return Err(crate::query::expr::internal("a malformed element key"));
-    }
-    let mut out = Vec::new();
-    for (id, v) in found {
-        if let Some(p) = point_of(entity, &v, token, prop)? {
-            out.push((id, p));
+    mut f: impl FnMut(u64, &Point),
+) -> Result<(), Error> {
+    let mut c = tx.cursor(tree_of(g, entity), b"", None, ScanMode::Bulk)?;
+    while let Some((k, v)) = c.next()? {
+        let id =
+            element_of(k).ok_or_else(|| crate::query::expr::internal("a malformed element key"))?;
+        if let Some(p) = point_of(entity, v, token, prop)? {
+            f(id, &p);
         }
     }
-    Ok(out)
+    Ok(())
 }

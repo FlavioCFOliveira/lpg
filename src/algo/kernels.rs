@@ -55,8 +55,9 @@
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
+use super::derived::Derived;
 use super::mem::Mem;
-use super::projection::{Ix, Projection};
+use super::projection::{DiskProjection, Ix};
 use super::sched::Sched;
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -71,7 +72,11 @@ pub(crate) const NONE: usize = usize::MAX;
 /// # Errors
 ///
 /// As above; 22G03 if `v` is not a node or an integer.
-pub(crate) fn node_index<I: Ix>(p: &Projection<I>, v: &Value, what: &str) -> Result<usize, Error> {
+pub(crate) fn node_index<I: Ix>(
+    p: &DiskProjection<I>,
+    v: &Value,
+    what: &str,
+) -> Result<usize, Error> {
     let id = match v {
         Value::Node(id) => *id,
         Value::Int(i) if *i >= 0 => i.cast_unsigned(),
@@ -96,25 +101,16 @@ pub(crate) fn node_index<I: Ix>(p: &Projection<I>, v: &Value, what: &str) -> Res
     })
 }
 
-/// The distinct targets of `v`'s outgoing edges, sorted by index (GDS's
-/// adjacency order; module documentation).
-pub(crate) fn targets<I: Ix>(p: &Projection<I>, v: usize) -> Vec<usize> {
-    let mut t: Vec<usize> = p.out(v).map(|(w, _)| w.index()).collect();
-    t.sort_unstable();
-    t.dedup();
-    t
-}
-
 /// The cost of the edge at forward position `slot`: its first projected
 /// edge property, or 1.0 when `weighted` is false.
-pub(crate) fn cost<I: Ix>(p: &Projection<I>, weighted: bool, slot: usize) -> f64 {
+pub(crate) fn cost<I: Ix>(p: &DiskProjection<I>, weighted: bool, slot: usize) -> f64 {
     if weighted { p.edge_prop(0, slot) } else { 1.0 }
 }
 
 /// The cheapest edge from `u` to `v` in the run's orientation (the first
 /// of equal ones), with its cost.
 pub(crate) fn best_slot<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     weighted: bool,
     u: usize,
     v: usize,
@@ -134,7 +130,7 @@ pub(crate) fn best_slot<I: Ix>(
 /// The edges joining consecutive nodes of `nodes`, each the cheapest
 /// ([`best_slot`]), and the cumulative costs from the first node.
 pub(crate) fn path_edges<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     weighted: bool,
     nodes: &[usize],
 ) -> (Vec<usize>, Vec<f64>) {
@@ -152,21 +148,21 @@ pub(crate) fn path_edges<I: Ix>(
 }
 
 /// A node as a GDS column holds it: its element identifier.
-pub(crate) fn id_value<I: Ix>(p: &Projection<I>, v: usize) -> Value {
-    Value::Int(p.ids[v].cast_signed())
+pub(crate) fn id_value<I: Ix>(p: &DiskProjection<I>, v: usize) -> Value {
+    Value::Int(p.id(v).cast_signed())
 }
 
 /// The path value of `nodes` joined by the edges at `slots`; null if an
 /// edge is missing.
-pub(crate) fn path_value<I: Ix>(p: &Projection<I>, nodes: &[usize], slots: &[usize]) -> Value {
+pub(crate) fn path_value<I: Ix>(p: &DiskProjection<I>, nodes: &[usize], slots: &[usize]) -> Value {
     if nodes.is_empty() || slots.contains(&NONE) {
         return Value::Null;
     }
     let mut out = Vec::with_capacity(nodes.len() * 2 - 1);
-    out.push(p.ids[nodes[0]]);
+    out.push(p.id(nodes[0]));
     for (slot, v) in slots.iter().zip(&nodes[1..]) {
         out.push(p.edge_id(*slot));
-        out.push(p.ids[*v]);
+        out.push(p.id(*v));
     }
     Value::Path(out.into())
 }
@@ -174,7 +170,7 @@ pub(crate) fn path_value<I: Ix>(p: &Projection<I>, nodes: &[usize], slots: &[usi
 /// A PathRows row (`algorithm-entries.md`): `index`, `sourceNode`,
 /// `targetNode`, `totalCost`, `nodeIds`, `costs`, `path`.
 pub(crate) fn path_row<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     index: usize,
     nodes: &[usize],
     slots: &[usize],
@@ -286,7 +282,7 @@ pub(crate) fn dijkstra_bytes(n: usize, m: usize) -> usize {
 /// settled. Edges to a node already settled are skipped, as in the
 /// reference.
 pub(crate) fn dijkstra<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     source: usize,
     cost: &dyn Fn(usize) -> f64,
     stop: Option<usize>,
@@ -333,7 +329,7 @@ pub(crate) fn dijkstra<I: Ix>(
 ///
 /// As [`Mem::grow`]; the scheduler's errors.
 pub(crate) fn bfs<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     sched: &Sched,
     mem: &mut Mem<'_>,
     source: usize,
@@ -341,12 +337,14 @@ pub(crate) fn bfs<I: Ix>(
     targets_of: &[usize],
 ) -> Result<Vec<usize>, Error> {
     let n = p.node_count();
+    // GDS's adjacency order: the distinct targets of each node, sorted.
+    let t = super::derived::targets(p, mem)?;
     let mut visited = mem.vec(n, false)?;
     // The level's (node, position) pairs by node, and the candidates.
     mem.grow(
         n * size_of::<usize>()
             + n * size_of::<(usize, usize)>()
-            + p.edge_ids.len() * size_of::<(usize, usize, usize)>(),
+            + p.edge_count() * size_of::<(usize, usize, usize)>(),
     )?;
     let mut order = Vec::with_capacity(n);
     visited[source] = true;
@@ -374,7 +372,7 @@ pub(crate) fn bfs<I: Ix>(
             let hi = by_node.partition_point(|(v, _)| *v < range.end);
             let mut out = Vec::new();
             for (v, pos) in &by_node[lo..hi] {
-                for (rank, w) in targets(p, *v).into_iter().enumerate() {
+                for (rank, w) in t.of(*v).iter().enumerate() {
                     if !visited_ref[w] {
                         out.push((*pos, rank, w));
                     }
@@ -411,13 +409,14 @@ pub(crate) fn bfs<I: Ix>(
 ///
 /// As [`Mem::grow`].
 pub(crate) fn dfs<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     mem: &mut Mem<'_>,
     source: usize,
     max_depth: Option<u64>,
     targets_of: &[usize],
 ) -> Result<Vec<usize>, Error> {
     let n = p.node_count();
+    let t = super::derived::targets(p, mem)?;
     let mut visited = mem.vec(n, false)?;
     mem.grow(2 * n * size_of::<(usize, u64)>())?;
     let mut stack: Vec<(usize, u64)> = Vec::with_capacity(n);
@@ -432,7 +431,7 @@ pub(crate) fn dfs<I: Ix>(
             break;
         }
         if max_depth.is_none_or(|m| depth < m) {
-            for w in targets(p, v) {
+            for w in t.of(v) {
                 if !visited[w] {
                     trace!("push", "{w} {}", depth + 1);
                     visited[w] = true;
@@ -452,7 +451,7 @@ pub(crate) fn dfs<I: Ix>(
 ///
 /// As [`Mem::grow`]; the scheduler's errors.
 pub(crate) fn levels<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     sched: &Sched,
     mem: &mut Mem<'_>,
 ) -> Result<Vec<Vec<usize>>, Error> {
@@ -463,7 +462,7 @@ pub(crate) fn levels<I: Ix>(
             *d = p.inc(v).count();
         }
     })?;
-    mem.grow(n * size_of::<usize>() + p.edge_ids.len() * size_of::<usize>())?;
+    mem.grow(n * size_of::<usize>() + p.edge_count() * size_of::<usize>())?;
     let mut level: Vec<usize> = (0..n).filter(|v| indeg[*v] == 0).collect();
     let mut out = Vec::new();
     while !level.is_empty() {
@@ -491,45 +490,19 @@ pub(crate) fn levels<I: Ix>(
 
 /// The simple graph of a projection (rmp #67, #68): the distinct other
 /// ends of each node's edges in the run's orientation, sorted by index,
-/// the node itself left out. Under `UNDIRECTED` it is the simple
-/// undirected graph that triangle, clique, matching and colouring
-/// entries read; parallel edges count once and self-loops not at all.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Simple {
-    pub(crate) row: Vec<usize>,
-    pub(crate) col: Vec<usize>,
-}
+/// the node itself left out, on disk ([`super::derived::simple`]). Under
+/// `UNDIRECTED` it is the simple undirected graph that triangle, clique,
+/// matching and colouring entries read; parallel edges count once and
+/// self-loops not at all.
+pub(crate) type Simple = Derived;
 
-impl Simple {
-    /// The neighbours of `v`, ascending.
-    pub(crate) fn of(&self, v: usize) -> &[usize] {
-        &self.col[self.row[v]..self.row[v + 1]]
-    }
-
-    /// The number of nodes.
-    pub(crate) fn len(&self) -> usize {
-        self.row.len() - 1
-    }
-
-    /// Whether `a` and `b` are adjacent.
-    pub(crate) fn adjacent(&self, a: usize, b: usize) -> bool {
-        self.of(a).binary_search(&b).is_ok()
-    }
-
-    /// The bytes [`simple`] reserves for `n` nodes and `m` entries.
-    pub(crate) fn bytes(n: usize, m: usize) -> usize {
-        (n + 1 + m) * size_of::<usize>()
-    }
-}
-
-/// The simple graph of `p` ([`Simple`]) in the run's orientation,
-/// reserved from `mem`.
+/// The simple graph of `p` ([`Simple`]) in the run's orientation.
 ///
 /// # Errors
 ///
-/// As [`Mem::grow`].
-pub(crate) fn simple<I: Ix>(p: &Projection<I>, mem: &mut Mem<'_>) -> Result<Simple, Error> {
-    simple_of(p, mem, false)
+/// As [`super::derived::simple`].
+pub(crate) fn simple<I: Ix>(p: &DiskProjection<I>, mem: &mut Mem<'_>) -> Result<Simple, Error> {
+    super::derived::simple(p, mem, false)
 }
 
 /// The simple undirected graph of `p` whatever the run's orientation:
@@ -537,67 +510,12 @@ pub(crate) fn simple<I: Ix>(p: &Projection<I>, mem: &mut Mem<'_>) -> Result<Simp
 ///
 /// # Errors
 ///
-/// As [`Mem::grow`].
+/// As [`super::derived::simple`].
 pub(crate) fn simple_undirected<I: Ix>(
-    p: &Projection<I>,
+    p: &DiskProjection<I>,
     mem: &mut Mem<'_>,
 ) -> Result<Simple, Error> {
-    simple_of(p, mem, true)
-}
-
-fn simple_of<I: Ix>(p: &Projection<I>, mem: &mut Mem<'_>, both: bool) -> Result<Simple, Error> {
-    let n = p.node_count();
-    let m: usize = if both {
-        2 * p.edge_ids.len()
-    } else {
-        (0..n).map(|v| p.out_degree(v)).sum()
-    };
-    mem.grow(Simple::bytes(n, m))?;
-    let mut row = Vec::with_capacity(n + 1);
-    let mut col = Vec::with_capacity(m);
-    row.push(0);
-    for v in 0..n {
-        let start = col.len();
-        if both {
-            col.extend(
-                p.fwd.col[p.fwd.row[v]..p.fwd.row[v + 1]]
-                    .iter()
-                    .chain(&p.rev.col[p.rev.row[v]..p.rev.row[v + 1]])
-                    .map(|w| w.index())
-                    .filter(|w| *w != v),
-            );
-        } else {
-            col.extend(p.out(v).map(|(w, _)| w.index()).filter(|w| *w != v));
-        }
-        col[start..].sort_unstable();
-        let mut keep = start;
-        for i in start..col.len() {
-            if i == start || col[i] != col[keep - 1] {
-                col[keep] = col[i];
-                keep += 1;
-            }
-        }
-        col.truncate(keep);
-        row.push(col.len());
-    }
-    Ok(Simple { row, col })
-}
-
-/// The number of common elements of two ascending slices.
-pub(crate) fn intersect_count(a: &[usize], b: &[usize]) -> usize {
-    let (mut i, mut j, mut c) = (0, 0, 0);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            Ordering::Less => i += 1,
-            Ordering::Greater => j += 1,
-            Ordering::Equal => {
-                c += 1;
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    c
+    super::derived::simple(p, mem, true)
 }
 
 /// An indexed binary min-heap over elements `0..n` with a cost each

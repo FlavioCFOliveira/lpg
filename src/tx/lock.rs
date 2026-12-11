@@ -107,10 +107,23 @@ pub(crate) enum Resource {
     },
 }
 
+/// Bytes a lock entry is charged besides its key bytes (rmp #130): its
+/// slot in the entry map, three times over, because a hash map at a resize
+/// holds its old bucket array and the doubled one, each at most 7/8 full
+/// (heaptrack measured 23.33 MB and 46.66 MB live together); the holder
+/// list's first allocation (four holders); and the owner list's slot,
+/// three times over while that `Vec` doubles.
+const LOCK_ENTRY: u64 = {
+    let slot = size_of::<(Resource, Entry)>() as u64 + 1;
+    3 * (slot * 8).div_ceil(7)
+        + 4 * size_of::<(TxId, Mode)>() as u64
+        + 3 * size_of::<Resource>() as u64
+};
+
 impl Resource {
     /// Bytes a lock entry on this resource is charged to the memory cap
-    /// with (TS-14, TS-08): the resource, its holder entry and its map
-    /// entry.
+    /// with (TS-14, TS-08): [`LOCK_ENTRY`] and twice its key, held by the
+    /// entry map and by the owner's list.
     pub(crate) fn charge(&self) -> u64 {
         let key = match self {
             Resource::Key { key, .. } => key.len() as u64,
@@ -120,7 +133,7 @@ impl Resource {
             | Resource::Schema { .. }
             | Resource::Existence { .. } => 0,
         };
-        key + 128
+        2 * key + LOCK_ENTRY
     }
 }
 
@@ -196,6 +209,26 @@ struct Table {
     waits_on: HashMap<TxId, Resource>,
     /// The resources each transaction holds or waits for.
     owned: HashMap<TxId, Vec<Resource>>,
+}
+
+/// Entry slots below which the table keeps its capacity when it empties.
+const KEEP_SLOTS: usize = 1024;
+
+impl Table {
+    /// Gives back the entry map's capacity once it holds less than a
+    /// quarter of it. Each entry is charged only while its lock is held
+    /// ([`Resource::charge`]), and a hash map never gives its capacity back
+    /// by itself, so without this the table kept, uncharged, the slots of
+    /// the most locks one transaction ever held: 5.83 MB after deletes of
+    /// 5 000 nodes per transaction (rmp #88, heaptrack). The quarter gives
+    /// hysteresis, so a table that fills and empties repeatedly does not
+    /// reallocate on every release.
+    fn shrink(&mut self) {
+        let (len, cap) = (self.entries.len(), self.entries.capacity());
+        if cap > KEEP_SLOTS && cap > 4 * len {
+            self.entries.shrink_to(len.max(KEEP_SLOTS / 2));
+        }
+    }
 }
 
 impl Table {
@@ -375,10 +408,47 @@ impl LockTable {
             }
         }
         t.waits_on.remove(&tx);
+        t.shrink();
         drop(t);
         if woke {
             self.cv.notify_all();
         }
+    }
+
+    /// Releases every lock `tx` holds on a resource `pick` selects (lock
+    /// escalation, TS-15 Escalation) and grants the waiting requests this
+    /// allows. Returns the charges of the locks released
+    /// ([`Resource::charge`]).
+    pub(crate) fn release_where(&self, tx: TxId, pick: impl Fn(&Resource) -> bool) -> u64 {
+        let mut t = self.table();
+        let Some(owned) = t.owned.remove(&tx) else {
+            return 0;
+        };
+        let (gone, keep): (Vec<Resource>, Vec<Resource>) = owned.into_iter().partition(|r| pick(r));
+        t.owned.insert(tx, keep);
+        let mut woke = false;
+        let mut released = 0;
+        for res in gone {
+            if let Some(e) = t.entries.get_mut(&res)
+                && e.held(tx).is_some()
+            {
+                e.granted.retain(|g| g.0 != tx);
+                released += res.charge();
+            }
+            woke |= t.grant_waiters(&res);
+            if t.entries
+                .get(&res)
+                .is_some_and(|e| e.granted.is_empty() && e.waiting.is_empty())
+            {
+                t.entries.remove(&res);
+            }
+        }
+        t.shrink();
+        drop(t);
+        if woke {
+            self.cv.notify_all();
+        }
+        released
     }
 
     /// The number of waiting requests, so a test can see a request wait
