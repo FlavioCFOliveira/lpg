@@ -1,5 +1,7 @@
 //! The RAM-bound test (TS-30 Memory, design D13, rmp #88): the storage
-//! core's memory does not grow with the size of the database.
+//! core's memory does not grow with the size of the database. The query
+//! and algorithm workloads (design Q7, rmp #96) are a second test of the
+//! same method, [`queries_and_algorithms_do_not_grow_with_the_data_size`].
 //!
 //! Two databases larger than the memory cap, of sizes N and 4N, run the
 //! nine workloads of design D13, in this order:
@@ -165,62 +167,100 @@ fn ram_does_not_grow_with_the_database_size() {
         child(&role);
         return;
     }
+    let runs = run_sizes(
+        TEST,
+        &["db"],
+        &[
+            "setup", "w1", "w2", "w3", "w4", "w5", "w6", "w7", "crash", "w8", "w9",
+        ],
+        &WORKLOADS,
+    );
+    let mut failures = Vec::new();
+    compare(&runs, &WORKLOADS, &mut failures);
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The measurements of both sizes: by size factor, the measures by
+/// workload and the children's whole output.
+type Runs = BTreeMap<u64, (BTreeMap<&'static str, Measure>, String)>;
+
+/// The parent of a RAM-bound test: for each size factor, 1 and 4, creates
+/// a run directory in `LPG_LAB_EXT4` holding the database directories
+/// `dbs`, runs the children `steps` of test `test` in order (role
+/// `<step>:<factor>`, the run directory in [`DB_VAR`]), samples the space
+/// of each database directory and of its `tmp/`, and deletes the run
+/// directory whatever happened. Returns the measures of `workloads`.
+///
+/// # Panics
+///
+/// If a child fails or skips a workload.
+fn run_sizes(test: &str, dbs: &[&str], steps: &[&str], workloads: &[&'static str]) -> Runs {
     let base = std::env::var_os("LPG_LAB_EXT4")
         .map(PathBuf::from)
         .expect("LPG_LAB_EXT4 names the persistent ext4 directory of the run");
     let mut runs = BTreeMap::new();
     for factor in [1u64, 4] {
         let dir = tempfile::tempdir_in(&base).expect("run directory");
-        let db = dir.path().join("db");
-        std::fs::create_dir(&db).expect("database directory");
-        let (stop, peak, peak_tmp) = (
-            Arc::new(AtomicBool::new(false)),
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicU64::new(0)),
-        );
+        let mut watched = Vec::new();
+        for db in dbs {
+            let path = dir.path().join(db);
+            std::fs::create_dir(&path).expect("database directory");
+            watched.push(path.clone());
+            watched.push(path.join("tmp"));
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let peaks: Arc<Vec<AtomicU64>> =
+            Arc::new(watched.iter().map(|_| AtomicU64::new(0)).collect());
         let sampler = {
-            let (stop, peak, peak_tmp, db) =
-                (stop.clone(), peak.clone(), peak_tmp.clone(), db.clone());
+            let (stop, peaks, watched) = (stop.clone(), peaks.clone(), watched.clone());
             std::thread::spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
-                    peak.fetch_max(allocated(&db), Ordering::Relaxed);
-                    peak_tmp.fetch_max(allocated(&db.join("tmp")), Ordering::Relaxed);
+                    for (p, w) in peaks.iter().zip(&watched) {
+                        p.fetch_max(allocated(w), Ordering::Relaxed);
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
             })
         };
+        let root = dir.path().to_path_buf();
         let r = std::panic::catch_unwind(|| {
             let mut out = String::new();
-            for step in [
-                "setup", "w1", "w2", "w3", "w4", "w5", "w6", "w7", "crash", "w8", "w9",
-            ] {
-                out.push_str(&spawn(&format!("{step}:{factor}"), &db));
+            for step in steps {
+                out.push_str(&spawn(test, &format!("{step}:{factor}"), &root));
             }
             out
         });
         stop.store(true, Ordering::Relaxed);
         sampler.join().expect("sampler");
-        println!(
-            "RAMSPACE size={factor}N dir={} peak_bytes={} peak_tmp_bytes={}",
-            base.display(),
-            peak.load(Ordering::Relaxed),
-            peak_tmp.load(Ordering::Relaxed)
-        );
-        // The database is deleted whatever happened.
+        for (i, db) in dbs.iter().enumerate() {
+            println!(
+                "RAMSPACE size={factor}N db={db} dir={} peak_bytes={} peak_tmp_bytes={}",
+                base.display(),
+                peaks[2 * i].load(Ordering::Relaxed),
+                peaks[2 * i + 1].load(Ordering::Relaxed)
+            );
+        }
+        // The databases are deleted whatever happened.
         drop(dir);
         match r {
             Ok(out) => {
-                runs.insert(factor, parse(&out));
+                runs.insert(factor, (parse(&out, workloads), out));
             }
             Err(p) => std::panic::resume_unwind(p),
         }
     }
-    let (n, n4) = (&runs[&1], &runs[&4]);
+    runs
+}
+
+/// Prints the table of `workloads` at both sizes, and adds to `failures`
+/// every accountant peak above the cap and every heap or `VmHWM` excess
+/// of 4N over N beyond [`HEAP_TOLERANCE`] or [`HWM_TOLERANCE`].
+fn compare(runs: &Runs, workloads: &[&'static str], failures: &mut Vec<String>) {
+    let (n, n4) = (&runs[&1].0, &runs[&4].0);
     println!(
         "\n| workload | accountant peak N / 4N (B) | heap peak N / 4N (B) | heap 4N − N (B) | VmHWM N / 4N (KiB) | VmHWM 4N − N (KiB) |\n|---|---|---|---|---|---|"
     );
-    let mut failures = Vec::new();
-    for w in WORKLOADS {
+    for w in workloads {
         let (a, b) = (n[w], n4[w]);
         println!(
             "| {w} | {} / {} | {} / {} | {} | {} / {} | {} |",
@@ -243,20 +283,20 @@ fn ram_does_not_grow_with_the_database_size() {
             failures.push(format!("{w}: VmHWM {} at 4N, {} at N", b.hwm, a.hwm));
         }
     }
-    assert!(failures.is_empty(), "{failures:#?}");
 }
 
-/// Runs the child of `role` on database `db`, shows its output as it comes
-/// (a long run can be followed), and returns its standard output.
+/// Runs the child of test `test` with `role` on the run directory `db`,
+/// shows its output as it comes (a long run can be followed), and returns
+/// its standard output.
 ///
 /// # Panics
 ///
 /// If the child fails.
-fn spawn(role: &str, db: &Path) -> String {
+fn spawn(test: &str, role: &str, db: &Path) -> String {
     let mut child = Command::new(std::env::current_exe().expect("test binary"))
         .args([
             "--exact",
-            TEST,
+            test,
             "--ignored",
             "--nocapture",
             "--test-threads=1",
@@ -283,8 +323,8 @@ fn spawn(role: &str, db: &Path) -> String {
     stdout
 }
 
-/// The measurements a child printed, by workload.
-fn parse(stdout: &str) -> BTreeMap<&'static str, Measure> {
+/// The measurements the children printed, by workload of `workloads`.
+fn parse(stdout: &str, workloads: &[&'static str]) -> BTreeMap<&'static str, Measure> {
     let mut out = BTreeMap::new();
     for line in stdout
         .lines()
@@ -297,7 +337,7 @@ fn parse(stdout: &str) -> BTreeMap<&'static str, Measure> {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or_else(|| panic!("no {k} in {line}"))
         };
-        let name = WORKLOADS
+        let name = workloads
             .iter()
             .find(|x| **x == w)
             .unwrap_or_else(|| panic!("unknown workload {w}"));
@@ -310,7 +350,7 @@ fn parse(stdout: &str) -> BTreeMap<&'static str, Measure> {
             },
         );
     }
-    assert_eq!(out.len(), WORKLOADS.len(), "a child skipped a workload");
+    assert_eq!(out.len(), workloads.len(), "a child skipped a workload");
     out
 }
 
@@ -450,6 +490,22 @@ impl Lab {
             e.accountant().peak()
         });
         e.close().expect("close");
+    }
+
+    /// [`Lab::with_open`] for a read-only workload, which must also give
+    /// back every reservation it made: the bytes reservation guards hold
+    /// after it equal those before it, as DataFusion's sort tests check
+    /// that the pool's reservation returns to zero (rmp #96 DECISION).
+    fn with_open_released(&self, name: &str, f: impl FnOnce(&Engine)) {
+        self.with_open(name, |e| {
+            let before = e.core().accountant.guarded();
+            f(e);
+            let after = e.core().accountant.guarded();
+            assert_eq!(
+                after, before,
+                "{name}: reservations kept after the statement"
+            );
+        });
     }
 
     /// Runs workload `name`: `f` returns the highest accountant peak of
@@ -636,7 +692,7 @@ fn child(role: &str) {
     // would keep counting it after another thread freed it.
     crate::storage::memory::UNCOUNTED_HANDOFFS.store(true, std::sync::atomic::Ordering::Relaxed);
     let lab = Lab {
-        dir: PathBuf::from(std::env::var_os(DB_VAR).expect("the database directory")),
+        dir: PathBuf::from(std::env::var_os(DB_VAR).expect("the run directory")).join("db"),
         nodes: nodes_n() * factor + (factor - 1) * HUB_NODES,
         factor,
         storage: Arc::new(FsStorage),
@@ -828,4 +884,547 @@ fn setup(lab: &Lab) {
         lab.factor,
         allocated(&lab.dir)
     );
+}
+
+// ---------------------------------------------------------------------
+// Query and algorithm workloads (rmp #96, design Q7 "RAM bound").
+// ---------------------------------------------------------------------
+
+/// Rows of the query database of size N: generated nodes with the
+/// properties the four query workloads read. Their `ORDER BY` rows (an
+/// integer and a 48-byte string) take several times the cap, and the
+/// database itself about ten times the cap, so the pool fills in every
+/// workload at both sizes (rmp #88 DECISION 851; rmp #96 DECISION).
+const ROWS: u64 = 2_000_000;
+/// Nodes of the algorithm database, the same at both sizes: PageRank's
+/// node state (64 B per node) takes 12.8 MB, under the cap with room for
+/// the pool and the output.
+const ALGO_NODES: u64 = 200_000;
+/// Edges of the algorithm database of size E (4E at size 4): with both
+/// directions of the adjacency and the projection's arrays, many times the
+/// cap.
+const ALGO_EDGES: u64 = 4_000_000;
+/// `c_alg` of PageRank (ALG-042), in bytes per node, as rmp #95 measured
+/// it (`algorithm-entries.md`, Memory classification).
+const C_ALG_PAGERANK: f64 = 61.5;
+/// `c_alg` of WCC (ALG-083), as above. It includes the output spool's
+/// rows, which stay in memory at the n ≤ 1 000 of that measurement and
+/// spill at the node counts of this test.
+const C_ALG_WCC: f64 = 55.4;
+/// The node-state arrays PageRank reserves, in bytes per node: `degree`
+/// (`f64`), `prev` and `next` (`NodeState`, 24 B each) and `values`
+/// (`f64`), `algo::pagerank::page_rank`.
+const STATE_PAGERANK: u64 = 64;
+/// The node-state arrays WCC reserves, in bytes per node: `labels` and
+/// `next` (`usize`), `algo::components::wcc_labels`.
+const STATE_WCC: u64 = 16;
+
+/// The query and algorithm workloads, in the order the children run them;
+/// `SET` is the last query workload, as it changes the database.
+const QUERY_WORKLOADS: [&str; 6] = [
+    "Q1 ORDER BY",
+    "Q2 GROUP BY, N groups",
+    "Q3 DISTINCT",
+    "Q4 SET",
+    "A1 PageRank",
+    "A2 WCC",
+];
+
+/// The test's path, for its children.
+const QUERY_TEST: &str = "suites::ram_bound::queries_and_algorithms_do_not_grow_with_the_data_size";
+
+/// The RAM-bound test of the spilling operators and the disk projection
+/// (rmp #96; TS-30 Memory): `ORDER BY`, `GROUP BY` with N groups,
+/// `DISTINCT` and `SET` over N and 4N rows, N far above the cap; PageRank
+/// and WCC on a fixed node count with E and 4E edges, E far above the cap.
+/// Same method and assertions as the storage workloads (module
+/// documentation): one child per workload, accountant peak ≤ cap, heap and
+/// `VmHWM` at 4× within the tolerances of 1×. Besides, each query workload
+/// asserts its exact result and that its operator spilled. Each algorithm
+/// asserts that its node-state reservation (the growth of the run's own
+/// reservation while it computes, `algo::mem_check::Figures::state`)
+/// equals its node-state arrays' bytes × N within one reservation chunk at
+/// both E and 4E, so it does not depend on E, and does not exceed rmp
+/// #95's `c_alg × N` beyond [`state_tolerance`]; both figures are printed.
+///
+/// The algorithm runs nest a measure of their own (`algo::mem_check`,
+/// which checks every run's heap against its reservations), and
+/// `allocation-counter` 0.8.1 adds a nested peak to the enclosing one
+/// (rmp #88 FINDING): the algorithm workloads' heap figure is the
+/// workload's peak plus the run's, an upper bound, computed the same way
+/// at both sizes. Run with:
+///
+/// ```text
+/// LPG_LAB_EXT4=/data/tmp/lpg-lab cargo test -p lpg --lib --release \
+///     suites::ram_bound::queries -- --ignored --nocapture --test-threads=1
+/// ```
+///
+/// `LPG_RAM_BOUND_ROWS`, `LPG_RAM_BOUND_ALGO_NODES` and
+/// `LPG_RAM_BOUND_ALGO_EDGES` replace [`ROWS`], [`ALGO_NODES`] and
+/// [`ALGO_EDGES`] for a quick trial of the harness.
+#[test]
+#[ignore = "RAM-bound laboratory run (rmp #96); needs LPG_LAB_EXT4; see the module documentation"]
+fn queries_and_algorithms_do_not_grow_with_the_data_size() {
+    if let Some(role) = crate::test_support::child::role() {
+        query_child(&role);
+        return;
+    }
+    let runs = run_sizes(
+        QUERY_TEST,
+        &["q", "a"],
+        &[
+            "qsetup", "order", "group", "distinct", "set", "asetup", "pagerank", "wcc",
+        ],
+        &QUERY_WORKLOADS,
+    );
+    let mut failures = Vec::new();
+    compare(&runs, &QUERY_WORKLOADS, &mut failures);
+    let (e1, e4) = (algo_figures(&runs[&1].1), algo_figures(&runs[&4].1));
+    let n = env_or("LPG_RAM_BOUND_ALGO_NODES", ALGO_NODES);
+    println!(
+        "\n| algorithm | node state E / 4E (B) | arrays × N (B) | c_alg × N (B) | state / N E / 4E (B) | run reservations E / 4E (B) | run heap E / 4E (B) |\n|---|---|---|---|---|---|---|"
+    );
+    let chunk = crate::query::exec::CHUNK;
+    for (w, arrays, c_alg) in [
+        (QUERY_WORKLOADS[4], STATE_PAGERANK, C_ALG_PAGERANK),
+        (QUERY_WORKLOADS[5], STATE_WCC, C_ALG_WCC),
+    ] {
+        let (a, b) = (&e1[w], &e4[w]);
+        let (exact, c_alg_n) = (arrays * n, c_alg * n as f64);
+        println!(
+            "| {w} | {} / {} | {exact} | {c_alg_n:.0} | {:.1} / {:.1} | {} / {} | {} / {} |",
+            a.state,
+            b.state,
+            a.state as f64 / n as f64,
+            b.state as f64 / n as f64,
+            a.reserved,
+            b.reserved,
+            a.heap,
+            b.heap
+        );
+        if a.n as u64 != n || b.n as u64 != n {
+            failures.push(format!("{w}: projected {} and {} nodes, not {n}", a.n, b.n));
+        }
+        for s in [a.state, b.state] {
+            // The reservation grows by at least one chunk, and a run starts
+            // with less than a chunk left over from the projection.
+            if s.abs_diff(exact) >= chunk {
+                failures.push(format!("{w}: node state {s}, arrays × N {exact}"));
+            }
+            if s as f64 > c_alg_n + state_tolerance(n) {
+                failures.push(format!("{w}: node state {s}, c_alg × N {c_alg_n:.0}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// The largest excess allowed of an algorithm's node-state reservation
+/// over `c_alg × N`: `c_alg` is a slope of measured heap at n ≤ 1 000
+/// (PageRank's 61.5 B against its arrays' 64 B), and the reservation grows
+/// in chunks of at least 128 KiB (`query::exec::CHUNK`): 4 B per node plus
+/// one chunk.
+fn state_tolerance(n: u64) -> f64 {
+    (4 * n + crate::query::exec::CHUNK) as f64
+}
+
+/// An algorithm run's figures (`algo::mem_check::Figures`), as a child
+/// printed them.
+#[derive(Debug)]
+struct AlgoFigures {
+    n: usize,
+    state: u64,
+    reserved: u64,
+    heap: u64,
+}
+
+/// The algorithm figures in the children's output, by workload.
+fn algo_figures(stdout: &str) -> BTreeMap<&'static str, AlgoFigures> {
+    let mut out = BTreeMap::new();
+    for line in stdout
+        .lines()
+        .filter_map(|l| l.split_once("RAMALGO ").map(|(_, m)| m))
+    {
+        let (w, rest) = line.split_once(" | ").expect("workload | fields");
+        let field = |k: &str| -> u64 {
+            rest.split_whitespace()
+                .find_map(|f| f.strip_prefix(k))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(|| panic!("no {k} in {line}"))
+        };
+        let name = QUERY_WORKLOADS
+            .iter()
+            .find(|x| **x == w)
+            .unwrap_or_else(|| panic!("unknown workload {w}"));
+        out.insert(
+            *name,
+            AlgoFigures {
+                n: field("n=") as usize,
+                state: field("state="),
+                reserved: field("reserved="),
+                heap: field("runheap="),
+            },
+        );
+    }
+    assert_eq!(out.len(), 2, "an algorithm child printed no figures");
+    out
+}
+
+/// The value of variable `var`, or `default`.
+fn env_or(var: &str, default: u64) -> u64 {
+    std::env::var(var).map_or(default, |v| v.parse().expect("a count"))
+}
+
+/// The sort key of query row `i`: distinct for every `i < 2³²` (an odd
+/// multiplier is a bijection modulo 2³²), in an order unrelated to `i`.
+fn key(i: u64) -> i64 {
+    i64::from((i as u32).wrapping_mul(2_654_435_761))
+}
+
+/// The query database: `n` nodes labelled `V` with properties `r`
+/// ([`key`]), `s` (a distinct 48-byte string) and `d` (`i mod n/2`, so
+/// every value twice), and no edges.
+struct QueryRows {
+    n: u64,
+}
+
+impl Source for QueryRows {
+    fn nodes(&mut self, f: &mut Sink<'_, NodeIn>) -> Result<(), crate::Error> {
+        let file: std::sync::Arc<str> = std::sync::Arc::from("generated");
+        let half = self.n / 2;
+        for i in 0..self.n {
+            f(Ok(NodeIn {
+                file: file.clone(),
+                pos: Pos::Ordinal(i + 1),
+                id: None,
+                space: String::new(),
+                labels: vec!["V".to_owned()],
+                props: vec![
+                    ("r".to_owned(), Value::Int(key(i))),
+                    ("s".to_owned(), Value::String(format!("{i:048}").into())),
+                    ("d".to_owned(), Value::Int((i % half) as i64)),
+                ],
+            }))?;
+        }
+        Ok(())
+    }
+
+    fn edges(&mut self, _: &mut Sink<'_, EdgeIn>) -> Result<(), crate::Error> {
+        Ok(())
+    }
+}
+
+/// The end node of edge `j` of the algorithm database (SplitMix64's
+/// finaliser, a fixed pseudo-random spread).
+fn edge_end(j: u64, nodes: u64) -> u64 {
+    let mut z = j.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z ^ (z >> 31)) % nodes
+}
+
+/// The algorithm database: `nodes` nodes `a0..` labelled `P`, and `edges`
+/// edges of type `R`, edge `j` from node `j mod nodes` to
+/// [`edge_end`]`(j)`.
+struct AlgoGraph {
+    nodes: u64,
+    edges: u64,
+}
+
+impl Source for AlgoGraph {
+    fn nodes(&mut self, f: &mut Sink<'_, NodeIn>) -> Result<(), crate::Error> {
+        let file: std::sync::Arc<str> = std::sync::Arc::from("generated");
+        for i in 0..self.nodes {
+            f(Ok(NodeIn {
+                file: file.clone(),
+                pos: Pos::Ordinal(i + 1),
+                id: Some(format!("a{i}")),
+                space: String::new(),
+                labels: vec!["P".to_owned()],
+                props: Vec::new(),
+            }))?;
+        }
+        Ok(())
+    }
+
+    fn edges(&mut self, f: &mut Sink<'_, EdgeIn>) -> Result<(), crate::Error> {
+        let file: std::sync::Arc<str> = std::sync::Arc::from("generated");
+        for j in 0..self.edges {
+            f(Ok(EdgeIn {
+                file: file.clone(),
+                pos: Pos::Ordinal(j + 1),
+                id: None,
+                start: (String::new(), format!("a{}", j % self.nodes)),
+                end: (String::new(), format!("a{}", edge_end(j, self.nodes))),
+                ty: "R".into(),
+                props: Vec::new(),
+            }))?;
+        }
+        Ok(())
+    }
+}
+
+/// The weakly connected components of the algorithm database, by a
+/// union-find over its generated edges (the oracle of workload A2).
+fn components(nodes: u64, edges: u64) -> u64 {
+    fn root(p: &mut [u32], mut v: u32) -> u32 {
+        while p[v as usize] != v {
+            p[v as usize] = p[p[v as usize] as usize];
+            v = p[v as usize];
+        }
+        v
+    }
+    let mut p: Vec<u32> = (0..nodes as u32).collect();
+    for j in 0..edges {
+        let (a, b) = (
+            root(&mut p, (j % nodes) as u32),
+            root(&mut p, edge_end(j, nodes) as u32),
+        );
+        if a != b {
+            p[a.max(b) as usize] = a.min(b);
+        }
+    }
+    (0..nodes as u32).filter(|&v| root(&mut p, v) == v).count() as u64
+}
+
+/// Runs `text` in `tx` and calls `f` with every row, keeping none.
+fn each_row(tx: &mut Transaction, text: &str, mut f: impl FnMut(&[Value])) {
+    let mut c = run(
+        text,
+        tx,
+        &SessionCtx::new(crate::test_support::OWNER),
+        &Params::new(),
+    )
+    .unwrap_or_else(|e| panic!("{text}: {e}"));
+    while let Some(b) = c.next_batch(tx).unwrap_or_else(|e| panic!("{text}: {e}")) {
+        for r in b.rows() {
+            f(r);
+        }
+    }
+}
+
+/// Creates the database of `lab`, loads `source` into it by the fast
+/// initial load, closes it, and prints its size. Not measured.
+fn load(lab: &Lab, source: &mut dyn Source, nodes: u64, edges: u64, what: &str) {
+    let setup = std::time::Instant::now();
+    let e = Engine::create_tuned(
+        &lab.dir,
+        lab.storage.clone(),
+        CAP,
+        crate::test_support::OWNER,
+        Arc::new(Null),
+        Tuning::default(),
+    )
+    .expect("create");
+    let storage = e.core().storage.clone();
+    let mut report =
+        Report::create(&*storage, &lab.dir, "report", OnInvalid::Abort).expect("report");
+    let loaded =
+        crate::ops::bulk::fast::load(&e, DEFAULT_GRAPH_ID, source, &mut report).expect("fast load");
+    report.commit().expect("report");
+    assert_eq!(loaded, (nodes, edges));
+    eprintln!("load: {:.1} s", setup.elapsed().as_secs_f64());
+    e.close().expect("close");
+    println!(
+        "RAMSIZE size={}N db={what} nodes={nodes} edges={edges} data_bytes={}",
+        lab.factor,
+        allocated(&lab.dir)
+    );
+}
+
+/// Runs algorithm workload `name`, the procedure call `call`, on `lab`'s
+/// database, giving each row to `f`; prints the run's figures from
+/// `algo::mem_check`.
+fn algorithm(lab: &Lab, name: &str, call: &str, mut f: impl FnMut(&[Value])) {
+    use crate::algo::mem_check::RECORD;
+    lab.with_open_released(name, |e| {
+        *RECORD
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Vec::new());
+        let mut tx = e.begin(Isolation::Snapshot).expect("begin");
+        each_row(&mut tx, call, &mut f);
+        tx.abort();
+    });
+    let runs = RECORD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .expect("recorded");
+    let [r] = runs.as_slice() else {
+        panic!("{name}: {} runs recorded", runs.len());
+    };
+    println!(
+        "RAMALGO {name} | size={}E n={} state={} reserved={} runheap={}",
+        lab.factor, r.n, r.state, r.reserved, r.heap
+    );
+}
+
+/// One child of the query and algorithm test: the step `role`,
+/// `<step>:<factor>`, in the run directory [`DB_VAR`] names (`q/` holds
+/// the query database, `a/` the algorithm database).
+fn query_child(role: &str) {
+    use crate::query::exec::spy;
+    use crate::query::exec::write::spy as write_spy;
+    let (stage, factor) = role.split_once(':').expect("<step>:<factor>");
+    let factor: u64 = factor.parse().expect("a size factor");
+    // As the storage workloads ([`child`]).
+    crate::storage::memory::UNCOUNTED_HANDOFFS.store(true, std::sync::atomic::Ordering::Relaxed);
+    let root = PathBuf::from(std::env::var_os(DB_VAR).expect("the run directory"));
+    let rows = env_or("LPG_RAM_BOUND_ROWS", ROWS) * factor;
+    assert!(rows.is_multiple_of(2), "an even row count");
+    let (an, ae) = (
+        env_or("LPG_RAM_BOUND_ALGO_NODES", ALGO_NODES),
+        env_or("LPG_RAM_BOUND_ALGO_EDGES", ALGO_EDGES) * factor,
+    );
+    let q = Lab {
+        dir: root.join("q"),
+        nodes: rows,
+        factor,
+        storage: Arc::new(FsStorage),
+    };
+    let a = Lab {
+        dir: root.join("a"),
+        nodes: an,
+        factor,
+        storage: Arc::new(FsStorage),
+    };
+    let n = q.nodes;
+    // Σ key(i), the checksum of the rows that carry `r`.
+    let key_sum: i128 = (0..n).map(|i| i128::from(key(i))).sum();
+    match stage {
+        "qsetup" => load(&q, &mut QueryRows { n }, n, 0, "q"),
+        "asetup" => load(
+            &a,
+            &mut AlgoGraph {
+                nodes: an,
+                edges: ae,
+            },
+            an,
+            ae,
+            "a",
+        ),
+        "order" => {
+            spy::RUNS.with(|c| c.set(0));
+            let (mut count, mut last, mut sum) = (0u64, i64::MIN, 0i128);
+            q.with_open_released(QUERY_WORKLOADS[0], |e| {
+                let mut tx = e.begin(Isolation::Snapshot).expect("begin");
+                each_row(
+                    &mut tx,
+                    "MATCH (n:V) RETURN n.r AS r, n.s AS s ORDER BY r",
+                    |row| match row {
+                        [Value::Int(r), Value::String(s)] => {
+                            assert!(*r > last, "row {count}: {r} after {last}");
+                            assert_eq!(s.len(), 48);
+                            (last, count, sum) = (*r, count + 1, sum + i128::from(*r));
+                        }
+                        other => panic!("row {other:?}"),
+                    },
+                );
+                tx.abort();
+            });
+            assert_eq!((count, sum), (n, key_sum));
+            let runs = spy::RUNS.with(std::cell::Cell::get);
+            assert!(runs > 1, "the sort wrote {runs} runs");
+            eprintln!("  sort runs: {runs}");
+        }
+        "group" => {
+            spy::SORTED_MODES.with(|c| c.set(0));
+            let (mut count, mut sum) = (0u64, 0i128);
+            q.with_open_released(QUERY_WORKLOADS[1], |e| {
+                let mut tx = e.begin(Isolation::Snapshot).expect("begin");
+                each_row(
+                    &mut tx,
+                    "MATCH (n:V) RETURN n.s AS g, count(*) AS c, sum(n.r) AS t",
+                    |row| match row {
+                        [Value::String(_), Value::Int(1), Value::Int(t)] => {
+                            (count, sum) = (count + 1, sum + i128::from(*t));
+                        }
+                        other => panic!("row {other:?}"),
+                    },
+                );
+                tx.abort();
+            });
+            assert_eq!((count, sum), (n, key_sum));
+            assert_eq!(spy::SORTED_MODES.with(std::cell::Cell::get), 1);
+        }
+        "distinct" => {
+            spy::SORTED_MODES.with(|c| c.set(0));
+            let (mut count, mut sum) = (0u64, 0i128);
+            q.with_open_released(QUERY_WORKLOADS[2], |e| {
+                let mut tx = e.begin(Isolation::Snapshot).expect("begin");
+                each_row(
+                    &mut tx,
+                    "MATCH (n:V) RETURN DISTINCT n.d AS d",
+                    |row| match row {
+                        [Value::Int(d)] => (count, sum) = (count + 1, sum + i128::from(*d)),
+                        other => panic!("row {other:?}"),
+                    },
+                );
+                tx.abort();
+            });
+            let half = n / 2;
+            assert_eq!((count, sum), (half, i128::from(half * (half - 1) / 2)));
+            assert_eq!(spy::SORTED_MODES.with(std::cell::Cell::get), 1);
+        }
+        "set" => {
+            write_spy::SPILLED_INPUT.with(|c| c.set(0));
+            q.with_open(QUERY_WORKLOADS[3], |e| {
+                let mut tx = e.begin(Isolation::Snapshot).expect("begin");
+                // A statement with no RETURN gives empty rows.
+                each_row(&mut tx, "MATCH (n:V) SET n.u = n.r", |row| {
+                    assert!(row.is_empty(), "row {row:?}");
+                });
+                tx.commit().expect("commit");
+            });
+            let spilled = write_spy::SPILLED_INPUT.with(std::cell::Cell::get);
+            assert!(spilled > 0, "the SET input did not spill");
+            let e = q.open();
+            let mut tx = e.begin(Isolation::Snapshot).expect("begin");
+            assert_eq!(
+                count(&mut tx, "MATCH (n:V) WHERE n.u = n.r RETURN count(*)"),
+                n as i64
+            );
+            tx.abort();
+            e.close().expect("close");
+        }
+        "pagerank" => {
+            let mut count = 0u64;
+            algorithm(
+                &a,
+                QUERY_WORKLOADS[4],
+                "CALL gds.pageRank.stream()",
+                |row| {
+                    match row {
+                        // Every rank starts at 1 − dampingFactor and only grows.
+                        [Value::Int(_), Value::Float(x)] if x.is_finite() && *x >= 0.15 - 1e-12 => {
+                            count += 1;
+                        }
+                        other => panic!("row {other:?}"),
+                    }
+                },
+            );
+            assert_eq!(count, an);
+        }
+        "wcc" => {
+            // Allocated before the measure: filling it allocates nothing.
+            let mut ids: Vec<i64> = Vec::with_capacity(an as usize);
+            algorithm(
+                &a,
+                QUERY_WORKLOADS[5],
+                "CALL gds.wcc.stream()",
+                |row| match row {
+                    [Value::Int(_), Value::Int(c)] => {
+                        assert!(ids.len() < ids.capacity(), "more rows than nodes");
+                        ids.push(*c);
+                    }
+                    other => panic!("row {other:?}"),
+                },
+            );
+            assert_eq!(ids.len() as u64, an);
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len() as u64, components(an, ae));
+        }
+        other => panic!("unknown stage {other}"),
+    }
 }

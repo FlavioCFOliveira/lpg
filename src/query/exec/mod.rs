@@ -56,6 +56,10 @@ mod spill_write_tests;
 pub(crate) mod tests;
 pub(crate) mod write;
 
+/// The operators' spill counters, for the RAM-bound test (rmp #96).
+#[cfg(test)]
+pub(crate) use ops::spy;
+
 use std::collections::BTreeMap;
 
 use super::binder::{SessionCtx, bind};

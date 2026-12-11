@@ -1482,6 +1482,10 @@ pub(crate) mod mem_check {
         pub(crate) n: usize,
         pub(crate) reserved: u64,
         pub(crate) heap: u64,
+        /// The growth of the run's own reservation ([`Mem::reserved`])
+        /// during the computation: its node state, without the output
+        /// spool's workspace or other guards (the RAM-bound test, rmp #96).
+        pub(crate) state: u64,
     }
 
     /// When `Some`, every run appends its figures (the `c_alg` measurement,
@@ -1491,6 +1495,8 @@ pub(crate) mod mem_check {
     /// The bytes reservation guards held when a run started.
     pub(crate) struct Window {
         guarded: u64,
+        /// [`Mem::reserved`] when the run started.
+        held: u64,
     }
 
     impl Window {
@@ -1502,6 +1508,7 @@ pub(crate) mod mem_check {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Window {
                 guarded: a.guarded(),
+                held: mem.reserved(),
             }
         }
 
@@ -1529,7 +1536,12 @@ pub(crate) mod mem_check {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .as_mut()
             {
-                r.push(Figures { n, reserved, heap });
+                r.push(Figures {
+                    n,
+                    reserved,
+                    heap,
+                    state: mem.reserved().saturating_sub(self.held),
+                });
             }
             // A trace sink keeps a text per step, which no reservation
             // covers (tests only).

@@ -213,6 +213,11 @@ impl Vectors {
     }
 }
 
+/// Elements the oracle's fingerprint reads at a time
+/// ([`DiskProjection::fingerprint`]).
+#[cfg(test)]
+const FINGERPRINT_CHUNK: usize = 4096;
+
 /// The targets of a compressed sparse row array: `u32` below 2^32 nodes.
 #[derive(Debug)]
 pub(crate) enum Cols {
@@ -1262,32 +1267,55 @@ impl<I: IndexType> DiskProjection<I> {
     /// The fingerprint of the projection for the stream-output oracle
     /// (`super::oracle`): the hash of commit `57c9f23` over the same
     /// arrays, in the same order.
+    ///
+    /// The arrays are read in chunks of [`FINGERPRINT_CHUNK`] elements, so
+    /// that the oracle's heap does not grow with the projection (rmp #96:
+    /// whole-array copies took 8 bytes per edge, uncharged).
     #[cfg(test)]
     pub(crate) fn fingerprint(&self) -> u64 {
-        let mut h = super::oracle::Fnv::default();
-        let all = |a: &BlockArray<u64>| Arrays::all(a);
-        for x in all(&self.ids) {
-            h.u64(x);
-        }
-        h.u64(u64::MAX);
-        for x in all(&self.fwd_row) {
-            h.u64(x);
-        }
-        for x in self.fwd_col.all() {
-            h.u64(x);
-        }
-        for x in all(&self.edge_ids) {
-            h.u64(x);
-        }
-        for a in &self.edge_props {
-            for x in Arrays::bits(a) {
-                h.u64(x);
+        fn each(
+            h: &mut super::oracle::Fnv,
+            len: u64,
+            mut read: impl FnMut(u64, &mut [u64]) -> Result<(), Error>,
+        ) {
+            let mut buf = [0u64; FINGERPRINT_CHUNK];
+            let mut start = 0;
+            while start < len {
+                let k = (len - start).min(FINGERPRINT_CHUNK as u64) as usize;
+                read(start, &mut buf[..k]).expect("a readable array");
+                for x in &buf[..k] {
+                    h.u64(*x);
+                }
+                start += k as u64;
             }
+        }
+        fn floats(h: &mut super::oracle::Fnv, a: &BlockArray<f64>) {
+            let mut f = [0f64; FINGERPRINT_CHUNK];
+            each(h, a.len(), |start, out| {
+                let f = &mut f[..out.len()];
+                a.read(start, f)?;
+                for (o, x) in out.iter_mut().zip(f.iter()) {
+                    *o = x.to_bits();
+                }
+                Ok(())
+            });
+        }
+        fn ints(h: &mut super::oracle::Fnv, a: &BlockArray<u64>) {
+            each(h, a.len(), |start, out| Ok(a.read(start, out)?));
+        }
+        let mut h = super::oracle::Fnv::default();
+        ints(&mut h, &self.ids);
+        h.u64(u64::MAX);
+        ints(&mut h, &self.fwd_row);
+        each(&mut h, self.fwd_col.len(), |start, out| {
+            self.fwd_col.read(start, out)
+        });
+        ints(&mut h, &self.edge_ids);
+        for a in &self.edge_props {
+            floats(&mut h, a);
         }
         for a in &self.node_props {
-            for x in Arrays::bits(a) {
-                h.u64(x);
-            }
+            floats(&mut h, a);
         }
         h.u64(self.orientation as u64);
         h.finish()
