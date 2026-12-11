@@ -397,3 +397,75 @@ fn a_statement_sort_grows_within_its_quota() {
     drop(b);
     assert_eq!(e.accountant().used(), base);
 }
+
+/// A budget that grants up to `quota` bytes and only counts them: what a
+/// sort asked for, without a reservation behind it.
+struct Counted {
+    quota: u64,
+    granted: u64,
+}
+
+impl Budget for Counted {
+    type Error = Error;
+
+    fn try_grow(&mut self, bytes: u64) -> Result<bool> {
+        if self.granted + bytes > self.quota {
+            return Ok(false);
+        }
+        self.granted += bytes;
+        Ok(true)
+    }
+
+    fn must_grow(&mut self, bytes: u64) -> Result<()> {
+        self.granted += bytes;
+        Ok(())
+    }
+}
+
+/// rmp #133: every growth of a statement's sort is charged before its
+/// buffers move. The heap the sort holds during each push, measured with
+/// the allocation counter (whose `realloc` holds the old and the new
+/// buffer together, as a move does), never exceeds what the budget
+/// granted, across every doubling of the arena and the index from the
+/// 64 KiB minimum to several MiB.
+#[test]
+fn every_growth_of_a_statement_sort_is_charged_before_it_moves() {
+    let dir = crate::test_support::graph_dir();
+    let e = engine(dir.path(), crate::test_support::no_flush());
+    let mut b = Counted {
+        quota: 64 << 20,
+        granted: 0,
+    };
+    let mut sorter = e.op_sorter();
+    let mut sd = seed();
+    let mut bytes = 0usize;
+    let mut growths = 0;
+    let mut over = Vec::new();
+    while bytes < 3 << 20 {
+        for (k, v) in records(1_000, sd) {
+            let held = sorter.allocated() as u64;
+            let granted = sorter.granted();
+            let info = allocation_counter::measure(|| sorter.push_in(&k, &v, &mut b).unwrap());
+            let heap = held + info.bytes_max;
+            if sorter.granted() > granted {
+                growths += 1;
+                println!(
+                    "growth {growths}: heap {heap} B, charge {} B",
+                    sorter.granted()
+                );
+            }
+            if heap > sorter.granted() {
+                over.push((growths, heap, sorter.granted()));
+            }
+            assert_eq!(sorter.granted(), b.granted);
+            bytes += HEAD + k.len() + v.len();
+        }
+        sd = sd.wrapping_add(1);
+    }
+    assert_eq!(sorter.runs(), 0, "the input fits the budget");
+    assert!(growths >= 6, "{growths} growth steps");
+    assert!(
+        over.is_empty(),
+        "(growth, heap B, charge B) where the heap passed the charge: {over:?}"
+    );
+}

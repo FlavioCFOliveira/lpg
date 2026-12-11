@@ -108,25 +108,11 @@ impl<'r> Mem<'r> {
     /// The budget of a spill primitive of the run (a projection or
     /// derived-graph sort, design Q5 §5.2; the output spool): operator
     /// workspace `ws`, which refuses past Q_op, or within [`HEADROOM`] of
-    /// the transaction's memory limit, so that the primitive spills.
+    /// the transaction's memory limit, so that the primitive spills. The
+    /// primitives charge the move of a growing buffer themselves (the old
+    /// and the new allocation, rmp #95, #133).
     pub(crate) fn budget<'a>(&'a mut self, ws: &'a mut Workspace) -> RunBudget<'a, 'r> {
-        RunBudget {
-            mem: self,
-            ws,
-            copies: 1,
-        }
-    }
-
-    /// [`Mem::budget`] for a sorter, whose arena grows by doubling: while
-    /// it moves, the old arena and the new one are both held, so each
-    /// growth is charged twice (rmp #95: the allocation counter measures
-    /// the copy).
-    pub(crate) fn sort_budget<'a>(&'a mut self, ws: &'a mut Workspace) -> RunBudget<'a, 'r> {
-        RunBudget {
-            mem: self,
-            ws,
-            copies: 2,
-        }
+        RunBudget { mem: self, ws }
     }
 
     /// The statement's status check, for the workers.
@@ -183,15 +169,12 @@ impl<'r> Mem<'r> {
 pub(crate) struct RunBudget<'a, 'r> {
     mem: &'a mut Mem<'r>,
     ws: &'a mut Workspace,
-    /// The bytes charged per byte a growth asks for ([`Mem::sort_budget`]).
-    copies: u64,
 }
 
 impl Budget for RunBudget<'_, '_> {
     type Error = Error;
 
     fn try_grow(&mut self, bytes: u64) -> Result<bool, Error> {
-        let bytes = bytes.saturating_mul(self.copies);
         if self
             .mem
             .tx

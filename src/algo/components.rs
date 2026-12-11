@@ -74,7 +74,6 @@
 //!   `centrality/CoreDecomposition.cpp` peel in bucket order; the rounds
 //!   here give the same core values at every `concurrency`.
 
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use petgraph::unionfind::UnionFind;
@@ -232,28 +231,25 @@ pub(crate) const KCORE: Entry = Entry {
 };
 
 /// `componentDistribution`: the component sizes' `min`, `max`, `mean`
-/// and nearest-rank percentiles, with the keys GDS reports (measured).
-fn component_distribution(ids: &[i64]) -> Value {
-    let mut counts: BTreeMap<i64, i64> = BTreeMap::new();
-    for c in ids {
-        *counts.entry(*c).or_default() += 1;
-    }
-    let mut xs: Vec<i64> = counts.into_values().collect();
+/// and nearest-rank percentiles, with the keys GDS reports (measured),
+/// from the size of each component, in any order.
+fn component_distribution(mut xs: Vec<usize>) -> Value {
     if xs.is_empty() {
         return Value::Record(Vec::new().into());
     }
     xs.sort_unstable();
+    let int = |x: usize| Value::Int(x as i64);
     let at = |q: f64| {
         let rank = (q / 100.0 * xs.len() as f64).ceil() as usize;
-        Value::Int(xs[rank.clamp(1, xs.len()) - 1])
+        int(xs[rank.clamp(1, xs.len()) - 1])
     };
     let f = |k: &str, v: Value| (Arc::<str>::from(k), v);
     let mut fields = vec![
-        f("min", Value::Int(xs[0])),
-        f("max", Value::Int(xs[xs.len() - 1])),
+        f("min", int(xs[0])),
+        f("max", int(xs[xs.len() - 1])),
         f(
             "mean",
-            Value::Float(xs.iter().sum::<i64>() as f64 / xs.len() as f64),
+            Value::Float(xs.iter().sum::<usize>() as f64 / xs.len() as f64),
         ),
     ];
     for (k, q) in [
@@ -273,41 +269,88 @@ fn component_distribution(ids: &[i64]) -> Value {
     Value::Record(fields.into())
 }
 
-/// Identifiers numbered 0, 1, … in the order of their first node.
-fn consecutive(ids: &[i64]) -> Vec<i64> {
-    let mut map: BTreeMap<i64, i64> = BTreeMap::new();
-    ids.iter()
-        .map(|c| {
-            let next = map.len() as i64;
-            *map.entry(*c).or_insert(next)
-        })
-        .collect()
+/// Renumbers `ids` (a component identifier per node) 0, 1, … in the order
+/// of each component's first node (`consecutiveIds`). Reserves an order of
+/// the nodes and two vectors of one entry per component first.
+fn consecutive(r: &mut Run<'_, '_>, ids: &mut [usize]) -> Result<(), Error> {
+    let n = ids.len();
+    // The nodes by (component, node): the first of each run is the
+    // component's first node.
+    let mut order = r.mem.vec(n, 0usize)?;
+    for (i, o) in order.iter_mut().enumerate() {
+        *o = i;
+    }
+    order.sort_unstable_by_key(|&v| (ids[v], v));
+    let mut c = 0;
+    let mut prev = None;
+    for i in 0..n {
+        let v = order[i];
+        if prev != Some(ids[v]) {
+            prev = Some(ids[v]);
+            order[c] = v;
+            c += 1;
+        }
+    }
+    order.truncate(c);
+    // `order[k]`: the first node of the k-th component in identifier
+    // order. Its new number is its rank among the first nodes.
+    let mut by_first = r.mem.vec(c, 0usize)?;
+    for (i, k) in by_first.iter_mut().enumerate() {
+        *k = i;
+    }
+    by_first.sort_unstable_by_key(|&k| order[k]);
+    let mut number = r.mem.vec(c, 0usize)?;
+    for (i, &k) in by_first.iter().enumerate() {
+        number[k] = i;
+    }
+    // `by_first` becomes each component's identifier, in identifier order.
+    for (key, &f) in by_first.iter_mut().zip(&order) {
+        *key = ids[f];
+    }
+    let keys = by_first;
+    for x in ids.iter_mut() {
+        *x = number[keys.partition_point(|&d| d < *x)];
+    }
+    Ok(())
 }
 
-/// The `(nodeId, componentId)` rows of `ids` and the ComponentWrite
-/// summary values.
+/// The `(nodeId, componentId)` rows of `ids`, one component identifier
+/// per node, and the ComponentWrite summary values. With
+/// `consecutiveIds`, components are numbered 0, 1, … in the order of
+/// their first node ([`consecutive`]). Once the rows are spooled, `ids` is
+/// sorted and each run of one identifier replaced, in place, by its
+/// length: the summary needs no vector of its own (rmp #132).
 fn component_rows<I: Ix>(
     p: &DiskProjection<I>,
     r: &mut Run<'_, '_>,
-    ids: &[i64],
+    mut ids: Vec<usize>,
 ) -> Result<Output, Error> {
-    let ids = if r.cfg.has("consecutiveIds") && r.cfg.bool("consecutiveIds") {
-        consecutive(ids)
-    } else {
-        ids.to_vec()
-    };
+    if r.cfg.has("consecutiveIds") && r.cfg.bool("consecutiveIds") {
+        consecutive(r, &mut ids)?;
+    }
     let mut rows = OutRows::new();
     for (v, c) in ids.iter().enumerate() {
-        r.emit(&mut rows, vec![id_value(p, v), Value::Int(*c)])?;
+        r.emit(&mut rows, vec![id_value(p, v), Value::Int(*c as i64)])?;
     }
-    let mut distinct = ids.clone();
-    distinct.sort_unstable();
-    distinct.dedup();
+    ids.sort_unstable();
+    let n = ids.len();
+    let (mut c, mut i) = (0, 0);
+    while i < n {
+        let mut j = i + 1;
+        while j < n && ids[j] == ids[i] {
+            j += 1;
+        }
+        // `c <= i`: the sizes overwrite identifiers already counted.
+        ids[c] = j - i;
+        c += 1;
+        i = j;
+    }
+    ids.truncate(c);
     Ok(Output::Rows {
         rows,
         extra: vec![
-            ("componentCount", Value::Int(distinct.len() as i64)),
-            ("componentDistribution", component_distribution(&ids)),
+            ("componentCount", Value::Int(c as i64)),
+            ("componentDistribution", component_distribution(ids)),
         ],
     })
 }
@@ -387,37 +430,44 @@ fn wcc<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
         super::sched::probe::record_rounds(k, "wcc", rounds);
     }
     let _ = rounds;
-    let ids: Vec<i64> = if r.cfg.has("seedProperty") {
+    // The component identifiers are written over the labels, in their
+    // buffer (rmp #132); seeds and fresh identifiers are non-negative.
+    let mut ids = labels;
+    if r.cfg.has("seedProperty") {
+        let n = p.node_count();
         let seed = |v: usize| {
             let x = p.node_prop(0, v);
             (x.is_finite() && x >= 0.0).then_some(x as i64)
         };
-        let max = (0..p.node_count()).filter_map(seed).max().unwrap_or(-1);
-        let mut by_root: BTreeMap<usize, Option<i64>> = BTreeMap::new();
-        for (v, l) in labels.iter().enumerate() {
-            let e = by_root.entry(*l).or_insert(None);
+        let max = (0..n).filter_map(seed).max().unwrap_or(-1);
+        // By root (a label is a node index): `NOT_ROOT`, `UNSEEDED` for a
+        // root none of whose nodes has a seed, or the smallest seed.
+        const NOT_ROOT: i64 = -2;
+        const UNSEEDED: i64 = -1;
+        let mut by_root = r.mem.vec(n, NOT_ROOT)?;
+        for (v, l) in ids.iter().enumerate() {
+            let e = &mut by_root[*l];
+            if *e == NOT_ROOT {
+                *e = UNSEEDED;
+            }
             if let Some(s) = seed(v) {
-                *e = Some(e.map_or(s, |c| c.min(s)));
+                *e = if *e == UNSEEDED { s } else { (*e).min(s) };
             }
         }
+        // Unseeded components take fresh identifiers in ascending root
+        // order.
         let mut fresh = max;
-        let ids: BTreeMap<usize, i64> = by_root
-            .into_iter()
-            .map(|(root, s)| {
-                (
-                    root,
-                    s.unwrap_or_else(|| {
-                        fresh += 1;
-                        fresh
-                    }),
-                )
-            })
-            .collect();
-        labels.iter().map(|l| ids[l]).collect()
-    } else {
-        labels.iter().map(|l| *l as i64).collect()
-    };
-    component_rows(p, r, &ids)
+        for e in &mut by_root {
+            if *e == UNSEEDED {
+                fresh += 1;
+                *e = fresh;
+            }
+        }
+        for l in &mut ids {
+            *l = by_root[*l] as usize;
+        }
+    }
+    component_rows(p, r, ids)
 }
 
 fn run_connected(r: &mut Run<'_, '_>) -> Result<Output, Error> {
@@ -426,7 +476,10 @@ fn run_connected(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 
 fn connected<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
-    r.mem.grow(3 * n * size_of::<usize>())?;
+    // The union-find's parents (relabelled in place) and ranks, the
+    // smallest member per representative and the identifiers.
+    r.mem
+        .grow(3 * n * size_of::<usize>() + n * size_of::<u8>())?;
     let mut uf = UnionFind::<usize>::new(n);
     for v in 0..n {
         for (w, _) in p.out(v) {
@@ -475,13 +528,13 @@ fn run_scc(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 
 fn scc<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let comps = scc_labels(p, r)?;
-    let mut ids = vec![0i64; p.node_count()];
+    let mut ids = r.mem.vec(p.node_count(), 0usize)?;
     for c in &comps {
         for v in c {
-            ids[*v] = c[0] as i64;
+            ids[*v] = c[0];
         }
     }
-    component_rows(p, r, &ids)
+    component_rows(p, r, ids)
 }
 
 fn run_condensation(r: &mut Run<'_, '_>) -> Result<Output, Error> {

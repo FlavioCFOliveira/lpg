@@ -31,6 +31,14 @@ pub(crate) struct MemoryAccountant {
     used: AtomicU64,
     /// Highest value `used` ever reached, for tests and the laboratory.
     peak: AtomicU64,
+    /// Bytes held by [`Reservation`] guards (tests: the reservations of one
+    /// algorithm run, which the buffer pool's frame charges, made and
+    /// released by evictions, do not offset; rmp #132).
+    #[cfg(test)]
+    guarded: AtomicU64,
+    /// Highest value of `guarded` since [`MemoryAccountant::reset_guarded_peak`].
+    #[cfg(test)]
+    guarded_peak: AtomicU64,
     /// Receives [`ACCOUNTED_BYTES`] after every change, if set.
     sink: Option<Arc<dyn MetricsSink>>,
     /// Serialises the gauge publications. Each change publishes the total it
@@ -57,6 +65,10 @@ impl MemoryAccountant {
             cap,
             used: AtomicU64::new(0),
             peak: AtomicU64::new(0),
+            #[cfg(test)]
+            guarded: AtomicU64::new(0),
+            #[cfg(test)]
+            guarded_peak: AtomicU64::new(0),
             sink: None,
             publish: Mutex::new(()),
         })
@@ -69,6 +81,10 @@ impl MemoryAccountant {
             cap,
             used: AtomicU64::new(0),
             peak: AtomicU64::new(0),
+            #[cfg(test)]
+            guarded: AtomicU64::new(0),
+            #[cfg(test)]
+            guarded_peak: AtomicU64::new(0),
             sink: Some(sink),
             publish: Mutex::new(()),
         });
@@ -108,6 +124,40 @@ impl MemoryAccountant {
     #[cfg(test)]
     pub(crate) fn reset_peak(&self) {
         self.peak.store(self.used(), Ordering::Relaxed);
+    }
+
+    /// Bytes held by reservation guards now (tests).
+    #[cfg(test)]
+    pub(crate) fn guarded(&self) -> u64 {
+        self.guarded.load(Ordering::Relaxed)
+    }
+
+    /// The most bytes reservation guards held at once since
+    /// [`MemoryAccountant::reset_guarded_peak`] (tests).
+    #[cfg(test)]
+    pub(crate) fn guarded_peak(&self) -> u64 {
+        self.guarded_peak.load(Ordering::Relaxed)
+    }
+
+    /// Restarts [`MemoryAccountant::guarded_peak`] at the bytes guards hold
+    /// now (tests: the reservations of one algorithm run, rmp #132).
+    #[cfg(test)]
+    pub(crate) fn reset_guarded_peak(&self) {
+        self.guarded_peak.store(self.guarded(), Ordering::Relaxed);
+    }
+
+    /// Counts `bytes` more held by guards (tests).
+    #[cfg(test)]
+    fn guard(&self, bytes: u64) {
+        // Relaxed suffices: a test figure, ordering no other memory.
+        let now = self.guarded.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        self.guarded_peak.fetch_max(now, Ordering::Relaxed);
+    }
+
+    /// Counts `bytes` fewer held by guards (tests).
+    #[cfg(test)]
+    fn unguard(&self, bytes: u64) {
+        self.guarded.fetch_sub(bytes, Ordering::Relaxed);
     }
 
     /// Adds `bytes` to the reserved total if the total stays within the
@@ -150,9 +200,13 @@ impl MemoryAccountant {
     /// returns `None` if they do not fit.
     #[must_use]
     pub(crate) fn try_reserve(self: &Arc<Self>, bytes: u64) -> Option<Reservation> {
-        self.try_charge(bytes).then(|| Reservation {
-            accountant: Arc::clone(self),
-            bytes,
+        self.try_charge(bytes).then(|| {
+            #[cfg(test)]
+            self.guard(bytes);
+            Reservation {
+                accountant: Arc::clone(self),
+                bytes,
+            }
         })
     }
 }
@@ -163,6 +217,16 @@ impl MemoryAccountant {
 #[cfg(test)]
 pub(crate) static UNCOUNTED_HANDOFFS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+/// Tests only: while above zero, [`handed_off`] also runs its closure
+/// outside the thread allocation counter: the number of algorithm runs
+/// whose heap is being measured (`algo::mem_check`, rmp #132). A cache
+/// slot's buffer is never a run's memory: the pool's floor and its own
+/// charges cover it, and an eviction that a run's reservation causes frees
+/// one.
+#[cfg(test)]
+pub(crate) static UNCOUNTED_RUNS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Runs `f`, which allocates or frees memory that one thread allocates and
 /// another may free: a cache slot's buffer, a committed write-key set. The
@@ -176,7 +240,9 @@ pub(crate) static UNCOUNTED_HANDOFFS: std::sync::atomic::AtomicBool =
 /// still sees it. Elsewhere `f` simply runs.
 pub(crate) fn handed_off<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(test)]
-    if UNCOUNTED_HANDOFFS.load(std::sync::atomic::Ordering::Relaxed) {
+    if UNCOUNTED_HANDOFFS.load(std::sync::atomic::Ordering::Relaxed)
+        || UNCOUNTED_RUNS.load(std::sync::atomic::Ordering::Relaxed) > 0
+    {
         let mut out = None;
         allocation_counter::opt_out(|| out = Some(f()));
         return out.expect("the closure ran");
@@ -221,6 +287,8 @@ impl Reservation {
     pub(crate) fn try_extend(&mut self, bytes: u64) -> bool {
         let ok = self.accountant.try_charge(bytes);
         if ok {
+            #[cfg(test)]
+            self.accountant.guard(bytes);
             self.bytes += bytes;
         }
         ok
@@ -237,6 +305,8 @@ impl Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
+        #[cfg(test)]
+        self.accountant.unguard(self.bytes);
         self.accountant.release(self.bytes);
     }
 }

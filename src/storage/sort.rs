@@ -15,7 +15,12 @@
 //!   while the budget grants it, as PostgreSQL's `grow_memtuples` doubles
 //!   its tuple array until memory runs out (R-PG
 //!   `src/backend/utils/sort/tuplesort.c:951-1000`); a refused doubling is
-//!   halved down to 128 KiB before the sort gives up growing. When the
+//!   halved down to 128 KiB before the sort gives up growing. While a
+//!   buffer moves to its larger allocation, the old one is still held, so
+//!   each growth is charged for the new size plus the capacity of the
+//!   buffers that move, before they move (rmp #133, the rule of
+//!   [`super::spill::RowSpool`] since #95); what is granted stays granted,
+//!   and the merge later uses all of it. When the
 //!   arena or the index is full and cannot grow, the index is sorted (keys
 //!   compared in place, no allocation) and the records are written in that
 //!   order to a spill file ([`super::spill`]), the run. A record larger
@@ -131,8 +136,12 @@ pub(crate) struct Sorter {
     max_key: usize,
     /// The budget of a sort that owns one (index builds, fast loads).
     own: Option<Fixed>,
-    /// Bytes the budget granted: the buffers below never hold more.
+    /// Bytes the budget granted: the buffers below never hold more, not
+    /// even while one of them moves to a larger allocation.
     granted: u64,
+    /// Bytes the arena, the index and the writer's buffer are sized from
+    /// ([`split`]); below `granted` by the moves' share once they grew.
+    memory: u64,
     arena: Vec<u8>,
     index: Vec<usize>,
     out: Vec<u8>,
@@ -208,6 +217,7 @@ impl Sorter {
             max_key,
             own,
             granted: 0,
+            memory: 0,
             arena: Vec::new(),
             index: Vec::new(),
             out: Vec::new(),
@@ -310,10 +320,14 @@ impl Sorter {
         b: &mut B,
     ) -> std::result::Result<bool, B::Error> {
         while !self.fits(len) {
-            let g = self.granted as usize;
+            let g = self.memory as usize;
             if g < MIN_MEMORY as usize {
                 // The minimum: a refusal fails the sort.
-                grow(b, MIN_MEMORY - self.granted)?;
+                let need = self.charge_for(MIN_MEMORY as usize);
+                if need > 0 {
+                    grow(b, need)?;
+                    self.granted += need;
+                }
                 self.resize(MIN_MEMORY as usize);
                 continue;
             }
@@ -323,7 +337,9 @@ impl Sorter {
             }
             let mut step = target - g;
             loop {
-                if b.try_grow(step as u64)? {
+                let need = self.charge_for(g + step);
+                if need == 0 || b.try_grow(need)? {
+                    self.granted += need;
                     self.resize(g + step);
                     break;
                 }
@@ -336,10 +352,19 @@ impl Sorter {
         Ok(true)
     }
 
-    /// Records that the budget granted `m` bytes in all and grows the arena
-    /// and the index to their shares of it.
+    /// The bytes still to ask of the budget before the buffers grow to
+    /// their shares of `m`: `m` plus the capacity of the arena and the
+    /// index, which are held beside their new allocations while they move,
+    /// less what is already granted.
+    fn charge_for(&self, m: usize) -> u64 {
+        let moving = self.arena.capacity() + self.index.capacity() * INDEX_ENTRY;
+        ((m + moving) as u64).saturating_sub(self.granted)
+    }
+
+    /// Grows the arena and the index to their shares of `m` bytes, which
+    /// [`Sorter::charge_for`] had the budget grant first.
     fn resize(&mut self, m: usize) {
-        self.granted = m as u64;
+        self.memory = m as u64;
         let (_, index, arena) = split(m);
         if arena > self.arena.capacity() {
             self.arena.reserve_exact(arena - self.arena.len());
@@ -351,7 +376,7 @@ impl Sorter {
 
     /// The run writer's buffer, of its share of the grant.
     fn out_buffer(&mut self) -> Vec<u8> {
-        let (out, _, _) = split(self.granted as usize);
+        let (out, _, _) = split(self.memory as usize);
         let out = out.max(BLOCK);
         if self.out.capacity() < out {
             // Freed before the larger one is allocated.

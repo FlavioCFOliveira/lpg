@@ -1276,9 +1276,6 @@ fn a_read_failure_mid_run_fails_the_statement() {
         let dir = graph_dir();
         let fault = Arc::new(FaultStorage::new(Box::new(crate::storage::FsStorage)));
         fault.skip_device_sync();
-        // The fault storage logs every call on the reading thread: heap the
-        // run does not own (`algo::mem_check`).
-        super::mem_check::OFF.store(true, std::sync::atomic::Ordering::Relaxed);
         let db = Database::create(
             dir.path(),
             fault.clone(),

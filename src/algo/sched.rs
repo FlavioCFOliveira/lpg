@@ -23,7 +23,9 @@
 //!   spool of its own ([`BlockRows`]); the blocks run in rounds of
 //!   `workers` blocks, and after each round their spools are appended to
 //!   the run's output in block order, so the row order does not depend on
-//!   completion order (design Q6 of M-S8Q).
+//!   completion order (design Q6 of M-S8Q). A block spool's memory counts
+//!   against the transaction's memory limit through [`TxLimit`] (rmp
+//!   #132).
 //! * **Cancellation.** Before each block a worker runs the statement's
 //!   status check; the first failure stops every worker at its next block
 //!   and becomes the run's error.
@@ -289,18 +291,18 @@ impl Sched {
         Ok(())
     }
 
-    /// Runs block body `f` for every block of `blocks` on the run's
-    /// workers (module documentation).
     /// Runs `f` on every block with the block's own row spool
     /// ([`BlockRows`]) and appends the spools to `out` in block order
     /// (module documentation). A block's spool may hold up to Q_op /
-    /// `workers` bytes in memory, reserved from the memory cap, before it
+    /// `workers` bytes in memory, reserved from the memory cap and counted
+    /// against the transaction's memory limit ([`TxLimit`]), before it
     /// writes to a spill file of `tmp/`.
     ///
     /// # Errors
     ///
     /// The first error of a block, in block order; as [`Sched::fold`]; the
-    /// spools' storage and memory errors.
+    /// spools' storage and memory errors: 51N73 when the transaction's
+    /// memory limit, 51N72 when the cap, refuses a spool's minimum.
     pub(crate) fn map_spooled(
         &self,
         mem: &mut Mem<'_>,
@@ -318,6 +320,9 @@ impl Sched {
         let mut start = 0;
         while start < self.blocks {
             let end = (start + self.worker_count()).min(self.blocks);
+            // Taken per round: the transaction's own reservation does not
+            // change while the workers run, its thread waiting for them.
+            let tx = TxLimit::of(mem.tx);
             let mut slots: Vec<Mutex<Option<Result<BlockRows, Error>>>> = Vec::new();
             for _ in start..end {
                 let res = mem.tx.engine().core().pool.reserve(0)?;
@@ -327,6 +332,8 @@ impl Sched {
                         res,
                         limit,
                         used: 0,
+                        tx: tx.clone(),
+                        counted: 0,
                     },
                     buf: Vec::new(),
                 }))));
@@ -423,34 +430,129 @@ impl BlockRows {
     }
 }
 
+/// The transaction's memory limit as the worker threads see it (rmp #132,
+/// FR-LIM-007): the limit, what the transaction held besides its
+/// operators when the round started, and its operators' counter, which a
+/// block's spool adds its reservation to and checks with one
+/// compare-and-swap, so that concurrent blocks never pass the limit
+/// together. The calling statement's [`Workspace`]s and
+/// [`crate::query::exec::Held`]s count against the same counter, as
+/// DataFusion's partitions grow one shared pool by compare-and-swap
+/// (`GreedyMemoryPool::try_grow`, studied).
+///
+/// [`Workspace`]: crate::query::exec::Workspace
+#[derive(Debug, Clone)]
+pub(crate) struct TxLimit {
+    limit: Option<u64>,
+    fixed: u64,
+    operators: crate::sync::Arc<crate::sync::atomic::AtomicU64>,
+}
+
+impl TxLimit {
+    /// The limit of `tx` now.
+    pub(crate) fn of(tx: &crate::tx::Transaction) -> TxLimit {
+        let operators = tx.operator_bytes.clone();
+        let ops = operators.load(crate::sync::atomic::Ordering::Relaxed);
+        TxLimit {
+            limit: tx.memory_limit,
+            fixed: tx.memory_held().saturating_sub(ops),
+            operators,
+        }
+    }
+
+    /// Counts `bytes` more against the limit if the transaction then holds
+    /// at most the limit less `spare`; else returns the limit.
+    fn add(&self, bytes: u64, spare: u64) -> Result<(), u64> {
+        use crate::sync::atomic::Ordering::Relaxed;
+        // Relaxed suffices: the counter orders no other memory, and the
+        // compare-and-swap alone keeps concurrent additions within the
+        // limit.
+        let Some(limit) = self.limit else {
+            self.operators.fetch_add(bytes, Relaxed);
+            return Ok(());
+        };
+        let mut now = self.operators.load(Relaxed);
+        loop {
+            let total = self
+                .fixed
+                .saturating_add(now)
+                .saturating_add(bytes)
+                .saturating_add(spare);
+            if total > limit {
+                return Err(limit);
+            }
+            match self
+                .operators
+                .compare_exchange_weak(now, now + bytes, Relaxed, Relaxed)
+            {
+                Ok(_) => return Ok(()),
+                Err(seen) => now = seen,
+            }
+        }
+    }
+
+    /// Returns `bytes` counted earlier.
+    fn sub(&self, bytes: u64) {
+        self.operators
+            .fetch_sub(bytes, crate::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The budget of one block's spool: a reservation of the memory cap that
 /// grants up to `limit` bytes, then refuses so that the spool writes to its
-/// file; its minimum is granted past `limit` while the cap allows it.
+/// file; its minimum is granted past `limit` while the cap allows it. Every
+/// byte it reserves is counted against the transaction's memory limit
+/// ([`TxLimit`]): a growth is refused within
+/// [`super::mem::HEADROOM`] of the limit, as a run's other spill
+/// primitives are, and the minimum past the limit fails with 51N73.
 #[derive(Debug)]
 pub(crate) struct BlockBudget {
     res: crate::storage::memory::Reservation,
     limit: u64,
     used: u64,
+    tx: TxLimit,
+    /// Bytes added to the transaction's operator counter.
+    counted: u64,
+}
+
+impl BlockBudget {
+    /// Reserves `bytes`: first against the transaction's memory limit
+    /// less `spare`, then from the cap. `Ok(false)` when the cap refuses;
+    /// the limit's refusal is returned as the limit.
+    fn reserve(&mut self, bytes: u64, spare: u64) -> Result<bool, u64> {
+        self.tx.add(bytes, spare)?;
+        if !self.res.try_extend(bytes) {
+            self.tx.sub(bytes);
+            return Ok(false);
+        }
+        self.counted += bytes;
+        self.used = self.used.saturating_add(bytes);
+        Ok(true)
+    }
 }
 
 impl Budget for BlockBudget {
     type Error = crate::storage::error::Error;
 
     fn try_grow(&mut self, bytes: u64) -> Result<bool, Self::Error> {
-        let t = self.used.saturating_add(bytes);
-        if t > self.limit || !self.res.try_extend(bytes) {
+        if self.used.saturating_add(bytes) > self.limit {
             return Ok(false);
         }
-        self.used = t;
-        Ok(true)
+        Ok(self.reserve(bytes, super::mem::HEADROOM).unwrap_or(false))
     }
 
     fn must_grow(&mut self, bytes: u64) -> Result<(), Self::Error> {
-        if !self.res.try_extend(bytes) {
-            return Err(crate::storage::error::Error::MemoryLimit { requested: bytes });
+        match self.reserve(bytes, 0) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(crate::storage::error::Error::MemoryLimit { requested: bytes }),
+            Err(limit) => Err(crate::storage::error::Error::TransactionMemoryLimit { limit }),
         }
-        self.used = self.used.saturating_add(bytes);
-        Ok(())
+    }
+}
+
+impl Drop for BlockBudget {
+    fn drop(&mut self) {
+        self.tx.sub(self.counted);
     }
 }
 
@@ -715,5 +817,148 @@ mod tests {
         assert_eq!(a, rng(7, 3).next_u64());
         assert_ne!(a, rng(7, 4).next_u64());
         assert_ne!(a, rng(8, 3).next_u64());
+    }
+}
+
+/// rmp #132 (FR-LIM-007): the spools of [`Sched::map_spooled`]'s blocks
+/// count against the transaction's memory limit.
+#[cfg(test)]
+mod limit_tests {
+    use super::Sched;
+    use crate::algo::OutRows;
+    use crate::algo::mem::{HEADROOM, Mem};
+    use crate::query::binder::SessionCtx;
+    use crate::query::exec::{Counters, State};
+    use crate::storage::spill::WRITE_BUFFER;
+    use crate::sync::atomic::Ordering;
+    use crate::tx::Isolation;
+    use crate::tx::tests::{CAP, db_with_cap};
+    use crate::types::Value;
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    fn state() -> State {
+        State {
+            width: 0,
+            params: Vec::new(),
+            graphs: Vec::new(),
+            graph_types: Vec::new(),
+            args: Vec::new(),
+            subs: Vec::new(),
+            now: crate::types::temporal::now(),
+            session: SessionCtx::new(crate::test_support::OWNER),
+            check: None,
+            iterations: 0,
+            scan_rows: 0,
+            type_checks: 0,
+            counters: Counters::default(),
+            peak_memory: 0,
+            profile: None,
+        }
+    }
+
+    /// Nodes of the run: 64 blocks of 128, on 4 workers.
+    const N: usize = 8_192;
+
+    /// What one spooled run gave: its rows or its error code, the most
+    /// bytes one block's spool added to the transaction's operator
+    /// counter, whether the counter rose by at least that much during
+    /// every block, and whether a block's spool went to its file.
+    struct Ran {
+        rows: Result<Vec<Vec<Value>>, String>,
+        counted: u64,
+        seen: bool,
+        spilled: bool,
+    }
+
+    /// Runs `map_spooled` over [`N`] nodes, each block emitting three rows
+    /// of about 100 bytes per node, in a snapshot transaction whose memory
+    /// limit is what it holds plus `room` (`None`: no limit). Checks that
+    /// the operator counter is back at its start afterwards.
+    fn spooled(e: &crate::storage::engine::Engine, room: Option<u64>) -> Ran {
+        let mut tx = e.begin(Isolation::Snapshot).unwrap();
+        tx.memory_limit = room.map(|r| tx.memory_held() + r);
+        let ops = tx.operator_bytes.clone();
+        let start = ops.load(Ordering::Relaxed);
+        let counted = AtomicU64::new(0);
+        let seen = AtomicBool::new(true);
+        let spilled = AtomicBool::new(false);
+        let mut st = state();
+        let rows = {
+            let mut mem = Mem::new(&mut tx, &mut st);
+            let sched = Sched::new(N, 4, true, None);
+            let mut out = OutRows::new();
+            let text = "x".repeat(90);
+            let r = sched.map_spooled(&mut mem, &mut out, |_, range, rows| {
+                // Within a round the counter only rises (spools are
+                // released after it), so it rises by at least what this
+                // block's spool added while the block runs.
+                let before = ops.load(Ordering::Relaxed);
+                for v in range {
+                    for k in 0..3 {
+                        rows.emit(&[Value::Int((3 * v + k) as i64), Value::string(&text)])?;
+                    }
+                }
+                let rose = ops.load(Ordering::Relaxed) - before;
+                let own = rows.budget.counted;
+                if own == 0 || rose < own {
+                    seen.store(false, Ordering::Relaxed);
+                }
+                counted.fetch_max(own, Ordering::Relaxed);
+                spilled.fetch_or(rows.spool.spilled(), Ordering::Relaxed);
+                Ok(())
+            });
+            drop(mem);
+            r.map(|()| out.rows(e.pool()))
+                .map_err(|err| err.code().to_string())
+        };
+        assert_eq!(
+            ops.load(Ordering::Relaxed),
+            start,
+            "the operator counter is back at its start"
+        );
+        drop(tx);
+        Ran {
+            rows,
+            counted: counted.into_inner(),
+            seen: seen.into_inner(),
+            spilled: spilled.into_inner(),
+        }
+    }
+
+    /// Under an operator quota no spool reaches: without a limit the
+    /// blocks' spools stay in memory and their reservations show on the
+    /// transaction's operator counter; with room
+    /// for the spools' minimums but not their growth (within
+    /// [`HEADROOM`]), every block's spool spills and the rows are the
+    /// same, in the same order; with room below one spool's minimum (its
+    /// file's write buffer), the run fails with 51N73. The counter returns
+    /// to its start in every case.
+    #[test]
+    fn worker_spools_count_against_the_transaction_limit() {
+        let (_d, e) = db_with_cap(CAP);
+        // A quota no spool reaches, so that only the transaction's limit
+        // can send a spool to its file.
+        *e.core().spill_quota_override.lock().unwrap() = Some(64 << 20);
+        let free = spooled(&e, None);
+        let all = free.rows.expect("no limit");
+        assert_eq!(all.len(), 3 * N);
+        assert!(
+            all.iter()
+                .enumerate()
+                .all(|(i, r)| r[0] == Value::Int(i as i64))
+        );
+        assert!(!free.spilled, "the spools fit their share of Q_op");
+        assert!(free.seen, "every block spool counted on the transaction");
+        assert!(free.counted >= 4096, "{} B", free.counted);
+        let tight = spooled(&e, Some(HEADROOM + 6 * WRITE_BUFFER as u64));
+        assert!(tight.spilled, "the spools went to their files");
+        assert!(tight.seen, "every block spool counted on the transaction");
+        assert_eq!(tight.rows.as_deref().ok(), Some(&all[..]), "same rows");
+        let none = spooled(&e, Some(WRITE_BUFFER as u64 / 2));
+        assert_eq!(none.rows.err().as_deref(), Some("51N73"));
+        println!(
+            "worker spools: counted {} B in memory, {} B under a tight limit",
+            free.counted, tight.counted
+        );
     }
 }

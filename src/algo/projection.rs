@@ -435,7 +435,7 @@ impl RunSort {
         key: &[u8],
         value: &[u8],
     ) -> Result<(), Error> {
-        let mut b = mem.sort_budget(&mut self.ws);
+        let mut b = mem.budget(&mut self.ws);
         self.sorter.push_in(key, value, &mut b)
     }
 
@@ -474,7 +474,7 @@ impl RunCsr {
         tie: u64,
         w: u64,
     ) -> Result<(), Error> {
-        let mut b = mem.sort_budget(&mut self.ws);
+        let mut b = mem.budget(&mut self.ws);
         self.csr.push(u as u64, v as u64, tie, w, &mut b)
     }
 

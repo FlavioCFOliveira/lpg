@@ -1455,11 +1455,17 @@ fn distribution(values: &[f64]) -> Value {
 }
 
 /// The memory check of every run under test (rmp #95 acceptance): the
-/// bytes the run's reservations added to the accountant at their peak
-/// cover the heap the run grew by, measured by the allocation counter on
-/// the calling thread plus the sum of the worker threads' peaks, within
-/// [`mem_check::TOLERANCE`]. While [`mem_check::RECORD`] is set, each
-/// run's figures are appended to it (`c_alg`, design Q5 §5.5).
+/// bytes the run's reservations added at their peak cover the heap the
+/// run grew by, measured by the allocation counter on the calling thread
+/// plus the sum of the worker threads' peaks, within
+/// [`mem_check::TOLERANCE`]. Reservations are counted by their guards
+/// (`MemoryAccountant::guarded_peak`), not by the accountant's total, in
+/// which the pool's evictions release frame charges as a reservation
+/// takes their place; the pool's slot buffers, which evictions free and
+/// misses allocate, are kept out of the heap count
+/// (`storage::memory::UNCOUNTED_RUNS`, rmp #132). While
+/// [`mem_check::RECORD`] is set, each run's figures are appended to it
+/// (`c_alg`, design Q5 §5.5).
 #[cfg(test)]
 pub(crate) mod mem_check {
     use super::{Entry, Mem};
@@ -1482,22 +1488,21 @@ pub(crate) mod mem_check {
     /// `tests_exit::lab_c_alg`).
     pub(crate) static RECORD: std::sync::Mutex<Option<Vec<Figures>>> = std::sync::Mutex::new(None);
 
-    /// Turns the check off for the process (a test whose storage logs every
-    /// call, the fault storage, grows the heap outside the run's control).
-    pub(crate) static OFF: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
-
-    /// The accountant's state when a run starts.
+    /// The bytes reservation guards held when a run started.
     pub(crate) struct Window {
-        used: u64,
+        guarded: u64,
     }
 
     impl Window {
         pub(crate) fn start(mem: &Mem<'_>) -> Window {
             let a = &mem.tx.engine().core().accountant;
-            a.reset_peak();
+            a.reset_guarded_peak();
             super::sched::probe::take_worker_heap();
-            Window { used: a.used() }
+            crate::storage::memory::UNCOUNTED_RUNS
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Window {
+                guarded: a.guarded(),
+            }
         }
 
         /// Checks and records the run of entry `e` on `n` nodes and `m`
@@ -1507,13 +1512,15 @@ pub(crate) mod mem_check {
         ///
         /// When the heap growth exceeds the reservation and the tolerance.
         pub(crate) fn finish(self, mem: &Mem<'_>, e: &Entry, n: usize, m: usize, heap: u64) {
+            crate::storage::memory::UNCOUNTED_RUNS
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
             let reserved = mem
                 .tx
                 .engine()
                 .core()
                 .accountant
-                .peak()
-                .saturating_sub(self.used);
+                .guarded_peak()
+                .saturating_sub(self.guarded);
             let main = heap;
             let workers = super::sched::probe::take_worker_heap();
             let heap = main + workers;
@@ -1526,7 +1533,7 @@ pub(crate) mod mem_check {
             }
             // A trace sink keeps a text per step, which no reservation
             // covers (tests only).
-            if super::trace::on() || OFF.load(std::sync::atomic::Ordering::Relaxed) {
+            if super::trace::on() {
                 return;
             }
             assert!(

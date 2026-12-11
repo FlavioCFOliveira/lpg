@@ -378,7 +378,8 @@ fn write_config(name: &str) -> Params {
 /// and so below the size of those pairs (allocation counter, measured in a
 /// snapshot transaction with a 64 KiB write-set quota so that the
 /// transaction's own structures stay small): no list of the pairs is
-/// built.
+/// built. Its run phase passes the run memory check (`algo::mem_check`,
+/// rmp #132).
 #[test]
 fn an_algorithm_write_mode_over_pairs_beyond_the_cap_commits() {
     const CAP4: u64 = 4 << 20;
@@ -393,11 +394,6 @@ fn an_algorithm_write_mode_over_pairs_beyond_the_cap_commits() {
         tx.create_node(&g, &[l], &[]).unwrap();
     }
     tx.commit().unwrap();
-    // The run-phase heap check of `algo::mem_check` does not hold for WCC
-    // at this size under a full pool (rmp #91 FINDING: an unreserved
-    // `ids` vector of N entries, and reservations offset by evictions);
-    // this test bounds the heap and the accountant itself below.
-    crate::algo::mem_check::OFF.store(true, Ordering::Relaxed);
     install(&e, None);
     e.accountant().reset_peak();
     let params = write_config("cc");
@@ -470,10 +466,6 @@ fn an_algorithm_write_mode_over_pairs_beyond_the_cap_commits() {
 fn a_write_mode_on_a_closed_type_checks_its_spilled_elements() {
     let (_d, e) = db_with_cap(crate::tx::tests::CAP);
     closed_graph(&e, 3_000);
-    // WCC's run-phase heap check failed once here in a full parallel run
-    // (`algo/mod.rs` `mem_check`, rmp #91 FINDING); this test is about the
-    // write-back's check, so the run-phase check is off.
-    crate::algo::mem_check::OFF.store(true, Ordering::Relaxed);
     // A write mode is a statement of its own, so the closed graph is the
     // session's current graph rather than a `USE` target.
     let mut ses = session();
