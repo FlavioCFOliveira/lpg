@@ -6,8 +6,8 @@
 //! `LuceneTestCase.newIndexWriterConfig` and `newDirectory` @ `3d903e3`,
 //! Apache-2.0), [`RandomEnv`] draws the storage stack, the memory cap,
 //! [`Tuning`], the spill quota override, the tokio runtime, the default
-//! isolation and the algorithm `concurrency`, usually a common value and
-//! rarely an extreme one. Overrides pin a choice (`tests.codec`,
+//! isolation, the algorithm `concurrency` and the dataset harness's *K*
+//! ingestion sessions, usually a common value and rarely an extreme one. Overrides pin a choice (`tests.codec`,
 //! `tests.directory`); [`RandomEnv::suppress`] excludes values
 //! (`@SuppressCodecs`, `@SuppressFsync`). Each choice is drawn from its own
 //! stream, so pinning or suppressing one leaves the others unchanged.
@@ -394,6 +394,10 @@ const RARE_WRITERS: usize = 8;
 /// Readers of the concurrent harness: usually 1 or 2, rarely 4.
 const READERS: [usize; 2] = [1, 2];
 const RARE_READERS: usize = 4;
+/// The largest number of concurrent ingestion sessions of the dataset
+/// harness's parallel path (TS-30 Datasets): *K* is drawn uniformly in
+/// `1..=MAX_INGEST_SESSIONS`.
+pub(crate) const MAX_INGEST_SESSIONS: usize = 8;
 /// The refusal rate of the cranky accountant when `RandomEnv` turns it on:
 /// 1 in 100, the rate of Lucene's cranky codecs (`random.nextInt(100) ==
 /// 0`, `codecs/cranky/CrankyPostingsFormat.java:43`).
@@ -429,6 +433,9 @@ pub(crate) struct RandomEnv {
     pub(crate) writers: usize,
     /// The reader threads *R* of the concurrent harness (rmp #106).
     pub(crate) readers: usize,
+    /// *K*, the concurrent sessions of the dataset harness's parallel
+    /// ingestion (TS-30 Datasets).
+    pub(crate) ingest_sessions: usize,
     seed: u64,
     rare_percent: u32,
     overrides: Overrides,
@@ -484,6 +491,7 @@ impl RandomEnv {
             concurrency: 0,
             writers: 0,
             readers: 0,
+            ingest_sessions: 1,
             seed,
             rare_percent,
             overrides,
@@ -606,6 +614,8 @@ impl RandomEnv {
         let rare = rarely(&mut r, p);
         let n = pick(&mut r, &READERS);
         self.readers = if rare { RARE_READERS } else { n };
+        self.ingest_sessions =
+            choice_rng(seed, "ingest_sessions").random_range(1..=MAX_INGEST_SESSIONS);
     }
 
     /// Excludes `value` from this environment, as Lucene's
@@ -699,7 +709,7 @@ impl fmt::Display for RandomEnv {
         write!(
             f,
             "storage={} cap={} tuning={} spill_quota={} runtime={} isolation={:?} concurrency={} \
-             asserting_ops={} scan_checks=on cranky={} writers={} readers={}",
+             ingest_sessions={} asserting_ops={} scan_checks=on cranky={} writers={} readers={}",
             self.stack(),
             self.cap,
             self.tuning,
@@ -708,6 +718,7 @@ impl fmt::Display for RandomEnv {
             self.runtime,
             self.isolation,
             self.concurrency,
+            self.ingest_sessions,
             if self.asserting_ops { "on" } else { "off" },
             self.cranky
                 .map_or_else(|| "off".to_owned(), |r| r.to_string()),
@@ -771,11 +782,17 @@ impl TestContext {
         Arc::new(FaultStorage::with_rng(stack, rng))
     }
 
-    /// A new database location under [`TestContext::temp_dir`].
-    fn new_location(&mut self) -> PathBuf {
+    /// A new database location under [`TestContext::temp_dir`], or under
+    /// [`TestContext::persistent_dir`] when `persistent`.
+    fn new_location(&mut self, persistent: bool) -> PathBuf {
         self.life.next_db += 1;
         let n = self.life.next_db;
-        let dir = self.temp_dir().join(format!("db-{n}"));
+        let parent = if persistent {
+            self.persistent_dir()
+        } else {
+            self.temp_dir()
+        };
+        let dir = parent.join(format!("db-{n}"));
         std::fs::create_dir(&dir).unwrap_or_else(|e| panic!("create {}: {e}", dir.display()));
         dir
     }
@@ -821,7 +838,7 @@ impl TestContext {
     ///
     /// If the create fails.
     pub(crate) fn new_engine(&mut self) -> Engine {
-        let location = self.new_location();
+        let location = self.new_location(false);
         let storage = self.storage_for(&location);
         let env = self.env().clone();
         let e = Engine::create_tuned(
@@ -882,7 +899,20 @@ impl TestContext {
     ///
     /// If the create fails.
     pub(crate) async fn new_database(&mut self) -> Database {
-        let location = self.new_location();
+        self.new_database_in(false).await
+    }
+
+    /// [`TestContext::new_database`] in a new location under
+    /// [`TestContext::persistent_dir`] when `persistent` (a test that needs
+    /// a real `fsync`, or the `full` and `monster` dataset tiers, TS-30
+    /// Datasets); without a lab variable the test prints
+    /// `SKIPPED persistent-storage` and ends.
+    ///
+    /// # Panics
+    ///
+    /// If the create fails.
+    pub(crate) async fn new_database_in(&mut self, persistent: bool) -> Database {
+        let location = self.new_location(persistent);
         let storage = self.storage_for(&location);
         let env = self.env().clone();
         let (loc, tuning, cap) = (location.clone(), env.tuning.tuning(), env.cap);
@@ -927,7 +957,7 @@ impl TestContext {
     ///
     /// If the restore fails.
     pub(crate) fn restore_engine(&mut self, artefact: &Path) -> Engine {
-        let location = self.new_location();
+        let location = self.new_location(false);
         let storage = self.storage_for(&location);
         let env = self.env().clone();
         let e =
@@ -951,7 +981,7 @@ impl TestContext {
     ///
     /// If the restore fails.
     pub(crate) async fn restore_database(&mut self, artefact: &Path) -> Database {
-        let location = self.new_location();
+        let location = self.new_location(false);
         let storage = self.storage_for(&location);
         let env = self.env().clone();
         let (a, loc, cap) = (artefact.to_path_buf(), location.clone(), env.cap);

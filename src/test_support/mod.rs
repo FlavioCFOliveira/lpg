@@ -11,6 +11,7 @@ pub(crate) mod algo;
 pub(crate) mod child;
 pub(crate) mod concurrent;
 pub(crate) mod conformance;
+pub(crate) mod datasets;
 pub(crate) mod env;
 #[cfg(test)]
 mod framework_tests;

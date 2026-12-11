@@ -2,8 +2,9 @@
 # The test gates of TS-30 in one command (docs/technical-spec/quality-and-testing.md,
 # "Gate runner"). The independent gates run at once, each in its own target
 # directory under /dev/shm/lpg-target, so no gate waits on another's cargo
-# lock: fmt, clippy, clippy under `--cfg fuzzing`, nextest, loom and
-# shuttle. The stress profile then runs alone: its load of 16 copies per
+# lock: fmt, clippy, clippy under `--cfg fuzzing`, nextest, loom, shuttle
+# and the dataset guard (`.config/datasets.sh guard`: no dataset file in
+# the repository). The stress profile then runs alone: its load of 16 copies per
 # test is part of its design.
 #
 #     LPG_LAB_EXT4=/data/tmp/lpg-lab LPG_LAB_XFS=/mnt/lpg-xfs .config/gates.sh
@@ -36,6 +37,7 @@ start=$SECONDS
 pids=() names=()
 run() { gate "$@" & pids+=($!); names+=("$1"); }
 run fmt cargo fmt --all -- --check
+run datasets .config/datasets.sh guard
 run clippy cargo clippy --all-targets --target-dir "$t/clippy" -- -D warnings
 run cfgfuzz env RUSTFLAGS="--cfg fuzzing" cargo clippy --lib --target-dir "$t/cfgfuzz" -- -D warnings
 run nextest cargo nextest run -p lpg --no-fail-fast

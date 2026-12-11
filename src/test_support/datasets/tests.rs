@@ -1,0 +1,847 @@
+//! Tests of the dataset harness (rmp #108): the catalogue and the cache,
+//! the parallel preparation and its cache, the partitions, the equivalence
+//! of the bulk and parallel paths on generated datasets, and one dataset
+//! test per catalogue dataset (group `datasets`).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+use rand::RngExt;
+use rand::rngs::ChaCha8Rng;
+
+use super::catalogue::{Catalogue, Checksum, Tier, cached_files, check_cache_location};
+use super::ingest::GraphDigest;
+use super::prepare::{CsvSet, Dedup, Prepared, Rows, Source, Table, TableKind, prepare_with};
+use super::{Converter, check_equivalence, prepare};
+use crate::lab::generator::{EDGE_TYPES_NAMED, GenEdge, GenNode, property_graph};
+use crate::ops::bulk::IdType;
+use crate::test_support::env::{MAX_INGEST_SESSIONS, RandomEnv, Suppress};
+use crate::test_support::lpg_test;
+use crate::test_support::random::{Datasets, murmur3};
+use crate::types::Value;
+use crate::types::lexical::{NoContents, annotated};
+
+// ---------------------------------------------------------------------
+// A generated dataset: raw JSON Lines sources and their converter.
+// ---------------------------------------------------------------------
+
+/// The ID space of the generated nodes.
+const SPACE: &str = "G";
+
+/// The label the first node table gives by its file (Neo4j's
+/// `--nodes=Label=file`); the other labels are in the `:LABEL` field.
+const FILE_LABEL: &str = "A";
+
+/// A `:LABEL` field of `labels`: separated by `;`, each `;` and `\`
+/// escaped by `\` (TS-26).
+fn label_field<'a>(labels: impl Iterator<Item = &'a str>) -> String {
+    labels
+        .map(|l| l.replace('\\', "\\\\").replace(';', "\\;"))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+/// The converter of the generated sources: one JSON object per line, a
+/// node `{"uid": n, "labels": [...], "props": {name: annotated}}` or an
+/// edge `{"src": uid, "dst": uid, "type": t, "props": {...}}`. Nodes with
+/// label [`FILE_LABEL`] go to table `nodes-a`, which gives that label by
+/// its file, the others to `nodes`; both keyed by `uid` (an INT64 ID,
+/// stored as property `uid`), with their other labels in a `:LABEL` field
+/// and each property in an `lpg:annotated` column. Edges go to one table
+/// per type, without a key. Few tables keep the open handles of a test
+/// under the framework's limit (`HANDLE_LIMIT`).
+struct GenConverter {
+    node_cols: Vec<String>,
+    edge_cols: Vec<String>,
+}
+
+impl Converter for GenConverter {
+    fn id(&self) -> String {
+        let cols = format!("{:?}{:?}", self.node_cols, self.edge_cols);
+        format!("generated-v1-{:X}", murmur3(cols.as_bytes()))
+    }
+
+    fn tables(&self) -> Vec<Table> {
+        let annotated = |cols: &[String]| -> Vec<String> {
+            cols.iter().map(|c| format!("{c}:lpg:annotated")).collect()
+        };
+        let mut header = vec![format!("uid:ID({SPACE})"), ":LABEL".to_owned()];
+        header.extend(annotated(&self.node_cols));
+        let mut out = vec![
+            Table {
+                name: "nodes-a".to_owned(),
+                kind: TableKind::Nodes {
+                    labels: vec![FILE_LABEL.to_owned()],
+                },
+                header: header.clone(),
+                dedup: Dedup::Key(1),
+            },
+            Table {
+                name: "nodes".to_owned(),
+                kind: TableKind::Nodes { labels: Vec::new() },
+                header,
+                dedup: Dedup::Key(1),
+            },
+        ];
+        for (i, ty) in EDGE_TYPES_NAMED.iter().enumerate() {
+            let mut header = vec![format!(":START_ID({SPACE})"), format!(":END_ID({SPACE})")];
+            header.extend(annotated(&self.edge_cols));
+            out.push(Table {
+                name: format!("e{i}"),
+                kind: TableKind::Edges {
+                    ty: (*ty).to_owned(),
+                },
+                header,
+                dedup: Dedup::None,
+            });
+        }
+        out
+    }
+
+    fn id_type(&self) -> IdType {
+        IdType::Integer
+    }
+
+    fn convert(&self, source: &Path, out: &mut Rows) -> Result<(), String> {
+        let text = std::fs::read_to_string(source).map_err(|e| e.to_string())?;
+        let fields = |props: &serde_json::Value, cols: &[String]| -> Vec<String> {
+            cols.iter()
+                .map(|c| {
+                    props
+                        .get(c)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned()
+                })
+                .collect()
+        };
+        for (n, line) in text.lines().enumerate() {
+            let v: serde_json::Value =
+                serde_json::from_str(line).map_err(|e| format!("line {}: {e}", n + 1))?;
+            let props = &v["props"];
+            if let Some(uid) = v.get("uid").and_then(serde_json::Value::as_i64) {
+                let labels: Vec<&str> = v["labels"]
+                    .as_array()
+                    .ok_or("labels")?
+                    .iter()
+                    .filter_map(|l| l.as_str())
+                    .collect();
+                let by_file = labels.contains(&FILE_LABEL);
+                let rest = label_field(labels.into_iter().filter(|l| *l != FILE_LABEL));
+                let mut row = vec![uid.to_string(), rest];
+                row.extend(fields(props, &self.node_cols));
+                out.push(usize::from(!by_file), row);
+            } else {
+                let ty = v["type"].as_str().ok_or("type")?;
+                let t = EDGE_TYPES_NAMED
+                    .iter()
+                    .position(|x| *x == ty)
+                    .ok_or("unknown type")?;
+                let mut row = vec![v["src"].to_string(), v["dst"].to_string()];
+                row.extend(fields(props, &self.edge_cols));
+                out.push(2 + t, row);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A generated graph: 1 to 5 independent property graphs side by side
+/// (`lab::generator::property_graph`: every property kind, labels and
+/// types holding `:`, `;` and `\`, self-loops and parallel edges), with
+/// `uid` and `eid` renumbered over the whole graph.
+fn generate(rng: &mut ChaCha8Rng) -> (Vec<GenNode>, Vec<GenEdge>) {
+    let (mut nodes, mut edges) = (Vec::new(), Vec::new());
+    for _ in 0..rng.random_range(1..=5) {
+        let n = rng.random_range(4..=24);
+        let m = rng.random_range(0..=36);
+        let (ns, es) = property_graph(rng.random(), n, m, rng.random_bool(0.5));
+        let offset = nodes.len();
+        for mut node in ns {
+            set(&mut node.props, "uid", nodes.len());
+            nodes.push(node);
+        }
+        for mut e in es {
+            set(&mut e.props, "eid", edges.len());
+            e.src += offset;
+            e.dst += offset;
+            edges.push(e);
+        }
+    }
+    (nodes, edges)
+}
+
+fn set(props: &mut [(String, Value)], key: &str, n: usize) {
+    let p = props
+        .iter_mut()
+        .find(|(k, _)| k == key)
+        .expect("a numbering");
+    p.1 = Value::Int(n as i64);
+}
+
+/// The properties of `props` other than `uid`, in their annotated form.
+fn raw_props(props: &[(String, Value)]) -> serde_json::Map<String, serde_json::Value> {
+    props
+        .iter()
+        .filter(|(k, _)| k != "uid")
+        .map(|(k, v)| (k.clone(), annotated(v, &NoContents).into()))
+        .collect()
+}
+
+/// Writes the generated graph as 1 to 4 source files in `dir`: each node
+/// in one file, a quarter of them also in another (duplicates the merge
+/// removes), each edge in one file, often apart from its nodes. Returns
+/// the converter and the sources.
+fn write_sources(
+    rng: &mut ChaCha8Rng,
+    dir: &Path,
+    nodes: &[GenNode],
+    edges: &[GenEdge],
+) -> (GenConverter, Vec<Source>) {
+    let n_sources = rng.random_range(1..=4usize);
+    let mut lines = vec![String::new(); n_sources];
+    let uid = |i: usize| nodes[i].props.iter().any(|(k, _)| k == "uid").then_some(i);
+    for (i, node) in nodes.iter().enumerate() {
+        let line = serde_json::json!({
+            "uid": uid(i).expect("a uid"),
+            "labels": node.labels,
+            "props": raw_props(&node.props),
+        })
+        .to_string();
+        let s = rng.random_range(0..n_sources);
+        lines[s].push_str(&line);
+        lines[s].push('\n');
+        if n_sources > 1 && rng.random_bool(0.25) {
+            let t = (s + rng.random_range(1..n_sources)) % n_sources;
+            lines[t].push_str(&line);
+            lines[t].push('\n');
+        }
+    }
+    for e in edges {
+        let line = serde_json::json!({
+            "src": e.src, "dst": e.dst, "type": e.ty, "props": raw_props(&e.props),
+        })
+        .to_string();
+        let s = rng.random_range(0..n_sources);
+        lines[s].push_str(&line);
+        lines[s].push('\n');
+    }
+    std::fs::create_dir_all(dir).expect("create the source directory");
+    let sources = lines
+        .iter()
+        .enumerate()
+        .map(|(i, text)| {
+            let path = dir.join(format!("s{i}.jsonl"));
+            std::fs::write(&path, text).expect("write a source");
+            Source {
+                path,
+                key: format!("gen-{:X}", murmur3(text.as_bytes())),
+                checksum: None,
+            }
+        })
+        .collect();
+    let cols = |props: &mut dyn Iterator<Item = &String>| -> Vec<String> {
+        props
+            .filter(|k| *k != "uid")
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    let conv = GenConverter {
+        node_cols: cols(&mut nodes.iter().flat_map(|n| n.props.iter().map(|p| &p.0))),
+        edge_cols: cols(&mut edges.iter().flat_map(|e| e.props.iter().map(|p| &p.0))),
+    };
+    (conv, sources)
+}
+
+/// The digest of the generated graph itself: what both paths must give.
+fn expected(nodes: &[GenNode], edges: &[GenEdge]) -> GraphDigest {
+    let ns: Vec<_> = nodes
+        .iter()
+        .map(|n| (n.labels.clone(), n.props.clone()))
+        .collect();
+    let es: Vec<_> = edges
+        .iter()
+        .map(|e| (e.src, e.dst, e.ty.clone(), e.props.clone()))
+        .collect();
+    GraphDigest::of(&ns, &es)
+}
+
+/// The number of weakly connected components of the generated graph.
+fn components(nodes: &[GenNode], edges: &[GenEdge]) -> usize {
+    let mut parent: Vec<usize> = (0..nodes.len()).collect();
+    fn find(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    for e in edges {
+        let (a, b) = (find(&mut parent, e.src), find(&mut parent, e.dst));
+        parent[a] = b;
+    }
+    (0..nodes.len())
+        .filter(|&i| find(&mut parent, i) == i)
+        .count()
+}
+
+/// Every file of `dir` with its bytes, sorted by name, subdirectories
+/// left out.
+fn files_of(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut out: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir)
+        .expect("list")
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .map(|e| {
+            (
+                e.file_name().to_string_lossy().into_owned(),
+                std::fs::read(e.path()).expect("read"),
+            )
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// The rows of each table of `set`, without headers.
+fn rows_of(p: &Prepared, set: &CsvSet) -> Vec<Vec<Vec<String>>> {
+    p.tables
+        .iter()
+        .enumerate()
+        .map(|(t, table)| {
+            if set.rows[t] == 0 {
+                return Vec::new();
+            }
+            let mut r = csv::Reader::from_path(set.dir.join(format!("{}.csv", table.name)))
+                .expect("open a table");
+            let rows: Vec<Vec<String>> = r
+                .records()
+                .map(|rec| rec.expect("a row").iter().map(str::to_owned).collect())
+                .collect();
+            assert_eq!(rows.len() as u64, set.rows[t], "ROWS of {}", table.name);
+            rows
+        })
+        .collect()
+}
+
+/// A directory for a test's generated sources, caches and import reports:
+/// under `/tmp`, outside `/tmp/lpgram`, which holds graph data files only,
+/// and outside the repository; removed when dropped.
+fn work_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("lpg-datasets-test-")
+        .tempdir()
+        .expect("a work directory")
+}
+
+// ---------------------------------------------------------------------
+// Preparation, its cache and the partitions.
+// ---------------------------------------------------------------------
+
+lpg_test! {
+    /// rmp #108: the preparation of several sources gives the same merged
+    /// files on 1 and 8 threads; the merge removes the duplicate nodes and
+    /// keeps every edge; a second preparation reuses every cached source
+    /// and the merge; a changed source is converted again alone.
+    fn the_preparation_is_deterministic_and_reuses_its_cache(ctx) {
+        let work = work_dir();
+        for i in 0..ctx.at_least(5) {
+            let mut rng = ctx.stream(&format!("dataset-{i}"));
+            let (nodes, edges) = generate(&mut rng);
+            let dir = work.path().join(format!("d{i}"));
+            let (conv, sources) = write_sources(&mut rng, &dir.join("src"), &nodes, &edges);
+            let one = prepare_with(&dir.join("c1"), &conv, &sources, 1).expect("prepare on 1");
+            let eight = prepare_with(&dir.join("c8"), &conv, &sources, 8).expect("prepare on 8");
+            assert_eq!(files_of(&one.merged.dir), files_of(&eight.merged.dir));
+            assert_eq!((one.converted, one.merge_reused), (sources.len(), false));
+            let tables = conv.tables();
+            let count = |kind: fn(&TableKind) -> bool| -> u64 {
+                tables
+                    .iter()
+                    .zip(&one.merged.rows)
+                    .filter(|(t, _)| kind(&t.kind))
+                    .map(|(_, r)| r)
+                    .sum()
+            };
+            assert_eq!(count(|k| matches!(k, TableKind::Nodes { .. })), nodes.len() as u64);
+            assert_eq!(count(|k| matches!(k, TableKind::Edges { .. })), edges.len() as u64);
+
+            let again = prepare(&dir.join("c1"), &conv, &sources).expect("prepare again");
+            assert_eq!((again.converted, again.merge_reused), (0, true));
+            assert_eq!(again.merged, one.merged);
+
+            let mut changed = sources.clone();
+            let extra = "{\"uid\": 100000, \"labels\": [], \"props\": {}}\n";
+            let path = dir.join("src").join("changed.jsonl");
+            let text = std::fs::read_to_string(&sources[0].path).expect("read") + extra;
+            std::fs::write(&path, &text).expect("write");
+            changed[0] = Source {
+                path,
+                key: format!("gen-{:X}", murmur3(text.as_bytes())),
+                checksum: None,
+            };
+            let third = prepare(&dir.join("c1"), &conv, &changed).expect("prepare changed");
+            assert_eq!((third.converted, third.merge_reused), (1, false));
+            assert_eq!(third.merged.total(), one.merged.total() + 1);
+        }
+    }
+}
+
+lpg_test! {
+    /// rmp #108: for *K* from 1 to 8 the parts hold every merged row once,
+    /// no node in two parts, each edge in the part of its nodes, and as
+    /// many parts as *K* or as the graph has components, whichever is
+    /// smaller.
+    fn the_partitions_hold_whole_components_and_every_row(ctx) {
+        let work = work_dir();
+        for i in 0..ctx.at_least(5) {
+            let mut rng = ctx.stream(&format!("dataset-{i}"));
+            let (nodes, edges) = generate(&mut rng);
+            let dir = work.path().join(format!("d{i}"));
+            let (conv, sources) = write_sources(&mut rng, &dir.join("src"), &nodes, &edges);
+            let p = prepare(&dir.join("cache"), &conv, &sources).expect("prepare");
+            let merged = rows_of(&p, &p.merged);
+            for k in 1..=MAX_INGEST_SESSIONS {
+                let parts = p.partitions(k).expect("partitions");
+                assert_eq!(parts.len(), k.min(components(&nodes, &edges)), "K = {k}");
+                let mut owner: HashMap<String, usize> = HashMap::new();
+                let mut union: Vec<Vec<Vec<String>>> = vec![Vec::new(); p.tables.len()];
+                let part_rows: Vec<_> = parts.iter().map(|s| rows_of(&p, s)).collect();
+                for (pi, rows) in part_rows.iter().enumerate() {
+                    for (t, table) in p.tables.iter().enumerate() {
+                        if let TableKind::Nodes { .. } = table.kind {
+                            for r in &rows[t] {
+                                assert!(owner.insert(r[0].clone(), pi).is_none(), "node {} twice", r[0]);
+                            }
+                        }
+                        union[t].extend(rows[t].iter().cloned());
+                    }
+                }
+                for (pi, rows) in part_rows.iter().enumerate() {
+                    for (t, table) in p.tables.iter().enumerate() {
+                        if let TableKind::Edges { .. } = table.kind {
+                            for r in &rows[t] {
+                                assert_eq!((owner[&r[0]], owner[&r[1]]), (pi, pi), "edge {r:?}");
+                            }
+                        }
+                    }
+                }
+                for (t, rows) in union.iter_mut().enumerate() {
+                    rows.sort();
+                    let mut want = merged[t].clone();
+                    want.sort();
+                    assert_eq!(*rows, want, "table {} with K = {k}", p.tables[t].name);
+                }
+            }
+        }
+    }
+}
+
+lpg_test! {
+    /// rmp #108: a catalogue source whose content fails its checksum is
+    /// not converted, and its cache directory is not created.
+    fn a_source_that_fails_its_checksum_is_not_prepared(ctx) {
+        let work = work_dir();
+        let mut rng = ctx.stream("dataset");
+        let (nodes, edges) = generate(&mut rng);
+        let (conv, mut sources) = write_sources(&mut rng, &work.path().join("src"), &nodes, &edges);
+        sources[0].checksum = Some(Checksum::Sha256("0".repeat(64)));
+        let err = prepare(&work.path().join("cache"), &conv, &sources).expect_err("refused");
+        assert!(err.contains("fails its checksum"), "{err}");
+        let root = work.path().join("cache").join("prepared").join(conv.id());
+        let left: Vec<String> = std::fs::read_dir(&root)
+            .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
+        assert!(
+            !left.iter().any(|n| n == &format!("source-{}", sources[0].key)),
+            "{left:?}"
+        );
+        assert!(!left.iter().any(|n| n.starts_with('.')), "a temporary directory is left: {left:?}");
+    }
+}
+
+// ---------------------------------------------------------------------
+// The equivalence of the bulk and parallel paths.
+// ---------------------------------------------------------------------
+
+/// The generated datasets `seeds` of the acceptance check below, each
+/// loaded into a new database: the bulk path (`FastLoad`) must give the
+/// generated graph's digest, and the parallel path with each *K* from 1
+/// to 8 the bulk path's digest. Imports must succeed, so the cranky
+/// accountant and the extreme memory caps are suppressed.
+async fn equivalence_over(ctx: &mut crate::test_support::TestContext, seeds: std::ops::Range<u32>) {
+    ctx.env()
+        .suppress(Suppress::Cranky)
+        .suppress(Suppress::ExtremeCap);
+    let work = work_dir();
+    let ks: Vec<usize> = (1..=MAX_INGEST_SESSIONS).collect();
+    let (mut retries, mut peak) = (0, 0);
+    for i in seeds {
+        let mut rng = ctx.stream(&format!("dataset-{i}"));
+        let (nodes, edges) = generate(&mut rng);
+        let dir = work.path().join(format!("d{i}"));
+        let (conv, sources) = write_sources(&mut rng, &dir.join("src"), &nodes, &edges);
+        let p = prepare(&dir.join("cache"), &conv, &sources).expect("prepare");
+        let reports = dir.join("reports");
+        std::fs::create_dir(&reports).expect("create the report directory");
+        let db = ctx.new_dataset_database(Tier::Quick).await;
+        let eq = check_equivalence(&db, &p, &ks, &reports, &format!("dataset {i}")).await;
+        assert_eq!(
+            eq.digest,
+            expected(&nodes, &edges),
+            "dataset {i}: the bulk path's graph differs from the generated graph"
+        );
+        retries += eq.parallel.iter().map(|(_, s)| s.retries).sum::<u64>();
+        peak = peak.max(eq.peak_bytes);
+        db.close().await.expect("close");
+    }
+    eprintln!(
+        "NOTE: parallel retries {retries}, peak database space {peak} bytes, {} open handles",
+        ctx.life.handles.count()
+    );
+}
+
+/// Declares one acceptance test per generated dataset
+/// ([`equivalence_over`]).
+macro_rules! equivalence_tests {
+    ($($name:ident = $i:literal),+ $(,)?) => {
+        $(
+            lpg_test! {
+                #[doc = concat!("Dataset ", stringify!($i), " of the acceptance check ([`equivalence_over`]).")]
+                async fn $name(ctx) {
+                    equivalence_over(ctx, $i..$i + 1).await;
+                }
+            }
+        )+
+    };
+}
+
+// rmp #108 acceptance: bulk and parallel ingestion give equal digests over
+// 20 seeds and K from 1 to 8: one test per generated dataset, so that each
+// test stays under the framework's open-handle limit (`HANDLE_LIMIT`):
+// `FaultStorage` keeps every handle it opened until the end of the test,
+// and a test at the spill quota override 0 spills at every chance.
+equivalence_tests!(
+    bulk_and_parallel_ingestion_are_equal_on_dataset_0 = 0,
+    bulk_and_parallel_ingestion_are_equal_on_dataset_1 = 1,
+    bulk_and_parallel_ingestion_are_equal_on_dataset_2 = 2,
+    bulk_and_parallel_ingestion_are_equal_on_dataset_3 = 3,
+    bulk_and_parallel_ingestion_are_equal_on_dataset_4 = 4,
+    bulk_and_parallel_ingestion_are_equal_on_dataset_5 = 5,
+    bulk_and_parallel_ingestion_are_equal_on_dataset_6 = 6,
+    bulk_and_parallel_ingestion_are_equal_on_dataset_7 = 7,
+    bulk_and_parallel_ingestion_are_equal_on_dataset_8 = 8,
+    bulk_and_parallel_ingestion_are_equal_on_dataset_9 = 9,
+    bulk_and_parallel_ingestion_are_equal_on_dataset_10 = 10,
+    bulk_and_parallel_ingestion_are_equal_on_dataset_11 = 11,
+    bulk_and_parallel_ingestion_are_equal_on_dataset_12 = 12,
+    bulk_and_parallel_ingestion_are_equal_on_dataset_13 = 13,
+    bulk_and_parallel_ingestion_are_equal_on_dataset_14 = 14,
+    bulk_and_parallel_ingestion_are_equal_on_dataset_15 = 15,
+    bulk_and_parallel_ingestion_are_equal_on_dataset_16 = 16,
+    bulk_and_parallel_ingestion_are_equal_on_dataset_17 = 17,
+    bulk_and_parallel_ingestion_are_equal_on_dataset_18 = 18,
+    bulk_and_parallel_ingestion_are_equal_on_dataset_19 = 19,
+);
+
+// ---------------------------------------------------------------------
+// The catalogue, the cache and the tiers.
+// ---------------------------------------------------------------------
+
+/// rmp #108: the repository's catalogue is valid and lists the files of
+/// sprint 9 DECISION 99 and 103: Portal BASE (contracts, announcements and
+/// modifications of 2012 to 2026, entities; SHA-1, `other-pd`), LDBC SNB
+/// SF0.1 with the validation parameters and SF1, and Graphalytics' 14
+/// small graphs, wiki-Talk, kgs and dota-league (SHA-256).
+#[test]
+fn the_catalogue_is_valid_and_lists_the_datasets_of_decisions_99_and_103() {
+    let c = Catalogue::load();
+    let datasets: BTreeSet<&str> = c.files.iter().map(|e| e.dataset.as_str()).collect();
+    assert_eq!(
+        datasets,
+        BTreeSet::from(["graphalytics", "portal-base", "snb"])
+    );
+    let names = |ds: &str, tier: Tier| -> Vec<&str> {
+        c.files
+            .iter()
+            .filter(|e| e.dataset == ds && e.tier == tier)
+            .map(|e| e.name.as_str())
+            .collect()
+    };
+    assert_eq!(names("portal-base", Tier::Quick), ["contratos2012.zip"]);
+    let full = names("portal-base", Tier::Full);
+    for (stem, ext) in [
+        ("contratos", "zip"),
+        ("anuncios", "json"),
+        ("modcontrats", "json"),
+    ] {
+        for year in 2012..=2026 {
+            let name = format!("{stem}{year}.{ext}");
+            assert!(
+                name == "contratos2012.zip" || full.contains(&name.as_str()),
+                "{name}"
+            );
+        }
+    }
+    assert!(full.contains(&"entidades.json"));
+    assert_eq!(full.len(), 14 + 15 + 15 + 1);
+    let mut quick = names("graphalytics", Tier::Quick);
+    quick.sort_unstable();
+    let mut want: Vec<String> = ["example-directed", "example-undirected"]
+        .map(str::to_owned)
+        .to_vec();
+    for k in ["bfs", "cdlp", "lcc", "pr", "sssp", "wcc"] {
+        for d in ["directed", "undirected"] {
+            want.push(format!("test-{k}-{d}"));
+        }
+    }
+    let want: Vec<String> = want.into_iter().map(|n| format!("{n}.tar.zst")).collect();
+    assert_eq!(quick, want);
+    assert_eq!(
+        names("graphalytics", Tier::Full),
+        ["dota-league.tar.zst", "kgs.tar.zst", "wiki-Talk.tar.zst"]
+    );
+    assert_eq!(
+        names("snb", Tier::Quick),
+        [
+            "social_network-sf0.1-CsvComposite-LongDateFormatter.tar.zst",
+            "validation_params-interactive-v1.0.0-sf0.1-to-sf10.tar.zst"
+        ]
+    );
+    assert_eq!(
+        names("snb", Tier::Monster),
+        ["social_network-sf1-CsvComposite-LongDateFormatter.tar.zst"]
+    );
+    for e in &c.files {
+        match e.dataset.as_str() {
+            "portal-base" => {
+                assert!(matches!(e.checksum, Checksum::Sha1(_)), "{}", e.name);
+                assert_eq!(e.licence, "other-pd");
+                assert!(e.url.starts_with("https://dados.gov.pt/"), "{}", e.url);
+            }
+            _ => {
+                assert!(
+                    matches!(e.checksum, Checksum::Sha256(_) | Checksum::Pending),
+                    "{}",
+                    e.name
+                );
+                assert!(
+                    e.url.starts_with("https://datasets.ldbcouncil.org/"),
+                    "{}",
+                    e.url
+                );
+            }
+        }
+    }
+    // The small Graphalytics graphs were fetched and pinned (2026-12-11).
+    assert!(
+        c.files("graphalytics", Tier::Quick)
+            .iter()
+            .all(|e| matches!(e.checksum, Checksum::Sha256(_)))
+    );
+}
+
+/// rmp #108: the catalogue parser refuses each kind of invalid entry.
+#[test]
+fn the_catalogue_parser_refuses_invalid_entries() {
+    let entry = |name: &str, url: &str, tier: &str, checksum: &str, size: i64| {
+        format!(
+            r#"{{"files": [{{"name": "{name}", "dataset": "d", "tier": "{tier}", "url": "{url}",
+            "checksum": "{checksum}", "size": {size}, "licence": "l", "source": "s",
+            "verified": "v"}}]}}"#
+        )
+    };
+    let sha = format!("sha256:{}", "a".repeat(64));
+    assert!(Catalogue::parse(&entry("f.zst", "https://x/f.zst", "quick", &sha, 1)).is_ok());
+    for (text, why) in [
+        (entry("f.zst", "http://x/f.zst", "quick", &sha, 1), "https"),
+        (entry("f.zst", "https://x/g.zst", "quick", &sha, 1), "name"),
+        (entry("f.zst", "https://x/f.zst", "huge", &sha, 1), "tier"),
+        (
+            entry("f.zst", "https://x/f.zst", "quick", "md5:00", 1),
+            "checksum",
+        ),
+        (
+            entry(
+                "f.zst",
+                "https://x/f.zst",
+                "quick",
+                &format!("sha1:{}", "A".repeat(40)),
+                1,
+            ),
+            "case",
+        ),
+        (entry("f.zst", "https://x/f.zst", "quick", &sha, 0), "size"),
+        (entry(".f", "https://x/.f", "quick", &sha, 1), "plain name"),
+        ("{}".to_owned(), "files"),
+    ] {
+        assert!(Catalogue::parse(&text).is_err(), "{why}: {text}");
+    }
+    let one = entry("f.zst", "https://x/f.zst", "quick", &sha, 1);
+    let item = &one[one.find('[').expect("a list") + 1..one.rfind(']').expect("a list")];
+    let two = format!(r#"{{"files": [{item}, {item}]}}"#);
+    let err = Catalogue::parse(&two).expect_err("a duplicate name");
+    assert!(err.contains("not unique"), "{err}");
+}
+
+/// rmp #108: the checksums are checked with `sha1sum` and `sha256sum`
+/// (FIPS 180-4 test vectors for "abc"), and a pending one never verifies.
+#[test]
+fn checksums_verify_known_digests_and_refuse_others() {
+    let work = work_dir();
+    let path = work.path().join("abc");
+    std::fs::write(&path, "abc").unwrap();
+    let sha1 = Checksum::Sha1("a9993e364706816aba3e25717850c26c9cd0d89d".to_owned());
+    let sha256 = Checksum::Sha256(
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".to_owned(),
+    );
+    sha1.verify(&path).expect("SHA-1 of abc");
+    sha256.verify(&path).expect("SHA-256 of abc");
+    std::fs::write(&path, "abd").unwrap();
+    assert!(
+        sha1.verify(&path)
+            .unwrap_err()
+            .contains("fails its checksum")
+    );
+    assert!(
+        sha256
+            .verify(&path)
+            .unwrap_err()
+            .contains("fails its checksum")
+    );
+    assert!(
+        Checksum::Pending
+            .verify(&path)
+            .unwrap_err()
+            .contains("pending")
+    );
+}
+
+/// rmp #108: a missing file, a file of another size and an unpinned
+/// checksum fail with the fetch command; present files of the catalogue
+/// size are found in `<cache>/<dataset>/<name>`.
+#[test]
+fn cached_files_fail_with_the_fetch_command() {
+    let sha = format!("sha256:{}", "a".repeat(64));
+    let text = format!(
+        r#"{{"files": [
+        {{"name": "a.zst", "dataset": "d", "tier": "quick", "url": "https://x/a.zst",
+          "checksum": "{sha}", "size": 3, "licence": "l", "source": "s", "verified": "v"}},
+        {{"name": "b.zst", "dataset": "d", "tier": "full", "url": "https://x/b.zst",
+          "checksum": "sha256:pending", "size": 2, "licence": "l", "source": "s", "verified": "v"}}
+        ]}}"#
+    );
+    let c = Catalogue::parse(&text).unwrap();
+    let work = work_dir();
+    let err = cached_files(&c, work.path(), "d", Tier::Quick).unwrap_err();
+    assert!(
+        err.contains("missing") && err.contains("`.config/datasets.sh fetch d quick`"),
+        "{err}"
+    );
+    std::fs::create_dir(work.path().join("d")).unwrap();
+    std::fs::write(work.path().join("d/a.zst"), "ab").unwrap();
+    let err = cached_files(&c, work.path(), "d", Tier::Quick).unwrap_err();
+    assert!(err.contains("has 2 bytes, the catalogue 3"), "{err}");
+    std::fs::write(work.path().join("d/a.zst"), "abc").unwrap();
+    let got = cached_files(&c, work.path(), "d", Tier::Quick).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].path, work.path().join("d/a.zst"));
+    std::fs::write(work.path().join("d/b.zst"), "ab").unwrap();
+    let err = cached_files(&c, work.path(), "d", Tier::Full).unwrap_err();
+    assert!(
+        err.contains("pending") && err.contains("fetch d full"),
+        "{err}"
+    );
+    assert!(cached_files(&c, work.path(), "other", Tier::Quick).is_err());
+}
+
+/// rmp #108: the tiers follow `LPG_TEST_DATASETS` and `LPG_TEST_MONSTER`
+/// (sprint 9 DECISION 130).
+#[test]
+fn the_tiers_follow_the_variables() {
+    use Datasets::{Full, Off, Quick};
+    for (datasets, monster, want) in [
+        (Off, false, [false, false, false]),
+        (Off, true, [false, false, false]),
+        (Quick, false, [true, false, false]),
+        (Quick, true, [true, false, false]),
+        (Full, false, [true, true, false]),
+        (Full, true, [true, true, true]),
+    ] {
+        let got = [Tier::Quick, Tier::Full, Tier::Monster].map(|t| t.enabled(datasets, monster));
+        assert_eq!(got, want, "{datasets:?} monster={monster}");
+    }
+}
+
+/// rmp #108: the cache may not lie under the repository or in
+/// `/tmp/lpgram`.
+#[test]
+fn the_cache_may_not_lie_in_the_repository_or_in_lpgram() {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    assert!(check_cache_location(&repo.join("datasets")).is_err());
+    assert!(check_cache_location(&repo).is_err());
+    assert!(check_cache_location(Path::new("/tmp/lpgram/datasets")).is_err());
+    let work = work_dir();
+    assert!(check_cache_location(work.path()).is_ok());
+}
+
+/// rmp #108: *K* is drawn from the environment's seed, uniformly in 1 to
+/// 8: the same seed gives the same *K*, and every value occurs over 1 000
+/// seeds (0 to 999, so the check is exact on every run).
+#[test]
+fn k_ingestion_sessions_are_seeded_and_cover_1_to_8() {
+    let draw = |s| RandomEnv::draw(s, 1, &crate::test_support::env::Overrides::default(), None);
+    let mut seen: BTreeMap<usize, u32> = BTreeMap::new();
+    for s in 0..1000 {
+        let k = draw(s).ingest_sessions;
+        assert_eq!(k, draw(s).ingest_sessions);
+        *seen.entry(k).or_default() += 1;
+    }
+    assert_eq!(
+        seen.keys().copied().collect::<Vec<_>>(),
+        (1..=MAX_INGEST_SESSIONS).collect::<Vec<_>>()
+    );
+    assert!(draw(7).to_string().contains(" ingest_sessions="));
+}
+
+// ---------------------------------------------------------------------
+// Dataset tests (group `datasets`): the cached files of each dataset.
+// ---------------------------------------------------------------------
+
+/// Checks each cached file of `dataset` up to the `quick` tier against its
+/// catalogue checksum.
+fn verify_quick(ctx: &mut crate::test_support::TestContext, dataset: &str) {
+    for f in ctx.dataset_files(dataset, Tier::Quick) {
+        f.entry
+            .checksum
+            .verify(&f.path)
+            .unwrap_or_else(|e| panic!("{e}; run `.config/datasets.sh fetch {dataset} quick`"));
+    }
+}
+
+lpg_test! {
+    /// rmp #108: the `quick` files of Portal BASE are cached and verified.
+    group Datasets;
+    fn the_quick_files_of_portal_base_are_cached_and_verified(ctx) {
+        verify_quick(ctx, "portal-base");
+    }
+}
+
+lpg_test! {
+    /// rmp #108: the `quick` files of LDBC SNB are cached and verified.
+    group Datasets;
+    fn the_quick_files_of_ldbc_snb_are_cached_and_verified(ctx) {
+        verify_quick(ctx, "snb");
+    }
+}
+
+lpg_test! {
+    /// rmp #108: the `quick` files of LDBC Graphalytics are cached and
+    /// verified.
+    group Datasets;
+    fn the_quick_files_of_ldbc_graphalytics_are_cached_and_verified(ctx) {
+        verify_quick(ctx, "graphalytics");
+    }
+}
