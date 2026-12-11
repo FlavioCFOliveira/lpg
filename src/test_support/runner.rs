@@ -208,12 +208,14 @@ pub(crate) fn system_line() -> String {
 }
 
 /// Prints the failure output of `ctx` (TS-30 Failure output): the
-/// reproduce line, `NOTE: env` and the system line.
+/// reproduce line, `NOTE: env` and the system line. The reproduce line
+/// carries the lab variable `persistent_dir` used, if it ran.
 pub(crate) fn print_failure(ctx: &mut TestContext) {
-    eprintln!(
-        "{}",
-        reproduce_line(&ctx.seed_text(), &ctx.config.shown, &ctx.path)
-    );
+    let mut shown = ctx.config.shown.clone();
+    if let Some((var, dir)) = &ctx.life.lab {
+        shown.push(((*var).to_owned(), dir.display().to_string()));
+    }
+    eprintln!("{}", reproduce_line(&ctx.seed_text(), &shown, &ctx.path));
     let env = ctx.env().to_string();
     eprintln!("NOTE: env {env}");
     eprintln!("{}", system_line());

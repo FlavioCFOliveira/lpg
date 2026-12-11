@@ -86,10 +86,16 @@ impl Queue {
 }
 
 /// Builds the operator tree of `n`; with a profiler, each operator is
-/// wrapped in its decorator, numbered in pre-order.
-pub(super) fn build(n: &Node, prof: &mut Option<Profiler>) -> Box<dyn Operator> {
+/// wrapped in its decorator, numbered in pre-order. With `asserting`
+/// (tests only), each operator is first wrapped in an `AssertingOperator`
+/// ([`super::asserting`]).
+pub(super) fn build(n: &Node, prof: &mut Option<Profiler>, asserting: bool) -> Box<dyn Operator> {
     let id = prof.as_mut().map(Profiler::register);
-    let mut kids: Vec<Box<dyn Operator>> = n.children.iter().map(|c| build(c, prof)).collect();
+    let mut kids: Vec<Box<dyn Operator>> = n
+        .children
+        .iter()
+        .map(|c| build(c, prof, asserting))
+        .collect();
     let mut child = || kids.remove(0);
     let op: Box<dyn Operator> = match &n.op {
         Op::Argument => Box::new(Argument { done: false }),
@@ -239,12 +245,34 @@ pub(super) fn build(n: &Node, prof: &mut Option<Profiler>) -> Box<dyn Operator> 
             current: None,
             held: Held::default(),
         }),
+        // The child is already wrapped.
         Op::Produce(_) => child(),
+    };
+    let op = if matches!(n.op, Op::Produce(_)) {
+        op
+    } else {
+        checked(op, n, asserting)
     };
     match id {
         Some(i) => Box::new(Profiled::new(op, i)),
         None => op,
     }
+}
+
+/// `op`, the operator of `n`, in an `AssertingOperator` when `asserting`.
+#[cfg(test)]
+fn checked(op: Box<dyn Operator>, n: &Node, asserting: bool) -> Box<dyn Operator> {
+    if asserting {
+        Box::new(super::asserting::AssertingOperator::new(op, n))
+    } else {
+        op
+    }
+}
+
+/// `op`: outside tests no operator is wrapped.
+#[cfg(not(test))]
+fn checked(op: Box<dyn Operator>, _: &Node, _: bool) -> Box<dyn Operator> {
+    op
 }
 
 /// The argument row, once.

@@ -39,6 +39,16 @@ pub(crate) struct MemoryAccountant {
     /// Highest value of `guarded` since [`MemoryAccountant::reset_guarded_peak`].
     #[cfg(test)]
     guarded_peak: AtomicU64,
+    /// The cranky accountant (tests, rmp #102): a refusal rate and its
+    /// generator ([`MemoryAccountant::set_cranky`]). `std` types, not the
+    /// `crate::sync` facade: a test-only switch that the `loom` models of
+    /// this module never set, so it must add no state to explore.
+    #[cfg(test)]
+    cranky: std::sync::Mutex<Option<(f64, rand::rngs::ChaCha8Rng)>>,
+    /// Whether [`MemoryAccountant::cranky`] holds a rate, read without its
+    /// lock on every reservation.
+    #[cfg(test)]
+    cranky_on: std::sync::atomic::AtomicBool,
     /// Receives [`ACCOUNTED_BYTES`] after every change, if set.
     sink: Option<Arc<dyn MetricsSink>>,
     /// Serialises the gauge publications. Each change publishes the total it
@@ -69,6 +79,10 @@ impl MemoryAccountant {
             guarded: AtomicU64::new(0),
             #[cfg(test)]
             guarded_peak: AtomicU64::new(0),
+            #[cfg(test)]
+            cranky: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            cranky_on: std::sync::atomic::AtomicBool::new(false),
             sink: None,
             publish: Mutex::new(()),
         })
@@ -85,6 +99,10 @@ impl MemoryAccountant {
             guarded: AtomicU64::new(0),
             #[cfg(test)]
             guarded_peak: AtomicU64::new(0),
+            #[cfg(test)]
+            cranky: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            cranky_on: std::sync::atomic::AtomicBool::new(false),
             sink: Some(sink),
             publish: Mutex::new(()),
         });
@@ -144,6 +162,46 @@ impl MemoryAccountant {
     #[cfg(test)]
     pub(crate) fn reset_guarded_peak(&self) {
         self.guarded_peak.store(self.guarded(), Ordering::Relaxed);
+    }
+
+    /// Makes the accountant cranky (tests, rmp #102; TS-30 Asserting and
+    /// cranky wrappers): with `Some((rate, rng))`, each reservation of the
+    /// buffer pool ([`super::pool::Pool::reserve`],
+    /// [`super::pool::Pool::reserve_page_copy`]) is refused with probability
+    /// `rate`, drawn from `rng`, and fails as a full cap does, with
+    /// [`super::error::Error::MemoryLimit`] (GQLSTATUS 51N72). `None` turns
+    /// it off. Lucene's cranky codecs throw random `IOException`s from
+    /// inside the codec the same way (`codecs/cranky/` @ `3d903e3`).
+    ///
+    /// # Panics
+    ///
+    /// If `rate` is not in [0, 1].
+    #[cfg(test)]
+    pub(crate) fn set_cranky(&self, cranky: Option<(f64, rand::rngs::ChaCha8Rng)>) {
+        if let Some((rate, _)) = &cranky {
+            assert!(
+                (0.0..=1.0).contains(rate),
+                "cranky rate {rate} is not in [0, 1]"
+            );
+        }
+        let mut c = self.cranky.lock().unwrap_or_else(PoisonError::into_inner);
+        self.cranky_on
+            .store(cranky.is_some(), std::sync::atomic::Ordering::Relaxed);
+        *c = cranky;
+    }
+
+    /// Whether the cranky accountant refuses a reservation of `bytes`
+    /// (tests; [`MemoryAccountant::set_cranky`]). Zero bytes always fit.
+    #[cfg(test)]
+    pub(crate) fn cranky_refuses(&self, bytes: u64) -> bool {
+        // Relaxed suffices: the switch orders no other memory; the rate and
+        // generator are read under their lock.
+        if bytes == 0 || !self.cranky_on.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        let mut c = self.cranky.lock().unwrap_or_else(PoisonError::into_inner);
+        c.as_mut()
+            .is_some_and(|(rate, rng)| rand::RngExt::random_bool(rng, *rate))
     }
 
     /// Counts `bytes` more held by guards (tests).
@@ -325,6 +383,61 @@ impl Drop for Reservation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// rmp #102: the cranky accountant refuses with its rate, from its
+    /// generator: never at 0, always at 1, the same reservations for the
+    /// same seed; zero bytes always fit; `None` turns it off.
+    #[test]
+    fn the_cranky_accountant_refuses_at_its_rate_from_its_seed() {
+        use rand::SeedableRng;
+        let a = MemoryAccountant::new(1 << 20);
+        let rng = |s| rand::rngs::ChaCha8Rng::seed_from_u64(s);
+        assert!(!(0..100).any(|_| a.cranky_refuses(1)));
+        a.set_cranky(Some((0.0, rng(1))));
+        assert!(!(0..100).any(|_| a.cranky_refuses(1)));
+        a.set_cranky(Some((1.0, rng(1))));
+        assert!((0..100).all(|_| a.cranky_refuses(1)));
+        assert!(!a.cranky_refuses(0));
+        let pattern = |seed| {
+            a.set_cranky(Some((0.05, rng(seed))));
+            (0..2000).map(|_| a.cranky_refuses(8)).collect::<Vec<_>>()
+        };
+        let one = pattern(7);
+        assert_eq!(one, pattern(7));
+        assert_ne!(one, pattern(8));
+        let refused = one.iter().filter(|&&r| r).count();
+        assert!(
+            (60..=140).contains(&refused),
+            "{refused} of 2000 refused at 0.05"
+        );
+        a.set_cranky(None);
+        assert!(!(0..100).any(|_| a.cranky_refuses(1)));
+        assert_eq!(a.used(), 0);
+    }
+
+    /// rmp #102: a refusal of the cranky accountant fails the pool's
+    /// reservations with the memory-cap error (51N72) and charges nothing.
+    #[test]
+    fn a_cranky_refusal_fails_the_pool_reservation_with_the_memory_limit() {
+        use rand::SeedableRng;
+        let (_d, e) = crate::tx::tests::db();
+        let core = e.core();
+        let before = core.accountant.used();
+        core.accountant
+            .set_cranky(Some((1.0, rand::rngs::ChaCha8Rng::seed_from_u64(0))));
+        let r = core.pool.reserve(4096);
+        assert!(matches!(
+            r,
+            Err(crate::storage::error::Error::MemoryLimit { requested: 4096 })
+        ));
+        assert!(matches!(
+            core.pool.reserve_page_copy(),
+            Err(crate::storage::error::Error::MemoryLimit { .. })
+        ));
+        assert_eq!(core.accountant.used(), before);
+        core.accountant.set_cranky(None);
+        drop(core.pool.reserve(4096).unwrap());
+    }
 
     /// Two threads charge 6 bytes each against a 10-byte cap, under every
     /// interleaving `loom` explores (TS-30 smoke model): at most one charge

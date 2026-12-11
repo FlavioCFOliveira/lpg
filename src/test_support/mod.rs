@@ -16,6 +16,7 @@ pub(crate) mod history;
 pub(crate) mod lifecycle;
 pub(crate) mod random;
 pub(crate) mod runner;
+pub(crate) mod storage;
 pub(crate) mod values;
 
 pub(crate) use random::TestContext;

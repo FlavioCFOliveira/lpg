@@ -15,6 +15,13 @@
 //! The storage stack is always topped by a [`FaultStorage`] without faults,
 //! as Lucene's `newDirectory()` always returns a `MockDirectoryWrapper`, so
 //! that every framework database can be crashed (sprint 9 DECISION 130).
+//! Below it, each mock wrapper ([`super::storage`]) is added usually and
+//! left out rarely, as Lucene's `TemporaryFilesSupplier` adds its mock file
+//! systems 9 times in 10 (`util/TemporaryFilesSupplier.java:168-187`); the
+//! [`AssertingOperator`](crate::query::exec::asserting) wrapper is on
+//! usually, and the cranky memory accountant
+//! ([`crate::storage::memory::MemoryAccountant::set_cranky`]) rarely (rmp
+//! #101, #102).
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -24,6 +31,7 @@ use rand::rngs::ChaCha8Rng;
 use rand::{RngExt, SeedableRng};
 
 use super::random::{TestContext, fmix64, murmur3};
+use super::storage::Wrapper;
 use crate::api::{Database, Options};
 use crate::obs::MetricsSink;
 use crate::storage::engine::{CHECKPOINT_WAL_BYTES, Engine, Tuning};
@@ -171,11 +179,67 @@ impl fmt::Display for EnvTuning {
     }
 }
 
+/// A pinned storage stack (`LPG_TEST_STORAGE`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoragePin {
+    /// The base.
+    pub(crate) base: Base,
+    /// The wrappers, when the pin names a whole stack; `None` when it
+    /// names only the base, so that the wrappers are drawn.
+    pub(crate) wrappers: Option<Vec<Wrapper>>,
+}
+
+impl StoragePin {
+    /// Parses `FsStorage`, `NoFlush`, or a stack as `NOTE: env` prints it:
+    /// `[FaultStorage>]` the wrappers in stack order, each at most once,
+    /// separated by `>`, then `>` and the base. `VerboseStorage` may
+    /// appear before the base and is ignored: `LPG_TEST_VERBOSE` decides
+    /// it.
+    fn parse(text: &str) -> Result<StoragePin, String> {
+        let bad = || {
+            format!(
+                "LPG_TEST_STORAGE is not FsStorage, NoFlush or a stack such as \
+                 FaultStorage>AssertingStorage>ExtrasStorage>HandleTrackingStorage>NoFlush: {text:?}"
+            )
+        };
+        let mut parts: Vec<&str> = text.split('>').collect();
+        let base = match parts.pop() {
+            Some("FsStorage") => Base::Fs,
+            Some("NoFlush") => Base::NoFlush,
+            _ => return Err(bad()),
+        };
+        if parts.is_empty() {
+            return Ok(StoragePin {
+                base,
+                wrappers: None,
+            });
+        }
+        if parts.first() == Some(&"FaultStorage") {
+            parts.remove(0);
+        }
+        if parts.last() == Some(&"VerboseStorage") {
+            parts.pop();
+        }
+        let mut wrappers = Vec::new();
+        for p in parts {
+            let w = Wrapper::from_name(p).ok_or_else(bad)?;
+            if wrappers.last().is_some_and(|&last| last >= w) {
+                return Err(bad());
+            }
+            wrappers.push(w);
+        }
+        Ok(StoragePin {
+            base,
+            wrappers: Some(wrappers),
+        })
+    }
+}
+
 /// The pins of the environment (TS-30 Variables).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Overrides {
-    /// `LPG_TEST_STORAGE`: `FsStorage` or `NoFlush`.
-    pub(crate) storage: Option<Base>,
+    /// `LPG_TEST_STORAGE`: `FsStorage`, `NoFlush` or a whole stack.
+    pub(crate) storage: Option<StoragePin>,
     /// `LPG_TEST_CAP`: bytes.
     pub(crate) cap: Option<u64>,
     /// `LPG_TEST_TUNING`: `commits=N,wal_bytes=N,interval_ms=N,gc_ms=N`.
@@ -185,6 +249,11 @@ pub(crate) struct Overrides {
     pub(crate) runtime: Option<(Flavour, Option<usize>)>,
     /// `LPG_TEST_ISOLATION`: `Serializable` or `Snapshot`.
     pub(crate) isolation: Option<Isolation>,
+    /// `LPG_TEST_CRANKY`: the cranky accountant's refusal rate, 0 for off.
+    pub(crate) cranky: Option<f64>,
+    /// `LPG_TEST_VERBOSE=1`: [`super::storage::VerboseStorage`] in the
+    /// stack.
+    pub(crate) verbose: bool,
 }
 
 impl Overrides {
@@ -196,13 +265,7 @@ impl Overrides {
     pub(crate) fn from_vars(var: &impl Fn(&str) -> Option<String>) -> Result<Overrides, String> {
         let storage = match var("LPG_TEST_STORAGE").as_deref() {
             None | Some("") => None,
-            Some("FsStorage") => Some(Base::Fs),
-            Some("NoFlush") => Some(Base::NoFlush),
-            Some(v) => {
-                return Err(format!(
-                    "LPG_TEST_STORAGE is not FsStorage or NoFlush: {v:?}"
-                ));
-            }
+            Some(v) => Some(StoragePin::parse(v)?),
         };
         let cap = match var("LPG_TEST_CAP").as_deref() {
             None | Some("") => None,
@@ -238,12 +301,25 @@ impl Overrides {
                 ));
             }
         };
+        let cranky = match var("LPG_TEST_CRANKY").as_deref() {
+            None | Some("") => None,
+            Some(v) => match v.parse::<f64>() {
+                Ok(r) if (0.0..=1.0).contains(&r) => Some(r),
+                _ => {
+                    return Err(format!(
+                        "LPG_TEST_CRANKY is not a refusal rate in [0, 1]: {v:?}"
+                    ));
+                }
+            },
+        };
         Ok(Overrides {
             storage,
             cap,
             tuning,
             runtime,
             isolation,
+            cranky,
+            verbose: var("LPG_TEST_VERBOSE").as_deref() == Some("1"),
         })
     }
 }
@@ -263,6 +339,12 @@ pub(crate) enum Suppress {
     ExtremeCap,
     /// The extreme `Tuning` values.
     ExtremeTuning,
+    /// A storage wrapper ([`Wrapper`]).
+    Wrapper(Wrapper),
+    /// The [`AssertingOperator`](crate::query::exec::asserting) wrapper.
+    AssertingOperator,
+    /// The cranky memory accountant.
+    Cranky,
 }
 
 /// The memory caps drawn usually.
@@ -306,12 +388,25 @@ const RARE_WORKERS: [usize; 2] = [1, 8];
 /// Algorithm `concurrency`: usually 1, 2 or 4 (the default), rarely 16.
 const CONCURRENCY: [usize; 3] = [1, 2, 4];
 const RARE_CONCURRENCY: usize = 16;
+/// The refusal rate of the cranky accountant when `RandomEnv` turns it on:
+/// 1 in 100, the rate of Lucene's cranky codecs (`random.nextInt(100) ==
+/// 0`, `codecs/cranky/CrankyPostingsFormat.java:43`).
+pub(crate) const CRANKY_RATE: f64 = 0.01;
 
 /// The environment of one test run (TS-30 Environment).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RandomEnv {
     /// The base of the storage stack.
     pub(crate) base: Base,
+    /// The storage wrappers below the [`FaultStorage`] top, in stack order.
+    pub(crate) wrappers: Vec<Wrapper>,
+    /// Whether [`super::storage::VerboseStorage`] is in the stack
+    /// (`LPG_TEST_VERBOSE=1`).
+    pub(crate) verbose: bool,
+    /// Whether each operator is wrapped in an `AssertingOperator`.
+    pub(crate) asserting_ops: bool,
+    /// The cranky accountant's refusal rate, `None` when it is off.
+    pub(crate) cranky: Option<f64>,
     /// The memory cap.
     pub(crate) cap: u64,
     /// The checkpoint and garbage-collection triggers.
@@ -362,6 +457,10 @@ impl RandomEnv {
         }
         let mut env = RandomEnv {
             base: Base::Fs,
+            wrappers: Vec::new(),
+            verbose: overrides.verbose,
+            asserting_ops: true,
+            cranky: None,
             cap: 0,
             tuning: EnvTuning {
                 checkpoint_commits: 0,
@@ -397,9 +496,27 @@ impl RandomEnv {
             .into_iter()
             .filter(|&b| !self.is(Suppress::Base(b)))
             .collect();
-        self.base = o
-            .storage
-            .unwrap_or_else(|| pick(&mut choice_rng(seed, "storage"), &bases));
+        self.base = o.storage.as_ref().map_or_else(
+            || pick(&mut choice_rng(seed, "storage"), &bases),
+            |p| p.base,
+        );
+        self.wrappers = match o.storage.as_ref().and_then(|p| p.wrappers.clone()) {
+            Some(pinned) => pinned,
+            None => Wrapper::ALL
+                .into_iter()
+                .filter(|&w| {
+                    let rare = rarely(&mut choice_rng(seed, w.name()), p);
+                    !rare && !self.is(Suppress::Wrapper(w))
+                })
+                .collect(),
+        };
+        let rare = rarely(&mut choice_rng(seed, "asserting_ops"), p);
+        self.asserting_ops = !rare && !self.is(Suppress::AssertingOperator);
+        let rare = rarely(&mut choice_rng(seed, "cranky"), p);
+        self.cranky = match o.cranky {
+            Some(r) => (r > 0.0).then_some(r),
+            None => (rare && !self.is(Suppress::Cranky)).then_some(CRANKY_RATE),
+        };
 
         self.cap = o.cap.unwrap_or_else(|| {
             let mut r = choice_rng(seed, "cap");
@@ -487,7 +604,14 @@ impl RandomEnv {
         );
         let o = &self.overrides;
         let pinned = match value {
-            Suppress::Base(b) => o.storage == Some(b),
+            Suppress::Base(b) => o.storage.as_ref().is_some_and(|p| p.base == b),
+            Suppress::Wrapper(w) => o
+                .storage
+                .as_ref()
+                .and_then(|p| p.wrappers.as_ref())
+                .is_some_and(|ws| ws.contains(&w)),
+            Suppress::AssertingOperator => false,
+            Suppress::Cranky => o.cranky.is_some_and(|r| r > 0.0),
             Suppress::Flavour(f) => o.runtime.is_some_and(|(pf, _)| pf == f),
             Suppress::Isolation(i) => o.isolation == Some(i),
             Suppress::SpillQuota => false,
@@ -529,10 +653,21 @@ impl RandomEnv {
         self
     }
 
-    /// The storage stack, top first, as `NOTE: env` prints it.
+    /// The storage stack, top first, as `NOTE: env` prints it and
+    /// `LPG_TEST_STORAGE` takes it.
     #[must_use]
     pub(crate) fn stack(&self) -> String {
-        format!("FaultStorage>{}", self.base.name())
+        let mut s = "FaultStorage".to_owned();
+        for w in &self.wrappers {
+            s.push('>');
+            s.push_str(w.name());
+        }
+        if self.verbose {
+            s.push_str(">VerboseStorage");
+        }
+        s.push('>');
+        s.push_str(self.base.name());
+        s
     }
 }
 
@@ -542,7 +677,8 @@ impl fmt::Display for RandomEnv {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "storage={} cap={} tuning={} spill_quota={} runtime={} isolation={:?} concurrency={}",
+            "storage={} cap={} tuning={} spill_quota={} runtime={} isolation={:?} concurrency={} \
+             asserting_ops={} scan_checks=on cranky={}",
             self.stack(),
             self.cap,
             self.tuning,
@@ -550,7 +686,10 @@ impl fmt::Display for RandomEnv {
                 .map_or_else(|| "engine".to_owned(), |q| q.to_string()),
             self.runtime,
             self.isolation,
-            self.concurrency
+            self.concurrency,
+            if self.asserting_ops { "on" } else { "off" },
+            self.cranky
+                .map_or_else(|| "off".to_owned(), |r| r.to_string())
         )?;
         if !self.suppressed.is_empty() {
             write!(f, " suppressed={:?}", self.suppressed)?;
@@ -585,16 +724,28 @@ impl TestContext {
         self.env.as_mut().expect("drawn above")
     }
 
-    /// A storage of the environment: its base topped by a [`FaultStorage`]
-    /// without faults.
+    /// A storage of the environment: its base and wrappers
+    /// ([`super::storage::stack`]) topped by a [`FaultStorage`] without
+    /// faults, whose random errors draw from `ctx.stream("fault-<n>")` for
+    /// the run's *n*-th storage.
     pub(crate) fn new_storage(&mut self) -> Arc<FaultStorage> {
         let env = self.env();
         env.frozen = true;
-        let base: Box<dyn Storage> = match env.base {
+        let (base_kind, wrappers, verbose) = (env.base, env.wrappers.clone(), env.verbose);
+        let base: Box<dyn Storage> = match base_kind {
             Base::Fs => Box::new(FsStorage),
             Base::NoFlush => Box::new(super::NoFlush),
         };
-        Arc::new(FaultStorage::new(base))
+        let stack = super::storage::stack(
+            base,
+            &wrappers,
+            verbose,
+            &self.life.violations,
+            &self.life.handles,
+        );
+        self.life.next_storage += 1;
+        let rng = self.stream(&format!("fault-{}", self.life.next_storage));
+        Arc::new(FaultStorage::with_rng(stack, rng))
     }
 
     /// A new database location under [`TestContext::temp_dir`].
@@ -620,6 +771,13 @@ impl TestContext {
     /// quota override.
     fn register(&mut self, engine: &Engine) {
         let core = engine.core_arc();
+        let (asserting_ops, cranky) = (self.env().asserting_ops, self.env().cranky);
+        core.asserting_ops
+            .store(asserting_ops, crate::sync::atomic::Ordering::Relaxed);
+        // Armed once the engine is open: a refusal during the create or
+        // the open would fail the factory, not a statement of the test.
+        let cranky = cranky.map(|rate| (rate, self.stream("cranky")));
+        core.accountant.set_cranky(cranky);
         if let Some(q) = self.env().spill_quota {
             *core
                 .spill_quota_override

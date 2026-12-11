@@ -36,6 +36,8 @@ pub(crate) mod bulk;
 pub(crate) mod node;
 pub(crate) mod redo;
 pub(crate) mod scan;
+#[cfg(test)]
+pub(crate) mod scan_check;
 mod write;
 
 #[cfg(test)]
@@ -1151,6 +1153,8 @@ impl<'e> Store<'e> {
         prefix: &[u8],
         f: impl FnMut(&[u8], &[u8], Stamps) -> bool,
     ) -> Result<()> {
+        #[cfg(test)]
+        let f = scan_check::checked("scan_prefix_stamped", scan_check::Bounds::Prefix(prefix), f);
         let mut f = f;
         self.scan_from(
             tree,
@@ -1174,8 +1178,11 @@ impl<'e> Store<'e> {
         &self,
         tree: Tree,
         prefix: &[u8],
-        mut f: impl FnMut(&[u8], &[u8], Stamps) -> bool,
+        f: impl FnMut(&[u8], &[u8], Stamps) -> bool,
     ) -> Result<()> {
+        #[cfg(test)]
+        let f = scan_check::checked("scan_prefix_all", scan_check::Bounds::Prefix(prefix), f);
+        let mut f = f;
         self.scan_from(
             tree,
             prefix,
@@ -1200,8 +1207,11 @@ impl<'e> Store<'e> {
         tree: Tree,
         lo: &[u8],
         hi: Option<&[u8]>,
-        mut f: impl FnMut(&[u8], &[u8], Stamps) -> bool,
+        f: impl FnMut(&[u8], &[u8], Stamps) -> bool,
     ) -> Result<()> {
+        #[cfg(test)]
+        let f = scan_check::checked("scan_range_stamped", scan_check::Bounds::Range(lo, hi), f);
+        let mut f = f;
         let common = hi.map_or(0, |h| node::common_prefix(lo, h));
         self.scan_from(
             tree,
@@ -1246,8 +1256,11 @@ impl<'e> Store<'e> {
         lo: &[u8],
         hi: Option<&[u8]>,
         s: u64,
-        mut f: impl FnMut(&[u8], &[u8], Stamps) -> bool,
+        f: impl FnMut(&[u8], &[u8], Stamps) -> bool,
     ) -> Result<u64> {
+        #[cfg(test)]
+        let f = scan_check::checked("scan_range_visible", scan_check::Bounds::Range(lo, hi), f);
+        let mut f = f;
         let common = hi.map_or(0, |h| node::common_prefix(lo, h));
         let mut rule = scan::SnapshotRule::new(s, hi);
         self.scan_from(

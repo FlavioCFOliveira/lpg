@@ -245,6 +245,12 @@ pub(crate) struct Core {
     /// TS-20 Memory), so that any input spills.
     #[cfg(test)]
     pub(crate) spill_quota_override: crate::sync::Mutex<Option<u64>>,
+    /// Whether the statements of this engine wrap each operator in an
+    /// `AssertingOperator` (tests, rmp #102; `query::exec::asserting`).
+    /// On by default, so that every test checks the operator contract;
+    /// the test framework's environment turns it off rarely.
+    #[cfg(test)]
+    pub(crate) asserting_ops: crate::sync::atomic::AtomicBool,
     /// Held by a backup and by the bulk build of a fast initial load for
     /// their whole run: they exclude each other (TS-26, FR-OPS-001). A
     /// fast load that finds it held waits ([`Core::backup_or_load`]); a
@@ -826,6 +832,8 @@ impl Engine {
             spill_names: AtomicU64::new(0),
             #[cfg(test)]
             spill_quota_override: crate::sync::Mutex::new(None),
+            #[cfg(test)]
+            asserting_ops: crate::sync::atomic::AtomicBool::new(true),
             backup_or_load: Mutex::new(()),
             #[cfg(test)]
             load_waits: AtomicU64::new(0),

@@ -255,7 +255,7 @@ impl Net {
         let mut selfw = mem.vec(n, 0.0f64)?;
         let mut b = RunCsr::new(mem, n, true, Equal::Sum);
         let mut seq = 0u64;
-        for u in 0..n {
+        for (u, self_u) in selfw.iter_mut().enumerate() {
             mem.st.tick()?;
             for (v, slot) in p.out(u) {
                 let v = v.index();
@@ -266,7 +266,7 @@ impl Net {
                     w = x;
                 }
                 if u == v {
-                    selfw[u] += loop_factor * w;
+                    *self_u += loop_factor * w;
                 } else {
                     b.push(mem, u, v, seq, w.to_bits())?;
                     b.push(mem, v, u, seq + 1, w.to_bits())?;

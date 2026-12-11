@@ -174,8 +174,8 @@ pub(crate) struct Config {
     /// The environment pins (`LPG_TEST_STORAGE` and the others).
     pub(crate) overrides: Overrides,
     /// The persistent directories `LPG_LAB_EXT4` and `LPG_LAB_XFS`, those
-    /// set, in that order.
-    pub(crate) labs: Vec<PathBuf>,
+    /// set, in that order, each with its variable.
+    pub(crate) labs: Vec<(&'static str, PathBuf)>,
     /// Whether the process runs one test at a time: under nextest, or
     /// libtest with one test thread. The thread check needs it.
     pub(crate) one_test: bool,
@@ -309,10 +309,12 @@ impl Config {
             doublecheck: switch("LPG_TEST_DOUBLECHECK"),
             overrides: Overrides::from_vars(&var)?,
             labs: ["LPG_LAB_EXT4", "LPG_LAB_XFS"]
-                .iter()
-                .filter_map(|n| var(n))
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
+                .into_iter()
+                .filter_map(|n| {
+                    var(n)
+                        .filter(|v| !v.is_empty())
+                        .map(|v| (n, PathBuf::from(v)))
+                })
                 .collect(),
             one_test: nextest
                 || args_one_thread

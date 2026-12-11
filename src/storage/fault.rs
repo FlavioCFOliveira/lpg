@@ -38,6 +38,19 @@
 //!   wrong offset. A lost write ([`FaultStorage::lose_nth`]) is acknowledged
 //!   and stays readable in this process, but no `sync_data` makes it
 //!   durable and a crash drops it.
+//! - **Random errors** (TS-30 Test framework, Storage stack; rmp #101).
+//!   [`FaultStorage::set_error_rate`] fails each `read_at`, `write_at` and
+//!   `sync_data` with `EIO` with that probability, and
+//!   [`FaultStorage::set_open_error_rate`] each `open` and `create`, as
+//!   Lucene's `MockDirectoryWrapper.setRandomIOExceptionRate` and
+//!   `setRandomIOExceptionRateOnOpen` do (Lucene @ `3d903e3`,
+//!   `store/MockDirectoryWrapper.java:567-610`). A failure is drawn after
+//!   the `n`-th-call faults and has the same effect as one: none, except a
+//!   failed `sync_data`'s (R8). Both rates are 0 unless a test sets them.
+//! - Every random choice (the rates, and the [`Crash`] modes from their
+//!   seed) draws from a `ChaCha8Rng`, whose output `rand_core` keeps
+//!   stable across versions; the rates' generator comes from the test's
+//!   seed chain ([`FaultStorage::with_rng`], `ctx.stream`).
 //! - With a space budget set, `write_at` and `reserve` that would grow a file
 //!   beyond it, and `create` with no space left, fail with `ENOSPC`;
 //!   `available_space` reports what is left. The budget counts growth only:
@@ -50,7 +63,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use rand::rngs::StdRng;
+use rand::rngs::ChaCha8Rng;
 use rand::{RngExt, SeedableRng};
 use rustix::io::Errno;
 
@@ -347,6 +360,14 @@ struct State {
     /// Bytes each successful `read_at` and `write_at` moved, by kind and
     /// file name ([`FaultStorage::bytes`]; rmp #54).
     bytes: HashMap<(Kind, OsString), u64>,
+    /// The generator of the random errors.
+    rng: Option<ChaCha8Rng>,
+    /// The probability that a `read_at`, `write_at` or `sync_data` fails
+    /// with `EIO` ([`FaultStorage::set_error_rate`]).
+    error_rate: f64,
+    /// The probability that an `open` or `create` fails with `EIO`
+    /// ([`FaultStorage::set_open_error_rate`]).
+    open_error_rate: f64,
 }
 
 impl State {
@@ -363,6 +384,23 @@ impl State {
         let n = *n;
         if let Some(&(_, _, fault)) = self.fail.iter().find(|&&(k, m, _)| k == kind && m == n) {
             return Err(fault.error());
+        }
+        let rate = match kind {
+            Kind::ReadAt | Kind::WriteAt | Kind::SyncData => self.error_rate,
+            Kind::Create => self.open_error_rate,
+            _ => 0.0,
+        };
+        self.random_error(rate)
+    }
+
+    /// `EIO` with probability `rate`, drawn only when `rate` is above 0,
+    /// so that a storage without rates draws nothing.
+    fn random_error(&mut self, rate: f64) -> io::Result<()> {
+        if rate > 0.0 {
+            let rng = self.rng.get_or_insert_with(|| ChaCha8Rng::seed_from_u64(0));
+            if rng.random_bool(rate) {
+                return Err(Errno::IO.into());
+            }
         }
         Ok(())
     }
@@ -440,11 +478,49 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 }
 
 impl FaultStorage {
+    /// `inner` as the disk. Its random errors, when a rate is set, draw
+    /// from a generator seeded with 0; [`FaultStorage::with_rng`] takes one
+    /// from the test's seed chain.
     pub(crate) fn new(inner: Box<dyn Storage>) -> Self {
         FaultStorage {
             inner,
             state: Arc::default(),
         }
+    }
+
+    /// [`FaultStorage::new`] whose random errors draw from `rng`.
+    pub(crate) fn with_rng(inner: Box<dyn Storage>, rng: ChaCha8Rng) -> Self {
+        let s = FaultStorage::new(inner);
+        lock(&s.state).rng = Some(rng);
+        s
+    }
+
+    /// Makes each `read_at`, `write_at` and `sync_data` fail with `EIO`
+    /// with probability `rate` (Lucene `setRandomIOExceptionRate`).
+    ///
+    /// # Panics
+    ///
+    /// If `rate` is not in [0, 1].
+    pub(crate) fn set_error_rate(&self, rate: f64) {
+        assert!(
+            (0.0..=1.0).contains(&rate),
+            "error rate {rate} is not in [0, 1]"
+        );
+        lock(&self.state).error_rate = rate;
+    }
+
+    /// Makes each `open` and `create` fail with `EIO` with probability
+    /// `rate` (Lucene `setRandomIOExceptionRateOnOpen`).
+    ///
+    /// # Panics
+    ///
+    /// If `rate` is not in [0, 1].
+    pub(crate) fn set_open_error_rate(&self, rate: f64) {
+        assert!(
+            (0.0..=1.0).contains(&rate),
+            "open error rate {rate} is not in [0, 1]"
+        );
+        lock(&self.state).open_error_rate = rate;
     }
 
     /// Simulates a crash: applies what `mode` keeps of the unsynced file
@@ -456,7 +532,9 @@ impl FaultStorage {
         keys.sort_unstable();
         let mut rng = match mode {
             Crash::DropAll => None,
-            Crash::KeepRandom { seed } | Crash::Tear { seed } => Some(StdRng::seed_from_u64(seed)),
+            Crash::KeepRandom { seed } | Crash::Tear { seed } => {
+                Some(ChaCha8Rng::seed_from_u64(seed))
+            }
         };
         for key in keys {
             let file = &st.files[&key];
@@ -620,6 +698,8 @@ impl Storage for FaultStorage {
         if st.dead {
             return Err(Errno::IO.into());
         }
+        let rate = st.open_error_rate;
+        st.random_error(rate)?;
         let key = match st.names.get(path) {
             Some(&key) => key,
             None => {

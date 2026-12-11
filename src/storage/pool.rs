@@ -1685,6 +1685,10 @@ impl Pool {
     /// [`Error::Unusable`]; an I/O error while writing a victim.
     pub(crate) fn reserve(&self, bytes: u64) -> Result<Reservation> {
         self.health.check()?;
+        #[cfg(test)]
+        if self.accountant.cranky_refuses(bytes) {
+            return Err(Error::MemoryLimit { requested: bytes });
+        }
         loop {
             if let Some(r) = self.accountant.try_reserve(bytes) {
                 return Ok(r);
@@ -1717,7 +1721,9 @@ impl Pool {
         #[cfg(test)]
         {
             let n = self.copy_calls.fetch_add(1, Ordering::SeqCst) + 1;
-            if n == self.fail_copy.load(Ordering::SeqCst) {
+            if n == self.fail_copy.load(Ordering::SeqCst)
+                || self.accountant.cranky_refuses(PAGE_BYTES)
+            {
                 return Err(Error::MemoryLimit {
                     requested: PAGE_BYTES,
                 });

@@ -1,5 +1,5 @@
 //! Self-tests of the test framework (TS-30 Test framework; rmp #98, #99,
-//! #100). Behaviour that ends a test (a failure, a skip, the end-of-test
+//! #100, #101, #102). Behaviour that ends a test (a failure, a skip, the end-of-test
 //! checks) runs in a child process ([`super::child`]); the targets below
 //! do nothing unless a child runs them with a role.
 
@@ -11,13 +11,16 @@ use std::rc::Rc;
 use rand::Rng;
 
 use super::child;
-use super::env::{Base, CAPS, Flavour, LARGE_CAP, MIN_CAP, RandomEnv, RuntimeChoice, Suppress};
+use super::env::{
+    Base, CAPS, CRANKY_RATE, Flavour, LARGE_CAP, MIN_CAP, RandomEnv, RuntimeChoice, Suppress,
+};
 use super::lpg_test;
 use super::random::{
     Config, TestContext, fmix64, format_seed, iteration_seed, murmur3, parse_seed, stream_seed,
     test_seed,
 };
 use super::runner::{Group, Outcome, reproduce_line, run_with};
+use super::storage::Wrapper;
 use crate::Parameters;
 use crate::api::TransactionOptions;
 use crate::tx::Isolation;
@@ -344,6 +347,9 @@ fn a_failure_prints_a_reproduce_line_whose_seed_reproduces_it() {
         "runtime=",
         "isolation=",
         "concurrency=",
+        "asserting_ops=",
+        "scan_checks=on",
+        "cranky=",
     ] {
         assert!(env[0].contains(key), "{key} missing: {}", env[0]);
     }
@@ -499,6 +505,12 @@ lpg_test! {
                 ctx.persistent_dir();
                 eprintln!("AFTER persistent_dir");
             }
+            "persistent-fail" => {
+                let dir = ctx.persistent_dir().to_path_buf();
+                std::fs::write(dir.join("evidence"), b"x").unwrap();
+                eprintln!("PERSISTENT {} DRAW {}", dir.display(), ctx.next_in(0..1_000_000u32));
+                panic!("fails on purpose in a persistent directory");
+            }
             "leak-thread" => {
                 std::thread::Builder::new()
                     .name("leaked".to_owned())
@@ -589,6 +601,61 @@ fn persistent_dir_without_a_lab_variable_skips() {
     assert!(!text.contains("AFTER persistent_dir"), "{text}");
 }
 
+/// rmp #98 (FINDING 1068): a test that called `persistent_dir()` prints a
+/// reproduce command that carries the lab variable it used, with its
+/// value; running that command (in an environment without the other lab
+/// variable) runs the test on the same directory and reproduces the
+/// failure instead of printing `SKIPPED persistent-storage`.
+#[test]
+fn a_failure_in_persistent_dir_reproduces_with_its_lab_variable() {
+    // A stand-in for a persistent lab directory: the test checks the
+    // reproduce command only, not durability.
+    let lab = super::graph_dir();
+    let lab_text = lab.path().to_str().unwrap().to_owned();
+    let vars = [
+        ("LPG_LAB_EXT4", OsStr::new("")),
+        ("LPG_LAB_XFS", OsStr::new(&lab_text)),
+    ];
+    let (ok, text) = lifecycle("persistent-fail", &vars);
+    assert!(!ok, "{text}");
+    let repro = lines(&text, "REPRODUCE WITH: ");
+    assert_eq!(repro.len(), 1, "{text}");
+    assert!(
+        repro[0].contains(&format!(
+            " LPG_LAB_XFS={lab_text} cargo nextest run -p lpg -- --exact "
+        )),
+        "{text}"
+    );
+    assert!(!repro[0].contains("LPG_LAB_EXT4"), "{text}");
+    let first = lines(&text, "PERSISTENT ");
+    assert_eq!(first.len(), 1, "{text}");
+    assert!(
+        first[0].starts_with(&format!("PERSISTENT {lab_text}/")),
+        "{text}"
+    );
+    // The dir was removed after the failure.
+    let dir = after(first[0], "PERSISTENT ").unwrap();
+    assert!(!Path::new(dir).exists(), "{text}");
+
+    // Re-run with exactly the variables of the reproduce command.
+    let seed = after(repro[0], "LPG_TEST_SEED=").unwrap();
+    let lab_value = after(repro[0], "LPG_LAB_XFS=").unwrap();
+    let again = [
+        ("LPG_LAB_EXT4", OsStr::new("")),
+        ("LPG_LAB_XFS", OsStr::new(lab_value)),
+        ("LPG_TEST_SEED", OsStr::new(seed)),
+    ];
+    let (ok, text2) = lifecycle("persistent-fail", &again);
+    assert!(!ok, "{text2}");
+    assert!(!text2.contains("SKIPPED"), "{text2}");
+    assert_eq!(lines(&text2, "PERSISTENT "), first, "{text2}");
+    assert_eq!(lines(&text2, "REPRODUCE WITH: "), repro, "{text2}");
+    assert!(
+        text2.contains("fails on purpose in a persistent directory"),
+        "{text2}"
+    );
+}
+
 /// A leaked thread, a leaked descriptor, a leaked database handle, a
 /// panicking spawned thread and a spill file left in `tmp/` each fail the
 /// test with their own message and a reproduce line.
@@ -654,6 +721,11 @@ fn values(envs: impl Iterator<Item = RandomEnv>) -> BTreeSet<String> {
         seen.insert(format!("runtime={}", e.runtime));
         seen.insert(format!("isolation={:?}", e.isolation));
         seen.insert(format!("concurrency={}", e.concurrency));
+        for w in Wrapper::ALL {
+            seen.insert(format!("{}={}", w.name(), e.wrappers.contains(&w)));
+        }
+        seen.insert(format!("asserting_ops={}", e.asserting_ops));
+        seen.insert(format!("cranky={:?}", e.cranky));
     }
     seen
 }
@@ -706,6 +778,14 @@ fn the_same_seed_gives_the_same_env_and_every_value_occurs_over_1000_seeds() {
     for n in [1, 2, 4, 16] {
         want.push(format!("concurrency={n}"));
     }
+    for on in [true, false] {
+        for w in Wrapper::ALL {
+            want.push(format!("{}={on}", w.name()));
+        }
+        want.push(format!("asserting_ops={on}"));
+    }
+    want.push("cranky=None".to_owned());
+    want.push(format!("cranky={:?}", Some(CRANKY_RATE)));
     for w in &want {
         assert!(seen.contains(w), "{w} never drawn in 1000 seeds: {seen:?}");
     }
@@ -747,6 +827,35 @@ fn overrides_pin_their_choice_and_appear_in_the_reproduce_command() {
             "{name}: {line}"
         );
     }
+    // A whole stack and the cranky rate pin too, in `NOTE: env` syntax.
+    let stack = "FaultStorage>AssertingStorage>HandleTrackingStorage>FsStorage";
+    let vars: HashMap<&str, &str> = [("LPG_TEST_STORAGE", stack), ("LPG_TEST_CRANKY", "0.05")]
+        .into_iter()
+        .collect();
+    let pinned = Config::from_vars(|n| vars.get(n).map(|v| (*v).to_owned())).unwrap();
+    for s in 0..1000 {
+        let e = RandomEnv::draw(s, 1, &pinned.overrides, None);
+        assert_eq!(e.stack(), stack);
+        assert_eq!(e.cranky, Some(0.05));
+    }
+    let line = reproduce_line("1:2", &pinned.shown, "m::t");
+    assert!(
+        line.contains(&format!(" LPG_TEST_STORAGE='{stack}' ")),
+        "{line}"
+    );
+    assert!(line.contains(" LPG_TEST_CRANKY=0.05 "), "{line}");
+    let off = Config::from_vars(|n| (n == "LPG_TEST_CRANKY").then(|| "0".to_owned())).unwrap();
+    assert!((0..1000).all(|s| RandomEnv::draw(s, 1, &off.overrides, None).cranky.is_none()));
+    // A bare base pins only the base; the wrappers are still drawn.
+    let base = Config::from_vars(|n| (n == "LPG_TEST_STORAGE").then(|| "NoFlush".to_owned()));
+    let base = base.unwrap();
+    let stacks: BTreeSet<String> = (0..1000)
+        .map(|s| RandomEnv::draw(s, 1, &base.overrides, None).stack())
+        .collect();
+    assert!(
+        stacks.len() > 1 && stacks.iter().all(|s| s.ends_with(">NoFlush")),
+        "{stacks:?}"
+    );
     // An async test's flavour wins over the pinned flavour; the pinned
     // worker count stays.
     let e = RandomEnv::draw(1, 1, &config.overrides, Some(Flavour::CurrentThread));
@@ -757,6 +866,14 @@ fn overrides_pin_their_choice_and_appear_in_the_reproduce_command() {
         ("LPG_TEST_TUNING", "commits=1"),
         ("LPG_TEST_RUNTIME", "multi_thread:0"),
         ("LPG_TEST_ISOLATION", "ReadCommitted"),
+        (
+            "LPG_TEST_STORAGE",
+            "FaultStorage>ExtrasStorage>AssertingStorage>NoFlush",
+        ),
+        ("LPG_TEST_STORAGE", "FaultStorage>Bogus>NoFlush"),
+        ("LPG_TEST_STORAGE", "FaultStorage"),
+        ("LPG_TEST_CRANKY", "2"),
+        ("LPG_TEST_CRANKY", "often"),
     ] {
         let e = Config::from_vars(|n| (n == name).then(|| value.to_owned())).unwrap_err();
         assert!(e.contains(name), "{e}");
@@ -774,6 +891,11 @@ fn suppressed_values_never_occur_over_1000_seeds() {
         Suppress::SpillQuota,
         Suppress::ExtremeCap,
         Suppress::ExtremeTuning,
+        Suppress::Wrapper(Wrapper::Asserting),
+        Suppress::Wrapper(Wrapper::Extras),
+        Suppress::Wrapper(Wrapper::HandleTracking),
+        Suppress::AssertingOperator,
+        Suppress::Cranky,
     ];
     let envs: Vec<RandomEnv> = (0..1000)
         .map(|s| {
@@ -793,6 +915,11 @@ fn suppressed_values_never_occur_over_1000_seeds() {
         assert!(e.tuning.checkpoint_commits != 1 && e.tuning.checkpoint_wal_bytes != 8192);
         assert!(e.tuning.checkpoint_interval.as_millis() != 10);
         assert!(e.tuning.gc_interval.as_millis() != 1);
+        assert!(
+            e.wrappers.is_empty() && !e.asserting_ops && e.cranky.is_none(),
+            "{e}"
+        );
+        assert_eq!(e.stack(), "FaultStorage>FsStorage");
         assert_eq!(e.concurrency, env_of(s).concurrency);
     }
     let mut e = env_of(0);
@@ -807,6 +934,9 @@ fn suppressed_values_never_occur_over_1000_seeds() {
 /// Creates a database through the factories, commits one node under the
 /// environment's isolation, closes, reopens, reads it back and closes.
 fn commit_close_reopen(ctx: &mut TestContext) {
+    // Its statements must succeed: the cranky accountant would refuse
+    // some of their reservations.
+    ctx.env().suppress(Suppress::Cranky);
     let rt = ctx.runtime();
     rt.block_on(async {
         let v = ctx.next_in(0..1_000_000i64);
@@ -895,4 +1025,192 @@ lpg_test! {
         let e = ctx.open_engine(&location);
         e.close().unwrap();
     }
+}
+
+// ---------------------------------------------------------------------
+// rmp #101 and #102: storage stacks, crashes, the cranky accountant.
+// ---------------------------------------------------------------------
+
+/// Creates a database through the factories, commits one node, stops the
+/// storage after its last call and crashes it in a seeded mode, reopens
+/// through the same stack, checks the integrity and reads the node back.
+fn commit_crash_reopen(ctx: &mut TestContext) {
+    ctx.env().suppress(Suppress::Cranky);
+    let rt = ctx.runtime();
+    rt.block_on(async {
+        let v = ctx.next_in(0..1_000_000i64);
+        let mode = match ctx.next_in(0..3u8) {
+            0 => crate::storage::fault::Crash::DropAll,
+            1 => crate::storage::fault::Crash::KeepRandom {
+                seed: ctx.next_in(0..u64::MAX),
+            },
+            _ => crate::storage::fault::Crash::Tear {
+                seed: ctx.next_in(0..u64::MAX),
+            },
+        };
+        let db = ctx.new_database().await;
+        let location = db.inner.location.clone();
+        let s = db.session(super::OWNER, None, None).await.unwrap();
+        let mut p = Parameters::new();
+        p.insert("v".to_owned(), Value::Int(v));
+        drop(s.execute("INSERT (:T {v: $v})", p).await.unwrap());
+        drop(s);
+        let storage = ctx.life.storages[&location].clone();
+        storage.crash_after(0);
+        // The close fails: every call of the storage fails from now on.
+        assert!(db.close().await.is_err());
+        storage.crash(mode).unwrap();
+        let db = ctx.open_database(&location).await;
+        let report = db.check_integrity().await.unwrap();
+        assert!(report.is_ok(), "{mode:?}: {:?}", report.problems);
+        let s = db.session(super::OWNER, None, None).await.unwrap();
+        let mut st = s
+            .execute("MATCH (n:T) RETURN n.v AS v", Parameters::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            st.next().await.unwrap(),
+            Some(vec![Value::Int(v)]),
+            "{mode:?}"
+        );
+        assert_eq!(st.next().await.unwrap(), None);
+        drop(st);
+        drop(s);
+        db.close().await.unwrap();
+    });
+}
+
+/// rmp #101: create, commit, crash, reopen and the integrity check pass
+/// under 200 seeds with random storage stacks; the committed node
+/// survives every crash mode. Both bases occur.
+#[test]
+fn a_database_commits_crashes_and_reopens_under_200_seeds_with_random_stacks() {
+    let mut config = Config::from_env().unwrap();
+    config.iters = config.iters.max(200);
+    let stacks = std::cell::RefCell::new(BTreeSet::new());
+    let out = run_with(
+        &Rc::new(config),
+        &path("a_database_commits_crashes_and_reopens_under_200_seeds_with_random_stacks"),
+        &[],
+        None,
+        |ctx| {
+            stacks.borrow_mut().insert(ctx.env().stack());
+            commit_crash_reopen(ctx);
+        },
+    );
+    assert_eq!(out, Outcome::Ran);
+    let stacks = stacks.into_inner();
+    assert!(
+        stacks.iter().any(|s| s.ends_with(">FsStorage")),
+        "{stacks:?}"
+    );
+    assert!(stacks.iter().any(|s| s.ends_with(">NoFlush")), "{stacks:?}");
+}
+
+/// Runs `text` with `params` as a statement of its own in `s` and reads
+/// all its rows.
+async fn statement(
+    s: &crate::api::Session,
+    text: &str,
+    params: Parameters,
+) -> Result<u64, crate::Error> {
+    let mut st = s.execute(text, params).await?;
+    let mut n = 0;
+    while st.next().await?.is_some() {
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// The mixed workload of the cranky self-test: inserts, sorts,
+/// aggregations, distinct, an `OPTIONAL MATCH`, a match-insert, a `SET`
+/// and an explicit transaction. Every statement either succeeds or fails
+/// with 51N72. Returns how many statements failed.
+async fn cranky_workload(s: &crate::api::Session, ctx: &mut TestContext) -> usize {
+    let allowed = |what: &str, r: Result<(), crate::Error>| match r {
+        Ok(()) => 0,
+        Err(e) if e.code() == "51N72" => 1,
+        Err(e) => panic!("{what}: neither success nor 51N72: {} {e}", e.code()),
+    };
+    let mut failed = 0;
+    for i in 0..ctx.at_least(10) {
+        let mut p = Parameters::new();
+        p.insert("k".to_owned(), Value::Int(i as i64));
+        let r = statement(s, "INSERT (:P {k: $k, s: 'x'})", p)
+            .await
+            .map(drop);
+        failed += allowed("insert", r);
+    }
+    for text in [
+        "MATCH (n:P) RETURN n.k AS k ORDER BY k DESC",
+        "MATCH (n:P) RETURN n.s AS s, count(*) AS c",
+        "MATCH (n:P) RETURN DISTINCT n.s AS s",
+        "MATCH (a:P), (b:P) WHERE a.k < b.k AND b.k < 3 INSERT (a)-[:R]->(b)",
+        "MATCH (a:P) OPTIONAL MATCH (a)-[:R]->(b:P) RETURN a.k AS a, b.k AS b",
+        "MATCH (n:P) WHERE n.k < 5 SET n.s = 'y'",
+        "MATCH (n:P) RETURN n.s AS s, sum(n.k) AS t ORDER BY s",
+    ] {
+        failed += allowed(text, statement(s, text, Parameters::new()).await.map(drop));
+    }
+    let explicit = async {
+        let tx = s.begin(TransactionOptions::default()).await?;
+        match tx.execute("INSERT (:P {k: -1})", Parameters::new()).await {
+            Ok(st) => drop(st),
+            Err(e) => {
+                // Dropping the handle would leave the failed transaction
+                // active in the session (`api::Transaction`).
+                tx.rollback().await?;
+                return Err(e);
+            }
+        }
+        tx.commit().await
+    };
+    failed += allowed("explicit transaction", explicit.await);
+    failed
+}
+
+/// rmp #102: with the cranky accountant at rate 0.05, over 100 seeds,
+/// every statement of a mixed workload either succeeds or fails with
+/// 51N72; afterwards (the accountant no longer cranky) the database
+/// accepts new transactions and passes the integrity check, and the
+/// end-of-test checks find its accountant at zero after the close.
+#[test]
+fn the_cranky_accountant_fails_statements_only_with_51n72_under_100_seeds() {
+    let mut config = Config::from_env().unwrap();
+    config.iters = config.iters.max(100);
+    config.overrides.cranky = Some(0.05);
+    let failures = std::cell::Cell::new(0usize);
+    let out = run_with(
+        &Rc::new(config),
+        &path("the_cranky_accountant_fails_statements_only_with_51n72_under_100_seeds"),
+        &[],
+        None,
+        |ctx| {
+            assert_eq!(ctx.env().cranky, Some(0.05));
+            assert!(
+                ctx.env().to_string().contains(" cranky=0.05"),
+                "{}",
+                ctx.env()
+            );
+            let rt = ctx.runtime();
+            rt.block_on(async {
+                let db = ctx.new_database().await;
+                let s = db.session(super::OWNER, None, None).await.unwrap();
+                failures.set(failures.get() + cranky_workload(&s, ctx).await);
+                db.engine_handle().core().accountant.set_cranky(None);
+                let n = statement(&s, "INSERT (:Q {v: 1})", Parameters::new()).await;
+                assert_eq!(n.unwrap(), 0);
+                let n = statement(&s, "MATCH (q:Q) RETURN q.v AS v", Parameters::new()).await;
+                assert_eq!(n.unwrap(), 1);
+                let report = db.check_integrity().await.unwrap();
+                assert!(report.is_ok(), "{:?}", report.problems);
+                drop(s);
+                db.close().await.unwrap();
+            });
+        },
+    );
+    assert_eq!(out, Outcome::Ran);
+    // The refusals did happen: a run where none failed tests nothing.
+    eprintln!("CRANKY {} statements failed with 51N72", failures.get());
+    assert!(failures.get() > 0, "no statement failed with 51N72");
 }

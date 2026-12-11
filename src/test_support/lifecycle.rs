@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use rand::rngs::ChaCha8Rng;
 
 use super::random::{Config, TestContext, format_seed};
+use super::storage::{HANDLE_LIMIT, Handles, Violations};
 use crate::storage::engine::Core;
 use crate::storage::fault::FaultStorage;
 use crate::storage::memory::MemoryAccountant;
@@ -69,6 +70,19 @@ pub(crate) struct Life {
     /// the same `FaultStorage`.
     pub(crate) storages: BTreeMap<PathBuf, Arc<FaultStorage>>,
     pub(crate) next_db: u32,
+    /// Storages made by `new_storage` so far.
+    pub(crate) next_storage: u32,
+    /// The contract violations of the run's [`AssertingStorage`]s.
+    ///
+    /// [`AssertingStorage`]: super::storage::AssertingStorage
+    pub(crate) violations: Arc<Violations>,
+    /// The open handles of the run's [`HandleTrackingStorage`]s.
+    ///
+    /// [`HandleTrackingStorage`]: super::storage::HandleTrackingStorage
+    pub(crate) handles: Arc<Handles>,
+    /// The lab variable and directory `persistent_dir` used, which the
+    /// reproduce command carries.
+    pub(crate) lab: Option<(&'static str, PathBuf)>,
     finished: bool,
 }
 
@@ -152,6 +166,10 @@ impl Life {
             engines: Vec::new(),
             storages: BTreeMap::new(),
             next_db: 0,
+            next_storage: 0,
+            violations: Arc::new(Violations::default()),
+            handles: Arc::new(Handles::new(HANDLE_LIMIT)),
+            lab: None,
             finished: false,
         }
     }
@@ -202,7 +220,9 @@ impl TestContext {
     /// A directory under `LPG_LAB_EXT4` or `LPG_LAB_XFS`, for a test that
     /// needs a real `fsync`; a seeded choice when both are set. Removed as
     /// [`TestContext::temp_dir`] is. Without either variable the test
-    /// prints `SKIPPED persistent-storage` and ends.
+    /// prints `SKIPPED persistent-storage` and ends. The variable used and
+    /// its value join the reproduce command, so that the command runs the
+    /// test on the same directory instead of skipping it.
     ///
     /// # Panics
     ///
@@ -214,9 +234,10 @@ impl TestContext {
                 skip("persistent-storage");
             }
             let mut rng = self.stream("persistent");
-            let lab = &labs[rand::RngExt::random_range(&mut rng, 0..labs.len())];
+            let (var, lab) = &labs[rand::RngExt::random_range(&mut rng, 0..labs.len())];
             let name = self.dir_name();
             self.life.persistent = Some(create_unique(lab, &name));
+            self.life.lab = Some((var, lab.clone()));
         }
         self.life.persistent.as_deref().expect("created above")
     }
@@ -243,10 +264,13 @@ impl TestContext {
 
     /// The end-of-test checks, in order; each fails the test with its own
     /// message: the spawned threads are joined and none panicked; no
-    /// framework database or engine is open; each framework engine's
-    /// accountant is at zero; no framework database's `tmp/` holds a spill
-    /// file; then the directories are removed; no thread the test started
-    /// is alive; no descriptor the test opened is open.
+    /// storage contract was violated (`AssertingStorage`); no framework
+    /// database or engine is open; each framework engine's accountant is
+    /// at zero; no framework database's `tmp/` holds a spill file; once the
+    /// framework has dropped its storages, no storage handle is open
+    /// (`HandleTrackingStorage`); then the directories are removed; no
+    /// thread the test started is alive; no descriptor the test opened is
+    /// open.
     ///
     /// # Panics
     ///
@@ -263,6 +287,12 @@ impl TestContext {
             panicked.is_empty(),
             "a thread spawned by the test panicked (seed {seed}): {}",
             panicked.join("; ")
+        );
+        let violations = self.life.violations.all();
+        assert!(
+            violations.is_empty(),
+            "a storage contract was violated during the test (seed {seed}):\n{}",
+            violations.join("\n")
         );
         for (location, open) in &self.life.databases {
             assert!(
@@ -312,6 +342,14 @@ impl TestContext {
         self.life.storages.clear();
         self.life.engines.clear();
         self.life.databases.clear();
+        let leaks = self.life.handles.leaks();
+        assert!(
+            leaks.is_empty(),
+            "storage handles opened by the test are still open at its end (seed {seed}): {} \
+             open:\n{}",
+            leaks.len(),
+            leaks.join("\n")
+        );
         self.life.remove_dirs(self.config.leave_temp);
         if let Some(before) = &self.life.threads {
             let deadline = Instant::now() + THREAD_GRACE;

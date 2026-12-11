@@ -44,6 +44,8 @@
 //!
 //! [TS-20]: ../../../../docs/technical-spec/query-engine.md
 
+#[cfg(test)]
+pub(crate) mod asserting;
 mod ops;
 pub(crate) mod profile;
 #[cfg(test)]
@@ -915,6 +917,22 @@ fn start(
     start_prepared(p, tx, session, profiling)
 }
 
+/// Whether the operators of a statement of `tx` are wrapped in
+/// `AssertingOperator`s (tests: the engine's switch, [`asserting`]).
+#[cfg(test)]
+fn asserting_ops(tx: &Transaction) -> bool {
+    tx.engine()
+        .core()
+        .asserting_ops
+        .load(crate::sync::atomic::Ordering::Relaxed)
+}
+
+/// Outside tests no operator is wrapped.
+#[cfg(not(test))]
+fn asserting_ops(_: &Transaction) -> bool {
+    false
+}
+
 /// The cursor of the prepared statement `p`.
 fn start_prepared(
     p: Prepared,
@@ -929,12 +947,13 @@ fn start_prepared(
         graph_types.push(graph_type_of(tx, g)?);
     }
     let mut profiler = profiling.then(profile::Profiler::default);
-    let root = ops::build(&p.plan.root, &mut profiler);
+    let asserting = asserting_ops(tx);
+    let root = ops::build(&p.plan.root, &mut profiler, asserting);
     let subs = p
         .plan
         .subs
         .iter()
-        .map(|s| Some(ops::build(s, &mut profiler)))
+        .map(|s| Some(ops::build(s, &mut profiler, asserting)))
         .collect();
     let st = State {
         width: p.plan.width,
