@@ -264,6 +264,14 @@ impl FreeList {
     /// lowest value a reader registered (`u64::MAX` if none), else the next
     /// reserved page of the data file. The caller initialises the page.
     ///
+    /// A page freed by the batch in progress is never taken again in it
+    /// (rmp #135): entries are taken in the order they were listed, so once
+    /// the next entry is one, the reserve serves the rest of the batch. A
+    /// batch thus copies only pages that existed before it, which the
+    /// proven copy bound counts ([`crate::storage::btree::Store::batch_bounds`]);
+    /// LMDB reuses within a transaction only pages it already holds a
+    /// dirty copy of (R-LMDB `libraries/liblmdb/mdb.c:2406-2433`).
+    ///
     /// # Errors
     ///
     /// [`Error::Corruption`] for a malformed head trunk or an entry outside
@@ -296,7 +304,7 @@ impl FreeList {
                     pw.header_changed();
                     return Ok(head);
                 }
-                Some(p) if f.max_batch <= fence => {
+                Some(p) if f.max_batch <= fence && !pw.freed_in_batch(p) => {
                     if p == 0 || p >= page_count || self.now.pages == 0 {
                         return Err(corrupt_trunk(
                             head,

@@ -368,21 +368,23 @@ fn large_commit_crashes_give_all_or_nothing_and_the_reapply_is_idempotent() {
             *e.core().large_crash.lock().unwrap() = Some(LargeCrash::Apply(u64::MAX));
             crash_tx(&e, l, m, &old).unwrap();
             let calls = f.points() - before;
-            let mut b = 0;
-            for k in 1.. {
+            // The dry run's internal batches (rmp #135: batches are halved
+            // to the reserve, so there can be many); a crash after the
+            // last one fails the commit, one more is never reached.
+            let b = e.core().large_batches.load(Ordering::Relaxed);
+            for (k, fails) in [(b, true), (b + 1, false)] {
                 let (_d, _f, e, l, m, old) = fresh();
                 *e.core().large_crash.lock().unwrap() = Some(LargeCrash::Apply(k));
-                if crash_tx(&e, l, m, &old).is_ok() {
-                    b = k - 1;
-                    break;
-                }
-                if k > 64 {
-                    break;
-                }
+                assert_eq!(
+                    crash_tx(&e, l, m, &old).is_err(),
+                    fails,
+                    "Apply({k}) of {b}"
+                );
             }
             (calls, b)
         };
         assert!(batches >= 3, "precondition: {batches} internal batches");
+        println!("{batches} internal batches, {calls} storage calls");
         let modes = |rng: &mut StdRng| match rng.random_range(0..3) {
             0 => Crash::DropAll,
             1 => Crash::KeepRandom { seed: rng.random() },
@@ -638,8 +640,11 @@ fn the_l1_bound_holds_the_pages_of_any_internal_batch() {
 }
 
 /// rmp #87 AC 10 (from #81): deleting a node of degree 10⁵ succeeds under a
-/// 4 MiB cap, smaller than its adjacency (2 × 10⁵ entries, more than 8 MiB
-/// of keys): the write set spills and the commit takes the large path.
+/// 4 MiB cap, smaller than its adjacency (2 × 10⁵ entries of 33 bytes,
+/// 6.6 MB): the write set spills and the commit takes the large path. Its
+/// apply's reserve (rmp #135: 78 copy pages and a 150-page frame credit)
+/// fits because the commit gives its 2.2 MB read set back after
+/// validating it.
 #[test]
 fn deleting_a_node_of_degree_ten_to_the_fifth_succeeds_under_a_small_cap() {
     use crate::storage::btree::Keys;
@@ -765,11 +770,11 @@ fn the_write_set_heap_stays_within_its_charge_over_1_to_8_runs() {
 /// batches under the large commit's condition: a stamped tree with keys up
 /// to 1 000 bytes and values from empty to several overflow pages, puts
 /// and deletes, new and existing keys; an unstamped tree with inline
-/// values. Each single write's bound is at most [`copy_cap`] at
-/// [`height_cap`] of the data file, the per-batch reserve of the apply.
+/// values. Each single write's bound is at most [`copy_cap`] at the
+/// greatest tree height now, the per-batch reserve of the apply (rmp #135).
 #[test]
 fn the_copy_bound_holds_the_page_copies_of_any_internal_batch() {
-    use crate::storage::btree::{copy_cap, height_cap};
+    use crate::storage::btree::copy_cap;
     let seed = crate::test_support::seed();
     let mut rng = StdRng::seed_from_u64(seed ^ 0x130);
     let (mut worst, mut most, mut cases) = (0f64, 0u64, 0);
@@ -843,7 +848,12 @@ fn the_copy_bound_holds_the_page_copies_of_any_internal_batch() {
             })
             .collect();
         let bound = store.copy_bound(&writes, 0).unwrap();
-        let height = height_cap(e.core().data.page_count());
+        let garbage = store.trees.garbage().expect("a garbage tree");
+        let height = [trees[0], trees[1], garbage]
+            .iter()
+            .map(|t| store.tree_height(*t).unwrap())
+            .max()
+            .unwrap();
         for w in &writes {
             let one = store.copy_bound(std::slice::from_ref(w), 0).unwrap();
             let longest = w.value.map_or(0, <[u8]>::len);
@@ -868,4 +878,458 @@ fn the_copy_bound_holds_the_page_copies_of_any_internal_batch() {
         drop(st);
     }
     println!("{cases} cases: most page copies {most}, largest copies / bound = {worst:.3}");
+}
+
+/// The measured effects of one unlogged [`Store::apply_logical`] batch of
+/// the bound tests (rmp #135).
+struct Measured {
+    /// Page copies.
+    copies: u64,
+    /// Pages taken: the data file's growth (the free list is empty or
+    /// never reused in the batch).
+    taken: u64,
+    /// Per tree: leaf changes and removals of a child.
+    per_tree: BTreeMap<u64, (u64, u64)>,
+    /// Pages the batch freed and took again.
+    reused: u64,
+}
+
+/// Applies `writes` as one unlogged batch at `ts` and measures it.
+fn measure_batch(e: &Engine, writes: &[Write<'_>], ts: u64) -> Measured {
+    use crate::storage::btree::measured;
+    let store = e.store();
+    let mut st = store.lock();
+    let calls = &e.core().pool.copy_calls;
+    let before = (calls.load(Ordering::SeqCst), e.core().data.page_count());
+    measured::take();
+    measured::take_reused();
+    store.apply_logical(&mut st, None, &[], writes, ts).unwrap();
+    Measured {
+        copies: calls.load(Ordering::SeqCst) - before.0,
+        taken: e.core().data.page_count() - before.1,
+        per_tree: measured::take(),
+        reused: measured::take_reused(),
+    }
+}
+
+/// rmp #135 AC 3/4: over random batches with puts, stamped deletes,
+/// unstamped deletes that empty leaves, and puts and deletes over
+/// delete-stamped entries (whose garbage entries the batch removes), every
+/// measured effect stays within its proven bound
+/// ([`Store::batch_bounds`]): leaf changes and removals per tree within
+/// [`LeafChanges`], each tree's height within its measured height plus
+/// [`root_splits_cap`], page copies within C, pages taken within B, both
+/// together within the frame bound F, and no page freed and taken again.
+/// Each single write's bounds are within [`copy_cap`] and [`frame_cap`]
+/// at the greatest height now.
+#[test]
+fn the_batch_bounds_hold_over_random_batches_with_deletes() {
+    use crate::storage::btree::{copy_cap, frame_cap, root_splits_cap};
+    let seed = crate::test_support::seed();
+    let mut rng = StdRng::seed_from_u64(seed ^ 0x135);
+    let (mut worst_c, mut worst_b, mut removals, mut garbage_changes) = (0f64, 0f64, 0, 0);
+    let mut grew = 0;
+    for case in 0..48 {
+        let (_d, e) = db();
+        pause_gc(&e);
+        let trees = e.create_trees(2).unwrap();
+        let (stamped, plain) = (trees[0], trees[1]);
+        let long = rng.random_bool(0.3);
+        let key = |rng: &mut StdRng| -> Vec<u8> {
+            let len = match rng.random_range(0..4) {
+                0 if long => MAX_STAMPED_KEY,
+                1 => rng.random_range(8..200),
+                _ => 8,
+            };
+            (0..len).map(|_| rng.random_range(0..4u8)).collect()
+        };
+        let value = |rng: &mut StdRng, t: Tree| -> Vec<u8> {
+            let len = match (t == stamped, rng.random_range(0..6)) {
+                (true, 0) => rng.random_range(0..40_000),
+                (true, 1) => rng.random_range(0..3000),
+                _ => rng.random_range(0..100),
+            };
+            vec![rng.random::<u8>(); len]
+        };
+        // A random committed base: stamped entries, some of them then
+        // delete-stamped, and unstamped inline ones.
+        let mut existing: Vec<(Tree, Vec<u8>)> = Vec::new();
+        for _ in 0..rng.random_range(1..5) {
+            let kvs: Vec<(Tree, Vec<u8>, Vec<u8>)> = (0..rng.random_range(1..200))
+                .map(|_| {
+                    let t = trees[rng.random_range(0..2)];
+                    (t, key(&mut rng), value(&mut rng, t))
+                })
+                .collect();
+            let batch: Vec<Write<'_>> = kvs
+                .iter()
+                .map(|(t, k, v)| Write {
+                    tree: *t,
+                    key: k,
+                    value: Some(v),
+                    stamp: u64::from(*t == stamped),
+                })
+                .collect();
+            e.commit(&batch, Default::default()).unwrap();
+            existing.extend(kvs.into_iter().map(|(t, k, _)| (t, k)));
+        }
+        existing.sort_by(|a, b| (a.0.id(), &a.1).cmp(&(b.0.id(), &b.1)));
+        existing.dedup_by(|a, b| a.0.id() == b.0.id() && a.1 == b.1);
+        let dead: Vec<Write<'_>> = existing
+            .iter()
+            .filter(|(t, _)| *t == stamped)
+            .filter(|_| rng.random_bool(0.5))
+            .map(|(t, k)| Write {
+                tree: *t,
+                key: k,
+                value: None,
+                stamp: 2,
+            })
+            .collect();
+        if !dead.is_empty() {
+            e.commit(&dead, Default::default()).unwrap();
+        }
+        let store = e.store();
+        let ts = (store.lock().log_ref().counters.commit_ts + 1).max(3);
+        // The batch: a run of unstamped deletes over consecutive keys, so
+        // that leaves empty, then random writes.
+        let mut ops: BTreeMap<(u64, Vec<u8>), BatchOp> = BTreeMap::new();
+        let plain_keys: Vec<&(Tree, Vec<u8>)> =
+            existing.iter().filter(|(t, _)| *t == plain).collect();
+        if !plain_keys.is_empty() && rng.random_bool(0.5) {
+            let from = rng.random_range(0..plain_keys.len());
+            for (t, k) in plain_keys.iter().skip(from).take(rng.random_range(1..400)) {
+                ops.insert((t.id(), k.clone()), (*t, None, 0));
+            }
+        }
+        let n = rng.random_range(1..=48);
+        for _ in 0..n {
+            let (t, k) = if !existing.is_empty() && rng.random_bool(0.6) {
+                existing[rng.random_range(0..existing.len())].clone()
+            } else {
+                (trees[rng.random_range(0..2)], key(&mut rng))
+            };
+            let stamp = if t == stamped { ts } else { 0 };
+            let v = rng.random_bool(0.7).then(|| value(&mut rng, t));
+            ops.insert((t.id(), k), (t, v, stamp));
+        }
+        let writes: Vec<Write<'_>> = ops
+            .iter()
+            .map(|((_, k), (t, v, s))| Write {
+                tree: *t,
+                key: k,
+                value: v.as_deref(),
+                stamp: *s,
+            })
+            .collect();
+        let garbage = store.trees.garbage().expect("a garbage tree");
+        let all = [stamped, plain, garbage];
+        let heights: Vec<u64> = all.iter().map(|t| store.tree_height(*t).unwrap()).collect();
+        let height = *heights.iter().max().unwrap();
+        let b = store.batch_bounds(&writes, 0).unwrap();
+        let counted = store.leaf_changes(&writes, 0);
+        for w in &writes {
+            let one = store.batch_bounds(std::slice::from_ref(w), 0).unwrap();
+            let longest = w.value.map_or(0, <[u8]>::len);
+            assert!(
+                one.copies <= copy_cap(height, 0, longest)
+                    && one.frames <= frame_cap(height, 0, longest),
+                "seed {seed} case {case}: one write's bounds {one:?} above the caps"
+            );
+        }
+        let m = measure_batch(&e, &writes, ts);
+        let what = format!("seed {seed} case {case}, {} writes", writes.len());
+        for (t, h) in all.iter().zip(&heights) {
+            let (changes, removed) = m.per_tree.get(&t.id()).copied().unwrap_or_default();
+            let (c, r) = counted.of(t.id());
+            assert!(
+                changes <= c && removed <= r,
+                "{what}: tree {}: measured ({changes}, {removed}) above counted ({c}, {r})",
+                t.id()
+            );
+            let after = store.tree_height(*t).unwrap();
+            assert!(
+                after <= h + root_splits_cap(*h, c),
+                "{what}: tree {} grew from {h} to {after} with {c} leaf changes",
+                t.id()
+            );
+            grew += u64::from(after > *h);
+            removals += removed;
+        }
+        garbage_changes += m.per_tree.get(&garbage.id()).map_or(0, |x| x.0);
+        assert_eq!(m.reused, 0, "{what}: a freed page was taken again");
+        assert!(
+            m.copies <= b.copies,
+            "{what}: {} copies, bound {b:?}",
+            m.copies
+        );
+        assert!(
+            m.taken <= b.pages,
+            "{what}: {} pages taken, bound {b:?}",
+            m.taken
+        );
+        assert!(
+            m.copies + m.taken <= b.frames,
+            "{what}: {} pages held, bound {b:?}",
+            m.copies + m.taken
+        );
+        worst_c = worst_c.max(m.copies as f64 / b.copies as f64);
+        worst_b = worst_b.max(m.taken as f64 / b.pages.max(1) as f64);
+    }
+    println!(
+        "48 cases: largest copies / C = {worst_c:.3}, pages / B = {worst_b:.3}; \
+         {removals} removals, {garbage_changes} garbage leaf changes, {grew} trees grew"
+    );
+    assert!(
+        removals > 0,
+        "no batch removed a page: the delete paths were not exercised"
+    );
+    assert!(garbage_changes > 0, "no batch changed the garbage tree");
+}
+
+/// rmp #135 (FINDING 956, defect 1): a stamped put over a delete-stamped
+/// entry makes two leaf changes in the garbage tree (the old delete
+/// stamp's entry goes, the version entry's comes), and so does a stamped
+/// delete over one; [`LeafChanges`] counts both, where the bounds of #87
+/// and #130 counted one.
+#[test]
+fn stamped_writes_over_delete_stamped_entries_make_two_garbage_changes() {
+    let (_d, e) = db();
+    pause_gc(&e);
+    let t = e.create_trees(1).unwrap()[0];
+    let keys: Vec<Vec<u8>> = (0..40u32).map(|i| i.to_be_bytes().to_vec()).collect();
+    let put = |stamp, v: Option<&'static [u8]>| -> Vec<Write<'_>> {
+        keys.iter()
+            .map(|k| Write {
+                tree: t,
+                key: k,
+                value: v,
+                stamp,
+            })
+            .collect()
+    };
+    e.commit(&put(1, Some(b"v")), Default::default()).unwrap();
+    e.commit(&put(2, None), Default::default()).unwrap();
+    let store = e.store();
+    let garbage = store.trees.garbage().unwrap();
+    for (half, v) in [(0, Some(&b"w"[..])), (1, None)] {
+        let ts = 10 + half;
+        let writes: Vec<Write<'_>> = put(ts, v)
+            .into_iter()
+            .skip(half as usize * 20)
+            .take(20)
+            .collect();
+        let counted = store.leaf_changes(&writes, 0).of(garbage.id());
+        let m = measure_batch(&e, &writes, ts);
+        let (changes, removed) = m.per_tree[&garbage.id()];
+        assert_eq!(changes, 40, "{v:?}: 20 writes, two garbage changes each");
+        assert_eq!(counted.0, 40, "{v:?}: counted");
+        assert!(removed <= counted.1);
+    }
+}
+
+/// rmp #135 (FINDING 956, defect 2): the internal `garbage_delete`s of
+/// stamped deletes over delete-stamped entries empty garbage leaves and
+/// free them; the page bound counts them as removing deletes, and the
+/// pages taken and copies stay within the bounds.
+#[test]
+fn internal_garbage_deletes_stay_within_the_page_bound() {
+    let (_d, e) = db();
+    pause_gc(&e);
+    let t = e.create_trees(1).unwrap()[0];
+    let keys: Vec<Vec<u8>> = (0..1500u32)
+        .map(|i| {
+            let mut k = vec![7u8; 200];
+            k.extend_from_slice(&i.to_be_bytes());
+            k
+        })
+        .collect();
+    let all = |stamp, v: Option<&'static [u8]>| -> Vec<Write<'_>> {
+        keys.iter()
+            .map(|k| Write {
+                tree: t,
+                key: k,
+                value: v,
+                stamp,
+            })
+            .collect()
+    };
+    e.commit(&all(1, Some(b"v")), Default::default()).unwrap();
+    e.commit(&all(2, None), Default::default()).unwrap();
+    let store = e.store();
+    let garbage = store.trees.garbage().unwrap();
+    // Stamped deletes over the delete-stamped entries: each removes the
+    // old stamp's garbage entry, at the left of the garbage tree, and adds
+    // one at the right, so the left leaves empty. (A put would add its
+    // version entry's garbage entry next to the one it removes.)
+    let writes = all(10, None);
+    let b = store.batch_bounds(&writes, 0).unwrap();
+    let counted = store.leaf_changes(&writes, 0).of(garbage.id());
+    let m = measure_batch(&e, &writes, 10);
+    let (_, removed) = m.per_tree[&garbage.id()];
+    assert!(removed > 0, "no garbage leaf was freed");
+    assert!(
+        removed <= counted.1,
+        "{removed} removals, counted {}",
+        counted.1
+    );
+    assert!(m.taken <= b.pages, "{} pages taken, bound {b:?}", m.taken);
+    assert!(m.copies <= b.copies, "{} copies, bound {b:?}", m.copies);
+    assert_eq!(m.reused, 0);
+    println!(
+        "{removed} garbage removals, {} pages taken, bounds {b:?}",
+        m.taken
+    );
+}
+
+/// rmp #135 (FINDING 956, defect 3): with no reader registered, a batch
+/// that empties leaves and then needs pages does not take back a page it
+/// freed (which it would have had to copy, beyond the copy bound's case
+/// (4)); the pages come from the reserve, and copies stay within C.
+#[test]
+fn a_batch_never_takes_again_a_page_it_freed() {
+    let (_d, e) = db();
+    pause_gc(&e);
+    let t = e.create_trees(1).unwrap()[0];
+    let old: Vec<Vec<u8>> = (0..2000u32)
+        .map(|i| format!("a{i:06}").into_bytes())
+        .collect();
+    let new: Vec<Vec<u8>> = (0..1500u32)
+        .map(|i| format!("b{i:06}").into_bytes())
+        .collect();
+    let value = vec![5u8; 900];
+    let base: Vec<Write<'_>> = old
+        .iter()
+        .map(|k| Write {
+            tree: t,
+            key: k,
+            value: Some(&value),
+            stamp: 0,
+        })
+        .collect();
+    e.commit(&base, Default::default()).unwrap();
+    let mut writes: Vec<Write<'_>> = old[..1900]
+        .iter()
+        .map(|k| Write {
+            tree: t,
+            key: k,
+            value: None,
+            stamp: 0,
+        })
+        .collect();
+    writes.extend(new.iter().map(|k| Write {
+        tree: t,
+        key: k,
+        value: Some(&value),
+        stamp: 0,
+    }));
+    let store = e.store();
+    let b = store.batch_bounds(&writes, 0).unwrap();
+    let m = measure_batch(&e, &writes, 1);
+    let (_, removed) = m.per_tree[&t.id()];
+    assert!(removed > 0, "no leaf was freed");
+    assert_eq!(m.reused, 0, "a freed page was taken again");
+    assert!(m.copies <= b.copies, "{} copies, bound {b:?}", m.copies);
+    assert!(m.taken <= b.pages, "{} pages taken, bound {b:?}", m.taken);
+}
+
+/// rmp #130, #135 (AC 1): a large commit never fails after its commit
+/// point for lack of memory. A transaction updating 400 nodes spills
+/// (16 KiB quota), gives its write set's memory back as its commit would,
+/// and commits on the large path with every byte of the cap held but
+/// `free`, for `free` from 0 to 1.5 MiB in steps of 16 KiB (the reserve of
+/// its apply, measured: about 1 MiB), so that the shortage falls on each
+/// reservation in turn, the frame credit included. Each commit either fails with the
+/// memory-limit error (51N72) and changes nothing, or commits every node;
+/// the database stays usable and its integrity check passes every time.
+#[test]
+fn a_starved_large_commit_fails_before_its_commit_point_or_completes() {
+    const N: usize = 400;
+    let (_d, e) = db_with_cap(4 << 20);
+    pause_gc(&e);
+    crate::test_support::drop_default_lookups(&e);
+    let l = e.token(TokenKind::Label, "S").unwrap();
+    let p = e.token(TokenKind::PropertyKey, "p").unwrap();
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let g = graph(&mut tx);
+    let ids: Vec<u64> = (0..N)
+        .map(|_| tx.create_node(&g, &[l], &[(p, Value::Int(0))]).unwrap())
+        .collect();
+    tx.commit().unwrap();
+    let value_of = |e: &Engine| -> Vec<Value> {
+        labelled(e, l)
+            .into_values()
+            .map(|props| props.into_iter().find(|(k, _)| *k == p).unwrap().1)
+            .collect()
+    };
+    let (mut failed, mut committed, mut round) = (0, 0, 0i64);
+    for free in (0..=1536u64 << 10).step_by(16 << 10) {
+        round += 1;
+        let tx = with_quota(16 << 10, || {
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            let g = graph(&mut tx);
+            for &n in &ids {
+                tx.set_property(&g, n, p, Value::Int(round)).unwrap();
+            }
+            assert!(tx.writes.spilled());
+            // What the commit gives back first, given back now, so that
+            // the hog below also holds it.
+            tx.release_write_set_memory().unwrap();
+            tx
+        });
+        let before = value_of(&e);
+        e.checkpoint().unwrap();
+        let mut hog = Vec::new();
+        while let Ok(r) = e.pool().reserve(8192) {
+            hog.push(r);
+        }
+        let mut give = free;
+        while give > 0 && !hog.is_empty() {
+            let r = hog.last_mut().unwrap();
+            let k = give.min(r.bytes());
+            r.shrink(k);
+            give -= k;
+            if r.bytes() == 0 {
+                hog.pop();
+            }
+        }
+        let r = tx.commit();
+        drop(hog);
+        assert!(
+            !e.core().health.is_unusable(),
+            "free {free}: unusable after {r:?}"
+        );
+        match r {
+            Ok(_) => {
+                committed += 1;
+                assert!(
+                    value_of(&e).iter().all(|v| *v == Value::Int(round)),
+                    "free {free}"
+                );
+            }
+            Err(Error::MemoryLimit { .. }) => {
+                failed += 1;
+                assert_eq!(
+                    value_of(&e),
+                    before,
+                    "free {free}: a failed commit changed data"
+                );
+            }
+            Err(x) => panic!("free {free}: {x:?}"),
+        }
+        let problems = e.check_integrity().unwrap();
+        assert!(problems.is_empty(), "free {free}: {problems:?}");
+    }
+    println!(
+        "starved large commits: {failed} failed cleanly, {committed} committed; \
+         reserve (height, copies, frames, free before) {:?}, retried batches {}, frames grown from the credit {}",
+        e.core().last_reserve.lock().unwrap(),
+        e.core().large_retries.load(Ordering::Relaxed),
+        e.pool().counts.credit_grows.load(Ordering::Relaxed)
+    );
+    assert!(committed > 0, "no starved commit completed");
+    assert!(
+        e.core().large_commits.load(Ordering::Relaxed) >= committed,
+        "the commits took the small path"
+    );
 }

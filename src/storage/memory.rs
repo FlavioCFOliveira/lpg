@@ -294,6 +294,17 @@ impl Reservation {
         ok
     }
 
+    /// Ends the guard without releasing its bytes: they stay charged to
+    /// the accountant, and whoever takes them over gives them back with
+    /// [`MemoryAccountant::release`] (a pool frame grown from a credit,
+    /// rmp #135). Returns the bytes.
+    pub(crate) fn into_charge(mut self) -> u64 {
+        let bytes = std::mem::take(&mut self.bytes);
+        #[cfg(test)]
+        self.accountant.unguard(bytes);
+        bytes
+    }
+
     /// Takes over the bytes of `other`, a reservation from the same
     /// accountant, so that one guard releases both.
     pub(crate) fn absorb(&mut self, mut other: Reservation) {

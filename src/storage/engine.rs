@@ -292,6 +292,18 @@ pub(crate) struct Core {
     /// Tests only: commits on the large path (TS-16 Large path).
     #[cfg(test)]
     pub(crate) large_commits: AtomicU64,
+    /// Tests only: internal batches of a large commit's apply tried again
+    /// after a memory refusal (rmp #135).
+    #[cfg(test)]
+    pub(crate) large_retries: AtomicU64,
+    /// Tests only: internal batches of the last large commit's apply.
+    #[cfg(test)]
+    pub(crate) large_batches: AtomicU64,
+    /// Tests only: the last large commit's reserve: height bound, copy
+    /// pages, frame pages, and the bytes free under the cap before it
+    /// (rmp #135).
+    #[cfg(test)]
+    pub(crate) last_reserve: crate::sync::Mutex<Option<(u64, u64, u64, u64)>>,
     /// Tests only: a small-path commit refused memory fails instead of
     /// being retried on the large path, so a test sees its undo.
     #[cfg(test)]
@@ -834,6 +846,12 @@ impl Engine {
             latched_misses: AtomicU64::new(0),
             #[cfg(test)]
             large_commits: AtomicU64::new(0),
+            #[cfg(test)]
+            large_retries: AtomicU64::new(0),
+            #[cfg(test)]
+            large_batches: AtomicU64::new(0),
+            #[cfg(test)]
+            last_reserve: crate::sync::Mutex::new(None),
             #[cfg(test)]
             no_large_retry: crate::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]

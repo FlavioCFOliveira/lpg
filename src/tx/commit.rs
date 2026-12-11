@@ -68,8 +68,8 @@ use crate::index::{Derived, PLACEHOLDER_TS};
 use crate::obs::names::transactions::{COMMIT_LATENCY, COMMITTED, FAILED_COMMITS};
 use crate::storage::btree::bulk::{Built, Install};
 use crate::storage::btree::{
-    CommitLatch, DIRECTORY, GARBAGE_PREFIX, Keys, MAX_KEY, NewTree, Store, Tree, Write, WriteState,
-    copy_cap, dropped_directory_entry, garbage_key, height_cap,
+    CommitLatch, DIRECTORY, GARBAGE_PREFIX, Keys, LeafChanges, MAX_KEY, NewTree, Store, Tree,
+    Write, WriteState, copy_cap, dropped_directory_entry, frame_cap, garbage_key,
 };
 use crate::storage::engine::Engine;
 use crate::storage::error::{Error, Result};
@@ -695,7 +695,7 @@ impl Engine {
     ///
     /// Before the commit point, as [`Engine::commit_transaction`], with
     /// nothing applied; after it, any error, with the database unusable.
-    fn commit_large(&self, tx: &Transaction) -> Result<u64> {
+    fn commit_large(&self, tx: &mut Transaction) -> Result<u64> {
         let core = self.core();
         core.health.check()?;
         let store = core.store();
@@ -710,6 +710,14 @@ impl Engine {
         if tx.isolation == Isolation::Serializable {
             core.mvcc.committed.validate(tx.snapshot, &tx.reads)?;
         }
+        // The read set is not used after its validation: its memory goes
+        // back before the derivation and the apply's reserve (rmp #135).
+        // Later committers validate their reads against this commit's
+        // write keys, never against its reads (backward validation, Kung
+        // and Robinson, ACM TODS 6(2), 1981); a failed commit ends the
+        // transaction, so no later validation sees the emptied set.
+        tx.reads = super::conflict::ReadSet::default();
+        let tx = &*tx;
         // L3.
         let mut d = Derived::spilling(
             &core.pool,
@@ -736,19 +744,23 @@ impl Engine {
         // after it would leave the database unusable (rmp #130).
         let derived = d.spill.as_ref().map_or(0, |s| s.cursor_bytes());
         let cursors = core.pool.reserve(tx.writes.cursor_bytes().max(derived))?;
-        // The page copies of one internal batch of L5, reserved before the
-        // commit point for the same reason (`copy_reserve`).
-        let (copies, copy_pages) = copy_reserve(core, tx, &d, estimate)?;
-        st.set_copy_reserve(Some(copies));
+        // The page copies and the frames of one internal batch of L5,
+        // reserved before the commit point for the same reason
+        // (`apply_reserve`).
+        let reserved = apply_reserve(core, &store, tx, &d, ts)?;
+        let limits = (reserved.copy_pages, reserved.frame_pages);
+        st.set_copy_reserve(Some(reserved.copies));
+        core.pool.set_frame_credit(Some(reserved.frames));
         // L4.
         let logged = self.log_large(&mut st, tx, &d, ts, &effects, &mut ranges);
         if let Err(e) = logged {
             st.set_copy_reserve(None);
+            core.pool.set_frame_credit(None);
             return Err(e);
         }
         // L5 and `L_DONE`.
         let r = self
-            .apply_large(&mut st, tx, &d, ts, copy_pages)
+            .apply_large(&mut st, tx, &d, ts, limits)
             .and_then(|()| {
                 crash!(core, LargeCrash::BeforeDone)?;
                 append(&core.wal, &mut st.log().group, &Encoded::l_done(ts))?;
@@ -759,6 +771,7 @@ impl Engine {
             });
         drop(cursors);
         st.set_copy_reserve(None);
+        core.pool.set_frame_credit(None);
         if let Err(e) = r {
             return Err(core.health.fail(e));
         }
@@ -864,11 +877,11 @@ impl Engine {
         tx: &Transaction,
         d: &Derived<'_>,
         ts: u64,
-        copy_pages: u64,
+        (copy_pages, frame_pages): (u64, u64),
     ) -> Result<()> {
         let core = self.core();
         let mut b = LogicalBatches::new(tx.created.clone(), ts);
-        b.copy_pages = Some(copy_pages);
+        b.limits = Some((copy_pages, frame_pages));
         let mut c = tx.writes.cursor_all_uncharged()?;
         while let Some((id, key, value)) = c.next()? {
             let tree = tx
@@ -899,7 +912,11 @@ impl Engine {
             b.push(core, st, tree, key, value, stamp)?;
         }
         drop(c);
-        b.flush(core, st)
+        b.flush(core, st)?;
+        #[cfg(test)]
+        core.large_batches
+            .store(b.batches, crate::sync::atomic::Ordering::Relaxed);
+        Ok(())
     }
 }
 
@@ -1047,10 +1064,12 @@ struct LogicalBatches {
     ops: Vec<LogicalOp>,
     ts: u64,
     batches: u64,
-    /// The page copies reserved for one batch, if the caller reserved them
-    /// ([`copy_reserve`]): a batch whose copy bound passes them is split,
-    /// down to one write, whose bound never does (rmp #130).
-    copy_pages: Option<u64>,
+    /// The page copies and the frames reserved for one batch, if the
+    /// caller reserved them ([`apply_reserve`]): a batch whose copy or
+    /// frame bound passes them is split, down to one write, whose bounds
+    /// never do (rmp #130, #135); a batch refused memory is tried once more
+    /// after the open group is made durable.
+    limits: Option<(u64, u64)>,
 }
 
 impl LogicalBatches {
@@ -1061,7 +1080,7 @@ impl LogicalBatches {
             ops: Vec::with_capacity(LARGE_BATCH),
             ts,
             batches: 0,
-            copy_pages: None,
+            limits: None,
         }
     }
 
@@ -1098,7 +1117,7 @@ impl LogicalBatches {
         }
         let ops = std::mem::take(&mut self.ops);
         let creates = std::mem::take(&mut self.creates);
-        self.apply(core, st, &ops, creates)?;
+        self.apply(core, st, &ops, &creates)?;
         self.ops = ops;
         self.ops.clear();
         Ok(())
@@ -1106,13 +1125,14 @@ impl LogicalBatches {
 
     /// Applies `ops`, creating `creates` first, as one internal batch after
     /// making the reserve of unused pages cover its bound; or, if its copy
-    /// bound passes the reserved copies, as two halves, each the same way.
+    /// or frame bound passes the reserved ones, as two halves, each the
+    /// same way.
     fn apply(
         &mut self,
         core: &crate::storage::engine::Core,
         st: &mut CommitLatch<'_>,
         ops: &[LogicalOp],
-        creates: Vec<NewTree>,
+        creates: &[NewTree],
     ) -> Result<()> {
         let store = core.store();
         let writes: Vec<Write<'_>> = ops
@@ -1124,26 +1144,35 @@ impl LogicalBatches {
                 stamp: *stamp,
             })
             .collect();
-        if let Some(cap) = self.copy_pages
+        let reserved = self.limits.is_some();
+        if let Some((copies, frames)) = self.limits
             && ops.len() > 1
-            && store.copy_bound(&writes, creates.len())? > cap
         {
-            // Its page copies could pass the reserved ones.
-            drop(writes);
-            let (first, second) = ops.split_at(ops.len() / 2);
-            self.apply(core, st, first, creates)?;
-            return self.apply(core, st, second, Vec::new());
+            let b = retrying(reserved, core, st, |_| {
+                store.batch_bounds(&writes, creates.len())
+            })?;
+            if b.copies > copies || b.frames > frames {
+                // Its page copies or frames could pass the reserved ones.
+                drop(writes);
+                let (first, second) = ops.split_at(ops.len() / 2);
+                self.apply(core, st, first, creates)?;
+                return self.apply(core, st, second, &[]);
+            }
         }
-        if reserving(core) {
-            core.data
-                .ensure(store.logical_bound(&writes, creates.len())?)?;
-        }
-        let horizon = super::mvcc::horizon(&core.mvcc.snapshots, core.wal.progress.published_ts());
-        st.set_freeze_horizon(horizon);
-        let r = store.apply_logical(st, Some(&core.wal), &creates, &writes, self.ts);
-        st.set_freeze_horizon(0);
+        let ts = self.ts;
+        let trees = retrying(reserved, core, st, |st| {
+            if reserving(core) {
+                core.data
+                    .ensure(store.logical_bound(&writes, creates.len())?)?;
+            }
+            let horizon =
+                super::mvcc::horizon(&core.mvcc.snapshots, core.wal.progress.published_ts());
+            st.set_freeze_horizon(horizon);
+            let r = store.apply_logical(st, Some(&core.wal), creates, &writes, ts);
+            st.set_freeze_horizon(0);
+            r
+        })?;
         drop(writes);
-        let trees = r?;
         for t in trees {
             self.created.insert(t.id(), t);
         }
@@ -1165,38 +1194,156 @@ impl LogicalBatches {
     }
 }
 
-/// The page copies one internal batch of a large commit's apply may take,
-/// reserved from the pool before the commit point, and their count (rmp
-/// #130): [`copy_cap`] of one write in trees no higher than [`height_cap`]
-/// of the data file after the commit (its pages and the commit's estimate
-/// `estimate`), with the transaction's tree creations and the longest
-/// value it writes. A batch whose [`Store::copy_bound`] passes it is split
-/// (`LogicalBatches::apply`), so no page copy of the apply asks the pool
-/// after the commit point. The frames the apply fetches are not reserved:
-/// under starved memory it can still fail after its commit point (rmp
-/// #135). PostgreSQL makes any error inside a critical section a PANIC
-/// (R-PG @ `71e406c` `src/backend/access/transam/README:441-446`), so its
-/// callers reserve what the section needs first; InnoDB reserves the free
-/// extents a mini-transaction may take before it starts
+/// Runs `f`, a step of a large commit's apply that reads or changes pages
+/// (its heights, or its batch, which an error undoes). If `reserved` and
+/// the pool refuses it memory, the open group is made durable, so that
+/// every frame the earlier batches dirtied becomes evictable, and `f` runs
+/// once more; within the reserved frames it then cannot be refused for its
+/// own pages (rmp #135). This is the WAL force of PostgreSQL's eviction of
+/// a dirty buffer (`FlushBuffer`, R-PG @ `71e406c`
+/// `src/backend/storage/buffer/bufmgr.c:4575-4593`), done by the commit
+/// latch holder, who alone owns the open group.
+///
+/// # Errors
+///
+/// The error of the last run of `f`; errors of making the group durable.
+fn retrying<T>(
+    reserved: bool,
+    core: &crate::storage::engine::Core,
+    st: &mut CommitLatch<'_>,
+    mut f: impl FnMut(&mut CommitLatch<'_>) -> Result<T>,
+) -> Result<T> {
+    match f(st) {
+        Err(Error::MemoryLimit { .. }) if reserved => {
+            #[cfg(test)]
+            core.large_retries
+                .fetch_add(1, crate::sync::atomic::Ordering::Relaxed);
+            core.wal.write_open_group(&mut st.log().group)?;
+            f(st)
+        }
+        r => r,
+    }
+}
+
+/// What [`apply_reserve`] reserved.
+struct Reserved {
+    /// The page copies of one internal batch.
+    copies: Reservation,
+    copy_pages: u64,
+    /// The frame credit: the frames of one internal batch beyond the
+    /// pool's floor.
+    frames: Reservation,
+    /// The frames of one internal batch.
+    frame_pages: u64,
+}
+
+/// The page copies and frames one internal batch of a large commit's
+/// apply may take, reserved from the pool before the commit point (rmp
+/// #130, #135): [`copy_cap`] and [`frame_cap`] of one write, in trees no
+/// higher than [`Store::height_bound`] of the whole commit's leaf changes
+/// (heights measured now, under the commit latch, plus the root splits
+/// those changes can make), with the transaction's tree creations and the
+/// longest value it writes. The frames beyond the pool's floor, which the
+/// pool always keeps, form the committing thread's frame credit
+/// ([`crate::storage::pool::Pool::set_frame_credit`]). A batch whose
+/// bounds pass them is split (`LogicalBatches::apply`), so the apply never
+/// asks the pool for a copy, and never lacks a frame once the earlier
+/// batches' frames are evictable ([`retrying`]).
+///
+/// PostgreSQL acquires what a critical section needs before it, because
+/// any error inside is a PANIC (R-PG @ `71e406c`
+/// `src/backend/access/transam/README:438-446`); InnoDB sizes the reserve
+/// of a B-tree operation from the tree's current height
 /// (`fsp_reserve_free_extents`, MySQL `storage/innobase/fsp/fsp0fsp.cc`,
 /// GPL: studied, not copied).
 ///
 /// # Errors
 ///
-/// [`Error::MemoryLimit`] (51N72) when the pool cannot give them.
-fn copy_reserve(
+/// [`Error::MemoryLimit`] (51N72) when the pool cannot give them; errors
+/// of the cursors and of the height reads.
+fn apply_reserve(
     core: &crate::storage::engine::Core,
+    store: &Store<'_>,
     tx: &Transaction,
     d: &Derived<'_>,
-    estimate: u64,
-) -> Result<(Reservation, u64)> {
-    let height = height_cap(core.data.page_count() + estimate);
-    let longest = tx
-        .writes
-        .longest()
-        .max(d.spill.as_ref().map_or(0, |s| s.longest()));
-    let pages = copy_cap(height, tx.created.len() as u64, longest);
-    Ok((core.pool.reserve(pages * PAGE_BYTES)?, pages))
+    ts: u64,
+) -> Result<Reserved> {
+    #[cfg(test)]
+    let free = core.accountant.cap() - core.accountant.used();
+    let garbage = store.trees.garbage();
+    let mut changes = LeafChanges::default();
+    changes.add_creates(tx.created.len() as u64);
+    // The writes of L5, in the same form (`Engine::apply_large`).
+    let mut c = tx.writes.cursor_all_uncharged()?;
+    while let Some((id, key, value)) = c.next()? {
+        let tree = tx
+            .writes
+            .tree(id)
+            .ok_or_else(|| Error::Corruption("a write-set tree without a handle".into()))?;
+        let w = Write {
+            tree,
+            key,
+            value,
+            stamp: ts,
+        };
+        changes.add(&w, garbage);
+    }
+    drop(c);
+    for t in &tx.drops {
+        let k = t.id().to_be_bytes();
+        let v = dropped_directory_entry(t.root(), ts);
+        let w = Write {
+            tree: DIRECTORY,
+            key: &k,
+            value: Some(&v),
+            stamp: 0,
+        };
+        changes.add(&w, garbage);
+        if let Some(g) = garbage {
+            let gk = garbage_key(ts, 0, &k);
+            let w = Write {
+                tree: g,
+                key: &gk,
+                value: Some(&[]),
+                stamp: 0,
+            };
+            changes.add(&w, garbage);
+        }
+    }
+    let s = d.spill.as_ref().expect("a spilling derivation");
+    let mut c = s.cursor_uncharged()?;
+    while let Some((tree, key, value, stamp)) = c.next()? {
+        let w = Write {
+            tree,
+            key,
+            value,
+            stamp,
+        };
+        changes.add(&w, garbage);
+    }
+    drop(c);
+    let height = store.height_bound(&changes)?;
+    let longest = tx.writes.longest().max(s.longest());
+    let creates = tx.created.len() as u64;
+    let copy_pages = copy_cap(height, creates, longest);
+    let frame_pages = frame_cap(height, creates, longest);
+    let copies = core.pool.reserve(copy_pages * PAGE_BYTES)?;
+    let credit = frame_pages.saturating_sub(core.pool.floor_frames());
+    let frames = core.pool.reserve(credit * PAGE_BYTES)?;
+    #[cfg(test)]
+    {
+        *core
+            .last_reserve
+            .lock()
+            .unwrap_or_else(crate::sync::PoisonError::into_inner) =
+            Some((height, copy_pages, frame_pages, free));
+    }
+    Ok(Reserved {
+        copies,
+        copy_pages,
+        frames,
+        frame_pages,
+    })
 }
 
 /// Re-applies the large commit `l` that a crash interrupted after its

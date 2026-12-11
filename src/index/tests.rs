@@ -2664,12 +2664,21 @@ mod index {
     /// the large path (rmp #87), whose derived writes spill. With little
     /// memory free beyond what the pool cannot evict, the commit either
     /// fails with the memory-limit error, applying nothing and leaving the
-    /// database usable, or commits; with 1 MiB free it commits. The
+    /// database usable, or commits; with `ENOUGH` free, the reserve the
+    /// sound bound measures plus a margin, it commits (rmp #135; 1 MiB
+    /// until then, which no sound bound fits). The
     /// accountant never passes the cap. Until rmp #87 the same commit
     /// failed on the small path at the reservation of its batch or of its
     /// index entries' write keys.
     #[test]
     fn an_indexed_commit_with_starved_memory_holds_the_cap() {
+        // The free memory the sound reserve needs (rmp #135), measured: the
+        // apply's reserve at height bound 9 is 54 copy pages and 111 - 5
+        // credit frames, 160 pages (1 310 720 B), and the `set_p` commit
+        // takes 440 175 B before it (cursors, summaries, derivation), so it
+        // commits once 1 685 359 B are free beyond the hog's slack; the
+        // margin is 149 649 B, about 18 pages.
+        const ENOUGH: u64 = 1_835_008;
         let (_d, e, k, id) = small_cap_db();
         let cap = e.core().accountant.cap();
         let count = |e: &Engine| {
@@ -2680,7 +2689,7 @@ mod index {
             n
         };
         let mut committed = 0;
-        for free in [0, 64 << 10, 256 << 10, 1 << 20] {
+        for free in [0, 64 << 10, 256 << 10, ENOUGH] {
             let before = count(&e);
             let (tx, _) = create_indexed(&e, &k);
             match commit_with_free(&e, tx, free) {
@@ -2690,7 +2699,7 @@ mod index {
                 }
                 Err(Error::MemoryLimit { .. }) => {
                     assert_eq!(count(&e), before, "free {free}: a failed commit applied");
-                    assert!(free < 1 << 20, "free {free}: refused");
+                    assert!(free < ENOUGH, "free {free}: refused");
                 }
                 Err(x) => panic!("free {free}: {x:?}"),
             }
@@ -2702,11 +2711,15 @@ mod index {
             let ids = deleted_at_one(&e, &k);
             let r = commit_with_free(&e, set_p(&e, &k, &ids, 1), free);
             assert!(
-                r.is_ok() || matches!(r, Err(Error::MemoryLimit { .. })) && free < 1 << 20,
+                r.is_ok() || matches!(r, Err(Error::MemoryLimit { .. })) && free < ENOUGH,
                 "free {free}: {r:?}"
             );
             assert!(!e.core().health.is_unusable());
             assert_queries_after_writers(&e, &k, &[id]);
+            println!(
+                "free {free}: reserve {:?}",
+                e.core().last_reserve.lock().unwrap()
+            );
         }
         assert!(committed >= 1);
         assert_intact(&e);

@@ -554,47 +554,102 @@ impl Store<'_> {
         Ok(created)
     }
 
-    /// The most pages one [`Store::apply_logical`] batch of `ops` creating
-    /// `creates` trees can take (TS-05 Reserve; the L1 bound of rmp #87,
-    /// proven in its task log and checked by a property test):
+    /// The proven bounds of one [`Store::apply_logical`] batch of `ops`
+    /// creating `creates` trees (rmp #87, #130, #135; proofs in DECISIONs
+    /// of #135, checked by property tests): the pages it takes, its page
+    /// copies and the frames it holds at once.
     ///
-    /// B = Σ over trees t of m_t × (h_t + m_t + 1) + Σ over puts of
-    /// ⌈len / OVERFLOW_CAP⌉ for a value longer than [`node::MAX_INLINE`] +
-    /// 2 × (unstamped writes) + 2 × creates,
+    /// With m_t the leaf changes and r_t the removing deletes the batch
+    /// makes in tree t ([`LeafChanges`]), h_t the height of t before the
+    /// batch (1 for a tree the batch creates) and g_t =
+    /// [`root_splits_cap`]`(h_t, m_t)` the root splits t can take in it:
     ///
-    /// where m_t counts the leaf changes the batch makes in tree t (a
-    /// stamped put: the version entry and the overwrite, and one garbage
-    /// entry in the garbage tree; a stamped delete: the stamp and its
-    /// garbage entry; an unstamped write: one; a tree creation: one
-    /// directory entry) and h_t is t's height before the batch. One leaf
-    /// change splits at most one page per level and the root (h + 1 pages,
-    /// two for a root that splits, which also raises the height by one); so
-    /// the height during the batch is at most h_t + m_t. A version entry
-    /// takes over the replaced value's overflow chain, so only a new value
-    /// takes overflow pages; an unstamped write replaces or removes a whole
-    /// entry and frees its overflow chain, whose pages go to the free list's
-    /// tail trunk, which takes a new trunk page from the reserve when it is
-    /// full: at most two per unstamped write whose replaced chain has at
-    /// most [`crate::storage::freelist::TRUNK_CAP`] pages. A large commit's
-    /// unstamped writes are directory, garbage, side-tree and degree
-    /// entries, whose values are inline, so the condition holds. A creation
-    /// takes its root; its directory entry's leaf change is counted in m.
+    /// - **Pages** B = extra + Σ_t (m_t max(h_t − 1, 1) + ⌊m_t / 2⌋ +
+    ///   2 g_t + r_t). A split takes one fresh page, a root split two. A leaf
+    ///   change splits at most one page per level (one entry fits either
+    ///   half, TS-05 Key size): at most m_t splits on each of the h_t − 1
+    ///   levels below the root (on the leaf level too when the root is a
+    ///   leaf). On the old root's level and each level above it, after its
+    ///   one root split (2 pages), every page is fresh and needs 3
+    ///   separator insertions per split ([`root_splits_cap`], (b)); the
+    ///   insertions into the first such level are at most m_t, so it takes
+    ///   at most ⌊m_t / 3⌋ more splits, the next ⌊m_t / 9⌋, and so on:
+    ///   at most ⌊m_t / 2⌋ together. A removing delete frees at most 63
+    ///   pages (a chain below the root; the writer refuses trees deeper than
+    ///   64 levels), fewer than a trunk holds, so it adds at most one fresh
+    ///   tail trunk. `extra`: overflow chains of new
+    ///   values, two per unstamped write (the tail trunks of a freed chain,
+    ///   the L1 condition of #87), two per creation (its root). Pages
+    ///   reused from the free list only lower the count.
+    /// - **Copies** C = 1 + Σ_t (1 + (m_t + 2 r_t)(h_t − 1)) + 2 +
+    ///   ⌊B / TRUNK_CAP⌋. A page is copied once per batch, at its first
+    ///   change, iff it existed before the batch; fresh pages are not
+    ///   copied, and a page the batch freed is never taken again in it
+    ///   ([`crate::storage::freelist::FreeList::allocate`]). A leaf change
+    ///   rewrites its leaf, and an ancestor only when a child splits; so
+    ///   it changes existing pages on its key's root-to-leaf path: the
+    ///   shared root plus at most one page on each of the h_t − 1 other
+    ///   levels that existed before the batch. A removing delete also
+    ///   changes the left sibling of each page it frees (at most h_t − 1
+    ///   existing ones) and passes the removed range to the left-most path
+    ///   of the right sibling (at most h_t − 1 existing pages that later
+    ///   changes may reach). Page 0 changes once; free-list trunks: at most
+    ///   1 + ⌊B / TRUNK_CAP⌋ at the head (allocations) and 1 at the tail
+    ///   (frees; the tail trunks they add are fresh).
+    /// - **Frames** F = C + B + max_t (h_t + g_t) + `PINS`: every page the
+    ///   batch changes or takes stays in the pool until its group is
+    ///   durable (TS-08), and a split pins its whole path, at most the
+    ///   height, besides at most `PINS` pages fetched at once elsewhere.
     ///
     /// # Errors
     ///
     /// Errors of [`super::super::pool::Pool::fetch`] while reading heights.
-    pub(crate) fn logical_bound(&self, ops: &[Write<'_>], creates: usize) -> Result<u64> {
-        let (m, extra) = self.leaf_changes(ops, creates);
-        let mut bound = extra;
-        for (t, n) in m.into_values() {
-            bound += n * (self.batch_height(t)? + n + 1);
+    pub(crate) fn batch_bounds(&self, ops: &[Write<'_>], creates: usize) -> Result<Bounds> {
+        let lc = self.leaf_changes(ops, creates);
+        let (mut pages, mut paths, mut top) = (lc.extra, 0, 1);
+        for t in lc.trees.values() {
+            let h = self.tree_height(t.tree)?;
+            let g = root_splits_cap(h, t.changes);
+            pages += t.changes * (h - 1).max(1) + t.changes / 2 + 2 * g + t.removals;
+            paths += 1 + (t.changes + 2 * t.removals) * (h - 1);
+            top = top.max(h + g);
         }
-        Ok(bound)
+        let copies = 1 + paths + 2 + pages / TRUNK_ENTRIES;
+        Ok(Bounds {
+            pages,
+            copies,
+            frames: copies + pages + top + PINS,
+        })
     }
 
-    /// The height of `t` before a batch: one leaf for a tree the batch
-    /// creates.
-    fn batch_height(&self, t: Tree) -> Result<u64> {
+    /// The pages one [`Store::apply_logical`] batch can take
+    /// ([`Store::batch_bounds`]; TS-05 Reserve, the L1 bound of rmp #87).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::batch_bounds`].
+    pub(crate) fn logical_bound(&self, ops: &[Write<'_>], creates: usize) -> Result<u64> {
+        Ok(self.batch_bounds(ops, creates)?.pages)
+    }
+
+    /// The page copies one [`Store::apply_logical`] batch can take
+    /// ([`Store::batch_bounds`]; the undo images of TS-16 step 6, rmp
+    /// #130).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::batch_bounds`].
+    pub(crate) fn copy_bound(&self, ops: &[Write<'_>], creates: usize) -> Result<u64> {
+        Ok(self.batch_bounds(ops, creates)?.copies)
+    }
+
+    /// The height of `t` now: one leaf for a tree not created yet
+    /// ([`Tree::is_pending`]).
+    ///
+    /// # Errors
+    ///
+    /// Errors of [`super::super::pool::Pool::fetch`].
+    pub(crate) fn tree_height(&self, t: Tree) -> Result<u64> {
         if t.is_pending() {
             Ok(1)
         } else {
@@ -602,94 +657,32 @@ impl Store<'_> {
         }
     }
 
-    /// The most page copies one [`Store::apply_logical`] batch of `ops`
-    /// creating `creates` trees takes (rmp #130; the undo images of
-    /// TS-16 step 6, [`super::PageWriter::first_change`]):
-    ///
-    /// C = 1 + Σ over trees t of (1 + m_t × (h_t − 1)) + 2 + ⌊B / TRUNK_CAP⌋,
-    ///
-    /// with m_t and h_t as in [`Store::logical_bound`] and B that bound.
-    /// A page is copied once per batch, at its first change, if it existed
-    /// before the batch; a page the batch takes fresh is not copied
-    /// ([`super::PageWriter::create`]). Proof: (1) a leaf change rewrites
-    /// one leaf, and an ancestor only when a child splits (no merges); a
-    /// split rewrites the page that splits and its parent and writes the
-    /// new halves (or, at the root, both new children, the root page
-    /// staying) on fresh pages; leaves link rightwards only, so no neighbour
-    /// changes. So every existing page a batch changes in tree t lies on the
-    /// root-to-leaf path, at the batch's start, of one of the keys of its
-    /// m_t leaf changes: the shared root and at most m_t pages on each of
-    /// the h_t − 1 other levels, 1 + m_t (h_t − 1) pages. (2) Page 0 is
-    /// changed at most once: 1. (3) The free list: each allocation changes
-    /// the head trunk or takes it once emptied, so A allocations change at
-    /// most ⌈A / (TRUNK_CAP + 1)⌉ ≤ 1 + ⌊A / TRUNK_CAP⌋ existing trunks,
-    /// and A ≤ B; a free changes the tail trunk, and the tail trunks it
-    /// adds are fresh: 1 more. (4) A page the batch frees and takes again
-    /// is copied when taken; a large commit frees none, since its
-    /// unstamped writes replace inline values only and a version entry
-    /// takes over the replaced chain (the condition of
-    /// [`Store::logical_bound`]). ∎ `the_copy_bound_holds_the_page_copies_of_any_internal_batch`
-    /// checks it on random batches.
+    /// The greatest height any tree of `changes` can reach while they are
+    /// applied, from the heights measured now (rmp #135): max over trees t
+    /// of h_t + [`root_splits_cap`]`(h_t, m_t)`, at least 1. Under the
+    /// commit latch no other writer changes a height meanwhile.
     ///
     /// # Errors
     ///
-    /// As [`Store::logical_bound`].
-    pub(crate) fn copy_bound(&self, ops: &[Write<'_>], creates: usize) -> Result<u64> {
-        let (m, extra) = self.leaf_changes(ops, creates);
-        let (mut b, mut paths) = (extra, 0);
-        for (t, n) in m.into_values() {
-            let h = self.batch_height(t)?;
-            b += n * (h + n + 1);
-            paths += 1 + n * (h - 1);
+    /// As [`Store::tree_height`].
+    pub(crate) fn height_bound(&self, changes: &LeafChanges) -> Result<u64> {
+        let mut top = 1;
+        for t in changes.trees.values() {
+            let h = self.tree_height(t.tree)?;
+            top = top.max(h + root_splits_cap(h, t.changes));
         }
-        Ok(1 + paths + 2 + b / TRUNK_CAP as u64)
+        Ok(top)
     }
 
-    /// The leaf changes per tree of a batch of `ops` creating `creates`
-    /// trees, and the pages [`Store::logical_bound`] adds besides the
-    /// trees' splits: overflow chains of new values, two per unstamped
-    /// write and two per creation.
-    fn leaf_changes(
-        &self,
-        ops: &[Write<'_>],
-        creates: usize,
-    ) -> (std::collections::BTreeMap<u64, (Tree, u64)>, u64) {
-        let mut m: std::collections::BTreeMap<u64, (Tree, u64)> = std::collections::BTreeMap::new();
-        let mut bound = 2 * creates as u64;
-        let mut count = |t: Tree, n: u64| m.entry(t.id).or_insert((t, 0)).1 += n;
-        if creates > 0 {
-            count(DIRECTORY, creates as u64);
-        }
+    /// The leaf changes of a batch of `ops` creating `creates` trees.
+    pub(crate) fn leaf_changes(&self, ops: &[Write<'_>], creates: usize) -> LeafChanges {
+        let mut lc = LeafChanges::default();
+        lc.add_creates(creates as u64);
         let garbage = self.trees.garbage();
         for w in ops {
-            match (w.value, w.stamp) {
-                (Some(v), s) => {
-                    count(w.tree, if s != 0 { 2 } else { 1 });
-                    if s == 0 {
-                        bound += 2;
-                    }
-                    if s != 0
-                        && let Some(g) = garbage
-                    {
-                        count(g, 1);
-                    }
-                    if v.len() > node::MAX_INLINE {
-                        bound += (v.len() as u64).div_ceil(node::OVERFLOW_CAP as u64);
-                    }
-                }
-                (None, 0) => {
-                    count(w.tree, 1);
-                    bound += 2;
-                }
-                (None, _) => {
-                    count(w.tree, 1);
-                    if let Some(g) = garbage {
-                        count(g, 1);
-                    }
-                }
-            }
+            lc.add(w, garbage);
         }
-        (m, bound)
+        lc
     }
 
     /// Runs one write batch under the write latch `st`, undoing it on
@@ -1397,6 +1390,10 @@ impl<'a> Apply<'a> {
         if matches!(applied, Applied::Done(_)) {
             self.pw.log(leaf, &mut g, &rec);
         }
+        #[cfg(test)]
+        if !matches!(applied, Applied::NotFound) {
+            measured::count(page::tree(&g), 1, 0);
+        }
         Ok((applied, node::count(&g) == 0))
     }
 
@@ -1867,6 +1864,8 @@ impl<'a> Apply<'a> {
             }
             break;
         }
+        #[cfg(test)]
+        measured::count(tree.id, 0, 1);
         let lefts: Vec<Option<u64>> = (t..path.len())
             .map(|j| self.left_sibling(path, j))
             .collect::<Result<_>>()?;
@@ -1925,31 +1924,235 @@ fn header_fields(h: &Header) -> [u64; 5] {
     ]
 }
 
-/// The most page copies of a batch of one write and `creates` tree
-/// creations in trees of height at most `height`, whose new value is at
-/// most `longest` bytes: [`Store::copy_bound`] of such a batch is at most
-/// this (rmp #130). One write makes at most 3 leaf changes (a stamped put:
-/// the overwrite and the version entry in its tree, an entry in the garbage
-/// tree) and a creation one, in at most 3 trees (the write's, the garbage
-/// tree, the directory); with M = 3 + `creates` leaf changes,
-/// Σ_t (1 + m_t (h_t − 1)) ≤ 3 + M (height − 1) and
-/// Σ_t m_t (h_t + m_t + 1) ≤ M (height + M + 1).
-pub(crate) fn copy_cap(height: u64, creates: u64, longest: usize) -> u64 {
-    let m = 3 + creates;
+/// Tests only: the leaf changes and the removals of a child (a removing
+/// delete that freed pages) the writer made, per tree, on this thread.
+#[cfg(test)]
+pub(crate) mod measured {
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+
+    thread_local! {
+        static COUNTS: RefCell<BTreeMap<u64, (u64, u64)>> = const { RefCell::new(BTreeMap::new()) };
+    }
+
+    pub(super) fn count(tree: u64, changes: u64, removals: u64) {
+        COUNTS.with(|c| {
+            let mut c = c.borrow_mut();
+            let e = c.entry(tree).or_default();
+            e.0 += changes;
+            e.1 += removals;
+        });
+    }
+
+    thread_local! {
+        static REUSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Counts a page that a batch freed and then took again.
+    pub(crate) fn reused() {
+        REUSED.with(|r| r.set(r.get() + 1));
+    }
+
+    /// Takes the pages freed and taken again in one batch so far.
+    pub(crate) fn take_reused() -> u64 {
+        REUSED.with(|r| r.replace(0))
+    }
+
+    /// Takes the counts so far: tree → (leaf changes, removals).
+    pub(crate) fn take() -> BTreeMap<u64, (u64, u64)> {
+        COUNTS.with(|c| std::mem::take(&mut *c.borrow_mut()))
+    }
+}
+
+/// Pages a batch fetches at once besides a split's path (rmp #135): the
+/// page a split fills, the free-list trunk an allocation reads, the page a
+/// first change copies, and a reader's step (directory or stamp lookup).
+const PINS: u64 = 4;
+
+/// The proven bounds of one write batch ([`Store::batch_bounds`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Bounds {
+    /// Pages the batch can take.
+    pub(crate) pages: u64,
+    /// Page copies the batch can take.
+    pub(crate) copies: u64,
+    /// Frames the batch can hold at once.
+    pub(crate) frames: u64,
+}
+
+/// The leaf changes of one tree ([`LeafChanges`]).
+#[derive(Debug, Clone, Copy)]
+struct TreeChanges {
+    tree: Tree,
+    /// Leaf changes.
+    changes: u64,
+    /// Removing deletes: unstamped deletes, which may free the leaf they
+    /// empty and the chain above it.
+    removals: u64,
+}
+
+/// The leaf changes a set of writes makes, per tree, and the pages they
+/// take besides splits (rmp #87, #130, #135). Per write:
+///
+/// - a stamped put: 2 in its tree (the version entry and the overwrite,
+///   [`Apply::put_stamped`]); 2 in the garbage tree, one removing (the
+///   garbage entry of a replaced entry's delete stamp goes, the version
+///   entry's comes, [`Apply::keep_version`]);
+/// - a stamped delete: 1 in its tree; 2 in the garbage tree, one removing
+///   (the old delete stamp's entry goes, the new one's comes,
+///   [`Apply::restamp`]);
+/// - an unstamped put: 1; an unstamped delete: 1, removing;
+/// - a tree creation: 1 in the directory.
+///
+/// Extra pages: the overflow chain of a new value longer than
+/// [`node::MAX_INLINE`], two per unstamped write, two per creation.
+#[derive(Debug, Default)]
+pub(crate) struct LeafChanges {
+    trees: std::collections::BTreeMap<u64, TreeChanges>,
+    extra: u64,
+}
+
+impl LeafChanges {
+    fn count(&mut self, tree: Tree, changes: u64, removals: u64) {
+        let t = self.trees.entry(tree.id).or_insert(TreeChanges {
+            tree,
+            changes: 0,
+            removals: 0,
+        });
+        t.changes += changes;
+        t.removals += removals;
+    }
+
+    /// Counts write `w`; `garbage` is the garbage tree, if known.
+    pub(crate) fn add(&mut self, w: &Write<'_>, garbage: Option<Tree>) {
+        let garbage = garbage.filter(|g| g.id != w.tree.id);
+        match (w.value, w.stamp) {
+            (Some(v), s) => {
+                if s == 0 {
+                    self.count(w.tree, 1, 0);
+                    self.extra += 2;
+                } else {
+                    self.count(w.tree, 2, 0);
+                    if let Some(g) = garbage {
+                        self.count(g, 2, 1);
+                    }
+                }
+                if v.len() > node::MAX_INLINE {
+                    self.extra += (v.len() as u64).div_ceil(node::OVERFLOW_CAP as u64);
+                }
+            }
+            (None, 0) => {
+                self.count(w.tree, 1, 1);
+                self.extra += 2;
+            }
+            (None, _) => {
+                self.count(w.tree, 1, 0);
+                if let Some(g) = garbage {
+                    self.count(g, 2, 1);
+                }
+            }
+        }
+    }
+
+    /// Counts `n` tree creations.
+    pub(crate) fn add_creates(&mut self, n: u64) {
+        if n > 0 {
+            self.count(super::DIRECTORY, n, 0);
+            self.extra += 2 * n;
+        }
+    }
+
+    /// Leaf changes and removing deletes counted in tree `id` (tests).
+    #[cfg(test)]
+    pub(crate) fn of(&self, id: u64) -> (u64, u64) {
+        self.trees
+            .get(&id)
+            .map_or((0, 0), |t| (t.changes, t.removals))
+    }
+}
+
+/// The most root splits a tree of height `height` can take while
+/// `changes` leaf changes are applied to it (rmp #135, DECISION on the
+/// growth bound): 0 without changes, else 1 + the number of k ≥ 2 with
+/// N(k) ≤ `changes`, where N(k) = 7·3^(k−1) for `height` ≥ 2 and
+/// 7·3^(k−2) for a leaf root.
+///
+/// Proof. (a) A leaf change splits at most one page per level, so it
+/// inserts at most one separator into each level. (b) An inner page is
+/// split at a balanced point that always fits ([`node::inner_split_point`]:
+/// with T the body bytes of the overfull page, T ≤ 8 142 − hk + 1 036 for
+/// a high key of hk bytes and cells of at most 1 036 bytes, the first key
+/// at which the running total reaches T/2 lies in 1..n−1, and both halves
+/// fit), so each half keeps at most T/2 ≤ 4 589 body bytes; to overflow
+/// again, with a high key of at most 1 024 bytes, it needs more than
+/// 2 529 more bytes: at least 3 separator insertions. A root after a root
+/// split holds one key and no high key, and needs more than 7 106 more
+/// bytes: at least 7 insertions. Removals only take bytes away, and the
+/// insertions of distinct splits are distinct. (c) After the first root
+/// split every page on the old root's level L and above, except the root,
+/// was created by a split during the changes (the old root's entries move
+/// to two new pages). So the k-th root split (k ≥ 2) needs 7 insertions
+/// into the root, which are 7 splits on the level below it; each needs 3
+/// insertions, which are splits one level lower; down to level L, that
+/// is 7·3^(k−2) splits on L. If L is an inner level (`height` ≥ 2), they
+/// need 7·3^(k−1) insertions into L, splits on level L − 1, each from a
+/// distinct leaf change by (a). If L is the leaf level, the 7·3^(k−2)
+/// splits are leaf splits, each from a distinct leaf change. ∎
+pub(crate) fn root_splits_cap(height: u64, changes: u64) -> u64 {
+    if changes == 0 {
+        return 0;
+    }
+    let mut splits = 1;
+    let mut need: u64 = if height >= 2 { 21 } else { 7 };
+    while need <= changes {
+        splits += 1;
+        need = need.saturating_mul(3);
+    }
+    splits
+}
+
+/// Leaf changes of one write and `creates` creations ([`LeafChanges`]):
+/// a stamped put makes 4, in at most 3 trees (its own, the garbage tree,
+/// the directory), with at most one removing delete.
+fn write_changes(creates: u64) -> u64 {
+    4 + creates
+}
+
+/// The most pages ([`Bounds::pages`]) of a batch of one write and
+/// `creates` creations in trees of height at most `height` before the
+/// batch, whose new value is at most `longest` bytes.
+fn write_pages_cap(height: u64, creates: u64, longest: usize) -> u64 {
+    let m = write_changes(creates);
     let overflow = if longest > node::MAX_INLINE {
         (longest as u64).div_ceil(node::OVERFLOW_CAP as u64)
     } else {
         0
     };
-    let b = m * (height + m + 1) + overflow + 2 + 2 * creates;
-    1 + 3 + m * (height.max(1) - 1) + 2 + b / TRUNK_CAP as u64
+    // At most 3 trees, each with at most `root_splits_cap(1, m)` root
+    // splits; at most one removing delete.
+    m * (height.max(2) - 1) + m / 2 + 6 * root_splits_cap(1, m) + 1 + overflow + 2 + 2 * creates
 }
 
-/// The greatest height a tree can reach in a data file of `pages` pages:
-/// 1 + ⌊log2 pages⌋ (rmp #130). The root of a tree of height h ≥ 2 has at
-/// least two children (a root split gives it two) and so has every other
-/// inner page (a split leaves a separator on each side); nothing merges,
-/// so a tree of height h has at least 2^(h−1) leaves, each a page.
-pub(crate) fn height_cap(pages: u64) -> u64 {
-    1 + u64::from(pages.max(1).ilog2())
+/// The most page copies of a batch of one write and `creates` creations in
+/// trees of height at most `height`, whose new value is at most `longest`
+/// bytes: [`Store::copy_bound`] of such a batch is at most this (rmp #130,
+/// #135). With Σ m_t ≤ M = 4 + `creates` in at most 3 trees and at most one
+/// removing delete, Σ_t (1 + (m_t + 2 r_t)(h_t − 1)) ≤ 3 + (M + 2)(height
+/// − 1), and B ≤ [`write_pages_cap`].
+pub(crate) fn copy_cap(height: u64, creates: u64, longest: usize) -> u64 {
+    let m = write_changes(creates);
+    let pages = write_pages_cap(height, creates, longest);
+    1 + 3 + (m + 2) * (height.max(1) - 1) + 2 + pages / TRUNK_ENTRIES
+}
+
+/// The most frames ([`Bounds::frames`]) a batch of one write and `creates`
+/// creations in trees of height at most `height` holds at once, whose new
+/// value is at most `longest` bytes (rmp #135).
+pub(crate) fn frame_cap(height: u64, creates: u64, longest: usize) -> u64 {
+    let m = write_changes(creates);
+    copy_cap(height, creates, longest)
+        + write_pages_cap(height, creates, longest)
+        + height
+        + root_splits_cap(1, m)
+        + PINS
 }

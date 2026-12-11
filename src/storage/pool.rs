@@ -53,7 +53,9 @@
 //! - **Memory.** Page buffers are charged to the memory accountant, and so
 //!   are the frame table and page-table estimate, charged once at creation.
 //!   A floor of pages, by default 1 % of the cap, is charged at creation and
-//!   never given back, so the pool can always run (TS-08).
+//!   never given back, so the pool can always run (TS-08). A large
+//!   commit's apply grows frames beyond it from its frame credit
+//!   ([`Pool::set_frame_credit`], rmp #135).
 //!
 //! Hit and miss counts are kept per shard and sent to the metrics sink by
 //! [`Pool::publish_metrics`], which every checkpoint calls, so a hit makes
@@ -193,6 +195,26 @@ struct Shard {
 struct Growth {
     buffers: u64,
     empty: Vec<u32>,
+    /// The frame credit of a committing thread ([`Pool::set_frame_credit`]).
+    credit: Option<Credit>,
+    /// Frames grown from the credit while it is set: the pool keeps at
+    /// least `floor_frames` + `lent` buffers until it is cleared.
+    lent: u64,
+}
+
+impl Growth {
+    /// Whether the pool must keep every buffer it has: at most its floor
+    /// plus the frames lent from a frame credit.
+    fn keeps(&self, floor: u64) -> bool {
+        self.buffers <= floor + self.lent
+    }
+}
+
+/// Memory reserved before a large commit's commit point for the frames
+/// its apply may need (rmp #135): only `owner` grows frames from it.
+struct Credit {
+    owner: std::thread::ThreadId,
+    bytes: Reservation,
 }
 
 /// The cleaner's free list and the hand-off between the cleaner and the
@@ -357,6 +379,8 @@ pub(crate) struct Counts {
     pub(crate) ring_reuses: AtomicU64,
     /// Ring frames dropped because they could not be reused.
     pub(crate) ring_drops: AtomicU64,
+    /// Frames grown from a frame credit.
+    pub(crate) credit_grows: AtomicU64,
 }
 
 /// The buffer pool of one database.
@@ -503,6 +527,8 @@ impl Pool {
             growth: Mutex::new(Growth {
                 buffers: 0,
                 empty: (0..slots).rev().collect(),
+                credit: None,
+                lent: 0,
             }),
             reserve: Reserve::new(RESERVE_FRAMES.min(eighth)),
             ring_frames: RING_FRAMES.min(eighth).max(1),
@@ -849,9 +875,68 @@ impl Pool {
         if let Some(frame) = self.reserve.take(&self.frames) {
             return Ok(frame);
         }
+        if let Some(frame) = self.grow_from_credit() {
+            return Ok(frame);
+        }
         Err(Error::MemoryLimit {
             requested: PAGE_BYTES,
         })
+    }
+
+    /// Sets the frame credit of the calling thread to `r`, or clears it
+    /// with `None` (rmp #135). While it is set, a miss of that thread that
+    /// finds no free frame, no memory and no victim grows a frame from the
+    /// credit, and the pool keeps at least its floor plus the frames grown
+    /// so, whatever other users reserve. Cleared, those frames become
+    /// ordinary frames, charged to the accountant as any other, and the
+    /// credit's remaining bytes are released.
+    ///
+    /// PostgreSQL pins and locks every buffer a WAL-logged action needs
+    /// before its critical section, in which any error is a PANIC (R-PG @
+    /// `71e406c` `src/backend/access/transam/README:438-446`); a large
+    /// commit's apply runs after its commit point, so its frames are
+    /// reserved before it the same way.
+    pub(crate) fn set_frame_credit(&self, r: Option<Reservation>) {
+        let mut g = self.lock_growth();
+        g.credit = r.map(|bytes| Credit {
+            owner: std::thread::current().id(),
+            bytes,
+        });
+        if g.credit.is_none() {
+            g.lent = 0;
+        }
+    }
+
+    /// Gives an empty slot a buffer charged to the calling thread's frame
+    /// credit, if it has one with a page left ([`Pool::set_frame_credit`]).
+    fn grow_from_credit(&self) -> Option<u32> {
+        let mut g = self.lock_growth();
+        let me = std::thread::current().id();
+        let enough = g
+            .credit
+            .as_ref()
+            .is_some_and(|c| c.owner == me && c.bytes.bytes() >= PAGE_BYTES);
+        if !enough {
+            return None;
+        }
+        let &frame = g.empty.last()?;
+        let page = g
+            .credit
+            .as_mut()
+            .expect("checked above")
+            .bytes
+            .split(PAGE_BYTES);
+        // The page's bytes stay charged: they are the buffer's now, given
+        // back by `shrink_one` as any other buffer's.
+        page.into_charge();
+        g.empty.pop();
+        g.buffers += 1;
+        g.lent += 1;
+        drop(g);
+        #[cfg(test)]
+        self.counts.credit_grows.fetch_add(1, Ordering::Relaxed);
+        self.fill_slot(frame);
+        Some(frame)
     }
 
     /// Frames of a bulk read's ring: [`RING_FRAMES`], at most an eighth of
@@ -1061,12 +1146,18 @@ impl Pool {
         g.empty.pop();
         g.buffers += 1;
         drop(g);
+        self.fill_slot(frame);
+        Some(frame)
+    }
+
+    /// Gives the empty slot `frame`, just taken from the list of empty
+    /// slots, its buffer, pinned once by the caller.
+    fn fill_slot(&self, frame: u32) {
         let f = &self.frames[frame as usize];
         // The slot is ours alone: unmapped, and its pin count is `EMPTY`.
         let buf = slot_buffer(|| vec![0u8; PAGE_SIZE].into_boxed_slice());
         *f.latch.write().unwrap_or_else(PoisonError::into_inner) = buf;
         f.pins.store(1, Ordering::Release);
-        Some(frame)
     }
 
     /// One clock sweep. Returns a victim pinned by the caller and detached
@@ -1241,7 +1332,7 @@ impl Pool {
     /// whose page LSN is durable (TS-08 order for reservations); without
     /// it, only the second sweep runs, as on the miss path.
     fn shrink_one(&self, clean_first: bool) -> Result<bool> {
-        if self.lock_growth().buffers <= self.floor_frames {
+        if self.lock_growth().keeps(self.floor_frames) {
             return Ok(false);
         }
         // A free frame holds no page: giving its buffer back evicts nothing.
@@ -1259,7 +1350,7 @@ impl Pool {
         let f = &self.frames[frame as usize];
         {
             let mut g = self.lock_growth();
-            if g.buffers <= self.floor_frames {
+            if g.keeps(self.floor_frames) {
                 drop(g);
                 f.unpin(); // stays a free frame with a buffer
                 return Ok(false);

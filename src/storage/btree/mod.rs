@@ -50,7 +50,9 @@ use std::ops::{Deref, DerefMut};
 use node::{Encoder, Entries, Found, NONE, Pivots, Value};
 
 pub(crate) use node::{Keys, Stamps};
-pub(crate) use write::{FREE_BATCH_PAGES, copy_cap, height_cap};
+pub(crate) use write::{FREE_BATCH_PAGES, LeafChanges, copy_cap, frame_cap};
+#[cfg(test)]
+pub(crate) use write::{measured, root_splits_cap};
 
 use super::datafile::{Datafile, Header};
 use super::error::{Error, Health, Result};
@@ -581,7 +583,10 @@ impl<'p> PageWriter<'p> {
     ///
     /// A taken page that this batch freed is copied first, with its dirty
     /// state, and read from disk if it left the pool: the undo makes it
-    /// live again, so it must get its image back. LMDB likewise reuses
+    /// live again, so it must get its image back. The free list no longer
+    /// hands such a page out in the same batch (rmp #135,
+    /// [`crate::storage::freelist::FreeList::allocate`]); the copy stays as
+    /// a guard. LMDB likewise reuses
     /// within a transaction only pages it holds a dirty copy of ("loose"
     /// pages, R-LMDB `libraries/liblmdb/mdb.c:2406-2433`). The free list
     /// copies an emptied trunk before it is taken, for the same reason
@@ -607,6 +612,8 @@ impl<'p> PageWriter<'p> {
             t.cover = Cover::Image;
         } else {
             let saved = if self.undo.freed.contains(&p) {
+                #[cfg(test)]
+                write::measured::reused();
                 let (pin, dirty) = match self.pool.resident(p) {
                     Some(found) => found,
                     None => (self.pool.fetch(p)?, false),
@@ -629,6 +636,12 @@ impl<'p> PageWriter<'p> {
         }
         let lsn = self.provisional_lsn();
         self.pool.create(p, lsn)
+    }
+
+    /// Whether this batch freed page `p` ([`crate::storage::freelist::FreeList::allocate`]
+    /// does not take it again in the batch, rmp #135).
+    pub(crate) fn freed_in_batch(&self, p: u64) -> bool {
+        self.undo.freed.contains(&p)
     }
 
     /// Records that a field of page 0 changes; it is written when the
