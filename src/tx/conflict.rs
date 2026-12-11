@@ -31,8 +31,24 @@ use crate::storage::error::{Error, Result};
 use crate::storage::memory::Reservation;
 use crate::sync::{Mutex, MutexGuard, PoisonError};
 
-/// Bytes an interval or a write key is charged with beyond its key bytes.
+/// Bytes a write key or a summary is charged with beyond its key bytes.
 const ENTRY_OVERHEAD: u64 = 48;
+
+/// Bytes of one slot of a tree's interval list (`Vec<Interval>`). A list
+/// is charged its capacity in slots, and grows by doubling (at least
+/// [`FIRST_SLOTS`]) through [`ReadSet::add`], which reserves the new
+/// buffer before allocating it and releases the old one after (rmp #136).
+const SLOT: u64 = size_of::<Interval>() as u64;
+
+/// The first capacity of a tree's interval list.
+const FIRST_SLOTS: usize = 4;
+
+/// Bytes charged once per tree of a read set for the map that holds the
+/// trees (rmp #136): one `BTreeMap` node of the larger, internal kind (11
+/// entries, 12 edges and a 16-byte header); the map holds at most one
+/// node per entry.
+const TREE_NODE: u64 =
+    11 * size_of::<(u64, Vec<Interval>)>() as u64 + 12 * size_of::<usize>() as u64 + 16;
 
 /// A half-open interval `[lo, hi)` of keys of one tree; `hi` `None` is
 /// unbounded.
@@ -43,9 +59,11 @@ pub(crate) struct Interval {
 }
 
 impl Interval {
-    /// The read of key `k`: `[k, k ‖ 0x00)`.
+    /// The read of key `k`: `[k, k ‖ 0x00)`. `hi` is allocated at its
+    /// exact length: copying `k` and then pushing would double its buffer.
     pub(crate) fn point(k: &[u8]) -> Interval {
-        let mut hi = k.to_vec();
+        let mut hi = Vec::with_capacity(k.len() + 1);
+        hi.extend_from_slice(k);
         hi.push(0);
         Interval {
             lo: k.to_vec(),
@@ -70,8 +88,10 @@ impl Interval {
         self.lo.as_slice() <= k && self.hi.as_deref().is_none_or(|h| k < h)
     }
 
+    /// Bytes charged for its key buffers: their capacity. Its slot is
+    /// charged with its tree's list ([`SLOT`]).
     fn charge(&self) -> u64 {
-        (self.lo.len() + self.hi.as_ref().map_or(0, Vec::len)) as u64 + ENTRY_OVERHEAD
+        (self.lo.capacity() + self.hi.as_ref().map_or(0, Vec::capacity)) as u64
     }
 }
 
@@ -84,8 +104,11 @@ pub(crate) struct ReadSet {
 
 impl ReadSet {
     /// Records `iv` as a read of `tree`, reserving its bytes with
-    /// `reserve` (the buffer pool's, which evicts before it refuses, TS-08);
-    /// an `iv` that starts where the tree's last interval ends widens that
+    /// `reserve` (the buffer pool's, which evicts before it refuses, TS-08):
+    /// [`Interval::charge`]; when the tree's list is full, the doubled
+    /// list's buffer, which exists beside the old one until the old one is
+    /// freed; and [`TREE_NODE`] for the first interval of `tree`. An `iv`
+    /// that starts where the tree's last interval ends widens that
     /// interval instead.
     /// When the reservation fails, the intervals of the tree with the most
     /// intervals are replaced by one interval from their lowest `lo` to
@@ -114,15 +137,33 @@ impl ReadSet {
         if contiguous {
             return self.extend_last(reserve, tree, iv.hi.as_deref());
         }
-        let bytes = iv.charge();
         loop {
+            // A merge below changes the list, so this is computed per try.
+            let (new_tree, len, cap) = match self.trees.get(&tree) {
+                Some(v) => (false, v.len(), v.capacity()),
+                None => (true, 0, 0),
+            };
+            let grow_to = (len == cap).then(|| (2 * cap).max(FIRST_SLOTS));
+            let bytes = iv.charge()
+                + grow_to.map_or(0, |n| n as u64 * SLOT)
+                + if new_tree { TREE_NODE } else { 0 };
             match reserve(bytes) {
                 Ok(r) => {
                     match &mut self.charge {
                         Some(c) => c.absorb(r),
                         None => self.charge = Some(r),
                     }
-                    self.trees.entry(tree).or_default().push(iv);
+                    let ivs = self.trees.entry(tree).or_default();
+                    if let Some(n) = grow_to {
+                        ivs.reserve_exact(n - len);
+                        // `Vec` keeps the exact capacity asked of the
+                        // global allocator.
+                        debug_assert_eq!(ivs.capacity(), n);
+                        if let Some(c) = &mut self.charge {
+                            c.shrink(cap as u64 * SLOT);
+                        }
+                    }
+                    ivs.push(iv);
                     return Ok(());
                 }
                 Err(Error::MemoryLimit { .. }) => {
@@ -139,7 +180,10 @@ impl ReadSet {
     /// `hi` (`None`: unbounded), if `hi` is above it, reserving the bytes
     /// it adds: a transaction cursor widens its one interval as it moves
     /// (TS-14 Cursors). A merge (above) may have replaced that interval by
-    /// a wider one; raising it then only widens it further.
+    /// a wider one; raising it then only widens it further. A bound that
+    /// fits the current buffer is copied into it; a longer one gets a new
+    /// buffer of its exact length, reserved before it is allocated, since
+    /// the old buffer lives until the new one replaces it.
     ///
     /// # Errors
     ///
@@ -162,24 +206,29 @@ impl ReadSet {
         if !raise {
             return Ok(());
         }
-        let before = last.hi.as_ref().map_or(0, Vec::len) as u64;
-        let after = hi.map_or(0, <[u8]>::len) as u64;
-        if after > before {
-            let r = reserve(after - before)?;
-            match &mut self.charge {
-                Some(c) => c.absorb(r),
-                None => self.charge = Some(r),
-            }
-        } else if let Some(c) = &mut self.charge {
-            c.shrink(before - after);
-        }
+        let before = last.hi.as_ref().map_or(0, Vec::capacity) as u64;
         match (&mut last.hi, hi) {
-            (Some(h), Some(new)) => {
+            (Some(h), Some(new)) if new.len() <= h.capacity() => {
                 h.clear();
                 h.extend_from_slice(new);
             }
-            (h, None) => *h = None,
-            (h, Some(new)) => *h = Some(new.to_vec()),
+            (h, None) => {
+                *h = None;
+                if let Some(c) = &mut self.charge {
+                    c.shrink(before);
+                }
+            }
+            (h, Some(new)) => {
+                let r = reserve(new.len() as u64)?;
+                match &mut self.charge {
+                    Some(c) => c.absorb(r),
+                    None => self.charge = Some(r),
+                }
+                *h = Some(new.to_vec());
+                if let Some(c) = &mut self.charge {
+                    c.shrink(before);
+                }
+            }
         }
         Ok(())
     }
@@ -197,16 +246,24 @@ impl ReadSet {
         else {
             return false;
         };
-        let before: u64 = ivs.iter().map(Interval::charge).sum();
-        let lo = ivs.iter().map(|i| &i.lo).min().expect("several").clone();
-        let hi = if ivs.iter().any(|i| i.hi.is_none()) {
+        let i_lo = (0..ivs.len()).min_by_key(|&i| &ivs[i].lo).expect("several");
+        let i_hi = if ivs.iter().any(|i| i.hi.is_none()) {
             None
         } else {
-            ivs.iter().filter_map(|i| i.hi.clone()).max()
+            (0..ivs.len()).max_by_key(|&i| &ivs[i].hi)
         };
-        let merged = Interval { lo, hi };
-        let after = merged.charge();
-        self.trees.insert(tree, vec![merged]);
+        let ivs = self.trees.get_mut(&tree).expect("found above");
+        let before = ivs.iter().map(Interval::charge).sum::<u64>() + ivs.capacity() as u64 * SLOT;
+        // The lowest `lo` and the highest `hi` are moved out, not copied,
+        // and the old buffer is freed before the one-slot buffer is
+        // allocated: the merge allocates nothing while the old list lives.
+        let lo = std::mem::take(&mut ivs[i_lo].lo);
+        let hi = i_hi.and_then(|i| ivs[i].hi.take());
+        ivs.clear();
+        ivs.shrink_to_fit();
+        ivs.reserve_exact(1);
+        ivs.push(Interval { lo, hi });
+        let after = ivs[0].charge() + ivs.capacity() as u64 * SLOT;
         if let Some(c) = &mut self.charge {
             c.shrink(before.saturating_sub(after));
         }
@@ -236,6 +293,24 @@ impl ReadSet {
     #[cfg(test)]
     pub(crate) fn intervals(&self, tree: u64) -> &[Interval] {
         self.trees.get(&tree).map_or(&[], Vec::as_slice)
+    }
+
+    /// Tests only: the bytes of the largest old list buffer that a
+    /// doubling held beside its new one, charged during that doubling and
+    /// released after it: half the largest list's capacity in slots.
+    #[cfg(test)]
+    pub(crate) fn last_growth(&self) -> u64 {
+        self.trees
+            .values()
+            .map(|v| (v.capacity() / 2) as u64 * SLOT)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Bytes reserved for the read set, for tests.
+    #[cfg(test)]
+    pub(crate) fn charged(&self) -> u64 {
+        self.charge.as_ref().map_or(0, Reservation::bytes)
     }
 }
 
@@ -640,7 +715,8 @@ mod tests {
     #[test]
     fn refused_reservations_merge_then_fail() {
         let one = Interval::point(b"k0").charge();
-        let acct = MemoryAccountant::new(4 * one);
+        // Two trees, each with a four-slot list.
+        let acct = MemoryAccountant::new(4 * one + 2 * (TREE_NODE + 4 * SLOT));
         let mut r = ReadSet::default();
         for k in [b"k1", b"k5", b"k9"] {
             r.add(from(&acct), 1, Interval::point(k)).unwrap();
@@ -657,7 +733,7 @@ mod tests {
         );
         let keys = WriteKeys::new(vec![(1, b"k3".as_slice().into())]);
         assert!(r.overlaps(&keys), "k3 lies in the merged interval");
-        assert!(acct.used() <= 4 * one);
+        assert!(acct.used() <= 4 * one + 2 * (TREE_NODE + 4 * SLOT));
         // Tree 2 now merges, then nothing is left to merge.
         let big = Interval::point(&[7u8; 300]);
         assert!(matches!(
@@ -667,6 +743,72 @@ mod tests {
         assert_eq!(r.intervals(2).len(), 1);
         drop(r);
         assert_eq!(acct.used(), 0);
+    }
+
+    /// rmp #136: the read set's heap (allocation counter) stays within the
+    /// most it is charged (the accountant's peak, which sees the doubled
+    /// list buffers reserved beside the old ones) across the growth of
+    /// 200 000 point intervals,
+    /// and of 200 000 range intervals with raised upper bounds, over three
+    /// trees, with four merges. The only heap allowed
+    /// beyond the charge is `IN_FLIGHT`: the interval the caller built and
+    /// has not recorded yet.
+    #[test]
+    fn the_read_set_heap_stays_within_its_charge_over_200_000_intervals() {
+        /// The key buffers of the largest interval below: `lo` and `hi` of
+        /// at most 8 + 63 + 1 bytes each.
+        const IN_FLIGHT: u64 = 2 * (8 + 63 + 1);
+        const N: u64 = 200_000;
+        for range in [false, true] {
+            let acct = MemoryAccountant::new(1 << 30);
+            let mut r = ReadSet::default();
+            let info = allocation_counter::measure(|| {
+                let mut k = Vec::with_capacity(8 + 63);
+                for i in 0..N {
+                    let tree = i % 3;
+                    k.clear();
+                    k.extend_from_slice(&i.to_be_bytes());
+                    k.resize(8 + (i % 40) as usize, 0xAB);
+                    let iv = if range {
+                        Interval::prefix(&k)
+                    } else {
+                        Interval::point(&k)
+                    };
+                    r.add(from(&acct), tree, iv).unwrap();
+                    if range && i % 5 == 0 {
+                        // A raise to a longer bound: a new buffer.
+                        k.truncate(8);
+                        k.resize(8 + (i % 64) as usize, 0xFE);
+                        r.extend_last(from(&acct), tree, Some(&k)).unwrap();
+                    }
+                    if i % 50_000 == 24_999 {
+                        assert!(r.merge_largest());
+                    }
+                }
+            });
+            let ivs: usize = (0..3).map(|t| r.intervals(t).len()).sum();
+            let most = acct.peak();
+            println!(
+                "range {range}: {ivs} intervals, peak heap {} B, held {} B, most charged {most} B, charged {} B",
+                info.bytes_max,
+                info.bytes_current,
+                r.charged()
+            );
+            assert!(ivs > 50_000, "{ivs} intervals");
+            assert!(
+                info.bytes_max <= most + IN_FLIGHT,
+                "range {range}: peak heap {} B, most charged {most} B",
+                info.bytes_max
+            );
+            assert!(
+                info.bytes_current.max(0) as u64 <= r.charged(),
+                "range {range}: heap {} B, charged {} B",
+                info.bytes_current,
+                r.charged()
+            );
+            drop(r);
+            assert_eq!(acct.used(), 0);
+        }
     }
 
     #[test]

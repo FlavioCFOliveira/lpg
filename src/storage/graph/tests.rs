@@ -1201,7 +1201,10 @@ mod graph {
     /// transient heap (its peak less what it keeps) is within the default
     /// write-set quota Q plus [`DELETE_SLACK`] (rmp #130: Q covers the
     /// write set and the key locks and write keys its first spill
-    /// releases, and each is charged its measured heap). The self-loops, two
+    /// releases, and each is charged its measured heap); its peak heap is
+    /// within the transaction's final charge, read set included, plus the
+    /// old buffer of the read set's last list doubling and the same slack
+    /// (rmp #136). The self-loops, two
     /// adjacency entries each, are installed by a bulk build (TS-26 step
     /// 3), without lookup-index entries, so the default lookup indexes are
     /// dropped first.
@@ -1266,11 +1269,23 @@ mod graph {
             });
             assert!(ok);
             assert!(tx.expand(&g, node, IN, None).unwrap().is_empty());
-            let held = tx.memory_held();
+            let (held, reads) = (tx.memory_held(), tx.reads.charged());
+            let growth = tx.reads.last_growth();
             tx.commit().unwrap();
             let transient = info.bytes_max - info.bytes_current.max(0) as u64;
             println!(
-                "degree {degree}: transient heap {transient} bytes, peak {}, write set and locks charged {held}",
+                "degree {degree}: transient heap {transient} bytes, peak {}, kept {}, write set and locks charged {held}, read set charged {reads}, peak less both {}, last read-list doubling {growth}",
+                info.bytes_max,
+                info.bytes_current,
+                info.bytes_max as i64 - (held + reads) as i64
+            );
+            // rmp #136: with the read set charged its heap, the thread's
+            // peak is within what the transaction holds charged at the end,
+            // plus the old read-list buffer its last doubling held (charged
+            // during the doubling), plus the transient slack.
+            assert!(
+                info.bytes_max <= held + reads + growth + DELETE_SLACK,
+                "degree {degree}: peak {} B, charged {held} B + read set {reads} B + doubling {growth} B",
                 info.bytes_max
             );
             transient
@@ -1311,9 +1326,12 @@ mod graph {
     }
 
     /// The transient heap of the degree-10⁵ delete allowed beyond the
-    /// write-set quota (rmp #130 AC 2): the freeze workspace, the chunk
+    /// write-set quota (rmp #130 AC 2), and of its peak beyond the
+    /// transaction's charge (rmp #136): the freeze workspace, the chunk
     /// reads' buffers and the per-call buffers. Measured: 140 211 B of
-    /// transient heap in all, against 74 612 043 B before rmp #130.
+    /// transient heap in all, against 74 612 043 B before rmp #130; a peak
+    /// of 78 748 904 B, 3 212 012 B above the final charge of 75 536 892 B,
+    /// with a last read-list doubling of 6 291 456 B (rmp #136).
     const DELETE_SLACK: u64 = 256 << 10;
 }
 
