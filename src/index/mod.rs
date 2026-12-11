@@ -772,14 +772,26 @@ pub(crate) struct DerivedSpill<'p> {
 }
 
 impl DerivedSpill<'_> {
-    /// A cursor over the writes in `(tree, key)` order.
+    /// The longest value written, in bytes.
+    pub(crate) fn longest(&self) -> usize {
+        self.map.longest()
+    }
+
+    /// Bytes a cursor reserves ([`SpillMap::cursor_bytes`]).
+    pub(crate) fn cursor_bytes(&self) -> u64 {
+        self.map.cursor_bytes()
+    }
+
+    /// A cursor over the writes in `(tree, key)` order, whose memory,
+    /// [`DerivedSpill::cursor_bytes`], the caller has reserved (a large
+    /// commit, before its commit point, rmp #130).
     ///
     /// # Errors
     ///
-    /// The errors of [`SpillMap::cursor`].
-    pub(crate) fn cursor(&self, pool: &crate::storage::pool::Pool) -> Result<DerivedCursor<'_>> {
+    /// The errors of [`SpillMap::cursor_uncharged`].
+    pub(crate) fn cursor_uncharged(&self) -> Result<DerivedCursor<'_>> {
         Ok(DerivedCursor {
-            inner: self.map.cursor(&[], pool)?,
+            inner: self.map.cursor_uncharged(&[])?,
             spill: self,
         })
     }

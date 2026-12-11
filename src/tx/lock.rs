@@ -107,10 +107,23 @@ pub(crate) enum Resource {
     },
 }
 
+/// Bytes a lock entry is charged besides its key bytes (rmp #130): its
+/// slot in the entry map, three times over, because a hash map at a resize
+/// holds its old bucket array and the doubled one, each at most 7/8 full
+/// (heaptrack measured 23.33 MB and 46.66 MB live together); the holder
+/// list's first allocation (four holders); and the owner list's slot,
+/// three times over while that `Vec` doubles.
+const LOCK_ENTRY: u64 = {
+    let slot = size_of::<(Resource, Entry)>() as u64 + 1;
+    3 * (slot * 8).div_ceil(7)
+        + 4 * size_of::<(TxId, Mode)>() as u64
+        + 3 * size_of::<Resource>() as u64
+};
+
 impl Resource {
     /// Bytes a lock entry on this resource is charged to the memory cap
-    /// with (TS-14, TS-08): the resource, its holder entry and its map
-    /// entry.
+    /// with (TS-14, TS-08): [`LOCK_ENTRY`] and twice its key, held by the
+    /// entry map and by the owner's list.
     pub(crate) fn charge(&self) -> u64 {
         let key = match self {
             Resource::Key { key, .. } => key.len() as u64,
@@ -120,7 +133,7 @@ impl Resource {
             | Resource::Schema { .. }
             | Resource::Existence { .. } => 0,
         };
-        key + 128
+        2 * key + LOCK_ENTRY
     }
 }
 

@@ -1198,8 +1198,10 @@ mod graph {
     /// `detach`, it fails after its first chunk, with a peak heap within
     /// 64 KiB of that at degree 10³ (allocation counter). With `detach`,
     /// deleting a node of degree 10⁵ succeeds and leaves no edge, and its
-    /// transient heap (its peak less what it keeps: the write set and the
-    /// locks) is within 64 KiB of that at degree 10³. The self-loops, two
+    /// transient heap (its peak less what it keeps) is within the default
+    /// write-set quota Q plus [`DELETE_SLACK`] (rmp #130: Q covers the
+    /// write set and the key locks and write keys its first spill
+    /// releases, and each is charged its measured heap). The self-loops, two
     /// adjacency entries each, are installed by a bulk build (TS-26 step
     /// 3), without lookup-index entries, so the default lookup indexes are
     /// dropped first.
@@ -1255,12 +1257,7 @@ mod graph {
                 (g.adj, Keys::Fields, &mut adj),
             ],
         );
-        // The write set's in-memory part is bounded by its quota (TS-14
-        // Private write sets, rmp #87): 1 MiB here, so that the transient
-        // heap of the 10^5 delete holds at most that much of it.
-        const QUOTA: u64 = 1 << 20;
         let delete = |node: u64, degree: u64| {
-            crate::tx::FORCED_WS_QUOTA.with(|q| q.set(Some(QUOTA)));
             let mut tx = e.begin(Isolation::Serializable).unwrap();
             assert_eq!(tx.expand(&g, node, OUT, None).unwrap().len() as u64, degree);
             let mut ok = false;
@@ -1271,7 +1268,6 @@ mod graph {
             assert!(tx.expand(&g, node, IN, None).unwrap().is_empty());
             let held = tx.memory_held();
             tx.commit().unwrap();
-            crate::tx::FORCED_WS_QUOTA.with(|q| q.set(None));
             let transient = info.bytes_max - info.bytes_current.max(0) as u64;
             println!(
                 "degree {degree}: transient heap {transient} bytes, peak {}, write set and locks charged {held}",
@@ -1306,11 +1302,19 @@ mod graph {
         assert!(tx.expand(&g, many, OUT, None).unwrap().is_empty());
         assert!(tx.edge(&g, first + FEW).unwrap().is_none());
         tx.abort();
+        let quota = crate::tx::ws_quota(256 << 20);
+        println!("degree 10^5: transient heap {at_many} bytes, quota {quota}");
         assert!(
-            at_many <= at_few + QUOTA + (256 << 10),
-            "transient heap {at_few} bytes at degree 10^3, {at_many} at 10^5"
+            at_many <= quota + DELETE_SLACK,
+            "transient heap {at_few} bytes at degree 10^3, {at_many} at 10^5, quota {quota}"
         );
     }
+
+    /// The transient heap of the degree-10⁵ delete allowed beyond the
+    /// write-set quota (rmp #130 AC 2): the freeze workspace, the chunk
+    /// reads' buffers and the per-call buffers. Measured: 140 211 B of
+    /// transient heap in all, against 74 612 043 B before rmp #130.
+    const DELETE_SLACK: u64 = 256 << 10;
 }
 
 /// `shuttle` schedules of graph writers and checkpoints (TS-30

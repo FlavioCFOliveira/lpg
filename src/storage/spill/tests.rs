@@ -333,9 +333,12 @@ fn enospc_on_a_spill_write_fails_with_storage_full_and_removes_the_file() {
         .unwrap_err();
     assert!(err.is_no_space(), "{err:?}");
     assert_eq!(err.gqlstatus(), codes::C50N00);
-    // The file whose write failed (the offsets file, whose 4 KiB buffer
-    // fills first) is gone; the other remains until the writer is dropped.
-    assert_eq!(tmp_names(&*fault, d), ["ws-0"]);
+    // The file whose write failed (the offsets file `ws-1`, whose 4 KiB
+    // buffer fills first) is gone; the records file and the block-index
+    // file remain until the writer is dropped.
+    let mut names = tmp_names(&*fault, d);
+    names.sort();
+    assert_eq!(names, ["ws-0", "ws-2"]);
     drop(w);
     assert!(tmp_names(&*fault, d).is_empty());
     assert_eq!(e.accountant().used(), used);
@@ -357,10 +360,10 @@ fn enospc_on_a_spill_write_fails_with_storage_full_and_removes_the_file() {
         .unwrap_err();
     assert!(err.is_no_space(), "{err:?}");
     assert_eq!(err.gqlstatus(), codes::C50N00);
-    // ws-0 and ws-1 took the first two names of this open.
+    // ws-0, ws-1 and ws-2 took the first three names of this open.
     assert_eq!(
         tmp_names(&*fault, d),
-        ["sort-2"],
+        ["sort-3"],
         "the failed run's file is removed at once"
     );
     drop(sorter);
@@ -563,7 +566,7 @@ fn a_row_spool_returns_records_in_push_order_across_memory_and_file() {
 
 /// rmp #86: a `SpillMap` gives the lookups of a `BTreeMap` model under a
 /// seeded sequence of inserts (new keys and overwrites, values of 0 to 200
-/// bytes) and lookups that freezes 1, 2, 5, 8, 9, 13 and 20 runs, so that
+/// bytes and, one in 40, of 5 000 bytes, longer than a block) and lookups that freezes 1, 2, 5, 8, 9, 13 and 20 runs, so that
 /// compaction above 8 runs is exercised once and twice. Every lookup of
 /// the sequence (a quarter of it, then 300 after the last run) and, at its
 /// end, every 7th key of the model and its last key give the model's
@@ -617,9 +620,14 @@ fn a_spill_map_equals_a_btreemap_model_with_1_to_20_runs() {
                     assert_eq!(&got, v);
                 }
             } else {
-                let v: Vec<u8> = (0..rng.random_range(0..=200))
-                    .map(|_| rng.random())
-                    .collect();
+                // One value in 40 is longer than a block (rmp #131: a
+                // record that starts a block and crosses into the next).
+                let len = if rng.random_range(0..40) == 0 {
+                    5_000
+                } else {
+                    rng.random_range(0..=200)
+                };
+                let v: Vec<u8> = (0..len).map(|_| rng.random()).collect();
                 map.insert(&k, &v, &mut b).unwrap();
                 model.insert(k, v);
             }
@@ -833,4 +841,96 @@ fn the_spill_primitives_are_send_and_static() {
     owned::<SpillMap>();
     owned::<crate::storage::sort::Sorter>();
     owned::<crate::storage::sort::Sorted>();
+}
+
+/// rmp #131 AC 1: over 8 spilled runs whose key ranges overlap, a point
+/// lookup reads no block of a run whose filter excludes the key and at
+/// most one block of each other run it reaches (block counter
+/// [`spy::BLOCKS_READ`]); a present key reads at most one block of the run
+/// that holds it. The filters' false-positive rate is recorded and
+/// bounded by 2 % (10 bits per key, 6 probes: 0.84 % expected). Filters
+/// and indexes are charged inside the map's grant.
+#[test]
+fn point_lookups_read_no_block_of_a_run_that_lacks_the_key() {
+    use std::cell::Cell;
+    const RUNS: u64 = 8;
+    const PER_RUN: u64 = 4_000;
+    let dir = graph_dir();
+    let (e, _) = engine(dir.path(), no_flush());
+    let used = e.accountant().used();
+    let mut b = Quota::new(e.pool(), 64 << 20);
+    let mut map = SpillMap::new(e.spill_dir(OP_KIND));
+    // A write-set-like key: a tree identifier, 25 bytes, an identifier.
+    let key = |id: u64| -> Vec<u8> {
+        let mut k = 7u64.to_be_bytes().to_vec();
+        k.extend_from_slice(&[1; 25]);
+        k.extend_from_slice(&id.to_be_bytes());
+        k
+    };
+    // Run r holds the even identifiers 2 (i * RUNS + r): every run spans
+    // the whole key range.
+    for r in 0..RUNS {
+        for i in 0..PER_RUN {
+            map.insert(&key(2 * (i * RUNS + r)), &[r as u8], &mut b)
+                .unwrap();
+        }
+        map.freeze(&mut b).unwrap();
+    }
+    assert_eq!(map.runs(), RUNS as usize);
+    assert!(map.runs.iter().all(RunReader::accelerated));
+    let accel = map.accel();
+    assert!(accel > 0 && map.used() <= map.granted && map.granted <= b.reserved());
+    let blocks = || spy::BLOCKS_READ.with(Cell::get);
+    let mut v = Vec::new();
+    let (mut present_blocks, mut admitted, mut probes) = (0u64, 0u64, 0u64);
+    for i in 0..2_000u64 {
+        let id = (i * 7_919) % (RUNS * PER_RUN);
+        let holder = (id % RUNS) as usize;
+        // A present key: the runs newer than its holder are read only
+        // where their filter admits it, one block each.
+        let k = key(2 * id);
+        let h = Bloom::hash(&k);
+        let fp = map.runs[holder + 1..]
+            .iter()
+            .filter(|r| r.filter_admits(h))
+            .count() as u64;
+        let before = blocks();
+        assert!(map.lookup(&k, &mut v).unwrap());
+        assert_eq!(v, [holder as u8]);
+        let read = blocks() - before;
+        assert!(
+            read <= 1 + fp,
+            "present key: {read} blocks, {fp} false positives"
+        );
+        present_blocks += read;
+        // An absent key between two present ones.
+        let k = key(2 * id + 1);
+        let h = Bloom::hash(&k);
+        let fp = map.runs.iter().filter(|r| r.filter_admits(h)).count() as u64;
+        let before = blocks();
+        assert!(!map.lookup(&k, &mut v).unwrap());
+        let read = blocks() - before;
+        assert!(
+            read <= fp,
+            "absent key: {read} blocks, {fp} false positives"
+        );
+        admitted += fp;
+        probes += RUNS;
+    }
+    // Outside every run's range: no block.
+    let before = blocks();
+    assert!(!map.lookup(&key(u64::MAX), &mut v).unwrap());
+    assert!(!map.lookup(&[0; 4], &mut v).unwrap());
+    assert_eq!(blocks(), before);
+    let rate = admitted as f64 / probes as f64;
+    println!(
+        "8 runs: {:.3} blocks per present lookup; filter false positives {admitted} of {probes} \
+         run probes ({:.2} %); filters and indexes {accel} B",
+        present_blocks as f64 / 2_000.0,
+        rate * 100.0
+    );
+    assert!(rate <= 0.02, "false-positive rate {rate}");
+    drop(map);
+    drop(b);
+    assert_eq!(e.accountant().used(), used);
 }

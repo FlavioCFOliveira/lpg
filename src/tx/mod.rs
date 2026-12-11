@@ -124,13 +124,18 @@ pub(crate) fn ws_quota(cap: u64) -> u64 {
 
 /// The budget of a write set (TS-08 Quotas): it grants bytes, reserved
 /// from the pool and held in the transaction's charge, while the write set
-/// holds at most its quota, the cap admits them and the transaction stays
-/// within its memory limit; a refusal makes the write set spill
-/// (FR-LIM-007: also at the transaction's memory limit, 51N73).
+/// with the key locks and write keys its first spill releases holds at
+/// most its quota, the cap admits them and the transaction stays within
+/// its memory limit; a refusal makes the write set spill (FR-LIM-007: also
+/// at the transaction's memory limit, 51N73).
 struct WsBudget<'a> {
     pool: &'a crate::storage::pool::Pool,
     charge: &'a mut Option<Reservation>,
     granted: &'a mut u64,
+    /// The charge of the key locks and write keys that the first spill
+    /// releases ([`Transaction::ws_locks`], `wk_bytes`): inside the quota
+    /// (rmp #130).
+    outside: u64,
     limit: Option<u64>,
     operator_bytes: &'a AtomicU64,
     quota: u64,
@@ -156,7 +161,8 @@ impl Budget for WsBudget<'_> {
     type Error = Error;
 
     fn try_grow(&mut self, bytes: u64) -> Result<bool> {
-        if self.granted.saturating_add(bytes) > self.quota || self.over_limit(bytes) {
+        let held = self.granted.saturating_add(self.outside);
+        if held.saturating_add(bytes) > self.quota || self.over_limit(bytes) {
             return Ok(false);
         }
         match self.pool.reserve(bytes) {
@@ -216,6 +222,12 @@ pub(crate) struct Transaction {
     wk_bytes: u64,
     /// Bytes the write set's budget has granted ([`ws_quota`]).
     ws_granted: u64,
+    /// Bytes of the locks this transaction took, while its write set had
+    /// not spilled, that escalation releases at the first spill: key locks
+    /// on the element and adjacency trees of a graph it writes and the
+    /// existence locks of such a graph. Counted inside the write-set quota
+    /// (rmp #130).
+    ws_locks: u64,
     /// Graphs whose lock this transaction escalated to X (TS-15
     /// Escalation), and their node, edge and adjacency trees.
     pub(crate) escalated: Vec<u64>,
@@ -307,6 +319,7 @@ impl Engine {
             writes: WriteSet::new(self.spill_dir(WS_KIND)),
             wk_bytes: 0,
             ws_granted: 0,
+            ws_locks: 0,
             escalated: Vec::new(),
             escalated_trees: HashSet::new(),
             drops: Vec::new(),
@@ -390,6 +403,7 @@ impl Transaction {
         self.writes = WriteSet::new(self.engine.spill_dir(WS_KIND));
         self.wk_bytes = 0;
         self.ws_granted = 0;
+        self.ws_locks = 0;
         self.escalated.clear();
         self.escalated_trees.clear();
         self.drops.clear();
@@ -679,7 +693,23 @@ impl Transaction {
         for g in &graphs {
             self.escalate(g)?;
         }
+        // Escalation released every lock `ws_locks` counted.
+        self.ws_locks = 0;
         Ok(())
+    }
+
+    /// Whether escalating the graphs this transaction writes would release
+    /// `res` (TS-15 Escalation): a key of one of their element or
+    /// adjacency trees, or a node's existence in one of them.
+    fn released_by_escalation(&self, res: &Resource) -> bool {
+        match res {
+            Resource::Key { tree, .. } => self
+                .graphs
+                .iter()
+                .any(|g| [g.nodes.id(), g.edges.id(), g.adj.id()].contains(tree)),
+            Resource::Existence { graph, .. } => self.graphs.iter().any(|g| g.id == *graph),
+            _ => false,
+        }
     }
 
     /// Records `value` (`Some`) or a delete stamp (`None`) for `key` in
@@ -698,6 +728,7 @@ impl Transaction {
             pool: &core.pool,
             charge: &mut self.charge,
             granted: &mut self.ws_granted,
+            outside: self.ws_locks + self.wk_bytes,
             limit: self.memory_limit,
             operator_bytes: &self.operator_bytes,
             quota: ws_quota(core.accountant.cap()),
@@ -726,6 +757,7 @@ impl Transaction {
             pool: &core.pool,
             charge: &mut self.charge,
             granted: &mut self.ws_granted,
+            outside: self.ws_locks + self.wk_bytes,
             limit: self.memory_limit,
             operator_bytes: &self.operator_bytes,
             quota: ws_quota(core.accountant.cap()),
@@ -745,6 +777,7 @@ impl Transaction {
             pool: &core.pool,
             charge: &mut self.charge,
             granted: &mut self.ws_granted,
+            outside: self.ws_locks + self.wk_bytes,
             limit: self.memory_limit,
             operator_bytes: &self.operator_bytes,
             quota: ws_quota(core.accountant.cap()),
@@ -774,7 +807,14 @@ impl Transaction {
         match core.mvcc.locks.lock(self.id, &res, mode) {
             // An upgrade changes the mode of an entry already charged.
             Ok(Granted::Already | Granted::Upgraded) => Ok(()),
-            Ok(Granted::Now | Granted::AfterWait) => self.reserve(res.charge()),
+            Ok(Granted::Now | Granted::AfterWait) => {
+                let bytes = res.charge();
+                self.reserve(bytes)?;
+                if !self.writes.spilled() && self.released_by_escalation(&res) {
+                    self.ws_locks += bytes;
+                }
+                Ok(())
+            }
             Err(e) => Err(self.fail(e)),
         }
     }

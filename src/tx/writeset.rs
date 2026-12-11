@@ -12,7 +12,8 @@
 //! | 2 | no write: a key the transaction created and then deleted, after the map spilled |
 //!
 //! The map stays in memory while its budget grants it bytes, up to
-//! Q = min(64 MiB, cap / 8) (TS-08 Quotas), and freezes its entries as a
+//! Q = min(64 MiB, cap / 8) (TS-08 Quotas) less the key locks and write
+//! keys its first spill releases (rmp #130), and freezes its entries as a
 //! sorted run in the database's `tmp/` folder when the budget refuses
 //! (TS-05 Spill files). A lookup reads the in-memory entries, then the
 //! runs from the newest; a cursor merges them, the newest value of each key
@@ -252,6 +253,31 @@ impl WriteSet {
     pub(crate) fn cursor_all(&self, pool: &Pool) -> Result<WsCursor<'_>> {
         Ok(WsCursor {
             inner: self.map.cursor(&[], pool)?,
+            tree: None,
+            voided: &self.voided,
+            done: false,
+        })
+    }
+
+    /// The longest value written, its tag byte included.
+    pub(crate) fn longest(&self) -> usize {
+        self.map.longest()
+    }
+
+    /// Bytes a cursor of the write set reserves ([`SpillMap::cursor_bytes`]).
+    pub(crate) fn cursor_bytes(&self) -> u64 {
+        self.map.cursor_bytes()
+    }
+
+    /// [`WriteSet::cursor_all`] whose memory, [`WriteSet::cursor_bytes`],
+    /// the caller has reserved.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`SpillMap::cursor_uncharged`].
+    pub(crate) fn cursor_all_uncharged(&self) -> Result<WsCursor<'_>> {
+        Ok(WsCursor {
+            inner: self.map.cursor_uncharged(&[])?,
             tree: None,
             voided: &self.voided,
             done: false,

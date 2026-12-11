@@ -2528,6 +2528,17 @@ mod index {
         tx.abort();
     }
 
+    /// Runs `f` with a write-set quota of 3 MiB, so that the 2 000 writes of
+    /// its transaction stay in memory with their key locks and write keys
+    /// (rmp #130: the default quota, 512 KiB at a 4 MiB cap, covers the
+    /// locks too and would make it spill, releasing them).
+    fn unspilled<T>(f: impl FnOnce() -> T) -> T {
+        crate::tx::FORCED_WS_QUOTA.with(|c| c.set(Some(3 << 20)));
+        let r = f();
+        crate::tx::FORCED_WS_QUOTA.with(|c| c.set(None));
+        r
+    }
+
     /// Asserts that less than one page of the cap is free.
     fn assert_cache_full(e: &Engine) {
         let a = &e.core().accountant;
@@ -2623,7 +2634,7 @@ mod index {
     fn an_indexed_commit_on_a_full_cache_evicts_for_its_write_keys() {
         let (_d, e, k, id) = small_cap_db();
         fill_cache(&e, &k);
-        let (tx, _) = create_indexed(&e, &k);
+        let (tx, _) = unspilled(|| create_indexed(&e, &k));
         assert_cache_full(&e);
         tx.commit().unwrap();
         assert_intact(&e);
@@ -2640,7 +2651,7 @@ mod index {
         let (_d, e, k, id) = small_cap_db();
         let nodes = deleted_at_one(&e, &k);
         fill_cache(&e, &k);
-        let tx = set_p(&e, &k, &nodes, 1);
+        let tx = unspilled(|| set_p(&e, &k, &nodes, 1));
         assert_cache_full(&e);
         tx.commit().unwrap();
         assert_intact(&e);

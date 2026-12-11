@@ -30,12 +30,21 @@
 //!   little-endian), the key and the value ([`put_record`]): the format of
 //!   sorter runs, runs and row spools.
 //! - **Runs** ([`RunWriter`], [`RunReader`]). Records sorted by key, keys of
-//!   at most [`RUN_KEY`] bytes (a 1 024-byte key and its tree), then one 8-byte offset per record, then a footer:
-//!   record count, offset-array position, first and last key, then the
-//!   footer length and its CRC-32C. A point lookup is a binary search over
-//!   the offset array; a range cursor starts at a lower bound. Both read
-//!   through a cache of one block. The footer at the end of the file
-//!   follows LevelDB's table layout (R-LEVELDB `doc/table_format.md:14, 46`).
+//!   at most [`RUN_KEY`] bytes (a 1 024-byte key and its tree), then one
+//!   8-byte offset per record, then the block index, then a footer: record
+//!   count, offset-array position, index position and entry count, first
+//!   and last key, then the footer length and its CRC-32C. A record never
+//!   crosses a block boundary unless it starts a block: the writer pads the
+//!   rest of a block that cannot hold the next record. The block index has
+//!   one entry per block where a record starts: its position, ordinal and
+//!   key. The reader keeps the index in memory, with a Bloom filter of the
+//!   run's keys built by the writer ([`Bloom`]), so a point lookup reads no
+//!   block of a run whose filter excludes the key and one block otherwise
+//!   (rmp #131). Without an index (its memory refused) a lookup is a binary
+//!   search over the offset array. The layout follows LevelDB's table:
+//!   data blocks, then a filter and an index with one entry per data block,
+//!   found through a footer at the end of the file (R-LEVELDB @ `2946558`
+//!   `doc/table_format.md:12-13, 41-47, 55-83`).
 //! - **Budgets** ([`Budget`]; design Q1 of M-S8Q, rmp #86). A user that can
 //!   spill asks its budget for memory before it allocates: a refusal
 //!   (`Ok(false)`, at the quota, the cap or the transaction's memory limit)
@@ -314,6 +323,8 @@ impl SpillFile {
         let at = first * BLOCK as u64;
         let phys = usize::try_from((n * BLOCK as u64).min(self.len - at))
             .map_err(|_| Error::InvalidArgument("a spill read larger than memory"))?;
+        #[cfg(test)]
+        spy::BLOCKS_READ.with(|c| c.set(c.get() + n));
         let start = out.len();
         out.resize(start + phys, 0);
         let checked = self
@@ -502,24 +513,132 @@ impl SpillWriter {
     }
 }
 
-/// Memory a [`RunWriter`] reserves: its write buffer, the one-block buffer
-/// of its offsets, and the first and last keys.
-pub(crate) const RUN_WRITER_MEMORY: usize = WRITE_BUFFER + BLOCK + 2 * RUN_KEY;
+/// Memory a [`RunWriter`] reserves: its write buffer, the one-block buffers
+/// of its offsets and of its block index, and the first and last keys. Its
+/// filter, when it builds one, is charged by its caller.
+pub(crate) const RUN_WRITER_MEMORY: usize = WRITE_BUFFER + 2 * BLOCK + 2 * RUN_KEY;
 /// Memory a [`RunReader`] or a [`RunCursor`] reserves: one block, a key and
-/// the footer.
+/// the footer. A reader's filter and block index are charged apart
+/// ([`RunReader::accel_bytes`]).
 pub(crate) const RUN_READER_MEMORY: usize = BLOCK + 3 * RUN_KEY + 64;
-/// Longest footer: count, offset-array position, two key lengths and two
-/// keys.
-const MAX_FOOTER: usize = 8 + 8 + 2 + RUN_KEY + 2 + RUN_KEY;
+/// Longest footer: count, offset-array position, index position, index
+/// entries, two key lengths and two keys.
+const MAX_FOOTER: usize = 4 * 8 + 2 + RUN_KEY + 2 + RUN_KEY;
+/// Shortest footer: four counters and two empty keys.
+const MIN_FOOTER: usize = 4 * 8 + 2 + 2;
+/// Key length of a pad record: the rest of its block holds no record.
+const PAD: u32 = u32::MAX;
+/// Bytes of a block-index entry on disk before its key: position,
+/// ordinal and key length.
+const INDEX_HEAD: usize = 8 + 8 + 2;
+/// Zero bytes the writer pads with.
+static ZEROS: [u8; PAYLOAD] = [0; PAYLOAD];
+
+/// Bits of a run's Bloom filter per key: LevelDB's recommended setting
+/// (R-LEVELDB @ `2946558` `include/leveldb/filter_policy.h`,
+/// `util/bloom.cc:19-34`), about 0.84 % false positives with 6 probes.
+const FILTER_BITS_PER_KEY: u64 = 10;
+/// Probes per key: `bits per key × 0.69` (ln 2), rounded down, as LevelDB.
+const FILTER_PROBES: u64 = 6;
+/// Bytes a [`SpillMap`] charges each entry for its share of the filter of
+/// the run it is frozen into: at least [`FILTER_BITS_PER_KEY`] bits.
+pub(crate) const FILTER_KEY: u64 = 2;
+
+/// A Bloom filter of a run's keys (rmp #131): a lookup of a key it
+/// excludes reads no block of the run. Double hashing of one 64-bit
+/// SipHash-1-3 value, `h1 + i × h2` (Kirsch and Mitzenmacher), as LevelDB
+/// derives its probes from one hash and a rotated delta
+/// (`util/bloom.cc:46-51`). A false positive costs one block read, never a
+/// wrong answer.
+pub(crate) struct Bloom {
+    words: Vec<u64>,
+    bits: u64,
+}
+
+impl Bloom {
+    /// A filter sized for `keys` keys: at least 64 bits.
+    fn new(keys: u64) -> Bloom {
+        let bits = Bloom::bits_for(keys);
+        Bloom {
+            words: vec![0; usize::try_from(bits / 64).unwrap_or(usize::MAX)],
+            bits,
+        }
+    }
+
+    fn bits_for(keys: u64) -> u64 {
+        keys.saturating_mul(FILTER_BITS_PER_KEY)
+            .max(64)
+            .div_ceil(64)
+            .saturating_mul(64)
+    }
+
+    /// Bytes of the filter for `keys` keys.
+    pub(crate) fn bytes_for(keys: u64) -> u64 {
+        Bloom::bits_for(keys) / 8
+    }
+
+    /// The hash of `key` the probes are derived from.
+    pub(crate) fn hash(key: &[u8]) -> u64 {
+        use std::hash::Hasher;
+        let mut h = std::hash::DefaultHasher::new();
+        h.write(key);
+        h.finish()
+    }
+
+    fn probes(&self, h: u64) -> impl Iterator<Item = u64> + '_ {
+        let (h1, h2) = (h & 0xFFFF_FFFF, (h >> 32) | 1);
+        (0..FILTER_PROBES).map(move |i| h1.wrapping_add(i.wrapping_mul(h2)) % self.bits)
+    }
+
+    fn add(&mut self, h: u64) {
+        let (h1, h2) = (h & 0xFFFF_FFFF, (h >> 32) | 1);
+        for i in 0..FILTER_PROBES {
+            let bit = h1.wrapping_add(i.wrapping_mul(h2)) % self.bits;
+            self.words[(bit / 64) as usize] |= 1 << (bit % 64);
+        }
+    }
+
+    /// Whether the key of hash `h` may be in the run: `false` means it is
+    /// not.
+    pub(crate) fn may_contain(&self, h: u64) -> bool {
+        self.probes(h)
+            .all(|bit| self.words[(bit / 64) as usize] & (1 << (bit % 64)) != 0)
+    }
+
+    /// Bytes the filter holds.
+    fn bytes(&self) -> u64 {
+        (self.words.capacity() * 8) as u64
+    }
+}
+
+/// Writes the pad of the `rest` bytes left in the current block of `w`.
+fn pad(w: &mut SpillWriter, rest: usize) -> Result<()> {
+    if rest < RECORD_HEAD {
+        // Fewer bytes than a record header: skipped by rule.
+        return w.write(&ZEROS[..rest]);
+    }
+    let mut h = [0u8; RECORD_HEAD];
+    h[..4].copy_from_slice(&PAD.to_le_bytes());
+    h[4..].copy_from_slice(&((rest - RECORD_HEAD) as u32).to_le_bytes());
+    w.write(&h)?;
+    w.write(&ZEROS[..rest - RECORD_HEAD])
+}
 
 /// Writes a run: records in strictly increasing key order.
 ///
-/// The offsets go to a second spill file while the records are written,
-/// and are copied after them by [`RunWriter::finish`], so the writer's
-/// memory does not grow with the record count.
+/// The offsets and the block index go to two more spill files while the
+/// records are written, and are copied after them by [`RunWriter::finish`],
+/// so the writer's memory does not grow with the record count.
 pub(crate) struct RunWriter {
     data: SpillWriter,
     offsets: SpillWriter,
+    index: SpillWriter,
+    /// Entries written to `index`.
+    index_entries: u64,
+    /// The block of the last index entry.
+    indexed: Option<u64>,
+    /// The filter of the keys added, when the caller asked for one.
+    filter: Option<Bloom>,
     count: u64,
     first: Vec<u8>,
     last: Vec<u8>,
@@ -530,7 +649,7 @@ pub(crate) struct RunWriter {
 
 impl RunWriter {
     /// Starts a run in `dir`, reserving its buffers from `pool`'s
-    /// accountant (TS-08).
+    /// accountant (TS-08). It builds no filter.
     ///
     /// # Errors
     ///
@@ -538,25 +657,36 @@ impl RunWriter {
     /// [`Error::Io`] if a file cannot be created.
     pub(crate) fn new(dir: &mut SpillDir, pool: &Pool) -> Result<RunWriter> {
         let memory = pool.reserve(RUN_WRITER_MEMORY as u64)?;
-        RunWriter::start(dir, Some(memory))
+        RunWriter::start(dir, Some(memory), None)
     }
 
-    /// Starts a run in `dir` whose memory, [`RUN_WRITER_MEMORY`] bytes, the
-    /// caller has reserved from its workspace (a [`SpillMap`]).
+    /// Starts a run in `dir` whose memory, [`RUN_WRITER_MEMORY`] bytes and
+    /// [`Bloom::bytes_for`] `filter_keys` when it is given, the caller has
+    /// reserved from its workspace (a [`SpillMap`]). With `filter_keys`,
+    /// the writer builds a filter sized for that many keys.
     ///
     /// # Errors
     ///
     /// [`Error::Io`] if a file cannot be created.
-    pub(crate) fn uncharged(dir: &mut SpillDir) -> Result<RunWriter> {
-        RunWriter::start(dir, None)
+    pub(crate) fn uncharged(dir: &mut SpillDir, filter_keys: Option<u64>) -> Result<RunWriter> {
+        RunWriter::start(dir, None, filter_keys.map(Bloom::new))
     }
 
-    fn start(dir: &mut SpillDir, memory: Option<Reservation>) -> Result<RunWriter> {
+    fn start(
+        dir: &mut SpillDir,
+        memory: Option<Reservation>,
+        filter: Option<Bloom>,
+    ) -> Result<RunWriter> {
         let data = SpillWriter::new(dir.create()?, Vec::with_capacity(WRITE_BUFFER))?;
         let offsets = SpillWriter::new(dir.create()?, Vec::with_capacity(BLOCK))?;
+        let index = SpillWriter::new(dir.create()?, Vec::with_capacity(BLOCK))?;
         Ok(RunWriter {
             data,
             offsets,
+            index,
+            index_entries: 0,
+            indexed: None,
+            filter,
             count: 0,
             first: Vec::with_capacity(RUN_KEY),
             last: Vec::with_capacity(RUN_KEY),
@@ -580,7 +710,27 @@ impl RunWriter {
                 "run keys are not strictly increasing",
             ));
         }
-        self.offsets.write(&self.data.payload_len().to_le_bytes())?;
+        // A record that does not fit in the rest of its block starts the
+        // next one, so that a lookup reads one block (rmp #131).
+        let len = RECORD_HEAD + key.len() + value.len();
+        let off = (self.data.payload_len() % PAYLOAD as u64) as usize;
+        if off != 0 && len > PAYLOAD - off {
+            pad(&mut self.data, PAYLOAD - off)?;
+        }
+        let pos = self.data.payload_len();
+        let block = pos / PAYLOAD as u64;
+        if self.indexed != Some(block) {
+            self.index.write(&pos.to_le_bytes())?;
+            self.index.write(&self.count.to_le_bytes())?;
+            self.index.write(&(key.len() as u16).to_le_bytes())?;
+            self.index.write(key)?;
+            self.index_entries += 1;
+            self.indexed = Some(block);
+        }
+        if let Some(f) = self.filter.as_mut() {
+            f.add(Bloom::hash(key));
+        }
+        self.offsets.write(&pos.to_le_bytes())?;
         self.data.write(&record_head(key, value))?;
         self.data.write(key)?;
         self.data.write(value)?;
@@ -593,23 +743,36 @@ impl RunWriter {
         Ok(())
     }
 
-    /// Writes the offset array and the footer, and returns the run's file.
+    /// Writes the offset array, the block index and the footer, and
+    /// returns the run's file; a filter is dropped.
     ///
     /// # Errors
     ///
     /// [`Error::Io`] if a file cannot be written or read back.
-    pub(crate) fn finish(mut self) -> Result<SpillFile> {
+    pub(crate) fn finish(self) -> Result<SpillFile> {
+        Ok(self.finish_run()?.0)
+    }
+
+    /// As [`RunWriter::finish`], and returns the filter built, which the
+    /// caller hands to the run's reader ([`RunReader::set_filter`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`RunWriter::finish`].
+    pub(crate) fn finish_run(mut self) -> Result<(SpillFile, Option<Bloom>)> {
         let offsets_at = self.data.payload_len();
-        let (offsets, mut buf) = self.offsets.finish()?;
-        for b in 0..offsets.blocks() {
-            buf.clear();
-            offsets.read_blocks(b, 1, &mut buf)?;
-            self.data.write(&buf)?;
-        }
-        drop(offsets);
+        let (offsets, buf) = self.offsets.finish()?;
+        let buf = copy_blocks(&offsets, buf, &mut self.data)?;
+        drop((offsets, buf));
+        let index_at = self.data.payload_len();
+        let (index, buf) = self.index.finish()?;
+        let buf = copy_blocks(&index, buf, &mut self.data)?;
+        drop((index, buf));
         let mut footer = Vec::with_capacity(MAX_FOOTER + 8);
         footer.extend_from_slice(&self.count.to_le_bytes());
         footer.extend_from_slice(&offsets_at.to_le_bytes());
+        footer.extend_from_slice(&index_at.to_le_bytes());
+        footer.extend_from_slice(&self.index_entries.to_le_bytes());
         for k in [&self.first, &self.last] {
             footer.extend_from_slice(&(k.len() as u16).to_le_bytes());
             footer.extend_from_slice(k);
@@ -619,8 +782,19 @@ impl RunWriter {
         footer.extend_from_slice(&crc.to_le_bytes());
         self.data.write(&footer)?;
         let (file, _) = self.data.finish()?;
-        Ok(file)
+        Ok((file, self.filter))
     }
+}
+
+/// Appends the payload of every block of `from` to `to`, through `buf`
+/// (one block), and returns `buf`.
+fn copy_blocks(from: &SpillFile, mut buf: Vec<u8>, to: &mut SpillWriter) -> Result<Vec<u8>> {
+    for b in 0..from.blocks() {
+        buf.clear();
+        from.read_blocks(b, 1, &mut buf)?;
+        to.write(&buf)?;
+    }
+    Ok(buf)
 }
 
 /// A cache of one block of a spill file.
@@ -688,12 +862,37 @@ impl Block {
         self.read(file, pos, &mut h)?;
         Ok(head_lens(&h))
     }
+
+    /// The position of the record at or after `pos`, past a pad: the
+    /// caller knows that a record follows.
+    fn skip_pad(&mut self, file: &SpillFile, mut pos: u64) -> Result<u64> {
+        loop {
+            let rest = PAYLOAD - (pos % PAYLOAD as u64) as usize;
+            if rest < RECORD_HEAD {
+                pos += rest as u64;
+                continue;
+            }
+            let (k, v) = self.head(file, pos)?;
+            if k == PAD as usize {
+                if v != rest - RECORD_HEAD {
+                    return Err(damaged("a run pad of a wrong length"));
+                }
+                pos += rest as u64;
+                continue;
+            }
+            return Ok(pos);
+        }
+    }
 }
 
 /// The parts of a run that its lookups read.
 struct RunIndex {
     count: u64,
     offsets_at: u64,
+    index_at: u64,
+    index_entries: u64,
+    /// Bytes of the block index on disk.
+    index_len: u64,
 }
 
 impl RunIndex {
@@ -731,21 +930,66 @@ impl RunIndex {
     }
 }
 
+/// A run's block index in memory: per block where a record starts, the
+/// position and ordinal of that record and the end of its key in `keys`.
+struct BlockIndex {
+    entries: Vec<(u64, u64, u32)>,
+    keys: Vec<u8>,
+}
+
+impl BlockIndex {
+    fn key(&self, i: usize) -> &[u8] {
+        let start = if i == 0 {
+            0
+        } else {
+            self.entries[i - 1].2 as usize
+        };
+        &self.keys[start..self.entries[i].2 as usize]
+    }
+
+    fn bytes(&self) -> u64 {
+        (self.entries.capacity() * size_of::<(u64, u64, u32)>() + self.keys.capacity()) as u64
+    }
+}
+
+/// The block cache and key buffer of a reader's point lookups.
+struct Probe {
+    cache: Block,
+    key: Vec<u8>,
+}
+
+impl Probe {
+    fn new() -> Probe {
+        Probe {
+            cache: Block::new(),
+            key: Vec::with_capacity(RUN_KEY),
+        }
+    }
+}
+
 /// Reads a run written by [`RunWriter`].
 pub(crate) struct RunReader {
     file: SpillFile,
     index: RunIndex,
     first: Vec<u8>,
     last: Vec<u8>,
-    cache: Block,
-    scratch: Vec<u8>,
+    /// The block cache of point lookups and seeks, kept between calls; a
+    /// call that finds it borrowed uses a cache of its own.
+    probe: std::cell::RefCell<Probe>,
+    /// The block index, once loaded ([`RunReader::load_index`]).
+    blocks: Option<BlockIndex>,
+    /// The filter of the run's keys, if its writer built one.
+    filter: Option<Bloom>,
     /// `None` when the caller accounts for the reader's memory.
     _memory: Option<Reservation>,
+    /// The block index's memory, when [`RunReader::open`] reserved it.
+    _index_memory: Option<Reservation>,
 }
 
 impl RunReader {
     /// Opens the run in `file`, reading and checking its footer, and
-    /// reserves its block cache from `pool`'s accountant.
+    /// reserves its block cache and its block index from `pool`'s
+    /// accountant.
     ///
     /// # Errors
     ///
@@ -753,11 +997,15 @@ impl RunReader {
     /// is not a whole run; any other I/O error.
     pub(crate) fn open(file: SpillFile, pool: &Pool) -> Result<RunReader> {
         let memory = pool.reserve(RUN_READER_MEMORY as u64)?;
-        RunReader::read(file, Some(memory))
+        let mut r = RunReader::read(file, Some(memory))?;
+        r._index_memory = Some(pool.reserve(r.index_bytes())?);
+        r.load_index()?;
+        Ok(r)
     }
 
-    /// Opens the run in `file`, whose memory, [`RUN_READER_MEMORY`] bytes,
-    /// the caller has reserved from its workspace (a [`SpillMap`]).
+    /// Opens the run in `file`, without its block index, whose memory,
+    /// [`RUN_READER_MEMORY`] bytes, the caller has reserved from its
+    /// workspace (a [`SpillMap`]).
     ///
     /// # Errors
     ///
@@ -776,7 +1024,7 @@ impl RunReader {
         cache.read(&file, len - 8, &mut trailer)?;
         let flen = u32::from_le_bytes(trailer[..4].try_into().expect("4 bytes")) as usize;
         let crc = u32::from_le_bytes(trailer[4..].try_into().expect("4 bytes"));
-        if !(20..=MAX_FOOTER).contains(&flen) || flen as u64 + 8 > len {
+        if !(MIN_FOOTER..=MAX_FOOTER).contains(&flen) || flen as u64 + 8 > len {
             return Err(damaged("a run footer of a wrong length"));
         }
         let mut footer = Vec::with_capacity(MAX_FOOTER + 4);
@@ -785,9 +1033,10 @@ impl RunReader {
         if crc32c::crc32c(&footer) != crc {
             return Err(damaged("a run footer fails its CRC-32C"));
         }
-        let count = u64::from_le_bytes(footer[..8].try_into().expect("8 bytes"));
-        let offsets_at = u64::from_le_bytes(footer[8..16].try_into().expect("8 bytes"));
-        let mut at = 16;
+        let word =
+            |i: usize| u64::from_le_bytes(footer[8 * i..8 * i + 8].try_into().expect("8 bytes"));
+        let (count, offsets_at, index_at, index_entries) = (word(0), word(1), word(2), word(3));
+        let mut at = 32;
         let mut key = || -> Result<Vec<u8>> {
             let n = footer
                 .get(at..at + 2)
@@ -801,21 +1050,37 @@ impl RunReader {
             Ok(k)
         };
         let (first, last) = (key()?, key()?);
-        let whole = count
-            .checked_mul(8)
-            .and_then(|o| o.checked_add(offsets_at))
-            .and_then(|e| e.checked_add(flen as u64 + 8));
-        if at != flen || whole != Some(len) {
+        let offsets_end = count.checked_mul(8).and_then(|o| o.checked_add(offsets_at));
+        let index_len = (len - 8 - flen as u64).checked_sub(index_at);
+        let index_min = index_entries.checked_mul(INDEX_HEAD as u64);
+        let whole = offsets_end == Some(index_at)
+            && index_len
+                .zip(index_min)
+                .is_some_and(|(l, m)| l >= m && l - m <= index_entries * RUN_KEY as u64)
+            && index_entries <= count
+            && (count == 0) == (index_entries == 0);
+        if at != flen || !whole {
             return Err(damaged("a malformed run footer"));
         }
         Ok(RunReader {
             file,
-            index: RunIndex { count, offsets_at },
+            index: RunIndex {
+                count,
+                offsets_at,
+                index_at,
+                index_entries,
+                index_len: index_len.unwrap_or(0),
+            },
             first,
             last,
-            cache,
-            scratch: Vec::with_capacity(RUN_KEY),
+            probe: std::cell::RefCell::new(Probe {
+                cache,
+                key: Vec::with_capacity(RUN_KEY),
+            }),
+            blocks: None,
+            filter: None,
             _memory: memory,
+            _index_memory: None,
         })
     }
 
@@ -829,6 +1094,128 @@ impl RunReader {
         (&self.first, &self.last)
     }
 
+    /// Bytes [`RunReader::load_index`] allocates: the index entries and
+    /// their keys.
+    pub(crate) fn index_bytes(&self) -> u64 {
+        let n = self.index.index_entries;
+        let keys = self.index.index_len - n * INDEX_HEAD as u64;
+        n * size_of::<(u64, u64, u32)>() as u64 + keys
+    }
+
+    /// Reads the block index into memory: point lookups then read one
+    /// block of the run.
+    ///
+    /// # Errors
+    ///
+    /// An `InvalidData` [`Error::Io`] for a malformed index or a block that
+    /// fails its CRC-32C; any other I/O error.
+    pub(crate) fn load_index(&mut self) -> Result<()> {
+        let bytes = self.index_bytes();
+        let n = self.index.index_entries;
+        let mut entries = Vec::with_capacity(n as usize);
+        let keys_cap = bytes - n * size_of::<(u64, u64, u32)>() as u64;
+        let mut keys = Vec::with_capacity(keys_cap as usize);
+        let cache = &mut self.probe.get_mut().cache;
+        let mut pos = self.index.index_at;
+        let mut head = [0u8; INDEX_HEAD];
+        let mut prev: Option<(u64, u64)> = None;
+        for _ in 0..n {
+            cache.read(&self.file, pos, &mut head)?;
+            let at = u64::from_le_bytes(head[..8].try_into().expect("8 bytes"));
+            let ord = u64::from_le_bytes(head[8..16].try_into().expect("8 bytes"));
+            let k = usize::from(u16::from_le_bytes([head[16], head[17]]));
+            let ordered = prev.is_none_or(|(p, o)| at > p && ord > o);
+            if !ordered || at >= self.index.offsets_at || ord >= self.index.count || k > RUN_KEY {
+                return Err(damaged("a malformed run index"));
+            }
+            if keys.len() + k > keys.capacity() {
+                return Err(damaged("a malformed run index"));
+            }
+            let start = keys.len();
+            keys.resize(start + k, 0);
+            cache.read(&self.file, pos + INDEX_HEAD as u64, &mut keys[start..])?;
+            entries.push((at, ord, keys.len() as u32));
+            prev = Some((at, ord));
+            pos += (INDEX_HEAD + k) as u64;
+        }
+        if keys.len() as u64 != keys_cap || (n > 0 && entries[0].0 != 0) {
+            return Err(damaged("a malformed run index"));
+        }
+        self.blocks = Some(BlockIndex { entries, keys });
+        Ok(())
+    }
+
+    /// Gives the reader the filter its writer built.
+    pub(crate) fn set_filter(&mut self, filter: Option<Bloom>) {
+        self.filter = filter;
+    }
+
+    /// Bytes of the filter and of the block index held.
+    pub(crate) fn accel_bytes(&self) -> u64 {
+        self.filter.as_ref().map_or(0, Bloom::bytes)
+            + self.blocks.as_ref().map_or(0, BlockIndex::bytes)
+    }
+
+    /// Whether the filter, if any, admits the key of hash `h` (tests).
+    #[cfg(test)]
+    pub(crate) fn filter_admits(&self, h: u64) -> bool {
+        self.filter.as_ref().is_none_or(|f| f.may_contain(h))
+    }
+
+    /// Whether the reader holds a filter and a block index (tests).
+    #[cfg(test)]
+    pub(crate) fn accelerated(&self) -> bool {
+        self.filter.is_some() && self.blocks.is_some()
+    }
+
+    /// The ordinal and position of the first record whose key is at least
+    /// `key`, or the count and the offset array's position if none.
+    fn locate(&self, cache: &mut Block, key: &[u8], scratch: &mut Vec<u8>) -> Result<(u64, u64)> {
+        let Some(bi) = &self.blocks else {
+            let i = self.index.lower_bound(cache, &self.file, key, scratch)?;
+            let pos = if i < self.index.count {
+                self.index.offset(cache, &self.file, i)?
+            } else {
+                self.index.offsets_at
+            };
+            return Ok((i, pos));
+        };
+        let n = bi.entries.len();
+        // The last block whose first key is at most `key`.
+        let (mut lo, mut hi) = (0, n);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if bi.key(mid) <= key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == 0 {
+            return Ok(match bi.entries.first() {
+                Some(&(pos, ord, _)) => (ord, pos),
+                None => (self.index.count, self.index.offsets_at),
+            });
+        }
+        let (mut pos, mut ord, _) = bi.entries[lo - 1];
+        let (end_ord, end_pos) = match bi.entries.get(lo) {
+            Some(&(p, o, _)) => (o, p),
+            None => (self.index.count, self.index.offsets_at),
+        };
+        // The records starting in that block: one block read.
+        while ord < end_ord {
+            pos = cache.skip_pad(&self.file, pos)?;
+            let (k, v) = cache.head(&self.file, pos)?;
+            cache.read_vec(&self.file, pos + RECORD_HEAD as u64, k, scratch)?;
+            if scratch.as_slice() >= key {
+                return Ok((ord, pos));
+            }
+            pos += (RECORD_HEAD + k + v) as u64;
+            ord += 1;
+        }
+        Ok((end_ord, end_pos))
+    }
+
     /// Point lookup: puts the value of `key` in `value` and returns `true`,
     /// or returns `false` if the run does not hold `key`.
     ///
@@ -837,45 +1224,60 @@ impl RunReader {
     /// An `InvalidData` [`Error::Io`] if a block fails its CRC-32C or the
     /// run is malformed; any other I/O error.
     pub(crate) fn get(&mut self, key: &[u8], value: &mut Vec<u8>) -> Result<bool> {
-        let RunReader {
-            file,
-            index,
-            first,
-            last,
-            cache,
-            scratch,
-            ..
-        } = self;
-        if index.count == 0 || key < first.as_slice() || key > last.as_slice() {
-            return Ok(false);
-        }
-        let i = index.lower_bound(cache, file, key, scratch)?;
-        if i == index.count {
-            return Ok(false);
-        }
-        let pos = index.offset(cache, file, i)?;
-        let (k, v) = cache.head(file, pos)?;
-        cache.read_vec(file, pos + RECORD_HEAD as u64, k, scratch)?;
-        if scratch.as_slice() != key {
-            return Ok(false);
-        }
-        cache.read_vec(file, pos + (RECORD_HEAD + k) as u64, v, value)?;
-        Ok(true)
+        self.lookup(key, value)
     }
 
-    /// [`RunReader::get`] through `&self`, with a block cache of this call.
+    /// [`RunReader::get`] through `&self`.
     ///
     /// # Errors
     ///
     /// As [`RunReader::get`].
     pub(crate) fn lookup(&self, key: &[u8], value: &mut Vec<u8>) -> Result<bool> {
-        let mut k = Vec::new();
-        Ok(self.seek(key, true, &mut k, value)? && k == key)
+        self.lookup_hashed(key, Bloom::hash(key), value)
+    }
+
+    /// [`RunReader::lookup`] of `key`, whose [`Bloom::hash`] is `h`: no
+    /// block is read when the filter excludes the key, one block (more for
+    /// a record longer than a block) when the reader holds its index.
+    ///
+    /// # Errors
+    ///
+    /// As [`RunReader::get`].
+    pub(crate) fn lookup_hashed(&self, key: &[u8], h: u64, value: &mut Vec<u8>) -> Result<bool> {
+        if self.index.count == 0 || key < self.first.as_slice() || key > self.last.as_slice() {
+            return Ok(false);
+        }
+        if self.filter.as_ref().is_some_and(|f| !f.may_contain(h)) {
+            return Ok(false);
+        }
+        self.with_probe(|p| {
+            let (i, pos) = self.locate(&mut p.cache, key, &mut p.key)?;
+            if i == self.index.count {
+                return Ok(false);
+            }
+            let (k, v) = p.cache.head(&self.file, pos)?;
+            p.cache
+                .read_vec(&self.file, pos + RECORD_HEAD as u64, k, &mut p.key)?;
+            if p.key.as_slice() != key {
+                return Ok(false);
+            }
+            p.cache
+                .read_vec(&self.file, pos + (RECORD_HEAD + k) as u64, v, value)?;
+            Ok(true)
+        })
+    }
+
+    /// Runs `f` with the reader's probe, or a probe of this call when it
+    /// is borrowed.
+    fn with_probe<T>(&self, f: impl FnOnce(&mut Probe) -> Result<T>) -> Result<T> {
+        match self.probe.try_borrow_mut() {
+            Ok(mut p) => f(&mut p),
+            Err(_) => f(&mut Probe::new()),
+        }
     }
 
     /// The first record whose key is at least `key` (above it, unless
-    /// `inclusive`) into `k` and `v`; `false` if there is none. Reads
-    /// through a block cache of this call.
+    /// `inclusive`) into `k` and `v`; `false` if there is none.
     ///
     /// # Errors
     ///
@@ -890,26 +1292,29 @@ impl RunReader {
         if self.index.count == 0 || key > self.last.as_slice() {
             return Ok(false);
         }
-        let mut cache = Block::new();
-        let mut i = if key <= self.first.as_slice() {
-            0
-        } else {
-            self.index.lower_bound(&mut cache, &self.file, key, k)?
-        };
-        loop {
-            if i == self.index.count {
-                return Ok(false);
+        self.with_probe(|p| {
+            let cache = &mut p.cache;
+            let (mut i, mut pos) = if key <= self.first.as_slice() {
+                (0, 0)
+            } else {
+                self.locate(cache, key, k)?
+            };
+            loop {
+                if i == self.index.count {
+                    return Ok(false);
+                }
+                pos = cache.skip_pad(&self.file, pos)?;
+                let (kl, vl) = cache.head(&self.file, pos)?;
+                cache.read_vec(&self.file, pos + RECORD_HEAD as u64, kl, k)?;
+                if !inclusive && k.as_slice() == key {
+                    pos += (RECORD_HEAD + kl + vl) as u64;
+                    i += 1;
+                    continue;
+                }
+                cache.read_vec(&self.file, pos + (RECORD_HEAD + kl) as u64, vl, v)?;
+                return Ok(true);
             }
-            let pos = self.index.offset(&mut cache, &self.file, i)?;
-            let (kl, vl) = cache.head(&self.file, pos)?;
-            cache.read_vec(&self.file, pos + RECORD_HEAD as u64, kl, k)?;
-            if !inclusive && k.as_slice() == key {
-                i += 1;
-                continue;
-            }
-            cache.read_vec(&self.file, pos + (RECORD_HEAD + kl) as u64, vl, v)?;
-            return Ok(true);
-        }
+        })
     }
 
     /// A cursor over the records whose key is at least `lower`, in key
@@ -936,14 +1341,7 @@ impl RunReader {
     fn cursor(&self, lower: &[u8], memory: Option<Reservation>) -> Result<RunCursor<'_>> {
         let mut cache = Block::new();
         let mut scratch = Vec::with_capacity(RUN_KEY);
-        let next = self
-            .index
-            .lower_bound(&mut cache, &self.file, lower, &mut scratch)?;
-        let pos = if next < self.index.count {
-            self.index.offset(&mut cache, &self.file, next)?
-        } else {
-            self.index.offsets_at
-        };
+        let (next, pos) = self.locate(&mut cache, lower, &mut scratch)?;
         Ok(RunCursor {
             run: self,
             cache,
@@ -960,7 +1358,7 @@ pub(crate) struct RunCursor<'r> {
     cache: Block,
     /// Index of the next record.
     next: u64,
-    /// Payload position of the next record.
+    /// Payload position of the next record, or of a pad before it.
     pos: u64,
     _memory: Option<Reservation>,
 }
@@ -977,6 +1375,7 @@ impl RunCursor<'_> {
             return Ok(false);
         }
         let file = &self.run.file;
+        self.pos = self.cache.skip_pad(file, self.pos)?;
         let (k, v) = self.cache.head(file, self.pos)?;
         let at = self.pos + RECORD_HEAD as u64;
         if at + (k + v) as u64 > self.run.index.offsets_at {
@@ -1444,15 +1843,29 @@ pub(crate) const MAX_RUNS: usize = 8;
 /// checks that this covers them (`spill/tests.rs`).
 pub(crate) const MAP_ENTRY: u64 = 96;
 
-/// Memory a [`SpillMap`] keeps free to freeze its entries: a run writer and
-/// the new run's reader.
-const FREEZE: u64 = (RUN_WRITER_MEMORY + RUN_READER_MEMORY) as u64;
+/// Memory a [`SpillMap`] keeps free to freeze its entries: a run writer,
+/// the new run's reader and the smallest filter (its entries pay the rest,
+/// [`FILTER_KEY`]).
+const FREEZE: u64 = (RUN_WRITER_MEMORY + RUN_READER_MEMORY) as u64 + 8;
+
+/// The divisor of a [`SpillMap`]'s grant that bounds the filters and block
+/// indexes of its runs together: a run whose filter and index would pass
+/// it keeps neither, so they never take the room of the in-memory entries
+/// (rmp #131).
+const ACCEL_SHARE: u64 = 4;
+
+/// The charge of a new [`SpillMap`] entry of key `key` and value `value`.
+fn entry_cost(key: &[u8], value: &[u8]) -> u64 {
+    (key.len() + value.len()) as u64 + MAP_ENTRY + FILTER_KEY
+}
 
 /// An ordered byte map, the newest value of a key winning (design Q4 of
 /// M-S8Q, rmp #86): entries stay in a `BTreeMap` while the budget grants
 /// them; at a refusal the map is frozen as a run ([`RunWriter`]) and
 /// emptied. A lookup reads the map, then the runs from the newest to the
-/// oldest. When more than [`MAX_RUNS`] runs exist they are merged into one,
+/// oldest, skipping a run whose filter excludes the key and reading one
+/// block of the others (rmp #131). When more than [`MAX_RUNS`] runs exist
+/// they are merged into one,
 /// the newest value of each key kept. Keys are at most [`RUN_KEY`] bytes, the
 /// run format's limit. Its files are removed when it is
 /// dropped.
@@ -1493,9 +1906,20 @@ impl SpillMap {
         self.runs.len()
     }
 
-    /// Bytes the map holds: its entries and its run readers.
+    /// The longest value inserted, in bytes.
+    pub(crate) fn longest(&self) -> usize {
+        self.longest
+    }
+
+    /// Bytes the map holds: its entries and its run readers, with their
+    /// filters and block indexes.
     fn used(&self) -> u64 {
-        self.mem_bytes + (self.runs.len() * RUN_READER_MEMORY) as u64
+        self.mem_bytes + (self.runs.len() * RUN_READER_MEMORY) as u64 + self.accel()
+    }
+
+    /// Bytes of the runs' filters and block indexes.
+    fn accel(&self) -> u64 {
+        self.runs.iter().map(RunReader::accel_bytes).sum()
     }
 
     /// Bytes missing to hold `cost` more and still freeze.
@@ -1521,7 +1945,7 @@ impl SpillMap {
         }
         let cost = match self.mem.get(key) {
             Some(old) => (value.len() as u64).saturating_sub(old.len() as u64),
-            None => (key.len() + value.len()) as u64 + MAP_ENTRY,
+            None => entry_cost(key, value),
         };
         let short = self.deficit(cost);
         if short > 0 {
@@ -1532,7 +1956,7 @@ impl SpillMap {
                     self.freeze(b)?;
                 }
                 // The map is empty now: the entry is new.
-                let short = self.deficit((key.len() + value.len()) as u64 + MAP_ENTRY);
+                let short = self.deficit(entry_cost(key, value));
                 if short > 0 {
                     grow(b, short)?;
                     self.granted += short;
@@ -1546,7 +1970,7 @@ impl SpillMap {
                 *old = value.to_vec();
             }
             None => {
-                self.mem_bytes += (key.len() + value.len()) as u64 + MAP_ENTRY;
+                self.mem_bytes += entry_cost(key, value);
                 self.mem.insert(key.to_vec(), value.to_vec());
             }
         }
@@ -1556,16 +1980,18 @@ impl SpillMap {
     /// Writes the entries as the newest run and empties the map; compacts
     /// the runs when more than [`MAX_RUNS`] exist.
     fn freeze<B: Budget>(&mut self, b: &mut B) -> std::result::Result<(), B::Error> {
-        // The free space of a freeze is part of the grant (`deficit`).
-        let mut w = RunWriter::uncharged(&mut self.dir)?;
+        // The free space of a freeze is part of the grant (`deficit`); the
+        // filter is paid by the entries' `FILTER_KEY` bytes.
+        let mut w = RunWriter::uncharged(&mut self.dir, Some(self.mem.len() as u64))?;
         for (k, v) in &self.mem {
             w.add(k, v)?;
             b.tick()?;
         }
-        let run = RunReader::uncharged(w.finish()?)?;
-        self.runs.push(run);
+        let (file, filter) = w.finish_run()?;
+        let run = RunReader::uncharged(file)?;
         self.mem.clear();
         self.mem_bytes = 0;
+        self.attach(run, filter, b)?;
         #[cfg(test)]
         {
             self.written += 1;
@@ -1594,12 +2020,49 @@ impl SpillMap {
         Ok(freed)
     }
 
+    /// Adds `run` as the newest run, with `filter` and its block index
+    /// when they fit: within [`ACCEL_SHARE`] of the grant, and within the
+    /// grant less the free space of a freeze, which the budget may extend.
+    fn attach<B: Budget>(
+        &mut self,
+        run: RunReader,
+        filter: Option<Bloom>,
+        b: &mut B,
+    ) -> std::result::Result<(), B::Error> {
+        let want = filter.as_ref().map_or(0, Bloom::bytes) + run.index_bytes();
+        self.runs.push(run);
+        let mut fits = filter.is_some() && self.accel() + want <= self.granted / ACCEL_SHARE;
+        if fits {
+            let short = (self.used() + want + FREEZE).saturating_sub(self.granted);
+            if short > 0 {
+                fits = b.try_grow(short)?;
+                if fits {
+                    self.granted += short;
+                }
+            }
+        }
+        if fits {
+            let run = self.runs.last_mut().expect("just pushed");
+            run.set_filter(filter);
+            run.load_index()?;
+        }
+        Ok(())
+    }
+
     /// Merges every run into one, keeping the newest value of each key.
     fn compact<B: Budget>(&mut self, b: &mut B) -> std::result::Result<(), B::Error> {
         let n = self.runs.len();
-        // Each run's reader and cursor, the record each cursor holds, a
-        // writer and the new run's reader.
-        let need = (2 * n * RUN_READER_MEMORY + n * (RUN_KEY + self.longest)) as u64 + FREEZE;
+        // The new run's filter, sized for every key of the runs, if it can
+        // keep one.
+        let keys: u64 = self.runs.iter().map(RunReader::len).sum();
+        let filter = Bloom::bytes_for(keys);
+        let filter_keys = (filter <= self.granted / ACCEL_SHARE).then_some(keys);
+        // Each run's reader, filter, index and cursor, the record each
+        // cursor holds, a writer, the new filter and the new run's reader.
+        let need = self.used()
+            + (n * (RUN_READER_MEMORY + RUN_KEY + self.longest)) as u64
+            + FREEZE
+            + filter_keys.map_or(0, |_| filter);
         if need > self.granted {
             grow(b, need - self.granted)?;
             self.granted = need;
@@ -1614,7 +2077,7 @@ impl SpillMap {
             let (mut k, mut v) = (Vec::new(), Vec::new());
             heads.push(c.next_into(&mut k, &mut v)?.then_some((k, v)));
         }
-        let mut w = RunWriter::uncharged(&mut self.dir)?;
+        let mut w = RunWriter::uncharged(&mut self.dir, filter_keys)?;
         let mut key = Vec::with_capacity(RUN_KEY);
         loop {
             // The smallest key; among equal keys, the newest run's value.
@@ -1643,11 +2106,11 @@ impl SpillMap {
             }
             b.tick()?;
         }
-        let run = RunReader::uncharged(w.finish()?)?;
+        let (file, filter) = w.finish_run()?;
+        let run = RunReader::uncharged(file)?;
         drop(cursors);
         drop(old);
-        self.runs.push(run);
-        Ok(())
+        self.attach(run, filter, b)
     }
 
     /// Puts the newest value of `key` in `value` and returns `true`, or
@@ -1658,17 +2121,7 @@ impl SpillMap {
     /// An `InvalidData` [`Error::Io`] for a block that fails its CRC-32C;
     /// any other I/O error.
     pub(crate) fn get(&mut self, key: &[u8], value: &mut Vec<u8>) -> Result<bool> {
-        if let Some(v) = self.mem.get(key) {
-            value.clear();
-            value.extend_from_slice(v);
-            return Ok(true);
-        }
-        for r in self.runs.iter_mut().rev() {
-            if r.get(key, value)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        self.lookup(key, value)
     }
 
     /// Whether the map has frozen a run.
@@ -1688,15 +2141,15 @@ impl SpillMap {
     pub(crate) fn remove_mem(&mut self, key: &[u8]) -> bool {
         match self.mem.remove(key) {
             Some(v) => {
-                self.mem_bytes -= (key.len() + v.len()) as u64 + MAP_ENTRY;
+                self.mem_bytes -= entry_cost(key, &v);
                 true
             }
             None => false,
         }
     }
 
-    /// [`SpillMap::get`] through `&self`, each run read through a block
-    /// cache of its own call: lookups while a [`MapCursor`] borrows the map.
+    /// [`SpillMap::get`] through `&self`: lookups while a [`MapCursor`]
+    /// borrows the map. The key is hashed once for every run's filter.
     ///
     /// # Errors
     ///
@@ -1707,8 +2160,12 @@ impl SpillMap {
             value.extend_from_slice(v);
             return Ok(true);
         }
+        if self.runs.is_empty() {
+            return Ok(false);
+        }
+        let h = Bloom::hash(key);
         for r in self.runs.iter().rev() {
-            if r.lookup(key, value)? {
+            if r.lookup_hashed(key, h, value)? {
                 return Ok(true);
             }
         }
@@ -1762,12 +2219,34 @@ impl SpillMap {
     ///
     /// [`Error::MemoryLimit`]; as [`SpillMap::get`].
     pub(crate) fn cursor(&self, lower: &[u8], pool: &Pool) -> Result<MapCursor<'_>> {
-        let n = self.runs.len();
-        let memory = if n > 0 {
-            Some(pool.reserve((n * (RUN_READER_MEMORY + RUN_KEY + self.longest)) as u64)?)
+        let bytes = self.cursor_bytes();
+        let memory = if bytes > 0 {
+            Some(pool.reserve(bytes)?)
         } else {
             None
         };
+        self.cursor_with(lower, memory)
+    }
+
+    /// Bytes a [`MapCursor`] reserves: per run, a reader's block and a key
+    /// and value of the longest lengths.
+    pub(crate) fn cursor_bytes(&self) -> u64 {
+        (self.runs.len() * (RUN_READER_MEMORY + RUN_KEY + self.longest)) as u64
+    }
+
+    /// [`SpillMap::cursor`] whose memory, [`SpillMap::cursor_bytes`], the
+    /// caller has reserved: a large commit reserves it before its commit
+    /// point, so that its apply needs no reservation after it (rmp #130).
+    ///
+    /// # Errors
+    ///
+    /// As [`SpillMap::get`].
+    pub(crate) fn cursor_uncharged(&self, lower: &[u8]) -> Result<MapCursor<'_>> {
+        self.cursor_with(lower, None)
+    }
+
+    fn cursor_with(&self, lower: &[u8], memory: Option<Reservation>) -> Result<MapCursor<'_>> {
+        let n = self.runs.len();
         let mut runs = Vec::with_capacity(n);
         // Newest first, so that the first of equal keys is the newest.
         for r in self.runs.iter().rev() {
@@ -1865,6 +2344,18 @@ impl MapCursor<'_> {
     /// The entry the last [`MapCursor::next`] returned.
     pub(crate) fn current(&self) -> (&[u8], &[u8]) {
         (&self.key, &self.value)
+    }
+}
+
+/// Test hooks of spill files.
+#[cfg(test)]
+pub(crate) mod spy {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Blocks read from spill files by this thread
+        /// ([`super::SpillFile::read_blocks`]).
+        pub(crate) static BLOCKS_READ: Cell<u64> = const { Cell::new(0) };
     }
 }
 

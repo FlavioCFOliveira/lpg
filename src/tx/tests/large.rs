@@ -704,3 +704,168 @@ fn deleting_a_node_of_degree_ten_to_the_fifth_succeeds_under_a_small_cap() {
     let e = reopen(d.path());
     assert_whole(&e, "reopened");
 }
+
+/// The heap of a transaction's writes allowed beyond the most it is
+/// charged (rmp #130 AC 3): the per-write buffers (the map key and the
+/// tagged value) and the B+tree reads of each write. Measured on 1 to 8
+/// runs: the peak heap stayed 13 485 B **below** the charge.
+const WS_HEAP_SLACK: u64 = 16 << 10;
+
+/// rmp #130 AC 3: over write sets of 1 to 8 runs, the peak heap of a
+/// transaction's writes (allocation counter) stays within the most it is
+/// charged plus [`WS_HEAP_SLACK`]: the write set's entries, filters and
+/// block indexes, the key locks and the write keys are charged at least
+/// what they allocate, the lock table's resizes included. A snapshot
+/// transaction keeps no read set. The quota, 256 KiB, makes each run take
+/// a few hundred to a few thousand writes.
+#[test]
+fn the_write_set_heap_stays_within_its_charge_over_1_to_8_runs() {
+    const Q: u64 = 256 << 10;
+    let (_d, e) = db_with_cap(64 << 20);
+    pause_gc(&e);
+    let l = e.token(TokenKind::Label, "H").unwrap();
+    // The pages the writes read are loaded once, outside the measure.
+    with_quota(Q, || {
+        let mut tx = e.begin(Isolation::Snapshot).unwrap();
+        let g = graph(&mut tx);
+        while tx.writes.runs() < 2 {
+            tx.create_node(&g, &[l], &[]).unwrap();
+        }
+        tx.abort();
+    });
+    for runs in 1..=8usize {
+        with_quota(Q, || {
+            let mut tx = e.begin(Isolation::Snapshot).unwrap();
+            let g = graph(&mut tx);
+            let mut charged = tx.memory_held();
+            let mut writes = 0u64;
+            let info = allocation_counter::measure(|| {
+                while tx.writes.runs() < runs {
+                    tx.create_node(&g, &[l], &[]).unwrap();
+                    writes += 1;
+                    charged = charged.max(tx.memory_held());
+                }
+            });
+            println!(
+                "{runs} runs, {writes} writes: peak heap {} B, most charged {charged} B",
+                info.bytes_max
+            );
+            assert!(
+                info.bytes_max <= charged + WS_HEAP_SLACK,
+                "{runs} runs: peak heap {} B, most charged {charged} B",
+                info.bytes_max
+            );
+            tx.abort();
+        });
+    }
+}
+
+/// rmp #130: the copy bound ([`Store::copy_bound`]) holds the page copies
+/// any internal batch of a large commit takes, over random trees and
+/// batches under the large commit's condition: a stamped tree with keys up
+/// to 1 000 bytes and values from empty to several overflow pages, puts
+/// and deletes, new and existing keys; an unstamped tree with inline
+/// values. Each single write's bound is at most [`copy_cap`] at
+/// [`height_cap`] of the data file, the per-batch reserve of the apply.
+#[test]
+fn the_copy_bound_holds_the_page_copies_of_any_internal_batch() {
+    use crate::storage::btree::{copy_cap, height_cap};
+    let seed = crate::test_support::seed();
+    let mut rng = StdRng::seed_from_u64(seed ^ 0x130);
+    let (mut worst, mut most, mut cases) = (0f64, 0u64, 0);
+    for case in 0..48 {
+        let (_d, e) = db();
+        pause_gc(&e);
+        let trees = e.create_trees(2).unwrap();
+        let stamped = trees[0];
+        let key = |rng: &mut StdRng| -> Vec<u8> {
+            let len = match rng.random_range(0..4) {
+                0 => MAX_STAMPED_KEY,
+                1 => rng.random_range(8..200),
+                _ => 8,
+            };
+            (0..len).map(|_| rng.random_range(0..4u8)).collect()
+        };
+        let value = |rng: &mut StdRng, t: Tree| -> Vec<u8> {
+            let len = match (t == stamped, rng.random_range(0..6)) {
+                (true, 0) => rng.random_range(0..40_000),
+                (true, 1) => rng.random_range(0..3000),
+                _ => rng.random_range(0..100),
+            };
+            vec![rng.random::<u8>(); len]
+        };
+        // A random committed base: stamped entries in the stamped tree,
+        // inline unstamped ones in the other.
+        let mut existing: Vec<(Tree, Vec<u8>)> = Vec::new();
+        for _ in 0..rng.random_range(0..5) {
+            let kvs: Vec<(Tree, Vec<u8>, Vec<u8>)> = (0..rng.random_range(1..80))
+                .map(|_| {
+                    let t = trees[rng.random_range(0..2)];
+                    (t, key(&mut rng), value(&mut rng, t))
+                })
+                .collect();
+            let batch: Vec<Write<'_>> = kvs
+                .iter()
+                .map(|(t, k, v)| Write {
+                    tree: *t,
+                    key: k,
+                    value: Some(v),
+                    stamp: u64::from(*t == stamped),
+                })
+                .collect();
+            e.commit(&batch, Default::default()).unwrap();
+            existing.extend(kvs.into_iter().map(|(t, k, _)| (t, k)));
+        }
+        existing.sort_by(|a, b| (a.0.id(), &a.1).cmp(&(b.0.id(), &b.1)));
+        existing.dedup_by(|a, b| a.0.id() == b.0.id() && a.1 == b.1);
+        let store = e.store();
+        let mut st = store.lock();
+        let ts = st.log_ref().counters.commit_ts + 1;
+        let n = rng.random_range(1..=48);
+        let mut ops: BTreeMap<(u64, Vec<u8>), BatchOp> = BTreeMap::new();
+        for _ in 0..n {
+            let (t, k) = if !existing.is_empty() && rng.random_bool(0.5) {
+                existing[rng.random_range(0..existing.len())].clone()
+            } else {
+                (trees[rng.random_range(0..2)], key(&mut rng))
+            };
+            let stamp = if t == stamped { ts } else { 0 };
+            let v = rng.random_bool(0.75).then(|| value(&mut rng, t));
+            ops.insert((t.id(), k), (t, v, stamp));
+        }
+        let writes: Vec<Write<'_>> = ops
+            .iter()
+            .map(|((_, k), (t, v, s))| Write {
+                tree: *t,
+                key: k,
+                value: v.as_deref(),
+                stamp: *s,
+            })
+            .collect();
+        let bound = store.copy_bound(&writes, 0).unwrap();
+        let height = height_cap(e.core().data.page_count());
+        for w in &writes {
+            let one = store.copy_bound(std::slice::from_ref(w), 0).unwrap();
+            let longest = w.value.map_or(0, <[u8]>::len);
+            assert!(
+                one <= copy_cap(height, 0, longest),
+                "seed {seed} case {case}: one write's bound {one} above the cap"
+            );
+        }
+        let calls = &e.core().pool.copy_calls;
+        let before = calls.load(Ordering::SeqCst);
+        store
+            .apply_logical(&mut st, None, &[], &writes, ts)
+            .unwrap();
+        let copies = calls.load(Ordering::SeqCst) - before;
+        assert!(
+            copies <= bound,
+            "seed {seed} case {case}: {copies} page copies, bound {bound}, {n} writes"
+        );
+        worst = worst.max(copies as f64 / bound as f64);
+        most = most.max(copies);
+        cases += 1;
+        drop(st);
+    }
+    println!("{cases} cases: most page copies {most}, largest copies / bound = {worst:.3}");
+}

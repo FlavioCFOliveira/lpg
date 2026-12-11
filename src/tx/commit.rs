@@ -69,7 +69,7 @@ use crate::obs::names::transactions::{COMMIT_LATENCY, COMMITTED, FAILED_COMMITS}
 use crate::storage::btree::bulk::{Built, Install};
 use crate::storage::btree::{
     CommitLatch, DIRECTORY, GARBAGE_PREFIX, Keys, MAX_KEY, NewTree, Store, Tree, Write, WriteState,
-    dropped_directory_entry, garbage_key,
+    copy_cap, dropped_directory_entry, garbage_key, height_cap,
 };
 use crate::storage::engine::Engine;
 use crate::storage::error::{Error, Result};
@@ -731,17 +731,34 @@ impl Engine {
         let mut summary_charge = core
             .pool
             .reserve(trees as u64 * 2 * WriteKeys::charge_of(&[0u8; MAX_KEY + 8]))?;
+        // The write set's and the derived writes' cursors, one at a time,
+        // in L4 and L5: reserved before the commit point, since a refusal
+        // after it would leave the database unusable (rmp #130).
+        let derived = d.spill.as_ref().map_or(0, |s| s.cursor_bytes());
+        let cursors = core.pool.reserve(tx.writes.cursor_bytes().max(derived))?;
+        // The page copies of one internal batch of L5, reserved before the
+        // commit point for the same reason (`copy_reserve`).
+        let (copies, copy_pages) = copy_reserve(core, tx, &d, estimate)?;
+        st.set_copy_reserve(Some(copies));
         // L4.
-        self.log_large(&mut st, tx, &d, ts, &effects, &mut ranges)?;
+        let logged = self.log_large(&mut st, tx, &d, ts, &effects, &mut ranges);
+        if let Err(e) = logged {
+            st.set_copy_reserve(None);
+            return Err(e);
+        }
         // L5 and `L_DONE`.
-        let r = self.apply_large(&mut st, tx, &d, ts).and_then(|()| {
-            crash!(core, LargeCrash::BeforeDone)?;
-            append(&core.wal, &mut st.log().group, &Encoded::l_done(ts))?;
-            st.log().group.join_batch();
-            // The last internal batches' pages become evictable, and the
-            // next open finds `L_DONE` (TS-08 WAL before data).
-            core.wal.write_open_group(&mut st.log().group)
-        });
+        let r = self
+            .apply_large(&mut st, tx, &d, ts, copy_pages)
+            .and_then(|()| {
+                crash!(core, LargeCrash::BeforeDone)?;
+                append(&core.wal, &mut st.log().group, &Encoded::l_done(ts))?;
+                st.log().group.join_batch();
+                // The last internal batches' pages become evictable, and the
+                // next open finds `L_DONE` (TS-08 WAL before data).
+                core.wal.write_open_group(&mut st.log().group)
+            });
+        drop(cursors);
+        st.set_copy_reserve(None);
         if let Err(e) = r {
             return Err(core.health.fail(e));
         }
@@ -761,7 +778,7 @@ impl Engine {
 
     /// L4 of [`Engine::commit_large`]: logs the commit's records in a group
     /// of their own and makes it durable, widening `ranges` with the write
-    /// set's and the drops' keys.
+    /// set's and the drops' keys; its cursors use the memory the caller reserved.
     fn log_large(
         &self,
         st: &mut CommitLatch<'_>,
@@ -786,7 +803,7 @@ impl Engine {
                 let keys = u8::from(t.keys == Keys::Fields);
                 append(wal, group, &Encoded::l_tree(t.id, keys))?;
             }
-            let mut c = tx.writes.cursor_all(&core.pool)?;
+            let mut c = tx.writes.cursor_all_uncharged()?;
             while let Some((tree, key, value)) = c.next()? {
                 widen(ranges, tree, key);
                 append_op(wal, group, tree, key, value, ts)?;
@@ -803,7 +820,7 @@ impl Engine {
                 }
             }
             let s = d.spill.as_ref().expect("a spilling derivation");
-            let mut c = s.cursor(&core.pool)?;
+            let mut c = s.cursor_uncharged()?;
             while let Some((tree, key, value, stamp)) = c.next()? {
                 append_op(wal, group, tree.id(), key, value, stamp)?;
             }
@@ -839,17 +856,20 @@ impl Engine {
     }
 
     /// L5 of [`Engine::commit_large`]: applies the write set, the drops and
-    /// the derived writes in internal batches.
+    /// the derived writes in internal batches, with cursors whose memory the
+    /// caller reserved.
     fn apply_large(
         &self,
         st: &mut CommitLatch<'_>,
         tx: &Transaction,
         d: &Derived<'_>,
         ts: u64,
+        copy_pages: u64,
     ) -> Result<()> {
         let core = self.core();
         let mut b = LogicalBatches::new(tx.created.clone(), ts);
-        let mut c = tx.writes.cursor_all(&core.pool)?;
+        b.copy_pages = Some(copy_pages);
+        let mut c = tx.writes.cursor_all_uncharged()?;
         while let Some((id, key, value)) = c.next()? {
             let tree = tx
                 .writes
@@ -874,7 +894,7 @@ impl Engine {
             }
         }
         let s = d.spill.as_ref().expect("a spilling derivation");
-        let mut c = s.cursor(&core.pool)?;
+        let mut c = s.cursor_uncharged()?;
         while let Some((tree, key, value, stamp)) = c.next()? {
             b.push(core, st, tree, key, value, stamp)?;
         }
@@ -1027,6 +1047,10 @@ struct LogicalBatches {
     ops: Vec<LogicalOp>,
     ts: u64,
     batches: u64,
+    /// The page copies reserved for one batch, if the caller reserved them
+    /// ([`copy_reserve`]): a batch whose copy bound passes them is split,
+    /// down to one write, whose bound never does (rmp #130).
+    copy_pages: Option<u64>,
 }
 
 impl LogicalBatches {
@@ -1037,6 +1061,7 @@ impl LogicalBatches {
             ops: Vec::with_capacity(LARGE_BATCH),
             ts,
             batches: 0,
+            copy_pages: None,
         }
     }
 
@@ -1061,8 +1086,8 @@ impl LogicalBatches {
         Ok(())
     }
 
-    /// Applies the writes gathered as one internal batch, after making the
-    /// reserve of unused pages cover its bound.
+    /// Applies the writes gathered as internal batches: one, unless its
+    /// page copies could pass the reserved ones.
     fn flush(
         &mut self,
         core: &crate::storage::engine::Core,
@@ -1071,9 +1096,26 @@ impl LogicalBatches {
         if self.ops.is_empty() && self.creates.is_empty() {
             return Ok(());
         }
+        let ops = std::mem::take(&mut self.ops);
+        let creates = std::mem::take(&mut self.creates);
+        self.apply(core, st, &ops, creates)?;
+        self.ops = ops;
+        self.ops.clear();
+        Ok(())
+    }
+
+    /// Applies `ops`, creating `creates` first, as one internal batch after
+    /// making the reserve of unused pages cover its bound; or, if its copy
+    /// bound passes the reserved copies, as two halves, each the same way.
+    fn apply(
+        &mut self,
+        core: &crate::storage::engine::Core,
+        st: &mut CommitLatch<'_>,
+        ops: &[LogicalOp],
+        creates: Vec<NewTree>,
+    ) -> Result<()> {
         let store = core.store();
-        let writes: Vec<Write<'_>> = self
-            .ops
+        let writes: Vec<Write<'_>> = ops
             .iter()
             .map(|(tree, key, value, stamp)| Write {
                 tree: *tree,
@@ -1082,7 +1124,16 @@ impl LogicalBatches {
                 stamp: *stamp,
             })
             .collect();
-        let creates = std::mem::take(&mut self.creates);
+        if let Some(cap) = self.copy_pages
+            && ops.len() > 1
+            && store.copy_bound(&writes, creates.len())? > cap
+        {
+            // Its page copies could pass the reserved ones.
+            drop(writes);
+            let (first, second) = ops.split_at(ops.len() / 2);
+            self.apply(core, st, first, creates)?;
+            return self.apply(core, st, second, Vec::new());
+        }
         if reserving(core) {
             core.data
                 .ensure(store.logical_bound(&writes, creates.len())?)?;
@@ -1092,10 +1143,10 @@ impl LogicalBatches {
         let r = store.apply_logical(st, Some(&core.wal), &creates, &writes, self.ts);
         st.set_freeze_horizon(0);
         drop(writes);
-        for t in r? {
+        let trees = r?;
+        for t in trees {
             self.created.insert(t.id(), t);
         }
-        self.ops.clear();
         let log = st.log();
         log.group.join_batch();
         self.batches += 1;
@@ -1112,6 +1163,40 @@ impl LogicalBatches {
         }
         Ok(())
     }
+}
+
+/// The page copies one internal batch of a large commit's apply may take,
+/// reserved from the pool before the commit point, and their count (rmp
+/// #130): [`copy_cap`] of one write in trees no higher than [`height_cap`]
+/// of the data file after the commit (its pages and the commit's estimate
+/// `estimate`), with the transaction's tree creations and the longest
+/// value it writes. A batch whose [`Store::copy_bound`] passes it is split
+/// (`LogicalBatches::apply`), so no page copy of the apply asks the pool
+/// after the commit point. The frames the apply fetches are not reserved:
+/// under starved memory it can still fail after its commit point (rmp
+/// #135). PostgreSQL makes any error inside a critical section a PANIC
+/// (R-PG @ `71e406c` `src/backend/access/transam/README:441-446`), so its
+/// callers reserve what the section needs first; InnoDB reserves the free
+/// extents a mini-transaction may take before it starts
+/// (`fsp_reserve_free_extents`, MySQL `storage/innobase/fsp/fsp0fsp.cc`,
+/// GPL: studied, not copied).
+///
+/// # Errors
+///
+/// [`Error::MemoryLimit`] (51N72) when the pool cannot give them.
+fn copy_reserve(
+    core: &crate::storage::engine::Core,
+    tx: &Transaction,
+    d: &Derived<'_>,
+    estimate: u64,
+) -> Result<(Reservation, u64)> {
+    let height = height_cap(core.data.page_count() + estimate);
+    let longest = tx
+        .writes
+        .longest()
+        .max(d.spill.as_ref().map_or(0, |s| s.longest()));
+    let pages = copy_cap(height, tx.created.len() as u64, longest);
+    Ok((core.pool.reserve(pages * PAGE_BYTES)?, pages))
 }
 
 /// Re-applies the large commit `l` that a crash interrupted after its

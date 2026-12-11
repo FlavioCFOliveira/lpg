@@ -50,7 +50,7 @@ use std::ops::{Deref, DerefMut};
 use node::{Encoder, Entries, Found, NONE, Pivots, Value};
 
 pub(crate) use node::{Keys, Stamps};
-pub(crate) use write::FREE_BATCH_PAGES;
+pub(crate) use write::{FREE_BATCH_PAGES, copy_cap, height_cap};
 
 use super::datafile::{Datafile, Header};
 use super::error::{Error, Health, Result};
@@ -369,6 +369,11 @@ pub(crate) struct Undo {
     copies: Vec<(Box<[u8]>, bool)>,
     /// The accountant's bytes for `copies`.
     reserved: Option<Reservation>,
+    /// Bytes reserved before the batch for its copies: a large commit's
+    /// apply, after its commit point, takes its copies from here and never
+    /// from the pool (rmp #130). The copies' bytes return here when the
+    /// batch ends.
+    prepaid: Option<Reservation>,
     /// Pages the batch took from the free list or the reserve.
     taken: Vec<u64>,
     /// Pages the batch freed: live again after an undo.
@@ -380,6 +385,9 @@ impl Undo {
         self.touched.clear();
         self.order.clear();
         self.copies.clear();
+        if let (Some(p), Some(r)) = (self.prepaid.as_mut(), self.reserved.take()) {
+            p.absorb(r);
+        }
         self.reserved = None;
         self.taken.clear();
         self.freed.clear();
@@ -418,7 +426,11 @@ impl<'p> PageWriter<'p> {
 
     /// Reserves a page from the accountant for one more copy.
     fn reserve_copy(&mut self) -> Result<()> {
-        let reservation = self.pool.reserve_page_copy()?;
+        let page = page::PAGE_BYTES;
+        let reservation = match self.undo.prepaid.as_mut() {
+            Some(p) if p.bytes() >= page => p.split(page),
+            _ => self.pool.reserve_page_copy()?,
+        };
         match &mut self.undo.reserved {
             Some(r) => r.absorb(reservation),
             None => self.undo.reserved = Some(reservation),
@@ -1442,6 +1454,12 @@ impl WriteState {
     /// [`WriteState::freeze`]); 0 freezes nothing.
     pub(crate) fn set_freeze_horizon(&mut self, horizon: u64) {
         self.freeze = horizon;
+    }
+
+    /// Sets the bytes the next batches take their page copies from before
+    /// they ask the pool ([`Undo::prepaid`]), and returns the earlier ones.
+    pub(crate) fn set_copy_reserve(&mut self, r: Option<Reservation>) -> Option<Reservation> {
+        std::mem::replace(&mut self.undo.prepaid, r)
     }
 }
 

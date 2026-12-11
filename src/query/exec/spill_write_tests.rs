@@ -376,10 +376,10 @@ fn write_config(name: &str) -> Params {
 /// 4.5 MiB) commits, writes every node's component, as the stream mode
 /// gives it, and keeps the transient heap of its write-back below the cap,
 /// and so below the size of those pairs (allocation counter, measured in a
-/// snapshot transaction with a 64 KiB write-set quota so that the
-/// transaction's own structures stay small): no list of the pairs is
-/// built. Its run phase passes the run memory check (`algo::mem_check`,
-/// rmp #132).
+/// snapshot transaction at the default write-set quota, which covers the
+/// write set and the key locks its first spill releases, rmp #130): no
+/// list of the pairs is built. Its run phase passes the run memory check
+/// (`algo::mem_check`, rmp #132).
 #[test]
 fn an_algorithm_write_mode_over_pairs_beyond_the_cap_commits() {
     const CAP4: u64 = 4 << 20;
@@ -397,12 +397,9 @@ fn an_algorithm_write_mode_over_pairs_beyond_the_cap_commits() {
     install(&e, None);
     e.accountant().reset_peak();
     let params = write_config("cc");
-    // The heap of the write-back's own buffers is measured apart from the
-    // transaction's: a snapshot transaction keeps no read set, and a write
-    // set quota of 64 KiB keeps the write set's in-memory share small
-    // (rmp #91 FINDING: at the 512 KiB quota the write set took about
-    // 2.5 MB of transient heap here).
-    crate::tx::FORCED_WS_QUOTA.with(|c| c.set(Some(64 << 10)));
+    // A snapshot transaction keeps no read set; the write set, with its
+    // key locks, stays within its default quota (512 KiB here; rmp #130:
+    // before, the locks outside the quota took about 2.5 MB more).
     let mut tx = e.begin(Isolation::Snapshot).unwrap();
     crate::algo::write_spy::HEAP.with(|c| c.set(u64::MAX));
 
@@ -416,7 +413,6 @@ fn an_algorithm_write_mode_over_pairs_beyond_the_cap_commits() {
     );
     assert!(heap < CAP4, "write-back transient heap {heap} B");
     tx.commit().unwrap();
-    crate::tx::FORCED_WS_QUOTA.with(|c| c.set(None));
     let acc = e.accountant();
     assert!(acc.peak() <= acc.cap(), "{} > {}", acc.peak(), acc.cap());
     assert_eq!(rows.len(), 1);
