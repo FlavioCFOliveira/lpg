@@ -9,36 +9,21 @@ use crate::storage::{FsStorage, Storage, StorageFile, StorageLock};
 
 pub(crate) mod algo;
 pub(crate) mod child;
+pub(crate) mod env;
+#[cfg(test)]
+mod framework_tests;
 pub(crate) mod history;
+pub(crate) mod lifecycle;
+pub(crate) mod random;
+pub(crate) mod runner;
 pub(crate) mod values;
+
+pub(crate) use random::TestContext;
+pub(crate) use runner::lpg_test;
 
 /// The names of this process's threads, from `/proc/self/task/*/comm`.
 pub(crate) fn thread_names() -> Vec<String> {
-    use rustix::fs::{Mode, OFlags};
-    let fd = rustix::fs::open(
-        "/proc/self/task",
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .expect("open /proc/self/task");
-    let dir = rustix::fs::Dir::read_from(&fd).expect("read /proc/self/task");
-    let mut names = Vec::new();
-    for entry in dir {
-        let entry = entry.expect("directory entry");
-        let tid = entry.file_name().to_string_lossy().into_owned();
-        if tid.starts_with('.') {
-            continue;
-        }
-        let path = Path::new("/proc/self/task").join(&tid).join("comm");
-        // A thread may end between the listing and the read.
-        if let Ok(fd) = rustix::fs::open(&path, OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty()) {
-            let mut buf = [0u8; 64];
-            if let Ok(n) = rustix::io::read(&fd, &mut buf[..]) {
-                names.push(String::from_utf8_lossy(&buf[..n]).trim_end().to_owned());
-            }
-        }
-    }
-    names
+    lifecycle::threads().into_values().collect()
 }
 
 /// The seed of a seeded fault test (TS-30 R5): `LPG_SEED` if set, else a

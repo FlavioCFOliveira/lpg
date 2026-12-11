@@ -203,7 +203,8 @@ impl Database {
             .map_err(|e| open_error(&e))
     }
 
-    fn wrap(engine: Engine, options: Options) -> Database {
+    /// The database of the open engine `engine`.
+    pub(crate) fn wrap(engine: Engine, options: Options) -> Database {
         let core = engine.core_arc();
         let (location, sink) = (core.location.clone(), core.sink.clone());
         drop(core);
