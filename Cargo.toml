@@ -56,6 +56,11 @@ tokio = { version = "1.53.2", default-features = false, features = ["rt", "time"
 
 [target.'cfg(shuttle)'.dev-dependencies]
 shuttle = "0.9.5"
+# The concurrent harness (rmp #106) serialises the schedule of a failing
+# run for `shuttle::replay` with `CurrentSchedule::get_schedule` and
+# `serialize_schedule`, which `shuttle` itself only prints from its panic
+# hook. Already in the dependency set through `shuttle`.
+shuttle-engine = "0.1.3"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(shuttle)', 'cfg(fuzzing)'] }

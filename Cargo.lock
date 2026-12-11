@@ -419,6 +419,7 @@ dependencies = [
  "rustix",
  "serde_json",
  "shuttle",
+ "shuttle-engine",
  "tempfile",
  "tokio",
  "tracing",

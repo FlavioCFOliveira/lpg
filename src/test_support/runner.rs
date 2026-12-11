@@ -208,8 +208,9 @@ pub(crate) fn system_line() -> String {
 }
 
 /// Prints the failure output of `ctx` (TS-30 Failure output): the
-/// reproduce line, `NOTE: env` and the system line. The reproduce line
-/// carries the lab variable `persistent_dir` used, if it ran.
+/// reproduce line, `NOTE: env`, the system line, and when present the
+/// workload step log and the failing `shuttle` schedule. The reproduce
+/// line carries the lab variable `persistent_dir` used, if it ran.
 pub(crate) fn print_failure(ctx: &mut TestContext) {
     let mut shown = ctx.config.shown.clone();
     if let Some((var, dir)) = &ctx.life.lab {
@@ -219,6 +220,18 @@ pub(crate) fn print_failure(ctx: &mut TestContext) {
     let env = ctx.env().to_string();
     eprintln!("NOTE: env {env}");
     eprintln!("{}", system_line());
+    if !ctx.life.step_log.is_empty() {
+        eprintln!(
+            "NOTE: workload step log ({} steps):",
+            ctx.life.step_log.len()
+        );
+        for line in &ctx.life.step_log {
+            eprintln!("NOTE:   {line}");
+        }
+    }
+    if let Some(schedule) = &ctx.life.schedule {
+        eprintln!("NOTE: failing shuttle schedule (shuttle::replay): {schedule}");
+    }
 }
 
 /// Declares a test that receives `&mut TestContext` (TS-30 `lpg_test!`).

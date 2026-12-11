@@ -9,6 +9,7 @@ use crate::storage::{FsStorage, Storage, StorageFile, StorageLock};
 
 pub(crate) mod algo;
 pub(crate) mod child;
+pub(crate) mod concurrent;
 pub(crate) mod conformance;
 pub(crate) mod env;
 #[cfg(test)]
@@ -16,9 +17,13 @@ mod framework_tests;
 pub(crate) mod r#gen;
 pub(crate) mod history;
 pub(crate) mod lifecycle;
+pub(crate) mod model;
 pub(crate) mod random;
 pub(crate) mod runner;
 pub(crate) mod storage;
+pub(crate) mod workload;
+#[cfg(test)]
+mod workload_tests;
 
 pub(crate) use random::TestContext;
 pub(crate) use runner::lpg_test;

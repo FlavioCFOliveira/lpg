@@ -415,7 +415,9 @@ lpg_test! {
         // The trees are raw: no catalog definition names them.
         let p = e.check_integrity_except(&trees).unwrap();
         assert!(p.is_empty(), "{p:?}");
+        let location = e.core().location.clone();
         e.close().unwrap();
+        ctx.raw_trees_on_close(&location, &trees);
     }
 }
 

@@ -388,6 +388,12 @@ const RARE_WORKERS: [usize; 2] = [1, 8];
 /// Algorithm `concurrency`: usually 1, 2 or 4 (the default), rarely 16.
 const CONCURRENCY: [usize; 3] = [1, 2, 4];
 const RARE_CONCURRENCY: usize = 16;
+/// Writers of the concurrent harness: usually 2, 3 or 4, rarely 8.
+const WRITERS: [usize; 3] = [2, 3, 4];
+const RARE_WRITERS: usize = 8;
+/// Readers of the concurrent harness: usually 1 or 2, rarely 4.
+const READERS: [usize; 2] = [1, 2];
+const RARE_READERS: usize = 4;
 /// The refusal rate of the cranky accountant when `RandomEnv` turns it on:
 /// 1 in 100, the rate of Lucene's cranky codecs (`random.nextInt(100) ==
 /// 0`, `codecs/cranky/CrankyPostingsFormat.java:43`).
@@ -419,6 +425,10 @@ pub(crate) struct RandomEnv {
     pub(crate) isolation: Isolation,
     /// The algorithm `concurrency`.
     pub(crate) concurrency: usize,
+    /// The writer threads *W* of the concurrent harness (rmp #106).
+    pub(crate) writers: usize,
+    /// The reader threads *R* of the concurrent harness (rmp #106).
+    pub(crate) readers: usize,
     seed: u64,
     rare_percent: u32,
     overrides: Overrides,
@@ -472,6 +482,8 @@ impl RandomEnv {
             runtime: RuntimeChoice::CurrentThread,
             isolation: Isolation::Serializable,
             concurrency: 0,
+            writers: 0,
+            readers: 0,
             seed,
             rare_percent,
             overrides,
@@ -585,6 +597,15 @@ impl RandomEnv {
         let rare = rarely(&mut r, p);
         let c = pick(&mut r, &CONCURRENCY);
         self.concurrency = if rare { RARE_CONCURRENCY } else { c };
+
+        let mut r = choice_rng(seed, "writers");
+        let rare = rarely(&mut r, p);
+        let w = pick(&mut r, &WRITERS);
+        self.writers = if rare { RARE_WRITERS } else { w };
+        let mut r = choice_rng(seed, "readers");
+        let rare = rarely(&mut r, p);
+        let n = pick(&mut r, &READERS);
+        self.readers = if rare { RARE_READERS } else { n };
     }
 
     /// Excludes `value` from this environment, as Lucene's
@@ -678,7 +699,7 @@ impl fmt::Display for RandomEnv {
         write!(
             f,
             "storage={} cap={} tuning={} spill_quota={} runtime={} isolation={:?} concurrency={} \
-             asserting_ops={} scan_checks=on cranky={}",
+             asserting_ops={} scan_checks=on cranky={} writers={} readers={}",
             self.stack(),
             self.cap,
             self.tuning,
@@ -689,7 +710,9 @@ impl fmt::Display for RandomEnv {
             self.concurrency,
             if self.asserting_ops { "on" } else { "off" },
             self.cranky
-                .map_or_else(|| "off".to_owned(), |r| r.to_string())
+                .map_or_else(|| "off".to_owned(), |r| r.to_string()),
+            self.writers,
+            self.readers
         )?;
         if !self.suppressed.is_empty() {
             write!(f, " suppressed={:?}", self.suppressed)?;
@@ -699,7 +722,7 @@ impl fmt::Display for RandomEnv {
 }
 
 /// The metrics sink of framework engines: it discards everything.
-struct NullSink;
+pub(crate) struct NullSink;
 
 impl MetricsSink for NullSink {
     fn counter(&self, _: &'static str, _: u64) {}
@@ -890,6 +913,57 @@ impl TestContext {
         .unwrap_or_else(|e| {
             panic!(
                 "open the database at {} with env {env}: {e}",
+                location.display()
+            )
+        });
+        self.register_database(e)
+    }
+
+    /// Restores the backup at `artefact` into a new location under
+    /// [`TestContext::temp_dir`] and opens it, through a storage of the
+    /// environment, as a framework engine (rmp #106).
+    ///
+    /// # Panics
+    ///
+    /// If the restore fails.
+    pub(crate) fn restore_engine(&mut self, artefact: &Path) -> Engine {
+        let location = self.new_location();
+        let storage = self.storage_for(&location);
+        let env = self.env().clone();
+        let e =
+            crate::ops::restore::restore(artefact, &location, storage, env.cap, Arc::new(NullSink))
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "restore {} into {} with env {env}: {e}",
+                        artefact.display(),
+                        location.display()
+                    )
+                });
+        self.register(&e);
+        e
+    }
+
+    /// Restores the backup at `artefact` into a new location under
+    /// [`TestContext::temp_dir`] and opens it, through a storage of the
+    /// environment, as a framework database (rmp #105).
+    ///
+    /// # Panics
+    ///
+    /// If the restore fails.
+    pub(crate) async fn restore_database(&mut self, artefact: &Path) -> Database {
+        let location = self.new_location();
+        let storage = self.storage_for(&location);
+        let env = self.env().clone();
+        let (a, loc, cap) = (artefact.to_path_buf(), location.clone(), env.cap);
+        let e = crate::api::blocking(move || {
+            crate::ops::restore::restore(&a, &loc, storage, cap, Arc::new(NullSink))
+        })
+        .await
+        .expect("the blocking pool runs the restore")
+        .unwrap_or_else(|e| {
+            panic!(
+                "restore {} into {} with env {env}: {e}",
+                artefact.display(),
                 location.display()
             )
         });

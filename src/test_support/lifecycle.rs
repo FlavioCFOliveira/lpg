@@ -26,8 +26,8 @@ use rand::rngs::ChaCha8Rng;
 
 use super::random::{Config, TestContext, format_seed};
 use super::storage::{HANDLE_LIMIT, Handles, Violations};
-use crate::storage::engine::Core;
-use crate::storage::fault::FaultStorage;
+use crate::storage::engine::{CONTROL, Core, Engine};
+use crate::storage::fault::{Crash, FaultStorage};
 use crate::storage::memory::MemoryAccountant;
 use crate::sync::Arc;
 
@@ -83,6 +83,20 @@ pub(crate) struct Life {
     /// The lab variable and directory `persistent_dir` used, which the
     /// reproduce command carries.
     pub(crate) lab: Option<(&'static str, PathBuf)>,
+    /// The database locations the check on close has checked.
+    pub(crate) close_done: std::collections::BTreeSet<PathBuf>,
+    /// The crash mode of the check on close, when a test pins it; else
+    /// each database's mode is drawn from `ctx.stream("check-on-close-<n>")`.
+    pub(crate) close_crash: Option<Crash>,
+    /// Trees a test created outside the catalog in the database at a
+    /// location, which the integrity check of the check on close accepts
+    /// ([`TestContext::raw_trees_on_close`]).
+    pub(crate) close_raw: BTreeMap<PathBuf, Vec<u64>>,
+    /// The workload step log (rmp #105), printed with the failure output.
+    pub(crate) step_log: Vec<String>,
+    /// The failing `shuttle` schedule (rmp #106), printed with the failure
+    /// output.
+    pub(crate) schedule: Option<String>,
     finished: bool,
 }
 
@@ -170,6 +184,11 @@ impl Life {
             violations: Arc::new(Violations::default()),
             handles: Arc::new(Handles::new(HANDLE_LIMIT)),
             lab: None,
+            close_done: std::collections::BTreeSet::new(),
+            close_crash: None,
+            close_raw: BTreeMap::new(),
+            step_log: Vec::new(),
+            schedule: None,
             finished: false,
         }
     }
@@ -262,20 +281,14 @@ impl TestContext {
         self.life.spawned.push((label.to_owned(), handle));
     }
 
-    /// The end-of-test checks, in order; each fails the test with its own
-    /// message: the spawned threads are joined and none panicked; no
-    /// storage contract was violated (`AssertingStorage`); no framework
-    /// database or engine is open; each framework engine's accountant is
-    /// at zero; no framework database's `tmp/` holds a spill file; once the
-    /// framework has dropped its storages, no storage handle is open
-    /// (`HandleTrackingStorage`); then the directories are removed; no
-    /// thread the test started is alive; no descriptor the test opened is
-    /// open.
+    /// Joins the threads [`TestContext::spawn`] started so far, as the end
+    /// of the test does, for a test that checks their effects before it
+    /// ends.
     ///
     /// # Panics
     ///
-    /// On the first failed check, with its message.
-    pub(crate) fn finish(&mut self) {
+    /// If one of them panicked, naming each one that did and its message.
+    pub(crate) fn join_spawned(&mut self) {
         let seed = self.seed_text();
         let mut panicked = Vec::new();
         for (label, handle) in std::mem::take(&mut self.life.spawned) {
@@ -288,6 +301,214 @@ impl TestContext {
             "a thread spawned by the test panicked (seed {seed}): {}",
             panicked.join("; ")
         );
+    }
+
+    /// The check on close (TS-30 Workload driver; rmp #105) of every
+    /// framework database not checked yet, as Lucene's
+    /// `MockDirectoryWrapper.close` crashes the directory's unsynced files
+    /// and runs `CheckIndex` (Lucene @ `3d903e3`, Apache-2.0,
+    /// `lucene/test-framework/src/java/org/apache/lucene/tests/store/MockDirectoryWrapper.java:855-1000`).
+    /// The end of every test runs it, after every framework database has
+    /// closed; a test may run it earlier, with its databases closed, to
+    /// see its failures. Each database is checked once. For each one:
+    ///
+    /// 1. its faults are cleared ([`FaultStorage::clear_faults`]);
+    /// 2. the reference: the files as the test left them, read through
+    ///    its `FaultStorage` (so unsynced writes included), are copied
+    ///    aside, opened without `FaultStorage`, and their state read
+    ///    ([`super::model::DbState`]);
+    /// 3. its `FaultStorage` crashes in a seeded mode
+    ///    ([`Crash::DropAll`], [`Crash::KeepRandom`] or [`Crash::Tear`],
+    ///    from `ctx.stream("check-on-close-<n>")`), unless the test pinned
+    ///    one ([`Life::close_crash`]);
+    /// 4. it reopens through the same storage, the integrity check
+    ///    passes, its state equals the reference, it closes, and its
+    ///    memory accountant is at zero.
+    ///
+    /// A clean close acknowledges every commit, so the state after the
+    /// crash must hold all of them: the prefix of acknowledged commits that
+    /// includes every one. A location that holds no `CONTROL` (a create
+    /// that failed) holds no database and is skipped.
+    ///
+    /// Returns one message per database that failed.
+    pub(crate) fn check_on_close(&mut self) -> Vec<String> {
+        let pending: Vec<(PathBuf, Arc<FaultStorage>)> = self
+            .life
+            .storages
+            .iter()
+            .filter(|(l, _)| !self.life.close_done.contains(*l))
+            .map(|(l, s)| (l.clone(), s.clone()))
+            .collect();
+        let mut failures = Vec::new();
+        for (location, storage) in pending {
+            self.life.close_done.insert(location.clone());
+            let n = self.life.close_done.len();
+            if let Err(e) = self.check_one_on_close(&location, &storage, n) {
+                failures.push(format!("{}: {e}", location.display()));
+            }
+        }
+        failures
+    }
+
+    /// Declares `trees` of the database at `location` raw: created outside
+    /// the catalog, as `Engine::check_integrity_except` takes them, so that
+    /// the integrity check of the check on close accepts them.
+    pub(crate) fn raw_trees_on_close(&mut self, location: &Path, trees: &[u64]) {
+        self.life
+            .close_raw
+            .entry(location.to_path_buf())
+            .or_default()
+            .extend_from_slice(trees);
+    }
+
+    /// The check on close of the closed framework database at `location`
+    /// now, for a test that is done with it; its storage and directory are
+    /// then removed (`CLAUDE.md`, RAM space discipline).
+    ///
+    /// # Errors
+    ///
+    /// The check's failure.
+    ///
+    /// # Panics
+    ///
+    /// If `location` is not a framework database or was checked already.
+    pub(crate) fn check_on_close_of(&mut self, location: &Path) -> Result<(), String> {
+        let storage = self
+            .life
+            .storages
+            .get(location)
+            .cloned()
+            .unwrap_or_else(|| panic!("{} is not a framework database", location.display()));
+        assert!(
+            self.life.close_done.insert(location.to_path_buf()),
+            "{} was checked already",
+            location.display()
+        );
+        let n = self.life.close_done.len();
+        let r = self.check_one_on_close(location, &storage, n);
+        drop(storage);
+        self.life.storages.remove(location);
+        remove(location);
+        r.map_err(|e| format!("the check on close of {}: {e}", location.display()))
+    }
+
+    fn check_one_on_close(
+        &mut self,
+        location: &Path,
+        storage: &Arc<FaultStorage>,
+        n: usize,
+    ) -> Result<(), String> {
+        use crate::storage::Storage as _;
+        storage.clear_faults();
+        let names = storage
+            .list(location)
+            .map_err(|e| format!("list the location: {e}"))?;
+        if !names.iter().any(|name| name == CONTROL) {
+            return Ok(());
+        }
+        let mut rng = self.stream(&format!("check-on-close-{n}"));
+        let drawn = match rand::RngExt::random_range(&mut rng, 0..3u8) {
+            0 => Crash::DropAll,
+            1 => Crash::KeepRandom {
+                seed: rand::RngExt::random(&mut rng),
+            },
+            _ => Crash::Tear {
+                seed: rand::RngExt::random(&mut rng),
+            },
+        };
+        let crash = self.life.close_crash.unwrap_or(drawn);
+        let env = self.env().clone();
+        // Never below 16 MiB: the check must not fail for a cap the
+        // test's own workload never needed to reopen with.
+        let cap = env.cap.max(16 << 20);
+        let tuning = env.tuning.tuning();
+        let copy = self.temp_dir().join(format!("check-on-close-{n}"));
+        let reference = (|| {
+            copy_current(storage, location, &copy)?;
+            let e = Engine::open_tuned(
+                &copy,
+                super::no_flush(),
+                cap,
+                Arc::new(super::env::NullSink),
+                tuning,
+            )
+            .map_err(|e| format!("open the copy of the files the test left: {e}"))?;
+            let state = super::model::DbState::read(&e);
+            e.close()
+                .map_err(|e| format!("close the copy of the files the test left: {e}"))?;
+            state.map_err(|e| format!("read the files the test left: {e}"))
+        })();
+        remove(&copy);
+        let reference = reference?;
+        storage
+            .crash(crash)
+            .map_err(|e| format!("crash {crash:?}: {e}"))?;
+        let e = Engine::open_tuned(
+            location,
+            storage.clone(),
+            cap,
+            Arc::new(super::env::NullSink),
+            tuning,
+        )
+        .map_err(|e| format!("reopen after the crash {crash:?}: {e}"))?;
+        let accountant = e.core().accountant.clone();
+        let raw = self
+            .life
+            .close_raw
+            .get(location)
+            .cloned()
+            .unwrap_or_default();
+        let checked = (|| {
+            let problems = e
+                .check_integrity_except(&raw)
+                .map_err(|e| format!("integrity check after the crash {crash:?}: {e}"))?;
+            if !problems.is_empty() {
+                return Err(format!(
+                    "integrity check after the crash {crash:?}: {problems:?}"
+                ));
+            }
+            let state = super::model::DbState::read(&e)
+                .map_err(|e| format!("read after the crash {crash:?}: {e}"))?;
+            match reference.diff(&state) {
+                Some(d) => Err(format!(
+                    "after the crash {crash:?} the state is not the state the test left: {d}"
+                )),
+                None => Ok(()),
+            }
+        })();
+        let closed = e
+            .close()
+            .map_err(|e| format!("close after the crash {crash:?}: {e}"));
+        checked?;
+        closed?;
+        let used = accountant.used();
+        if used != 0 {
+            return Err(format!(
+                "the memory accountant holds {used} bytes after the close of the check"
+            ));
+        }
+        Ok(())
+    }
+
+    /// The end-of-test checks, in order; each fails the test with its own
+    /// message: the spawned threads are joined and none panicked; no
+    /// storage contract was violated (`AssertingStorage`); no framework
+    /// database or engine is open; each framework engine's accountant is
+    /// at zero; no framework database's `tmp/` holds a spill file; the
+    /// check on close passes for every framework database
+    /// ([`TestContext::check_on_close`]), whose reopen empties `tmp/`, so
+    /// it comes after; once the
+    /// framework has dropped its storages, no storage handle is open
+    /// (`HandleTrackingStorage`); then the directories are removed; no
+    /// thread the test started is alive; no descriptor the test opened is
+    /// open.
+    ///
+    /// # Panics
+    ///
+    /// On the first failed check, with its message.
+    pub(crate) fn finish(&mut self) {
+        let seed = self.seed_text();
+        self.join_spawned();
         let violations = self.life.violations.all();
         assert!(
             violations.is_empty(),
@@ -338,6 +559,18 @@ impl TestContext {
                 tmp.display()
             );
         }
+        let failures = self.check_on_close();
+        assert!(
+            failures.is_empty(),
+            "the check on close failed (seed {seed}):\n{}",
+            failures.join("\n")
+        );
+        let violations = self.life.violations.all();
+        assert!(
+            violations.is_empty(),
+            "a storage contract was violated during the check on close (seed {seed}):\n{}",
+            violations.join("\n")
+        );
         // The storages hold their files' descriptors.
         self.life.storages.clear();
         self.life.engines.clear();
@@ -391,6 +624,93 @@ impl TestContext {
         self.life.remove_dirs(self.config.leave_temp);
         self.life.finished = true;
     }
+}
+
+/// The data ranges `[start, end)` of the file at `path` below `len`, from
+/// `lseek` with `SEEK_DATA` and `SEEK_HOLE`; the whole file where those
+/// fail.
+fn data_ranges(path: &Path, len: u64) -> Vec<(u64, u64)> {
+    use rustix::fs::{SeekFrom, seek};
+    let Ok(f) = std::fs::File::open(path) else {
+        return vec![(0, len)];
+    };
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < len {
+        let start = match seek(&f, SeekFrom::Data(at)) {
+            Ok(p) => p,
+            // ENXIO: no data after `at`.
+            Err(rustix::io::Errno::NXIO) => break,
+            Err(_) => return vec![(0, len)],
+        };
+        if start >= len {
+            break;
+        }
+        let end = seek(&f, SeekFrom::Hole(start)).map_or(len, |e| e.min(len));
+        out.push((start, end));
+        at = end;
+    }
+    out
+}
+
+/// Copies the files of the database at `location` as `storage` shows
+/// them (unsynced writes included) into the new directory `to`; each
+/// subdirectory becomes an empty one (the spill folder, whose files every
+/// open removes). Only the wrapped files' data ranges and the unsynced
+/// ranges are read: the holes of a sparse file (the 64 MiB first extent of
+/// a data file, TS-05) read as zeros and stay holes.
+fn copy_current(storage: &FaultStorage, location: &Path, to: &Path) -> Result<(), String> {
+    use crate::storage::Storage as _;
+    use std::os::unix::fs::FileExt as _;
+    const BLOCK: u64 = 1 << 20;
+    std::fs::create_dir(to).map_err(|e| format!("create {}: {e}", to.display()))?;
+    let names = storage
+        .list(location)
+        .map_err(|e| format!("list {}: {e}", location.display()))?;
+    let mut buf = Vec::new();
+    for name in names {
+        let from = location.join(&name);
+        let dest = to.join(&name);
+        let meta = std::fs::metadata(&from).map_err(|e| format!("stat {}: {e}", from.display()))?;
+        if meta.is_dir() {
+            std::fs::create_dir(&dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
+            continue;
+        }
+        let file = storage
+            .open(&from)
+            .map_err(|e| format!("open {}: {e}", from.display()))?;
+        let len = file
+            .len()
+            .map_err(|e| format!("length of {}: {e}", from.display()))?;
+        let mut ranges = data_ranges(&from, len);
+        ranges.extend(storage.unsynced_ranges(&from));
+        ranges.sort_unstable();
+        let out =
+            std::fs::File::create(&dest).map_err(|e| format!("create {}: {e}", dest.display()))?;
+        let mut done = 0u64;
+        for (start, end) in ranges {
+            let mut at = start.max(done);
+            let end = end.min(len);
+            while at < end {
+                let n = (end - at).min(BLOCK);
+                buf.resize(usize::try_from(n).expect("a block fits usize"), 0);
+                let got = file
+                    .read_at(&mut buf, at)
+                    .map_err(|e| format!("read {}: {e}", from.display()))?;
+                buf[got..].fill(0);
+                // Zeros stay a hole (a WAL segment is zero-filled, TS-09).
+                if buf.iter().any(|&b| b != 0) {
+                    out.write_all_at(&buf, at)
+                        .map_err(|e| format!("write {}: {e}", dest.display()))?;
+                }
+                at += n;
+            }
+            done = done.max(end);
+        }
+        out.set_len(len)
+            .map_err(|e| format!("set the length of {}: {e}", dest.display()))?;
+    }
+    Ok(())
 }
 
 /// The message of a panic payload.

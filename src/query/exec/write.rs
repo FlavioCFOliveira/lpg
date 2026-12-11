@@ -327,7 +327,24 @@ fn change(
             let Some((labels, mut props)) = cx.tx.node(g, id)? else {
                 return Ok(false);
             };
+            #[cfg(test)]
+            let before = props.clone();
             f(&mut props);
+            // Planted defect of the workload's self-test (rmp #105): a
+            // write that changes the node is dropped once.
+            #[cfg(test)]
+            if props != before
+                && cx
+                    .tx
+                    .engine()
+                    .core()
+                    .wal
+                    .points
+                    .drop_property_write
+                    .swap(false, crate::sync::atomic::Ordering::SeqCst)
+            {
+                return Ok(true);
+            }
             cx.tx.set_node(g, id, &labels, &props)?;
             Ok(true)
         }

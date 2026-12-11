@@ -49,13 +49,17 @@ test-group = "disk-heavy"
 # very slow scripts first the same way (R-LIBSQL
 # `libsql-sqlite3/test/testrunner.tcl:1026-1028`). In a run with the lab
 # directories the restore sweep, the commits sweep and the kill suite are
-# the longest tests; in a default run, the million random operations.
+# the longest tests; in a default run, the concurrent harness's 100 seeds
+# (30.2 s, rmp #106), the five workload tests (10.7-14.4 s each, rmp #105)
+# and the million random operations.
 # Measured with a wider set of tests at priority 100: default run
 # 15.29-15.43 s against 15.52-15.71 s without priorities (2026-10-11).
 [[profile.default.overrides]]
 filter = '''
 test(=suites::kill::kill_and_reopen)
 | test(=storage::btree::tests::a_million_random_puts_and_deletes_match_a_btreemap_model)
+| test(=test_support::workload_tests::the_concurrent_harness_passes_100_seeds)
+| test(/^test_support::workload_tests::the_workload_passes_its_seeds_of_200_steps_part_/)
 '''
 priority = 100
 
@@ -137,6 +141,7 @@ test(=obs::recording::tests::concurrent_calls_are_all_recorded)
 | test(=api::tests::limits::the_second_statement_fails_after_the_transaction_time_limit)
 | test(=api::tests::limits::a_cancelled_statement_fails_and_its_write_is_never_visible)
 | test(=api::tests::limits::a_terminated_transactions_statement_fails_and_its_writes_vanish)
+| test(=test_support::workload_tests::the_concurrent_harness_passes_one_run_with_its_elle_check)
 '''
 # Sixteen copies share the machine: one test at a time.
 test-threads = 1

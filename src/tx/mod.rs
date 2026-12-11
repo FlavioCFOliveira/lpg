@@ -607,6 +607,17 @@ impl Transaction {
     /// the transaction with [`Error::Serialization`] if the committed entry
     /// was created or delete-stamped after the snapshot.
     fn unchanged(&mut self, tree: Tree, key: &[u8]) -> Result<()> {
+        #[cfg(test)]
+        if self
+            .engine
+            .core()
+            .wal
+            .points
+            .no_write_write
+            .load(crate::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(());
+        }
         let mut v = Vec::new();
         let stamps = match self.engine.store().get_stamped(tree, key, &mut v) {
             Ok(s) => s,

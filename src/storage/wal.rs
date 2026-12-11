@@ -1082,6 +1082,21 @@ pub(crate) struct TestPoints {
     /// page's first change after the redo point. Only the torn-page tests
     /// set it, to show that recovery then fails.
     pub(crate) no_fpi: crate::sync::atomic::AtomicBool,
+    /// Planted defect of the check-on-close test (rmp #105): when set,
+    /// the WAL skips its `sync_dir` calls, after a segment is created and
+    /// after one is recycled or removed, so the names it changes are not
+    /// durable.
+    pub(crate) skip_sync_dir: crate::sync::atomic::AtomicBool,
+    /// Planted defect of the model-oracle test (rmp #105): when set, the
+    /// next `SET` or `REMOVE` of a statement that changes a node's
+    /// properties is dropped (the statement and its commit succeed without
+    /// it), and the switch clears.
+    pub(crate) drop_property_write: crate::sync::atomic::AtomicBool,
+    /// Planted defect of the concurrent harness test (rmp #106): when
+    /// set, the write-write rule (TS-15) passes every write, so two
+    /// snapshot-isolation transactions can both commit a read-modify-write
+    /// of one key: a lost update.
+    pub(crate) no_write_write: crate::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
@@ -1256,6 +1271,21 @@ impl Wal {
     /// latch. Called with the creation latch held, so one segment is
     /// created at a time; the segment map stays free for the writer and the
     /// committers meanwhile.
+    /// Syncs the database directory, which makes the segment names the
+    /// WAL changed durable. The test-only switch
+    /// [`TestPoints::skip_sync_dir`] skips it (a planted defect).
+    fn sync_location(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if self
+            .points
+            .skip_sync_dir
+            .load(crate::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(());
+        }
+        self.storage.sync_dir(&self.location)
+    }
+
     fn create_segment(&self, lsn: u64) -> Result<Box<dyn StorageFile>> {
         let temp = self.location.join(TEMP_SEGMENT);
         let path = self.path(lsn);
@@ -1277,7 +1307,7 @@ impl Wal {
                 if let Err(e) = self
                     .storage
                     .remove(&temp)
-                    .and_then(|()| self.storage.sync_dir(&self.location))
+                    .and_then(|()| self.sync_location())
                 {
                     return Err(self.health.fail(e.into()));
                 }
@@ -1287,7 +1317,7 @@ impl Wal {
         if let Err(e) = self
             .storage
             .rename(&temp, &path)
-            .and_then(|()| self.storage.sync_dir(&self.location))
+            .and_then(|()| self.sync_location())
         {
             return Err(self.health.fail(e.into()));
         }
@@ -1714,7 +1744,7 @@ impl Wal {
                 segs.insert(to, file);
                 self.storage.rename(&self.path(lsn), &self.path(to))
             };
-            r.and_then(|()| self.storage.sync_dir(&self.location))
+            r.and_then(|()| self.sync_location())
                 .map_err(|e| self.health.fail(e.into()))?;
         }
         drop(segs);

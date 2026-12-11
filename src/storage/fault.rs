@@ -597,6 +597,44 @@ impl FaultStorage {
         Ok(())
     }
 
+    /// Removes every fault still to come: the random error rates, the
+    /// `n`-th-call failures, misdirected and lost writes not made yet, the
+    /// crash point (a passed one included: calls work again, the unsynced
+    /// state is kept) and the space budget. What faults already did stays:
+    /// the check on close of the test framework clears the faults a test
+    /// set before it crashes and reopens the database (rmp #105).
+    pub(crate) fn clear_faults(&self) {
+        let mut st = lock(&self.state);
+        st.error_rate = 0.0;
+        st.open_error_rate = 0.0;
+        st.fail.clear();
+        st.misdirect.clear();
+        st.lose.clear();
+        st.crash_after = None;
+        st.dead = false;
+        st.space = None;
+    }
+
+    /// The byte ranges `[start, end)` of the file at `path` that reads see
+    /// from unsynced writes, failed syncs' writes and lost or misdirected
+    /// writes rather than from the wrapped file, in no order; empty for a
+    /// file this storage has not opened. The check on close of the test
+    /// framework copies these and the wrapped file's data (rmp #105).
+    pub(crate) fn unsynced_ranges(&self, path: &Path) -> Vec<(u64, u64)> {
+        let st = lock(&self.state);
+        let Some(file) = st.names.get(path).and_then(|k| st.files.get(k)) else {
+            return Vec::new();
+        };
+        file.ops
+            .iter()
+            .chain(&file.ghost)
+            .filter_map(|op| match op {
+                Op::Write(o, d) => Some((*o, o + d.len() as u64)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Makes the `n`-th `sync_data` call (1-based, counted since creation)
     /// fail with `EIO`.
     pub(crate) fn fail_sync_data(&self, n: u64) {
