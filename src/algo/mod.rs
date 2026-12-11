@@ -125,6 +125,7 @@ use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::proc::{Body, Parameter, Procs, ReadContext, Routine, Rows, Signature};
+use crate::query::exec::write::Written;
 use crate::query::exec::{Cx, Held, Workspace};
 use crate::storage::spill::{Fixed, OP_KIND, RowSpool};
 use crate::types::Value;
@@ -957,7 +958,7 @@ pub(crate) fn invoke(
                         None
                     }
                 });
-                write_rows(cx, &g, &cfg, e.write_kind, &mut it)?
+                write_back(|| write_rows(cx, &g, &cfg, e.write_kind, &mut it))?
             };
             if let Some(e) = failed {
                 return Err(e);
@@ -1065,12 +1066,16 @@ fn node_floats(
         AlgoMode::Write => {
             let _arrays = held;
             let writing = Instant::now();
-            let pairs: Vec<(u64, Value)> = ids
-                .iter()
-                .zip(&values)
-                .map(|(id, x)| (*id, Value::Float(*x)))
-                .collect();
-            let written = write_node_values(cx, g, cfg, &pairs)?;
+            let written = write_back(|| {
+                write_node_values(
+                    cx,
+                    g,
+                    cfg,
+                    ids.iter()
+                        .zip(&values)
+                        .map(|(id, x)| (*id, Value::Float(*x))),
+                )
+            })?;
             let summary = Summary {
                 written,
                 rels_written: 0,
@@ -1104,32 +1109,79 @@ fn stream_rows(ids: Vec<u64>, values: Vec<f64>, held: Held) -> Rows {
     }))
 }
 
-/// Sets property `writeProperty` of each node of `pairs` to its value,
-/// through the caller's write set; returns the number of nodes written.
+/// Runs the write-back `f`. Under test, records the calling thread's
+/// transient heap peak while it runs: the peak less what is still
+/// allocated when it ends ([`write_spy::HEAP`]).
+fn write_back<T>(f: impl FnOnce() -> T) -> T {
+    #[cfg(test)]
+    {
+        let mut out = None;
+        let info = allocation_counter::measure(|| out = Some(f()));
+        // Transient: what the pool's frames and the write set still hold
+        // afterwards is not counted.
+        let kept = u64::try_from(info.bytes_current).unwrap_or(0);
+        write_spy::HEAP.with(|c| c.set(info.bytes_max.saturating_sub(kept)));
+        out.expect("the write-back ran")
+    }
+    #[cfg(not(test))]
+    f()
+}
+
+/// Test hook of the write-back (rmp #91).
+#[cfg(test)]
+pub(crate) mod write_spy {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// The transient heap peak of the last write-back on this thread,
+        /// in bytes.
+        pub(crate) static HEAP: Cell<u64> = const { Cell::new(0) };
+    }
+}
+
+/// The statement context of a write mode, for the write operators'
+/// helpers.
+fn op_cx<'a>(cx: &'a mut ReadContext<'_>) -> Cx<'a> {
+    Cx {
+        tx: cx.tx,
+        st: cx.st,
+    }
+}
+
+/// The written elements of a write mode on the working graph
+/// ([`Written`]), with the whole operator quota.
+fn written(cx: &mut ReadContext<'_>) -> Written {
+    let graph = cx.graph;
+    Written::new(&op_cx(cx), graph, 1)
+}
+
+/// Sets property `writeProperty` of each node of `values` to its value,
+/// through the caller's write set, as `values` yields them: no list of the
+/// pairs is built (rmp #91). Returns the number of nodes written.
 fn write_node_values(
     cx: &mut ReadContext<'_>,
     g: &crate::storage::graph::Graph,
     cfg: &Config,
-    pairs: &[(u64, Value)],
+    values: impl Iterator<Item = (u64, Value)>,
 ) -> Result<u64, Error> {
     let name = cfg.str(config::WRITE_PROPERTY).unwrap_or_default();
     let key = cx.tx.token(TokenKind::PropertyKey, name)?;
-    let mut written = Vec::new();
-    for (i, (id, x)) in pairs.iter().enumerate() {
+    let mut written = written(cx);
+    for (i, (id, x)) in values.enumerate() {
         if i % crate::query::exec::CHECK_EVERY == 0 {
             cx.check()?;
         }
-        let Some((labels, mut props)) = cx.tx.node(g, *id)? else {
+        let Some((labels, mut props)) = cx.tx.node(g, id)? else {
             continue;
         };
         props.retain(|(k, _)| *k != key);
-        props.push((key, x.clone()));
-        cx.tx.set_node(g, *id, &labels, &props)?;
+        props.push((key, x));
+        cx.tx.set_node(g, id, &labels, &props)?;
         cx.st.counters.properties_set += 1;
-        written.push(Value::Node(*id));
+        written.push(&mut op_cx(cx), &Value::Node(id))?;
     }
-    check_closed(cx, g, &written)?;
-    Ok(written.len() as u64)
+    check_closed(cx, g, &mut written)?;
+    Ok(written.count())
 }
 
 /// Checks a closed graph type against the elements a write mode wrote,
@@ -1137,16 +1189,10 @@ fn write_node_values(
 fn check_closed(
     cx: &mut ReadContext<'_>,
     g: &crate::storage::graph::Graph,
-    written: &[Value],
+    written: &mut Written,
 ) -> Result<(), Error> {
-    if let Some(gt) = cx.st.graph_types[cx.graph].clone() {
-        let mut c = Cx {
-            tx: cx.tx,
-            st: cx.st,
-        };
-        crate::query::exec::write::check_closed(&mut c, g, &gt, written)?;
-    }
-    Ok(())
+    let graph = cx.graph;
+    written.check(&mut op_cx(cx), g, graph)
 }
 
 /// The node element identifier in a row's column.
@@ -1170,7 +1216,7 @@ fn write_rows(
     match kind {
         WriteKind::NodeMap { id, map } => {
             let mut written = 0;
-            let mut nodes = Vec::new();
+            let mut nodes = self::written(cx);
             for (i, r) in rows.enumerate() {
                 if i % crate::query::exec::CHECK_EVERY == 0 {
                     cx.check()?;
@@ -1189,29 +1235,27 @@ fn write_rows(
                     written += 1;
                 }
                 cx.tx.set_node(g, node, &labels, &props)?;
-                nodes.push(Value::Node(node));
+                nodes.push(&mut op_cx(cx), &Value::Node(node))?;
             }
-            check_closed(cx, g, &nodes)?;
+            check_closed(cx, g, &mut nodes)?;
             Ok((written, 0, 0))
         }
         WriteKind::NodeField { id, map, field } => {
-            let pairs: Vec<(u64, Value)> = rows
-                .filter_map(|r| {
-                    let Value::Record(fields) = &r[map] else {
-                        return None;
-                    };
-                    let v = fields.iter().find(|(k, _)| &**k == field)?.1.clone();
-                    Some((row_node(&r[id])?, v))
-                })
-                .collect();
-            Ok((write_node_values(cx, g, cfg, &pairs)?, 0, 0))
+            let values = rows.filter_map(|r| {
+                let Value::Record(fields) = &r[map] else {
+                    return None;
+                };
+                let v = fields.iter().find(|(k, _)| &**k == field)?.1.clone();
+                Some((row_node(&r[id])?, v))
+            });
+            Ok((write_node_values(cx, g, cfg, values)?, 0, 0))
         }
         WriteKind::RelsProp { src, dst, value } => {
             let name = cfg.str(WRITE_RELATIONSHIP_TYPE).unwrap_or_default();
             let ty = cx.tx.token(TokenKind::EdgeType, name)?;
             let prop = cfg.str(config::WRITE_PROPERTY).unwrap_or_default();
             let key = cx.tx.token(TokenKind::PropertyKey, prop)?;
-            let mut written = Vec::new();
+            let mut written = self::written(cx);
             for (i, r) in rows.enumerate() {
                 if i % crate::query::exec::CHECK_EVERY == 0 {
                     cx.check()?;
@@ -1222,28 +1266,26 @@ fn write_rows(
                 let id = cx.tx.create_edge(g, a, b, ty, &[(key, r[value].clone())])?;
                 cx.st.counters.edges_created += 1;
                 cx.st.counters.properties_set += 1;
-                written.push(Value::Edge(id));
+                written.push(&mut op_cx(cx), &Value::Edge(id))?;
             }
-            check_closed(cx, g, &written)?;
-            Ok((0, written.len() as u64, 0))
+            check_closed(cx, g, &mut written)?;
+            Ok((0, written.count(), 0))
         }
         WriteKind::NodeList { ids, value } => {
-            let mut pairs: Vec<(u64, Value)> = Vec::new();
-            for r in rows {
-                if let Value::List(l) = &r[ids] {
-                    pairs.extend(
-                        l.iter()
-                            .filter_map(|v| Some((row_node(v)?, r[value].clone()))),
-                    );
-                }
-            }
-            Ok((write_node_values(cx, g, cfg, &pairs)?, 0, 0))
+            // One row's list at a time: the pairs of a row, never all of
+            // them.
+            let values = rows.flat_map(|r| match &r[ids] {
+                Value::List(l) => l
+                    .iter()
+                    .filter_map(|v| Some((row_node(v)?, r[value].clone())))
+                    .collect(),
+                _ => Vec::new(),
+            });
+            Ok((write_node_values(cx, g, cfg, values)?, 0, 0))
         }
         WriteKind::NodeProp { id, value } => {
-            let pairs: Vec<(u64, Value)> = rows
-                .filter_map(|r| Some((row_node(&r[id])?, r[value].clone())))
-                .collect();
-            Ok((write_node_values(cx, g, cfg, &pairs)?, 0, 0))
+            let values = rows.filter_map(|r| Some((row_node(&r[id])?, r[value].clone())));
+            Ok((write_node_values(cx, g, cfg, values)?, 0, 0))
         }
         WriteKind::Levels { id, levels, value } => {
             let column = if cfg.bool("includeIntermediateCommunities") {
@@ -1251,10 +1293,8 @@ fn write_rows(
             } else {
                 value
             };
-            let pairs: Vec<(u64, Value)> = rows
-                .filter_map(|r| Some((row_node(&r[id])?, r[column].clone())))
-                .collect();
-            Ok((write_node_values(cx, g, cfg, &pairs)?, 0, 0))
+            let values = rows.filter_map(|r| Some((row_node(&r[id])?, r[column].clone())));
+            Ok((write_node_values(cx, g, cfg, values)?, 0, 0))
         }
         WriteKind::PathRels { .. } | WriteKind::Rels { .. } => {
             let name = cfg.str(WRITE_RELATIONSHIP_TYPE).unwrap_or_default();
@@ -1278,7 +1318,7 @@ fn write_rows(
                 WriteKind::Rels { src, dst } => (src, dst),
                 _ => (1, 2),
             };
-            let mut written = Vec::new();
+            let mut written = self::written(cx);
             for (i, r) in rows.enumerate() {
                 if i % crate::query::exec::CHECK_EVERY == 0 {
                     cx.check()?;
@@ -1305,15 +1345,15 @@ fn write_rows(
                 let id = cx.tx.create_edge(g, a, b, ty, &props)?;
                 cx.st.counters.edges_created += 1;
                 cx.st.counters.properties_set += props.len() as u64;
-                written.push(Value::Edge(id));
+                written.push(&mut op_cx(cx), &Value::Edge(id))?;
             }
-            check_closed(cx, g, &written)?;
-            Ok((0, written.len() as u64, 0))
+            check_closed(cx, g, &mut written)?;
+            Ok((0, written.count(), 0))
         }
         WriteKind::EdgeFlag { edge } => {
             let name = cfg.str(config::WRITE_PROPERTY).unwrap_or_default();
             let key = cx.tx.token(TokenKind::PropertyKey, name)?;
-            let mut written = Vec::new();
+            let mut written = self::written(cx);
             for (i, r) in rows.enumerate() {
                 if i % crate::query::exec::CHECK_EVERY == 0 {
                     cx.check()?;
@@ -1330,10 +1370,10 @@ fn write_rows(
                 props.push((key, Value::Bool(true)));
                 cx.tx.set_edge(g, id, &props)?;
                 cx.st.counters.properties_set += 1;
-                written.push(Value::Edge(id));
+                written.push(&mut op_cx(cx), &Value::Edge(id))?;
             }
-            check_closed(cx, g, &written)?;
-            Ok((0, 0, written.len() as u64))
+            check_closed(cx, g, &mut written)?;
+            Ok((0, 0, written.count()))
         }
     }
 }

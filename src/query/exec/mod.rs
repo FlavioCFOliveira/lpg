@@ -51,6 +51,8 @@ mod spill_ops_tests;
 #[cfg(test)]
 mod spill_tests;
 #[cfg(test)]
+mod spill_write_tests;
+#[cfg(test)]
 pub(crate) mod tests;
 pub(crate) mod write;
 

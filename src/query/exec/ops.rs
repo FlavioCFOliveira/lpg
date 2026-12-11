@@ -840,13 +840,13 @@ fn entered_sorted_mode() {
 }
 
 /// The error of a row that the row codec cannot encode.
-fn too_large(_: TooLarge) -> Error {
+pub(super) fn too_large(_: TooLarge) -> Error {
     StorageError::InvalidArgument("a row too large or with a value out of range to spill").into()
 }
 
 /// The error of a spilled record that does not decode: the spill file is
 /// damaged (an I/O error, as a block that fails its CRC-32C).
-fn corrupt() -> Error {
+pub(super) fn corrupt() -> Error {
     StorageError::Io(std::io::Error::new(
         std::io::ErrorKind::InvalidData,
         "a spilled record that does not decode",
