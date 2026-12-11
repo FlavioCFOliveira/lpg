@@ -56,6 +56,21 @@
 //!   never given back, so the pool can always run (TS-08). A large
 //!   commit's apply grows frames beyond it from its frame credit
 //!   ([`Pool::set_frame_credit`], rmp #135).
+//! - **Admission** (rmp #137). While a frame credit is set, a pin by any
+//!   other thread is admitted only if the credit's owner can still reach
+//!   every frame it may need: buffers + credit pages >= need + the pins of
+//!   other threads. A pin that does not fit first tries one more buffer
+//!   from the accountant, else it fails with [`Error::MemoryLimit`]. Pins
+//!   are counted in striped counters ([`Pins`]), raised before a frame is
+//!   pinned and lowered after it is unpinned, so the count bounds the
+//!   frames other threads hold. A reservation for another user that would
+//!   free a buffer passes the same admission. Pattern: SQLite's page cache
+//!   refuses a new page once the pinned pages would eat into the minimum
+//!   other caches keep (`mxPinned`, R-SQLITE @ `1e167bc`
+//!   `src/pcache1.c:190, 916-923`); PostgreSQL caps each backend's pins to
+//!   its share of the pool (`MaxProportionalPins`, R-PG @ `71e406c`
+//!   `src/backend/storage/buffer/bufmgr.c:2711-2727, 4252`) and fails a
+//!   backend that finds no unpinned buffer (`freelist.c:265-276`).
 //!
 //! Hit and miss counts are kept per shard and sent to the metrics sink by
 //! [`Pool::publish_metrics`], which every checkpoint calls, so a hit makes
@@ -64,7 +79,7 @@
 use crate::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use crate::sync::{
     Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
-    TryLockError,
+    TryLockError, thread_local,
 };
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
@@ -111,6 +126,46 @@ pub(crate) const CLEANER_PERIOD: std::time::Duration = std::time::Duration::from
 
 /// Page number of a frame that holds no page.
 const NO_PAGE: u64 = u64::MAX;
+
+/// Pins the pool's own threads take outside admission while a frame
+/// credit is set (module documentation, Admission), one at a time each:
+/// the checkpoint pass's pin ([`Pool::checkpoint_pass`]) and the
+/// cleaner's claim of a frame ([`Pool::clean`]). The owner's need
+/// includes them.
+pub(crate) const SYSTEM_PINS: u64 = 2;
+
+/// Striped pin counters ([`Pins`]): a thread always uses the same one.
+#[cfg(not(loom))]
+const PIN_STRIPES: usize = 32;
+/// Under `loom` two stripes, so that the model's sums stay small.
+#[cfg(loom)]
+const PIN_STRIPES: usize = 2;
+
+/// Stripe of a pin that is not counted: the credit owner's, or a pin
+/// exempt from admission taken while a credit is set.
+const NO_STRIPE: u32 = u32::MAX;
+
+/// Polls of [`Pool::set_frame_credit`] for the pins taken before the
+/// credit was set to go, [`ACTIVATION_PAUSE`] apart: about one second.
+const ACTIVATION_POLLS: u32 = 1000;
+
+/// Pause between two polls of [`Pool::set_frame_credit`].
+const ACTIVATION_PAUSE: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// Source of thread tags; 0 means no thread. A plain `std` atomic: it
+/// only hands out distinct numbers, and a model checker's atomic cannot be
+/// a `static`.
+static NEXT_TAG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+thread_local! {
+    /// The calling thread's tag: distinct for every thread of the process.
+    static TAG: u64 = NEXT_TAG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The calling thread's tag ([`TAG`]).
+fn thread_tag() -> u64 {
+    TAG.with(|t| *t)
+}
 
 /// Pin count of a frame on the free list. Like [`EMPTY`], a
 /// compare-and-swap from 0 can never succeed on it, so neither sweep nor a
@@ -192,29 +247,195 @@ struct Shard {
 }
 
 /// Frames with a page buffer, and the slots without one.
-struct Growth {
-    buffers: u64,
+pub(crate) struct Growth {
+    pub(crate) buffers: u64,
     empty: Vec<u32>,
-    /// The frame credit of a committing thread ([`Pool::set_frame_credit`]).
-    credit: Option<Credit>,
-    /// Frames grown from the credit while it is set: the pool keeps at
-    /// least `floor_frames` + `lent` buffers until it is cleared.
-    lent: u64,
+    /// The frame credit of a committing thread ([`Pool::set_frame_credit`]):
+    /// memory reserved before a large commit's commit point for the frames
+    /// its apply may need (rmp #135). Only its owner ([`Pins`]) grows
+    /// frames from it.
+    pub(crate) credit: Option<Reservation>,
+    /// While a credit is set, the frames its owner may need at once,
+    /// [`SYSTEM_PINS`] included; 0 otherwise.
+    pub(crate) need: u64,
 }
 
 impl Growth {
-    /// Whether the pool must keep every buffer it has: at most its floor
-    /// plus the frames lent from a frame credit.
-    fn keeps(&self, floor: u64) -> bool {
-        self.buffers <= floor + self.lent
+    /// A state with `buffers` buffers and no empty slot (models).
+    #[cfg(all(test, loom))]
+    pub(crate) fn with_buffers(buffers: u64) -> Growth {
+        Growth {
+            buffers,
+            empty: Vec::new(),
+            credit: None,
+            need: 0,
+        }
+    }
+
+    /// Whole pages left in the credit.
+    fn credit_pages(&self) -> u64 {
+        self.credit.as_ref().map_or(0, |c| c.bytes() / PAGE_BYTES)
+    }
+
+    /// Whether the owner of the credit still reaches `need` frames while
+    /// other threads pin `pinned` frames: every buffer they do not pin, and
+    /// every page of the credit.
+    pub(crate) fn covers(&self, pinned: u64) -> bool {
+        self.buffers + self.credit_pages() >= self.need + pinned
+    }
+
+    /// Whether the pool must keep every buffer it has: it is at its floor,
+    /// or one buffer fewer would leave a set credit's owner short of its
+    /// need while other threads pin what `pins` counts.
+    fn keeps(&self, floor: u64, pins: &Pins) -> bool {
+        self.buffers <= floor
+            || (self.credit.is_some()
+                && self.buffers - 1 + self.credit_pages() < self.need + pins.sum())
     }
 }
 
-/// Memory reserved before a large commit's commit point for the frames
-/// its apply may need (rmp #135): only `owner` grows frames from it.
-struct Credit {
-    owner: std::thread::ThreadId,
-    bytes: Reservation,
+/// The pins counted for admission (module documentation, Admission), and
+/// the credit's guard.
+///
+/// A pin is counted in its thread's stripe before the frame is pinned and
+/// uncounted after the frame is unpinned, so the sum bounds the frames
+/// other threads pin. Each stripe word holds its count and the guard bit
+/// [`GUARD_BIT`]. Without a credit a pin is counted on a fast path by one
+/// `fetch_add` on its stripe; the activation sets the guard bit of every
+/// stripe by one `fetch_or` each, then sums them. Both are
+/// read-modify-writes of the same word, so in that word's modification
+/// order one comes first: either the activation's sum includes the pin, or
+/// the pin's `fetch_add` returns the guard bit and the pin is uncounted and
+/// goes through admission instead. The argument needs only the coherence
+/// of one location, not a store-load ordering across two (Dekker's
+/// pattern), which `loom` does not check with `SeqCst` accesses (`loom`
+/// 0.7.2 `README.md:66-74`, "Unsupported features"). `guard`, a copy of
+/// the bit for the owner's and admission's checks, and `owner` change only
+/// under the growth mutex, where admission also runs.
+pub(crate) struct Pins {
+    stripes: Box<[Stripe]>,
+    /// Whether a frame credit is set.
+    guard: AtomicBool,
+    /// The tag of the credit's owner ([`thread_tag`]), 0 without a credit.
+    owner: AtomicU64,
+}
+
+/// The guard bit of a stripe word ([`Pins`]); the count is below it.
+const GUARD_BIT: u64 = 1 << 63;
+
+/// One pin counter, on its own cache lines.
+#[repr(align(128))]
+struct Stripe(AtomicU64);
+
+impl Pins {
+    pub(crate) fn new() -> Pins {
+        Pins {
+            stripes: (0..PIN_STRIPES)
+                .map(|_| Stripe(AtomicU64::new(0)))
+                .collect(),
+            guard: AtomicBool::new(false),
+            owner: AtomicU64::new(0),
+        }
+    }
+
+    /// Heap bytes of the stripes.
+    fn heap_bytes() -> u64 {
+        (PIN_STRIPES * std::mem::size_of::<Stripe>()) as u64
+    }
+
+    /// The calling thread's stripe.
+    pub(crate) fn stripe() -> u32 {
+        (thread_tag() % PIN_STRIPES as u64) as u32
+    }
+
+    /// The pins counted now.
+    pub(crate) fn sum(&self) -> u64 {
+        self.stripes
+            .iter()
+            .map(|s| s.0.load(Ordering::SeqCst) & !GUARD_BIT)
+            .sum()
+    }
+
+    /// Counts a pin in `stripe`; returns the word before.
+    fn raise(&self, stripe: u32) -> u64 {
+        self.stripes[stripe as usize]
+            .0
+            .fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// Uncounts a pin of `stripe`, if it was counted.
+    pub(crate) fn lower(&self, stripe: u32) {
+        if stripe != NO_STRIPE {
+            self.stripes[stripe as usize]
+                .0
+                .fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Counts a pin in `stripe` if no credit is set, and says whether it
+    /// did.
+    pub(crate) fn count_unguarded(&self, stripe: u32) -> bool {
+        if self.raise(stripe) & GUARD_BIT == 0 {
+            return true;
+        }
+        self.lower(stripe);
+        false
+    }
+
+    /// Whether a credit is set and the calling thread owns it.
+    pub(crate) fn owned(&self) -> bool {
+        self.guard.load(Ordering::SeqCst) && self.owner.load(Ordering::SeqCst) == thread_tag()
+    }
+
+    /// Sets the guard for the calling thread; under the growth mutex. A
+    /// sum after it includes every pin counted on the fast path.
+    pub(crate) fn arm(&self) {
+        self.owner.store(thread_tag(), Ordering::SeqCst);
+        self.guard.store(true, Ordering::SeqCst);
+        for s in &self.stripes[..] {
+            s.0.fetch_or(GUARD_BIT, Ordering::SeqCst);
+        }
+    }
+
+    /// Clears the guard; under the growth mutex.
+    pub(crate) fn disarm(&self) {
+        for s in &self.stripes[..] {
+            s.0.fetch_and(!GUARD_BIT, Ordering::SeqCst);
+        }
+        self.guard.store(false, Ordering::SeqCst);
+        self.owner.store(0, Ordering::SeqCst);
+    }
+
+    /// Admission of one counted pin in `stripe`, with `g` the growth state
+    /// under its mutex: counted if no credit is set, or if `g` still covers
+    /// the owner's need with it. Returns whether it was.
+    pub(crate) fn admit(&self, g: &Growth, stripe: u32) -> bool {
+        if !self.guard.load(Ordering::SeqCst) || g.covers(self.sum() + 1) {
+            self.raise(stripe);
+            return true;
+        }
+        false
+    }
+}
+
+/// A pin's place in [`Pins`]: lowered when dropped, unless kept by a
+/// [`PinnedPage`].
+struct Ticket<'a> {
+    pins: &'a Pins,
+    stripe: u32,
+}
+
+impl Ticket<'_> {
+    /// Hands the stripe to the pinned page that now holds the pin.
+    fn keep(mut self) -> u32 {
+        std::mem::replace(&mut self.stripe, NO_STRIPE)
+    }
+}
+
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        self.pins.lower(self.stripe);
+    }
 }
 
 /// The cleaner's free list and the hand-off between the cleaner and the
@@ -381,6 +602,13 @@ pub(crate) struct Counts {
     pub(crate) ring_drops: AtomicU64,
     /// Frames grown from a frame credit.
     pub(crate) credit_grows: AtomicU64,
+    /// Pins of other threads admitted while a frame credit was set, one
+    /// more buffer paying for some of them.
+    pub(crate) admitted: AtomicU64,
+    /// Pins of other threads refused while a frame credit was set.
+    pub(crate) refused: AtomicU64,
+    /// Polls of `set_frame_credit` that waited for earlier pins.
+    pub(crate) activation_waits: AtomicU64,
 }
 
 /// The buffer pool of one database.
@@ -391,6 +619,7 @@ pub(crate) struct Pool {
     /// The cleaner's own clock hand.
     cleaner_hand: AtomicUsize,
     growth: Mutex<Growth>,
+    pins: Pins,
     reserve: Reserve,
     ring_frames: usize,
     floor_frames: u64,
@@ -423,6 +652,8 @@ pub(crate) struct Pool {
 pub(crate) struct PinnedPage<'a> {
     pool: &'a Pool,
     frame: u32,
+    /// Its stripe in [`Pins`], or [`NO_STRIPE`].
+    stripe: u32,
 }
 
 /// How a memory cap divides into pool slots and fixed charges.
@@ -458,7 +689,8 @@ impl Sizing {
         let table_bytes = SHARDS as u64 * (buckets * 17 + 16);
         // Each slot: its frame, and its index in the list of empty slots.
         let frame_bytes = u64::from(slots) * (std::mem::size_of::<Frame>() + 4) as u64;
-        let fixed_bytes = frame_bytes + table_bytes + floor_frames * PAGE_BYTES;
+        let fixed_bytes =
+            frame_bytes + table_bytes + Pins::heap_bytes() + floor_frames * PAGE_BYTES;
         if slots == 0 || fixed_bytes > cap {
             return Err(Error::InvalidArgument(
                 "memory_cap is too small for the buffer pool",
@@ -528,8 +760,9 @@ impl Pool {
                 buffers: 0,
                 empty: (0..slots).rev().collect(),
                 credit: None,
-                lent: 0,
+                need: 0,
             }),
+            pins: Pins::new(),
             reserve: Reserve::new(RESERVE_FRAMES.min(eighth)),
             ring_frames: RING_FRAMES.min(eighth).max(1),
             floor_frames,
@@ -585,7 +818,8 @@ impl Pool {
     /// for a page outside the data file; [`Error::Corruption`] or
     /// [`Error::Io`] if the read fails, which sets the unusable latch;
     /// [`Error::MemoryLimit`] if every frame is pinned or dirty with a page
-    /// LSN that is not durable.
+    /// LSN that is not durable, or if a large commit's frame credit is set
+    /// and the pin does not fit beside it (module documentation, Admission).
     pub(crate) fn fetch(&self, page_no: u64) -> Result<PinnedPage<'_>> {
         self.fetch_in(page_no, None)
     }
@@ -603,13 +837,109 @@ impl Pool {
         if page_no >= self.data.reserved_pages() {
             return Err(Error::InvalidArgument("page outside the data file"));
         }
+        let ticket = self.ticket()?;
         let shard = self.shard(page_no);
         if let Some(frame) = self.pin_mapped_as(&read_map(shard), page_no, ring.is_none()) {
             shard.hits.fetch_add(1, Ordering::Relaxed);
             super::counters::hit();
-            return Ok(PinnedPage { pool: self, frame });
+            return Ok(PinnedPage {
+                pool: self,
+                frame,
+                stripe: ticket.keep(),
+            });
         }
-        self.load(shard, page_no, ring)
+        self.load(shard, page_no, ring, ticket)
+    }
+
+    /// The ticket of a pin the calling thread is about to take (module
+    /// documentation, Admission): counted on the fast path without a
+    /// credit; not counted for the credit's owner; otherwise counted if
+    /// admitted, or if one more buffer from the accountant pays for it, a
+    /// buffer then put on the free list.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::MemoryLimit`] if the pin is not admitted and the accountant
+    /// gives no buffer.
+    fn ticket(&self) -> Result<Ticket<'_>> {
+        let stripe = Pins::stripe();
+        if let Some(t) = self.admitted_ticket(stripe) {
+            return Ok(t);
+        }
+        let mut g = self.lock_growth();
+        // The credit may have been cleared, or pins dropped, since.
+        if self.pins.admit(&g, stripe) {
+            return Ok(Ticket {
+                pins: &self.pins,
+                stripe,
+            });
+        }
+        // The buffers and the pins grow by one together: the owner's reach
+        // does not change.
+        let Some(frame) = self.grow_locked(&mut g) else {
+            #[cfg(test)]
+            self.counts.refused.fetch_add(1, Ordering::Relaxed);
+            return Err(Error::MemoryLimit {
+                requested: PAGE_BYTES,
+            });
+        };
+        self.pins.raise(stripe);
+        drop(g);
+        #[cfg(test)]
+        self.counts.admitted.fetch_add(1, Ordering::Relaxed);
+        let ticket = Ticket {
+            pins: &self.pins,
+            stripe,
+        };
+        self.fill_slot(frame);
+        self.reserve.put(&self.frames[frame as usize], frame);
+        Ok(ticket)
+    }
+
+    /// The ticket of the fast path, of the credit's owner, or of an
+    /// admitted pin in `stripe`; `None` if the pin is not admitted.
+    fn admitted_ticket(&self, stripe: u32) -> Option<Ticket<'_>> {
+        if self.pins.count_unguarded(stripe) {
+            return Some(Ticket {
+                pins: &self.pins,
+                stripe,
+            });
+        }
+        if self.pins.owned() {
+            return Some(Ticket {
+                pins: &self.pins,
+                stripe: NO_STRIPE,
+            });
+        }
+        let g = self.lock_growth();
+        let admitted = self.pins.admit(&g, stripe);
+        drop(g);
+        #[cfg(test)]
+        if admitted {
+            self.counts.admitted.fetch_add(1, Ordering::Relaxed);
+        }
+        // Built only if counted: dropping a ticket uncounts its pin.
+        if admitted {
+            Some(Ticket {
+                pins: &self.pins,
+                stripe,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// The ticket of a pin exempt from admission: the integrity check's
+    /// and an undo's (under the commit latch, so never beside another
+    /// thread's credit) and the checkpoint pass's ([`SYSTEM_PINS`]).
+    /// Counted only without a credit.
+    fn exempt_ticket(&self) -> Ticket<'_> {
+        let stripe = Pins::stripe();
+        let counted = self.pins.count_unguarded(stripe);
+        Ticket {
+            pins: &self.pins,
+            stripe: if counted { stripe } else { NO_STRIPE },
+        }
     }
 
     /// Pins the frame that holds `page_no` in `map`, if any, and counts a
@@ -635,7 +965,13 @@ impl Pool {
     /// `page_no`, and reads the page under the frame's write latch, so hits
     /// on the same page wait for the read and then see its result. A page
     /// loaded into a ring starts at usage 0, any other at 1.
-    fn load(&self, shard: &Shard, page_no: u64, ring: Option<&mut Ring>) -> Result<PinnedPage<'_>> {
+    fn load<'a>(
+        &'a self,
+        shard: &Shard,
+        page_no: u64,
+        ring: Option<&mut Ring>,
+        ticket: Ticket<'a>,
+    ) -> Result<PinnedPage<'a>> {
         let bulk = ring.is_some();
         let frame = match ring {
             Some(r) => self.take_ring_frame(r)?,
@@ -657,6 +993,7 @@ impl Pool {
                 return Ok(PinnedPage {
                     pool: self,
                     frame: other,
+                    stripe: ticket.keep(),
                 });
             }
             map.insert(page_no, frame);
@@ -676,7 +1013,11 @@ impl Pool {
             return Err(e);
         }
         drop(buf);
-        Ok(PinnedPage { pool: self, frame })
+        Ok(PinnedPage {
+            pool: self,
+            frame,
+            stripe: ticket.keep(),
+        })
     }
 
     /// Pins page `page_no`, newly allocated, without reading it: its frame
@@ -700,10 +1041,15 @@ impl Pool {
         if page_no >= self.data.reserved_pages() {
             return Err(Error::InvalidArgument("page outside the data file"));
         }
+        let ticket = self.ticket()?;
         let shard = self.shard(page_no);
         let mapped = self.pin_mapped(&read_map(shard), page_no);
         let pinned = match mapped {
-            Some(frame) => PinnedPage { pool: self, frame },
+            Some(frame) => PinnedPage {
+                pool: self,
+                frame,
+                stripe: ticket.keep(),
+            },
             None => {
                 let frame = self.take_frame()?;
                 let f = &self.frames[frame as usize];
@@ -714,12 +1060,17 @@ impl Pool {
                     PinnedPage {
                         pool: self,
                         frame: other,
+                        stripe: ticket.keep(),
                     }
                 } else {
                     map.insert(page_no, frame);
                     f.page.store(page_no, Ordering::Relaxed);
                     f.usage.store(1, Ordering::Relaxed);
-                    PinnedPage { pool: self, frame }
+                    PinnedPage {
+                        pool: self,
+                        frame,
+                        stripe: ticket.keep(),
+                    }
                 }
             }
         };
@@ -735,9 +1086,17 @@ impl Pool {
     /// is dirty. Reads nothing (for the integrity check and the undo of a
     /// failed batch).
     pub(crate) fn resident(&self, page_no: u64) -> Option<(PinnedPage<'_>, bool)> {
+        let ticket = self.exempt_ticket();
         let frame = self.pin_mapped(&read_map(self.shard(page_no)), page_no)?;
         let dirty = self.frames[frame as usize].dirty.load(Ordering::Acquire);
-        Some((PinnedPage { pool: self, frame }, dirty))
+        Some((
+            PinnedPage {
+                pool: self,
+                frame,
+                stripe: ticket.keep(),
+            },
+            dirty,
+        ))
     }
 
     /// Writes `image`, sealed, as page `page_no` straight to the data file
@@ -809,10 +1168,15 @@ impl Pool {
         let mut visit = |page_no: u64| -> Result<()> {
             // Pin through the page table, so the frame cannot be evicted
             // or remapped while it is written.
+            let ticket = self.exempt_ticket();
             let Some(frame) = self.pin_mapped(&read_map(self.shard(page_no)), page_no) else {
                 return Ok(());
             };
-            let pinned = PinnedPage { pool: self, frame };
+            let pinned = PinnedPage {
+                pool: self,
+                frame,
+                stripe: ticket.keep(),
+            };
             let f = pinned.frame();
             let buf = f.latch.read().map_err(|_| self.poisoned())?;
             if !f.dirty.load(Ordering::Acquire) {
@@ -883,55 +1247,94 @@ impl Pool {
         })
     }
 
-    /// Sets the frame credit of the calling thread to `r`, or clears it
-    /// with `None` (rmp #135). While it is set, a miss of that thread that
-    /// finds no free frame, no memory and no victim grows a frame from the
-    /// credit, and the pool keeps at least its floor plus the frames grown
-    /// so, whatever other users reserve. Cleared, those frames become
-    /// ordinary frames, charged to the accountant as any other, and the
-    /// credit's remaining bytes are released.
+    /// Sets `r` as the frame credit of the calling thread, which may need
+    /// `frames` frames at once (rmp #135, #137). While it is set:
+    ///
+    /// - a miss of that thread that finds no free frame, no memory and no
+    ///   victim grows a frame from the credit;
+    /// - a pin by any other thread is admitted only if the owner still
+    ///   reaches `frames` + [`SYSTEM_PINS`] frames beside it, and a
+    ///   reservation of another user frees a buffer only under the same
+    ///   condition (module documentation, Admission).
+    ///
+    /// Pins other threads took before the call count from the start: if
+    /// they leave the owner short, the shortfall is first reserved from the
+    /// accountant into the credit; else the call waits, about one second at
+    /// most ([`ACTIVATION_POLLS`]), for them to go, while new pins are
+    /// refused. PostgreSQL's `LockBufferForCleanup` waits the same way for
+    /// the other pins on a buffer (R-PG @ `71e406c`
+    /// `src/backend/storage/buffer/bufmgr.c:6722`).
     ///
     /// PostgreSQL pins and locks every buffer a WAL-logged action needs
     /// before its critical section, in which any error is a PANIC (R-PG @
     /// `71e406c` `src/backend/access/transam/README:438-446`); a large
     /// commit's apply runs after its commit point, so its frames are
     /// reserved before it the same way.
-    pub(crate) fn set_frame_credit(&self, r: Option<Reservation>) {
+    ///
+    /// # Errors
+    ///
+    /// [`Error::MemoryLimit`] if the owner is still short when the wait
+    /// ends; the credit is then cleared and `r` released.
+    pub(crate) fn set_frame_credit(&self, r: Reservation, frames: u64) -> Result<()> {
         let mut g = self.lock_growth();
-        g.credit = r.map(|bytes| Credit {
-            owner: std::thread::current().id(),
-            bytes,
-        });
-        if g.credit.is_none() {
-            g.lent = 0;
+        g.credit = Some(r);
+        g.need = frames + SYSTEM_PINS;
+        self.pins.arm();
+        let mut polls = 0;
+        loop {
+            let pinned = self.pins.sum();
+            if g.covers(pinned) {
+                return Ok(());
+            }
+            let short = (g.need + pinned - g.buffers - g.credit_pages()) * PAGE_BYTES;
+            if let Some(extra) = self.accountant.try_reserve(short) {
+                g.credit.as_mut().expect("set above").absorb(extra);
+                debug_assert!(g.covers(pinned));
+                return Ok(());
+            }
+            if polls == ACTIVATION_POLLS {
+                Self::clear_credit(&self.pins, &mut g);
+                return Err(Error::MemoryLimit { requested: short });
+            }
+            polls += 1;
+            drop(g);
+            #[cfg(test)]
+            self.counts.activation_waits.fetch_add(1, Ordering::Relaxed);
+            crate::sync::thread::pause(ACTIVATION_PAUSE);
+            g = self.lock_growth();
         }
     }
 
+    /// Clears the frame credit ([`Pool::set_frame_credit`]): the frames
+    /// grown from it become ordinary frames, charged to the accountant as
+    /// any other, and its remaining bytes are released.
+    pub(crate) fn clear_frame_credit(&self) {
+        Self::clear_credit(&self.pins, &mut self.lock_growth());
+    }
+
+    fn clear_credit(pins: &Pins, g: &mut Growth) {
+        pins.disarm();
+        g.credit = None;
+        g.need = 0;
+    }
+
     /// Gives an empty slot a buffer charged to the calling thread's frame
-    /// credit, if it has one with a page left ([`Pool::set_frame_credit`]).
+    /// credit, if it owns one with a page left ([`Pool::set_frame_credit`]).
     fn grow_from_credit(&self) -> Option<u32> {
+        if !self.pins.owned() {
+            return None;
+        }
         let mut g = self.lock_growth();
-        let me = std::thread::current().id();
-        let enough = g
-            .credit
-            .as_ref()
-            .is_some_and(|c| c.owner == me && c.bytes.bytes() >= PAGE_BYTES);
-        if !enough {
+        if g.credit_pages() == 0 {
             return None;
         }
         let &frame = g.empty.last()?;
-        let page = g
-            .credit
-            .as_mut()
-            .expect("checked above")
-            .bytes
-            .split(PAGE_BYTES);
+        let page = g.credit.as_mut().expect("checked above").split(PAGE_BYTES);
         // The page's bytes stay charged: they are the buffer's now, given
         // back by `shrink_one` as any other buffer's.
         page.into_charge();
         g.empty.pop();
         g.buffers += 1;
-        g.lent += 1;
         drop(g);
         #[cfg(test)]
         self.counts.credit_grows.fetch_add(1, Ordering::Relaxed);
@@ -1138,15 +1541,21 @@ impl Pool {
     /// Gives an empty slot a buffer if the floor or the accountant covers
     /// it.
     fn grow(&self) -> Option<u32> {
-        let mut g = self.lock_growth();
+        let frame = self.grow_locked(&mut self.lock_growth())?;
+        self.fill_slot(frame);
+        Some(frame)
+    }
+
+    /// Takes an empty slot for a buffer the floor or the accountant
+    /// covers, with `g` the growth state under its mutex; the caller fills
+    /// it ([`Pool::fill_slot`]).
+    fn grow_locked(&self, g: &mut Growth) -> Option<u32> {
         let &frame = g.empty.last()?;
         if g.buffers >= self.floor_frames && !self.accountant.try_charge(PAGE_BYTES) {
             return None;
         }
         g.empty.pop();
         g.buffers += 1;
-        drop(g);
-        self.fill_slot(frame);
         Some(frame)
     }
 
@@ -1332,7 +1741,13 @@ impl Pool {
     /// whose page LSN is durable (TS-08 order for reservations); without
     /// it, only the second sweep runs, as on the miss path.
     fn shrink_one(&self, clean_first: bool) -> Result<bool> {
-        if self.lock_growth().keeps(self.floor_frames) {
+        // The victim's pin, taken by the sweep, passes admission like any
+        // other while a frame credit is set (module documentation,
+        // Admission).
+        let Some(_ticket) = self.admitted_ticket(Pins::stripe()) else {
+            return Ok(false);
+        };
+        if self.lock_growth().keeps(self.floor_frames, &self.pins) {
             return Ok(false);
         }
         // A free frame holds no page: giving its buffer back evicts nothing.
@@ -1350,7 +1765,7 @@ impl Pool {
         let f = &self.frames[frame as usize];
         {
             let mut g = self.lock_growth();
-            if g.keeps(self.floor_frames) {
+            if g.keeps(self.floor_frames, &self.pins) {
                 drop(g);
                 f.unpin(); // stays a free frame with a buffer
                 return Ok(false);
@@ -1545,6 +1960,8 @@ impl PinnedPage<'_> {
 impl Drop for PinnedPage<'_> {
     fn drop(&mut self) {
         self.frame().unpin();
+        // After the unpin: the count bounds the frames pinned (`Pins`).
+        self.pool.pins.lower(self.stripe);
     }
 }
 

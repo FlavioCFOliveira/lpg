@@ -937,3 +937,315 @@ fn loom_free_list_hand_off_gives_each_frame_one_owner() {
         }
     });
 }
+
+/// Fills the cap of `e` with reservations, so that the pool shrinks to its
+/// floor and the accountant has no free byte, then gives back `free`
+/// pages. Returns the reservations.
+fn starve(e: &Engine, free: u64) -> Vec<Reservation> {
+    let mut hog = Vec::new();
+    while let Ok(r) = e.pool().reserve(PAGE_BYTES) {
+        hog.push(r);
+    }
+    assert_eq!(e.pool().buffer_frames(), e.pool().floor_frames());
+    for _ in 0..free {
+        drop(hog.pop().expect("a page to give back"));
+    }
+    hog
+}
+
+/// Need of the credits of the admission tests, in frames.
+const NEED: u64 = 4;
+
+/// A starved engine, its reservations, a frame credit and its test pages
+/// ([`credit_engine`]).
+type CreditEngine = (
+    tempfile::TempDir,
+    Engine,
+    Vec<Reservation>,
+    Reservation,
+    std::ops::Range<u64>,
+);
+
+/// A starved quiet engine at a 1 MiB cap with 64 test pages, and a frame
+/// credit reserved for [`NEED`] frames and [`SYSTEM_PINS`] beyond the
+/// floor, plus `spare` frames other threads may pin beside it; `free`
+/// pages of the cap stay unreserved.
+fn credit_engine(spare: u64, free: u64) -> CreditEngine {
+    let dir = test_dirs().remove(0);
+    let e = quiet_engine(dir.path(), crate::test_support::no_flush(), 1 << 20, false);
+    let pages = write_pages(e.data(), 64);
+    let floor = e.pool().floor_frames();
+    let credit = NEED + SYSTEM_PINS + spare - floor;
+    let hog = starve(&e, credit + free);
+    let r = e.pool().reserve(credit * PAGE_BYTES).unwrap();
+    (dir, e, hog, r, pages)
+}
+
+/// The owner of a credit pins `n` pages at once and then unpins them,
+/// after its activation, so that the pool grows pages of the credit into
+/// buffers that other threads can then pin (a large commit's apply leaves
+/// its frames so). The owner is never refused within its need.
+fn grow_credit(pool: &Pool, pages: &std::ops::Range<u64>, n: u64) {
+    let held: Vec<_> = (pages.start + 40..pages.start + 40 + n)
+        .map(|p| pool.fetch(p).unwrap())
+        .collect();
+    drop(held);
+}
+
+/// rmp #137: while a frame credit is set, another thread's pins are
+/// admitted only while the owner still reaches its need: two pins fit
+/// beside a credit with two spare frames, a third is refused with the
+/// memory-limit error until one goes, and another user's reservation
+/// cannot free a buffer. The owner meanwhile pins its [`NEED`] distinct
+/// pages. Once the credit is cleared, the other thread pins freely again.
+#[test]
+fn a_frame_credit_admits_other_threads_pins_only_beside_its_need() {
+    let (_dir, e, _hog, r, pages) = credit_engine(2, 0);
+    e.pool().set_frame_credit(r, NEED).unwrap();
+    let pool = e.pool();
+    let frames = {
+        let g = pool.lock_growth();
+        g.buffers + g.credit_pages()
+    };
+    grow_credit(pool, &pages, frames);
+    assert_eq!(pool.lock_growth().credit_pages(), 0);
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let start = pages.start;
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let a = pool.fetch(start).unwrap();
+            let b = pool.fetch(start + 1).unwrap();
+            let refused = pool.fetch(start + 2).err().unwrap();
+            assert!(matches!(refused, Error::MemoryLimit { .. }), "{refused}");
+            assert!(matches!(
+                pool.reserve(PAGE_BYTES),
+                Err(Error::MemoryLimit { .. })
+            ));
+            drop(a);
+            let c = pool.fetch(start + 2).unwrap();
+            check(&c.read().unwrap(), start + 2);
+            held_tx.send(()).unwrap();
+            done_rx.recv().unwrap();
+            drop((b, c));
+        });
+        held_rx.recv().unwrap();
+        // The owner, beside the other thread's two pins.
+        let mine: Vec<_> = (10..10 + NEED)
+            .map(|i| pool.fetch(pages.start + i).unwrap())
+            .collect();
+        for (i, pin) in mine.iter().enumerate() {
+            check(&pin.read().unwrap(), pages.start + 10 + i as u64);
+        }
+        done_tx.send(()).unwrap();
+    });
+    assert_eq!(pool.counts.refused.load(Ordering::Relaxed), 1);
+    assert!(pool.counts.admitted.load(Ordering::Relaxed) >= 3);
+    assert_eq!(pool.pins.sum(), 0, "a pin was not uncounted");
+    pool.clear_frame_credit();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let held: Vec<_> = (20..20 + NEED + 3)
+                .map(|i| pool.fetch(pages.start + i).unwrap())
+                .collect();
+            drop(held);
+        });
+    });
+    assert_eq!(pool.counts.refused.load(Ordering::Relaxed), 1);
+    assert!(!e.core().health.is_unusable());
+}
+
+/// rmp #137: a pin that does not fit beside a frame credit takes one more
+/// buffer when the accountant has a free page, which pays for it, and is
+/// refused once there is none.
+#[test]
+fn a_pin_beside_a_full_credit_takes_one_more_buffer_if_memory_is_free() {
+    let (_dir, e, _hog, r, pages) = credit_engine(0, 1);
+    let pool = e.pool();
+    pool.set_frame_credit(r, NEED).unwrap();
+    let before = pool.buffer_frames();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let a = pool.fetch(pages.start).unwrap();
+            check(&a.read().unwrap(), pages.start);
+            assert_eq!(pool.buffer_frames(), before + 1);
+            let refused = pool.fetch(pages.start + 1).err().unwrap();
+            assert!(matches!(refused, Error::MemoryLimit { .. }), "{refused}");
+        });
+    });
+    assert_eq!(pool.counts.admitted.load(Ordering::Relaxed), 1);
+    assert_eq!(pool.counts.refused.load(Ordering::Relaxed), 1);
+    pool.clear_frame_credit();
+}
+
+/// rmp #137: pins taken before a frame credit is set count from the
+/// start. With no spare frame and no free memory, the activation waits
+/// while such a pin stays and succeeds once it goes; if it stays, the
+/// activation fails with the memory-limit error after about one second,
+/// gives the credit's memory back and lets other threads pin freely.
+#[test]
+fn a_frame_credit_waits_for_earlier_pins_and_fails_if_they_stay() {
+    let (_dir, e, _hog, r, pages) = credit_engine(0, 0);
+    let pool = e.pool();
+    let (pinned_tx, pinned_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let pin = pool.fetch(pages.start).unwrap();
+            pinned_tx.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            drop(pin);
+        });
+        pinned_rx.recv().unwrap();
+        pool.set_frame_credit(r, NEED).unwrap();
+    });
+    assert!(pool.counts.activation_waits.load(Ordering::Relaxed) > 0);
+    pool.clear_frame_credit();
+    let r = pool
+        .reserve((NEED + SYSTEM_PINS - pool.floor_frames()) * PAGE_BYTES)
+        .unwrap();
+    let used = e.accountant().used();
+    let (pinned_tx, pinned_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let start = pages.start;
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            let pin = pool.fetch(start + 1).unwrap();
+            pinned_tx.send(()).unwrap();
+            done_rx.recv().unwrap();
+            drop(pin);
+        });
+        pinned_rx.recv().unwrap();
+        let bytes = r.bytes();
+        let err = pool.set_frame_credit(r, NEED).err().unwrap();
+        assert!(matches!(err, Error::MemoryLimit { .. }), "{err}");
+        assert_eq!(e.accountant().used(), used - bytes, "the credit was kept");
+        done_tx.send(()).unwrap();
+    });
+    std::thread::scope(|s| {
+        s.spawn(|| drop(pool.fetch(pages.start + 2).unwrap()));
+    });
+    assert_eq!(pool.counts.refused.load(Ordering::Relaxed), 0);
+    assert!(!e.core().health.is_unusable());
+}
+
+/// `loom` model of pin admission against a credit's activation (rmp #137,
+/// TS-30 R11): two threads pin on the fast path or through admission while
+/// a third sets a credit that leaves one spare frame of three buffers.
+/// Under every interleaving, once the activation succeeds the frames the
+/// other threads hold never pass the spare one: a pin counted before the
+/// guard is seen by the activation's sum, and one taken after goes through
+/// admission.
+#[cfg(loom)]
+#[test]
+fn loom_pin_admission_never_takes_a_credit_owners_frames() {
+    use crate::sync::atomic::{AtomicBool, AtomicU64};
+    let mut b = loom::model::Builder::new();
+    b.preemption_bound = Some(3);
+    b.check(|| {
+        const BUFFERS: u64 = 3;
+        const NEED: u64 = 2;
+        let pins = Arc::new(Pins::new());
+        let growth = Arc::new(Mutex::new(Growth::with_buffers(BUFFERS)));
+        let active = Arc::new(AtomicBool::new(false));
+        let held = Arc::new(AtomicU64::new(0));
+        let pinner = |stripe: u32| {
+            let (pins, growth, active, held) =
+                (pins.clone(), growth.clone(), active.clone(), held.clone());
+            move || {
+                let counted =
+                    pins.count_unguarded(stripe) || pins.admit(&growth.lock().unwrap(), stripe);
+                if counted {
+                    held.fetch_add(1, Ordering::SeqCst);
+                    // The frames held now, once the credit is active.
+                    if active.load(Ordering::SeqCst) {
+                        let n = held.load(Ordering::SeqCst);
+                        assert!(n <= BUFFERS - NEED, "{n} frames pinned beside the credit");
+                    }
+                    held.fetch_sub(1, Ordering::SeqCst);
+                    pins.lower(stripe);
+                }
+            }
+        };
+        let a = loom::thread::spawn(pinner(0));
+        let b = loom::thread::spawn(pinner(1));
+        {
+            let mut g = growth.lock().unwrap();
+            g.need = NEED;
+            pins.arm();
+            if g.covers(pins.sum()) {
+                active.store(true, Ordering::SeqCst);
+                // Pins already held are within the spare frame.
+                assert!(held.load(Ordering::SeqCst) <= BUFFERS - NEED);
+            } else {
+                pins.disarm();
+                g.need = 0;
+            }
+        }
+        a.join().unwrap();
+        b.join().unwrap();
+        assert_eq!(pins.sum(), 0);
+    });
+}
+
+/// `shuttle` schedules of pin admission in a real pool (rmp #137, TS-30):
+/// a starved pool, a frame credit of [`NEED`] frames with one spare, two
+/// threads that eight times pin and hold four pages each, and a third reserving memory for
+/// another user, under 1 000 random schedules. Whenever the activation
+/// succeeds, the owner pins [`NEED`] + [`SYSTEM_PINS`] pages at once,
+/// growing its credit into buffers the other threads may then pin
+/// ([`grow_credit`]), and then its [`NEED`] distinct pages, without a
+/// refusal;
+/// the other threads succeed or get the memory-limit error; the database
+/// stays usable and no pin stays counted.
+#[cfg(all(shuttle, not(loom)))]
+#[test]
+fn shuttle_pin_admission_keeps_a_credit_owners_frames() {
+    ::shuttle::check_random(
+        || {
+            let (_dir, e, hog, r, pages) = credit_engine(1, 0);
+            let pool = e.pool();
+            ::shuttle::thread::scope(|s| {
+                for t in 0..2u64 {
+                    let pages = pages.clone();
+                    s.spawn(move || {
+                        for _ in 0..8 {
+                            let mut held = Vec::new();
+                            for i in 0..4 {
+                                match pool.fetch(pages.start + 20 + 4 * t + i) {
+                                    Ok(pin) => held.push(pin),
+                                    Err(Error::MemoryLimit { .. }) => {}
+                                    Err(x) => panic!("{x}"),
+                                }
+                                ::shuttle::thread::yield_now();
+                            }
+                            for _ in 0..4 {
+                                ::shuttle::thread::yield_now();
+                            }
+                        }
+                    });
+                }
+                s.spawn(|| match pool.reserve(PAGE_BYTES) {
+                    Ok(_) | Err(Error::MemoryLimit { .. }) => {}
+                    Err(x) => panic!("{x}"),
+                });
+                match pool.set_frame_credit(r, NEED) {
+                    Ok(()) => {
+                        grow_credit(pool, &pages, NEED + SYSTEM_PINS);
+                        let mine: Vec<_> = (0..NEED)
+                            .map(|i| pool.fetch(pages.start + i).unwrap())
+                            .collect();
+                        drop(mine);
+                        pool.clear_frame_credit();
+                    }
+                    Err(Error::MemoryLimit { .. }) => {}
+                    Err(x) => panic!("{x}"),
+                }
+            });
+            assert!(!e.core().health.is_unusable());
+            assert_eq!(pool.pins.sum(), 0);
+            drop(hog);
+            e.close().unwrap();
+        },
+        1000,
+    );
+}

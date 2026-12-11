@@ -74,6 +74,7 @@ use crate::storage::btree::{
 use crate::storage::engine::Engine;
 use crate::storage::error::{Error, Result};
 use crate::storage::memory::Reservation;
+use crate::storage::pool::SYSTEM_PINS;
 use crate::storage::recovery::{LargeCommit, Logical};
 use crate::storage::wal::record::{self, Encoded};
 use crate::storage::wal::{Counters, OpenGroup, Wal};
@@ -749,13 +750,17 @@ impl Engine {
         // (`apply_reserve`).
         let reserved = apply_reserve(core, &store, tx, &d, ts)?;
         let limits = (reserved.copy_pages, reserved.frame_pages);
+        // From here, other threads' pins never take the frames the apply
+        // needs (rmp #137); pins they hold now are waited for, or the
+        // commit fails here, before its commit point.
+        core.pool
+            .set_frame_credit(reserved.frames, reserved.frame_pages)?;
         st.set_copy_reserve(Some(reserved.copies));
-        core.pool.set_frame_credit(Some(reserved.frames));
         // L4.
         let logged = self.log_large(&mut st, tx, &d, ts, &effects, &mut ranges);
         if let Err(e) = logged {
             st.set_copy_reserve(None);
-            core.pool.set_frame_credit(None);
+            core.pool.clear_frame_credit();
             return Err(e);
         }
         // L5 and `L_DONE`.
@@ -771,7 +776,7 @@ impl Engine {
             });
         drop(cursors);
         st.set_copy_reserve(None);
-        core.pool.set_frame_credit(None);
+        core.pool.clear_frame_credit();
         if let Err(e) = r {
             return Err(core.health.fail(e));
         }
@@ -1230,8 +1235,8 @@ struct Reserved {
     /// The page copies of one internal batch.
     copies: Reservation,
     copy_pages: u64,
-    /// The frame credit: the frames of one internal batch beyond the
-    /// pool's floor.
+    /// The frame credit: the frames of one internal batch and the pool's
+    /// [`SYSTEM_PINS`] beyond the pool's floor.
     frames: Reservation,
     /// The frames of one internal batch.
     frame_pages: u64,
@@ -1244,11 +1249,13 @@ struct Reserved {
 /// (heights measured now, under the commit latch, plus the root splits
 /// those changes can make), with the transaction's tree creations and the
 /// longest value it writes. The frames beyond the pool's floor, which the
-/// pool always keeps, form the committing thread's frame credit
-/// ([`crate::storage::pool::Pool::set_frame_credit`]). A batch whose
-/// bounds pass them is split (`LogicalBatches::apply`), so the apply never
-/// asks the pool for a copy, and never lacks a frame once the earlier
-/// batches' frames are evictable ([`retrying`]).
+/// pool always keeps, and the [`SYSTEM_PINS`] the pool's own threads may
+/// hold meanwhile, form the committing thread's frame credit
+/// ([`crate::storage::pool::Pool::set_frame_credit`]), beside which other
+/// threads' pins are admitted only while they leave it whole (rmp #137).
+/// A batch whose bounds pass them is split (`LogicalBatches::apply`), so
+/// the apply never asks the pool for a copy, and never lacks a frame once
+/// the earlier batches' frames are evictable ([`retrying`]).
 ///
 /// PostgreSQL acquires what a critical section needs before it, because
 /// any error inside is a PANIC (R-PG @ `71e406c`
@@ -1328,7 +1335,7 @@ fn apply_reserve(
     let copy_pages = copy_cap(height, creates, longest);
     let frame_pages = frame_cap(height, creates, longest);
     let copies = core.pool.reserve(copy_pages * PAGE_BYTES)?;
-    let credit = frame_pages.saturating_sub(core.pool.floor_frames());
+    let credit = (frame_pages + SYSTEM_PINS).saturating_sub(core.pool.floor_frames());
     let frames = core.pool.reserve(credit * PAGE_BYTES)?;
     #[cfg(test)]
     {

@@ -1333,3 +1333,213 @@ fn a_starved_large_commit_fails_before_its_commit_point_or_completes() {
         "the commits took the small path"
     );
 }
+
+/// rmp #137 (AC 1): concurrent readers never make a starved large commit
+/// fail after its commit point. The sweep of
+/// `a_starved_large_commit_fails_before_its_commit_point_or_completes`
+/// (400 nodes, a 4 MiB cap held but `free` bytes, `free` from 0 to
+/// 1.5 MiB in steps of 32 KiB) runs while two reader threads scan the
+/// nodes in transactions and a third pins the database's pages greedily:
+/// it adds pins until one is refused, then gives up half of them, and
+/// starts over after 64 pins, so that other threads try to pin
+/// every frame they can during the apply's batches. Each commit either fails with the
+/// memory-limit error (51N72) and changes nothing, or commits every node;
+/// the database stays usable and its integrity check passes every time. A
+/// reader's operation either succeeds, seeing all 400 nodes, or fails with
+/// the memory-limit error. Pins of other threads were admitted and
+/// refused while a frame credit was set: the readers did overlap the
+/// applies.
+#[test]
+fn a_starved_large_commit_with_concurrent_readers_fails_before_its_commit_point_or_completes() {
+    const N: usize = 400;
+    const WINDOW: usize = 64;
+    let (_d, e) = db_with_cap(4 << 20);
+    pause_gc(&e);
+    crate::test_support::drop_default_lookups(&e);
+    let l = e.token(TokenKind::Label, "S").unwrap();
+    let p = e.token(TokenKind::PropertyKey, "p").unwrap();
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let g = graph(&mut tx);
+    let ids: Vec<u64> = (0..N)
+        .map(|_| tx.create_node(&g, &[l], &[(p, Value::Int(0))]).unwrap())
+        .collect();
+    tx.commit().unwrap();
+    // About 200 pages of filler in a tree of its own, so that the pinning
+    // thread can hold more distinct frames than the pool's minimum.
+    let filler = e.create_trees(1).unwrap()[0];
+    let value = vec![7u8; 1000];
+    for chunk in 0..15u32 {
+        let keys: Vec<Vec<u8>> = (0..100u32)
+            .map(|i| format!("f{:06}", chunk * 100 + i).into_bytes())
+            .collect();
+        let writes: Vec<Write<'_>> = keys
+            .iter()
+            .map(|k| Write {
+                tree: filler,
+                key: k,
+                value: Some(&value),
+                stamp: 0,
+            })
+            .collect();
+        e.commit(&writes, Default::default()).unwrap();
+    }
+    e.checkpoint().unwrap();
+    // Pages with a valid image now; they keep one (pages are written
+    // sealed, and a freed page keeps its old image).
+    let mut buf = vec![0u8; crate::storage::page::PAGE_SIZE];
+    let valid: Vec<u64> = (1..e.data().page_count())
+        .filter(|&q| e.data().read_page_unverified(q, &mut buf).unwrap())
+        .collect();
+    assert!(valid.len() > 2 * WINDOW, "{} valid pages", valid.len());
+    let value_of = |e: &Engine| -> Vec<Value> {
+        labelled(e, l)
+            .into_values()
+            .map(|props| props.into_iter().find(|(k, _)| *k == p).unwrap().1)
+            .collect()
+    };
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let reads = std::sync::atomic::AtomicU64::new(0);
+    let refusals = std::sync::atomic::AtomicU64::new(0);
+    let memory_limit = |r: &Error| matches!(r, Error::MemoryLimit { .. });
+    let (mut failed, mut committed) = (0, 0);
+    /// Stops the readers when dropped, also when an assertion of the
+    /// committing thread fails, so that the scope can end.
+    struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    std::thread::scope(|s| {
+        let _stop = Stop(&stop);
+        for _ in 0..2 {
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let r = (|| -> crate::storage::error::Result<usize> {
+                        let mut tx = e.begin(Isolation::Snapshot)?;
+                        let g = tx.graph(DEFAULT_GRAPH_ID)?;
+                        let mut n = 0;
+                        tx.scan_prefix(g.nodes, b"", |_, _| {
+                            n += 1;
+                            true
+                        })?;
+                        Ok(n)
+                    })();
+                    match r {
+                        Ok(n) => {
+                            assert_eq!(n, N, "a reader saw {n} nodes");
+                            reads.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(x) if memory_limit(&x) => {
+                            refusals.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(x) => panic!("reader: {x:?}"),
+                    }
+                }
+            });
+        }
+        s.spawn(|| {
+            let mut rng = StdRng::seed_from_u64(137);
+            let mut window = Vec::new();
+            while !stop.load(Ordering::Relaxed) {
+                if window.len() == WINDOW {
+                    window.clear();
+                }
+                let q = valid[rng.random_range(0..valid.len())];
+                match e.pool().fetch(q) {
+                    Ok(pin) => window.push(pin),
+                    Err(x) if memory_limit(&x) => {
+                        refusals.fetch_add(1, Ordering::Relaxed);
+                        // A refused reader gives up pins.
+                        window.truncate(window.len() / 2);
+                    }
+                    Err(x) => panic!("pinner: {x:?}"),
+                }
+            }
+        });
+        for (i, free) in (0..=1536u64 << 10).step_by(32 << 10).enumerate() {
+            let round = i as i64 + 1;
+            let tx = with_quota(16 << 10, || {
+                let mut tx = e.begin(Isolation::Serializable).unwrap();
+                let g = graph(&mut tx);
+                for &n in &ids {
+                    tx.set_property(&g, n, p, Value::Int(round)).unwrap();
+                }
+                assert!(tx.writes.spilled());
+                tx.release_write_set_memory().unwrap();
+                tx
+            });
+            let before = value_of(&e);
+            let mut hog = Vec::new();
+            while let Ok(r) = e.pool().reserve(8192) {
+                hog.push(r);
+            }
+            let mut give = free;
+            while give > 0 && !hog.is_empty() {
+                let r = hog.last_mut().unwrap();
+                let k = give.min(r.bytes());
+                r.shrink(k);
+                give -= k;
+                if r.bytes() == 0 {
+                    hog.pop();
+                }
+            }
+            let r = tx.commit();
+            drop(hog);
+            assert!(
+                !e.core().health.is_unusable(),
+                "free {free}: unusable after {r:?}"
+            );
+            match r {
+                Ok(_) => {
+                    committed += 1;
+                    assert!(
+                        value_of(&e).iter().all(|v| *v == Value::Int(round)),
+                        "free {free}"
+                    );
+                }
+                Err(Error::MemoryLimit { .. }) => {
+                    failed += 1;
+                    assert_eq!(
+                        value_of(&e),
+                        before,
+                        "free {free}: a failed commit changed data"
+                    );
+                }
+                Err(x) => panic!("free {free}: {x:?}"),
+            }
+            // The filler tree has no catalog definition.
+            let problems = e.check_integrity_except(&[filler.id()]).unwrap();
+            assert!(problems.is_empty(), "free {free}: {problems:?}");
+        }
+    });
+    let counts = &e.pool().counts;
+    let (admitted, refused) = (
+        counts.admitted.load(Ordering::Relaxed),
+        counts.refused.load(Ordering::Relaxed),
+    );
+    println!(
+        "starved large commits with readers: {failed} failed cleanly, {committed} committed; \
+         reader operations {} succeeded, {} refused; pins beside a credit {admitted} admitted, \
+         {refused} refused; activation waits {}; retried batches {}; frames grown from the credit {}",
+        reads.load(Ordering::Relaxed),
+        refusals.load(Ordering::Relaxed),
+        counts.activation_waits.load(Ordering::Relaxed),
+        e.core().large_retries.load(Ordering::Relaxed),
+        counts.credit_grows.load(Ordering::Relaxed),
+    );
+    assert!(committed > 0, "no starved commit completed");
+    assert!(
+        e.core().large_commits.load(Ordering::Relaxed) >= committed,
+        "the commits took the small path"
+    );
+    assert!(
+        admitted > 0 && refused > 0,
+        "the readers did not overlap the applies"
+    );
+    assert!(
+        reads.load(Ordering::Relaxed) > 0,
+        "no reader operation succeeded"
+    );
+    assert!(!e.core().health.is_unusable());
+}
