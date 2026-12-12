@@ -993,4 +993,17 @@ impl TestContext {
     pub(crate) async fn new_dataset_database(&mut self, tier: Tier) -> Database {
         self.new_unfaulted_database_in(tier != Tier::Quick).await
     }
+
+    /// The run's directory of a dataset run of `tier`, where
+    /// [`TestContext::new_dataset_database`] puts its database:
+    /// `temp_dir()` for the `quick` tier, `persistent_dir()` for `full` and
+    /// `monster`. The run's other files (the import reports) go under it,
+    /// so that they are removed with it (rmp #109 DECISION 1248).
+    pub(crate) fn dataset_dir(&mut self, tier: Tier) -> &Path {
+        if tier == Tier::Quick {
+            self.temp_dir()
+        } else {
+            self.persistent_dir()
+        }
+    }
 }

@@ -646,9 +646,10 @@ fn portal_base(ctx: &mut TestContext, tier: Tier) {
 
     let k = ctx.env().ingest_sessions;
     let batch = ctx.stream("batch").random_range(64..=256);
+    // The import reports, under the run's directory, removed with it.
     let work = tempfile::Builder::new()
-        .prefix("lpg-portal-base-")
-        .tempdir()
+        .prefix("reports-")
+        .tempdir_in(ctx.dataset_dir(tier))
         .expect("a work directory");
     let rt = ctx.runtime();
     let (digest, algos, peak) = rt.block_on(async {
