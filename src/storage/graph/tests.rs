@@ -453,6 +453,138 @@ mod graph {
         }
     }
 
+    /// The entries of `node` in `dir` towards `nbr`, of every type, read by
+    /// [`Transaction::expand_into_any_type_chunk`] in chunks of `limit`.
+    fn into_any(
+        tx: &mut Transaction,
+        g: &Graph,
+        node: u64,
+        dir: u8,
+        nbr: u64,
+        limit: usize,
+    ) -> Vec<Adj> {
+        let mut out = Vec::new();
+        let mut from = None;
+        loop {
+            let before = out.len();
+            from = tx
+                .expand_into_any_type_chunk(g, node, dir, nbr, from.as_deref(), limit, &mut out)
+                .unwrap();
+            assert!(out.len() - before <= limit, "a chunk of at most {limit}");
+            if from.is_none() {
+                return out;
+            }
+        }
+    }
+
+    lpg_test! {
+        /// rmp #154: the untyped `Expand(Into)` lookup, a skip scan of the
+        /// type component, returns exactly the entries of a full expansion
+        /// filtered by the neighbour, for both directions of nodes that have
+        /// entries in both (self-loops included), before and after edge
+        /// deletions, with chunk boundaries
+        /// inside and across types: random chunk sizes from 1, and a node
+        /// with more than [`ADJ_CHUNK`] parallel edges of one type to one
+        /// neighbour read in chunks of [`ADJ_CHUNK`]. It merges the
+        /// transaction's own changes. Over edges never deleted it reads at
+        /// most one entry per type of the node in that direction plus the
+        /// matching entries.
+        fn an_untyped_into_lookup_returns_the_filtered_full_expansion_and_reads_types_plus_matches(ctx) {
+            let seed = ctx.seed_text();
+            let mut rng = ctx.stream("workload");
+            let (_d, e) = db();
+            let t = types(&e, 4);
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            let g = graph(&mut tx);
+            let nodes: Vec<u64> = (0..12)
+                .map(|_| tx.create_node(&g, &[], &[]).unwrap())
+                .collect();
+            // The heavy pair: more than one chunk of one type between
+            // nodes[0] and nodes[1], and a few of the other types; then
+            // random edges, self-loops included.
+            let mut m = Edges::new();
+            let heavy = ADJ_CHUNK + rng.random_range(1..200);
+            for i in 0..heavy + 30 {
+                let ty = if i < heavy { t[1] } else { t[rng.random_range(0..t.len())] };
+                let id = tx.create_edge(&g, nodes[0], nodes[1], ty, &[]).unwrap();
+                m.insert(id, (nodes[0], nodes[1], ty));
+            }
+            for _ in 0..rng.random_range(100..200) {
+                let a = nodes[rng.random_range(0..nodes.len())];
+                let b = nodes[rng.random_range(0..nodes.len())];
+                let ty = t[rng.random_range(0..t.len())];
+                let id = tx.create_edge(&g, a, b, ty, &[]).unwrap();
+                m.insert(id, (a, b, ty));
+            }
+            tx.commit().unwrap();
+            let check = |tx: &mut Transaction, m: &Edges, rng: &mut ChaCha8Rng, count: bool| {
+                let g = graph(tx);
+                // The first use of the adjacency tree reads its directory
+                // entry (TS-15), one entry that no lookup below must count.
+                into_any(tx, &g, nodes[0], OUT, nodes[0], ADJ_CHUNK);
+                let mut nonempty = 0;
+                for &n in &nodes {
+                    for dir in [OUT, IN] {
+                        let all = model_expand(m, n, dir, None);
+                        let types_here: BTreeSet<u64> = all.iter().map(|a| a.ty).collect();
+                        for &nbr in &nodes {
+                            let want: Vec<Adj> = all.iter().copied().filter(|a| a.nbr == nbr).collect();
+                            let limit = if rng.random_range(0..3) == 0 {
+                                ADJ_CHUNK
+                            } else {
+                                rng.random_range(1..6)
+                            };
+                            let read0 = tx.entries_read;
+                            let got = into_any(tx, &g, n, dir, nbr, limit);
+                            assert_eq!(got, want, "seed {seed}: node {n} dir {dir} nbr {nbr} limit {limit}");
+                            if count {
+                                let read = tx.entries_read - read0;
+                                assert!(
+                                    read <= (types_here.len() + want.len()) as u64,
+                                    "seed {seed}: node {n} dir {dir} nbr {nbr} limit {limit}: {read} entries for {} types and {} matches",
+                                    types_here.len(),
+                                    want.len()
+                                );
+                            }
+                            nonempty += usize::from(!got.is_empty());
+                        }
+                    }
+                }
+                assert!(nonempty > 20, "seed {seed}: {nonempty} non-empty lookups");
+            };
+            // The committed state with no deleted entry, which a scan passes
+            // and counts (`SnapshotRule::pick`): entries counted.
+            let mut s = e.begin(Isolation::Serializable).unwrap();
+            check(&mut s, &m, &mut rng, true);
+            let g = graph(&mut s);
+            let heavy_got = into_any(&mut s, &g, nodes[0], OUT, nodes[1], ADJ_CHUNK);
+            assert!(heavy_got.len() > ADJ_CHUNK, "the heavy pair spans chunks");
+            let heavy_in = into_any(&mut s, &g, nodes[1], IN, nodes[0], 1);
+            assert_eq!(heavy_in.len(), heavy_got.len());
+            s.abort();
+            // After deletions, and with the transaction's own changes.
+            churn(&e, &mut rng, &nodes, &t, &mut m, 40);
+            let mut s = e.begin(Isolation::Serializable).unwrap();
+            check(&mut s, &m, &mut rng, false);
+            let g = graph(&mut s);
+            // Its own changes merged: new edges, one deleted edge.
+            let mut own = m.clone();
+            for _ in 0..10 {
+                let a = nodes[rng.random_range(0..nodes.len())];
+                let b = nodes[rng.random_range(0..nodes.len())];
+                let ty = t[rng.random_range(0..t.len())];
+                let id = s.create_edge(&g, a, b, ty, &[]).unwrap();
+                own.insert(id, (a, b, ty));
+            }
+            let y = *own.keys().next().unwrap();
+            assert!(s.delete_edge(&g, y).unwrap());
+            own.remove(&y);
+            check(&mut s, &own, &mut rng, false);
+            s.abort();
+            assert_intact(&e);
+        }
+    }
+
     /// TS-15 node existence, rmp #32: an edge created towards a node that a
     /// concurrent transaction deletes: the later of the two to lock waits
     /// for the earlier and then fails with 25N11, in either order, at both

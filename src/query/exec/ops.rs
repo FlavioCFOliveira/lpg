@@ -531,8 +531,8 @@ struct Expand {
     adj: Vec<Adj>,
     pos: usize,
     node: u64,
-    /// `Expand(Into)` of a typed edge: the bound target of the current
-    /// row, whose entries alone are read (rmp #144).
+    /// `Expand(Into)`: the bound target of the current row, whose entries
+    /// alone are read (rmp #144 typed, #154 untyped).
     target: Option<u64>,
     resume: Option<Vec<u8>>,
     out: Queue,
@@ -543,7 +543,8 @@ impl Expand {
     /// Reads the next chunk of node `self.node`'s adjacency from `from`:
     /// only the entries towards `self.target` when it is set (TS-20
     /// `ExpandInto`, a point lookup of `(node, direction, type,
-    /// neighbour)`).
+    /// neighbour)`; without a type, that lookup for each type the node
+    /// has in the direction, by a skip scan).
     fn chunk(&mut self, cx: &mut Cx<'_>, from: Option<&[u8]>) -> Result<(), Error> {
         let g = cx.st.graphs[self.graph];
         self.adj.clear();
@@ -559,7 +560,16 @@ impl Expand {
                 BATCH,
                 &mut self.adj,
             )?,
-            _ => {
+            (None, Some(nbr)) => cx.tx.expand_into_any_type_chunk(
+                &g,
+                self.node,
+                self.dir,
+                nbr,
+                from,
+                BATCH,
+                &mut self.adj,
+            )?,
+            (_, None) => {
                 cx.tx
                     .expand_chunk(&g, self.node, self.dir, self.ty, from, BATCH, &mut self.adj)?
             }
@@ -611,9 +621,9 @@ impl Operator for Expand {
             let input = self.input.as_ref().expect("an input batch");
             let row = input.row(self.row);
             let from = row[self.from].clone();
-            // A typed `Expand(Into)` reads only the entries towards its
-            // bound target; a target that is not a node matches no entry.
-            let target = match (&row[self.to], self.into && self.ty.is_some()) {
+            // An `Expand(Into)` reads only the entries towards its bound
+            // target; a target that is not a node matches no entry.
+            let target = match (&row[self.to], self.into) {
                 (_, false) => Some(None),
                 (Value::Node(t), true) => Some(Some(*t)),
                 (_, true) => None,

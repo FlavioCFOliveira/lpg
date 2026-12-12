@@ -714,6 +714,89 @@ impl Transaction {
         self.adj_chunk(g, &prefix, from, limit, out)
     }
 
+    /// As [`Transaction::expand_chunk`] of every type, for the entries
+    /// whose other endpoint is `nbr`: a skip scan of the type component
+    /// (rmp #154). From the current position it reads the first entry,
+    /// which names the next type `t`, then the entries of the prefix
+    /// `(node, dir, t, nbr)`, then moves past `(node, dir, t)` to the next
+    /// type, until the prefix `(node, dir)` ends. It reads one entry per
+    /// type plus the matching entries, as MySQL's skip scan range access
+    /// and PostgreSQL 18's B-tree skip scan read an index whose leading
+    /// column is not constrained.
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::expand_chunk`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn expand_into_any_type_chunk(
+        &mut self,
+        g: &Graph,
+        node: u64,
+        dir: u8,
+        nbr: u64,
+        from: Option<&[u8]>,
+        limit: usize,
+        out: &mut Vec<Adj>,
+    ) -> Result<Option<Vec<u8>>> {
+        let all = crate::tx::conflict::Interval::prefix(&adj_prefix(node, Some(dir), None));
+        let mut pos = from.map_or_else(|| all.lo.clone(), <[u8]>::to_vec);
+        let start = out.len();
+        // A chunk that ended inside the entries of `(node, dir, t, nbr)`
+        // resumes within them, so that their end is not read as an entry.
+        if let Some(f) = from
+            && f.len() > 25
+            && f.starts_with(&all.lo)
+            && f[17..25] == nbr.to_be_bytes()
+        {
+            let run = &f[..25];
+            if let Some(resume) = self.adj_chunk(g, run, Some(f), limit, out)? {
+                return Ok(Some(resume));
+            }
+            match crate::tx::conflict::Interval::prefix(&f[..17]).hi {
+                Some(end) => pos = end,
+                None => return Ok(None),
+            }
+        }
+        loop {
+            // The first entry at or after `pos`: its type is the next one.
+            let mut first = None;
+            self.scan_chunk(g.adj, &pos, all.hi.as_deref(), 1, |k, _| {
+                first = Some(k.to_vec());
+                true
+            })?;
+            let Some(k) = first else {
+                return Ok(None);
+            };
+            let a = decode_adj(&k).ok_or_else(|| corrupt("malformed adjacency key"))?;
+            let mut run = adj_prefix(node, Some(dir), Some(a.ty));
+            let type_end = crate::tx::conflict::Interval::prefix(&run).hi;
+            if a.nbr <= nbr {
+                run.extend_from_slice(&nbr.to_be_bytes());
+                let lo = if a.nbr == nbr {
+                    // The entry read above is the first of the run.
+                    out.push(a);
+                    let mut next = k;
+                    next.push(0);
+                    if out.len() - start >= limit {
+                        return Ok(Some(next));
+                    }
+                    Some(next)
+                } else {
+                    None
+                };
+                let resume =
+                    self.adj_chunk(g, &run, lo.as_deref(), limit - (out.len() - start), out)?;
+                if resume.is_some() {
+                    return Ok(resume);
+                }
+            }
+            match type_end {
+                Some(end) => pos = end,
+                None => return Ok(None),
+            }
+        }
+    }
+
     /// Appends to `out` at most `limit` adjacency entries of `g` under
     /// `prefix`, from key `from` (`None`: the first); returns the key to
     /// resume from, `None` when the prefix is done.

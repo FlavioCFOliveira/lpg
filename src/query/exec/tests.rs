@@ -1879,6 +1879,158 @@ mod exists_cost {
         }
     }
 
+    /// rmp #154: the untyped form of the #144 graph, run forwards or with
+    /// every edge reversed. Every edge takes one of three types at random,
+    /// and the pattern names none, so each `Expand(Into)` looks its bound
+    /// target up under every type the node has. Returns the subplan's
+    /// `Expand(Into)` details, and asserts the results, the #144 bound with
+    /// one entry per type and lookup added, and the lookup bound of each
+    /// `Expand(Into)`: at most one entry per type per input row plus one
+    /// per output row.
+    fn untyped_two_hop_exists(rng: &mut rand::rngs::ChaCha8Rng, reverse: bool) -> Vec<String> {
+        let (_d, e) = db();
+        let person = e.token(TokenKind::Label, "Person").unwrap();
+        let cand = e.token(TokenKind::Label, "Cand").unwrap();
+        let filler = e.token(TokenKind::Label, "Filler").unwrap();
+        let pid = e.token(TokenKind::PropertyKey, "pid").unwrap();
+        let types: Vec<u64> = ["KNOWS", "LIKES", "FOLLOWS"]
+            .iter()
+            .map(|t| e.token(TokenKind::EdgeType, t).unwrap())
+            .collect();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+        let edge = |tx: &mut crate::tx::Transaction, a: u64, b: u64, ty: u64| {
+            let (a, b) = if reverse { (b, a) } else { (a, b) };
+            tx.create_edge(&g, a, b, ty, &[]).unwrap();
+        };
+        let root = tx
+            .create_node(&g, &[person], &[(pid, Value::Int(0))])
+            .unwrap();
+        let middles: Vec<u64> = (0..rng.random_range(3..8))
+            .map(|i| {
+                let x = tx
+                    .create_node(&g, &[person], &[(pid, Value::Int(10 + i))])
+                    .unwrap();
+                edge(&mut tx, root, x, types[rng.random_range(0..3)]);
+                x
+            })
+            .collect();
+        let fillers: Vec<u64> = (0..20)
+            .map(|_| tx.create_node(&g, &[filler], &[]).unwrap())
+            .collect();
+        let mut fan_out = 0;
+        for &x in &middles {
+            for k in 0..rng.random_range(100..150) {
+                edge(
+                    &mut tx,
+                    x,
+                    fillers[k % fillers.len()],
+                    types[rng.random_range(0..3)],
+                );
+                fan_out += 1;
+            }
+        }
+        let cands = rng.random_range(8..16);
+        let mut reached = Vec::new();
+        let mut in_degree = BTreeMap::new();
+        for c in 0..cands {
+            let f = tx
+                .create_node(&g, &[person, cand], &[(pid, Value::Int(100 + c))])
+                .unwrap();
+            let k = rng.random_range(0..3);
+            for _ in 0..k {
+                let x = middles[rng.random_range(0..middles.len())];
+                edge(&mut tx, x, f, types[rng.random_range(0..3)]);
+            }
+            in_degree.insert(100 + c, k as u64);
+            if k > 0 {
+                reached.push(vec![Value::Int(100 + c)]);
+            }
+        }
+        tx.commit().unwrap();
+        let pattern = if reverse {
+            "(friend)-[]->(:Person)-[]->(root)"
+        } else {
+            "(root)-[]->(:Person)-[]->(friend)"
+        };
+        let q = format!(
+            "MATCH (root:Person {{pid: 0}}), (friend:Cand) \
+             WHERE EXISTS {{ {pattern} }} RETURN friend.pid AS f"
+        );
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let mut c = profile(&q, &mut tx, &session(), &Params::new()).unwrap();
+        let mut got = collect(&mut c, &mut tx).unwrap();
+        got.sort_by(|a, b| total_cmp(&a[0], &b[0]));
+        assert_eq!(got, reached, "{q}");
+        let subs = c.sub_profiles().unwrap();
+        assert_eq!(subs.len(), 1);
+        let sub = all(&subs[0]);
+        let evaluations: u64 = sub
+            .iter()
+            .filter(|n| n.name == "Argument")
+            .map(|n| n.profile.unwrap().rows)
+            .sum();
+        assert_eq!(evaluations, cands as u64, "{subs:#?}");
+        let entries: u64 = sub.iter().map(|n| n.profile.unwrap().entries_read).sum();
+        let mut intos = Vec::new();
+        for n in &sub {
+            let p = n.profile.unwrap();
+            assert_eq!(p.entries_read, p.tx_entries, "{} {}", n.name, n.details);
+            if n.name == "Expand(Into)" {
+                let input: u64 = n.children.iter().map(|c| c.profile.unwrap().rows).sum();
+                let bound = input * types.len() as u64 + p.rows;
+                println!(
+                    "{q}: Expand(Into) {}: {} entries, {input} input rows, {} output rows, bound {bound}",
+                    n.details, p.entries_read, p.rows
+                );
+                assert!(
+                    p.entries_read <= bound,
+                    "{} entries > {bound}: {subs:#?}",
+                    p.entries_read
+                );
+                intos.push(n.details.clone());
+            }
+        }
+        assert!(!intos.is_empty(), "{subs:#?}");
+        let degree_root = middles.len() as u64;
+        let t = types.len() as u64;
+        let bound: u64 = in_degree
+            .values()
+            .map(|&d| 4 * (degree_root + d + 1) + t * degree_root)
+            .sum();
+        println!(
+            "{q}: evaluations {evaluations}, sub entries {entries}, bound {bound}, \
+             paths from root {fan_out}"
+        );
+        assert!(
+            entries <= bound,
+            "{entries} entries in {evaluations} evaluations (bound {bound}, \
+             fan-out {fan_out}): {subs:#?}"
+        );
+        tx.commit().unwrap();
+        intos
+    }
+
+    lpg_test! {
+        /// rmp #154: the untyped copy of the #144 test. One evaluation of
+        /// `EXISTS { (root)-[]->(:Person)-[]->(friend) }`, and of its
+        /// reverse over reversed edges, reads a number of entries bounded by
+        /// the degrees of its bound ends plus one entry per relationship
+        /// type for each `Expand(Into)` lookup, not by the paths from
+        /// `root`; the two forms together run `Expand(Into)` in both
+        /// directions.
+        fn an_untyped_two_hop_exists_with_both_ends_bound_reads_types_plus_matches(ctx) {
+            let mut rng = ctx.stream("rng");
+            let mut dirs = BTreeSet::new();
+            for reverse in [false, true] {
+                for d in untyped_two_hop_exists(&mut rng, reverse) {
+                    dirs.insert(if d.contains("]->") { "OUTGOING" } else { "INCOMING" });
+                }
+            }
+            assert_eq!(dirs.len(), 2, "Expand(Into) directions {dirs:?}");
+        }
+    }
+
     lpg_test! {
         /// On seeded graphs (self-loops, parallel edges, two labels, two
         /// types), each `EXISTS` subquery of one, two and three hops with
@@ -1911,6 +2063,9 @@ mod exists_cost {
                 "(friend)-[:KNOWS]->(:Person)-[:KNOWS]->(root)",
                 "(friend)-[:LIKES]->(x)-[:KNOWS]->(root)",
                 "(root)-[e1]->()-[e2]->(friend)",
+                "(root)-[]->(friend)",
+                "(friend)-[]->(root)",
+                "(friend)-[]->()-[]->(root)",
                 "(root)-[:KNOWS]->()-[:KNOWS]->()-[:LIKES]->(friend)",
             ];
             let sorted = |mut r: Vec<Vec<Value>>| {
