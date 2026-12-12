@@ -32,7 +32,10 @@
 //! read; both are exact when nothing else changes the directory or the
 //! file between the call and the check, which holds under the
 //! [`crate::storage::fault::FaultStorage`] that tops every framework
-//! stack: it makes every call to the storage below it under one lock.
+//! stack: it makes every call to the storage below it under one lock. The
+//! dataset suites' stack has no `FaultStorage` (rmp #109 DECISION 1211);
+//! there the checks are exact while no two threads create, rename or
+//! remove the same name at once.
 
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};

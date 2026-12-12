@@ -18,9 +18,15 @@
 //!   never sees a partial one and two processes may prepare at once.
 //! - **Merge.** Each table's rows are taken from the sources in their
 //!   given order, sorted by key (stably) and deduplicated by key, keeping
-//!   the first row of a key; a table without a key keeps every row
-//!   (parallel edges), sorted. The result does not depend on the order in
-//!   which the jobs finish.
+//!   the first row of a key ([`Dedup::Key`]) or the row of the latest
+//!   source, ties to the smallest row ([`Dedup::Latest`]); a table without
+//!   a key keeps every row (parallel edges), sorted. A converter may ask
+//!   the merge to drop the edge rows whose endpoint is no merged node
+//!   ([`Converter::drop_dangling`]); the dropped rows are counted. The
+//!   result does not depend on the order in which the jobs finish.
+//! - **Streaming.** A conversion writes its rows to its files as it
+//!   produces them ([`Rows::push`]), so a job holds one record at a time;
+//!   the merge holds one table at a time.
 //! - **Node partitions** ([`Prepared::node_partitions`]) for the parallel
 //!   ingestion: the node rows split into *K* balanced, disjoint parts. The
 //!   edges are not partitioned into files: the importer connects an edge
@@ -33,6 +39,7 @@
 //! test's indexing threads (`index/ThreadedIndexingAndSearchingTestCase`
 //! @ `3d903e3`, Apache-2.0); no crate is added.
 
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -66,6 +73,12 @@ pub(crate) enum Dedup {
     Key(usize),
     /// Every row is kept (parallel edges).
     None,
+    /// Rows whose first *n* fields are equal are one record: the row of
+    /// the latest source is kept, and among that source's rows the
+    /// smallest (field by field). Sources are given in time order, so
+    /// the latest record wins (rmp #109: latest year wins, ties by
+    /// smallest text).
+    Latest(usize),
 }
 
 /// One output file of a dataset, in lpg's CSV import format (TS-26).
@@ -81,19 +94,32 @@ pub(crate) struct Table {
     pub(crate) dedup: Dedup,
 }
 
-/// The rows a conversion produces, by table index.
-#[derive(Debug, Default)]
+/// The rows a conversion produces, by table index, written to the job's
+/// files `t<table>.csv` as they come, so that a job holds no table in
+/// memory.
 pub(crate) struct Rows {
     widths: Vec<usize>,
-    tables: Vec<Vec<Vec<String>>>,
+    writers: Vec<csv::Writer<std::io::BufWriter<std::fs::File>>>,
+    counts: Vec<u64>,
+    /// The first write error; [`Rows::finish`] reports it.
+    error: Option<String>,
 }
 
 impl Rows {
-    fn new(tables: &[Table]) -> Rows {
-        Rows {
-            widths: tables.iter().map(|t| t.header.len()).collect(),
-            tables: vec![Vec::new(); tables.len()],
+    /// The rows of `tables`, written under `dir`.
+    fn create(dir: &Path, tables: &[Table]) -> Result<Rows, String> {
+        let mut writers = Vec::with_capacity(tables.len());
+        for t in 0..tables.len() {
+            let path = dir.join(format!("t{t}.csv"));
+            let file = std::fs::File::create(&path).map_err(|e| io("create", &path, e))?;
+            writers.push(csv::Writer::from_writer(std::io::BufWriter::new(file)));
         }
+        Ok(Rows {
+            widths: tables.iter().map(|t| t.header.len()).collect(),
+            writers,
+            counts: vec![0; tables.len()],
+            error: None,
+        })
     }
 
     /// Adds `row` to table `table`.
@@ -109,7 +135,26 @@ impl Rows {
             row.len(),
             self.widths[table]
         );
-        self.tables[table].push(row);
+        if self.error.is_none()
+            && let Err(e) = self.writers[table].write_record(&row)
+        {
+            self.error = Some(format!("write table {table}: {e}"));
+        }
+        self.counts[table] += 1;
+    }
+
+    /// Flushes the files; returns the row count of each table.
+    fn finish(self) -> Result<Vec<u64>, String> {
+        if let Some(e) = self.error {
+            return Err(e);
+        }
+        for (t, w) in self.writers.into_iter().enumerate() {
+            let mut inner = w
+                .into_inner()
+                .map_err(|e| format!("write table {t}: {e}"))?;
+            inner.flush().map_err(|e| format!("write table {t}: {e}"))?;
+        }
+        Ok(self.counts)
     }
 }
 
@@ -134,6 +179,15 @@ pub(crate) trait Converter: Sync {
     ///
     /// A message naming the source and the record that cannot be read.
     fn convert(&self, source: &Path, out: &mut Rows) -> Result<(), String>;
+
+    /// Whether the merge drops each edge row whose start or end identifier
+    /// is no merged node of its ID space (counted in
+    /// [`Prepared::dropped`]), instead of keeping it for the importer to
+    /// refuse. For a dataset whose files refer to records of other files
+    /// that may be absent (rmp #109: announcements a contract cites).
+    fn drop_dangling(&self) -> bool {
+        false
+    }
 }
 
 /// A source file of a preparation.
@@ -181,6 +235,9 @@ pub(crate) struct Prepared {
     pub(crate) tables: Vec<Table>,
     pub(crate) id_type: IdType,
     pub(crate) merged: CsvSet,
+    /// The edge rows the merge dropped per table, for an endpoint that is
+    /// no merged node ([`Converter::drop_dangling`]).
+    pub(crate) dropped: Vec<u64>,
     /// Sources converted by this call; the others came from the cache.
     pub(crate) converted: usize,
     /// Whether the merged files came from the cache.
@@ -278,8 +335,24 @@ fn read_rows(dir: &Path) -> Result<Vec<u64>, String> {
         .collect()
 }
 
+/// The dropped edge rows of a merged directory, from its `DROPPED` file.
+fn read_dropped(dir: &Path, tables: usize) -> Result<Vec<u64>, String> {
+    let path = dir.join("DROPPED");
+    if !path.exists() {
+        return Ok(vec![0; tables]);
+    }
+    let text = std::fs::read_to_string(&path).map_err(|e| io("read", &path, e))?;
+    text.lines()
+        .map(|l| l.parse().map_err(|e| io("parse", &path, e)))
+        .collect()
+}
+
 fn write_rows(dir: &Path, rows: &[u64]) -> Result<(), String> {
-    let path = dir.join("ROWS");
+    write_counts(dir, "ROWS", rows)
+}
+
+fn write_counts(dir: &Path, name: &str, rows: &[u64]) -> Result<(), String> {
+    let path = dir.join(name);
     let text: String = rows.iter().map(|r| format!("{r}\n")).collect();
     std::fs::write(&path, text).map_err(|e| io("write", &path, e))
 }
@@ -312,7 +385,7 @@ fn check_tables(tables: &[Table]) -> Result<(), String> {
                 t.name, t.header
             ));
         }
-        if let Dedup::Key(n) = t.dedup
+        if let Dedup::Key(n) | Dedup::Latest(n) = t.dedup
             && (n == 0 || n > t.header.len())
         {
             return Err(format!("table {} has a key of {n} fields", t.name));
@@ -386,14 +459,9 @@ pub(crate) fn prepare_with(
                         if let Some(c) = &source.checksum {
                             c.verify(&source.path)?;
                         }
-                        let mut rows = Rows::new(&tables);
+                        let mut rows = Rows::create(tmp, &tables)?;
                         converter.convert(&source.path, &mut rows)?;
-                        let counts: Vec<u64> = rows.tables.iter().map(|t| t.len() as u64).collect();
-                        for (t, table_rows) in rows.tables.iter().enumerate() {
-                            let refs: Vec<&Vec<String>> = table_rows.iter().collect();
-                            write_csv(&tmp.join(format!("t{t}.csv")), None, &refs)?;
-                        }
-                        write_rows(tmp, &counts)
+                        write_rows(tmp, &rows.finish()?)
                     });
                     match r {
                         Ok(true) => {}
@@ -421,34 +489,12 @@ pub(crate) fn prepare_with(
         format_seed(fmix64(murmur3(keys.as_bytes())))
     ));
     let reused = build_dir(&merged_dir, |tmp| {
-        let mut counts = Vec::with_capacity(tables.len());
-        for (t, table) in tables.iter().enumerate() {
-            let mut rows = Vec::new();
-            for dir in &part_dirs {
-                rows.extend(read_csv(&dir.join(format!("t{t}.csv")), false)?);
-            }
-            match table.dedup {
-                Dedup::Key(n) => {
-                    rows.sort_by(|a, b| a[..n].cmp(&b[..n]));
-                    rows.dedup_by(|later, first| later[..n] == first[..n]);
-                }
-                Dedup::None => rows.sort_unstable(),
-            }
-            counts.push(rows.len() as u64);
-            if !rows.is_empty() {
-                let refs: Vec<&Vec<String>> = rows.iter().collect();
-                write_csv(
-                    &tmp.join(format!("{}.csv", table.name)),
-                    Some(&table.header),
-                    &refs,
-                )?;
-            }
-        }
-        write_rows(tmp, &counts)
+        merge(tmp, &tables, &part_dirs, converter.drop_dangling())
     })?;
     let rows = read_rows(&merged_dir)?;
     Ok(Prepared {
         id_type: converter.id_type(),
+        dropped: read_dropped(&merged_dir, tables.len())?,
         merged: CsvSet {
             dir: merged_dir,
             rows,
@@ -457,6 +503,85 @@ pub(crate) fn prepare_with(
         converted: converted.into_inner(),
         merge_reused: reused,
     })
+}
+
+/// Merges the converted rows of `part_dirs` into the CSV files of `tables`
+/// in `tmp` (module documentation): node tables first, so that the
+/// identifiers of every node are known when `drop_dangling` filters the
+/// edge rows. One table is in memory at a time, with the node identifiers
+/// when `drop_dangling`.
+fn merge(
+    tmp: &Path,
+    tables: &[Table],
+    part_dirs: &[PathBuf],
+    drop_dangling: bool,
+) -> Result<(), String> {
+    let mut counts = vec![0u64; tables.len()];
+    let mut dropped = vec![0u64; tables.len()];
+    let mut ids: HashMap<String, HashSet<String>> = HashMap::new();
+    let is_nodes = |t: &Table| matches!(t.kind, TableKind::Nodes { .. });
+    let order = (0..tables.len())
+        .filter(|&t| is_nodes(&tables[t]))
+        .chain((0..tables.len()).filter(|&t| !is_nodes(&tables[t])));
+    for t in order {
+        let table = &tables[t];
+        let mut tagged: Vec<(usize, Vec<String>)> = Vec::new();
+        for (s, dir) in part_dirs.iter().enumerate() {
+            tagged.extend(
+                read_csv(&dir.join(format!("t{t}.csv")), false)?
+                    .into_iter()
+                    .map(|r| (s, r)),
+            );
+        }
+        let mut rows: Vec<Vec<String>> = match table.dedup {
+            Dedup::Key(n) => {
+                tagged.sort_by(|a, b| a.1[..n].cmp(&b.1[..n]));
+                tagged.dedup_by(|later, first| later.1[..n] == first.1[..n]);
+                tagged.into_iter().map(|(_, r)| r).collect()
+            }
+            Dedup::Latest(n) => {
+                tagged.sort_by(|a, b| {
+                    a.1[..n]
+                        .cmp(&b.1[..n])
+                        .then(b.0.cmp(&a.0))
+                        .then_with(|| a.1.cmp(&b.1))
+                });
+                tagged.dedup_by(|later, first| later.1[..n] == first.1[..n]);
+                tagged.into_iter().map(|(_, r)| r).collect()
+            }
+            Dedup::None => {
+                let mut rows: Vec<Vec<String>> = tagged.into_iter().map(|(_, r)| r).collect();
+                rows.sort_unstable();
+                rows
+            }
+        };
+        if drop_dangling {
+            if is_nodes(table) {
+                let space = id_space(&table.header[0], ":ID").expect("checked");
+                ids.entry(space.to_owned())
+                    .or_default()
+                    .extend(rows.iter().map(|r| r[0].clone()));
+            } else {
+                let start = id_space(&table.header[0], ":START_ID").expect("checked");
+                let end = id_space(&table.header[1], ":END_ID").expect("checked");
+                let known = |space: &str, id: &str| ids.get(space).is_some_and(|s| s.contains(id));
+                let before = rows.len();
+                rows.retain(|r| known(start, &r[0]) && known(end, &r[1]));
+                dropped[t] = (before - rows.len()) as u64;
+            }
+        }
+        counts[t] = rows.len() as u64;
+        if !rows.is_empty() {
+            let refs: Vec<&Vec<String>> = rows.iter().collect();
+            write_csv(
+                &tmp.join(format!("{}.csv", table.name)),
+                Some(&table.header),
+                &refs,
+            )?;
+        }
+    }
+    write_counts(tmp, "DROPPED", &dropped)?;
+    write_rows(tmp, &counts)
 }
 
 impl Prepared {

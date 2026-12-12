@@ -26,6 +26,7 @@ use rand::rngs::ChaCha8Rng;
 
 use super::random::{Config, TestContext, format_seed};
 use super::storage::{HANDLE_LIMIT, Handles, Violations};
+use crate::storage::Storage;
 use crate::storage::engine::{CONTROL, Core, Engine};
 use crate::storage::fault::{Crash, FaultStorage};
 use crate::storage::memory::MemoryAccountant;
@@ -69,6 +70,12 @@ pub(crate) struct Life {
     /// The storage of each database location, so a reopen goes through
     /// the same `FaultStorage`.
     pub(crate) storages: BTreeMap<PathBuf, Arc<FaultStorage>>,
+    /// The storage of each dataset database location, a stack without the
+    /// `FaultStorage` top ([`TestContext::new_dataset_database`], rmp #109
+    /// DECISION 1211).
+    ///
+    /// [`TestContext::new_dataset_database`]: super::random::TestContext::new_dataset_database
+    pub(crate) plain_storages: BTreeMap<PathBuf, Arc<dyn Storage>>,
     pub(crate) next_db: u32,
     /// Storages made by `new_storage` so far.
     pub(crate) next_storage: u32,
@@ -179,6 +186,7 @@ impl Life {
             databases: Vec::new(),
             engines: Vec::new(),
             storages: BTreeMap::new(),
+            plain_storages: BTreeMap::new(),
             next_db: 0,
             next_storage: 0,
             violations: Arc::new(Violations::default()),
@@ -332,12 +340,18 @@ impl TestContext {
     ///
     /// Returns one message per database that failed.
     pub(crate) fn check_on_close(&mut self) -> Vec<String> {
-        let pending: Vec<(PathBuf, Arc<FaultStorage>)> = self
+        let pending: Vec<(PathBuf, Closing)> = self
             .life
             .storages
             .iter()
-            .filter(|(l, _)| !self.life.close_done.contains(*l))
-            .map(|(l, s)| (l.clone(), s.clone()))
+            .map(|(l, s)| (l.clone(), Closing::Fault(s.clone())))
+            .chain(
+                self.life
+                    .plain_storages
+                    .iter()
+                    .map(|(l, s)| (l.clone(), Closing::Plain(s.clone()))),
+            )
+            .filter(|(l, _)| !self.life.close_done.contains(l))
             .collect();
         let mut failures = Vec::new();
         for (location, storage) in pending {
@@ -373,12 +387,18 @@ impl TestContext {
     ///
     /// If `location` is not a framework database or was checked already.
     pub(crate) fn check_on_close_of(&mut self, location: &Path) -> Result<(), String> {
-        let storage = self
-            .life
-            .storages
-            .get(location)
-            .cloned()
-            .unwrap_or_else(|| panic!("{} is not a framework database", location.display()));
+        let storage = match self.life.storages.get(location) {
+            Some(s) => Closing::Fault(s.clone()),
+            None => Closing::Plain(
+                self.life
+                    .plain_storages
+                    .get(location)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        panic!("{} is not a framework database", location.display())
+                    }),
+            ),
+        };
         assert!(
             self.life.close_done.insert(location.to_path_buf()),
             "{} was checked already",
@@ -388,6 +408,7 @@ impl TestContext {
         let r = self.check_one_on_close(location, &storage, n);
         drop(storage);
         self.life.storages.remove(location);
+        self.life.plain_storages.remove(location);
         remove(location);
         r.map_err(|e| format!("the check on close of {}: {e}", location.display()))
     }
@@ -395,10 +416,13 @@ impl TestContext {
     fn check_one_on_close(
         &mut self,
         location: &Path,
-        storage: &Arc<FaultStorage>,
+        storage: &Closing,
         n: usize,
     ) -> Result<(), String> {
-        use crate::storage::Storage as _;
+        let storage = match storage {
+            Closing::Fault(s) => s,
+            Closing::Plain(s) => return self.check_plain_on_close(location, s),
+        };
         storage.clear_faults();
         let names = storage
             .list(location)
@@ -490,6 +514,67 @@ impl TestContext {
         Ok(())
     }
 
+    /// The check on close of a dataset database, whose storage has no
+    /// `FaultStorage` to crash (rmp #109 DECISION 1211): it reopens through
+    /// the same storage, the integrity check passes, it closes, and its
+    /// memory accountant is at zero, as Lucene's `Test2BPoints` runs
+    /// `TestUtil.checkIndex` on its plain `FSDirectory` (Lucene @
+    /// `3d903e3`, `index/Test2BPoints.java:43, 87`). Without a crash, the
+    /// state comparison of [`TestContext::check_on_close`] would compare
+    /// two opens of the same files, so it is left out. A location that
+    /// holds no `CONTROL` holds no database and is skipped.
+    fn check_plain_on_close(
+        &mut self,
+        location: &Path,
+        storage: &Arc<dyn Storage>,
+    ) -> Result<(), String> {
+        let names = storage
+            .list(location)
+            .map_err(|e| format!("list the location: {e}"))?;
+        if !names.iter().any(|name| name == CONTROL) {
+            return Ok(());
+        }
+        let env = self.env().clone();
+        let cap = env.cap.max(16 << 20);
+        let e = Engine::open_tuned(
+            location,
+            storage.clone(),
+            cap,
+            Arc::new(super::env::NullSink),
+            env.tuning.tuning(),
+        )
+        .map_err(|e| format!("reopen: {e}"))?;
+        let accountant = e.core().accountant.clone();
+        let raw = self
+            .life
+            .close_raw
+            .get(location)
+            .cloned()
+            .unwrap_or_default();
+        let checked = e
+            .check_integrity_except(&raw)
+            .map_err(|e| format!("integrity check after the reopen: {e}"))
+            .and_then(|problems| {
+                if problems.is_empty() {
+                    Ok(())
+                } else {
+                    Err(format!("integrity check after the reopen: {problems:?}"))
+                }
+            });
+        let closed = e
+            .close()
+            .map_err(|e| format!("close after the reopen: {e}"));
+        checked?;
+        closed?;
+        let used = accountant.used();
+        if used != 0 {
+            return Err(format!(
+                "the memory accountant holds {used} bytes after the close of the check"
+            ));
+        }
+        Ok(())
+    }
+
     /// The end-of-test checks, in order; each fails the test with its own
     /// message: the spawned threads are joined and none panicked; no
     /// storage contract was violated (`AssertingStorage`); no framework
@@ -540,12 +625,19 @@ impl TestContext {
                 e.location.display()
             );
         }
-        for (location, storage) in &self.life.storages {
+        let all = self
+            .life
+            .storages
+            .iter()
+            .map(|(l, s)| (l, &**s as &dyn Storage))
+            .chain(self.life.plain_storages.iter().map(|(l, s)| (l, &**s)));
+        for (location, storage) in all {
             // Through the storage: a file removed through `FaultStorage`
             // stays on disk under a hidden backup name until its directory
             // is synced, which the crate never does for `tmp/`.
             let tmp = location.join(crate::storage::spill::TMP);
-            let names: Vec<String> = crate::storage::Storage::list(&**storage, &tmp)
+            let names: Vec<String> = storage
+                .list(&tmp)
                 .map(|names| {
                     names
                         .into_iter()
@@ -573,6 +665,7 @@ impl TestContext {
         );
         // The storages hold their files' descriptors.
         self.life.storages.clear();
+        self.life.plain_storages.clear();
         self.life.engines.clear();
         self.life.databases.clear();
         let leaks = self.life.handles.leaks();
@@ -621,6 +714,7 @@ impl TestContext {
     pub(crate) fn finish_skipped(&mut self) {
         self.life.spawned.clear();
         self.life.storages.clear();
+        self.life.plain_storages.clear();
         self.life.remove_dirs(self.config.leave_temp);
         self.life.finished = true;
     }
@@ -651,6 +745,14 @@ fn data_ranges(path: &Path, len: u64) -> Vec<(u64, u64)> {
         at = end;
     }
     out
+}
+
+/// The storage of a database the check on close checks.
+enum Closing {
+    /// A framework database's, topped by a `FaultStorage`.
+    Fault(Arc<FaultStorage>),
+    /// A dataset database's, without one.
+    Plain(Arc<dyn Storage>),
 }
 
 /// Copies the files of the database at `location` as `storage` shows
@@ -735,6 +837,7 @@ impl Drop for TestContext {
         if !self.life.finished {
             self.life.spawned.clear();
             self.life.storages.clear();
+            self.life.plain_storages.clear();
             self.life.remove_dirs(self.config.leave_temp);
         }
     }

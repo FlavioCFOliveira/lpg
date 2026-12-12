@@ -43,6 +43,13 @@ allocation-counter = "0.8.1"
 # The API tests run on both runtime flavours (rmp #47 acceptance): the
 # `multi_thread` runtime needs `rt-multi-thread`, a test-only feature.
 tokio = { version = "1.53.2", default-features = false, features = ["rt", "rt-multi-thread", "time"] }
+# The Portal BASE dataset suite (rmp #109) streams each yearly JSON array
+# one record at a time (a `serde::de::Visitor` over the top-level array)
+# and keeps the exact decimal text of money values (`RawValue`, feature
+# `raw_value`). Test builds only; `serde` is already in the dependency set
+# through `serde_json`.
+serde = { version = "1.0.229", default-features = false, features = ["std"] }
+serde_json = { version = "1.0.154", features = ["float_roundtrip", "raw_value"] }
 
 # Concurrency model checkers (TS-30 Concurrency, R11), compiled only under
 # their `cfg`: `RUSTFLAGS="--cfg loom"` or `RUSTFLAGS="--cfg shuttle"`.

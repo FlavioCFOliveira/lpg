@@ -567,6 +567,8 @@ async fn equivalence_over(ctx: &mut crate::test_support::TestContext, seeds: std
         // FINDING).
         let opts = ParallelOptions {
             batch: rng.random_range(8..=32),
+            node_batch: None,
+            key_index: false,
             interference: None,
         };
         let db = ctx.new_dataset_database(Tier::Quick).await;
@@ -659,6 +661,8 @@ lpg_test! {
         // 4 edges have at most 8 endpoints; the graph has at least 9 nodes.
         let opts = ParallelOptions {
             batch: 4,
+            node_batch: None,
+            key_index: false,
             interference: Some(Arc::new(move |graph: &str, batch: &[EdgeRow]| {
                 let ends: Vec<&Value> = batch.iter().flat_map(|r| [&r.start.1, &r.end.1]).collect();
                 let uid = (0..node_count)

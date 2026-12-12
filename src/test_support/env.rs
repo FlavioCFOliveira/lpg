@@ -763,6 +763,15 @@ impl TestContext {
     /// faults, whose random errors draw from `ctx.stream("fault-<n>")` for
     /// the run's *n*-th storage.
     pub(crate) fn new_storage(&mut self) -> Arc<FaultStorage> {
+        let stack = self.wrapped_base();
+        self.life.next_storage += 1;
+        let rng = self.stream(&format!("fault-{}", self.life.next_storage));
+        Arc::new(FaultStorage::with_rng(stack, rng))
+    }
+
+    /// The environment's base under its wrappers, without the
+    /// [`FaultStorage`] top.
+    fn wrapped_base(&mut self) -> Box<dyn Storage> {
         let env = self.env();
         env.frozen = true;
         let (base_kind, wrappers, verbose) = (env.base, env.wrappers.clone(), env.verbose);
@@ -770,16 +779,50 @@ impl TestContext {
             Base::Fs => Box::new(FsStorage),
             Base::NoFlush => Box::new(super::NoFlush),
         };
-        let stack = super::storage::stack(
+        super::storage::stack(
             base,
             &wrappers,
             verbose,
             &self.life.violations,
             &self.life.handles,
-        );
-        self.life.next_storage += 1;
-        let rng = self.stream(&format!("fault-{}", self.life.next_storage));
-        Arc::new(FaultStorage::with_rng(stack, rng))
+        )
+    }
+
+    /// Creates and opens a database of the environment, owner
+    /// [`super::OWNER`], in a new location under
+    /// [`TestContext::persistent_dir`] when `persistent`, else under
+    /// [`TestContext::temp_dir`], on the environment's base and wrappers
+    /// **without the [`FaultStorage`] top**: the storage of the dataset
+    /// suites (rmp #109 DECISION 1211). `FaultStorage` keeps every unsynced
+    /// write, every removed file and a log entry per call until the test
+    /// ends, so its memory grows with the I/O of the run; Lucene's largest
+    /// `@Monster` tests likewise use a plain directory under the mock file
+    /// systems (Lucene @ `3d903e3`, `index/Test2BPoints.java:43`). The
+    /// database cannot be crashed; its check on close reopens it and runs
+    /// the integrity check ([`TestContext::check_on_close`]). Prints the
+    /// stack as `NOTE: dataset storage`.
+    ///
+    /// # Panics
+    ///
+    /// If the create fails.
+    pub(crate) async fn new_unfaulted_database_in(&mut self, persistent: bool) -> Database {
+        let location = self.new_location(persistent);
+        let storage: Arc<dyn Storage> = Arc::from(self.wrapped_base());
+        self.life
+            .plain_storages
+            .insert(location.clone(), storage.clone());
+        let env = self.env().clone();
+        let stack = env.stack();
+        let stack = stack.strip_prefix("FaultStorage>").unwrap_or(&stack);
+        eprintln!("NOTE: dataset storage {stack} at {}", location.display());
+        let (loc, tuning, cap) = (location.clone(), env.tuning.tuning(), env.cap);
+        let e = crate::api::blocking(move || {
+            Engine::create_tuned(&loc, storage, cap, super::OWNER, Arc::new(NullSink), tuning)
+        })
+        .await
+        .expect("the blocking pool runs the create")
+        .unwrap_or_else(|e| panic!("create a database with env {env}: {e}"));
+        self.register_database(e)
     }
 
     /// A new database location under [`TestContext::temp_dir`], or under

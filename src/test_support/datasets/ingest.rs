@@ -18,13 +18,20 @@
 //!   FINDING 1132), so edges cannot be split across import requests. A
 //!   node import or an edge batch is run again after a serialization
 //!   failure (25N11) or a deadlock (50N05), the two errors that abort a
-//!   transaction for its concurrency alone (TS-15). The edge rows are read
+//!   transaction for its concurrency alone (TS-15). With
+//!   [`ParallelOptions::key_index`], a Range index on the key property of
+//!   each labelled ID space is created once the nodes have committed and
+//!   waited for until it is online, before the first edge batch (sprint 9
+//!   DECISION 138), so that each endpoint `MATCH` is an index seek
+//!   instead of a label scan. The edge rows are read
 //!   by the importer's own CSV reader (`ops::bulk::csv::read_file` and
 //!   `edge_record`), so their identifiers and properties are typed as the
 //!   bulk path types them.
 //! - **Oracle** ([`GraphDigest`]): node and edge counts, per label and per
-//!   type, and a digest of every element's content in sorted order, which
-//!   does not depend on element identifiers. Lucene compares two indexes
+//!   type, and a digest of every element's content hash in sorted order,
+//!   which does not depend on element identifiers. It is computed while
+//!   the elements are read, holding one hash per element, so that a graph
+//!   of millions of elements fits. Lucene compares two indexes
 //!   element by element the same way (`LuceneTestCase.assertReaderEquals`
 //!   @ `3d903e3`, Apache-2.0).
 
@@ -46,7 +53,7 @@ use crate::storage::engine::Engine;
 use crate::tx::Isolation;
 use crate::types::Value;
 use crate::types::lexical::{NoContents, annotated};
-use crate::{Database, Parameters, Session, Transaction, TransactionOptions};
+use crate::{Database, Entity, IndexKind, Parameters, Session, Transaction, TransactionOptions};
 
 /// How many times a node part or an edge batch is run again after a
 /// concurrency abort before the parallel path fails: far above what *K* ≤ 8 sessions need,
@@ -116,7 +123,7 @@ pub(crate) async fn ingest_bulk(
 /// What the parallel path did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ParallelSummary {
-    /// The node parts imported, at most *K*.
+    /// The sessions that imported nodes, at most *K*.
     pub(crate) parts: usize,
     pub(crate) nodes: u64,
     pub(crate) edges: u64,
@@ -126,6 +133,8 @@ pub(crate) struct ParallelSummary {
     pub(crate) edge_retries: u64,
     /// The edges each of the *K* edge sessions created.
     pub(crate) session_edges: Vec<u64>,
+    /// The key indexes created before the edge phase.
+    pub(crate) key_indexes: usize,
 }
 
 /// Whether `e` aborted a transaction for its concurrency alone (TS-15): a
@@ -203,9 +212,9 @@ pub(crate) fn node_keys(tables: &[Table]) -> Result<BTreeMap<String, NodeKey>, S
 /// One edge of the parallel path: its endpoints by key and its content.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct EdgeRow {
-    pub(crate) start: (NodeKey, Value),
-    pub(crate) end: (NodeKey, Value),
-    pub(crate) ty: String,
+    pub(crate) start: (Arc<NodeKey>, Value),
+    pub(crate) end: (Arc<NodeKey>, Value),
+    pub(crate) ty: Arc<str>,
     pub(crate) props: Vec<(String, Value)>,
 }
 
@@ -230,7 +239,11 @@ fn node_pattern(var: &str, key: &NodeKey, param: &str) -> String {
 /// endpoint in an ID space without node table, or the errors of
 /// [`node_keys`].
 pub(crate) fn edge_rows(p: &Prepared) -> Result<Vec<EdgeRow>, String> {
-    let keys = node_keys(&p.tables)?;
+    let keys: BTreeMap<String, Arc<NodeKey>> = node_keys(&p.tables)?
+        .into_iter()
+        .map(|(space, key)| (space, Arc::new(key)))
+        .collect();
+    let mut types: BTreeMap<String, Arc<str>> = BTreeMap::new();
     let req = request(
         p,
         &p.merged,
@@ -262,7 +275,7 @@ pub(crate) fn edge_rows(p: &Prepared) -> Result<Vec<EdgeRow>, String> {
             },
         )
         .map_err(|e| format!("read {}: {e}", path.display()))?;
-        let end = |(space, id): &(String, String)| -> Result<(NodeKey, Value), String> {
+        let end = |(space, id): &(String, String)| -> Result<(Arc<NodeKey>, Value), String> {
             let key = keys.get(space).ok_or_else(|| {
                 format!("{}: ID space {space:?} has no node table", path.display())
             })?;
@@ -275,10 +288,14 @@ pub(crate) fn edge_rows(p: &Prepared) -> Result<Vec<EdgeRow>, String> {
         };
         for record in records {
             let e = record.map_err(|i| format!("{}: {:?}: {}", path.display(), i.pos, i.error))?;
+            let ty = types
+                .entry(e.ty)
+                .or_insert_with_key(|t| Arc::from(t.as_str()))
+                .clone();
             out.push(EdgeRow {
                 start: end(&e.start)?,
                 end: end(&e.end)?,
-                ty: e.ty,
+                ty,
                 props: e.props,
             });
         }
@@ -332,6 +349,15 @@ pub(crate) type Interference = dyn Fn(&str, &[EdgeRow]) -> (String, Parameters) 
 pub(crate) struct ParallelOptions {
     /// The edges per batch: one statement in one transaction; at least 1.
     pub(crate) batch: usize,
+    /// The most node rows one transactional node import holds; `None`
+    /// imports each session's part in one transaction. A real dataset
+    /// needs a bound: one transaction's write set must fit the memory cap
+    /// (FR-LIM-007; rmp #109 FINDING).
+    pub(crate) node_batch: Option<usize>,
+    /// Whether a Range index on the key property of each ID space whose
+    /// [`NodeKey`] has a label is created, and waited for until online,
+    /// between the node and the edge phases (sprint 9 DECISION 138).
+    pub(crate) key_index: bool,
     pub(crate) interference: Option<Arc<Interference>>,
 }
 
@@ -428,40 +454,61 @@ pub(crate) async fn ingest_parallel(
         "K and the batch size are at least 1"
     );
     let failed = |e: String| crate::api::internal(&e);
-    // Nodes: one transactional import per part, all at once.
-    let parts = p.node_partitions(k).map_err(failed)?;
+    // Nodes: each session imports its contiguous share of the node chunks,
+    // one transactional import per chunk; the sessions run at once.
+    let node_rows: u64 = p
+        .tables
+        .iter()
+        .zip(&p.merged.rows)
+        .filter(|(t, _)| matches!(t.kind, TableKind::Nodes { .. }))
+        .map(|(_, r)| r)
+        .sum();
+    let chunks = match opts.node_batch {
+        Some(b) => k.max(usize::try_from(node_rows.div_ceil(b as u64)).expect("a count")),
+        None => k,
+    };
+    let parts = Arc::new(p.node_partitions(chunks).map_err(failed)?);
+    let sessions = k.min(parts.len());
     let mut set = tokio::task::JoinSet::new();
-    for (i, part) in parts.iter().enumerate() {
+    for i in 0..sessions {
         let s = db.session(OWNER, None, None).await?;
-        let (p, part, graph) = (p.clone(), part.clone(), graph.to_owned());
+        let (p, parts, graph) = (p.clone(), parts.clone(), graph.to_owned());
         let reports = reports.to_path_buf();
         set.spawn(async move {
-            retrying(|attempt| {
-                let report = format!("parallel-{}-p{i}-a{attempt}.jsonl", graph.replace('/', "_"));
-                let req = request(
-                    &p,
-                    &part,
-                    &graph,
-                    ImportMode::Transactional,
-                    &reports,
-                    &report,
-                );
-                let s = s.clone();
-                async move { s.import(req).await }
-            })
-            .await
+            let (mut nodes, mut edges, mut retries) = (0u64, 0u64, 0u64);
+            for c in share(parts.len(), sessions, i) {
+                let (sum, r) = retrying(|attempt| {
+                    let report =
+                        format!("parallel-{}-c{c}-a{attempt}.jsonl", graph.replace('/', "_"));
+                    let req = request(
+                        &p,
+                        &parts[c],
+                        &graph,
+                        ImportMode::Transactional,
+                        &reports,
+                        &report,
+                    );
+                    let s = s.clone();
+                    async move { s.import(req).await }
+                })
+                .await?;
+                nodes += sum.nodes;
+                edges += sum.edges;
+                retries += r;
+            }
+            Ok::<_, Error>((nodes, edges, retries))
         });
     }
     let mut out = ParallelSummary {
-        parts: parts.len(),
+        parts: sessions,
         ..ParallelSummary::default()
     };
     let mut first_error = None;
     while let Some(joined) = set.join_next().await {
         match joined.expect("an import task does not panic") {
-            Ok((sum, retries)) => {
-                out.nodes += sum.nodes;
-                out.edges += sum.edges;
+            Ok((nodes, edges, retries)) => {
+                out.nodes += nodes;
+                out.edges += edges;
                 out.node_retries += retries;
             }
             Err(e) => {
@@ -471,6 +518,29 @@ pub(crate) async fn ingest_parallel(
     }
     if let Some(e) = first_error {
         return Err(e);
+    }
+
+    // Key indexes, online before the first edge batch.
+    if opts.key_index {
+        let s = db.session(OWNER, None, None).await?;
+        for key in node_keys(&p.tables).map_err(failed)?.values() {
+            let Some(label) = &key.label else { continue };
+            let id = s
+                .create_index(
+                    graph,
+                    IndexKind::Range,
+                    Entity::Node,
+                    label,
+                    &[key.property.as_str()],
+                )
+                .await?;
+            let e = db.engine_handle();
+            crate::api::blocking(move || e.wait_index(id))
+                .await
+                .expect("the blocking pool runs the wait")
+                .map_err(Error::from)?;
+            out.key_indexes += 1;
+        }
     }
 
     // Edges: k balanced shares, each by its own session in batches.
@@ -561,56 +631,84 @@ pub(crate) type NodeContent = (Vec<String>, Vec<(String, Value)>);
 /// properties.
 pub(crate) type EdgeContent = (usize, usize, String, Vec<(String, Value)>);
 
+/// Builds a [`GraphDigest`] while the elements are read: one hash per
+/// element is kept, never the element.
+#[derive(Debug, Default)]
+pub(crate) struct DigestBuilder {
+    labels: BTreeMap<String, u64>,
+    types: BTreeMap<String, u64>,
+    node_hashes: Vec<u64>,
+    edge_hashes: Vec<u64>,
+}
+
+impl DigestBuilder {
+    /// Adds a node with `labels` and `props`; returns its content hash,
+    /// which [`DigestBuilder::edge`] takes for its endpoints.
+    pub(crate) fn node(&mut self, labels: &[String], props: &[(String, Value)]) -> u64 {
+        let mut sorted: Vec<&String> = labels.iter().collect();
+        sorted.sort();
+        let mut line = vec![b'N'];
+        line.extend_from_slice(&(sorted.len() as u64).to_le_bytes());
+        for l in sorted {
+            put(&mut line, l);
+            *self.labels.entry(l.clone()).or_default() += 1;
+        }
+        put_props(&mut line, props);
+        let h = murmur3(&line);
+        self.node_hashes.push(h);
+        h
+    }
+
+    /// Adds an edge of type `ty` with `props` between the nodes of content
+    /// hashes `start` and `end`.
+    pub(crate) fn edge(&mut self, start: u64, end: u64, ty: &str, props: &[(String, Value)]) {
+        let mut line = vec![b'E'];
+        put(&mut line, ty);
+        put_props(&mut line, props);
+        line.extend_from_slice(&start.to_le_bytes());
+        line.extend_from_slice(&end.to_le_bytes());
+        *self.types.entry(ty.to_owned()).or_default() += 1;
+        self.edge_hashes.push(murmur3(&line));
+    }
+
+    /// The digest: the node hashes sorted, then the edge hashes sorted,
+    /// folded in that order.
+    #[must_use]
+    pub(crate) fn finish(mut self) -> GraphDigest {
+        self.node_hashes.sort_unstable();
+        self.edge_hashes.sort_unstable();
+        let digest = self
+            .node_hashes
+            .iter()
+            .chain(&self.edge_hashes)
+            .fold(0u64, |d, h| fmix64(d.rotate_left(29) ^ h));
+        GraphDigest {
+            nodes: self.node_hashes.len() as u64,
+            edges: self.edge_hashes.len() as u64,
+            labels: self.labels,
+            types: self.types,
+            digest,
+        }
+    }
+}
+
 impl GraphDigest {
     /// The digest of `nodes` and `edges`. A node is its sorted labels and
     /// properties; an edge is its type, its properties and the hashes of
     /// its endpoints' content, so it does not depend on identifiers. The
-    /// element lines are sorted and folded in order.
+    /// element hashes are sorted and folded in order ([`DigestBuilder`]).
     #[must_use]
     pub(crate) fn of(nodes: &[NodeContent], edges: &[EdgeContent]) -> GraphDigest {
-        let mut labels = BTreeMap::new();
-        let mut node_lines: Vec<Vec<u8>> = Vec::with_capacity(nodes.len());
-        for (ls, props) in nodes {
-            let mut sorted = ls.clone();
-            sorted.sort();
-            let mut line = vec![b'N'];
-            line.extend_from_slice(&(sorted.len() as u64).to_le_bytes());
-            for l in &sorted {
-                put(&mut line, l);
-                *labels.entry(l.clone()).or_default() += 1;
-            }
-            put_props(&mut line, props);
-            node_lines.push(line);
-        }
-        let hashes: Vec<u64> = node_lines.iter().map(|l| murmur3(l)).collect();
-        let mut types = BTreeMap::new();
-        let mut edge_lines: Vec<Vec<u8>> = Vec::with_capacity(edges.len());
+        let mut b = DigestBuilder::default();
+        let hashes: Vec<u64> = nodes.iter().map(|(ls, ps)| b.node(ls, ps)).collect();
         for (s, e, ty, props) in edges {
-            let mut line = vec![b'E'];
-            put(&mut line, ty);
-            put_props(&mut line, props);
-            line.extend_from_slice(&hashes[*s].to_le_bytes());
-            line.extend_from_slice(&hashes[*e].to_le_bytes());
-            *types.entry(ty.clone()).or_default() += 1;
-            edge_lines.push(line);
+            b.edge(hashes[*s], hashes[*e], ty, props);
         }
-        node_lines.sort_unstable();
-        edge_lines.sort_unstable();
-        let digest = node_lines
-            .iter()
-            .chain(&edge_lines)
-            .fold(0u64, |d, l| fmix64(d.rotate_left(29) ^ murmur3(l)));
-        GraphDigest {
-            nodes: nodes.len() as u64,
-            edges: edges.len() as u64,
-            labels,
-            types,
-            digest,
-        }
+        b.finish()
     }
 
     /// The digest of the graph at `graph` of `engine`, as a snapshot sees
-    /// it.
+    /// it, read element by element.
     ///
     /// # Panics
     ///
@@ -622,22 +720,20 @@ impl GraphDigest {
             .0;
         let mut tx = engine.begin(Isolation::Snapshot).expect("begin a snapshot");
         let g = tx.graph(id).expect("the graph");
-        let mut nodes = Vec::new();
-        let mut index = HashMap::new();
+        let mut b = DigestBuilder::default();
+        let mut hash_of = HashMap::new();
         each_node(engine, &mut tx, &g, &mut |n| {
-            index.insert(n.id, nodes.len());
-            nodes.push((n.labels, n.props));
+            hash_of.insert(n.id, b.node(&n.labels, &n.props));
             Ok(())
         })
         .expect("read the nodes");
-        let mut edges = Vec::new();
         each_edge(engine, &mut tx, &g, &mut |e| {
-            edges.push((index[&e.src], index[&e.dst], e.ty, e.props));
+            b.edge(hash_of[&e.src], hash_of[&e.dst], &e.ty, &e.props);
             Ok(())
         })
         .expect("read the edges");
         tx.abort();
-        GraphDigest::of(&nodes, &edges)
+        b.finish()
     }
 }
 
@@ -760,8 +856,10 @@ pub(crate) async fn check_equivalence(
 impl TestContext {
     /// A new database for a dataset run of `tier`: under `temp_dir()` for
     /// the `quick` tier, under `persistent_dir()` for `full` and `monster`
-    /// (TS-30 Datasets, Runs).
+    /// (TS-30 Datasets, Runs), on a storage without `FaultStorage`
+    /// ([`TestContext::new_unfaulted_database_in`], rmp #109 DECISION
+    /// 1211).
     pub(crate) async fn new_dataset_database(&mut self, tier: Tier) -> Database {
-        self.new_database_in(tier != Tier::Quick).await
+        self.new_unfaulted_database_in(tier != Tier::Quick).await
     }
 }

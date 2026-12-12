@@ -17,13 +17,18 @@
 //! `LPG_TEST_DATASETS` it prints `SKIPPED datasets`; with it but without
 //! its files it fails and prints the fetch command
 //! ([`super::TestContext::dataset_files`]). The converters of the three
-//! datasets come with rmp #109 (Portal BASE), #110 (LDBC SNB) and #111
-//! (LDBC Graphalytics).
+//! datasets come with rmp #109 (Portal BASE: [`portal_base`], its
+//! independent oracle [`portal_base_oracle`] and the suite), #110 (LDBC
+//! SNB) and #111 (LDBC Graphalytics).
 
 pub(crate) mod catalogue;
 pub(crate) mod ingest;
+pub(crate) mod portal_base;
+pub(crate) mod portal_base_oracle;
 pub(crate) mod prepare;
 
+#[cfg(test)]
+mod portal_base_tests;
 #[cfg(test)]
 mod tests;
 
