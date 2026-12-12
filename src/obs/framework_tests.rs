@@ -135,11 +135,10 @@ lpg_test! {
         assert_eq!(got, want, "{m}");
         assert_eq!(m.counter(transactions::FAILED_COMMITS), 0, "{m}");
         assert_eq!(m.samples(query_execution::LATENCY_MILLIS).len() as u64, want.success, "{m}");
-        assert_eq!(
-            m.samples(transactions::COMMIT_LATENCY).len() as u64,
-            storage_commits + u64::from(token),
-            "{m}"
-        );
+        // One latency sample per committed user transaction (rmp #153);
+        // the storage commits, internal ones included, by their WAL groups.
+        assert_eq!(m.samples(transactions::COMMIT_LATENCY).len() as u64, want.committed, "{m}");
+        assert_eq!(m.storage_commits(), storage_commits + u64::from(token), "{m}");
         let report = db.check_integrity().await.expect("integrity check");
         assert!(report.problems.is_empty(), "{:?}", report.problems);
         assert_eq!(sink.snapshot().gauge(data_counts::NODE), Some(nodes));

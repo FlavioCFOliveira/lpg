@@ -55,7 +55,6 @@ use super::{
 };
 use crate::obs::names::checkpointing::{DURATION, EVENTS};
 use crate::obs::names::transaction_log::{APPENDED_BYTES, GROUPS};
-use crate::obs::names::transactions::COMMIT_LATENCY;
 use crate::obs::recording::RecordingSink;
 use crate::storage::btree::{Tree, Write};
 use crate::storage::engine::{Engine, Tuning};
@@ -252,9 +251,10 @@ fn checkpoint_trigger() {
                 std::thread::sleep(Duration::from_millis(10));
             }
             let m = db.sink.snapshot().since(&before);
-            // Storage commits: one latency sample each; they are not user
-            // transactions, which `transaction.committed` counts (rmp #151).
-            assert_eq!(m.samples(COMMIT_LATENCY).len() as u64, commits);
+            // Storage commits, counted by the WAL groups that wrote them;
+            // they are not user transactions, which `transaction.committed`
+            // and `transaction.commit_latency` count (rmp #151, #153).
+            assert_eq!(m.storage_commits(), commits);
             let redo1 = redo_point(&db.engine);
             let appended = m.counter(APPENDED_BYTES);
             let line = format!(

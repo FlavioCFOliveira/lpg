@@ -42,7 +42,6 @@
 //! by the storage tests and the bulk build.
 
 use std::collections::{BTreeMap, HashMap};
-use std::time::Instant;
 
 /// Stops a large commit at `$at` when a test asked for it
 /// ([`crate::storage::engine::Core::large_crash`]); nothing outside tests.
@@ -65,7 +64,7 @@ use super::conflict::{Interval, WriteKeys};
 use super::{Isolation, Transaction, mvcc};
 use crate::catalog::{CATALOG_TREE, Effects};
 use crate::index::{Derived, PLACEHOLDER_TS};
-use crate::obs::names::transactions::{COMMIT_LATENCY, FAILED_COMMITS};
+use crate::obs::names::transactions::FAILED_COMMITS;
 use crate::storage::btree::bulk::{Built, Install};
 use crate::storage::btree::{
     CommitLatch, DIRECTORY, GARBAGE_PREFIX, Keys, LeafChanges, MAX_KEY, NewTree, Store, Tree,
@@ -218,9 +217,8 @@ impl Engine {
         new_trees: usize,
         ids: Ids,
     ) -> Result<Committed> {
-        let started = Instant::now();
         let r = self.commit_steps(batch, new_trees, ids);
-        self.note_commit_result(started, &r);
+        self.note_commit_result(&r);
         r
     }
 
@@ -303,17 +301,15 @@ impl Engine {
         Ok(Committed { commit_ts, trees })
     }
 
-    /// Records the metrics of a finished commit attempt that began at
-    /// `started`. `transaction.committed` is not among them: it counts user
-    /// transactions, and the API counts it (rmp #151).
-    pub(crate) fn note_commit_result<T>(&self, started: Instant, r: &Result<T>) {
+    /// Records the result of a finished commit attempt: a success counts
+    /// towards the commit trigger of the checkpoints, a failure in
+    /// `transaction.failed_commits`. `transaction.committed` and
+    /// `transaction.commit_latency` are not recorded here: they describe
+    /// user transactions, and the API records them (rmp #151, #153).
+    pub(crate) fn note_commit_result<T>(&self, r: &Result<T>) {
         let core = self.core();
         match r {
-            Ok(_) => {
-                core.sink
-                    .histogram(COMMIT_LATENCY, started.elapsed().as_nanos() as u64);
-                core.checkpoints.note_commit();
-            }
+            Ok(_) => core.checkpoints.note_commit(),
             Err(_) => core.sink.counter(FAILED_COMMITS, 1),
         }
     }
@@ -356,7 +352,6 @@ impl Engine {
         {
             return Ok(None);
         }
-        let started = Instant::now();
         if tx.writes.spilled() && built.is_empty() {
             tx.release_write_set_memory()?;
         }
@@ -384,7 +379,7 @@ impl Engine {
             }
         };
         tx.charge = Some(charge);
-        self.note_commit_result(started, &r);
+        self.note_commit_result(&r);
         r.map(Some)
     }
 

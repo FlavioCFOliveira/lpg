@@ -86,8 +86,6 @@
 //!   tree, its pages copied after their sync, or the build record, which
 //!   its open releases. The runs' commits are logged like any other.
 
-use std::time::Instant;
-
 use super::node::{
     self, Encoder, Entries, MAX_INLINE, MAX_KEY, NONE, OVERFLOW_CAP, Pivots, Place,
     RESTART_INTERVAL, RIGHTMOST_FILL, USABLE, Value,
@@ -223,14 +221,13 @@ impl<'e> Lease<'e> {
             stamp: 0,
         };
         core.data.ensure(n + store.estimate(&[w], 0)?)?;
-        let started = Instant::now();
         let mut ranges = self.ranges.clone();
         let mut first = 0;
         let r = engine.commit_latched(store.lock(), Ids::default(), |store, st, wal, _| {
             first = store.take_build_run(st, wal, self.owner, n, &mut ranges)?;
             Ok(Vec::new())
         });
-        engine.note_commit_result(started, &r);
+        engine.note_commit_result(&r);
         r?;
         self.ranges = ranges;
         self.next = first;
@@ -639,7 +636,6 @@ impl Built<'_> {
     }
 
     fn install_with(self, old: Option<Tree>, still: impl FnOnce() -> bool) -> Result<Option<Tree>> {
-        let started = Instant::now();
         let engine = self.lease.engine;
         let core = engine.core();
         let store = core.store();
@@ -658,7 +654,7 @@ impl Built<'_> {
         });
         drop(installs);
         if !gone {
-            engine.note_commit_result(started, &r);
+            engine.note_commit_result(&r);
         }
         Ok(r?.trees.first().copied())
     }
@@ -803,12 +799,11 @@ impl Engine {
             };
             // The freed pages fill at most one new free-list trunk.
             core.data.ensure(store.estimate(&[w], 0)? + 1)?;
-            let started = Instant::now();
             let r = self.commit_latched(store.lock(), Ids::default(), |store, st, wal, _| {
                 store.release_build_step(st, wal, owner, &ranges, freed)?;
                 Ok(Vec::new())
             });
-            self.note_commit_result(started, &r);
+            self.note_commit_result(&r);
             r?;
         }
     }

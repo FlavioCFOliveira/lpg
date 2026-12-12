@@ -126,12 +126,10 @@ fn a_hundred_thousand_commits_trigger_exactly_one_checkpoint() {
         e.commit(&[], Ids::default()).unwrap();
     }
     assert_eq!(
-        // Storage commits, one latency sample each; `transaction.committed`
-        // counts user transactions only (rmp #151).
-        s.snapshot()
-            .since(&before)
-            .samples(transactions::COMMIT_LATENCY)
-            .len(),
+        // Storage commits, counted by their WAL groups;
+        // `transaction.committed` and `transaction.commit_latency` count
+        // user transactions only (rmp #151, #153).
+        s.snapshot().since(&before).storage_commits(),
         100_000
     );
     wait_for("the checkpoint", Duration::from_secs(60), || {
@@ -295,7 +293,9 @@ fn fuzzy_checkpoints_under_concurrent_commits_lose_nothing() {
 }
 
 /// FR-OBS-001: the kernel reports at least one metric in each category it
-/// owns: transactions, transaction log, checkpointing, cache, store size.
+/// owns: transaction log, checkpointing, cache, store size. Of the
+/// transactions category it owns only `transaction.failed_commits`, which
+/// no commit here fails; the API reports the others (rmp #151, #153).
 #[test]
 fn every_kernel_metric_category_reports() {
     let dir = test_dirs().remove(0);
@@ -308,11 +308,13 @@ fn every_kernel_metric_category_reports() {
     e.checkpoint().unwrap();
     e.pool().publish_metrics();
     let m = s.snapshot();
-    // The kernel's transaction metrics are per storage commit (the tree
-    // creation and the put); `transaction.committed` counts user
-    // transactions, at the API, so a kernel commit leaves it at 0 (rmp #151).
-    assert_eq!(m.samples(transactions::COMMIT_LATENCY).len(), 2);
+    // Two storage commits (the tree creation and the put), counted by
+    // their WAL groups; `transaction.committed` and
+    // `transaction.commit_latency` count user transactions, at the API, so
+    // a kernel commit leaves both empty (rmp #151, #153).
+    assert_eq!(m.storage_commits(), 2);
     assert_eq!(m.counter(transactions::COMMITTED), 0);
+    assert!(m.samples(transactions::COMMIT_LATENCY).is_empty());
     assert!(m.counter(transaction_log::GROUPS) >= 2);
     assert!(m.counter(transaction_log::FLUSHES) >= 2);
     assert_eq!(

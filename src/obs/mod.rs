@@ -41,9 +41,11 @@ pub mod names {
         /// Counter: commits that failed and were undone or lost their
         /// group (TS-16). lpg name.
         pub const FAILED_COMMITS: &str = "transaction.failed_commits";
-        /// Histogram: latency of one successful storage commit, internal
-        /// ones included, from its call to its return, in nanoseconds. lpg
-        /// name.
+        /// Histogram: latency of one committed user transaction's storage
+        /// commit, from its call to its return, in nanoseconds; one sample
+        /// per `transaction.committed`, read-only transactions included.
+        /// Internal commits (tokens, index builds, bulk installs) are not
+        /// recorded. lpg name.
         pub const COMMIT_LATENCY: &str = "transaction.commit_latency";
     }
 

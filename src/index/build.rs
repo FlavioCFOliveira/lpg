@@ -504,7 +504,6 @@ fn commit_chunk(
         })
         .collect();
     core.data.ensure(store.estimate(&batch, 0)?)?;
-    let started = std::time::Instant::now();
     let st = store.lock();
     let mut outcome = Chunk::Committed;
     let r = e.commit_latched(st, Ids::default(), |store, st, wal, _| {
@@ -519,7 +518,7 @@ fn commit_chunk(
         store.apply_batch(st, Some(wal), &batch, 0)
     });
     if matches!(outcome, Chunk::Committed) {
-        e.note_commit_result(started, &r);
+        e.note_commit_result(&r);
     }
     r?;
     Ok(outcome)

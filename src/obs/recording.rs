@@ -65,6 +65,19 @@ impl Metrics {
     pub(crate) fn samples(&self, name: &str) -> &[u64] {
         self.histograms.get(name).map_or(&[], Vec::as_slice)
     }
+
+    /// The storage commits, internal ones included, whose WAL group was
+    /// written: the sum of the `log.append_batch_size` samples. Every
+    /// successful storage commit joins one group, and the group's metrics
+    /// are sent before its commits return (TS-09), so after a commit
+    /// returns it is counted. `transaction.committed` and
+    /// `transaction.commit_latency` count user transactions instead (rmp
+    /// #151, #153).
+    pub(crate) fn storage_commits(&self) -> u64 {
+        self.samples(super::names::transaction_log::APPEND_BATCH_SIZE)
+            .iter()
+            .sum()
+    }
 }
 
 /// Compact one-line form, `-` when empty: `name +n`, `name =v`,
