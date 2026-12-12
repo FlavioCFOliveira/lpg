@@ -525,7 +525,12 @@ impl DbInner {
         if !removed {
             return;
         }
-        if !committed {
+        // `transaction.committed` counts user transactions only, read-only
+        // ones included, as Neo4j and Memgraph do (rmp #151); the storage
+        // commits of tokens, index builds and bulk installs are not counted.
+        if committed {
+            self.sink.counter(transactions::COMMITTED, 1);
+        } else {
             self.sink.counter(transactions::ROLLBACKS, 1);
         }
         tracing::info!(

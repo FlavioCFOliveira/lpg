@@ -126,7 +126,12 @@ fn a_hundred_thousand_commits_trigger_exactly_one_checkpoint() {
         e.commit(&[], Ids::default()).unwrap();
     }
     assert_eq!(
-        s.snapshot().since(&before).counter(transactions::COMMITTED),
+        // Storage commits, one latency sample each; `transaction.committed`
+        // counts user transactions only (rmp #151).
+        s.snapshot()
+            .since(&before)
+            .samples(transactions::COMMIT_LATENCY)
+            .len(),
         100_000
     );
     wait_for("the checkpoint", Duration::from_secs(60), || {
@@ -303,8 +308,11 @@ fn every_kernel_metric_category_reports() {
     e.checkpoint().unwrap();
     e.pool().publish_metrics();
     let m = s.snapshot();
-    assert_eq!(m.counter(transactions::COMMITTED), 2);
-    assert!(!m.samples(transactions::COMMIT_LATENCY).is_empty());
+    // The kernel's transaction metrics are per storage commit (the tree
+    // creation and the put); `transaction.committed` counts user
+    // transactions, at the API, so a kernel commit leaves it at 0 (rmp #151).
+    assert_eq!(m.samples(transactions::COMMIT_LATENCY).len(), 2);
+    assert_eq!(m.counter(transactions::COMMITTED), 0);
     assert!(m.counter(transaction_log::GROUPS) >= 2);
     assert!(m.counter(transaction_log::FLUSHES) >= 2);
     assert_eq!(

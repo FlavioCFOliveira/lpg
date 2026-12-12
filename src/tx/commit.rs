@@ -65,7 +65,7 @@ use super::conflict::{Interval, WriteKeys};
 use super::{Isolation, Transaction, mvcc};
 use crate::catalog::{CATALOG_TREE, Effects};
 use crate::index::{Derived, PLACEHOLDER_TS};
-use crate::obs::names::transactions::{COMMIT_LATENCY, COMMITTED, FAILED_COMMITS};
+use crate::obs::names::transactions::{COMMIT_LATENCY, FAILED_COMMITS};
 use crate::storage::btree::bulk::{Built, Install};
 use crate::storage::btree::{
     CommitLatch, DIRECTORY, GARBAGE_PREFIX, Keys, LeafChanges, MAX_KEY, NewTree, Store, Tree,
@@ -304,12 +304,12 @@ impl Engine {
     }
 
     /// Records the metrics of a finished commit attempt that began at
-    /// `started`.
+    /// `started`. `transaction.committed` is not among them: it counts user
+    /// transactions, and the API counts it (rmp #151).
     pub(crate) fn note_commit_result<T>(&self, started: Instant, r: &Result<T>) {
         let core = self.core();
         match r {
             Ok(_) => {
-                core.sink.counter(COMMITTED, 1);
                 core.sink
                     .histogram(COMMIT_LATENCY, started.elapsed().as_nanos() as u64);
                 core.checkpoints.note_commit();

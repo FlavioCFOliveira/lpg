@@ -43,12 +43,14 @@ lpg_test! {
     /// Over seeded steps (auto-commit inserts, reads and failing statements;
     /// explicit transactions of inserts and reads, committed or rolled
     /// back), the counters equal the model: one `transaction.started` per
-    /// transaction, `transaction.committed` per committed transaction that
-    /// wrote (a read-only commit writes nothing and is not a commit,
-    /// TS-16 step 1), `transaction.rollbacks` per rollback and per failed
-    /// auto-commit statement, one query success or failure per statement,
-    /// one latency sample per success and per commit; `check_integrity`
-    /// sets the node gauge to the model's node count.
+    /// transaction, one `transaction.committed` per committed transaction,
+    /// read-only ones included, and none for the internal commit of the
+    /// label token (rmp #151), `transaction.rollbacks` per rollback and per
+    /// failed auto-commit statement, one query success or failure per
+    /// statement, one query latency sample per success, and one commit
+    /// latency sample per storage commit: each committed transaction that
+    /// wrote, plus the token's; `check_integrity` sets the node gauge to the
+    /// model's node count.
     async fn the_metrics_count_every_transaction_and_statement_of_a_seeded_run(ctx) {
         ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let sink = Arc::new(RecordingSink::default());
@@ -56,21 +58,24 @@ lpg_test! {
             .new_database_with(Options::new(Arc::new(AllowAll)).with_metrics(sink.clone()))
             .await;
         let s = db.session(crate::test_support::OWNER, None, None).await.expect("session");
-        // The label token `N` is created first: a token is committed by an
-        // internal batch of its own (`Catalog::token`, `Engine::commit`),
-        // which `transaction.committed` also counts (rmp #112 FINDING).
-        auto(&s, "INSERT (:N)", BTreeMap::new()).await.expect("the first insert");
         let before = sink.snapshot();
         let mut want = Expected::default();
-        let mut nodes = 1u64;
+        let mut nodes = 0u64;
+        // Storage commits: each committed transaction that wrote, plus the
+        // internal commit of the label token `N`, made by the first insert
+        // whatever happens to its transaction (TS-17 Tokens).
+        let mut storage_commits = 0u64;
+        let mut token = false;
         let zero = BTreeMap::from([("z".to_owned(), Value::Int(0))]);
         for _ in 0..ctx.at_least(40) {
             match ctx.next_in(0..4u8) {
                 0 => {
                     auto(&s, "INSERT (:N)", BTreeMap::new()).await.expect("insert");
+                    token = true;
                     nodes += 1;
                     want.started += 1;
                     want.committed += 1;
+                    storage_commits += 1;
                     want.success += 1;
                 }
                 1 => {
@@ -78,6 +83,7 @@ lpg_test! {
                         .await
                         .expect("read");
                     want.started += 1;
+                    want.committed += 1;
                     want.success += 1;
                 }
                 2 => {
@@ -96,6 +102,7 @@ lpg_test! {
                     for _ in 0..ctx.next_in(1..=3u8) {
                         let text = if ctx.next_in(0..2u8) == 0 {
                             wrote += 1;
+                            token = true;
                             "INSERT (:N)"
                         } else {
                             "MATCH (n:N) RETURN count(*) AS c"
@@ -108,7 +115,8 @@ lpg_test! {
                     if ctx.next_in(0..2u8) == 0 {
                         tx.commit().await.expect("commit");
                         nodes += wrote;
-                        want.committed += u64::from(wrote > 0);
+                        want.committed += 1;
+                        storage_commits += u64::from(wrote > 0);
                     } else {
                         tx.rollback().await.expect("rollback");
                         want.rollbacks += 1;
@@ -127,7 +135,11 @@ lpg_test! {
         assert_eq!(got, want, "{m}");
         assert_eq!(m.counter(transactions::FAILED_COMMITS), 0, "{m}");
         assert_eq!(m.samples(query_execution::LATENCY_MILLIS).len() as u64, want.success, "{m}");
-        assert_eq!(m.samples(transactions::COMMIT_LATENCY).len() as u64, want.committed, "{m}");
+        assert_eq!(
+            m.samples(transactions::COMMIT_LATENCY).len() as u64,
+            storage_commits + u64::from(token),
+            "{m}"
+        );
         let report = db.check_integrity().await.expect("integrity check");
         assert!(report.problems.is_empty(), "{:?}", report.problems);
         assert_eq!(sink.snapshot().gauge(data_counts::NODE), Some(nodes));

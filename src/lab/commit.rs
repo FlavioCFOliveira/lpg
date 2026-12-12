@@ -47,7 +47,7 @@ use super::{
 use crate::obs::names::transaction_log::{
     APPEND_BATCH_SIZE, APPENDED_BYTES, FLUSHES, FRAMES, GROUPS, SEGMENTS_CREATED,
 };
-use crate::obs::names::transactions::{COMMIT_LATENCY, COMMITTED};
+use crate::obs::names::transactions::COMMIT_LATENCY;
 use crate::obs::recording::{Metrics, RecordingSink};
 use crate::storage::FsStorage;
 use crate::storage::btree::{Tree, Write};
@@ -208,7 +208,9 @@ fn row(threads: u64, pages: u64, n: u64, rounds: &[Round]) -> String {
         v.sort_by(f64::total_cmp);
         format!("{:.2} [{:.2}, {:.2}]", v[v.len() / 2], v[0], v[v.len() - 1])
     };
-    let commits = |r: &Round| r.sink.counter(COMMITTED) as f64;
+    // One latency sample per successful storage commit: these commits are
+    // not user transactions, which `transaction.committed` counts (rmp #151).
+    let commits = |r: &Round| r.sink.samples(COMMIT_LATENCY).len() as f64;
     let per_commit = |r: &Round, name: &str| r.sink.counter(name) as f64 / commits(r);
     let lat = |r: &Round, q: f64| percentile(r.sink.samples(COMMIT_LATENCY), q) as f64 / 1e3;
     format!(
@@ -335,8 +337,9 @@ fn commit_fixed() {
     let r = round(&db, threads, pages, n, 0);
     let end = unix_ms();
     let m = &r.sink;
-    let commits = m.counter(COMMITTED);
+    // Storage commits, as in `row` (rmp #151).
     let lat = m.samples(COMMIT_LATENCY);
+    let commits = lat.len() as u64;
     println!(
         "LAB fs={fs} threads={threads} pages={pages} n={n} start_ms={start} end_ms={end} \
          seconds={:.3} commits={commits} commits_per_s={:.0} p50_us={:.1} p99_us={:.1} \
