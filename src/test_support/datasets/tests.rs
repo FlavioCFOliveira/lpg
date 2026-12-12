@@ -12,8 +12,11 @@ use rand::RngExt;
 use rand::rngs::ChaCha8Rng;
 
 use super::catalogue::{Catalogue, Checksum, Tier, cached_files, check_cache_location};
-use super::ingest::{EdgeRow, GraphDigest, NodeKey, ParallelOptions, node_keys};
-use super::prepare::{CsvSet, Dedup, Prepared, Rows, Source, Table, TableKind, prepare_with};
+use super::ingest::{EdgeReader, EdgeRow, GraphDigest, NodeKey, ParallelOptions, node_keys};
+use super::prepare::{
+    CsvSet, Dedup, Prepared, Rows, SortLimits, Source, Table, TableKind, id_space, merge,
+    prepare_with,
+};
 use super::{Converter, check_equivalence, prepare};
 use crate::Parameters;
 use crate::lab::generator::{EDGE_TYPES_NAMED, GenEdge, GenNode, property_graph};
@@ -496,6 +499,256 @@ fn the_edge_rows_find_nodes_by_space_key() {
     let err = node_keys(&[nodes("a", "id:ID(A)", &[]), nodes("b", "key:ID(A)", &[])])
         .expect_err("two key properties in one space");
     assert!(err.contains("key properties"), "{err}");
+}
+
+// ---------------------------------------------------------------------
+// The external merge (rmp #109 FINDING 1239).
+// ---------------------------------------------------------------------
+
+/// The merge before rmp #109's external sort, kept as the reference the
+/// external merge must equal byte for byte: each table's rows of every
+/// source read into memory, sorted by key (stably), deduplicated, filtered
+/// for dangling endpoints, and written.
+fn reference_merge(tmp: &Path, tables: &[Table], part_dirs: &[PathBuf], drop_dangling: bool) {
+    let read = |path: &Path| -> Vec<Vec<String>> {
+        let mut r = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .flexible(false)
+            .from_path(path)
+            .expect("open");
+        r.records()
+            .map(|rec| rec.expect("a row").iter().map(str::to_owned).collect())
+            .collect()
+    };
+    let mut counts = vec![0u64; tables.len()];
+    let mut dropped = vec![0u64; tables.len()];
+    let mut ids: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let is_nodes = |t: &Table| matches!(t.kind, TableKind::Nodes { .. });
+    let order = (0..tables.len())
+        .filter(|&t| is_nodes(&tables[t]))
+        .chain((0..tables.len()).filter(|&t| !is_nodes(&tables[t])));
+    for t in order {
+        let table = &tables[t];
+        let mut tagged: Vec<(usize, Vec<String>)> = Vec::new();
+        for (s, dir) in part_dirs.iter().enumerate() {
+            tagged.extend(
+                read(&dir.join(format!("t{t}.csv")))
+                    .into_iter()
+                    .map(|r| (s, r)),
+            );
+        }
+        let mut rows: Vec<Vec<String>> = match table.dedup {
+            Dedup::Key(n) => {
+                tagged.sort_by(|a, b| a.1[..n].cmp(&b.1[..n]));
+                tagged.dedup_by(|later, first| later.1[..n] == first.1[..n]);
+                tagged.into_iter().map(|(_, r)| r).collect()
+            }
+            Dedup::Latest(n) => {
+                tagged.sort_by(|a, b| {
+                    a.1[..n]
+                        .cmp(&b.1[..n])
+                        .then(b.0.cmp(&a.0))
+                        .then_with(|| a.1.cmp(&b.1))
+                });
+                tagged.dedup_by(|later, first| later.1[..n] == first.1[..n]);
+                tagged.into_iter().map(|(_, r)| r).collect()
+            }
+            Dedup::None => {
+                let mut rows: Vec<Vec<String>> = tagged.into_iter().map(|(_, r)| r).collect();
+                rows.sort_unstable();
+                rows
+            }
+        };
+        if drop_dangling {
+            if is_nodes(table) {
+                let space = id_space(&table.header[0], ":ID").expect("checked");
+                ids.entry(space.to_owned())
+                    .or_default()
+                    .extend(rows.iter().map(|r| r[0].clone()));
+            } else {
+                let start = id_space(&table.header[0], ":START_ID").expect("checked");
+                let end = id_space(&table.header[1], ":END_ID").expect("checked");
+                let known = |space: &str, id: &str| ids.get(space).is_some_and(|s| s.contains(id));
+                let before = rows.len();
+                rows.retain(|r| known(start, &r[0]) && known(end, &r[1]));
+                dropped[t] = (before - rows.len()) as u64;
+            }
+        }
+        counts[t] = rows.len() as u64;
+        if !rows.is_empty() {
+            let mut w =
+                csv::Writer::from_path(tmp.join(format!("{}.csv", table.name))).expect("create");
+            w.write_record(&table.header).expect("write");
+            for r in &rows {
+                w.write_record(r).expect("write");
+            }
+            w.flush().expect("flush");
+        }
+    }
+    let text = |c: &[u64]| c.iter().map(|r| format!("{r}\n")).collect::<String>();
+    std::fs::write(tmp.join("DROPPED"), text(&dropped)).expect("write");
+    std::fs::write(tmp.join("ROWS"), text(&counts)).expect("write");
+}
+
+/// A field of the merge test: short, often equal to another, sometimes
+/// empty or holding the CSV delimiter, a quote, a line break or a
+/// non-ASCII character, so that the run files' CSV must round-trip it.
+fn merge_field(rng: &mut ChaCha8Rng, domain: u32) -> String {
+    let base = format!("k{}", rng.random_range(0..domain));
+    match rng.random_range(0..12) {
+        0 => String::new(),
+        1 => format!("{base},x"),
+        2 => format!("\"{base}\""),
+        3 => format!("{base}\nline"),
+        4 => format!("{base} ç"),
+        _ => base,
+    }
+}
+
+/// The tables of the merge test: one node table per deduplication rule,
+/// two in one ID space, and edge tables with and without a key.
+fn merge_tables() -> Vec<Table> {
+    let nodes = |name: &str, id: &str, dedup: Dedup| Table {
+        name: name.to_owned(),
+        kind: TableKind::Nodes {
+            labels: vec![name.to_owned()],
+        },
+        header: vec![id.to_owned(), "a".to_owned(), "b".to_owned()],
+        dedup,
+    };
+    let edges = |name: &str, dedup: Dedup| Table {
+        name: name.to_owned(),
+        kind: TableKind::Edges {
+            ty: name.to_owned(),
+        },
+        header: vec![
+            ":START_ID(A)".to_owned(),
+            ":END_ID(B)".to_owned(),
+            "w".to_owned(),
+        ],
+        dedup,
+    };
+    vec![
+        nodes("a1", "id:ID(A)", Dedup::Key(1)),
+        nodes("a2", "id:ID(A)", Dedup::None),
+        nodes("b1", "id:ID(B)", Dedup::Latest(1)),
+        nodes("b2", "id:ID(B)", Dedup::Latest(2)),
+        edges("e1", Dedup::None),
+        edges("e2", Dedup::Key(2)),
+    ]
+}
+
+lpg_test! {
+    /// rmp #109: the external merge writes the files of the in-memory
+    /// merge it replaced, byte for byte (rows, `ROWS`, `DROPPED`), for
+    /// every deduplication rule and with `drop_dangling`, whether the
+    /// tables fit one run or spill to many runs merged in several passes;
+    /// it leaves no run file behind.
+    fn the_external_merge_equals_the_in_memory_merge(ctx) {
+        let tables = merge_tables();
+        let work = work_dir();
+        for i in 0..ctx.at_least(6) {
+            let mut rng = ctx.stream(&format!("merge-{i}"));
+            let dir = work.path().join(format!("d{i}"));
+            let domain = rng.random_range(1..=200);
+            let sources = rng.random_range(1..=5);
+            let mut parts = Vec::new();
+            for s in 0..sources {
+                let part = dir.join(format!("s{s}"));
+                std::fs::create_dir_all(&part).expect("create");
+                for (t, table) in tables.iter().enumerate() {
+                    let mut w = csv::Writer::from_path(part.join(format!("t{t}.csv"))).expect("create");
+                    for _ in 0..rng.random_range(0..300) {
+                        let row: Vec<String> =
+                            (0..table.header.len()).map(|_| merge_field(&mut rng, domain)).collect();
+                        w.write_record(&row).expect("write");
+                    }
+                    w.flush().expect("flush");
+                }
+                parts.push(part);
+            }
+            for drop_dangling in [false, true] {
+                let want = dir.join(format!("want-{drop_dangling}"));
+                std::fs::create_dir(&want).expect("create");
+                reference_merge(&want, &tables, &parts, drop_dangling);
+                let tiny = SortLimits {
+                    run_bytes: rng.random_range(1..4096),
+                    fan_in: rng.random_range(2..=4),
+                };
+                for limits in [SortLimits::DEFAULT, tiny] {
+                    let got = dir.join(format!("got-{drop_dangling}-{}", limits.run_bytes));
+                    std::fs::create_dir(&got).expect("create");
+                    merge(&got, &tables, &parts, drop_dangling, limits).expect("merge");
+                    assert_eq!(
+                        files_of(&got),
+                        files_of(&want),
+                        "dataset {i}, drop_dangling {drop_dangling}, {limits:?}"
+                    );
+                    let left: Vec<_> = std::fs::read_dir(&got).expect("list").flatten()
+                        .filter(|e| e.path().is_dir()).map(|e| e.file_name()).collect();
+                    assert!(left.is_empty(), "run directories left: {left:?}");
+                }
+            }
+        }
+    }
+}
+
+lpg_test! {
+    /// rmp #109: the edge reader streams each of *K* shares in batches of
+    /// at most `batch` edges, every batch full but the share's last, and
+    /// the shares in order are every edge once, in table and row order,
+    /// as one read of all edges gives them.
+    fn the_edge_reader_streams_each_share_in_batches(ctx) {
+        let work = work_dir();
+        let mut rng = ctx.stream("dataset");
+        let (nodes, edges) = generate(&mut rng);
+        let (conv, sources) = write_sources(&mut rng, &work.path().join("src"), &nodes, &edges);
+        let p = prepare(&work.path().join("cache"), &conv, &sources).expect("prepare");
+        let reader = EdgeReader::new(&p).expect("a reader");
+        assert_eq!(reader.len(), edges.len() as u64);
+        let mut all = Vec::new();
+        reader
+            .read(0..reader.len(), usize::MAX, &mut |b| {
+                all.extend(b);
+                true
+            })
+            .expect("read every edge");
+        assert_eq!(all.len(), edges.len());
+        let n = reader.len();
+        for k in 1..=MAX_INGEST_SESSIONS as u64 {
+            let batch = rng.random_range(1..=64);
+            let mut joined = Vec::new();
+            for i in 0..k {
+                let range = n * i / k..n * (i + 1) / k;
+                let mut sizes = Vec::new();
+                reader
+                    .read(range.clone(), batch, &mut |b| {
+                        sizes.push(b.len());
+                        joined.extend(b);
+                        true
+                    })
+                    .expect("read a share");
+                let len = usize::try_from(range.end - range.start).expect("a count");
+                assert_eq!(sizes.iter().sum::<usize>(), len, "K {k} share {i}");
+                assert_eq!(sizes.len(), len.div_ceil(batch), "K {k} share {i}: {sizes:?}");
+                assert!(sizes.iter().all(|&s| s <= batch), "K {k} share {i}: {sizes:?}");
+            }
+            // Compared by their debug form: a NaN property equals itself.
+            assert!(
+                format!("{joined:?}") == format!("{all:?}"),
+                "K {k}: the shares are not the edges in order"
+            );
+        }
+        // A sink that stops ends the read after its batch.
+        let mut seen = 0;
+        reader
+            .read(0..n, 1, &mut |b| {
+                seen += b.len();
+                false
+            })
+            .expect("a stopped read");
+        assert_eq!(seen, usize::from(n > 0));
+    }
 }
 
 lpg_test! {

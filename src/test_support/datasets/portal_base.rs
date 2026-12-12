@@ -395,6 +395,18 @@ impl Record<'_> {
         Ok(literal)
     }
 
+    /// A money field as [`Record::money`], absent also when it is the
+    /// string `marker`, a publisher's text for "no value".
+    fn money_or_marker(&self, field: &str, marker: &str) -> Result<String, String> {
+        if let Some(raw) = self.raw(field)
+            && raw.get().starts_with('"')
+            && serde_json::from_str::<String>(raw.get()).is_ok_and(|s| s.trim() == marker)
+        {
+            return Ok(String::new());
+        }
+        self.money(field)
+    }
+
     /// A date field `YYYY-MM-DD`; empty if absent.
     fn date(&self, field: &str) -> Result<String, String> {
         let Some(s) = self.trimmed(field)? else {
@@ -622,7 +634,11 @@ fn announcement(r: &Record<'_>, out: &mut Rows) -> Result<(), String> {
     let Some(id) = r.trimmed("IDAnuncio")? else {
         return Err("an announcement without IDAnuncio".to_owned());
     };
-    let price = r.money("PrecoBase")?;
+    // `PrecoBase` is the text "Inexistente" (nonexistent) in 14 108 of
+    // the announcements of 2012 to 2026, the only money value of the
+    // full tier that is not a decimal number: no base price, so absent
+    // (rmp #109 FINDING).
+    let price = r.money_or_marker("PrecoBase", "Inexistente")?;
     out.push(
         t::ANNOUNCEMENT,
         vec![
@@ -698,4 +714,33 @@ fn entity_file_row(r: &Record<'_>, out: &mut Rows) -> Result<(), String> {
         ),
     );
     Ok(())
+}
+
+/// rmp #109: `PrecoBase` "Inexistente" is absent; any other text that is
+/// not a decimal number is still refused, and numbers keep their literal.
+#[test]
+fn a_money_marker_is_absent_and_other_text_is_refused() {
+    let raws: Vec<(&str, Box<RawValue>)> = [
+        ("marker", "\" Inexistente \""),
+        ("number", "1234.50"),
+        ("text", "\"1234.50\""),
+        ("other", "\"N/A\""),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k, RawValue::from_string(v.to_owned()).expect("raw JSON")))
+    .collect();
+    let map: BTreeMap<String, &RawValue> =
+        raws.iter().map(|(k, v)| ((*k).to_owned(), &**v)).collect();
+    let r = Record(&map);
+    let m = |f: &str| r.money_or_marker(f, "Inexistente");
+    assert_eq!(m("marker"), Ok(String::new()));
+    assert_eq!(m("number"), Ok("1234.50".to_owned()));
+    assert_eq!(m("text"), Ok("1234.50".to_owned()));
+    assert_eq!(m("missing"), Ok(String::new()));
+    assert!(
+        m("other")
+            .expect_err("refused")
+            .contains("not a decimal number")
+    );
+    assert!(r.money("marker").is_err(), "money alone refuses the marker");
 }

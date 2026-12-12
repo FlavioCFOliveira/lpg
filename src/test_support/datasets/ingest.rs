@@ -26,7 +26,12 @@
 //!   instead of a label scan. The edge rows are read
 //!   by the importer's own CSV reader (`ops::bulk::csv::read_file` and
 //!   `edge_record`), so their identifiers and properties are typed as the
-//!   bulk path types them.
+//!   bulk path types them. Each session's share is streamed from the
+//!   merged files by its own [`EdgeReader`] on the blocking pool, at
+//!   most one batch ahead of the session, so the edge phase holds
+//!   O(*K* × `batch`) edges whatever the dataset's size (rmp #109
+//!   FINDING 1239); a reader skips the files before its share and the
+//!   records of its first file before its share.
 //! - **Oracle** ([`GraphDigest`]): node and edge counts, per label and per
 //!   type, and a digest of every element's content hash in sorted order,
 //!   which does not depend on element identifiers. It is computed while
@@ -231,76 +236,173 @@ fn node_pattern(var: &str, key: &NodeKey, param: &str) -> String {
 
 /// The edges of `p`'s merged edge files, in table and row order, read and
 /// typed by the importer's own reader with the delimiters and identifier
-/// type of the import request.
-///
-/// # Errors
-///
-/// A message for a file that cannot be read, an invalid record, an
-/// endpoint in an ID space without node table, or the errors of
-/// [`node_keys`].
-pub(crate) fn edge_rows(p: &Prepared) -> Result<Vec<EdgeRow>, String> {
-    let keys: BTreeMap<String, Arc<NodeKey>> = node_keys(&p.tables)?
-        .into_iter()
-        .map(|(space, key)| (space, Arc::new(key)))
-        .collect();
-    let mut types: BTreeMap<String, Arc<str>> = BTreeMap::new();
-    let req = request(
-        p,
-        &p.merged,
-        "/",
-        ImportMode::Transactional,
-        Path::new("."),
-        "-",
-    );
-    let opts = Opts {
-        array: char::from(req.array_delimiter),
-        ids: req.id_type,
-    };
-    let mut out = Vec::new();
-    for file in &req.edges {
-        let path = req.location.join(&file.name);
-        let name: Arc<str> = Arc::from(file.name.as_str());
-        let reader =
-            std::fs::File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
-        let mut records = Vec::new();
-        read_file(
-            std::io::BufReader::new(reader),
-            &name,
-            req.delimiter,
-            &mut |fields, line, item| {
-                records.push(
-                    item.and_then(|values| edge_record(file, &name, fields, line, &values, opts)),
-                );
-                Ok(())
-            },
-        )
-        .map_err(|e| format!("read {}: {e}", path.display()))?;
-        let end = |(space, id): &(String, String)| -> Result<(Arc<NodeKey>, Value), String> {
-            let key = keys.get(space).ok_or_else(|| {
-                format!("{}: ID space {space:?} has no node table", path.display())
-            })?;
-            let value = match req.id_type {
-                IdType::String => Value::string(id),
-                // The reader gives an integer identifier in decimal form.
-                IdType::Integer => Value::Int(id.parse().expect("a decimal integer")),
-            };
-            Ok((key.clone(), value))
+/// type of the import request, streamed: [`EdgeReader::read`] reads one
+/// range of them in batches, holding one batch at a time.
+pub(crate) struct EdgeReader {
+    keys: BTreeMap<String, Arc<NodeKey>>,
+    req: ImportRequest,
+    opts: Opts,
+    /// The rows of each edge file of `req`, from the merge's `ROWS`.
+    rows: Vec<u64>,
+}
+
+impl EdgeReader {
+    /// The reader of `p`'s edges.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`node_keys`].
+    pub(crate) fn new(p: &Prepared) -> Result<EdgeReader, String> {
+        let keys = node_keys(&p.tables)?
+            .into_iter()
+            .map(|(space, key)| (space, Arc::new(key)))
+            .collect();
+        let req = request(
+            p,
+            &p.merged,
+            "/",
+            ImportMode::Transactional,
+            Path::new("."),
+            "-",
+        );
+        let opts = Opts {
+            array: char::from(req.array_delimiter),
+            ids: req.id_type,
         };
-        for record in records {
-            let e = record.map_err(|i| format!("{}: {:?}: {}", path.display(), i.pos, i.error))?;
-            let ty = types
-                .entry(e.ty)
-                .or_insert_with_key(|t| Arc::from(t.as_str()))
-                .clone();
-            out.push(EdgeRow {
-                start: end(&e.start)?,
-                end: end(&e.end)?,
-                ty,
-                props: e.props,
-            });
-        }
+        // `request` lists the edge tables with rows, in table order.
+        let rows = p
+            .tables
+            .iter()
+            .zip(&p.merged.rows)
+            .filter(|(t, r)| matches!(t.kind, TableKind::Edges { .. }) && **r > 0)
+            .map(|(_, r)| *r)
+            .collect();
+        Ok(EdgeReader {
+            keys,
+            req,
+            opts,
+            rows,
+        })
     }
-    Ok(out)
+
+    /// The number of edges.
+    #[must_use]
+    pub(crate) fn len(&self) -> u64 {
+        self.rows.iter().sum()
+    }
+
+    /// Calls `sink` with the edges of `range` (indexes in table and row
+    /// order) in batches of `batch` edges, the last one shorter, until
+    /// `sink` returns `false`. A file before or after the range is not
+    /// opened; the records of the range's first file before the range are
+    /// read and skipped.
+    ///
+    /// # Errors
+    ///
+    /// A message for a file that cannot be read, an invalid record, or an
+    /// endpoint in an ID space without node table.
+    ///
+    /// # Panics
+    ///
+    /// If `batch` is 0.
+    pub(crate) fn read(
+        &self,
+        range: std::ops::Range<u64>,
+        batch: usize,
+        sink: &mut dyn FnMut(Vec<EdgeRow>) -> bool,
+    ) -> Result<(), String> {
+        assert!(batch > 0, "a batch holds an edge");
+        if range.is_empty() {
+            return Ok(());
+        }
+        let mut types: BTreeMap<String, Arc<str>> = BTreeMap::new();
+        let cap = usize::try_from(range.end - range.start).map_or(batch, |n| n.min(batch));
+        let mut pending = Vec::with_capacity(cap);
+        let mut stopped = false;
+        let mut base = 0u64;
+        for (file, &rows) in self.req.edges.iter().zip(&self.rows) {
+            let first = base;
+            base += rows;
+            if stopped || base <= range.start || first >= range.end {
+                continue;
+            }
+            let path = self.req.location.join(&file.name);
+            let name: Arc<str> = Arc::from(file.name.as_str());
+            let reader =
+                std::fs::File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+            let mut at = first;
+            // The first error of this file's edges; the reader stops there.
+            let mut failure: Option<String> = None;
+            let end = |(space, id): &(String, String)| -> Result<(Arc<NodeKey>, Value), String> {
+                let key = self.keys.get(space).ok_or_else(|| {
+                    format!("{}: ID space {space:?} has no node table", path.display())
+                })?;
+                let value = match self.req.id_type {
+                    IdType::String => Value::string(id),
+                    // The reader gives an integer identifier in decimal form.
+                    IdType::Integer => Value::Int(id.parse().expect("a decimal integer")),
+                };
+                Ok((key.clone(), value))
+            };
+            let read = read_file(
+                std::io::BufReader::new(reader),
+                &name,
+                self.req.delimiter,
+                &mut |fields, line, item| {
+                    let i = at;
+                    at += 1;
+                    if i < range.start {
+                        return Ok(());
+                    }
+                    let row = item
+                        .and_then(|values| {
+                            edge_record(file, &name, fields, line, &values, self.opts)
+                        })
+                        .map_err(|i| format!("{}: {:?}: {}", path.display(), i.pos, i.error))
+                        .and_then(|e| {
+                            let ty = types
+                                .entry(e.ty)
+                                .or_insert_with_key(|t| Arc::from(t.as_str()))
+                                .clone();
+                            Ok(EdgeRow {
+                                start: end(&e.start)?,
+                                end: end(&e.end)?,
+                                ty,
+                                props: e.props,
+                            })
+                        });
+                    match row {
+                        Ok(row) => pending.push(row),
+                        Err(e) => {
+                            failure = Some(e);
+                            return Err(crate::api::internal("stop"));
+                        }
+                    }
+                    let last = i + 1 == range.end;
+                    if pending.len() == batch || last {
+                        let full = std::mem::replace(&mut pending, Vec::with_capacity(cap));
+                        if !sink(full) || last {
+                            stopped = true;
+                            return Err(crate::api::internal("stop"));
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            if let Some(e) = failure {
+                return Err(e);
+            }
+            match read {
+                Ok(()) => {}
+                Err(_) if stopped => {}
+                Err(e) => return Err(format!("read {}: {e}", path.display())),
+            }
+        }
+        if !stopped && !pending.is_empty() {
+            sink(pending);
+        }
+        Ok(())
+    }
 }
 
 /// The one statement that creates the edges `rows` in the graph at
@@ -543,8 +645,12 @@ pub(crate) async fn ingest_parallel(
         }
     }
 
-    // Edges: k balanced shares, each by its own session in batches.
-    let rows = Arc::new(edge_rows(p).map_err(failed)?);
+    // Edges: k balanced shares, each by its own session in batches. Each
+    // share is streamed from the merged files by its own reader on the
+    // blocking pool, at most one batch ahead of its session, so the edge
+    // phase holds O(k × batch) edges, not the dataset's.
+    let reader = Arc::new(EdgeReader::new(p).map_err(failed)?);
+    let n = usize::try_from(reader.len()).expect("an edge count");
     let fired = Arc::new(AtomicBool::new(false));
     let other = match opts.interference {
         Some(_) => Some(db.session(OWNER, None, None).await?),
@@ -553,26 +659,51 @@ pub(crate) async fn ingest_parallel(
     let mut set = tokio::task::JoinSet::new();
     for i in 0..k {
         let s = db.session(OWNER, None, None).await?;
-        let (rows, graph, fired) = (rows.clone(), graph.to_owned(), fired.clone());
+        let (reader, graph, fired) = (reader.clone(), graph.to_owned(), fired.clone());
         let (batch, interference, other) = (opts.batch, opts.interference.clone(), other.clone());
         set.spawn(async move {
-            let mine = &rows[share(rows.len(), k, i)];
-            let (mut created, mut retries) = (0u64, 0u64);
-            for chunk in mine.chunks(batch) {
-                let (n, r) = retrying(|_| {
-                    let interfere = match (&other, &interference) {
-                        (Some(o), Some(f)) if !fired.swap(true, Ordering::Relaxed) => {
-                            Some((o, &**f))
-                        }
-                        _ => None,
-                    };
-                    edge_batch(&s, &graph, chunk, interfere)
-                })
-                .await?;
-                created += n;
-                retries += r;
+            let mine = share(n, k, i);
+            let range = mine.start as u64..mine.end as u64;
+            let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Vec<EdgeRow>, String>>(1);
+            let feeder = tokio::task::spawn_blocking(move || {
+                // A send fails once the session has stopped: the read ends.
+                if let Err(e) = reader.read(range, batch, &mut |b| tx.send(Ok(b)).is_ok()) {
+                    let _ = tx.send(Err(e));
+                }
+            });
+            // The receiver is dropped when this block ends, which stops the
+            // reader if the session stops early.
+            let result = async move {
+                let (mut created, mut retries) = (0u64, 0u64);
+                let mut rx = rx;
+                loop {
+                    let (back, next) = crate::api::blocking(move || {
+                        let next = rx.recv();
+                        (rx, next)
+                    })
+                    .await?;
+                    rx = back;
+                    // Every batch is read once the reader has hung up.
+                    let Ok(chunk) = next else { break };
+                    let chunk = chunk.map_err(|e| crate::api::internal(&e))?;
+                    let (n, r) = retrying(|_| {
+                        let interfere = match (&other, &interference) {
+                            (Some(o), Some(f)) if !fired.swap(true, Ordering::Relaxed) => {
+                                Some((o, &**f))
+                            }
+                            _ => None,
+                        };
+                        edge_batch(&s, &graph, &chunk, interfere)
+                    })
+                    .await?;
+                    created += n;
+                    retries += r;
+                }
+                Ok::<_, Error>((i, created, retries))
             }
-            Ok::<_, Error>((i, created, retries))
+            .await;
+            feeder.await.expect("the edge reader does not panic");
+            result
         });
     }
     out.session_edges = vec![0; k];

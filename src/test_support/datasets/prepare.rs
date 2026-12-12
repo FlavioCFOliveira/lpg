@@ -25,8 +25,17 @@
 //!   ([`Converter::drop_dangling`]); the dropped rows are counted. The
 //!   result does not depend on the order in which the jobs finish.
 //! - **Streaming.** A conversion writes its rows to its files as it
-//!   produces them ([`Rows::push`]), so a job holds one record at a time;
-//!   the merge holds one table at a time.
+//!   produces them ([`Rows::push`]), so a job holds one record at a time.
+//!   The merge is an external merge sort ([`SortLimits`]): each table's
+//!   rows are cut into sorted runs of a bounded size, spilled to files
+//!   when there is more than one run, and merged by a k-way merge, at
+//!   most [`SortLimits::fan_in`] runs at once, in as many passes as
+//!   needed; the deduplication and the output are streamed. Every row
+//!   carries its source and its position in its source as the last sort
+//!   keys, so the order is total and equals the stable sort of the whole
+//!   table. Only the node identifiers that `drop_dangling` checks are
+//!   held for the whole merge. The node partitions are written in one
+//!   streaming pass.
 //! - **Node partitions** ([`Prepared::node_partitions`]) for the parallel
 //!   ingestion: the node rows split into *K* balanced, disjoint parts. The
 //!   edges are not partitioned into files: the importer connects an edge
@@ -38,8 +47,17 @@
 //! of Turso's simulator workers (Turso @ `1ce6968`, MIT) and of a Lucene
 //! test's indexing threads (`index/ThreadedIndexingAndSearchingTestCase`
 //! @ `3d903e3`, Apache-2.0); no crate is added.
+//!
+//! The external merge follows the shared pattern of PostgreSQL's
+//! `tuplesort.c` (@ `71e406c`: runs sorted in memory up to a memory
+//! budget, a heap of the front row of each run, a bounded merge order
+//! `MINORDER`..`MAXORDER`, the whole sort in memory when it fits) and of
+//! Lucene's `util/OfflineSorter.java` (@ `3d903e3`: bounded RAM buffer,
+//! at most `maxTempFiles` partitions merged at once by a priority queue,
+//! merged inputs deleted); it is written here, no code is copied
+//! (rmp #109 DECISION).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -297,33 +315,45 @@ fn build_dir(dir: &Path, fill: impl FnOnce(&Path) -> Result<(), String>) -> Resu
     Ok(false)
 }
 
-/// Writes `rows` to `path` as CSV, after `header` when given.
-fn write_csv(path: &Path, header: Option<&[String]>, rows: &[&Vec<String>]) -> Result<(), String> {
+/// A CSV writer of the file `path`, as every output file of the
+/// preparation is written.
+fn csv_writer(path: &Path) -> Result<csv::Writer<std::io::BufWriter<std::fs::File>>, String> {
     let file = std::fs::File::create(path).map_err(|e| io("create", path, e))?;
-    let mut w = csv::Writer::from_writer(std::io::BufWriter::new(file));
-    if let Some(h) = header {
-        w.write_record(h).map_err(|e| io("write", path, e))?;
-    }
-    for r in rows {
-        w.write_record(*r).map_err(|e| io("write", path, e))?;
-    }
+    Ok(csv::Writer::from_writer(std::io::BufWriter::new(file)))
+}
+
+/// Flushes the CSV writer `w` of the file `path`.
+fn finish_csv(
+    w: csv::Writer<std::io::BufWriter<std::fs::File>>,
+    path: &Path,
+) -> Result<(), String> {
     let mut inner = w.into_inner().map_err(|e| io("write", path, e))?;
     inner.flush().map_err(|e| io("write", path, e))
 }
 
-/// The rows of the CSV file `path`, without its header when `header`.
-fn read_csv(path: &Path, header: bool) -> Result<Vec<Vec<String>>, String> {
-    let mut r = csv::ReaderBuilder::new()
+/// A CSV reader of the file `path`, skipping its header when `header`;
+/// every record must have the width of the first.
+fn csv_reader(path: &Path, header: bool) -> Result<csv::Reader<std::fs::File>, String> {
+    csv::ReaderBuilder::new()
         .has_headers(header)
         .flexible(false)
         .from_path(path)
-        .map_err(|e| io("open", path, e))?;
-    r.records()
-        .map(|rec| {
-            rec.map(|rec| rec.iter().map(str::to_owned).collect())
-                .map_err(|e| io("read", path, e))
-        })
-        .collect()
+        .map_err(|e| io("open", path, e))
+}
+
+/// Calls `f` with each record of the CSV file `path`, after its header
+/// when `header`, one record in memory at a time.
+fn each_record(
+    path: &Path,
+    header: bool,
+    mut f: impl FnMut(&csv::StringRecord) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut r = csv_reader(path, header)?;
+    let mut rec = csv::StringRecord::new();
+    while r.read_record(&mut rec).map_err(|e| io("read", path, e))? {
+        f(&rec)?;
+    }
+    Ok(())
 }
 
 /// The row counts of a [`CsvSet`] directory, from its `ROWS` file.
@@ -489,7 +519,13 @@ pub(crate) fn prepare_with(
         format_seed(fmix64(murmur3(keys.as_bytes())))
     ));
     let reused = build_dir(&merged_dir, |tmp| {
-        merge(tmp, &tables, &part_dirs, converter.drop_dangling())
+        merge(
+            tmp,
+            &tables,
+            &part_dirs,
+            converter.drop_dangling(),
+            SortLimits::DEFAULT,
+        )
     })?;
     let rows = read_rows(&merged_dir)?;
     Ok(Prepared {
@@ -505,16 +541,325 @@ pub(crate) fn prepare_with(
     })
 }
 
+/// The memory and file bounds of the external merge (module
+/// documentation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SortLimits {
+    /// The most estimated heap bytes of the rows of one in-memory run
+    /// ([`row_weight`]); a table that fits is sorted without a file.
+    pub(crate) run_bytes: usize,
+    /// The most runs one merge pass reads at once; at least 2.
+    pub(crate) fan_in: usize,
+}
+
+impl SortLimits {
+    /// Runs of 64 MiB of rows, merged 64 at a time: one table's merge
+    /// holds one run, or one buffered reader per merged run and one row of
+    /// each. PostgreSQL bounds its merge order to 6..500
+    /// (`tuplesort.c` `MINORDER`, `MAXORDER`), Lucene's `OfflineSorter`
+    /// to 10 temporary files (`MAX_TEMPFILES`).
+    pub(crate) const DEFAULT: SortLimits = SortLimits {
+        run_bytes: 64 << 20,
+        fan_in: 64,
+    };
+}
+
+/// A row of a table's merge with its source and its position in that
+/// source, the last sort keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Tagged {
+    source: u32,
+    seq: u64,
+    row: Vec<String>,
+}
+
+/// The estimated heap bytes of a [`Tagged`] row in a run: the element,
+/// and per field its `String`, its bytes and an allocator overhead.
+fn row_weight(row: &[String]) -> usize {
+    const ALLOCATION: usize = 16;
+    std::mem::size_of::<Tagged>()
+        + ALLOCATION
+        + row
+            .iter()
+            .map(|f| std::mem::size_of::<String>() + ALLOCATION + f.len())
+            .sum::<usize>()
+}
+
+/// The merge order of a table: by key, the rule of `dedup` (module
+/// documentation), then by source and position. The order is total, so
+/// any sort of the rows by it, and any merge of runs sorted by it, gives
+/// the stable sort of the table in source order.
+fn merge_order(dedup: Dedup, a: &Tagged, b: &Tagged) -> std::cmp::Ordering {
+    let input = || a.source.cmp(&b.source).then(a.seq.cmp(&b.seq));
+    match dedup {
+        Dedup::Key(n) => a.row[..n].cmp(&b.row[..n]).then_with(input),
+        Dedup::Latest(n) => a.row[..n]
+            .cmp(&b.row[..n])
+            .then(b.source.cmp(&a.source))
+            .then_with(|| a.row.cmp(&b.row))
+            .then_with(input),
+        Dedup::None => a.row.cmp(&b.row).then_with(input),
+    }
+}
+
+/// The external sort of one table's rows (module documentation): rows
+/// are buffered up to [`SortLimits::run_bytes`], then sorted and written
+/// to a run file in `dir`, created on the first spill.
+struct ExternalSort<'a> {
+    dedup: Dedup,
+    limits: SortLimits,
+    dir: &'a Path,
+    buffer: Vec<Tagged>,
+    bytes: usize,
+    runs: Vec<PathBuf>,
+    next_run: usize,
+}
+
+impl<'a> ExternalSort<'a> {
+    fn new(dedup: Dedup, limits: SortLimits, dir: &'a Path) -> ExternalSort<'a> {
+        assert!(limits.fan_in >= 2, "a merge reads at least two runs");
+        ExternalSort {
+            dedup,
+            limits,
+            dir,
+            buffer: Vec::new(),
+            bytes: 0,
+            runs: Vec::new(),
+            next_run: 0,
+        }
+    }
+
+    fn push(&mut self, t: Tagged) -> Result<(), String> {
+        self.bytes += row_weight(&t.row);
+        self.buffer.push(t);
+        if self.bytes >= self.limits.run_bytes {
+            self.spill()?;
+        }
+        Ok(())
+    }
+
+    fn new_run(&mut self) -> Result<PathBuf, String> {
+        if self.next_run == 0 {
+            std::fs::create_dir(self.dir).map_err(|e| io("create", self.dir, e))?;
+        }
+        let path = self.dir.join(format!("run-{}.csv", self.next_run));
+        self.next_run += 1;
+        Ok(path)
+    }
+
+    /// Sorts the buffer and writes it to a new run.
+    fn spill(&mut self) -> Result<(), String> {
+        let dedup = self.dedup;
+        self.buffer
+            .sort_unstable_by(|a, b| merge_order(dedup, a, b));
+        let path = self.new_run()?;
+        let mut w = csv_writer(&path)?;
+        for t in self.buffer.drain(..) {
+            write_tagged(&mut w, &t, &path)?;
+        }
+        finish_csv(w, &path)?;
+        self.bytes = 0;
+        self.runs.push(path);
+        Ok(())
+    }
+
+    /// The rows in merge order: from memory if no run was spilled, else
+    /// by a k-way merge of the runs, after as many passes of
+    /// [`SortLimits::fan_in`] runs as leave at most that many.
+    fn finish(mut self) -> Result<Sorted, String> {
+        if self.runs.is_empty() {
+            let dedup = self.dedup;
+            self.buffer
+                .sort_unstable_by(|a, b| merge_order(dedup, a, b));
+            return Ok(Sorted::Memory(std::mem::take(&mut self.buffer).into_iter()));
+        }
+        if !self.buffer.is_empty() {
+            self.spill()?;
+        }
+        self.buffer = Vec::new();
+        while self.runs.len() > self.limits.fan_in {
+            let inputs: Vec<PathBuf> = self.runs.drain(..self.limits.fan_in).collect();
+            let path = self.new_run()?;
+            let mut w = csv_writer(&path)?;
+            for t in Merger::open(self.dedup, inputs)? {
+                write_tagged(&mut w, &t?, &path)?;
+            }
+            finish_csv(w, &path)?;
+            self.runs.push(path);
+        }
+        Ok(Sorted::Merge(Merger::open(
+            self.dedup,
+            std::mem::take(&mut self.runs),
+        )?))
+    }
+}
+
+/// Writes `t` to the run file `path`: its source, its position, its row.
+fn write_tagged(
+    w: &mut csv::Writer<std::io::BufWriter<std::fs::File>>,
+    t: &Tagged,
+    path: &Path,
+) -> Result<(), String> {
+    let (source, seq) = (t.source.to_string(), t.seq.to_string());
+    let fields = [source.as_str(), seq.as_str()]
+        .into_iter()
+        .chain(t.row.iter().map(String::as_str));
+    w.write_record(fields).map_err(|e| io("write", path, e))
+}
+
+/// The rows of a table in merge order.
+enum Sorted {
+    Memory(std::vec::IntoIter<Tagged>),
+    Merge(Merger),
+}
+
+impl Iterator for Sorted {
+    type Item = Result<Tagged, String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Sorted::Memory(rows) => rows.next().map(Ok),
+            Sorted::Merge(m) => m.next(),
+        }
+    }
+}
+
+/// One run file being merged; removed once the merge drops it.
+struct Run {
+    path: PathBuf,
+    reader: csv::Reader<std::fs::File>,
+    record: csv::StringRecord,
+}
+
+impl Run {
+    /// The next row of the run.
+    fn next(&mut self) -> Result<Option<Tagged>, String> {
+        if !self
+            .reader
+            .read_record(&mut self.record)
+            .map_err(|e| io("read", &self.path, e))?
+        {
+            return Ok(None);
+        }
+        let bad = || format!("read {}: a malformed run record", self.path.display());
+        let source = self
+            .record
+            .get(0)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(bad)?;
+        let seq = self
+            .record
+            .get(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(bad)?;
+        Ok(Some(Tagged {
+            source,
+            seq,
+            row: self.record.iter().skip(2).map(str::to_owned).collect(),
+        }))
+    }
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// The front row of a run in the merge heap, smallest first.
+struct Head {
+    dedup: Dedup,
+    run: usize,
+    row: Tagged,
+}
+
+impl PartialEq for Head {
+    fn eq(&self, other: &Head) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Head {}
+
+impl PartialOrd for Head {
+    fn partial_cmp(&self, other: &Head) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Head {
+    fn cmp(&self, other: &Head) -> std::cmp::Ordering {
+        // `BinaryHeap` is a max-heap: reversed, the smallest row is on top.
+        merge_order(self.dedup, &other.row, &self.row)
+    }
+}
+
+/// A k-way merge of sorted runs: a heap of the front row of each run.
+struct Merger {
+    runs: Vec<Run>,
+    heap: std::collections::BinaryHeap<Head>,
+}
+
+impl Merger {
+    fn open(dedup: Dedup, paths: Vec<PathBuf>) -> Result<Merger, String> {
+        let mut m = Merger {
+            runs: Vec::with_capacity(paths.len()),
+            heap: std::collections::BinaryHeap::with_capacity(paths.len()),
+        };
+        for path in paths {
+            let reader = csv::ReaderBuilder::new()
+                .has_headers(false)
+                .flexible(false)
+                .buffer_capacity(64 << 10)
+                .from_path(&path)
+                .map_err(|e| io("open", &path, e))?;
+            m.runs.push(Run {
+                path,
+                reader,
+                record: csv::StringRecord::new(),
+            });
+            let run = m.runs.len() - 1;
+            if let Some(row) = m.runs[run].next()? {
+                m.heap.push(Head { dedup, run, row });
+            }
+        }
+        Ok(m)
+    }
+}
+
+impl Iterator for Merger {
+    type Item = Result<Tagged, String>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut top = self.heap.peek_mut()?;
+        let next = match self.runs[top.run].next() {
+            Ok(next) => next,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(Ok(match next {
+            Some(row) => std::mem::replace(&mut top.row, row),
+            None => std::collections::binary_heap::PeekMut::pop(top).row,
+        }))
+    }
+}
+
 /// Merges the converted rows of `part_dirs` into the CSV files of `tables`
 /// in `tmp` (module documentation): node tables first, so that the
 /// identifiers of every node are known when `drop_dangling` filters the
-/// edge rows. One table is in memory at a time, with the node identifiers
-/// when `drop_dangling`.
-fn merge(
+/// edge rows. Each table is sorted by an external sort within `limits`,
+/// its runs in a directory under `tmp` removed when the table is done;
+/// the deduplication, the filter and the output are streamed. The node
+/// identifiers are held for the whole merge when `drop_dangling`.
+///
+/// # Errors
+///
+/// A message naming the file that cannot be read or written.
+pub(super) fn merge(
     tmp: &Path,
     tables: &[Table],
     part_dirs: &[PathBuf],
     drop_dangling: bool,
+    limits: SortLimits,
 ) -> Result<(), String> {
     let mut counts = vec![0u64; tables.len()];
     let mut dropped = vec![0u64; tables.len()];
@@ -525,59 +870,72 @@ fn merge(
         .chain((0..tables.len()).filter(|&t| !is_nodes(&tables[t])));
     for t in order {
         let table = &tables[t];
-        let mut tagged: Vec<(usize, Vec<String>)> = Vec::new();
+        let spill = tmp.join(format!(".runs-t{t}"));
+        let mut sorter = ExternalSort::new(table.dedup, limits, &spill);
         for (s, dir) in part_dirs.iter().enumerate() {
-            tagged.extend(
-                read_csv(&dir.join(format!("t{t}.csv")), false)?
-                    .into_iter()
-                    .map(|r| (s, r)),
-            );
+            let source = u32::try_from(s).expect("fewer than 2^32 sources");
+            let mut seq = 0u64;
+            each_record(&dir.join(format!("t{t}.csv")), false, |rec| {
+                let row = rec.iter().map(str::to_owned).collect();
+                seq += 1;
+                sorter.push(Tagged {
+                    source,
+                    seq: seq - 1,
+                    row,
+                })
+            })?;
         }
-        let mut rows: Vec<Vec<String>> = match table.dedup {
-            Dedup::Key(n) => {
-                tagged.sort_by(|a, b| a.1[..n].cmp(&b.1[..n]));
-                tagged.dedup_by(|later, first| later.1[..n] == first.1[..n]);
-                tagged.into_iter().map(|(_, r)| r).collect()
-            }
-            Dedup::Latest(n) => {
-                tagged.sort_by(|a, b| {
-                    a.1[..n]
-                        .cmp(&b.1[..n])
-                        .then(b.0.cmp(&a.0))
-                        .then_with(|| a.1.cmp(&b.1))
-                });
-                tagged.dedup_by(|later, first| later.1[..n] == first.1[..n]);
-                tagged.into_iter().map(|(_, r)| r).collect()
-            }
-            Dedup::None => {
-                let mut rows: Vec<Vec<String>> = tagged.into_iter().map(|(_, r)| r).collect();
-                rows.sort_unstable();
-                rows
-            }
+        let key = match table.dedup {
+            Dedup::Key(n) | Dedup::Latest(n) => Some(n),
+            Dedup::None => None,
         };
-        if drop_dangling {
-            if is_nodes(table) {
-                let space = id_space(&table.header[0], ":ID").expect("checked");
-                ids.entry(space.to_owned())
-                    .or_default()
-                    .extend(rows.iter().map(|r| r[0].clone()));
-            } else {
-                let start = id_space(&table.header[0], ":START_ID").expect("checked");
-                let end = id_space(&table.header[1], ":END_ID").expect("checked");
-                let known = |space: &str, id: &str| ids.get(space).is_some_and(|s| s.contains(id));
-                let before = rows.len();
-                rows.retain(|r| known(start, &r[0]) && known(end, &r[1]));
-                dropped[t] = (before - rows.len()) as u64;
+        let space =
+            |kind: &str, field: usize| id_space(&table.header[field], kind).expect("checked");
+        let out_path = tmp.join(format!("{}.csv", table.name));
+        let mut out = None;
+        // The last row of the merge order, kept or not: a row of its key
+        // is a duplicate.
+        let mut last: Option<Vec<String>> = None;
+        for tagged in sorter.finish()? {
+            let row = tagged?.row;
+            if let Some(n) = key
+                && last.as_ref().is_some_and(|l| l[..n] == row[..n])
+            {
+                continue;
             }
+            let keep = if !drop_dangling {
+                true
+            } else if is_nodes(table) {
+                ids.entry(space(":ID", 0).to_owned())
+                    .or_default()
+                    .insert(row[0].clone());
+                true
+            } else {
+                let known = |space: &str, id: &str| ids.get(space).is_some_and(|s| s.contains(id));
+                known(space(":START_ID", 0), &row[0]) && known(space(":END_ID", 1), &row[1])
+            };
+            if keep {
+                if out.is_none() {
+                    let mut w = csv_writer(&out_path)?;
+                    w.write_record(&table.header)
+                        .map_err(|e| io("write", &out_path, e))?;
+                    out = Some(w);
+                }
+                out.as_mut()
+                    .expect("created above")
+                    .write_record(&row)
+                    .map_err(|e| io("write", &out_path, e))?;
+                counts[t] += 1;
+            } else {
+                dropped[t] += 1;
+            }
+            last = Some(row);
         }
-        counts[t] = rows.len() as u64;
-        if !rows.is_empty() {
-            let refs: Vec<&Vec<String>> = rows.iter().collect();
-            write_csv(
-                &tmp.join(format!("{}.csv", table.name)),
-                Some(&table.header),
-                &refs,
-            )?;
+        if let Some(w) = out {
+            finish_csv(w, &out_path)?;
+        }
+        if spill.exists() {
+            std::fs::remove_dir_all(&spill).map_err(|e| io("remove", &spill, e))?;
         }
     }
     write_counts(tmp, "DROPPED", &dropped)?;
@@ -617,6 +975,9 @@ impl Prepared {
         Ok(out)
     }
 
+    /// Writes the node partitions of [`Prepared::node_partitions`] into
+    /// `tmp` in one pass over the merged node rows, one file open at a
+    /// time: part `i * k / total` of row `i` only grows with `i`.
     fn write_node_partitions(&self, k: usize, tmp: &Path) -> Result<(), String> {
         let is_nodes = |t: &Table| matches!(t.kind, TableKind::Nodes { .. });
         let total: u64 = self
@@ -631,35 +992,51 @@ impl Prepared {
         let part_of = |i: u64| -> usize {
             usize::try_from(u128::from(i) * k as u128 / u128::from(total)).expect("below k")
         };
-        let mut parts: Vec<Vec<Vec<Vec<String>>>> = vec![vec![Vec::new(); self.tables.len()]; k];
+        // The row counts of each part that has rows, by table.
+        let mut counts: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
+        // The file being written: its part, table, path and writer.
+        type Open = (
+            usize,
+            usize,
+            PathBuf,
+            csv::Writer<std::io::BufWriter<std::fs::File>>,
+        );
+        let mut open: Option<Open> = None;
         let mut at = 0u64;
         for (t, table) in self.tables.iter().enumerate() {
             if !is_nodes(table) || self.merged.rows[t] == 0 {
                 continue;
             }
-            for row in read_csv(&self.merged.dir.join(format!("{}.csv", table.name)), true)? {
-                parts[part_of(at)][t].push(row);
-                at += 1;
-            }
-        }
-        for (p, tables) in parts.iter().enumerate() {
-            if tables.iter().all(Vec::is_empty) {
-                continue;
-            }
-            let pdir = tmp.join(format!("p{p}"));
-            std::fs::create_dir(&pdir).map_err(|e| io("create", &pdir, e))?;
-            for (t, rows) in tables.iter().enumerate() {
-                if !rows.is_empty() {
-                    let refs: Vec<&Vec<String>> = rows.iter().collect();
-                    write_csv(
-                        &pdir.join(format!("{}.csv", self.tables[t].name)),
-                        Some(&self.tables[t].header),
-                        &refs,
-                    )?;
+            let merged = self.merged.dir.join(format!("{}.csv", table.name));
+            each_record(&merged, true, |rec| {
+                let p = part_of(at);
+                if open.as_ref().is_none_or(|o| (o.0, o.1) != (p, t)) {
+                    if let Some((_, _, path, w)) = open.take() {
+                        finish_csv(w, &path)?;
+                    }
+                    let pdir = tmp.join(format!("p{p}"));
+                    if let std::collections::btree_map::Entry::Vacant(e) = counts.entry(p) {
+                        std::fs::create_dir(&pdir).map_err(|e| io("create", &pdir, e))?;
+                        e.insert(vec![0; self.tables.len()]);
+                    }
+                    let path = pdir.join(format!("{}.csv", table.name));
+                    let mut w = csv_writer(&path)?;
+                    w.write_record(&table.header)
+                        .map_err(|e| io("write", &path, e))?;
+                    open = Some((p, t, path, w));
                 }
-            }
-            let counts: Vec<u64> = tables.iter().map(|r| r.len() as u64).collect();
-            write_rows(&pdir, &counts)?;
+                let (_, _, path, w) = open.as_mut().expect("opened above");
+                w.write_record(rec).map_err(|e| io("write", path, e))?;
+                counts.get_mut(&p).expect("created above")[t] += 1;
+                at += 1;
+                Ok(())
+            })?;
+        }
+        if let Some((_, _, path, w)) = open {
+            finish_csv(w, &path)?;
+        }
+        for (p, c) in &counts {
+            write_rows(&tmp.join(format!("p{p}")), c)?;
         }
         Ok(())
     }
