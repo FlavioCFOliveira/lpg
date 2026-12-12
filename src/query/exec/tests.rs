@@ -103,15 +103,15 @@ mod reference {
 
     use std::collections::BTreeMap;
 
-    use rand::rngs::StdRng;
-    use rand::{RngExt, SeedableRng};
+    use rand::RngExt;
+    use rand::rngs::ChaCha8Rng;
 
     use super::support::rows_in;
     use crate::catalog::DEFAULT_GRAPH_ID;
     use crate::query::exec::Params;
     use crate::storage::engine::Engine;
     use crate::storage::graph::{decode_edge, element_of};
-    use crate::test_support::seed;
+    use crate::test_support::lpg_test;
     use crate::tx::Isolation;
     use crate::tx::tests::db;
     use crate::types::{Value, record, total_cmp};
@@ -302,7 +302,7 @@ mod reference {
         }
     }
 
-    fn gen_pred(rng: &mut StdRng, n: usize, depth: u32) -> Pred {
+    fn gen_pred(rng: &mut ChaCha8Rng, n: usize, depth: u32) -> Pred {
         match if depth == 0 {
             0
         } else {
@@ -327,14 +327,14 @@ mod reference {
         }
     }
 
-    fn gen_query(rng: &mut StdRng) -> Query {
+    fn gen_query(rng: &mut ChaCha8Rng) -> Query {
         let n = rng.random_range(1..=3);
-        let label = |rng: &mut StdRng| [None, Some("A"), Some("B")][rng.random_range(0..3)];
-        let ty = |rng: &mut StdRng| [None, Some("T"), Some("U")][rng.random_range(0..3)];
+        let label = |rng: &mut ChaCha8Rng| [None, Some("A"), Some("B")][rng.random_range(0..3)];
+        let ty = |rng: &mut ChaCha8Rng| [None, Some("T"), Some("U")][rng.random_range(0..3)];
         let optional = rng
             .random_bool(0.25)
             .then(|| (rng.random_range(0..n), ty(rng)));
-        let col = |rng: &mut StdRng| match rng.random_range(0..6) {
+        let col = |rng: &mut ChaCha8Rng| match rng.random_range(0..6) {
             0 if n > 1 => Col::Edge(rng.random_range(0..n - 1)),
             1 if optional.is_some() => Col::Opt,
             _ => Col::Node(rng.random_range(0..n), rng.random_bool(0.5)),
@@ -577,10 +577,10 @@ mod reference {
     }
 
     /// A seeded random graph of integer properties.
-    fn graph(e: &Engine, rng: &mut StdRng) {
+    fn graph(e: &Engine, rng: &mut ChaCha8Rng) {
         let n = rng.random_range(8..16);
         let mut text = String::from("INSERT ");
-        let prop = |rng: &mut StdRng, name: &str| {
+        let prop = |rng: &mut ChaCha8Rng, name: &str| {
             if rng.random_range(0..4) == 0 {
                 String::new()
             } else {
@@ -613,43 +613,43 @@ mod reference {
         super::support::rows(e, &text);
     }
 
-    /// rmp #45: for 5 000 seeded queries over seeded graphs, the results
-    /// equal the reference evaluator's (seed printed).
-    #[test]
-    fn five_thousand_seeded_queries_equal_the_reference_evaluator() {
-        let s = seed();
-        println!("seed {s}");
-        let mut rng = StdRng::seed_from_u64(s);
-        let mut checked = 0;
-        let mut nonempty = 0;
-        for _ in 0..5 {
-            let (_d, e) = db();
-            graph(&e, &mut rng);
-            let (ns, es) = dump(&e);
-            let mut tx = e.begin(Isolation::Serializable).unwrap();
-            for _ in 0..1000 {
-                let q = gen_query(&mut rng);
-                let text = q.text();
-                let got = rows_in(&mut tx, &text, &Params::new())
-                    .unwrap_or_else(|err| panic!("seed {s}: {text}: {err}"));
-                if q.order && q.group.is_none() {
-                    for w in got.windows(2) {
-                        assert!(
-                            crate::query::expr::sort_cmp(&w[0][0], &w[1][0], false).is_le(),
-                            "seed {s}: {text}: not sorted"
-                        );
+    lpg_test! {
+        /// rmp #45: for 5 000 seeded queries over seeded graphs, the results
+        /// equal the reference evaluator's.
+        fn five_thousand_seeded_queries_equal_the_reference_evaluator(ctx) {
+            let s = ctx.seed_text();
+            let mut rng = ctx.stream("queries");
+            let mut checked = 0;
+            let mut nonempty = 0;
+            for _ in 0..5 {
+                let (_d, e) = db();
+                graph(&e, &mut rng);
+                let (ns, es) = dump(&e);
+                let mut tx = e.begin(Isolation::Serializable).unwrap();
+                for _ in 0..1000 {
+                    let q = gen_query(&mut rng);
+                    let text = q.text();
+                    let got = rows_in(&mut tx, &text, &Params::new())
+                        .unwrap_or_else(|err| panic!("seed {s}: {text}: {err}"));
+                    if q.order && q.group.is_none() {
+                        for w in got.windows(2) {
+                            assert!(
+                                crate::query::expr::sort_cmp(&w[0][0], &w[1][0], false).is_le(),
+                                "seed {s}: {text}: not sorted"
+                            );
+                        }
                     }
+                    let want = oracle(&q, &ns, &es);
+                    assert_eq!(sorted(got.clone()), sorted(want), "seed {s}: {text}");
+                    nonempty += usize::from(!got.is_empty());
+                    checked += 1;
                 }
-                let want = oracle(&q, &ns, &es);
-                assert_eq!(sorted(got.clone()), sorted(want), "seed {s}: {text}");
-                nonempty += usize::from(!got.is_empty());
-                checked += 1;
+                tx.commit().unwrap();
             }
-            tx.commit().unwrap();
+            assert_eq!(checked, 5000);
+            // The generated queries are not vacuous.
+            assert!(nonempty > 2500, "{nonempty} non-empty results");
         }
-        assert_eq!(checked, 5000);
-        // The generated queries are not vacuous.
-        assert!(nonempty > 2500, "{nonempty} non-empty results");
     }
 }
 

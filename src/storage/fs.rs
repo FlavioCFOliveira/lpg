@@ -184,7 +184,7 @@ mod tests {
     use std::hint::black_box;
     use std::path::PathBuf;
 
-    use rand::rngs::StdRng;
+    use rand::rngs::ChaCha8Rng;
     use rand::{RngExt, SeedableRng};
 
     use super::*;
@@ -306,7 +306,7 @@ mod tests {
                 file.sync_data().unwrap();
             }
         }
-        let mut rng = StdRng::seed_from_u64(1);
+        let mut rng = ChaCha8Rng::seed_from_u64(1);
         for _ in 0..PAGES {
             let p = rng.random_range(0..PAGES);
             assert_eq!(file.read_at(&mut buf, p * PAGE as u64).unwrap(), PAGE);
@@ -330,7 +330,7 @@ mod tests {
         for p in 0..PAGES {
             file.write_at(&buf, p * PAGE as u64).unwrap();
         }
-        let mut rng = StdRng::seed_from_u64(1);
+        let mut rng = ChaCha8Rng::seed_from_u64(1);
         let offsets: Vec<u64> = (0..n)
             .map(|_| rng.random_range(0..PAGES) * PAGE as u64)
             .collect();

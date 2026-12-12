@@ -2,16 +2,16 @@ use crate::sync::Arc;
 use crate::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::collections::BTreeMap;
 
-use rand::rngs::StdRng;
+use rand::RngExt;
+use rand::rngs::ChaCha8Rng;
 use rand::seq::SliceRandom;
-use rand::{RngExt, SeedableRng};
 
 use super::node::{self, BODY, MAX_INLINE, USABLE};
 use super::*;
 use crate::obs::recording::RecordingSink;
 use crate::storage::engine::Engine;
 use crate::storage::page::PAGE_SIZE;
-use crate::test_support::test_dirs;
+use crate::test_support::{lpg_test, test_dirs};
 
 pub(crate) fn engine(dir: &std::path::Path, cap: u64) -> Engine {
     Engine::create(
@@ -79,7 +79,7 @@ fn tree_stats(r: &crate::storage::check::Report, id: u64) -> &crate::storage::ch
     r.trees.iter().find(|t| t.id == id).expect("tree in report")
 }
 
-fn value_for(rng: &mut StdRng) -> Vec<u8> {
+fn value_for(rng: &mut ChaCha8Rng) -> Vec<u8> {
     let len = if rng.random_range(0..2000) == 0 {
         rng.random_range(MAX_INLINE + 1..4 * node::OVERFLOW_CAP)
     } else {
@@ -89,180 +89,182 @@ fn value_for(rng: &mut StdRng) -> Vec<u8> {
     (0..len).map(|i| b.wrapping_add(i as u8)).collect()
 }
 
-/// AC: 10^6 random puts and deletes; `get` and prefix scans match a
-/// `BTreeMap` model, and the integrity check passes after every 10^4
-/// operations. Three phases (grow, shrink, grow) so that pages are freed
-/// and reused.
-#[test]
-fn a_million_random_puts_and_deletes_match_a_btreemap_model() {
-    const OPS: usize = 1_000_000;
-    const BATCH: usize = 100;
-    let dir = &test_dirs()[0];
-    let e = engine(dir.path(), 64 << 20);
-    let s = e.store();
-    let tree = s.create_tree().unwrap();
-    let mut model = Model::new();
-    let mut rng = StdRng::seed_from_u64(14);
-    let mut keys: Vec<Vec<u8>> = Vec::new();
-    let mut out = Vec::new();
-    let (mut max_free, mut reused_after_peak) = (0u64, false);
-    let mut cursor: Vec<u8> = Vec::new();
-    let mut done = 0;
-    while done < OPS {
-        let put_share = match done {
-            0..400_000 => 75,
-            400_000..750_000 => 20,
-            _ => 65,
-        };
-        let mut batch_keys: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(BATCH);
-        for _ in 0..BATCH {
-            if rng.random_range(0..100) < put_share || keys.is_empty() {
-                let k = adj_key(
-                    rng.random_range(0..3000),
-                    rng.random_range(0..2),
-                    rng.random_range(0..4),
-                    rng.random_range(0..3000),
-                    rng.random_range(0..1 << 20),
-                );
-                batch_keys.push((k, Some(value_for(&mut rng))));
-            } else {
-                // Existing keys: in the shrink phase mostly a contiguous run
-                // from a cursor, which empties whole leaves and subtrees;
-                // otherwise random ones, and sometimes absent ones.
-                let k = if put_share < 50 && rng.random_range(0..4) != 0 {
-                    match model.range(cursor.clone()..).next() {
-                        Some((k, _)) => {
-                            cursor = k.clone();
-                            cursor.push(0);
-                            k.clone()
-                        }
-                        None => {
-                            cursor.clear();
-                            continue;
-                        }
-                    }
-                } else if rng.random_range(0..10) == 0 {
-                    adj_key(rng.random_range(0..3000), 0, 0, 0, 0)
+lpg_test! {
+    /// AC: 10^6 random puts and deletes; `get` and prefix scans match a
+    /// `BTreeMap` model, and the integrity check passes after every 10^4
+    /// operations. Three phases (grow, shrink, grow) so that pages are freed
+    /// and reused.
+    fn a_million_random_puts_and_deletes_match_a_btreemap_model(ctx) {
+        const OPS: usize = 1_000_000;
+        const BATCH: usize = 100;
+        let dir = &test_dirs()[0];
+        let e = engine(dir.path(), 64 << 20);
+        let s = e.store();
+        let tree = s.create_tree().unwrap();
+        let mut model = Model::new();
+        let mut rng = ctx.stream("ops");
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        let mut out = Vec::new();
+        let (mut max_free, mut reused_after_peak) = (0u64, false);
+        let mut cursor: Vec<u8> = Vec::new();
+        let mut done = 0;
+        while done < OPS {
+            let put_share = match done {
+                0..400_000 => 75,
+                400_000..750_000 => 20,
+                _ => 65,
+            };
+            let mut batch_keys: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(BATCH);
+            for _ in 0..BATCH {
+                if rng.random_range(0..100) < put_share || keys.is_empty() {
+                    let k = adj_key(
+                        rng.random_range(0..3000),
+                        rng.random_range(0..2),
+                        rng.random_range(0..4),
+                        rng.random_range(0..3000),
+                        rng.random_range(0..1 << 20),
+                    );
+                    batch_keys.push((k, Some(value_for(&mut rng))));
                 } else {
-                    let i = rng.random_range(0..keys.len());
-                    keys.swap_remove(i)
-                };
-                batch_keys.push((k, None));
+                    // Existing keys: in the shrink phase mostly a contiguous run
+                    // from a cursor, which empties whole leaves and subtrees;
+                    // otherwise random ones, and sometimes absent ones.
+                    let k = if put_share < 50 && rng.random_range(0..4) != 0 {
+                        match model.range(cursor.clone()..).next() {
+                            Some((k, _)) => {
+                                cursor = k.clone();
+                                cursor.push(0);
+                                k.clone()
+                            }
+                            None => {
+                                cursor.clear();
+                                continue;
+                            }
+                        }
+                    } else if rng.random_range(0..10) == 0 {
+                        adj_key(rng.random_range(0..3000), 0, 0, 0, 0)
+                    } else {
+                        let i = rng.random_range(0..keys.len());
+                        keys.swap_remove(i)
+                    };
+                    batch_keys.push((k, None));
+                }
             }
-        }
-        let batch: Vec<Write<'_>> = batch_keys
-            .iter()
-            .map(|(k, v)| Write {
-                tree,
-                key: k,
-                value: v.as_deref(),
-                stamp: 0,
-            })
-            .collect();
-        s.apply(&batch).unwrap();
-        for (k, v) in batch_keys {
-            match v {
-                Some(v) => {
-                    if model.insert(k.clone(), v).is_none() {
-                        keys.push(k);
+            let batch: Vec<Write<'_>> = batch_keys
+                .iter()
+                .map(|(k, v)| Write {
+                    tree,
+                    key: k,
+                    value: v.as_deref(),
+                    stamp: 0,
+                })
+                .collect();
+            s.apply(&batch).unwrap();
+            for (k, v) in batch_keys {
+                match v {
+                    Some(v) => {
+                        if model.insert(k.clone(), v).is_none() {
+                            keys.push(k);
+                        }
+                    }
+                    None => {
+                        model.remove(&k);
                     }
                 }
-                None => {
-                    model.remove(&k);
+            }
+            // `keys` may hold a deleted key twice; resync it with the model.
+            done += BATCH;
+            if done % 1_000 == 0 {
+                cursor = adj_key(rng.random_range(0..3000), 0, 0, 0, 0);
+            }
+            if done % 10_000 == 0 {
+                keys = model.keys().cloned().collect();
+                let r = assert_check_ok(&s);
+                assert_eq!(tree_stats(&r, tree.id()).entries, model.len() as u64);
+                if r.free_pages + r.trunk_pages > max_free {
+                    max_free = r.free_pages + r.trunk_pages;
+                } else if done > 750_000 && r.free_pages + r.trunk_pages < max_free {
+                    reused_after_peak = true;
+                }
+                for _ in 0..200 {
+                    let k = adj_key(
+                        rng.random_range(0..3000),
+                        rng.random_range(0..2),
+                        rng.random_range(0..4),
+                        rng.random_range(0..3000),
+                        0,
+                    );
+                    // A random probe (almost always absent) and a present key.
+                    assert_eq!(s.get(tree, &k, &mut out).unwrap(), model.contains_key(&k));
+                    if let Some(k) = keys.get(rng.random_range(0..keys.len().max(1))) {
+                        assert!(s.get(tree, k, &mut out).unwrap());
+                        assert_eq!(&out, &model[k]);
+                    }
+                }
+                for _ in 0..20 {
+                    let node = rng.random_range(0..3000u64);
+                    let full = adj_key(node, rng.random_range(0..2), rng.random_range(0..4), 0, 0);
+                    for prefix in [&full[..8], &full[..13]] {
+                        assert_eq!(scan(&s, tree, prefix), model_scan(&model, prefix));
+                    }
                 }
             }
         }
-        // `keys` may hold a deleted key twice; resync it with the model.
-        done += BATCH;
-        if done % 1_000 == 0 {
-            cursor = adj_key(rng.random_range(0..3000), 0, 0, 0, 0);
-        }
-        if done % 10_000 == 0 {
-            keys = model.keys().cloned().collect();
-            let r = assert_check_ok(&s);
-            assert_eq!(tree_stats(&r, tree.id()).entries, model.len() as u64);
-            if r.free_pages + r.trunk_pages > max_free {
-                max_free = r.free_pages + r.trunk_pages;
-            } else if done > 750_000 && r.free_pages + r.trunk_pages < max_free {
-                reused_after_peak = true;
-            }
-            for _ in 0..200 {
-                let k = adj_key(
-                    rng.random_range(0..3000),
-                    rng.random_range(0..2),
-                    rng.random_range(0..4),
-                    rng.random_range(0..3000),
-                    0,
-                );
-                // A random probe (almost always absent) and a present key.
-                assert_eq!(s.get(tree, &k, &mut out).unwrap(), model.contains_key(&k));
-                if let Some(k) = keys.get(rng.random_range(0..keys.len().max(1))) {
-                    assert!(s.get(tree, k, &mut out).unwrap());
-                    assert_eq!(&out, &model[k]);
-                }
-            }
-            for _ in 0..20 {
-                let node = rng.random_range(0..3000u64);
-                let full = adj_key(node, rng.random_range(0..2), rng.random_range(0..4), 0, 0);
-                for prefix in [&full[..8], &full[..13]] {
-                    assert_eq!(scan(&s, tree, prefix), model_scan(&model, prefix));
-                }
-            }
-        }
+        assert_eq!(scan(&s, tree, &[]), model_scan(&model, &[]));
+        assert!(max_free > 0, "the shrink phase freed no page");
+        assert!(reused_after_peak, "freed pages were not reused");
     }
-    assert_eq!(scan(&s, tree, &[]), model_scan(&model, &[]));
-    assert!(max_free > 0, "the shrink phase freed no page");
-    assert!(reused_after_peak, "freed pages were not reused");
 }
 
-/// AC: a tree ten times larger than the memory cap reads back intact.
-#[test]
-fn a_tree_ten_times_larger_than_the_cap_reads_back_intact() {
-    const CAP: u64 = 2 << 20;
-    let dir = &test_dirs()[0];
-    let e = engine(dir.path(), CAP);
-    let s = e.store();
-    let tree = s.create_tree().unwrap();
-    let mut rng = StdRng::seed_from_u64(10);
-    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = (0..260_000u64)
-        .map(|i| {
-            let k = adj_key(rng.random_range(0..50_000), 0, 1, rng.random(), i);
-            let v = (0..rng.random_range(0..80))
-                .map(|j| (i as u8).wrapping_add(j))
-                .collect();
-            (k, v)
-        })
-        .collect();
-    // A batch copies each existing page it changes into memory reserved
-    // from the cap (TS-16 step 6, TS-08 page copies), so a batch must touch
-    // fewer pages than the cap holds: 100 random keys change at most about
-    // 100 leaves and their parents, about 0.9 MiB of copies under a 2 MiB
-    // cap. With 500 keys the copies alone need up to 4 MiB, and the batch
-    // fails with `MemoryLimit`, as FR-LIM-007 requires.
-    for chunk in entries.chunks(100) {
-        let batch: Vec<Write<'_>> = chunk
-            .iter()
-            .map(|(k, v)| Write {
-                tree,
-                key: k,
-                value: Some(v),
-                stamp: 0,
+lpg_test! {
+    /// AC: a tree ten times larger than the memory cap reads back intact.
+    fn a_tree_ten_times_larger_than_the_cap_reads_back_intact(ctx) {
+        const CAP: u64 = 2 << 20;
+        let dir = &test_dirs()[0];
+        let e = engine(dir.path(), CAP);
+        let s = e.store();
+        let tree = s.create_tree().unwrap();
+        let mut rng = ctx.stream("entries");
+        let mut entries: Vec<(Vec<u8>, Vec<u8>)> = (0..260_000u64)
+            .map(|i| {
+                let k = adj_key(rng.random_range(0..50_000), 0, 1, rng.random(), i);
+                let v = (0..rng.random_range(0..80))
+                    .map(|j| (i as u8).wrapping_add(j))
+                    .collect();
+                (k, v)
             })
             .collect();
-        s.apply(&batch).unwrap();
+        // A batch copies each existing page it changes into memory reserved
+        // from the cap (TS-16 step 6, TS-08 page copies), so a batch must touch
+        // fewer pages than the cap holds: 100 random keys change at most about
+        // 100 leaves and their parents, about 0.9 MiB of copies under a 2 MiB
+        // cap. With 500 keys the copies alone need up to 4 MiB, and the batch
+        // fails with `MemoryLimit`, as FR-LIM-007 requires.
+        for chunk in entries.chunks(100) {
+            let batch: Vec<Write<'_>> = chunk
+                .iter()
+                .map(|(k, v)| Write {
+                    tree,
+                    key: k,
+                    value: Some(v),
+                    stamp: 0,
+                })
+                .collect();
+            s.apply(&batch).unwrap();
+        }
+        let r = assert_check_ok(&s);
+        let bytes = r.page_count * PAGE_SIZE as u64;
+        assert!(bytes >= 10 * CAP, "tree of {bytes} B is not 10x the cap");
+        entries.shuffle(&mut rng);
+        let mut out = Vec::new();
+        for (k, v) in &entries {
+            assert!(s.get(tree, k, &mut out).unwrap());
+            assert_eq!(&out, v);
+        }
+        entries.sort();
+        assert_eq!(scan(&s, tree, &[]), entries);
+        assert!(e.accountant().peak() <= CAP);
     }
-    let r = assert_check_ok(&s);
-    let bytes = r.page_count * PAGE_SIZE as u64;
-    assert!(bytes >= 10 * CAP, "tree of {bytes} B is not 10x the cap");
-    entries.shuffle(&mut rng);
-    let mut out = Vec::new();
-    for (k, v) in &entries {
-        assert!(s.get(tree, k, &mut out).unwrap());
-        assert_eq!(&out, v);
-    }
-    entries.sort();
-    assert_eq!(scan(&s, tree, &[]), entries);
-    assert!(e.accountant().peak() <= CAP);
 }
 
 /// AC: overflow values round-trip, through replacement and deletion.
@@ -327,56 +329,58 @@ fn overflow_values_round_trip() {
     }
 }
 
-/// AC: keys of 1 024 bytes work, splits included; a longer key is
-/// refused and the batch changes nothing.
-#[test]
-fn keys_at_the_limit_work_and_longer_keys_are_refused() {
-    for dir in test_dirs() {
-        let e = engine(dir.path(), 16 << 20);
-        let s = e.store();
-        let tree = s.create_tree().unwrap();
-        let mut rng = StdRng::seed_from_u64(1024);
-        let mut model = Model::new();
-        for i in 0..300u32 {
-            // Keys share no prefix beyond their first bytes, so delta
-            // encoding saves nothing; values at the inline maximum.
-            let mut k: Vec<u8> = (0..MAX_KEY).map(|_| rng.random()).collect();
-            k[..4].copy_from_slice(&i.to_be_bytes());
-            let v: Vec<u8> = (0..MAX_INLINE).map(|_| rng.random()).collect();
-            put(&s, tree, &k, &v);
-            model.insert(k, v);
+lpg_test! {
+    /// AC: keys of 1 024 bytes work, splits included; a longer key is
+    /// refused and the batch changes nothing.
+    fn keys_at_the_limit_work_and_longer_keys_are_refused(ctx) {
+        for dir in test_dirs() {
+            let e = engine(dir.path(), 16 << 20);
+            let s = e.store();
+            let tree = s.create_tree().unwrap();
+            // The same stream in each directory.
+            let mut rng = ctx.stream("keys");
+            let mut model = Model::new();
+            for i in 0..300u32 {
+                // Keys share no prefix beyond their first bytes, so delta
+                // encoding saves nothing; values at the inline maximum.
+                let mut k: Vec<u8> = (0..MAX_KEY).map(|_| rng.random()).collect();
+                k[..4].copy_from_slice(&i.to_be_bytes());
+                let v: Vec<u8> = (0..MAX_INLINE).map(|_| rng.random()).collect();
+                put(&s, tree, &k, &v);
+                model.insert(k, v);
+            }
+            let r = assert_check_ok(&s);
+            assert!(tree_stats(&r, tree.id()).height >= 2);
+            let mut out = Vec::new();
+            for (k, v) in &model {
+                assert!(s.get(tree, k, &mut out).unwrap());
+                assert_eq!(&out, v);
+            }
+            let long = vec![7u8; MAX_KEY + 1];
+            let before = (e.data().page_count(), s.check().unwrap().trees);
+            let batch = [
+                Write {
+                    tree,
+                    key: b"ok",
+                    value: Some(b"v"),
+                    stamp: 0,
+                },
+                Write {
+                    tree,
+                    key: &long,
+                    value: Some(b"v"),
+                    stamp: 0,
+                },
+            ];
+            assert!(matches!(s.apply(&batch), Err(Error::InvalidArgument(_))));
+            assert!(
+                !s.get(tree, b"ok", &mut out).unwrap(),
+                "batch was partly applied"
+            );
+            assert_eq!((e.data().page_count(), s.check().unwrap().trees), before);
+            assert!(!s.get(tree, &long, &mut out).unwrap());
+            e.check().unwrap();
         }
-        let r = assert_check_ok(&s);
-        assert!(tree_stats(&r, tree.id()).height >= 2);
-        let mut out = Vec::new();
-        for (k, v) in &model {
-            assert!(s.get(tree, k, &mut out).unwrap());
-            assert_eq!(&out, v);
-        }
-        let long = vec![7u8; MAX_KEY + 1];
-        let before = (e.data().page_count(), s.check().unwrap().trees);
-        let batch = [
-            Write {
-                tree,
-                key: b"ok",
-                value: Some(b"v"),
-                stamp: 0,
-            },
-            Write {
-                tree,
-                key: &long,
-                value: Some(b"v"),
-                stamp: 0,
-            },
-        ];
-        assert!(matches!(s.apply(&batch), Err(Error::InvalidArgument(_))));
-        assert!(
-            !s.get(tree, b"ok", &mut out).unwrap(),
-            "batch was partly applied"
-        );
-        assert_eq!((e.data().page_count(), s.check().unwrap().trees), before);
-        assert!(!s.get(tree, &long, &mut out).unwrap());
-        e.check().unwrap();
     }
 }
 
@@ -405,44 +409,45 @@ fn leaf_fills(s: &Store<'_>, tree: Tree) -> Vec<f64> {
     fills
 }
 
-/// AC: when the right-most leaf splits, the left page is left 90 % full;
-/// other splits leave both pages at least half full.
-#[test]
-fn rightmost_split_fills_left_page_to_90_percent_and_others_to_half() {
-    for dir in test_dirs() {
-        let e = engine(dir.path(), 16 << 20);
-        let s = e.store();
-        // Appends: every split is a right-most split.
-        let seq = s.create_tree().unwrap();
-        let v = [5u8; 40];
-        for i in 0..20_000u64 {
-            put(&s, seq, &adj_key(i / 7, 0, 0, i, i), &v);
+lpg_test! {
+    /// AC: when the right-most leaf splits, the left page is left 90 % full;
+    /// other splits leave both pages at least half full.
+    fn rightmost_split_fills_left_page_to_90_percent_and_others_to_half(ctx) {
+        for dir in test_dirs() {
+            let e = engine(dir.path(), 16 << 20);
+            let s = e.store();
+            // Appends: every split is a right-most split.
+            let seq = s.create_tree().unwrap();
+            let v = [5u8; 40];
+            for i in 0..20_000u64 {
+                put(&s, seq, &adj_key(i / 7, 0, 0, i, i), &v);
+            }
+            let fills = leaf_fills(&s, seq);
+            assert!(fills.len() > 20);
+            // One entry is at most 3 + 16 + 1 + 40 bytes here.
+            let entry = 60.0 / USABLE as f64;
+            for (i, f) in fills[..fills.len() - 1].iter().enumerate() {
+                assert!(*f <= 0.90 && *f > 0.90 - entry, "leaf {i}: fill {f:.4}");
+            }
+            // Random order: splits are balanced.
+            let rnd = s.create_tree().unwrap();
+            let mut rng = ctx.stream("random-order");
+            for i in 0..20_000u64 {
+                put(
+                    &s,
+                    rnd,
+                    &adj_key(rng.random_range(0..5000), 0, 0, rng.random(), i),
+                    &v,
+                );
+            }
+            let fills = leaf_fills(&s, rnd);
+            let min = fills[..fills.len() - 1].iter().copied().fold(1.0, f64::min);
+            assert!(min >= 0.5 - entry, "minimum leaf fill {min:.4}");
+            let mean = fills.iter().sum::<f64>() / fills.len() as f64;
+            assert!(mean > 0.6 && mean < 0.8, "mean leaf fill {mean:.4}");
+            assert_check_ok(&s);
+            let _ = BODY;
         }
-        let fills = leaf_fills(&s, seq);
-        assert!(fills.len() > 20);
-        // One entry is at most 3 + 16 + 1 + 40 bytes here.
-        let entry = 60.0 / USABLE as f64;
-        for (i, f) in fills[..fills.len() - 1].iter().enumerate() {
-            assert!(*f <= 0.90 && *f > 0.90 - entry, "leaf {i}: fill {f:.4}");
-        }
-        // Random order: splits are balanced.
-        let rnd = s.create_tree().unwrap();
-        let mut rng = StdRng::seed_from_u64(9);
-        for i in 0..20_000u64 {
-            put(
-                &s,
-                rnd,
-                &adj_key(rng.random_range(0..5000), 0, 0, rng.random(), i),
-                &v,
-            );
-        }
-        let fills = leaf_fills(&s, rnd);
-        let min = fills[..fills.len() - 1].iter().copied().fold(1.0, f64::min);
-        assert!(min >= 0.5 - entry, "minimum leaf fill {min:.4}");
-        let mean = fills.iter().sum::<f64>() / fills.len() as f64;
-        assert!(mean > 0.6 && mean < 0.8, "mean leaf fill {mean:.4}");
-        assert_check_ok(&s);
-        let _ = BODY;
     }
 }
 
@@ -451,132 +456,133 @@ fn stable_value(k: &[u8]) -> Vec<u8> {
     k[k.len() - 4..].repeat(25)
 }
 
-/// AC: readers running during splits (B-link) return every committed key
-/// exactly once. One writer inserts stable keys in random order, causing
-/// leaf, inner and root splits, while inserting and deleting volatile
-/// keys, which empties, frees and reuses pages. Readers check that every
-/// stable key committed before their operation started is found, and that
-/// scans return keys strictly ascending with each committed stable key
-/// exactly once.
-#[test]
-fn concurrent_readers_during_splits_see_every_committed_key_exactly_once() {
-    const STABLE: usize = 60_000;
-    const READERS: usize = 4;
-    let dir = &test_dirs()[0];
-    // A small cap, so pages are also evicted and re-read meanwhile.
-    let e = engine(dir.path(), 4 << 20);
-    let s = e.store();
-    let tree = s.create_tree().unwrap();
-    let mut rng = StdRng::seed_from_u64(77);
-    let mut stable: Vec<Vec<u8>> = (0..STABLE as u64)
-        .map(|i| {
-            let mut k = b"s".to_vec();
-            k.extend_from_slice(&adj_key(rng.random_range(0..2000), 0, 0, rng.random(), i));
-            k
-        })
-        .collect();
-    stable.shuffle(&mut rng);
-    let stable = &stable;
-    let committed = AtomicUsize::new(0);
-    let stop = AtomicBool::new(false);
-    let reads = AtomicUsize::new(0);
-    std::thread::scope(|sc| {
-        for r in 0..READERS {
-            let (committed, stop, reads) = (&committed, &stop, &reads);
-            sc.spawn(move || {
-                let mut rng = StdRng::seed_from_u64(1000 + r as u64);
-                let mut out = Vec::new();
-                while !stop.load(Ordering::Acquire) {
-                    let c = committed.load(Ordering::Acquire);
-                    if c == 0 {
-                        continue;
-                    }
-                    if r % 2 == 0 {
-                        for _ in 0..100 {
-                            let k = &stable[rng.random_range(0..c)];
-                            assert!(s.get(tree, k, &mut out).unwrap(), "committed key missing");
-                            assert_eq!(out, stable_value(k));
+lpg_test! {
+    /// AC: readers running during splits (B-link) return every committed key
+    /// exactly once. One writer inserts stable keys in random order, causing
+    /// leaf, inner and root splits, while inserting and deleting volatile
+    /// keys, which empties, frees and reuses pages. Readers check that every
+    /// stable key committed before their operation started is found, and that
+    /// scans return keys strictly ascending with each committed stable key
+    /// exactly once.
+    fn concurrent_readers_during_splits_see_every_committed_key_exactly_once(ctx) {
+        const STABLE: usize = 60_000;
+        const READERS: usize = 4;
+        let dir = &test_dirs()[0];
+        // A small cap, so pages are also evicted and re-read meanwhile.
+        let e = engine(dir.path(), 4 << 20);
+        let s = e.store();
+        let tree = s.create_tree().unwrap();
+        let mut rng = ctx.stream("stable");
+        let mut stable: Vec<Vec<u8>> = (0..STABLE as u64)
+            .map(|i| {
+                let mut k = b"s".to_vec();
+                k.extend_from_slice(&adj_key(rng.random_range(0..2000), 0, 0, rng.random(), i));
+                k
+            })
+            .collect();
+        stable.shuffle(&mut rng);
+        let stable = &stable;
+        let committed = AtomicUsize::new(0);
+        let stop = AtomicBool::new(false);
+        let reads = AtomicUsize::new(0);
+        std::thread::scope(|sc| {
+            for r in 0..READERS {
+                let (committed, stop, reads) = (&committed, &stop, &reads);
+                let mut rng = ctx.stream(&format!("reader-{r}"));
+                sc.spawn(move || {
+                    let mut out = Vec::new();
+                    while !stop.load(Ordering::Acquire) {
+                        let c = committed.load(Ordering::Acquire);
+                        if c == 0 {
+                            continue;
                         }
-                    } else {
-                        let mut seen: Vec<Vec<u8>> = Vec::with_capacity(c + 1000);
-                        s.scan_prefix(tree, &[], |k, _| {
-                            if let Some(last) = seen.last() {
-                                assert!(k > last.as_slice(), "scan not strictly ascending");
+                        if r % 2 == 0 {
+                            for _ in 0..100 {
+                                let k = &stable[rng.random_range(0..c)];
+                                assert!(s.get(tree, k, &mut out).unwrap(), "committed key missing");
+                                assert_eq!(out, stable_value(k));
                             }
-                            seen.push(k.to_vec());
-                            true
-                        })
-                        .unwrap();
-                        let mut want: Vec<&Vec<u8>> = stable[..c].iter().collect();
-                        want.sort();
-                        let got: Vec<&Vec<u8>> = seen.iter().filter(|k| k[0] == b's').collect();
-                        // Every committed stable key once; later ones may
-                        // also appear.
-                        let mut j = 0;
-                        for w in want {
-                            while j < got.len() && got[j] < w {
-                                j += 1;
+                        } else {
+                            let mut seen: Vec<Vec<u8>> = Vec::with_capacity(c + 1000);
+                            s.scan_prefix(tree, &[], |k, _| {
+                                if let Some(last) = seen.last() {
+                                    assert!(k > last.as_slice(), "scan not strictly ascending");
+                                }
+                                seen.push(k.to_vec());
+                                true
+                            })
+                            .unwrap();
+                            let mut want: Vec<&Vec<u8>> = stable[..c].iter().collect();
+                            want.sort();
+                            let got: Vec<&Vec<u8>> = seen.iter().filter(|k| k[0] == b's').collect();
+                            // Every committed stable key once; later ones may
+                            // also appear.
+                            let mut j = 0;
+                            for w in want {
+                                while j < got.len() && got[j] < w {
+                                    j += 1;
+                                }
+                                assert!(j < got.len() && got[j] == w, "committed key missed by scan");
                             }
-                            assert!(j < got.len() && got[j] == w, "committed key missed by scan");
                         }
+                        reads.fetch_add(1, Ordering::Relaxed);
                     }
-                    reads.fetch_add(1, Ordering::Relaxed);
-                }
-            });
-        }
-        let mut wrng = StdRng::seed_from_u64(78);
-        let mut volatile: Vec<Vec<u8>> = Vec::new();
-        let mut max_listed = 0;
-        for (i, chunk) in stable.chunks(50).enumerate() {
-            let mut keys: Vec<(Vec<u8>, Option<Vec<u8>>)> = chunk
-                .iter()
-                .map(|k| (k.clone(), Some(stable_value(k))))
-                .collect();
-            // Volatile keys: inserted in bursts, then deleted, so leaves
-            // in their range empty and are freed while readers run.
-            if i % 20 < 10 {
-                for _ in 0..60 {
-                    let mut k = b"v".to_vec();
-                    k.extend_from_slice(&wrng.random::<u64>().to_be_bytes());
-                    volatile.push(k.clone());
-                    keys.push((k, Some(vec![1u8; 100])));
-                }
-            } else {
-                for _ in 0..60 {
-                    if let Some(k) = volatile.pop() {
-                        keys.push((k, None));
-                    }
-                }
+                });
             }
-            let batch: Vec<Write<'_>> = keys
-                .iter()
-                .map(|(k, v)| Write {
-                    tree,
-                    key: k,
-                    value: v.as_deref(),
-                    stamp: 0,
-                })
-                .collect();
-            s.apply(&batch).unwrap();
-            committed.store((i + 1) * 50, Ordering::Release);
-            max_listed = max_listed.max(s.lock().free_list().pages().count());
-        }
-        // Reads overlapped the writes, and the writes freed pages.
+            let mut wrng = ctx.stream("volatile");
+            let mut volatile: Vec<Vec<u8>> = Vec::new();
+            let mut max_listed = 0;
+            for (i, chunk) in stable.chunks(50).enumerate() {
+                let mut keys: Vec<(Vec<u8>, Option<Vec<u8>>)> = chunk
+                    .iter()
+                    .map(|k| (k.clone(), Some(stable_value(k))))
+                    .collect();
+                // Volatile keys: inserted in bursts, then deleted, so leaves
+                // in their range empty and are freed while readers run.
+                if i % 20 < 10 {
+                    for _ in 0..60 {
+                        let mut k = b"v".to_vec();
+                        k.extend_from_slice(&wrng.random::<u64>().to_be_bytes());
+                        volatile.push(k.clone());
+                        keys.push((k, Some(vec![1u8; 100])));
+                    }
+                } else {
+                    for _ in 0..60 {
+                        if let Some(k) = volatile.pop() {
+                            keys.push((k, None));
+                        }
+                    }
+                }
+                let batch: Vec<Write<'_>> = keys
+                    .iter()
+                    .map(|(k, v)| Write {
+                        tree,
+                        key: k,
+                        value: v.as_deref(),
+                        stamp: 0,
+                    })
+                    .collect();
+                s.apply(&batch).unwrap();
+                committed.store((i + 1) * 50, Ordering::Release);
+                max_listed = max_listed.max(s.lock().free_list().pages().count());
+            }
+            // Reads overlapped the writes, and the writes freed pages.
+            assert!(
+                reads.load(Ordering::Relaxed) >= 10,
+                "readers did not run during the writes"
+            );
+            assert!(max_listed > 0, "no page was freed while readers ran");
+            while reads.load(Ordering::Relaxed) < 50 {
+                std::thread::yield_now();
+            }
+            stop.store(true, Ordering::Release);
+        });
+        let r = assert_check_ok(&s);
         assert!(
-            reads.load(Ordering::Relaxed) >= 10,
-            "readers did not run during the writes"
+            tree_stats(&r, tree.id()).height >= 3,
+            "no inner split happened"
         );
-        assert!(max_listed > 0, "no page was freed while readers ran");
-        while reads.load(Ordering::Relaxed) < 50 {
-            std::thread::yield_now();
-        }
-        stop.store(true, Ordering::Release);
-    });
-    let r = assert_check_ok(&s);
-    assert!(
-        tree_stats(&r, tree.id()).height >= 3,
-        "no inner split happened"
-    );
+    }
 }
 
 /// #14: the scan keeps its key-space position. After the scan has copied
@@ -1108,124 +1114,125 @@ fn a_reader_moving_right_into_a_split_page_of_an_undone_batch_misses_no_key() {
     assert_check_ok(&s);
 }
 
-/// TS-06 field-delta leaves in a whole tree (rmp #32): a tree created with
-/// [`Keys::Fields`] answers exactly as a tree of prefix leaves for the same
-/// seeded batches of adjacency-key puts and deletes, through leaf splits,
-/// freed leaves and a reopen, and both pass the integrity check.
-#[test]
-fn a_field_delta_tree_answers_like_a_prefix_tree() {
-    use crate::storage::graph::{Adj, adj_key};
-    let seed = crate::test_support::seed();
-    let mut rng = StdRng::seed_from_u64(seed);
-    let dir = test_dirs().remove(0);
-    let e = engine(dir.path(), 16 << 20);
-    let (fields, prefix) = {
-        let s = e.store();
-        let new = [
-            NewTree {
-                id: s.draw_tree_id(),
-                keys: Keys::Fields,
-            },
-            NewTree {
-                id: s.draw_tree_id(),
-                keys: Keys::Prefix,
-            },
-        ];
-        let mut st = s.lock();
-        let t = s.apply_batch_new(&mut st, None, &[], &new).unwrap();
-        (t[0], t[1])
-    };
-    let mut m = Model::new();
-    let key = |rng: &mut StdRng| {
-        adj_key(Adj {
-            node: rng.random_range(0..40),
-            dir: rng.random_range(0..2),
-            ty: rng.random_range(0..3),
-            nbr: rng.random_range(0..400),
-            edge: rng.random_range(0..100_000),
-        })
-        .to_vec()
-    };
-    let compare = |e: &Engine, m: &Model, rng: &mut StdRng| {
-        let s = e.store();
-        let want = model_scan(m, b"");
-        assert!(scan(&s, fields, b"") == want, "seed {seed}");
-        assert!(scan(&s, prefix, b"") == want, "seed {seed}");
-        for _ in 0..8 {
-            let p = rng.random_range(0..40u64).to_be_bytes();
-            assert!(scan(&s, fields, &p) == model_scan(m, &p), "seed {seed}");
-        }
-    };
-    for round in 0..60 {
-        let mut batch: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
-        for _ in 0..200 {
-            let k = if !m.is_empty() && rng.random_range(0..3) == 0 {
-                let n = rng.random_range(0..m.len());
-                m.keys().nth(n).unwrap().clone()
-            } else {
-                key(&mut rng)
-            };
-            // Deletes thin the tree out in later rounds, freeing leaves.
-            let delete = rng.random_range(0..10) < if round < 40 { 2 } else { 8 };
-            batch.retain(|(x, _)| *x != k);
-            batch.push((k, (!delete).then(Vec::new)));
-        }
-        for (k, v) in &batch {
-            match v {
-                Some(v) => m.insert(k.clone(), v.clone()),
-                None => m.remove(k),
-            };
-        }
-        for tree in [fields, prefix] {
-            let writes: Vec<Write<'_>> = batch
-                .iter()
-                .map(|(k, v)| Write {
-                    tree,
-                    key: k,
-                    value: v.as_deref(),
-                    stamp: 0,
-                })
-                .collect();
-            e.store().apply(&writes).unwrap();
-        }
-        if round % 10 == 9 {
-            compare(&e, &m, &mut rng);
-        }
-    }
-    let r = assert_check_ok(&e.store());
-    let (tf, tp) = (tree_stats(&r, fields.id()), tree_stats(&r, prefix.id()));
-    assert!(tf.leaves > 1 && tp.leaves > 1, "precondition: leaves split");
-    // Every leaf of each tree, split ones included, keeps its tree's form.
-    for (tree, want) in [(fields, Keys::Fields), (prefix, Keys::Prefix)] {
-        let mut p = tree.root();
-        loop {
-            let pin = e.pool().fetch(p).unwrap();
-            let g = pin.read().unwrap();
-            if node::level(&g) == 0 {
-                break;
+lpg_test! {
+    /// TS-06 field-delta leaves in a whole tree (rmp #32): a tree created with
+    /// [`Keys::Fields`] answers exactly as a tree of prefix leaves for the same
+    /// seeded batches of adjacency-key puts and deletes, through leaf splits,
+    /// freed leaves and a reopen, and both pass the integrity check.
+    fn a_field_delta_tree_answers_like_a_prefix_tree(ctx) {
+        use crate::storage::graph::{Adj, adj_key};
+        let seed = ctx.seed_text();
+        let mut rng = ctx.stream("batches");
+        let dir = test_dirs().remove(0);
+        let e = engine(dir.path(), 16 << 20);
+        let (fields, prefix) = {
+            let s = e.store();
+            let new = [
+                NewTree {
+                    id: s.draw_tree_id(),
+                    keys: Keys::Fields,
+                },
+                NewTree {
+                    id: s.draw_tree_id(),
+                    keys: Keys::Prefix,
+                },
+            ];
+            let mut st = s.lock();
+            let t = s.apply_batch_new(&mut st, None, &[], &new).unwrap();
+            (t[0], t[1])
+        };
+        let mut m = Model::new();
+        let key = |rng: &mut ChaCha8Rng| {
+            adj_key(Adj {
+                node: rng.random_range(0..40),
+                dir: rng.random_range(0..2),
+                ty: rng.random_range(0..3),
+                nbr: rng.random_range(0..400),
+                edge: rng.random_range(0..100_000),
+            })
+            .to_vec()
+        };
+        let compare = |e: &Engine, m: &Model, rng: &mut ChaCha8Rng| {
+            let s = e.store();
+            let want = model_scan(m, b"");
+            assert!(scan(&s, fields, b"") == want, "seed {seed}");
+            assert!(scan(&s, prefix, b"") == want, "seed {seed}");
+            for _ in 0..8 {
+                let p = rng.random_range(0..40u64).to_be_bytes();
+                assert!(scan(&s, fields, &p) == model_scan(m, &p), "seed {seed}");
             }
-            p = node::leftmost(&g);
+        };
+        for round in 0..60 {
+            let mut batch: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+            for _ in 0..200 {
+                let k = if !m.is_empty() && rng.random_range(0..3) == 0 {
+                    let n = rng.random_range(0..m.len());
+                    m.keys().nth(n).unwrap().clone()
+                } else {
+                    key(&mut rng)
+                };
+                // Deletes thin the tree out in later rounds, freeing leaves.
+                let delete = rng.random_range(0..10) < if round < 40 { 2 } else { 8 };
+                batch.retain(|(x, _)| *x != k);
+                batch.push((k, (!delete).then(Vec::new)));
+            }
+            for (k, v) in &batch {
+                match v {
+                    Some(v) => m.insert(k.clone(), v.clone()),
+                    None => m.remove(k),
+                };
+            }
+            for tree in [fields, prefix] {
+                let writes: Vec<Write<'_>> = batch
+                    .iter()
+                    .map(|(k, v)| Write {
+                        tree,
+                        key: k,
+                        value: v.as_deref(),
+                        stamp: 0,
+                    })
+                    .collect();
+                e.store().apply(&writes).unwrap();
+            }
+            if round % 10 == 9 {
+                compare(&e, &m, &mut rng);
+            }
         }
-        let mut leaves = 0;
-        while p != node::NONE {
-            let pin = e.pool().fetch(p).unwrap();
-            let g = pin.read().unwrap();
-            assert_eq!(node::keys(&g), want, "leaf {p} of tree {}", tree.id());
-            leaves += 1;
-            p = node::right(&g);
+        let r = assert_check_ok(&e.store());
+        let (tf, tp) = (tree_stats(&r, fields.id()), tree_stats(&r, prefix.id()));
+        assert!(tf.leaves > 1 && tp.leaves > 1, "precondition: leaves split");
+        // Every leaf of each tree, split ones included, keeps its tree's form.
+        for (tree, want) in [(fields, Keys::Fields), (prefix, Keys::Prefix)] {
+            let mut p = tree.root();
+            loop {
+                let pin = e.pool().fetch(p).unwrap();
+                let g = pin.read().unwrap();
+                if node::level(&g) == 0 {
+                    break;
+                }
+                p = node::leftmost(&g);
+            }
+            let mut leaves = 0;
+            while p != node::NONE {
+                let pin = e.pool().fetch(p).unwrap();
+                let g = pin.read().unwrap();
+                assert_eq!(node::keys(&g), want, "leaf {p} of tree {}", tree.id());
+                leaves += 1;
+                p = node::right(&g);
+            }
+            assert!(leaves > 1);
         }
-        assert!(leaves > 1);
+        e.close().unwrap();
+        let e = Engine::open(
+            dir.path(),
+            crate::test_support::no_flush(),
+            16 << 20,
+            Arc::new(RecordingSink::default()),
+        )
+        .unwrap();
+        compare(&e, &m, &mut rng);
+        assert_check_ok(&e.store());
     }
-    e.close().unwrap();
-    let e = Engine::open(
-        dir.path(),
-        crate::test_support::no_flush(),
-        16 << 20,
-        Arc::new(RecordingSink::default()),
-    )
-    .unwrap();
-    compare(&e, &m, &mut rng);
-    assert_check_ok(&e.store());
 }
 
 /// rmp #75 and #80, TS-05 Key size (format version 2): a stamped write's

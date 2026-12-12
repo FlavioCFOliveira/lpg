@@ -4,8 +4,8 @@
 
 use std::sync::{Arc, Mutex, mpsc};
 
-use rand::rngs::StdRng;
-use rand::{RngExt, SeedableRng};
+use rand::RngExt;
+use rand::rngs::ChaCha8Rng;
 
 use super::join::{self, Graph as JoinGraph};
 use super::*;
@@ -14,7 +14,7 @@ use crate::index::build::{Hook, Phase};
 use crate::query::exec::tests::support::{rows, rows_in, session};
 use crate::query::exec::{Params, explain};
 use crate::storage::engine::Engine;
-use crate::test_support::seed;
+use crate::test_support::lpg_test;
 use crate::tx::Isolation;
 use crate::tx::tests::db;
 use crate::types::{Point, Srid, Value};
@@ -176,135 +176,134 @@ fn point(x: i64, y: i64) -> Value {
     ))
 }
 
-/// For seeded graphs and queries, results with and without each of the
-/// five index kinds of FR-IDX-001 (single-property, composite, lookup,
-/// range, point) are equal, and each kind's query uses its index.
-#[test]
-fn results_are_equal_with_and_without_each_index_kind() {
-    let s = seed();
-    println!("seed {s}");
-    let mut rng = StdRng::seed_from_u64(s);
-    let (_d, e) = db();
-    let mut tx = e.begin(Isolation::Serializable).unwrap();
-    let mut text = String::from("INSERT ");
-    for i in 0..60 {
-        let label = if rng.random_range(0..3) == 0 {
-            "B"
-        } else {
-            "A"
-        };
-        let x = match rng.random_range(0..10) {
-            0 => "NULL".to_string(),
-            1 => format!("{}e0", rng.random_range(0..5)),
-            _ => rng.random_range(0..5).to_string(),
-        };
-        let (px, py) = (rng.random_range(0..3), rng.random_range(0..3));
-        if i > 0 {
-            text.push_str(", ");
+lpg_test! {
+    /// For seeded graphs and queries, results with and without each of the
+    /// five index kinds of FR-IDX-001 (single-property, composite, lookup,
+    /// range, point) are equal, and each kind's query uses its index.
+    fn results_are_equal_with_and_without_each_index_kind(ctx) {
+        let mut rng = ctx.stream("rng");
+        let (_d, e) = db();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let mut text = String::from("INSERT ");
+        for i in 0..60 {
+            let label = if rng.random_range(0..3) == 0 {
+                "B"
+            } else {
+                "A"
+            };
+            let x = match rng.random_range(0..10) {
+                0 => "NULL".to_string(),
+                1 => format!("{}e0", rng.random_range(0..5)),
+                _ => rng.random_range(0..5).to_string(),
+            };
+            let (px, py) = (rng.random_range(0..3), rng.random_range(0..3));
+            if i > 0 {
+                text.push_str(", ");
+            }
+            text.push_str(&format!(
+                "(n{i}:{label} {{x: {x}, y: {}, loc: $p{px}{py}}})",
+                rng.random_range(0..20)
+            ));
         }
-        text.push_str(&format!(
-            "(n{i}:{label} {{x: {x}, y: {}, loc: $p{px}{py}}})",
-            rng.random_range(0..20)
-        ));
-    }
-    for i in 0..40 {
-        let (a, b) = (rng.random_range(0..60), rng.random_range(0..60));
-        text.push_str(&format!(", (n{a})-[:T {{w: {i}}}]->(n{b})"));
-    }
-    let mut params = Params::new();
-    for px in 0..3 {
-        for py in 0..3 {
-            params.insert(format!("p{px}{py}"), point(px, py));
+        for i in 0..40 {
+            let (a, b) = (rng.random_range(0..60), rng.random_range(0..60));
+            text.push_str(&format!(", (n{a})-[:T {{w: {i}}}]->(n{b})"));
         }
-    }
-    rows_in(&mut tx, &text, &params).unwrap();
-    tx.commit().unwrap();
-    // The queries, each with the operator its index kind should give.
-    let queries: Vec<(&str, &str)> = vec![
-        ("MATCH (n:A) WHERE n.x = $v RETURN n", "single"),
-        ("MATCH (n:A {x: $v, y: $w}) RETURN n", "composite"),
-        ("MATCH (n:B) RETURN n", "lookup"),
-        (
-            "MATCH (n:A) WHERE n.y > $lo AND n.y <= $hi RETURN n",
-            "range",
-        ),
-        ("MATCH (n:A) WHERE n.loc = $pt RETURN n", "point"),
-        (
-            "MATCH (n:A)-[t:T]->(m) WHERE n.x = $v RETURN n, t.w AS w, m",
-            "single",
-        ),
-        (
-            "MATCH (n:A)-[t:T]->(m:A) WHERE n.x >= $v AND m.y < $hi RETURN t",
-            "-",
-        ),
-    ];
-    let mut cases = Vec::new();
-    for _ in 0..6 {
-        let mut p = Params::new();
-        p.insert("v".into(), Value::Int(rng.random_range(0..5)));
-        p.insert("w".into(), Value::Int(rng.random_range(0..20)));
-        let lo = rng.random_range(0..20);
-        p.insert("lo".into(), Value::Int(lo));
-        p.insert("hi".into(), Value::Int(lo + rng.random_range(0..8)));
-        p.insert(
-            "pt".into(),
-            point(rng.random_range(0..3), rng.random_range(0..3)),
-        );
-        cases.push(p);
-    }
-    let run_all = |e: &Engine| -> Vec<Vec<Vec<Value>>> {
-        let mut out = Vec::new();
-        for (q, _) in &queries {
-            for p in &cases {
-                let mut tx = e.begin(Isolation::Serializable).unwrap();
-                let mut p = p.clone();
-                p.retain(|k, _| q.contains(&format!("${k}")));
-                out.push(sorted(
-                    rows_in(&mut tx, q, &p).unwrap_or_else(|err| panic!("{q}: {err}")),
-                ));
-                tx.commit().unwrap();
+        let mut params = Params::new();
+        for px in 0..3 {
+            for py in 0..3 {
+                params.insert(format!("p{px}{py}"), point(px, py));
             }
         }
-        out
-    };
-    let base = run_all(&e);
-    assert!(base.iter().any(|r| !r.is_empty()));
-    let kinds: [(&str, SchemaKind, &str, &[&str], &str); 5] = [
-        ("single", SchemaKind::Range, "A", &["x"], "NodeIndexSeek"),
-        (
-            "composite",
-            SchemaKind::Range,
-            "A",
-            &["x", "y"],
-            "NodeIndexSeek",
-        ),
-        ("lookup", SchemaKind::Lookup, "B", &[], "NodeByLabelScan"),
-        (
-            "range",
-            SchemaKind::Range,
-            "A",
-            &["y"],
-            "NodeIndexSeekByRange",
-        ),
-        ("point", SchemaKind::Point, "A", &["loc"], "NodeIndexSeek"),
-    ];
-    for (name, kind, label, props, op) in kinds {
-        let id = index(&e, kind, label, props);
-        assert_eq!(run_all(&e), base, "results with the {name} index");
-        let (q, _) = queries.iter().find(|(_, k)| *k == name).unwrap();
-        let mut p = cases[0].clone();
-        p.retain(|k, _| q.contains(&format!("${k}")));
-        let d = plan_of(&e, q, &p);
-        let used = nodes(&d).into_iter().any(|n| {
-            n.name == op
-                && (kind == SchemaKind::Lookup || n.details.contains(&format!("index #{id}")))
-        });
-        assert!(used, "{name}: {d:#?}");
+        rows_in(&mut tx, &text, &params).unwrap();
+        tx.commit().unwrap();
+        // The queries, each with the operator its index kind should give.
+        let queries: Vec<(&str, &str)> = vec![
+            ("MATCH (n:A) WHERE n.x = $v RETURN n", "single"),
+            ("MATCH (n:A {x: $v, y: $w}) RETURN n", "composite"),
+            ("MATCH (n:B) RETURN n", "lookup"),
+            (
+                "MATCH (n:A) WHERE n.y > $lo AND n.y <= $hi RETURN n",
+                "range",
+            ),
+            ("MATCH (n:A) WHERE n.loc = $pt RETURN n", "point"),
+            (
+                "MATCH (n:A)-[t:T]->(m) WHERE n.x = $v RETURN n, t.w AS w, m",
+                "single",
+            ),
+            (
+                "MATCH (n:A)-[t:T]->(m:A) WHERE n.x >= $v AND m.y < $hi RETURN t",
+                "-",
+            ),
+        ];
+        let mut cases = Vec::new();
+        for _ in 0..6 {
+            let mut p = Params::new();
+            p.insert("v".into(), Value::Int(rng.random_range(0..5)));
+            p.insert("w".into(), Value::Int(rng.random_range(0..20)));
+            let lo = rng.random_range(0..20);
+            p.insert("lo".into(), Value::Int(lo));
+            p.insert("hi".into(), Value::Int(lo + rng.random_range(0..8)));
+            p.insert(
+                "pt".into(),
+                point(rng.random_range(0..3), rng.random_range(0..3)),
+            );
+            cases.push(p);
+        }
+        let run_all = |e: &Engine| -> Vec<Vec<Vec<Value>>> {
+            let mut out = Vec::new();
+            for (q, _) in &queries {
+                for p in &cases {
+                    let mut tx = e.begin(Isolation::Serializable).unwrap();
+                    let mut p = p.clone();
+                    p.retain(|k, _| q.contains(&format!("${k}")));
+                    out.push(sorted(
+                        rows_in(&mut tx, q, &p).unwrap_or_else(|err| panic!("{q}: {err}")),
+                    ));
+                    tx.commit().unwrap();
+                }
+            }
+            out
+        };
+        let base = run_all(&e);
+        assert!(base.iter().any(|r| !r.is_empty()));
+        let kinds: [(&str, SchemaKind, &str, &[&str], &str); 5] = [
+            ("single", SchemaKind::Range, "A", &["x"], "NodeIndexSeek"),
+            (
+                "composite",
+                SchemaKind::Range,
+                "A",
+                &["x", "y"],
+                "NodeIndexSeek",
+            ),
+            ("lookup", SchemaKind::Lookup, "B", &[], "NodeByLabelScan"),
+            (
+                "range",
+                SchemaKind::Range,
+                "A",
+                &["y"],
+                "NodeIndexSeekByRange",
+            ),
+            ("point", SchemaKind::Point, "A", &["loc"], "NodeIndexSeek"),
+        ];
+        for (name, kind, label, props, op) in kinds {
+            let id = index(&e, kind, label, props);
+            assert_eq!(run_all(&e), base, "results with the {name} index");
+            let (q, _) = queries.iter().find(|(_, k)| *k == name).unwrap();
+            let mut p = cases[0].clone();
+            p.retain(|k, _| q.contains(&format!("${k}")));
+            let d = plan_of(&e, q, &p);
+            let used = nodes(&d).into_iter().any(|n| {
+                n.name == op
+                    && (kind == SchemaKind::Lookup || n.details.contains(&format!("index #{id}")))
+            });
+            assert!(used, "{name}: {d:#?}");
+        }
     }
 }
 
 /// Random connected components of `k` edges.
-fn component(rng: &mut StdRng, k: usize) -> JoinGraph {
+fn component(rng: &mut ChaCha8Rng, k: usize) -> JoinGraph {
     let n = rng.random_range(2..=k + 1);
     let mut edges = Vec::new();
     // A random tree over the n nodes, then extra edges up to k.
@@ -360,58 +359,53 @@ fn brute_min(g: &JoinGraph) -> f64 {
     best
 }
 
-/// TS-20: for 2 to 7 expansions the chosen order has the minimum cost of
-/// every order; at 8 the greedy path is taken.
-#[test]
-fn join_order_is_exact_up_to_seven_expansions_and_greedy_at_eight() {
-    let s = seed();
-    println!("seed {s}");
-    let mut rng = StdRng::seed_from_u64(s);
-    for k in 2..=7 {
-        for _ in 0..4 {
-            let g = component(&mut rng, k);
-            assert_eq!(g.edges.len(), k);
-            let o = join::order(&g);
-            assert_eq!(o.steps.len(), k);
-            let want = brute_min(&g);
-            assert!(
-                (o.cost - want).abs() <= want * 1e-9,
-                "k = {k}: chosen {} vs minimum {want}",
-                o.cost
-            );
-            let edges: Vec<usize> = o.steps.iter().map(|s| s.edge).collect();
-            assert_eq!(g.cost_of(o.start, &edges), Some(o.cost));
+lpg_test! {
+    /// TS-20: for 2 to 7 expansions the chosen order has the minimum cost of
+    /// every order; at 8 the greedy path is taken.
+    fn join_order_is_exact_up_to_seven_expansions_and_greedy_at_eight(ctx) {
+        // The counter is process-wide: the plans of this run are counted
+        // from its value at the start, so that iterations
+        // (`LPG_TEST_ITERS`) in one process see only their own.
+        let greedy = || join::GREEDY_PLANS.load(std::sync::atomic::Ordering::Relaxed);
+        let start = greedy();
+        let mut rng = ctx.stream("rng");
+        for k in 2..=7 {
+            for _ in 0..4 {
+                let g = component(&mut rng, k);
+                assert_eq!(g.edges.len(), k);
+                let o = join::order(&g);
+                assert_eq!(o.steps.len(), k);
+                let want = brute_min(&g);
+                assert!(
+                    (o.cost - want).abs() <= want * 1e-9,
+                    "k = {k}: chosen {} vs minimum {want}",
+                    o.cost
+                );
+                let edges: Vec<usize> = o.steps.iter().map(|s| s.edge).collect();
+                assert_eq!(g.cost_of(o.start, &edges), Some(o.cost));
+            }
         }
+        assert_eq!(greedy() - start, 0);
+        let g = component(&mut rng, 8);
+        let o = join::order(&g);
+        assert_eq!(o.steps.len(), 8);
+        assert_eq!(greedy() - start, 1);
+        // Through the planner: a pattern of 8 expansions.
+        let (_d, e) = db();
+        let d = plan_of(
+            &e,
+            "MATCH (a)-[]->(b)-[]->(c)-[]->(d)-[]->(e)-[]->(f)-[]->(g)-[]->(h)-[]->(i) RETURN a",
+            &Params::new(),
+        );
+        assert_eq!(
+            nodes(&d)
+                .iter()
+                .filter(|n| n.name.starts_with("Expand"))
+                .count(),
+            8
+        );
+        assert_eq!(greedy() - start, 2);
     }
-    assert_eq!(
-        join::GREEDY_PLANS.load(std::sync::atomic::Ordering::Relaxed),
-        0
-    );
-    let g = component(&mut rng, 8);
-    let o = join::order(&g);
-    assert_eq!(o.steps.len(), 8);
-    assert_eq!(
-        join::GREEDY_PLANS.load(std::sync::atomic::Ordering::Relaxed),
-        1
-    );
-    // Through the planner: a pattern of 8 expansions.
-    let (_d, e) = db();
-    let d = plan_of(
-        &e,
-        "MATCH (a)-[]->(b)-[]->(c)-[]->(d)-[]->(e)-[]->(f)-[]->(g)-[]->(h)-[]->(i) RETURN a",
-        &Params::new(),
-    );
-    assert_eq!(
-        nodes(&d)
-            .iter()
-            .filter(|n| n.name.starts_with("Expand"))
-            .count(),
-        8
-    );
-    assert_eq!(
-        join::GREEDY_PLANS.load(std::sync::atomic::Ordering::Relaxed),
-        2
-    );
 }
 
 /// Estimates read the statistics: after inserting 1 000 `L` nodes, the

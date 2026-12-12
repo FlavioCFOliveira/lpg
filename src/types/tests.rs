@@ -5,14 +5,14 @@ use std::cmp::Ordering;
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::{Offset, TimeZone};
 use jiff::{Timestamp, Zoned};
-use rand::rngs::{ChaCha8Rng, StdRng};
-use rand::{RngExt, SeedableRng};
+use rand::RngExt;
+use rand::rngs::ChaCha8Rng;
 
 use super::spatial::{self, Point, Srid, distance};
 use super::{DayToSecond, Value, ZonedDateTime, ZonedTime, key, record, temporal, total_cmp};
 use crate::sync::Arc;
 use crate::test_support::r#gen::values::random_value;
-use crate::test_support::seed;
+use crate::test_support::lpg_test;
 
 fn zoned(text: &str) -> Value {
     Value::ZonedDateTime(Box::new(ZonedDateTime::new(text.parse::<Zoned>().unwrap())))
@@ -190,20 +190,20 @@ fn a_fractional_instant_before_1970_round_trips_through_the_record_encoding() {
     assert!(record::decode(&bad).is_none());
 }
 
-/// Seeded random values round-trip through the record encoding: decoding
-/// succeeds and re-encoding gives the same bytes (TS-21). The seed is
-/// printed; `LPG_SEED` overrides it.
-#[test]
-fn random_values_round_trip_through_the_record_encoding() {
-    let mut rng = ChaCha8Rng::seed_from_u64(seed());
-    for _ in 0..20_000 {
-        let v = random_value(&mut rng, 0);
-        let mut b = Vec::new();
-        record::encode(&[], &[(1, v.clone())], &mut b).unwrap();
-        let (_, p) = record::decode(&b).unwrap_or_else(|| panic!("{v:?} does not decode"));
-        let mut again = Vec::new();
-        record::encode(&[], &p, &mut again).unwrap();
-        assert_eq!(again, b, "{v:?}");
+lpg_test! {
+    /// Seeded random values round-trip through the record encoding: decoding
+    /// succeeds and re-encoding gives the same bytes (TS-21).
+    fn random_values_round_trip_through_the_record_encoding(ctx) {
+        let mut rng = ctx.stream("values");
+        for _ in 0..20_000 {
+            let v = random_value(&mut rng, 0);
+            let mut b = Vec::new();
+            record::encode(&[], &[(1, v.clone())], &mut b).unwrap();
+            let (_, p) = record::decode(&b).unwrap_or_else(|| panic!("{v:?} does not decode"));
+            let mut again = Vec::new();
+            record::encode(&[], &p, &mut again).unwrap();
+            assert_eq!(again, b, "{v:?}");
+        }
     }
 }
 
@@ -224,36 +224,37 @@ fn payloads_take_their_minimum_width() {
     assert_eq!(size(Value::Bool(true)), 2);
 }
 
-/// A reserved tag (BR-GQL-002), and truncated or malformed bytes, are
-/// format errors, never a panic.
-#[test]
-fn reserved_tags_and_malformed_records_are_rejected() {
-    for tag in record::RESERVED {
-        assert!(record::decode(&[0, tag << 3, 1, 0]).is_none(), "tag {tag}");
-    }
-    let mut b = Vec::new();
-    record::encode(
-        &[1, 2],
-        &[(3, Value::string("abc")), (9, Value::Int(70_000))],
-        &mut b,
-    )
-    .unwrap();
-    for n in 0..b.len() {
-        if n == 0 {
-            continue;
+lpg_test! {
+    /// A reserved tag (BR-GQL-002), and truncated or malformed bytes, are
+    /// format errors, never a panic.
+    fn reserved_tags_and_malformed_records_are_rejected(ctx) {
+        for tag in record::RESERVED {
+            assert!(record::decode(&[0, tag << 3, 1, 0]).is_none(), "tag {tag}");
         }
-        // Every proper prefix that ends inside a field fails.
-        let r = record::decode(&b[..n]);
-        assert!(
-            r.is_none() || r.as_ref().is_some_and(|(_, p)| p.len() < 2),
-            "{n}"
-        );
-    }
-    let mut rng = StdRng::seed_from_u64(seed());
-    for _ in 0..20_000 {
-        let n = rng.random_range(0..24);
-        let junk: Vec<u8> = (0..n).map(|_| rng.random()).collect();
-        let _ = record::decode(&junk);
+        let mut b = Vec::new();
+        record::encode(
+            &[1, 2],
+            &[(3, Value::string("abc")), (9, Value::Int(70_000))],
+            &mut b,
+        )
+        .unwrap();
+        for n in 0..b.len() {
+            if n == 0 {
+                continue;
+            }
+            // Every proper prefix that ends inside a field fails.
+            let r = record::decode(&b[..n]);
+            assert!(
+                r.is_none() || r.as_ref().is_some_and(|(_, p)| p.len() < 2),
+                "{n}"
+            );
+        }
+        let mut rng = ctx.stream("values");
+        for _ in 0..20_000 {
+            let n = rng.random_range(0..24);
+            let junk: Vec<u8> = (0..n).map(|_| rng.random()).collect();
+            let _ = record::decode(&junk);
+        }
     }
 }
 
@@ -353,59 +354,59 @@ fn enc(v: &Value) -> Vec<u8> {
     b
 }
 
-/// The byte order of the key encoding equals the approved total order
-/// ([`total_cmp`]) for 200 000 seeded pairs within and across groups, and
-/// for 100 000 composite keys of two or three values (TS-21, BR-GQL-002).
-/// The seed is printed; `LPG_SEED` overrides it.
-#[test]
-fn key_bytes_sort_in_the_approved_order() {
-    let mut rng = ChaCha8Rng::seed_from_u64(seed());
-    let mut same_group = 0;
-    for i in 0..200_000 {
-        let a = random_value(&mut rng, 0);
-        let b = if i % 2 == 0 {
-            // Same group more often.
-            let mut b = random_value(&mut rng, 0);
-            for _ in 0..64 {
-                if b.group() == a.group() {
-                    break;
+lpg_test! {
+    /// The byte order of the key encoding equals the approved total order
+    /// ([`total_cmp`]) for 200 000 seeded pairs within and across groups, and
+    /// for 100 000 composite keys of two or three values (TS-21, BR-GQL-002).
+    fn key_bytes_sort_in_the_approved_order(ctx) {
+        let mut rng = ctx.stream("values");
+        let mut same_group = 0;
+        for i in 0..200_000 {
+            let a = random_value(&mut rng, 0);
+            let b = if i % 2 == 0 {
+                // Same group more often.
+                let mut b = random_value(&mut rng, 0);
+                for _ in 0..64 {
+                    if b.group() == a.group() {
+                        break;
+                    }
+                    b = random_value(&mut rng, 0);
                 }
-                b = random_value(&mut rng, 0);
-            }
-            b
-        } else {
-            random_value(&mut rng, 0)
-        };
-        same_group += usize::from(a.group() == b.group());
-        let want = total_cmp(&a, &b);
-        assert_eq!(total_cmp(&b, &a), want.reverse(), "{a:?} {b:?}");
-        assert_eq!(enc(&a).cmp(&enc(&b)), want, "{a:?} vs {b:?}");
-    }
-    assert!(same_group > 80_000, "{same_group} pairs in one group");
-    for _ in 0..100_000 {
-        let n = rng.random_range(2..=3);
-        let a: Vec<Value> = (0..n).map(|_| random_value(&mut rng, 1)).collect();
-        let b: Vec<Value> = a
-            .iter()
-            .map(|v| {
-                if rng.random_range(0..3) == 0 {
-                    random_value(&mut rng, 1)
-                } else {
-                    v.clone()
-                }
-            })
-            .collect();
-        let want = a
-            .iter()
-            .zip(&b)
-            .map(|(x, y)| total_cmp(x, y))
-            .find(|o| *o != Ordering::Equal)
-            .unwrap_or(Ordering::Equal);
-        assert_eq!(
-            key::encode_all(&a).cmp(&key::encode_all(&b)),
-            want,
-            "{a:?} vs {b:?}"
-        );
+                b
+            } else {
+                random_value(&mut rng, 0)
+            };
+            same_group += usize::from(a.group() == b.group());
+            let want = total_cmp(&a, &b);
+            assert_eq!(total_cmp(&b, &a), want.reverse(), "{a:?} {b:?}");
+            assert_eq!(enc(&a).cmp(&enc(&b)), want, "{a:?} vs {b:?}");
+        }
+        assert!(same_group > 80_000, "{same_group} pairs in one group");
+        for _ in 0..100_000 {
+            let n = rng.random_range(2..=3);
+            let a: Vec<Value> = (0..n).map(|_| random_value(&mut rng, 1)).collect();
+            let b: Vec<Value> = a
+                .iter()
+                .map(|v| {
+                    if rng.random_range(0..3) == 0 {
+                        random_value(&mut rng, 1)
+                    } else {
+                        v.clone()
+                    }
+                })
+                .collect();
+            let want = a
+                .iter()
+                .zip(&b)
+                .map(|(x, y)| total_cmp(x, y))
+                .find(|o| *o != Ordering::Equal)
+                .unwrap_or(Ordering::Equal);
+            assert_eq!(
+                key::encode_all(&a).cmp(&key::encode_all(&b)),
+                want,
+                "{a:?} vs {b:?}"
+            );
+        }
     }
 }
 
@@ -620,82 +621,84 @@ fn a_stored_zone_the_host_cannot_apply_keeps_its_name_and_offset() {
     assert_eq!(p[0].1, orig);
 }
 
-/// The Hilbert encoding is a bijection on small grids in 2D and 3D, and a
-/// Hilbert curve: consecutive indices are neighbouring cells. Random
-/// cells round-trip at the production widths, 30 and 20 bits per axis.
-#[test]
-fn hilbert_keys_are_a_bijection_along_a_continuous_curve() {
-    for (dims, bits) in [(2usize, 4u32), (3, 3), (2, 1), (3, 1)] {
-        let n = 1u64 << (dims as u32 * bits);
-        let mut seen = vec![false; n as usize];
-        let mut prev: Option<Vec<u32>> = None;
-        for h in 0..n {
-            let c = spatial::decode(h, dims, bits);
-            assert!(c.iter().all(|&x| x < 1 << bits));
-            assert_eq!(spatial::encode(&c, bits), h);
-            let flat = c.iter().fold(0u64, |acc, &x| (acc << bits) | u64::from(x));
-            assert!(!seen[flat as usize], "{c:?} twice");
-            seen[flat as usize] = true;
-            if let Some(p) = &prev {
-                let step: u32 = p.iter().zip(&c).map(|(a, b)| a.abs_diff(*b)).sum();
-                assert_eq!(step, 1, "{p:?} -> {c:?} at {h}");
+lpg_test! {
+    /// The Hilbert encoding is a bijection on small grids in 2D and 3D, and a
+    /// Hilbert curve: consecutive indices are neighbouring cells. Random
+    /// cells round-trip at the production widths, 30 and 20 bits per axis.
+    fn hilbert_keys_are_a_bijection_along_a_continuous_curve(ctx) {
+        for (dims, bits) in [(2usize, 4u32), (3, 3), (2, 1), (3, 1)] {
+            let n = 1u64 << (dims as u32 * bits);
+            let mut seen = vec![false; n as usize];
+            let mut prev: Option<Vec<u32>> = None;
+            for h in 0..n {
+                let c = spatial::decode(h, dims, bits);
+                assert!(c.iter().all(|&x| x < 1 << bits));
+                assert_eq!(spatial::encode(&c, bits), h);
+                let flat = c.iter().fold(0u64, |acc, &x| (acc << bits) | u64::from(x));
+                assert!(!seen[flat as usize], "{c:?} twice");
+                seen[flat as usize] = true;
+                if let Some(p) = &prev {
+                    let step: u32 = p.iter().zip(&c).map(|(a, b)| a.abs_diff(*b)).sum();
+                    assert_eq!(step, 1, "{p:?} -> {c:?} at {h}");
+                }
+                prev = Some(c);
             }
-            prev = Some(c);
+            assert!(seen.iter().all(|&s| s));
         }
-        assert!(seen.iter().all(|&s| s));
-    }
-    let mut rng = StdRng::seed_from_u64(seed());
-    for (dims, bits) in [(2usize, 30u32), (3, 20)] {
-        for _ in 0..10_000 {
-            let c: Vec<u32> = (0..dims).map(|_| rng.random_range(0..1 << bits)).collect();
-            let h = spatial::encode(&c, bits);
-            assert!(h < 1 << 60);
-            assert_eq!(spatial::decode(h, dims, bits), c);
+        let mut rng = ctx.stream("values");
+        for (dims, bits) in [(2usize, 30u32), (3, 20)] {
+            for _ in 0..10_000 {
+                let c: Vec<u32> = (0..dims).map(|_| rng.random_range(0..1 << bits)).collect();
+                let h = spatial::encode(&c, bits);
+                assert!(h < 1 << 60);
+                assert_eq!(spatial::decode(h, dims, bits), c);
+            }
         }
     }
 }
 
-/// For seeded boxes, the decomposed key ranges contain the key of every
-/// grid cell inside the box (checked by brute force), with an ample and
-/// a tight budget of ranges; the ranges are sorted and disjoint.
-#[test]
-fn box_ranges_cover_every_cell_of_the_box() {
-    let mut rng = StdRng::seed_from_u64(seed());
-    for (dims, bits) in [(2usize, 5u32), (3, 4)] {
-        for trial in 0..300 {
-            let side = 1u32 << bits;
-            let (mut lo, mut hi) = (Vec::new(), Vec::new());
-            for _ in 0..dims {
-                let a = rng.random_range(0..side);
-                let b = rng.random_range(0..side);
-                lo.push(a.min(b));
-                hi.push(a.max(b));
-            }
-            let budget = if trial % 2 == 0 { 64 } else { 4 };
-            let r = spatial::ranges(&lo, &hi, bits, budget);
-            assert!(r.windows(2).all(|w| w[0].1 < w[1].0), "{r:?}");
-            let total = 1u64 << (dims as u32 * bits);
-            let mut covered = 0u64;
-            for h in 0..total {
-                let c = spatial::decode(h, dims, bits);
-                let inside = (0..dims).all(|i| lo[i] <= c[i] && c[i] <= hi[i]);
-                let hit = r.iter().any(|&(a, b)| a <= h && h <= b);
-                if inside {
-                    assert!(hit, "cell {c:?} key {h} outside {r:?}");
+lpg_test! {
+    /// For seeded boxes, the decomposed key ranges contain the key of every
+    /// grid cell inside the box (checked by brute force), with an ample and
+    /// a tight budget of ranges; the ranges are sorted and disjoint.
+    fn box_ranges_cover_every_cell_of_the_box(ctx) {
+        let mut rng = ctx.stream("values");
+        for (dims, bits) in [(2usize, 5u32), (3, 4)] {
+            for trial in 0..300 {
+                let side = 1u32 << bits;
+                let (mut lo, mut hi) = (Vec::new(), Vec::new());
+                for _ in 0..dims {
+                    let a = rng.random_range(0..side);
+                    let b = rng.random_range(0..side);
+                    lo.push(a.min(b));
+                    hi.push(a.max(b));
                 }
-                covered += u64::from(hit);
+                let budget = if trial % 2 == 0 { 64 } else { 4 };
+                let r = spatial::ranges(&lo, &hi, bits, budget);
+                assert!(r.windows(2).all(|w| w[0].1 < w[1].0), "{r:?}");
+                let total = 1u64 << (dims as u32 * bits);
+                let mut covered = 0u64;
+                for h in 0..total {
+                    let c = spatial::decode(h, dims, bits);
+                    let inside = (0..dims).all(|i| lo[i] <= c[i] && c[i] <= hi[i]);
+                    let hit = r.iter().any(|&(a, b)| a <= h && h <= b);
+                    if inside {
+                        assert!(hit, "cell {c:?} key {h} outside {r:?}");
+                    }
+                    covered += u64::from(hit);
+                }
+                let cells: u64 = (0..dims).map(|i| u64::from(hi[i] - lo[i] + 1)).product();
+                assert!(covered >= cells);
             }
-            let cells: u64 = (0..dims).map(|i| u64::from(hi[i] - lo[i] + 1)).product();
-            assert!(covered >= cells);
         }
+        // Points: a box between two WGS-84 points holds the key of a point
+        // inside it; coordinates outside the extents clamp to the edge.
+        let p = |c: &[f64]| Point::new(Srid::Wgs84_2D, c).unwrap();
+        let r = spatial::box_ranges(&p(&[-10.0, 38.0]), &p(&[-8.0, 42.0])).unwrap();
+        let k = spatial::key(&p(&[-9.1393, 38.7223]));
+        assert!(r.iter().any(|&(a, b)| a <= k && k <= b));
+        assert_eq!(spatial::cells(&p(&[500.0, -100.0])), vec![(1 << 30) - 1, 0]);
     }
-    // Points: a box between two WGS-84 points holds the key of a point
-    // inside it; coordinates outside the extents clamp to the edge.
-    let p = |c: &[f64]| Point::new(Srid::Wgs84_2D, c).unwrap();
-    let r = spatial::box_ranges(&p(&[-10.0, 38.0]), &p(&[-8.0, 42.0])).unwrap();
-    let k = spatial::key(&p(&[-9.1393, 38.7223]));
-    assert!(r.iter().any(|&(a, b)| a <= k && k <= b));
-    assert_eq!(spatial::cells(&p(&[500.0, -100.0])), vec![(1 << 30) - 1, 0]);
 }
 
 /// FR-TYPE-007: the offset `jiff` gives for a zone, from the operating
@@ -842,7 +845,7 @@ fn bits_eq(a: &Value, b: &Value) -> bool {
 }
 
 /// A value with extreme fields, in and out of the record domain.
-fn extreme_value(rng: &mut StdRng, depth: u32) -> Value {
+fn extreme_value(rng: &mut ChaCha8Rng, depth: u32) -> Value {
     let floats = [
         0.0,
         -0.0,
@@ -867,7 +870,7 @@ fn extreme_value(rng: &mut StdRng, depth: u32) -> Value {
         19_800,
     ];
     let nanos = [0, 1, 999_999_999, 1_000_000_000, u32::MAX];
-    let pick = |rng: &mut StdRng, n: usize| rng.random_range(0..n);
+    let pick = |rng: &mut ChaCha8Rng, n: usize| rng.random_range(0..n);
     match rng.random_range(0..9) {
         0 => Value::Int(ints[pick(rng, ints.len())]),
         1 => Value::Float(floats[pick(rng, floats.len())]),
@@ -913,27 +916,28 @@ fn in_domain(v: &Value) -> bool {
     }
 }
 
-/// The record encoder and decoder accept the same domain (audit L1): every
-/// value the encoder accepts decodes back bit-identically and re-encodes to
-/// the same bytes, and the encoder rejects exactly the values outside the
-/// domain. The seed is printed; `LPG_SEED` overrides it.
-#[test]
-fn the_record_encoder_accepts_exactly_what_the_decoder_accepts() {
-    let mut rng = StdRng::seed_from_u64(seed());
-    for _ in 0..20_000 {
-        let v = extreme_value(&mut rng, 0);
-        let mut b = Vec::new();
-        let encoded = record::encode(&[], &[(1, v.clone())], &mut b);
-        assert_eq!(encoded.is_ok(), in_domain(&v), "{v:?}");
-        if encoded.is_err() {
-            assert_eq!(encoded, Err(record::TooLarge::Range), "{v:?}");
-            continue;
+lpg_test! {
+    /// The record encoder and decoder accept the same domain (audit L1): every
+    /// value the encoder accepts decodes back bit-identically and re-encodes to
+    /// the same bytes, and the encoder rejects exactly the values outside the
+    /// domain.
+    fn the_record_encoder_accepts_exactly_what_the_decoder_accepts(ctx) {
+        let mut rng = ctx.stream("values");
+        for _ in 0..20_000 {
+            let v = extreme_value(&mut rng, 0);
+            let mut b = Vec::new();
+            let encoded = record::encode(&[], &[(1, v.clone())], &mut b);
+            assert_eq!(encoded.is_ok(), in_domain(&v), "{v:?}");
+            if encoded.is_err() {
+                assert_eq!(encoded, Err(record::TooLarge::Range), "{v:?}");
+                continue;
+            }
+            let (_, p) = record::decode(&b).unwrap_or_else(|| panic!("{v:?} does not decode"));
+            assert!(p.len() == 1 && bits_eq(&p[0].1, &v), "{v:?} -> {p:?}");
+            let mut again = Vec::new();
+            record::encode(&[], &p, &mut again).unwrap();
+            assert_eq!(again, b, "{v:?}");
         }
-        let (_, p) = record::decode(&b).unwrap_or_else(|| panic!("{v:?} does not decode"));
-        assert!(p.len() == 1 && bits_eq(&p[0].1, &v), "{v:?} -> {p:?}");
-        let mut again = Vec::new();
-        record::encode(&[], &p, &mut again).unwrap();
-        assert_eq!(again, b, "{v:?}");
     }
 }
 
@@ -1108,48 +1112,49 @@ pub(crate) fn codec_edge_values() -> Vec<Value> {
     ]
 }
 
-/// rmp #86: the row codec (`encode_value`, `decode_value`, `encode_row`,
-/// `decode_row`) round-trips every value variant bit for bit: the values
-/// of [`every_type`], [`codec_edge_values`] and 20 000 seeded random
-/// values, alone and as rows; a list nested 1 000 deep; every proper
-/// prefix of an encoded row is rejected.
-#[test]
-fn the_row_codec_round_trips_every_value_bit_for_bit() {
-    let mut values = every_type();
-    values.extend(codec_edge_values());
-    let mut rng = ChaCha8Rng::seed_from_u64(seed());
-    values.extend((0..20_000).map(|_| random_value(&mut rng, 0)));
-    let mut deep = Value::Int(1);
-    for _ in 0..1_000 {
-        deep = Value::List(vec![deep].into());
-    }
-    values.push(deep);
-    for v in &values {
+lpg_test! {
+    /// rmp #86: the row codec (`encode_value`, `decode_value`, `encode_row`,
+    /// `decode_row`) round-trips every value variant bit for bit: the values
+    /// of [`every_type`], [`codec_edge_values`] and 20 000 seeded random
+    /// values, alone and as rows; a list nested 1 000 deep; every proper
+    /// prefix of an encoded row is rejected.
+    fn the_row_codec_round_trips_every_value_bit_for_bit(ctx) {
+        let mut values = every_type();
+        values.extend(codec_edge_values());
+        let mut rng = ctx.stream("values");
+        values.extend((0..20_000).map(|_| random_value(&mut rng, 0)));
+        let mut deep = Value::Int(1);
+        for _ in 0..1_000 {
+            deep = Value::List(vec![deep].into());
+        }
+        values.push(deep);
+        for v in &values {
+            let mut b = Vec::new();
+            record::encode_value(v, &mut b).unwrap();
+            let (back, n) = record::decode_value(&b).unwrap_or_else(|| panic!("{v:?}"));
+            assert_eq!(n, b.len(), "{v:?}");
+            assert!(identical(v, &back), "{v:?} came back as {back:?}");
+        }
+        for row in values.chunks(7) {
+            let mut b = Vec::new();
+            record::encode_row(row, &mut b).unwrap();
+            let back = record::decode_row(&b).unwrap();
+            assert_eq!(back.len(), row.len());
+            assert!(row.iter().zip(&back).all(|(a, b)| identical(a, b)));
+        }
+        let mut empty = Vec::new();
+        record::encode_row(&[], &mut empty).unwrap();
+        assert_eq!(record::decode_row(&empty), Some(Vec::new()));
+        let row = codec_edge_values();
         let mut b = Vec::new();
-        record::encode_value(v, &mut b).unwrap();
-        let (back, n) = record::decode_value(&b).unwrap_or_else(|| panic!("{v:?}"));
-        assert_eq!(n, b.len(), "{v:?}");
-        assert!(identical(v, &back), "{v:?} came back as {back:?}");
+        record::encode_row(&row, &mut b).unwrap();
+        for n in 0..b.len() {
+            assert!(record::decode_row(&b[..n]).is_none(), "prefix {n}");
+        }
+        let mut longer = b.clone();
+        longer.push(0);
+        assert!(record::decode_row(&longer).is_none(), "trailing bytes");
     }
-    for row in values.chunks(7) {
-        let mut b = Vec::new();
-        record::encode_row(row, &mut b).unwrap();
-        let back = record::decode_row(&b).unwrap();
-        assert_eq!(back.len(), row.len());
-        assert!(row.iter().zip(&back).all(|(a, b)| identical(a, b)));
-    }
-    let mut empty = Vec::new();
-    record::encode_row(&[], &mut empty).unwrap();
-    assert_eq!(record::decode_row(&empty), Some(Vec::new()));
-    let row = codec_edge_values();
-    let mut b = Vec::new();
-    record::encode_row(&row, &mut b).unwrap();
-    for n in 0..b.len() {
-        assert!(record::decode_row(&b[..n]).is_none(), "prefix {n}");
-    }
-    let mut longer = b.clone();
-    longer.push(0);
-    assert!(record::decode_row(&longer).is_none(), "trailing bytes");
 }
 
 /// The sort key of `values` under `desc` (TS-20 Sort): each value's order
@@ -1163,73 +1168,74 @@ fn sort_key(values: &[Value], desc: &[bool], seq: u64) -> Vec<u8> {
     k
 }
 
-/// rmp #86: for 200 000 seeded pairs per direction, the byte order of the
-/// sort key (the key encoding, complemented for a descending key, then the
-/// sequence number) equals `sort_cmp`, ties broken by the sequence number;
-/// for 100 000 seeded pairs of composite keys of two or three values with
-/// mixed directions, it equals the `ORDER BY` order of the keys in turn.
-#[test]
-fn sort_keys_order_as_sort_cmp_in_both_directions() {
-    use crate::query::expr::sort_cmp;
-    let mut rng = ChaCha8Rng::seed_from_u64(seed());
-    for desc in [false, true] {
-        let mut ties = 0;
-        for i in 0..200_000u64 {
-            let a = random_value(&mut rng, 0);
-            let b = match i % 4 {
-                // Equal values, so that the sequence number decides.
-                0 => a.clone(),
-                1 => {
-                    let mut b = random_value(&mut rng, 0);
-                    for _ in 0..64 {
-                        if b.group() == a.group() {
-                            break;
+lpg_test! {
+    /// rmp #86: for 200 000 seeded pairs per direction, the byte order of the
+    /// sort key (the key encoding, complemented for a descending key, then the
+    /// sequence number) equals `sort_cmp`, ties broken by the sequence number;
+    /// for 100 000 seeded pairs of composite keys of two or three values with
+    /// mixed directions, it equals the `ORDER BY` order of the keys in turn.
+    fn sort_keys_order_as_sort_cmp_in_both_directions(ctx) {
+        use crate::query::expr::sort_cmp;
+        let mut rng = ctx.stream("values");
+        for desc in [false, true] {
+            let mut ties = 0;
+            for i in 0..200_000u64 {
+                let a = random_value(&mut rng, 0);
+                let b = match i % 4 {
+                    // Equal values, so that the sequence number decides.
+                    0 => a.clone(),
+                    1 => {
+                        let mut b = random_value(&mut rng, 0);
+                        for _ in 0..64 {
+                            if b.group() == a.group() {
+                                break;
+                            }
+                            b = random_value(&mut rng, 0);
                         }
-                        b = random_value(&mut rng, 0);
+                        b
                     }
-                    b
-                }
-                _ => random_value(&mut rng, 0),
-            };
-            let (sa, sb) = (rng.random_range(0..1_000u64), rng.random_range(0..1_000u64));
-            let o = sort_cmp(&a, &b, desc);
-            ties += usize::from(o == Ordering::Equal);
-            let want = o.then(sa.cmp(&sb));
-            let got = sort_key(std::slice::from_ref(&a), &[desc], sa).cmp(&sort_key(
-                std::slice::from_ref(&b),
-                &[desc],
-                sb,
-            ));
-            assert_eq!(got, want, "desc {desc}: {a:?} #{sa} vs {b:?} #{sb}");
+                    _ => random_value(&mut rng, 0),
+                };
+                let (sa, sb) = (rng.random_range(0..1_000u64), rng.random_range(0..1_000u64));
+                let o = sort_cmp(&a, &b, desc);
+                ties += usize::from(o == Ordering::Equal);
+                let want = o.then(sa.cmp(&sb));
+                let got = sort_key(std::slice::from_ref(&a), &[desc], sa).cmp(&sort_key(
+                    std::slice::from_ref(&b),
+                    &[desc],
+                    sb,
+                ));
+                assert_eq!(got, want, "desc {desc}: {a:?} #{sa} vs {b:?} #{sb}");
+            }
+            assert!(ties >= 50_000, "{ties} ties");
         }
-        assert!(ties >= 50_000, "{ties} ties");
-    }
-    for _ in 0..100_000 {
-        let n = rng.random_range(2..=3);
-        let desc: Vec<bool> = (0..n).map(|_| rng.random()).collect();
-        let a: Vec<Value> = (0..n).map(|_| random_value(&mut rng, 1)).collect();
-        let b: Vec<Value> = a
-            .iter()
-            .map(|v| {
-                if rng.random_range(0..3) == 0 {
-                    random_value(&mut rng, 1)
-                } else {
-                    v.clone()
-                }
-            })
-            .collect();
-        let want = a
-            .iter()
-            .zip(&b)
-            .zip(&desc)
-            .map(|((x, y), &d)| sort_cmp(x, y, d))
-            .find(|o| *o != Ordering::Equal)
-            .unwrap_or(Ordering::Equal)
-            .then(1u64.cmp(&2));
-        assert_eq!(
-            sort_key(&a, &desc, 1).cmp(&sort_key(&b, &desc, 2)),
-            want,
-            "{a:?} vs {b:?} {desc:?}"
-        );
+        for _ in 0..100_000 {
+            let n = rng.random_range(2..=3);
+            let desc: Vec<bool> = (0..n).map(|_| rng.random()).collect();
+            let a: Vec<Value> = (0..n).map(|_| random_value(&mut rng, 1)).collect();
+            let b: Vec<Value> = a
+                .iter()
+                .map(|v| {
+                    if rng.random_range(0..3) == 0 {
+                        random_value(&mut rng, 1)
+                    } else {
+                        v.clone()
+                    }
+                })
+                .collect();
+            let want = a
+                .iter()
+                .zip(&b)
+                .zip(&desc)
+                .map(|((x, y), &d)| sort_cmp(x, y, d))
+                .find(|o| *o != Ordering::Equal)
+                .unwrap_or(Ordering::Equal)
+                .then(1u64.cmp(&2));
+            assert_eq!(
+                sort_key(&a, &desc, 1).cmp(&sort_key(&b, &desc, 2)),
+                want,
+                "{a:?} vs {b:?} {desc:?}"
+            );
+        }
     }
 }

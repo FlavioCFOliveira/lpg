@@ -16,6 +16,7 @@
 //!   `cargo nextest run -p lpg --run-ignored only -E 'test(differential)'`.
 
 use super::parse_program;
+use crate::test_support::{TestContext, lpg_test};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -56,7 +57,7 @@ fn run_oracle(args: &[&str], stdin: &str, seed: Option<u64>) -> String {
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     if let Some(seed) = seed {
-        cmd.env("LPG_SEED", seed.to_string());
+        cmd.env("GQL_ORACLE_SEED", seed.to_string());
     }
     let mut child = cmd.spawn().expect("spawn the oracle");
     let mut input = child.stdin.take().expect("stdin");
@@ -400,11 +401,13 @@ fn differential_stored_labels_are_current() {
     }
 }
 
-/// The seeds of the generated runs: `LPG_SEED`, or three fixed ones.
-fn seeds() -> Vec<u64> {
-    match std::env::var("LPG_SEED") {
-        Ok(s) => vec![s.parse().expect("LPG_SEED is a decimal number")],
-        Err(_) => vec![20_261_008, 1, 0x00C0_FFEE],
+/// The seeds of the generated runs: one drawn from the test's seed when
+/// `LPG_TEST_SEED` is set (TS-30 Seed chain), else three fixed ones.
+fn seeds(ctx: &mut TestContext) -> Vec<u64> {
+    if std::env::var_os("LPG_TEST_SEED").is_some() {
+        vec![rand::RngExt::random(ctx.rng())]
+    } else {
+        vec![20_261_008, 1, 0x00C0_FFEE]
     }
 }
 
@@ -415,29 +418,30 @@ fn count() -> usize {
         .unwrap_or(100_000)
 }
 
-/// Generated sentences and near-miss mutants of each seed: lpg and the
-/// oracle agree on every one.
-#[test]
-#[ignore = "needs the oracle binary (tools/gql-oracle); a laboratory run"]
-fn differential_generated_sentences_and_mutants() {
-    let n = count();
-    let mut total_diffs = 0;
-    for seed in seeds() {
-        for kind in ["generate", "mutants"] {
-            let out = run_oracle(&[kind, &n.to_string()], "", Some(seed));
-            let texts: Vec<String> = out.lines().map(str::to_owned).collect();
-            let labels = oracle_labels(&texts);
-            let accepted = labels.iter().filter(|a| **a).count();
-            let diffs = differences(&texts, &labels);
-            println!(
-                "seed {seed} {kind}: {} texts, {accepted} accepted by the oracle",
-                texts.len()
-            );
-            report(&format!("seed {seed} {kind}"), texts.len(), &diffs);
-            total_diffs += diffs.len();
+lpg_test! {
+    /// Generated sentences and near-miss mutants of each seed: lpg and the
+    /// oracle agree on every one.
+    #[ignore = "needs the oracle binary (tools/gql-oracle); a laboratory run"]
+    fn differential_generated_sentences_and_mutants(ctx) {
+        let n = count();
+        let mut total_diffs = 0;
+        for seed in seeds(ctx) {
+            for kind in ["generate", "mutants"] {
+                let out = run_oracle(&[kind, &n.to_string()], "", Some(seed));
+                let texts: Vec<String> = out.lines().map(str::to_owned).collect();
+                let labels = oracle_labels(&texts);
+                let accepted = labels.iter().filter(|a| **a).count();
+                let diffs = differences(&texts, &labels);
+                println!(
+                    "seed {seed} {kind}: {} texts, {accepted} accepted by the oracle",
+                    texts.len()
+                );
+                report(&format!("seed {seed} {kind}"), texts.len(), &diffs);
+                total_diffs += diffs.len();
+            }
         }
+        assert_eq!(total_diffs, 0, "lpg differs from the oracle");
     }
-    assert_eq!(total_diffs, 0, "lpg differs from the oracle");
 }
 
 /// Texts from a file (`LPG_DIFF_INPUT`, one per line), for

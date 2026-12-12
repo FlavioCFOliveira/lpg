@@ -1058,7 +1058,7 @@ impl StorageFile for FaultFile {
 mod tests {
     use super::*;
     use crate::storage::FsStorage;
-    use crate::test_support::test_dirs;
+    use crate::test_support::{lpg_test, test_dirs};
 
     fn fault() -> FaultStorage {
         FaultStorage::new(Box::new(FsStorage))
@@ -1137,67 +1137,66 @@ mod tests {
         }
     }
 
-    #[test]
-    fn crash_keeps_a_seeded_subset_of_unsynced_writes() {
-        for dir in test_dirs() {
-            let s = fault();
-            let file = durable_file(&s, dir.path(), &[0; 64]);
-            for i in 0..64u8 {
-                file.write_at(&[i + 1], u64::from(i)).unwrap();
+    lpg_test! {
+        fn crash_keeps_a_seeded_subset_of_unsynced_writes(ctx) {
+            for dir in test_dirs() {
+                let s = fault();
+                let file = durable_file(&s, dir.path(), &[0; 64]);
+                for i in 0..64u8 {
+                    file.write_at(&[i + 1], u64::from(i)).unwrap();
+                }
+                let sd: u64 = rand::RngExt::random(ctx.rng());
+                s.crash(Crash::KeepRandom { seed: sd }).unwrap();
+                let after = durable(&dir.path().join("f")).unwrap();
+                let kept = after.iter().filter(|&&b| b != 0).count();
+                assert!(0 < kept && kept < 64, "kept {kept} of 64");
+                for (i, &b) in after.iter().enumerate() {
+                    assert!(b == 0 || b as usize == i + 1, "byte {i} is {b}");
+                }
+                // The same seed keeps the same subset.
+                let file = s.open(&dir.path().join("f")).unwrap();
+                file.write_at(&[0; 64], 0).unwrap();
+                file.sync_data().unwrap();
+                for i in 0..64u8 {
+                    file.write_at(&[i + 1], u64::from(i)).unwrap();
+                }
+                s.crash(Crash::KeepRandom { seed: sd }).unwrap();
+                assert_eq!(durable(&dir.path().join("f")).unwrap(), after);
             }
-            let sd = crate::test_support::seed();
-            s.crash(Crash::KeepRandom { seed: sd }).unwrap();
-            let after = durable(&dir.path().join("f")).unwrap();
-            let kept = after.iter().filter(|&&b| b != 0).count();
-            assert!(0 < kept && kept < 64, "kept {kept} of 64");
-            for (i, &b) in after.iter().enumerate() {
-                assert!(b == 0 || b as usize == i + 1, "byte {i} is {b}");
-            }
-            // The same seed keeps the same subset.
-            let file = s.open(&dir.path().join("f")).unwrap();
-            file.write_at(&[0; 64], 0).unwrap();
-            file.sync_data().unwrap();
-            for i in 0..64u8 {
-                file.write_at(&[i + 1], u64::from(i)).unwrap();
-            }
-            s.crash(Crash::KeepRandom { seed: sd }).unwrap();
-            assert_eq!(durable(&dir.path().join("f")).unwrap(), after);
         }
     }
 
-    #[test]
-    fn crash_tears_writes_at_sector_boundaries() {
-        // 128 sectors, so that no seed keeps all or none of them in
-        // practice (probability 2^-127): the seed rotates (TS-30 R5).
-        const LEN: usize = 128 * 512;
-        for dir in test_dirs() {
-            let s = fault();
-            let file = durable_file(&s, dir.path(), &[0; LEN]);
-            // An unaligned write: sectors are cut at absolute 512-byte
-            // boundaries, so the first and last pieces are partial.
-            file.write_at(&[0xAB; LEN - 200], 100).unwrap();
-            s.crash(Crash::Tear {
-                seed: crate::test_support::seed(),
-            })
-            .unwrap();
-            let after = durable(&dir.path().join("f")).unwrap();
-            assert_eq!(after.len(), LEN);
-            assert!(after[..100].iter().all(|&b| b == 0));
-            assert!(after[LEN - 100..].iter().all(|&b| b == 0));
-            let mut kept = 0;
-            for sector in 0..LEN / 512 {
-                let lo = (sector * 512).max(100);
-                let hi = ((sector + 1) * 512).min(LEN - 100);
-                let piece = &after[lo..hi];
-                let first = piece[0];
-                assert!(first == 0 || first == 0xAB);
-                assert!(
-                    piece.iter().all(|&b| b == first),
-                    "sector {sector} torn inside"
-                );
-                kept += usize::from(first == 0xAB);
+    lpg_test! {
+        fn crash_tears_writes_at_sector_boundaries(ctx) {
+            // 128 sectors, so that no seed keeps all or none of them in
+            // practice (probability 2^-127): the seed rotates (TS-30 R5).
+            const LEN: usize = 128 * 512;
+            for dir in test_dirs() {
+                let s = fault();
+                let file = durable_file(&s, dir.path(), &[0; LEN]);
+                // An unaligned write: sectors are cut at absolute 512-byte
+                // boundaries, so the first and last pieces are partial.
+                file.write_at(&[0xAB; LEN - 200], 100).unwrap();
+                s.crash(Crash::Tear { seed: rand::RngExt::random(ctx.rng()) }).unwrap();
+                let after = durable(&dir.path().join("f")).unwrap();
+                assert_eq!(after.len(), LEN);
+                assert!(after[..100].iter().all(|&b| b == 0));
+                assert!(after[LEN - 100..].iter().all(|&b| b == 0));
+                let mut kept = 0;
+                for sector in 0..LEN / 512 {
+                    let lo = (sector * 512).max(100);
+                    let hi = ((sector + 1) * 512).min(LEN - 100);
+                    let piece = &after[lo..hi];
+                    let first = piece[0];
+                    assert!(first == 0 || first == 0xAB);
+                    assert!(
+                        piece.iter().all(|&b| b == first),
+                        "sector {sector} torn inside"
+                    );
+                    kept += usize::from(first == 0xAB);
+                }
+                assert!(0 < kept && kept < LEN / 512, "kept {kept} of 128 sectors");
             }
-            assert!(0 < kept && kept < LEN / 512, "kept {kept} of 128 sectors");
         }
     }
 

@@ -44,7 +44,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use rand::SeedableRng;
-use rand::rngs::StdRng;
+use rand::rngs::ChaCha8Rng;
 
 use super::commit::{
     Db, KEYS, STRIDE, VALUE, build, commit_pages, key, no_trigger, populate, unix_ms,
@@ -238,7 +238,7 @@ fn checkpoint_trigger() {
                     let (e, tree) = (&db.engine, db.tree);
                     let n = commits / t + u64::from(th < commits % t);
                     s.spawn(move || {
-                        let mut rng = StdRng::seed_from_u64(th);
+                        let mut rng = ChaCha8Rng::seed_from_u64(th);
                         for i in 0..n {
                             commit_pages(e, tree, KEYS, 1, i as u8, &mut rng);
                         }
@@ -275,7 +275,7 @@ fn checkpoint_trigger() {
 
 /// Commits 100-page batches until `mib` MiB of WAL lie past the redo point.
 fn fill_wal(e: &Engine, tree: Tree, mib: u64, seed: u64) {
-    let mut rng = StdRng::seed_from_u64(seed);
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let target = redo_point(e) + (mib << 20);
     let mut i = 0u8;
     while e.wal().durable_lsn() < target {

@@ -405,7 +405,7 @@ fn the_integrity_check_verifies_degree_entries() {
 fn lab_degree_threshold_leaves_per_prefix() {
     use crate::storage::btree::node;
     use crate::storage::page::{self, PageType};
-    use rand::rngs::StdRng;
+    use rand::rngs::ChaCha8Rng;
     use rand::{RngExt, SeedableRng};
     let (_d, e) = crate::tx::tests::db_with_cap(256 << 20);
     crate::tx::tests::pause_gc(&e);
@@ -430,7 +430,7 @@ fn lab_degree_threshold_leaves_per_prefix() {
     for (h, &d) in hubs.iter().zip(&degrees) {
         todo.extend((0..d).map(|i| (*h, others[(i as usize * 7 + *h as usize) % others.len()])));
     }
-    let mut rng = StdRng::seed_from_u64(83);
+    let mut rng = ChaCha8Rng::seed_from_u64(83);
     for i in 0..others.len() * 4 {
         todo.push((
             others[i % others.len()],

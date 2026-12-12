@@ -15,7 +15,7 @@ use std::hint::black_box;
 use std::path::Path;
 
 use rand::SeedableRng;
-use rand::rngs::StdRng;
+use rand::rngs::ChaCha8Rng;
 use rand::seq::index;
 
 use super::generator::{PAGE_SIZE, Sampler};
@@ -75,7 +75,7 @@ fn run(dir: &Path, fs_name: &str) {
     ));
 
     // Cold: distinct pages per round, file evicted before the round.
-    let mut rng = StdRng::seed_from_u64(12);
+    let mut rng = ChaCha8Rng::seed_from_u64(12);
     let mut cold: Vec<Vec<usize>> = (0..ROUNDS)
         .map(|_| index::sample(&mut rng, DATA_PAGES as usize, COLD_READS as usize).into_vec())
         .collect();

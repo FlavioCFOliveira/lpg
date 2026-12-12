@@ -19,7 +19,7 @@ use crate::sync::atomic::{AtomicBool, Ordering};
 use std::fmt::Write as _;
 use std::time::Instant;
 
-use rand::rngs::StdRng;
+use rand::rngs::ChaCha8Rng;
 use rand::{RngExt, SeedableRng};
 
 use super::{Probe, env_dir, env_list, header, percentile, write_text};
@@ -95,7 +95,7 @@ fn backup() {
                 v: [1; 400],
             })
             .unwrap();
-        let one = |e: &Engine, rng: &mut StdRng| {
+        let one = |e: &Engine, rng: &mut ChaCha8Rng| {
             let k = rng.random_range(0..n).to_be_bytes();
             e.commit(
                 &[Write {
@@ -108,7 +108,7 @@ fn backup() {
             )
             .unwrap();
         };
-        let mut rng = StdRng::seed_from_u64(gib);
+        let mut rng = ChaCha8Rng::seed_from_u64(gib);
         for _ in 0..2_000 {
             one(&e, &mut rng);
         }
@@ -125,7 +125,7 @@ fn backup() {
                     for th in 0..4u64 {
                         let (e, one) = (&e, &one);
                         s.spawn(move || {
-                            let mut rng = StdRng::seed_from_u64(th);
+                            let mut rng = ChaCha8Rng::seed_from_u64(th);
                             while t.elapsed().as_secs_f64() < 1.0 {
                                 one(e, &mut rng);
                             }
@@ -145,7 +145,7 @@ fn backup() {
                     for th in 0..4u64 {
                         let (e, one, stop) = (&e, &one, &stop);
                         s.spawn(move || {
-                            let mut rng = StdRng::seed_from_u64(100 + th);
+                            let mut rng = ChaCha8Rng::seed_from_u64(100 + th);
                             while !stop.load(Ordering::Relaxed) {
                                 one(e, &mut rng);
                             }

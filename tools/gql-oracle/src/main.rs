@@ -2,8 +2,8 @@
 //!
 //! ```text
 //! gql-oracle label [DIR]     label each file of DIR, or each line of stdin
-//! gql-oracle generate N      write N sentences, one per line (LPG_SEED)
-//! gql-oracle mutants N       write near-miss mutants of N sentences (LPG_SEED)
+//! gql-oracle generate N      write N sentences, one per line (GQL_ORACLE_SEED)
+//! gql-oracle mutants N       write near-miss mutants of N sentences (GQL_ORACLE_SEED)
 //! gql-oracle check N         generate N sentences, label them, report
 //!                            rule coverage and the rejected sentences shrunk
 //! ```

@@ -34,20 +34,6 @@ pub(crate) fn thread_names() -> Vec<String> {
     lifecycle::threads().into_values().collect()
 }
 
-/// The seed of a seeded fault test (TS-30 R5): `LPG_SEED` if set, else a
-/// random one. It is printed, so a failing test shows the seed that
-/// reproduces it (the test harness shows the output of failed tests).
-/// Turso takes its test seed from `SEED` or the clock the same way (R-TURSO
-/// `tests/integration/common.rs:535-547`).
-pub(crate) fn seed() -> u64 {
-    let seed = std::env::var("LPG_SEED").map_or_else(
-        |_| rand::random(),
-        |v| v.parse().expect("LPG_SEED is a u64"),
-    );
-    eprintln!("LPG_SEED={seed}");
-    seed
-}
-
 /// The owner principal of the databases the tests create (FR-DB-005).
 pub(crate) const OWNER: &str = "owner";
 

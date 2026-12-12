@@ -6,13 +6,13 @@
 mod graph {
     use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-    use rand::rngs::StdRng;
-    use rand::{RngExt, SeedableRng};
+    use rand::RngExt;
+    use rand::rngs::ChaCha8Rng;
 
     use super::super::*;
     use crate::catalog::{DEFAULT_GRAPH_ID, DEFAULT_SCHEMA_ID, TokenKind};
     use crate::storage::error::Error;
-    use crate::test_support::{OWNER, seed};
+    use crate::test_support::{OWNER, lpg_test};
     use crate::tx::Isolation;
     use crate::tx::tests::{db, pause_gc, reopen, until_waiting};
 
@@ -353,7 +353,14 @@ mod graph {
     /// Commits `rounds` random transactions on the nodes `nodes`: each
     /// creates edges of the types `t` (self-loops included) and deletes
     /// live ones, as the model `m` follows.
-    fn churn(e: &Engine, rng: &mut StdRng, nodes: &[u64], t: &[u64], m: &mut Edges, rounds: usize) {
+    fn churn(
+        e: &Engine,
+        rng: &mut ChaCha8Rng,
+        nodes: &[u64],
+        t: &[u64],
+        m: &mut Edges,
+        rounds: usize,
+    ) {
         for _ in 0..rounds {
             let mut tx = e.begin(Isolation::Serializable).unwrap();
             let g = graph(&mut tx);
@@ -376,73 +383,74 @@ mod graph {
         }
     }
 
-    /// TS-06 Expansion: an expansion at a snapshot returns exactly the live
-    /// edges of that node, direction and type at that snapshot, while
-    /// later commits create and delete edges; the transaction's own
-    /// changes are merged in; a new snapshot sees the later state.
-    #[test]
-    fn an_expansion_at_a_snapshot_returns_exactly_the_live_edges_of_its_direction_and_type() {
-        let seed = seed();
-        let mut rng = StdRng::seed_from_u64(seed);
-        let (_d, e) = db();
-        let t = types(&e, 3);
-        let mut tx = e.begin(Isolation::Serializable).unwrap();
-        let g = graph(&mut tx);
-        let nodes: Vec<u64> = (0..20)
-            .map(|_| tx.create_node(&g, &[], &[]).unwrap())
-            .collect();
-        tx.commit().unwrap();
-        let mut m = Edges::new();
-        churn(&e, &mut rng, &nodes, &t, &mut m, 30);
-        for iso in [Isolation::Snapshot, Isolation::Serializable] {
-            let mut s = e.begin(iso).unwrap();
-            let at_s = m.clone();
-            churn(&e, &mut rng, &nodes, &t, &mut m, 20);
-            assert!(at_s != m, "precondition: later commits changed the edges");
-            let g = graph(&mut s);
-            let mut nonempty = 0;
-            for &n in &nodes {
-                for dir in [OUT, IN] {
-                    for ty in [None, Some(t[0]), Some(t[1]), Some(t[2])] {
-                        let got = s.expand(&g, n, dir, ty).unwrap();
-                        assert_eq!(got, model_expand(&at_s, n, dir, ty), "seed {seed}");
-                        nonempty += usize::from(!got.is_empty());
+    lpg_test! {
+        /// TS-06 Expansion: an expansion at a snapshot returns exactly the live
+        /// edges of that node, direction and type at that snapshot, while
+        /// later commits create and delete edges; the transaction's own
+        /// changes are merged in; a new snapshot sees the later state.
+        fn an_expansion_at_a_snapshot_returns_exactly_the_live_edges_of_its_direction_and_type(ctx) {
+            let seed = ctx.seed_text();
+            let mut rng = ctx.stream("workload");
+            let (_d, e) = db();
+            let t = types(&e, 3);
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            let g = graph(&mut tx);
+            let nodes: Vec<u64> = (0..20)
+                .map(|_| tx.create_node(&g, &[], &[]).unwrap())
+                .collect();
+            tx.commit().unwrap();
+            let mut m = Edges::new();
+            churn(&e, &mut rng, &nodes, &t, &mut m, 30);
+            for iso in [Isolation::Snapshot, Isolation::Serializable] {
+                let mut s = e.begin(iso).unwrap();
+                let at_s = m.clone();
+                churn(&e, &mut rng, &nodes, &t, &mut m, 20);
+                assert!(at_s != m, "precondition: later commits changed the edges");
+                let g = graph(&mut s);
+                let mut nonempty = 0;
+                for &n in &nodes {
+                    for dir in [OUT, IN] {
+                        for ty in [None, Some(t[0]), Some(t[1]), Some(t[2])] {
+                            let got = s.expand(&g, n, dir, ty).unwrap();
+                            assert_eq!(got, model_expand(&at_s, n, dir, ty), "seed {seed}");
+                            nonempty += usize::from(!got.is_empty());
+                        }
                     }
                 }
-            }
-            assert!(nonempty > 50, "{nonempty} non-empty expansions");
-            // Its own changes.
-            let mut own = at_s.clone();
-            let x = s.create_edge(&g, nodes[0], nodes[1], t[0], &[]).unwrap();
-            own.insert(x, (nodes[0], nodes[1], t[0]));
-            // An edge live at the snapshot and still live now: deleting it
-            // meets no later change.
-            let y = *at_s.keys().find(|k| m.contains_key(k)).unwrap();
-            assert!(s.delete_edge(&g, y).unwrap());
-            own.remove(&y);
-            for &n in &nodes[..4] {
-                for dir in [OUT, IN] {
-                    assert_eq!(
-                        s.expand(&g, n, dir, None).unwrap(),
-                        model_expand(&own, n, dir, None)
-                    );
+                assert!(nonempty > 50, "{nonempty} non-empty expansions");
+                // Its own changes.
+                let mut own = at_s.clone();
+                let x = s.create_edge(&g, nodes[0], nodes[1], t[0], &[]).unwrap();
+                own.insert(x, (nodes[0], nodes[1], t[0]));
+                // An edge live at the snapshot and still live now: deleting it
+                // meets no later change.
+                let y = *at_s.keys().find(|k| m.contains_key(k)).unwrap();
+                assert!(s.delete_edge(&g, y).unwrap());
+                own.remove(&y);
+                for &n in &nodes[..4] {
+                    for dir in [OUT, IN] {
+                        assert_eq!(
+                            s.expand(&g, n, dir, None).unwrap(),
+                            model_expand(&own, n, dir, None)
+                        );
+                    }
                 }
-            }
-            s.abort();
-            let mut now = e.begin(Isolation::Snapshot).unwrap();
-            let g = graph(&mut now);
-            for &n in &nodes {
-                for dir in [OUT, IN] {
-                    assert_eq!(
-                        now.expand(&g, n, dir, None).unwrap(),
-                        model_expand(&m, n, dir, None)
-                    );
+                s.abort();
+                let mut now = e.begin(Isolation::Snapshot).unwrap();
+                let g = graph(&mut now);
+                for &n in &nodes {
+                    for dir in [OUT, IN] {
+                        assert_eq!(
+                            now.expand(&g, n, dir, None).unwrap(),
+                            model_expand(&m, n, dir, None)
+                        );
+                    }
                 }
+                now.abort();
             }
-            now.abort();
+            assert_stats_exact(&e, "churn");
+            assert_intact(&e);
         }
-        assert_stats_exact(&e, "churn");
-        assert_intact(&e);
     }
 
     /// TS-15 node existence, rmp #32: an edge created towards a node that a
@@ -627,7 +635,7 @@ mod graph {
     /// and removed from nodes that have edges, property changes, edge
     /// deletions and detached node deletions; a third of them abort.
     /// Returns how many label changes hit a node with an edge.
-    fn workload_tx(e: &Engine, rng: &mut StdRng, id: u64, l: &[u64], t: &[u64]) -> usize {
+    fn workload_tx(e: &Engine, rng: &mut ChaCha8Rng, id: u64, l: &[u64], t: &[u64]) -> usize {
         let mut tx = e.begin(Isolation::Serializable).unwrap();
         let g = tx.graph(id).unwrap();
         let mut nodes = Vec::new();
@@ -638,7 +646,8 @@ mod graph {
         .unwrap();
         let mut label_changes = 0;
         for _ in 0..rng.random_range(1..10) {
-            let pick = |rng: &mut StdRng, nodes: &[u64]| nodes[rng.random_range(0..nodes.len())];
+            let pick =
+                |rng: &mut ChaCha8Rng, nodes: &[u64]| nodes[rng.random_range(0..nodes.len())];
             match rng.random_range(0..10) {
                 0..=2 => {
                     let ls: Vec<u64> = l
@@ -694,106 +703,107 @@ mod graph {
         }
     }
 
-    /// TS-17 Statistics, TS-11, TS-13 step 7: the statistics equal a full
-    /// recount after a seeded workload on two graphs (one then dropped),
-    /// survive a clean reopen without a recount, and after a drop without
-    /// close, whose statistics tree holds older counts, are rebuilt by open
-    /// from the logged `STATS_DELTA` records, with no recount (rmp #83,
-    /// counted), and equal a recount again. Distinct keys and update
-    /// counters, which the background job changes in memory only, are
-    /// compared as the commits left them: the job may have run before the
-    /// crash.
-    #[test]
-    fn statistics_equal_a_recount_after_a_seeded_workload_a_clean_reopen_and_a_crash_reopen() {
-        let seed = seed();
-        let mut rng = StdRng::seed_from_u64(seed);
-        let (d, e) = db();
-        let l = labels(&e, 4);
-        let t = types(&e, 3);
-        let mut tx = e.begin(Isolation::Serializable).unwrap();
-        let other = tx
-            .create_graph(DEFAULT_SCHEMA_ID, "other", OWNER, None)
-            .unwrap();
-        tx.commit().unwrap();
-        let mut label_changes = 0;
-        for i in 0..150 {
-            let id = if i % 3 == 0 { other } else { DEFAULT_GRAPH_ID };
-            label_changes += workload_tx(&e, &mut rng, id, &l, &t);
-        }
-        assert!(
-            label_changes > 10,
-            "{label_changes} label changes at nodes with edges"
-        );
-        let counts = e.core().catalog.stats().counts().clone();
-        assert!(
-            counts
-                .keys()
-                .any(|k| matches!(k, crate::catalog::stats::StatKey::Edges { .. })),
-            "precondition: edge statistics"
-        );
-        assert!(counts.keys().any(|k| k.graph() == other));
-        assert_stats_exact(&e, &format!("seed {seed}: workload"));
-        let mut tx = e.begin(Isolation::Serializable).unwrap();
-        assert!(tx.drop_object(DEFAULT_SCHEMA_ID, "other").unwrap());
-        tx.commit().unwrap();
-        assert!(
-            !e.core()
-                .catalog
-                .stats()
-                .counts()
-                .keys()
-                .any(|k| k.graph() == other)
-        );
-        assert_stats_exact(&e, &format!("seed {seed}: drop"));
-        // A clean reopen loads them: the tree holds the last commit.
-        let before = e.core().catalog.stats().counts().clone();
-        e.close().unwrap();
-        let e = reopen(d.path());
-        {
-            let st = e.core().catalog.stats();
-            assert_eq!(*st.counts(), before);
-            assert_eq!(
-                st.saved_ts(),
-                e.control().lock().unwrap().current().commit_ts,
-                "seed {seed}: a clean reopen needs no recount"
+    lpg_test! {
+        /// TS-17 Statistics, TS-11, TS-13 step 7: the statistics equal a full
+        /// recount after a seeded workload on two graphs (one then dropped),
+        /// survive a clean reopen without a recount, and after a drop without
+        /// close, whose statistics tree holds older counts, are rebuilt by open
+        /// from the logged `STATS_DELTA` records, with no recount (rmp #83,
+        /// counted), and equal a recount again. Distinct keys and update
+        /// counters, which the background job changes in memory only, are
+        /// compared as the commits left them: the job may have run before the
+        /// crash.
+        fn statistics_equal_a_recount_after_a_seeded_workload_a_clean_reopen_and_a_crash_reopen(ctx) {
+            let seed = ctx.seed_text();
+            let mut rng = ctx.stream("workload");
+            let (d, e) = db();
+            let l = labels(&e, 4);
+            let t = types(&e, 3);
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            let other = tx
+                .create_graph(DEFAULT_SCHEMA_ID, "other", OWNER, None)
+                .unwrap();
+            tx.commit().unwrap();
+            let mut label_changes = 0;
+            for i in 0..150 {
+                let id = if i % 3 == 0 { other } else { DEFAULT_GRAPH_ID };
+                label_changes += workload_tx(&e, &mut rng, id, &l, &t);
+            }
+            assert!(
+                label_changes > 10,
+                "{label_changes} label changes at nodes with edges"
             );
+            let counts = e.core().catalog.stats().counts().clone();
+            assert!(
+                counts
+                    .keys()
+                    .any(|k| matches!(k, crate::catalog::stats::StatKey::Edges { .. })),
+                "precondition: edge statistics"
+            );
+            assert!(counts.keys().any(|k| k.graph() == other));
+            assert_stats_exact(&e, &format!("seed {seed}: workload"));
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            assert!(tx.drop_object(DEFAULT_SCHEMA_ID, "other").unwrap());
+            tx.commit().unwrap();
+            assert!(
+                !e.core()
+                    .catalog
+                    .stats()
+                    .counts()
+                    .keys()
+                    .any(|k| k.graph() == other)
+            );
+            assert_stats_exact(&e, &format!("seed {seed}: drop"));
+            // A clean reopen loads them: the tree holds the last commit.
+            let before = e.core().catalog.stats().counts().clone();
+            e.close().unwrap();
+            let e = reopen(d.path());
+            {
+                let st = e.core().catalog.stats();
+                assert_eq!(*st.counts(), before);
+                assert_eq!(
+                    st.saved_ts(),
+                    e.control().lock().unwrap().current().commit_ts,
+                    "seed {seed}: a clean reopen needs no recount"
+                );
+            }
+            // Saved by a checkpoint, then changed, then a crash.
+            for _ in 0..20 {
+                workload_tx(&e, &mut rng, DEFAULT_GRAPH_ID, &l, &t);
+            }
+            e.checkpoint().unwrap();
+            let saved = e.core().catalog.stats().exact();
+            let mut changed = false;
+            for _ in 0..40 {
+                workload_tx(&e, &mut rng, DEFAULT_GRAPH_ID, &l, &t);
+                changed |= e.core().catalog.stats().exact() != saved;
+            }
+            assert!(changed, "precondition: the counts moved after the save");
+            let final_counts = e.core().catalog.stats().exact();
+            drop(e);
+            let e = reopen(d.path());
+            assert_eq!(
+                e.core().recounts.load(std::sync::atomic::Ordering::Relaxed),
+                0,
+                "open recounted"
+            );
+            assert!(e.recovered().stats_records > 0, "precondition: replayed");
+            // The tree held `saved`; the open's checkpoint saved the counts it
+            // recovered (TS-11 Open, rmp #79).
+            assert_ne!(saved, final_counts, "precondition: the counts moved");
+            assert_eq!(
+                crate::catalog::stats::load(e.core()).unwrap().exact(),
+                final_counts,
+                "the open's checkpoint saved the recovered counts"
+            );
+            assert_eq!(
+                e.core().catalog.stats().exact(),
+                final_counts,
+                "seed {seed}"
+            );
+            assert_stats_exact(&e, &format!("seed {seed}: crash reopen"));
+            assert_intact(&e);
         }
-        // Saved by a checkpoint, then changed, then a crash.
-        for _ in 0..20 {
-            workload_tx(&e, &mut rng, DEFAULT_GRAPH_ID, &l, &t);
-        }
-        e.checkpoint().unwrap();
-        let saved = e.core().catalog.stats().exact();
-        let mut changed = false;
-        for _ in 0..40 {
-            workload_tx(&e, &mut rng, DEFAULT_GRAPH_ID, &l, &t);
-            changed |= e.core().catalog.stats().exact() != saved;
-        }
-        assert!(changed, "precondition: the counts moved after the save");
-        let final_counts = e.core().catalog.stats().exact();
-        drop(e);
-        let e = reopen(d.path());
-        assert_eq!(
-            e.core().recounts.load(std::sync::atomic::Ordering::Relaxed),
-            0,
-            "open recounted"
-        );
-        assert!(e.recovered().stats_records > 0, "precondition: replayed");
-        // The tree held `saved`; the open's checkpoint saved the counts it
-        // recovered (TS-11 Open, rmp #79).
-        assert_ne!(saved, final_counts, "precondition: the counts moved");
-        assert_eq!(
-            crate::catalog::stats::load(e.core()).unwrap().exact(),
-            final_counts,
-            "the open's checkpoint saved the recovered counts"
-        );
-        assert_eq!(
-            e.core().catalog.stats().exact(),
-            final_counts,
-            "seed {seed}"
-        );
-        assert_stats_exact(&e, &format!("seed {seed}: crash reopen"));
-        assert_intact(&e);
     }
 
     /// TS-11 Statistics first, rmp #32 audit B3: a checkpoint's

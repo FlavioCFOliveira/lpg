@@ -5,18 +5,19 @@
 //! [`crate::test_support::history::History`]; `elle-cli` then checks the
 //! history against the consistency model of the isolation level used.
 //! Written values are unique per key, as Elle needs to infer the version
-//! order. The workloads are seeded (`LPG_SEED`, TS-30 R5).
+//! order. The workloads are seeded from the test's seed (TS-30 R5).
 
-use rand::rngs::StdRng;
+use rand::rngs::ChaCha8Rng;
 use rand::{RngExt, SeedableRng};
 
 use super::*;
 use crate::test_support::history::{Event, History, Op, elle};
-use crate::test_support::seed;
+use crate::test_support::{TestContext, lpg_test};
 
 /// Runs `threads` threads of `txs` transactions each at `iso` on `keys`
 /// keys and records them; `list` picks list-append, else rw-register.
 pub(super) fn workload(
+    ctx: &mut TestContext,
     iso: Isolation,
     list: bool,
     threads: usize,
@@ -26,12 +27,12 @@ pub(super) fn workload(
     let (_d, e) = db();
     let t = tree(&e);
     let h = History::default();
-    let base = seed();
+    let base: u64 = ctx.rng().random();
     std::thread::scope(|s| {
         for th in 0..threads {
             let (e, h) = (&e, &h);
             s.spawn(move || {
-                let mut rng = StdRng::seed_from_u64(base.wrapping_add(th as u64));
+                let mut rng = ChaCha8Rng::seed_from_u64(base.wrapping_add(th as u64));
                 for i in 0..txs {
                     let n = rng.random_range(1..=4);
                     let mut ops: Vec<Op> = (0..n)
@@ -98,55 +99,58 @@ fn run_ops(e: &Engine, t: Tree, iso: Isolation, ops: &mut [Op]) -> bool {
     tx.commit().is_ok()
 }
 
-/// rmp #24 acceptance: a two-thread rw-register history recorded from lpg
-/// transactions is valid for Elle.
-#[test]
-fn elle_accepts_a_two_thread_rw_register_history() {
-    let h = workload(Isolation::Serializable, false, 2, 40, 3);
-    let v = elle(
-        "rw-register-2-threads",
-        &h.to_edn(),
-        "rw-register",
-        "serializable",
-    );
-    assert!(v.valid, "{}\n{}", v.path.display(), v.output);
-}
-
-/// Eight threads of list-append transactions, at each level: Elle finds no
-/// anomaly under the level's consistency model (serializable,
-/// snapshot-isolation).
-#[test]
-fn elle_finds_no_anomaly_in_eight_thread_list_append_histories() {
-    for (iso, model) in [
-        (Isolation::Serializable, "serializable"),
-        (Isolation::Snapshot, "snapshot-isolation"),
-    ] {
-        let h = workload(iso, true, 8, 40, 6);
+lpg_test! {
+    /// rmp #24 acceptance: a two-thread rw-register history recorded from lpg
+    /// transactions is valid for Elle.
+    fn elle_accepts_a_two_thread_rw_register_history(ctx) {
+        let h = workload(ctx, Isolation::Serializable, false, 2, 40, 3);
         let v = elle(
-            &format!("list-append-8-{model}"),
+            "rw-register-2-threads",
             &h.to_edn(),
-            "list-append",
-            model,
+            "rw-register",
+            "serializable",
         );
-        assert!(v.valid, "{iso:?}: {}\n{}", v.path.display(), v.output);
+        assert!(v.valid, "{}\n{}", v.path.display(), v.output);
     }
 }
 
-/// Eight threads of rw-register transactions, at each level.
-#[test]
-fn elle_finds_no_anomaly_in_eight_thread_rw_register_histories() {
-    for (iso, model) in [
-        (Isolation::Serializable, "serializable"),
-        (Isolation::Snapshot, "snapshot-isolation"),
-    ] {
-        let h = workload(iso, false, 8, 40, 4);
-        let v = elle(
-            &format!("rw-register-8-{model}"),
-            &h.to_edn(),
-            "rw-register",
-            model,
-        );
-        assert!(v.valid, "{iso:?}: {}\n{}", v.path.display(), v.output);
+lpg_test! {
+    /// Eight threads of list-append transactions, at each level: Elle finds no
+    /// anomaly under the level's consistency model (serializable,
+    /// snapshot-isolation).
+    fn elle_finds_no_anomaly_in_eight_thread_list_append_histories(ctx) {
+        for (iso, model) in [
+            (Isolation::Serializable, "serializable"),
+            (Isolation::Snapshot, "snapshot-isolation"),
+        ] {
+            let h = workload(ctx, iso, true, 8, 40, 6);
+            let v = elle(
+                &format!("list-append-8-{model}"),
+                &h.to_edn(),
+                "list-append",
+                model,
+            );
+            assert!(v.valid, "{iso:?}: {}\n{}", v.path.display(), v.output);
+        }
+    }
+}
+
+lpg_test! {
+    /// Eight threads of rw-register transactions, at each level.
+    fn elle_finds_no_anomaly_in_eight_thread_rw_register_histories(ctx) {
+        for (iso, model) in [
+            (Isolation::Serializable, "serializable"),
+            (Isolation::Snapshot, "snapshot-isolation"),
+        ] {
+            let h = workload(ctx, iso, false, 8, 40, 4);
+            let v = elle(
+                &format!("rw-register-8-{model}"),
+                &h.to_edn(),
+                "rw-register",
+                model,
+            );
+            assert!(v.valid, "{iso:?}: {}\n{}", v.path.display(), v.output);
+        }
     }
 }
 
@@ -304,7 +308,7 @@ impl Templates<'_> {
         }
     }
 
-    fn distinct(&self, rng: &mut StdRng, n: usize) -> Vec<u64> {
+    fn distinct(&self, rng: &mut ChaCha8Rng, n: usize) -> Vec<u64> {
         let mut keys = Vec::with_capacity(n);
         while keys.len() < n {
             let k = rng.random_range(0..self.keys);
@@ -316,7 +320,7 @@ impl Templates<'_> {
     }
 
     /// Picks a template, with Turso's weights, and plans it.
-    fn plan(&self, rng: &mut StdRng) -> Plan {
+    fn plan(&self, rng: &mut ChaCha8Rng) -> Plan {
         let ops = |ops| Plan {
             ops,
             rollback: false,
@@ -499,6 +503,7 @@ fn run_graph_ops(e: &Engine, k: &GraphKeys, iso: Isolation, plan: &mut Plan) -> 
 /// [`workload`] on the graph ([`GraphKeys`]), with the transactions of
 /// [`Templates`].
 pub(super) fn graph_workload(
+    ctx: &mut TestContext,
     iso: Isolation,
     list: bool,
     threads: usize,
@@ -509,7 +514,7 @@ pub(super) fn graph_workload(
     let k = graph_keys(&e, keys);
     let h = History::default();
     let next = crate::sync::atomic::AtomicU64::new(1);
-    let base = seed();
+    let base: u64 = ctx.rng().random();
     std::thread::scope(|s| {
         for th in 0..threads {
             let (e, h, k) = (&e, &h, &k);
@@ -519,7 +524,7 @@ pub(super) fn graph_workload(
                 next: &next,
             };
             s.spawn(move || {
-                let mut rng = StdRng::seed_from_u64(base.wrapping_add(th as u64));
+                let mut rng = ChaCha8Rng::seed_from_u64(base.wrapping_add(th as u64));
                 for _ in 0..txs {
                     let mut plan = t.plan(&mut rng);
                     h.record(Event::Invoke, th, plan.ops.clone());
@@ -533,25 +538,26 @@ pub(super) fn graph_workload(
     h
 }
 
-/// rmp #35: eight threads of Turso's chaotic templates on graph operations
-/// (list-append on node list properties, rw-register on edge properties),
-/// at each level: Elle finds no anomaly under the level's consistency
-/// model.
-#[test]
-fn elle_finds_no_anomaly_in_eight_thread_graph_histories() {
-    for (iso, model) in [
-        (Isolation::Serializable, "serializable"),
-        (Isolation::Snapshot, "snapshot-isolation"),
-    ] {
-        for (list, keys, name) in [(true, 6, "list-append"), (false, 4, "rw-register")] {
-            let h = graph_workload(iso, list, 8, 40, keys);
-            let v = elle(&format!("graph-{name}-8-{model}"), &h.to_edn(), name, model);
-            assert!(
-                v.valid,
-                "{iso:?} {name}: {}\n{}",
-                v.path.display(),
-                v.output
-            );
+lpg_test! {
+    /// rmp #35: eight threads of Turso's chaotic templates on graph operations
+    /// (list-append on node list properties, rw-register on edge properties),
+    /// at each level: Elle finds no anomaly under the level's consistency
+    /// model.
+    fn elle_finds_no_anomaly_in_eight_thread_graph_histories(ctx) {
+        for (iso, model) in [
+            (Isolation::Serializable, "serializable"),
+            (Isolation::Snapshot, "snapshot-isolation"),
+        ] {
+            for (list, keys, name) in [(true, 6, "list-append"), (false, 4, "rw-register")] {
+                let h = graph_workload(ctx, iso, list, 8, 40, keys);
+                let v = elle(&format!("graph-{name}-8-{model}"), &h.to_edn(), name, model);
+                assert!(
+                    v.valid,
+                    "{iso:?} {name}: {}\n{}",
+                    v.path.display(),
+                    v.output
+                );
+            }
         }
     }
 }

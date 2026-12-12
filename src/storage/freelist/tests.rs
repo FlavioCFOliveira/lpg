@@ -10,7 +10,7 @@ use crate::storage::engine::Engine;
 use crate::storage::fault::Crash;
 use crate::storage::page::PAGE_BYTES;
 use crate::storage::{FsStorage, Storage};
-use crate::test_support::{graph_dir, seed, test_dirs};
+use crate::test_support::{graph_dir, lpg_test, test_dirs};
 use crate::tx::commit::Ids;
 use crate::tx::commit::tests::{Model, assert_state, fault, sink};
 
@@ -454,58 +454,59 @@ fn open_and_the_integrity_check_find_a_broken_chain() {
     assert!(matches!(r, Err(Error::Corruption(_))), "{:?}", r.err());
 }
 
-/// FR-REC-001, TS-13: after a drop without close and a crash that tears
-/// the unsynced writes, the free list that recovery rebuilds from the WAL
-/// is the committed one: page 0 matches the trunks, the integrity check
-/// passes, every listed page is reusable at once, and reusing them keeps
-/// the data. The commits span three trunks and take pages from the head.
-/// Runs in the persistent lab directory when `LPG_LAB_EXT4` is set.
-#[test]
-fn the_free_list_survives_a_crash_and_is_reused() {
-    let dir = test_dirs().remove(0);
-    let d = dir.path();
-    let fault = fault();
-    let cap = 32 << 20;
-    let e = Engine::create(d, fault.clone(), cap, crate::test_support::OWNER, sink()).unwrap();
-    let tree = e.create_trees(1).unwrap()[0];
-    let mut model = Model::new();
-    fn commit(e: &Engine, w: &[Write<'_>]) {
-        e.commit(w, Ids::default()).unwrap();
+lpg_test! {
+    /// FR-REC-001, TS-13: after a drop without close and a crash that tears
+    /// the unsynced writes, the free list that recovery rebuilds from the WAL
+    /// is the committed one: page 0 matches the trunks, the integrity check
+    /// passes, every listed page is reusable at once, and reusing them keeps
+    /// the data. The commits span three trunks and take pages from the head.
+    /// Runs in the persistent lab directory when `LPG_LAB_EXT4` is set.
+    fn the_free_list_survives_a_crash_and_is_reused(ctx) {
+        let dir = test_dirs().remove(0);
+        let d = dir.path();
+        let fault = fault();
+        let cap = 32 << 20;
+        let e = Engine::create(d, fault.clone(), cap, crate::test_support::OWNER, sink()).unwrap();
+        let tree = e.create_trees(1).unwrap()[0];
+        let mut model = Model::new();
+        fn commit(e: &Engine, w: &[Write<'_>]) {
+            e.commit(w, Ids::default()).unwrap();
+        }
+        for (k, pages) in [(b"a", TRUNK_CAP), (b"b", TRUNK_CAP), (b"c", 200)] {
+            let v = value_of(pages, k[0]);
+            commit(&e, &[put(tree, k, &v)]);
+            model.insert(k.to_vec(), v);
+        }
+        e.checkpoint().unwrap();
+        commit(&e, &[del(tree, b"a"), del(tree, b"b"), del(tree, b"c")]);
+        model.clear();
+        // Take part of the head trunk.
+        let v = value_of(300, 9);
+        commit(&e, &[put(tree, b"d", &v)]);
+        model.insert(b"d".to_vec(), v);
+        let (pages, trunks) = listed(&e.store());
+        assert_eq!(trunks.len(), 3, "precondition");
+        let last_batch = e.store().applied();
+        drop(e);
+        fault.crash(Crash::Tear { seed: rand::RngExt::random(ctx.rng()) }).unwrap();
+        let e = Engine::open(d, fault.clone(), cap, sink()).unwrap();
+        assert!(e.recovered().groups > 0);
+        assert_state(&e, tree, &model);
+        let s = e.store();
+        assert_eq!(listed(&s), (pages.clone(), trunks.clone()));
+        assert!(s.applied() <= last_batch && s.applied() > 0);
+        let _reader = s.reader();
+        assert_eq!(
+            s.lock().free_list().reusable(s.horizon()),
+            pages.len() as u64
+        );
+        let before = e.data().page_count();
+        let v = value_of(pages.len() - 10, 5);
+        commit(&e, &[put(tree, b"e", &v)]);
+        model.insert(b"e".to_vec(), v);
+        assert_eq!(e.data().page_count(), before, "listed pages not reused");
+        assert_state(&e, tree, &model);
     }
-    for (k, pages) in [(b"a", TRUNK_CAP), (b"b", TRUNK_CAP), (b"c", 200)] {
-        let v = value_of(pages, k[0]);
-        commit(&e, &[put(tree, k, &v)]);
-        model.insert(k.to_vec(), v);
-    }
-    e.checkpoint().unwrap();
-    commit(&e, &[del(tree, b"a"), del(tree, b"b"), del(tree, b"c")]);
-    model.clear();
-    // Take part of the head trunk.
-    let v = value_of(300, 9);
-    commit(&e, &[put(tree, b"d", &v)]);
-    model.insert(b"d".to_vec(), v);
-    let (pages, trunks) = listed(&e.store());
-    assert_eq!(trunks.len(), 3, "precondition");
-    let last_batch = e.store().applied();
-    drop(e);
-    fault.crash(Crash::Tear { seed: seed() }).unwrap();
-    let e = Engine::open(d, fault.clone(), cap, sink()).unwrap();
-    assert!(e.recovered().groups > 0);
-    assert_state(&e, tree, &model);
-    let s = e.store();
-    assert_eq!(listed(&s), (pages.clone(), trunks.clone()));
-    assert!(s.applied() <= last_batch && s.applied() > 0);
-    let _reader = s.reader();
-    assert_eq!(
-        s.lock().free_list().reusable(s.horizon()),
-        pages.len() as u64
-    );
-    let before = e.data().page_count();
-    let v = value_of(pages.len() - 10, 5);
-    commit(&e, &[put(tree, b"e", &v)]);
-    model.insert(b"e".to_vec(), v);
-    assert_eq!(e.data().page_count(), before, "listed pages not reused");
-    assert_state(&e, tree, &model);
 }
 
 /// rmp #88 (TS-05 Registry, TS-08): each overflow block of a registry is

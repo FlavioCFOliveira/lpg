@@ -37,7 +37,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rand::rngs::StdRng;
+use rand::rngs::ChaCha8Rng;
 use rand::{RngExt, SeedableRng};
 
 use super::{
@@ -148,7 +148,7 @@ pub(crate) fn commit_pages(
     keys: u64,
     pages: u64,
     fill: u8,
-    rng: &mut StdRng,
+    rng: &mut ChaCha8Rng,
 ) {
     let span = (pages - 1) * STRIDE + 1;
     let first = rng.random_range(0..keys - span + 1);
@@ -182,7 +182,7 @@ fn round(db: &Db, threads: u64, pages: u64, n: u64, seed: u64) -> Round {
         for th in 0..threads {
             let (e, tree) = (&db.engine, db.tree);
             s.spawn(move || {
-                let mut rng = StdRng::seed_from_u64(seed * 1_000 + th);
+                let mut rng = ChaCha8Rng::seed_from_u64(seed * 1_000 + th);
                 for i in 0..n {
                     commit_pages(e, tree, KEYS, pages, (th + i) as u8, &mut rng);
                 }

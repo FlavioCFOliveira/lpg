@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use rand::rngs::StdRng;
+use rand::rngs::ChaCha8Rng;
 use rand::{RngExt, SeedableRng};
 
 use super::*;
@@ -11,7 +11,7 @@ use crate::storage::btree::Write;
 use crate::storage::engine::Engine;
 use crate::storage::fault::{Fault, FaultStorage, Kind};
 use crate::storage::sort::MIN_MEMORY;
-use crate::test_support::{OWNER, graph_dir, no_flush, seed};
+use crate::test_support::{OWNER, graph_dir, lpg_test, no_flush};
 
 const CAP: u64 = 16 << 20;
 
@@ -97,7 +97,7 @@ fn create_removes_the_files_left_in_tmp() {
 /// `n` records with distinct random keys of 1 to 40 bytes and values of 0
 /// to 300 bytes, sorted by key.
 fn sorted_records(n: usize, seed: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
-    let mut rng = StdRng::seed_from_u64(seed);
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let mut m = std::collections::BTreeMap::new();
     while m.len() < n {
         let mut k = vec![0u8; rng.random_range(1..=40)];
@@ -108,97 +108,98 @@ fn sorted_records(n: usize, seed: u64) -> Vec<(Vec<u8>, Vec<u8>)> {
     m.into_iter().collect()
 }
 
-/// rmp #74: a run of 10⁵ records round-trips: every record comes back in
-/// order from a cursor at the smallest key; point lookups find present keys
-/// (sampled, with the first and last) with their values and miss absent
-/// ones; cursors from lower bounds between, at and beyond the keys start at
-/// the right record. The writer's and reader's memory is reserved and
-/// given back; the files are removed when the run is dropped.
-#[test]
-fn a_run_of_100_000_records_round_trips_with_lookups_and_cursors() {
-    let dir = graph_dir();
-    let d = dir.path();
-    let (e, _) = engine(d, no_flush());
-    let sd = seed();
-    let recs = sorted_records(100_000, sd);
-    let used = e.accountant().used();
-    let mut sd_dir = e.spill_dir("ws");
-    let mut w = RunWriter::new(&mut sd_dir, e.pool()).unwrap();
-    assert!(e.accountant().used() >= used + RUN_WRITER_MEMORY as u64);
-    for (k, v) in &recs {
-        w.add(k, v).unwrap();
-    }
-    assert!(matches!(
-        w.add(&recs[0].0, b""),
-        Err(Error::InvalidArgument(_))
-    ));
-    let file = w.finish().unwrap();
-    assert_eq!(e.accountant().used(), used, "writer memory released");
-    assert_eq!(
-        tmp_names(&FsStorage, d).len(),
-        1,
-        "the offsets file is gone"
-    );
-    let mut r = RunReader::open(file, e.pool()).unwrap();
-    assert_eq!(r.len(), recs.len() as u64);
-    assert_eq!(
-        r.bounds(),
-        (recs[0].0.as_slice(), recs[recs.len() - 1].0.as_slice())
-    );
-    // Every record, in order.
-    let (mut k, mut v) = (Vec::new(), Vec::new());
-    let mut c = r.range(&[], e.pool()).unwrap();
-    for (ek, ev) in &recs {
-        assert!(c.next_into(&mut k, &mut v).unwrap());
-        assert!(&k == ek && &v == ev, "a record differs");
-    }
-    assert!(!c.next_into(&mut k, &mut v).unwrap());
-    drop(c);
-    // Point lookups.
-    let mut rng = StdRng::seed_from_u64(sd ^ 1);
-    let probe = |i: usize, r: &mut RunReader| {
-        let mut got = Vec::new();
-        assert!(r.get(&recs[i].0, &mut got).unwrap(), "key {i} not found");
-        assert_eq!(got, recs[i].1);
-        // An absent key just above it: the key with a 0 byte appended is
-        // below every longer key that has it as a prefix and above it.
-        let mut absent = recs[i].0.clone();
-        absent.push(0);
-        if recs.get(i + 1).is_none_or(|n| n.0 != absent) {
-            assert!(!r.get(&absent, &mut got).unwrap());
+lpg_test! {
+    /// rmp #74: a run of 10⁵ records round-trips: every record comes back in
+    /// order from a cursor at the smallest key; point lookups find present keys
+    /// (sampled, with the first and last) with their values and miss absent
+    /// ones; cursors from lower bounds between, at and beyond the keys start at
+    /// the right record. The writer's and reader's memory is reserved and
+    /// given back; the files are removed when the run is dropped.
+    fn a_run_of_100_000_records_round_trips_with_lookups_and_cursors(ctx) {
+        let dir = ctx.temp_dir().to_path_buf();
+        let d = dir.as_path();
+        let (e, _) = engine(d, no_flush());
+        let sd: u64 = ctx.rng().random();
+        let recs = sorted_records(100_000, sd);
+        let used = e.accountant().used();
+        let mut sd_dir = e.spill_dir("ws");
+        let mut w = RunWriter::new(&mut sd_dir, e.pool()).unwrap();
+        assert!(e.accountant().used() >= used + RUN_WRITER_MEMORY as u64);
+        for (k, v) in &recs {
+            w.add(k, v).unwrap();
         }
-    };
-    for i in [0, recs.len() - 1] {
-        probe(i, &mut r);
-    }
-    for _ in 0..2_000 {
-        probe(rng.random_range(0..recs.len()), &mut r);
-    }
-    let mut got = Vec::new();
-    assert!(!r.get(&[], &mut got).unwrap());
-    assert!(!r.get(&[0xFF; 41], &mut got).unwrap());
-    // Cursors from lower bounds.
-    for _ in 0..200 {
-        let i = rng.random_range(0..recs.len());
-        let mut lower = recs[i].0.clone();
-        let want = if rng.random::<bool>() {
-            i
-        } else {
-            lower.push(0);
-            recs.partition_point(|(k, _)| k < &lower)
-        };
-        let mut c = r.range(&lower, e.pool()).unwrap();
-        for (ek, ev) in recs.iter().skip(want).take(3) {
+        assert!(matches!(
+            w.add(&recs[0].0, b""),
+            Err(Error::InvalidArgument(_))
+        ));
+        let file = w.finish().unwrap();
+        assert_eq!(e.accountant().used(), used, "writer memory released");
+        assert_eq!(
+            tmp_names(&FsStorage, d).len(),
+            1,
+            "the offsets file is gone"
+        );
+        let mut r = RunReader::open(file, e.pool()).unwrap();
+        assert_eq!(r.len(), recs.len() as u64);
+        assert_eq!(
+            r.bounds(),
+            (recs[0].0.as_slice(), recs[recs.len() - 1].0.as_slice())
+        );
+        // Every record, in order.
+        let (mut k, mut v) = (Vec::new(), Vec::new());
+        let mut c = r.range(&[], e.pool()).unwrap();
+        for (ek, ev) in &recs {
             assert!(c.next_into(&mut k, &mut v).unwrap());
-            assert!(&k == ek && &v == ev);
+            assert!(&k == ek && &v == ev, "a record differs");
         }
+        assert!(!c.next_into(&mut k, &mut v).unwrap());
+        drop(c);
+        // Point lookups.
+        let mut rng = ChaCha8Rng::seed_from_u64(sd ^ 1);
+        let probe = |i: usize, r: &mut RunReader| {
+            let mut got = Vec::new();
+            assert!(r.get(&recs[i].0, &mut got).unwrap(), "key {i} not found");
+            assert_eq!(got, recs[i].1);
+            // An absent key just above it: the key with a 0 byte appended is
+            // below every longer key that has it as a prefix and above it.
+            let mut absent = recs[i].0.clone();
+            absent.push(0);
+            if recs.get(i + 1).is_none_or(|n| n.0 != absent) {
+                assert!(!r.get(&absent, &mut got).unwrap());
+            }
+        };
+        for i in [0, recs.len() - 1] {
+            probe(i, &mut r);
+        }
+        for _ in 0..2_000 {
+            probe(rng.random_range(0..recs.len()), &mut r);
+        }
+        let mut got = Vec::new();
+        assert!(!r.get(&[], &mut got).unwrap());
+        assert!(!r.get(&[0xFF; 41], &mut got).unwrap());
+        // Cursors from lower bounds.
+        for _ in 0..200 {
+            let i = rng.random_range(0..recs.len());
+            let mut lower = recs[i].0.clone();
+            let want = if rng.random::<bool>() {
+                i
+            } else {
+                lower.push(0);
+                recs.partition_point(|(k, _)| k < &lower)
+            };
+            let mut c = r.range(&lower, e.pool()).unwrap();
+            for (ek, ev) in recs.iter().skip(want).take(3) {
+                assert!(c.next_into(&mut k, &mut v).unwrap());
+                assert!(&k == ek && &v == ev);
+            }
+        }
+        let mut c = r.range(&[0xFF; 41], e.pool()).unwrap();
+        assert!(!c.next_into(&mut k, &mut v).unwrap());
+        drop(c);
+        drop(r);
+        assert!(tmp_names(&FsStorage, d).is_empty(), "the run is removed");
+        assert_eq!(e.accountant().used(), used);
     }
-    let mut c = r.range(&[0xFF; 41], e.pool()).unwrap();
-    assert!(!c.next_into(&mut k, &mut v).unwrap());
-    drop(c);
-    drop(r);
-    assert!(tmp_names(&FsStorage, d).is_empty(), "the run is removed");
-    assert_eq!(e.accountant().used(), used);
 }
 
 /// An empty run and a run with records spanning several blocks (values of
@@ -491,7 +492,7 @@ impl Budget for Quota<'_> {
 
 /// `n` records of 0 to `max` random bytes, each led by its index, so that
 /// a wrong order shows.
-fn spool_records(n: usize, max: usize, rng: &mut StdRng) -> Vec<Vec<u8>> {
+fn spool_records(n: usize, max: usize, rng: &mut ChaCha8Rng) -> Vec<Vec<u8>> {
     (0..n)
         .map(|i| {
             let mut r = (i as u32).to_be_bytes().to_vec();
@@ -502,197 +503,199 @@ fn spool_records(n: usize, max: usize, rng: &mut StdRng) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// rmp #86: a `RowSpool` returns its records in push order whether they
-/// stay in memory, cross from memory to its file at the refusal, or go to
-/// the file from the first record (a budget that grants nothing, so the
-/// minimum is asked past the quota); records longer than the write buffer
-/// included. The budget never reserves more than the quota beyond the
-/// minimum, the file is removed when the spool is dropped and the
-/// reservation is given back.
-#[test]
-fn a_row_spool_returns_records_in_push_order_across_memory_and_file() {
-    let dir = graph_dir();
-    let d = dir.path();
-    let (e, _) = engine(d, no_flush());
-    let sd = seed();
-    let mut rng = StdRng::seed_from_u64(sd);
-    let used = e.accountant().used();
-    // (quota, records, longest record): in memory; crossing; file only.
-    for (quota, n, max) in [(1 << 20, 500, 300), (192 << 10, 3_000, 300), (0, 400, 300)] {
-        let mut recs = spool_records(n, max, &mut rng);
-        // Two records longer than the 64 KiB write buffer.
-        recs[n / 3].resize(100_000, 7);
-        recs[n / 2].resize(200_000, 9);
-        let mut b = Quota::new(e.pool(), quota);
-        let mut spool = RowSpool::new(e.spill_dir(OP_KIND));
-        let mut crossed_at = None;
-        for (i, r) in recs.iter().enumerate() {
-            spool.push(r, &mut b).unwrap();
-            if spool.spilled() && crossed_at.is_none() {
-                crossed_at = Some(i);
+lpg_test! {
+    /// rmp #86: a `RowSpool` returns its records in push order whether they
+    /// stay in memory, cross from memory to its file at the refusal, or go to
+    /// the file from the first record (a budget that grants nothing, so the
+    /// minimum is asked past the quota); records longer than the write buffer
+    /// included. The budget never reserves more than the quota beyond the
+    /// minimum, the file is removed when the spool is dropped and the
+    /// reservation is given back.
+    fn a_row_spool_returns_records_in_push_order_across_memory_and_file(ctx) {
+        let dir = ctx.temp_dir().to_path_buf();
+        let d = dir.as_path();
+        let (e, _) = engine(d, no_flush());
+        let sd: u64 = ctx.rng().random();
+        let mut rng = ChaCha8Rng::seed_from_u64(sd);
+        let used = e.accountant().used();
+        // (quota, records, longest record): in memory; crossing; file only.
+        for (quota, n, max) in [(1 << 20, 500, 300), (192 << 10, 3_000, 300), (0, 400, 300)] {
+            let mut recs = spool_records(n, max, &mut rng);
+            // Two records longer than the 64 KiB write buffer.
+            recs[n / 3].resize(100_000, 7);
+            recs[n / 2].resize(200_000, 9);
+            let mut b = Quota::new(e.pool(), quota);
+            let mut spool = RowSpool::new(e.spill_dir(OP_KIND));
+            let mut crossed_at = None;
+            for (i, r) in recs.iter().enumerate() {
+                spool.push(r, &mut b).unwrap();
+                if spool.spilled() && crossed_at.is_none() {
+                    crossed_at = Some(i);
+                }
             }
+            assert_eq!(spool.len(), n as u64);
+            match quota {
+                0 => assert_eq!(crossed_at, Some(0), "a spool without budget writes at once"),
+                q if q == 1 << 20 => assert!(crossed_at.is_none(), "the spool stays in memory"),
+                _ => assert!(
+                    crossed_at.is_some_and(|i| i > 0),
+                    "the spool crosses to its file"
+                ),
+            }
+            if quota == 192 << 10 {
+                assert!(b.peak <= quota, "{} > {quota}", b.peak);
+            }
+            let mut got = Vec::with_capacity(n);
+            while let Some(r) = spool.next(&mut b).unwrap() {
+                got.push(r.to_vec());
+            }
+            assert!(got == recs, "records out of push order (quota {quota})");
+            assert!(spool.next(&mut b).unwrap().is_none());
+            assert!(matches!(
+                spool.push(b"late", &mut b),
+                Err(Error::InvalidArgument(_))
+            ));
+            drop(spool);
+            drop(b);
+            assert!(
+                tmp_names(&FsStorage, d).is_empty(),
+                "the spool's file is removed"
+            );
+            assert_eq!(e.accountant().used(), used);
         }
-        assert_eq!(spool.len(), n as u64);
-        match quota {
-            0 => assert_eq!(crossed_at, Some(0), "a spool without budget writes at once"),
-            q if q == 1 << 20 => assert!(crossed_at.is_none(), "the spool stays in memory"),
-            _ => assert!(
-                crossed_at.is_some_and(|i| i > 0),
-                "the spool crosses to its file"
-            ),
-        }
-        if quota == 192 << 10 {
-            assert!(b.peak <= quota, "{} > {quota}", b.peak);
-        }
-        let mut got = Vec::with_capacity(n);
-        while let Some(r) = spool.next(&mut b).unwrap() {
-            got.push(r.to_vec());
-        }
-        assert!(got == recs, "records out of push order (quota {quota})");
-        assert!(spool.next(&mut b).unwrap().is_none());
-        assert!(matches!(
-            spool.push(b"late", &mut b),
-            Err(Error::InvalidArgument(_))
-        ));
-        drop(spool);
-        drop(b);
-        assert!(
-            tmp_names(&FsStorage, d).is_empty(),
-            "the spool's file is removed"
-        );
-        assert_eq!(e.accountant().used(), used);
     }
 }
 
-/// rmp #86: a `SpillMap` gives the lookups of a `BTreeMap` model under a
-/// seeded sequence of inserts (new keys and overwrites, values of 0 to 200
-/// bytes and, one in 40, of 5 000 bytes, longer than a block) and lookups that freezes 1, 2, 5, 8, 9, 13 and 20 runs, so that
-/// compaction above 8 runs is exercised once and twice. Every lookup of
-/// the sequence (a quarter of it, then 300 after the last run) and, at its
-/// end, every 7th key of the model and its last key give the model's
-/// answer: the newest value, or no value. Absent keys are not found. Files
-/// and memory are given back when the map is dropped.
-#[test]
-fn a_spill_map_equals_a_btreemap_model_with_1_to_20_runs() {
-    let dir = graph_dir();
-    let d = dir.path();
-    let (e, _) = engine(d, no_flush());
-    let sd = seed();
-    let used = e.accountant().used();
-    // A budget of the free space of a freeze, the readers of 9 runs and
-    // 10 000 bytes of entries; a compaction asks past it.
-    let quota = FREEZE + ((MAX_RUNS + 1) * RUN_READER_MEMORY) as u64 + 10_000;
-    let mut written = Vec::new();
-    for target in [1usize, 2, 5, 8, 9, 13, 20] {
-        // Keys drawn from a range that grows with the target, so that
-        // overwrites hit both the map and every run.
-        let ops = 400 * target + 400;
-        let mut rng = StdRng::seed_from_u64(sd ^ target as u64);
-        let mut b = Quota::new(e.pool(), quota);
-        let mut map = SpillMap::new(e.spill_dir(OP_KIND));
-        let mut model = std::collections::BTreeMap::<Vec<u8>, Vec<u8>>::new();
-        let key = |rng: &mut StdRng| -> Vec<u8> {
-            let k: u32 = rng.random_range(0..(ops as u32));
-            let mut v = k.to_be_bytes().to_vec();
-            v.extend(std::iter::repeat_n(b'k', (k % 13) as usize));
-            v
-        };
-        let mut got = Vec::new();
-        // Operations until the target run count is written, then lookups
-        // only.
-        let mut after = 0;
-        let mut steps = 0;
-        while after < 300 {
-            steps += 1;
-            assert!(
-                steps < 100_000,
-                "{} runs after {steps} operations",
-                map.written
-            );
-            let k = key(&mut rng);
-            if map.written == target {
-                after += 1;
-            }
-            if map.written == target || rng.random_range(0..4) == 0 {
-                let want = model.get(&k);
-                assert_eq!(map.get(&k, &mut got).unwrap(), want.is_some());
-                if let Some(v) = want {
-                    assert_eq!(&got, v);
+lpg_test! {
+    /// rmp #86: a `SpillMap` gives the lookups of a `BTreeMap` model under a
+    /// seeded sequence of inserts (new keys and overwrites, values of 0 to 200
+    /// bytes and, one in 40, of 5 000 bytes, longer than a block) and lookups that freezes 1, 2, 5, 8, 9, 13 and 20 runs, so that
+    /// compaction above 8 runs is exercised once and twice. Every lookup of
+    /// the sequence (a quarter of it, then 300 after the last run) and, at its
+    /// end, every 7th key of the model and its last key give the model's
+    /// answer: the newest value, or no value. Absent keys are not found. Files
+    /// and memory are given back when the map is dropped.
+    fn a_spill_map_equals_a_btreemap_model_with_1_to_20_runs(ctx) {
+        let dir = ctx.temp_dir().to_path_buf();
+        let d = dir.as_path();
+        let (e, _) = engine(d, no_flush());
+        let sd: u64 = ctx.rng().random();
+        let used = e.accountant().used();
+        // A budget of the free space of a freeze, the readers of 9 runs and
+        // 10 000 bytes of entries; a compaction asks past it.
+        let quota = FREEZE + ((MAX_RUNS + 1) * RUN_READER_MEMORY) as u64 + 10_000;
+        let mut written = Vec::new();
+        for target in [1usize, 2, 5, 8, 9, 13, 20] {
+            // Keys drawn from a range that grows with the target, so that
+            // overwrites hit both the map and every run.
+            let ops = 400 * target + 400;
+            let mut rng = ChaCha8Rng::seed_from_u64(sd ^ target as u64);
+            let mut b = Quota::new(e.pool(), quota);
+            let mut map = SpillMap::new(e.spill_dir(OP_KIND));
+            let mut model = std::collections::BTreeMap::<Vec<u8>, Vec<u8>>::new();
+            let key = |rng: &mut ChaCha8Rng| -> Vec<u8> {
+                let k: u32 = rng.random_range(0..(ops as u32));
+                let mut v = k.to_be_bytes().to_vec();
+                v.extend(std::iter::repeat_n(b'k', (k % 13) as usize));
+                v
+            };
+            let mut got = Vec::new();
+            // Operations until the target run count is written, then lookups
+            // only.
+            let mut after = 0;
+            let mut steps = 0;
+            while after < 300 {
+                steps += 1;
+                assert!(
+                    steps < 100_000,
+                    "{} runs after {steps} operations",
+                    map.written
+                );
+                let k = key(&mut rng);
+                if map.written == target {
+                    after += 1;
                 }
-            } else {
-                // One value in 40 is longer than a block (rmp #131: a
-                // record that starts a block and crosses into the next).
-                let len = if rng.random_range(0..40) == 0 {
-                    5_000
+                if map.written == target || rng.random_range(0..4) == 0 {
+                    let want = model.get(&k);
+                    assert_eq!(map.get(&k, &mut got).unwrap(), want.is_some());
+                    if let Some(v) = want {
+                        assert_eq!(&got, v);
+                    }
                 } else {
-                    rng.random_range(0..=200)
-                };
-                let v: Vec<u8> = (0..len).map(|_| rng.random()).collect();
-                map.insert(&k, &v, &mut b).unwrap();
-                model.insert(k, v);
+                    // One value in 40 is longer than a block (rmp #131: a
+                    // record that starts a block and crosses into the next).
+                    let len = if rng.random_range(0..40) == 0 {
+                        5_000
+                    } else {
+                        rng.random_range(0..=200)
+                    };
+                    let v: Vec<u8> = (0..len).map(|_| rng.random()).collect();
+                    map.insert(&k, &v, &mut b).unwrap();
+                    model.insert(k, v);
+                }
             }
-        }
-        written.push(map.written);
-        assert!(map.runs() <= MAX_RUNS, "{} runs left", map.runs());
-        // Every 7th key of the model, the first and the last: a lookup
-        // reads up to 8 runs, each block checked against its CRC-32C.
-        let last = model.len() - 1;
-        for (i, (k, v)) in model.iter().enumerate() {
-            if i % 7 == 0 || i == last {
-                assert!(map.get(k, &mut got).unwrap(), "a key is lost");
-                assert_eq!(&got, v, "a stale value");
+            written.push(map.written);
+            assert!(map.runs() <= MAX_RUNS, "{} runs left", map.runs());
+            // Every 7th key of the model, the first and the last: a lookup
+            // reads up to 8 runs, each block checked against its CRC-32C.
+            let last = model.len() - 1;
+            for (i, (k, v)) in model.iter().enumerate() {
+                if i % 7 == 0 || i == last {
+                    assert!(map.get(k, &mut got).unwrap(), "a key is lost");
+                    assert_eq!(&got, v, "a stale value");
+                }
             }
+            for k in 0..200u32 {
+                let absent = (ops as u32 + k).to_be_bytes();
+                assert!(!map.get(&absent, &mut got).unwrap());
+            }
+            // The merge cursor and `seek` (rmp #87) give the model's entries
+            // in key order, the newest value of each key, from any bound.
+            let mut c = map.cursor(&[], e.pool()).unwrap();
+            let mut all = Vec::new();
+            while let Some((k, v)) = c.next().unwrap() {
+                all.push((k.to_vec(), v.to_vec()));
+            }
+            drop(c);
+            assert!(
+                all.iter().map(|(k, v)| (k, v)).eq(model.iter()),
+                "{target} runs: cursor"
+            );
+            let mid = model.keys().nth(model.len() / 2).unwrap().clone();
+            let mut c = map.cursor(&mid, e.pool()).unwrap();
+            assert_eq!(
+                c.next().unwrap().map(|(k, _)| k.to_vec()),
+                Some(mid.clone())
+            );
+            drop(c);
+            let (mut k, mut v) = (Vec::new(), Vec::new());
+            let after = model
+                .range((
+                    std::ops::Bound::Excluded(mid.clone()),
+                    std::ops::Bound::Unbounded,
+                ))
+                .next();
+            assert_eq!(
+                map.seek(&mid, false, &mut k, &mut v).unwrap(),
+                after.is_some()
+            );
+            if let Some((ak, av)) = after {
+                assert_eq!((&k, &v), (ak, av), "{target} runs: seek");
+            }
+            if target <= MAX_RUNS {
+                assert!(b.peak <= b.quota, "{} > {}", b.peak, b.quota);
+            }
+            drop(map);
+            drop(b);
+            assert!(
+                tmp_names(&FsStorage, d).is_empty(),
+                "the map's runs are removed"
+            );
+            assert_eq!(e.accountant().used(), used);
         }
-        for k in 0..200u32 {
-            let absent = (ops as u32 + k).to_be_bytes();
-            assert!(!map.get(&absent, &mut got).unwrap());
-        }
-        // The merge cursor and `seek` (rmp #87) give the model's entries
-        // in key order, the newest value of each key, from any bound.
-        let mut c = map.cursor(&[], e.pool()).unwrap();
-        let mut all = Vec::new();
-        while let Some((k, v)) = c.next().unwrap() {
-            all.push((k.to_vec(), v.to_vec()));
-        }
-        drop(c);
-        assert!(
-            all.iter().map(|(k, v)| (k, v)).eq(model.iter()),
-            "{target} runs: cursor"
-        );
-        let mid = model.keys().nth(model.len() / 2).unwrap().clone();
-        let mut c = map.cursor(&mid, e.pool()).unwrap();
-        assert_eq!(
-            c.next().unwrap().map(|(k, _)| k.to_vec()),
-            Some(mid.clone())
-        );
-        drop(c);
-        let (mut k, mut v) = (Vec::new(), Vec::new());
-        let after = model
-            .range((
-                std::ops::Bound::Excluded(mid.clone()),
-                std::ops::Bound::Unbounded,
-            ))
-            .next();
-        assert_eq!(
-            map.seek(&mid, false, &mut k, &mut v).unwrap(),
-            after.is_some()
-        );
-        if let Some((ak, av)) = after {
-            assert_eq!((&k, &v), (ak, av), "{target} runs: seek");
-        }
-        if target <= MAX_RUNS {
-            assert!(b.peak <= b.quota, "{} > {}", b.peak, b.quota);
-        }
-        drop(map);
-        drop(b);
-        assert!(
-            tmp_names(&FsStorage, d).is_empty(),
-            "the map's runs are removed"
-        );
-        assert_eq!(e.accountant().used(), used);
+        println!("SpillMap runs written per sequence: {written:?}");
+        assert_eq!(written, [1, 2, 5, 8, 9, 13, 20]);
     }
-    println!("SpillMap runs written per sequence: {written:?}");
-    assert_eq!(written, [1, 2, 5, 8, 9, 13, 20]);
 }
 
 /// rmp #86: [`MAP_ENTRY`], the charge of a `SpillMap` entry besides its

@@ -7,7 +7,7 @@
 //! `73e83d1`, Apache-2.0): a root seed, a test seed mixed with a hash of the
 //! test's name, and a seed per iteration. Every seed feeds
 //! `ChaCha8Rng::seed_from_u64`, whose output rand_core treats as stable
-//! across versions; `StdRng` is not.
+//! across versions; rand's standard generator is not.
 //!
 //! [`murmur3`] is the first 64-bit word of MurmurHash3 `x64_128` (Austin
 //! Appleby, SMHasher `src/MurmurHash3.cpp`, placed in the public domain by
@@ -206,10 +206,14 @@ const SHOWN: &[&str] = &[
 ];
 
 /// The root seed of this process when `LPG_TEST_SEED` is unset: drawn
-/// once from the operating system, as randomizedtesting draws one per run.
+/// once from the operating system ([`rand::rngs::SysRng`]), as
+/// randomizedtesting draws one per run.
 fn os_root() -> u64 {
     static ROOT: OnceLock<u64> = OnceLock::new();
-    *ROOT.get_or_init(rand::random)
+    *ROOT.get_or_init(|| {
+        rand::TryRng::try_next_u64(&mut rand::rngs::SysRng)
+            .expect("the operating system gives a random root seed")
+    })
 }
 
 impl Config {

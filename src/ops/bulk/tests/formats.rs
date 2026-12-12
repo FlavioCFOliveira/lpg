@@ -2,6 +2,7 @@
 //! the FR-IMP-006 acceptance cases.
 
 use super::*;
+use crate::test_support::lpg_test;
 
 const FORMATS: [Format; 4] = [
     Format::Dump,
@@ -49,30 +50,31 @@ fn a_generated_graph_round_trips_through_every_format_and_mode() {
     round_trip(1, 12, 20);
 }
 
-/// rmp #59 acceptance: 200 generated graphs (100 fixed seeds, then 100
-/// from `LPG_SEED` or a random seed) with every property type and
-/// mixed-type properties, of 0 to 15 nodes and 0 to 25 edges, round-trip
-/// through each of the four formats by transactional import and by fast
-/// load with the same nodes, edges, labels and property values (floats
-/// bit-equal, NaN for NaN). The graphs run on four threads, each with its
-/// own database.
-#[test]
-fn two_hundred_generated_graphs_round_trip_through_every_format_and_mode() {
-    let base = crate::test_support::seed();
-    let seeds: Vec<u64> = (0..100)
-        .chain((0..100).map(|i| base.wrapping_add(i)))
-        .collect();
-    std::thread::scope(|sc| {
-        for chunk in seeds.chunks(50) {
-            sc.spawn(move || {
-                for &seed in chunk {
-                    let n = (seed % 16) as usize;
-                    let m = if n == 0 { 0 } else { (seed / 16 % 26) as usize };
-                    round_trip(seed, n, m);
-                }
-            });
-        }
-    });
+lpg_test! {
+    /// rmp #59 acceptance: 200 generated graphs (100 fixed seeds, then 100
+    /// consecutive seeds from a base drawn from the test's seed) with every property type and
+    /// mixed-type properties, of 0 to 15 nodes and 0 to 25 edges, round-trip
+    /// through each of the four formats by transactional import and by fast
+    /// load with the same nodes, edges, labels and property values (floats
+    /// bit-equal, NaN for NaN). The graphs run on four threads, each with its
+    /// own database.
+    fn two_hundred_generated_graphs_round_trip_through_every_format_and_mode(ctx) {
+        let base: u64 = rand::RngExt::random(ctx.rng());
+        let seeds: Vec<u64> = (0..100)
+            .chain((0..100).map(|i| base.wrapping_add(i)))
+            .collect();
+        std::thread::scope(|sc| {
+            for chunk in seeds.chunks(50) {
+                sc.spawn(move || {
+                    for &seed in chunk {
+                        let n = (seed % 16) as usize;
+                        let m = if n == 0 { 0 } else { (seed / 16 % 26) as usize };
+                        round_trip(seed, n, m);
+                    }
+                });
+            }
+        });
+    }
 }
 
 /// A graph of one node with properties `props`, exported to `format`;

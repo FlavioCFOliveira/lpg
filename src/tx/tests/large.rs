@@ -5,14 +5,15 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
-use rand::rngs::StdRng;
-use rand::{RngExt, SeedableRng};
+use rand::RngExt;
+use rand::rngs::ChaCha8Rng;
 
 use super::*;
 use crate::catalog::{DEFAULT_GRAPH_ID, DEFAULT_LOOKUP_IDS, TokenKind};
 use crate::storage::btree::{MAX_STAMPED_KEY, Write};
 use crate::storage::fault::{Crash, FaultStorage};
 use crate::storage::graph::{Graph, element_key, recount};
+use crate::test_support::lpg_test;
 use crate::tx::commit::{LargeCrash, REAPPLY_CRASH};
 use crate::types::Value;
 
@@ -125,120 +126,120 @@ fn a_transaction_writing_eight_times_the_cap_commits_on_the_large_path() {
     check(&e, "after a reopen");
 }
 
-/// rmp #87 AC 2: with 1 to 8 runs, a transaction's point reads, scans and
-/// index scans return its own writes merged with the committed state:
-/// creations, overwrites, label changes and deletes whose newest value
-/// lies in any run or in memory. One transaction is checked each time its
-/// write set gains a run.
-#[test]
-fn reads_own_writes_merge_one_to_eight_runs() {
-    let seed = crate::test_support::seed();
-    let mut rng = StdRng::seed_from_u64(seed);
-    let (_d, e) = db();
-    pause_gc(&e);
-    let l = e.token(TokenKind::Label, "L").unwrap();
-    let p = e.token(TokenKind::PropertyKey, "p").unwrap();
-    // Committed nodes, half of them with the label.
-    let mut committed = Vec::new();
-    {
-        let mut tx = e.begin(Isolation::Serializable).unwrap();
-        let g = graph(&mut tx);
-        for i in 0..64i64 {
-            let labels: &[u64] = if i % 2 == 0 { &[l] } else { &[] };
-            committed.push(tx.create_node(&g, labels, &[(p, Value::Int(i))]).unwrap());
+lpg_test! {
+    /// rmp #87 AC 2: with 1 to 8 runs, a transaction's point reads, scans and
+    /// index scans return its own writes merged with the committed state:
+    /// creations, overwrites, label changes and deletes whose newest value
+    /// lies in any run or in memory. One transaction is checked each time its
+    /// write set gains a run.
+    fn reads_own_writes_merge_one_to_eight_runs(ctx) {
+        let mut rng = ctx.stream("workload");
+        let (_d, e) = db();
+        pause_gc(&e);
+        let l = e.token(TokenKind::Label, "L").unwrap();
+        let p = e.token(TokenKind::PropertyKey, "p").unwrap();
+        // Committed nodes, half of them with the label.
+        let mut committed = Vec::new();
+        {
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            let g = graph(&mut tx);
+            for i in 0..64i64 {
+                let labels: &[u64] = if i % 2 == 0 { &[l] } else { &[] };
+                committed.push(tx.create_node(&g, labels, &[(p, Value::Int(i))]).unwrap());
+            }
+            tx.commit().unwrap();
         }
-        tx.commit().unwrap();
-    }
-    with_quota(256 << 10, || {
-        let mut tx = e.begin(Isolation::Serializable).unwrap();
-        let g = graph(&mut tx);
-        // The model: node -> Some((labelled, value)), or None once deleted.
-        let mut model: BTreeMap<u64, Option<(bool, i64)>> = committed
-            .iter()
-            .enumerate()
-            .map(|(i, &id)| (id, Some((i % 2 == 0, i as i64))))
-            .collect();
-        let mut live: Vec<u64> = committed.clone();
-        let mut step = 0i64;
-        for runs in 1..=8usize {
-            while tx.writes.runs() < runs {
-                step += 1;
-                let pick = |rng: &mut StdRng, live: &[u64]| live[rng.random_range(0..live.len())];
-                match rng.random_range(0..8) {
-                    0..=3 => {
-                        let id = tx
-                            .create_node(&g, &[l], &[(p, Value::Int(1000 + step))])
-                            .unwrap();
-                        model.insert(id, Some((true, 1000 + step)));
-                        live.push(id);
-                    }
-                    4 | 5 => {
-                        let id = pick(&mut rng, &live);
-                        tx.set_property(&g, id, p, Value::Int(-step)).unwrap();
-                        model.get_mut(&id).unwrap().as_mut().unwrap().1 = -step;
-                    }
-                    6 => {
-                        let id = pick(&mut rng, &live);
-                        let (has, _) = model[&id].unwrap();
-                        if has {
-                            tx.remove_label(&g, id, l).unwrap();
-                        } else {
-                            tx.add_label(&g, id, l).unwrap();
+        with_quota(256 << 10, || {
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            let g = graph(&mut tx);
+            // The model: node -> Some((labelled, value)), or None once deleted.
+            let mut model: BTreeMap<u64, Option<(bool, i64)>> = committed
+                .iter()
+                .enumerate()
+                .map(|(i, &id)| (id, Some((i % 2 == 0, i as i64))))
+                .collect();
+            let mut live: Vec<u64> = committed.clone();
+            let mut step = 0i64;
+            for runs in 1..=8usize {
+                while tx.writes.runs() < runs {
+                    step += 1;
+                    let pick = |rng: &mut ChaCha8Rng, live: &[u64]| live[rng.random_range(0..live.len())];
+                    match rng.random_range(0..8) {
+                        0..=3 => {
+                            let id = tx
+                                .create_node(&g, &[l], &[(p, Value::Int(1000 + step))])
+                                .unwrap();
+                            model.insert(id, Some((true, 1000 + step)));
+                            live.push(id);
                         }
-                        model.get_mut(&id).unwrap().as_mut().unwrap().0 = !has;
-                    }
-                    _ => {
-                        let i = rng.random_range(0..live.len());
-                        let id = live.swap_remove(i);
-                        assert!(tx.delete_node(&g, id, true).unwrap());
-                        model.insert(id, None);
+                        4 | 5 => {
+                            let id = pick(&mut rng, &live);
+                            tx.set_property(&g, id, p, Value::Int(-step)).unwrap();
+                            model.get_mut(&id).unwrap().as_mut().unwrap().1 = -step;
+                        }
+                        6 => {
+                            let id = pick(&mut rng, &live);
+                            let (has, _) = model[&id].unwrap();
+                            if has {
+                                tx.remove_label(&g, id, l).unwrap();
+                            } else {
+                                tx.add_label(&g, id, l).unwrap();
+                            }
+                            model.get_mut(&id).unwrap().as_mut().unwrap().0 = !has;
+                        }
+                        _ => {
+                            let i = rng.random_range(0..live.len());
+                            let id = live.swap_remove(i);
+                            assert!(tx.delete_node(&g, id, true).unwrap());
+                            model.insert(id, None);
+                        }
                     }
                 }
-            }
-            assert_eq!(tx.writes.runs(), runs);
-            // Point reads.
-            for (&id, want) in &model {
-                let got = tx.node(&g, id).unwrap();
-                match want {
-                    None => assert_eq!(got, None, "{runs} runs: deleted node {id}"),
-                    Some((has, v)) => {
-                        let (labels, props) = got.unwrap_or_else(|| panic!("node {id}"));
-                        assert_eq!(labels.contains(&l), *has, "{runs} runs: labels of {id}");
-                        assert_eq!(props, vec![(p, Value::Int(*v))], "{runs} runs: node {id}");
+                assert_eq!(tx.writes.runs(), runs);
+                // Point reads.
+                for (&id, want) in &model {
+                    let got = tx.node(&g, id).unwrap();
+                    match want {
+                        None => assert_eq!(got, None, "{runs} runs: deleted node {id}"),
+                        Some((has, v)) => {
+                            let (labels, props) = got.unwrap_or_else(|| panic!("node {id}"));
+                            assert_eq!(labels.contains(&l), *has, "{runs} runs: labels of {id}");
+                            assert_eq!(props, vec![(p, Value::Int(*v))], "{runs} runs: node {id}");
+                        }
                     }
                 }
-            }
-            // A scan of the node tree.
-            let mut scanned = Vec::new();
-            tx.scan_prefix(g.nodes, b"", |k, _| {
-                scanned.push(u64::from_be_bytes(k.try_into().unwrap()));
-                true
-            })
-            .unwrap();
-            let want: Vec<u64> = model
-                .iter()
-                .filter(|x| x.1.is_some())
-                .map(|x| *x.0)
-                .collect();
-            assert_eq!(scanned, want, "{runs} runs: scan");
-            // An index scan of the node lookup index over the label.
-            let (lo, hi) = (l.to_be_bytes(), (l + 1).to_be_bytes());
-            let got = tx
-                .index_scan(&g, DEFAULT_LOOKUP_IDS[0], &lo, Some(&hi))
+                // A scan of the node tree.
+                let mut scanned = Vec::new();
+                tx.scan_prefix(g.nodes, b"", |k, _| {
+                    scanned.push(u64::from_be_bytes(k.try_into().unwrap()));
+                    true
+                })
                 .unwrap();
-            let want: Vec<u64> = model
-                .iter()
-                .filter(|x| x.1.is_some_and(|(has, _)| has))
-                .map(|x| *x.0)
-                .collect();
-            assert_eq!(got, want, "{runs} runs: index scan");
-            println!(
-                "{runs} runs: {} nodes checked after {step} writes",
-                model.len()
-            );
-        }
-        tx.abort();
-    });
+                let want: Vec<u64> = model
+                    .iter()
+                    .filter(|x| x.1.is_some())
+                    .map(|x| *x.0)
+                    .collect();
+                assert_eq!(scanned, want, "{runs} runs: scan");
+                // An index scan of the node lookup index over the label.
+                let (lo, hi) = (l.to_be_bytes(), (l + 1).to_be_bytes());
+                let got = tx
+                    .index_scan(&g, DEFAULT_LOOKUP_IDS[0], &lo, Some(&hi))
+                    .unwrap();
+                let want: Vec<u64> = model
+                    .iter()
+                    .filter(|x| x.1.is_some_and(|(has, _)| has))
+                    .map(|x| *x.0)
+                    .collect();
+                assert_eq!(got, want, "{runs} runs: index scan");
+                println!(
+                    "{runs} runs: {} nodes checked after {step} writes",
+                    model.len()
+                );
+            }
+            tx.abort();
+        });
+    }
 }
 
 /// rmp #87 AC 3: an abort removes every spill file of the write set, and a
@@ -317,146 +318,147 @@ fn all_or_nothing(e: &Engine, l: u64, m: u64, what: &str) -> bool {
     new == 190
 }
 
-/// rmp #87 AC 4: crashes before the large commit's sync, after it, after
-/// a random internal batch of its apply and before `L_DONE`, each followed
-/// by the loss, the partial keep or the tearing of the unsynced writes
-/// ([`FaultStorage::crash`]), and crashes after a random number of storage
-/// calls of the commit, give all-or-nothing results after reopen; a commit
-/// that returned `Ok` is there; a crash after the sync is always there. The
-/// re-apply is idempotent: stopped after some batches, or whole but before
-/// its `L_DONE`, the next open applies it again to the same state. Runs on
-/// persistent storage (real `fsync`) when `LPG_LAB_EXT4` is set.
-#[test]
-fn large_commit_crashes_give_all_or_nothing_and_the_reapply_is_idempotent() {
-    let seed = crate::test_support::seed();
-    let lab = std::env::var_os("LPG_LAB_EXT4").is_some();
-    for root in crate::test_support::test_dirs() {
-        let mut rng = StdRng::seed_from_u64(seed);
-        let tmpfs = root.path().starts_with(crate::test_support::GRAPH_DIR);
-        let fresh = || {
-            let d = tempfile::tempdir_in(root.path()).unwrap();
-            let f = Arc::new(FaultStorage::new(Box::new(crate::storage::FsStorage)));
-            if tmpfs {
-                f.skip_device_sync();
+lpg_test! {
+    /// rmp #87 AC 4: crashes before the large commit's sync, after it, after
+    /// a random internal batch of its apply and before `L_DONE`, each followed
+    /// by the loss, the partial keep or the tearing of the unsynced writes
+    /// ([`FaultStorage::crash`]), and crashes after a random number of storage
+    /// calls of the commit, give all-or-nothing results after reopen; a commit
+    /// that returned `Ok` is there; a crash after the sync is always there. The
+    /// re-apply is idempotent: stopped after some batches, or whole but before
+    /// its `L_DONE`, the next open applies it again to the same state. Runs on
+    /// persistent storage (real `fsync`) when `LPG_LAB_EXT4` is set.
+    fn large_commit_crashes_give_all_or_nothing_and_the_reapply_is_idempotent(ctx) {
+        let lab = std::env::var_os("LPG_LAB_EXT4").is_some();
+        for root in crate::test_support::test_dirs() {
+            // The same stream in each directory, as one seed was before.
+            let mut rng = ctx.stream("workload");
+            let tmpfs = root.path().starts_with(crate::test_support::GRAPH_DIR);
+            let fresh = || {
+                let d = tempfile::tempdir_in(root.path()).unwrap();
+                let f = Arc::new(FaultStorage::new(Box::new(crate::storage::FsStorage)));
+                if tmpfs {
+                    f.skip_device_sync();
+                }
+                let e = Engine::create_tuned(
+                    d.path(),
+                    f.clone(),
+                    CAP,
+                    crate::test_support::OWNER,
+                    Arc::new(RecordingSink::default()),
+                    tuning(),
+                )
+                .unwrap();
+                pause_gc(&e);
+                let (l, m, old) = crash_base(&e);
+                (d, f, e, l, m, old)
+            };
+            let open = |d: &Path, f: &Arc<FaultStorage>| {
+                Engine::open_tuned(
+                    d,
+                    f.clone(),
+                    CAP,
+                    Arc::new(RecordingSink::default()),
+                    tuning(),
+                )
+            };
+            // A dry run counts the commit's storage calls and internal batches.
+            let (calls, batches) = {
+                let (_d, f, e, l, m, old) = fresh();
+                let before = f.points();
+                *e.core().large_crash.lock().unwrap() = Some(LargeCrash::Apply(u64::MAX));
+                crash_tx(&e, l, m, &old).unwrap();
+                let calls = f.points() - before;
+                // The dry run's internal batches (rmp #135: batches are halved
+                // to the reserve, so there can be many); a crash after the
+                // last one fails the commit, one more is never reached.
+                let b = e.core().large_batches.load(Ordering::Relaxed);
+                for (k, fails) in [(b, true), (b + 1, false)] {
+                    let (_d, _f, e, l, m, old) = fresh();
+                    *e.core().large_crash.lock().unwrap() = Some(LargeCrash::Apply(k));
+                    assert_eq!(
+                        crash_tx(&e, l, m, &old).is_err(),
+                        fails,
+                        "Apply({k}) of {b}"
+                    );
+                }
+                (calls, b)
+            };
+            assert!(batches >= 3, "precondition: {batches} internal batches");
+            println!("{batches} internal batches, {calls} storage calls");
+            let modes = |rng: &mut ChaCha8Rng| match rng.random_range(0..3) {
+                0 => Crash::DropAll,
+                1 => Crash::KeepRandom { seed: rng.random() },
+                _ => Crash::Tear { seed: rng.random() },
+            };
+            let mut points = vec![
+                LargeCrash::BeforeSync,
+                LargeCrash::AfterSync,
+                LargeCrash::Apply(1),
+                LargeCrash::Apply(batches),
+                LargeCrash::BeforeDone,
+            ];
+            for _ in 0..if lab { 6 } else { 2 } {
+                points.push(LargeCrash::Apply(rng.random_range(1..=batches)));
             }
-            let e = Engine::create_tuned(
-                d.path(),
-                f.clone(),
-                CAP,
-                crate::test_support::OWNER,
-                Arc::new(RecordingSink::default()),
-                tuning(),
-            )
-            .unwrap();
-            pause_gc(&e);
-            let (l, m, old) = crash_base(&e);
-            (d, f, e, l, m, old)
-        };
-        let open = |d: &Path, f: &Arc<FaultStorage>| {
-            Engine::open_tuned(
-                d,
-                f.clone(),
-                CAP,
-                Arc::new(RecordingSink::default()),
-                tuning(),
-            )
-        };
-        // A dry run counts the commit's storage calls and internal batches.
-        let (calls, batches) = {
-            let (_d, f, e, l, m, old) = fresh();
-            let before = f.points();
-            *e.core().large_crash.lock().unwrap() = Some(LargeCrash::Apply(u64::MAX));
-            crash_tx(&e, l, m, &old).unwrap();
-            let calls = f.points() - before;
-            // The dry run's internal batches (rmp #135: batches are halved
-            // to the reserve, so there can be many); a crash after the
-            // last one fails the commit, one more is never reached.
-            let b = e.core().large_batches.load(Ordering::Relaxed);
-            for (k, fails) in [(b, true), (b + 1, false)] {
-                let (_d, _f, e, l, m, old) = fresh();
-                *e.core().large_crash.lock().unwrap() = Some(LargeCrash::Apply(k));
-                assert_eq!(
-                    crash_tx(&e, l, m, &old).is_err(),
-                    fails,
-                    "Apply({k}) of {b}"
-                );
+            let mut there = 0;
+            for at in points {
+                let (d, f, e, l, m, old) = fresh();
+                *e.core().large_crash.lock().unwrap() = Some(at);
+                assert!(crash_tx(&e, l, m, &old).is_err(), "{at:?}");
+                drop(e);
+                let mode = modes(&mut rng);
+                f.crash(mode).unwrap();
+                let e = open(d.path(), &f).unwrap();
+                let got = all_or_nothing(&e, l, m, &format!("{at:?}, {mode:?}"));
+                if at != LargeCrash::BeforeSync {
+                    assert!(got, "{at:?}: committed after the sync");
+                }
+                there += usize::from(got);
             }
-            (calls, b)
-        };
-        assert!(batches >= 3, "precondition: {batches} internal batches");
-        println!("{batches} internal batches, {calls} storage calls");
-        let modes = |rng: &mut StdRng| match rng.random_range(0..3) {
-            0 => Crash::DropAll,
-            1 => Crash::KeepRandom { seed: rng.random() },
-            _ => Crash::Tear { seed: rng.random() },
-        };
-        let mut points = vec![
-            LargeCrash::BeforeSync,
-            LargeCrash::AfterSync,
-            LargeCrash::Apply(1),
-            LargeCrash::Apply(batches),
-            LargeCrash::BeforeDone,
-        ];
-        for _ in 0..if lab { 6 } else { 2 } {
-            points.push(LargeCrash::Apply(rng.random_range(1..=batches)));
-        }
-        let mut there = 0;
-        for at in points {
-            let (d, f, e, l, m, old) = fresh();
-            *e.core().large_crash.lock().unwrap() = Some(at);
-            assert!(crash_tx(&e, l, m, &old).is_err(), "{at:?}");
-            drop(e);
-            let mode = modes(&mut rng);
-            f.crash(mode).unwrap();
-            let e = open(d.path(), &f).unwrap();
-            let got = all_or_nothing(&e, l, m, &format!("{at:?}, {mode:?}"));
-            if at != LargeCrash::BeforeSync {
-                assert!(got, "{at:?}: committed after the sync");
+            // Crashes after a random number of the commit's storage calls.
+            for i in 0..if lab { 24 } else { 8 } {
+                let (d, f, e, l, m, old) = fresh();
+                let k = rng.random_range(0..calls);
+                f.crash_after(k);
+                let ok = crash_tx(&e, l, m, &old).is_ok();
+                drop(e);
+                let mode = modes(&mut rng);
+                f.crash(mode).unwrap();
+                let e = open(d.path(), &f).unwrap();
+                let got = all_or_nothing(&e, l, m, &format!("call {k} of {calls}, {mode:?}"));
+                assert!(!ok || got, "iteration {i}: an Ok commit is lost");
             }
-            there += usize::from(got);
+            // The re-apply, stopped after some batches or before its `L_DONE`,
+            // then run again.
+            for stop in [2, u64::MAX] {
+                let (d, f, e, l, m, old) = fresh();
+                *e.core().large_crash.lock().unwrap() = Some(LargeCrash::AfterSync);
+                assert!(crash_tx(&e, l, m, &old).is_err());
+                drop(e);
+                f.crash(Crash::DropAll).unwrap();
+                REAPPLY_CRASH.with(|c| c.set(Some(stop)));
+                let r = open(d.path(), &f);
+                REAPPLY_CRASH.with(|c| c.set(None));
+                assert!(r.is_err(), "stop {stop}: the re-apply was stopped");
+                f.crash(Crash::DropAll).unwrap();
+                let e = open(d.path(), &f).unwrap();
+                assert!(all_or_nothing(
+                    &e,
+                    l,
+                    m,
+                    &format!("re-apply stopped at {stop}")
+                ));
+                drop(e);
+                // A third open finds `L_DONE` and changes nothing.
+                let e = open(d.path(), &f).unwrap();
+                assert!(all_or_nothing(&e, l, m, "after L_DONE"));
+            }
+            println!(
+                "{}: {calls} storage calls, {batches} batches, {there} named crashes kept the commit",
+                root.path().display()
+            );
         }
-        // Crashes after a random number of the commit's storage calls.
-        for i in 0..if lab { 24 } else { 8 } {
-            let (d, f, e, l, m, old) = fresh();
-            let k = rng.random_range(0..calls);
-            f.crash_after(k);
-            let ok = crash_tx(&e, l, m, &old).is_ok();
-            drop(e);
-            let mode = modes(&mut rng);
-            f.crash(mode).unwrap();
-            let e = open(d.path(), &f).unwrap();
-            let got = all_or_nothing(&e, l, m, &format!("call {k} of {calls}, {mode:?}"));
-            assert!(!ok || got, "iteration {i}: an Ok commit is lost");
-        }
-        // The re-apply, stopped after some batches or before its `L_DONE`,
-        // then run again.
-        for stop in [2, u64::MAX] {
-            let (d, f, e, l, m, old) = fresh();
-            *e.core().large_crash.lock().unwrap() = Some(LargeCrash::AfterSync);
-            assert!(crash_tx(&e, l, m, &old).is_err());
-            drop(e);
-            f.crash(Crash::DropAll).unwrap();
-            REAPPLY_CRASH.with(|c| c.set(Some(stop)));
-            let r = open(d.path(), &f);
-            REAPPLY_CRASH.with(|c| c.set(None));
-            assert!(r.is_err(), "stop {stop}: the re-apply was stopped");
-            f.crash(Crash::DropAll).unwrap();
-            let e = open(d.path(), &f).unwrap();
-            assert!(all_or_nothing(
-                &e,
-                l,
-                m,
-                &format!("re-apply stopped at {stop}")
-            ));
-            drop(e);
-            // A third open finds `L_DONE` and changes nothing.
-            let e = open(d.path(), &f).unwrap();
-            assert!(all_or_nothing(&e, l, m, "after L_DONE"));
-        }
-        println!(
-            "{}: {calls} storage calls, {batches} batches, {there} named crashes kept the commit",
-            root.path().display()
-        );
     }
 }
 
@@ -539,104 +541,105 @@ fn ordinary_commits_take_the_small_path() {
 /// A write of the L1 property test: tree, value (`None`: delete), stamp.
 type BatchOp = (Tree, Option<Vec<u8>>, u64);
 
-/// rmp #87 AC 8: the L1 bound ([`Store::logical_bound`]) holds the pages
-/// any internal batch of a large commit or of its re-apply takes, over
-/// random trees and batches: stamped and unstamped puts and deletes,
-/// new and existing keys, keys up to 1 000 bytes (stamped trees) and values from empty to
-/// several overflow pages. The free list is empty, so every page taken
-/// extends the data file's page count.
-#[test]
-fn the_l1_bound_holds_the_pages_of_any_internal_batch() {
-    let seed = crate::test_support::seed();
-    let mut rng = StdRng::seed_from_u64(seed);
-    let (mut worst, mut cases) = (0f64, 0);
-    for case in 0..48 {
-        let (_d, e) = db();
-        pause_gc(&e);
-        let trees = e.create_trees(2).unwrap();
-        let key = |rng: &mut StdRng| -> Vec<u8> {
-            let len = match rng.random_range(0..4) {
-                0 => MAX_STAMPED_KEY,
-                1 => rng.random_range(8..200),
-                _ => 8,
+lpg_test! {
+    /// rmp #87 AC 8: the L1 bound ([`Store::logical_bound`]) holds the pages
+    /// any internal batch of a large commit or of its re-apply takes, over
+    /// random trees and batches: stamped and unstamped puts and deletes,
+    /// new and existing keys, keys up to 1 000 bytes (stamped trees) and values from empty to
+    /// several overflow pages. The free list is empty, so every page taken
+    /// extends the data file's page count.
+    fn the_l1_bound_holds_the_pages_of_any_internal_batch(ctx) {
+        let seed = ctx.seed_text();
+        let mut rng = ctx.stream("workload");
+        let (mut worst, mut cases) = (0f64, 0);
+        for case in 0..48 {
+            let (_d, e) = db();
+            pause_gc(&e);
+            let trees = e.create_trees(2).unwrap();
+            let key = |rng: &mut ChaCha8Rng| -> Vec<u8> {
+                let len = match rng.random_range(0..4) {
+                    0 => MAX_STAMPED_KEY,
+                    1 => rng.random_range(8..200),
+                    _ => 8,
+                };
+                (0..len).map(|_| rng.random_range(0..4u8)).collect()
             };
-            (0..len).map(|_| rng.random_range(0..4u8)).collect()
-        };
-        let value = |rng: &mut StdRng| -> Vec<u8> {
-            let len = match rng.random_range(0..6) {
-                0 => rng.random_range(0..40_000),
-                1 => rng.random_range(0..3000),
-                _ => rng.random_range(0..100),
+            let value = |rng: &mut ChaCha8Rng| -> Vec<u8> {
+                let len = match rng.random_range(0..6) {
+                    0 => rng.random_range(0..40_000),
+                    1 => rng.random_range(0..3000),
+                    _ => rng.random_range(0..100),
+                };
+                vec![rng.random::<u8>(); len]
             };
-            vec![rng.random::<u8>(); len]
-        };
-        // A random committed base.
-        let mut existing: Vec<(Tree, Vec<u8>)> = Vec::new();
-        for _ in 0..rng.random_range(0..4) {
-            let kvs: Vec<(Tree, Vec<u8>, Vec<u8>)> = (0..rng.random_range(1..60))
-                .map(|_| {
-                    (
-                        trees[rng.random_range(0..2)],
-                        key(&mut rng),
-                        value(&mut rng),
-                    )
-                })
-                .collect();
-            let batch: Vec<Write<'_>> = kvs
+            // A random committed base.
+            let mut existing: Vec<(Tree, Vec<u8>)> = Vec::new();
+            for _ in 0..rng.random_range(0..4) {
+                let kvs: Vec<(Tree, Vec<u8>, Vec<u8>)> = (0..rng.random_range(1..60))
+                    .map(|_| {
+                        (
+                            trees[rng.random_range(0..2)],
+                            key(&mut rng),
+                            value(&mut rng),
+                        )
+                    })
+                    .collect();
+                let batch: Vec<Write<'_>> = kvs
+                    .iter()
+                    .map(|(t, k, v)| Write {
+                        tree: *t,
+                        key: k,
+                        value: Some(v),
+                        stamp: 1,
+                    })
+                    .collect();
+                e.commit(&batch, Default::default()).unwrap();
+                existing.extend(kvs.into_iter().map(|(t, k, _)| (t, k)));
+            }
+            existing.sort_by(|a, b| (a.0.id(), &a.1).cmp(&(b.0.id(), &b.1)));
+            existing.dedup_by(|a, b| a.0.id() == b.0.id() && a.1 == b.1);
+            let store = e.store();
+            let mut st = store.lock();
+            let ts = st.log_ref().counters.commit_ts + 1;
+            let n = rng.random_range(1..=48);
+            let mut ops: BTreeMap<(u64, Vec<u8>), BatchOp> = BTreeMap::new();
+            for _ in 0..n {
+                let (t, k) = if !existing.is_empty() && rng.random_bool(0.5) {
+                    existing[rng.random_range(0..existing.len())].clone()
+                } else {
+                    (trees[rng.random_range(0..2)], key(&mut rng))
+                };
+                let stamp = if rng.random_bool(0.7) { ts } else { 0 };
+                let v = rng.random_bool(0.75).then(|| value(&mut rng));
+                ops.insert((t.id(), k), (t, v, stamp));
+            }
+            let writes: Vec<Write<'_>> = ops
                 .iter()
-                .map(|(t, k, v)| Write {
+                .map(|((_, k), (t, v, s))| Write {
                     tree: *t,
                     key: k,
-                    value: Some(v),
-                    stamp: 1,
+                    value: v.as_deref(),
+                    stamp: *s,
                 })
                 .collect();
-            e.commit(&batch, Default::default()).unwrap();
-            existing.extend(kvs.into_iter().map(|(t, k, _)| (t, k)));
+            let bound = store.logical_bound(&writes, 0).unwrap();
+            let before = e.core().data.page_count();
+            store
+                .apply_logical(&mut st, None, &[], &writes, ts)
+                .unwrap();
+            let taken = e.core().data.page_count() - before;
+            assert!(
+                taken <= bound,
+                "seed {seed} case {case}: {taken} pages taken, bound {bound}, {n} writes"
+            );
+            if bound > 0 {
+                worst = worst.max(taken as f64 / bound as f64);
+            }
+            cases += 1;
+            drop(st);
         }
-        existing.sort_by(|a, b| (a.0.id(), &a.1).cmp(&(b.0.id(), &b.1)));
-        existing.dedup_by(|a, b| a.0.id() == b.0.id() && a.1 == b.1);
-        let store = e.store();
-        let mut st = store.lock();
-        let ts = st.log_ref().counters.commit_ts + 1;
-        let n = rng.random_range(1..=48);
-        let mut ops: BTreeMap<(u64, Vec<u8>), BatchOp> = BTreeMap::new();
-        for _ in 0..n {
-            let (t, k) = if !existing.is_empty() && rng.random_bool(0.5) {
-                existing[rng.random_range(0..existing.len())].clone()
-            } else {
-                (trees[rng.random_range(0..2)], key(&mut rng))
-            };
-            let stamp = if rng.random_bool(0.7) { ts } else { 0 };
-            let v = rng.random_bool(0.75).then(|| value(&mut rng));
-            ops.insert((t.id(), k), (t, v, stamp));
-        }
-        let writes: Vec<Write<'_>> = ops
-            .iter()
-            .map(|((_, k), (t, v, s))| Write {
-                tree: *t,
-                key: k,
-                value: v.as_deref(),
-                stamp: *s,
-            })
-            .collect();
-        let bound = store.logical_bound(&writes, 0).unwrap();
-        let before = e.core().data.page_count();
-        store
-            .apply_logical(&mut st, None, &[], &writes, ts)
-            .unwrap();
-        let taken = e.core().data.page_count() - before;
-        assert!(
-            taken <= bound,
-            "seed {seed} case {case}: {taken} pages taken, bound {bound}, {n} writes"
-        );
-        if bound > 0 {
-            worst = worst.max(taken as f64 / bound as f64);
-        }
-        cases += 1;
-        drop(st);
+        println!("{cases} cases: largest pages taken / bound = {worst:.3}");
     }
-    println!("{cases} cases: largest pages taken / bound = {worst:.3}");
 }
 
 /// rmp #87 AC 10 (from #81): deleting a node of degree 10⁵ succeeds under a
@@ -765,119 +768,120 @@ fn the_write_set_heap_stays_within_its_charge_over_1_to_8_runs() {
     }
 }
 
-/// rmp #130: the copy bound ([`Store::copy_bound`]) holds the page copies
-/// any internal batch of a large commit takes, over random trees and
-/// batches under the large commit's condition: a stamped tree with keys up
-/// to 1 000 bytes and values from empty to several overflow pages, puts
-/// and deletes, new and existing keys; an unstamped tree with inline
-/// values. Each single write's bound is at most [`copy_cap`] at the
-/// greatest tree height now, the per-batch reserve of the apply (rmp #135).
-#[test]
-fn the_copy_bound_holds_the_page_copies_of_any_internal_batch() {
-    use crate::storage::btree::copy_cap;
-    let seed = crate::test_support::seed();
-    let mut rng = StdRng::seed_from_u64(seed ^ 0x130);
-    let (mut worst, mut most, mut cases) = (0f64, 0u64, 0);
-    for case in 0..48 {
-        let (_d, e) = db();
-        pause_gc(&e);
-        let trees = e.create_trees(2).unwrap();
-        let stamped = trees[0];
-        let key = |rng: &mut StdRng| -> Vec<u8> {
-            let len = match rng.random_range(0..4) {
-                0 => MAX_STAMPED_KEY,
-                1 => rng.random_range(8..200),
-                _ => 8,
+lpg_test! {
+    /// rmp #130: the copy bound ([`Store::copy_bound`]) holds the page copies
+    /// any internal batch of a large commit takes, over random trees and
+    /// batches under the large commit's condition: a stamped tree with keys up
+    /// to 1 000 bytes and values from empty to several overflow pages, puts
+    /// and deletes, new and existing keys; an unstamped tree with inline
+    /// values. Each single write's bound is at most [`copy_cap`] at the
+    /// greatest tree height now, the per-batch reserve of the apply (rmp #135).
+    fn the_copy_bound_holds_the_page_copies_of_any_internal_batch(ctx) {
+        use crate::storage::btree::copy_cap;
+        let seed = ctx.seed_text();
+        let mut rng = ctx.stream("copy-bound");
+        let (mut worst, mut most, mut cases) = (0f64, 0u64, 0);
+        for case in 0..48 {
+            let (_d, e) = db();
+            pause_gc(&e);
+            let trees = e.create_trees(2).unwrap();
+            let stamped = trees[0];
+            let key = |rng: &mut ChaCha8Rng| -> Vec<u8> {
+                let len = match rng.random_range(0..4) {
+                    0 => MAX_STAMPED_KEY,
+                    1 => rng.random_range(8..200),
+                    _ => 8,
+                };
+                (0..len).map(|_| rng.random_range(0..4u8)).collect()
             };
-            (0..len).map(|_| rng.random_range(0..4u8)).collect()
-        };
-        let value = |rng: &mut StdRng, t: Tree| -> Vec<u8> {
-            let len = match (t == stamped, rng.random_range(0..6)) {
-                (true, 0) => rng.random_range(0..40_000),
-                (true, 1) => rng.random_range(0..3000),
-                _ => rng.random_range(0..100),
+            let value = |rng: &mut ChaCha8Rng, t: Tree| -> Vec<u8> {
+                let len = match (t == stamped, rng.random_range(0..6)) {
+                    (true, 0) => rng.random_range(0..40_000),
+                    (true, 1) => rng.random_range(0..3000),
+                    _ => rng.random_range(0..100),
+                };
+                vec![rng.random::<u8>(); len]
             };
-            vec![rng.random::<u8>(); len]
-        };
-        // A random committed base: stamped entries in the stamped tree,
-        // inline unstamped ones in the other.
-        let mut existing: Vec<(Tree, Vec<u8>)> = Vec::new();
-        for _ in 0..rng.random_range(0..5) {
-            let kvs: Vec<(Tree, Vec<u8>, Vec<u8>)> = (0..rng.random_range(1..80))
-                .map(|_| {
-                    let t = trees[rng.random_range(0..2)];
-                    (t, key(&mut rng), value(&mut rng, t))
-                })
-                .collect();
-            let batch: Vec<Write<'_>> = kvs
+            // A random committed base: stamped entries in the stamped tree,
+            // inline unstamped ones in the other.
+            let mut existing: Vec<(Tree, Vec<u8>)> = Vec::new();
+            for _ in 0..rng.random_range(0..5) {
+                let kvs: Vec<(Tree, Vec<u8>, Vec<u8>)> = (0..rng.random_range(1..80))
+                    .map(|_| {
+                        let t = trees[rng.random_range(0..2)];
+                        (t, key(&mut rng), value(&mut rng, t))
+                    })
+                    .collect();
+                let batch: Vec<Write<'_>> = kvs
+                    .iter()
+                    .map(|(t, k, v)| Write {
+                        tree: *t,
+                        key: k,
+                        value: Some(v),
+                        stamp: u64::from(*t == stamped),
+                    })
+                    .collect();
+                e.commit(&batch, Default::default()).unwrap();
+                existing.extend(kvs.into_iter().map(|(t, k, _)| (t, k)));
+            }
+            existing.sort_by(|a, b| (a.0.id(), &a.1).cmp(&(b.0.id(), &b.1)));
+            existing.dedup_by(|a, b| a.0.id() == b.0.id() && a.1 == b.1);
+            let store = e.store();
+            let mut st = store.lock();
+            let ts = st.log_ref().counters.commit_ts + 1;
+            let n = rng.random_range(1..=48);
+            let mut ops: BTreeMap<(u64, Vec<u8>), BatchOp> = BTreeMap::new();
+            for _ in 0..n {
+                let (t, k) = if !existing.is_empty() && rng.random_bool(0.5) {
+                    existing[rng.random_range(0..existing.len())].clone()
+                } else {
+                    (trees[rng.random_range(0..2)], key(&mut rng))
+                };
+                let stamp = if t == stamped { ts } else { 0 };
+                let v = rng.random_bool(0.75).then(|| value(&mut rng, t));
+                ops.insert((t.id(), k), (t, v, stamp));
+            }
+            let writes: Vec<Write<'_>> = ops
                 .iter()
-                .map(|(t, k, v)| Write {
+                .map(|((_, k), (t, v, s))| Write {
                     tree: *t,
                     key: k,
-                    value: Some(v),
-                    stamp: u64::from(*t == stamped),
+                    value: v.as_deref(),
+                    stamp: *s,
                 })
                 .collect();
-            e.commit(&batch, Default::default()).unwrap();
-            existing.extend(kvs.into_iter().map(|(t, k, _)| (t, k)));
-        }
-        existing.sort_by(|a, b| (a.0.id(), &a.1).cmp(&(b.0.id(), &b.1)));
-        existing.dedup_by(|a, b| a.0.id() == b.0.id() && a.1 == b.1);
-        let store = e.store();
-        let mut st = store.lock();
-        let ts = st.log_ref().counters.commit_ts + 1;
-        let n = rng.random_range(1..=48);
-        let mut ops: BTreeMap<(u64, Vec<u8>), BatchOp> = BTreeMap::new();
-        for _ in 0..n {
-            let (t, k) = if !existing.is_empty() && rng.random_bool(0.5) {
-                existing[rng.random_range(0..existing.len())].clone()
-            } else {
-                (trees[rng.random_range(0..2)], key(&mut rng))
-            };
-            let stamp = if t == stamped { ts } else { 0 };
-            let v = rng.random_bool(0.75).then(|| value(&mut rng, t));
-            ops.insert((t.id(), k), (t, v, stamp));
-        }
-        let writes: Vec<Write<'_>> = ops
-            .iter()
-            .map(|((_, k), (t, v, s))| Write {
-                tree: *t,
-                key: k,
-                value: v.as_deref(),
-                stamp: *s,
-            })
-            .collect();
-        let bound = store.copy_bound(&writes, 0).unwrap();
-        let garbage = store.trees.garbage().expect("a garbage tree");
-        let height = [trees[0], trees[1], garbage]
-            .iter()
-            .map(|t| store.tree_height(*t).unwrap())
-            .max()
-            .unwrap();
-        for w in &writes {
-            let one = store.copy_bound(std::slice::from_ref(w), 0).unwrap();
-            let longest = w.value.map_or(0, <[u8]>::len);
+            let bound = store.copy_bound(&writes, 0).unwrap();
+            let garbage = store.trees.garbage().expect("a garbage tree");
+            let height = [trees[0], trees[1], garbage]
+                .iter()
+                .map(|t| store.tree_height(*t).unwrap())
+                .max()
+                .unwrap();
+            for w in &writes {
+                let one = store.copy_bound(std::slice::from_ref(w), 0).unwrap();
+                let longest = w.value.map_or(0, <[u8]>::len);
+                assert!(
+                    one <= copy_cap(height, 0, longest),
+                    "seed {seed} case {case}: one write's bound {one} above the cap"
+                );
+            }
+            let calls = &e.core().pool.copy_calls;
+            let before = calls.load(Ordering::SeqCst);
+            store
+                .apply_logical(&mut st, None, &[], &writes, ts)
+                .unwrap();
+            let copies = calls.load(Ordering::SeqCst) - before;
             assert!(
-                one <= copy_cap(height, 0, longest),
-                "seed {seed} case {case}: one write's bound {one} above the cap"
+                copies <= bound,
+                "seed {seed} case {case}: {copies} page copies, bound {bound}, {n} writes"
             );
+            worst = worst.max(copies as f64 / bound as f64);
+            most = most.max(copies);
+            cases += 1;
+            drop(st);
         }
-        let calls = &e.core().pool.copy_calls;
-        let before = calls.load(Ordering::SeqCst);
-        store
-            .apply_logical(&mut st, None, &[], &writes, ts)
-            .unwrap();
-        let copies = calls.load(Ordering::SeqCst) - before;
-        assert!(
-            copies <= bound,
-            "seed {seed} case {case}: {copies} page copies, bound {bound}, {n} writes"
-        );
-        worst = worst.max(copies as f64 / bound as f64);
-        most = most.max(copies);
-        cases += 1;
-        drop(st);
+        println!("{cases} cases: most page copies {most}, largest copies / bound = {worst:.3}");
     }
-    println!("{cases} cases: most page copies {most}, largest copies / bound = {worst:.3}");
 }
 
 /// The measured effects of one unlogged [`Store::apply_logical`] batch of
@@ -912,179 +916,180 @@ fn measure_batch(e: &Engine, writes: &[Write<'_>], ts: u64) -> Measured {
     }
 }
 
-/// rmp #135 AC 3/4: over random batches with puts, stamped deletes,
-/// unstamped deletes that empty leaves, and puts and deletes over
-/// delete-stamped entries (whose garbage entries the batch removes), every
-/// measured effect stays within its proven bound
-/// ([`Store::batch_bounds`]): leaf changes and removals per tree within
-/// [`LeafChanges`], each tree's height within its measured height plus
-/// [`root_splits_cap`], page copies within C, pages taken within B, both
-/// together within the frame bound F, and no page freed and taken again.
-/// Each single write's bounds are within [`copy_cap`] and [`frame_cap`]
-/// at the greatest height now.
-#[test]
-fn the_batch_bounds_hold_over_random_batches_with_deletes() {
-    use crate::storage::btree::{copy_cap, frame_cap, root_splits_cap};
-    let seed = crate::test_support::seed();
-    let mut rng = StdRng::seed_from_u64(seed ^ 0x135);
-    let (mut worst_c, mut worst_b, mut removals, mut garbage_changes) = (0f64, 0f64, 0, 0);
-    let mut grew = 0;
-    for case in 0..48 {
-        let (_d, e) = db();
-        pause_gc(&e);
-        let trees = e.create_trees(2).unwrap();
-        let (stamped, plain) = (trees[0], trees[1]);
-        let long = rng.random_bool(0.3);
-        let key = |rng: &mut StdRng| -> Vec<u8> {
-            let len = match rng.random_range(0..4) {
-                0 if long => MAX_STAMPED_KEY,
-                1 => rng.random_range(8..200),
-                _ => 8,
+lpg_test! {
+    /// rmp #135 AC 3/4: over random batches with puts, stamped deletes,
+    /// unstamped deletes that empty leaves, and puts and deletes over
+    /// delete-stamped entries (whose garbage entries the batch removes), every
+    /// measured effect stays within its proven bound
+    /// ([`Store::batch_bounds`]): leaf changes and removals per tree within
+    /// [`LeafChanges`], each tree's height within its measured height plus
+    /// [`root_splits_cap`], page copies within C, pages taken within B, both
+    /// together within the frame bound F, and no page freed and taken again.
+    /// Each single write's bounds are within [`copy_cap`] and [`frame_cap`]
+    /// at the greatest height now.
+    fn the_batch_bounds_hold_over_random_batches_with_deletes(ctx) {
+        use crate::storage::btree::{copy_cap, frame_cap, root_splits_cap};
+        let seed = ctx.seed_text();
+        let mut rng = ctx.stream("batch-bounds");
+        let (mut worst_c, mut worst_b, mut removals, mut garbage_changes) = (0f64, 0f64, 0, 0);
+        let mut grew = 0;
+        for case in 0..48 {
+            let (_d, e) = db();
+            pause_gc(&e);
+            let trees = e.create_trees(2).unwrap();
+            let (stamped, plain) = (trees[0], trees[1]);
+            let long = rng.random_bool(0.3);
+            let key = |rng: &mut ChaCha8Rng| -> Vec<u8> {
+                let len = match rng.random_range(0..4) {
+                    0 if long => MAX_STAMPED_KEY,
+                    1 => rng.random_range(8..200),
+                    _ => 8,
+                };
+                (0..len).map(|_| rng.random_range(0..4u8)).collect()
             };
-            (0..len).map(|_| rng.random_range(0..4u8)).collect()
-        };
-        let value = |rng: &mut StdRng, t: Tree| -> Vec<u8> {
-            let len = match (t == stamped, rng.random_range(0..6)) {
-                (true, 0) => rng.random_range(0..40_000),
-                (true, 1) => rng.random_range(0..3000),
-                _ => rng.random_range(0..100),
+            let value = |rng: &mut ChaCha8Rng, t: Tree| -> Vec<u8> {
+                let len = match (t == stamped, rng.random_range(0..6)) {
+                    (true, 0) => rng.random_range(0..40_000),
+                    (true, 1) => rng.random_range(0..3000),
+                    _ => rng.random_range(0..100),
+                };
+                vec![rng.random::<u8>(); len]
             };
-            vec![rng.random::<u8>(); len]
-        };
-        // A random committed base: stamped entries, some of them then
-        // delete-stamped, and unstamped inline ones.
-        let mut existing: Vec<(Tree, Vec<u8>)> = Vec::new();
-        for _ in 0..rng.random_range(1..5) {
-            let kvs: Vec<(Tree, Vec<u8>, Vec<u8>)> = (0..rng.random_range(1..200))
-                .map(|_| {
-                    let t = trees[rng.random_range(0..2)];
-                    (t, key(&mut rng), value(&mut rng, t))
-                })
-                .collect();
-            let batch: Vec<Write<'_>> = kvs
+            // A random committed base: stamped entries, some of them then
+            // delete-stamped, and unstamped inline ones.
+            let mut existing: Vec<(Tree, Vec<u8>)> = Vec::new();
+            for _ in 0..rng.random_range(1..5) {
+                let kvs: Vec<(Tree, Vec<u8>, Vec<u8>)> = (0..rng.random_range(1..200))
+                    .map(|_| {
+                        let t = trees[rng.random_range(0..2)];
+                        (t, key(&mut rng), value(&mut rng, t))
+                    })
+                    .collect();
+                let batch: Vec<Write<'_>> = kvs
+                    .iter()
+                    .map(|(t, k, v)| Write {
+                        tree: *t,
+                        key: k,
+                        value: Some(v),
+                        stamp: u64::from(*t == stamped),
+                    })
+                    .collect();
+                e.commit(&batch, Default::default()).unwrap();
+                existing.extend(kvs.into_iter().map(|(t, k, _)| (t, k)));
+            }
+            existing.sort_by(|a, b| (a.0.id(), &a.1).cmp(&(b.0.id(), &b.1)));
+            existing.dedup_by(|a, b| a.0.id() == b.0.id() && a.1 == b.1);
+            let dead: Vec<Write<'_>> = existing
                 .iter()
-                .map(|(t, k, v)| Write {
+                .filter(|(t, _)| *t == stamped)
+                .filter(|_| rng.random_bool(0.5))
+                .map(|(t, k)| Write {
                     tree: *t,
                     key: k,
-                    value: Some(v),
-                    stamp: u64::from(*t == stamped),
+                    value: None,
+                    stamp: 2,
                 })
                 .collect();
-            e.commit(&batch, Default::default()).unwrap();
-            existing.extend(kvs.into_iter().map(|(t, k, _)| (t, k)));
-        }
-        existing.sort_by(|a, b| (a.0.id(), &a.1).cmp(&(b.0.id(), &b.1)));
-        existing.dedup_by(|a, b| a.0.id() == b.0.id() && a.1 == b.1);
-        let dead: Vec<Write<'_>> = existing
-            .iter()
-            .filter(|(t, _)| *t == stamped)
-            .filter(|_| rng.random_bool(0.5))
-            .map(|(t, k)| Write {
-                tree: *t,
-                key: k,
-                value: None,
-                stamp: 2,
-            })
-            .collect();
-        if !dead.is_empty() {
-            e.commit(&dead, Default::default()).unwrap();
-        }
-        let store = e.store();
-        let ts = (store.lock().log_ref().counters.commit_ts + 1).max(3);
-        // The batch: a run of unstamped deletes over consecutive keys, so
-        // that leaves empty, then random writes.
-        let mut ops: BTreeMap<(u64, Vec<u8>), BatchOp> = BTreeMap::new();
-        let plain_keys: Vec<&(Tree, Vec<u8>)> =
-            existing.iter().filter(|(t, _)| *t == plain).collect();
-        if !plain_keys.is_empty() && rng.random_bool(0.5) {
-            let from = rng.random_range(0..plain_keys.len());
-            for (t, k) in plain_keys.iter().skip(from).take(rng.random_range(1..400)) {
-                ops.insert((t.id(), k.clone()), (*t, None, 0));
+            if !dead.is_empty() {
+                e.commit(&dead, Default::default()).unwrap();
             }
-        }
-        let n = rng.random_range(1..=48);
-        for _ in 0..n {
-            let (t, k) = if !existing.is_empty() && rng.random_bool(0.6) {
-                existing[rng.random_range(0..existing.len())].clone()
-            } else {
-                (trees[rng.random_range(0..2)], key(&mut rng))
-            };
-            let stamp = if t == stamped { ts } else { 0 };
-            let v = rng.random_bool(0.7).then(|| value(&mut rng, t));
-            ops.insert((t.id(), k), (t, v, stamp));
-        }
-        let writes: Vec<Write<'_>> = ops
-            .iter()
-            .map(|((_, k), (t, v, s))| Write {
-                tree: *t,
-                key: k,
-                value: v.as_deref(),
-                stamp: *s,
-            })
-            .collect();
-        let garbage = store.trees.garbage().expect("a garbage tree");
-        let all = [stamped, plain, garbage];
-        let heights: Vec<u64> = all.iter().map(|t| store.tree_height(*t).unwrap()).collect();
-        let height = *heights.iter().max().unwrap();
-        let b = store.batch_bounds(&writes, 0).unwrap();
-        let counted = store.leaf_changes(&writes, 0);
-        for w in &writes {
-            let one = store.batch_bounds(std::slice::from_ref(w), 0).unwrap();
-            let longest = w.value.map_or(0, <[u8]>::len);
+            let store = e.store();
+            let ts = (store.lock().log_ref().counters.commit_ts + 1).max(3);
+            // The batch: a run of unstamped deletes over consecutive keys, so
+            // that leaves empty, then random writes.
+            let mut ops: BTreeMap<(u64, Vec<u8>), BatchOp> = BTreeMap::new();
+            let plain_keys: Vec<&(Tree, Vec<u8>)> =
+                existing.iter().filter(|(t, _)| *t == plain).collect();
+            if !plain_keys.is_empty() && rng.random_bool(0.5) {
+                let from = rng.random_range(0..plain_keys.len());
+                for (t, k) in plain_keys.iter().skip(from).take(rng.random_range(1..400)) {
+                    ops.insert((t.id(), k.clone()), (*t, None, 0));
+                }
+            }
+            let n = rng.random_range(1..=48);
+            for _ in 0..n {
+                let (t, k) = if !existing.is_empty() && rng.random_bool(0.6) {
+                    existing[rng.random_range(0..existing.len())].clone()
+                } else {
+                    (trees[rng.random_range(0..2)], key(&mut rng))
+                };
+                let stamp = if t == stamped { ts } else { 0 };
+                let v = rng.random_bool(0.7).then(|| value(&mut rng, t));
+                ops.insert((t.id(), k), (t, v, stamp));
+            }
+            let writes: Vec<Write<'_>> = ops
+                .iter()
+                .map(|((_, k), (t, v, s))| Write {
+                    tree: *t,
+                    key: k,
+                    value: v.as_deref(),
+                    stamp: *s,
+                })
+                .collect();
+            let garbage = store.trees.garbage().expect("a garbage tree");
+            let all = [stamped, plain, garbage];
+            let heights: Vec<u64> = all.iter().map(|t| store.tree_height(*t).unwrap()).collect();
+            let height = *heights.iter().max().unwrap();
+            let b = store.batch_bounds(&writes, 0).unwrap();
+            let counted = store.leaf_changes(&writes, 0);
+            for w in &writes {
+                let one = store.batch_bounds(std::slice::from_ref(w), 0).unwrap();
+                let longest = w.value.map_or(0, <[u8]>::len);
+                assert!(
+                    one.copies <= copy_cap(height, 0, longest)
+                        && one.frames <= frame_cap(height, 0, longest),
+                    "seed {seed} case {case}: one write's bounds {one:?} above the caps"
+                );
+            }
+            let m = measure_batch(&e, &writes, ts);
+            let what = format!("seed {seed} case {case}, {} writes", writes.len());
+            for (t, h) in all.iter().zip(&heights) {
+                let (changes, removed) = m.per_tree.get(&t.id()).copied().unwrap_or_default();
+                let (c, r) = counted.of(t.id());
+                assert!(
+                    changes <= c && removed <= r,
+                    "{what}: tree {}: measured ({changes}, {removed}) above counted ({c}, {r})",
+                    t.id()
+                );
+                let after = store.tree_height(*t).unwrap();
+                assert!(
+                    after <= h + root_splits_cap(*h, c),
+                    "{what}: tree {} grew from {h} to {after} with {c} leaf changes",
+                    t.id()
+                );
+                grew += u64::from(after > *h);
+                removals += removed;
+            }
+            garbage_changes += m.per_tree.get(&garbage.id()).map_or(0, |x| x.0);
+            assert_eq!(m.reused, 0, "{what}: a freed page was taken again");
             assert!(
-                one.copies <= copy_cap(height, 0, longest)
-                    && one.frames <= frame_cap(height, 0, longest),
-                "seed {seed} case {case}: one write's bounds {one:?} above the caps"
+                m.copies <= b.copies,
+                "{what}: {} copies, bound {b:?}",
+                m.copies
             );
-        }
-        let m = measure_batch(&e, &writes, ts);
-        let what = format!("seed {seed} case {case}, {} writes", writes.len());
-        for (t, h) in all.iter().zip(&heights) {
-            let (changes, removed) = m.per_tree.get(&t.id()).copied().unwrap_or_default();
-            let (c, r) = counted.of(t.id());
             assert!(
-                changes <= c && removed <= r,
-                "{what}: tree {}: measured ({changes}, {removed}) above counted ({c}, {r})",
-                t.id()
+                m.taken <= b.pages,
+                "{what}: {} pages taken, bound {b:?}",
+                m.taken
             );
-            let after = store.tree_height(*t).unwrap();
             assert!(
-                after <= h + root_splits_cap(*h, c),
-                "{what}: tree {} grew from {h} to {after} with {c} leaf changes",
-                t.id()
+                m.copies + m.taken <= b.frames,
+                "{what}: {} pages held, bound {b:?}",
+                m.copies + m.taken
             );
-            grew += u64::from(after > *h);
-            removals += removed;
+            worst_c = worst_c.max(m.copies as f64 / b.copies as f64);
+            worst_b = worst_b.max(m.taken as f64 / b.pages.max(1) as f64);
         }
-        garbage_changes += m.per_tree.get(&garbage.id()).map_or(0, |x| x.0);
-        assert_eq!(m.reused, 0, "{what}: a freed page was taken again");
-        assert!(
-            m.copies <= b.copies,
-            "{what}: {} copies, bound {b:?}",
-            m.copies
+        println!(
+            "48 cases: largest copies / C = {worst_c:.3}, pages / B = {worst_b:.3}; \
+             {removals} removals, {garbage_changes} garbage leaf changes, {grew} trees grew"
         );
         assert!(
-            m.taken <= b.pages,
-            "{what}: {} pages taken, bound {b:?}",
-            m.taken
+            removals > 0,
+            "no batch removed a page: the delete paths were not exercised"
         );
-        assert!(
-            m.copies + m.taken <= b.frames,
-            "{what}: {} pages held, bound {b:?}",
-            m.copies + m.taken
-        );
-        worst_c = worst_c.max(m.copies as f64 / b.copies as f64);
-        worst_b = worst_b.max(m.taken as f64 / b.pages.max(1) as f64);
+        assert!(garbage_changes > 0, "no batch changed the garbage tree");
     }
-    println!(
-        "48 cases: largest copies / C = {worst_c:.3}, pages / B = {worst_b:.3}; \
-         {removals} removals, {garbage_changes} garbage leaf changes, {grew} trees grew"
-    );
-    assert!(
-        removals > 0,
-        "no batch removed a page: the delete paths were not exercised"
-    );
-    assert!(garbage_changes > 0, "no batch changed the garbage tree");
 }
 
 /// rmp #135 (FINDING 956, defect 1): a stamped put over a delete-stamped
@@ -1334,212 +1339,213 @@ fn a_starved_large_commit_fails_before_its_commit_point_or_completes() {
     );
 }
 
-/// rmp #137 (AC 1): concurrent readers never make a starved large commit
-/// fail after its commit point. The sweep of
-/// `a_starved_large_commit_fails_before_its_commit_point_or_completes`
-/// (400 nodes, a 4 MiB cap held but `free` bytes, `free` from 0 to
-/// 1.5 MiB in steps of 32 KiB) runs while two reader threads scan the
-/// nodes in transactions and a third pins the database's pages greedily:
-/// it adds pins until one is refused, then gives up half of them, and
-/// starts over after 64 pins, so that other threads try to pin
-/// every frame they can during the apply's batches. Each commit either fails with the
-/// memory-limit error (51N72) and changes nothing, or commits every node;
-/// the database stays usable and its integrity check passes every time. A
-/// reader's operation either succeeds, seeing all 400 nodes, or fails with
-/// the memory-limit error. Pins of other threads were admitted and
-/// refused while a frame credit was set: the readers did overlap the
-/// applies.
-#[test]
-fn a_starved_large_commit_with_concurrent_readers_fails_before_its_commit_point_or_completes() {
-    const N: usize = 400;
-    const WINDOW: usize = 64;
-    let (_d, e) = db_with_cap(4 << 20);
-    pause_gc(&e);
-    crate::test_support::drop_default_lookups(&e);
-    let l = e.token(TokenKind::Label, "S").unwrap();
-    let p = e.token(TokenKind::PropertyKey, "p").unwrap();
-    let mut tx = e.begin(Isolation::Serializable).unwrap();
-    let g = graph(&mut tx);
-    let ids: Vec<u64> = (0..N)
-        .map(|_| tx.create_node(&g, &[l], &[(p, Value::Int(0))]).unwrap())
-        .collect();
-    tx.commit().unwrap();
-    // About 200 pages of filler in a tree of its own, so that the pinning
-    // thread can hold more distinct frames than the pool's minimum.
-    let filler = e.create_trees(1).unwrap()[0];
-    let value = vec![7u8; 1000];
-    for chunk in 0..15u32 {
-        let keys: Vec<Vec<u8>> = (0..100u32)
-            .map(|i| format!("f{:06}", chunk * 100 + i).into_bytes())
+lpg_test! {
+    /// rmp #137 (AC 1): concurrent readers never make a starved large commit
+    /// fail after its commit point. The sweep of
+    /// `a_starved_large_commit_fails_before_its_commit_point_or_completes`
+    /// (400 nodes, a 4 MiB cap held but `free` bytes, `free` from 0 to
+    /// 1.5 MiB in steps of 32 KiB) runs while two reader threads scan the
+    /// nodes in transactions and a third pins the database's pages greedily:
+    /// it adds pins until one is refused, then gives up half of them, and
+    /// starts over after 64 pins, so that other threads try to pin
+    /// every frame they can during the apply's batches. Each commit either fails with the
+    /// memory-limit error (51N72) and changes nothing, or commits every node;
+    /// the database stays usable and its integrity check passes every time. A
+    /// reader's operation either succeeds, seeing all 400 nodes, or fails with
+    /// the memory-limit error. Pins of other threads were admitted and
+    /// refused while a frame credit was set: the readers did overlap the
+    /// applies.
+    fn a_starved_large_commit_with_concurrent_readers_fails_before_its_commit_point_or_completes(ctx) {
+        const N: usize = 400;
+        const WINDOW: usize = 64;
+        let (_d, e) = db_with_cap(4 << 20);
+        pause_gc(&e);
+        crate::test_support::drop_default_lookups(&e);
+        let l = e.token(TokenKind::Label, "S").unwrap();
+        let p = e.token(TokenKind::PropertyKey, "p").unwrap();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g = graph(&mut tx);
+        let ids: Vec<u64> = (0..N)
+            .map(|_| tx.create_node(&g, &[l], &[(p, Value::Int(0))]).unwrap())
             .collect();
-        let writes: Vec<Write<'_>> = keys
-            .iter()
-            .map(|k| Write {
-                tree: filler,
-                key: k,
-                value: Some(&value),
-                stamp: 0,
-            })
-            .collect();
-        e.commit(&writes, Default::default()).unwrap();
-    }
-    e.checkpoint().unwrap();
-    // Pages with a valid image now; they keep one (pages are written
-    // sealed, and a freed page keeps its old image).
-    let mut buf = vec![0u8; crate::storage::page::PAGE_SIZE];
-    let valid: Vec<u64> = (1..e.data().page_count())
-        .filter(|&q| e.data().read_page_unverified(q, &mut buf).unwrap())
-        .collect();
-    assert!(valid.len() > 2 * WINDOW, "{} valid pages", valid.len());
-    let value_of = |e: &Engine| -> Vec<Value> {
-        labelled(e, l)
-            .into_values()
-            .map(|props| props.into_iter().find(|(k, _)| *k == p).unwrap().1)
-            .collect()
-    };
-    let stop = std::sync::atomic::AtomicBool::new(false);
-    let reads = std::sync::atomic::AtomicU64::new(0);
-    let refusals = std::sync::atomic::AtomicU64::new(0);
-    let memory_limit = |r: &Error| matches!(r, Error::MemoryLimit { .. });
-    let (mut failed, mut committed) = (0, 0);
-    /// Stops the readers when dropped, also when an assertion of the
-    /// committing thread fails, so that the scope can end.
-    struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
-    impl Drop for Stop<'_> {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Relaxed);
+        tx.commit().unwrap();
+        // About 200 pages of filler in a tree of its own, so that the pinning
+        // thread can hold more distinct frames than the pool's minimum.
+        let filler = e.create_trees(1).unwrap()[0];
+        let value = vec![7u8; 1000];
+        for chunk in 0..15u32 {
+            let keys: Vec<Vec<u8>> = (0..100u32)
+                .map(|i| format!("f{:06}", chunk * 100 + i).into_bytes())
+                .collect();
+            let writes: Vec<Write<'_>> = keys
+                .iter()
+                .map(|k| Write {
+                    tree: filler,
+                    key: k,
+                    value: Some(&value),
+                    stamp: 0,
+                })
+                .collect();
+            e.commit(&writes, Default::default()).unwrap();
         }
-    }
-    std::thread::scope(|s| {
-        let _stop = Stop(&stop);
-        for _ in 0..2 {
-            s.spawn(|| {
-                while !stop.load(Ordering::Relaxed) {
-                    let r = (|| -> crate::storage::error::Result<usize> {
-                        let mut tx = e.begin(Isolation::Snapshot)?;
-                        let g = tx.graph(DEFAULT_GRAPH_ID)?;
-                        let mut n = 0;
-                        tx.scan_prefix(g.nodes, b"", |_, _| {
-                            n += 1;
-                            true
-                        })?;
-                        Ok(n)
-                    })();
-                    match r {
-                        Ok(n) => {
-                            assert_eq!(n, N, "a reader saw {n} nodes");
-                            reads.fetch_add(1, Ordering::Relaxed);
+        e.checkpoint().unwrap();
+        // Pages with a valid image now; they keep one (pages are written
+        // sealed, and a freed page keeps its old image).
+        let mut buf = vec![0u8; crate::storage::page::PAGE_SIZE];
+        let valid: Vec<u64> = (1..e.data().page_count())
+            .filter(|&q| e.data().read_page_unverified(q, &mut buf).unwrap())
+            .collect();
+        assert!(valid.len() > 2 * WINDOW, "{} valid pages", valid.len());
+        let value_of = |e: &Engine| -> Vec<Value> {
+            labelled(e, l)
+                .into_values()
+                .map(|props| props.into_iter().find(|(k, _)| *k == p).unwrap().1)
+                .collect()
+        };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let reads = std::sync::atomic::AtomicU64::new(0);
+        let refusals = std::sync::atomic::AtomicU64::new(0);
+        let memory_limit = |r: &Error| matches!(r, Error::MemoryLimit { .. });
+        let (mut failed, mut committed) = (0, 0);
+        /// Stops the readers when dropped, also when an assertion of the
+        /// committing thread fails, so that the scope can end.
+        struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let mut rng = ctx.stream("fetcher");
+        std::thread::scope(|s| {
+            let _stop = Stop(&stop);
+            for _ in 0..2 {
+                s.spawn(|| {
+                    while !stop.load(Ordering::Relaxed) {
+                        let r = (|| -> crate::storage::error::Result<usize> {
+                            let mut tx = e.begin(Isolation::Snapshot)?;
+                            let g = tx.graph(DEFAULT_GRAPH_ID)?;
+                            let mut n = 0;
+                            tx.scan_prefix(g.nodes, b"", |_, _| {
+                                n += 1;
+                                true
+                            })?;
+                            Ok(n)
+                        })();
+                        match r {
+                            Ok(n) => {
+                                assert_eq!(n, N, "a reader saw {n} nodes");
+                                reads.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(x) if memory_limit(&x) => {
+                                refusals.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(x) => panic!("reader: {x:?}"),
                         }
+                    }
+                });
+            }
+            s.spawn(|| {
+                let mut window = Vec::new();
+                while !stop.load(Ordering::Relaxed) {
+                    if window.len() == WINDOW {
+                        window.clear();
+                    }
+                    let q = valid[rng.random_range(0..valid.len())];
+                    match e.pool().fetch(q) {
+                        Ok(pin) => window.push(pin),
                         Err(x) if memory_limit(&x) => {
                             refusals.fetch_add(1, Ordering::Relaxed);
+                            // A refused reader gives up pins.
+                            window.truncate(window.len() / 2);
                         }
-                        Err(x) => panic!("reader: {x:?}"),
+                        Err(x) => panic!("pinner: {x:?}"),
                     }
                 }
             });
-        }
-        s.spawn(|| {
-            let mut rng = StdRng::seed_from_u64(137);
-            let mut window = Vec::new();
-            while !stop.load(Ordering::Relaxed) {
-                if window.len() == WINDOW {
-                    window.clear();
-                }
-                let q = valid[rng.random_range(0..valid.len())];
-                match e.pool().fetch(q) {
-                    Ok(pin) => window.push(pin),
-                    Err(x) if memory_limit(&x) => {
-                        refusals.fetch_add(1, Ordering::Relaxed);
-                        // A refused reader gives up pins.
-                        window.truncate(window.len() / 2);
+            for (i, free) in (0..=1536u64 << 10).step_by(32 << 10).enumerate() {
+                let round = i as i64 + 1;
+                let tx = with_quota(16 << 10, || {
+                    let mut tx = e.begin(Isolation::Serializable).unwrap();
+                    let g = graph(&mut tx);
+                    for &n in &ids {
+                        tx.set_property(&g, n, p, Value::Int(round)).unwrap();
                     }
-                    Err(x) => panic!("pinner: {x:?}"),
+                    assert!(tx.writes.spilled());
+                    tx.release_write_set_memory().unwrap();
+                    tx
+                });
+                let before = value_of(&e);
+                let mut hog = Vec::new();
+                while let Ok(r) = e.pool().reserve(8192) {
+                    hog.push(r);
                 }
+                let mut give = free;
+                while give > 0 && !hog.is_empty() {
+                    let r = hog.last_mut().unwrap();
+                    let k = give.min(r.bytes());
+                    r.shrink(k);
+                    give -= k;
+                    if r.bytes() == 0 {
+                        hog.pop();
+                    }
+                }
+                let r = tx.commit();
+                drop(hog);
+                assert!(
+                    !e.core().health.is_unusable(),
+                    "free {free}: unusable after {r:?}"
+                );
+                match r {
+                    Ok(_) => {
+                        committed += 1;
+                        assert!(
+                            value_of(&e).iter().all(|v| *v == Value::Int(round)),
+                            "free {free}"
+                        );
+                    }
+                    Err(Error::MemoryLimit { .. }) => {
+                        failed += 1;
+                        assert_eq!(
+                            value_of(&e),
+                            before,
+                            "free {free}: a failed commit changed data"
+                        );
+                    }
+                    Err(x) => panic!("free {free}: {x:?}"),
+                }
+                // The filler tree has no catalog definition.
+                let problems = e.check_integrity_except(&[filler.id()]).unwrap();
+                assert!(problems.is_empty(), "free {free}: {problems:?}");
             }
         });
-        for (i, free) in (0..=1536u64 << 10).step_by(32 << 10).enumerate() {
-            let round = i as i64 + 1;
-            let tx = with_quota(16 << 10, || {
-                let mut tx = e.begin(Isolation::Serializable).unwrap();
-                let g = graph(&mut tx);
-                for &n in &ids {
-                    tx.set_property(&g, n, p, Value::Int(round)).unwrap();
-                }
-                assert!(tx.writes.spilled());
-                tx.release_write_set_memory().unwrap();
-                tx
-            });
-            let before = value_of(&e);
-            let mut hog = Vec::new();
-            while let Ok(r) = e.pool().reserve(8192) {
-                hog.push(r);
-            }
-            let mut give = free;
-            while give > 0 && !hog.is_empty() {
-                let r = hog.last_mut().unwrap();
-                let k = give.min(r.bytes());
-                r.shrink(k);
-                give -= k;
-                if r.bytes() == 0 {
-                    hog.pop();
-                }
-            }
-            let r = tx.commit();
-            drop(hog);
-            assert!(
-                !e.core().health.is_unusable(),
-                "free {free}: unusable after {r:?}"
-            );
-            match r {
-                Ok(_) => {
-                    committed += 1;
-                    assert!(
-                        value_of(&e).iter().all(|v| *v == Value::Int(round)),
-                        "free {free}"
-                    );
-                }
-                Err(Error::MemoryLimit { .. }) => {
-                    failed += 1;
-                    assert_eq!(
-                        value_of(&e),
-                        before,
-                        "free {free}: a failed commit changed data"
-                    );
-                }
-                Err(x) => panic!("free {free}: {x:?}"),
-            }
-            // The filler tree has no catalog definition.
-            let problems = e.check_integrity_except(&[filler.id()]).unwrap();
-            assert!(problems.is_empty(), "free {free}: {problems:?}");
-        }
-    });
-    let counts = &e.pool().counts;
-    let (admitted, refused) = (
-        counts.admitted.load(Ordering::Relaxed),
-        counts.refused.load(Ordering::Relaxed),
-    );
-    println!(
-        "starved large commits with readers: {failed} failed cleanly, {committed} committed; \
-         reader operations {} succeeded, {} refused; pins beside a credit {admitted} admitted, \
-         {refused} refused; activation waits {}; retried batches {}; frames grown from the credit {}",
-        reads.load(Ordering::Relaxed),
-        refusals.load(Ordering::Relaxed),
-        counts.activation_waits.load(Ordering::Relaxed),
-        e.core().large_retries.load(Ordering::Relaxed),
-        counts.credit_grows.load(Ordering::Relaxed),
-    );
-    assert!(committed > 0, "no starved commit completed");
-    assert!(
-        e.core().large_commits.load(Ordering::Relaxed) >= committed,
-        "the commits took the small path"
-    );
-    assert!(
-        admitted > 0 && refused > 0,
-        "the readers did not overlap the applies"
-    );
-    assert!(
-        reads.load(Ordering::Relaxed) > 0,
-        "no reader operation succeeded"
-    );
-    assert!(!e.core().health.is_unusable());
+        let counts = &e.pool().counts;
+        let (admitted, refused) = (
+            counts.admitted.load(Ordering::Relaxed),
+            counts.refused.load(Ordering::Relaxed),
+        );
+        println!(
+            "starved large commits with readers: {failed} failed cleanly, {committed} committed; \
+             reader operations {} succeeded, {} refused; pins beside a credit {admitted} admitted, \
+             {refused} refused; activation waits {}; retried batches {}; frames grown from the credit {}",
+            reads.load(Ordering::Relaxed),
+            refusals.load(Ordering::Relaxed),
+            counts.activation_waits.load(Ordering::Relaxed),
+            e.core().large_retries.load(Ordering::Relaxed),
+            counts.credit_grows.load(Ordering::Relaxed),
+        );
+        assert!(committed > 0, "no starved commit completed");
+        assert!(
+            e.core().large_commits.load(Ordering::Relaxed) >= committed,
+            "the commits took the small path"
+        );
+        assert!(
+            admitted > 0 && refused > 0,
+            "the readers did not overlap the applies"
+        );
+        assert!(
+            reads.load(Ordering::Relaxed) > 0,
+            "no reader operation succeeded"
+        );
+        assert!(!e.core().health.is_unusable());
+    }
 }

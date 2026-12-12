@@ -3,7 +3,7 @@ use rand::rngs::ChaCha8Rng;
 
 use super::*;
 use crate::test_support::r#gen::values::{offset_zoned, point, random_value, zoned};
-use crate::test_support::seed;
+use crate::test_support::lpg_test;
 use crate::types::{DayToSecond, Srid, ZonedTime};
 use jiff::civil::{Date, DateTime, Time};
 
@@ -307,20 +307,21 @@ fn type_names_are_case_sensitive_and_annotations_split_at_the_first_colon() {
     assert!(bit_eq(&parse_annotated(&a).unwrap(), &v));
 }
 
-/// rmp #56 acceptance: for 100 000 generated values (a fixed seed, then
-/// `LPG_SEED` or a random one), `parse(type_name(v), lexical(v))` equals
-/// `v` under bit equality (NaN for NaN).
-#[test]
-fn every_generated_value_round_trips_through_its_lexical_form() {
-    for s in [1, seed()] {
-        let mut rng = ChaCha8Rng::seed_from_u64(s);
-        for _ in 0..50_000 {
-            let v = random_value(&mut rng, 0);
-            let t = TypeName::of(&v);
-            let text = lexical(&v);
-            let back = parse(&TypeName::parse(&t.to_string()).unwrap(), &text)
-                .unwrap_or_else(|| panic!("seed {s}: {text:?} ({t}) does not read back"));
-            assert!(bit_eq(&back, &v), "seed {s}: {text:?}: {back:?} != {v:?}");
+lpg_test! {
+    /// rmp #56 acceptance: for 100 000 generated values (a fixed seed, then
+    /// one drawn from the test's seed), `parse(type_name(v), lexical(v))` equals
+    /// `v` under bit equality (NaN for NaN).
+    fn every_generated_value_round_trips_through_its_lexical_form(ctx) {
+        for s in [1, rand::RngExt::random(ctx.rng())] {
+            let mut rng = ChaCha8Rng::seed_from_u64(s);
+            for _ in 0..50_000 {
+                let v = random_value(&mut rng, 0);
+                let t = TypeName::of(&v);
+                let text = lexical(&v);
+                let back = parse(&TypeName::parse(&t.to_string()).unwrap(), &text)
+                    .unwrap_or_else(|| panic!("seed {s}: {text:?} ({t}) does not read back"));
+                assert!(bit_eq(&back, &v), "seed {s}: {text:?}: {back:?} != {v:?}");
+            }
         }
     }
 }

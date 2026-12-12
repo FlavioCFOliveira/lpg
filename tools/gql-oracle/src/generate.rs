@@ -36,25 +36,25 @@ use std::collections::{BTreeMap, HashMap};
 /// The cost of something that cannot be written.
 const INF: usize = usize::MAX / 4;
 
-/// The seed used when `LPG_SEED` is not set.
+/// The seed used when `GQL_ORACLE_SEED` is not set.
 pub const DEFAULT_SEED: u64 = 20_261_008;
 
-/// The seed from `LPG_SEED` (decimal, or hexadecimal with `0x`), else
+/// The seed from `GQL_ORACLE_SEED` (decimal, or hexadecimal with `0x`), else
 /// [`DEFAULT_SEED`].
 ///
 /// # Panics
 ///
-/// Panics when `LPG_SEED` is set but is not a number.
+/// Panics when `GQL_ORACLE_SEED` is set but is not a number.
 #[must_use]
 pub fn seed_from_env() -> u64 {
-    match std::env::var("LPG_SEED") {
+    match std::env::var("GQL_ORACLE_SEED") {
         Ok(s) => {
             let s = s.trim();
             let parsed = match s.strip_prefix("0x") {
                 Some(h) => u64::from_str_radix(h, 16),
                 None => s.parse(),
             };
-            parsed.unwrap_or_else(|_| panic!("LPG_SEED={s:?} is not a u64"))
+            parsed.unwrap_or_else(|_| panic!("GQL_ORACLE_SEED={s:?} is not a u64"))
         }
         Err(_) => DEFAULT_SEED,
     }

@@ -7,8 +7,8 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
 
-use rand::rngs::StdRng;
-use rand::{RngExt, SeedableRng};
+use rand::RngExt;
+use rand::rngs::ChaCha8Rng;
 
 use super::*;
 use crate::catalog::{
@@ -19,7 +19,7 @@ use crate::storage::error::Error as StorageError;
 use crate::storage::fault::{Crash, FaultStorage};
 use crate::storage::graph::{IN, OUT};
 use crate::sync::Arc;
-use crate::test_support::{OWNER, seed};
+use crate::test_support::{OWNER, lpg_test};
 use crate::tx::Isolation;
 use crate::tx::tests::{db, pause_gc};
 
@@ -128,7 +128,7 @@ fn tuning() -> Tuning {
 /// and at other nodes, edge and node deletes, and sometimes a checkpoint
 /// or a graph created and dropped. Stops at the first error: the crash
 /// point makes every later call fail.
-fn crash_step(e: &Engine, rng: &mut StdRng, hub: u64, l: &[u64], t: &[u64]) -> Result<()> {
+fn crash_step(e: &Engine, rng: &mut ChaCha8Rng, hub: u64, l: &[u64], t: &[u64]) -> Result<()> {
     let mut tx = e.begin(Isolation::Serializable)?;
     let g = tx.graph(DEFAULT_GRAPH_ID)?;
     let mut nodes = Vec::new();
@@ -137,7 +137,7 @@ fn crash_step(e: &Engine, rng: &mut StdRng, hub: u64, l: &[u64], t: &[u64]) -> R
         true
     })?;
     for _ in 0..rng.random_range(1..12) {
-        let pick = |rng: &mut StdRng| nodes[rng.random_range(0..nodes.len())];
+        let pick = |rng: &mut ChaCha8Rng| nodes[rng.random_range(0..nodes.len())];
         match rng.random_range(0..10) {
             0 | 1 => {
                 let ls: Vec<u64> = l.iter().copied().filter(|_| rng.random_bool(0.5)).collect();
@@ -220,105 +220,107 @@ fn crash_step(e: &Engine, rng: &mut StdRng, hub: u64, l: &[u64], t: &[u64]) -> R
     Ok(())
 }
 
-/// rmp #83 AC 1 (TS-17, TS-13 step 7, FR-REC-001): after crashes at random
-/// points, the statistics after open equal an exact recount, and open
-/// performs no recount (`Core::recounts` stays 0 until the test's own
-/// recount). One database lives through every crash, so the statistics
-/// replayed by one open are the base of the next: each iteration runs the
-/// workload with a crash after a random number of crash-point calls
-/// (`write_at`, `sync_data`, `sync_dir`, `rename`, `create`, `remove`,
-/// [`FaultStorage::crash_after`]), sometimes during a checkpoint, then a
-/// crash that drops, keeps a random part of, or tears the unsynced writes.
-/// The integrity check, degree entries included, passes after each open.
-/// Runs on persistent storage when `LPG_LAB_EXT4` is set, with more
-/// iterations.
-#[test]
-fn after_crashes_at_random_points_open_restores_exact_statistics_without_a_recount() {
-    let seed = seed();
-    let lab = std::env::var_os("LPG_LAB_EXT4").is_some();
-    for dir in crate::test_support::test_dirs() {
-        let mut rng = StdRng::seed_from_u64(seed);
-        let f = Arc::new(FaultStorage::new(Box::new(crate::storage::FsStorage)));
-        if dir.path().starts_with(crate::test_support::GRAPH_DIR) {
-            f.skip_device_sync();
-        }
-        let sink = || Arc::new(crate::obs::recording::RecordingSink::default());
-        let cap = crate::tx::tests::CAP;
-        let e = Engine::create_tuned(dir.path(), f.clone(), cap, OWNER, sink(), tuning()).unwrap();
-        let l: Vec<u64> = (0..3)
-            .map(|i| e.token(TokenKind::Label, &format!("L{i}")).unwrap())
-            .collect();
-        let t: Vec<u64> = (0..2)
-            .map(|i| e.token(TokenKind::EdgeType, &format!("T{i}")).unwrap())
-            .collect();
-        let hub = {
-            let mut tx = e.begin(Isolation::Serializable).unwrap();
-            let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
-            let hub = tx.create_node(&g, &l[..1], &[]).unwrap();
-            for _ in 0..8 {
-                tx.create_node(&g, &l[1..2], &[]).unwrap();
+lpg_test! {
+    /// rmp #83 AC 1 (TS-17, TS-13 step 7, FR-REC-001): after crashes at random
+    /// points, the statistics after open equal an exact recount, and open
+    /// performs no recount (`Core::recounts` stays 0 until the test's own
+    /// recount). One database lives through every crash, so the statistics
+    /// replayed by one open are the base of the next: each iteration runs the
+    /// workload with a crash after a random number of crash-point calls
+    /// (`write_at`, `sync_data`, `sync_dir`, `rename`, `create`, `remove`,
+    /// [`FaultStorage::crash_after`]), sometimes during a checkpoint, then a
+    /// crash that drops, keeps a random part of, or tears the unsynced writes.
+    /// The integrity check, degree entries included, passes after each open.
+    /// Runs on persistent storage when `LPG_LAB_EXT4` is set, with more
+    /// iterations.
+    fn after_crashes_at_random_points_open_restores_exact_statistics_without_a_recount(ctx) {
+        let seed = ctx.seed_text();
+        let lab = std::env::var_os("LPG_LAB_EXT4").is_some();
+        for dir in crate::test_support::test_dirs() {
+            // The same stream in each directory, as one seed was before.
+            let mut rng = ctx.stream("workload");
+            let f = Arc::new(FaultStorage::new(Box::new(crate::storage::FsStorage)));
+            if dir.path().starts_with(crate::test_support::GRAPH_DIR) {
+                f.skip_device_sync();
             }
-            tx.commit().unwrap();
-            hub
-        };
-        e.close().unwrap();
-        let (mut replayed, mut dense) = (0, false);
-        let iterations = if lab { 40 } else { 16 };
-        for i in 0..iterations {
+            let sink = || Arc::new(crate::obs::recording::RecordingSink::default());
+            let cap = crate::tx::tests::CAP;
+            let e = Engine::create_tuned(dir.path(), f.clone(), cap, OWNER, sink(), tuning()).unwrap();
+            let l: Vec<u64> = (0..3)
+                .map(|i| e.token(TokenKind::Label, &format!("L{i}")).unwrap())
+                .collect();
+            let t: Vec<u64> = (0..2)
+                .map(|i| e.token(TokenKind::EdgeType, &format!("T{i}")).unwrap())
+                .collect();
+            let hub = {
+                let mut tx = e.begin(Isolation::Serializable).unwrap();
+                let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+                let hub = tx.create_node(&g, &l[..1], &[]).unwrap();
+                for _ in 0..8 {
+                    tx.create_node(&g, &l[1..2], &[]).unwrap();
+                }
+                tx.commit().unwrap();
+                hub
+            };
+            e.close().unwrap();
+            let (mut replayed, mut dense) = (0, false);
+            let iterations = if lab { 40 } else { 16 };
+            for i in 0..iterations {
+                let e = Engine::open_tuned(dir.path(), f.clone(), cap, sink(), tuning()).unwrap();
+                assert_eq!(
+                    e.core().recounts.load(Ordering::Relaxed),
+                    0,
+                    "seed {seed} iteration {i}: open recounted"
+                );
+                replayed += e.recovered().stats_records;
+                let p = e.check_integrity().unwrap();
+                assert!(p.is_empty(), "seed {seed} iteration {i}: {p:?}");
+                assert_eq!(
+                    e.core().catalog.stats().exact(),
+                    crate::storage::graph::recount(e.core()).unwrap(),
+                    "seed {seed} iteration {i}: the statistics differ from a recount"
+                );
+                dense |= !crate::storage::graph::degree::entries(
+                    &e.store(),
+                    e.store()
+                        .tree(crate::catalog::DEFAULT_DEGREE_TREE)
+                        .unwrap()
+                        .unwrap(),
+                    hub,
+                )
+                .unwrap()
+                .is_empty();
+                let k = rng.random_range(1..400);
+                f.crash_after(k);
+                for steps in 0..30 {
+                    if let Err(err) = crash_step(&e, &mut rng, hub, &l, &t) {
+                        eprintln!("iteration {i}: k {k}, {steps} steps, then {err:?}");
+                        break;
+                    }
+                }
+                drop(e);
+                let mode = match rng.random_range(0..3) {
+                    0 => Crash::DropAll,
+                    1 => Crash::KeepRandom { seed: rng.random() },
+                    _ => Crash::Tear { seed: rng.random() },
+                };
+                f.crash(mode).unwrap();
+            }
             let e = Engine::open_tuned(dir.path(), f.clone(), cap, sink(), tuning()).unwrap();
-            assert_eq!(
-                e.core().recounts.load(Ordering::Relaxed),
-                0,
-                "seed {seed} iteration {i}: open recounted"
-            );
-            replayed += e.recovered().stats_records;
-            let p = e.check_integrity().unwrap();
-            assert!(p.is_empty(), "seed {seed} iteration {i}: {p:?}");
+            assert_eq!(e.core().recounts.load(Ordering::Relaxed), 0);
             assert_eq!(
                 e.core().catalog.stats().exact(),
-                crate::storage::graph::recount(e.core()).unwrap(),
-                "seed {seed} iteration {i}: the statistics differ from a recount"
+                crate::storage::graph::recount(e.core()).unwrap()
             );
-            dense |= !crate::storage::graph::degree::entries(
-                &e.store(),
-                e.store()
-                    .tree(crate::catalog::DEFAULT_DEGREE_TREE)
-                    .unwrap()
-                    .unwrap(),
-                hub,
-            )
-            .unwrap()
-            .is_empty();
-            let k = rng.random_range(1..400);
-            f.crash_after(k);
-            for steps in 0..30 {
-                if let Err(err) = crash_step(&e, &mut rng, hub, &l, &t) {
-                    eprintln!("iteration {i}: k {k}, {steps} steps, then {err:?}");
-                    break;
-                }
-            }
-            drop(e);
-            let mode = match rng.random_range(0..3) {
-                0 => Crash::DropAll,
-                1 => Crash::KeepRandom { seed: rng.random() },
-                _ => Crash::Tear { seed: rng.random() },
-            };
-            f.crash(mode).unwrap();
+            assert!(e.check_integrity().unwrap().is_empty());
+            eprintln!(
+                "{}: {iterations} crashes, {replayed} STATS_DELTA records replayed, hub dense: {dense}",
+                dir.path().display()
+            );
+            assert!(replayed > 0, "precondition: opens replayed records");
+            assert!(dense, "precondition: the hub became dense");
+            e.close().unwrap();
         }
-        let e = Engine::open_tuned(dir.path(), f.clone(), cap, sink(), tuning()).unwrap();
-        assert_eq!(e.core().recounts.load(Ordering::Relaxed), 0);
-        assert_eq!(
-            e.core().catalog.stats().exact(),
-            crate::storage::graph::recount(e.core()).unwrap()
-        );
-        assert!(e.check_integrity().unwrap().is_empty());
-        eprintln!(
-            "{}: {iterations} crashes, {replayed} STATS_DELTA records replayed, hub dense: {dense}",
-            dir.path().display()
-        );
-        assert!(replayed > 0, "precondition: opens replayed records");
-        assert!(dense, "precondition: the hub became dense");
-        e.close().unwrap();
     }
 }
 

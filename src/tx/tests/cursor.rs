@@ -5,13 +5,13 @@
 
 use std::collections::BTreeMap;
 
-use rand::rngs::StdRng;
-use rand::{RngExt, SeedableRng};
+use rand::RngExt;
+use rand::rngs::ChaCha8Rng;
 
 use super::*;
 use crate::storage::btree::Write;
 use crate::storage::btree::scan::REREGISTER_LEAVES;
-use crate::test_support::seed;
+use crate::test_support::lpg_test;
 use crate::tx::cursor::ScanMode;
 
 /// A reader and the model of what it sees.
@@ -39,77 +39,78 @@ fn expect(m: &BTreeMap<Vec<u8>, Vec<u8>>, lo: &[u8], hi: Option<&[u8]>) -> Vec<(
         .collect()
 }
 
-/// TS-14 Cursors: snapshots opened between seeded commits of puts,
-/// replacing puts (version entries, TS-06) and deletes over 2 000 keys,
-/// some with overflow values, each read random ranges through cursors
-/// that return exactly the snapshot's state with the reader's own puts and
-/// deletes merged, in key order, across many leaves.
-#[test]
-fn cursors_return_each_snapshot_with_its_own_writes_merged() {
-    let (_d, e) = db();
-    pause_gc(&e);
-    let t = tree(&e);
-    let mut rng = StdRng::seed_from_u64(seed());
-    let value = |rng: &mut StdRng, i: u64| {
-        let n = if rng.random_ratio(1, 50) {
-            3000
-        } else {
-            rng.random_range(1..300)
+lpg_test! {
+    /// TS-14 Cursors: snapshots opened between seeded commits of puts,
+    /// replacing puts (version entries, TS-06) and deletes over 2 000 keys,
+    /// some with overflow values, each read random ranges through cursors
+    /// that return exactly the snapshot's state with the reader's own puts and
+    /// deletes merged, in key order, across many leaves.
+    fn cursors_return_each_snapshot_with_its_own_writes_merged(ctx) {
+        let (_d, e) = db();
+        pause_gc(&e);
+        let t = tree(&e);
+        let mut rng = ctx.stream("workload");
+        let value = |rng: &mut ChaCha8Rng, i: u64| {
+            let n = if rng.random_ratio(1, 50) {
+                3000
+            } else {
+                rng.random_range(1..300)
+            };
+            let mut v = vec![(i % 251) as u8; n];
+            v[0] = rng.random();
+            v
         };
-        let mut v = vec![(i % 251) as u8; n];
-        v[0] = rng.random();
-        v
-    };
-    let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-    let mut readers: Vec<Reader> = Vec::new();
-    for round in 0..8 {
-        let mut tx = e.begin(Isolation::Serializable).unwrap();
-        for _ in 0..400 {
-            let i = rng.random_range(0..2000u64);
-            if rng.random_ratio(1, 4) {
-                tx.delete(t, &key(i)).unwrap();
-                model.remove(&key(i));
-            } else {
-                let v = value(&mut rng, i);
-                tx.put(t, &key(i), &v).unwrap();
-                model.insert(key(i), v);
+        let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        let mut readers: Vec<Reader> = Vec::new();
+        for round in 0..8 {
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            for _ in 0..400 {
+                let i = rng.random_range(0..2000u64);
+                if rng.random_ratio(1, 4) {
+                    tx.delete(t, &key(i)).unwrap();
+                    model.remove(&key(i));
+                } else {
+                    let v = value(&mut rng, i);
+                    tx.put(t, &key(i), &v).unwrap();
+                    model.insert(key(i), v);
+                }
+            }
+            tx.commit().unwrap();
+            if round % 2 == 1 {
+                readers.push((e.begin(Isolation::Snapshot).unwrap(), model.clone()));
             }
         }
-        tx.commit().unwrap();
-        if round % 2 == 1 {
-            readers.push((e.begin(Isolation::Snapshot).unwrap(), model.clone()));
-        }
-    }
-    let last = readers.len() - 1;
-    for (r, (mut tx, mut m)) in readers.into_iter().enumerate() {
-        // The reader's own writes, over the snapshot it reads. Only the
-        // last reader, opened after the last commit, may write the keys
-        // the commits wrote (TS-15 Write-write rule); the others write
-        // keys above them.
-        let first = if r == last { 0 } else { 2000 };
-        for _ in 0..200 {
-            let i = rng.random_range(first..2100u64);
-            if rng.random_ratio(1, 3) {
-                tx.delete(t, &key(i)).unwrap();
-                m.remove(&key(i));
-            } else {
-                let v = value(&mut rng, i);
-                tx.put(t, &key(i), &v).unwrap();
-                m.insert(key(i), v);
+        let last = readers.len() - 1;
+        for (r, (mut tx, mut m)) in readers.into_iter().enumerate() {
+            // The reader's own writes, over the snapshot it reads. Only the
+            // last reader, opened after the last commit, may write the keys
+            // the commits wrote (TS-15 Write-write rule); the others write
+            // keys above them.
+            let first = if r == last { 0 } else { 2000 };
+            for _ in 0..200 {
+                let i = rng.random_range(first..2100u64);
+                if rng.random_ratio(1, 3) {
+                    tx.delete(t, &key(i)).unwrap();
+                    m.remove(&key(i));
+                } else {
+                    let v = value(&mut rng, i);
+                    tx.put(t, &key(i), &v).unwrap();
+                    m.insert(key(i), v);
+                }
             }
+            assert_eq!(read(&mut tx, t, b"", None), expect(&m, b"", None));
+            for _ in 0..20 {
+                let a = rng.random_range(0..2100u64);
+                let b = a + rng.random_range(0..500u64);
+                let (lo, hi) = (key(a), key(b));
+                assert_eq!(
+                    read(&mut tx, t, &lo, Some(&hi)),
+                    expect(&m, &lo, Some(&hi)),
+                    "[{a}, {b})"
+                );
+            }
+            tx.abort();
         }
-        assert_eq!(read(&mut tx, t, b"", None), expect(&m, b"", None));
-        for _ in 0..20 {
-            let a = rng.random_range(0..2100u64);
-            let b = a + rng.random_range(0..500u64);
-            let (lo, hi) = (key(a), key(b));
-            assert_eq!(
-                read(&mut tx, t, &lo, Some(&hi)),
-                expect(&m, &lo, Some(&hi)),
-                "[{a}, {b})"
-            );
-        }
-        tx.abort();
     }
 }
 

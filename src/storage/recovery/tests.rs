@@ -14,7 +14,7 @@ use crate::storage::wal::{
     SEGMENT_SPAN, segment_name,
 };
 use crate::storage::{FsStorage, Storage};
-use crate::test_support::{seed, test_dirs};
+use crate::test_support::{lpg_test, test_dirs};
 use crate::tx::commit::Ids;
 use crate::tx::commit::tests::{Model, assert_state, del, fault, put, sink};
 
@@ -155,21 +155,24 @@ fn drop_without_close_then_a_crash_that_keeps_nothing_keeps_every_returned_commi
     drop_without_close_then_crash(0, Crash::DropAll);
 }
 
-#[test]
-fn drop_without_close_then_a_crash_that_keeps_some_writes_keeps_every_returned_commit() {
-    drop_without_close_then_crash(1, Crash::KeepRandom { seed: seed() });
+lpg_test! {
+    fn drop_without_close_then_a_crash_that_keeps_some_writes_keeps_every_returned_commit(ctx) {
+        let seed = rand::RngExt::random(ctx.rng());
+        drop_without_close_then_crash(1, Crash::KeepRandom { seed });
+    }
 }
 
-#[test]
-fn drop_without_close_then_a_crash_that_tears_writes_keeps_every_returned_commit() {
-    let sd = seed();
-    drop_without_close_then_crash(2, Crash::Tear { seed: sd });
-    drop_without_close_then_crash(
-        3,
-        Crash::Tear {
-            seed: sd.wrapping_add(1),
-        },
-    );
+lpg_test! {
+    fn drop_without_close_then_a_crash_that_tears_writes_keeps_every_returned_commit(ctx) {
+        let sd: u64 = rand::RngExt::random(ctx.rng());
+        drop_without_close_then_crash(2, Crash::Tear { seed: sd });
+        drop_without_close_then_crash(
+            3,
+            Crash::Tear {
+                seed: sd.wrapping_add(1),
+            },
+        );
+    }
 }
 
 /// TS-13 step 5: a group whose `sync_data` never returned, torn by a crash
@@ -710,224 +713,226 @@ fn redo_alone(
     (pool, data, scanned, applied, info)
 }
 
-/// TS-30 Redo determinism, end to end: after a checkpoint, batches of
-/// stamped and unstamped puts, overflow values, deletes and delete stamps,
-/// under random freeze horizons, change pages through every record kind.
-/// Pass 2 of recovery, run alone on the files after a drop, rebuilds every
-/// page the WAL names byte for byte as the live pool held it (the checksum
-/// field aside, which is set only on write).
-#[test]
-fn redo_rebuilds_every_page_a_workload_changed_byte_for_byte() {
-    use crate::storage::btree::Write;
-    use crate::storage::wal::record;
-    use rand::rngs::StdRng;
-    use rand::{RngExt, SeedableRng};
-    let dir = crate::test_support::graph_dir();
-    let d = dir.path();
-    let cap = 64 << 20;
-    let e = Engine::create_tuned(
-        d,
-        crate::test_support::no_flush(),
-        cap,
-        crate::test_support::OWNER,
-        sink(),
-        crate::tx::tests::tuning(),
-    )
-    .unwrap();
-    let tree = e.create_trees(1).unwrap()[0];
-    let keys: Vec<Vec<u8>> = (0..600u32)
-        .map(|i| format!("k{i:05}").into_bytes())
-        .collect();
-    let big = vec![9u8; 5000];
-    // Stamped entries, so that later freeze horizons rewrite their leaves.
-    let load: Vec<Write<'_>> = keys
-        .iter()
-        .map(|k| Write {
-            tree,
-            key: k,
-            value: Some(&k[..]),
-            stamp: 1,
-        })
-        .collect();
-    let commit = |batch: &[Write<'_>], freeze: u64| {
-        e.commit_latched(e.store().lock(), Ids::default(), |store, st, wal, _| {
-            st.set_freeze_horizon(freeze);
-            let r = store.apply_batch(st, Some(wal), batch, 0);
-            st.set_freeze_horizon(0);
-            r
-        })
-        .unwrap()
-        .commit_ts
-    };
-    commit(&load, 0);
-    let redo = e.checkpoint().unwrap().redo;
-    let mut rng = StdRng::seed_from_u64(seed());
-    let values: Vec<Vec<u8>> = (0..50).map(|i| vec![i as u8; i * 7]).collect();
-    let mut ts = 2;
-    for _ in 0..60 {
-        let mut batch = Vec::new();
-        // Each key at most once per batch, as a transaction's write set.
-        let mut used = std::collections::BTreeSet::new();
-        for _ in 0..rng.random_range(1..40) {
-            let i = rng.random_range(0..keys.len());
-            if !used.insert(i) {
-                continue;
-            }
-            let k = &keys[i];
-            let w = match rng.random_range(0..10) {
-                0..=3 => Write {
-                    tree,
-                    key: k,
-                    value: Some(&values[rng.random_range(0..values.len())]),
-                    stamp: 0,
-                },
-                4..=5 => Write {
-                    tree,
-                    key: k,
-                    value: Some(&values[rng.random_range(0..values.len())]),
-                    stamp: ts,
-                },
-                6 => Write {
-                    tree,
-                    key: k,
-                    value: Some(&big),
-                    stamp: 0,
-                },
-                7 => Write {
-                    tree,
-                    key: k,
-                    value: None,
-                    stamp: 0,
-                },
-                _ => Write {
-                    tree,
-                    key: k,
-                    value: None,
-                    stamp: ts,
-                },
-            };
-            batch.push(w);
-        }
-        let freeze = if rng.random_bool(0.5) {
-            0
-        } else {
-            rng.random_range(1..ts)
+lpg_test! {
+    /// TS-30 Redo determinism, end to end: after a checkpoint, batches of
+    /// stamped and unstamped puts, overflow values, deletes and delete stamps,
+    /// under random freeze horizons, change pages through every record kind.
+    /// Pass 2 of recovery, run alone on the files after a drop, rebuilds every
+    /// page the WAL names byte for byte as the live pool held it (the checksum
+    /// field aside, which is set only on write).
+    fn redo_rebuilds_every_page_a_workload_changed_byte_for_byte(ctx) {
+        use crate::storage::btree::Write;
+        use crate::storage::wal::record;
+        use rand::RngExt;
+        let dir = ctx.temp_dir().to_path_buf();
+        let d = dir.as_path();
+        let cap = 64 << 20;
+        let e = Engine::create_tuned(
+            d,
+            crate::test_support::no_flush(),
+            cap,
+            crate::test_support::OWNER,
+            sink(),
+            crate::tx::tests::tuning(),
+        )
+        .unwrap();
+        let tree = e.create_trees(1).unwrap()[0];
+        let keys: Vec<Vec<u8>> = (0..600u32)
+            .map(|i| format!("k{i:05}").into_bytes())
+            .collect();
+        let big = vec![9u8; 5000];
+        // Stamped entries, so that later freeze horizons rewrite their leaves.
+        let load: Vec<Write<'_>> = keys
+            .iter()
+            .map(|k| Write {
+                tree,
+                key: k,
+                value: Some(&k[..]),
+                stamp: 1,
+            })
+            .collect();
+        let commit = |batch: &[Write<'_>], freeze: u64| {
+            e.commit_latched(e.store().lock(), Ids::default(), |store, st, wal, _| {
+                st.set_freeze_horizon(freeze);
+                let r = store.apply_batch(st, Some(wal), batch, 0);
+                st.set_freeze_horizon(0);
+                r
+            })
+            .unwrap()
+            .commit_ts
         };
-        ts = commit(&batch, freeze) + 1;
-    }
-    let mut scan = DurableScan::new(d, 1, redo);
-    scan.advance();
-    let mut kinds: Vec<u8> = scan.groups.iter().flat_map(|g| g.kinds.clone()).collect();
-    kinds.sort_unstable();
-    kinds.dedup();
-    for k in [
-        record::FPI,
-        record::LEAF_PUT,
-        record::LEAF_DEL,
-        record::LEAF_STAMP,
-        record::HDR_SET,
-    ] {
-        assert!(kinds.contains(&k), "no record of kind {k} in {kinds:?}");
-    }
-    let mut pages: Vec<u64> = scan.groups.iter().flat_map(|g| g.pages.clone()).collect();
-    pages.sort_unstable();
-    pages.dedup();
-    let live: Vec<Vec<u8>> = pages
-        .iter()
-        .map(|&p| {
-            let (pin, _) = e.pool().resident(p).expect("a changed page stays resident");
-            pin.read().unwrap().to_vec()
-        })
-        .collect();
-    drop(e);
-    let (pool, _data, scanned, applied, _) = redo_alone(d, cap);
-    assert_eq!(scanned.redo_point, redo);
-    assert!(applied > 0);
-    for (&p, want) in pages.iter().zip(&live) {
-        let got = pool.fetch(p).unwrap().read().unwrap().to_vec();
-        assert!(got[4..] == want[4..], "page {p} differs after redo");
+        commit(&load, 0);
+        let redo = e.checkpoint().unwrap().redo;
+        let mut rng = ctx.stream("batches");
+        let values: Vec<Vec<u8>> = (0..50).map(|i| vec![i as u8; i * 7]).collect();
+        let mut ts = 2;
+        for _ in 0..60 {
+            let mut batch = Vec::new();
+            // Each key at most once per batch, as a transaction's write set.
+            let mut used = std::collections::BTreeSet::new();
+            for _ in 0..rng.random_range(1..40) {
+                let i = rng.random_range(0..keys.len());
+                if !used.insert(i) {
+                    continue;
+                }
+                let k = &keys[i];
+                let w = match rng.random_range(0..10) {
+                    0..=3 => Write {
+                        tree,
+                        key: k,
+                        value: Some(&values[rng.random_range(0..values.len())]),
+                        stamp: 0,
+                    },
+                    4..=5 => Write {
+                        tree,
+                        key: k,
+                        value: Some(&values[rng.random_range(0..values.len())]),
+                        stamp: ts,
+                    },
+                    6 => Write {
+                        tree,
+                        key: k,
+                        value: Some(&big),
+                        stamp: 0,
+                    },
+                    7 => Write {
+                        tree,
+                        key: k,
+                        value: None,
+                        stamp: 0,
+                    },
+                    _ => Write {
+                        tree,
+                        key: k,
+                        value: None,
+                        stamp: ts,
+                    },
+                };
+                batch.push(w);
+            }
+            let freeze = if rng.random_bool(0.5) {
+                0
+            } else {
+                rng.random_range(1..ts)
+            };
+            ts = commit(&batch, freeze) + 1;
+        }
+        let mut scan = DurableScan::new(d, 1, redo);
+        scan.advance();
+        let mut kinds: Vec<u8> = scan.groups.iter().flat_map(|g| g.kinds.clone()).collect();
+        kinds.sort_unstable();
+        kinds.dedup();
+        for k in [
+            record::FPI,
+            record::LEAF_PUT,
+            record::LEAF_DEL,
+            record::LEAF_STAMP,
+            record::HDR_SET,
+        ] {
+            assert!(kinds.contains(&k), "no record of kind {k} in {kinds:?}");
+        }
+        let mut pages: Vec<u64> = scan.groups.iter().flat_map(|g| g.pages.clone()).collect();
+        pages.sort_unstable();
+        pages.dedup();
+        let live: Vec<Vec<u8>> = pages
+            .iter()
+            .map(|&p| {
+                let (pin, _) = e.pool().resident(p).expect("a changed page stays resident");
+                pin.read().unwrap().to_vec()
+            })
+            .collect();
+        drop(e);
+        let (pool, _data, scanned, applied, _) = redo_alone(d, cap);
+        assert_eq!(scanned.redo_point, redo);
+        assert!(applied > 0);
+        for (&p, want) in pages.iter().zip(&live) {
+            let got = pool.fetch(p).unwrap().read().unwrap().to_vec();
+            assert!(got[4..] == want[4..], "page {p} differs after redo");
+        }
     }
 }
 
-/// TS-10, FR-REC-002 and its ablation: a leaf changed after a checkpoint,
-/// written in place by eviction and torn by a crash at 512-byte sectors,
-/// is rebuilt from the full-page image its first change after the
-/// checkpoint logged, and every acknowledged commit is present. With the
-/// full-page rule off, the same change is logged as a leaf record only,
-/// and the open fails: redo reads the torn page. Runs in the persistent lab
-/// directories when set (`LPG_LAB_EXT4`, TS-30), with real `sync_data`.
-#[test]
-fn a_torn_page_after_a_checkpoint_needs_its_full_page_image() {
-    use crate::storage::fault::FaultStorage;
-    for dir in test_dirs() {
-        for no_fpi in [false, true] {
-            let mut torn = false;
-            for attempt in 0..4u64 {
-                let sub = tempfile::tempdir_in(dir.path()).unwrap();
-                let d = sub.path();
-                let fault = Arc::new(FaultStorage::new(Box::new(FsStorage)));
-                let e = Engine::create(d, fault.clone(), CAP, crate::test_support::OWNER, sink())
-                    .unwrap();
-                let tree = e.create_trees(1).unwrap()[0];
-                let mut model = Model::new();
-                let keys: Vec<Vec<u8>> = (0..40u32)
-                    .map(|i| format!("k{i:03}").into_bytes())
-                    .collect();
-                let v = vec![1u8; 100];
-                let load: Vec<_> = keys.iter().map(|k| put(tree, k, &v)).collect();
-                e.commit(&load, Ids::default()).unwrap();
-                for k in &keys {
-                    model.insert(k.clone(), v.clone());
+lpg_test! {
+    /// TS-10, FR-REC-002 and its ablation: a leaf changed after a checkpoint,
+    /// written in place by eviction and torn by a crash at 512-byte sectors,
+    /// is rebuilt from the full-page image its first change after the
+    /// checkpoint logged, and every acknowledged commit is present. With the
+    /// full-page rule off, the same change is logged as a leaf record only,
+    /// and the open fails: redo reads the torn page. Runs in the persistent lab
+    /// directories when set (`LPG_LAB_EXT4`, TS-30), with real `sync_data`.
+    fn a_torn_page_after_a_checkpoint_needs_its_full_page_image(ctx) {
+        use crate::storage::fault::FaultStorage;
+        let base: u64 = rand::RngExt::random(ctx.rng());
+        for dir in test_dirs() {
+            for no_fpi in [false, true] {
+                let mut torn = false;
+                for attempt in 0..4u64 {
+                    let sub = tempfile::tempdir_in(dir.path()).unwrap();
+                    let d = sub.path();
+                    let fault = Arc::new(FaultStorage::new(Box::new(FsStorage)));
+                    let e = Engine::create(d, fault.clone(), CAP, crate::test_support::OWNER, sink())
+                        .unwrap();
+                    let tree = e.create_trees(1).unwrap()[0];
+                    let mut model = Model::new();
+                    let keys: Vec<Vec<u8>> = (0..40u32)
+                        .map(|i| format!("k{i:03}").into_bytes())
+                        .collect();
+                    let v = vec![1u8; 100];
+                    let load: Vec<_> = keys.iter().map(|k| put(tree, k, &v)).collect();
+                    e.commit(&load, Ids::default()).unwrap();
+                    for k in &keys {
+                        model.insert(k.clone(), v.clone());
+                    }
+                    e.checkpoint().unwrap();
+                    e.wal()
+                        .points
+                        .no_fpi
+                        .store(no_fpi, crate::sync::atomic::Ordering::Relaxed);
+                    // The leaf's first change after the checkpoint, then a second.
+                    commit_kv(&e, tree, &mut model, b"k007", &[2u8; 100]);
+                    commit_kv(&e, tree, &mut model, b"k011", &[3u8; 100]);
+                    // Eviction writes the leaf in place, unsynced; `CONTROL`
+                    // still holds the checkpoint's redo point.
+                    let before = fault.calls().len();
+                    e.pool().write_dirty().unwrap();
+                    let written: Vec<u64> = fault.calls()[before..]
+                        .iter()
+                        .filter_map(|c| match c {
+                            Call::WriteAt { path, offset, .. } if path.ends_with("data-1") => {
+                                Some(offset / PAGE_BYTES)
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(written, [tree.root()], "only the leaf was dirty");
+                    drop(e);
+                    fault
+                        .crash(Crash::Tear {
+                            seed: base.wrapping_add(attempt),
+                        })
+                        .unwrap();
+                    let mut img = vec![0u8; PAGE_SIZE];
+                    let file = FsStorage.open(&d.join("data-1")).unwrap();
+                    file.read_at(&mut img, tree.root() * PAGE_BYTES).unwrap();
+                    if page::verify(&img, tree.root()) {
+                        // Every sector kept, or none: not torn; another seed.
+                        continue;
+                    }
+                    torn = true;
+                    let r = Engine::open(d, fault.clone(), CAP, sink());
+                    if no_fpi {
+                        let err = r.err().expect("the open read the torn page");
+                        assert!(matches!(err, Error::Corruption(_)), "{err}");
+                        assert!(err.to_string().contains("checksum"), "{err}");
+                    } else {
+                        let e = r.unwrap();
+                        assert!(e.recovered().pages >= 2);
+                        assert_state(&e, tree, &model);
+                    }
+                    break;
                 }
-                e.checkpoint().unwrap();
-                e.wal()
-                    .points
-                    .no_fpi
-                    .store(no_fpi, crate::sync::atomic::Ordering::Relaxed);
-                // The leaf's first change after the checkpoint, then a second.
-                commit_kv(&e, tree, &mut model, b"k007", &[2u8; 100]);
-                commit_kv(&e, tree, &mut model, b"k011", &[3u8; 100]);
-                // Eviction writes the leaf in place, unsynced; `CONTROL`
-                // still holds the checkpoint's redo point.
-                let before = fault.calls().len();
-                e.pool().write_dirty().unwrap();
-                let written: Vec<u64> = fault.calls()[before..]
-                    .iter()
-                    .filter_map(|c| match c {
-                        Call::WriteAt { path, offset, .. } if path.ends_with("data-1") => {
-                            Some(offset / PAGE_BYTES)
-                        }
-                        _ => None,
-                    })
-                    .collect();
-                assert_eq!(written, [tree.root()], "only the leaf was dirty");
-                drop(e);
-                fault
-                    .crash(Crash::Tear {
-                        seed: seed().wrapping_add(attempt),
-                    })
-                    .unwrap();
-                let mut img = vec![0u8; PAGE_SIZE];
-                let file = FsStorage.open(&d.join("data-1")).unwrap();
-                file.read_at(&mut img, tree.root() * PAGE_BYTES).unwrap();
-                if page::verify(&img, tree.root()) {
-                    // Every sector kept, or none: not torn; another seed.
-                    continue;
-                }
-                torn = true;
-                let r = Engine::open(d, fault.clone(), CAP, sink());
-                if no_fpi {
-                    let err = r.err().expect("the open read the torn page");
-                    assert!(matches!(err, Error::Corruption(_)), "{err}");
-                    assert!(err.to_string().contains("checksum"), "{err}");
-                } else {
-                    let e = r.unwrap();
-                    assert!(e.recovered().pages >= 2);
-                    assert_state(&e, tree, &model);
-                }
-                break;
+                assert!(torn, "no seed tore the page (no_fpi {no_fpi})");
             }
-            assert!(torn, "no seed tore the page (no_fpi {no_fpi})");
         }
     }
 }

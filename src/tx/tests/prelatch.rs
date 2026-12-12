@@ -4,8 +4,7 @@
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::Ordering;
 
-use rand::rngs::StdRng;
-use rand::{RngExt, SeedableRng};
+use rand::RngExt;
 
 use super::*;
 use crate::catalog::stats::StatKey;
@@ -13,6 +12,7 @@ use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
 use crate::index::{Entity, SchemaKind};
 use crate::storage::graph::degree::DEGREE_THRESHOLD;
 use crate::storage::graph::{Graph, recount};
+use crate::test_support::lpg_test;
 use crate::types::Value;
 
 fn graph(tx: &mut Transaction) -> Graph {
@@ -136,89 +136,90 @@ fn a_catalog_change_between_the_phases_derives_again() {
     assert_eq!(e.core().catalog.stats().exact(), recount(e.core()).unwrap());
 }
 
-/// rmp #85 AC 3: under concurrent writers that create and delete edges and
-/// add and remove labels on shared nodes, a dense one among them, the
-/// statistics equal the exact recount after the run, and the integrity
-/// check passes.
-#[test]
-fn statistics_equal_the_recount_under_concurrent_writers() {
-    let seed = crate::test_support::seed();
-    let (_d, e) = db();
-    let labels: Vec<u64> = (0..3)
-        .map(|i| e.token(TokenKind::Label, &format!("L{i}")).unwrap())
-        .collect();
-    let types: Vec<u64> = (0..2)
-        .map(|i| e.token(TokenKind::EdgeType, &format!("T{i}")).unwrap())
-        .collect();
-    let nodes: Vec<u64> = {
-        let mut tx = e.begin(Isolation::Serializable).unwrap();
-        let g = graph(&mut tx);
-        let nodes: Vec<u64> = (0..16)
-            .map(|i| tx.create_node(&g, &[labels[i % 3]], &[]).unwrap())
+lpg_test! {
+    /// rmp #85 AC 3: under concurrent writers that create and delete edges and
+    /// add and remove labels on shared nodes, a dense one among them, the
+    /// statistics equal the exact recount after the run, and the integrity
+    /// check passes.
+    fn statistics_equal_the_recount_under_concurrent_writers(ctx) {
+        let seed = ctx.seed_text();
+        let (_d, e) = db();
+        let labels: Vec<u64> = (0..3)
+            .map(|i| e.token(TokenKind::Label, &format!("L{i}")).unwrap())
             .collect();
-        // Node 0 is dense: it has degree entries.
-        for i in 0..DEGREE_THRESHOLD {
-            tx.create_edge(&g, nodes[0], nodes[1 + (i as usize % 15)], types[0], &[])
-                .unwrap();
-        }
-        tx.commit().unwrap();
-        nodes
-    };
-    let edges = StdMutex::new(Vec::<u64>::new());
-    let committed = std::sync::atomic::AtomicU64::new(0);
-    std::thread::scope(|s| {
-        for w in 0..4u64 {
-            let (e, nodes, edges, committed, labels, types) =
-                (&e, &nodes, &edges, &committed, &labels, &types);
-            s.spawn(move || {
-                let mut rng = StdRng::seed_from_u64(seed ^ w);
-                for _ in 0..40 {
-                    let mut tx = e.begin(Isolation::Serializable).unwrap();
-                    let g = graph(&mut tx);
-                    let mut made = Vec::new();
-                    let r = (|| -> Result<()> {
-                        for _ in 0..rng.random_range(1..4) {
-                            let n = nodes[rng.random_range(0..nodes.len())];
-                            let l = labels[rng.random_range(0..labels.len())];
-                            match rng.random_range(0..4) {
-                                0 => {
-                                    let m = nodes[rng.random_range(0..nodes.len())];
-                                    let ty = types[rng.random_range(0..types.len())];
-                                    made.push(tx.create_edge(&g, n, m, ty, &[])?);
-                                }
-                                1 => {
-                                    let id = edges.lock().unwrap().pop();
-                                    if let Some(id) = id {
-                                        tx.delete_edge(&g, id)?;
+        let types: Vec<u64> = (0..2)
+            .map(|i| e.token(TokenKind::EdgeType, &format!("T{i}")).unwrap())
+            .collect();
+        let nodes: Vec<u64> = {
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            let g = graph(&mut tx);
+            let nodes: Vec<u64> = (0..16)
+                .map(|i| tx.create_node(&g, &[labels[i % 3]], &[]).unwrap())
+                .collect();
+            // Node 0 is dense: it has degree entries.
+            for i in 0..DEGREE_THRESHOLD {
+                tx.create_edge(&g, nodes[0], nodes[1 + (i as usize % 15)], types[0], &[])
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+            nodes
+        };
+        let edges = StdMutex::new(Vec::<u64>::new());
+        let committed = std::sync::atomic::AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for w in 0..4u64 {
+                let (e, nodes, edges, committed, labels, types) =
+                    (&e, &nodes, &edges, &committed, &labels, &types);
+                let mut rng = ctx.stream(&format!("writer-{w}"));
+                s.spawn(move || {
+                    for _ in 0..40 {
+                        let mut tx = e.begin(Isolation::Serializable).unwrap();
+                        let g = graph(&mut tx);
+                        let mut made = Vec::new();
+                        let r = (|| -> Result<()> {
+                            for _ in 0..rng.random_range(1..4) {
+                                let n = nodes[rng.random_range(0..nodes.len())];
+                                let l = labels[rng.random_range(0..labels.len())];
+                                match rng.random_range(0..4) {
+                                    0 => {
+                                        let m = nodes[rng.random_range(0..nodes.len())];
+                                        let ty = types[rng.random_range(0..types.len())];
+                                        made.push(tx.create_edge(&g, n, m, ty, &[])?);
                                     }
+                                    1 => {
+                                        let id = edges.lock().unwrap().pop();
+                                        if let Some(id) = id {
+                                            tx.delete_edge(&g, id)?;
+                                        }
+                                    }
+                                    2 => tx.add_label(&g, n, l)?,
+                                    _ => tx.remove_label(&g, n, l)?,
                                 }
-                                2 => tx.add_label(&g, n, l)?,
-                                _ => tx.remove_label(&g, n, l)?,
                             }
+                            Ok(())
+                        })();
+                        if r.is_ok() && tx.commit().is_ok() {
+                            committed.fetch_add(1, Ordering::Relaxed);
+                            edges.lock().unwrap().extend(made);
                         }
-                        Ok(())
-                    })();
-                    if r.is_ok() && tx.commit().is_ok() {
-                        committed.fetch_add(1, Ordering::Relaxed);
-                        edges.lock().unwrap().extend(made);
                     }
-                }
-            });
-        }
-    });
-    let p = e.check_integrity().unwrap();
-    assert!(p.is_empty(), "seed {seed}: {p:?}");
-    assert_eq!(
-        e.core().catalog.stats().exact(),
-        recount(e.core()).unwrap(),
-        "seed {seed}: the statistics differ from a recount"
-    );
-    println!(
-        "{} commits, {} derived again under the latch",
-        committed.load(Ordering::Relaxed),
-        e.core().rederived.load(Ordering::Relaxed)
-    );
-    assert!(committed.load(Ordering::Relaxed) > 0);
+                });
+            }
+        });
+        let p = e.check_integrity().unwrap();
+        assert!(p.is_empty(), "seed {seed}: {p:?}");
+        assert_eq!(
+            e.core().catalog.stats().exact(),
+            recount(e.core()).unwrap(),
+            "seed {seed}: the statistics differ from a recount"
+        );
+        println!(
+            "{} commits, {} derived again under the latch",
+            committed.load(Ordering::Relaxed),
+            e.core().rederived.load(Ordering::Relaxed)
+        );
+        assert!(committed.load(Ordering::Relaxed) > 0);
+    }
 }
 
 /// rmp #85 AC 4: a commit whose inputs the pre-latch phase read, with no

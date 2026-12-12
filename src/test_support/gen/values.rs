@@ -11,7 +11,8 @@
 //!
 //! Moved to `src/test_support/gen/` by rmp #103 with its coverage
 //! unchanged; every generator now draws from `ChaCha8Rng`, the portable
-//! generator of the seed chain (TS-30 Generator), instead of `StdRng`.
+//! generator of the seed chain (TS-30 Generator), instead of rand's
+//! standard generator, whose algorithm may change.
 
 use jiff::Zoned;
 use jiff::civil::{Date, DateTime, Time};

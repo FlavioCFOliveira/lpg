@@ -1900,6 +1900,7 @@ pub(crate) fn inner_entries(p: &[u8], mut f: impl FnMut(&[u8], u64)) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::lpg_test;
 
     fn leaf_with(keys: &[&[u8]]) -> Vec<u8> {
         let mut es = Entries::default();
@@ -2159,133 +2160,134 @@ mod tests {
         leaf_view(p).unwrap().used_bytes()
     }
 
-    /// The copying [`leaf_apply`] writes the same bytes as decoding and
-    /// re-encoding the tail, on random leaves: short keys over a small
-    /// alphabet and keys with a 150-byte common prefix (two-byte shared
-    /// varints), inline values of up to 300 bytes (two-byte tags) and
-    /// overflow values, high key or none, random stamps (TS-06: none, a
-    /// `created_ts`, a `deleted_ts`, both, of one to six varint bytes);
-    /// random inserts, replacements, deletes, delete stamps, and deletes
-    /// and delete stamps of absent keys, 1 000 per leaf, until leaves are
-    /// full. Every key keeps the stamps last written.
-    #[test]
-    fn apply_matches_the_full_reencode() {
-        use rand::rngs::StdRng;
-        use rand::{RngExt, SeedableRng};
-        let mut rng = StdRng::seed_from_u64(14);
-        let (mut grow_deletes, mut full_puts, mut shifted, mut ops) = (0, 0, 0, 0);
-        let mut restamps = 0;
-        for trial in 0..120 {
-            let long = trial % 2 == 1;
-            let hk: Option<&[u8]> = if trial % 3 == 0 { Some(b"zz") } else { None };
-            let mut p = vec![0u8; PAGE_SIZE];
-            let at = Place {
-                tree: 1,
-                level: 0,
-                high_key: hk,
-                right: NONE,
-            };
-            assert!(write_leaf(
-                &mut p,
-                at,
-                &Entries::default(),
-                0..0,
-                &mut Encoder::default()
-            ));
-            let mut model = std::collections::BTreeMap::<Vec<u8>, Stamps>::new();
-            let vbuf = vec![9u8; 300];
-            for _ in 0..1000 {
-                let mut key = if long && rng.random_range(0..4) > 0 {
-                    vec![b'p'; 150]
-                } else {
-                    Vec::new()
+    lpg_test! {
+        /// The copying [`leaf_apply`] writes the same bytes as decoding and
+        /// re-encoding the tail, on random leaves: short keys over a small
+        /// alphabet and keys with a 150-byte common prefix (two-byte shared
+        /// varints), inline values of up to 300 bytes (two-byte tags) and
+        /// overflow values, high key or none, random stamps (TS-06: none, a
+        /// `created_ts`, a `deleted_ts`, both, of one to six varint bytes);
+        /// random inserts, replacements, deletes, delete stamps, and deletes
+        /// and delete stamps of absent keys, 1 000 per leaf, until leaves are
+        /// full. Every key keeps the stamps last written.
+        fn apply_matches_the_full_reencode(ctx) {
+            use rand::RngExt;
+            use rand::rngs::ChaCha8Rng;
+            let mut rng = ctx.stream("leaves");
+            let (mut grow_deletes, mut full_puts, mut shifted, mut ops) = (0, 0, 0, 0);
+            let mut restamps = 0;
+            for trial in 0..120 {
+                let long = trial % 2 == 1;
+                let hk: Option<&[u8]> = if trial % 3 == 0 { Some(b"zz") } else { None };
+                let mut p = vec![0u8; PAGE_SIZE];
+                let at = Place {
+                    tree: 1,
+                    level: 0,
+                    high_key: hk,
+                    right: NONE,
                 };
-                for _ in 0..rng.random_range(1..10) {
-                    key.push(b"abc"[rng.random_range(0..3)]);
-                }
-                let value = match rng.random_range(0..20) {
-                    0 => Value::Overflow {
-                        len: rng.random_range(3000..1 << 40),
-                        first: rng.random(),
-                    },
-                    1 | 2 => Value::Inline(&vbuf[..rng.random_range(64..300)]),
-                    _ => Value::Inline(&vbuf[..rng.random_range(0..20)]),
-                };
-                let stamp = |rng: &mut StdRng| match rng.random_range(0..3) {
-                    0 => rng.random_range(1..128),
-                    1 => rng.random_range(128..1 << 20),
-                    _ => rng.random_range(1 << 20..1 << 42),
-                };
-                let stamps = match rng.random_range(0..5) {
-                    0 => Stamps::NONE,
-                    1 => Stamps::new(stamp(&mut rng), 0),
-                    2 => Stamps::new(stamp(&mut rng), stamp(&mut rng)),
-                    3 => Stamps {
-                        version: true,
-                        ..Stamps::new(stamp(&mut rng), stamp(&mut rng))
-                    },
-                    _ => Stamps::new(0, stamp(&mut rng)),
-                };
-                // 0: put, 1: delete, 2: delete stamp.
-                let kind = if model.is_empty() {
-                    0
-                } else {
-                    [0, 0, 0, 1, 2][rng.random_range(0..5)]
-                };
-                if kind > 0 && rng.random_range(0..4) > 0 {
-                    // An existing key, picked by position.
-                    let n = rng.random_range(0..model.len());
-                    key = model.keys().nth(n).unwrap().clone();
-                }
-                let restamp = stamp(&mut rng);
-                let change = match kind {
-                    0 => Change::Put(value, stamps),
-                    1 => Change::Delete,
-                    _ => Change::Restamp(restamp),
-                };
-                let before = used(&p);
-                let pos = model.range::<Vec<u8>, _>(..&key).count();
-                let (r, after) = apply_both(&p, &key, change);
-                ops += 1;
-                match (r, kind) {
-                    (Some(Applied::Done(_)), 1) => {
-                        model.remove(&key);
-                        if used(&after) > before {
-                            grow_deletes += 1;
+                assert!(write_leaf(
+                    &mut p,
+                    at,
+                    &Entries::default(),
+                    0..0,
+                    &mut Encoder::default()
+                ));
+                let mut model = std::collections::BTreeMap::<Vec<u8>, Stamps>::new();
+                let vbuf = vec![9u8; 300];
+                for _ in 0..1000 {
+                    let mut key = if long && rng.random_range(0..4) > 0 {
+                        vec![b'p'; 150]
+                    } else {
+                        Vec::new()
+                    };
+                    for _ in 0..rng.random_range(1..10) {
+                        key.push(b"abc"[rng.random_range(0..3)]);
+                    }
+                    let value = match rng.random_range(0..20) {
+                        0 => Value::Overflow {
+                            len: rng.random_range(3000..1 << 40),
+                            first: rng.random(),
+                        },
+                        1 | 2 => Value::Inline(&vbuf[..rng.random_range(64..300)]),
+                        _ => Value::Inline(&vbuf[..rng.random_range(0..20)]),
+                    };
+                    let stamp = |rng: &mut ChaCha8Rng| match rng.random_range(0..3) {
+                        0 => rng.random_range(1..128),
+                        1 => rng.random_range(128..1 << 20),
+                        _ => rng.random_range(1 << 20..1 << 42),
+                    };
+                    let stamps = match rng.random_range(0..5) {
+                        0 => Stamps::NONE,
+                        1 => Stamps::new(stamp(&mut rng), 0),
+                        2 => Stamps::new(stamp(&mut rng), stamp(&mut rng)),
+                        3 => Stamps {
+                            version: true,
+                            ..Stamps::new(stamp(&mut rng), stamp(&mut rng))
+                        },
+                        _ => Stamps::new(0, stamp(&mut rng)),
+                    };
+                    // 0: put, 1: delete, 2: delete stamp.
+                    let kind = if model.is_empty() {
+                        0
+                    } else {
+                        [0, 0, 0, 1, 2][rng.random_range(0..5)]
+                    };
+                    if kind > 0 && rng.random_range(0..4) > 0 {
+                        // An existing key, picked by position.
+                        let n = rng.random_range(0..model.len());
+                        key = model.keys().nth(n).unwrap().clone();
+                    }
+                    let restamp = stamp(&mut rng);
+                    let change = match kind {
+                        0 => Change::Put(value, stamps),
+                        1 => Change::Delete,
+                        _ => Change::Restamp(restamp),
+                    };
+                    let before = used(&p);
+                    let pos = model.range::<Vec<u8>, _>(..&key).count();
+                    let (r, after) = apply_both(&p, &key, change);
+                    ops += 1;
+                    match (r, kind) {
+                        (Some(Applied::Done(_)), 1) => {
+                            model.remove(&key);
+                            if used(&after) > before {
+                                grow_deletes += 1;
+                            }
+                            shifted += usize::from(model.len() - pos >= RESTART_INTERVAL);
                         }
-                        shifted += usize::from(model.len() - pos >= RESTART_INTERVAL);
-                    }
-                    (Some(Applied::Done(_)), 0) => {
-                        if model.insert(key, stamps).is_none() {
-                            shifted += usize::from(model.len() - pos > RESTART_INTERVAL);
+                        (Some(Applied::Done(_)), 0) => {
+                            if model.insert(key, stamps).is_none() {
+                                shifted += usize::from(model.len() - pos > RESTART_INTERVAL);
+                            }
                         }
+                        (Some(Applied::Done(_)), _) => {
+                            model.get_mut(&key).expect("restamped key exists").deleted = restamp;
+                            restamps += 1;
+                        }
+                        (Some(Applied::NotFound), k) => assert!(k > 0 && !model.contains_key(&key)),
+                        (Some(Applied::Full), 0) => full_puts += 1,
+                        _ => {}
                     }
-                    (Some(Applied::Done(_)), _) => {
-                        model.get_mut(&key).expect("restamped key exists").deleted = restamp;
-                        restamps += 1;
-                    }
-                    (Some(Applied::NotFound), k) => assert!(k > 0 && !model.contains_key(&key)),
-                    (Some(Applied::Full), 0) => full_puts += 1,
-                    _ => {}
+                    p = after;
                 }
-                p = after;
+                let mut keys = Vec::new();
+                leaf_entries(&p, |i, e| {
+                    assert_eq!(e.restart, i % RESTART_INTERVAL == 0);
+                    keys.push((e.key.to_vec(), e.stamps));
+                })
+                .unwrap();
+                assert_eq!(keys, model.into_iter().collect::<Vec<_>>());
             }
-            let mut keys = Vec::new();
-            leaf_entries(&p, |i, e| {
-                assert_eq!(e.restart, i % RESTART_INTERVAL == 0);
-                keys.push((e.key.to_vec(), e.stamps));
-            })
-            .unwrap();
-            assert_eq!(keys, model.into_iter().collect::<Vec<_>>());
+            assert!(restamps > 1000, "{restamps} delete stamps applied");
+            // Non-vacuity: the cases the copying path must get right occurred.
+            assert!(grow_deletes > 50, "{grow_deletes} deletes grew a leaf");
+            assert!(full_puts > 50, "{full_puts} puts did not fit");
+            assert!(
+                shifted > ops / 4,
+                "{shifted} of {ops} changes moved a boundary"
+            );
         }
-        assert!(restamps > 1000, "{restamps} delete stamps applied");
-        // Non-vacuity: the cases the copying path must get right occurred.
-        assert!(grow_deletes > 50, "{grow_deletes} deletes grew a leaf");
-        assert!(full_puts > 50, "{full_puts} puts did not fit");
-        assert!(
-            shifted > ops / 4,
-            "{shifted} of {ops} changes moved a boundary"
-        );
     }
 
     /// A delete that makes entries with long shared prefixes restart points
@@ -2338,7 +2340,12 @@ mod tests {
     /// an edge type from 2⁶³), which are stored whole (code 0); with
     /// `narrow`, every key has direction 0 and type 1, so the first key of
     /// a node repeats the direction and type of the key before it (code 5).
-    fn adj_set(rng: &mut rand::rngs::StdRng, n: usize, odd: bool, narrow: bool) -> Vec<Vec<u8>> {
+    fn adj_set(
+        rng: &mut rand::rngs::ChaCha8Rng,
+        n: usize,
+        odd: bool,
+        narrow: bool,
+    ) -> Vec<Vec<u8>> {
         use rand::RngExt;
         let mut set = std::collections::BTreeSet::new();
         let nodes: Vec<u64> = (0..rng.random_range(2..6))
@@ -2356,7 +2363,7 @@ mod tests {
                 2 => (1 << 63) - 1,
                 _ => rng.random_range(0..1 << 63),
             };
-            let big = |rng: &mut rand::rngs::StdRng| match rng.random_range(0..3) {
+            let big = |rng: &mut rand::rngs::ChaCha8Rng| match rng.random_range(0..3) {
                 0 => rng.random_range(0..1000),
                 1 => rng.random(),
                 _ => u64::MAX,
@@ -2381,27 +2388,117 @@ mod tests {
         set.into_iter().collect()
     }
 
-    /// TS-06 field-delta leaves (rmp #32): for seeded key sets, a leaf of
-    /// adjacency keys written with [`Keys::Fields`] decodes to exactly the
-    /// keys encoded, through every reader (whole-leaf iteration, point
-    /// lookups, a scan from each key, the decoder of rewrites).
-    /// Non-vacuity: entries were stored as field deltas with each code, and
-    /// the odd keys whole. Space is not asserted: it is Sprint 6's
-    /// measurement (a full-range `u64` takes a 10-byte varint).
-    #[test]
-    fn field_delta_leaves_decode_to_the_keys_encoded() {
-        use rand::SeedableRng;
-        let seed = crate::test_support::seed();
-        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-        let mut codes = [0usize; 8];
-        for trial in 0..300 {
-            let odd = trial % 3 == 0;
-            let keys = adj_set(&mut rng, 1 + trial % 150, odd, trial % 4 == 1);
-            let leaf = |mode: Keys| {
+    lpg_test! {
+        /// TS-06 field-delta leaves (rmp #32): for seeded key sets, a leaf of
+        /// adjacency keys written with [`Keys::Fields`] decodes to exactly the
+        /// keys encoded, through every reader (whole-leaf iteration, point
+        /// lookups, a scan from each key, the decoder of rewrites).
+        /// Non-vacuity: entries were stored as field deltas with each code, and
+        /// the odd keys whole. Space is not asserted: it is Sprint 6's
+        /// measurement (a full-range `u64` takes a 10-byte varint).
+        fn field_delta_leaves_decode_to_the_keys_encoded(ctx) {
+            let seed = ctx.seed_text();
+            let mut rng = ctx.stream("key-sets");
+            let mut codes = [0usize; 8];
+            for trial in 0..300 {
+                let odd = trial % 3 == 0;
+                let keys = adj_set(&mut rng, 1 + trial % 150, odd, trial % 4 == 1);
+                let leaf = |mode: Keys| {
+                    let mut es = Entries::default();
+                    es.set_keys(mode);
+                    for k in &keys {
+                        es.push(k, Value::Inline(&[]));
+                    }
+                    let mut p = vec![0u8; PAGE_SIZE];
+                    let at = Place {
+                        tree: 9,
+                        level: 0,
+                        high_key: None,
+                        right: NONE,
+                    };
+                    assert!(write_leaf(
+                        &mut p,
+                        at,
+                        &es,
+                        0..es.len(),
+                        &mut Encoder::default()
+                    ));
+                    p
+                };
+                let p = leaf(Keys::Fields);
+                assert_eq!(super::keys(&p), Keys::Fields);
+                let mut got = Vec::new();
+                let v = leaf_entries(&p, |i, e| {
+                    assert_eq!(e.restart, i % RESTART_INTERVAL == 0);
+                    got.push(e.key.to_vec());
+                })
+                .unwrap();
+                assert_eq!(got, keys, "seed {seed} trial {trial}");
+                // The stored code of each entry.
+                let mut at = v.start;
+                for i in 0..v.count {
+                    let e = raw_entry(&p, at, v.end).unwrap();
+                    if i % RESTART_INTERVAL != 0 {
+                        codes[e.shared] += 1;
+                    }
+                    at = e.next;
+                }
+                let mut buf = Vec::new();
+                for k in &keys {
+                    assert!(matches!(
+                        leaf_get(&p, k, &mut buf),
+                        Some(Found::Hit(Value::Inline(&[]), Stamps::NONE))
+                    ));
+                    let mut from = Vec::new();
+                    leaf_for_each_from(&p, k, &mut buf, |key, _, _| {
+                        from.push(key.to_vec());
+                        true
+                    })
+                    .unwrap();
+                    let i = keys.iter().position(|x| x == k).unwrap();
+                    assert_eq!(from, keys[i..], "seed {seed} trial {trial}");
+                }
+                let mut es = Entries::default();
+                leaf_decode(&p, 0, &mut es).unwrap();
+                assert_eq!(es.keys, Keys::Fields);
+                let decoded: Vec<Vec<u8>> = (0..es.len()).map(|i| es.key(i).to_vec()).collect();
+                assert_eq!(decoded, keys);
+                // The prefix form holds the same keys.
+                let mut got = Vec::new();
+                leaf_entries(&leaf(Keys::Prefix), |_, e| got.push(e.key.to_vec())).unwrap();
+                assert_eq!(got, keys);
+            }
+            for (code, n) in codes.iter().enumerate() {
+                if code % 2 == 1 || code == 0 {
+                    assert!(*n > 0, "code {code} never stored: {codes:?}");
+                }
+            }
+        }
+    }
+
+    lpg_test! {
+        /// A leaf whose page checksum is valid can still hold any bytes: an
+        /// entry header whose shared and unshared lengths overflow when added
+        /// decodes as malformed, never panics, in both key forms. Seeded
+        /// leaves get such a header at a random entry; each decoder then
+        /// reports a malformed leaf or returns, and the header itself decodes
+        /// to `None` (rmp #32 audit: `raw_entry` added them unchecked).
+        fn an_entry_header_whose_lengths_overflow_decodes_as_malformed(ctx) {
+            use rand::RngExt;
+            let seed = ctx.seed_text();
+            let mut rng = ctx.stream("leaves");
+            let mut malformed = 0;
+            for trial in 0..200 {
+                let mode = if trial % 2 == 0 {
+                    Keys::Fields
+                } else {
+                    Keys::Prefix
+                };
+                let keys = adj_set(&mut rng, 2 + trial % 60, trial % 3 == 0, false);
                 let mut es = Entries::default();
                 es.set_keys(mode);
                 for k in &keys {
-                    es.push(k, Value::Inline(&[]));
+                    es.push(k, Value::Inline(b"v"));
                 }
                 let mut p = vec![0u8; PAGE_SIZE];
                 let at = Place {
@@ -2417,215 +2514,126 @@ mod tests {
                     0..es.len(),
                     &mut Encoder::default()
                 ));
-                p
-            };
-            let p = leaf(Keys::Fields);
-            assert_eq!(super::keys(&p), Keys::Fields);
-            let mut got = Vec::new();
-            let v = leaf_entries(&p, |i, e| {
-                assert_eq!(e.restart, i % RESTART_INTERVAL == 0);
-                got.push(e.key.to_vec());
-            })
-            .unwrap();
-            assert_eq!(got, keys, "seed {seed} trial {trial}");
-            // The stored code of each entry.
-            let mut at = v.start;
-            for i in 0..v.count {
-                let e = raw_entry(&p, at, v.end).unwrap();
-                if i % RESTART_INTERVAL != 0 {
-                    codes[e.shared] += 1;
+                let v = leaf_view(&p).unwrap();
+                let mut starts = Vec::new();
+                let mut o = v.start;
+                for _ in 0..v.count {
+                    starts.push(o);
+                    o = raw_entry(&p, o, v.end).unwrap().next;
                 }
-                at = e.next;
+                let o = starts[rng.random_range(0..starts.len())];
+                // Lengths whose sum exceeds `usize::MAX`.
+                let shared = u64::MAX - rng.random_range(0..1 << 20);
+                let unshared = rng.random_range(1 << 21..=u64::MAX);
+                let mut header = Vec::new();
+                put_varint(&mut header, shared);
+                put_varint(&mut header, unshared);
+                header.push(0);
+                if o + header.len() > v.end {
+                    continue;
+                }
+                p[o..o + header.len()].copy_from_slice(&header);
+                assert!(
+                    raw_entry(&p, o, v.end).is_none(),
+                    "seed {seed} trial {trial}"
+                );
+                let mut buf = Vec::new();
+                let mut none = leaf_entries(&p, |_, _| {}).is_err();
+                none |= leaf_decode(&p, 0, &mut Entries::default()).is_none();
+                for k in [&keys[0], &keys[keys.len() - 1]] {
+                    none |= leaf_get(&p, k, &mut buf).is_none();
+                    none |= leaf_for_each_from(&p, k, &mut buf, |_, _, _| true).is_none();
+                }
+                malformed += usize::from(none);
             }
-            let mut buf = Vec::new();
-            for k in &keys {
-                assert!(matches!(
-                    leaf_get(&p, k, &mut buf),
-                    Some(Found::Hit(Value::Inline(&[]), Stamps::NONE))
-                ));
-                let mut from = Vec::new();
-                leaf_for_each_from(&p, k, &mut buf, |key, _, _| {
-                    from.push(key.to_vec());
-                    true
-                })
-                .unwrap();
-                let i = keys.iter().position(|x| x == k).unwrap();
-                assert_eq!(from, keys[i..], "seed {seed} trial {trial}");
-            }
-            let mut es = Entries::default();
-            leaf_decode(&p, 0, &mut es).unwrap();
-            assert_eq!(es.keys, Keys::Fields);
-            let decoded: Vec<Vec<u8>> = (0..es.len()).map(|i| es.key(i).to_vec()).collect();
-            assert_eq!(decoded, keys);
-            // The prefix form holds the same keys.
-            let mut got = Vec::new();
-            leaf_entries(&leaf(Keys::Prefix), |_, e| got.push(e.key.to_vec())).unwrap();
-            assert_eq!(got, keys);
-        }
-        for (code, n) in codes.iter().enumerate() {
-            if code % 2 == 1 || code == 0 {
-                assert!(*n > 0, "code {code} never stored: {codes:?}");
-            }
-        }
-    }
-
-    /// A leaf whose page checksum is valid can still hold any bytes: an
-    /// entry header whose shared and unshared lengths overflow when added
-    /// decodes as malformed, never panics, in both key forms. Seeded
-    /// leaves get such a header at a random entry; each decoder then
-    /// reports a malformed leaf or returns, and the header itself decodes
-    /// to `None` (rmp #32 audit: `raw_entry` added them unchecked).
-    #[test]
-    fn an_entry_header_whose_lengths_overflow_decodes_as_malformed() {
-        use rand::{RngExt, SeedableRng};
-        let seed = crate::test_support::seed();
-        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-        let mut malformed = 0;
-        for trial in 0..200 {
-            let mode = if trial % 2 == 0 {
-                Keys::Fields
-            } else {
-                Keys::Prefix
-            };
-            let keys = adj_set(&mut rng, 2 + trial % 60, trial % 3 == 0, false);
-            let mut es = Entries::default();
-            es.set_keys(mode);
-            for k in &keys {
-                es.push(k, Value::Inline(b"v"));
-            }
-            let mut p = vec![0u8; PAGE_SIZE];
-            let at = Place {
-                tree: 9,
-                level: 0,
-                high_key: None,
-                right: NONE,
-            };
-            assert!(write_leaf(
-                &mut p,
-                at,
-                &es,
-                0..es.len(),
-                &mut Encoder::default()
-            ));
-            let v = leaf_view(&p).unwrap();
-            let mut starts = Vec::new();
-            let mut o = v.start;
-            for _ in 0..v.count {
-                starts.push(o);
-                o = raw_entry(&p, o, v.end).unwrap().next;
-            }
-            let o = starts[rng.random_range(0..starts.len())];
-            // Lengths whose sum exceeds `usize::MAX`.
-            let shared = u64::MAX - rng.random_range(0..1 << 20);
-            let unshared = rng.random_range(1 << 21..=u64::MAX);
-            let mut header = Vec::new();
-            put_varint(&mut header, shared);
-            put_varint(&mut header, unshared);
-            header.push(0);
-            if o + header.len() > v.end {
-                continue;
-            }
-            p[o..o + header.len()].copy_from_slice(&header);
             assert!(
-                raw_entry(&p, o, v.end).is_none(),
-                "seed {seed} trial {trial}"
+                malformed > 150,
+                "seed {seed}: {malformed} leaves reported malformed"
             );
-            let mut buf = Vec::new();
-            let mut none = leaf_entries(&p, |_, _| {}).is_err();
-            none |= leaf_decode(&p, 0, &mut Entries::default()).is_none();
-            for k in [&keys[0], &keys[keys.len() - 1]] {
-                none |= leaf_get(&p, k, &mut buf).is_none();
-                none |= leaf_for_each_from(&p, k, &mut buf, |_, _, _| true).is_none();
-            }
-            malformed += usize::from(none);
         }
-        assert!(
-            malformed > 150,
-            "seed {seed}: {malformed} leaves reported malformed"
-        );
     }
 
-    /// [`leaf_apply`] writes the same bytes as decoding and re-encoding the
-    /// tail in field-delta leaves too, and the keys stay the model's:
-    /// random puts, deletes and delete stamps of seeded adjacency keys,
-    /// some of a shape stored whole, until leaves are full.
-    #[test]
-    fn apply_matches_the_full_reencode_in_field_delta_leaves() {
-        use rand::rngs::StdRng;
-        use rand::{RngExt, SeedableRng};
-        let seed = crate::test_support::seed();
-        let mut rng = StdRng::seed_from_u64(seed);
-        let (mut full, mut shifted) = (0, 0);
-        // 3 trials: over seeds 1-5 they give 232-415 puts that do not fit
-        // and 2 623-2 792 moved boundaries (60 trials gave about 20 times
-        // as many), above the thresholds asserted below.
-        for trial in 0..3 {
-            let mut p = vec![0u8; PAGE_SIZE];
-            let mut es = Entries::default();
-            es.set_keys(Keys::Fields);
-            let at = Place {
-                tree: 9,
-                level: 0,
-                high_key: None,
-                right: NONE,
-            };
-            assert!(write_leaf(&mut p, at, &es, 0..0, &mut Encoder::default()));
-            let mut model = std::collections::BTreeMap::<Vec<u8>, Stamps>::new();
-            for _ in 0..1500 {
-                let mut key = adj([
-                    rng.random_range(0..4),
-                    rng.random_range(0..2),
-                    [1, 2, 1 << 40][rng.random_range(0..3)],
-                    rng.random_range(0..60),
-                    rng.random_range(0..2000),
-                ]);
-                if rng.random_range(0..50) == 0 {
-                    key[8] = 2;
-                }
-                let kind = if model.is_empty() {
-                    0
-                } else {
-                    [0, 0, 0, 1, 2][rng.random_range(0..5)]
+    lpg_test! {
+        /// [`leaf_apply`] writes the same bytes as decoding and re-encoding the
+        /// tail in field-delta leaves too, and the keys stay the model's:
+        /// random puts, deletes and delete stamps of seeded adjacency keys,
+        /// some of a shape stored whole, until leaves are full.
+        fn apply_matches_the_full_reencode_in_field_delta_leaves(ctx) {
+            use rand::RngExt;
+            let seed = ctx.seed_text();
+            let mut rng = ctx.stream("leaves");
+            let (mut full, mut shifted) = (0, 0);
+            // 3 trials: over seeds 1-5 they give 232-415 puts that do not fit
+            // and 2 623-2 792 moved boundaries (60 trials gave about 20 times
+            // as many), above the thresholds asserted below.
+            for trial in 0..3 {
+                let mut p = vec![0u8; PAGE_SIZE];
+                let mut es = Entries::default();
+                es.set_keys(Keys::Fields);
+                let at = Place {
+                    tree: 9,
+                    level: 0,
+                    high_key: None,
+                    right: NONE,
                 };
-                if kind > 0 && rng.random_range(0..4) > 0 {
-                    let n = rng.random_range(0..model.len());
-                    key = model.keys().nth(n).unwrap().clone();
-                }
-                let stamps = Stamps::new(rng.random_range(0..1 << 30), 0);
-                let restamp = rng.random_range(1..1 << 30);
-                let change = match kind {
-                    0 => Change::Put(Value::Inline(&[]), stamps),
-                    1 => Change::Delete,
-                    _ => Change::Restamp(restamp),
-                };
-                let pos = model.range::<Vec<u8>, _>(..&key).count();
-                let (r, after) = apply_both(&p, &key, change);
-                match (r, kind) {
-                    (Some(Applied::Done(_)), 0) => {
-                        if model.insert(key, stamps).is_none() {
-                            shifted += usize::from(model.len() - pos > RESTART_INTERVAL);
+                assert!(write_leaf(&mut p, at, &es, 0..0, &mut Encoder::default()));
+                let mut model = std::collections::BTreeMap::<Vec<u8>, Stamps>::new();
+                for _ in 0..1500 {
+                    let mut key = adj([
+                        rng.random_range(0..4),
+                        rng.random_range(0..2),
+                        [1, 2, 1 << 40][rng.random_range(0..3)],
+                        rng.random_range(0..60),
+                        rng.random_range(0..2000),
+                    ]);
+                    if rng.random_range(0..50) == 0 {
+                        key[8] = 2;
+                    }
+                    let kind = if model.is_empty() {
+                        0
+                    } else {
+                        [0, 0, 0, 1, 2][rng.random_range(0..5)]
+                    };
+                    if kind > 0 && rng.random_range(0..4) > 0 {
+                        let n = rng.random_range(0..model.len());
+                        key = model.keys().nth(n).unwrap().clone();
+                    }
+                    let stamps = Stamps::new(rng.random_range(0..1 << 30), 0);
+                    let restamp = rng.random_range(1..1 << 30);
+                    let change = match kind {
+                        0 => Change::Put(Value::Inline(&[]), stamps),
+                        1 => Change::Delete,
+                        _ => Change::Restamp(restamp),
+                    };
+                    let pos = model.range::<Vec<u8>, _>(..&key).count();
+                    let (r, after) = apply_both(&p, &key, change);
+                    match (r, kind) {
+                        (Some(Applied::Done(_)), 0) => {
+                            if model.insert(key, stamps).is_none() {
+                                shifted += usize::from(model.len() - pos > RESTART_INTERVAL);
+                            }
                         }
+                        (Some(Applied::Done(_)), 1) => {
+                            model.remove(&key);
+                            shifted += usize::from(model.len() - pos >= RESTART_INTERVAL);
+                        }
+                        (Some(Applied::Done(_)), _) => {
+                            model.get_mut(&key).unwrap().deleted = restamp;
+                        }
+                        (Some(Applied::NotFound), k) => assert!(k > 0 && !model.contains_key(&key)),
+                        // A put that does not fit, or a delete or delete stamp
+                        // that grows the leaf (moved restart points).
+                        (Some(Applied::Full), _) => full += 1,
+                        other => panic!("seed {seed} trial {trial}: {other:?}"),
                     }
-                    (Some(Applied::Done(_)), 1) => {
-                        model.remove(&key);
-                        shifted += usize::from(model.len() - pos >= RESTART_INTERVAL);
-                    }
-                    (Some(Applied::Done(_)), _) => {
-                        model.get_mut(&key).unwrap().deleted = restamp;
-                    }
-                    (Some(Applied::NotFound), k) => assert!(k > 0 && !model.contains_key(&key)),
-                    // A put that does not fit, or a delete or delete stamp
-                    // that grows the leaf (moved restart points).
-                    (Some(Applied::Full), _) => full += 1,
-                    other => panic!("seed {seed} trial {trial}: {other:?}"),
+                    p = after;
                 }
-                p = after;
+                let mut got = Vec::new();
+                leaf_entries(&p, |_, e| got.push((e.key.to_vec(), e.stamps))).unwrap();
+                assert_eq!(got, model.into_iter().collect::<Vec<_>>(), "seed {seed}");
             }
-            let mut got = Vec::new();
-            leaf_entries(&p, |_, e| got.push((e.key.to_vec(), e.stamps))).unwrap();
-            assert_eq!(got, model.into_iter().collect::<Vec<_>>(), "seed {seed}");
+            assert!(full > 20, "{full} puts did not fit");
+            assert!(shifted > 1000, "{shifted} changes moved a boundary");
         }
-        assert!(full > 20, "{full} puts did not fit");
-        assert!(shifted > 1000, "{shifted} changes moved a boundary");
     }
 }
