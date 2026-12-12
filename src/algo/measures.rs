@@ -24,6 +24,22 @@
 //!   `degreeWithoutParallelRelationships`), 0 without triangles, NaN for
 //!   an excluded node or a NaN `triangleCountProperty`. The average is
 //!   the mean over every node, added in node order.
+//! * **121 with `semantics: 'GRAPHALYTICS'`** (rmp #147 DECISION 1298):
+//!   LDBC Graphalytics' coefficient (ldbc_graphalytics_docs @ `c0f8927`,
+//!   `tex/definition.tex:296-321`), ported from the reference platform's
+//!   `LocalClusteringCoefficientJob.java:43-69`
+//!   (graphalytics-platforms-reference @ `deebd3a`, "Copyright 2015 Delft
+//!   University of Technology", Apache-2.0). The orientation is not
+//!   forced to `UNDIRECTED`. `N(v)` is the set of `v`'s in- and
+//!   out-neighbours other than `v` ([`kernels::simple_undirected`]); `t`
+//!   counts the ordered pairs `(u, w)` of `N(v)` joined by an edge `u →
+//!   w` in the run's orientation, `Σ_{u ∈ N(v)} |N(v) ∩ N_out(u)|` over
+//!   the sorted rows of [`kernels::simple`]; the coefficient is `t / (d (d
+//!   − 1))`, `d = |N(v)|`, and 0 when `d < 2`. Parallel edges count once
+//!   and self-loops never, as the set-based definition on Graphalytics'
+//!   graphs, which have neither (`definition.tex:28`). Under `UNDIRECTED`
+//!   it equals the coefficient above on a graph without self-loops.
+//!   `triangleCountProperty` fails with 22N11.
 //! * **123** copies graphalgs @ `1f8a412ef4af` `src/metrics.rs`
 //!   (`eccentricity`, `diameter`, `radius`, `weighted_eccentricity`; MIT,
 //!   "Copyright (c) 2021 PrototypeRailGun", licence text in
@@ -55,7 +71,7 @@ use std::collections::VecDeque;
 
 use nalgebra::DMatrix;
 
-use super::config::{Def, Key, Ty};
+use super::config::{Def, Key, SEMANTICS, Ty};
 use super::kernels::{self, Simple, id_value};
 use super::projection::{DiskProjection, Ix, Orientation, with_projection};
 use super::{Entry, OutRows, Output, Run};
@@ -113,6 +129,7 @@ pub(crate) const LOCAL_CLUSTERING: Entry = Entry {
     keys: &[
         Key::new("triangleCountProperty", Ty::Str, Def::Absent),
         Key::new("forceSeedOptimization", Ty::Bool, Def::Bool(false)),
+        SEMANTICS,
     ],
     parallel: true,
     undirected: true,
@@ -300,6 +317,16 @@ fn run_local_clustering(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 
 fn local_clustering<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
+    if r.cfg.graphalytics() {
+        if r.cfg.has("triangleCountProperty") {
+            return Err(Error::new(
+                codes::C22N11,
+                "invalid argument: semantics GRAPHALYTICS does not take triangleCountProperty",
+            ));
+        }
+        let lcc = directed_clustering(p, r)?;
+        return clustering_rows(p, r, &lcc);
+    }
     let s = kernels::simple(p, r.mem)?;
     let t: Vec<f64> = if r.cfg.has("triangleCountProperty") {
         p.node_values(0, r.mem)?
@@ -326,6 +353,43 @@ fn local_clustering<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result
             trace!("lcc", "{v} {tv:?} {d:?} {:?}", *o);
         }
     })?;
+    clustering_rows(p, r, &lcc)
+}
+
+/// The coefficients of `semantics: 'GRAPHALYTICS'` (module documentation).
+fn directed_clustering<I: Ix>(
+    p: &DiskProjection<I>,
+    r: &mut Run<'_, '_>,
+) -> Result<Vec<f64>, Error> {
+    let out = kernels::simple(p, r.mem)?;
+    let both = kernels::simple_undirected(p, r.mem)?;
+    let mut lcc = r.mem.vec(p.node_count(), 0.0f64)?;
+    r.sched.fill(&mut lcc, |_, range, o| {
+        for (x, v) in o.iter_mut().zip(range) {
+            let nv = both.of(v);
+            let d = nv.len();
+            let t: usize = nv
+                .iter()
+                .map(|u| super::derived::intersect_count(nv, out.of(u)))
+                .sum();
+            *x = if d < 2 {
+                0.0
+            } else {
+                t as f64 / (d as f64 * (d as f64 - 1.0))
+            };
+            trace!("lcc", "{v} {t} {d} {:?}", *x);
+        }
+    })?;
+    Ok(lcc)
+}
+
+/// The rows and summary of ALG-121 from the coefficients `lcc`.
+fn clustering_rows<I: Ix>(
+    p: &DiskProjection<I>,
+    r: &mut Run<'_, '_>,
+    lcc: &[f64],
+) -> Result<Output, Error> {
+    let n = p.node_count();
     let mut rows = OutRows::new();
     for (v, x) in lcc.iter().enumerate() {
         r.emit(&mut rows, vec![id_value(p, v), Value::Float(*x)])?;

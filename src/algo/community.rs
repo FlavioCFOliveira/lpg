@@ -75,6 +75,21 @@
 //!   votes depend only on its neighbours' labels, so a colour class gives
 //!   the sequential updates of its nodes. Labels start as the node's
 //!   element identifier, or its `seedProperty`.
+//!
+//!   With `semantics: 'GRAPHALYTICS'` (rmp #146 DECISION 1297), LDBC
+//!   Graphalytics' CDLP (ldbc_graphalytics_docs @ `c0f8927`,
+//!   `tex/definition.tex:273-294`), ported from the reference platform's
+//!   `CommunityDetectionLPJob.java:55-110` (graphalytics-platforms-reference
+//!   @ `deebd3a`, "Copyright 2015 Delft University of Technology",
+//!   Apache-2.0): rounds are synchronous, each computed from the labels of
+//!   the round before only; a node takes the label most frequent among
+//!   its projected edges' other ends (one vote per edge, so under
+//!   `UNDIRECTED` a reciprocal pair votes twice), the smallest on a tie;
+//!   a node without neighbours keeps its label (the specification; the
+//!   reference gives it 0). The run stops after a round that changed no
+//!   label, as the reference. The labels start as above; the output is
+//!   the label itself. `relationshipWeightProperty` and
+//!   `nodeWeightProperty` fail with 22N11.
 //! * **064 SLLPA** (Xie, Szymanski and Liu, "SLPA", 2011; GDS
 //!   `sllpa/SpeakerListenerLPAComputation.java`, studied): each node
 //!   has `maxIterations` memory slots, all its own label at first. In
@@ -203,7 +218,7 @@ use std::sync::Arc;
 
 use rand::RngExt;
 
-use super::config::{Def, Key, Ty};
+use super::config::{Def, Key, SEMANTICS, Ty};
 use super::derived::Derived;
 use super::mem::Mem;
 use super::projection::{DiskProjection, Ix, Orientation, RunCsr, with_projection};
@@ -643,6 +658,7 @@ pub(crate) const LABEL_PROPAGATION: Entry = Entry {
         MIN_SIZE,
         FORCE_SEED,
         WEIGHT,
+        SEMANTICS,
     ],
     parallel: true,
     edge_props: &["relationshipWeightProperty"],
@@ -1337,10 +1353,22 @@ fn run_label_propagation(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 fn label_propagation<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
     let w = weighted(r);
-    let net = Net::of(p, r.mem, false, None)?;
-    r.mem.grow(n * 24)?;
-    let classes = net.colours();
-    drop(net);
+    let graphalytics = r.cfg.graphalytics();
+    if graphalytics && (w || r.cfg.has("nodeWeightProperty")) {
+        return Err(Error::new(
+            codes::C22N11,
+            "invalid argument: semantics GRAPHALYTICS takes neither relationshipWeightProperty \
+             nor nodeWeightProperty",
+        ));
+    }
+    let classes = if graphalytics {
+        r.mem.grow(n * 24)?;
+        Vec::new()
+    } else {
+        let net = Net::of(p, r.mem, false, None)?;
+        r.mem.grow(n * 24)?;
+        net.colours()
+    };
     let seeded = r.cfg.has("seedProperty");
     let node_weight: Option<usize> = r.cfg.has("nodeWeightProperty").then(|| usize::from(seeded));
     // Labels are element identifiers (or seed values) as `u64` bits of
@@ -1364,7 +1392,10 @@ fn label_propagation<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Resul
     let mut ran = 0u64;
     let mut converged = false;
     trace!("colours", "{classes:?}");
-    while ran < rounds {
+    if graphalytics {
+        (ran, converged) = synchronous_rounds(p, sched, &mut label, rounds)?;
+    }
+    while !graphalytics && ran < rounds {
         r.mem.check_now()?;
         ran += 1;
         let round = ran.rotate_left(48);
@@ -1464,6 +1495,54 @@ fn label_propagation<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Resul
             ("communityDistribution", size_distribution(&parts)),
         ],
     })
+}
+
+/// The synchronous rounds of label propagation under `semantics:
+/// 'GRAPHALYTICS'` (module documentation), at most `rounds`; `label` holds
+/// the final labels. Returns `ranIterations` and `didConverge`.
+fn synchronous_rounds<I: Ix>(
+    p: &DiskProjection<I>,
+    sched: &Sched,
+    label: &mut Vec<i64>,
+    rounds: u64,
+) -> Result<(u64, bool), Error> {
+    let mut next = vec![0i64; label.len()];
+    let mut ran = 0u64;
+    while ran < rounds {
+        ran += 1;
+        let current = &**label;
+        let changed = sched.fill(&mut next, |_, range, out| {
+            let mut changed = false;
+            let mut votes: Vec<i64> = Vec::new();
+            for (o, v) in out.iter_mut().zip(range) {
+                votes.clear();
+                votes.extend(p.out(v).map(|(u, _)| current[u.index()]));
+                votes.sort_unstable();
+                // The most frequent label, the smallest on a tie: in
+                // ascending order only a strictly greater count replaces
+                // the best (`CommunityDetectionLPJob.java:89-96`).
+                let (mut best, mut best_count) = (current[v], 0usize);
+                let mut i = 0;
+                while i < votes.len() {
+                    let l = votes[i];
+                    let j = i + votes[i..].partition_point(|x| *x == l);
+                    if j - i > best_count {
+                        (best, best_count) = (l, j - i);
+                    }
+                    i = j;
+                }
+                *o = best;
+                changed |= best != current[v];
+            }
+            changed
+        })?;
+        std::mem::swap(label, &mut next);
+        trace!("round", "{ran} {label:?}");
+        if !changed.contains(&true) {
+            return Ok((ran, true));
+        }
+    }
+    Ok((ran, false))
 }
 
 /// SplitMix64's finaliser (Steele, Lea and Flood, "Fast splittable

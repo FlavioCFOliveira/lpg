@@ -103,6 +103,8 @@ mod tests_exit;
 #[cfg(test)]
 mod tests_flow;
 #[cfg(test)]
+mod tests_graphalytics;
+#[cfg(test)]
 mod tests_paths;
 #[cfg(test)]
 mod tests_structure;
@@ -800,7 +802,9 @@ pub(crate) fn invoke(
     let started = Instant::now();
     let positional = &args[..e.args.len()];
     let mut cfg = Config::parse(&args[e.args.len()], &keys(e, mode))?;
-    if e.undirected {
+    // ALG-121 with `semantics: 'GRAPHALYTICS'` is defined on directed
+    // graphs too (rmp #147).
+    if e.undirected && !cfg.graphalytics() {
         cfg.set(ORIENTATION, Value::string("UNDIRECTED"));
     }
     let mut node_props: Vec<String> = e
