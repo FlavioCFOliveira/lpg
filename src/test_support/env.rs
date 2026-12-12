@@ -948,9 +948,16 @@ impl TestContext {
     }
 
     fn register_database(&mut self, engine: Engine) -> Database {
+        self.register_database_with(engine, None)
+    }
+
+    /// Registers `engine` and wraps it with `options`, by default an
+    /// [`super::algo::AllowAll`] authoriser.
+    fn register_database_with(&mut self, engine: Engine, options: Option<Options>) -> Database {
         self.register(&engine);
         let location = engine.core().location.clone();
-        let db = Database::wrap(engine, Options::new(Arc::new(super::algo::AllowAll)));
+        let options = options.unwrap_or_else(|| Options::new(Arc::new(super::algo::AllowAll)));
+        let db = Database::wrap(engine, options);
         let weak = Arc::downgrade(&db.inner);
         self.life.databases.push((
             location,
@@ -979,17 +986,37 @@ impl TestContext {
     ///
     /// If the create fails.
     pub(crate) async fn new_database_in(&mut self, persistent: bool) -> Database {
+        self.create_database(persistent, None).await
+    }
+
+    /// [`TestContext::new_database`] with the application's `options`:
+    /// its authoriser instead of [`super::algo::AllowAll`], and its metrics
+    /// sink, if any, instead of [`NullSink`] (rmp #112, the `auth` and
+    /// `obs` tests of the coverage matrix).
+    ///
+    /// # Panics
+    ///
+    /// If the create fails.
+    pub(crate) async fn new_database_with(&mut self, options: Options) -> Database {
+        self.create_database(false, Some(options)).await
+    }
+
+    async fn create_database(&mut self, persistent: bool, options: Option<Options>) -> Database {
         let location = self.new_location(persistent);
         let storage = self.storage_for(&location);
         let env = self.env().clone();
         let (loc, tuning, cap) = (location.clone(), env.tuning.tuning(), env.cap);
+        let sink: Arc<dyn MetricsSink> = options
+            .as_ref()
+            .and_then(|o| o.metrics.clone())
+            .unwrap_or_else(|| Arc::new(NullSink));
         let e = crate::api::blocking(move || {
-            Engine::create_tuned(&loc, storage, cap, super::OWNER, Arc::new(NullSink), tuning)
+            Engine::create_tuned(&loc, storage, cap, super::OWNER, sink, tuning)
         })
         .await
         .expect("the blocking pool runs the create")
         .unwrap_or_else(|e| panic!("create a database with env {env}: {e}"));
-        self.register_database(e)
+        self.register_database_with(e, options)
     }
 
     /// Opens the database at `location` with the environment, through the

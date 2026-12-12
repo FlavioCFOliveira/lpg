@@ -467,6 +467,46 @@ fn doublecheck_fails_hashmap_order_draws_and_passes_seeded_ones() {
 }
 
 lpg_test! {
+    /// The target of the step-log double-check self-test: its draws follow
+    /// the seed only, while under the role `hashmap` its step log follows a
+    /// `HashMap`'s iteration order, as a result that depends on more than
+    /// the seed would; under `seeded` the log is sorted.
+    fn child_target_doublecheck_steps(ctx) {
+        let Some(role) = child::role() else { return };
+        let n = ctx.at_least(64);
+        let map: HashMap<usize, usize> = (0..n).map(|k| (k, k * k)).collect();
+        let mut steps: Vec<String> = map.iter().map(|(k, v)| format!("{k} -> {v}")).collect();
+        if role == "seeded" {
+            steps.sort_unstable();
+        }
+        ctx.life.step_log = steps;
+    }
+}
+
+/// `LPG_TEST_DOUBLECHECK=1` also compares the step logs of the two runs, as
+/// Turso's `--doublecheck` compares the result of every interaction: a test
+/// whose draws are equal but whose step log follows `HashMap` order fails,
+/// naming the first differing step; a seeded one passes.
+#[test]
+fn doublecheck_fails_a_step_log_that_depends_on_more_than_the_seed() {
+    let target = path("child_target_doublecheck_steps");
+    let on = [("LPG_TEST_DOUBLECHECK", OsStr::new("1"))];
+    let out = child::run(&target, "hashmap", &on);
+    let text = output(&out);
+    assert!(!out.status.success(), "{text}");
+    assert!(
+        text.contains("LPG_TEST_DOUBLECHECK: the step logs of two runs"),
+        "{text}"
+    );
+    assert!(!text.contains("the draw digests"), "{text}");
+    assert!(text.contains("REPRODUCE WITH: "), "{text}");
+    let out = child::run(&target, "seeded", &on);
+    assert!(out.status.success(), "{}", output(&out));
+    let out = child::run(&target, "hashmap", &[]);
+    assert!(out.status.success(), "{}", output(&out));
+}
+
+lpg_test! {
     /// An async test runs on each flavour, with the environment's runtime
     /// pinned to that flavour.
     async fn async_tests_run_on_both_flavours(ctx) {

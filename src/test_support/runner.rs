@@ -8,9 +8,10 @@
 //! reproduces it, as Lucene's `RunListenerPrintReproduceInfo` and
 //! `TestEnvInfo.getAdditionalFailureInfo` do (Lucene @ `3d903e3`,
 //! `TestEnvInfo.java:92-146`). `LPG_TEST_DOUBLECHECK` runs each body twice
-//! on one seed and compares the draw digests, as Turso's simulator runs a
-//! plan twice under `--doublecheck` (Turso @ `1ce6968`,
-//! `testing/simulator/runner/doublecheck.rs`, MIT).
+//! on one seed and compares the draw digests and the workload step logs, as
+//! Turso's simulator runs a plan twice under `--doublecheck` and compares
+//! the result of every interaction (Turso @ `1ce6968`,
+//! `testing/simulator/runner/doublecheck.rs`, `compare_results`, MIT).
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::rc::Rc;
@@ -100,8 +101,8 @@ pub(crate) fn run_async(
 ///
 /// # Panics
 ///
-/// If the body or a check fails, or the draw digests of a double-check
-/// differ.
+/// If the body or a check fails, or the draw digests or the step logs of a
+/// double-check differ.
 pub(crate) fn run_with(
     config: &Rc<Config>,
     path: &str,
@@ -119,7 +120,7 @@ pub(crate) fn run_with(
     let runs = if config.doublecheck { 2 } else { 1 };
     for i in 0..config.iters {
         let seed = iteration_seed(test, u64::from(i));
-        let mut first = None;
+        let mut first: Option<(u64, Vec<String>)> = None;
         for _ in 0..runs {
             let mut ctx = TestContext::new(config.clone(), path, seed, flavour);
             if let Err(payload) = catch_unwind(AssertUnwindSafe(|| once(&mut ctx))) {
@@ -134,19 +135,37 @@ pub(crate) fn run_with(
                 return Outcome::Skipped(reason);
             }
             let digest = ctx.digest();
+            let steps = std::mem::take(&mut ctx.life.step_log);
             ctx.finish();
-            if let Some(f) = first {
+            if let Some((f, first_steps)) = &first {
                 assert!(
-                    f == digest,
+                    *f == digest,
                     "LPG_TEST_DOUBLECHECK: the draw digests of two runs on seed {} differ \
                      ({f:016X}, {digest:016X}): the draws depend on more than the seed",
                     ctx.seed_text()
                 );
+                if let Some(i) = first_difference(first_steps, &steps) {
+                    let at =
+                        |log: &[String]| log.get(i).map_or("(none)", String::as_str).to_owned();
+                    panic!(
+                        "LPG_TEST_DOUBLECHECK: the step logs of two runs on seed {} differ at \
+                         step {i}: `{}` then `{}`: the results depend on more than the seed",
+                        ctx.seed_text(),
+                        at(first_steps),
+                        at(&steps)
+                    );
+                }
             }
-            first = Some(digest);
+            first = Some((digest, steps));
         }
     }
     Outcome::Ran
+}
+
+/// The index of the first step where `a` and `b` differ, `None` if they
+/// are equal.
+fn first_difference(a: &[String], b: &[String]) -> Option<usize> {
+    (0..a.len().max(b.len())).find(|&i| a.get(i) != b.get(i))
 }
 
 /// Quotes `value` for a shell when it holds other than plain characters.

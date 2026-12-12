@@ -165,6 +165,9 @@ pub mod names {
 }
 
 #[cfg(test)]
+mod framework_tests;
+
+#[cfg(test)]
 mod tests {
     use super::names::*;
     use super::recording::RecordingSink;

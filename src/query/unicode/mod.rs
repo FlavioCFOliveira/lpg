@@ -192,6 +192,9 @@ pub(crate) fn is_normalized(s: &str, form: NormalForm) -> bool {
 }
 
 #[cfg(test)]
+mod framework_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

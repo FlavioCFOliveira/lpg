@@ -14,9 +14,17 @@
 # /tmp), and one line per gate gives its exit status and wall time. The
 # single-use target directories (cfgfuzz, loom, shuttle) are deleted at the
 # end; the main one and clippy's are kept for the next incremental build.
-# Exits 0 only if every gate passed.
+# The run has one root seed (TS-30 Run profiles): LPG_TEST_SEED if set,
+# otherwise drawn from /dev/urandom; it is exported to every gate and
+# printed first and in the last line, so that any failure of the run
+# reproduces from it. Exits 0 only if every gate passed.
 set -u
 cd "$(dirname "$0")/.."
+if [[ -z ${LPG_TEST_SEED:-} ]]; then
+    LPG_TEST_SEED=$(printf '%X' "0x$(od -An -N8 -tx8 /dev/urandom | tr -d ' \n')")
+fi
+export LPG_TEST_SEED
+echo "LPG_TEST_SEED=$LPG_TEST_SEED"
 t=/dev/shm/lpg-target
 logs=${LPG_GATE_LOGS:-$(mktemp -d /tmp/lpg-gates.XXXXXX)}
 mkdir -p "$logs"
@@ -51,5 +59,5 @@ rm -rf "$t/cfgfuzz" "$t/loom" "$t/shuttle"
 echo "concurrent gates: $((SECONDS - start)) s"
 gate stress cargo nextest run -p lpg --profile stress --no-fail-fast ||
     { failed=$((failed + 1)); echo "FAILED: stress ($logs/stress.log)"; }
-echo "all gates: $((SECONDS - start)) s, $failed failed"
+echo "all gates: $((SECONDS - start)) s, $failed failed, LPG_TEST_SEED=$LPG_TEST_SEED"
 exit $((failed > 0))
