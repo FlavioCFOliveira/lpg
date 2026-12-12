@@ -445,6 +445,28 @@ impl Transaction {
         }
     }
 
+    /// Reserves `bytes` from the buffer pool, which evicts before it
+    /// refuses, for a query operator that cannot proceed without them
+    /// (rmp #156): a refusal first merges read intervals, which frees the
+    /// read set's memory and only widens its intervals (TS-15 Merging), as
+    /// the read set and the transaction cursor do for their own
+    /// reservations, and the reservation is tried again until no tree has
+    /// two intervals. The caller checks the memory limit and counts the
+    /// bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::MemoryLimit`] when the pool still refuses with every tree
+    /// at one interval; other errors of the pool.
+    pub(crate) fn reserve_merging_reads(&mut self, bytes: u64) -> Result<Reservation> {
+        loop {
+            match self.engine.core().pool.reserve(bytes) {
+                Err(Error::MemoryLimit { .. }) if self.reads.merge_largest() => {}
+                r => return r,
+            }
+        }
+    }
+
     /// Reserves `bytes` for this transaction through the buffer pool,
     /// which evicts before it refuses (TS-14, TS-08); a refusal, or a
     /// reservation beyond the transaction's memory limit, aborts it.

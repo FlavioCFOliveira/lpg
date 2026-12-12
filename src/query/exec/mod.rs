@@ -293,16 +293,20 @@ impl Held {
     /// Records `bytes` more held, reserving when the reservation no longer
     /// covers them.
     ///
+    /// A refusal of the pool first merges the transaction's read
+    /// intervals (rmp #156, [`crate::tx::Transaction::reserve_merging_reads`]):
+    /// rows held here have no spill to fall back on.
+    ///
     /// # Errors
     ///
-    /// 51N72 when the memory cap refuses the reservation.
+    /// 51N72 when the memory cap refuses the reservation after the merges.
     pub(crate) fn grow(&mut self, cx: &mut Cx<'_>, bytes: u64) -> Result<(), Error> {
         self.used += bytes;
         let have = self.res.as_ref().map_or(0, Reservation::bytes);
         if self.used > have {
             let need = (self.used - have).max(CHUNK);
             cx.tx.check_memory(need)?;
-            let r = cx.tx.engine().core().pool.reserve(need)?;
+            let r = cx.tx.reserve_merging_reads(need)?;
             let c = self
                 .counted
                 .get_or_insert_with(|| cx.tx.operator_bytes.clone());
@@ -440,10 +444,23 @@ impl Workspace {
     }
 
     /// Reserves `need` more: first against the transaction's memory limit,
-    /// then from the pool, which evicts before it refuses.
-    fn reserve(&mut self, cx: &mut Cx<'_>, need: u64) -> Result<(), StorageError> {
+    /// then from the pool, which evicts before it refuses. With
+    /// `merge_reads`, a refusal first merges the transaction's read
+    /// intervals and tries again (rmp #156): [`Workspace::must_grow`] has no
+    /// spill to fall back on, while [`Workspace::try_grow`] spills instead,
+    /// which keeps the read set exact.
+    fn reserve(
+        &mut self,
+        cx: &mut Cx<'_>,
+        need: u64,
+        merge_reads: bool,
+    ) -> Result<(), StorageError> {
         cx.tx.check_memory(need)?;
-        let r = cx.tx.engine().core().pool.reserve(need)?;
+        let r = if merge_reads {
+            cx.tx.reserve_merging_reads(need)?
+        } else {
+            cx.tx.engine().core().pool.reserve(need)?
+        };
         let c = self
             .counted
             .get_or_insert_with(|| cx.tx.operator_bytes.clone());
@@ -481,7 +498,7 @@ impl Workspace {
             return Ok(false);
         }
         let need = (want - have).max(CHUNK).min(quota - have);
-        match self.reserve(cx, need) {
+        match self.reserve(cx, need, false) {
             Ok(()) => {
                 self.used = want;
                 Ok(true)
@@ -499,7 +516,8 @@ impl Workspace {
     /// # Errors
     ///
     /// 51N73 when the transaction's memory limit refuses, 51N72 when the
-    /// cap refuses (FR-LIM-001); as [`Workspace::try_grow`].
+    /// cap refuses after the transaction's read intervals were merged (rmp
+    /// #156; FR-LIM-001); as [`Workspace::try_grow`].
     pub(crate) fn must_grow(&mut self, cx: &mut Cx<'_>, bytes: u64) -> Result<(), Error> {
         let want = self
             .used
@@ -508,7 +526,7 @@ impl Workspace {
         let target = want.max(MIN_WORKSPACE);
         let have = self.reserved();
         if target > have {
-            self.reserve(cx, target - have)?;
+            self.reserve(cx, target - have, true)?;
         }
         self.used = want;
         Ok(())

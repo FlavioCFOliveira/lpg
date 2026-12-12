@@ -153,6 +153,79 @@ fn try_grow_refuses_past_the_quota_the_cap_and_the_transaction_limit() {
     assert_eq!(e.accountant().used(), base);
 }
 
+/// Takes everything the pool can still give, cache frames included: the
+/// pool evicts them before it refuses, so the second call takes what the
+/// first freed.
+fn hog(e: &Engine) -> Vec<crate::storage::memory::Reservation> {
+    (0..2)
+        .filter_map(|_| {
+            e.pool()
+                .reserve(e.accountant().cap() - e.accountant().used())
+                .ok()
+        })
+        .collect()
+}
+
+/// Reads `n` absent keys two apart in `tree`: under Serializable, `n`
+/// separate read intervals, charged to the pool (TS-15).
+fn read_points(tx: &mut Transaction, tree: crate::storage::btree::Tree, n: u64) {
+    for i in 0..n {
+        assert_eq!(tx.get(tree, &(2 * i).to_be_bytes()).unwrap(), None);
+    }
+}
+
+/// rmp #156: when the serializable read set has taken the pool down to
+/// less than [`MIN_WORKSPACE`], `must_grow` and `Held::grow` merge the read
+/// intervals on the pool's refusal and succeed; when the memory is held by
+/// something the read set cannot free (every tree at one interval, the
+/// rest reserved elsewhere), `must_grow` still fails with 51N72.
+#[test]
+fn a_refused_minimum_workspace_merges_the_read_set_before_failing() {
+    let dir = graph_dir();
+    let e = engine(dir.path(), no_flush(), 32 << 20);
+    let tree = e.create_trees(1).unwrap()[0];
+    for phase in ["must_grow", "Held::grow"] {
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let before = e.accountant().used();
+        read_points(&mut tx, tree, 8_000);
+        let reads = e.accountant().used() - before;
+        assert!(
+            reads > 2 * MIN_WORKSPACE,
+            "{phase}: the read set holds {reads} B"
+        );
+        let held = hog(&e);
+        let left = e.accountant().cap() - e.accountant().used();
+        assert!(left < MIN_WORKSPACE, "{phase}: {left} B left");
+        let mut st = state(None);
+        let mut cx = Cx {
+            tx: &mut tx,
+            st: &mut st,
+        };
+        let u0 = e.accountant().used();
+        if phase == "must_grow" {
+            let mut ws = Workspace::default();
+            ws.must_grow(&mut cx, MIN_MEMORY).unwrap();
+            assert_eq!(ws.reserved(), MIN_WORKSPACE);
+        } else {
+            let mut h = super::Held::default();
+            h.grow(&mut cx, MIN_WORKSPACE).unwrap();
+        }
+        // 128 KiB were granted, so the merges gave memory back.
+        assert!(
+            e.accountant().used() < u0 + MIN_WORKSPACE,
+            "{phase}: the read set gave memory back"
+        );
+        drop(held);
+        // The merged read set holds one interval: nothing more to free.
+        let held = hog(&e);
+        let mut ws = Workspace::default();
+        let err = ws.must_grow(&mut cx, MIN_MEMORY).unwrap_err();
+        assert_eq!(err.status(), codes::C51N72, "{phase}: {err}");
+        drop((ws, held));
+        tx.abort();
+    }
+}
+
 /// Feeds an operator sorter, a row spool and a spill map through one
 /// workspace each until all three have spilled.
 struct Three {
