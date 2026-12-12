@@ -222,87 +222,87 @@ Rule: TS-25 Memory ([algorithms.md](algorithms.md#ts-25-graph-algorithms)). Sour
 
 | ALG | Name | Class | Memory beyond the projection; required change | Evidence |
 |---|---|---|---|---|
-| 001 | Breadth-first search | B | visited, queue; one result row holding the visit list (O(N) value) | `kernels.rs:335-345` |
-| 002 | Depth-first search | B | visited, stack; one row with the list | `kernels.rs:413-421` |
-| 003 | Neighbourhood at hop | B | `known` O(N), levels | `traversal.rs:403-418` |
+| 001 | Breadth-first search | B | visited, queue; one result row holding the visit list (O(N) value) | `kernels.rs:342-349` |
+| 002 | Depth-first search | B | visited, stack; one row with the list | `kernels.rs:420-423` |
+| 003 | Neighbourhood at hop | B | `known` O(N), levels | `traversal.rs:422-424, 453` |
 | 004 | Path expansion and reachable subgraph | B\* / C | `path.expand`: replace edge flags `used: vec![false; m]` by the set of edges on the current path (≤ maxHops); `subgraph_nodes`: B; `subgraph_all`: C, one result row whose relationship list can hold all E edges (MAGE's result shape) plus `taken` O(E) | `traversal.rs:766, 815, 900-920` |
-| 006 | Random walk | B | walks streamed to the spool | `traversal.rs:941-1007` |
-| 007 | Topological sort | B | in-degrees O(N) | `kernels.rs:454-468` |
-| 008 | Ancestors and descendants | B | `seen` O(N); one row with an O(N) list | `traversal.rs:1085-1107` |
-| 009 | Reachability test | B | petgraph `has_path_connecting`, visit map O(N) | `traversal.rs:1122` |
+| 006 | Random walk | B | walks streamed to the spool | `traversal.rs:941-1000` |
+| 007 | Topological sort | B | in-degrees O(N) | `kernels.rs:459-465` |
+| 008 | Ancestors and descendants | B | `seen` O(N); one row with an O(N) list | `traversal.rs:1094-1113` |
+| 009 | Reachability test | B | petgraph `has_path_connecting`, visit map O(N) | `traversal.rs:1127-1128` |
 | 011 | Dominators | B\* | petgraph `simple_fast` O(N); dominance-frontier lists `Vec<Vec<usize>>` (Σ\ | DF\ |
-| 013 | Unweighted shortest paths | B | `bfs_tree` O(N) per source, sources sequential, rows spooled | `paths.rs:471-530` |
-| 014 | Dijkstra | B | `Tree` O(N), heap | `kernels.rs:235-330`, `paths.rs:545-590` |
-| 015 | Bidirectional Dijkstra | B | two visit arrays, heaps O(N) | `paths.rs:616-630` |
-| 018 | A* | B | petgraph `astar` (score map O(N)); lat/lon read from disk node arrays | `paths.rs:719-751` |
-| 019 | Bellman-Ford | B | round arrays O(N) | `paths.rs:760-768` |
-| 020 | Negative-cycle detection | B | petgraph `find_negative_cycle` O(N) | `paths.rs:958` |
-| 021 | SPFA | B | petgraph `spfa` O(N) | `paths.rs:989` |
-| 023 | Delta-stepping | B | distances, buckets O(N) | `paths.rs:1023-1100` |
-| 024 | Johnson | B\* | today collects every source's distance array (n² f64 reserved, `paths.rs:1131-1146`) → each block writes its rows to its own spool, spools concatenated in block order (`Sched::map_spooled`) | `paths.rs:1121-1150` |
-| 025 | Floyd-Warshall | C | petgraph returns `HashMap<(N, N), K>`: ≈ (2·sizeof(I) + 8)·N² bytes plus hash overhead | `paths.rs:1211`; petgraph 0.8.3 `src/algo/floyd_warshall.rs:91-94` |
-| 026 | Seidel | C | `DMatrix<u64>` k×k (three of them) per component + result map: ≈ 24·k² B, k = largest component | `paths.rs:1261-1316` |
-| 027 | All-pairs shortest distances | B\* | same as 024 (n² f64 reserved today, `paths.rs:1346-1362`) → `Sched::map_spooled` | `paths.rs:1342-1374` |
-| 028 | All shortest paths between nodes | B | Dijkstra tree O(N); predecessors computed per node from incoming edges | `paths.rs:1386-1441` |
-| 029 | Yen's k shortest paths | B\* | `removed_edges: vec![false; m]` per spur → set of removed edges (≤ k × path length) | `paths.rs:1556-1592` |
-| 030 | Length of the k-th shortest path | B | petgraph `k_shortest_path`: counter O(N) + score map | `paths.rs:1717`; petgraph `src/algo/k_shortest_path.rs` (counter `vec![0; node_count]`) |
-| 031 | All simple paths | B | visited O(N), DFS stack ≤ N; output spooled | `paths.rs:1745-1886` |
-| 032 | Longest path in a DAG | B | O(N) arrays | `paths.rs:1928-1965` |
-| 034 | Degree centrality | B | values O(N) (8 B/node) | `centrality.rs:260-262` |
-| 035 | Betweenness centrality | B\* | per worker `sigma`, `delta`, `dist`, `settled` O(N) and `preds: Vec<Vec<usize>>` O(E) → recompute predecessors over incoming edges (`dist[v] + c == dist[w]`, v settled before w); proof obligation: bit-identical deltas (outer accumulation order unchanged) | `centrality.rs:328-332` |
-| 038 | Closeness centrality | B | per-source distance array per worker | `centrality.rs:520-541` |
-| 039 | Harmonic centrality | B | same | `centrality.rs:520-570` |
-| 040 | Eigenvector centrality | B | O(N) state | `pagerank.rs:456-540` |
-| 041 | Katz centrality | B | five O(N) arrays | `centrality.rs:592-596` |
+| 013 | Unweighted shortest paths | B | `bfs_tree` O(N) per source, sources sequential, rows spooled | `paths.rs:473-541` |
+| 014 | Dijkstra | B | `Tree` O(N), heap | `kernels.rs:239-245, 276-294`, `paths.rs:547-590` |
+| 015 | Bidirectional Dijkstra | B | two visit arrays, heaps O(N) | `paths.rs:628-632` |
+| 018 | A* | B | petgraph `astar` (score map O(N)); lat/lon read from disk node arrays | `paths.rs:726-740` |
+| 019 | Bellman-Ford | B | round arrays O(N) | `paths.rs:769-778` |
+| 020 | Negative-cycle detection | B | petgraph `find_negative_cycle` O(N) | `paths.rs:958-960` |
+| 021 | SPFA | B | petgraph `spfa` O(N) | `paths.rs:990-991` |
+| 023 | Delta-stepping | B | distances, buckets O(N) | `paths.rs:1031-1035` |
+| 024 | Johnson | B\* | today collects every source's distance array (n² f64 reserved, `paths.rs:1131-1146` at `4ca8972`) → each block writes its rows to its own spool, spools concatenated in block order (`Sched::map_spooled`) | `paths.rs:1128-1156` |
+| 025 | Floyd-Warshall | C | petgraph returns `HashMap<(N, N), K>`: ≈ (2·sizeof(I) + 8)·N² bytes plus hash overhead | `paths.rs:1210-1211`; petgraph 0.8.3 `src/algo/floyd_warshall.rs:91-94` |
+| 026 | Seidel | C | `DMatrix<u64>` k×k (three of them) per component + result map: ≈ 24·k² B, k = largest component | `paths.rs:1261-1267, 1305-1316` |
+| 027 | All-pairs shortest distances | B\* | same as 024 (n² f64 reserved today, `paths.rs:1346-1362` at `4ca8972`) → `Sched::map_spooled` | `paths.rs:1342-1372` |
+| 028 | All shortest paths between nodes | B | Dijkstra tree O(N); predecessors computed per node from incoming edges | `paths.rs:1384-1469` |
+| 029 | Yen's k shortest paths | B\* | `removed_edges: vec![false; m]` per spur → set of removed edges (≤ k × path length) | `paths.rs:1588-1602` |
+| 030 | Length of the k-th shortest path | B | petgraph `k_shortest_path`: counter O(N) + score map | `paths.rs:1723`; petgraph `src/algo/k_shortest_path.rs` (counter `vec![0; node_count]`) |
+| 031 | All simple paths | B | visited O(N), DFS stack ≤ N; output spooled | `paths.rs:1870-1873` |
+| 032 | Longest path in a DAG | B | O(N) arrays | `paths.rs:1939-1940` |
+| 034 | Degree centrality | B | values O(N) (8 B/node) | `centrality.rs:263` |
+| 035 | Betweenness centrality | B\* | per worker `sigma`, `delta`, `dist`, `settled` O(N) and `preds: Vec<Vec<usize>>` O(E) → recompute predecessors over incoming edges (`dist[v] + c == dist[w]`, v settled before w); proof obligation: bit-identical deltas (outer accumulation order unchanged) | `centrality.rs:332-342, 473-480` |
+| 038 | Closeness centrality | B | per-source distance array per worker | `centrality.rs:546-583` |
+| 039 | Harmonic centrality | B | same | `centrality.rs:546-565, 585-596` |
+| 040 | Eigenvector centrality | B | O(N) state | `pagerank.rs:456-535` |
+| 041 | Katz centrality | B | five O(N) arrays | `centrality.rs:618-622` |
 | 042 | PageRank | B | `degree`, `prev`, `next`, `values` O(N), with either `semantics` | `pagerank.rs:244-254` |
 | 043 | Personalised PageRank | B | as 042 | `pagerank.rs:199-262` |
 | 044 | ArticleRank | B | as 042 | `pagerank.rs:191` |
-| 045 | HITS | B | `auth`, `hub` O(N) | `centrality.rs:665-666` |
-| 059 | Influence maximisation (CELF) | B | `single`, `seen` O(N) | `centrality.rs:808-835` |
-| 061 | Louvain | B\* | `Net` O(E) in RAM, uncharged → disk `Net` and disk aggregated levels; partition and totals O(N) | `community.rs:239, 309-330, 986` |
-| 062 | Leiden | B\* | as 061; refinement member lists O(N) | `community.rs:1041-1137` |
-| 063 | Label propagation | B\* | disk `Net`; with `semantics: "GRAPHALYTICS"` no `Net`, two label arrays O(N) | `community.rs:1353, 1503` |
-| 064 | SLLPA | B\* | disk `Net`; `memory` n × maxIterations | `community.rs:1458-1466` |
-| 065 | Modularity optimisation | B\* | disk `Net` | `community.rs:1275` |
-| 076 | Spectral clustering | C | reserves 3·N²·8 + N·e·8 B (dense `DMatrix<f64>` n×n) | `clustering.rs:1012-1013` |
-| 077 | Balanced-cut clustering | C | same function as 076 | `clustering.rs:934-1013` |
-| 078 | Approximate maximum k-cut | B\* | disk `Net`; partition and versions O(N) | `community.rs:1620-1761` |
-| 080 | K-means | B | points n×d `f64` + assignment O(N) | `clustering.rs:212, 324` |
-| 081 | HDBSCAN | B | points n×d, core distances and Prim arrays O(N); time O(N²·d) | `clustering.rs:599-729` |
-| 082 | Partition quality | B | counts per community ≤ N | `community.rs:1865-1888` |
-| 083 | Weakly connected components | B | `labels`, `next` O(N) | `components.rs:324-328` |
-| 084 | Connected components | B | petgraph `UnionFind` O(N) | `components.rs:432-441` |
-| 085 | Strongly connected components | B | petgraph `tarjan_scc` O(N) + component lists O(N) | `components.rs:461` |
-| 086 | Condensation | B\* | component successor lists `Vec<Vec<usize>>` up to O(E) → component edges deduplicated through a sorter | `components.rs:496-529` |
-| 089 | Biconnected components | C | edge stack and per-component edge lists O(E) (Hopcroft–Tarjan), result rows each holding a component's edges; ≈ 16·E B | `components.rs:541-620` |
-| 090 | Articulation points | B\* | `low_link` arrays O(N); its adjacency copy `adj: Vec<Vec<usize>>` O(E) → derived sorted CSR on disk | `components.rs:638-650, 704-710` |
-| 091 | Bridges | B\* | as 090 | `components.rs:768-789` |
-| 093 | k-core decomposition | B | `degree`, `core` O(N) | `components.rs:807-813` |
+| 045 | HITS | B | `auth`, `hub` O(N) | `centrality.rs:691-692` |
+| 059 | Influence maximisation (CELF) | B | `single`, `seen` O(N) | `centrality.rs:833-836, 861` |
+| 061 | Louvain | B\* | `Net` O(E) in RAM, uncharged → disk `Net` and disk aggregated levels; partition and totals O(N) | `community.rs:261-298, 352-373, 1034-1070` |
+| 062 | Leiden | B\* | as 061; refinement member lists O(N) | `community.rs:1089-1159, 1165-1200` |
+| 063 | Label propagation | B\* | disk `Net`; with `semantics: "GRAPHALYTICS"` no `Net`, two label arrays O(N) | `community.rs:1356, 1507` |
+| 064 | SLLPA | B\* | disk `Net`; `memory` n × maxIterations | `community.rs:1570-1584` |
+| 065 | Modularity optimisation | B\* | disk `Net` | `community.rs:1329-1330` |
+| 076 | Spectral clustering | C | reserves 3·N²·8 + N·e·8 B (dense `DMatrix<f64>` n×n) | `clustering.rs:1010-1013` |
+| 077 | Balanced-cut clustering | C | same function as 076 | `clustering.rs:937-939, 1010-1013` |
+| 078 | Approximate maximum k-cut | B\* | disk `Net`; partition and versions O(N) | `community.rs:1738-1739, 1861-1879` |
+| 080 | K-means | B | points n×d `f64` + assignment O(N) | `clustering.rs:213, 325-339` |
+| 081 | HDBSCAN | B | points n×d, core distances and Prim arrays O(N); time O(N²·d) | `clustering.rs:594-602, 705-707` |
+| 082 | Partition quality | B | counts per community ≤ N | `community.rs:1983-2018` |
+| 083 | Weakly connected components | B | `labels`, `next` O(N) | `components.rs:370-374` |
+| 084 | Connected components | B | petgraph `UnionFind` O(N) | `components.rs:483-492` |
+| 085 | Strongly connected components | B | petgraph `tarjan_scc` O(N) + component lists O(N) | `components.rs:511-512, 531` |
+| 086 | Condensation | B\* | component successor lists `Vec<Vec<usize>>` up to O(E) → component edges deduplicated through a sorter | `components.rs:553-567` |
+| 089 | Biconnected components | C | edge stack and per-component edge lists O(E) (Hopcroft–Tarjan), result rows each holding a component's edges; ≈ 16·E B | `components.rs:597-655, 660` |
+| 090 | Articulation points | B\* | `low_link` arrays O(N); its adjacency copy `adj: Vec<Vec<usize>>` O(E) → derived sorted CSR on disk | `components.rs:704-711` |
+| 091 | Bridges | B\* | as 090 | `components.rs:826-850` |
+| 093 | k-core decomposition | B | `degree`, `core` O(N) | `components.rs:864-871` |
 | 105 | Node similarity | B | `admitted` O(N), top-k lists O(N·topK); time up to O(N²) | `similarity.rs:444-578` |
 | 106 | K-nearest neighbours | B | lists n×k, old/new samples n×(k·ρ) | `similarity.rs:766-833` |
-| 107 | Vector similarity functions | A | argument lists only | `functions.rs:171-230` |
-| 112 | Adamic-Adar | A\* | two neighbour `BTreeSet`s O(degree) → k-way merge of the sorted `(node, dir, type)` adjacency sub-ranges (each sorted by neighbour); degrees by counting | `functions.rs:373-470` |
+| 107 | Vector similarity functions | A | argument lists only | `functions.rs:171-219` |
+| 112 | Adamic-Adar | A\* | two neighbour `BTreeSet`s O(degree) → k-way merge of the sorted `(node, dir, type)` adjacency sub-ranges (each sorted by neighbour); degrees by counting | `functions.rs:373-498` |
 | 113 | Common neighbours | A\* | as 112 | same |
 | 114 | Preferential attachment | A\* | degrees by counting | same |
 | 115 | Resource allocation | A\* | as 112 | same |
-| 116 | Same community | A | two property reads | `functions.rs:480` |
+| 116 | Same community | A | two property reads | `functions.rs:631-656` |
 | 117 | Total neighbours | A\* | as 112 | same |
-| 120 | Triangle count and listing | B\* | disk `Simple` + counts O(N); streaming intersections | `measures.rs:205-317` |
+| 120 | Triangle count and listing | B\* | disk `Simple` + counts O(N); streaming intersections | `measures.rs:205-312` |
 | 121 | Clustering coefficient | B\* | disk `Simple` + `lcc` O(N); with `semantics: "GRAPHALYTICS"` a second disk `Simple` (both directions) | `measures.rs:330-357, 360-382` |
 | 123 | Eccentricity and related measures | B | per-source distances per worker (4·N f64 reserved) | `measures.rs:436-446` |
-| 128 | Girth | B | `depth`, `tree` O(N) | `measures.rs:420-481` |
-| 143 | Laplacian matrix | C | dense `DMatrix<f64>` n×n: 8·N² B | `measures.rs:497-500` |
+| 128 | Girth | B | `depth`, `tree` O(N) | `measures.rs:484-485, 540` |
+| 143 | Laplacian matrix | C | dense `DMatrix<f64>` n×n: 8·N² B | `measures.rs:558, 580-583` |
 | 147 | Minimum spanning tree | B | Prim arrays O(N); `sorted_out` from derived sorted CSR | `trees.rs:251-267` |
 | 149 | k-spanning tree | B | MST + child lists (N − 1 entries) | `trees.rs:366-387` |
-| 151 | Number of spanning trees | C | `i64` matrix k×k per component: 8·k² B | `trees.rs:577-600` |
-| 153 | Steiner tree | B | `state`, `next` O(N) | `trees.rs:648-666` |
-| 154 | Prize-collecting Steiner tree | C | edge list `&[(usize, usize, f64)]` O(E) and adjacency lists for the Goemans–Williamson growth: ≈ 24·E B + lists | `trees.rs:883, 1044` |
+| 151 | Number of spanning trees | C | `i64` matrix k×k per component: 8·k² B | `trees.rs:600-603` |
+| 153 | Steiner tree | B | `state`, `next` O(N) | `trees.rs:666-667` |
+| 154 | Prize-collecting Steiner tree | C | edge list `&[(usize, usize, f64)]` O(E) and adjacency lists for the Goemans–Williamson growth: ≈ 24·E B + lists | `trees.rs:886, 1047-1048, 1140-1142` |
 | 155 | Maximum flow | C | residual network arcs O(E) mutable (push-relabel); reserve formula at `flow.rs:417` | `flow.rs:198-262, 318-336` |
 | 157 | Minimum-cost flow | C | same network O(E); reserve at `flow.rs:543` | `flow.rs:442-543` |
 | 161 | Maximum and maximal matching | C | petgraph `UnGraph` copy: n·64 + m·48 B reserved | `matching.rs:274-314` |
-| 163 | Bipartite matching | B\* | disk `Simple` + colour/matched/visited O(N) | `matching.rs:342-418` |
-| 169 | Maximal cliques | B\* | disk `Simple`; Bron–Kerbosch sets ≤ max degree per level; output spooled | `matching.rs:435-520` |
-| 171 | Clique counting | B\* | disk `Simple`; counts per node per size O(N·ω) | `matching.rs:552-567` |
+| 163 | Bipartite matching | B\* | disk `Simple` + colour/matched/visited O(N) | `matching.rs:343-419` |
+| 169 | Maximal cliques | B\* | disk `Simple`; Bron–Kerbosch sets ≤ max degree per level; output spooled | `matching.rs:436-514` |
+| 171 | Clique counting | B\* | disk `Simple`; counts per node per size O(N·ω) | `matching.rs:545-559` |
 | 173 | Greedy colouring | B\* / C | disk `Simple`, colours O(N); strategy `saturation_largest_first`: C (`distinct: Vec<BTreeSet>` up to O(E)) | `matching.rs:601-818` |
 | 174 | DSatur colouring | C | petgraph `dsatur_coloring`: `adj_color_map = vec![HashSet::new(); n]`, Σ ≤ O(E) | petgraph 0.8.3 `src/algo/coloring.rs:71-74` |
 | 176 | K-1 colouring | B\* | disk undirected `Simple` + colours O(N) | `matching.rs:870-930` |
@@ -310,14 +310,14 @@ Rule: TS-25 Memory ([algorithms.md](algorithms.md#ts-25-graph-algorithms)). Sour
 | 178 | Set cover | A | argument lists (64 B per pair) | `matching.rs:1004-1030` |
 | 180 | Cycle detection | C | non-tree edge set and pair map O(E), reserved at 64 B per edge before the search; each cycle found charged with its buffer | `cycles.rs` `cycles` |
 | 181 | Simple-cycle enumeration | B\* | successor copy `succ` O(E) → derived sorted CSR; `blocked`, `is_pred` O(N) | `cycles.rs:299-320` |
-| 187 | Travelling salesman | A | k×k distances, k = number of argument points: 16·k² B | `cycles.rs:395-426` |
+| 187 | Travelling salesman | A | k×k distances, k = number of argument points: 16·k² B | `cycles.rs:375-392, 428-429` |
 | 188 | Vehicle routing | C | n×n distances over all projected nodes (8 B per pair), the savings list (24 B per unordered pair) and its sort scratch: 32·N² + 64·N B, measured (rmp #95) | `cycles.rs` `vrp`, `savings` |
 | 189 | Graph isomorphism | C | petgraph `DiGraph`/`UnGraph` copies of both graphs O(N + E) | `structure.rs:176-226` |
 | 190 | Subgraph isomorphism | C | same | same |
-| 194 | Bipartiteness | B | colours O(N) | `structure.rs:242-276` |
-| 203 | Tournament tests | B\* | edge multiset `counted` O(E) → sorter of `(min, max, dir)`; scores O(N) | `structure.rs:150-175, 297-302` |
-| 204 | Degree-sequence realisability | A | argument list (16 B per degree) | `structure.rs:338-346` |
-| 205 | Transitive closure | C | petgraph `List` copy + closure up to N² entries | `structure.rs:388-424` |
+| 194 | Bipartiteness | B | colours O(N) | `structure.rs:250-281, 284` |
+| 203 | Tournament tests | B\* | edge multiset `counted` O(E) → sorter of `(min, max, dir)`; scores O(N) | `structure.rs:150-175, 305-366` |
+| 204 | Degree-sequence realisability | A | argument list (16 B per degree) | `structure.rs:368-406` |
+| 205 | Transitive closure | C | petgraph `List` copy + closure up to N² entries | `structure.rs:434-438` |
 | 206 | Transitive reduction | C | same | same |
 
 ## Signatures
@@ -455,7 +455,7 @@ Behaviours the signature does not show, with their evidence. The review that fou
 | 042 | `semantics: "GRAPHALYTICS"` computes LDBC Graphalytics' PageRank (ldbc_graphalytics_docs @ `c0f8927` `tex/definition.tex:244-266`; reference platform @ `deebd3a` `PageRankJob.java:50-90`, Apache-2.0, ported): ranks start at `1/N`; each of exactly `maxIterations` updates gives `(1 − d)/N + d·(Σ_{u→v} PR(u)/outdeg(u) + S/N)`, `S` the sum of the sinks' ranks. `tolerance` has no effect; `ranIterations` is `maxIterations`, `didConverge` false; `scaler` applies after. Every projected edge counts. `relationshipWeightProperty` or a non-empty `sourceNodes` fails with 22N11. Verified within `1e-10` relative against a power-iteration model on random multigraphs, and within Graphalytics' epsilon `1e-4` on its four PR small graphs (`src/algo/tests_graphalytics.rs`; rmp #145 DECISION 1296). |
 | 061, 062 | With `includeIntermediateCommunities`, the write mode writes the list of intermediate communities, as GDS (`LouvainWriteStep.java:68-72`, `LeidenWriteStep.java:71-75`; rmp #71 FINDING 571). |
 | 062 | `gamma` at least 0 and `maxLevels` at least 1 are lpg's bounds; GDS's are not known (unverified). |
-| 063 | On a tie a node keeps its label when it is among the best, else takes the best label of least hash `mix(label ^ node ^ round)` (coordinator DECISION 575 on rmp #71). Raghavan, Albert and Kumara (Phys. Rev. E 76, 2007) break ties at random; NetworkX keeps a best current label (`label_propagation.py:220-231`). GDS takes the lowest label (`tallyVotes`), which gives one community on the ring of cliques and fails rule Q (rmp #66). `semantics: "GRAPHALYTICS"` computes LDBC Graphalytics' CDLP (`definition.tex:273-294`; `CommunityDetectionLPJob.java:55-110`, Apache-2.0, ported): synchronous rounds, one vote per projected edge in the run's `orientation` (under `UNDIRECTED` a reciprocal pair votes twice, as Graphalytics counts in- and out-neighbours), the smallest of the most frequent labels, a node without neighbours keeping its label (the specification; the reference platform gives it 0, an open point no small graph decides); labels start as in the default; the output is the label itself; the run stops after a round with no change. `relationshipWeightProperty` or `nodeWeightProperty` fails with 22N11. Graphalytics runs pass `orientation: "UNDIRECTED"` and `seedProperty: "id"`. Verified exactly against a synchronous model on random multigraphs and against the four CDLP small graphs (rmp #146 DECISION 1297). |
+| 063 | On a tie a node keeps its label when it is among the best, else takes the best label of least hash `mix(label ^ node ^ round)` (coordinator DECISION 575 on rmp #71). Raghavan, Albert and Kumara (Phys. Rev. E 76, 2007) break ties at random; NetworkX keeps a best current label (`label_propagation.py:220-231`). GDS takes the lowest label (`tallyVotes`), which gives one community on the ring of cliques and fails rule Q (rmp #66). A missing or non-numeric relationship or node weight is NaN: a label with a NaN vote never wins, and a node whose labels all weigh NaN keeps its label, as GDS 2026.09.0 does (measured, rmp #149 DECISION 1318). `semantics: "GRAPHALYTICS"` computes LDBC Graphalytics' CDLP (`definition.tex:273-294`; `CommunityDetectionLPJob.java:55-110`, Apache-2.0, ported): synchronous rounds, one vote per projected edge in the run's `orientation` (under `UNDIRECTED` a reciprocal pair votes twice, as Graphalytics counts in- and out-neighbours), the smallest of the most frequent labels, a node without neighbours keeping its label (the specification; the reference platform gives it 0, an open point no small graph decides); labels start as in the default; the output is the label itself; the run stops after a round with no change. `relationshipWeightProperty` or `nodeWeightProperty` fails with 22N11. Graphalytics runs pass `orientation: "UNDIRECTED"` and `seedProperty: "id"`. Verified exactly against a synchronous model on random multigraphs and against the four CDLP small graphs (rmp #146 DECISION 1297). |
 | 064 | Takes `randomSeed`, which GDS 2026.09.0's SLLPA refuses; it changes no GDS-defined behaviour (coordinator DECISION 575 on rmp #71). |
 | 080 | Stops after `maxIterations`, or after an iteration other than the first in which at most ⌊n × `deltaThreshold`⌋ nodes changed community, as GDS's code (`KmeansIterationStopper.java`), not its documentation ("fewer than"). Keeps the last assignment. The restart of least average distance wins, as GDS's documentation, not its code's array reuse. `k` above the node count puts each node in its own community. 22N11: `nodeProperty` a number, not a list; `seedCentroids` not of `k` centroids or not of the property's dimension; `seedCentroids` with `numberOfRestarts` above 1 (coordinator DECISION 575 and FINDING 572 on rmp #71; `src/algo/clustering.rs`). |
 | 082 | Modularity counts a negative community value and its edges, as GDS `ModularityCalculator.create`; conductance skips it, as GDS (rmp #71 FINDING 573). |
