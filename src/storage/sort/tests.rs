@@ -477,3 +477,76 @@ lpg_test! {
         );
     }
 }
+
+/// Sorts records of [`records`] in `dir` with `memory` bytes through a
+/// [`HandleTrackingStorage`] that refuses more than `limit` open files,
+/// until at least `runs` runs are written; checks that at most one file is
+/// open while the sort takes input and that the output equals the input
+/// sorted in memory, then that every file is closed and removed. Returns
+/// the runs written.
+fn sort_with_open_limit(dir: &Path, seed: u64, memory: u64, limit: usize, runs: usize) -> usize {
+    use crate::test_support::storage::{HandleTrackingStorage, Handles};
+    let e = engine(dir, crate::test_support::no_flush());
+    let tmp = tempfile::tempdir_in(dir).unwrap();
+    let handles = Arc::new(Handles::new(limit));
+    let storage = Arc::new(HandleTrackingStorage::new(
+        Box::new(FsStorage),
+        handles.clone(),
+    ));
+    let mut sorter = Sorter::new(storage.clone(), tmp.path(), "s", e.pool(), memory).unwrap();
+    let mut input = Vec::new();
+    let mut sd = seed;
+    while sorter.runs() < runs {
+        let more = records(1_000, sd);
+        sd = sd.wrapping_add(1);
+        for (k, v) in &more {
+            sorter.push(k, v).unwrap();
+            assert!(
+                handles.count() <= 1,
+                "{} files open during input",
+                handles.count()
+            );
+        }
+        input.extend(more);
+    }
+    let written = sorter.runs();
+    let mut sorted = sorter.finish().unwrap();
+    assert!(sorted.files() <= limit);
+    let out = drain(&mut sorted);
+    input.sort();
+    assert!(out == input, "the output is not the input sorted in memory");
+    drop(sorted);
+    assert_eq!(handles.count(), 0, "files left open");
+    assert!(storage.list(tmp.path()).unwrap().is_empty(), "files left");
+    written
+}
+
+lpg_test! {
+    /// rmp #142: a sort of at least 1 000 runs at the minimum memory never
+    /// holds more spill files open than its merge fan-in (the storage
+    /// refuses one more with `EMFILE`, which would fail the sort), and its
+    /// output equals the input sorted in memory. Before #142 every run
+    /// stayed open until the merge: 1 000 files.
+    fn a_sort_of_a_thousand_runs_holds_at_most_its_fan_in_open(ctx) {
+        let fan_in = sorter_runs_bound();
+        assert!(fan_in < MAX_FAN_IN, "precondition: the memory sets the fan-in");
+        let seed = ctx.rng().random::<u64>();
+        let runs = sort_with_open_limit(ctx.temp_dir(), seed, MIN_MEMORY, fan_in, 1_000);
+        assert!(runs >= 1_000, "{runs} runs");
+    }
+}
+
+lpg_test! {
+    /// rmp #142: with memory for more than [`MAX_FAN_IN`] read buffers, a
+    /// merge still opens at most [`MAX_FAN_IN`] files, and a sort of more
+    /// runs than that merges in more than one pass and comes back sorted.
+    fn a_merge_opens_at_most_max_fan_in_files_whatever_the_memory(ctx) {
+        let memory = 1 << 20;
+        let heap = 44 + HEAP_EXTRA;
+        let by_memory = (memory as usize - heap) / (HEAD + 44 + 60 + BLOCK + heap);
+        assert!(by_memory > MAX_FAN_IN, "precondition: the cap sets the fan-in");
+        let seed = ctx.rng().random::<u64>();
+        let runs = sort_with_open_limit(ctx.temp_dir(), seed, memory, MAX_FAN_IN, MAX_FAN_IN + 2);
+        assert!(runs > MAX_FAN_IN, "{runs} runs");
+    }
+}

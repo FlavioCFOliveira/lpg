@@ -36,9 +36,13 @@
 //!   "Knuth's Algorithm D"`; `tuplesort_merge_order`, `tuplesort.c`).
 //!   SQLite's `vdbesort.c` likewise writes sorted "packed memory arrays" to
 //!   a temporary file and merges them with a fixed fan-in
-//!   (`SORTER_MAX_MERGE_COUNT` = 16, R-SQLITE `src/vdbesort.c:310`) in
-//!   several passes when needed. Two read buffers of the longest record are
-//!   the least a merge needs: they are asked for past the quota
+//!   (`SORTER_MAX_MERGE_COUNT` = 16, R-SQLITE @ `1e167bc`
+//!   `src/vdbesort.c:466`) in several passes when needed. A merge opens at
+//!   most [`MAX_FAN_IN`] runs whatever the budget, as SQLite's fan-in and
+//!   PostgreSQL's `MAXORDER` (500, `tuplesort.c:177`) bound theirs; an
+//!   intermediate pass opens at most `MAX_FAN_IN - 1` runs and its output.
+//!   Two read buffers of the longest record are the least a merge needs:
+//!   they are asked for past the quota
 //!   ([`Budget::must_grow`]), as PostgreSQL's tuplesort holds a tuple
 //!   larger than `work_mem` (`LACKMEM`, `tuplesort.c:396`). A merge pass
 //!   calls [`Budget::tick`] once per record.
@@ -47,7 +51,13 @@
 //!   accepts any length.
 //! - **Files.** Runs are spill files: blocks with a CRC-32C each, never
 //!   synced, removed when the sort ends, whether it succeeds or fails (the
-//!   [`Drop`] of each [`SpillFile`]), and at once when a write fails. Like
+//!   [`Drop`] of each [`SpillFile`]), and at once when a write fails. A run
+//!   is closed once written and reopened only by the merge that reads it
+//!   ([`SpillFile::close`]), as Lucene's `OfflineSorter` writes and closes
+//!   each partition and opens it again by name to merge it (R-LUCENE @
+//!   `3d903e3` `util/OfflineSorter.java:629-640, 700-712`): a sort holds
+//!   at most one file open while it takes input and [`MAX_FAN_IN`] while
+//!   it merges, whatever the number of runs (rmp #142). Like
 //!   PostgreSQL's logical tapes (`logtape.c`), they hold no state a crash
 //!   must keep. The sorts of a database keep them in its `tmp/`, as
 //!   `sort-<n>` for an index build or a fast load and `op-<n>` for a
@@ -109,6 +119,12 @@ const INDEX_ENTRY: usize = std::mem::size_of::<usize>();
 const HEAP_EXTRA: usize = 64;
 /// Largest write buffer of a run.
 const MAX_OUT: usize = 1 << 20;
+/// Most runs one merge opens, and so most files a sort holds open (rmp
+/// #142): SQLite merges at most 16 (`SORTER_MAX_MERGE_COUNT`), Lucene 10
+/// (`OfflineSorter.MAX_TEMPFILES`), PostgreSQL 500 (`MAXORDER`) through
+/// virtual descriptors; a fast load reads two sorts at once while a third
+/// may merge, well within a soft limit of 1 024 descriptors.
+pub(crate) const MAX_FAN_IN: usize = 64;
 
 /// The buffers of a sort holding `m` bytes: the run writer's buffer, an
 /// eighth in whole blocks of at most 1 MiB; the index, a quarter of the
@@ -405,7 +421,8 @@ impl Sorter {
             let (k, v, _) = record(&self.arena, at);
             write_record(&mut w, k, v)?;
         }
-        let (run, out) = w.finish()?;
+        let (mut run, out) = w.finish()?;
+        run.close();
         self.out = out;
         self.runs.push(run);
         self.arena.clear();
@@ -418,7 +435,8 @@ impl Sorter {
         let out = self.out_buffer();
         let mut w = SpillWriter::new(self.dir.create()?, out)?;
         write_record(&mut w, key, value)?;
-        let (run, out) = w.finish()?;
+        let (mut run, out) = w.finish()?;
+        run.close();
         self.out = out;
         self.runs.push(run);
         Ok(())
@@ -482,12 +500,16 @@ impl Sorter {
             self.granted = least as u64;
         }
         let memory = self.granted as usize;
-        let fan_in = (memory - heap) / per_run;
-        // Earlier passes keep an output buffer, so they open fewer runs.
+        let fan_in = ((memory - heap) / per_run).min(MAX_FAN_IN);
+        // Earlier passes keep an output buffer, and their output file
+        // counts against the fan-in, so they open fewer runs.
         while self.runs.len() > fan_in {
             let out = split(memory).0.max(BLOCK).min(memory - 2 * per_run - heap) / BLOCK * BLOCK;
             let left = memory - out;
-            let group = ((left - heap) / per_run).min(self.runs.len());
+            let group = ((left - heap) / per_run)
+                .min(fan_in - 1)
+                .max(2)
+                .min(self.runs.len());
             let inputs: Vec<SpillFile> = self.runs.drain(..group).collect();
             let buf = (left - heap) / group - heap;
             let mut m = Merge::open(inputs, buf)?;
@@ -496,7 +518,8 @@ impl Sorter {
                 write_record(&mut w, k, v)?;
                 b.tick()?;
             }
-            let (run, _) = w.finish()?;
+            let (mut run, _) = w.finish()?;
+            run.close();
             // Removes the merged runs.
             drop(m);
             self.runs.push(run);
@@ -558,7 +581,8 @@ impl Merge {
             last: None,
             spare: Vec::new(),
         };
-        for (i, run) in runs.into_iter().enumerate() {
+        for (i, mut run) in runs.into_iter().enumerate() {
+            run.reopen()?;
             let mut reader = RecordReader::new(run, Vec::with_capacity(buf));
             if reader.fill()? {
                 let key = reader.current().0.to_vec();

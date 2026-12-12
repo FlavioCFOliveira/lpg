@@ -22,7 +22,10 @@
 //!   an `InvalidData` I/O error: the file is private, so the database is
 //!   not affected and stays usable. The file is removed when it is
 //!   dropped, and at once when a write fails (ENOSPC included); its length
-//!   is then added to the metric [`SPILL_BYTES`].
+//!   is then added to the metric [`SPILL_BYTES`]. A file can be closed
+//!   ([`SpillFile::close`]) and reopened ([`SpillFile::reopen`]): its
+//!   handle is dropped, its path and length kept, so a user with many
+//!   files (the sorter's runs) holds open only those it reads.
 //! - **[`SpillWriter`]** appends through a buffer the caller sizes and
 //!   accounts: [`WRITE_BUFFER`] for a run, the sort buffer's share for the
 //!   sorter ([`super::sort`]).
@@ -246,6 +249,7 @@ impl SpillDir {
             storage: self.storage.clone(),
             path,
             file: Some(file),
+            removed: false,
             len: 0,
             sink: self.sink.clone(),
         })
@@ -270,8 +274,10 @@ impl Engine {
 pub(crate) struct SpillFile {
     storage: Arc<dyn Storage>,
     path: PathBuf,
-    /// `None` once removed.
+    /// The open handle; `None` while closed and once removed.
     file: Option<Box<dyn StorageFile>>,
+    /// Whether the file was removed.
+    removed: bool,
     /// Bytes on disk.
     len: u64,
     sink: Arc<dyn MetricsSink>,
@@ -300,9 +306,35 @@ impl SpillFile {
     }
 
     fn handle(&self) -> Result<&dyn StorageFile> {
-        self.file
-            .as_deref()
-            .ok_or_else(|| damaged("the spill file was removed after an error"))
+        match &self.file {
+            Some(f) => Ok(f.as_ref()),
+            None if self.removed => Err(damaged("the spill file was removed after an error")),
+            None => Err(Error::InvalidArgument("a closed spill file")),
+        }
+    }
+
+    /// Drops the file's handle and keeps the file, its path and its
+    /// length, until [`SpillFile::reopen`]. A written file is closed only
+    /// after its writer finished, so nothing of it is buffered.
+    pub(crate) fn close(&mut self) {
+        self.file = None;
+    }
+
+    /// Opens the file again after [`SpillFile::close`]; nothing if it is
+    /// open.
+    ///
+    /// # Errors
+    ///
+    /// An `InvalidData` [`Error::Io`] for a file removed after an error;
+    /// [`Error::Io`] from the storage (`EMFILE` among them).
+    pub(crate) fn reopen(&mut self) -> Result<()> {
+        if self.removed {
+            return Err(damaged("the spill file was removed after an error"));
+        }
+        if self.file.is_none() {
+            self.file = Some(self.storage.open(&self.path)?);
+        }
+        Ok(())
     }
 
     /// Reads blocks `first .. first + n` in one read, checks each block's
@@ -354,8 +386,9 @@ impl SpillFile {
 
     /// Removes the file now, once, and reports its bytes.
     fn discard(&mut self) {
-        if let Some(f) = self.file.take() {
-            drop(f);
+        if !self.removed {
+            self.removed = true;
+            drop(self.file.take());
             // Nothing to report from a failed removal: a file left in
             // `tmp/` holds no database state, and the next open removes
             // it.
