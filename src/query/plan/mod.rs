@@ -17,11 +17,15 @@
 //!     for an equality with a point, then a range on a single-property
 //!     range index, then a label lookup index; the predicate stays as a
 //!     filter after the seek, so a seek only has to return a superset;
+//!     an equality on every property of a range index is estimated by the
+//!     index's group size, entries over distinct keys (rmp #143);
 //!   - **join order**: [`join`].
 //!   - Limit pushdown: not done, `LIMIT` (GQ13) is not supported.
 //! * **Estimates** read the TS-17 statistics: node counts per label, edge
-//!   counts per `(label, type, direction)`; 0.01 per equality and 0.1 per
-//!   other predicate (TS-20).
+//!   counts per `(label, type, direction)`, entry and distinct-key counts
+//!   per index; 0.01 per equality and 0.1 per other predicate (TS-20),
+//!   except an equality on every property of a range index with a
+//!   distinct-key count, which keeps the index's group size.
 //!
 //! The plan description's fields (operator name, details, identifiers,
 //! estimated rows, children; PROFILE adds measured counters) are Neo4j's
@@ -244,6 +248,25 @@ impl Estimates {
             .map(|(_, c)| *c as f64)
             .sum()
     }
+
+    /// The average number of entries per key of index `index` of graph
+    /// `g`: its entry count over its distinct-key count (TS-17), `None`
+    /// without a distinct-key count. PostgreSQL's `1 / ndistinct`
+    /// (`selfuncs.c` `var_eq_non_const`), Turso's average rows per distinct
+    /// prefix (`optimizer/cost.rs` `estimate_rows_from_analyze_stats`) and
+    /// Memgraph's `avg_group_size` estimate an indexed equality the same
+    /// way (rmp #143 DECISION).
+    fn group_size(&self, g: usize, index: u64) -> Option<f64> {
+        let get = |distinct| {
+            self.stats.get(&StatKey::Index {
+                graph: self.graphs[g],
+                index,
+                distinct,
+            })
+        };
+        let distinct = *get(true)?;
+        (distinct > 0).then(|| *get(false).unwrap_or(&0) as f64 / distinct as f64)
+    }
 }
 
 /// The planner of one statement.
@@ -345,7 +368,9 @@ impl Planner<'_> {
                         }
                     }
                     if !eqs.is_empty() {
-                        let est = base * EQ_SELECTIVITY.powi(eqs.len() as i32);
+                        let est = self
+                            .full_key_rows(g, d, eqs.len())
+                            .unwrap_or_else(|| base * EQ_SELECTIVITY.powi(eqs.len() as i32));
                         consider(
                             leaf(
                                 Op::IndexSeek {
@@ -434,21 +459,84 @@ impl Planner<'_> {
         best.unwrap_or_else(|| leaf(Op::AllNodesScan { graph: g, slot }, self.est.all_nodes(g)))
     }
 
+    /// The rows of an equality seek on the first `eqs` properties of the
+    /// range index `d` of graph `g`, when they are all its properties and
+    /// its statistics hold a distinct-key count: the index's group size.
+    /// `None` otherwise, for the default selectivity (a prefix of a
+    /// composite index has no distinct-key count of its own).
+    fn full_key_rows(&self, g: usize, d: &SchemaDef, eqs: usize) -> Option<f64> {
+        if eqs == d.props.len() {
+            self.est.group_size(g, d.id)
+        } else {
+            None
+        }
+    }
+
+    /// The smallest group size of an ONLINE range index of graph `g` on
+    /// one of `labels` whose every property `cmps` compares with `=`, and
+    /// that index's properties (rmp #143).
+    fn indexed_group(
+        &self,
+        g: usize,
+        labels: &[u64],
+        cmps: &[(u64, CmpOp, &Expr)],
+    ) -> Option<(f64, Vec<u64>)> {
+        self.est.indexes[g]
+            .iter()
+            .filter(|d| {
+                d.state == State::Online
+                    && d.entity == Entity::Node
+                    && d.kind == SchemaKind::Range
+                    && labels.contains(&d.token)
+                    && d.props
+                        .iter()
+                        .all(|p| cmps.iter().any(|(k, op, _)| k == p && *op == CmpOp::Eq))
+            })
+            .filter_map(|d| {
+                self.full_key_rows(g, d, d.props.len())
+                    .map(|rows| (rows, d.props.clone()))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+    }
+
     /// `n(v)` of an unbound node: its base estimate times the
-    /// selectivities of the predicates that read only it.
+    /// selectivities of the predicates that read only it. An equality on
+    /// every property of an ONLINE range index with a distinct-key count
+    /// takes the index's group size as the base instead of its default
+    /// selectivity, as the seek of [`Planner::access`] does (rmp #143).
     fn node_estimate(&self, g: usize, slot: Slot, preds: &[Expr]) -> f64 {
         let labels = required_labels(preds, slot);
         if labels.iter().any(Option::is_none) {
             return 0.0;
         }
+        let labels: Vec<u64> = labels.into_iter().flatten().collect();
         let mut n = labels
             .iter()
-            .flatten()
             .map(|&l| self.est.nodes(g, l))
             .fold(None, |m: Option<f64>, x| Some(m.map_or(x, |m| m.min(x))))
             .unwrap_or_else(|| self.est.all_nodes(g));
+        // Comparisons of the node's properties with values that read no
+        // slot: the equalities an index seek could take.
+        let cmps: Vec<(u64, CmpOp, &Expr)> = preds
+            .iter()
+            .filter_map(|p| prop_cmp(p, slot))
+            .filter(|(_, _, e)| e.slots().is_empty() && !e.has_subquery())
+            .collect();
+        let mut keyed: Vec<u64> = Vec::new();
+        if let Some((rows, props)) = self.indexed_group(g, &labels, &cmps) {
+            n = n.min(rows);
+            keyed = props;
+        }
         for p in preds {
             if matches!(p, Expr::Labels(..)) {
+                continue;
+            }
+            if let Some((k, CmpOp::Eq, e)) = prop_cmp(p, slot)
+                && keyed.contains(&k)
+                && e.slots().is_empty()
+                && !e.has_subquery()
+            {
+                // Counted by the group size.
                 continue;
             }
             if p.slots() == [slot] {
@@ -848,6 +936,12 @@ impl Plan {
     /// The plan description of EXPLAIN.
     pub(crate) fn describe(&self) -> Description {
         describe(&self.root, &self.names)
+    }
+
+    /// The plan descriptions of the `EXISTS` subplans, by index (tests).
+    #[cfg(test)]
+    pub(crate) fn describe_subs(&self) -> Vec<Description> {
+        self.subs.iter().map(|s| describe(s, &self.names)).collect()
     }
 }
 

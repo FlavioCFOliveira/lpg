@@ -428,3 +428,103 @@ fn the_label_scan_estimate_reads_the_statistics() {
     let all = plan_of(&e, "MATCH (n) WHERE n.p = 1 RETURN n", &Params::new());
     assert!(has(&all, "AllNodesScan"));
 }
+
+/// The leftmost leaf of a plan description: the operator a left-deep
+/// plan starts from.
+fn first_leaf(d: &Description) -> &Description {
+    match d.children.first() {
+        Some(c) => first_leaf(c),
+        None => d,
+    }
+}
+
+lpg_test! {
+    /// rmp #143: with an ONLINE range index on `Message(id)`, an equality on
+    /// `m.id` starts the pattern with the index seek on `m`, whether the far
+    /// end has a label or not, although `Person` has fewer nodes than 1 % of
+    /// `Message`; PROFILE reads entries in proportion to the matched
+    /// messages, not to the `Person` count; the rows equal the creators the
+    /// generator drew.
+    fn an_indexed_equality_starts_the_pattern_before_a_label_scan_of_the_far_end(ctx) {
+        let mut rng = ctx.stream("rng");
+        let (_d, e) = db();
+        let persons = rng.random_range(5..10_usize);
+        // More than 100 messages per person: 1 % of `Message` (the default
+        // equality selectivity) is more nodes than `Person` holds.
+        let messages = persons * 150;
+        let message = e.token(TokenKind::Label, "Message").unwrap();
+        let person = e.token(TokenKind::Label, "Person").unwrap();
+        let id = e.token(TokenKind::PropertyKey, "id").unwrap();
+        let creator = e.token(TokenKind::EdgeType, "HAS_CREATOR").unwrap();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+        let ps: Vec<u64> = (0..persons)
+            .map(|j| {
+                tx.create_node(&g, &[person], &[(id, Value::Int(1_000_000 + j as i64))])
+                    .unwrap()
+            })
+            .collect();
+        let mut creators = Vec::with_capacity(messages);
+        for i in 0..messages {
+            let m = tx
+                .create_node(&g, &[message], &[(id, Value::Int(i as i64))])
+                .unwrap();
+            let j = rng.random_range(0..persons);
+            tx.create_edge(&g, m, ps[j], creator, &[]).unwrap();
+            creators.push(1_000_000 + j as i64);
+        }
+        tx.commit().unwrap();
+        // Built after the load: its distinct-key count is exact.
+        let ix = index(&e, SchemaKind::Range, "Message", &["id"]);
+        let queries = [
+            "MATCH (m:Message {id: $id})-[:HAS_CREATOR]->(p:Person) RETURN p.id AS pid",
+            "MATCH (m:Message {id: $id})-[:HAS_CREATOR]->(p) RETURN p.id AS pid",
+            "MATCH (m:Message)-[:HAS_CREATOR]->(p:Person) WHERE m.id = $id RETURN p.id AS pid",
+        ];
+        for q in queries {
+            let mut params = Params::new();
+            params.insert("id".into(), Value::Int(0));
+            let d = plan_of(&e, q, &params);
+            let leaf = first_leaf(&d);
+            assert_eq!(leaf.name, "NodeIndexSeek", "{q}: {d:#?}");
+            assert!(leaf.details.contains(&format!("index #{ix}")), "{q}: {d:#?}");
+            assert_eq!(leaf.identifiers, vec!["m".to_string()], "{q}: {d:#?}");
+            assert!(!has(&d, "NodeByLabelScan"), "{q}: {d:#?}");
+            // Present ids and one no message has.
+            let mut ids: Vec<i64> = (0..4)
+                .map(|_| rng.random_range(0..messages) as i64)
+                .collect();
+            ids.push(messages as i64 + 7);
+            for want_id in ids {
+                let mut params = Params::new();
+                params.insert("id".into(), Value::Int(want_id));
+                let mut tx = e.begin(Isolation::Serializable).unwrap();
+                let mut c = crate::query::exec::profile(q, &mut tx, &session(), &params).unwrap();
+                let got = crate::query::exec::collect(&mut c, &mut tx).unwrap();
+                let want: Vec<Vec<Value>> = usize::try_from(want_id)
+                    .ok()
+                    .and_then(|i| creators.get(i))
+                    .map(|&p| vec![Value::Int(p)])
+                    .into_iter()
+                    .collect();
+                assert_eq!(got, want, "{q} with id {want_id}");
+                let prof = c.profile().unwrap();
+                let entries: u64 = nodes(&prof)
+                    .iter()
+                    .map(|n| n.profile.unwrap().entries_read)
+                    .sum();
+                // Per matched message: its index entry, its record, its
+                // adjacency entry, the creator's record (label check and
+                // projection): a constant, against `persons + messages`
+                // entries for a plan that starts at `Person`.
+                let matched = want.len() as u64;
+                println!("{q} with id {want_id}: {matched} matched, {entries} entries read");
+                assert!(
+                    entries <= 8 * (matched + 1),
+                    "{q} with id {want_id}: {entries} entries read: {prof:#?}"
+                );
+                tx.commit().unwrap();
+            }
+        }
+    }
+}
