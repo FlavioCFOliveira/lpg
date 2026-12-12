@@ -77,12 +77,10 @@ pub(crate) enum Workload {
     /// mode drawn per run, after the fourth: CSV, JSON Lines or a native
     /// dump.
     Import,
-    /// [`Workload::Import`] of GraphML files. An I/O failure while a
-    /// GraphML file is read surfaces as 22N05, not 50N00: the reader maps
-    /// every `quick_xml` error, its I/O errors included, to "a malformed
-    /// GraphML document" (`src/ops/bulk/graphml.rs`, `malformed`), against
-    /// TS-26's GQLSTATUS table. Its test is in the `AwaitsFix` group until
-    /// that is fixed (rmp #104 FINDING).
+    /// [`Workload::Import`] of GraphML files: an I/O failure while a
+    /// GraphML file is read surfaces as 50N00, as for the other formats
+    /// (`src/ops/bulk/graphml.rs`, `xml_error`; rmp #140, found by this
+    /// workload, rmp #104 FINDING).
     ImportGraphMl,
 }
 

@@ -1,18 +1,21 @@
 //! Tests of the dataset harness (rmp #108): the catalogue and the cache,
-//! the parallel preparation and its cache, the partitions, the equivalence
-//! of the bulk and parallel paths on generated datasets, and one dataset
-//! test per catalogue dataset (group `datasets`).
+//! the parallel preparation and its cache, the node partitions and the
+//! edge statements, the equivalence of the bulk and parallel paths on
+//! generated datasets, the retry of an edge batch, and one dataset test
+//! per catalogue dataset (group `datasets`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rand::RngExt;
 use rand::rngs::ChaCha8Rng;
 
 use super::catalogue::{Catalogue, Checksum, Tier, cached_files, check_cache_location};
-use super::ingest::GraphDigest;
+use super::ingest::{EdgeRow, GraphDigest, NodeKey, ParallelOptions, node_keys};
 use super::prepare::{CsvSet, Dedup, Prepared, Rows, Source, Table, TableKind, prepare_with};
 use super::{Converter, check_equivalence, prepare};
+use crate::Parameters;
 use crate::lab::generator::{EDGE_TYPES_NAMED, GenEdge, GenNode, property_graph};
 use crate::ops::bulk::IdType;
 use crate::test_support::env::{MAX_INGEST_SESSIONS, RandomEnv, Suppress};
@@ -167,6 +170,31 @@ fn generate(rng: &mut ChaCha8Rng) -> (Vec<GenNode>, Vec<GenEdge>) {
             e.dst += offset;
             edges.push(e);
         }
+    }
+    (nodes, edges)
+}
+
+/// A generated graph with one weakly connected component: a property
+/// graph of 9 to 40 nodes whose every node after the first gets an edge
+/// from an earlier node, drawn at random (a random spanning tree), so
+/// that the parallel path's edge sessions all work on one component.
+fn generate_giant(rng: &mut ChaCha8Rng) -> (Vec<GenNode>, Vec<GenEdge>) {
+    let n = rng.random_range(9..=40);
+    let m = rng.random_range(0..=36);
+    let (mut nodes, mut edges) = property_graph(rng.random(), n, m, rng.random_bool(0.5));
+    for i in 1..n {
+        edges.push(GenEdge {
+            src: rng.random_range(0..i),
+            dst: i,
+            ty: EDGE_TYPES_NAMED[rng.random_range(0..EDGE_TYPES_NAMED.len())].to_owned(),
+            props: vec![("eid".to_owned(), Value::Int(0))],
+        });
+    }
+    for (i, node) in nodes.iter_mut().enumerate() {
+        set(&mut node.props, "uid", i);
+    }
+    for (i, e) in edges.iter_mut().enumerate() {
+        set(&mut e.props, "eid", i);
     }
     (nodes, edges)
 }
@@ -390,11 +418,10 @@ lpg_test! {
 }
 
 lpg_test! {
-    /// rmp #108: for *K* from 1 to 8 the parts hold every merged row once,
-    /// no node in two parts, each edge in the part of its nodes, and as
-    /// many parts as *K* or as the graph has components, whichever is
-    /// smaller.
-    fn the_partitions_hold_whole_components_and_every_row(ctx) {
+    /// rmp #108: for *K* from 1 to 8 the node parts hold every merged node
+    /// row once and no edge row, in min(*K*, nodes) parts whose sizes
+    /// differ by at most one.
+    fn the_node_partitions_are_balanced_and_disjoint(ctx) {
         let work = work_dir();
         for i in 0..ctx.at_least(5) {
             let mut rng = ctx.stream(&format!("dataset-{i}"));
@@ -404,39 +431,71 @@ lpg_test! {
             let p = prepare(&dir.join("cache"), &conv, &sources).expect("prepare");
             let merged = rows_of(&p, &p.merged);
             for k in 1..=MAX_INGEST_SESSIONS {
-                let parts = p.partitions(k).expect("partitions");
-                assert_eq!(parts.len(), k.min(components(&nodes, &edges)), "K = {k}");
-                let mut owner: HashMap<String, usize> = HashMap::new();
+                let parts = p.node_partitions(k).expect("node partitions");
+                assert_eq!(parts.len(), k.min(nodes.len()), "K = {k}");
+                let sizes: Vec<u64> = parts.iter().map(CsvSet::total).collect();
+                let (lo, hi) = (sizes.iter().min().unwrap(), sizes.iter().max().unwrap());
+                assert!(hi - lo <= 1, "K = {k}: part sizes {sizes:?}");
                 let mut union: Vec<Vec<Vec<String>>> = vec![Vec::new(); p.tables.len()];
-                let part_rows: Vec<_> = parts.iter().map(|s| rows_of(&p, s)).collect();
-                for (pi, rows) in part_rows.iter().enumerate() {
-                    for (t, table) in p.tables.iter().enumerate() {
-                        if let TableKind::Nodes { .. } = table.kind {
-                            for r in &rows[t] {
-                                assert!(owner.insert(r[0].clone(), pi).is_none(), "node {} twice", r[0]);
-                            }
+                for part in &parts {
+                    for (t, rows) in rows_of(&p, part).into_iter().enumerate() {
+                        if let TableKind::Edges { .. } = p.tables[t].kind {
+                            assert!(rows.is_empty(), "K = {k}: edge rows in a node part");
                         }
-                        union[t].extend(rows[t].iter().cloned());
+                        union[t].extend(rows);
                     }
                 }
-                for (pi, rows) in part_rows.iter().enumerate() {
-                    for (t, table) in p.tables.iter().enumerate() {
-                        if let TableKind::Edges { .. } = table.kind {
-                            for r in &rows[t] {
-                                assert_eq!((owner[&r[0]], owner[&r[1]]), (pi, pi), "edge {r:?}");
-                            }
-                        }
+                for (t, table) in p.tables.iter().enumerate() {
+                    if let TableKind::Nodes { .. } = table.kind {
+                        // Each node once: the parts' rows are the merged rows.
+                        assert_eq!(union[t], merged[t], "table {} with K = {k}", table.name);
                     }
-                }
-                for (t, rows) in union.iter_mut().enumerate() {
-                    rows.sort();
-                    let mut want = merged[t].clone();
-                    want.sort();
-                    assert_eq!(*rows, want, "table {} with K = {k}", p.tables[t].name);
                 }
             }
         }
     }
+}
+
+/// rmp #108: the edge batches find a node of an ID space by its key
+/// property and a label every node table of the space gives; a key
+/// column without a property and two spaces of the same key are refused.
+#[test]
+fn the_edge_rows_find_nodes_by_space_key() {
+    let nodes = |name: &str, id: &str, labels: &[&str]| Table {
+        name: name.to_owned(),
+        kind: TableKind::Nodes {
+            labels: labels.iter().map(|l| (*l).to_owned()).collect(),
+        },
+        header: vec![id.to_owned()],
+        dedup: Dedup::Key(1),
+    };
+    let key = |property: &str, label: Option<&str>| NodeKey {
+        property: property.to_owned(),
+        label: label.map(str::to_owned),
+    };
+    let keys = node_keys(&[
+        nodes("person", "id:ID(Person)", &["Person", "Agent"]),
+        nodes("bot", "id:ID(Person)", &["Agent", "Bot"]),
+        nodes("post", "id:ID(Post)", &["Post"]),
+        nodes("tag", "name:ID", &[]),
+    ])
+    .expect("keys");
+    assert_eq!(
+        keys,
+        BTreeMap::from([
+            (String::new(), key("name", None)),
+            ("Person".to_owned(), key("id", Some("Agent"))),
+            ("Post".to_owned(), key("id", Some("Post"))),
+        ])
+    );
+    let err = node_keys(&[nodes("a", ":ID(A)", &["A"])]).expect_err("an unnamed key");
+    assert!(err.contains("must name a property"), "{err}");
+    let err = node_keys(&[nodes("a", "id:ID(A)", &[]), nodes("b", "id:ID(B)", &[])])
+        .expect_err("two spaces of one key");
+    assert!(err.contains("cannot tell"), "{err}");
+    let err = node_keys(&[nodes("a", "id:ID(A)", &[]), nodes("b", "key:ID(A)", &[])])
+        .expect_err("two key properties in one space");
+    assert!(err.contains("key properties"), "{err}");
 }
 
 lpg_test! {
@@ -466,11 +525,27 @@ lpg_test! {
 // The equivalence of the bulk and parallel paths.
 // ---------------------------------------------------------------------
 
+/// Generated dataset `i` of the acceptance check: one with a single giant
+/// weakly connected component when `i % 4 == 3` ([`generate_giant`]),
+/// else 1 to 5 independent graphs ([`generate`]).
+fn dataset(rng: &mut ChaCha8Rng, i: u32) -> (Vec<GenNode>, Vec<GenEdge>) {
+    if i % 4 == 3 {
+        let (nodes, edges) = generate_giant(rng);
+        assert_eq!(components(&nodes, &edges), 1, "dataset {i}: one component");
+        (nodes, edges)
+    } else {
+        generate(rng)
+    }
+}
+
 /// The generated datasets `seeds` of the acceptance check below, each
 /// loaded into a new database: the bulk path (`FastLoad`) must give the
 /// generated graph's digest, and the parallel path with each *K* from 1
-/// to 8 the bulk path's digest. Imports must succeed, so the cranky
-/// accountant and the extreme memory caps are suppressed.
+/// to 8 the bulk path's digest, its edges spread over every one of the
+/// *K* sessions when there are at least *K* edges. The edge batch size is
+/// drawn in 8 to 32, so a session runs one or several batches. Imports
+/// must succeed, so the cranky accountant and the extreme memory caps are
+/// suppressed.
 async fn equivalence_over(ctx: &mut crate::test_support::TestContext, seeds: std::ops::Range<u32>) {
     ctx.env()
         .suppress(Suppress::Cranky)
@@ -480,20 +555,33 @@ async fn equivalence_over(ctx: &mut crate::test_support::TestContext, seeds: std
     let (mut retries, mut peak) = (0, 0);
     for i in seeds {
         let mut rng = ctx.stream(&format!("dataset-{i}"));
-        let (nodes, edges) = generate(&mut rng);
+        let (nodes, edges) = dataset(&mut rng, i);
         let dir = work.path().join(format!("d{i}"));
         let (conv, sources) = write_sources(&mut rng, &dir.join("src"), &nodes, &edges);
         let p = prepare(&dir.join("cache"), &conv, &sources).expect("prepare");
         let reports = dir.join("reports");
         std::fs::create_dir(&reports).expect("create the report directory");
+        // At least 8 edges per batch: a run at the spill quota override
+        // 0 opens files for each statement and keeps them to its end, so
+        // smaller batches could reach the open-handle limit (rmp #108
+        // FINDING).
+        let opts = ParallelOptions {
+            batch: rng.random_range(8..=32),
+            interference: None,
+        };
         let db = ctx.new_dataset_database(Tier::Quick).await;
-        let eq = check_equivalence(&db, &p, &ks, &reports, &format!("dataset {i}")).await;
+        let what = format!("dataset {i} (batch {})", opts.batch);
+        let eq = check_equivalence(&db, &p, &ks, &opts, &reports, &what).await;
         assert_eq!(
             eq.digest,
             expected(&nodes, &edges),
             "dataset {i}: the bulk path's graph differs from the generated graph"
         );
-        retries += eq.parallel.iter().map(|(_, s)| s.retries).sum::<u64>();
+        retries += eq
+            .parallel
+            .iter()
+            .map(|(_, s)| s.node_retries + s.edge_retries)
+            .sum::<u64>();
         peak = peak.max(eq.peak_bytes);
         db.close().await.expect("close");
     }
@@ -519,7 +607,8 @@ macro_rules! equivalence_tests {
 }
 
 // rmp #108 acceptance: bulk and parallel ingestion give equal digests over
-// 20 seeds and K from 1 to 8: one test per generated dataset, so that each
+// 20 seeds and K from 1 to 8, datasets 3, 7, 11, 15 and 19 with one giant
+// connected component ([`dataset`]): one test per generated dataset, so that each
 // test stays under the framework's open-handle limit (`HANDLE_LIMIT`):
 // `FaultStorage` keeps every handle it opened until the end of the test,
 // and a test at the spill quota override 0 spills at every chance.
@@ -545,6 +634,55 @@ equivalence_tests!(
     bulk_and_parallel_ingestion_are_equal_on_dataset_18 = 18,
     bulk_and_parallel_ingestion_are_equal_on_dataset_19 = 19,
 );
+
+lpg_test! {
+    /// rmp #108: an edge batch whose commit fails with a serialization
+    /// conflict (25N11) is run again, and the graph still equals the bulk
+    /// path's. For each *K* from 1 to 8, before one batch of 4 edges
+    /// commits, another session commits `SET n.uid = n.uid` on a node that
+    /// is not an endpoint of the batch: a write into what the batch's
+    /// `MATCH` read, by scanning the nodes, and so a conflict at its
+    /// validation (TS-15), with no change to the graph's content. The
+    /// dataset has one giant component.
+    async fn an_edge_batch_that_fails_with_a_serialization_conflict_is_retried(ctx) {
+        ctx.env()
+            .suppress(Suppress::Cranky)
+            .suppress(Suppress::ExtremeCap);
+        let work = work_dir();
+        let mut rng = ctx.stream("dataset");
+        let (nodes, edges) = generate_giant(&mut rng);
+        let (conv, sources) = write_sources(&mut rng, &work.path().join("src"), &nodes, &edges);
+        let p = prepare(&work.path().join("cache"), &conv, &sources).expect("prepare");
+        let reports = work.path().join("reports");
+        std::fs::create_dir(&reports).expect("create the report directory");
+        let node_count = nodes.len() as i64;
+        // 4 edges have at most 8 endpoints; the graph has at least 9 nodes.
+        let opts = ParallelOptions {
+            batch: 4,
+            interference: Some(Arc::new(move |graph: &str, batch: &[EdgeRow]| {
+                let ends: Vec<&Value> = batch.iter().flat_map(|r| [&r.start.1, &r.end.1]).collect();
+                let uid = (0..node_count)
+                    .find(|u| !ends.contains(&&Value::Int(*u)))
+                    .expect("a node that is not an endpoint of the batch");
+                let mut params = Parameters::new();
+                params.insert("v".to_owned(), Value::Int(uid));
+                (format!("USE {graph} MATCH (n {{uid: $v}}) SET n.uid = n.uid"), params)
+            })),
+        };
+        let ks: Vec<usize> = (1..=MAX_INGEST_SESSIONS).collect();
+        let db = ctx.new_dataset_database(Tier::Quick).await;
+        let eq = check_equivalence(&db, &p, &ks, &opts, &reports, "the conflict dataset").await;
+        assert_eq!(eq.digest, expected(&nodes, &edges));
+        for (k, sum) in &eq.parallel {
+            assert!(sum.edge_retries >= 1, "K = {k}: no edge batch was retried: {sum:?}");
+        }
+        eprintln!(
+            "NOTE: edge retries per K {:?}",
+            eq.parallel.iter().map(|(k, s)| (*k, s.edge_retries)).collect::<Vec<_>>()
+        );
+        db.close().await.expect("close");
+    }
+}
 
 // ---------------------------------------------------------------------
 // The catalogue, the cache and the tiers.

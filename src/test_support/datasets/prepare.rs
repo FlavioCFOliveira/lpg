@@ -21,17 +21,18 @@
 //!   the first row of a key; a table without a key keeps every row
 //!   (parallel edges), sorted. The result does not depend on the order in
 //!   which the jobs finish.
-//! - **Partitions** ([`Prepared::partitions`]) for the parallel ingestion:
-//!   whole weakly connected components, packed into *K* parts, since the
-//!   importer connects an edge only to nodes of its own request (rmp #108
-//!   FINDING 1132).
+//! - **Node partitions** ([`Prepared::node_partitions`]) for the parallel
+//!   ingestion: the node rows split into *K* balanced, disjoint parts. The
+//!   edges are not partitioned into files: the importer connects an edge
+//!   only to nodes of its own request (rmp #108 FINDING 1132), so the
+//!   parallel path creates them by GQL once the nodes are committed
+//!   ([`super::ingest`]).
 //!
 //! The pool is `std::thread::scope` with an atomic job counter, the shape
 //! of Turso's simulator workers (Turso @ `1ce6968`, MIT) and of a Lucene
 //! test's indexing threads (`index/ThreadedIndexingAndSearchingTestCase`
 //! @ `3d903e3`, Apache-2.0); no crate is added.
 
-use std::collections::HashMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -323,7 +324,7 @@ fn check_tables(tables: &[Table]) -> Result<(), String> {
 /// The ID space of header field `field` of kind `kind` (`:ID`,
 /// `:START_ID`, `:END_ID`): `""` for the global space; `None` if the
 /// field is not of that kind.
-fn id_space<'a>(field: &'a str, kind: &str) -> Option<&'a str> {
+pub(super) fn id_space<'a>(field: &'a str, kind: &str) -> Option<&'a str> {
     let at = field.find(kind)?;
     let rest = &field[at + kind.len()..];
     if rest.is_empty() {
@@ -458,45 +459,14 @@ pub(crate) fn prepare_with(
     })
 }
 
-/// A union-find over node indexes with path halving; the smaller root
-/// becomes the parent.
-struct Components {
-    parent: Vec<usize>,
-}
-
-impl Components {
-    fn find(&mut self, mut x: usize) -> usize {
-        while self.parent[x] != x {
-            self.parent[x] = self.parent[self.parent[x]];
-            x = self.parent[x];
-        }
-        x
-    }
-
-    fn union(&mut self, a: usize, b: usize) {
-        let (a, b) = (self.find(a), self.find(b));
-        if a != b {
-            // The smaller root wins, so the roots do not depend on the
-            // order of the unions' arguments.
-            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-            self.parent[hi] = lo;
-        }
-    }
-}
-
 impl Prepared {
-    /// The merged files split into at most `k` parts of whole weakly
-    /// connected components, for `k` concurrent transactional imports
-    /// (TS-30 Datasets, Parallel path). The importer connects an edge only
-    /// to the nodes of its own request (TS-26, FR-IMP-005), so each part
-    /// holds its nodes and every edge between them. Components are placed
-    /// largest first, each into the part with the fewest rows so far (the
-    /// first such part on a tie); a part left empty is dropped, so fewer
-    /// than `k` parts come back when the graph has fewer components. An
-    /// edge whose endpoint is in no node file goes with its other
-    /// endpoint, or to the first part, where the import reports it as
-    /// either path would. Cached in `partitions-<k>` beside the merged
-    /// files.
+    /// The merged node rows split into at most `k` balanced, disjoint
+    /// parts, for `k` concurrent transactional node imports (TS-30
+    /// Datasets, Parallel path): the node rows of all node tables, in
+    /// table and row order, cut into `k` contiguous runs whose sizes
+    /// differ by at most one. A part holds no edge rows; an empty part is
+    /// dropped, so fewer than `k` parts come back when there are fewer
+    /// than `k` nodes. Cached in `nodes-<k>` beside the merged files.
     ///
     /// # Errors
     ///
@@ -505,10 +475,10 @@ impl Prepared {
     /// # Panics
     ///
     /// If `k` is 0.
-    pub(crate) fn partitions(&self, k: usize) -> Result<Vec<CsvSet>, String> {
+    pub(crate) fn node_partitions(&self, k: usize) -> Result<Vec<CsvSet>, String> {
         assert!(k > 0, "at least one partition");
-        let dir = self.merged.dir.join(format!("partitions-{k}"));
-        build_dir(&dir, |tmp| self.write_partitions(k, tmp))?;
+        let dir = self.merged.dir.join(format!("nodes-{k}"));
+        build_dir(&dir, |tmp| self.write_node_partitions(k, tmp))?;
         let mut out = Vec::new();
         for p in 0..k {
             let pdir = dir.join(format!("p{p}"));
@@ -522,115 +492,49 @@ impl Prepared {
         Ok(out)
     }
 
-    fn write_partitions(&self, k: usize, tmp: &Path) -> Result<(), String> {
-        // Every table's rows, from the merged files.
-        let mut rows: Vec<Vec<Vec<String>>> = Vec::with_capacity(self.tables.len());
+    fn write_node_partitions(&self, k: usize, tmp: &Path) -> Result<(), String> {
+        let is_nodes = |t: &Table| matches!(t.kind, TableKind::Nodes { .. });
+        let total: u64 = self
+            .tables
+            .iter()
+            .zip(&self.merged.rows)
+            .filter(|(t, _)| is_nodes(t))
+            .map(|(_, r)| r)
+            .sum();
+        // Row `i` of the node rows in table and row order goes to part
+        // `i * k / total`: contiguous runs of `total / k` or one more.
+        let part_of = |i: u64| -> usize {
+            usize::try_from(u128::from(i) * k as u128 / u128::from(total)).expect("below k")
+        };
+        let mut parts: Vec<Vec<Vec<Vec<String>>>> = vec![vec![Vec::new(); self.tables.len()]; k];
+        let mut at = 0u64;
         for (t, table) in self.tables.iter().enumerate() {
-            rows.push(if self.merged.rows[t] == 0 {
-                Vec::new()
-            } else {
-                read_csv(&self.merged.dir.join(format!("{}.csv", table.name)), true)?
-            });
-        }
-        // Node indexes by (ID space, ID), in table and row order.
-        let mut index: HashMap<(String, String), usize> = HashMap::new();
-        let mut node_of: Vec<Vec<usize>> = vec![Vec::new(); self.tables.len()];
-        for (t, table) in self.tables.iter().enumerate() {
-            if let TableKind::Nodes { .. } = table.kind {
-                let space = id_space(&table.header[0], ":ID")
-                    .expect("checked")
-                    .to_owned();
-                for r in &rows[t] {
-                    let n = index.len();
-                    let i = *index.entry((space.clone(), r[0].clone())).or_insert(n);
-                    node_of[t].push(i);
-                }
+            if !is_nodes(table) || self.merged.rows[t] == 0 {
+                continue;
+            }
+            for row in read_csv(&self.merged.dir.join(format!("{}.csv", table.name)), true)? {
+                parts[part_of(at)][t].push(row);
+                at += 1;
             }
         }
-        let mut c = Components {
-            parent: (0..index.len()).collect(),
-        };
-        // The endpoints of each edge, by table and row.
-        let mut ends: Vec<Vec<(Option<usize>, Option<usize>)>> =
-            vec![Vec::new(); self.tables.len()];
-        for (t, table) in self.tables.iter().enumerate() {
-            if let TableKind::Edges { .. } = table.kind {
-                let s = id_space(&table.header[0], ":START_ID")
-                    .expect("checked")
-                    .to_owned();
-                let e = id_space(&table.header[1], ":END_ID")
-                    .expect("checked")
-                    .to_owned();
-                for r in &rows[t] {
-                    let a = index.get(&(s.clone(), r[0].clone())).copied();
-                    let b = index.get(&(e.clone(), r[1].clone())).copied();
-                    if let (Some(a), Some(b)) = (a, b) {
-                        c.union(a, b);
-                    }
-                    ends[t].push((a, b));
-                }
+        for (p, tables) in parts.iter().enumerate() {
+            if tables.iter().all(Vec::is_empty) {
+                continue;
             }
-        }
-        // Component weights: its nodes and edges; edges without a known
-        // endpoint form the last group.
-        let orphan = index.len();
-        let mut weight: HashMap<usize, u64> = HashMap::new();
-        for root in (0..index.len()).map(|i| c.find(i)) {
-            *weight.entry(root).or_default() += 1;
-        }
-        let group = |c: &mut Components, (a, b): (Option<usize>, Option<usize>)| {
-            a.or(b).map_or(orphan, |x| c.find(x))
-        };
-        for &end in ends.iter().flatten() {
-            let g = group(&mut c, end);
-            *weight.entry(g).or_default() += 1;
-        }
-        let mut groups: Vec<(u64, usize)> = weight.into_iter().map(|(g, w)| (w, g)).collect();
-        groups.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        let mut load = vec![0u64; k];
-        let mut part_of: HashMap<usize, usize> = HashMap::new();
-        for (w, g) in groups {
-            let p = (0..k).min_by_key(|&p| (load[p], p)).expect("k > 0");
-            load[p] += w;
-            part_of.insert(g, p);
-        }
-        // Each part's files.
-        for p in 0..k {
-            let mut counts = Vec::with_capacity(self.tables.len());
             let pdir = tmp.join(format!("p{p}"));
-            let mut made = false;
-            for (t, table) in self.tables.iter().enumerate() {
-                let mine: Vec<&Vec<String>> = match table.kind {
-                    TableKind::Nodes { .. } => rows[t]
-                        .iter()
-                        .zip(&node_of[t])
-                        .filter(|&(_, &i)| part_of[&c.find(i)] == p)
-                        .map(|(r, _)| r)
-                        .collect(),
-                    TableKind::Edges { .. } => rows[t]
-                        .iter()
-                        .zip(&ends[t])
-                        .filter(|&(_, &end)| part_of[&group(&mut c, end)] == p)
-                        .map(|(r, _)| r)
-                        .collect(),
-                };
-                counts.push(mine.len() as u64);
-                if mine.is_empty() {
-                    continue;
+            std::fs::create_dir(&pdir).map_err(|e| io("create", &pdir, e))?;
+            for (t, rows) in tables.iter().enumerate() {
+                if !rows.is_empty() {
+                    let refs: Vec<&Vec<String>> = rows.iter().collect();
+                    write_csv(
+                        &pdir.join(format!("{}.csv", self.tables[t].name)),
+                        Some(&self.tables[t].header),
+                        &refs,
+                    )?;
                 }
-                if !made {
-                    std::fs::create_dir(&pdir).map_err(|e| io("create", &pdir, e))?;
-                    made = true;
-                }
-                write_csv(
-                    &pdir.join(format!("{}.csv", table.name)),
-                    Some(&table.header),
-                    &mine,
-                )?;
             }
-            if made {
-                write_rows(&pdir, &counts)?;
-            }
+            let counts: Vec<u64> = tables.iter().map(|r| r.len() as u64).collect();
+            write_rows(&pdir, &counts)?;
         }
         Ok(())
     }

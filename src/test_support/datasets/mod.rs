@@ -7,10 +7,11 @@
 //!   the cache `LPG_DATASETS_DIR`, filled by `.config/datasets.sh fetch`.
 //! - [`prepare`]: decompression and conversion to lpg's CSV import format
 //!   on a thread pool, one job per source file, cached by checksum, with a
-//!   deterministic merge; the partitions of the parallel path.
+//!   deterministic merge; the node partitions of the parallel path.
 //! - [`ingest`]: the bulk path (`ImportMode::FastLoad`), the parallel path
-//!   (*K* sessions, `ImportMode::Transactional`) and the equivalence
-//!   oracle ([`ingest::GraphDigest`]).
+//!   (*K* sessions: node parts by `ImportMode::Transactional` imports,
+//!   then edges by GQL batches) and the equivalence oracle
+//!   ([`ingest::GraphDigest`]).
 //!
 //! A dataset test is an `lpg_test!` of group `Datasets`: without
 //! `LPG_TEST_DATASETS` it prints `SKIPPED datasets`; with it but without

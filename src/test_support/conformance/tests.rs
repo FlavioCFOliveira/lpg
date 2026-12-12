@@ -89,5 +89,7 @@ random_io_errors!(checkpoints_under_random_io_errors, Workload::Checkpoint);
 random_io_errors!(an_index_build_under_random_io_errors, Workload::IndexBuild);
 random_io_errors!(a_backup_under_random_io_errors, Workload::Backup);
 random_io_errors!(an_import_under_random_io_errors, Workload::Import);
-// A known open defect (rmp #104 FINDING): see `Workload::ImportGraphMl`.
-random_io_errors!(group AwaitsFix; a_graphml_import_under_random_io_errors, Workload::ImportGraphMl);
+random_io_errors!(
+    a_graphml_import_under_random_io_errors,
+    Workload::ImportGraphMl
+);

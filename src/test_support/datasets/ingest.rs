@@ -3,37 +3,53 @@
 //!
 //! - **Bulk** ([`ingest_bulk`]): one [`ImportRequest`] with
 //!   [`ImportMode::FastLoad`] into an empty graph (TS-26 steps 1 to 7).
-//! - **Parallel** ([`ingest_parallel`]): *K* sessions import the parts of
-//!   [`Prepared::partitions`] at once, each by one
-//!   [`ImportMode::Transactional`] request, and import a part again after
-//!   a serialization failure (25N11) or a deadlock (50N05), the two
-//!   errors that abort a transaction for its concurrency alone (TS-15).
-//!   The importer reads a request's node files before its edge files, so
-//!   each edge's nodes exist when it is read.
+//! - **Parallel** ([`ingest_parallel`]): two phases (rmp #108 DECISION
+//!   1170). **Nodes:** *K* sessions import the balanced, disjoint node
+//!   parts of [`Prepared::node_partitions`] at once, each by one
+//!   [`ImportMode::Transactional`] request. **Edges:** once every node
+//!   part has committed, *K* sessions create the edges at once, each its
+//!   balanced share, in batches of `batch` edges, each one statement
+//!   `MATCH (a0 {key: $s0}), (b0 {key: $e0}), … INSERT (a0)-[:T0 {…}]->(b0), …`
+//!   in one serializable transaction, which finds the endpoints by their
+//!   key property. One statement per batch, not per edge, keeps the
+//!   statements few: a test run that spills at every chance opens files
+//!   for each statement (rmp #108 FINDING). The importer
+//!   connects an edge only to nodes of its own request (FR-IMP-005,
+//!   FINDING 1132), so edges cannot be split across import requests. A
+//!   node import or an edge batch is run again after a serialization
+//!   failure (25N11) or a deadlock (50N05), the two errors that abort a
+//!   transaction for its concurrency alone (TS-15). The edge rows are read
+//!   by the importer's own CSV reader (`ops::bulk::csv::read_file` and
+//!   `edge_record`), so their identifiers and properties are typed as the
+//!   bulk path types them.
 //! - **Oracle** ([`GraphDigest`]): node and edge counts, per label and per
 //!   type, and a digest of every element's content in sorted order, which
 //!   does not depend on element identifiers. Lucene compares two indexes
 //!   element by element the same way (`LuceneTestCase.assertReaderEquals`
 //!   @ `3d903e3`, Apache-2.0).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::super::r#gen::names::quote;
 use super::super::random::{fmix64, murmur3};
 use super::super::{OWNER, TestContext};
 use super::catalogue::Tier;
-use super::prepare::{CsvSet, Prepared, TableKind};
+use super::prepare::{CsvSet, Prepared, Table, TableKind, id_space};
 use crate::error::Error;
+use crate::ops::bulk::csv::{Opts, edge_record, read_file};
 use crate::ops::bulk::export::{each_edge, each_node};
-use crate::ops::bulk::{ImportMode, ImportRequest, ImportSummary, InputFile};
+use crate::ops::bulk::{IdType, ImportMode, ImportRequest, ImportSummary, InputFile};
 use crate::storage::engine::Engine;
 use crate::tx::Isolation;
 use crate::types::Value;
 use crate::types::lexical::{NoContents, annotated};
-use crate::{Database, Parameters, Session};
+use crate::{Database, Parameters, Session, Transaction, TransactionOptions};
 
-/// How many times a part is imported again after a concurrency abort
-/// before the parallel path fails: far above what *K* ≤ 8 sessions need,
+/// How many times a node part or an edge batch is run again after a
+/// concurrency abort before the parallel path fails: far above what *K* ≤ 8 sessions need,
 /// so only a livelock reaches it.
 pub(crate) const MAX_RETRIES: u32 = 100;
 
@@ -100,12 +116,16 @@ pub(crate) async fn ingest_bulk(
 /// What the parallel path did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ParallelSummary {
-    /// The parts imported, at most *K*.
+    /// The node parts imported, at most *K*.
     pub(crate) parts: usize,
     pub(crate) nodes: u64,
     pub(crate) edges: u64,
-    /// Imports run again after a concurrency abort.
-    pub(crate) retries: u64,
+    /// Node imports run again after a concurrency abort.
+    pub(crate) node_retries: u64,
+    /// Edge batches run again after a concurrency abort.
+    pub(crate) edge_retries: u64,
+    /// The edges each of the *K* edge sessions created.
+    pub(crate) session_edges: Vec<u64>,
 }
 
 /// Whether `e` aborted a transaction for its concurrency alone (TS-15): a
@@ -114,29 +134,309 @@ fn concurrency_abort(e: &Error) -> bool {
     matches!(e.code(), "25N11" | "50N05")
 }
 
-/// Imports the parts `parts` of `p` into the graph at `graph` of `db`,
-/// each by its own session and one transactional request, all at once
-/// (TS-30 Datasets, Parallel path).
+/// How the edge statements find a node of one ID space: by its key
+/// property (the name of its `key:ID(Space)` column) and, when every node
+/// table of the space gives one, a label.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct NodeKey {
+    pub(crate) property: String,
+    pub(crate) label: Option<String>,
+}
+
+/// The [`NodeKey`] of each ID space of `tables`: the property of its
+/// `:ID` column and the first label, in sorted order, that every node
+/// table of the space gives by its file.
 ///
 /// # Errors
 ///
-/// The first import error other than a concurrency abort, or a part that
-/// still aborts after [`MAX_RETRIES`] tries.
+/// A message if a node table's `:ID` column names no property, or if two
+/// ID spaces have the same key: the edge statements could not tell their
+/// nodes apart.
+pub(crate) fn node_keys(tables: &[Table]) -> Result<BTreeMap<String, NodeKey>, String> {
+    let mut by_space: BTreeMap<String, (String, Option<BTreeSet<String>>)> = BTreeMap::new();
+    for t in tables {
+        let TableKind::Nodes { labels } = &t.kind else {
+            continue;
+        };
+        let field = &t.header[0];
+        let space = id_space(field, ":ID").expect("checked by the preparation");
+        let property = &field[..field.find(":ID").expect("an :ID field")];
+        if property.is_empty() {
+            return Err(format!(
+                "table {}: the parallel path finds nodes by their key, so its :ID column must name a property",
+                t.name
+            ));
+        }
+        let labels: BTreeSet<String> = labels.iter().cloned().collect();
+        let entry = by_space
+            .entry(space.to_owned())
+            .or_insert_with(|| (property.to_owned(), None));
+        if entry.0 != property {
+            return Err(format!(
+                "ID space {space:?} has the key properties {:?} and {property:?}",
+                entry.0
+            ));
+        }
+        entry.1 = Some(match entry.1.take() {
+            None => labels,
+            Some(common) => common.intersection(&labels).cloned().collect(),
+        });
+    }
+    let keys: BTreeMap<String, NodeKey> = by_space
+        .into_iter()
+        .map(|(space, (property, labels))| {
+            let label = labels.and_then(|l| l.into_iter().next());
+            (space, NodeKey { property, label })
+        })
+        .collect();
+    let mut seen = BTreeSet::new();
+    for (space, key) in &keys {
+        if !seen.insert(key) {
+            return Err(format!(
+                "ID space {space:?} has the key {key:?} of another space: the edge statements cannot tell their nodes apart"
+            ));
+        }
+    }
+    Ok(keys)
+}
+
+/// One edge of the parallel path: its endpoints by key and its content.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct EdgeRow {
+    pub(crate) start: (NodeKey, Value),
+    pub(crate) end: (NodeKey, Value),
+    pub(crate) ty: String,
+    pub(crate) props: Vec<(String, Value)>,
+}
+
+/// The pattern of a node with key `key` and the key value parameter
+/// `param`, bound to `var`.
+fn node_pattern(var: &str, key: &NodeKey, param: &str) -> String {
+    let label = key
+        .label
+        .as_deref()
+        .map(quote)
+        .map_or(String::new(), |l| format!(":{l}"));
+    format!("({var}{label} {{{}: ${param}}})", quote(&key.property))
+}
+
+/// The edges of `p`'s merged edge files, in table and row order, read and
+/// typed by the importer's own reader with the delimiters and identifier
+/// type of the import request.
+///
+/// # Errors
+///
+/// A message for a file that cannot be read, an invalid record, an
+/// endpoint in an ID space without node table, or the errors of
+/// [`node_keys`].
+pub(crate) fn edge_rows(p: &Prepared) -> Result<Vec<EdgeRow>, String> {
+    let keys = node_keys(&p.tables)?;
+    let req = request(
+        p,
+        &p.merged,
+        "/",
+        ImportMode::Transactional,
+        Path::new("."),
+        "-",
+    );
+    let opts = Opts {
+        array: char::from(req.array_delimiter),
+        ids: req.id_type,
+    };
+    let mut out = Vec::new();
+    for file in &req.edges {
+        let path = req.location.join(&file.name);
+        let name: Arc<str> = Arc::from(file.name.as_str());
+        let reader =
+            std::fs::File::open(&path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let mut records = Vec::new();
+        read_file(
+            std::io::BufReader::new(reader),
+            &name,
+            req.delimiter,
+            &mut |fields, line, item| {
+                records.push(
+                    item.and_then(|values| edge_record(file, &name, fields, line, &values, opts)),
+                );
+                Ok(())
+            },
+        )
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+        let end = |(space, id): &(String, String)| -> Result<(NodeKey, Value), String> {
+            let key = keys.get(space).ok_or_else(|| {
+                format!("{}: ID space {space:?} has no node table", path.display())
+            })?;
+            let value = match req.id_type {
+                IdType::String => Value::string(id),
+                // The reader gives an integer identifier in decimal form.
+                IdType::Integer => Value::Int(id.parse().expect("a decimal integer")),
+            };
+            Ok((key.clone(), value))
+        };
+        for record in records {
+            let e = record.map_err(|i| format!("{}: {:?}: {}", path.display(), i.pos, i.error))?;
+            out.push(EdgeRow {
+                start: end(&e.start)?,
+                end: end(&e.end)?,
+                ty: e.ty,
+                props: e.props,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// The one statement that creates the edges `rows` in the graph at
+/// `graph`: a `MATCH` of both endpoints of every edge by key, then one
+/// `INSERT` of every edge. Each key matches one node, so the `MATCH` has
+/// one row; an endpoint that matches no node leaves it without a row and
+/// the batch creates nothing, which the equivalence check reports.
+#[must_use]
+pub(crate) fn batch_statement(graph: &str, rows: &[EdgeRow]) -> (String, Parameters) {
+    let mut params = Parameters::new();
+    let (mut nodes, mut edges) = (Vec::new(), Vec::new());
+    for (i, r) in rows.iter().enumerate() {
+        nodes.push(node_pattern(&format!("a{i}"), &r.start.0, &format!("s{i}")));
+        nodes.push(node_pattern(&format!("b{i}"), &r.end.0, &format!("e{i}")));
+        params.insert(format!("s{i}"), r.start.1.clone());
+        params.insert(format!("e{i}"), r.end.1.clone());
+        let mut props = Vec::with_capacity(r.props.len());
+        for (j, (k, v)) in r.props.iter().enumerate() {
+            props.push(format!("{}: $p{i}_{j}", quote(k)));
+            params.insert(format!("p{i}_{j}"), v.clone());
+        }
+        let props = if props.is_empty() {
+            String::new()
+        } else {
+            format!(" {{{}}}", props.join(", "))
+        };
+        edges.push(format!("(a{i})-[:{}{props}]->(b{i})", quote(&r.ty)));
+    }
+    let gql = format!(
+        "USE {graph} MATCH {} INSERT {}",
+        nodes.join(", "),
+        edges.join(", ")
+    );
+    (gql, params)
+}
+
+/// A test hook of the parallel path: given the graph and an edge batch,
+/// a statement that another session runs and commits after the batch's
+/// statements and before its commit, once per [`ingest_parallel`] call.
+/// A write the batch has read makes its commit fail with 25N11, which
+/// proves the retry of a batch.
+pub(crate) type Interference = dyn Fn(&str, &[EdgeRow]) -> (String, Parameters) + Send + Sync;
+
+/// The options of [`ingest_parallel`].
+#[derive(Clone)]
+pub(crate) struct ParallelOptions {
+    /// The edges per batch: one statement in one transaction; at least 1.
+    pub(crate) batch: usize,
+    pub(crate) interference: Option<Arc<Interference>>,
+}
+
+/// Creates the edges `batch` in the graph at `graph` by one statement in
+/// one serializable transaction of `s`, with the interference
+/// `interfere` by session `other` before its commit if given; returns the
+/// edges it created.
+async fn edge_batch(
+    s: &Session,
+    graph: &str,
+    batch: &[EdgeRow],
+    interfere: Option<(&Session, &Interference)>,
+) -> Result<u64, Error> {
+    let tx = s.begin(TransactionOptions::default()).await?;
+    let (gql, params) = batch_statement(graph, batch);
+    let created = match created_by(&tx, &gql, params).await {
+        Ok(n) => n,
+        Err(e) => {
+            let _ = tx.rollback().await;
+            return Err(e);
+        }
+    };
+    if let Some((other, f)) = interfere {
+        let (gql, params) = f(graph, batch);
+        let mut st = other
+            .execute(&gql, params)
+            .await
+            .unwrap_or_else(|e| panic!("the interference {gql}: {e}"));
+        while st
+            .next()
+            .await
+            .unwrap_or_else(|e| panic!("the interference {gql}: {e}"))
+            .is_some()
+        {}
+    }
+    tx.commit().await?;
+    Ok(created)
+}
+
+/// Runs `gql` with `params` in `tx` and reads it to the end; returns the
+/// edges it created.
+async fn created_by(tx: &Transaction, gql: &str, params: Parameters) -> Result<u64, Error> {
+    let mut st = tx.execute(gql, params).await?;
+    while st.next().await?.is_some() {}
+    Ok(st.summary().map_or(0, |s| s.counters.edges_created))
+}
+
+/// Runs `attempt` until it succeeds, again after each concurrency abort,
+/// at most [`MAX_RETRIES`] times more; returns its result and the number
+/// of retries.
+async fn retrying<T, F: Future<Output = Result<T, Error>>>(
+    mut attempt: impl FnMut(u32) -> F,
+) -> Result<(T, u64), Error> {
+    let mut retries = 0u64;
+    for n in 0..=MAX_RETRIES {
+        match attempt(n).await {
+            Ok(v) => return Ok((v, retries)),
+            Err(e) if concurrency_abort(&e) && n < MAX_RETRIES => retries += 1,
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!("the last attempt returns")
+}
+
+/// The `i`-th of `k` balanced contiguous runs of `0..n`.
+fn share(n: usize, k: usize, i: usize) -> std::ops::Range<usize> {
+    n * i / k..n * (i + 1) / k
+}
+
+/// Loads `p` into the graph at `graph` of `db` by the parallel path with
+/// `k` sessions (TS-30 Datasets, Parallel path; module documentation):
+/// the node parts by concurrent transactional imports, then the edges by
+/// concurrent GQL batches.
+///
+/// # Errors
+///
+/// The first error other than a concurrency abort, or a node part or an
+/// edge batch that still aborts after [`MAX_RETRIES`] retries; 50N00 for
+/// a node partition or an edge file that cannot be read.
+///
+/// # Panics
+///
+/// If `k` or `opts.batch` is 0, or the interference fails.
 pub(crate) async fn ingest_parallel(
     db: &Database,
     p: &Prepared,
-    parts: &[CsvSet],
+    k: usize,
     graph: &str,
     reports: &Path,
+    opts: &ParallelOptions,
 ) -> Result<ParallelSummary, Error> {
+    assert!(
+        k > 0 && opts.batch > 0,
+        "K and the batch size are at least 1"
+    );
+    let failed = |e: String| crate::api::internal(&e);
+    // Nodes: one transactional import per part, all at once.
+    let parts = p.node_partitions(k).map_err(failed)?;
     let mut set = tokio::task::JoinSet::new();
     for (i, part) in parts.iter().enumerate() {
         let s = db.session(OWNER, None, None).await?;
         let (p, part, graph) = (p.clone(), part.clone(), graph.to_owned());
         let reports = reports.to_path_buf();
         set.spawn(async move {
-            let mut retries = 0u64;
-            for attempt in 0..=MAX_RETRIES {
+            retrying(|attempt| {
                 let report = format!("parallel-{}-p{i}-a{attempt}.jsonl", graph.replace('/', "_"));
                 let req = request(
                     &p,
@@ -146,13 +446,10 @@ pub(crate) async fn ingest_parallel(
                     &reports,
                     &report,
                 );
-                match s.import(req).await {
-                    Ok(sum) => return Ok((sum, retries)),
-                    Err(e) if concurrency_abort(&e) && attempt < MAX_RETRIES => retries += 1,
-                    Err(e) => return Err(e),
-                }
-            }
-            unreachable!("the last attempt returns")
+                let s = s.clone();
+                async move { s.import(req).await }
+            })
+            .await
         });
     }
     let mut out = ParallelSummary {
@@ -165,7 +462,56 @@ pub(crate) async fn ingest_parallel(
             Ok((sum, retries)) => {
                 out.nodes += sum.nodes;
                 out.edges += sum.edges;
-                out.retries += retries;
+                out.node_retries += retries;
+            }
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    if let Some(e) = first_error {
+        return Err(e);
+    }
+
+    // Edges: k balanced shares, each by its own session in batches.
+    let rows = Arc::new(edge_rows(p).map_err(failed)?);
+    let fired = Arc::new(AtomicBool::new(false));
+    let other = match opts.interference {
+        Some(_) => Some(db.session(OWNER, None, None).await?),
+        None => None,
+    };
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..k {
+        let s = db.session(OWNER, None, None).await?;
+        let (rows, graph, fired) = (rows.clone(), graph.to_owned(), fired.clone());
+        let (batch, interference, other) = (opts.batch, opts.interference.clone(), other.clone());
+        set.spawn(async move {
+            let mine = &rows[share(rows.len(), k, i)];
+            let (mut created, mut retries) = (0u64, 0u64);
+            for chunk in mine.chunks(batch) {
+                let (n, r) = retrying(|_| {
+                    let interfere = match (&other, &interference) {
+                        (Some(o), Some(f)) if !fired.swap(true, Ordering::Relaxed) => {
+                            Some((o, &**f))
+                        }
+                        _ => None,
+                    };
+                    edge_batch(&s, &graph, chunk, interfere)
+                })
+                .await?;
+                created += n;
+                retries += r;
+            }
+            Ok::<_, Error>((i, created, retries))
+        });
+    }
+    out.session_edges = vec![0; k];
+    while let Some(joined) = set.join_next().await {
+        match joined.expect("an edge task does not panic") {
+            Ok((i, created, retries)) => {
+                out.edges += created;
+                out.session_edges[i] = created;
+                out.edge_retries += retries;
             }
             Err(e) => {
                 first_error.get_or_insert(e);
@@ -344,9 +690,10 @@ pub(crate) struct Equivalence {
 }
 
 /// Loads `p` into `db` by the bulk path into `/public/lpg`, then by the
-/// parallel path with each *K* of `ks` into its own new graph
+/// parallel path with each *K* of `ks` and `opts` into its own new graph
 /// `/public/k<K>`, and checks that every graph has the bulk graph's
-/// digest (TS-30 Datasets, Equivalence oracle). The import reports go to
+/// digest (TS-30 Datasets, Equivalence oracle), and that each of the *K*
+/// edge sessions created an edge when there are at least *K* edges. The import reports go to
 /// `reports`. The database directory's space is measured after each
 /// ingestion. `what` names the dataset in the failure messages.
 ///
@@ -357,6 +704,7 @@ pub(crate) async fn check_equivalence(
     db: &Database,
     p: &Prepared,
     ks: &[usize],
+    opts: &ParallelOptions,
     reports: &Path,
     what: &str,
 ) -> Equivalence {
@@ -377,10 +725,7 @@ pub(crate) async fn check_equivalence(
     for &k in ks {
         let graph = format!("/public/k{k}");
         run(&s, &format!("CREATE GRAPH {graph} ANY")).await;
-        let parts = p
-            .partitions(k)
-            .unwrap_or_else(|e| panic!("{what}: partitions for K = {k}: {e}"));
-        let sum = ingest_parallel(db, p, &parts, &graph, reports)
+        let sum = ingest_parallel(db, p, k, &graph, reports, opts)
             .await
             .unwrap_or_else(|e| panic!("{what}: the parallel path with K = {k}: {e}"));
         let got = GraphDigest::of_graph(&engine, &graph);
@@ -393,6 +738,13 @@ pub(crate) async fn check_equivalence(
             (digest.nodes, digest.edges),
             "{what}: the parallel path's summary with K = {k}"
         );
+        if digest.edges >= k as u64 {
+            assert!(
+                sum.session_edges.iter().all(|&n| n > 0),
+                "{what}: with K = {k} an edge session created no edge: {:?}",
+                sum.session_edges
+            );
+        }
         peak = peak.max(space_used(&location));
         parallel.push((k, sum));
     }
