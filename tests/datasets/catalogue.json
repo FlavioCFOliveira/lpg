@@ -512,22 +512,22 @@
       "dataset": "snb",
       "tier": "quick",
       "url": "https://datasets.ldbcouncil.org/snb-interactive-v1/social_network-sf0.1-CsvComposite-LongDateFormatter.tar.zst",
-      "checksum": "sha256:pending",
+      "checksum": "sha256:208a02f92f61ab3c9433c6a7c1ca7f9e10eeddffa12f3514405d5c6e0b9c2e95",
       "size": 18359718,
       "licence": "unstated: local tests only, never redistributed (sprint 9 DECISION 99)",
       "source": "https://ldbcouncil.org/benchmarks/snb/datasets/",
-      "verified": "2026-12-11: size from the HTTP Content-Length; SHA-256 pending its first verified fetch (rmp #110, #111)"
+      "verified": "2026-12-12: size from the HTTP Content-Length; SHA-256 at the first fetch, its MD5 equal to the server's single-part ETag (rmp #110 NOTE 1235)"
     },
     {
       "name": "validation_params-interactive-v1.0.0-sf0.1-to-sf10.tar.zst",
       "dataset": "snb",
       "tier": "quick",
       "url": "https://datasets.ldbcouncil.org/interactive-v1/validation_params-interactive-v1.0.0-sf0.1-to-sf10.tar.zst",
-      "checksum": "sha256:pending",
+      "checksum": "sha256:1fc17c19426c2ea04e4b2119b28a8813323b8d0b4f7a6731bb7b8445dd9cf707",
       "size": 204910419,
       "licence": "unstated: local tests only, never redistributed (sprint 9 DECISION 99)",
       "source": "https://github.com/ldbc/ldbc_snb_interactive_v1_impls/blob/main/README.md#validation-parameters",
-      "verified": "2026-12-11: size from the HTTP Content-Length; SHA-256 pending its first verified fetch (rmp #110, #111)"
+      "verified": "2026-12-12: size from the HTTP Content-Length; SHA-256 at the first fetch (no published digest; multipart ETag); the archive decodes without error by zstd -t (its frames carry no content checksum) and its 138 474 SF0.1 lines parse as JSON (rmp #110)"
     },
     {
       "name": "social_network-sf1-CsvComposite-LongDateFormatter.tar.zst",

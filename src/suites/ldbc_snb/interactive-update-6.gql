@@ -1,0 +1,27 @@
+/*
+ * LDBC SNB Interactive v1 interactive-update-6 (IU6: Add post) in lpg GQL (rmp #110).
+ * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
+ * cypher/queries/interactive-update-6.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
+ * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * STATUS: translated
+ * The source's `UNWIND $tagIds` (GQ10, GV50) is `interactive-update-6-add-post-tags.gql`, run
+ * once per element by the replay in the same transaction (R-LDBCI PostgreSQL
+ * `postgres/queries/interactive-update-6-add-post-tags.sql`). The source has no aggregation before it, so
+ * every element runs.
+ * The labels `:Post:Message` are `:Post&Message` (GQL label set). A NULL
+ * property value is not stored, as in Neo4j (`src/query/exec/write.rs`).
+ * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
+ * written `-[:T]->` with its endpoints swapped (G043 is not supported);
+ * `-[:KNOWS]-` is `-[:KNOWS]->` over the reciprocal KNOWS edges of the
+ * converter; `toInteger(x.id)` is `x.id` (ids are INT64, `--id-type=INTEGER`);
+ * sort keys are result columns (GQ14).
+ */
+MATCH (author:Person {id: $authorPersonId}), (country:Country {id: $countryId}),
+      (forum:Forum {id: $forumId})
+INSERT (p:Post&Message {id: $postId, creationDate: $creationDate, locationIP: $locationIP,
+                        browserUsed: $browserUsed, language: $language,
+                        content: CASE $content WHEN '' THEN NULL ELSE $content END,
+                        imageFile: CASE $imageFile WHEN '' THEN NULL ELSE $imageFile END,
+                        length: $length})-[:HAS_CREATOR]->(author),
+       (forum)-[:CONTAINER_OF]->(p),
+       (p)-[:IS_LOCATED_IN]->(country)

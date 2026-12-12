@@ -1,0 +1,13 @@
+/*
+ * LDBC SNB Interactive v1 interactive-complex-14 (IC14: Trusted connection paths) in lpg GQL (rmp #110).
+ * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
+ * cypher/queries/interactive-complex-14.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
+ * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * STATUS: not-expressible
+ * Not expressible in lpg's supported GQL: `allShortestPaths` (G005 with G017),
+ * `[:KNOWS*0..]` (G036 with G061), `nodes(path)`, `relationships(path)`
+ * (GF04), list comprehensions, `reduce` and pattern comprehensions over the
+ * paths (list values, GV50), `collect` (GF10) and `UNWIND` (FOR, GQ10) are not
+ * supported. A routine of all shortest paths returns each path as a list of
+ * node ids, and lpg's GQL cannot iterate a list (GQ10).
+ */

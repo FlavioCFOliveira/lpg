@@ -1,0 +1,48 @@
+/*
+ * LDBC SNB Interactive v1 interactive-complex-3 (IC3: Friends and friends of friends that have been to given countries) in lpg GQL (rmp #110).
+ * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
+ * cypher/queries/interactive-complex-3.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
+ * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * STATUS: translated-limit 20
+ * The source's final `LIMIT 20` is not GQL that lpg supports (GQ13); the
+ * replay keeps the first 20 rows of this fully ordered result (rmp #110,
+ * coordinator DECISION 1237).
+ * `-[:KNOWS*1..2]-(friend)` with `NOT person = friend` is the set of persons
+ * one or two KNOWS hops away (quantified paths, G035, G036, are not
+ * supported): `friend` is a KNOWS neighbour of `y`, where `y` is the person
+ * or one of its neighbours `a`. A friend appears once per such `(a, y)`, so
+ * the result is made of distinct values (`DISTINCT`, `COUNT(DISTINCT …)`),
+ * as the source's `WITH DISTINCT friend` makes it. Two EXISTS per person
+ * (one and two hops) give the same set but cost 0.4 s per read on SF0.1, and
+ * EXISTS per message 80 s (IC9, measured 2026-12-12, rmp #110).
+ * `NOT city IN cities` (the cities of country X and Y) is: the friend's city
+ * is part of neither country. `xCount > 0 AND yCount > 0` is two EXISTS per
+ * friend, so that no HAVING and no NEXT (GQ20) is needed; the counts are
+ * distinct messages (a message is in X or in Y, so `xyCount` is their
+ * sum). The source's `LIMIT 1` after
+ * the country lookup only matters if two countries share a name; LDBC
+ * country names are unique (checked on every run by `ldbc_snb_tests`).
+ * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
+ * written `-[:T]->` with its endpoints swapped (G043 is not supported);
+ * `-[:KNOWS]-` is `-[:KNOWS]->` over the reciprocal KNOWS edges of the
+ * converter; `toInteger(x.id)` is `x.id` (ids are INT64, `--id-type=INTEGER`);
+ * sort keys are result columns (GQ14).
+ */
+MATCH (person:Person {id: $personId})-[:KNOWS]->(a:Person), (y:Person)-[:KNOWS]->(friend:Person)
+WHERE (y = person OR y = a) AND friend <> person
+MATCH (countryX:Country {name: $countryXName}), (countryY:Country {name: $countryYName}),
+      (friend)-[:IS_LOCATED_IN]->(:City)-[:IS_PART_OF]->(home:Country)
+WHERE home <> countryX AND home <> countryY
+  AND EXISTS { MATCH (mx:Message)-[:HAS_CREATOR]->(friend), (mx)-[:IS_LOCATED_IN]->(countryX)
+               WHERE mx.creationDate >= $startDate AND mx.creationDate < $endDate }
+  AND EXISTS { MATCH (my:Message)-[:HAS_CREATOR]->(friend), (my)-[:IS_LOCATED_IN]->(countryY)
+               WHERE my.creationDate >= $startDate AND my.creationDate < $endDate }
+MATCH (message:Message)-[:HAS_CREATOR]->(friend), (message)-[:IS_LOCATED_IN]->(country:Country)
+WHERE (country = countryX OR country = countryY)
+  AND message.creationDate >= $startDate AND message.creationDate < $endDate
+RETURN friend.id AS friendId, friend.firstName AS friendFirstName,
+       friend.lastName AS friendLastName,
+       COUNT(DISTINCT CASE WHEN country = countryX THEN message ELSE NULL END) AS xCount,
+       COUNT(DISTINCT CASE WHEN country = countryY THEN message ELSE NULL END) AS yCount,
+       COUNT(DISTINCT message) AS xyCount
+ORDER BY xyCount DESC, friendId ASC

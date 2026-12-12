@@ -1,0 +1,23 @@
+/*
+ * LDBC SNB Interactive v1 interactive-short-7 (IS7: Replies of a message) in lpg GQL (rmp #110).
+ * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
+ * cypher/queries/interactive-short-7.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
+ * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * STATUS: translated
+ * The source's `OPTIONAL MATCH (m)-[:HAS_CREATOR]->(a:Person)-[r:KNOWS]-(p)`
+ * and `CASE r WHEN null THEN false ELSE true END` are one EXISTS: a message has
+ * one creator and two persons at most one KNOWS pair, so the optional match
+ * adds no row.
+ * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
+ * written `-[:T]->` with its endpoints swapped (G043 is not supported);
+ * `-[:KNOWS]-` is `-[:KNOWS]->` over the reciprocal KNOWS edges of the
+ * converter; `toInteger(x.id)` is `x.id` (ids are INT64, `--id-type=INTEGER`);
+ * sort keys are result columns (GQ14).
+ */
+MATCH (c:Comment)-[:REPLY_OF]->(m:Message {id: $messageId}), (c)-[:HAS_CREATOR]->(p:Person)
+RETURN c.id AS commentId, c.content AS commentContent, c.creationDate AS commentCreationDate,
+       p.id AS replyAuthorId, p.firstName AS replyAuthorFirstName,
+       p.lastName AS replyAuthorLastName,
+       EXISTS { MATCH (m)-[:HAS_CREATOR]->(a:Person)-[:KNOWS]->(p) }
+         AS replyAuthorKnowsOriginalMessageAuthor
+ORDER BY commentCreationDate DESC, replyAuthorId ASC

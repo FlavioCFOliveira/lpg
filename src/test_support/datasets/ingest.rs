@@ -941,7 +941,9 @@ pub(crate) async fn check_equivalence(
     let bulk = ingest_bulk(&s, p, "/public/lpg", reports)
         .await
         .unwrap_or_else(|e| panic!("{what}: the bulk path: {e}"));
+    eprintln!("NOTE: {what}: bulk path loaded");
     let digest = GraphDigest::of_graph(&engine, "/public/lpg");
+    eprintln!("NOTE: {what}: bulk graph digested");
     assert_eq!(
         (bulk.nodes, bulk.edges, bulk.invalid),
         (digest.nodes, digest.edges, 0),

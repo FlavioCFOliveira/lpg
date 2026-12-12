@@ -1,0 +1,18 @@
+/*
+ * LDBC SNB Interactive v1 interactive-complex-10 (IC10: Friend recommendation) in lpg GQL (rmp #110).
+ * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
+ * cypher/queries/interactive-complex-10.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
+ * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * STATUS: not-expressible
+ * Not expressible in lpg's supported GQL:
+ * * `datetime({epochMillis: friend.birthday})` and its `.month` and `.day`:
+ *   lpg's GQL has no conversion from epoch milliseconds to a temporal value
+ *   (`src/query/functions.rs` `temporal_record` accepts year to nanosecond and
+ *   timezone fields only) and no component extraction of a temporal value;
+ *   computing month and day from the milliseconds by integer arithmetic needs
+ *   each intermediate value repeated, since LET (GQ09) and NEXT (GQ20) are not
+ *   supported;
+ * * `LIMIT 10` (GQ13).
+ * The rest is expressible (two KNOWS hops, NOT EXISTS, COUNT DISTINCT over a
+ * CASE with EXISTS).
+ */

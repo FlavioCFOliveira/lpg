@@ -1,0 +1,34 @@
+/*
+ * LDBC SNB Interactive v1 interactive-complex-5 (IC5: New groups) in lpg GQL (rmp #110).
+ * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
+ * cypher/queries/interactive-complex-5.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
+ * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * STATUS: translated-limit 20
+ * The source's final `LIMIT 20` is not GQL that lpg supports (GQ13); the
+ * replay keeps the first 20 rows of this fully ordered result (rmp #110,
+ * coordinator DECISION 1237).
+ * `-[:KNOWS*1..2]-(friend)` with `NOT person = friend` is the set of persons
+ * one or two KNOWS hops away (quantified paths, G035, G036, are not
+ * supported): `friend` is a KNOWS neighbour of `y`, where `y` is the person
+ * or one of its neighbours `a`. A friend appears once per such `(a, y)`, so
+ * the result is made of distinct values (`DISTINCT`, `COUNT(DISTINCT …)`),
+ * as the source's `WITH DISTINCT friend` makes it. Two EXISTS per person
+ * (one and two hops) give the same set but cost 0.4 s per read on SF0.1, and
+ * EXISTS per message 80 s (IC9, measured 2026-12-12, rmp #110).
+ * The source's `collect(friend)` per forum and `friend IN friends` is the
+ * OPTIONAL MATCH from each (forum, friend) row; the distinct posts are
+ * counted (a post has one creator). `forumId` is the source's sort key `forum.id`;
+ * the replay does not compare it.
+ * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
+ * written `-[:T]->` with its endpoints swapped (G043 is not supported);
+ * `-[:KNOWS]-` is `-[:KNOWS]->` over the reciprocal KNOWS edges of the
+ * converter; `toInteger(x.id)` is `x.id` (ids are INT64, `--id-type=INTEGER`);
+ * sort keys are result columns (GQ14).
+ */
+MATCH (person:Person {id: $personId})-[:KNOWS]->(a:Person), (y:Person)-[:KNOWS]->(friend:Person)
+WHERE (y = person OR y = a) AND friend <> person
+MATCH (forum:Forum)-[membership:HAS_MEMBER]->(friend)
+WHERE membership.joinDate > $minDate
+OPTIONAL MATCH (forum)-[:CONTAINER_OF]->(post:Post)-[:HAS_CREATOR]->(friend)
+RETURN forum.title AS forumName, COUNT(DISTINCT post) AS postCount, forum.id AS forumId
+ORDER BY postCount DESC, forumId ASC

@@ -1,0 +1,27 @@
+/*
+ * LDBC SNB Interactive v1 interactive-complex-4 (IC4: New topics) in lpg GQL (rmp #110).
+ * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
+ * cypher/queries/interactive-complex-4.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
+ * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * STATUS: translated-limit 10
+ * The source's final `LIMIT 10` is not GQL that lpg supports (GQ13); the
+ * replay keeps the first 10 rows of this fully ordered result (rmp #110,
+ * coordinator DECISION 1237).
+ * `postCount > 0 AND inValidPostCount = 0` is: a row exists for a post in the
+ * window, and NOT EXISTS a friend's post with the tag before the window.
+ * `WITH DISTINCT tag, post` is `COUNT(DISTINCT post)`. `tagId` keeps the
+ * source's grouping by tag node; the replay does not compare it.
+ * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
+ * written `-[:T]->` with its endpoints swapped (G043 is not supported);
+ * `-[:KNOWS]-` is `-[:KNOWS]->` over the reciprocal KNOWS edges of the
+ * converter; `toInteger(x.id)` is `x.id` (ids are INT64, `--id-type=INTEGER`);
+ * sort keys are result columns (GQ14).
+ */
+MATCH (person:Person {id: $personId})-[:KNOWS]->(friend:Person),
+      (post:Post)-[:HAS_CREATOR]->(friend), (post)-[:HAS_TAG]->(tag)
+WHERE post.creationDate >= $startDate AND post.creationDate < $endDate
+  AND NOT EXISTS { MATCH (person)-[:KNOWS]->(f2:Person), (old:Post)-[:HAS_CREATOR]->(f2),
+                         (old)-[:HAS_TAG]->(tag)
+                   WHERE old.creationDate < $startDate }
+RETURN tag.name AS tagName, COUNT(DISTINCT post) AS postCount, tag.id AS tagId
+ORDER BY postCount DESC, tagName ASC

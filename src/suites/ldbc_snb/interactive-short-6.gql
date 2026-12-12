@@ -1,0 +1,10 @@
+/*
+ * LDBC SNB Interactive v1 interactive-short-6 (IS6: Forum of a message) in lpg GQL (rmp #110).
+ * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
+ * cypher/queries/interactive-short-6.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
+ * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * STATUS: not-expressible
+ * Not expressible in lpg's supported GQL: `-[:REPLY_OF*0..]->` from a comment
+ * to its post is an unbounded quantified edge (G036 with G061, not supported),
+ * and the chain of replies has no bound.
+ */

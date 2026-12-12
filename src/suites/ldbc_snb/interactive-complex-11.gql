@@ -1,0 +1,33 @@
+/*
+ * LDBC SNB Interactive v1 interactive-complex-11 (IC11: Job referral) in lpg GQL (rmp #110).
+ * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
+ * cypher/queries/interactive-complex-11.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
+ * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * STATUS: translated-limit 10
+ * The source's final `LIMIT 10` is not GQL that lpg supports (GQ13); the
+ * replay keeps the first 10 rows of this fully ordered result (rmp #110,
+ * coordinator DECISION 1237).
+ * `-[:KNOWS*1..2]-(friend)` with `NOT person = friend` is the set of persons
+ * one or two KNOWS hops away (quantified paths, G035, G036, are not
+ * supported): `friend` is a KNOWS neighbour of `y`, where `y` is the person
+ * or one of its neighbours `a`. A friend appears once per such `(a, y)`, so
+ * the result is made of distinct values (`DISTINCT`, `COUNT(DISTINCT …)`),
+ * as the source's `WITH DISTINCT friend` makes it. Two EXISTS per person
+ * (one and two hops) give the same set but cost 0.4 s per read on SF0.1, and
+ * EXISTS per message 80 s (IC9, measured 2026-12-12, rmp #110).
+ * `workAt` keeps two WORK_AT edges with equal columns apart under
+ * `DISTINCT`; the replay does not compare it.
+ * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
+ * written `-[:T]->` with its endpoints swapped (G043 is not supported);
+ * `-[:KNOWS]-` is `-[:KNOWS]->` over the reciprocal KNOWS edges of the
+ * converter; `toInteger(x.id)` is `x.id` (ids are INT64, `--id-type=INTEGER`);
+ * sort keys are result columns (GQ14).
+ */
+MATCH (person:Person {id: $personId})-[:KNOWS]->(a:Person), (y:Person)-[:KNOWS]->(friend:Person)
+WHERE (y = person OR y = a) AND friend <> person
+MATCH (friend)-[workAt:WORK_AT]->(company:Company)-[:IS_LOCATED_IN]->(:Country {name: $countryName})
+WHERE workAt.workFrom < $workFromYear
+RETURN DISTINCT friend.id AS personId, friend.firstName AS personFirstName,
+       friend.lastName AS personLastName, company.name AS organizationName,
+       workAt.workFrom AS organizationWorkFromYear, workAt AS workAt
+ORDER BY organizationWorkFromYear ASC, personId ASC, organizationName DESC

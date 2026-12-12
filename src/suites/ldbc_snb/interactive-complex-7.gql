@@ -1,0 +1,38 @@
+/*
+ * LDBC SNB Interactive v1 interactive-complex-7 (IC7: Recent likers) in lpg GQL (rmp #110).
+ * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
+ * cypher/queries/interactive-complex-7.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
+ * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * STATUS: translated-limit 20
+ * The source's final `LIMIT 20` is not GQL that lpg supports (GQ13); the
+ * replay keeps the first 20 rows of this fully ordered result (rmp #110,
+ * coordinator DECISION 1237).
+ * `head(collect(...))` of the likes ordered by time (latest first), then
+ * message id, is the like for which NOT EXISTS a later like by the same liker
+ * on the person's messages, or one at the same time on a smaller message id.
+ * `toInteger(floor(toFloat(d)/1000.0)/60.0)` is the floor division of `d` by
+ * 1000, then a division by 60 truncated toward zero (lpg's INT64 division
+ * truncates toward zero, IA011; FLOOR and CAST, GF01 and GA05, are not
+ * supported). `not((liker)-[:KNOWS]-(person))` is NOT EXISTS.
+ * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
+ * written `-[:T]->` with its endpoints swapped (G043 is not supported);
+ * `-[:KNOWS]-` is `-[:KNOWS]->` over the reciprocal KNOWS edges of the
+ * converter; `toInteger(x.id)` is `x.id` (ids are INT64, `--id-type=INTEGER`);
+ * sort keys are result columns (GQ14).
+ */
+MATCH (message:Message)-[:HAS_CREATOR]->(person:Person {id: $personId}),
+      (liker:Person)-[lk:LIKES]->(message)
+WHERE NOT EXISTS {
+  MATCH (m2:Message)-[:HAS_CREATOR]->(person), (liker)-[l2:LIKES]->(m2)
+  WHERE l2.creationDate > lk.creationDate
+     OR (l2.creationDate = lk.creationDate AND m2.id < message.id) }
+RETURN liker.id AS personId, liker.firstName AS personFirstName,
+       liker.lastName AS personLastName, lk.creationDate AS likeCreationDate,
+       message.id AS commentOrPostId,
+       COALESCE(message.content, message.imageFile) AS commentOrPostContent,
+       (CASE WHEN lk.creationDate - message.creationDate >= 0
+             THEN (lk.creationDate - message.creationDate) / 1000
+             ELSE (lk.creationDate - message.creationDate - 999) / 1000 END) / 60
+         AS minutesLatency,
+       NOT EXISTS { MATCH (liker)-[:KNOWS]->(person) } AS isNew
+ORDER BY likeCreationDate DESC, personId ASC
