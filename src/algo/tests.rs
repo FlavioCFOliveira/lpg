@@ -1482,3 +1482,99 @@ fn a_sample_of_each_class_runs_under_a_limit_below_the_projection() {
         db.close().await.unwrap();
     });
 }
+
+crate::test_support::lpg_test! {
+    /// rmp #148: an algorithm run's heap check (`mem_check`) never counts
+    /// the bookkeeping of the default stack's `FaultStorage`. Between runs
+    /// the test creates, renames, removes and syncs files through the
+    /// database's `FaultStorage`, which logs every call, until its call log
+    /// holds at least `2 × TOLERANCE` bytes of entries; during each
+    /// statement the log keeps no spare capacity
+    /// (`FaultStorage::set_tight_log`), so each call the run makes (the
+    /// files of its derived graphs) reallocates the log by about
+    /// `4 × TOLERANCE` bytes. Label propagation, the clustering coefficient
+    /// and Louvain on a seeded random multigraph then pass their heap
+    /// check, which they fail when that bookkeeping is counted.
+    async fn the_heap_check_never_counts_fault_storage_bookkeeping(ctx) {
+        use crate::storage::fault::Call;
+        use crate::storage::Storage;
+        use crate::test_support::env::Suppress;
+        // The cranky accountant and the extreme caps would fail runs
+        // whose heap check the test needs.
+        ctx.env()
+            .suppress(Suppress::Cranky)
+            .suppress(Suppress::ExtremeCap);
+        let db = ctx.new_database().await;
+        let storage = ctx
+            .life
+            .storages
+            .values()
+            .next()
+            .cloned()
+            .expect("the database's FaultStorage");
+        let s = db.session(OWNER, None, None).await.unwrap();
+        let (n, m) = (ctx.next_in(8usize..=40), ctx.next_in(8usize..=120));
+        random_multigraph(&s, ctx.next_in(0..u64::MAX), n, m).await;
+        let scratch = ctx.temp_dir().join("bookkeeping");
+        std::fs::create_dir(&scratch).unwrap();
+        let (a, b) = (scratch.join("a"), scratch.join("b"));
+        let file = storage.create(&a).unwrap();
+        let target = 2 * crate::algo::mem_check::TOLERANCE as usize / std::mem::size_of::<Call>();
+        let mut created = 0;
+        let procs = [
+            "gds.labelPropagation.stream",
+            "gds.localClusteringCoefficient.stream",
+            "gds.louvain.stream",
+        ];
+        for case in 0..4 {
+            // At least `target` entries before the first run, a few
+            // more before the others.
+            let mut left = target.saturating_sub(storage.calls().len()).max(ctx.next_in(1..=64));
+            while left > 0 {
+                match ctx.next_in(0..4) {
+                    0 => {
+                        storage.rename(&a, &b).unwrap();
+                        storage.rename(&b, &a).unwrap();
+                        left = left.saturating_sub(2);
+                    }
+                    1 => {
+                        storage.sync_dir(&scratch).unwrap();
+                        left -= 1;
+                    }
+                    2 => {
+                        file.sync_data().unwrap();
+                        left -= 1;
+                    }
+                    // Each created file keeps a descriptor open in the
+                    // double until the test ends: a few only.
+                    _ if created < 16 => {
+                        created += 1;
+                        let c = scratch.join(format!("c{created}"));
+                        drop(storage.create(&c).unwrap());
+                        storage.remove(&c).unwrap();
+                        left = left.saturating_sub(2);
+                    }
+                    _ => {}
+                }
+            }
+            let proc = *ctx.pick(&procs);
+            let config = record(&[("concurrency", int(ctx.next_in(1..=4)))]);
+            let before = storage.calls().len();
+            storage.set_tight_log(true);
+            let got = rows(&s, &format!("CALL {proc}($c)"), param("c", config)).await;
+            storage.set_tight_log(false);
+            let got = got.unwrap_or_else(|e| panic!("case {case} {proc} (n = {n}, m = {m}): {e}"));
+            assert_eq!(got.len(), n, "case {case} {proc}: one row per node");
+            // The run made files, so logged calls the check could count.
+            let creates = storage.calls()[before..]
+                .iter()
+                .filter(|c| matches!(c, Call::Create(_)))
+                .count();
+            assert!(creates > 0, "case {case} {proc}: the statement created no file");
+        }
+        drop(file);
+        storage.sync_dir(&scratch).unwrap();
+        drop(s);
+        db.close().await.unwrap();
+    }
+}

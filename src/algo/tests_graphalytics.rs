@@ -199,18 +199,14 @@ fn random_graph(ctx: &mut TestContext) -> Graph {
     Graph { ids, edges }
 }
 
-/// A database for the comparisons: the cranky accountant and the extreme
-/// caps would fail runs that the comparison needs. It is created without
-/// the `FaultStorage` top (rmp #109 DECISION 1211): that double's
-/// `create`, `remove` and sync bookkeeping (its call log, file maps) is
-/// counted on the calling thread, so its growth falls into an algorithm
-/// run's measured heap (`algo::mem_check`) and failed a run of 13 nodes
-/// with 394 KB in `CsrBuilder::finish` (measured, rmp #147).
+/// A database of the environment for the comparisons: the cranky
+/// accountant and the extreme caps would fail runs that the comparison
+/// needs.
 async fn session(ctx: &mut TestContext) -> (crate::Database, Session) {
     ctx.env()
         .suppress(Suppress::Cranky)
         .suppress(Suppress::ExtremeCap);
-    let db = ctx.new_unfaulted_database_in(false).await;
+    let db = ctx.new_database().await;
     let s = db
         .session(crate::test_support::OWNER, None, None)
         .await

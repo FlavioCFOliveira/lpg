@@ -339,6 +339,8 @@ struct State {
     pending: Vec<Pending>,
     next_backup: u64,
     log: Vec<Call>,
+    /// Set by [`FaultStorage::set_tight_log`].
+    tight_log: bool,
     /// Calls of each kind so far.
     counts: HashMap<Kind, u64>,
     /// `(kind, n, fault)`: the `n`-th call of `kind` fails with `fault`.
@@ -371,6 +373,14 @@ struct State {
 }
 
 impl State {
+    /// Appends `call` to the call log.
+    fn record(&mut self, call: Call) {
+        self.log.push(call);
+        if self.tight_log {
+            self.log.shrink_to_fit();
+        }
+    }
+
     /// Counts a call of `kind` and returns its injected failure, if any:
     /// `EIO` once the crash point is passed, else a [`FaultStorage::fail_nth`]
     /// fault. A crash-point call that passes is counted towards
@@ -715,6 +725,13 @@ impl FaultStorage {
         lock(&self.state).space = Some(bytes);
     }
 
+    /// While `on`, the call log keeps no spare capacity, so that each call
+    /// reallocates it: a test makes the double's bookkeeping grow inside
+    /// the code it measures (rmp #148).
+    pub(crate) fn set_tight_log(&self, on: bool) {
+        lock(&self.state).tight_log = on;
+    }
+
     /// Returns the calls made so far, in order.
     pub(crate) fn calls(&self) -> Vec<Call> {
         lock(&self.state).log.clone()
@@ -731,111 +748,121 @@ impl FaultStorage {
 
 impl Storage for FaultStorage {
     fn open(&self, path: &Path) -> io::Result<Box<dyn StorageFile>> {
-        let mut st = lock(&self.state);
-        st.log.push(Call::Open(path.to_path_buf()));
-        if st.dead {
-            return Err(Errno::IO.into());
-        }
-        let rate = st.open_error_rate;
-        st.random_error(rate)?;
-        let key = match st.names.get(path) {
-            Some(&key) => key,
-            None => {
-                let inner = self.inner.open(path)?;
-                st.add_file(inner, path)?
+        let (key, generation) = uncounted(|| -> io::Result<(u64, u64)> {
+            let mut st = lock(&self.state);
+            st.record(Call::Open(path.to_path_buf()));
+            if st.dead {
+                return Err(Errno::IO.into());
             }
-        };
-        Ok(self.handle(key, st.generation))
+            let rate = st.open_error_rate;
+            st.random_error(rate)?;
+            let key = match st.names.get(path) {
+                Some(&key) => key,
+                None => {
+                    let inner = self.inner.open(path)?;
+                    st.add_file(inner, path)?
+                }
+            };
+            Ok((key, st.generation))
+        })?;
+        Ok(self.handle(key, generation))
     }
 
     fn create(&self, path: &Path) -> io::Result<Box<dyn StorageFile>> {
-        let mut st = lock(&self.state);
-        st.log.push(Call::Create(path.to_path_buf()));
-        st.call(Kind::Create)?;
-        if st.space == Some(0) {
-            return Err(Errno::NOSPC.into());
-        }
-        let inner = self.inner.create(path)?;
-        st.pending.push(Pending::Created(path.to_path_buf()));
-        let key = st.add_file(inner, path)?;
-        st.passed(Kind::Create);
-        Ok(self.handle(key, st.generation))
+        let (key, generation) = uncounted(|| -> io::Result<(u64, u64)> {
+            let mut st = lock(&self.state);
+            st.record(Call::Create(path.to_path_buf()));
+            st.call(Kind::Create)?;
+            if st.space == Some(0) {
+                return Err(Errno::NOSPC.into());
+            }
+            let inner = self.inner.create(path)?;
+            st.pending.push(Pending::Created(path.to_path_buf()));
+            let key = st.add_file(inner, path)?;
+            st.passed(Kind::Create);
+            Ok((key, st.generation))
+        })?;
+        Ok(self.handle(key, generation))
     }
 
     fn remove(&self, path: &Path) -> io::Result<()> {
-        let mut st = lock(&self.state);
-        st.log.push(Call::Remove(path.to_path_buf()));
-        st.call(Kind::Remove)?;
-        let backup = st.backup_name(path);
-        self.inner.rename(path, &backup)?;
-        st.names.remove(path);
-        st.pending.push(Pending::Removed {
-            path: path.to_path_buf(),
-            backup,
-        });
-        st.passed(Kind::Remove);
-        Ok(())
+        uncounted(|| {
+            let mut st = lock(&self.state);
+            st.record(Call::Remove(path.to_path_buf()));
+            st.call(Kind::Remove)?;
+            let backup = st.backup_name(path);
+            self.inner.rename(path, &backup)?;
+            st.names.remove(path);
+            st.pending.push(Pending::Removed {
+                path: path.to_path_buf(),
+                backup,
+            });
+            st.passed(Kind::Remove);
+            Ok(())
+        })
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        let mut st = lock(&self.state);
-        st.log
-            .push(Call::Rename(from.to_path_buf(), to.to_path_buf()));
-        st.call(Kind::Rename)?;
-        let backup = st.backup_name(to);
-        let backup = match self.inner.rename(to, &backup) {
-            Ok(()) => Some(backup),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
-        if let Err(e) = self.inner.rename(from, to) {
-            if let Some(b) = &backup {
-                self.inner.rename(b, to)?;
+        uncounted(|| {
+            let mut st = lock(&self.state);
+            st.record(Call::Rename(from.to_path_buf(), to.to_path_buf()));
+            st.call(Kind::Rename)?;
+            let backup = st.backup_name(to);
+            let backup = match self.inner.rename(to, &backup) {
+                Ok(()) => Some(backup),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            if let Err(e) = self.inner.rename(from, to) {
+                if let Some(b) = &backup {
+                    self.inner.rename(b, to)?;
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
-        st.names.remove(to);
-        if let Some(key) = st.names.remove(from) {
-            st.names.insert(to.to_path_buf(), key);
-            if let Some(file) = st.files.get_mut(&key) {
-                file.path = to.to_path_buf();
+            st.names.remove(to);
+            if let Some(key) = st.names.remove(from) {
+                st.names.insert(to.to_path_buf(), key);
+                if let Some(file) = st.files.get_mut(&key) {
+                    file.path = to.to_path_buf();
+                }
             }
-        }
-        st.pending.push(Pending::Renamed {
-            from: from.to_path_buf(),
-            to: to.to_path_buf(),
-            backup,
-        });
-        st.passed(Kind::Rename);
-        Ok(())
+            st.pending.push(Pending::Renamed {
+                from: from.to_path_buf(),
+                to: to.to_path_buf(),
+                backup,
+            });
+            st.passed(Kind::Rename);
+            Ok(())
+        })
     }
 
     /// As [`FaultStorage::rename`], through the wrapped storage's
     /// no-replace rename; nothing is replaced, so nothing is backed up.
     fn rename_noreplace(&self, from: &Path, to: &Path) -> io::Result<()> {
-        let mut st = lock(&self.state);
-        st.log
-            .push(Call::Rename(from.to_path_buf(), to.to_path_buf()));
-        st.call(Kind::Rename)?;
-        self.inner.rename_noreplace(from, to)?;
-        if let Some(key) = st.names.remove(from) {
-            st.names.insert(to.to_path_buf(), key);
-            if let Some(file) = st.files.get_mut(&key) {
-                file.path = to.to_path_buf();
+        uncounted(|| {
+            let mut st = lock(&self.state);
+            st.record(Call::Rename(from.to_path_buf(), to.to_path_buf()));
+            st.call(Kind::Rename)?;
+            self.inner.rename_noreplace(from, to)?;
+            if let Some(key) = st.names.remove(from) {
+                st.names.insert(to.to_path_buf(), key);
+                if let Some(file) = st.files.get_mut(&key) {
+                    file.path = to.to_path_buf();
+                }
             }
-        }
-        st.pending.push(Pending::Renamed {
-            from: from.to_path_buf(),
-            to: to.to_path_buf(),
-            backup: None,
-        });
-        st.passed(Kind::Rename);
-        Ok(())
+            st.pending.push(Pending::Renamed {
+                from: from.to_path_buf(),
+                to: to.to_path_buf(),
+                backup: None,
+            });
+            st.passed(Kind::Rename);
+            Ok(())
+        })
     }
 
     fn list(&self, dir: &Path) -> io::Result<Vec<OsString>> {
         let mut st = lock(&self.state);
-        st.log.push(Call::List(dir.to_path_buf()));
+        uncounted(|| st.record(Call::List(dir.to_path_buf())));
         if st.dead {
             return Err(Errno::IO.into());
         }
@@ -856,32 +883,34 @@ impl Storage for FaultStorage {
     }
 
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
-        let mut st = lock(&self.state);
-        st.log.push(Call::SyncDir(dir.to_path_buf()));
-        st.call(Kind::SyncDir)?;
-        if !st.skip_device_sync {
-            self.inner.sync_dir(dir)?;
-        }
-        let (done, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut st.pending)
-            .into_iter()
-            .partition(|p| p.dir() == Some(dir));
-        st.pending = kept;
-        for change in done {
-            match change {
-                Pending::Renamed {
-                    backup: Some(b), ..
-                }
-                | Pending::Removed { backup: b, .. } => self.inner.remove(&b)?,
-                _ => {}
+        uncounted(|| {
+            let mut st = lock(&self.state);
+            st.record(Call::SyncDir(dir.to_path_buf()));
+            st.call(Kind::SyncDir)?;
+            if !st.skip_device_sync {
+                self.inner.sync_dir(dir)?;
             }
-        }
-        st.passed(Kind::SyncDir);
-        Ok(())
+            let (done, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut st.pending)
+                .into_iter()
+                .partition(|p| p.dir() == Some(dir));
+            st.pending = kept;
+            for change in done {
+                match change {
+                    Pending::Renamed {
+                        backup: Some(b), ..
+                    }
+                    | Pending::Removed { backup: b, .. } => self.inner.remove(&b)?,
+                    _ => {}
+                }
+            }
+            st.passed(Kind::SyncDir);
+            Ok(())
+        })
     }
 
     fn try_lock(&self, path: &Path) -> io::Result<Box<dyn StorageLock>> {
         let mut st = lock(&self.state);
-        st.log.push(Call::TryLock(path.to_path_buf()));
+        uncounted(|| st.record(Call::TryLock(path.to_path_buf())));
         if st.dead {
             return Err(Errno::IO.into());
         }
@@ -889,13 +918,15 @@ impl Storage for FaultStorage {
     }
 
     fn available_space(&self, dir: &Path) -> io::Result<u64> {
-        let mut st = lock(&self.state);
-        st.log.push(Call::AvailableSpace(dir.to_path_buf()));
-        if st.dead {
-            return Err(Errno::IO.into());
-        }
-        let real = self.inner.available_space(dir)?;
-        Ok(st.space.map_or(real, |left| left.min(real)))
+        uncounted(|| {
+            let mut st = lock(&self.state);
+            st.record(Call::AvailableSpace(dir.to_path_buf()));
+            if st.dead {
+                return Err(Errno::IO.into());
+            }
+            let real = self.inner.available_space(dir)?;
+            Ok(st.space.map_or(real, |left| left.min(real)))
+        })
     }
 }
 
@@ -935,7 +966,7 @@ impl FaultFile {
         let got = len.saturating_sub(offset).min(buf.len() as u64);
         let name = path.file_name().unwrap_or_default().to_os_string();
         *st.bytes.entry((Kind::ReadAt, name)).or_insert(0) += got;
-        st.log.push(Call::ReadAt {
+        st.record(Call::ReadAt {
             path,
             offset,
             len: buf.len() as u64,
@@ -946,7 +977,7 @@ impl FaultFile {
     fn logged_write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
         let mut st = self.state()?;
         let path = st.files[&self.key].path.clone();
-        st.log.push(Call::WriteAt {
+        st.record(Call::WriteAt {
             path,
             offset,
             len: buf.len() as u64,
@@ -977,10 +1008,15 @@ impl FaultFile {
 }
 
 /// Runs `f`, a call's bookkeeping (its log entry, path copies, byte
-/// counts, the written data the fault state keeps), outside the thread
+/// counts, the written data, pending changes and file maps the fault state
+/// keeps, and the wrapped storages' own calls), outside the thread
 /// allocation counter: it is the test double's memory, not that of the
-/// code under test, whose heap tests measure (`algo::mem_check`, rmp #132:
-/// it was 1.6 MB of the workers' measured heap in one pageRank run).
+/// code under test, whose heap tests measure (`algo::mem_check`). Every
+/// call runs its bookkeeping so; only what a call hands to its caller (a
+/// file handle, a lock, a directory listing) is counted. Measured: 1.6 MB
+/// of the workers' heap in one pageRank run came from `read_at` (rmp
+/// #132), and one `create` grew the call log from 4096 to 8192 entries,
+/// 393 216 B, inside an LCC run (rmp #148).
 fn uncounted<R>(f: impl FnOnce() -> R) -> R {
     let mut out = None;
     allocation_counter::opt_out(|| out = Some(f()));
@@ -997,60 +1033,68 @@ impl StorageFile for FaultFile {
     }
 
     fn sync_data(&self) -> io::Result<()> {
-        let mut st = self.state()?;
-        let path = st.files[&self.key].path.clone();
-        st.log.push(Call::SyncData(path));
-        if let Err(e) = st.call(Kind::SyncData) {
-            if !st.dead {
-                // R8: the unsynced writes stay readable but are no longer
-                // pending; nothing makes them durable any more.
-                let file = st.files.get_mut(&self.key).expect("open file has state");
-                let ops = std::mem::take(&mut file.ops);
-                file.ghost.extend(ops);
-                file.clear();
+        uncounted(|| {
+            let mut st = self.state()?;
+            let path = st.files[&self.key].path.clone();
+            st.record(Call::SyncData(path));
+            if let Err(e) = st.call(Kind::SyncData) {
+                if !st.dead {
+                    // R8: the unsynced writes stay readable but are no longer
+                    // pending; nothing makes them durable any more.
+                    let file = st.files.get_mut(&self.key).expect("open file has state");
+                    let ops = std::mem::take(&mut file.ops);
+                    file.ghost.extend(ops);
+                    file.clear();
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
-        let skip = st.skip_device_sync;
-        let file = st.files.get_mut(&self.key).expect("open file has state");
-        for op in &file.ops {
-            file.apply(op)?;
-        }
-        file.clear();
-        if !skip {
-            file.inner.sync_data()?;
-        }
-        st.passed(Kind::SyncData);
-        Ok(())
+            let skip = st.skip_device_sync;
+            let file = st.files.get_mut(&self.key).expect("open file has state");
+            for op in &file.ops {
+                file.apply(op)?;
+            }
+            file.clear();
+            if !skip {
+                file.inner.sync_data()?;
+            }
+            st.passed(Kind::SyncData);
+            Ok(())
+        })
     }
 
     fn set_len(&self, len: u64) -> io::Result<()> {
-        let mut st = self.state()?;
-        let file = st.files.get_mut(&self.key).expect("open file has state");
-        file.push(Op::SetLen(len));
-        let path = file.path.clone();
-        st.log.push(Call::SetLen(path, len));
-        Ok(())
+        uncounted(|| {
+            let mut st = self.state()?;
+            let file = st.files.get_mut(&self.key).expect("open file has state");
+            file.push(Op::SetLen(len));
+            let path = file.path.clone();
+            st.record(Call::SetLen(path, len));
+            Ok(())
+        })
     }
 
     fn len(&self) -> io::Result<u64> {
-        let mut st = self.state()?;
-        let file = &st.files[&self.key];
-        let (path, len) = (file.path.clone(), file.len);
-        st.log.push(Call::Len(path));
-        Ok(len)
+        uncounted(|| {
+            let mut st = self.state()?;
+            let file = &st.files[&self.key];
+            let (path, len) = (file.path.clone(), file.len);
+            st.record(Call::Len(path));
+            Ok(len)
+        })
     }
 
     fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
-        let mut st = self.state()?;
-        let path = st.files[&self.key].path.clone();
-        st.log.push(Call::Reserve { path, offset, len });
-        st.call(Kind::Reserve)?;
-        let growth = (offset + len).saturating_sub(st.files[&self.key].len);
-        st.take_space(growth)?;
-        let file = st.files.get_mut(&self.key).expect("open file has state");
-        file.push(Op::Reserve(offset, len));
-        Ok(())
+        uncounted(|| {
+            let mut st = self.state()?;
+            let path = st.files[&self.key].path.clone();
+            st.record(Call::Reserve { path, offset, len });
+            st.call(Kind::Reserve)?;
+            let growth = (offset + len).saturating_sub(st.files[&self.key].len);
+            st.take_space(growth)?;
+            let file = st.files.get_mut(&self.key).expect("open file has state");
+            file.push(Op::Reserve(offset, len));
+            Ok(())
+        })
     }
 }
 
