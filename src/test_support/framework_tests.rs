@@ -931,6 +931,39 @@ fn suppressed_values_never_occur_over_1000_seeds() {
     assert!(env_of(5).to_string().contains("concurrency="));
 }
 
+/// rmp #109 DECISION 1262: a cap floor ([`Suppress::CapBelow`]) is never
+/// undercut over 1 000 seeds, the extreme caps included (rarely is drawn
+/// half the time here); a floor between the usual caps keeps those at or
+/// above it, and the draw reaches each; a floor above them all gives the
+/// smallest power of two at or above it, or the large cap; a floor of 0
+/// changes no cap.
+#[test]
+fn a_cap_floor_is_never_undercut_over_1000_seeds() {
+    let draw = |s: u64, floor: Option<u64>| {
+        let mut e = RandomEnv::draw(s, 50, &super::env::Overrides::default(), None);
+        if let Some(f) = floor {
+            e.suppress(Suppress::CapBelow(f));
+        }
+        e
+    };
+    let mut seen = BTreeSet::new();
+    for s in 0..1000 {
+        let e = draw(s, Some(20 << 20));
+        assert!(e.cap >= 20 << 20, "seed {s}: cap {}", e.cap);
+        seen.insert(e.cap);
+        let high = draw(s, Some(100 << 20));
+        assert!(
+            high.cap == 128 << 20 || high.cap == LARGE_CAP,
+            "seed {s}: cap {}",
+            high.cap
+        );
+        assert_eq!(draw(s, Some(0)).cap, draw(s, None).cap, "seed {s}");
+    }
+    for c in [32 << 20, 64 << 20, LARGE_CAP] {
+        assert!(seen.contains(&c), "cap {c} never drawn: {seen:?}");
+    }
+}
+
 /// Creates a database through the factories, commits one node under the
 /// environment's isolation, closes, reopens, reads it back and closes.
 fn commit_close_reopen(ctx: &mut TestContext) {

@@ -337,6 +337,11 @@ pub(crate) enum Suppress {
     SpillQuota,
     /// The extreme memory caps, [`MIN_CAP`] and [`LARGE_CAP`].
     ExtremeCap,
+    /// Every memory cap below this many bytes: a test whose workload needs
+    /// at least that much (the `full` dataset tier, rmp #109 DECISION 1262)
+    /// draws from the caps at or above it, or from the smallest power of
+    /// two at or above it when none is.
+    CapBelow(u64),
     /// The extreme `Tuning` values.
     ExtremeTuning,
     /// A storage wrapper ([`Wrapper`]).
@@ -506,6 +511,18 @@ impl RandomEnv {
         self.suppressed.contains(&s)
     }
 
+    /// The largest [`Suppress::CapBelow`] bound; 0 without one.
+    fn cap_floor(&self) -> u64 {
+        self.suppressed
+            .iter()
+            .filter_map(|s| match s {
+                Suppress::CapBelow(f) => Some(*f),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Draws every choice from its own stream, honouring the pins and the
     /// suppressed values.
     fn redraw(&mut self) {
@@ -541,12 +558,18 @@ impl RandomEnv {
         self.cap = o.cap.unwrap_or_else(|| {
             let mut r = choice_rng(seed, "cap");
             let (rare_min, rare_large) = (rarely(&mut r, p), rarely(&mut r, p));
-            let caps = pick(&mut r, &CAPS);
+            let floor = self.cap_floor();
+            let usual: Vec<u64> = CAPS.into_iter().filter(|&c| c >= floor).collect();
+            let caps = if usual.is_empty() {
+                floor.next_power_of_two()
+            } else {
+                pick(&mut r, &usual)
+            };
             if self.is(Suppress::ExtremeCap) {
                 caps
-            } else if rare_min {
+            } else if rare_min && MIN_CAP >= floor {
                 MIN_CAP
-            } else if rare_large {
+            } else if rare_large && LARGE_CAP >= floor {
                 LARGE_CAP
             } else {
                 caps
@@ -647,6 +670,7 @@ impl RandomEnv {
             Suppress::Isolation(i) => o.isolation == Some(i),
             Suppress::SpillQuota => false,
             Suppress::ExtremeCap => o.cap.is_some_and(|c| c == MIN_CAP || c == LARGE_CAP),
+            Suppress::CapBelow(f) => o.cap.is_some_and(|c| c < f),
             Suppress::ExtremeTuning => false,
         };
         if pinned {

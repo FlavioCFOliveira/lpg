@@ -69,6 +69,14 @@ const NODE_BATCH: usize = 1000;
 /// The bulk graph, where the figures and the algorithms are checked.
 const GRAPH: &str = "/public/lpg";
 
+/// The smallest memory cap the `full` tier draws (rmp #109 DECISION 1262):
+/// its algorithm stage reserves at most 27 261 673 bytes outside the buffer
+/// pool (the accountant's guarded peak over `check_algorithms`, the same at
+/// caps of 32 MiB and 256 MiB), passes at 32 MiB and fails at 16 MiB
+/// (PageRank, 51N72); measured 2026-12-12 on the full-tier graph, seed
+/// `72BFE2DE245ACE1F:4868798CB13E1C8`. The quick tier keeps every cap.
+const FULL_CAP_FLOOR: u64 = 32 << 20;
+
 /// The exact integer of an integer-valued float sum: the GQL money sums
 /// in cents (module documentation).
 fn exact_int(v: &Value, what: &str) -> i128 {
@@ -608,10 +616,15 @@ fn portal_base(ctx: &mut TestContext, tier: Tier) {
     // datasets cover those environments. The database's storage has no
     // `FaultStorage` (`TestContext::new_dataset_database`), so the handle
     // tracker sees only the handles the crate holds open.
+    // The full tier's algorithm stage needs a cap of at least
+    // `FULL_CAP_FLOOR`.
     ctx.env()
         .suppress(Suppress::Cranky)
         .suppress(Suppress::ExtremeCap)
         .suppress(Suppress::SpillQuota);
+    if tier != Tier::Quick {
+        ctx.env().suppress(Suppress::CapBelow(FULL_CAP_FLOOR));
+    }
     let mut files: Vec<DatasetFile> = ctx.dataset_files("portal-base", tier);
     files.sort_by_key(|f| time_order(&f.entry.name));
     let sources: Vec<Source> = files.iter().map(Source::from).collect();
