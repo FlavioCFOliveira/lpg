@@ -804,6 +804,18 @@ impl Cursor {
         Some(d)
     }
 
+    /// The plan descriptions of the statement's `EXISTS` subplans with
+    /// their measured counters, by index (tests); PROFILE only.
+    #[cfg(test)]
+    pub(crate) fn sub_profiles(&self) -> Option<Vec<Description>> {
+        let p = self.st.profile.as_ref()?;
+        let mut ds = vec![self.plan.describe()];
+        ds.extend(self.plan.describe_subs());
+        p.annotate_each(&mut ds);
+        ds.remove(0);
+        Some(ds)
+    }
+
     /// The highest number of operators running at once (NFR-PERF-007);
     /// PROFILE only.
     #[cfg(test)]

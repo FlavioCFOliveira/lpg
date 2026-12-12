@@ -1753,3 +1753,191 @@ mod conformance {
         }
     }
 }
+
+/// rmp #144: the cost of a correlated multi-hop `EXISTS` with both ends
+/// bound, and its results against an equivalent `MATCH … DISTINCT`.
+mod exists_cost {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use rand::RngExt;
+
+    use super::support::{rows_in, session};
+    use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
+    use crate::query::exec::{Params, collect, profile};
+    use crate::query::plan::Description;
+    use crate::test_support::lpg_test;
+    use crate::tx::Isolation;
+    use crate::tx::tests::db;
+    use crate::types::{Value, total_cmp};
+
+    fn all(d: &Description) -> Vec<&Description> {
+        let mut out = vec![d];
+        for c in &d.children {
+            out.extend(all(c));
+        }
+        out
+    }
+
+    lpg_test! {
+        /// One evaluation of `EXISTS { (root)-[:KNOWS]->(:Person)-[:KNOWS]->(friend) }`
+        /// reads a number of entries bounded by the degrees of its bound
+        /// ends, `root` and `friend`, not by the paths from `root`: every
+        /// middle node has more than 100 other `KNOWS` edges, which a check
+        /// of the last hop must not read.
+        fn a_two_hop_exists_with_both_ends_bound_reads_in_proportion_to_their_degrees(ctx) {
+            let mut rng = ctx.stream("rng");
+            let (_d, e) = db();
+            let person = e.token(TokenKind::Label, "Person").unwrap();
+            let cand = e.token(TokenKind::Label, "Cand").unwrap();
+            let filler = e.token(TokenKind::Label, "Filler").unwrap();
+            let pid = e.token(TokenKind::PropertyKey, "pid").unwrap();
+            let knows = e.token(TokenKind::EdgeType, "KNOWS").unwrap();
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+            let root = tx.create_node(&g, &[person], &[(pid, Value::Int(0))]).unwrap();
+            let middles: Vec<u64> = (0..rng.random_range(3..8))
+                .map(|i| {
+                    let x = tx
+                        .create_node(&g, &[person], &[(pid, Value::Int(10 + i))])
+                        .unwrap();
+                    tx.create_edge(&g, root, x, knows, &[]).unwrap();
+                    x
+                })
+                .collect();
+            let fillers: Vec<u64> = (0..20)
+                .map(|_| tx.create_node(&g, &[filler], &[]).unwrap())
+                .collect();
+            let mut fan_out = 0;
+            for &x in &middles {
+                for k in 0..rng.random_range(100..150) {
+                    tx.create_edge(&g, x, fillers[k % fillers.len()], knows, &[])
+                        .unwrap();
+                    fan_out += 1;
+                }
+            }
+            // Candidates: each reached through 0 to 2 middles; its
+            // incoming `KNOWS` degree is that number.
+            let cands = rng.random_range(8..16);
+            let mut reached = Vec::new();
+            let mut in_degree = BTreeMap::new();
+            for c in 0..cands {
+                let f = tx
+                    .create_node(&g, &[person, cand], &[(pid, Value::Int(100 + c))])
+                    .unwrap();
+                let k = rng.random_range(0..3);
+                for _ in 0..k {
+                    let x = middles[rng.random_range(0..middles.len())];
+                    tx.create_edge(&g, x, f, knows, &[]).unwrap();
+                }
+                in_degree.insert(100 + c, k as u64);
+                if k > 0 {
+                    reached.push(vec![Value::Int(100 + c)]);
+                }
+            }
+            tx.commit().unwrap();
+            let q = "MATCH (root:Person {pid: 0}), (friend:Cand) \
+                     WHERE EXISTS { (root)-[:KNOWS]->(:Person)-[:KNOWS]->(friend) } \
+                     RETURN friend.pid AS f";
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            let mut c = profile(q, &mut tx, &session(), &Params::new()).unwrap();
+            let mut got = collect(&mut c, &mut tx).unwrap();
+            got.sort_by(|a, b| total_cmp(&a[0], &b[0]));
+            assert_eq!(got, reached);
+            let subs = c.sub_profiles().unwrap();
+            assert_eq!(subs.len(), 1);
+            let sub = all(&subs[0]);
+            // One argument row per evaluation: one per candidate.
+            let evaluations: u64 = sub
+                .iter()
+                .filter(|n| n.name == "Argument")
+                .map(|n| n.profile.unwrap().rows)
+                .sum();
+            assert_eq!(evaluations, cands as u64, "{subs:#?}");
+            let entries: u64 = sub.iter().map(|n| n.profile.unwrap().entries_read).sum();
+            for n in &sub {
+                let p = n.profile.unwrap();
+                assert_eq!(p.entries_read, p.tx_entries, "{} {}", n.name, n.details);
+            }
+            // Per evaluation: the adjacency of one bound end and the middle
+            // nodes' records and edges to the other bound end, a few
+            // entries each; the paths from `root` are `fan_out` and more.
+            let degree_root = middles.len() as u64;
+            let bound: u64 = in_degree
+                .values()
+                .map(|&d| 4 * (degree_root + d + 1))
+                .sum();
+            println!(
+                "evaluations {evaluations}, sub entries {entries}, bound {bound}, \
+                 paths from root {fan_out}"
+            );
+            assert!(
+                entries <= bound,
+                "{entries} entries in {evaluations} evaluations (bound {bound}, \
+                 fan-out {fan_out}): {subs:#?}"
+            );
+            tx.commit().unwrap();
+        }
+    }
+
+    lpg_test! {
+        /// On seeded graphs (self-loops, parallel edges, two labels, two
+        /// types), each `EXISTS` subquery of one, two and three hops with
+        /// both ends bound returns the rows of the equivalent
+        /// `MATCH … RETURN DISTINCT`.
+        fn exists_equals_match_distinct_on_generated_graphs(ctx) {
+            let mut rng = ctx.stream("rng");
+            let (_d, e) = db();
+            let n = rng.random_range(5..40_i64);
+            let mut text = String::from("INSERT ");
+            for i in 0..n {
+                if i > 0 {
+                    text.push_str(", ");
+                }
+                let label = if rng.random_range(0..10) < 7 { "Person" } else { "Other" };
+                text.push_str(&format!("(n{i}:{label} {{pid: {i}}})"));
+            }
+            for _ in 0..rng.random_range(0..120) {
+                let (a, b) = (rng.random_range(0..n), rng.random_range(0..n));
+                let ty = if rng.random_range(0..10) < 7 { "KNOWS" } else { "LIKES" };
+                text.push_str(&format!(", (n{a})-[:{ty}]->(n{b})"));
+            }
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            rows_in(&mut tx, &text, &Params::new()).unwrap();
+            tx.commit().unwrap();
+            let patterns = [
+                "(root)-[:KNOWS]->(friend)",
+                "(friend)-[:LIKES]->(root)",
+                "(root)-[:KNOWS]->(:Person)-[:KNOWS]->(friend)",
+                "(friend)-[:KNOWS]->(:Person)-[:KNOWS]->(root)",
+                "(friend)-[:LIKES]->(x)-[:KNOWS]->(root)",
+                "(root)-[e1]->()-[e2]->(friend)",
+                "(root)-[:KNOWS]->()-[:KNOWS]->()-[:LIKES]->(friend)",
+            ];
+            let sorted = |mut r: Vec<Vec<Value>>| {
+                r.sort_by(|a, b| total_cmp(&a[0], &b[0]));
+                r
+            };
+            let mut non_empty = 0;
+            for p in patterns {
+                for _ in 0..3 {
+                    let mut params = Params::new();
+                    params.insert("r".into(), Value::Int(rng.random_range(0..n)));
+                    let ex = format!(
+                        "MATCH (root {{pid: $r}}), (friend) WHERE EXISTS {{ {p} }} \
+                         RETURN friend.pid AS f"
+                    );
+                    let m = format!("MATCH {p} WHERE root.pid = $r RETURN DISTINCT friend.pid AS f");
+                    let mut tx = e.begin(Isolation::Serializable).unwrap();
+                    let a = sorted(rows_in(&mut tx, &ex, &params).unwrap());
+                    let b = sorted(rows_in(&mut tx, &m, &params).unwrap());
+                    tx.commit().unwrap();
+                    let distinct: BTreeSet<String> = a.iter().map(|r| format!("{r:?}")).collect();
+                    assert_eq!(distinct.len(), a.len(), "{ex}: duplicate rows");
+                    assert_eq!(a, b, "{ex} against {m} with {params:?}");
+                    non_empty += usize::from(!a.is_empty());
+                }
+            }
+            println!("{non_empty} of {} subqueries matched", patterns.len() * 3);
+        }
+    }
+}

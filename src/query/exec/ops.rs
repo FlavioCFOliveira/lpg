@@ -164,6 +164,7 @@ pub(super) fn build(n: &Node, prof: &mut Option<Profiler>, asserting: bool) -> B
             adj: Vec::new(),
             pos: 0,
             node: 0,
+            target: None,
             resume: None,
             out: Queue::default(),
             done: false,
@@ -530,20 +531,39 @@ struct Expand {
     adj: Vec<Adj>,
     pos: usize,
     node: u64,
+    /// `Expand(Into)` of a typed edge: the bound target of the current
+    /// row, whose entries alone are read (rmp #144).
+    target: Option<u64>,
     resume: Option<Vec<u8>>,
     out: Queue,
     done: bool,
 }
 
 impl Expand {
-    /// Reads the next chunk of node `self.node`'s adjacency from `from`.
+    /// Reads the next chunk of node `self.node`'s adjacency from `from`:
+    /// only the entries towards `self.target` when it is set (TS-20
+    /// `ExpandInto`, a point lookup of `(node, direction, type,
+    /// neighbour)`).
     fn chunk(&mut self, cx: &mut Cx<'_>, from: Option<&[u8]>) -> Result<(), Error> {
         let g = cx.st.graphs[self.graph];
         self.adj.clear();
         self.pos = 0;
-        self.resume =
-            cx.tx
-                .expand_chunk(&g, self.node, self.dir, self.ty, from, BATCH, &mut self.adj)?;
+        self.resume = match (self.ty, self.target) {
+            (Some(ty), Some(nbr)) => cx.tx.expand_into_chunk(
+                &g,
+                self.node,
+                self.dir,
+                ty,
+                nbr,
+                from,
+                BATCH,
+                &mut self.adj,
+            )?,
+            _ => {
+                cx.tx
+                    .expand_chunk(&g, self.node, self.dir, self.ty, from, BATCH, &mut self.adj)?
+            }
+        };
         Ok(())
     }
 }
@@ -589,13 +609,22 @@ impl Operator for Expand {
                 }
             }
             let input = self.input.as_ref().expect("an input batch");
-            let from = input.row(self.row)[self.from].clone();
+            let row = input.row(self.row);
+            let from = row[self.from].clone();
+            // A typed `Expand(Into)` reads only the entries towards its
+            // bound target; a target that is not a node matches no entry.
+            let target = match (&row[self.to], self.into && self.ty.is_some()) {
+                (_, false) => Some(None),
+                (Value::Node(t), true) => Some(Some(*t)),
+                (_, true) => None,
+            };
             self.row += 1;
             self.pos = 0;
             self.adj.clear();
             self.resume = None;
-            if let Value::Node(id) = from {
+            if let (Value::Node(id), Some(target)) = (from, target) {
                 self.node = id;
+                self.target = target;
                 self.chunk(cx, None)?;
             }
         }
@@ -608,6 +637,7 @@ impl Operator for Expand {
         self.row = 0;
         self.adj.clear();
         self.resume = None;
+        self.target = None;
         self.pos = 0;
         self.out.clear();
         self.done = false;

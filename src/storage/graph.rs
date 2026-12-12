@@ -687,7 +687,45 @@ impl Transaction {
         limit: usize,
         out: &mut Vec<Adj>,
     ) -> Result<Option<Vec<u8>>> {
-        let range = crate::tx::conflict::Interval::prefix(&adj_prefix(node, Some(dir), ty));
+        self.adj_chunk(g, &adj_prefix(node, Some(dir), ty), from, limit, out)
+    }
+
+    /// As [`Transaction::expand_chunk`], for the entries of type `ty`
+    /// whose other endpoint is `nbr`: a scan of the prefix `(node, dir,
+    /// ty, nbr)`, the point lookup of TS-20 `ExpandInto` (rmp #144).
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::expand_chunk`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn expand_into_chunk(
+        &mut self,
+        g: &Graph,
+        node: u64,
+        dir: u8,
+        ty: u64,
+        nbr: u64,
+        from: Option<&[u8]>,
+        limit: usize,
+        out: &mut Vec<Adj>,
+    ) -> Result<Option<Vec<u8>>> {
+        let mut prefix = adj_prefix(node, Some(dir), Some(ty));
+        prefix.extend_from_slice(&nbr.to_be_bytes());
+        self.adj_chunk(g, &prefix, from, limit, out)
+    }
+
+    /// Appends to `out` at most `limit` adjacency entries of `g` under
+    /// `prefix`, from key `from` (`None`: the first); returns the key to
+    /// resume from, `None` when the prefix is done.
+    fn adj_chunk(
+        &mut self,
+        g: &Graph,
+        prefix: &[u8],
+        from: Option<&[u8]>,
+        limit: usize,
+        out: &mut Vec<Adj>,
+    ) -> Result<Option<Vec<u8>>> {
+        let range = crate::tx::conflict::Interval::prefix(prefix);
         let mut bad = false;
         let resume = self.scan_chunk(
             g.adj,

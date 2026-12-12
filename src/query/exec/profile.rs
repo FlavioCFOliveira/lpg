@@ -113,6 +113,13 @@ impl Profiler {
     /// Adds the statistics to a plan description, in the order the plan's
     /// operators were built (pre-order).
     pub(crate) fn annotate(&self, d: &mut Description) {
+        self.annotate_each(std::slice::from_mut(d));
+    }
+
+    /// Adds the statistics to plan descriptions built one after the
+    /// other: the root's, then those of the `EXISTS` subplans, in the
+    /// order their operators were built.
+    pub(crate) fn annotate_each(&self, ds: &mut [Description]) {
         fn walk(d: &mut Description, stats: &[ProfileStats], at: &mut usize) {
             d.profile = stats.get(*at).copied();
             *at += 1;
@@ -121,7 +128,9 @@ impl Profiler {
             }
         }
         let mut at = 0;
-        walk(d, &self.stats, &mut at);
+        for d in ds {
+            walk(d, &self.stats, &mut at);
+        }
     }
 }
 
