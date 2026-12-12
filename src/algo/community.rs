@@ -74,7 +74,10 @@
 //!   which leaves one community on `rc24` and karate (rmp #66). A node's
 //!   votes depend only on its neighbours' labels, so a colour class gives
 //!   the sequential updates of its nodes. Labels start as the node's
-//!   element identifier, or its `seedProperty`.
+//!   element identifier, or its `seedProperty`. A missing or non-numeric
+//!   weight is NaN (projection), so a label with a NaN vote sums to NaN
+//!   and never wins; a node whose labels all weigh NaN keeps its label, as
+//!   GDS 2026.09.0 does (measured, rmp #149).
 //!
 //!   With `semantics: 'GRAPHALYTICS'` (rmp #146 DECISION 1297), LDBC
 //!   Graphalytics' CDLP (ldbc_graphalytics_docs @ `c0f8927`,
@@ -1434,16 +1437,17 @@ fn label_propagation<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Resul
                     if best.contains(&current[v]) {
                         continue;
                     }
-                    let pick = best
-                        .iter()
-                        .copied()
-                        .min_by_key(|l| {
-                            (
-                                mix(l.cast_unsigned() ^ (v as u64).rotate_left(32) ^ round),
-                                *l,
-                            )
-                        })
-                        .expect("a label");
+                    // `best` is empty when every label weighs NaN (missing
+                    // weights): the node keeps its label (module
+                    // documentation).
+                    let Some(pick) = best.iter().copied().min_by_key(|l| {
+                        (
+                            mix(l.cast_unsigned() ^ (v as u64).rotate_left(32) ^ round),
+                            *l,
+                        )
+                    }) else {
+                        continue;
+                    };
                     out.push((v, pick));
                 }
                 out
