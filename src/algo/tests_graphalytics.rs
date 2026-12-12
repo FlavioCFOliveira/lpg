@@ -624,3 +624,53 @@ lpg_test! {
         db.close().await.unwrap();
     }
 }
+
+lpg_test! {
+    /// rmp #155 DECISION: under `semantics: 'GRAPHALYTICS'`, a vertex
+    /// without neighbours keeps its label, as the specification defines
+    /// (ldbc_graphalytics_docs @ `c0f8927`, `tex/definition.tex:283`), not
+    /// the label 0 of the reference platform (`CommunityDetectionLPJob.java:84-97`
+    /// @ `deebd3a`). Isolated vertices and a vertex whose only edge is a
+    /// self-loop keep their label (the seed property, or the element
+    /// identifier), at `concurrency` 1 and above; under the default `'GDS'`
+    /// semantics they keep their label as well (module documentation of
+    /// [`super::community`], ALG-063).
+    async fn cdlp_isolated_vertices_keep_their_label(ctx) {
+        let (db, s) = session(ctx).await;
+        // A triangle, three isolated vertices and one with a self-loop.
+        let g = Graph {
+            ids: vec![11, 22, 33, 44, 55, 66, 77],
+            edges: vec![(0, 1), (1, 2), (2, 0), (4, 4)],
+        };
+        let l = load(&s, &g, "Iso", "IsoE").await;
+        let lonely = [3usize, 4, 5, 6];
+        let c = ctx.next_in(2i64..=8);
+        for orientation in ORIENTATIONS {
+            for seeded in [true, false] {
+                let mut extra = vec![
+                    ("orientation", txt(orientation)),
+                    ("maxIterations", Value::Int(10)),
+                ];
+                let start: Vec<i64> = if seeded {
+                    extra.push(("seedProperty", txt("id")));
+                    g.ids.clone()
+                } else {
+                    l.elements.iter().map(|e| e.cast_signed()).collect()
+                };
+                let got = ints(&run(&s, "gds.labelPropagation.stream", &l, c, &extra).await);
+                for v in lonely {
+                    assert_eq!(got[v], start[v], "GRAPHALYTICS {orientation} seeded {seeded}: vertex {v}");
+                }
+                let (want, _, _) = cdlp_model(&start, &oriented(&g, orientation), 10);
+                assert_eq!(got, want, "GRAPHALYTICS {orientation} seeded {seeded}");
+            }
+            let extra = [("orientation", txt(orientation)), ("semantics", txt("GDS"))];
+            let got = ints(&run(&s, "gds.labelPropagation.stream", &l, c, &extra).await);
+            for v in lonely {
+                assert_eq!(got[v], l.elements[v].cast_signed(), "GDS {orientation}: vertex {v}");
+            }
+        }
+        drop(s);
+        db.close().await.unwrap();
+    }
+}
