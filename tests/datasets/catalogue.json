@@ -534,11 +534,11 @@
       "dataset": "snb",
       "tier": "monster",
       "url": "https://datasets.ldbcouncil.org/snb-interactive-v1/social_network-sf1-CsvComposite-LongDateFormatter.tar.zst",
-      "checksum": "sha256:pending",
+      "checksum": "sha256:2e3dfb9e3695592161a62ce893b9619c2566775512b7c1995c5a627277c2fb29",
       "size": 230394018,
       "licence": "unstated: local tests only, never redistributed (sprint 9 DECISION 99)",
       "source": "https://ldbcouncil.org/benchmarks/snb/datasets/",
-      "verified": "2026-12-11: size from the HTTP Content-Length; SHA-256 pending its first verified fetch (rmp #110, #111)"
+      "verified": "2026-12-12: size from the HTTP Content-Length; SHA-256 at the first fetch, its multipart MD5 (5 MiB parts) equal to the server's ETag `1af10b4b…-44`; zstd -t clean (rmp #110)"
     },
     {
       "name": "example-directed.tar.zst",
@@ -699,33 +699,33 @@
       "dataset": "graphalytics",
       "tier": "full",
       "url": "https://datasets.ldbcouncil.org/graphalytics/dota-league.tar.zst",
-      "checksum": "sha256:pending",
+      "checksum": "sha256:d83a92574e177b47fbcab951c8c0e1be3bb5674a18f3e7179f772bc60e72cb2d",
       "size": 119883349,
       "licence": "unstated: local tests only, never redistributed (sprint 9 DECISION 99)",
       "source": "https://ldbcouncil.org/benchmarks/graphalytics/datasets/",
-      "verified": "2026-12-11: size from the HTTP Content-Length; SHA-256 pending its first verified fetch (rmp #110, #111)"
+      "verified": "2026-12-12: size from the HTTP Content-Length; SHA-256 at the first fetch (no published digest; the multipart ETag was not reproduced); zstd -t clean (rmp #111)"
     },
     {
       "name": "kgs.tar.zst",
       "dataset": "graphalytics",
       "tier": "full",
       "url": "https://datasets.ldbcouncil.org/graphalytics/kgs.tar.zst",
-      "checksum": "sha256:pending",
+      "checksum": "sha256:daa79fe54a6797ab7684b0953dc9bfbf765ecaa4694b62edb93f8e6a681143d6",
       "size": 68926328,
       "licence": "unstated: local tests only, never redistributed (sprint 9 DECISION 99)",
       "source": "https://ldbcouncil.org/benchmarks/graphalytics/datasets/",
-      "verified": "2026-12-11: size from the HTTP Content-Length; SHA-256 pending its first verified fetch (rmp #110, #111)"
+      "verified": "2026-12-12: size from the HTTP Content-Length; SHA-256 at the first fetch (no published digest; the multipart ETag was not reproduced); zstd -t clean (rmp #111)"
     },
     {
       "name": "wiki-Talk.tar.zst",
       "dataset": "graphalytics",
       "tier": "full",
       "url": "https://datasets.ldbcouncil.org/graphalytics/wiki-Talk.tar.zst",
-      "checksum": "sha256:pending",
+      "checksum": "sha256:a575c04743a3511b917a7d1cbd9357b79c04b5262b3d6241ac38ca4d82e3ca60",
       "size": 36637436,
       "licence": "unstated: local tests only, never redistributed (sprint 9 DECISION 99)",
       "source": "https://ldbcouncil.org/benchmarks/graphalytics/datasets/",
-      "verified": "2026-12-11: size from the HTTP Content-Length; SHA-256 pending its first verified fetch (rmp #110, #111)"
+      "verified": "2026-12-12: size from the HTTP Content-Length; SHA-256 at the first fetch (no published digest; the multipart ETag was not reproduced); zstd -t clean (rmp #111)"
     }
   ]
 }
