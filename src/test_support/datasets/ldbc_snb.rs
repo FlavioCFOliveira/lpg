@@ -938,11 +938,9 @@ pub(crate) fn gql(stem: &str) -> &'static str {
 /// double solidus comments (GB03), measured by binding them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Status {
-    /// The whole operation is GQL that lpg supports.
+    /// The whole operation is GQL that lpg supports, its final `LIMIT n`
+    /// included (GQ13, rmp #164).
     Translated,
-    /// As `Translated`, except the source's final `LIMIT n` (GQ13), which
-    /// the replay applies to the fully ordered result.
-    Limit(usize),
     /// Translated through a call of lpg's own routine (IC13, ALG-013).
     Call,
     /// Not expressible in lpg's supported GQL; the file names the missing
@@ -966,10 +964,7 @@ pub(crate) fn status(ty: OpType) -> Status {
         "translated" => Status::Translated,
         "translated-call" => Status::Call,
         "not-expressible" => Status::NotExpressible,
-        s => match s.strip_prefix("translated-limit ").map(str::parse) {
-            Some(Ok(n)) => Status::Limit(n),
-            _ => panic!("{}: unknown STATUS {s:?}", ty.name()),
-        },
+        s => panic!("{}: unknown STATUS {s:?}", ty.name()),
     }
 }
 
@@ -1777,9 +1772,8 @@ async fn ic13(
 }
 
 /// Runs the translated read `ty` with `params` on graph `graph`: IC13 through
-/// [`ic13`], a [`Status::Limit`] type cut to its first *n* rows (the source's
-/// final `LIMIT n`, applied to the fully ordered result: rmp #110 coordinator
-/// DECISION 1237), every other type as its file stands.
+/// [`ic13`], every other type as its file stands (the source's final
+/// `LIMIT n` is in the file since rmp #164).
 ///
 /// # Errors
 ///
@@ -1803,11 +1797,7 @@ pub(crate) async fn run_read(
     if ty == OpType::Complex(13) {
         return ic13(on, graph, params).await;
     }
-    let (columns, mut rows) = read(on, graph, gql(&ty.name()), params).await?;
-    if let Status::Limit(n) = st {
-        rows.truncate(n);
-    }
-    Ok((columns, rows))
+    read(on, graph, gql(&ty.name()), params).await
 }
 
 /// Runs update `line` in one transaction: its main statement, then each

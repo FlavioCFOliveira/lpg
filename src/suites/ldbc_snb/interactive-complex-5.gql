@@ -3,10 +3,7 @@
  * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
  * cypher/queries/interactive-complex-5.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
  * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
- * STATUS: translated-limit 20
- * The source's final `LIMIT 20` is not GQL that lpg supports (GQ13); the
- * replay keeps the first 20 rows of this fully ordered result (rmp #110,
- * coordinator DECISION 1237).
+ * STATUS: translated
  * `-[:KNOWS*1..2]-(friend)` with `NOT person = friend` is the set of persons
  * one or two KNOWS hops away (quantified paths, G035, G036, are not
  * supported): `friend` is a KNOWS neighbour of `y`, where `y` is the person
@@ -32,3 +29,4 @@ WHERE membership.joinDate > $minDate
 OPTIONAL MATCH (forum)-[:CONTAINER_OF]->(post:Post)-[:HAS_CREATOR]->(friend)
 RETURN forum.title AS forumName, COUNT(DISTINCT post) AS postCount, forum.id AS forumId
 ORDER BY postCount DESC, forumId ASC
+LIMIT 20

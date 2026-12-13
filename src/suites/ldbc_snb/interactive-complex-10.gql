@@ -11,8 +11,7 @@
  *   timezone fields only) and no component extraction of a temporal value;
  *   computing month and day from the milliseconds by integer arithmetic needs
  *   each intermediate value repeated, since LET (GQ09) and NEXT (GQ20) are not
- *   supported;
- * * `LIMIT 10` (GQ13).
+ *   supported.
  * The rest is expressible (two KNOWS hops, NOT EXISTS, COUNT DISTINCT over a
- * CASE with EXISTS).
+ * CASE with EXISTS, the final `LIMIT 10`, GQ13 since rmp #164).
  */

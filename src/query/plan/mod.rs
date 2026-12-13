@@ -20,7 +20,10 @@
 //!     an equality on every property of a range index is estimated by the
 //!     index's group size, entries over distinct keys (rmp #143);
 //!   - **join order**: [`join`].
-//!   - Limit pushdown: not done, `LIMIT` (GQ13) is not supported.
+//!   - **top-k** (rmp #164): a sort directly followed by `LIMIT` becomes
+//!     one `Top` operator, a bounded heap of `OFFSET + LIMIT` rows
+//!     (PostgreSQL `tuplesort_set_bound`, DuckDB `TopN`); any other page
+//!     is a `Limit` that stops pulling its input once satisfied.
 //! * **Estimates** read the TS-17 statistics: node counts per label, edge
 //!   counts per `(label, type, direction)`, entry and distinct-key counts
 //!   per index; 0.01 per equality and 0.1 per other predicate (TS-20),
@@ -123,6 +126,28 @@ pub(crate) enum Op {
     Distinct(Vec<Slot>),
     /// Sorts (blocking).
     Sort(Vec<(Expr, bool)>),
+    /// `ORDER BY … [OFFSET o] LIMIT l` (rmp #164): the first `o + l` rows
+    /// in sort order kept in a bounded heap (blocking), of which it returns
+    /// those from `o`. `exhaustive` as for [`Op::Limit`] (it matters only
+    /// for a bound of 0).
+    Top {
+        keys: Vec<(Expr, bool)>,
+        offset: Option<Expr>,
+        limit: Expr,
+        exhaustive: bool,
+    },
+    /// `FOR slot IN source` (rmp #172): for each input row, one row per
+    /// element of the list `source`, with the element in `slot`.
+    Unwind { slot: Slot, source: Expr },
+    /// `OFFSET` and `LIMIT` (rmp #164): skips `offset` rows, returns at
+    /// most `limit` rows and then stops pulling its input, unless
+    /// `exhaustive`: its input holds a write, which it reads to the end so
+    /// that every write happens.
+    Limit {
+        offset: Option<Expr>,
+        limit: Option<Expr>,
+        exhaustive: bool,
+    },
     /// `INSERT`.
     Insert {
         graph: usize,
@@ -278,6 +303,7 @@ struct Planner<'q> {
 
 /// The labels a pattern requires of `slot`.
 fn required_labels(preds: &[Expr], slot: Slot) -> Vec<Option<u64>> {
+    visited(preds.len());
     preds
         .iter()
         .filter_map(|p| match p {
@@ -286,6 +312,131 @@ fn required_labels(preds: &[Expr], slot: Slot) -> Vec<Option<u64>> {
         })
         .flatten()
         .collect()
+}
+
+/// Counts `n` predicate visits of the planner (tests: rmp #171).
+fn visited(n: usize) {
+    #[cfg(test)]
+    spy::PREDICATE_VISITS.with(|c| c.set(c.get() + n as u64));
+    #[cfg(not(test))]
+    let _ = n;
+}
+
+/// Test hooks of the planner.
+#[cfg(test)]
+pub(crate) mod spy {
+    use std::cell::Cell;
+
+    thread_local! {
+        /// Predicates the planner examined: per node pattern, per readiness
+        /// check (rmp #171).
+        pub(crate) static PREDICATE_VISITS: Cell<u64> = const { Cell::new(0) };
+    }
+}
+
+/// The predicates of one pattern, indexed once (rmp #171): for each slot,
+/// the predicates that read it, in pattern order; and the predicates not
+/// yet placed, with the count of their slots not yet bound.
+///
+/// Every per-node question of the planner (required labels, indexable
+/// comparisons, selectivities) concerns only predicates that read that
+/// node's slot, so it reads `of(slot)` instead of every predicate of the
+/// pattern; a predicate becomes ready when its last slot is bound. Each
+/// predicate is therefore visited a number of times proportional to the
+/// slots it reads, not to the pattern's size, as PostgreSQL distributes
+/// each restriction clause once to the relations it references
+/// (`distribute_qual_to_rels`, R-PG @ `71e406c`
+/// `src/backend/optimizer/plan/initsplan.c`). The subsets keep pattern
+/// order, so every search returns what the scan of all predicates
+/// returned and the plans are unchanged.
+struct Preds {
+    all: Vec<Expr>,
+    by_slot: std::collections::HashMap<Slot, Vec<Expr>>,
+    readers: std::collections::HashMap<Slot, Vec<usize>>,
+    missing: Vec<usize>,
+    placed: Vec<bool>,
+    subquery: Vec<bool>,
+}
+
+impl Preds {
+    fn new(all: &[Expr], bound: &BTreeSet<Slot>) -> Preds {
+        let mut by_slot: std::collections::HashMap<Slot, Vec<Expr>> =
+            std::collections::HashMap::new();
+        let mut readers: std::collections::HashMap<Slot, Vec<usize>> =
+            std::collections::HashMap::new();
+        let mut missing = Vec::with_capacity(all.len());
+        visited(all.len());
+        for (i, e) in all.iter().enumerate() {
+            let mut slots = e.slots();
+            slots.sort_unstable();
+            slots.dedup();
+            missing.push(slots.iter().filter(|s| !bound.contains(s)).count());
+            for s in slots {
+                by_slot.entry(s).or_default().push(e.clone());
+                readers.entry(s).or_default().push(i);
+            }
+        }
+        Preds {
+            subquery: all.iter().map(Expr::has_subquery).collect(),
+            placed: vec![false; all.len()],
+            all: all.to_vec(),
+            by_slot,
+            readers,
+            missing,
+        }
+    }
+
+    /// The predicates that read `slot`, in pattern order.
+    fn of(&self, slot: Slot) -> &[Expr] {
+        self.by_slot.get(&slot).map_or(&[], Vec::as_slice)
+    }
+
+    /// Records that `slot` is bound now (once).
+    fn bind(&mut self, slot: Slot) {
+        if let Some(rs) = self.readers.get(&slot) {
+            visited(rs.len());
+            for &i in rs {
+                self.missing[i] = self.missing[i].saturating_sub(1);
+            }
+        }
+    }
+
+    /// The predicates not yet placed whose slots are all bound and that
+    /// hold no subquery, in pattern order, now placed.
+    fn take_ready(&mut self, candidates: &[usize]) -> Vec<Expr> {
+        let mut ready: Vec<usize> = candidates
+            .iter()
+            .copied()
+            .filter(|&i| !self.placed[i] && !self.subquery[i] && self.missing[i] == 0)
+            .collect();
+        ready.sort_unstable();
+        ready.dedup();
+        for &i in &ready {
+            self.placed[i] = true;
+        }
+        ready.into_iter().map(|i| self.all[i].clone()).collect()
+    }
+
+    /// The readers of `slots`: the predicates a binding of them can make
+    /// ready.
+    fn readers_of(&self, slots: &[Slot]) -> Vec<usize> {
+        slots
+            .iter()
+            .filter_map(|s| self.readers.get(s))
+            .flatten()
+            .copied()
+            .collect()
+    }
+
+    /// The predicates not yet placed, in pattern order, now placed.
+    fn rest(&mut self) -> Vec<Expr> {
+        let out = (0..self.all.len())
+            .filter(|&i| !self.placed[i])
+            .map(|i| self.all[i].clone())
+            .collect();
+        self.placed.iter_mut().for_each(|p| *p = true);
+        out
+    }
 }
 
 /// `(key, op, other side)` of a comparison of `slot`'s property, with the
@@ -340,6 +491,7 @@ impl Planner<'_> {
         } else {
             label_est.unwrap_or_else(|| self.est.all_nodes(g))
         };
+        visited(preds.len());
         let cmps: Vec<(u64, CmpOp, &Expr)> = preds
             .iter()
             .filter_map(|p| prop_cmp(p, slot))
@@ -517,6 +669,7 @@ impl Planner<'_> {
             .unwrap_or_else(|| self.est.all_nodes(g));
         // Comparisons of the node's properties with values that read no
         // slot: the equalities an index seek could take.
+        visited(2 * preds.len());
         let cmps: Vec<(u64, CmpOp, &Expr)> = preds
             .iter()
             .filter_map(|p| prop_cmp(p, slot))
@@ -551,14 +704,15 @@ impl Planner<'_> {
 
     /// `p(e)`: edges of its type between labelled endpoints over the
     /// product of the endpoint counts.
-    fn edge_probability(&self, g: usize, e: &PEdge, pattern: &Pattern) -> f64 {
+    fn edge_probability(&self, g: usize, e: &PEdge, pattern: &Pattern, preds: &Preds) -> f64 {
         let ty = match e.ty {
             Some(None) => return 0.0,
             Some(Some(t)) => Some(t),
             None => None,
         };
         let label_of = |n: usize| {
-            required_labels(&pattern.predicates, pattern.nodes[n].slot)
+            let slot = pattern.nodes[n].slot;
+            required_labels(preds.of(slot), slot)
                 .into_iter()
                 .flatten()
                 .next()
@@ -577,16 +731,9 @@ impl Planner<'_> {
     /// Plans a `MATCH` over `input`; `bound` holds the slots the input
     /// binds.
     fn pattern(&self, input: Node, g: usize, p: &Pattern, bound: &mut BTreeSet<Slot>) -> Node {
-        let mut pending: Vec<Expr> = p.predicates.clone();
+        let mut preds = Preds::new(&p.predicates, bound);
         // Filters that read only the input go first.
         let mut cur = input;
-        let take_ready = |pending: &mut Vec<Expr>, bound: &BTreeSet<Slot>| {
-            let (ready, rest): (Vec<Expr>, Vec<Expr>) = std::mem::take(pending)
-                .into_iter()
-                .partition(|e| !e.has_subquery() && e.slots().iter().all(|s| bound.contains(s)));
-            *pending = rest;
-            ready
-        };
         let filter = |cur: Node, ready: Vec<Expr>| -> Node {
             ready.into_iter().fold(cur, |c, e| {
                 let sel = match e {
@@ -597,9 +744,16 @@ impl Planner<'_> {
                 over(Op::Filter(e), c, est)
             })
         };
-        let ready = take_ready(&mut pending, bound);
+        let all: Vec<usize> = (0..p.predicates.len()).collect();
+        let ready = preds.take_ready(&all);
         cur = filter(cur, ready);
-        // Components of the pattern.
+        // Components of the pattern, through an adjacency list of its
+        // edges (rmp #171: one pass, not one scan of the edges per node).
+        let mut adjacent: Vec<Vec<usize>> = vec![Vec::new(); p.nodes.len()];
+        for e in &p.edges {
+            adjacent[e.src].push(e.dst);
+            adjacent[e.dst].push(e.src);
+        }
         let mut comp = vec![usize::MAX; p.nodes.len()];
         let mut ncomp = 0;
         for start in 0..p.nodes.len() {
@@ -609,22 +763,26 @@ impl Planner<'_> {
             let mut stack = vec![start];
             comp[start] = ncomp;
             while let Some(v) = stack.pop() {
-                for e in &p.edges {
-                    for (a, b) in [(e.src, e.dst), (e.dst, e.src)] {
-                        if a == v && comp[b] == usize::MAX {
-                            comp[b] = ncomp;
-                            stack.push(b);
-                        }
+                for &b in &adjacent[v] {
+                    if comp[b] == usize::MAX {
+                        comp[b] = ncomp;
+                        stack.push(b);
                     }
                 }
             }
             ncomp += 1;
         }
+        let mut comp_members: Vec<Vec<usize>> = vec![Vec::new(); ncomp];
+        for (v, &c) in comp.iter().enumerate() {
+            comp_members[c].push(v);
+        }
+        let mut comp_edges: Vec<Vec<usize>> = vec![Vec::new(); ncomp];
+        for (i, e) in p.edges.iter().enumerate() {
+            comp_edges[comp[e.src]].push(i);
+        }
         for c in 0..ncomp {
-            let members: Vec<usize> = (0..p.nodes.len()).filter(|&v| comp[v] == c).collect();
-            let edges: Vec<usize> = (0..p.edges.len())
-                .filter(|&e| comp[p.edges[e].src] == c)
-                .collect();
+            let members = std::mem::take(&mut comp_members[c]);
+            let edges = std::mem::take(&mut comp_edges[c]);
             let local = |v: usize| members.iter().position(|&m| m == v).expect("member");
             let jg = join::Graph {
                 nodes: members
@@ -633,7 +791,7 @@ impl Planner<'_> {
                         if bound.contains(&p.nodes[v].slot) {
                             1.0
                         } else {
-                            self.node_estimate(g, p.nodes[v].slot, &p.predicates)
+                            self.node_estimate(g, p.nodes[v].slot, preds.of(p.nodes[v].slot))
                         }
                     })
                     .collect(),
@@ -648,7 +806,7 @@ impl Planner<'_> {
                         (
                             local(pe.src),
                             local(pe.dst),
-                            self.edge_probability(g, pe, p),
+                            self.edge_probability(g, pe, p, &preds),
                         )
                     })
                     .collect(),
@@ -657,7 +815,7 @@ impl Planner<'_> {
             let start = members[order.start];
             let start_slot = p.nodes[start].slot;
             if !bound.contains(&start_slot) {
-                let acc = self.access(g, start_slot, &p.predicates, bound);
+                let acc = self.access(g, start_slot, preds.of(start_slot), bound);
                 cur = if matches!(cur.op, Op::Argument) {
                     acc
                 } else {
@@ -671,9 +829,11 @@ impl Planner<'_> {
                         est,
                     }
                 };
-                bound.insert(start_slot);
+                if bound.insert(start_slot) {
+                    preds.bind(start_slot);
+                }
             }
-            let ready = take_ready(&mut pending, bound);
+            let ready = preds.take_ready(&preds.readers_of(&[start_slot]));
             cur = filter(cur, ready);
             for step in &order.steps {
                 let pe = &p.edges[edges[step.edge]];
@@ -705,9 +865,12 @@ impl Planner<'_> {
                     // An edge type no edge has: nothing matches.
                     cur = over(Op::Filter(Expr::Lit(Value::Bool(false))), cur, 0.0);
                 }
-                bound.insert(pe.slot);
-                bound.insert(to_slot);
-                let ready = take_ready(&mut pending, bound);
+                for s in [pe.slot, to_slot] {
+                    if bound.insert(s) {
+                        preds.bind(s);
+                    }
+                }
+                let ready = preds.take_ready(&preds.readers_of(&[pe.slot, to_slot]));
                 cur = filter(cur, ready);
             }
         }
@@ -715,13 +878,16 @@ impl Planner<'_> {
             bound.insert(n.slot);
         }
         // Predicates with subqueries, last.
-        let rest = std::mem::take(&mut pending);
+        let rest = preds.rest();
         filter(cur, rest)
     }
 
     /// Plans the parts `parts` over `input`.
     fn parts(&self, mut cur: Node, parts: &[Part], bound: &mut BTreeSet<Slot>) -> Node {
-        for part in parts {
+        let mut i = 0;
+        while i < parts.len() {
+            let part = &parts[i];
+            i += 1;
             cur = match part {
                 Part::Match {
                     optional: false,
@@ -752,9 +918,63 @@ impl Planner<'_> {
                     over(Op::Filter(e.clone()), cur, est)
                 }
                 Part::Project(pr) => self.project(cur, pr, bound),
-                Part::Sort(keys) => {
-                    let est = cur.est;
-                    over(Op::Sort(keys.clone()), cur, est)
+                Part::Sort(keys) => match parts.get(i) {
+                    Some(Part::Page {
+                        offset,
+                        limit: Some(limit),
+                    }) => {
+                        i += 1;
+                        let est = self.paged_estimate(cur.est, offset.as_ref(), Some(limit));
+                        let exhaustive = writes(&cur);
+                        over(
+                            Op::Top {
+                                keys: keys.clone(),
+                                offset: offset.clone(),
+                                limit: limit.clone(),
+                                exhaustive,
+                            },
+                            cur,
+                            est,
+                        )
+                    }
+                    _ => {
+                        let est = cur.est;
+                        over(Op::Sort(keys.clone()), cur, est)
+                    }
+                },
+                Part::For { alias, source } => {
+                    bound.insert(*alias);
+                    // Rows per input row: the list's length when it is
+                    // known at plan time, else 10 (Neo4j's default for
+                    // `UNWIND` of an unknown list, Cypher Manual
+                    // "Execution plans", orientation only).
+                    let per = match self.known(source) {
+                        Some(Value::List(l)) => l.len() as f64,
+                        Some(Value::Null) => 0.0,
+                        _ => 10.0,
+                    };
+                    let est = cur.est * per;
+                    over(
+                        Op::Unwind {
+                            slot: *alias,
+                            source: source.clone(),
+                        },
+                        cur,
+                        est,
+                    )
+                }
+                Part::Page { offset, limit } => {
+                    let est = self.paged_estimate(cur.est, offset.as_ref(), limit.as_ref());
+                    let exhaustive = writes(&cur);
+                    over(
+                        Op::Limit {
+                            offset: offset.clone(),
+                            limit: limit.clone(),
+                            exhaustive,
+                        },
+                        cur,
+                        est,
+                    )
                 }
                 Part::Insert { graph, pattern } => {
                     for n in &pattern.nodes {
@@ -817,6 +1037,17 @@ impl Planner<'_> {
             };
         }
         cur
+    }
+
+    /// The rows of a page of `input` rows: fewer by the offset, at most
+    /// the limit, when they are known at plan time.
+    fn paged_estimate(&self, input: f64, offset: Option<&Expr>, limit: Option<&Expr>) -> f64 {
+        let count = |e: Option<&Expr>| match e.and_then(|e| self.known(e)) {
+            Some(Value::Int(n)) if n >= 0 => Some(n as f64),
+            _ => None,
+        };
+        let skipped = (input - count(offset).unwrap_or(0.0)).max(0.0);
+        count(limit).map_or(skipped, |l| skipped.min(l))
     }
 
     fn project(&self, cur: Node, pr: &Project, bound: &mut BTreeSet<Slot>) -> Node {
@@ -886,6 +1117,19 @@ pub(crate) fn plan(q: &Query, tx: &mut Transaction, params: &[Value]) -> Result<
     })
 }
 
+/// Whether the subtree `n` writes: an `INSERT`, `SET` or `REMOVE`, or a
+/// call of a read-write procedure. A page over it reads its input to the
+/// end (Neo4j's `ExhaustiveLimit`; Memgraph plans an `Accumulate` before a
+/// result over writes), so `LIMIT` never cuts a write.
+fn writes(n: &Node) -> bool {
+    let own = match &n.op {
+        Op::Insert { .. } | Op::Set { .. } | Op::Remove { .. } | Op::Catalog(_) => true,
+        Op::ProcedureCall { routine, .. } => routine.get().mode() == crate::proc::Mode::ReadWrite,
+        _ => false,
+    };
+    own || n.children.iter().any(writes)
+}
+
 /// Whether a subquery declares `slot` (a node or edge of one of its
 /// patterns that is not bound outside).
 fn sub_declares(parts: &[Part], slot: Slot) -> bool {
@@ -895,6 +1139,7 @@ fn sub_declares(parts: &[Part], slot: Slot) -> bool {
                 || pattern.edges.iter().any(|e| e.slot == slot && !e.bound)
         }
         Part::Project(pr) => pr.output.contains(&slot) || pr.aggregates.iter().any(|a| a.0 == slot),
+        Part::For { alias, .. } => *alias == slot,
         _ => false,
     })
 }
@@ -973,6 +1218,13 @@ pub(crate) fn op_name(n: &Node) -> &'static str {
         Op::Aggregate { .. } => "EagerAggregation",
         Op::Distinct(_) => "Distinct",
         Op::Sort(_) => "Sort",
+        Op::Top { .. } => "Top",
+        Op::Unwind { .. } => "Unwind",
+        Op::Limit { limit: None, .. } => "Skip",
+        Op::Limit {
+            exhaustive: true, ..
+        } => "ExhaustiveLimit",
+        Op::Limit { .. } => "Limit",
         Op::Insert { .. } => "Create",
         Op::Set { items, .. } => {
             if items.iter().any(|i| matches!(i, SetItem::All(..))) {
@@ -987,6 +1239,23 @@ pub(crate) fn op_name(n: &Node) -> &'static str {
         Op::Produce(cols) if cols.is_empty() => "EmptyResult",
         Op::Produce(_) => "ProduceResults",
     }
+}
+
+/// `OFFSET o LIMIT l` as written, a parameter by its index.
+fn page_details(offset: Option<&Expr>, limit: Option<&Expr>) -> String {
+    let show = |e: &Expr| match e {
+        Expr::Lit(Value::Int(n)) => n.to_string(),
+        Expr::Param(i) => format!("${i}"),
+        e => format!("{e:?}"),
+    };
+    let mut out = Vec::new();
+    if let Some(o) = offset {
+        out.push(format!("OFFSET {}", show(o)));
+    }
+    if let Some(l) = limit {
+        out.push(format!("LIMIT {}", show(l)));
+    }
+    out.join(" ")
 }
 
 fn describe(n: &Node, names: &[Box<str>]) -> Description {
@@ -1061,6 +1330,26 @@ fn describe(n: &Node, names: &[Box<str>]) -> Description {
                 .join(", "),
             Vec::new(),
         ),
+        Op::Top {
+            keys,
+            offset,
+            limit,
+            ..
+        } => (
+            format!(
+                "{}; {}",
+                keys.iter()
+                    .map(|(e, d)| format!("{e:?} {}", if *d { "DESC" } else { "ASC" }))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                page_details(offset.as_ref(), Some(limit))
+            ),
+            Vec::new(),
+        ),
+        Op::Limit { offset, limit, .. } => {
+            (page_details(offset.as_ref(), limit.as_ref()), Vec::new())
+        }
+        Op::Unwind { slot: s, source } => (format!("{source:?} AS {}", slot(s)), vec![slot(s)]),
         Op::Insert { pattern, .. } => (
             format!(
                 "{} nodes, {} edges",

@@ -172,6 +172,10 @@ lpg_test! {
     /// parameters of its type; every not expressible file holds no
     /// statement; the coverage is the one of the #110 coverage DECISION.
     async fn every_translated_snb_statement_parses_and_binds(ctx) {
+        // Binding is checked, not the handling of refused reservations:
+        // the cranky accountant's random 51N72 would fail an EXPLAIN that
+        // binds (seed 6D32E9798D0BE0A3:A95F1D9853A42368, rmp #172).
+        ctx.env().suppress(Suppress::Cranky);
         let db = ctx.new_database().await;
         let s = db.session(OWNER, None, None).await.expect("a session");
         let mut count = BTreeMap::new();
@@ -207,9 +211,8 @@ lpg_test! {
             count,
             BTreeMap::from([
                 ("Call".to_owned(), 1),
-                ("Limit".to_owned(), 9),
                 ("NotExpressible".to_owned(), 6),
-                ("Translated".to_owned(), 13),
+                ("Translated".to_owned(), 22),
             ]),
             "the coverage of rmp #110"
         );

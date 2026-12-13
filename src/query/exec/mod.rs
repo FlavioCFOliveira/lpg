@@ -46,6 +46,12 @@
 
 #[cfg(test)]
 pub(crate) mod asserting;
+#[cfg(test)]
+mod element_cache_tests;
+#[cfg(test)]
+mod for_tests;
+#[cfg(test)]
+mod limit_tests;
 mod ops;
 pub(crate) mod profile;
 #[cfg(test)]
@@ -222,6 +228,86 @@ pub(crate) struct State {
     pub(crate) peak_memory: u64,
     /// PROFILE's statistics, by operator, when profiling.
     pub(crate) profile: Option<profile::Profiler>,
+    /// The decoded records of the elements read last, for a statement
+    /// that cannot write (rmp #168); `None` for any other.
+    pub(crate) elements: Option<ElementCache>,
+}
+
+/// The decoded record of an element, or its absence from every graph of
+/// the statement.
+#[derive(Debug)]
+enum ElementRecord {
+    Node(crate::storage::graph::NodeRecord),
+    Edge(crate::storage::graph::EdgeRecord),
+    Missing,
+}
+
+/// The records of the last [`ElementCache::SIZE`] elements whose
+/// properties or tokens a statement read (rmp #168).
+///
+/// An expression reads an element's properties one at a time, and each
+/// read fetched and decoded the whole record again: a row of IC9 read
+/// each message's record five times and each friend's three times, and a
+/// filter on the label and one on a property after an expansion read it
+/// twice more. The cache keeps the decoded record of the most recently
+/// read elements, so a row reads each element once, as PostgreSQL
+/// deforms a tuple once into its slot and serves each attribute from it
+/// (R-PG @ `71e406c` `src/include/executor/tuptable.h` `slot_getattr`,
+/// `tts_nvalid`), and Memgraph serves properties from the vertex it
+/// holds (R-MG @ `dd8267b` `src/storage/v2/vertex_accessor.cpp`
+/// `GetProperty`).
+///
+/// It holds records only for a statement that cannot write (a read
+/// statement, [`StatementKind::Read`]): the snapshot and the
+/// transaction's own changes do not move while it runs, so a cached
+/// record is the one a new read would return. It keeps only records of at
+/// most [`ElementCache::MAX_RECORD_BYTES`], so it holds at most
+/// `SIZE * MAX_RECORD_BYTES` (32 KiB) uncharged, the same order as the
+/// one record an uncached read decodes; a larger record is read again
+/// each time, as without the cache.
+#[derive(Debug, Default)]
+pub(crate) struct ElementCache {
+    /// `(is a node, identifier, record)`, most recently used last.
+    entries: Vec<(bool, u64, ElementRecord)>,
+}
+
+impl ElementCache {
+    /// The most records kept: the elements one row of the measured
+    /// statements reads (rmp #168: a message, its creator and the
+    /// pattern's other nodes).
+    const SIZE: usize = 8;
+
+    /// The largest record kept, in the bytes [`value_bytes`] counts.
+    pub(crate) const MAX_RECORD_BYTES: usize = 4 << 10;
+
+    /// The bytes `rec` holds.
+    fn record_bytes(rec: &ElementRecord) -> usize {
+        let props = |p: &[(u64, Value)]| p.iter().map(|(_, v)| 8 + value_bytes(v)).sum::<usize>();
+        match rec {
+            ElementRecord::Node((labels, p)) => 8 * labels.len() + props(p),
+            ElementRecord::Edge(e) => 24 + props(&e.props),
+            ElementRecord::Missing => 0,
+        }
+    }
+
+    /// The position of the record of an element.
+    fn find(&self, node: bool, id: u64) -> Option<usize> {
+        self.entries
+            .iter()
+            .rposition(|(n, i, _)| *n == node && *i == id)
+    }
+
+    /// Keeps `rec`, dropping the least recently used record when full;
+    /// a record larger than [`Self::MAX_RECORD_BYTES`] is not kept.
+    fn insert(&mut self, node: bool, id: u64, rec: ElementRecord) {
+        if Self::record_bytes(&rec) > Self::MAX_RECORD_BYTES {
+            return;
+        }
+        if self.entries.len() == Self::SIZE {
+            self.entries.remove(0);
+        }
+        self.entries.push((node, id, rec));
+    }
 }
 
 impl State {
@@ -532,6 +618,13 @@ impl Workspace {
         Ok(())
     }
 
+    /// Takes back `bytes` granted earlier, keeping the reservation: an
+    /// operator that freed rows makes room for others (the bounded heap of
+    /// `Top`, rmp #164).
+    pub(crate) fn give_back(&mut self, bytes: u64) {
+        self.used = self.used.saturating_sub(bytes);
+    }
+
     /// The workspace as the budget of a spill primitive, with the
     /// statement's status check as its tick.
     pub(crate) fn budget<'w, 'c, 'a>(
@@ -585,50 +678,27 @@ impl Env for Cx<'_> {
     }
 
     fn property(&mut self, element: &Value, key: u64) -> Result<Value, Error> {
-        for g in self.st.graphs.clone() {
-            match *element {
-                Value::Node(id) => {
-                    if let Some((_, props)) = self.tx.node(&g, id)? {
-                        return Ok(props
-                            .into_iter()
-                            .find(|(k, _)| *k == key)
-                            .map_or(Value::Null, |(_, v)| v));
-                    }
-                }
-                Value::Edge(id) => {
-                    if let Some(e) = self.tx.edge(&g, id)? {
-                        return Ok(e
-                            .props
-                            .into_iter()
-                            .find(|(k, _)| *k == key)
-                            .map_or(Value::Null, |(_, v)| v));
-                    }
-                }
-                _ => {}
-            }
-        }
+        let find = |props: &[(u64, Value)]| {
+            props
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map_or(Value::Null, |(_, v)| v.clone())
+        };
         // An element no graph of the statement holds (deleted by another
         // statement of the transaction): its properties read as NULL.
-        Ok(Value::Null)
+        self.with_record(element, |r| match r {
+            ElementRecord::Node((_, props)) => find(props),
+            ElementRecord::Edge(e) => find(&e.props),
+            ElementRecord::Missing => Value::Null,
+        })
     }
 
     fn tokens(&mut self, element: &Value) -> Result<Vec<u64>, Error> {
-        for g in self.st.graphs.clone() {
-            match *element {
-                Value::Node(id) => {
-                    if let Some((labels, _)) = self.tx.node(&g, id)? {
-                        return Ok(labels);
-                    }
-                }
-                Value::Edge(id) => {
-                    if let Some(e) = self.tx.edge(&g, id)? {
-                        return Ok(vec![e.ty]);
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(Vec::new())
+        self.with_record(element, |r| match r {
+            ElementRecord::Node((labels, _)) => labels.clone(),
+            ElementRecord::Edge(e) => vec![e.ty],
+            ElementRecord::Missing => Vec::new(),
+        })
     }
 
     fn exists(&mut self, sub: usize, row: &[Value]) -> Result<bool, Error> {
@@ -660,6 +730,50 @@ impl Env for Cx<'_> {
 
     fn token(&self, kind: crate::catalog::TokenKind, name: &str) -> Option<u64> {
         self.tx.engine().token_id(kind, name)
+    }
+}
+
+impl Cx<'_> {
+    /// Reads the record of `element` from the first graph of the statement
+    /// that holds it and applies `f` to it; through the element cache when
+    /// the statement has one. A value that is not an element is
+    /// [`ElementRecord::Missing`].
+    fn with_record<R>(
+        &mut self,
+        element: &Value,
+        f: impl FnOnce(&ElementRecord) -> R,
+    ) -> Result<R, Error> {
+        let (node, id) = match *element {
+            Value::Node(id) => (true, id),
+            Value::Edge(id) => (false, id),
+            _ => return Ok(f(&ElementRecord::Missing)),
+        };
+        if let Some(c) = &mut self.st.elements
+            && let Some(i) = c.find(node, id)
+        {
+            // Most recently used last.
+            let e = c.entries.remove(i);
+            c.entries.push(e);
+            return Ok(f(&c.entries[c.entries.len() - 1].2));
+        }
+        let mut rec = ElementRecord::Missing;
+        for i in 0..self.st.graphs.len() {
+            let g = &self.st.graphs[i];
+            if node {
+                if let Some(n) = self.tx.node(g, id)? {
+                    rec = ElementRecord::Node(n);
+                    break;
+                }
+            } else if let Some(e) = self.tx.edge(g, id)? {
+                rec = ElementRecord::Edge(e);
+                break;
+            }
+        }
+        let out = f(&rec);
+        if let Some(c) = &mut self.st.elements {
+            c.insert(node, id, rec);
+        }
+        Ok(out)
     }
 }
 
@@ -1001,6 +1115,7 @@ fn start_prepared(
         counters: Counters::default(),
         peak_memory: 0,
         profile: profiler,
+        elements: (p.kind == StatementKind::Read && !p.catalog).then(ElementCache::default),
     };
     Ok(Cursor {
         root,

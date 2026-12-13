@@ -3,10 +3,7 @@
  * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
  * cypher/queries/interactive-complex-11.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
  * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
- * STATUS: translated-limit 10
- * The source's final `LIMIT 10` is not GQL that lpg supports (GQ13); the
- * replay keeps the first 10 rows of this fully ordered result (rmp #110,
- * coordinator DECISION 1237).
+ * STATUS: translated
  * `-[:KNOWS*1..2]-(friend)` with `NOT person = friend` is the set of persons
  * one or two KNOWS hops away (quantified paths, G035, G036, are not
  * supported): `friend` is a KNOWS neighbour of `y`, where `y` is the person
@@ -31,3 +28,4 @@ RETURN DISTINCT friend.id AS personId, friend.firstName AS personFirstName,
        friend.lastName AS personLastName, company.name AS organizationName,
        workAt.workFrom AS organizationWorkFromYear, workAt AS workAt
 ORDER BY organizationWorkFromYear ASC, personId ASC, organizationName DESC
+LIMIT 10

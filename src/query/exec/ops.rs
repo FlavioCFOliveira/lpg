@@ -37,6 +37,7 @@ use super::profile::{Profiled, Profiler};
 use super::write;
 use super::{BATCH, Batch, Cx, Held, Operator, Workspace, row_bytes};
 use crate::error::Error;
+use crate::gqlstatus::codes;
 use crate::query::aggregate::{Accumulator, AggKind};
 use crate::query::expr::{Expr, Slot, condition, eval, is_true};
 use crate::query::plan::{Node, Op, Seek};
@@ -224,6 +225,42 @@ pub(super) fn build(n: &Node, prof: &mut Option<Profiler>, asserting: bool) -> B
             keys: keys.clone(),
             ws: Workspace::default(),
             sorted: None,
+            done: false,
+        }),
+        Op::Top {
+            keys,
+            offset,
+            limit,
+            exhaustive,
+        } => Box::new(Top {
+            child: child(),
+            keys: keys.clone(),
+            offset: offset.clone(),
+            limit: limit.clone(),
+            exhaustive: *exhaustive,
+            ws: Workspace::default(),
+            out: TopOut::Start,
+        }),
+        Op::Unwind { slot, source } => Box::new(Unwind {
+            child: child(),
+            slot: *slot,
+            source: source.clone(),
+            input: None,
+            row: 0,
+            list: None,
+            pos: 0,
+            done: false,
+        }),
+        Op::Limit {
+            offset,
+            limit,
+            exhaustive,
+        } => Box::new(Limit {
+            child: child(),
+            offset: offset.clone(),
+            limit: limit.clone(),
+            exhaustive: *exhaustive,
+            window: None,
             done: false,
         }),
         Op::Insert { graph, pattern } => write::insert(child(), *graph, pattern.clone()),
@@ -1753,6 +1790,404 @@ impl Operator for Sort {
     }
 }
 
+/// The value of an `OFFSET` or `LIMIT` (`what`), a literal or a parameter
+/// (rmp #164): a non-negative INT64, else 22G03 (ID062: the declared type
+/// of a non-negative integer specification is INT64). PostgreSQL
+/// (`nodeLimit.c` `recompute_limits`) and Memgraph (`LimitCursor::Pull`)
+/// evaluate it at the operator's first call, as here.
+///
+/// The message names the clause, never the value (IV016, FR-OBS-002).
+fn page_count(e: &Expr, what: &str, cx: &mut Cx<'_>) -> Result<u64, Error> {
+    match eval(e, &[], cx)? {
+        Value::Int(n) if n >= 0 => Ok(n.unsigned_abs()),
+        _ => Err(Error::new(
+            codes::C22G03,
+            format!("invalid value type: the value of {what} must be a non-negative integer"),
+        )),
+    }
+}
+
+/// Reads `child` to its end, discarding its rows: a page over writes
+/// (`exhaustive`) lets every write happen.
+fn drain(child: &mut dyn Operator, cx: &mut Cx<'_>) -> Result<(), Error> {
+    while child.next_batch(cx)?.is_some() {}
+    Ok(())
+}
+
+/// `OFFSET` and `LIMIT` (rmp #164; TS-20 Limit): skips `offset` rows,
+/// returns at most `limit`, then returns `None` without pulling its input
+/// again, so the operators below stop early (PostgreSQL `nodeLimit.c`
+/// `ExecLimit`, Memgraph `LimitCursor`). A limit of 0 pulls nothing. With
+/// `exhaustive` (its input writes) it reads its input to the end instead.
+struct Limit {
+    child: Box<dyn Operator>,
+    offset: Option<Expr>,
+    limit: Option<Expr>,
+    exhaustive: bool,
+    /// Rows still to skip and still to return (`None`: no limit),
+    /// computed at the first call.
+    window: Option<(u64, Option<u64>)>,
+    done: bool,
+}
+
+impl Operator for Limit {
+    fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
+        if self.done {
+            return Ok(None);
+        }
+        let (mut skip, mut left) = match self.window {
+            Some(w) => w,
+            None => {
+                let skip = match &self.offset {
+                    Some(e) => page_count(e, "OFFSET", cx)?,
+                    None => 0,
+                };
+                let left = match &self.limit {
+                    Some(e) => Some(page_count(e, "LIMIT", cx)?),
+                    None => None,
+                };
+                (skip, left)
+            }
+        };
+        let out = loop {
+            if left == Some(0) {
+                if self.exhaustive {
+                    drain(&mut *self.child, cx)?;
+                }
+                break None;
+            }
+            let Some(b) = self.child.next_batch(cx)? else {
+                break None;
+            };
+            let n = b.len() as u64;
+            if skip >= n {
+                skip -= n;
+                continue;
+            }
+            let take = left.map_or(n - skip, |l| l.min(n - skip));
+            left = left.map(|l| l - take);
+            if skip == 0 && take == n {
+                break Some(b);
+            }
+            let mut part = Batch::new(b.width());
+            for i in skip..skip + take {
+                part.push(b.row(i as usize));
+            }
+            skip = 0;
+            break Some(part);
+        };
+        self.window = Some((skip, left));
+        self.done = out.is_none();
+        Ok(out)
+    }
+
+    fn reset(&mut self) {
+        self.child.reset();
+        self.window = None;
+        self.done = false;
+    }
+}
+
+/// `FOR slot IN source` (rmp #172; TS-20 Unwind): for each input row, one
+/// row per element of the list `source` evaluates to, the element in
+/// `slot`, in list order. A NULL source gives no row, as Cypher's `UNWIND
+/// null` (openCypher 9 "UNWIND"; Neo4j, Memgraph `Unwind`), and an empty
+/// list none; any other value fails with 22G03: the ISO BNF insert makes
+/// `<for item source>` a list value expression (a binding table source is
+/// GQ23), where Neo4j would return a scalar as one row. The operator keeps
+/// the input batch, the row it is at and that row's list, and returns at
+/// most one batch per call (PostgreSQL's `unnest` is a set-returning
+/// function evaluated per row in the same way, `ProjectSet`).
+struct Unwind {
+    child: Box<dyn Operator>,
+    slot: Slot,
+    source: Expr,
+    input: Option<Batch>,
+    row: usize,
+    /// The current row's list, and the next element to return.
+    list: Option<crate::sync::Arc<[Value]>>,
+    pos: usize,
+    done: bool,
+}
+
+impl Operator for Unwind {
+    fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
+        let mut out = Batch::new(cx.st.width);
+        while !out.is_full() {
+            if let (Some(b), Some(l)) = (&self.input, &self.list) {
+                if self.pos < l.len() {
+                    let mut r = b.row(self.row).to_vec();
+                    r[self.slot] = l[self.pos].clone();
+                    self.pos += 1;
+                    out.push_owned(r);
+                    cx.st.tick()?;
+                    continue;
+                }
+                self.list = None;
+                self.row += 1;
+            }
+            if self.done {
+                break;
+            }
+            let have_row = self.input.as_ref().is_some_and(|b| self.row < b.len());
+            if !have_row {
+                match self.child.next_batch(cx)? {
+                    Some(b) => {
+                        self.input = Some(b);
+                        self.row = 0;
+                    }
+                    None => {
+                        self.input = None;
+                        self.done = true;
+                        break;
+                    }
+                }
+            }
+            let Some(b) = &self.input else { break };
+            match eval(&self.source, b.row(self.row), cx)? {
+                Value::List(l) => {
+                    self.list = Some(l);
+                    self.pos = 0;
+                }
+                Value::Null => self.row += 1,
+                _ => {
+                    return Err(Error::new(
+                        codes::C22G03,
+                        "invalid value type: the source of FOR must be a list",
+                    ));
+                }
+            }
+        }
+        Ok((!out.is_empty()).then_some(out))
+    }
+
+    fn reset(&mut self) {
+        self.child.reset();
+        self.input = None;
+        self.row = 0;
+        self.list = None;
+        self.pos = 0;
+        self.done = false;
+    }
+}
+
+/// One row of the bounded heap of [`Top`]: its sort key, the row, and the
+/// bytes charged for it.
+struct TopRow {
+    key: Vec<u8>,
+    row: Vec<Value>,
+    bytes: u64,
+}
+
+impl PartialEq for TopRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+}
+
+impl Eq for TopRow {}
+
+impl PartialOrd for TopRow {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TopRow {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key.cmp(&other.key)
+    }
+}
+
+/// The bytes charged for a heap row beyond its key and its values: the
+/// [`TopRow`] and the heap slot.
+const TOP_ROW_OVERHEAD: u64 = 64;
+
+/// What [`Top`] returns from.
+enum TopOut {
+    /// Before its first call.
+    Start,
+    /// The heap's rows in order, from the offset on.
+    Memory(std::vec::IntoIter<TopRow>),
+    /// The sorter's records (the heap outgrew the workspace), with the rows
+    /// still to skip and to return.
+    Sorted(Box<Sorted>, u64, u64),
+    /// Done.
+    End,
+}
+
+/// `ORDER BY … [OFFSET o] LIMIT l` (rmp #164; TS-20 Top): the first
+/// `k = o + l` rows in sort order, of which it returns those from `o`.
+///
+/// Rows are keyed exactly as [`Sort`] keys them (each key's
+/// [`key::encode_order`], then `BE64(n)`, `n` the input row number), so
+/// ties keep the input order and the result is the full sort's `[o, o+l)`.
+/// The `k` smallest keys live in a max-heap charged to the operator's
+/// workspace: a row whose key is not below the heap's top is discarded
+/// after one comparison, otherwise it replaces the top (PostgreSQL
+/// `tuplesort.c` `TSS_BOUNDED`, R-PG @ `71e406c` lines 1137-1205; DuckDB
+/// @ `7d751a9` `src/common/sort/topn_heap.cpp`, `heap_size = limit +
+/// offset`). When the workspace refuses to grow (a large `k`), the heap's
+/// rows and the rest of the input go to the external sorter, as `Sort`
+/// does (PostgreSQL keeps its tape sort, DuckDB its full sort), and the
+/// window is read from its output. A limit of 0 pulls nothing unless
+/// `exhaustive`.
+struct Top {
+    child: Box<dyn Operator>,
+    keys: Vec<(Expr, bool)>,
+    offset: Option<Expr>,
+    limit: Expr,
+    exhaustive: bool,
+    ws: Workspace,
+    out: TopOut,
+}
+
+impl Top {
+    /// Reads the whole input into the heap, or into the sorter once the
+    /// heap outgrows the workspace; returns what to emit from.
+    fn fill(&mut self, cx: &mut Cx<'_>) -> Result<TopOut, Error> {
+        let skip = match &self.offset {
+            Some(e) => page_count(e, "OFFSET", cx)?,
+            None => 0,
+        };
+        let limit = page_count(&self.limit, "LIMIT", cx)?;
+        if limit == 0 {
+            if self.exhaustive {
+                drain(&mut *self.child, cx)?;
+            }
+            return Ok(TopOut::End);
+        }
+        let k = skip.saturating_add(limit);
+        let mut heap: std::collections::BinaryHeap<TopRow> = std::collections::BinaryHeap::new();
+        let mut sorter: Option<Sorter> = None;
+        let mut seq = 0u64;
+        let mut key = Vec::new();
+        let mut v = Vec::new();
+        while let Some(b) = self.child.next_batch(cx)? {
+            for row in b.rows() {
+                cx.st.tick()?;
+                key.clear();
+                for (e, desc) in &self.keys {
+                    key::encode_order(&eval(e, row, cx)?, *desc, &mut key);
+                }
+                key.extend_from_slice(&seq.to_be_bytes());
+                seq += 1;
+                if let Some(s) = &mut sorter {
+                    v.clear();
+                    encode_row(row, &mut v).map_err(too_large)?;
+                    s.push_in(&key, &v, &mut self.ws.budget(cx))?;
+                    continue;
+                }
+                if heap.len() as u64 >= k {
+                    if heap.peek().is_some_and(|top| key >= top.key) {
+                        continue;
+                    }
+                    if let Some(out) = heap.pop() {
+                        self.ws.give_back(out.bytes);
+                    }
+                }
+                let bytes = row_bytes(row) + key.len() as u64 + TOP_ROW_OVERHEAD;
+                if self.ws.try_grow(cx, bytes)? {
+                    heap.push(TopRow {
+                        key: key.clone(),
+                        row: row.to_vec(),
+                        bytes,
+                    });
+                    #[cfg(test)]
+                    spy::TOP_ROWS.with(|c| c.set(c.get().max(heap.len() as u64)));
+                    continue;
+                }
+                // The heap outgrew the workspace: every row goes to the
+                // external sorter from now on (a row popped above ranks
+                // after k others, so it is not part of the window).
+                #[cfg(test)]
+                spy::TOP_SPILLS.with(|c| c.set(c.get() + 1));
+                let mut s = cx.tx.engine().op_sorter();
+                for r in heap.drain() {
+                    self.ws.give_back(r.bytes);
+                    v.clear();
+                    encode_row(&r.row, &mut v).map_err(too_large)?;
+                    s.push_in(&r.key, &v, &mut self.ws.budget(cx))?;
+                }
+                v.clear();
+                encode_row(row, &mut v).map_err(too_large)?;
+                s.push_in(&key, &v, &mut self.ws.budget(cx))?;
+                sorter = Some(s);
+            }
+        }
+        if let Some(s) = sorter {
+            let sorted = finish_sort(s, &mut self.ws, cx)?;
+            return Ok(TopOut::Sorted(Box::new(sorted), skip, limit));
+        }
+        let mut rows = heap.into_vec();
+        rows.sort_unstable();
+        let mut it = rows.into_iter();
+        // `skip` < k <= rows held, or the input was shorter than the offset.
+        if skip > 0 {
+            it.nth(usize::try_from(skip - 1).unwrap_or(usize::MAX));
+        }
+        Ok(TopOut::Memory(it))
+    }
+}
+
+impl Operator for Top {
+    fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
+        if matches!(self.out, TopOut::Start) {
+            self.out = self.fill(cx)?;
+        }
+        let mut b = Batch::new(cx.st.width);
+        match &mut self.out {
+            TopOut::Start | TopOut::End => {}
+            TopOut::Memory(it) => {
+                for r in it.by_ref() {
+                    b.push_owned(r.row);
+                    cx.st.tick()?;
+                    if b.is_full() {
+                        break;
+                    }
+                }
+            }
+            TopOut::Sorted(sorted, skip, left) => {
+                while *skip > 0 {
+                    if sorted.next_record()?.is_none() {
+                        break;
+                    }
+                    *skip -= 1;
+                    cx.st.tick()?;
+                }
+                while *left > 0 && !b.is_full() {
+                    let Some((_, v)) = sorted.next_record()? else {
+                        break;
+                    };
+                    let row = decode_row(v).ok_or_else(corrupt)?;
+                    if row.len() != cx.st.width {
+                        return Err(corrupt());
+                    }
+                    b.push_owned(row);
+                    *left -= 1;
+                    cx.st.tick()?;
+                }
+            }
+        }
+        if b.is_empty() {
+            self.out = TopOut::End;
+            self.ws.release();
+            return Ok(None);
+        }
+        Ok(Some(b))
+    }
+
+    fn reset(&mut self) {
+        self.child.reset();
+        self.out = TopOut::Start;
+        self.ws.release();
+    }
+
+    fn held(&self) -> u64 {
+        self.ws.peak()
+    }
+}
+
 /// Test hooks of the spilling operators (rmp #89, #90).
 #[cfg(test)]
 pub(crate) mod spy {
@@ -1773,5 +2208,10 @@ pub(crate) mod spy {
         /// Runs written by the operators' sorters, counted when each ends
         /// its input.
         pub(crate) static RUNS: Cell<u64> = const { Cell::new(0) };
+        /// The most rows a `Top` heap held at once (rmp #164).
+        pub(crate) static TOP_ROWS: Cell<u64> = const { Cell::new(0) };
+        /// Times a `Top` heap outgrew its workspace and moved to the
+        /// external sorter (rmp #164).
+        pub(crate) static TOP_SPILLS: Cell<u64> = const { Cell::new(0) };
     }
 }

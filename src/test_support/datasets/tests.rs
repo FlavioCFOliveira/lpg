@@ -13,8 +13,7 @@ use rand::rngs::ChaCha8Rng;
 
 use super::catalogue::{Catalogue, Checksum, Tier, cached_files, check_cache_location};
 use super::ingest::{
-    EdgeReader, EdgeRow, GraphDigest, NodeKey, ParallelOptions, STATEMENT_EDGES, batch_statements,
-    node_keys,
+    EdgeReader, EdgeRow, GraphDigest, NodeKey, ParallelOptions, batch_statements, node_keys,
 };
 use super::prepare::{
     CsvSet, Dedup, Prepared, Rows, SortLimits, Source, Table, TableKind, id_space, merge,
@@ -504,12 +503,12 @@ fn the_edge_rows_find_nodes_by_space_key() {
     assert!(err.contains("key properties"), "{err}");
 }
 
-/// rmp #166: an edge batch is split into statements of at most
-/// `STATEMENT_EDGES` edges, in batch order; each finds both endpoints of
-/// each of its edges by key, with the edge's values as parameters, and
-/// inserts its edges.
+/// rmp #172: an edge batch becomes one `FOR` statement per edge shape
+/// (endpoint labels and keys, type, property keys), in order of each
+/// shape's first edge; its parameter is the list of the shape's edges as
+/// records `{s, e, p0, …}`, in batch order.
 #[test]
-fn an_edge_batch_is_split_into_statements_of_a_few_edges() {
+fn an_edge_batch_is_one_for_statement_per_shape() {
     let person = Arc::new(NodeKey {
         property: "id".to_owned(),
         label: Some("Person".to_owned()),
@@ -532,49 +531,81 @@ fn an_edge_batch_is_split_into_statements_of_a_few_edges() {
             Vec::new()
         },
     };
-    // One statement: the text and the parameters of two edges.
+    let record = |fields: Vec<(&str, Value)>| {
+        Value::Record(
+            fields
+                .into_iter()
+                .map(|(n, v)| (Arc::from(n), v))
+                .collect::<Vec<_>>()
+                .into(),
+        )
+    };
     let st = batch_statements("/g", &[row(0), row(1)]);
-    assert_eq!(st.len(), 1);
     assert_eq!(
-        st[0].0,
-        "USE /g MATCH (a0:`Person` {`id`: $s0}), (b0:`Person` {`id`: $e0}), \
-         (a1:`Person` {`id`: $s1}), (b1 {`name`: $e1}) \
-         INSERT (a0)-[:`KNOWS` {`since`: $p0_0}]->(b0), (a1)-[:`HAS`]->(b1)"
+        st,
+        vec![
+            (
+                "USE /g FOR r IN $rows MATCH (a:`Person` {`id`: r.s}), (b:`Person` {`id`: r.e}) \
+                 INSERT (a)-[:`KNOWS` {`since`: r.p0}]->(b)"
+                    .to_owned(),
+                Parameters::from([(
+                    "rows".to_owned(),
+                    Value::List(
+                        vec![record(vec![
+                            ("s", Value::Int(0)),
+                            ("e", Value::Int(1)),
+                            ("p0", Value::Int(2000)),
+                        ])]
+                        .into()
+                    )
+                )])
+            ),
+            (
+                "USE /g FOR r IN $rows MATCH (a:`Person` {`id`: r.s}), (b {`name`: r.e}) \
+                 INSERT (a)-[:`HAS`]->(b)"
+                    .to_owned(),
+                Parameters::from([(
+                    "rows".to_owned(),
+                    Value::List(
+                        vec![record(vec![
+                            ("s", Value::Int(1)),
+                            ("e", Value::string("t 1")),
+                        ])]
+                        .into()
+                    )
+                )])
+            ),
+        ]
     );
-    assert_eq!(
-        st[0].1,
-        Parameters::from([
-            ("s0".to_owned(), Value::Int(0)),
-            ("e0".to_owned(), Value::Int(1)),
-            ("p0_0".to_owned(), Value::Int(2000)),
-            ("s1".to_owned(), Value::Int(1)),
-            ("e1".to_owned(), Value::string("t 1")),
-        ])
-    );
-    // Runs of at most STATEMENT_EDGES edges, in order, covering the batch.
-    for n in [
-        1,
-        STATEMENT_EDGES,
-        STATEMENT_EDGES + 1,
-        3 * STATEMENT_EDGES + 5,
-    ] {
-        let rows: Vec<EdgeRow> = (0..n as i64).map(row).collect();
+    // Every edge once, each shape's edges in batch order, at most one
+    // statement per shape (four shapes here).
+    for n in [1i64, 7, 200] {
+        let rows: Vec<EdgeRow> = (0..n).map(row).collect();
         let st = batch_statements("/g", &rows);
-        assert_eq!(st.len(), n.div_ceil(STATEMENT_EDGES), "n = {n}");
-        let mut next = 0;
-        for (gql, params) in &st {
-            let m = gql.matches(")-[:").count();
-            assert!((1..=STATEMENT_EDGES).contains(&m), "n = {n}: {m} edges");
-            for i in 0..m {
-                assert_eq!(
-                    params.get(&format!("s{i}")),
-                    Some(&Value::Int(next)),
-                    "n = {n}"
-                );
-                next += 1;
-            }
+        assert!(st.len() <= 4, "n = {n}");
+        let mut seen = Vec::new();
+        for (_, params) in &st {
+            let Some(Value::List(l)) = params.get("rows") else {
+                panic!("a list of rows")
+            };
+            let starts: Vec<i64> = l
+                .iter()
+                .map(|r| match r {
+                    Value::Record(f) => match f[0].1 {
+                        Value::Int(i) => i,
+                        _ => panic!("an integer start"),
+                    },
+                    _ => panic!("a record"),
+                })
+                .collect();
+            assert!(
+                starts.windows(2).all(|w| w[0] < w[1]),
+                "n = {n}: batch order"
+            );
+            seen.extend(starts);
         }
-        assert_eq!(next, n as i64);
+        seen.sort_unstable();
+        assert_eq!(seen, (0..n).collect::<Vec<_>>(), "n = {n}");
     }
 }
 

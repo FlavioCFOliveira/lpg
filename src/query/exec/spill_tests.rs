@@ -40,6 +40,7 @@ pub(super) fn state(check: Option<super::Check>) -> State {
         counters: Counters::default(),
         peak_memory: 0,
         profile: None,
+        elements: None,
     }
 }
 

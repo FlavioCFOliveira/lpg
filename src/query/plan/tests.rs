@@ -528,3 +528,36 @@ lpg_test! {
         }
     }
 }
+
+/// rmp #171: planning a `MATCH` of p node patterns, each with a label and
+/// a key equality, examines a number of predicates linear in p: four times
+/// the patterns cost about four times the visits (a scan of every
+/// predicate per pattern would cost sixteen).
+#[test]
+fn planning_visits_predicates_linearly_in_the_patterns() {
+    let (_d, e) = db();
+    rows(&e, "INSERT (:V {id: 0})");
+    let visits = |p: usize| {
+        let mut text = String::from("MATCH ");
+        let mut params = Params::new();
+        for i in 0..p {
+            if i > 0 {
+                text.push_str(", ");
+            }
+            text.push_str(&format!("(n{i}:V {{id: $p{i}}})"));
+            params.insert(format!("p{i}"), Value::Int(i as i64));
+        }
+        text.push_str(" RETURN n0");
+        spy::PREDICATE_VISITS.with(|c| c.set(0));
+        plan_of(&e, &text, &params);
+        spy::PREDICATE_VISITS.with(std::cell::Cell::get)
+    };
+    let (v16, v64, v256) = (visits(16), visits(64), visits(256));
+    assert!(v16 > 0);
+    for (small, big) in [(v16, v64), (v64, v256)] {
+        assert!(
+            (big as f64) <= 4.5 * small as f64,
+            "visits {v16} / {v64} / {v256} for 16 / 64 / 256 patterns"
+        );
+    }
+}

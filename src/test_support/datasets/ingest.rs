@@ -9,14 +9,16 @@
 //!   [`ImportMode::Transactional`] request. **Edges:** once every node
 //!   part has committed, *K* sessions create the edges at once, each its
 //!   balanced share, in batches of `batch` edges, each in one
-//!   serializable transaction of statements of at most
-//!   [`STATEMENT_EDGES`] edges ([`batch_statements`]), each
-//!   `MATCH (a0 {key: $s0}), (b0 {key: $e0}), … INSERT (a0)-[:T0 {…}]->(b0), …`,
-//!   which finds the endpoints by their key property. Statements of
-//!   several edges, not one per edge, keep the statements few: a test run
-//!   that spills at every chance opens files for each statement (rmp #108
-//!   FINDING); statements of at most [`STATEMENT_EDGES`] edges keep the
-//!   cost per edge low (rmp #166). The importer
+//!   serializable transaction of one statement per edge shape
+//!   ([`batch_statements`]), each
+//!   `FOR r IN $rows MATCH (a {key: r.s}), (b {key: r.e}) INSERT (a)-[:T {…}]->(b)`
+//!   over the shape's edges as a list of records, which finds the
+//!   endpoints by their key property. A statement whose text does not
+//!   depend on the batch keeps the statements few (a test run that spills
+//!   at every chance opens files for each statement, rmp #108 FINDING)
+//!   and its cost per edge constant: the earlier statements of at most 16
+//!   patterns per edge pair were 3.5 % slower on the 1 M-edge load (rmp
+//!   #172 TEST). The importer
 //!   connects an edge only to nodes of its own request (FR-IMP-005,
 //!   FINDING 1132), so edges cannot be split across import requests. A
 //!   node import or an edge batch is run again after a serialization
@@ -408,59 +410,76 @@ impl EdgeReader {
     }
 }
 
-/// The most edges of one edge statement ([`batch_statements`]). A
-/// statement with one pattern per edge costs O(*n*²) in its number of
-/// edges *n* to plan and to run (each node pattern scans every predicate;
-/// each nested level copies the rows of the levels before it), so a
-/// batch is split into statements of at most this many edges, run in its
-/// one transaction (rmp #166 FINDING and DECISION).
-pub(crate) const STATEMENT_EDGES: usize = 16;
-
 /// The statements that create the edges `rows` in the graph at `graph`:
-/// one per run of at most [`STATEMENT_EDGES`] edges, in order, each a
-/// `MATCH` of both endpoints of every edge of the run by key, then one
-/// `INSERT` of every edge of the run. Each key matches one node, so the
-/// `MATCH` has one row; an endpoint that matches no node leaves it
-/// without a row and the run creates nothing, which the equivalence
-/// check reports.
+/// one `FOR` statement per edge shape ([`for_statements`], rmp #172).
 #[must_use]
 pub(crate) fn batch_statements(graph: &str, rows: &[EdgeRow]) -> Vec<(String, Parameters)> {
-    rows.chunks(STATEMENT_EDGES)
-        .map(|run| run_statement(graph, run))
-        .collect()
+    for_statements(graph, rows)
 }
 
-/// The statement of [`batch_statements`] for the run `rows`.
-fn run_statement(graph: &str, rows: &[EdgeRow]) -> (String, Parameters) {
-    let mut params = Parameters::new();
-    let (mut nodes, mut edges) = (Vec::new(), Vec::new());
-    for (i, r) in rows.iter().enumerate() {
-        nodes.push(node_pattern(
-            &format!("a{i}"),
-            &r.start.0,
-            &format!("$s{i}"),
-        ));
-        nodes.push(node_pattern(&format!("b{i}"), &r.end.0, &format!("$e{i}")));
-        params.insert(format!("s{i}"), r.start.1.clone());
-        params.insert(format!("e{i}"), r.end.1.clone());
-        let mut props = Vec::with_capacity(r.props.len());
-        for (j, (k, v)) in r.props.iter().enumerate() {
-            props.push(format!("{}: $p{i}_{j}", quote(k)));
-            params.insert(format!("p{i}_{j}"), v.clone());
+/// The shape of an edge row: what its statement's text depends on.
+type Shape = (Arc<NodeKey>, Arc<NodeKey>, Arc<str>, Vec<String>);
+
+/// The statements that create the edges `rows` in the graph at `graph`
+/// with `FOR` over a list (rmp #172): one statement per shape (endpoint
+/// labels and key properties, edge type, property keys), in order of each
+/// shape's first edge, `FOR r IN $rows MATCH (a {key: r.s}), (b {key: r.e})
+/// INSERT (a)-[:T {k: r.p0, …}]->(b)`, with the shape's edges as a list of
+/// records `{s, e, p0, …}` in batch order. The text does not depend on the
+/// number of edges, as the LDBC and Memgraph loaders send one `UNWIND`
+/// statement per batch. Each key matches one node; an endpoint that
+/// matches no node leaves its row without a match, which the equivalence
+/// check reports.
+fn for_statements(graph: &str, rows: &[EdgeRow]) -> Vec<(String, Parameters)> {
+    let mut order: Vec<Shape> = Vec::new();
+    let mut groups: BTreeMap<Shape, Vec<Value>> = BTreeMap::new();
+    for r in rows {
+        let shape: Shape = (
+            r.start.0.clone(),
+            r.end.0.clone(),
+            r.ty.clone(),
+            r.props.iter().map(|(k, _)| k.clone()).collect(),
+        );
+        let mut fields: Vec<(Arc<str>, Value)> = Vec::with_capacity(2 + r.props.len());
+        fields.push((Arc::from("s"), r.start.1.clone()));
+        fields.push((Arc::from("e"), r.end.1.clone()));
+        for (j, (_, v)) in r.props.iter().enumerate() {
+            fields.push((Arc::from(format!("p{j}").as_str()), v.clone()));
         }
-        let props = if props.is_empty() {
-            String::new()
-        } else {
-            format!(" {{{}}}", props.join(", "))
-        };
-        edges.push(format!("(a{i})-[:{}{props}]->(b{i})", quote(&r.ty)));
+        let record = Value::Record(fields.into());
+        match groups.get_mut(&shape) {
+            Some(g) => g.push(record),
+            None => {
+                order.push(shape.clone());
+                groups.insert(shape, vec![record]);
+            }
+        }
     }
-    let gql = format!(
-        "USE {graph} MATCH {} INSERT {}",
-        nodes.join(", "),
-        edges.join(", ")
-    );
-    (gql, params)
+    order
+        .into_iter()
+        .map(|shape| {
+            let list = groups.remove(&shape).unwrap_or_default();
+            let (start, end, ty, keys) = shape;
+            let props = if keys.is_empty() {
+                String::new()
+            } else {
+                let items: Vec<String> = keys
+                    .iter()
+                    .enumerate()
+                    .map(|(j, k)| format!("{}: r.p{j}", quote(k)))
+                    .collect();
+                format!(" {{{}}}", items.join(", "))
+            };
+            let gql = format!(
+                "USE {graph} FOR r IN $rows MATCH {}, {} INSERT (a)-[:{}{props}]->(b)",
+                node_pattern("a", &start, "r.s"),
+                node_pattern("b", &end, "r.e"),
+                quote(&ty)
+            );
+            let params = Parameters::from([("rows".to_owned(), Value::List(list.into()))]);
+            (gql, params)
+        })
+        .collect()
 }
 
 /// A test hook of the parallel path: given the graph and an edge batch,

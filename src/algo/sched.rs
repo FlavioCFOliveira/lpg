@@ -853,6 +853,7 @@ mod limit_tests {
             counters: Counters::default(),
             peak_memory: 0,
             profile: None,
+            elements: None,
         }
     }
 

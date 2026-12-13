@@ -9,6 +9,6 @@
  *   with G061) is not supported, and the tag class hierarchy has no bound in
  *   the query;
  * * `collect(tag.id)` and `tag.id in tags`, `collect(DISTINCT tag.name)`:
- *   COLLECT_LIST (GF10) and list values (GV50) are not supported;
- * * `LIMIT 20` (GQ13).
+ *   COLLECT_LIST (GF10) and list values (GV50) are not supported.
+ * The final `LIMIT 20` is supported (GQ13, rmp #164).
  */

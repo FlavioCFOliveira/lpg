@@ -579,6 +579,15 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
         Expr::Slot(s) => row.get(*s).cloned().unwrap_or(Value::Null),
         Expr::Prop(src, key) => {
             let el = eval(src, row, env)?;
+            if let Value::Record(fields) = &el {
+                // A field reference (rmp #172): the ISO BNF insert makes a
+                // record expression a `<property source>`; a missing field
+                // reads NULL, as Neo4j's and Memgraph's map access.
+                return Ok(fields
+                    .iter()
+                    .find(|(n, _)| **n == *key.name)
+                    .map_or(Value::Null, |(_, v)| v.clone()));
+            }
             match (&el, key.resolve(env)) {
                 (Value::Null, _) => Value::Null,
                 (Value::Node(_) | Value::Edge(_), None) => Value::Null,

@@ -9,5 +9,8 @@
  *   COLLECT_LIST (GF10) and list values (GV50) are not supported;
  * * `shortestPath((p)-[:KNOWS*1..3]-(friend))`: shortest path search (G005
  *   with G018) and quantified edges (G036 with G060) are not supported;
- * * `LIMIT 20` before the OPTIONAL MATCHes (GQ13, GQ20).
+ * * the `ORDER BY … LIMIT 20` before the OPTIONAL MATCHes sorts an aggregated
+ *   binding table (`min(length(path))`), which needs NEXT (GQ20), on property
+ *   values, which a sort key takes only as a variable (GQ14); `LIMIT` itself
+ *   is supported (GQ13, rmp #164).
  */
