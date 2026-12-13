@@ -86,6 +86,17 @@ struct GraphResult {
     peak: u64,
 }
 
+/// The smallest memory cap the `full` tier runs at: the smallest power of
+/// two at or above the largest reservation one kernel run holds, the
+/// accountant's guarded peak per run (rmp #111, measured 2026-12-13 at a
+/// pinned cap of 2 GiB, seed `F10A58BEEC5D59F:5A30BF8814E218BA`, HEAD
+/// `e0c5a1e`): SSSP on dota-league 841 807 987 bytes (its queue grows with
+/// the 50 870 313 edges), then SSSP on kgs 358 592 896, PageRank on
+/// wiki-Talk 230 974 180; every other run is below 190 MB. The usual drawn
+/// caps (4 to 64 MiB) are all below the need, so the full tier runs at this
+/// cap; the quick tier keeps every cap.
+const FULL_CAP_FLOOR: u64 = 1 << 30;
+
 /// The suite on `tier` (module documentation).
 fn graphalytics(ctx: &mut TestContext, tier: Tier) {
     // As the Portal BASE suite: this suite checks answers on public
@@ -95,6 +106,9 @@ fn graphalytics(ctx: &mut TestContext, tier: Tier) {
         .suppress(Suppress::Cranky)
         .suppress(Suppress::ExtremeCap)
         .suppress(Suppress::SpillQuota);
+    if tier != Tier::Quick {
+        ctx.env().suppress(Suppress::CapBelow(FULL_CAP_FLOOR));
+    }
     let files: Vec<_> = ctx
         .dataset_files("graphalytics", tier)
         .into_iter()

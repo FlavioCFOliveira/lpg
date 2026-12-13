@@ -1696,6 +1696,51 @@ pub(crate) struct Replayed {
     pub(crate) rerun: u64,
 }
 
+/// The wall times of the operations of one type, printed by [`replay`]
+/// (rmp #110: they locate the types that make the replay long; nothing
+/// checks them): a read is timed from the
+/// start of its statement to its compared result while other reads are in
+/// flight, so its time includes their contention; an update is timed alone.
+#[derive(Debug, Clone, Copy, Default)]
+struct Timing {
+    /// Operations timed.
+    count: u64,
+    /// Their sum.
+    total: std::time::Duration,
+    /// The longest, and its line.
+    max: (std::time::Duration, u64),
+}
+
+impl Timing {
+    fn add(&mut self, took: std::time::Duration, line: u64) {
+        self.count += 1;
+        self.total += took;
+        if took > self.max.0 {
+            self.max = (took, line);
+        }
+    }
+}
+
+/// `timing` as one line per type, by total time, longest first.
+fn timing_table(timing: &BTreeMap<OpType, Timing>) -> String {
+    let mut v: Vec<(&OpType, &Timing)> = timing.iter().collect();
+    v.sort_by_key(|e| std::cmp::Reverse(e.1.total));
+    v.iter()
+        .map(|(ty, t)| {
+            format!(
+                "{} n={} total={:.1}s mean={:.1}ms max={:.1}ms (line {})",
+                ty.code(),
+                t.count,
+                t.total.as_secs_f64(),
+                t.total.as_secs_f64() * 1e3 / t.count.max(1) as f64,
+                t.max.0.as_secs_f64() * 1e3,
+                t.max.1
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 /// Where a read runs: in its own auto-committed statement of a session, or
 /// in an open transaction (the replay's snapshot transactions).
 #[derive(Clone, Copy)]
@@ -1905,10 +1950,11 @@ async fn begin_snapshot(s: &Session) -> Result<Transaction, String> {
 struct Readers<'a> {
     graph: &'a str,
     free: Vec<Session>,
-    set: tokio::task::JoinSet<(Flight, Outcome)>,
+    set: tokio::task::JoinSet<(Flight, Outcome, std::time::Duration)>,
     refused: Vec<Flight>,
     first: Option<(u64, String)>,
     rerun: u64,
+    timing: BTreeMap<OpType, Timing>,
 }
 
 impl Readers<'_> {
@@ -1919,7 +1965,11 @@ impl Readers<'_> {
     }
 
     /// Ends `flight`: returns its sessions, or keeps it for a solo run.
-    async fn finish(&mut self, flight: Flight, outcome: Outcome) {
+    async fn finish(&mut self, flight: Flight, outcome: Outcome, took: std::time::Duration) {
+        self.timing
+            .entry(flight.line.ty)
+            .or_default()
+            .add(took, flight.line.number);
         match outcome {
             Outcome::Refused => self.refused.push(flight),
             other => {
@@ -1935,8 +1985,8 @@ impl Readers<'_> {
     /// Waits for one read in flight to end.
     async fn join_one(&mut self) {
         if let Some(r) = self.set.join_next().await {
-            let (flight, outcome) = r.expect("a read task does not panic");
-            self.finish(flight, outcome).await;
+            let (flight, outcome, took) = r.expect("a read task does not panic");
+            self.finish(flight, outcome, took).await;
         }
     }
 
@@ -1950,9 +2000,14 @@ impl Readers<'_> {
         refused.sort_by_key(|f| f.line.number);
         for f in refused {
             self.rerun += 1;
+            let started = std::time::Instant::now();
             if let Err((_, e)) = check_read(On::Tx(&f.spare), self.graph, &f.line).await {
                 self.fail(f.line.number, e);
             }
+            self.timing
+                .entry(f.line.ty)
+                .or_default()
+                .add(started.elapsed(), f.line.number);
             let _ = f.spare.rollback().await;
             self.free.extend(f.sessions);
         }
@@ -1982,11 +2037,13 @@ impl Readers<'_> {
         let spare = begin_snapshot(&sessions[1]).await?;
         let graph = self.graph.to_owned();
         self.set.spawn(async move {
+            let started = std::time::Instant::now();
             let outcome = match check_read(On::Tx(&tx), &graph, &line).await {
                 Ok(()) => Outcome::Passed,
                 Err((true, _)) => Outcome::Refused,
                 Err((false, e)) => Outcome::Failed(e),
             };
+            let took = started.elapsed();
             let _ = tx.rollback().await;
             (
                 Flight {
@@ -1995,6 +2052,7 @@ impl Readers<'_> {
                     sessions,
                 },
                 outcome,
+                took,
             )
         });
         Ok(())
@@ -2037,6 +2095,7 @@ pub(crate) async fn replay(
         refused: Vec::new(),
         first: None,
         rerun: 0,
+        timing: BTreeMap::new(),
     };
     for (i, text) in std::io::BufReader::new(file).lines().enumerate() {
         let number = i as u64 + 1;
@@ -2054,12 +2113,24 @@ pub(crate) async fn replay(
                 out.lines, r.rerun
             );
         }
+        if out.lines % 20_000 == 0 {
+            eprintln!(
+                "NOTE: ldbc-snb replay timing after {} lines: {}",
+                out.lines,
+                timing_table(&r.timing)
+            );
+        }
         let line = parse_line(&text, number)?;
         let entry = out.per_type.entry(line.ty).or_default();
         if let OpType::Update(n) = line.ty {
+            let started = std::time::Instant::now();
             if let Err(e) = update(updater, graph, &line, n).await {
                 r.fail(number, failure(&line, &e));
             }
+            r.timing
+                .entry(line.ty)
+                .or_default()
+                .add(started.elapsed(), number);
             entry.0 += 1;
         } else if status(line.ty) == Status::NotExpressible {
             entry.1 += 1;
@@ -2070,6 +2141,11 @@ pub(crate) async fn replay(
     }
     r.drain().await;
     out.rerun = r.rerun;
+    eprintln!(
+        "NOTE: ldbc-snb replay timing after {} lines: {}",
+        out.lines,
+        timing_table(&r.timing)
+    );
     r.first.map_or(Ok(out), |(_, e)| Err(e))
 }
 
