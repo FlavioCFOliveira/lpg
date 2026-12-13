@@ -466,12 +466,29 @@ impl Transaction {
     /// committed after the snapshot (module documentation); the errors of
     /// [`Transaction::delete`].
     pub(crate) fn delete_node(&mut self, g: &Graph, id: u64, detach: bool) -> Result<bool> {
+        Ok(self.delete_node_counting(g, id, detach)?.is_some())
+    }
+
+    /// As [`Transaction::delete_node`], returning `None` when the snapshot
+    /// did not see the node, else the number of edges the call deleted
+    /// with it (zero without `detach`), for the statement's counters.
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::delete_node`].
+    pub(crate) fn delete_node_counting(
+        &mut self,
+        g: &Graph,
+        id: u64,
+        detach: bool,
+    ) -> Result<Option<u64>> {
         self.check_active()?;
         self.graph_writer(g)?;
         self.existence(g, id, Mode::X)?;
         let Some((labels, _)) = self.node(g, id)? else {
-            return Ok(false);
+            return Ok(None);
         };
+        let mut detached = 0u64;
         self.schema(g, &labels)?;
         // The node's edges, deleted in chunks of `ADJ_CHUNK` (TS-14
         // Cursors): each chunk's cursor starts after the last key of the
@@ -499,7 +516,9 @@ impl Transaction {
                 return Err(Error::EdgesStillExist);
             }
             for &e in &edges {
-                self.delete_edge(g, e)?;
+                if self.delete_edge(g, e)? {
+                    detached += 1;
+                }
             }
             match resume {
                 Some(r) => from = r,
@@ -523,7 +542,24 @@ impl Transaction {
                 return Err(self.abort_with(Error::Serialization));
             }
         }
-        self.delete(g.nodes, &element_key(id))
+        self.delete(g.nodes, &element_key(id))?;
+        Ok(Some(detached))
+    }
+
+    /// Whether this transaction deleted node (`node` true) or edge `id` of
+    /// `g`: its write set holds a delete stamp for the element's key. A
+    /// statement uses it to tell a referent it deleted (GQLSTATUS 22G11,
+    /// G1002) from an element no graph of it holds.
+    ///
+    /// # Errors
+    ///
+    /// Errors of [`crate::tx::writeset::WriteSet::get`].
+    pub(crate) fn deleted_here(&self, g: &Graph, node: bool, id: u64) -> Result<bool> {
+        let tree = if node { g.nodes } else { g.edges };
+        Ok(matches!(
+            self.writes.get(tree.id(), &element_key(id))?,
+            Some(None)
+        ))
     }
 
     /// Creates an edge of type `ty` from `src` to `dst` in `g`, with
@@ -531,8 +567,9 @@ impl Transaction {
     ///
     /// # Errors
     ///
-    /// [`Error::NotFound`] for an endpoint the snapshot does not see;
-    /// [`Error::Serialization`] for an endpoint deleted after the snapshot;
+    /// [`Error::EndpointDeleted`] (G1002) for an endpoint this transaction
+    /// deleted; [`Error::NotFound`] for another endpoint the snapshot does
+    /// not see; [`Error::Serialization`] for an endpoint deleted after the snapshot;
     /// [`Error::InvalidArgument`] for an edge type that is not an
     /// edge-type token; as [`Transaction::create_node`].
     pub(crate) fn create_edge(
@@ -555,7 +592,11 @@ impl Transaction {
         // label or property change of an endpoint fails nothing (TS-15).
         for n in [src, dst] {
             if self.get_locked(g.nodes, &element_key(n))?.is_none() {
-                return Err(Error::NotFound(Missing::EndpointNode));
+                return Err(if self.deleted_here(g, true, n)? {
+                    Error::EndpointDeleted
+                } else {
+                    Error::NotFound(Missing::EndpointNode)
+                });
             }
         }
         let id = match self.engine().core().ids.element() {

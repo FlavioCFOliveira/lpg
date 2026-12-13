@@ -73,6 +73,7 @@ Each failure and its code (rmp task #39, point 5; rule above; D-N4STATUS). ISO l
 | A read-only routine that writes (FR-PROC-002) | 42N02 | Neo4j "writing in read access mode" (2052), by description |
 | A closed graph type violated | G2000 | ISO class G2, "graph type violation" (147) |
 | `EdgesStillExist` | G1001 | ISO (143) |
+| `EndpointDeleted` | G1002 | ISO (144) |
 | `GraphTypeInUse`, `NotEmpty` (in a catalog-modifying statement, the cause of 42000) | G1000 | ISO class G1, "dependent object error" (142) |
 | `CatalogObjectExists`, `DatabaseExists` (in a catalog-modifying statement, the cause of 42000) | 42N11 | Neo4j "graph reference already exists" (2150), by description |
 | `NotFound` through the API: a graph, schema, graph type or directory; an index; a constraint | 22N51; 22N69; 22N64 | Neo4j (839; 938; 911); by description for a schema, graph type or directory |

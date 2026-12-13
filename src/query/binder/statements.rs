@@ -8,7 +8,7 @@ use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::aggregate::AggKind;
 use crate::query::ast;
-use crate::query::bound::{Part, Project, SetItem, Ty, VarKind};
+use crate::query::bound::{Name, Part, Project, RemoveItem, SetItem, Ty, VarKind};
 use crate::query::expr::{Expr, Slot};
 use crate::query::features::{gate, unsupported};
 use crate::query::span::Spanned;
@@ -454,18 +454,33 @@ impl Binder<'_> {
                     out.push(self.at(*span, |b| match item {
                         ast::RemoveItem::Property { variable, property } => {
                             let s = b.element(&variable.0)?;
-                            Ok((s, b.prop_key(&property.0)))
+                            Ok(RemoveItem::Prop(s, b.prop_key(&property.0)))
                         }
-                        ast::RemoveItem::Label { .. } => Err(unsupported("GD02")),
+                        ast::RemoveItem::Label { variable, label } => {
+                            let (s, l) = b.label_item(&variable.0, &label.0)?;
+                            Ok(RemoveItem::Label(s, l))
+                        }
                     })?);
                 }
                 self.parts.push(Part::Remove { graph, items: out });
             }
-            ast::DataModifyingStatement::Delete { items, .. } => {
-                let simple = items
-                    .iter()
-                    .all(|Spanned(e, _)| matches!(e, ast::Expr::Variable(_)));
-                return Err(unsupported(if simple { "GD04" } else { "GD03" }));
+            ast::DataModifyingStatement::Delete { detach, items } => {
+                // GD04 covers a delete item that is a simple expression,
+                // GD03 one that is a subquery (ISO features insert;
+                // gql-compat `optional/gd03/delete-item-is-a-subquery`).
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let sub = matches!(item.0, ast::Expr::ValueQuery(_));
+                    gate(if sub { "GD03" } else { "GD04" })?;
+                    out.push(self.bind_value(item)?);
+                }
+                // NODETACH is the default (ISO 13.5; Neo4j: "functionally
+                // the same as using simple DELETE").
+                self.parts.push(Part::Delete {
+                    graph,
+                    detach: detach.unwrap_or(false),
+                    items: out,
+                });
             }
         }
         Ok(())
@@ -505,8 +520,27 @@ impl Binder<'_> {
                 }
                 Ok(SetItem::All(s, props))
             }
-            ast::SetItem::Label { .. } => Err(unsupported("GD02")),
+            ast::SetItem::Label { variable, label } => {
+                let (s, l) = self.label_item(&variable.0, &label.0)?;
+                Ok(SetItem::Label(s, l))
+            }
         }
+    }
+
+    /// The slot and label of a `SET` or `REMOVE` label item (GD02). Only a
+    /// node has a label set: an edge has one edge type, fixed when it is
+    /// inserted (TS-06), so a label item on an edge variable is an access
+    /// rule violation (42000), as openCypher rejects `SET r:L` at compile
+    /// time.
+    fn label_item(&self, variable: &str, label: &str) -> Result<(Slot, Name), Error> {
+        gate("GD02")?;
+        let s = self.element(variable)?;
+        if self.slots[s].kind == VarKind::Edge {
+            return Err(rule(&format!(
+                "'{variable}' is an edge variable: an edge has no label set to change"
+            )));
+        }
+        Ok((s, self.label(label, false)))
     }
 
     // ---------------------------------------------------------------

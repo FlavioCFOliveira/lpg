@@ -303,6 +303,15 @@ lpg_test! {
                     (Ok(()), gql::Effect::Error { code }) => {
                         panic!("seed {seed}: {} ran; expected {code}", st.text)
                     }
+                    // Without a model, a NODETACH delete may meet a node
+                    // with edges: the one refusal the generator cannot
+                    // predict (`GraphModel::refusal`).
+                    (
+                        Err(err),
+                        gql::Effect::DeleteNode {
+                            detach: false, ..
+                        },
+                    ) if err.code() == gql::EDGES_STILL_EXIST => failed += 1,
                     (Err(err), _) => panic!("seed {seed}: {}: {err}", st.text),
                     (Ok(()), _) => ran += 1,
                 }

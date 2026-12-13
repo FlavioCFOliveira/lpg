@@ -167,7 +167,14 @@ pub(crate) enum Part {
     /// `REMOVE`.
     Remove {
         graph: usize,
-        items: Vec<(Slot, PropKey)>,
+        items: Vec<RemoveItem>,
+    },
+    /// `[DETACH | NODETACH] DELETE` (GD03, GD04): the delete items, each a
+    /// value expression, and whether the delete detaches.
+    Delete {
+        graph: usize,
+        detach: bool,
+        items: Vec<Expr>,
     },
     /// A named procedure call (GP04; rmp #50): the routine, one argument
     /// per parameter (defaults filled in), the result columns it yields
@@ -297,6 +304,17 @@ pub(crate) enum SetItem {
     Prop(Slot, PropKey, Expr),
     /// `SET x = {p: v, …}`: replaces every property.
     All(Slot, Vec<(PropKey, Expr)>),
+    /// `SET x:L` or `SET x IS L` (GD02): adds a label to a node.
+    Label(Slot, Name),
+}
+
+/// A `REMOVE` item.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RemoveItem {
+    /// `REMOVE x.p`.
+    Prop(Slot, PropKey),
+    /// `REMOVE x:L` or `REMOVE x IS L` (GD02): removes a label of a node.
+    Label(Slot, Name),
 }
 
 /// A catalog-modifying statement, with absolute paths: parents are

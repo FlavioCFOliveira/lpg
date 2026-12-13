@@ -189,8 +189,12 @@ pub(crate) type Check = crate::sync::Arc<dyn Fn(usize) -> Result<(), Error> + Se
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Counters {
     pub(crate) nodes_created: u64,
+    pub(crate) nodes_deleted: u64,
     pub(crate) edges_created: u64,
+    pub(crate) edges_deleted: u64,
     pub(crate) properties_set: u64,
+    pub(crate) labels_added: u64,
+    pub(crate) labels_removed: u64,
     pub(crate) catalog_updates: u64,
 }
 
@@ -787,21 +791,29 @@ impl Env for Cx<'_> {
                 .find(|(k, _)| *k == key)
                 .map_or(Value::Null, |(_, v)| v.clone())
         };
-        // An element no graph of the statement holds (deleted by another
-        // statement of the transaction): its properties read as NULL.
-        self.with_record(element, |r| match r {
-            ElementRecord::Node((_, props)) => find(props),
-            ElementRecord::Edge(e) => find(&e.props),
-            ElementRecord::Missing => Value::Null,
-        })
+        // An element no graph of the statement holds: 22G11 if this
+        // transaction deleted it, else its properties read as NULL.
+        let v = self.with_record(element, |r| match r {
+            ElementRecord::Node((_, props)) => Some(find(props)),
+            ElementRecord::Edge(e) => Some(find(&e.props)),
+            ElementRecord::Missing => None,
+        })?;
+        match v {
+            Some(v) => Ok(v),
+            None => self.referent(element).map(|()| Value::Null),
+        }
     }
 
     fn tokens(&mut self, element: &Value) -> Result<Vec<u64>, Error> {
-        self.with_record(element, |r| match r {
-            ElementRecord::Node((labels, _)) => labels.clone(),
-            ElementRecord::Edge(e) => vec![e.ty],
-            ElementRecord::Missing => Vec::new(),
-        })
+        let t = self.with_record(element, |r| match r {
+            ElementRecord::Node((labels, _)) => Some(labels.clone()),
+            ElementRecord::Edge(e) => Some(vec![e.ty]),
+            ElementRecord::Missing => None,
+        })?;
+        match t {
+            Some(t) => Ok(t),
+            None => self.referent(element).map(|()| Vec::new()),
+        }
     }
 
     fn exists(&mut self, sub: usize, row: &[Value]) -> Result<bool, Error> {
@@ -840,6 +852,36 @@ impl Env for Cx<'_> {
 }
 
 impl Cx<'_> {
+    /// Fails with 22G11, "reference value, referent deleted", when
+    /// `element` is a node or edge that this transaction deleted in a graph
+    /// of the statement: a statement that reads or writes an element after
+    /// a `DELETE` of it (gql-compat `condition/22g11/property-of-a-node-just-deleted`,
+    /// ISO subclauses 13.5 and 20.11). Called only for an element no graph
+    /// of the statement holds.
+    ///
+    /// # Errors
+    ///
+    /// As above; errors of [`Transaction::deleted_here`].
+    pub(crate) fn referent(&mut self, element: &Value) -> Result<(), Error> {
+        let (node, id) = match *element {
+            Value::Node(id) => (true, id),
+            Value::Edge(id) => (false, id),
+            _ => return Ok(()),
+        };
+        for g in &self.st.graphs {
+            if self.tx.deleted_here(g, node, id)? {
+                return Err(Error::new(
+                    codes::C22G11,
+                    format!(
+                        "reference value, referent deleted: the {} was deleted",
+                        if node { "node" } else { "edge" }
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Reads the record of `element` from the first graph of the statement
     /// that holds it and applies `f` to it; through the element cache when
     /// the statement has one. A value that is not an element is

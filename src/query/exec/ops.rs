@@ -266,6 +266,11 @@ pub(super) fn build(n: &Node, prof: &mut Option<Profiler>, asserting: bool) -> B
         Op::Insert { graph, pattern } => write::insert(child(), *graph, pattern.clone()),
         Op::Set { graph, items } => write::set(child(), *graph, items.clone()),
         Op::Remove { graph, items } => write::remove(child(), *graph, items.clone()),
+        Op::Delete {
+            graph,
+            detach,
+            items,
+        } => write::delete(child(), *graph, *detach, items.clone()),
         Op::Catalog(ops) => write::catalog(ops.clone()),
         Op::ProcedureCall {
             routine,

@@ -19,6 +19,8 @@ The crate supports the mandatory surface of GQL (ISO/IEC 39075:2024) and the opt
 | GC01 | Graph schema management |
 | GC04 | Graph management |
 | GD01 | Updatable graphs |
+| GD02 | Graph label set changes |
+| GD04 | DELETE statement: simple expression support |
 | GG01 | Graph with an open graph type |
 | GG02 | Graph with a closed graph type |
 | GG03 | Graph type inline specification |
@@ -34,4 +36,4 @@ The crate supports the mandatory surface of GQL (ISO/IEC 39075:2024) and the opt
 | GV40 | Temporal types: zoned datetime and zoned time support |
 | GV41 | Temporal types: duration support |
 
-The other 211 optional features of the insert are not supported. A request that uses one fails with GQLSTATUS 42001, whose cause 51N26 names the feature identifier.
+The other 209 optional features of the insert are not supported. A request that uses one fails with GQLSTATUS 42001, whose cause 51N26 names the feature identifier.

@@ -105,6 +105,10 @@ pub(crate) enum Error {
     /// A node to delete still has edges: GQLSTATUS G1001, "edges still
     /// exist" (ISO/IEC 39075 conditions insert).
     EdgesStillExist,
+    /// An edge to insert has an endpoint node that this transaction
+    /// deleted: GQLSTATUS G1002, "endpoint node is deleted" (ISO/IEC 39075
+    /// conditions insert).
+    EndpointDeleted,
     /// A write, a commit or a constraint creation met data that violates
     /// a constraint (TS-18, FR-IDX-002, FR-IDX-004).
     ConstraintViolation(Violation),
@@ -255,6 +259,7 @@ impl fmt::Display for Error {
             Error::NotEmpty => f.write_str("the directory or schema still holds an object"),
             Error::GraphTypeInUse => f.write_str("a graph still uses the graph type"),
             Error::EdgesStillExist => f.write_str("the node still has edges"),
+            Error::EndpointDeleted => f.write_str("an endpoint node of the edge is deleted"),
             Error::ConstraintViolation(rule) => write!(f, "constraint violation: {}", rule.text()),
         }
     }
@@ -310,12 +315,15 @@ impl Error {
                 Missing::Graph | Missing::GraphType | Missing::ParentObject => codes::C22N51,
                 Missing::PopulatingIndex | Missing::OnlineIndex => codes::C22N69,
                 // The executor addresses only elements its own snapshot
-                // read, so a missing element is an internal failure
-                // (spec-alignment item: `interfaces.md` names no code).
+                // read and this transaction did not delete (a deleted
+                // endpoint is `EndpointDeleted`), so a missing element is
+                // an internal failure (spec-alignment item: `interfaces.md`
+                // names no code).
                 Missing::Node | Missing::Edge | Missing::EndpointNode => codes::C50N00,
             },
             Error::NotEmpty | Error::GraphTypeInUse => codes::CG1000,
             Error::EdgesStillExist => codes::CG1001,
+            Error::EndpointDeleted => codes::CG1002,
             Error::ConstraintViolation(rule) => match rule {
                 Violation::DuplicateValues | Violation::ValueInUse => codes::C22N79,
                 Violation::MissingProperty => codes::C22N77,

@@ -48,7 +48,7 @@ use std::collections::BTreeSet;
 
 use super::aggregate::AggKind;
 use super::bound::{
-    CatalogOp, InsertPattern, PEdge, Part, Pattern, Project, PropKey, Query, SetItem,
+    CatalogOp, InsertPattern, PEdge, Part, Pattern, Project, Query, RemoveItem, SetItem,
 };
 use super::expr::{CmpOp, Expr, Slot};
 use crate::catalog::stats::StatKey;
@@ -158,7 +158,13 @@ pub(crate) enum Op {
     /// `REMOVE`.
     Remove {
         graph: usize,
-        items: Vec<(Slot, PropKey)>,
+        items: Vec<RemoveItem>,
+    },
+    /// `[DETACH | NODETACH] DELETE`.
+    Delete {
+        graph: usize,
+        detach: bool,
+        items: Vec<Expr>,
     },
     /// Catalog-modifying statements.
     Catalog(Vec<CatalogOp>),
@@ -1086,6 +1092,22 @@ impl Planner<'_> {
                         est,
                     )
                 }
+                Part::Delete {
+                    graph,
+                    detach,
+                    items,
+                } => {
+                    let est = cur.est;
+                    over(
+                        Op::Delete {
+                            graph: *graph,
+                            detach: *detach,
+                            items: items.clone(),
+                        },
+                        cur,
+                        est,
+                    )
+                }
                 Part::Call {
                     routine,
                     args,
@@ -1188,13 +1210,17 @@ pub(crate) fn plan(q: &Query, tx: &mut Transaction, params: &[Value]) -> Result<
     })
 }
 
-/// Whether the subtree `n` writes: an `INSERT`, `SET` or `REMOVE`, or a
+/// Whether the subtree `n` writes: an `INSERT`, `SET`, `REMOVE` or `DELETE`, or a
 /// call of a read-write procedure. A page over it reads its input to the
 /// end (Neo4j's `ExhaustiveLimit`; Memgraph plans an `Accumulate` before a
 /// result over writes), so `LIMIT` never cuts a write.
 fn writes(n: &Node) -> bool {
     let own = match &n.op {
-        Op::Insert { .. } | Op::Set { .. } | Op::Remove { .. } | Op::Catalog(_) => true,
+        Op::Insert { .. }
+        | Op::Set { .. }
+        | Op::Remove { .. }
+        | Op::Delete { .. }
+        | Op::Catalog(_) => true,
         Op::ProcedureCall { routine, .. } => routine.get().mode() == crate::proc::Mode::ReadWrite,
         _ => false,
     };
@@ -1371,9 +1397,11 @@ fn op_exprs(op: &Op, f: &mut dyn FnMut(&Expr)) {
                 match i {
                     SetItem::Prop(_, _, e) => f(e),
                     SetItem::All(_, ps) => ps.iter().for_each(|(_, e)| f(e)),
+                    SetItem::Label(..) => {}
                 }
             }
         }
+        Op::Delete { items, .. } => items.iter().for_each(&mut *f),
         Op::ProcedureCall { args, .. } => args.iter().for_each(&mut *f),
         Op::Argument
         | Op::AllNodesScan { .. }
@@ -1440,11 +1468,21 @@ pub(crate) fn op_name(n: &Node) -> &'static str {
         Op::Set { items, .. } => {
             if items.iter().any(|i| matches!(i, SetItem::All(..))) {
                 "SetProperties"
+            } else if items.iter().all(|i| matches!(i, SetItem::Label(..))) {
+                "SetLabels"
             } else {
                 "SetProperty"
             }
         }
-        Op::Remove { .. } => "RemoveProperty",
+        Op::Remove { items, .. } => {
+            if items.iter().all(|i| matches!(i, RemoveItem::Label(..))) {
+                "RemoveLabels"
+            } else {
+                "RemoveProperty"
+            }
+        }
+        Op::Delete { detach: true, .. } => "DetachDelete",
+        Op::Delete { .. } => "Delete",
         Op::Catalog(_) => "CatalogStatements",
         Op::ProcedureCall { .. } => "ProcedureCall",
         Op::Produce(cols) if cols.is_empty() => "EmptyResult",

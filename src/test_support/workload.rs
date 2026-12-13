@@ -39,10 +39,10 @@
 //!
 //! After every step the oracle reads every graph of the database and
 //! compares it with the model (labels, edge types, properties, value
-//! types, floats by bits; indexes and constraints). lpg's GQL has no `SET
-//! n:L` and no `DELETE` (rmp #103 FINDING), so the generated statements
-//! change no label and delete nothing; a `DELETE` is drawn as an intended
-//! error. Every step is written to the step log, which the failure output
+//! types, floats by bits; indexes and constraints). The generated
+//! statements add and remove labels and delete nodes and edges (rmp #194,
+//! #195); a `NODETACH` delete of a node that has an edge must fail with
+//! G1001, which the model decides (`GraphModel::refusal`). Every step is written to the step log, which the failure output
 //! prints (`ctx.life.step_log`).
 
 use std::collections::BTreeMap;
@@ -148,13 +148,17 @@ async fn rows_of(exec: &Exec<'_>, st: &Statement) -> Result<Vec<Vec<Value>>, cra
 }
 
 /// Checks the outcome of `st` against `model`, which it updates. Returns
-/// whether the statement succeeded (an intended error is `false`).
+/// whether the statement succeeded (an intended error, or a refusal the
+/// model predicts, is `false`).
 fn check_statement(
     model: &mut GraphModel,
     st: &Statement,
     got: &Result<Vec<Vec<Value>>, crate::Error>,
 ) -> Result<bool, String> {
-    match (&st.effect, got) {
+    let refused = model
+        .refusal(DEFAULT_GRAPH_PATH, &st.effect)
+        .map(|code| Effect::Error { code });
+    match (refused.as_ref().unwrap_or(&st.effect), got) {
         (Effect::Error { code }, Err(e)) if e.code() == *code => Ok(false),
         (Effect::Error { code }, Err(e)) => Err(format!(
             "`{}` failed with {} ({e}), expected {code}",
@@ -465,7 +469,8 @@ async fn schema_step(ctx: &mut TestContext, run: &mut Run) -> Result<String, Str
             }
             // Constraints on `uid` only: every node a statement inserts has a
             // fresh integer `uid` and no statement changes it, so they hold
-            // for the data and for every later write.
+            // for the data and for every later write, a label added to a
+            // node included.
             2 => ("Unique", Entity::Node, label, vec!["uid".to_owned()]),
             3 => ("Exists", Entity::Node, label, vec!["uid".to_owned()]),
             4 => ("NodeKey", Entity::Node, label, vec!["uid".to_owned()]),

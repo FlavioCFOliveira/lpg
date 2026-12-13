@@ -42,8 +42,7 @@ pub(crate) enum End {
 }
 
 /// The write counters of a statement, as Neo4j's `SummaryCounters`
-/// (`interfaces.md`). The deletes and label changes stay zero while their
-/// statements (GD02 to GD04) are not supported.
+/// (`interfaces.md`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counters {
     /// Nodes created.
@@ -208,10 +207,13 @@ fn step(
                         let c = cursor.counters();
                         Counters {
                             nodes_created: c.nodes_created,
+                            nodes_deleted: c.nodes_deleted,
                             edges_created: c.edges_created,
+                            edges_deleted: c.edges_deleted,
                             properties_set: c.properties_set,
+                            labels_added: c.labels_added,
+                            labels_removed: c.labels_removed,
                             catalog_updates: c.catalog_updates,
-                            ..Counters::default()
                         }
                     },
                     statement_type: if cursor.is_catalog() {
