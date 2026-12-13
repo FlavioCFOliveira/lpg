@@ -6,6 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 
 use rand::SeedableRng;
@@ -34,9 +35,13 @@ enum Breach {
 }
 
 /// A test double over [`FsStorage`] that breaks one documented contract.
+/// With `lstat`, [`Storage::exists`] is [`FsStorage`]'s, as under the
+/// framework's stacks; without, the trait's default, which lists the
+/// parent (rmp #183).
 struct Broken {
     breach: Breach,
     kept: Mutex<Vec<Box<dyn StorageLock>>>,
+    lstat: bool,
 }
 
 impl Storage for Broken {
@@ -81,6 +86,14 @@ impl Storage for Broken {
         Ok(names)
     }
 
+    fn exists(&self, path: &Path) -> io::Result<bool> {
+        if self.lstat {
+            FsStorage.exists(path)
+        } else {
+            ListOnly.exists(path)
+        }
+    }
+
     fn create_dir(&self, path: &Path) -> io::Result<()> {
         FsStorage.create_dir(path)
     }
@@ -101,6 +114,143 @@ impl Storage for Broken {
     fn available_space(&self, dir: &Path) -> io::Result<u64> {
         FsStorage.available_space(dir)
     }
+}
+
+/// [`FsStorage`] with the trait's default [`Storage::exists`], which lists
+/// the parent.
+struct ListOnly;
+
+impl Storage for ListOnly {
+    fn open(&self, path: &Path) -> io::Result<Box<dyn StorageFile>> {
+        FsStorage.open(path)
+    }
+    fn create(&self, path: &Path) -> io::Result<Box<dyn StorageFile>> {
+        FsStorage.create(path)
+    }
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        FsStorage.remove(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        FsStorage.rename(from, to)
+    }
+    fn list(&self, dir: &Path) -> io::Result<Vec<OsString>> {
+        FsStorage.list(dir)
+    }
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        FsStorage.create_dir(path)
+    }
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        FsStorage.sync_dir(dir)
+    }
+    fn try_lock(&self, path: &Path) -> io::Result<Box<dyn StorageLock>> {
+        FsStorage.try_lock(path)
+    }
+    fn available_space(&self, dir: &Path) -> io::Result<u64> {
+        FsStorage.available_space(dir)
+    }
+}
+
+/// rmp #183: [`FsStorage`]'s `lstat` answer of [`Storage::exists`] is the
+/// trait's default, a listing of the parent, for a file, a directory, a
+/// dangling symbolic link, a missing name, a missing parent and a parent
+/// that is a file.
+#[test]
+fn fs_exists_agrees_with_the_listing_default() {
+    let dir = graph_dir();
+    let d = dir.path();
+    std::fs::write(d.join("file"), b"f").unwrap();
+    std::fs::create_dir(d.join("dir")).unwrap();
+    std::os::unix::fs::symlink(d.join("nowhere"), d.join("dangling")).unwrap();
+    for (name, want) in [
+        ("file", Some(true)),
+        ("dir", Some(true)),
+        ("dangling", Some(true)),
+        ("missing", Some(false)),
+        ("missing/x", Some(false)),
+        ("file/x", None),
+    ] {
+        let p = d.join(name);
+        let fs = FsStorage.exists(&p);
+        let listed = ListOnly.exists(&p);
+        assert_eq!(fs.as_ref().ok(), want.as_ref(), "{name}: {fs:?}");
+        assert_eq!(listed.as_ref().ok(), want.as_ref(), "{name}: {listed:?}");
+    }
+}
+
+/// [`FsStorage`] that counts its listings.
+struct Counting(Arc<AtomicUsize>);
+
+impl Storage for Counting {
+    fn open(&self, path: &Path) -> io::Result<Box<dyn StorageFile>> {
+        FsStorage.open(path)
+    }
+    fn create(&self, path: &Path) -> io::Result<Box<dyn StorageFile>> {
+        FsStorage.create(path)
+    }
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        FsStorage.remove(path)
+    }
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        FsStorage.rename(from, to)
+    }
+    fn rename_noreplace(&self, from: &Path, to: &Path) -> io::Result<()> {
+        FsStorage.rename_noreplace(from, to)
+    }
+    fn list(&self, dir: &Path) -> io::Result<Vec<OsString>> {
+        self.0.fetch_add(1, AtomicOrdering::Relaxed);
+        FsStorage.list(dir)
+    }
+    fn exists(&self, path: &Path) -> io::Result<bool> {
+        FsStorage.exists(path)
+    }
+    fn create_dir(&self, path: &Path) -> io::Result<()> {
+        FsStorage.create_dir(path)
+    }
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        FsStorage.sync_dir(dir)
+    }
+    fn try_lock(&self, path: &Path) -> io::Result<Box<dyn StorageLock>> {
+        FsStorage.try_lock(path)
+    }
+    fn available_space(&self, dir: &Path) -> io::Result<u64> {
+        FsStorage.available_space(dir)
+    }
+}
+
+/// rmp #183: the existence checks of [`AssertingStorage`] over a storage
+/// that answers [`Storage::exists`] itself list no directory, so the cost
+/// of a `create`, a failed `open`, a `rename_noreplace` or a `create_dir`
+/// does not grow with the directory; every check still sees an existing
+/// name.
+#[test]
+fn asserting_checks_existence_without_listing_the_directory() {
+    let dir = graph_dir();
+    let d = dir.path().join("tmp");
+    let lists = Arc::new(AtomicUsize::new(0));
+    let violations = Arc::new(Violations::default());
+    let s = AssertingStorage::new(Box::new(Counting(lists.clone())), violations.clone());
+    s.create_dir(&d).unwrap();
+    for i in 0..100 {
+        drop(s.create(&d.join(format!("sort-{i}"))).unwrap());
+    }
+    let kind = |r: io::Result<()>| r.unwrap_err().kind();
+    assert_eq!(
+        s.create(&d.join("sort-0")).err().unwrap().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(
+        s.open(&d.join("missing")).err().unwrap().kind(),
+        io::ErrorKind::NotFound
+    );
+    assert_eq!(
+        kind(s.rename_noreplace(&d.join("sort-1"), &d.join("sort-2"))),
+        io::ErrorKind::AlreadyExists
+    );
+    s.rename_noreplace(&d.join("sort-1"), &d.join("moved"))
+        .unwrap();
+    assert_eq!(kind(s.create_dir(&d)), io::ErrorKind::AlreadyExists);
+    assert!(violations.all().is_empty(), "{:?}", violations.all());
+    assert_eq!(lists.load(AtomicOrdering::Relaxed), 0);
 }
 
 /// A file whose reads return half of what they could.
@@ -181,14 +331,19 @@ fn asserting_storage_reports_each_contract_breach_of_a_broken_double() {
             },
         ),
     ];
-    for (breach, want, run) in scenarios {
+    let both = scenarios
+        .iter()
+        .flat_map(|&(b, w, r)| [(b, w, r, false), (b, w, r, true)]);
+    for (breach, want, run, lstat) in both {
         let violations = Arc::new(Violations::default());
         let broken = Box::new(Broken {
             breach,
             kept: Mutex::new(Vec::new()),
+            lstat,
         });
         let s = AssertingStorage::new(broken, violations.clone());
-        let message = panic_of(|| run(&s)).unwrap_or_else(|| panic!("{breach:?} passed"));
+        let message =
+            panic_of(|| run(&s)).unwrap_or_else(|| panic!("{breach:?} (lstat {lstat}) passed"));
         assert!(
             message.starts_with("AssertingStorage: "),
             "{breach:?}: {message}"

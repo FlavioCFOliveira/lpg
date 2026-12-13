@@ -27,8 +27,9 @@
 //! the panic happened on a thread whose panic nobody reads (a background
 //! thread of the engine).
 //!
-//! The existence checks list the parent directory through the wrapped
-//! storage, and the end-of-file check reads the file length after a short
+//! The existence checks ask the wrapped storage's [`Storage::exists`]
+//! (one `lstat` over `FsStorage`, a listing of the parent by default),
+//! and the end-of-file check reads the file length after a short
 //! read; both are exact when nothing else changes the directory or the
 //! file between the call and the check, which holds under the
 //! [`crate::storage::fault::FaultStorage`] that tops every framework
@@ -112,14 +113,12 @@ impl Shared {
     }
 
     /// Whether `path` names an entry of its directory, through the wrapped
-    /// storage; `false` when the directory cannot be listed.
+    /// storage's [`Storage::exists`]; `false` when that fails. One `lstat`
+    /// over [`crate::storage::FsStorage`], not a sorted listing of the
+    /// directory: a listing per call made writing n files into one
+    /// directory cost O(n² log n) (rmp #183).
     fn exists(&self, path: &Path) -> bool {
-        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-            return false;
-        };
-        self.inner
-            .list(dir)
-            .is_ok_and(|names| names.iter().any(|n| n == name))
+        self.inner.exists(path).unwrap_or(false)
     }
 }
 

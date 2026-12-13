@@ -206,6 +206,10 @@ impl Storage for NoFlush {
         FsStorage.list(dir)
     }
 
+    fn exists(&self, path: &Path) -> io::Result<bool> {
+        FsStorage.exists(path)
+    }
+
     fn create_dir(&self, path: &Path) -> io::Result<()> {
         FsStorage.create_dir(path)
     }

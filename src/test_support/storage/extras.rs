@@ -99,6 +99,10 @@ impl Storage for ExtrasStorage {
         self.inner.list(dir)
     }
 
+    fn exists(&self, path: &Path) -> io::Result<bool> {
+        self.inner.exists(path)
+    }
+
     fn create_dir(&self, path: &Path) -> io::Result<()> {
         self.inner.create_dir(path)
     }

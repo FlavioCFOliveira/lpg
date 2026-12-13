@@ -77,6 +77,20 @@ impl Storage for FsStorage {
         Ok(names)
     }
 
+    /// One `lstat` (`symlink_metadata`), so that a dangling symbolic link,
+    /// which [`FsStorage::list`] shows, exists too.
+    #[cfg(test)]
+    fn exists(&self, path: &Path) -> io::Result<bool> {
+        if path.file_name().is_none() {
+            return Ok(false);
+        }
+        match fs::symlink_metadata(path) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// `std::fs::create_dir`: fails with `AlreadyExists` when `path`
     /// exists (`EEXIST`).
     fn create_dir(&self, path: &Path) -> io::Result<()> {

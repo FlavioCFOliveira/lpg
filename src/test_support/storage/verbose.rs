@@ -74,6 +74,12 @@ impl Storage for VerboseStorage {
         r
     }
 
+    fn exists(&self, path: &Path) -> io::Result<bool> {
+        let r = self.inner.exists(path);
+        log("exists", path, &r);
+        r
+    }
+
     fn create_dir(&self, path: &Path) -> io::Result<()> {
         let r = self.inner.create_dir(path);
         log("create_dir", path, &r);
