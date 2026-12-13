@@ -43,8 +43,8 @@ use serde_json::Value as J;
 use super::catalogue::{DatasetFile, Tier, cache_dir};
 use super::ingest::{ParallelOptions, space_used};
 use super::ldbc_snb::{
-    On, OpType, SnbConverter, Status, extract_member, extract_tar_zst, gql, is_graph_file,
-    params_of, replay, run_read, status,
+    On, OpType, REFUSE_UPDATES, SnbConverter, Status, extract_member, extract_tar_zst, gql,
+    is_graph_file, params_of, replay, run_read, status,
 };
 use super::prepare::Converter as _;
 use super::{check_equivalence, prepare};
@@ -216,6 +216,53 @@ lpg_test! {
             ]),
             "the coverage of rmp #110"
         );
+        drop(s);
+        db.close().await.expect("close");
+    }
+}
+
+lpg_test! {
+    /// rmp #191: an update that the memory cap refuses while reads are in
+    /// flight runs again alone, once; a second refusal fails the replay
+    /// with its line and leaves the update unapplied. Refusals are
+    /// injected ([`REFUSE_UPDATES`]); the update is IU8 on a graph of two
+    /// persons.
+    async fn a_cap_refused_update_runs_again_alone_once(ctx) {
+        ctx.env().suppress(Suppress::Cranky);
+        let db = ctx.new_database().await;
+        let s = db.session(OWNER, None, None).await.expect("a session");
+        query(&s, &format!("USE {GRAPH} INSERT (:Person {{id: 1}}), (:Person {{id: 2}})"), Parameters::new()).await;
+        let knows = |s: &Session| {
+            let gql = format!("USE {GRAPH} MATCH (:Person)-[e:KNOWS]->(:Person) RETURN COUNT(e) AS n");
+            let s = s.clone();
+            async move { int(&query(&s, &gql, Parameters::new()).await[0][0]) }
+        };
+        let dir = tempfile::tempdir().expect("a directory");
+        let file = |name: &str, line: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, format!("{line}\n")).expect("write");
+            p
+        };
+        let readers = || async {
+            let mut v = Vec::new();
+            for _ in 0..2 {
+                v.push(db.session(OWNER, None, None).await.expect("a session"));
+            }
+            v
+        };
+        // One refusal: run again alone, applied once.
+        let once = file("once.csv", r#"{"person1Id":1,"person2Id":2,"creationDate":3}|"-1""#);
+        REFUSE_UPDATES.store(1, std::sync::atomic::Ordering::Relaxed);
+        let r = replay(&s, readers().await, GRAPH, &once).await.expect("the replay passes");
+        assert_eq!((r.lines, r.update_rerun), (1, 1));
+        assert_eq!(knows(&s).await, 2, "IU8 inserts its two KNOWS edges once");
+        // Two refusals: the replay fails at the line; nothing applied.
+        let twice = file("twice.csv", r#"{"person1Id":2,"person2Id":1,"creationDate":4}|"-1""#);
+        REFUSE_UPDATES.store(2, std::sync::atomic::Ordering::Relaxed);
+        let e = replay(&s, readers().await, GRAPH, &twice).await.expect_err("a second refusal fails");
+        assert!(e.contains("validation line 1, IU8") && e.contains("51N72"), "{e}");
+        assert_eq!(REFUSE_UPDATES.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(knows(&s).await, 2, "the refused update is not applied");
         drop(s);
         db.close().await.expect("close");
     }
@@ -667,11 +714,12 @@ fn ldbc_snb(ctx: &mut TestContext, tier: Tier) {
             .map(|(ty, (done, skipped))| format!("{} {done}/{skipped}", ty.code()))
             .collect();
         eprintln!(
-            "NOTE: ldbc-snb {}: validation replay: {} lines, {} reads run again alone after a \
-             memory-cap refusal; per type checked/skipped: {}",
+            "NOTE: ldbc-snb {}: validation replay: {} lines, {} reads and {} updates run again \
+             alone after a memory-cap refusal; per type checked/skipped: {}",
             tier.name(),
             r.lines,
             r.rerun,
+            r.update_rerun,
             per_type.join(", ")
         );
         // Every translated type was checked at least once, and no line of

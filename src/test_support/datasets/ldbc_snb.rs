@@ -1694,7 +1694,17 @@ pub(crate) struct Replayed {
     /// Reads refused by the memory cap while other reads ran, and run
     /// again alone ([`check_reads`]).
     pub(crate) rerun: u64,
+    /// Updates refused by the memory cap while reads ran, and run again
+    /// alone once those reads ended ([`replay`], rmp #191).
+    pub(crate) update_rerun: u64,
 }
+
+/// The next this many updates of [`replay`] fail as if the memory cap had
+/// refused their commit, without running: the regression test of the
+/// update re-run (rmp #191) sets it. Each test runs in its own process
+/// under nextest, and no other test sets it.
+pub(crate) static REFUSE_UPDATES: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
 
 /// The wall times of the operations of one type, printed by [`replay`]
 /// (rmp #110: they locate the types that make the replay long; nothing
@@ -1849,6 +1859,22 @@ pub(crate) async fn run_read(
 /// stage's statement once per element of its list (a gated stage runs only
 /// if the stage before returned a row).
 async fn update(s: &Session, graph: &str, line: &Line, n: u8) -> Result<(), String> {
+    // A compare-exchange loop: `fetch_update` is deprecated on the current
+    // toolchain and `try_update` is newer than the MSRV (1.89).
+    let mut left = REFUSE_UPDATES.load(std::sync::atomic::Ordering::Relaxed);
+    while left > 0 {
+        match REFUSE_UPDATES.compare_exchange_weak(
+            left,
+            left - 1,
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => {
+                return Err("commit: 51N72: memory cap reached (injected by a test)".to_owned());
+            }
+            Err(now) => left = now,
+        }
+    }
     let base = params_of(line.ty, &line.op)?;
     let tx = s
         .begin(TransactionOptions::default())
@@ -2067,8 +2093,10 @@ impl Readers<'_> {
 /// the snapshot at `begin`, `Engine::begin`); `readers` sessions run the
 /// reads, two per read in flight. A read that the memory cap refuses while
 /// others run is run again alone in a second snapshot transaction begun
-/// with its first ([`Readers::start`]); a refusal then fails. The reads of
-/// the not expressible types are counted as skipped.
+/// with its first ([`Readers::start`]); a refusal then fails. An update
+/// that the memory cap refuses while reads are in flight runs again alone
+/// once they have ended ([`Readers::drain`], rmp #191); a refusal then
+/// fails. The reads of the not expressible types are counted as skipped.
 ///
 /// # Errors
 ///
@@ -2124,8 +2152,22 @@ pub(crate) async fn replay(
         let entry = out.per_type.entry(line.ty).or_default();
         if let OpType::Update(n) = line.ty {
             let started = std::time::Instant::now();
-            if let Err(e) = update(updater, graph, &line, n).await {
-                r.fail(number, failure(&line, &e));
+            match update(updater, graph, &line, n).await {
+                Ok(()) => {}
+                // Refused by the memory cap while reads held their
+                // workspaces (rmp #191 FINDING: the commit's page-copy
+                // reservation passes alone): as a refused read, it runs
+                // again alone, once the reads in flight have ended. Its
+                // transaction was rolled back, and no later line has
+                // started, so the order of the file is kept.
+                Err(e) if e.contains("51N72") => {
+                    r.drain().await;
+                    out.update_rerun += 1;
+                    if let Err(e) = update(updater, graph, &line, n).await {
+                        r.fail(number, failure(&line, &e));
+                    }
+                }
+                Err(e) => r.fail(number, failure(&line, &e)),
             }
             r.timing
                 .entry(line.ty)
