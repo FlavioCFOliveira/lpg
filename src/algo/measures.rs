@@ -40,6 +40,23 @@
 //!   graphs, which have neither (`definition.tex:28`). Under `UNDIRECTED`
 //!   it equals the coefficient above on a graph without self-loops.
 //!   `triangleCountProperty` fails with 22N11.
+//! * **121's triangles** (both semantics, rmp #167) are counted once each,
+//!   not once per neighbour pair: the simple graph is oriented from lower
+//!   to higher rank, a node's rank ordering it by degree, then by index,
+//!   into a derived graph on disk whose rows hold the higher ranks
+//!   ascending; each triangle `a < b < c` is found from `a` by merging
+//!   `a`'s row past `b` with `b`'s row, and adds to each of its three
+//!   nodes (GAP benchmark suite @ `941462c` `src/tc.cc:52-73, 96-97`,
+//!   `OrderedCount` after `RelabelByDegree`, BSD-3-Clause; NetworKit @
+//!   `a5da93d` `TriangleEdgeScore.cpp:23-26` orients edges by degree with
+//!   the index as the tie-break, MIT; methods written here). Blocks of
+//!   ranks run in parallel and add to per-node atomic counters, so the
+//!   counts are exact at any `concurrency`. The work is bounded by the
+//!   sum, over the oriented edges, of the two rows' lengths, instead of
+//!   the sum of the squared degrees. Each edge's payload holds its
+//!   directions in the run's orientation, so a triangle adds, under
+//!   Graphalytics' semantics, the number of edges joining the node's two
+//!   partners.
 //! * **123** copies graphalgs @ `1f8a412ef4af` `src/metrics.rs`
 //!   (`eccentricity`, `diameter`, `radius`, `weighted_eccentricity`; MIT,
 //!   "Copyright (c) 2021 PrototypeRailGun", licence text in
@@ -68,15 +85,19 @@
 //!   matrix exceeds the memory cap fails with 51N72 or 51N73.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use nalgebra::DMatrix;
 
 use super::config::{Def, Key, SEMANTICS, Ty};
+use super::derived::Derived;
 use super::kernels::{self, Simple, id_value};
-use super::projection::{DiskProjection, Ix, Orientation, with_projection};
+use super::mem::Mem;
+use super::projection::{DiskProjection, Ix, Orientation, RunCsr, with_projection};
 use super::{Entry, OutRows, Output, Run};
 use crate::error::Error;
 use crate::gqlstatus::codes;
+use crate::storage::spill::array::Equal;
 use crate::types::Value;
 
 const WEIGHT: Key = Key::new("relationshipWeightProperty", Ty::Str, Def::Absent);
@@ -248,6 +269,165 @@ fn common(
     )
 }
 
+/// The degree-ordered orientation of a simple undirected graph, for the
+/// triangles of ALG-121 (rmp #167; module documentation): row `i` holds
+/// the ranks above `i` adjacent to the node of rank `i`, ascending, each
+/// with the directions of its edge as payload ([`UP`], [`DOWN`]); a node's
+/// rank orders it by degree, then by index.
+struct Oriented {
+    up: Derived,
+    /// The node of each rank.
+    node: Vec<usize>,
+}
+
+/// Payload bit of an edge from the lower rank to the higher.
+const UP: u64 = 1;
+/// Payload bit of an edge from the higher rank to the lower.
+const DOWN: u64 = 2;
+
+impl Oriented {
+    /// The orientation of `sym` (sorted rows, symmetric, without
+    /// self-loops), whose edges and their directions are those of `dir`:
+    /// every edge `v → u` of `dir` adds its direction to the pair `{v, u}`,
+    /// and every pair of `sym` is an edge of `dir` one way or both. Without
+    /// `dir`, every pair of `sym` is an edge both ways, pushed once.
+    ///
+    /// # Errors
+    ///
+    /// As [`Mem::grow`] and [`RunCsr`]; the graphs' read errors.
+    fn of(sym: &Simple, dir: Option<&Simple>, mem: &mut Mem<'_>) -> Result<Oriented, Error> {
+        let n = sym.len();
+        // The degrees, the ranks and the node of each rank.
+        mem.grow(n * 3 * size_of::<usize>())?;
+        let degree: Vec<usize> = (0..n).map(|v| sym.of(v).len()).collect();
+        let mut node: Vec<usize> = (0..n).collect();
+        node.sort_unstable_by_key(|v| (degree[*v], *v));
+        drop(degree);
+        let mut rank = vec![0usize; n];
+        for (i, v) in node.iter().enumerate() {
+            rank[*v] = i;
+        }
+        let mut b = RunCsr::new(mem, n, true, Equal::Sum);
+        let mut seq = 0u64;
+        for v in 0..n {
+            mem.st.tick()?;
+            if let Some(dir) = dir {
+                for u in dir.of(v) {
+                    let (rv, ru) = (rank[v], rank[u]);
+                    if rv < ru {
+                        b.push(mem, rv, ru, seq, UP)?;
+                    } else {
+                        b.push(mem, ru, rv, seq, DOWN)?;
+                    }
+                    seq += 1;
+                }
+            } else {
+                for u in sym.of(v) {
+                    if rank[v] < rank[u] {
+                        b.push(mem, rank[v], rank[u], seq, UP | DOWN)?;
+                        seq += 1;
+                    }
+                }
+            }
+        }
+        if let Some(dir) = dir {
+            dir.check()?;
+        }
+        sym.check()?;
+        Ok(Oriented {
+            up: Derived::new(b.finish(mem)?, sym.sticky()),
+            node,
+        })
+    }
+
+    /// The triangles of each node, found once each from its lowest rank
+    /// `a`: for each `b` above `a`, the ranks `c` above `b` in both rows
+    /// (GAP `tc.cc` `OrderedCount`, BSD-3-Clause, written here; module
+    /// documentation). Each
+    /// counts once per node, or, if `directed`, by the edges joining the
+    /// node's two partners in the triangle (one per direction): the ordered
+    /// pairs of Graphalytics' coefficient.
+    ///
+    /// # Errors
+    ///
+    /// As [`Mem::grow`]; the scheduler's errors; the read errors.
+    fn triangles(&self, r: &mut Run<'_, '_>, directed: bool) -> Result<Vec<u64>, Error> {
+        let n = self.node.len();
+        r.mem.grow(n * size_of::<AtomicU64>())?;
+        let t: Vec<AtomicU64> = (0..n).map(|_| AtomicU64::new(0)).collect();
+        // Each worker holds the row of its current `a`, read once instead of
+        // once per `b`, and the row of the current `b`, each read by whole
+        // blocks (`Derived::row_into`): entries and payloads of at most the
+        // longest row, twice.
+        let widest = (0..n).map(|a| self.up.of(a).len()).max().unwrap_or(0);
+        r.sched
+            .reduce_workers(r.mem, 0, widest * 4 * size_of::<u64>())?;
+        let weight = |f: u64| {
+            if directed {
+                u64::from(f & UP != 0) + u64::from(f & DOWN != 0)
+            } else {
+                1
+            }
+        };
+        r.sched.map(|_, range| {
+            let mut a_cols: Vec<u64> = Vec::with_capacity(widest);
+            let mut a_pays: Vec<u64> = Vec::with_capacity(widest);
+            let mut b_cols: Vec<u64> = Vec::with_capacity(widest);
+            let mut b_pays: Vec<u64> = Vec::with_capacity(widest);
+            for a in range {
+                self.up.row_into(a, &mut a_cols, &mut a_pays);
+                let mut own = 0u64;
+                for (i, (&b, &fab)) in a_cols.iter().zip(&a_pays).enumerate() {
+                    let b = b as usize;
+                    // The last `b` has no `c` left to match.
+                    if i + 1 < a_cols.len() {
+                        self.up.row_into(b, &mut b_cols, &mut b_pays);
+                    } else {
+                        b_cols.clear();
+                    }
+                    // The third nodes, for a trace only: a run under the
+                    // memory check allocates nothing per triangle.
+                    #[cfg(test)]
+                    let mut each = super::trace::on().then(Vec::new);
+                    // Both rows ascend: a merge.
+                    let (mut x, mut y) = (i + 1, 0);
+                    while x < a_cols.len() && y < b_cols.len() {
+                        let (c, d) = (a_cols[x], b_cols[y]);
+                        match c.cmp(&d) {
+                            std::cmp::Ordering::Less => x += 1,
+                            std::cmp::Ordering::Greater => y += 1,
+                            std::cmp::Ordering::Equal => {
+                                let (c, fac, fbc) = (c as usize, a_pays[x], b_pays[y]);
+                                #[cfg(test)]
+                                if let Some(e) = &mut each {
+                                    e.push(self.node[c]);
+                                }
+                                own += weight(fbc);
+                                // Relaxed: counts read after the scope's
+                                // join.
+                                t[self.node[b]].fetch_add(weight(fac), Ordering::Relaxed);
+                                t[self.node[c]].fetch_add(weight(fab), Ordering::Relaxed);
+                                x += 1;
+                                y += 1;
+                            }
+                        }
+                    }
+                    trace!(
+                        "tri",
+                        "{} {} {:?}",
+                        self.node[a],
+                        self.node[b],
+                        each.take().unwrap_or_default()
+                    );
+                }
+                t[self.node[a]].fetch_add(own, Ordering::Relaxed);
+            }
+        })?;
+        self.up.check()?;
+        Ok(t.into_iter().map(AtomicU64::into_inner).collect())
+    }
+}
+
 fn run_triangle_count(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => triangle_count(p, r))
 }
@@ -331,8 +511,8 @@ fn local_clustering<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result
     let t: Vec<f64> = if r.cfg.has("triangleCountProperty") {
         p.node_values(0, r.mem)?
     } else {
-        let ex = vec![false; n];
-        triangle_counts(&s, &ex, r)?
+        let up = Oriented::of(&s, None, r.mem)?;
+        up.triangles(r, false)?
             .into_iter()
             .map(|c| c as f64)
             .collect()
@@ -361,17 +541,22 @@ fn directed_clustering<I: Ix>(
     p: &DiskProjection<I>,
     r: &mut Run<'_, '_>,
 ) -> Result<Vec<f64>, Error> {
-    let out = kernels::simple(p, r.mem)?;
     let both = kernels::simple_undirected(p, r.mem)?;
+    // Under `UNDIRECTED` the outgoing rows are `both`'s: every pair is an
+    // edge both ways.
+    let up = if p.orientation == Orientation::Undirected {
+        Oriented::of(&both, None, r.mem)?
+    } else {
+        let out = kernels::simple(p, r.mem)?;
+        Oriented::of(&both, Some(&out), r.mem)?
+    };
+    let t = up.triangles(r, true)?;
+    drop(up);
     let mut lcc = r.mem.vec(p.node_count(), 0.0f64)?;
     r.sched.fill(&mut lcc, |_, range, o| {
         for (x, v) in o.iter_mut().zip(range) {
-            let nv = both.of(v);
-            let d = nv.len();
-            let t: usize = nv
-                .iter()
-                .map(|u| super::derived::intersect_count(nv, out.of(u)))
-                .sum();
+            let d = both.of(v).len();
+            let t = t[v];
             *x = if d < 2 {
                 0.0
             } else {

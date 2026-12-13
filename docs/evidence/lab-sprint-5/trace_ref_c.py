@@ -625,6 +625,37 @@ def lcc_ref(g, t):
     return ev, vals
 
 
+def lcc_triangles_ref(g):
+    """121 (rmp #167): each triangle once, from its lowest rank in the
+    degree order (degree, then node index): for each rank a and each rank
+    b > a adjacent to it, ascending, the ranks c > b adjacent to both, one
+    event "tri: a b [c, ...]" with node indexes, in the block of rank a (GAP
+    benchmark suite `tc.cc` `OrderedCount`, BSD-3-Clause). Returns the
+    events with their blocks and the triangles of each node, checked
+    against NetworkX."""
+    n = g["n"]
+    s = simple(g)
+    node = sorted(range(n), key=lambda v: (len(s[v]), v))
+    rank = [0] * n
+    for i, v in enumerate(node):
+        rank[v] = i
+    up = [sorted(rank[w] for w in s[node[a]] if rank[w] > a) for a in range(n)]
+    ev, t = [], [0] * n
+    for a in range(n):
+        for i, b in enumerate(up[a]):
+            cs = [c for c in up[a][i + 1:] if c in up[b]]
+            t[node[a]] += len(cs)
+            t[node[b]] += len(cs)
+            for c in cs:
+                t[node[c]] += 1
+            ev.append((f"tri: {node[a]} {node[b]} {fmt([node[c] for c in cs])}", a))
+    G = nx.Graph()
+    G.add_nodes_from(range(n))
+    G.add_edges_from((a, b) for a, b, *_ in g["edges"] if a != b)
+    assert t == [nx.triangles(G, v) for v in range(n)]
+    return ev, t
+
+
 # ---------------------------------------------------- 123 eccentricity
 
 def ecc_ref(g, weighted):
@@ -2156,10 +2187,14 @@ def main():
     ev, vals = lcc_ref(G["ug"], t)
     # Both phases run by blocks with no event between them: the
     # recording sorts the run by block (`trace.rs` `Recording::take`).
-    tri_ev = triangles_ref(G["ug"])[0]
-    ev = take([(e, int(e.split()[1])) for e in tri_ev] + [(e, int(e.split()[1])) for e in ev])
+    # The triangle events are in the blocks of ranks, the coefficients in
+    # the blocks of nodes (rmp #167).
+    tri_ev, t121 = lcc_triangles_ref(G["ug"])
+    assert t121 == t
+    ev = take(tri_ev + [(e, int(e.split()[1])) for e in ev])
     cases["121"] = case("ug", "gds.localClusteringCoefficient.stream", {}, kinds=["tri", "lcc"], want=ev,
-                        concurrency=par, rows=[[N(v), x] for v, x in enumerate(vals)], source="lcc_ref; GDS LocalClusteringCoefficient.java")
+                        concurrency=par, rows=[[N(v), x] for v, x in enumerate(vals)],
+                        source="lcc_triangles_ref (GAP tc.cc OrderedCount); lcc_ref; GDS LocalClusteringCoefficient.java")
     # 123.
     ev, ecc = ecc_ref(G["cc"], False)
     cases["123"] = case("cc", "gds.eccentricity.stream", {}, kinds=["dist"], want=ev,

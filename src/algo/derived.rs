@@ -94,6 +94,31 @@ impl Derived {
         self.payload_at(ns.start + i as u64)
     }
 
+    /// The entries of node `v` into `cols` and their payloads (0 without
+    /// any) into `pays`, both cleared first, by reads of whole blocks: one
+    /// read per block instead of one per [`BUF`] entries, for rows read
+    /// often (rmp #167). Neither vector grows past a capacity of the row's
+    /// length. A read error goes to the graph's cell and leaves both empty.
+    pub(crate) fn row_into(&self, v: usize, cols: &mut Vec<u64>, pays: &mut Vec<u64>) {
+        let (start, end) = self.range(v);
+        let len = (end - start) as usize;
+        cols.clear();
+        cols.resize(len, 0);
+        pays.clear();
+        pays.resize(len, 0);
+        let mut r = self.csr.col.read(start, cols);
+        if r.is_ok()
+            && let Some(w) = &self.csr.w
+        {
+            r = w.read(start, pays);
+        }
+        if let Err(e) = r {
+            self.sticky.fail(e.into());
+            cols.clear();
+            pays.clear();
+        }
+    }
+
     fn payload_at(&self, pos: u64) -> Option<u64> {
         let w = self.csr.w.as_ref()?;
         match w.get(pos) {

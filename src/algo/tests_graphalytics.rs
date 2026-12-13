@@ -674,3 +674,36 @@ lpg_test! {
         db.close().await.unwrap();
     }
 }
+
+lpg_test! {
+    /// rmp #159: label propagation keeps every heap byte of a vertex's
+    /// neighbourhood inside its reservations (`algo::mem_check`), under
+    /// both semantics, at `concurrency` 1 and above. A hub has 40 000
+    /// outgoing edges (100 leaves, 400 parallel edges each), so its
+    /// neighbourhood buffers (8 bytes per edge under Graphalytics'
+    /// semantics, more under GDS's) exceed the check's tolerance unless
+    /// they are reserved; 10 000 isolated vertices, each its own community,
+    /// make the result's numbering of the communities exceed it too. Under
+    /// Graphalytics' semantics the labels equal the model's.
+    async fn label_propagation_reserves_the_largest_neighbourhood(ctx) {
+        const LEAVES: usize = 100;
+        const DEGREE: usize = 40_000;
+        const ISOLATED: usize = 10_000;
+        let (db, s) = session(ctx).await;
+        let g = Graph {
+            ids: (1..=(LEAVES + ISOLATED) as i64 + 1).collect(),
+            edges: (0..DEGREE).map(|i| (0, 1 + i % LEAVES)).collect(),
+        };
+        let l = load(&s, &g, "Hub", "HubE").await;
+        let c = ctx.next_in(2i64..=8);
+        let extra = [("maxIterations", Value::Int(3)), ("seedProperty", txt("id"))];
+        let got = ints(&run(&s, "gds.labelPropagation.stream", &l, c, &extra).await);
+        let (want, _, _) = cdlp_model(&g.ids, &g.edges, 3);
+        assert_eq!(got, want, "GRAPHALYTICS");
+        let extra = [("maxIterations", Value::Int(3)), ("semantics", txt("GDS"))];
+        let got = run(&s, "gds.labelPropagation.stream", &l, c, &extra).await;
+        assert_eq!(got.len(), LEAVES + ISOLATED + 1, "GDS");
+        drop(s);
+        db.close().await.unwrap();
+    }
+}

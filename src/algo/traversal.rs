@@ -956,13 +956,19 @@ fn random_walk<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outp
         ));
     }
     // The walks are spooled block by block (design Q5 §5.6, 006): per
-    // worker, the nodes and edges of one walk.
+    // worker, the nodes and edges of one walk, and the choices of one step,
+    // as many as the largest degree (rmp #159).
+    let widest = (0..p.node_count())
+        .map(|v| p.out_degree(v))
+        .max()
+        .unwrap_or(0);
     r.sched.reduce_workers(
         r.mem,
         0,
         w.length
             .saturating_add(1)
-            .saturating_mul(4 * size_of::<usize>()),
+            .saturating_mul(4 * size_of::<usize>())
+            .saturating_add(widest.saturating_mul(size_of::<(usize, usize, f64)>())),
     )?;
     let seed = r.cfg.seed();
     let starts = &starts;
@@ -985,7 +991,7 @@ fn random_walk<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outp
                 continue;
             }
             for _ in 0..w.per_node {
-                let (nodes, slots) = one_walk(p, w, s, &mut rng);
+                let (nodes, slots) = one_walk(p, w, s, widest, &mut rng);
                 let ids: Vec<Value> = nodes.iter().map(|v| id_value(p, *v)).collect();
                 let path = kernels::path_value(p, &nodes, &slots);
                 out.emit(&[Value::List(ids.into()), path])?;
@@ -999,16 +1005,18 @@ fn random_walk<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outp
     })
 }
 
-/// One walk from `s`: its nodes and the edges taken.
+/// One walk from `s`: its nodes and the edges taken. `widest`, the largest
+/// out-degree, is the capacity of the choices of a step.
 fn one_walk<I: Ix>(
     p: &DiskProjection<I>,
     w: &Walk,
     s: usize,
+    widest: usize,
     rng: &mut rand::rngs::ChaCha8Rng,
 ) -> (Vec<usize>, Vec<usize>) {
     let mut nodes = vec![s];
     let mut slots = Vec::new();
-    let mut choices: Vec<(usize, usize, f64)> = Vec::new();
+    let mut choices: Vec<(usize, usize, f64)> = Vec::with_capacity(widest);
     while nodes.len() < w.length {
         let v = *nodes.last().expect("a node");
         let prev = (nodes.len() >= 2).then(|| nodes[nodes.len() - 2]);

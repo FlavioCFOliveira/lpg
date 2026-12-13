@@ -226,7 +226,7 @@ Rule: TS-25 Memory ([algorithms.md](algorithms.md#ts-25-graph-algorithms)). Sour
 | 002 | Depth-first search | B | visited, stack; one row with the list | `kernels.rs:420-423` |
 | 003 | Neighbourhood at hop | B | `known` O(N), levels | `traversal.rs:422-424, 453` |
 | 004 | Path expansion and reachable subgraph | B\* / C | `path.expand`: replace edge flags `used: vec![false; m]` by the set of edges on the current path (≤ maxHops); `subgraph_nodes`: B; `subgraph_all`: C, one result row whose relationship list can hold all E edges (MAGE's result shape) plus `taken` O(E) | `traversal.rs:766, 815, 900-920` |
-| 006 | Random walk | B | walks streamed to the spool | `traversal.rs:941-1000` |
+| 006 | Random walk | B | walks streamed to the spool; per worker one walk and the choices of one step, as many as the largest degree, reserved (rmp #159) | `traversal.rs:941-1000` |
 | 007 | Topological sort | B | in-degrees O(N) | `kernels.rs:459-465` |
 | 008 | Ancestors and descendants | B | `seen` O(N); one row with an O(N) list | `traversal.rs:1094-1113` |
 | 009 | Reachability test | B | petgraph `has_path_connecting`, visit map O(N) | `traversal.rs:1127-1128` |
@@ -261,7 +261,7 @@ Rule: TS-25 Memory ([algorithms.md](algorithms.md#ts-25-graph-algorithms)). Sour
 | 059 | Influence maximisation (CELF) | B | `single`, `seen` O(N) | `centrality.rs:833-836, 861` |
 | 061 | Louvain | B\* | `Net` O(E) in RAM, uncharged → disk `Net` and disk aggregated levels; partition and totals O(N) | `community.rs:261-298, 352-373, 1034-1070` |
 | 062 | Leiden | B\* | as 061; refinement member lists O(N) | `community.rs:1089-1159, 1165-1200` |
-| 063 | Label propagation | B\* | disk `Net`; with `semantics: "GRAPHALYTICS"` no `Net`, two label arrays O(N) | `community.rs:1356, 1507` |
+| 063 | Label propagation | B\* | disk `Net`; with `semantics: "GRAPHALYTICS"` no `Net`, two label arrays O(N); per worker the votes of one node, as many as the largest degree, and the numbering of the result O(N), reserved (rmp #159) | `community.rs:1356, 1507` |
 | 064 | SLLPA | B\* | disk `Net`; `memory` n × maxIterations | `community.rs:1570-1584` |
 | 065 | Modularity optimisation | B\* | disk `Net` | `community.rs:1329-1330` |
 | 076 | Spectral clustering | C | reserves 3·N²·8 + N·e·8 B (dense `DMatrix<f64>` n×n) | `clustering.rs:1010-1013` |
@@ -288,7 +288,7 @@ Rule: TS-25 Memory ([algorithms.md](algorithms.md#ts-25-graph-algorithms)). Sour
 | 116 | Same community | A | two property reads | `functions.rs:631-656` |
 | 117 | Total neighbours | A\* | as 112 | same |
 | 120 | Triangle count and listing | B\* | disk `Simple` + counts O(N); streaming intersections | `measures.rs:205-312` |
-| 121 | Clustering coefficient | B\* | disk `Simple` + `lcc` O(N); with `semantics: "GRAPHALYTICS"` a second disk `Simple` (both directions) | `measures.rs:330-357, 360-382` |
+| 121 | Clustering coefficient | B\* | disk `Simple` + `lcc` O(N); with `semantics: "GRAPHALYTICS"` a second disk `Simple` (both directions); a disk graph of the degree-ordered orientation, ranks and counts O(N), per worker two rows of the orientation (rmp #167) | `measures.rs:330-357, 360-382` |
 | 123 | Eccentricity and related measures | B | per-source distances per worker (4·N f64 reserved) | `measures.rs:436-446` |
 | 128 | Girth | B | `depth`, `tree` O(N) | `measures.rs:484-485, 540` |
 | 143 | Laplacian matrix | C | dense `DMatrix<f64>` n×n: 8·N² B | `measures.rs:558, 580-583` |

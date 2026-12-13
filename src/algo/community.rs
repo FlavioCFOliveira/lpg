@@ -857,7 +857,11 @@ fn size_distribution(labels: &[usize]) -> Value {
     for c in labels {
         *counts.entry(*c).or_default() += 1;
     }
-    let mut xs: Vec<i64> = counts.into_values().collect();
+    distribution(counts.into_values().collect())
+}
+
+/// `communityDistribution` of the community sizes `xs`, in any order.
+fn distribution(mut xs: Vec<i64>) -> Value {
     if xs.is_empty() {
         return Value::Record(Vec::new().into());
     }
@@ -886,12 +890,17 @@ fn size_distribution(labels: &[usize]) -> Value {
     )
 }
 
-/// The node indexes `minCommunitySize` keeps.
-fn kept(r: &Run<'_, '_>, labels: &[usize]) -> Vec<bool> {
-    let min = match r.cfg.get("minCommunitySize") {
+/// `minCommunitySize`, 0 when absent.
+fn min_community_size(r: &Run<'_, '_>) -> usize {
+    match r.cfg.get("minCommunitySize") {
         Value::Int(m) => usize::try_from(*m).unwrap_or(usize::MAX),
         _ => 0,
-    };
+    }
+}
+
+/// The node indexes `minCommunitySize` keeps.
+fn kept(r: &Run<'_, '_>, labels: &[usize]) -> Vec<bool> {
+    let min = min_community_size(r);
     let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
     for c in labels {
         *counts.entry(*c).or_default() += 1;
@@ -1364,6 +1373,23 @@ fn label_propagation<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Resul
              nor nodeWeightProperty",
         ));
     }
+    // Each worker buffers one node's neighbourhood at a time, as large as
+    // the largest degree (rmp #159): the labels under Graphalytics'
+    // semantics; the votes (label, position, weight), the tally and the
+    // tied labels otherwise, with the updates of a class (one per node).
+    // Reserved before the colouring's graph, whose build peak the workers'
+    // buffers come on top of in the memory check (`mem_check`).
+    let widest = (0..n).map(|v| p.out_degree(v)).max().unwrap_or(0);
+    if graphalytics {
+        r.sched
+            .reduce_workers(r.mem, 0, widest * size_of::<i64>())?;
+    } else {
+        r.sched.reduce_workers(
+            r.mem,
+            n * size_of::<(usize, i64)>(),
+            widest * (size_of::<(i64, usize, f64)>() + size_of::<(i64, f64)>() + size_of::<i64>()),
+        )?;
+    }
     let classes = if graphalytics {
         r.mem.grow(n * 24)?;
         Vec::new()
@@ -1396,7 +1422,7 @@ fn label_propagation<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Resul
     let mut converged = false;
     trace!("colours", "{classes:?}");
     if graphalytics {
-        (ran, converged) = synchronous_rounds(p, sched, &mut label, rounds)?;
+        (ran, converged) = synchronous_rounds(p, sched, &mut label, rounds, widest)?;
     }
     while !graphalytics && ran < rounds {
         r.mem.check_now()?;
@@ -1410,30 +1436,35 @@ fn label_propagation<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Resul
             let updates = sched.map(|_, range| {
                 let lo = class.partition_point(|v| *v < range.start);
                 let hi = class.partition_point(|v| *v < range.end);
-                let mut out = Vec::new();
+                let mut out = Vec::with_capacity(hi - lo);
+                let mut votes: Vec<(i64, usize, f64)> = Vec::with_capacity(widest);
+                let mut tally: Vec<(i64, f64)> = Vec::with_capacity(widest);
+                let mut best: Vec<i64> = Vec::with_capacity(widest);
                 for &v in &class[lo..hi] {
-                    let mut votes: Vec<(i64, f64)> = p
-                        .out(v)
-                        .map(|(u, slot)| {
-                            let u = u.index();
-                            let ew = if w { p.edge_prop(0, slot) } else { 1.0 };
-                            let nw = node_weight.map_or(1.0, |i| p.node_prop(i, u));
-                            (current[u], ew * nw)
-                        })
-                        .collect();
+                    votes.clear();
+                    votes.extend(p.out(v).enumerate().map(|(i, (u, slot))| {
+                        let u = u.index();
+                        let ew = if w { p.edge_prop(0, slot) } else { 1.0 };
+                        let nw = node_weight.map_or(1.0, |i| p.node_prop(i, u));
+                        (current[u], i, ew * nw)
+                    }));
                     if votes.is_empty() {
                         continue;
                     }
-                    votes.sort_by_key(|x| x.0);
-                    let mut tally: Vec<(i64, f64)> = Vec::new();
-                    for (l, x) in votes {
+                    // By label, then edge order: the order of a stable sort
+                    // by label, without its scratch buffer, so the weights
+                    // of a label add up in edge order.
+                    votes.sort_unstable_by_key(|x| (x.0, x.1));
+                    tally.clear();
+                    for &(l, _, x) in &votes {
                         match tally.last_mut() {
                             Some(t) if t.0 == l => t.1 += x,
                             _ => tally.push((l, x)),
                         }
                     }
                     let max = tally.iter().map(|t| t.1).fold(f64::NEG_INFINITY, f64::max);
-                    let best: Vec<i64> = tally.iter().filter(|t| t.1 == max).map(|t| t.0).collect();
+                    best.clear();
+                    best.extend(tally.iter().filter(|t| t.1 == max).map(|t| t.0));
                     if best.contains(&current[v]) {
                         continue;
                     }
@@ -1452,9 +1483,12 @@ fn label_propagation<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Resul
                 }
                 out
             })?;
-            let updates: Vec<(usize, i64)> = updates.into_iter().flatten().collect();
-            trace!("class", "{ran} {_ci} {updates:?}");
-            for (v, l) in updates {
+            trace!(
+                "class",
+                "{ran} {_ci} {:?}",
+                updates.iter().flatten().collect::<Vec<_>>()
+            );
+            for (v, l) in updates.into_iter().flatten() {
                 label[v] = l;
                 changed += 1;
             }
@@ -1465,22 +1499,42 @@ fn label_propagation<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Resul
             break;
         }
     }
-    let mut dense: BTreeMap<i64, usize> = BTreeMap::new();
+    // The communities, numbered 0, 1, … in order of first appearance
+    // (`consecutiveIds`), with their sizes, from arrays of at most `n`
+    // entries reserved first (rmp #159): the sorted distinct labels, their
+    // numbers, the numbering and the sizes (sorted in place for
+    // `communityDistribution`).
+    r.mem.grow(n * 4 * size_of::<usize>())?;
+    let mut distinct = label.clone();
+    distinct.sort_unstable();
+    distinct.dedup();
+    let mut number = vec![usize::MAX; distinct.len()];
+    let mut communities = 0;
     let parts: Vec<usize> = label
         .iter()
         .map(|l| {
-            let next = dense.len();
-            *dense.entry(*l).or_insert(next)
+            let Ok(i) = distinct.binary_search(l) else {
+                unreachable!("every label is among the distinct labels")
+            };
+            if number[i] == usize::MAX {
+                number[i] = communities;
+                communities += 1;
+            }
+            number[i]
         })
         .collect();
+    drop((distinct, number));
+    let mut sizes = vec![0i64; communities];
+    for c in &parts {
+        sizes[*c] += 1;
+    }
+    let min = min_community_size(r);
     let consecutive = r.cfg.bool("consecutiveIds");
-    let keep = kept(r, &parts);
-    let consecutive_ids = ids(p, &parts, true);
     let mut rows = OutRows::new();
     for v in 0..n {
-        if keep[v] {
+        if usize::try_from(sizes[parts[v]]).unwrap_or(usize::MAX) >= min {
             let id = if consecutive {
-                consecutive_ids[v]
+                parts[v] as i64
             } else {
                 label[v]
             };
@@ -1495,20 +1549,23 @@ fn label_propagation<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Resul
         extra: vec![
             ("ranIterations", Value::Int(ran as i64)),
             ("didConverge", Value::Bool(converged)),
-            ("communityCount", Value::Int(count(&parts))),
-            ("communityDistribution", size_distribution(&parts)),
+            ("communityCount", Value::Int(communities as i64)),
+            ("communityDistribution", distribution(sizes)),
         ],
     })
 }
 
 /// The synchronous rounds of label propagation under `semantics:
 /// 'GRAPHALYTICS'` (module documentation), at most `rounds`; `label` holds
-/// the final labels. Returns `ranIterations` and `didConverge`.
+/// the final labels. `widest` is the largest out-degree, the capacity of
+/// each block's vote buffer, reserved by the caller. Returns
+/// `ranIterations` and `didConverge`.
 fn synchronous_rounds<I: Ix>(
     p: &DiskProjection<I>,
     sched: &Sched,
     label: &mut Vec<i64>,
     rounds: u64,
+    widest: usize,
 ) -> Result<(u64, bool), Error> {
     let mut next = vec![0i64; label.len()];
     let mut ran = 0u64;
@@ -1517,7 +1574,7 @@ fn synchronous_rounds<I: Ix>(
         let current = &**label;
         let changed = sched.fill(&mut next, |_, range, out| {
             let mut changed = false;
-            let mut votes: Vec<i64> = Vec::new();
+            let mut votes: Vec<i64> = Vec::with_capacity(widest);
             for (o, v) in out.iter_mut().zip(range) {
                 votes.clear();
                 votes.extend(p.out(v).map(|(u, _)| current[u.index()]));
