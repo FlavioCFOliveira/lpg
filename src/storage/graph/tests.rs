@@ -887,6 +887,11 @@ mod graph {
             );
             assert_stats_exact(&e, &format!("seed {seed}: drop"));
             // A clean reopen loads them: the tree holds the last commit.
+            // The collector's thread also runs the distinct-key job, which
+            // resets update counters in memory (`index::refresh_distinct`);
+            // paused, after any pass in flight, it changes no count between
+            // this copy and the close (rmp #157).
+            pause_gc(&e);
             let before = e.core().catalog.stats().counts().clone();
             e.close().unwrap();
             let e = reopen(d.path());
