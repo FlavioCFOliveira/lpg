@@ -12,7 +12,7 @@
  * truncates toward zero, IA011; FLOOR and CAST, GF01 and GA05, are not
  * supported). `not((liker)-[:KNOWS]-(person))` is NOT EXISTS.
  * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
- * written `-[:T]->` with its endpoints swapped (G043 is not supported);
+ * written `-[:T]->` with its endpoints swapped (a rule from before lpg supported G043, kept);
  * `-[:KNOWS]-` is `-[:KNOWS]->` over the reciprocal KNOWS edges of the
  * converter; `toInteger(x.id)` is `x.id` (ids are INT64, `--id-type=INTEGER`);
  * sort keys are result columns (GQ14).

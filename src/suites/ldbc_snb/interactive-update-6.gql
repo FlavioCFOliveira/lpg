@@ -11,7 +11,7 @@
  * The labels `:Post:Message` are `:Post&Message` (GQL label set). A NULL
  * property value is not stored, as in Neo4j (`src/query/exec/write.rs`).
  * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
- * written `-[:T]->` with its endpoints swapped (G043 is not supported);
+ * written `-[:T]->` with its endpoints swapped (a rule from before lpg supported G043, kept);
  * `-[:KNOWS]-` is `-[:KNOWS]->` over the reciprocal KNOWS edges of the
  * converter; `toInteger(x.id)` is `x.id` (ids are INT64, `--id-type=INTEGER`);
  * sort keys are result columns (GQ14).

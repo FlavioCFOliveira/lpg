@@ -70,12 +70,15 @@ SetProp(memory.cap, cap:1%:10%:100%)
     EvictOsCache
     { "ShortCold"
         { SnbOp(IS1) } : 5
+        { SnbOp(IS2) } : 5
         { SnbOp(IS3) } : 5
         { SnbOp(IS4) } : 5
         { SnbOp(IS5) } : 5
+        { SnbOp(IS6) } : 5
         { SnbOp(IS7) } : 5
     }
     { "ComplexCold"
+        { SnbOp(IC1) } : 5
         { SnbOp(IC2) } : 5
         { SnbOp(IC3) } : 5
         { SnbOp(IC4) } : 5
@@ -84,18 +87,24 @@ SetProp(memory.cap, cap:1%:10%:100%)
         { SnbOp(IC7) } : 5
         { SnbOp(IC8) } : 5
         { SnbOp(IC9) } : 5
+        { SnbOp(IC10) } : 5
         { SnbOp(IC11) } : 5
+        { SnbOp(IC12) } : 5
         { SnbOp(IC13) } : 5
+        { SnbOp(IC14) } : 5
     }
     Warm
     { "ShortWarm"
         { SnbOp(IS1) } : 15
+        { SnbOp(IS2) } : 15
         { SnbOp(IS3) } : 15
         { SnbOp(IS4) } : 15
         { SnbOp(IS5) } : 15
+        { SnbOp(IS6) } : 15
         { SnbOp(IS7) } : 15
     }
     { "ComplexWarm"
+        { SnbOp(IC1) } : 15
         { SnbOp(IC2) } : 15
         { SnbOp(IC3) } : 15
         { SnbOp(IC4) } : 15
@@ -104,8 +113,11 @@ SetProp(memory.cap, cap:1%:10%:100%)
         { SnbOp(IC7) } : 15
         { SnbOp(IC8) } : 15
         { SnbOp(IC9) } : 15
+        { SnbOp(IC10) } : 15
         { SnbOp(IC11) } : 15
+        { SnbOp(IC12) } : 15
         { SnbOp(IC13) } : 15
+        { SnbOp(IC14) } : 15
     }
     CloseDatabase
     NewRound

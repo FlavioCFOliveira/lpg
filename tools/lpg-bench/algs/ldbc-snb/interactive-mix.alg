@@ -11,8 +11,8 @@
 #
 # Data: snb:quick (SF0.1), or --set graph.source=snb:monster (SF1).
 # Load: BulkImport and the R-LDBCI indexes.
-# "QuietMix" (60 s): "ShortReaders", 4 threads looping IS1, IS3, IS4, IS5,
-#   IS7, and "ComplexReaders", 2 threads looping IC2-IC9, IC11, IC13, alone.
+# "QuietMix" (60 s): "ShortReaders", 4 threads looping IS1-IS7, and
+#   "ComplexReaders", 2 threads looping IC1-IC14, alone.
 # "UpdateMix" (60 s): the same readers while "Updates" applies the merged
 #   update streams in order at 20 events per second in the background. The
 #   framework paces by an average rate (TS-30 grammar: R/sec), not by each
@@ -70,14 +70,14 @@ BulkImport
 }
 
 { "QuietMix"
-    [ "ShortReaders" { SnbOp(IS1) SnbOp(IS3) SnbOp(IS4) SnbOp(IS5) SnbOp(IS7) } : 60s ] : 4 &
-    [ "ComplexReaders" { SnbOp(IC2) SnbOp(IC3) SnbOp(IC4) SnbOp(IC5) SnbOp(IC6) SnbOp(IC7) SnbOp(IC8) SnbOp(IC9) SnbOp(IC11) SnbOp(IC13) } : 60s ] : 2
+    [ "ShortReaders" { SnbOp(IS1) SnbOp(IS2) SnbOp(IS3) SnbOp(IS4) SnbOp(IS5) SnbOp(IS6) SnbOp(IS7) } : 60s ] : 4 &
+    [ "ComplexReaders" { SnbOp(IC1) SnbOp(IC2) SnbOp(IC3) SnbOp(IC4) SnbOp(IC5) SnbOp(IC6) SnbOp(IC7) SnbOp(IC8) SnbOp(IC9) SnbOp(IC10) SnbOp(IC11) SnbOp(IC12) SnbOp(IC13) SnbOp(IC14) } : 60s ] : 2
 }
 
 { "UpdateMix"
     { "Updates" SnbUpdate } : * : 20/sec &
-    [ "ShortReaders" { SnbOp(IS1) SnbOp(IS3) SnbOp(IS4) SnbOp(IS5) SnbOp(IS7) } : 60s ] : 4 &
-    [ "ComplexReaders" { SnbOp(IC2) SnbOp(IC3) SnbOp(IC4) SnbOp(IC5) SnbOp(IC6) SnbOp(IC7) SnbOp(IC8) SnbOp(IC9) SnbOp(IC11) SnbOp(IC13) } : 60s ] : 2
+    [ "ShortReaders" { SnbOp(IS1) SnbOp(IS2) SnbOp(IS3) SnbOp(IS4) SnbOp(IS5) SnbOp(IS6) SnbOp(IS7) } : 60s ] : 4 &
+    [ "ComplexReaders" { SnbOp(IC1) SnbOp(IC2) SnbOp(IC3) SnbOp(IC4) SnbOp(IC5) SnbOp(IC6) SnbOp(IC7) SnbOp(IC8) SnbOp(IC9) SnbOp(IC10) SnbOp(IC11) SnbOp(IC12) SnbOp(IC13) SnbOp(IC14) } : 60s ] : 2
 }
 
 { "Counts" QueryAll } : 8

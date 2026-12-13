@@ -43,8 +43,8 @@ use serde_json::Value as J;
 use super::catalogue::{DatasetFile, Tier, cache_dir};
 use super::ingest::{ParallelOptions, space_used};
 use super::ldbc_snb::{
-    On, OpType, REFUSE_UPDATES, SnbConverter, Status, extract_member, extract_tar_zst, gql,
-    is_graph_file, params_of, replay, run_read, status,
+    Kind, On, OpType, REFUSE_UPDATES, SnbConverter, Status, extract_member, extract_tar_zst, gql,
+    is_graph_file, params_of, read_spec, replay, run_read, status,
 };
 use super::prepare::{Converter as _, publish_bench_manifest};
 use super::{check_equivalence, prepare};
@@ -98,6 +98,7 @@ const INDEXES: &[(&str, &str)] = &[
 /// synthetic values.
 fn sample_operation(ty: OpType) -> &'static str {
     match ty {
+        OpType::Complex(1) => r#"{"personIdQ1":1,"firstName":"a","limit":20}"#,
         OpType::Complex(2) => r#"{"personIdQ2":1,"maxDate":2,"limit":20}"#,
         OpType::Complex(3) => {
             r#"{"personIdQ3":1,"countryXName":"a","countryYName":"b","startDate":2,"durationDays":3,"limit":20}"#
@@ -108,14 +109,19 @@ fn sample_operation(ty: OpType) -> &'static str {
         OpType::Complex(7) => r#"{"personIdQ7":1,"limit":20}"#,
         OpType::Complex(8) => r#"{"personIdQ8":1,"limit":20}"#,
         OpType::Complex(9) => r#"{"personIdQ9":1,"maxDate":2,"limit":20}"#,
+        OpType::Complex(10) => r#"{"personIdQ10":1,"month":2,"limit":10}"#,
         OpType::Complex(11) => {
             r#"{"personIdQ11":1,"countryName":"a","workFromYear":2000,"limit":10}"#
         }
+        OpType::Complex(12) => r#"{"personIdQ12":1,"tagClassName":"a","limit":20}"#,
         OpType::Complex(13) => r#"{"person1IdQ13StartNode":1,"person2IdQ13EndNode":2}"#,
+        OpType::Complex(14) => r#"{"person1IdQ14StartNode":1,"person2IdQ14EndNode":2}"#,
         OpType::Short(1) => r#"{"personIdSQ1":1}"#,
+        OpType::Short(2) => r#"{"personIdSQ2":1,"limit":10}"#,
         OpType::Short(3) => r#"{"personIdSQ3":1}"#,
         OpType::Short(4) => r#"{"messageIdContent":1}"#,
         OpType::Short(5) => r#"{"messageIdCreator":1}"#,
+        OpType::Short(6) => r#"{"messageForumId":1}"#,
         OpType::Short(7) => r#"{"messageRepliesId":1}"#,
         OpType::Update(1) => {
             r#"{"personId":1,"personFirstName":"a","personLastName":"b","gender":"c","birthday":2,"creationDate":3,"locationIp":"d","browserUsed":"e","cityId":4,"languages":["f"],"emails":["g"],"tagIds":[5],"studyAt":[],"workAt":[{"organizationId":6,"year":2000}]}"#
@@ -137,12 +143,10 @@ fn sample_operation(ty: OpType) -> &'static str {
     }
 }
 
-/// The statements of one type: its file, then its element and endpoint
-/// files.
+/// The statements of one type: its file, then its element files.
 fn files_of(ty: OpType) -> Vec<String> {
     let mut v = vec![ty.name()];
     match ty {
-        OpType::Complex(13) => v.push("interactive-complex-13-endpoints".to_owned()),
         OpType::Update(1) => {
             for s in ["tags", "universities", "companies"] {
                 v.push(format!("interactive-update-1-add-person-{s}"));
@@ -168,9 +172,9 @@ fn has_statement(text: &str) -> bool {
 }
 
 lpg_test! {
-    /// rmp #110: every translated GQL file parses and binds with the
+    /// rmp #110, #206: every translated GQL file parses and binds with the
     /// parameters of its type; every not expressible file holds no
-    /// statement; the coverage is the one of the #110 coverage DECISION.
+    /// statement; every type is translated (rmp #206).
     async fn every_translated_snb_statement_parses_and_binds(ctx) {
         // Binding is checked, not the handling of refused reservations:
         // the cranky accountant's random 51N72 would fail an EXPLAIN that
@@ -189,14 +193,12 @@ lpg_test! {
             let op: J = serde_json::from_str(sample_operation(ty)).expect("a sample operation");
             let op = op.as_object().expect("an object");
             let mut params = params_of(ty, op).unwrap_or_else(|e| panic!("{}: {e}", ty.code()));
-            // The element statements' own parameters, and IC13's
-            // configuration record.
+            // The element statements' own parameters.
             for (k, v) in [
                 ("tagId", Value::Int(7)),
                 ("organisationId", Value::Int(8)),
                 ("classYear", Value::Int(2001)),
                 ("workFrom", Value::Int(2002)),
-                ("config", Value::Record(Vec::new().into())),
             ] {
                 params.entry(k.to_owned()).or_insert(v);
             }
@@ -209,12 +211,8 @@ lpg_test! {
         }
         assert_eq!(
             count,
-            BTreeMap::from([
-                ("Call".to_owned(), 1),
-                ("NotExpressible".to_owned(), 6),
-                ("Translated".to_owned(), 22),
-            ]),
-            "the coverage of rmp #110"
+            BTreeMap::from([("Translated".to_owned(), 29)]),
+            "the coverage of rmp #110 and #206: every type"
         );
         drop(s);
         db.close().await.expect("close");
@@ -308,6 +306,10 @@ struct Pools {
     persons: Vec<i64>,
     countries: Vec<String>,
     tags: Vec<String>,
+    /// Persons' first names (IC1), with repeats removed.
+    first_names: Vec<String>,
+    /// Tag class names (IC12).
+    tag_classes: Vec<String>,
 }
 
 impl Pools {
@@ -351,10 +353,35 @@ impl Pools {
             d.dedup();
             assert_eq!(d.len(), names.len(), "two {what} nodes share a name");
         }
+        let mut first_names: Vec<String> = col(query(
+            s,
+            &format!("USE {graph} MATCH (p:Person) RETURN p.firstName AS n"),
+            Parameters::new(),
+        )
+        .await)
+        .map(|v| text(&v))
+        .collect();
+        first_names.sort();
+        first_names.dedup();
+        let mut tag_classes: Vec<String> = col(query(
+            s,
+            &format!("USE {graph} MATCH (t:TagClass) RETURN t.name AS n"),
+            Parameters::new(),
+        )
+        .await)
+        .map(|v| text(&v))
+        .collect();
+        tag_classes.sort();
+        assert!(
+            !first_names.is_empty() && !tag_classes.is_empty(),
+            "the graph has first names and tag classes"
+        );
         Pools {
             persons,
             countries,
             tags,
+            first_names,
+            tag_classes,
         }
     }
 }
@@ -397,6 +424,8 @@ async fn draw(
     let country = |rng: &mut ChaCha8Rng| choose(rng, &pools.countries).clone();
     let days = rng.random_range(1..=60i64);
     let op = match ty {
+        OpType::Complex(1) => serde_json::json!({
+            "personIdQ1": person, "firstName": choose(rng, &pools.first_names)}),
         OpType::Complex(2) => serde_json::json!({"personIdQ2": person, "maxDate": date}),
         OpType::Complex(3) => serde_json::json!({
             "personIdQ3": person, "countryXName": country(rng), "countryYName": country(rng),
@@ -411,16 +440,25 @@ async fn draw(
         OpType::Complex(7) => serde_json::json!({"personIdQ7": person}),
         OpType::Complex(8) => serde_json::json!({"personIdQ8": person}),
         OpType::Complex(9) => serde_json::json!({"personIdQ9": person, "maxDate": date}),
+        OpType::Complex(10) => serde_json::json!({
+            "personIdQ10": person, "month": rng.random_range(1..=12i64)}),
         OpType::Complex(11) => serde_json::json!({
             "personIdQ11": person, "countryName": country(rng),
             "workFromYear": rng.random_range(1998..=2013i64)}),
+        OpType::Complex(12) => serde_json::json!({
+            "personIdQ12": person, "tagClassName": choose(rng, &pools.tag_classes)}),
         OpType::Complex(13) => {
             serde_json::json!({"person1IdQ13StartNode": person, "person2IdQ13EndNode": other})
         }
+        OpType::Complex(14) => {
+            serde_json::json!({"person1IdQ14StartNode": person, "person2IdQ14EndNode": other})
+        }
         OpType::Short(1) => serde_json::json!({"personIdSQ1": person}),
+        OpType::Short(2) => serde_json::json!({"personIdSQ2": person}),
         OpType::Short(3) => serde_json::json!({"personIdSQ3": person}),
         OpType::Short(4) => serde_json::json!({"messageIdContent": message}),
         OpType::Short(5) => serde_json::json!({"messageIdCreator": message}),
+        OpType::Short(6) => serde_json::json!({"messageForumId": message}),
         OpType::Short(7) => serde_json::json!({"messageRepliesId": message}),
         other => panic!("{} is not a translated read", other.code()),
     };
@@ -437,16 +475,34 @@ async fn draw(
 /// `testing/query-result-oracle/lib.rs` @ `1ce6968`). A node or edge value
 /// is its graph's element identifier, which differs between two graphs of
 /// equal content, so it is compared as a mere element (IC11 returns its
-/// `WORK_AT` edge to keep two equal rows apart).
-fn canonical(rows: &[Vec<Value>]) -> Vec<String> {
+/// `WORK_AT` edge to keep two equal rows apart). A column the driver
+/// compares as a set (IC1's lists, IC12's `tagNames`: [`Kind::TextSet`],
+/// [`Kind::OrgSet`]) is a list collected in the order of a graph's rows, so
+/// its elements are sorted.
+fn canonical(ty: OpType, columns: &[String], rows: &[Vec<Value>]) -> Vec<String> {
+    let sets: Vec<usize> = read_spec(ty)
+        .map(|spec| {
+            spec.fields
+                .iter()
+                .filter(|f| matches!(f.kind, Kind::TextSet | Kind::OrgSet))
+                .filter_map(|f| columns.iter().position(|c| c == f.column))
+                .collect()
+        })
+        .unwrap_or_default();
     let mut v: Vec<String> = rows
         .iter()
         .map(|r| {
             let r: Vec<String> = r
                 .iter()
-                .map(|x| match x {
+                .enumerate()
+                .map(|(i, x)| match x {
                     Value::Node(_) => "node".to_owned(),
                     Value::Edge(_) => "edge".to_owned(),
+                    Value::List(l) if sets.contains(&i) => {
+                        let mut e: Vec<String> = l.iter().map(|y| format!("{y:?}")).collect();
+                        e.sort();
+                        format!("{e:?}")
+                    }
                     other => format!("{other:?}"),
                 })
                 .collect();
@@ -554,16 +610,18 @@ async fn reads_agree(
         for (g, other) in graphs[1..].iter().zip(&r[2..]) {
             assert_eq!(first.0, other.0, "{}: the columns on {g}", d.what);
             assert_eq!(
-                canonical(&first.1),
-                canonical(&other.1),
+                canonical(d.ty, &first.0, &first.1),
+                canonical(d.ty, &other.0, &other.1),
                 "{}: {} and {g} differ",
                 d.what,
                 graphs[0]
             );
         }
         runs += r.len() as u64;
-        digest =
-            fmix64(digest.rotate_left(29) ^ murmur3(canonical(&first.1).join("\n").as_bytes()));
+        digest = fmix64(
+            digest.rotate_left(29)
+                ^ murmur3(canonical(d.ty, &first.0, &first.1).join("\n").as_bytes()),
+        );
     }
     (runs, rerun, digest)
 }

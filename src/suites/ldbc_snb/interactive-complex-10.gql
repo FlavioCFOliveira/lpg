@@ -1,17 +1,52 @@
 /*
- * LDBC SNB Interactive v1 interactive-complex-10 (IC10: Friend recommendation) in lpg GQL (rmp #110).
+ * LDBC SNB Interactive v1 interactive-complex-10 (IC10: Friend recommendation) in lpg GQL (rmp #110, #206).
  * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
  * cypher/queries/interactive-complex-10.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
  * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
- * STATUS: not-expressible
- * Not expressible in lpg's supported GQL:
- * * `datetime({epochMillis: friend.birthday})` and its `.month` and `.day`:
- *   lpg's GQL has no conversion from epoch milliseconds to a temporal value
- *   (`src/query/functions.rs` `temporal_record` accepts year to nanosecond and
- *   timezone fields only) and no component extraction of a temporal value;
- *   computing month and day from the milliseconds by integer arithmetic needs
- *   each intermediate value repeated, since LET (GQ09) and NEXT (GQ20) are not
- *   supported.
- * The rest is expressible (two KNOWS hops, NOT EXISTS, COUNT DISTINCT over a
- * CASE with EXISTS, the final `LIMIT 10`, GQ13 since rmp #164).
+ * STATUS: translated
+ * * `(person)-[:KNOWS*2..2]-(friend)` with `NOT friend = person`, `NOT
+ *   (friend)-[:KNOWS]-(person)` and the source's `WITH DISTINCT friend, …`:
+ *   each `Person` is a row, kept when a two-hop EXISTS from the person
+ *   reaches it and a one-hop one does not, the form of IC3, IC5, IC6, IC9
+ *   and IC11 (rmp #180). Each friend has one city, so one row per friend,
+ *   as after the source's DISTINCT.
+ * * `datetime({epochMillis: friend.birthday})` is
+ *   `ZONED_DATETIME({epochMillis: friend.birthday})` (rmp #205, UTC, as
+ *   Neo4j's default time zone), named by LET (GQ09) and filtered by FILTER
+ *   (GQ08). Its components are written `` birthday.`month` `` and
+ *   `` birthday.`day` ``: MONTH and DAY are GQL reserved words, which a
+ *   property name takes only delimited.
+ * * `($month % 12) + 1` is `CASE WHEN $month = 12 THEN 1 ELSE $month + 1
+ *   END`: the same for the months 1 to 12 the parameter holds; MOD (GF01)
+ *   is not supported.
+ * * `size(posts)` and `size([p IN posts WHERE (p)-[:HAS_TAG]->()<-
+ *   [:HAS_INTEREST]-(person)])` over `collect(post)` are two counting
+ *   value subqueries (GQ18) over the friend's posts, the second keeping a
+ *   post with a tag of the person's interests (EXISTS): the counts the
+ *   list sizes give, without the list.
+ * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
+ * written `-[:T]->` with its endpoints swapped; `-[:KNOWS]-` is
+ * `-[:KNOWS]->` over the reciprocal KNOWS edges of the converter (one edge
+ * per friendship and direction); `toInteger(x.id)` is `x.id` (ids are INT64,
+ * `--id-type=INTEGER`); sort keys are result columns (GQ14).
  */
+MATCH (person:Person {id: $personId}), (friend:Person)
+WHERE friend <> person
+  AND EXISTS { (person)-[:KNOWS]->(:Person)-[:KNOWS]->(friend) }
+  AND NOT EXISTS { (friend)-[:KNOWS]->(person) }
+LET birthday = ZONED_DATETIME({epochMillis: friend.birthday})
+FILTER (birthday.`month` = $month AND birthday.`day` >= 21)
+    OR (birthday.`month` = (CASE WHEN $month = 12 THEN 1 ELSE $month + 1 END)
+        AND birthday.`day` < 22)
+MATCH (friend)-[:IS_LOCATED_IN]->(city:City)
+LET postCount = VALUE { MATCH (post:Post)-[:HAS_CREATOR]->(friend) RETURN COUNT(post) AS n },
+    commonPostCount = VALUE {
+      MATCH (post:Post)-[:HAS_CREATOR]->(friend)
+      WHERE EXISTS { MATCH (post)-[:HAS_TAG]->(tag:Tag), (person)-[:HAS_INTEREST]->(tag) }
+      RETURN COUNT(post) AS n }
+RETURN friend.id AS personId, friend.firstName AS personFirstName,
+       friend.lastName AS personLastName,
+       commonPostCount - (postCount - commonPostCount) AS commonInterestScore,
+       friend.gender AS personGender, city.name AS personCityName
+ORDER BY commonInterestScore DESC, personId ASC
+LIMIT 10

@@ -5,22 +5,23 @@
 //! (rmp #110; lpg's own code, MIT), which is `cfg(test)`: the operation
 //! types, the deduction of a type from the keys of its JSON operation, the
 //! renaming of the driver's keys to the GQL parameters (`params_of`), the
-//! update stages, the result specs and their comparison (`compare`), the
-//! validation-file line and the IC13 call. Those pieces port R-LDBCI
+//! update stages, the result specs and their comparison (`compare`) and the
+//! validation-file line. Those pieces port R-LDBCI
 //! (`ldbc/ldbc_snb_interactive_v1_impls` @ `11db98c`, Apache-2.0) and the
 //! driver (`ldbc/ldbc_snb_interactive_v1_driver` @ `v1.2.0`, Apache-2.0,
 //! Copyright Linked Data Benchmark Council); the update-stream decoder is
 //! ported from the driver's `workloads/interactive/
 //! WriteEventStreamReaderRegex.java` (field positions of each
 //! `EventDecoder*`). The GQL texts are the #110 translations, copied into
-//! `algs/ldbc-snb/snb.tasks` with their source and licence.
+//! `algs/ldbc-snb/snb.tasks` with their source and licence; all 29 types are
+//! translated since rmp #206.
 //!
 //! **Tasks.**
 //!
 //! | Task | Measured work | Check | Records |
 //! |---|---|---|---|
-//! | `SnbValidate(lines)` | the first `lines` lines of the validation file (0: all), in file order: each update in its transaction, each translated read compared with its expected result | the #110 comparison (rows in order, fields by kind, IC7 `minutesLatency` ±1); a difference is fatal | lines |
-//! | `SnbOp(type)` | one read of `type` (`IS1` … `IC13`) with official parameters | the type's result columns; a checksum per type, validation line and data version, equal on every run; a read during which a write committed is not checked and is counted (`unchecked_reads`), as rmp #120's reads | 1 |
+//! | `SnbValidate(lines)` | the first `lines` lines of the validation file (0: all), in file order: each update in its transaction, each translated read compared with its expected result | the #110 comparison (rows in order, fields by kind, IC7 `minutesLatency` ±1, lists compared as the driver compares them, IC14's rows as a set with the weights in order); a difference is fatal | lines |
+//! | `SnbOp(type)` | one read of `type` (`IS1` … `IS7`, `IC1` … `IC14`) with official parameters | the type's result columns; a checksum per type, validation line and data version, equal on every run; a read during which a write committed is not checked and is counted (`unchecked_reads`), as rmp #120's reads | 1 |
 //! | `SnbOp(type, explain)` | `Session::explain` of the read: parse, bind and plan only | the plan is produced | 1 |
 //! | `SnbUpdate` | the next update of the official update streams (`updateStream_0_0_person.csv`, `updateStream_0_0_forum.csv`, merged by scheduled start), in its transaction | each statement creates the nodes and edges its type creates | 1 |
 //!
@@ -57,7 +58,7 @@ use rand::rngs::ChaCha8Rng;
 use rand::seq::SliceRandom;
 use serde_json::Value as J;
 
-use super::{exactly_one, extract_dirs, fatal, int_of, record, source_part, text};
+use super::{exactly_one, extract_dirs, fatal, int_of, source_part, text};
 use crate::digest::{RowDigest, orders_rows};
 use crate::run::PerfRunData;
 use crate::task::{PerfTask, Registry, TaskCtx, TaskError, TaskSpec, no_params};
@@ -101,10 +102,8 @@ impl OpType {
         }
     }
 
-    /// Whether rmp #110 translated this read (validated against the
-    /// validation file); the others are not expressible in lpg's GQL, each
-    /// with its reason in `src/suites/ldbc_snb/<type>.gql`: IC1, IC10, IC12,
-    /// IC14, IS2, IS6.
+    /// Whether this is a translated read (validated against the validation
+    /// file): every read since rmp #206.
     #[must_use]
     pub fn translated_read(self) -> bool {
         read_spec(self).is_some()
@@ -207,6 +206,7 @@ const DAY_MS: i64 = 86_400_000;
 /// A message naming the missing key.
 pub fn params_of(ty: OpType, op: &serde_json::Map<String, J>) -> Result<Parameters, String> {
     let map: &[(&str, &[&str])] = match ty {
+        OpType::Complex(1) => &[("personId", &["personIdQ1"]), ("firstName", &["firstName"])],
         OpType::Complex(2) => &[("personId", &["personIdQ2"]), ("maxDate", &["maxDate"])],
         OpType::Complex(3) => &[
             ("personId", &["personIdQ3"]),
@@ -220,19 +220,30 @@ pub fn params_of(ty: OpType, op: &serde_json::Map<String, J>) -> Result<Paramete
         OpType::Complex(7) => &[("personId", &["personIdQ7"])],
         OpType::Complex(8) => &[("personId", &["personIdQ8"])],
         OpType::Complex(9) => &[("personId", &["personIdQ9"]), ("maxDate", &["maxDate"])],
+        OpType::Complex(10) => &[("personId", &["personIdQ10"]), ("month", &["month"])],
         OpType::Complex(11) => &[
             ("personId", &["personIdQ11"]),
             ("countryName", &["countryName"]),
             ("workFromYear", &["workFromYear"]),
         ],
+        OpType::Complex(12) => &[
+            ("personId", &["personIdQ12"]),
+            ("tagClassName", &["tagClassName"]),
+        ],
         OpType::Complex(13) => &[
             ("person1Id", &["person1IdQ13StartNode"]),
             ("person2Id", &["person2IdQ13EndNode"]),
         ],
+        OpType::Complex(14) => &[
+            ("person1Id", &["person1IdQ14StartNode"]),
+            ("person2Id", &["person2IdQ14EndNode"]),
+        ],
         OpType::Short(1) => &[("personId", &["personIdSQ1"])],
+        OpType::Short(2) => &[("personId", &["personIdSQ2"])],
         OpType::Short(3) => &[("personId", &["personIdSQ3"])],
         OpType::Short(4) => &[("messageId", &["messageIdContent"])],
         OpType::Short(5) => &[("messageId", &["messageIdCreator"])],
+        OpType::Short(6) => &[("messageId", &["messageForumId"])],
         OpType::Short(7) => &[("messageId", &["messageRepliesId"])],
         OpType::Update(1) => &[
             ("personId", &["personId"]),
@@ -580,6 +591,18 @@ enum Kind {
     /// An integer within this distance: the driver's `LdbcQuery7Result`
     /// accepts a `minutesLatency` off by one.
     IntWithin(i64),
+    /// A number equal to 10 decimal places, each rounded up (the driver's
+    /// `ValidationEquality.doubleEquals`): IC14's `pathWeight`.
+    Float,
+    /// A list of integers, in order: IC14's `personIdsInPath`.
+    IntList,
+    /// A list of strings, the same length and set (`ListUtils.listsEqual`);
+    /// NULL is the empty list, as R-LDBCI's handlers read it.
+    TextSet,
+    /// IC1's organisations: `[name, year, place]` lists against the
+    /// driver's `{organizationName, year, placeName}` objects, compared as
+    /// `ListUtils.listsEqual` does; NULL is the empty list.
+    OrgSet,
 }
 
 /// A result column, the expected result's field (the first of `keys`
@@ -600,6 +623,10 @@ const fn f(column: &'static str, keys: &'static [&'static str], kind: Kind) -> F
 struct ReadSpec {
     fields: &'static [FieldSpec],
     singleton: bool,
+    /// The rows compare as a set, and only this column in order: IC14
+    /// (driver `DbValidator.java:117-128`,
+    /// `LdbcQuery14Result.resultListEqual`). `None`: rows in order.
+    set_ordered_by: Option<&'static str>,
 }
 
 const IS1: &[FieldSpec] = &[
@@ -721,16 +748,77 @@ const IC11: &[FieldSpec] = &[
     ),
 ];
 const IC13: &[FieldSpec] = &[f("shortestPathLength", &["shortestPathLength"], Kind::Int)];
+const IC1: &[FieldSpec] = &[
+    f("friendId", &["friendId"], Kind::Int),
+    f("friendLastName", &["friendLastName"], Kind::Text),
+    f("distanceFromPerson", &["distanceFromPerson"], Kind::Int),
+    f("friendBirthday", &["friendBirthday"], Kind::Int),
+    f("friendCreationDate", &["friendCreationDate"], Kind::Int),
+    f("friendGender", &["friendGender"], Kind::Text),
+    f("friendBrowserUsed", &["friendBrowserUsed"], Kind::Text),
+    f("friendLocationIp", &["friendLocationIp"], Kind::Text),
+    f("friendEmails", &["friendEmails"], Kind::TextSet),
+    f("friendLanguages", &["friendLanguages"], Kind::TextSet),
+    f("friendCityName", &["friendCityName"], Kind::Text),
+    f("friendUniversities", &["friendUniversities"], Kind::OrgSet),
+    f("friendCompanies", &["friendCompanies"], Kind::OrgSet),
+];
+const IC10: &[FieldSpec] = &[
+    f("personId", &["personId"], Kind::Int),
+    f("personFirstName", &["personFirstName"], Kind::Text),
+    f("personLastName", &["personLastName"], Kind::Text),
+    f("commonInterestScore", &["commonInterestScore"], Kind::Int),
+    f("personGender", &["personGender"], Kind::Text),
+    f("personCityName", &["personCityName"], Kind::Text),
+];
+const IC12: &[FieldSpec] = &[
+    f("personId", &["personId"], Kind::Int),
+    f("personFirstName", &["personFirstName"], Kind::Text),
+    f("personLastName", &["personLastName"], Kind::Text),
+    f("tagNames", &["tagNames"], Kind::TextSet),
+    f("replyCount", &["replyCount"], Kind::Int),
+];
+const IC14: &[FieldSpec] = &[
+    f("personIdsInPath", &["personIdsInPath"], Kind::IntList),
+    f("pathWeight", &["pathWeight"], Kind::Float),
+];
+const IS2: &[FieldSpec] = &[
+    f("messageId", &["messageId"], Kind::Int),
+    f("messageContent", &["messageContent"], Kind::Text),
+    f("messageCreationDate", &["messageCreationDate"], Kind::Int),
+    f("postId", &["originalPostId"], Kind::Int),
+    f("personId", &["originalPostAuthorId"], Kind::Int),
+    f(
+        "personFirstName",
+        &["originalPostAuthorFirstName"],
+        Kind::Text,
+    ),
+    f(
+        "personLastName",
+        &["originalPostAuthorLastName"],
+        Kind::Text,
+    ),
+];
+const IS6: &[FieldSpec] = &[
+    f("forumId", &["forumId"], Kind::Int),
+    f("forumTitle", &["forumTitle"], Kind::Text),
+    f("moderatorId", &["moderatorId"], Kind::Int),
+    f("moderatorFirstName", &["moderatorFirstName"], Kind::Text),
+    f("moderatorLastName", &["moderatorLastName"], Kind::Text),
+];
 
 /// The result spec of a translated read (#110 `read_spec`): GQL columns
 /// to the `@JsonProperty` names of driver v1.2.0's `Ldbc*Result.java`.
 fn read_spec(ty: OpType) -> Option<ReadSpec> {
     let (fields, singleton) = match ty {
         OpType::Short(1) => (IS1, true),
+        OpType::Short(2) => (IS2, false),
         OpType::Short(3) => (IS3, false),
         OpType::Short(4) => (IS4, true),
         OpType::Short(5) => (IS5, true),
+        OpType::Short(6) => (IS6, true),
         OpType::Short(7) => (IS7, false),
+        OpType::Complex(1) => (IC1, false),
         OpType::Complex(2) => (IC2, false),
         OpType::Complex(3) => (IC3, false),
         OpType::Complex(4 | 6) => (IC4_6, false),
@@ -738,11 +826,19 @@ fn read_spec(ty: OpType) -> Option<ReadSpec> {
         OpType::Complex(7) => (IC7, false),
         OpType::Complex(8) => (IC8, false),
         OpType::Complex(9) => (IC9, false),
+        OpType::Complex(10) => (IC10, false),
         OpType::Complex(11) => (IC11, false),
+        OpType::Complex(12) => (IC12, false),
         OpType::Complex(13) => (IC13, true),
+        OpType::Complex(14) => (IC14, false),
         _ => return None,
     };
-    Some(ReadSpec { fields, singleton })
+    let set_ordered_by = (ty == OpType::Complex(14)).then_some("pathWeight");
+    Some(ReadSpec {
+        fields,
+        singleton,
+        set_ordered_by,
+    })
 }
 
 /// Whether lpg value `v` equals JSON value `j` under `kind`.
@@ -758,7 +854,90 @@ fn same(kind: Kind, v: &Value, j: &J) -> bool {
             _ => false,
         },
         Kind::Bool => matches!((v, j), (Value::Bool(a), J::Bool(b)) if a == b),
+        Kind::Float => {
+            let x = match v {
+                #[allow(clippy::cast_precision_loss)]
+                Value::Int(i) => *i as f64,
+                Value::Float(x) => *x,
+                _ => return false,
+            };
+            j.as_f64().is_some_and(|e| ceil10(x) == ceil10(e))
+        }
+        Kind::IntList => match (list_of(v), j.as_array()) {
+            (Some(l), Some(a)) => {
+                l.len() == a.len()
+                    && l.iter()
+                        .zip(a)
+                        .all(|(x, e)| int_of(x).is_some_and(|i| e.as_i64() == Some(i)))
+            }
+            _ => false,
+        },
+        Kind::TextSet => {
+            let got: Option<Vec<&str>> = list_of(v).and_then(|l| {
+                l.iter()
+                    .map(|x| match x {
+                        Value::String(s) => Some(&**s),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            let want: Option<Vec<&str>> =
+                j.as_array().and_then(|a| a.iter().map(J::as_str).collect());
+            match (got, want) {
+                (Some(g), Some(w)) => lists_equal(&g, &w),
+                _ => false,
+            }
+        }
+        Kind::OrgSet => {
+            let got: Option<Vec<(&str, i64, &str)>> = list_of(v).and_then(|l| {
+                l.iter()
+                    .map(|x| match list_of(x)? {
+                        [Value::String(n), y, Value::String(p)] => Some((&**n, int_of(y)?, &**p)),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            let want: Option<Vec<(&str, i64, &str)>> = j.as_array().and_then(|a| {
+                a.iter()
+                    .map(|o| {
+                        Some((
+                            o.get("organizationName")?.as_str()?,
+                            o.get("year")?.as_i64()?,
+                            o.get("placeName")?.as_str()?,
+                        ))
+                    })
+                    .collect()
+            });
+            match (got, want) {
+                (Some(g), Some(w)) => lists_equal(&g, &w),
+                _ => false,
+            }
+        }
     }
+}
+
+/// `x` to 10 decimal places, rounded up, as the driver's
+/// `ValidationEquality.doubleEquals` formats it; the scaling by 10^10 is
+/// exact for IC14's weights, multiples of 0.5.
+fn ceil10(x: f64) -> f64 {
+    (x * 1e10).ceil()
+}
+
+/// The elements of a list value; NULL is the empty list, as R-LDBCI's
+/// handlers read a NULL list.
+fn list_of(v: &Value) -> Option<&[Value]> {
+    match v {
+        Value::Null => Some(&[]),
+        Value::List(l) => Some(l),
+        _ => None,
+    }
+}
+
+/// The driver's `ListUtils.listsEqual`: the same length and the same set.
+fn lists_equal<T: Ord>(a: &[T], b: &[T]) -> bool {
+    a.len() == b.len()
+        && a.iter().collect::<std::collections::BTreeSet<_>>()
+            == b.iter().collect::<std::collections::BTreeSet<_>>()
 }
 
 /// The positions of `spec`'s columns in `columns`.
@@ -778,7 +957,8 @@ fn positions(spec: &ReadSpec, columns: &[String]) -> Result<Vec<usize>, String> 
 
 /// Compares a read's result with its expected JSON result: row by row in
 /// order (the driver compares lists with `List.equals`), each field by its
-/// kind; a singleton compares the first row (#110 `compare`).
+/// kind; IC14 as a set of rows whose weights are in order; a singleton
+/// compares the first row (#110 `compare`).
 ///
 /// # Errors
 ///
@@ -821,31 +1001,99 @@ fn compare(
             shown.join("; ")
         ));
     }
-    for (n, (w, g)) in want.iter().zip(got).enumerate() {
-        let obj = w
-            .as_object()
-            .ok_or_else(|| format!("expected row {n} is not an object: {w}"))?;
-        for (fs, &i) in spec.fields.iter().zip(&at) {
-            let ev = field(obj, fs.keys).map_err(|e| format!("expected row {n}: {e}"))?;
-            if !same(fs.kind, &g[i], ev) {
+    let mut objs = Vec::with_capacity(want.len());
+    for (n, w) in want.iter().enumerate() {
+        objs.push(
+            w.as_object()
+                .ok_or_else(|| format!("expected row {n} is not an object: {w}"))?,
+        );
+    }
+    // The first field of row `g` that differs from expected row `obj`: its
+    // index in `spec.fields` and its expected value.
+    let differs =
+        |obj: &serde_json::Map<String, J>, g: &[Value]| -> Result<Option<(usize, J)>, String> {
+            for (k, (fs, &i)) in spec.fields.iter().zip(&at).enumerate() {
+                let ev = field(obj, fs.keys)?;
+                if !same(fs.kind, &g[i], ev) {
+                    return Ok(Some((k, ev.clone())));
+                }
+            }
+            Ok(None)
+        };
+    if let Some(col) = spec.set_ordered_by {
+        // The driver's `resultListEqual`: `ListUtils.listsEqual` over the
+        // rows, then the ordering column row by row.
+        for (n, obj) in objs.iter().enumerate() {
+            let mut found = false;
+            for g in got {
+                if differs(obj, g)
+                    .map_err(|e| format!("expected row {n}: {e}"))?
+                    .is_none()
+                {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
                 return Err(format!(
-                    "row {n}, field {} ({:?}): expected {ev}, actual {:?}\n  expected row: {w}\n  \
-                     actual row:   {}",
-                    fs.column,
-                    fs.kind,
-                    g[i],
+                    "expected row {n} is not in the result\n  expected row: {}",
+                    want[n]
+                ));
+            }
+        }
+        for (n, g) in got.iter().enumerate() {
+            let mut found = false;
+            for obj in &objs {
+                if differs(obj, g)?.is_none() {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Err(format!(
+                    "actual row {n} is not expected\n  actual row: {}",
                     show(g)
                 ));
             }
+        }
+        let (k, fs) = spec
+            .fields
+            .iter()
+            .enumerate()
+            .find(|(_, fs)| fs.column == col)
+            .ok_or_else(|| format!("no field {col}"))?;
+        for (n, (obj, g)) in objs.iter().zip(got).enumerate() {
+            let ev = field(obj, fs.keys).map_err(|e| format!("expected row {n}: {e}"))?;
+            if !same(fs.kind, &g[at[k]], ev) {
+                return Err(format!(
+                    "row {n}, {col} out of order: expected {ev}, actual {:?}\n  actual row: {}",
+                    g[at[k]],
+                    show(g)
+                ));
+            }
+        }
+        return Ok(());
+    }
+    for (n, (obj, g)) in objs.iter().zip(got).enumerate() {
+        if let Some((k, ev)) = differs(obj, g).map_err(|e| format!("expected row {n}: {e}"))? {
+            let (fs, i) = (&spec.fields[k], at[k]);
+            return Err(format!(
+                "row {n}, field {} ({:?}): expected {ev}, actual {:?}\n  expected row: {}\n  \
+                 actual row:   {}",
+                fs.column,
+                fs.kind,
+                g[i],
+                want[n],
+                show(g)
+            ));
         }
     }
     Ok(())
 }
 
-/// Runs the translated read `ty` with `params`: IC13 as its endpoints,
-/// then ALG-013 between them, no row being -1 as R-LDBCI's
-/// `CypherIC13OperationHandler` reports zero records; every other read as
-/// its statement stands (#110 `run_read`, `ic13`).
+/// Runs the translated read `ty` with `params`, its statement as it stands;
+/// IC13 with no row is one row of -1, as R-LDBCI's
+/// `CypherIC13OperationHandler` reports zero records (#110 `run_read`).
 fn run_read(
     run: &PerfRunData,
     s: &Session,
@@ -853,32 +1101,11 @@ fn run_read(
     ty: OpType,
     params: Parameters,
 ) -> Result<(Vec<String>, Vec<Vec<Value>>), TaskError> {
-    if ty != OpType::Complex(13) {
-        return super::rows(run, s, gql.get(&ty.code())?, params);
+    let (columns, rows) = super::rows(run, s, gql.get(&ty.code())?, params)?;
+    if ty == OpType::Complex(13) && rows.is_empty() {
+        return Ok((columns, vec![vec![Value::Int(-1)]]));
     }
-    let none = || {
-        (
-            vec!["shortestPathLength".to_owned()],
-            vec![vec![Value::Int(-1)]],
-        )
-    };
-    let (_, ends) = super::rows(run, s, gql.get("IC13_endpoints")?, params)?;
-    let Some(row) = ends.first() else {
-        return Ok(none());
-    };
-    let config = record(vec![
-        ("sourceNode", row[0].clone()),
-        ("targetNode", row[1].clone()),
-        ("nodeLabels", Value::List(vec![text("Person")].into())),
-        ("relationshipTypes", Value::List(vec![text("KNOWS")].into())),
-    ]);
-    let p = Parameters::from([("config".to_owned(), config)]);
-    let (columns, rows) = super::rows(run, s, gql.get("IC13")?, p)?;
-    Ok(if rows.is_empty() {
-        none()
-    } else {
-        (columns, rows)
-    })
+    Ok((columns, rows))
 }
 
 // ---------------------------------------------------------------------
@@ -1579,9 +1806,8 @@ pub fn register(r: &mut Registry) {
         let ty = OpType::parse(code).ok_or_else(|| format!("SnbOp: unknown type {code:?}"))?;
         if !ty.translated_read() {
             return Err(format!(
-                "SnbOp({code}): not a translated read (translated: IS1, IS3, IS4, IS5, IS7, IC2 to \
-                 IC9, IC11, IC13; updates run through SnbUpdate; IC1, IC10, IC12, IC14, IS2 and \
-                 IS6 are not expressible in lpg's GQL, rmp #110)"
+                "SnbOp({code}): not a read (the reads are IS1 to IS7 and IC1 to IC14; updates run \
+                 through SnbUpdate)"
             ));
         }
         let mut explain = false;
@@ -1590,9 +1816,6 @@ pub fn register(r: &mut Registry) {
                 "explain" => explain = true,
                 o => return Err(format!("SnbOp: unknown flag {o:?} (explain)")),
             }
-        }
-        if explain && ty == OpType::Complex(13) {
-            return Err("SnbOp(IC13, explain): IC13 is two statements and a call".to_owned());
         }
         Ok(Box::new(SnbOp {
             ty,
@@ -1640,7 +1863,7 @@ mod tests {
     }
 
     #[test]
-    fn types_parse_and_translation_matches_rmp_110() {
+    fn types_parse_and_every_read_is_translated() {
         let translated: Vec<String> = (1..=14)
             .map(OpType::Complex)
             .chain((1..=7).map(OpType::Short))
@@ -1650,8 +1873,8 @@ mod tests {
         assert_eq!(
             translated,
             [
-                "IC2", "IC3", "IC4", "IC5", "IC6", "IC7", "IC8", "IC9", "IC11", "IC13", "IS1",
-                "IS3", "IS4", "IS5", "IS7"
+                "IC1", "IC2", "IC3", "IC4", "IC5", "IC6", "IC7", "IC8", "IC9", "IC10", "IC11",
+                "IC12", "IC13", "IC14", "IS1", "IS2", "IS3", "IS4", "IS5", "IS6", "IS7"
             ]
         );
         assert_eq!(OpType::parse("IU8"), Some(OpType::Update(8)));

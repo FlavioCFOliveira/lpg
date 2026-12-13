@@ -2,12 +2,8 @@
 #
 # Purpose: what each short read costs (point lookups and 1-hop reads around a
 # person or a message), cold and warm, its plan time, and how its throughput
-# scales with concurrent readers. Covered: IS1, IS3, IS4, IS5, IS7, the short
-# reads rmp #110 translated. Not covered, not expressible in lpg's GQL
-# (rmp #110 FINDINGs; reasons in lpg src/suites/ldbc_snb/<type>.gql):
-# IS2 (a sort on property values inside the query before a second MATCH:
-# complex sort keys GQ14, LET GQ09 or NEXT GQ20; and REPLY_OF*0.., G036 with
-# G061) and IS6 (REPLY_OF*0.., an unbounded quantified edge, G036 with G061).
+# scales with concurrent readers. Covered: IS1 to IS7, every short read
+# (rmp #110; IS2 and IS6 since rmp #206).
 # Pattern: luceneutil's task categories with per-task medians and category
 # means (tasks/*.tasks, LocalTaskSource) and Lucene conf/*.alg rounds @
 # 0617f58 / 3d903e3, Apache-2.0.
@@ -73,35 +69,41 @@ SnbValidate(500)
 EvictOsCache
 { "ColdPass"
     { SnbOp(IS1) } : 20
+    { SnbOp(IS2) } : 20
     { SnbOp(IS3) } : 20
     { SnbOp(IS4) } : 20
     { SnbOp(IS5) } : 20
+    { SnbOp(IS6) } : 20
     { SnbOp(IS7) } : 20
 }
 Warm
 { "WarmPass"
     { SnbOp(IS1) } : 400
+    { SnbOp(IS2) } : 400
     { SnbOp(IS3) } : 400
     { SnbOp(IS4) } : 400
     { SnbOp(IS5) } : 400
+    { SnbOp(IS6) } : 400
     { SnbOp(IS7) } : 400
 }
 { "ExplainPass"
     { SnbOp(IS1, explain) } : 20
+    { SnbOp(IS2, explain) } : 20
     { SnbOp(IS3, explain) } : 20
     { SnbOp(IS4, explain) } : 20
     { SnbOp(IS5, explain) } : 20
+    { SnbOp(IS6, explain) } : 20
     { SnbOp(IS7, explain) } : 20
 }
 NewRound
 
-[ "Readers" { SnbOp(IS1) SnbOp(IS3) SnbOp(IS4) SnbOp(IS5) SnbOp(IS7) } : 400 ] : 1
+[ "Readers" { SnbOp(IS1) SnbOp(IS2) SnbOp(IS3) SnbOp(IS4) SnbOp(IS5) SnbOp(IS6) SnbOp(IS7) } : 400 ] : 1
 NewRound
-[ "Readers" { SnbOp(IS1) SnbOp(IS3) SnbOp(IS4) SnbOp(IS5) SnbOp(IS7) } : 200 ] : 2
+[ "Readers" { SnbOp(IS1) SnbOp(IS2) SnbOp(IS3) SnbOp(IS4) SnbOp(IS5) SnbOp(IS6) SnbOp(IS7) } : 200 ] : 2
 NewRound
-[ "Readers" { SnbOp(IS1) SnbOp(IS3) SnbOp(IS4) SnbOp(IS5) SnbOp(IS7) } : 100 ] : 4
+[ "Readers" { SnbOp(IS1) SnbOp(IS2) SnbOp(IS3) SnbOp(IS4) SnbOp(IS5) SnbOp(IS6) SnbOp(IS7) } : 100 ] : 4
 NewRound
-[ "Readers" { SnbOp(IS1) SnbOp(IS3) SnbOp(IS4) SnbOp(IS5) SnbOp(IS7) } : 50 ] : 8
+[ "Readers" { SnbOp(IS1) SnbOp(IS2) SnbOp(IS3) SnbOp(IS4) SnbOp(IS5) SnbOp(IS6) SnbOp(IS7) } : 50 ] : 8
 
 CloseDatabase
 RepSumByNameRound

@@ -1,13 +1,66 @@
 /*
- * LDBC SNB Interactive v1 interactive-complex-14 (IC14: Trusted connection paths) in lpg GQL (rmp #110).
+ * LDBC SNB Interactive v1 interactive-complex-14 (IC14: Trusted connection paths) in lpg GQL (rmp #110, #206).
  * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
  * cypher/queries/interactive-complex-14.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
  * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
- * STATUS: not-expressible
- * Not expressible in lpg's supported GQL: `allShortestPaths` (G005 with G017),
- * `[:KNOWS*0..]` (G036 with G061), `nodes(path)`, `relationships(path)`
- * (GF04), list comprehensions, `reduce` and pattern comprehensions over the
- * paths (list values, GV50), `collect` (GF10) and `UNWIND` (FOR, GQ10) are not
- * supported. A routine of all shortest paths returns each path as a list of
- * node ids, and lpg's GQL cannot iterate a list (GQ10).
+ * STATUS: translated
+ * * `allShortestPaths((person1)-[:KNOWS*0..]-(person2))` is `ALL SHORTEST
+ *   (person1)-[:KNOWS]->{0,}(person2)` (G005, G017, G036, G061, rmp #199,
+ *   #200), one row per path, as the source's `collect(path)` then `UNWIND`.
+ *   The path variable is `p`: PATH is a GQL reserved word.
+ * * `[n IN nodes(path) | n.id]` is a value subquery (GQ18) `FOR x IN
+ *   ELEMENTS(p) … COLLECT_LIST(x.id)` (GF04, GQ10, GF10, rmp #201, #202):
+ *   FOR keeps the order of the path's elements, and COLLECT_LIST the order
+ *   of its input. The elements alternate nodes and KNOWS edges; a KNOWS edge
+ *   has no `id` property (R-LDBCI `person_knows_person` header: dates only;
+ *   IU8 inserts `creationDate` only), so `x.id IS NOT NULL` keeps exactly
+ *   the nodes (lpg has no node test on a value: IS LABELED is G111).
+ * * The weight of each relationship `r` of the path, a `reduce` over a
+ *   pattern comprehension matching `(a)<-[:HAS_CREATOR]-(:Comment)
+ *   -[:REPLY_OF]->(:Post)-[:HAS_CREATOR]->(b)` (1.0 each) and the same with
+ *   a `:Comment` replied to (0.5 each), `a` and `b` being `r`'s end nodes in
+ *   either order: lpg's GQL has no `startNode(r)` and no list subscript, so
+ *   each relationship is found from the node it leaves along the path:
+ *   per node `x` of the path, the KNOWS edges `k` out of `x` (an index
+ *   seek on `Person.id`) that are elements of the path (an EXISTS over
+ *   `ELEMENTS(p)`). The path runs over the reciprocal KNOWS edges in its
+ *   own direction, so each of its relationships is found once. The four
+ *   counts (each direction, post and comment replies) are value
+ *   subqueries; `w` is twice the weight in integers, and the path weight
+ *   is their sum times `0.5E0`, exact in FLOAT64 as the source's sums of
+ *   1.0 and 0.5 are. A path of length 0 sums no row: 0.0, as the source's
+ *   `reduce(w=0.0, …)` over no relationship.
+ * * The source sorts by `pathWeight DESC` only; the order of paths of equal
+ *   weight is unspecified, and the driver compares IC14's results as a set
+ *   of rows whose weights are in order (`LdbcQuery14Result.resultListEqual`,
+ *   `DbValidator.java:117-128`).
+ * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
+ * written `-[:T]->` with its endpoints swapped; `-[:KNOWS]-` is
+ * `-[:KNOWS]->` over the reciprocal KNOWS edges of the converter (one edge
+ * per friendship and direction); `toInteger(x.id)` is `x.id` (ids are INT64,
+ * `--id-type=INTEGER`); sort keys are result columns (GQ14).
  */
+MATCH p = ALL SHORTEST (person1:Person {id: $person1Id})-[:KNOWS]->{0,}(person2:Person {id: $person2Id})
+LET personIdsInPath = VALUE {
+      FOR x IN ELEMENTS(p)
+      FILTER x.id IS NOT NULL
+      RETURN COLLECT_LIST(x.id) AS ids },
+    pathWeight = VALUE {
+      FOR x IN ELEMENTS(p)
+      MATCH (a:Person {id: x.id})-[k:KNOWS]->(b:Person)
+      FILTER EXISTS { FOR r IN ELEMENTS(p) FILTER r = k RETURN r }
+      LET w = 2 * VALUE { MATCH (c:Comment)-[:HAS_CREATOR]->(a),
+                                (c)-[:REPLY_OF]->(:Post)-[:HAS_CREATOR]->(b)
+                          RETURN COUNT(c) AS n }
+            + 2 * VALUE { MATCH (c:Comment)-[:HAS_CREATOR]->(b),
+                                (c)-[:REPLY_OF]->(:Post)-[:HAS_CREATOR]->(a)
+                          RETURN COUNT(c) AS n }
+            + VALUE { MATCH (c:Comment)-[:HAS_CREATOR]->(a),
+                            (c)-[:REPLY_OF]->(:Comment)-[:HAS_CREATOR]->(b)
+                      RETURN COUNT(c) AS n }
+            + VALUE { MATCH (c:Comment)-[:HAS_CREATOR]->(b),
+                            (c)-[:REPLY_OF]->(:Comment)-[:HAS_CREATOR]->(a)
+                      RETURN COUNT(c) AS n }
+      RETURN COALESCE(SUM(w), 0) * 0.5E0 AS weight }
+RETURN personIdsInPath, pathWeight
+ORDER BY pathWeight DESC

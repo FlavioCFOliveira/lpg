@@ -12,7 +12,7 @@
  * `$replyToPostId` and `$replyToCommentId` is -1, so their sum plus 1 is the
  * other (the source's own expression).
  * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
- * written `-[:T]->` with its endpoints swapped (G043 is not supported);
+ * written `-[:T]->` with its endpoints swapped (a rule from before lpg supported G043, kept);
  * `-[:KNOWS]-` is `-[:KNOWS]->` over the reciprocal KNOWS edges of the
  * converter; `toInteger(x.id)` is `x.id` (ids are INT64, `--id-type=INTEGER`);
  * sort keys are result columns (GQ14).
