@@ -6,6 +6,9 @@
 //! stored as its recorded `(value, count)` buckets
 //! (`HistogramIterator::recorded`); recording them again gives the same
 //! histogram, so its percentiles parse back exactly ([`histogram_from_json`]).
+//! The result checks of the run ([`crate::task::TaskCtx::check`]) follow
+//! as `check` lines, which the competition runner compares across
+//! processes (rmp #121).
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -104,6 +107,8 @@ pub fn stats_json(s: &TaskStats) -> Value {
         "outcome": s.outcome.kind(),
         "message": s.outcome.message(),
         "failed": s.failed,
+        "category": s.label.as_ref().map(|l| l.category.as_str()),
+        "task": s.label.as_ref().map(|l| l.task.as_str()),
     })
 }
 
@@ -194,6 +199,9 @@ pub fn write(
     for r in run.reports() {
         line(&r)?;
     }
+    for (key, value) in run.checks() {
+        line(&json!({ "type": "check", "key": key, "value": value }))?;
+    }
     line(end)?;
     drop(line);
     w.flush()
@@ -215,4 +223,44 @@ pub fn read(path: &Path) -> Result<Vec<Value>, String> {
             serde_json::from_str(l).map_err(|e| format!("{} line {}: {e}", path.display(), i + 1))
         })
         .collect()
+}
+
+/// The UTC civil date and time of `secs` since the epoch (Howard
+/// Hinnant's `civil_from_days`): year, month, day, hour, minute, second.
+#[must_use]
+pub fn utc_civil(secs: u64) -> (i64, i64, i64, u64, u64, u64) {
+    let days = i64::try_from(secs / 86_400).unwrap_or(0);
+    let rem = secs % 86_400;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d, rem / 3600, (rem % 3600) / 60, rem % 60)
+}
+
+/// `YYYYMMDDTHHMMSSZ`, the date part of run ids.
+#[must_use]
+pub fn utc_stamp(secs: u64) -> String {
+    let (y, m, d, hh, mm, ss) = utc_civil(secs);
+    format!("{y:04}{m:02}{d:02}T{hh:02}{mm:02}{ss:02}Z")
+}
+
+/// ISO 8601 `YYYY-MM-DDTHH:MM:SSZ`, the date of history records.
+#[must_use]
+pub fn utc_iso(secs: u64) -> String {
+    let (y, m, d, hh, mm, ss) = utc_civil(secs);
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+/// Seconds since the epoch now (0 if the clock is before it).
+#[must_use]
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
 }

@@ -132,6 +132,20 @@ impl CountsByTime {
     }
 }
 
+/// What a run of a task executed, set by the task itself
+/// ([`crate::task::TaskCtx::set_label`]): the competition runner takes the
+/// median per `task` and the mean per `category` (TS-30 Statistics,
+/// luceneutil `benchUtil.py:759` `agg`). A query task of a task file sets
+/// its entry's category and an identity of the query and its parameters.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Label {
+    /// The category (a task-file `Category:`).
+    pub category: String,
+    /// The task inside the category: the same text for the same query and
+    /// parameters.
+    pub task: String,
+}
+
 /// The statistics of one task run, or of aggregated runs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TaskStats {
@@ -183,6 +197,9 @@ pub struct TaskStats {
     pub outcome: Outcome,
     /// Failed, refused or timed-out runs aggregated into this row.
     pub failed: u64,
+    /// What the run executed, when the task set it (for an aggregate: the
+    /// common label, `None` when the runs differ).
+    pub label: Option<Label>,
 }
 
 impl TaskStats {
@@ -206,6 +223,9 @@ impl TaskStats {
         self.shared |= o.shared;
         self.needs_batching |= o.needs_batching;
         self.failed += o.failed;
+        if self.label != o.label {
+            self.label = None;
+        }
     }
 }
 

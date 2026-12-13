@@ -19,7 +19,9 @@ csv = "1.4.0"
 tokio = { version = "1.53.2", default-features = false, features = ["rt", "rt-multi-thread", "time"] }
 # CLOCK_MONOTONIC as raw nanoseconds (elapsed time and task marks),
 # CPU affinity, and the signal that stops a sampler.
-rustix = { version = "1.1.5", features = ["time", "thread", "process"] }
+# `fs`: posix_fadvise(POSIX_FADV_DONTNEED) of the option `cold` and
+# statvfs for the space printed by `compare` (rmp #121).
+rustix = { version = "1.1.5", features = ["time", "thread", "process", "fs"] }
 # getrusage(RUSAGE_SELF): rustix 1.1 has no getrusage (rmp #115 DECISION).
 nix = { version = "0.31.4", default-features = false, features = ["resource"] }
 # Process-wide counting global allocator: allocation count, bytes, live
@@ -30,9 +32,20 @@ mod-alloc = { version = "1.1.0", default-features = false, features = ["counters
 perf-event2 = "0.7.4"
 # Latency distributions at 3 significant digits (rmp #116 DECISION).
 hdrhistogram = { version = "7.6.0", default-features = false }
+# erf for luceneutil's p = 1 - erf(t / sqrt 2): `f64::erf` is unstable
+# (`float_erf`) up to rustc 1.100; libm is rust-lang's pure-Rust port of
+# musl/FreeBSD msun, no dependencies (rmp #121 DECISION).
+libm = "0.2.16"
 
 [lints.rust]
 unsafe_code = "forbid"
 
 # Standalone: never a member of the lpg workspace.
 [workspace]
+
+# lpg's `lab` profile (lpg `Cargo.toml`), which `lpg-bench compare` builds
+# each competitor with (TS-30 Statistics, Builds). Profiles of a path
+# dependency are ignored, so this workspace declares it too.
+[profile.lab]
+inherits = "release"
+debug = true

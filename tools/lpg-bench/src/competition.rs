@@ -1,0 +1,1420 @@
+//! The statistics and the report of a competition (TS-30 Benchmark
+//! framework, Statistics and Correctness; rmp #121). Pure functions over
+//! parsed results files, so that the tests feed them fixed inputs.
+//!
+//! Ported from luceneutil @ `0617f58` (Apache-2.0, Copyright the
+//! luceneutil authors; <https://github.com/mikemccand/luceneutil>):
+//!
+//! * inside one process (`src/python/benchUtil.py:73-86`, `agg` `:759`):
+//!   the first `warm.skip` runs of a task dropped (`WARM_SKIP = 3`), the
+//!   slowest `slow.skip.pct` % dropped (`SLOW_SKIP_PCT = 10`, `int()` of
+//!   the share), the median of the rest (`SELECT = "median"`), and a
+//!   category's value as the mean of its tasks' medians; the time warmup
+//!   and winddown (`compute_qps` `:1380-1400`: runs that end before the
+//!   first start + `DISCARD_QPS_WARMUP_SEC`, or after the winddown);
+//! * across processes: min, max, mean and sample standard deviation
+//!   (`stats` `:887`);
+//! * the significance test (`:1510-1533`): pooled standard deviation, *t*,
+//!   *p* = 1 − erf(*t*/√2), significant at *p* ≤ 0.05, and no test
+//!   (*p* = 1) when both standard deviations are 0 or the sample counts
+//!   differ; the percentage difference with its range (`:1558-1572`);
+//! * result verification (`verifySame` `:210`; `agg` `:859`): equal results
+//!   across competitors, else the comparison fails.
+//!
+//! Differences, each recorded in the rmp #121 DECISION:
+//!
+//! * The compared value is the time per run (and the CPU, heap and I/O
+//!   figures of the same runs), lower is better; luceneutil compares QPS
+//!   (1000 / ms). The range is printed low–high, from
+//!   ((*m*c − *s*c) − (*m*b + *s*b)) / (*m*b + *s*b) to
+//!   ((*m*c + *s*c) − (*m*b − *s*b)) / (*m*b − *s*b).
+//! * A task with no more than `warm.skip` runs in a process keeps all of
+//!   them and is marked (luceneutil raises: its search tasks always repeat).
+//! * The winddown is per task: when several framework threads ran the
+//!   task, runs that end after the first of those threads ran its last run
+//!   of it are dropped (luceneutil: after the first thread found no task).
+//! * The other metrics use the runs the time selection kept, each with its
+//!   own median.
+//! * Untested comparisons (luceneutil's *p* = 1) are printed "not tested"
+//!   with their reason; a non-significant one "no significant difference"
+//!   (Reporting honesty, rule 1).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+
+use serde_json::{Value, json};
+
+use crate::config::Config;
+use crate::probes::Measure;
+
+/// A compared metric. Every one is a cost: lower is better.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Metric {
+    /// Elapsed time of a run, ns.
+    Time,
+    /// Process user + system CPU over the run, µs.
+    Cpu,
+    /// Heap bytes allocated.
+    HeapBytes,
+    /// Allocation count (reallocations included).
+    Allocations,
+    /// Peak live heap bytes.
+    HeapPeak,
+    /// `/proc/self/io` `read_bytes`.
+    ReadBytes,
+    /// `/proc/self/io` `write_bytes`.
+    WriteBytes,
+    /// Reads and writes of the counting `Storage`.
+    StorageOps,
+    /// `sync_data` and `sync_dir` of the counting `Storage`.
+    Syncs,
+}
+
+impl Metric {
+    /// Every metric, in report order.
+    pub const ALL: [Metric; 9] = [
+        Metric::Time,
+        Metric::Cpu,
+        Metric::HeapBytes,
+        Metric::Allocations,
+        Metric::HeapPeak,
+        Metric::ReadBytes,
+        Metric::WriteBytes,
+        Metric::StorageOps,
+        Metric::Syncs,
+    ];
+
+    /// Its name in files and on the command line.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Metric::Time => "time_ns",
+            Metric::Cpu => "cpu_us",
+            Metric::HeapBytes => "heap_bytes",
+            Metric::Allocations => "allocations",
+            Metric::HeapPeak => "heap_peak_bytes",
+            Metric::ReadBytes => "read_bytes",
+            Metric::WriteBytes => "write_bytes",
+            Metric::StorageOps => "storage_ops",
+            Metric::Syncs => "syncs",
+        }
+    }
+
+    /// The metric of `name`.
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Metric> {
+        Metric::ALL.into_iter().find(|m| m.name() == name)
+    }
+
+    /// Whether it is an I/O or durability figure ("tmpfs: not
+    /// representative" on `tmpfs`).
+    #[must_use]
+    pub fn io(self) -> bool {
+        matches!(
+            self,
+            Metric::ReadBytes | Metric::WriteBytes | Metric::StorageOps | Metric::Syncs
+        )
+    }
+
+    /// The unit it is printed in.
+    #[must_use]
+    pub fn unit(self) -> &'static str {
+        match self {
+            Metric::Time | Metric::Cpu => "ms",
+            Metric::HeapBytes | Metric::HeapPeak | Metric::ReadBytes | Metric::WriteBytes => "B",
+            Metric::Allocations | Metric::StorageOps | Metric::Syncs => "count",
+        }
+    }
+
+    /// A stored value (ns, µs, bytes, counts) in the printed unit.
+    #[must_use]
+    pub fn shown(self, v: f64) -> f64 {
+        match self {
+            Metric::Time => v / 1e6,
+            Metric::Cpu => v / 1e3,
+            _ => v,
+        }
+    }
+
+    /// A printed value with the precision of its unit.
+    #[must_use]
+    pub fn format(self, v: f64) -> String {
+        match self {
+            Metric::Time | Metric::Cpu => format!("{:.3}", self.shown(v)),
+            _ => format!("{:.1}", self.shown(v)),
+        }
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn as_f64(v: u64) -> f64 {
+    v as f64
+}
+
+/// One task run, read from a `task_stat` line of a results file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Sample {
+    /// The task's report name.
+    pub name: String,
+    /// Its round.
+    pub round: Option<u64>,
+    /// Its label (category, task), when the task set one.
+    pub label: Option<(String, String)>,
+    /// The framework thread path.
+    pub thread: String,
+    /// Its run number, in start order.
+    pub run: u64,
+    /// Start, ns since the run started.
+    pub start_ns: u64,
+    /// Elapsed time, ns.
+    pub elapsed_ns: u64,
+    /// `ok`, `failed`, `refused` or `timed out`.
+    pub outcome: String,
+    /// The error of a run that did not complete.
+    pub message: Option<String>,
+    /// Whether its process-wide figures are shared with concurrent tasks.
+    pub shared: bool,
+    /// Its metrics; an unavailable one carries the reason.
+    pub metrics: BTreeMap<Metric, Measure<f64>>,
+}
+
+/// The value at `path` under `v` as a number; an object with an
+/// `unavailable` reason on the way gives that reason.
+fn number(v: &Value, path: &[&str]) -> Measure<f64> {
+    let mut cur = v;
+    for (i, k) in path.iter().enumerate() {
+        if let Some(r) = cur.get("unavailable") {
+            return Err(r.as_str().map_or_else(|| r.to_string(), str::to_owned));
+        }
+        cur = cur
+            .get(*k)
+            .ok_or_else(|| format!("{} is not in the results file", path[..=i].join(".")))?;
+    }
+    if let Some(r) = cur.get("unavailable") {
+        return Err(r.as_str().map_or_else(|| r.to_string(), str::to_owned));
+    }
+    cur.as_f64()
+        .ok_or_else(|| format!("{} is not a number", path.join(".")))
+}
+
+/// The sum over the storage kinds of `fields`.
+fn storage_sum(resources: &Value, fields: &[&str]) -> Measure<f64> {
+    let storage = resources
+        .get("storage")
+        .ok_or("resources.storage is not in the results file")?;
+    if let Some(r) = storage.get("unavailable") {
+        return Err(r.as_str().map_or_else(|| r.to_string(), str::to_owned));
+    }
+    let kinds = storage
+        .get("kinds")
+        .and_then(Value::as_object)
+        .ok_or("resources.storage.kinds is not in the results file")?;
+    let mut total = 0.0;
+    for (kind, counts) in kinds {
+        for f in fields {
+            total += counts
+                .get(*f)
+                .and_then(Value::as_f64)
+                .ok_or_else(|| format!("resources.storage.kinds.{kind}.{f} is not a number"))?;
+        }
+    }
+    Ok(total)
+}
+
+impl Sample {
+    /// Reads a `task_stat` line.
+    ///
+    /// # Errors
+    ///
+    /// A missing or malformed required field.
+    pub fn from_json(v: &Value) -> Result<Sample, String> {
+        let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+        let u = |k: &str| {
+            v.get(k)
+                .and_then(Value::as_u64)
+                .ok_or_else(|| format!("task_stat without {k}"))
+        };
+        let r = v.get("resources").cloned().unwrap_or(Value::Null);
+        let mut metrics = BTreeMap::new();
+        metrics.insert(Metric::Time, Ok(as_f64(u("elapsed_ns")?)));
+        metrics.insert(
+            Metric::Cpu,
+            number(&r, &["cpu", "user_us"]).and_then(|a| Ok(a + number(&r, &["cpu", "sys_us"])?)),
+        );
+        metrics.insert(Metric::HeapBytes, number(&r, &["alloc", "bytes"]));
+        metrics.insert(Metric::Allocations, number(&r, &["alloc", "count"]));
+        metrics.insert(Metric::HeapPeak, number(&r, &["alloc", "peak_bytes"]));
+        metrics.insert(Metric::ReadBytes, number(&r, &["io", "read_bytes"]));
+        metrics.insert(Metric::WriteBytes, number(&r, &["io", "write_bytes"]));
+        metrics.insert(Metric::StorageOps, storage_sum(&r, &["reads", "writes"]));
+        metrics.insert(
+            Metric::Syncs,
+            storage_sum(&r, &["sync_data"])
+                .and_then(|a| Ok(a + number(&r, &["storage", "sync_dir"])?)),
+        );
+        Ok(Sample {
+            name: s("name").ok_or("task_stat without name")?,
+            round: v.get("round").and_then(Value::as_u64),
+            label: s("category").zip(s("task")),
+            thread: s("thread").unwrap_or_default(),
+            run: u("run")?,
+            start_ns: u("start_ns")?,
+            elapsed_ns: u("elapsed_ns")?,
+            outcome: s("outcome").ok_or("task_stat without outcome")?,
+            message: s("message"),
+            shared: v.get("shared").and_then(Value::as_bool).unwrap_or(false),
+            metrics,
+        })
+    }
+
+    /// Whether the run completed.
+    #[must_use]
+    pub fn ok(&self) -> bool {
+        self.outcome == "ok"
+    }
+
+    fn end_ns(&self) -> u64 {
+        self.start_ns.saturating_add(self.elapsed_ns)
+    }
+
+    fn base_key(&self) -> String {
+        match &self.label {
+            Some((c, t)) => format!("{} [{c}: {t}]", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
+/// The task key of each sample: the name, with the label when the task set
+/// one, and the round when the samples of that key span several rounds.
+#[must_use]
+pub fn keys(samples: &[Sample]) -> Vec<String> {
+    let mut rounds: BTreeMap<String, BTreeSet<Option<u64>>> = BTreeMap::new();
+    for s in samples {
+        rounds.entry(s.base_key()).or_default().insert(s.round);
+    }
+    samples
+        .iter()
+        .map(|s| {
+            let b = s.base_key();
+            if rounds[&b].len() > 1 {
+                let r = s.round.map_or_else(|| "-".to_owned(), |r| r.to_string());
+                format!("{b} (round {r})")
+            } else {
+                b
+            }
+        })
+        .collect()
+}
+
+/// The task-file and results lines of one process.
+#[derive(Debug, Clone, Default)]
+pub struct ProcessResults {
+    /// The task runs.
+    pub samples: Vec<Sample>,
+    /// The result checks, by key.
+    pub checks: BTreeMap<String, String>,
+    /// The `run` header line.
+    pub header: Value,
+}
+
+impl ProcessResults {
+    /// Reads the lines of a results file.
+    ///
+    /// # Errors
+    ///
+    /// A malformed line, or a file without a `run` header.
+    pub fn from_lines(lines: &[Value]) -> Result<ProcessResults, String> {
+        let mut out = ProcessResults::default();
+        for l in lines {
+            match l.get("type").and_then(Value::as_str) {
+                Some("run") => out.header = l.clone(),
+                Some("task_stat") => out.samples.push(Sample::from_json(l)?),
+                Some("check") => {
+                    let k = l
+                        .get("key")
+                        .and_then(Value::as_str)
+                        .ok_or("check without key")?;
+                    let v = l
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .ok_or("check without value")?;
+                    out.checks.insert(k.to_owned(), v.to_owned());
+                }
+                _ => {}
+            }
+        }
+        if out.header.is_null() {
+            return Err("the results file has no run line".to_owned());
+        }
+        Ok(out)
+    }
+
+    /// The noise warnings of the process's environment.
+    #[must_use]
+    pub fn warnings(&self) -> Vec<String> {
+        self.header["environment"]["warnings"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether its work directory was on `tmpfs`.
+    #[must_use]
+    pub fn tmpfs(&self) -> bool {
+        self.header["environment"]["tmpfs_not_representative"]
+            .as_bool()
+            .unwrap_or(false)
+    }
+
+    /// The `lpg` commit its binary was built from.
+    #[must_use]
+    pub fn commit(&self) -> String {
+        self.header["environment"]["lpg_commit"]
+            .as_str()
+            .unwrap_or("unavailable: no lpg_commit in the results file")
+            .to_owned()
+    }
+}
+
+/// The in-process selection parameters (TS-30 Properties).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InProcess {
+    /// `warmup.sec`, as ns.
+    pub warmup_ns: u64,
+    /// `warm.skip`.
+    pub warm_skip: usize,
+    /// `slow.skip.pct`.
+    pub slow_skip_pct: f64,
+}
+
+impl InProcess {
+    /// luceneutil's defaults: 5 s, 3 runs, 10 %.
+    pub const DEFAULT: InProcess = InProcess {
+        warmup_ns: 5_000_000_000,
+        warm_skip: 3,
+        slow_skip_pct: 10.0,
+    };
+
+    /// The parameters of `config`, luceneutil's defaults where unset.
+    ///
+    /// # Errors
+    ///
+    /// A value that does not parse, or is negative.
+    pub fn from_config(config: &Config) -> Result<InProcess, String> {
+        let warmup: f64 = config.get("warmup.sec", 5.0).map_err(|e| e.to_string())?;
+        let pct: f64 = config
+            .get("slow.skip.pct", 10.0)
+            .map_err(|e| e.to_string())?;
+        if !(warmup >= 0.0 && warmup.is_finite()) {
+            return Err(format!(
+                "warmup.sec must be a number of seconds >= 0, got {warmup}"
+            ));
+        }
+        if !(0.0..100.0).contains(&pct) {
+            return Err(format!("slow.skip.pct must be in [0, 100), got {pct}"));
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let warmup_ns = (warmup * 1e9) as u64;
+        Ok(InProcess {
+            warmup_ns,
+            warm_skip: config.get("warm.skip", 3usize).map_err(|e| e.to_string())?,
+            slow_skip_pct: pct,
+        })
+    }
+}
+
+/// Runs dropped from a task's selection, by cause (Reporting honesty,
+/// rule 2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Dropped {
+    /// Ended before the first start + `warmup.sec`.
+    pub warmup: u64,
+    /// Ended after the winddown.
+    pub winddown: u64,
+    /// The first `warm.skip` runs.
+    pub warm_skip: u64,
+    /// The slowest `slow.skip.pct`.
+    pub slow_skip: u64,
+}
+
+impl Dropped {
+    fn add(&mut self, o: &Dropped) {
+        self.warmup += o.warmup;
+        self.winddown += o.winddown;
+        self.warm_skip += o.warm_skip;
+        self.slow_skip += o.slow_skip;
+    }
+
+    /// All dropped runs.
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.warmup + self.winddown + self.warm_skip + self.slow_skip
+    }
+}
+
+/// A task's value in one process.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskValue {
+    /// Its category, when its runs carry a label.
+    pub category: Option<String>,
+    /// Completed runs.
+    pub runs: u64,
+    /// Runs kept after the drops.
+    pub kept: u64,
+    /// Failed, refused or timed-out runs.
+    pub failed: u64,
+    /// The drops.
+    pub dropped: Dropped,
+    /// Whether `warm.skip` was not applied (no more than `warm.skip` runs).
+    pub warm_skip_not_applied: bool,
+    /// Whether a kept run's figures were shared with concurrent tasks.
+    pub shared: bool,
+    /// The median of each metric over the kept runs; unavailable with the
+    /// reason, also when no run was kept.
+    pub values: BTreeMap<Metric, Measure<f64>>,
+}
+
+/// A run that did not complete.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Failure {
+    /// The task key.
+    pub task: String,
+    /// `failed`, `refused` or `timed out`.
+    pub outcome: String,
+    /// The error.
+    pub message: String,
+}
+
+/// The values of one process.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProcessSummary {
+    /// Per task key.
+    pub tasks: BTreeMap<String, TaskValue>,
+    /// Per category: the mean of its tasks' medians, per metric.
+    pub categories: BTreeMap<String, BTreeMap<Metric, Measure<f64>>>,
+    /// The runs that did not complete.
+    pub failures: Vec<Failure>,
+}
+
+/// The median of `v` (luceneutil `agg`): the middle value, or the mean of
+/// the two middle values.
+#[must_use]
+pub fn median(v: &mut [f64]) -> Option<f64> {
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(f64::total_cmp);
+    let mid = v.len() / 2;
+    Some(if v.len().is_multiple_of(2) {
+        f64::midpoint(v[mid - 1], v[mid])
+    } else {
+        v[mid]
+    })
+}
+
+/// Selects and aggregates the runs of one process (module documentation).
+#[must_use]
+pub fn summarize(samples: &[Sample], p: &InProcess) -> ProcessSummary {
+    let keys = keys(samples);
+    let first = samples.iter().map(|s| s.start_ns).min().unwrap_or(0);
+    let keep_after = first.saturating_add(p.warmup_ns);
+    let mut groups: BTreeMap<&str, Vec<&Sample>> = BTreeMap::new();
+    let mut out = ProcessSummary::default();
+    let mut failed: BTreeMap<&str, u64> = BTreeMap::new();
+    for (s, k) in samples.iter().zip(keys.iter()) {
+        if s.ok() {
+            groups.entry(k).or_default().push(s);
+        } else {
+            *failed.entry(k).or_default() += 1;
+            out.failures.push(Failure {
+                task: k.clone(),
+                outcome: s.outcome.clone(),
+                message: s.message.clone().unwrap_or_default(),
+            });
+        }
+    }
+    for k in failed.keys() {
+        groups.entry(k).or_default();
+    }
+    for (key, mut runs) in groups {
+        runs.sort_by_key(|s| (s.start_ns, s.run));
+        let mut d = Dropped::default();
+        let total = runs.len() as u64;
+        // Winddown: with several threads, the first thread's last end.
+        let mut last_end: BTreeMap<&str, u64> = BTreeMap::new();
+        for s in &runs {
+            let e = last_end.entry(&s.thread).or_default();
+            *e = (*e).max(s.end_ns());
+        }
+        let winddown = (last_end.len() > 1).then(|| last_end.values().copied().min().unwrap_or(0));
+        let mut kept: Vec<&Sample> = Vec::with_capacity(runs.len());
+        for s in runs {
+            if s.end_ns() < keep_after {
+                d.warmup += 1;
+            } else if winddown.is_some_and(|w| s.end_ns() > w) {
+                d.winddown += 1;
+            } else {
+                kept.push(s);
+            }
+        }
+        let warm_skip_not_applied = kept.len() <= p.warm_skip && !kept.is_empty();
+        if kept.len() > p.warm_skip {
+            kept.drain(..p.warm_skip);
+            d.warm_skip = p.warm_skip as u64;
+        }
+        kept.sort_by_key(|s| s.elapsed_ns);
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss
+        )]
+        let skip = (kept.len() as f64 * p.slow_skip_pct / 100.0) as usize;
+        if skip > 0 {
+            kept.truncate(kept.len() - skip);
+            d.slow_skip = skip as u64;
+        }
+        let mut values = BTreeMap::new();
+        for m in Metric::ALL {
+            let v = if kept.is_empty() {
+                Err(if total == 0 {
+                    "no completed run".to_owned()
+                } else {
+                    format!(
+                        "no run kept: {total} completed, {} ended within warmup.sec, {} after the winddown",
+                        d.warmup, d.winddown
+                    )
+                })
+            } else {
+                let mut xs = Vec::with_capacity(kept.len());
+                let mut err = None;
+                for s in &kept {
+                    match &s.metrics[&m] {
+                        Ok(x) => xs.push(*x),
+                        Err(e) => {
+                            err = Some(e.clone());
+                            break;
+                        }
+                    }
+                }
+                match err {
+                    Some(e) => Err(e),
+                    None => median(&mut xs).ok_or_else(|| "no value".to_owned()),
+                }
+            };
+            values.insert(m, v);
+        }
+        let category = kept
+            .first()
+            .and_then(|s| s.label.as_ref())
+            .map(|(c, _)| c.clone());
+        out.tasks.insert(
+            key.to_owned(),
+            TaskValue {
+                category,
+                runs: total,
+                kept: kept.len() as u64,
+                failed: failed.get(key).copied().unwrap_or(0),
+                dropped: d,
+                warm_skip_not_applied,
+                shared: kept.iter().any(|s| s.shared),
+                values,
+            },
+        );
+    }
+    let mut by_cat: BTreeMap<String, Vec<&TaskValue>> = BTreeMap::new();
+    for t in out.tasks.values() {
+        if let Some(c) = &t.category {
+            by_cat.entry(c.clone()).or_default().push(t);
+        }
+    }
+    for (c, ts) in by_cat {
+        let mut m = BTreeMap::new();
+        for metric in Metric::ALL {
+            let mut sum = 0.0;
+            let mut err = None;
+            for t in &ts {
+                match &t.values[&metric] {
+                    Ok(v) => sum += v,
+                    Err(e) => {
+                        err = Some(format!("a task of the category: {e}"));
+                        break;
+                    }
+                }
+            }
+            m.insert(
+                metric,
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(sum / as_f64(ts.len() as u64)),
+                },
+            );
+        }
+        out.categories.insert(c, m);
+    }
+    out
+}
+
+/// Mean, sample standard deviation and count.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Moments {
+    /// Samples.
+    pub n: u64,
+    /// Mean.
+    pub mean: f64,
+    /// Sample standard deviation; `None` below two samples.
+    pub sd: Option<f64>,
+}
+
+impl Moments {
+    /// The moments of `v`; `None` when empty.
+    #[must_use]
+    pub fn of(v: &[f64]) -> Option<Moments> {
+        if v.is_empty() {
+            return None;
+        }
+        let n = as_f64(v.len() as u64);
+        let mean = v.iter().sum::<f64>() / n;
+        let sd = (v.len() >= 2)
+            .then(|| (v.iter().map(|x| (x - mean) * (x - mean)).sum::<f64>() / (n - 1.0)).sqrt());
+        Some(Moments {
+            n: v.len() as u64,
+            mean,
+            sd,
+        })
+    }
+
+    /// Coefficient of variation, %.
+    #[must_use]
+    pub fn cv_pct(&self) -> Option<f64> {
+        let sd = self.sd?;
+        (self.mean != 0.0).then(|| 100.0 * sd / self.mean)
+    }
+
+    /// As JSON (`mean`, `sd`, `n`, `cv_pct`).
+    #[must_use]
+    pub fn json(&self) -> Value {
+        json!({ "mean": self.mean, "sd": self.sd, "n": self.n, "cv_pct": self.cv_pct() })
+    }
+
+    /// From [`Moments::json`].
+    ///
+    /// # Errors
+    ///
+    /// A missing `mean` or `n`.
+    pub fn from_json(v: &Value) -> Result<Moments, String> {
+        Ok(Moments {
+            n: v.get("n")
+                .and_then(Value::as_u64)
+                .ok_or("moments without n")?,
+            mean: v
+                .get("mean")
+                .and_then(Value::as_f64)
+                .ok_or("moments without mean")?,
+            sd: v.get("sd").and_then(Value::as_f64),
+        })
+    }
+}
+
+/// The statistics of one side across processes (luceneutil `stats`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Side {
+    /// Mean, standard deviation and count.
+    pub moments: Moments,
+    /// Smallest value.
+    pub min: f64,
+    /// Largest value.
+    pub max: f64,
+}
+
+impl Side {
+    /// The statistics of `v`; `None` when empty.
+    #[must_use]
+    pub fn of(v: &[f64]) -> Option<Side> {
+        Some(Side {
+            moments: Moments::of(v)?,
+            min: v.iter().copied().fold(f64::INFINITY, f64::min),
+            max: v.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+        })
+    }
+}
+
+/// The significance test of two sides (luceneutil `benchUtil.py:1516-1572`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Comparison {
+    /// √((*s*b² + *s*c²) / 2), when tested.
+    pub pooled_sd: Option<f64>,
+    /// *t*, when tested (infinite when the pooled deviation is 0).
+    pub t: Option<f64>,
+    /// *p* = 1 − erf(*t*/√2); 1 when not tested, as luceneutil.
+    pub p: f64,
+    /// `Err(reason)` when no test is possible.
+    pub tested: Result<(), String>,
+    /// *p* ≤ 0.05.
+    pub significant: bool,
+    /// 100 · (*m*c − *m*b) / *m*b.
+    pub pct: Option<f64>,
+    /// The low end of the range.
+    pub range_low: Option<f64>,
+    /// The high end of the range.
+    pub range_high: Option<f64>,
+}
+
+/// The significance level (luceneutil `benchUtil.py:1530`).
+pub const ALPHA: f64 = 0.05;
+
+/// Compares baseline `b` with candidate `c` (module documentation).
+#[must_use]
+pub fn significance(b: &Moments, c: &Moments) -> Comparison {
+    let sb = b.sd.unwrap_or(0.0);
+    let sc = c.sd.unwrap_or(0.0);
+    let (p, t, pooled_sd, tested) = if (sb != 0.0 || sc != 0.0) && b.n == c.n {
+        let s = f64::sqrt((sb * sb + sc * sc) / 2.0);
+        let t = if s != 0.0 && b.n != 0 {
+            (c.mean - b.mean).abs() / (s * f64::sqrt(2.0 / as_f64(b.n)))
+        } else {
+            f64::INFINITY
+        };
+        (
+            1.0 - libm::erf(t / std::f64::consts::SQRT_2),
+            Some(t),
+            Some(s),
+            Ok(()),
+        )
+    } else {
+        let reason = if b.n != c.n {
+            format!("sample counts differ ({} vs {})", b.n, c.n)
+        } else if b.n < 2 {
+            "fewer than 2 samples per side".to_owned()
+        } else {
+            "both standard deviations are 0".to_owned()
+        };
+        (1.0, None, None, Err(reason))
+    };
+    let pct = (b.mean != 0.0).then(|| 100.0 * (c.mean - b.mean) / b.mean);
+    let hi_b = b.mean + sb;
+    let lo_b = b.mean - sb;
+    Comparison {
+        pooled_sd,
+        t,
+        p,
+        significant: tested.is_ok() && p <= ALPHA,
+        tested,
+        pct,
+        range_low: (hi_b != 0.0).then(|| 100.0 * ((c.mean - sc) - hi_b) / hi_b),
+        range_high: (lo_b != 0.0).then(|| 100.0 * ((c.mean + sc) - lo_b) / lo_b),
+    }
+}
+
+impl Comparison {
+    /// The verdict text; every metric is a cost, so a significant increase
+    /// is a regression. Both directions are printed alike (Reporting
+    /// honesty, rule 6).
+    #[must_use]
+    pub fn verdict(&self) -> String {
+        match &self.tested {
+            Err(r) => format!("not tested: {r}"),
+            Ok(()) if !self.significant => "no significant difference".to_owned(),
+            Ok(()) => {
+                if self.pct.is_some_and(|p| p > 0.0) {
+                    "REGRESSION (higher cost)".to_owned()
+                } else {
+                    "IMPROVEMENT (lower cost)".to_owned()
+                }
+            }
+        }
+    }
+
+    /// The percentage difference and its range, or why it is unavailable.
+    #[must_use]
+    pub fn pct_text(&self) -> String {
+        let f = |v: Option<f64>| v.map_or_else(|| "n/a".to_owned(), |x| format!("{x:+.1}%"));
+        match self.pct {
+            None => "n/a (baseline mean is 0)".to_owned(),
+            Some(_) => format!(
+                "{} ({} to {})",
+                f(self.pct),
+                f(self.range_low),
+                f(self.range_high)
+            ),
+        }
+    }
+
+    /// The *p*-value text.
+    #[must_use]
+    pub fn p_text(&self) -> String {
+        match self.tested {
+            Ok(()) => format!("{:.3}", self.p),
+            Err(_) => "-".to_owned(),
+        }
+    }
+
+    /// As JSON.
+    #[must_use]
+    pub fn json(&self) -> Value {
+        json!({
+            "pooled_sd": self.pooled_sd,
+            "t": self.t.map(|t| if t.is_finite() { json!(t) } else { json!("inf") }),
+            "p": self.p,
+            "tested": self.tested.is_ok(),
+            "not_tested_reason": self.tested.as_ref().err(),
+            "significant": self.significant,
+            "pct": self.pct,
+            "range_low_pct": self.range_low,
+            "range_high_pct": self.range_high,
+            "verdict": self.verdict(),
+        })
+    }
+}
+
+/// The result checks of one process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckSet {
+    /// `baseline` or `candidate`.
+    pub side: String,
+    /// The process iteration, from 1.
+    pub iteration: usize,
+    /// The checks, by key.
+    pub checks: BTreeMap<String, String>,
+}
+
+/// What the result verification covered.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Verification {
+    /// Processes compared.
+    pub processes: usize,
+    /// Keys whose value was compared in two processes or more.
+    pub verified: usize,
+    /// Keys not recorded by every process, with the number of processes
+    /// that recorded them.
+    pub partial: Vec<(String, usize)>,
+}
+
+/// Verifies that every result key has one value across `sets` (luceneutil
+/// `verifySame`).
+///
+/// # Errors
+///
+/// The first key with two values, naming the key (which names the task)
+/// and both values with their competitor and iteration.
+pub fn verify(sets: &[CheckSet]) -> Result<Verification, String> {
+    let mut first: BTreeMap<&str, (&CheckSet, &str)> = BTreeMap::new();
+    let mut seen: BTreeMap<&str, usize> = BTreeMap::new();
+    for set in sets {
+        for (k, v) in &set.checks {
+            *seen.entry(k).or_default() += 1;
+            match first.get(k.as_str()) {
+                None => {
+                    first.insert(k, (set, v));
+                }
+                Some((s0, v0)) if *v0 != v.as_str() => {
+                    return Err(format!(
+                        "result mismatch on {k}: {} iteration {}: {v0}; {} iteration {}: {v}. \
+                         A wrong result voids the figures; no timing is reported",
+                        s0.side, s0.iteration, set.side, set.iteration
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    Ok(Verification {
+        processes: sets.len(),
+        verified: seen.values().filter(|n| **n >= 2).count(),
+        partial: seen
+            .into_iter()
+            .filter(|(_, n)| *n < sets.len())
+            .map(|(k, n)| (k.to_owned(), n))
+            .collect(),
+    })
+}
+
+/// One competitor of a report.
+#[derive(Debug, Clone)]
+pub struct Competitor {
+    /// `baseline` or `candidate`.
+    pub name: String,
+    /// The `--baseline` or `--candidate` argument.
+    pub spec: String,
+    /// The build: commit, binary path and SHA-256, as JSON.
+    pub build: Value,
+    /// The properties set for this competitor only.
+    pub sets: Vec<(String, String)>,
+    /// Its in-process selection parameters.
+    pub params: InProcess,
+    /// One summary per process iteration, in iteration order.
+    pub summaries: Vec<ProcessSummary>,
+    /// The noise warnings its processes printed (deduplicated).
+    pub warnings: BTreeSet<String>,
+    /// Whether a process ran on `tmpfs`.
+    pub tmpfs: bool,
+    /// The `lpg` commits its processes report (one, unless a build
+    /// changed mid-run).
+    pub commits: BTreeSet<String>,
+}
+
+/// One row of a report: a task or a category, one metric.
+#[derive(Debug, Clone)]
+pub struct Row {
+    /// The task key, or `category <name>`.
+    pub key: String,
+    /// The metric.
+    pub metric: Metric,
+    /// The baseline across processes, or why it is unavailable.
+    pub baseline: Result<Side, String>,
+    /// The candidate across processes, or why it is unavailable.
+    pub candidate: Result<Side, String>,
+    /// The test, when both sides are available.
+    pub comparison: Option<Comparison>,
+    /// Whether a kept run's figures were shared with concurrent tasks.
+    pub shared: bool,
+}
+
+fn across(
+    summaries: &[ProcessSummary],
+    key: &str,
+    category: bool,
+    metric: Metric,
+) -> Result<(Vec<f64>, bool), String> {
+    let mut v = Vec::with_capacity(summaries.len());
+    let mut shared = false;
+    for (i, s) in summaries.iter().enumerate() {
+        let x = if category {
+            s.categories
+                .get(key)
+                .ok_or_else(|| format!("absent from iteration {}", i + 1))?
+                .get(&metric)
+                .cloned()
+                .unwrap_or_else(|| Err("no value".to_owned()))
+        } else {
+            let t = s
+                .tasks
+                .get(key)
+                .ok_or_else(|| format!("absent from iteration {}", i + 1))?;
+            shared |= t.shared;
+            t.values
+                .get(&metric)
+                .cloned()
+                .unwrap_or_else(|| Err("no value".to_owned()))
+        };
+        v.push(x.map_err(|e| format!("iteration {}: {e}", i + 1))?);
+    }
+    if v.is_empty() {
+        return Err("no process iteration yet".to_owned());
+    }
+    Ok((v, shared))
+}
+
+/// The rows of a comparison: every category, then every task, each with
+/// every metric.
+#[must_use]
+pub fn rows(baseline: &[ProcessSummary], candidate: &[ProcessSummary]) -> Vec<Row> {
+    let mut cats = BTreeSet::new();
+    let mut tasks = BTreeSet::new();
+    for s in baseline.iter().chain(candidate) {
+        cats.extend(s.categories.keys().cloned());
+        tasks.extend(s.tasks.keys().cloned());
+    }
+    let mut out = Vec::new();
+    let keyed = cats
+        .into_iter()
+        .map(|c| (c, true))
+        .chain(tasks.into_iter().map(|t| (t, false)));
+    for (key, category) in keyed {
+        for metric in Metric::ALL {
+            let b = across(baseline, &key, category, metric);
+            let c = across(candidate, &key, category, metric);
+            let shared = b.as_ref().is_ok_and(|x| x.1) || c.as_ref().is_ok_and(|x| x.1);
+            let side = |r: Result<(Vec<f64>, bool), String>| {
+                r.and_then(|(v, _)| Side::of(&v).ok_or_else(|| "no value".to_owned()))
+            };
+            let (b, c) = (side(b), side(c));
+            let comparison = match (&b, &c) {
+                (Ok(b), Ok(c)) => Some(significance(&b.moments, &c.moments)),
+                _ => None,
+            };
+            out.push(Row {
+                key: if category {
+                    format!("category {key}")
+                } else {
+                    key.clone()
+                },
+                metric,
+                baseline: b,
+                candidate: c,
+                comparison,
+                shared,
+            });
+        }
+    }
+    out
+}
+
+/// A side's cell: mean ± sd (cv, n), in the metric's unit.
+fn cell(metric: Metric, s: &Result<Side, String>) -> String {
+    match s {
+        Err(e) => format!("n/a: {e}"),
+        Ok(s) => {
+            let m = s.moments;
+            let sd =
+                m.sd.map_or_else(|| "n/a".to_owned(), |sd| metric.format(sd));
+            let cv = m
+                .cv_pct()
+                .map_or_else(|| "cv n/a".to_owned(), |c| format!("cv {c:.1}%"));
+            format!("{} ± {sd} ({cv}, n={})", metric.format(m.mean), m.n)
+        }
+    }
+}
+
+/// Everything a report shows.
+#[derive(Debug, Clone)]
+pub struct Report {
+    /// The comparison id (its results directory name).
+    pub id: String,
+    /// The algorithm file.
+    pub alg: String,
+    /// Process iterations done.
+    pub done: usize,
+    /// Process iterations planned.
+    pub iterations: usize,
+    /// The static seed (task selection), fixed for the run.
+    pub static_seed: String,
+    /// Per iteration: its seed and its competitor order.
+    pub seeds: Vec<(String, Vec<String>)>,
+    /// Whether `EvictOsCache` ran before each process iteration.
+    pub cold: bool,
+    /// The properties set for both competitors.
+    pub sets: Vec<(String, String)>,
+    /// Baseline and candidate.
+    pub competitors: [Competitor; 2],
+    /// The result verification.
+    pub verification: Verification,
+}
+
+impl Report {
+    fn rows(&self) -> Vec<Row> {
+        rows(
+            &self.competitors[0].summaries,
+            &self.competitors[1].summaries,
+        )
+    }
+
+    fn table(&self, rows: &[Row]) -> Vec<[String; 8]> {
+        let tmpfs = self.competitors.iter().any(|c| c.tmpfs);
+        rows.iter()
+            .map(|r| {
+                let mut notes = Vec::new();
+                if r.shared {
+                    notes.push("shared with concurrent tasks");
+                }
+                if tmpfs && r.metric.io() {
+                    notes.push("tmpfs: not representative");
+                }
+                let (pct, p, verdict) = match &r.comparison {
+                    Some(c) => (c.pct_text(), c.p_text(), c.verdict()),
+                    None => (
+                        "-".into(),
+                        "-".into(),
+                        "not compared: a side is unavailable".into(),
+                    ),
+                };
+                [
+                    r.key.clone(),
+                    format!("{} [{}]", r.metric.name(), r.metric.unit()),
+                    cell(r.metric, &r.baseline),
+                    cell(r.metric, &r.candidate),
+                    pct,
+                    p,
+                    verdict,
+                    notes.join("; "),
+                ]
+            })
+            .collect()
+    }
+
+    fn header_lines(&self) -> Vec<String> {
+        let mut l = vec![
+            format!("comparison {} of {}", self.id, self.alg),
+            format!(
+                "process iterations: {} of {}; static seed {}; cold: {}",
+                self.done, self.iterations, self.static_seed, self.cold
+            ),
+        ];
+        for (i, (seed, order)) in self.seeds.iter().enumerate() {
+            l.push(format!(
+                "iteration {}: seed {seed}, order {}",
+                i + 1,
+                order.join(", ")
+            ));
+        }
+        if !self.sets.is_empty() {
+            l.push(format!("properties of both: {}", sets_text(&self.sets)));
+        }
+        for c in &self.competitors {
+            let p = c.params;
+            #[allow(clippy::cast_precision_loss)]
+            let warmup = p.warmup_ns as f64 / 1e9;
+            l.push(format!(
+                "{}: {} commit(s) {}; build {}; properties {}; warmup.sec {warmup}, warm.skip {}, slow.skip.pct {}",
+                c.name,
+                c.spec,
+                c.commits.iter().cloned().collect::<Vec<_>>().join(", "),
+                c.build,
+                if c.sets.is_empty() { "-".to_owned() } else { sets_text(&c.sets) },
+                p.warm_skip,
+                p.slow_skip_pct
+            ));
+            for w in &c.warnings {
+                l.push(format!("NOISE ({}): {w}", c.name));
+            }
+            if c.tmpfs {
+                l.push(format!(
+                    "{}: work directory on tmpfs: I/O and durability figures are not representative",
+                    c.name
+                ));
+            }
+        }
+        let v = &self.verification;
+        if v.verified == 0 && v.partial.is_empty() {
+            l.push(
+                "result verification: no task recorded a result check (checksum, row count or \
+                 digest); the results were not verified"
+                    .to_owned(),
+            );
+        } else {
+            l.push(format!(
+                "result verification: {} result(s) equal across {} processes",
+                v.verified, v.processes
+            ));
+            for (k, n) in &v.partial {
+                l.push(format!(
+                    "WARNING: result {k} recorded by {n} of {} processes only",
+                    v.processes
+                ));
+            }
+        }
+        l
+    }
+
+    fn significant_lines(rows: &[Row]) -> Vec<String> {
+        let mut l = Vec::new();
+        for r in rows {
+            if let Some(c) = &r.comparison
+                && c.significant
+            {
+                l.push(format!(
+                    "{}: {} {} {} (p {})",
+                    c.verdict(),
+                    r.key,
+                    r.metric.name(),
+                    c.pct_text(),
+                    c.p_text()
+                ));
+            }
+        }
+        l
+    }
+
+    fn drop_lines(&self) -> Vec<String> {
+        let mut l = Vec::new();
+        for c in &self.competitors {
+            let mut per: BTreeMap<&str, (u64, u64, u64, Dropped, u64)> = BTreeMap::new();
+            for s in &c.summaries {
+                for (k, t) in &s.tasks {
+                    let e = per.entry(k).or_default();
+                    e.0 += t.runs;
+                    e.1 += t.kept;
+                    e.2 += t.failed;
+                    e.3.add(&t.dropped);
+                    e.4 += u64::from(t.warm_skip_not_applied);
+                }
+            }
+            for (k, (runs, kept, failed, d, nws)) in per {
+                let mut s = format!(
+                    "{}: {k}: {runs} completed runs, {kept} kept, {} dropped (warmup {}, winddown {}, warm.skip {}, slow.skip.pct {}), {failed} failed/refused/timed out",
+                    c.name,
+                    d.total(),
+                    d.warmup,
+                    d.winddown,
+                    d.warm_skip,
+                    d.slow_skip
+                );
+                if nws > 0 {
+                    let _ = write!(
+                        s,
+                        "; warm.skip not applied in {nws} process(es): no more than warm.skip runs"
+                    );
+                }
+                l.push(s);
+            }
+            let mut fails: BTreeMap<&Failure, usize> = BTreeMap::new();
+            for s in &c.summaries {
+                for f in &s.failures {
+                    *fails.entry(f).or_default() += 1;
+                }
+            }
+            for (f, n) in fails {
+                l.push(format!(
+                    "{}: {} {} x{n}: {}",
+                    c.name, f.task, f.outcome, f.message
+                ));
+            }
+        }
+        l
+    }
+
+    /// The text report.
+    #[must_use]
+    pub fn text(&self) -> String {
+        let rows = self.rows();
+        let mut out = String::new();
+        for l in self.header_lines() {
+            out.push_str(&l);
+            out.push('\n');
+        }
+        out.push_str("\nSignificant changes (p <= 0.05; regressions and improvements alike):\n");
+        let sig = Report::significant_lines(&rows);
+        if sig.is_empty() {
+            out.push_str("  none\n");
+        }
+        for l in sig {
+            let _ = writeln!(out, "  {l}");
+        }
+        let head = [
+            "Task",
+            "Metric",
+            "Baseline",
+            "Candidate",
+            "Pct diff (range)",
+            "p",
+            "Verdict",
+            "Notes",
+        ];
+        let table = self.table(&rows);
+        let mut w = head.map(str::len);
+        for r in &table {
+            for (i, c) in r.iter().enumerate() {
+                w[i] = w[i].max(c.chars().count());
+            }
+        }
+        out.push('\n');
+        let line = |cells: &[String]| {
+            let mut s = String::new();
+            for (i, c) in cells.iter().enumerate() {
+                let _ = write!(s, "{c:<width$}  ", width = w[i]);
+            }
+            s.trim_end().to_owned()
+        };
+        out.push_str(&line(&head.map(str::to_owned)));
+        out.push('\n');
+        for r in &table {
+            out.push_str(&line(r));
+            out.push('\n');
+        }
+        out.push_str("\nRuns per task (summed over process iterations):\n");
+        for l in self.drop_lines() {
+            let _ = writeln!(out, "  {l}");
+        }
+        out
+    }
+
+    /// The Markdown report.
+    #[must_use]
+    pub fn markdown(&self) -> String {
+        let esc = |s: &str| s.replace('|', "\\|");
+        let rows = self.rows();
+        let mut out = format!("# Comparison `{}`\n\n", self.id);
+        for l in self.header_lines() {
+            let _ = writeln!(out, "* {}", esc(&l));
+        }
+        out.push_str("\n## Significant changes (p ≤ 0.05)\n\n");
+        let sig = Report::significant_lines(&rows);
+        if sig.is_empty() {
+            out.push_str("None.\n");
+        }
+        for l in sig {
+            let _ = writeln!(out, "* {}", esc(&l));
+        }
+        out.push_str(
+            "\n## Results\n\n| Task | Metric | Baseline | Candidate | Pct diff (range) | p | Verdict | Notes |\n|---|---|---|---|---|---|---|---|\n",
+        );
+        for r in self.table(&rows) {
+            let cells: Vec<String> = r.iter().map(|c| esc(c)).collect();
+            let _ = writeln!(out, "| {} |", cells.join(" | "));
+        }
+        out.push_str("\n## Runs per task\n\n");
+        for l in self.drop_lines() {
+            let _ = writeln!(out, "* {}", esc(&l));
+        }
+        out
+    }
+
+    /// The JSON report.
+    #[must_use]
+    pub fn json(&self) -> Value {
+        let side = |s: &Result<Side, String>| match s {
+            Ok(s) => json!({ "mean": s.moments.mean, "sd": s.moments.sd, "n": s.moments.n,
+                "cv_pct": s.moments.cv_pct(), "min": s.min, "max": s.max }),
+            Err(e) => json!({ "unavailable": e }),
+        };
+        let tmpfs = self.competitors.iter().any(|c| c.tmpfs);
+        let rows: Vec<Value> = self
+            .rows()
+            .iter()
+            .map(|r| {
+                json!({
+                    "key": r.key, "metric": r.metric.name(), "baseline": side(&r.baseline),
+                    "candidate": side(&r.candidate),
+                    "comparison": r.comparison.as_ref().map(Comparison::json),
+                    "shared": r.shared,
+                    "tmpfs_not_representative": tmpfs && r.metric.io(),
+                })
+            })
+            .collect();
+        let comp = |c: &Competitor| {
+            json!({
+                "name": c.name, "spec": c.spec, "build": c.build,
+                "sets": c.sets.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
+                "warmup_ns": c.params.warmup_ns, "warm_skip": c.params.warm_skip,
+                "slow_skip_pct": c.params.slow_skip_pct,
+                "warnings": c.warnings, "tmpfs": c.tmpfs, "commits": c.commits,
+                "drops_and_failures": self.drop_lines().into_iter()
+                    .filter(|l| l.starts_with(&format!("{}:", c.name))).collect::<Vec<_>>(),
+            })
+        };
+        json!({
+            "type": "comparison",
+            "id": self.id,
+            "alg": self.alg,
+            "iterations_done": self.done,
+            "iterations": self.iterations,
+            "static_seed": self.static_seed,
+            "seeds": self.seeds.iter().map(|(s, o)| json!({ "seed": s, "order": o })).collect::<Vec<_>>(),
+            "cold": self.cold,
+            "sets": self.sets.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(),
+            "competitors": [comp(&self.competitors[0]), comp(&self.competitors[1])],
+            "verification": {
+                "processes": self.verification.processes,
+                "verified": self.verification.verified,
+                "partial": self.verification.partial.iter()
+                    .map(|(k, n)| json!({ "key": k, "processes": n })).collect::<Vec<_>>(),
+            },
+            "alpha": ALPHA,
+            "rows": rows,
+        })
+    }
+}
+
+/// `k=v, k=v`.
+#[must_use]
+pub fn sets_text(sets: &[(String, String)]) -> String {
+    sets.iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}

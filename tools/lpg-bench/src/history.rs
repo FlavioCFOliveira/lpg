@@ -1,0 +1,1071 @@
+//! The results history and the trend report (TS-30 Benchmark framework,
+//! History; rmp #123).
+//!
+//! As luceneutil's nightly benchmark @ `0617f58` (Apache-2.0, Copyright
+//! the luceneutil authors), `src/python/nightlyBench.py`: every run keeps
+//! a summary with its commit and machine; `makeGraphs` (`:1322`) draws one
+//! chart per measure over time, with error bars (`getOneGraphHTML`
+//! `:2207`), and annotates known changes (`src/python/notation.py`
+//! `KNOWN_CHANGES`, matched by date at `:1506-1511`). Here:
+//!
+//! * every `run` and `compare` appends one record per measured build to
+//!   `LPG_BENCH_RESULTS_DIR/history.jsonl` ([`run_record`],
+//!   [`compare_records`]);
+//! * `lpg-bench history <alg>` prints a text trend and writes a static
+//!   HTML page whose charts are inline SVG (luceneutil uses Dygraphs from a
+//!   network script; this page opens without network access), mean ± sd
+//!   per record, annotated from `tools/lpg-bench/known-changes.tsv`
+//!   (`date<TAB>commit<TAB>text`; matched by commit prefix, else by date);
+//! * `lpg-bench history --check` compares the latest record with the
+//!   previous comparable one by the competition statistics
+//!   ([`crate::competition::significance`]).
+//!
+//! A chart holds only records with equal CPU model, governors, file-system
+//! type and cargo profile (TS-30), and of one statistic: a `run` record's
+//! figures are mean ± sd over the runs of one process, a `compare`
+//! record's over the per-process medians, and the two are never mixed.
+//! The other records are listed apart. The #192 cache and #193 attribution
+//! figures are not recorded: those parts do not exist yet, and each record
+//! says so.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use crate::compare::Outcome;
+use crate::competition::{self, Metric, Moments, ProcessResults};
+use crate::probes::Measure;
+
+/// The history file name in `LPG_BENCH_RESULTS_DIR`.
+pub const FILE: &str = "history.jsonl";
+
+/// The record format version.
+pub const FORMAT: u64 = 1;
+
+/// The statistic of a `run` record.
+pub const STAT_RUNS: &str = "mean of the runs in one process";
+
+/// The statistic of a `compare` record.
+pub const STAT_PROCESSES: &str = "mean of the per-process medians";
+
+const NOT_RECORDED: &str = "cache diagnosis (#192) and hot spot attribution (#193) figures: \
+                            not implemented yet, so not recorded";
+
+/// The identity of a `.alg` text: `murmur3:` and the 64-bit hash of
+/// [`crate::seeds::murmur3`] in hexadecimal (an identity, not a security
+/// hash).
+#[must_use]
+pub fn alg_hash(text: &str) -> String {
+    format!("murmur3:{:016x}", crate::seeds::murmur3(text.as_bytes()))
+}
+
+/// The chart key of an environment record: CPU model, governors,
+/// file-system type of the work directory and cargo profile.
+#[must_use]
+pub fn env_key(environment: &Value) -> Value {
+    json!({
+        "cpu_model": environment["cpu_model"],
+        "governors": environment["governors"],
+        "fs_type": environment["work_dir_fs"].get("type").cloned()
+            .unwrap_or_else(|| environment["work_dir_fs"].clone()),
+        "cargo_profile": environment["cargo_profile"],
+    })
+}
+
+fn moments_json(m: &Measure<Moments>) -> Value {
+    match m {
+        Ok(m) => m.json(),
+        Err(e) => json!({ "unavailable": e }),
+    }
+}
+
+/// The per-task figures of one process: per task key, each metric's
+/// moments over the completed runs (no run dropped), the failed runs, and
+/// the shared mark.
+#[must_use]
+pub fn run_tasks(p: &ProcessResults) -> Value {
+    let keys = competition::keys(&p.samples);
+    let mut by: BTreeMap<&str, Vec<&competition::Sample>> = BTreeMap::new();
+    let mut failed: BTreeMap<&str, u64> = BTreeMap::new();
+    for (s, k) in p.samples.iter().zip(keys.iter()) {
+        if s.ok() {
+            by.entry(k).or_default().push(s);
+        } else {
+            *failed.entry(k).or_default() += 1;
+            by.entry(k).or_default();
+        }
+    }
+    let mut out = serde_json::Map::new();
+    for (k, runs) in by {
+        let mut metrics = serde_json::Map::new();
+        for m in Metric::ALL {
+            let mut xs = Vec::with_capacity(runs.len());
+            let mut err = None;
+            for s in &runs {
+                match &s.metrics[&m] {
+                    Ok(x) => xs.push(*x),
+                    Err(e) => {
+                        err = Some(e.clone());
+                        break;
+                    }
+                }
+            }
+            let v: Measure<Moments> = match err {
+                Some(e) => Err(e),
+                None => Moments::of(&xs).ok_or_else(|| "no completed run".to_owned()),
+            };
+            metrics.insert(m.name().to_owned(), moments_json(&v));
+        }
+        out.insert(
+            k.to_owned(),
+            json!({
+                "failed": failed.get(k).copied().unwrap_or(0),
+                "shared": runs.iter().any(|s| s.shared),
+                "metrics": metrics,
+            }),
+        );
+    }
+    Value::Object(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn base_record(
+    kind: &str,
+    stat: &str,
+    run_id: &str,
+    alg_path: &str,
+    alg_text: &str,
+    properties: &Value,
+    seed: &str,
+    environment: &Value,
+) -> Value {
+    let alg = Path::new(alg_path)
+        .file_name()
+        .map_or_else(|| alg_path.to_owned(), |n| n.to_string_lossy().into_owned());
+    json!({
+        "type": "history",
+        "format": FORMAT,
+        "kind": kind,
+        "stat": stat,
+        "run_id": run_id,
+        "date": crate::results::utc_iso(crate::results::now_secs()),
+        "commit": environment["lpg_commit"],
+        "alg": alg,
+        "alg_path": alg_path,
+        "alg_hash": alg_hash(alg_text),
+        "properties": properties,
+        "seed": seed,
+        "fingerprint": environment,
+        "env_key": env_key(environment),
+        "warnings": environment["warnings"],
+        "not_recorded": NOT_RECORDED,
+    })
+}
+
+/// The record of a `run` from its results file lines.
+///
+/// # Errors
+///
+/// A results file without a `run` line, or a malformed line.
+pub fn run_record(lines: &[Value]) -> Result<Value, String> {
+    let p = ProcessResults::from_lines(lines)?;
+    let h = &p.header;
+    let mut r = base_record(
+        "run",
+        STAT_RUNS,
+        h["run_id"].as_str().unwrap_or_default(),
+        h["alg_path"].as_str().unwrap_or_default(),
+        h["alg_text"].as_str().unwrap_or_default(),
+        &h["properties"],
+        h["seed"].as_str().unwrap_or_default(),
+        &h["environment"],
+    );
+    let end = lines.iter().find(|l| l["type"] == "end");
+    match end.and_then(|e| e["outcome"].as_str()) {
+        Some("completed") => {
+            r["outcome"] = json!("completed");
+            r["tasks"] = run_tasks(&p);
+        }
+        _ => {
+            // No figure of a failed run (Reporting honesty, rule 5).
+            r["outcome"] = json!("failed");
+            r["error"] = end.map_or_else(
+                || json!("the results file has no end line"),
+                |e| e["error"].clone(),
+            );
+            r["tasks"] = json!({});
+        }
+    }
+    Ok(r)
+}
+
+/// The two records of a completed comparison, one per competitor: per
+/// task, each metric's moments over the per-process medians.
+#[must_use]
+pub fn compare_records(o: &Outcome) -> Vec<Value> {
+    let r = &o.report;
+    let rows = competition::rows(&r.competitors[0].summaries, &r.competitors[1].summaries);
+    let mut out = Vec::new();
+    for (i, c) in r.competitors.iter().enumerate() {
+        let (props, env) = &o.sides[i];
+        let mut rec = base_record(
+            "compare",
+            STAT_PROCESSES,
+            &r.id,
+            &r.alg,
+            &o.alg_text,
+            &json!(props),
+            &crate::seeds::format_seed(o.seed),
+            env,
+        );
+        let mut tasks = serde_json::Map::new();
+        for row in &rows {
+            let side = if i == 0 {
+                &row.baseline
+            } else {
+                &row.candidate
+            };
+            let t = tasks.entry(row.key.clone()).or_insert_with(|| {
+                let failed: u64 = c
+                    .summaries
+                    .iter()
+                    .filter_map(|s| s.tasks.get(&row.key))
+                    .map(|t| t.failed)
+                    .sum();
+                json!({ "failed": failed, "shared": row.shared, "metrics": {} })
+            });
+            t["metrics"][row.metric.name()] = match side {
+                Ok(s) => s.moments.json(),
+                Err(e) => json!({ "unavailable": e }),
+            };
+        }
+        rec["side"] = json!(c.name);
+        rec["build"] = c.build.clone();
+        rec["outcome"] = json!("completed");
+        rec["tasks"] = Value::Object(tasks);
+        rec["comparison_dir"] = json!(o.dir.display().to_string());
+        out.push(rec);
+    }
+    out
+}
+
+/// The record of a failed comparison: no figures (Reporting honesty, rule
+/// 5).
+#[must_use]
+pub fn failed_compare_record(alg_path: &str, alg_text: &str, error: &str) -> Value {
+    let mut r = base_record(
+        "compare",
+        STAT_PROCESSES,
+        "",
+        alg_path,
+        alg_text,
+        &json!({}),
+        "",
+        &json!({}),
+    );
+    r["outcome"] = json!("failed");
+    r["error"] = json!(error);
+    r["tasks"] = json!({});
+    r
+}
+
+/// Appends `records` to `root/history.jsonl`, one line each.
+///
+/// # Errors
+///
+/// The file cannot be opened or written.
+pub fn append(root: &Path, records: &[Value]) -> Result<PathBuf, String> {
+    let path = root.join(FILE);
+    let mut text = String::new();
+    for r in records {
+        text.push_str(&r.to_string());
+        text.push('\n');
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    f.write_all(text.as_bytes())
+        .map_err(|e| format!("append to {}: {e}", path.display()))?;
+    Ok(path)
+}
+
+/// A history record, read back.
+#[derive(Debug, Clone)]
+pub struct Record {
+    /// `run` or `compare`.
+    pub kind: String,
+    /// `baseline` or `candidate` for a `compare` record.
+    pub side: Option<String>,
+    /// The statistic of its figures.
+    pub stat: String,
+    /// The run or comparison id.
+    pub run_id: String,
+    /// ISO 8601 UTC.
+    pub date: String,
+    /// The `lpg` commit (`-dirty` when the tree differed).
+    pub commit: String,
+    /// The `.alg` file name.
+    pub alg: String,
+    /// The `.alg` text identity.
+    pub alg_hash: String,
+    /// The resolved properties.
+    pub properties: BTreeMap<String, String>,
+    /// The chart key, as canonical JSON.
+    pub env_key: String,
+    /// The noise warnings of the run.
+    pub warnings: Vec<String>,
+    /// `Err(error)` for a failed run or comparison.
+    pub outcome: Result<(), String>,
+    /// Per task, per metric name.
+    pub tasks: BTreeMap<String, BTreeMap<String, Measure<Moments>>>,
+    /// Failed runs per task.
+    pub failed: BTreeMap<String, u64>,
+}
+
+impl Record {
+    /// Reads a record.
+    ///
+    /// # Errors
+    ///
+    /// Not a history record.
+    pub fn from_json(v: &Value) -> Result<Record, String> {
+        if v["type"] != "history" {
+            return Err("not a history record".to_owned());
+        }
+        let s = |k: &str| v[k].as_str().unwrap_or_default().to_owned();
+        let mut tasks = BTreeMap::new();
+        let mut failed = BTreeMap::new();
+        if let Some(t) = v["tasks"].as_object() {
+            for (k, tv) in t {
+                let mut ms = BTreeMap::new();
+                if let Some(m) = tv["metrics"].as_object() {
+                    for (name, mv) in m {
+                        let x = match mv.get("unavailable") {
+                            Some(r) => Err(r.as_str().map_or_else(|| r.to_string(), str::to_owned)),
+                            None => Moments::from_json(mv),
+                        };
+                        ms.insert(name.clone(), x);
+                    }
+                }
+                failed.insert(k.clone(), tv["failed"].as_u64().unwrap_or(0));
+                tasks.insert(k.clone(), ms);
+            }
+        }
+        Ok(Record {
+            kind: s("kind"),
+            side: v["side"].as_str().map(str::to_owned),
+            stat: s("stat"),
+            run_id: s("run_id"),
+            date: s("date"),
+            commit: v["commit"]
+                .as_str()
+                .map_or_else(|| v["commit"].to_string(), str::to_owned),
+            alg: s("alg"),
+            alg_hash: s("alg_hash"),
+            properties: v["properties"]
+                .as_object()
+                .map(|m| {
+                    m.iter()
+                        .map(|(a, b)| {
+                            (
+                                a.clone(),
+                                b.as_str().map_or_else(|| b.to_string(), str::to_owned),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            env_key: v["env_key"].to_string(),
+            warnings: v["warnings"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            outcome: if v["outcome"] == "completed" {
+                Ok(())
+            } else {
+                Err(v["error"]
+                    .as_str()
+                    .map_or_else(|| v["error"].to_string(), str::to_owned))
+            },
+            tasks,
+            failed,
+        })
+    }
+
+    /// The chart group: statistic and environment.
+    #[must_use]
+    pub fn group(&self) -> (String, String) {
+        (self.stat.clone(), self.env_key.clone())
+    }
+
+    fn short_commit(&self) -> String {
+        let (c, dirty) = match self.commit.strip_suffix("-dirty") {
+            Some(c) => (c, "-dirty"),
+            None => (self.commit.as_str(), ""),
+        };
+        format!("{}{dirty}", c.get(..12).unwrap_or(c))
+    }
+
+    fn label(&self) -> String {
+        match &self.side {
+            Some(s) => format!("{} ({} {s})", self.short_commit(), self.kind),
+            None => format!("{} ({})", self.short_commit(), self.kind),
+        }
+    }
+}
+
+/// Reads `root/history.jsonl`; a missing file is an empty history.
+///
+/// # Errors
+///
+/// A line that is not JSON or not a history record.
+pub fn load(root: &Path) -> Result<Vec<Record>, String> {
+    let path = root.join(FILE);
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    crate::results::read(&path)?
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            Record::from_json(v).map_err(|e| format!("{} line {}: {e}", path.display(), i + 1))
+        })
+        .collect()
+}
+
+/// A known change (`known-changes.tsv`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KnownChange {
+    /// `YYYY-MM-DD`.
+    pub date: String,
+    /// A commit or its prefix; empty to match by date.
+    pub commit: String,
+    /// What changed.
+    pub text: String,
+}
+
+/// Parses `known-changes.tsv`: `date<TAB>commit<TAB>text` per line; `#`
+/// lines and blank lines are skipped.
+///
+/// # Errors
+///
+/// A line without three tab-separated fields, naming it.
+pub fn parse_known_changes(text: &str) -> Result<Vec<KnownChange>, String> {
+    let mut out = Vec::new();
+    for (i, l) in text.lines().enumerate() {
+        if l.trim().is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let mut f = l.splitn(3, '\t');
+        let (Some(d), Some(c), Some(t)) = (f.next(), f.next(), f.next()) else {
+            return Err(format!(
+                "known-changes.tsv line {}: expected date<TAB>commit<TAB>text",
+                i + 1
+            ));
+        };
+        out.push(KnownChange {
+            date: d.trim().to_owned(),
+            commit: c.trim().to_owned(),
+            text: t.trim().to_owned(),
+        });
+    }
+    Ok(out)
+}
+
+/// The index of the record `k` annotates in `recs`: the first whose commit
+/// starts with its commit, else the first whose date starts with its date.
+fn annotated(k: &KnownChange, recs: &[&Record]) -> Option<usize> {
+    if !k.commit.is_empty()
+        && let Some(i) = recs.iter().position(|r| r.commit.starts_with(&k.commit))
+    {
+        return Some(i);
+    }
+    recs.iter().position(|r| r.date.starts_with(&k.date))
+}
+
+/// Whether task key `key` is selected by `--task`.
+fn task_selected(key: &str, task: Option<&str>) -> bool {
+    task.is_none_or(|t| {
+        key == t || key.starts_with(&format!("{t} ")) || key.starts_with(&format!("{t}["))
+    })
+}
+
+/// The selection of `history <alg>`.
+#[derive(Debug, Clone)]
+pub struct Trend<'a> {
+    /// The completed records of the main group, in file (date) order.
+    pub records: Vec<&'a Record>,
+    /// Completed records of the alg in other groups.
+    pub apart: Vec<&'a Record>,
+    /// Failed records of the alg.
+    pub failed: Vec<&'a Record>,
+    /// The task keys charted.
+    pub tasks: Vec<String>,
+    /// The metric.
+    pub metric: Metric,
+}
+
+/// Selects the records of `alg` (a file name): the main group is the
+/// latest completed record's.
+#[must_use]
+pub fn trend<'a>(all: &'a [Record], alg: &str, task: Option<&str>, metric: Metric) -> Trend<'a> {
+    let of_alg: Vec<&Record> = all.iter().filter(|r| r.alg == alg).collect();
+    let main = of_alg
+        .iter()
+        .rev()
+        .find(|r| r.outcome.is_ok())
+        .map(|r| r.group());
+    let mut t = Trend {
+        records: Vec::new(),
+        apart: Vec::new(),
+        failed: Vec::new(),
+        tasks: Vec::new(),
+        metric,
+    };
+    let mut tasks = BTreeSet::new();
+    for r in of_alg {
+        if r.outcome.is_err() {
+            t.failed.push(r);
+        } else if Some(r.group()) == main {
+            tasks.extend(r.tasks.keys().filter(|k| task_selected(k, task)).cloned());
+            t.records.push(r);
+        } else {
+            t.apart.push(r);
+        }
+    }
+    t.tasks = tasks.into_iter().collect();
+    t
+}
+
+fn figure(r: &Record, task: &str, metric: Metric) -> Measure<Moments> {
+    r.tasks
+        .get(task)
+        .ok_or_else(|| "task absent".to_owned())?
+        .get(metric.name())
+        .cloned()
+        .unwrap_or_else(|| Err("metric absent".to_owned()))
+}
+
+fn moments_text(metric: Metric, m: &Moments) -> String {
+    format!(
+        "{} ± {} ({}, n={})",
+        metric.format(m.mean),
+        m.sd.map_or_else(|| "n/a".to_owned(), |s| metric.format(s)),
+        m.cv_pct()
+            .map_or_else(|| "cv n/a".to_owned(), |c| format!("cv {c:.1}%")),
+        m.n
+    )
+}
+
+fn env_text(r: &Record) -> String {
+    r.env_key.clone()
+}
+
+/// One trend line per record of one task.
+fn task_lines(t: &Trend<'_>, task: &str, known: &[KnownChange]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut prev: Option<(&Record, Moments)> = None;
+    for (i, r) in t.records.iter().enumerate() {
+        let mut l = format!("{}  {:<36}", r.date, r.label());
+        match figure(r, task, t.metric) {
+            Ok(m) => {
+                let _ = write!(l, "  {}", moments_text(t.metric, &m));
+                if let Some((pr, pm)) = prev {
+                    let c = competition::significance(&pm, &m);
+                    let _ = write!(
+                        l,
+                        "  vs previous: {} p {} {}",
+                        c.pct_text(),
+                        c.p_text(),
+                        c.verdict()
+                    );
+                    if pr.alg_hash != r.alg_hash {
+                        l.push_str("  [algorithm text changed]");
+                    }
+                }
+                prev = Some((r, m));
+            }
+            Err(e) => {
+                let _ = write!(l, "  n/a: {e}");
+            }
+        }
+        if let Some(n) = r.failed.get(task).filter(|n| **n > 0) {
+            let _ = write!(l, "  [{n} failed/refused/timed-out runs]");
+        }
+        for (k, kc) in known.iter().enumerate() {
+            if annotated(kc, &t.records) == Some(i) {
+                let _ = write!(l, "  [{}] {}", k + 1, kc.text);
+            }
+        }
+        out.push(l);
+    }
+    out
+}
+
+/// The text trend of `history <alg>`.
+#[must_use]
+pub fn trend_text(t: &Trend<'_>, alg: &str, known: &[KnownChange]) -> String {
+    let mut s = String::new();
+    let Some(first) = t.records.first() else {
+        let _ = writeln!(s, "no completed history record of {alg}");
+        for r in &t.failed {
+            let _ = writeln!(
+                s,
+                "FAILED {} {}: {}",
+                r.date,
+                r.label(),
+                r.outcome.as_ref().err().map_or("", String::as_str)
+            );
+        }
+        return s;
+    };
+    let _ = writeln!(
+        s,
+        "history of {alg}: {} records; metric {} [{}]; statistic: {}",
+        t.records.len(),
+        t.metric.name(),
+        t.metric.unit(),
+        first.stat
+    );
+    let _ = writeln!(s, "environment: {}", env_text(first));
+    for task in &t.tasks {
+        let _ = writeln!(s, "\n== {task}");
+        for l in task_lines(t, task, known) {
+            let _ = writeln!(s, "{l}");
+        }
+    }
+    if !t.apart.is_empty() {
+        let _ = writeln!(
+            s,
+            "\nrecords of other environments or statistics (not charted):"
+        );
+        for r in &t.apart {
+            let _ = writeln!(s, "  {} {}  {}; {}", r.date, r.label(), r.stat, env_text(r));
+        }
+    }
+    if !t.failed.is_empty() {
+        let _ = writeln!(s, "\nfailed runs and comparisons (no figures):");
+        for r in &t.failed {
+            let _ = writeln!(
+                s,
+                "  {} {}: {}",
+                r.date,
+                r.label(),
+                r.outcome.as_ref().err().map_or("", String::as_str)
+            );
+        }
+    }
+    let unmatched: Vec<String> = known
+        .iter()
+        .enumerate()
+        .filter(|(_, k)| annotated(k, &t.records).is_none())
+        .map(|(i, k)| format!("[{}] {} {} {}", i + 1, k.date, k.commit, k.text))
+        .collect();
+    if !unmatched.is_empty() {
+        let _ = writeln!(s, "\nknown changes matching no charted record:");
+        for u in unmatched {
+            let _ = writeln!(s, "  {u}");
+        }
+    }
+    s
+}
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+/// One inline SVG chart of a task: mean ± sd per record, with the
+/// annotations as numbered vertical lines.
+fn svg(t: &Trend<'_>, task: &str, known: &[KnownChange]) -> String {
+    const W: f64 = 900.0;
+    const H: f64 = 320.0;
+    const ML: f64 = 90.0;
+    const MR: f64 = 20.0;
+    const MT: f64 = 24.0;
+    const MB: f64 = 80.0;
+    let m = t.metric;
+    let pts: Vec<Option<Moments>> = t.records.iter().map(|r| figure(r, task, m).ok()).collect();
+    let n = pts.len().max(1);
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for p in pts.iter().flatten() {
+        let sd = p.sd.unwrap_or(0.0);
+        lo = lo.min(m.shown(p.mean - sd));
+        hi = hi.max(m.shown(p.mean + sd));
+    }
+    if !lo.is_finite() {
+        return "<p>No figure of this metric for this task.</p>".to_owned();
+    }
+    if hi - lo <= f64::EPSILON * hi.abs().max(1.0) {
+        let pad = (hi.abs() * 0.05).max(1e-9);
+        lo -= pad;
+        hi += pad;
+    } else {
+        let pad = (hi - lo) * 0.05;
+        lo -= pad;
+        hi += pad;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let x = |i: usize| ML + (i as f64 + 0.5) * (W - ML - MR) / n as f64;
+    let y = |v: f64| MT + (hi - v) / (hi - lo) * (H - MT - MB);
+    let mut s = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{W}\" height=\"{H}\" viewBox=\"0 0 {W} {H}\" role=\"img\" aria-label=\"{}\">\n",
+        esc(&format!("{task} {} by record", m.name()))
+    );
+    let _ = writeln!(
+        s,
+        "<line x1=\"{ML}\" y1=\"{MT}\" x2=\"{ML}\" y2=\"{}\" stroke=\"#555\"/><line x1=\"{ML}\" y1=\"{0}\" x2=\"{}\" y2=\"{0}\" stroke=\"#555\"/>",
+        H - MB,
+        W - MR
+    );
+    for k in 0..=4 {
+        let v = lo + (hi - lo) * f64::from(k) / 4.0;
+        let yy = y(v);
+        let _ = writeln!(
+            s,
+            "<line x1=\"{}\" y1=\"{yy:.1}\" x2=\"{ML}\" y2=\"{yy:.1}\" stroke=\"#555\"/><text x=\"{}\" y=\"{:.1}\" font-size=\"11\" text-anchor=\"end\">{v:.3}</text>",
+            ML - 4.0,
+            ML - 6.0,
+            yy + 4.0
+        );
+    }
+    let _ = writeln!(
+        s,
+        "<text x=\"14\" y=\"{:.1}\" font-size=\"12\" transform=\"rotate(-90 14 {0:.1})\" text-anchor=\"middle\">{} [{}]</text>",
+        MT + (H - MT - MB) / 2.0,
+        m.name(),
+        m.unit()
+    );
+    for (k, kc) in known.iter().enumerate() {
+        if let Some(i) = annotated(kc, &t.records) {
+            let xx = x(i);
+            let _ = writeln!(
+                s,
+                "<line x1=\"{xx:.1}\" y1=\"{MT}\" x2=\"{xx:.1}\" y2=\"{}\" stroke=\"#b5651d\" stroke-dasharray=\"4 3\"><title>{}</title></line><text x=\"{:.1}\" y=\"{}\" font-size=\"11\" fill=\"#b5651d\">[{}]</text>",
+                H - MB,
+                esc(&format!(
+                    "[{}] {} {} {}",
+                    k + 1,
+                    kc.date,
+                    kc.commit,
+                    kc.text
+                )),
+                xx + 2.0,
+                MT - 6.0,
+                k + 1
+            );
+        }
+    }
+    let mut poly = Vec::new();
+    for (i, p) in pts.iter().enumerate() {
+        let Some(p) = p else { continue };
+        let (xx, ym) = (x(i), y(m.shown(p.mean)));
+        poly.push(format!("{xx:.1},{ym:.1}"));
+        if let Some(sd) = p.sd {
+            let (y0, y1) = (y(m.shown(p.mean - sd)), y(m.shown(p.mean + sd)));
+            let _ = writeln!(
+                s,
+                "<line x1=\"{xx:.1}\" y1=\"{y0:.1}\" x2=\"{xx:.1}\" y2=\"{y1:.1}\" stroke=\"#1f5fa8\"/><line x1=\"{:.1}\" y1=\"{y0:.1}\" x2=\"{:.1}\" y2=\"{y0:.1}\" stroke=\"#1f5fa8\"/><line x1=\"{:.1}\" y1=\"{y1:.1}\" x2=\"{:.1}\" y2=\"{y1:.1}\" stroke=\"#1f5fa8\"/>",
+                xx - 4.0,
+                xx + 4.0,
+                xx - 4.0,
+                xx + 4.0
+            );
+        }
+        let r = t.records[i];
+        let _ = writeln!(
+            s,
+            "<circle cx=\"{xx:.1}\" cy=\"{ym:.1}\" r=\"3.5\" fill=\"#1f5fa8\"><title>{}</title></circle>",
+            esc(&format!(
+                "{} {} {}: {}",
+                r.date,
+                r.label(),
+                r.run_id,
+                moments_text(m, p)
+            ))
+        );
+    }
+    if poly.len() > 1 {
+        let _ = writeln!(
+            s,
+            "<polyline points=\"{}\" fill=\"none\" stroke=\"#1f5fa8\" stroke-opacity=\"0.5\"/>",
+            poly.join(" ")
+        );
+    }
+    let step = n.div_ceil(20).max(1);
+    for (i, r) in t.records.iter().enumerate() {
+        if i % step != 0 {
+            continue;
+        }
+        let xx = x(i);
+        let yy = H - MB + 14.0;
+        let _ = writeln!(
+            s,
+            "<text x=\"{xx:.1}\" y=\"{yy:.1}\" font-size=\"10\" text-anchor=\"end\" transform=\"rotate(-45 {xx:.1} {yy:.1})\">{}</text>",
+            esc(&format!(
+                "{} {}",
+                r.date.get(..10).unwrap_or(&r.date),
+                r.short_commit()
+            ))
+        );
+    }
+    s.push_str("</svg>\n");
+    s
+}
+
+/// The static HTML page of `history <alg>`: no script, no network.
+#[must_use]
+pub fn html(t: &Trend<'_>, alg: &str, known: &[KnownChange]) -> String {
+    let mut s = String::from("<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n");
+    let _ = writeln!(
+        s,
+        "<title>{}</title>\n<style>body{{font-family:sans-serif;margin:1.5em;color:#222}}pre{{background:#f4f4f4;padding:.6em;overflow-x:auto}}h2{{margin-top:2em}}</style></head><body>",
+        esc(&format!("lpg-bench history: {alg}"))
+    );
+    let _ = writeln!(s, "<h1>{}</h1>", esc(&format!("History of {alg}")));
+    let Some(first) = t.records.first() else {
+        let _ = writeln!(s, "<p>No completed history record of this algorithm.</p>");
+        let _ = writeln!(
+            s,
+            "<pre>{}</pre></body></html>",
+            esc(&trend_text(t, alg, known))
+        );
+        return s;
+    };
+    let _ = writeln!(
+        s,
+        "<p>Metric <b>{}</b> [{}]; each point is the mean of a record, each bar ± its standard deviation; statistic: {}. A change is significant only at p ≤ 0.05 (competition statistics); otherwise it is no significant difference.</p>",
+        esc(t.metric.name()),
+        esc(t.metric.unit()),
+        esc(&first.stat)
+    );
+    let _ = writeln!(
+        s,
+        "<p>Environment of every chart: <code>{}</code></p>",
+        esc(&env_text(first))
+    );
+    let warnings: BTreeSet<&String> = t.records.iter().flat_map(|r| r.warnings.iter()).collect();
+    for w in warnings {
+        let _ = writeln!(
+            s,
+            "<p><b>NOISE</b> (in at least one record): {}</p>",
+            esc(w)
+        );
+    }
+    for task in &t.tasks {
+        let _ = writeln!(s, "<h2>{}</h2>", esc(task));
+        s.push_str(&svg(t, task, known));
+        let _ = writeln!(
+            s,
+            "<pre>{}</pre>",
+            esc(&task_lines(t, task, known).join("\n"))
+        );
+    }
+    if !known.is_empty() {
+        s.push_str("<h2>Known changes</h2><ol>\n");
+        for k in known {
+            let _ = writeln!(
+                s,
+                "<li>{} {} {}{}</li>",
+                esc(&k.date),
+                esc(&k.commit),
+                esc(&k.text),
+                if annotated(k, &t.records).is_none() {
+                    " (matches no charted record)"
+                } else {
+                    ""
+                }
+            );
+        }
+        s.push_str("</ol>\n");
+    }
+    if !t.apart.is_empty() {
+        s.push_str("<h2>Records of other environments or statistics (not charted)</h2><ul>\n");
+        for r in &t.apart {
+            let _ = writeln!(
+                s,
+                "<li>{}</li>",
+                esc(&format!(
+                    "{} {}: {}; {}",
+                    r.date,
+                    r.label(),
+                    r.stat,
+                    env_text(r)
+                ))
+            );
+        }
+        s.push_str("</ul>\n");
+    }
+    if !t.failed.is_empty() {
+        s.push_str("<h2>Failed runs and comparisons (no figures)</h2><ul>\n");
+        for r in &t.failed {
+            let _ = writeln!(
+                s,
+                "<li>{}</li>",
+                esc(&format!(
+                    "{} {}: {}",
+                    r.date,
+                    r.label(),
+                    r.outcome.as_ref().err().map_or("", String::as_str)
+                ))
+            );
+        }
+        s.push_str("</ul>\n");
+    }
+    s.push_str("</body></html>\n");
+    s
+}
+
+/// `history --check`: the latest completed record (of `alg` when given)
+/// against the previous completed record of the same `.alg` name and text,
+/// statistic and environment, by the competition statistics.
+#[must_use]
+pub fn check(all: &[Record], alg: Option<&str>) -> String {
+    let mut s = String::new();
+    let done: Vec<&Record> = all
+        .iter()
+        .filter(|r| r.outcome.is_ok() && alg.is_none_or(|a| r.alg == a))
+        .collect();
+    let Some(latest) = done.last() else {
+        return "no completed history record to check\n".to_owned();
+    };
+    let prev = done[..done.len() - 1].iter().rev().find(|r| {
+        r.alg == latest.alg && r.alg_hash == latest.alg_hash && r.group() == latest.group()
+    });
+    let _ = writeln!(
+        s,
+        "latest: {} {} {} ({})",
+        latest.date,
+        latest.label(),
+        latest.alg,
+        latest.run_id
+    );
+    let Some(prev) = prev else {
+        let _ = writeln!(
+            s,
+            "no previous record of {} with the same algorithm text, statistic and environment: nothing to compare",
+            latest.alg
+        );
+        return s;
+    };
+    let _ = writeln!(
+        s,
+        "previous: {} {} ({})",
+        prev.date,
+        prev.label(),
+        prev.run_id
+    );
+    let _ = writeln!(
+        s,
+        "statistic: {}; environment: {}",
+        latest.stat,
+        env_text(latest)
+    );
+    let keys: BTreeSet<&String> = latest
+        .properties
+        .keys()
+        .chain(prev.properties.keys())
+        .collect();
+    for k in keys {
+        let (a, b) = (prev.properties.get(k), latest.properties.get(k));
+        if a != b {
+            let _ = writeln!(
+                s,
+                "CONDITION: property {k} differs: {} -> {}",
+                a.map_or("unset", String::as_str),
+                b.map_or("unset", String::as_str)
+            );
+        }
+    }
+    for (label, r) in [("previous", prev), ("latest", latest)] {
+        for w in &r.warnings {
+            let _ = writeln!(s, "NOISE ({label}): {w}");
+        }
+    }
+    let mut significant = Vec::new();
+    let (mut same, mut untested, mut unavailable) = (0, 0, Vec::new());
+    let tasks: BTreeSet<&String> = latest.tasks.keys().chain(prev.tasks.keys()).collect();
+    for task in tasks {
+        let (Some(a), Some(b)) = (prev.tasks.get(task), latest.tasks.get(task)) else {
+            let _ = writeln!(
+                s,
+                "task {task}: in the {} record only",
+                if prev.tasks.contains_key(task) {
+                    "previous"
+                } else {
+                    "latest"
+                }
+            );
+            continue;
+        };
+        for m in Metric::ALL {
+            match (a.get(m.name()), b.get(m.name())) {
+                (Some(Ok(x)), Some(Ok(y))) => {
+                    let c = competition::significance(x, y);
+                    if c.significant {
+                        significant.push(format!(
+                            "{}: {task} {} {} -> {} {} (p {})",
+                            c.verdict(),
+                            m.name(),
+                            moments_text(m, x),
+                            moments_text(m, y),
+                            c.pct_text(),
+                            c.p_text()
+                        ));
+                    } else if c.tested.is_ok() {
+                        same += 1;
+                    } else {
+                        untested += 1;
+                    }
+                }
+                (x, y) => {
+                    let why = |v: Option<&Measure<Moments>>| match v {
+                        Some(Err(e)) => e.clone(),
+                        None => "absent".to_owned(),
+                        Some(Ok(_)) => "available".to_owned(),
+                    };
+                    unavailable.push(format!(
+                        "{task} {}: previous {}; latest {}",
+                        m.name(),
+                        why(x),
+                        why(y)
+                    ));
+                }
+            }
+        }
+    }
+    let _ = writeln!(
+        s,
+        "\nsignificant changes (p <= 0.05; regressions and improvements alike):"
+    );
+    if significant.is_empty() {
+        let _ = writeln!(s, "  none");
+    }
+    for l in &significant {
+        let _ = writeln!(s, "  {l}");
+    }
+    let _ = writeln!(
+        s,
+        "no significant difference: {same} figure(s); not tested (luceneutil's conditions): {untested} figure(s)"
+    );
+    if !unavailable.is_empty() {
+        let _ = writeln!(s, "unavailable figures:");
+        for u in unavailable {
+            let _ = writeln!(s, "  {u}");
+        }
+    }
+    s
+}

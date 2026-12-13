@@ -42,7 +42,7 @@ use crate::alg::{Node, Repeat, SeqNode, TaskNode};
 use crate::config::Config;
 use crate::probes::mono_ns;
 use crate::run::PerfRunData;
-use crate::stats::{CountsByTime, Outcome, TaskStats, Welford};
+use crate::stats::{CountsByTime, Label, Outcome, TaskStats, Welford};
 use crate::task::{PerfTask, Registry, TaskCtx, TaskError, TaskSpec};
 
 /// Lucene's default `log.step` (`PerfTask.DEFAULT_LOG_STEP`).
@@ -214,6 +214,8 @@ pub(crate) struct Thread<'a> {
     spawned: u64,
     /// Parallel sequences this thread executed (part of child paths).
     execs: u64,
+    /// The label the running task set ([`TaskCtx::set_label`]).
+    label: Option<Label>,
 }
 
 impl<'a> Thread<'a> {
@@ -244,6 +246,7 @@ impl<'a> Thread<'a> {
             ancestor_workers,
             spawned: 0,
             execs: 0,
+            label: None,
         }
     }
 }
@@ -263,6 +266,7 @@ fn ctx<'b>(th: &'b mut Thread<'_>) -> TaskCtx<'b> {
         rng: &mut th.rng,
         thread: &th.path,
         stop: &th.stop,
+        label: &mut th.label,
     }
 }
 
@@ -309,6 +313,7 @@ fn record_failure(node: &RunNode, th: &Thread<'_>, outcome: Outcome) {
         needs_batching: false,
         outcome,
         failed: 1,
+        label: None,
     };
     points.mark_end(p, stats, None);
 }
@@ -384,6 +389,9 @@ pub(crate) fn run_and_maybe_stats(
     if !report || no_stats(node) {
         setup(node, th)?;
         let r = logic(node, th);
+        // A run without statistics keeps no label: it must not reach the
+        // enclosing sequence's statistics.
+        th.label = None;
         let td = tear_down(node, th);
         return match r {
             Ok(d) => td.map(|()| d),
@@ -404,6 +412,7 @@ pub(crate) fn run_and_maybe_stats(
         run.log(&format!("------------> starting task: {}", node.name()));
     }
     setup(node, th)?;
+    th.label = None;
     let round = run.config().round();
     let pending = run.points().mark_start();
     let live0 = run.live_workers.load(Ordering::Relaxed);
@@ -414,6 +423,7 @@ pub(crate) fn run_and_maybe_stats(
     let t0 = s.t0;
     let r = logic(node, th);
     let (t1, resources) = probes.end(s);
+    let label = th.label.take();
     let started1 = run.started_workers.load(Ordering::Relaxed);
     let shared = th.concurrent
         || live0 > th.ancestor_workers
@@ -460,6 +470,7 @@ pub(crate) fn run_and_maybe_stats(
         needs_batching: ok && run.calibration().needs_batching(elapsed_ns),
         outcome,
         failed: u64::from(!ok),
+        label,
     };
     run.points().mark_end(pending, stats, scheduled);
     tear_down(node, th)?;

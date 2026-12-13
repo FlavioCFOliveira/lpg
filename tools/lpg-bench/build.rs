@@ -15,7 +15,14 @@ fn output(cmd: &mut Command) -> Option<String> {
 
 fn main() {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
-    let repo = Path::new(&manifest).join("../..");
+    // `lpg-bench compare` builds a copy of this harness against another
+    // lpg tree (a worktree of a revision, or a path) and names that tree
+    // here (rmp #121); otherwise lpg is the repository around the harness.
+    println!("cargo:rerun-if-env-changed=LPG_BENCH_LPG_TREE");
+    let repo = match std::env::var("LPG_BENCH_LPG_TREE") {
+        Ok(t) if !t.is_empty() => Path::new(&t).to_path_buf(),
+        _ => Path::new(&manifest).join("../.."),
+    };
     for p in ["src", "Cargo.toml", ".git/HEAD", ".git/index"] {
         println!("cargo:rerun-if-changed={}", repo.join(p).display());
     }

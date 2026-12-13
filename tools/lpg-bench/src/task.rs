@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rand::rngs::ChaCha8Rng;
 
 use crate::run::PerfRunData;
+use crate::stats::Label;
 
 /// Why a task did not complete.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +62,7 @@ pub struct TaskCtx<'a> {
     /// of the third execution of a parallel sequence, and so on).
     pub thread: &'a str,
     pub(crate) stop: &'a AtomicBool,
+    pub(crate) label: &'a mut Option<Label>,
 }
 
 impl TaskCtx<'_> {
@@ -69,6 +71,33 @@ impl TaskCtx<'_> {
     #[must_use]
     pub fn stop_requested(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+    }
+
+    /// Labels this run with what it executed: `category` and `task` (the
+    /// same text for the same query and parameters). The competition
+    /// runner takes the median per task and the mean per category (TS-30
+    /// Statistics); without a label the task's name is its identity.
+    pub fn set_label(&mut self, category: &str, task: &str) {
+        *self.label = Some(Label {
+            category: category.to_owned(),
+            task: task.to_owned(),
+        });
+    }
+
+    /// Records a result check of this run (TS-30 Correctness): `key` names
+    /// the result (the task, the query and its parameters, the round when
+    /// the data changes between rounds) and `value` its checksum, row
+    /// count or graph digest. The competition runner requires every key
+    /// to have the same value in every process of both competitors
+    /// (luceneutil `verifySame`).
+    ///
+    /// # Errors
+    ///
+    /// [`TaskError::Fatal`] when the key already holds another value in
+    /// this run: a result that changed within a run voids its figures
+    /// (Reporting honesty, rule 5).
+    pub fn check(&self, key: &str, value: &str) -> Result<(), TaskError> {
+        self.run.record_check(key, value)
     }
 }
 

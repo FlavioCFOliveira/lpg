@@ -6,6 +6,7 @@
 //! shared by every thread of the run, so each mutable part sits behind its
 //! own lock.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -21,6 +22,7 @@ use crate::probes::storage::CountingStorage;
 use crate::probes::{Probes, mono_ns};
 use crate::seeds;
 use crate::stats::Points;
+use crate::task::TaskError;
 
 /// What a run needs besides its configuration.
 #[derive(Debug, Clone)]
@@ -70,6 +72,7 @@ pub struct PerfRunData {
     calibration: Calibration,
     environment: Environment,
     reports: Mutex<Vec<serde_json::Value>>,
+    checks: Mutex<BTreeMap<String, String>>,
     quiet: bool,
     /// Framework threads running (parallel clones and background tasks).
     pub(crate) live_workers: AtomicU64,
@@ -129,6 +132,7 @@ impl PerfRunData {
             calibration,
             environment,
             reports: Mutex::new(Vec::new()),
+            checks: Mutex::new(BTreeMap::new()),
             quiet: opts.quiet,
             live_workers: AtomicU64::new(0),
             started_workers: AtomicU64::new(0),
@@ -258,6 +262,35 @@ impl PerfRunData {
     #[must_use]
     pub fn reports(&self) -> Vec<serde_json::Value> {
         self.reports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Records the result check `key` = `value` ([`crate::task::TaskCtx::check`]).
+    ///
+    /// # Errors
+    ///
+    /// [`TaskError::Fatal`] naming the key and both values when the key
+    /// already holds another value.
+    pub fn record_check(&self, key: &str, value: &str) -> Result<(), TaskError> {
+        let mut checks = self.checks.lock().unwrap_or_else(PoisonError::into_inner);
+        match checks.get(key) {
+            Some(old) if old != value => Err(TaskError::Fatal(format!(
+                "result {key} changed within the run: {old} then {value}"
+            ))),
+            Some(_) => Ok(()),
+            None => {
+                checks.insert(key.to_owned(), value.to_owned());
+                Ok(())
+            }
+        }
+    }
+
+    /// The result checks recorded so far, by key.
+    #[must_use]
+    pub fn checks(&self) -> BTreeMap<String, String> {
+        self.checks
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()

@@ -1,13 +1,26 @@
 //! `lpg-bench run <file.alg> [--set key=value]… [--profile cpu|heap]`
-//! (TS-30 Benchmark framework, Commands; rmp #114, #117).
+//! (TS-30 Benchmark framework, Commands; rmp #114, #117);
+//! `lpg-bench compare --baseline <rev|path> [--candidate <rev|path>]
+//! <file.alg> [--iterations N] [--set k=v]… [--baseline-set k=v]…
+//! [--candidate-set k=v]… [--cold]` (rmp #121);
+//! `lpg-bench history <alg> [--task T] [--metric M]` and
+//! `lpg-bench history --check [<alg>]` (rmp #123).
+//!
+//! Every completed or failed `run` and `compare` appends its summary to
+//! `LPG_BENCH_RESULTS_DIR/history.jsonl`; a competitor process of a
+//! comparison does not (the comparison appends one record per competitor).
 //!
 //! Variables: `LPG_BENCH_WORK_DIR` (required: the run's database files),
 //! `LPG_BENCH_RESULTS_DIR` (default `~/.cache/lpg/bench`, never under the
 //! repository), `LPG_BENCH_SEED` (default: drawn from the operating
-//! system, printed in hexadecimal), `LPG_DATASETS_DIR`.
+//! system, printed in hexadecimal), `LPG_DATASETS_DIR`, and for `compare`
+//! `LPG_BENCH_SCRATCH_DIR` (worktrees and harness copies; default
+//! `$TMPDIR/lpg-bench`, deleted after the run).
 //!
-//! Exit status: 0 when the run completed, 1 when it failed (a wrong result,
-//! a missing input, a missing tool), 2 on a usage error.
+//! Exit status: 0 when the command completed, 1 when it failed (a wrong
+//! result, a missing input, a missing tool, a failed build), 2 on a usage
+//! error. No benchmark figure changes the exit status: no result is a
+//! gate (TS-30 Principle).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -18,7 +31,10 @@ use lpg_bench::task::Registry;
 use lpg_bench::{Benchmark, seeds};
 use serde_json::json;
 
-const USAGE: &str = "usage: lpg-bench run <file.alg> [--set key=value]... [--profile cpu|heap]";
+const USAGE: &str = "usage:\n  lpg-bench run <file.alg> [--set key=value]... [--profile cpu|heap]\n  \
+     lpg-bench compare --baseline <rev|path> [--candidate <rev|path>] <file.alg> [--iterations N] \
+     [--set key=value]... [--baseline-set key=value]... [--candidate-set key=value]... [--cold]\n  \
+     lpg-bench history <alg> [--task T] [--metric M]\n  lpg-bench history --check [<alg>]";
 
 /// Set in the child process a profiler runs, so that it does not profile
 /// itself again; its value is the profiler.
@@ -35,6 +51,108 @@ struct Args {
     child_args: Vec<String>,
 }
 
+/// `key=value` of `--set` and its variants.
+fn key_value(opt: &str, kv: Option<&String>) -> Result<(String, String), String> {
+    let kv = kv.ok_or_else(|| format!("{opt} needs key=value"))?;
+    let (k, v) = kv
+        .split_once('=')
+        .ok_or_else(|| format!("{opt} needs key=value, got {kv:?}"))?;
+    if k.trim().is_empty() {
+        return Err(format!("{opt} needs a property name, got {kv:?}"));
+    }
+    Ok((k.trim().to_owned(), v.trim().to_owned()))
+}
+
+fn parse_compare(args: &[String]) -> Result<lpg_bench::compare::CompareArgs, String> {
+    let mut a = lpg_bench::compare::CompareArgs::default();
+    let mut baseline = None;
+    let mut file = None;
+    let mut it = args.iter();
+    while let Some(o) = it.next() {
+        match o.as_str() {
+            "--baseline" => {
+                baseline = Some(it.next().ok_or("--baseline needs <rev|path>")?.clone())
+            }
+            "--candidate" => {
+                a.candidate = Some(it.next().ok_or("--candidate needs <rev|path>")?.clone());
+            }
+            "--iterations" => {
+                let n = it.next().ok_or("--iterations needs N")?;
+                a.iterations = Some(n.parse().map_err(|e| format!("--iterations {n:?}: {e}"))?);
+            }
+            "--set" => a.sets.push(key_value(o, it.next())?),
+            "--baseline-set" => a.baseline_sets.push(key_value(o, it.next())?),
+            "--candidate-set" => a.candidate_sets.push(key_value(o, it.next())?),
+            "--cold" => a.cold = true,
+            x if x.starts_with("--") => return Err(format!("unknown option {x:?}\n{USAGE}")),
+            f => {
+                if file.is_some() {
+                    return Err(format!("one algorithm file only\n{USAGE}"));
+                }
+                file = Some(PathBuf::from(f));
+            }
+        }
+    }
+    a.baseline = baseline.ok_or_else(|| format!("compare needs --baseline\n{USAGE}"))?;
+    a.file = file.ok_or_else(|| format!("no algorithm file\n{USAGE}"))?;
+    Ok(a)
+}
+
+struct HistoryArgs {
+    alg: Option<String>,
+    task: Option<String>,
+    metric: lpg_bench::competition::Metric,
+    check: bool,
+}
+
+fn parse_history(args: &[String]) -> Result<HistoryArgs, String> {
+    let mut h = HistoryArgs {
+        alg: None,
+        task: None,
+        metric: lpg_bench::competition::Metric::Time,
+        check: false,
+    };
+    let mut it = args.iter();
+    while let Some(o) = it.next() {
+        match o.as_str() {
+            "--task" => h.task = Some(it.next().ok_or("--task needs T")?.clone()),
+            "--metric" => {
+                let m = it.next().ok_or("--metric needs M")?;
+                h.metric = lpg_bench::competition::Metric::parse(m).ok_or_else(|| {
+                    format!(
+                        "unknown metric {m:?}; metrics: {}",
+                        lpg_bench::competition::Metric::ALL
+                            .iter()
+                            .map(|m| m.name())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                })?;
+            }
+            "--check" => h.check = true,
+            x if x.starts_with("--") => return Err(format!("unknown option {x:?}\n{USAGE}")),
+            a => {
+                if h.alg.is_some() {
+                    return Err(format!("one algorithm only\n{USAGE}"));
+                }
+                // The records name the algorithm by its file name.
+                h.alg = Some(
+                    Path::new(a)
+                        .file_name()
+                        .map_or_else(|| a.to_owned(), |n| n.to_string_lossy().into_owned()),
+                );
+            }
+        }
+    }
+    if !h.check && h.alg.is_none() {
+        return Err(format!("history needs <alg> or --check\n{USAGE}"));
+    }
+    if h.check && (h.task.is_some() || h.metric != lpg_bench::competition::Metric::Time) {
+        return Err(format!("--check takes no --task or --metric\n{USAGE}"));
+    }
+    Ok(h)
+}
+
 fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut it = args.iter();
     match it.next().map(String::as_str) {
@@ -49,16 +167,10 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--set" => {
-                let kv = it.next().ok_or("--set needs key=value")?;
-                let (k, v) = kv
-                    .split_once('=')
-                    .ok_or_else(|| format!("--set needs key=value, got {kv:?}"))?;
-                if k.trim().is_empty() {
-                    return Err(format!("--set needs a property name, got {kv:?}"));
-                }
-                sets.push((k.trim().to_owned(), v.trim().to_owned()));
+                let kv = it.next();
+                sets.push(key_value("--set", kv)?);
                 child_args.push("--set".to_owned());
-                child_args.push(kv.clone());
+                child_args.push(kv.cloned().unwrap_or_default());
             }
             "--profile" => {
                 let p = it.next().ok_or("--profile needs cpu or heap")?;
@@ -105,28 +217,6 @@ fn results_root() -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
-/// The UTC date and time of `secs` since the epoch, `YYYYMMDDTHHMMSSZ`
-/// (Howard Hinnant's `civil_from_days`).
-fn utc_stamp(secs: u64) -> String {
-    let days = i64::try_from(secs / 86_400).unwrap_or(0);
-    let rem = secs % 86_400;
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z",
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60
-    )
-}
-
 fn run_id(file: &Path, seed: u64) -> String {
     if let Ok(id) = std::env::var(RUN_ID)
         && !id.is_empty()
@@ -139,7 +229,11 @@ fn run_id(file: &Path, seed: u64) -> String {
     let stem = file
         .file_stem()
         .map_or_else(|| "alg".to_owned(), |s| s.to_string_lossy().into_owned());
-    format!("{}-{stem}-{}", utc_stamp(secs), seeds::format_seed(seed))
+    format!(
+        "{}-{stem}-{}",
+        lpg_bench::results::utc_stamp(secs),
+        seeds::format_seed(seed)
+    )
 }
 
 /// Runs this binary again under `profiler`, then post-processes its
@@ -178,8 +272,96 @@ fn profiled(
     Ok(())
 }
 
+/// Appends the history record of the run whose results file is `path`
+/// (rmp #123), unless the run is a competitor process of a comparison.
+fn append_run_history(root: &Path, path: &Path) -> Result<(), String> {
+    if std::env::var_os(lpg_bench::compare::COMPETITOR_ENV).is_some() {
+        return Ok(());
+    }
+    let lines = lpg_bench::results::read(path)?;
+    let record = lpg_bench::history::run_record(&lines)?;
+    let h = lpg_bench::history::append(root, &[record])?;
+    println!("history: {}", h.display());
+    Ok(())
+}
+
+fn compare_main(argv: &[String]) -> Result<(), (u8, String)> {
+    let args = parse_compare(argv).map_err(|e| (2, e))?;
+    let fail = |e: String| (1u8, e);
+    let root = results_root().map_err(fail)?;
+    match lpg_bench::compare::compare(&args, &root) {
+        Ok(outcome) => {
+            let records = lpg_bench::history::compare_records(&outcome);
+            let h = lpg_bench::history::append(&root, &records).map_err(fail)?;
+            println!("report: {}", outcome.dir.join("compare.txt").display());
+            println!("history: {}", h.display());
+            Ok(())
+        }
+        Err(e) => {
+            let text = std::fs::read_to_string(&args.file).unwrap_or_default();
+            let record = lpg_bench::history::failed_compare_record(
+                &args.file.display().to_string(),
+                &text,
+                &e,
+            );
+            let h = lpg_bench::history::append(&root, &[record]).map_err(fail)?;
+            println!("history: {}", h.display());
+            Err(fail(e))
+        }
+    }
+}
+
+/// `tools/lpg-bench/known-changes.tsv` of the harness source tree.
+fn known_changes() -> Result<Vec<lpg_bench::history::KnownChange>, String> {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("known-changes.tsv");
+    match std::fs::read_to_string(&p) {
+        Ok(t) => {
+            lpg_bench::history::parse_known_changes(&t).map_err(|e| format!("{}: {e}", p.display()))
+        }
+        Err(e) => {
+            println!(
+                "known changes: {} unreadable ({e}); no annotations",
+                p.display()
+            );
+            Ok(Vec::new())
+        }
+    }
+}
+
+fn history_main(argv: &[String]) -> Result<(), (u8, String)> {
+    let args = parse_history(argv).map_err(|e| (2, e))?;
+    let fail = |e: String| (1u8, e);
+    let root = results_root().map_err(fail)?;
+    let records = lpg_bench::history::load(&root).map_err(fail)?;
+    if args.check {
+        print!(
+            "{}",
+            lpg_bench::history::check(&records, args.alg.as_deref())
+        );
+        return Ok(());
+    }
+    let alg = args.alg.unwrap_or_default();
+    let known = known_changes().map_err(fail)?;
+    let t = lpg_bench::history::trend(&records, &alg, args.task.as_deref(), args.metric);
+    print!("{}", lpg_bench::history::trend_text(&t, &alg, &known));
+    let page = root.join(format!(
+        "history-{}-{}.html",
+        alg.trim_end_matches(".alg"),
+        args.metric.name()
+    ));
+    std::fs::write(&page, lpg_bench::history::html(&t, &alg, &known))
+        .map_err(|e| fail(format!("write {}: {e}", page.display())))?;
+    println!("page: {}", page.display());
+    Ok(())
+}
+
 fn real_main() -> Result<(), (u8, String)> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
+    match argv.first().map(String::as_str) {
+        Some("compare") => return compare_main(&argv[1..]),
+        Some("history") => return history_main(&argv[1..]),
+        _ => {}
+    }
     let args = parse_args(&argv).map_err(|e| (2, e))?;
     let fail = |e: String| (1u8, e);
     let work_dir = std::env::var_os("LPG_BENCH_WORK_DIR")
@@ -258,7 +440,7 @@ fn real_main() -> Result<(), (u8, String)> {
             let end = json!({ "type": "end", "outcome": "completed", "records": records });
             let path = lpg_bench::results::write(&dir, run, &header, &end).map_err(fail)?;
             println!("results: {}", path.display());
-            Ok(())
+            append_run_history(&root, &path).map_err(fail)
         }
         Err(e) => {
             // Wrong results void the figures (Reporting honesty, rule 5):
@@ -270,6 +452,7 @@ fn real_main() -> Result<(), (u8, String)> {
             let text = format!("{header}\n{end}\n");
             std::fs::write(&path, text)
                 .map_err(|x| fail(format!("write {}: {x}", path.display())))?;
+            append_run_history(&root, &path).map_err(fail)?;
             Err(fail(format!("{e} (results: {})", path.display())))
         }
     }

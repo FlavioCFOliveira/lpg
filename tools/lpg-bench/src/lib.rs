@@ -19,13 +19,19 @@
 //! * [`env`](mod@env), [`profile`]: the fingerprint, noise warnings, affinity,
 //!   samplers and profilers.
 //! * [`feeds`]: graph sources, element and query makers.
+//! * [`competition`], [`compare`]: the competition runner's statistics and
+//!   report, and `lpg-bench compare` (builds, process iterations).
+//! * [`history`]: `history.jsonl`, the trend report and `history --check`.
 
 pub mod alg;
+pub mod compare;
+pub mod competition;
 pub mod config;
 pub mod control;
 pub mod env;
 pub(crate) mod exec;
 pub mod feeds;
+pub mod history;
 pub mod probes;
 pub mod profile;
 pub mod report;
