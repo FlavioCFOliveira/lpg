@@ -1,0 +1,233 @@
+//! `/proc/self/status`, `/proc/self/io` and `/proc/self/task/*/stat`
+//! (TS-30 Benchmark framework, Measurement model; rmp #115). The parsers
+//! are pure functions of the file text; the readers fill a stack buffer,
+//! so that a probe inside a measured interval allocates nothing.
+
+use std::io::Read as _;
+use std::path::Path;
+
+/// Reads `path` into `buf` and returns the text read.
+fn read_into<'b>(path: &str, buf: &'b mut [u8]) -> Result<&'b str, String> {
+    let mut f = std::fs::File::open(path).map_err(|e| format!("open {path}: {e}"))?;
+    let mut n = 0;
+    loop {
+        if n == buf.len() {
+            return Err(format!(
+                "{path} is larger than the {}-byte probe buffer",
+                buf.len()
+            ));
+        }
+        let k = f
+            .read(&mut buf[n..])
+            .map_err(|e| format!("read {path}: {e}"))?;
+        if k == 0 {
+            break;
+        }
+        n += k;
+    }
+    std::str::from_utf8(&buf[..n]).map_err(|e| format!("{path}: {e}"))
+}
+
+/// `VmRSS` and `VmHWM`, in KiB.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Memory {
+    /// Resident set size.
+    pub rss_kib: u64,
+    /// Peak resident set size of the process.
+    pub hwm_kib: u64,
+}
+
+/// Parses `/proc/self/status`.
+///
+/// # Errors
+///
+/// A missing or malformed `VmRSS` or `VmHWM` line.
+pub fn parse_status(text: &str) -> Result<Memory, String> {
+    let field = |name: &str| -> Result<u64, String> {
+        let line = text
+            .lines()
+            .find_map(|l| l.strip_prefix(name))
+            .ok_or_else(|| format!("/proc/self/status has no {name} line"))?;
+        let v = line.trim().trim_end_matches("kB").trim();
+        v.parse()
+            .map_err(|e| format!("/proc/self/status {name} {v:?}: {e}"))
+    };
+    Ok(Memory {
+        rss_kib: field("VmRSS:")?,
+        hwm_kib: field("VmHWM:")?,
+    })
+}
+
+/// Reads `/proc/self/status`.
+///
+/// # Errors
+///
+/// The file cannot be read or parsed.
+pub fn memory() -> Result<Memory, String> {
+    let mut buf = [0u8; 8192];
+    parse_status(read_into("/proc/self/status", &mut buf)?)
+}
+
+/// The counters of `/proc/self/io` (Linux `Documentation/filesystems/
+/// proc.rst` § 3.3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Io {
+    /// Bytes passed to `read` and `pread`, cached or not.
+    pub rchar: u64,
+    /// Bytes passed to `write` and `pwrite`.
+    pub wchar: u64,
+    /// Read system calls.
+    pub syscr: u64,
+    /// Write system calls.
+    pub syscw: u64,
+    /// Bytes fetched from the storage layer.
+    pub read_bytes: u64,
+    /// Bytes sent to the storage layer.
+    pub write_bytes: u64,
+}
+
+impl Io {
+    /// `self - before`.
+    #[must_use]
+    pub fn since(&self, before: &Io) -> Io {
+        Io {
+            rchar: self.rchar.wrapping_sub(before.rchar),
+            wchar: self.wchar.wrapping_sub(before.wchar),
+            syscr: self.syscr.wrapping_sub(before.syscr),
+            syscw: self.syscw.wrapping_sub(before.syscw),
+            read_bytes: self.read_bytes.wrapping_sub(before.read_bytes),
+            write_bytes: self.write_bytes.wrapping_sub(before.write_bytes),
+        }
+    }
+
+    /// Adds `o`.
+    pub fn add(&mut self, o: &Io) {
+        self.rchar += o.rchar;
+        self.wchar += o.wchar;
+        self.syscr += o.syscr;
+        self.syscw += o.syscw;
+        self.read_bytes += o.read_bytes;
+        self.write_bytes += o.write_bytes;
+    }
+}
+
+/// Parses `/proc/self/io`.
+///
+/// # Errors
+///
+/// A missing or malformed field.
+pub fn parse_io(text: &str) -> Result<Io, String> {
+    let field = |name: &str| -> Result<u64, String> {
+        let v = text
+            .lines()
+            .find_map(|l| l.strip_prefix(name).and_then(|r| r.strip_prefix(':')))
+            .ok_or_else(|| format!("/proc/self/io has no {name} line"))?
+            .trim();
+        v.parse()
+            .map_err(|e| format!("/proc/self/io {name} {v:?}: {e}"))
+    };
+    Ok(Io {
+        rchar: field("rchar")?,
+        wchar: field("wchar")?,
+        syscr: field("syscr")?,
+        syscw: field("syscw")?,
+        read_bytes: field("read_bytes")?,
+        write_bytes: field("write_bytes")?,
+    })
+}
+
+/// Reads `/proc/self/io`.
+///
+/// # Errors
+///
+/// The file cannot be read or parsed.
+pub fn io() -> Result<Io, String> {
+    let mut buf = [0u8; 1024];
+    parse_io(read_into("/proc/self/io", &mut buf)?)
+}
+
+/// The CPU of one thread, in clock ticks (`/proc/self/task/<tid>/stat`
+/// fields 14 and 15, `proc(5)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadCpu {
+    /// The thread id.
+    pub tid: u32,
+    /// Its `comm` name.
+    pub name: String,
+    /// User time, ticks.
+    pub utime: u64,
+    /// System time, ticks.
+    pub stime: u64,
+}
+
+/// Parses one `stat` line: the name is between the first `(` and the last
+/// `)`, since it may hold spaces and parentheses.
+///
+/// # Errors
+///
+/// A malformed line.
+pub fn parse_thread_stat(text: &str) -> Result<ThreadCpu, String> {
+    let open = text.find('(').ok_or("stat: no `(`")?;
+    let close = text.rfind(')').ok_or("stat: no `)`")?;
+    let tid = text[..open]
+        .trim()
+        .parse()
+        .map_err(|e| format!("stat pid: {e}"))?;
+    let name = text[open + 1..close].to_owned();
+    // After `)`: field 3 (state) is the first; utime is field 14.
+    let rest: Vec<&str> = text[close + 1..].split_whitespace().collect();
+    let get = |field: usize| -> Result<u64, String> {
+        rest.get(field - 3)
+            .ok_or_else(|| format!("stat: no field {field}"))?
+            .parse()
+            .map_err(|e| format!("stat field {field}: {e}"))
+    };
+    Ok(ThreadCpu {
+        tid,
+        name,
+        utime: get(14)?,
+        stime: get(15)?,
+    })
+}
+
+/// The CPU of every thread of the process. A thread that exits while the
+/// directory is read is skipped.
+///
+/// # Errors
+///
+/// `/proc/self/task` cannot be listed.
+pub fn threads() -> Result<Vec<ThreadCpu>, String> {
+    let dir = Path::new("/proc/self/task");
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).map_err(|e| format!("list /proc/self/task: {e}"))? {
+        let Ok(e) = e else { continue };
+        let Ok(text) = std::fs::read_to_string(e.path().join("stat")) else {
+            continue;
+        };
+        out.push(parse_thread_stat(&text)?);
+    }
+    out.sort_by_key(|t| t.tid);
+    Ok(out)
+}
+
+/// The CPU each thread name used between `before` and `after`, in ticks,
+/// summed over the threads of that name; threads created in between count
+/// from zero.
+#[must_use]
+pub fn thread_delta(before: &[ThreadCpu], after: &[ThreadCpu]) -> Vec<(String, u64, u64)> {
+    let mut by_name: std::collections::BTreeMap<String, (u64, u64)> = Default::default();
+    for a in after {
+        let (bu, bs) = before
+            .iter()
+            .find(|b| b.tid == a.tid)
+            .map_or((0, 0), |b| (b.utime, b.stime));
+        let e = by_name.entry(a.name.clone()).or_default();
+        e.0 += a.utime.saturating_sub(bu);
+        e.1 += a.stime.saturating_sub(bs);
+    }
+    by_name
+        .into_iter()
+        .filter(|(_, (u, s))| u + s > 0)
+        .map(|(n, (u, s))| (n, u, s))
+        .collect()
+}

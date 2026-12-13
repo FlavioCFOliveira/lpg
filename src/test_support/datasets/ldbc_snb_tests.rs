@@ -46,7 +46,7 @@ use super::ldbc_snb::{
     On, OpType, REFUSE_UPDATES, SnbConverter, Status, extract_member, extract_tar_zst, gql,
     is_graph_file, params_of, replay, run_read, status,
 };
-use super::prepare::Converter as _;
+use super::prepare::{Converter as _, publish_bench_manifest};
 use super::{check_equivalence, prepare};
 use crate::test_support::algo::rows;
 use crate::test_support::env::Suppress;
@@ -610,6 +610,8 @@ fn ldbc_snb(ctx: &mut TestContext, tier: Tier) {
             .unwrap_or_else(|e| panic!("extract the validation file: {e}"))
     });
     let p = prepare(&cache, &SnbConverter, &sources).unwrap_or_else(|e| panic!("prepare: {e}"));
+    publish_bench_manifest(&cache, "snb", tier.name(), &p, vpath.as_deref())
+        .unwrap_or_else(|e| panic!("the benchmark manifest: {e}"));
     let tables: Vec<String> = SnbConverter.tables().into_iter().map(|t| t.name).collect();
 
     let k = ctx.env().ingest_sessions;

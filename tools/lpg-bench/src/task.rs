@@ -1,0 +1,215 @@
+//! The task contract and the registry (TS-30 Benchmark framework, Task
+//! contract; rmp #114).
+//!
+//! Ported from Apache Lucene `lucene/benchmark/src/java/org/apache/lucene/
+//! benchmark/byTask/tasks/PerfTask.java` @ `3d903e3` (Apache-2.0, Copyright
+//! The Apache Software Foundation): `setup` and `tear_down` are not
+//! measured; `do_logic` is measured and returns its record count
+//! (`runAndMaybeStats`, `:129`). Lucene finds a task class by reflection
+//! (`<Name>Task`); here tasks are registered by name, and the name is the
+//! command in the file. Later blocks (#119, #120, #192) register their
+//! tasks in the same [`Registry`].
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use rand::rngs::ChaCha8Rng;
+
+use crate::run::PerfRunData;
+
+/// Why a task did not complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskError {
+    /// A source is exhausted (Lucene `NoMoreDataException`): ends `: *`.
+    NoMoreData,
+    /// The task failed; recorded in the report and the run continues
+    /// (Reporting honesty, rule 2).
+    Failed(String),
+    /// lpg refused the task (51N72, 51N73); recorded, the run continues.
+    Refused(String),
+    /// The task ran past its time limit; recorded, the run continues.
+    TimedOut(String),
+    /// The run cannot continue: a wrong or unstable result (Reporting
+    /// honesty, rule 5), a missing input or a malformed task.
+    Fatal(String),
+}
+
+impl fmt::Display for TaskError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TaskError::NoMoreData => f.write_str("no more data"),
+            TaskError::Failed(m) => write!(f, "failed: {m}"),
+            TaskError::Refused(m) => write!(f, "refused: {m}"),
+            TaskError::TimedOut(m) => write!(f, "timed out: {m}"),
+            TaskError::Fatal(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for TaskError {}
+
+/// What a task sees while it runs.
+pub struct TaskCtx<'a> {
+    /// The run context.
+    pub run: &'a PerfRunData,
+    /// This thread's generator: one `ChaCha8Rng` stream per thread
+    /// (Feeds, Seeds).
+    pub rng: &'a mut ChaCha8Rng,
+    /// The thread path (`0` is the main thread; `0.2.1` the second clone
+    /// of the third execution of a parallel sequence, and so on).
+    pub thread: &'a str,
+    pub(crate) stop: &'a AtomicBool,
+}
+
+impl TaskCtx<'_> {
+    /// Whether the task was asked to stop (Lucene `stopNow`): a long task
+    /// checks it between units of work.
+    #[must_use]
+    pub fn stop_requested(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+}
+
+/// A task of an algorithm.
+pub trait PerfTask: Send {
+    /// Unmeasured preparation, before each run.
+    ///
+    /// # Errors
+    ///
+    /// As [`PerfTask::do_logic`].
+    fn setup(&mut self, ctx: &mut TaskCtx<'_>) -> Result<(), TaskError> {
+        let _ = ctx;
+        Ok(())
+    }
+
+    /// The measured work; returns its record count.
+    ///
+    /// # Errors
+    ///
+    /// [`TaskError`].
+    fn do_logic(&mut self, ctx: &mut TaskCtx<'_>) -> Result<u64, TaskError>;
+
+    /// Unmeasured clean-up, after each run.
+    ///
+    /// # Errors
+    ///
+    /// As [`PerfTask::do_logic`].
+    fn tear_down(&mut self, ctx: &mut TaskCtx<'_>) -> Result<(), TaskError> {
+        let _ = ctx;
+        Ok(())
+    }
+
+    /// A copy for another thread of a parallel sequence (Lucene `clone`).
+    fn clone_task(&self) -> Box<dyn PerfTask>;
+
+    /// Whether the run records no statistics (Lucene
+    /// `shouldNotRecordStats`: report and some control tasks).
+    fn should_not_record_stats(&self) -> bool {
+        false
+    }
+
+    /// Whether the start is never logged (Lucene `shouldNeverLogAtStart`).
+    fn should_never_log_at_start(&self) -> bool {
+        false
+    }
+
+    /// Whether this is `ResetInputs`, which clears the exhaustion of the
+    /// sequence that runs it (`TaskSequence.updateExhausted`).
+    fn resets_inputs(&self) -> bool {
+        false
+    }
+
+    /// The progress message every `log.step` runs (Lucene
+    /// `getLogMessage`).
+    fn log_message(&self, runs: u64) -> String {
+        format!("processed {runs} records")
+    }
+}
+
+/// A task as the file names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskSpec {
+    /// The command.
+    pub name: String,
+    /// `Task(params)`.
+    pub params: Option<String>,
+    /// The prefix of the prefix report tasks.
+    pub prefix: Option<String>,
+    /// The file line.
+    pub line: usize,
+}
+
+/// Makes a task from its spec; an error names what is wrong with it
+/// (parameters it does not accept, for example).
+pub type Factory = Arc<dyn Fn(&TaskSpec) -> Result<Box<dyn PerfTask>, String> + Send + Sync>;
+
+/// The tasks by name.
+#[derive(Clone, Default)]
+pub struct Registry {
+    factories: BTreeMap<String, Factory>,
+}
+
+impl Registry {
+    /// An empty registry.
+    #[must_use]
+    pub fn empty() -> Registry {
+        Registry::default()
+    }
+
+    /// The built-in tasks: the control tasks (#114) and the report tasks
+    /// (#116).
+    #[must_use]
+    pub fn builtin() -> Registry {
+        let mut r = Registry::empty();
+        crate::control::register(&mut r);
+        crate::report::register(&mut r);
+        r
+    }
+
+    /// Registers `factory` under `name`, replacing any task of that name.
+    pub fn register(
+        &mut self,
+        name: &str,
+        factory: impl Fn(&TaskSpec) -> Result<Box<dyn PerfTask>, String> + Send + Sync + 'static,
+    ) {
+        self.factories.insert(name.to_owned(), Arc::new(factory));
+    }
+
+    /// The task names, sorted.
+    #[must_use]
+    pub fn names(&self) -> Vec<&str> {
+        self.factories.keys().map(String::as_str).collect()
+    }
+
+    /// Makes the task of `spec`.
+    ///
+    /// # Errors
+    ///
+    /// An unknown name, or the factory's error, with the file line.
+    pub fn make(&self, spec: &TaskSpec) -> Result<Box<dyn PerfTask>, String> {
+        let f = self.factories.get(&spec.name).ok_or_else(|| {
+            format!(
+                "line {}: unknown task {:?}; known tasks: {}",
+                spec.line,
+                spec.name,
+                self.names().join(", ")
+            )
+        })?;
+        f(spec).map_err(|e| format!("line {}: {}: {e}", spec.line, spec.name))
+    }
+}
+
+/// Fails for a task that takes no parameters but was given some (Lucene
+/// `PerfTask.setParams`: "does not support command line parameters").
+///
+/// # Errors
+///
+/// When `spec` has parameters.
+pub fn no_params(spec: &TaskSpec) -> Result<(), String> {
+    match &spec.params {
+        Some(p) => Err(format!("does not support parameters, got ({p})")),
+        None => Ok(()),
+    }
+}

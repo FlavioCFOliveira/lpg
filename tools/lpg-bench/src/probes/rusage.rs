@@ -1,0 +1,65 @@
+//! `getrusage(RUSAGE_SELF)`: the process's user and system CPU, faults and
+//! context switches (TS-30 Benchmark framework, Measurement model;
+//! DECISION 1571 on rmp #113: the CPU of a task is the whole process's).
+
+use nix::sys::resource::{UsageWho, getrusage};
+
+/// One reading.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Rusage {
+    /// User CPU, µs.
+    pub user_us: i64,
+    /// System CPU, µs.
+    pub sys_us: i64,
+    /// Minor faults.
+    pub minflt: i64,
+    /// Major faults.
+    pub majflt: i64,
+    /// Voluntary context switches.
+    pub nvcsw: i64,
+    /// Involuntary context switches.
+    pub nivcsw: i64,
+}
+
+impl Rusage {
+    /// `self - before`.
+    #[must_use]
+    pub fn since(&self, b: &Rusage) -> Rusage {
+        Rusage {
+            user_us: self.user_us - b.user_us,
+            sys_us: self.sys_us - b.sys_us,
+            minflt: self.minflt - b.minflt,
+            majflt: self.majflt - b.majflt,
+            nvcsw: self.nvcsw - b.nvcsw,
+            nivcsw: self.nivcsw - b.nivcsw,
+        }
+    }
+
+    /// Adds `o`.
+    pub fn add(&mut self, o: &Rusage) {
+        self.user_us += o.user_us;
+        self.sys_us += o.sys_us;
+        self.minflt += o.minflt;
+        self.majflt += o.majflt;
+        self.nvcsw += o.nvcsw;
+        self.nivcsw += o.nivcsw;
+    }
+}
+
+/// Reads `getrusage(RUSAGE_SELF)`.
+///
+/// # Errors
+///
+/// The system call's error.
+pub fn read() -> Result<Rusage, String> {
+    let u = getrusage(UsageWho::RUSAGE_SELF).map_err(|e| format!("getrusage: {e}"))?;
+    let us = |t: nix::sys::time::TimeVal| t.tv_sec() * 1_000_000 + t.tv_usec();
+    Ok(Rusage {
+        user_us: us(u.user_time()),
+        sys_us: us(u.system_time()),
+        minflt: u.minor_page_faults(),
+        majflt: u.major_page_faults(),
+        nvcsw: u.voluntary_context_switches(),
+        nivcsw: u.involuntary_context_switches(),
+    })
+}

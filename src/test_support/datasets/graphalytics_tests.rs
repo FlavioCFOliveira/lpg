@@ -36,6 +36,7 @@ use super::graphalytics::{
 };
 use super::ingest::{ParallelOptions, space_used};
 use super::ldbc_snb::extract_tar_zst;
+use super::prepare::publish_bench_manifest;
 use super::{check_equivalence, prepare};
 use crate::test_support::env::Suppress;
 use crate::test_support::lpg_test;
@@ -149,6 +150,8 @@ fn graphalytics(ctx: &mut TestContext, tier: Tier) {
             weighted: props.weighted,
         };
         let p = prepare(&cache, &conv, &sources).unwrap_or_else(|e| panic!("{name}: prepare: {e}"));
+        publish_bench_manifest(&cache, "graphalytics", &name, &p, None)
+            .unwrap_or_else(|e| panic!("{name}: the benchmark manifest: {e}"));
         let work = tempfile::Builder::new()
             .prefix("lpg-graphalytics-")
             .tempdir_in(ctx.dataset_dir(tier))

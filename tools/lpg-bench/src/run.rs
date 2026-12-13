@@ -1,0 +1,272 @@
+//! The run context (TS-30 Benchmark framework, Task contract; rmp #114),
+//! as Apache Lucene's `lucene/benchmark/src/java/org/apache/lucene/
+//! benchmark/byTask/PerfRunData.java` @ `3d903e3` (Apache-2.0): the
+//! configuration, the round, the points, the root seed, the work
+//! directory, the open database and sessions, and the sources. It is
+//! shared by every thread of the run, so each mutable part sits behind its
+//! own lock.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use rand::rngs::ChaCha8Rng;
+
+use crate::config::Config;
+use crate::env::Environment;
+use crate::feeds::Sources;
+use crate::probes::calibrate::Calibration;
+use crate::probes::hw::HwCounters;
+use crate::probes::storage::CountingStorage;
+use crate::probes::{Probes, mono_ns};
+use crate::seeds;
+use crate::stats::Points;
+
+/// What a run needs besides its configuration.
+#[derive(Debug, Clone)]
+pub struct RunOptions {
+    /// The root seed.
+    pub seed: u64,
+    /// `LPG_BENCH_WORK_DIR`: the directory of the run's database files.
+    pub work_dir: Option<PathBuf>,
+    /// The directory relative paths of the algorithm are read from (task
+    /// files): the algorithm file's directory.
+    pub base_dir: PathBuf,
+    /// `LPG_DATASETS_DIR`.
+    pub datasets_dir: PathBuf,
+    /// Whether to print nothing (tests).
+    pub quiet: bool,
+}
+
+impl RunOptions {
+    /// Options with `seed`, no work directory, the current directory as
+    /// base, and the default dataset cache.
+    #[must_use]
+    pub fn new(seed: u64) -> RunOptions {
+        RunOptions {
+            seed,
+            work_dir: None,
+            base_dir: PathBuf::from("."),
+            datasets_dir: crate::feeds::datasets_dir(),
+            quiet: false,
+        }
+    }
+}
+
+/// The run context.
+pub struct PerfRunData {
+    config: RwLock<Config>,
+    points: Mutex<Points>,
+    seed: u64,
+    work_dir: Option<PathBuf>,
+    base_dir: PathBuf,
+    datasets_dir: PathBuf,
+    start_mono: u64,
+    runtime: tokio::runtime::Runtime,
+    database: Mutex<Option<lpg::Database>>,
+    sessions: Mutex<Vec<lpg::Session>>,
+    sources: Mutex<Sources>,
+    probes: Probes,
+    calibration: Calibration,
+    environment: Environment,
+    reports: Mutex<Vec<serde_json::Value>>,
+    quiet: bool,
+    /// Framework threads running (parallel clones and background tasks).
+    pub(crate) live_workers: AtomicU64,
+    /// Framework threads started since the run began.
+    pub(crate) started_workers: AtomicU64,
+}
+
+impl PerfRunData {
+    /// Builds the context: applies `cpu.affinity` to the calling thread,
+    /// opens the hardware counters when `perf.counters` is on (both before
+    /// any thread is created, so that later threads inherit them), starts
+    /// the tokio runtime of lpg's async API, collects the environment
+    /// fingerprint and calibrates the probes.
+    ///
+    /// # Errors
+    ///
+    /// An invalid property, an affinity that cannot be set, or a runtime
+    /// that cannot start.
+    pub fn new(config: Config, opts: RunOptions) -> Result<PerfRunData, String> {
+        if let Some(a) = config.get_str("cpu.affinity") {
+            let cpus = crate::profile::parse_cpu_list(a)?;
+            crate::profile::set_affinity(&cpus)?;
+        }
+        let hw = if config
+            .get("perf.counters", false)
+            .map_err(|e| e.to_string())?
+        {
+            HwCounters::open()
+        } else {
+            Err("perf.counters is off".to_owned())
+        };
+        let threads = config
+            .get("probe.threads", false)
+            .map_err(|e| e.to_string())?;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .map_err(|e| format!("start the tokio runtime: {e}"))?;
+        let probes = Probes::new(hw, opts.work_dir.clone(), threads);
+        let environment =
+            Environment::collect(&crate::env::RealHost, &config, opts.work_dir.as_deref());
+        let calibration = Calibration::measure(&probes);
+        Ok(PerfRunData {
+            config: RwLock::new(config),
+            points: Mutex::new(Points::default()),
+            seed: opts.seed,
+            work_dir: opts.work_dir,
+            base_dir: opts.base_dir,
+            datasets_dir: opts.datasets_dir,
+            start_mono: mono_ns(),
+            runtime,
+            database: Mutex::new(None),
+            sessions: Mutex::new(Vec::new()),
+            sources: Mutex::new(Sources::default()),
+            probes,
+            calibration,
+            environment,
+            reports: Mutex::new(Vec::new()),
+            quiet: opts.quiet,
+            live_workers: AtomicU64::new(0),
+            started_workers: AtomicU64::new(0),
+        })
+    }
+
+    /// The configuration.
+    pub fn config(&self) -> RwLockReadGuard<'_, Config> {
+        self.config.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The configuration, for `NewRound` and `SetProp`.
+    pub fn config_mut(&self) -> RwLockWriteGuard<'_, Config> {
+        self.config.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The statistics.
+    pub fn points(&self) -> MutexGuard<'_, Points> {
+        self.points.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The root seed.
+    #[must_use]
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+
+    /// The generator of stream `label` under the root seed.
+    #[must_use]
+    pub fn stream(&self, label: &str) -> ChaCha8Rng {
+        seeds::stream(self.seed, label)
+    }
+
+    /// `LPG_BENCH_WORK_DIR`.
+    #[must_use]
+    pub fn work_dir(&self) -> Option<&Path> {
+        self.work_dir.as_deref()
+    }
+
+    /// The directory relative paths of the algorithm are read from.
+    #[must_use]
+    pub fn base_dir(&self) -> &Path {
+        &self.base_dir
+    }
+
+    /// `LPG_DATASETS_DIR`.
+    #[must_use]
+    pub fn datasets_dir(&self) -> &Path {
+        &self.datasets_dir
+    }
+
+    /// `CLOCK_MONOTONIC` when the run started, ns.
+    #[must_use]
+    pub fn start_mono(&self) -> u64 {
+        self.start_mono
+    }
+
+    /// Runs `fut` to completion on the run's runtime (lpg's API is async).
+    pub fn block_on<F: std::future::Future>(&self, fut: F) -> F::Output {
+        self.runtime.block_on(fut)
+    }
+
+    /// The open database, if any (lifecycle tasks, rmp #119).
+    pub fn database(&self) -> MutexGuard<'_, Option<lpg::Database>> {
+        self.database.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The open sessions (session tasks, rmp #120).
+    pub fn sessions(&self) -> MutexGuard<'_, Vec<lpg::Session>> {
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The sources.
+    pub fn sources(&self) -> MutexGuard<'_, Sources> {
+        self.sources.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `ResetInputs`: every source starts again from its first element.
+    pub fn reset_inputs(&self) {
+        self.sources().reset();
+    }
+
+    /// The storage a database of the run is created or opened with: lpg's
+    /// `FsStorage` behind the counting wrapper.
+    #[must_use]
+    pub fn storage(&self) -> Arc<dyn lpg::storage::Storage> {
+        Arc::new(CountingStorage::new(
+            Arc::new(lpg::storage::FsStorage),
+            self.probes.storage_counters(),
+        ))
+    }
+
+    /// The metrics sink a database of the run is given
+    /// (`Options::with_metrics`).
+    #[must_use]
+    pub fn metrics_sink(&self) -> Arc<dyn lpg::obs::MetricsSink> {
+        self.probes.metrics()
+    }
+
+    /// The probes.
+    #[must_use]
+    pub fn probes(&self) -> &Probes {
+        &self.probes
+    }
+
+    /// The calibration.
+    #[must_use]
+    pub fn calibration(&self) -> &Calibration {
+        &self.calibration
+    }
+
+    /// The environment fingerprint and its noise warnings.
+    #[must_use]
+    pub fn environment(&self) -> &Environment {
+        &self.environment
+    }
+
+    /// Keeps a report's rows for the results file.
+    pub fn push_report(&self, report: serde_json::Value) {
+        self.reports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(report);
+    }
+
+    /// The reports produced so far.
+    #[must_use]
+    pub fn reports(&self) -> Vec<serde_json::Value> {
+        self.reports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Prints `text` unless the run is quiet.
+    pub fn log(&self, text: &str) {
+        if !self.quiet {
+            println!("{text}");
+        }
+    }
+}

@@ -145,7 +145,7 @@ related:
 
       - **Algorithm files** (`B/utils/Algorithm.java`, `B/utils/Config.java`; #114).
         - Header: every line up to the last line holding `=` is a property; the rest is the algorithm. `--set key=value` overrides a property; `print.props` prints the resolved properties.
-        - **Properties by round:** `key=col:v1:v2:…` gives one value per round; `NewRound` advances the round and cycles the values; `col` becomes a report column (`B/utils/Config.java:144-167`).
+        - **Properties by round:** `key=col:v1:v2:…` gives one value per round; `NewRound` advances the round and cycles the values; `col` becomes a report column (`B/utils/Config.java:144-167`). A value is by round only when it holds at least two `:` (a column and two values or more); Lucene treats any `:` as by round, which would read `graph.source=snb:quick` as a column `snb` with one value (rmp #114 DECISION). Consequence: a by-round `graph.source` with a tier cannot be written.
         - Grammar (a malformed file fails with its line number):
 
           | Construct | Meaning |
@@ -167,12 +167,12 @@ related:
       - **Task contract** (`B/tasks/PerfTask.java:129`, `runAndMaybeStats`).
         - Trait `PerfTask`: `setup` and `tear_down` are not measured; `do_logic` is measured and returns its record count. Tasks are registered by name; the name is the command in the file. `stop_now` stops a task; exhaustion of a source ends `: *`; `log.step` and `task.max.depth.log` control progress logging.
         - Run context, as `B/PerfRunData.java`: configuration, round, points, root seed, work directory, open database and sessions, sources.
-        - **Record counting** (`B/package-info.java`, "Results record counting clarified"): a task counts 1 unless its row below states otherwise; a sequence counts 1 plus the counts of its children; `-Task` counts 0. `rec/s` is compared only between runs of the same task; across different tasks, `elapsedSec` is compared.
+        - **Record counting**, as Lucene's code and tests (coordinator DECISION on rmp #114): a task counts 1 unless its row below states otherwise; a sequence counts the sum of its children's counts and nothing for itself (`B/tasks/TaskSequence.java` `doSerialTasks`, `doParallelTasks`; `lucene/benchmark/src/test/org/apache/lucene/benchmark/byTask/TestPerfTasksLogic.java` `testDisableCounting` asserts `20 + 2n`); `-Task` counts 0. `B/package-info.java` ("Results record counting clarified") says a sequence adds its own count of 1; the code does not, and the code is followed. `rec/s` is compared only between runs of the same task; across different tasks, `elapsedSec` is compared.
       - **Tasks.**
 
         | Group | Tasks | Records | Task |
         |---|---|---|---|
-        | Control | `NewRound`, `ClearStats`, `ResetInputs`, `SetProp`, `Wait` | 1 | #114 |
+        | Control | `NewRound`, `ClearStats`, `ResetInputs`, `SetProp`, `Wait` (`NewRound`, `ClearStats` and `ResetInputs` record no statistics) | 0, as Lucene's tasks return (`B/tasks/NewRoundTask.java`, `ClearStatsTask.java`, `ResetInputsTask.java`, `SetPropTask.java`, `WaitTask.java`) | #114 |
         | Reports, not measured | `RepAll`, `RepSumByName`, `RepSumByNameRound`, `RepSelectByPref`, `RepSumByPref`, `RepSumByPrefRound`, with Lucene's selection and aggregation rules (`B/tasks/ReportTask.java`, `B/stats/TaskStats.java` `add`) | – | #116 |
         | Lifecycle | `CreateDatabase`, `OpenDatabase`, `CloseDatabase`; `ResetSystemErase` (close, delete the work directory, reset inputs); `ResetSystemSoft` (close, keep the files, reset inputs) | 1 | #119 |
         | Cold and warm | `EvictOsCache`: `posix_fadvise(POSIX_FADV_DONTNEED)` on every database file, no root, then a reopen to empty the buffer pool. `Warm`: a full scan of nodes and edges | 1 | #119 |
@@ -185,10 +185,10 @@ related:
         | Cache | `CacheSweep` (Cache diagnosis, below) | as its named task | #192 |
 
       - **Feeds** (`B/feeds/`; #118). Sources read their files in `setup`, outside the measured interval, which is the role of `B/tasks/WriteLineDocTask.java`.
-        - `GraphSource`: the converted lpg CSV files of the sprint 9 dataset harness in `LPG_DATASETS_DIR` (Test framework, Datasets, below), for Portal BASE, LDBC SNB SF0.1 and SF1, the Graphalytics small graphs, wiki-Talk, kgs and dota-league; property `graph.source=<dataset>[:tier]`. A missing dataset fails with the command that prepares it.
-        - Synthetic source: the seeded Zipf generator of `src/lab/generator.rs`, ported; node count, edge count, types and skew are properties.
+        - `GraphSource`: the converted lpg CSV files of the sprint 9 dataset harness in `LPG_DATASETS_DIR` (Test framework, Datasets, below), for Portal BASE, LDBC SNB SF0.1 and SF1, the Graphalytics small graphs, wiki-Talk, kgs and dota-league; property `graph.source=<dataset>[:tier]`: `portal-base:quick|full`, `snb:quick` (SF0.1) or `snb:monster` (SF1), `graphalytics:<graph>` (a tier holds several graphs, so the part is the graph name); the part defaults to `quick`. The sprint 9 harness is `cfg(test)`, so each dataset suite writes, after its preparation, a metadata-only manifest `LPG_DATASETS_DIR/prepared/bench/<dataset>-<part>.json` (merged directory, ID type, each table's file, kind, labels or type, header and rows; `prepare::publish_bench_manifest`), which `GraphSource` reads (rmp #118 DECISION). A missing manifest or file fails with the suite command that writes it, e.g. `LPG_DATASETS_FILTER='test(/ldbc_snb_quick_tier/)' .config/datasets-run.sh quick`.
+        - Synthetic source (`graph.source=synthetic`): the seeded Zipf generator of `src/lab/generator.rs`, ported; node count, edge count, types and skew are the properties `synthetic.*` (below). Nodes are `(:N {id})`, edge types `T0`, `T1`, ….
         - `ElementMaker`: batches of nodes and edges for write tasks (`batch.size`), `source.forever`, the exhaustion signal, `ResetInputs`.
-        - `QueryMaker`: task files `<name>.tasks` in luceneutil's form `Category: <GQL> # comment` with parameter placeholders (`U/tasks/*.tasks`, `U/src/main/perf/TaskParser.java`). Parameters come from the dataset cache (for SNB the official substitution parameters) or are sampled with a seed from the loaded graph. `tasks.per.category` and `task.repeat.count`; a static seed selects the tasks and a run seed orders them (`U/src/main/perf/LocalTaskSource.java:53, 97-115`).
+        - `QueryMaker`: task files `<name>.tasks` in luceneutil's form `Category: <GQL> # comment` with parameter placeholders (`U/tasks/*.tasks`, `U/src/main/perf/TaskParser.java`). Parameters come from the dataset cache (for SNB the official substitution parameters) or are sampled with a seed from the loaded graph. `tasks.per.category` and `task.repeat.count`; a static seed selects the tasks and a run seed orders them (`U/src/main/perf/LocalTaskSource.java:53, 97-115`). The task file is `tasks.file`; a category's parameter rows come from `tasks.params.<Category>` or `tasks.sample.<Category>` (below); every `$name` placeholder must be bound by every row of its category, or the run fails.
         - Seeds: one root seed, `LPG_BENCH_SEED`, printed in hexadecimal; one `ChaCha8Rng` stream per thread and per source. The same file and seed give the same task order and the same draws.
       - **Measurement model** (#115). One `TaskStats` per task run: start, elapsed, round, run number, parallel tasks, records, counts by time (`report.time.step.msec`) (`B/stats/TaskStats.java`, `B/stats/Points.java:55, 72`).
 
@@ -196,8 +196,8 @@ related:
         |---|---|---|
         | Elapsed | `clock_gettime(CLOCK_MONOTONIC)` (std `Instant` on Unix, by its documentation) | ns |
         | **CPU of a task**: process user + system CPU over the task interval; minor and major faults; voluntary and involuntary context switches | `getrusage(RUSAGE_SELF)`, delta over the interval | µs; count |
-        | CPU per thread, where useful | `/proc/self/task/*/stat` | clock ticks |
-        | Heap bytes allocated, frees, allocation count, peak live bytes | Counting global allocator from a crate | bytes; count |
+        | CPU per thread name, when `probe.threads` is on | `/proc/self/task/*/stat`, read outside the measured interval | clock ticks |
+        | Heap bytes allocated, bytes freed, allocation count, peak live bytes | Counting global allocator `mod-alloc` 1.1.0 (rmp #115 DECISION). The allocation count includes reallocations. The **deallocation count (`frees[#]`) is unavailable**: the crate keeps none, so reports print it unavailable with that reason (Reporting honesty, rule 3); bytes freed are exact (bytes allocated minus the change of live bytes). The peak is kept for at most 8 overlapping measurement windows; a run beyond them prints its peak unavailable | bytes; count |
         | `VmRSS`, `VmHWM` | `/proc/self/status` | KiB |
         | `rchar`, `wchar`, `syscr`, `syscw`, `read_bytes`, `write_bytes` | `/proc/self/io` | bytes; count |
         | Reads, writes, bytes, `sync_data`, `sync_dir`, per file kind (`data`, `wal`, `CONTROL`, `tmp/` spill files; [TS-05](storage.md#ts-05-files-and-pages)) | Counting `Storage` wrapper ([TS-03](interfaces.md#ts-03-storage-abstraction)) | count; bytes |
@@ -265,7 +265,7 @@ related:
         - **Fingerprint** stored with every run (`U/src/python/nightlyBench.py:130, 153`): CPU model, cores, threads, governor, boost, clock source, kernel, RAM, swap, load average before the run, `rustc -V`, cargo profile and flags, `lpg` commit with `-dirty`, file-system type and source of `LPG_BENCH_WORK_DIR` (`findmnt`), device model, and the database options of the run (`memory.cap` and the `lpg` `Options`).
         - **Noise warnings** before a run: governor not `performance`, boost on, load average above 0.5, swap in use, work directory on `tmpfs`. They are printed next to the figures they affect (Reporting honesty, rule 4).
         - **Storage rule.** The work directory is `LPG_BENCH_WORK_DIR`. I/O and durability figures are valid only on persistent storage; every report marks the I/O and durability columns of a `tmpfs` run **"tmpfs: not representative"**. `/tmp/lpgram/<run>` serves only the framework's own tests and CPU- or memory-only runs, and is deleted after each run. Both competitors of a comparison use work directories on the same file system; graph data is deleted after the run.
-        - Optional: CPU affinity of the benchmark threads (`cpu.affinity`); samplers `vmstat 1` and `pidstat` per process iteration (`U/src/python/benchUtil.py:912`, `run`); profilers `--profile cpu` (`perf record -g`, folded stacks, an `inferno-flamegraph` SVG) and `--profile heap` (a `heaptrack` recording). Tool output goes to the scratch area or `/tmp`, never to the repository. A missing tool is reported by name, with no fallback to a weaker tool (`CLAUDE.md` "Profiling tooling").
+        - Optional: CPU affinity of the benchmark threads (`cpu.affinity`); samplers `vmstat 1` and `pidstat` per process iteration, property `samplers` (`U/src/python/benchUtil.py:912`, `run`); profilers `--profile cpu` (`perf record -g`, folded stacks, an `inferno-flamegraph` SVG) and `--profile heap` (a `heaptrack` recording). Tool output goes to the scratch area or `/tmp`, never to the repository. A missing tool is reported by name, with no fallback to a weaker tool (`CLAUDE.md` "Profiling tooling").
       - **Variables.**
 
         | Variable | Default | Effect |
@@ -283,8 +283,13 @@ related:
         | `log.step` | 1 000 (Lucene, `B/tasks/PerfTask.java:46`); ≤ 0 turns it off | Progress line every N runs of a task. |
         | `task.max.depth.log` | 0 (Lucene, `B/tasks/PerfTask.java:98`) | Deepest sequence level that logs. |
         | `report.time.step.msec` | 0, off (Lucene, `B/tasks/TaskSequence.java:61`) | Counts by time. |
-        | `graph.source` | #118 | `<dataset>[:tier]` of `GraphSource`. |
-        | `batch.size` | #118 | Elements per `ElementMaker` batch. |
+        | `graph.source` | none: required by `ElementMaker` (#118) | `<dataset>[:tier]` of `GraphSource`, or `synthetic`. |
+        | `batch.size` | none: required by `ElementMaker`; no source fixes a value (#118) | Elements per `ElementMaker` batch. |
+        | `synthetic.nodes`, `synthetic.edges`, `synthetic.types`, `synthetic.skew` | none: each required by `graph.source=synthetic` (#118) | Node count (at least 2 when there are edges), edge count, edge types (at least 1) and the Zipf exponent α (0: uniform). |
+        | `tasks.file` | none: required by `QueryMaker` (#118) | The task file, relative to the algorithm file's directory. |
+        | `tasks.params.<Category>` | none (#118) | JSON Lines file in `LPG_DATASETS_DIR`, one object of parameter values per line, for the entries of that category. |
+        | `tasks.sample.<Category>` | none (#118) | GQL run on the open database at setup; each row is a parameter row, its columns the parameter names. At most one of `tasks.params.<Category>` and `tasks.sample.<Category>` per category. |
+        | `tasks.static.seed` | stream `tasks/static` of `LPG_BENCH_SEED` (#118) | Static seed of the task selection, hexadecimal; the run seed is the stream `tasks/run`. |
         | `source.forever` | true (Lucene's `content.source.forever`, `B/feeds/ContentItemsSource.java:153`) | Restart a source at its end instead of signalling exhaustion. |
         | `tasks.per.category` | 1 (luceneutil `taskCountPerCat`, `U/src/python/competition.py:455`) | Tasks drawn per category of a task file. |
         | `task.repeat.count` | 20 (luceneutil `taskRepeatCount`, `:456`) | Runs of each task in a process. |
@@ -302,7 +307,9 @@ related:
         | `concurrency`, `randomSeed`, entry keys | the entry's defaults ([TS-25](algorithms.md#ts-25-graph-algorithms)) | `Algorithm` configuration. |
         | `tx.size` | #119 | Elements per transaction of the GQL write tasks. |
         | `perf.counters` | off (#115) | Hardware counters. |
-        | `cpu.affinity` | off (#117) | CPU affinity of the benchmark threads. |
+        | `cpu.affinity` | off (#117) | CPU affinity of the benchmark threads: a CPU list such as `0-3,8`, applied to the main thread before any thread exists. |
+        | `samplers` | off (#117) | Comma list of `vmstat`, `pidstat`: their logs in the run's results directory. A missing tool fails the run, naming it. |
+        | `probe.threads` | false (#115) | CPU per thread name from `/proc/self/task/*/stat` for each task run (one file read per thread between tasks). |
         | `report.metrics` | #116 | lpg metric deltas shown as report columns. |
         | `cache.hit.low` | 0.90 (#192) | Pool hit ratio below which a task is `disk-bound` or `pool-bound`. |
         | `cache.thrash` | 0.9 (#192) | Evictions per fault from which a task is `thrashing`. |

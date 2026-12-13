@@ -1,0 +1,38 @@
+[package]
+name = "lpg-bench"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+description = "The lpg benchmark framework: .alg task benchmarks with resource probes (TS-30 Benchmark framework)"
+
+# Measurement crates are dependencies of lpg-bench only, never of lpg
+# (TS-30 Benchmark framework, Place). Each is chosen by reference study and
+# recorded as a DECISION on its rmp task (#115, #116).
+[dependencies]
+lpg = { path = "../..", features = ["bench"] }
+# The same versions and features as lpg's own dependency set.
+rand = { version = "0.10.3", features = ["chacha"] }
+serde_json = "1.0.154"
+csv = "1.4.0"
+tokio = { version = "1.53.2", default-features = false, features = ["rt", "rt-multi-thread", "time"] }
+# CLOCK_MONOTONIC as raw nanoseconds (elapsed time and task marks),
+# CPU affinity, and the signal that stops a sampler.
+rustix = { version = "1.1.5", features = ["time", "thread", "process"] }
+# getrusage(RUSAGE_SELF): rustix 1.1 has no getrusage (rmp #115 DECISION).
+nix = { version = "0.31.4", default-features = false, features = ["resource"] }
+# Process-wide counting global allocator: allocation count, bytes, live
+# bytes and a peak per measurement window (rmp #115 DECISION).
+mod-alloc = { version = "1.1.0", default-features = false, features = ["counters"] }
+# Hardware counters over perf_event_open, one counter per event with
+# `inherit` (rmp #115 DECISION).
+perf-event2 = "0.7.4"
+# Latency distributions at 3 significant digits (rmp #116 DECISION).
+hdrhistogram = { version = "7.6.0", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# Standalone: never a member of the lpg workspace.
+[workspace]

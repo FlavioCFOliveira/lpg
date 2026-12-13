@@ -51,7 +51,7 @@ use super::catalogue::{DatasetFile, Tier, cache_dir};
 use super::ingest::{ParallelOptions, run, space_used};
 use super::portal_base::{BaseConverter, t, time_order};
 use super::portal_base_oracle::{self as oracle, DAMPING, Dec, Figures, MAX_ITERATIONS, TOLERANCE};
-use super::prepare::{Prepared, Source};
+use super::prepare::{Prepared, Source, publish_bench_manifest};
 use super::{check_equivalence, prepare};
 use crate::test_support::algo::{Rule, compare, determinism_async, param, record, rows, with};
 use crate::test_support::env::Suppress;
@@ -637,6 +637,8 @@ fn portal_base(ctx: &mut TestContext, tier: Tier) {
         (p, o.join().expect("the oracle does not panic"))
     });
     let p = prepared.unwrap_or_else(|e| panic!("prepare: {e}"));
+    publish_bench_manifest(&cache, "portal-base", tier.name(), &p, None)
+        .unwrap_or_else(|e| panic!("the benchmark manifest: {e}"));
     let f = figures.unwrap_or_else(|e| panic!("the oracle: {e}"));
     assert_eq!(
         p.dropped[t::ANNOUNCES],
