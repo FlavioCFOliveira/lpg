@@ -11,9 +11,10 @@
 //! sort never holds more.
 //!
 //! - **Runs.** Records are copied into an arena with an index of their
-//!   offsets. The arena and the index double, from the 64 KiB minimum,
-//!   while the budget grants it, as PostgreSQL's `grow_memtuples` doubles
-//!   its tuple array until memory runs out (R-PG
+//!   offsets. A sort that owns its budget sizes them from its whole
+//!   reservation at the first record (rmp #184). Otherwise they double,
+//!   from the 64 KiB minimum, while the budget grants it, as PostgreSQL's
+//!   `grow_memtuples` doubles its tuple array until memory runs out (R-PG
 //!   `src/backend/utils/sort/tuplesort.c:951-1000`); a refused doubling is
 //!   halved down to 128 KiB before the sort gives up growing. While a
 //!   buffer moves to its larger allocation, the old one is still held, so
@@ -158,6 +159,9 @@ pub(crate) struct Sorter {
     /// Bytes the arena, the index and the writer's buffer are sized from
     /// ([`split`]); below `granted` by the moves' share once they grew.
     memory: u64,
+    /// Bytes the buffers are first sized from: the whole reservation of a
+    /// sort that owns one, else [`MIN_MEMORY`] (rmp #184).
+    first: u64,
     arena: Vec<u8>,
     index: Vec<usize>,
     out: Vec<u8>,
@@ -224,7 +228,9 @@ impl Sorter {
         }
         usize::try_from(memory).map_err(|_| Error::InvalidArgument("sort memory"))?;
         let own = Fixed::reserve(pool, memory)?;
-        Ok(Sorter::with_dir(dir, MAX_KEY, Some(own)))
+        let mut s = Sorter::with_dir(dir, MAX_KEY, Some(own));
+        s.first = memory;
+        Ok(s)
     }
 
     fn with_dir(dir: SpillDir, max_key: usize, own: Option<Fixed>) -> Sorter {
@@ -234,6 +240,7 @@ impl Sorter {
             own,
             granted: 0,
             memory: 0,
+            first: MIN_MEMORY,
             arena: Vec::new(),
             index: Vec::new(),
             out: Vec::new(),
@@ -338,13 +345,25 @@ impl Sorter {
         while !self.fits(len) {
             let g = self.memory as usize;
             if g < MIN_MEMORY as usize {
-                // The minimum: a refusal fails the sort.
-                let need = self.charge_for(MIN_MEMORY as usize);
+                // The first sizing: the minimum, whose refusal fails the
+                // sort, or the whole reservation of a sort that owns one.
+                // PERF: sizing an owned sort from its whole reservation at
+                // once, as DuckDB sizes a run from its reservation
+                // (`maximum_run_size`, R-DUCKDB @ `7d751a9`
+                // `src/common/sort/sort.cpp:171`), makes its runs fill the
+                // budget: grown by doubling, each move was charged for the
+                // old buffers beside the new ones, so the buffers of a
+                // 128 KiB to 1 MiB reservation stopped at half of it and
+                // a run held a third of it in records (rmp #184).
+                // PostgreSQL's `grow_memtuples` ends its doubling with one
+                // last increase for the same reason (`tuplesort.c:948-952`).
+                let first = self.first as usize;
+                let need = self.charge_for(first);
                 if need > 0 {
                     grow(b, need)?;
                     self.granted += need;
                 }
-                self.resize(MIN_MEMORY as usize);
+                self.resize(first);
                 continue;
             }
             let mut target = 2 * g;

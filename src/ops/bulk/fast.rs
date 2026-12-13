@@ -65,10 +65,13 @@ use crate::tx::Isolation;
 use crate::tx::lock::{Mode, Resource};
 use crate::types::record;
 
-/// The memory of each sort of a load: a sixty-fourth of the cap, between
-/// 64 KiB and 16 MiB (TS-08). A load runs several sorts at once.
+/// The memory of each sort of a load: a sixteenth of the cap, as an index
+/// build's sort and Q_op (TS-08 Quotas), between 64 KiB and 16 MiB. A load
+/// holds up to six sorts at once, three eighths of the cap, more only for
+/// a merge's buffers of a record longer than its budget allows (rmp #184;
+/// a sixty-fourth before made runs of 43 KB at a 4 MiB cap).
 fn sort_memory(engine: &Engine) -> u64 {
-    (engine.core().accountant.cap() / 64).clamp(MIN_MEMORY, 16 << 20)
+    (engine.core().accountant.cap() / 16).clamp(MIN_MEMORY, 16 << 20)
 }
 
 /// Whether trees `trees` hold no entry that a snapshot at or above

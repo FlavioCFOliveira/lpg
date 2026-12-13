@@ -550,3 +550,44 @@ lpg_test! {
         assert!(runs > MAX_FAN_IN, "{runs} runs");
     }
 }
+
+lpg_test! {
+    /// rmp #184: a sort that owns its budget writes runs that fill it. For
+    /// reservations of 64 KiB, 256 KiB and 1 MiB, the record bytes of each
+    /// run average at least half the reservation (they were at most a
+    /// third at 128 KiB and 256 KiB while the buffers grew by doubling and
+    /// each move held the old buffers beside the new ones); the buffers
+    /// never hold more than the reservation, and the sort asks no memory
+    /// past it.
+    fn the_runs_of_a_sort_with_its_own_budget_fill_the_budget(ctx) {
+        let dir = ctx.temp_dir().to_path_buf();
+        let e = engine(dir.as_path(), crate::test_support::no_flush());
+        let mut seed: u64 = ctx.rng().random();
+        for memory in [MIN_MEMORY, 256 << 10, 1 << 20] {
+            let tmp = tempfile::tempdir_in(&dir).unwrap();
+            let mut sorter =
+                Sorter::new(Arc::new(FsStorage), tmp.path(), "s", e.pool(), memory).unwrap();
+            // Record bytes pushed, and those in the runs written so far.
+            let (mut pushed, mut spilled) = (0u64, 0u64);
+            while sorter.runs() < 4 {
+                for (k, v) in records(1_000, seed) {
+                    let runs = sorter.runs();
+                    sorter.push(&k, &v).unwrap();
+                    if sorter.runs() > runs {
+                        spilled = pushed;
+                    }
+                    pushed += (HEAD + k.len() + v.len()) as u64;
+                    assert!(sorter.allocated() as u64 <= memory, "{memory}");
+                }
+                seed = seed.wrapping_add(1);
+            }
+            let mean = spilled / sorter.runs() as u64;
+            assert!(
+                2 * mean >= memory,
+                "{memory}-byte sort: runs of {mean} record bytes on average"
+            );
+            assert_eq!(sorter.granted(), memory, "nothing asked past the reservation");
+            drop(sorter);
+        }
+    }
+}
