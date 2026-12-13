@@ -304,13 +304,13 @@ fn fill_tree(e: &Engine, t: Tree, n: u64) {
 }
 
 /// The pool pages of tree `t` that are resident now, found without
-/// raising their usage.
+/// raising their usage ([`crate::storage::pool::Pool::peek`]).
 fn resident_pages(e: &Engine, t: Tree) -> Vec<u64> {
     (0..e.data().page_count())
         .filter(|&p| {
             e.pool()
-                .resident(p)
-                .is_some_and(|(pin, _)| crate::storage::page::tree(&pin.read().unwrap()) == t.id())
+                .peek(p)
+                .is_some_and(|pin| crate::storage::page::tree(&pin.read().unwrap()) == t.id())
         })
         .collect()
 }
@@ -319,10 +319,21 @@ fn resident_pages(e: &Engine, t: Tree) -> Vec<u64> {
 /// times the pool keeps a pre-warmed hot set resident (resident-page
 /// count) and returns every entry; the same scan in `Normal` mode, the
 /// control, evicts the hot set.
+///
+/// The pool is full when the scan starts, so the ring's first frames
+/// and the frames that replace rejected ring frames are taken from
+/// other pages, by the cleaner thread or the sweep. The hot set is used
+/// [`crate::storage::pool::MAX_USAGE`] times and every other resident
+/// page once, after a reopen that empties the pool: the victims are the
+/// once-used pages, far more than the scan needs, and the hot set keeps
+/// a usage margin above them whatever the cleaner's timing (rmp #158).
+/// Pages written by the fill instead stay at the highest usage like the
+/// hot set, and which of them a cleaner round took depended on thread
+/// timing.
 #[test]
 fn a_bulk_cursor_over_a_tree_ten_times_the_pool_keeps_the_hot_set() {
     const CAP: u64 = 2 << 20;
-    let (_d, e) = db_with_cap(CAP);
+    let (d, e) = db_with_cap(CAP);
     pause_gc(&e);
     let [big, hot] = e.create_trees(2).unwrap()[..] else {
         unreachable!("two trees")
@@ -342,6 +353,28 @@ fn a_bulk_cursor_over_a_tree_ten_times_the_pool_keeps_the_hot_set() {
         leaves >= 10 * (CAP / crate::storage::page::PAGE_BYTES),
         "{leaves} leaves are not ten times the pool"
     );
+    e.close().unwrap();
+    let e = Engine::open_tuned(
+        d.path(),
+        no_flush(),
+        CAP,
+        Arc::new(RecordingSink::default()),
+        tuning(),
+    )
+    .unwrap();
+    pause_gc(&e);
+    // Fills the pool with pages of `big` used once: a prefix of twice the
+    // pool's slots in leaves, read in `Normal` mode.
+    let prefix = 2 * CAP / crate::storage::page::PAGE_BYTES * (n / leaves);
+    {
+        let mut tx = e.begin(Isolation::Snapshot).unwrap();
+        let mut c = tx.cursor(big, &[], None, ScanMode::Normal).unwrap();
+        for _ in 0..prefix {
+            assert!(c.next().unwrap().is_some());
+        }
+        drop(c);
+        tx.commit().unwrap();
+    }
     let warm = |e: &Engine| {
         let mut tx = e.begin(Isolation::Snapshot).unwrap();
         for _ in 0..crate::storage::pool::MAX_USAGE {
@@ -352,10 +385,18 @@ fn a_bulk_cursor_over_a_tree_ten_times_the_pool_keeps_the_hot_set() {
     };
     let hot_pages = warm(&e);
     assert!(hot_pages.len() > 10, "{hot_pages:?}");
+    // Precondition: the once-used pages outnumber the frames the scan
+    // takes from other pages, its ring and the replacements of rejected
+    // ring frames, several times over.
+    let cold = resident_pages(&e, big).len();
+    assert!(
+        cold > 4 * e.pool().ring_frames(),
+        "{cold} once-used pages resident"
+    );
     let count = |e: &Engine| {
         hot_pages
             .iter()
-            .filter(|&&p| e.pool().resident(p).is_some())
+            .filter(|&&p| e.pool().peek(p).is_some())
             .count()
     };
     let scan = |e: &Engine, mode: ScanMode| {

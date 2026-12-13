@@ -1099,6 +1099,20 @@ impl Pool {
         ))
     }
 
+    /// Tests only: pins page `page_no` only if the pool holds it, without
+    /// counting a use, so that a test can observe the residency of pages
+    /// without changing what the clock sweep and the cleaner evict.
+    #[cfg(test)]
+    pub(crate) fn peek(&self, page_no: u64) -> Option<PinnedPage<'_>> {
+        let ticket = self.exempt_ticket();
+        let frame = self.pin_mapped_as(&read_map(self.shard(page_no)), page_no, false)?;
+        Some(PinnedPage {
+            pool: self,
+            frame,
+            stripe: ticket.keep(),
+        })
+    }
+
     /// Writes `image`, sealed, as page `page_no` straight to the data file
     /// (the bulk build, `super::btree::bulk`). If the pool holds the page,
     /// a frame left by an undone batch, the write happens under that
