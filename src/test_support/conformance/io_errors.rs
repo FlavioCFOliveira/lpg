@@ -264,6 +264,10 @@ fn run_once(ctx: &mut TestContext, workload: Workload, tally: &mut Tally) {
     if workload == Workload::Backup {
         std::fs::create_dir(&backup_dir).unwrap();
     }
+    // The restore's storage is drawn now, whatever the backup returns, so
+    // that the draws do not depend on an outcome: which I/O call fails
+    // depends on the engine's background threads too (rmp #178).
+    let restore_storage = (workload == Workload::Backup).then(|| ctx.new_storage());
     let crash = match ctx.next_in(0..3) {
         0 => Crash::DropAll,
         1 => Crash::KeepRandom {
@@ -426,7 +430,7 @@ fn run_once(ctx: &mut TestContext, workload: Workload, tally: &mut Tally) {
     if let Some((true, want)) = backup {
         let target = parent.join(format!("restored-{n}"));
         std::fs::create_dir(&target).unwrap();
-        let storage = ctx.new_storage();
+        let storage = restore_storage.expect("drawn for the backup workload");
         let r = crate::ops::restore::restore(
             &backup_dir,
             &target,
