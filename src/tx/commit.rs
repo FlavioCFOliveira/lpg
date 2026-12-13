@@ -575,9 +575,10 @@ impl Engine {
                 key_charge.absorb(extra);
             }
             keys.extend(prepared.derived.keys.iter().cloned());
-            if tx.online.is_some() {
-                // An index's ONLINE switch: checked by pre-latch validation
-                // only (`Committed::register_switch`, rmp #141).
+            if tx.online.is_some() || tx.populating {
+                // An index's ONLINE switch or POPULATING definition: checked
+                // by pre-latch validation only (`Committed::register_switch`,
+                // rmp #141, #161).
                 mvcc.committed
                     .register_switch(ts, WriteKeys::new(keys), key_charge);
             } else {

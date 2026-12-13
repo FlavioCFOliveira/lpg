@@ -1083,11 +1083,13 @@ impl Pool {
     }
 
     /// Pins page `page_no` only if the pool holds it, and says whether it
-    /// is dirty. Reads nothing (for the integrity check and the undo of a
-    /// failed batch).
+    /// is dirty. Reads nothing and counts no use, so it changes nothing the
+    /// clock sweep and the cleaner evict (for the integrity check, the undo
+    /// of a failed batch, the bulk build's direct writes and the tests that
+    /// observe residency; rmp #163).
     pub(crate) fn resident(&self, page_no: u64) -> Option<(PinnedPage<'_>, bool)> {
         let ticket = self.exempt_ticket();
-        let frame = self.pin_mapped(&read_map(self.shard(page_no)), page_no)?;
+        let frame = self.pin_mapped_as(&read_map(self.shard(page_no)), page_no, false)?;
         let dirty = self.frames[frame as usize].dirty.load(Ordering::Acquire);
         Some((
             PinnedPage {
@@ -1099,18 +1101,29 @@ impl Pool {
         ))
     }
 
-    /// Tests only: pins page `page_no` only if the pool holds it, without
-    /// counting a use, so that a test can observe the residency of pages
-    /// without changing what the clock sweep and the cleaner evict.
+    /// Tests only: the clock usage count of the frame that holds page
+    /// `page_no`, read without pinning it.
     #[cfg(test)]
-    pub(crate) fn peek(&self, page_no: u64) -> Option<PinnedPage<'_>> {
-        let ticket = self.exempt_ticket();
-        let frame = self.pin_mapped_as(&read_map(self.shard(page_no)), page_no, false)?;
-        Some(PinnedPage {
-            pool: self,
-            frame,
-            stripe: ticket.keep(),
-        })
+    pub(crate) fn usage_of(&self, page_no: u64) -> Option<u32> {
+        let map = read_map(self.shard(page_no));
+        let &frame = map.get(&page_no)?;
+        Some(self.frames[frame as usize].usage.load(Ordering::Relaxed))
+    }
+
+    /// Tests only: sets the clock usage count of every resident page to 0
+    /// and returns those pages.
+    #[cfg(test)]
+    pub(crate) fn clear_usage(&self) -> Vec<u64> {
+        let mut pages = Vec::new();
+        for shard in self.shards.iter() {
+            for (&page_no, &frame) in read_map(shard).iter() {
+                self.frames[frame as usize]
+                    .usage
+                    .store(0, Ordering::Relaxed);
+                pages.push(page_no);
+            }
+        }
+        pages
     }
 
     /// Writes `image`, sealed, as page `page_no` straight to the data file

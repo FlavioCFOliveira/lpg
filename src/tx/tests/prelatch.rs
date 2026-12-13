@@ -439,3 +439,34 @@ fn an_online_switch_between_the_phases_derives_again() {
     assert!(tx.index_scan(&g, id, b"", None).unwrap().contains(&n));
     tx.commit().unwrap();
 }
+
+/// rmp #161: a serializable read-write transaction that read the graph's
+/// index and constraint definitions, as the planner does for every query
+/// (`Transaction::schema_defs`, `crate::query::plan::plan`), commits after
+/// a concurrent index creation committed its POPULATING definition: the
+/// creation changes no data it read (TS-15 Write keys, TS-18 step 1).
+/// Its own change reaches the new index through the side tree.
+#[test]
+fn a_serializable_writer_that_read_the_definitions_commits_after_an_index_creation() {
+    let (_d, e) = db();
+    pause_gc(&e);
+    let l = e.token(TokenKind::Label, "L").unwrap();
+    let p = e.token(TokenKind::PropertyKey, "p").unwrap();
+    let mut a = e.begin(Isolation::Serializable).unwrap();
+    let before = a.schema_defs(DEFAULT_GRAPH_ID).unwrap();
+    let id = e
+        .create_index(DEFAULT_GRAPH_ID, SchemaKind::Range, Entity::Node, l, &[p])
+        .unwrap();
+    assert!(before.iter().all(|d| d.id != id), "precondition");
+    let g = graph(&mut a);
+    let n = a.create_node(&g, &[l], &[(p, Value::Int(1))]).unwrap();
+    a.commit()
+        .unwrap_or_else(|x| panic!("the reader-writer failed with {x}"));
+    e.wait_index(id).unwrap();
+    let problems = e.check_integrity().unwrap();
+    assert!(problems.is_empty(), "{problems:?}");
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let g = graph(&mut tx);
+    assert_eq!(tx.index_scan(&g, id, b"", None).unwrap(), vec![n]);
+    tx.commit().unwrap();
+}

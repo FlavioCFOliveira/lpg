@@ -1824,6 +1824,148 @@ mod index {
         }
     }
 
+    /// rmp #160: an index drop that overlaps the build's ONLINE commit
+    /// succeeds in both orders, and the index is gone after reopen.
+    /// Switch first: the drop's snapshot precedes the switch, which
+    /// rewrites the definition; the drop deletes it anyway (before the fix,
+    /// 25N11 by the write-write rule). Drop first: the drop holds the
+    /// definition's key while the ONLINE transaction waits for it; the
+    /// switch then fails its write-write rule and the build, retrying
+    /// (rmp #162), finds the definition gone and ends without error.
+    #[test]
+    fn a_drop_overlapping_the_online_commit_succeeds_and_the_index_is_gone_after_reopen() {
+        for drop_first in [false, true] {
+            let (d, e) = db();
+            pause_gc(&e);
+            let k = tokens(&e);
+            seed_l(&e, DEFAULT_GRAPH_ID, k.l, k.p, 20);
+            let phase = if drop_first {
+                Phase::OnlineBegun
+            } else {
+                Phase::BeforeOnline
+            };
+            let (gt, _) = gate_at(&e, &[(phase, 1)]);
+            let id = e
+                .create_index(
+                    DEFAULT_GRAPH_ID,
+                    SchemaKind::Range,
+                    Entity::Node,
+                    k.l,
+                    &[k.p],
+                )
+                .unwrap();
+            let def = e.core().catalog.schema()[&id].clone();
+            gt.wait(phase);
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            assert_eq!(
+                tx.schema_def(DEFAULT_GRAPH_ID, id).unwrap().unwrap().state,
+                State::Populating,
+                "precondition"
+            );
+            if drop_first {
+                assert!(tx.drop_schema(DEFAULT_GRAPH_ID, id).unwrap());
+                gt.resume.send(()).unwrap();
+                // The ONLINE transaction waits for the definition's key.
+                until_waiting(&e, 1);
+                tx.commit().unwrap();
+                e.wait_index(id)
+                    .unwrap_or_else(|x| panic!("drop first: the build ended with {x}"));
+            } else {
+                gt.resume.send(()).unwrap();
+                e.wait_index(id).unwrap();
+                assert_eq!(
+                    e.core().catalog.schema()[&id].state,
+                    State::Online,
+                    "precondition: the switch committed after the drop's snapshot"
+                );
+                assert!(
+                    tx.drop_schema(DEFAULT_GRAPH_ID, id)
+                        .unwrap_or_else(|x| panic!("switch first: the drop failed with {x}"))
+                );
+                tx.commit().unwrap();
+            }
+            assert!(only_default_lookups(e.core().catalog.schema().values()));
+            assert_intact(&e);
+            drop(e);
+            let e = reopen(d.path());
+            assert!(only_default_lookups(e.core().catalog.schema().values()));
+            let mut tx = e.begin(Isolation::Snapshot).unwrap();
+            assert!(tx.schema_def(DEFAULT_GRAPH_ID, id).unwrap().is_none());
+            tx.abort();
+            crate::tx::gc::pass(e.core()).unwrap();
+            for t in [def.tree, def.side] {
+                assert!(e.store().tree(t).unwrap().is_none(), "tree {t} freed");
+            }
+            assert_intact(&e);
+        }
+    }
+
+    /// rmp #162: a serialization failure of the ONLINE commit (TS-18 step
+    /// 6) is retried: the test rewrites the definition, unchanged, after
+    /// the ONLINE transaction's snapshot, so its write fails the
+    /// write-write rule once; the build begins the switch again and the
+    /// index ends ONLINE without a reopen, holding every element (before
+    /// the fix, the build ended with 25N11 and the index stayed
+    /// POPULATING).
+    #[test]
+    fn a_serialization_failure_of_the_online_commit_is_retried_and_the_index_ends_online() {
+        let (_d, e) = db();
+        pause_gc(&e);
+        let k = tokens(&e);
+        let nodes = seed_l(&e, DEFAULT_GRAPH_ID, k.l, k.p, 20);
+        let begun = Arc::new(crate::sync::atomic::AtomicUsize::new(0));
+        let (core, seen) = (Arc::downgrade(&e.core_arc()), begun.clone());
+        let hook: Hook = Arc::new(move |p| {
+            if p != Phase::OnlineBegun
+                || seen.fetch_add(1, crate::sync::atomic::Ordering::SeqCst) > 0
+            {
+                return;
+            }
+            let Some(core) = core.upgrade() else { return };
+            let h = Engine::handle(core);
+            let def = h
+                .core()
+                .catalog
+                .schema()
+                .values()
+                .find(|s| s.state == State::Populating)
+                .cloned()
+                .expect("the index is POPULATING");
+            let mut tx = h.begin(Isolation::Serializable).unwrap();
+            let cat = tx.tree(crate::catalog::CATALOG_TREE).unwrap();
+            tx.put(cat, &schema_key(def.graph, def.id), &def.encode())
+                .unwrap();
+            tx.commit().unwrap();
+        });
+        *e.core().builds.hook.lock().unwrap() = Some(hook);
+        let id = e
+            .create_index(
+                DEFAULT_GRAPH_ID,
+                SchemaKind::Range,
+                Entity::Node,
+                k.l,
+                &[k.p],
+            )
+            .unwrap();
+        e.wait_index(id)
+            .unwrap_or_else(|x| panic!("the build ended with {x}"));
+        assert_eq!(
+            begun.load(crate::sync::atomic::Ordering::SeqCst),
+            2,
+            "the switch began twice"
+        );
+        assert_eq!(e.core().catalog.schema()[&id].state, State::Online);
+        let mut tx = e.begin(Isolation::Snapshot).unwrap();
+        let g = graph(&mut tx);
+        let mut got = tx.index_scan(&g, id, b"", None).unwrap();
+        tx.abort();
+        got.sort_unstable();
+        let mut want = nodes;
+        want.sort_unstable();
+        assert_eq!(got, want);
+        assert_intact(&e);
+    }
+
     /// Audit F3 (M15, TS-12): the index check finds an entry whose element
     /// has no record, a record without its entry, and an entry with a
     /// wrong value, in both directions.
@@ -2866,6 +3008,68 @@ mod crash {
             online.load(crate::sync::atomic::Ordering::SeqCst),
             after,
         )
+    }
+
+    /// rmp #162: an I/O failure of the ONLINE commit (the next `sync_data`
+    /// fails) sets the unusable latch (TS-16 steps 6 and 8, TS-12): the
+    /// build ends with an error and no transaction of this process can
+    /// begin, so none reads the index in either state; the next open
+    /// resolves it, by recovery or by building it again (TS-18 step 7),
+    /// and it ends ONLINE with every element.
+    #[test]
+    fn an_io_failure_of_the_online_commit_makes_the_database_unusable_and_the_next_open_ends_online()
+     {
+        use crate::storage::fault::Kind;
+        let d = crate::test_support::graph_dir();
+        let f = Arc::new(FaultStorage::new(Box::new(FsStorage)));
+        let e = Engine::create_tuned(
+            d.path(),
+            f.clone(),
+            CAP,
+            crate::test_support::OWNER,
+            Arc::new(RecordingSink::default()),
+            tuning(),
+        )
+        .unwrap();
+        let l = e.token(TokenKind::Label, "L").unwrap();
+        let p = e.token(TokenKind::PropertyKey, "p").unwrap();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+        let mut nodes: Vec<u64> = (0..20)
+            .map(|i| tx.create_node(&g, &[l], &[(p, Value::Int(i))]).unwrap())
+            .collect();
+        tx.commit().unwrap();
+        let ff = f.clone();
+        let hook: Hook = Arc::new(move |phase| {
+            if phase == Phase::OnlineBegun {
+                ff.fail_sync_data(ff.count(Kind::SyncData) + 1);
+            }
+        });
+        *e.core().builds.hook.lock().unwrap() = Some(hook);
+        let id = e
+            .create_index(DEFAULT_GRAPH_ID, SchemaKind::Range, Entity::Node, l, &[p])
+            .unwrap();
+        let r = e.wait_index(id);
+        assert!(r.is_err(), "the build ends with the commit's error: {r:?}");
+        assert!(matches!(e.check(), Err(Error::Unusable)));
+        assert!(matches!(
+            e.begin(Isolation::Snapshot).map(|_| ()),
+            Err(Error::Unusable)
+        ));
+        drop(e);
+        f.clear_faults();
+        let e = open(d.path(), f.clone());
+        e.wait_index(id).unwrap();
+        assert_eq!(e.core().catalog.schema()[&id].state, State::Online);
+        let mut tx = e.begin(Isolation::Snapshot).unwrap();
+        let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+        let mut got = tx.index_scan(&g, id, b"", None).unwrap();
+        tx.abort();
+        got.sort_unstable();
+        nodes.sort_unstable();
+        assert_eq!(got, nodes);
+        let problems = e.check_integrity().unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
     }
 
     /// rmp #33: a crash at every crash point of a build (fault storage)

@@ -2022,12 +2022,19 @@ impl Transaction {
     /// when it sees the definition gone. Returns whether the snapshot saw
     /// it.
     ///
+    /// The drop supersedes a build's ONLINE commit (TS-18 step 6; rmp
+    /// #160): if the only change committed to the definition after the
+    /// snapshot is that switch (the same definition, ONLINE, without side
+    /// tree), the drop deletes it as it is then and does not drop the side
+    /// tree, which the switch dropped. A drop that holds the definition's
+    /// key first makes the switch fail and the build stop.
+    ///
     /// # Errors
     ///
     /// [`Error::InvalidArgument`] for an index that a constraint owns, which
     /// is dropped with the constraint; [`Error::Serialization`] when a
-    /// concurrent transaction changed the definition after the snapshot;
-    /// the errors of [`Transaction::delete`] and
+    /// concurrent transaction made any other change to the definition after
+    /// the snapshot; the errors of [`Transaction::delete`] and
     /// [`Transaction::drop_tree`].
     pub(crate) fn drop_schema(&mut self, graph: u64, id: u64) -> Result<bool> {
         self.check_active()?;
@@ -2047,9 +2054,20 @@ impl Transaction {
         }
         let t = self.tree(CATALOG_TREE)?;
         for d in all {
-            self.lock_key(t, &schema_key(graph, d.id), Mode::X)?;
-            self.delete(t, &schema_key(graph, d.id))?;
-            for tree in [d.tree, d.side] {
+            let key = schema_key(graph, d.id);
+            let switched = SchemaDef {
+                state: State::Online,
+                side: 0,
+                ..d.clone()
+            };
+            let latest = self.lock_key_accepting(t, &key, |v| {
+                d.state == State::Populating
+                    && SchemaDef::decode(&key, v).is_some_and(|l| l == switched)
+            })?;
+            // The switch dropped the side tree.
+            let side = if latest.is_some() { 0 } else { d.side };
+            self.delete(t, &key)?;
+            for tree in [d.tree, side] {
                 if tree != 0 {
                     let tr = self.tree(tree)?;
                     self.drop_tree(tr)?;

@@ -433,17 +433,8 @@ async fn schema_step(ctx: &mut TestContext, run: &mut Run) -> Result<String, Str
         let id = *ctx.pick(&ids);
         let def = run.model.schema[&id].clone();
         let index = matches!(def.kind.as_str(), "Range" | "Point");
-        if index {
-            // The drop writes the definition that the build's ONLINE commit
-            // writes (TS-18 Online build): a drop that overlaps that commit
-            // fails with 25N11 by the write-write rule (TS-15), which would
-            // make the step's outcome depend on thread timing (rmp #141).
-            // Other steps overlap the build.
-            run.db
-                .engine_handle()
-                .wait_index(id)
-                .map_err(|e| format!("the build of index {id}: {e}"))?;
-        }
+        // A drop may overlap the index's build at any step, its ONLINE
+        // commit included, which it supersedes (TS-18 Stop; rmp #160).
         let r = if index {
             s.drop_index(DEFAULT_GRAPH_PATH, id).await
         } else {

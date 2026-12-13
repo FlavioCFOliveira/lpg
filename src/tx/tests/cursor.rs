@@ -304,13 +304,13 @@ fn fill_tree(e: &Engine, t: Tree, n: u64) {
 }
 
 /// The pool pages of tree `t` that are resident now, found without
-/// raising their usage ([`crate::storage::pool::Pool::peek`]).
+/// raising their usage ([`crate::storage::pool::Pool::resident`]).
 fn resident_pages(e: &Engine, t: Tree) -> Vec<u64> {
     (0..e.data().page_count())
         .filter(|&p| {
             e.pool()
-                .peek(p)
-                .is_some_and(|pin| crate::storage::page::tree(&pin.read().unwrap()) == t.id())
+                .resident(p)
+                .is_some_and(|(pin, _)| crate::storage::page::tree(&pin.read().unwrap()) == t.id())
         })
         .collect()
 }
@@ -396,7 +396,7 @@ fn a_bulk_cursor_over_a_tree_ten_times_the_pool_keeps_the_hot_set() {
     let count = |e: &Engine| {
         hot_pages
             .iter()
-            .filter(|&&p| e.pool().peek(p).is_some())
+            .filter(|&&p| e.pool().resident(p).is_some())
             .count()
     };
     let scan = |e: &Engine, mode: ScanMode| {

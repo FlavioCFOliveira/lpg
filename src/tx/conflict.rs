@@ -437,10 +437,10 @@ struct State {
     /// Bytes charged for `summaries`, held by `summary_charge`.
     summary_bytes: u64,
     summary_charge: Option<Reservation>,
-    /// The write-key sets of index builds' ONLINE commits (TS-18 Online
-    /// build), `(commit_ts, keys, charge)` in commit order: never folded,
-    /// and checked by pre-latch validation only
-    /// ([`Committed::validate_watch`]).
+    /// The write-key sets of index builds' ONLINE commits and of the
+    /// commits of POPULATING index definitions (TS-18 Online build),
+    /// `(commit_ts, keys, charge)` in commit order: never folded, and
+    /// checked by pre-latch validation only ([`Committed::validate_watch`]).
     switches: VecDeque<(u64, WriteKeys, Reservation)>,
 }
 
@@ -567,9 +567,11 @@ impl Committed {
 
     /// [`Committed::validate`] for the reads `watch` of a pre-latch phase
     /// at read point `p` (TS-16 Pre-latch phase), which also checks the
-    /// write keys of the ONLINE commits above `p`
+    /// write keys of the ONLINE and index-definition commits above `p`
     /// ([`Committed::register_switch`]): a derivation that read an index
-    /// POPULATING must run again under the latch once it is ONLINE.
+    /// POPULATING must run again under the latch once it is ONLINE, and one
+    /// that ran before an index was defined must run again to write the
+    /// index's side-tree records.
     ///
     /// # Errors
     ///
@@ -590,10 +592,13 @@ impl Committed {
     /// Registers the write keys of an index build's ONLINE commit at
     /// `commit_ts`, charged by `charge` (TS-18 Online build, ONLINE commit;
     /// rmp #141): its definition's catalog key and its side tree's
-    /// directory key. The switch changes how the index is maintained and
-    /// used, not any data: an index is another access path to the same
-    /// committed elements. So the serializable validation of read sets
-    /// ([`Committed::validate`]) does not check these keys, as PostgreSQL's
+    /// directory key; or those of the commit of a POPULATING index
+    /// definition (TS-18 step 1; rmp #161): its catalog key and its two
+    /// new trees' directory keys. Neither commit changes any data: an
+    /// index is another access path to the same committed elements, and a
+    /// POPULATING one is used by no reader. So the serializable validation
+    /// of read sets ([`Committed::validate`]) does not check these keys, as
+    /// PostgreSQL's
     /// SSI takes no predicate lock on system catalogs
     /// (`PredicateLockingNeededForRelation`, R-PG @ `71e406c`
     /// `src/backend/storage/lmgr/predicate.c:466-475`), and
@@ -602,8 +607,9 @@ impl Committed {
     /// `src/backend/catalog/index.c:3617-3625`) after waiting for older
     /// snapshots instead of failing them (`indexcmds.c:1853`). The
     /// pre-latch validation checks them ([`Committed::validate_watch`]): a
-    /// derivation that wrote a change to the side tree must run again. The
-    /// keys stay exact until retention: one set of two keys per build.
+    /// derivation that wrote a change to the side tree, or that ran before
+    /// the definition existed, must run again. The keys stay exact until
+    /// retention: two sets, of two and three keys, per build.
     pub(crate) fn register_switch(&self, commit_ts: u64, keys: WriteKeys, charge: Reservation) {
         self.state().switches.push_back((commit_ts, keys, charge));
     }
