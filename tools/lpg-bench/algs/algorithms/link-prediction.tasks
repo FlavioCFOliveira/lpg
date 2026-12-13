@@ -1,0 +1,12 @@
+# algorithms/link-prediction.tasks - ALG-112 to 117 through GQL (rmp #128).
+# luceneutil's task-file form (tasks/*.tasks @ 0617f58, Apache-2.0):
+# Category: <GQL template>. $a and $b are Person nodes of a KNOWS edge,
+# sampled at setup by tasks.sample.<Category> in link-prediction.alg. The
+# configuration argument keeps its default (direction BOTH, every type):
+# a MAP argument cannot be given (no record literal, GV45).
+AdamicAdar: CALL gds.linkprediction.adamicAdar($a, $b)
+CommonNeighbors: CALL gds.linkprediction.commonNeighbors($a, $b)
+PreferentialAttachment: CALL gds.linkprediction.preferentialAttachment($a, $b)
+ResourceAllocation: CALL gds.linkprediction.resourceAllocation($a, $b)
+SameCommunity: CALL gds.linkprediction.sameCommunity($a, $b)
+TotalNeighbors: CALL gds.linkprediction.totalNeighbors($a, $b)

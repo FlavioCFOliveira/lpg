@@ -1,0 +1,93 @@
+# algorithms/cycles.alg - cycle entries ALG-177, ALG-180, ALG-181 (rmp #128; TS-30 Suites).
+#
+# Purpose: what the cycle entries cost: feedback arc set on wiki-Talk, cycle enumeration over
+# size rounds of sparse graphs.
+# Data: synthetic size rounds (uniform, m = n/2), graphalytics:wiki-Talk.
+#
+# Pattern: Lucene conf/*.alg rounds of a setting (lucene/benchmark @ 3d903e3) and
+# luceneutil per-task competitions (@ 0617f58), both Apache-2.0; the study table
+# with each entry's input, parameters, complexity and memory class is rmp #128's
+# DECISION comments.
+#
+# Rounds: parallel entries run in a "ConcRounds" sequence over concurrency 1, 2, 4,
+# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds"
+# reload a seeded synthetic graph (LPG_BENCH_SEED, Zipf skew synthetic.skew) at
+# each size (columns n, m), so the panel fits the growth exponent; entries there
+# pass their concurrency explicitly. "CapRounds" reopen the last dataset under the
+# memory.cap values (column cap).
+# Synthetic properties (vectors, coordinates, prizes, capacities) are written by
+# a "prep-*" step: a gql: value of a no-op ALG-204 call on an empty projection
+# (label Prep) runs the SET once; values are a fixed-constant hash of the node
+# key, the same in every process (lpg-bench has no GQL statement task: rmp #128).
+#
+# Metrics to read: elapsedSec per named sequence and round; the phase split
+# (algorithm.projection.* against algorithm.compute.*; phase.* of the *-phases
+# sequences, 3 computations on one projection); speedup, efficiency and the
+# Karp-Flatt serial fraction over ConcRounds; the growth exponent over
+# SizeRounds next to the complexity of the #128 table; heap peak and
+# store.spill_bytes; the cache verdict and the CacheSweep tables of CapRounds;
+# refusals (51N72, 51N73) and failures, which are findings.
+#
+# Checks: every Algorithm and AlgorithmPhases run records its result checksum
+# keyed by routine, configuration without concurrency, and data version, so
+# each repetition and every concurrency must agree (TS-25 Determinism,
+# FR-ALG-006); GraphalyticsKernel compares with the reference outputs; QueryAll
+# keys each function call by query and parameters.
+#
+# Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/algorithms/cycles.alg
+#      (I/O and durability columns are valid on persistent storage only.)
+
+graph.source=synthetic
+memory.cap=2G
+batch.size=1000
+concurrency=conc:1:2:4:8:16
+synthetic.types=2
+report.metrics=algorithm.projection.duration,algorithm.projection.peak_bytes,algorithm.compute.duration,algorithm.compute.peak_bytes,page_cache.hits,page_cache.page_faults,page_cache.evictions,page_cache.evicted_unused,store.spill_bytes
+log.step=0
+task.max.depth.log=1
+synthetic.skew=0
+
+# --- Size rounds, uniform (skew 0) and sparse (m = n/2): components with few independent cycles,
+# as ALG-180 enumerates combinations of fundamental cycles (fails above 63 per component, cycles.rs:6).
+SetProp(graph.source, synthetic)
+SetProp(synthetic.nodes, n:2000:4000:8000:16000)
+SetProp(synthetic.edges, m:1000:2000:4000:8000)
+{ "SizeRounds"
+    ResetSystemErase
+    CreateDatabase
+    BulkImport
+    CreateIndex(range, node, N, id)
+    OpenSession
+    { "180-cycles-sweep" Algorithm(180, concurrency=1, nodeLabels=N) } : 2
+    { "181-elementary-circuits-sweep" Algorithm(181, concurrency=1, nodeLabels=N) } : 2
+    CloseSession
+    CloseDatabase
+    NewRound
+} : 4
+
+# --- wiki-Talk (directed): greedy feedback arc set (petgraph DiGraph copy, n*128 + m*96 B reserved).
+SetProp(graph.source, graphalytics:wiki-Talk)
+ResetSystemErase
+CreateDatabase
+BulkImport
+CreateIndex(range, node, V, id)
+OpenSession
+{ "177-feedback-arc-set" Algorithm(177, concurrency=1, nodeLabels=V, relationshipTypes=E) } : 3
+{ "177-feedback-arc-set-phases" AlgorithmPhases(177, computes=2, concurrency=1, nodeLabels=V, relationshipTypes=E) }
+
+# --- Memory caps on wiki-Talk: the class-C copy (about 788 MB).
+CloseSession
+CloseDatabase
+SetProp(memory.cap, cap:512M:1G:2G)
+{ "CapRounds"
+    OpenDatabase
+    OpenSession
+    { "cap-177-feedback-arc-set" Algorithm(177, concurrency=1, nodeLabels=V, relationshipTypes=E) } : 2
+    CloseSession
+    CloseDatabase
+    NewRound
+} : 3
+CacheSweep(cap-177-feedback-arc-set)
+
+RepSumByNameRound
+RepSumByName

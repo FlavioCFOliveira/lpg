@@ -1,0 +1,144 @@
+# algorithms/centrality.alg - centrality entries ALG-034 to ALG-059 (rmp #128; TS-30 Suites).
+#
+# Purpose: what each centrality entry costs: iterative ranks on wiki-Talk, exact
+# all-sources centralities on KNOWS, and their growth over size rounds.
+# Data: synthetic size rounds, snb:quick (KNOWS), graphalytics:wiki-Talk.
+#
+# Pattern: Lucene conf/*.alg rounds of a setting (lucene/benchmark @ 3d903e3) and
+# luceneutil per-task competitions (@ 0617f58), both Apache-2.0; the study table
+# with each entry's input, parameters, complexity and memory class is rmp #128's
+# DECISION comments.
+#
+# Rounds: parallel entries run in a "ConcRounds" sequence over concurrency 1, 2, 4,
+# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds"
+# reload a seeded synthetic graph (LPG_BENCH_SEED, Zipf skew synthetic.skew) at
+# each size (columns n, m), so the panel fits the growth exponent; entries there
+# pass their concurrency explicitly. "CapRounds" reopen the last dataset under the
+# memory.cap values (column cap).
+# Synthetic properties (vectors, coordinates, prizes, capacities) are written by
+# a "prep-*" step: a gql: value of a no-op ALG-204 call on an empty projection
+# (label Prep) runs the SET once; values are a fixed-constant hash of the node
+# key, the same in every process (lpg-bench has no GQL statement task: rmp #128).
+#
+# Metrics to read: elapsedSec per named sequence and round; the phase split
+# (algorithm.projection.* against algorithm.compute.*; phase.* of the *-phases
+# sequences, 3 computations on one projection); speedup, efficiency and the
+# Karp-Flatt serial fraction over ConcRounds; the growth exponent over
+# SizeRounds next to the complexity of the #128 table; heap peak and
+# store.spill_bytes; the cache verdict and the CacheSweep tables of CapRounds;
+# refusals (51N72, 51N73) and failures, which are findings.
+#
+# Checks: every Algorithm and AlgorithmPhases run records its result checksum
+# keyed by routine, configuration without concurrency, and data version, so
+# each repetition and every concurrency must agree (TS-25 Determinism,
+# FR-ALG-006); GraphalyticsKernel compares with the reference outputs; QueryAll
+# keys each function call by query and parameters.
+#
+# Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/algorithms/centrality.alg
+#      (I/O and durability columns are valid on persistent storage only.)
+
+graph.source=synthetic
+memory.cap=1G
+batch.size=1000
+concurrency=conc:1:2:4:8:16
+synthetic.types=2
+report.metrics=algorithm.projection.duration,algorithm.projection.peak_bytes,algorithm.compute.duration,algorithm.compute.peak_bytes,page_cache.hits,page_cache.page_faults,page_cache.evictions,page_cache.evicted_unused,store.spill_bytes
+log.step=0
+task.max.depth.log=1
+synthetic.skew=1.0
+
+# --- Size rounds: the O(n·m) entries on seeded synthetic graphs (concurrency 4).
+SetProp(graph.source, synthetic)
+SetProp(synthetic.nodes, n:500:1000:2000:4000)
+SetProp(synthetic.edges, m:2000:4000:8000:16000)
+{ "SizeRounds"
+    ResetSystemErase
+    CreateDatabase
+    BulkImport
+    CreateIndex(range, node, N, id)
+    OpenSession
+    { "035-betweenness-sweep" Algorithm(035, concurrency=4, nodeLabels=N) } : 2
+    { "038-closeness-sweep" Algorithm(038, concurrency=4, nodeLabels=N) } : 2
+    { "039-harmonic-sweep" Algorithm(039, concurrency=4, nodeLabels=N) } : 2
+    { "059-celf-sweep" Algorithm(059, concurrency=4, nodeLabels=N, seedSetSize=5, monteCarloSimulations=20) } : 2
+    CloseSession
+    CloseDatabase
+    NewRound
+} : 4
+
+# --- LDBC SNB SF0.1 KNOWS (social): exact all-sources centralities and CELF.
+SetProp(graph.source, snb:quick)
+ResetSystemErase
+CreateDatabase
+BulkImport
+CreateIndex(range, node, Person, id)
+CreateIndex(range, node, Place, id)
+CreateIndex(range, node, TagClass, id)
+CreateIndex(range, node, Tag, id)
+OpenSession
+{ "ConcRounds-snb"
+    { "035-betweenness" Algorithm(035, nodeLabels=Person, relationshipTypes=KNOWS) } : 3
+    { "038-closeness" Algorithm(038, nodeLabels=Person, relationshipTypes=KNOWS) } : 3
+    { "039-harmonic" Algorithm(039, nodeLabels=Person, relationshipTypes=KNOWS) } : 3
+    { "059-celf" Algorithm(059, nodeLabels=Person, relationshipTypes=KNOWS, seedSetSize=5) } : 3
+    NewRound
+} : 5
+{ "035-betweenness-phases" AlgorithmPhases(035, computes=3, concurrency=4, nodeLabels=Person, relationshipTypes=KNOWS) }
+{ "038-closeness-phases" AlgorithmPhases(038, computes=3, concurrency=4, nodeLabels=Person, relationshipTypes=KNOWS) }
+{ "039-harmonic-phases" AlgorithmPhases(039, computes=3, concurrency=4, nodeLabels=Person, relationshipTypes=KNOWS) }
+{ "059-celf-phases" AlgorithmPhases(059, computes=3, concurrency=4, nodeLabels=Person, relationshipTypes=KNOWS, seedSetSize=5) }
+CloseSession
+CloseDatabase
+
+# --- wiki-Talk (directed): linear and iterative centralities; Graphalytics PageRank (d 0.85, 10 iterations).
+SetProp(graph.source, graphalytics:wiki-Talk)
+ResetSystemErase
+CreateDatabase
+BulkImport
+CreateIndex(range, node, V, id)
+OpenSession
+{ "wt-project-natural" AlgorithmProject(034, concurrency=1, nodeLabels=V, relationshipTypes=E) } : 3
+{ "ConcRounds-wt"
+    { "034-degree" Algorithm(034, nodeLabels=V, relationshipTypes=E) } : 2
+    { "035-betweenness-sampled" Algorithm(035, nodeLabels=V, relationshipTypes=E, samplingSize=64, samplingSeed=0) } : 2
+    { "040-eigenvector" Algorithm(040, nodeLabels=V, relationshipTypes=E) } : 2
+    { "042-pagerank" Algorithm(042, nodeLabels=V, relationshipTypes=E) } : 2
+    { "042-pagerank-graphalytics" Algorithm(042, nodeLabels=V, relationshipTypes=E, dampingFactor=0.85, maxIterations=10, semantics=GRAPHALYTICS) } : 2
+    { "043-personalised-pagerank" Algorithm(043, nodeLabels=V, relationshipTypes=E, sourceNodes=gql:MATCH (n:V {id: 2}) RETURN n) } : 2
+    { "044-articlerank" Algorithm(044, nodeLabels=V, relationshipTypes=E) } : 2
+    { "045-hits" Algorithm(045, nodeLabels=V, relationshipTypes=E) } : 2
+    { "042-graphalytics-pr" GraphalyticsKernel(pr) } : 2
+    NewRound
+} : 5
+{ "041-katz" Algorithm(041, concurrency=1, nodeLabels=V, relationshipTypes=E) } : 3
+{ "034-degree-phases" AlgorithmPhases(034, computes=3, concurrency=4, nodeLabels=V, relationshipTypes=E) }
+{ "035-betweenness-sampled-phases" AlgorithmPhases(035, computes=3, concurrency=4, nodeLabels=V, relationshipTypes=E, samplingSize=64, samplingSeed=0) }
+{ "040-eigenvector-phases" AlgorithmPhases(040, computes=3, concurrency=4, nodeLabels=V, relationshipTypes=E) }
+{ "042-pagerank-phases" AlgorithmPhases(042, computes=3, concurrency=4, nodeLabels=V, relationshipTypes=E) }
+{ "042-pagerank-graphalytics-phases" AlgorithmPhases(042, computes=3, concurrency=4, nodeLabels=V, relationshipTypes=E, dampingFactor=0.85, maxIterations=10, semantics=GRAPHALYTICS) }
+{ "043-personalised-pagerank-phases" AlgorithmPhases(043, computes=3, concurrency=4, nodeLabels=V, relationshipTypes=E, sourceNodes=gql:MATCH (n:V {id: 2}) RETURN n) }
+{ "044-articlerank-phases" AlgorithmPhases(044, computes=3, concurrency=4, nodeLabels=V, relationshipTypes=E) }
+{ "045-hits-phases" AlgorithmPhases(045, computes=3, concurrency=4, nodeLabels=V, relationshipTypes=E) }
+{ "041-katz-phases" AlgorithmPhases(041, computes=3, concurrency=1, nodeLabels=V, relationshipTypes=E) }
+
+# --- Memory caps on wiki-Talk (n 2 394 385): class B entries.
+CloseSession
+CloseDatabase
+SetProp(memory.cap, cap:64M:256M:1G)
+{ "CapRounds"
+    OpenDatabase
+    OpenSession
+    { "cap-034-degree" Algorithm(034, concurrency=4, nodeLabels=V, relationshipTypes=E) } : 2
+    { "cap-040-eigenvector" Algorithm(040, concurrency=4, nodeLabels=V, relationshipTypes=E) } : 2
+    { "cap-042-pagerank" Algorithm(042, concurrency=4, nodeLabels=V, relationshipTypes=E) } : 2
+    { "cap-045-hits" Algorithm(045, concurrency=4, nodeLabels=V, relationshipTypes=E) } : 2
+    { "cap-041-katz" Algorithm(041, concurrency=1, nodeLabels=V, relationshipTypes=E) } : 2
+    CloseSession
+    CloseDatabase
+    NewRound
+} : 3
+CacheSweep(cap-042-pagerank)
+CacheSweep(cap-045-hits)
+
+RepSumByNameRound
+RepSumByName

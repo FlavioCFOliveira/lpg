@@ -1,0 +1,15 @@
+# algorithms/quick.tasks - the function entries of the quick tier (rmp #128).
+# luceneutil's task-file form (tasks/*.tasks @ 0617f58, Apache-2.0). $v1, $v2
+# are the synthetic vectors of an edge's ends; $a, $b its end nodes.
+Cosine: CALL gds.similarity.cosine($v1, $v2)
+Pearson: CALL gds.similarity.pearson($v1, $v2)
+Euclidean: CALL gds.similarity.euclidean($v1, $v2)
+EuclideanDistance: CALL gds.similarity.euclideanDistance($v1, $v2)
+Jaccard: CALL gds.similarity.jaccard($v1, $v2)
+Overlap: CALL gds.similarity.overlap($v1, $v2)
+AdamicAdar: CALL gds.linkprediction.adamicAdar($a, $b)
+CommonNeighbors: CALL gds.linkprediction.commonNeighbors($a, $b)
+PreferentialAttachment: CALL gds.linkprediction.preferentialAttachment($a, $b)
+ResourceAllocation: CALL gds.linkprediction.resourceAllocation($a, $b)
+SameCommunity: CALL gds.linkprediction.sameCommunity($a, $b)
+TotalNeighbors: CALL gds.linkprediction.totalNeighbors($a, $b)

@@ -1,0 +1,122 @@
+# algorithms/trees.alg - spanning and Steiner tree entries ALG-147 to ALG-154 (rmp #128; TS-30 Suites).
+#
+# Purpose: what the spanning and Steiner tree entries cost on the weighted undirected kgs,
+# on trees of the SNB hierarchy, and over size rounds.
+# Data: synthetic size rounds, snb:quick (TagClass, Place, KNOWS), graphalytics:kgs.
+#
+# Pattern: Lucene conf/*.alg rounds of a setting (lucene/benchmark @ 3d903e3) and
+# luceneutil per-task competitions (@ 0617f58), both Apache-2.0; the study table
+# with each entry's input, parameters, complexity and memory class is rmp #128's
+# DECISION comments.
+#
+# Rounds: parallel entries run in a "ConcRounds" sequence over concurrency 1, 2, 4,
+# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds"
+# reload a seeded synthetic graph (LPG_BENCH_SEED, Zipf skew synthetic.skew) at
+# each size (columns n, m), so the panel fits the growth exponent; entries there
+# pass their concurrency explicitly. "CapRounds" reopen the last dataset under the
+# memory.cap values (column cap).
+# Synthetic properties (vectors, coordinates, prizes, capacities) are written by
+# a "prep-*" step: a gql: value of a no-op ALG-204 call on an empty projection
+# (label Prep) runs the SET once; values are a fixed-constant hash of the node
+# key, the same in every process (lpg-bench has no GQL statement task: rmp #128).
+#
+# Metrics to read: elapsedSec per named sequence and round; the phase split
+# (algorithm.projection.* against algorithm.compute.*; phase.* of the *-phases
+# sequences, 3 computations on one projection); speedup, efficiency and the
+# Karp-Flatt serial fraction over ConcRounds; the growth exponent over
+# SizeRounds next to the complexity of the #128 table; heap peak and
+# store.spill_bytes; the cache verdict and the CacheSweep tables of CapRounds;
+# refusals (51N72, 51N73) and failures, which are findings.
+#
+# Checks: every Algorithm and AlgorithmPhases run records its result checksum
+# keyed by routine, configuration without concurrency, and data version, so
+# each repetition and every concurrency must agree (TS-25 Determinism,
+# FR-ALG-006); GraphalyticsKernel compares with the reference outputs; QueryAll
+# keys each function call by query and parameters.
+#
+# Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/algorithms/trees.alg
+#      (I/O and durability columns are valid on persistent storage only.)
+
+graph.source=synthetic
+memory.cap=1G
+batch.size=1000
+concurrency=conc:1:2:4:8:16
+synthetic.types=2
+report.metrics=algorithm.projection.duration,algorithm.projection.peak_bytes,algorithm.compute.duration,algorithm.compute.peak_bytes,page_cache.hits,page_cache.page_faults,page_cache.evictions,page_cache.evicted_unused,store.spill_bytes
+log.step=0
+task.max.depth.log=1
+synthetic.skew=1.0
+
+# --- Size rounds: ALG-154 (O(n·m), trees.rs:78) with synthetic prizes.
+SetProp(graph.source, synthetic)
+SetProp(synthetic.nodes, n:500:1000:2000:4000)
+SetProp(synthetic.edges, m:2000:4000:8000:16000)
+{ "SizeRounds"
+    ResetSystemErase
+    CreateDatabase
+    BulkImport
+    CreateIndex(range, node, N, id)
+    OpenSession
+    # prep: synthetic node prize n.prize in 1..100 on every :N (fixed-constant hash of n.id)
+    { "prep-prize-N" -Algorithm(204, concurrency=1, nodeLabels=Prep, degreeSequence=gql:MATCH (n:N) SET n.prize = MOD(n.id * 7919 + 3, 100) + 1.0 RETURN [1, 1] AS d) }
+    { "154-prize-steiner-sweep" Algorithm(154, concurrency=1, nodeLabels=N, prizeProperty=prize) } : 2
+    CloseSession
+    CloseDatabase
+    NewRound
+} : 4
+
+# --- LDBC SNB SF0.1: number of spanning trees on trees and forests whose count fits INTEGER; ALG-154 on KNOWS.
+SetProp(graph.source, snb:quick)
+ResetSystemErase
+CreateDatabase
+BulkImport
+CreateIndex(range, node, Person, id)
+CreateIndex(range, node, Place, id)
+CreateIndex(range, node, TagClass, id)
+CreateIndex(range, node, Tag, id)
+OpenSession
+{ "151-spanning-trees-tagclass-undirected" Algorithm(151, concurrency=1, nodeLabels=TagClass, relationshipTypes=IS_SUBCLASS_OF, orientation=UNDIRECTED) } : 3
+{ "151-spanning-trees-tagclass-rooted" Algorithm(151, concurrency=1, nodeLabels=TagClass, relationshipTypes=IS_SUBCLASS_OF, rootNode=gql:MATCH (t:TagClass {name: 'Thing'}) RETURN t) } : 3
+{ "151-spanning-trees-place-forest" Algorithm(151, concurrency=1, nodeLabels=Place, relationshipTypes=IS_PART_OF, orientation=UNDIRECTED) } : 3
+{ "151-spanning-trees-tagclass-undirected-phases" AlgorithmPhases(151, computes=3, concurrency=1, nodeLabels=TagClass, relationshipTypes=IS_SUBCLASS_OF, orientation=UNDIRECTED) }
+# prep: synthetic node prize n.prize in 1..100 on every :Person (fixed-constant hash of n.id)
+{ "prep-prize-Person" -Algorithm(204, concurrency=1, nodeLabels=Prep, degreeSequence=gql:MATCH (n:Person) SET n.prize = MOD(n.id * 7919 + 3, 100) + 1.0 RETURN [1, 1] AS d) }
+{ "154-prize-steiner" Algorithm(154, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, prizeProperty=prize) } : 3
+{ "154-prize-steiner-phases" AlgorithmPhases(154, computes=2, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, prizeProperty=prize) }
+CloseSession
+CloseDatabase
+
+# --- kgs (undirected, weight): spanning trees and the Steiner tree from vertex 239044.
+SetProp(graph.source, graphalytics:kgs)
+ResetSystemErase
+CreateDatabase
+BulkImport
+CreateIndex(range, node, V, id)
+OpenSession
+{ "ConcRounds-kgs"
+    { "153-steiner" Algorithm(153, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNodes=gql:RETURN [VALUE {MATCH (n:V {id: 100000}) RETURN n}, VALUE {MATCH (n:V {id: 300000}) RETURN n}, VALUE {MATCH (n:V {id: 500000}) RETURN n}, VALUE {MATCH (n:V {id: 700000}) RETURN n}]) } : 2
+    NewRound
+} : 5
+{ "147-mst" Algorithm(147, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n) } : 3
+{ "147-mst-phases" AlgorithmPhases(147, computes=3, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n) }
+{ "153-steiner-phases" AlgorithmPhases(153, computes=2, concurrency=4, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNodes=gql:RETURN [VALUE {MATCH (n:V {id: 100000}) RETURN n}, VALUE {MATCH (n:V {id: 300000}) RETURN n}, VALUE {MATCH (n:V {id: 500000}) RETURN n}, VALUE {MATCH (n:V {id: 700000}) RETURN n}]) }
+# ALG-149 has a write mode only: it writes kst on the k tree nodes (measured with its write-back).
+{ "149-k-spanning-tree" Algorithm(149, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, routine=gds.kSpanningTree.write, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, k=1000, writeProperty=kst) } : 3
+
+# --- Memory caps on kgs.
+CloseSession
+CloseDatabase
+SetProp(memory.cap, cap:64M:256M:1G)
+{ "CapRounds"
+    OpenDatabase
+    OpenSession
+    { "cap-147-mst" Algorithm(147, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n) } : 2
+    { "cap-153-steiner" Algorithm(153, concurrency=4, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNodes=gql:RETURN [VALUE {MATCH (n:V {id: 100000}) RETURN n}, VALUE {MATCH (n:V {id: 300000}) RETURN n}, VALUE {MATCH (n:V {id: 500000}) RETURN n}, VALUE {MATCH (n:V {id: 700000}) RETURN n}]) } : 2
+    CloseSession
+    CloseDatabase
+    NewRound
+} : 3
+CacheSweep(cap-147-mst)
+
+RepSumByNameRound
+RepSumByName

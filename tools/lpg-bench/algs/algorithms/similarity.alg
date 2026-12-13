@@ -1,0 +1,100 @@
+# algorithms/similarity.alg - vector entries ALG-106 and ALG-107 (rmp #128; TS-30 Suites).
+#
+# Purpose: what K-nearest neighbours and the vector functions cost on synthetic vectors
+# (no dataset of the project holds vectors).
+# Data: synthetic graphs with synthetic vectors (fixed n 40 000, and size rounds).
+#
+# Pattern: Lucene conf/*.alg rounds of a setting (lucene/benchmark @ 3d903e3) and
+# luceneutil per-task competitions (@ 0617f58), both Apache-2.0; the study table
+# with each entry's input, parameters, complexity and memory class is rmp #128's
+# DECISION comments.
+#
+# Rounds: parallel entries run in a "ConcRounds" sequence over concurrency 1, 2, 4,
+# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds"
+# reload a seeded synthetic graph (LPG_BENCH_SEED, Zipf skew synthetic.skew) at
+# each size (columns n, m), so the panel fits the growth exponent; entries there
+# pass their concurrency explicitly. "CapRounds" reopen the last dataset under the
+# memory.cap values (column cap).
+# Synthetic properties (vectors, coordinates, prizes, capacities) are written by
+# a "prep-*" step: a gql: value of a no-op ALG-204 call on an empty projection
+# (label Prep) runs the SET once; values are a fixed-constant hash of the node
+# key, the same in every process (lpg-bench has no GQL statement task: rmp #128).
+#
+# Metrics to read: elapsedSec per named sequence and round; the phase split
+# (algorithm.projection.* against algorithm.compute.*; phase.* of the *-phases
+# sequences, 3 computations on one projection); speedup, efficiency and the
+# Karp-Flatt serial fraction over ConcRounds; the growth exponent over
+# SizeRounds next to the complexity of the #128 table; heap peak and
+# store.spill_bytes; the cache verdict and the CacheSweep tables of CapRounds;
+# refusals (51N72, 51N73) and failures, which are findings.
+#
+# Checks: every Algorithm and AlgorithmPhases run records its result checksum
+# keyed by routine, configuration without concurrency, and data version, so
+# each repetition and every concurrency must agree (TS-25 Determinism,
+# FR-ALG-006); GraphalyticsKernel compares with the reference outputs; QueryAll
+# keys each function call by query and parameters.
+#
+# Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/algorithms/similarity.alg
+#      (I/O and durability columns are valid on persistent storage only.)
+
+graph.source=synthetic
+memory.cap=1G
+batch.size=1000
+concurrency=conc:1:2:4:8:16
+synthetic.types=2
+report.metrics=algorithm.projection.duration,algorithm.projection.peak_bytes,algorithm.compute.duration,algorithm.compute.peak_bytes,page_cache.hits,page_cache.page_faults,page_cache.evictions,page_cache.evicted_unused,store.spill_bytes
+log.step=0
+task.max.depth.log=1
+synthetic.skew=1.0
+tasks.file=similarity.tasks
+tasks.per.category=50
+task.repeat.count=5
+source.forever=true
+tasks.sample.Cosine=MATCH (a:N)-[:T0]->(b:N) RETURN a.v AS v1, b.v AS v2 ORDER BY a.id, b.id LIMIT 200
+tasks.sample.Pearson=MATCH (a:N)-[:T0]->(b:N) RETURN a.v AS v1, b.v AS v2 ORDER BY a.id, b.id LIMIT 200
+tasks.sample.Euclidean=MATCH (a:N)-[:T0]->(b:N) RETURN a.v AS v1, b.v AS v2 ORDER BY a.id, b.id LIMIT 200
+tasks.sample.EuclideanDistance=MATCH (a:N)-[:T0]->(b:N) RETURN a.v AS v1, b.v AS v2 ORDER BY a.id, b.id LIMIT 200
+tasks.sample.Jaccard=MATCH (a:N)-[:T0]->(b:N) RETURN a.v AS v1, b.v AS v2 ORDER BY a.id, b.id LIMIT 200
+tasks.sample.Overlap=MATCH (a:N)-[:T0]->(b:N) RETURN a.v AS v1, b.v AS v2 ORDER BY a.id, b.id LIMIT 200
+
+# --- Fixed synthetic graph (n 40 000, m 160 000) with synthetic 8-dimensional vectors n.v: ALG-106 over concurrency, ALG-107 through GQL.
+SetProp(graph.source, synthetic)
+SetProp(synthetic.nodes, 40000)
+SetProp(synthetic.edges, 160000)
+ResetSystemErase
+CreateDatabase
+BulkImport
+CreateIndex(range, node, N, id)
+OpenSession
+# prep: synthetic 8-dimensional vector n.v on every :N (fixed-constant hash of n.id, values in [0, 1))
+{ "prep-vectors-N" -Algorithm(204, concurrency=1, nodeLabels=Prep, degreeSequence=gql:MATCH (n:N) SET n.v = [MOD(n.id * 7919 + 1, 1000003) / 1000003.0, MOD(n.id * 104729 + 2, 1000003) / 1000003.0, MOD(n.id * 1299709 + 3, 1000003) / 1000003.0, MOD(n.id * 15485863 + 4, 1000003) / 1000003.0, MOD(n.id * 179424673 + 5, 1000003) / 1000003.0, MOD(n.id * 2147483647 + 6, 1000003) / 1000003.0, MOD(n.id * 32452843 + 7, 1000003) / 1000003.0, MOD(n.id * 49979687 + 8, 1000003) / 1000003.0] RETURN [1, 1] AS d) }
+{ "ConcRounds-knn"
+    { "106-knn" Algorithm(106, nodeLabels=N, nodeProperties=v, topK=10) } : 3
+    NewRound
+} : 5
+{ "106-knn-phases" AlgorithmPhases(106, computes=3, concurrency=4, nodeLabels=N, nodeProperties=v, topK=10) }
+# ALG-107 through GQL (similarity.tasks): 6 functions x 50 sampled vector pairs x 5 repetitions.
+{ "107-vector-functions" QueryAll } : 1500
+CloseSession
+CloseDatabase
+
+# --- Size rounds: ALG-106 (NN-descent, empirically ~n^1.14).
+SetProp(graph.source, synthetic)
+SetProp(synthetic.nodes, n:5000:10000:20000:40000)
+SetProp(synthetic.edges, m:20000:40000:80000:160000)
+{ "SizeRounds"
+    ResetSystemErase
+    CreateDatabase
+    BulkImport
+    CreateIndex(range, node, N, id)
+    OpenSession
+    # prep: synthetic 8-dimensional vector n.v on every :N (fixed-constant hash of n.id, values in [0, 1))
+    { "prep-vectors-N" -Algorithm(204, concurrency=1, nodeLabels=Prep, degreeSequence=gql:MATCH (n:N) SET n.v = [MOD(n.id * 7919 + 1, 1000003) / 1000003.0, MOD(n.id * 104729 + 2, 1000003) / 1000003.0, MOD(n.id * 1299709 + 3, 1000003) / 1000003.0, MOD(n.id * 15485863 + 4, 1000003) / 1000003.0, MOD(n.id * 179424673 + 5, 1000003) / 1000003.0, MOD(n.id * 2147483647 + 6, 1000003) / 1000003.0, MOD(n.id * 32452843 + 7, 1000003) / 1000003.0, MOD(n.id * 49979687 + 8, 1000003) / 1000003.0] RETURN [1, 1] AS d) }
+    { "106-knn-sweep" Algorithm(106, concurrency=4, nodeLabels=N, nodeProperties=v, topK=10) } : 2
+    CloseSession
+    CloseDatabase
+    NewRound
+} : 4
+
+RepSumByNameRound
+RepSumByName
