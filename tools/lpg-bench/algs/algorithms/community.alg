@@ -2,7 +2,7 @@
 #
 # Purpose: what each community and clustering entry costs on the weighted undirected kgs,
 # spectral clustering on KNOWS, and the vector entries on synthetic vectors.
-# Data: synthetic (fixed n 10 000, and size rounds), snb:quick (KNOWS), graphalytics:kgs.
+# Data: synthetic (fixed n 10 000, and size rounds of ALG-081), SNB KNOWS subgraph size rounds, snb:quick (KNOWS), graphalytics:kgs.
 #
 # Pattern: Lucene conf/*.alg rounds of a setting (lucene/benchmark @ 3d903e3) and
 # luceneutil per-task competitions (@ 0617f58), both Apache-2.0; the study table
@@ -10,15 +10,18 @@
 # DECISION comments.
 #
 # Rounds: parallel entries run in a "ConcRounds" sequence over concurrency 1, 2, 4,
-# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds"
-# reload a seeded synthetic graph (LPG_BENCH_SEED, Zipf skew synthetic.skew) at
-# each size (columns n, m), so the panel fits the growth exponent; entries there
-# pass their concurrency explicitly. "CapRounds" reopen the last dataset under the
-# memory.cap values (column cap).
+# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds-<tag>"
+# load, at each size, a seeded random-walk subgraph sample of the entry's dataset
+# (graph.source=<dataset>:subgraph(n=sizes.<tag>, ...), column n_<tag>; rmp #207),
+# or, where an entry needs a synthetic shape or property, a seeded synthetic graph
+# (columns n, m; Zipf skew synthetic.skew); both derive from the static seed, so
+# every process loads the same graph. The panel fits the growth exponent over the
+# rounds; a sweep written as named sequences is fitted through its property
+# growth.sizes.<group>. Entries there pass their concurrency explicitly.
+# "CapRounds" reopen the last dataset under the memory.cap values (column cap).
 # Synthetic properties (vectors, coordinates, prizes, capacities) are written by
-# a "prep-*" step: a gql: value of a no-op ALG-204 call on an empty projection
-# (label Prep) runs the SET once; values are a fixed-constant hash of the node
-# key, the same in every process (lpg-bench has no GQL statement task: rmp #128).
+# a "set-*" GqlWrite statement; values are a fixed-constant hash of the node key,
+# the same in every process.
 #
 # Metrics to read: elapsedSec per named sequence and round; the phase split
 # (algorithm.projection.* against algorithm.compute.*; phase.* of the *-phases
@@ -32,7 +35,7 @@
 # keyed by routine, configuration without concurrency, and data version, so
 # each repetition and every concurrency must agree (TS-25 Determinism,
 # FR-ALG-006); GraphalyticsKernel compares with the reference outputs; QueryAll
-# keys each function call by query and parameters.
+# keys each function call by query and parameters; GqlWrite checks its counters.
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/algorithms/community.alg
 #      (I/O and durability columns are valid on persistent storage only.)
@@ -56,8 +59,8 @@ CreateDatabase
 BulkImport
 CreateIndex(range, node, N, id)
 OpenSession
-# prep: synthetic 8-dimensional vector n.v on every :N (fixed-constant hash of n.id, values in [0, 1))
-{ "prep-vectors-N" -Algorithm(204, concurrency=1, nodeLabels=Prep, degreeSequence=gql:MATCH (n:N) SET n.v = [MOD(n.id * 7919 + 1, 1000003) / 1000003.0, MOD(n.id * 104729 + 2, 1000003) / 1000003.0, MOD(n.id * 1299709 + 3, 1000003) / 1000003.0, MOD(n.id * 15485863 + 4, 1000003) / 1000003.0, MOD(n.id * 179424673 + 5, 1000003) / 1000003.0, MOD(n.id * 2147483647 + 6, 1000003) / 1000003.0, MOD(n.id * 32452843 + 7, 1000003) / 1000003.0, MOD(n.id * 49979687 + 8, 1000003) / 1000003.0] RETURN [1, 1] AS d) }
+# write: synthetic 8-dimensional vector n.v on every :N (fixed-constant hash of n.id, values in [0, 1))
+{ "set-vectors-N" GqlWrite(gql=MATCH (n:N) SET n.v = [MOD(n.id * 7919 + 1, 1000003) / 1000003.0, MOD(n.id * 104729 + 2, 1000003) / 1000003.0, MOD(n.id * 1299709 + 3, 1000003) / 1000003.0, MOD(n.id * 15485863 + 4, 1000003) / 1000003.0, MOD(n.id * 179424673 + 5, 1000003) / 1000003.0, MOD(n.id * 2147483647 + 6, 1000003) / 1000003.0, MOD(n.id * 32452843 + 7, 1000003) / 1000003.0, MOD(n.id * 49979687 + 8, 1000003) / 1000003.0]) }
 { "ConcRounds-vectors"
     { "080-kmeans" Algorithm(080, nodeLabels=N, nodeProperty=v, k=10) } : 3
     { "081-hdbscan" Algorithm(081, nodeLabels=N, nodeProperty=v) } : 3
@@ -68,7 +71,7 @@ OpenSession
 CloseSession
 CloseDatabase
 
-# --- Size rounds: dense spectral entries (O(n^3)) and HDBSCAN (O(N^2 d)).
+# --- Size rounds: HDBSCAN (O(N^2 d)) on seeded synthetic graphs with synthetic vectors (no dataset holds vectors).
 SetProp(graph.source, synthetic)
 SetProp(synthetic.nodes, n:250:500:1000:2000)
 SetProp(synthetic.edges, m:1000:2000:4000:8000)
@@ -78,11 +81,25 @@ SetProp(synthetic.edges, m:1000:2000:4000:8000)
     BulkImport
     CreateIndex(range, node, N, id)
     OpenSession
-    # prep: synthetic 8-dimensional vector n.v on every :N (fixed-constant hash of n.id, values in [0, 1))
-    { "prep-vectors-N" -Algorithm(204, concurrency=1, nodeLabels=Prep, degreeSequence=gql:MATCH (n:N) SET n.v = [MOD(n.id * 7919 + 1, 1000003) / 1000003.0, MOD(n.id * 104729 + 2, 1000003) / 1000003.0, MOD(n.id * 1299709 + 3, 1000003) / 1000003.0, MOD(n.id * 15485863 + 4, 1000003) / 1000003.0, MOD(n.id * 179424673 + 5, 1000003) / 1000003.0, MOD(n.id * 2147483647 + 6, 1000003) / 1000003.0, MOD(n.id * 32452843 + 7, 1000003) / 1000003.0, MOD(n.id * 49979687 + 8, 1000003) / 1000003.0] RETURN [1, 1] AS d) }
-    { "076-spectral-sweep" Algorithm(076, concurrency=1, nodeLabels=N, arg.num_clusters=8) } : 2
-    { "077-balanced-cut-sweep" Algorithm(077, concurrency=1, nodeLabels=N, arg.num_clusters=8) } : 2
+    # write: synthetic 8-dimensional vector n.v on every :N (fixed-constant hash of n.id, values in [0, 1))
+    { "set-vectors-N" GqlWrite(gql=MATCH (n:N) SET n.v = [MOD(n.id * 7919 + 1, 1000003) / 1000003.0, MOD(n.id * 104729 + 2, 1000003) / 1000003.0, MOD(n.id * 1299709 + 3, 1000003) / 1000003.0, MOD(n.id * 15485863 + 4, 1000003) / 1000003.0, MOD(n.id * 179424673 + 5, 1000003) / 1000003.0, MOD(n.id * 2147483647 + 6, 1000003) / 1000003.0, MOD(n.id * 32452843 + 7, 1000003) / 1000003.0, MOD(n.id * 49979687 + 8, 1000003) / 1000003.0]) }
     { "081-hdbscan-sweep" Algorithm(081, concurrency=4, nodeLabels=N, nodeProperty=v) } : 2
+    CloseSession
+    CloseDatabase
+    NewRound
+} : 4
+
+# --- Size rounds: dense spectral entries (O(n^3)) on random-walk subgraphs of SNB KNOWS.
+SetProp(graph.source, snb:quick:subgraph(n=sizes.knows, seed=1, types=KNOWS))
+SetProp(sizes.knows, n_knows:200:400:800:1600)
+{ "SizeRounds-knows"
+    ResetSystemErase
+    CreateDatabase
+    BulkImport
+    CreateIndex(range, node, Person, id)
+    OpenSession
+    { "076-spectral-sweep" Algorithm(076, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, arg.num_clusters=8) } : 2
+    { "077-balanced-cut-sweep" Algorithm(077, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, arg.num_clusters=8) } : 2
     CloseSession
     CloseDatabase
     NewRound
@@ -124,8 +141,8 @@ OpenSession
     { "063-graphalytics-cdlp" GraphalyticsKernel(cdlp) } : 2
     NewRound
 } : 5
-# prep: Louvain's write mode stores communityProperty 'community' for ALG-082 (measured as a write-mode run).
-{ "prep-061-louvain-write" Algorithm(061, concurrency=4, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, routine=gds.louvain.write, writeProperty=community) } : 1
+# write: Louvain's write mode stores communityProperty 'community' for ALG-082 (measured as a write-mode run).
+{ "061-louvain-write-community" Algorithm(061, concurrency=4, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, routine=gds.louvain.write, writeProperty=community) } : 1
 { "ConcRounds-quality"
     { "082-modularity" Algorithm(082, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, communityProperty=community) } : 3
     { "082-conductance" Algorithm(082, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, routine=gds.conductance.stream, communityProperty=community) } : 3

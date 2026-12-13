@@ -1,8 +1,8 @@
 # algorithms/flow.alg - flow entries ALG-155 and ALG-157 (rmp #128; TS-30 Suites).
 #
 # Purpose: what the flow entries cost on KNOWS, kgs (157) and over size rounds; ALG-155 on kgs
-# is the opt-in file flow-kgs.alg.
-# Data: synthetic size rounds with synthetic capacities, snb:quick (KNOWS), graphalytics:kgs (157).
+# is in flow-kgs.alg, under a time limit.
+# Data: kgs subgraph size rounds, snb:quick (KNOWS), graphalytics:kgs (157; 155 in flow-kgs.alg).
 #
 # Pattern: Lucene conf/*.alg rounds of a setting (lucene/benchmark @ 3d903e3) and
 # luceneutil per-task competitions (@ 0617f58), both Apache-2.0; the study table
@@ -10,15 +10,18 @@
 # DECISION comments.
 #
 # Rounds: parallel entries run in a "ConcRounds" sequence over concurrency 1, 2, 4,
-# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds"
-# reload a seeded synthetic graph (LPG_BENCH_SEED, Zipf skew synthetic.skew) at
-# each size (columns n, m), so the panel fits the growth exponent; entries there
-# pass their concurrency explicitly. "CapRounds" reopen the last dataset under the
-# memory.cap values (column cap).
+# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds-<tag>"
+# load, at each size, a seeded random-walk subgraph sample of the entry's dataset
+# (graph.source=<dataset>:subgraph(n=sizes.<tag>, ...), column n_<tag>; rmp #207),
+# or, where an entry needs a synthetic shape or property, a seeded synthetic graph
+# (columns n, m; Zipf skew synthetic.skew); both derive from the static seed, so
+# every process loads the same graph. The panel fits the growth exponent over the
+# rounds; a sweep written as named sequences is fitted through its property
+# growth.sizes.<group>. Entries there pass their concurrency explicitly.
+# "CapRounds" reopen the last dataset under the memory.cap values (column cap).
 # Synthetic properties (vectors, coordinates, prizes, capacities) are written by
-# a "prep-*" step: a gql: value of a no-op ALG-204 call on an empty projection
-# (label Prep) runs the SET once; values are a fixed-constant hash of the node
-# key, the same in every process (lpg-bench has no GQL statement task: rmp #128).
+# a "set-*" GqlWrite statement; values are a fixed-constant hash of the node key,
+# the same in every process.
 #
 # Metrics to read: elapsedSec per named sequence and round; the phase split
 # (algorithm.projection.* against algorithm.compute.*; phase.* of the *-phases
@@ -32,12 +35,12 @@
 # keyed by routine, configuration without concurrency, and data version, so
 # each repetition and every concurrency must agree (TS-25 Determinism,
 # FR-ALG-006); GraphalyticsKernel compares with the reference outputs; QueryAll
-# keys each function call by query and parameters.
+# keys each function call by query and parameters; GqlWrite checks its counters.
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/algorithms/flow.alg
 #      (I/O and durability columns are valid on persistent storage only.)
 
-graph.source=synthetic
+graph.source=graphalytics:kgs:subgraph(n=sizes.kgs, seed=1, start=239044)
 memory.cap=4G
 batch.size=1000
 concurrency=conc:1:2:4:8:16
@@ -47,20 +50,18 @@ log.step=0
 task.max.depth.log=1
 synthetic.skew=1.0
 
-# --- Size rounds with synthetic capacities and costs: ALG-155 (O(n^2 m) generic push-relabel) and ALG-157.
-SetProp(graph.source, synthetic)
-SetProp(synthetic.nodes, n:2000:4000:8000:16000)
-SetProp(synthetic.edges, m:8000:16000:32000:64000)
-{ "SizeRounds"
+# --- Size rounds on random-walk subgraphs of kgs from vertex 239044 (UNDIRECTED, weight as capacity and cost):
+# ALG-155 (O(n^2 m) generic push-relabel) and ALG-157, to the sample's node of greatest id.
+SetProp(graph.source, graphalytics:kgs:subgraph(n=sizes.kgs, seed=1, start=239044))
+SetProp(sizes.kgs, n_kgs:2000:4000:8000:16000)
+{ "SizeRounds-kgs"
     ResetSystemErase
     CreateDatabase
     BulkImport
-    CreateIndex(range, node, N, id)
+    CreateIndex(range, node, V, id)
     OpenSession
-    # prep: synthetic edge capacity e.cap in 1..100 and cost e.cost in 1..50 between :N nodes (fixed-constant hash of the end ids)
-    { "prep-capacity-N" -Algorithm(204, concurrency=1, nodeLabels=Prep, degreeSequence=gql:MATCH (a:N)-[e]->(b:N) SET e.cap = MOD(a.id * 7919 + b.id * 104729 + 1, 100) + 1.0 SET e.cost = MOD(a.id * 104729 + b.id * 7919 + 3, 50) + 1.0 RETURN [1, 1] AS d) }
-    { "155-max-flow-sweep" Algorithm(155, concurrency=4, nodeLabels=N, sourceNodes=gql:MATCH (n:N {id: 0}) RETURN n, targetNodes=gql:MATCH (n:N {id: 1}) RETURN n, capacityProperty=cap) } : 2
-    { "157-min-cost-flow-sweep" Algorithm(157, concurrency=1, nodeLabels=N, sourceNodes=gql:MATCH (n:N {id: 0}) RETURN n, targetNodes=gql:MATCH (n:N {id: 1}) RETURN n, capacityProperty=cap, costProperty=cost) } : 2
+    { "155-max-flow-sweep" Algorithm(155, concurrency=4, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, sourceNodes=gql:MATCH (n:V {id: 239044}) RETURN n, targetNodes=gql:MATCH (n:V) RETURN n ORDER BY n.id DESC LIMIT 1, capacityProperty=weight) } : 2
+    { "157-min-cost-flow-sweep" Algorithm(157, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, sourceNodes=gql:MATCH (n:V {id: 239044}) RETURN n, targetNodes=gql:MATCH (n:V) RETURN n ORDER BY n.id DESC LIMIT 1, capacityProperty=weight, costProperty=weight) } : 2
     CloseSession
     CloseDatabase
     NewRound

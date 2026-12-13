@@ -2,7 +2,7 @@
 #
 # Purpose: what VF2 costs on equal projections over size rounds and on patterns of the SNB
 # Place hierarchy.
-# Data: synthetic size rounds, snb:quick (Place hierarchy).
+# Data: SNB KNOWS subgraph size rounds, snb:quick (Place hierarchy).
 #
 # Pattern: Lucene conf/*.alg rounds of a setting (lucene/benchmark @ 3d903e3) and
 # luceneutil per-task competitions (@ 0617f58), both Apache-2.0; the study table
@@ -10,15 +10,18 @@
 # DECISION comments.
 #
 # Rounds: parallel entries run in a "ConcRounds" sequence over concurrency 1, 2, 4,
-# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds"
-# reload a seeded synthetic graph (LPG_BENCH_SEED, Zipf skew synthetic.skew) at
-# each size (columns n, m), so the panel fits the growth exponent; entries there
-# pass their concurrency explicitly. "CapRounds" reopen the last dataset under the
-# memory.cap values (column cap).
+# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds-<tag>"
+# load, at each size, a seeded random-walk subgraph sample of the entry's dataset
+# (graph.source=<dataset>:subgraph(n=sizes.<tag>, ...), column n_<tag>; rmp #207),
+# or, where an entry needs a synthetic shape or property, a seeded synthetic graph
+# (columns n, m; Zipf skew synthetic.skew); both derive from the static seed, so
+# every process loads the same graph. The panel fits the growth exponent over the
+# rounds; a sweep written as named sequences is fitted through its property
+# growth.sizes.<group>. Entries there pass their concurrency explicitly.
+# "CapRounds" reopen the last dataset under the memory.cap values (column cap).
 # Synthetic properties (vectors, coordinates, prizes, capacities) are written by
-# a "prep-*" step: a gql: value of a no-op ALG-204 call on an empty projection
-# (label Prep) runs the SET once; values are a fixed-constant hash of the node
-# key, the same in every process (lpg-bench has no GQL statement task: rmp #128).
+# a "set-*" GqlWrite statement; values are a fixed-constant hash of the node key,
+# the same in every process.
 #
 # Metrics to read: elapsedSec per named sequence and round; the phase split
 # (algorithm.projection.* against algorithm.compute.*; phase.* of the *-phases
@@ -32,12 +35,12 @@
 # keyed by routine, configuration without concurrency, and data version, so
 # each repetition and every concurrency must agree (TS-25 Determinism,
 # FR-ALG-006); GraphalyticsKernel compares with the reference outputs; QueryAll
-# keys each function call by query and parameters.
+# keys each function call by query and parameters; GqlWrite checks its counters.
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/algorithms/isomorphism.alg
 #      (I/O and durability columns are valid on persistent storage only.)
 
-graph.source=synthetic
+graph.source=snb:quick:subgraph(n=sizes.knows, seed=1, types=KNOWS)
 memory.cap=1G
 batch.size=1000
 concurrency=conc:1:2:4:8:16
@@ -46,19 +49,19 @@ report.metrics=algorithm.projection.duration,algorithm.projection.peak_bytes,alg
 log.step=0
 task.max.depth.log=1
 synthetic.skew=1.0
+growth.sizes.190-subgraph-pattern=190-subgraph-continent@6, 190-subgraph-continent-country@117, 190-subgraph-place@1460
 
-# --- Size rounds: VF2 with the second projection equal to the first (the matching path, O(n^2) best case).
-SetProp(graph.source, synthetic)
-SetProp(synthetic.nodes, n:1000:2000:4000:8000)
-SetProp(synthetic.edges, m:4000:8000:16000:32000)
-{ "SizeRounds"
+# --- Size rounds: VF2 with the second projection equal to the first (the matching path, O(n^2) best case), on random-walk subgraphs of SNB KNOWS.
+SetProp(graph.source, snb:quick:subgraph(n=sizes.knows, seed=1, types=KNOWS))
+SetProp(sizes.knows, n_knows:200:400:800:1600)
+{ "SizeRounds-knows"
     ResetSystemErase
     CreateDatabase
     BulkImport
-    CreateIndex(range, node, N, id)
+    CreateIndex(range, node, Person, id)
     OpenSession
-    { "189-isomorphic-sweep" Algorithm(189, concurrency=1, nodeLabels=N, relationshipTypes=T0, otherNodeLabels=N, otherRelationshipTypes=T0) } : 2
-    { "190-subgraph-isomorphic-sweep" Algorithm(190, concurrency=1, nodeLabels=N, relationshipTypes=T0, otherNodeLabels=N, otherRelationshipTypes=T0) } : 2
+    { "189-isomorphic-sweep" Algorithm(189, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, otherNodeLabels=Person, otherRelationshipTypes=KNOWS) } : 2
+    { "190-subgraph-isomorphic-sweep" Algorithm(190, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, otherNodeLabels=Person, otherRelationshipTypes=KNOWS) } : 2
     CloseSession
     CloseDatabase
     NewRound

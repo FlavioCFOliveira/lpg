@@ -115,6 +115,12 @@ impl GraphSource {
     /// A missing manifest or file, with the command that prepares the
     /// dataset; a malformed manifest.
     pub fn open(datasets_dir: &Path, spec: &str) -> Result<GraphSource, TaskError> {
+        if super::subgraph::is_subgraph(spec) {
+            return Err(TaskError::Fatal(format!(
+                "graph.source={spec}: a subgraph sample is built by the run \
+                 (feeds::subgraph::resolve); this reader takes a whole dataset"
+            )));
+        }
         let (dataset, part) = split_spec(spec);
         if !matches!(dataset, "portal-base" | "snb" | "graphalytics") {
             return Err(TaskError::Fatal(format!(

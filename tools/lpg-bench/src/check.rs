@@ -6,7 +6,8 @@
 //! Checked: the properties header, the algorithm grammar (TS-30 Algorithm
 //! files), each task's name against the registry and its parameters
 //! against its factory (as `exec::build` does, but every problem is
-//! listed, not only the first), `: Ns` on a parallel sequence, and every
+//! listed, not only the first; the parameter `timeout=` of any task is
+//! checked as the executor reads it), `: Ns` on a parallel sequence, and every
 //! task file a property names (`tasks.file`, `snb.tasks.file`: luceneutil's
 //! `Category: <GQL>` form). Not checkable without a run: the GQL itself,
 //! the parameter rows of a task file, and the datasets.
@@ -89,9 +90,16 @@ fn walk(node: &Node, registry: &Registry, names: &BTreeSet<&str>, r: &mut CheckR
                     .push(format!("line {}: unknown task {:?}", t.line, t.name));
                 return;
             }
+            let params = match crate::exec::split_timeout(t.params.as_deref()) {
+                Ok((p, _)) => p,
+                Err(e) => {
+                    r.problems.push(format!("line {}: {}: {e}", t.line, t.name));
+                    return;
+                }
+            };
             let spec = TaskSpec {
                 name: t.name.clone(),
-                params: t.params.clone(),
+                params,
                 prefix: t.prefix.clone(),
                 line: t.line,
             };

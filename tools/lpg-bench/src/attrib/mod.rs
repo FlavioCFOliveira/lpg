@@ -15,7 +15,8 @@
 //! | Speedup S(*p*) | T(1) / T(*p*), T the mean elapsed per run in the rounds of `concurrency` = *p* |
 //! | Efficiency | S(*p*) / *p* |
 //! | Karp–Flatt serial fraction | *e* = (1/S − 1/*p*) / (1 − 1/*p*), *p* > 1 (Karp and Flatt, CACM 33(5):539–543, 1990; the paper was not read, the formula is rmp #193's) |
-//! | Growth exponent | least-squares slope of ln T (and ln peak bytes) against ln *n*, *n* the graph's elements (nodes + edges of `graph.source`) of each round, with the slope's standard error |
+//! | Growth exponent | least-squares slope of ln T (and ln peak bytes) against ln *n*, *n* the graph's elements (nodes + edges of `graph.source`, of the synthetic shape, or of the subgraph sample) of each round, with the slope's standard error |
+//! | Growth over named sequences | the same fit over the sequences a property `growth.sizes.<group>=<sequence>@<n>, …` lists, *n* the size written for each; T a sequence's mean elapsed per run divided by its repetitions (the `_N` of its report name) |
 //!
 //! The dominant cause of a task is the larger of its on-CPU and off-CPU
 //! shares (Brendan Gregg's USE method: utilisation first, then
@@ -224,6 +225,8 @@ pub struct Panel {
     pub extras_runs: u64,
     /// Failed, refused and timed-out runs: run, outcome, message.
     pub failures: Vec<(u64, String, String)>,
+    /// Σ elapsed of those runs, ns.
+    pub failed_ns: u64,
     /// The cache diagnosis.
     pub cache: Option<Diagnosis>,
     /// Phase lines.
@@ -269,6 +272,7 @@ pub fn panels(run: &PerfRunData) -> Vec<Panel> {
                     extras: crate::ext::Extras::default(),
                     extras_runs: 0,
                     failures: Vec::new(),
+                    failed_ns: 0,
                     cache: None,
                     phases: Vec::new(),
                     scaling: Vec::new(),
@@ -279,6 +283,7 @@ pub fn panels(run: &PerfRunData) -> Vec<Panel> {
         };
         let p = &mut out[i];
         if s.outcome != Outcome::Ok {
+            p.failed_ns += s.elapsed_ns;
             p.failures.push((
                 s.run_num,
                 s.outcome.kind().to_owned(),
@@ -423,6 +428,13 @@ fn growth_point(
     w: &Welford,
     peak: Option<&(u64, u64)>,
 ) {
+    // A subgraph sample whose size changes by round (rmp #207).
+    if let Some(n) = crate::feeds::subgraph::size_in_round(run, cfg, r) {
+        #[allow(clippy::cast_precision_loss)]
+        let pk = peak.map(|(b, c)| *b as f64 / (*c).max(1) as f64);
+        sizes.push((n, w.mean, pk));
+        return;
+    }
     // Only rounds where the source's size is a by-round property count:
     // a source fixed for the whole run gives one size.
     let by_round = ["graph.source", "synthetic.nodes", "synthetic.edges"]
@@ -456,6 +468,106 @@ fn growth_point(
         let pk = peak.map(|(b, c)| *b as f64 / (*c).max(1) as f64);
         sizes.push((n, w.mean, pk));
     }
+}
+
+/// One point of a named-sequence sweep: the sequence, its size, and its
+/// mean elapsed per repetition and mean peak bytes, or why they are
+/// unavailable.
+pub type SweepPoint = (String, f64, Result<(f64, Option<f64>), String>);
+
+/// The sweeps of the properties `growth.sizes.<group>` (module
+/// documentation): by group, its points, or the property's error.
+#[must_use]
+pub fn named_sweeps(run: &PerfRunData) -> Vec<(String, Result<Vec<SweepPoint>, String>)> {
+    let props: Vec<(String, String)> = run
+        .config()
+        .resolved()
+        .into_iter()
+        .filter(|(k, _)| k.starts_with("growth.sizes."))
+        .collect();
+    if props.is_empty() {
+        return Vec::new();
+    }
+    let stats = run.points().task_stats();
+    props
+        .into_iter()
+        .map(|(k, v)| {
+            let group = k["growth.sizes.".len()..].to_owned();
+            (group, sweep_points(&k, &v, &stats))
+        })
+        .collect()
+}
+
+/// The repetitions a report name's suffix states: `<seq>_<N>…` gives N.
+fn reps_of(rest: &str) -> u64 {
+    rest.strip_prefix('_')
+        .map(|r| {
+            r.chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+        })
+        .and_then(|d| d.parse().ok())
+        .unwrap_or(1)
+}
+
+fn sweep_points(key: &str, value: &str, stats: &[TaskStats]) -> Result<Vec<SweepPoint>, String> {
+    let mut out = Vec::new();
+    for item in value.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+        let (seq, n) = item
+            .rsplit_once('@')
+            .ok_or_else(|| format!("{key}: {item:?} is not <sequence>@<size>"))?;
+        let (seq, n) = (seq.trim(), n.trim());
+        let size: f64 = n
+            .parse()
+            .ok()
+            .filter(|x: &f64| x.is_finite() && *x > 0.0)
+            .ok_or_else(|| format!("{key}: size {n:?} of {seq} is not a number > 0"))?;
+        // The sequence's report name: the name, then `_N`, a rate, `_Par`.
+        let names: std::collections::BTreeSet<&str> = stats
+            .iter()
+            .map(|s| s.name.as_str())
+            .filter(|nm| {
+                nm.strip_prefix(seq)
+                    .is_some_and(|r| r.is_empty() || (r.starts_with('_') && !r.contains(' ')))
+            })
+            .collect();
+        let point = match names.len() {
+            0 => Err(format!("no run of a sequence named {seq}")),
+            1 => {
+                let name = *names.iter().next().expect("one");
+                let reps = reps_of(&name[seq.len()..]).max(1);
+                let mut w = Welford::default();
+                let (mut peak, mut peaks) = (0u64, 0u64);
+                for s in stats
+                    .iter()
+                    .filter(|s| s.name == name && s.outcome == Outcome::Ok)
+                {
+                    w.merge(&s.elapsed);
+                    if let Ok(a) = &s.resources.alloc
+                        && a.peak_available
+                    {
+                        peak += a.peak_bytes;
+                        peaks += 1;
+                    }
+                }
+                if w.n == 0 {
+                    Err(format!("{name}: no completed run"))
+                } else {
+                    #[allow(clippy::cast_precision_loss)]
+                    Ok((
+                        w.mean / reps as f64,
+                        (peaks > 0).then(|| peak as f64 / peaks as f64),
+                    ))
+                }
+            }
+            _ => Err(format!(
+                "several sequences match {seq}: {}",
+                names.into_iter().collect::<Vec<_>>().join(", ")
+            )),
+        };
+        out.push((seq.to_owned(), size, point));
+    }
+    Ok(out)
 }
 
 fn fmt_opt(x: Option<f64>, digits: usize) -> String {
@@ -774,6 +886,10 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
                     p.failures.len()
                 ));
             }
+            // A timed-out run is listed with its elapsed time and limit.
+            for (n, k, m) in p.failures.iter().filter(|f| f.1 == "timed out") {
+                lines.push(format!("run {n} {k}: {m}"));
+            }
             opps.push(Opportunity {
                 task: p.name.clone(),
                 cost_ns: s.elapsed_ns,
@@ -797,7 +913,9 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
         if p.stats.is_none() && !p.failures.is_empty() {
             opps.push(Opportunity {
                 task: p.name.clone(),
-                cost_ns: 0,
+                // A task that never completed ranks by the time its failed
+                // and timed-out runs took.
+                cost_ns: p.failed_ns,
                 lines: p
                     .failures
                     .iter()
@@ -806,6 +924,65 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
             });
         }
         tasks.push(Value::Object(j));
+    }
+    // Growth over named-sequence sweeps (`growth.sizes.<group>`).
+    let mut named = Vec::new();
+    for (group, r) in named_sweeps(run) {
+        let _ = writeln!(out, "  growth over named sequences {group}:");
+        match r {
+            Err(e) => {
+                let _ = writeln!(out, "    unavailable: {e}");
+                named.push(json!({ "group": group, "unavailable": e }));
+            }
+            Ok(points) => {
+                let mut pj = Vec::new();
+                for (seq, n, p) in &points {
+                    match p {
+                        Ok((t, pk)) => {
+                            let _ = writeln!(
+                                out,
+                                "    {seq}: n {n}; {:.3} ms per repetition; peak {}",
+                                t / 1e6,
+                                pk.map_or_else(|| "n/a".to_owned(), |b| format!("{b:.0} B"))
+                            );
+                            pj.push(json!({ "sequence": seq, "n": n, "t_mean_ns": t, "peak_bytes": pk }));
+                        }
+                        Err(e) => {
+                            let _ = writeln!(out, "    {seq}: n {n}; unavailable: {e}");
+                            pj.push(json!({ "sequence": seq, "n": n, "unavailable": e }));
+                        }
+                    }
+                }
+                let ok: Vec<(f64, f64, Option<f64>)> = points
+                    .iter()
+                    .filter_map(|(_, n, p)| p.as_ref().ok().map(|(t, pk)| (*n, *t, *pk)))
+                    .collect();
+                let fit_t = fit_loglog(&ok.iter().map(|g| (g.0, g.1)).collect::<Vec<_>>());
+                let fit_m = fit_loglog(
+                    &ok.iter()
+                        .filter_map(|g| g.2.map(|m| (g.0, m)))
+                        .collect::<Vec<_>>(),
+                );
+                let txt = |f: Option<Fit>| {
+                    f.map_or_else(
+                        || "n/a (fewer than two sizes with a figure)".to_owned(),
+                        |f| format!("{:.3} ± {} ({} sizes)", f.slope, fmt_opt(f.se, 3), f.n),
+                    )
+                };
+                let _ = writeln!(
+                    out,
+                    "    growth exponent: time {}, peak memory {}",
+                    txt(fit_t),
+                    txt(fit_m)
+                );
+                named.push(json!({
+                    "group": group,
+                    "points": pj,
+                    "time": fit_t.map(|f| json!({ "slope": f.slope, "se": f.se, "n": f.n })),
+                    "memory": fit_m.map(|f| json!({ "slope": f.slope, "se": f.se, "n": f.n })),
+                }));
+            }
+        }
     }
     opps.sort_by_key(|a| std::cmp::Reverse(a.cost_ns));
     let off_cpu = hot::off_cpu_status();
@@ -823,6 +1000,7 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
         "type": "attribution",
         "tasks": tasks,
         "total_task_elapsed_ns": total,
+        "named_growth": named,
         "opportunities": opps.iter().enumerate().map(|(i, o)| json!({
             "rank": i + 1, "task": o.task, "cost_ns": o.cost_ns, "facts": o.lines,
         })).collect::<Vec<_>>(),

@@ -2,7 +2,7 @@
 #
 # Purpose: what TSP costs by number of points, set cover by number of pairs, and vehicle
 # routing over size rounds.
-# Data: synthetic graphs with synthetic coordinates (fixed n 1 000, and size rounds).
+# Data: a fixed synthetic graph (n 1 000) with synthetic coordinates, SNB KNOWS subgraph size rounds with synthetic coordinates.
 #
 # Pattern: Lucene conf/*.alg rounds of a setting (lucene/benchmark @ 3d903e3) and
 # luceneutil per-task competitions (@ 0617f58), both Apache-2.0; the study table
@@ -10,15 +10,18 @@
 # DECISION comments.
 #
 # Rounds: parallel entries run in a "ConcRounds" sequence over concurrency 1, 2, 4,
-# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds"
-# reload a seeded synthetic graph (LPG_BENCH_SEED, Zipf skew synthetic.skew) at
-# each size (columns n, m), so the panel fits the growth exponent; entries there
-# pass their concurrency explicitly. "CapRounds" reopen the last dataset under the
-# memory.cap values (column cap).
+# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds-<tag>"
+# load, at each size, a seeded random-walk subgraph sample of the entry's dataset
+# (graph.source=<dataset>:subgraph(n=sizes.<tag>, ...), column n_<tag>; rmp #207),
+# or, where an entry needs a synthetic shape or property, a seeded synthetic graph
+# (columns n, m; Zipf skew synthetic.skew); both derive from the static seed, so
+# every process loads the same graph. The panel fits the growth exponent over the
+# rounds; a sweep written as named sequences is fitted through its property
+# growth.sizes.<group>. Entries there pass their concurrency explicitly.
+# "CapRounds" reopen the last dataset under the memory.cap values (column cap).
 # Synthetic properties (vectors, coordinates, prizes, capacities) are written by
-# a "prep-*" step: a gql: value of a no-op ALG-204 call on an empty projection
-# (label Prep) runs the SET once; values are a fixed-constant hash of the node
-# key, the same in every process (lpg-bench has no GQL statement task: rmp #128).
+# a "set-*" GqlWrite statement; values are a fixed-constant hash of the node key,
+# the same in every process.
 #
 # Metrics to read: elapsedSec per named sequence and round; the phase split
 # (algorithm.projection.* against algorithm.compute.*; phase.* of the *-phases
@@ -32,7 +35,7 @@
 # keyed by routine, configuration without concurrency, and data version, so
 # each repetition and every concurrency must agree (TS-25 Determinism,
 # FR-ALG-006); GraphalyticsKernel compares with the reference outputs; QueryAll
-# keys each function call by query and parameters.
+# keys each function call by query and parameters; GqlWrite checks its counters.
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/algorithms/other.alg
 #      (I/O and durability columns are valid on persistent storage only.)
@@ -46,6 +49,8 @@ report.metrics=algorithm.projection.duration,algorithm.projection.peak_bytes,alg
 log.step=0
 task.max.depth.log=1
 synthetic.skew=1.0
+growth.sizes.187-tsp=187-tsp-k8@8, 187-tsp-k16@16, 187-tsp-k32@32, 187-tsp-k64@64, 187-tsp-k128@128
+growth.sizes.178-set-cover=178-set-cover-64@64, 178-set-cover-256@256
 
 # --- Fixed synthetic graph (n 1 000, m 4 000) with synthetic coordinates: TSP by number of points; set cover.
 SetProp(graph.source, synthetic)
@@ -56,8 +61,8 @@ CreateDatabase
 BulkImport
 CreateIndex(range, node, N, id)
 OpenSession
-# prep: synthetic n.lat in [-90, 90) and n.lng in [-180, 180) on every :N (fixed-constant hash of n.id)
-{ "prep-coords-N" -Algorithm(204, concurrency=1, nodeLabels=Prep, degreeSequence=gql:MATCH (n:N) SET n.lat = MOD(n.id * 7919 + 13, 180000) / 1000.0 - 90.0 SET n.lng = MOD(n.id * 104729 + 7, 360000) / 1000.0 - 180.0 RETURN [1, 1] AS d) }
+# write: synthetic n.lat in [-90, 90) and n.lng in [-180, 180) on every :N (fixed-constant hash of n.id)
+{ "set-coords-N" GqlWrite(gql=MATCH (n:N) SET n.lat = MOD(n.id * 7919 + 13, 180000) / 1000.0 - 90.0 SET n.lng = MOD(n.id * 104729 + 7, 360000) / 1000.0 - 180.0) }
 { "187-tsp-k8" Algorithm(187, concurrency=1, nodeLabels=N, arg.points=gql:RETURN [VALUE {MATCH (n:N {id: 0}) RETURN n}, VALUE {MATCH (n:N {id: 1}) RETURN n}, VALUE {MATCH (n:N {id: 2}) RETURN n}, VALUE {MATCH (n:N {id: 3}) RETURN n}, VALUE {MATCH (n:N {id: 4}) RETURN n}, VALUE {MATCH (n:N {id: 5}) RETURN n}, VALUE {MATCH (n:N {id: 6}) RETURN n}, VALUE {MATCH (n:N {id: 7}) RETURN n}]) } : 3
 { "187-tsp-k16" Algorithm(187, concurrency=1, nodeLabels=N, arg.points=gql:RETURN [VALUE {MATCH (n:N {id: 0}) RETURN n}, VALUE {MATCH (n:N {id: 1}) RETURN n}, VALUE {MATCH (n:N {id: 2}) RETURN n}, VALUE {MATCH (n:N {id: 3}) RETURN n}, VALUE {MATCH (n:N {id: 4}) RETURN n}, VALUE {MATCH (n:N {id: 5}) RETURN n}, VALUE {MATCH (n:N {id: 6}) RETURN n}, VALUE {MATCH (n:N {id: 7}) RETURN n}, VALUE {MATCH (n:N {id: 8}) RETURN n}, VALUE {MATCH (n:N {id: 9}) RETURN n}, VALUE {MATCH (n:N {id: 10}) RETURN n}, VALUE {MATCH (n:N {id: 11}) RETURN n}, VALUE {MATCH (n:N {id: 12}) RETURN n}, VALUE {MATCH (n:N {id: 13}) RETURN n}, VALUE {MATCH (n:N {id: 14}) RETURN n}, VALUE {MATCH (n:N {id: 15}) RETURN n}]) } : 3
 { "187-tsp-k32" Algorithm(187, concurrency=1, nodeLabels=N, arg.points=gql:RETURN [VALUE {MATCH (n:N {id: 0}) RETURN n}, VALUE {MATCH (n:N {id: 1}) RETURN n}, VALUE {MATCH (n:N {id: 2}) RETURN n}, VALUE {MATCH (n:N {id: 3}) RETURN n}, VALUE {MATCH (n:N {id: 4}) RETURN n}, VALUE {MATCH (n:N {id: 5}) RETURN n}, VALUE {MATCH (n:N {id: 6}) RETURN n}, VALUE {MATCH (n:N {id: 7}) RETURN n}, VALUE {MATCH (n:N {id: 8}) RETURN n}, VALUE {MATCH (n:N {id: 9}) RETURN n}, VALUE {MATCH (n:N {id: 10}) RETURN n}, VALUE {MATCH (n:N {id: 11}) RETURN n}, VALUE {MATCH (n:N {id: 12}) RETURN n}, VALUE {MATCH (n:N {id: 13}) RETURN n}, VALUE {MATCH (n:N {id: 14}) RETURN n}, VALUE {MATCH (n:N {id: 15}) RETURN n}, VALUE {MATCH (n:N {id: 16}) RETURN n}, VALUE {MATCH (n:N {id: 17}) RETURN n}, VALUE {MATCH (n:N {id: 18}) RETURN n}, VALUE {MATCH (n:N {id: 19}) RETURN n}, VALUE {MATCH (n:N {id: 20}) RETURN n}, VALUE {MATCH (n:N {id: 21}) RETURN n}, VALUE {MATCH (n:N {id: 22}) RETURN n}, VALUE {MATCH (n:N {id: 23}) RETURN n}, VALUE {MATCH (n:N {id: 24}) RETURN n}, VALUE {MATCH (n:N {id: 25}) RETURN n}, VALUE {MATCH (n:N {id: 26}) RETURN n}, VALUE {MATCH (n:N {id: 27}) RETURN n}, VALUE {MATCH (n:N {id: 28}) RETURN n}, VALUE {MATCH (n:N {id: 29}) RETURN n}, VALUE {MATCH (n:N {id: 30}) RETURN n}, VALUE {MATCH (n:N {id: 31}) RETURN n}]) } : 3
@@ -71,20 +76,19 @@ OpenSession
 CloseSession
 CloseDatabase
 
-# --- Size rounds: vehicle routing over every projected node (32*N^2 B), synthetic coordinates per round.
-SetProp(graph.source, synthetic)
-SetProp(synthetic.nodes, n:250:500:1000:2000)
-SetProp(synthetic.edges, m:1000:2000:4000:8000)
-{ "SizeRounds"
+# --- Size rounds: vehicle routing over every projected node (32*N^2 B) on random-walk subgraphs of SNB KNOWS, synthetic coordinates per round.
+SetProp(graph.source, snb:quick:subgraph(n=sizes.knows, seed=1, types=KNOWS))
+SetProp(sizes.knows, n_knows:200:400:800:1600)
+{ "SizeRounds-knows"
     ResetSystemErase
     CreateDatabase
     BulkImport
-    CreateIndex(range, node, N, id)
+    CreateIndex(range, node, Person, id)
     OpenSession
-    # prep: synthetic n.lat in [-90, 90) and n.lng in [-180, 180) on every :N (fixed-constant hash of n.id)
-    { "prep-coords-N" -Algorithm(204, concurrency=1, nodeLabels=Prep, degreeSequence=gql:MATCH (n:N) SET n.lat = MOD(n.id * 7919 + 13, 180000) / 1000.0 - 90.0 SET n.lng = MOD(n.id * 104729 + 7, 360000) / 1000.0 - 180.0 RETURN [1, 1] AS d) }
-    { "188-vrp-sweep" Algorithm(188, concurrency=1, nodeLabels=N, arg.depot_node=gql:MATCH (n:N {id: 0}) RETURN n) } : 2
-    { "188-vrp-4-vehicles-sweep" Algorithm(188, concurrency=1, nodeLabels=N, arg.depot_node=gql:MATCH (n:N {id: 0}) RETURN n, arg.number_of_vehicles=4) } : 2
+    # write: synthetic n.lat in [-90, 90) and n.lng in [-180, 180) on every :Person of the sample (fixed-constant hash of n.id)
+    { "set-coords-Person-sweep" GqlWrite(gql=MATCH (n:Person) SET n.lat = MOD(n.id * 7919 + 13, 180000) / 1000.0 - 90.0 SET n.lng = MOD(n.id * 104729 + 7, 360000) / 1000.0 - 180.0) }
+    { "188-vrp-sweep" Algorithm(188, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, arg.depot_node=gql:MATCH (p:Person) RETURN p ORDER BY p.id LIMIT 1) } : 2
+    { "188-vrp-4-vehicles-sweep" Algorithm(188, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, arg.depot_node=gql:MATCH (p:Person) RETURN p ORDER BY p.id LIMIT 1, arg.number_of_vehicles=4) } : 2
     CloseSession
     CloseDatabase
     NewRound

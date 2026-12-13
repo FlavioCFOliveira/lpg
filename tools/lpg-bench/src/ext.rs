@@ -108,6 +108,7 @@ pub struct RunExt {
     runs: Mutex<BTreeMap<u64, RunExtras>>,
     caps: Mutex<Vec<CapRecord>>,
     synthetic_csv: Mutex<Option<PathBuf>>,
+    subgraphs: Mutex<crate::feeds::subgraph::Built>,
     /// Residency probes taken.
     pub residency_probes: AtomicU64,
     /// Nanoseconds the residency probes took.
@@ -158,6 +159,11 @@ impl RunExt {
     /// The directory of the synthetic source's CSV files, once written.
     pub fn synthetic_csv(&self) -> MutexGuard<'_, Option<PathBuf>> {
         lock(&self.synthetic_csv)
+    }
+
+    /// The subgraph samples built in this run ([`crate::feeds::subgraph`]).
+    pub fn subgraphs(&self) -> MutexGuard<'_, crate::feeds::subgraph::Built> {
+        lock(&self.subgraphs)
     }
 
     /// The extras of run `n`.

@@ -10,15 +10,18 @@
 # DECISION comments.
 #
 # Rounds: parallel entries run in a "ConcRounds" sequence over concurrency 1, 2, 4,
-# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds"
-# reload a seeded synthetic graph (LPG_BENCH_SEED, Zipf skew synthetic.skew) at
-# each size (columns n, m), so the panel fits the growth exponent; entries there
-# pass their concurrency explicitly. "CapRounds" reopen the last dataset under the
-# memory.cap values (column cap).
+# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds-<tag>"
+# load, at each size, a seeded random-walk subgraph sample of the entry's dataset
+# (graph.source=<dataset>:subgraph(n=sizes.<tag>, ...), column n_<tag>; rmp #207),
+# or, where an entry needs a synthetic shape or property, a seeded synthetic graph
+# (columns n, m; Zipf skew synthetic.skew); both derive from the static seed, so
+# every process loads the same graph. The panel fits the growth exponent over the
+# rounds; a sweep written as named sequences is fitted through its property
+# growth.sizes.<group>. Entries there pass their concurrency explicitly.
+# "CapRounds" reopen the last dataset under the memory.cap values (column cap).
 # Synthetic properties (vectors, coordinates, prizes, capacities) are written by
-# a "prep-*" step: a gql: value of a no-op ALG-204 call on an empty projection
-# (label Prep) runs the SET once; values are a fixed-constant hash of the node
-# key, the same in every process (lpg-bench has no GQL statement task: rmp #128).
+# a "set-*" GqlWrite statement; values are a fixed-constant hash of the node key,
+# the same in every process.
 #
 # Metrics to read: elapsedSec per named sequence and round; the phase split
 # (algorithm.projection.* against algorithm.compute.*; phase.* of the *-phases
@@ -32,7 +35,7 @@
 # keyed by routine, configuration without concurrency, and data version, so
 # each repetition and every concurrency must agree (TS-25 Determinism,
 # FR-ALG-006); GraphalyticsKernel compares with the reference outputs; QueryAll
-# keys each function call by query and parameters.
+# keys each function call by query and parameters; GqlWrite checks its counters.
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/algorithms/cycles.alg
 #      (I/O and durability columns are valid on persistent storage only.)

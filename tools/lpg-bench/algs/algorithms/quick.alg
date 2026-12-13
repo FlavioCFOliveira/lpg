@@ -11,15 +11,18 @@
 # DECISION comments.
 #
 # Rounds: parallel entries run in a "ConcRounds" sequence over concurrency 1, 2, 4,
-# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds"
-# reload a seeded synthetic graph (LPG_BENCH_SEED, Zipf skew synthetic.skew) at
-# each size (columns n, m), so the panel fits the growth exponent; entries there
-# pass their concurrency explicitly. "CapRounds" reopen the last dataset under the
-# memory.cap values (column cap).
+# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds-<tag>"
+# load, at each size, a seeded random-walk subgraph sample of the entry's dataset
+# (graph.source=<dataset>:subgraph(n=sizes.<tag>, ...), column n_<tag>; rmp #207),
+# or, where an entry needs a synthetic shape or property, a seeded synthetic graph
+# (columns n, m; Zipf skew synthetic.skew); both derive from the static seed, so
+# every process loads the same graph. The panel fits the growth exponent over the
+# rounds; a sweep written as named sequences is fitted through its property
+# growth.sizes.<group>. Entries there pass their concurrency explicitly.
+# "CapRounds" reopen the last dataset under the memory.cap values (column cap).
 # Synthetic properties (vectors, coordinates, prizes, capacities) are written by
-# a "prep-*" step: a gql: value of a no-op ALG-204 call on an empty projection
-# (label Prep) runs the SET once; values are a fixed-constant hash of the node
-# key, the same in every process (lpg-bench has no GQL statement task: rmp #128).
+# a "set-*" GqlWrite statement; values are a fixed-constant hash of the node key,
+# the same in every process.
 #
 # Metrics to read: elapsedSec per named sequence and round; the phase split
 # (algorithm.projection.* against algorithm.compute.*; phase.* of the *-phases
@@ -33,7 +36,7 @@
 # keyed by routine, configuration without concurrency, and data version, so
 # each repetition and every concurrency must agree (TS-25 Determinism,
 # FR-ALG-006); GraphalyticsKernel compares with the reference outputs; QueryAll
-# keys each function call by query and parameters.
+# keys each function call by query and parameters; GqlWrite checks its counters.
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/algorithms/quick.alg
 #      (I/O and durability columns are valid on persistent storage only.)
@@ -79,13 +82,13 @@ OpenSession
 { "quick-example-directed-sssp" GraphalyticsKernel(sssp) } : 2
 { "quick-example-directed-wcc" GraphalyticsKernel(wcc) } : 2
 # every entry on example-directed (10 vertices, 17 weighted edges, with cycles); parallel entries at concurrency 1 and 4 (equal results required).
-# prep: synthetic 8-dimensional vector n.v on every :V (fixed-constant hash of n.id, values in [0, 1))
-{ "prep-vectors-V" -Algorithm(204, concurrency=1, nodeLabels=Prep, degreeSequence=gql:MATCH (n:V) SET n.v = [MOD(n.id * 7919 + 1, 1000003) / 1000003.0, MOD(n.id * 104729 + 2, 1000003) / 1000003.0, MOD(n.id * 1299709 + 3, 1000003) / 1000003.0, MOD(n.id * 15485863 + 4, 1000003) / 1000003.0, MOD(n.id * 179424673 + 5, 1000003) / 1000003.0, MOD(n.id * 2147483647 + 6, 1000003) / 1000003.0, MOD(n.id * 32452843 + 7, 1000003) / 1000003.0, MOD(n.id * 49979687 + 8, 1000003) / 1000003.0] RETURN [1, 1] AS d) }
-# prep: synthetic n.lat in [-90, 90) and n.lng in [-180, 180) on every :V (fixed-constant hash of n.id)
-{ "prep-coords-V" -Algorithm(204, concurrency=1, nodeLabels=Prep, degreeSequence=gql:MATCH (n:V) SET n.lat = MOD(n.id * 7919 + 13, 180000) / 1000.0 - 90.0 SET n.lng = MOD(n.id * 104729 + 7, 360000) / 1000.0 - 180.0 RETURN [1, 1] AS d) }
-# prep: synthetic node prize n.prize in 1..100 on every :V (fixed-constant hash of n.id)
-{ "prep-prize-V" -Algorithm(204, concurrency=1, nodeLabels=Prep, degreeSequence=gql:MATCH (n:V) SET n.prize = MOD(n.id * 7919 + 3, 100) + 1.0 RETURN [1, 1] AS d) }
-{ "quick-prep-061-louvain-write" Algorithm(061, concurrency=1, nodeLabels=V, relationshipTypes=E, routine=gds.louvain.write, writeProperty=community) } : 1
+# write: synthetic 8-dimensional vector n.v on every :V (fixed-constant hash of n.id, values in [0, 1))
+{ "set-vectors-V" GqlWrite(gql=MATCH (n:V) SET n.v = [MOD(n.id * 7919 + 1, 1000003) / 1000003.0, MOD(n.id * 104729 + 2, 1000003) / 1000003.0, MOD(n.id * 1299709 + 3, 1000003) / 1000003.0, MOD(n.id * 15485863 + 4, 1000003) / 1000003.0, MOD(n.id * 179424673 + 5, 1000003) / 1000003.0, MOD(n.id * 2147483647 + 6, 1000003) / 1000003.0, MOD(n.id * 32452843 + 7, 1000003) / 1000003.0, MOD(n.id * 49979687 + 8, 1000003) / 1000003.0]) }
+# write: synthetic n.lat in [-90, 90) and n.lng in [-180, 180) on every :V (fixed-constant hash of n.id)
+{ "set-coords-V" GqlWrite(gql=MATCH (n:V) SET n.lat = MOD(n.id * 7919 + 13, 180000) / 1000.0 - 90.0 SET n.lng = MOD(n.id * 104729 + 7, 360000) / 1000.0 - 180.0) }
+# write: synthetic node prize n.prize in 1..100 on every :V (fixed-constant hash of n.id)
+{ "set-prize-V" GqlWrite(gql=MATCH (n:V) SET n.prize = MOD(n.id * 7919 + 3, 100) + 1.0) }
+{ "quick-061-louvain-write-community" Algorithm(061, concurrency=1, nodeLabels=V, relationshipTypes=E, routine=gds.louvain.write, writeProperty=community) } : 1
 { "quick-001-c1" Algorithm(001, concurrency=1, nodeLabels=V, relationshipTypes=E, sourceNode=gql:MATCH (n:V {id: 1}) RETURN n) } : 2
 { "quick-001-c4" Algorithm(001, concurrency=4, nodeLabels=V, relationshipTypes=E, sourceNode=gql:MATCH (n:V {id: 1}) RETURN n) } : 2
 { "quick-002" Algorithm(002, concurrency=1, nodeLabels=V, relationshipTypes=E, sourceNode=gql:MATCH (n:V {id: 1}) RETURN n) } : 2
@@ -209,7 +212,20 @@ OpenSession
 { "quick-194" Algorithm(194, concurrency=1, nodeLabels=V, relationshipTypes=E) } : 2
 { "quick-203" Algorithm(203, concurrency=1, nodeLabels=V, relationshipTypes=E) } : 2
 { "quick-204" Algorithm(204, concurrency=1, nodeLabels=V, relationshipTypes=E, degreeSequence=gql:RETURN [3, 3, 2, 2, 2, 1, 1]) } : 2
-# ALG-107 and 112 to 117 through GQL (quick.tasks).
+# ALG-107 and 112 to 117 as Algorithm tasks (no configuration record).
+{ "quick-107-cosine" Algorithm(107, routine=gds.similarity.cosine, vector1=gql:MATCH (a:V)-[:E]->(:V) RETURN a.v ORDER BY a.id LIMIT 1, vector2=gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1) } : 2
+{ "quick-107-pearson" Algorithm(107, routine=gds.similarity.pearson, vector1=gql:MATCH (a:V)-[:E]->(:V) RETURN a.v ORDER BY a.id LIMIT 1, vector2=gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1) } : 2
+{ "quick-107-euclidean" Algorithm(107, routine=gds.similarity.euclidean, vector1=gql:MATCH (a:V)-[:E]->(:V) RETURN a.v ORDER BY a.id LIMIT 1, vector2=gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1) } : 2
+{ "quick-107-euclideanDistance" Algorithm(107, routine=gds.similarity.euclideanDistance, vector1=gql:MATCH (a:V)-[:E]->(:V) RETURN a.v ORDER BY a.id LIMIT 1, vector2=gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1) } : 2
+{ "quick-107-jaccard" Algorithm(107, routine=gds.similarity.jaccard, vector1=gql:MATCH (a:V)-[:E]->(:V) RETURN a.v ORDER BY a.id LIMIT 1, vector2=gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1) } : 2
+{ "quick-107-overlap" Algorithm(107, routine=gds.similarity.overlap, vector1=gql:MATCH (a:V)-[:E]->(:V) RETURN a.v ORDER BY a.id LIMIT 1, vector2=gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1) } : 2
+{ "quick-112" Algorithm(112, node1=gql:MATCH (a:V)-[:E]->(:V) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1, config={relationshipQuery: 'E'}) } : 2
+{ "quick-113" Algorithm(113, node1=gql:MATCH (a:V)-[:E]->(:V) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1, config={relationshipQuery: 'E'}) } : 2
+{ "quick-114" Algorithm(114, node1=gql:MATCH (a:V)-[:E]->(:V) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1, config={relationshipQuery: 'E'}) } : 2
+{ "quick-115" Algorithm(115, node1=gql:MATCH (a:V)-[:E]->(:V) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1, config={relationshipQuery: 'E'}) } : 2
+{ "quick-117" Algorithm(117, node1=gql:MATCH (a:V)-[:E]->(:V) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1, config={relationshipQuery: 'E'}) } : 2
+{ "quick-116" Algorithm(116, node1=gql:MATCH (a:V)-[:E]->(:V) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1) } : 2
+# ALG-107 and 112 to 117 through GQL CALL over sampled edges (quick.tasks).
 { "quick-functions" QueryAll } : 120
 CloseSession
 CloseDatabase

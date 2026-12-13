@@ -55,6 +55,12 @@ pub(crate) fn source_part(run: &PerfRunData, dataset: &str) -> Result<String, Ta
         .get_str("graph.source")
         .map(str::to_owned)
         .ok_or_else(|| fatal("the property graph.source is required and not set"))?;
+    if crate::feeds::subgraph::is_subgraph(&spec) {
+        return Err(fatal(format!(
+            "graph.source={spec}: this task reads the whole dataset {dataset} (its reference \
+             outputs and parameters belong to it), not a subgraph sample"
+        )));
+    }
     let (d, p) = split_spec(&spec);
     if d != dataset {
         return Err(fatal(format!(

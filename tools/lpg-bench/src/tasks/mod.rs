@@ -13,7 +13,8 @@
 //! * [`maint`]: commit, checkpoint, indexes, constraints, backup, restore,
 //!   migration, integrity check, recovery;
 //! * [`read`]: sessions, queries, PROFILE, EXPLAIN, graph primitives;
-//! * [`algo`]: algorithm calls and their phases.
+//! * [`algo`]: algorithm calls and their phases;
+//! * [`values`]: property values of every type lpg stores.
 //!
 //! Tasks use lpg's public API; only the engine's `Tuning` comes from the
 //! `bench` feature (`lpg::bench::tuning`, DECISION 1571 on rmp #113), and
@@ -24,6 +25,7 @@ pub mod db;
 pub mod ingest;
 pub mod maint;
 pub mod read;
+pub mod values;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -76,15 +78,37 @@ pub fn options(run: &PerfRunData) -> lpg::Options {
 }
 
 /// An lpg error as a task outcome: 51N72 and 51N73 (a memory or spill
-/// limit) are refusals, every other error a failure; both keep the run
-/// going and are reported (Reporting honesty, rule 2).
+/// limit) are refusals; 25N14 of a transaction stopped by its time limit
+/// (the task time limit of the executor) is a time-out; every other error
+/// a failure. All keep the run going and are reported (Reporting honesty,
+/// rule 2).
 #[must_use]
 pub fn lpg_err(what: &str, e: &lpg::Error) -> TaskError {
     let text = format!("{what}: {} {}", e.code(), e.message());
     match e.code() {
         "51N72" | "51N73" => TaskError::Refused(text),
+        // lpg's 25N14 names the reason ("the transaction was timed out",
+        // `src/api/status.rs` `Reason::error`).
+        "25N14" if e.message().contains("timed out") => TaskError::TimedOut(text),
         _ => TaskError::Failed(text),
     }
+}
+
+thread_local! {
+    /// The deadline (`CLOCK_MONOTONIC`, ns) of the task this thread runs,
+    /// set by the executor around a measured run that has a time limit.
+    static DEADLINE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Sets this thread's task deadline; returns the previous one.
+pub(crate) fn set_deadline(d: Option<u64>) -> Option<u64> {
+    DEADLINE.with(|c| c.replace(d))
+}
+
+/// The deadline of the task this thread runs, if it has a time limit.
+#[must_use]
+pub fn deadline() -> Option<u64> {
+    DEADLINE.with(std::cell::Cell::get)
 }
 
 /// Whether `e` aborted a transaction for its concurrency alone: a
@@ -149,11 +173,24 @@ pub fn split_params(text: Option<&str>) -> (Vec<String>, BTreeMap<String, String
     (pos, named)
 }
 
-/// A parameter or property value: an integer, a float, `true`/`false`, or
+/// A parameter or property value: an integer, a float, `true`/`false`, a
+/// map literal `{key: value, …}` (keys are names or quoted text; values
+/// are task values, recursively, and `[v, …]` is a list inside a map), or
 /// a string (quotes removed).
-#[must_use]
-pub fn parse_value(text: &str) -> Value {
+///
+/// # Errors
+///
+/// A malformed map literal: unbalanced brackets, an entry without `:`, an
+/// empty or repeated key.
+pub fn parse_value(text: &str) -> Result<Value, String> {
     let t = text.trim();
+    if t.starts_with('{') {
+        return parse_map(t);
+    }
+    Ok(scalar_value(t))
+}
+
+fn scalar_value(t: &str) -> Value {
     if let Ok(i) = t.parse::<i64>() {
         return Value::Int(i);
     }
@@ -168,12 +205,98 @@ pub fn parse_value(text: &str) -> Value {
         "false" => return Value::Bool(false),
         _ => {}
     }
-    let unq = t
-        .strip_prefix('\'')
+    Value::string(unquote(t))
+}
+
+fn unquote(t: &str) -> &str {
+    t.strip_prefix('\'')
         .and_then(|s| s.strip_suffix('\''))
         .or_else(|| t.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
-        .unwrap_or(t);
-    Value::string(unq)
+        .unwrap_or(t)
+}
+
+/// Splits `text` on `sep` outside quotes and brackets.
+///
+/// # Errors
+///
+/// Unbalanced brackets or quotes.
+pub(crate) fn split_top(text: &str, sep: char) -> Result<Vec<&str>, String> {
+    let mut parts = Vec::new();
+    let (mut depth, mut quote, mut start) = (0i32, None::<char>, 0usize);
+    for (i, c) in text.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"' | '`') => quote = Some(c),
+            (None, '(' | '[' | '{') => depth += 1,
+            (None, ')' | ']' | '}') => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err(format!("unbalanced `{c}` in {text:?}"));
+                }
+            }
+            (None, c) if c == sep && depth == 0 => {
+                parts.push(&text[start..i]);
+                start = i + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 || quote.is_some() {
+        return Err(format!("unbalanced brackets or quotes in {text:?}"));
+    }
+    parts.push(&text[start..]);
+    Ok(parts)
+}
+
+/// A value inside a map literal: a map, a list or a scalar.
+fn inner_value(t: &str) -> Result<Value, String> {
+    let t = t.trim();
+    if t.starts_with('{') {
+        return parse_map(t);
+    }
+    if let Some(body) = t.strip_prefix('[') {
+        let body = body
+            .strip_suffix(']')
+            .ok_or_else(|| format!("a list without `]`: {t:?}"))?;
+        if body.trim().is_empty() {
+            return Ok(Value::List(Vec::new().into()));
+        }
+        let items = split_top(body, ',')?
+            .into_iter()
+            .map(inner_value)
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(Value::List(items.into()));
+    }
+    Ok(scalar_value(t))
+}
+
+fn parse_map(t: &str) -> Result<Value, String> {
+    let body = t
+        .strip_prefix('{')
+        .and_then(|b| b.strip_suffix('}'))
+        .ok_or_else(|| format!("a map literal must end with `}}`: {t:?}"))?;
+    let mut fields: Vec<(Arc<str>, Value)> = Vec::new();
+    if !body.trim().is_empty() {
+        for entry in split_top(body, ',')? {
+            let kv = split_top(entry, ':')?;
+            if kv.len() < 2 {
+                return Err(format!("map entry {:?} has no `key: value`", entry.trim()));
+            }
+            let key = unquote(kv[0].trim());
+            if key.is_empty() {
+                return Err(format!("map entry {:?} has an empty key", entry.trim()));
+            }
+            if fields.iter().any(|(k, _)| &**k == key) {
+                return Err(format!("map key {key:?} appears twice in {t:?}"));
+            }
+            // The value is the rest after the first `:` (a time value may
+            // hold more colons).
+            let first = entry.find(':').expect("split found a colon");
+            fields.push((Arc::from(key), inner_value(&entry[first + 1..])?));
+        }
+    }
+    Ok(Value::Record(fields.into()))
 }
 
 /// A byte size: an integer with an optional `K`, `M`, `G` or `T` suffix
@@ -319,6 +442,8 @@ pub async fn drain(
 pub struct Lease {
     session: Option<lpg::Session>,
     pooled: bool,
+    /// The session's limits before the task deadline was applied.
+    restore: Option<lpg::Limits>,
 }
 
 impl Lease {
@@ -331,6 +456,9 @@ impl Lease {
     /// Gives the session back: to the pool when it came from it, else it
     /// is dropped (closed).
     pub fn release(mut self, run: &PerfRunData) {
+        if let (Some(s), Some(l)) = (&self.session, self.restore.take()) {
+            s.set_limits(l);
+        }
         if let Some(s) = self.session.take()
             && self.pooled
             && run.ext().sessions_open()
@@ -348,21 +476,38 @@ impl Lease {
 /// # Errors
 ///
 /// No open database (fatal), or the session cannot open.
+///
+/// Under a task time limit ([`deadline`]) the session's statements get
+/// lpg's transaction time limit (`Limits::time`, FR-API-007) of the time
+/// left, so that lpg stops a statement past the deadline at its next
+/// status check (25N14); the session's own limits come back on
+/// [`Lease::release`].
 pub fn lease(run: &PerfRunData) -> Result<Lease, TaskError> {
     let pooled = run.ext().sessions_open();
-    if pooled && let Some(s) = run.sessions().pop() {
-        return Ok(Lease {
-            session: Some(s),
-            pooled,
+    let pooled_session = if pooled { run.sessions().pop() } else { None };
+    let session = match pooled_session {
+        Some(s) => s,
+        None => {
+            let db = database(run)?;
+            run.block_on(db.session(OWNER, None, None))
+                .map_err(|e| lpg_err("open a session", &e))?
+        }
+    };
+    let mut restore = None;
+    if let Some(d) = deadline() {
+        let left = Duration::from_nanos(d.saturating_sub(crate::probes::mono_ns()).max(1_000_000));
+        let old = session.limits();
+        let time = old.time.map_or(left, |t| t.min(left));
+        session.set_limits(lpg::Limits {
+            time: Some(time),
+            ..old
         });
+        restore = Some(old);
     }
-    let db = database(run)?;
-    let s = run
-        .block_on(db.session(OWNER, None, None))
-        .map_err(|e| lpg_err("open a session", &e))?;
     Ok(Lease {
-        session: Some(s),
+        session: Some(session),
         pooled,
+        restore,
     })
 }
 

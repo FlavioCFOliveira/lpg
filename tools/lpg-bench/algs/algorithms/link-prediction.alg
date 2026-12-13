@@ -2,7 +2,7 @@
 #
 # Purpose: what node similarity costs on a bipartite (Person-Tag) and a social (KNOWS)
 # graph, and what each link-prediction function costs per call.
-# Data: synthetic size rounds, snb:quick (Person-HAS_INTEREST->Tag, KNOWS).
+# Data: SNB KNOWS subgraph size rounds, snb:quick (Person-HAS_INTEREST->Tag, KNOWS).
 #
 # Pattern: Lucene conf/*.alg rounds of a setting (lucene/benchmark @ 3d903e3) and
 # luceneutil per-task competitions (@ 0617f58), both Apache-2.0; the study table
@@ -10,15 +10,18 @@
 # DECISION comments.
 #
 # Rounds: parallel entries run in a "ConcRounds" sequence over concurrency 1, 2, 4,
-# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds"
-# reload a seeded synthetic graph (LPG_BENCH_SEED, Zipf skew synthetic.skew) at
-# each size (columns n, m), so the panel fits the growth exponent; entries there
-# pass their concurrency explicitly. "CapRounds" reopen the last dataset under the
-# memory.cap values (column cap).
+# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds-<tag>"
+# load, at each size, a seeded random-walk subgraph sample of the entry's dataset
+# (graph.source=<dataset>:subgraph(n=sizes.<tag>, ...), column n_<tag>; rmp #207),
+# or, where an entry needs a synthetic shape or property, a seeded synthetic graph
+# (columns n, m; Zipf skew synthetic.skew); both derive from the static seed, so
+# every process loads the same graph. The panel fits the growth exponent over the
+# rounds; a sweep written as named sequences is fitted through its property
+# growth.sizes.<group>. Entries there pass their concurrency explicitly.
+# "CapRounds" reopen the last dataset under the memory.cap values (column cap).
 # Synthetic properties (vectors, coordinates, prizes, capacities) are written by
-# a "prep-*" step: a gql: value of a no-op ALG-204 call on an empty projection
-# (label Prep) runs the SET once; values are a fixed-constant hash of the node
-# key, the same in every process (lpg-bench has no GQL statement task: rmp #128).
+# a "set-*" GqlWrite statement; values are a fixed-constant hash of the node key,
+# the same in every process.
 #
 # Metrics to read: elapsedSec per named sequence and round; the phase split
 # (algorithm.projection.* against algorithm.compute.*; phase.* of the *-phases
@@ -32,12 +35,12 @@
 # keyed by routine, configuration without concurrency, and data version, so
 # each repetition and every concurrency must agree (TS-25 Determinism,
 # FR-ALG-006); GraphalyticsKernel compares with the reference outputs; QueryAll
-# keys each function call by query and parameters.
+# keys each function call by query and parameters; GqlWrite checks its counters.
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/algorithms/link-prediction.alg
 #      (I/O and durability columns are valid on persistent storage only.)
 
-graph.source=synthetic
+graph.source=snb:quick:subgraph(n=sizes.knows, seed=1, types=KNOWS)
 memory.cap=1G
 batch.size=1000
 concurrency=conc:1:2:4:8:16
@@ -57,17 +60,16 @@ tasks.sample.ResourceAllocation=MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a A
 tasks.sample.SameCommunity=MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a AS a, b AS b ORDER BY a.id, b.id LIMIT 200
 tasks.sample.TotalNeighbors=MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a AS a, b AS b ORDER BY a.id, b.id LIMIT 200
 
-# --- Size rounds: ALG-105 (up to O(n^2) pairs).
-SetProp(graph.source, synthetic)
-SetProp(synthetic.nodes, n:1000:2000:4000:8000)
-SetProp(synthetic.edges, m:4000:8000:16000:32000)
-{ "SizeRounds"
+# --- Size rounds: ALG-105 (up to O(n^2) pairs) on random-walk subgraphs of SNB KNOWS.
+SetProp(graph.source, snb:quick:subgraph(n=sizes.knows, seed=1, types=KNOWS))
+SetProp(sizes.knows, n_knows:200:400:800:1600)
+{ "SizeRounds-knows"
     ResetSystemErase
     CreateDatabase
     BulkImport
-    CreateIndex(range, node, N, id)
+    CreateIndex(range, node, Person, id)
     OpenSession
-    { "105-node-similarity-sweep" Algorithm(105, concurrency=4, nodeLabels=N) } : 2
+    { "105-node-similarity-sweep" Algorithm(105, concurrency=4, nodeLabels=Person, relationshipTypes=KNOWS) } : 2
     CloseSession
     CloseDatabase
     NewRound
@@ -92,9 +94,21 @@ OpenSession
 { "105-node-similarity-interests-phases" AlgorithmPhases(105, computes=3, concurrency=4, nodeLabels=gql:RETURN ['Person', 'Tag'], relationshipTypes=HAS_INTEREST) }
 { "105-node-similarity-knows-phases" AlgorithmPhases(105, computes=3, concurrency=4, nodeLabels=Person, relationshipTypes=KNOWS) }
 { "105-node-similarity-filtered-phases" AlgorithmPhases(105, computes=3, concurrency=4, nodeLabels=gql:RETURN ['Person', 'Tag'], relationshipTypes=HAS_INTEREST, routine=gds.nodeSimilarity.filtered.stream, sourceNodeFilter=Person, targetNodeFilter=Person) }
-# prep: Louvain's write mode stores n.community on Person for gds.linkprediction.sameCommunity (ALG-116).
-{ "prep-061-louvain-write" Algorithm(061, concurrency=4, nodeLabels=Person, relationshipTypes=KNOWS, routine=gds.louvain.write, writeProperty=community) } : 1
-# ALG-112 to 117 through GQL (link-prediction.tasks): 6 categories x 20 sampled KNOWS pairs x 5 repetitions.
+# write: Louvain's write mode stores n.community on Person for gds.linkprediction.sameCommunity (ALG-116).
+{ "061-louvain-write-community" Algorithm(061, concurrency=4, nodeLabels=Person, relationshipTypes=KNOWS, routine=gds.louvain.write, writeProperty=community) } : 1
+# ALG-112 to 117 as Algorithm tasks (Session::run_algorithm): one KNOWS edge (PA -> PB); config relationshipQuery KNOWS, and all types.
+{ "112-adamic-adar-knows" Algorithm(112, node1=gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = VALUE {MATCH (p:Person)-[:KNOWS]->(:Person) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1, config={relationshipQuery: 'KNOWS'}) } : 20
+{ "112-adamic-adar-all-types" Algorithm(112, node1=gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = VALUE {MATCH (p:Person)-[:KNOWS]->(:Person) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1) } : 20
+{ "113-common-neighbours-knows" Algorithm(113, node1=gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = VALUE {MATCH (p:Person)-[:KNOWS]->(:Person) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1, config={relationshipQuery: 'KNOWS'}) } : 20
+{ "113-common-neighbours-all-types" Algorithm(113, node1=gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = VALUE {MATCH (p:Person)-[:KNOWS]->(:Person) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1) } : 20
+{ "114-preferential-attachment-knows" Algorithm(114, node1=gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = VALUE {MATCH (p:Person)-[:KNOWS]->(:Person) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1, config={relationshipQuery: 'KNOWS'}) } : 20
+{ "114-preferential-attachment-all-types" Algorithm(114, node1=gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = VALUE {MATCH (p:Person)-[:KNOWS]->(:Person) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1) } : 20
+{ "115-resource-allocation-knows" Algorithm(115, node1=gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = VALUE {MATCH (p:Person)-[:KNOWS]->(:Person) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1, config={relationshipQuery: 'KNOWS'}) } : 20
+{ "115-resource-allocation-all-types" Algorithm(115, node1=gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = VALUE {MATCH (p:Person)-[:KNOWS]->(:Person) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1) } : 20
+{ "117-total-neighbours-knows" Algorithm(117, node1=gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = VALUE {MATCH (p:Person)-[:KNOWS]->(:Person) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1, config={relationshipQuery: 'KNOWS'}) } : 20
+{ "117-total-neighbours-all-types" Algorithm(117, node1=gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = VALUE {MATCH (p:Person)-[:KNOWS]->(:Person) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1) } : 20
+{ "116-same-community" Algorithm(116, node1=gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = VALUE {MATCH (p:Person)-[:KNOWS]->(:Person) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1, communityProperty=community) } : 20
+# ALG-112 to 117 through GQL CALL (link-prediction.tasks): the per-call distribution over 20 sampled KNOWS pairs per function x 5 repetitions (all types).
 { "112-117-link-prediction" QueryAll } : 600
 
 # --- Memory caps on SNB: ALG-105 (top-k lists O(N·topK)).

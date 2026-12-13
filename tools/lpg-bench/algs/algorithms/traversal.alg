@@ -2,7 +2,7 @@
 #
 # Purpose: what each traversal entry costs on a large directed graph (wiki-Talk), on the
 # social graph (KNOWS) and on a DAG (REPLY_OF).
-# Data: synthetic size rounds (ALG-011), snb:quick (KNOWS, REPLY_OF), graphalytics:wiki-Talk.
+# Data: wiki-Talk subgraph size rounds (ALG-011), snb:quick (KNOWS, REPLY_OF), graphalytics:wiki-Talk.
 #
 # Pattern: Lucene conf/*.alg rounds of a setting (lucene/benchmark @ 3d903e3) and
 # luceneutil per-task competitions (@ 0617f58), both Apache-2.0; the study table
@@ -10,15 +10,18 @@
 # DECISION comments.
 #
 # Rounds: parallel entries run in a "ConcRounds" sequence over concurrency 1, 2, 4,
-# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds"
-# reload a seeded synthetic graph (LPG_BENCH_SEED, Zipf skew synthetic.skew) at
-# each size (columns n, m), so the panel fits the growth exponent; entries there
-# pass their concurrency explicitly. "CapRounds" reopen the last dataset under the
-# memory.cap values (column cap).
+# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds-<tag>"
+# load, at each size, a seeded random-walk subgraph sample of the entry's dataset
+# (graph.source=<dataset>:subgraph(n=sizes.<tag>, ...), column n_<tag>; rmp #207),
+# or, where an entry needs a synthetic shape or property, a seeded synthetic graph
+# (columns n, m; Zipf skew synthetic.skew); both derive from the static seed, so
+# every process loads the same graph. The panel fits the growth exponent over the
+# rounds; a sweep written as named sequences is fitted through its property
+# growth.sizes.<group>. Entries there pass their concurrency explicitly.
+# "CapRounds" reopen the last dataset under the memory.cap values (column cap).
 # Synthetic properties (vectors, coordinates, prizes, capacities) are written by
-# a "prep-*" step: a gql: value of a no-op ALG-204 call on an empty projection
-# (label Prep) runs the SET once; values are a fixed-constant hash of the node
-# key, the same in every process (lpg-bench has no GQL statement task: rmp #128).
+# a "set-*" GqlWrite statement; values are a fixed-constant hash of the node key,
+# the same in every process.
 #
 # Metrics to read: elapsedSec per named sequence and round; the phase split
 # (algorithm.projection.* against algorithm.compute.*; phase.* of the *-phases
@@ -32,12 +35,12 @@
 # keyed by routine, configuration without concurrency, and data version, so
 # each repetition and every concurrency must agree (TS-25 Determinism,
 # FR-ALG-006); GraphalyticsKernel compares with the reference outputs; QueryAll
-# keys each function call by query and parameters.
+# keys each function call by query and parameters; GqlWrite checks its counters.
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/algorithms/traversal.alg
 #      (I/O and durability columns are valid on persistent storage only.)
 
-graph.source=synthetic
+graph.source=graphalytics:wiki-Talk:subgraph(n=sizes.wt, seed=1, start=2)
 memory.cap=1G
 batch.size=1000
 concurrency=conc:1:2:4:8:16
@@ -47,17 +50,16 @@ log.step=0
 task.max.depth.log=1
 synthetic.skew=1.0
 
-# --- Size rounds: ALG-011 on seeded synthetic graphs (worst case O(n^2), petgraph dominators.rs:172).
-SetProp(graph.source, synthetic)
-SetProp(synthetic.nodes, n:10000:20000:40000:80000)
-SetProp(synthetic.edges, m:40000:80000:160000:320000)
-{ "SizeRounds"
+# --- Size rounds: ALG-011 on random-walk subgraphs of wiki-Talk from vertex 2 (worst case O(n^2), petgraph dominators.rs:172).
+SetProp(graph.source, graphalytics:wiki-Talk:subgraph(n=sizes.wt, seed=1, start=2))
+SetProp(sizes.wt, n_wt:10000:20000:40000:80000)
+{ "SizeRounds-wt"
     ResetSystemErase
     CreateDatabase
     BulkImport
-    CreateIndex(range, node, N, id)
+    CreateIndex(range, node, V, id)
     OpenSession
-    { "011-dominators-sweep" Algorithm(011, concurrency=1, nodeLabels=N, sourceNode=gql:MATCH (n:N {id: 0}) RETURN n) } : 2
+    { "011-dominators-sweep" Algorithm(011, concurrency=1, nodeLabels=V, relationshipTypes=E, sourceNode=gql:MATCH (n:V {id: 2}) RETURN n) } : 2
     CloseSession
     CloseDatabase
     NewRound

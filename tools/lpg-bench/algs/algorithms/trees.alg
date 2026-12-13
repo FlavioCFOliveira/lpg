@@ -2,7 +2,7 @@
 #
 # Purpose: what the spanning and Steiner tree entries cost on the weighted undirected kgs,
 # on trees of the SNB hierarchy, and over size rounds.
-# Data: synthetic size rounds, snb:quick (TagClass, Place, KNOWS), graphalytics:kgs.
+# Data: SNB KNOWS subgraph size rounds, snb:quick (TagClass, Place, KNOWS), graphalytics:kgs.
 #
 # Pattern: Lucene conf/*.alg rounds of a setting (lucene/benchmark @ 3d903e3) and
 # luceneutil per-task competitions (@ 0617f58), both Apache-2.0; the study table
@@ -10,15 +10,18 @@
 # DECISION comments.
 #
 # Rounds: parallel entries run in a "ConcRounds" sequence over concurrency 1, 2, 4,
-# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds"
-# reload a seeded synthetic graph (LPG_BENCH_SEED, Zipf skew synthetic.skew) at
-# each size (columns n, m), so the panel fits the growth exponent; entries there
-# pass their concurrency explicitly. "CapRounds" reopen the last dataset under the
-# memory.cap values (column cap).
+# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds-<tag>"
+# load, at each size, a seeded random-walk subgraph sample of the entry's dataset
+# (graph.source=<dataset>:subgraph(n=sizes.<tag>, ...), column n_<tag>; rmp #207),
+# or, where an entry needs a synthetic shape or property, a seeded synthetic graph
+# (columns n, m; Zipf skew synthetic.skew); both derive from the static seed, so
+# every process loads the same graph. The panel fits the growth exponent over the
+# rounds; a sweep written as named sequences is fitted through its property
+# growth.sizes.<group>. Entries there pass their concurrency explicitly.
+# "CapRounds" reopen the last dataset under the memory.cap values (column cap).
 # Synthetic properties (vectors, coordinates, prizes, capacities) are written by
-# a "prep-*" step: a gql: value of a no-op ALG-204 call on an empty projection
-# (label Prep) runs the SET once; values are a fixed-constant hash of the node
-# key, the same in every process (lpg-bench has no GQL statement task: rmp #128).
+# a "set-*" GqlWrite statement; values are a fixed-constant hash of the node key,
+# the same in every process.
 #
 # Metrics to read: elapsedSec per named sequence and round; the phase split
 # (algorithm.projection.* against algorithm.compute.*; phase.* of the *-phases
@@ -32,12 +35,12 @@
 # keyed by routine, configuration without concurrency, and data version, so
 # each repetition and every concurrency must agree (TS-25 Determinism,
 # FR-ALG-006); GraphalyticsKernel compares with the reference outputs; QueryAll
-# keys each function call by query and parameters.
+# keys each function call by query and parameters; GqlWrite checks its counters.
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/algorithms/trees.alg
 #      (I/O and durability columns are valid on persistent storage only.)
 
-graph.source=synthetic
+graph.source=snb:quick:subgraph(n=sizes.knows, seed=1, types=KNOWS)
 memory.cap=1G
 batch.size=1000
 concurrency=conc:1:2:4:8:16
@@ -47,19 +50,18 @@ log.step=0
 task.max.depth.log=1
 synthetic.skew=1.0
 
-# --- Size rounds: ALG-154 (O(n·m), trees.rs:78) with synthetic prizes.
-SetProp(graph.source, synthetic)
-SetProp(synthetic.nodes, n:500:1000:2000:4000)
-SetProp(synthetic.edges, m:2000:4000:8000:16000)
-{ "SizeRounds"
+# --- Size rounds: ALG-154 (O(n·m), trees.rs:78) on random-walk subgraphs of SNB KNOWS with synthetic prizes.
+SetProp(graph.source, snb:quick:subgraph(n=sizes.knows, seed=1, types=KNOWS))
+SetProp(sizes.knows, n_knows:200:400:800:1600)
+{ "SizeRounds-knows"
     ResetSystemErase
     CreateDatabase
     BulkImport
-    CreateIndex(range, node, N, id)
+    CreateIndex(range, node, Person, id)
     OpenSession
-    # prep: synthetic node prize n.prize in 1..100 on every :N (fixed-constant hash of n.id)
-    { "prep-prize-N" -Algorithm(204, concurrency=1, nodeLabels=Prep, degreeSequence=gql:MATCH (n:N) SET n.prize = MOD(n.id * 7919 + 3, 100) + 1.0 RETURN [1, 1] AS d) }
-    { "154-prize-steiner-sweep" Algorithm(154, concurrency=1, nodeLabels=N, prizeProperty=prize) } : 2
+    # write: synthetic node prize n.prize in 1..100 on every :Person of the sample (fixed-constant hash of n.id)
+    { "set-prize-Person-sweep" GqlWrite(gql=MATCH (n:Person) SET n.prize = MOD(n.id * 7919 + 3, 100) + 1.0) }
+    { "154-prize-steiner-sweep" Algorithm(154, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, prizeProperty=prize) } : 2
     CloseSession
     CloseDatabase
     NewRound
@@ -79,8 +81,8 @@ OpenSession
 { "151-spanning-trees-tagclass-rooted" Algorithm(151, concurrency=1, nodeLabels=TagClass, relationshipTypes=IS_SUBCLASS_OF, rootNode=gql:MATCH (t:TagClass {name: 'Thing'}) RETURN t) } : 3
 { "151-spanning-trees-place-forest" Algorithm(151, concurrency=1, nodeLabels=Place, relationshipTypes=IS_PART_OF, orientation=UNDIRECTED) } : 3
 { "151-spanning-trees-tagclass-undirected-phases" AlgorithmPhases(151, computes=3, concurrency=1, nodeLabels=TagClass, relationshipTypes=IS_SUBCLASS_OF, orientation=UNDIRECTED) }
-# prep: synthetic node prize n.prize in 1..100 on every :Person (fixed-constant hash of n.id)
-{ "prep-prize-Person" -Algorithm(204, concurrency=1, nodeLabels=Prep, degreeSequence=gql:MATCH (n:Person) SET n.prize = MOD(n.id * 7919 + 3, 100) + 1.0 RETURN [1, 1] AS d) }
+# write: synthetic node prize n.prize in 1..100 on every :Person (fixed-constant hash of n.id)
+{ "set-prize-Person" GqlWrite(gql=MATCH (n:Person) SET n.prize = MOD(n.id * 7919 + 3, 100) + 1.0) }
 { "154-prize-steiner" Algorithm(154, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, prizeProperty=prize) } : 3
 { "154-prize-steiner-phases" AlgorithmPhases(154, computes=2, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, prizeProperty=prize) }
 CloseSession

@@ -10,15 +10,18 @@
 # DECISION comments.
 #
 # Rounds: parallel entries run in a "ConcRounds" sequence over concurrency 1, 2, 4,
-# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds"
-# reload a seeded synthetic graph (LPG_BENCH_SEED, Zipf skew synthetic.skew) at
-# each size (columns n, m), so the panel fits the growth exponent; entries there
-# pass their concurrency explicitly. "CapRounds" reopen the last dataset under the
-# memory.cap values (column cap).
+# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds-<tag>"
+# load, at each size, a seeded random-walk subgraph sample of the entry's dataset
+# (graph.source=<dataset>:subgraph(n=sizes.<tag>, ...), column n_<tag>; rmp #207),
+# or, where an entry needs a synthetic shape or property, a seeded synthetic graph
+# (columns n, m; Zipf skew synthetic.skew); both derive from the static seed, so
+# every process loads the same graph. The panel fits the growth exponent over the
+# rounds; a sweep written as named sequences is fitted through its property
+# growth.sizes.<group>. Entries there pass their concurrency explicitly.
+# "CapRounds" reopen the last dataset under the memory.cap values (column cap).
 # Synthetic properties (vectors, coordinates, prizes, capacities) are written by
-# a "prep-*" step: a gql: value of a no-op ALG-204 call on an empty projection
-# (label Prep) runs the SET once; values are a fixed-constant hash of the node
-# key, the same in every process (lpg-bench has no GQL statement task: rmp #128).
+# a "set-*" GqlWrite statement; values are a fixed-constant hash of the node key,
+# the same in every process.
 #
 # Metrics to read: elapsedSec per named sequence and round; the phase split
 # (algorithm.projection.* against algorithm.compute.*; phase.* of the *-phases
@@ -32,7 +35,7 @@
 # keyed by routine, configuration without concurrency, and data version, so
 # each repetition and every concurrency must agree (TS-25 Determinism,
 # FR-ALG-006); GraphalyticsKernel compares with the reference outputs; QueryAll
-# keys each function call by query and parameters.
+# keys each function call by query and parameters; GqlWrite checks its counters.
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/algorithms/similarity.alg
 #      (I/O and durability columns are valid on persistent storage only.)
@@ -66,14 +69,27 @@ CreateDatabase
 BulkImport
 CreateIndex(range, node, N, id)
 OpenSession
-# prep: synthetic 8-dimensional vector n.v on every :N (fixed-constant hash of n.id, values in [0, 1))
-{ "prep-vectors-N" -Algorithm(204, concurrency=1, nodeLabels=Prep, degreeSequence=gql:MATCH (n:N) SET n.v = [MOD(n.id * 7919 + 1, 1000003) / 1000003.0, MOD(n.id * 104729 + 2, 1000003) / 1000003.0, MOD(n.id * 1299709 + 3, 1000003) / 1000003.0, MOD(n.id * 15485863 + 4, 1000003) / 1000003.0, MOD(n.id * 179424673 + 5, 1000003) / 1000003.0, MOD(n.id * 2147483647 + 6, 1000003) / 1000003.0, MOD(n.id * 32452843 + 7, 1000003) / 1000003.0, MOD(n.id * 49979687 + 8, 1000003) / 1000003.0] RETURN [1, 1] AS d) }
+# write: synthetic 8-dimensional vector n.v on every :N (fixed-constant hash of n.id, values in [0, 1))
+{ "set-vectors-N" GqlWrite(gql=MATCH (n:N) SET n.v = [MOD(n.id * 7919 + 1, 1000003) / 1000003.0, MOD(n.id * 104729 + 2, 1000003) / 1000003.0, MOD(n.id * 1299709 + 3, 1000003) / 1000003.0, MOD(n.id * 15485863 + 4, 1000003) / 1000003.0, MOD(n.id * 179424673 + 5, 1000003) / 1000003.0, MOD(n.id * 2147483647 + 6, 1000003) / 1000003.0, MOD(n.id * 32452843 + 7, 1000003) / 1000003.0, MOD(n.id * 49979687 + 8, 1000003) / 1000003.0]) }
 { "ConcRounds-knn"
     { "106-knn" Algorithm(106, nodeLabels=N, nodeProperties=v, topK=10) } : 3
     NewRound
 } : 5
 { "106-knn-phases" AlgorithmPhases(106, computes=3, concurrency=4, nodeLabels=N, nodeProperties=v, topK=10) }
-# ALG-107 through GQL (similarity.tasks): 6 functions x 50 sampled vector pairs x 5 repetitions.
+# ALG-106 with each similarity metric of a list property (nodeProperties as a map literal of property to metric).
+{ "106-knn-cosine" Algorithm(106, concurrency=4, nodeLabels=N, nodeProperties={v: 'COSINE'}, topK=10) } : 2
+{ "106-knn-euclidean" Algorithm(106, concurrency=4, nodeLabels=N, nodeProperties={v: 'EUCLIDEAN'}, topK=10) } : 2
+{ "106-knn-pearson" Algorithm(106, concurrency=4, nodeLabels=N, nodeProperties={v: 'PEARSON'}, topK=10) } : 2
+{ "106-knn-jaccard" Algorithm(106, concurrency=4, nodeLabels=N, nodeProperties={v: 'JACCARD'}, topK=10) } : 2
+{ "106-knn-overlap" Algorithm(106, concurrency=4, nodeLabels=N, nodeProperties={v: 'OVERLAP'}, topK=10) } : 2
+# ALG-107 as Algorithm tasks (Session::run_algorithm): the vectors of one T0 edge (V1, V2).
+{ "107-cosine" Algorithm(107, routine=gds.similarity.cosine, vector1=gql:MATCH (a:N)-[:T0]->(:N) RETURN a.v ORDER BY a.id LIMIT 1, vector2=gql:MATCH (a:N)-[:T0]->(b:N) WHERE a.id = VALUE {MATCH (p:N)-[:T0]->(:N) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1) } : 50
+{ "107-pearson" Algorithm(107, routine=gds.similarity.pearson, vector1=gql:MATCH (a:N)-[:T0]->(:N) RETURN a.v ORDER BY a.id LIMIT 1, vector2=gql:MATCH (a:N)-[:T0]->(b:N) WHERE a.id = VALUE {MATCH (p:N)-[:T0]->(:N) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1) } : 50
+{ "107-euclidean" Algorithm(107, routine=gds.similarity.euclidean, vector1=gql:MATCH (a:N)-[:T0]->(:N) RETURN a.v ORDER BY a.id LIMIT 1, vector2=gql:MATCH (a:N)-[:T0]->(b:N) WHERE a.id = VALUE {MATCH (p:N)-[:T0]->(:N) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1) } : 50
+{ "107-euclideanDistance" Algorithm(107, routine=gds.similarity.euclideanDistance, vector1=gql:MATCH (a:N)-[:T0]->(:N) RETURN a.v ORDER BY a.id LIMIT 1, vector2=gql:MATCH (a:N)-[:T0]->(b:N) WHERE a.id = VALUE {MATCH (p:N)-[:T0]->(:N) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1) } : 50
+{ "107-jaccard" Algorithm(107, routine=gds.similarity.jaccard, vector1=gql:MATCH (a:N)-[:T0]->(:N) RETURN a.v ORDER BY a.id LIMIT 1, vector2=gql:MATCH (a:N)-[:T0]->(b:N) WHERE a.id = VALUE {MATCH (p:N)-[:T0]->(:N) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1) } : 50
+{ "107-overlap" Algorithm(107, routine=gds.similarity.overlap, vector1=gql:MATCH (a:N)-[:T0]->(:N) RETURN a.v ORDER BY a.id LIMIT 1, vector2=gql:MATCH (a:N)-[:T0]->(b:N) WHERE a.id = VALUE {MATCH (p:N)-[:T0]->(:N) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1) } : 50
+# ALG-107 through GQL CALL (similarity.tasks): the per-call distribution over 50 sampled vector pairs per function x 5 repetitions.
 { "107-vector-functions" QueryAll } : 1500
 CloseSession
 CloseDatabase
@@ -88,8 +104,8 @@ SetProp(synthetic.edges, m:20000:40000:80000:160000)
     BulkImport
     CreateIndex(range, node, N, id)
     OpenSession
-    # prep: synthetic 8-dimensional vector n.v on every :N (fixed-constant hash of n.id, values in [0, 1))
-    { "prep-vectors-N" -Algorithm(204, concurrency=1, nodeLabels=Prep, degreeSequence=gql:MATCH (n:N) SET n.v = [MOD(n.id * 7919 + 1, 1000003) / 1000003.0, MOD(n.id * 104729 + 2, 1000003) / 1000003.0, MOD(n.id * 1299709 + 3, 1000003) / 1000003.0, MOD(n.id * 15485863 + 4, 1000003) / 1000003.0, MOD(n.id * 179424673 + 5, 1000003) / 1000003.0, MOD(n.id * 2147483647 + 6, 1000003) / 1000003.0, MOD(n.id * 32452843 + 7, 1000003) / 1000003.0, MOD(n.id * 49979687 + 8, 1000003) / 1000003.0] RETURN [1, 1] AS d) }
+    # write: synthetic 8-dimensional vector n.v on every :N (fixed-constant hash of n.id, values in [0, 1))
+    { "set-vectors-N" GqlWrite(gql=MATCH (n:N) SET n.v = [MOD(n.id * 7919 + 1, 1000003) / 1000003.0, MOD(n.id * 104729 + 2, 1000003) / 1000003.0, MOD(n.id * 1299709 + 3, 1000003) / 1000003.0, MOD(n.id * 15485863 + 4, 1000003) / 1000003.0, MOD(n.id * 179424673 + 5, 1000003) / 1000003.0, MOD(n.id * 2147483647 + 6, 1000003) / 1000003.0, MOD(n.id * 32452843 + 7, 1000003) / 1000003.0, MOD(n.id * 49979687 + 8, 1000003) / 1000003.0]) }
     { "106-knn-sweep" Algorithm(106, concurrency=4, nodeLabels=N, nodeProperties=v, topK=10) } : 2
     CloseSession
     CloseDatabase

@@ -12,6 +12,8 @@
 //!   property `graph.source=<dataset>[:tier]`.
 //! * [`synthetic`]: the seeded Zipf generator of lpg's `src/lab/
 //!   generator.rs`, ported (`graph.source=synthetic`).
+//! * [`subgraph`]: a seeded random-walk subgraph sample of a dataset
+//!   (`graph.source=<dataset>:subgraph(n=…, seed=…)`, rmp #207).
 //! * [`element_maker::ElementMaker`]: batches of nodes and edges for write
 //!   tasks (`batch.size`), `source.forever`, the exhaustion signal
 //!   ([`crate::task::TaskError::NoMoreData`]) and `ResetInputs`.
@@ -25,6 +27,7 @@
 pub mod element_maker;
 pub mod graph_source;
 pub mod query_maker;
+pub mod subgraph;
 pub mod synthetic;
 
 use std::path::PathBuf;
@@ -47,7 +50,37 @@ pub fn datasets_dir() -> PathBuf {
 #[derive(Default)]
 pub struct Sources {
     elements: Option<element_maker::ElementMaker>,
+    /// The properties the element maker was made with ([`shape`]).
+    elements_shape: String,
     queries: Option<query_maker::QueryMaker>,
+}
+
+/// The properties that shape the element feed, as they are now: a change
+/// of any of them by round or by `SetProp` makes a new element maker
+/// (rmp #207), as `BulkImport` reloads a by-round synthetic shape.
+fn shape(run: &PerfRunData) -> String {
+    let cfg = run.config();
+    let mut s = String::new();
+    for k in [
+        "graph.source",
+        "batch.size",
+        "source.forever",
+        "synthetic.nodes",
+        "synthetic.edges",
+        "synthetic.types",
+        "synthetic.skew",
+        "tasks.static.seed",
+    ] {
+        s.push_str(k);
+        s.push('=');
+        s.push_str(cfg.get_str(k).unwrap_or("-"));
+        s.push('\n');
+    }
+    // The size of a subgraph sample may come from a by-round property.
+    if let Some(Ok(sp)) = cfg.get_str("graph.source").and_then(subgraph::parse) {
+        s.push_str(&format!("subgraph n={:?}\n", sp.n_in(&cfg, cfg.round())));
+    }
+    s
 }
 
 impl Sources {
@@ -62,7 +95,9 @@ impl Sources {
     }
 
     /// The element maker, made on first use (`graph.source`, `batch.size`,
-    /// `source.forever`).
+    /// `source.forever`), and made again when one of the properties that
+    /// shape it changed since (`shape`): the feed's shape can change by
+    /// round. A new maker starts from the source's first element.
     ///
     /// # Errors
     ///
@@ -72,8 +107,10 @@ impl Sources {
         &mut self,
         run: &PerfRunData,
     ) -> Result<&mut element_maker::ElementMaker, TaskError> {
-        if self.elements.is_none() {
+        let now = shape(run);
+        if self.elements.is_none() || self.elements_shape != now {
             self.elements = Some(element_maker::ElementMaker::from_config(run)?);
+            self.elements_shape = now;
         }
         Ok(self.elements.as_mut().expect("just made"))
     }

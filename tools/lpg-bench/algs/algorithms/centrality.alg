@@ -2,7 +2,7 @@
 #
 # Purpose: what each centrality entry costs: iterative ranks on wiki-Talk, exact
 # all-sources centralities on KNOWS, and their growth over size rounds.
-# Data: synthetic size rounds, snb:quick (KNOWS), graphalytics:wiki-Talk.
+# Data: SNB KNOWS subgraph size rounds, snb:quick (KNOWS), graphalytics:wiki-Talk.
 #
 # Pattern: Lucene conf/*.alg rounds of a setting (lucene/benchmark @ 3d903e3) and
 # luceneutil per-task competitions (@ 0617f58), both Apache-2.0; the study table
@@ -10,15 +10,18 @@
 # DECISION comments.
 #
 # Rounds: parallel entries run in a "ConcRounds" sequence over concurrency 1, 2, 4,
-# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds"
-# reload a seeded synthetic graph (LPG_BENCH_SEED, Zipf skew synthetic.skew) at
-# each size (columns n, m), so the panel fits the growth exponent; entries there
-# pass their concurrency explicitly. "CapRounds" reopen the last dataset under the
-# memory.cap values (column cap).
+# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds-<tag>"
+# load, at each size, a seeded random-walk subgraph sample of the entry's dataset
+# (graph.source=<dataset>:subgraph(n=sizes.<tag>, ...), column n_<tag>; rmp #207),
+# or, where an entry needs a synthetic shape or property, a seeded synthetic graph
+# (columns n, m; Zipf skew synthetic.skew); both derive from the static seed, so
+# every process loads the same graph. The panel fits the growth exponent over the
+# rounds; a sweep written as named sequences is fitted through its property
+# growth.sizes.<group>. Entries there pass their concurrency explicitly.
+# "CapRounds" reopen the last dataset under the memory.cap values (column cap).
 # Synthetic properties (vectors, coordinates, prizes, capacities) are written by
-# a "prep-*" step: a gql: value of a no-op ALG-204 call on an empty projection
-# (label Prep) runs the SET once; values are a fixed-constant hash of the node
-# key, the same in every process (lpg-bench has no GQL statement task: rmp #128).
+# a "set-*" GqlWrite statement; values are a fixed-constant hash of the node key,
+# the same in every process.
 #
 # Metrics to read: elapsedSec per named sequence and round; the phase split
 # (algorithm.projection.* against algorithm.compute.*; phase.* of the *-phases
@@ -32,12 +35,12 @@
 # keyed by routine, configuration without concurrency, and data version, so
 # each repetition and every concurrency must agree (TS-25 Determinism,
 # FR-ALG-006); GraphalyticsKernel compares with the reference outputs; QueryAll
-# keys each function call by query and parameters.
+# keys each function call by query and parameters; GqlWrite checks its counters.
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/algorithms/centrality.alg
 #      (I/O and durability columns are valid on persistent storage only.)
 
-graph.source=synthetic
+graph.source=snb:quick:subgraph(n=sizes.knows, seed=1, types=KNOWS)
 memory.cap=1G
 batch.size=1000
 concurrency=conc:1:2:4:8:16
@@ -47,20 +50,19 @@ log.step=0
 task.max.depth.log=1
 synthetic.skew=1.0
 
-# --- Size rounds: the O(n·m) entries on seeded synthetic graphs (concurrency 4).
-SetProp(graph.source, synthetic)
-SetProp(synthetic.nodes, n:500:1000:2000:4000)
-SetProp(synthetic.edges, m:2000:4000:8000:16000)
-{ "SizeRounds"
+# --- Size rounds: the O(n·m) entries on random-walk subgraphs of SNB KNOWS (social; 1 600 takes every person with a KNOWS edge), concurrency 4.
+SetProp(graph.source, snb:quick:subgraph(n=sizes.knows, seed=1, types=KNOWS))
+SetProp(sizes.knows, n_knows:200:400:800:1600)
+{ "SizeRounds-knows"
     ResetSystemErase
     CreateDatabase
     BulkImport
-    CreateIndex(range, node, N, id)
+    CreateIndex(range, node, Person, id)
     OpenSession
-    { "035-betweenness-sweep" Algorithm(035, concurrency=4, nodeLabels=N) } : 2
-    { "038-closeness-sweep" Algorithm(038, concurrency=4, nodeLabels=N) } : 2
-    { "039-harmonic-sweep" Algorithm(039, concurrency=4, nodeLabels=N) } : 2
-    { "059-celf-sweep" Algorithm(059, concurrency=4, nodeLabels=N, seedSetSize=5, monteCarloSimulations=20) } : 2
+    { "035-betweenness-sweep" Algorithm(035, concurrency=4, nodeLabels=Person, relationshipTypes=KNOWS) } : 2
+    { "038-closeness-sweep" Algorithm(038, concurrency=4, nodeLabels=Person, relationshipTypes=KNOWS) } : 2
+    { "039-harmonic-sweep" Algorithm(039, concurrency=4, nodeLabels=Person, relationshipTypes=KNOWS) } : 2
+    { "059-celf-sweep" Algorithm(059, concurrency=4, nodeLabels=Person, relationshipTypes=KNOWS, seedSetSize=5, monteCarloSimulations=20) } : 2
     CloseSession
     CloseDatabase
     NewRound

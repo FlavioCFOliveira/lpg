@@ -10,7 +10,8 @@
 //! | `TxImport(K[, batch=B][, node_batch=N])` | *K* sessions import disjoint node parts by `ImportMode::Transactional` requests, then create the edges by GQL batches of *B* edges | nodes + edges written |
 //! | `AddNodes` | the nodes of the next `ElementMaker` batch, `INSERT` in transactions of `tx.size` | nodes created |
 //! | `AddEdges` | the edges of the next batch, `MATCH … INSERT` | edges created |
-//! | `UpdateProps([prop=u][, key=id])` | `SET n.<prop>` on the nodes of the next batch | properties set |
+//! | `UpdateProps([prop=u][, type=int][, len=8][, key=id])` | `SET n.<prop>` on the nodes of the next batch, to a value of `type` ([`super::values`]: every property value type lpg stores, `list_<type>` a list of `len` items) | properties set |
+//! | `GqlWrite(gql=<statement>)`, `GqlWrite(category=C[, file=F])` | one GQL write statement, written inline (everything after `gql=`, which comes last) or category `C` of the task file `F` (default `tasks.file`), auto-commit | elements written: the sum of lpg's summary counters (nodes and edges created and deleted, properties set, labels added and removed) |
 //! | `SetLabel(label=L[, key=id])`, `RemoveLabel(label=L[, key=id])` | `SET n:L`, `REMOVE n:L` (GD02) | labels added or removed |
 //! | `DeleteElements([detach=true][, key=id])` | `[DETACH \| NODETACH] DELETE` of the nodes, or `DELETE` of the edges, of the next batch (GD04) | nodes + edges deleted |
 //! | `GraphDigest` | the sprint 9 graph digest, recorded as a result check | 1 |
@@ -30,6 +31,18 @@
 //! (`CreateIndex`), which keeps load, index and check apart (TS-30 Phase
 //! split). The edge rows are read from the source inside the measured
 //! interval, as the importer reads its files inside `BulkImport`'s.
+//!
+//! **`UpdateProps` values** are drawn from the static seed, the property,
+//! the round and the node's key ([`PerfRunData::static_seed`]), so that a
+//! read after the update gives the same result in every process of a
+//! comparison (TS-30 Seeds).
+//!
+//! **`GqlWrite`** runs a statement the ingestion feeds cannot express (a
+//! property computed from the graph, a write-mode preparation): its rows'
+//! checksum and its summary counters are recorded as the result check
+//! `GqlWrite | <statement> | data v<n>`, `n` the data version before it;
+//! `expected=` (before `gql=`) is a record count or a checksum that fails
+//! the run on a mismatch, as the queries' `expected` does.
 //!
 //! **Write tasks** draw kind-pure batches (`ElementMaker::next_batch_of`):
 //! a node task meeting the source's edges ends `: *` (no more nodes); an
@@ -63,7 +76,7 @@ use rand::rngs::ChaCha8Rng;
 use super::{GRAPH, OWNER, concurrency_abort, database, fatal, lease, lpg_err, split_params};
 use crate::digest::GraphDigest;
 use crate::feeds::element_maker::{Batch, EdgeRec, ElementMaker, NodeRec};
-use crate::feeds::graph_source::{GraphSource, TableKind};
+use crate::feeds::graph_source::TableKind;
 use crate::run::PerfRunData;
 use crate::task::{PerfTask, Registry, TaskCtx, TaskError, TaskSpec, no_params};
 
@@ -142,11 +155,14 @@ struct CsvSource {
 fn synthetic_csv(run: &PerfRunData) -> Result<PathBuf, TaskError> {
     let ext = run.ext();
     let mut cached = ext.synthetic_csv();
-    // One directory per synthetic shape: the `synthetic.*` properties may
-    // change by round.
+    // One directory per synthetic shape and static seed: the
+    // `synthetic.*` properties may change by round, and the graph is
+    // drawn from the static seed.
     let dir = inputs_dir(run)?.join(format!(
         "synthetic-{:016x}",
-        crate::seeds::murmur3(synthetic_name(run).as_bytes())
+        crate::seeds::murmur3(
+            format!("{} static {:X}", synthetic_name(run), run.static_seed()?).as_bytes()
+        )
     ));
     if let Some(d) = cached.as_ref()
         && *d == dir
@@ -243,7 +259,7 @@ fn csv_source(run: &PerfRunData) -> Result<CsvSource, TaskError> {
             edges: vec![("edges.csv".into(), None)],
         });
     }
-    let src = GraphSource::open(run.datasets_dir(), &spec)?;
+    let src = crate::feeds::subgraph::resolve(run, &spec)?;
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
     for t in src.tables.iter().filter(|t| t.rows > 0) {
@@ -256,7 +272,12 @@ fn csv_source(run: &PerfRunData) -> Result<CsvSource, TaskError> {
         }
     }
     Ok(CsvSource {
-        name: spec,
+        // A subgraph's name holds its resolved size.
+        name: if crate::feeds::subgraph::is_subgraph(&spec) {
+            src.name.clone()
+        } else {
+            spec
+        },
         dir: src.dir,
         integer_ids: src.integer_ids,
         nodes,
@@ -553,7 +574,7 @@ fn space_labels(run: &PerfRunData) -> Result<BTreeMap<String, Option<String>>, T
     if spec == "synthetic" {
         return Ok(BTreeMap::from([("N".to_owned(), Some("N".to_owned()))]));
     }
-    let src = GraphSource::open(run.datasets_dir(), &spec)?;
+    let src = crate::feeds::subgraph::resolve(run, &spec)?;
     let mut by_space: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
     for t in &src.tables {
         let TableKind::Nodes(labels) = &t.kind else {
@@ -990,10 +1011,23 @@ fn count_rows(path: &Path) -> Result<u64, String> {
 enum Write {
     AddNodes,
     AddEdges,
-    Update { prop: String, key: String },
-    SetLabel { label: String, key: String },
-    RemoveLabel { label: String, key: String },
-    Delete { detach: bool, key: String },
+    Update {
+        prop: String,
+        key: String,
+        ty: super::values::PropType,
+    },
+    SetLabel {
+        label: String,
+        key: String,
+    },
+    RemoveLabel {
+        label: String,
+        key: String,
+    },
+    Delete {
+        detach: bool,
+        key: String,
+    },
 }
 
 impl Write {
@@ -1007,7 +1041,7 @@ impl Write {
 }
 
 #[derive(Clone)]
-struct GqlWrite {
+struct BatchWrite {
     what: Write,
     batch: Option<Batch>,
     labels: Option<BTreeMap<String, Option<String>>>,
@@ -1069,13 +1103,13 @@ fn match_statements(
         .collect())
 }
 
-impl GqlWrite {
+impl BatchWrite {
     /// The statements of one transaction's share of the batch.
     fn statements(
         &self,
         nodes: &[NodeRec],
         edges: &[EdgeRec],
-        rng: &mut ChaCha8Rng,
+        base: u64,
     ) -> Result<Vec<(String, Parameters)>, TaskError> {
         let labels = self
             .labels
@@ -1084,10 +1118,17 @@ impl GqlWrite {
         Ok(match &self.what {
             Write::AddNodes => node_statements(nodes),
             Write::AddEdges => edge_statements(edges, labels),
-            Write::Update { prop, key } => {
+            Write::Update { prop, key, ty } => {
                 let action = format!("SET n.{} = r.v", quote(prop));
+                let mut values = Vec::with_capacity(nodes.len());
+                for n in nodes {
+                    let k = key_of(n, key)?;
+                    let h = crate::seeds::stream_seed(base, &format!("{k:?}"));
+                    values.push(ty.value(h).map_err(fatal)?);
+                }
+                let mut it = values.into_iter();
                 match_statements(nodes, key, &action, || {
-                    vec![(Arc::from("v"), Value::Int(rng.random_range(0..i64::MAX)))]
+                    vec![(Arc::from("v"), it.next().unwrap_or(Value::Null))]
                 })?
             }
             Write::SetLabel { label, key } => {
@@ -1114,7 +1155,7 @@ impl GqlWrite {
     }
 }
 
-impl PerfTask for GqlWrite {
+impl PerfTask for BatchWrite {
     fn setup(&mut self, ctx: &mut TaskCtx<'_>) -> Result<(), TaskError> {
         if self.labels.is_none() {
             self.labels = Some(space_labels(ctx.run)?);
@@ -1144,6 +1185,15 @@ impl PerfTask for GqlWrite {
             .batch
             .take()
             .ok_or_else(|| fatal("setup did not run"))?;
+        // The values of `UpdateProps`: the static seed, the property and
+        // the round (module documentation).
+        let base = match &self.what {
+            Write::Update { prop, .. } => crate::seeds::stream_seed(
+                ctx.run.static_seed()?,
+                &format!("update/{prop}/round {}", ctx.run.config().round()),
+            ),
+            _ => 0,
+        };
         let l = lease(ctx.run)?;
         let mut rng = ctx.run.stream(&format!("write/{}", ctx.thread));
         let mut total = lpg::Counters::default();
@@ -1151,14 +1201,14 @@ impl PerfTask for GqlWrite {
         let step = self.tx_size.max(1);
         let r: Result<(), TaskError> = (|| {
             for chunk in b.nodes.chunks(step) {
-                let stmts = self.statements(chunk, &[], ctx.rng)?;
+                let stmts = self.statements(chunk, &[], base)?;
                 let (c, n) = retrying(&mut rng, || in_transaction(ctx.run, l.session(), &stmts))
                     .map_err(|e| lpg_err("write", &e))?;
                 add_counters(&mut total, &c);
                 retries += n;
             }
             for chunk in b.edges.chunks(step) {
-                let stmts = self.statements(&[], chunk, ctx.rng)?;
+                let stmts = self.statements(&[], chunk, base)?;
                 let (c, n) = retrying(&mut rng, || in_transaction(ctx.run, l.session(), &stmts))
                     .map_err(|e| lpg_err("write", &e))?;
                 add_counters(&mut total, &c);
@@ -1182,7 +1232,7 @@ impl PerfTask for GqlWrite {
     }
 
     fn clone_task(&self) -> Box<dyn PerfTask> {
-        Box::new(GqlWrite {
+        Box::new(BatchWrite {
             what: self.what.clone(),
             batch: None,
             labels: None,
@@ -1192,6 +1242,163 @@ impl PerfTask for GqlWrite {
 
     fn log_message(&self, runs: u64) -> String {
         format!("processed {runs} write batches")
+    }
+}
+
+/// Where a `GqlWrite` statement comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StatementSource {
+    Inline(String),
+    Category { name: String, file: Option<String> },
+}
+
+/// `GqlWrite`: one GQL write statement (module documentation).
+#[derive(Clone)]
+struct StatementWrite {
+    source: StatementSource,
+    expected: Option<String>,
+    gql: Option<String>,
+}
+
+impl StatementWrite {
+    fn from_spec(s: &TaskSpec) -> Result<StatementWrite, String> {
+        let text = s
+            .params
+            .as_deref()
+            .ok_or("needs gql=<statement> or category=<name>")?;
+        // Everything after a top-level `gql=` is the statement.
+        let parts = super::split_top(text, ',')?;
+        let at = parts
+            .iter()
+            .position(|p| p.trim_start().starts_with("gql="));
+        let (head, gql) = match at {
+            Some(i) => {
+                let rest = parts[i..].join(",");
+                let g = rest.trim_start()["gql=".len()..].trim().to_owned();
+                if g.is_empty() {
+                    return Err("gql= holds no statement".to_owned());
+                }
+                (parts[..i].join(","), Some(g))
+            }
+            None => (text.to_owned(), None),
+        };
+        let (pos, named) = split_params(Some(&head));
+        if let Some(p) = pos.first() {
+            return Err(format!("unexpected parameter {p:?}"));
+        }
+        for k in named.keys() {
+            if !matches!(k.as_str(), "category" | "file" | "expected") {
+                return Err(format!("unknown parameter {k}"));
+            }
+        }
+        let source = match (gql, named.get("category")) {
+            (Some(g), None) => StatementSource::Inline(g),
+            (None, Some(c)) => StatementSource::Category {
+                name: c.clone(),
+                file: named.get("file").cloned(),
+            },
+            (Some(_), Some(_)) => return Err("give gql= or category=, not both".to_owned()),
+            (None, None) => return Err("needs gql=<statement> or category=<name>".to_owned()),
+        };
+        if matches!(source, StatementSource::Inline(_)) && named.contains_key("file") {
+            return Err("file= applies to category= only".to_owned());
+        }
+        Ok(StatementWrite {
+            source,
+            expected: named.get("expected").cloned(),
+            gql: None,
+        })
+    }
+}
+
+impl PerfTask for StatementWrite {
+    fn setup(&mut self, ctx: &mut TaskCtx<'_>) -> Result<(), TaskError> {
+        if self.gql.is_some() {
+            return Ok(());
+        }
+        match &self.source {
+            StatementSource::Inline(g) => self.gql = Some(g.clone()),
+            StatementSource::Category { name, file } => {
+                let file = match file {
+                    Some(f) => f.clone(),
+                    None => crate::feeds::required(ctx.run, "tasks.file")?,
+                };
+                let path = ctx.run.base_dir().join(&file);
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| fatal(format!("GqlWrite {}: {e}", path.display())))?;
+                let entries = crate::feeds::query_maker::parse_tasks(&text)
+                    .map_err(|e| fatal(format!("{}: {e}", path.display())))?;
+                let e = entries
+                    .into_iter()
+                    .find(|e| e.category == *name)
+                    .ok_or_else(|| fatal(format!("{}: no category {name}", path.display())))?;
+                let ph = crate::feeds::query_maker::placeholders(&e.gql);
+                if !ph.is_empty() {
+                    return Err(fatal(format!(
+                        "GqlWrite category {name}: the statement has parameters ${}, which                          GqlWrite does not bind",
+                        ph.join(", $")
+                    )));
+                }
+                if self.expected.is_none() {
+                    self.expected = e.expected;
+                }
+                self.gql = Some(e.gql);
+            }
+        }
+        Ok(())
+    }
+
+    fn do_logic(&mut self, ctx: &mut TaskCtx<'_>) -> Result<u64, TaskError> {
+        let gql = self.gql.clone().ok_or_else(|| fatal("setup did not run"))?;
+        let v0 = ctx.run.ext().data_version();
+        let l = lease(ctx.run)?;
+        let r = super::run_gql(ctx.run, l.session(), &gql, Parameters::new());
+        l.release(ctx.run);
+        let (d, summary) = r.map_err(|e| lpg_err("GqlWrite", &e))?;
+        let c = summary.map(|s| s.counters).unwrap_or_default();
+        if c.contains_updates() {
+            ctx.run.ext().bump_data();
+        }
+        let records = c.nodes_created
+            + c.nodes_deleted
+            + c.edges_created
+            + c.edges_deleted
+            + c.properties_set
+            + c.labels_added
+            + c.labels_removed;
+        let digest = d.finish();
+        let text = format!(
+            "{digest} | nodes +{} -{} edges +{} -{} properties {} labels +{} -{}",
+            c.nodes_created,
+            c.nodes_deleted,
+            c.edges_created,
+            c.edges_deleted,
+            c.properties_set,
+            c.labels_added,
+            c.labels_removed
+        );
+        crate::ext::record_text(ctx, "checksum", &text);
+        if let Some(e) = &self.expected {
+            let ok = match e.trim().parse::<u64>() {
+                Ok(n) => n == records,
+                Err(_) => crate::digest::matches_expected(&digest, e),
+            };
+            if !ok {
+                return Err(TaskError::Fatal(format!(
+                    "GqlWrite {gql}: expected {e}, got {records} records, {text}"
+                )));
+            }
+        }
+        ctx.check(&format!("GqlWrite | {gql} | data v{v0}"), &text)?;
+        Ok(records)
+    }
+
+    fn clone_task(&self) -> Box<dyn PerfTask> {
+        Box::new(self.clone())
+    }
+
+    fn log_message(&self, runs: u64) -> String {
+        format!("{runs} GqlWrite statements")
     }
 }
 
@@ -1258,7 +1465,7 @@ pub fn register(r: &mut Registry) {
         }) as Box<dyn PerfTask>)
     });
     let write = |what: Write| -> Box<dyn PerfTask> {
-        Box::new(GqlWrite {
+        Box::new(BatchWrite {
             what,
             batch: None,
             labels: None,
@@ -1276,10 +1483,19 @@ pub fn register(r: &mut Registry) {
     let key = |n: &BTreeMap<String, String>| n.get("key").cloned().unwrap_or_else(|| "id".into());
     r.register("UpdateProps", move |s: &TaskSpec| {
         let (_, n) = split_params(s.params.as_deref());
+        let len: usize = match n.get("len") {
+            Some(v) => v.parse().map_err(|e| format!("len: {e}"))?,
+            None => 8,
+        };
+        let ty = super::values::PropType::parse(n.get("type").map_or("int", String::as_str), len)?;
         Ok(write(Write::Update {
             prop: n.get("prop").cloned().unwrap_or_else(|| "u".into()),
             key: key(&n),
+            ty,
         }))
+    });
+    r.register("GqlWrite", |s: &TaskSpec| {
+        Ok(Box::new(StatementWrite::from_spec(s)?) as Box<dyn PerfTask>)
     });
     r.register("SetLabel", move |s: &TaskSpec| {
         let (_, n) = split_params(s.params.as_deref());

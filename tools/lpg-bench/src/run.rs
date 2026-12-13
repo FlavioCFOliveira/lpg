@@ -164,6 +164,26 @@ impl PerfRunData {
         self.seed
     }
 
+    /// The static seed (TS-30 Seeds): the property `tasks.static.seed`
+    /// (hexadecimal; `lpg-bench compare` sets it to one value for every
+    /// process of both competitors), else the stream `tasks/static` of the
+    /// root seed. It selects the tasks of a task file and drives every
+    /// generated input: the synthetic graph, the start of a subgraph
+    /// sample and the values `UpdateProps` writes, so that the graph and
+    /// the results are the same in every process of a comparison while
+    /// the root seed of each process iteration orders the tasks.
+    ///
+    /// # Errors
+    ///
+    /// A malformed `tasks.static.seed` (fatal).
+    pub fn static_seed(&self) -> Result<u64, TaskError> {
+        match self.config().get_str("tasks.static.seed") {
+            Some(s) => seeds::parse_seed(s)
+                .map_err(|e| TaskError::Fatal(format!("tasks.static.seed: {e}"))),
+            None => Ok(seeds::stream_seed(self.seed, "tasks/static")),
+        }
+    }
+
     /// The generator of stream `label` under the root seed.
     #[must_use]
     pub fn stream(&self, label: &str) -> ChaCha8Rng {

@@ -16,6 +16,9 @@
 //!   read `graph.source=snb:quick` (`<dataset>:<tier>`, rmp #118) as a
 //!   column `snb` with one value. A single-value column carries no
 //!   information, so nothing is lost.
+//! * A value holding `(` is never by round: a parameterised graph source
+//!   (`graphalytics:kgs:subgraph(n=…)`, rmp #207) holds two `:` and is one
+//!   value.
 //! * By-round values are parsed eagerly and kept as text; each typed read
 //!   parses the current round's value. Lucene parses on first read and
 //!   fixes the type then.
@@ -83,7 +86,13 @@ pub struct Config {
 /// least two values (module documentation); `:/` and `:\` keep a path
 /// whole, as in Lucene.
 fn by_round(value: &str) -> Option<ByRound> {
-    if value.matches(':').count() < 2 || value.contains(":/") || value.contains(":\\") {
+    // A value holding `(` is a parameterised source
+    // (`graphalytics:kgs:subgraph(n=…)`, rmp #207), never by round.
+    if value.matches(':').count() < 2
+        || value.contains(":/")
+        || value.contains(":\\")
+        || value.contains('(')
+    {
         return None;
     }
     let mut parts = value.split(':');

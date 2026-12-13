@@ -434,7 +434,10 @@ impl ElementMaker {
     /// Makes the element maker from `graph.source`, `batch.size`,
     /// `source.forever` (default `true`, Lucene) and, for
     /// `graph.source=synthetic`, the `synthetic.*` properties. Its seed is
-    /// the stream `source/elements` of the root seed.
+    /// the stream `source/elements` of the static seed
+    /// ([`PerfRunData::static_seed`]), so that every process of a
+    /// comparison generates the same graph (rmp #207). A subgraph sample
+    /// ([`super::subgraph`]) is read like a dataset.
     ///
     /// # Errors
     ///
@@ -483,7 +486,7 @@ impl ElementMaker {
                     "synthetic.types must be ≥ 1 and synthetic.skew a finite number ≥ 0".to_owned(),
                 ));
             }
-            let seed = crate::seeds::stream_seed(run.seed(), "source/elements");
+            let seed = crate::seeds::stream_seed(run.static_seed()?, "source/elements");
             Inner::Synthetic(SyntheticGen {
                 nodes,
                 edges,
@@ -495,7 +498,7 @@ impl ElementMaker {
                 sampler: Sampler::new(nodes, skew, seed),
             })
         } else {
-            let src = GraphSource::open(run.datasets_dir(), &spec)?;
+            let src = super::subgraph::resolve(run, &spec)?;
             Inner::Graph(GraphReader::new(src).map_err(TaskError::Fatal)?)
         };
         Ok(ElementMaker {

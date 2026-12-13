@@ -1,7 +1,7 @@
 # algorithms/components.alg - connectivity entries ALG-083 to ALG-093 (rmp #128; TS-30 Suites).
 #
 # Purpose: what each connectivity entry costs on wiki-Talk (directed) and kgs (undirected).
-# Data: synthetic size rounds, graphalytics:wiki-Talk, graphalytics:kgs.
+# Data: kgs subgraph size rounds, graphalytics:wiki-Talk, graphalytics:kgs.
 #
 # Pattern: Lucene conf/*.alg rounds of a setting (lucene/benchmark @ 3d903e3) and
 # luceneutil per-task competitions (@ 0617f58), both Apache-2.0; the study table
@@ -9,15 +9,18 @@
 # DECISION comments.
 #
 # Rounds: parallel entries run in a "ConcRounds" sequence over concurrency 1, 2, 4,
-# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds"
-# reload a seeded synthetic graph (LPG_BENCH_SEED, Zipf skew synthetic.skew) at
-# each size (columns n, m), so the panel fits the growth exponent; entries there
-# pass their concurrency explicitly. "CapRounds" reopen the last dataset under the
-# memory.cap values (column cap).
+# 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds-<tag>"
+# load, at each size, a seeded random-walk subgraph sample of the entry's dataset
+# (graph.source=<dataset>:subgraph(n=sizes.<tag>, ...), column n_<tag>; rmp #207),
+# or, where an entry needs a synthetic shape or property, a seeded synthetic graph
+# (columns n, m; Zipf skew synthetic.skew); both derive from the static seed, so
+# every process loads the same graph. The panel fits the growth exponent over the
+# rounds; a sweep written as named sequences is fitted through its property
+# growth.sizes.<group>. Entries there pass their concurrency explicitly.
+# "CapRounds" reopen the last dataset under the memory.cap values (column cap).
 # Synthetic properties (vectors, coordinates, prizes, capacities) are written by
-# a "prep-*" step: a gql: value of a no-op ALG-204 call on an empty projection
-# (label Prep) runs the SET once; values are a fixed-constant hash of the node
-# key, the same in every process (lpg-bench has no GQL statement task: rmp #128).
+# a "set-*" GqlWrite statement; values are a fixed-constant hash of the node key,
+# the same in every process.
 #
 # Metrics to read: elapsedSec per named sequence and round; the phase split
 # (algorithm.projection.* against algorithm.compute.*; phase.* of the *-phases
@@ -31,12 +34,12 @@
 # keyed by routine, configuration without concurrency, and data version, so
 # each repetition and every concurrency must agree (TS-25 Determinism,
 # FR-ALG-006); GraphalyticsKernel compares with the reference outputs; QueryAll
-# keys each function call by query and parameters.
+# keys each function call by query and parameters; GqlWrite checks its counters.
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/algorithms/components.alg
 #      (I/O and durability columns are valid on persistent storage only.)
 
-graph.source=synthetic
+graph.source=graphalytics:kgs:subgraph(n=sizes.kgs, seed=1)
 memory.cap=1G
 batch.size=1000
 concurrency=conc:1:2:4:8:16
@@ -46,18 +49,17 @@ log.step=0
 task.max.depth.log=1
 synthetic.skew=1.0
 
-# --- Size rounds: round-based entries ALG-083 (O(D·m)) and ALG-093 (O(R·(n+m))).
-SetProp(graph.source, synthetic)
-SetProp(synthetic.nodes, n:25000:50000:100000:200000)
-SetProp(synthetic.edges, m:100000:200000:400000:800000)
-{ "SizeRounds"
+# --- Size rounds: round-based entries ALG-083 (O(D·m)) and ALG-093 (O(R·(n+m))) on random-walk subgraphs of kgs (UNDIRECTED).
+SetProp(graph.source, graphalytics:kgs:subgraph(n=sizes.kgs, seed=1))
+SetProp(sizes.kgs, n_kgs:25000:50000:100000:200000)
+{ "SizeRounds-kgs"
     ResetSystemErase
     CreateDatabase
     BulkImport
-    CreateIndex(range, node, N, id)
+    CreateIndex(range, node, V, id)
     OpenSession
-    { "083-wcc-sweep" Algorithm(083, concurrency=4, nodeLabels=N) } : 2
-    { "093-kcore-sweep" Algorithm(093, concurrency=4, nodeLabels=N) } : 2
+    { "083-wcc-sweep" Algorithm(083, concurrency=4, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED) } : 2
+    { "093-kcore-sweep" Algorithm(093, concurrency=4, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED) } : 2
     CloseSession
     CloseDatabase
     NewRound

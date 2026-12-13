@@ -66,11 +66,23 @@ pub struct TaskCtx<'a> {
 }
 
 impl TaskCtx<'_> {
-    /// Whether the task was asked to stop (Lucene `stopNow`): a long task
-    /// checks it between units of work.
+    /// Whether the task was asked to stop (Lucene `stopNow`,
+    /// `PerfTask.java:88-91`) or ran past its time limit (`task.timeout`,
+    /// the parameter `timeout=`; the executor): a long task checks it
+    /// between units of work.
     #[must_use]
     pub fn stop_requested(&self) -> bool {
         self.stop.load(Ordering::Relaxed)
+            || self
+                .deadline()
+                .is_some_and(|d| crate::probes::mono_ns() >= d)
+    }
+
+    /// The deadline of this run (`CLOCK_MONOTONIC`, ns), when it has a
+    /// time limit.
+    #[must_use]
+    pub fn deadline(&self) -> Option<u64> {
+        crate::tasks::deadline()
     }
 
     /// Labels this run with what it executed: `category` and `task` (the

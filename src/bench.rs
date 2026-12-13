@@ -20,6 +20,40 @@ pub mod spill;
 pub mod value;
 pub mod wal;
 
+/// Constructors of the property values whose fields are private to the
+/// crate (TS-21): a zoned time, an offset-only zoned date-time and a
+/// `DURATION(DAY TO SECOND)`, for the benchmark's property writes
+/// (`UpdateProps`, rmp #207). Every other property value type has public
+/// constructors.
+pub mod values {
+    use crate::types::{DayToSecond, Value, ZonedDateTime, ZonedTime};
+
+    /// A zoned time of local time `time` at `offset_seconds` from UTC;
+    /// `None` for an offset outside `jiff`'s range.
+    #[must_use]
+    pub fn zoned_time(time: jiff::civil::Time, offset_seconds: i32) -> Option<Value> {
+        let offset = jiff::tz::Offset::from_seconds(offset_seconds).ok()?;
+        Some(Value::ZonedTime(ZonedTime {
+            time,
+            offset: offset.seconds(),
+        }))
+    }
+
+    /// The zoned date-time at `ts` with only the offset `offset` (no
+    /// zone name).
+    #[must_use]
+    pub fn zoned_datetime(ts: jiff::Timestamp, offset: jiff::tz::Offset) -> Value {
+        Value::ZonedDateTime(Box::new(ZonedDateTime::with_offset(ts, offset)))
+    }
+
+    /// The duration of `seconds` and `nanos` nanoseconds, normalised;
+    /// `None` if the seconds overflow `i64`.
+    #[must_use]
+    pub fn day_to_second(seconds: i64, nanos: i64) -> Option<Value> {
+        DayToSecond::new(seconds, nanos).map(Value::DayToSecond)
+    }
+}
+
 /// The two steps of an algorithm run as separate calls (TS-25 Phases; rmp
 /// #196): [`algo::project`] builds the projection of a call, and
 /// [`algo::compute`] (stream mode) or [`algo::compute_write`] (write mode)

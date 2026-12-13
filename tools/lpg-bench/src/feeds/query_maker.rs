@@ -302,12 +302,7 @@ impl QueryMaker {
         let entries = parse_tasks(&text).map_err(|e| fatal(format!("{}: {e}", path.display())))?;
         let per_category: usize = prop(run, "tasks.per.category", 1)?;
         let repeat: u64 = prop(run, "task.repeat.count", 20)?;
-        let static_seed = match run.config().get_str("tasks.static.seed") {
-            Some(s) => {
-                crate::seeds::parse_seed(s).map_err(|e| fatal(format!("tasks.static.seed: {e}")))?
-            }
-            None => crate::seeds::stream_seed(run.seed(), "tasks/static"),
-        };
+        let static_seed = run.static_seed()?;
         let run_seed = crate::seeds::stream_seed(run.seed(), "tasks/run");
         let forever = prop(run, "source.forever", true)?;
         let mut rows: BTreeMap<String, Vec<Parameters>> = BTreeMap::new();

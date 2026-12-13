@@ -32,9 +32,29 @@
 //! * `: Ns` also bounds a rate-paced sequence; Lucene's rate loop ignores
 //!   it. `: Ns` on a parallel sequence is refused with its line; Lucene
 //!   silently runs one round.
+//!
+//! **Task time limit** (rmp #207). Each task run has the limit of its
+//! parameter `timeout=<duration>` (taken out of the parameters before the
+//! task's factory sees them; `0` or `none` turns it off), else of the
+//! property `task.timeout` read in the current round; sequences have none.
+//! As Lucene's benchmark stops a task cooperatively (`PerfTask.stopNow`,
+//! `B/tasks/PerfTask.java:88-91`, checked by `TaskSequence.java:183`) and
+//! Lucene's search stops at a deadline it checks itself
+//! (`QueryTimeoutImpl.shouldExit`, `lucene/core/src/java/org/apache/lucene/
+//! index/QueryTimeoutImpl.java:42-59`), the deadline reaches the task two
+//! ways: the sessions it leases carry lpg's transaction time limit of the
+//! time left (`Limits::time`, FR-API-007), which lpg checks per batch and
+//! per algorithm block or round and fails with 25N14; and
+//! [`TaskCtx::stop_requested`] turns true at the deadline. A run whose
+//! elapsed time reaches the limit, or that lpg stopped for it, is recorded
+//! as **timed out** with its elapsed time and the limit, and how it ended
+//! (stopped, failed, or completed past the limit by a task that does not
+//! check the deadline); it keeps no figure and the run continues
+//! (Reporting honesty, rule 2).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use rand::rngs::ChaCha8Rng;
 
@@ -56,6 +76,96 @@ pub(crate) struct Leaf {
     task: Box<dyn PerfTask>,
     log_step: u64,
     log_count: u64,
+    /// The parameter `timeout=`: `Some(None)` turns the limit off.
+    timeout: Option<Option<Duration>>,
+}
+
+/// A time limit as written: a duration ([`crate::tasks::parse_duration`]),
+/// or `0`/`none` for no limit.
+///
+/// # Errors
+///
+/// Any other text.
+pub fn parse_limit(text: &str) -> Result<Option<Duration>, String> {
+    let t = text.trim();
+    if t.eq_ignore_ascii_case("none") {
+        return Ok(None);
+    }
+    let d = crate::tasks::parse_duration(t)?;
+    Ok((!d.is_zero()).then_some(d))
+}
+
+/// Takes the parameter `timeout=<limit>` out of task parameters: returns
+/// the other parameters, as written, and the limit if given.
+///
+/// # Errors
+///
+/// Unbalanced parameters, a malformed limit, or `timeout=` given twice.
+pub fn split_timeout(
+    params: Option<&str>,
+) -> Result<(Option<String>, Option<Option<Duration>>), String> {
+    let Some(text) = params else {
+        return Ok((None, None));
+    };
+    let mut kept = Vec::new();
+    let mut limit = None;
+    for part in crate::tasks::split_top(text, ',')? {
+        match part.trim().split_once('=') {
+            Some((k, v)) if k.trim() == "timeout" => {
+                if limit.is_some() {
+                    return Err("timeout= is given twice".to_owned());
+                }
+                limit = Some(parse_limit(v).map_err(|e| format!("timeout: {e}"))?);
+            }
+            _ => kept.push(part),
+        }
+    }
+    let rest = kept.join(",");
+    let rest = rest.trim();
+    Ok(((!rest.is_empty()).then(|| rest.to_owned()), limit))
+}
+
+/// The time limit of a run of `leaf`: its parameter, else `task.timeout`.
+fn limit_of(leaf: &Leaf, cfg: &Config) -> Result<Option<Duration>, TaskError> {
+    if let Some(l) = leaf.timeout {
+        return Ok(l);
+    }
+    match cfg.get_str("task.timeout") {
+        Some(v) => parse_limit(v).map_err(|e| TaskError::Fatal(format!("task.timeout: {e}"))),
+        None => Ok(None),
+    }
+}
+
+fn secs(ns: u128) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let s = ns as f64 / 1e9;
+    format!("{s:.3} s")
+}
+
+/// The outcome of a run with time limit `limit` that took `elapsed_ns`
+/// and returned `r` (module documentation): `Some` when it timed out.
+fn timed_out(
+    limit: Option<Duration>,
+    elapsed_ns: u64,
+    r: &Result<Done, TaskError>,
+) -> Option<Outcome> {
+    let limit = limit?;
+    let stopped = matches!(r, Err(TaskError::TimedOut(_)));
+    if !stopped && u128::from(elapsed_ns) < limit.as_nanos() {
+        return None;
+    }
+    let how = match r {
+        Err(TaskError::TimedOut(m)) => format!("stopped at the limit: {m}"),
+        Err(e) => format!("ended past the limit with: {e}"),
+        Ok(_) => "completed past the limit: the task does not check its deadline, so its \
+                  result is not counted"
+            .to_owned(),
+    };
+    Some(Outcome::TimedOut(format!(
+        "elapsed {} reached the limit {}; {how}",
+        secs(u128::from(elapsed_ns)),
+        secs(limit.as_nanos())
+    )))
 }
 
 /// A sequence of the executable tree.
@@ -101,9 +211,11 @@ pub(crate) fn build(
 ) -> Result<RunNode, String> {
     match node {
         Node::Task(t) => {
+            let (params, timeout) = split_timeout(t.params.as_deref())
+                .map_err(|e| format!("line {}: {}: {e}", t.line, t.name))?;
             let task = reg.make(&TaskSpec {
                 name: t.name.clone(),
-                params: t.params.clone(),
+                params,
                 prefix: t.prefix.clone(),
                 line: t.line,
             })?;
@@ -114,6 +226,7 @@ pub(crate) fn build(
                 task,
                 log_step: log_step(cfg, &t.name)?,
                 log_count: 0,
+                timeout,
             }))
         }
         Node::Seq(s) => {
@@ -156,6 +269,7 @@ impl RunNode {
                 task: l.task.clone_task(),
                 log_step: l.log_step,
                 log_count: 0,
+                timeout: l.timeout,
             }),
             RunNode::Seq(s) => RunNode::Seq(RunSeq {
                 spec: s.spec.clone(),
@@ -285,10 +399,11 @@ fn gettid() -> i32 {
 
 /// Records a failure of a run that took no statistics, so that no failure
 /// is skipped silently (Reporting honesty, rule 2).
-fn record_failure(node: &RunNode, th: &Thread<'_>, outcome: Outcome) {
+fn record_failure(node: &RunNode, th: &Thread<'_>, outcome: Outcome, elapsed_ns: u64) {
     let run = th.run;
     let round = run.config().round();
     let now = mono_ns();
+    let start = now.saturating_sub(elapsed_ns);
     let mut points = run.points();
     let p = points.mark_start();
     let stats = TaskStats {
@@ -299,10 +414,10 @@ fn record_failure(node: &RunNode, th: &Thread<'_>, outcome: Outcome) {
         tid: gettid(),
         run_num: p.run_num,
         round: Some(round),
-        start_ns: now.saturating_sub(run.start_mono()),
-        mono_start_ns: now,
+        start_ns: start.saturating_sub(run.start_mono()),
+        mono_start_ns: start,
         mono_end_ns: now,
-        elapsed_ns: 0,
+        elapsed_ns,
         parallel_tasks: 0,
         records: 0,
         num_runs: 0,
@@ -349,6 +464,31 @@ fn tear_down(node: &mut RunNode, th: &mut Thread<'_>) -> Result<(), TaskError> {
     Ok(())
 }
 
+/// The time limit of a run of `node` (leaves only).
+fn node_limit(node: &RunNode, run: &PerfRunData) -> Result<Option<Duration>, TaskError> {
+    match node {
+        RunNode::Leaf(l) => limit_of(l, &run.config()),
+        RunNode::Seq(_) => Ok(None),
+    }
+}
+
+/// Runs `logic` under the time limit `limit`: this thread's deadline is
+/// set for its duration ([`crate::tasks::deadline`]).
+fn limited_logic(
+    node: &mut RunNode,
+    th: &mut Thread<'_>,
+    limit: Option<Duration>,
+) -> Result<Done, TaskError> {
+    let Some(l) = limit else {
+        return logic(node, th);
+    };
+    let at = mono_ns().saturating_add(u64::try_from(l.as_nanos()).unwrap_or(u64::MAX));
+    let prev = crate::tasks::set_deadline(Some(at));
+    let r = logic(node, th);
+    crate::tasks::set_deadline(prev);
+    r
+}
+
 fn logic(node: &mut RunNode, th: &mut Thread<'_>) -> Result<Done, TaskError> {
     match node {
         RunNode::Leaf(l) => {
@@ -386,18 +526,27 @@ pub(crate) fn run_and_maybe_stats(
     scheduled: Option<u64>,
 ) -> Result<Done, TaskError> {
     let run = th.run;
+    let limit = node_limit(node, run)?;
     if !report || no_stats(node) {
         setup(node, th)?;
-        let r = logic(node, th);
+        let t0 = mono_ns();
+        let r = limited_logic(node, th, limit);
+        let elapsed = mono_ns() - t0;
         // A run without statistics keeps no label: it must not reach the
         // enclosing sequence's statistics.
         th.label = None;
         let td = tear_down(node, th);
+        if !matches!(r, Err(TaskError::Fatal(_) | TaskError::NoMoreData))
+            && let Some(o) = timed_out(limit, elapsed, &r)
+        {
+            record_failure(node, th, o, elapsed);
+            return Ok(Done::default());
+        }
         return match r {
             Ok(d) => td.map(|()| d),
             Err(e) => match outcome_of(&e) {
                 Some(o) => {
-                    record_failure(node, th, o);
+                    record_failure(node, th, o, elapsed);
                     Ok(Done::default())
                 }
                 None => Err(e),
@@ -429,7 +578,7 @@ pub(crate) fn run_and_maybe_stats(
     let probes = run.probes();
     let s = probes.start();
     let t0 = s.t0;
-    let r = logic(node, th);
+    let r = limited_logic(node, th, limit);
     let (t1, resources) = probes.end(s);
     crate::ext::after_run(run, &th.path, pending.run_num, hook);
     let label = th.label.take();
@@ -438,17 +587,25 @@ pub(crate) fn run_and_maybe_stats(
         || live0 > th.ancestor_workers
         || started1.wrapping_sub(started0) > th.spawned - own0;
     let elapsed_ns = t1 - t0;
-    let (done, outcome) = match r {
-        Ok(d) => (d, Outcome::Ok),
-        Err(TaskError::NoMoreData) => {
-            // Not ended: Lucene keeps no figure of a run that hit the end
-            // of its source.
-            let _ = tear_down(node, th);
-            return Err(TaskError::NoMoreData);
-        }
-        Err(e) => match outcome_of(&e) {
-            Some(o) => (Done::default(), o),
-            None => return Err(e),
+    let late = if matches!(r, Err(TaskError::Fatal(_) | TaskError::NoMoreData)) {
+        None
+    } else {
+        timed_out(limit, elapsed_ns, &r)
+    };
+    let (done, outcome) = match (late, r) {
+        (Some(o), _) => (Done::default(), o),
+        (None, r) => match r {
+            Ok(d) => (d, Outcome::Ok),
+            Err(TaskError::NoMoreData) => {
+                // Not ended: Lucene keeps no figure of a run that hit the end
+                // of its source.
+                let _ = tear_down(node, th);
+                return Err(TaskError::NoMoreData);
+            }
+            Err(e) => match outcome_of(&e) {
+                Some(o) => (Done::default(), o),
+                None => return Err(e),
+            },
         },
     };
     let ok = outcome == Outcome::Ok;

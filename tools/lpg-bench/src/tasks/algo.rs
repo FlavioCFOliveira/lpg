@@ -11,10 +11,20 @@
 //! its only routine) or a routine name (`gds.wcc.stream`). The routine's
 //! `configuration` record holds `concurrency` and `randomSeed` from the
 //! properties when they are set, and every other `key=value` of the task
-//! (an integer, a float, `true`, `false` or a string); `arg.<name>=value`
-//! gives a routine argument outside the configuration. A value
-//! `gql:<query>` is the first column of the query's first row, found in
-//! the unmeasured `setup` (a node for `sourceNode`, for example).
+//! (an integer, a float, `true`, `false`, a map literal `{k: v, …}` or a
+//! string; [`super::parse_value`]); `arg.<name>=value` gives a routine
+//! argument outside the configuration. A value `gql:<query>` is the first
+//! column of the query's first row, found in the unmeasured `setup` (a
+//! node for `sourceNode`, for example).
+//!
+//! **Functions** (entries 107 and 112 to 117, rmp #207). A function
+//! routine has no `configuration` parameter (lpg `src/algo/functions.rs`:
+//! `vector1, vector2`; `node1, node2, config`; `node1, node2,
+//! communityProperty`), and `lpg::Session::run_algorithm` rejects a key the
+//! routine lacks with 22N11. For a function every `key=value` (with or
+//! without `arg.`) is an argument, `concurrency` and `randomSeed` are not
+//! added, and `AlgorithmProject` and `AlgorithmPhases` are refused: a
+//! function builds no projection.
 //!
 //! **Phases.** lpg's bench API splits a run into its projection and its
 //! computation, but both steps must run inside one statement (a
@@ -828,6 +838,18 @@ pub fn routine_of(entry: &str) -> Result<&str, String> {
     Ok(entry)
 }
 
+/// Whether `routine` is a function routine: a routine of entries 107 or
+/// 112 to 117, the routines lpg's `is_function` names
+/// (`src/algo/functions.rs`: the `gds.similarity.` and
+/// `gds.linkprediction.` families).
+#[must_use]
+pub fn is_function(routine: &str) -> bool {
+    ENTRIES
+        .iter()
+        .filter(|e| matches!(e.0, "107" | "112" | "113" | "114" | "115" | "116" | "117"))
+        .any(|e| e.4.contains(&routine))
+}
+
 /// The procedure's name, read-only form.
 pub const PHASES: &str = "lpg_bench.algo_phases";
 
@@ -994,6 +1016,7 @@ enum Mode {
 struct AlgoTask {
     mode: Mode,
     routine: String,
+    function: bool,
     config: Vec<(String, String)>,
     args: Vec<(String, String)>,
     expected: Option<String>,
@@ -1008,7 +1031,7 @@ impl AlgoTask {
     /// The value of a parameter text: `gql:<query>` runs the query.
     fn value(&self, ctx: &TaskCtx<'_>, text: &str) -> Result<Value, TaskError> {
         let Some(gql) = text.strip_prefix("gql:") else {
-            return Ok(parse_value(text));
+            return parse_value(text).map_err(fatal);
         };
         let l = lease(ctx.run)?;
         let r = ctx.run.block_on(async {
@@ -1029,20 +1052,22 @@ impl AlgoTask {
 
 impl PerfTask for AlgoTask {
     fn setup(&mut self, ctx: &mut TaskCtx<'_>) -> Result<(), TaskError> {
-        let mut cfg: Vec<(Arc<str>, Value)> = Vec::new();
-        for k in ["concurrency", "randomSeed"] {
-            let v = ctx.run.config().get_str(k).map(str::to_owned);
-            if let Some(v) = v
-                && !self.config.iter().any(|(c, _)| c == k)
-            {
-                cfg.push((Arc::from(k), parse_value(&v)));
-            }
-        }
-        for (k, v) in &self.config.clone() {
-            cfg.push((Arc::from(k.as_str()), self.value(ctx, v)?));
-        }
         let mut p = Parameters::new();
-        p.insert("configuration".into(), Value::Record(cfg.into()));
+        if !self.function {
+            let mut cfg: Vec<(Arc<str>, Value)> = Vec::new();
+            for k in ["concurrency", "randomSeed"] {
+                let v = ctx.run.config().get_str(k).map(str::to_owned);
+                if let Some(v) = v
+                    && !self.config.iter().any(|(c, _)| c == k)
+                {
+                    cfg.push((Arc::from(k), parse_value(&v).map_err(fatal)?));
+                }
+            }
+            for (k, v) in &self.config.clone() {
+                cfg.push((Arc::from(k.as_str()), self.value(ctx, v)?));
+            }
+            p.insert("configuration".into(), Value::Record(cfg.into()));
+        }
         for (k, v) in &self.args.clone() {
             p.insert(k.clone(), self.value(ctx, v)?);
         }
@@ -1183,10 +1208,20 @@ fn algo(spec: &TaskSpec, mode: Mode) -> Result<Box<dyn PerfTask>, String> {
         .get("routine")
         .cloned()
         .map_or_else(|| routine_of(entry).map(str::to_owned), Ok)?;
+    let function = is_function(&routine);
+    if function && mode != Mode::Call {
+        return Err(format!(
+            "{routine} is a function: it builds no projection, so only Algorithm runs it"
+        ));
+    }
     let mut config = Vec::new();
     let mut args = Vec::new();
     let mut mode = mode;
     for (k, v) in &named {
+        // A malformed map literal fails here, so that `--check` sees it.
+        if !v.starts_with("gql:") {
+            parse_value(v).map_err(|e| format!("{k}: {e}"))?;
+        }
         match k.as_str() {
             "routine" | "expected" => {}
             "computes" => {
@@ -1197,11 +1232,13 @@ fn algo(spec: &TaskSpec, mode: Mode) -> Result<Box<dyn PerfTask>, String> {
                 }
             }
             k if k.starts_with("arg.") => args.push((k[4..].to_owned(), v.clone())),
+            k if function => args.push((k.to_owned(), v.clone())),
             k => config.push((k.to_owned(), v.clone())),
         }
     }
     Ok(Box::new(AlgoTask {
         mode,
+        function,
         routine,
         config,
         args,
