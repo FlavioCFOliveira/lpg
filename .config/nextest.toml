@@ -71,6 +71,16 @@ priority = 90
 filter = 'test(=suites::fault::commits)'
 priority = 80
 
+# The dataset profile (`.config/datasets-run.sh`, rmp #179): the dataset
+# suites run for hours (the SNB SF0.1 validation replay alone ≈ 2-3 h on a
+# shared 16-core machine, 2026-12-13; the Graphalytics `full` tier ≈ 2.4 h
+# before its first kernel), so the default profile's kill after 10 periods
+# of 60 s terminated the SNB quick tier at 600 s (rmp #179). Here a slow
+# test is reported every 10 minutes and never terminated; every other
+# setting, overrides included, is inherited from the default profile.
+[profile.datasets]
+slow-timeout = { period = "600s" }
+
 [scripts.wrapper.copies]
 command = { command-line = ".config/stress-copies.sh", relative-to = "workspace-root" }
 

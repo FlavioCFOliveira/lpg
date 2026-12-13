@@ -17,6 +17,9 @@
 # with the cargo profile `datasets` (`Cargo.toml`; rmp #165): optimised as
 # `release`, with debug assertions, overflow checks and line tables; its
 # cold build peaked at 6.1 GB, inside the 8 GiB scope of a cargo run.
+# They run on the nextest profile `datasets` (`.config/nextest.toml`):
+# slow tests are reported every 10 minutes and never terminated, since
+# the suites run for hours (rmp #179).
 set -u
 cd "$(dirname "$0")/.."
 tier=quick dry=0
@@ -38,4 +41,4 @@ for d in $(jq -r '[.files[].dataset] | unique | .[]' tests/datasets/catalogue.js
     run .config/datasets.sh fetch "$d" "$tier" || exit 1
 done
 echo "datasets: tier $tier, LPG_TEST_SEED=$seed"
-run env LPG_TEST_SEED="$seed" "${group[@]}" cargo nextest run -p lpg --cargo-profile datasets --no-fail-fast -E "$filter" "$@"
+run env LPG_TEST_SEED="$seed" "${group[@]}" cargo nextest run -p lpg --profile datasets --cargo-profile datasets --no-fail-fast -E "$filter" "$@"
