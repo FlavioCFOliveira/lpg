@@ -514,7 +514,7 @@ impl Engine {
                     return true;
                 }
                 let watch = pp.derived.watch.as_ref().expect("a watched derivation");
-                mvcc.committed.validate(p, watch).is_ok()
+                mvcc.committed.validate_watch(p, watch).is_ok()
             });
             let prepared = match pre.take() {
                 Some(mut pp) if valid => {
@@ -575,8 +575,19 @@ impl Engine {
                 key_charge.absorb(extra);
             }
             keys.extend(prepared.derived.keys.iter().cloned());
-            mvcc.committed
-                .register(ts, WriteKeys::new(keys), key_charge, core.accountant.cap());
+            if tx.online.is_some() {
+                // An index's ONLINE switch: checked by pre-latch validation
+                // only (`Committed::register_switch`, rmp #141).
+                mvcc.committed
+                    .register_switch(ts, WriteKeys::new(keys), key_charge);
+            } else {
+                mvcc.committed.register(
+                    ts,
+                    WriteKeys::new(keys),
+                    key_charge,
+                    core.accountant.cap(),
+                );
+            }
             // Step 6.
             let r = self.apply_transaction(store, st, wal, tx, ts, &dir_keys, prepared, &install);
             if r.is_err() {

@@ -437,6 +437,11 @@ struct State {
     /// Bytes charged for `summaries`, held by `summary_charge`.
     summary_bytes: u64,
     summary_charge: Option<Reservation>,
+    /// The write-key sets of index builds' ONLINE commits (TS-18 Online
+    /// build), `(commit_ts, keys, charge)` in commit order: never folded,
+    /// and checked by pre-latch validation only
+    /// ([`Committed::validate_watch`]).
+    switches: VecDeque<(u64, WriteKeys, Reservation)>,
 }
 
 impl State {
@@ -560,6 +565,49 @@ impl Committed {
         Ok(())
     }
 
+    /// [`Committed::validate`] for the reads `watch` of a pre-latch phase
+    /// at read point `p` (TS-16 Pre-latch phase), which also checks the
+    /// write keys of the ONLINE commits above `p`
+    /// ([`Committed::register_switch`]): a derivation that read an index
+    /// POPULATING must run again under the latch once it is ONLINE.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Serialization`] on an overlap.
+    pub(crate) fn validate_watch(&self, p: u64, watch: &ReadSet) -> Result<()> {
+        self.validate(p, watch)?;
+        let switched = self
+            .state()
+            .switches
+            .iter()
+            .any(|(ts, keys, _)| *ts > p && watch.overlaps(keys));
+        if switched {
+            return Err(Error::Serialization);
+        }
+        Ok(())
+    }
+
+    /// Registers the write keys of an index build's ONLINE commit at
+    /// `commit_ts`, charged by `charge` (TS-18 Online build, ONLINE commit;
+    /// rmp #141): its definition's catalog key and its side tree's
+    /// directory key. The switch changes how the index is maintained and
+    /// used, not any data: an index is another access path to the same
+    /// committed elements. So the serializable validation of read sets
+    /// ([`Committed::validate`]) does not check these keys, as PostgreSQL's
+    /// SSI takes no predicate lock on system catalogs
+    /// (`PredicateLockingNeededForRelation`, R-PG @ `71e406c`
+    /// `src/backend/storage/lmgr/predicate.c:466-475`), and
+    /// `CREATE INDEX CONCURRENTLY` marks its index valid in `pg_index`
+    /// (`src/backend/commands/indexcmds.c:1864`, `index_set_state_flags`,
+    /// `src/backend/catalog/index.c:3617-3625`) after waiting for older
+    /// snapshots instead of failing them (`indexcmds.c:1853`). The
+    /// pre-latch validation checks them ([`Committed::validate_watch`]): a
+    /// derivation that wrote a change to the side tree must run again. The
+    /// keys stay exact until retention: one set of two keys per build.
+    pub(crate) fn register_switch(&self, commit_ts: u64, keys: WriteKeys, charge: Reservation) {
+        self.state().switches.push_back((commit_ts, keys, charge));
+    }
+
     /// Registers the write keys of the commit at `commit_ts`, charged by
     /// `charge`, in a database of memory cap `cap` (TS-16 step 5). A set
     /// charged more than Qw is folded into summaries at once; otherwise it
@@ -617,6 +665,9 @@ impl Committed {
             let (_, _, charge) = st.exact.pop_back().expect("checked");
             st.exact_bytes -= charge.bytes();
         }
+        if st.switches.back().is_some_and(|s| s.0 == commit_ts) {
+            st.switches.pop_back();
+        }
     }
 
     /// Frees the exact sets of commits at or below `horizon`, and the
@@ -630,6 +681,10 @@ impl Committed {
         while st.exact.front().is_some_and(|s| s.0 <= horizon) {
             let (_, _, charge) = st.exact.pop_front().expect("checked");
             st.exact_bytes -= charge.bytes();
+            n += 1;
+        }
+        while st.switches.front().is_some_and(|s| s.0 <= horizon) {
+            st.switches.pop_front();
             n += 1;
         }
         let mut freed = 0;

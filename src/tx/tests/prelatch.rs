@@ -326,3 +326,116 @@ fn a_side_record_committed_before_the_online_commit_s_latch_reaches_the_index() 
     assert!(tx.index_scan(&g, id, b"", None).unwrap().contains(&n));
     tx.commit().unwrap();
 }
+
+/// A build of a range index on `(L, p)` of `e`, held before its ONLINE
+/// commit: returns the index and a sender that lets the build go on.
+fn build_held_before_online(e: &Engine, l: u64, p: u64) -> (u64, std::sync::mpsc::SyncSender<()>) {
+    use crate::index::build::{Hook, Phase};
+    let (reached_tx, reached) = std::sync::mpsc::sync_channel::<()>(1);
+    let (go, go_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let go_rx = StdMutex::new(go_rx);
+    let hook: Hook = std::sync::Arc::new(move |phase| {
+        if phase == Phase::BeforeOnline {
+            reached_tx.send(()).unwrap();
+            go_rx.lock().unwrap().recv().unwrap();
+        }
+    });
+    *e.core().builds.hook.lock().unwrap() = Some(hook);
+    let id = e
+        .create_index(DEFAULT_GRAPH_ID, SchemaKind::Range, Entity::Node, l, &[p])
+        .unwrap();
+    reached.recv().unwrap();
+    (id, go)
+}
+
+/// rmp #141: a serializable read-write transaction that read an index's
+/// definition POPULATING, and whose snapshot precedes the build's ONLINE
+/// commit, commits after it: the switch changes no data it read (TS-15
+/// Write keys, TS-18 step 5). Before the fix it failed with 25N11.
+#[test]
+fn a_serializable_writer_that_read_an_index_populating_commits_after_its_online_switch() {
+    let (_d, e) = db();
+    pause_gc(&e);
+    let l = e.token(TokenKind::Label, "L").unwrap();
+    let p = e.token(TokenKind::PropertyKey, "p").unwrap();
+    let n = {
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g = graph(&mut tx);
+        let n = tx.create_node(&g, &[l], &[(p, Value::Int(1))]).unwrap();
+        tx.commit().unwrap();
+        n
+    };
+    let (id, go) = build_held_before_online(&e, l, p);
+    let mut a = e.begin(Isolation::Serializable).unwrap();
+    let def = a.schema_def(DEFAULT_GRAPH_ID, id).unwrap().unwrap();
+    assert_eq!(def.state, crate::index::State::Populating, "precondition");
+    let g = graph(&mut a);
+    a.set_property(&g, n, p, Value::Int(2)).unwrap();
+    go.send(()).unwrap();
+    e.wait_index(id).unwrap();
+    let mut r = e.begin(Isolation::Serializable).unwrap();
+    assert_eq!(
+        r.schema_def(DEFAULT_GRAPH_ID, id).unwrap().unwrap().state,
+        crate::index::State::Online,
+        "precondition: the switch committed after the writer's snapshot"
+    );
+    r.commit().unwrap();
+    a.commit().unwrap();
+    let problems = e.check_integrity().unwrap();
+    assert!(problems.is_empty(), "{problems:?}");
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let g = graph(&mut tx);
+    assert_eq!(tx.index_scan(&g, id, b"", None).unwrap(), vec![n]);
+    tx.commit().unwrap();
+}
+
+/// rmp #141: the ONLINE commit's write keys still reach pre-latch
+/// validation. A writer derives its change before the latch while the
+/// index is POPULATING, into the side tree; the ONLINE commit, which drops
+/// the side tree, commits between its phases; the derivation runs again
+/// under the latch and puts the change into the index itself.
+#[test]
+fn an_online_switch_between_the_phases_derives_again() {
+    let (_d, e) = db();
+    pause_gc(&e);
+    let l = e.token(TokenKind::Label, "L").unwrap();
+    let p = e.token(TokenKind::PropertyKey, "p").unwrap();
+    {
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g = graph(&mut tx);
+        tx.create_node(&g, &[l], &[(p, Value::Int(1))]).unwrap();
+        tx.commit().unwrap();
+    }
+    let (id, go) = build_held_before_online(&e, l, p);
+    let mut a = e.begin(Isolation::Serializable).unwrap();
+    let g = graph(&mut a);
+    let n = a.create_node(&g, &[l], &[(p, Value::Int(2))]).unwrap();
+    // The derivations run again after the switch: the ONLINE commit
+    // always derives under the latch, so it is counted before.
+    let mid = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let seen = mid.clone();
+    between_phases(&e, move |h| {
+        go.send(()).unwrap();
+        h.wait_index(id).unwrap();
+        seen.store(
+            h.core().rederived.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+    });
+    a.commit().unwrap();
+    assert!(
+        e.core().prelatch_hook.lock().unwrap().is_none(),
+        "the hook ran"
+    );
+    assert_eq!(
+        e.core().rederived.load(Ordering::Relaxed) - mid.load(Ordering::Relaxed),
+        1,
+        "the writer derived again under the latch"
+    );
+    let problems = e.check_integrity().unwrap();
+    assert!(problems.is_empty(), "{problems:?}");
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let g = graph(&mut tx);
+    assert!(tx.index_scan(&g, id, b"", None).unwrap().contains(&n));
+    tx.commit().unwrap();
+}
