@@ -470,3 +470,70 @@ fn a_serializable_writer_that_read_the_definitions_commits_after_an_index_creati
     assert_eq!(tx.index_scan(&g, id, b"", None).unwrap(), vec![n]);
     tx.commit().unwrap();
 }
+
+/// A database with node `L {p: 1}` and an ONLINE range index on `(L, p)`.
+fn indexed_db() -> (tempfile::TempDir, Engine, u64, u64, u64) {
+    let (d, e) = db();
+    pause_gc(&e);
+    let l = e.token(TokenKind::Label, "L").unwrap();
+    let p = e.token(TokenKind::PropertyKey, "p").unwrap();
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let g = graph(&mut tx);
+    tx.create_node(&g, &[l], &[(p, Value::Int(1))]).unwrap();
+    tx.commit().unwrap();
+    let id = e
+        .create_index(DEFAULT_GRAPH_ID, SchemaKind::Range, Entity::Node, l, &[p])
+        .unwrap();
+    e.wait_index(id).unwrap();
+    (d, e, l, p, id)
+}
+
+/// Drops index `id` of the default graph in its own transaction.
+fn drop_index(e: &Engine, id: u64) {
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    assert!(tx.drop_schema(DEFAULT_GRAPH_ID, id).unwrap());
+    tx.commit().unwrap();
+}
+
+/// rmp #169: a serializable read-write transaction that read the graph's
+/// definitions, as the planner does for every query, and did not read the
+/// index, commits after a concurrent drop of the index: the drop changes
+/// no data it read (TS-15 Write keys, Index drop).
+#[test]
+fn a_serializable_writer_that_read_the_definitions_commits_after_an_index_drop() {
+    let (_d, e, l, p, id) = indexed_db();
+    let mut a = e.begin(Isolation::Serializable).unwrap();
+    let before = a.schema_defs(DEFAULT_GRAPH_ID).unwrap();
+    assert!(before.iter().any(|d| d.id == id), "precondition");
+    drop_index(&e, id);
+    let g = graph(&mut a);
+    a.create_node(&g, &[l], &[(p, Value::Int(2))]).unwrap();
+    a.commit()
+        .unwrap_or_else(|x| panic!("the reader-writer failed with {x}"));
+    let problems = e.check_integrity().unwrap();
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+/// rmp #169: a serializable transaction whose read used the index still
+/// fails after a concurrent drop of it. Once the index is dropped, a
+/// writer's insert into the range it scanned writes no key in the index
+/// tree, so only the scan's point read of the tree's directory entry,
+/// which the drop writes, keeps the phantom from being missed (TS-15
+/// Directory read).
+#[test]
+fn a_serializable_writer_that_scanned_a_dropped_index_fails() {
+    let (_d, e, l, p, id) = indexed_db();
+    let mut a = e.begin(Isolation::Serializable).unwrap();
+    let g = graph(&mut a);
+    assert_eq!(a.index_scan(&g, id, b"", None).unwrap().len(), 1);
+    drop_index(&e, id);
+    let mut c = e.begin(Isolation::Serializable).unwrap();
+    let gc = graph(&mut c);
+    c.create_node(&gc, &[l], &[(p, Value::Int(3))]).unwrap();
+    c.commit().unwrap();
+    a.create_node(&g, &[], &[]).unwrap();
+    assert!(
+        matches!(a.commit(), Err(crate::storage::error::Error::Serialization)),
+        "the scan of the dropped index must fail validation"
+    );
+}

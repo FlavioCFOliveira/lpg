@@ -437,8 +437,9 @@ struct State {
     /// Bytes charged for `summaries`, held by `summary_charge`.
     summary_bytes: u64,
     summary_charge: Option<Reservation>,
-    /// The write-key sets of index builds' ONLINE commits and of the
-    /// commits of POPULATING index definitions (TS-18 Online build),
+    /// The write-key sets of index builds' ONLINE commits, of the commits
+    /// of POPULATING index definitions (TS-18 Online build), and the
+    /// definition keys of dropped indexes (TS-15 Index drop),
     /// `(commit_ts, keys, charge)` in commit order: never folded, and
     /// checked by pre-latch validation only ([`Committed::validate_watch`]).
     switches: VecDeque<(u64, WriteKeys, Reservation)>,
@@ -594,9 +595,12 @@ impl Committed {
     /// rmp #141): its definition's catalog key and its side tree's
     /// directory key; or those of the commit of a POPULATING index
     /// definition (TS-18 step 1; rmp #161): its catalog key and its two
-    /// new trees' directory keys. Neither commit changes any data: an
-    /// index is another access path to the same committed elements, and a
-    /// POPULATING one is used by no reader. So the serializable validation
+    /// new trees' directory keys; or the catalog keys of the definitions an
+    /// index drop deletes (rmp #169), whose dropped trees' directory keys
+    /// are registered as usual, so a reader that used the index still
+    /// fails. None of these changes any data: an index is another access
+    /// path to the same committed elements, and a POPULATING one is used
+    /// by no reader. So the serializable validation
     /// of read sets ([`Committed::validate`]) does not check these keys, as
     /// PostgreSQL's
     /// SSI takes no predicate lock on system catalogs

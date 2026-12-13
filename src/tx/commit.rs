@@ -582,6 +582,18 @@ impl Engine {
                 mvcc.committed
                     .register_switch(ts, WriteKeys::new(keys), key_charge);
             } else {
+                // The definition keys of dropped indexes: checked by
+                // pre-latch validation only (rmp #169); every other key,
+                // the dropped trees' directory keys included, as usual.
+                let (dropped, keys): (Vec<_>, Vec<_>) = keys.into_iter().partition(|(t, k)| {
+                    *t == CATALOG_TREE && tx.dropped_definitions.iter().any(|d| **d == **k)
+                });
+                if !dropped.is_empty() {
+                    let c: u64 = dropped.iter().map(|(_, k)| WriteKeys::charge_of(k)).sum();
+                    let c = key_charge.split(c.min(key_charge.bytes()));
+                    mvcc.committed
+                        .register_switch(ts, WriteKeys::new(dropped), c);
+                }
                 mvcc.committed.register(
                     ts,
                     WriteKeys::new(keys),

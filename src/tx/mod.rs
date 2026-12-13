@@ -251,6 +251,11 @@ pub(crate) struct Transaction {
     /// [`Engine::create_index`]): its write keys are registered with the
     /// ONLINE switches' (`Committed::register_switch`, rmp #161).
     pub(crate) populating: bool,
+    /// The catalog keys of the index definitions this transaction drops
+    /// ([`Transaction::drop_schema`]): registered with the ONLINE
+    /// switches' keys, which serializable read sets do not check
+    /// (`Committed::register_switch`, rmp #169).
+    pub(crate) dropped_definitions: Vec<Box<[u8]>>,
     /// Keys whose committed entry, created after the snapshot, this
     /// transaction accepted ([`Transaction::lock_key_accepting`]): the
     /// write-write rule passes them (rmp #160).
@@ -338,6 +343,7 @@ impl Engine {
             reads: ReadSet::default(),
             online: None,
             populating: false,
+            dropped_definitions: Vec::new(),
             accepted: Vec::new(),
             schema_stats: crate::catalog::stats::Delta::default(),
             loaded_trees: Vec::new(),

@@ -2067,6 +2067,12 @@ impl Transaction {
             // The switch dropped the side tree.
             let side = if latest.is_some() { 0 } else { d.side };
             self.delete(t, &key)?;
+            if def.kind.is_index() {
+                // An index drop alone: its definition key fails no
+                // serializable reader; its trees' directory keys still do
+                // (TS-15 Index drop, rmp #169).
+                self.dropped_definitions.push(key.into());
+            }
             for tree in [d.tree, side] {
                 if tree != 0 {
                     let tr = self.tree(tree)?;
