@@ -212,7 +212,7 @@ impl Binder<'_> {
             }
             A::Parenthesized(x) => *self.sub(x, ctx)?,
             A::Path(_) => return Err(unsupported("GE06")),
-            A::ValueQuery(_) => return Err(unsupported("GQ18")),
+            A::ValueQuery(p) => self.at(p.1, |b| b.bind_value_query(&p.0))?,
             A::Case(c) => self.bind_case(c, ctx)?,
             A::Cast { .. } => return Err(unsupported("GA05")),
             A::ElementId(_) => return Err(unsupported("G100")),
@@ -318,6 +318,45 @@ impl Binder<'_> {
         self.reads = true;
         self.subqueries.push(sub);
         Ok(Expr::Exists(self.subqueries.len() - 1))
+    }
+
+    /// `VALUE { … }` (GQ18, rmp #198): a nested query bound as a subquery
+    /// over the same frame, as `EXISTS { … }` is, so it reads the outer
+    /// variables of the row it is evaluated on. Its result must be one
+    /// column, and it must not write: a query specification holds only
+    /// query statements (`GQL.g4` `nestedQuerySpecification`), so both are
+    /// syntax rule violations (42000), as in zu @ `a821319`
+    /// `crates/zu-query/src/binder.rs` `bind_value_query`.
+    fn bind_value_query(&mut self, p: &ast::Procedure) -> Result<Expr, Error> {
+        gate("GQ18")?;
+        let scope = self.scope.clone();
+        let parts = std::mem::take(&mut self.parts);
+        let columns = std::mem::take(&mut self.columns);
+        let writes = std::mem::replace(&mut self.writes, false);
+        let r = self.bind_nested(p);
+        let wrote = self.writes;
+        let result = std::mem::replace(&mut self.columns, columns);
+        let sub = std::mem::replace(&mut self.parts, parts);
+        self.writes = writes;
+        self.scope = scope;
+        r?;
+        if wrote {
+            return Err(rule(
+                "a value query expression may not modify data: its nested query is a query",
+            ));
+        }
+        let column = match result.as_slice() {
+            [(_, s)] => *s,
+            _ => {
+                return Err(rule(&format!(
+                    "a value query expression returns one column, not {}",
+                    result.len()
+                )));
+            }
+        };
+        self.reads = true;
+        self.subqueries.push(sub);
+        Ok(Expr::ValueQuery(self.subqueries.len() - 1, column))
     }
 
     fn bind_case(&mut self, c: &ast::Case, ctx: &mut ExprCtx<'_>) -> Result<Expr, Error> {

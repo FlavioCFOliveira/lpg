@@ -37,8 +37,8 @@ quick-xml = "0.42.0"
 # `bench` (TS-30 Benchmark framework, Place; rmp #114): exposes, `#[doc(hidden)]`,
 # only what `tools/lpg-bench` needs, as Turso's `core` feature `bench` does
 # (Turso @ `1ce6968`, `core/Cargo.toml:59`). It adds no dependency and
-# changes no behaviour. Empty until the micro layer (#122) and `Tuning`
-# (#119) need it.
+# changes no behaviour. It holds `lpg::bench::algo`, the projection and
+# compute steps of an algorithm run as separate calls (rmp #196).
 [features]
 bench = []
 

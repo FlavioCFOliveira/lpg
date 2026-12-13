@@ -64,7 +64,6 @@ fn each_unsupported_construct_class_fails_with_feature_not_supported() {
         ("RETURN 1 IS TYPED INT", "GA06"),
         ("RETURN TRUE XOR FALSE", "GE07"),
         ("RETURN LET x = 1 IN x END", "GE03"),
-        ("RETURN VALUE { RETURN 1 }", "GQ18"),
         ("RETURN [1, 2]", "GV50"),
         ("RETURN {a: 1}", "GV45"),
         ("RETURN X'00'", "GV35"),

@@ -337,10 +337,15 @@ pub(crate) fn statement(rng: &mut ChaCha8Rng, s: &mut GqlSchema) -> Statement {
     let (text, effect) = match rng.random_range(0..17) {
         0 => {
             let label = pick(rng, &s.labels).clone();
-            (
-                format!("MATCH (n:{}) RETURN count(n) AS c", quote(&label)),
-                Effect::Read(Read::CountNodes { label }),
-            )
+            let count = format!("MATCH (n:{}) RETURN count(n) AS c", quote(&label));
+            // The count, or the same count through a value query
+            // expression (GQ18, rmp #198).
+            let text = if rng.random_bool(0.5) {
+                count
+            } else {
+                format!("RETURN VALUE {{ {count} }} AS c")
+            };
+            (text, Effect::Read(Read::CountNodes { label }))
         }
         1 => {
             let ty = pick(rng, &s.edge_types).clone();
@@ -433,10 +438,15 @@ pub(crate) fn statement(rng: &mut ChaCha8Rng, s: &mut GqlSchema) -> Statement {
                 1 => (false, "NODETACH "),
                 _ => (false, ""),
             };
-            (
-                format!("{m} {word}DELETE n"),
-                Effect::DeleteNode { label, uid, detach },
-            )
+            // The matched node, or the same node as the one row of a value
+            // query expression (GD03, rmp #198): at most one node has a
+            // given `uid`, so the subquery never returns two rows.
+            let text = if rng.random_bool(0.5) {
+                format!("{m} {word}DELETE n")
+            } else {
+                format!("{word}DELETE VALUE {{ {m} RETURN n }}")
+            };
+            (text, Effect::DeleteNode { label, uid, detach })
         }
         9 => {
             let label = pick(rng, &s.labels).clone();

@@ -20,6 +20,7 @@ The crate supports the mandatory surface of GQL (ISO/IEC 39075:2024) and the opt
 | GC04 | Graph management |
 | GD01 | Updatable graphs |
 | GD02 | Graph label set changes |
+| GD03 | DELETE statement: subquery support |
 | GD04 | DELETE statement: simple expression support |
 | GG01 | Graph with an open graph type |
 | GG02 | Graph with a closed graph type |
@@ -30,10 +31,11 @@ The crate supports the mandatory surface of GQL (ISO/IEC 39075:2024) and the opt
 | GQ10 | FOR statement: list value support |
 | GQ12 | ORDER BY and page statement: OFFSET clause |
 | GQ13 | ORDER BY and page statement: LIMIT clause |
+| GQ18 | Scalar subqueries |
 | GT01 | Explicit transaction commands |
 | GT03 | Use of multiple graphs in a transaction |
 | GV39 | Temporal types: date, local datetime and local time support |
 | GV40 | Temporal types: zoned datetime and zoned time support |
 | GV41 | Temporal types: duration support |
 
-The other 209 optional features of the insert are not supported. A request that uses one fails with GQLSTATUS 42001, whose cause 51N26 names the feature identifier.
+The other 207 optional features of the insert are not supported. A request that uses one fails with GQLSTATUS 42001, whose cause 51N26 names the feature identifier.

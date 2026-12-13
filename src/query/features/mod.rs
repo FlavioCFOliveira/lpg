@@ -36,12 +36,12 @@ pub(crate) struct Feature {
 /// GQ12 and GQ13 (`OFFSET`, `LIMIT`) by the user's decision of 2026-12-13
 /// (rmp #164); GQ10 (`FOR` over a list) by the coordinator's task rmp #172;
 /// GD02 (label `SET` and `REMOVE`) and GD04 (`DELETE` of simple
-/// expressions) by the user's requirement of 2026-12-13 (rmp #194, #195).
-/// GD03, a `DELETE` item that is a subquery, stays a gate: its value query
-/// expression needs GQ18.
-pub(crate) const SUPPORTED: [&str; 19] = [
-    "GC01", "GC04", "GD01", "GD02", "GD04", "GG01", "GG02", "GG03", "GP04", "GP18", "GQ01", "GQ10",
-    "GQ12", "GQ13", "GT01", "GT03", "GV39", "GV40", "GV41",
+/// expressions) by the user's requirement of 2026-12-13 (rmp #194, #195);
+/// GQ18 (value query expressions) and GD03 (a `DELETE` item that is a
+/// subquery) by the same requirement (rmp #198).
+pub(crate) const SUPPORTED: [&str; 21] = [
+    "GC01", "GC04", "GD01", "GD02", "GD03", "GD04", "GG01", "GG02", "GG03", "GP04", "GP18", "GQ01",
+    "GQ10", "GQ12", "GQ13", "GQ18", "GT01", "GT03", "GV39", "GV40", "GV41",
 ];
 
 /// Every feature of the insert, in code order.

@@ -95,11 +95,40 @@ pub mod names {
         pub const PAGE_FAULTS: &str = "page_cache.page_faults";
         /// Counter: frames evicted.
         pub const EVICTIONS: &str = "page_cache.evictions";
+        /// Counter: frames evicted whose page served no hit (no request
+        /// counted in [`HITS`]) since it was loaded: pages read for one
+        /// use only, such as by a scan larger than the pool (TS-08 Reuse
+        /// accounting). Each eviction counts in exactly one of this and
+        /// [`EVICTED_REUSED`]. lpg name.
+        pub const EVICTED_UNUSED: &str = "page_cache.evicted_unused";
+        /// Counter: frames evicted whose page served at least one hit since
+        /// it was loaded. lpg name.
+        pub const EVICTED_REUSED: &str = "page_cache.evicted_reused";
         /// Counter: dirty pages written to storage.
         pub const FLUSHES: &str = "page_cache.flushes";
         /// Gauge: bytes reserved from the database's memory accountant, by
         /// the pool and every other user (TS-08).
         pub const ACCOUNTED_BYTES: &str = "page_cache.accounted_bytes";
+    }
+
+    /// Graph algorithms (TS-24 Metrics, TS-25 Phases; rmp #196). One
+    /// sample of each per algorithm run that completes the phase, in a
+    /// `CALL` or through the bench API. lpg names.
+    pub mod algorithms {
+        /// Histogram: duration of a run's projection phase (configuration
+        /// and projection build), in nanoseconds.
+        pub const PROJECTION_DURATION: &str = "algorithm.projection.duration";
+        /// Histogram: the most bytes the transaction held during a run's
+        /// projection phase above what it held when the phase started, in
+        /// bytes.
+        pub const PROJECTION_PEAK_BYTES: &str = "algorithm.projection.peak_bytes";
+        /// Histogram: duration of a run's compute phase (the entry's
+        /// computation on the built projection), in nanoseconds.
+        pub const COMPUTE_DURATION: &str = "algorithm.compute.duration";
+        /// Histogram: the most bytes the transaction held during a run's
+        /// compute phase above what it held when the phase started, in
+        /// bytes.
+        pub const COMPUTE_PEAK_BYTES: &str = "algorithm.compute.peak_bytes";
     }
 
     /// Query execution (TS-24 Metrics; rmp #51). Emitted by the API when a

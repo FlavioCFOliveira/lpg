@@ -190,13 +190,13 @@ pub(crate) struct Node {
     pub(crate) est: f64,
 }
 
-/// A planned statement: its root, the subplans of its `EXISTS`
-/// subqueries, and the frame width.
+/// A planned statement: its root, the subplans of its `EXISTS` and value
+/// query subqueries, and the frame width.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Plan {
     /// The root.
     pub(crate) root: Node,
-    /// The `EXISTS` subplans, by index.
+    /// The `EXISTS` and value query subplans, by index.
     pub(crate) subs: Vec<Node>,
     /// The number of slots.
     pub(crate) width: usize,
@@ -1274,13 +1274,13 @@ pub struct Description {
     pub children: Vec<Description>,
 }
 
-/// The name of the description node that holds an `EXISTS` subplan under
-/// the operator that evaluates it (rmp #182).
+/// The name of the description node that holds an `EXISTS` or value query
+/// subplan under the operator that evaluates it (rmp #182, #198).
 pub(crate) const SUBPLAN: &str = "SubPlan";
 
 /// PROFILE's statistics for a plan description: those of each operator,
 /// in the order the operators were built (the root's in pre-order, then
-/// each subplan's), and those of each `EXISTS` subplan's evaluations.
+/// each subplan's), and those of each subplan's evaluations.
 #[derive(Clone, Copy)]
 pub(crate) struct Measured<'a> {
     pub(crate) ops: &'a [super::exec::profile::ProfileStats],
@@ -1297,12 +1297,14 @@ impl Plan {
     ///
     /// Each `EXISTS` subplan is a child of the operator whose expressions
     /// evaluate it, after its inputs: a [`SUBPLAN`] node, details
-    /// `Exists(i)`, whose only child is the subplan's root (rmp #182; as
+    /// `Exists(i)` (`Value(i)` for a value query expression, rmp #198),
+    /// whose only child is the subplan's root (rmp #182; as
     /// PostgreSQL's EXPLAIN lists a `SubPlan` under the node that runs it,
     /// R-PG @ `71e406c` `src/backend/commands/explain.c` `ExplainSubPlans`,
     /// and Neo4j nests an `EXISTS` subquery's plan under its operator). Its
     /// counters are the subplan's evaluations (`calls`) and those that
-    /// found a row (`rows`); the work of each evaluation is in the
+    /// found a row (`rows`; for a value query, those that returned its one
+    /// row); the work of each evaluation is in the
     /// subplan's own operators, and none of it in the evaluating
     /// operator's.
     pub(crate) fn describe_measured(&self, measured: Option<Measured<'_>>) -> Description {
@@ -1334,14 +1336,14 @@ impl Plan {
             .iter()
             .map(|c| self.describe_node(c, at, starts, measured))
             .collect();
-        for i in subs_of(&n.op) {
+        for (i, kind) in subs_of(&n.op) {
             let (Some(sub), Some(&start)) = (self.subs.get(i), starts.get(i)) else {
                 continue;
             };
             let mut sub_at = start;
             d.children.push(Description {
                 name: SUBPLAN.to_owned(),
-                details: format!("Exists({i})"),
+                details: format!("{kind}({i})"),
                 identifiers: Vec::new(),
                 estimated_rows: sub.est,
                 profile: measured.map(|m| m.subs.get(i).copied().unwrap_or_default()),
@@ -1415,15 +1417,19 @@ fn op_exprs(op: &Op, f: &mut dyn FnMut(&Expr)) {
     }
 }
 
-/// The `EXISTS` subplans the expressions of `op` evaluate, by index,
-/// ascending.
-fn subs_of(op: &Op) -> Vec<usize> {
-    let mut out = BTreeSet::new();
+/// The subplans the expressions of `op` evaluate, by index, ascending,
+/// each with its kind: `Exists` or `Value` (a value query expression).
+fn subs_of(op: &Op) -> Vec<(usize, &'static str)> {
+    let mut out = std::collections::BTreeMap::new();
     op_exprs(op, &mut |e| {
-        e.walk(&mut |x| {
-            if let Expr::Exists(i) = x {
-                out.insert(*i);
+        e.walk(&mut |x| match x {
+            Expr::Exists(i) => {
+                out.insert(*i, "Exists");
             }
+            Expr::ValueQuery(i, _) => {
+                out.insert(*i, "Value");
+            }
+            _ => {}
         });
     });
     out.into_iter().collect()

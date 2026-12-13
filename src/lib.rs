@@ -14,6 +14,9 @@
 pub(crate) mod algo;
 pub mod api;
 pub mod auth;
+#[cfg(feature = "bench")]
+#[doc(hidden)]
+pub mod bench;
 pub(crate) mod catalog;
 mod error;
 #[cfg(fuzzing)]

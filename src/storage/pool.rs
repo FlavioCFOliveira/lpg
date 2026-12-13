@@ -72,6 +72,26 @@
 //!   `src/backend/storage/buffer/bufmgr.c:2711-2727, 4252`) and fails a
 //!   backend that finds no unpinned buffer (`freelist.c:265-276`).
 //!
+//! - **Reuse accounting** (rmp #197). Each frame has a reuse flag, cleared
+//!   when a page is mapped into it (a miss's load or a new page's
+//!   creation) and set by the first hit on the page afterwards: a request
+//!   served from the pool and counted in `page_cache.hits`, a ring hit
+//!   included. The integrity check's, the undo's and the checkpoint's pins
+//!   count no hit and set nothing. Each eviction counts in
+//!   `page_cache.evicted_reused` if the flag is set and in
+//!   `page_cache.evicted_unused` otherwise, so the two add up to
+//!   `page_cache.evictions`; the unused count is the pages read and
+//!   dropped without a second use (scan pollution). The flag is separate
+//!   from the usage count, which the sweep and the cleaner lower, so a
+//!   victim's usage count, always 0, cannot tell; PostgreSQL's
+//!   `usage_count` is likewise lowered by the sweep (R-PG @ `71e406c`
+//!   `src/backend/storage/buffer/bufmgr.c:3339-3353`), and its
+//!   `pg_stat_io` splits evictions only by origin (`IOOP_EVICT`,
+//!   `IOOP_REUSE`, `bufmgr.c:2648-2665`). The definition is that of
+//!   Linux's file LRU, where a page faulted in and reclaimed before a
+//!   second access was used once (`mm/workingset.c` "Double CLOCK
+//!   lists", studied only); refault distances are not tracked.
+//!
 //! Hit and miss counts are kept per shard and sent to the metrics sink by
 //! [`Pool::publish_metrics`], which every checkpoint calls, so a hit makes
 //! no sink call. Evictions and dirty writes are sent as they happen.
@@ -89,7 +109,9 @@ use super::error::{Error, Health, Result};
 use super::memory::{MemoryAccountant, Reservation};
 use super::page::{self, PAGE_BYTES, PAGE_SIZE};
 use crate::obs::MetricsSink;
-use crate::obs::names::cache::{EVICTIONS, FLUSHES, HITS, PAGE_FAULTS};
+use crate::obs::names::cache::{
+    EVICTED_REUSED, EVICTED_UNUSED, EVICTIONS, FLUSHES, HITS, PAGE_FAULTS,
+};
 
 /// Page-table shards; PostgreSQL uses 128 buffer-mapping partitions
 /// (`NUM_BUFFER_PARTITIONS`, R-PG `src/include/storage/lwlock.h`).
@@ -218,6 +240,12 @@ struct Frame {
     /// Set by a writer under the write latch; cleared by eviction under the
     /// read latch after the page is written.
     dirty: AtomicBool,
+    /// Whether the page served a hit since it was mapped (module
+    /// documentation, Reuse accounting). Cleared when a page is mapped,
+    /// under the shard's write latch while only the mapping thread pins the
+    /// frame; set by a hit while it pins the frame; read by eviction after
+    /// it sees its own pin as the only one.
+    reused: AtomicBool,
 }
 
 impl Frame {
@@ -228,6 +256,7 @@ impl Frame {
             pins: AtomicU32::new(EMPTY),
             usage: AtomicU32::new(0),
             dirty: AtomicBool::new(false),
+            reused: AtomicBool::new(false),
         }
     }
 
@@ -840,6 +869,7 @@ impl Pool {
         let ticket = self.ticket()?;
         let shard = self.shard(page_no);
         if let Some(frame) = self.pin_mapped_as(&read_map(shard), page_no, ring.is_none()) {
+            self.mark_reused(frame);
             shard.hits.fetch_add(1, Ordering::Relaxed);
             super::counters::hit();
             return Ok(PinnedPage {
@@ -961,6 +991,19 @@ impl Pool {
         Some(frame)
     }
 
+    /// Marks the page of pinned frame `frame` as having served a hit (module
+    /// documentation, Reuse accounting). One relaxed load on the frame the
+    /// hit has just pinned, and a store only on the page's first hit, so a
+    /// hit takes no lock and allocates nothing. Relaxed suffices: the store
+    /// happens before the hit's unpin (Release), which eviction's pin
+    /// (Acquire) follows before it reads the flag.
+    fn mark_reused(&self, frame: u32) {
+        let f = &self.frames[frame as usize];
+        if !f.reused.load(Ordering::Relaxed) {
+            f.reused.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// Miss path: takes a frame, from `ring` for a bulk read, maps it to
     /// `page_no`, and reads the page under the frame's write latch, so hits
     /// on the same page wait for the read and then see its result. A page
@@ -988,6 +1031,7 @@ impl Pool {
                 drop(map);
                 drop(buf);
                 f.unpin();
+                self.mark_reused(other);
                 shard.hits.fetch_add(1, Ordering::Relaxed);
                 super::counters::hit();
                 return Ok(PinnedPage {
@@ -999,6 +1043,7 @@ impl Pool {
             map.insert(page_no, frame);
             f.page.store(page_no, Ordering::Relaxed);
             f.usage.store(u32::from(!bulk), Ordering::Relaxed);
+            f.reused.store(false, Ordering::Relaxed);
         }
         shard.misses.fetch_add(1, Ordering::Relaxed);
         super::counters::miss();
@@ -1066,6 +1111,7 @@ impl Pool {
                     map.insert(page_no, frame);
                     f.page.store(page_no, Ordering::Relaxed);
                     f.usage.store(1, Ordering::Relaxed);
+                    f.reused.store(false, Ordering::Relaxed);
                     PinnedPage {
                         pool: self,
                         frame,
@@ -1662,6 +1708,15 @@ impl Pool {
         f.page.store(NO_PAGE, Ordering::Relaxed);
         drop(map);
         self.sink.counter(EVICTIONS, 1);
+        let reused = f.reused.load(Ordering::Relaxed);
+        self.sink.counter(
+            if reused {
+                EVICTED_REUSED
+            } else {
+                EVICTED_UNUSED
+            },
+            1,
+        );
         Ok(true)
     }
 

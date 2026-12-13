@@ -127,7 +127,8 @@ pub(crate) struct Query {
     /// The result columns: name and slot; empty for `FINISH` and for a
     /// statement without a result.
     pub(crate) columns: Vec<(Box<str>, Slot)>,
-    /// The `EXISTS` subqueries, by [`Expr::Exists`] index.
+    /// The `EXISTS` and value query subqueries, by [`Expr::Exists`] and
+    /// [`Expr::ValueQuery`] index.
     pub(crate) subqueries: Vec<Vec<Part>>,
     /// Read, write or both.
     pub(crate) kind: StatementKind,

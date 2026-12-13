@@ -100,7 +100,7 @@ fn every_code_is_supported_or_a_gate_and_the_supported_codes_exist() {
             }
         }
     }
-    assert_eq!(gates, 209);
+    assert_eq!(gates, 207);
 }
 
 /// The published list of supported feature identifiers (FR-GQL-002),

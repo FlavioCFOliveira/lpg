@@ -468,6 +468,9 @@ impl Binder<'_> {
                 // GD04 covers a delete item that is a simple expression,
                 // GD03 one that is a subquery (ISO features insert;
                 // gql-compat `optional/gd03/delete-item-is-a-subquery`).
+                // A GD03 item is a value query expression (GQ18): its value
+                // is the subquery's one row, evaluated per row like any other
+                // delete item (rmp #198).
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
                     let sub = matches!(item.0, ast::Expr::ValueQuery(_));
@@ -898,6 +901,10 @@ pub(super) fn map_slots(e: Expr, f: &mut dyn FnMut(Slot) -> Expr) -> Expr {
         Expr::Record(fs) => {
             Expr::Record(fs.into_iter().map(|(n, x)| (n, map_slots(x, f))).collect())
         }
-        e @ (Expr::Lit(_) | Expr::Param(_) | Expr::Exists(_) | Expr::SessionUser) => e,
+        e @ (Expr::Lit(_)
+        | Expr::Param(_)
+        | Expr::Exists(_)
+        | Expr::ValueQuery(..)
+        | Expr::SessionUser) => e,
     }
 }

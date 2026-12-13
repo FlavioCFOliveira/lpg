@@ -198,6 +198,9 @@ pub(crate) enum Expr {
     Record(Vec<(Arc<str>, Expr)>),
     /// `EXISTS` subquery `i` of the statement.
     Exists(usize),
+    /// Value query expression `VALUE { … }` (GQ18): subquery `i` of the
+    /// statement, whose one result column is slot `.1` of its rows.
+    ValueQuery(usize, Slot),
     /// `SESSION_USER` (ID061: the session's principal, a `STRING`).
     SessionUser,
 }
@@ -224,6 +227,14 @@ pub(crate) trait Env {
     ///
     /// The subquery's errors.
     fn exists(&mut self, sub: usize, row: &[Value]) -> Result<bool, Error>;
+    /// The value of value query subquery `sub` for `row`: slot `column`
+    /// of its one row, NULL if it has no row.
+    ///
+    /// # Errors
+    ///
+    /// 22000 if the subquery has more than one row; the subquery's
+    /// errors.
+    fn value_query(&mut self, sub: usize, column: Slot, row: &[Value]) -> Result<Value, Error>;
     /// The statement's clock: the instant every current-time function of
     /// one statement reads.
     fn now(&self) -> jiff::Timestamp;
@@ -250,6 +261,9 @@ impl Env for NoEnv {
         Err(internal("a label read without a graph"))
     }
     fn exists(&mut self, _: usize, _: &[Value]) -> Result<bool, Error> {
+        Err(internal("a subquery without a graph"))
+    }
+    fn value_query(&mut self, _: usize, _: Slot, _: &[Value]) -> Result<Value, Error> {
         Err(internal("a subquery without a graph"))
     }
     fn now(&self) -> jiff::Timestamp {
@@ -724,6 +738,7 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
             Value::Record(Arc::from(out))
         }
         Expr::Exists(i) => Value::Bool(env.exists(*i, row)?),
+        Expr::ValueQuery(i, column) => env.value_query(*i, *column, row)?,
         Expr::SessionUser => Value::string(env.principal()),
     })
 }
@@ -740,8 +755,12 @@ impl Expr {
     pub(crate) fn walk(&self, f: &mut dyn FnMut(&Expr)) {
         f(self);
         match self {
-            Expr::Lit(_) | Expr::Param(_) | Expr::Slot(_) | Expr::Exists(_) | Expr::SessionUser => {
-            }
+            Expr::Lit(_)
+            | Expr::Param(_)
+            | Expr::Slot(_)
+            | Expr::Exists(_)
+            | Expr::ValueQuery(..)
+            | Expr::SessionUser => {}
             Expr::Prop(x, _)
             | Expr::Labels(x, _)
             | Expr::Not(x)
@@ -783,10 +802,10 @@ impl Expr {
         out
     }
 
-    /// Whether the expression reads an `EXISTS` subquery.
+    /// Whether the expression reads an `EXISTS` or value query subquery.
     pub(crate) fn has_subquery(&self) -> bool {
         let mut found = false;
-        self.walk(&mut |e| found |= matches!(e, Expr::Exists(_)));
+        self.walk(&mut |e| found |= matches!(e, Expr::Exists(_) | Expr::ValueQuery(..)));
         found
     }
 
@@ -798,6 +817,7 @@ impl Expr {
             Expr::Param(_)
             | Expr::Slot(_)
             | Expr::Exists(_)
+            | Expr::ValueQuery(..)
             | Expr::SessionUser
             | Expr::Prop(..)
             | Expr::Labels(..) => constant = false,

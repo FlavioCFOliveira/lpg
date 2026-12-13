@@ -210,7 +210,7 @@ pub(crate) struct State {
     pub(crate) graph_types: Vec<Option<GraphType>>,
     /// The argument rows of the `Apply` operators and subqueries running.
     pub(crate) args: Vec<Vec<Value>>,
-    /// The `EXISTS` subplans, taken out while one runs.
+    /// The `EXISTS` and value query subplans, taken out while one runs.
     pub(crate) subs: Vec<Option<Box<dyn Operator>>>,
     /// The statement clock.
     pub(crate) now: jiff::Timestamp,
@@ -232,6 +232,9 @@ pub(crate) struct State {
     pub(crate) peak_memory: u64,
     /// PROFILE's statistics, by operator, when profiling.
     pub(crate) profile: Option<profile::Profiler>,
+    /// The algorithm phases of the profiled operator running now
+    /// ([`profile::AlgoPhases`]).
+    pub(crate) algo_phases: profile::AlgoPhases,
     /// The decoded records of the elements read last, for a statement
     /// that cannot write (rmp #168); `None` for any other.
     pub(crate) elements: Option<ElementCache>,
@@ -519,6 +522,12 @@ impl Held {
     /// The most bytes reserved at once.
     pub(crate) fn peak(&self) -> u64 {
         self.peak
+    }
+
+    /// The bytes recorded as held ([`Held::grow`]).
+    #[cfg(feature = "bench")]
+    pub(crate) fn used(&self) -> u64 {
+        self.used
     }
 
     /// Keeps `bytes` held and releases the rest of the reservation, so an
@@ -838,6 +847,44 @@ impl Env for Cx<'_> {
         r
     }
 
+    /// Runs the subplan with `row` as its argument row and reads `column`
+    /// of its one row, as PostgreSQL runs an `EXPR_SUBLINK` subplan (R-PG
+    /// @ `71e406c` `src/backend/executor/nodeSubplan.c` `ExecScanSubPlan`):
+    /// no row is NULL, a second row fails. Re-run for every evaluation, as
+    /// [`Env::exists`] is (rmp #198).
+    fn value_query(&mut self, sub: usize, column: Slot, row: &[Value]) -> Result<Value, Error> {
+        let mut op = self.st.subs[sub]
+            .take()
+            .ok_or_else(|| super::expr::internal("a subquery that runs inside itself"))?;
+        self.st.args.push(row.to_vec());
+        op.reset();
+        let mut value: Option<Value> = None;
+        let r = loop {
+            match op.next_batch(self) {
+                Ok(Some(b)) => {
+                    if b.len() > 1 || (value.is_some() && !b.is_empty()) {
+                        break Err(Error::new(
+                            codes::C22000,
+                            "data exception: a value query expression returned more than one row",
+                        ));
+                    }
+                    if let Some(r) = b.rows().next() {
+                        value = Some(r.get(column).cloned().unwrap_or(Value::Null));
+                    }
+                }
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e),
+            }
+        };
+        self.st.args.pop();
+        self.st.subs[sub] = Some(op);
+        r?;
+        if let Some(p) = &mut self.st.profile {
+            p.evaluated(sub, value.is_some());
+        }
+        Ok(value.unwrap_or(Value::Null))
+    }
+
     fn now(&self) -> jiff::Timestamp {
         self.st.now
     }
@@ -1100,6 +1147,7 @@ impl Cursor {
         subs.sort_by_key(|(details, _)| {
             details
                 .trim_start_matches("Exists(")
+                .trim_start_matches("Value(")
                 .trim_end_matches(')')
                 .parse::<usize>()
                 .unwrap_or(usize::MAX)
@@ -1274,6 +1322,7 @@ fn start_prepared(
         counters: Counters::default(),
         peak_memory: 0,
         profile: profiler,
+        algo_phases: profile::AlgoPhases::default(),
         elements: (p.kind == StatementKind::Read && !p.catalog).then(ElementCache::default),
     };
     Ok(Cursor {
