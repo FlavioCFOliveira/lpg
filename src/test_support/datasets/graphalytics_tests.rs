@@ -119,6 +119,7 @@ fn graphalytics(ctx: &mut TestContext, tier: Tier) {
     let mut concurrency = vec![1i64, ctx.env().concurrency as i64];
     concurrency.dedup();
     let batch = ctx.stream("batch").random_range(64..=256);
+    let retry_seed: u64 = ctx.stream("retry").random();
     let rt = ctx.runtime();
     let mut results = Vec::new();
     for f in &files {
@@ -159,6 +160,7 @@ fn graphalytics(ctx: &mut TestContext, tier: Tier) {
                 node_batch: Some(NODE_BATCH),
                 key_index: true,
                 interference: None,
+                retry_seed,
             };
             let what = format!("graphalytics {name} (K {k}, batch {batch})");
             let eq = check_equivalence(&db, &p, &[k], &opts, work.path(), &what).await;

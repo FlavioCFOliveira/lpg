@@ -567,6 +567,7 @@ fn ldbc_snb(ctx: &mut TestContext, tier: Tier) {
 
     let k = ctx.env().ingest_sessions;
     let batch = ctx.stream("batch").random_range(64..=256);
+    let retry_seed: u64 = ctx.stream("retry").random();
     let mut rng = ctx.stream("reads");
     let samples = if tier == Tier::Quick { 4 } else { 8 };
     let work = tempfile::Builder::new()
@@ -581,6 +582,7 @@ fn ldbc_snb(ctx: &mut TestContext, tier: Tier) {
             node_batch: Some(NODE_BATCH),
             key_index: true,
             interference: None,
+            retry_seed,
         };
         let what = format!("ldbc-snb {} (K {k}, batch {batch})", tier.name());
         eprintln!(

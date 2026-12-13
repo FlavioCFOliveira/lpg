@@ -659,6 +659,7 @@ fn portal_base(ctx: &mut TestContext, tier: Tier) {
 
     let k = ctx.env().ingest_sessions;
     let batch = ctx.stream("batch").random_range(64..=256);
+    let retry_seed: u64 = ctx.stream("retry").random();
     // The import reports, under the run's directory, removed with it.
     let work = tempfile::Builder::new()
         .prefix("reports-")
@@ -672,6 +673,7 @@ fn portal_base(ctx: &mut TestContext, tier: Tier) {
             node_batch: Some(NODE_BATCH),
             key_index: true,
             interference: None,
+            retry_seed,
         };
         let what = format!("portal-base {} (K {k}, batch {batch})", tier.name());
         let eq = check_equivalence(&db, &p, &[k], &opts, work.path(), &what).await;

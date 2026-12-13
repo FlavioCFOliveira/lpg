@@ -14,6 +14,7 @@ use rand::rngs::ChaCha8Rng;
 use super::catalogue::{Catalogue, Checksum, Tier, cached_files, check_cache_location};
 use super::ingest::{
     EdgeReader, EdgeRow, GraphDigest, NodeKey, ParallelOptions, batch_statements, node_keys,
+    retry_delay,
 };
 use super::prepare::{
     CsvSet, Dedup, Prepared, Rows, SortLimits, Source, Table, TableKind, id_space, merge,
@@ -931,6 +932,7 @@ async fn equivalence_over(ctx: &mut crate::test_support::TestContext, seeds: std
             node_batch: None,
             key_index: false,
             interference: None,
+            retry_seed: ctx.stream(&format!("retry-{i}")).random(),
         };
         let db = ctx.new_dataset_database(Tier::Quick).await;
         let what = format!("dataset {i} (batch {})", opts.batch);
@@ -1020,10 +1022,12 @@ lpg_test! {
         std::fs::create_dir(&reports).expect("create the report directory");
         let node_count = nodes.len() as i64;
         // 4 edges have at most 8 endpoints; the graph has at least 9 nodes.
+        let retry_seed: u64 = ctx.stream("retry").random();
         let opts = ParallelOptions {
             batch: 4,
             node_batch: None,
             key_index: false,
+            retry_seed,
             interference: Some(Arc::new(move |graph: &str, batch: &[EdgeRow]| {
                 let ends: Vec<&Value> = batch.iter().flat_map(|r| [&r.start.1, &r.end.1]).collect();
                 let uid = (0..node_count)
@@ -1288,6 +1292,45 @@ fn the_cache_may_not_lie_in_the_repository_or_in_lpgram() {
     assert!(check_cache_location(Path::new("/tmp/lpgram/datasets")).is_err());
     let work = work_dir();
     assert!(check_cache_location(work.path()).is_ok());
+}
+
+/// rmp #190: the retry delays of the parallel path. Retry `n` waits 2 ms
+/// doubled `n` times, capped at 1 s, drawn within ± 20 % of that from the
+/// stream; every delay of 1 000 draws per retry lies in its band and they
+/// spread over it; the same seed gives the same delays, another seed other
+/// ones.
+#[test]
+fn retry_delays_double_from_2_ms_to_1_s_with_20_percent_jitter_and_follow_the_seed() {
+    use rand::SeedableRng;
+    use std::time::Duration;
+    let micros = |d: Duration| d.as_micros() as f64;
+    let mut rng = ChaCha8Rng::seed_from_u64(1);
+    for n in 0..40u32 {
+        let base = (2_000.0 * 2f64.powi(n.min(32) as i32)).min(1_000_000.0);
+        let draws: Vec<f64> = (0..1_000)
+            .map(|_| micros(retry_delay(n, &mut rng)))
+            .collect();
+        let (lo, hi) = draws
+            .iter()
+            .fold((f64::MAX, f64::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+        assert!(
+            lo >= (base * 0.8).floor() && hi <= (base * 1.2).ceil(),
+            "retry {n}: {lo}..{hi} outside {base} ± 20 %"
+        );
+        assert!(
+            hi - lo >= base * 0.3,
+            "retry {n}: the draws do not spread over the band: {lo}..{hi}"
+        );
+    }
+    let delays = |seed: u64| {
+        let mut r = ChaCha8Rng::seed_from_u64(seed);
+        (0..20).map(|n| retry_delay(n, &mut r)).collect::<Vec<_>>()
+    };
+    assert_eq!(delays(7), delays(7));
+    assert_ne!(delays(7), delays(8));
+    // The schedule doubles until the cap: the 10th retry's band (1.024 s)
+    // already lies at the cap.
+    assert!(delays(7)[..9].windows(2).all(|w| w[1] > w[0]));
 }
 
 /// rmp #108: *K* is drawn from the environment's seed, uniformly in 1 to

@@ -51,6 +51,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::super::r#gen::names::quote;
+use rand::rngs::ChaCha8Rng;
+use rand::{RngExt, SeedableRng};
+
 use super::super::random::{fmix64, murmur3};
 use super::super::{OWNER, TestContext};
 use super::catalogue::Tier;
@@ -141,6 +144,8 @@ pub(crate) struct ParallelSummary {
     pub(crate) node_retries: u64,
     /// Edge batches run again after a concurrency abort.
     pub(crate) edge_retries: u64,
+    /// The time slept before those retries ([`retry_delay`]).
+    pub(crate) backoff: std::time::Duration,
     /// The edges each of the *K* edge sessions created.
     pub(crate) session_edges: Vec<u64>,
     /// The key indexes created before the edge phase.
@@ -505,6 +510,10 @@ pub(crate) struct ParallelOptions {
     /// between the node and the edge phases (sprint 9 DECISION 138).
     pub(crate) key_index: bool,
     pub(crate) interference: Option<Arc<Interference>>,
+    /// The seed of the retry delays ([`retry_delay`]), drawn from the
+    /// test's seeded stream so that a run's delays are reproducible; each
+    /// node part and each edge session derives its own stream from it.
+    pub(crate) retry_seed: u64,
 }
 
 /// Creates the edges `batch` in the graph at `graph` by the statements of
@@ -553,17 +562,58 @@ async fn created_by(tx: &Transaction, gql: &str, params: Parameters) -> Result<u
     Ok(st.summary().map_or(0, |s| s.counters.edges_created))
 }
 
+/// The delay before the first retry of a batch ([`retry_delay`]).
+const RETRY_DELAY_INITIAL: std::time::Duration = std::time::Duration::from_millis(2);
+
+/// The longest delay before a retry ([`retry_delay`]).
+const RETRY_DELAY_MAX: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The jitter of a retry delay, as a fraction of it ([`retry_delay`]).
+const RETRY_DELAY_JITTER: f64 = 0.2;
+
+/// The delay before retry `n` (0 for the first) of a batch that a
+/// concurrency abort refused: [`RETRY_DELAY_INITIAL`] doubled at each
+/// retry, at most [`RETRY_DELAY_MAX`], then drawn uniformly from `rng`
+/// within ± [`RETRY_DELAY_JITTER`] of it. The Neo4j Java driver retries a
+/// transaction the same way: initial delay doubled per retry, capped, with
+/// a jitter factor of 0.2 (`ExponentialBackoffRetryLogic.java:48-50,
+/// 130-134, 300-309`, neo4j/neo4j-java-driver @ `3b3fcfa`, Apache-2.0).
+/// Retrying at once let the same edge batch lose 100 lock escalations in
+/// a row at a 4 MiB cap (rmp #190 FINDING): the jitter makes concurrent
+/// retries stop meeting at the same moment, and the growth bounds the
+/// load while one writer holds the graph exclusively.
+pub(crate) fn retry_delay(n: u32, rng: &mut ChaCha8Rng) -> std::time::Duration {
+    let max = RETRY_DELAY_MAX.as_micros() as u64;
+    let base = (RETRY_DELAY_INITIAL.as_micros() as u64)
+        .saturating_mul(1u64 << n.min(32))
+        .min(max);
+    let jitter = (base as f64 * RETRY_DELAY_JITTER) as u64;
+    std::time::Duration::from_micros(rng.random_range(base - jitter..=base + jitter))
+}
+
+/// The retry-delay stream of node part or edge session `which` of a load
+/// with [`ParallelOptions::retry_seed`] `seed`.
+fn retry_rng(seed: u64, which: u64) -> ChaCha8Rng {
+    ChaCha8Rng::seed_from_u64(fmix64(seed ^ which.rotate_left(32)))
+}
+
 /// Runs `attempt` until it succeeds, again after each concurrency abort,
-/// at most [`MAX_RETRIES`] times more; returns its result and the number
-/// of retries.
+/// at most [`MAX_RETRIES`] times more, sleeping [`retry_delay`] before each
+/// retry; returns its result, the number of retries and the time slept.
 async fn retrying<T, F: Future<Output = Result<T, Error>>>(
+    rng: &mut ChaCha8Rng,
     mut attempt: impl FnMut(u32) -> F,
-) -> Result<(T, u64), Error> {
-    let mut retries = 0u64;
+) -> Result<(T, u64, std::time::Duration), Error> {
+    let (mut retries, mut slept) = (0u64, std::time::Duration::ZERO);
     for n in 0..=MAX_RETRIES {
         match attempt(n).await {
-            Ok(v) => return Ok((v, retries)),
-            Err(e) if concurrency_abort(&e) && n < MAX_RETRIES => retries += 1,
+            Ok(v) => return Ok((v, retries, slept)),
+            Err(e) if concurrency_abort(&e) && n < MAX_RETRIES => {
+                let d = retry_delay(n, rng);
+                tokio::time::sleep(d).await;
+                slept += d;
+                retries += 1;
+            }
             Err(e) => return Err(e),
         }
     }
@@ -622,10 +672,13 @@ pub(crate) async fn ingest_parallel(
         let s = db.session(OWNER, None, None).await?;
         let (p, parts, graph) = (p.clone(), parts.clone(), graph.to_owned());
         let reports = reports.to_path_buf();
+        let seed = opts.retry_seed;
         set.spawn(async move {
             let (mut nodes, mut edges, mut retries) = (0u64, 0u64, 0u64);
+            let mut slept = std::time::Duration::ZERO;
             for c in share(parts.len(), sessions, i) {
-                let (sum, r) = retrying(|attempt| {
+                let mut rng = retry_rng(seed, c as u64);
+                let (sum, r, d) = retrying(&mut rng, |attempt| {
                     let report =
                         format!("parallel-{}-c{c}-a{attempt}.jsonl", graph.replace('/', "_"));
                     let req = request(
@@ -643,8 +696,9 @@ pub(crate) async fn ingest_parallel(
                 nodes += sum.nodes;
                 edges += sum.edges;
                 retries += r;
+                slept += d;
             }
-            Ok::<_, Error>((nodes, edges, retries))
+            Ok::<_, Error>((nodes, edges, retries, slept))
         });
     }
     let mut out = ParallelSummary {
@@ -654,10 +708,11 @@ pub(crate) async fn ingest_parallel(
     let mut first_error = None;
     while let Some(joined) = set.join_next().await {
         match joined.expect("an import task does not panic") {
-            Ok((nodes, edges, retries)) => {
+            Ok((nodes, edges, retries, slept)) => {
                 out.nodes += nodes;
                 out.edges += edges;
                 out.node_retries += retries;
+                out.backoff += slept;
             }
             Err(e) => {
                 first_error.get_or_insert(e);
@@ -707,6 +762,8 @@ pub(crate) async fn ingest_parallel(
         let s = db.session(OWNER, None, None).await?;
         let (reader, graph, fired) = (reader.clone(), graph.to_owned(), fired.clone());
         let (batch, interference, other) = (opts.batch, opts.interference.clone(), other.clone());
+        // Edge sessions' streams apart from the node parts'.
+        let mut rng = retry_rng(opts.retry_seed, (1 << 63) | i as u64);
         set.spawn(async move {
             let mine = share(n, k, i);
             let range = mine.start as u64..mine.end as u64;
@@ -721,6 +778,7 @@ pub(crate) async fn ingest_parallel(
             // reader if the session stops early.
             let result = async move {
                 let (mut created, mut retries) = (0u64, 0u64);
+                let mut slept = std::time::Duration::ZERO;
                 let mut rx = rx;
                 loop {
                     let (back, next) = crate::api::blocking(move || {
@@ -732,7 +790,7 @@ pub(crate) async fn ingest_parallel(
                     // Every batch is read once the reader has hung up.
                     let Ok(chunk) = next else { break };
                     let chunk = chunk.map_err(|e| crate::api::internal(&e))?;
-                    let (n, r) = retrying(|_| {
+                    let (n, r, d) = retrying(&mut rng, |_| {
                         let interfere = match (&other, &interference) {
                             (Some(o), Some(f)) if !fired.swap(true, Ordering::Relaxed) => {
                                 Some((o, &**f))
@@ -744,8 +802,9 @@ pub(crate) async fn ingest_parallel(
                     .await?;
                     created += n;
                     retries += r;
+                    slept += d;
                 }
-                Ok::<_, Error>((i, created, retries))
+                Ok::<_, Error>((i, created, retries, slept))
             }
             .await;
             feeder.await.expect("the edge reader does not panic");
@@ -755,16 +814,24 @@ pub(crate) async fn ingest_parallel(
     out.session_edges = vec![0; k];
     while let Some(joined) = set.join_next().await {
         match joined.expect("an edge task does not panic") {
-            Ok((i, created, retries)) => {
+            Ok((i, created, retries, slept)) => {
                 out.edges += created;
                 out.session_edges[i] = created;
                 out.edge_retries += retries;
+                out.backoff += slept;
             }
             Err(e) => {
                 first_error.get_or_insert(e);
             }
         }
     }
+    eprintln!(
+        "NOTE: parallel load of {graph} (K {k}): {} node-part and {} edge-batch retries after \
+         a concurrency abort, {:.3} s of retry delays",
+        out.node_retries,
+        out.edge_retries,
+        out.backoff.as_secs_f64()
+    );
     first_error.map_or(Ok(out), Err)
 }
 
