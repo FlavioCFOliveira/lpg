@@ -82,6 +82,8 @@ pub(crate) mod build;
 pub(crate) mod side;
 
 #[cfg(test)]
+mod check_tests;
+#[cfg(test)]
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -91,6 +93,7 @@ pub(crate) use build::{Builds, restart_builds};
 use crate::catalog::stats::{Delta, StatKey};
 use crate::catalog::{CATALOG_TREE, Kind, name_key};
 use crate::storage::btree::{MAX_STAMPED_KEY, Store, Tree};
+use crate::storage::check::Fingerprint;
 use crate::storage::engine::{Core, Engine};
 use crate::storage::error::{Error, Missing, Result, Violation};
 use crate::storage::graph::{EdgeRecord, Graph, decode_edge, element_key, element_of};
@@ -1602,6 +1605,51 @@ impl Engine {
 /// # Errors
 ///
 /// Storage errors.
+/// Whether ONLINE index `def`, with element tree `elements` and tree `t`,
+/// passes both directions of [`check`], decided with one scan of each tree
+/// and no point lookup; `false` means it may not, and
+/// [`check_index_exact`] then compares it entry by entry to report each
+/// problem.
+///
+/// The element scan fingerprints the keys each live record needs
+/// ([`index_keys`], each once per record), the index scan the live
+/// entries. Every key ends with its element's identifier, so equal
+/// fingerprints mean the two key sets are equal ([`Fingerprint`]): every
+/// live record has each of its entries, and every live entry is a key its
+/// element's live record needs, which are the two directions of
+/// [`check`]. It holds one record and its keys at a time.
+fn index_is_clean(store: &Store<'_>, def: &SchemaDef, elements: Tree, t: Tree) -> Result<bool> {
+    let mut clean = true;
+    let mut want = Fingerprint::default();
+    store.scan_prefix_stamped(elements, b"", |k, rec, st| {
+        if st.deleted != 0 {
+            return true;
+        }
+        let (Some(id), Some(el)) = (element_of(k), decode_element(def.entity, rec)) else {
+            clean = false;
+            return false;
+        };
+        let mut keys = index_keys(def, id, &el);
+        keys.sort_unstable();
+        keys.dedup();
+        for key in &keys {
+            want.add_bytes(key);
+        }
+        true
+    })?;
+    if !clean {
+        return Ok(false);
+    }
+    let mut have = Fingerprint::default();
+    store.scan_prefix_stamped(t, b"", |key, _, st| {
+        if st.deleted == 0 {
+            have.add_bytes(key);
+        }
+        true
+    })?;
+    Ok(want == have)
+}
+
 pub(crate) fn check(core: &Core, push: &mut dyn FnMut(String)) -> Result<()> {
     let store = core.store();
     let defs: Vec<SchemaDef> = core.catalog.schema().values().cloned().collect();
@@ -1623,46 +1671,40 @@ pub(crate) fn check(core: &Core, push: &mut dyn FnMut(String)) -> Result<()> {
             ));
             continue;
         };
-        let mut err = None;
-        let mut v = Vec::new();
-        store.scan_prefix_stamped(elements, b"", |k, rec, st| {
-            if st.deleted != 0 {
-                return true;
-            }
-            let (Some(id), Some(el)) = (element_of(k), decode_element(def.entity, rec)) else {
-                push(format!("index {}: malformed record {k:?}", def.id));
-                return true;
-            };
-            for key in index_keys(def, id, &el) {
-                match store.get_stamped(t, &key, &mut v) {
-                    Ok(Some(s)) if s.deleted == 0 => {}
-                    Ok(_) => push(format!(
-                        "index {}: element {id} has no entry {key:?}",
-                        def.id
-                    )),
-                    Err(e) => {
-                        err = Some(e);
-                        return false;
-                    }
-                }
-            }
-            true
-        })?;
-        if let Some(e) = err {
-            return Err(e);
+        if index_is_clean(&store, def, elements, t)? {
+            continue;
         }
-        store.scan_prefix_stamped(t, b"", |key, _, st| {
-            if st.deleted != 0 {
-                return true;
-            }
-            let Some(id) = element_of_key(key) else {
-                push(format!("index {}: malformed key {key:?}", def.id));
-                return true;
-            };
-            match committed_element(&store, elements, def.entity, &element_key(id), &mut v) {
-                Ok(Some(el)) if index_keys(def, id, &el).iter().any(|k| k == key) => {}
+        check_index_exact(&store, def, elements, t, push)?;
+    }
+    Ok(())
+}
+
+/// The two directions of [`check`] for ONLINE index `def`, entry by
+/// entry, reporting each problem: one scan of its element tree probes the
+/// index for each key a live record needs, and one scan of its tree
+/// probes the record of each live entry.
+fn check_index_exact(
+    store: &Store<'_>,
+    def: &SchemaDef,
+    elements: Tree,
+    t: Tree,
+    push: &mut dyn FnMut(String),
+) -> Result<()> {
+    let mut err = None;
+    let mut v = Vec::new();
+    store.scan_prefix_stamped(elements, b"", |k, rec, st| {
+        if st.deleted != 0 {
+            return true;
+        }
+        let (Some(id), Some(el)) = (element_of(k), decode_element(def.entity, rec)) else {
+            push(format!("index {}: malformed record {k:?}", def.id));
+            return true;
+        };
+        for key in index_keys(def, id, &el) {
+            match store.get_stamped(t, &key, &mut v) {
+                Ok(Some(s)) if s.deleted == 0 => {}
                 Ok(_) => push(format!(
-                    "index {}: entry {key:?} matches no record of element {id}",
+                    "index {}: element {id} has no entry {key:?}",
                     def.id
                 )),
                 Err(e) => {
@@ -1670,11 +1712,35 @@ pub(crate) fn check(core: &Core, push: &mut dyn FnMut(String)) -> Result<()> {
                     return false;
                 }
             }
-            true
-        })?;
-        if let Some(e) = err {
-            return Err(e);
         }
+        true
+    })?;
+    if let Some(e) = err {
+        return Err(e);
+    }
+    store.scan_prefix_stamped(t, b"", |key, _, st| {
+        if st.deleted != 0 {
+            return true;
+        }
+        let Some(id) = element_of_key(key) else {
+            push(format!("index {}: malformed key {key:?}", def.id));
+            return true;
+        };
+        match committed_element(store, elements, def.entity, &element_key(id), &mut v) {
+            Ok(Some(el)) if index_keys(def, id, &el).iter().any(|k| k == key) => {}
+            Ok(_) => push(format!(
+                "index {}: entry {key:?} matches no record of element {id}",
+                def.id
+            )),
+            Err(e) => {
+                err = Some(e);
+                return false;
+            }
+        }
+        true
+    })?;
+    if let Some(e) = err {
+        return Err(e);
     }
     Ok(())
 }

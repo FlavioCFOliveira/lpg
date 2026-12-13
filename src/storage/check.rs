@@ -66,6 +66,65 @@ use super::page::{self, PAGE_SIZE, PageType};
 /// Problems reported before the check stops listing them.
 pub(crate) const MAX_PROBLEMS: usize = 1000;
 
+/// An order-independent fingerprint of a set of entries, for the cross-tree
+/// checks that compare the entries one tree needs with those another holds
+/// (`graph_is_clean`, `src/storage/graph.rs`; `index_is_clean`,
+/// `src/index/mod.rs`): the count and two wrapping sums of 64-bit mixes of
+/// each entry under two seeds. Two equal sets give equal fingerprints; two
+/// different sets give equal ones only if both sums collide at once, for
+/// sets built by the engine rather than chosen against the mixes, so a
+/// check that finds them different runs its exact pass. PostgreSQL's
+/// amcheck `heapallindexed` checks that every heap tuple has its index
+/// tuple the same way, by fingerprinting the index tuples in one pass and
+/// probing them in one heap scan instead of one index lookup per tuple
+/// (R-PG @ `71e406c` `contrib/amcheck/verify_nbtree.c:1487-1498`
+/// fingerprints, `:2714-2790` `bt_tuple_present_callback` probes).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Fingerprint {
+    count: u64,
+    sums: [u64; 2],
+}
+
+impl Fingerprint {
+    /// The two seeds, one per sum.
+    const SEEDS: [u64; 2] = [0x9e37_79b9_7f4a_7c15, 0xd1b5_4a32_d192_ed03];
+
+    /// The splitmix64 finaliser (Steele, Lea and Flood, "Fast splittable
+    /// pseudorandom number generators", OOPSLA 2014).
+    fn mix(mut z: u64) -> u64 {
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// Adds the entry made of `words`.
+    pub(crate) fn add_words(&mut self, words: &[u64]) {
+        self.count += 1;
+        for (seed, sum) in Self::SEEDS.into_iter().zip(&mut self.sums) {
+            let mut h = seed;
+            for &w in words {
+                h = Self::mix(h ^ w).wrapping_add(seed);
+            }
+            *sum = sum.wrapping_add(Self::mix(h ^ words.len() as u64));
+        }
+    }
+
+    /// Adds the entry `bytes`: its length, then its bytes in 8-byte
+    /// little-endian words, the last one zero-padded.
+    pub(crate) fn add_bytes(&mut self, bytes: &[u8]) {
+        self.count += 1;
+        for (seed, sum) in Self::SEEDS.into_iter().zip(&mut self.sums) {
+            let mut h = Self::mix(seed ^ bytes.len() as u64).wrapping_add(seed);
+            for chunk in bytes.chunks(8) {
+                let mut w = [0u8; 8];
+                w[..chunk.len()].copy_from_slice(chunk);
+                h = Self::mix(h ^ u64::from_le_bytes(w)).wrapping_add(seed);
+            }
+            *sum = sum.wrapping_add(Self::mix(h));
+        }
+    }
+}
+
 /// Shape figures of one tree.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TreeStats {

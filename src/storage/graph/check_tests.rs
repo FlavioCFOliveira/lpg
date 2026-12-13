@@ -1,0 +1,212 @@
+//! Tests of the cross-tree check's two passes (rmp #186): the fingerprint
+//! pass ([`graph_is_clean`]) passes exactly the graphs the exact pass
+//! ([`check_graph_exact`]) finds no problem in, and each corruption it
+//! declines is still reported by the exact pass.
+
+use rand::rngs::ChaCha8Rng;
+use rand::{RngExt, SeedableRng};
+
+use super::*;
+use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
+use crate::tx::Isolation;
+use crate::tx::tests::{db, pause_gc};
+
+/// Both passes over the default graph of `e`, under the commit latch, as
+/// [`Engine::check_graphs`] runs them: whether the fingerprint pass passes
+/// it, and the exact pass's problems.
+fn passes(e: &Engine) -> (bool, Vec<String>) {
+    let g = {
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+        tx.abort();
+        g
+    };
+    let store = e.store();
+    let _latch = store.lock();
+    let clean = graph_is_clean(&store, &g).unwrap();
+    let mut p = Problems::default();
+    check_graph_exact(&store, DEFAULT_GRAPH_ID, &g, &mut p).unwrap();
+    (clean, p.0)
+}
+
+/// Runs `f` on the default graph in one committed transaction.
+fn raw(e: &Engine, f: &dyn Fn(&mut Transaction, &Graph)) {
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+    f(&mut tx, &g);
+    tx.commit().unwrap();
+}
+
+/// rmp #186 AC: a wrong adjacency entry, a wrong delete stamp and a dead
+/// endpoint each make the fingerprint pass decline, and the whole check
+/// still reports each problem with its message; a properly deleted edge
+/// (delete-stamped entries, no garbage collection) passes both.
+#[test]
+fn a_wrong_entry_a_wrong_delete_stamp_and_a_dead_endpoint_are_each_reported() {
+    let (_d, e) = db();
+    pause_gc(&e);
+    let ty = e.token(TokenKind::EdgeType, "T").unwrap();
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+    let [a, b, c] = [(); 3].map(|()| tx.create_node(&g, &[], &[]).unwrap());
+    let ab = tx.create_edge(&g, a, b, ty, &[]).unwrap();
+    let bc = tx.create_edge(&g, b, c, ty, &[]).unwrap();
+    let ca = tx.create_edge(&g, c, a, ty, &[]).unwrap();
+    tx.commit().unwrap();
+    assert_eq!(passes(&e), (true, vec![]));
+    raw(&e, &|tx, g| assert!(tx.delete_edge(g, ca).unwrap()));
+    assert_eq!(passes(&e), (true, vec![]), "a deleted edge");
+    let reported = |needles: &[&str]| {
+        let (clean, exact) = passes(&e);
+        assert!(!clean, "{needles:?}: the fingerprint pass passed");
+        let all = e.check_graphs().unwrap();
+        for n in needles {
+            assert!(exact.iter().any(|x| x.contains(n)), "{n}: {exact:?}");
+            assert!(all.iter().any(|x| x.contains(n)), "{n}: {all:?}");
+        }
+    };
+    // A wrong adjacency entry: ab's OUT entry names neighbour c.
+    let out_ab = adj_key(Adj {
+        node: a,
+        dir: OUT,
+        ty,
+        nbr: b,
+        edge: ab,
+    });
+    let wrong = adj_key(Adj {
+        node: a,
+        dir: OUT,
+        ty,
+        nbr: c,
+        edge: ab,
+    });
+    raw(&e, &|tx, g| {
+        assert!(tx.delete(g.adj, &out_ab).unwrap());
+        tx.put(g.adj, &wrong, &[]).unwrap();
+    });
+    crate::tx::gc::pass(e.core()).unwrap();
+    reported(&[
+        &format!("edge {ab} has no adjacency entry"),
+        "belongs to no edge",
+    ]);
+    raw(&e, &|tx, g| {
+        assert!(tx.delete(g.adj, &wrong).unwrap());
+        tx.put(g.adj, &out_ab, &[]).unwrap();
+    });
+    crate::tx::gc::pass(e.core()).unwrap();
+    assert_eq!(passes(&e), (true, vec![]));
+    // A wrong delete stamp: bc's IN entry deleted, bc live (no garbage
+    // collection, so the entry stays with its stamp).
+    let in_bc = adj_key(Adj {
+        node: c,
+        dir: IN,
+        ty,
+        nbr: b,
+        edge: bc,
+    });
+    raw(&e, &|tx, g| assert!(tx.delete(g.adj, &in_bc).unwrap()));
+    reported(&[&format!("edge {bc} deleted at 0, its entry")]);
+    raw(&e, &|tx, g| tx.put(g.adj, &in_bc, &[]).unwrap());
+    assert_eq!(passes(&e), (true, vec![]));
+    // A dead endpoint: c deleted below the graph API, bc live.
+    raw(&e, &|tx, g| {
+        assert!(tx.delete(g.nodes, &element_key(c)).unwrap())
+    });
+    reported(&[&format!("edge {bc} (deleted at 0) has endpoint {c}")]);
+}
+
+/// The fingerprint pass agrees with the exact pass on random graphs, with
+/// edges and nodes deleted through the graph API (garbage collection
+/// paused or run), intact and after one random corruption below the API.
+#[test]
+fn the_fingerprint_pass_agrees_with_the_exact_pass_on_random_graphs() {
+    for seed in 0..12u64 {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let (_d, e) = db();
+        pause_gc(&e);
+        let types: Vec<u64> = (0..3)
+            .map(|i| e.token(TokenKind::EdgeType, &format!("T{i}")).unwrap())
+            .collect();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+        let nodes: Vec<u64> = (0..rng.random_range(2..30))
+            .map(|_| tx.create_node(&g, &[], &[]).unwrap())
+            .collect();
+        let mut edges = Vec::new();
+        for _ in 0..rng.random_range(1..80) {
+            let (s, d) = (
+                nodes[rng.random_range(0..nodes.len())],
+                nodes[rng.random_range(0..nodes.len())],
+            );
+            let ty = types[rng.random_range(0..types.len())];
+            edges.push((tx.create_edge(&g, s, d, ty, &[]).unwrap(), s, d, ty));
+        }
+        tx.commit().unwrap();
+        raw(&e, &|tx, g| {
+            for (i, &(id, ..)) in edges.iter().enumerate() {
+                if i % 5 == seed as usize % 5 {
+                    tx.delete_edge(g, id).unwrap();
+                }
+            }
+            tx.delete_node(g, nodes[0], true).unwrap();
+        });
+        if seed % 2 == 0 {
+            crate::tx::gc::pass(e.core()).unwrap();
+        }
+        assert_eq!(passes(&e), (true, vec![]), "seed {seed}: intact");
+        // One corruption below the API.
+        let (id, s, d, ty) = edges[rng.random_range(0..edges.len())];
+        let out = adj_key(Adj {
+            node: s,
+            dir: OUT,
+            ty,
+            nbr: d,
+            edge: id,
+        });
+        let kind = rng.random_range(0..4);
+        raw(&e, &|tx, g| match kind {
+            // A stray entry.
+            0 => tx
+                .put(
+                    g.adj,
+                    &adj_key(Adj {
+                        node: s,
+                        dir: IN,
+                        ty,
+                        nbr: d,
+                        edge: 9_999_999,
+                    }),
+                    &[],
+                )
+                .unwrap(),
+            // An entry changed: deleted if live, put back live if deleted.
+            1 => {
+                if !tx.delete(g.adj, &out).unwrap() {
+                    tx.put(g.adj, &out, &[]).unwrap();
+                }
+            }
+            // An edge record's ends changed to another type.
+            2 => {
+                let mut v = Vec::new();
+                v.extend_from_slice(&s.to_be_bytes());
+                v.extend_from_slice(&d.to_be_bytes());
+                v.extend_from_slice(&(ty + 1_000).to_be_bytes());
+                v.extend_from_slice(&[0, 0]);
+                tx.put(g.edges, &element_key(id), &v).unwrap();
+            }
+            // An endpoint deleted below the API.
+            _ => {
+                let _ = tx.delete(g.nodes, &element_key(s)).unwrap();
+            }
+        });
+        if seed % 3 == 0 {
+            crate::tx::gc::pass(e.core()).unwrap();
+        }
+        let (clean, exact) = passes(&e);
+        assert_eq!(
+            clean,
+            exact.is_empty(),
+            "seed {seed}, corruption {kind}: the passes disagree: {exact:?}"
+        );
+    }
+}

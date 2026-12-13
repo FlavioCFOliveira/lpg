@@ -48,8 +48,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::catalog::stats::{Delta, StatKey};
 use crate::catalog::{Definition, Kind, TokenKind};
 use crate::index::{Derived, DerivedWrite, Element, Entity};
-use crate::storage::btree::node::ADJ_KEY_LEN;
+use crate::storage::btree::node::{ADJ_KEY_LEN, Stamps};
 use crate::storage::btree::{Store, Tree};
+use crate::storage::check::Fingerprint;
 use crate::storage::engine::{Core, Engine};
 use crate::storage::error::{Error, Missing, Result};
 use crate::tx::Transaction;
@@ -59,6 +60,8 @@ use crate::tx::writeset::WsCursor;
 use crate::types::Value;
 use crate::types::record;
 
+#[cfg(test)]
+mod check_tests;
 pub(crate) mod degree;
 #[cfg(test)]
 mod tests;
@@ -1225,11 +1228,101 @@ impl Problems {
     }
 }
 
+/// Whether a node with stamps `node` (`None`: absent) may be an endpoint
+/// of an edge deleted at `deleted` (0: live). A live edge needs a live
+/// endpoint. A deleted edge was deleted no later than its endpoints (a
+/// node delete deletes its edges or fails), and garbage collection may
+/// have removed an endpoint deleted before it.
+fn endpoint_ok(deleted: u64, node: Option<Stamps>) -> bool {
+    match (deleted, node) {
+        (0, Some(ns)) => ns.deleted == 0,
+        (0, None) => false,
+        (_, None) => true,
+        (d, Some(ns)) => ns.deleted == 0 || ns.deleted >= d,
+    }
+}
+
 /// The cross-tree checks of graph `gid` (see [`Engine::check_graphs`]):
-/// one scan of the edge tree and one of the adjacency tree, each with
-/// point lookups in the other trees, so the check holds one entry at a
-/// time.
+/// [`graph_is_clean`] decides in two sequential scans whether the graph
+/// has no problem; only if it may have one does [`check_graph_exact`]
+/// find and report each problem.
 fn check_graph(store: &Store<'_>, gid: u64, g: &Graph, p: &mut Problems) -> Result<()> {
+    if graph_is_clean(store, g)? {
+        return Ok(());
+    }
+    check_graph_exact(store, gid, g, p)
+}
+
+/// Whether graph `g` passes every check of [`check_graph_exact`], decided
+/// with one scan of the edge tree, one of the adjacency tree and one node
+/// lookup per node that has adjacency entries; `false` means it may not.
+///
+/// The edge scan fingerprints the adjacency entries each edge record needs
+/// (its OUT entry at its source and its IN entry at its target, with the
+/// record's delete stamp); the adjacency scan fingerprints the entries
+/// present with their own delete stamps. Equal fingerprints mean the two
+/// sets are equal ([`Fingerprint`]): every edge has both entries with
+/// its stamp, and every entry belongs to an edge it matches. The endpoint
+/// of each edge is the node of one of its entries, so the endpoint rule is
+/// checked in the adjacency scan with the entry's stamp, which the
+/// equality makes the edge's; the scan meets each node's entries together,
+/// in node order, so it reads each node once. It holds one entry at a time.
+fn graph_is_clean(store: &Store<'_>, g: &Graph) -> Result<bool> {
+    let mut clean = true;
+    let mut want = Fingerprint::default();
+    store.scan_prefix_stamped(g.edges, b"", |k, v, st| {
+        let (Some(edge), Some((src, dst, ty))) = (element_of(k), edge_ends(v)) else {
+            clean = false;
+            return false;
+        };
+        for (node, dir, nbr) in [(src, OUT, dst), (dst, IN, src)] {
+            want.add_words(&[node, u64::from(dir), ty, nbr, edge, st.deleted]);
+        }
+        true
+    })?;
+    if !clean {
+        return Ok(false);
+    }
+    let mut have = Fingerprint::default();
+    let mut err: Option<Error> = None;
+    let mut n_val = Vec::new();
+    // The node of the entries being scanned and its stamps.
+    let mut at: Option<(u64, Option<Stamps>)> = None;
+    store.scan_prefix_stamped(g.adj, b"", |k, _, st| {
+        let Some(a) = decode_adj(k) else {
+            clean = false;
+            return false;
+        };
+        have.add_words(&[a.node, u64::from(a.dir), a.ty, a.nbr, a.edge, st.deleted]);
+        let node = match at {
+            Some((n, ns)) if n == a.node => ns,
+            _ => match store.get_stamped(g.nodes, &element_key(a.node), &mut n_val) {
+                Ok(ns) => {
+                    at = Some((a.node, ns));
+                    ns
+                }
+                Err(e) => {
+                    err = Some(e);
+                    return false;
+                }
+            },
+        };
+        if !endpoint_ok(st.deleted, node) {
+            clean = false;
+            return false;
+        }
+        true
+    })?;
+    if let Some(e) = err {
+        return Err(e);
+    }
+    Ok(clean && want == have)
+}
+
+/// The cross-tree checks of graph `gid`, reporting each problem: one scan
+/// of the edge tree and one of the adjacency tree, each with point
+/// lookups in the other trees, so the check holds one entry at a time.
+fn check_graph_exact(store: &Store<'_>, gid: u64, g: &Graph, p: &mut Problems) -> Result<()> {
     let mut err: Option<Error> = None;
     let (mut a_val, mut n_val) = (Vec::new(), Vec::new());
     store.scan_prefix_stamped(g.edges, b"", |k, v, st| {
@@ -1260,17 +1353,7 @@ fn check_graph(store: &Store<'_>, gid: u64, g: &Graph, p: &mut Problems) -> Resu
             }
             for n in [src, dst].into_iter().take(if src == dst { 1 } else { 2 }) {
                 let node = store.get_stamped(g.nodes, &element_key(n), &mut n_val)?;
-                // A live edge needs a live endpoint. A deleted edge was
-                // deleted no later than its endpoints (a node delete deletes
-                // its edges or fails), and garbage collection may have
-                // removed an endpoint deleted before it.
-                let ok = match (st.deleted, node) {
-                    (0, Some(ns)) => ns.deleted == 0,
-                    (0, None) => false,
-                    (_, None) => true,
-                    (d, Some(ns)) => ns.deleted == 0 || ns.deleted >= d,
-                };
-                if !ok {
+                if !endpoint_ok(st.deleted, node) {
                     p.push(format!(
                         "graph {gid}: edge {edge} (deleted at {}) has endpoint {n}, \
                          which is not a node at that time ({node:?})",
@@ -1356,10 +1439,16 @@ impl Engine {
     /// its whole run (R-PG @ `1f22453`
     /// `contrib/amcheck/verify_nbtree.c:278-302, 348-358`).
     ///
-    /// Memory: each tree is scanned once and the other trees are probed by
-    /// point lookups, one entry at a time, as SQLite's `integrity_check`
-    /// probes each index for each row (R-SQLITE @ `97048e9`
-    /// `src/pragma.c:2075-2095`); pages come from the buffer pool, within
+    /// Memory: the edge and adjacency checks of a graph first scan the edge
+    /// and adjacency trees once each, compare order-independent
+    /// fingerprints of the adjacency entries the edges need and of those
+    /// present, and read each node once, in adjacency order
+    /// ([`graph_is_clean`], after PostgreSQL amcheck's `heapallindexed`);
+    /// only a graph that may have a problem is checked again entry by
+    /// entry with point lookups in the other trees, as SQLite's
+    /// `integrity_check` probes each index for each row (R-SQLITE @
+    /// `97048e9` `src/pragma.c:2075-2095`), to report each problem. Both
+    /// hold one entry at a time; pages come from the buffer pool, within
     /// the cap. The problem list is bounded as [`Store::check`]'s; the
     /// recount holds one count per statistic, as the statistics do.
     ///
