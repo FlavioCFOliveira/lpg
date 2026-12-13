@@ -31,7 +31,7 @@ use lpg_bench::task::Registry;
 use lpg_bench::{Benchmark, seeds};
 use serde_json::json;
 
-const USAGE: &str = "usage:\n  lpg-bench run <file.alg> [--set key=value]... [--profile cpu|heap]\n  \
+const USAGE: &str = "usage:\n  lpg-bench run <file.alg> [--set key=value]... [--profile cpu|heap] [--trace io] [--check]\n  \
      lpg-bench compare --baseline <rev|path> [--candidate <rev|path>] <file.alg> [--iterations N] \
      [--set key=value]... [--baseline-set key=value]... [--candidate-set key=value]... [--cold]\n  \
      lpg-bench history <alg> [--task T] [--metric M]\n  lpg-bench history --check [<alg>]";
@@ -49,6 +49,8 @@ struct Args {
     profile: Option<Profiler>,
     /// The arguments without `--profile`, for the profiled child.
     child_args: Vec<String>,
+    /// `--check`: parse and resolve the file without running it.
+    check: bool,
 }
 
 /// `key=value` of `--set` and its variants.
@@ -163,6 +165,7 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut file = None;
     let mut sets = Vec::new();
     let mut profile = None;
+    let mut check = false;
     let mut child_args = vec!["run".to_owned()];
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -174,8 +177,23 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
             }
             "--profile" => {
                 let p = it.next().ok_or("--profile needs cpu or heap")?;
+                if profile.is_some() {
+                    return Err("one of --profile and --trace per run".to_owned());
+                }
                 profile = Some(Profiler::parse(p)?);
             }
+            "--trace" => {
+                // rmp #192: a strace syscall table per process iteration.
+                let t = it.next().ok_or("--trace needs io")?;
+                if t != "io" {
+                    return Err(format!("--trace takes `io`, not {t:?}"));
+                }
+                if profile.is_some() {
+                    return Err("one of --profile and --trace per run".to_owned());
+                }
+                profile = Some(Profiler::Io);
+            }
+            "--check" => check = true,
             o if o.starts_with("--") => return Err(format!("unknown option {o:?}\n{USAGE}")),
             f => {
                 if file.is_some() {
@@ -191,7 +209,35 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         sets,
         profile,
         child_args,
+        check,
     })
+}
+
+/// `run --check`: parses the file and resolves its tasks without running
+/// it (`lpg_bench::check`); exit 1 when it has a problem.
+fn check_main(args: &Args) -> Result<(), (u8, String)> {
+    let r = lpg_bench::check::check_file(&args.file, &args.sets, &Registry::builtin())
+        .map_err(|e| (1, e))?;
+    let tasks: Vec<&str> = r.tasks.iter().map(String::as_str).collect();
+    if r.ok() {
+        println!("ok: {}: tasks {}", args.file.display(), tasks.join(", "));
+        return Ok(());
+    }
+    for p in &r.problems {
+        println!("{}: {p}", args.file.display());
+    }
+    if !r.unknown.is_empty() {
+        let unknown: Vec<&str> = r.unknown.iter().map(String::as_str).collect();
+        println!(
+            "{}: unknown tasks: {}",
+            args.file.display(),
+            unknown.join(", ")
+        );
+    }
+    Err((
+        1,
+        format!("{}: {} problems", args.file.display(), r.problems.len()),
+    ))
 }
 
 /// `LPG_BENCH_RESULTS_DIR`, else `~/.cache/lpg/bench`; refused under the
@@ -268,6 +314,17 @@ fn profiled(
     }
     for f in profiler.post_process(dir)? {
         println!("profile: {}", f.display());
+    }
+    // The hot spots per task and the opportunity list with each task's top
+    // functions or allocation sites (rmp #193).
+    match profiler {
+        Profiler::Cpu | Profiler::Heap => {
+            print!(
+                "{}",
+                lpg_bench::attrib::hot::post_process(dir, profiler == Profiler::Heap)?
+            );
+        }
+        Profiler::Io => {}
     }
     Ok(())
 }
@@ -358,11 +415,18 @@ fn history_main(argv: &[String]) -> Result<(), (u8, String)> {
 fn real_main() -> Result<(), (u8, String)> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     match argv.first().map(String::as_str) {
+        Some(lpg_bench::tasks::maint::RECOVER_CHILD) => {
+            // The writer `Recover` kills (rmp #119); never returns on success.
+            return lpg_bench::tasks::maint::recover_child(&argv[1..]).map_err(|e| (1, e));
+        }
         Some("compare") => return compare_main(&argv[1..]),
         Some("history") => return history_main(&argv[1..]),
         _ => {}
     }
     let args = parse_args(&argv).map_err(|e| (2, e))?;
+    if args.check {
+        return check_main(&args);
+    }
     let fail = |e: String| (1u8, e);
     let work_dir = std::env::var_os("LPG_BENCH_WORK_DIR")
         .filter(|d| !d.is_empty())

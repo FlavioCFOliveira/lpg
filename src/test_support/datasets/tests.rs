@@ -22,9 +22,9 @@ use super::prepare::{
 };
 use super::{Converter, check_equivalence, prepare};
 use crate::Parameters;
-use crate::lab::generator::{EDGE_TYPES_NAMED, GenEdge, GenNode, property_graph};
 use crate::ops::bulk::IdType;
 use crate::test_support::env::{MAX_INGEST_SESSIONS, RandomEnv, Suppress};
+use crate::test_support::generator::{EDGE_TYPES_NAMED, GenEdge, GenNode, property_graph};
 use crate::test_support::lpg_test;
 use crate::test_support::random::{Datasets, murmur3};
 use crate::types::Value;
@@ -156,7 +156,7 @@ impl Converter for GenConverter {
 }
 
 /// A generated graph: 1 to 5 independent property graphs side by side
-/// (`lab::generator::property_graph`: every property kind, labels and
+/// (`test_support::generator::property_graph`: every property kind, labels and
 /// types holding `:`, `;` and `\`, self-loops and parallel edges), with
 /// `uid` and `eid` renumbered over the whole graph.
 fn generate(rng: &mut ChaCha8Rng) -> (Vec<GenNode>, Vec<GenEdge>) {

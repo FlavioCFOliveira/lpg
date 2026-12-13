@@ -8,6 +8,18 @@
 //! benchmark crates (R-TURSO @ `1ce6968` `core/Cargo.toml:59`,
 //! `core/lib.rs:21-93`).
 
+// The micro-benchmark layer's components (rmp #122), each in its own
+// file under `src/bench/`.
+pub mod btree;
+pub mod engine;
+pub mod gql;
+pub mod obs;
+pub mod pool;
+pub mod sort;
+pub mod spill;
+pub mod value;
+pub mod wal;
+
 /// The two steps of an algorithm run as separate calls (TS-25 Phases; rmp
 /// #196): [`algo::project`] builds the projection of a call, and
 /// [`algo::compute`] (stream mode) or [`algo::compute_write`] (write mode)
@@ -191,5 +203,194 @@ pub mod algo {
                 Err(e)
             }
         }
+    }
+}
+
+/// Runs a checkpoint of the open database `db` now (TS-11 trigger "on
+/// request", the engine's checkpoint that backup runs) and returns once
+/// it is durable: the data file synced and the next `CONTROL` slot
+/// written (TS-11 steps 4 and 5). It runs one at a time with the
+/// engine's own checkpoints.
+///
+/// # Errors
+///
+/// 08N09 after `close` or once the database is unusable; 50N00 for I/O
+/// errors, which make the database unusable (TS-11).
+pub async fn checkpoint(db: &crate::Database) -> Result<engine::Checkpointed, crate::Error> {
+    db.inner.check_open()?;
+    let inner = db.inner.clone();
+    crate::api::blocking(move || {
+        let st = inner.engine_handle()?.checkpoint()?;
+        Ok(engine::Checkpointed {
+            pages_written: st.pages_written,
+            recycled: st.recycled,
+            removed: st.removed,
+            duration: st.duration,
+        })
+    })
+    .await?
+}
+
+/// The engine's checkpoint, garbage-collection and cleaner settings
+/// (`Tuning`, TS-11, TS-14, TS-08 Cleaner), set from the `tuning.*`
+/// properties of `tools/lpg-bench` (TS-30 Benchmark framework, Properties;
+/// DECISION 1571 on rmp #113, rmp #119) and taken by the engine-level
+/// micro-benchmarks ([`super::engine::Engine`], rmp #122). [`create`],
+/// [`open`] and [`restore`] are [`crate::Database::create`],
+/// [`crate::Database::open`] and [`crate::Database::restore`] with these
+/// settings instead of the defaults; nothing else differs.
+pub mod tuning {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use crate::api::{Database, Options, blocking};
+    use crate::error::Error;
+    use crate::obs::MetricsSink;
+    use crate::storage::Storage;
+    use crate::storage::engine::{self, Engine};
+
+    /// The settings; [`Tuning::default`] gives the engine's defaults.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Tuning {
+        /// Time between periodic checkpoints.
+        pub checkpoint_interval: Duration,
+        /// Commits between checkpoints.
+        pub checkpoint_commits: u64,
+        /// WAL bytes since the redo point that start a checkpoint.
+        pub checkpoint_wal_bytes: u64,
+        /// Time between periodic garbage-collection passes.
+        pub gc_interval: Duration,
+        /// Whether the buffer cleaner runs.
+        pub cleaner: bool,
+    }
+
+    impl Default for Tuning {
+        /// The engine's defaults (`Tuning::default` of the engine).
+        fn default() -> Tuning {
+            Tuning::from(engine::Tuning::default())
+        }
+    }
+
+    impl Tuning {
+        /// No periodic checkpoint: an interval of one hour and no commit
+        /// trigger, as the laboratory's commit workloads ran; the other
+        /// settings are the defaults.
+        #[must_use]
+        pub fn no_trigger() -> Tuning {
+            Tuning {
+                checkpoint_interval: Duration::from_secs(3600),
+                checkpoint_commits: u64::MAX,
+                ..Tuning::default()
+            }
+        }
+    }
+
+    impl From<engine::Tuning> for Tuning {
+        fn from(t: engine::Tuning) -> Tuning {
+            Tuning {
+                checkpoint_interval: t.checkpoint_interval,
+                checkpoint_commits: t.checkpoint_commits,
+                checkpoint_wal_bytes: t.checkpoint_wal_bytes,
+                gc_interval: t.gc_interval,
+                cleaner: t.cleaner,
+            }
+        }
+    }
+
+    impl From<Tuning> for engine::Tuning {
+        fn from(t: Tuning) -> engine::Tuning {
+            engine::Tuning {
+                checkpoint_interval: t.checkpoint_interval,
+                checkpoint_commits: t.checkpoint_commits,
+                checkpoint_wal_bytes: t.checkpoint_wal_bytes,
+                gc_interval: t.gc_interval,
+                cleaner: t.cleaner,
+            }
+        }
+    }
+
+    /// The sink of a database opened without one.
+    struct NullSink;
+
+    impl MetricsSink for NullSink {
+        fn counter(&self, _: &'static str, _: u64) {}
+        fn gauge(&self, _: &'static str, _: u64) {}
+        fn histogram(&self, _: &'static str, _: u64) {}
+    }
+
+    fn sink(options: &Options) -> Arc<dyn MetricsSink> {
+        options
+            .metrics
+            .clone()
+            .unwrap_or_else(|| Arc::new(NullSink) as Arc<dyn MetricsSink>)
+    }
+
+    fn open_error(e: &crate::storage::error::Error) -> Error {
+        Error::new(e.open_gqlstatus(), e.to_string())
+    }
+
+    /// [`crate::Database::create`] with `tuning`.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Database::create`].
+    pub async fn create(
+        location: &Path,
+        storage: Arc<dyn Storage>,
+        memory_cap: u64,
+        owner: &str,
+        options: Options,
+        tuning: Tuning,
+    ) -> Result<Database, Error> {
+        let (loc, owner_s, s) = (location.to_path_buf(), owner.to_string(), sink(&options));
+        let engine = blocking(move || {
+            Engine::create_tuned(&loc, storage, memory_cap, &owner_s, s, tuning.into())
+        })
+        .await?
+        .map_err(|e| open_error(&e))?;
+        Ok(Database::wrap(engine, options))
+    }
+
+    /// [`crate::Database::open`] with `tuning`.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Database::open`].
+    pub async fn open(
+        location: &Path,
+        storage: Arc<dyn Storage>,
+        memory_cap: u64,
+        options: Options,
+        tuning: Tuning,
+    ) -> Result<Database, Error> {
+        let (loc, s) = (location.to_path_buf(), sink(&options));
+        let engine =
+            blocking(move || Engine::open_tuned(&loc, storage, memory_cap, s, tuning.into()))
+                .await?
+                .map_err(|e| open_error(&e))?;
+        Ok(Database::wrap(engine, options))
+    }
+
+    /// [`crate::Database::restore`] with `tuning`.
+    ///
+    /// # Errors
+    ///
+    /// As [`crate::Database::restore`].
+    pub async fn restore(
+        artefact: &Path,
+        target: &Path,
+        storage: Arc<dyn Storage>,
+        memory_cap: u64,
+        options: Options,
+        tuning: Tuning,
+    ) -> Result<Database, Error> {
+        let (a, t, s) = (artefact.to_path_buf(), target.to_path_buf(), sink(&options));
+        let engine = blocking(move || {
+            crate::ops::restore::restore_tuned(&a, &t, storage, memory_cap, s, tuning.into())
+        })
+        .await?
+        .map_err(|e| open_error(&e))?;
+        Ok(Database::wrap(engine, options))
     }
 }

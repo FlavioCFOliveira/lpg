@@ -1,0 +1,12 @@
+# ldbc-snb/counts.tasks - graph counts after the updates of ldbc-snb/updates.alg (rmp #126).
+# luceneutil's task-file form (tasks/*.tasks @ 0617f58, Apache-2.0):
+# Category: <GQL>. Their checksums must be equal across rounds of equal data
+# and across competitors (TS-30 Correctness).
+Persons: MATCH (n:Person) RETURN count(*) AS c
+Forums: MATCH (n:Forum) RETURN count(*) AS c
+Posts: MATCH (n:Post) RETURN count(*) AS c
+Comments: MATCH (n:Comment) RETURN count(*) AS c
+Likes: MATCH ()-[e:LIKES]->() RETURN count(*) AS c
+Members: MATCH ()-[e:HAS_MEMBER]->() RETURN count(*) AS c
+Knows: MATCH ()-[e:KNOWS]->() RETURN count(*) AS c
+Tags: MATCH ()-[e:HAS_TAG]->() RETURN count(*) AS c

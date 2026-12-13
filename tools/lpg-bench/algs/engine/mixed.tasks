@@ -1,0 +1,8 @@
+# engine/mixed.tasks - the reads of engine/mixed.alg (rmp #124).
+# luceneutil's task-file form (tasks/*.tasks @ 0617f58, Apache-2.0):
+# Category: <GQL template>. The $id values are sampled at run time from the
+# loaded synthetic graph (tasks.sample.<Category> in the algorithm file).
+Point: MATCH (n:N {id: $id}) RETURN n.id AS id
+OneHop: MATCH (n:N {id: $id})-[e]->(m) RETURN count(*) AS c
+TwoHop: MATCH (n:N {id: $id})-[:T0]->(x)-[:T0]->(m) RETURN count(*) AS c
+HotLabel: MATCH (n:Hot) RETURN count(*) AS c

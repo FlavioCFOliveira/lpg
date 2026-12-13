@@ -5,7 +5,6 @@ use super::*;
 use crate::obs::recording::RecordingSink;
 use crate::ops::backup::tests::entries;
 use crate::storage::btree::{Tree, Write};
-use crate::storage::control::{SLOT_SIZE, decode, encode};
 use crate::storage::engine::Engine;
 use crate::storage::fault::{Call, FaultStorage};
 use crate::storage::page;
@@ -15,73 +14,12 @@ use crate::tx::commit::Ids;
 
 const CAP: u64 = 32 << 20;
 
-/// The test-only format 0 (TS-28, rmp #19): the current format less the
-/// page number binding of task #23 (TS-12), the smallest page-format
-/// difference. It stands for the format before the current one; the real
-/// format 1 has no migration (rmp #75). Its page checksum is the CRC-32C of
-/// bytes 4 to 8 191 alone.
-pub(crate) fn verify0(p: &[u8], _page_no: u64) -> bool {
-    u32::from_le_bytes(p[0..4].try_into().unwrap()) == crc32c::crc32c(&p[4..])
-}
-
-/// Format 0 to the current one needs no change of the page body: the
-/// caller seals each page with the current checksum.
-pub(crate) fn convert0(_p: &mut [u8], _page_no: u64) {}
-
-/// The formats of a test build: format 0 and its step to the current
-/// format.
-pub(crate) const TEST_FORMATS: Formats = Formats {
-    current: FORMAT_VERSION,
-    steps: &[Step {
-        from: 0,
-        verify: verify0,
-        convert: convert0,
-    }],
-    crate_versions: &[
-        (0, "0.0.9-test"),
-        (FORMAT_VERSION, env!("CARGO_PKG_VERSION")),
-    ],
-};
+pub(crate) use super::format0::{TEST_FORMATS, convert0};
 
 /// Rewrites the cleanly closed current-format database at `dir` in format
-/// 0: every page below the page count gets the format-0 checksum, page 0
-/// and both `CONTROL` slots format version 0. Each page must pass its
-/// current checksum first, so the database was intact.
+/// 0 ([`super::format0::downgrade`]).
 pub(crate) fn downgrade_to_format_0(dir: &Path) {
-    let control = FsStorage.open(&dir.join(CONTROL)).unwrap();
-    let mut both = vec![0u8; 2 * SLOT_SIZE];
-    control.read_at(&mut both, 0).unwrap();
-    let g = (0..2)
-        .filter_map(|i| decode(&both[i * SLOT_SIZE..(i + 1) * SLOT_SIZE]))
-        .max_by_key(|&(_, seq)| seq)
-        .unwrap()
-        .0
-        .generation;
-    let data = FsStorage.open(&dir.join(data_name(g))).unwrap();
-    let mut p0 = vec![0u8; PAGE_SIZE];
-    data.read_at(&mut p0, 0).unwrap();
-    let pages = Header::decode(&p0).unwrap().page_count;
-    let mut buf = vec![0u8; PAGE_SIZE];
-    for p in 0..pages {
-        data.read_at(&mut buf, p * PAGE_BYTES).unwrap();
-        assert!(page::verify(&buf, p), "page {p} is not intact");
-        if p == 0 {
-            buf[32..36].copy_from_slice(&0u32.to_le_bytes());
-        }
-        let crc = crc32c::crc32c(&buf[4..]);
-        buf[0..4].copy_from_slice(&crc.to_le_bytes());
-        data.write_at(&buf, p * PAGE_BYTES).unwrap();
-    }
-    data.sync_data().unwrap();
-    for i in 0..2 {
-        let slot = &mut both[i * SLOT_SIZE..(i + 1) * SLOT_SIZE];
-        if let Some((mut c, seq)) = decode(slot) {
-            c.format_version = 0;
-            slot.copy_from_slice(&encode(&c, seq));
-        }
-    }
-    control.write_at(&both, 0).unwrap();
-    control.sync_data().unwrap();
+    super::format0::downgrade(dir, &FsStorage).unwrap();
 }
 
 fn sink() -> Arc<RecordingSink> {

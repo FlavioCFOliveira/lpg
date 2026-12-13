@@ -169,7 +169,7 @@ impl Store<'_> {
     /// changed; ENOSPC or [`Error::MemoryLimit`], undone, with the database
     /// usable (FR-REC-007); any other error, undone, which also sets the
     /// unusable latch.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "bench"))]
     pub(crate) fn apply(&self, batch: &[Write<'_>]) -> Result<()> {
         self.health.check()?;
         self.data.ensure(self.estimate(batch, 0)?)?;
@@ -183,7 +183,7 @@ impl Store<'_> {
     /// # Errors
     ///
     /// As [`Store::apply`].
-    #[cfg(test)]
+    #[cfg(any(test, feature = "bench"))]
     pub(crate) fn create_tree(&self) -> Result<Tree> {
         self.health.check()?;
         self.data.ensure(self.estimate(&[], 1)?)?;

@@ -8,7 +8,11 @@
 //! The kind and unit of each metric are this crate's and are stated on its
 //! constant.
 
-#[cfg(test)]
+#[cfg(any(test, feature = "bench"))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the bench feature uses its counter path only")
+)]
 pub(crate) mod recording;
 
 /// Receives the metrics of one database. Calls may come from any thread.

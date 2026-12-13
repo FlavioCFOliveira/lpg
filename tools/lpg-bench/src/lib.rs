@@ -19,19 +19,31 @@
 //! * [`env`](mod@env), [`profile`]: the fingerprint, noise warnings, affinity,
 //!   samplers and profilers.
 //! * [`feeds`]: graph sources, element and query makers.
+//! * [`tasks`], [`ext`], [`digest`]: the database, ingestion, maintenance,
+//!   read, query and algorithm tasks, their per-run state, result
+//!   checksums and the graph digest (rmp #119, #120).
+//! * [`cache`], [`attrib`]: the cache diagnosis, the hot spot attribution
+//!   and the opportunity list printed at the end of each run (rmp #192,
+//!   #193).
 //! * [`competition`], [`compare`]: the competition runner's statistics and
 //!   report, and `lpg-bench compare` (builds, process iterations).
 //! * [`history`]: `history.jsonl`, the trend report and `history --check`.
 
 pub mod alg;
+pub mod attrib;
+pub mod cache;
+pub mod check;
 pub mod compare;
 pub mod competition;
 pub mod config;
 pub mod control;
+pub mod digest;
 pub mod env;
 pub(crate) mod exec;
+pub mod ext;
 pub mod feeds;
 pub mod history;
+pub mod micro;
 pub mod probes;
 pub mod profile;
 pub mod report;
@@ -40,6 +52,8 @@ pub mod run;
 pub mod seeds;
 pub mod stats;
 pub mod task;
+pub mod tasks;
+pub mod workloads;
 
 use std::fmt;
 
@@ -146,12 +160,20 @@ impl Benchmark {
     /// the run: they are in the statistics.
     pub fn execute(&mut self) -> Result<u64, BenchError> {
         let mut th = exec::Thread::main(&self.run);
-        match exec::run_and_maybe_stats(&mut self.root, true, &mut th, None) {
+        let r = match exec::run_and_maybe_stats(&mut self.root, true, &mut th, None) {
             Ok(d) => Ok(d.count),
             // An exhausted source at the top level ends the run normally.
             Err(TaskError::NoMoreData) => Ok(0),
             Err(e) => Err(BenchError::Task(e)),
+        };
+        // The cache diagnosis, the attribution and the opportunity list
+        // (rmp #192, #193); a failed run reports no figure (Reporting
+        // honesty, rule 5).
+        if r.is_ok() {
+            attrib::end_of_run(&self.run);
         }
+        tasks::ingest::cleanup(&self.run);
+        r
     }
 
     /// The run context.

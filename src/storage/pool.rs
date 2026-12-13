@@ -734,7 +734,9 @@ impl Sizing {
     }
 
     /// Bytes charged at creation other than the floor's page buffers: the
-    /// frame table and the page-table estimate.
+    /// frame table and the page-table estimate (the `bench` feature's
+    /// `cap_for`, rmp #122).
+    #[cfg(feature = "bench")]
     pub(crate) fn overhead_bytes(&self) -> u64 {
         self.fixed_bytes - self.floor_frames * PAGE_BYTES
     }

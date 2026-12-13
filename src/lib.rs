@@ -49,8 +49,6 @@ pub use tx::Isolation;
 pub use types::{DayToSecond, Point, Srid, Value, ZonedDateTime, ZonedTime};
 
 #[cfg(test)]
-mod lab;
-#[cfg(test)]
 mod suites;
 #[cfg(test)]
 mod tck;

@@ -16,6 +16,9 @@ lpg = { path = "../..", features = ["bench"] }
 rand = { version = "0.10.3", features = ["chacha"] }
 serde_json = "1.0.154"
 csv = "1.4.0"
+# The reference date values of the SNB micro-workloads (rmp #122), made
+# independently of lpg's parser; the same version and features as lpg's.
+jiff = { version = "0.2.38", default-features = false, features = ["std"] }
 tokio = { version = "1.53.2", default-features = false, features = ["rt", "rt-multi-thread", "time"] }
 # CLOCK_MONOTONIC as raw nanoseconds (elapsed time and task marks),
 # CPU affinity, and the signal that stops a sampler.

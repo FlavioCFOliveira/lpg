@@ -78,6 +78,9 @@ pub struct PerfRunData {
     pub(crate) live_workers: AtomicU64,
     /// Framework threads started since the run began.
     pub(crate) started_workers: AtomicU64,
+    /// The state of the database, read, algorithm and cache tasks (rmp
+    /// #119, #120, #192, #193).
+    ext: crate::ext::RunExt,
 }
 
 impl PerfRunData {
@@ -136,6 +139,7 @@ impl PerfRunData {
             quiet: opts.quiet,
             live_workers: AtomicU64::new(0),
             started_workers: AtomicU64::new(0),
+            ext: crate::ext::RunExt::default(),
         })
     }
 
@@ -294,6 +298,12 @@ impl PerfRunData {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The state of the database, read, algorithm and cache tasks.
+    #[must_use]
+    pub fn ext(&self) -> &crate::ext::RunExt {
+        &self.ext
     }
 
     /// Prints `text` unless the run is quiet.

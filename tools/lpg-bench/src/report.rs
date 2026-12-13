@@ -482,7 +482,25 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
         .unwrap_or_default();
     let hw = run.probes().hw_status();
     let tmpfs = run.environment().tmpfs();
-    let cols = columns(&metrics, hw.is_ok());
+    let mut cols = columns(&metrics, hw.is_ok());
+    // The cache verdict (rmp #192): its rule and figures are in the cache
+    // diagnosis at the end of the run.
+    match crate::cache::Thresholds::from_config(&cfg) {
+        Ok(t) => cols.push(Col {
+            header: "cache".into(),
+            io: true,
+            cell: Box::new(move |s| {
+                crate::cache::diagnose_stats(s, &t)
+                    .verdict
+                    .map(|v| v.name().to_owned())
+            }),
+        }),
+        Err(e) => cols.push(Col {
+            header: "cache".into(),
+            io: true,
+            cell: Box::new(move |_| Err(e.clone())),
+        }),
+    }
     let round_cols = cfg.round_columns();
     let mut header: Vec<String> = vec!["Operation".into(), "round".into()];
     header.extend(round_cols.iter().map(|c| (*c).to_owned()));

@@ -1,0 +1,546 @@
+//! Hot spots per named task (TS-30 Hot spot attribution; rmp #193): the
+//! top functions by self and inclusive samples from `perf record -g`
+//! (`--profile cpu`), and the top allocation sites by bytes and by count
+//! from `heaptrack` (`--profile heap`), each attributed to the task runs
+//! whose interval holds it. luceneutil prints the top functions of each
+//! profiler recording per mode, count and stack depth (`benchUtil.py:1982`
+//! `profilerOutput` @ `0617f58`, Apache-2.0); here they are cut per task.
+//!
+//! **CPU.** `perf record -k CLOCK_MONOTONIC` stamps each sample with the
+//! clock of the task marks (`mono_start_ns`, `mono_end_ns` of every task
+//! stat in the results file). A sample belongs to every run whose
+//! interval holds its time, on any thread of the process: lpg works on its
+//! own and tokio's threads (DECISION 1571 on rmp #113), so a sample of an
+//! overlapping run is shared and counted in each. Self = the leaf frame;
+//! inclusive = every distinct function of the stack.
+//!
+//! **Heap.** `heaptrack` timestamps are not on that clock, so the run
+//! places a marker allocation of a unique size at the start and at the end
+//! of every measured run (`ext::MARKER_BASE`); the recording's allocations
+//! between the two markers of a run belong to it. The recording is read
+//! in heaptrack's text format (`s` strings, `i` instruction pointers with
+//! module and frames, `t` trace nodes, `a` allocation infos, `+` and `-`
+//! events; all numbers hexadecimal, strings and instruction pointers and
+//! traces from 1), decompressed by `zstd` or `gzip`. A site is the
+//! innermost frame outside the allocator.
+//!
+//! **Off-CPU stacks** need `perf sched` or `perf trace` tracepoints, which
+//! need root unless `kernel.perf_event_paranoid` is -1 and tracefs is
+//! readable ([`off_cpu_status`]).
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+/// Functions or sites listed per task.
+pub const TOP_N: usize = 10;
+
+/// One measured run of the results file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Window {
+    /// Its run number.
+    pub run: u64,
+    /// Its task name.
+    pub name: String,
+    /// Start, `CLOCK_MONOTONIC` ns.
+    pub start: u64,
+    /// End, `CLOCK_MONOTONIC` ns.
+    pub end: u64,
+}
+
+/// The runs of a results file's `task_stat` lines.
+#[must_use]
+pub fn windows(lines: &[Value]) -> Vec<Window> {
+    let mut w: Vec<Window> = lines
+        .iter()
+        .filter(|l| l.get("type").and_then(Value::as_str) == Some("task_stat"))
+        .filter_map(|l| {
+            Some(Window {
+                run: l.get("run")?.as_u64()?,
+                name: l.get("name")?.as_str()?.to_owned(),
+                start: l.get("mono_start_ns")?.as_u64()?,
+                end: l.get("mono_end_ns")?.as_u64()?,
+            })
+        })
+        .filter(|w| w.end > w.start)
+        .collect();
+    w.sort_by_key(|x| x.start);
+    w
+}
+
+/// A CPU sample: its time and its frames, leaf first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sample {
+    /// `CLOCK_MONOTONIC` ns (µs resolution of `perf script`).
+    pub time_ns: u64,
+    /// Function names, the leaf first.
+    pub frames: Vec<String>,
+}
+
+/// Parses `SECONDS.FRACTION:` into nanoseconds.
+fn parse_time(tok: &str) -> Option<u64> {
+    let t = tok.strip_suffix(':')?;
+    let (s, f) = t.split_once('.')?;
+    let secs: u64 = s.parse().ok()?;
+    if f.is_empty() || f.len() > 9 || !f.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let frac: u64 = format!("{f:0<9}").parse().ok()?;
+    Some(secs * 1_000_000_000 + frac)
+}
+
+/// The function of a `perf script` stack line `addr sym+0xoff (dso)`.
+fn frame_name(line: &str) -> String {
+    let t = line.trim();
+    let rest = t.split_once(char::is_whitespace).map_or("", |x| x.1).trim();
+    let sym = match rest.rfind(" (") {
+        Some(i) => &rest[..i],
+        None => rest,
+    };
+    let sym = match sym.rfind("+0x") {
+        Some(i) => &sym[..i],
+        None => sym,
+    };
+    if sym.is_empty() || sym == "[unknown]" {
+        let dso = rest.rfind(" (").map_or("", |i| &rest[i + 2..]);
+        format!("[unknown] {}", dso.trim_end_matches(')'))
+    } else {
+        sym.to_owned()
+    }
+}
+
+/// Parses `perf script -F +pid,+tid,+time` output: a header line per
+/// sample (its time is the token `SECONDS.FRACTION:`), then indented stack
+/// lines, then a blank line. Pure.
+#[must_use]
+pub fn parse_perf_script(text: &str) -> Vec<Sample> {
+    let mut out = Vec::new();
+    let mut cur: Option<Sample> = None;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            if let Some(s) = cur.take() {
+                out.push(s);
+            }
+            continue;
+        }
+        if line.starts_with(char::is_whitespace) {
+            if let Some(s) = &mut cur {
+                s.frames.push(frame_name(line));
+            }
+            continue;
+        }
+        if let Some(s) = cur.take() {
+            out.push(s);
+        }
+        if let Some(t) = line.split_whitespace().find_map(parse_time) {
+            cur = Some(Sample {
+                time_ns: t,
+                frames: Vec::new(),
+            });
+        }
+    }
+    if let Some(s) = cur {
+        out.push(s);
+    }
+    out
+}
+
+/// Samples of one task: total, self and inclusive counts by function.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CpuTally {
+    /// Samples in the task's runs.
+    pub samples: u64,
+    /// Samples whose leaf is the function.
+    pub self_counts: BTreeMap<String, u64>,
+    /// Samples whose stack holds the function.
+    pub inclusive: BTreeMap<String, u64>,
+}
+
+/// Calls `f(window, item)` for every window holding each timed item,
+/// sweeping both in time order. `items` sorted by time; `w` by start.
+fn sweep<T>(items: &[(u64, T)], w: &[Window], mut f: impl FnMut(&Window, &T)) {
+    let mut next = 0;
+    let mut active: BinaryHeap<Reverse<(u64, usize)>> = BinaryHeap::new();
+    let mut live: Vec<usize> = Vec::new();
+    for (t, item) in items {
+        while next < w.len() && w[next].start <= *t {
+            active.push(Reverse((w[next].end, next)));
+            live.push(next);
+            next += 1;
+        }
+        while let Some(Reverse((end, i))) = active.peek().copied() {
+            if end < *t {
+                active.pop();
+                live.retain(|x| *x != i);
+            } else {
+                break;
+            }
+        }
+        for &i in &live {
+            f(&w[i], item);
+        }
+    }
+}
+
+/// The samples of every task name (module documentation). Pure.
+#[must_use]
+pub fn attribute_cpu(samples: &[Sample], w: &[Window]) -> BTreeMap<String, CpuTally> {
+    let mut items: Vec<(u64, &Sample)> = samples.iter().map(|s| (s.time_ns, s)).collect();
+    items.sort_by_key(|x| x.0);
+    let mut out: BTreeMap<String, CpuTally> = BTreeMap::new();
+    sweep(&items, w, |win, s| {
+        let t = out.entry(win.name.clone()).or_default();
+        t.samples += 1;
+        if let Some(leaf) = s.frames.first() {
+            *t.self_counts.entry(leaf.clone()).or_default() += 1;
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for f in &s.frames {
+            if seen.insert(f) {
+                *t.inclusive.entry(f.clone()).or_default() += 1;
+            }
+        }
+    });
+    out
+}
+
+/// Allocations of one task.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeapTally {
+    /// Allocations.
+    pub allocations: u64,
+    /// Bytes allocated.
+    pub bytes: u64,
+    /// Per site: allocations and bytes.
+    pub sites: BTreeMap<String, (u64, u64)>,
+}
+
+/// Whether a function is part of the allocator path, not a site.
+fn allocator_frame(f: &str) -> bool {
+    const P: [&str; 14] = [
+        "malloc",
+        "calloc",
+        "realloc",
+        "posix_memalign",
+        "aligned_alloc",
+        "alloc::",
+        "<alloc::",
+        "__rust_",
+        "__rdl_",
+        "mod_alloc",
+        "<mod_alloc",
+        "std::alloc",
+        "core::alloc",
+        "heaptrack",
+    ];
+    P.iter().any(|p| f.starts_with(p)) || f.contains("operator new")
+}
+
+fn hex(t: &str) -> Option<u64> {
+    u64::from_str_radix(t, 16).ok()
+}
+
+/// Parses a heaptrack text recording and attributes each allocation to the
+/// runs whose markers enclose it (module documentation). Pure.
+///
+/// # Errors
+///
+/// A malformed line.
+pub fn attribute_heap(
+    text: &str,
+    names: &BTreeMap<u64, String>,
+    marker_base: usize,
+) -> Result<BTreeMap<String, HeapTally>, String> {
+    let mut strings: Vec<String> = vec![String::new()];
+    // ip index → function name.
+    let mut ips: Vec<String> = vec![String::new()];
+    // trace index → (ip index, parent).
+    let mut traces: Vec<(usize, usize)> = vec![(0, 0)];
+    // info index → (size, trace).
+    let mut infos: Vec<(u64, usize)> = Vec::new();
+    let mut open: BTreeMap<u64, ()> = BTreeMap::new();
+    let mut site_of: BTreeMap<usize, String> = BTreeMap::new();
+    let mut out: BTreeMap<String, HeapTally> = BTreeMap::new();
+    let base = marker_base as u64;
+    let max_run = names.keys().max().copied().unwrap_or(0);
+    for (n, line) in text.lines().enumerate() {
+        let bad = || format!("heaptrack line {}: {line:?}", n + 1);
+        let mut it = line.splitn(3, ' ');
+        let tag = it.next().unwrap_or("");
+        match tag {
+            "s" => {
+                let _len = it.next();
+                strings.push(it.next().unwrap_or("").to_owned());
+            }
+            "i" => {
+                let toks: Vec<&str> = line.split(' ').collect();
+                // i ip module [function file line]...
+                let name = match toks.get(3).and_then(|t| hex(t)) {
+                    Some(fi) => strings
+                        .get(usize::try_from(fi).unwrap_or(0))
+                        .cloned()
+                        .unwrap_or_default(),
+                    None => {
+                        let m = toks
+                            .get(2)
+                            .and_then(|t| hex(t))
+                            .and_then(|m| strings.get(usize::try_from(m).unwrap_or(0)))
+                            .cloned()
+                            .unwrap_or_default();
+                        format!("0x{} ({m})", toks.get(1).unwrap_or(&""))
+                    }
+                };
+                ips.push(name);
+            }
+            "t" => {
+                let ip = it.next().and_then(hex).ok_or_else(bad)?;
+                let parent = it.next().and_then(hex).ok_or_else(bad)?;
+                traces.push((
+                    usize::try_from(ip).unwrap_or(0),
+                    usize::try_from(parent).unwrap_or(0),
+                ));
+            }
+            "a" => {
+                let size = it.next().and_then(hex).ok_or_else(bad)?;
+                let trace = it.next().and_then(hex).ok_or_else(bad)?;
+                infos.push((size, usize::try_from(trace).unwrap_or(0)));
+            }
+            "+" => {
+                let i =
+                    usize::try_from(it.next().and_then(hex).ok_or_else(bad)?).unwrap_or(usize::MAX);
+                let (size, trace) = *infos.get(i).ok_or_else(bad)?;
+                if size >= base && size < base + 2 * (max_run + 1) {
+                    let k = size - base;
+                    let run = k / 2;
+                    if names.contains_key(&run) {
+                        if k.is_multiple_of(2) {
+                            open.insert(run, ());
+                        } else {
+                            open.remove(&run);
+                        }
+                        continue;
+                    }
+                }
+                if open.is_empty() {
+                    continue;
+                }
+                let site = site_of
+                    .entry(trace)
+                    .or_insert_with(|| {
+                        let mut t = trace;
+                        let mut guard = 0;
+                        while t != 0 && guard < 256 {
+                            let (ip, parent) = traces.get(t).copied().unwrap_or((0, 0));
+                            let f = ips.get(ip).cloned().unwrap_or_default();
+                            if !f.is_empty() && !allocator_frame(&f) {
+                                return f;
+                            }
+                            t = parent;
+                            guard += 1;
+                        }
+                        "[allocator only]".to_owned()
+                    })
+                    .clone();
+                let mut seen = std::collections::BTreeSet::new();
+                for run in open.keys() {
+                    let Some(name) = names.get(run) else { continue };
+                    if !seen.insert(name) {
+                        continue;
+                    }
+                    let h = out.entry(name.clone()).or_default();
+                    h.allocations += 1;
+                    h.bytes += size;
+                    let e = h.sites.entry(site.clone()).or_default();
+                    e.0 += 1;
+                    e.1 += size;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn top(m: &BTreeMap<String, u64>, n: usize) -> Vec<(String, u64)> {
+    let mut v: Vec<(String, u64)> = m.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    v.truncate(n);
+    v
+}
+
+/// Whether off-CPU stacks can be recorded without root, or why not.
+///
+/// # Errors
+///
+/// The reason they cannot.
+pub fn off_cpu_status() -> Result<(), String> {
+    let p = std::fs::read_to_string("/proc/sys/kernel/perf_event_paranoid")
+        .map_err(|e| format!("read /proc/sys/kernel/perf_event_paranoid: {e}"))?;
+    let v: i32 = p
+        .trim()
+        .parse()
+        .map_err(|e| format!("perf_event_paranoid {p:?}: {e}"))?;
+    if v > -1 {
+        return Err(format!(
+            "perf sched and perf trace record the sched tracepoints, which \
+             kernel.perf_event_paranoid = {v} allows only to root (it needs -1)"
+        ));
+    }
+    if std::fs::read_dir("/sys/kernel/tracing").is_err() {
+        return Err("tracefs (/sys/kernel/tracing) is not readable without root".to_owned());
+    }
+    Ok(())
+}
+
+fn decompress(path: &Path) -> Result<String, String> {
+    let name = path.to_string_lossy();
+    let (tool, args): (&str, &[&str]) = if name.ends_with(".zst") {
+        ("zstd", &["-dc"])
+    } else if name.ends_with(".gz") {
+        ("gzip", &["-dc"])
+    } else {
+        return std::fs::read_to_string(path).map_err(|e| format!("read {name}: {e}"));
+    };
+    let program = crate::profile::require(tool)?;
+    let out = std::process::Command::new(program)
+        .args(args)
+        .arg(path)
+        .output()
+        .map_err(|e| format!("run {tool}: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("{tool} -dc {name} failed: {}", out.status));
+    }
+    String::from_utf8(out.stdout).map_err(|e| format!("{name}: {e}"))
+}
+
+/// After a profiled run: reads `dir/results.jsonl` and the profile, writes
+/// `dir/hotspots.json`, and returns the hot spot section and the
+/// opportunity list with each task's top 3 functions or sites.
+///
+/// # Errors
+///
+/// A missing or unreadable results file or profile.
+pub fn post_process(dir: &Path, heap: bool) -> Result<String, String> {
+    let lines = crate::results::read(&dir.join("results.jsonl"))?;
+    let w = windows(&lines);
+    let names: BTreeMap<u64, String> = w.iter().map(|x| (x.run, x.name.clone())).collect();
+    let mut out = String::new();
+    let mut tops: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let json = if heap {
+        let rec: PathBuf = std::fs::read_dir(dir)
+            .map_err(|e| format!("list {}: {e}", dir.display()))?
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("heaptrack."))
+            })
+            .ok_or_else(|| format!("no heaptrack recording in {}", dir.display()))?;
+        let text = decompress(&rec)?;
+        let tallies = attribute_heap(&text, &names, crate::ext::MARKER_BASE)?;
+        out.push_str(&format!(
+            "\n------------> Allocation sites per task (heaptrack, top {TOP_N} by bytes and by count; marker allocations at task boundaries excluded)\n"
+        ));
+        let mut tj = Vec::new();
+        for (task, h) in &tallies {
+            let by_bytes = top(
+                &h.sites.iter().map(|(k, v)| (k.clone(), v.1)).collect(),
+                TOP_N,
+            );
+            let by_count = top(
+                &h.sites.iter().map(|(k, v)| (k.clone(), v.0)).collect(),
+                TOP_N,
+            );
+            let _ = writeln!(
+                out,
+                "  {task}: {} allocations, {} B",
+                h.allocations, h.bytes
+            );
+            for (s, b) in &by_bytes {
+                let _ = writeln!(out, "    bytes {b:>14}  {s}");
+            }
+            for (s, c) in &by_count {
+                let _ = writeln!(out, "    count {c:>14}  {s}");
+            }
+            tops.insert(
+                task.clone(),
+                by_bytes
+                    .iter()
+                    .take(3)
+                    .map(|(s, b)| format!("{s} ({b} B)"))
+                    .collect(),
+            );
+            tj.push(
+                json!({ "task": task, "allocations": h.allocations, "bytes": h.bytes,
+                "by_bytes": by_bytes, "by_count": by_count }),
+            );
+        }
+        json!({ "type": "hotspots", "profiler": "heap", "tasks": tj })
+    } else {
+        let script = dir.join("perf.script");
+        let text = std::fs::read_to_string(&script)
+            .map_err(|e| format!("read {}: {e}", script.display()))?;
+        let samples = parse_perf_script(&text);
+        let tallies = attribute_cpu(&samples, &w);
+        out.push_str(&format!(
+            "\n------------> Functions per task (perf record -g, {} samples, top {TOP_N} by self and inclusive samples; process-wide: a sample of overlapping runs counts in each)\n",
+            samples.len()
+        ));
+        let mut tj = Vec::new();
+        for (task, t) in &tallies {
+            let s = top(&t.self_counts, TOP_N);
+            let i = top(&t.inclusive, TOP_N);
+            let _ = writeln!(out, "  {task}: {} samples", t.samples);
+            #[allow(clippy::cast_precision_loss)]
+            let pct = |c: u64| 100.0 * c as f64 / t.samples.max(1) as f64;
+            for (f, c) in &s {
+                let _ = writeln!(out, "    self      {:>5.1} %  {f}", pct(*c));
+            }
+            for (f, c) in &i {
+                let _ = writeln!(out, "    inclusive {:>5.1} %  {f}", pct(*c));
+            }
+            tops.insert(
+                task.clone(),
+                s.iter()
+                    .take(3)
+                    .map(|(f, c)| format!("{f} ({:.1} % self)", pct(*c)))
+                    .collect(),
+            );
+            tj.push(json!({ "task": task, "samples": t.samples, "self": s, "inclusive": i }));
+        }
+        json!({ "type": "hotspots", "profiler": "cpu", "samples": samples.len(), "tasks": tj })
+    };
+    let path = dir.join("hotspots.json");
+    std::fs::write(
+        &path,
+        serde_json::to_vec_pretty(&json).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("write {}: {e}", path.display()))?;
+    let opps: Vec<(String, u64, Vec<String>)> = lines
+        .iter()
+        .filter(|l| l.get("type").and_then(Value::as_str) == Some("attribution"))
+        .filter_map(|l| l.get("opportunities").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|o| {
+            Some((
+                o.get("task")?.as_str()?.to_owned(),
+                o.get("cost_ns")?.as_u64()?,
+                o.get("facts")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|f| f.as_str().map(str::to_owned))
+                    .collect(),
+            ))
+        })
+        .collect();
+    out.push_str(&super::render_opportunities(
+        &opps,
+        &|t| tops.get(t).cloned(),
+        "no sample or allocation fell in this task's runs",
+    ));
+    let _ = writeln!(out, "hot spots: {}", path.display());
+    Ok(out)
+}

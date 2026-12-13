@@ -19,6 +19,10 @@
 //! * By-round values are parsed eagerly and kept as text; each typed read
 //!   parses the current round's value. Lucene parses on first read and
 //!   fixes the type then.
+//! * A property line is a line whose text before its first `=` is a
+//!   property name; Lucene takes any line holding `=`. Task parameters
+//!   `key=value` inside the algorithm therefore never end the header (rmp
+//!   #124 DECISION).
 //! * Columns are ordered by property name, not by `HashMap` order, so two
 //!   runs print the same columns in the same order.
 //! * A header line that is neither blank, a `#`/`!` comment nor
@@ -93,6 +97,22 @@ fn by_round(value: &str) -> Option<ByRound> {
     (!column.is_empty() && values.len() >= 2).then_some(ByRound { column, values })
 }
 
+/// Whether `line` is a property line: its text before the first `=` is a
+/// property name (letters, digits, `_`, `.`, `-`, between blanks). Lucene
+/// takes any line holding `=` (`Config.java`), which works because its
+/// algorithms hold none; lpg's task parameters `key=value` (`SetLabel(
+/// label=L)`, `Algorithm(083, nodeLabels=A)`, rmp #119, #120) sit in the
+/// algorithm, after a `(`, so they never end the header (rmp #124
+/// DECISION).
+fn is_property_line(line: &str) -> bool {
+    line.split_once('=').is_some_and(|(k, _)| {
+        let k = k.trim();
+        !k.is_empty()
+            && k.chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    })
+}
+
 impl Config {
     /// Parses the text of an algorithm file, then applies `overrides`
     /// (`--set key=value`, in order).
@@ -104,7 +124,7 @@ impl Config {
         let lines: Vec<&str> = text.lines().collect();
         let last = lines
             .iter()
-            .rposition(|l| l.find('=').is_some_and(|i| i > 0))
+            .rposition(|l| is_property_line(l))
             .map_or(0, |i| i + 1);
         let mut props = Vec::new();
         for (i, raw) in lines[..last].iter().enumerate() {
@@ -198,6 +218,19 @@ impl Config {
     #[must_use]
     pub fn get_str(&self, name: &str) -> Option<&str> {
         self.value_in(name, self.round)
+    }
+
+    /// The value of `name` in `round` (rmp #193: the `concurrency` and
+    /// source size of each round).
+    #[must_use]
+    pub fn get_str_in(&self, name: &str, round: usize) -> Option<&str> {
+        self.value_in(name, round)
+    }
+
+    /// Whether `name` is a by-round property.
+    #[must_use]
+    pub fn is_by_round(&self, name: &str) -> bool {
+        self.by_round.contains_key(name)
     }
 
     fn value_in(&self, name: &str, round: usize) -> Option<&str> {

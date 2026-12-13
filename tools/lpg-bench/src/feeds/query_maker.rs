@@ -7,7 +7,10 @@
 //! and lines starting with `#` are skipped; a `#` inside a GQL string
 //! literal is kept. The GQL is a template whose `$name` placeholders are
 //! GQL parameters, bound per execution. Task files hold templates only;
-//! parameter values stay in the dataset cache.
+//! parameter values stay in the dataset cache. A comment of the form
+//! `# expected: rows=<n>` or `# expected: <checksum>` gives the entry's
+//! expected result, checked for every parameter row of the entry (TS-30
+//! Correctness; rmp #120).
 //!
 //! Selection and order follow luceneutil's `LocalTaskSource` (`:53,
 //! 97-115`): the entries, each template expanded with every parameter row
@@ -54,6 +57,8 @@ pub struct Entry {
     pub gql: String,
     /// The file line.
     pub line: usize,
+    /// The expected result (`# expected: …`), if any.
+    pub expected: Option<String>,
 }
 
 /// A query to run.
@@ -67,6 +72,8 @@ pub struct Query {
     pub params: Parameters,
     /// The task-file line of its template.
     pub line: usize,
+    /// The expected result of its entry, if any.
+    pub expected: Option<String>,
 }
 
 /// The text of `line` up to its first `#` outside a quoted GQL literal
@@ -98,6 +105,12 @@ pub fn parse_tasks(text: &str) -> Result<Vec<Entry>, String> {
             continue;
         }
         let body = strip_comment(line).trim();
+        let expected = line[body.len()..]
+            .trim()
+            .strip_prefix('#')
+            .and_then(|c| c.trim().strip_prefix("expected:"))
+            .map(|e| e.trim().to_owned())
+            .filter(|e| !e.is_empty());
         let (cat, gql) = body
             .split_once(':')
             .ok_or_else(|| format!("line {}: expected `Category: <GQL>`", i + 1))?;
@@ -115,6 +128,7 @@ pub fn parse_tasks(text: &str) -> Result<Vec<Entry>, String> {
             category: cat.to_owned(),
             gql: gql.to_owned(),
             line: i + 1,
+            expected,
         });
     }
     Ok(out)
@@ -331,6 +345,7 @@ impl QueryMaker {
                     gql: e.gql.clone(),
                     params: p.clone(),
                     line: e.line,
+                    expected: e.expected.clone(),
                 });
             }
         }

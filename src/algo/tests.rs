@@ -1012,11 +1012,11 @@ fn write_mode_and_signatures() {
 fn lab_zipf_projection_memory() {
     current(async {
         let files = tempfile::tempdir().unwrap();
-        let g = crate::lab::generator::power_law(11, 20_000, 200_000, true, true);
-        crate::lab::generator::write_oracle(files.path(), &g);
+        let g = crate::test_support::generator::power_law(11, 20_000, 200_000, true, true);
+        crate::test_support::generator::write_oracle(files.path(), &g);
         let cap: u64 = 64 << 20;
         let (_d, db, s) = new_db(cap).await;
-        crate::lab::generator::load_oracle(&s, files.path()).await;
+        crate::test_support::generator::load_oracle(&s, files.path()).await;
         let engine = db.engine_handle();
         let before = engine.accountant().peak();
         let probe = project(&db, &s, Spec::default(), Orientation::Natural).await;
@@ -1091,9 +1091,9 @@ async fn fails(t: &crate::Transaction, gql: &str, params: Parameters) -> Error {
 /// `s`'s database by the fast load.
 async fn load_lab(s: &Session, seed: u64, n: usize, m: usize) {
     let files = tempfile::tempdir().expect("a directory for the CSV files");
-    let g = crate::lab::generator::power_law(seed, n, m, false, true);
-    crate::lab::generator::write_oracle(files.path(), &g);
-    crate::lab::generator::load_oracle(s, files.path()).await;
+    let g = crate::test_support::generator::power_law(seed, n, m, false, true);
+    crate::test_support::generator::write_oracle(files.path(), &g);
+    crate::test_support::generator::load_oracle(s, files.path()).await;
 }
 
 /// A seeded random multigraph in `s` (rmp #93 acceptance): `n` nodes with

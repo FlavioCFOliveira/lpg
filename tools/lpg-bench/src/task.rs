@@ -194,6 +194,10 @@ impl Registry {
         let mut r = Registry::empty();
         crate::control::register(&mut r);
         crate::report::register(&mut r);
+        crate::tasks::register(&mut r);
+        crate::cache::register(&mut r);
+        crate::micro::register(&mut r);
+        crate::workloads::register(&mut r);
         r
     }
 

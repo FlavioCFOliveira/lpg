@@ -47,7 +47,7 @@ use super::{COPY_BUFFER, copy_range, create_or_truncate};
 use crate::obs::MetricsSink;
 use crate::storage::control::{self, ControlSlots, SLOT_SIZE};
 use crate::storage::engine::{
-    BACKUP_END, CONTROL, Engine, FORMAT_VERSION, LOCK, data_name, encode_backup_end,
+    BACKUP_END, CONTROL, Engine, FORMAT_VERSION, LOCK, Tuning, data_name, encode_backup_end,
     file_set_generation,
 };
 use crate::storage::error::{Error, Result};
@@ -110,6 +110,30 @@ pub(crate) fn restore(
     storage: Arc<dyn Storage>,
     memory_cap: u64,
     sink: Arc<dyn MetricsSink>,
+) -> Result<Engine> {
+    restore_tuned(
+        artefact,
+        target,
+        storage,
+        memory_cap,
+        sink,
+        Tuning::default(),
+    )
+}
+
+/// [`restore`] that opens the result with the checkpoint triggers
+/// `tuning` ([`Engine::open_tuned`]) instead of the defaults.
+///
+/// # Errors
+///
+/// As [`restore`].
+pub(crate) fn restore_tuned(
+    artefact: &Path,
+    target: &Path,
+    storage: Arc<dyn Storage>,
+    memory_cap: u64,
+    sink: Arc<dyn MetricsSink>,
+    tuning: Tuning,
 ) -> Result<Engine> {
     let s = &*storage;
     // Step 1.
@@ -264,7 +288,7 @@ pub(crate) fn restore(
     ControlSlots::create_single(s, target, &restored, sequence)?;
     // Step 6. The lock is released for open, which takes it again.
     drop(lock);
-    Engine::open(target, storage, memory_cap, sink)
+    Engine::open_tuned(target, storage, memory_cap, sink, tuning)
 }
 
 #[cfg(test)]

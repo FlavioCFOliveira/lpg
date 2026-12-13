@@ -1,0 +1,886 @@
+//! Hot spot attribution (TS-30 Benchmark framework, Hot spot attribution;
+//! rmp #193): per named task, whether it is CPU-bound, waiting,
+//! allocating, reading from disk or not scaling, in which phase and in
+//! which functions; then the opportunity list. The framework only
+//! measures and attributes: every figure is printed with its formula, an
+//! unavailable one with its reason (Reporting honesty, rule 3), and the
+//! opportunity list states facts only, no fix.
+//!
+//! | Figure | Formula |
+//! |---|---|
+//! | Cores used | process CPU (user + system, `getrusage`) / elapsed |
+//! | Off-CPU share | 1 − CPU / Σ(elapsed × threads); *threads* the framework threads running the task (1 for a task, the clones of a parallel sequence); lpg's own threads add CPU, so it can fall below 0, printed as computed |
+//! | Per record | ns, instructions, cycles, cache misses, branch misses, bytes allocated, allocations, `read_bytes`, `Storage` operations, each / records |
+//! | IPC | instructions / cycles |
+//! | Speedup S(*p*) | T(1) / T(*p*), T the mean elapsed per run in the rounds of `concurrency` = *p* |
+//! | Efficiency | S(*p*) / *p* |
+//! | Karp–Flatt serial fraction | *e* = (1/S − 1/*p*) / (1 − 1/*p*), *p* > 1 (Karp and Flatt, CACM 33(5):539–543, 1990; the paper was not read, the formula is rmp #193's) |
+//! | Growth exponent | least-squares slope of ln T (and ln peak bytes) against ln *n*, *n* the graph's elements (nodes + edges of `graph.source`) of each round, with the slope's standard error |
+//!
+//! The dominant cause of a task is the larger of its on-CPU and off-CPU
+//! shares (Brendan Gregg's USE method: utilisation first, then
+//! saturation and errors; off-CPU analysis), with the figures that
+//! describe it: IPC and cache misses for on-CPU time, voluntary context
+//! switches, disk reads and the cache verdict for off-CPU time. Hot spots
+//! (`--profile cpu|heap`) come from [`hot`].
+
+pub mod hot;
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use serde_json::{Value, json};
+
+use crate::cache::{Diagnosis, Thresholds, diagnose_stats};
+use crate::probes::metrics::MetricDelta;
+use crate::run::PerfRunData;
+use crate::stats::{Outcome, TaskStats, Welford};
+
+/// Cores used: process CPU over elapsed time. Pure.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn cores_used(cpu_us: i64, elapsed_ns: u64) -> Option<f64> {
+    (elapsed_ns > 0).then(|| cpu_us as f64 * 1e3 / elapsed_ns as f64)
+}
+
+/// Off-CPU share: 1 − CPU / thread time, unclamped. Pure.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn off_cpu_share(cpu_us: i64, thread_ns: u64) -> Option<f64> {
+    (thread_ns > 0).then(|| 1.0 - cpu_us as f64 * 1e3 / thread_ns as f64)
+}
+
+/// `x / records`. Pure.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn per_record(x: f64, records: u64) -> Option<f64> {
+    (records > 0).then(|| x / records as f64)
+}
+
+/// Speedup T(1) / T(p). Pure.
+#[must_use]
+pub fn speedup(t1: f64, tp: f64) -> Option<f64> {
+    (tp > 0.0).then(|| t1 / tp)
+}
+
+/// The Karp–Flatt serial fraction of speedup `s` on `p` processors. Pure.
+#[must_use]
+pub fn karp_flatt(s: f64, p: f64) -> Option<f64> {
+    (p > 1.0 && s > 0.0).then(|| (1.0 / s - 1.0 / p) / (1.0 - 1.0 / p))
+}
+
+/// A least-squares line through log–log points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fit {
+    /// The slope: the growth exponent.
+    pub slope: f64,
+    /// The intercept.
+    pub intercept: f64,
+    /// The slope's standard error; `None` below three points.
+    pub se: Option<f64>,
+    /// Points.
+    pub n: usize,
+}
+
+/// The least-squares fit of ln y against ln x over `points` with x, y > 0;
+/// `None` below two distinct x. Pure.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn fit_loglog(points: &[(f64, f64)]) -> Option<Fit> {
+    let pts: Vec<(f64, f64)> = points
+        .iter()
+        .filter(|(x, y)| *x > 0.0 && *y > 0.0)
+        .map(|(x, y)| (x.ln(), y.ln()))
+        .collect();
+    let n = pts.len();
+    if n < 2 {
+        return None;
+    }
+    let nf = n as f64;
+    let mx = pts.iter().map(|p| p.0).sum::<f64>() / nf;
+    let my = pts.iter().map(|p| p.1).sum::<f64>() / nf;
+    let sxx: f64 = pts.iter().map(|p| (p.0 - mx).powi(2)).sum();
+    if sxx == 0.0 {
+        return None;
+    }
+    let sxy: f64 = pts.iter().map(|p| (p.0 - mx) * (p.1 - my)).sum();
+    let slope = sxy / sxx;
+    let intercept = my - slope * mx;
+    let se = (n >= 3).then(|| {
+        let ssr: f64 = pts
+            .iter()
+            .map(|p| (p.1 - (intercept + slope * p.0)).powi(2))
+            .sum();
+        (ssr / (nf - 2.0) / sxx).sqrt()
+    });
+    Some(Fit {
+        slope,
+        intercept,
+        se,
+        n,
+    })
+}
+
+/// The framework threads that ran `s`: the distinct child thread paths
+/// (`<path>.<exec>.<i>` of a parallel sequence, `<path>.b<k>.<n>` of a
+/// background task) among the runs inside its interval, or 1. Pure.
+#[must_use]
+pub fn threads_of(s: &TaskStats, all: &[TaskStats]) -> u64 {
+    let prefix = format!("{}.", s.thread);
+    let mut set = std::collections::BTreeSet::new();
+    for o in all {
+        if o.mono_start_ns >= s.mono_start_ns
+            && o.mono_end_ns <= s.mono_end_ns
+            && let Some(rest) = o.thread.strip_prefix(&prefix)
+        {
+            let mut parts = rest.split('.');
+            if let (Some(a), Some(b)) = (parts.next(), parts.next()) {
+                set.insert(format!("{a}.{b}"));
+            }
+        }
+    }
+    (set.len() as u64).max(1)
+}
+
+/// For each run of `stats` (in start order): its framework threads, as
+/// [`threads_of`], and whether it is a sequence (a run of greater depth
+/// starts inside it on its thread, or it ran several threads). Each child
+/// thread path is looked up by its parent path, so the cost is
+/// O(*n* log *n*), not O(*n*²). Pure.
+#[must_use]
+pub fn structure(stats: &[TaskStats]) -> Vec<(u64, bool)> {
+    // Parent thread path → (start, end, child thread id), by start.
+    let mut kids: BTreeMap<&str, Vec<(u64, u64, &str)>> = BTreeMap::new();
+    for o in stats {
+        let segs: Vec<&str> = o.thread.rsplitn(3, '.').collect();
+        if segs.len() == 3 {
+            let parent = segs[2];
+            let id = &o.thread[parent.len() + 1..];
+            kids.entry(parent)
+                .or_default()
+                .push((o.mono_start_ns, o.mono_end_ns, id));
+        }
+    }
+    for v in kids.values_mut() {
+        v.sort_unstable();
+    }
+    // Next run on the same thread, in start order.
+    let mut next_on: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut next = vec![None; stats.len()];
+    for (i, o) in stats.iter().enumerate().rev() {
+        next[i] = next_on.get(o.thread.as_str()).copied();
+        next_on.insert(&o.thread, i);
+    }
+    stats
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let threads = kids.get(s.thread.as_str()).map_or(1, |v| {
+                let lo = v.partition_point(|k| k.0 < s.mono_start_ns);
+                let set: std::collections::BTreeSet<&str> = v[lo..]
+                    .iter()
+                    .take_while(|k| k.0 <= s.mono_end_ns)
+                    .filter(|k| k.1 <= s.mono_end_ns)
+                    .map(|k| k.2)
+                    .collect();
+                (set.len() as u64).max(1)
+            });
+            let child = next[i].is_some_and(|j| {
+                let o = &stats[j];
+                o.depth > s.depth
+                    && o.mono_start_ns >= s.mono_start_ns
+                    && o.mono_end_ns <= s.mono_end_ns
+            });
+            (threads, threads > 1 || child)
+        })
+        .collect()
+}
+
+fn hist_value(m: &BTreeMap<String, MetricDelta>, name: &str) -> Result<Option<u64>, String> {
+    match m.get(name) {
+        None => Ok(None),
+        Some(MetricDelta::Histogram { count: 1, p50, .. }) => Ok(Some(*p50)),
+        Some(MetricDelta::Histogram { count, .. }) => Err(format!(
+            "{count} samples of {name} in one run: the metric delta keeps no sum"
+        )),
+        Some(_) => Err(format!("{name} is not a histogram")),
+    }
+}
+
+/// The panel of one task name.
+#[derive(Debug, Clone)]
+pub struct Panel {
+    /// The task name.
+    pub name: String,
+    /// Whether it is a sequence.
+    pub sequence: bool,
+    /// The aggregate of its completed runs.
+    pub stats: Option<TaskStats>,
+    /// Σ elapsed × threads, ns.
+    pub thread_ns: u64,
+    /// The extras of its runs, summed.
+    pub extras: crate::ext::Extras,
+    /// Runs whose extras were recorded.
+    pub extras_runs: u64,
+    /// Failed, refused and timed-out runs: run, outcome, message.
+    pub failures: Vec<(u64, String, String)>,
+    /// The cache diagnosis.
+    pub cache: Option<Diagnosis>,
+    /// Phase lines.
+    pub phases: Vec<String>,
+    /// Scaling points: p, T(p) Welford.
+    pub scaling: Vec<(f64, Welford)>,
+    /// Growth points: n, mean elapsed, mean peak bytes.
+    pub growth: Vec<(f64, f64, Option<f64>)>,
+}
+
+fn welford_text(w: &Welford) -> String {
+    let sd = w
+        .sd()
+        .map_or_else(|| "n/a".to_owned(), |s| format!("{:.3}", s / 1e6));
+    let cv = w
+        .cv_pct()
+        .map_or_else(|| "n/a".to_owned(), |c| format!("{c:.1}"));
+    format!("{:.3} ± {sd} ms (n {}, cv {cv} %)", w.mean / 1e6, w.n)
+}
+
+/// The panels of every task name of the runs since the last `ClearStats`,
+/// in order of first appearance.
+#[must_use]
+pub fn panels(run: &PerfRunData) -> Vec<Panel> {
+    let stats = run.points().task_stats();
+    let extras = run.ext().runs();
+    let t = Thresholds::from_config(&run.config()).ok();
+    let mut out: Vec<Panel> = Vec::new();
+    let mut by_round: BTreeMap<(String, usize), Welford> = BTreeMap::new();
+    let mut peak_by_round: BTreeMap<(String, usize), (u64, u64)> = BTreeMap::new();
+    let mut phase_err: BTreeMap<String, String> = BTreeMap::new();
+    let mut alg_phase: BTreeMap<String, [u64; 4]> = BTreeMap::new();
+    let shape = structure(&stats);
+    for (idx, s) in stats.iter().enumerate() {
+        let i = match out.iter().position(|p| p.name == s.name) {
+            Some(i) => i,
+            None => {
+                out.push(Panel {
+                    name: s.name.clone(),
+                    sequence: false,
+                    stats: None,
+                    thread_ns: 0,
+                    extras: crate::ext::Extras::default(),
+                    extras_runs: 0,
+                    failures: Vec::new(),
+                    cache: None,
+                    phases: Vec::new(),
+                    scaling: Vec::new(),
+                    growth: Vec::new(),
+                });
+                out.len() - 1
+            }
+        };
+        let p = &mut out[i];
+        if s.outcome != Outcome::Ok {
+            p.failures.push((
+                s.run_num,
+                s.outcome.kind().to_owned(),
+                s.outcome.message().unwrap_or("").to_owned(),
+            ));
+            continue;
+        }
+        let (threads, sequence) = shape[idx];
+        p.sequence |= sequence;
+        p.thread_ns += s.elapsed_ns * threads;
+        match &mut p.stats {
+            Some(a) => a.add(s),
+            None => p.stats = Some(s.clone()),
+        }
+        if let Some(e) = extras.get(&s.run_num) {
+            p.extras.add(&e.extras);
+            p.extras_runs += 1;
+        }
+        if let Some(r) = s.round {
+            by_round
+                .entry((s.name.clone(), r))
+                .or_default()
+                .merge(&s.elapsed);
+            if let Ok(a) = &s.resources.alloc
+                && a.peak_available
+            {
+                let e = peak_by_round.entry((s.name.clone(), r)).or_default();
+                e.0 += a.peak_bytes;
+                e.1 += 1;
+            }
+        }
+        // Algorithm phases of a CALL, from lpg's metrics.
+        let m = &s.resources.metrics;
+        let names = [
+            "algorithm.projection.duration",
+            "algorithm.projection.peak_bytes",
+            "algorithm.compute.duration",
+            "algorithm.compute.peak_bytes",
+        ];
+        for (j, n) in names.iter().enumerate() {
+            match hist_value(m, n) {
+                Ok(Some(v)) => alg_phase.entry(s.name.clone()).or_default()[j] += v,
+                Ok(None) => {}
+                Err(e) => {
+                    phase_err.entry(s.name.clone()).or_insert(e);
+                }
+            }
+        }
+    }
+    for p in &mut out {
+        let Some(s) = &p.stats else { continue };
+        if let Some(t) = &t {
+            p.cache = Some(diagnose_stats(s, t));
+        }
+        let runs = s.num_runs.max(1);
+        #[allow(clippy::cast_precision_loss)]
+        let per_run = |x: f64| x / runs as f64;
+        let f = &p.extras.figures;
+        if let Some(ns) = f.get("profile.time_ns") {
+            #[allow(clippy::cast_precision_loss)]
+            let outside = s.elapsed_ns as f64 - ns;
+            p.phases.push(format!(
+                "query execute (Σ operator time_ns of PROFILE) {:.3} ms per run; outside the \
+                 operators (parse, bind, plan, API) {:.3} ms per run = elapsed − operator time",
+                per_run(*ns) / 1e6,
+                per_run(outside) / 1e6
+            ));
+        }
+        if let Some(ns) = f.get("phase.projection_ns") {
+            let computes = f.get("phase.computes").copied().unwrap_or(0.0);
+            let cns = f.get("phase.compute_ns").copied().unwrap_or(0.0);
+            p.phases.push(format!(
+                "algorithm projection {:.3} ms per run (peak {:.0} B); compute {} per computation \
+                 (peak {:.0} B per run), {computes} computations (lpg::bench::algo Phase)",
+                per_run(*ns) / 1e6,
+                per_run(f.get("phase.projection_peak_bytes").copied().unwrap_or(0.0)),
+                if computes > 0.0 {
+                    format!("{:.3} ms", cns / computes / 1e6)
+                } else {
+                    "n/a (no computation)".to_owned()
+                },
+                per_run(f.get("phase.compute_peak_bytes").copied().unwrap_or(0.0)),
+            ));
+        }
+        if let Some(e) = phase_err.get(&p.name) {
+            p.phases.push(format!(
+                "algorithm phases from the metrics: unavailable: {e}"
+            ));
+        } else if let Some(v) = alg_phase.get(&p.name) {
+            #[allow(clippy::cast_precision_loss)]
+            p.phases.push(format!(
+                "algorithm projection {:.3} ms per run (peak {:.0} B per run), compute {:.3} ms \
+                 per run (peak {:.0} B per run) (metrics algorithm.projection.* and \
+                 algorithm.compute.*)",
+                per_run(v[0] as f64) / 1e6,
+                per_run(v[1] as f64),
+                per_run(v[2] as f64) / 1e6,
+                per_run(v[3] as f64)
+            ));
+        }
+        // Scaling over the rounds' `concurrency`.
+        let cfg = run.config();
+        let mut by_p: BTreeMap<u64, Welford> = BTreeMap::new();
+        let mut sizes: Vec<(f64, f64, Option<f64>)> = Vec::new();
+        for ((name, r), w) in &by_round {
+            if *name != p.name {
+                continue;
+            }
+            if let Some(c) = cfg
+                .get_str_in("concurrency", *r)
+                .and_then(|v| v.trim().parse::<u64>().ok())
+            {
+                by_p.entry(c).or_default().merge(w);
+            }
+            growth_point(
+                &mut sizes,
+                run,
+                &cfg,
+                *r,
+                w,
+                peak_by_round.get(&(name.clone(), *r)),
+            );
+        }
+        p.scaling = by_p
+            .into_iter()
+            .map(|(c, w)| {
+                #[allow(clippy::cast_precision_loss)]
+                (c as f64, w)
+            })
+            .collect();
+        p.growth = sizes;
+    }
+    out
+}
+
+/// Adds the growth point of round `r` (helper of [`panels`]).
+fn growth_point(
+    sizes: &mut Vec<(f64, f64, Option<f64>)>,
+    run: &PerfRunData,
+    cfg: &crate::config::Config,
+    r: usize,
+    w: &Welford,
+    peak: Option<&(u64, u64)>,
+) {
+    // Only rounds where the source's size is a by-round property count:
+    // a source fixed for the whole run gives one size.
+    let by_round = ["graph.source", "synthetic.nodes", "synthetic.edges"]
+        .iter()
+        .any(|k| cfg.is_by_round(k));
+    if !by_round {
+        return;
+    }
+    let src = cfg.get_str_in("graph.source", r).map(str::to_owned);
+    let size = if src.as_deref() == Some("synthetic") {
+        let n: Option<f64> = cfg
+            .get_str_in("synthetic.nodes", r)
+            .and_then(|v| v.parse().ok());
+        let e: Option<f64> = cfg
+            .get_str_in("synthetic.edges", r)
+            .and_then(|v| v.parse().ok());
+        n.zip(e).map(|(n, e)| n + e)
+    } else {
+        src.and_then(|s| {
+            crate::feeds::graph_source::GraphSource::open(run.datasets_dir(), &s)
+                .ok()
+                .map(|g| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let x = (g.nodes + g.edges) as f64;
+                    x
+                })
+        })
+    };
+    if let Some(n) = size {
+        #[allow(clippy::cast_precision_loss)]
+        let pk = peak.map(|(b, c)| *b as f64 / (*c).max(1) as f64);
+        sizes.push((n, w.mean, pk));
+    }
+}
+
+fn fmt_opt(x: Option<f64>, digits: usize) -> String {
+    x.map_or_else(|| "n/a".to_owned(), |v| format!("{v:.digits$}"))
+}
+
+/// The panel's per-record figures: name, value.
+fn per_record_figures(s: &TaskStats) -> Vec<(&'static str, Result<f64, String>)> {
+    let rec = s.records;
+    let pr = |x: f64| per_record(x, rec).ok_or_else(|| "0 records".to_owned());
+    let mut v: Vec<(&'static str, Result<f64, String>)> = Vec::new();
+    #[allow(clippy::cast_precision_loss)]
+    {
+        v.push(("ns", pr(s.elapsed_ns as f64)));
+        match &s.resources.hw {
+            Ok(h) => {
+                for (i, (n, _)) in crate::probes::hw::EVENTS.iter().enumerate() {
+                    v.push((n, pr(h.values[i].count as f64)));
+                }
+            }
+            Err(e) => v.push(("hardware counters", Err(e.clone()))),
+        }
+        match &s.resources.alloc {
+            Ok(a) => {
+                v.push(("bytes allocated", pr(a.bytes as f64)));
+                v.push(("allocations", pr(a.count as f64)));
+            }
+            Err(e) => v.push(("allocations", Err(e.clone()))),
+        }
+        match &s.resources.io {
+            Ok(i) => v.push(("read_bytes", pr(i.read_bytes as f64))),
+            Err(e) => v.push(("read_bytes", Err(e.clone()))),
+        }
+        match &s.resources.storage {
+            Ok(c) => v.push(("Storage operations", pr(c.operations() as f64))),
+            Err(e) => v.push(("Storage operations", Err(e.clone()))),
+        }
+    }
+    v
+}
+
+fn ipc(s: &TaskStats) -> Result<f64, String> {
+    let h = s.resources.hw.as_ref().map_err(Clone::clone)?;
+    let (cyc, ins) = (h.values[0].count, h.values[1].count);
+    crate::cache::ratio(ins, cyc).ok_or_else(|| "0 cycles".to_owned())
+}
+
+/// One entry of the opportunity list.
+#[derive(Debug, Clone)]
+pub struct Opportunity {
+    /// The task name.
+    pub task: String,
+    /// Its total elapsed time, ns.
+    pub cost_ns: u64,
+    /// The text lines (facts and figures).
+    pub lines: Vec<String>,
+}
+
+/// The dominant cause and its figures (module documentation). Pure on
+/// the panel.
+#[must_use]
+pub fn dominant(p: &Panel) -> String {
+    let Some(s) = &p.stats else {
+        return "no completed run".to_owned();
+    };
+    let cpu = s.resources.cpu.as_ref().ok().map(|c| c.user_us + c.sys_us);
+    let off = cpu.and_then(|c| off_cpu_share(c, p.thread_ns));
+    let cores = cpu.and_then(|c| cores_used(c, s.elapsed_ns));
+    let Some(off) = off else {
+        return format!(
+            "unavailable: {}",
+            s.resources
+                .cpu
+                .as_ref()
+                .err()
+                .cloned()
+                .unwrap_or_else(|| "0 elapsed".into())
+        );
+    };
+    if off > 0.5 {
+        let vcsw = s.resources.cpu.as_ref().map_or(0, |c| c.nvcsw);
+        let (rb, rc) = s
+            .resources
+            .io
+            .as_ref()
+            .map_or((0, 0), |i| (i.read_bytes, i.rchar));
+        let cache = p
+            .cache
+            .as_ref()
+            .map(|d| match &d.verdict {
+                Ok(v) => v.name().to_owned(),
+                Err(e) => format!("n/a ({e})"),
+            })
+            .unwrap_or_else(|| "n/a".into());
+        format!(
+            "off-CPU {:.0} % of the framework threads' time: {vcsw} voluntary context switches, \
+             read_bytes {rb} of rchar {rc}, cache {cache}",
+            100.0 * off
+        )
+    } else {
+        let ipc_t = ipc(s).map_or_else(|e| format!("n/a ({e})"), |v| format!("{v:.2}"));
+        let miss = s
+            .resources
+            .hw
+            .as_ref()
+            .ok()
+            .and_then(|h| crate::cache::ratio(h.values[3].count * 1000, h.values[1].count));
+        format!(
+            "on-CPU {:.0} % of the framework threads' time{} (cores used {}): IPC {ipc_t}, {} \
+             cache misses per 1 000 instructions",
+            100.0 * (1.0 - off),
+            if off < 0.0 {
+                ", above 100 %: lpg's own threads ran in parallel"
+            } else {
+                ""
+            },
+            fmt_opt(cores, 2),
+            fmt_opt(miss, 2)
+        )
+    }
+}
+
+/// The attribution section of the end-of-run report, its JSON, and the
+/// opportunity list (module documentation).
+#[must_use]
+pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
+    let panels = panels(run);
+    let mut out = String::from("\n------------> Hot spot attribution (rmp #193)\n");
+    out.push_str(
+        "formulas: cores used = CPU / elapsed; off-CPU share = 1 − CPU / Σ(elapsed × threads), \
+         unclamped; per record = figure / records; IPC = instructions / cycles; S(p) = T(1) / \
+         T(p); efficiency = S / p; Karp–Flatt e = (1/S − 1/p) / (1 − 1/p); growth = slope of ln \
+         T against ln n (least squares, ± standard error). CPU is process-wide (DECISION 1571).\n",
+    );
+    let mut tasks = Vec::new();
+    let mut opps = Vec::new();
+    let total: u64 = panels
+        .iter()
+        .filter(|p| !p.sequence)
+        .filter_map(|p| p.stats.as_ref().map(|s| s.elapsed_ns))
+        .sum();
+    for p in &panels {
+        let _ = writeln!(
+            out,
+            "  {}{}:",
+            p.name,
+            if p.sequence { " (sequence)" } else { "" }
+        );
+        let mut j = serde_json::Map::new();
+        j.insert("task".into(), json!(p.name));
+        j.insert("sequence".into(), json!(p.sequence));
+        if let Some(s) = &p.stats {
+            let cpu = s.resources.cpu.as_ref().ok().map(|c| c.user_us + c.sys_us);
+            let cores = cpu.and_then(|c| cores_used(c, s.elapsed_ns));
+            let off = cpu.and_then(|c| off_cpu_share(c, p.thread_ns));
+            let vcsw = s.resources.cpu.as_ref().ok().map(|c| c.nvcsw);
+            let _ = writeln!(
+                out,
+                "    elapsed per run {}; records {}; cores used {}; off-CPU share {} (voluntary \
+                 context switches {}){}",
+                welford_text(&s.elapsed),
+                s.records,
+                fmt_opt(cores, 3),
+                fmt_opt(off, 3),
+                vcsw.map_or_else(|| "n/a".into(), |v| v.to_string()),
+                if s.shared {
+                    "; shared with concurrent tasks"
+                } else {
+                    ""
+                }
+            );
+            let mut pr_line = Vec::new();
+            let mut prj = serde_json::Map::new();
+            for (n, v) in per_record_figures(s) {
+                match v {
+                    Ok(x) => {
+                        pr_line.push(format!("{n} {x:.2}"));
+                        prj.insert(n.into(), json!(x));
+                    }
+                    Err(e) => {
+                        pr_line.push(format!("{n} n/a ({e})"));
+                        prj.insert(n.into(), json!({ "unavailable": e }));
+                    }
+                }
+            }
+            let ipc_v = ipc(s);
+            let _ = writeln!(
+                out,
+                "    per record: {}; IPC {}",
+                pr_line.join(", "),
+                ipc_v
+                    .as_ref()
+                    .map_or_else(|e| format!("n/a ({e})"), |v| format!("{v:.2}"))
+            );
+            for ph in &p.phases {
+                let _ = writeln!(out, "    phase: {ph}");
+            }
+            if let Some(d) = &p.cache {
+                let _ = writeln!(
+                    out,
+                    "    cache: {}",
+                    match &d.verdict {
+                        Ok(v) => format!("{} [rule: {}]", v.name(), d.rule),
+                        Err(e) => format!("n/a: {e}"),
+                    }
+                );
+            }
+            let mut sc = Vec::new();
+            if let Some((_, t1)) = p.scaling.iter().find(|(c, _)| *c == 1.0) {
+                for (c, w) in &p.scaling {
+                    let s_p = speedup(t1.mean, w.mean);
+                    let eff = s_p.map(|s| s / c);
+                    let e = s_p.and_then(|s| karp_flatt(s, *c));
+                    let _ = writeln!(
+                        out,
+                        "    scaling p {c}: T {}; S {}; efficiency {}; Karp–Flatt e {}",
+                        welford_text(w),
+                        fmt_opt(s_p, 3),
+                        fmt_opt(eff, 3),
+                        fmt_opt(e, 3)
+                    );
+                    sc.push(
+                        json!({ "p": c, "t_mean_ns": w.mean, "t_sd_ns": w.sd(), "n": w.n,
+                        "speedup": s_p, "efficiency": eff, "karp_flatt": e }),
+                    );
+                }
+            } else if !p.scaling.is_empty() {
+                out.push_str("    scaling: unavailable: no round with concurrency = 1 (T(1))\n");
+            }
+            let fit_t = fit_loglog(&p.growth.iter().map(|g| (g.0, g.1)).collect::<Vec<_>>());
+            let fit_m = fit_loglog(
+                &p.growth
+                    .iter()
+                    .filter_map(|g| g.2.map(|m| (g.0, m)))
+                    .collect::<Vec<_>>(),
+            );
+            let fit_text = |f: Option<Fit>| {
+                f.map_or_else(
+                    || "n/a (fewer than two sizes)".to_owned(),
+                    |f| format!("{:.3} ± {} ({} sizes)", f.slope, fmt_opt(f.se, 3), f.n),
+                )
+            };
+            if !p.growth.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "    growth exponent: time {}, peak memory {}; stated complexity: none (TS-25 \
+                     states memory classes per entry, no time complexity)",
+                    fit_text(fit_t),
+                    fit_text(fit_m)
+                );
+            }
+            j.insert("elapsed_mean_ns".into(), json!(s.elapsed.mean));
+            j.insert("elapsed_sd_ns".into(), json!(s.elapsed.sd()));
+            j.insert("n".into(), json!(s.elapsed.n));
+            j.insert("records".into(), json!(s.records));
+            j.insert("cores_used".into(), json!(cores));
+            j.insert("off_cpu_share".into(), json!(off));
+            j.insert("vcsw".into(), json!(vcsw));
+            j.insert("per_record".into(), Value::Object(prj));
+            j.insert("ipc".into(), json!(ipc_v.ok()));
+            j.insert("phases".into(), json!(p.phases));
+            j.insert(
+                "cache".into(),
+                json!(
+                    p.cache
+                        .as_ref()
+                        .and_then(|d| d.verdict.as_ref().ok().map(|v| v.name()))
+                ),
+            );
+            j.insert("scaling".into(), json!(sc));
+            j.insert(
+                "growth".into(),
+                json!({
+                    "time": fit_t.map(|f| json!({ "slope": f.slope, "se": f.se, "n": f.n })),
+                    "memory": fit_m.map(|f| json!({ "slope": f.slope, "se": f.se, "n": f.n })),
+                }),
+            );
+            j.insert("shared".into(), json!(s.shared));
+            let mut lines = vec![dominant(p)];
+            #[allow(clippy::cast_precision_loss)]
+            if let Ok(a) = &s.resources.alloc
+                && s.records > 0
+            {
+                lines.push(format!(
+                    "{:.0} B allocated per record ({:.2} allocations per record)",
+                    a.bytes as f64 / s.records as f64,
+                    a.count as f64 / s.records as f64
+                ));
+            }
+            if let Some((c, w)) = p.scaling.last()
+                && let Some((_, t1)) = p.scaling.iter().find(|(c, _)| *c == 1.0)
+                && *c > 1.0
+                && let Some(sp) = speedup(t1.mean, w.mean)
+            {
+                lines.push(format!(
+                    "serial fraction {} at p = {c} (speedup {sp:.2})",
+                    fmt_opt(karp_flatt(sp, *c), 2)
+                ));
+            }
+            if let Some(f) = fit_t {
+                lines.push(format!(
+                    "growth exponent {:.2} ± {} over {} sizes (no stated complexity in TS-25)",
+                    f.slope,
+                    fmt_opt(f.se, 2),
+                    f.n
+                ));
+            }
+            if let Some(d) = &p.cache
+                && let Ok(v) = d.verdict
+            {
+                lines.push(format!("cache {} ({})", v.name(), d.figures));
+            }
+            if !p.failures.is_empty() {
+                lines.push(format!(
+                    "{} failed, refused or timed-out runs",
+                    p.failures.len()
+                ));
+            }
+            opps.push(Opportunity {
+                task: p.name.clone(),
+                cost_ns: s.elapsed_ns,
+                lines,
+            });
+        } else {
+            out.push_str("    no completed run\n");
+        }
+        for (n, k, m) in &p.failures {
+            let _ = writeln!(out, "    run {n}: {k}: {m}");
+        }
+        j.insert(
+            "failures".into(),
+            json!(
+                p.failures
+                    .iter()
+                    .map(|(n, k, m)| json!({ "run": n, "outcome": k, "message": m }))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        if p.stats.is_none() && !p.failures.is_empty() {
+            opps.push(Opportunity {
+                task: p.name.clone(),
+                cost_ns: 0,
+                lines: p
+                    .failures
+                    .iter()
+                    .map(|(n, k, m)| format!("run {n} {k}: {m}"))
+                    .collect(),
+            });
+        }
+        tasks.push(Value::Object(j));
+    }
+    opps.sort_by_key(|a| std::cmp::Reverse(a.cost_ns));
+    let off_cpu = hot::off_cpu_status();
+    let _ = writeln!(
+        out,
+        "off-CPU stacks: {}",
+        match &off_cpu {
+            Ok(()) => "the host allows perf sched without root, but lpg-bench does not record \
+                       off-CPU stacks yet"
+                .to_owned(),
+            Err(e) => format!("unavailable: {e}"),
+        }
+    );
+    let json = json!({
+        "type": "attribution",
+        "tasks": tasks,
+        "total_task_elapsed_ns": total,
+        "opportunities": opps.iter().enumerate().map(|(i, o)| json!({
+            "rank": i + 1, "task": o.task, "cost_ns": o.cost_ns, "facts": o.lines,
+        })).collect::<Vec<_>>(),
+        "off_cpu_stacks": off_cpu.err(),
+    });
+    (out, json, opps)
+}
+
+/// The opportunity list as text; `top` gives the top functions or
+/// allocation sites of a task, when a profile was taken.
+#[must_use]
+pub fn render_opportunities(
+    opps: &[(String, u64, Vec<String>)],
+    top: &dyn Fn(&str) -> Option<Vec<String>>,
+    hint: &str,
+) -> String {
+    let mut out = String::from(
+        "\n------------> Opportunity list (tasks by total elapsed time; facts only, no fix; a \
+         sequence includes its children)\n",
+    );
+    if opps.is_empty() {
+        out.push_str("  no task recorded statistics\n");
+    }
+    for (i, (task, cost, lines)) in opps.iter().enumerate() {
+        #[allow(clippy::cast_precision_loss)]
+        let _ = writeln!(out, "  {}. {task}: {:.3} s", i + 1, *cost as f64 / 1e9);
+        for l in lines {
+            let _ = writeln!(out, "     - {l}");
+        }
+        match top(task) {
+            Some(t) if !t.is_empty() => {
+                let _ = writeln!(out, "     - top: {}", t.join("; "));
+            }
+            _ => {
+                let _ = writeln!(out, "     - top functions: {hint}");
+            }
+        }
+    }
+    out
+}
+
+/// The end-of-run sections: cache diagnosis, attribution and the
+/// opportunity list, printed and kept for the results file.
+pub fn end_of_run(run: &PerfRunData) {
+    let (ctext, cjson) = crate::cache::section(run);
+    run.log(&ctext);
+    run.push_report(cjson);
+    let (atext, ajson, opps) = section(run);
+    run.log(&atext);
+    run.push_report(ajson);
+    let hint = if std::env::var_os(crate::ext::PROFILED).is_some() {
+        "in the profile post-processing after this run"
+    } else {
+        "unavailable: run with --profile cpu (functions) or --profile heap (allocation sites)"
+    };
+    let list: Vec<(String, u64, Vec<String>)> = opps
+        .into_iter()
+        .map(|o| (o.task, o.cost_ns, o.lines))
+        .collect();
+    run.log(&render_opportunities(&list, &|_| None, hint));
+}

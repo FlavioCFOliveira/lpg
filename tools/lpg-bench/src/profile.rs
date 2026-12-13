@@ -152,6 +152,9 @@ pub enum Profiler {
     Cpu,
     /// A `heaptrack` recording.
     Heap,
+    /// `--trace io` (rmp #192): `strace -f -c` of the file and I/O system
+    /// calls, a syscall table next to the results.
+    Io,
 }
 
 impl Profiler {
@@ -174,6 +177,7 @@ impl Profiler {
         match self {
             Profiler::Cpu => &["perf", "inferno-collapse-perf", "inferno-flamegraph"],
             Profiler::Heap => &["heaptrack"],
+            Profiler::Io => &["strace"],
         }
     }
 
@@ -193,6 +197,18 @@ impl Profiler {
                 c = Command::new("heaptrack");
                 c.arg("-o").arg(dir.join("heaptrack.lpg-bench"));
             }
+            Profiler::Io => {
+                c = Command::new("strace");
+                c.args([
+                    "-f",
+                    "-c",
+                    "-e",
+                    "trace=%file,read,pread64,write,pwrite64,fsync,fdatasync",
+                    "-o",
+                ])
+                .arg(dir.join("strace.txt"))
+                .arg("--");
+            }
         }
         c.arg(exe).args(args);
         c
@@ -207,6 +223,13 @@ impl Profiler {
     /// A step that fails, naming its tool.
     pub fn post_process(self, dir: &Path) -> Result<Vec<PathBuf>, String> {
         match self {
+            Profiler::Io => {
+                let table = dir.join("strace.txt");
+                if !table.is_file() {
+                    return Err(format!("strace wrote no table in {}", dir.display()));
+                }
+                Ok(vec![table])
+            }
             Profiler::Heap => {
                 let files: Vec<PathBuf> = std::fs::read_dir(dir)
                     .map_err(|e| format!("list {}: {e}", dir.display()))?

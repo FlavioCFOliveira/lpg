@@ -27,7 +27,6 @@
 
 use std::path::Path;
 
-use crate::lab::generator::{GenEdge, GenNode};
 use crate::ops::bulk::tests::{
     Content, assert_same_in, content, export_graph, import, load_generated, new_graph,
     report_lines, request,
@@ -37,6 +36,7 @@ use crate::storage::engine::Engine;
 use crate::test_support::TestContext;
 use crate::test_support::r#gen::graph::{Graph, GraphSpec, graph};
 use crate::test_support::r#gen::import::{ImportFiles, import_files};
+use crate::test_support::generator::{GenEdge, GenNode};
 use crate::types::Value;
 
 /// Graphs per test (rmp #104 acceptance: 100 seeds per format).

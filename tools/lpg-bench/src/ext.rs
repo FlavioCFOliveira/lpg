@@ -1,0 +1,383 @@
+//! Per-run state of the database, ingestion, maintenance, read, algorithm
+//! and cache tasks (rmp #119, #120, #192, #193), and the two hooks the
+//! executor calls around each measured run, outside its measured interval
+//! (`before_run`, `after_run`).
+//!
+//! * **Extras.** A task records figures its probes cannot see (PROFILE
+//!   counters, algorithm phases, checksums) with [`record`] during its
+//!   logic. They are kept per thread until the run ends; `after_run`
+//!   attaches them to the run's number. A run without statistics (the
+//!   children of `>`) leaves them to its enclosing sequence.
+//! * **Residency** (`cache.residency=true`; rmp #192): `fincore` on every
+//!   file of the database location before and after each measured leaf
+//!   run, outside its interval (Cache diagnosis). It is a process launch:
+//!   inside the interval of every enclosing sequence, which the cache
+//!   report states.
+//! * **Heap markers** (`--profile heap` only; rmp #193): an allocation of a
+//!   unique size at the start and the end of every measured run, so that
+//!   the `heaptrack` recording can be cut into task windows
+//!   ([`crate::attrib::hot`]).
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use crate::probes::Measure;
+use crate::run::PerfRunData;
+use crate::task::TaskCtx;
+
+/// The environment variable a profiled child runs with (`main.rs`).
+pub const PROFILED: &str = "LPG_BENCH_PROFILED";
+
+/// The size of the first heap marker; the start marker of run `n` has
+/// size `MARKER_BASE + 2n`, its end marker `MARKER_BASE + 2n + 1`. An odd
+/// size near 118 MiB that no lpg structure allocates; the allocation is
+/// never touched, so the kernel maps no page of it.
+pub const MARKER_BASE: usize = 123_456_789;
+
+/// Figures a task recorded during one run.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Extras {
+    /// Figures by name; a name recorded twice adds up.
+    pub figures: BTreeMap<String, f64>,
+    /// Texts by name (checksums); the last one recorded is kept.
+    pub texts: BTreeMap<String, String>,
+}
+
+impl Extras {
+    /// Adds `o`: figures add up, texts of `o` replace.
+    pub fn add(&mut self, o: &Extras) {
+        for (k, v) in &o.figures {
+            *self.figures.entry(k.clone()).or_default() += v;
+        }
+        for (k, v) in &o.texts {
+            self.texts.insert(k.clone(), v.clone());
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.figures.is_empty() && self.texts.is_empty()
+    }
+}
+
+/// The residency of one file (`fincore` columns RES, PAGES, SIZE, FILE).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Residency {
+    /// The file, relative to the database location.
+    pub file: String,
+    /// Bytes of the file in the OS page cache.
+    pub res_bytes: u64,
+    /// Pages of the file in the OS page cache.
+    pub pages: u64,
+    /// File size, bytes.
+    pub size: u64,
+}
+
+/// What the run of number `n` left besides its statistics.
+#[derive(Debug, Clone, Default)]
+pub struct RunExtras {
+    /// Its extras.
+    pub extras: Extras,
+    /// Residency before the run, when `cache.residency` is on.
+    pub residency_before: Option<Measure<Vec<Residency>>>,
+    /// Residency after the run.
+    pub residency_after: Option<Measure<Vec<Residency>>>,
+}
+
+/// One open of a database: the round, the cap and the database size the
+/// cap was resolved from (CacheSweep).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CapRecord {
+    /// The round of the open.
+    pub round: usize,
+    /// The memory cap given to lpg, bytes.
+    pub cap: u64,
+    /// The `memory.cap` property as written.
+    pub spec: String,
+    /// Bytes of the database files when it opened.
+    pub db_bytes: u64,
+}
+
+/// The per-run state.
+#[derive(Default)]
+pub struct RunExt {
+    location: Mutex<Option<PathBuf>>,
+    sessions_open: AtomicBool,
+    pending: Mutex<HashMap<String, Extras>>,
+    runs: Mutex<BTreeMap<u64, RunExtras>>,
+    caps: Mutex<Vec<CapRecord>>,
+    synthetic_csv: Mutex<Option<PathBuf>>,
+    /// Residency probes taken.
+    pub residency_probes: AtomicU64,
+    /// Nanoseconds the residency probes took.
+    pub residency_ns: AtomicU64,
+    procs_registered: AtomicBool,
+    data_version: AtomicU64,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl RunExt {
+    /// The database location of the run (`<LPG_BENCH_WORK_DIR>/db`, or the
+    /// target of the last `Restore`).
+    #[must_use]
+    pub fn location(&self) -> Option<PathBuf> {
+        lock(&self.location).clone()
+    }
+
+    /// Sets the database location.
+    pub fn set_location(&self, p: Option<PathBuf>) {
+        *lock(&self.location) = p;
+    }
+
+    /// Whether `OpenSession` holds the run's sessions open.
+    #[must_use]
+    pub fn sessions_open(&self) -> bool {
+        self.sessions_open.load(Ordering::Acquire)
+    }
+
+    /// Sets whether sessions are held open.
+    pub fn set_sessions_open(&self, on: bool) {
+        self.sessions_open.store(on, Ordering::Release);
+    }
+
+    /// Records an open's cap.
+    pub fn push_cap(&self, c: CapRecord) {
+        lock(&self.caps).push(c);
+    }
+
+    /// Every open's cap, in order.
+    #[must_use]
+    pub fn caps(&self) -> Vec<CapRecord> {
+        lock(&self.caps).clone()
+    }
+
+    /// The directory of the synthetic source's CSV files, once written.
+    pub fn synthetic_csv(&self) -> MutexGuard<'_, Option<PathBuf>> {
+        lock(&self.synthetic_csv)
+    }
+
+    /// The extras of run `n`.
+    #[must_use]
+    pub fn run(&self, n: u64) -> Option<RunExtras> {
+        lock(&self.runs).get(&n).cloned()
+    }
+
+    /// Every run's extras.
+    #[must_use]
+    pub fn runs(&self) -> BTreeMap<u64, RunExtras> {
+        lock(&self.runs).clone()
+    }
+
+    /// Whether the procedures of [`crate::tasks::algo`] are registered on
+    /// the open database; cleared when it closes.
+    #[must_use]
+    pub fn procs_registered(&self) -> bool {
+        self.procs_registered.load(Ordering::Acquire)
+    }
+
+    /// Sets whether the procedures are registered.
+    pub fn set_procs_registered(&self, on: bool) {
+        self.procs_registered.store(on, Ordering::Release);
+    }
+
+    /// The data version: the number of runs that changed the graph so
+    /// far. A result check is keyed by it, so that results must agree
+    /// across threads and rounds while the data is unchanged (TS-30
+    /// Correctness).
+    #[must_use]
+    pub fn data_version(&self) -> u64 {
+        self.data_version.load(Ordering::Acquire)
+    }
+
+    /// Records that the graph changed.
+    pub fn bump_data(&self) {
+        self.data_version.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// Records `value` under `name` for the running task (module
+/// documentation); a name recorded twice in one run adds up.
+pub fn record(ctx: &TaskCtx<'_>, name: &str, value: f64) {
+    let mut p = lock(&ctx.run.ext().pending);
+    *p.entry(ctx.thread.to_owned())
+        .or_default()
+        .figures
+        .entry(name.to_owned())
+        .or_default() += value;
+}
+
+/// Records the text `value` under `name` for the running task.
+pub fn record_text(ctx: &TaskCtx<'_>, name: &str, value: &str) {
+    let mut p = lock(&ctx.run.ext().pending);
+    p.entry(ctx.thread.to_owned())
+        .or_default()
+        .texts
+        .insert(name.to_owned(), value.to_owned());
+}
+
+/// What `before_run` took.
+pub struct Hook {
+    residency: Option<Measure<Vec<Residency>>>,
+    heap: bool,
+}
+
+fn heap_profiled() -> bool {
+    std::env::var(PROFILED).is_ok_and(|v| v == "Heap")
+}
+
+fn marker(size: usize) {
+    // A marker the recording sees; the vector is never written.
+    let v: Vec<u8> = Vec::with_capacity(size);
+    std::hint::black_box(&v);
+    drop(v);
+}
+
+fn residency_on(run: &PerfRunData) -> bool {
+    run.config().get("cache.residency", false).unwrap_or(false)
+}
+
+/// Before the measured interval of run `run_num` of a node on `thread`
+/// (`leaf`: a task, not a sequence): drops extras left on the thread,
+/// takes the residency of a leaf when `cache.residency` is on, and places
+/// the start marker of a heap-profiled run.
+pub(crate) fn before_run(run: &PerfRunData, thread: &str, run_num: u64, leaf: bool) -> Hook {
+    let ext = run.ext();
+    lock(&ext.pending).remove(thread);
+    let residency = (leaf && residency_on(run)).then(|| take_residency(run));
+    let heap = heap_profiled();
+    if heap {
+        marker(MARKER_BASE + 2 * usize::try_from(run_num).unwrap_or(0));
+    }
+    Hook { residency, heap }
+}
+
+/// After the measured interval of run `run_num`: the end marker, the
+/// residency after a leaf, and the run's extras.
+pub(crate) fn after_run(run: &PerfRunData, thread: &str, run_num: u64, hook: Hook) {
+    if hook.heap {
+        marker(MARKER_BASE + 2 * usize::try_from(run_num).unwrap_or(0) + 1);
+    }
+    let ext = run.ext();
+    let after = hook.residency.as_ref().map(|_| take_residency(run));
+    let extras = lock(&ext.pending).remove(thread).unwrap_or_default();
+    if extras.is_empty() && hook.residency.is_none() {
+        return;
+    }
+    lock(&ext.runs).insert(
+        run_num,
+        RunExtras {
+            extras,
+            residency_before: hook.residency,
+            residency_after: after,
+        },
+    );
+}
+
+/// The regular files under `dir` and its subdirectories, sorted.
+///
+/// # Errors
+///
+/// A directory that cannot be listed.
+pub fn files_under(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).map_err(|e| format!("list {}: {e}", d.display()))? {
+            let e = e.map_err(|e| format!("list {}: {e}", d.display()))?;
+            let t = e
+                .file_type()
+                .map_err(|x| format!("{}: {x}", e.path().display()))?;
+            if t.is_dir() {
+                stack.push(e.path());
+            } else if t.is_file() {
+                out.push(e.path());
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Parses `fincore --json --bytes --output RES,PAGES,SIZE,FILE` output;
+/// file names are made relative to `base`.
+///
+/// # Errors
+///
+/// Output that is not that JSON.
+pub fn parse_fincore(text: &str, base: &Path) -> Result<Vec<Residency>, String> {
+    let j: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("fincore output: {e}"))?;
+    let rows = j
+        .get("fincore")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("fincore output has no `fincore` array")?;
+    let num = |r: &serde_json::Value, k: &str| -> Result<u64, String> {
+        match r.get(k) {
+            Some(serde_json::Value::Number(n)) => n
+                .as_u64()
+                .ok_or_else(|| format!("fincore `{k}` is not a count: {n}")),
+            Some(serde_json::Value::String(s)) => {
+                s.parse().map_err(|e| format!("fincore `{k}` {s:?}: {e}"))
+            }
+            other => Err(format!("fincore row without `{k}`: {other:?}")),
+        }
+    };
+    rows.iter()
+        .map(|r| {
+            let file = r
+                .get("file")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("fincore row without `file`")?;
+            let rel = Path::new(file)
+                .strip_prefix(base)
+                .map_or_else(|_| file.to_owned(), |p| p.display().to_string());
+            Ok(Residency {
+                file: rel,
+                res_bytes: num(r, "res")?,
+                pages: num(r, "pages")?,
+                size: num(r, "size")?,
+            })
+        })
+        .collect()
+}
+
+/// The residency of every file of the run's database location now, or
+/// why it cannot be taken.
+pub fn take_residency(run: &PerfRunData) -> Measure<Vec<Residency>> {
+    let t0 = crate::probes::mono_ns();
+    let r = residency_of(run.ext().location().as_deref());
+    let ext = run.ext();
+    ext.residency_probes.fetch_add(1, Ordering::Relaxed);
+    ext.residency_ns
+        .fetch_add(crate::probes::mono_ns() - t0, Ordering::Relaxed);
+    r
+}
+
+fn residency_of(location: Option<&Path>) -> Measure<Vec<Residency>> {
+    let dir = location.ok_or("no database location in this run")?;
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let files = files_under(dir)?;
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let program = crate::profile::require("fincore")?;
+    let out = std::process::Command::new(program)
+        .args(["--json", "--bytes", "--output", "RES,PAGES,SIZE,FILE"])
+        .args(&files)
+        .stderr(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("run fincore: {e}"))?;
+    // fincore exits 1 when one file fails; the files it read are still in
+    // its output, and a missing file is missing from the table.
+    let text = String::from_utf8_lossy(&out.stdout);
+    if text.trim().is_empty() {
+        return Err(format!("fincore printed nothing ({})", out.status));
+    }
+    parse_fincore(&text, dir)
+}

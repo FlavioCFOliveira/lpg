@@ -418,11 +418,20 @@ pub(crate) fn run_and_maybe_stats(
     let live0 = run.live_workers.load(Ordering::Relaxed);
     let started0 = run.started_workers.load(Ordering::Relaxed);
     let own0 = th.spawned;
+    // Residency, extras and heap markers, outside the measured interval
+    // (rmp #192, #193; `ext.rs`).
+    let hook = crate::ext::before_run(
+        run,
+        &th.path,
+        pending.run_num,
+        matches!(node, RunNode::Leaf(_)),
+    );
     let probes = run.probes();
     let s = probes.start();
     let t0 = s.t0;
     let r = logic(node, th);
     let (t1, resources) = probes.end(s);
+    crate::ext::after_run(run, &th.path, pending.run_num, hook);
     let label = th.label.take();
     let started1 = run.started_workers.load(Ordering::Relaxed);
     let shared = th.concurrent

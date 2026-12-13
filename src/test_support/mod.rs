@@ -16,6 +16,7 @@ pub(crate) mod env;
 #[cfg(test)]
 mod framework_tests;
 pub(crate) mod r#gen;
+pub(crate) mod generator;
 pub(crate) mod history;
 pub(crate) mod lifecycle;
 pub(crate) mod model;

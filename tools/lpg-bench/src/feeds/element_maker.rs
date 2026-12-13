@@ -423,6 +423,9 @@ pub struct ElementMaker {
     inner: Inner,
     batch: usize,
     forever: bool,
+    /// An element read ahead by [`ElementMaker::next_batch_of`] and not
+    /// returned yet.
+    pending: Option<Element>,
     /// Times the source restarted at its end (`source.forever`).
     pub iterations: u64,
 }
@@ -437,10 +440,21 @@ impl ElementMaker {
     ///
     /// A missing or invalid property, or a missing dataset (fatal).
     pub fn from_config(run: &PerfRunData) -> Result<ElementMaker, TaskError> {
-        let spec = required(run, "graph.source")?;
         let batch: usize = required(run, "batch.size")?
             .parse()
             .map_err(|e| TaskError::Fatal(format!("batch.size: {e}")))?;
+        ElementMaker::with_batch(run, batch)
+    }
+
+    /// [`ElementMaker::from_config`] with `batch` elements per batch in
+    /// place of `batch.size`: a private maker of a task that reads the
+    /// source on its own (rmp #119 `TxImport`).
+    ///
+    /// # Errors
+    ///
+    /// As [`ElementMaker::from_config`].
+    pub fn with_batch(run: &PerfRunData, batch: usize) -> Result<ElementMaker, TaskError> {
+        let spec = required(run, "graph.source")?;
         if batch == 0 {
             return Err(TaskError::Fatal("batch.size must be at least 1".to_owned()));
         }
@@ -488,6 +502,7 @@ impl ElementMaker {
             inner,
             batch,
             forever,
+            pending: None,
             iterations: 0,
         })
     }
@@ -495,6 +510,7 @@ impl ElementMaker {
     /// `ResetInputs`: the source starts again from its first element.
     pub fn reset(&mut self) {
         self.iterations = 0;
+        self.pending = None;
         match &mut self.inner {
             Inner::Graph(g) => g.reset(),
             Inner::Synthetic(s) => s.reset(),
@@ -502,6 +518,9 @@ impl ElementMaker {
     }
 
     fn next_element(&mut self) -> Result<Option<Element>, TaskError> {
+        if let Some(e) = self.pending.take() {
+            return Ok(Some(e));
+        }
         match &mut self.inner {
             Inner::Graph(g) => g.next().map_err(TaskError::Fatal),
             Inner::Synthetic(s) => Ok(s.next()),
@@ -536,6 +555,49 @@ impl ElementMaker {
             }
         }
         Ok(b)
+    }
+
+    /// The next batch of at most `batch.size` elements of one kind, nodes
+    /// when `nodes`, else edges: the batch ends where the source turns to
+    /// the other kind. `None` when the next element is of the other kind;
+    /// it stays for the next call. The source restarts at its end and
+    /// signals exhaustion as [`ElementMaker::next_batch`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`ElementMaker::next_batch`].
+    pub fn next_batch_of(&mut self, nodes: bool) -> Result<Option<Batch>, TaskError> {
+        let mut b = Batch::default();
+        let mut restarted = false;
+        while b.len() < self.batch {
+            match self.next_element()? {
+                Some(e) => {
+                    let is_node = matches!(e, Element::Node(_));
+                    if is_node != nodes {
+                        self.pending = Some(e);
+                        if b.is_empty() {
+                            return Ok(None);
+                        }
+                        break;
+                    }
+                    match e {
+                        Element::Node(n) => b.nodes.push(n),
+                        Element::Edge(x) => b.edges.push(x),
+                    }
+                }
+                None => {
+                    if !b.is_empty() {
+                        break;
+                    }
+                    if !self.forever || restarted {
+                        return Err(TaskError::NoMoreData);
+                    }
+                    self.reset_keep_iterations();
+                    restarted = true;
+                }
+            }
+        }
+        Ok(Some(b))
     }
 
     fn reset_keep_iterations(&mut self) {

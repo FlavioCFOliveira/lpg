@@ -1,0 +1,130 @@
+# portal-base/load-parallel.alg - transactional parallel load of the Portal BASE graph (rmp #125; TS-30 Suites).
+#
+# Purpose: how the transactional import scales with the number of sessions K:
+# TxImport(K) imports disjoint node parts on K sessions
+# (ImportMode::Transactional), then creates the edges by concurrent
+# serializable GQL batches, retrying a batch aborted for its concurrency
+# alone (rmp #119; sprint 9's parallel path, rmp #108 DECISION 1170).
+# Pattern: Lucene conf/indexing-multithreaded.alg (rounds of thread counts)
+# @ 3d903e3, Apache-2.0.
+#
+# Tier: portal-base:quick, or --set graph.source=portal-base:full.
+# Rounds 1-5: K = 1, 2, 4, 8, 16, with the property concurrency (report
+# column k) equal to K, so that the diagnosis panel gives the speedup,
+# efficiency and Karp-Flatt serial fraction of "ParallelLoad" over the
+# rounds. Per round, on a fresh database: the key indexes first (the edge
+# batches match their endpoints by key; TxImport creates none), then
+# "ParallelLoad", the digest check and CheckIntegrity.
+#
+# Metrics to read: elapsedSec of "ParallelLoad" by round, speedup and serial
+# fraction; transaction.committed, transaction.rollbacks and
+# transaction.failed_commits (concurrency aborts and retries); off-CPU share
+# and voluntary context switches (lock waits); syncs and write_bytes
+# (persistent storage only); space.
+#
+# Checks: the graph digest after loading is recorded under the same key as
+# BulkImport's, so every K must give the same graph (bulk = parallel, as
+# sprint 9 checks), and PortalBaseOracle(digest) compares it with the rmp
+# #109 report; CheckIntegrity.
+#
+# Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/portal-base/load-parallel.alg
+
+graph.source=portal-base:quick
+batch.size=1000
+memory.cap=256M
+concurrency=k:1:2:4:8:16
+report.metrics=transaction.committed,transaction.rollbacks,transaction.failed_commits,transaction.commit_latency,log.flushes,log.groups,index.range.populated
+log.step=0
+task.max.depth.log=1
+
+ResetSystemErase
+CreateDatabase
+{ "KeyIndexes"
+    CreateIndex(range, node, Contract, idcontrato)
+    CreateIndex(range, node, Entity, key)
+    CreateIndex(range, node, Procedure, idprocedimento)
+    CreateIndex(range, node, CPV, code)
+    CreateIndex(range, node, NUTS, code)
+    CreateIndex(range, node, Location, name)
+    CreateIndex(range, node, Announcement, idAnuncio)
+    CreateIndex(range, node, Modification, key)
+}
+{ "ParallelLoad" TxImport(1) }
+PortalBaseOracle(digest)
+CheckIntegrity
+CloseDatabase
+NewRound
+
+ResetSystemErase
+CreateDatabase
+{ "KeyIndexes"
+    CreateIndex(range, node, Contract, idcontrato)
+    CreateIndex(range, node, Entity, key)
+    CreateIndex(range, node, Procedure, idprocedimento)
+    CreateIndex(range, node, CPV, code)
+    CreateIndex(range, node, NUTS, code)
+    CreateIndex(range, node, Location, name)
+    CreateIndex(range, node, Announcement, idAnuncio)
+    CreateIndex(range, node, Modification, key)
+}
+{ "ParallelLoad" TxImport(2) }
+PortalBaseOracle(digest)
+CheckIntegrity
+CloseDatabase
+NewRound
+
+ResetSystemErase
+CreateDatabase
+{ "KeyIndexes"
+    CreateIndex(range, node, Contract, idcontrato)
+    CreateIndex(range, node, Entity, key)
+    CreateIndex(range, node, Procedure, idprocedimento)
+    CreateIndex(range, node, CPV, code)
+    CreateIndex(range, node, NUTS, code)
+    CreateIndex(range, node, Location, name)
+    CreateIndex(range, node, Announcement, idAnuncio)
+    CreateIndex(range, node, Modification, key)
+}
+{ "ParallelLoad" TxImport(4) }
+PortalBaseOracle(digest)
+CheckIntegrity
+CloseDatabase
+NewRound
+
+ResetSystemErase
+CreateDatabase
+{ "KeyIndexes"
+    CreateIndex(range, node, Contract, idcontrato)
+    CreateIndex(range, node, Entity, key)
+    CreateIndex(range, node, Procedure, idprocedimento)
+    CreateIndex(range, node, CPV, code)
+    CreateIndex(range, node, NUTS, code)
+    CreateIndex(range, node, Location, name)
+    CreateIndex(range, node, Announcement, idAnuncio)
+    CreateIndex(range, node, Modification, key)
+}
+{ "ParallelLoad" TxImport(8) }
+PortalBaseOracle(digest)
+CheckIntegrity
+CloseDatabase
+NewRound
+
+ResetSystemErase
+CreateDatabase
+{ "KeyIndexes"
+    CreateIndex(range, node, Contract, idcontrato)
+    CreateIndex(range, node, Entity, key)
+    CreateIndex(range, node, Procedure, idprocedimento)
+    CreateIndex(range, node, CPV, code)
+    CreateIndex(range, node, NUTS, code)
+    CreateIndex(range, node, Location, name)
+    CreateIndex(range, node, Announcement, idAnuncio)
+    CreateIndex(range, node, Modification, key)
+}
+{ "ParallelLoad" TxImport(16) }
+PortalBaseOracle(digest)
+CheckIntegrity
+CloseDatabase
+
+RepSumByNameRound
+RepSumByName
