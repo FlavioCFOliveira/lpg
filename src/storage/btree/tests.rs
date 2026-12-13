@@ -1393,3 +1393,117 @@ fn version_entries_follow_their_key_and_snapshot_reads_pick_the_visible_one() {
         r.problems
     );
 }
+
+lpg_test! {
+    /// rmp #170: a leaf that a batch already changed, and left without a
+    /// stamp at or below the batch's freeze horizon, skips the scan for one
+    /// on its next change in the batch ([`PageWriter::leaf_clean`]). Two
+    /// databases run the same batches of stamped and unstamped puts,
+    /// deletes and delete stamps under random horizons, many on the same
+    /// leaves, one with the skip and one scanning every change
+    /// (`write::NO_CLEAN_LEAVES`): every page is equal byte for byte after
+    /// each batch. The stamped puts over entries stamped at or below the
+    /// horizon add version entries with a frozen `created_ts` to leaves
+    /// the batch changed before, which the next change must rewrite.
+    fn a_batch_skips_the_frozen_scan_only_where_it_finds_nothing(ctx) {
+        use crate::tx::commit::Ids;
+        let dirs = [ctx.temp_dir().join("skip"), ctx.temp_dir().join("scan")];
+        let es: Vec<Engine> = dirs
+            .iter()
+            .map(|d| {
+                std::fs::create_dir_all(d).unwrap();
+                Engine::create_tuned(
+                    d,
+                    crate::test_support::no_flush(),
+                    64 << 20,
+                    crate::test_support::OWNER,
+                    Arc::new(RecordingSink::default()),
+                    crate::tx::tests::tuning(),
+                )
+                .unwrap()
+            })
+            .collect();
+        let tree = es[0].create_trees(1).unwrap()[0];
+        assert_eq!(es[1].create_trees(1).unwrap()[0], tree);
+        let keys: Vec<Vec<u8>> = (0..400u32).map(|i| format!("k{i:05}").into_bytes()).collect();
+        let values: Vec<Vec<u8>> = (0..40).map(|i| vec![i as u8; i * 5]).collect();
+        let mut rng = ctx.stream("batches");
+        // 0 absent, 1 live, 2 delete-stamped; each batch writes a key once.
+        let mut state = vec![0u8; keys.len()];
+        // The last commit timestamp: the stamps of a batch are its own.
+        let mut ts = es[0].store().lock().log_ref().counters.commit_ts;
+        let first_ts = ts;
+        let mut commits = 0;
+        for b in 0..80 {
+            // A run of neighbouring keys, so that one leaf takes several
+            // changes in the batch.
+            let first = rng.random_range(0..keys.len() - 60);
+            let mut batch = Vec::new();
+            let mut next = state.clone();
+            for i in first..first + rng.random_range(1..60) {
+                if rng.random_bool(0.3) {
+                    continue;
+                }
+                let stamp = ts + 1;
+                let (value, stamp, after) = match (rng.random_range(0..10), state[i]) {
+                    (0..=3, _) => (Some(values[rng.random_range(0..values.len())].as_slice()), stamp, 1),
+                    (4..=6, _) => (Some(values[rng.random_range(0..values.len())].as_slice()), 0, 1),
+                    (7, 1 | 2) => (None, 0, 0),
+                    (8 | 9, 1) => (None, stamp, 2),
+                    _ => continue,
+                };
+                next[i] = after;
+                batch.push(Write {
+                    tree,
+                    key: &keys[i],
+                    value,
+                    stamp,
+                });
+            }
+            let freeze = if ts == first_ts || rng.random_bool(0.3) {
+                0
+            } else {
+                rng.random_range(1..=ts)
+            };
+            let mut got = Vec::new();
+            for (e, scan) in es.iter().zip([false, true]) {
+                super::write::NO_CLEAN_LEAVES.with(|c| c.set(scan));
+                let c = e
+                    .commit_latched(e.store().lock(), Ids::default(), |store, st, wal, _| {
+                        st.set_freeze_horizon(freeze);
+                        let r = store.apply_batch(st, Some(wal), &batch, 0);
+                        st.set_freeze_horizon(0);
+                        r
+                    })
+                    .unwrap()
+                    .commit_ts;
+                got.push(c);
+            }
+            super::write::NO_CLEAN_LEAVES.with(|c| c.set(false));
+            assert_eq!(got[0], got[1], "batch {b}");
+            assert_eq!(got[0], ts + 1, "batch {b}: the stamps are the commit's");
+            ts = got[0];
+            commits += 1;
+            state = next;
+            let n = es[0].data().page_count();
+            assert_eq!(n, es[1].data().page_count(), "batch {b}");
+            for p in 1..n {
+                let page = |e: &Engine| {
+                    e.pool()
+                        .resident(p)
+                        .map(|(pin, _)| pin.read().unwrap().to_vec())
+                };
+                let (a, s) = (page(&es[0]), page(&es[1]));
+                if let (Some(a), Some(s)) = (&a, &s) {
+                    assert!(a[4..] == s[4..], "batch {b}: page {p} differs");
+                } else {
+                    assert_eq!(a.is_some(), s.is_some(), "batch {b}: page {p} residency");
+                }
+            }
+        }
+        // No integrity check: an unstamped delete of a key with version
+        // entries leaves them without a current entry, as in
+        // `version_entries_follow_their_key_and_snapshot_reads_pick_the_visible_one`.
+        assert_eq!(commits, 80);
+    }
+}
