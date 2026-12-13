@@ -48,8 +48,10 @@
 //!   NetworkX's. Under MAGE's name and columns; a `parameters` key other
 //!   than `strategy` (MAGE's metaheuristic keys) fails with 22N11 (TS-25
 //!   item B); `edge_property` has no effect.
-//! * **174** calls petgraph's `dsatur_coloring` (`coloring.rs:63`) on the
-//!   undirected projection.
+//! * **174** ports petgraph's `dsatur_coloring` (`coloring.rs:63`, MIT,
+//!   licence text in [`super::projection`]) on the undirected projection,
+//!   with every structure sized and reserved before it is filled (rmp
+//!   #175; [`dsatur_coloring`]).
 //! * **176** (parallel; written here): GDS's `k1coloring/` (studied)
 //!   colours speculatively and repairs conflicts, so its result depends
 //!   on thread timing. lpg colours by Jones and Plassmann's rounds with
@@ -123,6 +125,7 @@ use rand::RngExt;
 
 use super::config::{Def, Key, NODE_WRITE, REL_WRITE, Ty};
 use super::kernels::{self, Simple, id_value};
+use super::mem::Mem;
 use super::projection::{DiskProjection, Ix, with_projection};
 use super::sched::rng;
 use super::{
@@ -831,26 +834,117 @@ fn greedy_coloring<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
     })
 }
 
+/// A heap entry of [`dsatur_coloring`]: petgraph's `MaxScored` (0.8.3
+/// `src/scored.rs`, MIT, licence text in [`super::projection`]) on a
+/// `(saturation, degree)` key: the largest key first, the node not
+/// compared.
+#[derive(Debug, Clone, Copy)]
+struct DsMax<I>((usize, usize), I);
+
+impl<I> PartialEq for DsMax<I> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<I> Eq for DsMax<I> {}
+
+impl<I> PartialOrd for DsMax<I> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<I> Ord for DsMax<I> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.cmp(&other.0)
+    }
+}
+
+/// DSatur: each node's colour and the number of colours. Ported from
+/// petgraph 0.8.3 `src/algo/coloring.rs` (`dsatur_coloring`; MIT, licence
+/// text in [`super::projection`]; rmp #175): the same heap, pushes and
+/// pops, so the same colours. Modified so that every structure is sized
+/// before it is filled, reserved first: the heap at its number of pushes,
+/// one per node and one per edge entry (each node is coloured once and
+/// pushes each neighbour, so the count does not depend on the data); each
+/// node's distinct neighbour colours as an ascending vector of at most its
+/// degree, instead of a hash set; dense arrays instead of petgraph's map
+/// and visit map.
+///
+/// # Errors
+///
+/// As [`Mem::grow`].
+fn dsatur_coloring<I: Ix>(
+    p: &DiskProjection<I>,
+    mem: &mut Mem<'_>,
+) -> Result<(Vec<usize>, usize), Error> {
+    use petgraph::visit::{IntoEdges, IntoNeighbors};
+    let n = p.node_count();
+    mem.grow(n * size_of::<usize>())?;
+    let degree: Vec<usize> = (0..n).map(|v| p.edges(I::new(v)).count()).collect();
+    let entries: usize = degree.iter().sum();
+    let pushes = n + entries;
+    mem.grow(
+        n * (size_of::<usize>() + size_of::<bool>() + size_of::<Vec<usize>>())
+            + pushes * size_of::<DsMax<I>>()
+            + entries * size_of::<usize>(),
+    )?;
+    let mut queue = std::collections::BinaryHeap::with_capacity(pushes);
+    let mut colour = vec![0usize; n];
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut seen = vec![false; n];
+    let mut max_color = 0;
+    for (v, d) in degree.iter().enumerate() {
+        queue.push(DsMax((0, *d), I::new(v)));
+    }
+    while let Some(DsMax(_, node)) = queue.pop() {
+        let v = node.index();
+        if seen[v] {
+            continue;
+        }
+        seen[v] = true;
+        // The smallest colour not among the ascending distinct colours.
+        let mut color = 0;
+        for c in &adj[v] {
+            if *c != color {
+                break;
+            }
+            color += 1;
+        }
+        colour[v] = color;
+        max_color = max_color.max(color);
+        for nbor in p.neighbors(node) {
+            let u = nbor.index();
+            let a = &mut adj[u];
+            if let Err(i) = a.binary_search(&color) {
+                if a.capacity() == 0 {
+                    // At most one colour per edge entry of `u`.
+                    a.reserve_exact(degree[u]);
+                }
+                a.insert(i, color);
+            }
+            queue.push(DsMax((a.len(), degree[u]), nbor));
+        }
+    }
+    Ok((colour, max_color + 1))
+}
+
 fn run_dsatur(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => dsatur(p, r))
 }
 
 fn dsatur<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
-    r.mem
-        .grow(n * 96 + p.edge_count() * 2 * size_of::<(f64, usize)>())?;
-    let (colored, count) = petgraph::algo::dsatur_coloring(p);
+    let (colored, count) = dsatur_coloring(p, r.mem)?;
     trace!(
         "dsatur",
         "{:?} {count}",
-        (0..n)
-            .map(|v| colored.get(&I::new(v)).copied())
-            .collect::<Vec<_>>()
+        colored.iter().map(|c| Some(*c)).collect::<Vec<_>>()
     );
     let mut rows = OutRows::new();
-    for v in 0..n {
-        let c = colored.get(&I::new(v)).copied().unwrap_or(0);
-        r.emit(&mut rows, vec![id_value(p, v), Value::Int(c as i64)])?;
+    for (v, c) in colored.iter().enumerate() {
+        r.emit(&mut rows, vec![id_value(p, v), Value::Int(*c as i64)])?;
     }
     let count = if n == 0 { 0 } else { count };
     Ok(Output::Rows {

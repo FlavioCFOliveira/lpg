@@ -533,6 +533,19 @@ impl OutRows {
         self.len
     }
 
+    /// Reserves `bytes` for the encoding buffer and grows it to that
+    /// capacity, so that the encoding of a row of up to `bytes` bytes does
+    /// not reallocate it (a row whose size grows with the graph, rmp #173).
+    ///
+    /// # Errors
+    ///
+    /// As [`Mem::grow`].
+    pub(crate) fn reserve_row(&mut self, mem: &mut Mem<'_>, bytes: usize) -> Result<(), Error> {
+        mem.grow(bytes)?;
+        self.buf.reserve_exact(bytes);
+        Ok(())
+    }
+
     /// Appends `row`.
     ///
     /// # Errors

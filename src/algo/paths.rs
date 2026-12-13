@@ -19,7 +19,9 @@
 //!   order, except where noted.
 //! * **Calls.** 009-style single-worker entries call petgraph 0.8.3 where
 //!   it has the function: `astar` (018), `find_negative_cycle` (020),
-//!   `spfa` (021), `floyd_warshall` (025), `k_shortest_path` (030).
+//!   `spfa` (021), `floyd_warshall` (025); 030 ports its
+//!   `k_shortest_path` ([`k_shortest_costs`], rmp #175) so that the heap's
+//!   growth is reserved.
 //! * **Parallel entries** (TS-25 Parallelism): 019 runs synchronous
 //!   Bellman-Ford rounds, each node pulling over its incoming edges what
 //!   the previous round settled, so a round's result is the same at any
@@ -1028,7 +1030,13 @@ fn delta<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
     let s = key_node(p, r, "sourceNode")?;
     let delta = r.cfg.float("delta");
     let n = p.node_count();
-    r.mem.grow(n * 64 + p.edge_count() * 32)?;
+    // The requests of one phase are at most one per edge entry of the
+    // frontier, each block's allocated at its count (rmp #173): one per
+    // entry of every row in the run's orientation (both ends of an edge
+    // under `UNDIRECTED`).
+    let entries: usize = (0..n).map(|v| p.out_degree(v)).sum();
+    r.mem
+        .grow(n * 64 + entries * size_of::<(usize, f64, usize, usize)>())?;
     let mut t = Tree::new(n);
     t.dist[s] = 0.0;
     let bucket = |d: f64| (d / delta).floor() as u64;
@@ -1039,7 +1047,8 @@ fn delta<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
         r.sched.map(|_, range| {
             let lo = frontier.partition_point(|v| *v < range.start);
             let hi = frontier.partition_point(|v| *v < range.end);
-            let mut out: Vec<Request> = Vec::new();
+            let mut out: Vec<Request> =
+                Vec::with_capacity(frontier[lo..hi].iter().map(|v| p.out_degree(*v)).sum());
             for &v in &frontier[lo..hi] {
                 for (x, slot) in p.out(v) {
                     let c = kernels::cost(p, w, slot);
@@ -1716,21 +1725,109 @@ fn k_shortest<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outpu
         v => Some(node_index(p, v, "targetNode")?),
     };
     let k = usize::try_from(r.cfg.int("k")).unwrap_or(usize::MAX);
-    let n = p.node_count();
-    // petgraph's counters, map and heap.
+    let d = k_shortest_costs(p, r, s, goal, k, w)?;
+    // The pairs: at most one per node.
     r.mem
-        .grow(n.saturating_mul(64) + n.saturating_mul(k).saturating_mul(32))?;
-    let d = petgraph::algo::k_shortest_path(p, I::new(s), goal.map(I::new), k, |e| {
-        kernels::cost(p, w, e.id())
-    });
-    let mut pairs: Vec<(usize, f64)> = d.into_iter().map(|(v, c)| (v.index(), c)).collect();
-    pairs.sort_unstable_by_key(|x| x.0);
+        .grow(d.iter().flatten().count() * size_of::<(usize, f64)>())?;
+    let pairs: Vec<(usize, f64)> = d
+        .iter()
+        .enumerate()
+        .filter_map(|(v, c)| c.map(|c| (v, c)))
+        .collect();
     trace!("petgraph", "{pairs:?}");
     let mut rows = OutRows::new();
     for (v, c) in pairs {
         r.emit(&mut rows, vec![id_value(p, v), Value::Float(c)])?;
     }
     Ok(rows_output(rows))
+}
+
+/// A heap entry of [`k_shortest_costs`]: petgraph's `MinScored` (0.8.3
+/// `src/scored.rs`, MIT, licence text in [`super::projection`]): the
+/// smallest score first, equal scores equal, NaN last.
+#[derive(Debug, Clone, Copy)]
+struct KMin<I>(f64, I);
+
+impl<I> PartialEq for KMin<I> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl<I> Eq for KMin<I> {}
+
+impl<I> PartialOrd for KMin<I> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<I> Ord for KMin<I> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        let (a, b) = (self.0, other.0);
+        if a == b {
+            Ordering::Equal
+        } else if a < b {
+            Ordering::Greater
+        } else if a > b {
+            Ordering::Less
+        } else if a.is_nan() && b.is_nan() {
+            Ordering::Equal
+        } else if a.is_nan() {
+            Ordering::Less
+        } else {
+            Ordering::Greater
+        }
+    }
+}
+
+/// The cost of the `k`-th shortest walk from `s` to each node, `None`
+/// where fewer than `k` exist (or after `goal`'s `k`-th, which stops the
+/// search). Ported from petgraph 0.8.3 `src/algo/k_shortest_path.rs`
+/// (`k_shortest_path`; MIT, licence text in [`super::projection`]; rmp
+/// #175): the same heap, pushes and pops, so the same costs. Modified: the
+/// heap grows through [`super::mem::Mem::push_heap`], each growth reserved first,
+/// because its length depends on the data (at most one entry per edge
+/// entry of each of the first `k` visits of every node); dense arrays
+/// instead of petgraph's map.
+fn k_shortest_costs<I: Ix>(
+    p: &DiskProjection<I>,
+    r: &mut Run<'_, '_>,
+    s: usize,
+    goal: Option<usize>,
+    k: usize,
+    w: bool,
+) -> Result<Vec<Option<f64>>, Error> {
+    use petgraph::visit::IntoEdges;
+    let n = p.node_count();
+    r.mem
+        .grow(n * (size_of::<usize>() + size_of::<Option<f64>>()))?;
+    let mut counter = vec![0usize; n];
+    let mut scores: Vec<Option<f64>> = vec![None; n];
+    let mut visit_next = BinaryHeap::new();
+    r.mem.push_heap(&mut visit_next, KMin(0.0, I::new(s)))?;
+    while let Some(KMin(node_score, node)) = visit_next.pop() {
+        let v = node.index();
+        counter[v] += 1;
+        let current = counter[v];
+        if current > k {
+            continue;
+        }
+        if current == k {
+            scores[v] = Some(node_score);
+        }
+        if goal == Some(v) && current == k {
+            break;
+        }
+        for edge in p.edges(node) {
+            r.mem.push_heap(
+                &mut visit_next,
+                KMin(node_score + kernels::cost(p, w, edge.id()), edge.target()),
+            )?;
+        }
+    }
+    Ok(scores)
 }
 
 fn run_all_simple(r: &mut Run<'_, '_>) -> Result<Output, Error> {

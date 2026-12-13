@@ -294,28 +294,6 @@ impl Iterator for NbrIter<'_> {
     }
 }
 
-/// The number of common elements of two ascending sequences.
-pub(crate) fn intersect_count(
-    a: impl IntoIterator<Item = usize>,
-    b: impl IntoIterator<Item = usize>,
-) -> usize {
-    let (mut a, mut b) = (a.into_iter(), b.into_iter());
-    let (mut x, mut y) = (a.next(), b.next());
-    let mut c = 0;
-    while let (Some(i), Some(j)) = (x, y) {
-        match i.cmp(&j) {
-            std::cmp::Ordering::Less => x = a.next(),
-            std::cmp::Ordering::Greater => y = b.next(),
-            std::cmp::Ordering::Equal => {
-                c += 1;
-                x = a.next();
-                y = b.next();
-            }
-        }
-    }
-    c
-}
-
 /// The simple graph of `p` (module documentation) in the run's
 /// orientation, or of both directions of every edge if `both` (K-1
 /// colouring, rmp #68).

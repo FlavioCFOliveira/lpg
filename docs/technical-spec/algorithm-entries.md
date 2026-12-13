@@ -225,7 +225,7 @@ Rule: TS-25 Memory ([algorithms.md](algorithms.md#ts-25-graph-algorithms)). Sour
 | 001 | Breadth-first search | B | visited, queue; one result row holding the visit list (O(N) value) | `kernels.rs:342-349` |
 | 002 | Depth-first search | B | visited, stack; one row with the list | `kernels.rs:420-423` |
 | 003 | Neighbourhood at hop | B | `known` O(N), levels | `traversal.rs:422-424, 453` |
-| 004 | Path expansion and reachable subgraph | B\* / C | `path.expand`: replace edge flags `used: vec![false; m]` by the set of edges on the current path (≤ maxHops); `subgraph_nodes`: B; `subgraph_all`: C, one result row whose relationship list can hold all E edges (MAGE's result shape) plus `taken` O(E) | `traversal.rs:766, 815, 900-920` |
+| 004 | Path expansion and reachable subgraph | B\* / C | `path.expand`: replace edge flags `used: vec![false; m]` by the set of edges on the current path (≤ maxHops); `subgraph_nodes`: B; `subgraph_all`: C, one result row whose relationship list can hold all E edges (MAGE's result shape) plus `taken` O(E); the queue, result and pending `Both` edges at their bounds, the relationships counted first, the lists and the row's encoding reserved at their lengths (rmp #173) | `traversal.rs:766, 815, 900-920` |
 | 006 | Random walk | B | walks streamed to the spool; per worker one walk and the choices of one step, as many as the largest degree, reserved (rmp #159) | `traversal.rs:941-1000` |
 | 007 | Topological sort | B | in-degrees O(N) | `kernels.rs:459-465` |
 | 008 | Ancestors and descendants | B | `seen` O(N); one row with an O(N) list | `traversal.rs:1094-1113` |
@@ -238,14 +238,14 @@ Rule: TS-25 Memory ([algorithms.md](algorithms.md#ts-25-graph-algorithms)). Sour
 | 019 | Bellman-Ford | B | round arrays O(N) | `paths.rs:769-778` |
 | 020 | Negative-cycle detection | B | petgraph `find_negative_cycle` O(N) | `paths.rs:958-960` |
 | 021 | SPFA | B | petgraph `spfa` O(N) | `paths.rs:990-991` |
-| 023 | Delta-stepping | B | distances, buckets O(N) | `paths.rs:1031-1035` |
+| 023 | Delta-stepping | B | distances, buckets O(N); a phase's relaxation requests, at most one per row entry of the frontier, each block's vector at its count (rmp #173) | `paths.rs:1031-1035` |
 | 024 | Johnson | B\* | collected every source's distance array before the rewrite (n² f64 reserved, `paths.rs:1131-1146` at `4ca8972`) → each block writes its rows to its own spool, spools concatenated in block order (`Sched::map_spooled`) | `paths.rs:1128-1156` |
 | 025 | Floyd-Warshall | C | petgraph returns `HashMap<(N, N), K>`: ≈ (2·sizeof(I) + 8)·N² bytes plus hash overhead | `paths.rs:1210-1211`; petgraph 0.8.3 `src/algo/floyd_warshall.rs:91-94` |
 | 026 | Seidel | C | `DMatrix<u64>` k×k (three of them) per component + result map: ≈ 24·k² B, k = largest component | `paths.rs:1261-1267, 1305-1316` |
 | 027 | All-pairs shortest distances | B\* | same as 024 (n² f64 reserved before the rewrite, `paths.rs:1346-1362` at `4ca8972`) → `Sched::map_spooled` | `paths.rs:1342-1372` |
 | 028 | All shortest paths between nodes | B | Dijkstra tree O(N); predecessors computed per node from incoming edges | `paths.rs:1384-1469` |
 | 029 | Yen's k shortest paths | B\* | `removed_edges: vec![false; m]` per spur → set of removed edges (≤ k × path length) | `paths.rs:1588-1602` |
-| 030 | Length of the k-th shortest path | B | petgraph `k_shortest_path`: counter O(N) + score map | `paths.rs:1723`; petgraph `src/algo/k_shortest_path.rs` (counter `vec![0; node_count]`) |
+| 030 | Length of the k-th shortest path | B | petgraph `k_shortest_path`, ported (rmp #175): counter and scores O(N); the heap, at most one entry per row entry of each of a node's first k visits, grows with each growth reserved first | `paths.rs:1723`; petgraph `src/algo/k_shortest_path.rs` (counter `vec![0; node_count]`) |
 | 031 | All simple paths | B | visited O(N), DFS stack ≤ N; output spooled | `paths.rs:1870-1873` |
 | 032 | Longest path in a DAG | B | O(N) arrays | `paths.rs:1939-1940` |
 | 034 | Degree centrality | B | values O(N) (8 B/node) | `centrality.rs:263` |
@@ -287,7 +287,7 @@ Rule: TS-25 Memory ([algorithms.md](algorithms.md#ts-25-graph-algorithms)). Sour
 | 115 | Resource allocation | A\* | as 112 | same |
 | 116 | Same community | A | two property reads | `functions.rs:631-656` |
 | 117 | Total neighbours | A\* | as 112 | same |
-| 120 | Triangle count and listing | B\* | disk `Simple` + counts O(N); streaming intersections | `measures.rs:205-312` |
+| 120 | Triangle count and listing | B\* | disk `Simple` + counts O(N); streaming intersections; the counts over the degree-ordered orientation of 121 (rmp #176) | `measures.rs:205-312` |
 | 121 | Clustering coefficient | B\* | disk `Simple` + `lcc` O(N); with `semantics: "GRAPHALYTICS"` a second disk `Simple` (both directions); a disk graph of the degree-ordered orientation, ranks and counts O(N), per worker two rows of the orientation (rmp #167) | `measures.rs:330-357, 360-382` |
 | 123 | Eccentricity and related measures | B | per-source distances per worker (4·N f64 reserved) | `measures.rs:436-446` |
 | 128 | Girth | B | `depth`, `tree` O(N) | `measures.rs:484-485, 540` |
@@ -297,14 +297,14 @@ Rule: TS-25 Memory ([algorithms.md](algorithms.md#ts-25-graph-algorithms)). Sour
 | 151 | Number of spanning trees | C | `i64` matrix k×k per component: 8·k² B | `trees.rs:600-603` |
 | 153 | Steiner tree | B | `state`, `next` O(N) | `trees.rs:666-667` |
 | 154 | Prize-collecting Steiner tree | C | edge list `&[(usize, usize, f64)]` O(E) and adjacency lists for the Goemans–Williamson growth: ≈ 24·E B + lists | `trees.rs:886, 1047-1048, 1140-1142` |
-| 155 | Maximum flow | C | residual network arcs O(E) mutable (push-relabel); reserve formula at `flow.rs:417` | `flow.rs:198-262, 318-336` |
-| 157 | Minimum-cost flow | C | same network O(E); reserve at `flow.rs:543` | `flow.rs:442-543` |
+| 155 | Maximum flow | C | residual network arcs O(E) mutable (push-relabel), counted first (two per row entry and per distinct source and target) and allocated at that length, reserved by `flow::network` (rmp #174) | `flow.rs:198-262, 318-336` |
+| 157 | Minimum-cost flow | C | same network O(E), reserved by `flow::network` (rmp #174) | `flow.rs:442-543` |
 | 161 | Maximum and maximal matching | C | petgraph `UnGraph` copy: n·64 + m·48 B reserved | `matching.rs:274-314` |
 | 163 | Bipartite matching | B\* | disk `Simple` + colour/matched/visited O(N) | `matching.rs:343-419` |
 | 169 | Maximal cliques | B\* | disk `Simple`; Bron–Kerbosch sets ≤ max degree per level; output spooled | `matching.rs:436-514` |
 | 171 | Clique counting | B\* | disk `Simple`; counts per node per size O(N·ω) | `matching.rs:545-559` |
 | 173 | Greedy colouring | B\* / C | disk `Simple`, colours O(N); strategy `saturation_largest_first`: C (`distinct: Vec<BTreeSet>` up to O(E)) | `matching.rs:601-818` |
-| 174 | DSatur colouring | C | petgraph `dsatur_coloring`: `adj_color_map = vec![HashSet::new(); n]`, Σ ≤ O(E) | petgraph 0.8.3 `src/algo/coloring.rs:71-74` |
+| 174 | DSatur colouring | C | petgraph `dsatur_coloring`, ported (rmp #175): the heap at its number of pushes, n plus the row entries; each node's distinct neighbour colours, at most its degree, Σ ≤ O(E); reserved before they are filled | petgraph 0.8.3 `src/algo/coloring.rs:71-74` |
 | 176 | K-1 colouring | B\* | disk undirected `Simple` + colours O(N) | `matching.rs:870-930` |
 | 177 | Greedy feedback arc set | C | petgraph `DiGraph` copy: n·128 + m·96 B reserved | `matching.rs:959-980` |
 | 178 | Set cover | A | argument lists (64 B per pair) | `matching.rs:1004-1030` |

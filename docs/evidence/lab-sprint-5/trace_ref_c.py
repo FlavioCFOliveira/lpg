@@ -625,21 +625,26 @@ def lcc_ref(g, t):
     return ev, vals
 
 
-def lcc_triangles_ref(g):
-    """121 (rmp #167): each triangle once, from its lowest rank in the
-    degree order (degree, then node index): for each rank a and each rank
-    b > a adjacent to it, ascending, the ranks c > b adjacent to both, one
-    event "tri: a b [c, ...]" with node indexes, in the block of rank a (GAP
-    benchmark suite `tc.cc` `OrderedCount`, BSD-3-Clause). Returns the
+def lcc_triangles_ref(g, max_degree=None):
+    """120, 121 (rmp #167, #176): each triangle once, from its lowest rank
+    in the degree order (degree in the simple graph, then node index): for
+    each rank a and each rank b > a adjacent to it, ascending, the ranks
+    c > b adjacent to both, one event "tri: a b [c, ...]" with node
+    indexes, in the block of rank a (GAP benchmark suite `tc.cc`
+    `OrderedCount`, BSD-3-Clause). A node whose projected degree exceeds
+    `maxDegree` is left out of every edge (and gets -1, 120). Returns the
     events with their blocks and the triangles of each node, checked
-    against NetworkX."""
+    against `triangles_ref`'s counts and NetworkX."""
     n = g["n"]
     s = simple(g)
+    out, _ = adjacency(g, "UNDIRECTED")
+    ex = [max_degree is not None and len(out[v]) > max_degree for v in range(n)]
     node = sorted(range(n), key=lambda v: (len(s[v]), v))
     rank = [0] * n
     for i, v in enumerate(node):
         rank[v] = i
-    up = [sorted(rank[w] for w in s[node[a]] if rank[w] > a) for a in range(n)]
+    up = [[] if ex[node[a]] else sorted(rank[w] for w in s[node[a]] if rank[w] > a and not ex[w])
+          for a in range(n)]
     ev, t = [], [0] * n
     for a in range(n):
         for i, b in enumerate(up[a]):
@@ -649,10 +654,13 @@ def lcc_triangles_ref(g):
             for c in cs:
                 t[node[c]] += 1
             ev.append((f"tri: {node[a]} {node[b]} {fmt([node[c] for c in cs])}", a))
-    G = nx.Graph()
-    G.add_nodes_from(range(n))
-    G.add_edges_from((a, b) for a, b, *_ in g["edges"] if a != b)
-    assert t == [nx.triangles(G, v) for v in range(n)]
+    t = [-1 if ex[v] else t[v] for v in range(n)]
+    assert t == triangles_ref(g, max_degree)[1]
+    if max_degree is None:
+        G = nx.Graph()
+        G.add_nodes_from(range(n))
+        G.add_edges_from((a, b) for a, b, *_ in g["edges"] if a != b)
+        assert t == [nx.triangles(G, v) for v in range(n)]
     return ev, t
 
 
@@ -2174,14 +2182,17 @@ def main():
     cases["093"] = case("ug", "gds.kcore.stream", {}, kinds=["peel", "level"], want=ev, concurrency=par, rows=ids_rows(core),
                         source="kcore_ref; GDS KCoreDecomposition.java; Batagelj-Zaversnik")
     # 120, 121.
-    ev, t, lst = triangles_ref(G["ug"])
+    _, t, lst = triangles_ref(G["ug"])
+    # The counts by the degree-ordered orientation (rmp #176).
+    ev = take(lcc_triangles_ref(G["ug"])[0])
     cases["120"] = case("ug", "gds.triangleCount.stream", {}, kinds=["tri"], want=ev, concurrency=par, rows=ids_rows(t),
-                        source="graphina parallel/triangles.rs; GDS IntersectingTriangleCount.java")
+                        source="lcc_triangles_ref (GAP tc.cc OrderedCount); graphina parallel/triangles.rs")
     cases["120 listing"] = case("ug", "gds.triangles", {}, kinds=[], want=[], concurrency=par, rows=[[N(a), N(b), N(c)] for a, b, c in lst],
                                 source="triangles_ref")
-    ev5, t5, lst5 = triangles_ref(G["ug"], max_degree=3)
+    _, t5, lst5 = triangles_ref(G["ug"], max_degree=3)
+    ev5 = take(lcc_triangles_ref(G["ug"], max_degree=3)[0])
     cases["120 maxDegree 3"] = case("ug", "gds.triangleCount.stream", {"maxDegree": 3}, kinds=["tri"], want=ev5, concurrency=par,
-                                    rows=ids_rows(t5), source="triangles_ref; GDS maxDegree measured rmp #67")
+                                    rows=ids_rows(t5), source="lcc_triangles_ref; GDS maxDegree measured rmp #67")
     cases["120 listing maxDegree 3"] = case("ug", "gds.triangles", {"maxDegree": 3}, kinds=[], want=[], concurrency=(1,),
                                             rows=[[N(a), N(b), N(c)] for a, b, c in lst5], source="triangles_ref")
     ev, vals = lcc_ref(G["ug"], t)

@@ -813,13 +813,26 @@ fn subgraph<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Vec<usi
     h.begin_sequence_at_start = r.cfg.bool("beginSequenceAtStart");
     let n = p.node_count();
     let mut visited = r.mem.vec(n, false)?;
-    r.mem.grow(3 * n * size_of::<usize>())?;
-    let mut queue = std::collections::VecDeque::new();
+    // Each node enters the queue once and the result at most twice (once
+    // when popped, once as the far end of a `Both` pair); a node's
+    // pending `Both` edges are at most its edges (rmp #173). All three are
+    // allocated at those capacities, reserved first.
+    let widest = (0..n)
+        .map(|v| p.out(v).size_hint().0 + p.inc(v).size_hint().0)
+        .max()
+        .unwrap_or(0);
+    r.mem.grow(
+        n * size_of::<(usize, i64)>()
+            + 2 * n * size_of::<usize>()
+            + widest * size_of::<(u64, usize)>(),
+    )?;
+    let mut queue = std::collections::VecDeque::with_capacity(n);
     for s in &starts {
         queue.push_back((*s, 0i64));
         visited[*s] = true;
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(2 * n);
+    let mut seen: Vec<(u64, usize)> = Vec::with_capacity(widest);
     while let Some((v, hops)) = queue.pop_front() {
         trace!("pop", "{v} {hops}");
         if hops > h.max_hops {
@@ -836,9 +849,11 @@ fn subgraph<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Vec<usi
         if !h.continue_expanding(b, hops + 1) {
             continue;
         }
-        let mut seen: Vec<(u64, usize)> = Vec::new();
+        seen.clear();
         for outgoing in [false, true] {
-            for (w, slot) in side(p, v, outgoing) {
+            let adj = if outgoing { p.out(v) } else { p.inc(v) };
+            for (w, slot) in adj {
+                let w = w.index();
                 if visited[w] {
                     continue;
                 }
@@ -904,17 +919,35 @@ fn subgraph_all<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Out
     // Each relationship once: under `UNDIRECTED` `out` lists an edge from
     // both ends (rmp #71).
     let mut taken = r.mem.vec(p.edge_count(), false)?;
-    let mut rels = Vec::new();
+    // The relationships are counted first, so that the list is allocated
+    // at its length (rmp #173).
+    let mut count = 0usize;
     for v in &nodes {
         for (w, slot) in p.out(*v) {
             if member[w.index()] && !std::mem::replace(&mut taken[slot], true) {
-                r.mem.grow(crate::query::exec::value_bytes(&Value::Null))?;
+                count += 1;
+            }
+        }
+    }
+    taken.fill(false);
+    // Each list is a vector and then its copy in the value's `Arc`, after
+    // the `Arc`'s two counters; the row's encoding takes at most 9 bytes
+    // per node or relationship (`types::record::put_value`) and a few for
+    // the headers.
+    let lists = nodes.len() + count;
+    r.mem
+        .grow(2 * lists * size_of::<Value>() + 2 * 2 * size_of::<usize>())?;
+    let mut rels = Vec::with_capacity(count);
+    for v in &nodes {
+        for (w, slot) in p.out(*v) {
+            if member[w.index()] && !std::mem::replace(&mut taken[slot], true) {
                 rels.push(Value::Edge(p.edge_id(slot)));
             }
         }
     }
     let list: Vec<Value> = nodes.iter().map(|v| Value::Node(p.id(*v))).collect();
     let mut rows = OutRows::new();
+    rows.reserve_row(r.mem, 9 * lists + 64)?;
     r.emit(
         &mut rows,
         vec![Value::List(list.into()), Value::List(rels.into())],

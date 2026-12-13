@@ -5,14 +5,13 @@
 //!
 //! * **120, 121** (parallel) count over the simple undirected graph
 //!   ([`super::kernels::simple`]): node `v`'s triangles are the edges
-//!   among its neighbours, half the sum over its neighbours `w` of
-//!   `|N(v) ∩ N(w)|`, the intersection of two sorted rows. Each block
-//!   computes its own nodes' counts, so no count is shared between
-//!   blocks; `gds.triangles` lists each triangle `(a, b, c)`, `a < b < c`,
-//!   from its smallest node, blocks concatenated in order. graphina @
-//!   `212717ec4749` `parallel/triangles.rs` (rayon) and LAGraph
-//!   `LAGr_TriangleCount.c` count by the same row intersections (MIT and
-//!   BSD methods, written here); GDS's `triangle/IntersectingTriangleCount
+//!   among its neighbours, each triangle counted once over the
+//!   degree-ordered orientation (below; rmp #167, #176);
+//!   `gds.triangles` lists each triangle `(a, b, c)`, `a < b < c`, from
+//!   its smallest node, by intersecting sorted rows, blocks concatenated
+//!   in order. graphina @ `212717ec4749` `parallel/triangles.rs` (rayon)
+//!   and LAGraph `LAGr_TriangleCount.c` count by row intersections (MIT
+//!   and BSD methods, written here); GDS's `triangle/IntersectingTriangleCount
 //!   .java` (studied) intersects sorted adjacency lists too. GDS's rules,
 //!   measured on GDS 2026.09.0 (rmp #67): counts equal the simple graph's
 //!   (parallel edges once, self-loops never); a node whose projected
@@ -40,23 +39,24 @@
 //!   graphs, which have neither (`definition.tex:28`). Under `UNDIRECTED`
 //!   it equals the coefficient above on a graph without self-loops.
 //!   `triangleCountProperty` fails with 22N11.
-//! * **121's triangles** (both semantics, rmp #167) are counted once each,
-//!   not once per neighbour pair: the simple graph is oriented from lower
-//!   to higher rank, a node's rank ordering it by degree, then by index,
-//!   into a derived graph on disk whose rows hold the higher ranks
-//!   ascending; each triangle `a < b < c` is found from `a` by merging
-//!   `a`'s row past `b` with `b`'s row, and adds to each of its three
-//!   nodes (GAP benchmark suite @ `941462c` `src/tc.cc:52-73, 96-97`,
-//!   `OrderedCount` after `RelabelByDegree`, BSD-3-Clause; NetworKit @
-//!   `a5da93d` `TriangleEdgeScore.cpp:23-26` orients edges by degree with
-//!   the index as the tie-break, MIT; methods written here). Blocks of
-//!   ranks run in parallel and add to per-node atomic counters, so the
-//!   counts are exact at any `concurrency`. The work is bounded by the
-//!   sum, over the oriented edges, of the two rows' lengths, instead of
-//!   the sum of the squared degrees. Each edge's payload holds its
-//!   directions in the run's orientation, so a triangle adds, under
-//!   Graphalytics' semantics, the number of edges joining the node's two
-//!   partners.
+//! * **120's counts and 121's triangles** (both semantics of 121; rmp
+//!   #167, #176) are counted once each, not once per neighbour pair: the
+//!   simple graph is oriented from lower to higher rank, a node's rank
+//!   ordering it by degree, then by index, into a derived graph on disk
+//!   whose rows hold the higher ranks ascending; each triangle `a < b < c`
+//!   is found from `a` by merging `a`'s row past `b` with `b`'s row, and
+//!   adds to each of its three nodes (GAP benchmark suite @ `941462c`
+//!   `src/tc.cc:52-73, 96-97`, `OrderedCount` after `RelabelByDegree`,
+//!   BSD-3-Clause; NetworKit @ `a5da93d` `TriangleEdgeScore.cpp:23-26`
+//!   orients edges by degree with the index as the tie-break, MIT; methods
+//!   written here). Blocks of ranks run in parallel and add to per-node
+//!   atomic counters, so the counts are exact at any `concurrency`. The
+//!   work is bounded by the sum, over the oriented edges, of the two rows'
+//!   lengths, instead of the sum of the squared degrees. Each edge's
+//!   payload holds its directions in the run's orientation, so a triangle
+//!   adds, under Graphalytics' semantics, the number of edges joining the
+//!   node's two partners. A node that `maxDegree` excludes (120) is left
+//!   out of the orientation.
 //! * **123** copies graphalgs @ `1f8a412ef4af` `src/metrics.rs`
 //!   (`eccentricity`, `diameter`, `radius`, `weighted_eccentricity`; MIT,
 //!   "Copyright (c) 2021 PrototypeRailGun", licence text in
@@ -222,51 +222,17 @@ fn excluded<I: Ix>(p: &DiskProjection<I>, r: &Run<'_, '_>) -> Result<Vec<bool>, 
 }
 
 /// The triangles of each node over `s`, without the excluded nodes; −1
-/// for an excluded node (module documentation).
+/// for an excluded node (module documentation), counted once each over the
+/// degree-ordered orientation ([`Oriented`], rmp #176).
 fn triangle_counts(s: &Simple, ex: &[bool], r: &mut Run<'_, '_>) -> Result<Vec<i64>, Error> {
-    let n = s.len();
-    let mut t = r.mem.vec(n, 0i64)?;
-    let any = ex.contains(&true);
-    r.sched.fill(&mut t, |_, range, out| {
-        for (o, v) in out.iter_mut().zip(range) {
-            if ex[v] {
-                *o = -1;
-                continue;
-            }
-            let nv = s.of(v);
-            let mut twice = 0usize;
-            #[cfg(test)]
-            let mut each = Vec::new();
-            for w in nv {
-                if ex[w] {
-                    continue;
-                }
-                let c = if any {
-                    common(nv, s.of(w), ex)
-                } else {
-                    super::derived::intersect_count(nv, s.of(w))
-                };
-                #[cfg(test)]
-                each.push((w, c));
-                twice += c;
-            }
-            *o = (twice / 2) as i64;
-            trace!("tri", "{v} {each:?} {}", *o);
-        }
-    })?;
-    Ok(t)
-}
-
-/// The common elements of two ascending sequences that `ex` keeps.
-fn common(
-    a: impl IntoIterator<Item = usize>,
-    b: impl IntoIterator<Item = usize>,
-    ex: &[bool],
-) -> usize {
-    super::derived::intersect_count(
-        a.into_iter().filter(|x| !ex[*x]),
-        b.into_iter().filter(|x| !ex[*x]),
-    )
+    let up = Oriented::of(s, None, Some(ex), r.mem)?;
+    let t = up.triangles(r, false)?;
+    drop(up);
+    r.mem.grow(s.len() * size_of::<i64>())?;
+    Ok(t.into_iter()
+        .zip(ex)
+        .map(|(c, x)| if *x { -1 } else { c as i64 })
+        .collect())
 }
 
 /// The degree-ordered orientation of a simple undirected graph, for the
@@ -290,12 +256,19 @@ impl Oriented {
     /// self-loops), whose edges and their directions are those of `dir`:
     /// every edge `v → u` of `dir` adds its direction to the pair `{v, u}`,
     /// and every pair of `sym` is an edge of `dir` one way or both. Without
-    /// `dir`, every pair of `sym` is an edge both ways, pushed once.
+    /// `dir`, every pair of `sym` is an edge both ways, pushed once. An edge
+    /// with an end that `ex` marks is left out.
     ///
     /// # Errors
     ///
     /// As [`Mem::grow`] and [`RunCsr`]; the graphs' read errors.
-    fn of(sym: &Simple, dir: Option<&Simple>, mem: &mut Mem<'_>) -> Result<Oriented, Error> {
+    fn of(
+        sym: &Simple,
+        dir: Option<&Simple>,
+        ex: Option<&[bool]>,
+        mem: &mut Mem<'_>,
+    ) -> Result<Oriented, Error> {
+        let out = |v: usize| ex.is_some_and(|ex| ex[v]);
         let n = sym.len();
         // The degrees, the ranks and the node of each rank.
         mem.grow(n * 3 * size_of::<usize>())?;
@@ -311,8 +284,14 @@ impl Oriented {
         let mut seq = 0u64;
         for v in 0..n {
             mem.st.tick()?;
+            if out(v) {
+                continue;
+            }
             if let Some(dir) = dir {
                 for u in dir.of(v) {
+                    if out(u) {
+                        continue;
+                    }
                     let (rv, ru) = (rank[v], rank[u]);
                     if rv < ru {
                         b.push(mem, rv, ru, seq, UP)?;
@@ -323,7 +302,7 @@ impl Oriented {
                 }
             } else {
                 for u in sym.of(v) {
-                    if rank[v] < rank[u] {
+                    if rank[v] < rank[u] && !out(u) {
                         b.push(mem, rank[v], rank[u], seq, UP | DOWN)?;
                         seq += 1;
                     }
@@ -511,7 +490,7 @@ fn local_clustering<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result
     let t: Vec<f64> = if r.cfg.has("triangleCountProperty") {
         p.node_values(0, r.mem)?
     } else {
-        let up = Oriented::of(&s, None, r.mem)?;
+        let up = Oriented::of(&s, None, None, r.mem)?;
         up.triangles(r, false)?
             .into_iter()
             .map(|c| c as f64)
@@ -545,10 +524,10 @@ fn directed_clustering<I: Ix>(
     // Under `UNDIRECTED` the outgoing rows are `both`'s: every pair is an
     // edge both ways.
     let up = if p.orientation == Orientation::Undirected {
-        Oriented::of(&both, None, r.mem)?
+        Oriented::of(&both, None, None, r.mem)?
     } else {
         let out = kernels::simple(p, r.mem)?;
-        Oriented::of(&both, Some(&out), r.mem)?
+        Oriented::of(&both, Some(&out), None, r.mem)?
     };
     let t = up.triangles(r, true)?;
     drop(up);

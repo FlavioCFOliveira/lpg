@@ -1220,3 +1220,64 @@ fn lab_c_alg() {
         }
     });
 }
+
+/// rmp #173 to #175: the calls whose heap outgrew their reservations on a
+/// node of large degree (TEST 1426 on rmp #159) stay within them under the
+/// memory check (`algo::mem_check`, which fails the run with 50N00):
+/// ALG-004 `pathSubgraphAll`, 023, 030, 155, 157 and 174 of the table, at
+/// `concurrency` 1 and 4, on the exit graph plus 20 000 edges, once from
+/// node 10 to 1 000 leaves (a node of degree 20 000) and once between
+/// random nodes.
+#[test]
+fn large_degree_calls_stay_within_their_reservations() {
+    use rand::{RngExt, SeedableRng};
+    const CHECKED: [(u16, &str); 6] = [
+        (4, "gds.pathSubgraphAll.stream"),
+        (23, "gds.allShortestPaths.delta.stream"),
+        (30, "gds.kShortestPath.stream"),
+        (155, "gds.maxFlow.stream"),
+        (157, "gds.maxFlow.minCost.stream"),
+        (174, "gds.dsaturColoring.stream"),
+    ];
+    current(async {
+        let mut r = rand::rngs::ChaCha8Rng::seed_from_u64(159);
+        let mut hub = EDGES.to_vec();
+        hub.extend((0..20_000).map(|i| (10, 11 + i % 1000, "D", 1.0)));
+        let mut spread = EDGES.to_vec();
+        spread.extend((0..20_000).map(|_| {
+            (
+                11 + r.random_range(0..1000usize),
+                11 + r.random_range(0..1000usize),
+                "D",
+                1.0,
+            )
+        }));
+        let mut failures = Vec::new();
+        for (name, edges) in [("hub", hub), ("spread", spread)] {
+            let g = Graph::with_edges(&edges, 1011, |_, _, w| w).await;
+            let mut ran = 0;
+            for call in table(&g) {
+                if !CHECKED.contains(&(call.alg, call.proc)) {
+                    continue;
+                }
+                for c in [1, 4] {
+                    let config = call
+                        .config
+                        .as_ref()
+                        .map(|cfg| crate::test_support::algo::with(cfg, "concurrency", int(c)));
+                    let tx = g.s.begin(TransactionOptions::default()).await.unwrap();
+                    if let Err(e) = g.rows_in(&tx, &call, config.as_ref(), false).await {
+                        failures.push(format!(
+                            "{name} ALG-{:03} {} at {c}: {e}",
+                            call.alg, call.proc
+                        ));
+                    }
+                    let _ = tx.rollback().await;
+                    ran += 1;
+                }
+            }
+            assert_eq!(ran, 2 * CHECKED.len(), "{name}");
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    });
+}

@@ -105,6 +105,26 @@ impl<'r> Mem<'r> {
         Ok(())
     }
 
+    /// Pushes `x` onto `h`, reserving the growth of its capacity first, as
+    /// [`Mem::push`] (a heap whose length depends on the data, rmp #175).
+    ///
+    /// # Errors
+    ///
+    /// As [`Mem::grow`].
+    pub(crate) fn push_heap<T: Ord>(
+        &mut self,
+        h: &mut std::collections::BinaryHeap<T>,
+        x: T,
+    ) -> Result<(), Error> {
+        if h.len() == h.capacity() {
+            let add = h.capacity().max(MIN_GROWTH);
+            self.grow((add + h.capacity()).saturating_mul(size_of::<T>()))?;
+            h.reserve_exact(add);
+        }
+        h.push(x);
+        Ok(())
+    }
+
     /// The budget of a spill primitive of the run (a projection or
     /// derived-graph sort, design Q5 §5.2; the output spool): operator
     /// workspace `ws`, which refuses past Q_op, or within [`HEADROOM`] of
