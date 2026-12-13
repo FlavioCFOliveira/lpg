@@ -216,10 +216,89 @@ pub(crate) struct Project {
 pub(crate) struct Pattern {
     /// The node variables.
     pub(crate) nodes: Vec<PNode>,
-    /// The edges, each pointing right after normalisation.
+    /// The edges, each pointing right after normalisation, and the
+    /// quantified steps ([`PEdge::rep`]).
     pub(crate) edges: Vec<PEdge>,
     /// The predicates, as conjuncts.
     pub(crate) predicates: Vec<Expr>,
+    /// The path values the pattern computes once its elements are bound
+    /// (rmp #201): the slot, and the slots of its parts in path order (a
+    /// node, then an edge and a node, or the walk slot of a quantified
+    /// step, which holds its own end node, per step).
+    pub(crate) paths: Vec<(Slot, Vec<Slot>)>,
+    /// The selective path patterns (rmp #200), each matched after the
+    /// rest of the pattern, with its own elements.
+    pub(crate) searches: Vec<SearchPattern>,
+    /// Conjuncts evaluated after the selective path patterns: the
+    /// graph-pattern `WHERE` conjuncts that read an element inside one of
+    /// them (other than its end nodes) or its path, and the edge
+    /// uniqueness checks of their edges.
+    pub(crate) post: Vec<Expr>,
+}
+
+/// A quantified step of a pattern (rmp #199; G035, G036): from its edge's
+/// `src` node to its `dst` node through `min..=max` iterations of `body`,
+/// each a trail of the body from its `entry` node to its `exit` node, the
+/// exit of one iteration being the entry of the next. The step's edge
+/// slot ([`PEdge::slot`]) holds the walk it matched, as a path value from
+/// the `src` node to the `dst` node.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Repeat {
+    /// The fewest iterations.
+    pub(crate) min: u64,
+    /// The most iterations; `None` for an unbounded quantifier.
+    pub(crate) max: Option<u64>,
+    /// One iteration, with its own slots.
+    pub(crate) body: Pattern,
+    /// The body's first node.
+    pub(crate) entry: Slot,
+    /// The body's last node.
+    pub(crate) exit: Slot,
+    /// The body's elements in path order: `entry`, then an edge and a
+    /// node per edge, ending with `exit`.
+    pub(crate) walk: Vec<Slot>,
+    /// The group variables (G035, G036): the body slot an iteration binds
+    /// and the slot of the list of its values over the iterations.
+    pub(crate) groups: Vec<(Slot, Slot)>,
+    /// A shortest-path search over the step (rmp #200), when the step is
+    /// the whole of a selective path pattern whose selector a
+    /// breadth-first search answers: `Some(true)` keeps every shortest
+    /// path per pair of end nodes, `Some(false)` one.
+    pub(crate) shortest: Option<bool>,
+}
+
+/// The selector of a selective path pattern (G005, G016–G020): which of
+/// the paths that share their end nodes it keeps. `ALL` (G015) keeps every
+/// path and binds as a pattern without selector.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Selector {
+    /// `ANY [k]`: `k` paths of the partition, any of them.
+    Any(Expr),
+    /// `ALL SHORTEST`: every path of the shortest length.
+    AllShortest,
+    /// `ANY SHORTEST`: one path of the shortest length.
+    AnyShortest,
+    /// `SHORTEST k`: the `k` shortest paths.
+    Shortest(Expr),
+    /// `SHORTEST k GROUPS`: every path of the `k` shortest lengths.
+    ShortestGroups(Expr),
+}
+
+/// A selective path pattern (rmp #200): its own elements and the
+/// predicates its selection follows (its element predicates, and the
+/// graph-pattern `WHERE` conjuncts that read only its end nodes and
+/// variables bound before it), the selector, its end nodes and the slot
+/// of its path.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct SearchPattern {
+    /// The path pattern; its [`Pattern::paths`] computes `path`.
+    pub(crate) pattern: Pattern,
+    /// The selector.
+    pub(crate) selector: Selector,
+    /// The slots of its first and last nodes.
+    pub(crate) ends: (Slot, Slot),
+    /// The slot of its path value.
+    pub(crate) path: Slot,
 }
 
 /// A node variable of a pattern.
@@ -232,8 +311,8 @@ pub(crate) struct PNode {
 }
 
 /// An edge of a pattern, from `src` to `dst` (indexes into
-/// [`Pattern::nodes`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// [`Pattern::nodes`]), or a quantified step between them.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PEdge {
     /// Its slot.
     pub(crate) slot: Slot,
@@ -246,6 +325,11 @@ pub(crate) struct PEdge {
     pub(crate) ty: Option<Option<u64>>,
     /// Whether an earlier part bound it.
     pub(crate) bound: bool,
+    /// Whether it matches an edge in either direction (`-[]-`, `<-[]->`;
+    /// G043).
+    pub(crate) both: bool,
+    /// The quantified step it stands for (rmp #199); `None` for an edge.
+    pub(crate) rep: Option<Box<Repeat>>,
 }
 
 /// A label, edge type or property key by name, with its token if one

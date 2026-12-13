@@ -40,9 +40,9 @@ use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::aggregate::{Accumulator, AggKind};
 use crate::query::expr::{Expr, Slot, condition, eval, is_true};
-use crate::query::plan::{Node, Op, Seek};
+use crate::query::plan::{BOTH, Node, Op, Seek};
 use crate::storage::error::Error as StorageError;
-use crate::storage::graph::{Adj, element_of};
+use crate::storage::graph::{Adj, IN, OUT, element_of};
 use crate::storage::sort::{Sorted, Sorter};
 use crate::types::record::{TooLarge, decode_row, decode_value, encode_row, encode_value};
 use crate::types::{Value, key};
@@ -167,9 +167,27 @@ pub(super) fn build(n: &Node, prof: &mut Option<Profiler>, asserting: bool) -> B
             node: 0,
             target: None,
             resume: None,
+            phase: OUT,
+            incoming: false,
             out: Queue::default(),
             done: false,
         }),
+        Op::Repeat(spec) => {
+            let input = child();
+            let fwd = child();
+            let bwd = child();
+            Box::new(super::path::Repeat::new(input, fwd, bwd, (**spec).clone()))
+        }
+        Op::Select {
+            selector,
+            ends,
+            path,
+        } => Box::new(super::path::Select::new(
+            child(),
+            selector.clone(),
+            *ends,
+            *path,
+        )),
         Op::Filter(e) => Box::new(Filter {
             child: child(),
             pred: e.clone(),
@@ -577,6 +595,11 @@ struct Expand {
     /// alone are read (rmp #144 typed, #154 untyped).
     target: Option<u64>,
     resume: Option<Vec<u8>>,
+    /// The direction being read: `dir`, or for [`BOTH`] (G043) first
+    /// [`OUT`], then [`IN`].
+    phase: u8,
+    /// [`BOTH`]: the current row's incoming entries are still to read.
+    incoming: bool,
     out: Queue,
     done: bool,
 }
@@ -591,21 +614,20 @@ impl Expand {
         let g = cx.st.graphs[self.graph];
         self.adj.clear();
         self.pos = 0;
+        let dir = if self.dir == BOTH {
+            self.phase
+        } else {
+            self.dir
+        };
         self.resume = match (self.ty, self.target) {
-            (Some(ty), Some(nbr)) => cx.tx.expand_into_chunk(
-                &g,
-                self.node,
-                self.dir,
-                ty,
-                nbr,
-                from,
-                BATCH,
-                &mut self.adj,
-            )?,
+            (Some(ty), Some(nbr)) => {
+                cx.tx
+                    .expand_into_chunk(&g, self.node, dir, ty, nbr, from, BATCH, &mut self.adj)?
+            }
             (None, Some(nbr)) => cx.tx.expand_into_any_type_chunk(
                 &g,
                 self.node,
-                self.dir,
+                dir,
                 nbr,
                 from,
                 BATCH,
@@ -613,7 +635,7 @@ impl Expand {
             )?,
             (_, None) => {
                 cx.tx
-                    .expand_chunk(&g, self.node, self.dir, self.ty, from, BATCH, &mut self.adj)?
+                    .expand_chunk(&g, self.node, dir, self.ty, from, BATCH, &mut self.adj)?
             }
         };
         Ok(())
@@ -629,10 +651,22 @@ impl Operator for Expand {
                 self.chunk(cx, Some(&from))?;
                 continue;
             }
+            if self.pos >= self.adj.len() && self.incoming {
+                // Either direction: the incoming entries after the
+                // outgoing ones.
+                self.incoming = false;
+                self.phase = IN;
+                self.chunk(cx, None)?;
+                continue;
+            }
             if self.pos < self.adj.len() {
                 let a = self.adj[self.pos];
                 self.pos += 1;
                 cx.st.tick()?;
+                if self.dir == BOTH && a.dir == IN && a.nbr == a.node {
+                    // A self-loop, already met as an outgoing entry.
+                    continue;
+                }
                 let input = self.input.as_ref().expect("an input row");
                 let row = input.row(self.row - 1);
                 if self.into && row[self.to] != Value::Node(a.nbr) {
@@ -677,6 +711,8 @@ impl Operator for Expand {
             if let (Value::Node(id), Some(target)) = (from, target) {
                 self.node = id;
                 self.target = target;
+                self.phase = OUT;
+                self.incoming = self.dir == BOTH;
                 self.chunk(cx, None)?;
             }
         }
@@ -691,6 +727,8 @@ impl Operator for Expand {
         self.resume = None;
         self.target = None;
         self.pos = 0;
+        self.phase = OUT;
+        self.incoming = false;
         self.out.clear();
         self.done = false;
     }
@@ -1364,13 +1402,26 @@ impl Aggregate {
     /// Applies the inputs of a row record (after its key values: the first
     /// aggregate it feeds, then the inputs) to the aggregates without a
     /// distinct set, in their order.
-    fn apply_row(&self, accs: &mut [Accumulator], rest: &[u8]) -> Result<(), Error> {
+    /// `wg` is the workspace of the group's `COLLECT_LIST` elements (rmp
+    /// #202): each element is charged to it before it is added.
+    fn apply_row(
+        &self,
+        accs: &mut [Accumulator],
+        rest: &[u8],
+        wg: &mut Workspace,
+        cx: &mut Cx<'_>,
+    ) -> Result<(), Error> {
         let (from, inputs) = read_len(rest)?;
         let inputs = decode_row(inputs).ok_or_else(corrupt)?;
         let mut it = inputs.iter();
         for ((_, kind, d, _), acc) in self.aggs.iter().zip(accs.iter_mut()).skip(from) {
             if !kind.dedupes(*d) {
-                acc.update(it.next().ok_or_else(corrupt)?)?;
+                let v = it.next().ok_or_else(corrupt)?;
+                let g = acc.list_growth(v);
+                if g > 0 {
+                    wg.must_grow(cx, g)?;
+                }
+                acc.update(v)?;
             }
         }
         if it.next().is_some() {
@@ -1422,6 +1473,10 @@ impl Aggregate {
         let base = cx.st.argument();
         let mut cur: Option<(Vec<u8>, Group)> = None;
         let mut row_buf = Vec::new();
+        // The `COLLECT_LIST` elements of the group being read: one group's
+        // list cannot spill, so its memory is granted past the quota and
+        // released when the group's row is written to C.
+        let mut wg = Workspace::part(1);
         while let Some((key, val)) = sb.next_record()? {
             cx.st.tick()?;
             let (gk, rest) = split_off(key, key.len().checked_sub(12).ok_or_else(corrupt)?)?;
@@ -1431,6 +1486,8 @@ impl Aggregate {
             if cur.as_ref().is_none_or(|(k, _)| k.as_slice() != gk) {
                 if let Some((_, g)) = cur.take() {
                     self.emit_group(g, &base, &mut c, &mut wc, &mut row_buf, cx)?;
+                    self.sample(wb.reserved() + wc.reserved() + wg.reserved());
+                    wg.release();
                 }
                 // The first record of a group is its state or its first row.
                 let (&tag, v) = val.split_first().ok_or_else(corrupt)?;
@@ -1462,7 +1519,7 @@ impl Aggregate {
                             .iter()
                             .map(|(_, kind, d, _)| Accumulator::new(*kind, *d))
                             .collect();
-                        self.apply_row(&mut accs, v)?;
+                        self.apply_row(&mut accs, v, &mut wg, cx)?;
                         Group {
                             kv,
                             accs,
@@ -1482,18 +1539,24 @@ impl Aggregate {
                 }
                 let (n, v) = read_len(v)?;
                 let (_, inputs) = split_off(v, n)?;
-                self.apply_row(&mut g.accs, inputs)?;
+                self.apply_row(&mut g.accs, inputs, &mut wg, cx)?;
             } else {
                 let acc = g.accs.get_mut(class - 1).ok_or_else(corrupt)?;
                 let (v, n) = decode_value(val).ok_or_else(corrupt)?;
                 if n != val.len() {
                     return Err(corrupt());
                 }
+                let g = acc.list_growth(&v);
+                if g > 0 {
+                    wg.must_grow(cx, g)?;
+                }
                 acc.update_deduped(&v)?;
             }
         }
         if let Some((_, g)) = cur.take() {
             self.emit_group(g, &base, &mut c, &mut wc, &mut row_buf, cx)?;
+            self.sample(wb.reserved() + wc.reserved() + wg.reserved());
+            wg.release();
         }
         self.sample(wb.reserved() + wc.reserved());
         drop(sb);

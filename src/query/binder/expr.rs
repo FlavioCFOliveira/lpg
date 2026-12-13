@@ -190,6 +190,17 @@ impl Binder<'_> {
             A::BindingTable(_) => return Err(unsupported("GE02")),
             A::Function(f) => self.bind_function(f, ctx)?,
             A::Aggregate(a) => self.bind_aggregate(a, ctx)?,
+            A::Literal(ast::Literal::List { elements, .. }) => {
+                // listValueConstructorByEnumeration (GV50, rmp #202):
+                // `LIST` and `ARRAY` are synonyms; the elements are value
+                // expressions, folded to a literal when all are constant.
+                gate("GV50")?;
+                let mut out = Vec::with_capacity(elements.len());
+                for x in elements {
+                    out.push(*self.sub(x, ctx)?);
+                }
+                Expr::Call(Func::List, out)
+            }
             A::Literal(l) => Expr::Lit(self.literal(l)?),
             A::Parameter(p) => Expr::Param(self.param(p)),
             A::SessionUser => Expr::SessionUser,
@@ -211,7 +222,14 @@ impl Binder<'_> {
                 Expr::Prop(src, self.tok(TokenKind::PropertyKey, &name.0))
             }
             A::Parenthesized(x) => *self.sub(x, ctx)?,
-            A::Path(_) => return Err(unsupported("GE06")),
+            A::Path(elements) => {
+                gate("GE06")?;
+                let mut args = Vec::with_capacity(elements.len());
+                for x in elements {
+                    args.push(*self.sub(x, ctx)?);
+                }
+                Expr::Call(Func::PathValue, args)
+            }
             A::ValueQuery(p) => self.at(p.1, |b| b.bind_value_query(&p.0))?,
             A::Case(c) => self.bind_case(c, ctx)?,
             A::Cast { .. } => return Err(unsupported("GA05")),
@@ -242,7 +260,10 @@ impl Binder<'_> {
                     ast::GeneralSetFunction::Sum => AggKind::Sum,
                     ast::GeneralSetFunction::StddevSamp => AggKind::StddevSamp,
                     ast::GeneralSetFunction::StddevPop => AggKind::StddevPop,
-                    ast::GeneralSetFunction::CollectList => return Err(unsupported("GF10")),
+                    ast::GeneralSetFunction::CollectList => {
+                        gate("GF10")?;
+                        AggKind::CollectList
+                    }
                 };
                 ctx.in_aggregate = true;
                 let x = self.at(expr.1, |b| b.bind_expr(&expr.0, ctx));
@@ -491,11 +512,22 @@ impl Binder<'_> {
                         Func::Abs
                     }
                     ast::UnaryFunction::ByteLength => return Err(unsupported("GV35")),
-                    ast::UnaryFunction::PathLength | ast::UnaryFunction::Elements => {
-                        return Err(unsupported("GF04"));
+                    ast::UnaryFunction::PathLength => {
+                        gate("GF04")?;
+                        Func::PathLength
                     }
-                    ast::UnaryFunction::Cardinality => return Err(unsupported("GF12")),
-                    ast::UnaryFunction::Size => return Err(unsupported("GF13")),
+                    ast::UnaryFunction::Elements => {
+                        gate("GF04")?;
+                        Func::Elements
+                    }
+                    ast::UnaryFunction::Cardinality => {
+                        gate("GF12")?;
+                        Func::Cardinality
+                    }
+                    ast::UnaryFunction::Size => {
+                        gate("GF13")?;
+                        Func::Size
+                    }
                     ast::UnaryFunction::Sin
                     | ast::UnaryFunction::Cos
                     | ast::UnaryFunction::Tan
@@ -526,7 +558,10 @@ impl Binder<'_> {
                         return Err(unsupported("GF01"));
                     }
                     ast::BinaryFunction::Log => return Err(unsupported("GF03")),
-                    ast::BinaryFunction::TrimList => return Err(unsupported("GV50")),
+                    ast::BinaryFunction::TrimList => {
+                        gate("GV50")?;
+                        Func::TrimList
+                    }
                 };
                 Expr::Call(func, vec![*self.sub(left, ctx)?, *self.sub(right, ctx)?])
             }

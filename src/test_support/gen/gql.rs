@@ -230,6 +230,9 @@ pub(crate) const UNDEFINED: &str = "42002";
 /// 22007, a date literal that is not a date (`src/query/binder/expr.rs`,
 /// `temporal_literal`).
 pub(crate) const BAD_DATE: &str = "22007";
+/// 22G05, a temporal component the value's type has not
+/// (`src/query/functions.rs`, `component`).
+pub(crate) const NO_COMPONENT: &str = "22G05";
 /// G1001, edges still exist: a `DELETE` without `DETACH` of a node that
 /// has an edge (`src/storage/graph.rs`, `delete_node`).
 pub(crate) const EDGES_STILL_EXIST: &str = "G1001";
@@ -337,40 +340,67 @@ pub(crate) fn statement(rng: &mut ChaCha8Rng, s: &mut GqlSchema) -> Statement {
     let (text, effect) = match rng.random_range(0..17) {
         0 => {
             let label = pick(rng, &s.labels).clone();
-            let count = format!("MATCH (n:{}) RETURN count(n) AS c", quote(&label));
+            let l = quote(&label);
+            let count = format!("MATCH (n:{l}) RETURN count(n) AS c");
             // The count, or the same count through a value query
-            // expression (GQ18, rmp #198).
-            let text = if rng.random_bool(0.5) {
-                count
-            } else {
-                format!("RETURN VALUE {{ {count} }} AS c")
+            // expression (GQ18, rmp #198), the cardinality of the collected
+            // nodes (GF10, GF12, rmp #202; a node is never NULL), or a
+            // count after `NEXT` (GQ20, rmp #203).
+            let text = match rng.random_range(0..4) {
+                0 => count,
+                1 => format!("RETURN VALUE {{ {count} }} AS c"),
+                2 => format!("MATCH (n:{l}) RETURN CARDINALITY(COLLECT_LIST(n)) AS c"),
+                _ => format!("MATCH (n:{l}) RETURN n NEXT RETURN count(n) AS c"),
             };
             (text, Effect::Read(Read::CountNodes { label }))
         }
         1 => {
             let ty = pick(rng, &s.edge_types).clone();
-            (
-                format!("MATCH ()-[e:{}]->() RETURN count(e) AS c", quote(&ty)),
-                Effect::Read(Read::CountEdges { ty }),
-            )
+            let t = quote(&ty);
+            // The count of the edges of a type, directly or through the
+            // path pattern forms that match each edge once (rmp #199–#201):
+            // an edge pointing left (G043), a path variable (G004), a
+            // quantified edge or path of one iteration (G036, G035, G038,
+            // G060), `ALL` (G015), and `ALL SHORTEST` over one iteration
+            // (G017), whose search keeps every edge between two nodes and
+            // finds a self-loop as a closed path of one iteration.
+            let text = match rng.random_range(0..7) {
+                0 => format!("MATCH ()-[e:{t}]->() RETURN count(e) AS c"),
+                1 => format!("MATCH ()<-[e:{t}]-() RETURN count(e) AS c"),
+                2 => format!("MATCH p = ()-[:{t}]->() RETURN count(p) AS c"),
+                3 => format!("MATCH ()-[e:{t}]->{{1}}() RETURN count(e) AS c"),
+                4 => format!("MATCH (()-[:{t}]->()){{1,1}} RETURN count(*) AS c"),
+                5 => format!("MATCH ALL ()-[e:{t}]->() RETURN count(e) AS c"),
+                _ => format!("MATCH ALL SHORTEST ()-[:{t}]->{{1,1}}() RETURN count(*) AS c"),
+            };
+            (text, Effect::Read(Read::CountEdges { ty }))
         }
         2 => {
             let (m, label, uid) = match_node(rng, s, &mut p);
             let key = pick(rng, &s.keys).clone();
-            (
-                format!("{m} RETURN n.{} AS v", quote(&key)),
-                Effect::Read(Read::Property { label, uid, key }),
-            )
+            // Directly, or through a `LET` variable (GQ09, rmp #204).
+            let text = if rng.random_bool(0.5) {
+                format!("{m} RETURN n.{} AS v", quote(&key))
+            } else {
+                format!("{m} LET v = n.{} RETURN v", quote(&key))
+            };
+            (text, Effect::Read(Read::Property { label, uid, key }))
         }
         3 => {
             let label = pick(rng, &s.labels).clone();
-            (
+            // Sorted after `RETURN`, or after `NEXT YIELD` (GQ20, rmp #203).
+            let text = if rng.random_bool(0.5) {
                 format!(
                     "MATCH (n:{}) RETURN n.uid AS uid ORDER BY uid",
                     quote(&label)
-                ),
-                Effect::Read(Read::Uids { label }),
-            )
+                )
+            } else {
+                format!(
+                    "MATCH (n:{}) RETURN n.uid AS u NEXT YIELD u AS uid RETURN uid ORDER BY uid",
+                    quote(&label)
+                )
+            };
+            (text, Effect::Read(Read::Uids { label }))
         }
         4 => {
             let nodes: Vec<NewNode> = (0..rng.random_range(1..=3))
@@ -452,9 +482,15 @@ pub(crate) fn statement(rng: &mut ChaCha8Rng, s: &mut GqlSchema) -> Statement {
             let label = pick(rng, &s.labels).clone();
             let ty = pick(rng, &s.edge_types).clone();
             let uid = s.some_uid(rng);
+            // `WHERE`, or a `FILTER` statement (GQ08, rmp #204).
+            let cond = if rng.random_bool(0.5) {
+                "WHERE"
+            } else {
+                "FILTER"
+            };
             (
                 format!(
-                    "MATCH (n:{})-[e:{}]->() WHERE n.uid = {} DELETE e",
+                    "MATCH (n:{})-[e:{}]->() {cond} n.uid = {} DELETE e",
                     quote(&label),
                     quote(&ty),
                     p.add(Value::Int(uid))
@@ -503,6 +539,28 @@ pub(crate) fn statement(rng: &mut ChaCha8Rng, s: &mut GqlSchema) -> Statement {
             (
                 format!("MATCH (n:{}) RETURN m AS v", quote(&label)),
                 Effect::Error { code: UNDEFINED },
+            )
+        }
+        13 if rng.random_bool(0.5) => {
+            // A component a date has not (rmp #205), of a date built from
+            // epoch milliseconds or written as a literal.
+            let date = if rng.random_bool(0.5) {
+                format!(
+                    "DATE({{epochMillis: {}}})",
+                    p.add(Value::Int(
+                        rng.random_range(-10_000_000_000_000..10_000_000_000_000)
+                    ))
+                )
+            } else {
+                "DATE '2026-02-28'".to_string()
+            };
+            let part = ["hour", "minute", "second", "epochMillis", "timezone"];
+            (
+                format!(
+                    "RETURN ({date}).{} AS v",
+                    part[rng.random_range(0..part.len())]
+                ),
+                Effect::Error { code: NO_COMPONENT },
             )
         }
         13 => {

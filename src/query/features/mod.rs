@@ -38,10 +38,20 @@ pub(crate) struct Feature {
 /// GD02 (label `SET` and `REMOVE`) and GD04 (`DELETE` of simple
 /// expressions) by the user's requirement of 2026-12-13 (rmp #194, #195);
 /// GQ18 (value query expressions) and GD03 (a `DELETE` item that is a
-/// subquery) by the same requirement (rmp #198).
-pub(crate) const SUPPORTED: [&str; 21] = [
-    "GC01", "GC04", "GD01", "GD02", "GD03", "GD04", "GG01", "GG02", "GG03", "GP04", "GP18", "GQ01",
-    "GQ10", "GQ12", "GQ13", "GQ18", "GT01", "GT03", "GV39", "GV40", "GV41",
+/// subquery) by the same requirement (rmp #198); GV50 (lists), GF10
+/// (`COLLECT_LIST`), GF12 (`CARDINALITY`) and GF13 (`SIZE`) by rmp #202,
+/// GQ20 (`NEXT`) by rmp #203, GQ09 (`LET`) and GQ08 (`FILTER`, which its
+/// acceptance criteria use) by rmp #204, same requirement; G035, G036,
+/// G038, G060 and G061 (quantified path patterns) by rmp #199, G005 and
+/// G015–G020 (path search prefixes) by rmp #200, G004 (path variables),
+/// GE06 (`PATH [ … ]`) and GF04 (`PATH_LENGTH`, `ELEMENTS`) by rmp #201,
+/// and G043 (edge patterns pointing left or in either direction, which
+/// the acceptance criteria of rmp #200 use), same requirement.
+pub(crate) const SUPPORTED: [&str; 44] = [
+    "G004", "G005", "G015", "G016", "G017", "G018", "G019", "G020", "G035", "G036", "G038", "G043",
+    "G060", "G061", "GC01", "GC04", "GD01", "GD02", "GD03", "GD04", "GE06", "GF04", "GF10", "GF12",
+    "GF13", "GG01", "GG02", "GG03", "GP04", "GP18", "GQ01", "GQ08", "GQ09", "GQ10", "GQ12", "GQ13",
+    "GQ18", "GQ20", "GT01", "GT03", "GV39", "GV40", "GV41", "GV50",
 ];
 
 /// Every feature of the insert, in code order.

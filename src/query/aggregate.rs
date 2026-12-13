@@ -14,7 +14,11 @@
 //! * `DISTINCT` keeps the values whose order keys ([`key::encode`]) differ:
 //!   equal values, such as 1 and 1.0, have equal keys.
 //!
-//! `COLLECT_LIST` is feature GF10, which is not supported.
+//! * `COLLECT_LIST` (GF10, rmp #202) is the list of the non-null inputs
+//!   in input order, with `DISTINCT` the first input of each distinct
+//!   value; an empty input gives the empty list (Neo4j's and Memgraph's
+//!   `collect()`, orientation only). Each element's size is asked of the
+//!   aggregation's workspace before it is added ([`Accumulator::growth`]).
 //!
 //! The accumulator shape (one state per function, `update` then
 //! `finish`) is that of Grafeo @ `3c23dbe`
@@ -26,8 +30,8 @@
 //! ([`Accumulator::encode_state`]) and resumes them later
 //! ([`Accumulator::decode_state`]), bit for bit: the function, the
 //! `DISTINCT` flag, the count, the `SUM` total, the floats of `AVG` and
-//! the standard deviations as their bits, and the `MIN`/`MAX` value in
-//! the row codec. The set of distinct keys is not part of the state: the
+//! the standard deviations as their bits, the `MIN`/`MAX` value and the
+//! `COLLECT_LIST` elements (as one list) in the row codec. The set of distinct keys is not part of the state: the
 //! operator writes its keys separately ([`Accumulator::distinct_keys`])
 //! and later feeds only new values ([`Accumulator::update_deduped`]).
 
@@ -49,11 +53,12 @@ pub(crate) enum AggKind {
     Max,
     StddevSamp,
     StddevPop,
+    CollectList,
 }
 
 impl AggKind {
     /// Every function, in the order of its state code.
-    const ALL: [AggKind; 8] = [
+    const ALL: [AggKind; 9] = [
         AggKind::CountStar,
         AggKind::Count,
         AggKind::Sum,
@@ -62,6 +67,7 @@ impl AggKind {
         AggKind::Max,
         AggKind::StddevSamp,
         AggKind::StddevPop,
+        AggKind::CollectList,
     ];
 
     /// The code of the function in a state encoding.
@@ -102,6 +108,8 @@ pub(crate) struct Accumulator {
     mean: f64,
     m2: f64,
     best: Option<Value>,
+    /// The elements of `COLLECT_LIST`.
+    items: Vec<Value>,
 }
 
 impl Accumulator {
@@ -116,6 +124,7 @@ impl Accumulator {
             mean: 0.0,
             m2: 0.0,
             best: None,
+            items: Vec::new(),
         }
     }
 
@@ -141,7 +150,21 @@ impl Accumulator {
             let size = |x: &Value| super::exec::value_bytes(x) as i128;
             grow += size(v) - self.best.as_ref().map_or(0, size);
         }
+        if self.kind == AggKind::CollectList {
+            grow += super::exec::value_bytes(v) as i128;
+        }
         u64::try_from(grow.max(0)).unwrap_or(u64::MAX)
+    }
+
+    /// The bytes a `COLLECT_LIST` element `v` adds to the accumulator, 0
+    /// for any other function and for NULL: what the sorted mode of the
+    /// aggregation charges per element (rmp #202).
+    pub(crate) fn list_growth(&self, v: &Value) -> u64 {
+        if self.kind == AggKind::CollectList && !v.is_null() {
+            super::exec::value_bytes(v) as u64
+        } else {
+            0
+        }
     }
 
     /// Whether `v` replaces the best value of `MIN` or `MAX`.
@@ -248,6 +271,9 @@ impl Accumulator {
                 encode_value(v, out)?;
             }
         }
+        if self.kind == AggKind::CollectList {
+            encode_value(&Value::List(self.items.clone().into()), out)?;
+        }
         Ok(())
     }
 
@@ -292,7 +318,18 @@ impl Accumulator {
             }
             _ => return None,
         };
+        let items = if kind == AggKind::CollectList {
+            let (v, n) = decode_value(b.get(at..)?)?;
+            at += n;
+            match v {
+                Value::List(l) => l.to_vec(),
+                _ => return None,
+            }
+        } else {
+            Vec::new()
+        };
         let mut acc = Accumulator::new(kind, distinct);
+        acc.items = items;
         acc.count = count;
         acc.total = total;
         [acc.float_sum, acc.mean, acc.m2] = floats;
@@ -312,6 +349,7 @@ impl Accumulator {
                 }
             }
             AggKind::Sum => self.total = self.add(v)?,
+            AggKind::CollectList => self.items.push(v.clone()),
             AggKind::Avg | AggKind::StddevSamp | AggKind::StddevPop => {
                 if !matches!(v, Value::Int(_) | Value::Float(_)) {
                     return Err(self.wrong(v));
@@ -377,6 +415,7 @@ impl Accumulator {
     pub(crate) fn finish(&self) -> Result<Value, Error> {
         Ok(match self.kind {
             AggKind::CountStar | AggKind::Count => Value::Int(self.count),
+            AggKind::CollectList => Value::List(self.items.clone().into()),
             _ if self.count == 0 => Value::Null,
             AggKind::Min | AggKind::Max => self.best.clone().unwrap_or(Value::Null),
             AggKind::Sum => match self.total {

@@ -41,14 +41,17 @@
 //! [TS-18]: ../../../../docs/technical-spec/catalog-and-indexes.md
 
 pub(crate) mod join;
+pub(crate) mod path;
 #[cfg(test)]
 mod tests;
+
+pub(crate) use path::{BOTH, RepeatOp};
 
 use std::collections::BTreeSet;
 
 use super::aggregate::AggKind;
 use super::bound::{
-    CatalogOp, InsertPattern, PEdge, Part, Pattern, Project, Query, RemoveItem, SetItem,
+    CatalogOp, InsertPattern, PEdge, Part, Pattern, Project, Query, RemoveItem, Selector, SetItem,
 };
 use super::expr::{CmpOp, Expr, Slot};
 use crate::catalog::stats::StatKey;
@@ -105,6 +108,18 @@ pub(crate) enum Op {
         ty: Option<u64>,
         into: bool,
         bound_edge: bool,
+    },
+    /// A quantified step (rmp #199; [`path`]): its first child is its
+    /// input, the second and third the plans of one iteration of its body
+    /// from the entry node and from the exit node.
+    Repeat(Box<RepeatOp>),
+    /// The selection of a selective path pattern (rmp #200): over rows
+    /// sorted by end nodes and path length, the rows of each pair of end
+    /// nodes that `selector` keeps.
+    Select {
+        selector: Selector,
+        ends: (Slot, Slot),
+        path: Slot,
     },
     /// Keeps the rows for which the predicate is TRUE.
     Filter(Expr),
@@ -759,6 +774,9 @@ impl Planner<'_> {
     /// `p(e)`: edges of its type between labelled endpoints over the
     /// product of the endpoint counts.
     fn edge_probability(&self, g: usize, e: &PEdge, pattern: &Pattern, preds: &Preds) -> f64 {
+        if let Some(rep) = &e.rep {
+            return self.rep_probability(g, rep);
+        }
         let ty = match e.ty {
             Some(None) => return 0.0,
             Some(Some(t)) => Some(t),
@@ -779,12 +797,16 @@ impl Planner<'_> {
         };
         let n = |l: Option<u64>| l.map_or_else(|| self.est.all_nodes(g), |l| self.est.nodes(g, l));
         let denom = (n(ls) * n(ld)).max(1.0);
-        count / denom
+        // An edge of either direction joins the pair either way.
+        count / denom * if e.both { 2.0 } else { 1.0 }
     }
 
     /// Plans a `MATCH` over `input`; `bound` holds the slots the input
     /// binds.
     fn pattern(&self, input: Node, g: usize, p: &Pattern, bound: &mut BTreeSet<Slot>) -> Node {
+        // The slots bound before the pattern: what a quantified step's
+        // body may read besides its own.
+        let outer = bound.clone();
         let mut preds = Preds::new(&p.predicates, bound);
         // Filters that read only the input go first.
         let mut cur = input;
@@ -916,6 +938,7 @@ impl Planner<'_> {
                 } else {
                     (IN, pe.src)
                 };
+                let dir = if pe.both { BOTH } else { dir };
                 let (from_slot, to_slot) = (p.nodes[from].slot, p.nodes[to].slot);
                 if !(step.into || bound.contains(&to_slot)) {
                     cur = filter(cur, std::mem::take(&mut pending));
@@ -923,30 +946,47 @@ impl Planner<'_> {
                 let est = cur.est
                     * jg.edges[step.edge].2
                     * if step.into { 1.0 } else { jg.nodes[local(to)] };
-                cur = over(
-                    Op::Expand {
-                        graph: g,
-                        from: from_slot,
-                        edge: pe.slot,
-                        to: to_slot,
-                        dir,
-                        ty: pe.ty.flatten(),
-                        into: step.into || bound.contains(&to_slot),
-                        bound_edge: bound.contains(&pe.slot),
-                    },
-                    cur,
-                    est,
-                );
+                let into = step.into || bound.contains(&to_slot);
+                let mut newly = vec![pe.slot, to_slot];
+                if let Some(rep) = &pe.rep {
+                    cur = self.repeat_node(
+                        cur,
+                        g,
+                        rep,
+                        pe.slot,
+                        (from_slot, to_slot),
+                        into,
+                        from == pe.src,
+                        &outer,
+                        est,
+                    );
+                    newly.extend(rep.groups.iter().map(|(_, s)| *s));
+                } else {
+                    cur = over(
+                        Op::Expand {
+                            graph: g,
+                            from: from_slot,
+                            edge: pe.slot,
+                            to: to_slot,
+                            dir,
+                            ty: pe.ty.flatten(),
+                            into,
+                            bound_edge: bound.contains(&pe.slot),
+                        },
+                        cur,
+                        est,
+                    );
+                }
                 if let Some(None) = pe.ty {
                     // An edge type no edge has: nothing matches.
                     cur = over(Op::Filter(Expr::Lit(Value::Bool(false))), cur, 0.0);
                 }
-                for s in [pe.slot, to_slot] {
+                for &s in &newly {
                     if bound.insert(s) {
                         preds.bind(s);
                     }
                 }
-                let ready = preds.take_ready(&preds.readers_of(&[pe.slot, to_slot]));
+                let ready = preds.take_ready(&preds.readers_of(&newly));
                 cur = place(cur, ready, &mut pending);
             }
             cur = filter(cur, pending);
@@ -954,9 +994,15 @@ impl Planner<'_> {
         for n in &p.nodes {
             bound.insert(n.slot);
         }
+        // Path values (rmp #201), once their parts are bound.
+        cur = Self::path_values(cur, &p.paths, bound, Some(&mut preds));
         // Predicates with subqueries, last.
         let rest = preds.rest();
-        filter(cur, rest)
+        cur = filter(cur, rest);
+        // Selective path patterns (rmp #200), then the conjuncts that
+        // follow their selection.
+        cur = self.searches(cur, g, p, bound);
+        filter(cur, p.post.clone())
     }
 
     /// Plans the parts `parts` over `input`.
@@ -1231,14 +1277,28 @@ fn writes(n: &Node) -> bool {
 /// patterns that is not bound outside).
 fn sub_declares(parts: &[Part], slot: Slot) -> bool {
     parts.iter().any(|p| match p {
-        Part::Match { pattern, .. } => {
-            pattern.nodes.iter().any(|n| n.slot == slot && !n.bound)
-                || pattern.edges.iter().any(|e| e.slot == slot && !e.bound)
-        }
+        Part::Match { pattern, .. } => pattern_declares(pattern, slot),
         Part::Project(pr) => pr.output.contains(&slot) || pr.aggregates.iter().any(|a| a.0 == slot),
         Part::For { alias, .. } => *alias == slot,
         _ => false,
     })
+}
+
+/// Whether a pattern declares `slot`: a node or edge it does not join, a
+/// slot of a quantified step (its walk, its group variables, its body's
+/// elements), a path value, or a slot of a selective path pattern.
+fn pattern_declares(p: &Pattern, slot: Slot) -> bool {
+    p.nodes.iter().any(|n| n.slot == slot && !n.bound)
+        || p.edges.iter().any(|e| {
+            (e.slot == slot && !e.bound)
+                || e.rep.as_ref().is_some_and(|r| {
+                    r.groups.iter().any(|(_, g)| *g == slot) || pattern_declares(&r.body, slot)
+                })
+        })
+        || p.paths.iter().any(|(s, _)| *s == slot)
+        || p.searches
+            .iter()
+            .any(|sp| sp.path == slot || pattern_declares(&sp.pattern, slot))
 }
 
 /// A plan for catalog-modifying statements.
@@ -1363,6 +1423,10 @@ fn op_exprs(op: &Op, f: &mut dyn FnMut(&Expr)) {
             Seek::Point(e) => f(e),
         },
         Op::Filter(e) | Op::Unwind { source: e, .. } => f(e),
+        Op::Select { selector, .. } => match selector {
+            Selector::Any(e) | Selector::Shortest(e) | Selector::ShortestGroups(e) => f(e),
+            Selector::AllShortest | Selector::AnyShortest => {}
+        },
         Op::Project(items) => items.iter().for_each(|(_, e)| f(e)),
         Op::Aggregate {
             keys,
@@ -1409,6 +1473,7 @@ fn op_exprs(op: &Op, f: &mut dyn FnMut(&Expr)) {
         | Op::AllNodesScan { .. }
         | Op::LabelScan { .. }
         | Op::Expand { .. }
+        | Op::Repeat(_)
         | Op::Apply { .. }
         | Op::Distinct(_)
         | Op::Remove { .. }
@@ -1454,6 +1519,13 @@ pub(crate) fn op_name(n: &Node) -> &'static str {
         Op::IndexSeek { .. } => "NodeIndexSeek",
         Op::Expand { into: false, .. } => "Expand(All)",
         Op::Expand { into: true, .. } => "Expand(Into)",
+        // Neo4j's names: `ShortestPath` (its operator of `shortestPath`
+        // and `allShortestPaths`) and `Repeat(Trail)` (its operator of a
+        // quantified path pattern under DIFFERENT RELATIONSHIPS; Cypher
+        // Manual, "Operators"). The selection has no Neo4j operator.
+        Op::Repeat(r) if r.shortest.is_some() => "ShortestPath",
+        Op::Repeat(_) => "Repeat(Trail)",
+        Op::Select { .. } => "PathSelection",
         Op::Filter(_) => "Filter",
         Op::Apply {
             optional: false, ..
@@ -1557,10 +1629,39 @@ fn describe(n: &Node, names: &[Box<str>]) -> Description {
                 slot(from),
                 slot(edge),
                 ty.map_or(String::new(), |t| format!(":type#{t}")),
-                if *dir == OUT { ">" } else { "<" },
+                match *dir {
+                    OUT => ">",
+                    IN => "<",
+                    _ => "",
+                },
                 slot(to)
             ),
             vec![slot(from), slot(edge), slot(to)],
+        ),
+        Op::Repeat(r) => (
+            format!(
+                "({})-[{}*{}..{}]-{}({}){}",
+                slot(&r.from),
+                slot(&r.walk),
+                r.min,
+                r.max.map_or(String::new(), |m| m.to_string()),
+                if r.forward { ">" } else { "<" },
+                slot(&r.to),
+                match r.shortest {
+                    Some(true) => " all shortest",
+                    Some(false) => " any shortest",
+                    None => "",
+                }
+            ),
+            vec![slot(&r.from), slot(&r.walk), slot(&r.to)],
+        ),
+        Op::Select {
+            selector,
+            ends: (a, z),
+            path,
+        } => (
+            format!("{selector:?} per ({}, {})", slot(a), slot(z)),
+            vec![slot(a), slot(z), slot(path)],
         ),
         Op::Filter(e) => (format!("{e:?}"), e.slots().iter().map(slot).collect()),
         Op::Project(items) => (String::new(), items.iter().map(|(s, _)| slot(s)).collect()),

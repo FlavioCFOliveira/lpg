@@ -184,7 +184,7 @@ pub(crate) enum Expr {
     Neg(Box<Expr>),
     /// Unary plus: the operand, which must be a number or a duration.
     Pos(Box<Expr>),
-    /// `||` of character strings.
+    /// `||` of character strings or of lists.
     Concat(Box<Expr>, Box<Expr>),
     /// A function of the function table.
     Call(Func, Vec<Expr>),
@@ -242,6 +242,16 @@ pub(crate) trait Env {
     fn principal(&self) -> &str;
     /// The token of `name` of `kind`, if the token table holds it.
     fn token(&self, kind: TokenKind, name: &str) -> Option<u64>;
+    /// The source and target nodes of the edge `edge`; `None` when no
+    /// graph of the statement holds it (rmp #201: `PATH [ … ]`).
+    ///
+    /// # Errors
+    ///
+    /// Storage errors; an environment without a graph has none to read.
+    fn endpoints(&mut self, edge: &Value) -> Result<Option<(u64, u64)>, Error> {
+        let _ = edge;
+        Err(internal("an edge read without a graph"))
+    }
 }
 
 /// An environment without graph, parameters or subqueries: evaluation of
@@ -570,14 +580,27 @@ pub(crate) fn negate_d2s(d: DayToSecond) -> Result<DayToSecond, Error> {
 }
 
 /// `a || b` of character strings (IW017; IL009: longer than 2³² − 1 bytes
-/// raises 22001).
+/// raises 22001), or of lists (GV50, rmp #202: the left list's elements,
+/// then the right's; more than 2³² − 1 elements, the cardinality bound of
+/// IL013, raises 22G0B).
 ///
 /// # Errors
 ///
-/// As above; 22G03 for operands that are not character strings.
+/// As above; 22G03 for operands that are not both character strings or
+/// both lists.
 pub(crate) fn concat(a: &Value, b: &Value) -> Result<Value, Error> {
     match (a, b) {
         (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+        (Value::List(x), Value::List(y)) => {
+            if x.len() + y.len() > u32::MAX as usize {
+                return Err(Error::new(
+                    codes::C22G0B,
+                    "list data, right truncation: a concatenation of more than 4 294 967 295 elements",
+                ));
+            }
+            Ok(Value::List(x.iter().chain(y.iter()).cloned().collect()))
+        }
+        (Value::Path(x), Value::Path(y)) => functions::path::concat(x, y),
         (Value::String(x), Value::String(y)) => {
             if x.len() + y.len() > u32::MAX as usize {
                 return Err(Error::new(
@@ -619,6 +642,10 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
                     .iter()
                     .find(|(n, _)| **n == *key.name)
                     .map_or(Value::Null, |(_, v)| v.clone()));
+            }
+            // A component of a temporal value (rmp #205).
+            if let Some(c) = functions::component(&el, &key.name) {
+                return c;
             }
             match (&el, key.resolve(env)) {
                 (Value::Null, _) => Value::Null,
@@ -710,6 +737,10 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
             let mut vals = Vec::with_capacity(args.len());
             for a in args {
                 vals.push(eval(a, row, env)?);
+            }
+            if *f == Func::PathValue {
+                // Its edges' endpoints are read from the graph.
+                return functions::path::value(&vals, env);
             }
             functions::call(*f, &vals, env.now())?
         }

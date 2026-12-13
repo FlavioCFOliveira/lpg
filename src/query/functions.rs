@@ -1,7 +1,10 @@
 //! The function table and its kernels (rmp #42): the functions of the
 //! approved feature set (character strings of the mandatory surface,
-//! `ABS` of a duration, and the temporal functions of GV39, GV40 and
-//! GV41), and the temporal arithmetic of [`super::expr::arith`].
+//! `ABS` of a duration, the temporal functions of GV39, GV40 and GV41,
+//! the list constructor and `TRIM` of a list (GV50), `CARDINALITY` (GF12)
+//! and `SIZE` (GF13), rmp #202), the temporal arithmetic of
+//! [`super::expr::arith`] and the components of temporal values
+//! ([`component`], rmp #205).
 //!
 //! One row per function ([`TABLE`]): its name, its arity, whether it is
 //! deterministic (a deterministic call on literals is folded by the
@@ -52,6 +55,31 @@ pub(crate) enum Func {
     Duration,
     DurationBetween,
     DurationBetweenMonths,
+    /// `[e, …]`, `LIST [e, …]`, `ARRAY [e, …]` (GV50): its arguments
+    /// as a list, NULL elements kept.
+    List,
+    /// `TRIM(list, n)` (GV50): the list without its last `n` elements.
+    TrimList,
+    /// `CARDINALITY(list)` (GF12).
+    Cardinality,
+    /// `SIZE(list)` (GF13).
+    Size,
+    /// `PATH_LENGTH(path)` (GF04): the number of edges of a path.
+    PathLength,
+    /// `ELEMENTS(path)` (GF04): the nodes and edges of a path as a list.
+    Elements,
+    /// `PATH [n, e, n, …]` (GE06): a path of the listed elements, each
+    /// edge joining its neighbours ([`path::value`]); any number of
+    /// arguments.
+    PathValue,
+    /// The path value of a path variable (rmp #201), from its nodes,
+    /// edges and the walks of its quantified steps in path order; any
+    /// number of arguments. Not a GQL function: the planner writes it.
+    PathJoin,
+    /// Whether two edges, edge lists or paths share no edge: the
+    /// different-edges check (ID086) of a quantified step. Not a GQL
+    /// function: the binder writes it.
+    EdgesDisjoint,
 }
 
 /// One row of the function table.
@@ -60,7 +88,8 @@ pub(crate) struct FnRow {
     pub(crate) func: Func,
     /// Its GQL name.
     pub(crate) name: &'static str,
-    /// Its number of arguments.
+    /// Its number of arguments; 0 also for the list constructor, which
+    /// takes any number and keeps NULL arguments as elements.
     pub(crate) arity: usize,
     /// Whether equal arguments always give equal results.
     pub(crate) deterministic: bool,
@@ -102,7 +131,19 @@ rows! {
     Func::Duration, "DURATION", 1, true, temporal_kernel;
     Func::DurationBetween, "DURATION_BETWEEN", 2, true, between_kernel;
     Func::DurationBetweenMonths, "DURATION_BETWEEN(YEAR TO MONTH)", 2, true, between_kernel;
+    Func::List, "LIST", 0, true, list_kernel;
+    Func::TrimList, "TRIM", 2, true, list_kernel;
+    Func::Cardinality, "CARDINALITY", 1, true, list_kernel;
+    Func::Size, "SIZE", 1, true, list_kernel;
+    Func::PathLength, "PATH_LENGTH", 1, true, path_kernel;
+    Func::Elements, "ELEMENTS", 1, true, path_kernel;
+    Func::PathValue, "PATH", 0, false, path_kernel;
+    Func::PathJoin, "$PATH_JOIN", 0, true, path_kernel;
+    Func::EdgesDisjoint, "$EDGES_DISJOINT", 2, true, path_kernel;
 }
+
+pub(crate) mod path;
+use path::path_kernel;
 
 /// The row of `f`.
 pub(crate) fn row(f: Func) -> &'static FnRow {
@@ -181,6 +222,63 @@ fn cut_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> {
         s.chars().skip(len - n).collect()
     };
     Ok(Value::string(&out))
+}
+
+/// The list functions (GV50, GF12, GF13; rmp #202):
+/// * the constructor: its arguments in order, NULL elements kept;
+/// * `TRIM(list, n)`: the list without its last `n` elements, as SQL's
+///   `TRIM_ARRAY` and PostgreSQL's `trim_array` (R-PG @ `71e406c`
+///   `src/backend/utils/adt/arrayfuncs.c` `trim_array`: "removing the last
+///   n elements"); an `n` below 0 or above the list's cardinality raises
+///   22G0C, "list element error" (PostgreSQL raises SQL's "array subscript
+///   error" there);
+/// * `CARDINALITY(list)` and `SIZE(list)`: the number of elements, an
+///   `INT64` (ID070).
+///
+/// A value that is not a list (and, for `TRIM`, a count that is not an
+/// `INT64`) raises 22G03.
+fn list_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> {
+    if f == Func::List {
+        return Ok(Value::List(args.to_vec().into()));
+    }
+    let list = match &args[0] {
+        Value::List(l) => l,
+        other => {
+            return Err(invalid_type(&format!(
+                "{} of {}",
+                row(f).name,
+                type_name(other)
+            )));
+        }
+    };
+    Ok(match f {
+        Func::Cardinality | Func::Size => Value::Int(list.len() as i64),
+        Func::TrimList => {
+            let n = match args[1] {
+                Value::Int(n) => n,
+                ref other => {
+                    return Err(invalid_type(&format!(
+                        "the count of TRIM of a list is {}",
+                        type_name(other)
+                    )));
+                }
+            };
+            let keep = usize::try_from(n)
+                .ok()
+                .and_then(|n| list.len().checked_sub(n))
+                .ok_or_else(|| {
+                    Error::new(
+                        codes::C22G0C,
+                        format!(
+                            "list element error: TRIM of {n} elements from a list of {}",
+                            list.len()
+                        ),
+                    )
+                })?;
+            Value::List(list[..keep].to_vec().into())
+        }
+        _ => return Err(super::expr::internal("a list kernel for another function")),
+    })
 }
 
 /// `ABS` of a duration (GV41). `ABS` of a number is feature GF01, which is
@@ -393,8 +491,15 @@ fn zone_field(fields: &[(String, Value)]) -> Result<Option<(TimeZone, bool)>, Er
 }
 
 /// A temporal instant from record fields (Neo4j's component names: year,
-/// month, day, hour, minute, second, nanosecond, timezone).
+/// month, day, hour, minute, second, nanosecond, timezone), or from an
+/// instant since the Unix epoch ([`epoch_record`]).
 fn temporal_record(f: Func, fields: &[(String, Value)]) -> Result<Value, Error> {
+    if fields
+        .iter()
+        .any(|(n, _)| n == "epochmillis" || n == "epochseconds")
+    {
+        return epoch_record(f, fields);
+    }
     let date_part = matches!(f, Func::Date | Func::LocalDatetime | Func::ZonedDatetime);
     let time_part = !matches!(f, Func::Date);
     let zoned = matches!(f, Func::ZonedTime | Func::ZonedDatetime);
@@ -455,6 +560,162 @@ fn temporal_record(f: Func, fields: &[(String, Value)]) -> Result<Value, Error> 
             }
         }
     })
+}
+
+/// A `ZONED_DATETIME`, `LOCAL_DATETIME` or `DATE` from an instant since
+/// the Unix epoch, 1970-01-01T00:00:00Z (rmp #205; Neo4j's
+/// `datetime({epochMillis: n})` and `datetime({epochSeconds: s,
+/// nanosecond: n})`, Cypher Manual, "Temporal functions", orientation
+/// only): `epochMillis` milliseconds, or `epochSeconds` seconds with an
+/// optional `nanosecond`. A zoned date-time is at that instant in its
+/// `timezone`, else in UTC as an offset-only value; a local date-time and
+/// a date are the civil date-time and date of the instant in UTC. Any
+/// other field, or both epoch fields, raises 22G05; a value that is not an
+/// `INT64` raises 22G06; an instant outside the supported range raises
+/// 22008.
+fn epoch_record(f: Func, fields: &[(String, Value)]) -> Result<Value, Error> {
+    let has = |name: &str| fields.iter().any(|(n, _)| n == name);
+    if has("epochmillis") && has("epochseconds") {
+        return Err(invalid_field("epochMillis with epochSeconds", false));
+    }
+    let zoned = f == Func::ZonedDatetime;
+    if !matches!(f, Func::Date | Func::LocalDatetime | Func::ZonedDatetime) {
+        return Err(invalid_field(
+            if has("epochmillis") {
+                "epochMillis"
+            } else {
+                "epochSeconds"
+            },
+            false,
+        ));
+    }
+    for (n, _) in fields {
+        let ok = matches!(n.as_str(), "epochmillis" | "epochseconds")
+            || (n == "nanosecond" && has("epochseconds"))
+            || (zoned && n == "timezone");
+        if !ok {
+            return Err(invalid_field(n, false));
+        }
+    }
+    let ts = if has("epochmillis") {
+        Timestamp::from_millisecond(int_field(fields, "epochmillis", 0)?)
+    } else {
+        let nanos: i32 = narrow(int_field(fields, "nanosecond", 0)?, "nanosecond")?;
+        if !(0..1_000_000_000).contains(&nanos) {
+            return Err(invalid_value("the field 'nanosecond' is out of range"));
+        }
+        Timestamp::new(int_field(fields, "epochseconds", 0)?, nanos)
+    }
+    .map_err(|_| datetime_overflow())?;
+    let utc = ts.to_zoned(session_zone());
+    Ok(match f {
+        Func::Date => Value::Date(utc.date()),
+        Func::LocalDatetime => Value::LocalDateTime(utc.datetime()),
+        _ => match zone_field(fields)? {
+            Some((tz, true)) => Value::ZonedDateTime(Box::new(ZonedDateTime::new(ts.to_zoned(tz)))),
+            Some((tz, false)) => {
+                Value::ZonedDateTime(Box::new(ZonedDateTime::with_offset(ts, tz.to_offset(ts))))
+            }
+            None => Value::ZonedDateTime(Box::new(ZonedDateTime::with_offset(ts, Offset::UTC))),
+        },
+    })
+}
+
+/// The component `name` of a temporal value (rmp #205), read with the
+/// property reference syntax `v.name` (`GQL.g4` `valueExpressionPrimary
+/// PERIOD propertyName`). ISO/IEC 39075 defines no component accessor in
+/// its grammar, so the names and their values are Neo4j's (Cypher Manual,
+/// "Temporal values", "Accessing components of temporal instants";
+/// orientation only), matched without regard to case as the record fields
+/// of the temporal functions are:
+/// * date part (`DATE`, `LOCAL DATETIME`, `ZONED DATETIME`): `year`,
+///   `quarter`, `month`, `week` (ISO week), `weekYear` (ISO week-year),
+///   `day`, `ordinalDay` (day of the year), `dayOfWeek` (ISO, Monday 1);
+/// * time part (every type but `DATE`): `hour`, `minute`, `second`,
+///   `millisecond`, `microsecond`, `nanosecond` (each within the second);
+/// * zone (`ZONED TIME`, `ZONED DATETIME`): `timezone` (the zone name, or
+///   the offset of an offset-only value), `offset` (`±hh:mm`, with
+///   `:ss` when not 0), `offsetSeconds`;
+/// * instant (`ZONED DATETIME`): `epochSeconds`, `epochMillis`.
+///
+/// `None` when `v` is not a temporal instant; 22G05 for a name the
+/// value's type has no component of.
+pub(crate) fn component(v: &Value, name: &str) -> Option<Result<Value, Error>> {
+    let (date, time, offset, zdt) = match v {
+        Value::Date(d) => (Some(*d), None, None, None),
+        Value::LocalTime(t) => (None, Some(*t), None, None),
+        Value::LocalDateTime(dt) => (Some(dt.date()), Some(dt.time()), None, None),
+        Value::ZonedTime(z) => (None, Some(z.time), Some(z.offset), None),
+        Value::ZonedDateTime(z) => (
+            Some(z.zoned.date()),
+            Some(z.zoned.time()),
+            Some(z.zoned.offset().seconds()),
+            Some(&**z),
+        ),
+        _ => return None,
+    };
+    let int = |i: i64| Some(Ok(Value::Int(i)));
+    let n = name.to_ascii_lowercase();
+    if let Some(d) = date {
+        let w = d.iso_week_date();
+        match n.as_str() {
+            "year" => return int(d.year().into()),
+            "quarter" => return int(((d.month() - 1) / 3 + 1).into()),
+            "month" => return int(d.month().into()),
+            "week" => return int(w.week().into()),
+            "weekyear" => return int(w.year().into()),
+            "day" => return int(d.day().into()),
+            "ordinalday" => return int(d.day_of_year().into()),
+            "dayofweek" => return int(d.weekday().to_monday_one_offset().into()),
+            _ => {}
+        }
+    }
+    if let Some(t) = time {
+        let sub = i64::from(t.subsec_nanosecond());
+        match n.as_str() {
+            "hour" => return int(t.hour().into()),
+            "minute" => return int(t.minute().into()),
+            "second" => return int(t.second().into()),
+            "millisecond" => return int(sub / 1_000_000),
+            "microsecond" => return int(sub / 1_000),
+            "nanosecond" => return int(sub),
+            _ => {}
+        }
+    }
+    if let Some(off) = offset {
+        let text = || {
+            let (sign, a) = if off < 0 { ('-', -off) } else { ('+', off) };
+            let mut s = format!("{sign}{:02}:{:02}", a / 3600, a / 60 % 60);
+            if a % 60 != 0 {
+                s.push_str(&format!(":{:02}", a % 60));
+            }
+            s
+        };
+        match n.as_str() {
+            "offset" => return Some(Ok(Value::string(&text()))),
+            "offsetseconds" => return int(off.into()),
+            "timezone" => {
+                let name = zdt.and_then(ZonedDateTime::zone_name);
+                return Some(Ok(Value::string(&name.map_or_else(text, str::to_string))));
+            }
+            _ => {}
+        }
+    }
+    if let Some(z) = zdt {
+        let ts = z.zoned.timestamp();
+        match n.as_str() {
+            "epochseconds" => return int(ts.as_second()),
+            "epochmillis" => return int(ts.as_millisecond()),
+            _ => {}
+        }
+    }
+    Some(Err(Error::new(
+        codes::C22G05,
+        format!(
+            "invalid date, time, or datetime function field name: {} has no component '{name}'",
+            type_name(v)
+        ),
+    )))
 }
 
 /// A duration from record fields: years and months give a `DURATION(YEAR

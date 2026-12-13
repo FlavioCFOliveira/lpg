@@ -53,6 +53,7 @@ mod for_tests;
 #[cfg(test)]
 mod limit_tests;
 mod ops;
+mod path;
 pub(crate) mod profile;
 #[cfg(test)]
 mod spill_ops_tests;
@@ -895,6 +896,13 @@ impl Env for Cx<'_> {
 
     fn token(&self, kind: crate::catalog::TokenKind, name: &str) -> Option<u64> {
         self.tx.engine().token_id(kind, name)
+    }
+
+    fn endpoints(&mut self, edge: &Value) -> Result<Option<(u64, u64)>, Error> {
+        self.with_record(edge, |r| match r {
+            ElementRecord::Edge(e) => Some((e.src, e.dst)),
+            _ => None,
+        })
     }
 }
 

@@ -75,6 +75,8 @@ fn name(op: &Op) -> &'static str {
         Op::LabelScan { .. } => "LabelScan",
         Op::IndexSeek { .. } => "IndexSeek",
         Op::Expand { .. } => "Expand",
+        Op::Repeat(_) => "Repeat",
+        Op::Select { .. } => "Select",
         Op::Filter(_) => "Filter",
         Op::Apply { .. } => "Apply",
         Op::Project(_) => "Project",
