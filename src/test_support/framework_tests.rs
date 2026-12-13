@@ -461,8 +461,11 @@ fn doublecheck_fails_hashmap_order_draws_and_passes_seeded_ones() {
     );
     let out = child::run(&target, "seeded", &on);
     assert!(out.status.success(), "{}", output(&out));
-    // Without the double-check the order-dependent test passes.
-    let out = child::run(&target, "hashmap", &[]);
+    // Without the double-check the order-dependent test passes; it is
+    // turned off explicitly, since the child inherits the parent's
+    // environment, which a doublecheck run of the suite sets.
+    let off = [("LPG_TEST_DOUBLECHECK", OsStr::new("0"))];
+    let out = child::run(&target, "hashmap", &off);
     assert!(out.status.success(), "{}", output(&out));
 }
 
@@ -502,7 +505,9 @@ fn doublecheck_fails_a_step_log_that_depends_on_more_than_the_seed() {
     assert!(text.contains("REPRODUCE WITH: "), "{text}");
     let out = child::run(&target, "seeded", &on);
     assert!(out.status.success(), "{}", output(&out));
-    let out = child::run(&target, "hashmap", &[]);
+    // Off explicitly: the child inherits the parent's environment.
+    let off = [("LPG_TEST_DOUBLECHECK", OsStr::new("0"))];
+    let out = child::run(&target, "hashmap", &off);
     assert!(out.status.success(), "{}", output(&out));
 }
 
@@ -585,8 +590,14 @@ lpg_test! {
 
 /// Runs the lifecycle target with `role` and `vars`, and returns its
 /// success and output.
+///
+/// The double-check is off in the child unless `vars` sets it: the child
+/// inherits the parent's environment, and under `LPG_TEST_DOUBLECHECK=1`
+/// the reproduce lines the checks match would carry it too.
 fn lifecycle(role: &str, vars: &[(&str, &OsStr)]) -> (bool, String) {
-    let out = child::run(&path("child_target_lifecycle"), role, vars);
+    let mut all = vec![("LPG_TEST_DOUBLECHECK", OsStr::new("0"))];
+    all.extend_from_slice(vars);
+    let out = child::run(&path("child_target_lifecycle"), role, &all);
     (out.status.success(), output(&out))
 }
 
