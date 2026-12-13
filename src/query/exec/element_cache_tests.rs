@@ -1,7 +1,8 @@
-//! Tests of the element record cache of read statements (rmp #168):
-//! a read statement returns what the uncached path returns, and reads each
-//! element's record once per row however many of its properties and
-//! labels the row reads.
+//! Tests of the element record cache of read statements (rmp #168,
+//! #181): a read statement returns what the uncached path returns, reads
+//! each element's record once per row however many of its properties and
+//! labels the row reads and however many operators read them, and the
+//! cache is bounded and charged.
 
 use super::tests::support::{rows, session};
 use super::{Params, collect, profile};
@@ -91,33 +92,113 @@ fn a_row_reads_each_element_record_once() {
     assert!(projection.entries_read <= 400, "{d:#?}");
 }
 
-/// rmp #168: the cache keeps a record of up to `MAX_RECORD_BYTES` and
-/// never a larger one, so what it holds uncharged stays bounded by
-/// `SIZE * MAX_RECORD_BYTES` whatever the size of the properties read.
+/// rmp #181: the filters and the projection on the same node, over
+/// batches of more rows than the eight records of the rmp #168 cache,
+/// read each node's record once in total, not once per operator.
 #[test]
-fn the_cache_keeps_no_record_larger_than_its_bound() {
-    use super::{ElementCache, ElementRecord};
+fn consecutive_operators_read_each_record_once_per_row() {
+    let (_d, e) = db();
+    chains(&e, 300);
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let mut c = profile(
+        "MATCH (s:S)-[t:T]->(m:M) WHERE m.x <= 3 RETURN m.y AS y, m.x AS x",
+        &mut tx,
+        &session(),
+        &Params::new(),
+    )
+    .unwrap();
+    let r = collect(&mut c, &mut tx).unwrap();
+    assert_eq!(r.len(), 240);
+    let d = c.profile().unwrap();
+    fn walk<'a>(d: &'a Description, out: &mut Vec<&'a Description>) {
+        out.push(d);
+        d.children.iter().for_each(|c| walk(c, out));
+    }
+    let mut nodes = Vec::new();
+    walk(&d, &mut nodes);
+    // The slot of `m`, from the filter on its property `x` (the label
+    // scan of `M` needs no label filter, rmp #188).
+    let slot = nodes
+        .iter()
+        .find(|n| n.name == "Filter" && n.details.contains("name: \"x\""))
+        .and_then(|n| n.details.split("Slot(").nth(1))
+        .and_then(|t| t.split(')').next())
+        .map(|t| format!("Slot({t})"))
+        .expect("a filter on m.x");
+    // The operators that read `m`'s record: the filters on it and the
+    // projection, which reads only `m`.
+    let readers: Vec<&&Description> = nodes
+        .iter()
+        .filter(|n| (n.name == "Filter" && n.details.contains(&slot)) || n.name == "Projection")
+        .collect();
+    assert!(readers.len() >= 2, "{d:#?}");
+    let entries: u64 = readers
+        .iter()
+        .map(|n| n.profile.unwrap().entries_read)
+        .sum();
+    // One record read of each of the 300 `M` nodes (one entry each), plus
+    // the end of the scan; without a batch-sized cache each operator read
+    // it again (841 entries with the label filter of the plan before rmp
+    // #188, 540 without it).
+    assert!(entries <= 330, "{entries} entries: {d:#?}");
+}
+
+/// rmp #181: the cache keeps at most `SIZE` records and none larger than
+/// `MAX_RECORD_BYTES`, oldest dropped first; every record kept is charged
+/// to its workspace; when the workspace cannot grow it drops the oldest
+/// records to make room and never fails; and the charge per entry covers
+/// the map's and the queue's slots.
+#[test]
+fn the_cache_is_bounded_and_charged() {
+    use super::spill_tests::state;
+    use super::{Cx, ElementCache, ElementRecord};
+    // Labels 8 + key 8 + value 24 + 16 + text: 56 bytes plus the text.
     let node = |text_len: usize| {
         ElementRecord::Node((
             vec![1],
             vec![(7, Value::String("x".repeat(text_len).into()))],
         ))
     };
+    let slot = std::mem::size_of::<((bool, u64), (ElementRecord, u64))>() + 1;
+    let key = std::mem::size_of::<(bool, u64)>();
+    // The map's buckets: a power of two at a load of at most 7/8, so at
+    // most 16/7 slots per entry; the queue at most two keys per entry.
+    assert!(
+        ElementCache::ENTRY_BYTES >= 16 * slot / 7 + 2 * key,
+        "slot {slot}, key {key}"
+    );
+    let (_d, e) = db();
+    // A quota that holds `SIZE` small records whatever the test cap.
+    *e.core().spill_quota_override.lock().unwrap() = Some(4 << 20);
+    let mut tx = e.begin(Isolation::Snapshot).unwrap();
+    let mut st = state(None);
+    let mut cx = Cx {
+        tx: &mut tx,
+        st: &mut st,
+    };
     let mut c = ElementCache::default();
-    // Labels 8 + key 8 + value 24 + 16 + text: 56 bytes plus the text.
     let fits = ElementCache::MAX_RECORD_BYTES - 56;
-    c.insert(true, 1, node(fits));
-    assert!(
-        c.find(true, 1).is_some(),
-        "a record of exactly the bound is kept"
-    );
-    c.insert(true, 2, node(fits + 1));
-    assert!(
-        c.find(true, 2).is_none(),
-        "a record over the bound is not kept"
-    );
-    for id in 10..30 {
-        c.insert(true, id, node(fits));
+    c.insert(&mut cx, true, 1, node(fits)).unwrap();
+    assert!(c.get(true, 1).is_some(), "a record of the bound is kept");
+    c.insert(&mut cx, true, 2, node(fits + 1)).unwrap();
+    assert!(c.get(true, 2).is_none(), "a record over the bound is not");
+    let n = ElementCache::SIZE as u64 + 100;
+    for id in 10..10 + n {
+        c.insert(&mut cx, true, id, node(8)).unwrap();
     }
-    assert_eq!(c.entries.len(), ElementCache::SIZE);
+    assert_eq!(c.len(), ElementCache::SIZE);
+    assert!(c.get(true, 10 + n - 1).is_some(), "the newest is kept");
+    assert!(c.get(true, 10).is_none(), "the oldest is dropped");
+    let small = (56 + 8 + ElementCache::ENTRY_BYTES) as u64;
+    assert!(c.reserved() >= ElementCache::SIZE as u64 * small);
+    drop(c);
+    // A quota of 16 KiB: the cache keeps what fits and drops the rest.
+    *e.core().spill_quota_override.lock().unwrap() = Some(16 << 10);
+    let mut c = ElementCache::default();
+    for id in 0..100 {
+        c.insert(&mut cx, false, id, node(1000)).unwrap();
+    }
+    assert!(c.reserved() <= 16 << 10, "{}", c.reserved());
+    assert!(c.len() >= 10, "{} records kept", c.len());
+    assert!(c.get(false, 99).is_some() && c.get(false, 0).is_none());
 }

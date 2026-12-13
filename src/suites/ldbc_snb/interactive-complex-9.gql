@@ -4,25 +4,30 @@
  * cypher/queries/interactive-complex-9.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
  * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
  * STATUS: translated
- * `-[:KNOWS*1..2]-(friend)` with `NOT person = friend` is the set of persons
- * one or two KNOWS hops away (quantified paths, G035, G036, are not
- * supported): `friend` is a KNOWS neighbour of `y`, where `y` is the person
- * or one of its neighbours `a`. A friend appears once per such `(a, y)`, so
- * the result is made of distinct values (`DISTINCT`, `COUNT(DISTINCT …)`),
- * as the source's `WITH DISTINCT friend` makes it. Two EXISTS per person
- * (one and two hops) give the same set but cost 0.4 s per read on SF0.1, and
- * EXISTS per message 80 s (IC9, measured 2026-12-12, rmp #110).
+ * `-[:KNOWS*1..2]-(friend)` with `NOT person = friend` and the source's
+ * `WITH DISTINCT friend` (or `collect(distinct friend)`) is the set of
+ * persons one or two KNOWS hops away, each once (quantified paths, G035,
+ * G036, and NEXT, GQ20, are not supported): each `Person` is a row, kept
+ * when a one-hop or a two-hop EXISTS from the person reaches it (rmp
+ * #180). The later parts then run once per friend and need no DISTINCT,
+ * as in the source. Rejected (rmp #180, #185, measured on SF0.1 2026-12-13):
+ * expanding `(person)-[:KNOWS]->(a), (y)-[:KNOWS]->(friend)` with
+ * `y = person OR y = a` gives a friend once per path (IC9: 2.1x slower)
+ * and, since one MATCH binds different edges, misses the only friend of a
+ * person with one KNOWS neighbour.
  * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
  * written `-[:T]->` with its endpoints swapped (G043 is not supported);
  * `-[:KNOWS]-` is `-[:KNOWS]->` over the reciprocal KNOWS edges of the
  * converter; `toInteger(x.id)` is `x.id` (ids are INT64, `--id-type=INTEGER`);
  * sort keys are result columns (GQ14).
  */
-MATCH (person:Person {id: $personId})-[:KNOWS]->(a:Person), (y:Person)-[:KNOWS]->(friend:Person)
-WHERE (y = person OR y = a) AND friend <> person
+MATCH (person:Person {id: $personId}), (friend:Person)
+WHERE friend <> person
+  AND (EXISTS { (person)-[:KNOWS]->(friend) }
+       OR EXISTS { (person)-[:KNOWS]->(:Person)-[:KNOWS]->(friend) })
 MATCH (message:Message)-[:HAS_CREATOR]->(friend)
 WHERE message.creationDate < $maxDate
-RETURN DISTINCT friend.id AS personId, friend.firstName AS personFirstName,
+RETURN friend.id AS personId, friend.firstName AS personFirstName,
        friend.lastName AS personLastName, message.id AS commentOrPostId,
        COALESCE(message.content, message.imageFile) AS commentOrPostContent,
        message.creationDate AS commentOrPostCreationDate

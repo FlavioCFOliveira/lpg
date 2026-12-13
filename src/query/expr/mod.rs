@@ -118,6 +118,24 @@ impl LabelTest {
         }
     }
 
+    /// The test that remains for an element known to have label `label`
+    /// (rmp #188: the nodes a label scan of `label` yields): `None` when
+    /// every such element satisfies it; a conjunction loses the conjuncts
+    /// `label` satisfies; a disjunction is satisfied when one side is; any
+    /// other test is kept whole.
+    pub(crate) fn given(&self, label: u64) -> Option<LabelTest> {
+        match self {
+            LabelTest::Label(t) if t.token == Some(label) => None,
+            LabelTest::And(a, b) => match (a.given(label), b.given(label)) {
+                (None, None) => None,
+                (None, Some(r)) | (Some(r), None) => Some(r),
+                (Some(x), Some(y)) => Some(LabelTest::And(Box::new(x), Box::new(y))),
+            },
+            LabelTest::Or(a, b) if a.given(label).is_none() || b.given(label).is_none() => None,
+            _ => Some(self.clone()),
+        }
+    }
+
     /// The labels every matching element has: the conjuncts that are
     /// plain labels (for label scans and estimates).
     pub(crate) fn required(&self) -> Vec<Option<u64>> {

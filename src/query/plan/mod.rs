@@ -428,6 +428,33 @@ impl Preds {
             .collect()
     }
 
+    /// The access path of `slot` yields only nodes with `label` (a label
+    /// scan): its label tests that `label` satisfies are placed without a
+    /// filter, and a conjunction keeps only its other conjuncts (rmp
+    /// #188). The scan reads the label lookup index as the snapshot sees
+    /// it with the transaction's own changes applied
+    /// ([`crate::tx::Transaction::index_scan_chunk`]), so the filter
+    /// would read each scanned record again for nothing.
+    fn assume_label(&mut self, slot: Slot, label: u64) {
+        let Some(rs) = self.readers.get(&slot).cloned() else {
+            return;
+        };
+        for i in rs {
+            if self.placed[i] {
+                continue;
+            }
+            if let Expr::Labels(x, t) = &self.all[i]
+                && **x == Expr::Slot(slot)
+            {
+                match t.given(label) {
+                    None => self.placed[i] = true,
+                    Some(rest) if rest != *t => self.all[i] = Expr::Labels(x.clone(), rest),
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+
     /// The predicates not yet placed, in pattern order, now placed.
     fn rest(&mut self) -> Vec<Expr> {
         let out = (0..self.all.len())
@@ -436,6 +463,27 @@ impl Preds {
             .collect();
         self.placed.iter_mut().for_each(|p| *p = true);
         out
+    }
+}
+
+/// Whether evaluating `e` reads no element record and cannot fail: a
+/// comparison of slots, literals and parameters (identifier comparisons
+/// such as the different-edges check), `IS NULL` of one, or `AND` / `OR`
+/// of such. A comparison yields a truth value or NULL and never an error
+/// ([`super::expr::compare`]), so moving such a filter ahead of others can
+/// neither raise an error the original order did not nor hide a row.
+/// These filters, and `Expand(Into)` steps, which read adjacency entries
+/// but no record, go before the filters that read a record (rmp #187).
+/// As DuckDB keeps a filter that can throw in the optimizer's order
+/// (R-DDB @ `7d751a9` `src/execution/adaptive_filter.cpp`, `CanThrow`),
+/// any other expression keeps its place.
+fn record_free(e: &Expr) -> bool {
+    let leaf = |x: &Expr| matches!(x, Expr::Slot(_) | Expr::Lit(_) | Expr::Param(_));
+    match e {
+        Expr::Cmp(_, a, b) => leaf(a) && leaf(b),
+        Expr::IsNull(x, _) => leaf(x),
+        Expr::And(a, b) | Expr::Or(a, b) => record_free(a) && record_free(b),
+        _ => false,
     }
 }
 
@@ -816,6 +864,9 @@ impl Planner<'_> {
             let start_slot = p.nodes[start].slot;
             if !bound.contains(&start_slot) {
                 let acc = self.access(g, start_slot, preds.of(start_slot), bound);
+                if let Op::LabelScan { label, .. } = acc.op {
+                    preds.assume_label(start_slot, label);
+                }
                 cur = if matches!(cur.op, Op::Argument) {
                     acc
                 } else {
@@ -833,8 +884,24 @@ impl Planner<'_> {
                     preds.bind(start_slot);
                 }
             }
+            // Cost-based order of a filter chain (rmp #187): the ready
+            // filters that read no record are placed at once; those that
+            // read one wait in `pending` while the next steps are
+            // `Expand(Into)` (a check between bound nodes, which reads
+            // adjacency entries and no record), and are placed before the
+            // next expansion that binds a node and at the end of the
+            // component. Filters commute with the checks: they read only
+            // slots bound before, so the rows are the same; a filter after
+            // a check evaluates a subset of the rows.
+            let mut pending: Vec<Expr> = Vec::new();
+            let place = |cur: Node, ready: Vec<Expr>, pending: &mut Vec<Expr>| -> Node {
+                let (free, reads): (Vec<Expr>, Vec<Expr>) =
+                    ready.into_iter().partition(record_free);
+                pending.extend(reads);
+                filter(cur, free)
+            };
             let ready = preds.take_ready(&preds.readers_of(&[start_slot]));
-            cur = filter(cur, ready);
+            cur = place(cur, ready, &mut pending);
             for step in &order.steps {
                 let pe = &p.edges[edges[step.edge]];
                 let from = members[step.from];
@@ -844,6 +911,9 @@ impl Planner<'_> {
                     (IN, pe.src)
                 };
                 let (from_slot, to_slot) = (p.nodes[from].slot, p.nodes[to].slot);
+                if !(step.into || bound.contains(&to_slot)) {
+                    cur = filter(cur, std::mem::take(&mut pending));
+                }
                 let est = cur.est
                     * jg.edges[step.edge].2
                     * if step.into { 1.0 } else { jg.nodes[local(to)] };
@@ -871,8 +941,9 @@ impl Planner<'_> {
                     }
                 }
                 let ready = preds.take_ready(&preds.readers_of(&[pe.slot, to_slot]));
-                cur = filter(cur, ready);
+                cur = place(cur, ready, &mut pending);
             }
+            cur = filter(cur, pending);
         }
         for n in &p.nodes {
             bound.insert(n.slot);
@@ -1177,17 +1248,157 @@ pub struct Description {
     pub children: Vec<Description>,
 }
 
+/// The name of the description node that holds an `EXISTS` subplan under
+/// the operator that evaluates it (rmp #182).
+pub(crate) const SUBPLAN: &str = "SubPlan";
+
+/// PROFILE's statistics for a plan description: those of each operator,
+/// in the order the operators were built (the root's in pre-order, then
+/// each subplan's), and those of each `EXISTS` subplan's evaluations.
+#[derive(Clone, Copy)]
+pub(crate) struct Measured<'a> {
+    pub(crate) ops: &'a [super::exec::profile::ProfileStats],
+    pub(crate) subs: &'a [super::exec::profile::ProfileStats],
+}
+
 impl Plan {
     /// The plan description of EXPLAIN.
     pub(crate) fn describe(&self) -> Description {
-        describe(&self.root, &self.names)
+        self.describe_measured(None)
     }
 
-    /// The plan descriptions of the `EXISTS` subplans, by index (tests).
-    #[cfg(test)]
-    pub(crate) fn describe_subs(&self) -> Vec<Description> {
-        self.subs.iter().map(|s| describe(s, &self.names)).collect()
+    /// The plan description, with PROFILE's statistics when given.
+    ///
+    /// Each `EXISTS` subplan is a child of the operator whose expressions
+    /// evaluate it, after its inputs: a [`SUBPLAN`] node, details
+    /// `Exists(i)`, whose only child is the subplan's root (rmp #182; as
+    /// PostgreSQL's EXPLAIN lists a `SubPlan` under the node that runs it,
+    /// R-PG @ `71e406c` `src/backend/commands/explain.c` `ExplainSubPlans`,
+    /// and Neo4j nests an `EXISTS` subquery's plan under its operator). Its
+    /// counters are the subplan's evaluations (`calls`) and those that
+    /// found a row (`rows`); the work of each evaluation is in the
+    /// subplan's own operators, and none of it in the evaluating
+    /// operator's.
+    pub(crate) fn describe_measured(&self, measured: Option<Measured<'_>>) -> Description {
+        fn count(n: &Node) -> usize {
+            1 + n.children.iter().map(count).sum::<usize>()
+        }
+        let mut starts = Vec::with_capacity(self.subs.len());
+        let mut next = count(&self.root);
+        for s in &self.subs {
+            starts.push(next);
+            next += count(s);
+        }
+        let mut at = 0;
+        self.describe_node(&self.root, &mut at, &starts, measured)
     }
+
+    fn describe_node(
+        &self,
+        n: &Node,
+        at: &mut usize,
+        starts: &[usize],
+        measured: Option<Measured<'_>>,
+    ) -> Description {
+        let mut d = describe(n, &self.names);
+        d.profile = measured.map(|m| m.ops.get(*at).copied().unwrap_or_default());
+        *at += 1;
+        d.children = n
+            .children
+            .iter()
+            .map(|c| self.describe_node(c, at, starts, measured))
+            .collect();
+        for i in subs_of(&n.op) {
+            let (Some(sub), Some(&start)) = (self.subs.get(i), starts.get(i)) else {
+                continue;
+            };
+            let mut sub_at = start;
+            d.children.push(Description {
+                name: SUBPLAN.to_owned(),
+                details: format!("Exists({i})"),
+                identifiers: Vec::new(),
+                estimated_rows: sub.est,
+                profile: measured.map(|m| m.subs.get(i).copied().unwrap_or_default()),
+                children: vec![self.describe_node(sub, &mut sub_at, starts, measured)],
+            });
+        }
+        d
+    }
+}
+
+/// Calls `f` on every expression of `op`.
+fn op_exprs(op: &Op, f: &mut dyn FnMut(&Expr)) {
+    match op {
+        Op::IndexSeek { seek, .. } => match seek {
+            Seek::Eq(es) => es.iter().for_each(&mut *f),
+            Seek::Range(lo, hi) => lo.iter().chain(hi).for_each(&mut *f),
+            Seek::Point(e) => f(e),
+        },
+        Op::Filter(e) | Op::Unwind { source: e, .. } => f(e),
+        Op::Project(items) => items.iter().for_each(|(_, e)| f(e)),
+        Op::Aggregate {
+            keys,
+            aggs,
+            post,
+            having,
+        } => {
+            keys.iter().chain(post).for_each(|(_, e)| f(e));
+            aggs.iter().for_each(|(_, _, _, e)| f(e));
+            having.iter().for_each(&mut *f);
+        }
+        Op::Sort(keys) => keys.iter().for_each(|(e, _)| f(e)),
+        Op::Top {
+            keys,
+            offset,
+            limit,
+            ..
+        } => {
+            keys.iter().for_each(|(e, _)| f(e));
+            offset.iter().for_each(&mut *f);
+            f(limit);
+        }
+        Op::Limit { offset, limit, .. } => offset.iter().chain(limit).for_each(&mut *f),
+        Op::Insert { pattern, .. } => {
+            for n in &pattern.nodes {
+                n.props.iter().for_each(|(_, e)| f(e));
+            }
+            for e in &pattern.edges {
+                e.props.iter().for_each(|(_, x)| f(x));
+            }
+        }
+        Op::Set { items, .. } => {
+            for i in items {
+                match i {
+                    SetItem::Prop(_, _, e) => f(e),
+                    SetItem::All(_, ps) => ps.iter().for_each(|(_, e)| f(e)),
+                }
+            }
+        }
+        Op::ProcedureCall { args, .. } => args.iter().for_each(&mut *f),
+        Op::Argument
+        | Op::AllNodesScan { .. }
+        | Op::LabelScan { .. }
+        | Op::Expand { .. }
+        | Op::Apply { .. }
+        | Op::Distinct(_)
+        | Op::Remove { .. }
+        | Op::Catalog(_)
+        | Op::Produce(_) => {}
+    }
+}
+
+/// The `EXISTS` subplans the expressions of `op` evaluate, by index,
+/// ascending.
+fn subs_of(op: &Op) -> Vec<usize> {
+    let mut out = BTreeSet::new();
+    op_exprs(op, &mut |e| {
+        e.walk(&mut |x| {
+            if let Expr::Exists(i) = x {
+                out.insert(*i);
+            }
+        });
+    });
+    out.into_iter().collect()
 }
 
 fn name_of(names: &[Box<str>], s: Slot) -> String {
@@ -1258,6 +1469,7 @@ fn page_details(offset: Option<&Expr>, limit: Option<&Expr>) -> String {
     out.join(" ")
 }
 
+/// The description of `n`'s own operator, without its inputs.
 fn describe(n: &Node, names: &[Box<str>]) -> Description {
     let slot = |s: &Slot| name_of(names, *s);
     let (details, identifiers): (String, Vec<String>) = match &n.op {
@@ -1377,6 +1589,6 @@ fn describe(n: &Node, names: &[Box<str>]) -> Description {
         identifiers,
         estimated_rows: n.est,
         profile: None,
-        children: n.children.iter().map(|c| describe(c, names)).collect(),
+        children: Vec::new(),
     }
 }

@@ -561,3 +561,126 @@ fn planning_visits_predicates_linearly_in_the_patterns() {
         );
     }
 }
+
+/// The details of the filters of `d` and their pre-order positions.
+fn filters(d: &Description) -> Vec<(usize, &str)> {
+    nodes(d)
+        .into_iter()
+        .enumerate()
+        .filter(|(_, n)| n.name == "Filter")
+        .map(|(i, n)| (i, n.details.as_str()))
+        .collect()
+}
+
+/// rmp #187: in the IC3 `EXISTS` shape (both ends bound outside, a
+/// message expanded from one end and checked against the other), the
+/// `Expand(Into)` check runs before the label and property filters that
+/// read the message's record; the results are those of the same match
+/// without `EXISTS`.
+#[test]
+fn an_into_check_runs_before_the_filters_that_read_a_record() {
+    let (_d, e) = db();
+    index(&e, SchemaKind::Lookup, "P", &[]);
+    let mut text =
+        String::from("INSERT (f:P {pid: 0}), (g:P {pid: 1}), (x:C {name: 'x'}), (y:C {name: 'y'})");
+    for i in 0..40 {
+        let (who, place) = (
+            if i % 2 == 0 { "f" } else { "g" },
+            if i % 5 == 0 { "x" } else { "y" },
+        );
+        text.push_str(&format!(
+            ", (:M {{d: {}}})-[:HAS_CREATOR]->({who}), (:M {{d: {i}}})-[:HAS_CREATOR]->({who})",
+            i % 7
+        ));
+        text.push_str(&format!(
+            ", (m{i}:M {{d: {}}})-[:HAS_CREATOR]->({who}), (m{i})-[:IS_LOCATED_IN]->({place})",
+            i % 9
+        ));
+    }
+    rows(&e, &text);
+    let q = "MATCH (f:P), (c:C {name: 'x'}) \
+             WHERE EXISTS { MATCH (m:M)-[:HAS_CREATOR]->(f), (m)-[:IS_LOCATED_IN]->(c) WHERE m.d >= 1 AND m.d < 5 } \
+             RETURN f.pid AS f";
+    let d = plan_of(&e, q, &Params::new());
+    let sub = nodes(&d)
+        .into_iter()
+        .find(|n| n.name == "SubPlan")
+        .expect("a subplan");
+    let all = nodes(sub);
+    let into = all
+        .iter()
+        .position(|n| n.name == "Expand(Into)")
+        .unwrap_or_else(|| panic!("an Expand(Into): {d:#?}"));
+    let readers: Vec<(usize, &str)> = filters(sub)
+        .into_iter()
+        .filter(|(_, x)| x.contains("Labels(") || x.contains("Prop("))
+        .collect();
+    assert!(readers.len() >= 3, "{d:#?}");
+    // Pre-order from the subplan's root: a smaller position is above.
+    for (i, x) in &readers {
+        assert!(*i < into, "{x} below the Expand(Into): {d:#?}");
+    }
+    let got = sorted(rows(&e, q));
+    let want = sorted(rows(
+        &e,
+        "MATCH (m:M)-[:HAS_CREATOR]->(f:P), (m)-[:IS_LOCATED_IN]->(c:C {name: 'x'}) \
+         WHERE m.d >= 1 AND m.d < 5 RETURN DISTINCT f.pid AS f",
+    ));
+    assert_eq!(got, want);
+    assert!(!got.is_empty());
+}
+
+/// rmp #188: a label scan of `L` leaves no `Filter Labels(L)` above it; a
+/// second label still filters; a disjunction stays unless the scanned
+/// label satisfies it; the results equal those of the same match without
+/// the lookup index (an `AllNodesScan` and every label filter).
+#[test]
+fn a_label_scan_drops_the_label_filters_it_implies() {
+    let (_d, e) = db();
+    rows(
+        &e,
+        "INSERT (:L {v: 1}), (:L&K {v: 2}), (:L&J {v: 3}), (:K {v: 4}), (:L&K&J {v: 5})",
+    );
+    let cases = [
+        ("MATCH (n:L) RETURN n.v AS v", vec![]),
+        ("MATCH (n:L&K) RETURN n.v AS v", vec!["K"]),
+        ("MATCH (n:L&(L|K)) RETURN n.v AS v", vec![]),
+        ("MATCH (n:L&(K|J)) RETURN n.v AS v", vec!["Or("]),
+    ];
+    let without: Vec<Vec<Vec<Value>>> = cases.iter().map(|(q, _)| sorted(rows(&e, q))).collect();
+    index(&e, SchemaKind::Lookup, "L", &[]);
+    for ((q, kept), want) in cases.iter().zip(&without) {
+        let d = plan_of(&e, q, &Params::new());
+        let scan = nodes(&d)
+            .into_iter()
+            .find(|n| n.name == "NodeByLabelScan")
+            .unwrap_or_else(|| panic!("{q}: a label scan: {d:#?}"));
+        let scanned = if scan
+            .details
+            .ends_with(&format!("#{}", e.token(TokenKind::Label, "L").unwrap()))
+        {
+            "L"
+        } else {
+            "K"
+        };
+        let labels: Vec<&str> = filters(&d)
+            .into_iter()
+            .map(|(_, x)| x)
+            .filter(|x| x.contains("Labels("))
+            .collect();
+        let scanned_name = format!("name: \"{scanned}\"");
+        assert!(
+            labels
+                .iter()
+                .all(|x| x.contains("Or(") || !x.contains(&scanned_name)),
+            "{q}: a filter on the scanned label {scanned}: {d:#?}"
+        );
+        if kept.is_empty() {
+            assert!(labels.is_empty(), "{q}: {d:#?}");
+        } else if scanned == "L" {
+            assert_eq!(labels.len(), 1, "{q}: {d:#?}");
+            assert!(kept.iter().all(|k| labels[0].contains(k)), "{q}: {d:#?}");
+        }
+        assert_eq!(&sorted(rows(&e, q)), want, "{q}");
+    }
+}

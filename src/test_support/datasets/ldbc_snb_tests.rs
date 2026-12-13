@@ -706,3 +706,52 @@ lpg_test! {
         ldbc_snb(ctx, Tier::Monster);
     }
 }
+
+lpg_test! {
+    /// rmp #180, #185: the friend set of IC3, IC5, IC6, IC9 and IC11 (one
+    /// clause, the same in the five files) holds each person one or two
+    /// KNOWS hops away once, the only friend of a person with one KNOWS
+    /// neighbour included: IC9 from `q`, who knows only `x`, returns the
+    /// messages of `x` and of `w` (two hops), once each.
+    async fn the_snb_friend_set_holds_each_friend_once_and_a_lone_friend(ctx) {
+        let db = ctx.new_database().await;
+        let s = db.session(OWNER, None, None).await.expect("a session");
+        let clause = |ty: u8| {
+            let text = gql(&OpType::Complex(ty).name());
+            let at = text.find("MATCH (person:Person").expect("the friend set");
+            let end = text[at..].find("\nMATCH").expect("the next MATCH");
+            text[at..at + end].to_owned()
+        };
+        for ty in [5, 6, 9, 11] {
+            assert_eq!(clause(ty), clause(3), "IC{ty}");
+        }
+        // Reciprocal KNOWS edges, as the SNB converter writes them.
+        query(
+            &s,
+            &format!(
+                "USE {GRAPH} INSERT (q:Person {{id: 10}})-[:KNOWS]->(x:Person {{id: 1}}), \
+                 (x)-[:KNOWS]->(q), (x)-[:KNOWS]->(w:Person {{id: 3}}), (w)-[:KNOWS]->(x), \
+                 (x)-[:KNOWS]->(v:Person {{id: 4}}), (v)-[:KNOWS]->(x), \
+                 (w)-[:KNOWS]->(v), (v)-[:KNOWS]->(w), \
+                 (:Message {{id: 100, creationDate: 5, content: 'a'}})-[:HAS_CREATOR]->(x), \
+                 (:Message {{id: 300, creationDate: 6, content: 'b'}})-[:HAS_CREATOR]->(w)"
+            ),
+            Parameters::new(),
+        )
+        .await;
+        let params = Parameters::from([
+            ("personId".to_owned(), Value::Int(10)),
+            ("maxDate".to_owned(), Value::Int(1000)),
+        ]);
+        let got = query(
+            &s,
+            &format!("USE {GRAPH}\n{}", gql(&OpType::Complex(9).name())),
+            params,
+        )
+        .await;
+        let ids: Vec<(i64, i64)> = got.iter().map(|r| (int(&r[0]), int(&r[3]))).collect();
+        assert_eq!(ids, vec![(3, 300), (1, 100)]);
+        drop(s);
+        db.close().await.expect("close");
+    }
+}

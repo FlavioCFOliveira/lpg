@@ -2095,4 +2095,76 @@ mod exists_cost {
             println!("{non_empty} of {} subqueries matched", patterns.len() * 3);
         }
     }
+
+    /// rmp #182: PROFILE shows each `EXISTS` subplan under the operator
+    /// that evaluates it, as a `SubPlan` node counting its evaluations and
+    /// those that found a row, with the subplan's operators and their
+    /// counters below it; EXPLAIN shows the same tree without counters.
+    #[test]
+    fn profile_shows_each_exists_subplan_under_its_operator() {
+        let (_d, e) = db();
+        let mut text = String::from("INSERT ");
+        for i in 0..40 {
+            if i > 0 {
+                text.push_str(", ");
+            }
+            // Every third person knows one other person.
+            if i % 3 == 0 {
+                text.push_str(&format!(
+                    "(:P {{pid: {i}}})-[:KNOWS]->(:Q {{pid: {}}})",
+                    1000 + i
+                ));
+            } else {
+                text.push_str(&format!("(:P {{pid: {i}}})"));
+            }
+        }
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        rows_in(&mut tx, &text, &Params::new()).unwrap();
+        tx.commit().unwrap();
+        let q = "MATCH (p:P) WHERE EXISTS { (p)-[:KNOWS]->(q:Q) WHERE q.pid > 1010 } \
+                 RETURN p.pid AS pid";
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let mut c = profile(q, &mut tx, &session(), &Params::new()).unwrap();
+        let got = collect(&mut c, &mut tx).unwrap();
+        // Persons 12, 15, …, 39 know a Q above 1010.
+        assert_eq!(got.len(), 10);
+        let d = c.profile().unwrap();
+        let nodes = all(&d);
+        let subplans: Vec<&&Description> = nodes.iter().filter(|n| n.name == "SubPlan").collect();
+        assert_eq!(subplans.len(), 1, "{d:#?}");
+        let sp = subplans[0];
+        assert_eq!(sp.details, "Exists(0)");
+        let p = sp.profile.unwrap();
+        assert_eq!((p.calls, p.rows), (40, 10), "{d:#?}");
+        // Its parent is the operator whose predicate evaluates it.
+        let parent = nodes
+            .iter()
+            .find(|n| n.children.iter().any(|c| c.name == "SubPlan"))
+            .unwrap();
+        assert_eq!(parent.name, "Filter", "{d:#?}");
+        assert!(parent.details.contains("Exists(0)"), "{d:#?}");
+        // The subplan's operators carry its work: 40 argument rows, the
+        // expansions of the 14 persons with an edge and the reads of their
+        // `q`.
+        let sub = all(&sp.children[0]);
+        let arg = sub.iter().find(|n| n.name == "Argument").unwrap();
+        assert_eq!(arg.profile.unwrap().rows, 40, "{d:#?}");
+        let entries: u64 = sub.iter().map(|n| n.profile.unwrap().entries_read).sum();
+        let time: u64 = sub.iter().map(|n| n.profile.unwrap().time_ns).sum();
+        assert!(entries >= 14, "{entries} entries: {d:#?}");
+        assert!(time > 0, "{d:#?}");
+        for n in &sub {
+            let p = n.profile.unwrap();
+            assert_eq!(p.entries_read, p.tx_entries, "{} {}", n.name, n.details);
+        }
+        // The same tree, without counters, in EXPLAIN.
+        let x = crate::query::exec::explain(q, &mut tx, &session(), &Params::new()).unwrap();
+        let xs = all(&x);
+        assert!(xs.iter().all(|n| n.profile.is_none()));
+        assert_eq!(
+            xs.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(),
+            nodes.iter().map(|n| n.name.as_str()).collect::<Vec<_>>()
+        );
+        tx.commit().unwrap();
+    }
 }

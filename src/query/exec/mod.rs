@@ -242,43 +242,104 @@ enum ElementRecord {
     Missing,
 }
 
-/// The records of the last [`ElementCache::SIZE`] elements whose
-/// properties or tokens a statement read (rmp #168).
+/// The decoded records of the elements a read statement read last
+/// (rmp #168, #181).
 ///
 /// An expression reads an element's properties one at a time, and each
 /// read fetched and decoded the whole record again: a row of IC9 read
-/// each message's record five times and each friend's three times, and a
-/// filter on the label and one on a property after an expansion read it
-/// twice more. The cache keeps the decoded record of the most recently
-/// read elements, so a row reads each element once, as PostgreSQL
-/// deforms a tuple once into its slot and serves each attribute from it
-/// (R-PG @ `71e406c` `src/include/executor/tuptable.h` `slot_getattr`,
-/// `tts_nvalid`), and Memgraph serves properties from the vertex it
-/// holds (R-MG @ `dd8267b` `src/storage/v2/vertex_accessor.cpp`
-/// `GetProperty`).
+/// each message's record five times and each friend's three times. The
+/// cache keeps the decoded record of the elements read last, so a row
+/// reads each element once, as PostgreSQL deforms a tuple once into its
+/// slot and serves each attribute from it (R-PG @ `71e406c`
+/// `src/include/executor/tuptable.h` `slot_getattr`, `tts_nvalid`), and
+/// Memgraph serves properties from the vertex it holds (R-MG @ `dd8267b`
+/// `src/storage/v2/vertex_accessor.cpp` `GetProperty`).
+///
+/// **Size: the working set of a batch** (rmp #181). Operators pass
+/// batches of up to [`BATCH`] rows, so consecutive operators on the same
+/// elements (a label filter, a property filter and a projection after an
+/// expansion) each read every element of the batch before the next one
+/// starts. A cache smaller than a batch's elements (the 8 records of
+/// rmp #168) misses on each of them, and each operator read the record
+/// again: 3 reads per message in IC9. The cache keeps up to
+/// [`ElementCache::SIZE`] records, first in first out, which holds the
+/// elements of a batch of rows of up to four elements each. PostgreSQL
+/// and DuckDB carry the decoded values with the row instead (a slot per
+/// plan node; a vector per column); that changes every operator, while
+/// this keeps the operators and the [`super::expr::Env`] reads as they
+/// are.
+///
+/// **Memory.** Every record kept is charged to a [`Workspace`] of the
+/// statement (TS-20 Memory: the transaction's memory limit and the
+/// cap), in [`CHUNK`]s up to the operator quota; when the workspace
+/// cannot grow, the oldest records are dropped to make room, and a
+/// record is not kept when nothing is left to drop. A record larger
+/// than [`ElementCache::MAX_RECORD_BYTES`] is never kept. A refusal never
+/// fails the statement: a record not kept is read again, as without the
+/// cache.
 ///
 /// It holds records only for a statement that cannot write (a read
 /// statement, [`StatementKind::Read`]): the snapshot and the
 /// transaction's own changes do not move while it runs, so a cached
-/// record is the one a new read would return. It keeps only records of at
-/// most [`ElementCache::MAX_RECORD_BYTES`], so it holds at most
-/// `SIZE * MAX_RECORD_BYTES` (32 KiB) uncharged, the same order as the
-/// one record an uncached read decodes; a larger record is read again
-/// each time, as without the cache.
+/// record is the one a new read would return.
 #[derive(Debug, Default)]
 pub(crate) struct ElementCache {
-    /// `(is a node, identifier, record)`, most recently used last.
-    entries: Vec<(bool, u64, ElementRecord)>,
+    /// The records and the bytes charged for each, by `(is a node,
+    /// identifier)`.
+    map: std::collections::HashMap<(bool, u64), (ElementRecord, u64), IdHash>,
+    /// The keys of `map`, oldest first.
+    order: std::collections::VecDeque<(bool, u64)>,
+    /// The memory charged for the records kept.
+    ws: Workspace,
 }
 
+/// The hasher of [`ElementCache`]: FxHash's multiply-rotate step
+/// (rustc-hash 1.1.0 `src/lib.rs` `FxHasher::add_to_hash`, MIT or
+/// Apache-2.0, as rustc used it) over
+/// the key's words. The keys are element identifiers the engine assigns,
+/// not values a client chooses, and the map holds at most
+/// [`ElementCache::SIZE`] entries, so a collision-heavy key set costs at
+/// most a bounded scan; SipHash's per-key cost was measured at 2-3 % of
+/// an SNB IC5 replay whose records are each read once (rmp #181).
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    fn write_u8(&mut self, i: u8) {
+        self.write_u64(u64::from(i));
+    }
+
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+/// The hasher builder of [`ElementCache`].
+type IdHash = std::hash::BuildHasherDefault<IdHasher>;
+
 impl ElementCache {
-    /// The most records kept: the elements one row of the measured
-    /// statements reads (rmp #168: a message, its creator and the
-    /// pattern's other nodes).
-    const SIZE: usize = 8;
+    /// The most records kept: four per row of a batch (module
+    /// documentation of [`ElementCache`]).
+    pub(crate) const SIZE: usize = 4 * BATCH;
 
     /// The largest record kept, in the bytes [`value_bytes`] counts.
     pub(crate) const MAX_RECORD_BYTES: usize = 4 << 10;
+
+    /// The bytes charged for one entry besides its record: its share of
+    /// the map's buckets (at most 16/7 slots of key, record and control
+    /// byte: 81 bytes each on x86-64) and of the queue (at most two keys
+    /// of 16 bytes); checked by `the_cache_is_bounded_and_charged`.
+    const ENTRY_BYTES: usize = 224;
 
     /// The bytes `rec` holds.
     fn record_bytes(rec: &ElementRecord) -> usize {
@@ -290,23 +351,65 @@ impl ElementCache {
         }
     }
 
-    /// The position of the record of an element.
-    fn find(&self, node: bool, id: u64) -> Option<usize> {
-        self.entries
-            .iter()
-            .rposition(|(n, i, _)| *n == node && *i == id)
+    /// The record of an element, if kept.
+    fn get(&self, node: bool, id: u64) -> Option<&ElementRecord> {
+        self.map.get(&(node, id)).map(|(r, _)| r)
     }
 
-    /// Keeps `rec`, dropping the least recently used record when full;
-    /// a record larger than [`Self::MAX_RECORD_BYTES`] is not kept.
-    fn insert(&mut self, node: bool, id: u64, rec: ElementRecord) {
-        if Self::record_bytes(&rec) > Self::MAX_RECORD_BYTES {
-            return;
+    /// The number of records kept.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// The bytes the workspace holds reserved (tests).
+    #[cfg(test)]
+    pub(crate) fn reserved(&self) -> u64 {
+        self.ws.reserved()
+    }
+
+    /// Drops the oldest record and gives its bytes back; `false` when the
+    /// cache is empty.
+    fn evict(&mut self) -> bool {
+        let Some(key) = self.order.pop_front() else {
+            return false;
+        };
+        if let Some((_, bytes)) = self.map.remove(&key) {
+            self.ws.give_back(bytes);
         }
-        if self.entries.len() == Self::SIZE {
-            self.entries.remove(0);
+        true
+    }
+
+    /// Keeps `rec`, charging it to the workspace (type documentation).
+    ///
+    /// # Errors
+    ///
+    /// Errors of the pool other than a refusal ([`Workspace::try_grow`]).
+    fn insert(
+        &mut self,
+        cx: &mut Cx<'_>,
+        node: bool,
+        id: u64,
+        rec: ElementRecord,
+    ) -> Result<(), Error> {
+        let size = Self::record_bytes(&rec);
+        // A record is inserted only after a miss, so the key is new.
+        debug_assert!(!self.map.contains_key(&(node, id)));
+        if size > Self::MAX_RECORD_BYTES {
+            return Ok(());
         }
-        self.entries.push((node, id, rec));
+        if self.map.len() >= Self::SIZE {
+            self.evict();
+        }
+        let bytes = (size + Self::ENTRY_BYTES) as u64;
+        while !self.ws.try_grow(cx, bytes)? {
+            if !self.evict() {
+                return Ok(());
+            }
+        }
+        self.map.insert((node, id), (rec, bytes));
+        self.order.push_back((node, id));
+        Ok(())
     }
 }
 
@@ -717,6 +820,9 @@ impl Env for Cx<'_> {
         };
         self.st.args.pop();
         self.st.subs[sub] = Some(op);
+        if let (Some(p), Ok(found)) = (&mut self.st.profile, &r) {
+            p.evaluated(sub, *found);
+        }
         r
     }
 
@@ -748,13 +854,8 @@ impl Cx<'_> {
             Value::Edge(id) => (false, id),
             _ => return Ok(f(&ElementRecord::Missing)),
         };
-        if let Some(c) = &mut self.st.elements
-            && let Some(i) = c.find(node, id)
-        {
-            // Most recently used last.
-            let e = c.entries.remove(i);
-            c.entries.push(e);
-            return Ok(f(&c.entries[c.entries.len() - 1].2));
+        if let Some(rec) = self.st.elements.as_ref().and_then(|c| c.get(node, id)) {
+            return Ok(f(rec));
         }
         let mut rec = ElementRecord::Missing;
         for i in 0..self.st.graphs.len() {
@@ -770,8 +871,12 @@ impl Cx<'_> {
             }
         }
         let out = f(&rec);
-        if let Some(c) = &mut self.st.elements {
-            c.insert(node, id, rec);
+        // Taken out of the state while it charges the workspace, which
+        // needs the whole context.
+        if let Some(mut c) = self.st.elements.take() {
+            let r = c.insert(self, node, id, rec);
+            self.st.elements = Some(c);
+            r?;
         }
         Ok(out)
     }
@@ -931,21 +1036,33 @@ impl Cursor {
     /// The profiled plan, once the statement is done (PROFILE only).
     pub(crate) fn profile(&self) -> Option<Description> {
         let p = self.st.profile.as_ref()?;
-        let mut d = self.plan.describe();
-        p.annotate(&mut d);
-        Some(d)
+        Some(self.plan.describe_measured(Some(p.measured())))
     }
 
     /// The plan descriptions of the statement's `EXISTS` subplans with
     /// their measured counters, by index (tests); PROFILE only.
     #[cfg(test)]
     pub(crate) fn sub_profiles(&self) -> Option<Vec<Description>> {
-        let p = self.st.profile.as_ref()?;
-        let mut ds = vec![self.plan.describe()];
-        ds.extend(self.plan.describe_subs());
-        p.annotate_each(&mut ds);
-        ds.remove(0);
-        Some(ds)
+        fn walk(d: &Description, out: &mut Vec<(String, Description)>) {
+            for c in &d.children {
+                if c.name == plan::SUBPLAN
+                    && let Some(root) = c.children.first()
+                {
+                    out.push((c.details.clone(), root.clone()));
+                }
+                walk(c, out);
+            }
+        }
+        let mut subs = Vec::new();
+        walk(&self.profile()?, &mut subs);
+        subs.sort_by_key(|(details, _)| {
+            details
+                .trim_start_matches("Exists(")
+                .trim_end_matches(')')
+                .parse::<usize>()
+                .unwrap_or(usize::MAX)
+        });
+        Some(subs.into_iter().map(|(_, d)| d).collect())
     }
 
     /// The highest number of operators running at once (NFR-PERF-007);

@@ -20,14 +20,17 @@
 //! plan, instead of an `Arc<Mutex<_>>` per operator; the counters of
 //! TS-20 are added: batches, B+tree entries read (Neo4j's "DB Hits"),
 //! buffer hits and misses (Neo4j's page cache hits and misses), peak
-//! memory, each exclusive of the operator's inputs; and the number of
-//! operators running at once (NFR-PERF-007).
+//! memory, each exclusive of the operator's inputs; the number of
+//! operators running at once (NFR-PERF-007); and the evaluations of each
+//! `EXISTS` subplan, whose operators are profiled as the root's are and
+//! shown under the operator that evaluates it (rmp #182,
+//! [`crate::query::plan::Plan::describe_measured`]).
 
 use std::time::Instant;
 
 use super::{Batch, Cx, Operator};
 use crate::error::Error;
-use crate::query::plan::Description;
+use crate::query::plan::Measured;
 use crate::storage::counters;
 
 /// The measured statistics of one operator.
@@ -93,6 +96,9 @@ pub(crate) struct Profiler {
     stack: Vec<Totals>,
     running: usize,
     max_running: usize,
+    /// The evaluations of each `EXISTS` subplan, by index: `calls` and
+    /// `rows` (those that found a row).
+    subs: Vec<ProfileStats>,
 }
 
 impl Profiler {
@@ -110,26 +116,22 @@ impl Profiler {
         self.max_running
     }
 
-    /// Adds the statistics to a plan description, in the order the plan's
-    /// operators were built (pre-order).
-    pub(crate) fn annotate(&self, d: &mut Description) {
-        self.annotate_each(std::slice::from_mut(d));
+    /// Counts one evaluation of `EXISTS` subplan `sub`, and whether it
+    /// found a row (rmp #182).
+    pub(crate) fn evaluated(&mut self, sub: usize, found: bool) {
+        if self.subs.len() <= sub {
+            self.subs.resize(sub + 1, ProfileStats::default());
+        }
+        let s = &mut self.subs[sub];
+        s.calls += 1;
+        s.rows += u64::from(found);
     }
 
-    /// Adds the statistics to plan descriptions built one after the
-    /// other: the root's, then those of the `EXISTS` subplans, in the
-    /// order their operators were built.
-    pub(crate) fn annotate_each(&self, ds: &mut [Description]) {
-        fn walk(d: &mut Description, stats: &[ProfileStats], at: &mut usize) {
-            d.profile = stats.get(*at).copied();
-            *at += 1;
-            for c in &mut d.children {
-                walk(c, stats, at);
-            }
-        }
-        let mut at = 0;
-        for d in ds {
-            walk(d, &self.stats, &mut at);
+    /// The statistics a plan description is annotated with.
+    pub(crate) fn measured(&self) -> Measured<'_> {
+        Measured {
+            ops: &self.stats,
+            subs: &self.subs,
         }
     }
 }
