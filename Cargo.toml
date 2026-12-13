@@ -76,6 +76,16 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(shuttle)', 'c
 inherits = "release"
 debug = true
 
+# The dataset suites (`.config/datasets-run.sh`, TS-30 Run profiles; rmp
+# #165): optimised as `release`, with the checks of the `test` profile
+# (debug assertions, overflow checks) and line tables for profiles.
+[profile.datasets]
+inherits = "release"
+debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true
+incremental = false
+
 # Tests run at opt-level 1: the suite takes 14-20 s instead of 25-28 s
 # (measured 2026-10-03), and debug assertions and overflow checks stay on.
 [profile.test]

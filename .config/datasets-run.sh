@@ -13,7 +13,10 @@
 # the filterset LPG_DATASETS_FILTER, by default every test of the
 # `datasets` group: `test_support::datasets::*` and
 # `algo::tests_graphalytics::*`. One root seed per run, printed.
-# `--dry-run` prints the commands without running them.
+# `--dry-run` prints the commands without running them. The suites build
+# with the cargo profile `datasets` (`Cargo.toml`; rmp #165): optimised as
+# `release`, with debug assertions, overflow checks and line tables; its
+# cold build peaked at 6.1 GB, inside the 8 GiB scope of a cargo run.
 set -u
 cd "$(dirname "$0")/.."
 tier=quick dry=0
@@ -35,4 +38,4 @@ for d in $(jq -r '[.files[].dataset] | unique | .[]' tests/datasets/catalogue.js
     run .config/datasets.sh fetch "$d" "$tier" || exit 1
 done
 echo "datasets: tier $tier, LPG_TEST_SEED=$seed"
-run env LPG_TEST_SEED="$seed" "${group[@]}" cargo nextest run -p lpg --no-fail-fast -E "$filter" "$@"
+run env LPG_TEST_SEED="$seed" "${group[@]}" cargo nextest run -p lpg --cargo-profile datasets --no-fail-fast -E "$filter" "$@"
