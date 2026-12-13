@@ -26,7 +26,7 @@ use std::hint::black_box;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use rand::rngs::StdRng;
+use rand::rngs::ChaCha8Rng;
 use rand::{RngExt, SeedableRng};
 
 use super::generator::{Sampler, ZIPF_ALPHA};
@@ -215,7 +215,7 @@ fn new_keys(dist: &str, first_edge: u64, n: u64) -> Vec<[u8; 29]> {
     let mut smp = sampler(dist);
     // A different stream from the build's: reseed by skipping nothing but
     // using fresh edge ids; endpoints follow the same distribution.
-    let mut rng = StdRng::seed_from_u64(first_edge);
+    let mut rng = ChaCha8Rng::seed_from_u64(first_edge);
     for _ in 0..rng.random_range(1..1000) {
         smp.node();
     }
@@ -226,7 +226,7 @@ fn new_keys(dist: &str, first_edge: u64, n: u64) -> Vec<[u8; 29]> {
 }
 
 fn picks(n: usize, len: usize, seed: u64) -> Vec<u32> {
-    let mut rng = StdRng::seed_from_u64(seed);
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
     (0..n).map(|_| rng.random_range(0..len as u32)).collect()
 }
 

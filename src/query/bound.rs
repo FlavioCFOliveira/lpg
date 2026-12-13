@@ -148,6 +148,15 @@ pub(crate) enum Part {
     Project(Project),
     /// `ORDER BY`: keys and whether each is descending.
     Sort(Vec<(Expr, bool)>),
+    /// `FOR alias IN source` (GQ10, rmp #172): one row per element of the
+    /// list `source`, with the element in `alias`.
+    For { alias: Slot, source: Expr },
+    /// `OFFSET` and `LIMIT` (GQ12, GQ13): each an INT64 literal or a
+    /// parameter, checked when the statement runs.
+    Page {
+        offset: Option<Expr>,
+        limit: Option<Expr>,
+    },
     /// `INSERT`.
     Insert {
         graph: usize,

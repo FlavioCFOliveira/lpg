@@ -42,7 +42,6 @@
 //! by the storage tests and the bulk build.
 
 use std::collections::{BTreeMap, HashMap};
-use std::time::Instant;
 
 /// Stops a large commit at `$at` when a test asked for it
 /// ([`crate::storage::engine::Core::large_crash`]); nothing outside tests.
@@ -65,7 +64,7 @@ use super::conflict::{Interval, WriteKeys};
 use super::{Isolation, Transaction, mvcc};
 use crate::catalog::{CATALOG_TREE, Effects};
 use crate::index::{Derived, PLACEHOLDER_TS};
-use crate::obs::names::transactions::{COMMIT_LATENCY, COMMITTED, FAILED_COMMITS};
+use crate::obs::names::transactions::FAILED_COMMITS;
 use crate::storage::btree::bulk::{Built, Install};
 use crate::storage::btree::{
     CommitLatch, DIRECTORY, GARBAGE_PREFIX, Keys, LeafChanges, MAX_KEY, NewTree, Store, Tree,
@@ -218,9 +217,8 @@ impl Engine {
         new_trees: usize,
         ids: Ids,
     ) -> Result<Committed> {
-        let started = Instant::now();
         let r = self.commit_steps(batch, new_trees, ids);
-        self.note_commit_result(started, &r);
+        self.note_commit_result(&r);
         r
     }
 
@@ -303,17 +301,15 @@ impl Engine {
         Ok(Committed { commit_ts, trees })
     }
 
-    /// Records the metrics of a finished commit attempt that began at
-    /// `started`.
-    pub(crate) fn note_commit_result<T>(&self, started: Instant, r: &Result<T>) {
+    /// Records the result of a finished commit attempt: a success counts
+    /// towards the commit trigger of the checkpoints, a failure in
+    /// `transaction.failed_commits`. `transaction.committed` and
+    /// `transaction.commit_latency` are not recorded here: they describe
+    /// user transactions, and the API records them (rmp #151, #153).
+    pub(crate) fn note_commit_result<T>(&self, r: &Result<T>) {
         let core = self.core();
         match r {
-            Ok(_) => {
-                core.sink.counter(COMMITTED, 1);
-                core.sink
-                    .histogram(COMMIT_LATENCY, started.elapsed().as_nanos() as u64);
-                core.checkpoints.note_commit();
-            }
+            Ok(_) => core.checkpoints.note_commit(),
             Err(_) => core.sink.counter(FAILED_COMMITS, 1),
         }
     }
@@ -356,7 +352,6 @@ impl Engine {
         {
             return Ok(None);
         }
-        let started = Instant::now();
         if tx.writes.spilled() && built.is_empty() {
             tx.release_write_set_memory()?;
         }
@@ -384,7 +379,7 @@ impl Engine {
             }
         };
         tx.charge = Some(charge);
-        self.note_commit_result(started, &r);
+        self.note_commit_result(&r);
         r.map(Some)
     }
 
@@ -519,7 +514,7 @@ impl Engine {
                     return true;
                 }
                 let watch = pp.derived.watch.as_ref().expect("a watched derivation");
-                mvcc.committed.validate(p, watch).is_ok()
+                mvcc.committed.validate_watch(p, watch).is_ok()
             });
             let prepared = match pre.take() {
                 Some(mut pp) if valid => {
@@ -580,8 +575,32 @@ impl Engine {
                 key_charge.absorb(extra);
             }
             keys.extend(prepared.derived.keys.iter().cloned());
-            mvcc.committed
-                .register(ts, WriteKeys::new(keys), key_charge, core.accountant.cap());
+            if tx.online.is_some() || tx.populating {
+                // An index's ONLINE switch or POPULATING definition: checked
+                // by pre-latch validation only (`Committed::register_switch`,
+                // rmp #141, #161).
+                mvcc.committed
+                    .register_switch(ts, WriteKeys::new(keys), key_charge);
+            } else {
+                // The definition keys of dropped indexes: checked by
+                // pre-latch validation only (rmp #169); every other key,
+                // the dropped trees' directory keys included, as usual.
+                let (dropped, keys): (Vec<_>, Vec<_>) = keys.into_iter().partition(|(t, k)| {
+                    *t == CATALOG_TREE && tx.dropped_definitions.iter().any(|d| **d == **k)
+                });
+                if !dropped.is_empty() {
+                    let c: u64 = dropped.iter().map(|(_, k)| WriteKeys::charge_of(k)).sum();
+                    let c = key_charge.split(c.min(key_charge.bytes()));
+                    mvcc.committed
+                        .register_switch(ts, WriteKeys::new(dropped), c);
+                }
+                mvcc.committed.register(
+                    ts,
+                    WriteKeys::new(keys),
+                    key_charge,
+                    core.accountant.cap(),
+                );
+            }
             // Step 6.
             let r = self.apply_transaction(store, st, wal, tx, ts, &dir_keys, prepared, &install);
             if r.is_err() {

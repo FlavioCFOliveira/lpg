@@ -246,6 +246,20 @@ pub(crate) struct Transaction {
     /// The ONLINE switch of an index build this transaction commits
     /// (TS-18 step 6, [`crate::index`]).
     pub(crate) online: Option<crate::index::Online>,
+    /// Whether this transaction only commits an index definition
+    /// POPULATING with its empty trees (TS-18 step 1,
+    /// [`Engine::create_index`]): its write keys are registered with the
+    /// ONLINE switches' (`Committed::register_switch`, rmp #161).
+    pub(crate) populating: bool,
+    /// The catalog keys of the index definitions this transaction drops
+    /// ([`Transaction::drop_schema`]): registered with the ONLINE
+    /// switches' keys, which serializable read sets do not check
+    /// (`Committed::register_switch`, rmp #169).
+    pub(crate) dropped_definitions: Vec<Box<[u8]>>,
+    /// Keys whose committed entry, created after the snapshot, this
+    /// transaction accepted ([`Transaction::lock_key_accepting`]): the
+    /// write-write rule passes them (rmp #160).
+    accepted: Vec<(u64, Box<[u8]>)>,
     /// Statistics this transaction's commit adds: the counts of an index
     /// it makes ONLINE or creates built (TS-17).
     pub(crate) schema_stats: crate::catalog::stats::Delta,
@@ -328,6 +342,9 @@ impl Engine {
             dropped_graphs: Vec::new(),
             reads: ReadSet::default(),
             online: None,
+            populating: false,
+            dropped_definitions: Vec::new(),
+            accepted: Vec::new(),
             schema_stats: crate::catalog::stats::Delta::default(),
             loaded_trees: Vec::new(),
             charge: Some(
@@ -442,6 +459,28 @@ impl Transaction {
                 Err(Error::TransactionMemoryLimit { limit })
             }
             _ => Ok(()),
+        }
+    }
+
+    /// Reserves `bytes` from the buffer pool, which evicts before it
+    /// refuses, for a query operator that cannot proceed without them
+    /// (rmp #156): a refusal first merges read intervals, which frees the
+    /// read set's memory and only widens its intervals (TS-15 Merging), as
+    /// the read set and the transaction cursor do for their own
+    /// reservations, and the reservation is tried again until no tree has
+    /// two intervals. The caller checks the memory limit and counts the
+    /// bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::MemoryLimit`] when the pool still refuses with every tree
+    /// at one interval; other errors of the pool.
+    pub(crate) fn reserve_merging_reads(&mut self, bytes: u64) -> Result<Reservation> {
+        loop {
+            match self.engine.core().pool.reserve(bytes) {
+                Err(Error::MemoryLimit { .. }) if self.reads.merge_largest() => {}
+                r => return r,
+            }
         }
     }
 
@@ -603,10 +642,85 @@ impl Transaction {
         self.unchanged(tree, key)
     }
 
+    /// Locks `key` of `tree` X, as [`Transaction::lock_key`], for a write
+    /// that does not depend on the entry's value: a committed entry created
+    /// after the snapshot passes the write-write rule if `accept` returns
+    /// `true` for its value, and later writes of the key in this
+    /// transaction pass it too. Returns that value when it was accepted,
+    /// else `None`. A delete-stamped entry, or a value `accept` refuses,
+    /// fails the transaction as the rule does (TS-15).
+    ///
+    /// An index drop uses it for a definition that an index build switched
+    /// to ONLINE after the drop's snapshot (rmp #160): PostgreSQL's
+    /// `DROP INDEX` likewise acts on the catalog row as it is once its lock
+    /// is granted, not as its snapshot saw it (`RemoveRelations` takes the
+    /// lock in `RangeVarGetRelidExtended`, which accepts invalidation
+    /// messages after locking, R-PG @ `71e406c`
+    /// `src/backend/catalog/namespace.c:589-599`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::lock_key`].
+    pub(crate) fn lock_key_accepting(
+        &mut self,
+        tree: Tree,
+        key: &[u8],
+        accept: impl FnOnce(&[u8]) -> bool,
+    ) -> Result<Option<Vec<u8>>> {
+        self.active()?;
+        self.use_tree(tree, true)?;
+        if tree.is_pending() {
+            return Ok(None);
+        }
+        self.lock(
+            Resource::Key {
+                tree: tree.id(),
+                key: key.into(),
+            },
+            Mode::X,
+        )?;
+        let mut v = Vec::new();
+        let stamps = match self.engine.store().get_stamped(tree, key, &mut v) {
+            Ok(s) => s,
+            Err(e) => return Err(self.fail(e)),
+        };
+        match stamps {
+            Some(st) if st.deleted > self.snapshot => Err(self.fail(Error::Serialization)),
+            Some(st) if st.created > self.snapshot => {
+                if st.deleted == 0 && accept(&v) {
+                    self.accepted.push((tree.id(), key.into()));
+                    Ok(Some(v))
+                } else {
+                    Err(self.fail(Error::Serialization))
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// The write-write rule for `key` of `tree`, whose lock is held: fails
     /// the transaction with [`Error::Serialization`] if the committed entry
-    /// was created or delete-stamped after the snapshot.
+    /// was created or delete-stamped after the snapshot, unless this
+    /// transaction accepted it ([`Transaction::lock_key_accepting`]).
     fn unchanged(&mut self, tree: Tree, key: &[u8]) -> Result<()> {
+        if self
+            .accepted
+            .iter()
+            .any(|(t, k)| *t == tree.id() && **k == *key)
+        {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if self
+            .engine
+            .core()
+            .wal
+            .points
+            .no_write_write
+            .load(crate::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(());
+        }
         let mut v = Vec::new();
         let stamps = match self.engine.store().get_stamped(tree, key, &mut v) {
             Ok(s) => s,

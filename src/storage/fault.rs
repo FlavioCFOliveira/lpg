@@ -38,6 +38,19 @@
 //!   wrong offset. A lost write ([`FaultStorage::lose_nth`]) is acknowledged
 //!   and stays readable in this process, but no `sync_data` makes it
 //!   durable and a crash drops it.
+//! - **Random errors** (TS-30 Test framework, Storage stack; rmp #101).
+//!   [`FaultStorage::set_error_rate`] fails each `read_at`, `write_at` and
+//!   `sync_data` with `EIO` with that probability, and
+//!   [`FaultStorage::set_open_error_rate`] each `open` and `create`, as
+//!   Lucene's `MockDirectoryWrapper.setRandomIOExceptionRate` and
+//!   `setRandomIOExceptionRateOnOpen` do (Lucene @ `3d903e3`,
+//!   `store/MockDirectoryWrapper.java:567-610`). A failure is drawn after
+//!   the `n`-th-call faults and has the same effect as one: none, except a
+//!   failed `sync_data`'s (R8). Both rates are 0 unless a test sets them.
+//! - Every random choice (the rates, and the [`Crash`] modes from their
+//!   seed) draws from a `ChaCha8Rng`, whose output `rand_core` keeps
+//!   stable across versions; the rates' generator comes from the test's
+//!   seed chain ([`FaultStorage::with_rng`], `ctx.stream`).
 //! - With a space budget set, `write_at` and `reserve` that would grow a file
 //!   beyond it, and `create` with no space left, fail with `ENOSPC`;
 //!   `available_space` reports what is left. The budget counts growth only:
@@ -50,7 +63,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use rand::rngs::StdRng;
+use rand::rngs::ChaCha8Rng;
 use rand::{RngExt, SeedableRng};
 use rustix::io::Errno;
 
@@ -326,6 +339,8 @@ struct State {
     pending: Vec<Pending>,
     next_backup: u64,
     log: Vec<Call>,
+    /// Set by [`FaultStorage::set_tight_log`].
+    tight_log: bool,
     /// Calls of each kind so far.
     counts: HashMap<Kind, u64>,
     /// `(kind, n, fault)`: the `n`-th call of `kind` fails with `fault`.
@@ -347,9 +362,25 @@ struct State {
     /// Bytes each successful `read_at` and `write_at` moved, by kind and
     /// file name ([`FaultStorage::bytes`]; rmp #54).
     bytes: HashMap<(Kind, OsString), u64>,
+    /// The generator of the random errors.
+    rng: Option<ChaCha8Rng>,
+    /// The probability that a `read_at`, `write_at` or `sync_data` fails
+    /// with `EIO` ([`FaultStorage::set_error_rate`]).
+    error_rate: f64,
+    /// The probability that an `open` or `create` fails with `EIO`
+    /// ([`FaultStorage::set_open_error_rate`]).
+    open_error_rate: f64,
 }
 
 impl State {
+    /// Appends `call` to the call log.
+    fn record(&mut self, call: Call) {
+        self.log.push(call);
+        if self.tight_log {
+            self.log.shrink_to_fit();
+        }
+    }
+
     /// Counts a call of `kind` and returns its injected failure, if any:
     /// `EIO` once the crash point is passed, else a [`FaultStorage::fail_nth`]
     /// fault. A crash-point call that passes is counted towards
@@ -363,6 +394,23 @@ impl State {
         let n = *n;
         if let Some(&(_, _, fault)) = self.fail.iter().find(|&&(k, m, _)| k == kind && m == n) {
             return Err(fault.error());
+        }
+        let rate = match kind {
+            Kind::ReadAt | Kind::WriteAt | Kind::SyncData => self.error_rate,
+            Kind::Create => self.open_error_rate,
+            _ => 0.0,
+        };
+        self.random_error(rate)
+    }
+
+    /// `EIO` with probability `rate`, drawn only when `rate` is above 0,
+    /// so that a storage without rates draws nothing.
+    fn random_error(&mut self, rate: f64) -> io::Result<()> {
+        if rate > 0.0 {
+            let rng = self.rng.get_or_insert_with(|| ChaCha8Rng::seed_from_u64(0));
+            if rng.random_bool(rate) {
+                return Err(Errno::IO.into());
+            }
         }
         Ok(())
     }
@@ -440,11 +488,49 @@ fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
 }
 
 impl FaultStorage {
+    /// `inner` as the disk. Its random errors, when a rate is set, draw
+    /// from a generator seeded with 0; [`FaultStorage::with_rng`] takes one
+    /// from the test's seed chain.
     pub(crate) fn new(inner: Box<dyn Storage>) -> Self {
         FaultStorage {
             inner,
             state: Arc::default(),
         }
+    }
+
+    /// [`FaultStorage::new`] whose random errors draw from `rng`.
+    pub(crate) fn with_rng(inner: Box<dyn Storage>, rng: ChaCha8Rng) -> Self {
+        let s = FaultStorage::new(inner);
+        lock(&s.state).rng = Some(rng);
+        s
+    }
+
+    /// Makes each `read_at`, `write_at` and `sync_data` fail with `EIO`
+    /// with probability `rate` (Lucene `setRandomIOExceptionRate`).
+    ///
+    /// # Panics
+    ///
+    /// If `rate` is not in [0, 1].
+    pub(crate) fn set_error_rate(&self, rate: f64) {
+        assert!(
+            (0.0..=1.0).contains(&rate),
+            "error rate {rate} is not in [0, 1]"
+        );
+        lock(&self.state).error_rate = rate;
+    }
+
+    /// Makes each `open` and `create` fail with `EIO` with probability
+    /// `rate` (Lucene `setRandomIOExceptionRateOnOpen`).
+    ///
+    /// # Panics
+    ///
+    /// If `rate` is not in [0, 1].
+    pub(crate) fn set_open_error_rate(&self, rate: f64) {
+        assert!(
+            (0.0..=1.0).contains(&rate),
+            "open error rate {rate} is not in [0, 1]"
+        );
+        lock(&self.state).open_error_rate = rate;
     }
 
     /// Simulates a crash: applies what `mode` keeps of the unsynced file
@@ -456,7 +542,9 @@ impl FaultStorage {
         keys.sort_unstable();
         let mut rng = match mode {
             Crash::DropAll => None,
-            Crash::KeepRandom { seed } | Crash::Tear { seed } => Some(StdRng::seed_from_u64(seed)),
+            Crash::KeepRandom { seed } | Crash::Tear { seed } => {
+                Some(ChaCha8Rng::seed_from_u64(seed))
+            }
         };
         for key in keys {
             let file = &st.files[&key];
@@ -517,6 +605,44 @@ impl FaultStorage {
         st.dead = false;
         st.crash_after = None;
         Ok(())
+    }
+
+    /// Removes every fault still to come: the random error rates, the
+    /// `n`-th-call failures, misdirected and lost writes not made yet, the
+    /// crash point (a passed one included: calls work again, the unsynced
+    /// state is kept) and the space budget. What faults already did stays:
+    /// the check on close of the test framework clears the faults a test
+    /// set before it crashes and reopens the database (rmp #105).
+    pub(crate) fn clear_faults(&self) {
+        let mut st = lock(&self.state);
+        st.error_rate = 0.0;
+        st.open_error_rate = 0.0;
+        st.fail.clear();
+        st.misdirect.clear();
+        st.lose.clear();
+        st.crash_after = None;
+        st.dead = false;
+        st.space = None;
+    }
+
+    /// The byte ranges `[start, end)` of the file at `path` that reads see
+    /// from unsynced writes, failed syncs' writes and lost or misdirected
+    /// writes rather than from the wrapped file, in no order; empty for a
+    /// file this storage has not opened. The check on close of the test
+    /// framework copies these and the wrapped file's data (rmp #105).
+    pub(crate) fn unsynced_ranges(&self, path: &Path) -> Vec<(u64, u64)> {
+        let st = lock(&self.state);
+        let Some(file) = st.names.get(path).and_then(|k| st.files.get(k)) else {
+            return Vec::new();
+        };
+        file.ops
+            .iter()
+            .chain(&file.ghost)
+            .filter_map(|op| match op {
+                Op::Write(o, d) => Some((*o, o + d.len() as u64)),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Makes the `n`-th `sync_data` call (1-based, counted since creation)
@@ -599,6 +725,13 @@ impl FaultStorage {
         lock(&self.state).space = Some(bytes);
     }
 
+    /// While `on`, the call log keeps no spare capacity, so that each call
+    /// reallocates it: a test makes the double's bookkeeping grow inside
+    /// the code it measures (rmp #148).
+    pub(crate) fn set_tight_log(&self, on: bool) {
+        lock(&self.state).tight_log = on;
+    }
+
     /// Returns the calls made so far, in order.
     pub(crate) fn calls(&self) -> Vec<Call> {
         lock(&self.state).log.clone()
@@ -615,109 +748,121 @@ impl FaultStorage {
 
 impl Storage for FaultStorage {
     fn open(&self, path: &Path) -> io::Result<Box<dyn StorageFile>> {
-        let mut st = lock(&self.state);
-        st.log.push(Call::Open(path.to_path_buf()));
-        if st.dead {
-            return Err(Errno::IO.into());
-        }
-        let key = match st.names.get(path) {
-            Some(&key) => key,
-            None => {
-                let inner = self.inner.open(path)?;
-                st.add_file(inner, path)?
+        let (key, generation) = uncounted(|| -> io::Result<(u64, u64)> {
+            let mut st = lock(&self.state);
+            st.record(Call::Open(path.to_path_buf()));
+            if st.dead {
+                return Err(Errno::IO.into());
             }
-        };
-        Ok(self.handle(key, st.generation))
+            let rate = st.open_error_rate;
+            st.random_error(rate)?;
+            let key = match st.names.get(path) {
+                Some(&key) => key,
+                None => {
+                    let inner = self.inner.open(path)?;
+                    st.add_file(inner, path)?
+                }
+            };
+            Ok((key, st.generation))
+        })?;
+        Ok(self.handle(key, generation))
     }
 
     fn create(&self, path: &Path) -> io::Result<Box<dyn StorageFile>> {
-        let mut st = lock(&self.state);
-        st.log.push(Call::Create(path.to_path_buf()));
-        st.call(Kind::Create)?;
-        if st.space == Some(0) {
-            return Err(Errno::NOSPC.into());
-        }
-        let inner = self.inner.create(path)?;
-        st.pending.push(Pending::Created(path.to_path_buf()));
-        let key = st.add_file(inner, path)?;
-        st.passed(Kind::Create);
-        Ok(self.handle(key, st.generation))
+        let (key, generation) = uncounted(|| -> io::Result<(u64, u64)> {
+            let mut st = lock(&self.state);
+            st.record(Call::Create(path.to_path_buf()));
+            st.call(Kind::Create)?;
+            if st.space == Some(0) {
+                return Err(Errno::NOSPC.into());
+            }
+            let inner = self.inner.create(path)?;
+            st.pending.push(Pending::Created(path.to_path_buf()));
+            let key = st.add_file(inner, path)?;
+            st.passed(Kind::Create);
+            Ok((key, st.generation))
+        })?;
+        Ok(self.handle(key, generation))
     }
 
     fn remove(&self, path: &Path) -> io::Result<()> {
-        let mut st = lock(&self.state);
-        st.log.push(Call::Remove(path.to_path_buf()));
-        st.call(Kind::Remove)?;
-        let backup = st.backup_name(path);
-        self.inner.rename(path, &backup)?;
-        st.names.remove(path);
-        st.pending.push(Pending::Removed {
-            path: path.to_path_buf(),
-            backup,
-        });
-        st.passed(Kind::Remove);
-        Ok(())
+        uncounted(|| {
+            let mut st = lock(&self.state);
+            st.record(Call::Remove(path.to_path_buf()));
+            st.call(Kind::Remove)?;
+            let backup = st.backup_name(path);
+            self.inner.rename(path, &backup)?;
+            st.names.remove(path);
+            st.pending.push(Pending::Removed {
+                path: path.to_path_buf(),
+                backup,
+            });
+            st.passed(Kind::Remove);
+            Ok(())
+        })
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
-        let mut st = lock(&self.state);
-        st.log
-            .push(Call::Rename(from.to_path_buf(), to.to_path_buf()));
-        st.call(Kind::Rename)?;
-        let backup = st.backup_name(to);
-        let backup = match self.inner.rename(to, &backup) {
-            Ok(()) => Some(backup),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
-        if let Err(e) = self.inner.rename(from, to) {
-            if let Some(b) = &backup {
-                self.inner.rename(b, to)?;
+        uncounted(|| {
+            let mut st = lock(&self.state);
+            st.record(Call::Rename(from.to_path_buf(), to.to_path_buf()));
+            st.call(Kind::Rename)?;
+            let backup = st.backup_name(to);
+            let backup = match self.inner.rename(to, &backup) {
+                Ok(()) => Some(backup),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
+            if let Err(e) = self.inner.rename(from, to) {
+                if let Some(b) = &backup {
+                    self.inner.rename(b, to)?;
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
-        st.names.remove(to);
-        if let Some(key) = st.names.remove(from) {
-            st.names.insert(to.to_path_buf(), key);
-            if let Some(file) = st.files.get_mut(&key) {
-                file.path = to.to_path_buf();
+            st.names.remove(to);
+            if let Some(key) = st.names.remove(from) {
+                st.names.insert(to.to_path_buf(), key);
+                if let Some(file) = st.files.get_mut(&key) {
+                    file.path = to.to_path_buf();
+                }
             }
-        }
-        st.pending.push(Pending::Renamed {
-            from: from.to_path_buf(),
-            to: to.to_path_buf(),
-            backup,
-        });
-        st.passed(Kind::Rename);
-        Ok(())
+            st.pending.push(Pending::Renamed {
+                from: from.to_path_buf(),
+                to: to.to_path_buf(),
+                backup,
+            });
+            st.passed(Kind::Rename);
+            Ok(())
+        })
     }
 
     /// As [`FaultStorage::rename`], through the wrapped storage's
     /// no-replace rename; nothing is replaced, so nothing is backed up.
     fn rename_noreplace(&self, from: &Path, to: &Path) -> io::Result<()> {
-        let mut st = lock(&self.state);
-        st.log
-            .push(Call::Rename(from.to_path_buf(), to.to_path_buf()));
-        st.call(Kind::Rename)?;
-        self.inner.rename_noreplace(from, to)?;
-        if let Some(key) = st.names.remove(from) {
-            st.names.insert(to.to_path_buf(), key);
-            if let Some(file) = st.files.get_mut(&key) {
-                file.path = to.to_path_buf();
+        uncounted(|| {
+            let mut st = lock(&self.state);
+            st.record(Call::Rename(from.to_path_buf(), to.to_path_buf()));
+            st.call(Kind::Rename)?;
+            self.inner.rename_noreplace(from, to)?;
+            if let Some(key) = st.names.remove(from) {
+                st.names.insert(to.to_path_buf(), key);
+                if let Some(file) = st.files.get_mut(&key) {
+                    file.path = to.to_path_buf();
+                }
             }
-        }
-        st.pending.push(Pending::Renamed {
-            from: from.to_path_buf(),
-            to: to.to_path_buf(),
-            backup: None,
-        });
-        st.passed(Kind::Rename);
-        Ok(())
+            st.pending.push(Pending::Renamed {
+                from: from.to_path_buf(),
+                to: to.to_path_buf(),
+                backup: None,
+            });
+            st.passed(Kind::Rename);
+            Ok(())
+        })
     }
 
     fn list(&self, dir: &Path) -> io::Result<Vec<OsString>> {
         let mut st = lock(&self.state);
-        st.log.push(Call::List(dir.to_path_buf()));
+        uncounted(|| st.record(Call::List(dir.to_path_buf())));
         if st.dead {
             return Err(Errno::IO.into());
         }
@@ -738,32 +883,34 @@ impl Storage for FaultStorage {
     }
 
     fn sync_dir(&self, dir: &Path) -> io::Result<()> {
-        let mut st = lock(&self.state);
-        st.log.push(Call::SyncDir(dir.to_path_buf()));
-        st.call(Kind::SyncDir)?;
-        if !st.skip_device_sync {
-            self.inner.sync_dir(dir)?;
-        }
-        let (done, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut st.pending)
-            .into_iter()
-            .partition(|p| p.dir() == Some(dir));
-        st.pending = kept;
-        for change in done {
-            match change {
-                Pending::Renamed {
-                    backup: Some(b), ..
-                }
-                | Pending::Removed { backup: b, .. } => self.inner.remove(&b)?,
-                _ => {}
+        uncounted(|| {
+            let mut st = lock(&self.state);
+            st.record(Call::SyncDir(dir.to_path_buf()));
+            st.call(Kind::SyncDir)?;
+            if !st.skip_device_sync {
+                self.inner.sync_dir(dir)?;
             }
-        }
-        st.passed(Kind::SyncDir);
-        Ok(())
+            let (done, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut st.pending)
+                .into_iter()
+                .partition(|p| p.dir() == Some(dir));
+            st.pending = kept;
+            for change in done {
+                match change {
+                    Pending::Renamed {
+                        backup: Some(b), ..
+                    }
+                    | Pending::Removed { backup: b, .. } => self.inner.remove(&b)?,
+                    _ => {}
+                }
+            }
+            st.passed(Kind::SyncDir);
+            Ok(())
+        })
     }
 
     fn try_lock(&self, path: &Path) -> io::Result<Box<dyn StorageLock>> {
         let mut st = lock(&self.state);
-        st.log.push(Call::TryLock(path.to_path_buf()));
+        uncounted(|| st.record(Call::TryLock(path.to_path_buf())));
         if st.dead {
             return Err(Errno::IO.into());
         }
@@ -771,13 +918,15 @@ impl Storage for FaultStorage {
     }
 
     fn available_space(&self, dir: &Path) -> io::Result<u64> {
-        let mut st = lock(&self.state);
-        st.log.push(Call::AvailableSpace(dir.to_path_buf()));
-        if st.dead {
-            return Err(Errno::IO.into());
-        }
-        let real = self.inner.available_space(dir)?;
-        Ok(st.space.map_or(real, |left| left.min(real)))
+        uncounted(|| {
+            let mut st = lock(&self.state);
+            st.record(Call::AvailableSpace(dir.to_path_buf()));
+            if st.dead {
+                return Err(Errno::IO.into());
+            }
+            let real = self.inner.available_space(dir)?;
+            Ok(st.space.map_or(real, |left| left.min(real)))
+        })
     }
 }
 
@@ -817,7 +966,7 @@ impl FaultFile {
         let got = len.saturating_sub(offset).min(buf.len() as u64);
         let name = path.file_name().unwrap_or_default().to_os_string();
         *st.bytes.entry((Kind::ReadAt, name)).or_insert(0) += got;
-        st.log.push(Call::ReadAt {
+        st.record(Call::ReadAt {
             path,
             offset,
             len: buf.len() as u64,
@@ -828,7 +977,7 @@ impl FaultFile {
     fn logged_write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
         let mut st = self.state()?;
         let path = st.files[&self.key].path.clone();
-        st.log.push(Call::WriteAt {
+        st.record(Call::WriteAt {
             path,
             offset,
             len: buf.len() as u64,
@@ -859,10 +1008,15 @@ impl FaultFile {
 }
 
 /// Runs `f`, a call's bookkeeping (its log entry, path copies, byte
-/// counts, the written data the fault state keeps), outside the thread
+/// counts, the written data, pending changes and file maps the fault state
+/// keeps, and the wrapped storages' own calls), outside the thread
 /// allocation counter: it is the test double's memory, not that of the
-/// code under test, whose heap tests measure (`algo::mem_check`, rmp #132:
-/// it was 1.6 MB of the workers' measured heap in one pageRank run).
+/// code under test, whose heap tests measure (`algo::mem_check`). Every
+/// call runs its bookkeeping so; only what a call hands to its caller (a
+/// file handle, a lock, a directory listing) is counted. Measured: 1.6 MB
+/// of the workers' heap in one pageRank run came from `read_at` (rmp
+/// #132), and one `create` grew the call log from 4096 to 8192 entries,
+/// 393 216 B, inside an LCC run (rmp #148).
 fn uncounted<R>(f: impl FnOnce() -> R) -> R {
     let mut out = None;
     allocation_counter::opt_out(|| out = Some(f()));
@@ -879,60 +1033,68 @@ impl StorageFile for FaultFile {
     }
 
     fn sync_data(&self) -> io::Result<()> {
-        let mut st = self.state()?;
-        let path = st.files[&self.key].path.clone();
-        st.log.push(Call::SyncData(path));
-        if let Err(e) = st.call(Kind::SyncData) {
-            if !st.dead {
-                // R8: the unsynced writes stay readable but are no longer
-                // pending; nothing makes them durable any more.
-                let file = st.files.get_mut(&self.key).expect("open file has state");
-                let ops = std::mem::take(&mut file.ops);
-                file.ghost.extend(ops);
-                file.clear();
+        uncounted(|| {
+            let mut st = self.state()?;
+            let path = st.files[&self.key].path.clone();
+            st.record(Call::SyncData(path));
+            if let Err(e) = st.call(Kind::SyncData) {
+                if !st.dead {
+                    // R8: the unsynced writes stay readable but are no longer
+                    // pending; nothing makes them durable any more.
+                    let file = st.files.get_mut(&self.key).expect("open file has state");
+                    let ops = std::mem::take(&mut file.ops);
+                    file.ghost.extend(ops);
+                    file.clear();
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
-        let skip = st.skip_device_sync;
-        let file = st.files.get_mut(&self.key).expect("open file has state");
-        for op in &file.ops {
-            file.apply(op)?;
-        }
-        file.clear();
-        if !skip {
-            file.inner.sync_data()?;
-        }
-        st.passed(Kind::SyncData);
-        Ok(())
+            let skip = st.skip_device_sync;
+            let file = st.files.get_mut(&self.key).expect("open file has state");
+            for op in &file.ops {
+                file.apply(op)?;
+            }
+            file.clear();
+            if !skip {
+                file.inner.sync_data()?;
+            }
+            st.passed(Kind::SyncData);
+            Ok(())
+        })
     }
 
     fn set_len(&self, len: u64) -> io::Result<()> {
-        let mut st = self.state()?;
-        let file = st.files.get_mut(&self.key).expect("open file has state");
-        file.push(Op::SetLen(len));
-        let path = file.path.clone();
-        st.log.push(Call::SetLen(path, len));
-        Ok(())
+        uncounted(|| {
+            let mut st = self.state()?;
+            let file = st.files.get_mut(&self.key).expect("open file has state");
+            file.push(Op::SetLen(len));
+            let path = file.path.clone();
+            st.record(Call::SetLen(path, len));
+            Ok(())
+        })
     }
 
     fn len(&self) -> io::Result<u64> {
-        let mut st = self.state()?;
-        let file = &st.files[&self.key];
-        let (path, len) = (file.path.clone(), file.len);
-        st.log.push(Call::Len(path));
-        Ok(len)
+        uncounted(|| {
+            let mut st = self.state()?;
+            let file = &st.files[&self.key];
+            let (path, len) = (file.path.clone(), file.len);
+            st.record(Call::Len(path));
+            Ok(len)
+        })
     }
 
     fn reserve(&self, offset: u64, len: u64) -> io::Result<()> {
-        let mut st = self.state()?;
-        let path = st.files[&self.key].path.clone();
-        st.log.push(Call::Reserve { path, offset, len });
-        st.call(Kind::Reserve)?;
-        let growth = (offset + len).saturating_sub(st.files[&self.key].len);
-        st.take_space(growth)?;
-        let file = st.files.get_mut(&self.key).expect("open file has state");
-        file.push(Op::Reserve(offset, len));
-        Ok(())
+        uncounted(|| {
+            let mut st = self.state()?;
+            let path = st.files[&self.key].path.clone();
+            st.record(Call::Reserve { path, offset, len });
+            st.call(Kind::Reserve)?;
+            let growth = (offset + len).saturating_sub(st.files[&self.key].len);
+            st.take_space(growth)?;
+            let file = st.files.get_mut(&self.key).expect("open file has state");
+            file.push(Op::Reserve(offset, len));
+            Ok(())
+        })
     }
 }
 
@@ -940,7 +1102,7 @@ impl StorageFile for FaultFile {
 mod tests {
     use super::*;
     use crate::storage::FsStorage;
-    use crate::test_support::test_dirs;
+    use crate::test_support::{lpg_test, test_dirs};
 
     fn fault() -> FaultStorage {
         FaultStorage::new(Box::new(FsStorage))
@@ -1019,67 +1181,66 @@ mod tests {
         }
     }
 
-    #[test]
-    fn crash_keeps_a_seeded_subset_of_unsynced_writes() {
-        for dir in test_dirs() {
-            let s = fault();
-            let file = durable_file(&s, dir.path(), &[0; 64]);
-            for i in 0..64u8 {
-                file.write_at(&[i + 1], u64::from(i)).unwrap();
+    lpg_test! {
+        fn crash_keeps_a_seeded_subset_of_unsynced_writes(ctx) {
+            for dir in test_dirs() {
+                let s = fault();
+                let file = durable_file(&s, dir.path(), &[0; 64]);
+                for i in 0..64u8 {
+                    file.write_at(&[i + 1], u64::from(i)).unwrap();
+                }
+                let sd: u64 = rand::RngExt::random(ctx.rng());
+                s.crash(Crash::KeepRandom { seed: sd }).unwrap();
+                let after = durable(&dir.path().join("f")).unwrap();
+                let kept = after.iter().filter(|&&b| b != 0).count();
+                assert!(0 < kept && kept < 64, "kept {kept} of 64");
+                for (i, &b) in after.iter().enumerate() {
+                    assert!(b == 0 || b as usize == i + 1, "byte {i} is {b}");
+                }
+                // The same seed keeps the same subset.
+                let file = s.open(&dir.path().join("f")).unwrap();
+                file.write_at(&[0; 64], 0).unwrap();
+                file.sync_data().unwrap();
+                for i in 0..64u8 {
+                    file.write_at(&[i + 1], u64::from(i)).unwrap();
+                }
+                s.crash(Crash::KeepRandom { seed: sd }).unwrap();
+                assert_eq!(durable(&dir.path().join("f")).unwrap(), after);
             }
-            let sd = crate::test_support::seed();
-            s.crash(Crash::KeepRandom { seed: sd }).unwrap();
-            let after = durable(&dir.path().join("f")).unwrap();
-            let kept = after.iter().filter(|&&b| b != 0).count();
-            assert!(0 < kept && kept < 64, "kept {kept} of 64");
-            for (i, &b) in after.iter().enumerate() {
-                assert!(b == 0 || b as usize == i + 1, "byte {i} is {b}");
-            }
-            // The same seed keeps the same subset.
-            let file = s.open(&dir.path().join("f")).unwrap();
-            file.write_at(&[0; 64], 0).unwrap();
-            file.sync_data().unwrap();
-            for i in 0..64u8 {
-                file.write_at(&[i + 1], u64::from(i)).unwrap();
-            }
-            s.crash(Crash::KeepRandom { seed: sd }).unwrap();
-            assert_eq!(durable(&dir.path().join("f")).unwrap(), after);
         }
     }
 
-    #[test]
-    fn crash_tears_writes_at_sector_boundaries() {
-        // 128 sectors, so that no seed keeps all or none of them in
-        // practice (probability 2^-127): the seed rotates (TS-30 R5).
-        const LEN: usize = 128 * 512;
-        for dir in test_dirs() {
-            let s = fault();
-            let file = durable_file(&s, dir.path(), &[0; LEN]);
-            // An unaligned write: sectors are cut at absolute 512-byte
-            // boundaries, so the first and last pieces are partial.
-            file.write_at(&[0xAB; LEN - 200], 100).unwrap();
-            s.crash(Crash::Tear {
-                seed: crate::test_support::seed(),
-            })
-            .unwrap();
-            let after = durable(&dir.path().join("f")).unwrap();
-            assert_eq!(after.len(), LEN);
-            assert!(after[..100].iter().all(|&b| b == 0));
-            assert!(after[LEN - 100..].iter().all(|&b| b == 0));
-            let mut kept = 0;
-            for sector in 0..LEN / 512 {
-                let lo = (sector * 512).max(100);
-                let hi = ((sector + 1) * 512).min(LEN - 100);
-                let piece = &after[lo..hi];
-                let first = piece[0];
-                assert!(first == 0 || first == 0xAB);
-                assert!(
-                    piece.iter().all(|&b| b == first),
-                    "sector {sector} torn inside"
-                );
-                kept += usize::from(first == 0xAB);
+    lpg_test! {
+        fn crash_tears_writes_at_sector_boundaries(ctx) {
+            // 128 sectors, so that no seed keeps all or none of them in
+            // practice (probability 2^-127): the seed rotates (TS-30 R5).
+            const LEN: usize = 128 * 512;
+            for dir in test_dirs() {
+                let s = fault();
+                let file = durable_file(&s, dir.path(), &[0; LEN]);
+                // An unaligned write: sectors are cut at absolute 512-byte
+                // boundaries, so the first and last pieces are partial.
+                file.write_at(&[0xAB; LEN - 200], 100).unwrap();
+                s.crash(Crash::Tear { seed: rand::RngExt::random(ctx.rng()) }).unwrap();
+                let after = durable(&dir.path().join("f")).unwrap();
+                assert_eq!(after.len(), LEN);
+                assert!(after[..100].iter().all(|&b| b == 0));
+                assert!(after[LEN - 100..].iter().all(|&b| b == 0));
+                let mut kept = 0;
+                for sector in 0..LEN / 512 {
+                    let lo = (sector * 512).max(100);
+                    let hi = ((sector + 1) * 512).min(LEN - 100);
+                    let piece = &after[lo..hi];
+                    let first = piece[0];
+                    assert!(first == 0 || first == 0xAB);
+                    assert!(
+                        piece.iter().all(|&b| b == first),
+                        "sector {sector} torn inside"
+                    );
+                    kept += usize::from(first == 0xAB);
+                }
+                assert!(0 < kept && kept < LEN / 512, "kept {kept} of 128 sectors");
             }
-            assert!(0 < kept && kept < LEN / 512, "kept {kept} of 128 sectors");
         }
     }
 

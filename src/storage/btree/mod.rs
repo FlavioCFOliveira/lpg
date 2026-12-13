@@ -36,6 +36,8 @@ pub(crate) mod bulk;
 pub(crate) mod node;
 pub(crate) mod redo;
 pub(crate) mod scan;
+#[cfg(test)]
+pub(crate) mod scan_check;
 mod write;
 
 #[cfg(test)]
@@ -356,6 +358,11 @@ pub(crate) enum Cover {
 pub(crate) struct Touched {
     saved: Saved,
     cover: Cover,
+    /// The page is a leaf that holds no `created_ts` at or below the
+    /// batch's freeze horizon: set by [`write::Apply`]'s leaf change after
+    /// it changed the page, cleared by every other change of the page in
+    /// the batch ([`PageWriter::leaf_clean`]).
+    clean: bool,
 }
 
 /// The undo state of one batch (TS-16 step 6): the pages it changed, in
@@ -461,6 +468,7 @@ impl<'p> PageWriter<'p> {
     pub(crate) fn mark(&mut self, p: u64) -> Result<()> {
         if let Some(t) = self.undo.touched.get_mut(&p) {
             t.cover = Cover::Image;
+            t.clean = false;
             return Ok(());
         }
         self.first_change(p, false)
@@ -475,7 +483,8 @@ impl<'p> PageWriter<'p> {
     ///
     /// As [`PageWriter::mark`].
     fn mark_logged(&mut self, p: u64) -> Result<()> {
-        if self.undo.touched.contains_key(&p) {
+        if let Some(t) = self.undo.touched.get_mut(&p) {
+            t.clean = false;
             return Ok(());
         }
         self.first_change(p, true)
@@ -498,6 +507,7 @@ impl<'p> PageWriter<'p> {
             Touched {
                 saved: Saved::Copy(self.undo.copies.len() - 1),
                 cover,
+                clean: false,
             },
         );
         self.undo.order.push(p);
@@ -505,6 +515,27 @@ impl<'p> PageWriter<'p> {
             page::set_lsn(&mut g, self.provisional_lsn());
         }
         Ok(())
+    }
+
+    /// Whether page `p` is a leaf known, since this batch's last change of
+    /// it, to hold no `created_ts` at or below the batch's freeze horizon
+    /// ([`PageWriter::set_leaf_clean`]). Every other change of the page in
+    /// the batch ([`PageWriter::mark`], [`PageWriter::change_logged`],
+    /// [`PageWriter::create`]) clears it, and every tree page a batch
+    /// changes goes through one of them, so the answer equals that of
+    /// [`node::leaf_has_frozen`] on the page: no other writer runs while
+    /// the batch holds the commit latch, and the horizon is fixed for the
+    /// batch. `false` for a page the batch has not changed.
+    pub(crate) fn leaf_clean(&self, p: u64) -> bool {
+        self.undo.touched.get(&p).is_some_and(|t| t.clean)
+    }
+
+    /// Records that leaf `p`, just changed by the caller under its write
+    /// latch, holds no `created_ts` at or below the batch's freeze horizon.
+    pub(crate) fn set_leaf_clean(&mut self, p: u64) {
+        if let Some(t) = self.undo.touched.get_mut(&p) {
+            t.clean = true;
+        }
     }
 
     /// Records and pins page `p`, which the caller is about to change.
@@ -610,6 +641,7 @@ impl<'p> PageWriter<'p> {
     pub(crate) fn create(&mut self, p: u64) -> Result<PinnedPage<'p>> {
         if let Some(t) = self.undo.touched.get_mut(&p) {
             t.cover = Cover::Image;
+            t.clean = false;
         } else {
             let saved = if self.undo.freed.contains(&p) {
                 #[cfg(test)]
@@ -630,6 +662,7 @@ impl<'p> PageWriter<'p> {
                 Touched {
                     saved,
                     cover: Cover::Image,
+                    clean: false,
                 },
             );
             self.undo.order.push(p);
@@ -1151,6 +1184,8 @@ impl<'e> Store<'e> {
         prefix: &[u8],
         f: impl FnMut(&[u8], &[u8], Stamps) -> bool,
     ) -> Result<()> {
+        #[cfg(test)]
+        let f = scan_check::checked("scan_prefix_stamped", scan_check::Bounds::Prefix(prefix), f);
         let mut f = f;
         self.scan_from(
             tree,
@@ -1174,8 +1209,11 @@ impl<'e> Store<'e> {
         &self,
         tree: Tree,
         prefix: &[u8],
-        mut f: impl FnMut(&[u8], &[u8], Stamps) -> bool,
+        f: impl FnMut(&[u8], &[u8], Stamps) -> bool,
     ) -> Result<()> {
+        #[cfg(test)]
+        let f = scan_check::checked("scan_prefix_all", scan_check::Bounds::Prefix(prefix), f);
+        let mut f = f;
         self.scan_from(
             tree,
             prefix,
@@ -1200,8 +1238,11 @@ impl<'e> Store<'e> {
         tree: Tree,
         lo: &[u8],
         hi: Option<&[u8]>,
-        mut f: impl FnMut(&[u8], &[u8], Stamps) -> bool,
+        f: impl FnMut(&[u8], &[u8], Stamps) -> bool,
     ) -> Result<()> {
+        #[cfg(test)]
+        let f = scan_check::checked("scan_range_stamped", scan_check::Bounds::Range(lo, hi), f);
+        let mut f = f;
         let common = hi.map_or(0, |h| node::common_prefix(lo, h));
         self.scan_from(
             tree,
@@ -1246,8 +1287,11 @@ impl<'e> Store<'e> {
         lo: &[u8],
         hi: Option<&[u8]>,
         s: u64,
-        mut f: impl FnMut(&[u8], &[u8], Stamps) -> bool,
+        f: impl FnMut(&[u8], &[u8], Stamps) -> bool,
     ) -> Result<u64> {
+        #[cfg(test)]
+        let f = scan_check::checked("scan_range_visible", scan_check::Bounds::Range(lo, hi), f);
+        let mut f = f;
         let common = hi.map_or(0, |h| node::common_prefix(lo, h));
         let mut rule = scan::SnapshotRule::new(s, hi);
         self.scan_from(

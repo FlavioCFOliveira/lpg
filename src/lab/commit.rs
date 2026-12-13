@@ -19,8 +19,8 @@
 //!     (default 1, 10, 100) pages.
 //!
 //!   Per configuration: commits/s; commit latency p50 and p99 from the
-//!   `transaction.commit_latency` histogram, which the engine records from
-//!   the call of `commit` to its return; commits per WAL group; WAL frames,
+//!   [`COMMIT_CALL`] histogram, which this module records from the call of
+//!   `commit` to its return; commits per WAL group; WAL frames,
 //!   bytes and `sync_data` calls (`log.flushes`) per commit; bytes the
 //!   process wrote to storage per commit (`/proc/self/io`); segments
 //!   created.
@@ -37,17 +37,17 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use rand::rngs::StdRng;
+use rand::rngs::ChaCha8Rng;
 use rand::{RngExt, SeedableRng};
 
 use super::{
     Probe, ROUNDS, env_dir, env_list, env_or, header, lab_dirs, median_range, percentile,
     write_text,
 };
+use crate::obs::MetricsSink;
 use crate::obs::names::transaction_log::{
     APPEND_BATCH_SIZE, APPENDED_BYTES, FLUSHES, FRAMES, GROUPS, SEGMENTS_CREATED,
 };
-use crate::obs::names::transactions::{COMMIT_LATENCY, COMMITTED};
 use crate::obs::recording::{Metrics, RecordingSink};
 use crate::storage::FsStorage;
 use crate::storage::btree::{Tree, Write};
@@ -64,6 +64,16 @@ pub(crate) const STRIDE: u64 = 64;
 const CAP: u64 = 256 << 20;
 /// Keys per commit while the tree is built.
 const BUILD_BATCH: u64 = 1_000;
+/// Histogram recorded by the laboratory, not by the engine: the duration
+/// of one `Engine::commit` call, in nanoseconds. The engine's
+/// `transaction.commit_latency` counts user transactions only (rmp #153),
+/// and these storage commits are none.
+pub(crate) const COMMIT_CALL: &str = "lab.commit_call";
+
+/// The nanoseconds since `t`.
+pub(crate) fn nanos_since(t: Instant) -> u64 {
+    u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
 
 /// The key of entry `i`.
 pub(crate) fn key(i: u64) -> [u8; 8] {
@@ -141,15 +151,16 @@ pub(crate) fn build(base: &Path, keys: u64, cap: u64, tuning: Tuning) -> Db {
 }
 
 /// Commits one batch replacing the values of `pages` keys [`STRIDE`] apart
-/// from a random start below `keys`, with `fill` bytes.
+/// from a random start below `keys`, with `fill` bytes. Returns the
+/// nanoseconds of the `commit` call.
 pub(crate) fn commit_pages(
     e: &Engine,
     tree: Tree,
     keys: u64,
     pages: u64,
     fill: u8,
-    rng: &mut StdRng,
-) {
+    rng: &mut ChaCha8Rng,
+) -> u64 {
     let span = (pages - 1) * STRIDE + 1;
     let first = rng.random_range(0..keys - span + 1);
     let ks: Vec<[u8; 8]> = (0..pages).map(|j| key(first + j * STRIDE)).collect();
@@ -163,7 +174,9 @@ pub(crate) fn commit_pages(
             stamp: 0,
         })
         .collect();
+    let t = Instant::now();
     e.commit(&batch, Ids::default()).expect("commit");
+    nanos_since(t)
 }
 
 /// What one round measured.
@@ -180,11 +193,12 @@ fn round(db: &Db, threads: u64, pages: u64, n: u64, seed: u64) -> Round {
     let t = Instant::now();
     std::thread::scope(|s| {
         for th in 0..threads {
-            let (e, tree) = (&db.engine, db.tree);
+            let (e, tree, sink) = (&db.engine, db.tree, &*db.sink);
             s.spawn(move || {
-                let mut rng = StdRng::seed_from_u64(seed * 1_000 + th);
+                let mut rng = ChaCha8Rng::seed_from_u64(seed * 1_000 + th);
                 for i in 0..n {
-                    commit_pages(e, tree, KEYS, pages, (th + i) as u8, &mut rng);
+                    let ns = commit_pages(e, tree, KEYS, pages, (th + i) as u8, &mut rng);
+                    sink.histogram(COMMIT_CALL, ns);
                 }
             });
         }
@@ -208,9 +222,12 @@ fn row(threads: u64, pages: u64, n: u64, rounds: &[Round]) -> String {
         v.sort_by(f64::total_cmp);
         format!("{:.2} [{:.2}, {:.2}]", v[v.len() / 2], v[0], v[v.len() - 1])
     };
-    let commits = |r: &Round| r.sink.counter(COMMITTED) as f64;
+    // One sample per storage commit of the round (`COMMIT_CALL`): these
+    // commits are not user transactions, which `transaction.committed` and
+    // `transaction.commit_latency` count (rmp #151, #153).
+    let commits = |r: &Round| r.sink.samples(COMMIT_CALL).len() as f64;
     let per_commit = |r: &Round, name: &str| r.sink.counter(name) as f64 / commits(r);
-    let lat = |r: &Round, q: f64| percentile(r.sink.samples(COMMIT_LATENCY), q) as f64 / 1e3;
+    let lat = |r: &Round, q: f64| percentile(r.sink.samples(COMMIT_CALL), q) as f64 / 1e3;
     format!(
         "| {threads} | {pages} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
         threads * n,
@@ -284,7 +301,7 @@ fn commit() {
             ),
             (
                 "latency",
-                "transaction.commit_latency histogram: from the call of commit to its return"
+                "lab.commit_call histogram, recorded by the workload: from the call of commit to its return"
                     .to_owned(),
             ),
             (
@@ -335,8 +352,9 @@ fn commit_fixed() {
     let r = round(&db, threads, pages, n, 0);
     let end = unix_ms();
     let m = &r.sink;
-    let commits = m.counter(COMMITTED);
-    let lat = m.samples(COMMIT_LATENCY);
+    // Storage commits, as in `row` (rmp #151, #153).
+    let lat = m.samples(COMMIT_CALL);
+    let commits = lat.len() as u64;
     println!(
         "LAB fs={fs} threads={threads} pages={pages} n={n} start_ms={start} end_ms={end} \
          seconds={:.3} commits={commits} commits_per_s={:.0} p50_us={:.1} p99_us={:.1} \

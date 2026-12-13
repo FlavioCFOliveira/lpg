@@ -127,6 +127,53 @@ impl History {
             .len()
     }
 
+    /// The events recorded so far, in order: type, process, operations.
+    pub(crate) fn events(&self) -> Vec<(Event, usize, Vec<Op>)> {
+        self.events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Appends the events of `other`, each key moved up by `key_base` and
+    /// each process by `process_base`, so that histories of independent
+    /// runs, which share no key, are checked by one `elle-cli` run (rmp
+    /// #106).
+    pub(crate) fn append_shifted(&self, other: &History, key_base: u64, process_base: usize) {
+        let moved: Vec<(Event, usize, Vec<Op>)> = other
+            .events()
+            .into_iter()
+            .map(|(event, process, ops)| {
+                let ops = ops
+                    .into_iter()
+                    .map(|op| match op {
+                        Op::Append { key, value } => Op::Append {
+                            key: key + key_base,
+                            value,
+                        },
+                        Op::ReadList { key, result } => Op::ReadList {
+                            key: key + key_base,
+                            result,
+                        },
+                        Op::Write { key, value } => Op::Write {
+                            key: key + key_base,
+                            value,
+                        },
+                        Op::Read { key, result } => Op::Read {
+                            key: key + key_base,
+                            result,
+                        },
+                    })
+                    .collect();
+                (event, process + process_base, ops)
+            })
+            .collect();
+        self.events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend(moved);
+    }
+
     /// The history as EDN, one operation map per line.
     pub(crate) fn to_edn(&self) -> String {
         let events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
@@ -237,9 +284,12 @@ pub(crate) fn elle(name: &str, edn: &str, model: &str, consistency: &str) -> Ver
             String::from_utf8_lossy(&out.stderr)
         );
     };
+    // The checker pretty-prints its JSON: a long list starts on the line
+    // after its key.
     let anomalies = output
-        .split_once("\"anomaly-types\":[")
-        .and_then(|(_, rest)| rest.split_once(']'))
+        .split_once("\"anomaly-types\":")
+        .and_then(|(_, rest)| rest.trim_start().strip_prefix('['))
+        .and_then(|rest| rest.split_once(']'))
         .map(|(list, _)| {
             list.split(',')
                 .map(|s| s.trim().trim_matches('"').to_owned())

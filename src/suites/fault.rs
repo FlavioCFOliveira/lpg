@@ -38,7 +38,8 @@
 //!   database is empty and passes the integrity check.
 //!
 //! Corruption cases, misdirected and lost writes (R9) and the checkpoint
-//! call order (R3) are separate tests below. Seeds rotate unless `LPG_SEED` is set (R5).
+//! call order (R3) are separate tests below. The crash seeds come from the
+//! test's seed (TS-30 Seed chain, R5).
 //!
 //! The method follows SQLite's crash and fault-injection tests: a VFS that
 //! simulates a power loss after a chosen sync (R-SQLITE `src/test6.c`), and
@@ -66,7 +67,8 @@ use crate::storage::sort::{MIN_MEMORY, is_sort_temp};
 use crate::storage::spill::TMP;
 use crate::storage::wal::parse_segment_name;
 use crate::storage::{FsStorage, Storage};
-use crate::test_support::seed;
+use crate::test_support::lpg_test;
+use crate::test_support::random::stream_seed;
 use crate::tx::Isolation;
 use crate::tx::commit::Ids;
 
@@ -781,7 +783,7 @@ fn sample(n: u64, full: bool) -> Vec<u64> {
 }
 
 /// The threads of one directory's sweep. Alone, the restore sweep on ext4
-/// (`LPG_SEED=3`, 16 cores, 2026-10-11) took 99.3 s on 1 thread, 56.6 s on
+/// (one fixed seed, 16 cores, 2026-10-11) took 99.3 s on 1 thread, 56.6 s on
 /// 2, 33.6 s on 4, 30.4 s on 8 and 37.4 s on 16, with 100, 113, 133, 241
 /// and 565 CPU seconds, most of them in the kernel. In a full run on ext4
 /// and XFS, where the kill suite and two other sweeps run beside it, 2
@@ -850,11 +852,14 @@ fn run_all(w: Workload, base: &Path, arms: &[Arm]) -> usize {
 /// with `copies`, also the page-copy failure sweep. The directories run in
 /// parallel ([`super::each_dir`]), and so do the runs of one directory
 /// ([`run_all`]); the counts printed are those of the runs that ended,
-/// checked against the runs planned.
-fn sweep(w: Workload, failures: &[(Kind, Fault)], copies: bool) {
+/// checked against the runs planned. The crash seeds of a directory come
+/// from the stream `crash-<fs>` of the test's run seed `run` (TS-30 Seed
+/// chain).
+fn sweep(run: u64, w: Workload, failures: &[(Kind, Fault)], copies: bool) {
     let (dirs, full) = suite_dirs();
     super::each_dir(&dirs, |fs, base| {
-        sweep_dir(w, failures, copies, fs, base, full);
+        let sd = stream_seed(run, &format!("crash-{fs}"));
+        sweep_dir(w, failures, copies, fs, base, full, sd);
     });
 }
 
@@ -866,6 +871,7 @@ fn sweep_dir(
     fs: &str,
     base: &Path,
     full: bool,
+    sd: u64,
 ) {
     let started = Instant::now();
     let Dry {
@@ -875,7 +881,6 @@ fn sweep_dir(
     } = dry_counts(w, base);
     assert!(points > 0, "{w:?}: the workload made no crash-point call");
     let ks = sample(points, full);
-    let sd = seed();
     let modes = [
         ("drop-all", Crash::DropAll),
         ("keep-random", Crash::KeepRandom { seed: sd }),
@@ -1300,27 +1305,30 @@ const NOSPACE: [(Kind, Fault); 3] = [
     (Kind::WriteAt, Fault::NoSpace),
 ];
 
-#[test]
-fn commits() {
-    let mut f: Vec<(Kind, Fault)> = Kind::ALL.iter().map(|&k| (k, Fault::Eio)).collect();
-    f.extend(NOSPACE);
-    sweep(Workload::Commits, &f, true);
+lpg_test! {
+    fn commits(ctx) {
+        let mut f: Vec<(Kind, Fault)> = Kind::ALL.iter().map(|&k| (k, Fault::Eio)).collect();
+        f.extend(NOSPACE);
+        sweep(ctx.run_seed, Workload::Commits, &f, true);
+    }
 }
 
-/// Audit Round A: the Sprint 2 transaction paths under every crash point
-/// and failure.
-#[test]
-fn transactions() {
-    let mut f: Vec<(Kind, Fault)> = Kind::ALL.iter().map(|&k| (k, Fault::Eio)).collect();
-    f.extend(NOSPACE);
-    sweep(Workload::Transactions, &f, true);
+lpg_test! {
+    /// Audit Round A: the Sprint 2 transaction paths under every crash point
+    /// and failure.
+    fn transactions(ctx) {
+        let mut f: Vec<(Kind, Fault)> = Kind::ALL.iter().map(|&k| (k, Fault::Eio)).collect();
+        f.extend(NOSPACE);
+        sweep(ctx.run_seed, Workload::Transactions, &f, true);
+    }
 }
 
-#[test]
-fn bulk_load() {
-    let mut f = NOSPACE.to_vec();
-    f.extend([(Kind::SyncData, Fault::Eio), (Kind::WriteAt, Fault::Eio)]);
-    sweep(Workload::BulkLoad, &f, false);
+lpg_test! {
+    fn bulk_load(ctx) {
+        let mut f = NOSPACE.to_vec();
+        f.extend([(Kind::SyncData, Fault::Eio), (Kind::WriteAt, Fault::Eio)]);
+        sweep(ctx.run_seed, Workload::BulkLoad, &f, false);
+    }
 }
 
 /// The nodes of [`Workload::FastLoad`].
@@ -1543,56 +1551,64 @@ fn fast_matches_model(e: &Engine, what: &str) -> bool {
     true
 }
 
-/// rmp #58 acceptance: every crash point and every ENOSPC point (reserve,
-/// create, write) of the fast load, and EIO on its writes and syncs; after
-/// each, the reopened graph is empty or complete and passes the integrity
-/// check (counts printed as `SUITE fault ... workload=FastLoad`).
-#[test]
-fn fast_load() {
-    let mut f = NOSPACE.to_vec();
-    f.extend([(Kind::SyncData, Fault::Eio), (Kind::WriteAt, Fault::Eio)]);
-    sweep(Workload::FastLoad, &f, false);
+lpg_test! {
+    /// rmp #58 acceptance: every crash point and every ENOSPC point (reserve,
+    /// create, write) of the fast load, and EIO on its writes and syncs; after
+    /// each, the reopened graph is empty or complete and passes the integrity
+    /// check (counts printed as `SUITE fault ... workload=FastLoad`).
+    fn fast_load(ctx) {
+        let mut f = NOSPACE.to_vec();
+        f.extend([(Kind::SyncData, Fault::Eio), (Kind::WriteAt, Fault::Eio)]);
+        sweep(ctx.run_seed, Workload::FastLoad, &f, false);
+    }
 }
 
-#[test]
-fn checkpoint() {
-    sweep(
-        Workload::Checkpoint,
-        &[(Kind::SyncData, Fault::Eio), (Kind::WriteAt, Fault::Eio)],
-        false,
-    );
+lpg_test! {
+    fn checkpoint(ctx) {
+        sweep(
+            ctx.run_seed,
+            Workload::Checkpoint,
+            &[(Kind::SyncData, Fault::Eio), (Kind::WriteAt, Fault::Eio)],
+            false,
+        );
+    }
 }
 
-#[test]
-fn recovery_checkpoint() {
-    sweep(
-        Workload::RecoveryCheckpoint,
-        &[
-            (Kind::SyncData, Fault::Eio),
-            (Kind::Reserve, Fault::NoSpace),
-            (Kind::Create, Fault::NoSpace),
-        ],
-        false,
-    );
+lpg_test! {
+    fn recovery_checkpoint(ctx) {
+        sweep(
+            ctx.run_seed,
+            Workload::RecoveryCheckpoint,
+            &[
+                (Kind::SyncData, Fault::Eio),
+                (Kind::Reserve, Fault::NoSpace),
+                (Kind::Create, Fault::NoSpace),
+            ],
+            false,
+        );
+    }
 }
 
-#[test]
-fn backup() {
-    let mut f = NOSPACE.to_vec();
-    f.push((Kind::ReadAt, Fault::Eio));
-    sweep(Workload::Backup, &f, false);
+lpg_test! {
+    fn backup(ctx) {
+        let mut f = NOSPACE.to_vec();
+        f.push((Kind::ReadAt, Fault::Eio));
+        sweep(ctx.run_seed, Workload::Backup, &f, false);
+    }
 }
 
-#[test]
-fn restore_() {
-    sweep(Workload::Restore, &NOSPACE, false);
+lpg_test! {
+    fn restore_(ctx) {
+        sweep(ctx.run_seed, Workload::Restore, &NOSPACE, false);
+    }
 }
 
-#[test]
-fn migration() {
-    let mut f = NOSPACE.to_vec();
-    f.push((Kind::SyncData, Fault::Eio));
-    sweep(Workload::Migration, &f, false);
+lpg_test! {
+    fn migration(ctx) {
+        let mut f = NOSPACE.to_vec();
+        f.push((Kind::SyncData, Fault::Eio));
+        sweep(ctx.run_seed, Workload::Migration, &f, false);
+    }
 }
 
 /// Audit finding 4 (2026-10-03): the oracle sees an undone batch that came

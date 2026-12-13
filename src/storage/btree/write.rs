@@ -925,6 +925,25 @@ pub(crate) fn extend_fence(fence: &mut Option<(u64, HashSet<u64>)>, batch: u64, 
     }
 }
 
+/// Whether [`Apply::change_leaf`] ignores [`PageWriter::leaf_clean`] and
+/// scans every leaf it changes: the reference its pages are tested
+/// against (test `a_batch_skips_the_frozen_scan_only_where_it_finds_nothing`).
+#[cfg(test)]
+pub(crate) fn no_clean_leaves() -> bool {
+    NO_CLEAN_LEAVES.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The switch of [`no_clean_leaves`], per thread.
+    pub(crate) static NO_CLEAN_LEAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(not(test))]
+const fn no_clean_leaves() -> bool {
+    false
+}
+
 /// One write batch in progress.
 pub(super) struct Apply<'a> {
     pub(super) pw: PageWriter<'a>,
@@ -1372,23 +1391,45 @@ impl<'a> Apply<'a> {
     /// change made is logged as its leaf record, with every input of
     /// [`node::leaf_change`], so that redo repeats it (TS-09 Determinism).
     /// Returns the outcome and whether the leaf is now empty.
+    ///
+    /// PERF (rmp #170): a leaf this batch already changed here, and left
+    /// without a frozen stamp, skips [`node::leaf_change`]'s scan of every
+    /// entry for one ([`PageWriter::leaf_clean`]) and takes
+    /// [`node::leaf_apply`] directly, the branch the scan would choose: the
+    /// page bytes, and so redo, are unchanged. The scan took 7.5 % of the
+    /// cycles of a parallel edge load (rmp #170 FINDING).
     fn change_leaf(&mut self, key: &[u8], change: Change<'_>) -> Result<(Applied, bool)> {
         let leaf = self.s.path.last().expect("path holds the leaf").page;
         let rec = Encoded::leaf(leaf, self.freeze, key, change);
         self.pw.make_room(rec.len())?;
+        let clean = self.pw.leaf_clean(leaf) && !no_clean_leaves();
         let pin = self.pw.change_logged(leaf)?;
         let mut g = pin.write()?;
-        let applied = node::leaf_change(
-            &mut g,
-            key,
-            change,
-            &mut self.s.es,
-            &mut self.s.enc,
-            self.freeze,
-        )
+        let applied = if clean {
+            node::leaf_apply(&mut g, key, change, &mut self.s.enc)
+        } else {
+            node::leaf_change(
+                &mut g,
+                key,
+                change,
+                &mut self.s.es,
+                &mut self.s.enc,
+                self.freeze,
+            )
+        }
         .ok_or_else(|| self.corrupt(leaf, "malformed leaf"))?;
         if matches!(applied, Applied::Done(_)) {
             self.pw.log(leaf, &mut g, &rec);
+            // Either branch leaves no stamp at or below the horizon
+            // (`leaf_rewrite` drops them, `leaf_apply` ran on a leaf
+            // without one) but the one this change writes.
+            let frozen = match change {
+                Change::Put(_, st) => st.created != 0 && st.created <= self.freeze,
+                Change::Delete | Change::Restamp(_) => false,
+            };
+            if !frozen {
+                self.pw.set_leaf_clean(leaf);
+            }
         }
         #[cfg(test)]
         if !matches!(applied, Applied::NotFound) {

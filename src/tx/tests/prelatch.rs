@@ -4,8 +4,7 @@
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::Ordering;
 
-use rand::rngs::StdRng;
-use rand::{RngExt, SeedableRng};
+use rand::RngExt;
 
 use super::*;
 use crate::catalog::stats::StatKey;
@@ -13,6 +12,7 @@ use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
 use crate::index::{Entity, SchemaKind};
 use crate::storage::graph::degree::DEGREE_THRESHOLD;
 use crate::storage::graph::{Graph, recount};
+use crate::test_support::lpg_test;
 use crate::types::Value;
 
 fn graph(tx: &mut Transaction) -> Graph {
@@ -136,89 +136,90 @@ fn a_catalog_change_between_the_phases_derives_again() {
     assert_eq!(e.core().catalog.stats().exact(), recount(e.core()).unwrap());
 }
 
-/// rmp #85 AC 3: under concurrent writers that create and delete edges and
-/// add and remove labels on shared nodes, a dense one among them, the
-/// statistics equal the exact recount after the run, and the integrity
-/// check passes.
-#[test]
-fn statistics_equal_the_recount_under_concurrent_writers() {
-    let seed = crate::test_support::seed();
-    let (_d, e) = db();
-    let labels: Vec<u64> = (0..3)
-        .map(|i| e.token(TokenKind::Label, &format!("L{i}")).unwrap())
-        .collect();
-    let types: Vec<u64> = (0..2)
-        .map(|i| e.token(TokenKind::EdgeType, &format!("T{i}")).unwrap())
-        .collect();
-    let nodes: Vec<u64> = {
-        let mut tx = e.begin(Isolation::Serializable).unwrap();
-        let g = graph(&mut tx);
-        let nodes: Vec<u64> = (0..16)
-            .map(|i| tx.create_node(&g, &[labels[i % 3]], &[]).unwrap())
+lpg_test! {
+    /// rmp #85 AC 3: under concurrent writers that create and delete edges and
+    /// add and remove labels on shared nodes, a dense one among them, the
+    /// statistics equal the exact recount after the run, and the integrity
+    /// check passes.
+    fn statistics_equal_the_recount_under_concurrent_writers(ctx) {
+        let seed = ctx.seed_text();
+        let (_d, e) = db();
+        let labels: Vec<u64> = (0..3)
+            .map(|i| e.token(TokenKind::Label, &format!("L{i}")).unwrap())
             .collect();
-        // Node 0 is dense: it has degree entries.
-        for i in 0..DEGREE_THRESHOLD {
-            tx.create_edge(&g, nodes[0], nodes[1 + (i as usize % 15)], types[0], &[])
-                .unwrap();
-        }
-        tx.commit().unwrap();
-        nodes
-    };
-    let edges = StdMutex::new(Vec::<u64>::new());
-    let committed = std::sync::atomic::AtomicU64::new(0);
-    std::thread::scope(|s| {
-        for w in 0..4u64 {
-            let (e, nodes, edges, committed, labels, types) =
-                (&e, &nodes, &edges, &committed, &labels, &types);
-            s.spawn(move || {
-                let mut rng = StdRng::seed_from_u64(seed ^ w);
-                for _ in 0..40 {
-                    let mut tx = e.begin(Isolation::Serializable).unwrap();
-                    let g = graph(&mut tx);
-                    let mut made = Vec::new();
-                    let r = (|| -> Result<()> {
-                        for _ in 0..rng.random_range(1..4) {
-                            let n = nodes[rng.random_range(0..nodes.len())];
-                            let l = labels[rng.random_range(0..labels.len())];
-                            match rng.random_range(0..4) {
-                                0 => {
-                                    let m = nodes[rng.random_range(0..nodes.len())];
-                                    let ty = types[rng.random_range(0..types.len())];
-                                    made.push(tx.create_edge(&g, n, m, ty, &[])?);
-                                }
-                                1 => {
-                                    let id = edges.lock().unwrap().pop();
-                                    if let Some(id) = id {
-                                        tx.delete_edge(&g, id)?;
+        let types: Vec<u64> = (0..2)
+            .map(|i| e.token(TokenKind::EdgeType, &format!("T{i}")).unwrap())
+            .collect();
+        let nodes: Vec<u64> = {
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            let g = graph(&mut tx);
+            let nodes: Vec<u64> = (0..16)
+                .map(|i| tx.create_node(&g, &[labels[i % 3]], &[]).unwrap())
+                .collect();
+            // Node 0 is dense: it has degree entries.
+            for i in 0..DEGREE_THRESHOLD {
+                tx.create_edge(&g, nodes[0], nodes[1 + (i as usize % 15)], types[0], &[])
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+            nodes
+        };
+        let edges = StdMutex::new(Vec::<u64>::new());
+        let committed = std::sync::atomic::AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for w in 0..4u64 {
+                let (e, nodes, edges, committed, labels, types) =
+                    (&e, &nodes, &edges, &committed, &labels, &types);
+                let mut rng = ctx.stream(&format!("writer-{w}"));
+                s.spawn(move || {
+                    for _ in 0..40 {
+                        let mut tx = e.begin(Isolation::Serializable).unwrap();
+                        let g = graph(&mut tx);
+                        let mut made = Vec::new();
+                        let r = (|| -> Result<()> {
+                            for _ in 0..rng.random_range(1..4) {
+                                let n = nodes[rng.random_range(0..nodes.len())];
+                                let l = labels[rng.random_range(0..labels.len())];
+                                match rng.random_range(0..4) {
+                                    0 => {
+                                        let m = nodes[rng.random_range(0..nodes.len())];
+                                        let ty = types[rng.random_range(0..types.len())];
+                                        made.push(tx.create_edge(&g, n, m, ty, &[])?);
                                     }
+                                    1 => {
+                                        let id = edges.lock().unwrap().pop();
+                                        if let Some(id) = id {
+                                            tx.delete_edge(&g, id)?;
+                                        }
+                                    }
+                                    2 => tx.add_label(&g, n, l)?,
+                                    _ => tx.remove_label(&g, n, l)?,
                                 }
-                                2 => tx.add_label(&g, n, l)?,
-                                _ => tx.remove_label(&g, n, l)?,
                             }
+                            Ok(())
+                        })();
+                        if r.is_ok() && tx.commit().is_ok() {
+                            committed.fetch_add(1, Ordering::Relaxed);
+                            edges.lock().unwrap().extend(made);
                         }
-                        Ok(())
-                    })();
-                    if r.is_ok() && tx.commit().is_ok() {
-                        committed.fetch_add(1, Ordering::Relaxed);
-                        edges.lock().unwrap().extend(made);
                     }
-                }
-            });
-        }
-    });
-    let p = e.check_integrity().unwrap();
-    assert!(p.is_empty(), "seed {seed}: {p:?}");
-    assert_eq!(
-        e.core().catalog.stats().exact(),
-        recount(e.core()).unwrap(),
-        "seed {seed}: the statistics differ from a recount"
-    );
-    println!(
-        "{} commits, {} derived again under the latch",
-        committed.load(Ordering::Relaxed),
-        e.core().rederived.load(Ordering::Relaxed)
-    );
-    assert!(committed.load(Ordering::Relaxed) > 0);
+                });
+            }
+        });
+        let p = e.check_integrity().unwrap();
+        assert!(p.is_empty(), "seed {seed}: {p:?}");
+        assert_eq!(
+            e.core().catalog.stats().exact(),
+            recount(e.core()).unwrap(),
+            "seed {seed}: the statistics differ from a recount"
+        );
+        println!(
+            "{} commits, {} derived again under the latch",
+            committed.load(Ordering::Relaxed),
+            e.core().rederived.load(Ordering::Relaxed)
+        );
+        assert!(committed.load(Ordering::Relaxed) > 0);
+    }
 }
 
 /// rmp #85 AC 4: a commit whose inputs the pre-latch phase read, with no
@@ -324,4 +325,215 @@ fn a_side_record_committed_before_the_online_commit_s_latch_reaches_the_index() 
     let g = graph(&mut tx);
     assert!(tx.index_scan(&g, id, b"", None).unwrap().contains(&n));
     tx.commit().unwrap();
+}
+
+/// A build of a range index on `(L, p)` of `e`, held before its ONLINE
+/// commit: returns the index and a sender that lets the build go on.
+fn build_held_before_online(e: &Engine, l: u64, p: u64) -> (u64, std::sync::mpsc::SyncSender<()>) {
+    use crate::index::build::{Hook, Phase};
+    let (reached_tx, reached) = std::sync::mpsc::sync_channel::<()>(1);
+    let (go, go_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let go_rx = StdMutex::new(go_rx);
+    let hook: Hook = std::sync::Arc::new(move |phase| {
+        if phase == Phase::BeforeOnline {
+            reached_tx.send(()).unwrap();
+            go_rx.lock().unwrap().recv().unwrap();
+        }
+    });
+    *e.core().builds.hook.lock().unwrap() = Some(hook);
+    let id = e
+        .create_index(DEFAULT_GRAPH_ID, SchemaKind::Range, Entity::Node, l, &[p])
+        .unwrap();
+    reached.recv().unwrap();
+    (id, go)
+}
+
+/// rmp #141: a serializable read-write transaction that read an index's
+/// definition POPULATING, and whose snapshot precedes the build's ONLINE
+/// commit, commits after it: the switch changes no data it read (TS-15
+/// Write keys, TS-18 step 5). Before the fix it failed with 25N11.
+#[test]
+fn a_serializable_writer_that_read_an_index_populating_commits_after_its_online_switch() {
+    let (_d, e) = db();
+    pause_gc(&e);
+    let l = e.token(TokenKind::Label, "L").unwrap();
+    let p = e.token(TokenKind::PropertyKey, "p").unwrap();
+    let n = {
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g = graph(&mut tx);
+        let n = tx.create_node(&g, &[l], &[(p, Value::Int(1))]).unwrap();
+        tx.commit().unwrap();
+        n
+    };
+    let (id, go) = build_held_before_online(&e, l, p);
+    let mut a = e.begin(Isolation::Serializable).unwrap();
+    let def = a.schema_def(DEFAULT_GRAPH_ID, id).unwrap().unwrap();
+    assert_eq!(def.state, crate::index::State::Populating, "precondition");
+    let g = graph(&mut a);
+    a.set_property(&g, n, p, Value::Int(2)).unwrap();
+    go.send(()).unwrap();
+    e.wait_index(id).unwrap();
+    let mut r = e.begin(Isolation::Serializable).unwrap();
+    assert_eq!(
+        r.schema_def(DEFAULT_GRAPH_ID, id).unwrap().unwrap().state,
+        crate::index::State::Online,
+        "precondition: the switch committed after the writer's snapshot"
+    );
+    r.commit().unwrap();
+    a.commit().unwrap();
+    let problems = e.check_integrity().unwrap();
+    assert!(problems.is_empty(), "{problems:?}");
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let g = graph(&mut tx);
+    assert_eq!(tx.index_scan(&g, id, b"", None).unwrap(), vec![n]);
+    tx.commit().unwrap();
+}
+
+/// rmp #141: the ONLINE commit's write keys still reach pre-latch
+/// validation. A writer derives its change before the latch while the
+/// index is POPULATING, into the side tree; the ONLINE commit, which drops
+/// the side tree, commits between its phases; the derivation runs again
+/// under the latch and puts the change into the index itself.
+#[test]
+fn an_online_switch_between_the_phases_derives_again() {
+    let (_d, e) = db();
+    pause_gc(&e);
+    let l = e.token(TokenKind::Label, "L").unwrap();
+    let p = e.token(TokenKind::PropertyKey, "p").unwrap();
+    {
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g = graph(&mut tx);
+        tx.create_node(&g, &[l], &[(p, Value::Int(1))]).unwrap();
+        tx.commit().unwrap();
+    }
+    let (id, go) = build_held_before_online(&e, l, p);
+    let mut a = e.begin(Isolation::Serializable).unwrap();
+    let g = graph(&mut a);
+    let n = a.create_node(&g, &[l], &[(p, Value::Int(2))]).unwrap();
+    // The derivations run again after the switch: the ONLINE commit
+    // always derives under the latch, so it is counted before.
+    let mid = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
+    let seen = mid.clone();
+    between_phases(&e, move |h| {
+        go.send(()).unwrap();
+        h.wait_index(id).unwrap();
+        seen.store(
+            h.core().rederived.load(Ordering::Relaxed),
+            Ordering::Relaxed,
+        );
+    });
+    a.commit().unwrap();
+    assert!(
+        e.core().prelatch_hook.lock().unwrap().is_none(),
+        "the hook ran"
+    );
+    assert_eq!(
+        e.core().rederived.load(Ordering::Relaxed) - mid.load(Ordering::Relaxed),
+        1,
+        "the writer derived again under the latch"
+    );
+    let problems = e.check_integrity().unwrap();
+    assert!(problems.is_empty(), "{problems:?}");
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let g = graph(&mut tx);
+    assert!(tx.index_scan(&g, id, b"", None).unwrap().contains(&n));
+    tx.commit().unwrap();
+}
+
+/// rmp #161: a serializable read-write transaction that read the graph's
+/// index and constraint definitions, as the planner does for every query
+/// (`Transaction::schema_defs`, `crate::query::plan::plan`), commits after
+/// a concurrent index creation committed its POPULATING definition: the
+/// creation changes no data it read (TS-15 Write keys, TS-18 step 1).
+/// Its own change reaches the new index through the side tree.
+#[test]
+fn a_serializable_writer_that_read_the_definitions_commits_after_an_index_creation() {
+    let (_d, e) = db();
+    pause_gc(&e);
+    let l = e.token(TokenKind::Label, "L").unwrap();
+    let p = e.token(TokenKind::PropertyKey, "p").unwrap();
+    let mut a = e.begin(Isolation::Serializable).unwrap();
+    let before = a.schema_defs(DEFAULT_GRAPH_ID).unwrap();
+    let id = e
+        .create_index(DEFAULT_GRAPH_ID, SchemaKind::Range, Entity::Node, l, &[p])
+        .unwrap();
+    assert!(before.iter().all(|d| d.id != id), "precondition");
+    let g = graph(&mut a);
+    let n = a.create_node(&g, &[l], &[(p, Value::Int(1))]).unwrap();
+    a.commit()
+        .unwrap_or_else(|x| panic!("the reader-writer failed with {x}"));
+    e.wait_index(id).unwrap();
+    let problems = e.check_integrity().unwrap();
+    assert!(problems.is_empty(), "{problems:?}");
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let g = graph(&mut tx);
+    assert_eq!(tx.index_scan(&g, id, b"", None).unwrap(), vec![n]);
+    tx.commit().unwrap();
+}
+
+/// A database with node `L {p: 1}` and an ONLINE range index on `(L, p)`.
+fn indexed_db() -> (tempfile::TempDir, Engine, u64, u64, u64) {
+    let (d, e) = db();
+    pause_gc(&e);
+    let l = e.token(TokenKind::Label, "L").unwrap();
+    let p = e.token(TokenKind::PropertyKey, "p").unwrap();
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let g = graph(&mut tx);
+    tx.create_node(&g, &[l], &[(p, Value::Int(1))]).unwrap();
+    tx.commit().unwrap();
+    let id = e
+        .create_index(DEFAULT_GRAPH_ID, SchemaKind::Range, Entity::Node, l, &[p])
+        .unwrap();
+    e.wait_index(id).unwrap();
+    (d, e, l, p, id)
+}
+
+/// Drops index `id` of the default graph in its own transaction.
+fn drop_index(e: &Engine, id: u64) {
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    assert!(tx.drop_schema(DEFAULT_GRAPH_ID, id).unwrap());
+    tx.commit().unwrap();
+}
+
+/// rmp #169: a serializable read-write transaction that read the graph's
+/// definitions, as the planner does for every query, and did not read the
+/// index, commits after a concurrent drop of the index: the drop changes
+/// no data it read (TS-15 Write keys, Index drop).
+#[test]
+fn a_serializable_writer_that_read_the_definitions_commits_after_an_index_drop() {
+    let (_d, e, l, p, id) = indexed_db();
+    let mut a = e.begin(Isolation::Serializable).unwrap();
+    let before = a.schema_defs(DEFAULT_GRAPH_ID).unwrap();
+    assert!(before.iter().any(|d| d.id == id), "precondition");
+    drop_index(&e, id);
+    let g = graph(&mut a);
+    a.create_node(&g, &[l], &[(p, Value::Int(2))]).unwrap();
+    a.commit()
+        .unwrap_or_else(|x| panic!("the reader-writer failed with {x}"));
+    let problems = e.check_integrity().unwrap();
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
+/// rmp #169: a serializable transaction whose read used the index still
+/// fails after a concurrent drop of it. Once the index is dropped, a
+/// writer's insert into the range it scanned writes no key in the index
+/// tree, so only the scan's point read of the tree's directory entry,
+/// which the drop writes, keeps the phantom from being missed (TS-15
+/// Directory read).
+#[test]
+fn a_serializable_writer_that_scanned_a_dropped_index_fails() {
+    let (_d, e, l, p, id) = indexed_db();
+    let mut a = e.begin(Isolation::Serializable).unwrap();
+    let g = graph(&mut a);
+    assert_eq!(a.index_scan(&g, id, b"", None).unwrap().len(), 1);
+    drop_index(&e, id);
+    let mut c = e.begin(Isolation::Serializable).unwrap();
+    let gc = graph(&mut c);
+    c.create_node(&gc, &[l], &[(p, Value::Int(3))]).unwrap();
+    c.commit().unwrap();
+    a.create_node(&g, &[], &[]).unwrap();
+    assert!(
+        matches!(a.commit(), Err(crate::storage::error::Error::Serialization)),
+        "the scan of the dropped index must fail validation"
+    );
 }

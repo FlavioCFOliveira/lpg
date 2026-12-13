@@ -32,15 +32,20 @@ pub mod names {
     pub mod transactions {
         /// Counter: transactions started.
         pub const STARTED: &str = "transaction.started";
-        /// Counter: transactions committed.
+        /// Counter: user transactions committed, read-only ones included.
+        /// Internal commits (tokens, index builds, bulk installs) are not
+        /// counted.
         pub const COMMITTED: &str = "transaction.committed";
         /// Counter: transactions rolled back.
         pub const ROLLBACKS: &str = "transaction.rollbacks";
         /// Counter: commits that failed and were undone or lost their
         /// group (TS-16). lpg name.
         pub const FAILED_COMMITS: &str = "transaction.failed_commits";
-        /// Histogram: latency of one successful commit, from its call to
-        /// its return, in nanoseconds. lpg name.
+        /// Histogram: latency of one committed user transaction's storage
+        /// commit, from its call to its return, in nanoseconds; one sample
+        /// per `transaction.committed`, read-only transactions included.
+        /// Internal commits (tokens, index builds, bulk installs) are not
+        /// recorded. lpg name.
         pub const COMMIT_LATENCY: &str = "transaction.commit_latency";
     }
 
@@ -163,6 +168,9 @@ pub mod names {
         pub const SPILL_BYTES: &str = "store.spill_bytes";
     }
 }
+
+#[cfg(test)]
+mod framework_tests;
 
 #[cfg(test)]
 mod tests {

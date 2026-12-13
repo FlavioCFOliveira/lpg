@@ -5,8 +5,8 @@
 
 use std::collections::BTreeSet;
 
-use rand::rngs::StdRng;
-use rand::{RngExt, SeedableRng};
+use rand::RngExt;
+use rand::rngs::ChaCha8Rng;
 
 use super::auth::wait_builds;
 use super::*;
@@ -15,7 +15,7 @@ use crate::proc::{
     WriteProcedure,
 };
 use crate::query::exec::{Params, profile};
-use crate::test_support::{graph_dir, seed};
+use crate::test_support::{graph_dir, lpg_test};
 use crate::types::{Point, Srid};
 use crate::{ConstraintKind, Entity, IndexKind, PlanDescription, TransactionOptions};
 
@@ -608,7 +608,7 @@ fn a_routines_own_memory_is_not_charged_and_its_rows_are() {
 }
 
 /// A point in `srid` with random coordinates in a small area.
-fn random_point(rng: &mut StdRng, srid: Srid) -> Point {
+fn random_point(rng: &mut ChaCha8Rng, srid: Srid) -> Point {
     let geo = matches!(srid, Srid::Wgs84_2D | Srid::Wgs84_3D);
     let mut c = Vec::new();
     for axis in 0..srid_dims(srid) {
@@ -628,104 +628,105 @@ fn srid_dims(s: Srid) -> usize {
     }
 }
 
-/// FR-TYPE-005: for seeded points in the four CRSs, on nodes and edges,
-/// the distance-within procedures return the same rows with and without
-/// the point index, and with the index read fewer entries.
-#[test]
-fn the_point_searches_return_the_same_rows_with_and_without_the_index() {
-    current(async {
-        let sd = seed();
-        let mut rng = StdRng::seed_from_u64(sd);
-        let d = graph_dir();
-        let db = create(d.path(), &TestAuth::new()).await;
-        let sess = session(&db, OWNER).await;
-        let srids = [
-            Srid::Cartesian2D,
-            Srid::Cartesian3D,
-            Srid::Wgs84_2D,
-            Srid::Wgs84_3D,
-        ];
-        for i in 0..200 {
-            let srid = srids[i % 4];
-            let mut p = Parameters::new();
-            p.insert(
-                "a".into(),
-                Value::Point(Box::new(random_point(&mut rng, srid))),
-            );
-            p.insert(
-                "b".into(),
-                Value::Point(Box::new(random_point(&mut rng, srid))),
-            );
-            rows_with(&sess, "INSERT (:P {loc: $a})-[:Q {loc: $b}]->(:Other)", p)
+lpg_test! {
+    /// FR-TYPE-005: for seeded points in the four CRSs, on nodes and edges,
+    /// the distance-within procedures return the same rows with and without
+    /// the point index, and with the index read fewer entries.
+    fn the_point_searches_return_the_same_rows_with_and_without_the_index(ctx) {
+        let sd = ctx.seed_text();
+        let mut rng = ctx.stream("points");
+        let dir = ctx.temp_dir().to_path_buf();
+        current(async {
+            let db = create(&dir, &TestAuth::new()).await;
+            let sess = session(&db, OWNER).await;
+            let srids = [
+                Srid::Cartesian2D,
+                Srid::Cartesian3D,
+                Srid::Wgs84_2D,
+                Srid::Wgs84_3D,
+            ];
+            for i in 0..200 {
+                let srid = srids[i % 4];
+                let mut p = Parameters::new();
+                p.insert(
+                    "a".into(),
+                    Value::Point(Box::new(random_point(&mut rng, srid))),
+                );
+                p.insert(
+                    "b".into(),
+                    Value::Point(Box::new(random_point(&mut rng, srid))),
+                );
+                rows_with(&sess, "INSERT (:P {loc: $a})-[:Q {loc: $b}]->(:Other)", p)
+                    .await
+                    .unwrap();
+            }
+            let mut cases = Vec::new();
+            for i in 0..24 {
+                let srid = srids[i % 4];
+                let geo = matches!(srid, Srid::Wgs84_2D | Srid::Wgs84_3D);
+                let r = if geo {
+                    rng.random_range(1_000.0..60_000.0)
+                } else {
+                    rng.random_range(1.0..40.0)
+                };
+                cases.push((random_point(&mut rng, srid), r));
+            }
+            let run = |q: &'static str| {
+                let sess = sess.clone();
+                let cases = cases.clone();
+                async move {
+                    let mut all = Vec::new();
+                    let mut entries = 0;
+                    for (c, r) in &cases {
+                        let mut p = Parameters::new();
+                        p.insert("c".into(), Value::Point(Box::new(*c)));
+                        p.insert("r".into(), Value::Float(*r));
+                        let mut st = sess.profile(q, p).await.unwrap();
+                        let mut got = BTreeSet::new();
+                        while let Some(row) = st.next().await.unwrap() {
+                            got.insert(format!("{:?}", row));
+                        }
+                        let d = st.summary().unwrap().profile.clone().unwrap();
+                        entries += find(&d, "ProcedureCall")
+                            .unwrap()
+                            .profile
+                            .unwrap()
+                            .entries_read;
+                        all.push(got);
+                    }
+                    (all, entries)
+                }
+            };
+            let nodes = "CALL point.nodesWithinDistance('P', 'loc', $c, $r) YIELD node, distance RETURN node, distance";
+            let edges = "CALL point.edgesWithinDistance('Q', 'loc', $c, $r) YIELD edge, distance RETURN edge, distance";
+            let (n0, ne0) = run(nodes).await;
+            let (e0, ee0) = run(edges).await;
+            assert!(n0.iter().any(|s| !s.is_empty()), "seed {sd}: no node found");
+            assert!(e0.iter().any(|s| !s.is_empty()), "seed {sd}: no edge found");
+            sess.create_index("/public/lpg", IndexKind::Point, Entity::Node, "P", &["loc"])
                 .await
                 .unwrap();
-        }
-        let mut cases = Vec::new();
-        for i in 0..24 {
-            let srid = srids[i % 4];
-            let geo = matches!(srid, Srid::Wgs84_2D | Srid::Wgs84_3D);
-            let r = if geo {
-                rng.random_range(1_000.0..60_000.0)
-            } else {
-                rng.random_range(1.0..40.0)
-            };
-            cases.push((random_point(&mut rng, srid), r));
-        }
-        let run = |q: &'static str| {
-            let sess = sess.clone();
-            let cases = cases.clone();
-            async move {
-                let mut all = Vec::new();
-                let mut entries = 0;
-                for (c, r) in &cases {
-                    let mut p = Parameters::new();
-                    p.insert("c".into(), Value::Point(Box::new(*c)));
-                    p.insert("r".into(), Value::Float(*r));
-                    let mut st = sess.profile(q, p).await.unwrap();
-                    let mut got = BTreeSet::new();
-                    while let Some(row) = st.next().await.unwrap() {
-                        got.insert(format!("{:?}", row));
-                    }
-                    let d = st.summary().unwrap().profile.clone().unwrap();
-                    entries += find(&d, "ProcedureCall")
-                        .unwrap()
-                        .profile
-                        .unwrap()
-                        .entries_read;
-                    all.push(got);
-                }
-                (all, entries)
-            }
-        };
-        let nodes = "CALL point.nodesWithinDistance('P', 'loc', $c, $r) YIELD node, distance RETURN node, distance";
-        let edges = "CALL point.edgesWithinDistance('Q', 'loc', $c, $r) YIELD edge, distance RETURN edge, distance";
-        let (n0, ne0) = run(nodes).await;
-        let (e0, ee0) = run(edges).await;
-        assert!(n0.iter().any(|s| !s.is_empty()), "seed {sd}: no node found");
-        assert!(e0.iter().any(|s| !s.is_empty()), "seed {sd}: no edge found");
-        sess.create_index("/public/lpg", IndexKind::Point, Entity::Node, "P", &["loc"])
+            sess.create_index(
+                "/public/lpg",
+                IndexKind::Point,
+                Entity::Relationship,
+                "Q",
+                &["loc"],
+            )
             .await
             .unwrap();
-        sess.create_index(
-            "/public/lpg",
-            IndexKind::Point,
-            Entity::Relationship,
-            "Q",
-            &["loc"],
-        )
-        .await
-        .unwrap();
-        wait_builds(&db);
-        let (n1, ne1) = run(nodes).await;
-        let (e1, ee1) = run(edges).await;
-        assert_eq!(n0, n1, "seed {sd}");
-        assert_eq!(e0, e1, "seed {sd}");
-        assert!(
-            ne1 < ne0 && ee1 < ee0,
-            "seed {sd}: entries {ne0} -> {ne1}, {ee0} -> {ee1}"
-        );
-        db.close().await.unwrap();
-    });
+            wait_builds(&db);
+            let (n1, ne1) = run(nodes).await;
+            let (e1, ee1) = run(edges).await;
+            assert_eq!(n0, n1, "seed {sd}");
+            assert_eq!(e0, e1, "seed {sd}");
+            assert!(
+                ne1 < ne0 && ee1 < ee0,
+                "seed {sd}: entries {ne0} -> {ne1}, {ee0} -> {ee1}"
+            );
+            db.close().await.unwrap();
+        });
+    }
 }
 
 /// The point constructor and distance (TS-24 Point procedures).

@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
-use rand::rngs::StdRng;
+use rand::rngs::ChaCha8Rng;
 use rand::seq::index;
 use rand::{RngExt, SeedableRng};
 
@@ -154,7 +154,7 @@ fn pool() {
         for p in 1..=hot {
             touch(pool, DATA_PAGES - p);
         }
-        let mut rng = StdRng::seed_from_u64(1);
+        let mut rng = ChaCha8Rng::seed_from_u64(1);
         rows.push(measure(
             "hit (random in a resident set)",
             &label,
@@ -227,7 +227,7 @@ fn pool_fixed() {
             for p in 1..=hot {
                 touch(pool, p);
             }
-            let mut rng = StdRng::seed_from_u64(1);
+            let mut rng = ChaCha8Rng::seed_from_u64(1);
             let picks: Vec<u64> = (0..n).map(|_| rng.random_range(1..=hot)).collect();
             for p in picks {
                 touch(pool, p);
@@ -396,7 +396,7 @@ fn pool_threads() {
             for round in 0..ROUNDS as u64 {
                 let picks: Vec<Vec<u64>> = (0..threads)
                     .map(|t| {
-                        let mut rng = StdRng::seed_from_u64(round * 100 + t);
+                        let mut rng = ChaCha8Rng::seed_from_u64(round * 100 + t);
                         (0..OPS_PER_THREAD)
                             .map(|_| rng.random_range(1..DATA_PAGES))
                             .collect()
@@ -481,7 +481,7 @@ fn pool_double_cache() {
     )
     .unwrap();
     // Miss cost: distinct pages per round, not in the pool.
-    let mut rng = StdRng::seed_from_u64(8);
+    let mut rng = ChaCha8Rng::seed_from_u64(8);
     let mut sets: Vec<Vec<usize>> = (0..2 * ROUNDS)
         .map(|_| index::sample(&mut rng, DATA_PAGES as usize - 1, MISSES as usize).into_vec())
         .collect();

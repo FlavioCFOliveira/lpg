@@ -12,8 +12,8 @@
 
 use std::path::Path;
 
-use rand::rngs::StdRng;
-use rand::{RngExt, SeedableRng};
+use rand::RngExt;
+use rand::rngs::ChaCha8Rng;
 
 use super::ops::spy;
 use super::tests::support::session;
@@ -30,8 +30,8 @@ use crate::storage::engine::Engine;
 use crate::storage::fault::{Fault, FaultStorage, Kind};
 use crate::storage::spill::TMP;
 use crate::sync::Arc;
-use crate::test_support::values::random_value;
-use crate::test_support::{OWNER, graph_dir, seed};
+use crate::test_support::r#gen::values::random_value;
+use crate::test_support::{OWNER, lpg_test};
 use crate::tx::Isolation;
 use crate::tx::tests::db_with_cap;
 use crate::types::tests::{codec_edge_values, every_type};
@@ -255,7 +255,7 @@ mod support_spill {
 /// The values of the sort tests: every type, the codec's edge values
 /// (NaN patterns, −0.0, subnormals, nested lists and records), seeded
 /// random values with frequent ties, and NULLs.
-fn sort_rows(rng: &mut StdRng, n: usize) -> Vec<Vec<(&'static str, Value)>> {
+fn sort_rows(rng: &mut ChaCha8Rng, n: usize) -> Vec<Vec<(&'static str, Value)>> {
     let fixed: Vec<Value> = every_type()
         .into_iter()
         .chain(codec_edge_values())
@@ -279,187 +279,191 @@ fn sort_rows(rng: &mut StdRng, n: usize) -> Vec<Vec<(&'static str, Value)>> {
         .collect()
 }
 
-/// rmp #89, AC 1: every `ORDER BY` returns the same rows bit for bit and
-/// in the same order with the minimum quota (runs written, several merge
-/// passes) as in memory: all value types, NULLs, duplicates and ties
-/// (stability), ascending, descending and mixed multi-key orders, and
-/// strings of 100 KiB (records larger than the sorter's arena).
-#[test]
-fn order_by_spilled_equals_in_memory() {
-    let (_d, e) = db_with_cap(crate::tx::tests::CAP);
-    let mut rng = StdRng::seed_from_u64(seed());
-    let mut rows = sort_rows(&mut rng, 3_000);
-    for i in 0..6u32 {
-        rows.push(vec![("v", big(5 - i)), ("w", Value::Int(i64::from(i % 2)))]);
-        rows.push(vec![("v", big(i)), ("w", Value::Null)]);
-    }
-    insert(&e, "S", &rows);
-    for text in [
-        "MATCH (n:S) RETURN n.v AS v, n.w AS w ORDER BY v",
-        "MATCH (n:S) RETURN n.v AS v, n.w AS w ORDER BY v DESC",
-        "MATCH (n:S) RETURN n.v AS v, n.w AS w ORDER BY w ASC, v DESC",
-        "MATCH (n:S) RETURN n.v AS v, n.w AS w ORDER BY w DESC, v ASC",
-        // Ties on w keep the input order (the node identifiers show it).
-        "MATCH (n:S) RETURN n AS n, n.w AS w ORDER BY w",
-        "MATCH (n:S) RETURN n AS n, n.w AS w ORDER BY w DESC",
-    ] {
-        let want = differential(&e, text, &[quota(0), quota(256 << 10)], false, true);
-        assert_eq!(want.len(), rows.len(), "{text}");
+lpg_test! {
+    /// rmp #89, AC 1: every `ORDER BY` returns the same rows bit for bit and
+    /// in the same order with the minimum quota (runs written, several merge
+    /// passes) as in memory: all value types, NULLs, duplicates and ties
+    /// (stability), ascending, descending and mixed multi-key orders, and
+    /// strings of 100 KiB (records larger than the sorter's arena).
+    fn order_by_spilled_equals_in_memory(ctx) {
+        let (_d, e) = db_with_cap(crate::tx::tests::CAP);
+        let mut rng = ctx.stream("rows");
+        let mut rows = sort_rows(&mut rng, 3_000);
+        for i in 0..6u32 {
+            rows.push(vec![("v", big(5 - i)), ("w", Value::Int(i64::from(i % 2)))]);
+            rows.push(vec![("v", big(i)), ("w", Value::Null)]);
+        }
+        insert(&e, "S", &rows);
+        for text in [
+            "MATCH (n:S) RETURN n.v AS v, n.w AS w ORDER BY v",
+            "MATCH (n:S) RETURN n.v AS v, n.w AS w ORDER BY v DESC",
+            "MATCH (n:S) RETURN n.v AS v, n.w AS w ORDER BY w ASC, v DESC",
+            "MATCH (n:S) RETURN n.v AS v, n.w AS w ORDER BY w DESC, v ASC",
+            // Ties on w keep the input order (the node identifiers show it).
+            "MATCH (n:S) RETURN n AS n, n.w AS w ORDER BY w",
+            "MATCH (n:S) RETURN n AS n, n.w AS w ORDER BY w DESC",
+        ] {
+            let want = differential(&e, text, &[quota(0), quota(256 << 10)], false, true);
+            assert_eq!(want.len(), rows.len(), "{text}");
+        }
     }
 }
 
-/// rmp #89, AC 1 ("under `Apply`"): a sort on the right side of an
-/// `Apply` runs once per left row, reset between them; spilled, it gives
-/// the same rows as in memory and leaves no file.
-#[test]
-fn order_by_under_apply_spills_per_left_row() {
-    let (_d, e) = db_with_cap(crate::tx::tests::CAP);
-    let mut rng = StdRng::seed_from_u64(seed());
-    insert(&e, "S", &sort_rows(&mut rng, 2_000));
-    insert(
-        &e,
-        "O",
-        &(0..3)
-            .map(|i| vec![("k", Value::Int(i))])
-            .collect::<Vec<_>>(),
-    );
-    let text = "MATCH (a:O), (b:S) RETURN a.k AS ak, b.v AS bv, b.w AS bw";
-    let w = e.token(TokenKind::PropertyKey, "w").unwrap();
-    let v = e.token(TokenKind::PropertyKey, "v").unwrap();
-    let run_mode = |m: Mode| {
-        install(&e, m);
-        let mut tx = e.begin(Isolation::Serializable).unwrap();
-        let mut p = super::prepare(text, &mut tx, &session(), &Params::new()).unwrap();
-        let slot = |name: &str| p.plan.names.iter().position(|n| &**n == name).unwrap();
-        let b = slot("b");
-        let prop = |s: usize, name: &str, t: u64| {
-            Expr::Prop(
-                Box::new(Expr::Slot(s)),
-                Tok {
-                    kind: TokenKind::PropertyKey,
-                    name: Arc::from(name),
-                    token: Some(t),
-                },
-            )
-        };
-        let keys = vec![(prop(b, "w", w), true), (prop(b, "v", v), false)];
-        // The `Apply` of the two scans: its right side becomes a sort.
-        fn graft(n: &mut Node, keys: &[(Expr, bool)]) -> bool {
-            if matches!(n.op, Op::Apply { .. }) {
-                let right = n.children.remove(1);
-                n.children.push(Node {
-                    op: Op::Sort(keys.to_vec()),
-                    est: right.est,
-                    children: vec![right],
-                });
-                return true;
-            }
-            n.children.iter_mut().any(|c| graft(c, keys))
-        }
-        assert!(graft(&mut p.plan.root, &keys), "an Apply in the plan");
-        let mut c = super::start_prepared(p, &mut tx, &session(), false).unwrap();
-        let r = collect(&mut c, &mut tx).unwrap();
-        drop(c);
-        tx.commit().unwrap();
-        assert!(tmp_names(&e).is_empty(), "{m:?}: files left");
-        (r, spied())
-    };
-    let (want, s) = run_mode(MEMORY);
-    assert_eq!(s.runs, 0);
-    assert_eq!(want.len(), 3 * 2_000);
-    // Each left row's block is sorted by w descending.
-    for block in want.chunks(2_000) {
-        assert!(block.iter().all(|r| r[0] == block[0][0]));
-        assert!(
-            block
-                .windows(2)
-                .all(|x| { crate::query::expr::sort_cmp(&x[0][2], &x[1][2], true).is_le() })
+lpg_test! {
+    /// rmp #89, AC 1 ("under `Apply`"): a sort on the right side of an
+    /// `Apply` runs once per left row, reset between them; spilled, it gives
+    /// the same rows as in memory and leaves no file.
+    fn order_by_under_apply_spills_per_left_row(ctx) {
+        let (_d, e) = db_with_cap(crate::tx::tests::CAP);
+        let mut rng = ctx.stream("rows");
+        insert(&e, "S", &sort_rows(&mut rng, 2_000));
+        insert(
+            &e,
+            "O",
+            &(0..3)
+                .map(|i| vec![("k", Value::Int(i))])
+                .collect::<Vec<_>>(),
         );
-    }
-    let (got, s) = run_mode(quota(0));
-    assert!(s.runs >= 3, "a spilled sort per left row: {s:?}");
-    assert_eq!(encoded(&got), encoded(&want));
-}
-
-/// rmp #89, AC 3: PROFILE reports the sort's workspace peak as its
-/// memory: within the quota when it spills (it never asks past it), and
-/// past that quota when the rows fit an unlimited one.
-#[test]
-fn profile_reports_the_sort_workspace_peak() {
-    let (_d, e) = db_with_cap(crate::tx::tests::CAP);
-    let mut rng = StdRng::seed_from_u64(seed());
-    insert(&e, "S", &sort_rows(&mut rng, 20_000));
-    let text = "MATCH (n:S) RETURN n.v AS v ORDER BY v";
-    let held = |m: Mode| {
-        install(&e, m);
-        let mut tx = e.begin(Isolation::Serializable).unwrap();
-        let mut c = profile(text, &mut tx, &session(), &Params::new()).unwrap();
-        collect(&mut c, &mut tx).unwrap();
-        let d = c.profile().unwrap();
-        fn find(d: &crate::query::plan::Description) -> Option<u64> {
-            if d.name == "Sort" {
-                return d.profile.map(|p| p.peak_memory);
-            }
-            d.children.iter().find_map(find)
-        }
-        let h = find(&d).expect("a Sort");
-        drop(c);
-        tx.commit().unwrap();
-        (h, spied())
-    };
-    let q = 256 << 10;
-    let (h, s) = held(quota(q));
-    assert!(s.runs > 0, "spilled");
-    assert!(
-        (super::CHUNK..=q).contains(&h),
-        "peak {h} within one chunk and the quota {q}"
-    );
-    let (h, s) = held(MEMORY);
-    assert_eq!(s.runs, 0, "in memory");
-    assert!(h > q, "peak {h} past {q} when the rows fit");
-}
-
-/// rmp #89 and #90, FR-LIM-007: the transaction's memory limit makes the
-/// operators spill instead of failing with 51N73, with the same rows.
-#[test]
-fn the_transaction_memory_limit_makes_the_operators_spill() {
-    let (_d, e) = db_with_cap(crate::tx::tests::CAP);
-    let mut rng = StdRng::seed_from_u64(seed());
-    let mut rows = sort_rows(&mut rng, 10_000);
-    for (i, r) in rows.iter_mut().enumerate() {
-        r.push(("g", Value::Int(i as i64)));
-    }
-    insert(&e, "S", &rows);
-    for text in [
-        "MATCH (n:S) RETURN n.v AS v, n.w AS w ORDER BY v DESC",
-        "MATCH (n:S) RETURN n.g AS g, count(DISTINCT n.v) AS c, max(n.v) AS m",
-        "MATCH (n:S) RETURN DISTINCT n.g AS g, n.v AS v",
-    ] {
-        let (want, _) = try_run_in(&e, text, MEMORY);
-        let want = want.unwrap();
-        // No override: the quota is a sixteenth of the limit.
-        install(&e, quota(INF));
-        *e.core().spill_quota_override.lock().unwrap() = None;
-        // Snapshot isolation: a serializable transaction's read tracking
-        // would take part of the limit as it scans.
-        let mut tx = e.begin(Isolation::Snapshot).unwrap();
-        tx.memory_limit = Some(640 << 10);
-        {
-            let mut st = super::spill_tests::state(None);
-            let cx = super::Cx {
-                tx: &mut tx,
-                st: &mut st,
+        let text = "MATCH (a:O), (b:S) RETURN a.k AS ak, b.v AS bv, b.w AS bw";
+        let w = e.token(TokenKind::PropertyKey, "w").unwrap();
+        let v = e.token(TokenKind::PropertyKey, "v").unwrap();
+        let run_mode = |m: Mode| {
+            install(&e, m);
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            let mut p = super::prepare(text, &mut tx, &session(), &Params::new()).unwrap();
+            let slot = |name: &str| p.plan.names.iter().position(|n| &**n == name).unwrap();
+            let b = slot("b");
+            let prop = |s: usize, name: &str, t: u64| {
+                Expr::Prop(
+                    Box::new(Expr::Slot(s)),
+                    Tok {
+                        kind: TokenKind::PropertyKey,
+                        name: Arc::from(name),
+                        token: Some(t),
+                    },
+                )
             };
-            assert_eq!(super::Workspace::quota(&cx), 40 << 10);
+            let keys = vec![(prop(b, "w", w), true), (prop(b, "v", v), false)];
+            // The `Apply` of the two scans: its right side becomes a sort.
+            fn graft(n: &mut Node, keys: &[(Expr, bool)]) -> bool {
+                if matches!(n.op, Op::Apply { .. }) {
+                    let right = n.children.remove(1);
+                    n.children.push(Node {
+                        op: Op::Sort(keys.to_vec()),
+                        est: right.est,
+                        children: vec![right],
+                    });
+                    return true;
+                }
+                n.children.iter_mut().any(|c| graft(c, keys))
+            }
+            assert!(graft(&mut p.plan.root, &keys), "an Apply in the plan");
+            let mut c = super::start_prepared(p, &mut tx, &session(), false).unwrap();
+            let r = collect(&mut c, &mut tx).unwrap();
+            drop(c);
+            tx.commit().unwrap();
+            assert!(tmp_names(&e).is_empty(), "{m:?}: files left");
+            (r, spied())
+        };
+        let (want, s) = run_mode(MEMORY);
+        assert_eq!(s.runs, 0);
+        assert_eq!(want.len(), 3 * 2_000);
+        // Each left row's block is sorted by w descending.
+        for block in want.chunks(2_000) {
+            assert!(block.iter().all(|r| r[0] == block[0][0]));
+            assert!(
+                block
+                    .windows(2)
+                    .all(|x| { crate::query::expr::sort_cmp(&x[0][2], &x[1][2], true).is_le() })
+            );
         }
-        let mut c = run(text, &mut tx, &session(), &Params::new()).unwrap();
-        let got = collect(&mut c, &mut tx).unwrap_or_else(|err| panic!("{text}: {err}"));
-        drop(c);
-        let s = spied();
-        assert!(s.runs > 0, "{text}: spilled at the limit: {s:?}");
-        assert_eq!(encoded(&got), encoded(&want), "{text}");
-        tx.commit().unwrap();
-        assert!(tmp_names(&e).is_empty());
+        let (got, s) = run_mode(quota(0));
+        assert!(s.runs >= 3, "a spilled sort per left row: {s:?}");
+        assert_eq!(encoded(&got), encoded(&want));
+    }
+}
+
+lpg_test! {
+    /// rmp #89, AC 3: PROFILE reports the sort's workspace peak as its
+    /// memory: within the quota when it spills (it never asks past it), and
+    /// past that quota when the rows fit an unlimited one.
+    fn profile_reports_the_sort_workspace_peak(ctx) {
+        let (_d, e) = db_with_cap(crate::tx::tests::CAP);
+        let mut rng = ctx.stream("rows");
+        insert(&e, "S", &sort_rows(&mut rng, 20_000));
+        let text = "MATCH (n:S) RETURN n.v AS v ORDER BY v";
+        let held = |m: Mode| {
+            install(&e, m);
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            let mut c = profile(text, &mut tx, &session(), &Params::new()).unwrap();
+            collect(&mut c, &mut tx).unwrap();
+            let d = c.profile().unwrap();
+            fn find(d: &crate::query::plan::Description) -> Option<u64> {
+                if d.name == "Sort" {
+                    return d.profile.map(|p| p.peak_memory);
+                }
+                d.children.iter().find_map(find)
+            }
+            let h = find(&d).expect("a Sort");
+            drop(c);
+            tx.commit().unwrap();
+            (h, spied())
+        };
+        let q = 256 << 10;
+        let (h, s) = held(quota(q));
+        assert!(s.runs > 0, "spilled");
+        assert!(
+            (super::CHUNK..=q).contains(&h),
+            "peak {h} within one chunk and the quota {q}"
+        );
+        let (h, s) = held(MEMORY);
+        assert_eq!(s.runs, 0, "in memory");
+        assert!(h > q, "peak {h} past {q} when the rows fit");
+    }
+}
+
+lpg_test! {
+    /// rmp #89 and #90, FR-LIM-007: the transaction's memory limit makes the
+    /// operators spill instead of failing with 51N73, with the same rows.
+    fn the_transaction_memory_limit_makes_the_operators_spill(ctx) {
+        let (_d, e) = db_with_cap(crate::tx::tests::CAP);
+        let mut rng = ctx.stream("rows");
+        let mut rows = sort_rows(&mut rng, 10_000);
+        for (i, r) in rows.iter_mut().enumerate() {
+            r.push(("g", Value::Int(i as i64)));
+        }
+        insert(&e, "S", &rows);
+        for text in [
+            "MATCH (n:S) RETURN n.v AS v, n.w AS w ORDER BY v DESC",
+            "MATCH (n:S) RETURN n.g AS g, count(DISTINCT n.v) AS c, max(n.v) AS m",
+            "MATCH (n:S) RETURN DISTINCT n.g AS g, n.v AS v",
+        ] {
+            let (want, _) = try_run_in(&e, text, MEMORY);
+            let want = want.unwrap();
+            // No override: the quota is a sixteenth of the limit.
+            install(&e, quota(INF));
+            *e.core().spill_quota_override.lock().unwrap() = None;
+            // Snapshot isolation: a serializable transaction's read tracking
+            // would take part of the limit as it scans.
+            let mut tx = e.begin(Isolation::Snapshot).unwrap();
+            tx.memory_limit = Some(640 << 10);
+            {
+                let mut st = super::spill_tests::state(None);
+                let cx = super::Cx {
+                    tx: &mut tx,
+                    st: &mut st,
+                };
+                assert_eq!(super::Workspace::quota(&cx), 40 << 10);
+            }
+            let mut c = run(text, &mut tx, &session(), &Params::new()).unwrap();
+            let got = collect(&mut c, &mut tx).unwrap_or_else(|err| panic!("{text}: {err}"));
+            drop(c);
+            let s = spied();
+            assert!(s.runs > 0, "{text}: spilled at the limit: {s:?}");
+            assert_eq!(encoded(&got), encoded(&want), "{text}");
+            tx.commit().unwrap();
+            assert!(tmp_names(&e).is_empty());
+        }
     }
 }
 
@@ -468,7 +472,7 @@ fn the_transaction_memory_limit_makes_the_operators_spill() {
 /// another order, integers whose `SUM` leaves the `INT64` range,
 /// durations of both kinds, values of every type with 100 KiB strings
 /// for `MIN`/`MAX`, and a unique value per row.
-fn agg_rows(rng: &mut StdRng, n: usize, groups: i64) -> Vec<Vec<(&'static str, Value)>> {
+fn agg_rows(rng: &mut ChaCha8Rng, n: usize, groups: i64) -> Vec<Vec<(&'static str, Value)>> {
     let floats = [1e16, 1.0, -1e16, 0.1, 3.0, -0.0, 1e-300, 2.5e15, -7.25];
     let ints = [i64::MAX - 10, 7, -3, i64::MAX / 2, 1, i64::MIN + 5];
     (0..n)
@@ -517,31 +521,32 @@ const AGG_QUERIES: [&str; 5] = [
      HAVING count(*) > 4",
 ];
 
-/// rmp #90, AC 1: every aggregation returns the same rows bit for bit,
-/// in order of first appearance, when it switches to the sorted mode at
-/// row 1, in the middle and at the last row, and with the minimum quota
-/// (every group and every distinct set spilled, runs written) or a small
-/// one (the switch in the middle, from a refused group or accumulator).
-#[test]
-fn group_by_spilled_equals_in_memory() {
-    let (_d, e) = db_with_cap(crate::tx::tests::CAP);
-    let mut rng = StdRng::seed_from_u64(seed());
-    let n = 3_000u64;
-    insert(&e, "G", &agg_rows(&mut rng, n as usize, 400));
-    let modes = [
-        at(1),
-        at(n / 2),
-        at(n),
-        quota(0),
-        quota(24 << 10),
-        Mode {
-            quota: 0,
-            at: Some(n / 3),
-        },
-    ];
-    for text in AGG_QUERIES {
-        let want = differential(&e, text, &modes, true, true);
-        assert!(!want.is_empty(), "{text}");
+lpg_test! {
+    /// rmp #90, AC 1: every aggregation returns the same rows bit for bit,
+    /// in order of first appearance, when it switches to the sorted mode at
+    /// row 1, in the middle and at the last row, and with the minimum quota
+    /// (every group and every distinct set spilled, runs written) or a small
+    /// one (the switch in the middle, from a refused group or accumulator).
+    fn group_by_spilled_equals_in_memory(ctx) {
+        let (_d, e) = db_with_cap(crate::tx::tests::CAP);
+        let mut rng = ctx.stream("rows");
+        let n = 3_000u64;
+        insert(&e, "G", &agg_rows(&mut rng, n as usize, 400));
+        let modes = [
+            at(1),
+            at(n / 2),
+            at(n),
+            quota(0),
+            quota(24 << 10),
+            Mode {
+                quota: 0,
+                at: Some(n / 3),
+            },
+        ];
+        for text in AGG_QUERIES {
+            let want = differential(&e, text, &modes, true, true);
+            assert!(!want.is_empty(), "{text}");
+        }
     }
 }
 
@@ -594,132 +599,134 @@ fn aggregates_are_bit_identical_with_the_switch_at_every_row() {
     }
 }
 
-/// rmp #90, AC 2: `DISTINCT` gives the same output sequence when it
-/// switches at row 1, at a third, at the last row, and with the minimum
-/// and a small quota; combined with a spilled `ORDER BY` too.
-#[test]
-fn distinct_spilled_equals_in_memory() {
-    let (_d, e) = db_with_cap(crate::tx::tests::CAP);
-    let mut rng = StdRng::seed_from_u64(seed());
-    let n = 3_000u64;
-    let rows: Vec<Vec<(&str, Value)>> = (0..n)
-        .map(|_| {
-            let v = if rng.random_range(0..60) == 0 {
-                big(rng.random_range(0..4))
-            } else {
-                random_value(&mut rng, 0)
-            };
-            vec![("v", v), ("w", Value::Int(rng.random_range(0..5)))]
-        })
-        .collect();
-    insert(&e, "D", &rows);
-    let modes = [at(1), at(n / 3), at(n), quota(0), quota(16 << 10)];
-    for text in [
-        "MATCH (n:D) RETURN DISTINCT n.v AS v, n.w AS w",
-        "MATCH (n:D) RETURN DISTINCT n.w AS w",
-        "MATCH (n:D) RETURN DISTINCT n.v AS v",
-    ] {
-        differential(&e, text, &modes, true, true);
+lpg_test! {
+    /// rmp #90, AC 2: `DISTINCT` gives the same output sequence when it
+    /// switches at row 1, at a third, at the last row, and with the minimum
+    /// and a small quota; combined with a spilled `ORDER BY` too.
+    fn distinct_spilled_equals_in_memory(ctx) {
+        let (_d, e) = db_with_cap(crate::tx::tests::CAP);
+        let mut rng = ctx.stream("rows");
+        let n = 3_000u64;
+        let rows: Vec<Vec<(&str, Value)>> = (0..n)
+            .map(|_| {
+                let v = if rng.random_range(0..60) == 0 {
+                    big(rng.random_range(0..4))
+                } else {
+                    random_value(&mut rng, 0)
+                };
+                vec![("v", v), ("w", Value::Int(rng.random_range(0..5)))]
+            })
+            .collect();
+        insert(&e, "D", &rows);
+        let modes = [at(1), at(n / 3), at(n), quota(0), quota(16 << 10)];
+        for text in [
+            "MATCH (n:D) RETURN DISTINCT n.v AS v, n.w AS w",
+            "MATCH (n:D) RETURN DISTINCT n.w AS w",
+            "MATCH (n:D) RETURN DISTINCT n.v AS v",
+        ] {
+            differential(&e, text, &modes, true, true);
+        }
+        differential(
+            &e,
+            "MATCH (n:D) RETURN DISTINCT n.v AS v ORDER BY v DESC",
+            &[at(1), quota(0)],
+            true,
+            true,
+        );
     }
-    differential(
-        &e,
-        "MATCH (n:D) RETURN DISTINCT n.v AS v ORDER BY v DESC",
-        &[at(1), quota(0)],
-        true,
-        true,
-    );
 }
 
-/// rmp #90, AC 3: the state of every `AggKind`, with and without
-/// `DISTINCT`, round-trips bit for bit after every update, and a decoded
-/// state continued with the same later inputs (new values only, for a
-/// `DISTINCT` one) ends with the same state and result bits as the
-/// original.
-#[test]
-fn every_aggregate_state_round_trips_bit_exactly() {
-    let mut rng = StdRng::seed_from_u64(seed());
-    let kinds = [
-        AggKind::CountStar,
-        AggKind::Count,
-        AggKind::Sum,
-        AggKind::Avg,
-        AggKind::Min,
-        AggKind::Max,
-        AggKind::StddevSamp,
-        AggKind::StddevPop,
-    ];
-    let state = |a: &Accumulator| {
-        let mut b = Vec::new();
-        a.encode_state(&mut b).unwrap();
-        b
-    };
-    let result = |a: &Accumulator| encoded(&[vec![a.finish().unwrap()]]);
-    let floats = [1e16, 1.0, -1e16, 0.1, -0.0, 5e-324, 2.5, 1e150];
-    for kind in kinds {
-        for distinct in [false, true] {
-            // Inputs the function takes, with duplicates and NULLs.
-            let inputs: Vec<Vec<Value>> = match kind {
-                AggKind::Sum => vec![
-                    vec![Value::Int(i64::MAX - 2), Value::Int(1), Value::Int(5)],
-                    (0..40)
-                        .map(|_| Value::Float(floats[rng.random_range(0..floats.len())]))
-                        .collect(),
-                    vec![Value::YearToMonth(3), Value::YearToMonth(-9)],
-                    vec![
-                        Value::DayToSecond(DayToSecond::new(1, 5).unwrap()),
-                        Value::DayToSecond(DayToSecond::new(-3, 999_999_999).unwrap()),
+lpg_test! {
+    /// rmp #90, AC 3: the state of every `AggKind`, with and without
+    /// `DISTINCT`, round-trips bit for bit after every update, and a decoded
+    /// state continued with the same later inputs (new values only, for a
+    /// `DISTINCT` one) ends with the same state and result bits as the
+    /// original.
+    fn every_aggregate_state_round_trips_bit_exactly(ctx) {
+        let mut rng = ctx.stream("rows");
+        let kinds = [
+            AggKind::CountStar,
+            AggKind::Count,
+            AggKind::Sum,
+            AggKind::Avg,
+            AggKind::Min,
+            AggKind::Max,
+            AggKind::StddevSamp,
+            AggKind::StddevPop,
+        ];
+        let state = |a: &Accumulator| {
+            let mut b = Vec::new();
+            a.encode_state(&mut b).unwrap();
+            b
+        };
+        let result = |a: &Accumulator| encoded(&[vec![a.finish().unwrap()]]);
+        let floats = [1e16, 1.0, -1e16, 0.1, -0.0, 5e-324, 2.5, 1e150];
+        for kind in kinds {
+            for distinct in [false, true] {
+                // Inputs the function takes, with duplicates and NULLs.
+                let inputs: Vec<Vec<Value>> = match kind {
+                    AggKind::Sum => vec![
+                        vec![Value::Int(i64::MAX - 2), Value::Int(1), Value::Int(5)],
+                        (0..40)
+                            .map(|_| Value::Float(floats[rng.random_range(0..floats.len())]))
+                            .collect(),
+                        vec![Value::YearToMonth(3), Value::YearToMonth(-9)],
+                        vec![
+                            Value::DayToSecond(DayToSecond::new(1, 5).unwrap()),
+                            Value::DayToSecond(DayToSecond::new(-3, 999_999_999).unwrap()),
+                        ],
                     ],
-                ],
-                AggKind::Avg | AggKind::StddevSamp | AggKind::StddevPop => vec![
-                    (0..40)
-                        .map(|_| match rng.random_range(0..3) {
-                            0 => Value::Int(rng.random_range(-5..5)),
-                            1 => Value::Null,
-                            _ => Value::Float(floats[rng.random_range(0..floats.len())]),
-                        })
-                        .collect(),
-                ],
-                _ => vec![
-                    every_type()
-                        .into_iter()
-                        .chain(codec_edge_values())
-                        .chain((0..40).map(|_| random_value(&mut rng, 0)))
-                        .collect(),
-                ],
-            };
-            for seq in inputs {
-                let mut acc = Accumulator::new(kind, distinct);
-                let empty = state(&acc);
-                let (back, n) = Accumulator::decode_state(&empty).unwrap();
-                assert_eq!((state(&back), n), (empty.clone(), empty.len()));
-                for (j, v) in seq.iter().enumerate() {
-                    acc.update(v).unwrap();
-                    let s = state(&acc);
-                    let (mut back, n) = Accumulator::decode_state(&s)
-                        .unwrap_or_else(|| panic!("{kind:?} {distinct}: {s:?}"));
-                    assert_eq!(n, s.len());
-                    assert_eq!(state(&back), s, "{kind:?} {distinct} after {j}");
-                    assert_eq!(result(&back), result(&acc), "{kind:?} {distinct}");
-                    // Continue both with the rest; the decoded one sees
-                    // only values the original's set accepts.
-                    let mut orig = acc.clone();
-                    for w in &seq[j + 1..] {
-                        let mut k = Vec::new();
-                        crate::types::key::encode(w, &mut k);
-                        let new = !orig.distinct_keys().any(|x| x == k.as_slice());
-                        orig.update(w).unwrap();
-                        if !distinct || new || kind == AggKind::CountStar {
-                            back.update_deduped(w).unwrap();
+                    AggKind::Avg | AggKind::StddevSamp | AggKind::StddevPop => vec![
+                        (0..40)
+                            .map(|_| match rng.random_range(0..3) {
+                                0 => Value::Int(rng.random_range(-5..5)),
+                                1 => Value::Null,
+                                _ => Value::Float(floats[rng.random_range(0..floats.len())]),
+                            })
+                            .collect(),
+                    ],
+                    _ => vec![
+                        every_type()
+                            .into_iter()
+                            .chain(codec_edge_values())
+                            .chain((0..40).map(|_| random_value(&mut rng, 0)))
+                            .collect(),
+                    ],
+                };
+                for seq in inputs {
+                    let mut acc = Accumulator::new(kind, distinct);
+                    let empty = state(&acc);
+                    let (back, n) = Accumulator::decode_state(&empty).unwrap();
+                    assert_eq!((state(&back), n), (empty.clone(), empty.len()));
+                    for (j, v) in seq.iter().enumerate() {
+                        acc.update(v).unwrap();
+                        let s = state(&acc);
+                        let (mut back, n) = Accumulator::decode_state(&s)
+                            .unwrap_or_else(|| panic!("{kind:?} {distinct}: {s:?}"));
+                        assert_eq!(n, s.len());
+                        assert_eq!(state(&back), s, "{kind:?} {distinct} after {j}");
+                        assert_eq!(result(&back), result(&acc), "{kind:?} {distinct}");
+                        // Continue both with the rest; the decoded one sees
+                        // only values the original's set accepts.
+                        let mut orig = acc.clone();
+                        for w in &seq[j + 1..] {
+                            let mut k = Vec::new();
+                            crate::types::key::encode(w, &mut k);
+                            let new = !orig.distinct_keys().any(|x| x == k.as_slice());
+                            orig.update(w).unwrap();
+                            if !distinct || new || kind == AggKind::CountStar {
+                                back.update_deduped(w).unwrap();
+                            }
                         }
+                        assert_eq!(state(&back), state(&orig), "{kind:?} {distinct}");
+                        assert_eq!(result(&back), result(&orig), "{kind:?} {distinct}");
                     }
-                    assert_eq!(state(&back), state(&orig), "{kind:?} {distinct}");
-                    assert_eq!(result(&back), result(&orig), "{kind:?} {distinct}");
-                }
-                // Prefixes are rejected.
-                let s = state(&acc);
-                for cut in 0..s.len() {
-                    if let Some((_, n)) = Accumulator::decode_state(&s[..cut]) {
-                        panic!("{kind:?}: a prefix of {cut} bytes decoded ({n})");
+                    // Prefixes are rejected.
+                    let s = state(&acc);
+                    for cut in 0..s.len() {
+                        if let Some((_, n)) = Accumulator::decode_state(&s[..cut]) {
+                            panic!("{kind:?}: a prefix of {cut} bytes decoded ({n})");
+                        }
                     }
                 }
             }
@@ -750,81 +757,82 @@ fn a_type_error_fails_the_spilled_aggregation_alike() {
     }
 }
 
-/// rmp #89 and #90: for each spilling operator, the database's `tmp/` is
-/// empty after a success, an error (ENOSPC on a spill write: storage
-/// full), a cancellation (25N14, while spill files exist) and an abort
-/// (while the operator holds files); the accountant is back where it was.
-#[test]
-fn tmp_is_empty_after_success_error_cancellation_and_abort() {
-    let dir = graph_dir();
-    let (fault, e) = fault_engine(dir.path(), 32 << 20);
-    let mut rng = StdRng::seed_from_u64(seed());
-    let mut rows = sort_rows(&mut rng, 10_000);
-    for (i, r) in rows.iter_mut().enumerate() {
-        r.push(("g", Value::Int(i as i64 % 5_000)));
-    }
-    insert(&e, "S", &rows);
-    let base = e.accountant().used();
-    for text in [
-        "MATCH (n:S) RETURN n.v AS v, n.w AS w ORDER BY v",
-        "MATCH (n:S) RETURN n.g AS g, count(DISTINCT n.v) AS c, min(n.v) AS m",
-        "MATCH (n:S) RETURN DISTINCT n.v AS v, n.w AS w",
-    ] {
-        // Success.
-        let (r, s) = try_run_in(&e, text, quota(0));
-        assert!(r.is_ok() && s.runs > 0, "{text}: {s:?}");
-        // Error: ENOSPC on a spill write.
-        install(&e, quota(0));
-        let mut tx = e.begin(Isolation::Serializable).unwrap();
-        fault.fail_nth(
-            Kind::WriteAt,
-            fault.count(Kind::WriteAt) + 5,
-            Fault::NoSpace,
-        );
-        let err = run(text, &mut tx, &session(), &Params::new())
-            .and_then(|mut c| collect(&mut c, &mut tx))
-            .unwrap_err();
-        assert_eq!(err.status(), codes::C50N00, "{text}: {err}");
-        drop(tx);
-        assert!(
-            tmp_names(&e).is_empty(),
-            "{text}: files left after an error"
-        );
-        assert!(e.accountant().used() <= base, "{text}");
-        // Cancellation, with spill files present when it comes.
-        install(&e, quota(0));
-        let mut tx = e.begin(Isolation::Serializable).unwrap();
-        let mut c = run(text, &mut tx, &session(), &Params::new()).unwrap();
-        let storage = e.core().storage.clone();
-        let tmp = e.core().location.join(TMP);
-        let seen = Arc::new(crate::sync::atomic::AtomicUsize::new(0));
-        let saw = seen.clone();
-        let check: Check = Arc::new(move |it| {
-            let files = storage.list(&tmp).map_or(0, |l| l.len());
-            if files > 0 && it >= 4_096 {
-                saw.store(files, crate::sync::atomic::Ordering::Relaxed);
-                return Err(Error::new(codes::C25N14, "cancelled by the test"));
-            }
-            Ok(())
-        });
-        c.set_check(check);
-        let err = collect(&mut c, &mut tx).unwrap_err();
-        assert_eq!(err.status(), codes::C25N14, "{text}: {err}");
-        assert!(seen.load(crate::sync::atomic::Ordering::Relaxed) > 0);
-        drop(c);
-        drop(tx);
-        assert!(tmp_names(&e).is_empty(), "{text}: files left after cancel");
-        assert!(e.accountant().used() <= base, "{text}");
-        // Abort while the operator holds files: the first batch is out.
-        install(&e, quota(0));
-        let mut tx = e.begin(Isolation::Serializable).unwrap();
-        let mut c = run(text, &mut tx, &session(), &Params::new()).unwrap();
-        assert!(c.next_batch(&mut tx).unwrap().is_some());
-        assert!(!tmp_names(&e).is_empty(), "{text}: files held");
-        tx.abort();
-        drop(c);
-        assert!(tmp_names(&e).is_empty(), "{text}: files left after abort");
-        assert!(e.accountant().used() <= base, "{text}");
-        spied();
+lpg_test! {
+    /// rmp #89 and #90: for each spilling operator, the database's `tmp/` is
+    /// empty after a success, an error (ENOSPC on a spill write: storage
+    /// full), a cancellation (25N14, while spill files exist) and an abort
+    /// (while the operator holds files); the accountant is back where it was.
+    fn tmp_is_empty_after_success_error_cancellation_and_abort(ctx) {
+        let mut rng = ctx.stream("rows");
+        let dir = ctx.temp_dir().to_path_buf();
+        let (fault, e) = fault_engine(&dir, 32 << 20);
+        let mut rows = sort_rows(&mut rng, 10_000);
+        for (i, r) in rows.iter_mut().enumerate() {
+            r.push(("g", Value::Int(i as i64 % 5_000)));
+        }
+        insert(&e, "S", &rows);
+        let base = e.accountant().used();
+        for text in [
+            "MATCH (n:S) RETURN n.v AS v, n.w AS w ORDER BY v",
+            "MATCH (n:S) RETURN n.g AS g, count(DISTINCT n.v) AS c, min(n.v) AS m",
+            "MATCH (n:S) RETURN DISTINCT n.v AS v, n.w AS w",
+        ] {
+            // Success.
+            let (r, s) = try_run_in(&e, text, quota(0));
+            assert!(r.is_ok() && s.runs > 0, "{text}: {s:?}");
+            // Error: ENOSPC on a spill write.
+            install(&e, quota(0));
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            fault.fail_nth(
+                Kind::WriteAt,
+                fault.count(Kind::WriteAt) + 5,
+                Fault::NoSpace,
+            );
+            let err = run(text, &mut tx, &session(), &Params::new())
+                .and_then(|mut c| collect(&mut c, &mut tx))
+                .unwrap_err();
+            assert_eq!(err.status(), codes::C50N00, "{text}: {err}");
+            drop(tx);
+            assert!(
+                tmp_names(&e).is_empty(),
+                "{text}: files left after an error"
+            );
+            assert!(e.accountant().used() <= base, "{text}");
+            // Cancellation, with spill files present when it comes.
+            install(&e, quota(0));
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            let mut c = run(text, &mut tx, &session(), &Params::new()).unwrap();
+            let storage = e.core().storage.clone();
+            let tmp = e.core().location.join(TMP);
+            let seen = Arc::new(crate::sync::atomic::AtomicUsize::new(0));
+            let saw = seen.clone();
+            let check: Check = Arc::new(move |it| {
+                let files = storage.list(&tmp).map_or(0, |l| l.len());
+                if files > 0 && it >= 4_096 {
+                    saw.store(files, crate::sync::atomic::Ordering::Relaxed);
+                    return Err(Error::new(codes::C25N14, "cancelled by the test"));
+                }
+                Ok(())
+            });
+            c.set_check(check);
+            let err = collect(&mut c, &mut tx).unwrap_err();
+            assert_eq!(err.status(), codes::C25N14, "{text}: {err}");
+            assert!(seen.load(crate::sync::atomic::Ordering::Relaxed) > 0);
+            drop(c);
+            drop(tx);
+            assert!(tmp_names(&e).is_empty(), "{text}: files left after cancel");
+            assert!(e.accountant().used() <= base, "{text}");
+            // Abort while the operator holds files: the first batch is out.
+            install(&e, quota(0));
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            let mut c = run(text, &mut tx, &session(), &Params::new()).unwrap();
+            assert!(c.next_batch(&mut tx).unwrap().is_some());
+            assert!(!tmp_names(&e).is_empty(), "{text}: files held");
+            tx.abort();
+            drop(c);
+            assert!(tmp_names(&e).is_empty(), "{text}: files left after abort");
+            assert!(e.accountant().used() <= base, "{text}");
+            spied();
+        }
     }
 }

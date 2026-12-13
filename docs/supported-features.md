@@ -25,10 +25,13 @@ The crate supports the mandatory surface of GQL (ISO/IEC 39075:2024) and the opt
 | GP04 | Named procedure calls |
 | GP18 | Catalog and data statement mixing |
 | GQ01 | USE graph clause |
+| GQ10 | FOR statement: list value support |
+| GQ12 | ORDER BY and page statement: OFFSET clause |
+| GQ13 | ORDER BY and page statement: LIMIT clause |
 | GT01 | Explicit transaction commands |
 | GT03 | Use of multiple graphs in a transaction |
 | GV39 | Temporal types: date, local datetime and local time support |
 | GV40 | Temporal types: zoned datetime and zoned time support |
 | GV41 | Temporal types: duration support |
 
-The other 214 optional features of the insert are not supported. A request that uses one fails with GQLSTATUS 42001, whose cause 51N26 names the feature identifier.
+The other 211 optional features of the insert are not supported. A request that uses one fails with GQLSTATUS 42001, whose cause 51N26 names the feature identifier.

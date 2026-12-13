@@ -1,0 +1,37 @@
+/*
+ * LDBC SNB Interactive v1 interactive-complex-6 (IC6: Tag co-occurrence) in lpg GQL (rmp #110).
+ * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
+ * cypher/queries/interactive-complex-6.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
+ * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * STATUS: translated
+ * `-[:KNOWS*1..2]-(friend)` with `NOT person = friend` and the source's
+ * `WITH DISTINCT friend` (or `collect(distinct friend)`) is the set of
+ * persons one or two KNOWS hops away, each once (quantified paths, G035,
+ * G036, and NEXT, GQ20, are not supported): each `Person` is a row, kept
+ * when a one-hop or a two-hop EXISTS from the person reaches it (rmp
+ * #180). The later parts then run once per friend and need no DISTINCT,
+ * as in the source. Rejected (rmp #180, #185, measured on SF0.1 2026-12-13):
+ * expanding `(person)-[:KNOWS]->(a), (y)-[:KNOWS]->(friend)` with
+ * `y = person OR y = a` gives a friend once per path (IC9: 2.1x slower)
+ * and, since one MATCH binds different edges, misses the only friend of a
+ * person with one KNOWS neighbour.
+ * The source looks the known tag up by name and joins by its id; here the tag
+ * is matched by name in the pattern. LDBC tag names are unique (checked on
+ * every run by `ldbc_snb_tests`). Posts are counted per tag, as the
+ * source's `count(post)`.
+ * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
+ * written `-[:T]->` with its endpoints swapped (G043 is not supported);
+ * `-[:KNOWS]-` is `-[:KNOWS]->` over the reciprocal KNOWS edges of the
+ * converter; `toInteger(x.id)` is `x.id` (ids are INT64, `--id-type=INTEGER`);
+ * sort keys are result columns (GQ14).
+ */
+MATCH (person:Person {id: $personId}), (friend:Person)
+WHERE friend <> person
+  AND (EXISTS { (person)-[:KNOWS]->(friend) }
+       OR EXISTS { (person)-[:KNOWS]->(:Person)-[:KNOWS]->(friend) })
+MATCH (post:Post)-[:HAS_CREATOR]->(friend), (post)-[:HAS_TAG]->(known:Tag {name: $tagName}),
+      (post)-[:HAS_TAG]->(tag:Tag)
+WHERE tag <> known
+RETURN tag.name AS tagName, COUNT(post) AS postCount
+ORDER BY postCount DESC, tagName ASC
+LIMIT 10

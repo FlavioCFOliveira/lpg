@@ -122,6 +122,15 @@ pub(crate) const COMMON: &[Key] = &[
 /// an entry key of its own).
 pub(crate) const SEED: Key = Key::new(RANDOM_SEED, Ty::Int { min: i64::MIN }, Def::Int(0));
 
+/// `semantics`: the definition ALG-042, ALG-063 and ALG-121 compute,
+/// `GDS` (the default) or `GRAPHALYTICS`, LDBC Graphalytics' (rmp #145 to
+/// #147; `algorithm-entries.md` Entry notes).
+pub(crate) const SEMANTICS: Key = Key::new(
+    "semantics",
+    Ty::Choice(&["GDS", "GRAPHALYTICS"]),
+    Def::Str("GDS"),
+);
+
 /// The key of a node-property write mode.
 pub(crate) const WRITE: Key = Key::new(WRITE_PROPERTY, Ty::Str, Def::Required);
 
@@ -351,6 +360,14 @@ impl Config {
                 .collect(),
             _ => Vec::new(),
         }
+    }
+
+    /// Whether [`SEMANTICS`] is `GRAPHALYTICS`; false for an entry without
+    /// the key.
+    pub(crate) fn graphalytics(&self) -> bool {
+        self.values.iter().any(|(k, v)| {
+            *k == SEMANTICS.name && matches!(v, Value::String(s) if &**s == "GRAPHALYTICS")
+        })
     }
 
     /// `concurrency`.

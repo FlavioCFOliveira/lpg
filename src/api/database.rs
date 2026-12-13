@@ -203,7 +203,8 @@ impl Database {
             .map_err(|e| open_error(&e))
     }
 
-    fn wrap(engine: Engine, options: Options) -> Database {
+    /// The database of the open engine `engine`.
+    pub(crate) fn wrap(engine: Engine, options: Options) -> Database {
         let core = engine.core_arc();
         let (location, sink) = (core.location.clone(), core.sink.clone());
         drop(core);
@@ -506,7 +507,9 @@ impl DbInner {
     }
 
     /// Ends `t`: unregisters it, stops its timer and reports it.
-    pub(crate) fn end_tx(&self, t: &TxShared, committed: bool) {
+    /// `committed` is the duration of its storage commit call when it
+    /// committed, `None` when it rolled back.
+    pub(crate) fn end_tx(&self, t: &TxShared, committed: Option<Duration>) {
         if let Some(task) = t
             .timer
             .lock()
@@ -524,7 +527,18 @@ impl DbInner {
         if !removed {
             return;
         }
-        if !committed {
+        // `transaction.committed` counts user transactions only, read-only
+        // ones included, as Neo4j and Memgraph do (rmp #151); the storage
+        // commits of tokens, index builds and bulk installs are not counted.
+        // `transaction.commit_latency` has one sample per counted commit
+        // (rmp #153).
+        if let Some(latency) = committed {
+            self.sink.counter(transactions::COMMITTED, 1);
+            self.sink.histogram(
+                transactions::COMMIT_LATENCY,
+                u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX),
+            );
+        } else {
             self.sink.counter(transactions::ROLLBACKS, 1);
         }
         tracing::info!(
@@ -533,7 +547,11 @@ impl DbInner {
             principal = %t.principal,
             tx_metadata = ?t.metadata,
             "{}",
-            if committed { "commit" } else { "rollback" }
+            if committed.is_some() {
+                "commit"
+            } else {
+                "rollback"
+            }
         );
     }
 
@@ -551,11 +569,13 @@ impl DbInner {
         }
         let tx = t.take();
         let Some(tx) = tx else {
-            self.end_tx(t, false);
+            self.end_tx(t, None);
             return Err(ended());
         };
+        let started = Instant::now();
         let r = tx.commit();
-        self.end_tx(t, r.is_ok());
+        let latency = started.elapsed();
+        self.end_tx(t, r.is_ok().then_some(latency));
         r.map(drop).map_err(Error::from)
     }
 
@@ -564,7 +584,7 @@ impl DbInner {
         if let Some(tx) = t.take() {
             tx.abort();
         }
-        self.end_tx(t, false);
+        self.end_tx(t, None);
     }
 
     /// The active transactions.

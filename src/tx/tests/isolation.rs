@@ -3,7 +3,7 @@
 //! waits observed in the lock table and by pause points, never by sleeps.
 
 use super::*;
-use crate::obs::names::transactions::{COMMITTED, FAILED_COMMITS};
+use crate::obs::names::transactions::FAILED_COMMITS;
 use crate::storage::error::Error;
 use crate::sync::{Mutex, mpsc};
 use crate::tx::conflict::WriteKeys;
@@ -268,8 +268,13 @@ pub(super) fn a_failed_transaction_ran_its_operations_once() {
         after.counter(FAILED_COMMITS) - mid.counter(FAILED_COMMITS),
         1
     );
-    assert_eq!(after.counter(COMMITTED), mid.counter(COMMITTED));
-    assert_eq!(mid.counter(COMMITTED) - before.counter(COMMITTED), 1);
+    // Storage commits are counted by the WAL groups that wrote them: these
+    // engine transactions are not user transactions, which
+    // `transaction.committed` and `transaction.commit_latency` count at the
+    // API (rmp #151, #153).
+    let commits = |m: &crate::obs::recording::Metrics| m.storage_commits();
+    assert_eq!(commits(&after), commits(&mid));
+    assert_eq!(commits(&mid) - commits(&before), 1);
     assert_eq!(read(&e, t, b"m"), None);
 }
 

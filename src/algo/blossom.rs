@@ -436,8 +436,8 @@ pub(crate) fn max_weight_matching(
         s.labels = vec![Some(0); 2 * n];
         s.label_ends = vec![None; 2 * n];
         s.best_edge = vec![None; 2 * n];
-        for b in n..2 * n {
-            s.blossom_best_edges[b].clear();
+        for edges in &mut s.blossom_best_edges[n..2 * n] {
+            edges.clear();
         }
         s.allowed_edge = vec![false; m];
         s.queue.clear();

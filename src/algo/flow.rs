@@ -70,6 +70,7 @@ use std::collections::BinaryHeap;
 
 use super::config::{Def, Key, REL_WRITE, Ty, WRITE_PROPERTY};
 use super::kernels::{MinScored, NONE, id_value, node_index};
+use super::mem::Mem;
 use super::projection::{DiskProjection, Ix, with_projection};
 use super::{Entry, OutRows, Output, Run, WriteKind};
 use crate::error::Error;
@@ -181,12 +182,6 @@ impl Network {
     pub(crate) fn flow(&self, e: usize) -> f64 {
         self.res[2 * e + 1]
     }
-
-    /// The bytes a network of `n` nodes and `m` edges holds.
-    pub(crate) fn bytes(n: usize, m: usize) -> usize {
-        let arcs = 2 * (m + 2 * n);
-        arcs * (2 * size_of::<usize>() + 2 * size_of::<f64>()) + (n + 3) * size_of::<usize>()
-    }
 }
 
 /// A capacity as the flows read it: NaN and negative values are 0.
@@ -194,22 +189,47 @@ fn capacity(x: f64) -> f64 {
     if x > 0.0 { x } else { 0.0 }
 }
 
-/// The residual network of `p` (module documentation).
+/// The residual network of `p` (module documentation). Its arrays are
+/// counted first and allocated at their lengths, reserved from `mem`
+/// (rmp #174): two arcs per row entry of the projection in the run's
+/// orientation and per distinct source and target, each with a head, a
+/// residual capacity, a cost, a tail (while building) and a slot in
+/// `arcs`; the row offsets and their copy; the capacities out of and into
+/// each node; the sorted copies of the sources and targets.
+///
+/// # Errors
+///
+/// As [`Mem::grow`].
 pub(crate) fn network<I: Ix>(
     p: &DiskProjection<I>,
+    mem: &mut Mem<'_>,
     sources: &[usize],
     targets: &[usize],
     cap: Option<usize>,
     cost: Option<usize>,
-) -> Network {
+) -> Result<Network, Error> {
     let n = p.node_count();
     let (s, t) = (n, n + 1);
-    let mut head = Vec::new();
-    let mut res = Vec::new();
-    let mut costs = Vec::new();
+    let entries: usize = (0..n).map(|v| p.out_degree(v)).sum();
+    mem.grow((sources.len() + targets.len()) * size_of::<usize>() + 2 * n * size_of::<f64>())?;
+    let mut sources = sources.to_vec();
+    sources.sort_unstable();
+    sources.dedup();
+    let mut targets = targets.to_vec();
+    targets.sort_unstable();
+    targets.dedup();
+    let arcs_len = 2 * (entries + sources.len() + targets.len());
+    let nodes = n + 2;
+    mem.grow(
+        arcs_len * (3 * size_of::<usize>() + 2 * size_of::<f64>())
+            + 2 * (nodes + 1) * size_of::<usize>(),
+    )?;
+    let mut head = Vec::with_capacity(arcs_len);
+    let mut res = Vec::with_capacity(arcs_len);
+    let mut costs = Vec::with_capacity(arcs_len);
     let mut out_cap = vec![0.0f64; n];
     let mut in_cap = vec![0.0f64; n];
-    let mut tails = Vec::new();
+    let mut tails = Vec::with_capacity(arcs_len);
     for (u, oc) in out_cap.iter_mut().enumerate() {
         for (v, slot) in p.out(u) {
             let v = v.index();
@@ -232,12 +252,6 @@ pub(crate) fn network<I: Ix>(
         }
     }
     let m = head.len() / 2;
-    let mut sources = sources.to_vec();
-    sources.sort_unstable();
-    sources.dedup();
-    let mut targets = targets.to_vec();
-    targets.sort_unstable();
-    targets.dedup();
     for x in &sources {
         head.extend([*x, s]);
         res.extend([out_cap[*x], 0.0]);
@@ -250,7 +264,6 @@ pub(crate) fn network<I: Ix>(
         costs.extend([0.0, 0.0]);
         tails.extend([*x, t]);
     }
-    let nodes = n + 2;
     let mut row = vec![0usize; nodes + 1];
     for u in &tails {
         row[u + 1] += 1;
@@ -264,7 +277,7 @@ pub(crate) fn network<I: Ix>(
         arcs[fill[*u]] = a;
         fill[*u] += 1;
     }
-    Network {
+    Ok(Network {
         nodes,
         m,
         head,
@@ -272,7 +285,7 @@ pub(crate) fn network<I: Ix>(
         cost: costs,
         row,
         arcs,
-    }
+    })
 }
 
 /// The source and target node indexes of a run.
@@ -414,11 +427,10 @@ pub(crate) fn push_relabel(net: &mut Network, r: &mut Run<'_, '_>) -> Result<usi
 fn max_flow<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let (sources, targets) = ends(p, r)?;
     let n = p.node_count();
-    r.mem.grow(
-        Network::bytes(n, p.edge_count()) + (n + 2) * (2 * size_of::<usize>() + size_of::<f64>()),
-    )?;
+    r.mem
+        .grow((n + 2) * (2 * size_of::<usize>() + size_of::<f64>()))?;
     let cap = r.cfg.has("capacityProperty").then_some(0);
-    let mut net = network(p, &sources, &targets, cap, None);
+    let mut net = network(p, r.mem, &sources, &targets, cap, None)?;
     push_relabel(&mut net, r)?;
     let rows = flow_rows(p, r, &net)?;
     // The flow into the sink is the flow out of the targets.
@@ -540,14 +552,12 @@ pub(crate) fn successive_shortest_paths(
 fn min_cost_flow<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let (sources, targets) = ends(p, r)?;
     let n = p.node_count();
-    r.mem.grow(
-        Network::bytes(n, p.edge_count())
-            + (n + 2) * (2 * size_of::<usize>() + 3 * size_of::<f64>()),
-    )?;
+    r.mem
+        .grow((n + 2) * (2 * size_of::<usize>() + 3 * size_of::<f64>()))?;
     let has_cap = r.cfg.has("capacityProperty");
     let cap = has_cap.then_some(0);
     let cost = r.cfg.has("costProperty").then_some(usize::from(has_cap));
-    let mut net = network(p, &sources, &targets, cap, cost);
+    let mut net = network(p, r.mem, &sources, &targets, cap, cost)?;
     successive_shortest_paths(&mut net, r)?;
     let rows = flow_rows(p, r, &net)?;
     let mut total_flow = 0.0;

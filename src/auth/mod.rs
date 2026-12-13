@@ -366,3 +366,6 @@ fn catalog_request(
     };
     Ok((action, object, owner))
 }
+
+#[cfg(test)]
+mod tests;

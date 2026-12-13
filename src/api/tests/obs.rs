@@ -299,3 +299,112 @@ fn a_lone_single_edge_commit_writes_one_wal_frame() {
         db.close().await.unwrap();
     });
 }
+
+/// rmp #151, #153: `transaction.committed` counts user transactions only,
+/// as Neo4j and Memgraph do, and `transaction.commit_latency` has one
+/// sample per counted transaction. A user insert that also commits two
+/// internal tokens counts once; a read-only user transaction counts once;
+/// a checkpoint, an index build and a fast initial load, whose commits are
+/// internal, count none. The storage commits, counted by their WAL groups,
+/// show that the internal commits happened. Over the run, every started
+/// transaction is committed or rolled back, and the latency samples equal
+/// the committed user transactions.
+#[test]
+fn only_user_transactions_count_as_committed() {
+    current(async {
+        let d = graph_dir();
+        let (db_dir, out) = (d.path().join("db"), d.path().join("out"));
+        std::fs::create_dir(&db_dir).unwrap();
+        std::fs::create_dir(&out).unwrap();
+        let sink = Arc::new(RecordingSink::default());
+        let auth = TestAuth::new();
+        let db = create_with(&db_dir, &auth, &sink, CAP).await;
+        let s = session(&db, OWNER).await;
+        let start = sink.snapshot();
+        // The user commits, their latency samples and the storage commits
+        // since `before`.
+        let counts = |before: &crate::obs::recording::Metrics| {
+            let m = sink.snapshot().since(before);
+            (
+                m.counter(transactions::COMMITTED),
+                m.samples(transactions::COMMIT_LATENCY).len() as u64,
+                m.storage_commits(),
+            )
+        };
+        // The label token `Fresh` and the property key token `v` are each
+        // committed by an internal batch (TS-17 Tokens), then the insert.
+        let before = sink.snapshot();
+        rows(&s, "INSERT (:Fresh {v: 1})").await;
+        assert_eq!(counts(&before), (1, 1, 3), "a user insert with new tokens");
+        // A read-only commit writes nothing (TS-16 step 1) and still counts.
+        let before = sink.snapshot();
+        assert_eq!(int(&s, "MATCH (n:Fresh) RETURN count(*) AS c").await, 1);
+        assert_eq!(counts(&before), (1, 1, 0), "a read-only user transaction");
+        // A checkpoint is no user transaction.
+        let before = sink.snapshot();
+        db.inner.engine_handle().unwrap().checkpoint().unwrap();
+        let (user, latency, _) = counts(&before);
+        assert_eq!((user, latency), (0, 0), "a checkpoint");
+        // An index build: its token, catalog, build and install commits.
+        let before = sink.snapshot();
+        s.create_index(
+            "/public/lpg",
+            IndexKind::Range,
+            Entity::Node,
+            "Fresh",
+            &["w"],
+        )
+        .await
+        .unwrap();
+        wait_builds(&db);
+        let (user, latency, storage) = counts(&before);
+        assert_eq!((user, latency), (0, 0), "an index build");
+        assert!(storage > 0, "the index build committed nothing");
+        // A fast initial load: its bulk-build page runs, install and
+        // release commits.
+        s.export(
+            crate::ExportScope::Graph("/public/lpg".into()),
+            crate::Format::JsonLines,
+            &out,
+            &["g.jsonl"],
+        )
+        .await
+        .unwrap();
+        rows(&s, "CREATE GRAPH /public/g2 ANY").await;
+        let mut req = crate::ImportRequest::new(
+            crate::Format::JsonLines,
+            crate::ImportTarget::Graph("/public/g2".into()),
+            &out,
+            "g.jsonl",
+            "rep",
+        );
+        req.mode = crate::ImportMode::FastLoad;
+        let before = sink.snapshot();
+        let summary = s.import(req).await.unwrap();
+        assert_eq!(summary.nodes, 1);
+        let (user, latency, storage) = counts(&before);
+        assert_eq!((user, latency), (0, 0), "a fast initial load");
+        assert!(storage > 0, "the fast initial load committed nothing");
+        assert_eq!(
+            int(&s, "USE /public/g2 MATCH (n:Fresh) RETURN count(n) AS c").await,
+            1
+        );
+        let m = sink.snapshot().since(&start);
+        assert_eq!(
+            m.counter(transactions::STARTED),
+            m.counter(transactions::COMMITTED) + m.counter(transactions::ROLLBACKS),
+            "{m}"
+        );
+        // The insert, the read, `CREATE GRAPH` and the last count; `export`
+        // reads through its own snapshot, outside the API transactions.
+        let committed = m.counter(transactions::COMMITTED);
+        assert!(committed >= 4, "{m}");
+        assert_eq!(
+            m.samples(transactions::COMMIT_LATENCY).len() as u64,
+            committed,
+            "{m}"
+        );
+        drop(s);
+        db.close().await.unwrap();
+    });
+}

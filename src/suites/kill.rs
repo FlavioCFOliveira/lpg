@@ -79,7 +79,7 @@ use std::io::{BufRead, BufReader, Write as _};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use rand::rngs::StdRng;
+use rand::rngs::ChaCha8Rng;
 use rand::{RngExt, SeedableRng};
 
 use super::suite_dirs;
@@ -87,8 +87,8 @@ use crate::obs::recording::RecordingSink;
 use crate::storage::btree::{Tree, Write};
 use crate::storage::engine::{CONTROL, Engine};
 use crate::storage::{FsStorage, Storage};
-use crate::test_support::child;
-use crate::test_support::seed;
+use crate::test_support::random::stream_seed;
+use crate::test_support::{child, lpg_test};
 use crate::tx::Isolation;
 use crate::tx::commit::Ids;
 
@@ -842,31 +842,33 @@ fn check_transactions(e: &Engine, iter: u64, txs: &Printed, drops: &[u64]) {
     );
 }
 
-/// rmp #21: a process killed with SIGKILL during a commit workload reopens
-/// with every commit that returned, on ext4 and XFS (NFR-PLAT-004).
-#[test]
-fn kill_and_reopen() {
-    if child::role().as_deref() == Some("work") {
-        work();
-        return;
+lpg_test! {
+    /// rmp #21: a process killed with SIGKILL during a commit workload reopens
+    /// with every commit that returned, on ext4 and XFS (NFR-PLAT-004).
+    fn kill_and_reopen(ctx) {
+        if child::role().as_deref() == Some("work") {
+            work();
+            return;
+        }
+        let (dirs, full) = suite_dirs();
+        let iterations = if full { 200 } else { 3 };
+        // Each directory has its own database, backups, children and figures;
+        // the iterations inside one directory chain its database and stay in
+        // order.
+        let run = ctx.run_seed;
+        super::each_dir(&dirs, |fs, base| kill_dir(fs, base, iterations, full, run));
     }
-    let (dirs, full) = suite_dirs();
-    let iterations = if full { 200 } else { 3 };
-    // Each directory has its own database, backups, children and figures;
-    // the iterations inside one directory chain its database and stay in
-    // order.
-    super::each_dir(&dirs, |fs, base| kill_dir(fs, base, iterations, full));
 }
 
 /// The 200 kill-and-reopen iterations of [`kill_and_reopen`] in one suite
 /// directory (3 in a sample run), with their figures and, in a full run,
-/// the counts the run requires.
-fn kill_dir(fs: &str, base: &Path, iterations: u64, full: bool) {
+/// the counts the run requires. Its delays draw from the stream
+/// `kill-<fs>` of the test's run seed `run` (TS-30 Seed chain).
+fn kill_dir(fs: &str, base: &Path, iterations: u64, full: bool, run: u64) {
     let started = Instant::now();
     let dir = tempfile::tempdir_in(base).unwrap();
     let backups = tempfile::tempdir_in(base).unwrap();
-    let sd = seed();
-    let mut rng = StdRng::seed_from_u64(sd);
+    let mut rng = ChaCha8Rng::seed_from_u64(stream_seed(run, &format!("kill-{fs}")));
     let mut printed = BTreeMap::new();
     let mut tree = None;
     let mut fig = Figures::default();

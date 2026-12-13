@@ -7,13 +7,18 @@
 //! U+001F, U+FFFE, U+FFFF, `\r`, named and offset-only zoned values, both
 //! durations, the four SRIDs, nested lists and records. Each domain is
 //! small, so that equal and adjacent values are frequent, as the key-order
-//! tests need. Seeds come from [`super::seed`] (`LPG_SEED`).
+//! tests need.
+//!
+//! Moved to `src/test_support/gen/` by rmp #103 with its coverage
+//! unchanged; every generator now draws from `ChaCha8Rng`, the portable
+//! generator of the seed chain (TS-30 Generator), instead of rand's
+//! standard generator, whose algorithm may change.
 
 use jiff::Zoned;
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::{Offset, TimeZone};
 use rand::RngExt;
-use rand::rngs::StdRng;
+use rand::rngs::ChaCha8Rng;
 
 use crate::sync::Arc;
 use crate::types::{DayToSecond, Point, Srid, Value, ZonedDateTime, ZonedTime};
@@ -37,11 +42,11 @@ pub(crate) fn point(srid: Srid, c: &[f64]) -> Value {
     Value::Point(Box::new(Point::new(srid, c).unwrap()))
 }
 
-fn small(rng: &mut StdRng) -> i64 {
+fn small(rng: &mut ChaCha8Rng) -> i64 {
     rng.random_range(-3i64..=3)
 }
 
-fn int(rng: &mut StdRng) -> i64 {
+fn int(rng: &mut ChaCha8Rng) -> i64 {
     match rng.random_range(0..6) {
         0 => small(rng),
         1 => [i64::MIN, i64::MAX, i64::MIN + 1, i64::MAX - 1][rng.random_range(0..4)],
@@ -52,7 +57,7 @@ fn int(rng: &mut StdRng) -> i64 {
     }
 }
 
-fn float(rng: &mut StdRng) -> f64 {
+fn float(rng: &mut ChaCha8Rng) -> f64 {
     match rng.random_range(0..9) {
         0 => small(rng) as f64,
         1 => small(rng) as f64 + 0.5,
@@ -70,7 +75,7 @@ fn float(rng: &mut StdRng) -> f64 {
     }
 }
 
-fn string(rng: &mut StdRng) -> Value {
+fn string(rng: &mut ChaCha8Rng) -> Value {
     match rng.random_range(0..3) {
         0 => {
             // One control character, U+0000 to U+001F.
@@ -86,13 +91,13 @@ fn string(rng: &mut StdRng) -> Value {
     }
 }
 
-fn bytes(rng: &mut StdRng) -> Value {
+fn bytes(rng: &mut ChaCha8Rng) -> Value {
     Value::Bytes(Arc::from(
         [&b""[..], b"\0", b"\0\0", b"\x01", b"\xff", b"a\0"][rng.random_range(0..6)],
     ))
 }
 
-fn date(rng: &mut StdRng) -> Value {
+fn date(rng: &mut ChaCha8Rng) -> Value {
     Value::Date(
         Date::new(
             rng.random_range(-2..=2) * 3000 + 2000,
@@ -103,25 +108,25 @@ fn date(rng: &mut StdRng) -> Value {
     )
 }
 
-fn local_time(rng: &mut StdRng) -> Value {
+fn local_time(rng: &mut ChaCha8Rng) -> Value {
     Value::LocalTime(Time::new(rng.random_range(0..3), 0, 0, rng.random_range(0..2)).unwrap())
 }
 
-fn local_date_time(rng: &mut StdRng) -> Value {
+fn local_date_time(rng: &mut ChaCha8Rng) -> Value {
     Value::LocalDateTime(DateTime::from_parts(
         Date::new(2026, 1, rng.random_range(1..=2)).unwrap(),
         Time::new(rng.random_range(0..2), 0, 0, rng.random_range(0..2)).unwrap(),
     ))
 }
 
-fn zoned_time(rng: &mut StdRng) -> Value {
+fn zoned_time(rng: &mut ChaCha8Rng) -> Value {
     Value::ZonedTime(ZonedTime {
         time: Time::new(rng.random_range(0..3), 0, 0, 0).unwrap(),
         offset: rng.random_range(-1..=1) * 3600 + [0, 1][rng.random_range(0..2)],
     })
 }
 
-fn zoned_date_time(rng: &mut StdRng) -> Value {
+fn zoned_date_time(rng: &mut ChaCha8Rng) -> Value {
     // Instants with and without a fractional second on both sides of the
     // Unix epoch: jiff gives the fraction the instant's sign.
     let near_epoch = [
@@ -143,15 +148,15 @@ fn zoned_date_time(rng: &mut StdRng) -> Value {
     }
 }
 
-fn year_to_month(rng: &mut StdRng) -> Value {
+fn year_to_month(rng: &mut ChaCha8Rng) -> Value {
     Value::YearToMonth(small(rng) * [1, 13][rng.random_range(0..2)])
 }
 
-fn day_to_second(rng: &mut StdRng) -> Value {
+fn day_to_second(rng: &mut ChaCha8Rng) -> Value {
     Value::DayToSecond(DayToSecond::new(small(rng) * 1_314_873, small(rng) * 500_000_000).unwrap())
 }
 
-fn point_value(rng: &mut StdRng) -> Value {
+fn point_value(rng: &mut ChaCha8Rng) -> Value {
     let srid = [
         Srid::Cartesian2D,
         Srid::Wgs84_2D,
@@ -167,7 +172,7 @@ fn point_value(rng: &mut StdRng) -> Value {
 /// A random value of every runtime type, of a small domain per group, so
 /// that equal and adjacent values are frequent; lists and records nest
 /// below `depth` 2.
-pub(crate) fn random_value(rng: &mut StdRng, depth: u32) -> Value {
+pub(crate) fn random_value(rng: &mut ChaCha8Rng, depth: u32) -> Value {
     let pick = rng.random_range(0..if depth > 1 { 17 } else { 20 });
     match pick {
         0 => Value::Null,
@@ -227,7 +232,7 @@ pub(crate) const PROPERTY_KINDS: usize = 15;
 /// instants, both durations, a point, a non-empty list of one scalar kind
 /// (the kind drawn per value, so lists of one property may differ in
 /// element type), or the empty list.
-pub(crate) fn property_value(rng: &mut StdRng, kind: usize) -> Value {
+pub(crate) fn property_value(rng: &mut ChaCha8Rng, kind: usize) -> Value {
     match kind {
         0 => Value::Bool(rng.random()),
         1 => Value::Int(int(rng)),
@@ -258,7 +263,7 @@ pub(crate) fn property_value(rng: &mut StdRng, kind: usize) -> Value {
 
 /// A property value of a kind drawn per call: a property whose values
 /// come from it is mixed-type.
-pub(crate) fn mixed_property_value(rng: &mut StdRng) -> Value {
+pub(crate) fn mixed_property_value(rng: &mut ChaCha8Rng) -> Value {
     let k = rng.random_range(0..PROPERTY_KINDS);
     property_value(rng, k)
 }
@@ -276,7 +281,7 @@ mod tests {
     #[test]
     fn the_generator_covers_every_type_and_is_deterministic() {
         let run = |seed: u64| -> Vec<Value> {
-            let mut rng = StdRng::seed_from_u64(seed);
+            let mut rng = ChaCha8Rng::seed_from_u64(seed);
             (0..10_000).map(|_| random_value(&mut rng, 0)).collect()
         };
         let a = run(1);
@@ -306,7 +311,7 @@ mod tests {
         }
         assert_eq!(kinds.len(), 19, "{kinds:?}");
         assert!(nan && inf && ninf && nzero);
-        let mut rng = StdRng::seed_from_u64(1);
+        let mut rng = ChaCha8Rng::seed_from_u64(1);
         let mixed: Vec<Value> = (0..10).map(|_| mixed_property_value(&mut rng)).collect();
         assert!(mixed.iter().all(is_property_value));
         let types: std::collections::BTreeSet<String> =

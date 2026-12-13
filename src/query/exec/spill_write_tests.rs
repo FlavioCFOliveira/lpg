@@ -20,6 +20,7 @@ use crate::query::graph_type::GraphType;
 use crate::storage::engine::Engine;
 use crate::storage::spill::TMP;
 use crate::sync::Arc;
+use crate::test_support::lpg_test;
 use crate::tx::Isolation;
 use crate::tx::tests::db_with_cap;
 use crate::types::{Value, record};
@@ -549,31 +550,31 @@ fn written_elements_are_charged_and_checked_in_write_order() {
     drop(tx);
 }
 
-/// [`SEEN_ENTRY`] covers the heap a `BTreeSet<(u8, u64)>` takes per key,
-/// for keys inserted in increasing, decreasing and random order
-/// (allocation counter).
-#[test]
-fn seen_entry_covers_the_set_heap() {
-    use rand::rngs::StdRng;
-    use rand::{RngExt, SeedableRng};
-    let mut rng = StdRng::seed_from_u64(crate::test_support::seed());
-    for n in [1_000u64, 100_000] {
-        let random: Vec<u64> = (0..n).map(|_| rng.random()).collect();
-        for (what, keys) in [
-            ("increasing", (0..n).collect::<Vec<_>>()),
-            ("decreasing", (0..n).rev().collect()),
-            ("random", random),
-        ] {
-            let mut set = std::collections::BTreeSet::new();
-            let info = allocation_counter::measure(|| {
-                for &k in &keys {
-                    set.insert(((k % 2) as u8, k));
-                }
-            });
-            let per = info.bytes_current as f64 / set.len() as f64;
-            println!("{what} {n}: {per:.1} B per key");
-            assert!(per <= SEEN_ENTRY as f64, "{what} {n}: {per} B per key");
-            drop(set);
+lpg_test! {
+    /// [`SEEN_ENTRY`] covers the heap a `BTreeSet<(u8, u64)>` takes per key,
+    /// for keys inserted in increasing, decreasing and random order
+    /// (allocation counter).
+    fn seen_entry_covers_the_set_heap(ctx) {
+        use rand::RngExt;
+        let rng = ctx.rng();
+        for n in [1_000u64, 100_000] {
+            let random: Vec<u64> = (0..n).map(|_| rng.random()).collect();
+            for (what, keys) in [
+                ("increasing", (0..n).collect::<Vec<_>>()),
+                ("decreasing", (0..n).rev().collect()),
+                ("random", random),
+            ] {
+                let mut set = std::collections::BTreeSet::new();
+                let info = allocation_counter::measure(|| {
+                    for &k in &keys {
+                        set.insert(((k % 2) as u8, k));
+                    }
+                });
+                let per = info.bytes_current as f64 / set.len() as f64;
+                println!("{what} {n}: {per:.1} B per key");
+                assert!(per <= SEEN_ENTRY as f64, "{what} {n}: {per} B per key");
+                drop(set);
+            }
         }
     }
 }

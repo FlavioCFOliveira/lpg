@@ -44,6 +44,14 @@
 //!
 //! [TS-20]: ../../../../docs/technical-spec/query-engine.md
 
+#[cfg(test)]
+pub(crate) mod asserting;
+#[cfg(test)]
+mod element_cache_tests;
+#[cfg(test)]
+mod for_tests;
+#[cfg(test)]
+mod limit_tests;
 mod ops;
 pub(crate) mod profile;
 #[cfg(test)]
@@ -220,6 +228,189 @@ pub(crate) struct State {
     pub(crate) peak_memory: u64,
     /// PROFILE's statistics, by operator, when profiling.
     pub(crate) profile: Option<profile::Profiler>,
+    /// The decoded records of the elements read last, for a statement
+    /// that cannot write (rmp #168); `None` for any other.
+    pub(crate) elements: Option<ElementCache>,
+}
+
+/// The decoded record of an element, or its absence from every graph of
+/// the statement.
+#[derive(Debug)]
+enum ElementRecord {
+    Node(crate::storage::graph::NodeRecord),
+    Edge(crate::storage::graph::EdgeRecord),
+    Missing,
+}
+
+/// The decoded records of the elements a read statement read last
+/// (rmp #168, #181).
+///
+/// An expression reads an element's properties one at a time, and each
+/// read fetched and decoded the whole record again: a row of IC9 read
+/// each message's record five times and each friend's three times. The
+/// cache keeps the decoded record of the elements read last, so a row
+/// reads each element once, as PostgreSQL deforms a tuple once into its
+/// slot and serves each attribute from it (R-PG @ `71e406c`
+/// `src/include/executor/tuptable.h` `slot_getattr`, `tts_nvalid`), and
+/// Memgraph serves properties from the vertex it holds (R-MG @ `dd8267b`
+/// `src/storage/v2/vertex_accessor.cpp` `GetProperty`).
+///
+/// **Size: the working set of a batch** (rmp #181). Operators pass
+/// batches of up to [`BATCH`] rows, so consecutive operators on the same
+/// elements (a label filter, a property filter and a projection after an
+/// expansion) each read every element of the batch before the next one
+/// starts. A cache smaller than a batch's elements (the 8 records of
+/// rmp #168) misses on each of them, and each operator read the record
+/// again: 3 reads per message in IC9. The cache keeps up to
+/// [`ElementCache::SIZE`] records, first in first out, which holds the
+/// elements of a batch of rows of up to four elements each. PostgreSQL
+/// and DuckDB carry the decoded values with the row instead (a slot per
+/// plan node; a vector per column); that changes every operator, while
+/// this keeps the operators and the [`super::expr::Env`] reads as they
+/// are.
+///
+/// **Memory.** Every record kept is charged to a [`Workspace`] of the
+/// statement (TS-20 Memory: the transaction's memory limit and the
+/// cap), in [`CHUNK`]s up to the operator quota; when the workspace
+/// cannot grow, the oldest records are dropped to make room, and a
+/// record is not kept when nothing is left to drop. A record larger
+/// than [`ElementCache::MAX_RECORD_BYTES`] is never kept. A refusal never
+/// fails the statement: a record not kept is read again, as without the
+/// cache.
+///
+/// It holds records only for a statement that cannot write (a read
+/// statement, [`StatementKind::Read`]): the snapshot and the
+/// transaction's own changes do not move while it runs, so a cached
+/// record is the one a new read would return.
+#[derive(Debug, Default)]
+pub(crate) struct ElementCache {
+    /// The records and the bytes charged for each, by `(is a node,
+    /// identifier)`.
+    map: std::collections::HashMap<(bool, u64), (ElementRecord, u64), IdHash>,
+    /// The keys of `map`, oldest first.
+    order: std::collections::VecDeque<(bool, u64)>,
+    /// The memory charged for the records kept.
+    ws: Workspace,
+}
+
+/// The hasher of [`ElementCache`]: FxHash's multiply-rotate step
+/// (rustc-hash 1.1.0 `src/lib.rs` `FxHasher::add_to_hash`, MIT or
+/// Apache-2.0, as rustc used it) over
+/// the key's words. The keys are element identifiers the engine assigns,
+/// not values a client chooses, and the map holds at most
+/// [`ElementCache::SIZE`] entries, so a collision-heavy key set costs at
+/// most a bounded scan; SipHash's per-key cost was measured at 2-3 % of
+/// an SNB IC5 replay whose records are each read once (rmp #181).
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct IdHasher(u64);
+
+impl std::hash::Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    fn write_u8(&mut self, i: u8) {
+        self.write_u64(u64::from(i));
+    }
+
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+/// The hasher builder of [`ElementCache`].
+type IdHash = std::hash::BuildHasherDefault<IdHasher>;
+
+impl ElementCache {
+    /// The most records kept: four per row of a batch (module
+    /// documentation of [`ElementCache`]).
+    pub(crate) const SIZE: usize = 4 * BATCH;
+
+    /// The largest record kept, in the bytes [`value_bytes`] counts.
+    pub(crate) const MAX_RECORD_BYTES: usize = 4 << 10;
+
+    /// The bytes charged for one entry besides its record: its share of
+    /// the map's buckets (at most 16/7 slots of key, record and control
+    /// byte: 81 bytes each on x86-64) and of the queue (at most two keys
+    /// of 16 bytes); checked by `the_cache_is_bounded_and_charged`.
+    const ENTRY_BYTES: usize = 224;
+
+    /// The bytes `rec` holds.
+    fn record_bytes(rec: &ElementRecord) -> usize {
+        let props = |p: &[(u64, Value)]| p.iter().map(|(_, v)| 8 + value_bytes(v)).sum::<usize>();
+        match rec {
+            ElementRecord::Node((labels, p)) => 8 * labels.len() + props(p),
+            ElementRecord::Edge(e) => 24 + props(&e.props),
+            ElementRecord::Missing => 0,
+        }
+    }
+
+    /// The record of an element, if kept.
+    fn get(&self, node: bool, id: u64) -> Option<&ElementRecord> {
+        self.map.get(&(node, id)).map(|(r, _)| r)
+    }
+
+    /// The number of records kept.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// The bytes the workspace holds reserved (tests).
+    #[cfg(test)]
+    pub(crate) fn reserved(&self) -> u64 {
+        self.ws.reserved()
+    }
+
+    /// Drops the oldest record and gives its bytes back; `false` when the
+    /// cache is empty.
+    fn evict(&mut self) -> bool {
+        let Some(key) = self.order.pop_front() else {
+            return false;
+        };
+        if let Some((_, bytes)) = self.map.remove(&key) {
+            self.ws.give_back(bytes);
+        }
+        true
+    }
+
+    /// Keeps `rec`, charging it to the workspace (type documentation).
+    ///
+    /// # Errors
+    ///
+    /// Errors of the pool other than a refusal ([`Workspace::try_grow`]).
+    fn insert(
+        &mut self,
+        cx: &mut Cx<'_>,
+        node: bool,
+        id: u64,
+        rec: ElementRecord,
+    ) -> Result<(), Error> {
+        let size = Self::record_bytes(&rec);
+        // A record is inserted only after a miss, so the key is new.
+        debug_assert!(!self.map.contains_key(&(node, id)));
+        if size > Self::MAX_RECORD_BYTES {
+            return Ok(());
+        }
+        if self.map.len() >= Self::SIZE {
+            self.evict();
+        }
+        let bytes = (size + Self::ENTRY_BYTES) as u64;
+        while !self.ws.try_grow(cx, bytes)? {
+            if !self.evict() {
+                return Ok(());
+            }
+        }
+        self.map.insert((node, id), (rec, bytes));
+        self.order.push_back((node, id));
+        Ok(())
+    }
 }
 
 impl State {
@@ -291,16 +482,20 @@ impl Held {
     /// Records `bytes` more held, reserving when the reservation no longer
     /// covers them.
     ///
+    /// A refusal of the pool first merges the transaction's read
+    /// intervals (rmp #156, [`crate::tx::Transaction::reserve_merging_reads`]):
+    /// rows held here have no spill to fall back on.
+    ///
     /// # Errors
     ///
-    /// 51N72 when the memory cap refuses the reservation.
+    /// 51N72 when the memory cap refuses the reservation after the merges.
     pub(crate) fn grow(&mut self, cx: &mut Cx<'_>, bytes: u64) -> Result<(), Error> {
         self.used += bytes;
         let have = self.res.as_ref().map_or(0, Reservation::bytes);
         if self.used > have {
             let need = (self.used - have).max(CHUNK);
             cx.tx.check_memory(need)?;
-            let r = cx.tx.engine().core().pool.reserve(need)?;
+            let r = cx.tx.reserve_merging_reads(need)?;
             let c = self
                 .counted
                 .get_or_insert_with(|| cx.tx.operator_bytes.clone());
@@ -438,10 +633,23 @@ impl Workspace {
     }
 
     /// Reserves `need` more: first against the transaction's memory limit,
-    /// then from the pool, which evicts before it refuses.
-    fn reserve(&mut self, cx: &mut Cx<'_>, need: u64) -> Result<(), StorageError> {
+    /// then from the pool, which evicts before it refuses. With
+    /// `merge_reads`, a refusal first merges the transaction's read
+    /// intervals and tries again (rmp #156): [`Workspace::must_grow`] has no
+    /// spill to fall back on, while [`Workspace::try_grow`] spills instead,
+    /// which keeps the read set exact.
+    fn reserve(
+        &mut self,
+        cx: &mut Cx<'_>,
+        need: u64,
+        merge_reads: bool,
+    ) -> Result<(), StorageError> {
         cx.tx.check_memory(need)?;
-        let r = cx.tx.engine().core().pool.reserve(need)?;
+        let r = if merge_reads {
+            cx.tx.reserve_merging_reads(need)?
+        } else {
+            cx.tx.engine().core().pool.reserve(need)?
+        };
         let c = self
             .counted
             .get_or_insert_with(|| cx.tx.operator_bytes.clone());
@@ -479,7 +687,7 @@ impl Workspace {
             return Ok(false);
         }
         let need = (want - have).max(CHUNK).min(quota - have);
-        match self.reserve(cx, need) {
+        match self.reserve(cx, need, false) {
             Ok(()) => {
                 self.used = want;
                 Ok(true)
@@ -497,7 +705,8 @@ impl Workspace {
     /// # Errors
     ///
     /// 51N73 when the transaction's memory limit refuses, 51N72 when the
-    /// cap refuses (FR-LIM-001); as [`Workspace::try_grow`].
+    /// cap refuses after the transaction's read intervals were merged (rmp
+    /// #156; FR-LIM-001); as [`Workspace::try_grow`].
     pub(crate) fn must_grow(&mut self, cx: &mut Cx<'_>, bytes: u64) -> Result<(), Error> {
         let want = self
             .used
@@ -506,10 +715,17 @@ impl Workspace {
         let target = want.max(MIN_WORKSPACE);
         let have = self.reserved();
         if target > have {
-            self.reserve(cx, target - have)?;
+            self.reserve(cx, target - have, true)?;
         }
         self.used = want;
         Ok(())
+    }
+
+    /// Takes back `bytes` granted earlier, keeping the reservation: an
+    /// operator that freed rows makes room for others (the bounded heap of
+    /// `Top`, rmp #164).
+    pub(crate) fn give_back(&mut self, bytes: u64) {
+        self.used = self.used.saturating_sub(bytes);
     }
 
     /// The workspace as the budget of a spill primitive, with the
@@ -565,50 +781,27 @@ impl Env for Cx<'_> {
     }
 
     fn property(&mut self, element: &Value, key: u64) -> Result<Value, Error> {
-        for g in self.st.graphs.clone() {
-            match *element {
-                Value::Node(id) => {
-                    if let Some((_, props)) = self.tx.node(&g, id)? {
-                        return Ok(props
-                            .into_iter()
-                            .find(|(k, _)| *k == key)
-                            .map_or(Value::Null, |(_, v)| v));
-                    }
-                }
-                Value::Edge(id) => {
-                    if let Some(e) = self.tx.edge(&g, id)? {
-                        return Ok(e
-                            .props
-                            .into_iter()
-                            .find(|(k, _)| *k == key)
-                            .map_or(Value::Null, |(_, v)| v));
-                    }
-                }
-                _ => {}
-            }
-        }
+        let find = |props: &[(u64, Value)]| {
+            props
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map_or(Value::Null, |(_, v)| v.clone())
+        };
         // An element no graph of the statement holds (deleted by another
         // statement of the transaction): its properties read as NULL.
-        Ok(Value::Null)
+        self.with_record(element, |r| match r {
+            ElementRecord::Node((_, props)) => find(props),
+            ElementRecord::Edge(e) => find(&e.props),
+            ElementRecord::Missing => Value::Null,
+        })
     }
 
     fn tokens(&mut self, element: &Value) -> Result<Vec<u64>, Error> {
-        for g in self.st.graphs.clone() {
-            match *element {
-                Value::Node(id) => {
-                    if let Some((labels, _)) = self.tx.node(&g, id)? {
-                        return Ok(labels);
-                    }
-                }
-                Value::Edge(id) => {
-                    if let Some(e) = self.tx.edge(&g, id)? {
-                        return Ok(vec![e.ty]);
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(Vec::new())
+        self.with_record(element, |r| match r {
+            ElementRecord::Node((labels, _)) => labels.clone(),
+            ElementRecord::Edge(e) => vec![e.ty],
+            ElementRecord::Missing => Vec::new(),
+        })
     }
 
     fn exists(&mut self, sub: usize, row: &[Value]) -> Result<bool, Error> {
@@ -627,6 +820,9 @@ impl Env for Cx<'_> {
         };
         self.st.args.pop();
         self.st.subs[sub] = Some(op);
+        if let (Some(p), Ok(found)) = (&mut self.st.profile, &r) {
+            p.evaluated(sub, *found);
+        }
         r
     }
 
@@ -640,6 +836,49 @@ impl Env for Cx<'_> {
 
     fn token(&self, kind: crate::catalog::TokenKind, name: &str) -> Option<u64> {
         self.tx.engine().token_id(kind, name)
+    }
+}
+
+impl Cx<'_> {
+    /// Reads the record of `element` from the first graph of the statement
+    /// that holds it and applies `f` to it; through the element cache when
+    /// the statement has one. A value that is not an element is
+    /// [`ElementRecord::Missing`].
+    fn with_record<R>(
+        &mut self,
+        element: &Value,
+        f: impl FnOnce(&ElementRecord) -> R,
+    ) -> Result<R, Error> {
+        let (node, id) = match *element {
+            Value::Node(id) => (true, id),
+            Value::Edge(id) => (false, id),
+            _ => return Ok(f(&ElementRecord::Missing)),
+        };
+        if let Some(rec) = self.st.elements.as_ref().and_then(|c| c.get(node, id)) {
+            return Ok(f(rec));
+        }
+        let mut rec = ElementRecord::Missing;
+        for i in 0..self.st.graphs.len() {
+            let g = &self.st.graphs[i];
+            if node {
+                if let Some(n) = self.tx.node(g, id)? {
+                    rec = ElementRecord::Node(n);
+                    break;
+                }
+            } else if let Some(e) = self.tx.edge(g, id)? {
+                rec = ElementRecord::Edge(e);
+                break;
+            }
+        }
+        let out = f(&rec);
+        // Taken out of the state while it charges the workspace, which
+        // needs the whole context.
+        if let Some(mut c) = self.st.elements.take() {
+            let r = c.insert(self, node, id, rec);
+            self.st.elements = Some(c);
+            r?;
+        }
+        Ok(out)
     }
 }
 
@@ -797,9 +1036,33 @@ impl Cursor {
     /// The profiled plan, once the statement is done (PROFILE only).
     pub(crate) fn profile(&self) -> Option<Description> {
         let p = self.st.profile.as_ref()?;
-        let mut d = self.plan.describe();
-        p.annotate(&mut d);
-        Some(d)
+        Some(self.plan.describe_measured(Some(p.measured())))
+    }
+
+    /// The plan descriptions of the statement's `EXISTS` subplans with
+    /// their measured counters, by index (tests); PROFILE only.
+    #[cfg(test)]
+    pub(crate) fn sub_profiles(&self) -> Option<Vec<Description>> {
+        fn walk(d: &Description, out: &mut Vec<(String, Description)>) {
+            for c in &d.children {
+                if c.name == plan::SUBPLAN
+                    && let Some(root) = c.children.first()
+                {
+                    out.push((c.details.clone(), root.clone()));
+                }
+                walk(c, out);
+            }
+        }
+        let mut subs = Vec::new();
+        walk(&self.profile()?, &mut subs);
+        subs.sort_by_key(|(details, _)| {
+            details
+                .trim_start_matches("Exists(")
+                .trim_end_matches(')')
+                .parse::<usize>()
+                .unwrap_or(usize::MAX)
+        });
+        Some(subs.into_iter().map(|(_, d)| d).collect())
     }
 
     /// The highest number of operators running at once (NFR-PERF-007);
@@ -915,6 +1178,22 @@ fn start(
     start_prepared(p, tx, session, profiling)
 }
 
+/// Whether the operators of a statement of `tx` are wrapped in
+/// `AssertingOperator`s (tests: the engine's switch, [`asserting`]).
+#[cfg(test)]
+fn asserting_ops(tx: &Transaction) -> bool {
+    tx.engine()
+        .core()
+        .asserting_ops
+        .load(crate::sync::atomic::Ordering::Relaxed)
+}
+
+/// Outside tests no operator is wrapped.
+#[cfg(not(test))]
+fn asserting_ops(_: &Transaction) -> bool {
+    false
+}
+
 /// The cursor of the prepared statement `p`.
 fn start_prepared(
     p: Prepared,
@@ -929,12 +1208,13 @@ fn start_prepared(
         graph_types.push(graph_type_of(tx, g)?);
     }
     let mut profiler = profiling.then(profile::Profiler::default);
-    let root = ops::build(&p.plan.root, &mut profiler);
+    let asserting = asserting_ops(tx);
+    let root = ops::build(&p.plan.root, &mut profiler, asserting);
     let subs = p
         .plan
         .subs
         .iter()
-        .map(|s| Some(ops::build(s, &mut profiler)))
+        .map(|s| Some(ops::build(s, &mut profiler, asserting)))
         .collect();
     let st = State {
         width: p.plan.width,
@@ -952,6 +1232,7 @@ fn start_prepared(
         counters: Counters::default(),
         peak_memory: 0,
         profile: profiler,
+        elements: (p.kind == StatementKind::Read && !p.catalog).then(ElementCache::default),
     };
     Ok(Cursor {
         root,

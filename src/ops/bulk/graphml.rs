@@ -159,12 +159,12 @@ fn labels_text(labels: &[String]) -> String {
 
 /// Writes a GraphML document: its keys, then nodes and edges.
 pub(crate) struct GraphWriter<'w> {
-    w: &'w mut Writer,
+    w: &'w mut dyn Write,
     node_keys: BTreeMap<String, (String, KeyKind)>,
     edge_keys: BTreeMap<String, (String, KeyKind)>,
 }
 
-fn put(w: &mut Writer, s: &str) -> Result<(), Error> {
+fn put(w: &mut dyn Write, s: &str) -> Result<(), Error> {
     w.write_all(s.as_bytes()).map_err(io_error)
 }
 
@@ -174,7 +174,9 @@ impl<'w> GraphWriter<'w> {
     /// # Errors
     ///
     /// 22N11 for a property name XML cannot hold; I/O errors.
-    pub(crate) fn start(w: &'w mut Writer, a: &Analysis) -> Result<GraphWriter<'w>, Error> {
+    /// It writes to any [`Write`]: an export's file, or the bytes
+    /// of a generated import file (`src/test_support/gen/import.rs`).
+    pub(crate) fn start(w: &'w mut dyn Write, a: &Analysis) -> Result<GraphWriter<'w>, Error> {
         put(
             w,
             &format!(
@@ -185,7 +187,7 @@ impl<'w> GraphWriter<'w> {
             ),
         )?;
         let mut n = 0usize;
-        let mut keys = |props: &BTreeMap<String, Seen>, domain: &str, w: &mut Writer| {
+        let mut keys = |props: &BTreeMap<String, Seen>, domain: &str, w: &mut dyn Write| {
             let mut out = BTreeMap::new();
             for (name, seen) in props {
                 check_name("property name", name)?;
@@ -519,6 +521,20 @@ fn malformed(e: impl std::fmt::Display) -> Error {
     super::invalid_input("a malformed GraphML document")
 }
 
+/// The error of a failed `quick_xml` read: 50N00 for an I/O failure of
+/// the input, as for the other formats (TS-26: storage full or any other
+/// I/O failure), and 22N05 for every other kind, which the document's
+/// content causes (rmp #140).
+fn xml_error(e: quick_xml::Error) -> Error {
+    match e {
+        quick_xml::Error::Io(io) => io_error(
+            std::sync::Arc::try_unwrap(io)
+                .unwrap_or_else(|shared| std::io::Error::new(shared.kind(), shared.to_string())),
+        ),
+        other => malformed(other),
+    }
+}
+
 /// Whether a resolved name is in the GraphML namespace, or in none.
 fn graphml(ns: &ResolveResult<'_>) -> bool {
     match ns {
@@ -546,7 +562,7 @@ fn parse_document(r: impl BufRead, on: &mut ElementFn<'_>) -> Result<(), Error> 
     loop {
         let (ns, ev) = reader
             .read_resolved_event_into(&mut buf)
-            .map_err(malformed)?;
+            .map_err(xml_error)?;
         let in_graphml = graphml(&ns);
         match ev {
             Event::Eof => {
@@ -565,7 +581,7 @@ fn parse_document(r: impl BufRead, on: &mut ElementFn<'_>) -> Result<(), Error> 
                     let lpg = matches!(&ans, ResolveResult::Bound(n) if n.as_ref() == LPG_NS);
                     let v = a
                         .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                        .map_err(malformed)?
+                        .map_err(xml_error)?
                         .into_owned();
                     attrs.insert((lpg, an.as_ref().to_owned()), v);
                 }
@@ -616,7 +632,7 @@ fn parse_document(r: impl BufRead, on: &mut ElementFn<'_>) -> Result<(), Error> 
             Event::Text(t) => append(&mut inside, &t.xml10_content()),
             Event::CData(t) => append(&mut inside, &t.xml10_content()),
             Event::GeneralRef(r) => {
-                let s = match r.resolve_char_ref().map_err(malformed)? {
+                let s = match r.resolve_char_ref().map_err(xml_error)? {
                     Some(c) => c.to_string(),
                     None => match r.xml10_content().as_ref() {
                         "lt" => "<".into(),

@@ -1,0 +1,21 @@
+/*
+ * LDBC SNB Interactive v1 interactive-complex-2 (IC2: Recent messages by your friends) in lpg GQL (rmp #110).
+ * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
+ * cypher/queries/interactive-complex-2.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
+ * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * STATUS: translated
+ * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
+ * written `-[:T]->` with its endpoints swapped (G043 is not supported);
+ * `-[:KNOWS]-` is `-[:KNOWS]->` over the reciprocal KNOWS edges of the
+ * converter; `toInteger(x.id)` is `x.id` (ids are INT64, `--id-type=INTEGER`);
+ * sort keys are result columns (GQ14).
+ */
+MATCH (:Person {id: $personId})-[:KNOWS]->(friend:Person),
+      (message:Message)-[:HAS_CREATOR]->(friend)
+WHERE message.creationDate <= $maxDate
+RETURN friend.id AS personId, friend.firstName AS personFirstName,
+       friend.lastName AS personLastName, message.id AS postOrCommentId,
+       COALESCE(message.content, message.imageFile) AS postOrCommentContent,
+       message.creationDate AS postOrCommentCreationDate
+ORDER BY postOrCommentCreationDate DESC, postOrCommentId ASC
+LIMIT 20

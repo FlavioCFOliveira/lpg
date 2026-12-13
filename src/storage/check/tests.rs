@@ -344,3 +344,42 @@ fn the_membership_bitmap_is_charged_for_the_check_only() {
         "released after the check"
     );
 }
+
+/// rmp #163: the integrity check observes the residency of pages without
+/// counting a use: the clock usage of every page resident before and
+/// after it is unchanged (0, as the test set it), so the check does not
+/// change what the cleaner evicts afterwards.
+#[test]
+fn the_check_leaves_the_usage_counts_of_resident_pages_unchanged() {
+    let (_d, e) = crate::tx::tests::db();
+    crate::tx::tests::pause_gc(&e);
+    let t = crate::tx::tests::tree(&e);
+    let keys: Vec<Vec<u8>> = (0..2_000u64).map(|i| adj_key(i, 0, 0, i, i)).collect();
+    for chunk in keys.chunks(500) {
+        let batch: Vec<Write<'_>> = chunk
+            .iter()
+            .map(|k| Write {
+                tree: t,
+                key: k,
+                value: Some(&[7u8; 40]),
+                stamp: 0,
+            })
+            .collect();
+        e.store().apply(&batch).unwrap();
+    }
+    let pool = e.pool();
+    let pages = pool.clear_usage();
+    assert!(
+        pages.len() > 10,
+        "precondition: {} resident pages",
+        pages.len()
+    );
+    let r = e.store().check().unwrap();
+    assert!(r.is_ok(), "{:?}", r.problems);
+    let raised: Vec<(u64, u32)> = pages
+        .iter()
+        .filter_map(|&p| pool.usage_of(p).map(|u| (p, u)))
+        .filter(|&(_, u)| u != 0)
+        .collect();
+    assert!(raised.is_empty(), "usage counted by the check: {raised:?}");
+}

@@ -179,7 +179,7 @@ fn writer(w: &mut Writer) -> ::csv::Writer<&mut Writer> {
 }
 
 /// The labels field: the labels separated by `;`, each escaped.
-fn labels_field(labels: &[String]) -> String {
+pub(crate) fn labels_field(labels: &[String]) -> String {
     let mut out = String::new();
     for (i, l) in labels.iter().enumerate() {
         if i > 0 {

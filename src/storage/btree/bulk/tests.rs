@@ -2,7 +2,7 @@ use crate::sync::Arc;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use rand::rngs::StdRng;
+use rand::rngs::ChaCha8Rng;
 use rand::{RngExt, SeedableRng};
 
 use super::*;
@@ -12,7 +12,7 @@ use crate::storage::fault::{Crash, FaultStorage};
 use crate::storage::page::PageType;
 use crate::storage::sort::Sorter;
 use crate::storage::{FsStorage, Storage};
-use crate::test_support::{seed, test_dirs};
+use crate::test_support::{lpg_test, test_dirs};
 
 const CAP: u64 = 32 << 20;
 
@@ -45,7 +45,7 @@ fn source(m: &Model) -> VecSource {
 /// `n` random entries: keys of 4 to 60 bytes, values of 0 to 120 bytes,
 /// and every 997th value 5 000 bytes, so overflow chains are built too.
 fn model(n: usize, seed: u64) -> Model {
-    let mut rng = StdRng::seed_from_u64(seed);
+    let mut rng = ChaCha8Rng::seed_from_u64(seed);
     let mut m = Model::new();
     while m.len() < n {
         let mut k = vec![0u8; rng.random_range(4..=60)];
@@ -103,54 +103,55 @@ fn assert_same_answers(e: &Engine, a: Tree, b: Tree, m: &Model) {
     }
 }
 
-/// rmp #17: a tree built bottom-up from a sorted stream answers every get
-/// and prefix scan exactly like a tree built by puts from the same entries,
-/// passes the integrity check, and reads back the same after a reopen.
-#[test]
-fn a_bulk_built_tree_answers_like_a_tree_built_by_puts() {
-    let dir = test_dirs().remove(0);
-    let storage = crate::test_support::no_flush();
-    let e = Engine::create(
-        dir.path(),
-        storage.clone(),
-        CAP,
-        crate::test_support::OWNER,
-        Arc::new(RecordingSink::default()),
-    )
-    .unwrap();
-    let m = model(6_000, seed());
-    let by_put = e.create_trees(1).unwrap()[0];
-    let shuffled: Vec<(&Vec<u8>, &Vec<u8>)> = {
-        let mut v: Vec<_> = m.iter().collect();
-        let mut rng = StdRng::seed_from_u64(1);
-        for i in (1..v.len()).rev() {
-            v.swap(i, rng.random_range(0..=i));
+lpg_test! {
+    /// rmp #17: a tree built bottom-up from a sorted stream answers every get
+    /// and prefix scan exactly like a tree built by puts from the same entries,
+    /// passes the integrity check, and reads back the same after a reopen.
+    fn a_bulk_built_tree_answers_like_a_tree_built_by_puts(ctx) {
+        let dir = test_dirs().remove(0);
+        let storage = crate::test_support::no_flush();
+        let e = Engine::create(
+            dir.path(),
+            storage.clone(),
+            CAP,
+            crate::test_support::OWNER,
+            Arc::new(RecordingSink::default()),
+        )
+        .unwrap();
+        let m = model(6_000, ctx.rng().random());
+        let by_put = e.create_trees(1).unwrap()[0];
+        let shuffled: Vec<(&Vec<u8>, &Vec<u8>)> = {
+            let mut v: Vec<_> = m.iter().collect();
+            let rng = ctx.rng();
+            for i in (1..v.len()).rev() {
+                v.swap(i, rng.random_range(0..=i));
+            }
+            v
+        };
+        for chunk in shuffled.chunks(500) {
+            let batch: Vec<Write<'_>> = chunk
+                .iter()
+                .map(|(k, v)| Write {
+                    tree: by_put,
+                    key: k,
+                    value: Some(v),
+                    stamp: 0,
+                })
+                .collect();
+            e.commit(&batch, Ids::default()).unwrap();
         }
-        v
-    };
-    for chunk in shuffled.chunks(500) {
-        let batch: Vec<Write<'_>> = chunk
-            .iter()
-            .map(|(k, v)| Write {
-                tree: by_put,
-                key: k,
-                value: Some(v),
-                stamp: 0,
-            })
-            .collect();
-        e.commit(&batch, Ids::default()).unwrap();
+        let built = e.bulk_build(&mut source(&m)).unwrap();
+        assert_eq!(built.id(), by_put.id() + 1);
+        assert_same_answers(&e, by_put, built, &m);
+        let r = e.store().check().unwrap();
+        assert!(r.is_ok(), "{:?}", r.problems);
+        let t = r.trees.iter().find(|t| t.id == built.id()).unwrap();
+        assert!(t.height >= 2 && t.entries == m.len() as u64);
+        e.close().unwrap();
+        let e = open(dir.path(), storage);
+        assert!(entries(&e, built) == m);
+        assert_same_answers(&e, by_put, built, &m);
     }
-    let built = e.bulk_build(&mut source(&m)).unwrap();
-    assert_eq!(built.id(), by_put.id() + 1);
-    assert_same_answers(&e, by_put, built, &m);
-    let r = e.store().check().unwrap();
-    assert!(r.is_ok(), "{:?}", r.problems);
-    let t = r.trees.iter().find(|t| t.id == built.id()).unwrap();
-    assert!(t.height >= 2 && t.entries == m.len() as u64);
-    e.close().unwrap();
-    let e = open(dir.path(), storage);
-    assert!(entries(&e, built) == m);
-    assert_same_answers(&e, by_put, built, &m);
 }
 
 /// The leaves of `tree` from left to right: their high-key length, used
@@ -181,98 +182,100 @@ fn leaves(e: &Engine, tree: Tree) -> Vec<(usize, usize, usize)> {
     out
 }
 
-/// rmp #17: every leaf except the last is filled to at most 90 % of its
-/// usable bytes, and to more than 90 % minus one entry of the largest
-/// size; the bulk-built tree is denser than the tree of the same entries
-/// built by puts.
-#[test]
-fn bulk_built_leaves_are_filled_to_ninety_percent() {
-    let dir = test_dirs().remove(0);
-    let e = Engine::create(
-        dir.path(),
-        crate::test_support::no_flush(),
-        CAP,
-        crate::test_support::OWNER,
-        Arc::new(RecordingSink::default()),
-    )
-    .unwrap();
-    let mut m = model(8_000, seed());
-    m.retain(|_, v| v.len() <= MAX_INLINE);
-    let tree = e.bulk_build(&mut source(&m)).unwrap();
-    let ls = leaves(&e, tree);
-    assert!(ls.len() > 10);
-    assert_eq!(ls.iter().map(|l| l.2).sum::<usize>(), m.len());
-    let max_key = m.keys().map(Vec::len).max().unwrap();
-    let max_value = m.values().map(Vec::len).max().unwrap();
-    // The largest entry: two varints of key lengths, one of the value
-    // length, the key, the value and a restart slot; the high key it may
-    // bring is at most one key long.
-    let largest = 3 + 3 + 3 + max_key + max_value + 2 + max_key;
-    // TS-06: 90 % of the bytes a leaf can use, computed here rather than
-    // taken from the code under test.
-    let ninety = node::USABLE * 9 / 10;
-    for (i, &(hk, used, _)) in ls[..ls.len() - 1].iter().enumerate() {
-        let fill = hk + used;
-        assert!(fill <= ninety, "leaf {i}: {fill} > {ninety}");
-        assert!(fill + largest > ninety, "leaf {i}: {fill} too empty");
+lpg_test! {
+    /// rmp #17: every leaf except the last is filled to at most 90 % of its
+    /// usable bytes, and to more than 90 % minus one entry of the largest
+    /// size; the bulk-built tree is denser than the tree of the same entries
+    /// built by puts.
+    fn bulk_built_leaves_are_filled_to_ninety_percent(ctx) {
+        let dir = test_dirs().remove(0);
+        let e = Engine::create(
+            dir.path(),
+            crate::test_support::no_flush(),
+            CAP,
+            crate::test_support::OWNER,
+            Arc::new(RecordingSink::default()),
+        )
+        .unwrap();
+        let mut m = model(8_000, ctx.rng().random());
+        m.retain(|_, v| v.len() <= MAX_INLINE);
+        let tree = e.bulk_build(&mut source(&m)).unwrap();
+        let ls = leaves(&e, tree);
+        assert!(ls.len() > 10);
+        assert_eq!(ls.iter().map(|l| l.2).sum::<usize>(), m.len());
+        let max_key = m.keys().map(Vec::len).max().unwrap();
+        let max_value = m.values().map(Vec::len).max().unwrap();
+        // The largest entry: two varints of key lengths, one of the value
+        // length, the key, the value and a restart slot; the high key it may
+        // bring is at most one key long.
+        let largest = 3 + 3 + 3 + max_key + max_value + 2 + max_key;
+        // TS-06: 90 % of the bytes a leaf can use, computed here rather than
+        // taken from the code under test.
+        let ninety = node::USABLE * 9 / 10;
+        for (i, &(hk, used, _)) in ls[..ls.len() - 1].iter().enumerate() {
+            let fill = hk + used;
+            assert!(fill <= ninety, "leaf {i}: {fill} > {ninety}");
+            assert!(fill + largest > ninety, "leaf {i}: {fill} too empty");
+        }
+        let r = e.store().check().unwrap();
+        assert!(r.is_ok(), "{:?}", r.problems);
     }
-    let r = e.store().check().unwrap();
-    assert!(r.is_ok(), "{:?}", r.problems);
 }
 
-/// rmp #17: a crash after the pages are written and synced but before the
-/// install commit leaves no tree, and the pages are in the reserve again;
-/// the integrity check passes. After a build that was installed, the tree
-/// survives the same crash.
-#[test]
-fn a_crash_before_the_install_leaves_the_tree_absent_and_its_pages_free() {
-    let dir = test_dirs().remove(0);
-    let fault = Arc::new(FaultStorage::new(Box::new(FsStorage)));
-    fault.skip_device_sync();
-    let e = Engine::create(
-        dir.path(),
-        fault.clone(),
-        CAP,
-        crate::test_support::OWNER,
-        Arc::new(RecordingSink::default()),
-    )
-    .unwrap();
-    let small = e.create_trees(1).unwrap()[0];
-    e.commit(
-        &[Write {
-            tree: small,
-            key: b"a",
-            value: Some(b"1"),
-            stamp: 0,
-        }],
-        Ids::default(),
-    )
-    .unwrap();
-    let pages = e.data().page_count();
-    let m = model(3_000, seed());
-    let built = e.bulk_build_pages(&mut source(&m)).unwrap();
-    assert!(built.pages > 10 && built.entries == m.len() as u64);
-    drop(built);
-    assert_eq!(
-        e.data().page_count(),
-        pages,
-        "the pages are back in the reserve"
-    );
-    drop(e);
-    fault.crash(Crash::Tear { seed: seed() }).unwrap();
-    let e = open(dir.path(), fault.clone());
-    assert_eq!(e.data().page_count(), pages);
-    assert!(e.store().tree(small.id() + 1).unwrap().is_none());
-    let r = e.store().check().unwrap();
-    assert!(r.is_ok(), "{:?}", r.problems);
-    // The same build, installed, survives a crash.
-    let tree = e.bulk_build(&mut source(&m)).unwrap();
-    drop(e);
-    fault.crash(Crash::DropAll).unwrap();
-    let e = open(dir.path(), fault);
-    assert!(entries(&e, tree) == m);
-    let r = e.store().check().unwrap();
-    assert!(r.is_ok(), "{:?}", r.problems);
+lpg_test! {
+    /// rmp #17: a crash after the pages are written and synced but before the
+    /// install commit leaves no tree, and the pages are in the reserve again;
+    /// the integrity check passes. After a build that was installed, the tree
+    /// survives the same crash.
+    fn a_crash_before_the_install_leaves_the_tree_absent_and_its_pages_free(ctx) {
+        let dir = test_dirs().remove(0);
+        let fault = Arc::new(FaultStorage::new(Box::new(FsStorage)));
+        fault.skip_device_sync();
+        let e = Engine::create(
+            dir.path(),
+            fault.clone(),
+            CAP,
+            crate::test_support::OWNER,
+            Arc::new(RecordingSink::default()),
+        )
+        .unwrap();
+        let small = e.create_trees(1).unwrap()[0];
+        e.commit(
+            &[Write {
+                tree: small,
+                key: b"a",
+                value: Some(b"1"),
+                stamp: 0,
+            }],
+            Ids::default(),
+        )
+        .unwrap();
+        let pages = e.data().page_count();
+        let m = model(3_000, ctx.rng().random());
+        let built = e.bulk_build_pages(&mut source(&m)).unwrap();
+        assert!(built.pages > 10 && built.entries == m.len() as u64);
+        drop(built);
+        assert_eq!(
+            e.data().page_count(),
+            pages,
+            "the pages are back in the reserve"
+        );
+        drop(e);
+        fault.crash(Crash::Tear { seed: ctx.rng().random() }).unwrap();
+        let e = open(dir.path(), fault.clone());
+        assert_eq!(e.data().page_count(), pages);
+        assert!(e.store().tree(small.id() + 1).unwrap().is_none());
+        let r = e.store().check().unwrap();
+        assert!(r.is_ok(), "{:?}", r.problems);
+        // The same build, installed, survives a crash.
+        let tree = e.bulk_build(&mut source(&m)).unwrap();
+        drop(e);
+        fault.crash(Crash::DropAll).unwrap();
+        let e = open(dir.path(), fault);
+        assert!(entries(&e, tree) == m);
+        let r = e.store().check().unwrap();
+        assert!(r.is_ok(), "{:?}", r.problems);
+    }
 }
 
 /// Keys out of order fail the build before the install, give the pages
@@ -310,34 +313,35 @@ fn unsorted_input_fails_the_build_and_empty_input_builds_an_empty_tree() {
     assert!(r.is_ok(), "{:?}", r.problems);
 }
 
-/// The sort feeds the build: unsorted input of 10 times the sort's memory
-/// becomes a tree equal to the model.
-#[test]
-fn a_sorted_spill_feeds_the_build() {
-    let dir = test_dirs().remove(0);
-    let e = Engine::create(
-        dir.path(),
-        crate::test_support::no_flush(),
-        CAP,
-        crate::test_support::OWNER,
-        Arc::new(RecordingSink::default()),
-    )
-    .unwrap();
-    let mut m = model(10_000, seed());
-    m.retain(|_, v| v.len() <= 120);
-    let tmp = tempfile::tempdir_in(dir.path()).unwrap();
-    let mut sorter =
-        Sorter::new(Arc::new(FsStorage), tmp.path(), "bulk", e.pool(), 64 << 10).unwrap();
-    for (k, v) in m.iter().rev() {
-        sorter.push(k, v).unwrap();
+lpg_test! {
+    /// The sort feeds the build: unsorted input of 10 times the sort's memory
+    /// becomes a tree equal to the model.
+    fn a_sorted_spill_feeds_the_build(ctx) {
+        let dir = test_dirs().remove(0);
+        let e = Engine::create(
+            dir.path(),
+            crate::test_support::no_flush(),
+            CAP,
+            crate::test_support::OWNER,
+            Arc::new(RecordingSink::default()),
+        )
+        .unwrap();
+        let mut m = model(10_000, ctx.rng().random());
+        m.retain(|_, v| v.len() <= 120);
+        let tmp = tempfile::tempdir_in(dir.path()).unwrap();
+        let mut sorter =
+            Sorter::new(Arc::new(FsStorage), tmp.path(), "bulk", e.pool(), 64 << 10).unwrap();
+        for (k, v) in m.iter().rev() {
+            sorter.push(k, v).unwrap();
+        }
+        assert!(sorter.runs() > 5);
+        let mut sorted = sorter.finish().unwrap();
+        let tree = e.bulk_build(&mut sorted).unwrap();
+        drop(sorted);
+        assert!(entries(&e, tree) == m);
+        let r = e.store().check().unwrap();
+        assert!(r.is_ok(), "{:?}", r.problems);
     }
-    assert!(sorter.runs() > 5);
-    let mut sorted = sorter.finish().unwrap();
-    let tree = e.bulk_build(&mut sorted).unwrap();
-    drop(sorted);
-    assert!(entries(&e, tree) == m);
-    let r = e.store().check().unwrap();
-    assert!(r.is_ok(), "{:?}", r.problems);
 }
 
 /// Audit finding 2 (2026-10-03; TS-16 step 6 undo, item 3). Commit c frees
@@ -491,91 +495,92 @@ fn assert_every_page_valid(e: &Engine, what: &str) {
     }
 }
 
-/// Sprint 2 DECISION 65 (TS-18 step 4, TS-26): a build owns its pages
-/// through its record from the commit that takes them, and the integrity
-/// check counts them. A commit takes pages above the build's first run
-/// while the build writes, and another above its last run after it; then:
-/// - the build is dropped: its pages, written or not, enter the free list
-///   with valid images, and the record is gone;
-/// - a second build is lost in a crash before its install: the reopen
-///   releases its record's pages the same way, and its tree does not exist.
-#[test]
-fn a_builds_pages_are_owned_by_its_record_and_released_after_a_drop_or_a_crash() {
-    let dir = test_dirs().remove(0);
-    let fault = Arc::new(FaultStorage::new(Box::new(FsStorage)));
-    fault.skip_device_sync();
-    let e = Engine::create(
-        dir.path(),
-        fault.clone(),
-        CAP,
-        crate::test_support::OWNER,
-        Arc::new(RecordingSink::default()),
-    )
-    .unwrap();
-    let small = e.create_trees(1).unwrap()[0];
-    let m = model(12_000, seed());
-    let owned = |e: &Engine| e.store().build_records().unwrap();
-    for crash in [false, true] {
-        commit_above_the_run(&e, small);
-        let built = e.bulk_build_pages(&mut source(&m)).unwrap();
-        let id = built.install_args().id;
-        // After the build, a commit takes pages above its last run, whose
-        // unused, unwritten pages then also go through the free list.
-        let above = vec![4u8; 2_000_000];
-        e.commit(
-            &[Write {
-                tree: small,
-                key: b"above",
-                value: Some(&above),
-                stamp: 0,
-            }],
-            Ids::default(),
+lpg_test! {
+    /// Sprint 2 DECISION 65 (TS-18 step 4, TS-26): a build owns its pages
+    /// through its record from the commit that takes them, and the integrity
+    /// check counts them. A commit takes pages above the build's first run
+    /// while the build writes, and another above its last run after it; then:
+    /// - the build is dropped: its pages, written or not, enter the free list
+    ///   with valid images, and the record is gone;
+    /// - a second build is lost in a crash before its install: the reopen
+    ///   releases its record's pages the same way, and its tree does not exist.
+    fn a_builds_pages_are_owned_by_its_record_and_released_after_a_drop_or_a_crash(ctx) {
+        let dir = test_dirs().remove(0);
+        let fault = Arc::new(FaultStorage::new(Box::new(FsStorage)));
+        fault.skip_device_sync();
+        let e = Engine::create(
+            dir.path(),
+            fault.clone(),
+            CAP,
+            crate::test_support::OWNER,
+            Arc::new(RecordingSink::default()),
         )
         .unwrap();
-        let records = owned(&e);
-        assert_eq!(records.len(), 1);
-        let (owner, ranges) = &records[0];
-        assert_eq!(*owner, id);
-        let held: u64 = ranges.iter().map(|r| r.1).sum();
-        assert!(held >= built.pages && built.pages > 10);
-        // The first build: the commit during the build took pages between
-        // its first run and the next (in the second, the free list left by
-        // the first serves that commit).
-        assert!(
-            crash || ranges.len() >= 2,
-            "precondition: a commit took pages between two runs: {ranges:?}"
-        );
-        let (f, l) = *ranges.last().unwrap();
-        assert!(
-            f + l < e.data().page_count() && built.install_args().tail[0].1 > 0,
-            "precondition: unused pages below pages of a later commit"
-        );
-        let r = e.store().check().unwrap();
-        assert!(r.is_ok(), "a record's pages are counted: {:?}", r.problems);
-        if !crash {
-            let free = r.free_pages;
-            drop(built);
-            assert!(owned(&e).is_empty(), "the drop released the record");
-            // Every page below the page count is in a tree or free: none
-            // of the build's pages is leaked.
+        let small = e.create_trees(1).unwrap()[0];
+        let m = model(12_000, ctx.rng().random());
+        let owned = |e: &Engine| e.store().build_records().unwrap();
+        for crash in [false, true] {
+            commit_above_the_run(&e, small);
+            let built = e.bulk_build_pages(&mut source(&m)).unwrap();
+            let id = built.install_args().id;
+            // After the build, a commit takes pages above its last run, whose
+            // unused, unwritten pages then also go through the free list.
+            let above = vec![4u8; 2_000_000];
+            e.commit(
+                &[Write {
+                    tree: small,
+                    key: b"above",
+                    value: Some(&above),
+                    stamp: 0,
+                }],
+                Ids::default(),
+            )
+            .unwrap();
+            let records = owned(&e);
+            assert_eq!(records.len(), 1);
+            let (owner, ranges) = &records[0];
+            assert_eq!(*owner, id);
+            let held: u64 = ranges.iter().map(|r| r.1).sum();
+            assert!(held >= built.pages && built.pages > 10);
+            // The first build: the commit during the build took pages between
+            // its first run and the next (in the second, the free list left by
+            // the first serves that commit).
+            assert!(
+                crash || ranges.len() >= 2,
+                "precondition: a commit took pages between two runs: {ranges:?}"
+            );
+            let (f, l) = *ranges.last().unwrap();
+            assert!(
+                f + l < e.data().page_count() && built.install_args().tail[0].1 > 0,
+                "precondition: unused pages below pages of a later commit"
+            );
+            let r = e.store().check().unwrap();
+            assert!(r.is_ok(), "a record's pages are counted: {:?}", r.problems);
+            if !crash {
+                let free = r.free_pages;
+                drop(built);
+                assert!(owned(&e).is_empty(), "the drop released the record");
+                // Every page below the page count is in a tree or free: none
+                // of the build's pages is leaked.
+                let r = e.store().check().unwrap();
+                assert!(r.is_ok(), "{:?}", r.problems);
+                assert!(r.free_pages > free, "the pages are free");
+                assert_every_page_valid(&e, "after the drop");
+                continue;
+            }
+            // A crash before the install: nothing releases the record.
+            std::mem::forget(built);
+            drop(e);
+            fault.crash(Crash::Tear { seed: ctx.rng().random() }).unwrap();
+            let e = open(dir.path(), fault.clone());
+            assert!(owned(&e).is_empty(), "the open released the record");
+            assert!(e.store().tree(id).unwrap().is_none());
             let r = e.store().check().unwrap();
             assert!(r.is_ok(), "{:?}", r.problems);
-            assert!(r.free_pages > free, "the pages are free");
-            assert_every_page_valid(&e, "after the drop");
-            continue;
+            assert_every_page_valid(&e, "after the reopen");
+            assert!(e.store().get(small, b"big", &mut Vec::new()).unwrap());
+            return;
         }
-        // A crash before the install: nothing releases the record.
-        std::mem::forget(built);
-        drop(e);
-        fault.crash(Crash::Tear { seed: seed() }).unwrap();
-        let e = open(dir.path(), fault.clone());
-        assert!(owned(&e).is_empty(), "the open released the record");
-        assert!(e.store().tree(id).unwrap().is_none());
-        let r = e.store().check().unwrap();
-        assert!(r.is_ok(), "{:?}", r.problems);
-        assert_every_page_valid(&e, "after the reopen");
-        assert!(e.store().get(small, b"big", &mut Vec::new()).unwrap());
-        return;
     }
 }
 

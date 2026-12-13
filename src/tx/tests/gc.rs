@@ -8,6 +8,7 @@ use crate::storage::btree::node;
 use crate::storage::error::Error;
 use crate::storage::fault::Crash;
 use crate::storage::page::{self, PageType};
+use crate::test_support::lpg_test;
 use crate::tx::gc::pass;
 
 fn gc(e: &Engine) -> crate::tx::gc::Pass {
@@ -1059,70 +1060,70 @@ fn free_steps_with_small_budgets_free_every_page_once() {
     }
 }
 
-/// rmp #80 AC 4 (TS-12 garbage completeness): randomized workloads over
-/// several trees, puts inline and in overflow chains, deletes, puts over
-/// deleted keys, tree drops and creations, snapshot readers held across
-/// rounds and passes at random points. After every round the integrity
-/// check, which counts garbage entries against delete-stamped entries and
-/// dropped trees, passes; at the end, with no reader left, a pass empties
-/// the garbage tree. Seeded by `LPG_SEED`.
-#[test]
-fn the_garbage_tree_stays_complete_under_randomized_workloads() {
-    use rand::rngs::StdRng;
-    use rand::{RngExt, SeedableRng};
-    let seed = crate::test_support::seed();
-    let mut rng = StdRng::seed_from_u64(seed);
-    let (_d, e) = db();
-    pause_gc(&e);
-    let mut trees: Vec<Tree> = (0..3).map(|_| tree(&e)).collect();
-    let mut readers: Vec<Transaction> = Vec::new();
-    for round in 0..40 {
-        let mut tx = e.begin(Isolation::Snapshot).unwrap();
-        for _ in 0..rng.random_range(1..60) {
-            let t = trees[rng.random_range(0..trees.len())];
-            let k = rng.random_range(0u32..200).to_be_bytes();
-            match rng.random_range(0..10) {
-                0..=4 => {
-                    let v = if rng.random_range(0..10) == 0 {
-                        vec![3u8; 3000]
-                    } else {
-                        vec![3u8; rng.random_range(0..50)]
-                    };
-                    tx.put(t, &k, &v).unwrap();
-                }
-                _ => {
-                    tx.delete(t, &k).unwrap();
+lpg_test! {
+    /// rmp #80 AC 4 (TS-12 garbage completeness): randomized workloads over
+    /// several trees, puts inline and in overflow chains, deletes, puts over
+    /// deleted keys, tree drops and creations, snapshot readers held across
+    /// rounds and passes at random points. After every round the integrity
+    /// check, which counts garbage entries against delete-stamped entries and
+    /// dropped trees, passes; at the end, with no reader left, a pass empties
+    /// the garbage tree. Seeded by the test's seed (TS-30).
+    fn the_garbage_tree_stays_complete_under_randomized_workloads(ctx) {
+        use rand::RngExt;
+        let seed = ctx.seed_text();
+        let mut rng = ctx.stream("workload");
+        let (_d, e) = db();
+        pause_gc(&e);
+        let mut trees: Vec<Tree> = (0..3).map(|_| tree(&e)).collect();
+        let mut readers: Vec<Transaction> = Vec::new();
+        for round in 0..40 {
+            let mut tx = e.begin(Isolation::Snapshot).unwrap();
+            for _ in 0..rng.random_range(1..60) {
+                let t = trees[rng.random_range(0..trees.len())];
+                let k = rng.random_range(0u32..200).to_be_bytes();
+                match rng.random_range(0..10) {
+                    0..=4 => {
+                        let v = if rng.random_range(0..10) == 0 {
+                            vec![3u8; 3000]
+                        } else {
+                            vec![3u8; rng.random_range(0..50)]
+                        };
+                        tx.put(t, &k, &v).unwrap();
+                    }
+                    _ => {
+                        tx.delete(t, &k).unwrap();
+                    }
                 }
             }
-        }
-        if rng.random_range(0..8) == 0 && trees.len() > 1 {
-            let i = rng.random_range(0..trees.len());
-            tx.drop_tree(trees.remove(i)).unwrap();
-        }
-        tx.commit().unwrap();
-        if rng.random_range(0..6) == 0 {
-            trees.push(tree(&e));
-        }
-        match rng.random_range(0..4) {
-            0 => readers.push(e.begin(Isolation::Snapshot).unwrap()),
-            1 if !readers.is_empty() => {
-                let i = rng.random_range(0..readers.len());
-                readers.remove(i).commit().unwrap();
+            if rng.random_range(0..8) == 0 && trees.len() > 1 {
+                let i = rng.random_range(0..trees.len());
+                tx.drop_tree(trees.remove(i)).unwrap();
             }
-            _ => {}
+            tx.commit().unwrap();
+            if rng.random_range(0..6) == 0 {
+                trees.push(tree(&e));
+            }
+            match rng.random_range(0..4) {
+                0 => readers.push(e.begin(Isolation::Snapshot).unwrap()),
+                1 if !readers.is_empty() => {
+                    let i = rng.random_range(0..readers.len());
+                    readers.remove(i).commit().unwrap();
+                }
+                _ => {}
+            }
+            if rng.random_range(0..3) == 0 {
+                gc(&e);
+            }
+            let r = e.store().check().unwrap();
+            assert!(r.is_ok(), "seed {seed} round {round}: {:?}", r.problems);
         }
-        if rng.random_range(0..3) == 0 {
-            gc(&e);
+        for r in readers {
+            r.commit().unwrap();
         }
-        let r = e.store().check().unwrap();
-        assert!(r.is_ok(), "seed {seed} round {round}: {:?}", r.problems);
+        gc(&e);
+        assert!(garbage_entries(&e).is_empty(), "seed {seed}");
+        check(&e);
     }
-    for r in readers {
-        r.commit().unwrap();
-    }
-    gc(&e);
-    assert!(garbage_entries(&e).is_empty(), "seed {seed}");
-    check(&e);
 }
 
 /// TS-14 Dropped trees: the entries a commit delete-stamps in a tree it

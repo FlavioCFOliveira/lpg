@@ -2,8 +2,7 @@ use crate::sync::Arc;
 use crate::sync::atomic::Ordering;
 use std::path::Path;
 
-use rand::rngs::StdRng;
-use rand::{RngExt, SeedableRng};
+use rand::RngExt;
 
 use super::*;
 use crate::obs::names::cache::ACCOUNTED_BYTES;
@@ -12,7 +11,7 @@ use crate::storage::engine::{Engine, Tuning, data_name};
 use crate::storage::fault::{Call, FaultStorage, Kind};
 use crate::storage::page::{HEADER_LEN, PageType};
 use crate::storage::{FsStorage, Storage};
-use crate::test_support::test_dirs;
+use crate::test_support::{lpg_test, test_dirs};
 
 /// Writes `n` sealed pages after page 0, each tagged with its number, and
 /// syncs them. Returns their page numbers.
@@ -146,97 +145,100 @@ fn hits_and_misses_are_counted_and_published() {
     }
 }
 
-/// FR-STO-001: data ten times larger than the memory cap is served intact,
-/// with accounted bytes within the cap.
-#[test]
-fn pages_worth_ten_times_the_cap_are_returned_intact() {
-    const CAP: u64 = 2 << 20;
-    for dir in test_dirs() {
-        let (e, sink) = engine(dir.path(), crate::test_support::no_flush(), CAP);
-        let base = sink.snapshot();
-        let n = 10 * CAP / PAGE_BYTES;
-        let pages = write_pages(e.data(), n);
-        let mut rng = StdRng::seed_from_u64(5);
-        for round in 0..3 {
-            for i in pages.clone() {
-                let p = if round == 1 {
-                    rng.random_range(pages.clone())
-                } else {
-                    i
-                };
-                check(&e.pool().fetch(p).unwrap().read().unwrap(), p);
-                assert!(e.accountant().used() <= CAP);
+lpg_test! {
+    /// FR-STO-001: data ten times larger than the memory cap is served intact,
+    /// with accounted bytes within the cap.
+    fn pages_worth_ten_times_the_cap_are_returned_intact(ctx) {
+        const CAP: u64 = 2 << 20;
+        for dir in test_dirs() {
+            let (e, sink) = engine(dir.path(), crate::test_support::no_flush(), CAP);
+            let base = sink.snapshot();
+            let n = 10 * CAP / PAGE_BYTES;
+            let pages = write_pages(e.data(), n);
+            // The same stream in each directory.
+            let mut rng = ctx.stream("fetches");
+            for round in 0..3 {
+                for i in pages.clone() {
+                    let p = if round == 1 {
+                        rng.random_range(pages.clone())
+                    } else {
+                        i
+                    };
+                    check(&e.pool().fetch(p).unwrap().read().unwrap(), p);
+                    assert!(e.accountant().used() <= CAP);
+                }
             }
+            assert!(e.accountant().peak() <= CAP);
+            e.pool().publish_metrics();
+            let m = sink.snapshot().since(&base);
+            assert!(m.counter(EVICTIONS) > 2 * n, "{m}");
+            assert_eq!(m.counter(HITS) + m.counter(PAGE_FAULTS), 3 * n);
         }
-        assert!(e.accountant().peak() <= CAP);
-        e.pool().publish_metrics();
-        let m = sink.snapshot().since(&base);
-        assert!(m.counter(EVICTIONS) > 2 * n, "{m}");
-        assert_eq!(m.counter(HITS) + m.counter(PAGE_FAULTS), 3 * n);
     }
 }
 
-/// TS-08: 16 threads fetching pages and reserving memory never push the
-/// accounted bytes above the cap; every successful reservation checks it.
-#[test]
-fn sixteen_threads_fetching_and_reserving_stay_within_the_cap() {
-    const CAP: u64 = 4 << 20;
-    let dir = test_dirs().remove(0);
-    let (e, _) = engine(dir.path(), crate::test_support::no_flush(), CAP);
-    let pages = write_pages(e.data(), 3 * CAP / PAGE_BYTES);
-    let ok = AtomicU64::new(0);
-    let refused = AtomicU64::new(0);
-    std::thread::scope(|s| {
-        for t in 0..16u64 {
-            let (e, pages, ok, refused) = (&e, pages.clone(), &ok, &refused);
-            s.spawn(move || {
-                let mut rng = StdRng::seed_from_u64(t);
-                let mut held = Vec::new();
-                for i in 0..3000 {
-                    let p = rng.random_range(pages.clone());
-                    match e.pool().fetch(p) {
-                        Ok(page) => check(&page.read().unwrap(), p),
-                        // Other threads' reservations can leave the pool at
-                        // its floor with every frame pinned.
-                        Err(Error::MemoryLimit { .. }) => {
-                            refused.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Err(other) => panic!("{other}"),
-                    }
-                    if i % 10 == 0 {
-                        match e.pool().reserve(rng.random_range(1..=256 << 10)) {
-                            Ok(r) => {
-                                assert!(e.accountant().used() <= CAP);
-                                ok.fetch_add(1, Ordering::Relaxed);
-                                held.push(r);
-                            }
+lpg_test! {
+    /// TS-08: 16 threads fetching pages and reserving memory never push the
+    /// accounted bytes above the cap; every successful reservation checks it.
+    fn sixteen_threads_fetching_and_reserving_stay_within_the_cap(ctx) {
+        const CAP: u64 = 4 << 20;
+        let dir = test_dirs().remove(0);
+        let (e, _) = engine(dir.path(), crate::test_support::no_flush(), CAP);
+        let pages = write_pages(e.data(), 3 * CAP / PAGE_BYTES);
+        let ok = AtomicU64::new(0);
+        let refused = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            for t in 0..16u64 {
+                let (e, pages, ok, refused) = (&e, pages.clone(), &ok, &refused);
+                let mut rng = ctx.stream(&format!("thread-{t}"));
+                s.spawn(move || {
+                    let mut held = Vec::new();
+                    for i in 0..3000 {
+                        let p = rng.random_range(pages.clone());
+                        match e.pool().fetch(p) {
+                            Ok(page) => check(&page.read().unwrap(), p),
+                            // Other threads' reservations can leave the pool at
+                            // its floor with every frame pinned.
                             Err(Error::MemoryLimit { .. }) => {
                                 refused.fetch_add(1, Ordering::Relaxed);
                             }
                             Err(other) => panic!("{other}"),
                         }
-                        if held.len() > 3 {
-                            drop(held.remove(0));
+                        if i % 10 == 0 {
+                            match e.pool().reserve(rng.random_range(1..=256 << 10)) {
+                                Ok(r) => {
+                                    assert!(e.accountant().used() <= CAP);
+                                    ok.fetch_add(1, Ordering::Relaxed);
+                                    held.push(r);
+                                }
+                                Err(Error::MemoryLimit { .. }) => {
+                                    refused.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(other) => panic!("{other}"),
+                            }
+                            if held.len() > 3 {
+                                drop(held.remove(0));
+                            }
                         }
+                        assert!(e.accountant().used() <= CAP);
                     }
-                    assert!(e.accountant().used() <= CAP);
-                }
-            });
-        }
-    });
-    assert!(
-        e.accountant().peak() <= CAP,
-        "peak {}",
-        e.accountant().peak()
-    );
-    assert!(ok.load(Ordering::Relaxed) > 0);
-    assert!(e.pool().buffer_frames() >= e.pool().floor_frames());
-    eprintln!(
-        "reservations: {} granted, {} refused; peak {} of {CAP}",
-        ok.load(Ordering::Relaxed),
-        refused.load(Ordering::Relaxed),
-        e.accountant().peak()
-    );
+                });
+            }
+        });
+        assert!(
+            e.accountant().peak() <= CAP,
+            "peak {}",
+            e.accountant().peak()
+        );
+        assert!(ok.load(Ordering::Relaxed) > 0);
+        assert!(e.pool().buffer_frames() >= e.pool().floor_frames());
+        eprintln!(
+            "reservations: {} granted, {} refused; peak {} of {CAP}",
+            ok.load(Ordering::Relaxed),
+            refused.load(Ordering::Relaxed),
+            e.accountant().peak()
+        );
+    }
 }
 
 /// FR-REC-005: a flipped bit fails the read; every later operation fails

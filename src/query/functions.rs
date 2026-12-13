@@ -740,3 +740,6 @@ fn shift(instant: &Value, duration: &Value, minus: bool) -> Result<Value, Error>
         _ => return Err(super::expr::internal("a shift of a non-instant")),
     })
 }
+
+#[cfg(test)]
+mod tests;

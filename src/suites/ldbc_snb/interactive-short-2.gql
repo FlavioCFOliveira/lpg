@@ -1,0 +1,15 @@
+/*
+ * LDBC SNB Interactive v1 interactive-short-2 (IS2: Recent messages of a person) in lpg GQL (rmp #110).
+ * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
+ * cypher/queries/interactive-short-2.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
+ * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * STATUS: not-expressible
+ * Not expressible in lpg's supported GQL:
+ * * the `ORDER BY messageCreationDate DESC, messageId ASC LIMIT 10` inside
+ *   the query, before the second MATCH, sorts on property values, which an
+ *   ORDER BY statement takes only as variables (complex sort keys, GQ14; LET,
+ *   GQ09, or NEXT, GQ20, would name them); `LIMIT` itself is supported (GQ13,
+ *   rmp #164);
+ * * `-[:REPLY_OF*0..]->`: an unbounded quantified edge, G036 with G061, is not
+ *   supported, and the chain of replies has no bound.
+ */

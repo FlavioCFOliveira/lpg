@@ -773,7 +773,7 @@ fn a_named_id_column_is_stored_typed_by_id_type() {
 #[test]
 fn a_point_column_with_a_non_finite_coordinate_is_an_lpg_column() {
     use crate::types::Srid;
-    let pt = |x: f64| crate::test_support::values::point(Srid::Cartesian2D, &[x, 1.0]);
+    let pt = |x: f64| crate::test_support::r#gen::values::point(Srid::Cartesian2D, &[x, 1.0]);
     let (d, e) = crate::tx::tests::db();
     let dir = files_dir(&d, "x");
     let nodes: Vec<GenNode> = [f64::NAN, 2.0]

@@ -5,7 +5,7 @@
 mod index {
     use std::collections::BTreeSet;
 
-    use rand::rngs::StdRng;
+    use rand::rngs::ChaCha8Rng;
     use rand::{RngExt, SeedableRng};
 
     use super::super::build::{Hook, Phase};
@@ -14,7 +14,7 @@ mod index {
     use crate::storage::btree::Write;
     use crate::storage::error::Error;
     use crate::sync::{Arc, Mutex, mpsc};
-    use crate::test_support::{OWNER, graph_dir, mid_batch, seed};
+    use crate::test_support::{OWNER, graph_dir, lpg_test, mid_batch};
     use crate::tx::Isolation;
     use crate::tx::tests::{db, pause_gc, reopen, until_waiting};
     use crate::types::spatial::Srid;
@@ -133,7 +133,7 @@ mod index {
 
     /// A value of property `p`: integers and floats of a few values, so
     /// that 2 and 2.0 meet, a string, or nothing.
-    fn small_value(rng: &mut StdRng) -> Option<Value> {
+    fn small_value(rng: &mut ChaCha8Rng) -> Option<Value> {
         match rng.random_range(0..6) {
             0 => None,
             1 => Some(Value::Float(f64::from(rng.random_range(0..5)))),
@@ -142,7 +142,7 @@ mod index {
         }
     }
 
-    fn node_props(rng: &mut StdRng, k: &Tokens) -> Vec<(u64, Value)> {
+    fn node_props(rng: &mut ChaCha8Rng, k: &Tokens) -> Vec<(u64, Value)> {
         let mut props = Vec::new();
         if let Some(v) = small_value(rng) {
             props.push((k.p, v));
@@ -161,7 +161,7 @@ mod index {
         props
     }
 
-    fn node_labels(rng: &mut StdRng, k: &Tokens) -> Vec<u64> {
+    fn node_labels(rng: &mut ChaCha8Rng, k: &Tokens) -> Vec<u64> {
         match rng.random_range(0..4) {
             0 => vec![],
             1 => vec![k.m],
@@ -171,7 +171,13 @@ mod index {
     }
 
     /// Seeds `n` random nodes and `n` random edges between them into `g`.
-    fn seed_graph(e: &Engine, rng: &mut StdRng, k: &Tokens, graph_id: u64, n: usize) -> Vec<u64> {
+    fn seed_graph(
+        e: &Engine,
+        rng: &mut ChaCha8Rng,
+        k: &Tokens,
+        graph_id: u64,
+        n: usize,
+    ) -> Vec<u64> {
         let mut tx = e.begin(Isolation::Serializable).unwrap();
         let g = tx.graph(graph_id).unwrap();
         let mut nodes = Vec::new();
@@ -239,7 +245,7 @@ mod index {
 
     /// Checks seeded queries of every index of `ix` against full scans in
     /// one transaction, which first makes changes of its own.
-    fn assert_queries_match_scans(e: &Engine, rng: &mut StdRng, k: &Tokens, ix: &Indexes) {
+    fn assert_queries_match_scans(e: &Engine, rng: &mut ChaCha8Rng, k: &Tokens, ix: &Indexes) {
         let mut tx = e.begin(Isolation::Serializable).unwrap();
         let g = graph(&mut tx);
         // Changes of the transaction itself, which the index entries do not
@@ -360,42 +366,43 @@ mod index {
         tx.abort();
     }
 
-    /// FR-IDX-001 (storage part): one index of each kind, built over
-    /// seeded data, returns for seeded queries the same elements as a full
-    /// scan at the same snapshot, also with the transaction's own changes
-    /// and after further commits maintain them.
-    #[test]
-    fn one_index_of_each_kind_returns_what_a_full_scan_returns() {
-        let (_d, e) = db();
-        let mut rng = StdRng::seed_from_u64(seed());
-        let k = tokens(&e);
-        let nodes = seed_graph(&e, &mut rng, &k, DEFAULT_GRAPH_ID, 300);
-        let ix = create_indexes(&e, &k, DEFAULT_GRAPH_ID);
-        assert_queries_match_scans(&e, &mut rng, &k, &ix);
-        // Commits after the indexes are ONLINE maintain them.
-        for i in 0..30 {
-            let mut tx = e.begin(Isolation::Serializable).unwrap();
-            let g = graph(&mut tx);
-            let n = nodes[i * 7 % nodes.len()];
-            if tx.node(&g, n).unwrap().is_some() {
-                match i % 3 {
-                    0 => tx.set_node(&g, n, &node_labels(&mut rng, &k), &node_props(&mut rng, &k)),
-                    1 => tx.delete_node(&g, n, true).map(drop),
-                    _ => tx.remove_property(&g, n, k.p),
+    lpg_test! {
+        /// FR-IDX-001 (storage part): one index of each kind, built over
+        /// seeded data, returns for seeded queries the same elements as a full
+        /// scan at the same snapshot, also with the transaction's own changes
+        /// and after further commits maintain them.
+        fn one_index_of_each_kind_returns_what_a_full_scan_returns(ctx) {
+            let (_d, e) = db();
+            let mut rng = ctx.stream("data");
+            let k = tokens(&e);
+            let nodes = seed_graph(&e, &mut rng, &k, DEFAULT_GRAPH_ID, 300);
+            let ix = create_indexes(&e, &k, DEFAULT_GRAPH_ID);
+            assert_queries_match_scans(&e, &mut rng, &k, &ix);
+            // Commits after the indexes are ONLINE maintain them.
+            for i in 0..30 {
+                let mut tx = e.begin(Isolation::Serializable).unwrap();
+                let g = graph(&mut tx);
+                let n = nodes[i * 7 % nodes.len()];
+                if tx.node(&g, n).unwrap().is_some() {
+                    match i % 3 {
+                        0 => tx.set_node(&g, n, &node_labels(&mut rng, &k), &node_props(&mut rng, &k)),
+                        1 => tx.delete_node(&g, n, true).map(drop),
+                        _ => tx.remove_property(&g, n, k.p),
+                    }
+                    .unwrap();
                 }
-                .unwrap();
+                tx.create_node(&g, &[k.l], &node_props(&mut rng, &k))
+                    .unwrap();
+                tx.commit().unwrap();
             }
-            tx.create_node(&g, &[k.l], &node_props(&mut rng, &k))
-                .unwrap();
-            tx.commit().unwrap();
+            assert_queries_match_scans(&e, &mut rng, &k, &ix);
+            assert_intact(&e);
         }
-        assert_queries_match_scans(&e, &mut rng, &k, &ix);
-        assert_intact(&e);
     }
 
     /// One writer's random commit: an insert, an update or a delete of a
     /// node of `L`, or of an edge of `T`.
-    fn writer_commit(e: &Engine, rng: &mut StdRng, k: &Tokens) {
+    fn writer_commit(e: &Engine, rng: &mut ChaCha8Rng, k: &Tokens) {
         loop {
             let mut tx = e.begin(Isolation::Serializable).unwrap();
             let g = graph(&mut tx);
@@ -433,12 +440,13 @@ mod index {
     }
 
     /// Eight writer threads each commit `n` random changes while the build
-    /// stays paused; returns once they have all committed.
-    fn eight_writers(e: &Engine, k: &Tokens, n: usize, round: u64) {
+    /// stays paused; returns once they have all committed. Writer `w` of
+    /// round `round` draws from the seed `base ^ (round << 8) ^ w`.
+    fn eight_writers(e: &Engine, k: &Tokens, n: usize, round: u64, base: u64) {
         std::thread::scope(|s| {
             for w in 0..8 {
                 s.spawn(move || {
-                    let mut rng = StdRng::seed_from_u64(seed() ^ (round << 8) ^ w);
+                    let mut rng = ChaCha8Rng::seed_from_u64(base ^ (round << 8) ^ w);
                     for _ in 0..n {
                         writer_commit(e, &mut rng, k);
                     }
@@ -447,53 +455,55 @@ mod index {
         });
     }
 
-    /// FR-IDX-005: with the build paused after its scan, during its replay
-    /// and before its ONLINE commit, 8 writer threads commit inserts,
-    /// updates and deletes while the builder stays paused; the ONLINE index
-    /// then passes the integrity check against the data, and its
-    /// statistics equal a recount.
-    #[test]
-    fn eight_writers_commit_while_a_build_is_paused_and_the_online_index_matches_the_data() {
-        let (_d, e) = db();
-        let mut rng = StdRng::seed_from_u64(seed());
-        let k = tokens(&e);
-        seed_graph(&e, &mut rng, &k, DEFAULT_GRAPH_ID, 300);
-        let g = gate(&e, &[Phase::Scanned, Phase::Replaying, Phase::BeforeOnline]);
-        let mut ids = Vec::new();
-        // Two builds, one after the other; each pauses at the three points
-        // while eight writers commit.
-        for (i, (kind, entity, token, props)) in [
-            (SchemaKind::Range, Entity::Node, k.l, vec![k.p]),
-            (SchemaKind::Lookup, Entity::Edge, 0, vec![]),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let id = e
-                .create_index(DEFAULT_GRAPH_ID, kind, entity, token, &props)
-                .unwrap();
-            ids.push(id);
-            for (j, p) in [Phase::Scanned, Phase::Replaying, Phase::BeforeOnline]
-                .into_iter()
-                .enumerate()
+    lpg_test! {
+        /// FR-IDX-005: with the build paused after its scan, during its replay
+        /// and before its ONLINE commit, 8 writer threads commit inserts,
+        /// updates and deletes while the builder stays paused; the ONLINE index
+        /// then passes the integrity check against the data, and its
+        /// statistics equal a recount.
+        fn eight_writers_commit_while_a_build_is_paused_and_the_online_index_matches_the_data(ctx) {
+            let base: u64 = rand::RngExt::random(ctx.rng());
+            let (_d, e) = db();
+            let mut rng = ctx.stream("data");
+            let k = tokens(&e);
+            seed_graph(&e, &mut rng, &k, DEFAULT_GRAPH_ID, 300);
+            let g = gate(&e, &[Phase::Scanned, Phase::Replaying, Phase::BeforeOnline]);
+            let mut ids = Vec::new();
+            // Two builds, one after the other; each pauses at the three points
+            // while eight writers commit.
+            for (i, (kind, entity, token, props)) in [
+                (SchemaKind::Range, Entity::Node, k.l, vec![k.p]),
+                (SchemaKind::Lookup, Entity::Edge, 0, vec![]),
+            ]
+            .into_iter()
+            .enumerate()
             {
-                g.wait(p);
-                assert_eq!(e.core().catalog.schema()[&id].state, State::Populating);
-                // Enough side-tree records that the replay takes more than
-                // one chunk.
-                eight_writers(&e, &k, 25, (i * 3 + j) as u64);
-                g.resume.send(()).unwrap();
+                let id = e
+                    .create_index(DEFAULT_GRAPH_ID, kind, entity, token, &props)
+                    .unwrap();
+                ids.push(id);
+                for (j, p) in [Phase::Scanned, Phase::Replaying, Phase::BeforeOnline]
+                    .into_iter()
+                    .enumerate()
+                {
+                    g.wait(p);
+                    assert_eq!(e.core().catalog.schema()[&id].state, State::Populating);
+                    // Enough side-tree records that the replay takes more than
+                    // one chunk.
+                    eight_writers(&e, &k, 25, (i * 3 + j) as u64, base);
+                    g.resume.send(()).unwrap();
+                }
+                e.wait_index(id).unwrap();
+                assert_eq!(e.core().catalog.schema()[&id].state, State::Online);
             }
-            e.wait_index(id).unwrap();
-            assert_eq!(e.core().catalog.schema()[&id].state, State::Online);
+            assert_intact(&e);
+            let st = e.core().catalog.stats().counts().clone();
+            assert!(
+                st.keys()
+                    .any(|s| matches!(s, StatKey::Index { index, .. } if *index == ids[0]))
+            );
+            assert_queries_after_writers(&e, &k, &ids);
         }
-        assert_intact(&e);
-        let st = e.core().catalog.stats().counts().clone();
-        assert!(
-            st.keys()
-                .any(|s| matches!(s, StatKey::Index { index, .. } if *index == ids[0]))
-        );
-        assert_queries_after_writers(&e, &k, &ids);
     }
 
     /// The range index of `ids[0]` answers like a scan after the writers.
@@ -671,161 +681,162 @@ mod index {
         assert_intact(&e);
     }
 
-    /// FR-TYPE-005 (storage part): distance queries over seeded points in
-    /// the four systems, among them points outside the curve extents,
-    /// WGS-84 points beyond the date line or a pole, and SRID 4979 points
-    /// with negative heights, return the same set with and without the
-    /// point index.
-    #[test]
-    fn distance_queries_return_the_same_set_with_and_without_the_point_index() {
-        let (_d, e) = db();
-        let mut rng = StdRng::seed_from_u64(seed());
-        let k = tokens(&e);
-        let systems = [
-            Srid::Cartesian2D,
-            Srid::Cartesian3D,
-            Srid::Wgs84_2D,
-            Srid::Wgs84_3D,
-        ];
-        let coord = |rng: &mut StdRng, s: Srid, i: usize| -> f64 {
-            let wide = rng.random_bool(0.15);
-            match (s, i) {
-                (Srid::Wgs84_2D | Srid::Wgs84_3D, 0) if !wide => rng.random_range(-180.0..180.0),
-                (Srid::Wgs84_2D | Srid::Wgs84_3D, 1) if !wide => rng.random_range(-90.0..90.0),
-                // Longitudes and latitudes past their extents.
-                (Srid::Wgs84_2D | Srid::Wgs84_3D, 0 | 1) => rng.random_range(-400.0..400.0),
-                // Heights: negative ones, some below the extent.
-                (Srid::Wgs84_3D, _) if wide => rng.random_range(-3_000_000.0..3_000_000.0),
-                (Srid::Wgs84_3D, _) => rng.random_range(-20_000.0..20_000.0),
-                // Cartesian, some past ±1 000 000.
-                _ if wide => rng.random_range(-5_000_000.0..5_000_000.0),
-                _ => rng.random_range(-2_000.0..2_000.0),
-            }
-        };
-        let point = |rng: &mut StdRng, s: Srid| {
-            let c: Vec<f64> = (0..s.dims()).map(|i| coord(rng, s, i)).collect();
-            Point::new(s, &c).unwrap()
-        };
-        let mut tx = e.begin(Isolation::Serializable).unwrap();
-        let g = graph(&mut tx);
-        for _ in 0..600 {
-            let s = systems[rng.random_range(0..4)];
-            let p = point(&mut rng, s);
-            tx.create_node(&g, &[k.l], &[(k.loc, Value::Point(Box::new(p)))])
-                .unwrap();
-        }
-        // Points near the date line, near the poles and on the edges.
-        for c in [
-            [179.99, 0.0],
-            [-179.99, 0.0],
-            [10.0, 89.99],
-            [-50.0, -89.99],
-            [180.0, 90.0],
-        ] {
-            for s in [Srid::Wgs84_2D, Srid::Wgs84_3D] {
-                let mut v = c.to_vec();
-                if s == Srid::Wgs84_3D {
-                    v.push(-1_000.0);
+    lpg_test! {
+        /// FR-TYPE-005 (storage part): distance queries over seeded points in
+        /// the four systems, among them points outside the curve extents,
+        /// WGS-84 points beyond the date line or a pole, and SRID 4979 points
+        /// with negative heights, return the same set with and without the
+        /// point index.
+        fn distance_queries_return_the_same_set_with_and_without_the_point_index(ctx) {
+            let (_d, e) = db();
+            let mut rng = ctx.stream("data");
+            let k = tokens(&e);
+            let systems = [
+                Srid::Cartesian2D,
+                Srid::Cartesian3D,
+                Srid::Wgs84_2D,
+                Srid::Wgs84_3D,
+            ];
+            let coord = |rng: &mut ChaCha8Rng, s: Srid, i: usize| -> f64 {
+                let wide = rng.random_bool(0.15);
+                match (s, i) {
+                    (Srid::Wgs84_2D | Srid::Wgs84_3D, 0) if !wide => rng.random_range(-180.0..180.0),
+                    (Srid::Wgs84_2D | Srid::Wgs84_3D, 1) if !wide => rng.random_range(-90.0..90.0),
+                    // Longitudes and latitudes past their extents.
+                    (Srid::Wgs84_2D | Srid::Wgs84_3D, 0 | 1) => rng.random_range(-400.0..400.0),
+                    // Heights: negative ones, some below the extent.
+                    (Srid::Wgs84_3D, _) if wide => rng.random_range(-3_000_000.0..3_000_000.0),
+                    (Srid::Wgs84_3D, _) => rng.random_range(-20_000.0..20_000.0),
+                    // Cartesian, some past ±1 000 000.
+                    _ if wide => rng.random_range(-5_000_000.0..5_000_000.0),
+                    _ => rng.random_range(-2_000.0..2_000.0),
                 }
-                let p = Point::new(s, &v).unwrap();
+            };
+            let point = |rng: &mut ChaCha8Rng, s: Srid| {
+                let c: Vec<f64> = (0..s.dims()).map(|i| coord(rng, s, i)).collect();
+                Point::new(s, &c).unwrap()
+            };
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            let g = graph(&mut tx);
+            for _ in 0..600 {
+                let s = systems[rng.random_range(0..4)];
+                let p = point(&mut rng, s);
                 tx.create_node(&g, &[k.l], &[(k.loc, Value::Point(Box::new(p)))])
                     .unwrap();
             }
-        }
-        // SRID 4979 points 3 000 km below the surface, along the equator:
-        // at that height an angle covers about half the distance it covers
-        // on the sphere, so a box sized with the plain radius misses them.
-        let deep = -3_000_000.0;
-        for lon in [10.0, 20.0, 30.0, 40.0] {
-            let p = Point::new(Srid::Wgs84_3D, &[lon, 0.0, deep]).unwrap();
-            tx.create_node(&g, &[k.l], &[(k.loc, Value::Point(Box::new(p)))])
+            // Points near the date line, near the poles and on the edges.
+            for c in [
+                [179.99, 0.0],
+                [-179.99, 0.0],
+                [10.0, 89.99],
+                [-50.0, -89.99],
+                [180.0, 90.0],
+            ] {
+                for s in [Srid::Wgs84_2D, Srid::Wgs84_3D] {
+                    let mut v = c.to_vec();
+                    if s == Srid::Wgs84_3D {
+                        v.push(-1_000.0);
+                    }
+                    let p = Point::new(s, &v).unwrap();
+                    tx.create_node(&g, &[k.l], &[(k.loc, Value::Point(Box::new(p)))])
+                        .unwrap();
+                }
+            }
+            // SRID 4979 points 3 000 km below the surface, along the equator:
+            // at that height an angle covers about half the distance it covers
+            // on the sphere, so a box sized with the plain radius misses them.
+            let deep = -3_000_000.0;
+            for lon in [10.0, 20.0, 30.0, 40.0] {
+                let p = Point::new(Srid::Wgs84_3D, &[lon, 0.0, deep]).unwrap();
+                tx.create_node(&g, &[k.l], &[(k.loc, Value::Point(Box::new(p)))])
+                    .unwrap();
+            }
+            // Audit F3 (M6): a point within `wide` of the deep origin whose
+            // mean height with it is below the origin's: at height `deep - a`,
+            // with `a = wide² / 2 (R + deep)`, the angle it may lie at exceeds
+            // `wide / (R + deep)`, the angular radius of a box sized on the
+            // origin's own height.
+            let wide: f64 = 3_000_000.0;
+            let sphere = spatial::EARTH_RADIUS + deep;
+            let a = wide * wide / (2.0 * sphere);
+            let angle = (wide * wide * 0.998 - a * a).sqrt() / (sphere - a / 2.0);
+            assert!(angle > wide / sphere * 1.01, "precondition: {angle}");
+            let low = Point::new(Srid::Wgs84_3D, &[0.0, angle.to_degrees(), deep - a]).unwrap();
+            tx.create_node(&g, &[k.l], &[(k.loc, Value::Point(Box::new(low)))])
                 .unwrap();
-        }
-        // Audit F3 (M6): a point within `wide` of the deep origin whose
-        // mean height with it is below the origin's: at height `deep - a`,
-        // with `a = wide² / 2 (R + deep)`, the angle it may lie at exceeds
-        // `wide / (R + deep)`, the angular radius of a box sized on the
-        // origin's own height.
-        let wide: f64 = 3_000_000.0;
-        let sphere = spatial::EARTH_RADIUS + deep;
-        let a = wide * wide / (2.0 * sphere);
-        let angle = (wide * wide * 0.998 - a * a).sqrt() / (sphere - a / 2.0);
-        assert!(angle > wide / sphere * 1.01, "precondition: {angle}");
-        let low = Point::new(Srid::Wgs84_3D, &[0.0, angle.to_degrees(), deep - a]).unwrap();
-        tx.create_node(&g, &[k.l], &[(k.loc, Value::Point(Box::new(low)))])
-            .unwrap();
-        tx.commit().unwrap();
-        let ix = e
-            .create_index(
-                DEFAULT_GRAPH_ID,
-                SchemaKind::Point,
-                Entity::Node,
-                k.l,
-                &[k.loc],
-            )
-            .unwrap();
-        e.wait_index(ix).unwrap();
-        let mut tx = e.begin(Isolation::Serializable).unwrap();
-        let g = graph(&mut tx);
-        let ns = scan(&mut tx, &g, Entity::Node);
-        let mut nonempty = 0;
-        let origin = Point::new(Srid::Wgs84_3D, &[0.0, 0.0, deep]).unwrap();
-        assert!(spatial::distance(&origin, &low).is_some_and(|d| d <= wide));
-        // The boxes themselves hold it: the Hilbert ranges cover more than
-        // the boxes, so the query alone may not show a box too small.
-        let (lc, boxes) = (low.coords(), spatial::distance_boxes(&origin, wide));
-        assert!(
-            boxes.iter().any(|(lo, hi)| {
-                (0..3).all(|i| lo.coords()[i] <= lc[i] && lc[i] <= hi.coords()[i])
-            }),
-            "{low:?} lies outside {boxes:?}"
-        );
-        for r in [10.0_f64, 20.0, 30.0, 40.0]
-            .map(|lon| (spatial::EARTH_RADIUS + deep) * lon.to_radians() * 1.000_001)
-            .into_iter()
-            .chain([wide])
-        {
-            let got = tx.index_within(&g, ix, &origin, r).unwrap();
-            let want: Vec<u64> = ns
-                .iter()
-                .filter(|(_, el)| {
-                    matches!(get(el, k.loc), Some(Value::Point(p))
-                        if spatial::distance(&origin, p).is_some_and(|d| d <= r))
-                })
-                .map(|x| x.0)
-                .collect();
-            assert_eq!(got, want, "within {r} of {origin:?}");
-            assert!(!want.is_empty());
-        }
-        for i in 0..240 {
-            let s = systems[i % 4];
-            let c = point(&mut rng, s);
-            let r = match rng.random_range(0..5) {
-                0 => 0.0,
-                1 => rng.random_range(0.0..1_000.0),
-                2 => rng.random_range(0.0..200_000.0),
-                3 => rng.random_range(0.0..3_000_000.0),
-                _ => rng.random_range(0.0..30_000_000.0),
-            };
-            let want: BTreeSet<u64> = ns
-                .iter()
-                .filter(|(_, el)| {
-                    matches!(get(el, k.loc), Some(Value::Point(p))
-                        if spatial::distance(&c, p).is_some_and(|d| d <= r))
-                })
-                .map(|x| x.0)
-                .collect();
-            let got: BTreeSet<u64> = tx
-                .index_within(&g, ix, &c, r)
-                .unwrap()
+            tx.commit().unwrap();
+            let ix = e
+                .create_index(
+                    DEFAULT_GRAPH_ID,
+                    SchemaKind::Point,
+                    Entity::Node,
+                    k.l,
+                    &[k.loc],
+                )
+                .unwrap();
+            e.wait_index(ix).unwrap();
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            let g = graph(&mut tx);
+            let ns = scan(&mut tx, &g, Entity::Node);
+            let mut nonempty = 0;
+            let origin = Point::new(Srid::Wgs84_3D, &[0.0, 0.0, deep]).unwrap();
+            assert!(spatial::distance(&origin, &low).is_some_and(|d| d <= wide));
+            // The boxes themselves hold it: the Hilbert ranges cover more than
+            // the boxes, so the query alone may not show a box too small.
+            let (lc, boxes) = (low.coords(), spatial::distance_boxes(&origin, wide));
+            assert!(
+                boxes.iter().any(|(lo, hi)| {
+                    (0..3).all(|i| lo.coords()[i] <= lc[i] && lc[i] <= hi.coords()[i])
+                }),
+                "{low:?} lies outside {boxes:?}"
+            );
+            for r in [10.0_f64, 20.0, 30.0, 40.0]
+                .map(|lon| (spatial::EARTH_RADIUS + deep) * lon.to_radians() * 1.000_001)
                 .into_iter()
-                .collect();
-            assert_eq!(got, want, "within {r} of {c:?}");
-            nonempty += usize::from(!want.is_empty());
+                .chain([wide])
+            {
+                let got = tx.index_within(&g, ix, &origin, r).unwrap();
+                let want: Vec<u64> = ns
+                    .iter()
+                    .filter(|(_, el)| {
+                        matches!(get(el, k.loc), Some(Value::Point(p))
+                            if spatial::distance(&origin, p).is_some_and(|d| d <= r))
+                    })
+                    .map(|x| x.0)
+                    .collect();
+                assert_eq!(got, want, "within {r} of {origin:?}");
+                assert!(!want.is_empty());
+            }
+            for i in 0..240 {
+                let s = systems[i % 4];
+                let c = point(&mut rng, s);
+                let r = match rng.random_range(0..5) {
+                    0 => 0.0,
+                    1 => rng.random_range(0.0..1_000.0),
+                    2 => rng.random_range(0.0..200_000.0),
+                    3 => rng.random_range(0.0..3_000_000.0),
+                    _ => rng.random_range(0.0..30_000_000.0),
+                };
+                let want: BTreeSet<u64> = ns
+                    .iter()
+                    .filter(|(_, el)| {
+                        matches!(get(el, k.loc), Some(Value::Point(p))
+                            if spatial::distance(&c, p).is_some_and(|d| d <= r))
+                    })
+                    .map(|x| x.0)
+                    .collect();
+                let got: BTreeSet<u64> = tx
+                    .index_within(&g, ix, &c, r)
+                    .unwrap()
+                    .into_iter()
+                    .collect();
+                assert_eq!(got, want, "within {r} of {c:?}");
+                nonempty += usize::from(!want.is_empty());
+            }
+            assert!(nonempty > 60, "the queries find points: {nonempty}");
+            tx.abort();
+            assert_intact(&e);
         }
-        assert!(nonempty > 60, "the queries find points: {nonempty}");
-        tx.abort();
-        assert_intact(&e);
     }
 
     /// TS-17: an index's statistics are its entries and distinct keys; they
@@ -1212,37 +1223,39 @@ mod index {
         crate::test_support::wait_until("the commit latch is free", || e.store().latch_is_free());
     }
 
-    /// FR-IDX-005 and TS-18 (rmp #33, sprint DECISION 65): with an index
-    /// build paused inside its page writes, the commit latch is free, and
-    /// eight writer threads commit inserts, updates and deletes of the
-    /// indexed label and of others while the builder stays paused. The build
-    /// then ends ONLINE, the index matches the data and the database passes
-    /// the integrity check.
-    #[test]
-    fn writers_commit_while_an_index_build_is_paused_in_its_page_writes() {
-        let (_d, e) = db();
-        let mut rng = StdRng::seed_from_u64(seed());
-        let k = tokens(&e);
-        seed_graph(&e, &mut rng, &k, DEFAULT_GRAPH_ID, 300);
-        let gate = page_gate(&e);
-        let id = e
-            .create_index(
-                DEFAULT_GRAPH_ID,
-                SchemaKind::Range,
-                Entity::Node,
-                k.l,
-                &[k.p],
-            )
-            .unwrap();
-        gate.wait();
-        until_latch_free(&e);
-        eight_writers(&e, &k, 10, 0);
-        assert_eq!(e.core().catalog.schema()[&id].state, State::Populating);
-        gate.resume.send(()).unwrap();
-        e.wait_index(id).unwrap();
-        assert_eq!(e.core().catalog.schema()[&id].state, State::Online);
-        assert_intact(&e);
-        assert_queries_after_writers(&e, &k, &[id]);
+    lpg_test! {
+        /// FR-IDX-005 and TS-18 (rmp #33, sprint DECISION 65): with an index
+        /// build paused inside its page writes, the commit latch is free, and
+        /// eight writer threads commit inserts, updates and deletes of the
+        /// indexed label and of others while the builder stays paused. The build
+        /// then ends ONLINE, the index matches the data and the database passes
+        /// the integrity check.
+        fn writers_commit_while_an_index_build_is_paused_in_its_page_writes(ctx) {
+            let base: u64 = rand::RngExt::random(ctx.rng());
+            let (_d, e) = db();
+            let mut rng = ctx.stream("data");
+            let k = tokens(&e);
+            seed_graph(&e, &mut rng, &k, DEFAULT_GRAPH_ID, 300);
+            let gate = page_gate(&e);
+            let id = e
+                .create_index(
+                    DEFAULT_GRAPH_ID,
+                    SchemaKind::Range,
+                    Entity::Node,
+                    k.l,
+                    &[k.p],
+                )
+                .unwrap();
+            gate.wait();
+            until_latch_free(&e);
+            eight_writers(&e, &k, 10, 0, base);
+            assert_eq!(e.core().catalog.schema()[&id].state, State::Populating);
+            gate.resume.send(()).unwrap();
+            e.wait_index(id).unwrap();
+            assert_eq!(e.core().catalog.schema()[&id].state, State::Online);
+            assert_intact(&e);
+            assert_queries_after_writers(&e, &k, &[id]);
+        }
     }
 
     /// FR-IDX-006 (rmp #34, sprint DECISION 65): with the owned index of a
@@ -1639,71 +1652,73 @@ mod index {
         assert_intact(&e);
     }
 
-    /// Audit F2 (FR-IDX-005): a build interrupted after its install
-    /// committed resumes, at the next open, at its replay: it does not scan
-    /// again and frees none of the installed tree's pages (a rebuild would
-    /// free them all in its one latched install). Writers commit while the
-    /// resumed build is paused; the index then matches the data.
-    #[test]
-    fn a_build_restarted_after_its_install_resumes_at_its_replay() {
-        let (d, e) = db();
-        let k = tokens(&e);
-        seed_l(&e, DEFAULT_GRAPH_ID, k.l, k.p, 3000);
-        let core = e.core_arc();
-        let gt = gate(&e, &[Phase::Installed]);
-        let id = e
-            .create_index(
-                DEFAULT_GRAPH_ID,
-                SchemaKind::Range,
-                Entity::Node,
-                k.l,
-                &[k.p],
-            )
-            .unwrap();
-        gt.wait(Phase::Installed);
-        // A close while the build is paused: the build stops at its next
-        // step, its index POPULATING.
-        std::thread::scope(|s| {
-            let closer = s.spawn(move || e.close());
-            crate::test_support::wait_until("the close stops the builds", || core.builds.stopped());
+    lpg_test! {
+        /// Audit F2 (FR-IDX-005): a build interrupted after its install
+        /// committed resumes, at the next open, at its replay: it does not scan
+        /// again and frees none of the installed tree's pages (a rebuild would
+        /// free them all in its one latched install). Writers commit while the
+        /// resumed build is paused; the index then matches the data.
+        fn a_build_restarted_after_its_install_resumes_at_its_replay(ctx) {
+            let base: u64 = rand::RngExt::random(ctx.rng());
+            let (d, e) = db();
+            let k = tokens(&e);
+            seed_l(&e, DEFAULT_GRAPH_ID, k.l, k.p, 3000);
+            let core = e.core_arc();
+            let gt = gate(&e, &[Phase::Installed]);
+            let id = e
+                .create_index(
+                    DEFAULT_GRAPH_ID,
+                    SchemaKind::Range,
+                    Entity::Node,
+                    k.l,
+                    &[k.p],
+                )
+                .unwrap();
+            gt.wait(Phase::Installed);
+            // A close while the build is paused: the build stops at its next
+            // step, its index POPULATING.
+            std::thread::scope(|s| {
+                let closer = s.spawn(move || e.close());
+                crate::test_support::wait_until("the close stops the builds", || core.builds.stopped());
+                gt.resume.send(()).unwrap();
+                closer.join().unwrap().unwrap();
+            });
+            drop((core, gt));
+            let hold = || super::super::build::HOLD_RESTARTS.lock().unwrap();
+            hold().push(d.path().to_path_buf());
+            let e = reopen(d.path());
+            hold().retain(|x| x != d.path());
+            pause_gc(&e);
+            let def = e.core().catalog.schema()[&id].clone();
+            assert_eq!(def.state, State::Populating);
+            let t = e.store().tree(def.tree).unwrap().unwrap();
+            assert!(
+                !e.store().is_empty_leaf(t).unwrap(),
+                "precondition: the tree was installed"
+            );
+            let most = Arc::new(crate::sync::atomic::AtomicUsize::new(0));
+            let m = most.clone();
+            *e.core().wal.points.batch_body.lock().unwrap() = Some(Box::new(move |freed| {
+                m.fetch_max(freed, crate::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }));
+            let (gt, seen) = gate_at(&e, &[(Phase::Installed, 1)]);
+            restart_builds(&e).unwrap();
+            gt.wait(Phase::Installed);
+            until_latch_free(&e);
+            eight_writers(&e, &k, 10, 0, base);
             gt.resume.send(()).unwrap();
-            closer.join().unwrap().unwrap();
-        });
-        drop((core, gt));
-        let hold = || super::super::build::HOLD_RESTARTS.lock().unwrap();
-        hold().push(d.path().to_path_buf());
-        let e = reopen(d.path());
-        hold().retain(|x| x != d.path());
-        pause_gc(&e);
-        let def = e.core().catalog.schema()[&id].clone();
-        assert_eq!(def.state, State::Populating);
-        let t = e.store().tree(def.tree).unwrap().unwrap();
-        assert!(
-            !e.store().is_empty_leaf(t).unwrap(),
-            "precondition: the tree was installed"
-        );
-        let most = Arc::new(crate::sync::atomic::AtomicUsize::new(0));
-        let m = most.clone();
-        *e.core().wal.points.batch_body.lock().unwrap() = Some(Box::new(move |freed| {
-            m.fetch_max(freed, crate::sync::atomic::Ordering::SeqCst);
-            Ok(())
-        }));
-        let (gt, seen) = gate_at(&e, &[(Phase::Installed, 1)]);
-        restart_builds(&e).unwrap();
-        gt.wait(Phase::Installed);
-        until_latch_free(&e);
-        eight_writers(&e, &k, 10, 0);
-        gt.resume.send(()).unwrap();
-        e.wait_index(id).unwrap();
-        assert_eq!(e.core().catalog.schema()[&id].state, State::Online);
-        assert!(
-            !seen.lock().unwrap().contains(&Phase::Scanning),
-            "the restarted build scanned again"
-        );
-        // The collector is paused: no batch of this run frees a page.
-        assert_eq!(most.load(crate::sync::atomic::Ordering::SeqCst), 0);
-        assert_intact(&e);
-        assert_queries_after_writers(&e, &k, &[id]);
+            e.wait_index(id).unwrap();
+            assert_eq!(e.core().catalog.schema()[&id].state, State::Online);
+            assert!(
+                !seen.lock().unwrap().contains(&Phase::Scanning),
+                "the restarted build scanned again"
+            );
+            // The collector is paused: no batch of this run frees a page.
+            assert_eq!(most.load(crate::sync::atomic::Ordering::SeqCst), 0);
+            assert_intact(&e);
+            assert_queries_after_writers(&e, &k, &[id]);
+        }
     }
 
     /// Where a build is paused when its index or graph is dropped.
@@ -1807,6 +1822,148 @@ mod index {
                 assert_intact(&e);
             }
         }
+    }
+
+    /// rmp #160: an index drop that overlaps the build's ONLINE commit
+    /// succeeds in both orders, and the index is gone after reopen.
+    /// Switch first: the drop's snapshot precedes the switch, which
+    /// rewrites the definition; the drop deletes it anyway (before the fix,
+    /// 25N11 by the write-write rule). Drop first: the drop holds the
+    /// definition's key while the ONLINE transaction waits for it; the
+    /// switch then fails its write-write rule and the build, retrying
+    /// (rmp #162), finds the definition gone and ends without error.
+    #[test]
+    fn a_drop_overlapping_the_online_commit_succeeds_and_the_index_is_gone_after_reopen() {
+        for drop_first in [false, true] {
+            let (d, e) = db();
+            pause_gc(&e);
+            let k = tokens(&e);
+            seed_l(&e, DEFAULT_GRAPH_ID, k.l, k.p, 20);
+            let phase = if drop_first {
+                Phase::OnlineBegun
+            } else {
+                Phase::BeforeOnline
+            };
+            let (gt, _) = gate_at(&e, &[(phase, 1)]);
+            let id = e
+                .create_index(
+                    DEFAULT_GRAPH_ID,
+                    SchemaKind::Range,
+                    Entity::Node,
+                    k.l,
+                    &[k.p],
+                )
+                .unwrap();
+            let def = e.core().catalog.schema()[&id].clone();
+            gt.wait(phase);
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            assert_eq!(
+                tx.schema_def(DEFAULT_GRAPH_ID, id).unwrap().unwrap().state,
+                State::Populating,
+                "precondition"
+            );
+            if drop_first {
+                assert!(tx.drop_schema(DEFAULT_GRAPH_ID, id).unwrap());
+                gt.resume.send(()).unwrap();
+                // The ONLINE transaction waits for the definition's key.
+                until_waiting(&e, 1);
+                tx.commit().unwrap();
+                e.wait_index(id)
+                    .unwrap_or_else(|x| panic!("drop first: the build ended with {x}"));
+            } else {
+                gt.resume.send(()).unwrap();
+                e.wait_index(id).unwrap();
+                assert_eq!(
+                    e.core().catalog.schema()[&id].state,
+                    State::Online,
+                    "precondition: the switch committed after the drop's snapshot"
+                );
+                assert!(
+                    tx.drop_schema(DEFAULT_GRAPH_ID, id)
+                        .unwrap_or_else(|x| panic!("switch first: the drop failed with {x}"))
+                );
+                tx.commit().unwrap();
+            }
+            assert!(only_default_lookups(e.core().catalog.schema().values()));
+            assert_intact(&e);
+            drop(e);
+            let e = reopen(d.path());
+            assert!(only_default_lookups(e.core().catalog.schema().values()));
+            let mut tx = e.begin(Isolation::Snapshot).unwrap();
+            assert!(tx.schema_def(DEFAULT_GRAPH_ID, id).unwrap().is_none());
+            tx.abort();
+            crate::tx::gc::pass(e.core()).unwrap();
+            for t in [def.tree, def.side] {
+                assert!(e.store().tree(t).unwrap().is_none(), "tree {t} freed");
+            }
+            assert_intact(&e);
+        }
+    }
+
+    /// rmp #162: a serialization failure of the ONLINE commit (TS-18 step
+    /// 6) is retried: the test rewrites the definition, unchanged, after
+    /// the ONLINE transaction's snapshot, so its write fails the
+    /// write-write rule once; the build begins the switch again and the
+    /// index ends ONLINE without a reopen, holding every element (before
+    /// the fix, the build ended with 25N11 and the index stayed
+    /// POPULATING).
+    #[test]
+    fn a_serialization_failure_of_the_online_commit_is_retried_and_the_index_ends_online() {
+        let (_d, e) = db();
+        pause_gc(&e);
+        let k = tokens(&e);
+        let nodes = seed_l(&e, DEFAULT_GRAPH_ID, k.l, k.p, 20);
+        let begun = Arc::new(crate::sync::atomic::AtomicUsize::new(0));
+        let (core, seen) = (Arc::downgrade(&e.core_arc()), begun.clone());
+        let hook: Hook = Arc::new(move |p| {
+            if p != Phase::OnlineBegun
+                || seen.fetch_add(1, crate::sync::atomic::Ordering::SeqCst) > 0
+            {
+                return;
+            }
+            let Some(core) = core.upgrade() else { return };
+            let h = Engine::handle(core);
+            let def = h
+                .core()
+                .catalog
+                .schema()
+                .values()
+                .find(|s| s.state == State::Populating)
+                .cloned()
+                .expect("the index is POPULATING");
+            let mut tx = h.begin(Isolation::Serializable).unwrap();
+            let cat = tx.tree(crate::catalog::CATALOG_TREE).unwrap();
+            tx.put(cat, &schema_key(def.graph, def.id), &def.encode())
+                .unwrap();
+            tx.commit().unwrap();
+        });
+        *e.core().builds.hook.lock().unwrap() = Some(hook);
+        let id = e
+            .create_index(
+                DEFAULT_GRAPH_ID,
+                SchemaKind::Range,
+                Entity::Node,
+                k.l,
+                &[k.p],
+            )
+            .unwrap();
+        e.wait_index(id)
+            .unwrap_or_else(|x| panic!("the build ended with {x}"));
+        assert_eq!(
+            begun.load(crate::sync::atomic::Ordering::SeqCst),
+            2,
+            "the switch began twice"
+        );
+        assert_eq!(e.core().catalog.schema()[&id].state, State::Online);
+        let mut tx = e.begin(Isolation::Snapshot).unwrap();
+        let g = graph(&mut tx);
+        let mut got = tx.index_scan(&g, id, b"", None).unwrap();
+        tx.abort();
+        got.sort_unstable();
+        let mut want = nodes;
+        want.sort_unstable();
+        assert_eq!(got, want);
+        assert_intact(&e);
     }
 
     /// Audit F3 (M15, TS-12): the index check finds an entry whose element
@@ -2313,116 +2470,122 @@ mod index {
         assert!(install_waits(&e) > 0, "the release did not wait");
     }
 
-    /// FR-OPS-001, TS-26, rmp #18's commit-point property with a build:
-    /// four threads commit nodes while an index build runs and a backup,
-    /// paused after copying the data file, overlaps the build's page writes
-    /// and install. The restored database holds exactly the commits up to
-    /// one commit point, every commit that returned before the backup,
-    /// passes the integrity check, and its restarted build ends ONLINE with
-    /// an index that answers as a full scan.
-    #[test]
-    fn a_backup_under_four_committers_and_an_index_build_restores_to_one_commit_point() {
-        let (_d, e) = db();
-        let k = tokens(&e);
-        seed_l(&e, DEFAULT_GRAPH_ID, k.l, k.p, 3000);
-        let seeded: BTreeSet<u64> = {
-            let mut tx = e.begin(Isolation::Snapshot).unwrap();
-            let g = graph(&mut tx);
-            let s = scan(&mut tx, &g, Entity::Node)
-                .into_iter()
-                .map(|x| x.0)
-                .collect();
-            tx.abort();
-            s
-        };
-        let (target, restored) = (graph_dir(), graph_dir());
-        let done = Mutex::new(Vec::<(u64, u64)>::new());
-        let stop = crate::sync::atomic::AtomicBool::new(false);
-        let count = || done.lock().unwrap().len();
-        let (id, before) = std::thread::scope(|s| {
-            for t in 0..4u64 {
-                let (e, done, stop, k) = (&e, &done, &stop, &k);
-                s.spawn(move || {
-                    let mut rng = StdRng::seed_from_u64(seed() ^ t);
-                    while !stop.load(crate::sync::atomic::Ordering::Acquire) {
-                        let mut tx = e.begin(Isolation::Serializable).unwrap();
-                        let g = graph(&mut tx);
-                        let v = Value::Int(rng.random_range(0..5));
-                        let r = tx
-                            .create_node(&g, &[k.l], &[(k.p, v)])
-                            .and_then(|n| tx.commit().map(|ts| (ts.unwrap(), n)));
-                        match r {
-                            Ok(d) => done.lock().unwrap().push(d),
-                            Err(Error::Serialization | Error::Deadlock | Error::Aborted) => {}
-                            Err(x) => panic!("{x}"),
+    lpg_test! {
+        /// FR-OPS-001, TS-26, rmp #18's commit-point property with a build:
+        /// four threads commit nodes while an index build runs and a backup,
+        /// paused after copying the data file, overlaps the build's page writes
+        /// and install. The restored database holds exactly the commits up to
+        /// one commit point, every commit that returned before the backup,
+        /// passes the integrity check, and its restarted build ends ONLINE with
+        /// an index that answers as a full scan.
+        fn a_backup_under_four_committers_and_an_index_build_restores_to_one_commit_point(ctx) {
+            let base: u64 = rand::RngExt::random(ctx.rng());
+            let (_d, e) = db();
+            let k = tokens(&e);
+            seed_l(&e, DEFAULT_GRAPH_ID, k.l, k.p, 3000);
+            let seeded: BTreeSet<u64> = {
+                let mut tx = e.begin(Isolation::Snapshot).unwrap();
+                let g = graph(&mut tx);
+                let s = scan(&mut tx, &g, Entity::Node)
+                    .into_iter()
+                    .map(|x| x.0)
+                    .collect();
+                tx.abort();
+                s
+            };
+            let tmp = ctx.temp_dir().to_path_buf();
+            let (target, restored) = (tmp.join("target"), tmp.join("restored"));
+            for d in [&target, &restored] {
+                std::fs::create_dir(d).unwrap();
+            }
+            let done = Mutex::new(Vec::<(u64, u64)>::new());
+            let stop = crate::sync::atomic::AtomicBool::new(false);
+            let count = || done.lock().unwrap().len();
+            let (id, before) = std::thread::scope(|s| {
+                for t in 0..4u64 {
+                    let (e, done, stop, k) = (&e, &done, &stop, &k);
+                    s.spawn(move || {
+                        let mut rng = ChaCha8Rng::seed_from_u64(base ^ t);
+                        while !stop.load(crate::sync::atomic::Ordering::Acquire) {
+                            let mut tx = e.begin(Isolation::Serializable).unwrap();
+                            let g = graph(&mut tx);
+                            let v = Value::Int(rng.random_range(0..5));
+                            let r = tx
+                                .create_node(&g, &[k.l], &[(k.p, v)])
+                                .and_then(|n| tx.commit().map(|ts| (ts.unwrap(), n)));
+                            match r {
+                                Ok(d) => done.lock().unwrap().push(d),
+                                Err(Error::Serialization | Error::Deadlock | Error::Aborted) => {}
+                                Err(x) => panic!("{x}"),
+                            }
                         }
-                    }
-                });
-            }
-            // Ends the committers also when an assertion below fails.
-            struct Stop<'a>(&'a crate::sync::atomic::AtomicBool);
-            impl Drop for Stop<'_> {
-                fn drop(&mut self) {
-                    self.0.store(true, crate::sync::atomic::Ordering::Release);
+                    });
                 }
-            }
-            let _stop = Stop(&stop);
-            crate::test_support::wait_until("50 commits return", || count() >= 50);
-            let pages = page_gate(&e);
-            let id = e
-                .create_index(
-                    DEFAULT_GRAPH_ID,
-                    SchemaKind::Range,
-                    Entity::Node,
-                    k.l,
-                    &[k.p],
-                )
-                .unwrap();
-            pages.wait();
-            let before = done.lock().unwrap().iter().map(|d| d.0).max().unwrap();
-            backup_around(&e, target.path(), || {
-                pages.resume.send(()).unwrap();
-                until_a_step_waits_or(&e, || e.core().catalog.schema()[&id].state == State::Online);
+                // Ends the committers also when an assertion below fails.
+                struct Stop<'a>(&'a crate::sync::atomic::AtomicBool);
+                impl Drop for Stop<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(true, crate::sync::atomic::Ordering::Release);
+                    }
+                }
+                let _stop = Stop(&stop);
+                crate::test_support::wait_until("50 commits return", || count() >= 50);
+                let pages = page_gate(&e);
+                let id = e
+                    .create_index(
+                        DEFAULT_GRAPH_ID,
+                        SchemaKind::Range,
+                        Entity::Node,
+                        k.l,
+                        &[k.p],
+                    )
+                    .unwrap();
+                pages.wait();
+                let before = done.lock().unwrap().iter().map(|d| d.0).max().unwrap();
+                backup_around(&e, &target, || {
+                    pages.resume.send(()).unwrap();
+                    until_a_step_waits_or(&e, || e.core().catalog.schema()[&id].state == State::Online);
+                    let n = count();
+                    crate::test_support::wait_until("commits during the backup", || count() >= n + 20);
+                });
                 let n = count();
-                crate::test_support::wait_until("commits during the backup", || count() >= n + 20);
+                crate::test_support::wait_until("commits after the backup", || count() >= n + 20);
+                (id, before)
             });
-            let n = count();
-            crate::test_support::wait_until("commits after the backup", || count() >= n + 20);
-            (id, before)
-        });
-        e.wait_index(id).unwrap();
-        assert_intact(&e);
-        assert_queries_after_writers(&e, &k, &[id]);
-        assert!(install_waits(&e) > 0, "the install did not wait");
-        let done = done.into_inner().unwrap();
-        let r = restore_held(target.path(), restored.path());
-        let got: BTreeSet<u64> = {
-            let mut tx = r.begin(Isolation::Snapshot).unwrap();
-            let g = graph(&mut tx);
-            let s = scan(&mut tx, &g, Entity::Node)
-                .into_iter()
-                .map(|x| x.0)
-                .filter(|n| !seeded.contains(n))
-                .collect();
-            tx.abort();
-            s
-        };
-        let ts_of: std::collections::BTreeMap<u64, u64> =
-            done.iter().map(|&(t, n)| (n, t)).collect();
-        let point = got.iter().map(|n| ts_of[n]).max().unwrap();
-        let want: BTreeSet<u64> = done.iter().filter(|d| d.0 <= point).map(|d| d.1).collect();
-        assert!(
-            got == want,
-            "the restored state is not the state after commit {point}"
-        );
-        assert!(
-            point >= before,
-            "a commit that returned before the backup is missing"
-        );
-        assert_eq!(r.core().catalog.schema()[&id].state, State::Populating);
-        assert_intact(&r);
-        assert_every_page_valid(&r);
-        finish_restored_build(&r, id);
+            e.wait_index(id).unwrap();
+            assert_intact(&e);
+            assert_queries_after_writers(&e, &k, &[id]);
+            assert!(install_waits(&e) > 0, "the install did not wait");
+            let done = done.into_inner().unwrap();
+            let r = restore_held(&target, &restored);
+            let got: BTreeSet<u64> = {
+                let mut tx = r.begin(Isolation::Snapshot).unwrap();
+                let g = graph(&mut tx);
+                let s = scan(&mut tx, &g, Entity::Node)
+                    .into_iter()
+                    .map(|x| x.0)
+                    .filter(|n| !seeded.contains(n))
+                    .collect();
+                tx.abort();
+                s
+            };
+            let ts_of: std::collections::BTreeMap<u64, u64> =
+                done.iter().map(|&(t, n)| (n, t)).collect();
+            let point = got.iter().map(|n| ts_of[n]).max().unwrap();
+            let want: BTreeSet<u64> = done.iter().filter(|d| d.0 <= point).map(|d| d.1).collect();
+            assert!(
+                got == want,
+                "the restored state is not the state after commit {point}"
+            );
+            assert!(
+                point >= before,
+                "a commit that returned before the backup is missing"
+            );
+            assert_eq!(r.core().catalog.schema()[&id].state, State::Populating);
+            assert_intact(&r);
+            assert_every_page_valid(&r);
+            finish_restored_build(&r, id);
+        }
     }
 
     /// FR-LIM-007, TS-16 Batch: the side-tree records a commit derives for
@@ -2845,6 +3008,68 @@ mod crash {
             online.load(crate::sync::atomic::Ordering::SeqCst),
             after,
         )
+    }
+
+    /// rmp #162: an I/O failure of the ONLINE commit (the next `sync_data`
+    /// fails) sets the unusable latch (TS-16 steps 6 and 8, TS-12): the
+    /// build ends with an error and no transaction of this process can
+    /// begin, so none reads the index in either state; the next open
+    /// resolves it, by recovery or by building it again (TS-18 step 7),
+    /// and it ends ONLINE with every element.
+    #[test]
+    fn an_io_failure_of_the_online_commit_makes_the_database_unusable_and_the_next_open_ends_online()
+     {
+        use crate::storage::fault::Kind;
+        let d = crate::test_support::graph_dir();
+        let f = Arc::new(FaultStorage::new(Box::new(FsStorage)));
+        let e = Engine::create_tuned(
+            d.path(),
+            f.clone(),
+            CAP,
+            crate::test_support::OWNER,
+            Arc::new(RecordingSink::default()),
+            tuning(),
+        )
+        .unwrap();
+        let l = e.token(TokenKind::Label, "L").unwrap();
+        let p = e.token(TokenKind::PropertyKey, "p").unwrap();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+        let mut nodes: Vec<u64> = (0..20)
+            .map(|i| tx.create_node(&g, &[l], &[(p, Value::Int(i))]).unwrap())
+            .collect();
+        tx.commit().unwrap();
+        let ff = f.clone();
+        let hook: Hook = Arc::new(move |phase| {
+            if phase == Phase::OnlineBegun {
+                ff.fail_sync_data(ff.count(Kind::SyncData) + 1);
+            }
+        });
+        *e.core().builds.hook.lock().unwrap() = Some(hook);
+        let id = e
+            .create_index(DEFAULT_GRAPH_ID, SchemaKind::Range, Entity::Node, l, &[p])
+            .unwrap();
+        let r = e.wait_index(id);
+        assert!(r.is_err(), "the build ends with the commit's error: {r:?}");
+        assert!(matches!(e.check(), Err(Error::Unusable)));
+        assert!(matches!(
+            e.begin(Isolation::Snapshot).map(|_| ()),
+            Err(Error::Unusable)
+        ));
+        drop(e);
+        f.clear_faults();
+        let e = open(d.path(), f.clone());
+        e.wait_index(id).unwrap();
+        assert_eq!(e.core().catalog.schema()[&id].state, State::Online);
+        let mut tx = e.begin(Isolation::Snapshot).unwrap();
+        let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+        let mut got = tx.index_scan(&g, id, b"", None).unwrap();
+        tx.abort();
+        got.sort_unstable();
+        nodes.sort_unstable();
+        assert_eq!(got, nodes);
+        let problems = e.check_integrity().unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
     }
 
     /// rmp #33: a crash at every crash point of a build (fault storage)

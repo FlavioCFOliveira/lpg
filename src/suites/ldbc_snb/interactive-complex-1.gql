@@ -1,0 +1,16 @@
+/*
+ * LDBC SNB Interactive v1 interactive-complex-1 (IC1: Transitive friends with certain name) in lpg GQL (rmp #110).
+ * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
+ * cypher/queries/interactive-complex-1.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
+ * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * STATUS: not-expressible
+ * Not expressible in lpg's supported GQL:
+ * * `collect(...)` of the universities and companies into lists of lists:
+ *   COLLECT_LIST (GF10) and list values (GV50) are not supported;
+ * * `shortestPath((p)-[:KNOWS*1..3]-(friend))`: shortest path search (G005
+ *   with G018) and quantified edges (G036 with G060) are not supported;
+ * * the `ORDER BY … LIMIT 20` before the OPTIONAL MATCHes sorts an aggregated
+ *   binding table (`min(length(path))`), which needs NEXT (GQ20), on property
+ *   values, which a sort key takes only as a variable (GQ14); `LIMIT` itself
+ *   is supported (GQ13, rmp #164).
+ */

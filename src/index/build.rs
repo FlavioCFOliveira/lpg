@@ -25,7 +25,9 @@
 //!    chunk read while a commit was undone is read again ([`commit_chunk`]).
 //! 5. A transaction marks the index ONLINE and drops the side tree; its
 //!    commit replays, under the commit latch, the records written since
-//!    the last chunk ([`super::Online`]).
+//!    the last chunk ([`super::Online`]). A serialization failure or a
+//!    deadlock of this commit is retried from a new snapshot
+//!    ([`switch_online`]).
 //!
 //! Every write of the builder to a tree happens under the commit latch
 //! after it has checked there that the catalog cache still holds the
@@ -98,6 +100,9 @@ pub(crate) enum Phase {
     Replaying,
     /// Before the ONLINE commit of step 5.
     BeforeOnline,
+    /// The ONLINE commit's transaction has begun, before it reads the
+    /// definition; reached again by each retry.
+    OnlineBegun,
     /// A constraint creation holds its schema lock, before it validates.
     Validating,
     /// A fast initial load holds its locks and found the graph empty
@@ -351,9 +356,38 @@ fn build(e: &Engine, index: u64) -> Result<()> {
     if core.builds.stopped() {
         return Ok(());
     }
-    // Step 5.
+    // Step 5. A serialization failure or a deadlock comes from a
+    // concurrent drop of the index (rmp #160), or from a false conflict
+    // with a summarised write-key set (TS-15 Summaries): the switch begins
+    // again from a new snapshot, where it finds the definition gone or
+    // still POPULATING (rmp #162). Any other error ends the build, as the
+    // module documentation states for a failed build: an I/O failure has
+    // set the unusable latch (TS-16 step 6), and the next open builds the
+    // index again if its definition is still POPULATING.
+    loop {
+        let online = Online {
+            index,
+            from: from.clone(),
+            entries,
+            distinct,
+        };
+        match switch_online(e, &def, online) {
+            Err(Error::Serialization | Error::Deadlock) if !core.builds.stopped() => {}
+            Err(x) => return Err(x),
+            Ok(()) => return Ok(()),
+        }
+    }
+}
+
+/// The ONLINE commit of index `def` (module documentation, step 5), with
+/// the side-tree position and counts of `online`: a serializable
+/// transaction marks the definition ONLINE and drops the side tree. Does
+/// nothing if its snapshot does not see the definition POPULATING.
+fn switch_online(e: &Engine, def: &SchemaDef, online: Online) -> Result<()> {
+    let core = e.core();
     let mut tx = e.begin(Isolation::Serializable)?;
-    let Some(mut cur) = tx.schema_def(def.graph, index)? else {
+    pause(core, Phase::OnlineBegun);
+    let Some(mut cur) = tx.schema_def(def.graph, online.index)? else {
         return Ok(());
     };
     if cur.state != State::Populating {
@@ -362,15 +396,10 @@ fn build(e: &Engine, index: u64) -> Result<()> {
     cur.state = State::Online;
     cur.side = 0;
     let cat = tx.tree(CATALOG_TREE)?;
-    tx.put(cat, &schema_key(def.graph, index), &cur.encode())?;
+    tx.put(cat, &schema_key(def.graph, online.index), &cur.encode())?;
     let s = tx.tree(def.side)?;
     tx.drop_tree(s)?;
-    tx.online = Some(Online {
-        index,
-        from,
-        entries,
-        distinct,
-    });
+    tx.online = Some(online);
     tx.commit()?;
     core.sink.counter(populated_metric(&cur), 1);
     Ok(())
@@ -504,7 +533,6 @@ fn commit_chunk(
         })
         .collect();
     core.data.ensure(store.estimate(&batch, 0)?)?;
-    let started = std::time::Instant::now();
     let st = store.lock();
     let mut outcome = Chunk::Committed;
     let r = e.commit_latched(st, Ids::default(), |store, st, wal, _| {
@@ -519,7 +547,7 @@ fn commit_chunk(
         store.apply_batch(st, Some(wal), &batch, 0)
     });
     if matches!(outcome, Chunk::Committed) {
-        e.note_commit_result(started, &r);
+        e.note_commit_result(&r);
     }
     r?;
     Ok(outcome)
@@ -643,6 +671,8 @@ impl Engine {
         };
         let cat = tx.tree(CATALOG_TREE)?;
         tx.put(cat, &schema_key(graph, id), &def.encode())?;
+        // Serializable read sets do not check its keys (rmp #161).
+        tx.populating = true;
         tx.commit()?;
         spawn(self, id)?;
         Ok(id)

@@ -52,6 +52,25 @@
 //! `concurrency` (TS-25 Determinism). Rounds alternate two state arrays
 //! ([`super::sched::Sched::fill`]).
 //!
+//! **Graphalytics semantics** (`semantics: 'GRAPHALYTICS'`, ALG-042
+//! only; rmp #145 DECISION 1296): LDBC Graphalytics' PageRank
+//! (ldbc_graphalytics_docs @ `c0f8927`, `tex/definition.tex:244-266`),
+//! ported from the reference platform's `PageRankJob.java:50-90`
+//! (graphalytics-platforms-reference @ `deebd3a`, "Copyright 2015 Delft
+//! University of Technology", Apache-2.0):
+//!
+//! * every rank starts at `1/N`;
+//! * each of exactly `maxIterations` updates computes `(1 − d)/N + d ·
+//!   (Σ PR(u)/outdeg(u) + S/N)`, the sum over the incoming edges `u → v`,
+//!   `S` the sum of the ranks of the nodes without an outgoing edge
+//!   (sinks), in the reference's operation order; `tolerance` has no
+//!   effect, `ranIterations` is `maxIterations` and `didConverge` false;
+//! * every projected edge counts, as the reference's loops over edges;
+//! * `S` is summed per block, blocks in order, so the run is the same at
+//!   every `concurrency`;
+//! * `relationshipWeightProperty` and `sourceNodes` fail with 22N11:
+//!   Graphalytics' PageRank is unweighted and global.
+//!
 //! **Origin.** The per-node pull of `parallel_page_rank` (petgraph 0.8.3,
 //! `src/algo/page_rank.rs:133-187`, MIT OR Apache-2.0, used under MIT;
 //! licence text in [`super::projection`]): each node's new rank is
@@ -61,7 +80,7 @@
 //! by GDS's delta formula over the incoming edges, and rayon by the block
 //! scheduler.
 
-use super::config::{Def, Key, Ty};
+use super::config::{Def, Key, SEMANTICS, Ty};
 use super::projection::{DiskProjection, Ix, with_projection};
 use super::sched::Sched;
 use super::{Entry, Output, RANK_WRITE, Run, SCORE};
@@ -69,7 +88,8 @@ use crate::error::Error;
 use crate::gqlstatus::codes;
 
 /// The keys of ALG-040 and ALG-042 to ALG-044 (`algorithm-entries.md`
-/// Signatures), as GDS 2026.09.0 reports them.
+/// Signatures), as GDS 2026.09.0 reports them, then lpg's `semantics`
+/// (ALG-042 only).
 const KEYS: &[Key] = &[
     Key::new("maxIterations", Ty::Int { min: 1 }, Def::Int(20)),
     Key::new(
@@ -93,6 +113,7 @@ const KEYS: &[Key] = &[
         },
         Def::Float(0.85),
     ),
+    SEMANTICS,
 ];
 
 /// ALG-044: `gds.articleRank.stream` and `gds.articleRank.write`.
@@ -100,6 +121,7 @@ pub(crate) const ARTICLE_RANK: Entry = Entry {
     algs: &[44],
     stream: "gds.articleRank.stream",
     write: Some("gds.articleRank.write"),
+    keys: KEYS.split_at(6).0,
     run: run_article_rank,
     ..ENTRY
 };
@@ -191,6 +213,14 @@ fn page_rank<I: Ix>(
     }
     sources.sort_unstable();
     sources.dedup();
+    let graphalytics = variant == Variant::PageRank && cfg.graphalytics();
+    if graphalytics && (!sources.is_empty() || cfg.has("relationshipWeightProperty")) {
+        return Err(Error::new(
+            codes::C22N11,
+            "invalid argument: semantics GRAPHALYTICS takes neither sourceNodes nor \
+             relationshipWeightProperty",
+        ));
+    }
     let n = p.node_count();
     let add = if variant == Variant::ArticleRank && n > 0 {
         // GDS `DegreeFunctions.averageDegree`: the unweighted degree sum
@@ -216,6 +246,8 @@ fn page_rank<I: Ix>(
     let mut next = r.mem.vec(n, NodeState::default())?;
     let (ran, converged) = if variant == Variant::Eigenvector {
         eigenvector(p, r.sched, &params, &mut degree, &mut prev, &mut next)?
+    } else if graphalytics {
+        graphalytics_updates(p, r.sched, &params, &mut degree, &mut prev, &mut next)?
     } else {
         supersteps(p, r.sched, &params, &mut degree, &mut prev, &mut next)?
     };
@@ -324,6 +356,56 @@ fn supersteps<I: Ix>(
         }
     }
     trace!("stop", "{} max", params.max_iterations);
+    Ok((params.max_iterations, false))
+}
+
+/// Runs the Graphalytics updates (module documentation); the final ranks
+/// are in `prev`. Returns `ranIterations` and `didConverge`.
+fn graphalytics_updates<I: Ix>(
+    p: &DiskProjection<I>,
+    sched: &Sched,
+    params: &Params,
+    degree: &mut [f64],
+    prev: &mut Vec<NodeState>,
+    next: &mut Vec<NodeState>,
+) -> Result<(usize, bool), Error> {
+    degrees(p, sched, false, degree)?;
+    let degree = &*degree;
+    let n = degree.len();
+    if n == 0 {
+        return Ok((0, true));
+    }
+    let nf = n as f64;
+    let d = params.damping;
+    sched.fill(prev, |_, _, out| {
+        for s in out.iter_mut() {
+            s.rank = 1.0 / nf;
+        }
+    })?;
+    for _ in 0..params.max_iterations {
+        let old = &**prev;
+        let sinks: f64 = sched
+            .map(|_, range| {
+                range
+                    .filter(|v| degree[*v] == 0.0)
+                    .map(|v| old[v].rank)
+                    .sum::<f64>()
+            })?
+            .iter()
+            .sum();
+        sched.fill(next, |_, range, out| {
+            for (s, v) in out.iter_mut().zip(range) {
+                let mut sum = 0.0;
+                for (u, _) in p.inc(v) {
+                    let u = u.index();
+                    sum += old[u].rank / degree[u];
+                }
+                s.rank = (1.0 - d) / nf + d * (sum + sinks / nf);
+            }
+        })?;
+        std::mem::swap(prev, next);
+    }
+    trace!("stop", "{} graphalytics", params.max_iterations);
     Ok((params.max_iterations, false))
 }
 

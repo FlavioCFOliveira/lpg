@@ -19,11 +19,12 @@ use crate::sync::atomic::{AtomicBool, Ordering};
 use std::fmt::Write as _;
 use std::time::Instant;
 
-use rand::rngs::StdRng;
+use rand::rngs::ChaCha8Rng;
 use rand::{RngExt, SeedableRng};
 
+use super::commit::{COMMIT_CALL, nanos_since};
 use super::{Probe, env_dir, env_list, header, percentile, write_text};
-use crate::obs::names::transactions::COMMIT_LATENCY;
+use crate::obs::MetricsSink;
 use crate::obs::recording::RecordingSink;
 use crate::ops::restore::restore;
 use crate::storage::FsStorage;
@@ -95,8 +96,12 @@ fn backup() {
                 v: [1; 400],
             })
             .unwrap();
-        let one = |e: &Engine, rng: &mut StdRng| {
+        // One one-page commit; its duration goes to `COMMIT_CALL`: these
+        // storage commits are not user transactions, which
+        // `transaction.commit_latency` counts (rmp #153).
+        let one = |e: &Engine, rng: &mut ChaCha8Rng| {
             let k = rng.random_range(0..n).to_be_bytes();
+            let t = Instant::now();
             e.commit(
                 &[Write {
                     tree,
@@ -107,8 +112,9 @@ fn backup() {
                 Ids::default(),
             )
             .unwrap();
+            sink.histogram(COMMIT_CALL, nanos_since(t));
         };
-        let mut rng = StdRng::seed_from_u64(gib);
+        let mut rng = ChaCha8Rng::seed_from_u64(gib);
         for _ in 0..2_000 {
             one(&e, &mut rng);
         }
@@ -125,7 +131,7 @@ fn backup() {
                     for th in 0..4u64 {
                         let (e, one) = (&e, &one);
                         s.spawn(move || {
-                            let mut rng = StdRng::seed_from_u64(th);
+                            let mut rng = ChaCha8Rng::seed_from_u64(th);
                             while t.elapsed().as_secs_f64() < 1.0 {
                                 one(e, &mut rng);
                             }
@@ -133,7 +139,7 @@ fn backup() {
                     }
                 });
                 let m = sink.snapshot().since(&s0);
-                percentile(m.samples(COMMIT_LATENCY), 0.99) as f64 / 1e3
+                percentile(m.samples(COMMIT_CALL), 0.99) as f64 / 1e3
             } else {
                 0.0
             };
@@ -145,7 +151,7 @@ fn backup() {
                     for th in 0..4u64 {
                         let (e, one, stop) = (&e, &one, &stop);
                         s.spawn(move || {
-                            let mut rng = StdRng::seed_from_u64(100 + th);
+                            let mut rng = ChaCha8Rng::seed_from_u64(100 + th);
                             while !stop.load(Ordering::Relaxed) {
                                 one(e, &mut rng);
                             }
@@ -180,8 +186,8 @@ fn backup() {
                 mib(p1.write_bytes - p0.write_bytes),
                 mib(e.data().reserved_pages() * 8192
                     + e.wal().segment_lsns().len() as u64 * (16 << 20)),
-                percentile(m.samples(COMMIT_LATENCY), 0.99) as f64 / 1e3,
-                m.samples(COMMIT_LATENCY).len(),
+                percentile(m.samples(COMMIT_CALL), 0.99) as f64 / 1e3,
+                m.samples(COMMIT_CALL).len(),
                 mib(copied) / rs,
             );
             println!("{line}");

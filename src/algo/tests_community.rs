@@ -1051,3 +1051,223 @@ fn community_options() {
         p.f.db.close().await.unwrap();
     });
 }
+
+// ---------------------------------------------------------------------
+// ALG-063 with missing weights (rmp #149)
+// ---------------------------------------------------------------------
+
+/// A session on a new database of the environment, without the cranky
+/// accountant and the extreme caps, which would fail runs the checks
+/// need.
+async fn missing_weight_session(
+    ctx: &mut crate::test_support::TestContext,
+) -> (crate::Database, crate::Session) {
+    ctx.env()
+        .suppress(crate::test_support::env::Suppress::Cranky)
+        .suppress(crate::test_support::env::Suppress::ExtremeCap);
+    let db = ctx.new_database().await;
+    let s = db
+        .session(crate::test_support::OWNER, None, None)
+        .await
+        .unwrap();
+    (db, s)
+}
+
+/// Inserts nodes `:<label> {k}` (with `nw` where `node_weight` gives
+/// one) and edges `:<ty>` (with `w` where `edges` gives one); returns the
+/// element identifier of each node index.
+async fn insert_weighted(
+    s: &crate::Session,
+    label: &str,
+    ty: &str,
+    node_weight: &[Option<f64>],
+    edges: &[(usize, usize, Option<f64>)],
+) -> Vec<i64> {
+    let prop =
+        |name: &str, x: &Option<f64>| x.map_or(String::new(), |x| format!(", {name}: {x:e}"));
+    let mut parts: Vec<String> = node_weight
+        .iter()
+        .enumerate()
+        .map(|(k, x)| format!("(v{k}:{label} {{k: {k}{}}})", prop("nw", x)))
+        .collect();
+    parts.extend(edges.iter().map(|(a, b, w)| {
+        let w = w.map_or(String::new(), |w| format!(" {{w: {w:e}}}"));
+        format!("(v{a})-[:{ty}{w}]->(v{b})")
+    }));
+    rows(
+        s,
+        &format!("INSERT {}", parts.join(", ")),
+        Parameters::new(),
+    )
+    .await
+    .unwrap();
+    let mut ids = vec![0i64; node_weight.len()];
+    for r in rows(
+        s,
+        &format!("MATCH (n:{label}) RETURN n, n.k"),
+        Parameters::new(),
+    )
+    .await
+    .unwrap()
+    {
+        let (Value::Node(e), Value::Int(k)) = (&r[0], &r[1]) else {
+            panic!("{r:?}")
+        };
+        ids[usize::try_from(*k).unwrap()] = e.cast_signed();
+    }
+    ids
+}
+
+/// The `communityId` of each node index from the stream rows of label
+/// propagation on `label`, `ty` with `extra`.
+async fn label_rows(
+    s: &crate::Session,
+    ids: &[i64],
+    label: &str,
+    ty: &str,
+    extra: &[(&str, Value)],
+) -> Result<Vec<i64>, crate::error::Error> {
+    let mut pairs = vec![("nodeLabels", txt(label)), ("relationshipTypes", txt(ty))];
+    pairs.extend(extra.iter().cloned());
+    let got = rows(
+        s,
+        "CALL gds.labelPropagation.stream($c)",
+        param("c", record(&pairs)),
+    )
+    .await?;
+    let mut out = vec![None; ids.len()];
+    for r in got {
+        let (Value::Int(node), Value::Int(c)) = (&r[0], &r[1]) else {
+            panic!("{r:?}")
+        };
+        let v = ids
+            .iter()
+            .position(|e| e == node)
+            .expect("a projected node");
+        out[v] = Some(*c);
+    }
+    Ok(out
+        .into_iter()
+        .map(|c| c.expect("a row per node"))
+        .collect())
+}
+
+crate::test_support::lpg_test! {
+    /// rmp #149: label propagation with a weight no edge (or node) has
+    /// returns GDS 2026.09.0's result instead of failing with 50N00
+    /// (GDS measured in `neo4j:2026.09.0-community`, rmp #149 DECISION):
+    /// on two triangles joined by an edge, `relationshipWeightProperty:
+    /// 'w'` with no `w` anywhere leaves every node in its own community,
+    /// `ranIterations` 1, `didConverge` true, `communityCount` 6; a label
+    /// whose votes include a missing weight never wins, so a node hearing
+    /// `p` by an edge without `w` and by one of weight 1, and `q` by one
+    /// of weight 0.5, takes `q`'s label. A missing `nodeWeightProperty`
+    /// follows the same rule.
+    async fn label_propagation_with_missing_weights_keeps_labels(ctx) {
+        let (db, s) = missing_weight_session(ctx).await;
+        let edges = [
+            (0, 1, None),
+            (1, 2, None),
+            (2, 0, None),
+            (3, 4, None),
+            (4, 5, None),
+            (5, 3, None),
+            (2, 3, None),
+        ];
+        let ids = insert_weighted(&s, "N", "R", &[None; 6], &edges).await;
+        let undirected = ("orientation", txt("UNDIRECTED"));
+        for extra in [
+            vec![undirected.clone(), ("relationshipWeightProperty", txt("w"))],
+            vec![undirected.clone(), ("relationshipWeightProperty", txt("w")), ("maxIterations", int(1))],
+            vec![undirected.clone(), ("nodeWeightProperty", txt("nw"))],
+        ] {
+            let got = label_rows(&s, &ids, "N", "R", &extra)
+                .await
+                .unwrap_or_else(|e| panic!("{extra:?}: {e}"));
+            assert_eq!(got, ids, "{extra:?}: every node keeps its label");
+        }
+        let config = record(&[
+            ("nodeLabels", txt("N")),
+            ("relationshipTypes", txt("R")),
+            undirected,
+            ("relationshipWeightProperty", txt("w")),
+            ("writeProperty", txt("c")),
+        ]);
+        let tx = s.begin(TransactionOptions::default()).await.unwrap();
+        let row = drain(
+            tx.execute("CALL gds.labelPropagation.write($c)", param("c", config))
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .remove(0);
+        tx.rollback().await.unwrap();
+        // ranIterations, didConverge, communityCount.
+        assert_eq!(
+            (&row[0], &row[1], &row[2]),
+            (&int(1), &Value::Bool(true), &int(6)),
+            "{row:?}"
+        );
+        let star = [(0, 1, None), (0, 1, Some(1.0)), (0, 2, Some(0.5))];
+        let ids = insert_weighted(&s, "K", "T", &[None; 3], &star).await;
+        let extra = [("relationshipWeightProperty", txt("w")), ("maxIterations", int(1))];
+        let got = label_rows(&s, &ids, "K", "T", &extra).await.unwrap();
+        assert_eq!(got, vec![ids[2], ids[1], ids[2]]);
+        drop(s);
+        db.close().await.unwrap();
+    }
+}
+
+crate::test_support::lpg_test! {
+    /// rmp #149: on seeded random multigraphs whose edges all have, all
+    /// lack or partly have the weight `w` (and whose nodes may have a
+    /// node weight `nw`), weighted label propagation never fails, returns
+    /// one row per node, bit-equal at `concurrency` 1 and a drawn value,
+    /// and leaves every node in its own community when no edge has `w`
+    /// or no node has `nw`.
+    async fn label_propagation_with_partial_weights_never_fails(ctx) {
+        let (db, s) = missing_weight_session(ctx).await;
+        for case in 0..8 {
+            let n = ctx.next_in(1usize..=30);
+            let partial = ctx.next_in(0.0f64..1.0);
+            let edge_share = *ctx.pick(&[0.0, 1.0, partial]);
+            let draw = |share: f64, ctx: &mut crate::test_support::TestContext| {
+                (ctx.next_in(0.0f64..1.0) < share).then(|| f64::from(ctx.next_in(0u8..=16)) / 4.0)
+            };
+            let node_weighted = ctx.rarely();
+            let node_share = if node_weighted { *ctx.pick(&[0.0, 1.0, 0.5]) } else { 0.0 };
+            let nodes: Vec<Option<f64>> = (0..n).map(|_| draw(node_share, ctx)).collect();
+            let m = ctx.next_in(0..=3 * n);
+            let edges: Vec<(usize, usize, Option<f64>)> = (0..m)
+                .map(|_| (ctx.next_in(0..n), ctx.next_in(0..n), draw(edge_share, ctx)))
+                .collect();
+            let (label, ty) = (format!("L{case}"), format!("T{case}"));
+            let ids = insert_weighted(&s, &label, &ty, &nodes, &edges).await;
+            let orientation = *ctx.pick(&["NATURAL", "REVERSE", "UNDIRECTED"]);
+            let mut extra = vec![
+                ("relationshipWeightProperty", txt("w")),
+                ("orientation", txt(orientation)),
+                ("maxIterations", int(ctx.next_in(1..=10))),
+            ];
+            if node_weighted {
+                extra.push(("nodeWeightProperty", txt("nw")));
+            }
+            let what = format!("case {case}: n {n}, m {m}, edge share {edge_share}, node share {node_share}, {extra:?}");
+            let one = label_rows(&s, &ids, &label, &ty, &[extra.clone(), vec![("concurrency", int(1))]].concat())
+                .await
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            let c = ctx.next_in(2..=8);
+            let many = label_rows(&s, &ids, &label, &ty, &[extra.clone(), vec![("concurrency", int(c))]].concat())
+                .await
+                .unwrap_or_else(|e| panic!("{what}, concurrency {c}: {e}"));
+            assert_eq!(one, many, "{what}: concurrency 1 and {c} differ");
+            let all_nan = edges.iter().all(|e| e.2.is_none()) || (node_weighted && nodes.iter().all(Option::is_none));
+            if all_nan {
+                assert_eq!(one, ids, "{what}: every node keeps its label");
+            }
+        }
+        drop(s);
+        db.close().await.unwrap();
+    }
+}

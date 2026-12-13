@@ -186,6 +186,30 @@ pub trait Storage: Send + Sync {
     /// Fails with any I/O error of the implementation.
     fn list(&self, dir: &Path) -> io::Result<Vec<OsString>>;
 
+    /// Tests only: whether `path` names an entry of its directory, as
+    /// [`Storage::list`] of the parent would show it. The test framework's
+    /// `AssertingStorage` checks every `create`, failed `open`,
+    /// `rename_noreplace` and `create_dir` against it; the default lists
+    /// the parent, so a call costs a whole listing, and [`FsStorage`] and
+    /// the framework's forwarding wrappers answer with one `lstat` instead
+    /// (rmp #183). Compiled only under `cfg(test)`: the public trait is
+    /// unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Any I/O error other than a missing entry or a missing parent.
+    #[cfg(test)]
+    fn exists(&self, path: &Path) -> io::Result<bool> {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+            return Ok(false);
+        };
+        match self.list(dir) {
+            Ok(names) => Ok(names.iter().any(|n| n == name)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Creates the directory `path`. Its only use is the database's `tmp/`
     /// folder of spill files (TS-05), which is never synced, so the new
     /// name needs no [`Storage::sync_dir`].

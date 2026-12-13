@@ -7,6 +7,7 @@ use super::*;
 use crate::storage::btree::MAX_KEY;
 use crate::storage::error::Error;
 use crate::test_support::history::elle;
+use crate::test_support::lpg_test;
 use crate::tx::conflict::{FORCED_QW, SUMMARIES_PER_TREE};
 
 /// Forces Qw to its value for every database created on this thread while
@@ -62,25 +63,26 @@ fn a_forced_quota_reaches_the_engine() {
     assert!(!committed.usage().2.is_empty());
 }
 
-/// Elle finds no anomaly in eight-thread serializable histories, on tree
-/// entries and on graph operations, when every write-key set is folded
-/// at once (Qw = 0).
-#[test]
-fn with_qw_zero_elle_finds_no_anomaly_in_serializable_histories() {
-    let _qw = ForcedQw::new(0);
-    for (list, keys, name) in [(true, 6, "list-append"), (false, 4, "rw-register")] {
-        let h = super::elle::workload(Isolation::Serializable, list, 8, 40, keys);
-        let v = elle(&format!("qw0-{name}-8"), &h.to_edn(), name, "serializable");
-        assert!(v.valid, "{name}: {}\n{}", v.path.display(), v.output);
+lpg_test! {
+    /// Elle finds no anomaly in eight-thread serializable histories, on tree
+    /// entries and on graph operations, when every write-key set is folded
+    /// at once (Qw = 0).
+    fn with_qw_zero_elle_finds_no_anomaly_in_serializable_histories(ctx) {
+        let _qw = ForcedQw::new(0);
+        for (list, keys, name) in [(true, 6, "list-append"), (false, 4, "rw-register")] {
+            let h = super::elle::workload(ctx, Isolation::Serializable, list, 8, 40, keys);
+            let v = elle(&format!("qw0-{name}-8"), &h.to_edn(), name, "serializable");
+            assert!(v.valid, "{name}: {}\n{}", v.path.display(), v.output);
+        }
+        let h = super::elle::graph_workload(ctx, Isolation::Serializable, true, 8, 40, 6);
+        let v = elle(
+            "qw0-graph-list-append-8",
+            &h.to_edn(),
+            "list-append",
+            "serializable",
+        );
+        assert!(v.valid, "graph: {}\n{}", v.path.display(), v.output);
     }
-    let h = super::elle::graph_workload(Isolation::Serializable, true, 8, 40, 6);
-    let v = elle(
-        "qw0-graph-list-append-8",
-        &h.to_edn(),
-        "list-append",
-        "serializable",
-    );
-    assert!(v.valid, "graph: {}\n{}", v.path.display(), v.output);
 }
 
 /// Under a serializable reader that stays open across 5 000 commits, the

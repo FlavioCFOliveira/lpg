@@ -94,6 +94,31 @@ impl Derived {
         self.payload_at(ns.start + i as u64)
     }
 
+    /// The entries of node `v` into `cols` and their payloads (0 without
+    /// any) into `pays`, both cleared first, by reads of whole blocks: one
+    /// read per block instead of one per [`BUF`] entries, for rows read
+    /// often (rmp #167). Neither vector grows past a capacity of the row's
+    /// length. A read error goes to the graph's cell and leaves both empty.
+    pub(crate) fn row_into(&self, v: usize, cols: &mut Vec<u64>, pays: &mut Vec<u64>) {
+        let (start, end) = self.range(v);
+        let len = (end - start) as usize;
+        cols.clear();
+        cols.resize(len, 0);
+        pays.clear();
+        pays.resize(len, 0);
+        let mut r = self.csr.col.read(start, cols);
+        if r.is_ok()
+            && let Some(w) = &self.csr.w
+        {
+            r = w.read(start, pays);
+        }
+        if let Err(e) = r {
+            self.sticky.fail(e.into());
+            cols.clear();
+            pays.clear();
+        }
+    }
+
     fn payload_at(&self, pos: u64) -> Option<u64> {
         let w = self.csr.w.as_ref()?;
         match w.get(pos) {
@@ -267,28 +292,6 @@ impl Iterator for NbrIter<'_> {
         let n = self.len - self.at + (self.end - self.pos) as usize;
         (n, Some(n))
     }
-}
-
-/// The number of common elements of two ascending sequences.
-pub(crate) fn intersect_count(
-    a: impl IntoIterator<Item = usize>,
-    b: impl IntoIterator<Item = usize>,
-) -> usize {
-    let (mut a, mut b) = (a.into_iter(), b.into_iter());
-    let (mut x, mut y) = (a.next(), b.next());
-    let mut c = 0;
-    while let (Some(i), Some(j)) = (x, y) {
-        match i.cmp(&j) {
-            std::cmp::Ordering::Less => x = a.next(),
-            std::cmp::Ordering::Greater => y = b.next(),
-            std::cmp::Ordering::Equal => {
-                c += 1;
-                x = a.next();
-                y = b.next();
-            }
-        }
-    }
-    c
 }
 
 /// The simple graph of `p` (module documentation) in the run's

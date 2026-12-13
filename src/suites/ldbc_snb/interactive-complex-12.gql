@@ -1,0 +1,14 @@
+/*
+ * LDBC SNB Interactive v1 interactive-complex-12 (IC12: Expert search) in lpg GQL (rmp #110).
+ * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
+ * cypher/queries/interactive-complex-12.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
+ * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * STATUS: not-expressible
+ * Not expressible in lpg's supported GQL:
+ * * `-[:HAS_TYPE|IS_SUBCLASS_OF*0..]->`: an unbounded quantified edge (G036
+ *   with G061) is not supported, and the tag class hierarchy has no bound in
+ *   the query;
+ * * `collect(tag.id)` and `tag.id in tags`, `collect(DISTINCT tag.name)`:
+ *   COLLECT_LIST (GF10) and list values (GV50) are not supported.
+ * The final `LIMIT 20` is supported (GQ13, rmp #164).
+ */

@@ -26,10 +26,11 @@ fn each_unsupported_construct_class_fails_with_feature_not_supported() {
         ("MATCH (a) RETURN a EXCEPT ALL MATCH (b) RETURN b", "GQ05"),
         ("MATCH (a) RETURN a INTERSECT MATCH (b) RETURN b", "GQ06"),
         ("MATCH (a) LET x = 1 RETURN x", "GQ09"),
-        ("FOR x IN [1] RETURN x", "GQ10"),
+        ("FOR x IN $l WITH ORDINALITY i RETURN x", "GQ11"),
         ("MATCH (a) FILTER a.p = 1 RETURN a", "GQ08"),
-        ("MATCH (a) RETURN a ORDER BY a OFFSET 1", "GQ12"),
-        ("MATCH (a) RETURN a LIMIT 1", "GQ13"),
+        ("MATCH (a) RETURN a LIMIT 0x10", "GL01"),
+        ("MATCH (a) RETURN a OFFSET 0o7", "GL02"),
+        ("MATCH (a) RETURN a LIMIT 0b1", "GL03"),
         ("MATCH (a) RETURN a.p AS p GROUP BY p", "GQ15"),
         ("MATCH (a) RETURN a NEXT MATCH (b) RETURN b", "GQ20"),
         ("MATCH (a) YIELD a RETURN a", "GQ19"),
@@ -319,6 +320,63 @@ fn a_parameter_stays_a_parameter_in_the_bound_form() {
     assert_eq!(params, 2);
     // The only literal is the `1` of `+ 1`.
     assert_eq!(lits, vec![crate::types::Value::Int(1)]);
+}
+
+/// rmp #164: `OFFSET` and `LIMIT` (GQ12, GQ13) bind to one page after the
+/// sort, in every place the grammar allows them, as INT64 literals or
+/// parameters; a literal above INT64 maximum is 22003.
+#[test]
+fn offset_and_limit_bind_to_a_page_after_the_sort() {
+    let (_d, e) = db();
+    let page = |text: &str| -> (Vec<Part>, Vec<Box<str>>) {
+        let b = bind_text(&e, text).unwrap_or_else(|err| panic!("{text}: {err}"));
+        let Some(Body::Query(q)) = b.body else {
+            panic!("{text}: a query")
+        };
+        (q.parts, q.params)
+    };
+    let int = |n| Some(Expr::Lit(crate::types::Value::Int(n)));
+    for (text, offset, limit) in [
+        (
+            "MATCH (a) RETURN a ORDER BY a OFFSET 2 LIMIT 3",
+            int(2),
+            int(3),
+        ),
+        ("MATCH (a) RETURN a ORDER BY a SKIP 2", int(2), None),
+        ("MATCH (a) RETURN a LIMIT 1_000", None, int(1000)),
+        ("MATCH (a) ORDER BY a LIMIT 0 RETURN a", None, int(0)),
+        ("MATCH (a) OFFSET 4 RETURN a", int(4), None),
+        (
+            "SELECT a FROM CURRENT_GRAPH MATCH (a) ORDER BY a OFFSET 1 LIMIT 2",
+            int(1),
+            int(2),
+        ),
+    ] {
+        let (parts, _) = page(text);
+        let i = parts
+            .iter()
+            .position(|p| matches!(p, Part::Page { .. }))
+            .unwrap_or_else(|| panic!("{text}: a page"));
+        assert_eq!(parts[i], Part::Page { offset, limit }, "{text}");
+        if text.contains("ORDER BY") {
+            assert!(
+                matches!(parts[i - 1], Part::Sort(_)),
+                "{text}: the sort first"
+            );
+        }
+    }
+    let (parts, params) = page("MATCH (a) RETURN a ORDER BY a OFFSET $o LIMIT $l");
+    assert_eq!(params, vec![Box::<str>::from("o"), Box::<str>::from("l")]);
+    assert_eq!(
+        parts.last(),
+        Some(&Part::Page {
+            offset: Some(Expr::Param(0)),
+            limit: Some(Expr::Param(1)),
+        })
+    );
+    let err = bind_text(&e, "MATCH (a) RETURN a LIMIT 9223372036854775808").unwrap_err();
+    assert_eq!(err.code(), "22003");
+    assert!(bind_text(&e, "MATCH (a) RETURN a LIMIT 9223372036854775807").is_ok());
 }
 
 /// FR-CAT-005: no statement of the grammar creates a directory. Every

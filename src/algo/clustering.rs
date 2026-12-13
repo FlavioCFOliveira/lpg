@@ -1092,11 +1092,8 @@ fn spectral<I: Ix>(
         r.sched,
     )?;
     let mut rows = OutRows::new();
-    for i in 0..n {
-        r.emit(
-            &mut rows,
-            vec![Value::Node(p.id(i)), Value::Int(res.assign[i] as i64)],
-        )?;
+    for (i, &a) in res.assign.iter().enumerate() {
+        r.emit(&mut rows, vec![Value::Node(p.id(i)), Value::Int(a as i64)])?;
     }
     Ok(Output::Rows {
         rows,

@@ -43,6 +43,13 @@ allocation-counter = "0.8.1"
 # The API tests run on both runtime flavours (rmp #47 acceptance): the
 # `multi_thread` runtime needs `rt-multi-thread`, a test-only feature.
 tokio = { version = "1.53.2", default-features = false, features = ["rt", "rt-multi-thread", "time"] }
+# The Portal BASE dataset suite (rmp #109) streams each yearly JSON array
+# one record at a time (a `serde::de::Visitor` over the top-level array)
+# and keeps the exact decimal text of money values (`RawValue`, feature
+# `raw_value`). Test builds only; `serde` is already in the dependency set
+# through `serde_json`.
+serde = { version = "1.0.229", default-features = false, features = ["std"] }
+serde_json = { version = "1.0.154", features = ["float_roundtrip", "raw_value"] }
 
 # Concurrency model checkers (TS-30 Concurrency, R11), compiled only under
 # their `cfg`: `RUSTFLAGS="--cfg loom"` or `RUSTFLAGS="--cfg shuttle"`.
@@ -56,6 +63,11 @@ tokio = { version = "1.53.2", default-features = false, features = ["rt", "time"
 
 [target.'cfg(shuttle)'.dev-dependencies]
 shuttle = "0.9.5"
+# The concurrent harness (rmp #106) serialises the schedule of a failing
+# run for `shuttle::replay` with `CurrentSchedule::get_schedule` and
+# `serialize_schedule`, which `shuttle` itself only prints from its panic
+# hook. Already in the dependency set through `shuttle`.
+shuttle-engine = "0.1.3"
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(shuttle)', 'cfg(fuzzing)'] }
@@ -63,6 +75,16 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(shuttle)', 'c
 [profile.lab]
 inherits = "release"
 debug = true
+
+# The dataset suites (`.config/datasets-run.sh`, TS-30 Run profiles; rmp
+# #165): optimised as `release`, with the checks of the `test` profile
+# (debug assertions, overflow checks) and line tables for profiles.
+[profile.datasets]
+inherits = "release"
+debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true
+incremental = false
 
 # Tests run at opt-level 1: the suite takes 14-20 s instead of 25-28 s
 # (measured 2026-10-03), and debug assertions and overflow checks stay on.

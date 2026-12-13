@@ -154,10 +154,9 @@ impl Binder<'_> {
         match s {
             ast::SimpleQueryStatement::Match(m) => self.bind_match(m, false),
             ast::SimpleQueryStatement::Let(_) => Err(unsupported("GQ09")),
-            ast::SimpleQueryStatement::For(_) => Err(unsupported("GQ10")),
+            ast::SimpleQueryStatement::For(f) => self.bind_for(f),
             ast::SimpleQueryStatement::Filter(_) => Err(unsupported("GQ08")),
             ast::SimpleQueryStatement::OrderByAndPage(o) => {
-                self.page(o)?;
                 let mut keys = Vec::new();
                 for Spanned(spec, span) in &o.order_by {
                     keys.push(self.at(*span, |b| b.bind_scope_sort_key(spec))?);
@@ -165,20 +164,83 @@ impl Binder<'_> {
                 if !keys.is_empty() {
                     self.parts.push(Part::Sort(keys));
                 }
-                Ok(())
+                self.page(o.offset.as_ref(), o.limit.as_ref())
             }
             ast::SimpleQueryStatement::Call(c) => self.bind_call(c, true),
         }
     }
 
-    /// `OFFSET` and `LIMIT` (GQ12, GQ13).
-    fn page(&self, o: &ast::OrderByAndPage) -> Result<(), Error> {
-        if let Some(Spanned(_, span)) = &o.offset {
-            return Err(self.locate(unsupported("GQ12"), *span));
+    /// `FOR alias IN source` (GQ10, rmp #172): the source is a value
+    /// expression over the visible variables, evaluated per row, whose
+    /// value must be a list (ISO BNF `<for item source>`: a list value
+    /// expression; a binding table source is GQ23); the alias is a new
+    /// value variable. `WITH ORDINALITY` (GQ11) and `WITH OFFSET` (GQ24)
+    /// are not supported.
+    fn bind_for(&mut self, f: &ast::ForStatement) -> Result<(), Error> {
+        gate("GQ10")?;
+        if let Some(Spanned(o, span)) = &f.ordinality_or_offset {
+            let code = if o.ordinality { "GQ11" } else { "GQ24" };
+            return Err(self.locate(unsupported(code), *span));
         }
-        if let Some(Spanned(_, span)) = &o.limit {
-            return Err(self.locate(unsupported("GQ13"), *span));
+        let source = self.bind_value(&f.source)?;
+        let name = &f.alias.0;
+        if self.lookup(name).is_some() {
+            return Err(self.locate(
+                rule(&format!("the variable '{name}' is already bound")),
+                f.alias.1,
+            ));
         }
+        let alias = self.slot(name, VarKind::Value, Ty::Any, None);
+        self.scope.push((name.clone(), alias));
+        self.parts.push(Part::For { alias, source });
+        Ok(())
+    }
+
+    /// `OFFSET` and `LIMIT` (GQ12, GQ13, rmp #164): a [`Part::Page`] after
+    /// the sort, if either is written. Each is an INT64 literal or a
+    /// parameter (ID062: the declared type of a non-negative integer
+    /// specification is INT64); a parameter's value is checked when the
+    /// statement runs (22G03 unless a non-negative INT64).
+    fn page(
+        &mut self,
+        offset: Option<&Spanned<ast::NonNegativeInteger>>,
+        limit: Option<&Spanned<ast::NonNegativeInteger>>,
+    ) -> Result<(), Error> {
+        if offset.is_none() && limit.is_none() {
+            return Ok(());
+        }
+        let mut count = |n: Option<&Spanned<ast::NonNegativeInteger>>, code: &str| {
+            n.map(|Spanned(n, span)| {
+                self.at(*span, |b| {
+                    gate(code)?;
+                    Ok(match n {
+                        ast::NonNegativeInteger::Integer(i) => {
+                            // The literal forms' gates, as in an
+                            // expression (GL01-GL03).
+                            match i.radix {
+                                16 => return Err(unsupported("GL01")),
+                                8 => return Err(unsupported("GL02")),
+                                2 => return Err(unsupported("GL03")),
+                                _ => {}
+                            }
+                            let digits: String = i.digits.chars().filter(|c| *c != '_').collect();
+                            let v = i64::from_str_radix(&digits, i.radix).map_err(|_| {
+                                Error::new(
+                                    codes::C22003,
+                                    format!("numeric value out of range: {}", i.digits),
+                                )
+                            })?;
+                            Expr::Lit(crate::types::Value::Int(v))
+                        }
+                        ast::NonNegativeInteger::Parameter(p) => Expr::Param(b.param(p)),
+                    })
+                })
+            })
+            .transpose()
+        };
+        let offset = count(offset, "GQ12")?;
+        let limit = count(limit, "GQ13")?;
+        self.parts.push(Part::Page { offset, limit });
         Ok(())
     }
 
@@ -464,7 +526,6 @@ impl Binder<'_> {
                 let before = self.scope.clone();
                 self.at(statement.1, |b| b.bind_return(&statement.0))?;
                 if let Some(o) = order_by {
-                    self.page(&o.0)?;
                     let mut keys = Vec::new();
                     for Spanned(spec, span) in &o.0.order_by {
                         keys.push(self.at(*span, |b| b.bind_result_sort_key(spec, &before))?);
@@ -472,6 +533,7 @@ impl Binder<'_> {
                     if !keys.is_empty() {
                         self.parts.push(Part::Sort(keys));
                     }
+                    self.page(o.0.offset.as_ref(), o.0.limit.as_ref())?;
                 }
                 Ok(())
             }
@@ -685,12 +747,6 @@ impl Binder<'_> {
             if let Some(Spanned(_, span)) = &body.group_by {
                 return Err(self.locate(unsupported("GQ15"), *span));
             }
-            if let Some(Spanned(_, span)) = &body.offset {
-                return Err(self.locate(unsupported("GQ12"), *span));
-            }
-            if let Some(Spanned(_, span)) = &body.limit {
-                return Err(self.locate(unsupported("GQ13"), *span));
-            }
             having = body.having.as_ref();
             order = body.order_by.as_ref();
         }
@@ -705,6 +761,9 @@ impl Binder<'_> {
             if !keys.is_empty() {
                 self.parts.push(Part::Sort(keys));
             }
+        }
+        if let Some(body) = &sel.body {
+            self.page(body.offset.as_ref(), body.limit.as_ref())?;
         }
         Ok(())
     }

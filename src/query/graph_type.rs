@@ -289,3 +289,6 @@ impl Reader<'_> {
         Some(s.to_string())
     }
 }
+
+#[cfg(test)]
+mod tests;

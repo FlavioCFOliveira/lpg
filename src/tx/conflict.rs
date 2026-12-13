@@ -437,6 +437,12 @@ struct State {
     /// Bytes charged for `summaries`, held by `summary_charge`.
     summary_bytes: u64,
     summary_charge: Option<Reservation>,
+    /// The write-key sets of index builds' ONLINE commits, of the commits
+    /// of POPULATING index definitions (TS-18 Online build), and the
+    /// definition keys of dropped indexes (TS-15 Index drop),
+    /// `(commit_ts, keys, charge)` in commit order: never folded, and
+    /// checked by pre-latch validation only ([`Committed::validate_watch`]).
+    switches: VecDeque<(u64, WriteKeys, Reservation)>,
 }
 
 impl State {
@@ -560,6 +566,58 @@ impl Committed {
         Ok(())
     }
 
+    /// [`Committed::validate`] for the reads `watch` of a pre-latch phase
+    /// at read point `p` (TS-16 Pre-latch phase), which also checks the
+    /// write keys of the ONLINE and index-definition commits above `p`
+    /// ([`Committed::register_switch`]): a derivation that read an index
+    /// POPULATING must run again under the latch once it is ONLINE, and one
+    /// that ran before an index was defined must run again to write the
+    /// index's side-tree records.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Serialization`] on an overlap.
+    pub(crate) fn validate_watch(&self, p: u64, watch: &ReadSet) -> Result<()> {
+        self.validate(p, watch)?;
+        let switched = self
+            .state()
+            .switches
+            .iter()
+            .any(|(ts, keys, _)| *ts > p && watch.overlaps(keys));
+        if switched {
+            return Err(Error::Serialization);
+        }
+        Ok(())
+    }
+
+    /// Registers the write keys of an index build's ONLINE commit at
+    /// `commit_ts`, charged by `charge` (TS-18 Online build, ONLINE commit;
+    /// rmp #141): its definition's catalog key and its side tree's
+    /// directory key; or those of the commit of a POPULATING index
+    /// definition (TS-18 step 1; rmp #161): its catalog key and its two
+    /// new trees' directory keys; or the catalog keys of the definitions an
+    /// index drop deletes (rmp #169), whose dropped trees' directory keys
+    /// are registered as usual, so a reader that used the index still
+    /// fails. None of these changes any data: an index is another access
+    /// path to the same committed elements, and a POPULATING one is used
+    /// by no reader. So the serializable validation
+    /// of read sets ([`Committed::validate`]) does not check these keys, as
+    /// PostgreSQL's
+    /// SSI takes no predicate lock on system catalogs
+    /// (`PredicateLockingNeededForRelation`, R-PG @ `71e406c`
+    /// `src/backend/storage/lmgr/predicate.c:466-475`), and
+    /// `CREATE INDEX CONCURRENTLY` marks its index valid in `pg_index`
+    /// (`src/backend/commands/indexcmds.c:1864`, `index_set_state_flags`,
+    /// `src/backend/catalog/index.c:3617-3625`) after waiting for older
+    /// snapshots instead of failing them (`indexcmds.c:1853`). The
+    /// pre-latch validation checks them ([`Committed::validate_watch`]): a
+    /// derivation that wrote a change to the side tree, or that ran before
+    /// the definition existed, must run again. The keys stay exact until
+    /// retention: two sets, of two and three keys, per build.
+    pub(crate) fn register_switch(&self, commit_ts: u64, keys: WriteKeys, charge: Reservation) {
+        self.state().switches.push_back((commit_ts, keys, charge));
+    }
+
     /// Registers the write keys of the commit at `commit_ts`, charged by
     /// `charge`, in a database of memory cap `cap` (TS-16 step 5). A set
     /// charged more than Qw is folded into summaries at once; otherwise it
@@ -617,6 +675,9 @@ impl Committed {
             let (_, _, charge) = st.exact.pop_back().expect("checked");
             st.exact_bytes -= charge.bytes();
         }
+        if st.switches.back().is_some_and(|s| s.0 == commit_ts) {
+            st.switches.pop_back();
+        }
     }
 
     /// Frees the exact sets of commits at or below `horizon`, and the
@@ -630,6 +691,10 @@ impl Committed {
         while st.exact.front().is_some_and(|s| s.0 <= horizon) {
             let (_, _, charge) = st.exact.pop_front().expect("checked");
             st.exact_bytes -= charge.bytes();
+            n += 1;
+        }
+        while st.switches.front().is_some_and(|s| s.0 <= horizon) {
+            st.switches.pop_front();
             n += 1;
         }
         let mut freed = 0;
@@ -684,6 +749,7 @@ mod tests {
     use super::*;
     use crate::storage::memory::MemoryAccountant;
     use crate::sync::Arc;
+    use crate::test_support::lpg_test;
 
     /// A reservation from `acct`, as the pool's would be when nothing is
     /// left to evict.
@@ -952,69 +1018,70 @@ mod tests {
         assert_eq!(acct.used(), 0);
     }
 
-    /// No false negative (TS-15 Summaries, Correctness), against an exact
-    /// oracle on seeded random histories: commits of random keys of four
-    /// trees under several Qw, collected at random horizons, validated for
-    /// random point and prefix reads at every snapshot at or above the
-    /// horizon. Whenever an exact set of an earlier commit above the
-    /// snapshot overlaps the reads, the summarised state fails the
-    /// validation too.
-    #[test]
-    fn summaries_never_hide_a_conflict_on_random_histories() {
-        use rand::rngs::StdRng;
-        use rand::{RngExt, SeedableRng};
-        let mut rng = StdRng::seed_from_u64(crate::test_support::seed());
-        let acct = MemoryAccountant::new(1 << 24);
-        let key = |rng: &mut StdRng| -> Vec<u8> {
-            (0..rng.random_range(1..=3))
-                .map(|_| rng.random_range(b'a'..=b'h'))
-                .collect()
-        };
-        let mut false_conflicts = 0u32;
-        for qw in [0, 200, 1_000, u64::MAX] {
-            let c = committed(qw);
-            let mut oracle: Vec<(u64, WriteKeys)> = Vec::new();
-            let mut horizon = 0;
-            for ts in 1..=2_000u64 {
-                let n = rng.random_range(1..=6);
-                let keys: Vec<(u64, Box<[u8]>)> = (0..n)
-                    .map(|_| (rng.random_range(0..4), key(&mut rng).into()))
-                    .collect();
-                oracle.push((ts, WriteKeys::new(keys.clone())));
-                reg(&c, &acct, ts, WriteKeys::new(keys));
-                if rng.random_range(0..10) == 0 {
-                    horizon = rng.random_range(horizon..=ts);
-                    c.collect(horizon);
+    lpg_test! {
+        /// No false negative (TS-15 Summaries, Correctness), against an exact
+        /// oracle on seeded random histories: commits of random keys of four
+        /// trees under several Qw, collected at random horizons, validated for
+        /// random point and prefix reads at every snapshot at or above the
+        /// horizon. Whenever an exact set of an earlier commit above the
+        /// snapshot overlaps the reads, the summarised state fails the
+        /// validation too.
+        fn summaries_never_hide_a_conflict_on_random_histories(ctx) {
+            use rand::RngExt;
+            use rand::rngs::ChaCha8Rng;
+            let mut rng = ctx.stream("histories");
+            let acct = MemoryAccountant::new(1 << 24);
+            let key = |rng: &mut ChaCha8Rng| -> Vec<u8> {
+                (0..rng.random_range(1..=3))
+                    .map(|_| rng.random_range(b'a'..=b'h'))
+                    .collect()
+            };
+            let mut false_conflicts = 0u32;
+            for qw in [0, 200, 1_000, u64::MAX] {
+                let c = committed(qw);
+                let mut oracle: Vec<(u64, WriteKeys)> = Vec::new();
+                let mut horizon = 0;
+                for ts in 1..=2_000u64 {
+                    let n = rng.random_range(1..=6);
+                    let keys: Vec<(u64, Box<[u8]>)> = (0..n)
+                        .map(|_| (rng.random_range(0..4), key(&mut rng).into()))
+                        .collect();
+                    oracle.push((ts, WriteKeys::new(keys.clone())));
+                    reg(&c, &acct, ts, WriteKeys::new(keys));
+                    if rng.random_range(0..10) == 0 {
+                        horizon = rng.random_range(horizon..=ts);
+                        c.collect(horizon);
+                    }
+                    let (exact, _, per_tree) = c.usage();
+                    assert!(exact <= qw);
+                    assert!(per_tree.iter().all(|&n| n <= SUMMARIES_PER_TREE));
+                    let mut r = ReadSet::default();
+                    for _ in 0..rng.random_range(1..=3) {
+                        let k = key(&mut rng);
+                        let iv = if rng.random_range(0..2) == 0 {
+                            Interval::point(&k)
+                        } else {
+                            Interval::prefix(&k[..1])
+                        };
+                        r.add(from(&acct), rng.random_range(0..4), iv).unwrap();
+                    }
+                    let snapshot = rng.random_range(horizon..=ts);
+                    let real = oracle
+                        .iter()
+                        .any(|(t, keys)| *t > snapshot && r.overlaps(keys));
+                    let got = c.validate(snapshot, &r).is_err();
+                    assert!(got || !real, "qw {qw} ts {ts} snapshot {snapshot}");
+                    false_conflicts += u32::from(got && !real);
                 }
-                let (exact, _, per_tree) = c.usage();
-                assert!(exact <= qw);
-                assert!(per_tree.iter().all(|&n| n <= SUMMARIES_PER_TREE));
-                let mut r = ReadSet::default();
-                for _ in 0..rng.random_range(1..=3) {
-                    let k = key(&mut rng);
-                    let iv = if rng.random_range(0..2) == 0 {
-                        Interval::point(&k)
-                    } else {
-                        Interval::prefix(&k[..1])
-                    };
-                    r.add(from(&acct), rng.random_range(0..4), iv).unwrap();
+                if qw == u64::MAX {
+                    assert_eq!(c.usage().1, 0, "nothing folds under an unbounded Qw");
                 }
-                let snapshot = rng.random_range(horizon..=ts);
-                let real = oracle
-                    .iter()
-                    .any(|(t, keys)| *t > snapshot && r.overlaps(keys));
-                let got = c.validate(snapshot, &r).is_err();
-                assert!(got || !real, "qw {qw} ts {ts} snapshot {snapshot}");
-                false_conflicts += u32::from(got && !real);
+                c.collect(u64::MAX);
+                assert_eq!(c.usage(), (0, 0, vec![]));
             }
-            if qw == u64::MAX {
-                assert_eq!(c.usage().1, 0, "nothing folds under an unbounded Qw");
-            }
-            c.collect(u64::MAX);
-            assert_eq!(c.usage(), (0, 0, vec![]));
+            assert!(false_conflicts > 0, "the tiny quotas summarised something");
+            assert_eq!(acct.used(), 0);
         }
-        assert!(false_conflicts > 0, "the tiny quotas summarised something");
-        assert_eq!(acct.used(), 0);
     }
 
     /// The bound (TS-15 Summaries, Bound): under a serializable reader that

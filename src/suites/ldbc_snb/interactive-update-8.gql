@@ -1,0 +1,19 @@
+/*
+ * LDBC SNB Interactive v1 interactive-update-8 (IU8: Add friendship) in lpg GQL (rmp #110).
+ * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
+ * cypher/queries/interactive-update-8.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
+ * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
+ * STATUS: translated
+ * KNOWS is stored in both directions (rmp #110 DECISION, data model; R-LDBCI
+ * PostgreSQL `postgres/ddl/load.sql:23-24` and
+ * `postgres/queries/interactive-update-8.sql` insert both directions), so the
+ * friendship is two edges.
+ * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
+ * written `-[:T]->` with its endpoints swapped (G043 is not supported);
+ * `-[:KNOWS]-` is `-[:KNOWS]->` over the reciprocal KNOWS edges of the
+ * converter; `toInteger(x.id)` is `x.id` (ids are INT64, `--id-type=INTEGER`);
+ * sort keys are result columns (GQ14).
+ */
+MATCH (p1:Person {id: $person1Id}), (p2:Person {id: $person2Id})
+INSERT (p1)-[:KNOWS {creationDate: $creationDate}]->(p2),
+       (p2)-[:KNOWS {creationDate: $creationDate}]->(p1)
