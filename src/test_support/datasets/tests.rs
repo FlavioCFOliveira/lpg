@@ -12,7 +12,10 @@ use rand::RngExt;
 use rand::rngs::ChaCha8Rng;
 
 use super::catalogue::{Catalogue, Checksum, Tier, cached_files, check_cache_location};
-use super::ingest::{EdgeReader, EdgeRow, GraphDigest, NodeKey, ParallelOptions, node_keys};
+use super::ingest::{
+    EdgeReader, EdgeRow, GraphDigest, NodeKey, ParallelOptions, STATEMENT_EDGES, batch_statements,
+    node_keys,
+};
 use super::prepare::{
     CsvSet, Dedup, Prepared, Rows, SortLimits, Source, Table, TableKind, id_space, merge,
     prepare_with,
@@ -499,6 +502,80 @@ fn the_edge_rows_find_nodes_by_space_key() {
     let err = node_keys(&[nodes("a", "id:ID(A)", &[]), nodes("b", "key:ID(A)", &[])])
         .expect_err("two key properties in one space");
     assert!(err.contains("key properties"), "{err}");
+}
+
+/// rmp #166: an edge batch is split into statements of at most
+/// `STATEMENT_EDGES` edges, in batch order; each finds both endpoints of
+/// each of its edges by key, with the edge's values as parameters, and
+/// inserts its edges.
+#[test]
+fn an_edge_batch_is_split_into_statements_of_a_few_edges() {
+    let person = Arc::new(NodeKey {
+        property: "id".to_owned(),
+        label: Some("Person".to_owned()),
+    });
+    let tag = Arc::new(NodeKey {
+        property: "name".to_owned(),
+        label: None,
+    });
+    let row = |i: i64| EdgeRow {
+        start: (person.clone(), Value::Int(i)),
+        end: if i % 2 == 0 {
+            (person.clone(), Value::Int(i + 1))
+        } else {
+            (tag.clone(), Value::string(&format!("t {i}")))
+        },
+        ty: Arc::from(if i % 2 == 0 { "KNOWS" } else { "HAS" }),
+        props: if i % 3 == 0 {
+            vec![("since".to_owned(), Value::Int(2000 + i))]
+        } else {
+            Vec::new()
+        },
+    };
+    // One statement: the text and the parameters of two edges.
+    let st = batch_statements("/g", &[row(0), row(1)]);
+    assert_eq!(st.len(), 1);
+    assert_eq!(
+        st[0].0,
+        "USE /g MATCH (a0:`Person` {`id`: $s0}), (b0:`Person` {`id`: $e0}), \
+         (a1:`Person` {`id`: $s1}), (b1 {`name`: $e1}) \
+         INSERT (a0)-[:`KNOWS` {`since`: $p0_0}]->(b0), (a1)-[:`HAS`]->(b1)"
+    );
+    assert_eq!(
+        st[0].1,
+        Parameters::from([
+            ("s0".to_owned(), Value::Int(0)),
+            ("e0".to_owned(), Value::Int(1)),
+            ("p0_0".to_owned(), Value::Int(2000)),
+            ("s1".to_owned(), Value::Int(1)),
+            ("e1".to_owned(), Value::string("t 1")),
+        ])
+    );
+    // Runs of at most STATEMENT_EDGES edges, in order, covering the batch.
+    for n in [
+        1,
+        STATEMENT_EDGES,
+        STATEMENT_EDGES + 1,
+        3 * STATEMENT_EDGES + 5,
+    ] {
+        let rows: Vec<EdgeRow> = (0..n as i64).map(row).collect();
+        let st = batch_statements("/g", &rows);
+        assert_eq!(st.len(), n.div_ceil(STATEMENT_EDGES), "n = {n}");
+        let mut next = 0;
+        for (gql, params) in &st {
+            let m = gql.matches(")-[:").count();
+            assert!((1..=STATEMENT_EDGES).contains(&m), "n = {n}: {m} edges");
+            for i in 0..m {
+                assert_eq!(
+                    params.get(&format!("s{i}")),
+                    Some(&Value::Int(next)),
+                    "n = {n}"
+                );
+                next += 1;
+            }
+        }
+        assert_eq!(next, n as i64);
+    }
 }
 
 // ---------------------------------------------------------------------

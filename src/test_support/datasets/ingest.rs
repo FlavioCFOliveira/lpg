@@ -8,12 +8,15 @@
 //!   parts of [`Prepared::node_partitions`] at once, each by one
 //!   [`ImportMode::Transactional`] request. **Edges:** once every node
 //!   part has committed, *K* sessions create the edges at once, each its
-//!   balanced share, in batches of `batch` edges, each one statement
-//!   `MATCH (a0 {key: $s0}), (b0 {key: $e0}), … INSERT (a0)-[:T0 {…}]->(b0), …`
-//!   in one serializable transaction, which finds the endpoints by their
-//!   key property. One statement per batch, not per edge, keeps the
-//!   statements few: a test run that spills at every chance opens files
-//!   for each statement (rmp #108 FINDING). The importer
+//!   balanced share, in batches of `batch` edges, each in one
+//!   serializable transaction of statements of at most
+//!   [`STATEMENT_EDGES`] edges ([`batch_statements`]), each
+//!   `MATCH (a0 {key: $s0}), (b0 {key: $e0}), … INSERT (a0)-[:T0 {…}]->(b0), …`,
+//!   which finds the endpoints by their key property. Statements of
+//!   several edges, not one per edge, keep the statements few: a test run
+//!   that spills at every chance opens files for each statement (rmp #108
+//!   FINDING); statements of at most [`STATEMENT_EDGES`] edges keep the
+//!   cost per edge low (rmp #166). The importer
 //!   connects an edge only to nodes of its own request (FR-IMP-005,
 //!   FINDING 1132), so edges cannot be split across import requests. A
 //!   node import or an edge batch is run again after a serialization
@@ -223,15 +226,15 @@ pub(crate) struct EdgeRow {
     pub(crate) props: Vec<(String, Value)>,
 }
 
-/// The pattern of a node with key `key` and the key value parameter
-/// `param`, bound to `var`.
-fn node_pattern(var: &str, key: &NodeKey, param: &str) -> String {
+/// The pattern of a node with key `key` equal to the expression `value`,
+/// bound to `var`.
+fn node_pattern(var: &str, key: &NodeKey, value: &str) -> String {
     let label = key
         .label
         .as_deref()
         .map(quote)
         .map_or(String::new(), |l| format!(":{l}"));
-    format!("({var}{label} {{{}: ${param}}})", quote(&key.property))
+    format!("({var}{label} {{{}: {value}}})", quote(&key.property))
 }
 
 /// The edges of `p`'s merged edge files, in table and row order, read and
@@ -405,18 +408,39 @@ impl EdgeReader {
     }
 }
 
-/// The one statement that creates the edges `rows` in the graph at
-/// `graph`: a `MATCH` of both endpoints of every edge by key, then one
-/// `INSERT` of every edge. Each key matches one node, so the `MATCH` has
-/// one row; an endpoint that matches no node leaves it without a row and
-/// the batch creates nothing, which the equivalence check reports.
+/// The most edges of one edge statement ([`batch_statements`]). A
+/// statement with one pattern per edge costs O(*n*²) in its number of
+/// edges *n* to plan and to run (each node pattern scans every predicate;
+/// each nested level copies the rows of the levels before it), so a
+/// batch is split into statements of at most this many edges, run in its
+/// one transaction (rmp #166 FINDING and DECISION).
+pub(crate) const STATEMENT_EDGES: usize = 16;
+
+/// The statements that create the edges `rows` in the graph at `graph`:
+/// one per run of at most [`STATEMENT_EDGES`] edges, in order, each a
+/// `MATCH` of both endpoints of every edge of the run by key, then one
+/// `INSERT` of every edge of the run. Each key matches one node, so the
+/// `MATCH` has one row; an endpoint that matches no node leaves it
+/// without a row and the run creates nothing, which the equivalence
+/// check reports.
 #[must_use]
-pub(crate) fn batch_statement(graph: &str, rows: &[EdgeRow]) -> (String, Parameters) {
+pub(crate) fn batch_statements(graph: &str, rows: &[EdgeRow]) -> Vec<(String, Parameters)> {
+    rows.chunks(STATEMENT_EDGES)
+        .map(|run| run_statement(graph, run))
+        .collect()
+}
+
+/// The statement of [`batch_statements`] for the run `rows`.
+fn run_statement(graph: &str, rows: &[EdgeRow]) -> (String, Parameters) {
     let mut params = Parameters::new();
     let (mut nodes, mut edges) = (Vec::new(), Vec::new());
     for (i, r) in rows.iter().enumerate() {
-        nodes.push(node_pattern(&format!("a{i}"), &r.start.0, &format!("s{i}")));
-        nodes.push(node_pattern(&format!("b{i}"), &r.end.0, &format!("e{i}")));
+        nodes.push(node_pattern(
+            &format!("a{i}"),
+            &r.start.0,
+            &format!("$s{i}"),
+        ));
+        nodes.push(node_pattern(&format!("b{i}"), &r.end.0, &format!("$e{i}")));
         params.insert(format!("s{i}"), r.start.1.clone());
         params.insert(format!("e{i}"), r.end.1.clone());
         let mut props = Vec::with_capacity(r.props.len());
@@ -449,7 +473,8 @@ pub(crate) type Interference = dyn Fn(&str, &[EdgeRow]) -> (String, Parameters) 
 /// The options of [`ingest_parallel`].
 #[derive(Clone)]
 pub(crate) struct ParallelOptions {
-    /// The edges per batch: one statement in one transaction; at least 1.
+    /// The edges per batch: one transaction of the statements of
+    /// [`batch_statements`]; at least 1.
     pub(crate) batch: usize,
     /// The most node rows one transactional node import holds; `None`
     /// imports each session's part in one transaction. A real dataset
@@ -463,8 +488,8 @@ pub(crate) struct ParallelOptions {
     pub(crate) interference: Option<Arc<Interference>>,
 }
 
-/// Creates the edges `batch` in the graph at `graph` by one statement in
-/// one serializable transaction of `s`, with the interference
+/// Creates the edges `batch` in the graph at `graph` by the statements of
+/// [`batch_statements`] in one serializable transaction of `s`, with the interference
 /// `interfere` by session `other` before its commit if given; returns the
 /// edges it created.
 async fn edge_batch(
@@ -474,14 +499,16 @@ async fn edge_batch(
     interfere: Option<(&Session, &Interference)>,
 ) -> Result<u64, Error> {
     let tx = s.begin(TransactionOptions::default()).await?;
-    let (gql, params) = batch_statement(graph, batch);
-    let created = match created_by(&tx, &gql, params).await {
-        Ok(n) => n,
-        Err(e) => {
-            let _ = tx.rollback().await;
-            return Err(e);
+    let mut created = 0;
+    for (gql, params) in batch_statements(graph, batch) {
+        match created_by(&tx, &gql, params).await {
+            Ok(n) => created += n,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e);
+            }
         }
-    };
+    }
     if let Some((other, f)) = interfere {
         let (gql, params) = f(graph, batch);
         let mut st = other
