@@ -1,7 +1,7 @@
 ---
 title: Quality and testing
 status: draft
-last-reviewed: 2026-12-11
+last-reviewed: 2026-12-13
 related:
   - dependencies.md
   - ../functional-spec/non-functional-requirements.md
@@ -107,8 +107,252 @@ related:
     - The client endpoint is tested against the crate's server and against a Neo4j server that supports Bolt 5.0 or later.
     - `neo4rs` is excluded.
   - **Licences.** `cargo-deny` checks licences on every build of the dependency set.
-  - **Performance.** The NFR-PERF-002 baseline (LDBC SNB Interactive and BI, micro-workloads; against Neo4j and Memgraph) runs on the reference hardware. Giant-graph efficiency is measured with the cache at 1 % and 10 % of the data (NFR-PERF-005, NFR-PERF-006). The M-LAYOUT harness is the starting point for the micro-workloads.
+  - **Performance.** The NFR-PERF-002 baseline (LDBC SNB Interactive and BI, micro-workloads; against Neo4j and Memgraph) runs on the reference hardware. Giant-graph efficiency is measured with the cache at 1 % and 10 % of the data (NFR-PERF-005, NFR-PERF-006). The benchmark framework (below) measures lpg's workloads, the micro-workloads included; it replaces the laboratory harness `src/lab/`, derived from M-LAYOUT, whose workloads rmp #122 ports before removing it. The NFR-PERF-002 comparison with Neo4j and Memgraph stays with Sprint 6.
     - Sprint 3 defines the micro-workloads, each as a GQL text with its expected result, and checks their results. Their timing, and [unverified point 8](#unverified-points), move to Sprint 6 (user decision 2026-10-08, "Definir agora, medir no S6", rmp task #39).
+    - **Benchmark framework** (sprint 10, rmp #113 to #129, #192 and #193). Basis: the user's requirements of 2026-12-10 and 2026-12-13 (sprint 10 DECISION 107, 157, 158 and 159); NFR-PERF-001, NFR-PERF-003, NFR-PERF-005, NFR-PERF-006. Design: sprint 10 FINDING 104, 105 and 106, DECISION 107 and 108. It follows Apache Lucene's benchmark module and luceneutil, read at Lucene @ `3d903e3` and luceneutil @ `0617f58` (both Apache-2.0); the concept map below names the origin of each part. Paths starting with `B/` are under Lucene's `lucene/benchmark/src/java/org/apache/lucene/benchmark/byTask/`; paths starting with `U/` are under luceneutil's root; other Lucene paths are relative to its root.
+      - **Principle.** A measuring tool only. It measures the CPU, memory, I/O and lpg resources of graph workloads and attributes them to tasks, phases and functions, so that each improvement opportunity is visible from the run. **No benchmark result is a pass or fail gate**, and no performance target applies (NFR-PERF-001). A run fails only on a wrong or unstable result (Correctness, below), a malformed file or a missing input.
+      - **Reporting honesty** (user requirement 2026-12-13, sprint 10 DECISION 159; binds #113 to #129, #192 and #193). The framework reports the data as it is, never to please. Every report, results file, history record and opportunity list obeys these rules:
+        1. **Uncertainty with every figure.** Every mean carries its standard deviation, *n* and coefficient of variation; every comparison carries its *p*-value and worst–best range. A difference with *p* > 0.05 is reported as **"no significant difference"**, never as a gain or a loss.
+        2. **Nothing hidden.** Every dropped run (`warm.skip`, `slow.skip.pct`, warmup) is counted in the report. Failed, refused (51N72, 51N73) and timed-out tasks appear in the report and in the opportunity list; none is skipped silently.
+        3. **Unavailable is stated, never estimated.** A metric its source cannot give (hardware counters, off-CPU stacks, scan-pollution counts) is printed as unavailable with the exact reason; no default or imputed value stands in its place.
+        4. **Conditions travel with the figure.** Noise warnings (governor, boost, load, swap, `tmpfs`) and probe overhead are printed next to the figures they affect; the I/O and durability columns of a `tmpfs` run say "tmpfs: not representative".
+        5. **Wrong results void the figures.** A checksum, row-count or digest mismatch fails the run; no timing of a wrong result is reported (Correctness, below).
+        6. **Bad news is reported like good news.** Regressions, non-scaling, growth above the stated complexity and noisy tasks get the same prominence as improvements.
+        7. **Calibration proves it.** The A/A runs of #129 show the false-positive share inside its bound; otherwise the framework is fixed before its figures are used (Calibration, below).
+      - **Layers.**
+
+        | Layer | Measures | Origin |
+        |---|---|---|
+        | `.alg` task benchmarks | Graph workloads declared in algorithm files: ingestion, maintenance, queries, algorithms | `lucene/benchmark` |
+        | Component micro-benchmarks | One internal component alone, down to sub-microsecond operations | `lucene/benchmark-jmh` |
+        | Competition runner | A baseline against a candidate over repeated processes, with a significance test | luceneutil `searchBench.py`, `benchUtil.py` |
+        | History | Each run's summary by commit and environment, with trends | luceneutil `nightlyBench.py` |
+
+      - **Place.**
+        - Cargo workspace `tools/lpg-bench`, with its own `Cargo.lock`, as `tools/gql-oracle`. It depends on `lpg` by path and holds the binary `lpg-bench`, the suites (`algs/`) and `known-changes.tsv`. Measurement crates (histogram, counting allocator, hardware counters) are dependencies of `lpg-bench` only; each is chosen and recorded in its task (#115, #116, #122).
+        - `lpg` feature **`bench`**, created empty (#114). It exposes, `#[doc(hidden)]`, only what the micro layer needs (#122): B+tree insert, seek, range scan and leaf compression; buffer pool hit, miss, eviction and cleaner; WAL append, group commit and full-page image; value encoding and decoding; GQL parse, bind and plan; MVCC visibility; `RowSpool`; `SpillMap`; external sort; the engine's `Tuning` (`src/storage/engine.rs:151`), set from the `tuning.*` properties (#119); the projection build and the computation of an algorithm as separate calls, for the entries where `src/algo` already separates them (#120); and the test-only switches of planted costs and results (#121). It changes no lpg behaviour (DECISION 1571 on rmp #113). It adds no dependency: `cargo tree -e normal` is equal with and without it. Pattern: Turso's `core` feature `bench` (R-TURSO @ `1ce6968` `core/Cargo.toml:59`, `core/lib.rs:21-93`).
+        - `unsafe` stays forbidden in both crates; the counting global allocator comes from a crate.
+        - Tasks use the public API (`Database`, `Session`, the `Storage` trait, `MetricsSink`) unless the `bench` feature is required.
+      - **Commands.**
+
+        | Command | Effect | Task |
+        |---|---|---|
+        | `lpg-bench run <file.alg> [--set key=value]… [--profile cpu\|heap] [--trace io]` | One run of an algorithm file. | #114, #117, #192 |
+        | `lpg-bench compare --baseline <rev\|path> --candidate <rev\|path> <file.alg> [--iterations N]` | Competition of two builds, or `--set` comparisons of properties on one build; option `cold` runs `EvictOsCache` before each process iteration. | #121 |
+        | `lpg-bench history <alg> [--task T] [--metric M]` | Text trend by commit and a static HTML page. | #123 |
+        | `lpg-bench history --check` | The latest record against the previous one of the same `.alg` and environment. | #123 |
+        | `.config/bench.sh` | Run profile: `run`, `compare`, `history`, dataset check. | #129 |
+
+      - **Algorithm files** (`B/utils/Algorithm.java`, `B/utils/Config.java`; #114).
+        - Header: every line up to the last line holding `=` is a property; the rest is the algorithm. `--set key=value` overrides a property; `print.props` prints the resolved properties.
+        - **Properties by round:** `key=col:v1:v2:…` gives one value per round; `NewRound` advances the round and cycles the values; `col` becomes a report column (`B/utils/Config.java:144-167`).
+        - Grammar (a malformed file fails with its line number):
+
+          | Construct | Meaning |
+          |---|---|
+          | `{ … }` | Serial sequence |
+          | `[ … ]` | Parallel sequence: one task clone per OS thread, repetitions × children threads |
+          | `"name"` | Sequence name, used in reports |
+          | `: N` | N repetitions |
+          | `: *` | Repeat until a source is exhausted |
+          | `: Ns` | Repeat for N seconds |
+          | `: N : R`, `R/sec`, `R/min` | N repetitions paced at R per second or per minute, aimed at the average rate; each scheduled start is recorded |
+          | `>` in place of the closing bracket | No statistics for the children |
+          | `-Task` | Record count 0 |
+          | `&`, `&N` | Background task, stopped at the end of its sequence. In Lucene N is a Java thread-priority delta (`B/tasks/TaskSequence.java:193-194`); lpg parses N and records it, with no effect (DECISION on rmp #113) |
+          | `Task(params)` | Task parameters |
+          | `#` | Comment to the end of the line |
+
+        - A programmatic API builds the same tree as the file form (`B/programmatic/Sample.java`). The applicable cases of `TestPerfTasksParse` and `TestPerfTasksLogic` are ported.
+      - **Task contract** (`B/tasks/PerfTask.java:129`, `runAndMaybeStats`).
+        - Trait `PerfTask`: `setup` and `tear_down` are not measured; `do_logic` is measured and returns its record count. Tasks are registered by name; the name is the command in the file. `stop_now` stops a task; exhaustion of a source ends `: *`; `log.step` and `task.max.depth.log` control progress logging.
+        - Run context, as `B/PerfRunData.java`: configuration, round, points, root seed, work directory, open database and sessions, sources.
+        - **Record counting** (`B/package-info.java`, "Results record counting clarified"): a task counts 1 unless its row below states otherwise; a sequence counts 1 plus the counts of its children; `-Task` counts 0. `rec/s` is compared only between runs of the same task; across different tasks, `elapsedSec` is compared.
+      - **Tasks.**
+
+        | Group | Tasks | Records | Task |
+        |---|---|---|---|
+        | Control | `NewRound`, `ClearStats`, `ResetInputs`, `SetProp`, `Wait` | 1 | #114 |
+        | Reports, not measured | `RepAll`, `RepSumByName`, `RepSumByNameRound`, `RepSelectByPref`, `RepSumByPref`, `RepSumByPrefRound`, with Lucene's selection and aggregation rules (`B/tasks/ReportTask.java`, `B/stats/TaskStats.java` `add`) | – | #116 |
+        | Lifecycle | `CreateDatabase`, `OpenDatabase`, `CloseDatabase`; `ResetSystemErase` (close, delete the work directory, reset inputs); `ResetSystemSoft` (close, keep the files, reset inputs) | 1 | #119 |
+        | Cold and warm | `EvictOsCache`: `posix_fadvise(POSIX_FADV_DONTNEED)` on every database file, no root, then a reopen to empty the buffer pool. `Warm`: a full scan of nodes and edges | 1 | #119 |
+        | Ingestion | `BulkImport` (`ImportMode::FastLoad`, one request); `TxImport(K)` (*K* sessions over disjoint partitions, `ImportMode::Transactional`, retry on a serialization conflict) from `GraphSource`; `AddNodes`, `AddEdges`, `UpdateProps`, GQL writes in transactions of `tx.size` from `ElementMaker`. Deleting elements is not measured: lpg's GQL has no `DELETE` (GD01+GD03 and GD01+GD04 not supported, [TS-19](query-engine.md#ts-19-parser) Feature classification), and the report lists the operation as unavailable for that reason. After each ingestion the graph digest of sprint 9 #108 (counts per label and type, content digest) is recorded | elements written | #119 |
+        | Maintenance | `Commit`, `Checkpoint`, `CreateIndex`, `CreateConstraint` (online build), `Backup`, `Restore`, `Migrate`, `CheckIntegrity`, `Recover` (kill a child process after N commits, then measure the open) | 1 | #119 |
+        | Sessions | `OpenSession`, `CloseSession`. Later read tasks share the open session; without one, each read opens and closes its own (`B/tasks/OpenReaderTask.java`, `B/tasks/ReadTask.java`) | 1 | #120 |
+        | Queries | `Query` (next query of `QueryMaker`, first batch), `QueryAll` (every row, as `B/tasks/SearchTravTask.java`), `Profile` (PROFILE counters: rows, batches, entries read, buffer hits and misses, peak memory; `ProfileStats`), `Explain` (parse and plan only), `TxRead(isolation)` | rows for `QueryAll`; 1 otherwise | #120 |
+        | Graph primitives | `Expand(k, type, direction)`, `ShortestPath`, `LookupByIndex`, `ScanLabel`, as GQL | rows | #120 |
+        | Algorithms | `Algorithm(entry, config)`: `Session::run_algorithm` for any of the 97 entries; config from properties (`concurrency`, `randomSeed`, entry keys) | result rows | #120 |
+        | Cache | `CacheSweep` (Cache diagnosis, below) | as its named task | #192 |
+
+      - **Feeds** (`B/feeds/`; #118). Sources read their files in `setup`, outside the measured interval, which is the role of `B/tasks/WriteLineDocTask.java`.
+        - `GraphSource`: the converted lpg CSV files of the sprint 9 dataset harness in `LPG_DATASETS_DIR` (Test framework, Datasets, below), for Portal BASE, LDBC SNB SF0.1 and SF1, the Graphalytics small graphs, wiki-Talk, kgs and dota-league; property `graph.source=<dataset>[:tier]`. A missing dataset fails with the command that prepares it.
+        - Synthetic source: the seeded Zipf generator of `src/lab/generator.rs`, ported; node count, edge count, types and skew are properties.
+        - `ElementMaker`: batches of nodes and edges for write tasks (`batch.size`), `source.forever`, the exhaustion signal, `ResetInputs`.
+        - `QueryMaker`: task files `<name>.tasks` in luceneutil's form `Category: <GQL> # comment` with parameter placeholders (`U/tasks/*.tasks`, `U/src/main/perf/TaskParser.java`). Parameters come from the dataset cache (for SNB the official substitution parameters) or are sampled with a seed from the loaded graph. `tasks.per.category` and `task.repeat.count`; a static seed selects the tasks and a run seed orders them (`U/src/main/perf/LocalTaskSource.java:53, 97-115`).
+        - Seeds: one root seed, `LPG_BENCH_SEED`, printed in hexadecimal; one `ChaCha8Rng` stream per thread and per source. The same file and seed give the same task order and the same draws.
+      - **Measurement model** (#115). One `TaskStats` per task run: start, elapsed, round, run number, parallel tasks, records, counts by time (`report.time.step.msec`) (`B/stats/TaskStats.java`, `B/stats/Points.java:55, 72`).
+
+        | Metric | Source | Unit |
+        |---|---|---|
+        | Elapsed | `clock_gettime(CLOCK_MONOTONIC)` (std `Instant` on Unix, by its documentation) | ns |
+        | **CPU of a task**: process user + system CPU over the task interval; minor and major faults; voluntary and involuntary context switches | `getrusage(RUSAGE_SELF)`, delta over the interval | µs; count |
+        | CPU per thread, where useful | `/proc/self/task/*/stat` | clock ticks |
+        | Heap bytes allocated, frees, allocation count, peak live bytes | Counting global allocator from a crate | bytes; count |
+        | `VmRSS`, `VmHWM` | `/proc/self/status` | KiB |
+        | `rchar`, `wchar`, `syscr`, `syscw`, `read_bytes`, `write_bytes` | `/proc/self/io` | bytes; count |
+        | Reads, writes, bytes, `sync_data`, `sync_dir`, per file kind (`data`, `wal`, `CONTROL`, `tmp/` spill files; [TS-05](storage.md#ts-05-files-and-pages)) | Counting `Storage` wrapper ([TS-03](interfaces.md#ts-03-storage-abstraction)) | count; bytes |
+        | Database space on disk after the task | File sizes of the work directory | bytes |
+        | lpg metrics: page-cache hits, faults, evictions, flushes, `page_cache.accounted_bytes`; log bytes and flushes; checkpoint pages; commits | A `MetricsSink` that sums counters and keeps gauges and histograms per task (names in `src/obs/mod.rs`) | as each metric |
+        | Cycles, instructions, cache references and misses, branch misses (property `perf.counters`) | `perf_event_open`, opened once per process with `inherit`, so that threads created later are counted; through a crate or `perf stat`, chosen in #115 | count |
+
+        - **Probe overhead.** At start the framework measures the cost and resolution of each probe (timer pair, `getrusage`, `/proc` reads, allocator hook). Probe reads sit outside the measured interval where the source allows; the residual overhead is reported next to the task's figures (Reporting honesty, rule 4). A task shorter than 100 times the probe cost is flagged to be batched as `{ X > : N`, Lucene's advice for a coarse timer (`B/package-info.java`). #129 batches or flags each task whose probe overhead exceeds 1 % of its elapsed time.
+        - **Scope of each figure** (DECISION 1571 on rmp #113). The public API runs each statement batch on a tokio blocking thread (`spawn_blocking`, `src/api/mod.rs:72-80`), and lpg has its own threads (engine, `src/storage/engine.rs:958`; index build, `src/index/build.rs:218`; algorithm workers, `src/algo/sched.rs:590`). The CPU of a task is therefore the whole process's, not the calling thread's, which would miss most of lpg's work. `getrusage(RUSAGE_SELF)`, `/proc/self/io`, `/proc/self/status`, the counting allocator, the `Storage` wrapper and the hardware counters count the whole process, background work included. When tasks overlap (a parallel sequence or a background `&` task), each figure is process-wide over the interval and the report marks it **"shared with concurrent tasks"** (Reporting honesty, rule 4).
+      - **Reports** (#116). Every report follows Reporting honesty (above): each mean with its standard deviation, *n* and coefficient of variation, the count of dropped runs, the failed, refused and timed-out tasks, and the noise warnings and probe overhead next to the figures they affect.
+        - Columns: Operation, round, the property-by-round columns, runCnt, recsPerRun, rec/s, elapsedSec (`B/tasks/ReportTask.java:65`); then user and system CPU, heap allocated and peak, RSS and HWM, `read_bytes`, `write_bytes`, `Storage` operations and syncs, space, the lpg metric deltas listed in `report.metrics`, and the `cache` column (#192). Every header holds its unit.
+        - **Latency distributions** per named task (DECISION 1571 on rmp #113): HdrHistogram at 3 significant digits (`U/src/main/ToHGRM.java:15`); p50, p90, p99, p99.9, max. A rate-paced sequence records two histograms: **response time**, from the scheduled start, which corrects coordinated omission as wrk2 does (it measures latency from the time a request should have been sent, <https://github.com/giltene/wrk2> README; HdrHistogram's README describes the same problem under "Corrected vs. Raw value recording calls", with `recordValueWithExpectedInterval`), and **service time**, from the actual start. An unpaced sequence records service time only.
+        - **Results file** per run, `LPG_BENCH_RESULTS_DIR/<run-id>/`: JSON Lines of every task stat and histogram, with the `.alg` text, the resolved properties and the environment record. It parses back into the aggregates of the text report.
+      - **Statistics** (#121; luceneutil's method and constants unchanged). A difference with *p* > 0.05 is reported as "no significant difference" (Reporting honesty, rule 1); the runs dropped by `warmup.sec`, `warm.skip` and `slow.skip.pct` are counted per task (rule 2).
+        - Inside a process: `warmup.sec` (5 s, `WARMUP_MSEC`, `U/src/main/perf/SearchPerfTest.java:110`) and the winddown are excluded; each task runs `task.repeat.count` times (20, `taskRepeatCount`, `U/src/python/competition.py:456`); the first `warm.skip` runs (3, `WARM_SKIP`, `U/src/python/benchUtil.py:73`) and the slowest `slow.skip.pct` (10 %, `SLOW_SKIP_PCT`, `:76`) are dropped; the task's value is the median (`SELECT`, `:86`); a category's value is the mean of its tasks.
+        - Across processes: `iterations` processes per competitor (20, `jvmCount`, `U/src/python/competition.py:457`), each a fresh OS process; the competitor order rotates each iteration (`U/src/python/searchBench.py:166-169`); the static seed and a new iteration seed are printed (`:153, 164`). Per task: min, max, mean and sample standard deviation (`stats`, `U/src/python/benchUtil.py:887`).
+        - **Significance** (`U/src/python/benchUtil.py:1516-1530`), *n* the iterations, *m*<sub>b</sub>, *s*<sub>b</sub> and *m*<sub>c</sub>, *s*<sub>c</sub> the means and standard deviations of baseline and candidate:
+          - pooled *s* = √((*s*<sub>b</sub>² + *s*<sub>c</sub>²) / 2);
+          - *t* = |*m*<sub>c</sub> − *m*<sub>b</sub>| / (*s* · √(2/*n*)), infinite when *s* = 0;
+          - *p* = 1 − erf(*t*/√2); **significant at *p* ≤ 0.05**;
+          - pct diff = 100 · (*m*<sub>c</sub> − *m*<sub>b</sub>) / *m*<sub>b</sub>, with the range worst = 100 · ((*m*<sub>c</sub> − *s*<sub>c</sub>) − (*m*<sub>b</sub> + *s*<sub>b</sub>)) / (*m*<sub>b</sub> + *s*<sub>b</sub>) to best = 100 · ((*m*<sub>c</sub> + *s*<sub>c</sub>) − (*m*<sub>b</sub> − *s*<sub>b</sub>)) / (*m*<sub>b</sub> − *s*<sub>b</sub>) (`:1558-1572`).
+          - The same comparison applies to the CPU, heap and I/O metrics. The Student-t refinement is adopted only on the evidence of the A/A calibration (#129).
+        - Report after each iteration: text and Markdown (Task, baseline ± sd, candidate ± sd, pct diff (worst–best), p-value), and JSON in the results directory.
+        - Builds: one `git worktree` per revision in the scratch area; `cargo build --profile lab` into separate target directories under `/dev/shm/lpg-target/`, deleted after the run, with the space before and after printed; binary hashes recorded.
+      - **Correctness** (Reporting honesty, rule 5). Every measured task checks its result before any figure is reported (NFR-PERF-002 "result checked before timing"; `U/src/main/perf/SearchPerfTest.java:743-778`, `U/src/python/benchUtil.py:210` `verifySame`).
+        - Result checksum per execution: a digest of the rows in order, or a multiset digest when the query has no `ORDER BY`; floats by their bits. Repeated executions of one query with the same parameters must agree within a run, across threads and across rounds with unchanged data; across competitors, checksums, row counts and post-ingestion graph digests must be equal (luceneutil's segment-count check, `U/src/python/searchBench.py:75`). A difference fails the run or the comparison and prints the task and both results.
+        - An optional `expected` checksum or row count per task-file entry; a mismatch fails the run. Expected values come from the sprint 9 oracles where they compute them (Portal BASE #109, SNB validation file #110, Graphalytics reference outputs #111).
+        - Each micro-benchmark checks its result (count or digest) before it is measured.
+      - **Cache diagnosis** (#192; Reporting honesty applies: a verdict whose inputs are unavailable is printed unavailable, rule 3). Per task, from the probes above, outside the measured interval:
+
+        | Figure | Formula or source |
+        |---|---|
+        | Buffer-pool hit ratio | `page_cache.hits` / (`page_cache.hits` + `page_cache.page_faults`) |
+        | OS-cache hit ratio | 1 − `read_bytes` / `rchar` over the task's interval. `rchar` counts bytes passed to `read` and `pread` "unaffected by whether or not actual physical disk IO was required"; `read_bytes` counts bytes "fetched from the storage layer" (Linux `Documentation/filesystems/proc.rst` § 3.3) |
+        | Evictions per fault; dirty flushes per eviction | `page_cache.evictions` / `page_cache.page_faults`; `page_cache.flushes` / `page_cache.evictions` |
+        | File residency before and after | `fincore` (util-linux, no root) on every database file, with explicit `--output` columns, `--bytes` and `--json`, as its manual advises for stable output (util-linux 2.41.3) |
+
+        - **Verdict column `cache`**, each verdict naming its rule and the figures that produced it:
+          - `thrashing`: evictions per fault ≥ `cache.thrash` and pool faults ≥ `cache.min.faults` in the task;
+          - `disk-bound`: `read_bytes` > `cache.disk.min` × `rchar` and pool hit ratio < `cache.hit.low`;
+          - `pool-bound`: pool hit ratio < `cache.hit.low` and `read_bytes` ≤ `cache.disk.min` × `rchar` (the OS cache serves the pool's faults);
+          - `cached`: pool hit ratio ≥ `cache.hit.low` and `read_bytes` ≤ `cache.disk.min` × `rchar`.
+          - **Precedence** when several rules hold: `thrashing` > `disk-bound` > `pool-bound` > `cached` (DECISION 1571 on rmp #113).
+        - **Miss-ratio curve** (Mattson et al. 1970, not read; the reference is #192's): `CacheSweep` runs a named task under `memory.cap` values by round and records faults per operation against the cap. **The knee** is the smallest cap whose next step cuts faults per operation by less than `cache.knee.pct`; beyond it more cache does not pay back.
+        - **Invalidation signal:** pages loaded and evicted with no second hit (scan pollution). lpg exposes no such metric: `src/obs/mod.rs:90-103` holds hits, page faults, evictions, flushes and accounted bytes only. The report prints it as unavailable and names the metric lpg would need: a counter of frames evicted with no hit after their load. The figure is never estimated (Reporting honesty, rule 3).
+        - **I/O tracing** (`--trace io`, optional): `strace -f -c -e trace=%file,read,pread64,write,pwrite64,fsync,fdatasync` per process iteration, a syscall table next to the report, written outside the repository.
+        - Sweep values, thresholds and verdicts go to the results file and the history record. Changing lpg's cache policy and root-only tools (`bpftrace`, `blktrace`) are out of scope.
+      - **Hot spot attribution** (#193). It answers, per named task, whether the task is CPU-bound, waiting, allocating, reading from disk or not scaling, in which phase and in which functions. It is in the text report, the results file and the history record, under Reporting honesty (above): a panel figure whose source is unavailable is printed unavailable with its reason (rule 3), and scaling and growth figures carry their uncertainty (rule 1).
+        - **Diagnosis panel**, each figure printed with its formula:
+
+          | Figure | Formula |
+          |---|---|
+          | Cores used | CPU of a task (process-wide, Measurement model) / elapsed |
+          | Off-CPU share | 1 − CPU / (elapsed × threads), *threads* the framework threads running the task (1 for a serial task). lpg's own threads add CPU, so the share can fall below 0; it is printed as computed, never clamped; voluntary context switches are its cause indicator (lock or I/O waits) |
+          | Efficiency per record | ns, instructions, cycles, IPC (= instructions / cycles), cache misses, branch misses, bytes allocated, allocations, `read_bytes` and `Storage` operations, each divided by the records |
+          | Phase split | Queries: parse, bind and plan from `Explain`, execute from the operator `time_ns` of `Profile`. Algorithms: projection build and compute through the `bench` feature, for the entries where `src/algo` separates them; for the others the split is printed unavailable (Reporting honesty, rule 3). Ingestion: load, index and check, as separate tasks |
+          | Scaling over `concurrency` rounds | speedup S(*p*) = T(1) / T(*p*); efficiency S(*p*) / *p*; Karp–Flatt serial fraction *e* = (1/S − 1/*p*) / (1 − 1/*p*). A rising *e* marks a serial bottleneck |
+          | Growth over size rounds | Exponent of time and of memory against input size, fitted by least squares on log–log axes, printed next to the complexity [TS-25](algorithms.md#ts-25-graph-algorithms) states for the entry |
+          | Cache | The `cache` verdict (Cache diagnosis, above) |
+
+        - **Hot spots** (`--profile cpu`, `--profile heap`): the top-N functions by self and inclusive CPU from `perf record -g` folded stacks, and the top-N allocation sites by bytes and by count from `heaptrack`, per process iteration and named task; task boundaries are marked, so that each stack is attributed to the task running. luceneutil prints the top functions of each JFR recording per mode (`cpu`, `heap`), count and stack depth (`profilerOutput`, `U/src/python/benchUtil.py:1982`, which runs Lucene's `build-tools/build-infra/src/main/java/org/apache/lucene/gradle/plugins/java/ProfileResults.java`). **Off-CPU stacks** come from `perf sched` or `perf trace` only if they run without root; otherwise the report states them unavailable, with the reason (Reporting honesty, rule 3).
+        - **Opportunity list** at the end of each run: tasks ranked by total cost, each with its dominant cause from the panel (for example "IPC 0.4 with 30 % cache misses", "serial fraction 0.6 at *p* = 8", "growth exponent 2.1 against O(*n* log *n*) stated", "disk-bound below a 10 % cap", "8 KiB allocated per row"), the figures that show it, and its top 3 functions or allocation sites. **Facts only, no guessed fixes.** Failed, refused (51N72, 51N73) and timed-out tasks are listed too (Reporting honesty, rule 2); regressions, non-scaling and growth above the stated complexity rank by cost like any other cause (rule 6).
+        - References: Brendan Gregg's USE method, "For every resource, check utilization, saturation, and errors" (<https://www.brendangregg.com/usemethod.html>), and off-CPU analysis (<https://www.brendangregg.com/offcpuanalysis.html>); Karp and Flatt, "Measuring parallel processor performance", *Communications of the ACM* 33(5):539–543, 1990, DOI 10.1145/78607.78614 (bibliographic data confirmed; the paper's text was not read, and the formula is #193's).
+      - **Environment and storage** (#117; DECISION 107; `CLAUDE.md` "Graph data files in `/tmp/lpgram`").
+        - **Fingerprint** stored with every run (`U/src/python/nightlyBench.py:130, 153`): CPU model, cores, threads, governor, boost, clock source, kernel, RAM, swap, load average before the run, `rustc -V`, cargo profile and flags, `lpg` commit with `-dirty`, file-system type and source of `LPG_BENCH_WORK_DIR` (`findmnt`), device model, and the database options of the run (`memory.cap` and the `lpg` `Options`).
+        - **Noise warnings** before a run: governor not `performance`, boost on, load average above 0.5, swap in use, work directory on `tmpfs`. They are printed next to the figures they affect (Reporting honesty, rule 4).
+        - **Storage rule.** The work directory is `LPG_BENCH_WORK_DIR`. I/O and durability figures are valid only on persistent storage; every report marks the I/O and durability columns of a `tmpfs` run **"tmpfs: not representative"**. `/tmp/lpgram/<run>` serves only the framework's own tests and CPU- or memory-only runs, and is deleted after each run. Both competitors of a comparison use work directories on the same file system; graph data is deleted after the run.
+        - Optional: CPU affinity of the benchmark threads (`cpu.affinity`); samplers `vmstat 1` and `pidstat` per process iteration (`U/src/python/benchUtil.py:912`, `run`); profilers `--profile cpu` (`perf record -g`, folded stacks, an `inferno-flamegraph` SVG) and `--profile heap` (a `heaptrack` recording). Tool output goes to the scratch area or `/tmp`, never to the repository. A missing tool is reported by name, with no fallback to a weaker tool (`CLAUDE.md` "Profiling tooling").
+      - **Variables.**
+
+        | Variable | Default | Effect |
+        |---|---|---|
+        | `LPG_BENCH_SEED` | drawn from the operating system | Root seed, printed in hexadecimal; `ChaCha8Rng` streams per thread and per source derive from it. |
+        | `LPG_BENCH_WORK_DIR` | none: a run without it fails and names it | Directory of the run's database files. |
+        | `LPG_BENCH_RESULTS_DIR` | `~/.cache/lpg/bench` | Results files, logs, profiles and `history.jsonl`; never under the repository. |
+        | `LPG_DATASETS_DIR` | `~/.cache/lpg/datasets` (Test framework, Variables, below) | Dataset cache read by `GraphSource`. |
+
+      - **Properties.** A default marked "Lucene" or "luceneutil" is that source's; a default marked with a task is fixed by that task and recorded here by #129.
+
+        | Property | Default | Effect |
+        |---|---|---|
+        | `print.props` | true (Lucene, `B/utils/Config.java:50`) | Print the resolved properties. |
+        | `log.step` | 1 000 (Lucene, `B/tasks/PerfTask.java:46`); ≤ 0 turns it off | Progress line every N runs of a task. |
+        | `task.max.depth.log` | 0 (Lucene, `B/tasks/PerfTask.java:98`) | Deepest sequence level that logs. |
+        | `report.time.step.msec` | 0, off (Lucene, `B/tasks/TaskSequence.java:61`) | Counts by time. |
+        | `graph.source` | #118 | `<dataset>[:tier]` of `GraphSource`. |
+        | `batch.size` | #118 | Elements per `ElementMaker` batch. |
+        | `source.forever` | true (Lucene's `content.source.forever`, `B/feeds/ContentItemsSource.java:153`) | Restart a source at its end instead of signalling exhaustion. |
+        | `tasks.per.category` | 1 (luceneutil `taskCountPerCat`, `U/src/python/competition.py:455`) | Tasks drawn per category of a task file. |
+        | `task.repeat.count` | 20 (luceneutil `taskRepeatCount`, `:456`) | Runs of each task in a process. |
+        | `iterations` | 20 (luceneutil `jvmCount`, `:457`) | Processes per competitor. |
+        | `warmup.sec` | 5 (luceneutil, `U/src/main/perf/SearchPerfTest.java:110`) | Warmup excluded from the statistics. |
+        | `warm.skip` | 3 (luceneutil, `U/src/python/benchUtil.py:73`) | First runs dropped. |
+        | `slow.skip.pct` | 10 (luceneutil, `U/src/python/benchUtil.py:76`) | Slowest runs dropped, in %. |
+        | `memory.cap` | #119 | The database's memory cap (`Database::create` and `open` argument), absolute or as a % of database size. |
+        | durability settings | none | lpg has no mode that turns `fsync` off, so no durability setting exists; the report says so. |
+        | `tuning.checkpoint_interval` | 15 min (`Tuning::default`, `src/storage/engine.rs`) | Time between periodic checkpoints ([TS-11](transactions-and-recovery.md#ts-11-checkpoint)); `bench` feature. |
+        | `tuning.checkpoint_commits` | 100 000 (`Tuning::default`) | Commits between checkpoints; `bench` feature. |
+        | `tuning.checkpoint_wal_bytes` | 512 MiB (`CHECKPOINT_WAL_BYTES`) | WAL bytes since the redo point that start a checkpoint; `bench` feature. |
+        | `tuning.gc_interval` | 30 s (`Tuning::default`) | Time between garbage-collection passes ([TS-14](transactions-and-recovery.md#ts-14-mvcc)); `bench` feature. |
+        | `tuning.cleaner` | true (`Tuning::default`) | Whether the buffer cleaner runs ([TS-08](storage.md#ts-08-buffer-pool-and-memory-cap)); `bench` feature. |
+        | `concurrency`, `randomSeed`, entry keys | the entry's defaults ([TS-25](algorithms.md#ts-25-graph-algorithms)) | `Algorithm` configuration. |
+        | `tx.size` | #119 | Elements per transaction of the GQL write tasks. |
+        | `perf.counters` | off (#115) | Hardware counters. |
+        | `cpu.affinity` | off (#117) | CPU affinity of the benchmark threads. |
+        | `report.metrics` | #116 | lpg metric deltas shown as report columns. |
+        | `cache.hit.low` | 0.90 (#192) | Pool hit ratio below which a task is `disk-bound` or `pool-bound`. |
+        | `cache.thrash` | 0.9 (#192) | Evictions per fault from which a task is `thrashing`. |
+        | `cache.knee.pct` | 5 % (#192) | Fault reduction below which the next cap step is past the knee. |
+        | `cache.disk.min` | 0.01 (DECISION 1571 on rmp #113) | `read_bytes` ≤ `cache.disk.min` × `rchar` counts as no disk read. |
+        | `cache.min.faults` | 1 000 (DECISION 1571 on rmp #113) | Pool faults a task needs before it can be `thrashing`. |
+
+      - **Outputs and evidence.** Raw results, logs, profiles and traces live outside the repository, in `LPG_BENCH_RESULTS_DIR`; only final evidence goes to `docs/evidence/` (calibration: `docs/evidence/bench-calibration/`). Task files hold GQL templates only; parameter values stay in the dataset cache. No dataset content enters the repository (Test framework, Datasets, below).
+      - **History** (#123; `U/src/python/nightlyBench.py:1322` `makeGraphs`, `:2207` `getOneGraphHTML`; `U/src/python/notation.py` `KNOWN_CHANGES`). Every `run` and `compare` appends a summary record (run id, date, `lpg` commit, `.alg` name and hash, properties, fingerprint, per task mean, stddev, *n* and resource figures, the #192 and #193 figures) to `LPG_BENCH_RESULTS_DIR/history.jsonl`. `history` prints a text trend by commit and writes a static HTML page with inline SVG charts (mean ± stddev per commit) and the annotations of `tools/lpg-bench/known-changes.tsv` (date, commit, text); it opens without network access. One chart holds only records with equal CPU, governor, file-system type and profile; the others are listed apart. `history --check` compares the latest record with the previous one of the same `.alg` and environment with the competition statistics and lists the significant changes.
+      - **Suites** (`tools/lpg-bench/algs/`). Each file states its purpose and the metrics to read in its header, and, after #129, its smallest stable input and repetition count.
+
+        | Directory | Files | Task |
+        |---|---|---|
+        | `engine/` | `commit.alg` (one writer and `[ ] : K` writers, transaction sizes by round `tx:1:10:100:1000`), `checkpoint.alg`, `recovery.alg`, `backup-restore.alg`, `migrate.alg`, `index-build.alg` (writers in the background), `cache.alg` (`memory.cap` at 1 %, 10 % and 100 % of database size, cold and warm), `mixed.alg` (readers with writers at a fixed rate); synthetic source | #124 |
+        | `portal-base/` | `load-bulk.alg`, `load-parallel.alg` (`k:1:2:4:8:16`), `queries.tasks` and `queries.alg` (the #109 oracle aggregations, lookups by NIF and contract id with and without an index, 2-hop entity → contract → awardee), `algorithms.alg` (WCC, degree and PageRank on the co-award projection; ALG-163 and ALG-194 on the entity–contract graph), `mixed.alg`; tiers `quick`, `full` | #125 |
+        | `ldbc-snb/` | `load.alg`, `index.alg`, `short.alg` (IS1–IS7), `complex.alg` (IC1–IC14), `updates.alg` (IU1–IU8), `snb.tasks` (one category per operation type, the #110 translations), `interactive-mix.alg`, `cache.alg` (`memory.cap` at 1 % and 10 %, NFR-PERF-005); SF1 in the `monster` tier on persistent storage | #126 |
+        | `graphalytics/` | Per graph `load.alg`; per kernel `bfs.alg`, `pr.alg`, `wcc.alg`, `cdlp.alg`, `lcc.alg`, `sssp.alg` (weighted graphs); rounds `conc:1:2:4:8:16` and `memory.cap` below the projection size; results checked per vertex by the Graphalytics rules | #127 |
+        | `algorithms/` | `<family>.alg` for traversal, paths, centrality, community, components, similarity and link prediction, structure, trees, flow, matching, cliques and colouring, cycles, isomorphism, other; one named sequence per entry of the 97 | #128 |
+
+        The micro layer (#122) keeps process iterations, warmup and measured iterations (`lucene/benchmark-jmh` `@Fork`, `@Warmup`, `@Measurement`), batching under the probe-overhead rule, `black_box`, setup outside timing, and the competition runner's statistics and result checks; it reports time and allocations per operation, with the batch size and the probe cost. Whether it uses criterion, divan or the framework's own batch timer is decided in #122. It covers the components listed under Place, and every `src/lab` workload (storage, btree, pool, commit, recovery, backup, migrate, bulk, files, obs, micro L1–L5 and IS1–IS7) is ported to it or to an `.alg` file with its result check; then `src/lab` is removed (#122). The official LDBC driver, audited runs and the NFR-PERF-002 comparison with Neo4j and Memgraph are out of scope (Sprint 6).
+      - **Calibration** (#129, on the reference hardware, persistent storage). Precision: for each suite, one build against itself over 20 process iterations (A/A); each task's coefficient of variation and the share of tasks reported significant; a share above 5 % beyond its binomial 95 % bound is investigated and fixed before the framework's figures are used (Reporting honesty, rule 7). Sensitivity: planted extra costs of 1 %, 5 % and 10 % on one task per suite; the smallest change detected at *p* ≤ 0.05 with the default iterations. #129 adds the final commands, properties, task list, report columns, the precision and sensitivity figures, and a usage section to this item.
+      - **Concept map.** Rows 1 to 12 are the parts of DECISION 107; rows 13 to 23 give the origin of the other parts. Every path was listed with `git ls-files` at the commit named.
+
+        | # | DECISION 107 part or other part | Lucene @ `3d903e3` or luceneutil @ `0617f58` path | `lpg-bench` part |
+        |---|---|---|---|
+        | 1 | Layer 1: `.alg` task benchmarks | `B/Benchmark.java`, `B/utils/Algorithm.java`, `B/utils/Config.java`, `B/tasks/TaskSequence.java`, `B/tasks/PerfTask.java`, `B/PerfRunData.java` | `lpg-bench run`, parser, executor, run context |
+        | 2 | Layer 2: component micro-benchmarks | `lucene/benchmark-jmh/src/java/org/apache/lucene/benchmark/jmh/AdvanceBenchmark.java` (`@BenchmarkMode`, `@Warmup`, `@Measurement`) | Micro layer and `bench` feature |
+        | 3 | Layer 3: competition runner | `U/src/python/searchBench.py`, `U/src/python/competition.py` | `lpg-bench compare` |
+        | 4 | Layer 3: results history | `U/src/python/nightlyBench.py`, `U/src/python/notation.py` | `history.jsonl`, `lpg-bench history` |
+        | 5 | Place: separate workspace | `lucene/benchmark/build.gradle` (own module); luceneutil `U/README.md` (own repository) | `tools/lpg-bench` |
+        | 6 | Process iterations, rotation, seeds | `U/src/python/searchBench.py` (`:153-169`) | Fresh processes, rotated order, `LPG_BENCH_SEED` |
+        | 7 | Measurement per task run | `B/stats/TaskStats.java`, `B/stats/Points.java`; `U/src/main/perf/SearchPerfTest.java` (`:718-735`, `:800-812`); `U/src/python/constants.py` (`PERF_STATS`, `:188`) | Measurement model |
+        | 8 | Statistics | `U/src/python/benchUtil.py` (`:73-86`, `:887`, `:1516-1580`) | Statistics |
+        | 9 | Correctness of every figure | `U/src/python/benchUtil.py` (`verifySame`, `:210`; `agg`, `:759`); `U/src/main/perf/SearchPerfTest.java` (`:743-778`) | Correctness |
+        | 10 | Storage rule, cold runs | `U/src/python/benchUtil.py` (`runSimpleSearchBench`, `:1226`) | `LPG_BENCH_WORK_DIR`, "tmpfs: not representative", `EvictOsCache`, option `cold` |
+        | 11 | Outputs | `U/src/python/benchUtil.py` (`run`, `:912`, log files) | `LPG_BENCH_RESULTS_DIR` |
+        | 12 | Timing: a measuring tool, no gate | `U/src/python/benchUtil.py` (`:1530`: significance is reported; a run fails only on different results, `:859`) | No result is a gate |
+        | 13 | Grammar tests | `lucene/benchmark/src/test/org/apache/lucene/benchmark/byTask/TestPerfTasksParse.java`, `TestPerfTasksLogic.java` | Ported parser and executor tests |
+        | 14 | Programmatic use | `B/programmatic/Sample.java` | Programmatic API |
+        | 15 | Control tasks | `B/tasks/NewRoundTask.java`, `ClearStatsTask.java`, `ResetInputsTask.java`, `SetPropTask.java`, `WaitTask.java` | Control tasks |
+        | 16 | Reports and record counting | `B/tasks/ReportTask.java`, `RepAllTask.java`, `RepSumByNameTask.java`, `RepSumByNameRoundTask.java`, `RepSelectByPrefTask.java`, `RepSumByPrefTask.java`, `RepSumByPrefRoundTask.java`; `B/package-info.java` | Report tasks, columns, record counting |
+        | 17 | Latency histograms | `U/src/main/ToHGRM.java` | HdrHistogram per named task |
+        | 18 | Feeds | `B/feeds/ContentSource.java`, `DocMaker.java`, `QueryMaker.java`, `LineDocSource.java`, `NoMoreDataException.java`; `B/tasks/WriteLineDocTask.java`; `U/tasks/`, `U/src/main/perf/LocalTaskSource.java`, `U/src/main/perf/TaskParser.java` | `GraphSource`, `ElementMaker`, `QueryMaker`, task files |
+        | 19 | Database and maintenance tasks | `B/tasks/CreateIndexTask.java`, `OpenIndexTask.java`, `CloseIndexTask.java`, `AddDocTask.java`, `UpdateDocTask.java`, `CommitIndexTask.java`, `ForceMergeTask.java`, `ResetSystemEraseTask.java`, `ResetSystemSoftTask.java`; `U/src/main/perf/Indexer.java` | Lifecycle, ingestion and maintenance tasks |
+        | 20 | Read tasks | `B/tasks/ReadTask.java`, `OpenReaderTask.java`, `SearchTravTask.java`, `WarmTask.java` | Session, query, primitive and algorithm tasks |
+        | 21 | Fingerprint, samplers, profilers | `U/src/python/nightlyBench.py` (`get_cpu_info`, `:130`; `get_disk_info`, `:153`); `U/src/python/benchUtil.py` (`run`, `:912`) | Fingerprint, noise warnings, `--profile` |
+        | 22 | Hot spot attribution | `U/src/python/benchUtil.py` (`profilerOutput`, `:1982`); `build-tools/build-infra/src/main/java/org/apache/lucene/gradle/plugins/java/ProfileResults.java` | Hot spots and opportunity list (#193) |
+        | 23 | Engine suites | `lucene/benchmark/conf/indexing.alg`, `indexing-flush-by-RAM.alg`, `indexing-multithreaded.alg`, `basicNRT.alg`, `micro-standard.alg`; `U/src/python/nrtPerf.py`, `U/src/main/perf/NRTPerfTest.java` | `algs/engine/` and the dataset suites |
+
+        The cache diagnosis (#192) has no Lucene or luceneutil part beyond the cold runs of row 10; its references are PostgreSQL's `pg_stat_io` and `pg_buffercache` and Mattson et al. 1970, which #192 studies. Lucene's `quality/` package has no counterpart (Rejected, below).
   - **Test framework** (sprint 9, rmp #97 to #112). Basis: the user's requirement of 2026-12-10 (sprint 9 UPDATE 94, DECISION 100) and NFR-VER-004. Design: sprint 9 FINDING 95, 96, 97 and 102, DECISION 98, 99 and 103. It follows Apache Lucene's test framework (`LuceneTestCase`), built on Carrot Search randomizedtesting, read at Lucene @ `3d903e3` and randomizedtesting @ `73e83d1` (both Apache-2.0); the concept map below names the origin of each part. Paths below starting with `L/` are under Lucene's `lucene/test-framework/src/java/org/apache/lucene/tests/`; paths starting with `R/` are under randomizedtesting's `randomized-runner/src/main/java/com/carrotsearch/randomizedtesting/`; other Lucene paths are relative to its repository root.
     - **Principle.** One seed drives every random choice of a test: its inputs, environment, storage stack, faults and, under `shuttle`, its schedule. A failure prints its seed, and the seed reproduces the failure within the determinism scope below.
     - **Place.** The `cfg(test)` module `src/test_support/` and its submodules. The tests are in-crate and use `pub(crate)` items, which a separate crate cannot reach.
@@ -305,7 +549,7 @@ related:
       | 15 | `TestUtil` random values | `L/util/TestUtil.java` | Generators | rmp #103 |
       | 16 | `CheckHits` | `L/search/CheckHits.java` | Model oracle | rmp #105 |
 
-- **Satisfies**: NFR-VER-001, NFR-VER-002, NFR-VER-003, NFR-VER-004, NFR-VER-005, NFR-PLAT-004, NFR-DEP-002, FR-GQL-002, FR-LIM-003, NFR-PERF-002, NFR-PERF-005, NFR-PERF-006.
+- **Satisfies**: NFR-VER-001, NFR-VER-002, NFR-VER-003, NFR-VER-004, NFR-VER-005, NFR-PLAT-004, NFR-DEP-002, FR-GQL-002, FR-LIM-003, NFR-PERF-002, NFR-PERF-003, NFR-PERF-005, NFR-PERF-006.
 - **Evidence**:
   - SQLite simulates OS crashes and power failure in a test VFS (R-SQLITE `src/test6.c`).
   - turso has a deterministic simulator and a differential oracle (R-TURSO `testing/simulator`, `testing/differential-oracle`).
@@ -326,6 +570,7 @@ related:
   - The opengql grammar ships 14 sample files (M-QE §Q9).
   - neo4rs offers Bolt 4.x only ([S37]).
   - Test framework: the study of Lucene @ `3d903e3` and randomizedtesting @ `73e83d1` (sprint 9 FINDING 95), the gap analysis of lpg (FINDING 96), and the dataset sources verified on 2026-12-10 (FINDING 97, 102); the paths read are in the Test framework's concept map.
+  - Benchmark framework: the study of Lucene `lucene/benchmark` and `lucene/benchmark-jmh` @ `3d903e3` (sprint 10 FINDING 104), luceneutil @ `0617f58` (FINDING 105), and lpg, the host and the algorithm inventory (FINDING 106); the paths read are in the Benchmark framework's concept map.
 - **Crates**:
   - `antlr4rust` 0.6.0: dev dependency of the oracle crate.
   - `loom` 0.7.2 (MIT, 68.6 M downloads): dev dependency.
@@ -333,6 +578,7 @@ related:
   - `tempfile` 3.27.0: dev dependency.
   - `allocation-counter` 0.8.1 (MIT/Apache-2.0, no dependencies): dev dependency. It replaces the test binary's global allocator with one that counts allocations per thread; `measure` reports only the calling thread's (crate documentation, `src/lib.rs:137-138`), so background threads do not disturb it. A counting allocator of the crate's own needs `unsafe impl GlobalAlloc`, which `#![forbid(unsafe_code)]` rules out (DECISION 209 on rmp task #32).
   - Cucumber runners: not used, since a small runner suffices.
+  - Benchmark framework: no new `lpg` dependency (the `bench` feature adds none). The crates of `tools/lpg-bench` (histogram, counting global allocator, hardware counters, micro-benchmark harness) are chosen by reference study in rmp #115, #116 and #122 and recorded here by #129.
   - Test framework: no new crate. `rand` 0.10.3 (`ChaCha8Rng`) and `shuttle` 0.9.5 (`check_random_with_seed` and `replay`, re-exported from `shuttle-schedulers` 0.1.1) are already in the dependency set. `shuttle-engine` 0.1.3, which `shuttle` 0.9.5 depends on, becomes a direct `cfg(shuttle)` dev dependency for the concurrent harness: its `CurrentSchedule::get_schedule` and `serialize_schedule` (`src/runtime/execution.rs:71`, `src/scheduler/serialization.rs:88`) give the schedule of a failing run, which `shuttle` only prints from its panic hook, and whose file persistence is skipped when another test's runner installed the once-only hook first (`src/runtime/failure.rs:24-28, 91-103`).
 - **Rejected**:
   - Power-loss tests that need root (device-mapper targets) and loop mounts: the reference machine has no root access ([M-LAYOUT](../evidence/layout-bench/results.md) "Method"); the fault-injecting storage covers torn and lost writes without privileges.
@@ -346,6 +592,7 @@ related:
   - Porting Lucene's `ShuffleFS`: `Storage::list` returns sorted names, so a shuffled listing breaks the contract; `AssertingStorage` checks the order instead (rmp #101).
   - A committed dataset sample for the default run: superseded by the repository rule (DECISION 99).
   - Keeping a test's temporary directory after a failure, as Lucene does, or moving it to disk: `CLAUDE.md` "RAM space discipline" requires its removal (user decision 2026-12-11, sprint 9 DECISION 130).
+  - Benchmark framework (DECISION 107): an in-crate `cfg(test)` harness like `src/lab`, since the competition runner launches a binary per process iteration with arguments and a log file, and measurement crates would join lpg's dev-dependencies; criterion or divan as the whole framework, since they cover the micro layer only (no task language, rounds, resource probes or result checks), their use inside the micro layer being decided in rmp #122; Lucene's `quality/` package, since search relevance has no lpg counterpart.
   - Other datasets (DECISION 99): LDBC SNB SF1 and larger outside the `monster` tier (the same queries on 12 times the data); Graphalytics cit-Patents (no kernel beyond wiki-Talk's); SNB BI SF1 (no reference outputs listed); OpenFlights (ODbL share-alike, no oracle); ICIJ Offshore Leaks (no oracle); Neo4j Movies and Northwind (too small).
 
 ## Unverified points
