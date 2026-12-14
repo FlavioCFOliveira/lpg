@@ -149,7 +149,8 @@ pub enum CheckItem {
     },
     /// The entries of a task file: `file` when given, else the value of
     /// the property `property`, else `default`; one category or every
-    /// entry; `bind` as for [`CheckItem::Gql`].
+    /// entry; `params` says where the task takes the values of the
+    /// placeholders from.
     TaskFile {
         /// The property naming the file.
         property: &'static str,
@@ -159,8 +160,8 @@ pub enum CheckItem {
         file: Option<String>,
         /// The one category the task runs, if not every one.
         category: Option<String>,
-        /// Whether the task binds the placeholders.
-        bind: bool,
+        /// The parameter source of the placeholders.
+        params: TaskParams,
     },
     /// A call of an algorithm routine (`Session::run_algorithm`), its
     /// parameters as written in the task (literals or `gql:<query>`).
@@ -181,6 +182,20 @@ pub enum CheckItem {
         /// Why it needs the data.
         reason: String,
     },
+}
+
+/// Where a task takes the values of a task file's `$name` placeholders
+/// from, as `lpg-bench run --check` checks it (rmp #124).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TaskParams {
+    /// None: the statement runs with no parameters (`GqlWrite`).
+    Unbound,
+    /// `QueryMaker`: per category, `tasks.params.<Category>` or
+    /// `tasks.sample.<Category>` (`crate::feeds::query_maker`).
+    QueryMaker,
+    /// The SNB tasks: the operations of the validation file and the update
+    /// streams, renamed per category (`crate::workloads::snb::category_params`).
+    Snb,
 }
 
 /// A task of an algorithm.

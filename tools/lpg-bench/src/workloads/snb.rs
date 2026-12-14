@@ -205,7 +205,55 @@ const DAY_MS: i64 = 86_400_000;
 ///
 /// A message naming the missing key.
 pub fn params_of(ty: OpType, op: &serde_json::Map<String, J>) -> Result<Parameters, String> {
-    let map: &[(&str, &[&str])] = match ty {
+    let map = param_map(ty).ok_or_else(|| format!("{} has no translation", ty.code()))?;
+    let mut p = Parameters::new();
+    for (name, keys) in map {
+        p.insert((*name).to_owned(), value_of(field(op, keys)?));
+    }
+    if matches!(ty, OpType::Complex(3 | 4)) {
+        let start = field(op, &["startDate"])?
+            .as_i64()
+            .ok_or("startDate is not an integer")?;
+        let days = field(op, &["durationDays"])?
+            .as_i64()
+            .ok_or("durationDays is not an integer")?;
+        p.insert("endDate".to_owned(), Value::Int(start + days * DAY_MS));
+    }
+    Ok(p)
+}
+
+/// The GQL parameter names `params_of` makes for the main statement of
+/// `category` (`IC1` … `IU8`), or for a stage of an update (`IU1_tags`, …:
+/// its update's names and the element's); `None` for a category no SNB
+/// task runs. For `run --check` (rmp #124).
+#[must_use]
+pub fn category_params(category: &str) -> Option<Vec<&'static str>> {
+    let names = |ty: OpType| -> Option<Vec<&'static str>> {
+        let mut v: Vec<&'static str> = param_map(ty)?.iter().map(|(n, _)| *n).collect();
+        if matches!(ty, OpType::Complex(3 | 4)) {
+            v.push("endDate");
+        }
+        Some(v)
+    };
+    if let Some(ty) = OpType::parse(category) {
+        return names(ty);
+    }
+    (1..=8u8).find_map(|n| {
+        let st = stages(n).0.iter().find(|st| st.category == category)?;
+        let mut v = names(OpType::Update(n))?;
+        match st.element {
+            Element::Int(name) => v.push(name),
+            Element::Organisation(year) => v.extend(["organisationId", year]),
+        }
+        Some(v)
+    })
+}
+
+/// The GQL parameters of the main statement of `ty` and the driver's keys
+/// each is read from (R-LDBCI's `CypherQueryStore.java` and
+/// `CypherDb.java`); `None` for a type without a translation.
+fn param_map(ty: OpType) -> Option<&'static [(&'static str, &'static [&'static str])]> {
+    let map: &'static [(&'static str, &'static [&'static str])] = match ty {
         OpType::Complex(1) => &[("personId", &["personIdQ1"]), ("firstName", &["firstName"])],
         OpType::Complex(2) => &[("personId", &["personIdQ2"]), ("maxDate", &["maxDate"])],
         OpType::Complex(3) => &[
@@ -315,22 +363,9 @@ pub fn params_of(ty: OpType, op: &serde_json::Map<String, J>) -> Result<Paramete
             ("person2Id", &["person2Id"]),
             ("creationDate", &["creationDate"]),
         ],
-        other => return Err(format!("{} has no translation", other.code())),
+        _ => return None,
     };
-    let mut p = Parameters::new();
-    for (name, keys) in map {
-        p.insert((*name).to_owned(), value_of(field(op, keys)?));
-    }
-    if matches!(ty, OpType::Complex(3 | 4)) {
-        let start = field(op, &["startDate"])?
-            .as_i64()
-            .ok_or("startDate is not an integer")?;
-        let days = field(op, &["durationDays"])?
-            .as_i64()
-            .ok_or("durationDays is not an integer")?;
-        p.insert("endDate".to_owned(), Value::Int(start + days * DAY_MS));
-    }
-    Ok(p)
+    Some(map)
 }
 
 // ---------------------------------------------------------------------
@@ -1807,7 +1842,7 @@ fn snb_check_items() -> Vec<CheckItem> {
         default: Some("snb.tasks"),
         file: None,
         category: None,
-        bind: true,
+        params: crate::task::TaskParams::Snb,
     }]
 }
 

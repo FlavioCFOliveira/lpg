@@ -274,7 +274,7 @@ impl PerfTask for QueryTask {
             default: None,
             file: None,
             category: None,
-            bind: true,
+            params: crate::task::TaskParams::QueryMaker,
         }]
     }
 }

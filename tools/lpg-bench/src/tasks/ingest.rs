@@ -1335,7 +1335,7 @@ impl PerfTask for StatementWrite {
                 default: None,
                 file: file.clone(),
                 category: Some(name.clone()),
-                bind: false,
+                params: crate::task::TaskParams::Unbound,
             },
         }]
     }

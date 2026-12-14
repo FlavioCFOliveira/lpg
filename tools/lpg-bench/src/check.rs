@@ -18,9 +18,12 @@
 //! * every entry of every task file the run reads (`tasks.file`,
 //!   `snb.tasks.file`, default `snb.tasks` for the SNB tasks, `GqlWrite`'s
 //!   `file=`), its `$name` placeholders bound to typed dummy values
-//!   ([`dummy`]) when the task binds them, else with no parameters as
-//!   `GqlWrite` runs it;
-//! * every `tasks.sample.<Category>` query;
+//!   ([`dummy`]), also for `GqlWrite`, which binds none: that is reported
+//!   as a missing parameter source (below), not as lpg's unbound
+//!   parameter;
+//! * every `tasks.sample.<Category>` query; a sample that is the
+//!   parameter source of a category with placeholders is executed, and
+//!   its result columns are checked against the placeholders;
 //! * the statements of the tasks: `GqlWrite(gql=…)`, each `gql:` value of
 //!   an algorithm task, a primitive's start sample and statement;
 //! * each algorithm task's call: its parameters are built as its `setup`
@@ -30,6 +33,16 @@
 //!   routine, its parameter names and its configuration; a function
 //!   routine (no projection) is called. A call with a `gql:` value that
 //!   returns no row on an empty database is listed as not checkable.
+//!
+//! Parameter sources: every `$name` placeholder of a task-file entry a run
+//! executes must have the source the run takes it from
+//! ([`TaskParams`]): for a `QueryMaker` task, `tasks.params.<Category>`
+//! (its keys are in the dataset cache, not checked, listed as not
+//! checkable) or a `tasks.sample.<Category>` that returns a column of that
+//! name, not both (`QueryMaker::from_config`); for an SNB task, a
+//! parameter `snb::category_params` gives the category; a `GqlWrite`
+//! category runs with no parameters, so it has none. A missing source is
+//! a problem naming the file, line, category and placeholder.
 //!
 //! `EXPLAIN` parses, binds and plans (lpg `query::exec::prepare`): the
 //! binder does not read parameter values and the planner uses them for
@@ -52,7 +65,7 @@ use lpg::{Parameters, Value};
 use crate::alg::{self, Node, Repeat};
 use crate::config::Config;
 use crate::feeds::query_maker::{Entry, parse_tasks, placeholders};
-use crate::task::{CheckItem, Registry, TaskError, TaskSpec};
+use crate::task::{CheckItem, Registry, TaskError, TaskParams, TaskSpec};
 use crate::tasks::algo::{call_parameters, gql_query, phases_procedure, register_procs};
 
 /// The directory of the check databases (the project's RAM-backed graph
@@ -97,6 +110,115 @@ enum Job {
         config: Vec<(String, String)>,
         args: Vec<(String, String)>,
     },
+    /// A `tasks.sample.<Category>` query that is the parameter source of
+    /// placeholders: executed on the empty database, its columns must
+    /// name every placeholder.
+    Sample {
+        origin: String,
+        text: String,
+        /// The origin of each entry and the placeholder it needs.
+        needs: Vec<(String, String)>,
+    },
+}
+
+/// The parameter-source checks done so far (module documentation).
+struct Sources<'a> {
+    /// The properties of the run.
+    config: &'a Config,
+    /// The entries checked, per kind of source.
+    entries: BTreeSet<(PathBuf, usize, TaskParams)>,
+    /// The `QueryMaker` categories whose properties were checked.
+    categories: BTreeSet<String>,
+    /// Per category, the entries (origin) and the placeholders its
+    /// `tasks.sample.<Category>` must return.
+    needs: BTreeMap<String, Vec<(String, String)>>,
+}
+
+impl Sources<'_> {
+    /// Checks the parameter source of every placeholder of the `entries`
+    /// of `path` (of `category`, or all) that the task at `origin` runs
+    /// with `params`.
+    fn check(
+        &mut self,
+        path: &Path,
+        entries: &[Entry],
+        category: Option<&str>,
+        params: TaskParams,
+        origin: &str,
+        r: &mut CheckReport,
+    ) {
+        for e in entries {
+            if category.is_some_and(|c| c != e.category)
+                || !self.entries.insert((path.to_path_buf(), e.line, params))
+            {
+                continue;
+            }
+            let at = format!("{} line {}: {}", path.display(), e.line, e.category);
+            let names = placeholders(&e.gql);
+            let missing =
+                |p: &str, why: &str| format!("{at}: ${p} has no parameter source ({why})");
+            match params {
+                TaskParams::Unbound => {
+                    for p in &names {
+                        r.problems.push(missing(
+                            p,
+                            &format!("{origin} runs the statement with no parameters"),
+                        ));
+                    }
+                }
+                TaskParams::Snb => {
+                    let Some(known) = crate::workloads::snb::category_params(&e.category) else {
+                        // No SNB task runs a category without an operation type.
+                        continue;
+                    };
+                    for p in names.iter().filter(|p| !known.contains(&p.as_str())) {
+                        r.problems.push(missing(
+                            p,
+                            &format!(
+                                "the SNB parameters of {} are {}",
+                                e.category,
+                                known.join(", ")
+                            ),
+                        ));
+                    }
+                }
+                TaskParams::QueryMaker => {
+                    let params_key = format!("tasks.params.{}", e.category);
+                    let sample_key = format!("tasks.sample.{}", e.category);
+                    let first = self.categories.insert(e.category.clone());
+                    match (
+                        self.config.get_str(&params_key),
+                        self.config.get_str(&sample_key),
+                    ) {
+                        (Some(_), Some(_)) => {
+                            if first {
+                                r.problems.push(format!(
+                                    "{at}: set only one of {params_key} and {sample_key}"
+                                ));
+                            }
+                        }
+                        (Some(f), None) => {
+                            if first && !names.is_empty() {
+                                r.not_checkable.push(format!(
+                                    "{at}: the keys of {params_key} ({f}, in the dataset cache)"
+                                ));
+                            }
+                        }
+                        (None, Some(_)) => {
+                            let needs = self.needs.entry(e.category.clone()).or_default();
+                            needs.extend(names.iter().map(|p| (at.clone(), p.clone())));
+                        }
+                        (None, None) => {
+                            for p in &names {
+                                r.problems
+                                    .push(missing(p, &format!("set {params_key} or {sample_key}")));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A typed dummy value for the placeholder `$name`: an integer for an
@@ -159,19 +281,8 @@ pub fn check_text(
         if let Some(f) = config.get_str(key) {
             let path = base_dir.join(f);
             if let Some(entries) = files.load(&path, key, &mut r) {
-                entry_jobs(&path, entries, None, true, &mut seen, &mut jobs);
+                entry_jobs(&path, entries, None, &mut seen, &mut jobs);
             }
-        }
-    }
-    for (key, value) in config.resolved() {
-        if key.starts_with("tasks.sample.") {
-            let line = property_line(text, &key)
-                .map_or_else(|| "--set".to_owned(), |l| format!("line {l}"));
-            jobs.push(Job::Explain {
-                origin: format!("{line}: {key}"),
-                text: value,
-                params: Parameters::new(),
-            });
         }
     }
     let tree = match alg::parse(config.algorithm(), config.algorithm_line()) {
@@ -184,6 +295,12 @@ pub fn check_text(
     let names: BTreeSet<&str> = registry.names().into_iter().collect();
     let mut items = Vec::new();
     walk(&tree, registry, &names, &mut r, &mut items);
+    let mut sources = Sources {
+        config: &config,
+        entries: BTreeSet::new(),
+        categories: BTreeSet::new(),
+        needs: BTreeMap::new(),
+    };
     for (line, task, item) in items {
         let origin = format!("line {line}: {task}");
         match item {
@@ -201,7 +318,7 @@ pub fn check_text(
                 default,
                 file,
                 category,
-                bind,
+                params,
             } => {
                 let Some(f) = file
                     .or_else(|| config.get_str(property).map(str::to_owned))
@@ -220,14 +337,15 @@ pub fn check_text(
                             .push(format!("{origin}: {}: no category {c}", path.display()));
                         continue;
                     }
-                    entry_jobs(
+                    sources.check(
                         &path,
-                        entries,
+                        &entries,
                         category.as_deref(),
-                        bind,
-                        &mut seen,
-                        &mut jobs,
+                        params,
+                        &origin,
+                        &mut r,
                     );
+                    entry_jobs(&path, entries, category.as_deref(), &mut seen, &mut jobs);
                 }
             }
             CheckItem::Algorithm {
@@ -245,6 +363,26 @@ pub fn check_text(
             CheckItem::NotCheckable { what, reason } => {
                 r.not_checkable.push(format!("{origin} {what}: {reason}"));
             }
+        }
+    }
+    for (key, value) in config.resolved() {
+        let Some(category) = key.strip_prefix("tasks.sample.") else {
+            continue;
+        };
+        let line =
+            property_line(text, &key).map_or_else(|| "--set".to_owned(), |l| format!("line {l}"));
+        let origin = format!("{line}: {key}");
+        match sources.needs.remove(category) {
+            Some(needs) if !needs.is_empty() => jobs.push(Job::Sample {
+                origin,
+                text: value,
+                needs,
+            }),
+            _ => jobs.push(Job::Explain {
+                origin,
+                text: value,
+                params: Parameters::new(),
+            }),
         }
     }
     run_jobs(jobs, &config, &mut r);
@@ -280,12 +418,12 @@ impl TaskFiles {
 }
 
 /// Adds the jobs of the entries of `path` (of `category`, or all), each
-/// entry once per binding.
+/// entry once, its placeholders bound to dummy values (module
+/// documentation).
 fn entry_jobs(
     path: &Path,
     entries: Vec<Entry>,
     category: Option<&str>,
-    bind: bool,
     seen: &mut BTreeSet<(PathBuf, usize, String)>,
     jobs: &mut Vec<Job>,
 ) {
@@ -293,7 +431,7 @@ fn entry_jobs(
         if category.is_some_and(|c| c != e.category) {
             continue;
         }
-        let bind = bind && !placeholders(&e.gql).is_empty();
+        let bind = !placeholders(&e.gql).is_empty();
         let key = (path.to_path_buf(), e.line, bind.to_string());
         if !seen.insert(key) {
             continue;
@@ -427,6 +565,34 @@ async fn run_job(s: &lpg::Session, job: Job, config: &Config, r: &mut CheckRepor
             Ok(_) => r.checked += 1,
             Err(e) => r.problems.push(lpg_problem(&origin, &e)),
         },
+        Job::Sample {
+            origin,
+            text,
+            needs,
+        } => {
+            let columns = async {
+                let mut st = s.execute(&text, Parameters::new()).await?;
+                let columns = st.columns().to_vec();
+                while st.next().await?.is_some() {}
+                Ok::<_, lpg::Error>(columns)
+            }
+            .await;
+            match columns {
+                Ok(columns) => {
+                    r.checked += 1;
+                    for (at, p) in needs {
+                        if !columns.contains(&p) {
+                            r.problems.push(format!(
+                                "{at}: ${p} has no parameter source ({origin} returns the \
+                                 columns {})",
+                                columns.join(", ")
+                            ));
+                        }
+                    }
+                }
+                Err(e) => r.problems.push(lpg_problem(&origin, &e)),
+            }
+        }
         Job::Algorithm {
             origin,
             routine,

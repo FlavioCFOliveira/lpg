@@ -316,3 +316,92 @@ fn check_reports_a_gql_bind_error_with_its_line() {
     assert_eq!(r.checked, 2, "{r:?}");
     assert!(r.not_checkable.is_empty(), "{r:?}");
 }
+
+/// rmp #124: `run --check` reports every placeholder without the
+/// parameter source the run would use, with its file, line, category and
+/// name: a `QueryMaker` category with neither `tasks.params.*` nor
+/// `tasks.sample.*`, a sample that does not return the column, a
+/// `GqlWrite` category (run with no parameters) and an SNB category whose
+/// operation has no such parameter; sourced placeholders pass.
+#[test]
+fn check_reports_a_placeholder_without_a_parameter_source() {
+    let dir = support::Scratch::results("b114-check-sources");
+    std::fs::write(
+        dir.path().join("q.tasks"),
+        "Sampled: MATCH (n:N {id: $id}) RETURN n.id AS k\n\
+         WrongColumn: MATCH (n:N {id: $nodeId}) RETURN n.id AS k\n\
+         NoSource: MATCH (n:N {id: $missing}) RETURN n.id AS k\n\
+         Fixed: MATCH (n:N) RETURN n.id AS k\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("w.tasks"),
+        "Write: MATCH (n:N {id: $wid}) SET n.x = 1\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("s.tasks"),
+        "IC1: MATCH (p:Person {id: $personId}) WHERE p.firstName = $firstName RETURN p.id AS k\n\
+         IS1: MATCH (p:Person {id: $personId}) WHERE p.x = $planted RETURN p.id AS k\n\
+         IU1_tags: MATCH (p:Person {id: $personId}), (t:Tag {id: $tagId}) RETURN p.id AS k\n",
+    )
+    .unwrap();
+    let alg = "tasks.file=q.tasks\n\
+               snb.tasks.file=s.tasks\n\
+               tasks.sample.Sampled=MATCH (n:N) RETURN n.id AS id\n\
+               tasks.sample.WrongColumn=MATCH (n:N) RETURN n.id AS id\n\
+               QueryAll\n\
+               GqlWrite(category=Write, file=w.tasks)\n\
+               SnbOp(IS1)\n";
+    let reg = lpg_bench::task::Registry::builtin();
+    let r = lpg_bench::check::check_text(alg, &[], &reg, dir.path());
+    let q = dir.path().join("q.tasks");
+    let s = dir.path().join("s.tasks");
+    let w = dir.path().join("w.tasks");
+    let (q, s, w) = (q.display(), s.display(), w.display());
+    assert_eq!(
+        r.problems,
+        [
+            format!(
+                "{q} line 3: NoSource: $missing has no parameter source (set \
+                 tasks.params.NoSource or tasks.sample.NoSource)"
+            ),
+            format!(
+                "{w} line 1: Write: $wid has no parameter source (line 6: GqlWrite runs the \
+                 statement with no parameters)"
+            ),
+            format!(
+                "{s} line 2: IS1: $planted has no parameter source (the SNB parameters of IS1 \
+                 are personId)"
+            ),
+            format!(
+                "{q} line 2: WrongColumn: $nodeId has no parameter source (line 4: \
+                 tasks.sample.WrongColumn returns the columns id)"
+            ),
+        ],
+        "{r:?}"
+    );
+    assert!(r.not_checkable.is_empty(), "{r:?}");
+    // A parameter file is a source; its keys (dataset cache) are listed as
+    // not checkable. Both sources for one category is a problem.
+    let sets = [
+        ("tasks.params.NoSource".to_owned(), "p.jsonl".to_owned()),
+        ("tasks.params.Sampled".to_owned(), "p.jsonl".to_owned()),
+    ];
+    let r = lpg_bench::check::check_text(alg, &sets, &reg, dir.path());
+    assert_eq!(r.problems.len(), 4, "{r:?}");
+    assert_eq!(
+        r.problems[0],
+        format!(
+            "{q} line 1: Sampled: set only one of tasks.params.Sampled and tasks.sample.Sampled"
+        )
+    );
+    assert_eq!(
+        r.not_checkable,
+        [format!(
+            "{q} line 3: NoSource: the keys of tasks.params.NoSource (p.jsonl, in the dataset \
+             cache)"
+        )],
+        "{r:?}"
+    );
+}
