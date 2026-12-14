@@ -1936,6 +1936,20 @@ impl Pool {
             .map(|s| s.hits.load(Ordering::Relaxed) + s.misses.load(Ordering::Relaxed))
             .sum()
     }
+
+    /// Tests only: the hits, the misses and the same-statement re-reads so
+    /// far (`page_cache.hits`, `page_cache.page_faults` and
+    /// `page_cache.rereads_same_statement` before publication).
+    #[cfg(all(test, feature = "bench"))]
+    pub(crate) fn reuse_counts(&self) -> (u64, u64, u64) {
+        self.shards.iter().fold((0, 0, 0), |(h, m, r), s| {
+            (
+                h + s.hits.load(Ordering::Relaxed),
+                m + s.misses.load(Ordering::Relaxed),
+                r + s.rereads.load(Ordering::Relaxed),
+            )
+        })
+    }
 }
 
 impl Drop for Pool {
