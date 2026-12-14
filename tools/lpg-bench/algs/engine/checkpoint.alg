@@ -13,10 +13,11 @@
 # then Checkpoint, then "CloseCheckpoint" (close: final checkpoint), then a
 # reopen, CheckIntegrity and Warm.
 #
-# Checkpoint: lpg's public API has no checkpoint call (rmp #119); the task
-# is kept so that the report lists it as failed with that reason (Reporting
-# honesty, rule 2). The checkpoints this file measures are those the engine
-# starts itself (check_point.events) and the close's.
+# Checkpoint: a checkpoint requested now through lpg's bench feature
+# (lpg::bench::checkpoint, rmp #119 DECISION 1617), measured until it is
+# durable (data synced, CONTROL slot written). The file also measures the
+# checkpoints the engine starts itself (check_point.events) and the
+# close's ("CloseCheckpoint").
 #
 # Metrics to read: check_point.events, check_point.duration,
 # check_point.pages_written, check_point.flushed_bytes,

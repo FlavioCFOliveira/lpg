@@ -70,6 +70,181 @@ pub fn karp_flatt(s: f64, p: f64) -> Option<f64> {
     (p > 1.0 && s > 0.0).then(|| (1.0 / s - 1.0 / p) / (1.0 - 1.0 / p))
 }
 
+/// The exponent a stated time complexity gives in the input size n + m
+/// (nodes plus edges, the size the growth panel fits against), when the
+/// bound is a polynomial in `n` and `m` alone: `O(n + m)` → 1, `O(n²)` → 2,
+/// `O(n · m)` → 2, `O((n + m) log n)` → 1 (log factors dropped), `O(n^1.14)`
+/// → 1.14. `None` for any other symbol (a diameter `D`, iterations `I`, a
+/// degree `Δ`, …), which no single exponent in n + m expresses. The
+/// reading assumes that n and m grow in proportion across the sizes, as
+/// they do in the size rounds of a subgraph or synthetic sweep. Pure.
+#[must_use]
+pub fn stated_exponent(text: &str) -> Option<f64> {
+    let start = text.find("O(")? + 2;
+    let mut depth = 1usize;
+    let mut end = None;
+    for (i, c) in text[start..].char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = Some(start + i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    poly_degree(&text[start..end?])
+}
+
+fn poly_degree(expr: &str) -> Option<f64> {
+    // Log factors do not change the polynomial degree.
+    let mut e = expr.to_owned();
+    for l in ["log n", "log m", "log(n)", "log(m)", "log V", "log E"] {
+        e = e.replace(l, "");
+    }
+    let mut terms = Vec::new();
+    let (mut depth, mut start) = (0i32, 0usize);
+    for (i, c) in e.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            '+' if depth == 0 => {
+                terms.push(&e[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    terms.push(&e[start..]);
+    let mut best: Option<f64> = None;
+    for t in terms {
+        let d = term_degree(t.trim())?;
+        best = Some(best.map_or(d, |b: f64| b.max(d)));
+    }
+    best
+}
+
+fn term_degree(t: &str) -> Option<f64> {
+    let mut total = 0.0;
+    let mut rest = t.trim();
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches([' ', '·', '*']);
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(inner) = rest.strip_prefix('(') {
+            let mut depth = 1usize;
+            let mut close = None;
+            for (i, c) in inner.char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let close = close?;
+            total += poly_degree(&inner[..close])?;
+            rest = &inner[close + 1..];
+            continue;
+        }
+        let mut chars = rest.chars();
+        let v = chars.next()?;
+        if v != 'n' && v != 'm' {
+            return None;
+        }
+        let after = chars.as_str();
+        let (pow, used) = if let Some(r) = after.strip_prefix('²') {
+            (2.0, after.len() - r.len())
+        } else if let Some(r) = after.strip_prefix('³') {
+            (3.0, after.len() - r.len())
+        } else if let Some(r) = after.strip_prefix('^') {
+            let digits: String = r
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            (digits.parse().ok()?, 1 + digits.len())
+        } else {
+            (1.0, 0)
+        };
+        // A variable is a whole word: `n` of `nodes` is not.
+        let next = after[used..].chars().next();
+        if next.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+            return None;
+        }
+        total += pow;
+        rest = &after[used..];
+    }
+    (total > 0.0).then_some(total)
+}
+
+/// The stated complexities of the Algorithm runs inside the sequences of a
+/// named sweep (by time window of each sequence run), distinct, sorted.
+fn named_stated(run: &PerfRunData, points: &[SweepPoint]) -> Vec<String> {
+    let stats = run.points().task_stats();
+    let extras = run.ext().runs();
+    let seqs: Vec<&str> = points.iter().map(|(s, _, _)| s.as_str()).collect();
+    let windows: Vec<(u64, u64)> = stats
+        .iter()
+        .filter(|s| {
+            seqs.iter().any(|q| {
+                s.name
+                    .strip_prefix(q)
+                    .is_some_and(|r| r.is_empty() || r.starts_with('_'))
+            })
+        })
+        .map(|s| (s.mono_start_ns, s.mono_end_ns))
+        .collect();
+    let mut out = std::collections::BTreeSet::new();
+    for s in &stats {
+        if !windows
+            .iter()
+            .any(|(a, b)| s.mono_start_ns >= *a && s.mono_end_ns <= *b)
+        {
+            continue;
+        }
+        if let Some(c) = extras
+            .get(&s.run_num)
+            .and_then(|e| e.extras.texts.get("complexity"))
+        {
+            out.insert(c.clone());
+        }
+    }
+    out.into_iter().collect()
+}
+
+/// The growth panel's comparison of a fitted exponent with the stated
+/// complexity `stated` of the task (rmp #128 study table), as text.
+#[must_use]
+pub fn stated_text(stated: Option<&str>, fitted: Option<f64>) -> String {
+    match stated {
+        None => "stated complexity: none (not an Algorithm entry of the rmp #128 study table)"
+            .to_owned(),
+        Some(s) => match stated_exponent(s) {
+            Some(k) => format!(
+                "stated complexity {s} (rmp #128 study table): exponent {k} in the size n + m \
+                 (log factors dropped; n and m assumed to grow together){}",
+                fitted.map_or_else(String::new, |f| format!(
+                    "; fitted − stated = {:+.3}",
+                    f - k
+                ))
+            ),
+            None => format!(
+                "stated complexity {s} (rmp #128 study table): not a polynomial in n and m alone, \
+                 so no single exponent to compare"
+            ),
+        },
+    }
+}
+
 /// A least-squares line through log–log points.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Fit {
@@ -765,6 +940,36 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
             for ph in &p.phases {
                 let _ = writeln!(out, "    phase: {ph}");
             }
+            // Every figure the task recorded itself (the PROFILE counters,
+            // lpg's phase figures, unchecked reads), per run: without this
+            // line only `profile.time_ns` reached the report (rmp #120
+            // FINDING).
+            if !p.extras.figures.is_empty() {
+                #[allow(clippy::cast_precision_loss)]
+                let runs = p.extras_runs.max(1) as f64;
+                let figs: Vec<String> = p
+                    .extras
+                    .figures
+                    .iter()
+                    .map(|(k, v)| format!("{k} {:.1}", v / runs))
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "    task figures per run ({} runs): {}",
+                    p.extras_runs,
+                    figs.join(", ")
+                );
+                j.insert(
+                    "task_figures_per_run".into(),
+                    json!(
+                        p.extras
+                            .figures
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v / runs))
+                            .collect::<BTreeMap<_, _>>()
+                    ),
+                );
+            }
             if let Some(d) = &p.cache {
                 let _ = writeln!(
                     out,
@@ -810,13 +1015,14 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
                     |f| format!("{:.3} ± {} ({} sizes)", f.slope, fmt_opt(f.se, 3), f.n),
                 )
             };
+            let stated = p.extras.texts.get("complexity").map(String::as_str);
             if !p.growth.is_empty() {
                 let _ = writeln!(
                     out,
-                    "    growth exponent: time {}, peak memory {}; stated complexity: none (TS-25 \
-                     states memory classes per entry, no time complexity)",
+                    "    growth exponent: time {}, peak memory {}; {}",
                     fit_text(fit_t),
-                    fit_text(fit_m)
+                    fit_text(fit_m),
+                    stated_text(stated, fit_t.map(|f| f.slope))
                 );
             }
             j.insert("elapsed_mean_ns".into(), json!(s.elapsed.mean));
@@ -843,6 +1049,8 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
                 json!({
                     "time": fit_t.map(|f| json!({ "slope": f.slope, "se": f.se, "n": f.n })),
                     "memory": fit_m.map(|f| json!({ "slope": f.slope, "se": f.se, "n": f.n })),
+                    "stated_complexity": stated,
+                    "stated_exponent": stated.and_then(stated_exponent),
                 }),
             );
             j.insert("shared".into(), json!(s.shared));
@@ -869,10 +1077,11 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
             }
             if let Some(f) = fit_t {
                 lines.push(format!(
-                    "growth exponent {:.2} ± {} over {} sizes (no stated complexity in TS-25)",
+                    "growth exponent {:.2} ± {} over {} sizes; {}",
                     f.slope,
                     fmt_opt(f.se, 2),
-                    f.n
+                    f.n,
+                    stated_text(stated, Some(f.slope))
                 ));
             }
             if let Some(d) = &p.cache
@@ -969,14 +1178,28 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
                         |f| format!("{:.3} ± {} ({} sizes)", f.slope, fmt_opt(f.se, 3), f.n),
                     )
                 };
+                let stated = named_stated(run, &points);
                 let _ = writeln!(
                     out,
-                    "    growth exponent: time {}, peak memory {}",
+                    "    growth exponent: time {}, peak memory {}; {}",
                     txt(fit_t),
-                    txt(fit_m)
+                    txt(fit_m),
+                    if stated.is_empty() {
+                        "stated complexity: none (no Algorithm entry of the rmp #128 study table ran \
+                         in these sequences)"
+                            .to_owned()
+                    } else {
+                        format!(
+                            "stated complexity of the entries run (rmp #128 study table): {}; the size \
+                             is the value growth.sizes gives, so the exponent compares with the bound's \
+                             exponent in that size",
+                            stated.join("; ")
+                        )
+                    }
                 );
                 named.push(json!({
                     "group": group,
+                    "stated_complexity": stated,
                     "points": pj,
                     "time": fit_t.map(|f| json!({ "slope": f.slope, "se": f.se, "n": f.n })),
                     "memory": fit_m.map(|f| json!({ "slope": f.slope, "se": f.se, "n": f.n })),

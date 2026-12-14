@@ -60,7 +60,7 @@ SetProp(sizes.knows, n_knows:200:400:800:1600)
     CreateIndex(range, node, Person, id)
     OpenSession
     # write: synthetic node prize n.prize in 1..100 on every :Person of the sample (fixed-constant hash of n.id)
-    { "set-prize-Person-sweep" GqlWrite(gql=MATCH (n:Person) SET n.prize = MOD(n.id * 7919 + 3, 100) + 1.0) }
+    { "set-prize-Person-sweep" GqlWrite(gql=MATCH (n:Person) SET n.prize = ((n.id * 7919 + 3) - (n.id * 7919 + 3) / 100 * 100) + 1.0e0) }
     { "154-prize-steiner-sweep" Algorithm(154, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, prizeProperty=prize) } : 2
     CloseSession
     CloseDatabase
@@ -82,7 +82,7 @@ OpenSession
 { "151-spanning-trees-place-forest" Algorithm(151, concurrency=1, nodeLabels=Place, relationshipTypes=IS_PART_OF, orientation=UNDIRECTED) } : 3
 { "151-spanning-trees-tagclass-undirected-phases" AlgorithmPhases(151, computes=3, concurrency=1, nodeLabels=TagClass, relationshipTypes=IS_SUBCLASS_OF, orientation=UNDIRECTED) }
 # write: synthetic node prize n.prize in 1..100 on every :Person (fixed-constant hash of n.id)
-{ "set-prize-Person" GqlWrite(gql=MATCH (n:Person) SET n.prize = MOD(n.id * 7919 + 3, 100) + 1.0) }
+{ "set-prize-Person" GqlWrite(gql=MATCH (n:Person) SET n.prize = ((n.id * 7919 + 3) - (n.id * 7919 + 3) / 100 * 100) + 1.0e0) }
 { "154-prize-steiner" Algorithm(154, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, prizeProperty=prize) } : 3
 { "154-prize-steiner-phases" AlgorithmPhases(154, computes=2, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, prizeProperty=prize) }
 CloseSession

@@ -1,0 +1,25 @@
+//! The framework tests of `lpg-bench` (TS-30 Benchmark framework; rmp
+//! #114 to #123, #192, #193, #207): they check the framework's mechanics
+//! (counts, formulas, rules, files), never lpg's speed. No benchmark
+//! figure is a pass or fail condition here.
+//!
+//! One test binary (one link) holds every module. nextest runs each test
+//! in its own process, so the process-wide probes (the counting
+//! allocator, `getrusage`, `/proc/self/io`) see one test only.
+
+mod support;
+
+mod b114_logic;
+mod b114_parse;
+mod b115_probes;
+mod b116_reports;
+mod b117_env;
+mod b118_feeds;
+mod b119_db;
+mod b120_read;
+mod b121_compare;
+mod b122_micro;
+mod b123_history;
+mod b192_cache;
+mod b193_attrib;
+mod b207_gaps;

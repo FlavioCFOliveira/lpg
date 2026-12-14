@@ -27,6 +27,9 @@ use crate::ext::CapRecord;
 use crate::run::PerfRunData;
 use crate::task::{PerfTask, Registry, TaskCtx, TaskError, TaskSpec, no_params};
 
+/// The default database directory under the work directory.
+pub const DEFAULT_DIR: &str = "db";
+
 /// The database location of the run.
 ///
 /// # Errors
@@ -39,7 +42,7 @@ pub fn location(run: &PerfRunData) -> Result<PathBuf, TaskError> {
     let w = run
         .work_dir()
         .ok_or_else(|| fatal("the database tasks need LPG_BENCH_WORK_DIR"))?;
-    let l = w.join("db");
+    let l = w.join(DEFAULT_DIR);
     run.ext().set_location(Some(l.clone()));
     Ok(l)
 }
@@ -224,7 +227,15 @@ impl PerfTask for Reset {
             // the default location again.
             ctx.run.ext().set_location(None);
             if let Some(w) = ctx.run.work_dir() {
-                for d in [super::maint::BACKUP_DIR, super::maint::RESTORE_DIR] {
+                // After a `Restore` the location above is the restored
+                // copy; the database created at the default location must
+                // go too, or the next `CreateDatabase` meets it (rmp #119
+                // FINDING).
+                for d in [
+                    DEFAULT_DIR,
+                    super::maint::BACKUP_DIR,
+                    super::maint::RESTORE_DIR,
+                ] {
                     let p = w.join(d);
                     if p.exists() {
                         std::fs::remove_dir_all(&p).map_err(|e| {

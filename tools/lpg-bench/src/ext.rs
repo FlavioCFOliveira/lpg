@@ -251,6 +251,7 @@ fn residency_on(run: &PerfRunData) -> bool {
 /// takes the residency of a leaf when `cache.residency` is on, and places
 /// the start marker of a heap-profiled run.
 pub(crate) fn before_run(run: &PerfRunData, thread: &str, run_num: u64, leaf: bool) -> Hook {
+    publish_pool_metrics(run);
     let ext = run.ext();
     lock(&ext.pending).remove(thread);
     let residency = (leaf && residency_on(run)).then(|| take_residency(run));
@@ -259,6 +260,19 @@ pub(crate) fn before_run(run: &PerfRunData, thread: &str, run_num: u64, leaf: bo
         marker(MARKER_BASE + 2 * usize::try_from(run_num).unwrap_or(0));
     }
     Hook { residency, heap }
+}
+
+/// Publishes the open database's buffer-pool hits and misses to the run's
+/// metrics sink (`lpg::bench::publish_metrics`). lpg publishes them only at
+/// checkpoints, so without this a task's `page_cache.hits` and
+/// `page_cache.page_faults` deltas were those of the checkpoints that ran
+/// inside it, usually none (rmp #192 FINDING). Called before each run's
+/// probes start and before its metrics are read at the end, outside the
+/// measured figures; a closed database has nothing to publish.
+pub(crate) fn publish_pool_metrics(run: &PerfRunData) {
+    if let Some(db) = run.database().as_ref() {
+        let _ = lpg::bench::publish_metrics(db);
+    }
 }
 
 /// After the measured interval of run `run_num`: the end marker, the

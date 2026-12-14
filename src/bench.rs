@@ -265,6 +265,72 @@ pub async fn checkpoint(db: &crate::Database) -> Result<engine::Checkpointed, cr
     .await?
 }
 
+/// Test-only switches of the competition runner's acceptance tests (rmp
+/// #121): a planted extra cost and a planted wrong result on one named
+/// task, which `tools/lpg-bench` sets from the properties `planted.task`,
+/// `planted.cost` and `planted.wrong` that `lpg-bench compare
+/// --candidate-set` gives the candidate's processes only. They change
+/// nothing until [`planted::set`] is called; no code of the crate outside
+/// this module reads them.
+pub mod planted {
+    use std::sync::{Mutex, PoisonError};
+    use std::time::{Duration, Instant};
+
+    /// The planted task, its extra cost and whether its result is wrong.
+    static STATE: Mutex<Option<(String, Duration, bool)>> = Mutex::new(None);
+
+    /// Plants `extra` CPU time and, when `wrong`, a wrong result on the
+    /// task named `task`; replaces any earlier plant.
+    pub fn set(task: &str, extra: Duration, wrong: bool) {
+        *STATE.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((task.to_owned(), extra, wrong));
+    }
+
+    /// Removes the plant.
+    pub fn clear() {
+        *STATE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// When `task` is the planted task: spins for its extra cost (CPU
+    /// time, not a sleep) and returns whether its result must be made
+    /// wrong. Otherwise returns `false` at once.
+    #[must_use]
+    pub fn apply(task: &str) -> bool {
+        let plant = STATE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .filter(|(t, _, _)| t == task)
+            .map(|(_, d, w)| (*d, *w));
+        let Some((extra, wrong)) = plant else {
+            return false;
+        };
+        let end = Instant::now() + extra;
+        let mut x = 0u64;
+        while Instant::now() < end {
+            x = std::hint::black_box(x.wrapping_add(1));
+        }
+        wrong
+    }
+}
+
+/// Sends the buffer pool's hits and misses counted since the last
+/// publication to the metrics sink of `db` (`page_cache.hits`,
+/// `page_cache.page_faults`), as each checkpoint does (FR-OBS-001). The
+/// benchmark framework calls it at each task boundary, outside the
+/// measured interval, so that a task's pool counters are its own and not
+/// those of the last checkpoint (rmp #192). It reads counters only: it
+/// changes no state of the engine.
+///
+/// # Errors
+///
+/// 08N09 after `close` or once the database is unusable.
+pub fn publish_metrics(db: &crate::Database) -> Result<(), crate::Error> {
+    db.inner.check_open()?;
+    db.inner.engine_handle()?.pool().publish_metrics();
+    Ok(())
+}
+
 /// The engine's checkpoint, garbage-collection and cleaner settings
 /// (`Tuning`, TS-11, TS-14, TS-08 Cleaner), set from the `tuning.*`
 /// properties of `tools/lpg-bench` (TS-30 Benchmark framework, Properties;

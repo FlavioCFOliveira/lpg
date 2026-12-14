@@ -1,0 +1,200 @@
+//! rmp #192: the cache verdict rules and the knee (pure), `CacheSweep` on
+//! persistent storage, `--trace io`. The cold/warm verdicts are checked
+//! with the rmp #119 cold scan (`b119_db`).
+
+use lpg_bench::Benchmark;
+use lpg_bench::cache::{Counts, Knee, Thresholds, Verdict, diagnose, knee};
+use lpg_bench::task::Registry;
+
+use crate::support::{self, Scratch, bin};
+
+fn c(hits: u64, faults: u64, evictions: u64, read_bytes: u64, rchar: u64) -> Counts {
+    Counts {
+        hits,
+        faults,
+        evictions,
+        flushes: 0,
+        evicted_unused: Some(0),
+        read_bytes,
+        rchar,
+    }
+}
+
+#[test]
+fn each_verdict_names_its_rule_and_figures() {
+    let t = Thresholds::default();
+    let cases = [
+        (
+            c(10, 5000, 5000, 1 << 20, 1 << 20),
+            Verdict::Thrashing,
+            "evictions/fault ≥ cache.thrash 0.9",
+        ),
+        (
+            c(10, 500, 450, 1 << 20, 1 << 20),
+            Verdict::DiskBound,
+            "read_bytes > cache.disk.min",
+        ),
+        (
+            c(10, 500, 0, 0, 1 << 20),
+            Verdict::PoolBound,
+            "hit ratio < cache.hit.low 0.9 and read_bytes ≤",
+        ),
+        (
+            c(9000, 1000, 0, 100, 1 << 20),
+            Verdict::Cached,
+            "hit ratio ≥ cache.hit.low 0.9 and read_bytes ≤",
+        ),
+        (
+            c(9000, 10, 0, 1 << 20, 1 << 20),
+            Verdict::None,
+            "the disk reads are not the pool's faults",
+        ),
+    ];
+    for (counts, want, rule) in cases {
+        let d = diagnose(&counts, &t);
+        assert_eq!(d.verdict, Ok(want), "{counts:?}: {d:?}");
+        assert!(d.rule.contains(rule), "{want:?}: {}", d.rule);
+        assert!(
+            d.figures
+                .contains(&format!("hits {} faults {}", counts.hits, counts.faults)),
+            "{}",
+            d.figures
+        );
+        assert!(d.figures.contains("read_bytes") && d.figures.contains("rchar"));
+    }
+    // Hit ratio exactly at cache.hit.low is cached (≥), thrashing needs
+    // cache.min.faults faults.
+    assert_eq!(
+        diagnose(&c(900, 100, 0, 0, 1000), &t).verdict,
+        Ok(Verdict::Cached)
+    );
+    assert_eq!(
+        diagnose(&c(0, 999, 999, 0, 1000), &t).verdict,
+        Ok(Verdict::PoolBound)
+    );
+    assert!(
+        diagnose(&c(0, 0, 0, 5, 10), &t).verdict.is_err(),
+        "no pool request: unavailable"
+    );
+    assert_eq!(
+        lpg_bench::cache::pool_hit_ratio(&c(3, 1, 0, 0, 0)),
+        Some(0.75)
+    );
+    assert_eq!(
+        lpg_bench::cache::os_hit_ratio(&c(0, 0, 0, 25, 100)),
+        Some(0.75)
+    );
+}
+
+#[test]
+fn knee_is_the_smallest_cap_whose_next_step_cuts_little() {
+    assert_eq!(
+        knee(&[(10, 1.0), (20, 0.5), (40, 0.49), (80, 0.1)], 5.0),
+        Knee::At(20)
+    );
+    assert_eq!(
+        knee(&[(40, 0.49), (10, 1.0), (20, 0.5)], 5.0),
+        Knee::At(20),
+        "sorted by cap"
+    );
+    assert_eq!(
+        knee(&[(10, 1.0), (20, 0.5), (40, 0.1)], 5.0),
+        Knee::NotReached
+    );
+    assert_eq!(
+        knee(&[(10, 0.0), (20, 0.0)], 5.0),
+        Knee::At(10),
+        "no fault: nothing to cut"
+    );
+    assert_eq!(knee(&[(10, 1.0)], 5.0), Knee::TooFewPoints);
+}
+
+/// `CacheSweep` over `memory.cap` 1 %, 10 %, 50 % and 100 % of the
+/// database size, on persistent storage: faults per operation do not
+/// increase with the cap, and the sweep names a knee.
+#[test]
+fn cache_sweep_on_persistent_storage() {
+    let work = Scratch::disk("b192-sweep");
+    let text = support::synthetic(100_000, 100_000)
+        + "CreateDatabase\nBulkImport\nCloseDatabase\n\
+           SetProp(memory.cap, cap:1%:10%:50%:100%)\n\
+           { \"Caps\"\n  OpenDatabase\n  { \"Scan\" ScanLabel(label=N) } : 3\n  CloseDatabase\n  NewRound\n} : 4\n\
+           CacheSweep(Scan_3)\n";
+    let mut b = Benchmark::from_text(
+        &text,
+        &[],
+        &Registry::builtin(),
+        support::opts_in(1, work.path()),
+    )
+    .unwrap();
+    b.execute().unwrap();
+    let sweep = b
+        .run_data()
+        .reports()
+        .into_iter()
+        .find(|r| r["type"] == "cache_sweep")
+        .expect("a CacheSweep report");
+    println!("{sweep:#}");
+    let pts = sweep["points"].as_array().unwrap();
+    assert_eq!(pts.len(), 4, "{sweep}");
+    let db = pts[0]["db_bytes"].as_u64().unwrap();
+    assert!(
+        db > pts[0]["cap"].as_u64().unwrap(),
+        "the graph is larger than the smallest cap"
+    );
+    let caps: Vec<u64> = pts.iter().map(|p| p["cap"].as_u64().unwrap()).collect();
+    assert!(caps.windows(2).all(|w| w[0] < w[1]), "{caps:?}");
+    let fpo: Vec<f64> = pts
+        .iter()
+        .map(|p| p["faults_per_op"].as_f64().unwrap())
+        .collect();
+    assert!(fpo[0] > 0.0, "a 1 % cap faults: {fpo:?}");
+    assert!(
+        fpo.windows(2).all(|w| w[1] <= w[0]),
+        "non-increasing: {fpo:?}"
+    );
+    assert!(sweep["knee_cap"].as_u64().is_some(), "{sweep}");
+    assert!(
+        sweep["knee"]
+            .as_str()
+            .unwrap()
+            .starts_with("knee at memory.cap")
+    );
+}
+
+/// `--trace io` writes the strace syscall table outside the repository.
+#[test]
+fn trace_io_writes_a_syscall_table() {
+    let work = Scratch::ram("b192-trace");
+    let text = support::synthetic(1_000, 1_000)
+        + "CreateDatabase\nBulkImport\nCheckpoint\nCloseDatabase\n";
+    let r = bin("trace", &text, work.path(), &["--trace", "io"], &[]);
+    assert!(r.ok, "{}", r.all());
+    let mut found = None;
+    let mut stack = vec![r.results.path().to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if std::fs::read_to_string(&p)
+                .is_ok_and(|t| t.contains("% time") && t.contains("syscall"))
+            {
+                found = Some(p);
+            }
+        }
+    }
+    let p = found.unwrap_or_else(|| panic!("no syscall table\n{}", r.all()));
+    let t = std::fs::read_to_string(&p).unwrap();
+    assert!(t.contains("pwrite64") || t.contains("write"), "{t}");
+    assert!(t.contains("fdatasync") || t.contains("fsync"), "{t}");
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    assert!(
+        !p.canonicalize().unwrap().starts_with(&repo),
+        "{}",
+        p.display()
+    );
+}

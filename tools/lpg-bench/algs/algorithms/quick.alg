@@ -54,18 +54,18 @@ tasks.file=quick.tasks
 tasks.per.category=2
 task.repeat.count=5
 source.forever=true
-tasks.sample.Cosine=MATCH (a:V)-[:E]->(b:V) RETURN a.v AS v1, b.v AS v2 ORDER BY a.id, b.id
-tasks.sample.Pearson=MATCH (a:V)-[:E]->(b:V) RETURN a.v AS v1, b.v AS v2 ORDER BY a.id, b.id
-tasks.sample.Euclidean=MATCH (a:V)-[:E]->(b:V) RETURN a.v AS v1, b.v AS v2 ORDER BY a.id, b.id
-tasks.sample.EuclideanDistance=MATCH (a:V)-[:E]->(b:V) RETURN a.v AS v1, b.v AS v2 ORDER BY a.id, b.id
-tasks.sample.Jaccard=MATCH (a:V)-[:E]->(b:V) RETURN a.v AS v1, b.v AS v2 ORDER BY a.id, b.id
-tasks.sample.Overlap=MATCH (a:V)-[:E]->(b:V) RETURN a.v AS v1, b.v AS v2 ORDER BY a.id, b.id
-tasks.sample.AdamicAdar=MATCH (a:V)-[:E]->(b:V) RETURN a AS a, b AS b ORDER BY a.id, b.id
-tasks.sample.CommonNeighbors=MATCH (a:V)-[:E]->(b:V) RETURN a AS a, b AS b ORDER BY a.id, b.id
-tasks.sample.PreferentialAttachment=MATCH (a:V)-[:E]->(b:V) RETURN a AS a, b AS b ORDER BY a.id, b.id
-tasks.sample.ResourceAllocation=MATCH (a:V)-[:E]->(b:V) RETURN a AS a, b AS b ORDER BY a.id, b.id
-tasks.sample.SameCommunity=MATCH (a:V)-[:E]->(b:V) RETURN a AS a, b AS b ORDER BY a.id, b.id
-tasks.sample.TotalNeighbors=MATCH (a:V)-[:E]->(b:V) RETURN a AS a, b AS b ORDER BY a.id, b.id
+tasks.sample.Cosine=MATCH (a:V)-[:E]->(b:V) RETURN a.v AS v1, b.v AS v2, a.id AS ka, b.id AS kb ORDER BY ka, kb
+tasks.sample.Pearson=MATCH (a:V)-[:E]->(b:V) RETURN a.v AS v1, b.v AS v2, a.id AS ka, b.id AS kb ORDER BY ka, kb
+tasks.sample.Euclidean=MATCH (a:V)-[:E]->(b:V) RETURN a.v AS v1, b.v AS v2, a.id AS ka, b.id AS kb ORDER BY ka, kb
+tasks.sample.EuclideanDistance=MATCH (a:V)-[:E]->(b:V) RETURN a.v AS v1, b.v AS v2, a.id AS ka, b.id AS kb ORDER BY ka, kb
+tasks.sample.Jaccard=MATCH (a:V)-[:E]->(b:V) RETURN a.v AS v1, b.v AS v2, a.id AS ka, b.id AS kb ORDER BY ka, kb
+tasks.sample.Overlap=MATCH (a:V)-[:E]->(b:V) RETURN a.v AS v1, b.v AS v2, a.id AS ka, b.id AS kb ORDER BY ka, kb
+tasks.sample.AdamicAdar=MATCH (a:V)-[:E]->(b:V) RETURN a AS a, b AS b, a.id AS ka, b.id AS kb ORDER BY ka, kb
+tasks.sample.CommonNeighbors=MATCH (a:V)-[:E]->(b:V) RETURN a AS a, b AS b, a.id AS ka, b.id AS kb ORDER BY ka, kb
+tasks.sample.PreferentialAttachment=MATCH (a:V)-[:E]->(b:V) RETURN a AS a, b AS b, a.id AS ka, b.id AS kb ORDER BY ka, kb
+tasks.sample.ResourceAllocation=MATCH (a:V)-[:E]->(b:V) RETURN a AS a, b AS b, a.id AS ka, b.id AS kb ORDER BY ka, kb
+tasks.sample.SameCommunity=MATCH (a:V)-[:E]->(b:V) RETURN a AS a, b AS b, a.id AS ka, b.id AS kb ORDER BY ka, kb
+tasks.sample.TotalNeighbors=MATCH (a:V)-[:E]->(b:V) RETURN a AS a, b AS b, a.id AS ka, b.id AS kb ORDER BY ka, kb
 
 # --- The 14 small Graphalytics graphs: every kernel each lists, checked against its reference output.
 # example-directed
@@ -83,11 +83,11 @@ OpenSession
 { "quick-example-directed-wcc" GraphalyticsKernel(wcc) } : 2
 # every entry on example-directed (10 vertices, 17 weighted edges, with cycles); parallel entries at concurrency 1 and 4 (equal results required).
 # write: synthetic 8-dimensional vector n.v on every :V (fixed-constant hash of n.id, values in [0, 1))
-{ "set-vectors-V" GqlWrite(gql=MATCH (n:V) SET n.v = [MOD(n.id * 7919 + 1, 1000003) / 1000003.0, MOD(n.id * 104729 + 2, 1000003) / 1000003.0, MOD(n.id * 1299709 + 3, 1000003) / 1000003.0, MOD(n.id * 15485863 + 4, 1000003) / 1000003.0, MOD(n.id * 179424673 + 5, 1000003) / 1000003.0, MOD(n.id * 2147483647 + 6, 1000003) / 1000003.0, MOD(n.id * 32452843 + 7, 1000003) / 1000003.0, MOD(n.id * 49979687 + 8, 1000003) / 1000003.0]) }
+{ "set-vectors-V" GqlWrite(gql=MATCH (n:V) SET n.v = [((n.id * 7919 + 1) - (n.id * 7919 + 1) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 104729 + 2) - (n.id * 104729 + 2) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 1299709 + 3) - (n.id * 1299709 + 3) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 15485863 + 4) - (n.id * 15485863 + 4) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 179424673 + 5) - (n.id * 179424673 + 5) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 2147483647 + 6) - (n.id * 2147483647 + 6) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 32452843 + 7) - (n.id * 32452843 + 7) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 49979687 + 8) - (n.id * 49979687 + 8) / 1000003 * 1000003) / 1000003.0e0]) }
 # write: synthetic n.lat in [-90, 90) and n.lng in [-180, 180) on every :V (fixed-constant hash of n.id)
-{ "set-coords-V" GqlWrite(gql=MATCH (n:V) SET n.lat = MOD(n.id * 7919 + 13, 180000) / 1000.0 - 90.0 SET n.lng = MOD(n.id * 104729 + 7, 360000) / 1000.0 - 180.0) }
+{ "set-coords-V" GqlWrite(gql=MATCH (n:V) SET n.lat = ((n.id * 7919 + 13) - (n.id * 7919 + 13) / 180000 * 180000) / 1000.0e0 - 90.0e0 SET n.lng = ((n.id * 104729 + 7) - (n.id * 104729 + 7) / 360000 * 360000) / 1000.0e0 - 180.0e0) }
 # write: synthetic node prize n.prize in 1..100 on every :V (fixed-constant hash of n.id)
-{ "set-prize-V" GqlWrite(gql=MATCH (n:V) SET n.prize = MOD(n.id * 7919 + 3, 100) + 1.0) }
+{ "set-prize-V" GqlWrite(gql=MATCH (n:V) SET n.prize = ((n.id * 7919 + 3) - (n.id * 7919 + 3) / 100 * 100) + 1.0e0) }
 { "quick-061-louvain-write-community" Algorithm(061, concurrency=1, nodeLabels=V, relationshipTypes=E, routine=gds.louvain.write, writeProperty=community) } : 1
 { "quick-001-c1" Algorithm(001, concurrency=1, nodeLabels=V, relationshipTypes=E, sourceNode=gql:MATCH (n:V {id: 1}) RETURN n) } : 2
 { "quick-001-c4" Algorithm(001, concurrency=4, nodeLabels=V, relationshipTypes=E, sourceNode=gql:MATCH (n:V {id: 1}) RETURN n) } : 2
@@ -213,18 +213,18 @@ OpenSession
 { "quick-203" Algorithm(203, concurrency=1, nodeLabels=V, relationshipTypes=E) } : 2
 { "quick-204" Algorithm(204, concurrency=1, nodeLabels=V, relationshipTypes=E, degreeSequence=gql:RETURN [3, 3, 2, 2, 2, 1, 1]) } : 2
 # ALG-107 and 112 to 117 as Algorithm tasks (no configuration record).
-{ "quick-107-cosine" Algorithm(107, routine=gds.similarity.cosine, vector1=gql:MATCH (a:V)-[:E]->(:V) RETURN a.v ORDER BY a.id LIMIT 1, vector2=gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1) } : 2
-{ "quick-107-pearson" Algorithm(107, routine=gds.similarity.pearson, vector1=gql:MATCH (a:V)-[:E]->(:V) RETURN a.v ORDER BY a.id LIMIT 1, vector2=gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1) } : 2
-{ "quick-107-euclidean" Algorithm(107, routine=gds.similarity.euclidean, vector1=gql:MATCH (a:V)-[:E]->(:V) RETURN a.v ORDER BY a.id LIMIT 1, vector2=gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1) } : 2
-{ "quick-107-euclideanDistance" Algorithm(107, routine=gds.similarity.euclideanDistance, vector1=gql:MATCH (a:V)-[:E]->(:V) RETURN a.v ORDER BY a.id LIMIT 1, vector2=gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1) } : 2
-{ "quick-107-jaccard" Algorithm(107, routine=gds.similarity.jaccard, vector1=gql:MATCH (a:V)-[:E]->(:V) RETURN a.v ORDER BY a.id LIMIT 1, vector2=gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1) } : 2
-{ "quick-107-overlap" Algorithm(107, routine=gds.similarity.overlap, vector1=gql:MATCH (a:V)-[:E]->(:V) RETURN a.v ORDER BY a.id LIMIT 1, vector2=gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1) } : 2
-{ "quick-112" Algorithm(112, node1=gql:MATCH (a:V)-[:E]->(:V) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1, config={relationshipQuery: 'E'}) } : 2
-{ "quick-113" Algorithm(113, node1=gql:MATCH (a:V)-[:E]->(:V) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1, config={relationshipQuery: 'E'}) } : 2
-{ "quick-114" Algorithm(114, node1=gql:MATCH (a:V)-[:E]->(:V) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1, config={relationshipQuery: 'E'}) } : 2
-{ "quick-115" Algorithm(115, node1=gql:MATCH (a:V)-[:E]->(:V) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1, config={relationshipQuery: 'E'}) } : 2
-{ "quick-117" Algorithm(117, node1=gql:MATCH (a:V)-[:E]->(:V) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1, config={relationshipQuery: 'E'}) } : 2
-{ "quick-116" Algorithm(116, node1=gql:MATCH (a:V)-[:E]->(:V) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1) } : 2
+{ "quick-107-cosine" Algorithm(107, routine=gds.similarity.cosine, vector1="gql:MATCH (a:V)-[:E]->(:V) RETURN a.v, a.id AS k ORDER BY k LIMIT 1", vector2="gql:MATCH (a:V)-[:E]->(b:V) RETURN b.v, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1") } : 2
+{ "quick-107-pearson" Algorithm(107, routine=gds.similarity.pearson, vector1="gql:MATCH (a:V)-[:E]->(:V) RETURN a.v, a.id AS k ORDER BY k LIMIT 1", vector2="gql:MATCH (a:V)-[:E]->(b:V) RETURN b.v, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1") } : 2
+{ "quick-107-euclidean" Algorithm(107, routine=gds.similarity.euclidean, vector1="gql:MATCH (a:V)-[:E]->(:V) RETURN a.v, a.id AS k ORDER BY k LIMIT 1", vector2="gql:MATCH (a:V)-[:E]->(b:V) RETURN b.v, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1") } : 2
+{ "quick-107-euclideanDistance" Algorithm(107, routine=gds.similarity.euclideanDistance, vector1="gql:MATCH (a:V)-[:E]->(:V) RETURN a.v, a.id AS k ORDER BY k LIMIT 1", vector2="gql:MATCH (a:V)-[:E]->(b:V) RETURN b.v, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1") } : 2
+{ "quick-107-jaccard" Algorithm(107, routine=gds.similarity.jaccard, vector1="gql:MATCH (a:V)-[:E]->(:V) RETURN a.v, a.id AS k ORDER BY k LIMIT 1", vector2="gql:MATCH (a:V)-[:E]->(b:V) RETURN b.v, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1") } : 2
+{ "quick-107-overlap" Algorithm(107, routine=gds.similarity.overlap, vector1="gql:MATCH (a:V)-[:E]->(:V) RETURN a.v, a.id AS k ORDER BY k LIMIT 1", vector2="gql:MATCH (a:V)-[:E]->(b:V) RETURN b.v, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1") } : 2
+{ "quick-112" Algorithm(112, node1="gql:MATCH (a:V)-[:E]->(:V) RETURN a, a.id AS k ORDER BY k LIMIT 1", node2="gql:MATCH (a:V)-[:E]->(b:V) RETURN b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1", config={relationshipQuery: 'E'}) } : 2
+{ "quick-113" Algorithm(113, node1="gql:MATCH (a:V)-[:E]->(:V) RETURN a, a.id AS k ORDER BY k LIMIT 1", node2="gql:MATCH (a:V)-[:E]->(b:V) RETURN b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1", config={relationshipQuery: 'E'}) } : 2
+{ "quick-114" Algorithm(114, node1="gql:MATCH (a:V)-[:E]->(:V) RETURN a, a.id AS k ORDER BY k LIMIT 1", node2="gql:MATCH (a:V)-[:E]->(b:V) RETURN b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1", config={relationshipQuery: 'E'}) } : 2
+{ "quick-115" Algorithm(115, node1="gql:MATCH (a:V)-[:E]->(:V) RETURN a, a.id AS k ORDER BY k LIMIT 1", node2="gql:MATCH (a:V)-[:E]->(b:V) RETURN b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1", config={relationshipQuery: 'E'}) } : 2
+{ "quick-117" Algorithm(117, node1="gql:MATCH (a:V)-[:E]->(:V) RETURN a, a.id AS k ORDER BY k LIMIT 1", node2="gql:MATCH (a:V)-[:E]->(b:V) RETURN b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1", config={relationshipQuery: 'E'}) } : 2
+{ "quick-116" Algorithm(116, node1="gql:MATCH (a:V)-[:E]->(:V) RETURN a, a.id AS k ORDER BY k LIMIT 1", node2="gql:MATCH (a:V)-[:E]->(b:V) RETURN b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1") } : 2
 # ALG-107 and 112 to 117 through GQL CALL over sampled edges (quick.tasks).
 { "quick-functions" QueryAll } : 120
 CloseSession

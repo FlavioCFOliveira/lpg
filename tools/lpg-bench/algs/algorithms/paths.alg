@@ -68,8 +68,8 @@ SetProp(sizes.kgs, n_kgs:150:300:600:1200)
     { "025-floyd-warshall-sweep" Algorithm(025, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight) } : 2
     { "026-seidel-sweep" Algorithm(026, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED) } : 2
     { "027-all-pairs-sweep" Algorithm(027, concurrency=4, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED) } : 2
-    { "029-yens-sweep" Algorithm(029, concurrency=4, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNode=gql:MATCH (n:V) RETURN n ORDER BY n.id DESC LIMIT 1, k=3) } : 2
-    { "031-all-simple-paths-sweep" Algorithm(031, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, arg.start_node=gql:MATCH (n:V {id: 239044}) RETURN n, arg.end_node=gql:MATCH (n:V) RETURN n ORDER BY n.id DESC LIMIT 1, arg.relationship_types=gql:RETURN ['E'], arg.max_length=3) } : 2
+    { "029-yens-sweep" Algorithm(029, concurrency=4, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNode="gql:MATCH (n:V) RETURN n, n.id AS k ORDER BY k DESC LIMIT 1", k=3) } : 2
+    { "031-all-simple-paths-sweep" Algorithm(031, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, arg.start_node=gql:MATCH (n:V {id: 239044}) RETURN n, arg.end_node="gql:MATCH (n:V) RETURN n, n.id AS k ORDER BY k DESC LIMIT 1", arg.relationship_types=gql:RETURN ['E'], arg.max_length=3) } : 2
     CloseSession
     CloseDatabase
     NewRound
@@ -88,21 +88,21 @@ OpenSession
 { "ConcRounds-snb"
     { "024-johnson" Algorithm(024, nodeLabels=Person, relationshipTypes=KNOWS, relationshipWeightProperty=creationDate) } : 3
     { "027-all-pairs" Algorithm(027, nodeLabels=Person, relationshipTypes=KNOWS) } : 3
-    { "029-yens-k20" Algorithm(029, nodeLabels=Person, relationshipTypes=KNOWS, relationshipWeightProperty=creationDate, sourceNode=gql:MATCH (p:Person) RETURN p ORDER BY p.id LIMIT 1, targetNode=gql:MATCH (p:Person) RETURN p ORDER BY p.id DESC LIMIT 1, k=20) } : 3
+    { "029-yens-k20" Algorithm(029, nodeLabels=Person, relationshipTypes=KNOWS, relationshipWeightProperty=creationDate, sourceNode="gql:MATCH (p:Person) RETURN p, p.id AS k ORDER BY k LIMIT 1", targetNode="gql:MATCH (p:Person) RETURN p, p.id AS k ORDER BY k DESC LIMIT 1", k=20) } : 3
     { "032-longest-path-dag" Algorithm(032, nodeLabels=gql:RETURN ['Comment', 'Post'], relationshipTypes=REPLY_OF) } : 3
     NewRound
 } : 5
-{ "020-negative-cycle" Algorithm(020, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, relationshipWeightProperty=creationDate, sourceNode=gql:MATCH (p:Person) RETURN p ORDER BY p.id LIMIT 1) } : 2
+{ "020-negative-cycle" Algorithm(020, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, relationshipWeightProperty=creationDate, sourceNode="gql:MATCH (p:Person) RETURN p, p.id AS k ORDER BY k LIMIT 1") } : 2
 { "025-floyd-warshall" Algorithm(025, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, relationshipWeightProperty=creationDate) } : 2
 { "026-seidel" Algorithm(026, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS) } : 2
-{ "031-all-simple-paths-L3" Algorithm(031, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, arg.start_node=gql:MATCH (p:Person) RETURN p ORDER BY p.id LIMIT 1, arg.end_node=gql:MATCH (p:Person) RETURN p ORDER BY p.id DESC LIMIT 1, arg.relationship_types=gql:RETURN ['KNOWS'], arg.max_length=3) } : 2
-{ "031-all-simple-paths-L4" Algorithm(031, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, arg.start_node=gql:MATCH (p:Person) RETURN p ORDER BY p.id LIMIT 1, arg.end_node=gql:MATCH (p:Person) RETURN p ORDER BY p.id DESC LIMIT 1, arg.relationship_types=gql:RETURN ['KNOWS'], arg.max_length=4) } : 2
-{ "031-all-simple-paths-L5" Algorithm(031, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, arg.start_node=gql:MATCH (p:Person) RETURN p ORDER BY p.id LIMIT 1, arg.end_node=gql:MATCH (p:Person) RETURN p ORDER BY p.id DESC LIMIT 1, arg.relationship_types=gql:RETURN ['KNOWS'], arg.max_length=5) } : 2
+{ "031-all-simple-paths-L3" Algorithm(031, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, arg.start_node="gql:MATCH (p:Person) RETURN p, p.id AS k ORDER BY k LIMIT 1", arg.end_node="gql:MATCH (p:Person) RETURN p, p.id AS k ORDER BY k DESC LIMIT 1", arg.relationship_types=gql:RETURN ['KNOWS'], arg.max_length=3) } : 2
+{ "031-all-simple-paths-L4" Algorithm(031, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, arg.start_node="gql:MATCH (p:Person) RETURN p, p.id AS k ORDER BY k LIMIT 1", arg.end_node="gql:MATCH (p:Person) RETURN p, p.id AS k ORDER BY k DESC LIMIT 1", arg.relationship_types=gql:RETURN ['KNOWS'], arg.max_length=4) } : 2
+{ "031-all-simple-paths-L5" Algorithm(031, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, arg.start_node="gql:MATCH (p:Person) RETURN p, p.id AS k ORDER BY k LIMIT 1", arg.end_node="gql:MATCH (p:Person) RETURN p, p.id AS k ORDER BY k DESC LIMIT 1", arg.relationship_types=gql:RETURN ['KNOWS'], arg.max_length=5) } : 2
 { "024-johnson-phases" AlgorithmPhases(024, computes=2, concurrency=4, nodeLabels=Person, relationshipTypes=KNOWS, relationshipWeightProperty=creationDate) }
 { "027-all-pairs-phases" AlgorithmPhases(027, computes=2, concurrency=4, nodeLabels=Person, relationshipTypes=KNOWS) }
-{ "029-yens-k20-phases" AlgorithmPhases(029, computes=2, concurrency=4, nodeLabels=Person, relationshipTypes=KNOWS, relationshipWeightProperty=creationDate, sourceNode=gql:MATCH (p:Person) RETURN p ORDER BY p.id LIMIT 1, targetNode=gql:MATCH (p:Person) RETURN p ORDER BY p.id DESC LIMIT 1, k=20) }
+{ "029-yens-k20-phases" AlgorithmPhases(029, computes=2, concurrency=4, nodeLabels=Person, relationshipTypes=KNOWS, relationshipWeightProperty=creationDate, sourceNode="gql:MATCH (p:Person) RETURN p, p.id AS k ORDER BY k LIMIT 1", targetNode="gql:MATCH (p:Person) RETURN p, p.id AS k ORDER BY k DESC LIMIT 1", k=20) }
 { "032-longest-path-dag-phases" AlgorithmPhases(032, computes=2, concurrency=4, nodeLabels=gql:RETURN ['Comment', 'Post'], relationshipTypes=REPLY_OF) }
-{ "020-negative-cycle-phases" AlgorithmPhases(020, computes=2, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, relationshipWeightProperty=creationDate, sourceNode=gql:MATCH (p:Person) RETURN p ORDER BY p.id LIMIT 1) }
+{ "020-negative-cycle-phases" AlgorithmPhases(020, computes=2, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, relationshipWeightProperty=creationDate, sourceNode="gql:MATCH (p:Person) RETURN p, p.id AS k ORDER BY k LIMIT 1") }
 { "025-floyd-warshall-phases" AlgorithmPhases(025, computes=2, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, relationshipWeightProperty=creationDate) }
 { "026-seidel-phases" AlgorithmPhases(026, computes=2, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS) }
 CloseSession
@@ -136,7 +136,7 @@ OpenSession
     NewRound
 } : 5
 # write: synthetic n.lat, n.lon in [0, 1e-7) degrees on every :V; the haversine bound stays below kgs's least weight 0.000135, so A*'s heuristic is admissible
-{ "set-coords-astar" GqlWrite(gql=MATCH (n:V) SET n.lat = MOD(n.id * 7919 + 13, 1000) / 10000000000.0 SET n.lon = MOD(n.id * 104729 + 7, 1000) / 10000000000.0) }
+{ "set-coords-astar" GqlWrite(gql=MATCH (n:V) SET n.lat = ((n.id * 7919 + 13) - (n.id * 7919 + 13) / 1000 * 1000) / 10000000000.0e0 SET n.lon = ((n.id * 104729 + 7) - (n.id * 104729 + 7) / 1000 * 1000) / 10000000000.0e0) }
 { "014-dijkstra-pair" Algorithm(014, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNode=gql:MATCH (n:V {id: 832246}) RETURN n) } : 3
 { "014-dijkstra-sssp" Algorithm(014, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, routine=gds.allShortestPaths.dijkstra.stream, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n) } : 3
 { "015-bidirectional-dijkstra" Algorithm(015, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNode=gql:MATCH (n:V {id: 832246}) RETURN n) } : 3

@@ -1,0 +1,229 @@
+//! rmp #122: every component micro-benchmark runs with its result check
+//! (small sizes), the ported L1–L5 and IS1–IS7 checks pass, a
+//! sub-microsecond operation is batched with its batch size and the probe
+//! cost shown, and the `bench` feature adds no dependency to lpg.
+
+use lpg_bench::Benchmark;
+use lpg_bench::stats::Outcome;
+use lpg_bench::task::Registry;
+
+use crate::support::{self, Scratch};
+
+/// Runs `Micro(<spec>)` once per line of `specs` (each `{ "name" Micro(…) }
+/// : 2` with `RepMicro`); returns the benchmark.
+fn micro(name: &str, specs: &[&str]) -> Benchmark {
+    micro_in(Scratch::ram(name), name, specs)
+}
+
+/// As [`micro`] with the work directory `work`.
+fn micro_in(work: Scratch, name: &str, specs: &[&str]) -> Benchmark {
+    let mut text = String::from("print.props=false\nlog.step=0\nwarmup.sec=0\nwarm.skip=0\n");
+    for (i, s) in specs.iter().enumerate() {
+        text.push_str(&format!("{{ \"m{i}\" Micro({s}) }} : 2\n"));
+    }
+    text.push_str("RepMicro\n");
+    let mut b = Benchmark::from_text(
+        &text,
+        &[],
+        &Registry::builtin(),
+        support::opts_in(1, work.path()),
+    )
+    .unwrap_or_else(|e| panic!("{name}: {e}"));
+    b.execute().unwrap_or_else(|e| panic!("{name}: {e}"));
+    let bad: Vec<String> = b
+        .run_data()
+        .points()
+        .task_stats()
+        .into_iter()
+        .filter(|s| s.outcome != Outcome::Ok || (s.name.starts_with("Micro(") && s.records == 0))
+        .map(|s| format!("{}: {:?} records {}", s.name, s.outcome, s.records))
+        .collect();
+    assert!(bad.is_empty(), "{name}: {bad:#?}");
+    let micros = b
+        .run_data()
+        .points()
+        .task_stats()
+        .into_iter()
+        .filter(|s| s.name.starts_with("Micro("))
+        .count();
+    assert_eq!(micros, 2 * specs.len(), "{name}");
+    drop(work);
+    b
+}
+
+#[test]
+fn btree() {
+    let g = "nodes:2000 edges:8000 build_cap_mib:64";
+    micro(
+        "m-btree",
+        &[
+            &format!("btree.build {g} batch:1"),
+            &format!("btree.insert {g} batch:100"),
+            &format!("btree.seek {g} batch:100"),
+            &format!("btree.scan {g} batch:10"),
+            &format!("btree.leaf_search {g} batch:100"),
+            &format!("btree.leaf_decode {g} batch:10"),
+            &format!("btree.leaf_encode {g} batch:10"),
+        ],
+    );
+}
+
+#[test]
+fn pool() {
+    micro(
+        "m-pool",
+        &[
+            "pool.hit pages:512 batch:1000",
+            "pool.miss pages:512 batch:100",
+            "pool.miss pages:512 order:random os:cached batch:100",
+            "pool.evict pages:512 batch:100",
+            "pool.random pages:512 dist:zipf batch:100",
+            "pool.cleaner pages:512 batch:1",
+            "pool.floor pages:512 batch:100",
+            "pool.threads pages:512 threads:2 batch:100",
+        ],
+    );
+}
+
+#[test]
+fn wal() {
+    micro(
+        "m-wal",
+        &[
+            "wal.append batch:100",
+            "wal.fpi batch:10",
+            "wal.commit batch:10",
+            "wal.group_commit threads:2 batch:10",
+            "wal.checkpoint leaves:16 batch:1",
+            "wal.checkpoint_trigger commits:200 batch:1",
+            "wal.recovery mib:1 os:warm batch:1",
+        ],
+    );
+}
+
+#[test]
+fn codec_spill_sort_obs() {
+    micro(
+        "m-codec",
+        &[
+            "value.encode batch:1000",
+            "value.decode batch:1000",
+            "value.key batch:1000",
+            "mvcc.visible keys:500 batch:100",
+            "spill.spool limit:65536 batch:1000",
+            "spill.map limit:65536 batch:1000",
+            "sort.external memory_mib:4 cap_mib:64 batch:1",
+            "bulk.build memory_mib:4 cap_mib:64 batch:1",
+            "obs.counter batch:10000",
+        ],
+    );
+}
+
+#[test]
+fn gql() {
+    micro(
+        "m-gql",
+        &[
+            "gql.parse batch:100",
+            "gql.bind batch:100",
+            "gql.plan batch:100",
+            "gql.call batch:1",
+        ],
+    );
+}
+
+#[test]
+fn storage_files_maintenance() {
+    // I/O and file-system figures, and 1 GiB databases (backup, restore,
+    // migrate take whole GiB): on persistent storage, where the files are
+    // not charged to the test's memory cap as tmpfs pages are.
+    micro_in(
+        Scratch::disk("m-ops"),
+        "m-ops",
+        &[
+            "storage.read pages:256 batch:100",
+            "storage.write_sync batch:10",
+            "files.create batch:1",
+            "files.open batch:1",
+            "files.grow batch:4",
+            "backup gib:1 batch:1",
+            "restore gib:1 batch:1",
+            "migrate gib:1 batch:1",
+        ],
+    );
+}
+
+/// The ported `src/lab` micro workloads L1–L5 and IS1–IS7 pass their
+/// original result checks (each batch checked again after it).
+#[test]
+fn layout_and_snb_short_checks() {
+    let mut specs: Vec<String> = Vec::new();
+    for c in ["L1", "L2", "L3", "L4"] {
+        for s in ["hub", "low"] {
+            specs.push(format!("query.layout case:{c} start:{s} batch:5"));
+        }
+    }
+    specs.push("query.layout_insert batch:5".to_owned());
+    for i in 1..=7 {
+        specs.push(format!("query.snb_short case:IS{i} batch:5"));
+    }
+    let refs: Vec<&str> = specs.iter().map(String::as_str).collect();
+    micro("m-queries", &refs);
+}
+
+/// A sub-microsecond operation is measured in batches; `RepMicro` shows
+/// the batch size and the probe cost share.
+#[test]
+fn sub_microsecond_operation_is_batched() {
+    let b = micro("m-batch", &["obs.counter batch:100000"]);
+    let stats = b.run_data().points().task_stats();
+    let rows = lpg_bench::micro::report::compute(&stats);
+    let row = rows
+        .iter()
+        .find(|r| r.name.contains("obs.counter"))
+        .unwrap_or_else(|| panic!("{rows:?}"));
+    assert_eq!(row.ops, (100_000, 100_000), "the batch size");
+    let text =
+        lpg_bench::micro::report::render(&rows, b.run_data().calibration().empty_interval_ns);
+    println!("{text}");
+    assert!(text.contains("100000"), "{text}");
+    assert!(text.contains("probe"), "{text}");
+    let per_op_ns = row.ns_per_op.mean;
+    assert!(
+        per_op_ns < 1_000.0,
+        "obs.counter is sub-microsecond: {per_op_ns} ns/op"
+    );
+    let s = stats
+        .iter()
+        .find(|s| s.name.starts_with("Micro(obs.counter"))
+        .unwrap();
+    assert_eq!(s.records, 100_000, "records = operations");
+    assert!(
+        !s.needs_batching,
+        "the batch makes the run longer than 100 probe intervals"
+    );
+}
+
+/// `cargo tree -e normal` of lpg is equal with and without `bench`.
+#[test]
+fn bench_feature_adds_no_dependency() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+    let tree = |features: &[&str]| {
+        let out = std::process::Command::new("cargo")
+            .args(["tree", "-e", "normal", "--offline", "--manifest-path"])
+            .arg(&manifest)
+            .args(features)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let without = tree(&[]);
+    let with = tree(&["--features", "bench"]);
+    assert!(without.lines().count() > 10);
+    assert_eq!(without, with);
+}

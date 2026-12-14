@@ -220,7 +220,13 @@ pub struct HeapTally {
 
 /// Whether a function is part of the allocator path, not a site.
 fn allocator_frame(f: &str) -> bool {
-    const P: [&str; 14] = [
+    const P: [&str; 19] = [
+        // v0-demangled shims: `__rustc::__rust_alloc`, `__rust_realloc`.
+        "__rustc::",
+        "std::sys::alloc",
+        "alloc_zeroed",
+        "<std::alloc",
+        "<core::alloc",
         "malloc",
         "calloc",
         "realloc",
@@ -279,9 +285,12 @@ pub fn attribute_heap(
                 let toks: Vec<&str> = line.split(' ').collect();
                 // i ip module [function file line]...
                 let name = match toks.get(3).and_then(|t| hex(t)) {
+                    // heaptrack stores Rust symbols mangled (v0 or legacy):
+                    // demangled, without the hash, so that allocator frames
+                    // are recognised and sites are readable.
                     Some(fi) => strings
                         .get(usize::try_from(fi).unwrap_or(0))
-                        .cloned()
+                        .map(|s| format!("{:#}", rustc_demangle::demangle(s)))
                         .unwrap_or_default(),
                     None => {
                         let m = toks

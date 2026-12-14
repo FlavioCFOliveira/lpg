@@ -51,6 +51,17 @@ impl fmt::Display for TaskError {
 
 impl std::error::Error for TaskError {}
 
+thread_local! {
+    /// Whether the run on this thread carries the planted wrong result
+    /// (`planted.wrong`, rmp #121).
+    static PLANTED_WRONG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Sets the planted wrong result of the run on this thread (the executor).
+pub(crate) fn set_planted_wrong(on: bool) {
+    PLANTED_WRONG.set(on);
+}
+
 /// What a task sees while it runs.
 pub struct TaskCtx<'a> {
     /// The run context.
@@ -109,6 +120,13 @@ impl TaskCtx<'_> {
     /// this run: a result that changed within a run voids its figures
     /// (Reporting honesty, rule 5).
     pub fn check(&self, key: &str, value: &str) -> Result<(), TaskError> {
+        if PLANTED_WRONG.get() {
+            // `planted.wrong` (rmp #121 acceptance tests): the result this
+            // run reports differs from the true one.
+            return self
+                .run
+                .record_check(key, &format!("{value} (planted wrong result)"));
+        }
         self.run.record_check(key, value)
     }
 }

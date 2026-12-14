@@ -23,8 +23,27 @@ def nodes(label, ids):
         f"VALUE {{MATCH (n:{label} {{id: {i}}}) RETURN n}}" for i in ids) + "]"
 
 
-P_MIN = "gql:MATCH (p:Person) RETURN p ORDER BY p.id LIMIT 1"
-P_MAX = "gql:MATCH (p:Person) RETURN p ORDER BY p.id DESC LIMIT 1"
+# lpg refuses a sort key it does not project (42001: GQ14 Complex
+# expressions in sort keys; GA07 Ordering by discarded binding variables),
+# so the key is projected after the value; the commas this needs are
+# allowed inside a double-quoted "gql:..." task parameter. The first
+# column of the first row is the parameter's value.
+def extreme(label, fn, var="n"):
+    order = " DESC" if fn == "MAX" else ""
+    return f'"gql:MATCH ({var}:{label}) RETURN {var}, {var}.id AS k ORDER BY k{order} LIMIT 1"'
+
+
+def first_src(label, rel, ret):
+    return f'"gql:MATCH (a:{label})-[:{rel}]->(:{label}) RETURN {ret}, a.id AS k ORDER BY k LIMIT 1"'
+
+
+def first_dst(label, rel, ret):
+    # The least neighbour of the least source.
+    return f'"gql:MATCH (a:{label})-[:{rel}]->(b:{label}) RETURN {ret}, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1"'
+
+
+P_MIN = extreme("Person", "MIN", "p")
+P_MAX = extreme("Person", "MAX", "p")
 WT2 = node("V", 2)
 WTFAR = node("V", 2394384)
 KSRC = node("V", 239044)
@@ -37,7 +56,7 @@ PRIMES = [7919, 104729, 1299709, 15485863, 179424673, 2147483647, 32452843, 4997
 
 def vec_expr(var, dims=8):
     return "[" + ", ".join(
-        f"MOD({var}.id * {p} + {i + 1}, 1000003) / 1000003.0" for i, p in enumerate(PRIMES[:dims])) + "]"
+        f"(({var}.id * {p} + {i + 1}) - ({var}.id * {p} + {i + 1}) / 1000003 * 1000003) / 1000003.0e0" for i, p in enumerate(PRIMES[:dims])) + "]"
 
 
 def prep(name, query, comment):
@@ -54,12 +73,12 @@ def prep_vectors(label):
 
 def prep_coords(label):
     return prep(f"coords-{label}",
-                f"MATCH (n:{label}) SET n.lat = MOD(n.id * 7919 + 13, 180000) / 1000.0 - 90.0 SET n.lng = MOD(n.id * 104729 + 7, 360000) / 1000.0 - 180.0",
+                f"MATCH (n:{label}) SET n.lat = ((n.id * 7919 + 13) - (n.id * 7919 + 13) / 180000 * 180000) / 1000.0e0 - 90.0e0 SET n.lng = ((n.id * 104729 + 7) - (n.id * 104729 + 7) / 360000 * 360000) / 1000.0e0 - 180.0e0",
                 f"synthetic n.lat in [-90, 90) and n.lng in [-180, 180) on every :{label} (fixed-constant hash of n.id)")
 
 
 def prep_prize(label):
-    return prep(f"prize-{label}", f"MATCH (n:{label}) SET n.prize = MOD(n.id * 7919 + 3, 100) + 1.0",
+    return prep(f"prize-{label}", f"MATCH (n:{label}) SET n.prize = ((n.id * 7919 + 3) - (n.id * 7919 + 3) / 100 * 100) + 1.0e0",
                 f"synthetic node prize n.prize in 1..100 on every :{label} (fixed-constant hash of n.id)")
 
 
@@ -158,8 +177,8 @@ def caps(values, body, sweeps):
     return out
 
 
-GREATEST_V = "gql:MATCH (n:V) RETURN n ORDER BY n.id DESC LIMIT 1"
-LEAST_PERSON = "gql:MATCH (p:Person) RETURN p ORDER BY p.id LIMIT 1"
+GREATEST_V = extreme("V", "MAX")
+LEAST_PERSON = extreme("Person", "MIN", "p")
 WT_BASE, KGS_BASE, DOTA_BASE, SNB_BASE = "graphalytics:wiki-Talk", "graphalytics:kgs", "graphalytics:dota-league", "snb:quick"
 KNOWS_SIZES = [200, 400, 800, 1600]
 
@@ -317,7 +336,7 @@ b += conc_loop("ConcRounds-kgs", [
     run("023-delta-stepping", "023", KGW + [("sourceNode", KSRC)], 2),
     run("029-yens-k3", "029", KGW + [("sourceNode", KSRC), ("targetNode", KFAR), ("k", "3")], 2),
 ])
-b += prep("coords-astar", "MATCH (n:V) SET n.lat = MOD(n.id * 7919 + 13, 1000) / 10000000000.0 SET n.lon = MOD(n.id * 104729 + 7, 1000) / 10000000000.0",
+b += prep("coords-astar", "MATCH (n:V) SET n.lat = ((n.id * 7919 + 13) - (n.id * 7919 + 13) / 1000 * 1000) / 10000000000.0e0 SET n.lon = ((n.id * 104729 + 7) - (n.id * 104729 + 7) / 1000 * 1000) / 10000000000.0e0",
           "synthetic n.lat, n.lon in [0, 1e-7) degrees on every :V; the haversine bound stays below kgs's least weight 0.000135, so A*'s heuristic is admissible")
 kgs_single = [
     ("014-dijkstra-pair", "014", KGW + [("sourceNode", KSRC), ("targetNode", KFAR)]),
@@ -551,8 +570,8 @@ b.append("# write: Louvain's write mode stores n.community on Person for gds.lin
 b.append(run("061-louvain-write-community", "061", C4 + KN + [("routine", "gds.louvain.write"), ("writeProperty", "community")], 1))
 # The KNOWS edge from the least Person id with one, to its least-id end
 # (no top-level comma: task parameters split on commas).
-PA = "gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a ORDER BY a.id LIMIT 1"
-PB = "gql:MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = VALUE {MATCH (p:Person)-[:KNOWS]->(:Person) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1"
+PA = first_src("Person", "KNOWS", "a")
+PB = first_dst("Person", "KNOWS", "b")
 LP = [("112", "adamic-adar"), ("113", "common-neighbours"), ("114", "preferential-attachment"), ("115", "resource-allocation"), ("117", "total-neighbours")]
 b.append("# ALG-112 to 117 as Algorithm tasks (Session::run_algorithm): one KNOWS edge (PA -> PB); config relationshipQuery KNOWS, and all types.")
 for e, nm in LP:
@@ -565,7 +584,7 @@ b += ["", "# --- Memory caps on SNB: ALG-105 (top-k lists O(N·topK))."]
 b += caps(["16M", "64M", "256M"], [run("cap-" + n, e, C4 + p, 2) for n, e, p in ns[:2]], ["cap-105-node-similarity-interests"])
 lp_props = ["tasks.file=link-prediction.tasks", "tasks.per.category=20", "task.repeat.count=5", "source.forever=true"]
 for c in ["AdamicAdar", "CommonNeighbors", "PreferentialAttachment", "ResourceAllocation", "SameCommunity", "TotalNeighbors"]:
-    lp_props.append(f"tasks.sample.{c}=MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a AS a, b AS b ORDER BY a.id, b.id LIMIT 200")
+    lp_props.append(f"tasks.sample.{c}=MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a AS a, b AS b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 200")
 FILES["link-prediction"] = dict(title="node similarity and link prediction entries ALG-105, ALG-112 to ALG-117", cap="1G", skew="1.0", body=b,
                                 datasets="SNB KNOWS subgraph size rounds, snb:quick (Person-HAS_INTEREST->Tag, KNOWS)", props=lp_props)
 
@@ -584,8 +603,8 @@ b.append(phases("106-knn", "106", C4 + SY + [("nodeProperties", "v"), ("topK", "
 b.append("# ALG-106 with each similarity metric of a list property (nodeProperties as a map literal of property to metric).")
 for m in ("COSINE", "EUCLIDEAN", "PEARSON", "JACCARD", "OVERLAP"):
     b.append(run(f"106-knn-{m.lower()}", "106", C4 + SY + [("nodeProperties", "{v: '" + m + "'}"), ("topK", "10")], 2))
-V1 = "gql:MATCH (a:N)-[:T0]->(:N) RETURN a.v ORDER BY a.id LIMIT 1"
-V2 = "gql:MATCH (a:N)-[:T0]->(b:N) WHERE a.id = VALUE {MATCH (p:N)-[:T0]->(:N) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1"
+V1 = first_src("N", "T0", "a.v")
+V2 = first_dst("N", "T0", "b.v")
 SIMF = ["cosine", "pearson", "euclidean", "euclideanDistance", "jaccard", "overlap"]
 b.append("# ALG-107 as Algorithm tasks (Session::run_algorithm): the vectors of one T0 edge (V1, V2).")
 for f in SIMF:
@@ -598,7 +617,7 @@ b += sweep([5000, 10000, 20000, 40000], [20000, 40000, 80000, 160000], prep_vect
     run("106-knn-sweep", "106", C4 + SY + [("nodeProperties", "v"), ("topK", "10")], 2)])
 sim_props = ["tasks.file=similarity.tasks", "tasks.per.category=50", "task.repeat.count=5", "source.forever=true"]
 for c in ["Cosine", "Pearson", "Euclidean", "EuclideanDistance", "Jaccard", "Overlap"]:
-    sim_props.append(f"tasks.sample.{c}=MATCH (a:N)-[:T0]->(b:N) RETURN a.v AS v1, b.v AS v2 ORDER BY a.id, b.id LIMIT 200")
+    sim_props.append(f"tasks.sample.{c}=MATCH (a:N)-[:T0]->(b:N) RETURN a.v AS v1, b.v AS v2, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 200")
 FILES["similarity"] = dict(title="vector entries ALG-106 and ALG-107", cap="1G", skew="1.0", body=b,
                            datasets="synthetic graphs with synthetic vectors (fixed n 40 000, and size rounds)", props=sim_props)
 
@@ -684,7 +703,7 @@ row("206", "Transitive reduction", "structure", "as 205", "as 205", "—", "1", 
 # ============================================================ trees.alg
 b = []
 b += ["# --- Size rounds: ALG-154 (O(n·m), trees.rs:78) on random-walk subgraphs of SNB KNOWS with synthetic prizes."]
-b += sub_sweep("knows", SNB_BASE, KNOWS_SIZES, prep("prize-Person-sweep", "MATCH (n:Person) SET n.prize = MOD(n.id * 7919 + 3, 100) + 1.0",
+b += sub_sweep("knows", SNB_BASE, KNOWS_SIZES, prep("prize-Person-sweep", "MATCH (n:Person) SET n.prize = ((n.id * 7919 + 3) - (n.id * 7919 + 3) / 100 * 100) + 1.0e0",
                                                    "synthetic node prize n.prize in 1..100 on every :Person of the sample (fixed-constant hash of n.id)") + [
     run("154-prize-steiner-sweep", "154", C1 + KN + [("prizeProperty", "prize")], 2)], "Person", types=["KNOWS"])
 b += ["", "# --- LDBC SNB SF0.1: number of spanning trees on trees and forests whose count fits INTEGER; ALG-154 on KNOWS."]
@@ -897,7 +916,7 @@ for pairs, elems, sets in ((64, 16, 8), (256, 64, 32)):
 b += close()
 b += ["", "# --- Size rounds: vehicle routing over every projected node (32*N^2 B) on random-walk subgraphs of SNB KNOWS, synthetic coordinates per round."]
 b += sub_sweep("knows", SNB_BASE, KNOWS_SIZES, prep("coords-Person-sweep",
-                                                   "MATCH (n:Person) SET n.lat = MOD(n.id * 7919 + 13, 180000) / 1000.0 - 90.0 SET n.lng = MOD(n.id * 104729 + 7, 360000) / 1000.0 - 180.0",
+                                                   "MATCH (n:Person) SET n.lat = ((n.id * 7919 + 13) - (n.id * 7919 + 13) / 180000 * 180000) / 1000.0e0 - 90.0e0 SET n.lng = ((n.id * 104729 + 7) - (n.id * 104729 + 7) / 360000 * 360000) / 1000.0e0 - 180.0e0",
                                                    "synthetic n.lat in [-90, 90) and n.lng in [-180, 180) on every :Person of the sample (fixed-constant hash of n.id)") + [
     run("188-vrp-sweep", "188", C1 + KN + [("arg.depot_node", LEAST_PERSON)], 2),
     run("188-vrp-4-vehicles-sweep", "188", C1 + KN + [("arg.depot_node", LEAST_PERSON), ("arg.number_of_vehicles", "4")], 2),
@@ -1031,10 +1050,10 @@ for g, ks in SMALL.items():
                 b.append(run(f"quick-{name}-c4", e, C4 + p, 2))
             else:
                 b.append(run(f"quick-{name}", e, C1 + p, 2))
-        QV1 = "gql:MATCH (a:V)-[:E]->(:V) RETURN a.v ORDER BY a.id LIMIT 1"
-        QV2 = "gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1"
-        QA = "gql:MATCH (a:V)-[:E]->(:V) RETURN a ORDER BY a.id LIMIT 1"
-        QB = "gql:MATCH (a:V)-[:E]->(b:V) WHERE a.id = VALUE {MATCH (p:V)-[:E]->(:V) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1"
+        QV1 = first_src("V", "E", "a.v")
+        QV2 = first_dst("V", "E", "b.v")
+        QA = first_src("V", "E", "a")
+        QB = first_dst("V", "E", "b")
         b.append("# ALG-107 and 112 to 117 as Algorithm tasks (no configuration record).")
         for f in ("cosine", "pearson", "euclidean", "euclideanDistance", "jaccard", "overlap"):
             b.append(fn_run(f"quick-107-{f}", "107", [("vector1", QV1), ("vector2", QV2)], 2, routine=f"gds.similarity.{f}"))
@@ -1054,9 +1073,9 @@ for g, ks in SMALL.items():
     b += close()
 q_props = ["tasks.file=quick.tasks", "tasks.per.category=2", "task.repeat.count=5", "source.forever=true"]
 for c in ["Cosine", "Pearson", "Euclidean", "EuclideanDistance", "Jaccard", "Overlap"]:
-    q_props.append(f"tasks.sample.{c}=MATCH (a:V)-[:E]->(b:V) RETURN a.v AS v1, b.v AS v2 ORDER BY a.id, b.id")
+    q_props.append(f"tasks.sample.{c}=MATCH (a:V)-[:E]->(b:V) RETURN a.v AS v1, b.v AS v2, a.id AS ka, b.id AS kb ORDER BY ka, kb")
 for c in ["AdamicAdar", "CommonNeighbors", "PreferentialAttachment", "ResourceAllocation", "SameCommunity", "TotalNeighbors"]:
-    q_props.append(f"tasks.sample.{c}=MATCH (a:V)-[:E]->(b:V) RETURN a AS a, b AS b ORDER BY a.id, b.id")
+    q_props.append(f"tasks.sample.{c}=MATCH (a:V)-[:E]->(b:V) RETURN a AS a, b AS b, a.id AS ka, b.id AS kb ORDER BY ka, kb")
 FILES["quick"] = dict(title="quick tier: every entry on the small Graphalytics graphs", cap="256M", skew="1.0", body=b,
                       datasets="the 14 small Graphalytics graphs (example-directed, example-undirected, test-{bfs,cdlp,lcc,pr,sssp,wcc}-{directed,undirected})",
                       props=q_props)
@@ -1196,4 +1215,11 @@ with open(TABLE, "w") as f:
     f.write(hdr)
     for r in order:
         f.write("| " + " | ".join(x.replace("|", "\\|") for x in r) + " |\n")
+# The stated time complexity per entry, for the growth panel of lpg-bench
+# (rmp #193; coordinator DECISION 1617 point 3): ALG<TAB>complexity, the
+# text of the table's column up to its source note.
+with open(os.path.join(OUT, "complexity.tsv"), "w") as f:
+    f.write("# Generated by gen_algs.py from the rmp #128 study table: entry<TAB>stated time complexity.\n")
+    for r in order:
+        f.write(r[0] + "\t" + r[7].split(": ")[0].strip() + "\n")
 print(len(ROWS), "rows;", len(FILES), "files")

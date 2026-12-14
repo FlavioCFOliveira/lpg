@@ -15,7 +15,8 @@
 //! string; [`super::parse_value`]); `arg.<name>=value` gives a routine
 //! argument outside the configuration. A value `gql:<query>` is the first
 //! column of the query's first row, found in the unmeasured `setup` (a
-//! node for `sourceNode`, for example).
+//! node for `sourceNode`, for example); written `"gql:<query>"`, the query
+//! may hold top-level commas ([`gql_query`]).
 //!
 //! **Functions** (entries 107 and 112 to 117, rmp #207). A function
 //! routine has no `configuration` parameter (lpg `src/algo/functions.rs`:
@@ -1015,12 +1016,58 @@ enum Mode {
 #[derive(Clone)]
 struct AlgoTask {
     mode: Mode,
+    /// The stated time complexity of the entry (rmp #128 study table).
+    complexity: Option<String>,
     routine: String,
     function: bool,
     config: Vec<(String, String)>,
     args: Vec<(String, String)>,
     expected: Option<String>,
     resolved: Option<Parameters>,
+}
+
+/// The stated time complexity of every entry, generated from the rmp #128
+/// study table by `algs/algorithms/gen_algs.py` (coordinator DECISION 1617
+/// point 3): `entry<TAB>complexity`.
+pub const COMPLEXITY_TABLE: &str = include_str!("../../algs/algorithms/complexity.tsv");
+
+/// The stated time complexity of inventory entry `number` (`083`), a
+/// reference `as NNN` resolved; `None` when the table has no row.
+#[must_use]
+pub fn stated_complexity(number: &str) -> Option<String> {
+    let mut n = number.to_owned();
+    for _ in 0..4 {
+        let text = COMPLEXITY_TABLE
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .find_map(|l| l.split_once('\t').filter(|(k, _)| *k == n).map(|(_, v)| v))?;
+        match text
+            .strip_prefix("as ")
+            .map(|r| r.split([',', ' ']).next().unwrap_or(""))
+        {
+            Some(r) if r.len() >= 3 && r[..3].chars().all(|c| c.is_ascii_digit()) => {
+                n = r.to_owned();
+            }
+            _ => return Some(text.to_owned()),
+        }
+    }
+    None
+}
+
+/// The query of a `gql:<query>` parameter value, written bare or inside
+/// double quotes (`"gql:…"`): a quoted query may hold top-level commas,
+/// which a bare one cannot (they separate task parameters), as the
+/// projected sort key of `RETURN n, n.id AS k ORDER BY k LIMIT 1` needs
+/// (lpg refuses a sort key it does not project: 42001, GQ14 and GA07; rmp
+/// #207 FINDING).
+#[must_use]
+pub fn gql_query(text: &str) -> Option<&str> {
+    let t = text.trim();
+    let t = t
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(t);
+    t.strip_prefix("gql:")
 }
 
 impl AlgoTask {
@@ -1030,7 +1077,7 @@ impl AlgoTask {
 
     /// The value of a parameter text: `gql:<query>` runs the query.
     fn value(&self, ctx: &TaskCtx<'_>, text: &str) -> Result<Value, TaskError> {
-        let Some(gql) = text.strip_prefix("gql:") else {
+        let Some(gql) = gql_query(text) else {
             return parse_value(text).map_err(fatal);
         };
         let l = lease(ctx.run)?;
@@ -1083,6 +1130,9 @@ impl PerfTask for AlgoTask {
             .resolved
             .take()
             .ok_or_else(|| fatal("setup did not run"))?;
+        if let Some(c) = &self.complexity {
+            crate::ext::record_text(ctx, "complexity", c);
+        }
         // The check key leaves `concurrency` out: every entry returns the
         // same result at every `concurrency` (FR-ALG-006), which the check
         // then verifies across the rounds of a concurrency sweep.
@@ -1219,7 +1269,7 @@ fn algo(spec: &TaskSpec, mode: Mode) -> Result<Box<dyn PerfTask>, String> {
     let mut mode = mode;
     for (k, v) in &named {
         // A malformed map literal fails here, so that `--check` sees it.
-        if !v.starts_with("gql:") {
+        if gql_query(v).is_none() {
             parse_value(v).map_err(|e| format!("{k}: {e}"))?;
         }
         match k.as_str() {
@@ -1236,8 +1286,17 @@ fn algo(spec: &TaskSpec, mode: Mode) -> Result<Box<dyn PerfTask>, String> {
             k => config.push((k.to_owned(), v.clone())),
         }
     }
+    let number = if entry.chars().all(|c| c.is_ascii_digit()) {
+        Some(format!("{entry:0>3}"))
+    } else {
+        ENTRIES
+            .iter()
+            .find(|e| e.4.contains(&routine.as_str()))
+            .map(|e| e.0.to_owned())
+    };
     Ok(Box::new(AlgoTask {
         mode,
+        complexity: number.as_deref().and_then(stated_complexity),
         function,
         routine,
         config,

@@ -47,7 +47,10 @@ use serde_json::{Value, json};
 use crate::config::Config;
 use crate::probes::Measure;
 
-/// A compared metric. Every one is a cost: lower is better.
+/// A metric. The compared ones ([`Metric::ALL`]) are costs: lower is
+/// better. The diagnosis figures ([`Metric::DIAGNOSIS`]: cache diagnosis,
+/// rmp #192; hot spot attribution, rmp #193) are recorded in the history
+/// and trended by `lpg-bench history --metric`, never compared as costs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Metric {
     /// Elapsed time of a run, ns.
@@ -68,6 +71,24 @@ pub enum Metric {
     StorageOps,
     /// `sync_data` and `sync_dir` of the counting `Storage`.
     Syncs,
+    /// Buffer-pool hit ratio, hits / (hits + faults) (rmp #192).
+    PoolHitRatio,
+    /// OS-cache hit ratio, 1 − read_bytes / rchar (rmp #192).
+    OsHitRatio,
+    /// Evictions per fault (rmp #192).
+    EvictionsPerFault,
+    /// The knee of a `CacheSweep`: its `memory.cap`, bytes (rmp #192).
+    KneeCap,
+    /// Cores used, CPU / elapsed (rmp #193).
+    CoresUsed,
+    /// Off-CPU share, 1 − CPU / Σ(elapsed × threads) (rmp #193).
+    OffCpuShare,
+    /// Instructions per cycle (rmp #193).
+    Ipc,
+    /// Karp–Flatt serial fraction at the largest `concurrency` (rmp #193).
+    KarpFlatt,
+    /// Fitted growth exponent of time over the size rounds (rmp #193).
+    GrowthExponent,
 }
 
 impl Metric {
@@ -84,10 +105,32 @@ impl Metric {
         Metric::Syncs,
     ];
 
+    /// The diagnosis figures, recorded and trended, not compared.
+    pub const DIAGNOSIS: [Metric; 9] = [
+        Metric::PoolHitRatio,
+        Metric::OsHitRatio,
+        Metric::EvictionsPerFault,
+        Metric::KneeCap,
+        Metric::CoresUsed,
+        Metric::OffCpuShare,
+        Metric::Ipc,
+        Metric::KarpFlatt,
+        Metric::GrowthExponent,
+    ];
+
     /// Its name in files and on the command line.
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
+            Metric::PoolHitRatio => "pool_hit_ratio",
+            Metric::OsHitRatio => "os_hit_ratio",
+            Metric::EvictionsPerFault => "evictions_per_fault",
+            Metric::KneeCap => "knee_cap_bytes",
+            Metric::CoresUsed => "cores_used",
+            Metric::OffCpuShare => "off_cpu_share",
+            Metric::Ipc => "ipc",
+            Metric::KarpFlatt => "karp_flatt",
+            Metric::GrowthExponent => "growth_exponent",
             Metric::Time => "time_ns",
             Metric::Cpu => "cpu_us",
             Metric::HeapBytes => "heap_bytes",
@@ -103,7 +146,10 @@ impl Metric {
     /// The metric of `name`.
     #[must_use]
     pub fn parse(name: &str) -> Option<Metric> {
-        Metric::ALL.into_iter().find(|m| m.name() == name)
+        Metric::ALL
+            .into_iter()
+            .chain(Metric::DIAGNOSIS)
+            .find(|m| m.name() == name)
     }
 
     /// Whether it is an I/O or durability figure ("tmpfs: not
@@ -112,7 +158,11 @@ impl Metric {
     pub fn io(self) -> bool {
         matches!(
             self,
-            Metric::ReadBytes | Metric::WriteBytes | Metric::StorageOps | Metric::Syncs
+            Metric::ReadBytes
+                | Metric::WriteBytes
+                | Metric::StorageOps
+                | Metric::Syncs
+                | Metric::OsHitRatio
         )
     }
 
@@ -123,6 +173,15 @@ impl Metric {
             Metric::Time | Metric::Cpu => "ms",
             Metric::HeapBytes | Metric::HeapPeak | Metric::ReadBytes | Metric::WriteBytes => "B",
             Metric::Allocations | Metric::StorageOps | Metric::Syncs => "count",
+            Metric::KneeCap => "B",
+            Metric::CoresUsed => "cores",
+            Metric::PoolHitRatio
+            | Metric::OsHitRatio
+            | Metric::EvictionsPerFault
+            | Metric::OffCpuShare
+            | Metric::Ipc
+            | Metric::KarpFlatt
+            | Metric::GrowthExponent => "ratio",
         }
     }
 
@@ -141,6 +200,7 @@ impl Metric {
     pub fn format(self, v: f64) -> String {
         match self {
             Metric::Time | Metric::Cpu => format!("{:.3}", self.shown(v)),
+            m if Metric::DIAGNOSIS.contains(&m) && m != Metric::KneeCap => format!("{v:.3}"),
             _ => format!("{:.1}", self.shown(v)),
         }
     }
@@ -316,6 +376,9 @@ pub struct ProcessResults {
     pub checks: BTreeMap<String, String>,
     /// The `run` header line.
     pub header: Value,
+    /// The cache diagnosis and attribution of the process
+    /// ([`crate::history::diagnosis`]).
+    pub diagnosis: Value,
 }
 
 impl ProcessResults {
@@ -347,6 +410,7 @@ impl ProcessResults {
         if out.header.is_null() {
             return Err("the results file has no run line".to_owned());
         }
+        out.diagnosis = crate::history::diagnosis(lines);
         Ok(out)
     }
 

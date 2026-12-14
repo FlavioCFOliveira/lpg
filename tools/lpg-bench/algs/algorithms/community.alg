@@ -60,7 +60,7 @@ BulkImport
 CreateIndex(range, node, N, id)
 OpenSession
 # write: synthetic 8-dimensional vector n.v on every :N (fixed-constant hash of n.id, values in [0, 1))
-{ "set-vectors-N" GqlWrite(gql=MATCH (n:N) SET n.v = [MOD(n.id * 7919 + 1, 1000003) / 1000003.0, MOD(n.id * 104729 + 2, 1000003) / 1000003.0, MOD(n.id * 1299709 + 3, 1000003) / 1000003.0, MOD(n.id * 15485863 + 4, 1000003) / 1000003.0, MOD(n.id * 179424673 + 5, 1000003) / 1000003.0, MOD(n.id * 2147483647 + 6, 1000003) / 1000003.0, MOD(n.id * 32452843 + 7, 1000003) / 1000003.0, MOD(n.id * 49979687 + 8, 1000003) / 1000003.0]) }
+{ "set-vectors-N" GqlWrite(gql=MATCH (n:N) SET n.v = [((n.id * 7919 + 1) - (n.id * 7919 + 1) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 104729 + 2) - (n.id * 104729 + 2) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 1299709 + 3) - (n.id * 1299709 + 3) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 15485863 + 4) - (n.id * 15485863 + 4) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 179424673 + 5) - (n.id * 179424673 + 5) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 2147483647 + 6) - (n.id * 2147483647 + 6) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 32452843 + 7) - (n.id * 32452843 + 7) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 49979687 + 8) - (n.id * 49979687 + 8) / 1000003 * 1000003) / 1000003.0e0]) }
 { "ConcRounds-vectors"
     { "080-kmeans" Algorithm(080, nodeLabels=N, nodeProperty=v, k=10) } : 3
     { "081-hdbscan" Algorithm(081, nodeLabels=N, nodeProperty=v) } : 3
@@ -82,7 +82,7 @@ SetProp(synthetic.edges, m:1000:2000:4000:8000)
     CreateIndex(range, node, N, id)
     OpenSession
     # write: synthetic 8-dimensional vector n.v on every :N (fixed-constant hash of n.id, values in [0, 1))
-    { "set-vectors-N" GqlWrite(gql=MATCH (n:N) SET n.v = [MOD(n.id * 7919 + 1, 1000003) / 1000003.0, MOD(n.id * 104729 + 2, 1000003) / 1000003.0, MOD(n.id * 1299709 + 3, 1000003) / 1000003.0, MOD(n.id * 15485863 + 4, 1000003) / 1000003.0, MOD(n.id * 179424673 + 5, 1000003) / 1000003.0, MOD(n.id * 2147483647 + 6, 1000003) / 1000003.0, MOD(n.id * 32452843 + 7, 1000003) / 1000003.0, MOD(n.id * 49979687 + 8, 1000003) / 1000003.0]) }
+    { "set-vectors-N" GqlWrite(gql=MATCH (n:N) SET n.v = [((n.id * 7919 + 1) - (n.id * 7919 + 1) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 104729 + 2) - (n.id * 104729 + 2) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 1299709 + 3) - (n.id * 1299709 + 3) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 15485863 + 4) - (n.id * 15485863 + 4) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 179424673 + 5) - (n.id * 179424673 + 5) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 2147483647 + 6) - (n.id * 2147483647 + 6) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 32452843 + 7) - (n.id * 32452843 + 7) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 49979687 + 8) - (n.id * 49979687 + 8) / 1000003 * 1000003) / 1000003.0e0]) }
     { "081-hdbscan-sweep" Algorithm(081, concurrency=4, nodeLabels=N, nodeProperty=v) } : 2
     CloseSession
     CloseDatabase

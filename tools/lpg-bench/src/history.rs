@@ -51,8 +51,122 @@ pub const STAT_RUNS: &str = "mean of the runs in one process";
 /// The statistic of a `compare` record.
 pub const STAT_PROCESSES: &str = "mean of the per-process medians";
 
-const NOT_RECORDED: &str = "cache diagnosis (#192) and hot spot attribution (#193) figures: \
-                            not implemented yet, so not recorded";
+/// The cache diagnosis (rmp #192) and hot spot attribution (rmp #193) of a
+/// run, from its results file's `cache`, `cache_sweep` and `attribution`
+/// lines: per task its verdict with the rule and figures, the hit ratios,
+/// the panel figures (cores used, off-CPU share, IPC, Karp–Flatt fraction,
+/// growth exponent with the stated complexity), the knee of each sweep,
+/// and the opportunity list. An absent section is stated, not invented.
+#[must_use]
+pub fn diagnosis(lines: &[Value]) -> Value {
+    let find = |t: &str| lines.iter().find(|l| l["type"] == t);
+    let cache = find("cache").map_or_else(
+        || json!({ "unavailable": "the results file has no cache diagnosis" }),
+        |c| json!({ "thresholds": c["thresholds"], "tasks": c["tasks"], "unavailable": c.get("unavailable") }),
+    );
+    let sweeps: Vec<Value> = lines
+        .iter()
+        .filter(|l| l["type"] == "cache_sweep")
+        .map(|l| json!({ "task": l["task"], "knee_cap": l["knee_cap"], "knee": l["knee"], "points": l["points"] }))
+        .collect();
+    let attribution = find("attribution").map_or_else(
+        || json!({ "unavailable": "the results file has no attribution" }),
+        |a| {
+            let tasks: Vec<Value> = a["tasks"]
+                .as_array()
+                .map(|v| {
+                    v.iter()
+                        .map(|t| {
+                            json!({
+                                "task": t["task"], "cores_used": t["cores_used"],
+                                "off_cpu_share": t["off_cpu_share"], "vcsw": t["vcsw"],
+                                "ipc": t["ipc"], "per_record": t["per_record"],
+                                "scaling": t["scaling"], "growth": t["growth"],
+                                "cache": t["cache"], "phases": t["phases"],
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let opportunities: Vec<Value> = a["opportunities"]
+                .as_array()
+                .map(|v| {
+                    v.iter()
+                        .map(|o| json!({ "rank": o["rank"], "task": o["task"], "cost_ns": o["cost_ns"], "facts": o["facts"] }))
+                        .collect()
+                })
+                .unwrap_or_default();
+            json!({ "tasks": tasks, "named_growth": a["named_growth"], "opportunities": opportunities })
+        },
+    );
+    json!({ "cache": cache, "cache_sweeps": sweeps, "attribution": attribution })
+}
+
+/// Adds the diagnosis figures of `diag` ([`diagnosis`]) to the per-task
+/// metrics of a record (`tasks`), one value each (`n` 1, no deviation),
+/// so that `history --metric <name>` trends them ([`Metric::DIAGNOSIS`]).
+/// A task absent from `tasks` (a sequence, a task without completed runs)
+/// gets an entry of its own.
+fn merge_diagnosis(tasks: &mut Value, diag: &Value) {
+    let Some(map) = tasks.as_object_mut() else {
+        return;
+    };
+    let mut put = |task: &str, m: Metric, v: Option<f64>| {
+        let Some(v) = v.filter(|x| x.is_finite()) else {
+            return;
+        };
+        let e = map
+            .entry(task.to_owned())
+            .or_insert_with(|| json!({ "failed": 0, "shared": false, "metrics": {} }));
+        e["metrics"][m.name()] = json!({ "mean": v, "sd": null, "n": 1, "cv_pct": null });
+    };
+    for t in diag["cache"]["tasks"].as_array().into_iter().flatten() {
+        let name = t["task"].as_str().unwrap_or_default();
+        put(name, Metric::PoolHitRatio, t["pool_hit_ratio"].as_f64());
+        put(name, Metric::OsHitRatio, t["os_hit_ratio"].as_f64());
+        put(
+            name,
+            Metric::EvictionsPerFault,
+            t["evictions_per_fault"].as_f64(),
+        );
+    }
+    for sw in diag["cache_sweeps"].as_array().into_iter().flatten() {
+        #[allow(clippy::cast_precision_loss)]
+        let knee = sw["knee_cap"].as_u64().map(|k| k as f64);
+        put(
+            &format!("CacheSweep({})", sw["task"].as_str().unwrap_or_default()),
+            Metric::KneeCap,
+            knee,
+        );
+    }
+    for t in diag["attribution"]["tasks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let name = t["task"].as_str().unwrap_or_default();
+        put(name, Metric::CoresUsed, t["cores_used"].as_f64());
+        put(name, Metric::OffCpuShare, t["off_cpu_share"].as_f64());
+        put(name, Metric::Ipc, t["ipc"].as_f64());
+        let kf = t["scaling"]
+            .as_array()
+            .and_then(|v| {
+                v.iter().max_by(|a, b| {
+                    a["p"]
+                        .as_f64()
+                        .unwrap_or(0.0)
+                        .total_cmp(&b["p"].as_f64().unwrap_or(0.0))
+                })
+            })
+            .and_then(|x| x["karp_flatt"].as_f64());
+        put(name, Metric::KarpFlatt, kf);
+        put(
+            name,
+            Metric::GrowthExponent,
+            t["growth"]["time"]["slope"].as_f64(),
+        );
+    }
+}
 
 /// The identity of a `.alg` text: `murmur3:` and the 64-bit hash of
 /// [`crate::seeds::murmur3`] in hexadecimal (an identity, not a security
@@ -161,7 +275,6 @@ fn base_record(
         "fingerprint": environment,
         "env_key": env_key(environment),
         "warnings": environment["warnings"],
-        "not_recorded": NOT_RECORDED,
     })
 }
 
@@ -187,7 +300,11 @@ pub fn run_record(lines: &[Value]) -> Result<Value, String> {
     match end.and_then(|e| e["outcome"].as_str()) {
         Some("completed") => {
             r["outcome"] = json!("completed");
-            r["tasks"] = run_tasks(&p);
+            let mut tasks = run_tasks(&p);
+            let diag = diagnosis(lines);
+            merge_diagnosis(&mut tasks, &diag);
+            r["tasks"] = tasks;
+            r["diagnosis"] = diag;
         }
         _ => {
             // No figure of a failed run (Reporting honesty, rule 5).
@@ -245,7 +362,19 @@ pub fn compare_records(o: &Outcome) -> Vec<Value> {
         rec["side"] = json!(c.name);
         rec["build"] = c.build.clone();
         rec["outcome"] = json!("completed");
-        rec["tasks"] = Value::Object(tasks);
+        // The diagnosis of a competitor is that of its last process
+        // iteration: one process's figures, not an aggregate.
+        let diag = o.diagnosis[i].clone();
+        let mut tasks = Value::Object(tasks);
+        if !diag.is_null() {
+            merge_diagnosis(&mut tasks, &diag);
+        }
+        rec["tasks"] = tasks;
+        rec["diagnosis"] = if diag.is_null() {
+            json!({ "unavailable": "no process iteration completed" })
+        } else {
+            json!({ "of": "the last process iteration of this competitor", "figures": diag })
+        };
         rec["comparison_dir"] = json!(o.dir.display().to_string());
         out.push(rec);
     }

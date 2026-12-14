@@ -671,8 +671,14 @@ pub fn parse(text: &str, first_line: usize) -> Result<Node, AlgError> {
                 colon_ok = false;
             }
             Tok::Char('&') => {
+                // Errors name the line of the `&` itself, not of the token
+                // read ahead for its priority.
+                let at = |message: &str| AlgError {
+                    line,
+                    message: message.to_owned(),
+                };
                 if stack.last().expect("root").seq.parallel {
-                    return Err(t.error(
+                    return Err(at(
                         "background tasks (`&`) are allowed only within a serial sequence",
                     ));
                 }
@@ -692,7 +698,7 @@ pub fn parse(text: &str, first_line: usize) -> Result<Node, AlgError> {
                     None => 0,
                 };
                 if !have_prev {
-                    return Err(t.error("`&` was unexpected: no task before it"));
+                    return Err(at("`&` was unexpected: no task before it"));
                 }
                 let prev = stack
                     .last_mut()
@@ -700,10 +706,10 @@ pub fn parse(text: &str, first_line: usize) -> Result<Node, AlgError> {
                     .seq
                     .children
                     .last_mut()
-                    .ok_or_else(|| t.error("`&` was unexpected: no task before it"))?;
+                    .ok_or_else(|| at("`&` was unexpected: no task before it"))?;
                 let bg = prev.background_mut();
                 if bg.is_some() {
-                    return Err(t.error("double `&` was unexpected"));
+                    return Err(at("double `&` was unexpected"));
                 }
                 *bg = Some(pri);
             }

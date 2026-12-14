@@ -53,12 +53,12 @@ tasks.file=link-prediction.tasks
 tasks.per.category=20
 task.repeat.count=5
 source.forever=true
-tasks.sample.AdamicAdar=MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a AS a, b AS b ORDER BY a.id, b.id LIMIT 200
-tasks.sample.CommonNeighbors=MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a AS a, b AS b ORDER BY a.id, b.id LIMIT 200
-tasks.sample.PreferentialAttachment=MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a AS a, b AS b ORDER BY a.id, b.id LIMIT 200
-tasks.sample.ResourceAllocation=MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a AS a, b AS b ORDER BY a.id, b.id LIMIT 200
-tasks.sample.SameCommunity=MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a AS a, b AS b ORDER BY a.id, b.id LIMIT 200
-tasks.sample.TotalNeighbors=MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a AS a, b AS b ORDER BY a.id, b.id LIMIT 200
+tasks.sample.AdamicAdar=MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a AS a, b AS b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 200
+tasks.sample.CommonNeighbors=MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a AS a, b AS b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 200
+tasks.sample.PreferentialAttachment=MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a AS a, b AS b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 200
+tasks.sample.ResourceAllocation=MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a AS a, b AS b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 200
+tasks.sample.SameCommunity=MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a AS a, b AS b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 200
+tasks.sample.TotalNeighbors=MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a AS a, b AS b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 200
 
 # --- Size rounds: ALG-105 (up to O(n^2) pairs) on random-walk subgraphs of SNB KNOWS.
 SetProp(graph.source, snb:quick:subgraph(n=sizes.knows, seed=1, types=KNOWS))
@@ -97,17 +97,17 @@ OpenSession
 # write: Louvain's write mode stores n.community on Person for gds.linkprediction.sameCommunity (ALG-116).
 { "061-louvain-write-community" Algorithm(061, concurrency=4, nodeLabels=Person, relationshipTypes=KNOWS, routine=gds.louvain.write, writeProperty=community) } : 1
 # ALG-112 to 117 as Algorithm tasks (Session::run_algorithm): one KNOWS edge (PA -> PB); config relationshipQuery KNOWS, and all types.
-{ "112-adamic-adar-knows" Algorithm(112, node1=gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = VALUE {MATCH (p:Person)-[:KNOWS]->(:Person) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1, config={relationshipQuery: 'KNOWS'}) } : 20
-{ "112-adamic-adar-all-types" Algorithm(112, node1=gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = VALUE {MATCH (p:Person)-[:KNOWS]->(:Person) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1) } : 20
-{ "113-common-neighbours-knows" Algorithm(113, node1=gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = VALUE {MATCH (p:Person)-[:KNOWS]->(:Person) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1, config={relationshipQuery: 'KNOWS'}) } : 20
-{ "113-common-neighbours-all-types" Algorithm(113, node1=gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = VALUE {MATCH (p:Person)-[:KNOWS]->(:Person) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1) } : 20
-{ "114-preferential-attachment-knows" Algorithm(114, node1=gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = VALUE {MATCH (p:Person)-[:KNOWS]->(:Person) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1, config={relationshipQuery: 'KNOWS'}) } : 20
-{ "114-preferential-attachment-all-types" Algorithm(114, node1=gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = VALUE {MATCH (p:Person)-[:KNOWS]->(:Person) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1) } : 20
-{ "115-resource-allocation-knows" Algorithm(115, node1=gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = VALUE {MATCH (p:Person)-[:KNOWS]->(:Person) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1, config={relationshipQuery: 'KNOWS'}) } : 20
-{ "115-resource-allocation-all-types" Algorithm(115, node1=gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = VALUE {MATCH (p:Person)-[:KNOWS]->(:Person) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1) } : 20
-{ "117-total-neighbours-knows" Algorithm(117, node1=gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = VALUE {MATCH (p:Person)-[:KNOWS]->(:Person) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1, config={relationshipQuery: 'KNOWS'}) } : 20
-{ "117-total-neighbours-all-types" Algorithm(117, node1=gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = VALUE {MATCH (p:Person)-[:KNOWS]->(:Person) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1) } : 20
-{ "116-same-community" Algorithm(116, node1=gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a ORDER BY a.id LIMIT 1, node2=gql:MATCH (a:Person)-[:KNOWS]->(b:Person) WHERE a.id = VALUE {MATCH (p:Person)-[:KNOWS]->(:Person) RETURN MIN(p.id)} RETURN b ORDER BY b.id LIMIT 1, communityProperty=community) } : 20
+{ "112-adamic-adar-knows" Algorithm(112, node1="gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a, a.id AS k ORDER BY k LIMIT 1", node2="gql:MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1", config={relationshipQuery: 'KNOWS'}) } : 20
+{ "112-adamic-adar-all-types" Algorithm(112, node1="gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a, a.id AS k ORDER BY k LIMIT 1", node2="gql:MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1") } : 20
+{ "113-common-neighbours-knows" Algorithm(113, node1="gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a, a.id AS k ORDER BY k LIMIT 1", node2="gql:MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1", config={relationshipQuery: 'KNOWS'}) } : 20
+{ "113-common-neighbours-all-types" Algorithm(113, node1="gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a, a.id AS k ORDER BY k LIMIT 1", node2="gql:MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1") } : 20
+{ "114-preferential-attachment-knows" Algorithm(114, node1="gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a, a.id AS k ORDER BY k LIMIT 1", node2="gql:MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1", config={relationshipQuery: 'KNOWS'}) } : 20
+{ "114-preferential-attachment-all-types" Algorithm(114, node1="gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a, a.id AS k ORDER BY k LIMIT 1", node2="gql:MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1") } : 20
+{ "115-resource-allocation-knows" Algorithm(115, node1="gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a, a.id AS k ORDER BY k LIMIT 1", node2="gql:MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1", config={relationshipQuery: 'KNOWS'}) } : 20
+{ "115-resource-allocation-all-types" Algorithm(115, node1="gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a, a.id AS k ORDER BY k LIMIT 1", node2="gql:MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1") } : 20
+{ "117-total-neighbours-knows" Algorithm(117, node1="gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a, a.id AS k ORDER BY k LIMIT 1", node2="gql:MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1", config={relationshipQuery: 'KNOWS'}) } : 20
+{ "117-total-neighbours-all-types" Algorithm(117, node1="gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a, a.id AS k ORDER BY k LIMIT 1", node2="gql:MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1") } : 20
+{ "116-same-community" Algorithm(116, node1="gql:MATCH (a:Person)-[:KNOWS]->(:Person) RETURN a, a.id AS k ORDER BY k LIMIT 1", node2="gql:MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1", communityProperty=community) } : 20
 # ALG-112 to 117 through GQL CALL (link-prediction.tasks): the per-call distribution over 20 sampled KNOWS pairs per function x 5 repetitions (all types).
 { "112-117-link-prediction" QueryAll } : 600
 

@@ -53,12 +53,12 @@ tasks.file=similarity.tasks
 tasks.per.category=50
 task.repeat.count=5
 source.forever=true
-tasks.sample.Cosine=MATCH (a:N)-[:T0]->(b:N) RETURN a.v AS v1, b.v AS v2 ORDER BY a.id, b.id LIMIT 200
-tasks.sample.Pearson=MATCH (a:N)-[:T0]->(b:N) RETURN a.v AS v1, b.v AS v2 ORDER BY a.id, b.id LIMIT 200
-tasks.sample.Euclidean=MATCH (a:N)-[:T0]->(b:N) RETURN a.v AS v1, b.v AS v2 ORDER BY a.id, b.id LIMIT 200
-tasks.sample.EuclideanDistance=MATCH (a:N)-[:T0]->(b:N) RETURN a.v AS v1, b.v AS v2 ORDER BY a.id, b.id LIMIT 200
-tasks.sample.Jaccard=MATCH (a:N)-[:T0]->(b:N) RETURN a.v AS v1, b.v AS v2 ORDER BY a.id, b.id LIMIT 200
-tasks.sample.Overlap=MATCH (a:N)-[:T0]->(b:N) RETURN a.v AS v1, b.v AS v2 ORDER BY a.id, b.id LIMIT 200
+tasks.sample.Cosine=MATCH (a:N)-[:T0]->(b:N) RETURN a.v AS v1, b.v AS v2, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 200
+tasks.sample.Pearson=MATCH (a:N)-[:T0]->(b:N) RETURN a.v AS v1, b.v AS v2, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 200
+tasks.sample.Euclidean=MATCH (a:N)-[:T0]->(b:N) RETURN a.v AS v1, b.v AS v2, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 200
+tasks.sample.EuclideanDistance=MATCH (a:N)-[:T0]->(b:N) RETURN a.v AS v1, b.v AS v2, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 200
+tasks.sample.Jaccard=MATCH (a:N)-[:T0]->(b:N) RETURN a.v AS v1, b.v AS v2, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 200
+tasks.sample.Overlap=MATCH (a:N)-[:T0]->(b:N) RETURN a.v AS v1, b.v AS v2, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 200
 
 # --- Fixed synthetic graph (n 40 000, m 160 000) with synthetic 8-dimensional vectors n.v: ALG-106 over concurrency, ALG-107 through GQL.
 SetProp(graph.source, synthetic)
@@ -70,7 +70,7 @@ BulkImport
 CreateIndex(range, node, N, id)
 OpenSession
 # write: synthetic 8-dimensional vector n.v on every :N (fixed-constant hash of n.id, values in [0, 1))
-{ "set-vectors-N" GqlWrite(gql=MATCH (n:N) SET n.v = [MOD(n.id * 7919 + 1, 1000003) / 1000003.0, MOD(n.id * 104729 + 2, 1000003) / 1000003.0, MOD(n.id * 1299709 + 3, 1000003) / 1000003.0, MOD(n.id * 15485863 + 4, 1000003) / 1000003.0, MOD(n.id * 179424673 + 5, 1000003) / 1000003.0, MOD(n.id * 2147483647 + 6, 1000003) / 1000003.0, MOD(n.id * 32452843 + 7, 1000003) / 1000003.0, MOD(n.id * 49979687 + 8, 1000003) / 1000003.0]) }
+{ "set-vectors-N" GqlWrite(gql=MATCH (n:N) SET n.v = [((n.id * 7919 + 1) - (n.id * 7919 + 1) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 104729 + 2) - (n.id * 104729 + 2) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 1299709 + 3) - (n.id * 1299709 + 3) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 15485863 + 4) - (n.id * 15485863 + 4) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 179424673 + 5) - (n.id * 179424673 + 5) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 2147483647 + 6) - (n.id * 2147483647 + 6) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 32452843 + 7) - (n.id * 32452843 + 7) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 49979687 + 8) - (n.id * 49979687 + 8) / 1000003 * 1000003) / 1000003.0e0]) }
 { "ConcRounds-knn"
     { "106-knn" Algorithm(106, nodeLabels=N, nodeProperties=v, topK=10) } : 3
     NewRound
@@ -83,12 +83,12 @@ OpenSession
 { "106-knn-jaccard" Algorithm(106, concurrency=4, nodeLabels=N, nodeProperties={v: 'JACCARD'}, topK=10) } : 2
 { "106-knn-overlap" Algorithm(106, concurrency=4, nodeLabels=N, nodeProperties={v: 'OVERLAP'}, topK=10) } : 2
 # ALG-107 as Algorithm tasks (Session::run_algorithm): the vectors of one T0 edge (V1, V2).
-{ "107-cosine" Algorithm(107, routine=gds.similarity.cosine, vector1=gql:MATCH (a:N)-[:T0]->(:N) RETURN a.v ORDER BY a.id LIMIT 1, vector2=gql:MATCH (a:N)-[:T0]->(b:N) WHERE a.id = VALUE {MATCH (p:N)-[:T0]->(:N) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1) } : 50
-{ "107-pearson" Algorithm(107, routine=gds.similarity.pearson, vector1=gql:MATCH (a:N)-[:T0]->(:N) RETURN a.v ORDER BY a.id LIMIT 1, vector2=gql:MATCH (a:N)-[:T0]->(b:N) WHERE a.id = VALUE {MATCH (p:N)-[:T0]->(:N) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1) } : 50
-{ "107-euclidean" Algorithm(107, routine=gds.similarity.euclidean, vector1=gql:MATCH (a:N)-[:T0]->(:N) RETURN a.v ORDER BY a.id LIMIT 1, vector2=gql:MATCH (a:N)-[:T0]->(b:N) WHERE a.id = VALUE {MATCH (p:N)-[:T0]->(:N) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1) } : 50
-{ "107-euclideanDistance" Algorithm(107, routine=gds.similarity.euclideanDistance, vector1=gql:MATCH (a:N)-[:T0]->(:N) RETURN a.v ORDER BY a.id LIMIT 1, vector2=gql:MATCH (a:N)-[:T0]->(b:N) WHERE a.id = VALUE {MATCH (p:N)-[:T0]->(:N) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1) } : 50
-{ "107-jaccard" Algorithm(107, routine=gds.similarity.jaccard, vector1=gql:MATCH (a:N)-[:T0]->(:N) RETURN a.v ORDER BY a.id LIMIT 1, vector2=gql:MATCH (a:N)-[:T0]->(b:N) WHERE a.id = VALUE {MATCH (p:N)-[:T0]->(:N) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1) } : 50
-{ "107-overlap" Algorithm(107, routine=gds.similarity.overlap, vector1=gql:MATCH (a:N)-[:T0]->(:N) RETURN a.v ORDER BY a.id LIMIT 1, vector2=gql:MATCH (a:N)-[:T0]->(b:N) WHERE a.id = VALUE {MATCH (p:N)-[:T0]->(:N) RETURN MIN(p.id)} RETURN b.v ORDER BY b.id LIMIT 1) } : 50
+{ "107-cosine" Algorithm(107, routine=gds.similarity.cosine, vector1="gql:MATCH (a:N)-[:T0]->(:N) RETURN a.v, a.id AS k ORDER BY k LIMIT 1", vector2="gql:MATCH (a:N)-[:T0]->(b:N) RETURN b.v, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1") } : 50
+{ "107-pearson" Algorithm(107, routine=gds.similarity.pearson, vector1="gql:MATCH (a:N)-[:T0]->(:N) RETURN a.v, a.id AS k ORDER BY k LIMIT 1", vector2="gql:MATCH (a:N)-[:T0]->(b:N) RETURN b.v, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1") } : 50
+{ "107-euclidean" Algorithm(107, routine=gds.similarity.euclidean, vector1="gql:MATCH (a:N)-[:T0]->(:N) RETURN a.v, a.id AS k ORDER BY k LIMIT 1", vector2="gql:MATCH (a:N)-[:T0]->(b:N) RETURN b.v, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1") } : 50
+{ "107-euclideanDistance" Algorithm(107, routine=gds.similarity.euclideanDistance, vector1="gql:MATCH (a:N)-[:T0]->(:N) RETURN a.v, a.id AS k ORDER BY k LIMIT 1", vector2="gql:MATCH (a:N)-[:T0]->(b:N) RETURN b.v, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1") } : 50
+{ "107-jaccard" Algorithm(107, routine=gds.similarity.jaccard, vector1="gql:MATCH (a:N)-[:T0]->(:N) RETURN a.v, a.id AS k ORDER BY k LIMIT 1", vector2="gql:MATCH (a:N)-[:T0]->(b:N) RETURN b.v, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1") } : 50
+{ "107-overlap" Algorithm(107, routine=gds.similarity.overlap, vector1="gql:MATCH (a:N)-[:T0]->(:N) RETURN a.v, a.id AS k ORDER BY k LIMIT 1", vector2="gql:MATCH (a:N)-[:T0]->(b:N) RETURN b.v, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 1") } : 50
 # ALG-107 through GQL CALL (similarity.tasks): the per-call distribution over 50 sampled vector pairs per function x 5 repetitions.
 { "107-vector-functions" QueryAll } : 1500
 CloseSession
@@ -105,7 +105,7 @@ SetProp(synthetic.edges, m:20000:40000:80000:160000)
     CreateIndex(range, node, N, id)
     OpenSession
     # write: synthetic 8-dimensional vector n.v on every :N (fixed-constant hash of n.id, values in [0, 1))
-    { "set-vectors-N" GqlWrite(gql=MATCH (n:N) SET n.v = [MOD(n.id * 7919 + 1, 1000003) / 1000003.0, MOD(n.id * 104729 + 2, 1000003) / 1000003.0, MOD(n.id * 1299709 + 3, 1000003) / 1000003.0, MOD(n.id * 15485863 + 4, 1000003) / 1000003.0, MOD(n.id * 179424673 + 5, 1000003) / 1000003.0, MOD(n.id * 2147483647 + 6, 1000003) / 1000003.0, MOD(n.id * 32452843 + 7, 1000003) / 1000003.0, MOD(n.id * 49979687 + 8, 1000003) / 1000003.0]) }
+    { "set-vectors-N" GqlWrite(gql=MATCH (n:N) SET n.v = [((n.id * 7919 + 1) - (n.id * 7919 + 1) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 104729 + 2) - (n.id * 104729 + 2) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 1299709 + 3) - (n.id * 1299709 + 3) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 15485863 + 4) - (n.id * 15485863 + 4) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 179424673 + 5) - (n.id * 179424673 + 5) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 2147483647 + 6) - (n.id * 2147483647 + 6) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 32452843 + 7) - (n.id * 32452843 + 7) / 1000003 * 1000003) / 1000003.0e0, ((n.id * 49979687 + 8) - (n.id * 49979687 + 8) / 1000003 * 1000003) / 1000003.0e0]) }
     { "106-knn-sweep" Algorithm(106, concurrency=4, nodeLabels=N, nodeProperties=v, topK=10) } : 2
     CloseSession
     CloseDatabase

@@ -60,8 +60,8 @@ SetProp(sizes.kgs, n_kgs:2000:4000:8000:16000)
     BulkImport
     CreateIndex(range, node, V, id)
     OpenSession
-    { "155-max-flow-sweep" Algorithm(155, concurrency=4, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, sourceNodes=gql:MATCH (n:V {id: 239044}) RETURN n, targetNodes=gql:MATCH (n:V) RETURN n ORDER BY n.id DESC LIMIT 1, capacityProperty=weight) } : 2
-    { "157-min-cost-flow-sweep" Algorithm(157, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, sourceNodes=gql:MATCH (n:V {id: 239044}) RETURN n, targetNodes=gql:MATCH (n:V) RETURN n ORDER BY n.id DESC LIMIT 1, capacityProperty=weight, costProperty=weight) } : 2
+    { "155-max-flow-sweep" Algorithm(155, concurrency=4, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, sourceNodes=gql:MATCH (n:V {id: 239044}) RETURN n, targetNodes="gql:MATCH (n:V) RETURN n, n.id AS k ORDER BY k DESC LIMIT 1", capacityProperty=weight) } : 2
+    { "157-min-cost-flow-sweep" Algorithm(157, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, sourceNodes=gql:MATCH (n:V {id: 239044}) RETURN n, targetNodes="gql:MATCH (n:V) RETURN n, n.id AS k ORDER BY k DESC LIMIT 1", capacityProperty=weight, costProperty=weight) } : 2
     CloseSession
     CloseDatabase
     NewRound
@@ -78,10 +78,10 @@ CreateIndex(range, node, TagClass, id)
 CreateIndex(range, node, Tag, id)
 OpenSession
 { "ConcRounds-snb"
-    { "155-max-flow" Algorithm(155, nodeLabels=Person, relationshipTypes=KNOWS, sourceNodes=gql:MATCH (p:Person) RETURN p ORDER BY p.id LIMIT 1, targetNodes=gql:MATCH (p:Person) RETURN p ORDER BY p.id DESC LIMIT 1, capacityProperty=creationDate) } : 3
+    { "155-max-flow" Algorithm(155, nodeLabels=Person, relationshipTypes=KNOWS, sourceNodes="gql:MATCH (p:Person) RETURN p, p.id AS k ORDER BY k LIMIT 1", targetNodes="gql:MATCH (p:Person) RETURN p, p.id AS k ORDER BY k DESC LIMIT 1", capacityProperty=creationDate) } : 3
     NewRound
 } : 5
-{ "155-max-flow-phases" AlgorithmPhases(155, computes=3, concurrency=4, nodeLabels=Person, relationshipTypes=KNOWS, sourceNodes=gql:MATCH (p:Person) RETURN p ORDER BY p.id LIMIT 1, targetNodes=gql:MATCH (p:Person) RETURN p ORDER BY p.id DESC LIMIT 1, capacityProperty=creationDate) }
+{ "155-max-flow-phases" AlgorithmPhases(155, computes=3, concurrency=4, nodeLabels=Person, relationshipTypes=KNOWS, sourceNodes="gql:MATCH (p:Person) RETURN p, p.id AS k ORDER BY k LIMIT 1", targetNodes="gql:MATCH (p:Person) RETURN p, p.id AS k ORDER BY k DESC LIMIT 1", capacityProperty=creationDate) }
 CloseSession
 CloseDatabase
 

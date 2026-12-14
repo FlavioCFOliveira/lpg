@@ -17,6 +17,7 @@
 //! | `pool.threads` | `threads` threads, each `batch` uniform fetches | `pool_threads` |
 
 use std::hint::black_box;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use lpg::bench::engine::Engine;
 use lpg::bench::pool::{DEFAULT_FLOOR, FloorPool, Held, PAGE, PoolRef, cap_for, fill_tagged};
@@ -75,6 +76,10 @@ enum Owner {
 
 /// The pool of `owner`; a free function, so that the other fields of the
 /// benchmark stay free to change while the pool is borrowed.
+/// The pages the engine's create allocates before `fill_tagged` writes
+/// its tagged pages (found by `prepare`).
+static TAG_BASE: AtomicU64 = AtomicU64::new(0);
+
 fn pool_of(owner: Option<&Owner>) -> Result<PoolRef<'_>, TaskError> {
     match owner {
         Some(Owner::Engine(e)) => Ok(e.pool()),
@@ -177,9 +182,12 @@ impl PoolBench {
     }
 
     /// One fetch, checked against the page's tag.
+    /// One fetch of logical page `p` (1 ‥ pages − 1): physical page
+    /// `p + TAG_BASE`; 1 when it holds its tag.
     fn touch(pool: PoolRef<'_>, p: u64) -> Result<u64, TaskError> {
-        let tag = pool.touch(p).or_fail("fetch")?;
-        Ok(u64::from(black_box(tag) == p))
+        let phys = p + TAG_BASE.load(Ordering::Relaxed);
+        let tag = pool.touch(phys).or_fail("fetch")?;
+        Ok(u64::from(black_box(tag) == phys))
     }
 
     fn data_file(cx: &Cx<'_>) -> std::path::PathBuf {
@@ -200,6 +208,22 @@ impl Bench for PoolBench {
         )
         .or_fail("create")?;
         fill_tagged(&e, self.pages).or_fail("write the tagged pages")?;
+        // `fill_tagged` allocates its pages after those the engine's create
+        // took (its metadata), so the tagged pages start after them: found
+        // here, the checks address the tagged pages (rmp #122 FINDING; every
+        // check was off by those pages before).
+        let mut base = None;
+        for p in 1..=4096u64 {
+            if e.pool().touch(p).or_fail("fetch")? == p {
+                base = Some(p - 1);
+                break;
+            }
+        }
+        let base = base.ok_or_else(|| {
+            TaskError::Fatal("no tagged page among the first 4096 pages".to_owned())
+        })?;
+        // The same for every engine this lpg creates: a process-wide value.
+        TAG_BASE.store(base, Ordering::Relaxed);
         e.close().or_fail("close")?;
         let cap = cap_for(self.pool_pages()).or_fail("cap")?;
         if self.kind == Kind::Floor {

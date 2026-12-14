@@ -492,7 +492,13 @@ fn limited_logic(
 fn logic(node: &mut RunNode, th: &mut Thread<'_>) -> Result<Done, TaskError> {
     match node {
         RunNode::Leaf(l) => {
-            let n = l.task.do_logic(&mut ctx(th))?;
+            // The test-only plant of rmp #121 (`planted.*`): extra CPU
+            // time inside the measured interval, and a wrong result check.
+            let wrong = lpg::bench::planted::apply(&l.name);
+            crate::task::set_planted_wrong(wrong);
+            let r = l.task.do_logic(&mut ctx(th));
+            crate::task::set_planted_wrong(false);
+            let n = r?;
             Ok(Done {
                 count: if l.spec.disable_count { 0 } else { n },
                 ..Done::default()
@@ -579,7 +585,10 @@ pub(crate) fn run_and_maybe_stats(
     let s = probes.start();
     let t0 = s.t0;
     let r = limited_logic(node, th, limit);
-    let (t1, resources) = probes.end(s);
+    // The buffer pool publishes its hit and miss counters only at
+    // checkpoints; publishing them at both ends of the interval (outside
+    // the measured figures) makes them the run's own (rmp #192 FINDING).
+    let (t1, resources) = probes.end_with(s, || crate::ext::publish_pool_metrics(run));
     crate::ext::after_run(run, &th.path, pending.run_num, hook);
     let label = th.label.take();
     let started1 = run.started_workers.load(Ordering::Relaxed);

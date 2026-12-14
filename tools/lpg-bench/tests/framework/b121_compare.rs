@@ -1,0 +1,347 @@
+//! rmp #121: the competition statistics on fixed inputs (hand-computed,
+//! luceneutil's constants), the result verification, and three
+//! comparisons through `lpg-bench compare` (A/A over 10 iterations, a
+//! planted extra cost, a planted wrong result). The comparisons build
+//! lpg-bench and lpg in the `lab` profile (minutes each), so they are
+//! ignored by default: run them with
+//! `cargo nextest run --run-ignored only -E 'test(/b121/)'` inside the
+//! cargo lock (they start `cargo build`).
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
+
+use lpg_bench::competition::{
+    CheckSet, InProcess, Metric, Moments, Sample, median, significance, summarize, verify,
+};
+use serde_json::{Value, json};
+
+use crate::support::{Scratch, results_base};
+
+fn sample(name: &str, run: u64, start_ns: u64, elapsed_ns: u64) -> Sample {
+    Sample::from_json(&json!({
+        "name": name, "thread": "0", "run": run, "start_ns": start_ns,
+        "elapsed_ns": elapsed_ns, "outcome": "ok", "resources": {},
+    }))
+    .unwrap()
+}
+
+#[test]
+fn luceneutil_constants() {
+    let d = InProcess::DEFAULT;
+    assert_eq!(
+        (d.warmup_ns, d.warm_skip, d.slow_skip_pct),
+        (5_000_000_000, 3, 10.0)
+    );
+    let cfg = lpg_bench::config::Config::from_properties([]).unwrap();
+    assert_eq!(InProcess::from_config(&cfg).unwrap(), d);
+    assert_eq!(lpg_bench::competition::ALPHA, 0.05);
+    assert_eq!(median(&mut [3.0, 1.0, 2.0]), Some(2.0));
+    assert_eq!(median(&mut [4.0, 1.0, 3.0, 2.0]), Some(2.5));
+    assert_eq!(median(&mut []), None);
+    assert_eq!(lpg_bench::compare::rotation(0, 2), vec![0, 1]);
+    assert_eq!(lpg_bench::compare::rotation(1, 2), vec![1, 0]);
+    assert_ne!(
+        lpg_bench::compare::iteration_seed(7, 1),
+        lpg_bench::compare::iteration_seed(7, 2)
+    );
+}
+
+/// luceneutil `agg`: runs ending within `warmup.sec` dropped, then the
+/// first `warm.skip` runs by order, then the slowest `int(n · 10 %)`,
+/// then the median.
+#[test]
+fn in_process_selection() {
+    let p = InProcess {
+        warmup_ns: 1_000,
+        warm_skip: 3,
+        slow_skip_pct: 10.0,
+    };
+    // Run 0 ends at 500 < 1000: warmup. Runs 1-3: warm skip. Then 20 runs
+    // with elapsed 100..=119 plus one outlier 10 000: 21 kept → int(2.1)
+    // = 2 slowest dropped (10 000 and 119).
+    let mut v = vec![sample("T", 0, 0, 500)];
+    let mut t = 2_000;
+    for i in 1..=3u64 {
+        v.push(sample("T", i, t, 1));
+        t += 10;
+    }
+    for (k, e) in (100..=119u64).chain([10_000]).enumerate() {
+        v.push(sample("T", 4 + k as u64, t, e));
+        t += 20_000;
+    }
+    let s = summarize(&v, &p);
+    let tv = &s.tasks["T"];
+    assert_eq!((tv.runs, tv.kept), (25, 19));
+    assert_eq!(
+        (
+            tv.dropped.warmup,
+            tv.dropped.warm_skip,
+            tv.dropped.slow_skip
+        ),
+        (1, 3, 2)
+    );
+    // Kept: 100..=118 → median 109.
+    assert_eq!(tv.values[&Metric::Time], Ok(109.0));
+}
+
+/// The significance test on fixed inputs, by hand: b = 10, 12, 14 and
+/// c = 13, 15, 17 (means 12 and 15, sd 2 and 2); pooled sd = 2;
+/// t = 3 / (2 · √(2/3)) = 1.8371173…; p = 1 − erf(t/√2) = 0.0661925…;
+/// pct = +25 %; range (13 − 14)/14 = −7.142857 % to (17 − 10)/10 = +70 %.
+#[test]
+fn significance_by_hand() {
+    let b = Moments::of(&[10.0, 12.0, 14.0]).unwrap();
+    let c = Moments::of(&[13.0, 15.0, 17.0]).unwrap();
+    assert_eq!((b.mean, b.sd, b.n), (12.0, Some(2.0), 3));
+    let r = significance(&b, &c);
+    assert_eq!(r.pooled_sd, Some(2.0));
+    assert!(
+        (r.t.unwrap() - 1.837_117_307_087_383_6).abs() < 1e-12,
+        "{:?}",
+        r.t
+    );
+    assert!((r.p - 0.066_192_579_722_193_39).abs() < 1e-9, "{}", r.p);
+    assert!(!r.significant, "p > 0.05");
+    assert!((r.pct.unwrap() - 25.0).abs() < 1e-12);
+    assert!((r.range_low.unwrap() + 100.0 / 14.0).abs() < 1e-12);
+    assert!((r.range_high.unwrap() - 70.0).abs() < 1e-12);
+    assert_eq!(r.verdict(), "no significant difference");
+    // 10 samples a side, 3 sd apart: significant, a regression.
+    let b = Moments::of(&[
+        100.0, 101.0, 99.0, 100.0, 102.0, 98.0, 100.0, 101.0, 99.0, 100.0,
+    ])
+    .unwrap();
+    let c = Moments::of(&[
+        110.0, 111.0, 109.0, 110.0, 112.0, 108.0, 110.0, 111.0, 109.0, 110.0,
+    ])
+    .unwrap();
+    let r = significance(&b, &c);
+    assert!(r.significant && r.p <= 0.05, "{r:?}");
+    assert_eq!(r.verdict(), "REGRESSION (higher cost)");
+    // luceneutil: p = 1, not tested, when both sd are 0 or counts differ.
+    let z = Moments::of(&[5.0, 5.0]).unwrap();
+    let r = significance(&z, &z);
+    assert_eq!((r.p, r.significant), (1.0, false));
+    assert!(
+        r.verdict()
+            .starts_with("not tested: both standard deviations are 0")
+    );
+    let r = significance(
+        &Moments::of(&[1.0, 2.0]).unwrap(),
+        &Moments::of(&[1.0, 2.0, 3.0]).unwrap(),
+    );
+    assert!(r.verdict().contains("sample counts differ (2 vs 3)"));
+}
+
+#[test]
+fn verification_names_the_key_and_both_values() {
+    let set = |side: &str, i: usize, v: &str| CheckSet {
+        side: side.into(),
+        iteration: i,
+        checks: BTreeMap::from([("QueryAll | A | q | data v1".to_owned(), v.to_owned())]),
+    };
+    let ok = verify(&[set("baseline", 1, "x"), set("candidate", 1, "x")]).unwrap();
+    assert_eq!((ok.processes, ok.verified), (2, 1));
+    let e = verify(&[set("baseline", 1, "x"), set("candidate", 1, "y")]).unwrap_err();
+    assert!(
+        e.contains("QueryAll | A | q | data v1")
+            && e.contains("baseline iteration 1: x")
+            && e.contains("candidate iteration 1: y"),
+        "{e}"
+    );
+}
+
+// ------------------------------------------------------------ comparisons
+
+const ALG: &str = "graph.source=synthetic\nsynthetic.nodes=2000\nsynthetic.edges=4000\nsynthetic.types=2\n\
+synthetic.skew=1.0\nbatch.size=5000\nmemory.cap=64M\nlog.step=0\nwarmup.sec=0\ntask.repeat.count=20\n\
+print.props=false\n\
+ResetSystemErase\nCreateDatabase\nBulkImport\nGraphDigest\n{ \"Waits\" Wait(0.002) } : 20\n{ \"Counts\" Warm } : 5\nCloseDatabase\n";
+
+struct Compared {
+    ok: bool,
+    out: String,
+    report: Option<Value>,
+}
+
+fn compare(name: &str, iterations: usize, sets: &[&str]) -> Compared {
+    let work = Scratch::ram(&format!("b121-{name}"));
+    let results = Scratch::results(&format!("b121-{name}"));
+    let scratch = Scratch::results(&format!("b121-{name}-scratch"));
+    let alg = results.path().join("cmp.alg");
+    std::fs::write(&alg, ALG).unwrap();
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_lpg-bench"));
+    cmd.arg("compare").arg("--baseline").arg(&repo).arg(&alg);
+    cmd.args(["--iterations", &iterations.to_string()]);
+    for s in sets {
+        cmd.args(["--candidate-set", s]);
+    }
+    let out = cmd
+        .env("LPG_BENCH_WORK_DIR", work.path())
+        .env("LPG_BENCH_RESULTS_DIR", results.path())
+        .env("LPG_BENCH_SCRATCH_DIR", scratch.path())
+        .env("LPG_BENCH_SEED", "5")
+        .output()
+        .unwrap();
+    let mut text = format!(
+        "{}\n--- stderr ---\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // A failed build: its log, before the results directory is deleted.
+    if let Some(log) = text
+        .lines()
+        .find_map(|l| l.split("; see ").nth(1))
+        .map(|p| p.trim().to_owned())
+        && let Ok(l) = std::fs::read_to_string(&log)
+    {
+        let tail: Vec<&str> = l.lines().rev().take(40).collect();
+        text.push_str(&format!(
+            "\n--- build log tail ---\n{}",
+            tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+        ));
+    }
+    let report = text
+        .lines()
+        .find_map(|l| l.strip_prefix("report: "))
+        .map(|p| Path::new(p.trim()).with_file_name("compare.json"))
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|t| serde_json::from_str(&t).unwrap());
+    // Every build directory of the comparison is gone.
+    let left: Vec<_> = std::fs::read_dir(lpg_bench::compare::BUILD_ROOT)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("compare-") && n.contains("-compare-cmp-"))
+        .collect();
+    assert!(left.is_empty(), "target directories left: {left:?}\n{text}");
+    assert!(
+        std::fs::read_dir(scratch.path()).unwrap().next().is_none(),
+        "scratch left\n{text}"
+    );
+    let _ = results_base();
+    Compared {
+        ok: out.status.success(),
+        out: text,
+        report,
+    }
+}
+
+fn row<'a>(r: &'a Value, key: &str, metric: &str) -> &'a Value {
+    r["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["key"] == key && x["metric"] == metric)
+        .unwrap_or_else(|| panic!("{key} {metric} not in {r}"))
+}
+
+/// A/A over 10 iterations: runs, rotates the order, reports every task,
+/// passes the load-digest check (rmp #207), prints space before and after
+/// and deletes its target directories.
+#[test]
+#[ignore = "builds lpg in the lab profile (minutes); run with --run-ignored inside the cargo lock"]
+fn a_a_over_10_iterations() {
+    let c = compare("aa", 10, &[]);
+    assert!(c.ok, "{}", c.out);
+    let r = c.report.unwrap();
+    assert_eq!(r["iterations_done"], 10);
+    let orders: Vec<String> = r["seeds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["order"].to_string())
+        .collect();
+    assert_eq!(orders[0], "[\"baseline\",\"candidate\"]");
+    assert_eq!(orders[1], "[\"candidate\",\"baseline\"]");
+    let seeds: std::collections::BTreeSet<String> = r["seeds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["seed"].to_string())
+        .collect();
+    assert_eq!(seeds.len(), 10, "a new seed per iteration");
+    for key in [
+        "ResetSystemErase",
+        "CreateDatabase",
+        "BulkImport",
+        "GraphDigest",
+        "Waits_20",
+        "Wait(0.002)",
+        "Warm",
+        "CloseDatabase",
+    ] {
+        let x = row(&r, key, "time_ns");
+        assert_eq!(x["baseline"]["n"], 10, "{key}: {x}");
+        assert_eq!(x["candidate"]["n"], 10, "{key}: {x}");
+    }
+    assert!(
+        r["verification"]["verified"].as_u64().unwrap() >= 2,
+        "{}",
+        r["verification"]
+    );
+    assert!(
+        c.out.contains("graph digest after loading")
+            || r["verification"]["verified"].as_u64().unwrap() > 0
+    );
+    assert!(
+        c.out.contains("before (build)") && c.out.contains("after"),
+        "{}",
+        c.out
+    );
+}
+
+/// A candidate with a planted extra cost of 5 ms CPU on `Wait(0.002)` is
+/// reported significant (p ≤ 0.05) on that task.
+#[test]
+#[ignore = "builds lpg in the lab profile (minutes); run with --run-ignored inside the cargo lock"]
+fn planted_extra_cost_is_significant() {
+    let c = compare("cost", 5, &["planted.task=Wait(0.002)", "planted.cost=5ms"]);
+    assert!(c.ok, "{}", c.out);
+    let r = c.report.unwrap();
+    let x = row(&r, "Wait(0.002)", "time_ns");
+    let cmp = &x["comparison"];
+    println!("{x:#}");
+    assert!(cmp["p"].as_f64().unwrap() <= 0.05, "{x}");
+    assert_eq!(cmp["significant"], true, "{x}");
+    assert!(
+        cmp["pct"].as_f64().unwrap() > 100.0,
+        "2 ms + 5 ms against 2 ms: {x}"
+    );
+    let cpu = row(&r, "Wait(0.002)", "cpu_us");
+    assert!(cpu["candidate"]["mean"].as_f64().unwrap() > cpu["baseline"]["mean"].as_f64().unwrap());
+}
+
+/// A candidate with a planted wrong result fails, naming the task and both
+/// checksums; no figure is kept.
+#[test]
+#[ignore = "builds lpg in the lab profile (minutes); run with --run-ignored inside the cargo lock"]
+fn planted_wrong_result_fails_naming_both_checksums() {
+    let c = compare(
+        "wrong",
+        2,
+        &["planted.task=GraphDigest", "planted.wrong=true"],
+    );
+    assert!(!c.ok, "{}", c.out);
+    assert!(
+        c.out.contains("result mismatch on graph digest at line"),
+        "{}",
+        c.out
+    );
+    assert!(c.out.contains("(planted wrong result)"), "{}", c.out);
+    let mismatch = c
+        .out
+        .lines()
+        .find(|l| l.contains("result mismatch"))
+        .unwrap();
+    assert!(
+        mismatch.contains("baseline iteration 1:") && mismatch.contains("candidate iteration 1:"),
+        "{mismatch}"
+    );
+    assert!(c.report.is_none(), "a failed comparison keeps no report");
+}

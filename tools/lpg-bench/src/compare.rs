@@ -31,9 +31,10 @@
 //! `--candidate-set`): the `--set` comparisons of one build, and the A/A
 //! runs of the calibration (#129).
 //!
-//! **Planted costs and results** (the acceptance tests of #121): their
-//! test-only switches belong to lpg's `bench` feature (TS-30 Place) and are
-//! not written yet. A competitor reaches such a switch through its own
+//! **Planted costs and results** (the acceptance tests of #121): the
+//! test-only switches `lpg::bench::planted` of lpg's `bench` feature (TS-30
+//! Place), set from the properties `planted.task`, `planted.cost` and
+//! `planted.wrong` (`run.rs`). A competitor reaches them through its own
 //! properties, `--candidate-set key=value`, which only that competitor's
 //! processes receive ([`competitor_sets`]); a planted wrong result is caught
 //! by the result checks every task records ([`crate::task::TaskCtx::check`]).
@@ -258,7 +259,7 @@ struct Build {
 }
 
 /// Copies the harness sources (`Cargo.toml`, `Cargo.lock`, `build.rs`,
-/// `src/`) to `to`, with the `lpg` path dependency pointing at `tree`.
+/// `src/`, `algs/`) to `to`, with the `lpg` path dependency pointing at `tree`.
 fn copy_harness(from: &Path, to: &Path, tree: &Path) -> Result<(), String> {
     fn copy_dir(a: &Path, b: &Path) -> Result<(), String> {
         std::fs::create_dir_all(b).map_err(|e| format!("create {}: {e}", b.display()))?;
@@ -293,7 +294,10 @@ fn copy_harness(from: &Path, to: &Path, tree: &Path) -> Result<(), String> {
     for f in ["Cargo.lock", "build.rs"] {
         std::fs::copy(from.join(f), to.join(f)).map_err(|e| format!("copy {f}: {e}"))?;
     }
-    copy_dir(&from.join("src"), &to.join("src"))
+    copy_dir(&from.join("src"), &to.join("src"))?;
+    // `src/tasks/algo.rs` embeds `algs/algorithms/complexity.tsv`
+    // (`include_str!`): the suites go with the sources (rmp #121 FINDING).
+    copy_dir(&from.join("algs"), &to.join("algs"))
 }
 
 /// Builds the competitor `name` from `spec` (an lpg source tree, or a
@@ -469,6 +473,9 @@ pub struct Outcome {
     /// Each competitor's resolved properties and the first process's
     /// environment record.
     pub sides: [(std::collections::BTreeMap<String, String>, Value); 2],
+    /// Each competitor's cache diagnosis and attribution, from its last
+    /// process iteration ([`crate::history::diagnosis`]).
+    pub diagnosis: [Value; 2],
 }
 
 /// Runs the comparison; the history records are written by the caller.
@@ -645,6 +652,7 @@ pub fn compare(args: &CompareArgs, results_root: &Path) -> Result<Outcome, Strin
         let mut first_env: [Option<(std::collections::BTreeMap<String, String>, Value)>; 2] =
             [None, None];
         let mut report = None;
+        let mut diagnosis: [Value; 2] = [Value::Null, Value::Null];
         for i in 1..=iterations {
             let seed = iteration_seed(root_seed, i);
             let order = rotation(i - 1, 2);
@@ -680,6 +688,7 @@ pub fn compare(args: &CompareArgs, results_root: &Path) -> Result<Outcome, Strin
                     seed,
                     names[k],
                 )?;
+                diagnosis[k] = pr.diagnosis.clone();
                 let comp = &mut competitors[k];
                 comp.summaries.push(summarize(&pr.samples, &comp.params));
                 comp.warnings.extend(pr.warnings());
@@ -742,6 +751,7 @@ pub fn compare(args: &CompareArgs, results_root: &Path) -> Result<Outcome, Strin
             alg_text: alg_text.clone(),
             seed: root_seed,
             sides: [take(e0), take(e1)],
+            diagnosis,
         })
     })();
     for l in scratch.cleanup() {

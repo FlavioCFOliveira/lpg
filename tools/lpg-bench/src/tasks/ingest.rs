@@ -389,6 +389,9 @@ struct BulkImport {
     req: Option<lpg::ImportRequest>,
     session: Option<lpg::Session>,
     source: String,
+    /// Whether the last `do_logic` loaded the source completely: only
+    /// then is the graph digest a load result to check (rmp #119 FINDING).
+    loaded: bool,
 }
 
 impl PerfTask for BulkImport {
@@ -422,12 +425,15 @@ impl PerfTask for BulkImport {
             .block_on(s.import(req))
             .map_err(|e| lpg_err("BulkImport", &e))?;
         ctx.run.ext().bump_data();
+        self.loaded = true;
         Ok(sum.nodes + sum.edges)
     }
 
     fn tear_down(&mut self, ctx: &mut TaskCtx<'_>) -> Result<(), TaskError> {
         self.session = None;
-        if ctx.run.database().is_some() {
+        // A failed, refused or timed-out load is recorded as such; the
+        // digest of its partial graph is not a result to compare.
+        if std::mem::take(&mut self.loaded) && ctx.run.database().is_some() {
             check_load(ctx, &self.source.clone())?;
         }
         Ok(())
@@ -438,6 +444,7 @@ impl PerfTask for BulkImport {
             req: None,
             session: None,
             source: String::new(),
+            loaded: false,
         })
     }
 }
@@ -810,6 +817,8 @@ struct TxImport {
     edges: Arc<Mutex<Option<ElementMaker>>>,
     labels: BTreeMap<String, Option<String>>,
     seed: u64,
+    /// As `BulkImport::loaded`.
+    loaded: bool,
 }
 
 impl PerfTask for TxImport {
@@ -961,6 +970,7 @@ impl PerfTask for TxImport {
         }
         #[allow(clippy::cast_precision_loss)]
         crate::ext::record(ctx, "retries", retries.load(Ordering::Relaxed) as f64);
+        self.loaded = true;
         Ok(total)
     }
 
@@ -972,7 +982,7 @@ impl PerfTask for TxImport {
                 let _ = std::fs::remove_dir(parent);
             }
         }
-        if ctx.run.database().is_some() {
+        if std::mem::take(&mut self.loaded) && ctx.run.database().is_some() {
             check_load(ctx, &self.source.clone())?;
         }
         Ok(())
@@ -989,6 +999,7 @@ impl PerfTask for TxImport {
             edges: Arc::new(Mutex::new(None)),
             labels: BTreeMap::new(),
             seed: 0,
+            loaded: false,
         })
     }
 }
@@ -1335,7 +1346,8 @@ impl PerfTask for StatementWrite {
                 let ph = crate::feeds::query_maker::placeholders(&e.gql);
                 if !ph.is_empty() {
                     return Err(fatal(format!(
-                        "GqlWrite category {name}: the statement has parameters ${}, which                          GqlWrite does not bind",
+                        "GqlWrite category {name}: the statement has parameters ${}, which GqlWrite \
+                         does not bind",
                         ph.join(", $")
                     )));
                 }
@@ -1434,6 +1446,7 @@ pub fn register(r: &mut Registry) {
             req: None,
             session: None,
             source: String::new(),
+            loaded: false,
         }) as Box<dyn PerfTask>)
     });
     r.register("TxImport", |s: &TaskSpec| {
@@ -1462,6 +1475,7 @@ pub fn register(r: &mut Registry) {
             edges: Arc::new(Mutex::new(None)),
             labels: BTreeMap::new(),
             seed: 0,
+            loaded: false,
         }) as Box<dyn PerfTask>)
     });
     let write = |what: Write| -> Box<dyn PerfTask> {

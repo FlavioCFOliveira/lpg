@@ -125,6 +125,7 @@ fn parse_history(args: &[String]) -> Result<HistoryArgs, String> {
                         "unknown metric {m:?}; metrics: {}",
                         lpg_bench::competition::Metric::ALL
                             .iter()
+                            .chain(lpg_bench::competition::Metric::DIAGNOSIS.iter())
                             .map(|m| m.name())
                             .collect::<Vec<_>>()
                             .join(", ")

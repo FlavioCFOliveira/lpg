@@ -83,6 +83,27 @@ pub struct PerfRunData {
     ext: crate::ext::RunExt,
 }
 
+/// Applies the test-only plant of the competition runner's tests (rmp
+/// #121): `planted.task=<task name>`, `planted.cost=<duration>` (extra CPU
+/// time inside each of its runs) and `planted.wrong=true` (its result
+/// checks get another value), through `lpg::bench::planted`. Without
+/// `planted.task` any earlier plant is removed.
+fn plant(config: &Config) -> Result<(), String> {
+    let Some(task) = config.get_str("planted.task") else {
+        lpg::bench::planted::clear();
+        return Ok(());
+    };
+    let cost = match config.get_str("planted.cost") {
+        Some(c) => crate::tasks::parse_duration(c).map_err(|e| format!("planted.cost: {e}"))?,
+        None => std::time::Duration::ZERO,
+    };
+    let wrong = config
+        .get("planted.wrong", false)
+        .map_err(|e| e.to_string())?;
+    lpg::bench::planted::set(task, cost, wrong);
+    Ok(())
+}
+
 impl PerfRunData {
     /// Builds the context: applies `cpu.affinity` to the calling thread,
     /// opens the hardware counters when `perf.counters` is on (both before
@@ -110,6 +131,7 @@ impl PerfRunData {
         let threads = config
             .get("probe.threads", false)
             .map_err(|e| e.to_string())?;
+        plant(&config)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_time()

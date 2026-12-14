@@ -14,7 +14,8 @@
 //! | `Explain` | parse, bind and plan of the next query | 1 |
 //! | `TxRead(isolation)` | the next query, every row, in an explicit `snapshot` or `serializable` transaction, committed | 1 |
 //! | `Expand(k, type, direction[, label=N][, key=id])` | `MATCH (s:L {key: $s})-[:T]->…(x)` over *k* hops from a sampled start | rows |
-//! | `ShortestPath([label=N][, key=id][, routine=…])` | `gds.shortestPath.dijkstra.stream` between two sampled nodes (lpg's GQL has no path search prefix: the G0xx features are not supported) | rows |
+//! | `ShortestPath([label=N][, key=id][, routine=…])` | `gds.shortestPath.dijkstra.stream` (or `routine`) between two sampled nodes | rows |
+//! | `ShortestPath(form=gql[, type=T][, label=N][, key=id])` | GQL path search, `MATCH p = ANY SHORTEST (s:L {key: $s})-[:T]->{1,}(t:L {key: $t}) RETURN PATH_LENGTH(p)`, between two sampled nodes (GQL path search, rmp #200) | rows |
 //! | `LookupByIndex(label=N, key=id)` | `MATCH (n:L {key: $v}) RETURN n` for a sampled key | rows |
 //! | `ScanLabel(label=N)` | `MATCH (n:L) RETURN n` | rows |
 //!
@@ -136,6 +137,7 @@ fn profile_figures(d: &lpg::PlanDescription, out: &mut BTreeMap<&'static str, f6
             *out.entry("profile.batches").or_default() += p.batches as f64;
             *out.entry("profile.calls").or_default() += p.calls as f64;
             *out.entry("profile.entries_read").or_default() += p.entries_read as f64;
+            *out.entry("profile.tx_entries").or_default() += p.tx_entries as f64;
             *out.entry("profile.hits").or_default() += p.hits as f64;
             *out.entry("profile.misses").or_default() += p.misses as f64;
             *out.entry("profile.time_ns").or_default() += p.time_ns as f64;
@@ -313,6 +315,10 @@ enum Primitive {
     ShortestPath {
         routine: String,
     },
+    /// GQL `ANY SHORTEST` over edges of `ty` (any type when `None`).
+    AnyShortest {
+        ty: Option<String>,
+    },
     Lookup,
     Scan,
 }
@@ -349,6 +355,16 @@ impl PrimitiveTask {
                     p.push_str(&format!("{step}(x{i})"));
                 }
                 format!("USE {GRAPH} MATCH {p} RETURN x{hops}")
+            }
+            Primitive::AnyShortest { ty } => {
+                let rel = match ty {
+                    Some(t) => format!("[:{}]", quote(t)),
+                    None => "[]".to_owned(),
+                };
+                format!(
+                    "USE {GRAPH} MATCH p = ANY SHORTEST (s:{l} {{{k}: $s}})-{rel}->{{1,}}(t:{l} \
+                     {{{k}: $t}}) RETURN PATH_LENGTH(p) AS length"
+                )
             }
             Primitive::Lookup => format!("USE {GRAPH} MATCH (n:{l} {{{k}: $s}}) RETURN n"),
             Primitive::Scan => format!("USE {GRAPH} MATCH (n:{l}) RETURN n"),
@@ -422,6 +438,12 @@ impl PerfTask for PrimitiveTask {
         };
         match &self.what {
             Primitive::Scan => self.id = String::new(),
+            Primitive::AnyShortest { .. } => {
+                let (a, b) = (pick(ctx, &self.starts), pick(ctx, &self.starts));
+                self.id = format!("{a:?} -> {b:?}");
+                self.params.insert("s".into(), a);
+                self.params.insert("t".into(), b);
+            }
             Primitive::ShortestPath { .. } => {
                 let (a, b) = (pick(ctx, &self.starts), pick(ctx, &self.starts));
                 let (na, nb) = (self.node_of(ctx, &a)?, self.node_of(ctx, &b)?);
@@ -509,11 +531,22 @@ fn primitive(spec: &TaskSpec, what: &str) -> Result<Box<dyn PerfTask>, String> {
             }
             Primitive::Expand { k, ty, dir }
         }
-        "ShortestPath" => Primitive::ShortestPath {
-            routine: named
-                .get("routine")
-                .cloned()
-                .unwrap_or_else(|| "gds.shortestPath.dijkstra.stream".into()),
+        "ShortestPath" => match named.get("form").map(String::as_str) {
+            Some("gql") => {
+                if named.contains_key("routine") {
+                    return Err("form=gql takes no routine".into());
+                }
+                Primitive::AnyShortest {
+                    ty: named.get("type").filter(|t| t.as_str() != "*").cloned(),
+                }
+            }
+            None | Some("routine") => Primitive::ShortestPath {
+                routine: named
+                    .get("routine")
+                    .cloned()
+                    .unwrap_or_else(|| "gds.shortestPath.dijkstra.stream".into()),
+            },
+            Some(f) => return Err(format!("form {f:?} is not routine or gql")),
         },
         "LookupByIndex" => Primitive::Lookup,
         _ => Primitive::Scan,

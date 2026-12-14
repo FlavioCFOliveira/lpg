@@ -39,6 +39,11 @@ hdrhistogram = { version = "7.6.0", default-features = false }
 # (`float_erf`) up to rustc 1.100; libm is rust-lang's pure-Rust port of
 # musl/FreeBSD msun, no dependencies (rmp #121 DECISION).
 libm = "0.2.16"
+# Demangles the Rust symbols of heaptrack recordings (v0 and legacy
+# mangling), so that allocation sites are named and the allocator frames
+# skipped (rmp #193 FINDING): rust-lang's demangler, the one `backtrace`
+# and `addr2line` use; no dependencies.
+rustc-demangle = "0.1.28"
 
 [lints.rust]
 unsafe_code = "forbid"
@@ -52,3 +57,26 @@ unsafe_code = "forbid"
 [profile.lab]
 inherits = "release"
 debug = true
+
+# Framework tests drive lpg through 10^5-element graphs (rmp #119, #120,
+# #192, #193): every dependency (lpg, serde_json, ...) is optimised in the
+# dev and test profiles of this workspace, which cuts those tests' run
+# time (measured in the rmp #119 TEST comment); lpg-bench and its tests
+# stay unoptimised for debugging.
+[profile.dev.package."*"]
+opt-level = 2
+
+# mod-alloc 1.1.0 finds the installed allocator with a 1-byte
+# `std::alloc::alloc` + `dealloc` probe (`installed_handle`); optimised,
+# LLVM removes that unused pair, the probe sees no hit, and every
+# `Profiler` window then reports a peak of 0 as if measured (rmp #115
+# FINDING). The crate is compiled unoptimised in every profile, so the
+# probe runs; its allocation hot path is `#[inline]` into the callers.
+[profile.dev.package.mod-alloc]
+opt-level = 0
+
+[profile.release.package.mod-alloc]
+opt-level = 0
+
+[profile.lab.package.mod-alloc]
+opt-level = 0

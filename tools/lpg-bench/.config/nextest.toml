@@ -1,0 +1,8 @@
+# Framework tests whose assertions read the time or CPU a test task spent
+# (cores used, Karp–Flatt fraction, growth exponent, rate pacing, busy
+# loop): they run alone, so that the suite's own parallel tests do not
+# take their CPUs. A loaded host (another process) can still disturb them;
+# their failure message prints the measured figure.
+[[profile.default.overrides]]
+filter = 'test(/b193_attrib::(cpu_bound_versus_sleeping_and_lock_waiting|planted_serial_section_karp_flatt|planted_quadratic_growth_over_named_sequences)|b114_logic::(rate_paced_sequence_never_starts_early|fixed_time_sequence)|b115_probes::busy_loop_versus_sleep_cpu/)'
+threads-required = "num-cpus"

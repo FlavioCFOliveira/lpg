@@ -240,12 +240,22 @@ impl Probes {
     /// resources.
     #[must_use]
     pub fn end(&self, s: Start) -> (u64, Resources) {
+        self.end_with(s, || {})
+    }
+
+    /// [`Probes::end`], running `before_metrics` after every other probe
+    /// is read and before the metrics snapshot: outside the elapsed time,
+    /// the CPU, allocation, I/O and storage figures. The executor publishes
+    /// the buffer pool's counters there (rmp #192).
+    #[must_use]
+    pub fn end_with(&self, s: Start, before_metrics: impl FnOnce()) -> (u64, Resources) {
         let t1 = mono_ns();
         let alloc = alloc::end(s.alloc);
         let io = procfs::io();
         let cpu = rusage::read();
         let hw = self.read_hw();
         let storage = self.storage.snapshot();
+        before_metrics();
         let metrics = self.metrics.snapshot(true);
         let memory = procfs::memory();
         let threads = match (s.threads, self.threads.then(procfs::threads)) {

@@ -80,12 +80,12 @@ OpenSession
     { "007-topological-sort-maxdist" Algorithm(007, nodeLabels=gql:RETURN ['Comment', 'Post'], relationshipTypes=REPLY_OF, computeMaxDistanceFromSource=true) } : 3
     NewRound
 } : 5
-{ "004-path-expand-hops2" Algorithm(004, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, start=gql:MATCH (p:Person) RETURN p ORDER BY p.id LIMIT 1, relationships=KNOWS>, labels=gql:RETURN [], minHops=1, maxHops=2) } : 3
-{ "004-path-expand-hops3" Algorithm(004, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, start=gql:MATCH (p:Person) RETURN p ORDER BY p.id LIMIT 1, relationships=KNOWS>, labels=gql:RETURN [], minHops=1, maxHops=3) } : 3
-{ "004-path-expand-hops4" Algorithm(004, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, start=gql:MATCH (p:Person) RETURN p ORDER BY p.id LIMIT 1, relationships=KNOWS>, labels=gql:RETURN [], minHops=1, maxHops=4) } : 3
-{ "004-subgraph-nodes" Algorithm(004, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, routine=gds.pathSubgraphNodes.stream, startNode=gql:MATCH (p:Person) RETURN p ORDER BY p.id LIMIT 1, maxHops=3) } : 3
-{ "004-subgraph-all" Algorithm(004, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, routine=gds.pathSubgraphAll.stream, startNode=gql:MATCH (p:Person) RETURN p ORDER BY p.id LIMIT 1, maxHops=3) } : 3
-{ "004-path-expand-hops3-phases" AlgorithmPhases(004, computes=3, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, start=gql:MATCH (p:Person) RETURN p ORDER BY p.id LIMIT 1, relationships=KNOWS>, labels=gql:RETURN [], minHops=1, maxHops=3) }
+{ "004-path-expand-hops2" Algorithm(004, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, start="gql:MATCH (p:Person) RETURN p, p.id AS k ORDER BY k LIMIT 1", relationships=KNOWS>, labels=gql:RETURN [], minHops=1, maxHops=2) } : 3
+{ "004-path-expand-hops3" Algorithm(004, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, start="gql:MATCH (p:Person) RETURN p, p.id AS k ORDER BY k LIMIT 1", relationships=KNOWS>, labels=gql:RETURN [], minHops=1, maxHops=3) } : 3
+{ "004-path-expand-hops4" Algorithm(004, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, start="gql:MATCH (p:Person) RETURN p, p.id AS k ORDER BY k LIMIT 1", relationships=KNOWS>, labels=gql:RETURN [], minHops=1, maxHops=4) } : 3
+{ "004-subgraph-nodes" Algorithm(004, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, routine=gds.pathSubgraphNodes.stream, startNode="gql:MATCH (p:Person) RETURN p, p.id AS k ORDER BY k LIMIT 1", maxHops=3) } : 3
+{ "004-subgraph-all" Algorithm(004, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, routine=gds.pathSubgraphAll.stream, startNode="gql:MATCH (p:Person) RETURN p, p.id AS k ORDER BY k LIMIT 1", maxHops=3) } : 3
+{ "004-path-expand-hops3-phases" AlgorithmPhases(004, computes=3, concurrency=1, nodeLabels=Person, relationshipTypes=KNOWS, start="gql:MATCH (p:Person) RETURN p, p.id AS k ORDER BY k LIMIT 1", relationships=KNOWS>, labels=gql:RETURN [], minHops=1, maxHops=3) }
 { "007-topological-sort-phases" AlgorithmPhases(007, computes=3, concurrency=4, nodeLabels=gql:RETURN ['Comment', 'Post'], relationshipTypes=REPLY_OF) }
 CloseSession
 CloseDatabase
