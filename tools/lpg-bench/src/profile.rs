@@ -10,13 +10,17 @@
 //!   luceneutil logs `vmstat` per run (`src/python/benchUtil.py` @
 //!   `0617f58`, `run`, `:912-951`; Apache-2.0).
 //! * Profilers (`--profile cpu|heap`): the process runs again under `perf
-//!   record -g -k CLOCK_MONOTONIC` or `heaptrack` (the re-execution is in
+//!   record --call-graph fp -k CLOCK_MONOTONIC` or `heaptrack` (the re-execution is in
 //!   `main.rs`); `perf script` output, folded stacks
 //!   (`inferno-collapse-perf`) and an `inferno-flamegraph` SVG follow. The
 //!   perf clock is `CLOCK_MONOTONIC`, the clock of the task marks
 //!   (`mono_start_ns`, `mono_end_ns`, `tid` of every task stat in the
 //!   results file), so that each sample can be attributed to the task
-//!   running (rmp #193).
+//!   running (rmp #193). Stacks are unwound by frame pointers: lpg-bench
+//!   builds carry them (`tools/lpg-bench/.cargo/config.toml`, `-C
+//!   force-frame-pointers=yes`; rustc's shipped std has them too), while
+//!   DWARF unwinding of perf's copied stack failed through tokio's stacks
+//!   and left lpg's callers unresolved (long-run step 2, rmp #127).
 //!
 //! A missing tool is reported by name; there is no fallback to a weaker
 //! tool (`CLAUDE.md`, Profiling tooling).
@@ -148,7 +152,7 @@ impl Samplers {
 /// A profiler of `--profile`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profiler {
-    /// `perf record -g`, folded stacks and a flame graph.
+    /// `perf record --call-graph fp`, folded stacks and a flame graph.
     Cpu,
     /// A `heaptrack` recording.
     Heap,
@@ -189,9 +193,16 @@ impl Profiler {
         match self {
             Profiler::Cpu => {
                 c = Command::new("perf");
-                c.args(["record", "-g", "-k", "CLOCK_MONOTONIC", "-o"])
-                    .arg(dir.join("perf.data"))
-                    .arg("--");
+                c.args([
+                    "record",
+                    "--call-graph",
+                    "fp",
+                    "-k",
+                    "CLOCK_MONOTONIC",
+                    "-o",
+                ])
+                .arg(dir.join("perf.data"))
+                .arg("--");
             }
             Profiler::Heap => {
                 c = Command::new("heaptrack");
@@ -287,8 +298,8 @@ impl Profiler {
 }
 
 /// Whether the binary was built with frame pointers, which `perf record
-/// -g` needs to unwind through lpg (it reads `-C force-frame-pointers` in
-/// the build flags).
+/// --call-graph fp` needs to unwind through lpg (it reads `-C
+/// force-frame-pointers` in the build flags).
 #[must_use]
 pub fn frame_pointers() -> bool {
     env!("LPG_BENCH_RUSTFLAGS").contains("force-frame-pointers=yes")

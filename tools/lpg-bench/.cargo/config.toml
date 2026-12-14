@@ -1,0 +1,9 @@
+# lpg-bench builds keep frame pointers, so that `lpg-bench run --profile
+# cpu` (`perf record --call-graph fp`) resolves lpg's callers: DWARF
+# unwinding failed through tokio's stacks (rmp #127, long-run step 2).
+# The shipped std of rustc already has frame pointers; `-Zbuild-std` is
+# nightly-only and not needed. A RUSTFLAGS environment variable replaces
+# this setting (cargo `build.rustflags`); the binary records its flags
+# (`LPG_BENCH_RUSTFLAGS`) and `--profile cpu` warns without them.
+[build]
+rustflags = ["-C", "force-frame-pointers=yes"]

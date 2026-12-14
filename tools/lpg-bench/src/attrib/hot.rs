@@ -1,5 +1,5 @@
 //! Hot spots per named task (TS-30 Hot spot attribution; rmp #193): the
-//! top functions by self and inclusive samples from `perf record -g`
+//! top functions by self and inclusive samples from `perf record --call-graph fp`
 //! (`--profile cpu`), and the top allocation sites by bytes and by count
 //! from `heaptrack` (`--profile heap`), each attributed to the task runs
 //! whose interval holds it. luceneutil prints the top functions of each
@@ -71,13 +71,40 @@ pub fn windows(lines: &[Value]) -> Vec<Window> {
     w
 }
 
-/// A CPU sample: its time and its frames, leaf first.
+/// A CPU sample: its time and its frames, leaf first, as indices into
+/// [`Samples::names`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sample {
     /// `CLOCK_MONOTONIC` ns (µs resolution of `perf script`).
     pub time_ns: u64,
-    /// Function names, the leaf first.
-    pub frames: Vec<String>,
+    /// Function name indices, the leaf first.
+    pub frames: Vec<u32>,
+}
+
+/// The samples of a `perf script` output and the function names their
+/// frames index, each name stored once: a multi-minute profile's script
+/// holds gigabytes of repeated names (long-run step 3: 5.5 GB for 614 207
+/// samples, OOM-killed in an 8 GiB scope when read whole and kept as one
+/// string per frame).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Samples {
+    /// The samples, in file order.
+    pub samples: Vec<Sample>,
+    /// Function names by index.
+    pub names: Vec<String>,
+    ids: std::collections::HashMap<String, u32>,
+}
+
+impl Samples {
+    fn intern(&mut self, name: String) -> u32 {
+        if let Some(&i) = self.ids.get(&name) {
+            return i;
+        }
+        let i = u32::try_from(self.names.len()).unwrap_or(u32::MAX);
+        self.names.push(name.clone());
+        self.ids.insert(name, i);
+        i
+    }
 }
 
 /// Parses `SECONDS.FRACTION:` into nanoseconds.
@@ -92,6 +119,10 @@ fn parse_time(tok: &str) -> Option<u64> {
     Some(secs * 1_000_000_000 + frac)
 }
 
+/// The name given to a kernel frame without a symbol.
+pub const KERNEL_FRAME: &str =
+    "[kernel] (unsymbolised: kernel.kptr_restrict hides kernel symbols from this user)";
+
 /// The function of a `perf script` stack line `addr sym+0xoff (dso)`.
 fn frame_name(line: &str) -> String {
     let t = line.trim();
@@ -105,6 +136,13 @@ fn frame_name(line: &str) -> String {
         None => sym,
     };
     if sym.is_empty() || sym == "[unknown]" {
+        // An address in the kernel half of the x86-64 address space: a
+        // kernel frame whose symbol perf could not read (as an unprivileged
+        // user, `kernel.kptr_restrict` ≥ 1 hides /proc/kallsyms addresses).
+        let addr = t.split_whitespace().next().unwrap_or("");
+        if addr.len() == 16 && addr.starts_with("ffff") {
+            return KERNEL_FRAME.to_owned();
+        }
         let dso = rest.rfind(" (").map_or("", |i| &rest[i + 2..]);
         format!("[unknown] {}", dso.trim_end_matches(')'))
     } else {
@@ -116,24 +154,43 @@ fn frame_name(line: &str) -> String {
 /// sample (its time is the token `SECONDS.FRACTION:`), then indented stack
 /// lines, then a blank line. Pure.
 #[must_use]
-pub fn parse_perf_script(text: &str) -> Vec<Sample> {
-    let mut out = Vec::new();
+pub fn parse_perf_script(text: &str) -> Samples {
+    read_perf_script(text.as_bytes()).unwrap_or_default()
+}
+
+/// [`parse_perf_script`] over a reader, one line in memory at a time.
+///
+/// # Errors
+///
+/// A read error.
+pub fn read_perf_script(mut r: impl std::io::BufRead) -> std::io::Result<Samples> {
+    let mut out = Samples::default();
     let mut cur: Option<Sample> = None;
-    for line in text.lines() {
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        if r.read_until(b'\n', &mut raw)? == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&raw);
+        let line = line.trim_end_matches(['\n', '\r']);
         if line.trim().is_empty() {
             if let Some(s) = cur.take() {
-                out.push(s);
+                out.samples.push(s);
             }
             continue;
         }
         if line.starts_with(char::is_whitespace) {
-            if let Some(s) = &mut cur {
-                s.frames.push(frame_name(line));
+            if cur.is_some() {
+                let id = out.intern(frame_name(line));
+                if let Some(s) = &mut cur {
+                    s.frames.push(id);
+                }
             }
             continue;
         }
         if let Some(s) = cur.take() {
-            out.push(s);
+            out.samples.push(s);
         }
         if let Some(t) = line.split_whitespace().find_map(parse_time) {
             cur = Some(Sample {
@@ -142,10 +199,10 @@ pub fn parse_perf_script(text: &str) -> Vec<Sample> {
             });
         }
     }
-    if let Some(s) = cur {
-        out.push(s);
+    if let Some(s) = cur.take() {
+        out.samples.push(s);
     }
-    out
+    Ok(out)
 }
 
 /// Samples of one task: total, self and inclusive counts by function.
@@ -187,24 +244,38 @@ fn sweep<T>(items: &[(u64, T)], w: &[Window], mut f: impl FnMut(&Window, &T)) {
 
 /// The samples of every task name (module documentation). Pure.
 #[must_use]
-pub fn attribute_cpu(samples: &[Sample], w: &[Window]) -> BTreeMap<String, CpuTally> {
-    let mut items: Vec<(u64, &Sample)> = samples.iter().map(|s| (s.time_ns, s)).collect();
+pub fn attribute_cpu(samples: &Samples, w: &[Window]) -> BTreeMap<String, CpuTally> {
+    let mut items: Vec<(u64, &Sample)> = samples.samples.iter().map(|s| (s.time_ns, s)).collect();
     items.sort_by_key(|x| x.0);
-    let mut out: BTreeMap<String, CpuTally> = BTreeMap::new();
+    // Counted by name index, named once at the end.
+    type Ids = BTreeMap<u32, u64>;
+    let mut by: BTreeMap<String, (u64, Ids, Ids)> = BTreeMap::new();
     sweep(&items, w, |win, s| {
-        let t = out.entry(win.name.clone()).or_default();
-        t.samples += 1;
+        let t = by.entry(win.name.clone()).or_default();
+        t.0 += 1;
         if let Some(leaf) = s.frames.first() {
-            *t.self_counts.entry(leaf.clone()).or_default() += 1;
+            *t.1.entry(*leaf).or_default() += 1;
         }
         let mut seen = std::collections::BTreeSet::new();
         for f in &s.frames {
-            if seen.insert(f) {
-                *t.inclusive.entry(f.clone()).or_default() += 1;
+            if seen.insert(*f) {
+                *t.2.entry(*f).or_default() += 1;
             }
         }
     });
-    out
+    let name = |i: u32| samples.names.get(i as usize).cloned().unwrap_or_default();
+    by.into_iter()
+        .map(|(task, (n, selfs, incl))| {
+            (
+                task,
+                CpuTally {
+                    samples: n,
+                    self_counts: selfs.into_iter().map(|(i, c)| (name(i), c)).collect(),
+                    inclusive: incl.into_iter().map(|(i, c)| (name(i), c)).collect(),
+                },
+            )
+        })
+        .collect()
 }
 
 /// Allocations of one task.
@@ -433,7 +504,18 @@ fn decompress(path: &Path) -> Result<String, String> {
 ///
 /// A missing or unreadable results file or profile.
 pub fn post_process(dir: &Path, heap: bool) -> Result<String, String> {
-    let lines = crate::results::read(&dir.join("results.jsonl"))?;
+    // Only the lines this step reads, one at a time (a long run's results
+    // file holds hundreds of megabytes: `results::for_each_line`).
+    let mut lines = Vec::new();
+    crate::results::for_each_line(&dir.join("results.jsonl"), |l| {
+        if matches!(
+            l.get("type").and_then(Value::as_str),
+            Some("task_stat" | "attribution")
+        ) {
+            lines.push(l);
+        }
+        Ok(())
+    })?;
     let w = windows(&lines);
     let names: BTreeMap<u64, String> = w.iter().map(|x| (x.run, x.name.clone())).collect();
     let mut out = String::new();
@@ -490,13 +572,14 @@ pub fn post_process(dir: &Path, heap: bool) -> Result<String, String> {
         json!({ "type": "hotspots", "profiler": "heap", "tasks": tj })
     } else {
         let script = dir.join("perf.script");
-        let text = std::fs::read_to_string(&script)
+        let file =
+            std::fs::File::open(&script).map_err(|e| format!("read {}: {e}", script.display()))?;
+        let samples = read_perf_script(std::io::BufReader::with_capacity(1 << 20, file))
             .map_err(|e| format!("read {}: {e}", script.display()))?;
-        let samples = parse_perf_script(&text);
         let tallies = attribute_cpu(&samples, &w);
         out.push_str(&format!(
-            "\n------------> Functions per task (perf record -g, {} samples, top {TOP_N} by self and inclusive samples; process-wide: a sample of overlapping runs counts in each)\n",
-            samples.len()
+            "\n------------> Functions per task (perf record --call-graph fp, {} samples, top {TOP_N} by self and inclusive samples; process-wide: a sample of overlapping runs counts in each)\n",
+            samples.samples.len()
         ));
         let mut tj = Vec::new();
         for (task, t) in &tallies {
@@ -520,7 +603,7 @@ pub fn post_process(dir: &Path, heap: bool) -> Result<String, String> {
             );
             tj.push(json!({ "task": task, "samples": t.samples, "self": s, "inclusive": i }));
         }
-        json!({ "type": "hotspots", "profiler": "cpu", "samples": samples.len(), "tasks": tj })
+        json!({ "type": "hotspots", "profiler": "cpu", "samples": samples.samples.len(), "tasks": tj })
     };
     let path = dir.join("hotspots.json");
     std::fs::write(

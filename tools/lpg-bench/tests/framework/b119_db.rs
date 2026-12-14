@@ -222,3 +222,29 @@ fn failed_load_is_recorded_not_checked() {
         o => panic!("{o}: {t}"),
     }
 }
+
+/// `PortalBaseOracle(digest)` after a load that did not complete fails
+/// instead of comparing an earlier load's digest (long-run step 3:
+/// `portal-base/load-parallel.alg` round K = 8, `TxImport` refused with
+/// 51N72, then the oracle passed on the partial graph with round K = 4's
+/// digest). Here the second load is refused by a 2 MiB cap.
+#[test]
+#[ignore = "needs the prepared Portal BASE quick tier (`.config/datasets-run.sh quick`)"]
+fn portal_digest_oracle_refuses_an_incomplete_load() {
+    let work = crate::support::Scratch::ram("b119-oracle");
+    let text = "print.props=false\nlog.step=0\ngraph.source=portal-base:quick\n\
+                memory.cap=256M\nbatch.size=1000\ntx.size=128\n\
+                ResetSystemErase\nCreateDatabase\nBulkImport\nPortalBaseOracle(digest)\nCloseDatabase\n\
+                SetProp(memory.cap, 2M)\nResetSystemErase\nCreateDatabase\nTxImport(4)\n\
+                PortalBaseOracle(digest)\nCloseDatabase\n";
+    let r = crate::support::bin("oracle", text, work.path(), &[], &[]);
+    let out = r.all();
+    assert!(
+        out.contains("51N72"),
+        "the second load was not refused:\n{out}"
+    );
+    assert!(
+        out.contains("the latest load of portal-base:quick did not complete"),
+        "the oracle did not refuse the incomplete load:\n{out}"
+    );
+}

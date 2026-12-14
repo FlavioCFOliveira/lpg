@@ -81,6 +81,52 @@ pub fn cpu_resolved(cpu_us: i64, elapsed_ns: u64, hw_threads: Option<u64>) -> Re
     }
 }
 
+/// Whether process CPU over runs of mean length `elapsed_ns / num_runs`
+/// can be read at all: an empty interval already shows
+/// `residual_cpu_us` of process CPU (the probe calibration), so a run
+/// shorter than 100 times that residual, the rule TS-30 applies to every
+/// probe cost, has CPU figures made of accounting resolution rather than
+/// of the task (long-run step 3: `SetProp` at 0.000 s printed "on-CPU
+/// 1272 % … lpg's own threads ran in parallel"). `Err` holds the reason
+/// with its figures; an unknown or zero residual leaves the figure as
+/// computed. Pure.
+///
+/// # Errors
+///
+/// The mean run is shorter than 100 × the residual.
+#[allow(clippy::cast_precision_loss)]
+pub fn cpu_above_floor(
+    elapsed_ns: u64,
+    num_runs: u64,
+    residual_cpu_us: Option<i64>,
+) -> Result<(), String> {
+    match residual_cpu_us {
+        Some(r) if r > 0 && num_runs > 0 => {
+            let floor_ns = u128::from(r.unsigned_abs()) * 100 * 1000;
+            let mean_ns = u128::from(elapsed_ns) / u128::from(num_runs);
+            if mean_ns < floor_ns {
+                Err(format!(
+                    "the mean run, {:.3} µs, is shorter than 100 × the {r} µs of process CPU an \
+                     empty interval shows (probe calibration): process CPU accounting \
+                     (getrusage) cannot resolve it; measure it in a batch {{ X > : N",
+                    mean_ns as f64 / 1e3
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The reason the CPU shares of `p` are unavailable, if they are
+/// ([`cpu_resolved`], [`cpu_above_floor`]).
+fn cpu_unavailable(p: &Panel, s: &TaskStats, cpu_us: i64) -> Option<String> {
+    cpu_resolved(cpu_us, s.elapsed_ns, p.hw_threads)
+        .and_then(|()| cpu_above_floor(s.elapsed_ns, s.num_runs, p.cpu_residual_us))
+        .err()
+}
+
 /// `x / records`. Pure.
 #[must_use]
 #[allow(clippy::cast_precision_loss)]
@@ -477,6 +523,9 @@ pub struct Panel {
     /// The host's hardware threads, the bound of [`cpu_resolved`]
     /// (`None` when the fingerprint could not read them).
     pub hw_threads: Option<u64>,
+    /// The process CPU of an empty interval, µs (probe calibration), the
+    /// floor of [`cpu_above_floor`].
+    pub cpu_residual_us: Option<i64>,
 }
 
 fn welford_text(w: &Welford) -> String {
@@ -536,6 +585,7 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
                     scaling_settings: Vec::new(),
                     growth: Vec::new(),
                     hw_threads: run.environment().fingerprint.threads.clone().ok(),
+                    cpu_residual_us: Some(run.calibration().residual_cpu_us),
                 });
                 out.len() - 1
             }
@@ -963,7 +1013,7 @@ pub fn dominant(p: &Panel) -> String {
         return "no completed run".to_owned();
     };
     let cpu = s.resources.cpu.as_ref().ok().map(|c| c.user_us + c.sys_us);
-    if let Some(Err(e)) = cpu.map(|c| cpu_resolved(c, s.elapsed_ns, p.hw_threads)) {
+    if let Some(e) = cpu.and_then(|c| cpu_unavailable(p, s, c)) {
         return format!("CPU shares unavailable: {e}");
     }
     let off = cpu.and_then(|c| off_cpu_share(c, p.thread_ns));
@@ -1063,9 +1113,7 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
         j.insert("sequence".into(), json!(p.sequence));
         if let Some(s) = &p.stats {
             let cpu = s.resources.cpu.as_ref().ok().map(|c| c.user_us + c.sys_us);
-            let unresolved = cpu
-                .map(|c| cpu_resolved(c, s.elapsed_ns, p.hw_threads))
-                .and_then(Result::err);
+            let unresolved = cpu.and_then(|c| cpu_unavailable(p, s, c));
             let cpu = if unresolved.is_some() { None } else { cpu };
             let cores = cpu.and_then(|c| cores_used(c, s.elapsed_ns));
             let off = cpu.and_then(|c| off_cpu_share(c, p.thread_ns));

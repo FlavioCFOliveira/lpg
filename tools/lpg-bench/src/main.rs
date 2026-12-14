@@ -307,8 +307,9 @@ fn profiled(
     }
     if profiler == Profiler::Cpu && !lpg_bench::profile::frame_pointers() {
         println!(
-            "WARNING: lpg-bench was built without `-C force-frame-pointers=yes`; `perf record -g` \
-             may not unwind through lpg's frames"
+            "WARNING: lpg-bench was built without `-C force-frame-pointers=yes` (RUSTFLAGS \
+             overrode tools/lpg-bench/.cargo/config.toml?); `perf record --call-graph fp` cannot \
+             unwind through lpg's frames: callers will be missing"
         );
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;

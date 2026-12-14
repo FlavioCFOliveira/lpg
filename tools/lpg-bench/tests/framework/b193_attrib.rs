@@ -188,6 +188,47 @@ fn cpu_above_elapsed_times_threads_is_unavailable() {
     assert_eq!(cpu_resolved(0, 0, Some(16)), Ok(()));
 }
 
+/// A run shorter than 100 × the process CPU of an empty interval has no
+/// CPU shares (long-run step 3: the quick tier's `SetProp`, about 1 µs,
+/// printed "on-CPU 1272 % … lpg's own threads ran in parallel (cores used
+/// 12.72)", below the 16-thread bound of [`cpu_resolved`]).
+#[test]
+fn cpu_residual_floor_formula() {
+    use lpg_bench::attrib::cpu_above_floor;
+    // 14 µs residual → a 1.4 ms floor on the mean run.
+    let e = cpu_above_floor(50 * 100_000, 50, Some(14)).unwrap_err();
+    assert!(e.contains("100 ×") && e.contains("14 µs"), "{e}");
+    assert!(e.contains("{ X > : N"), "{e}");
+    assert_eq!(cpu_above_floor(50 * 1_400_000, 50, Some(14)), Ok(()));
+    assert_eq!(cpu_above_floor(1_000, 1, None), Ok(()));
+    assert_eq!(cpu_above_floor(1_000, 1, Some(0)), Ok(()));
+}
+
+/// In a run: 98 µs of CPU per run (`Quad(14)`), inside the thread bound
+/// of [`lpg_bench::attrib::cpu_resolved`] but below the residual floor.
+#[test]
+fn runs_below_the_cpu_residual_floor_have_no_cpu_shares() {
+    let (b, _, j) = attribution("print.props=false\nlog.step=0\n{ \"Short\" Quad(14) } : 50\n");
+    let residual = b.run_data().calibration().residual_cpu_us;
+    let t = task(&j, "Quad(14)");
+    assert!(
+        residual > 0,
+        "the calibrated CPU residual is {residual} µs: the floor is not exercised"
+    );
+    assert!(
+        residual * 100 > 98,
+        "residual {residual} µs: the floor is below the run"
+    );
+    assert!(t["cores_used"].is_null(), "{t}");
+    assert!(
+        t["cpu_unavailable"]
+            .as_str()
+            .unwrap_or("")
+            .contains("100 ×"),
+        "{t}"
+    );
+}
+
 /// A planted 30 % serial section gives Karp–Flatt e within 0.05 of 0.30
 /// over `conc:1:2:4:8`.
 #[test]
@@ -324,6 +365,35 @@ fn profile_cpu_on_wcc() {
     assert!(s.contains("lpg::"), "no lpg symbol in the flame graph");
     let folded = files_named(r.results.path(), &|n| n.contains("folded"));
     assert!(!folded.is_empty());
+    // Frame-pointer unwinding (long-run step 3): perf recorded frame-pointer
+    // call chains, and the stacks resolve callers through lpg, from the
+    // algorithm up to the session that called it (without frame pointers
+    // the chains stopped at lpg's first frame; DWARF unwinding stopped
+    // inside tokio's stacks in long-run step 2).
+    let data = files_named(r.results.path(), &|n| n == "perf.data");
+    let evlist = std::process::Command::new("perf")
+        .args(["evlist", "-v", "-i"])
+        .arg(&data[0])
+        .output()
+        .unwrap();
+    let evlist = String::from_utf8_lossy(&evlist.stdout);
+    // Frame-pointer call chains: CALLCHAIN without the user registers and
+    // stack copy that DWARF unwinding records.
+    assert!(
+        evlist.contains("CALLCHAIN") && !evlist.contains("STACK_USER"),
+        "{evlist}"
+    );
+    let stacks = std::fs::read_to_string(&folded[0]).unwrap();
+    let deep = stacks.lines().any(|l| {
+        let frames = l.rsplit_once(' ').map_or(l, |(f, _)| f);
+        let lpg: std::collections::BTreeSet<&str> =
+            frames.split(';').filter(|f| f.contains("lpg::")).collect();
+        frames.contains("lpg::algo::") && frames.contains("lpg::api::") && lpg.len() >= 4
+    });
+    assert!(
+        deep,
+        "no stack resolves an lpg::algo frame up to lpg::api (callers missing)"
+    );
     let hot = r
         .stdout
         .split("------------> Functions per task")
@@ -342,6 +412,86 @@ fn profile_cpu_on_wcc() {
         block.contains("self") && block.contains("inclusive"),
         "{block}"
     );
+}
+
+/// The CPU post-processing reads `perf.script` one line at a time and
+/// stores each function name once (long-run step 3: a 7-minute profile's
+/// 5.5 GB script, read whole and kept as one string per frame, was
+/// OOM-killed in the run's 8 GiB scope). A 30 000-sample script of about
+/// 70 MB must be attributed with a heap peak under a quarter of its size,
+/// with every sample counted and the leaf named.
+#[test]
+fn cpu_post_processing_streams_the_perf_script() {
+    use std::io::Write as _;
+    let dir = Scratch::ram("b193-stream");
+    let (samples, depth) = (30_000u64, 30usize);
+    let t0 = 1_000_000_000_000u64; // 1000 s, CLOCK_MONOTONIC ns
+    {
+        let f = std::fs::File::create(dir.path().join("perf.script")).unwrap();
+        let mut w = std::io::BufWriter::new(f);
+        for i in 0..samples {
+            let t = t0 + i * 1_000_000;
+            writeln!(
+                w,
+                "lpg-bench 4242/4243 {}.{:09}: 250000 cpu-clock:ppp:",
+                t / 1_000_000_000,
+                t % 1_000_000_000
+            )
+            .unwrap();
+            for d in 0..depth {
+                writeln!(
+                    w,
+                    "\t    55d0c0{d:04x} lpg::algo::paths::frame_{d}<u32>::{{closure#0}}+0x1a (/dev/shm/lpg-target/lab/lpg-bench)"
+                )
+                .unwrap();
+            }
+            writeln!(w).unwrap();
+        }
+    }
+    let size = std::fs::metadata(dir.path().join("perf.script"))
+        .unwrap()
+        .len();
+    let end = t0 + samples * 1_000_000;
+    std::fs::write(
+        dir.path().join("results.jsonl"),
+        format!(
+            "{{\"type\":\"task_stat\",\"run\":1,\"name\":\"Walk\",\"mono_start_ns\":{t0},\"mono_end_ns\":{end}}}\n"
+        ),
+    )
+    .unwrap();
+    let window = mod_alloc::Profiler::start();
+    let out = lpg_bench::attrib::hot::post_process(dir.path(), false).unwrap();
+    let peak = window.stop().peak_bytes;
+    assert!(out.contains(&format!("Walk: {samples} samples")), "{out}");
+    assert!(out.contains("100.0 %  lpg::algo::paths::frame_0"), "{out}");
+    assert!(
+        peak < size / 4,
+        "heap peak {peak} B for a {size} B perf.script (limit {} B)",
+        size / 4
+    );
+}
+
+/// A kernel frame perf could not symbolise is named as a kernel frame,
+/// not `[unknown] [unknown]` (long-run step 3: 49.4 % of Portal PageRank's
+/// self samples, kernel time inside `pread`, were printed as unknown).
+#[test]
+fn unsymbolised_kernel_frames_are_named_kernel() {
+    let dir = Scratch::ram("b193-kernel");
+    std::fs::write(
+        dir.path().join("perf.script"),
+        "lpg-bench 1/2 10.000001: 1 cycles:\n\
+         \tffffffffb758e83a [unknown] ([unknown])\n\
+         \t    7d75955041cc __libc_pread+0x1c (/usr/lib/x86_64-linux-gnu/libc.so.6)\n\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("results.jsonl"),
+        "{\"type\":\"task_stat\",\"run\":1,\"name\":\"Read\",\"mono_start_ns\":10000000000,\"mono_end_ns\":10000002000}\n",
+    )
+    .unwrap();
+    let out = lpg_bench::attrib::hot::post_process(dir.path(), false).unwrap();
+    assert!(out.contains("100.0 %  [kernel] (unsymbolised"), "{out}");
+    assert!(!out.contains("[unknown] [unknown]"), "{out}");
 }
 
 /// `--profile heap`: a heaptrack file outside the repository and the top

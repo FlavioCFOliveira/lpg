@@ -110,6 +110,11 @@ pub struct RunExt {
     caps: Mutex<Vec<CapRecord>>,
     synthetic_csv: Mutex<Option<PathBuf>>,
     subgraphs: Mutex<crate::feeds::subgraph::Built>,
+    /// Whether the latest load of each `graph.source` completed (long-run
+    /// step 3: a refused `TxImport` left the previous round's digest in the
+    /// run's checks, and `PortalBaseOracle(digest)` passed on the partial
+    /// graph).
+    loads: Mutex<HashMap<String, bool>>,
     /// Residency probes taken.
     pub residency_probes: AtomicU64,
     /// Nanoseconds the residency probes took.
@@ -203,6 +208,17 @@ impl RunExt {
     /// The directory of the synthetic source's CSV files, once written.
     pub fn synthetic_csv(&self) -> MutexGuard<'_, Option<PathBuf>> {
         lock(&self.synthetic_csv)
+    }
+
+    /// Records whether the latest load of `source` completed.
+    pub fn record_load(&self, source: &str, completed: bool) {
+        lock(&self.loads).insert(source.to_owned(), completed);
+    }
+
+    /// Whether the latest load of `source` completed; `None` before any.
+    #[must_use]
+    pub fn load_completed(&self, source: &str) -> Option<bool> {
+        lock(&self.loads).get(source).copied()
     }
 
     /// The subgraph samples built in this run ([`crate::feeds::subgraph`]).

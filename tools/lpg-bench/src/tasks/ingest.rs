@@ -429,6 +429,7 @@ impl PerfTask for BulkImport {
         self.session = None;
         // A failed, refused or timed-out load is recorded as such; the
         // digest of its partial graph is not a result to compare.
+        ctx.run.ext().record_load(&self.source, self.loaded);
         if std::mem::take(&mut self.loaded) && ctx.run.database().is_some() {
             check_load(ctx, &self.source.clone())?;
         }
@@ -975,6 +976,7 @@ impl PerfTask for TxImport {
                 let _ = std::fs::remove_dir(parent);
             }
         }
+        ctx.run.ext().record_load(&self.source, self.loaded);
         if std::mem::take(&mut self.loaded) && ctx.run.database().is_some() {
             check_load(ctx, &self.source.clone())?;
         }

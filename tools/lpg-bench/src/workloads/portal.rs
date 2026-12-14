@@ -480,6 +480,15 @@ impl PerfTask for PortalBaseOracle {
         if self.mode == Mode::Digest {
             let source = format!("portal-base:{tier}");
             let key = format!("graph digest after loading {source}");
+            // The run's checks keep an earlier load's digest: after a
+            // load that did not complete, comparing it would pass on a
+            // partial graph (long-run step 3, `load-parallel.alg` K = 8).
+            if run.ext().load_completed(&source) == Some(false) {
+                return Err(TaskError::Failed(format!(
+                    "PortalBaseOracle(digest): the latest load of {source} did not complete \
+                     (failed, refused or timed out): its partial graph is not checked"
+                )));
+            }
             let checks = run.checks();
             let got = checks.get(&key).ok_or_else(|| {
                 fatal(format!(
