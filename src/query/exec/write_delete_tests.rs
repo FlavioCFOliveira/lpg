@@ -426,3 +426,52 @@ fn label_set_in_a_closed_graph_type() {
     assert_eq!(one(&e, "USE h MATCH (n:B) RETURN count(n) AS c"), 1);
     integrity(&e);
 }
+
+/// rmp #210: a `DETACH DELETE` of a node with 400 edges, and a `DELETE` of
+/// 400 edges, each in one statement, leave more garbage entries than one
+/// chunk of a collection pass; a pass stopped after its first chunk has
+/// removed the edge records but not all their delete-stamped adjacency
+/// entries, and the integrity check finds no problem then, nor after the
+/// next pass.
+#[test]
+fn deletes_spanning_two_collection_chunks_pass_the_integrity_check() {
+    let (_d, e) = db();
+    pause_gc(&e);
+    let pass_one_chunk = || {
+        {
+            let mut t = e.core().mvcc.gc_trace();
+            t.stop_after_chunks = t.chunk_batches + 1;
+        }
+        assert!(crate::tx::gc::pass(e.core()).is_err(), "the pass stops");
+        integrity(&e);
+        e.core().mvcc.gc_trace().stop_after_chunks = 0;
+        crate::tx::gc::pass(e.core()).unwrap();
+        integrity(&e);
+    };
+    let star = || {
+        let mut p = Params::new();
+        p.insert(
+            "l".into(),
+            Value::List((0..400).map(int).collect::<Vec<_>>().into()),
+        );
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        rows_in(&mut tx, "INSERT (:H {k: 1}), (:X {k: 2})", &p).unwrap();
+        rows_in(
+            &mut tx,
+            "MATCH (h:H), (x:X) FOR i IN $l INSERT (h)-[:R]->(x)",
+            &p,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    };
+    star();
+    let (_, n) = counted(&e, "MATCH (h:H) DETACH DELETE h");
+    assert_eq!((n.nodes_deleted, n.edges_deleted), (1, 400));
+    pass_one_chunk();
+    rows(&e, "MATCH (x:X) DELETE x");
+    star();
+    let (_, n) = counted(&e, "MATCH (:H)-[r:R]->(:X) DELETE r");
+    assert_eq!((n.nodes_deleted, n.edges_deleted), (0, 400));
+    pass_one_chunk();
+    assert_eq!(one(&e, "MATCH ()-[r]->() RETURN count(r) AS c"), 0);
+}

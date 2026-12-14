@@ -99,6 +99,14 @@ pub(crate) struct GcTrace {
     /// [`crate::storage::error::Error::MemoryLimit`] once `free_steps`
     /// holds this many steps, as a crash between two steps would stop it.
     pub(crate) stop_after_steps: usize,
+    /// The internal batches that removed the targets of a chunk of
+    /// garbage entries, in all passes.
+    pub(crate) chunk_batches: usize,
+    /// When non-zero, the pass fails with
+    /// [`crate::storage::error::Error::MemoryLimit`] once `chunk_batches`
+    /// reaches this many, as a crash or a failed read between two chunks
+    /// would stop it (rmp #210).
+    pub(crate) stop_after_chunks: usize,
     /// Each internal batch of a pass waits until its WAL group is durable
     /// before the next one, so the pass's WAL calls do not depend on the
     /// writer's timing (the fault suite's call counts).
@@ -184,6 +192,22 @@ impl Mvcc {
         let mut t = self.gc_trace();
         t.free_steps.push(pages);
         if t.stop_after_steps != 0 && t.free_steps.len() >= t.stop_after_steps {
+            return Err(crate::storage::error::Error::MemoryLimit { requested: 0 });
+        }
+        Ok(())
+    }
+
+    /// Tests only: records the internal batch of a chunk; fails once the
+    /// batches reach [`GcTrace::stop_after_chunks`].
+    ///
+    /// # Errors
+    ///
+    /// [`crate::storage::error::Error::MemoryLimit`] at the stop.
+    #[cfg(test)]
+    pub(crate) fn note_chunk_batch(&self) -> crate::storage::error::Result<()> {
+        let mut t = self.gc_trace();
+        t.chunk_batches += 1;
+        if t.stop_after_chunks != 0 && t.chunk_batches >= t.stop_after_chunks {
             return Err(crate::storage::error::Error::MemoryLimit { requested: 0 });
         }
         Ok(())

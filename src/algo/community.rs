@@ -123,7 +123,12 @@
 //!   heuristic for improving network partitions", DAC 1982), on one
 //!   worker: each node moves once, the move of greatest gain first (the
 //!   lowest node on a tie) even when it loses, and the best prefix of the
-//!   moves is kept, while a pass gains. With
+//!   moves is kept, while a pass strictly increases the cut weight as
+//!   [`cut`] recomputes it (rmp #209: with fractional weights, the sum of
+//!   a prefix's floating-point gains can be positive while the cut does
+//!   not change, and the passes then cycle among cuts of equal weight;
+//!   a strictly increasing cut over finitely many partitions ends). The
+//!   statement's status is checked before each pass. With
 //!   `vnsMaxNeighborhoodOrder` above 0, the solution is perturbed by
 //!   moving 1, 2, … nodes at random and searched again, keeping a strict
 //!   improvement. The best cut of all restarts wins, the first on a tie.
@@ -1755,11 +1760,15 @@ fn cut(net: &Net, part: &[usize]) -> f64 {
 
 /// One Fiduccia-Mattheyses pass over a k-cut (module documentation):
 /// every node moves once, the best move first even when it loses, then
-/// the best prefix of the moves is kept; returns its gain (0 when no
-/// prefix gains, and nothing changes).
-fn refine_cut(net: &Net, part: &mut [usize], k: usize, min: usize) -> f64 {
+/// the best prefix of the moves is kept if it strictly increases the cut
+/// weight as [`cut`] recomputes it; returns whether it did (otherwise
+/// nothing changes). The summed gains alone do not decide it: rounding
+/// can make them positive for a prefix that leaves the cut unchanged
+/// (rmp #209).
+fn refine_cut(net: &Net, part: &mut [usize], k: usize, min: usize) -> bool {
     use std::collections::BinaryHeap;
     let n = net.len();
+    let before = cut(net, part);
     let mut sizes = vec![0usize; k];
     for c in part.iter() {
         sizes[*c] += 1;
@@ -1832,7 +1841,42 @@ fn refine_cut(net: &Net, part: &mut [usize], k: usize, min: usize) -> f64 {
     for (v, own) in moves.drain(best_len..).rev() {
         part[v] = own;
     }
-    best_total
+    if best_len == 0 {
+        return false;
+    }
+    if cut(net, part) > before {
+        return true;
+    }
+    for (v, own) in moves.drain(..).rev() {
+        part[v] = own;
+    }
+    false
+}
+
+/// Fiduccia-Mattheyses passes over `part` while one strictly increases
+/// the cut ([`refine_cut`]), the statement's status checked before each;
+/// each kept pass is traced if `traced` (the test trace).
+///
+/// # Errors
+///
+/// The status check's error (25N14).
+fn refine_cuts(
+    net: &Net,
+    mem: &Mem<'_>,
+    part: &mut [usize],
+    k: usize,
+    min: usize,
+    traced: bool,
+) -> Result<(), Error> {
+    loop {
+        mem.check_now()?;
+        if !refine_cut(net, part, k, min) {
+            return Ok(());
+        }
+        if traced {
+            trace!("fm", "{part:?}");
+        }
+    }
 }
 
 /// Local search of a k-cut (module documentation).
@@ -1975,9 +2019,7 @@ fn max_k_cut<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output
         trace!("construct", "{part:?}");
         cut_search(&net, sched, &classes, &mut part, k, min)?;
         trace!("search", "{part:?}");
-        while refine_cut(&net, &mut part, k, min) > 0.0 {
-            trace!("fm", "{part:?}");
-        }
+        refine_cuts(&net, r.mem, &mut part, k, min, true)?;
         let mut value = cut(&net, &part);
         trace!("cut", "{value:?}");
         for o in 1..=order {
@@ -1996,7 +2038,7 @@ fn max_k_cut<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output
                 }
             }
             cut_search(&net, sched, &classes, &mut trial, k, min)?;
-            while refine_cut(&net, &mut trial, k, min) > 0.0 {}
+            refine_cuts(&net, r.mem, &mut trial, k, min, false)?;
             let x = cut(&net, &trial);
             if x > value {
                 value = x;

@@ -1310,6 +1310,36 @@ fn endpoint_ok(deleted: u64, node: Option<Stamps>) -> bool {
     }
 }
 
+/// Whether garbage collection has removed the entry `key` of `tree`,
+/// deleted at `deleted` (0: live), which is absent (rmp #210): it carried
+/// a delete stamp and its garbage-tree entry is gone. A pass removes the
+/// targets of one chunk of garbage entries per internal batch, in
+/// garbage-key order `(deleted_ts, tree, key)`
+/// ([`crate::storage::btree::garbage_key`], [`crate::tx::gc`]), and
+/// releases the commit latch between batches, so the entries one commit
+/// deleted can go in different batches: a `DETACH DELETE`'s edge records
+/// before their adjacency entries. Between two batches, and after a pass
+/// that stopped between them until the next pass, a delete-stamped entry
+/// lacks its removed counterpart; no snapshot sees either. PostgreSQL's
+/// amcheck likewise fingerprints only the heap tuples its MVCC snapshot
+/// sees and skips dead index items, which VACUUM removes apart from their
+/// heap tuples (R-PG @ `71e406c` `contrib/amcheck/verify_nbtree.c:423-436,
+/// 1474`).
+///
+/// # Errors
+///
+/// Storage errors of the garbage-tree lookup.
+fn collected(store: &Store<'_>, deleted: u64, tree: Tree, key: &[u8]) -> Result<bool> {
+    if deleted == 0 {
+        return Ok(false);
+    }
+    let Some(garbage) = store.trees.garbage() else {
+        return Ok(true);
+    };
+    let gk = crate::storage::btree::garbage_key(deleted, tree.id(), key);
+    Ok(store.get_stamps(garbage, &gk)?.is_none())
+}
+
 /// The cross-tree checks of graph `gid` (see [`Engine::check_graphs`]):
 /// [`graph_is_clean`] decides in two sequential scans whether the graph
 /// has no problem; only if it may have one does [`check_graph_exact`]
@@ -1335,6 +1365,8 @@ fn check_graph(store: &Store<'_>, gid: u64, g: &Graph, p: &mut Problems) -> Resu
 /// checked in the adjacency scan with the entry's stamp, which the
 /// equality makes the edge's; the scan meets each node's entries together,
 /// in node order, so it reads each node once. It holds one entry at a time.
+/// While garbage collection is between two batches ([`collected`]), the
+/// sets differ and the exact pass decides.
 fn graph_is_clean(store: &Store<'_>, g: &Graph) -> Result<bool> {
     let mut clean = true;
     let mut want = Fingerprint::default();
@@ -1389,7 +1421,9 @@ fn graph_is_clean(store: &Store<'_>, g: &Graph) -> Result<bool> {
 
 /// The cross-tree checks of graph `gid`, reporting each problem: one scan
 /// of the edge tree and one of the adjacency tree, each with point
-/// lookups in the other trees, so the check holds one entry at a time.
+/// lookups in the other trees, so the check holds one entry at a time. A
+/// delete-stamped entry whose counterpart garbage collection has removed
+/// ([`collected`]) is no problem.
 fn check_graph_exact(store: &Store<'_>, gid: u64, g: &Graph, p: &mut Problems) -> Result<()> {
     let mut err: Option<Error> = None;
     let (mut a_val, mut n_val) = (Vec::new(), Vec::new());
@@ -1408,6 +1442,7 @@ fn check_graph_exact(store: &Store<'_>, gid: u64, g: &Graph, p: &mut Problems) -
                     edge,
                 };
                 match store.get_stamped(g.adj, &adj_key(a), &mut a_val)? {
+                    None if collected(store, st.deleted, g.adj, &adj_key(a))? => {}
                     None => p.push(format!(
                         "graph {gid}: edge {edge} has no adjacency entry {a:?}"
                     )),
@@ -1440,15 +1475,24 @@ fn check_graph_exact(store: &Store<'_>, gid: u64, g: &Graph, p: &mut Problems) -
         return Err(e);
     }
     let mut e_val = Vec::new();
-    store.scan_prefix_stamped(g.adj, b"", |k, _, _| {
+    store.scan_prefix_stamped(g.adj, b"", |k, _, st| {
         let Some(a) = decode_adj(k) else {
             p.push(format!("graph {gid}: malformed adjacency key {k:?}"));
             return true;
         };
         // The stamps of an entry whose edge matches were compared in the
         // edge scan.
-        match store.get_stamped(g.edges, &element_key(a.edge), &mut e_val) {
-            Ok(found) => {
+        let ek = element_key(a.edge);
+        // `None`: the edge was collected before this entry.
+        let found = store
+            .get_stamped(g.edges, &ek, &mut e_val)
+            .and_then(|found| match found {
+                None if collected(store, st.deleted, g.edges, &ek)? => Ok(None),
+                found => Ok(Some(found)),
+            });
+        match found {
+            Ok(None) => true,
+            Ok(Some(found)) => {
                 let ends = found.and_then(|_| edge_ends(&e_val));
                 let matches = ends.is_some_and(|(src, dst, ty)| {
                     let (at, nbr) = if a.dir == OUT { (src, dst) } else { (dst, src) };

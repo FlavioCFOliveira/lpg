@@ -210,3 +210,83 @@ fn the_fingerprint_pass_agrees_with_the_exact_pass_on_random_graphs() {
         );
     }
 }
+
+/// rmp #210: garbage collection removes the entries one commit deleted in
+/// several internal batches, one per chunk of garbage entries, in garbage
+/// key order (`deleted_ts`, tree, key), so the node and edge records of a
+/// `DETACH DELETE` can go before their adjacency entries. A check between
+/// two batches, or after a pass stopped between them, finds delete-stamped
+/// adjacency entries whose edge is gone and whose edge's garbage entry is
+/// consumed: collection in progress, which the check accepts, while a live
+/// entry of a collected edge is still reported; the next pass removes the
+/// rest.
+#[test]
+fn a_collection_stopped_between_two_chunks_is_no_problem() {
+    let (_d, e) = db();
+    pause_gc(&e);
+    let ty = e.token(TokenKind::EdgeType, "T").unwrap();
+    // 1 node + 400 edge records + 800 adjacency entries in one commit:
+    // more than one chunk, cut inside the adjacency entries.
+    let n_edges = 400;
+    assert!(1 + 3 * n_edges > crate::tx::gc::CHUNK);
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+    let [hub, x] = [(); 2].map(|()| tx.create_node(&g, &[], &[]).unwrap());
+    let edges: Vec<u64> = (0..n_edges)
+        .map(|_| tx.create_edge(&g, hub, x, ty, &[]).unwrap())
+        .collect();
+    tx.commit().unwrap();
+    raw(&e, &|tx, g| assert!(tx.delete_node(g, hub, true).unwrap()));
+    assert_eq!(e.check_integrity().unwrap(), Vec::<String>::new());
+    e.core().mvcc.gc_trace().stop_after_chunks = 1;
+    assert!(crate::tx::gc::pass(e.core()).is_err(), "the pass stops");
+    // The state between two batches: every edge record collected, some of
+    // their adjacency entries still there, delete-stamped.
+    let store = e.store();
+    let left_edges = edges
+        .iter()
+        .filter(|id| {
+            store
+                .get_stamps(g.edges, &element_key(**id))
+                .unwrap()
+                .is_some()
+        })
+        .count();
+    let mut left_adj = 0;
+    store
+        .scan_prefix_stamped(g.adj, b"", |_, _, st| {
+            assert_ne!(st.deleted, 0, "a live entry");
+            left_adj += 1;
+            true
+        })
+        .unwrap();
+    assert_eq!(left_edges, 0);
+    assert!(left_adj > 0 && left_adj < 2 * n_edges, "{left_adj}");
+    // The entry sets differ, so the exact pass decides, and finds nothing.
+    assert_eq!(passes(&e), (false, vec![]));
+    assert_eq!(e.check_integrity().unwrap(), Vec::<String>::new());
+    // A live entry of a collected edge is corruption, still reported.
+    let live = adj_key(Adj {
+        node: hub,
+        dir: OUT,
+        ty,
+        nbr: x,
+        edge: edges[0],
+    });
+    raw(&e, &|tx, g| tx.put(g.adj, &live, &[]).unwrap());
+    let (clean, exact) = passes(&e);
+    assert!(!clean);
+    assert!(
+        exact.iter().any(|m| m.contains("belongs to no edge")),
+        "{exact:?}"
+    );
+    raw(&e, &|tx, g| assert!(tx.delete(g.adj, &live).unwrap()));
+    // The next pass removes the rest.
+    e.core().mvcc.gc_trace().stop_after_chunks = 0;
+    crate::tx::gc::pass(e.core()).unwrap();
+    let store = e.store();
+    store
+        .scan_prefix_stamped(g.adj, b"", |k, _, _| panic!("entry left: {k:?}"))
+        .unwrap();
+    assert_eq!(e.check_integrity().unwrap(), Vec::<String>::new());
+}
