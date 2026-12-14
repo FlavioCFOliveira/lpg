@@ -508,6 +508,14 @@ fn logic(node: &mut RunNode, th: &mut Thread<'_>) -> Result<Done, TaskError> {
     }
 }
 
+/// Publishes the counters of a leaf task's own engines
+/// ([`PerfTask::publish_metrics`]); a sequence's runs see its leaves'.
+fn publish_task_metrics(node: &RunNode) {
+    if let RunNode::Leaf(l) = node {
+        l.task.publish_metrics();
+    }
+}
+
 fn no_stats(node: &RunNode) -> bool {
     match node {
         RunNode::Leaf(l) => l.task.should_not_record_stats(),
@@ -581,15 +589,20 @@ pub(crate) fn run_and_maybe_stats(
         pending.run_num,
         matches!(node, RunNode::Leaf(_)),
     );
+    publish_task_metrics(node);
     let probes = run.probes();
     let s = probes.start();
     let t0 = s.t0;
     let r = limited_logic(node, th, limit);
     // The buffer pool publishes its hit and miss counters only at
     // checkpoints; publishing them at both ends of the interval (outside
-    // the measured figures) makes them the run's own (rmp #192 FINDING).
-    let (t1, resources) = probes.end_with(s, || crate::ext::publish_pool_metrics(run));
-    crate::ext::after_run(run, &th.path, pending.run_num, hook);
+    // the measured figures) makes them the run's own (rmp #192 FINDING),
+    // for the run's database and for a task's own engines (rmp #122).
+    let (t1, resources) = probes.end_with(s, || {
+        crate::ext::publish_pool_metrics(run);
+        publish_task_metrics(node);
+    });
+    let extras = crate::ext::after_run(run, &th.path, pending.run_num, hook);
     let label = th.label.take();
     let started1 = run.started_workers.load(Ordering::Relaxed);
     let shared = th.concurrent
@@ -647,7 +660,8 @@ pub(crate) fn run_and_maybe_stats(
         failed: u64::from(!ok),
         label,
     };
-    run.points().mark_end(pending, stats, scheduled);
+    run.points()
+        .mark_end_with(pending, stats, scheduled, extras);
     tear_down(node, th)?;
     Ok(done)
 }
@@ -809,6 +823,14 @@ fn run_serial(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> 
             }
         }
     });
+    // The sequence has ended: its tasks release what they hold
+    // ([`PerfTask::close`]); a nested sequence closed its own when it
+    // ended.
+    for child in &mut seq.children {
+        if let RunNode::Leaf(l) = child {
+            l.task.close();
+        }
+    }
     if let Some(e) = fatal {
         return Err(e);
     }

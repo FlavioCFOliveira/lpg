@@ -2,7 +2,7 @@
 #
 # Purpose: when a read is disk-bound and would gain from more cache, when the
 # buffer pool thrashes, and where more cache stops paying back (the knee of
-# the miss-ratio curve), for three access patterns: a label scan, 2-hop
+# the miss-ratio curve), for three access patterns: a label scan, one-hop
 # expansions and point lookups through an index; each cold (OS cache dropped
 # and pool emptied by EvictOsCache) and warm.
 # Pattern: luceneutil cold runs (benchUtil.py runSimpleSearchBench, :1226)
@@ -16,14 +16,33 @@
 # the round's cap (an empty pool), then "ScanCold", "ExpandCold",
 # "PointCold"; Warm; then "ScanWarm", "ExpandWarm", "PointWarm".
 #
+# Working sets (rmp #124 FINDING, long-run step 2): the label scan reads
+# about 700 pages (5.5 MiB) of the 336 MiB database, and the expansions and
+# lookups started from the default sample, the first 1 000 keys (`LIMIT
+# 1000`): every cold read fitted the 10 % cap, so the caps did not order
+# their faults. The expansions and lookups therefore draw their start keys
+# from every node (sample=, the 10^6 keys) and repeat 20 000 times: the
+# one-hop expansions read the adjacency of random nodes across the
+# database (about 100 MB read from disk per cold pass, more than the 10 %
+# cap and less than the 100 % cap), and the lookups read random index
+# leaves. Each pattern is one measured sequence of 20 000 operations (`>`:
+# no statistics per operation, no residency probe per operation). One hop,
+# not two: from random starts the second hop lands on the Zipf hubs, whose
+# adjacency dominated the run time and varied between rounds. The label
+# scan stays one pass: a pass over distinct pages faults each page once
+# whatever the cap, so it cannot order the caps; it is kept for its
+# disk-bound and cached verdicts.
+#
 # Metrics to read: the cache column (verdict and its rule) of every named
 # task; the pool hit ratio, the OS-cache hit ratio, evictions per fault,
 # dirty flushes per eviction and the unused-eviction share (cache
-# diagnosis); fincore residency before and after (cache.residency); the
-# CacheSweep tables: faults per operation against memory.cap and the knee;
-# read_bytes (persistent storage only: on tmpfs every read is cached).
+# diagnosis); fincore residency before and after the scans
+# (cache.residency); the CacheSweep tables: faults per operation against
+# memory.cap and the knee; read_bytes (persistent storage only: on tmpfs
+# every read is cached).
 # Expected shape (rmp #124 AC): more page-cache faults at 1 % than at 10 %,
-# and more at 10 % than at 100 %.
+# and more at 10 % than at 100 %, for the cold reads whose working set
+# exceeds the 10 % cap: ExpandCold_20000 and PointCold_20000.
 #
 # Checks: the load digest of BulkImport; the result checksums of the scans,
 # expansions and lookups, equal across the three rounds (no write runs after
@@ -55,24 +74,24 @@ SetProp(memory.cap, cap:1%:10%:100%)
     OpenDatabase
     OpenSession
     { "ScanCold" ScanLabel(label=N) }
-    { "ExpandCold" Expand(2, T0, out) } : 200
-    { "PointCold" LookupByIndex(label=N, key=id) } : 2000
+    { "ExpandCold" Expand(1, T0, out, sample=MATCH (n:N) RETURN n.id) > : 20000
+    { "PointCold" LookupByIndex(label=N, key=id, sample=MATCH (n:N) RETURN n.id) > : 20000
     CloseSession
     Warm
     OpenSession
     { "ScanWarm" ScanLabel(label=N) }
-    { "ExpandWarm" Expand(2, T0, out) } : 200
-    { "PointWarm" LookupByIndex(label=N, key=id) } : 2000
+    { "ExpandWarm" Expand(1, T0, out, sample=MATCH (n:N) RETURN n.id) > : 20000
+    { "PointWarm" LookupByIndex(label=N, key=id, sample=MATCH (n:N) RETURN n.id) > : 20000
     CloseSession
     CloseDatabase
     NewRound
 } : 3
 
 CacheSweep(ScanCold)
-CacheSweep(ExpandCold_200)
-CacheSweep(PointCold_2000)
+CacheSweep(ExpandCold_20000)
+CacheSweep(PointCold_20000)
 CacheSweep(ScanWarm)
-CacheSweep(ExpandWarm_200)
-CacheSweep(PointWarm_2000)
+CacheSweep(ExpandWarm_20000)
+CacheSweep(PointWarm_20000)
 RepSumByNameRound
 RepSumByName

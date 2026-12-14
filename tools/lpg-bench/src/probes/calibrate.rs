@@ -33,6 +33,9 @@ pub struct Calibration {
     /// Median cost of one 64-byte allocation and its free through the
     /// counting allocator, ns.
     pub alloc_pair_ns: u64,
+    /// The counting overhead ([`AllocOverhead`]), or why it was not
+    /// measured.
+    pub alloc_overhead: Result<AllocOverhead, String>,
     /// Median elapsed time of an empty interval with every probe, ns: the
     /// probe cost a task's elapsed time contains.
     pub empty_interval_ns: u64,
@@ -49,6 +52,86 @@ pub struct Calibration {
     pub residual_rchar: u64,
     /// Median residual: read system calls.
     pub residual_syscr: u64,
+}
+
+/// Pairs per batch of the overhead calibration on one thread, and batches.
+const OVH_PAIRS: u64 = 1000;
+const OVH_SAMPLES: usize = 101;
+/// Pairs per thread per batch with several threads, and batches.
+const OVH_MT_PAIRS: u64 = 5_000;
+const OVH_MT_SAMPLES: usize = 11;
+/// The most threads of the contended calibration.
+const OVH_MAX_THREADS: usize = 8;
+
+/// What the counting allocator adds to an allocation and its free (rmp
+/// #122 DECISION): the median time of a 64-byte allocation and its free
+/// counted, minus the same uncounted (`mod_alloc::set_counting`), on one
+/// thread and with `threads` threads allocating at once. With several
+/// threads the counters' shared cache lines (live bytes and blocks) make
+/// it far larger; that figure is the worst case of a task whose threads
+/// allocate without pause.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AllocOverhead {
+    /// Counted pair, one thread, ns.
+    pub counted_ns: f64,
+    /// Uncounted pair, one thread, ns.
+    pub uncounted_ns: f64,
+    /// Threads of the contended measurement.
+    pub threads: u64,
+    /// Counted pair per thread with `threads` threads at once, ns.
+    pub counted_mt_ns: f64,
+    /// Uncounted pair per thread with `threads` threads at once, ns.
+    pub uncounted_mt_ns: f64,
+}
+
+impl AllocOverhead {
+    /// The overhead per allocation on one thread, ns (≥ 0).
+    #[must_use]
+    pub fn per_alloc_ns(&self) -> f64 {
+        (self.counted_ns - self.uncounted_ns).max(0.0)
+    }
+
+    /// The overhead per allocation with [`AllocOverhead::threads`] threads
+    /// allocating at once, ns (≥ 0).
+    #[must_use]
+    pub fn per_alloc_mt_ns(&self) -> f64 {
+        (self.counted_mt_ns - self.uncounted_mt_ns).max(0.0)
+    }
+
+    /// The time `allocs` allocation events of a run add, ns: the one-thread
+    /// figure for a run that had the process to itself, the contended one
+    /// (an upper bound) for a `shared` run.
+    #[must_use]
+    pub fn of(&self, allocs: u64, shared: bool) -> f64 {
+        #[allow(clippy::cast_precision_loss)]
+        let n = allocs as f64;
+        n * if shared {
+            self.per_alloc_mt_ns()
+        } else {
+            self.per_alloc_ns()
+        }
+    }
+
+    /// Measures it (module documentation of [`super::alloc::pair_ns`]).
+    #[must_use]
+    pub fn measure() -> AllocOverhead {
+        let threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .clamp(1, OVH_MAX_THREADS);
+        // Uncounted batches first, then counted ones: each figure is the
+        // median of its own batches.
+        let uncounted_ns = super::alloc::pair_ns(1, OVH_PAIRS, OVH_SAMPLES, false);
+        let counted_ns = super::alloc::pair_ns(1, OVH_PAIRS, OVH_SAMPLES, true);
+        let uncounted_mt_ns = super::alloc::pair_ns(threads, OVH_MT_PAIRS, OVH_MT_SAMPLES, false);
+        let counted_mt_ns = super::alloc::pair_ns(threads, OVH_MT_PAIRS, OVH_MT_SAMPLES, true);
+        AllocOverhead {
+            counted_ns,
+            uncounted_ns,
+            threads: threads as u64,
+            counted_mt_ns,
+            uncounted_mt_ns,
+        }
+    }
 }
 
 fn median(mut v: Vec<u64>) -> u64 {
@@ -99,6 +182,11 @@ impl Calibration {
         let alloc_pair_ns = time(|| {
             black_box(vec![0u8; 64]);
         });
+        let alloc_overhead = if super::alloc::counting() {
+            Ok(AllocOverhead::measure())
+        } else {
+            Err(super::alloc::NOT_COUNTED.to_owned())
+        };
         let mut empty = Vec::with_capacity(ROUNDS);
         let mut whole = Vec::with_capacity(ROUNDS);
         let (mut cpu, mut allocs, mut bytes, mut rchar, mut syscr) = (
@@ -139,6 +227,7 @@ impl Calibration {
             status_ns,
             io_ns,
             alloc_pair_ns,
+            alloc_overhead,
             empty_interval_ns: median(empty),
             probe_pair_ns: median(whole),
             residual_cpu_us: if cpu.is_empty() { 0 } else { median_i(cpu) },
@@ -156,6 +245,42 @@ impl Calibration {
         elapsed_ns < BATCH_FACTOR.saturating_mul(self.empty_interval_ns.max(1))
     }
 
+    /// The time the counting allocator added to a run of `allocs`
+    /// allocation events, ns ([`AllocOverhead::of`]), or why it is
+    /// unavailable.
+    ///
+    /// # Errors
+    ///
+    /// The overhead was not measured (`alloc.count=false`).
+    pub fn alloc_overhead_of(&self, allocs: u64, shared: bool) -> Result<f64, String> {
+        self.alloc_overhead
+            .as_ref()
+            .map(|o| o.of(allocs, shared))
+            .map_err(Clone::clone)
+    }
+
+    /// The counting overhead as one line of a report.
+    #[must_use]
+    pub fn alloc_overhead_text(&self) -> String {
+        match &self.alloc_overhead {
+            Ok(o) => format!(
+                "counting allocator overhead: {:.1} ns per allocation and its free on one thread \
+                 ({:.1} counted − {:.1} uncounted), {:.1} ns per thread with {} threads allocating \
+                 at once ({:.1} − {:.1}); allocation-sensitive figures (elapsed time, time per \
+                 operation) contain it: allocProbe = allocations × the one-thread figure, × the \
+                 contended figure (an upper bound) for a shared run",
+                o.per_alloc_ns(),
+                o.counted_ns,
+                o.uncounted_ns,
+                o.per_alloc_mt_ns(),
+                o.threads,
+                o.counted_mt_ns,
+                o.uncounted_mt_ns,
+            ),
+            Err(e) => format!("counting allocator overhead: none: {e}"),
+        }
+    }
+
     /// The calibration as printed at the start of a run.
     #[must_use]
     pub fn text(&self) -> String {
@@ -167,7 +292,8 @@ impl Calibration {
              probe pair (start + end, between tasks): {} ns\n\
              empty interval (inside every elapsed time): {} ns; tasks shorter than {} ns are \
              flagged to be batched as {{ X > : N\n\
-             residual per interval: CPU {} µs, {} allocations ({} B), rchar {} B, syscr {}",
+             residual per interval: CPU {} µs, {} allocations ({} B), rchar {} B, syscr {}\n\
+             {}",
             self.timer_pair_ns,
             self.timer_resolution_ns,
             self.rusage_ns,
@@ -182,6 +308,7 @@ impl Calibration {
             self.residual_alloc_bytes,
             self.residual_rchar,
             self.residual_syscr,
+            self.alloc_overhead_text(),
         )
     }
 
@@ -196,6 +323,18 @@ impl Calibration {
             "proc_status_ns": self.status_ns,
             "proc_io_ns": self.io_ns,
             "alloc_pair_ns": self.alloc_pair_ns,
+            "alloc_overhead": match &self.alloc_overhead {
+                Ok(o) => serde_json::json!({
+                    "per_alloc_ns": o.per_alloc_ns(),
+                    "counted_ns": o.counted_ns,
+                    "uncounted_ns": o.uncounted_ns,
+                    "threads": o.threads,
+                    "per_alloc_mt_ns": o.per_alloc_mt_ns(),
+                    "counted_mt_ns": o.counted_mt_ns,
+                    "uncounted_mt_ns": o.uncounted_mt_ns,
+                }),
+                Err(e) => serde_json::json!({ "unavailable": e }),
+            },
             "probe_pair_ns": self.probe_pair_ns,
             "empty_interval_ns": self.empty_interval_ns,
             "batch_below_ns": BATCH_FACTOR * self.empty_interval_ns,

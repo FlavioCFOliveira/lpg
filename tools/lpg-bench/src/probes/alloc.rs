@@ -11,6 +11,13 @@
 //! windows at once (mod-alloc `WINDOW_SLOTS`). The deallocation count is
 //! not kept by the crate, so it is reported unavailable; the bytes freed
 //! are exact: bytes allocated minus the change of live bytes.
+//!
+//! The crate is vendored with two patches (`vendor/mod-alloc/VENDORED.md`)
+//! and built optimised (rmp #122 DECISION): its probe allocation survives
+//! optimisation, and counting can be turned off. The calibration measures
+//! the counting overhead per allocation with it ([`pair_ns`]), and the
+//! property `alloc.count=false` times a run without counting ([`stop_counting`]):
+//! every allocation figure of such a run is unavailable, with the reason.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -27,6 +34,7 @@ static OPEN_WINDOWS: AtomicUsize = AtomicUsize::new(0);
 pub struct AllocStart {
     snap: AllocStats,
     window: Option<Profiler>,
+    counting: bool,
 }
 
 /// The heap use of an interval.
@@ -60,6 +68,79 @@ impl AllocDelta {
     }
 }
 
+/// Why every allocation figure of a run is unavailable when it does not
+/// count (`alloc.count=false`).
+pub const NOT_COUNTED: &str = "alloc.count=false: this run times without the counting allocator, so it counts \
+     no allocation";
+
+/// Whether allocation events are counted (they are unless
+/// [`stop_counting`] ran).
+#[must_use]
+pub fn counting() -> bool {
+    mod_alloc::counting()
+}
+
+/// Stops counting for the rest of the process (`alloc.count=false`): the
+/// allocator then adds one relaxed load per call to the system allocator.
+/// The installed allocator is found first, while counting is on, so that
+/// the switch never hides it.
+pub fn stop_counting() {
+    drop(Profiler::start());
+    mod_alloc::set_counting(false);
+}
+
+/// The time of one 64-byte allocation and its free, ns: the median of
+/// `samples` batches of `pairs` pairs, counted or not. With `threads` > 1,
+/// each batch runs `pairs` pairs on each of `threads` threads started
+/// together (a barrier), each timing its own loop, and the batch's figure
+/// is their mean: the threads allocate at once, as a parallel task's do.
+/// Counting is switched off only around the uncounted batches, whose
+/// blocks (the pairs', the threads' own) are all freed before it is
+/// switched back, so the live counters do not drift; the caller runs it
+/// while no other thread of the process allocates (the calibration,
+/// before any task).
+#[must_use]
+pub fn pair_ns(threads: usize, pairs: u64, samples: usize, counted: bool) -> f64 {
+    fn batch(pairs: u64) -> u64 {
+        let t0 = super::mono_ns();
+        for _ in 0..pairs {
+            let v: Vec<u8> = Vec::with_capacity(std::hint::black_box(64));
+            std::hint::black_box(&v);
+            drop(v);
+        }
+        super::mono_ns() - t0
+    }
+    let was = mod_alloc::counting();
+    let mut v = Vec::with_capacity(samples);
+    for _ in 0..samples {
+        if !counted {
+            mod_alloc::set_counting(false);
+        }
+        let ns = if threads <= 1 {
+            batch(pairs)
+        } else {
+            let start = std::sync::Barrier::new(threads);
+            let total: u64 = std::thread::scope(|s| {
+                let hs: Vec<_> = (0..threads)
+                    .map(|_| {
+                        s.spawn(|| {
+                            start.wait();
+                            batch(pairs)
+                        })
+                    })
+                    .collect();
+                hs.into_iter().map(|h| h.join().unwrap_or(0)).sum()
+            });
+            total / threads as u64
+        };
+        mod_alloc::set_counting(was);
+        #[allow(clippy::cast_precision_loss)]
+        v.push(ns as f64 / pairs.max(1) as f64);
+    }
+    v.sort_by(f64::total_cmp);
+    v.get(v.len() / 2).copied().unwrap_or(0.0)
+}
+
 /// Opens an interval.
 #[must_use]
 pub fn start() -> AllocStart {
@@ -72,12 +153,23 @@ pub fn start() -> AllocStart {
     AllocStart {
         snap: crate::ALLOCATOR.snapshot(),
         window,
+        counting: counting(),
     }
 }
 
-/// Closes an interval.
-#[must_use]
-pub fn end(s: AllocStart) -> AllocDelta {
+/// Closes an interval; [`NOT_COUNTED`] when counting was off at its start
+/// or its end.
+///
+/// # Errors
+///
+/// [`NOT_COUNTED`].
+pub fn end(s: AllocStart) -> Result<AllocDelta, String> {
+    if !s.counting || !counting() {
+        if s.window.is_some() {
+            OPEN_WINDOWS.fetch_sub(1, Ordering::Relaxed);
+        }
+        return Err(NOT_COUNTED.to_owned());
+    }
     let (peak_bytes, peak_available) = match s.window {
         Some(w) => {
             let p = w.stop().peak_bytes;
@@ -94,14 +186,14 @@ pub fn end(s: AllocStart) -> AllocDelta {
     let live_blocks = now.live_count as i64 - s.snap.live_count as i64;
     #[allow(clippy::cast_sign_loss, clippy::cast_possible_wrap)]
     let freed_bytes = (bytes as i64 - live_change).max(0) as u64;
-    AllocDelta {
+    Ok(AllocDelta {
         count: now.alloc_count.wrapping_sub(s.snap.alloc_count),
         bytes,
         freed_bytes,
         peak_bytes,
         peak_available,
         live_blocks,
-    }
+    })
 }
 
 /// Why the deallocation count is not reported (Reporting honesty, rule 3).

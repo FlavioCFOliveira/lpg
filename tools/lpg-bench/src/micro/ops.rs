@@ -197,6 +197,11 @@ impl OpsBench {
 }
 
 impl Bench for OpsBench {
+    fn publish_metrics(&self) {
+        super::publish_engine(self.engine.as_ref());
+        super::publish_engine(self.restored.as_ref());
+    }
+
     fn prepare(&mut self, cx: &Cx<'_>) -> Result<String, TaskError> {
         match self.kind {
             Kind::Read => {

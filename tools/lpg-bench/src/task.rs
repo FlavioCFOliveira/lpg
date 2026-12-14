@@ -230,6 +230,27 @@ pub trait PerfTask: Send {
     /// A copy for another thread of a parallel sequence (Lucene `clone`).
     fn clone_task(&self) -> Box<dyn PerfTask>;
 
+    /// Releases what the task holds (databases, pools, files) once the
+    /// serial sequence that runs it has ended its repetitions; if that
+    /// sequence runs again (inside another repeated sequence), the task
+    /// prepares again. Lucene's `PerfTask.close` (`PerfTask.java:122`) runs
+    /// only when the whole algorithm ends (`Algorithm.close`,
+    /// `TaskSequence.close`), so every task kept its state, and a
+    /// micro-benchmark its database and pool, until the run ended (rmp
+    /// #122 FINDING: 11 databases at once in `algs/micro/btree.alg`).
+    /// Clones of parallel and background tasks are dropped when their
+    /// thread ends. Nothing by default.
+    fn close(&mut self) {}
+
+    /// Publishes the counters that the task's own engines keep and publish
+    /// only on request (the buffer pool's hits and faults) to the run's
+    /// metrics sink. The executor calls it at both ends of each of the
+    /// task's measured runs, outside the measured figures, as it does for
+    /// the run's database (`crate::ext::publish_pool_metrics`), so that
+    /// those counters are the run's own (rmp #122, #192). Nothing by
+    /// default.
+    fn publish_metrics(&self) {}
+
     /// Whether the run records no statistics (Lucene
     /// `shouldNotRecordStats`: report and some control tasks).
     fn should_not_record_stats(&self) -> bool {

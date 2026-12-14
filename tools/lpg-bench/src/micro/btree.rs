@@ -306,6 +306,10 @@ impl BtreeBench {
 }
 
 impl Bench for BtreeBench {
+    fn publish_metrics(&self) {
+        super::publish_engine(self.engine.as_ref());
+    }
+
     fn prepare(&mut self, cx: &Cx<'_>) -> Result<String, TaskError> {
         let dir = cx.env.dir.join("db");
         std::fs::create_dir_all(&dir).or_fail("create db directory")?;

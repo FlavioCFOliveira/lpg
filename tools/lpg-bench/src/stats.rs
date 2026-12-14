@@ -7,7 +7,8 @@
 //! [`TaskStats`] per task run (start, elapsed, round, run number, parallel
 //! tasks, records, counts by time), `add` for aggregation
 //! (`TaskStats.java:181-206`), and [`Points`], which numbers the runs and
-//! keeps their statistics (`Points.java:55, 72`). Elapsed time is in
+//! keeps their statistics (`Points.java:55, 72`), here in a spool file
+//! rather than the heap ([`crate::spool`]; rmp #124 FINDING). Elapsed time is in
 //! nanoseconds (Lucene: milliseconds), and each run carries its resources
 //! ([`Resources`]). Aggregates also keep the mean, variance and count of
 //! the per-run elapsed time (Welford), so that every mean is reported with
@@ -259,11 +260,13 @@ pub struct Pending {
     epoch: u64,
 }
 
-/// The statistics of a run (Lucene `Points`).
+/// The statistics of a run (Lucene `Points`). Each ended run's record goes
+/// to the spool ([`crate::spool`]): the heap keeps the run numbering, the
+/// latency histograms (one pair per task name) and 16 bytes of index per
+/// run.
 #[derive(Debug, Default)]
 pub struct Points {
-    stats: Vec<TaskStats>,
-    archive: Vec<TaskStats>,
+    spool: crate::spool::Spool,
     next_run: u64,
     epoch: u64,
     latency: BTreeMap<String, Latency>,
@@ -271,6 +274,16 @@ pub struct Points {
 }
 
 impl Points {
+    /// Points whose spool file is created in `dir` (the run's results
+    /// directory), else in the system temporary directory.
+    #[must_use]
+    pub fn with_spool_dir(dir: Option<std::path::PathBuf>) -> Points {
+        Points {
+            spool: crate::spool::Spool::in_dir(dir),
+            ..Points::default()
+        }
+    }
+
     /// Numbers a starting run (`markTaskStart`).
     pub fn mark_start(&mut self) -> Pending {
         let run_num = self.next_run;
@@ -281,13 +294,26 @@ impl Points {
         }
     }
 
+    /// Records an ended run (`markTaskEnd`) without extras
+    /// ([`Points::mark_end_with`]).
+    pub fn mark_end(&mut self, p: Pending, stats: TaskStats, scheduled_ns: Option<u64>) {
+        self.mark_end_with(p, stats, scheduled_ns, None);
+    }
+
     /// Records an ended run (`markTaskEnd`): `parallel_tasks` is the number
     /// of runs started since it started, and the latency histograms of its
     /// name get its service time and, when `scheduled_ns` is given, its
-    /// response time. A run that started before the last `ClearStats` is
-    /// kept only in the archive the results file is written from, as
-    /// Lucene drops it from its points.
-    pub fn mark_end(&mut self, p: Pending, mut stats: TaskStats, scheduled_ns: Option<u64>) {
+    /// response time; its record, with `extras`, goes to the spool. A run
+    /// that started before the last `ClearStats` is kept only for the
+    /// results file ([`Points::archive_records`]), as Lucene drops it from
+    /// its points.
+    pub fn mark_end_with(
+        &mut self,
+        p: Pending,
+        mut stats: TaskStats,
+        scheduled_ns: Option<u64>,
+        extras: Option<crate::ext::RunExtras>,
+    ) {
         stats.run_num = p.run_num;
         stats.parallel_tasks = self.next_run - 1 - p.run_num;
         if stats.outcome == Outcome::Ok {
@@ -298,32 +324,61 @@ impl Points {
                 &mut [&mut self.latency_archive]
             };
             for m in maps.iter_mut() {
-                let l = m.entry(stats.name.clone()).or_insert_with(Latency::new);
+                let l = match m.get_mut(&stats.name) {
+                    Some(l) => l,
+                    None => m.entry(stats.name.clone()).or_insert_with(Latency::new),
+                };
                 let _ = l.service.record(stats.elapsed_ns.max(1));
                 if let Some(r) = response {
                     let _ = l.response.record(r);
                 }
             }
         }
-        if p.epoch == self.epoch {
-            self.stats.push(stats.clone());
-        }
-        self.archive.push(stats);
+        self.spool.push(p.run_num, p.epoch, &stats, extras.as_ref());
     }
 
-    /// The runs since the last `ClearStats`, in start order.
+    /// The records of the runs since the last `ClearStats`, in start order,
+    /// read one at a time ([`crate::spool::Records`]).
+    pub fn records(&mut self) -> crate::spool::Records {
+        self.spool.records(Some(self.epoch), self.epoch)
+    }
+
+    /// The records of every ended run of the process, in start order.
+    pub fn archive_records(&mut self) -> crate::spool::Records {
+        self.spool.records(None, self.epoch)
+    }
+
+    /// The runs since the last `ClearStats`, in start order, all in memory:
+    /// for tests and small runs. The framework's own readers stream
+    /// [`Points::records`].
+    ///
+    /// # Panics
+    ///
+    /// When the spool cannot be read (a failed write or read of the spool
+    /// file).
     #[must_use]
-    pub fn task_stats(&self) -> Vec<TaskStats> {
-        let mut v = self.stats.clone();
-        v.sort_by_key(|s| s.run_num);
+    pub fn task_stats(&mut self) -> Vec<TaskStats> {
+        let mut r = self.records();
+        let v = r.by_ref().map(|x| x.stats).collect();
+        if let Err(e) = r.finish() {
+            panic!("the run's statistics cannot be read: {e}");
+        }
         v
     }
 
-    /// Every ended run of the process, in start order.
+    /// Every ended run of the process, in start order, all in memory: for
+    /// tests and small runs ([`Points::archive_records`]).
+    ///
+    /// # Panics
+    ///
+    /// As [`Points::task_stats`].
     #[must_use]
-    pub fn archive(&self) -> Vec<TaskStats> {
-        let mut v = self.archive.clone();
-        v.sort_by_key(|s| s.run_num);
+    pub fn archive(&mut self) -> Vec<TaskStats> {
+        let mut r = self.archive_records();
+        let v = r.by_ref().map(|x| x.stats).collect();
+        if let Err(e) = r.finish() {
+            panic!("the run's statistics cannot be read: {e}");
+        }
         v
     }
 
@@ -341,7 +396,6 @@ impl Points {
 
     /// `ClearStats`: drops the runs and histograms (the archive stays).
     pub fn clear(&mut self) {
-        self.stats.clear();
         self.latency.clear();
         self.epoch += 1;
     }

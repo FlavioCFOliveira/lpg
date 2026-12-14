@@ -33,6 +33,7 @@
 //!   the service time, and of the response time from the scheduled start
 //!   for a child of a rate-paced sequence.
 
+use std::borrow::Borrow as _;
 use std::collections::BTreeMap;
 
 use hdrhistogram::Histogram;
@@ -132,13 +133,21 @@ pub struct Report {
 }
 
 /// Selects, groups and aggregates `stats` (in start order) as `kind`
-/// does. Pure: the report tests call it on known statistics.
+/// does, in one pass: a slice, or the records read from the spool. Pure:
+/// the report tests call it on known statistics.
 #[must_use]
-pub fn compute(kind: Kind, prefix: Option<&str>, stats: &[TaskStats]) -> Report {
+pub fn compute<I>(kind: Kind, prefix: Option<&str>, stats: I) -> Report
+where
+    I: IntoIterator,
+    I::Item: std::borrow::Borrow<TaskStats>,
+{
     let mut rows: Vec<Row> = Vec::new();
     let mut index: BTreeMap<String, usize> = BTreeMap::new();
     let mut reported = 0;
-    for s in stats {
+    let mut out_of = 0;
+    for item in stats {
+        let s: &TaskStats = item.borrow();
+        out_of += 1;
         if kind.prefixed() && !s.name.starts_with(prefix.unwrap_or("")) {
             continue;
         }
@@ -193,7 +202,7 @@ pub fn compute(kind: Kind, prefix: Option<&str>, stats: &[TaskStats]) -> Report 
         prefix: prefix.map(str::to_owned),
         rows,
         reported,
-        out_of: stats.len(),
+        out_of,
     }
 }
 
@@ -216,7 +225,11 @@ fn avg(total: u64, runs: u64) -> u64 {
     total / runs.max(1)
 }
 
-fn columns(metrics: &[String], hw_on: bool) -> Vec<Col> {
+fn columns(
+    metrics: &[String],
+    hw_on: bool,
+    ovh: Result<crate::probes::calibrate::AllocOverhead, String>,
+) -> Vec<Col> {
     let mut c: Vec<Col> = vec![
         Col {
             header: "runCnt".into(),
@@ -310,6 +323,17 @@ fn columns(metrics: &[String], hw_on: bool) -> Vec<Col> {
             header: "allocs[#]".into(),
             io: false,
             cell: Box::new(|s| s.resources.alloc.clone().map(|a| a.count.to_string())),
+        },
+        Col {
+            // The time the counting allocator added to the elapsed time
+            // (rmp #122 DECISION), beside the figures it inflates.
+            header: "allocProbe[ms]".into(),
+            io: false,
+            cell: Box::new(move |s| {
+                let o = ovh.clone()?;
+                let a = s.resources.alloc.clone()?;
+                Ok(format!("{:.3}", o.of(a.count, s.shared) / 1e6))
+            }),
         },
         Col {
             header: "freed[B]".into(),
@@ -482,7 +506,11 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
         .unwrap_or_default();
     let hw = run.probes().hw_status();
     let tmpfs = run.environment().tmpfs();
-    let mut cols = columns(&metrics, hw.is_ok());
+    let mut cols = columns(
+        &metrics,
+        hw.is_ok(),
+        run.calibration().alloc_overhead.clone(),
+    );
     // The cache verdict (rmp #192): its rule and figures are in the cache
     // diagnosis at the end of the run.
     match crate::cache::Thresholds::from_config(&cfg) {
@@ -586,6 +614,8 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
         c.residual_rchar,
         c.residual_syscr
     ));
+    out.push_str(&c.alloc_overhead_text());
+    out.push('\n');
     if r.reported == 0 {
         out.push_str("No Matching Entries Were Found!\n");
         return out;
@@ -718,8 +748,13 @@ struct ReportTask {
 
 impl PerfTask for ReportTask {
     fn do_logic(&mut self, ctx: &mut TaskCtx<'_>) -> Result<u64, TaskError> {
-        let stats = ctx.run.points().task_stats();
-        let r = compute(self.kind, self.prefix.as_deref(), &stats);
+        let mut recs = ctx.run.points().records();
+        let r = compute(
+            self.kind,
+            self.prefix.as_deref(),
+            recs.by_ref().map(|x| x.stats),
+        );
+        recs.finish().map_err(TaskError::Fatal)?;
         let text = render(&r, ctx.run);
         ctx.run.log(&text);
         ctx.run.push_report(json(&r, ctx.run));

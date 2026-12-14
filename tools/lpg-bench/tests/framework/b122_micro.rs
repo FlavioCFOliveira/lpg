@@ -191,8 +191,8 @@ fn sub_microsecond_operation_is_batched() {
         .find(|r| r.name.contains("obs.counter"))
         .unwrap_or_else(|| panic!("{rows:?}"));
     assert_eq!(row.ops, (100_000, 100_000), "the batch size");
-    let text =
-        lpg_bench::micro::report::render(&rows, b.run_data().calibration().empty_interval_ns);
+    let c = b.run_data().calibration();
+    let text = lpg_bench::micro::report::render(&rows, c.empty_interval_ns, &c.alloc_overhead);
     println!("{text}");
     assert!(text.contains("100000"), "{text}");
     assert!(text.contains("probe"), "{text}");
@@ -234,4 +234,117 @@ fn bench_feature_adds_no_dependency() {
     let with = tree(&["--features", "bench"]);
     assert!(without.lines().count() > 10);
     assert_eq!(without, with);
+}
+
+/// The `page_cache.*` counter of a run, 0 when absent.
+fn counter(s: &lpg_bench::stats::TaskStats, name: &str) -> u64 {
+    s.resources.metrics.get(name).map_or(0, |d| d.value())
+}
+
+/// rmp #122 FINDING (long-run step 2): every `Micro(...)` row showed 0 hits
+/// and 0 faults, because lpg publishes its pool counters only at
+/// checkpoints and nothing published a micro-benchmark's engines inside
+/// the measured window. Each run's counters are now its own: a `pool.miss`
+/// batch of 100 fetches faults exactly 100 times in every run (its own
+/// check), a `btree.seek` batch reads the pool, and both get a cache
+/// verdict.
+#[test]
+fn micro_runs_publish_their_pool_counters_inside_the_window() {
+    let b = micro(
+        "m-publish",
+        &[
+            "pool.miss pages:512 batch:100",
+            "btree.seek nodes:2000 edges:8000 build_cap_mib:64 batch:100",
+        ],
+    );
+    let t = lpg_bench::cache::Thresholds::default();
+    let stats = b.run_data().points().task_stats();
+    let miss: Vec<_> = stats
+        .iter()
+        .filter(|s| s.name.starts_with("Micro(pool.miss"))
+        .collect();
+    assert_eq!(miss.len(), 2);
+    for s in miss {
+        assert_eq!(
+            counter(s, lpg_bench::cache::names::FAULTS),
+            100,
+            "one fault per fetch, inside the run: {:?}",
+            s.resources.metrics
+        );
+        let d = lpg_bench::cache::diagnose_stats(s, &t);
+        assert!(d.verdict.is_ok(), "a verdict, not n/a: {d:?}");
+    }
+    let seek: Vec<_> = stats
+        .iter()
+        .filter(|s| s.name.starts_with("Micro(btree.seek"))
+        .collect();
+    assert_eq!(seek.len(), 2);
+    for s in seek {
+        let requests =
+            counter(s, lpg_bench::cache::names::HITS) + counter(s, lpg_bench::cache::names::FAULTS);
+        assert!(
+            requests >= 100,
+            "100 seeks read the pool at least once each: {:?}",
+            s.resources.metrics
+        );
+        let d = lpg_bench::cache::diagnose_stats(s, &t);
+        assert!(d.verdict.is_ok(), "a verdict, not n/a: {d:?}");
+    }
+}
+
+/// rmp #122 FINDING (long-run step 2): a finished micro task kept its
+/// database and pool until the run ended (11 databases at once in
+/// `algs/micro/btree.alg`). Once its sequence ends, its directory is gone
+/// before the next task runs.
+#[test]
+fn a_micro_task_releases_its_state_when_its_sequence_ends() {
+    let work = Scratch::ram("m-release");
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut reg = Registry::builtin();
+    let s2 = std::sync::Arc::clone(&seen);
+    reg.register("MicroDirs", move |_| {
+        #[derive(Clone)]
+        struct MicroDirs(std::sync::Arc<std::sync::Mutex<Vec<usize>>>);
+        impl lpg_bench::task::PerfTask for MicroDirs {
+            fn do_logic(
+                &mut self,
+                ctx: &mut lpg_bench::task::TaskCtx<'_>,
+            ) -> Result<u64, lpg_bench::task::TaskError> {
+                let dir = ctx.run.work_dir().expect("a work directory");
+                let n = std::fs::read_dir(dir)
+                    .unwrap()
+                    .filter(|e| {
+                        e.as_ref()
+                            .is_ok_and(|e| e.file_name().to_string_lossy().starts_with("micro-"))
+                    })
+                    .count();
+                self.0.lock().unwrap().push(n);
+                Ok(1)
+            }
+            fn clone_task(&self) -> Box<dyn lpg_bench::task::PerfTask> {
+                Box::new(self.clone())
+            }
+        }
+        Ok(Box::new(MicroDirs(std::sync::Arc::clone(&s2))) as Box<dyn lpg_bench::task::PerfTask>)
+    });
+    let text = "print.props=false\nlog.step=0\n\
+                { \"a\" Micro(pool.hit pages:64 batch:10) MicroDirs } : 2\n\
+                MicroDirs\n\
+                { \"b\" Micro(pool.hit pages:64 batch:10) } : 2\n\
+                MicroDirs\n";
+    let mut b = Benchmark::from_text(text, &[], &reg, support::opts_in(1, work.path())).unwrap();
+    b.execute().unwrap();
+    assert!(
+        b.run_data()
+            .points()
+            .task_stats()
+            .iter()
+            .all(|s| s.outcome == Outcome::Ok),
+        "every run ok"
+    );
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![1, 1, 0, 0],
+        "one directory while `a` runs, none once each sequence ended"
+    );
 }

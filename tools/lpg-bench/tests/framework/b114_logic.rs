@@ -381,3 +381,72 @@ fn same_file_and_seed_give_the_same_order_and_draws() {
     let c = snapshot(0xbeef);
     assert_ne!(a.0, c.0, "another seed draws other values");
 }
+
+/// rmp #124 FINDING (long-run step 2): the framework's heap grew by about
+/// 11.8 KB per task run (3.67 GB for the 312 350 runs of
+/// `ldbc-snb/interactive-mix.alg`), every run's statistics kept twice in
+/// memory. The records now go to the spool: over 20 000 more repetitions
+/// (40 000 runs: the sequence and its task) the live heap grows by the
+/// spool index (16 B per run, doubled at most by the vector's growth) and
+/// the spool's write buffer (below 1 MiB), not by the records. Before the
+/// spool it grew by 1 462.6 B per run of this no-op task (this test on
+/// the code before the fix).
+#[test]
+fn memory_stays_flat_over_many_task_runs() {
+    use lpg_bench::task::{PerfTask, TaskCtx, TaskError};
+    use std::sync::{Arc, Mutex};
+    // Raw tasks: the logging test tasks keep a log entry per call.
+    #[derive(Clone)]
+    struct Nop;
+    impl PerfTask for Nop {
+        fn do_logic(&mut self, _: &mut TaskCtx<'_>) -> Result<u64, TaskError> {
+            Ok(1)
+        }
+        fn clone_task(&self) -> Box<dyn PerfTask> {
+            Box::new(Nop)
+        }
+    }
+    #[derive(Clone)]
+    struct Live(Arc<Mutex<Vec<u64>>>);
+    impl PerfTask for Live {
+        fn do_logic(&mut self, _: &mut TaskCtx<'_>) -> Result<u64, TaskError> {
+            let mut v = self.0.lock().unwrap();
+            v.reserve(1);
+            v.push(lpg_bench::ALLOCATOR.snapshot().current_bytes);
+            Ok(1)
+        }
+        fn clone_task(&self) -> Box<dyn PerfTask> {
+            Box::new(self.clone())
+        }
+    }
+    let marks = Arc::new(Mutex::new(Vec::with_capacity(4)));
+    let mut reg = lpg_bench::task::Registry::builtin();
+    reg.register("Nop", |_| Ok(Box::new(Nop) as Box<dyn PerfTask>));
+    let m2 = Arc::clone(&marks);
+    reg.register("Live", move |_| {
+        Ok(Box::new(Live(Arc::clone(&m2))) as Box<dyn PerfTask>)
+    });
+    const REPS: u64 = 20_000;
+    let text = format!("{P}{{ \"Warm\" Nop }} : 2000\nLive\n{{ \"Many\" Nop }} : {REPS}\nLive\n");
+    let mut b = lpg_bench::Benchmark::from_text(&text, &[], &reg, support::opts(1)).expect("build");
+    b.execute().expect("run");
+    let m = marks.lock().unwrap().clone();
+    assert_eq!(m.len(), 2);
+    let runs = 2 * REPS;
+    #[allow(clippy::cast_precision_loss)]
+    let per_run = (m[1] as f64 - m[0] as f64) / runs as f64;
+    println!("live heap {} -> {} B: {per_run:.1} B per run", m[0], m[1]);
+    // 16 B of index, up to 32 B while the vector doubles, and the write
+    // buffer's < 1 MiB spread over the runs (26 B per run here).
+    assert!(
+        per_run < 64.0,
+        "the heap grew by {per_run:.1} B per task run ({} -> {} B)",
+        m[0],
+        m[1]
+    );
+    assert_eq!(
+        stats_of(&b, "Nop").len() as u64,
+        2000 + REPS,
+        "every run is recorded"
+    );
+}

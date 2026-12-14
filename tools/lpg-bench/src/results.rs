@@ -181,15 +181,16 @@ pub fn write(
             .map_err(|e| format!("write {}: {e}", path.display()))
     };
     line(header)?;
-    let (archive, hist) = {
-        let p = run.points();
-        (p.archive(), p.latency_archive().clone())
-    };
-    for s in &archive {
-        let mut v = stats_json(s);
+    // One run at a time from the spool (rmp #124 FINDING): the records of
+    // a long run do not fit in memory.
+    let mut archive = run.points().archive_records();
+    for r in archive.by_ref() {
+        let mut v = stats_json(&r.stats);
         v["type"] = json!("task_stat");
         line(&v)?;
     }
+    archive.finish()?;
+    let hist = run.points().latency_archive().clone();
     for (name, l) in &hist {
         line(&histogram_json(name, "service", &l.service))?;
         if !l.response.is_empty() {

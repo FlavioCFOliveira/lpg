@@ -632,6 +632,10 @@ impl Drop for QueryBench {
 }
 
 impl Bench for QueryBench {
+    fn publish_metrics(&self) {
+        super::publish_database(self.db.as_ref());
+    }
+
     fn prepare(&mut self, cx: &Cx<'_>) -> Result<String, TaskError> {
         let (db, sess) = open(cx)?;
         let edges = layout_edges();

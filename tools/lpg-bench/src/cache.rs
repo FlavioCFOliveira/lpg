@@ -421,16 +421,34 @@ pub fn section(run: &crate::run::PerfRunData) -> (String, serde_json::Value) {
     if run.environment().tmpfs() {
         out.push_str("read_bytes, rchar and the verdicts: tmpfs: not representative\n");
     }
-    let stats = run.points().task_stats();
+    // One pass over the spool (rmp #124 FINDING): the completed runs since
+    // the last ClearStats summed by name, and the residency of every run
+    // that took it.
     let mut by_name: Vec<(String, TaskStats)> = Vec::new();
-    for s in stats
-        .iter()
-        .filter(|s| s.outcome == crate::stats::Outcome::Ok)
-    {
-        match by_name.iter_mut().find(|(n, _)| *n == s.name) {
-            Some((_, a)) => a.add(s),
-            None => by_name.push((s.name.clone(), s.clone())),
+    let mut taken: Vec<(u64, String, crate::ext::RunExtras)> = Vec::new();
+    let mut recs = run.points().archive_records();
+    for rec in recs.by_ref() {
+        let s = rec.stats;
+        if let Some(e) = rec.extras
+            && e.residency_before.is_some()
+            && e.residency_after.is_some()
+        {
+            taken.push((s.run_num, s.name.clone(), e));
         }
+        if !rec.current || s.outcome != crate::stats::Outcome::Ok {
+            continue;
+        }
+        match by_name.iter_mut().find(|(n, _)| *n == s.name) {
+            Some((_, a)) => a.add(&s),
+            None => by_name.push((s.name.clone(), s)),
+        }
+    }
+    if let Err(e) = recs.finish() {
+        let _ = writeln!(out, "unavailable: {e}");
+        return (
+            out,
+            serde_json::json!({ "type": "cache", "unavailable": e }),
+        );
     }
     let mut rows = Vec::new();
     for (name, s) in &by_name {
@@ -483,12 +501,10 @@ pub fn section(run: &crate::run::PerfRunData) -> (String, serde_json::Value) {
     }
     let ext = run.ext();
     let mut residency = Vec::new();
-    let names: BTreeMap<u64, String> = stats.iter().map(|s| (s.run_num, s.name.clone())).collect();
-    for (n, r) in ext.runs() {
+    for (n, name, r) in &taken {
         let (Some(b), Some(a)) = (&r.residency_before, &r.residency_after) else {
             continue;
         };
-        let name = names.get(&n).cloned().unwrap_or_default();
         let tot =
             |m: &crate::probes::Measure<Vec<crate::ext::Residency>>| -> Result<(u64, u64), String> {
                 m.as_ref().map_err(Clone::clone).map(|v| {
@@ -564,38 +580,47 @@ impl PerfTask for CacheSweep {
         let run = ctx.run;
         let t = Thresholds::from_config(&run.config()).map_err(TaskError::Fatal)?;
         let caps = run.ext().caps();
-        let stats = run.points().task_stats();
+        // One pass over the spool (rmp #124 FINDING): the swept task's
+        // completed runs by round, and the names that start with it.
+        let mut by_round: BTreeMap<usize, (u64, u64)> = BTreeMap::new();
+        let mut ran = false;
+        let mut near: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut recs = run.points().records();
+        for rec in recs.by_ref() {
+            let s = rec.stats;
+            if s.name != self.task {
+                if s.name.starts_with(&self.task) {
+                    near.insert(s.name);
+                }
+                continue;
+            }
+            ran = true;
+            if s.outcome != crate::stats::Outcome::Ok {
+                continue;
+            }
+            let Some(r) = s.round else { continue };
+            let faults = counter(&s.resources.metrics, names::FAULTS).unwrap_or(0);
+            let e = by_round.entry(r).or_default();
+            e.0 += faults;
+            e.1 += s.records;
+        }
+        recs.finish().map_err(TaskError::Fatal)?;
         // A name no task ran is a mistake in the file, never a sweep with
         // "too few caps" (long-run step 2: `CacheSweep(ExpandCold)` named a
         // sequence the report calls `ExpandCold_200`).
-        if !stats.iter().any(|s| s.name == self.task) {
-            let mut near: Vec<&str> = stats
-                .iter()
-                .map(|s| s.name.as_str())
-                .filter(|n| n.starts_with(&self.task))
-                .collect();
-            near.sort_unstable();
-            near.dedup();
+        if !ran {
             return Err(TaskError::Fatal(format!(
                 "CacheSweep({}): no task of that name ran{}",
                 self.task,
                 if near.is_empty() {
                     String::new()
                 } else {
-                    format!("; names that start with it: {}", near.join(", "))
+                    format!(
+                        "; names that start with it: {}",
+                        near.into_iter().collect::<Vec<_>>().join(", ")
+                    )
                 }
             )));
-        }
-        let mut by_round: BTreeMap<usize, (u64, u64)> = BTreeMap::new();
-        for s in stats
-            .iter()
-            .filter(|s| s.name == self.task && s.outcome == crate::stats::Outcome::Ok)
-        {
-            let Some(r) = s.round else { continue };
-            let faults = counter(&s.resources.metrics, names::FAULTS).unwrap_or(0);
-            let e = by_round.entry(r).or_default();
-            e.0 += faults;
-            e.1 += s.records;
         }
         let mut points = Vec::new();
         let mut out = format!(

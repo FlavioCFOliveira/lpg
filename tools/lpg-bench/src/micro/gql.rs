@@ -152,6 +152,10 @@ impl Drop for GqlBench {
 }
 
 impl Bench for GqlBench {
+    fn publish_metrics(&self) {
+        super::publish_database(self.db.as_ref());
+    }
+
     fn prepare(&mut self, cx: &Cx<'_>) -> Result<String, TaskError> {
         let (db, sess) = open(cx)?;
         let (text, params, rows_digest, nrows) = cx.run.block_on(async {

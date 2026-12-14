@@ -217,38 +217,43 @@ fn term_degree(t: &str) -> Option<f64> {
 }
 
 /// The stated complexities of the Algorithm runs inside the sequences of a
-/// named sweep (by time window of each sequence run), distinct, sorted.
-fn named_stated(run: &PerfRunData, points: &[SweepPoint]) -> Vec<String> {
-    let stats = run.points().task_stats();
-    let extras = run.ext().runs();
+/// named sweep (by time window of each sequence run), distinct, sorted;
+/// two passes over the spool.
+fn named_stated(run: &PerfRunData, points: &[SweepPoint]) -> Result<Vec<String>, String> {
     let seqs: Vec<&str> = points.iter().map(|(s, _, _)| s.as_str()).collect();
-    let windows: Vec<(u64, u64)> = stats
-        .iter()
-        .filter(|s| {
-            seqs.iter().any(|q| {
-                s.name
-                    .strip_prefix(q)
-                    .is_some_and(|r| r.is_empty() || r.starts_with('_'))
-            })
-        })
-        .map(|s| (s.mono_start_ns, s.mono_end_ns))
-        .collect();
+    let mut windows: Vec<(u64, u64)> = Vec::new();
+    let mut recs = run.points().records();
+    for rec in recs.by_ref() {
+        let s = &rec.stats;
+        if seqs.iter().any(|q| {
+            s.name
+                .strip_prefix(q)
+                .is_some_and(|r| r.is_empty() || r.starts_with('_'))
+        }) {
+            windows.push((s.mono_start_ns, s.mono_end_ns));
+        }
+    }
+    recs.finish()?;
     let mut out = std::collections::BTreeSet::new();
-    for s in &stats {
+    let mut recs = run.points().records();
+    for rec in recs.by_ref() {
+        let s = &rec.stats;
         if !windows
             .iter()
             .any(|(a, b)| s.mono_start_ns >= *a && s.mono_end_ns <= *b)
         {
             continue;
         }
-        if let Some(c) = extras
-            .get(&s.run_num)
+        if let Some(c) = rec
+            .extras
+            .as_ref()
             .and_then(|e| e.extras.texts.get("complexity"))
         {
             out.insert(c.clone());
         }
     }
-    out.into_iter().collect()
+    recs.finish()?;
+    Ok(out.into_iter().collect())
 }
 
 /// The growth panel's comparison of a fitted exponent with the stated
@@ -348,13 +353,39 @@ pub fn threads_of(s: &TaskStats, all: &[TaskStats]) -> u64 {
     (set.len() as u64).max(1)
 }
 
+/// What [`structure`] reads of a run: its thread path, depth and interval.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunShape {
+    /// The thread path.
+    pub thread: String,
+    /// The depth in the tree.
+    pub depth: usize,
+    /// Start on `CLOCK_MONOTONIC`, ns.
+    pub mono_start_ns: u64,
+    /// End on `CLOCK_MONOTONIC`, ns.
+    pub mono_end_ns: u64,
+}
+
+impl RunShape {
+    /// The shape of `s`.
+    #[must_use]
+    pub fn of(s: &TaskStats) -> RunShape {
+        RunShape {
+            thread: s.thread.clone(),
+            depth: s.depth,
+            mono_start_ns: s.mono_start_ns,
+            mono_end_ns: s.mono_end_ns,
+        }
+    }
+}
+
 /// For each run of `stats` (in start order): its framework threads, as
 /// [`threads_of`], and whether it is a sequence (a run of greater depth
 /// starts inside it on its thread, or it ran several threads). Each child
 /// thread path is looked up by its parent path, so the cost is
 /// O(*n* log *n*), not O(*n*²). Pure.
 #[must_use]
-pub fn structure(stats: &[TaskStats]) -> Vec<(u64, bool)> {
+pub fn structure(stats: &[RunShape]) -> Vec<(u64, bool)> {
     // Parent thread path → (start, end, child thread id), by start.
     let mut kids: BTreeMap<&str, Vec<(u64, u64, &str)>> = BTreeMap::new();
     for o in stats {
@@ -460,10 +491,19 @@ fn welford_text(w: &Welford) -> String {
 
 /// The panels of every task name of the runs since the last `ClearStats`,
 /// in order of first appearance.
-#[must_use]
-pub fn panels(run: &PerfRunData) -> Vec<Panel> {
-    let stats = run.points().task_stats();
-    let extras = run.ext().runs();
+///
+/// # Errors
+///
+/// The run's records cannot be read.
+pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
+    // Two passes over the spool (rmp #124 FINDING): the shapes of every
+    // run (thread, depth, interval: a few tens of bytes each), then the
+    // records one at a time.
+    let mut recs = run.points().records();
+    let shapes: Vec<RunShape> = recs.by_ref().map(|r| RunShape::of(&r.stats)).collect();
+    recs.finish()?;
+    let shape = structure(&shapes);
+    drop(shapes);
     let t = Thresholds::from_config(&run.config()).ok();
     let mut out: Vec<Panel> = Vec::new();
     let mut by_round: BTreeMap<(String, usize), Welford> = BTreeMap::new();
@@ -471,8 +511,13 @@ pub fn panels(run: &PerfRunData) -> Vec<Panel> {
     let mut peak_by_round: BTreeMap<(String, usize), (u64, u64)> = BTreeMap::new();
     let mut phase_err: BTreeMap<String, String> = BTreeMap::new();
     let mut alg_phase: BTreeMap<String, [u64; 4]> = BTreeMap::new();
-    let shape = structure(&stats);
-    for (idx, s) in stats.iter().enumerate() {
+    let mut recs = run.points().records();
+    for (idx, rec) in recs.by_ref().enumerate() {
+        let s = &rec.stats;
+        // A run recorded after the first pass is in neither.
+        let Some(&(threads, sequence)) = shape.get(idx) else {
+            break;
+        };
         let i = match out.iter().position(|p| p.name == s.name) {
             Some(i) => i,
             None => {
@@ -505,14 +550,13 @@ pub fn panels(run: &PerfRunData) -> Vec<Panel> {
             ));
             continue;
         }
-        let (threads, sequence) = shape[idx];
         p.sequence |= sequence;
         p.thread_ns += s.elapsed_ns * threads;
         match &mut p.stats {
             Some(a) => a.add(s),
             None => p.stats = Some(s.clone()),
         }
-        if let Some(e) = extras.get(&s.run_num) {
+        if let Some(e) = &rec.extras {
             p.extras.add(&e.extras);
             p.extras_runs += 1;
         }
@@ -557,6 +601,7 @@ pub fn panels(run: &PerfRunData) -> Vec<Panel> {
             }
         }
     }
+    recs.finish()?;
     for p in &mut out {
         let Some(s) = &p.stats else { continue };
         if let Some(t) = &t {
@@ -663,7 +708,7 @@ pub fn panels(run: &PerfRunData) -> Vec<Panel> {
             .collect();
         p.growth = sizes;
     }
-    out
+    Ok(out)
 }
 
 /// Adds the growth point of round `r` (helper of [`panels`]).
@@ -735,12 +780,37 @@ pub fn named_sweeps(run: &PerfRunData) -> Vec<(String, Result<Vec<SweepPoint>, S
     if props.is_empty() {
         return Vec::new();
     }
-    let stats = run.points().task_stats();
+    // Only the runs of the named sequences, from the spool (rmp #124
+    // FINDING): `sweep_points` reads no other.
+    let seqs: Vec<String> = props
+        .iter()
+        .flat_map(|(_, v)| {
+            v.split(',')
+                .filter_map(|i| i.trim().rsplit_once('@').map(|(s, _)| s.trim().to_owned()))
+        })
+        .collect();
+    let mut stats = Vec::new();
+    let mut recs = run.points().records();
+    for rec in recs.by_ref() {
+        if seqs.iter().any(|q| {
+            rec.stats
+                .name
+                .strip_prefix(q.as_str())
+                .is_some_and(|r| r.is_empty() || r.starts_with('_'))
+        }) {
+            stats.push(rec.stats);
+        }
+    }
+    let read = recs.finish();
     props
         .into_iter()
         .map(|(k, v)| {
             let group = k["growth.sizes.".len()..].to_owned();
-            (group, sweep_points(&k, &v, &stats))
+            let points = match &read {
+                Ok(()) => sweep_points(&k, &v, &stats),
+                Err(e) => Err(e.clone()),
+            };
+            (group, points)
         })
         .collect()
 }
@@ -821,14 +891,26 @@ fn fmt_opt(x: Option<f64>, digits: usize) -> String {
     x.map_or_else(|| "n/a".to_owned(), |v| format!("{v:.digits$}"))
 }
 
-/// The panel's per-record figures: name, value.
-fn per_record_figures(s: &TaskStats) -> Vec<(&'static str, Result<f64, String>)> {
+/// The panel's per-record figures: name, value. `ovh` is the calibrated
+/// counting overhead: the ns per record it adds sit beside the ns per
+/// record (rmp #122 DECISION).
+fn per_record_figures(
+    s: &TaskStats,
+    ovh: &Result<crate::probes::calibrate::AllocOverhead, String>,
+) -> Vec<(&'static str, Result<f64, String>)> {
     let rec = s.records;
     let pr = |x: f64| per_record(x, rec).ok_or_else(|| "0 records".to_owned());
     let mut v: Vec<(&'static str, Result<f64, String>)> = Vec::new();
     #[allow(clippy::cast_precision_loss)]
     {
         v.push(("ns", pr(s.elapsed_ns as f64)));
+        v.push((
+            "ns of the counting allocator",
+            match (ovh, &s.resources.alloc) {
+                (Ok(o), Ok(a)) => pr(o.of(a.count, s.shared)),
+                (Err(e), _) | (_, Err(e)) => Err(e.clone()),
+            },
+        ));
         match &s.resources.hw {
             Ok(h) => {
                 for (i, (n, _)) in crate::probes::hw::EVENTS.iter().enumerate() {
@@ -944,8 +1026,18 @@ pub fn dominant(p: &Panel) -> String {
 /// opportunity list (module documentation).
 #[must_use]
 pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
-    let panels = panels(run);
     let mut out = String::from("\n------------> Hot spot attribution (rmp #193)\n");
+    let panels = match panels(run) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = writeln!(out, "unavailable: {e}");
+            return (
+                out,
+                json!({ "type": "attribution", "unavailable": e }),
+                Vec::new(),
+            );
+        }
+    };
     out.push_str(
         "formulas: cores used = CPU / elapsed; off-CPU share = 1 − CPU / Σ(elapsed × threads), \
          unclamped; per record = figure / records; IPC = instructions / cycles; S(p) = T(1) / \
@@ -1003,7 +1095,7 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
             );
             let mut pr_line = Vec::new();
             let mut prj = serde_json::Map::new();
-            for (n, v) in per_record_figures(s) {
+            for (n, v) in per_record_figures(s, &run.calibration().alloc_overhead) {
                 match v {
                     Ok(x) => {
                         pr_line.push(format!("{n} {x:.2}"));
@@ -1156,9 +1248,16 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
                 && s.records > 0
             {
                 lines.push(format!(
-                    "{:.0} B allocated per record ({:.2} allocations per record)",
+                    "{:.0} B allocated per record ({:.2} allocations per record; {})",
                     a.bytes as f64 / s.records as f64,
-                    a.count as f64 / s.records as f64
+                    a.count as f64 / s.records as f64,
+                    match run.calibration().alloc_overhead_of(a.count, s.shared) {
+                        Ok(ns) => format!(
+                            "the counting allocator adds about {:.0} ns per record",
+                            ns / s.records as f64
+                        ),
+                        Err(e) => format!("counting overhead unavailable: {e}"),
+                    }
                 ));
             }
             if let Some((c, w)) = p.scaling.last()
@@ -1274,13 +1373,18 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
                         |f| format!("{:.3} ± {} ({} sizes)", f.slope, fmt_opt(f.se, 3), f.n),
                     )
                 };
-                let stated = named_stated(run, &points);
+                let (stated, stated_err) = match named_stated(run, &points) {
+                    Ok(v) => (v, None),
+                    Err(e) => (Vec::new(), Some(e)),
+                };
                 let _ = writeln!(
                     out,
                     "    growth exponent: time {}, peak memory {}; {}",
                     txt(fit_t),
                     txt(fit_m),
-                    if stated.is_empty() {
+                    if let Some(e) = &stated_err {
+                        format!("stated complexity: unavailable: {e}")
+                    } else if stated.is_empty() {
                         "stated complexity: none (no Algorithm entry of the rmp #128 study table ran \
                          in these sequences)"
                             .to_owned()

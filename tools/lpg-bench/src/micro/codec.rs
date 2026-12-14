@@ -236,6 +236,10 @@ impl CodecBench {
 }
 
 impl Bench for CodecBench {
+    fn publish_metrics(&self) {
+        super::publish_engine(self.engine.as_ref());
+    }
+
     fn prepare(&mut self, cx: &Cx<'_>) -> Result<String, TaskError> {
         match self.kind {
             Kind::Encode | Kind::Decode | Kind::Key => {

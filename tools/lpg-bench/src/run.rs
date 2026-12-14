@@ -38,6 +38,10 @@ pub struct RunOptions {
     pub datasets_dir: PathBuf,
     /// Whether to print nothing (tests).
     pub quiet: bool,
+    /// The directory of the run's record spool (`crate::spool`): the
+    /// results directory, on persistent storage for a long run; `None`
+    /// takes the system temporary directory.
+    pub spool_dir: Option<PathBuf>,
 }
 
 impl RunOptions {
@@ -51,6 +55,7 @@ impl RunOptions {
             base_dir: PathBuf::from("."),
             datasets_dir: crate::feeds::datasets_dir(),
             quiet: false,
+            spool_dir: None,
         }
     }
 }
@@ -132,6 +137,13 @@ impl PerfRunData {
             .get("probe.threads", false)
             .map_err(|e| e.to_string())?;
         plant(&config)?;
+        // `alloc.count=false` (rmp #122 DECISION): the run times without
+        // the counting allocator's overhead; every allocation figure is
+        // then unavailable. Set before the calibration, which then has no
+        // counting overhead to measure.
+        if !config.get("alloc.count", true).map_err(|e| e.to_string())? {
+            crate::probes::alloc::stop_counting();
+        }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .enable_time()
@@ -143,7 +155,7 @@ impl PerfRunData {
         let calibration = Calibration::measure(&probes);
         Ok(PerfRunData {
             config: RwLock::new(config),
-            points: Mutex::new(Points::default()),
+            points: Mutex::new(Points::with_spool_dir(opts.spool_dir)),
             seed: opts.seed,
             work_dir: opts.work_dir,
             base_dir: opts.base_dir,

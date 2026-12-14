@@ -268,7 +268,7 @@ impl Probes {
         };
         let res = Resources {
             cpu: diff(&s.cpu, cpu, |a, b| a.since(b)),
-            alloc: Ok(alloc),
+            alloc,
             memory,
             io: diff(&s.io, io, |a, b| a.since(b)),
             storage: Ok(storage.since(&s.storage)),

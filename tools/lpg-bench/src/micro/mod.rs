@@ -40,7 +40,16 @@
 //! no figure of it is reported.
 //!
 //! **Data.** Every benchmark keeps its files in its own subdirectory of
-//! `LPG_BENCH_WORK_DIR`, removed when the task is dropped.
+//! `LPG_BENCH_WORK_DIR`. Its state (engines, databases, pools, files) is
+//! released when the sequence that runs it ends ([`PerfTask::close`]), not
+//! when the run ends (rmp #122 FINDING: `algs/micro/btree.alg` held 11
+//! databases at once).
+//!
+//! **Pool counters.** lpg publishes its buffer pool's hits and faults only
+//! at checkpoints; each benchmark publishes those of the engines it holds
+//! ([`Bench::publish_metrics`]) at both ends of every measured run, outside
+//! the measured figures, so that the cache verdict of a `Micro(...)` run is
+//! its own (rmp #122 FINDING).
 
 pub mod report;
 
@@ -152,6 +161,28 @@ pub trait Bench: Send {
     /// state [`Bench::before`] resets (a checkpoint, an open, a backup).
     fn fixed_batch(&self) -> Option<u64> {
         None
+    }
+
+    /// Publishes the buffer-pool counters of the engines or databases the
+    /// benchmark holds to the environment's sink
+    /// ([`PerfTask::publish_metrics`]): lpg publishes them only at
+    /// checkpoints, so without it every micro task's cache verdict was void
+    /// (rmp #122 FINDING). Nothing for a benchmark without a pool.
+    fn publish_metrics(&self) {}
+}
+
+/// Publishes the pool counters of an engine, if open.
+pub(crate) fn publish_engine(e: Option<&lpg::bench::engine::Engine>) {
+    if let Some(e) = e {
+        e.pool().publish_metrics();
+    }
+}
+
+/// Publishes the pool counters of a database, if open (a closed one has
+/// nothing to publish).
+pub(crate) fn publish_database(db: Option<&lpg::Database>) {
+    if let Some(db) = db {
+        let _ = lpg::bench::publish_metrics(db);
     }
 }
 
@@ -366,6 +397,16 @@ impl MicroTask {
         })
     }
 
+    /// A new task of the same text, with no state.
+    fn fresh(&self) -> Result<MicroTask, String> {
+        MicroTask::from_spec(&TaskSpec {
+            name: TASK.to_owned(),
+            params: Some(self.params.clone()),
+            prefix: None,
+            line: 0,
+        })
+    }
+
     fn env(run: &PerfRunData, name: &str) -> Result<Env, TaskError> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let base = run.work_dir().ok_or_else(|| {
@@ -434,14 +475,31 @@ impl PerfTask for MicroTask {
 
     fn clone_task(&self) -> Box<dyn PerfTask> {
         // A clone for another thread builds its own state.
-        match MicroTask::from_spec(&TaskSpec {
-            name: TASK.to_owned(),
-            params: Some(self.params.clone()),
-            prefix: None,
-            line: 0,
-        }) {
+        match self.fresh() {
             Ok(t) => Box::new(t),
             Err(e) => Box::new(Broken(e)),
+        }
+    }
+
+    fn close(&mut self) {
+        // The benchmark's engines and files go first, then the environment
+        // removes its directory (the field order of `MicroTask`); a later
+        // run prepares a new state.
+        match self.fresh() {
+            Ok(t) => {
+                self.bench = t.bench;
+                self.env = None;
+                self.last = None;
+            }
+            // It built from the same text once, so this does not happen;
+            // the state is then released when the run ends.
+            Err(e) => eprintln!("micro: {}: could not release: {e}", self.name),
+        }
+    }
+
+    fn publish_metrics(&self) {
+        if self.env.is_some() {
+            self.bench.publish_metrics();
         }
     }
 

@@ -12,6 +12,9 @@
 //! * the probe cost: the calibration's empty interval, which every run's
 //!   elapsed time contains, and its share of the mean run (rule 4), with
 //!   the `batch` mark when a run was shorter than 100 empty intervals;
+//! * the counting allocator's overhead per operation: allocations per
+//!   operation × the calibrated overhead per allocation (rule 4; rmp #122
+//!   DECISION), which the time per operation contains;
 //! * failed runs, which the figures exclude (rule 2), and the `shared` mark
 //!   when other work ran in the process during a run.
 //!
@@ -21,6 +24,7 @@
 
 use std::fmt::Write as _;
 
+use crate::probes::calibrate::AllocOverhead;
 use crate::stats::{Outcome, TaskStats, Welford};
 use crate::task::{PerfTask, Registry, TaskCtx, TaskError, TaskSpec, no_params};
 
@@ -55,12 +59,22 @@ fn per(v: u64, ops: u64) -> f64 {
     v as f64 / ops.max(1) as f64
 }
 
-/// The rows of the `Micro(...)` runs of `stats`.
+/// The rows of the `Micro(...)` runs of `stats` (a slice, or the records
+/// read from the spool), in one pass.
 #[must_use]
-pub fn compute(stats: &[TaskStats]) -> Vec<MicroRow> {
+pub fn compute<I>(stats: I) -> Vec<MicroRow>
+where
+    I: IntoIterator,
+    I::Item: std::borrow::Borrow<TaskStats>,
+{
+    use std::borrow::Borrow as _;
     let mut rows: Vec<MicroRow> = Vec::new();
     let mut sums: Vec<(f64, f64, Option<String>, Welford)> = Vec::new();
-    for s in stats.iter().filter(|s| s.name.starts_with("Micro(")) {
+    for item in stats {
+        let s: &TaskStats = item.borrow();
+        if !s.name.starts_with("Micro(") {
+            continue;
+        }
         let i = match rows.iter().position(|r| r.name == s.name) {
             Some(i) => i,
             None => {
@@ -126,12 +140,24 @@ fn opt(v: Option<f64>, digits: usize) -> String {
     v.map_or_else(|| "n/a".to_owned(), |x| format!("{x:.digits$}"))
 }
 
-/// The text of the report; `empty_ns` is the calibration's empty interval.
+/// The counting overhead in ns per operation of a row, or why unavailable.
+fn alloc_probe(r: &MicroRow, ovh: &Result<AllocOverhead, String>) -> Result<f64, String> {
+    let o = ovh.as_ref().map_err(Clone::clone)?;
+    let a = r.allocs_per_op.as_ref().map_err(Clone::clone)?;
+    Ok(a * if r.shared {
+        o.per_alloc_mt_ns()
+    } else {
+        o.per_alloc_ns()
+    })
+}
+
+/// The text of the report; `empty_ns` is the calibration's empty interval
+/// and `ovh` its counting overhead.
 #[must_use]
-pub fn render(rows: &[MicroRow], empty_ns: u64) -> String {
+pub fn render(rows: &[MicroRow], empty_ns: u64, ovh: &Result<AllocOverhead, String>) -> String {
     let mut t = String::from(
         "------------> Report micro-benchmarks (per operation; uncertainty over runs)\n\
-         Operation | runs | failed | ops/run | ns/op mean | ns/op sd | cv % | allocs/op | bytes/op | probe ns | probe % of run | notes\n",
+         Operation | runs | failed | ops/run | ns/op mean | ns/op sd | cv % | allocs/op | bytes/op | alloc probe ns/op | probe ns | probe % of run | notes\n",
     );
     let mut reasons = Vec::new();
     for r in rows {
@@ -159,9 +185,16 @@ pub fn render(rows: &[MicroRow], empty_ns: u64) -> String {
         if r.runs < 2 {
             notes.push("n<2: no sd");
         }
+        let probe = match alloc_probe(r, ovh) {
+            Ok(v) => format!("{v:.1}"),
+            Err(e) => {
+                reasons.push(format!("{}: alloc probe unavailable: {e}", r.name));
+                "n/a".to_owned()
+            }
+        };
         let _ = writeln!(
             t,
-            "{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
+            "{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}",
             r.name,
             r.runs,
             r.failed,
@@ -171,6 +204,7 @@ pub fn render(rows: &[MicroRow], empty_ns: u64) -> String {
             opt(r.ns_per_op.cv_pct(), 2),
             unavailable(&r.allocs_per_op, &mut reasons),
             unavailable(&r.bytes_per_op, &mut reasons),
+            probe,
             empty_ns,
             opt(share, 3),
             if notes.is_empty() {
@@ -182,9 +216,26 @@ pub fn render(rows: &[MicroRow], empty_ns: u64) -> String {
     }
     t.push_str(
         "notes: probe = the calibration's empty interval, contained in every run's elapsed time; \
-         batch = a run shorter than 100 empty probe intervals: raise batch:; shared = other work ran \
-         in the process during a run; failed runs are excluded from the figures\n",
+         alloc probe = allocs/op × the counting allocator's overhead per allocation (the contended \
+         figure, an upper bound, for a shared row), contained in ns/op; batch = a run shorter than \
+         100 empty probe intervals: raise batch:; shared = other work ran in the process during a \
+         run; failed runs are excluded from the figures\n",
     );
+    match ovh {
+        Ok(o) => {
+            let _ = writeln!(
+                t,
+                "counting allocator overhead: {:.1} ns per allocation on one thread, {:.1} ns with {} \
+                 threads allocating at once (calibration)",
+                o.per_alloc_ns(),
+                o.per_alloc_mt_ns(),
+                o.threads
+            );
+        }
+        Err(e) => {
+            let _ = writeln!(t, "counting allocator overhead: none: {e}");
+        }
+    }
     for r in reasons {
         t.push_str(&r);
         t.push('\n');
@@ -194,7 +245,11 @@ pub fn render(rows: &[MicroRow], empty_ns: u64) -> String {
 
 /// The report as JSON for the results file.
 #[must_use]
-pub fn json(rows: &[MicroRow], empty_ns: u64) -> serde_json::Value {
+pub fn json(
+    rows: &[MicroRow],
+    empty_ns: u64,
+    ovh: &Result<AllocOverhead, String>,
+) -> serde_json::Value {
     let f = |x: &Result<f64, String>| match x {
         Ok(v) => serde_json::json!(v),
         Err(e) => serde_json::json!({ "unavailable": e }),
@@ -210,6 +265,7 @@ pub fn json(rows: &[MicroRow], empty_ns: u64) -> serde_json::Value {
             "ns_per_op": { "mean": r.ns_per_op.mean, "sd": r.ns_per_op.sd(), "cv_pct": r.ns_per_op.cv_pct(), "n": r.ns_per_op.n },
             "allocs_per_op": f(&r.allocs_per_op),
             "bytes_per_op": f(&r.bytes_per_op),
+            "alloc_probe_ns_per_op": f(&alloc_probe(r, ovh)),
             "run_ns_mean": r.run_ns,
             "needs_batching": r.needs_batching,
             "shared": r.shared,
@@ -222,10 +278,14 @@ struct RepMicro;
 
 impl PerfTask for RepMicro {
     fn do_logic(&mut self, ctx: &mut TaskCtx<'_>) -> Result<u64, TaskError> {
-        let rows = compute(&ctx.run.points().task_stats());
-        let empty = ctx.run.calibration().empty_interval_ns;
-        ctx.run.log(&render(&rows, empty));
-        ctx.run.push_report(json(&rows, empty));
+        let mut recs = ctx.run.points().records();
+        let rows = compute(recs.by_ref().map(|x| x.stats));
+        recs.finish().map_err(TaskError::Fatal)?;
+        let c = ctx.run.calibration();
+        ctx.run
+            .log(&render(&rows, c.empty_interval_ns, &c.alloc_overhead));
+        ctx.run
+            .push_report(json(&rows, c.empty_interval_ns, &c.alloc_overhead));
         Ok(0)
     }
 

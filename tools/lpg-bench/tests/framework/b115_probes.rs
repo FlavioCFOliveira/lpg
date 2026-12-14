@@ -249,3 +249,115 @@ fn proc_parsers() {
             .unwrap();
     assert_eq!((m.rss_kib, m.hwm_kib), (1024, 2048));
 }
+
+/// rmp #122 DECISION: the calibration measures the counting allocator's
+/// overhead per allocation (counted minus uncounted, one thread and
+/// several), and every report prints it beside the figures it inflates:
+/// the `allocProbe[ms]` column of the sum reports (allocations × the
+/// overhead) and the overhead line.
+#[test]
+fn counting_overhead_is_calibrated_and_printed() {
+    #[derive(Clone)]
+    struct Allocs;
+    impl lpg_bench::task::PerfTask for Allocs {
+        fn do_logic(
+            &mut self,
+            _: &mut lpg_bench::task::TaskCtx<'_>,
+        ) -> Result<u64, lpg_bench::task::TaskError> {
+            for _ in 0..1000 {
+                std::hint::black_box(vec![0u8; 64]);
+            }
+            Ok(1)
+        }
+        fn clone_task(&self) -> Box<dyn lpg_bench::task::PerfTask> {
+            Box::new(Allocs)
+        }
+    }
+    let mut reg = lpg_bench::task::Registry::builtin();
+    reg.register("Allocs", |_| {
+        Ok(Box::new(Allocs) as Box<dyn lpg_bench::task::PerfTask>)
+    });
+    let mut b = Benchmark::from_text(
+        &format!("{P}{{ Allocs }} : 3\n"),
+        &[],
+        &reg,
+        support::opts(1),
+    )
+    .unwrap();
+    b.execute().unwrap();
+    let c = b.run_data().calibration();
+    let o = c.alloc_overhead.as_ref().expect("measured while counting");
+    for x in [
+        o.counted_ns,
+        o.uncounted_ns,
+        o.counted_mt_ns,
+        o.uncounted_mt_ns,
+    ] {
+        assert!(x.is_finite() && x > 0.0, "{o:?}");
+    }
+    assert!(o.threads >= 1, "{o:?}");
+    assert!(o.per_alloc_ns() >= 0.0 && o.per_alloc_mt_ns() >= 0.0);
+    let s = &stats_of(&b, "Allocs")[0];
+    let a = s.resources.alloc.as_ref().unwrap();
+    assert!(a.count >= 1000, "{a:?}");
+    #[allow(clippy::cast_precision_loss)]
+    let want = a.count as f64 * o.per_alloc_ns();
+    assert!((c.alloc_overhead_of(a.count, false).unwrap() - want).abs() < 1e-6);
+    let text = c.text();
+    assert!(text.contains("counting allocator overhead:"), "{text}");
+    let r = lpg_bench::report::compute(
+        lpg_bench::report::Kind::SumByName,
+        None,
+        stats_of(&b, "Allocs"),
+    );
+    let rendered = lpg_bench::report::render(&r, b.run_data());
+    println!("{rendered}");
+    assert!(rendered.contains("allocProbe[ms]"), "{rendered}");
+    assert!(
+        rendered.contains("counting allocator overhead:"),
+        "{rendered}"
+    );
+    assert!(c.json()["alloc_overhead"]["per_alloc_ns"].is_number());
+}
+
+/// `alloc.count=false` times a run without counting: every allocation
+/// figure is unavailable with the reason, and there is no counting
+/// overhead to print.
+#[test]
+fn alloc_count_false_turns_counting_off() {
+    let mut b = Benchmark::from_text(
+        &format!("{P}alloc.count=false\n{{ Busy }} : 2\n"),
+        &[],
+        &support::registry(&Arc::new(Log::default())),
+        support::opts(1),
+    )
+    .unwrap();
+    b.execute().unwrap();
+    let c = b.run_data().calibration();
+    assert_eq!(
+        c.alloc_overhead.as_ref().err().map(String::as_str),
+        Some(lpg_bench::probes::alloc::NOT_COUNTED)
+    );
+    assert!(
+        c.text()
+            .contains("counting allocator overhead: none: alloc.count=false")
+    );
+    for s in stats_of(&b, "Busy") {
+        assert_eq!(
+            s.resources.alloc.as_ref().err().map(String::as_str),
+            Some(lpg_bench::probes::alloc::NOT_COUNTED),
+            "{:?}",
+            s.resources.alloc
+        );
+    }
+    let r = lpg_bench::report::compute(
+        lpg_bench::report::Kind::SumByName,
+        None,
+        stats_of(&b, "Busy"),
+    );
+    let rendered = lpg_bench::report::render(&r, b.run_data());
+    assert!(
+        rendered.contains("n/a in alloc[B]: alloc.count=false"),
+        "{rendered}"
+    );
+}

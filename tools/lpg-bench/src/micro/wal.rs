@@ -287,6 +287,10 @@ impl WalBench {
 }
 
 impl Bench for WalBench {
+    fn publish_metrics(&self) {
+        super::publish_engine(self.engine.as_ref());
+    }
+
     fn prepare(&mut self, cx: &Cx<'_>) -> Result<String, TaskError> {
         match self.kind {
             Kind::Append | Kind::Fpi => {

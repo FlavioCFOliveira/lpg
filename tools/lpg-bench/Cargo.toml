@@ -48,8 +48,10 @@ rustc-demangle = "0.1.28"
 [lints.rust]
 unsafe_code = "forbid"
 
-# Standalone: never a member of the lpg workspace.
+# Standalone: never a member of the lpg workspace. The vendored mod-alloc
+# is a patched dependency, not a member (its lints are not lpg-bench's).
 [workspace]
+exclude = ["vendor/mod-alloc"]
 
 # lpg's `lab` profile (lpg `Cargo.toml`), which `lpg-bench compare` builds
 # each competitor with (TS-30 Statistics, Builds). Profiles of a path
@@ -66,17 +68,24 @@ debug = true
 [profile.dev.package."*"]
 opt-level = 2
 
-# mod-alloc 1.1.0 finds the installed allocator with a 1-byte
-# `std::alloc::alloc` + `dealloc` probe (`installed_handle`); optimised,
-# LLVM removes that unused pair, the probe sees no hit, and every
-# `Profiler` window then reports a peak of 0 as if measured (rmp #115
-# FINDING). The crate is compiled unoptimised in every profile, so the
-# probe runs; its allocation hot path is `#[inline]` into the callers.
+# mod-alloc is built optimised in every profile: unoptimised, its
+# allocation hook took about 31 % of the CPU samples of an
+# allocation-heavy task (rmp #124 FINDING 1780) and cost about 147 ns per
+# allocation + free against about 5 ns optimised (rmp #122 DECISION). The
+# vendored copy keeps the probe allocation that finds the installed
+# allocator, which LLVM removed from an optimised build of the published
+# crate (`vendor/mod-alloc/VENDORED.md`).
 [profile.dev.package.mod-alloc]
-opt-level = 0
+opt-level = 3
 
 [profile.release.package.mod-alloc]
-opt-level = 0
+opt-level = 3
 
 [profile.lab.package.mod-alloc]
-opt-level = 0
+opt-level = 3
+
+# mod-alloc 1.1.0 with two patches (`vendor/mod-alloc/VENDORED.md`): the
+# probe allocation survives optimisation, and counting can be turned off
+# (`alloc.count=false`, and the calibration of the counting overhead).
+[patch.crates-io]
+mod-alloc = { path = "vendor/mod-alloc" }

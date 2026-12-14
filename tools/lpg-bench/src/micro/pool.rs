@@ -196,6 +196,12 @@ impl PoolBench {
 }
 
 impl Bench for PoolBench {
+    fn publish_metrics(&self) {
+        if let Ok(p) = self.pool() {
+            p.publish_metrics();
+        }
+    }
+
     fn prepare(&mut self, cx: &Cx<'_>) -> Result<String, TaskError> {
         let dir = cx.env.dir.join("db");
         std::fs::create_dir_all(&dir).or_fail("create db directory")?;

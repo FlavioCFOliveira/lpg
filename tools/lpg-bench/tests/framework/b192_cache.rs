@@ -238,3 +238,60 @@ fn trace_io_writes_a_syscall_table() {
         p.display()
     );
 }
+
+/// rmp #124 AC: `engine/cache.alg` reports more page-cache faults at 1 %
+/// than at 10 % of the database, and more at 10 % than at 100 %. Its cold
+/// reads touched about 700 pages, which fit the 10 % cap, so the caps did
+/// not order them (long-run step 2: ScanCold 701 / 700 / 700). The shipped
+/// file, scaled down tenfold (graph and operations), on persistent
+/// storage: the cold expansions and lookups fault strictly less at each
+/// larger cap.
+#[test]
+fn cache_alg_cold_reads_order_faults_by_cap() {
+    let work = Scratch::disk("b192-cache-alg");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("algs/engine/cache.alg");
+    let shipped = std::fs::read_to_string(&path).unwrap();
+    let mut text = shipped.clone();
+    for (from, to) in [
+        ("synthetic.nodes=1000000", "synthetic.nodes=100000"),
+        ("synthetic.edges=4000000", "synthetic.edges=400000"),
+        ("cache.residency=true", "cache.residency=false"),
+        (": 20000", ": 2000"),
+        ("_20000)", "_2000)"),
+    ] {
+        assert!(text.contains(from), "cache.alg has no {from:?}");
+        text = text.replace(from, to);
+    }
+    text.insert_str(0, "print.props=false\n");
+    let mut b = Benchmark::from_text(
+        &text,
+        &[],
+        &Registry::builtin(),
+        support::opts_in(1, work.path()),
+    )
+    .unwrap();
+    b.execute().unwrap();
+    let stats = b.run_data().points().task_stats();
+    for name in ["ExpandCold_2000", "PointCold_2000"] {
+        let mut by_round: Vec<(usize, u64)> = stats
+            .iter()
+            .filter(|s| s.name == name)
+            .map(|s| {
+                (
+                    s.round.expect("one round per run"),
+                    s.resources
+                        .metrics
+                        .get(lpg_bench::cache::names::FAULTS)
+                        .map_or(0, |d| d.value()),
+                )
+            })
+            .collect();
+        by_round.sort_unstable();
+        println!("{name}: faults by round (1 %, 10 %, 100 %): {by_round:?}");
+        assert_eq!(by_round.len(), 3, "{name}: {by_round:?}");
+        assert!(
+            by_round[0].1 > by_round[1].1 && by_round[1].1 > by_round[2].1,
+            "{name}: faults at 1 % > 10 % > 100 %: {by_round:?}"
+        );
+    }
+}

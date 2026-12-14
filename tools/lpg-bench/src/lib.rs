@@ -50,6 +50,7 @@ pub mod report;
 pub mod results;
 pub mod run;
 pub mod seeds;
+pub mod spool;
 pub mod stats;
 pub mod task;
 pub mod tasks;

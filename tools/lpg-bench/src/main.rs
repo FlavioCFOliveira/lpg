@@ -476,6 +476,9 @@ fn real_main() -> Result<(), (u8, String)> {
         base_dir,
         datasets_dir: lpg_bench::feeds::datasets_dir(),
         quiet: false,
+        // The run's records stay in its results directory, out of RAM
+        // (rmp #124 FINDING), in an unlinked file.
+        spool_dir: Some(dir.clone()),
     };
     let mut bench = Benchmark::from_text(&text, &args.sets, &Registry::builtin(), opts)
         .map_err(|e| fail(format!("{}: {e}", args.file.display())))?;

@@ -6,8 +6,10 @@
 //! * **Extras.** A task records figures its probes cannot see (PROFILE
 //!   counters, algorithm phases, checksums) with [`record`] during its
 //!   logic. They are kept per thread until the run ends; `after_run`
-//!   attaches them to the run's number. A run without statistics (the
-//!   children of `>`) leaves them to its enclosing sequence.
+//!   returns them, and the executor keeps them in the run's record
+//!   (`crate::spool`), not in memory (rmp #124 FINDING). A run without
+//!   statistics (the children of `>`) leaves them to its enclosing
+//!   sequence.
 //! * **Residency** (`cache.residency=true`; rmp #192): `fincore` on every
 //!   file of the database location before and after each measured leaf
 //!   run, outside its interval (Cache diagnosis). It is a process launch:
@@ -74,8 +76,8 @@ pub struct Residency {
     pub size: u64,
 }
 
-/// What the run of number `n` left besides its statistics.
-#[derive(Debug, Clone, Default)]
+/// What a run left besides its statistics.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RunExtras {
     /// Its extras.
     pub extras: Extras,
@@ -105,7 +107,6 @@ pub struct RunExt {
     location: Mutex<Option<PathBuf>>,
     sessions_open: AtomicBool,
     pending: Mutex<HashMap<String, Extras>>,
-    runs: Mutex<BTreeMap<u64, RunExtras>>,
     caps: Mutex<Vec<CapRecord>>,
     synthetic_csv: Mutex<Option<PathBuf>>,
     subgraphs: Mutex<crate::feeds::subgraph::Built>,
@@ -178,18 +179,6 @@ impl RunExt {
     /// The subgraph samples built in this run ([`crate::feeds::subgraph`]).
     pub fn subgraphs(&self) -> MutexGuard<'_, crate::feeds::subgraph::Built> {
         lock(&self.subgraphs)
-    }
-
-    /// The extras of run `n`.
-    #[must_use]
-    pub fn run(&self, n: u64) -> Option<RunExtras> {
-        lock(&self.runs).get(&n).cloned()
-    }
-
-    /// Every run's extras.
-    #[must_use]
-    pub fn runs(&self) -> BTreeMap<u64, RunExtras> {
-        lock(&self.runs).clone()
     }
 
     /// Whether the procedures of [`crate::tasks::algo`] are registered on
@@ -314,8 +303,13 @@ pub(crate) fn publish_pool_metrics(run: &PerfRunData) {
 }
 
 /// After the measured interval of run `run_num`: the end marker, the
-/// residency after a leaf, and the run's extras.
-pub(crate) fn after_run(run: &PerfRunData, thread: &str, run_num: u64, hook: Hook) {
+/// residency after a leaf; returns the run's extras, if it left any.
+pub(crate) fn after_run(
+    run: &PerfRunData,
+    thread: &str,
+    run_num: u64,
+    hook: Hook,
+) -> Option<RunExtras> {
     if hook.heap {
         marker(MARKER_BASE + 2 * usize::try_from(run_num).unwrap_or(0) + 1);
     }
@@ -323,16 +317,13 @@ pub(crate) fn after_run(run: &PerfRunData, thread: &str, run_num: u64, hook: Hoo
     let after = hook.residency.as_ref().map(|_| take_residency(run));
     let extras = lock(&ext.pending).remove(thread).unwrap_or_default();
     if extras.is_empty() && hook.residency.is_none() {
-        return;
+        return None;
     }
-    lock(&ext.runs).insert(
-        run_num,
-        RunExtras {
-            extras,
-            residency_before: hook.residency,
-            residency_after: after,
-        },
-    );
+    Some(RunExtras {
+        extras,
+        residency_before: hook.residency,
+        residency_after: after,
+    })
 }
 
 /// The regular files under `dir` and its subdirectories, sorted.
