@@ -16,10 +16,12 @@
 # (default) their BFS-closed prefixes, at --set graph.scale=full the whole
 # graphs (rmp #211). Vertices are (:V {id}),
 # edges [:E {weight}] (rmp #111).
-# Round 1: "BulkLoad", CheckIntegrity, "ScanCold" after EvictOsCache,
-# "ScanWarm". Rounds 2-5: the index on V.id (TxImport's edge batches match
-# their endpoints by id), then "ParallelLoad" with K = 1, 2, 4, 8 and
-# concurrency (column k) = K.
+# Round 1: "BulkLoad" (lpg's default worker count: every available
+# thread), CheckIntegrity, "ScanCold" after EvictOsCache, "ScanWarm".
+# Rounds 2-5: "BulkScaling", the bulk importer on K worker threads
+# (BulkImport(threads=K), rmp #216, #217) on its own fresh database; then
+# the index on V.id (TxImport's edge batches match their endpoints by id),
+# then "ParallelLoad" with K = 1, 2, 4, 8 and concurrency (column k) = K.
 #
 # Metrics to read: elapsedSec and rec/s of "BulkLoad" and "ParallelLoad";
 # speedup and serial fraction over rounds 2-5; store.spill_bytes,
@@ -57,12 +59,20 @@ NewRound
 
 ResetSystemErase
 CreateDatabase
+{ "BulkScaling" BulkImport(threads=1) }
+CloseDatabase
+ResetSystemErase
+CreateDatabase
 CreateIndex(range, node, V, id)
 { "ParallelLoad" TxImport(1) }
 CheckIntegrity
 CloseDatabase
 NewRound
 
+ResetSystemErase
+CreateDatabase
+{ "BulkScaling" BulkImport(threads=2) }
+CloseDatabase
 ResetSystemErase
 CreateDatabase
 CreateIndex(range, node, V, id)
@@ -73,12 +83,20 @@ NewRound
 
 ResetSystemErase
 CreateDatabase
+{ "BulkScaling" BulkImport(threads=4) }
+CloseDatabase
+ResetSystemErase
+CreateDatabase
 CreateIndex(range, node, V, id)
 { "ParallelLoad" TxImport(4) }
 CheckIntegrity
 CloseDatabase
 NewRound
 
+ResetSystemErase
+CreateDatabase
+{ "BulkScaling" BulkImport(threads=8) }
+CloseDatabase
 ResetSystemErase
 CreateDatabase
 CreateIndex(range, node, V, id)

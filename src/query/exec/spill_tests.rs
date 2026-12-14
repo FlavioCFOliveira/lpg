@@ -30,6 +30,7 @@ pub(super) fn state(check: Option<super::Check>) -> State {
         graphs: Vec::new(),
         graph_types: Vec::new(),
         args: Vec::new(),
+        spare_args: Vec::new(),
         subs: Vec::new(),
         now: crate::types::temporal::now(),
         session: SessionCtx::new(OWNER),

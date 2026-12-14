@@ -23,3 +23,4 @@ mod b123_history;
 mod b192_cache;
 mod b193_attrib;
 mod b207_gaps;
+mod b217_digest;

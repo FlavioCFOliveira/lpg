@@ -19,6 +19,7 @@ pub(crate) mod aggregate;
 pub(crate) mod ast;
 pub(crate) mod binder;
 pub(crate) mod bound;
+pub(crate) mod cache;
 pub(crate) mod exec;
 pub(crate) mod expr;
 pub(crate) mod features;

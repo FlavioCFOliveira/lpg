@@ -47,6 +47,7 @@ mod tests;
 
 pub(crate) use path::{BOTH, RepeatOp};
 
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use super::aggregate::AggKind;
@@ -245,54 +246,126 @@ pub(crate) struct Estimates {
     graphs: Vec<u64>,
     stats: std::collections::BTreeMap<StatKey, u64>,
     indexes: Vec<Vec<SchemaDef>>,
+    /// Every statistic read, with its value, in order: what a cached plan
+    /// depends on ([`PlanDeps`]).
+    consulted: RefCell<Vec<(Consult, f64)>>,
+}
+
+/// A statistic the planner reads, by graph identifier ([`Consult::value`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Consult {
+    Nodes {
+        graph: u64,
+        label: u64,
+    },
+    AllNodes {
+        graph: u64,
+    },
+    Edges {
+        graph: u64,
+        label: Option<u64>,
+        ty: Option<u64>,
+        dir: u8,
+    },
+    GroupSize {
+        graph: u64,
+        index: u64,
+    },
+}
+
+impl Consult {
+    /// Its value under `stats`: what [`Estimates`] returns for it. A group
+    /// size without a distinct-key count is NaN.
+    pub(crate) fn value(&self, stats: &std::collections::BTreeMap<StatKey, u64>) -> f64 {
+        match *self {
+            Consult::Nodes { graph, label } => {
+                *stats.get(&StatKey::Nodes { graph, label }).unwrap_or(&0) as f64
+            }
+            // The statistics hold no total; an unlabelled node is not
+            // counted, so this is a lower bound for multi-labelled-free
+            // graphs.
+            Consult::AllNodes { graph: id } => stats
+                .iter()
+                .filter(|(k, _)| matches!(k, StatKey::Nodes { graph, .. } if *graph == id))
+                .map(|(_, c)| *c as f64)
+                .sum::<f64>()
+                .max(1.0),
+            Consult::Edges {
+                graph: id,
+                label,
+                ty,
+                dir,
+            } => stats
+                .iter()
+                .filter(|(k, _)| match k {
+                    StatKey::Edges {
+                        graph,
+                        label: l,
+                        ty: t,
+                        dir: d,
+                    } => {
+                        *graph == id
+                            && *d == dir
+                            && label.is_none_or(|x| x == *l)
+                            && ty.is_none_or(|x| x == *t)
+                    }
+                    _ => false,
+                })
+                .map(|(_, c)| *c as f64)
+                .sum(),
+            Consult::GroupSize { graph, index } => {
+                let get = |distinct| {
+                    stats.get(&StatKey::Index {
+                        graph,
+                        index,
+                        distinct,
+                    })
+                };
+                match get(true) {
+                    Some(&distinct) if distinct > 0 => {
+                        *get(false).unwrap_or(&0) as f64 / distinct as f64
+                    }
+                    Some(_) => f64::INFINITY,
+                    None => f64::NAN,
+                }
+            }
+        }
+    }
 }
 
 impl Estimates {
+    /// The value of `c`, recorded as consulted.
+    fn consult(&self, c: Consult) -> f64 {
+        let v = c.value(&self.stats);
+        self.consulted.borrow_mut().push((c, v));
+        v
+    }
+
     fn nodes(&self, g: usize, label: u64) -> f64 {
-        *self
-            .stats
-            .get(&StatKey::Nodes {
-                graph: self.graphs[g],
-                label,
-            })
-            .unwrap_or(&0) as f64
+        self.consult(Consult::Nodes {
+            graph: self.graphs[g],
+            label,
+        })
     }
 
     /// The estimate of every node of graph `g`: the sum of its label
     /// counts (the statistics hold no total; an unlabelled node is not
     /// counted, so this is a lower bound for multi-labelled-free graphs).
     fn all_nodes(&self, g: usize) -> f64 {
-        let id = self.graphs[g];
-        self.stats
-            .iter()
-            .filter(|(k, _)| matches!(k, StatKey::Nodes { graph, .. } if *graph == id))
-            .map(|(_, c)| *c as f64)
-            .sum::<f64>()
-            .max(1.0)
+        self.consult(Consult::AllNodes {
+            graph: self.graphs[g],
+        })
     }
 
     /// Edges of type `ty` (any type for `None`) leaving (`dir` OUT) or
     /// entering (IN) nodes with `label` (any label for `None`).
     fn edges(&self, g: usize, label: Option<u64>, ty: Option<u64>, dir: u8) -> f64 {
-        let id = self.graphs[g];
-        self.stats
-            .iter()
-            .filter(|(k, _)| match k {
-                StatKey::Edges {
-                    graph,
-                    label: l,
-                    ty: t,
-                    dir: d,
-                } => {
-                    *graph == id
-                        && *d == dir
-                        && label.is_none_or(|x| x == *l)
-                        && ty.is_none_or(|x| x == *t)
-                }
-                _ => false,
-            })
-            .map(|(_, c)| *c as f64)
-            .sum()
+        self.consult(Consult::Edges {
+            graph: self.graphs[g],
+            label,
+            ty,
+            dir,
+        })
     }
 
     /// The average number of entries per key of index `index` of graph
@@ -303,15 +376,11 @@ impl Estimates {
     /// Memgraph's `avg_group_size` estimate an indexed equality the same
     /// way (rmp #143 DECISION).
     fn group_size(&self, g: usize, index: u64) -> Option<f64> {
-        let get = |distinct| {
-            self.stats.get(&StatKey::Index {
-                graph: self.graphs[g],
-                index,
-                distinct,
-            })
-        };
-        let distinct = *get(true)?;
-        (distinct > 0).then(|| *get(false).unwrap_or(&0) as f64 / distinct as f64)
+        let v = self.consult(Consult::GroupSize {
+            graph: self.graphs[g],
+            index,
+        });
+        v.is_finite().then_some(v)
     }
 }
 
@@ -320,6 +389,19 @@ struct Planner<'q> {
     q: &'q Query,
     est: Estimates,
     params: &'q [Value],
+    /// The parameters whose values the planner read ([`Planner::known`]).
+    sniffed: RefCell<Vec<usize>>,
+}
+
+/// What a plan depends on besides the bound query and the catalog (rmp
+/// #220): the parameters whose values it read, and the statistics it read
+/// with their values. A cached plan is reused only while those parameter
+/// values are equal and no statistic has diverged
+/// ([`crate::query::cache`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PlanDeps {
+    pub(crate) params: Vec<usize>,
+    pub(crate) stats: Vec<(Consult, f64)>,
 }
 
 /// The labels a pattern requires of `slot`.
@@ -541,7 +623,10 @@ impl Planner<'_> {
     fn known(&self, e: &Expr) -> Option<Value> {
         match e {
             Expr::Lit(v) => Some(v.clone()),
-            Expr::Param(i) => self.params.get(*i).cloned(),
+            Expr::Param(i) => {
+                self.sniffed.borrow_mut().push(*i);
+                self.params.get(*i).cloned()
+            }
             _ => None,
         }
     }
@@ -1216,12 +1301,29 @@ impl Planner<'_> {
 }
 
 /// Plans the bound query `q` in `tx`; `params` are the statement's
-/// parameter values (read only to choose a point index).
+/// parameter values (read only to choose a point index or an estimate).
+/// The bench API's entry (`crate::bench`).
 ///
 /// # Errors
 ///
 /// Storage errors of the index definitions read.
+#[cfg(feature = "bench")]
 pub(crate) fn plan(q: &Query, tx: &mut Transaction, params: &[Value]) -> Result<Plan, Error> {
+    Ok(plan_with_deps(q, tx, params)?.0)
+}
+
+/// Plans the bound query `q` in `tx`; `params` are the statement's
+/// parameter values (read only to choose a point index or an estimate).
+/// Returns the plan with what it depends on ([`PlanDeps`]).
+///
+/// # Errors
+///
+/// Storage errors of the index definitions read.
+pub(crate) fn plan_with_deps(
+    q: &Query,
+    tx: &mut Transaction,
+    params: &[Value],
+) -> Result<(Plan, PlanDeps), Error> {
     let mut indexes = Vec::new();
     for &g in &q.graphs {
         indexes.push(tx.schema_defs(g)?);
@@ -1233,8 +1335,10 @@ pub(crate) fn plan(q: &Query, tx: &mut Transaction, params: &[Value]) -> Result<
             graphs: q.graphs.clone(),
             stats,
             indexes,
+            consulted: RefCell::new(Vec::new()),
         },
         params,
+        sniffed: RefCell::new(Vec::new()),
     };
     let mut bound = BTreeSet::new();
     let body = p.parts(leaf(Op::Argument, 1.0), &q.parts, &mut bound);
@@ -1248,12 +1352,22 @@ pub(crate) fn plan(q: &Query, tx: &mut Transaction, params: &[Value]) -> Result<
             .collect();
         subs.push(p.parts(leaf(Op::Argument, 1.0), sub, &mut b));
     }
-    Ok(Plan {
-        root,
-        subs,
-        width: q.slots.len(),
-        names: q.slots.iter().map(|s| s.name.clone()).collect(),
-    })
+    let mut sniffed = p.sniffed.take();
+    sniffed.sort_unstable();
+    sniffed.dedup();
+    let deps = PlanDeps {
+        params: sniffed,
+        stats: p.est.consulted.take(),
+    };
+    Ok((
+        Plan {
+            root,
+            subs,
+            width: q.slots.len(),
+            names: q.slots.iter().map(|s| s.name.clone()).collect(),
+        },
+        deps,
+    ))
 }
 
 /// Whether the subtree `n` writes: an `INSERT`, `SET`, `REMOVE` or `DELETE`, or a

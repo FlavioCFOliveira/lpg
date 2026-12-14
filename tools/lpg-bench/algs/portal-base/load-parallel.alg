@@ -15,7 +15,10 @@
 # efficiency and Karp-Flatt serial fraction of "ParallelLoad" over the
 # rounds. Per round, on a fresh database: the key indexes first (the edge
 # batches match their endpoints by key; TxImport creates none), then
-# "ParallelLoad", the digest check and CheckIntegrity.
+# "ParallelLoad", the digest check and CheckIntegrity. Before it, on its own
+# fresh database, "BulkScaling": the bulk importer (FastLoad) on N = K
+# worker threads, BulkImport(threads=K), and the digest check (rmp #216,
+# #217), so that the panel gives the bulk importer's speedup too.
 #
 # Metrics to read: elapsedSec of "ParallelLoad" by round, speedup and serial
 # fraction; transaction.committed, transaction.rollbacks and
@@ -44,6 +47,11 @@ task.max.depth.log=1
 
 ResetSystemErase
 CreateDatabase
+{ "BulkScaling" BulkImport(threads=1) }
+PortalBaseOracle(digest)
+CloseDatabase
+ResetSystemErase
+CreateDatabase
 { "KeyIndexes"
     CreateIndex(range, node, Contract, idcontrato)
     CreateIndex(range, node, Entity, key)
@@ -60,6 +68,11 @@ CheckIntegrity
 CloseDatabase
 NewRound
 
+ResetSystemErase
+CreateDatabase
+{ "BulkScaling" BulkImport(threads=2) }
+PortalBaseOracle(digest)
+CloseDatabase
 ResetSystemErase
 CreateDatabase
 { "KeyIndexes"
@@ -80,6 +93,11 @@ NewRound
 
 ResetSystemErase
 CreateDatabase
+{ "BulkScaling" BulkImport(threads=4) }
+PortalBaseOracle(digest)
+CloseDatabase
+ResetSystemErase
+CreateDatabase
 { "KeyIndexes"
     CreateIndex(range, node, Contract, idcontrato)
     CreateIndex(range, node, Entity, key)
@@ -98,6 +116,11 @@ NewRound
 
 ResetSystemErase
 CreateDatabase
+{ "BulkScaling" BulkImport(threads=8) }
+PortalBaseOracle(digest)
+CloseDatabase
+ResetSystemErase
+CreateDatabase
 { "KeyIndexes"
     CreateIndex(range, node, Contract, idcontrato)
     CreateIndex(range, node, Entity, key)
@@ -114,6 +137,11 @@ CheckIntegrity
 CloseDatabase
 NewRound
 
+ResetSystemErase
+CreateDatabase
+{ "BulkScaling" BulkImport(threads=16) }
+PortalBaseOracle(digest)
+CloseDatabase
 ResetSystemErase
 CreateDatabase
 { "KeyIndexes"

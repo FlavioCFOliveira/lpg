@@ -357,7 +357,7 @@ lpg_test! {
                 }
                 n.children.iter_mut().any(|c| graft(c, keys))
             }
-            assert!(graft(&mut p.plan.root, &keys), "an Apply in the plan");
+            assert!(graft(&mut std::sync::Arc::make_mut(&mut p.plan).root, &keys), "an Apply in the plan");
             let mut c = super::start_prepared(p, &mut tx, &session(), false).unwrap();
             let r = collect(&mut c, &mut tx).unwrap();
             drop(c);
@@ -771,6 +771,15 @@ lpg_test! {
             r.push(("g", Value::Int(i as i64 % 5_000)));
         }
         insert(&e, "S", &rows);
+        // The plan cache keeps each statement's plan, its memory reserved
+        // (rmp #220): each is compiled once before the baseline.
+        for text in [
+            "MATCH (n:S) RETURN n.v AS v, n.w AS w ORDER BY v",
+            "MATCH (n:S) RETURN n.g AS g, count(DISTINCT n.v) AS c, min(n.v) AS m",
+            "MATCH (n:S) RETURN DISTINCT n.v AS v, n.w AS w",
+        ] {
+            assert!(try_run_in(&e, text, quota(0)).0.is_ok(), "{text}");
+        }
         let base = e.accountant().used();
         for text in [
             "MATCH (n:S) RETURN n.v AS v, n.w AS w ORDER BY v",

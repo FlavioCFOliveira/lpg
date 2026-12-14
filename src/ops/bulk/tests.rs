@@ -20,6 +20,7 @@ mod fast;
 mod formats;
 mod framework;
 mod import_spill;
+mod workers;
 
 /// Every request is allowed.
 pub(crate) fn allow(_: &[crate::auth::Request]) -> Result<(), Error> {

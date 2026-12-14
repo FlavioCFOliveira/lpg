@@ -31,7 +31,7 @@
 //! sorted mode built on the same sorter.
 
 use crate::obs::names::indexes;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 use super::profile::{Profiled, Profiler};
 use super::write;
@@ -48,41 +48,81 @@ use crate::types::record::{TooLarge, decode_row, decode_value, encode_row, encod
 use crate::types::{Value, key};
 
 /// Rows produced and not yet returned; a call returns at most [`BATCH`].
+///
+/// PERF: the rows are kept one after the other in one vector, which
+/// becomes the returned batch, instead of one vector per row moved into
+/// the batch: an allocation per batch, not per row (rmp #221 FINDING:
+/// `Expand::next_batch` made 291 MB of allocations per SNB IC10), as
+/// DuckDB refills a chunk's vectors from their cache instead of
+/// allocating them per chunk (R-DUCKDB @ `7d751a9`
+/// `src/common/types/data_chunk.cpp:124-136` `DataChunk::Reset`; MIT,
+/// studied, nothing copied).
 #[derive(Debug, Default)]
 pub(super) struct Queue {
-    rows: VecDeque<Vec<Value>>,
+    data: Vec<Value>,
+    rows: usize,
+    /// The values of the last batch returned whole: the capacity of the
+    /// next one.
+    hint: usize,
 }
 
 impl Queue {
+    /// Room for the next batch when a whole batch was returned.
+    fn ready(&mut self) {
+        if self.data.capacity() == 0 {
+            self.data.reserve(self.hint);
+        }
+    }
+
     pub(super) fn push(&mut self, row: Vec<Value>) {
-        self.rows.push_back(row);
+        self.ready();
+        self.data.extend(row);
+        self.rows += 1;
+    }
+
+    /// Queues a copy of `row`.
+    pub(super) fn push_slice(&mut self, row: &[Value]) {
+        self.ready();
+        self.data.extend_from_slice(row);
+        self.rows += 1;
+    }
+
+    /// Queues a copy of `row` changed by `f`.
+    pub(super) fn push_with(&mut self, row: &[Value], f: impl FnOnce(&mut [Value])) {
+        self.ready();
+        let start = self.data.len();
+        self.data.extend_from_slice(row);
+        f(&mut self.data[start..]);
+        self.rows += 1;
     }
 
     pub(super) fn full(&self) -> bool {
-        self.rows.len() >= BATCH
+        self.rows >= BATCH
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+        self.rows == 0
     }
 
     /// A batch of up to [`BATCH`] queued rows, `None` if none is queued.
     pub(super) fn take(&mut self, width: usize) -> Option<Batch> {
-        if self.rows.is_empty() {
+        if self.rows == 0 {
             return None;
         }
-        let mut b = Batch::new(width);
-        while let Some(r) = self.rows.pop_front() {
-            b.push_owned(r);
-            if b.is_full() {
-                break;
-            }
-        }
-        Some(b)
+        let n = self.rows.min(BATCH);
+        let data = if n == self.rows {
+            self.hint = self.data.len();
+            std::mem::take(&mut self.data)
+        } else {
+            self.data.drain(..n * width).collect()
+        };
+        self.rows -= n;
+        Some(Batch::from_parts(width, n, data))
     }
 
     pub(super) fn clear(&mut self) {
-        self.rows.clear();
+        self.data.clear();
+        self.rows = 0;
     }
 }
 
@@ -191,6 +231,7 @@ pub(super) fn build(n: &Node, prof: &mut Option<Profiler>, asserting: bool) -> B
         Op::Filter(e) => Box::new(Filter {
             child: child(),
             pred: e.clone(),
+            keep: Vec::new(),
         }),
         Op::Apply { optional, nulls } => {
             let left = child();
@@ -348,7 +389,12 @@ impl Operator for Argument {
         }
         self.done = true;
         let mut b = Batch::new(cx.st.width);
-        b.push_owned(cx.st.argument());
+        // PERF: the argument row copied once into the batch, not cloned
+        // first (rmp #221).
+        match cx.st.args.last() {
+            Some(a) => b.push(a),
+            None => b.push_owned(vec![Value::Null; cx.st.width]),
+        }
         Ok(Some(b))
     }
 
@@ -685,10 +731,11 @@ impl Operator for Expand {
                 if self.bound_edge && row[self.edge] != Value::Edge(a.edge) {
                     continue;
                 }
-                let mut r = row.to_vec();
-                r[self.edge] = Value::Edge(a.edge);
-                r[self.to] = Value::Node(a.nbr);
-                self.out.push(r);
+                let (edge, to) = (self.edge, self.to);
+                self.out.push_with(row, |r| {
+                    r[edge] = Value::Edge(a.edge);
+                    r[to] = Value::Node(a.nbr);
+                });
                 continue;
             }
             let need = self.input.as_ref().is_none_or(|b| self.row >= b.len());
@@ -748,6 +795,8 @@ impl Operator for Expand {
 struct Filter {
     child: Box<dyn Operator>,
     pred: Expr,
+    /// Whether each row of the current batch is kept.
+    keep: Vec<bool>,
 }
 
 impl Operator for Filter {
@@ -756,15 +805,20 @@ impl Operator for Filter {
             let Some(b) = self.child.next_batch(cx)? else {
                 return Ok(None);
             };
-            let mut out = Batch::new(b.width());
+            let mut b = b;
+            self.keep.clear();
             for row in b.rows() {
                 cx.st.tick()?;
-                if condition(&eval(&self.pred, row, cx)?)? {
-                    out.push(row);
-                }
+                self.keep.push(condition(&eval(&self.pred, row, cx)?)?);
             }
-            if !out.is_empty() {
-                return Ok(Some(out));
+            // PERF: the kept rows stay in the child's batch, moved up in
+            // place, instead of copied into a new one (rmp #221), as
+            // DuckDB's filter selects rows of its input chunk without a
+            // copy (R-DUCKDB @ `7d751a9`
+            // `src/execution/operator/filter/physical_filter.cpp:45-55`).
+            b.keep_rows(&self.keep);
+            if !b.is_empty() {
+                return Ok(Some(b));
             }
         }
     }
@@ -797,7 +851,7 @@ impl Operator for Apply {
                     Ok(Some(b)) => {
                         self.matched = true;
                         for row in b.rows() {
-                            self.out.push(row.to_vec());
+                            self.out.push_slice(row);
                         }
                     }
                     Ok(None) => {

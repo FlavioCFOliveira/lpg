@@ -873,6 +873,7 @@ fn setup(lab: &Lab) {
         DEFAULT_GRAPH_ID,
         &mut Generated { nodes: n },
         &mut report,
+        1,
     )
     .expect("fast load");
     report.commit().expect("report");
@@ -1219,8 +1220,8 @@ fn load(lab: &Lab, source: &mut dyn Source, nodes: u64, edges: u64, what: &str) 
     let storage = e.core().storage.clone();
     let mut report =
         Report::create(&*storage, &lab.dir, "report", OnInvalid::Abort).expect("report");
-    let loaded =
-        crate::ops::bulk::fast::load(&e, DEFAULT_GRAPH_ID, source, &mut report).expect("fast load");
+    let loaded = crate::ops::bulk::fast::load(&e, DEFAULT_GRAPH_ID, source, &mut report, 1)
+        .expect("fast load");
     report.commit().expect("report");
     assert_eq!(loaded, (nodes, edges));
     eprintln!("load: {:.1} s", setup.elapsed().as_secs_f64());

@@ -194,3 +194,92 @@ fn csr_builder_equals_its_model() {
     }
     assert_eq!(tmp_len(d.path()), 0);
 }
+
+/// rmp #218: with its cache on, an array read element by element in order
+/// reads each block once, and reads it no more, in any order, on one
+/// thread or on eight at once, while its slot holds it; every element
+/// equals the written one; a block that fails its CRC-32C is not kept, so
+/// it fails again; the slots' buffers are reserved from the cap and
+/// released with the array, their budget given back; past the budget,
+/// blocks are read uncached.
+#[test]
+fn cached_arrays_read_each_block_once() {
+    let d = graph_dir();
+    let e = engine(d.path());
+    let mut dir = e.spill_dir("proj");
+    let n = 5000u64;
+    let xs: Vec<u64> = (0..n)
+        .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .collect();
+    let write = |dir: &mut SpillDir| {
+        let mut w = ArrayWriter::<u64>::new(dir, "ids").unwrap();
+        for x in &xs {
+            w.push(*x).unwrap();
+        }
+        w.finish().unwrap()
+    };
+    let base = e.accountant().used();
+    let blocks = n.div_ceil(511);
+    let budget = CacheBudget::new(blocks * BLOCK as u64);
+    let mut a = write(&mut dir);
+    a.cache(e.core_arc(), budget.clone());
+    for i in 0..n {
+        assert_eq!(a.get(i).unwrap(), xs[i as usize]);
+    }
+    assert_eq!(a.reads(), blocks, "one read per block");
+    let mut r = [0u64; 2];
+    a.read(n - 2, &mut r).unwrap();
+    assert_eq!(r, [xs[n as usize - 2], xs[n as usize - 1]]);
+    assert_eq!(a.get(0).unwrap(), xs[0]);
+    std::thread::scope(|s| {
+        for t in 0..8u64 {
+            let (a, xs) = (&a, &xs);
+            s.spawn(move || {
+                for k in 0..n {
+                    let i = (k * 7919 + t) % n;
+                    assert_eq!(a.get(i).unwrap(), xs[i as usize]);
+                }
+            });
+        }
+    });
+    assert_eq!(a.reads(), blocks, "random reads on eight threads hit");
+    assert_eq!(e.accountant().used(), base + blocks * BLOCK as u64);
+    assert!(!budget.take(1), "the budget is spent");
+    drop(a);
+    assert_eq!(e.accountant().used(), base, "the slots are released");
+    assert!(
+        budget.take(blocks * BLOCK as u64),
+        "and their budget given back"
+    );
+    budget.give(blocks * BLOCK as u64);
+    // A budget of two blocks.
+    let small = CacheBudget::new(2 * BLOCK as u64);
+    let mut a = write(&mut dir);
+    a.cache(e.core_arc(), small);
+    for _ in 0..2 {
+        for i in 0..n {
+            assert_eq!(a.get(i).unwrap(), xs[i as usize]);
+        }
+    }
+    // Blocks 0 and 1 fill the two slots the budget pays for; every access
+    // to another block reads it, as an array without a cache does.
+    assert_eq!(a.reads(), 2 + 2 * (n - 2 * 511), "two blocks kept");
+    // A damaged block fails, and fails again: block 5 is not cached.
+    let path = a.path().unwrap().to_path_buf();
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[5 * BLOCK + BLOCK_HEAD + 3] ^= 0xFF;
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(a.get(5 * 511).is_err());
+    assert!(a.get(5 * 511).is_err(), "a failed block is not kept");
+    // In a cached slot, a damaged block fails and leaves the slot empty.
+    let budget = CacheBudget::new(blocks * BLOCK as u64);
+    let mut c = write(&mut dir);
+    c.cache(e.core_arc(), budget);
+    let path = c.path().unwrap().to_path_buf();
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[3 * BLOCK + BLOCK_HEAD + 3] ^= 0xFF;
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(c.get(3 * 511).is_err());
+    assert!(c.get(3 * 511).is_err(), "a failed block is not kept");
+    assert_eq!(c.get(0).unwrap(), xs[0]);
+}

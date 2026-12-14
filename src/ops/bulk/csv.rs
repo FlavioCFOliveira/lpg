@@ -623,6 +623,10 @@ pub(crate) struct Input<'s> {
     delimiter: u8,
     array: char,
     ids: super::IdType,
+    /// The threads that convert records, and the engine whose cap holds
+    /// their batches ([`Input::parallel`]); one thread and none by default.
+    workers: usize,
+    engine: Option<Engine>,
 }
 
 impl<'s> Input<'s> {
@@ -635,7 +639,20 @@ impl<'s> Input<'s> {
             delimiter: req.delimiter,
             array: char::from(req.array_delimiter),
             ids: req.id_type,
+            workers: 1,
+            engine: None,
         }
+    }
+
+    /// The input with its records converted on `workers` threads, the
+    /// batches in flight reserved from `engine`'s cap (rmp #216; [`par`]).
+    /// The records reach the sink in file order, as with one thread.
+    ///
+    /// [`par`]: super::par
+    pub(crate) fn parallel(mut self, workers: usize, engine: &Engine) -> Input<'s> {
+        self.workers = workers.max(1);
+        self.engine = Some(Engine::handle(engine.core_arc()));
+        self
     }
 }
 
@@ -652,6 +669,27 @@ pub(crate) fn read_file(
     delimiter: u8,
     f: &mut RecordFn<'_>,
 ) -> Result<(), Error> {
+    let (mut rd, fields) = open_csv(r, delimiter)?;
+    let mut rec = ::csv::ByteRecord::new();
+    loop {
+        if !rd.read_byte_record(&mut rec).map_err(csv_error)? {
+            return Ok(());
+        }
+        let line = rec.position().map_or(0, ::csv::Position::line);
+        let item = record_values(&rec, fields.len(), name, line);
+        f(&fields, line, item)?;
+    }
+}
+
+/// A CSV reader of `r` with `delimiter`, past its header, and the header.
+///
+/// # Errors
+///
+/// 22N05 for a malformed or missing header; I/O errors.
+fn open_csv<R: std::io::Read>(
+    r: R,
+    delimiter: u8,
+) -> Result<(::csv::Reader<R>, Vec<Field_>), Error> {
     let mut rd = ::csv::ReaderBuilder::new()
         .delimiter(delimiter)
         .has_headers(false)
@@ -668,30 +706,187 @@ pub(crate) fn read_file(
             .map_err(|_| invalid_input("a CSV header that is not UTF-8"))?;
         fields.push(Field_(parse_field(raw)?));
     }
-    loop {
-        if !rd.read_byte_record(&mut rec).map_err(csv_error)? {
-            return Ok(());
-        }
-        let line = rec.position().map_or(0, ::csv::Position::line);
-        let bad = |why: &str| {
-            Err(Invalid::new(
-                name,
-                Pos::Line(line),
-                None,
-                codes::C22N05,
-                &format!("input failed validation: {why}"),
-            ))
-        };
-        let item = if rec.len() != fields.len() {
-            bad("a CSV record whose field count differs from its header")
-        } else {
-            rec.iter()
-                .map(|b| std::str::from_utf8(b).map(str::to_owned))
-                .collect::<Result<Vec<_>, _>>()
-                .or_else(|_| bad("a CSV record that is not UTF-8"))
-        };
-        f(&fields, line, item)?;
+    Ok((rd, fields))
+}
+
+/// The fields of record `rec` on `line` of file `name`, whose header has
+/// `width` fields, or an invalid record for a wrong field count or a field
+/// that is not UTF-8.
+fn record_values(
+    rec: &::csv::ByteRecord,
+    width: usize,
+    name: &Arc<str>,
+    line: u64,
+) -> Result<Vec<String>, Invalid> {
+    let bad = |why: &str| {
+        Err(Invalid::new(
+            name,
+            Pos::Line(line),
+            None,
+            codes::C22N05,
+            &format!("input failed validation: {why}"),
+        ))
+    };
+    if rec.len() != width {
+        return bad("a CSV record whose field count differs from its header");
     }
+    rec.iter()
+        .map(|b| std::str::from_utf8(b).map(str::to_owned))
+        .collect::<Result<Vec<_>, _>>()
+        .or_else(|_| bad("a CSV record that is not UTF-8"))
+}
+
+/// Raw bytes of the records of one batch of a parallel read, at most
+/// (one longer record is a batch of its own). Tests use small batches, so
+/// that small files have many.
+const BATCH_BYTES: usize = if cfg!(test) { 2 << 10 } else { 32 << 10 };
+
+/// Records of one batch of a parallel read, at most.
+const BATCH_RECORDS: usize = if cfg!(test) { 16 } else { 256 };
+
+/// Memory charged per field of a record in flight besides its text: the
+/// field's `String` and its `Value` or name copy, with allocation
+/// overhead. A fixed estimate, as [`super::model::ENTRY_OVERHEAD`] is.
+const FIELD_OVERHEAD: u64 = 96;
+
+/// Memory charged per record in flight besides its fields: the record's
+/// `ByteRecord`, its `NodeIn` or `EdgeIn` and their vectors.
+const RECORD_OVERHEAD: u64 = 256;
+
+/// The cap's share a parallel read may hold in batches: a sixteenth, as a
+/// sort of the load ([`super::fast`]).
+fn window_memory(engine: &Engine) -> u64 {
+    engine.core().accountant.cap() / 16
+}
+
+/// One batch of a parallel read: its records with their lines, and the
+/// reservation of their memory.
+struct Batch {
+    records: Vec<(u64, ::csv::ByteRecord)>,
+    _held: Option<crate::storage::memory::Reservation>,
+}
+
+/// [`read_file`] with each record converted by `convert` on `workers`
+/// threads and handed to `f` in file order ([`super::par::ordered`]); the
+/// header is checked by `check` before the first record, as the serial
+/// reader checks it. Each record in flight is charged twice its raw bytes
+/// (the record and the strings copied from it), `per_record` bytes for the
+/// names and labels its conversion copies, and the overheads above; at
+/// most [`window_memory`] is held, reserved when the read starts.
+///
+/// # Errors
+///
+/// As [`read_file`]; 51N72 when the cap cannot hold one record longer
+/// than a batch.
+#[allow(clippy::too_many_arguments)]
+fn read_parallel<T: Send>(
+    r: impl std::io::Read,
+    name: &Arc<str>,
+    delimiter: u8,
+    workers: usize,
+    engine: &Engine,
+    check: fn(&[Field_]) -> Result<(), Error>,
+    per_record: impl Fn(&[Field_]) -> u64,
+    convert: impl Fn(&[Field_], u64, Vec<String>) -> Result<T, Invalid> + Sync,
+    f: &mut Sink<'_, T>,
+) -> Result<(), Error> {
+    let (mut rd, fields) = open_csv(r, delimiter)?;
+    let extra = per_record(&fields) + RECORD_OVERHEAD + FIELD_OVERHEAD * fields.len() as u64;
+    let batch_charge = 2 * BATCH_BYTES as u64 + extra * BATCH_RECORDS as u64;
+    let window = (window_memory(engine) / batch_charge).min(2 * workers as u64) as usize;
+    let held = if window >= 2 {
+        engine
+            .core()
+            .pool
+            .reserve(window as u64 * batch_charge)
+            .ok()
+    } else {
+        None
+    };
+    let Some(_held) = held else {
+        // The cap holds no window of batches: one thread, as [`read_file`].
+        let mut rec = ::csv::ByteRecord::new();
+        let mut checked = false;
+        loop {
+            if !rd.read_byte_record(&mut rec).map_err(csv_error)? {
+                return Ok(());
+            }
+            if !checked {
+                check(&fields)?;
+                checked = true;
+            }
+            let line = rec.position().map_or(0, ::csv::Position::line);
+            f(record_values(&rec, fields.len(), name, line)
+                .and_then(|values| convert(&fields, line, values)))?;
+        }
+    };
+    let mut checked = false;
+    let mut pending: Option<::csv::ByteRecord> = None;
+    let width = fields.len();
+    let fields = &fields;
+    super::par::ordered(
+        workers,
+        window,
+        || -> Result<Option<Batch>, Error> {
+            let mut records = Vec::new();
+            let mut bytes = 0usize;
+            let mut held = None;
+            loop {
+                let rec = match pending.take() {
+                    Some(rec) => rec,
+                    None => {
+                        let mut rec = ::csv::ByteRecord::new();
+                        if !rd.read_byte_record(&mut rec).map_err(csv_error)? {
+                            break;
+                        }
+                        rec
+                    }
+                };
+                if !checked {
+                    check(fields)?;
+                    checked = true;
+                }
+                let len = rec.as_slice().len();
+                if !records.is_empty() && bytes + len > BATCH_BYTES {
+                    pending = Some(rec);
+                    break;
+                }
+                if records.is_empty() && len > BATCH_BYTES {
+                    // A record longer than a batch: its excess is reserved
+                    // on its own, as a sort's merge asks past its quota.
+                    let more = 2 * (len - BATCH_BYTES) as u64;
+                    held = Some(engine.core().pool.reserve(more)?);
+                }
+                let line = rec.position().map_or(0, ::csv::Position::line);
+                records.push((line, rec));
+                bytes += len;
+                if records.len() == BATCH_RECORDS || bytes >= BATCH_BYTES {
+                    break;
+                }
+            }
+            Ok((!records.is_empty()).then_some(Batch {
+                records,
+                _held: held,
+            }))
+        },
+        |b: Batch| {
+            let items: Vec<Result<T, Invalid>> = b
+                .records
+                .iter()
+                .map(|(line, rec)| {
+                    record_values(rec, width, name, *line)
+                        .and_then(|values| convert(fields, *line, values))
+                })
+                .collect();
+            (items, b._held)
+        },
+        |(items, _held)| {
+            for item in items {
+                f(item)?;
+            }
+            Ok(())
+        },
+    )
 }
 
 /// The callback of [`read_file`]: the header, a record's line, and its
@@ -882,6 +1077,23 @@ pub(crate) fn edge_record(
     })
 }
 
+/// The bytes a record's conversion copies from header `fields` and file
+/// `file` besides its own text: property and named `:ID` names, and the
+/// file's labels ([`read_parallel`]).
+fn copied_names(fields: &[Field_], file: &InputFile) -> u64 {
+    let names: usize = fields
+        .iter()
+        .map(|f| match &f.0 {
+            Field::Property { name, .. } => name.len(),
+            Field::Id(space, name) => space.len() + name.len(),
+            Field::StartId(s) | Field::EndId(s) => s.len(),
+            _ => 0,
+        })
+        .sum();
+    let labels: usize = file.labels.iter().map(|l| l.len() + 24).sum();
+    (names + labels + file.edge_type.as_ref().map_or(0, String::len)) as u64
+}
+
 impl Source for Input<'_> {
     fn nodes(&mut self, f: &mut Sink<'_, NodeIn>) -> Result<(), Error> {
         let files = self.nodes.clone();
@@ -892,6 +1104,20 @@ impl Source for Input<'_> {
                 array: self.array,
                 ids: self.ids,
             };
+            if let Some(engine) = self.engine.as_ref().filter(|_| self.workers > 1) {
+                read_parallel(
+                    r,
+                    &name,
+                    self.delimiter,
+                    self.workers,
+                    engine,
+                    |fields| check_header(fields, false),
+                    |fields| copied_names(fields, file),
+                    |fields, line, values| node_record(file, &name, fields, line, &values, adelim),
+                    f,
+                )?;
+                continue;
+            }
             let mut checked = false;
             read_file(r, &name, self.delimiter, &mut |fields, line, item| {
                 if !checked {
@@ -913,6 +1139,20 @@ impl Source for Input<'_> {
                 array: self.array,
                 ids: self.ids,
             };
+            if let Some(engine) = self.engine.as_ref().filter(|_| self.workers > 1) {
+                read_parallel(
+                    r,
+                    &name,
+                    self.delimiter,
+                    self.workers,
+                    engine,
+                    |fields| check_header(fields, true),
+                    |fields| copied_names(fields, file),
+                    |fields, line, values| edge_record(file, &name, fields, line, &values, adelim),
+                    f,
+                )?;
+                continue;
+            }
             let mut checked = false;
             read_file(r, &name, self.delimiter, &mut |fields, line, item| {
                 if !checked {

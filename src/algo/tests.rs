@@ -174,6 +174,8 @@ struct Probe {
     /// A second build in the same transaction, the pages now cached: its
     /// heap peak, reservation and the bytes of the frames it added.
     warm: Mutex<(u64, u64, u64)>,
+    /// The arrays of a third build, on 16 workers.
+    parallel: Mutex<Option<Arrays>>,
 }
 
 impl ReadProcedure for Probe {
@@ -191,6 +193,7 @@ impl ReadProcedure for Probe {
                 &g,
                 &self.spec,
                 self.orientation,
+                1,
             ));
         });
         *self.heap.lock().unwrap() = info.bytes_max;
@@ -264,10 +267,19 @@ impl ReadProcedure for Probe {
                 &g,
                 &self.spec,
                 self.orientation,
+                1,
             ));
         });
         again.expect("built")?;
         *self.warm.lock().unwrap() = (info.bytes_max, mem.reserved(), frames(&mem) - before);
+        drop(mem);
+        // rmp #219: the build on 16 workers writes the same arrays.
+        let mut mem = Mem::new(cx.tx, cx.st);
+        let Any::Small(q) = projection::build(&mut mem, &g, &self.spec, self.orientation, 16)?
+        else {
+            panic!("a small projection");
+        };
+        *self.parallel.lock().unwrap() = Some(Arrays::of(&q));
         Ok(Box::new(std::iter::empty()))
     }
 }
@@ -285,6 +297,7 @@ async fn project(db: &Database, s: &Session, spec: Spec, orientation: Orientatio
         reserved: Mutex::new(0),
         pool: Mutex::new(0),
         warm: Mutex::new((0, 0, 0)),
+        parallel: Mutex::new(None),
     });
     let name = format!("algo_probe_{}", Arc::as_ptr(&p) as usize);
     db.register_procedure(Signature::new(&name, vec![], &[]), p.clone())
@@ -294,6 +307,15 @@ async fn project(db: &Database, s: &Session, spec: Spec, orientation: Orientatio
     assert_eq!(
         disk, oracle,
         "rmp #93: a disk array differs from the oracle's"
+    );
+    assert_eq!(
+        p.parallel
+            .lock()
+            .unwrap()
+            .take()
+            .expect("built on 16 workers"),
+        disk,
+        "rmp #219: the projection built on 16 workers differs"
     );
     p
 }
@@ -1310,14 +1332,16 @@ fn a_read_failure_mid_run_fails_the_statement() {
             )
         };
         // A successful run, its reads counted; the next run fails at the
-        // read half-way through, inside the iterations (the build reads a
-        // few hundred blocks, the 20 iterations tens of thousands).
+        // read half-way through. The projection keeps the blocks it
+        // verified (rmp #218), so a run of this small graph reads each
+        // block about once: before, the 20 iterations read tens of
+        // thousands.
         let (gql, ps) = stream();
         rows(&s, gql, ps.clone()).await.unwrap();
         let before = fault.count(Kind::ReadAt);
         assert_eq!(rows(&s, gql, ps).await.unwrap().len(), 500);
         let per_run = fault.count(Kind::ReadAt) - before;
-        assert!(per_run > 1000, "{per_run} reads per run");
+        assert!(per_run > 2, "{per_run} reads per run");
         for (gql, ps) in [stream(), write()] {
             fault.fail_nth(
                 Kind::ReadAt,

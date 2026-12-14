@@ -120,6 +120,16 @@ pub mod names {
         pub const ACCOUNTED_BYTES: &str = "page_cache.accounted_bytes";
     }
 
+    /// The plan cache (TS-20 Plan cache; rmp #220). lpg names.
+    pub mod plan_cache {
+        /// Counter: statements whose compiled plan was reused (TS-20 Plan
+        /// cache).
+        pub const HITS: &str = "query.plan_cache.hits";
+        /// Counter: statements compiled because the plan cache held no
+        /// usable plan for them.
+        pub const MISSES: &str = "query.plan_cache.misses";
+    }
+
     /// Graph algorithms (TS-24 Metrics, TS-25 Phases; rmp #196). One
     /// sample of each per algorithm run that completes the phase, in a
     /// `CALL` or through the bench API. lpg names.

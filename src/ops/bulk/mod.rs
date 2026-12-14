@@ -30,10 +30,12 @@ pub(crate) mod graphml;
 pub(crate) mod import;
 pub(crate) mod jsonl;
 pub(crate) mod model;
+pub(crate) mod par;
 
 #[cfg(test)]
 pub(crate) mod tests;
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use crate::api::Parameters;
@@ -181,6 +183,12 @@ pub struct ImportRequest {
     pub array_delimiter: u8,
     /// The type of CSV identifiers; `string` by default.
     pub id_type: IdType,
+    /// The threads a fast initial load works on: CSV records are parsed,
+    /// sort runs sorted, sorts merged and trees built in parallel (TS-26
+    /// Workers). The loaded graph is the same at every count. By default
+    /// `std::thread::available_parallelism()`, or 1 when it is unknown.
+    /// A transactional import ignores it.
+    pub workers: NonZeroUsize,
 }
 
 impl ImportRequest {
@@ -209,6 +217,7 @@ impl ImportRequest {
             delimiter: b',',
             array_delimiter: b';',
             id_type: IdType::default(),
+            workers: std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
         }
     }
 

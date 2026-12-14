@@ -572,6 +572,55 @@ pub(crate) fn index_keys(def: &SchemaDef, id: u64, el: &Element) -> Vec<Vec<u8>>
     }
 }
 
+/// [`index_keys`] written one after the other into `buf`, the end of each
+/// in `ends` (both cleared first): the same keys in the same order, with
+/// no allocation once the buffers have grown (rmp #221).
+pub(crate) fn index_keys_into(
+    def: &SchemaDef,
+    id: u64,
+    el: &Element,
+    buf: &mut Vec<u8>,
+    ends: &mut Vec<usize>,
+) {
+    buf.clear();
+    ends.clear();
+    let tail = id.to_be_bytes();
+    match def.kind {
+        SchemaKind::Lookup => {
+            for t in &el.tokens {
+                buf.extend_from_slice(&t.to_be_bytes());
+                buf.extend_from_slice(&tail);
+                ends.push(buf.len());
+            }
+        }
+        SchemaKind::Range => {
+            if !el.tokens.contains(&def.token) {
+                return;
+            }
+            buf.extend_from_slice(&def.id.to_be_bytes());
+            for &p in &def.props {
+                let Some(v) = prop(&el.props, p) else {
+                    buf.clear();
+                    return;
+                };
+                key::encode(v, buf);
+            }
+            buf.extend_from_slice(&tail);
+            ends.push(buf.len());
+        }
+        SchemaKind::Point => {
+            if !el.tokens.contains(&def.token) {
+                return;
+            }
+            if let Some(Value::Point(p)) = def.props.first().and_then(|&p| prop(&el.props, p)) {
+                buf.extend_from_slice(&point_key(def.id, p, id));
+                ends.push(buf.len());
+            }
+        }
+        _ => {}
+    }
+}
+
 fn point_key(index: u64, p: &Point, id: u64) -> Vec<u8> {
     let c = spatial::canonical(p);
     let mut k = Vec::with_capacity(28);
@@ -1618,63 +1667,127 @@ impl Engine {
 /// live record has each of its entries, and every live entry is a key its
 /// element's live record needs, which are the two directions of
 /// [`check`]. It holds one record and its keys at a time.
+#[cfg(test)]
 fn index_is_clean(store: &Store<'_>, def: &SchemaDef, elements: Tree, t: Tree) -> Result<bool> {
+    Ok(indexes_are_clean(store, elements, &[(def, t)])?[0])
+}
+
+/// The fingerprint pass of [`check`] for every index `(def, t)` of
+/// `defs`, whose elements are all in tree `elements` (one graph, one
+/// entity): one scan of
+/// `elements` for all of them, each record decoded once, then one scan of
+/// each index tree. A record that does not decode makes every one of them
+/// unclean, as it makes each alone.
+///
+/// PERF: one element scan per element tree, not per index (rmp #221
+/// FINDING: with the 8 key indexes of Portal BASE dev, `record::decode`
+/// made 32 M allocations per check).
+fn indexes_are_clean(
+    store: &Store<'_>,
+    elements: Tree,
+    defs: &[(&SchemaDef, Tree)],
+) -> Result<Vec<bool>> {
     let mut clean = true;
-    let mut want = Fingerprint::default();
+    let mut want = vec![Fingerprint::default(); defs.len()];
+    let Some(entity) = defs.first().map(|(d, _)| d.entity) else {
+        return Ok(Vec::new());
+    };
+    debug_assert!(defs.iter().all(|(d, _)| d.entity == entity));
+    // PERF: the element's keys in buffers kept across elements, not a
+    // vector per key (rmp #221 FINDING: 7.3 M allocations per check).
+    let (mut buf, mut ends, mut order) = (Vec::new(), Vec::new(), Vec::new());
     store.scan_prefix_stamped(elements, b"", |k, rec, st| {
         if st.deleted != 0 {
             return true;
         }
-        let (Some(id), Some(el)) = (element_of(k), decode_element(def.entity, rec)) else {
+        let (Some(id), Some(el)) = (element_of(k), decode_element(entity, rec)) else {
             clean = false;
             return false;
         };
-        let mut keys = index_keys(def, id, &el);
-        keys.sort_unstable();
-        keys.dedup();
-        for key in &keys {
-            want.add_bytes(key);
+        for ((def, _), want) in defs.iter().zip(want.iter_mut()) {
+            index_keys_into(def, id, &el, &mut buf, &mut ends);
+            let key = |i: usize| &buf[if i == 0 { 0 } else { ends[i - 1] }..ends[i]];
+            order.clear();
+            order.extend(0..ends.len());
+            order.sort_unstable_by(|&a, &b| key(a).cmp(key(b)));
+            order.dedup_by(|a, b| key(*a) == key(*b));
+            for &i in &order {
+                want.add_bytes(key(i));
+            }
         }
         true
     })?;
     if !clean {
-        return Ok(false);
+        return Ok(vec![false; defs.len()]);
     }
-    let mut have = Fingerprint::default();
-    store.scan_prefix_stamped(t, b"", |key, _, st| {
-        if st.deleted == 0 {
-            have.add_bytes(key);
-        }
-        true
-    })?;
-    Ok(want == have)
+    let mut out = Vec::with_capacity(defs.len());
+    for ((_, t), want) in defs.iter().zip(want) {
+        let mut have = Fingerprint::default();
+        store.scan_prefix_stamped(*t, b"", |key, _, st| {
+            if st.deleted == 0 {
+                have.add_bytes(key);
+            }
+            true
+        })?;
+        out.push(want == have);
+    }
+    Ok(out)
 }
 
 pub(crate) fn check(core: &Core, push: &mut dyn FnMut(String)) -> Result<()> {
     let store = core.store();
-    let defs: Vec<SchemaDef> = core.catalog.schema().values().cloned().collect();
-    for def in defs
+    let all: Vec<SchemaDef> = core.catalog.schema().values().cloned().collect();
+    let defs: Vec<&SchemaDef> = all
         .iter()
         .filter(|s| s.kind.is_index() && s.state == State::Online)
-    {
-        let Some(elements) = element_tree(core, def.graph, def.entity)? else {
-            push(format!(
+        .collect();
+    // Each index's element tree and tree, or the problem that ends its
+    // check.
+    let mut found: Vec<std::result::Result<(Tree, Tree), String>> = Vec::with_capacity(defs.len());
+    for def in &defs {
+        found.push(match element_tree(core, def.graph, def.entity)? {
+            None => Err(format!(
                 "index {}: its graph {} is missing",
                 def.id, def.graph
-            ));
+            )),
+            Some(elements) => match store.tree(def.tree)? {
+                None => Err(format!(
+                    "index {}: its tree {} is missing",
+                    def.id, def.tree
+                )),
+                Some(t) => Ok((elements, t)),
+            },
+        });
+    }
+    // The fast pass, one element scan per element tree for all its
+    // indexes ([`indexes_are_clean`]).
+    let mut clean: Vec<Option<bool>> = vec![None; defs.len()];
+    for i in 0..defs.len() {
+        let (Ok((elements, _)), None) = (&found[i], clean[i]) else {
             continue;
         };
-        let Some(t) = store.tree(def.tree)? else {
-            push(format!(
-                "index {}: its tree {} is missing",
-                def.id, def.tree
-            ));
-            continue;
-        };
-        if index_is_clean(&store, def, elements, t)? {
-            continue;
+        let group: Vec<(usize, Tree)> = (i..defs.len())
+            .filter_map(|j| match &found[j] {
+                Ok((e, t)) if e.id() == elements.id() => Some((j, *t)),
+                _ => None,
+            })
+            .collect();
+        let pairs: Vec<(&SchemaDef, Tree)> = group.iter().map(|&(j, t)| (defs[j], t)).collect();
+        let r = indexes_are_clean(&store, *elements, &pairs)?;
+        for (&(j, _), c) in group.iter().zip(r) {
+            clean[j] = Some(c);
         }
-        check_index_exact(&store, def, elements, t, push)?;
+    }
+    // Problems in definition order, as one index at a time reports them.
+    for (i, def) in defs.iter().enumerate() {
+        match &found[i] {
+            Err(m) => push(m.clone()),
+            Ok((elements, t)) => {
+                if clean[i] != Some(true) {
+                    check_index_exact(&store, def, *elements, *t, push)?;
+                }
+            }
+        }
     }
     Ok(())
 }

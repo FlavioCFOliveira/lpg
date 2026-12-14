@@ -867,6 +867,7 @@ mod limit_tests {
             graphs: Vec::new(),
             graph_types: Vec::new(),
             args: Vec::new(),
+            spare_args: Vec::new(),
             subs: Vec::new(),
             now: crate::types::temporal::now(),
             session: SessionCtx::new(crate::test_support::OWNER),

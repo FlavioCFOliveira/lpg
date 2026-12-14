@@ -213,7 +213,7 @@ fn a_label_change_on_a_node_of_degree_a_million_reads_only_its_degree_entries() 
     let (d, e) = crate::tx::tests::db_with_cap(256 << 20);
     let storage = e.core().storage.clone();
     let mut report = Report::create(&*storage, d.path(), "report", OnInvalid::Abort).unwrap();
-    let loaded = crate::ops::bulk::fast::load(&e, DEFAULT_GRAPH_ID, &mut Star, &mut report);
+    let loaded = crate::ops::bulk::fast::load(&e, DEFAULT_GRAPH_ID, &mut Star, &mut report, 1);
     report.commit().unwrap();
     assert_eq!(loaded.unwrap(), (STAR_LEAVES + 1, STAR_EDGES));
     let hub_label = e.token(TokenKind::Label, "Hub").unwrap();

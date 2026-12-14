@@ -6,7 +6,7 @@
 //!
 //! | Task | Measured work | Records |
 //! |---|---|---|
-//! | `BulkImport` | one `ImportMode::FastLoad` request of the whole source | nodes + edges imported |
+//! | `BulkImport([threads=N])` | one `ImportMode::FastLoad` request of the whole source on `N` worker threads (lpg's default, every available thread, without it); the count is recorded as the figure `threads` | nodes + edges imported |
 //! | `TxImport(K[, batch=B][, node_batch=N])` | *K* sessions import disjoint node parts by `ImportMode::Transactional` requests, then create the edges by GQL batches of *B* edges | nodes + edges written |
 //! | `AddNodes` | the nodes of the next `ElementMaker` batch, `INSERT` in transactions of `tx.size` | nodes created |
 //! | `AddEdges` | the edges of the next batch, `MATCH … INSERT` | edges created |
@@ -382,6 +382,9 @@ fn check_load(ctx: &mut TaskCtx<'_>, source: &str) -> Result<(), TaskError> {
 
 #[derive(Clone)]
 struct BulkImport {
+    /// `threads=N`: the request's worker count; `None` keeps lpg's
+    /// default (rmp #217).
+    threads: Option<std::num::NonZeroUsize>,
     req: Option<lpg::ImportRequest>,
     session: Option<lpg::Session>,
     source: String,
@@ -394,14 +397,18 @@ impl PerfTask for BulkImport {
     fn setup(&mut self, ctx: &mut TaskCtx<'_>) -> Result<(), TaskError> {
         let src = csv_source(ctx.run)?;
         let dir = src.dir.clone();
-        self.req = Some(request(
+        let mut req = request(
             ctx.run,
             &src,
             &dir,
             &src.nodes,
             &src.edges,
             lpg::ImportMode::FastLoad,
-        )?);
+        )?;
+        if let Some(t) = self.threads {
+            req.workers = t;
+        }
+        self.req = Some(req);
         self.source = src.name;
         let db = database(ctx.run)?;
         self.session = Some(
@@ -416,6 +423,8 @@ impl PerfTask for BulkImport {
         let (Some(req), Some(s)) = (self.req.take(), self.session.as_ref()) else {
             return Err(fatal("setup did not run"));
         };
+        #[allow(clippy::cast_precision_loss)]
+        crate::ext::record(ctx, "threads", req.workers.get() as f64);
         let sum = ctx
             .run
             .block_on(s.import(req))
@@ -438,6 +447,7 @@ impl PerfTask for BulkImport {
 
     fn clone_task(&self) -> Box<dyn PerfTask> {
         Box::new(BulkImport {
+            threads: self.threads,
             req: None,
             session: None,
             source: String::new(),
@@ -1453,8 +1463,23 @@ impl PerfTask for DigestTask {
 /// Registers the ingestion tasks.
 pub fn register(r: &mut Registry) {
     r.register("BulkImport", |s: &TaskSpec| {
-        no_params(s)?;
+        let (pos, named) = split_params(s.params.as_deref());
+        if let Some(p) = pos.first() {
+            return Err(format!("unexpected parameter {p:?}: BulkImport(threads=4)"));
+        }
+        let mut threads = None;
+        for (k, v) in &named {
+            match k.as_str() {
+                "threads" => {
+                    let n: usize = v.parse().map_err(|e| format!("threads: {e}"))?;
+                    threads =
+                        Some(std::num::NonZeroUsize::new(n).ok_or("threads must be at least 1")?);
+                }
+                _ => return Err(format!("unknown parameter {k}")),
+            }
+        }
         Ok(Box::new(BulkImport {
+            threads,
             req: None,
             session: None,
             source: String::new(),

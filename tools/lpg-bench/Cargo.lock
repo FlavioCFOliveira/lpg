@@ -299,6 +299,7 @@ dependencies = [
  "rand",
  "rustc-demangle",
  "rustix",
+ "serde",
  "serde_json",
  "tokio",
 ]

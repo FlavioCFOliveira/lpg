@@ -11,8 +11,11 @@
 # Data: graph.source=snb is SF0.1 at graph.scale=dev (default) and SF1 at
 # --set graph.scale=full (persistent storage; rmp #211). Dataset, data
 # model (KNOWS in both directions) and conversion: sprint 9 rmp #110.
-# Round 1: "BulkLoad", CheckIntegrity, "ScanCold" after EvictOsCache,
-# "ScanWarm". Rounds 2-5: the key indexes (TxImport's edge batches match
+# Round 1: "BulkLoad" (lpg's default worker count: every available
+# thread), CheckIntegrity, "ScanCold" after EvictOsCache, "ScanWarm".
+# Rounds 2-5: "BulkScaling", the bulk importer on K worker threads
+# (BulkImport(threads=K), rmp #216, #217) on its own fresh database; then
+# the key indexes (TxImport's edge batches match
 # their endpoints by id; it creates none), then "ParallelLoad" with
 # K = 1, 2, 4, 8 and the property concurrency (column k) equal to K, so
 # that the diagnosis panel gives speedup and serial fraction over rounds
@@ -55,6 +58,10 @@ NewRound
 { "Parallel"
     ResetSystemErase
     CreateDatabase
+    { "BulkScaling" BulkImport(threads=1) }
+    CloseDatabase
+    ResetSystemErase
+    CreateDatabase
     { "KeyIndexes"
         CreateIndex(range, node, Place, id)
         CreateIndex(range, node, Organisation, id)
@@ -70,6 +77,10 @@ NewRound
     CloseDatabase
     NewRound
 
+    ResetSystemErase
+    CreateDatabase
+    { "BulkScaling" BulkImport(threads=2) }
+    CloseDatabase
     ResetSystemErase
     CreateDatabase
     { "KeyIndexes"
@@ -89,6 +100,10 @@ NewRound
 
     ResetSystemErase
     CreateDatabase
+    { "BulkScaling" BulkImport(threads=4) }
+    CloseDatabase
+    ResetSystemErase
+    CreateDatabase
     { "KeyIndexes"
         CreateIndex(range, node, Place, id)
         CreateIndex(range, node, Organisation, id)
@@ -104,6 +119,10 @@ NewRound
     CloseDatabase
     NewRound
 
+    ResetSystemErase
+    CreateDatabase
+    { "BulkScaling" BulkImport(threads=8) }
+    CloseDatabase
     ResetSystemErase
     CreateDatabase
     { "KeyIndexes"

@@ -15,6 +15,10 @@ lpg = { path = "../..", features = ["bench"] }
 # The same versions and features as lpg's own dependency set.
 rand = { version = "0.10.3", features = ["chacha"] }
 serde_json = "1.0.154"
+# Typed reading of the JSON Lines export for the graph digest (rmp #217):
+# `serde` visitors, no derive; already in the dependency set through
+# `serde_json`, at lpg's version and features.
+serde = { version = "1.0.229", default-features = false, features = ["std"] }
 csv = "1.4.0"
 # The reference date values of the SNB micro-workloads (rmp #122), made
 # independently of lpg's parser; the same version and features as lpg's.

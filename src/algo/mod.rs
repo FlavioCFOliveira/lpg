@@ -957,14 +957,15 @@ pub(crate) fn project(
                 .collect(),
         };
         let orientation = Orientation::of(cfg.str(ORIENTATION));
-        let graph = projection::build(mem, g, &spec, orientation)?;
+        let concurrency = cfg.concurrency();
+        let graph = projection::build(mem, g, &spec, orientation, concurrency)?;
         let other = if e.second {
             let other = Spec {
                 labels: filter(&cfg, "otherNodeLabels"),
                 types: filter(&cfg, "otherRelationshipTypes"),
                 ..Spec::default()
             };
-            Some(projection::build(mem, g, &other, orientation)?)
+            Some(projection::build(mem, g, &other, orientation, concurrency)?)
         } else {
             None
         };

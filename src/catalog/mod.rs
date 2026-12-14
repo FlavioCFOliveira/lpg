@@ -584,6 +584,16 @@ impl Tokens {
     }
 
     /// Every token, sorted by identifier.
+    /// The number of committed tokens: tokens are only added, so an
+    /// unchanged count is an unchanged set (the plan cache, rmp #220).
+    pub(crate) fn len(&self) -> usize {
+        self.maps
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .names
+            .len()
+    }
+
     pub(crate) fn all(&self) -> Vec<(u64, TokenKind, String)> {
         let m = self.maps.read().unwrap_or_else(PoisonError::into_inner);
         let mut v: Vec<_> = m
@@ -737,6 +747,10 @@ pub(crate) struct Catalog {
     /// The memory charged for the tokens, the cache, the definitions and
     /// the statistics.
     pub(crate) charge: Charged,
+    /// The commit timestamp of the latest commit that wrote the catalog
+    /// tree, set before the commit's batch is applied
+    /// ([`Catalog::note_change`]; the plan cache, rmp #220).
+    changed: crate::sync::atomic::AtomicU64,
 }
 
 /// The trees fast initial loads installed in this open, each with the
@@ -824,6 +838,25 @@ impl Catalog {
     }
 
     /// The statistics, locked.
+    /// The commit timestamp of the latest commit that wrote the catalog
+    /// tree in this open, 0 for none.
+    pub(crate) fn changed(&self) -> u64 {
+        // SeqCst: ordered with the publication of commit timestamps, so a
+        // transaction whose snapshot sees a catalog commit reads its
+        // timestamp here (`Catalog::note_change`).
+        self.changed.load(crate::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Notes a commit at `ts` that writes the catalog tree, before its
+    /// batch is applied and its timestamp published: a transaction whose
+    /// snapshot will see it reads `ts` or a later value from
+    /// [`Catalog::changed`]. A commit that then fails leaves the value
+    /// raised, which only makes cached plans unusable.
+    pub(crate) fn note_change(&self, ts: u64) {
+        self.changed
+            .fetch_max(ts, crate::sync::atomic::Ordering::SeqCst);
+    }
+
     pub(crate) fn stats(&self) -> MutexGuard<'_, stats::Stats> {
         self.stats.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -1080,6 +1113,8 @@ pub(crate) struct Effects {
     /// The upper bound of the growth of the resident structures, reserved
     /// before any page changes ([`Charged`]).
     grant: Option<Reservation>,
+    /// Whether the commit writes the catalog tree.
+    catalog: bool,
 }
 
 impl Effects {
@@ -1092,6 +1127,7 @@ impl Effects {
         let mut e = Effects::default();
         let mut c = tx.writes.cursor(CATALOG_TREE, &[], &core.pool)?;
         while let Some((_, key, value)) = c.next()? {
+            e.catalog = true;
             match (key.first(), value) {
                 (Some(&NAME), Some(v)) => {
                     let o = decode_object(key, v).ok_or(Error::InvalidArgument(
@@ -1130,6 +1166,12 @@ impl Effects {
             .then(|| core.pool.reserve(growth))
             .transpose()?;
         Ok(e)
+    }
+
+    /// Whether the commit writes the catalog tree
+    /// ([`Catalog::note_change`]).
+    pub(crate) fn writes_catalog(&self) -> bool {
+        self.catalog
     }
 
     /// The item bodies of the `STATS_DELTA` records that log the

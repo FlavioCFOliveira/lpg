@@ -241,6 +241,8 @@ pub(crate) struct Core {
     /// Spill files created in this open: the `<n>` of the next one's name
     /// `<kind>-<n>` in `tmp/` (TS-05 Spill files).
     pub(crate) spill_names: AtomicU64,
+    /// The compiled statements of this open (TS-20 Plan cache; rmp #220).
+    pub(crate) plans: Arc<crate::query::cache::PlanCache<crate::query::exec::Compiled>>,
     /// Tests only: replaces the quota of every operator workspace (Q_op,
     /// TS-20 Memory), so that any input spills.
     #[cfg(test)]
@@ -807,6 +809,7 @@ impl Engine {
             health.clone(),
             sink.clone(),
         );
+        let plans = Arc::new(crate::query::cache::PlanCache::default());
         let core = Arc::new(Core {
             location: location.to_path_buf(),
             storage,
@@ -830,6 +833,7 @@ impl Engine {
             sink,
             recovered,
             spill_names: AtomicU64::new(0),
+            plans: plans.clone(),
             #[cfg(test)]
             spill_quota_override: crate::sync::Mutex::new(None),
             #[cfg(test)]
@@ -872,6 +876,9 @@ impl Engine {
             _wal_buffers: wal_buffers,
             _lock: lock,
         });
+        // Cached plans give their memory back before a reservation fails
+        // (TS-20 Plan cache).
+        core.pool.set_reclaim(Box::new(move || plans.evict_one()));
         // The garbage tree, which every batch that sets a delete stamp
         // writes (TS-14 Garbage tree).
         let garbage = core.store().tree(catalog::GARBAGE_TREE)?.ok_or_else(|| {

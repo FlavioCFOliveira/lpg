@@ -230,3 +230,92 @@ fn the_fingerprint_pass_agrees_with_the_exact_pass_on_random_indexes() {
         );
     }
 }
+
+/// rmp #221: the indexes of one element tree are judged by one element
+/// scan ([`indexes_are_clean`]) exactly as each alone ([`index_is_clean`]):
+/// with every index of the node tree intact, and after one of two range
+/// indexes is corrupted, when only that one fails and only its problem is
+/// reported.
+#[test]
+fn indexes_sharing_an_element_tree_are_judged_as_each_alone() {
+    let (_d, e) = db();
+    let l = e.token(TokenKind::Label, "L").unwrap();
+    let (p, q) = (
+        e.token(TokenKind::PropertyKey, "p").unwrap(),
+        e.token(TokenKind::PropertyKey, "q").unwrap(),
+    );
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+    let n: Vec<u64> = (0..6)
+        .map(|i| {
+            tx.create_node(
+                &g,
+                &[l],
+                &[(p, Value::Int(i)), (q, Value::String("s".into()))],
+            )
+            .unwrap()
+        })
+        .collect();
+    tx.commit().unwrap();
+    let a = e
+        .create_index(DEFAULT_GRAPH_ID, SchemaKind::Range, Entity::Node, l, &[p])
+        .unwrap();
+    let b = e
+        .create_index(DEFAULT_GRAPH_ID, SchemaKind::Range, Entity::Node, l, &[q])
+        .unwrap();
+    e.wait_index(a).unwrap();
+    e.wait_index(b).unwrap();
+    // Every ONLINE node index (the default lookup index included), judged
+    // together and one at a time.
+    let judged = || {
+        let core = e.core();
+        let store = core.store();
+        let _latch = store.lock();
+        let defs: Vec<SchemaDef> = core
+            .catalog
+            .schema()
+            .values()
+            .filter(|d| d.kind.is_index() && d.state == State::Online && d.entity == Entity::Node)
+            .cloned()
+            .collect();
+        let elements = element_tree(core, DEFAULT_GRAPH_ID, Entity::Node)
+            .unwrap()
+            .unwrap();
+        let pairs: Vec<(&SchemaDef, Tree)> = defs
+            .iter()
+            .map(|d| (d, store.tree(d.tree).unwrap().unwrap()))
+            .collect();
+        let together = indexes_are_clean(&store, elements, &pairs).unwrap();
+        let alone: Vec<bool> = pairs
+            .iter()
+            .map(|(d, t)| index_is_clean(&store, d, elements, *t).unwrap())
+            .collect();
+        assert_eq!(together, alone);
+        defs.iter().map(|d| d.id).zip(together).collect::<Vec<_>>()
+    };
+    assert!(
+        judged().len() >= 3,
+        "two range indexes and the lookup index"
+    );
+    assert!(judged().iter().all(|(_, c)| *c));
+    assert!(e.check_integrity().unwrap().is_empty());
+    let lost = range_key(a, &Value::Int(0), n[0]);
+    raw(&e, tree(&e, a), &lost, false);
+    for (id, c) in judged() {
+        assert_eq!(c, id != a, "index {id}");
+    }
+    // Its missing entry, and the statistic its recount gives (rmp #189),
+    // both of index `a`; nothing of index `b`.
+    let all = e.check_integrity().unwrap();
+    let of = |id: u64| {
+        let (x, y) = (format!("index {id}:"), format!("index: {id},"));
+        move |m: &&String| m.contains(&x) || m.contains(&y)
+    };
+    assert!(
+        all.iter()
+            .any(|m| m.contains(&format!("element {} has no entry", n[0]))),
+        "{all:?}"
+    );
+    assert_eq!(all.iter().filter(of(a)).count(), all.len(), "{all:?}");
+    assert_eq!(all.iter().filter(of(b)).count(), 0, "{all:?}");
+}

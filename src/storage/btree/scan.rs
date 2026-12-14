@@ -78,25 +78,79 @@ pub(crate) struct LeafScan {
     ring: Option<Ring>,
 }
 
+/// The heap buffers of a [`LeafScan`], kept by a transaction for its next
+/// scan, so that a scan allocates nothing once its buffers have grown
+/// (rmp #221).
+#[derive(Default)]
+pub(crate) struct ScanBufs {
+    prefix: Vec<u8>,
+    from: Vec<u8>,
+    copied: Copied,
+    key_buf: Vec<u8>,
+    value: Vec<u8>,
+}
+
+impl ScanBufs {
+    /// The bytes the buffers hold on the heap.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.prefix.capacity()
+            + self.from.capacity()
+            + self.copied.heap_bytes()
+            + self.key_buf.capacity()
+            + self.value.capacity()
+    }
+}
+
 impl LeafScan {
     /// A scan of the keys of `tree` with `prefix` at or above `start`,
     /// which starts with `prefix`. It reads nothing until its first
     /// [`LeafScan::next`].
     pub(crate) fn new(tree: Tree, prefix: &[u8], start: &[u8]) -> LeafScan {
+        LeafScan::with_bufs(tree, prefix, start, ScanBufs::default())
+    }
+
+    /// [`LeafScan::new`] in the buffers of an earlier scan
+    /// ([`LeafScan::into_bufs`]).
+    pub(crate) fn with_bufs(tree: Tree, prefix: &[u8], start: &[u8], b: ScanBufs) -> LeafScan {
         debug_assert!(start.starts_with(prefix));
+        let ScanBufs {
+            prefix: mut prefix_buf,
+            mut from,
+            mut copied,
+            key_buf,
+            value,
+        } = b;
+        prefix_buf.clear();
+        prefix_buf.extend_from_slice(prefix);
+        from.clear();
+        from.extend_from_slice(start);
+        copied.clear();
         LeafScan {
             tree,
-            prefix: prefix.to_vec(),
-            from: start.to_vec(),
+            prefix: prefix_buf,
+            from,
             next: Next::Descend,
-            copied: Copied::default(),
+            copied,
             at: 0,
-            key_buf: Vec::new(),
-            value: Vec::new(),
+            key_buf,
+            value,
             reg: None,
             leaves: 0,
             registrations: 0,
             ring: None,
+        }
+    }
+
+    /// The scan's buffers, for a later scan ([`LeafScan::with_bufs`]).
+    /// The scan must have been released ([`LeafScan::release`]).
+    pub(crate) fn into_bufs(mut self) -> ScanBufs {
+        debug_assert!(self.reg.is_none(), "a scan released first");
+        ScanBufs {
+            prefix: std::mem::take(&mut self.prefix),
+            from: std::mem::take(&mut self.from),
+            copied: std::mem::take(&mut self.copied),
+            key_buf: std::mem::take(&mut self.key_buf),
+            value: std::mem::take(&mut self.value),
         }
     }
 

@@ -660,6 +660,9 @@ pub(crate) struct Counts {
     pub(crate) activation_waits: AtomicU64,
 }
 
+/// A function that frees memory of the cap ([`Pool::set_reclaim`]).
+pub(crate) type Reclaim = Box<dyn Fn() -> bool + Send + Sync>;
+
 /// The buffer pool of one database.
 pub(crate) struct Pool {
     frames: Box<[Frame]>,
@@ -681,6 +684,11 @@ pub(crate) struct Pool {
     sink: Arc<dyn MetricsSink>,
     /// Hits, misses and same-statement re-reads already sent to the sink.
     published: Mutex<(u64, u64, u64)>,
+    /// Frees memory held by a cache that can give it back (the plan
+    /// cache, rmp #220) when the frames cannot: returns whether it freed
+    /// any. Set once, after the engine's state exists
+    /// ([`Pool::set_reclaim`]).
+    reclaim: std::sync::OnceLock<Reclaim>,
     /// Tests only: runs in [`Pool::write_new_page`] after the data-file
     /// write, with the frame's exclusive latch held.
     #[cfg(test)]
@@ -825,6 +833,7 @@ impl Pool {
             durable_lsn,
             sink,
             published: Mutex::new((0, 0, 0)),
+            reclaim: std::sync::OnceLock::new(),
             #[cfg(test)]
             after_direct_write: Mutex::new(None),
             #[cfg(test)]
@@ -1810,10 +1819,16 @@ impl Pool {
             if let Some(r) = self.accountant.try_reserve(bytes) {
                 return Ok(r);
             }
-            if !self.shrink_one(true)? {
+            if !self.shrink_one(true)? && !self.reclaim.get().is_some_and(|f| f()) {
                 return Err(Error::MemoryLimit { requested: bytes });
             }
         }
+    }
+
+    /// Sets the function [`Pool::reserve`] calls when no frame can be
+    /// freed; it must not reserve, and runs on the reserving thread.
+    pub(crate) fn set_reclaim(&self, f: Reclaim) {
+        let _ = self.reclaim.set(f);
     }
 
     /// Reserves one page for a page copy of a commit's apply step (TS-16

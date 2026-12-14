@@ -1533,6 +1533,12 @@ enum CopiedValue {
 }
 
 impl Copied {
+    /// Empties the copy, keeping its buffers.
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.items.clear();
+    }
+
     fn len(&self) -> usize {
         self.items.len()
     }

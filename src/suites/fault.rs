@@ -1428,6 +1428,7 @@ fn run_fast_load(e: &Engine, report_dir: &Path) -> Result<(), crate::Error> {
         crate::catalog::DEFAULT_GRAPH_ID,
         &mut FastSource,
         &mut report,
+        1,
     );
     report.commit()?;
     let (n, m) = r?;

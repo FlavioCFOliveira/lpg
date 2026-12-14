@@ -311,23 +311,34 @@ pub(crate) fn open_request(
     profiling: bool,
     via: Option<&Arc<TxShared>>,
 ) -> Result<Opened, Error> {
-    let ast = match crate::query::parser::parse_program(text) {
-        Ok(a) => a,
-        Err(e) => {
-            if let Some(t) = s.active() {
-                let mut g = t.slot.lock().unwrap_or_else(PoisonError::into_inner);
-                if let Some(tx) = g.as_mut() {
-                    fail_in(tx);
+    // A statement the plan cache holds compiled is not parsed again here
+    // (rmp #220).
+    let cached =
+        s.db.engine_handle()
+            .ok()
+            .and_then(|e| crate::query::exec::cached_activity(&e, text));
+    let (start, end) = match cached {
+        Some(a) => a,
+        None => {
+            let ast = match crate::query::parser::parse_program(text) {
+                Ok(a) => a,
+                Err(e) => {
+                    if let Some(t) = s.active() {
+                        let mut g = t.slot.lock().unwrap_or_else(PoisonError::into_inner);
+                        if let Some(tx) = g.as_mut() {
+                            fail_in(tx);
+                        }
+                    }
+                    return Err(e);
                 }
+            };
+            match &ast.activity {
+                Some(Spanned(ProgramActivity::Transaction(t), _)) => {
+                    (t.start.is_some(), t.end.as_ref().map(|e| e.0))
+                }
+                _ => (false, None),
             }
-            return Err(e);
         }
-    };
-    let (start, end) = match &ast.activity {
-        Some(Spanned(ProgramActivity::Transaction(t), _)) => {
-            (t.start.is_some(), t.end.as_ref().map(|e| e.0))
-        }
-        _ => (false, None),
     };
     let mut st = s.state();
     if let Some(v) = via

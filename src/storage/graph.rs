@@ -163,8 +163,27 @@ pub(crate) fn decode_adj(k: &[u8]) -> Option<Adj> {
 
 /// The adjacency prefix of `node`, of its entries in `dir`, of its
 /// entries in `dir` of type `ty` (TS-06 Expansion).
+/// The first key above every key that starts with `p`
+/// (`Interval::prefix(p).hi`), in `buf` when it fits; `None` when no key
+/// is above them.
+fn prefix_end<'b>(p: &[u8], buf: &'b mut [u8; 32]) -> Option<std::borrow::Cow<'b, [u8]>> {
+    let i = p.iter().rposition(|&b| b < 0xFF)?;
+    if i < buf.len() {
+        buf[..=i].copy_from_slice(&p[..=i]);
+        buf[i] += 1;
+        Some(std::borrow::Cow::Borrowed(&buf[..=i]))
+    } else {
+        crate::tx::conflict::Interval::prefix(p)
+            .hi
+            .map(std::borrow::Cow::Owned)
+    }
+}
+
 fn adj_prefix(node: u64, dir: Option<u8>, ty: Option<u64>) -> Vec<u8> {
-    let mut p = node.to_be_bytes().to_vec();
+    // PERF: one allocation, room for the neighbour `expand_into_chunk`
+    // appends (25 bytes), instead of one growth per part (rmp #221).
+    let mut p = Vec::with_capacity(25);
+    p.extend_from_slice(&node.to_be_bytes());
     if let Some(d) = dir {
         p.push(d);
         if let Some(t) = ty {
@@ -879,12 +898,15 @@ impl Transaction {
         limit: usize,
         out: &mut Vec<Adj>,
     ) -> Result<Option<Vec<u8>>> {
-        let range = crate::tx::conflict::Interval::prefix(prefix);
+        // PERF: the range's end on the stack, not the two key vectors of an
+        // `Interval` per call (rmp #221).
+        let mut end = [0u8; 32];
+        let hi = prefix_end(prefix, &mut end);
         let mut bad = false;
         let resume = self.scan_chunk(
             g.adj,
-            from.unwrap_or(&range.lo),
-            range.hi.as_deref(),
+            from.unwrap_or(prefix),
+            hi.as_deref(),
             limit,
             |k, _| {
                 match decode_adj(k) {

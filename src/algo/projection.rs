@@ -28,8 +28,8 @@
 //!   projects it. Every edge is one entry, so parallel edges are kept, as
 //!   GDS's default projection keeps them. Forward position `i` is the
 //!   edge's index for petgraph's `EdgeIndexable`.
-//! * **Build** (design Q5 §5.2), single-threaded, with no memory
-//!   proportional to the graph: the node scan appends `ids`, the node
+//! * **Build** (design Q5 §5.2), with no memory proportional to the
+//!   graph: the node scan appends `ids`, the node
 //!   properties, labels and vectors; the adjacency tree holds `(node, OUT,
 //!   type, neighbour, edge)` and `(node, IN, …)` entries per edge
 //!   (`src/storage/graph.rs` `adj_key`) in node order, so a merge with
@@ -44,9 +44,29 @@
 //!   array being written and one per `ids` reader. The in-memory builder
 //!   of commit `57c9f23` is kept, under test only, as the oracle every
 //!   disk array must equal ([`ram`]).
+//! * **Workers** (rmp #219). The scans read the caller's transaction on
+//!   the statement's thread. With a `concurrency` above 1, each of the four
+//!   sorts sorts its runs in parts on that many threads
+//!   ([`crate::storage::sort::Sorter::set_workers`]; every key ends with a
+//!   unique sequence number, position or side), and each sorted stream is
+//!   merged ahead of the step that reads it on a thread of its own, in two
+//!   batches its sort's workspace grants ([`crate::storage::sort::Records`]),
+//!   so the merge overlaps the step. The arrays are written in the same
+//!   order as with one thread, so the projection is the same. GAPBS builds
+//!   its CSR with a parallel degree count, a parallel prefix sum and a
+//!   parallel scatter by atomic fetch-and-add (R-GAPBS @ `941462c`
+//!   `src/builder.h:80-126, 300-315`; BSD, studied): the scatter's order
+//!   within a row depends on the schedule, which a projection whose
+//!   positions are edge indexes cannot allow, so the sorts are parallel
+//!   instead. Neo4j GDS loads with parallel scan tasks (orientation only,
+//!   GPL).
 //! * **Reading** (design Q5 §5.3). Positioned reads of whole blocks, each
-//!   checked against its CRC-32C, into buffers of the reader; no cache is
-//!   shared, so workers read one projection concurrently without locks.
+//!   checked against its CRC-32C. Every array keeps the blocks its readers
+//!   verified in a direct-mapped table of one slot per block, the arrays of
+//!   a projection together within a sixteenth of the cap (rmp #218;
+//!   [`BlockArray::cache`]), so a block is read and checked once while it
+//!   stays in its slot; workers share the slots, each under its own
+//!   lock.
 //!   An adjacency iterator ([`Adj`], [`Edges`]) holds an inline buffer of
 //!   [`BUF`] entries, refilled from the `col`, `rev_slot` and weight
 //!   arrays, and allocates nothing.
@@ -116,16 +136,17 @@ use super::mem::Mem;
 use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::query::exec::Workspace;
+use crate::storage::engine::Core;
 use crate::storage::graph::{Graph, IN, OUT, decode_adj, decode_edge, element_of};
-use crate::storage::sort::Sorted;
-use crate::storage::spill::BLOCK;
+use crate::storage::sort::{Records, Sorted};
 #[cfg(test)]
 use crate::storage::spill::SpillDir;
 #[cfg(test)]
 use crate::storage::spill::array::Elem;
 use crate::storage::spill::array::{
-    ARRAY_WRITER_MEMORY, ArrayWriter, BlockArray, CsrBuilder, Cursor, DiskCsr, Equal,
+    ARRAY_WRITER_MEMORY, ArrayWriter, BlockArray, CacheBudget, CsrBuilder, Cursor, DiskCsr, Equal,
 };
+use crate::storage::spill::{BLOCK, Budget};
 use crate::types::Value;
 use crate::types::record;
 
@@ -434,6 +455,14 @@ impl RunSort {
         }
     }
 
+    /// A sort whose runs are sorted in parts on `workers` threads; its keys
+    /// must be unique ([`crate::storage::sort::Sorter::set_workers`]).
+    pub(crate) fn with_workers(mem: &Mem<'_>, workers: usize) -> RunSort {
+        let mut r = RunSort::new(mem);
+        r.sorter.set_workers(workers);
+        r
+    }
+
     pub(crate) fn push(
         &mut self,
         mem: &mut Mem<'_>,
@@ -525,6 +554,31 @@ impl<'a> Resolve<'a> {
     }
 }
 
+/// Bytes of a batch of a stream merged ahead ([`ahead`]).
+const AHEAD_BATCH: usize = 64 << 10;
+
+/// `sorted`, whose buffers workspace `ws` holds, merged ahead on a thread
+/// of its own when `workers` is above 1 and `ws` grants two batches; else
+/// read directly (module documentation, Workers).
+///
+/// # Errors
+///
+/// A failure of the workspace other than a refusal.
+fn ahead(
+    mem: &mut Mem<'_>,
+    ws: &mut Workspace,
+    sorted: Sorted,
+    workers: usize,
+) -> Result<Records, Error> {
+    if workers > 1 && mem.budget(ws).try_grow(2 * AHEAD_BATCH as u64)? {
+        return Ok(match sorted.prefetch(mem.tx.engine(), AHEAD_BATCH, false) {
+            Ok(p) => Records::Ahead(p),
+            Err(s) => Records::Direct(*s),
+        });
+    }
+    Ok(Records::Direct(sorted))
+}
+
 fn be(b: &[u8], at: usize) -> u64 {
     let mut x = [0u8; 8];
     x.copy_from_slice(&b[at..at + 8]);
@@ -538,7 +592,8 @@ fn le(b: &[u8], at: usize) -> u64 {
 }
 
 /// Builds the projection of graph `g` that `spec` describes on disk
-/// (module documentation), reserving its buffers from `mem`.
+/// (module documentation) with `concurrency` workers, reserving its
+/// buffers from `mem`.
 ///
 /// # Errors
 ///
@@ -550,7 +605,9 @@ pub(crate) fn build(
     g: &Graph,
     spec: &Spec,
     orientation: Orientation,
+    concurrency: usize,
 ) -> Result<Any, Error> {
+    let workers = concurrency.max(1);
     let labels = tokens(mem, TokenKind::Label, spec.labels.as_ref());
     let types = tokens(mem, TokenKind::EdgeType, spec.types.as_ref());
     let key_of = |mem: &Mem<'_>, p: &String| mem.tx.engine().token_id(TokenKind::PropertyKey, p);
@@ -647,7 +704,7 @@ pub(crate) fn build(
     // sequence number. A record: key `nbr ‖ seq`, value `dir ‖ u ‖ edge ‖
     // type`.
     mem.grow(2 * BLOCK)?;
-    let mut by_nbr = RunSort::new(mem);
+    let mut by_nbr = RunSort::with_workers(mem, workers);
     let mut seq = 0u64;
     {
         let mut nodes = Resolve::new(&ids);
@@ -676,8 +733,9 @@ pub(crate) fn build(
     // The dense neighbour, by a merge with `ids`; then sorted by
     // direction and sequence number. A record: key `dir ‖ seq`, value
     // `u ‖ w ‖ edge ‖ type`.
-    let (mut sorted, ws_nbr) = by_nbr.finish(mem)?;
-    let mut by_seq = RunSort::new(mem);
+    let (sorted, mut ws_nbr) = by_nbr.finish(mem)?;
+    let mut sorted = ahead(mem, &mut ws_nbr, sorted, workers)?;
+    let mut by_seq = RunSort::with_workers(mem, workers);
     {
         let mut nbrs = Resolve::new(&ids);
         while let Some((k, v)) = sorted.next_record()? {
@@ -701,7 +759,8 @@ pub(crate) fn build(
     // The forward rows from OUT entries and the reverse rows from IN
     // entries, in sequence order; each entry's position, by edge, to the
     // next sort: key `edge ‖ side`, value `position`.
-    let (mut sorted, ws_seq) = by_seq.finish(mem)?;
+    let (sorted, mut ws_seq) = by_seq.finish(mem)?;
+    let mut sorted = ahead(mem, &mut ws_seq, sorted, workers)?;
     mem.grow(7 * ARRAY_WRITER_MEMORY)?;
     let mut fwd_row = ArrayWriter::<u64>::new(&mut dir, "fwd-row")?;
     let mut rev_row = ArrayWriter::<u64>::new(&mut dir, "rev-row")?;
@@ -711,7 +770,7 @@ pub(crate) fn build(
     let mut rev_large = ArrayWriter::<u64>::new(&mut dir, "rev-col")?;
     let mut edge_ids = ArrayWriter::<u64>::new(&mut dir, "edge-ids")?;
     let mut edge_types = ArrayWriter::<u64>::new(&mut dir, "edge-types")?;
-    let mut by_edge = RunSort::new(mem);
+    let mut by_edge = RunSort::with_workers(mem, workers);
     let (mut fwd_len, mut rev_len) = (0u64, 0u64);
     while let Some((k, v)) = sorted.next_record()? {
         mem.st.tick()?;
@@ -775,12 +834,13 @@ pub(crate) fn build(
     // a merge with the edge tree; then sorted by side and position: key
     // `side ‖ position`, value `forward position ‖ properties` (side 1)
     // or `properties` (side 0).
-    let (mut sorted, ws_edge) = by_edge.finish(mem)?;
+    let (sorted, mut ws_edge) = by_edge.finish(mem)?;
+    let mut sorted = ahead(mem, &mut ws_edge, sorted, workers)?;
     let k = edge_keys.len();
-    let mut by_pos = RunSort::new(mem);
+    let mut by_pos = RunSort::with_workers(mem, workers);
     {
         // The next pair of the sorted stream: (edge, forward, reverse).
-        let next_pair = |sorted: &mut Sorted| -> Result<Option<(u64, u64, u64)>, Error> {
+        let next_pair = |sorted: &mut Records| -> Result<Option<(u64, u64, u64)>, Error> {
             let mut fwd: Option<(u64, u64)> = None;
             loop {
                 let Some((k, v)) = sorted.next_record()? else {
@@ -850,7 +910,8 @@ pub(crate) fn build(
     drop(ws_edge);
 
     // `rev_slot` and the property arrays, by position.
-    let (mut sorted, ws_pos) = by_pos.finish(mem)?;
+    let (sorted, mut ws_pos) = by_pos.finish(mem)?;
+    let mut sorted = ahead(mem, &mut ws_pos, sorted, workers)?;
     mem.grow((1 + 2 * k) * ARRAY_WRITER_MEMORY)?;
     let mut rev_slot = ArrayWriter::<u64>::new(&mut dir, "rev-slot")?;
     let mut fwd_props = (0..k)
@@ -889,7 +950,7 @@ pub(crate) fn build(
             .map(ArrayWriter::finish)
             .collect::<Result<Vec<_>, _>>()
     };
-    let parts = Parts {
+    let mut parts = Parts {
         n,
         m,
         ids,
@@ -908,6 +969,11 @@ pub(crate) fn build(
         vectors,
         orientation,
     };
+    // The arrays' caches of verified blocks share a sixteenth of the cap,
+    // the share of an operator workspace (rmp #218).
+    let core = mem.tx.engine().core_arc();
+    let budget = CacheBudget::new(core.accountant.cap() / 16);
+    parts.cache(&core, &budget);
     Ok(if small {
         Any::Small(parts.into_projection())
     } else {
@@ -936,7 +1002,47 @@ struct Parts {
     orientation: Orientation,
 }
 
+impl Cols {
+    fn cache(&mut self, core: &Arc<Core>, budget: &Arc<CacheBudget>) {
+        match self {
+            Cols::Small(a) => a.cache(core.clone(), budget.clone()),
+            Cols::Large(a) => a.cache(core.clone(), budget.clone()),
+        }
+    }
+}
+
 impl Parts {
+    /// Keeps the verified blocks of every array within `budget` (module
+    /// documentation, Reading).
+    fn cache(&mut self, core: &Arc<Core>, budget: &Arc<CacheBudget>) {
+        for a in [
+            &mut self.ids,
+            &mut self.fwd_row,
+            &mut self.rev_row,
+            &mut self.edge_ids,
+            &mut self.rev_slot,
+            &mut self.edge_types,
+            &mut self.label_row,
+            &mut self.label_col,
+        ] {
+            a.cache(core.clone(), budget.clone());
+        }
+        for a in self
+            .edge_props
+            .iter_mut()
+            .chain(&mut self.rev_props)
+            .chain(&mut self.node_props)
+        {
+            a.cache(core.clone(), budget.clone());
+        }
+        self.fwd_col.cache(core, budget);
+        self.rev_col.cache(core, budget);
+        for v in &mut self.vectors {
+            v.row.cache(core.clone(), budget.clone());
+            v.val.cache(core.clone(), budget.clone());
+        }
+    }
+
     fn into_projection<I>(self) -> DiskProjection<I> {
         DiskProjection {
             n: self.n,
