@@ -2,7 +2,7 @@ use crate::sync::Arc;
 use crate::sync::atomic::Ordering;
 use std::path::Path;
 
-use rand::RngExt;
+use rand::{RngExt, SeedableRng};
 
 use super::*;
 use crate::obs::names::cache::ACCOUNTED_BYTES;
@@ -121,6 +121,84 @@ fn writes_at(fault: &FaultStorage, pages: &std::collections::HashSet<u64>) -> us
         .count()
 }
 
+/// rmp #197: every eviction is counted once as reused or unused.
+fn assert_split(m: &crate::obs::recording::Metrics) {
+    assert_eq!(
+        m.counter(EVICTED_REUSED) + m.counter(EVICTED_UNUSED),
+        m.counter(EVICTIONS),
+        "{m}"
+    );
+}
+
+/// rmp #197 AC 1 and 2: repeated point reads of a working set below the
+/// cap evict nothing, so `evicted_unused` stays 0; a scan of pages worth
+/// four times the cap then evicts every hot page as reused, and every
+/// scanned page it evicts as unused, so `evicted_unused` equals the pages
+/// it loaded beyond what stayed resident, plus at most the pages that
+/// were resident before it and never hit. The split adds up to the
+/// evictions at each step.
+#[test]
+fn evictions_split_into_reused_and_unused() {
+    const CAP: u64 = 2 << 20;
+    let dir = test_dirs().remove(0);
+    let sink = Arc::new(RecordingSink::default());
+    let e = Engine::create_tuned(
+        dir.path(),
+        crate::test_support::no_flush(),
+        CAP,
+        crate::test_support::OWNER,
+        sink.clone(),
+        quiet(false),
+    )
+    .unwrap();
+    let hot = write_pages(e.data(), 32);
+    let cold = write_pages(e.data(), 4 * CAP / PAGE_BYTES);
+    let before = e.data().page_count();
+    let resident_before = (0..hot.start)
+        .filter(|&p| e.pool().resident(p).is_some())
+        .count() as u64;
+    let base = sink.snapshot();
+    let mut rng = rand::rngs::ChaCha8Rng::seed_from_u64(197);
+    for _ in 0..50 * hot.clone().count() {
+        let p = rng.random_range(hot.clone());
+        check(&e.pool().fetch(p).unwrap().read().unwrap(), p);
+    }
+    let m = sink.snapshot().since(&base);
+    assert_eq!(m.counter(EVICTED_UNUSED), 0, "{m}");
+    assert_eq!(m.counter(EVICTIONS), 0, "{m}");
+    assert_split(&m);
+    // The scan.
+    let base = sink.snapshot();
+    for p in cold.clone() {
+        drop(e.pool().fetch(p).unwrap());
+    }
+    let m = sink.snapshot().since(&base);
+    assert_split(&m);
+    let stayed = cold
+        .clone()
+        .filter(|&p| e.pool().resident(p).is_some())
+        .count() as u64;
+    let hot_left = hot
+        .clone()
+        .filter(|&p| e.pool().resident(p).is_some())
+        .count() as u64;
+    let n = cold.clone().count() as u64;
+    let beyond = n - stayed;
+    let unused = m.counter(EVICTED_UNUSED);
+    let reused = m.counter(EVICTED_REUSED);
+    assert_eq!(hot_left, 0, "the plain scan evicts the hot set");
+    assert!(reused >= hot.clone().count() as u64, "{m}");
+    assert!(
+        unused >= beyond,
+        "{unused} unused, {beyond} loaded beyond the cap"
+    );
+    assert!(
+        unused - beyond <= resident_before,
+        "{unused} unused, {beyond} beyond, {resident_before} resident before"
+    );
+    assert_eq!(e.data().page_count(), before);
+}
+
 #[test]
 fn hits_and_misses_are_counted_and_published() {
     for dir in test_dirs() {
@@ -139,6 +217,7 @@ fn hits_and_misses_are_counted_and_published() {
         assert_eq!(m.counter(PAGE_FAULTS), 100);
         assert_eq!(m.counter(HITS), 100);
         assert_eq!(m.counter(EVICTIONS), 0);
+        assert_split(&m);
         assert_eq!(m.gauge(ACCOUNTED_BYTES), Some(e.accountant().used()));
         e.pool().publish_metrics();
         assert_eq!(sink.snapshot().since(&abs).counter(HITS), 0, "deltas only");
@@ -172,6 +251,7 @@ lpg_test! {
             e.pool().publish_metrics();
             let m = sink.snapshot().since(&base);
             assert!(m.counter(EVICTIONS) > 2 * n, "{m}");
+            assert_split(&m);
             assert_eq!(m.counter(HITS) + m.counter(PAGE_FAULTS), 3 * n);
         }
     }
@@ -1250,4 +1330,61 @@ fn shuttle_pin_admission_keeps_a_credit_owners_frames() {
         },
         1000,
     );
+}
+
+/// rmp #197 (PROGRESS 1603, open point): a query's scan of a node tree
+/// larger than the cap. A page the scan reads again after loading it (a
+/// leaf read at a batch boundary, an internal page on each descent) is a
+/// hit, so its eviction counts as reused; this test measures how many of
+/// the scan's evictions that is, against the pages it loaded beyond the
+/// cap, and prints the figures (`--nocapture`) for the task's log. The
+/// split adds up to the evictions.
+#[test]
+fn a_query_scan_beyond_the_cap_reports_its_evictions() {
+    use crate::query::exec::tests::support::rows;
+    const CAP: u64 = 4 << 20;
+    let dir = test_dirs().remove(0);
+    let sink = Arc::new(RecordingSink::default());
+    let e = Engine::create_tuned(
+        dir.path(),
+        crate::test_support::no_flush(),
+        CAP,
+        crate::test_support::OWNER,
+        sink.clone(),
+        quiet(true),
+    )
+    .unwrap();
+    let pad = "x".repeat(120);
+    for chunk in 0..6 {
+        rows(
+            &e,
+            &format!(
+                "FOR i IN [{}] INSERT (:S {{k: i, v: '{pad}'}})",
+                (chunk * 5000..(chunk + 1) * 5000)
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+    }
+    e.checkpoint().unwrap();
+    let base = sink.snapshot();
+    let r = rows(&e, "MATCH (n:S) RETURN count(n.v) AS c");
+    assert_eq!(r, vec![vec![crate::types::Value::Int(30_000)]]);
+    e.pool().publish_metrics();
+    let m = sink.snapshot().since(&base);
+    assert_split(&m);
+    let (faults, hits) = (m.counter(PAGE_FAULTS), m.counter(HITS));
+    let (ev, unused, reused) = (
+        m.counter(EVICTIONS),
+        m.counter(EVICTED_UNUSED),
+        m.counter(EVICTED_REUSED),
+    );
+    eprintln!(
+        "SCAN cap {CAP} B, frames {}: page faults {faults}, hits {hits}, evictions {ev}, \
+         evicted_unused {unused}, evicted_reused {reused}",
+        e.pool().buffer_frames()
+    );
+    assert!(ev > 0, "the scan evicted nothing: {m}");
+    assert!(unused > 0, "{m}");
 }

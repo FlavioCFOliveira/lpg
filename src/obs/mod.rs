@@ -257,6 +257,8 @@ mod tests {
             cache::HITS,
             cache::PAGE_FAULTS,
             cache::EVICTIONS,
+            cache::EVICTED_UNUSED,
+            cache::EVICTED_REUSED,
             cache::FLUSHES,
             cache::ACCOUNTED_BYTES,
             store_size::FULL,
@@ -278,6 +280,10 @@ mod tests {
             indexes::RANGE_POPULATED,
             indexes::POINT_POPULATED,
             indexes::COMPOSITE_POPULATED,
+            algorithms::PROJECTION_DURATION,
+            algorithms::PROJECTION_PEAK_BYTES,
+            algorithms::COMPUTE_DURATION,
+            algorithms::COMPUTE_PEAK_BYTES,
         ];
         let set: std::collections::BTreeSet<_> = all.iter().collect();
         assert_eq!(set.len(), all.len());

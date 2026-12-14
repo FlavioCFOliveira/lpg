@@ -54,6 +54,8 @@ mod for_tests;
 mod limit_tests;
 mod ops;
 mod path;
+#[cfg(test)]
+mod path_tests;
 pub(crate) mod profile;
 #[cfg(test)]
 mod spill_ops_tests;
@@ -62,8 +64,14 @@ mod spill_tests;
 #[cfg(test)]
 mod spill_write_tests;
 #[cfg(test)]
+mod statement_tests;
+#[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod value_query_tests;
 pub(crate) mod write;
+#[cfg(test)]
+mod write_delete_tests;
 
 /// The operators' spill counters, for the RAM-bound test (rmp #96).
 #[cfg(test)]

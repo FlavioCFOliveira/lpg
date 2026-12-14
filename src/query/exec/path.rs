@@ -682,6 +682,16 @@ impl Repeat {
             )?;
             w.spilled += 1;
         }
+        // Write the frames out and give their bytes back: the workspace
+        // keeps its reservation (`give_back`), so a map left in memory
+        // would take the frames' room inside it and the next frame would
+        // grow it past the quota, holding every frame in memory as if
+        // nothing had spilled.
+        if let Some(map) = w.frames.as_mut() {
+            let freed = map.release(&mut counted(&mut self.ws, cx, &mut w.granted))?;
+            w.granted -= freed;
+            self.ws.give_back(freed);
+        }
         Ok(())
     }
 

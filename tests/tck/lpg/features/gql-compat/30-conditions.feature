@@ -139,6 +139,60 @@ Feature: gql-compat 30-conditions
       """
     Then an exception condition should be raised: 22G0H
 
+  # gql-compat @ 9de1991, corpus/suite/30-conditions.yaml, case condition/22g0f/zero-paths-requested (ISO subclauses 16.6)
+  @clause-16.6
+  Scenario: [condition/22g0f/zero-paths-requested] Asking for zero shortest paths raises invalid number of paths or groups
+    Given an empty graph
+    And having executed:
+      """
+      INSERT (n0:Step {step: 0}),
+             (n1:Step {step: 1}),
+             (n2:Step {step: 2}),
+             (n3:Step {step: 3}),
+             (n4:Step {step: 4}),
+             (n5:Step {step: 5}),
+             (n0)-[:LINK]->(n1),
+             (n1)-[:LINK]->(n2),
+             (n2)-[:LINK]->(n3),
+             (n3)-[:LINK]->(n4),
+             (n4)-[:LINK]->(n5)
+      """
+    When executing query:
+      """
+      MATCH SHORTEST 0 (a:Step)-[:LINK]->{1,5}(b:Step)
+      RETURN COUNT(*) AS n
+      """
+    Then an exception condition should be raised: 22G0F
+
+  # gql-compat @ 9de1991, corpus/suite/30-conditions.yaml, case condition/g1001/delete-node-with-edges (ISO subclauses 13.5)
+  @clause-13.5
+  Scenario: [condition/g1001/delete-node-with-edges] Deleting a node that still has edges raises edges still exist
+    Given an empty graph
+    And having executed:
+      """
+      INSERT (a:Person {name: 'Alice', age: 34, city: 'Berlin'}),
+             (b:Person {name: 'Bob', age: 27, city: 'Paris'}),
+             (c:Person {name: 'Carol', age: 41, city: 'Berlin'}),
+             (d:Person {name: 'Dave', age: 27, city: 'Lisbon'}),
+             (e:Person {name: 'Erin', age: 55, city: 'Paris'}),
+             (acme:Company {name: 'Acme', founded: 1993}),
+             (globex:Company {name: 'Globex', founded: 2004}),
+             (a)-[:KNOWS {since: 2015}]->(b),
+             (b)-[:KNOWS {since: 2017}]->(c),
+             (a)-[:KNOWS {since: 2019}]->(c),
+             (c)-[:KNOWS {since: 2020}]->(d),
+             (d)-[:KNOWS {since: 2021}]->(e),
+             (a)-[:WORKS_AT {role: 'engineer'}]->(acme),
+             (b)-[:WORKS_AT {role: 'analyst'}]->(acme),
+             (c)-[:WORKS_AT {role: 'director'}]->(globex)
+      """
+    When executing query:
+      """
+      MATCH (p:Person {name: 'Alice'})
+      NODETACH DELETE p
+      """
+    Then an exception condition should be raised: G1001
+
   # gql-compat @ 9de1991, corpus/suite/30-conditions.yaml, case condition/22g0m/multiple-assignments-to-one-property (ISO subclauses 13.3)
   @clause-13.3
   Scenario: [condition/22g0m/multiple-assignments-to-one-property] Assigning the same property twice in one statement is a multiple assignment

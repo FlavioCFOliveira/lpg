@@ -649,7 +649,29 @@ impl Binder<'_> {
                 for item in items {
                     let sub = matches!(item.0, ast::Expr::ValueQuery(_));
                     gate(if sub { "GD03" } else { "GD04" })?;
-                    out.push(self.bind_value(item)?);
+                    let x = self.bind_value(item)?;
+                    // A constant or an arithmetic result is never a node,
+                    // an edge or a path: 22G03 when the statement is
+                    // compiled, as for any row (openCypher TCK @ `677cbaf`
+                    // `Delete5.feature` [9] expects it before any row).
+                    let what = match &x {
+                        Expr::Lit(
+                            crate::types::Value::Null
+                            | crate::types::Value::Node(_)
+                            | crate::types::Value::Edge(_)
+                            | crate::types::Value::Path(_),
+                        ) => None,
+                        Expr::Lit(v) => Some(crate::query::expr::type_name(v)),
+                        Expr::Arith(..) | Expr::Neg(_) | Expr::Pos(_) => Some("a numeric value"),
+                        _ => None,
+                    };
+                    if let Some(what) = what {
+                        let e = crate::query::expr::invalid_type(&format!(
+                            "DELETE needs a node, an edge or a path, not {what}"
+                        ));
+                        return Err(self.locate(e, item.1));
+                    }
+                    out.push(x);
                 }
                 // NODETACH is the default (ISO 13.5; Neo4j: "functionally
                 // the same as using simple DELETE").

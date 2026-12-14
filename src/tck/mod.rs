@@ -86,6 +86,11 @@ const GF20: &str = "an aggregate in a sort key is GF20 (rmp #43 binder)";
 const DURATION: &str = "not a GQL duration string (ISO BNF insert 2639-2670; GV41 types)";
 const DIRS: &str = "needs CREATE SCHEMA to create its parent directory; FR-CAT-005 kept (DECISION 386 on rmp #52): directories only through the API";
 
+/// `+` is numeric or datetime addition in GQL (`GQL.g4` 20.21, 20.26);
+/// lists concatenate with `||` (`listConcatenation`, 20.15, GV50).
+const LIST_PLUS: &str = "`+` on a list is Cypher, not GQL: GQL concatenates lists with `||` (`GQL.g4` `listConcatenation`)";
+const LIST4: &str = "expressions/list/List4.feature";
+
 const GC_QUERY: &str = "gql-compat/10-mandatory-query.feature";
 const GC_SESSION: &str = "gql-compat/13-mandatory-session.feature";
 const GC_VALUE: &str = "gql-compat/31-conditions-value.feature";
@@ -189,6 +194,51 @@ const EXCEPTIONS: &[Exception] = &[
         Why::Gate,
         Instead::Gate("GB02"),
         GB02,
+    ),
+    (
+        "opencypher",
+        "clauses/delete/Delete3.feature",
+        "Scenario: [2] Delete on null path",
+        "",
+        Why::Gate,
+        Instead::Gate("GB02"),
+        GB02,
+    ),
+    (
+        "opencypher",
+        "clauses/return-skip-limit/ReturnSkipLimit2.feature",
+        "Scenario: [5] ORDER BY with LIMIT 0 should not generate errors",
+        "",
+        Why::Gate,
+        Instead::Gate("GQ14"),
+        "a sort key that is not a result column is GQ14 (TS-20, rmp #43)",
+    ),
+    (
+        "opencypher",
+        LIST4,
+        "Scenario: [1] Concatenating lists of same type",
+        "",
+        Why::NotGql,
+        Instead::Fails("22G03"),
+        LIST_PLUS,
+    ),
+    (
+        "opencypher",
+        LIST4,
+        "Scenario: [2] Concatenating a list with a scalar of same type",
+        "",
+        Why::NotGql,
+        Instead::Fails("22G03"),
+        LIST_PLUS,
+    ),
+    (
+        "opencypher",
+        "expressions/list/List6.feature",
+        "Scenario: [3] Concatenating and returning the size of literal lists",
+        "",
+        Why::NotGql,
+        Instead::Fails("22G03"),
+        LIST_PLUS,
     ),
     (
         "opencypher",
@@ -568,16 +618,22 @@ fn lpg_scenarios_pass() {
 fn the_selection_manifest_matches_the_vendored_files() {
     let sel = selection();
     let mut scanned = BTreeSet::new();
+    // An instance repeated upstream with the same steps is one instance
+    // (openCypher TCK @ `677cbaf` `List6.feature` [6] lists the row
+    // `(a)-[:REL]->(b)` twice); any other repeated key is a defect.
+    let mut steps: BTreeMap<(String, String, String, String), Vec<scan::Step>> = BTreeMap::new();
     for (artefact, manifest) in ARTEFACTS {
         if !manifest {
             continue;
         }
         for s in scenarios(artefact) {
-            assert!(
-                scanned.insert(key(artefact, &s)),
-                "duplicate instance {}",
-                name(artefact, &s)
-            );
+            let k = key(artefact, &s);
+            if let Some(seen) = steps.get(&k) {
+                assert_eq!(seen, &s.steps, "duplicate instance {}", name(artefact, &s));
+                continue;
+            }
+            steps.insert(k.clone(), s.steps.clone());
+            scanned.insert(k);
         }
     }
     let listed: BTreeSet<_> = sel

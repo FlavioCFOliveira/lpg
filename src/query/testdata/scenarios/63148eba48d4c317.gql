@@ -1,0 +1,1 @@
+USE gqlcompat_far_b INSERT (:Person {name: 'Near'})

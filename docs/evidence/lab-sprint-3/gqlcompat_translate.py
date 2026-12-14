@@ -38,11 +38,18 @@ import sys
 import yaml
 
 COMMIT = "9de1991"
-SUPPORTED = {"GC01", "GC04", "GD01", "GG01", "GG02", "GG03", "GP04", "GP18", "GQ01", "GT01",
-             "GT03", "GV39", "GV40", "GV41"}
+FEATURES_RS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..",
+                           "src", "query", "features", "mod.rs")
+# The engine's supported optional features: the codes of `SUPPORTED` in
+# `src/query/features/mod.rs`.
+SUPPORTED = set(re.findall(r'"(\w+)"', re.search(
+    r"pub\(crate\) const SUPPORTED: \[&str; \d+\] = \[(.*?)\];",
+    open(FEATURES_RS, encoding="utf-8").read(), re.S).group(1)))
 # Implementation-defined items whose approved value makes a `limit` case unreachable
 # (functional spec BR-GQL-002): IL001, no minimum label-set cardinality for a node, applies only
-# to the node case; IW014, two identifiers are confusable only if equal, so 42004 never arises.
+# to the node case; IW014, two identifiers are confusable only if equal, so 42004 never arises;
+# IL015, a list or path holds up to 2^32 - 1 elements (TS-21 Sizes), so a five-element path never
+# raises 22G10.
 class Loader(yaml.SafeLoader):
     """YAML 1.2 booleans: only `true` and `false` (PyYAML follows YAML 1.1, where `yes` and
     `no` are booleans; gql-compat's expected cells use `yes` as a string)."""
@@ -65,7 +72,8 @@ DECIDED = {
 }
 
 UNREACHABLE_LIMIT = {("IL001", "condition/22g0n/node-with-no-labels"),
-                     ("IW014", "condition/42004/two-identifiers-that-look-the-same")}
+                     ("IW014", "condition/42004/two-identifiers-that-look-the-same"),
+                     ("IL015", "condition/22g10/path-longer-than-the-implementation-holds")}
 
 
 def gql_value(v):

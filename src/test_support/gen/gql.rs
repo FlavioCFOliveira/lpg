@@ -468,13 +468,14 @@ pub(crate) fn statement(rng: &mut ChaCha8Rng, s: &mut GqlSchema) -> Statement {
                 1 => (false, "NODETACH "),
                 _ => (false, ""),
             };
-            // The matched node, or the same node as the one row of a value
-            // query expression (GD03, rmp #198): at most one node has a
-            // given `uid`, so the subquery never returns two rows.
+            // The matched node, or the same node as the one row of a
+            // correlated value query expression (GD03, rmp #198), once per
+            // matched node: several nodes may share a label and a `uid`, and
+            // an uncorrelated subquery returning two rows fails with 22000.
             let text = if rng.random_bool(0.5) {
                 format!("{m} {word}DELETE n")
             } else {
-                format!("{word}DELETE VALUE {{ {m} RETURN n }}")
+                format!("{m} {word}DELETE VALUE {{ RETURN n }}")
             };
             (text, Effect::DeleteNode { label, uid, detach })
         }
@@ -554,10 +555,12 @@ pub(crate) fn statement(rng: &mut ChaCha8Rng, s: &mut GqlSchema) -> Statement {
             } else {
                 "DATE '2026-02-28'".to_string()
             };
+            // Delimited: MINUTE and SECOND are reserved words, and the
+            // parser takes only an identifier after a dot.
             let part = ["hour", "minute", "second", "epochMillis", "timezone"];
             (
                 format!(
-                    "RETURN ({date}).{} AS v",
+                    "RETURN ({date}).`{}` AS v",
                     part[rng.random_range(0..part.len())]
                 ),
                 Effect::Error { code: NO_COMPONENT },

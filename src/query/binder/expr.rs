@@ -99,6 +99,8 @@ impl Binder<'_> {
         let what = match e {
             Expr::Lit(Value::Bool(_) | Value::Null) => return Ok(()),
             Expr::Lit(v) => crate::query::expr::type_name(v).to_string(),
+            // A list constructor is folded only after binding (rmp #202).
+            Expr::Call(Func::List, _) => "LIST".to_string(),
             Expr::Slot(s) => match self.slots[*s].ty {
                 crate::query::bound::Ty::Node => "a node reference".to_string(),
                 crate::query::bound::Ty::Edge => "an edge reference".to_string(),
@@ -210,6 +212,22 @@ impl Binder<'_> {
             },
             A::Property { source, name } => {
                 let src = self.sub(source, ctx)?;
+                // A group variable (G035) holds a list of elements, not
+                // one element: 22G13 "invalid group variable value"
+                // (gql-compat @ `9de1991`
+                // `condition/22g13/group-variable-used-as-one-value`;
+                // GQ17, element-wise group operations, is not supported).
+                if let Expr::Slot(s) = *src
+                    && self.slots[s].degree == crate::query::bound::Degree::Group
+                {
+                    return Err(Error::new(
+                        codes::C22G13,
+                        format!(
+                            "invalid group variable value: a property of the group variable '{}'",
+                            self.slots[s].name
+                        ),
+                    ));
+                }
                 if let Expr::Slot(s) = *src
                     && self.slots[s].kind == VarKind::Value
                     && self.slots[s].ty != crate::query::bound::Ty::Any

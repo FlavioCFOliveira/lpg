@@ -426,13 +426,20 @@ pub(crate) fn equals(a: &Value, b: &Value) -> Option<bool> {
     }
 }
 
-/// Whether a value holds a NULL anywhere.
-fn holds_null(v: &Value) -> bool {
-    match v {
-        Value::Null => true,
-        Value::List(l) => l.iter().any(holds_null),
-        _ => false,
+/// The order of two lists for `<`, `<=`, `>`, `>=`: element by element,
+/// the first pair that is not equal decides, and a proper prefix is less
+/// (Neo4j's list comparison; openCypher TCK @ `677cbaf`
+/// `Comparison2.feature` [4]: `[1, null] >= [1]` is TRUE, `[1, 2] >= [3,
+/// null]` FALSE, `[1, 2] >= [1, null]` NULL). A deciding pair that is
+/// UNKNOWN or unordered makes the comparison so.
+fn list_order(a: &[Value], b: &[Value]) -> Option<Option<Ordering>> {
+    for (x, y) in a.iter().zip(b) {
+        match order(x, y)? {
+            Some(Ordering::Equal) => {}
+            decided => return Some(decided),
+        }
     }
+    Some(Some(a.len().cmp(&b.len())))
 }
 
 /// The order of `a` and `b` for `<`, `<=`, `>`, `>=`: `None` for UNKNOWN.
@@ -456,7 +463,10 @@ fn order(a: &Value, b: &Value) -> Option<Option<Ordering>> {
             | Group::ZonedTime
             | Group::ZonedDateTime
             | Group::Duration => Some(Some(total_cmp(a, b))),
-            Group::List if !holds_null(a) && !holds_null(b) => Some(Some(total_cmp(a, b))),
+            Group::List => match (a, b) {
+                (Value::List(x), Value::List(y)) => list_order(x, y),
+                _ => None,
+            },
             _ => None,
         },
     }

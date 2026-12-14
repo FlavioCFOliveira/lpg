@@ -702,10 +702,19 @@ pub(crate) fn component(v: &Value, name: &str) -> Option<Result<Value, Error>> {
         }
     }
     if let Some(z) = zdt {
+        // Whole seconds and milliseconds rounded down, as Neo4j's
+        // `epochSeconds` and `epochMillis` (Java `Instant.getEpochSecond`,
+        // `toEpochMilli`); jiff's `as_second` and `as_millisecond`
+        // truncate toward zero before 1970.
         let ts = z.zoned.timestamp();
+        let (mut s, mut ns) = (ts.as_second(), ts.subsec_nanosecond());
+        if ns < 0 {
+            s -= 1;
+            ns += 1_000_000_000;
+        }
         match n.as_str() {
-            "epochseconds" => return int(ts.as_second()),
-            "epochmillis" => return int(ts.as_millisecond()),
+            "epochseconds" => return int(s),
+            "epochmillis" => return int(s * 1000 + i64::from(ns) / 1_000_000),
             _ => {}
         }
     }

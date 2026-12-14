@@ -1,0 +1,2 @@
+MATCH SHORTEST 0 (a:Step)-[:LINK]->{1,5}(b:Step)
+RETURN COUNT(*) AS n

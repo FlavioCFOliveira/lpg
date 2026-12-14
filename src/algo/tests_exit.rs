@@ -1281,3 +1281,167 @@ fn large_degree_calls_stay_within_their_reservations() {
         assert!(failures.is_empty(), "{failures:#?}");
     });
 }
+
+/// The host of the bench API's two steps (rmp #196): an application
+/// procedure that projects the requested call once and computes on it
+/// twice, keeping the rows of both computations.
+#[cfg(feature = "bench")]
+#[derive(Default)]
+struct TwoStep {
+    request: std::sync::Mutex<Option<(&'static str, Parameters)>>,
+    out: std::sync::Mutex<Vec<Vec<Vec<Value>>>>,
+}
+
+#[cfg(feature = "bench")]
+impl TwoStep {
+    fn take(&self) -> (&'static str, Parameters) {
+        self.request.lock().unwrap().take().expect("a request")
+    }
+
+    fn keep(&self, rows: crate::proc::Rows) -> Result<(), crate::error::Error> {
+        let rows = rows.collect::<Result<Vec<_>, _>>()?;
+        self.out.lock().unwrap().push(rows);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "bench")]
+impl crate::proc::ReadProcedure for TwoStep {
+    fn call(
+        &self,
+        cx: &mut crate::proc::ReadContext<'_>,
+        _: &[Value],
+    ) -> Result<crate::proc::Rows, crate::error::Error> {
+        let (proc, params) = self.take();
+        let mut p = crate::bench::algo::project(cx, proc, params)?;
+        assert!(p.phase().is_some());
+        for _ in 0..2 {
+            let (rows, _) = crate::bench::algo::compute(cx, &mut p)?;
+            self.keep(rows)?;
+        }
+        Ok(Box::new(std::iter::empty()))
+    }
+}
+
+#[cfg(feature = "bench")]
+impl crate::proc::WriteProcedure for TwoStep {
+    fn call(
+        &self,
+        cx: &mut crate::proc::WriteContext<'_>,
+        _: &[Value],
+    ) -> Result<crate::proc::Rows, crate::error::Error> {
+        let (proc, params) = self.take();
+        let mut p = crate::bench::algo::project(&mut cx.read, proc, params)?;
+        for _ in 0..2 {
+            let (rows, _) = crate::bench::algo::compute_write(cx, &mut p)?;
+            self.keep(rows)?;
+        }
+        Ok(Box::new(std::iter::empty()))
+    }
+}
+
+/// rmp #196 AC 1: for every algorithm entry of the exit table, stream and
+/// write modes, the bench API's two steps (one projection, then two
+/// compute steps on it) return the rows `CALL` returns on the same
+/// snapshot, write-mode times and the configuration aside, and leave the
+/// same written values. Needs `--features bench`.
+#[cfg(feature = "bench")]
+#[test]
+fn the_two_step_path_returns_the_rows_of_call_for_every_entry() {
+    current(async {
+        let g = Graph::new().await;
+        let host = Arc::new(TwoStep::default());
+        g.db.register_procedure(
+            crate::proc::Signature::new("test.two_step_read", vec![], &[]),
+            host.clone(),
+        )
+        .unwrap();
+        g.db.register_write_procedure(
+            crate::proc::Signature::new("test.two_step_write", vec![], &[]),
+            host.clone(),
+        )
+        .unwrap();
+        let reg = crate::proc::Registry::with_builtins();
+        let mut checked = 0;
+        for call in table(&g).iter().filter(|c| c.config.is_some()) {
+            let tx = g.s.begin(TransactionOptions::default()).await.unwrap();
+            let by_call = g
+                .rows_in(&tx, call, call.config.as_ref(), false)
+                .await
+                .unwrap();
+            tx.rollback().await.unwrap();
+
+            let names = reg
+                .get(call.proc)
+                .expect("registered")
+                .get()
+                .sig
+                .params
+                .clone();
+            let mut ps = Parameters::new();
+            for (p, a) in names.iter().zip(&call.args) {
+                ps.insert(p.name.clone(), a.clone());
+            }
+            ps.insert(
+                "configuration".to_string(),
+                call.config.clone().expect("a configuration"),
+            );
+            *host.request.lock().unwrap() = Some((call.proc, ps));
+            host.out.lock().unwrap().clear();
+            let write = call.proc.ends_with(".write");
+            let tx = g.s.begin(TransactionOptions::default()).await.unwrap();
+            let host_call = if write {
+                "CALL test.two_step_write()"
+            } else {
+                "CALL test.two_step_read()"
+            };
+            drain(tx.execute(host_call, Parameters::new()).await.unwrap())
+                .await
+                .unwrap_or_else(|e| panic!("ALG-{:03} {}: {e}", call.alg, call.proc));
+            let mut after = Vec::new();
+            if write {
+                after = drain(
+                    tx.execute(
+                        "MATCH (n) RETURN n.uid AS u, n.exit AS x ORDER BY u",
+                        Parameters::new(),
+                    )
+                    .await
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            }
+            tx.rollback().await.unwrap();
+            let outs = std::mem::take(&mut *host.out.lock().unwrap());
+            assert_eq!(outs.len(), 2, "{}", call.proc);
+            for (i, mut rows) in outs.into_iter().enumerate() {
+                if write {
+                    let columns = super::ENTRIES
+                        .iter()
+                        .find(|e| e.write == Some(call.proc))
+                        .expect("a write entry")
+                        .write_columns;
+                    for r in &mut rows {
+                        *r = r
+                            .iter()
+                            .zip(columns)
+                            .filter(|(_, c)| !c.ends_with("Millis") && **c != "configuration")
+                            .map(|(v, _)| v.clone())
+                            .collect();
+                    }
+                    rows.extend(after.iter().cloned());
+                }
+                assert_eq!(
+                    first_difference(&by_call, &rows),
+                    None,
+                    "ALG-{:03} {}: compute step {}",
+                    call.alg,
+                    call.proc,
+                    i + 1
+                );
+            }
+            checked += 1;
+        }
+        assert!(checked > 90, "{checked} calls");
+    });
+}

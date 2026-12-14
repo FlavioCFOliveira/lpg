@@ -1,0 +1,2 @@
+FOR x IN [[1], [2], [2, 1]]
+RETURN min(x)

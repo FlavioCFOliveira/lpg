@@ -151,6 +151,22 @@ Feature: gql-compat 12-mandatory-value
       | v      |
       | 'abcd' |
 
+  # gql-compat @ 9de1991, corpus/suite/12-mandatory-value.yaml, case mandatory/value/list-concatenation (ISO subclauses 20.15)
+  @clause-20.15
+  Scenario: [mandatory/value/list-concatenation] The concatenation operator joins two lists
+    Given an empty graph
+    And having executed:
+      """
+      INSERT (u:Solo)
+      """
+    When executing query:
+      """
+      RETURN [1, 2] || [3] AS v
+      """
+    Then the result should be, in order:
+      | v         |
+      | [1, 2, 3] |
+
   # gql-compat @ 9de1991, corpus/suite/12-mandatory-value.yaml, case mandatory/value/fold (ISO subclauses 20.24)
   @clause-20.24
   Scenario: [mandatory/value/fold] UPPER and LOWER change the case of a character string

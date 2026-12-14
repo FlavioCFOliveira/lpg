@@ -264,6 +264,58 @@ lpg_test! {
 }
 
 lpg_test! {
+    /// rmp #194, #195, #198 to #205: the statements of the fixed seeds
+    /// draw every spelling of the sprint 10 GQL features the generator
+    /// writes (the random workload runs these statements against its
+    /// model).
+    fn statements_draw_every_sprint_10_spelling(_ctx) {
+        let spellings = [
+            "DETACH DELETE n",
+            "NODETACH DELETE n",
+            "DELETE VALUE {",
+            "DELETE e",
+            "FILTER",
+            " SET n:",
+            " SET n IS ",
+            " REMOVE n:",
+            " REMOVE n IS ",
+            "RETURN VALUE {",
+            "CARDINALITY(COLLECT_LIST(n))",
+            " NEXT RETURN count(n)",
+            " NEXT YIELD u AS uid",
+            " LET v = n.",
+            "]->{1}()",
+            "){1,1} RETURN",
+            "MATCH ALL ()-[",
+            "MATCH ALL SHORTEST ()-[",
+            "MATCH p = ()-[",
+            "MATCH ()<-[",
+            "epochMillis",
+        ];
+        let mut seen = vec![0u32; spellings.len()];
+        for seed in COVERAGE_SEEDS {
+            let mut r = rng(seed);
+            let mut s = gql::GqlSchema::random(&mut r);
+            for _ in 0..8 {
+                let st = gql::statement(&mut r, &mut s);
+                for (i, x) in spellings.iter().enumerate() {
+                    if st.text.contains(x) {
+                        seen[i] += 1;
+                    }
+                }
+            }
+        }
+        let missing: Vec<&str> = spellings
+            .iter()
+            .zip(&seen)
+            .filter(|(_, n)| **n == 0)
+            .map(|(x, _)| *x)
+            .collect();
+        assert!(missing.is_empty(), "never drawn: {missing:?}");
+    }
+}
+
+lpg_test! {
     /// rmp #103 acceptance: every statement generated over the fixed
     /// seeds 0 to 999 (eight per seed, each over the seed's schema and
     /// state) runs through lpg's parser, binder and executor in a

@@ -105,6 +105,73 @@ Feature: gql-compat 31-conditions-value
       """
     Then an exception condition should be raised: 22G07
 
+  # gql-compat @ 9de1991, corpus/suite/31-conditions-value.yaml, case condition/22g0z/path-whose-edge-joins-other-nodes (ISO subclauses 20.14)
+  @clause-20.14
+  Scenario: [condition/22g0z/path-whose-edge-joins-other-nodes] A constructed path whose edge does not join its nodes raises malformed path
+    Given an empty graph
+    And having executed:
+      """
+      INSERT (n0:Step {step: 0}),
+             (n1:Step {step: 1}),
+             (n2:Step {step: 2}),
+             (n3:Step {step: 3}),
+             (n4:Step {step: 4}),
+             (n5:Step {step: 5}),
+             (n0)-[:LINK]->(n1),
+             (n1)-[:LINK]->(n2),
+             (n2)-[:LINK]->(n3),
+             (n3)-[:LINK]->(n4),
+             (n4)-[:LINK]->(n5)
+      """
+    When executing query:
+      """
+      MATCH (a:Step {step: 0})-[e:LINK]->(b:Step {step: 1})-[:LINK]->(c:Step {step: 2})
+      RETURN PATH [b, e, c] AS p
+      """
+    Then an exception condition should be raised: 22G0Z
+
+  # gql-compat @ 9de1991, corpus/suite/31-conditions-value.yaml, case condition/22g11/property-of-a-node-just-deleted (ISO subclauses 13.5, 20.11)
+  @clause-13.5 @clause-20.11
+  Scenario: [condition/22g11/property-of-a-node-just-deleted] Reading a property of a deleted node raises reference value, referent deleted
+    Given an empty graph
+    And having executed:
+      """
+      INSERT (w1:Person {name: 'Ada', age: 36}),
+             (w2:Person {name: 'Linus', age: 54})
+      """
+    When executing query:
+      """
+      MATCH (p:Person {name: 'Ada'})
+      DETACH DELETE p
+      RETURN p.name AS name
+      """
+    Then an exception condition should be raised: 22G11
+
+  # gql-compat @ 9de1991, corpus/suite/31-conditions-value.yaml, case condition/22g13/group-variable-used-as-one-value (ISO subclauses 16.11, 20.11)
+  @clause-16.11 @clause-20.11
+  Scenario: [condition/22g13/group-variable-used-as-one-value] A group variable where one value is required raises invalid group variable value
+    Given an empty graph
+    And having executed:
+      """
+      INSERT (n0:Step {step: 0}),
+             (n1:Step {step: 1}),
+             (n2:Step {step: 2}),
+             (n3:Step {step: 3}),
+             (n4:Step {step: 4}),
+             (n5:Step {step: 5}),
+             (n0)-[:LINK]->(n1),
+             (n1)-[:LINK]->(n2),
+             (n2)-[:LINK]->(n3),
+             (n3)-[:LINK]->(n4),
+             (n4)-[:LINK]->(n5)
+      """
+    When executing query:
+      """
+      MATCH (a:Step {step: 0})-[e:LINK]->{2,3}(b:Step)
+      RETURN e.step AS v
+      """
+    Then an exception condition should be raised: 22G13
+
   # gql-compat @ 9de1991, corpus/suite/31-conditions-value.yaml, case condition/00001/insert-returns-no-result (ISO subclauses 13.2)
   @clause-13.2 @clause-16.5
   Scenario: [condition/00001/insert-returns-no-result] A statement with nothing to return completes with an omitted result

@@ -133,7 +133,9 @@ fn each_unsupported_construct_class_fails_with_feature_not_supported() {
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
-    assert!(seen.len() >= 80, "{}", seen.len());
+    // 71 codes since sprint 10 made 27 more optional features supported
+    // and removed their rows (rmp #194 to #205).
+    assert!(seen.len() >= 71, "{}", seen.len());
 }
 
 /// One statement per approved construct binds.

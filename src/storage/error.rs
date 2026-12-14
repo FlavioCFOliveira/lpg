@@ -460,6 +460,7 @@ mod tests {
             (Error::NotEmpty, "G1000"),
             (Error::GraphTypeInUse, "G1000"),
             (Error::EdgesStillExist, "G1001"),
+            (Error::EndpointDeleted, "G1002"),
             (
                 Error::ConstraintViolation(Violation::DuplicateValues),
                 "22N79",
@@ -476,7 +477,7 @@ mod tests {
             // Every message names what failed, without the code.
             assert!(!kind.to_string().is_empty());
         }
-        // Each top-level kind appears: 26 kinds, with the sub-kinds of
+        // Each top-level kind appears: 27 kinds, with the sub-kinds of
         // `NotFound` and `ConstraintViolation` listed separately.
         let mut names: Vec<String> = kinds
             .iter()
@@ -489,7 +490,7 @@ mod tests {
             })
             .collect();
         names.dedup();
-        assert_eq!(names.len(), 26);
+        assert_eq!(names.len(), 27);
         // The two codes of Sprint 2 are unchanged (TS-15).
         assert_eq!(Error::Serialization.gqlstatus().code(), "25N11");
         assert_eq!(Error::Deadlock.gqlstatus().code(), "50N05");

@@ -1578,3 +1578,90 @@ crate::test_support::lpg_test! {
         db.close().await.unwrap();
     }
 }
+
+/// rmp #196 AC 2: each phase of a run, projection and compute, gives one
+/// sample of its time and of its peak reservation to the metric
+/// histograms, once per `CALL`; PROFILE credits both phases' figures to
+/// the `ProcedureCall` operator only.
+#[test]
+fn algorithm_phases_appear_as_metrics_and_in_profile() {
+    use crate::obs::names::algorithms::{
+        COMPUTE_DURATION, COMPUTE_PEAK_BYTES, PROJECTION_DURATION, PROJECTION_PEAK_BYTES,
+    };
+    use crate::obs::recording::RecordingSink;
+    current(async {
+        let dir = graph_dir();
+        let sink = Arc::new(RecordingSink::default());
+        let db = Database::create(
+            dir.path(),
+            no_flush(),
+            CAP,
+            OWNER,
+            Options::new(Arc::new(AllowAll)).with_metrics(sink.clone()),
+        )
+        .await
+        .expect("create");
+        let s = db.session(OWNER, None, None).await.expect("session");
+        exec(
+            &s,
+            "INSERT (a:N)-[:R]->(b:N), (b)-[:R]->(c:N), (c)-[:R]->(a), (c)-[:R]->(:N)",
+        )
+        .await;
+        let base = sink.snapshot();
+        for _ in 0..2 {
+            let r = rows(&s, "CALL gds.pageRank.stream($c)", param("c", empty()))
+                .await
+                .unwrap();
+            assert_eq!(r.len(), 4);
+        }
+        let m = sink.snapshot().since(&base);
+        for name in [
+            PROJECTION_DURATION,
+            PROJECTION_PEAK_BYTES,
+            COMPUTE_DURATION,
+            COMPUTE_PEAK_BYTES,
+        ] {
+            assert_eq!(m.samples(name).len(), 2, "{name}: {m}");
+        }
+        assert!(
+            m.samples(PROJECTION_PEAK_BYTES).iter().all(|b| *b > 0),
+            "the projection reserves memory: {m}"
+        );
+        assert!(m.samples(PROJECTION_DURATION).iter().all(|t| *t > 0), "{m}");
+        assert!(m.samples(COMPUTE_DURATION).iter().all(|t| *t > 0), "{m}");
+        // PROFILE.
+        let mut stream = s
+            .profile("CALL gds.pageRank.stream($c)", param("c", empty()))
+            .await
+            .unwrap();
+        while stream.next().await.unwrap().is_some() {}
+        let d = stream.summary().unwrap().profile.clone().unwrap();
+        fn walk(d: &crate::query::plan::Description, out: &mut Vec<(String, [u64; 4])>) {
+            if let Some(p) = &d.profile {
+                out.push((
+                    d.name.clone(),
+                    [
+                        p.algo_projection_ns,
+                        p.algo_projection_peak_memory,
+                        p.algo_compute_ns,
+                        p.algo_compute_peak_memory,
+                    ],
+                ));
+            }
+            d.children.iter().for_each(|c| walk(c, out));
+        }
+        let mut ops = Vec::new();
+        walk(&d, &mut ops);
+        let call: Vec<_> = ops.iter().filter(|(n, _)| n == "ProcedureCall").collect();
+        assert_eq!(call.len(), 1, "{ops:?}");
+        let [pns, ppeak, cns, _] = call[0].1;
+        assert!(pns > 0 && ppeak > 0 && cns > 0, "{ops:?}");
+        assert!(
+            ops.iter()
+                .filter(|(n, _)| n != "ProcedureCall")
+                .all(|(_, f)| *f == [0; 4]),
+            "only the call is credited: {ops:?}"
+        );
+        db.close().await.unwrap();
+    });
+}
