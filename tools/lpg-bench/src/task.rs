@@ -131,6 +131,58 @@ impl TaskCtx<'_> {
     }
 }
 
+/// A statement a task may execute, as `lpg-bench run --check` sees it
+/// (rmp #124): the check sends each one through lpg's `EXPLAIN` on an
+/// empty database, without running the task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CheckItem {
+    /// A GQL text the task executes. With `bind`, its `$name`
+    /// placeholders are bound per execution (to typed dummy values in the
+    /// check); without, it runs with no parameters.
+    Gql {
+        /// What the text is (`sample=`, `gql=`, …).
+        what: String,
+        /// The GQL text.
+        text: String,
+        /// Whether the task binds its placeholders.
+        bind: bool,
+    },
+    /// The entries of a task file: `file` when given, else the value of
+    /// the property `property`, else `default`; one category or every
+    /// entry; `bind` as for [`CheckItem::Gql`].
+    TaskFile {
+        /// The property naming the file.
+        property: &'static str,
+        /// The file when the property is not set.
+        default: Option<&'static str>,
+        /// The file the task names itself.
+        file: Option<String>,
+        /// The one category the task runs, if not every one.
+        category: Option<String>,
+        /// Whether the task binds the placeholders.
+        bind: bool,
+    },
+    /// A call of an algorithm routine (`Session::run_algorithm`), its
+    /// parameters as written in the task (literals or `gql:<query>`).
+    Algorithm {
+        /// The routine.
+        routine: String,
+        /// Whether the routine is a function (no `configuration`).
+        function: bool,
+        /// The `configuration` keys and values.
+        config: Vec<(String, String)>,
+        /// The routine arguments outside the configuration.
+        args: Vec<(String, String)>,
+    },
+    /// A statement the check cannot send without the data, and why.
+    NotCheckable {
+        /// What the statement is.
+        what: String,
+        /// Why it needs the data.
+        reason: String,
+    },
+}
+
 /// A task of an algorithm.
 pub trait PerfTask: Send {
     /// Unmeasured preparation, before each run.
@@ -178,6 +230,12 @@ pub trait PerfTask: Send {
     /// sequence that runs it (`TaskSequence.updateExhausted`).
     fn resets_inputs(&self) -> bool {
         false
+    }
+
+    /// The statements this task may execute, for `run --check` (rmp
+    /// #124); none by default.
+    fn check_items(&self) -> Vec<CheckItem> {
+        Vec::new()
     }
 
     /// The progress message every `log.step` runs (Lucene

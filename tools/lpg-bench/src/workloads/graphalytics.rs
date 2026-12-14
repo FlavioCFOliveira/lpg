@@ -52,7 +52,7 @@ use lpg::{Parameters, Value};
 
 use super::{extract_dirs, fatal, record, source_part, text};
 use crate::digest::{fmix64, murmur3};
-use crate::task::{PerfTask, Registry, TaskCtx, TaskError, TaskSpec};
+use crate::task::{CheckItem, PerfTask, Registry, TaskCtx, TaskError, TaskSpec};
 
 /// What a `GraphalyticsKernel` measures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -628,6 +628,15 @@ fn output(p: &Prepared, rows: &[Vec<Value>]) -> Result<Output, String> {
 }
 
 impl PerfTask for GraphalyticsKernel {
+    fn check_items(&self) -> Vec<CheckItem> {
+        vec![CheckItem::NotCheckable {
+            what: format!("the {:?} kernel's CALL", self.kernel),
+            reason: "its configuration and source vertex come from the dataset's \
+                     <graph>.properties"
+                .to_owned(),
+        }]
+    }
+
     fn setup(&mut self, ctx: &mut TaskCtx<'_>) -> Result<(), TaskError> {
         if self.prepared.is_none() {
             self.prepared = Some(Arc::new(prepare(ctx, self.kernel, self.mode == Mode::Run)?));

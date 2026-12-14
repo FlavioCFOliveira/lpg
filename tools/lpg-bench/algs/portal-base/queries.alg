@@ -59,14 +59,14 @@ BulkImport
 PortalBaseOracle(digest)
 PortalBaseOracle(figures)
 OpenSession
-{ "NifScan" LookupByIndex(label=Entity, key=nif, sample=MATCH (e:Entity) WHERE e.nif IS NOT NULL RETURN e.nif ORDER BY e.nif LIMIT 1000) } : 50
+{ "NifScan" LookupByIndex(label=Entity, key=nif, sample=MATCH (e:Entity) WHERE e.nif IS NOT NULL RETURN e.nif AS nif ORDER BY nif LIMIT 1000) } : 50
 { "ContractScan" LookupByIndex(label=Contract, key=idcontrato) } : 50
 CloseSession
 { "IndexNif" CreateIndex(range, node, Entity, nif) }
 { "IndexContract" CreateIndex(range, node, Contract, idcontrato) }
 { "IndexKey" CreateIndex(range, node, Entity, key) }
 OpenSession
-{ "NifIndexLoad" LookupByIndex(label=Entity, key=nif, sample=MATCH (e:Entity) WHERE e.nif IS NOT NULL RETURN e.nif ORDER BY e.nif LIMIT 1000) } : 2000
+{ "NifIndexLoad" LookupByIndex(label=Entity, key=nif, sample=MATCH (e:Entity) WHERE e.nif IS NOT NULL RETURN e.nif AS nif ORDER BY nif LIMIT 1000) } : 2000
 { "ContractIndexLoad" LookupByIndex(label=Contract, key=idcontrato) } : 2000
 CloseSession
 CloseDatabase
@@ -82,7 +82,7 @@ SetProp(memory.cap, cap:5%:25%:100%)
     { "WarmPass" QueryAll } : 380
     { "Profiled" Profile } : 19
     { "Explained" Explain } : 19
-    { "NifIndex" LookupByIndex(label=Entity, key=nif, sample=MATCH (e:Entity) WHERE e.nif IS NOT NULL RETURN e.nif ORDER BY e.nif LIMIT 1000) } : 2000
+    { "NifIndex" LookupByIndex(label=Entity, key=nif, sample=MATCH (e:Entity) WHERE e.nif IS NOT NULL RETURN e.nif AS nif ORDER BY nif LIMIT 1000) } : 2000
     { "ContractIndex" LookupByIndex(label=Contract, key=idcontrato) } : 2000
     CloseSession
     CloseDatabase

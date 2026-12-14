@@ -61,7 +61,7 @@ use serde_json::Value as J;
 use super::{exactly_one, extract_dirs, fatal, int_of, source_part, text};
 use crate::digest::{RowDigest, orders_rows};
 use crate::run::PerfRunData;
-use crate::task::{PerfTask, Registry, TaskCtx, TaskError, TaskSpec, no_params};
+use crate::task::{CheckItem, PerfTask, Registry, TaskCtx, TaskError, TaskSpec, no_params};
 
 // ---------------------------------------------------------------------
 // Operation types
@@ -1523,6 +1523,10 @@ struct SnbValidate {
 }
 
 impl PerfTask for SnbValidate {
+    fn check_items(&self) -> Vec<CheckItem> {
+        snb_check_items()
+    }
+
     fn do_logic(&mut self, ctx: &mut TaskCtx<'_>) -> Result<u64, TaskError> {
         let run = ctx.run;
         let gql = gql_of(run)?;
@@ -1729,6 +1733,10 @@ impl PerfTask for SnbOp {
         Ok(())
     }
 
+    fn check_items(&self) -> Vec<CheckItem> {
+        snb_check_items()
+    }
+
     fn clone_task(&self) -> Box<dyn PerfTask> {
         Box::new(SnbOp {
             ty: self.ty,
@@ -1785,6 +1793,22 @@ impl PerfTask for SnbUpdate {
     fn clone_task(&self) -> Box<dyn PerfTask> {
         Box::new(SnbUpdate { next: None })
     }
+
+    fn check_items(&self) -> Vec<CheckItem> {
+        snb_check_items()
+    }
+}
+
+/// The statements of the SNB tasks for `run --check`: every entry of
+/// `snb.tasks.file` (default `snb.tasks`), its placeholders bound.
+fn snb_check_items() -> Vec<CheckItem> {
+    vec![CheckItem::TaskFile {
+        property: "snb.tasks.file",
+        default: Some("snb.tasks"),
+        file: None,
+        category: None,
+        bind: true,
+    }]
 }
 
 /// Registers `SnbValidate`, `SnbOp` and `SnbUpdate`.

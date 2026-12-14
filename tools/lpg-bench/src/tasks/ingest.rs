@@ -78,7 +78,7 @@ use crate::digest::GraphDigest;
 use crate::feeds::element_maker::{Batch, EdgeRec, ElementMaker, NodeRec};
 use crate::feeds::graph_source::TableKind;
 use crate::run::PerfRunData;
-use crate::task::{PerfTask, Registry, TaskCtx, TaskError, TaskSpec, no_params};
+use crate::task::{CheckItem, PerfTask, Registry, TaskCtx, TaskError, TaskSpec, no_params};
 
 /// How many times a part or a batch is run again after a concurrency abort
 /// before the task fails (sprint 9 `MAX_RETRIES`).
@@ -1323,6 +1323,23 @@ impl StatementWrite {
 }
 
 impl PerfTask for StatementWrite {
+    fn check_items(&self) -> Vec<CheckItem> {
+        vec![match &self.source {
+            StatementSource::Inline(g) => CheckItem::Gql {
+                what: "gql=".to_owned(),
+                text: g.clone(),
+                bind: false,
+            },
+            StatementSource::Category { name, file } => CheckItem::TaskFile {
+                property: "tasks.file",
+                default: None,
+                file: file.clone(),
+                category: Some(name.clone()),
+                bind: false,
+            },
+        }]
+    }
+
     fn setup(&mut self, ctx: &mut TaskCtx<'_>) -> Result<(), TaskError> {
         if self.gql.is_some() {
             return Ok(());

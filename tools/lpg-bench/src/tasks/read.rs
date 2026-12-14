@@ -52,7 +52,7 @@ use super::ingest::quote;
 use super::{GRAPH, drain, fatal, lease, lpg_err, split_params};
 use crate::digest::{RowDigest, matches_expected, orders_rows};
 use crate::feeds::query_maker::Query;
-use crate::task::{PerfTask, Registry, TaskCtx, TaskError, TaskSpec, no_params};
+use crate::task::{CheckItem, PerfTask, Registry, TaskCtx, TaskError, TaskSpec, no_params};
 
 /// Rows of the first batch of a result (lpg's API pulls at most 1 024 rows
 /// per batch, `src/api/mod.rs`).
@@ -267,6 +267,16 @@ impl PerfTask for QueryTask {
             q: None,
         })
     }
+
+    fn check_items(&self) -> Vec<CheckItem> {
+        vec![CheckItem::TaskFile {
+            property: "tasks.file",
+            default: None,
+            file: None,
+            category: None,
+            bind: true,
+        }]
+    }
 }
 
 #[derive(Clone)]
@@ -372,17 +382,22 @@ impl PrimitiveTask {
         }
     }
 
-    fn sample_starts(&mut self, ctx: &TaskCtx<'_>) -> Result<(), TaskError> {
-        if !self.starts.is_empty() || matches!(self.what, Primitive::Scan) {
-            return Ok(());
-        }
-        let gql = self.sample.clone().unwrap_or_else(|| {
+    /// The query that samples the start keys (module documentation).
+    fn sample_gql(&self) -> String {
+        self.sample.clone().unwrap_or_else(|| {
             format!(
                 "USE {GRAPH} MATCH (n:{}) RETURN n.{} LIMIT 1000",
                 quote(&self.label),
                 quote(&self.key)
             )
-        });
+        })
+    }
+
+    fn sample_starts(&mut self, ctx: &TaskCtx<'_>) -> Result<(), TaskError> {
+        if !self.starts.is_empty() || matches!(self.what, Primitive::Scan) {
+            return Ok(());
+        }
+        let gql = self.sample_gql();
         let l = lease(ctx.run)?;
         let r = ctx.run.block_on(async {
             let mut st = l.session().execute(&gql, Parameters::new()).await?;
@@ -497,6 +512,30 @@ impl PerfTask for PrimitiveTask {
         let mut c = self.clone();
         c.starts.clear();
         Box::new(c)
+    }
+
+    fn check_items(&self) -> Vec<CheckItem> {
+        let mut out = Vec::new();
+        if !matches!(self.what, Primitive::Scan) {
+            out.push(CheckItem::Gql {
+                what: "start sample".to_owned(),
+                text: self.sample_gql(),
+                bind: false,
+            });
+        }
+        match &self.what {
+            Primitive::ShortestPath { routine } => out.push(CheckItem::NotCheckable {
+                what: routine.clone(),
+                reason: "its sourceNode and targetNode are nodes sampled from the loaded graph"
+                    .to_owned(),
+            }),
+            _ => out.push(CheckItem::Gql {
+                what: "statement".to_owned(),
+                text: self.gql(),
+                bind: true,
+            }),
+        }
+        out
     }
 }
 

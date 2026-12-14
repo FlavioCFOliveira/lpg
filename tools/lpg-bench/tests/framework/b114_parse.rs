@@ -254,7 +254,8 @@ fn file_level_errors_name_file_lines() {
 }
 
 /// Lucene `testParseExamples`: every shipped algorithm file parses and
-/// resolves (`lpg-bench run --check`).
+/// resolves, and lpg accepts every GQL text it can execute (`lpg-bench
+/// run --check`, rmp #124).
 #[test]
 fn every_shipped_algorithm_checks() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("algs");
@@ -276,4 +277,42 @@ fn every_shipped_algorithm_checks() {
         let r = lpg_bench::check::check_file(f, &[], &reg).unwrap();
         assert!(r.ok(), "{}: {:?} {:?}", f.display(), r.problems, r.unknown);
     }
+}
+
+/// rmp #124: `run --check` sends the GQL of task files, `gql=` and
+/// `tasks.sample.*` through lpg; a planted `ORDER BY` on a column the
+/// statement does not project (42001, GQ14) is reported with its file and
+/// line, the projected form passes, and placeholders are bound.
+#[test]
+fn check_reports_a_gql_bind_error_with_its_line() {
+    let dir = support::Scratch::results("b114-check-gql");
+    std::fs::write(
+        dir.path().join("q.tasks"),
+        "# planted\nGood: MATCH (n:N {id: $nodeId}) RETURN n.id AS k ORDER BY k\n\
+         Bad: MATCH (n:N) RETURN n.name ORDER BY n.id\n",
+    )
+    .unwrap();
+    let alg = "tasks.file=q.tasks\n\
+               tasks.sample.Good=MATCH (n:N) RETURN n.id AS nodeId\n\
+               QueryAll\n\
+               GqlWrite(gql=MATCH (n:N) SET n.x = 1 RETURN n.id ORDER BY n.name)\n";
+    let reg = lpg_bench::task::Registry::builtin();
+    let r = lpg_bench::check::check_text(alg, &[], &reg, dir.path());
+    let q = dir.path().join("q.tasks");
+    assert_eq!(
+        r.problems,
+        [
+            format!(
+                "{} line 3: Bad: 42001 feature GQ14 (Complex expressions in sort keys) is not \
+                 supported",
+                q.display()
+            ),
+            "line 4: GqlWrite gql=: 42001 feature GQ14 (Complex expressions in sort keys) is \
+             not supported"
+                .to_owned(),
+        ],
+        "{r:?}"
+    );
+    assert_eq!(r.checked, 2, "{r:?}");
+    assert!(r.not_checkable.is_empty(), "{r:?}");
 }

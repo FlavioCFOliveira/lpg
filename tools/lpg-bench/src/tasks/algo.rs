@@ -59,7 +59,7 @@ use lpg::{Parameters, Value};
 use super::read::check_result;
 use super::{database, drain, fatal, lease, lpg_err, parse_value, split_params};
 use crate::digest::RowDigest;
-use crate::task::{PerfTask, Registry, TaskCtx, TaskError, TaskSpec};
+use crate::task::{CheckItem, PerfTask, Registry, TaskCtx, TaskError, TaskSpec};
 
 /// The 97 inventory entries: number, name, whether parallel, the routine
 /// `Algorithm(<number>)` calls, and every routine of the entry. Copied from
@@ -982,6 +982,30 @@ fn ensure_procs(run: &crate::run::PerfRunData) -> Result<(), TaskError> {
         return Ok(());
     }
     let db = database(run)?;
+    register_procs(&db).map_err(|(name, e)| lpg_err(&format!("register {name}"), &e))?;
+    run.ext().set_procs_registered(true);
+    Ok(())
+}
+
+/// The procedure that runs the projection and `computes` computations of
+/// `routine`: [`PHASES_WRITE`] for a `.write` routine, else [`PHASES`].
+#[must_use]
+pub fn phases_procedure(routine: &str) -> &'static str {
+    if routine.ends_with(".write") {
+        PHASES_WRITE
+    } else {
+        PHASES
+    }
+}
+
+/// Registers [`PHASES`] and [`PHASES_WRITE`] on `db` (`run --check` uses
+/// them on its empty database too); a procedure already registered on
+/// this handle is kept.
+///
+/// # Errors
+///
+/// The name of the procedure lpg refused, and lpg's error.
+pub fn register_procs(db: &lpg::Database) -> Result<(), (&'static str, lpg::Error)> {
     for (name, r) in [
         (
             PHASES,
@@ -998,10 +1022,9 @@ fn ensure_procs(run: &crate::run::PerfRunData) -> Result<(), TaskError> {
             Err(e) if db.routines().iter().any(|n| n == name) => {
                 let _ = e;
             }
-            Err(e) => return Err(lpg_err(&format!("register {name}"), &e)),
+            Err(e) => return Err((name, e)),
         }
     }
-    run.ext().set_procs_registered(true);
     Ok(())
 }
 
@@ -1070,6 +1093,43 @@ pub fn gql_query(text: &str) -> Option<&str> {
     t.strip_prefix("gql:")
 }
 
+/// The parameters of a call of a routine (module documentation): unless
+/// `function`, the `configuration` record holds `concurrency` and
+/// `randomSeed` from `property` when set and not given in `config`, then
+/// every `config` pair; every `args` pair is an argument. `value` gives
+/// the value of a parameter text.
+///
+/// # Errors
+///
+/// A malformed property value (fatal), or `value`'s error.
+pub fn call_parameters(
+    function: bool,
+    property: &dyn Fn(&str) -> Option<String>,
+    config: &[(String, String)],
+    args: &[(String, String)],
+    value: &mut dyn FnMut(&str) -> Result<Value, TaskError>,
+) -> Result<Parameters, TaskError> {
+    let mut p = Parameters::new();
+    if !function {
+        let mut cfg: Vec<(Arc<str>, Value)> = Vec::new();
+        for k in ["concurrency", "randomSeed"] {
+            if let Some(v) = property(k)
+                && !config.iter().any(|(c, _)| c == k)
+            {
+                cfg.push((Arc::from(k), parse_value(&v).map_err(fatal)?));
+            }
+        }
+        for (k, v) in config {
+            cfg.push((Arc::from(k.as_str()), value(v)?));
+        }
+        p.insert("configuration".into(), Value::Record(cfg.into()));
+    }
+    for (k, v) in args {
+        p.insert(k.clone(), value(v)?);
+    }
+    Ok(p)
+}
+
 impl AlgoTask {
     fn write_mode(&self) -> bool {
         self.routine.ends_with(".write")
@@ -1099,25 +1159,13 @@ impl AlgoTask {
 
 impl PerfTask for AlgoTask {
     fn setup(&mut self, ctx: &mut TaskCtx<'_>) -> Result<(), TaskError> {
-        let mut p = Parameters::new();
-        if !self.function {
-            let mut cfg: Vec<(Arc<str>, Value)> = Vec::new();
-            for k in ["concurrency", "randomSeed"] {
-                let v = ctx.run.config().get_str(k).map(str::to_owned);
-                if let Some(v) = v
-                    && !self.config.iter().any(|(c, _)| c == k)
-                {
-                    cfg.push((Arc::from(k), parse_value(&v).map_err(fatal)?));
-                }
-            }
-            for (k, v) in &self.config.clone() {
-                cfg.push((Arc::from(k.as_str()), self.value(ctx, v)?));
-            }
-            p.insert("configuration".into(), Value::Record(cfg.into()));
-        }
-        for (k, v) in &self.args.clone() {
-            p.insert(k.clone(), self.value(ctx, v)?);
-        }
+        let p = call_parameters(
+            self.function,
+            &|k| ctx.run.config().get_str(k).map(str::to_owned),
+            &self.config,
+            &self.args,
+            &mut |v| self.value(ctx, v),
+        )?;
         self.resolved = Some(p);
         if self.mode != Mode::Call {
             ensure_procs(ctx.run)?;
@@ -1152,11 +1200,7 @@ impl PerfTask for AlgoTask {
                     Mode::Phases(n) => n,
                     _ => 0,
                 };
-                let proc_name = if self.write_mode() {
-                    PHASES_WRITE
-                } else {
-                    PHASES
-                };
+                let proc_name = phases_procedure(&self.routine);
                 let rec: Vec<(Arc<str>, Value)> = params
                     .into_iter()
                     .map(|(k, v)| (Arc::from(k.as_str()), v))
@@ -1234,6 +1278,28 @@ impl PerfTask for AlgoTask {
 
     fn log_message(&self, runs: u64) -> String {
         format!("{} runs of {}", runs, self.routine)
+    }
+
+    fn check_items(&self) -> Vec<CheckItem> {
+        let mut out: Vec<CheckItem> = self
+            .config
+            .iter()
+            .chain(&self.args)
+            .filter_map(|(k, v)| {
+                gql_query(v).map(|g| CheckItem::Gql {
+                    what: format!("{k}=gql:"),
+                    text: g.to_owned(),
+                    bind: false,
+                })
+            })
+            .collect();
+        out.push(CheckItem::Algorithm {
+            routine: self.routine.clone(),
+            function: self.function,
+            config: self.config.clone(),
+            args: self.args.clone(),
+        });
+        out
     }
 }
 

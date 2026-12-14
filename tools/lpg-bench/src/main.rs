@@ -214,14 +214,24 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
     })
 }
 
-/// `run --check`: parses the file and resolves its tasks without running
-/// it (`lpg_bench::check`); exit 1 when it has a problem.
+/// `run --check`: parses the file, resolves its tasks and sends its GQL
+/// through lpg's `EXPLAIN` without running it (`lpg_bench::check`); exit 1
+/// when it has a problem.
 fn check_main(args: &Args) -> Result<(), (u8, String)> {
     let r = lpg_bench::check::check_file(&args.file, &args.sets, &Registry::builtin())
         .map_err(|e| (1, e))?;
     let tasks: Vec<&str> = r.tasks.iter().map(String::as_str).collect();
+    for n in &r.not_checkable {
+        println!("{}: not checkable: {n}", args.file.display());
+    }
     if r.ok() {
-        println!("ok: {}: tasks {}", args.file.display(), tasks.join(", "));
+        println!(
+            "ok: {}: tasks {}; {} statements checked by lpg, {} not checkable",
+            args.file.display(),
+            tasks.join(", "),
+            r.checked,
+            r.not_checkable.len()
+        );
         return Ok(());
     }
     for p in &r.problems {
