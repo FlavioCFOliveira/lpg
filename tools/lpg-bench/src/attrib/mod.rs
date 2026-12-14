@@ -51,6 +51,36 @@ pub fn off_cpu_share(cpu_us: i64, thread_ns: u64) -> Option<f64> {
     (thread_ns > 0).then(|| 1.0 - cpu_us as f64 * 1e3 / thread_ns as f64)
 }
 
+/// Whether process CPU over an interval can be read as cores used: CPU
+/// above `elapsed × hw_threads` is physically impossible, so it proves
+/// that the interval is shorter than the resolution of process CPU
+/// accounting (`getrusage`), and every CPU share of the task is then
+/// unavailable (Reporting honesty, rule 3). `Err` holds the reason with
+/// its figures; `hw_threads` `None` (unknown) leaves the figure as
+/// computed. Pure.
+///
+/// # Errors
+///
+/// The CPU exceeds `elapsed × hw_threads`.
+#[allow(clippy::cast_precision_loss)]
+pub fn cpu_resolved(cpu_us: i64, elapsed_ns: u64, hw_threads: Option<u64>) -> Result<(), String> {
+    match hw_threads {
+        Some(t)
+            if t > 0
+                && cpu_us > 0
+                && (cpu_us as u128) * 1000 > u128::from(elapsed_ns) * u128::from(t) =>
+        {
+            Err(format!(
+                "process CPU {cpu_us} µs exceeds elapsed {:.3} µs × {t} hardware threads: the \
+                 interval is below the resolution of process CPU accounting (getrusage); \
+                 measure it in a batch {{ X > : N",
+                elapsed_ns as f64 / 1e3
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// `x / records`. Pure.
 #[must_use]
 #[allow(clippy::cast_precision_loss)]
@@ -408,8 +438,14 @@ pub struct Panel {
     pub phases: Vec<String>,
     /// Scaling points: p, T(p) Welford.
     pub scaling: Vec<(f64, Welford)>,
+    /// The by-round settings shared by the rounds of [`Panel::scaling`]
+    /// (empty when no other property changes by round).
+    pub scaling_settings: Vec<String>,
     /// Growth points: n, mean elapsed, mean peak bytes.
     pub growth: Vec<(f64, f64, Option<f64>)>,
+    /// The host's hardware threads, the bound of [`cpu_resolved`]
+    /// (`None` when the fingerprint could not read them).
+    pub hw_threads: Option<u64>,
 }
 
 fn welford_text(w: &Welford) -> String {
@@ -431,6 +467,7 @@ pub fn panels(run: &PerfRunData) -> Vec<Panel> {
     let t = Thresholds::from_config(&run.config()).ok();
     let mut out: Vec<Panel> = Vec::new();
     let mut by_round: BTreeMap<(String, usize), Welford> = BTreeMap::new();
+    let mut scale_round: BTreeMap<(String, usize), Welford> = BTreeMap::new();
     let mut peak_by_round: BTreeMap<(String, usize), (u64, u64)> = BTreeMap::new();
     let mut phase_err: BTreeMap<String, String> = BTreeMap::new();
     let mut alg_phase: BTreeMap<String, [u64; 4]> = BTreeMap::new();
@@ -451,7 +488,9 @@ pub fn panels(run: &PerfRunData) -> Vec<Panel> {
                     cache: None,
                     phases: Vec::new(),
                     scaling: Vec::new(),
+                    scaling_settings: Vec::new(),
                     growth: Vec::new(),
+                    hw_threads: run.environment().fingerprint.threads.clone().ok(),
                 });
                 out.len() - 1
             }
@@ -482,6 +521,16 @@ pub fn panels(run: &PerfRunData) -> Vec<Panel> {
                 .entry((s.name.clone(), r))
                 .or_default()
                 .merge(&s.elapsed);
+            // Scaling compares whole jobs: a run that shared the process
+            // with concurrent tasks (a clone of a parallel sequence, whose
+            // run is one batch of the job) is no T(p) (long-run step 2:
+            // `engine/commit.alg` printed S(2) = 16.6).
+            if !s.shared {
+                scale_round
+                    .entry((s.name.clone(), r))
+                    .or_default()
+                    .merge(&s.elapsed);
+            }
             if let Ok(a) = &s.resources.alloc
                 && a.peak_available
             {
@@ -559,11 +608,12 @@ pub fn panels(run: &PerfRunData) -> Vec<Panel> {
                 per_run(v[3] as f64)
             ));
         }
-        // Scaling over the rounds' `concurrency`.
+        // Scaling over the rounds' `concurrency`, between rounds whose
+        // other by-round settings are equal (a round of another
+        // transaction size, say, is no T(1) for this one).
         let cfg = run.config();
-        let mut by_p: BTreeMap<u64, Welford> = BTreeMap::new();
-        let mut sizes: Vec<(f64, f64, Option<f64>)> = Vec::new();
-        for ((name, r), w) in &by_round {
+        let mut groups: BTreeMap<Vec<String>, BTreeMap<u64, Welford>> = BTreeMap::new();
+        for ((name, r), w) in &scale_round {
             if *name != p.name {
                 continue;
             }
@@ -571,7 +621,29 @@ pub fn panels(run: &PerfRunData) -> Vec<Panel> {
                 .get_str_in("concurrency", *r)
                 .and_then(|v| v.trim().parse::<u64>().ok())
             {
-                by_p.entry(c).or_default().merge(w);
+                groups
+                    .entry(cfg.round_settings_except("concurrency", *r))
+                    .or_default()
+                    .entry(c)
+                    .or_default()
+                    .merge(w);
+            }
+        }
+        // The group with the most concurrency values, one with T(1)
+        // first; the first in settings order on a tie.
+        let (settings, by_p) = groups
+            .into_iter()
+            .max_by(|(ka, a), (kb, b)| {
+                (a.contains_key(&1), a.len())
+                    .cmp(&(b.contains_key(&1), b.len()))
+                    .then_with(|| kb.cmp(ka))
+            })
+            .unwrap_or_default();
+        p.scaling_settings = settings;
+        let mut sizes: Vec<(f64, f64, Option<f64>)> = Vec::new();
+        for ((name, r), w) in &by_round {
+            if *name != p.name {
+                continue;
             }
             growth_point(
                 &mut sizes,
@@ -809,6 +881,9 @@ pub fn dominant(p: &Panel) -> String {
         return "no completed run".to_owned();
     };
     let cpu = s.resources.cpu.as_ref().ok().map(|c| c.user_us + c.sys_us);
+    if let Some(Err(e)) = cpu.map(|c| cpu_resolved(c, s.elapsed_ns, p.hw_threads)) {
+        return format!("CPU shares unavailable: {e}");
+    }
     let off = cpu.and_then(|c| off_cpu_share(c, p.thread_ns));
     let cores = cpu.and_then(|c| cores_used(c, s.elapsed_ns));
     let Some(off) = off else {
@@ -896,17 +971,29 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
         j.insert("sequence".into(), json!(p.sequence));
         if let Some(s) = &p.stats {
             let cpu = s.resources.cpu.as_ref().ok().map(|c| c.user_us + c.sys_us);
+            let unresolved = cpu
+                .map(|c| cpu_resolved(c, s.elapsed_ns, p.hw_threads))
+                .and_then(Result::err);
+            let cpu = if unresolved.is_some() { None } else { cpu };
             let cores = cpu.and_then(|c| cores_used(c, s.elapsed_ns));
             let off = cpu.and_then(|c| off_cpu_share(c, p.thread_ns));
             let vcsw = s.resources.cpu.as_ref().ok().map(|c| c.nvcsw);
+            let unavailable = |x: Option<f64>| {
+                unresolved
+                    .as_ref()
+                    .map_or_else(|| fmt_opt(x, 3), |e| format!("n/a ({e})"))
+            };
+            if let Some(e) = &unresolved {
+                j.insert("cpu_unavailable".into(), json!(e));
+            }
             let _ = writeln!(
                 out,
                 "    elapsed per run {}; records {}; cores used {}; off-CPU share {} (voluntary \
                  context switches {}){}",
                 welford_text(&s.elapsed),
                 s.records,
-                fmt_opt(cores, 3),
-                fmt_opt(off, 3),
+                unavailable(cores),
+                unavailable(off),
                 vcsw.map_or_else(|| "n/a".into(), |v| v.to_string()),
                 if s.shared {
                     "; shared with concurrent tasks"
@@ -981,6 +1068,14 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
                 );
             }
             let mut sc = Vec::new();
+            if !p.scaling.is_empty() && !p.scaling_settings.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "    scaling over the rounds with {} (runs shared with concurrent tasks \
+                     excluded)",
+                    p.scaling_settings.join(", ")
+                );
+            }
             if let Some((_, t1)) = p.scaling.iter().find(|(c, _)| *c == 1.0) {
                 for (c, w) in &p.scaling {
                     let s_p = speedup(t1.mean, w.mean);
@@ -1044,6 +1139,7 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
                 ),
             );
             j.insert("scaling".into(), json!(sc));
+            j.insert("scaling_settings".into(), json!(p.scaling_settings));
             j.insert(
                 "growth".into(),
                 json!({

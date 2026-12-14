@@ -124,8 +124,8 @@ SetProp(memory.cap, cap:64M:256M:1G)
     CloseDatabase
     NewRound
 } : 3
-CacheSweep(cap-089-biconnected)
-CacheSweep(cap-090-articulation-points)
+CacheSweep(cap-089-biconnected_2)
+CacheSweep(cap-090-articulation-points_2)
 
 RepSumByNameRound
 RepSumByName

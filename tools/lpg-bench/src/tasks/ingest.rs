@@ -772,6 +772,8 @@ fn in_transaction(
     s: &lpg::Session,
     stmts: &[(String, Parameters)],
 ) -> Result<lpg::Counters, lpg::Error> {
+    // Concurrent readers must not check a result while this runs.
+    let _write = run.ext().write_guard();
     run.block_on(async {
         let tx = s.begin(lpg::TransactionOptions::default()).await?;
         let mut c = lpg::Counters::default();

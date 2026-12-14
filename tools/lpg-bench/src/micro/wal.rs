@@ -2,7 +2,8 @@
 //! #122). Port of lpg's laboratory workloads `src/lab/commit.rs` (task
 //! #15) and `src/lab/recovery.rs` (task #16), removed by rmp #122: one
 //! tree of `keys` entries (default 100 000) with 8-byte keys and 400-byte
-//! values in key order (about 17 entries per leaf), a pool that holds
+//! values in key order (`leaves` × 17 keys for `wal.checkpoint`; the leaves
+//! the tree has are counted by the integrity check), a pool that holds
 //! every page, periodic checkpoints off; a commit replaces the values of
 //! `pages` keys 64 apart, so it changes exactly `pages` leaves.
 //!
@@ -10,7 +11,7 @@
 //! |---|---|---|
 //! | `wal.append` | append one `LEAF_PUT` record (8-byte key, `value` bytes) to an open group's buffer | every end LSN rises |
 //! | `wal.fpi` | append one full-page image to an open group's buffer | every end LSN rises |
-//! | `wal.commit` | one commit of `pages` leaves from one thread; `fpi:first`: each leaf's first change after a checkpoint (a full-page image each), `fpi:repeat`: a later change (a leaf record) | storage commits = batch; WAL bytes at least (`first`) or below (`repeat`) one page per changed leaf |
+//! | `wal.commit` | one commit of `pages` leaves from one thread; `fpi:first`: each leaf's first change after a checkpoint (a full-page image each), `fpi:repeat`: a later change (a leaf record) | storage commits = batch; WAL bytes at least one page per changed leaf (`first`); WAL frames (`log.frames`) at most `pages` per commit (`repeat`): a frame holds 8 KiB, so a full-page image of `pages` leaves needs `pages + 1` frames or more |
 //! | `wal.group_commit` | one commit of `pages` leaves; `threads` threads each run `batch` commits (laboratory `commit`) | storage commits = threads × batch; each commit's latency goes to the histogram `micro.commit_call` |
 //! | `wal.checkpoint` | one checkpoint after every leaf of a tree of `leaves` leaves was changed (laboratory `checkpoint_cost`) | pages written ≥ leaves |
 //! | `wal.checkpoint_trigger` | `commits` one-page commits from `threads` threads up to the commit trigger of `commits` (laboratory `checkpoint_trigger`) | storage commits = `commits`; one checkpoint triggered |
@@ -35,7 +36,8 @@ const STRIDE: u64 = 64;
 const VALUE: usize = 400;
 /// Keys per commit while the tree is built.
 const BUILD_BATCH: u64 = 1_000;
-/// Entries per leaf of a tree built in key order (the laboratory's figure).
+/// Keys per nominal leaf of `wal.checkpoint leaves:N` (the laboratory's
+/// figure; the leaves built are counted, `WalBench::leaves`).
 const ENTRIES_PER_LEAF: u64 = 17;
 /// Keys between two replaced keys when every leaf must change.
 const DIRTY_STRIDE: u64 = 8;
@@ -86,6 +88,10 @@ struct WalBench {
     rng: ChaCha8Rng,
     commits0: u64,
     bytes0: u64,
+    frames0: u64,
+    /// Leaf pages of the built tree (`wal.checkpoint`), from the integrity
+    /// check after the build.
+    leaves: u64,
     events0: u64,
     fill: u8,
 }
@@ -111,6 +117,8 @@ impl WalBench {
             rng: ChaCha8Rng::seed_from_u64(0),
             commits0: 0,
             bytes0: 0,
+            frames0: 0,
+            leaves: 0,
             events0: 0,
             fill: 1,
         };
@@ -306,10 +314,31 @@ impl Bench for WalBench {
                 format!("{} keys; 10 commits counted by the WAL", self.keys)
             }
             Kind::Checkpoint => {
+                // The leaves the tree has, counted once, untimed: their
+                // number depends on lpg's leaf layout, not on a fixed
+                // entries-per-leaf figure (17 was the laboratory's; at
+                // `b7d8748` the tree of 1 024 × 17 keys has fewer leaves).
+                let id = self.tree()?.id();
+                let shape = self.engine()?.check().or_fail("integrity check")?;
+                if !shape.problems.is_empty() {
+                    return Err(wrong(format!(
+                        "integrity check of the built tree: {:?}",
+                        shape.problems
+                    )));
+                }
+                self.leaves = shape
+                    .trees
+                    .iter()
+                    .find(|t| t.id == id)
+                    .map(|t| t.leaves)
+                    .ok_or_else(|| wrong("the integrity check does not list the built tree"))?;
                 self.before(cx, 1)?;
                 let d = self.run(cx, 1)?;
                 self.after(cx, 1, d)?;
-                format!("{} keys; a checkpoint wrote every dirty leaf", self.keys)
+                format!(
+                    "{} keys in {} leaves; a checkpoint wrote every dirty leaf",
+                    self.keys, self.leaves
+                )
             }
             Kind::Trigger => format!("{} keys; trigger at {} commits", self.keys, self.commits),
             Kind::Recovery => {
@@ -386,6 +415,7 @@ impl Bench for WalBench {
         }
         self.commits0 = Self::storage_commits(cx);
         self.bytes0 = cx.env.tally.sum(transaction_log::APPENDED_BYTES);
+        self.frames0 = cx.env.tally.sum(transaction_log::FRAMES);
         Ok(())
     }
 
@@ -513,6 +543,7 @@ impl Bench for WalBench {
     fn after(&mut self, cx: &Cx<'_>, batch: u64, done: Done) -> Result<(), TaskError> {
         let commits = Self::storage_commits(cx) - self.commits0;
         let bytes = cx.env.tally.sum(transaction_log::APPENDED_BYTES) - self.bytes0;
+        let frames = cx.env.tally.sum(transaction_log::FRAMES) - self.frames0;
         match self.kind {
             Kind::Append | Kind::Fpi => {
                 expect_eq("appends with a rising end LSN", done.result, batch)
@@ -525,9 +556,19 @@ impl Bench for WalBench {
                         "first changes after a checkpoint appended {bytes} WAL bytes, below one page per leaf ({floor})"
                     )));
                 }
-                if !self.fpi_first && bytes >= floor {
+                // A commit is written as whole frames of 8 KiB payload
+                // (`log.appended_bytes` = frames × 8 224, TS-09 Volume): a
+                // lone one-leaf commit is one frame even without a
+                // full-page image, so bytes cannot tell the two apart. A
+                // full-page image of each of `pages` leaves needs more than
+                // `pages` frames' payload, hence `pages + 1` frames or more
+                // per commit; leaf records of `pages` leaves fit in fewer.
+                let ceiling = batch * (self.pages + 1);
+                if !self.fpi_first && frames >= ceiling {
                     return Err(wrong(format!(
-                        "repeated changes appended {bytes} WAL bytes, one page or more per leaf ({floor}): full-page images"
+                        "repeated changes wrote {frames} WAL frames ({bytes} bytes) for {batch} commits of {} leaves, {} or more frames per commit: full-page images",
+                        self.pages,
+                        self.pages + 1
                     )));
                 }
                 Ok(())
@@ -545,7 +586,7 @@ impl Bench for WalBench {
                 Ok(())
             }
             Kind::Checkpoint => {
-                let leaves = self.keys / ENTRIES_PER_LEAF;
+                let leaves = self.leaves;
                 if done.result < leaves {
                     return Err(wrong(format!(
                         "a checkpoint after every leaf changed wrote {} pages, fewer than the {leaves} leaves",

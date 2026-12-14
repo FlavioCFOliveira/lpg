@@ -115,6 +115,20 @@ pub struct RunExt {
     pub residency_ns: AtomicU64,
     procs_registered: AtomicBool,
     data_version: AtomicU64,
+    /// Writes between [`RunExt::write_guard`] and its drop.
+    writes_in_flight: AtomicU64,
+}
+
+/// A write in progress (module documentation of [`RunExt::write_guard`]):
+/// its drop, after the commit or the rollback, changes the data version
+/// again and ends the write.
+pub struct WriteGuard<'a>(&'a RunExt);
+
+impl Drop for WriteGuard<'_> {
+    fn drop(&mut self) {
+        self.0.data_version.fetch_add(1, Ordering::SeqCst);
+        self.0.writes_in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -202,6 +216,30 @@ impl RunExt {
     /// Records that the graph changed.
     pub fn bump_data(&self) {
         self.data_version.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Starts a write that may run while readers run: the data version
+    /// changes now and again when the guard drops (after the commit or the
+    /// rollback), and the write counts as in flight in between. A
+    /// version bumped only after the commit let a read that started after
+    /// the commit and ended before the bump record the new data under the
+    /// old version (long-run step 2: `engine/mixed.alg` failed "changed
+    /// within the run"; its writers bumped nothing at all).
+    #[must_use]
+    pub fn write_guard(&self) -> WriteGuard<'_> {
+        self.writes_in_flight.fetch_add(1, Ordering::SeqCst);
+        self.data_version.fetch_add(1, Ordering::SeqCst);
+        WriteGuard(self)
+    }
+
+    /// Whether the data stayed unchanged since a read took `v0` from
+    /// [`RunExt::data_version`] at its start: the version is still `v0`
+    /// and no guarded write is in flight (one that began before the read
+    /// and is still running could have committed during it).
+    #[must_use]
+    pub fn stable_since(&self, v0: u64) -> bool {
+        self.data_version.load(Ordering::SeqCst) == v0
+            && self.writes_in_flight.load(Ordering::SeqCst) == 0
     }
 }
 

@@ -12,7 +12,8 @@
 # Load (round 1, cap 256M): the synthetic graph, the Range index on
 # (:N {id}), then close. Rounds 1-3: memory.cap at 1 %, 10 % and 100 % of the
 # database files' size, set by SetProp after the load (a percentage needs
-# the files). Per round: EvictOsCache, then "ScanCold", "ExpandCold",
+# the files). Per round: EvictOsCache on the closed files, OpenDatabase at
+# the round's cap (an empty pool), then "ScanCold", "ExpandCold",
 # "PointCold"; Warm; then "ScanWarm", "ExpandWarm", "PointWarm".
 #
 # Metrics to read: the cache column (verdict and its rule) of every named
@@ -51,6 +52,7 @@ SetProp(memory.cap, cap:1%:10%:100%)
 
 { "CapRounds"
     EvictOsCache
+    OpenDatabase
     OpenSession
     { "ScanCold" ScanLabel(label=N) }
     { "ExpandCold" Expand(2, T0, out) } : 200
@@ -67,10 +69,10 @@ SetProp(memory.cap, cap:1%:10%:100%)
 } : 3
 
 CacheSweep(ScanCold)
-CacheSweep(ExpandCold)
-CacheSweep(PointCold)
+CacheSweep(ExpandCold_200)
+CacheSweep(PointCold_2000)
 CacheSweep(ScanWarm)
-CacheSweep(ExpandWarm)
-CacheSweep(PointWarm)
+CacheSweep(ExpandWarm_200)
+CacheSweep(PointWarm_2000)
 RepSumByNameRound
 RepSumByName

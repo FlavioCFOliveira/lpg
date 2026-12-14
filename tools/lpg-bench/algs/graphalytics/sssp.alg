@@ -72,6 +72,6 @@ SetProp(memory.cap, cap:16M:4M)
     NewRound
 } : 2
 
-CacheSweep(SSSPLowCap)
+CacheSweep(SSSPLowCap_2)
 RepSumByNameRound
 RepSumByName

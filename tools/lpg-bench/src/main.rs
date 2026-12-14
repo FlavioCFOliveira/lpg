@@ -346,8 +346,7 @@ fn append_run_history(root: &Path, path: &Path) -> Result<(), String> {
     if std::env::var_os(lpg_bench::compare::COMPETITOR_ENV).is_some() {
         return Ok(());
     }
-    let lines = lpg_bench::results::read(path)?;
-    let record = lpg_bench::history::run_record(&lines)?;
+    let record = lpg_bench::history::run_record_from_file(path)?;
     let h = lpg_bench::history::append(root, &[record])?;
     println!("history: {}", h.display());
     Ok(())

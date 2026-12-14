@@ -68,6 +68,7 @@ SetProp(memory.cap, cap:1%:10%:100%)
 
 { "CapRounds"
     EvictOsCache
+    OpenDatabase
     { "ShortCold"
         { SnbOp(IS1) } : 5
         { SnbOp(IS2) } : 5

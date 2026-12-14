@@ -164,8 +164,8 @@ SetProp(memory.cap, cap:64M:256M:1G)
     CloseDatabase
     NewRound
 } : 3
-CacheSweep(cap-120-triangle-count)
-CacheSweep(cap-203-tournament)
+CacheSweep(cap-120-triangle-count_2)
+CacheSweep(cap-203-tournament_2)
 
 RepSumByNameRound
 RepSumByName

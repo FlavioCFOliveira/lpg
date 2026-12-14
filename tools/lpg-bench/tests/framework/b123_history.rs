@@ -257,3 +257,39 @@ fn diagnosis_is_recorded_and_trended() {
         "{o}"
     );
 }
+
+/// The run record built while reading the results file one line at a time
+/// equals the one built from the whole file: the binary now appends the
+/// streamed one, so that a long run's file is never held whole in memory
+/// (long-run step 2: `ldbc-snb/interactive-mix.alg` wrote a 765 MB file,
+/// and reading it whole took the process past its 8 GiB limit).
+#[test]
+fn streamed_run_record_equals_the_whole_file_one() {
+    let work = Scratch::ram("b123-stream");
+    let text = support::synthetic(2_000, 4_000)
+        + "CreateDatabase\nBulkImport\n{ \"Scan\" ScanLabel(label=N) } : 3\nCacheSweep(Scan_3)\nCloseDatabase\n";
+    let r = bin("stream", &text, work.path(), &[], &[]);
+    assert!(r.ok, "{}", r.all());
+    let mut files = Vec::new();
+    for e in std::fs::read_dir(r.results.path()).unwrap() {
+        let p = e.unwrap().path().join("results.jsonl");
+        if p.is_file() {
+            files.push(p);
+        }
+    }
+    assert_eq!(files.len(), 1, "{files:?}");
+    let whole = history::run_record(&lpg_bench::results::read(&files[0]).unwrap()).unwrap();
+    let streamed = history::run_record_from_file(&files[0]).unwrap();
+    assert_eq!(whole, streamed);
+    assert_eq!(streamed["outcome"], "completed");
+    assert!(
+        streamed["diagnosis"]["cache_sweeps"]
+            .as_array()
+            .is_some_and(|s| !s.is_empty()),
+        "{streamed}"
+    );
+    // The record the binary appended is that record.
+    let raw = std::fs::read_to_string(r.results.path().join(history::FILE)).unwrap();
+    let appended: Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+    assert_eq!(appended, streamed);
+}

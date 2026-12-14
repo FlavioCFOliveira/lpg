@@ -390,28 +390,62 @@ impl ProcessResults {
     pub fn from_lines(lines: &[Value]) -> Result<ProcessResults, String> {
         let mut out = ProcessResults::default();
         for l in lines {
-            match l.get("type").and_then(Value::as_str) {
-                Some("run") => out.header = l.clone(),
-                Some("task_stat") => out.samples.push(Sample::from_json(l)?),
-                Some("check") => {
-                    let k = l
-                        .get("key")
-                        .and_then(Value::as_str)
-                        .ok_or("check without key")?;
-                    let v = l
-                        .get("value")
-                        .and_then(Value::as_str)
-                        .ok_or("check without value")?;
-                    out.checks.insert(k.to_owned(), v.to_owned());
-                }
-                _ => {}
-            }
+            out.take_line(l)?;
         }
         if out.header.is_null() {
             return Err("the results file has no run line".to_owned());
         }
         out.diagnosis = crate::history::diagnosis(lines);
         Ok(out)
+    }
+
+    /// Reads the results file at `path` one line at a time; returns the
+    /// results and the lines that are neither a task run nor a check
+    /// (`run`, `end`, the cache, sweep and attribution lines), which stay
+    /// small whatever the run's length.
+    ///
+    /// # Errors
+    ///
+    /// As [`ProcessResults::from_lines`], and an unreadable file.
+    pub fn from_file(path: &std::path::Path) -> Result<(ProcessResults, Vec<Value>), String> {
+        let mut out = ProcessResults::default();
+        let mut rest = Vec::new();
+        crate::results::for_each_line(path, |l| {
+            out.take_line(&l)?;
+            if !matches!(
+                l.get("type").and_then(Value::as_str),
+                Some("task_stat" | "check")
+            ) {
+                rest.push(l);
+            }
+            Ok(())
+        })?;
+        if out.header.is_null() {
+            return Err("the results file has no run line".to_owned());
+        }
+        out.diagnosis = crate::history::diagnosis(&rest);
+        Ok((out, rest))
+    }
+
+    /// Takes one line of a results file into `self`.
+    fn take_line(&mut self, l: &Value) -> Result<(), String> {
+        match l.get("type").and_then(Value::as_str) {
+            Some("run") => self.header = l.clone(),
+            Some("task_stat") => self.samples.push(Sample::from_json(l)?),
+            Some("check") => {
+                let k = l
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .ok_or("check without key")?;
+                let v = l
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .ok_or("check without value")?;
+                self.checks.insert(k.to_owned(), v.to_owned());
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     /// The noise warnings of the process's environment.

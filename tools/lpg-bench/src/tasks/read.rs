@@ -79,7 +79,7 @@ pub fn check_result(
             "result {key}: expected {e}, got {digest}"
         )));
     }
-    if ctx.run.ext().data_version() != v0 {
+    if !ctx.run.ext().stable_since(v0) {
         crate::ext::record(ctx, "unchecked", 1.0);
         return Ok(());
     }

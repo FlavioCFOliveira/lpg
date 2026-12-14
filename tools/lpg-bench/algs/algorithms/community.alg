@@ -176,8 +176,8 @@ SetProp(memory.cap, cap:64M:256M:1G)
     CloseDatabase
     NewRound
 } : 3
-CacheSweep(cap-061-louvain)
-CacheSweep(cap-063-label-propagation)
+CacheSweep(cap-061-louvain_2)
+CacheSweep(cap-063-label-propagation_2)
 
 RepSumByNameRound
 RepSumByName

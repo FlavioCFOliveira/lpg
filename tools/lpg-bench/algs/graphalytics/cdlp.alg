@@ -72,6 +72,6 @@ SetProp(memory.cap, cap:16M:4M)
     NewRound
 } : 2
 
-CacheSweep(CDLPLowCap)
+CacheSweep(CDLPLowCap_2)
 RepSumByNameRound
 RepSumByName

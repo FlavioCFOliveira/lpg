@@ -118,7 +118,7 @@ SetProp(memory.cap, cap:64M:256M:1G)
     CloseDatabase
     NewRound
 } : 3
-CacheSweep(cap-147-mst)
+CacheSweep(cap-147-mst_2)
 
 RepSumByNameRound
 RepSumByName

@@ -236,6 +236,18 @@ impl Config {
         self.value_in(name, round)
     }
 
+    /// `name=value` of every by-round property but `except` in `round`,
+    /// ordered by property name: the settings two rounds must share for a
+    /// comparison over `except` to hold the rest equal (rmp #193 scaling).
+    #[must_use]
+    pub fn round_settings_except(&self, except: &str, round: usize) -> Vec<String> {
+        self.by_round
+            .iter()
+            .filter(|(k, _)| k.as_str() != except)
+            .map(|(k, b)| format!("{k}={}", b.values[round % b.values.len()]))
+            .collect()
+    }
+
     /// Whether `name` is a by-round property.
     #[must_use]
     pub fn is_by_round(&self, name: &str) -> bool {

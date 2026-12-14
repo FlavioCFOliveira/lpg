@@ -90,7 +90,7 @@ SetProp(memory.cap, cap:512M:1G:2G)
     CloseDatabase
     NewRound
 } : 3
-CacheSweep(cap-177-feedback-arc-set)
+CacheSweep(cap-177-feedback-arc-set_2)
 
 RepSumByNameRound
 RepSumByName

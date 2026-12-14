@@ -169,11 +169,22 @@ def fixed_synthetic(n, m):
             "CreateIndex(range, node, N, id)", "OpenSession"]
 
 
+def swept(name, body):
+    """The report name of the sequence `name` in `body`: a sequence repeated
+    N times is reported as `name_N` (Lucene's naming), and CacheSweep reads
+    the runs by that name (long-run step 2: `CacheSweep(cap-001-bfs)` matched
+    no run, the report calls it `cap-001-bfs_2`)."""
+    for line in body:
+        if line.startswith(f'{{ "{name}" ') and "} : " in line:
+            return f"{name}_{line.rsplit('} : ', 1)[1].strip()}"
+    raise ValueError(f"CacheSweep: no sequence {name} in the body")
+
+
 def caps(values, body, sweeps):
     out = close() + [f"SetProp(memory.cap, cap:{':'.join(values)})", '{ "CapRounds"']
     out += indent(["OpenDatabase", "OpenSession"] + body + close() + ["NewRound"])
     out += [f"}} : {len(values)}"]
-    out += [f"CacheSweep({s})" for s in sweeps]
+    out += [f"CacheSweep({swept(s, body)})" for s in sweeps]
     return out
 
 

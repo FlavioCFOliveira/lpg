@@ -93,8 +93,16 @@ fn wal() {
             "wal.append batch:100",
             "wal.fpi batch:10",
             "wal.commit batch:10",
+            // The repeated-change check counts frames: a one-leaf commit
+            // is one 8 KiB frame with or without a full-page image, so a
+            // byte floor of one page failed every run (long-run step 2).
+            "wal.commit fpi:repeat keys:2000 batch:10",
             "wal.group_commit threads:2 batch:10",
             "wal.checkpoint leaves:16 batch:1",
+            // 256 × 17 keys make fewer than 256 leaves at `b7d8748`: the
+            // check counts the leaves built, not keys / 17 (long-run step
+            // 2); at 16 the root and directory pages hid the shortfall.
+            "wal.checkpoint leaves:256 batch:1",
             "wal.checkpoint_trigger commits:200 batch:1",
             "wal.recovery mib:1 os:warm batch:1",
         ],

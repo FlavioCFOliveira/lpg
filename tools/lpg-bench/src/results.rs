@@ -225,6 +225,29 @@ pub fn read(path: &Path) -> Result<Vec<Value>, String> {
         .collect()
 }
 
+/// Calls `f` on each line of the results file at `path`, parsed, one at a
+/// time: a long run's file (765 MB and 312 350 task runs for
+/// `ldbc-snb/interactive-mix.alg`, long-run step 2) does not fit in memory
+/// as a whole once parsed, which [`read`] needs.
+///
+/// # Errors
+///
+/// The file cannot be read, a line is malformed, or `f` fails.
+pub fn for_each_line(
+    path: &Path,
+    mut f: impl FnMut(Value) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::io::BufRead as _;
+    let file = std::fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    for (i, l) in std::io::BufReader::new(file).lines().enumerate() {
+        let l = l.map_err(|e| format!("read {}: {e}", path.display()))?;
+        let v = serde_json::from_str(&l)
+            .map_err(|e| format!("{} line {}: {e}", path.display(), i + 1))?;
+        f(v)?;
+    }
+    Ok(())
+}
+
 /// The UTC civil date and time of `secs` since the epoch (Howard
 /// Hinnant's `civil_from_days`): year, month, day, hour, minute, second.
 #[must_use]

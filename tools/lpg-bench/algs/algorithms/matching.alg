@@ -113,7 +113,7 @@ SetProp(memory.cap, cap:512M:1G:2G)
     CloseDatabase
     NewRound
 } : 3
-CacheSweep(cap-161-greedy-matching-kgs)
+CacheSweep(cap-161-greedy-matching-kgs_2)
 
 RepSumByNameRound
 RepSumByName

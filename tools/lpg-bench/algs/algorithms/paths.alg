@@ -172,8 +172,8 @@ SetProp(memory.cap, cap:64M:256M:1G)
     CloseDatabase
     NewRound
 } : 3
-CacheSweep(cap-014-dijkstra-sssp)
-CacheSweep(cap-023-delta-stepping)
+CacheSweep(cap-014-dijkstra-sssp_2)
+CacheSweep(cap-023-delta-stepping_2)
 
 RepSumByNameRound
 RepSumByName

@@ -362,6 +362,22 @@ pub fn knee(points: &[(u64, f64)], pct: f64) -> Knee {
     Knee::NotReached
 }
 
+/// The steps after `knee_cap` (from cap, to cap, cut %) that still cut
+/// faults per operation by at least `pct` %: when there is one, the curve
+/// is not convex (a scan larger than the pool faults on every page until
+/// the whole scan fits) and more cache pays back again past the knee.
+/// Pure.
+#[must_use]
+pub fn steps_past_knee(points: &[(u64, f64)], knee_cap: u64, pct: f64) -> Vec<(u64, u64, f64)> {
+    let mut p: Vec<(u64, f64)> = points.to_vec();
+    p.sort_by_key(|x| x.0);
+    p.windows(2)
+        .filter(|w| w[0].0 >= knee_cap && w[0].1 > 0.0)
+        .map(|w| (w[0].0, w[1].0, 100.0 * (w[0].1 - w[1].1) / w[0].1))
+        .filter(|(_, _, cut)| *cut >= pct)
+        .collect()
+}
+
 /// Human bytes.
 #[must_use]
 #[allow(clippy::cast_precision_loss)]
@@ -549,6 +565,27 @@ impl PerfTask for CacheSweep {
         let t = Thresholds::from_config(&run.config()).map_err(TaskError::Fatal)?;
         let caps = run.ext().caps();
         let stats = run.points().task_stats();
+        // A name no task ran is a mistake in the file, never a sweep with
+        // "too few caps" (long-run step 2: `CacheSweep(ExpandCold)` named a
+        // sequence the report calls `ExpandCold_200`).
+        if !stats.iter().any(|s| s.name == self.task) {
+            let mut near: Vec<&str> = stats
+                .iter()
+                .map(|s| s.name.as_str())
+                .filter(|n| n.starts_with(&self.task))
+                .collect();
+            near.sort_unstable();
+            near.dedup();
+            return Err(TaskError::Fatal(format!(
+                "CacheSweep({}): no task of that name ran{}",
+                self.task,
+                if near.is_empty() {
+                    String::new()
+                } else {
+                    format!("; names that start with it: {}", near.join(", "))
+                }
+            )));
+        }
         let mut by_round: BTreeMap<usize, (u64, u64)> = BTreeMap::new();
         for s in stats
             .iter()
@@ -595,12 +632,34 @@ impl PerfTask for CacheSweep {
         }
         let k = knee(&points, t.knee_pct);
         let ktext = match &k {
-            Knee::At(c) => format!(
-                "knee at memory.cap {}: the next step cuts faults per operation by less than \
-                 cache.knee.pct {} %; beyond it more cache does not pay back",
-                human(*c),
-                t.knee_pct
-            ),
+            Knee::At(c) => {
+                let later = steps_past_knee(&points, *c, t.knee_pct);
+                if later.is_empty() {
+                    format!(
+                        "knee at memory.cap {}: the next step cuts faults per operation by less \
+                         than cache.knee.pct {} %; beyond it more cache does not pay back",
+                        human(*c),
+                        t.knee_pct
+                    )
+                } else {
+                    format!(
+                        "knee at memory.cap {}: the next step cuts faults per operation by less \
+                         than cache.knee.pct {} %; but more cache pays back again past it: {} \
+                         (the curve is not convex)",
+                        human(*c),
+                        t.knee_pct,
+                        later
+                            .iter()
+                            .map(|(a, b, cut)| format!(
+                                "{} → {} cuts faults per operation by {cut:.1} %",
+                                human(*a),
+                                human(*b)
+                            ))
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    )
+                }
+            }
             Knee::NotReached => format!(
                 "no knee within the sweep: every step cut faults per operation by at least {} %",
                 t.knee_pct

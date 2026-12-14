@@ -74,6 +74,7 @@ SetProp(memory.cap, cap:5%:25%:100%)
 
 { "CapRounds"
     EvictOsCache
+    OpenDatabase
     OpenSession
     { "ColdPass" QueryAll } : 19
     CloseSession
@@ -89,7 +90,7 @@ SetProp(memory.cap, cap:5%:25%:100%)
     NewRound
 } : 3
 
-CacheSweep(ColdPass)
-CacheSweep(WarmPass)
+CacheSweep(ColdPass_19)
+CacheSweep(WarmPass_380)
 RepSumByNameRound
 RepSumByName

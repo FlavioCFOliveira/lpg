@@ -3,7 +3,7 @@
 //! with the rmp #119 cold scan (`b119_db`).
 
 use lpg_bench::Benchmark;
-use lpg_bench::cache::{Counts, Knee, Thresholds, Verdict, diagnose, knee};
+use lpg_bench::cache::{Counts, Knee, Thresholds, Verdict, diagnose, knee, steps_past_knee};
 use lpg_bench::task::Registry;
 
 use crate::support::{self, Scratch, bin};
@@ -107,6 +107,46 @@ fn knee_is_the_smallest_cap_whose_next_step_cuts_little() {
         "no fault: nothing to cut"
     );
     assert_eq!(knee(&[(10, 1.0)], 5.0), Knee::TooFewPoints);
+}
+
+/// A later step that still cuts faults per operation by the threshold or
+/// more is reported with the knee: the text no longer says that more cache
+/// does not pay back (long-run step 2: `engine/cache.alg` ScanWarm went
+/// from 701 faults at 10 % to 0 at 100 % under that sentence).
+#[test]
+fn steps_past_the_knee_that_still_cut_are_reported() {
+    let pts = [(10, 1.0), (20, 0.5), (40, 0.49), (80, 0.1)];
+    assert_eq!(knee(&pts, 5.0), Knee::At(20));
+    let later = steps_past_knee(&pts, 20, 5.0);
+    assert_eq!(later.len(), 1, "{later:?}");
+    assert_eq!((later[0].0, later[0].1), (40, 80));
+    assert!((later[0].2 - 100.0 * 0.39 / 0.49).abs() < 1e-9, "{later:?}");
+    // A convex curve has none.
+    assert!(steps_past_knee(&[(10, 1.0), (20, 0.99), (40, 0.985)], 10, 5.0).is_empty());
+    // A step from zero faults cuts nothing.
+    assert!(steps_past_knee(&[(10, 0.0), (20, 0.0)], 10, 5.0).is_empty());
+}
+
+/// `CacheSweep` of a name no task ran fails the run and names the
+/// reported names that start with it (a sequence repeated N times is
+/// `name_N`); it used to print "fewer than two caps were measured".
+#[test]
+fn cache_sweep_of_a_name_no_task_ran_fails() {
+    let work = Scratch::ram("b192-noname");
+    let text = support::synthetic(1_000, 1_000)
+        + "CreateDatabase\nBulkImport\n{ \"Scan\" ScanLabel(label=N) } : 3\nCacheSweep(Scan)\n";
+    let mut b = Benchmark::from_text(
+        &text,
+        &[],
+        &Registry::builtin(),
+        support::opts_in(1, work.path()),
+    )
+    .unwrap();
+    let e = b.execute().unwrap_err().to_string();
+    assert!(
+        e.contains("CacheSweep(Scan): no task of that name ran") && e.contains("Scan_3"),
+        "{e}"
+    );
 }
 
 /// `CacheSweep` over `memory.cap` 1 %, 10 %, 50 % and 100 % of the

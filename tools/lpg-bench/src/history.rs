@@ -284,7 +284,25 @@ fn base_record(
 ///
 /// A results file without a `run` line, or a malformed line.
 pub fn run_record(lines: &[Value]) -> Result<Value, String> {
-    let p = ProcessResults::from_lines(lines)?;
+    run_record_of(&ProcessResults::from_lines(lines)?, lines)
+}
+
+/// [`run_record`] of the results file at `path`, read one line at a time
+/// so that a long run's file is never held whole in memory (long-run step
+/// 2: reading the 765 MB file of `ldbc-snb/interactive-mix.alg` whole took
+/// the process past its 8 GiB limit, and the completed run was killed).
+///
+/// # Errors
+///
+/// As [`run_record`], and an unreadable file.
+pub fn run_record_from_file(path: &std::path::Path) -> Result<Value, String> {
+    let (p, rest) = ProcessResults::from_file(path)?;
+    run_record_of(&p, &rest)
+}
+
+/// The run record of `p`; `lines` holds at least the `end` line and the
+/// diagnosis lines of the file.
+fn run_record_of(p: &ProcessResults, lines: &[Value]) -> Result<Value, String> {
     let h = &p.header;
     let mut r = base_record(
         "run",
@@ -300,7 +318,7 @@ pub fn run_record(lines: &[Value]) -> Result<Value, String> {
     match end.and_then(|e| e["outcome"].as_str()) {
         Some("completed") => {
             r["outcome"] = json!("completed");
-            let mut tasks = run_tasks(&p);
+            let mut tasks = run_tasks(p);
             let diag = diagnosis(lines);
             merge_diagnosis(&mut tasks, &diag);
             r["tasks"] = tasks;

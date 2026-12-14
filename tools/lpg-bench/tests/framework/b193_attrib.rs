@@ -77,6 +77,31 @@ fn registry(log: &Arc<Log>) -> Registry {
             },
         }) as Box<dyn PerfTask>)
     });
+    // `Sized(share%)`: as `Planted`, with a job of `work.ms` milliseconds
+    // (a by-round property) instead of 200 ms.
+    r.register("Sized", |s: &TaskSpec| {
+        let n = s
+            .params
+            .as_deref()
+            .ok_or("Sized(share%)")?
+            .trim()
+            .parse()
+            .map_err(|e| format!("{e}"))?;
+        Ok(Box::new(Param {
+            n,
+            f: |share, ctx| {
+                let p: u64 = ctx.run.config().get("concurrency", 1).unwrap();
+                let total = ctx.run.config().get("work.ms", 100u64).unwrap() * 1_000_000;
+                spin(total * share / 100);
+                let par = total * (100 - share) / 100 / p;
+                std::thread::scope(|s| {
+                    for _ in 0..p {
+                        s.spawn(|| spin(par));
+                    }
+                });
+            },
+        }) as Box<dyn PerfTask>)
+    });
     add(&mut r, log, "LockWait", |_, _| {
         let m = Arc::new(Mutex::new(0u64));
         let g = m.lock().unwrap();
@@ -141,6 +166,28 @@ fn pure_formulas() {
     assert!(fit_loglog(&[(1.0, 1.0)]).is_none());
 }
 
+/// Process CPU above elapsed × hardware threads is impossible: the CPU
+/// shares are unavailable, never printed as cores used. The figures are
+/// the quick tier's `CloseSession` (long-run step 2): 14 runs of 16 µs in
+/// all against 384 µs of process CPU on 16 threads, printed as "cores
+/// used 23.80" before the fix.
+#[test]
+fn cpu_above_elapsed_times_threads_is_unavailable() {
+    use lpg_bench::attrib::cpu_resolved;
+    let e = cpu_resolved(384, 16_134, Some(16)).unwrap_err();
+    assert!(
+        e.contains("384 µs") && e.contains("16 hardware threads"),
+        "{e}"
+    );
+    assert!(e.contains("{ X > : N"), "{e}");
+    // The bound itself is possible: 16 cores for the whole interval.
+    assert_eq!(cpu_resolved(16, 1_000, Some(16)), Ok(()));
+    assert!(cpu_resolved(17, 1_000, Some(16)).is_err());
+    // Unknown thread count or no CPU: the figure stays as computed.
+    assert_eq!(cpu_resolved(384, 16_134, None), Ok(()));
+    assert_eq!(cpu_resolved(0, 0, Some(16)), Ok(()));
+}
+
 /// A planted 30 % serial section gives Karp–Flatt e within 0.05 of 0.30
 /// over `conc:1:2:4:8`.
 #[test]
@@ -158,6 +205,42 @@ fn planted_serial_section_karp_flatt() {
         println!("p {} e {e:.4}", p["p"]);
         assert!((e - 0.30).abs() <= 0.05, "p {}: e {e}\n{out}", p["p"]);
     }
+}
+
+/// Scaling compares only rounds whose other by-round settings are equal,
+/// and only runs that did not share the process (long-run step 2:
+/// `engine/commit.alg` merged a `tx.size` 1 round into T(1) and printed
+/// S(2) = 16.6). Here round 1 runs a 1 000 ms job at concurrency 1 and
+/// rounds 2-5 a 100 ms job at 1, 2, 4, 8: merged, S(2) would be about
+/// 8.5; held equal, e stays near the planted 0.30. `Sized(31)` runs only
+/// as clones of a parallel sequence, so it has no scaling point.
+#[test]
+fn scaling_holds_the_other_round_settings_equal() {
+    let text = "print.props=false\nlog.step=0\nconcurrency=conc:1:1:2:4:8\n\
+                work.ms=w:1000:100:100:100:100\n\
+                { \"Rounds\" { Sized(30) } : 2 [ \"Par\" { Sized(31) } ] : 2 NewRound } : 5\n";
+    let (_, out, j) = attribution(text);
+    let t = task(&j, "Sized(30)");
+    assert_eq!(
+        t["scaling_settings"],
+        serde_json::json!(["work.ms=100"]),
+        "{out}"
+    );
+    let sc = t["scaling"].as_array().unwrap().clone();
+    assert_eq!(sc.len(), 4, "{out}");
+    for p in sc.iter().filter(|p| p["p"].as_f64().unwrap() > 1.0) {
+        let (c, s) = (p["p"].as_f64().unwrap(), p["speedup"].as_f64().unwrap());
+        let e = p["karp_flatt"].as_f64().unwrap();
+        println!("p {c} S {s:.3} e {e:.4}");
+        assert!(s <= c, "p {c}: S {s} above p\n{out}");
+        assert!((e - 0.30).abs() <= 0.06, "p {c}: e {e}\n{out}");
+    }
+    assert!(
+        out.contains("scaling over the rounds with work.ms=100"),
+        "{out}"
+    );
+    let par = task(&j, "Sized(31)");
+    assert_eq!(par["scaling"], serde_json::json!([]), "{out}");
 }
 
 /// A planted O(n²) task over a size sweep written as named sequences

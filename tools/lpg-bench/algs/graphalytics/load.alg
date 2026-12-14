@@ -33,6 +33,10 @@
 
 graph.source=graphalytics:example-directed
 batch.size=1000
+# TxImport's edge batches (rmp #119: batch= or tx.size): 128, the geometric middle
+# of the 64..=256 range the sprint 9 dataset harness draws per seed
+# (src/test_support/datasets/ldbc_snb_tests.rs:676, graphalytics_tests.rs:122).
+tx.size=128
 memory.cap=1G
 concurrency=k:1:1:2:4:8
 report.metrics=store.spill_bytes,store.size.database,transaction.committed,transaction.rollbacks,page_cache.page_faults,page_cache.evictions

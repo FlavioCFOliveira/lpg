@@ -1589,8 +1589,10 @@ impl PerfTask for SnbValidate {
             let what = format!("validation line {} ({})", line.number, line.ty.code());
             done += 1;
             if matches!(line.ty, OpType::Update(_)) {
-                let r = apply_update(run, &s, &gql, line.ty, &line.op, &what);
-                run.ext().bump_data();
+                let r = {
+                    let _write = run.ext().write_guard();
+                    apply_update(run, &s, &gql, line.ty, &line.op, &what)
+                };
                 r?;
                 *applied.entry(line.ty).or_default() += 1;
                 continue;
@@ -1747,10 +1749,10 @@ impl PerfTask for SnbOp {
         }
         let v0 = run.ext().data_version();
         let (columns, rows) = run_read(run, &s, &gql, self.ty, params)?;
-        let v1 = run.ext().data_version();
+        let stable = run.ext().stable_since(v0);
         let spec = read_spec(self.ty).expect("a translated read, checked at build");
         positions(&spec, &columns).map_err(|e| fatal(format!("WRONG RESULT: {what}: {e}")))?;
-        if v0 == v1 {
+        if stable {
             let ordered = orders_rows(gql.get(&self.ty.code())?);
             let mut d = RowDigest::new(ordered);
             for r in &rows {
@@ -1814,8 +1816,10 @@ impl PerfTask for SnbUpdate {
             .ok_or_else(|| fatal("SnbUpdate: no update prepared"))?;
         let (ty, op) = &stream.events[i];
         let what = format!("update stream event {} ({})", i + 1, ty.code());
-        let r = apply_update(ctx.run, &s, &gql, *ty, op, &what);
-        ctx.run.ext().bump_data();
+        let r = {
+            let _write = ctx.run.ext().write_guard();
+            apply_update(ctx.run, &s, &gql, *ty, op, &what)
+        };
         r?;
         Ok(1)
     }

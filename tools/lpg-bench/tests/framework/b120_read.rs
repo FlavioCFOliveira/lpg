@@ -263,3 +263,38 @@ fn graph_primitives_and_both_shortest_path_forms() {
             .contains("form \"sql\" is not routine or gql")
     );
 }
+
+/// Readers beside writers at a rate (`engine/mixed.alg`'s shape): each
+/// write transaction changes the data version before it starts and after
+/// it ends, so a read is checked only while no write ran or was in flight.
+/// Before the fix a write task bumped the version once, after all the
+/// transactions of its batch: a read between two of those commits keyed
+/// changed data by the old version, and the run failed "changed within
+/// the run" (long-run step 2). 200 one-node transactions per batch make
+/// that window wide.
+#[test]
+fn readers_beside_writers_check_only_unchanged_data() {
+    let work = Scratch::ram("b120-mixed");
+    let text = header(2_000)
+        + "batch.size=200\ntx.size=1\nsource.forever=true\nCreateDatabase\nBulkImport\nOpenSession\n\
+           { \"Mixed\"\n  { \"W\" AddNodes } : * : 5/sec &\n  [ \"R\" { QueryAll } : 2s ] : 2\n}\n\
+           CloseSession\n";
+    let mut b = bench(&text, &work, "C: MATCH (n:N) RETURN count(n) AS c\n");
+    b.execute().unwrap_or_else(|e| panic!("{e}"));
+    let st = b.run_data().points().task_stats();
+    let writes = st
+        .iter()
+        .filter(|s| s.name == "AddNodes" && s.outcome == lpg_bench::stats::Outcome::Ok)
+        .count();
+    let reads = st.iter().filter(|s| s.name == "QueryAll").count();
+    assert!(writes >= 3, "writes {writes}");
+    assert!(reads >= 10, "reads {reads}");
+    // The count grew: checks were keyed by more than one data version.
+    let versions = b
+        .run_data()
+        .checks()
+        .into_keys()
+        .filter(|k| k.starts_with("QueryAll"))
+        .count();
+    assert!(versions >= 2, "check keys {versions}");
+}

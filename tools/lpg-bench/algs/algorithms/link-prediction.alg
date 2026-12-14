@@ -124,7 +124,7 @@ SetProp(memory.cap, cap:16M:64M:256M)
     CloseDatabase
     NewRound
 } : 3
-CacheSweep(cap-105-node-similarity-interests)
+CacheSweep(cap-105-node-similarity-interests_2)
 
 RepSumByNameRound
 RepSumByName
