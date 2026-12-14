@@ -152,6 +152,42 @@ fn delete_items_and_deleted_referents() {
     integrity(&e);
 }
 
+/// rmp #208: an edge whose endpoint node belongs to another graph fails
+/// with G1003 "endpoint node not in current working graph" (ISO/IEC 39075
+/// conditions insert; gql-compat
+/// `condition/g1003/edge-to-a-node-from-another-graph`), in a statement
+/// block and within one statement's `USE`; an endpoint that no graph
+/// holds keeps 50N00 (`Missing::EndpointNode`).
+#[test]
+fn an_endpoint_of_another_graph_fails_with_g1003() {
+    let (_d, e) = db();
+    rows(&e, "CREATE PROPERTY GRAPH a ANY");
+    rows(&e, "CREATE PROPERTY GRAPH b ANY");
+    rows(&e, "USE a INSERT (:P {n: 1})");
+    rows(&e, "USE b INSERT (:P {n: 2})");
+    let text = "USE a MATCH (x:P) RETURN x NEXT USE b MATCH (y:P) INSERT (x)-[:K]->(y)";
+    assert_eq!(error(&e, text).code(), "G1003");
+    // The node of graph `a` as the source, the target, or both.
+    let text = "USE a MATCH (x:P) RETURN x NEXT USE b MATCH (y:P) INSERT (y)-[:K]->(x)";
+    assert_eq!(error(&e, text).code(), "G1003");
+    // The failed statements inserted nothing.
+    assert_eq!(one(&e, "USE b MATCH ()-[k]->() RETURN count(k) AS c"), 0);
+    // A node that no graph holds: still 50N00.
+    let ty = e.token(TokenKind::EdgeType, "K").unwrap();
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+    let n = tx.create_node(&g, &[], &[]).unwrap();
+    let err = tx.create_edge(&g, n, u64::MAX >> 8, ty, &[]).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            crate::storage::error::Error::NotFound(crate::storage::error::Missing::EndpointNode)
+        ),
+        "{err}"
+    );
+    assert_eq!(err.gqlstatus().code(), "50N00");
+}
+
 /// rmp #194 AC 3: a delete is invisible to a snapshot taken before its
 /// commit; a serializable transaction that inserts an edge to a node
 /// deleted after its snapshot fails with 25N11; a node deleter whose

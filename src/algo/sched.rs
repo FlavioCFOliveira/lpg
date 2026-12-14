@@ -596,6 +596,9 @@ pub(crate) fn workers(
     let heap = std::sync::atomic::AtomicU64::new(0);
     #[cfg(not(test))]
     let _ = key;
+    // The workers read pages for the calling statement (TS-08 Reuse
+    // accounting).
+    let statement = crate::storage::counters::statement();
     std::thread::scope(|s| {
         for w in 0..k {
             let body = &body;
@@ -610,6 +613,7 @@ pub(crate) fn workers(
                     std::thread::Builder::new()
                         .name(format!("lpg-algo-{w}"))
                         .spawn_scoped(s, move || {
+                            let _statement = crate::storage::counters::enter_statement(statement);
                             #[cfg(test)]
                             seen.enter();
                             #[cfg(test)]

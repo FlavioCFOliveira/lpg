@@ -130,60 +130,78 @@ fn assert_split(m: &crate::obs::recording::Metrics) {
     );
 }
 
-/// rmp #197 AC 1 and 2: repeated point reads of a working set below the
-/// cap evict nothing, so `evicted_unused` stays 0; a scan of pages worth
-/// four times the cap then evicts every hot page as reused, and every
-/// scanned page it evicts as unused, so `evicted_unused` equals the pages
-/// it loaded beyond what stayed resident, plus at most the pages that
-/// were resident before it and never hit. The split adds up to the
-/// evictions at each step.
-#[test]
-fn evictions_split_into_reused_and_unused() {
-    const CAP: u64 = 2 << 20;
-    let dir = test_dirs().remove(0);
+/// Runs `f` as one statement: under a new statement mark (TS-08 Reuse
+/// accounting). The calling thread must run no statement.
+fn in_statement<R>(f: impl FnOnce() -> R) -> R {
+    assert_eq!(counters::statement(), counters::NO_STATEMENT);
+    let _g = counters::enter_statement(counters::statement_or_new());
+    f()
+}
+
+/// A tuned engine with cap `cap`, the cleaner off, and its sink.
+fn reuse_engine(dir: &Path, cap: u64) -> (Engine, Arc<RecordingSink>) {
     let sink = Arc::new(RecordingSink::default());
     let e = Engine::create_tuned(
-        dir.path(),
+        dir,
         crate::test_support::no_flush(),
-        CAP,
+        cap,
         crate::test_support::OWNER,
         sink.clone(),
         quiet(false),
     )
     .unwrap();
+    (e, sink)
+}
+
+/// The pages of `pages` resident in the pool.
+fn resident_count(e: &Engine, pages: impl Iterator<Item = u64>) -> u64 {
+    pages.filter(|&p| e.pool().resident(p).is_some()).count() as u64
+}
+
+/// rmp #197 AC 1 and 2 (DECISION 1708): repeated point reads of a working
+/// set below the cap, each read its own statement, evict nothing, so
+/// `evicted_unused` stays 0, and are no same-statement re-reads; a scan
+/// of pages worth four times the cap, one statement, then evicts every
+/// hot page as reused (another statement read it), and every scanned
+/// page it evicts as unused, so `evicted_unused` equals the pages it
+/// loaded beyond what stayed resident, plus at most the pages that were
+/// resident before it and never hit. The split adds up to the evictions
+/// at each step.
+#[test]
+fn evictions_split_into_reused_and_unused() {
+    const CAP: u64 = 2 << 20;
+    let dir = test_dirs().remove(0);
+    let (e, sink) = reuse_engine(dir.path(), CAP);
     let hot = write_pages(e.data(), 32);
     let cold = write_pages(e.data(), 4 * CAP / PAGE_BYTES);
     let before = e.data().page_count();
-    let resident_before = (0..hot.start)
-        .filter(|&p| e.pool().resident(p).is_some())
-        .count() as u64;
+    let resident_before = resident_count(&e, 0..hot.start);
     let base = sink.snapshot();
     let mut rng = rand::rngs::ChaCha8Rng::seed_from_u64(197);
     for _ in 0..50 * hot.clone().count() {
         let p = rng.random_range(hot.clone());
-        check(&e.pool().fetch(p).unwrap().read().unwrap(), p);
+        in_statement(|| check(&e.pool().fetch(p).unwrap().read().unwrap(), p));
     }
+    e.pool().publish_metrics();
     let m = sink.snapshot().since(&base);
     assert_eq!(m.counter(EVICTED_UNUSED), 0, "{m}");
     assert_eq!(m.counter(EVICTIONS), 0, "{m}");
+    assert_eq!(m.counter(REREADS_SAME_STATEMENT), 0, "{m}");
     assert_split(&m);
     // The scan.
     let base = sink.snapshot();
-    for p in cold.clone() {
-        drop(e.pool().fetch(p).unwrap());
-    }
+    in_statement(|| {
+        for p in cold.clone() {
+            drop(e.pool().fetch(p).unwrap());
+        }
+    });
+    e.pool().publish_metrics();
     let m = sink.snapshot().since(&base);
     assert_split(&m);
-    let stayed = cold
-        .clone()
-        .filter(|&p| e.pool().resident(p).is_some())
-        .count() as u64;
-    let hot_left = hot
-        .clone()
-        .filter(|&p| e.pool().resident(p).is_some())
-        .count() as u64;
-    let n = cold.clone().count() as u64;
-    let beyond = n - stayed;
+    assert_eq!(m.counter(REREADS_SAME_STATEMENT), 0, "{m}");
+    let stayed = resident_count(&e, cold.clone());
+    let hot_left = resident_count(&e, hot.clone());
+    let beyond = cold.clone().count() as u64 - stayed;
     let unused = m.counter(EVICTED_UNUSED);
     let reused = m.counter(EVICTED_REUSED);
     assert_eq!(hot_left, 0, "the plain scan evicts the hot set");
@@ -197,6 +215,60 @@ fn evictions_split_into_reused_and_unused() {
         "{unused} unused, {beyond} beyond, {resident_before} resident before"
     );
     assert_eq!(e.data().page_count(), before);
+}
+
+/// rmp #197 (DECISION 1708): hits of the statement that loaded a page are
+/// same-statement re-reads, not reuse. One statement reads 32 pages ten
+/// times each: 288 re-reads; a scan worth four times the cap, another
+/// statement, then evicts them as unused, with every scanned page it
+/// evicts, so `evicted_reused` is at most the pages resident before the
+/// test. Outside any statement a second hit is a reuse, as before.
+#[test]
+fn same_statement_rereads_are_not_reuse() {
+    const CAP: u64 = 2 << 20;
+    let dir = test_dirs().remove(0);
+    let (e, sink) = reuse_engine(dir.path(), CAP);
+    let hot = write_pages(e.data(), 32);
+    let cold = write_pages(e.data(), 4 * CAP / PAGE_BYTES);
+    let resident_before = resident_count(&e, 0..hot.start);
+    let base = sink.snapshot();
+    in_statement(|| {
+        for _ in 0..10 {
+            for p in hot.clone() {
+                check(&e.pool().fetch(p).unwrap().read().unwrap(), p);
+            }
+        }
+    });
+    e.pool().publish_metrics();
+    let m = sink.snapshot().since(&base);
+    assert_eq!(m.counter(PAGE_FAULTS), 32, "{m}");
+    assert_eq!(m.counter(REREADS_SAME_STATEMENT), 32 * 9, "{m}");
+    assert_eq!(m.counter(HITS), 32 * 9, "{m}");
+    let base = sink.snapshot();
+    in_statement(|| {
+        for p in cold.clone() {
+            drop(e.pool().fetch(p).unwrap());
+        }
+    });
+    e.pool().publish_metrics();
+    let m = sink.snapshot().since(&base);
+    assert_split(&m);
+    assert_eq!(resident_count(&e, hot.clone()), 0, "{m}");
+    let loaded = hot.clone().chain(cold.clone());
+    let beyond = (hot.clone().count() + cold.clone().count()) as u64 - resident_count(&e, loaded);
+    let (unused, reused) = (m.counter(EVICTED_UNUSED), m.counter(EVICTED_REUSED));
+    assert!(reused <= resident_before, "{m}");
+    assert!(unused >= beyond, "{unused} unused, {beyond} beyond the cap");
+    assert!(unused - beyond <= resident_before, "{m}");
+    // Outside a statement: the second read of a page is a reuse.
+    let p = cold.start;
+    drop(e.pool().fetch(p).unwrap());
+    drop(e.pool().fetch(p).unwrap());
+    let (pinned, _) = e.pool().resident(p).unwrap();
+    let owner = e.pool().frames[pinned.frame as usize]
+        .owner
+        .load(Ordering::Relaxed);
+    assert_eq!(owner, REUSED);
 }
 
 #[test]
@@ -1332,28 +1404,19 @@ fn shuttle_pin_admission_keeps_a_credit_owners_frames() {
     );
 }
 
-/// rmp #197 (PROGRESS 1603, open point): a query's scan of a node tree
-/// larger than the cap. A page the scan reads again after loading it (a
-/// leaf read at a batch boundary, an internal page on each descent) is a
-/// hit, so its eviction counts as reused; this test measures how many of
-/// the scan's evictions that is, against the pages it loaded beyond the
-/// cap, and prints the figures (`--nocapture`) for the task's log. The
-/// split adds up to the evictions.
+/// rmp #197 AC 1 (DECISION 1708): a query's scan of a node tree larger
+/// than the cap. The scan re-reads each page many times after loading it
+/// (a leaf per batch, a node record per row); those hits are
+/// same-statement re-reads, so the pages it loads and evicts count as
+/// unused: `evicted_unused` is close to the pages it loaded beyond the
+/// pool's frames. The figures are printed (`--nocapture`) for the task's
+/// log. The split adds up to the evictions.
 #[test]
 fn a_query_scan_beyond_the_cap_reports_its_evictions() {
     use crate::query::exec::tests::support::rows;
     const CAP: u64 = 4 << 20;
     let dir = test_dirs().remove(0);
-    let sink = Arc::new(RecordingSink::default());
-    let e = Engine::create_tuned(
-        dir.path(),
-        crate::test_support::no_flush(),
-        CAP,
-        crate::test_support::OWNER,
-        sink.clone(),
-        quiet(true),
-    )
-    .unwrap();
+    let (e, sink) = reuse_engine(dir.path(), CAP);
     let pad = "x".repeat(120);
     for chunk in 0..6 {
         rows(
@@ -1375,16 +1438,56 @@ fn a_query_scan_beyond_the_cap_reports_its_evictions() {
     let m = sink.snapshot().since(&base);
     assert_split(&m);
     let (faults, hits) = (m.counter(PAGE_FAULTS), m.counter(HITS));
+    let rereads = m.counter(REREADS_SAME_STATEMENT);
     let (ev, unused, reused) = (
         m.counter(EVICTIONS),
         m.counter(EVICTED_UNUSED),
         m.counter(EVICTED_REUSED),
     );
+    let frames = e.pool().buffer_frames();
+    let beyond = faults.saturating_sub(frames);
     eprintln!(
-        "SCAN cap {CAP} B, frames {}: page faults {faults}, hits {hits}, evictions {ev}, \
-         evicted_unused {unused}, evicted_reused {reused}",
-        e.pool().buffer_frames()
+        "SCAN cap {CAP} B, frames {frames}: page faults {faults}, hits {hits}, \
+         rereads_same_statement {rereads}, evictions {ev}, evicted_unused {unused}, \
+         evicted_reused {reused}, loaded beyond the frames {beyond}"
     );
-    assert!(ev > 0, "the scan evicted nothing: {m}");
-    assert!(unused > 0, "{m}");
+    assert!(beyond > 0 && ev > 0, "the scan stayed within the cap: {m}");
+    // Close: within 10 % of the pages loaded beyond the frames.
+    assert!(
+        unused.abs_diff(beyond) * 10 <= beyond,
+        "{unused} unused, {beyond} loaded beyond the frames: {m}"
+    );
+    // Each page the scan loads is re-read many times by the scan (measured
+    // 2026-12-14: 64 423 re-reads for 541 faults); the other hits are on
+    // pages loaded by the inserts, before the scan, which count as reuse.
+    assert!(rereads <= hits && rereads >= 10 * faults, "{m}");
+}
+
+/// rmp #197 AC 2 (DECISION 1708): repeated reads of a working set below
+/// the cap, one statement each, evict nothing, so `evicted_unused` is 0;
+/// the split adds up to the evictions.
+#[test]
+fn repeated_reads_across_statements_under_the_cap_evict_nothing() {
+    use crate::query::exec::tests::support::rows;
+    let dir = test_dirs().remove(0);
+    let (e, sink) = reuse_engine(dir.path(), 16 << 20);
+    rows(
+        &e,
+        "FOR i IN [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] INSERT (:P {k: i})",
+    );
+    e.checkpoint().unwrap();
+    let base = sink.snapshot();
+    for i in 0..40 {
+        let r = rows(
+            &e,
+            &format!("MATCH (n:P {{k: {}}}) RETURN n.k AS k", i % 10),
+        );
+        assert_eq!(r.len(), 1);
+    }
+    e.pool().publish_metrics();
+    let m = sink.snapshot().since(&base);
+    assert_split(&m);
+    assert!(m.counter(HITS) > 0, "{m}");
+    assert_eq!(m.counter(EVICTIONS), 0, "{m}");
+    assert_eq!(m.counter(EVICTED_UNUSED), 0, "{m}");
 }

@@ -970,9 +970,22 @@ fn write_mode_and_signatures() {
         while let Ok(r) = engine.core().pool.reserve(64 << 10) {
             taken.push(r);
         }
-        // 256 KiB free: the run's 128 KiB chunk fits, 20 × 20 KB of new
-        // records do not, so the write set spills.
-        taken.truncate(taken.len() - 4);
+        // What is left below 64 KiB too, so that the free memory below
+        // does not depend on the pool's fixed charge modulo 64 KiB (rmp #197:
+        // an 8-byte larger frame moved it by 32 KiB and the statement no
+        // longer fitted).
+        let mut rest = Vec::new();
+        while let Ok(r) = engine.core().pool.reserve(1 << 10) {
+            rest.push(r);
+        }
+        // 312 KiB free: the run's 128 KiB chunk fits, 20 × 20 KB of new
+        // records do not, so the write set spills. Measured 2026-12-14: the
+        // statement needs more than 296 KiB (fails at 256 + 40 KiB) and the
+        // commit still fails at 256 + 64 KiB; 312 KiB is inside that window.
+        taken.truncate(taken.len() - 5);
+        for _ in 0..8 {
+            rest.push(engine.core().pool.reserve(1 << 10).unwrap());
+        }
         let t = s.begin(TransactionOptions::default()).await.unwrap();
         let row = drain(
             t.execute("CALL gds.pageRank.write($c)", param("c", w.clone()))
@@ -987,6 +1000,7 @@ fn write_mode_and_signatures() {
         assert_eq!(scored(&s).await, int(0), "the failed commit wrote nothing");
         assert!(acc.peak() <= acc.cap());
         drop(taken);
+        drop(rest);
         let t = s.begin(TransactionOptions::default()).await.unwrap();
         let row = drain(
             t.execute("CALL gds.pageRank.write($c)", param("c", w))

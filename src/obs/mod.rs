@@ -100,14 +100,19 @@ pub mod names {
         /// Counter: frames evicted.
         pub const EVICTIONS: &str = "page_cache.evictions";
         /// Counter: frames evicted whose page served no hit (no request
-        /// counted in [`HITS`]) since it was loaded: pages read for one
-        /// use only, such as by a scan larger than the pool (TS-08 Reuse
-        /// accounting). Each eviction counts in exactly one of this and
-        /// [`EVICTED_REUSED`]. lpg name.
+        /// counted in [`HITS`]) of a statement other than the one that
+        /// loaded it: pages read by one statement only, such as by a scan
+        /// larger than the pool (TS-08 Reuse accounting). Each eviction
+        /// counts in exactly one of this and [`EVICTED_REUSED`]. lpg name.
         pub const EVICTED_UNUSED: &str = "page_cache.evicted_unused";
-        /// Counter: frames evicted whose page served at least one hit since
-        /// it was loaded. lpg name.
+        /// Counter: frames evicted whose page served a hit of a statement
+        /// other than the one that loaded it, or a hit outside any
+        /// statement. lpg name.
         pub const EVICTED_REUSED: &str = "page_cache.evicted_reused";
+        /// Counter: hits served by a page to the statement that loaded it,
+        /// before any other statement's hit (TS-08 Reuse accounting).
+        /// Published with [`HITS`]. lpg name.
+        pub const REREADS_SAME_STATEMENT: &str = "page_cache.rereads_same_statement";
         /// Counter: dirty pages written to storage.
         pub const FLUSHES: &str = "page_cache.flushes";
         /// Gauge: bytes reserved from the database's memory accountant, by
@@ -259,6 +264,7 @@ mod tests {
             cache::EVICTIONS,
             cache::EVICTED_UNUSED,
             cache::EVICTED_REUSED,
+            cache::REREADS_SAME_STATEMENT,
             cache::FLUSHES,
             cache::ACCOUNTED_BYTES,
             store_size::FULL,

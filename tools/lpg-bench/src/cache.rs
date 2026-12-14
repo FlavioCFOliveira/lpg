@@ -16,6 +16,11 @@
 //! | Evictions per fault | `evictions / page_faults` |
 //! | Dirty flushes per eviction | `flushes / evictions` |
 //! | Unused-eviction share (invalidation signal) | `evicted_unused / evictions` (rmp #197) |
+//! | Same-statement re-read share | `rereads_same_statement / hits` (rmp #197) |
+//!
+//! A page counts as reused only when a statement other than the one that
+//! loaded it hits it (lpg TS-08 Reuse accounting, DECISION 1708 on rmp
+//! #197); a statement's own re-reads count in `rereads_same_statement`.
 //!
 //! **Verdict** (DECISION 1571 on rmp #113), first rule that holds, in this
 //! precedence:
@@ -61,10 +66,13 @@ pub mod names {
     pub const FAULTS: &str = "page_cache.page_faults";
     /// Evictions.
     pub const EVICTIONS: &str = "page_cache.evictions";
-    /// Evictions of pages that served no hit since they were loaded.
+    /// Evictions of pages that served no hit of another statement since
+    /// they were loaded.
     pub const EVICTED_UNUSED: &str = "page_cache.evicted_unused";
-    /// Evictions of pages that served a hit.
+    /// Evictions of pages that served a hit of another statement.
     pub const EVICTED_REUSED: &str = "page_cache.evicted_reused";
+    /// Hits served to the statement that loaded the page.
+    pub const REREADS_SAME_STATEMENT: &str = "page_cache.rereads_same_statement";
     /// Dirty pages written.
     pub const FLUSHES: &str = "page_cache.flushes";
 }
@@ -417,6 +425,11 @@ pub fn section(run: &crate::run::PerfRunData) -> (String, serde_json::Value) {
             None => "n/a (lpg emitted page_cache.evictions without the reuse counters)".into(),
         });
         let flush = c.as_ref().map(|c| f3(ratio(c.flushes, c.evictions)));
+        // Read beside `Counts`, whose fields other code builds literally.
+        let rereads = counter(&s.resources.metrics, names::REREADS_SAME_STATEMENT);
+        let reread_share = c
+            .as_ref()
+            .and_then(|c| rereads.and_then(|r| ratio(r, c.hits)));
         let os = c.as_ref().map(|c| f3(os_hit_ratio(c)));
         let verdict = match &d.verdict {
             Ok(v) => format!("{} [rule: {}]", v.name(), d.rule),
@@ -425,11 +438,12 @@ pub fn section(run: &crate::run::PerfRunData) -> (String, serde_json::Value) {
         let _ = writeln!(
             out,
             "  {name}: {verdict}\n    {}; OS-cache hit ratio {}; flushes/eviction {}; unused \
-             evictions {}{}",
+             evictions {}; same-statement re-reads/hit {}{}",
             d.figures,
             os.clone().unwrap_or_else(|| "n/a".into()),
             flush.clone().unwrap_or_else(|| "n/a".into()),
             unused.clone().unwrap_or_else(|| "n/a".into()),
+            f3(reread_share),
             if s.shared {
                 " (shared with concurrent tasks)"
             } else {
@@ -447,6 +461,7 @@ pub fn section(run: &crate::run::PerfRunData) -> (String, serde_json::Value) {
             "evictions_per_fault": c.as_ref().and_then(|c| ratio(c.evictions, c.faults)),
             "flushes_per_eviction": c.as_ref().and_then(|c| ratio(c.flushes, c.evictions)),
             "unused_eviction_share": c.as_ref().and_then(|c| c.evicted_unused.and_then(|u| ratio(u, c.evictions))),
+            "rereads_same_statement_share": reread_share,
             "shared": s.shared,
         }));
     }

@@ -562,14 +562,39 @@ impl Transaction {
         ))
     }
 
+    /// Whether a graph other than `g` that the snapshot sees holds node
+    /// `id`, with this transaction's writes. Element identifiers are
+    /// engine-wide (one allocator, `ids.element`), so such a node belongs
+    /// to that graph only. Called only when an edge insertion has already
+    /// failed, so the insert path pays nothing for it; it takes no lock,
+    /// because the statement fails either way.
+    ///
+    /// # Errors
+    ///
+    /// Errors of [`Transaction::graph_ids`], [`Transaction::graph`] and
+    /// [`Transaction::get_locked`].
+    fn node_elsewhere(&mut self, g: &Graph, id: u64) -> Result<bool> {
+        for other in self.graph_ids()? {
+            if other == g.id {
+                continue;
+            }
+            let h = self.graph(other)?;
+            if self.get_locked(h.nodes, &element_key(id))?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Creates an edge of type `ty` from `src` to `dst` in `g`, with
     /// `props`, and returns its identifier.
     ///
     /// # Errors
     ///
     /// [`Error::EndpointDeleted`] (G1002) for an endpoint this transaction
-    /// deleted; [`Error::NotFound`] for another endpoint the snapshot does
-    /// not see; [`Error::Serialization`] for an endpoint deleted after the snapshot;
+    /// deleted; [`Error::EndpointElsewhere`] (G1003) for an endpoint that
+    /// another graph holds; [`Error::NotFound`] for another endpoint the
+    /// snapshot does not see; [`Error::Serialization`] for an endpoint deleted after the snapshot;
     /// [`Error::InvalidArgument`] for an edge type that is not an
     /// edge-type token; as [`Transaction::create_node`].
     pub(crate) fn create_edge(
@@ -594,6 +619,8 @@ impl Transaction {
             if self.get_locked(g.nodes, &element_key(n))?.is_none() {
                 return Err(if self.deleted_here(g, true, n)? {
                     Error::EndpointDeleted
+                } else if self.node_elsewhere(g, n)? {
+                    Error::EndpointElsewhere
                 } else {
                     Error::NotFound(Missing::EndpointNode)
                 });

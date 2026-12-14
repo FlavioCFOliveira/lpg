@@ -88,6 +88,7 @@ use crate::catalog::{Definition, Kind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::ast::EndTransaction;
+use crate::storage::counters;
 use crate::storage::error::Error as StorageError;
 use crate::storage::graph::Graph;
 use crate::storage::memory::Reservation;
@@ -1011,6 +1012,9 @@ pub(crate) struct Cursor {
     catalog: bool,
     control: Control,
     done: bool,
+    /// The statement's identifier, the thread's statement mark while it
+    /// runs (TS-08 Reuse accounting).
+    statement: u64,
 }
 
 impl std::fmt::Debug for Cursor {
@@ -1114,6 +1118,7 @@ impl Cursor {
             self.done = true;
             return Err(fail(tx, e));
         }
+        let _statement = counters::enter_statement(self.statement);
         let mut cx = Cx {
             tx,
             st: &mut self.st,
@@ -1280,6 +1285,8 @@ fn start(
     params: &Params,
     profiling: bool,
 ) -> Result<Cursor, Error> {
+    let statement = counters::statement_or_new();
+    let _statement = counters::enter_statement(statement);
     let p = prepare(text, tx, session, params)?;
     start_prepared(p, tx, session, profiling)
 }
@@ -1300,7 +1307,8 @@ fn asserting_ops(_: &Transaction) -> bool {
     false
 }
 
-/// The cursor of the prepared statement `p`.
+/// The cursor of the prepared statement `p`, with the thread's statement
+/// mark as its identifier, or a new one outside a statement.
 fn start_prepared(
     p: Prepared,
     tx: &mut Transaction,
@@ -1351,6 +1359,7 @@ fn start_prepared(
         catalog: p.catalog,
         control: p.control,
         done: false,
+        statement: counters::statement_or_new(),
     })
 }
 

@@ -58,3 +58,59 @@ pub(crate) fn hit() {
 pub(crate) fn miss() {
     bump(|c| c.misses += 1);
 }
+
+/// The statement of no statement: reads outside a statement (bulk loads,
+/// commits, the integrity check, direct storage calls).
+pub(crate) const NO_STATEMENT: u64 = 0;
+
+/// The next statement identifier. `std` directly, not `crate::sync`: an
+/// identifier generator is not a protocol a model checker explores, and a
+/// `static` needs a `const` constructor.
+static NEXT_STATEMENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(not(loom))]
+thread_local! {
+    static STATEMENT: Cell<u64> = const { Cell::new(NO_STATEMENT) };
+}
+#[cfg(loom)]
+thread_local! {
+    static STATEMENT: Cell<u64> = Cell::new(NO_STATEMENT);
+}
+
+/// The statement the current thread runs, or [`NO_STATEMENT`] (TS-08
+/// Reuse accounting, rmp #197).
+pub(crate) fn statement() -> u64 {
+    STATEMENT.with(Cell::get)
+}
+
+/// The statement the current thread runs, or a new identifier if it runs
+/// none: a statement run by another statement (a procedure's) is part of
+/// its caller.
+pub(crate) fn statement_or_new() -> u64 {
+    match statement() {
+        NO_STATEMENT => NEXT_STATEMENT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        s => s,
+    }
+}
+
+/// Marks the current thread as running statement `id` until the returned
+/// guard drops, which restores the previous mark. A statement runs on one
+/// thread at a time (NFR-PERF-007), but its batches may run on different
+/// threads, so the mark is set around each batch.
+#[must_use = "the mark lasts as long as the guard"]
+pub(crate) fn enter_statement(id: u64) -> StatementGuard {
+    StatementGuard {
+        previous: STATEMENT.with(|c| c.replace(id)),
+    }
+}
+
+/// The guard of [`enter_statement`].
+pub(crate) struct StatementGuard {
+    previous: u64,
+}
+
+impl Drop for StatementGuard {
+    fn drop(&mut self) {
+        STATEMENT.with(|c| c.set(self.previous));
+    }
+}

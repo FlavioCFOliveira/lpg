@@ -72,25 +72,36 @@
 //!   `src/backend/storage/buffer/bufmgr.c:2711-2727, 4252`) and fails a
 //!   backend that finds no unpinned buffer (`freelist.c:265-276`).
 //!
-//! - **Reuse accounting** (rmp #197). Each frame has a reuse flag, cleared
-//!   when a page is mapped into it (a miss's load or a new page's
-//!   creation) and set by the first hit on the page afterwards: a request
-//!   served from the pool and counted in `page_cache.hits`, a ring hit
-//!   included. The integrity check's, the undo's and the checkpoint's pins
-//!   count no hit and set nothing. Each eviction counts in
-//!   `page_cache.evicted_reused` if the flag is set and in
-//!   `page_cache.evicted_unused` otherwise, so the two add up to
-//!   `page_cache.evictions`; the unused count is the pages read and
-//!   dropped without a second use (scan pollution). The flag is separate
-//!   from the usage count, which the sweep and the cleaner lower, so a
-//!   victim's usage count, always 0, cannot tell; PostgreSQL's
-//!   `usage_count` is likewise lowered by the sweep (R-PG @ `71e406c`
-//!   `src/backend/storage/buffer/bufmgr.c:3339-3353`), and its
+//! - **Reuse accounting** (rmp #197). Each frame records the statement
+//!   that mapped its page (a miss's load or a new page's creation), from
+//!   the thread's statement mark ([`counters::statement`]; 0 outside any
+//!   statement). A hit is a request served from the pool and counted in
+//!   `page_cache.hits`, a ring hit included. A hit of that same statement
+//!   counts in `page_cache.rereads_same_statement`; a hit of any other
+//!   statement, or outside a statement, marks the page reused, for good
+//!   until it is evicted. The integrity check's, the undo's and the
+//!   checkpoint's pins count no hit and change nothing. Each eviction
+//!   counts in `page_cache.evicted_reused` if the page is marked reused
+//!   and in `page_cache.evicted_unused` otherwise, so the two add up to
+//!   `page_cache.evictions`; the unused count is the pages that no later
+//!   statement read before they were dropped (scan pollution), however
+//!   often their own statement re-read them: a query scan re-reads each
+//!   page many times (a leaf per batch, a node record per row), which the
+//!   first definition, any second hit, counted as reuse (FINDING 1687).
+//!   The boundary is the statement because a reader's own re-reads are
+//!   not a reuse in the references: Linux marks a folio accessed only
+//!   once when one read stream reads it several times (`mm/filemap.c`
+//!   `filemap_read`, `pos_same_folio`, studied only, GPL), and
+//!   PostgreSQL's ring keeps a bulk reader's own pins at usage 1, so
+//!   only another backend's pin makes a ring buffer "touched by someone
+//!   else" (R-PG @ `71e406c` `bufmgr.c:3339-3353`, `freelist.c:660-666`).
+//!   A cursor boundary would be finer than the statement but split one
+//!   statement's per-row point reads into separate readers. The owner is
+//!   separate from the usage count, which the sweep and the cleaner
+//!   lower, so a victim's usage count, always 0, cannot tell; PostgreSQL's
 //!   `pg_stat_io` splits evictions only by origin (`IOOP_EVICT`,
-//!   `IOOP_REUSE`, `bufmgr.c:2648-2665`). The definition is that of
-//!   Linux's file LRU, where a page faulted in and reclaimed before a
-//!   second access was used once (`mm/workingset.c` "Double CLOCK
-//!   lists", studied only); refault distances are not tracked.
+//!   `IOOP_REUSE`, `bufmgr.c:2648-2665`). Refault distances
+//!   (`mm/workingset.c`) are not tracked.
 //!
 //! Hit and miss counts are kept per shard and sent to the metrics sink by
 //! [`Pool::publish_metrics`], which every checkpoint calls, so a hit makes
@@ -104,13 +115,14 @@ use crate::sync::{
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+use super::counters;
 use super::datafile::Datafile;
 use super::error::{Error, Health, Result};
 use super::memory::{MemoryAccountant, Reservation};
 use super::page::{self, PAGE_BYTES, PAGE_SIZE};
 use crate::obs::MetricsSink;
 use crate::obs::names::cache::{
-    EVICTED_REUSED, EVICTED_UNUSED, EVICTIONS, FLUSHES, HITS, PAGE_FAULTS,
+    EVICTED_REUSED, EVICTED_UNUSED, EVICTIONS, FLUSHES, HITS, PAGE_FAULTS, REREADS_SAME_STATEMENT,
 };
 
 /// Page-table shards; PostgreSQL uses 128 buffer-mapping partitions
@@ -148,6 +160,10 @@ pub(crate) const CLEANER_PERIOD: std::time::Duration = std::time::Duration::from
 
 /// Page number of a frame that holds no page.
 const NO_PAGE: u64 = u64::MAX;
+
+/// [`Frame::owner`] of a page that served a hit of a statement other than
+/// the one that mapped it. No statement has this identifier.
+const REUSED: u64 = u64::MAX;
 
 /// Pins the pool's own threads take outside admission while a frame
 /// credit is set (module documentation, Admission), one at a time each:
@@ -240,12 +256,13 @@ struct Frame {
     /// Set by a writer under the write latch; cleared by eviction under the
     /// read latch after the page is written.
     dirty: AtomicBool,
-    /// Whether the page served a hit since it was mapped (module
-    /// documentation, Reuse accounting). Cleared when a page is mapped,
-    /// under the shard's write latch while only the mapping thread pins the
-    /// frame; set by a hit while it pins the frame; read by eviction after
-    /// it sees its own pin as the only one.
-    reused: AtomicBool,
+    /// The statement that mapped the page ([`counters::statement`]), or
+    /// [`REUSED`] once a hit of another statement served it (module
+    /// documentation, Reuse accounting). Set when a page is mapped, under
+    /// the shard's write latch while only the mapping thread pins the
+    /// frame; changed to [`REUSED`] by a hit while it pins the frame; read
+    /// by eviction after it sees its own pin as the only one.
+    owner: AtomicU64,
 }
 
 impl Frame {
@@ -256,7 +273,7 @@ impl Frame {
             pins: AtomicU32::new(EMPTY),
             usage: AtomicU32::new(0),
             dirty: AtomicBool::new(false),
-            reused: AtomicBool::new(false),
+            owner: AtomicU64::new(counters::NO_STATEMENT),
         }
     }
 
@@ -273,6 +290,9 @@ struct Shard {
     map: RwLock<PageMap>,
     hits: AtomicU64,
     misses: AtomicU64,
+    /// Hits by the statement that mapped the page, before any other
+    /// statement's hit (`page_cache.rereads_same_statement`).
+    rereads: AtomicU64,
 }
 
 /// Frames with a page buffer, and the slots without one.
@@ -659,8 +679,8 @@ pub(crate) struct Pool {
     health: Arc<Health>,
     durable_lsn: Arc<AtomicU64>,
     sink: Arc<dyn MetricsSink>,
-    /// Hits and misses already sent to the sink.
-    published: Mutex<(u64, u64)>,
+    /// Hits, misses and same-statement re-reads already sent to the sink.
+    published: Mutex<(u64, u64, u64)>,
     /// Tests only: runs in [`Pool::write_new_page`] after the data-file
     /// write, with the frame's exclusive latch held.
     #[cfg(test)]
@@ -778,6 +798,7 @@ impl Pool {
                 )),
                 hits: AtomicU64::new(0),
                 misses: AtomicU64::new(0),
+                rereads: AtomicU64::new(0),
             })
             .collect();
         let frames: Box<[Frame]> = (0..slots).map(|_| Frame::empty()).collect();
@@ -803,7 +824,7 @@ impl Pool {
             health,
             durable_lsn,
             sink,
-            published: Mutex::new((0, 0)),
+            published: Mutex::new((0, 0, 0)),
             #[cfg(test)]
             after_direct_write: Mutex::new(None),
             #[cfg(test)]
@@ -871,7 +892,7 @@ impl Pool {
         let ticket = self.ticket()?;
         let shard = self.shard(page_no);
         if let Some(frame) = self.pin_mapped_as(&read_map(shard), page_no, ring.is_none()) {
-            self.mark_reused(frame);
+            self.mark_hit(shard, frame);
             shard.hits.fetch_add(1, Ordering::Relaxed);
             super::counters::hit();
             return Ok(PinnedPage {
@@ -993,16 +1014,28 @@ impl Pool {
         Some(frame)
     }
 
-    /// Marks the page of pinned frame `frame` as having served a hit (module
-    /// documentation, Reuse accounting). One relaxed load on the frame the
-    /// hit has just pinned, and a store only on the page's first hit, so a
-    /// hit takes no lock and allocates nothing. Relaxed suffices: the store
-    /// happens before the hit's unpin (Release), which eviction's pin
-    /// (Acquire) follows before it reads the flag.
-    fn mark_reused(&self, frame: u32) {
+    /// Accounts a hit on the page of pinned frame `frame` of `shard`
+    /// (module documentation, Reuse accounting): a hit of the statement
+    /// that mapped the page counts in the shard's same-statement re-reads;
+    /// any other hit marks the page [`REUSED`]. One read of the thread's
+    /// statement mark and one relaxed load on the frame the hit has just
+    /// pinned; then a relaxed add, or a store on the page's first reuse:
+    /// a hit takes no lock and allocates nothing. Relaxed suffices: the
+    /// owner was set under the shard latch this hit pinned through, and the
+    /// store happens before the hit's unpin (Release), which eviction's pin
+    /// (Acquire) follows before it reads the owner. Only [`REUSED`] is
+    /// stored here, so racing hits cannot undo a reuse.
+    fn mark_hit(&self, shard: &Shard, frame: u32) {
         let f = &self.frames[frame as usize];
-        if !f.reused.load(Ordering::Relaxed) {
-            f.reused.store(true, Ordering::Relaxed);
+        let owner = f.owner.load(Ordering::Relaxed);
+        if owner == REUSED {
+            return;
+        }
+        let statement = counters::statement();
+        if statement != counters::NO_STATEMENT && owner == statement {
+            shard.rereads.fetch_add(1, Ordering::Relaxed);
+        } else {
+            f.owner.store(REUSED, Ordering::Relaxed);
         }
     }
 
@@ -1033,7 +1066,7 @@ impl Pool {
                 drop(map);
                 drop(buf);
                 f.unpin();
-                self.mark_reused(other);
+                self.mark_hit(shard, other);
                 shard.hits.fetch_add(1, Ordering::Relaxed);
                 super::counters::hit();
                 return Ok(PinnedPage {
@@ -1045,7 +1078,7 @@ impl Pool {
             map.insert(page_no, frame);
             f.page.store(page_no, Ordering::Relaxed);
             f.usage.store(u32::from(!bulk), Ordering::Relaxed);
-            f.reused.store(false, Ordering::Relaxed);
+            f.owner.store(counters::statement(), Ordering::Relaxed);
         }
         shard.misses.fetch_add(1, Ordering::Relaxed);
         super::counters::miss();
@@ -1113,7 +1146,7 @@ impl Pool {
                     map.insert(page_no, frame);
                     f.page.store(page_no, Ordering::Relaxed);
                     f.usage.store(1, Ordering::Relaxed);
-                    f.reused.store(false, Ordering::Relaxed);
+                    f.owner.store(counters::statement(), Ordering::Relaxed);
                     PinnedPage {
                         pool: self,
                         frame,
@@ -1710,7 +1743,7 @@ impl Pool {
         f.page.store(NO_PAGE, Ordering::Relaxed);
         drop(map);
         self.sink.counter(EVICTIONS, 1);
-        let reused = f.reused.load(Ordering::Relaxed);
+        let reused = f.owner.load(Ordering::Relaxed) == REUSED;
         self.sink.counter(
             if reused {
                 EVICTED_REUSED
@@ -1872,14 +1905,15 @@ impl Pool {
         Ok(true)
     }
 
-    /// Sends the hits and misses counted since the last call to the metrics
-    /// sink. The accounted bytes are published by the accountant on every
+    /// Sends the hits, misses and same-statement re-reads counted since the
+    /// last call to the metrics sink. The accounted bytes are published by the accountant on every
     /// change ([`MemoryAccountant`]).
     pub(crate) fn publish_metrics(&self) {
-        let (hits, misses) = self.shards.iter().fold((0, 0), |(h, m), s| {
+        let (hits, misses, rereads) = self.shards.iter().fold((0, 0, 0), |(h, m, r), s| {
             (
                 h + s.hits.load(Ordering::Relaxed),
                 m + s.misses.load(Ordering::Relaxed),
+                r + s.rereads.load(Ordering::Relaxed),
             )
         });
         let mut published = self
@@ -1888,7 +1922,9 @@ impl Pool {
             .unwrap_or_else(PoisonError::into_inner);
         self.sink.counter(HITS, hits - published.0);
         self.sink.counter(PAGE_FAULTS, misses - published.1);
-        *published = (hits, misses);
+        self.sink
+            .counter(REREADS_SAME_STATEMENT, rereads - published.2);
+        *published = (hits, misses, rereads);
     }
 
     /// Tests only: the page reads through [`Pool::fetch`] so far, hits and

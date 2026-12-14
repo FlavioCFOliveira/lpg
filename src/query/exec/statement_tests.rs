@@ -237,6 +237,25 @@ fn next_hands_on_the_result_table() {
         ),
         vec![vec![int(7)]]
     );
+    // A catalog-modifying statement in a block: 42000 without a cause
+    // (opengql/tck `Create1.feature` [9]; DECISION 1707 on rmp #203),
+    // before or after `NEXT`, and nothing is created.
+    for text in [
+        "CREATE SCHEMA /foo NEXT CREATE SCHEMA /fee",
+        "CREATE PROPERTY GRAPH g2 ANY NEXT MATCH (n) RETURN n",
+        "MATCH (n:L) RETURN n NEXT CREATE SCHEMA /fee",
+    ] {
+        let err = error(&e, text);
+        assert_eq!(err.code(), "42000", "{text}: {err}");
+        assert!(err.cause().is_none(), "{text}: {err}");
+    }
+    let mut tx = e.begin(crate::tx::Isolation::Serializable).unwrap();
+    for name in ["foo", "fee", "g2"] {
+        assert!(
+            tx.lookup(crate::catalog::ROOT, name).unwrap().is_none(),
+            "{name}"
+        );
+    }
 }
 
 /// rmp #204 AC 1: `LET` defines each variable in order, later statements

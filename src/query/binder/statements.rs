@@ -142,10 +142,10 @@ impl Binder<'_> {
     /// a catalog-modifying statement (TS-19 Ambiguities), is bound as a
     /// procedure call whose result is the columns it yields when
     /// `lone_call` holds (the top-level statement and every statement after
-    /// `NEXT`). Any other catalog-modifying statement fails: inside a
-    /// nested procedure with 42000; in a block with `NEXT` with "not
-    /// supported", because catalog statements bind to their own body
-    /// ([`crate::query::bound::Body::Catalog`]).
+    /// `NEXT`). Any other catalog-modifying statement fails with 42000,
+    /// inside a nested procedure or in a block with `NEXT`: opengql/tck
+    /// `Create1.feature` [9] expects 42000 for `CREATE SCHEMA /foo NEXT
+    /// CREATE SCHEMA /fee` (DECISION 1707 on rmp #203).
     fn bind_block_statement(
         &mut self,
         Spanned(st, span): &Spanned<ast::Statement>,
@@ -175,14 +175,9 @@ impl Binder<'_> {
             ast::Statement::Catalog(_) if nested => Err(rule(
                 "a catalog-modifying statement inside a nested query or data-modifying procedure",
             )),
-            ast::Statement::Catalog(_) => Err(Error::new(
-                codes::C42001,
-                "a catalog-modifying statement in a statement block with NEXT is not supported",
-            )
-            .caused_by(Error::new(
-                codes::C51N26,
-                "a catalog-modifying statement before or after NEXT is not supported in this version",
-            ))),
+            ast::Statement::Catalog(_) => Err(rule(
+                "a catalog-modifying statement in a statement block with NEXT",
+            )),
         })
     }
 
