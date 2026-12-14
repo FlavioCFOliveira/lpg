@@ -54,7 +54,8 @@ pub struct Resources {
     pub cpu: Measure<Rusage>,
     /// Heap change.
     pub alloc: Measure<AllocDelta>,
-    /// `VmRSS` and `VmHWM` at the end (summed over aggregated runs).
+    /// `VmRSS` at the end and the peak resident set size of the run
+    /// ([`procfs::peak_close`]), summed over aggregated runs.
     pub memory: Measure<Memory>,
     /// `/proc/self/io` change.
     pub io: Measure<Io>,
@@ -161,6 +162,7 @@ pub struct Start {
     cpu: Measure<Rusage>,
     io: Measure<Io>,
     alloc: AllocStart,
+    peak: procfs::PeakWindow,
     /// `CLOCK_MONOTONIC` at the start, ns.
     pub t0: u64,
 }
@@ -217,6 +219,7 @@ impl Probes {
     #[must_use]
     pub fn start(&self) -> Start {
         let threads = self.threads.then(procfs::threads);
+        let peak = procfs::peak_open();
         let metrics = self.metrics.snapshot(true);
         let storage = self.storage.snapshot();
         let hw = self.read_hw();
@@ -232,6 +235,7 @@ impl Probes {
             cpu,
             io,
             alloc,
+            peak,
             t0,
         }
     }
@@ -257,7 +261,7 @@ impl Probes {
         let storage = self.storage.snapshot();
         before_metrics();
         let metrics = self.metrics.snapshot(true);
-        let memory = procfs::memory();
+        let memory = procfs::peak_close(s.peak);
         let threads = match (s.threads, self.threads.then(procfs::threads)) {
             (Some(Ok(b)), Some(Ok(a))) => procfs::thread_delta(&b, &a),
             _ => Vec::new(),

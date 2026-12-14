@@ -30,7 +30,7 @@ use std::collections::HashMap;
 use std::io::{self, Write};
 
 use super::invalid_input;
-use super::model::{EdgeIn, Invalid, NodeIn, Pos, Sink, Source};
+use super::model::{EdgeIn, Invalid, NodeIn, Pos, Sink, Source, give};
 use crate::catalog::{Kind, TokenKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -686,7 +686,7 @@ impl Source for GraphSource<'_, '_> {
                     }),
                     None => Err(malformed(&d.name, pos, Some(&id))),
                 };
-                f(item)?;
+                give(f, item)?;
             }
             Ok(())
         })
@@ -722,7 +722,7 @@ impl Source for GraphSource<'_, '_> {
                     }),
                     _ => Err(malformed(&d.name, pos, Some(&id))),
                 };
-                f(item)?;
+                give(f, item)?;
             }
             Ok(())
         })

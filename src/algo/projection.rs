@@ -45,7 +45,10 @@
 //!   of commit `57c9f23` is kept, under test only, as the oracle every
 //!   disk array must equal ([`ram`]).
 //! * **Workers** (rmp #219). The scans read the caller's transaction on
-//!   the statement's thread. With a `concurrency` above 1, each of the four
+//!   the statement's thread: a transaction is used by one thread
+//!   (`TxCursor` holds `&mut Transaction`). With a `concurrency` above 1,
+//!   the node records are decoded and filtered on the workers
+//!   ([`scan_map`]), and each of the four
 //!   sorts sorts its runs in parts on that many threads
 //!   ([`crate::storage::sort::Sorter::set_workers`]; every key ends with a
 //!   unique sequence number, position or side), and each sorted stream is
@@ -396,6 +399,85 @@ fn corrupt(what: &str) -> Error {
     crate::query::expr::internal(what)
 }
 
+/// Bytes of a scan chunk past which it ends, beside [`SCAN_CHUNK`]
+/// entries: a chunk's buffer is allocated at this size once, and grows
+/// only for an entry that does not fit, by that entry; a chunk handed to
+/// a worker is charged this much ([`scan_map`]).
+const SCAN_BYTES: usize = 128 << 10;
+
+/// One chunk of a scan: its entries' keys and values back to back, and
+/// where each entry's key and value end. PERF: one buffer per chunk, not
+/// two allocations per entry (rmp #219 profile: the copies were 12 % of
+/// the statement's thread on Portal co-award).
+#[derive(Default)]
+struct Chunk {
+    buf: Vec<u8>,
+    ends: Vec<(usize, usize)>,
+}
+
+impl Chunk {
+    fn entries(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
+        let mut at = 0;
+        self.ends.iter().map(move |&(k, v)| {
+            let e = (&self.buf[at..k], &self.buf[k..v]);
+            at = v;
+            e
+        })
+    }
+}
+
+/// Reads the chunk of `tree` from `lo` into `chunk`: at most
+/// [`SCAN_CHUNK`] entries, ending after the entry that reaches
+/// [`SCAN_BYTES`] bytes. Returns the key to resume from, `None` at the end of the tree:
+/// the read of the entries is the one of [`Transaction::scan_chunk_in`]
+/// with the same last entry, whose resume key is the last key followed by
+/// a zero byte.
+///
+/// [`Transaction::scan_chunk_in`]: crate::tx::Transaction::scan_chunk_in
+fn read_chunk(
+    mem: &mut Mem<'_>,
+    tree: crate::storage::btree::Tree,
+    lo: &[u8],
+    chunk: &mut Chunk,
+) -> Result<Option<Vec<u8>>, Error> {
+    mem.check_now()?;
+    chunk.buf.clear();
+    chunk.ends.clear();
+    if chunk.buf.capacity() < SCAN_BYTES {
+        chunk.buf.reserve_exact(SCAN_BYTES);
+        chunk.ends.reserve_exact(SCAN_CHUNK);
+    }
+    let mut full = false;
+    let next = mem.tx.scan_chunk_in(
+        crate::tx::cursor::ScanMode::Bulk,
+        tree,
+        lo,
+        None,
+        SCAN_CHUNK,
+        |k, v| {
+            let need = k.len() + v.len();
+            if chunk.buf.capacity() - chunk.buf.len() < need {
+                chunk.buf.reserve_exact(need);
+            }
+            chunk.buf.extend_from_slice(k);
+            let kend = chunk.buf.len();
+            chunk.buf.extend_from_slice(v);
+            chunk.ends.push((kend, chunk.buf.len()));
+            full = chunk.buf.len() >= SCAN_BYTES;
+            !full
+        },
+    )?;
+    if full {
+        let (&(kend, _), at) = (chunk.ends.last().expect("an entry"), chunk.ends.len());
+        let start = if at > 1 { chunk.ends[at - 2].1 } else { 0 };
+        let mut r = Vec::with_capacity(kend - start + 1);
+        r.extend_from_slice(&chunk.buf[start..kend]);
+        r.push(0);
+        return Ok(Some(r));
+    }
+    Ok(next)
+}
+
 /// Every entry of `tree` (`g`'s node, edge or adjacency tree), one chunk
 /// at a time, through `f`; the statement's status is checked per chunk.
 fn scan(
@@ -404,22 +486,10 @@ fn scan(
     mut f: impl FnMut(&mut Mem<'_>, &[u8], &[u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut lo: Vec<u8> = Vec::new();
-    let mut chunk: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(SCAN_CHUNK);
+    let mut chunk = Chunk::default();
     loop {
-        mem.check_now()?;
-        chunk.clear();
-        let next = mem.tx.scan_chunk_in(
-            crate::tx::cursor::ScanMode::Bulk,
-            tree,
-            &lo,
-            None,
-            SCAN_CHUNK,
-            |k, v| {
-                chunk.push((k.to_vec(), v.to_vec()));
-                true
-            },
-        )?;
-        for (k, v) in &chunk {
+        let next = read_chunk(mem, tree, &lo, &mut chunk)?;
+        for (k, v) in chunk.entries() {
             f(mem, k, v)?;
         }
         match next {
@@ -427,6 +497,81 @@ fn scan(
             None => return Ok(()),
         }
     }
+}
+
+/// [`scan`] with `map` run on `workers` threads and its results handed
+/// to `f` in tree order (rmp #219), when `workers` is above 1 and an
+/// operator workspace grants the chunks in flight (2 per worker, else 2,
+/// [`SCAN_BYTES`] each, released when the scan ends); else on this thread. The scan itself
+/// reads the caller's transaction on this thread: a transaction is used by
+/// one thread (`&mut Transaction`, `src/tx/cursor.rs` `TxCursor`).
+///
+/// # Errors
+///
+/// The first error of the scan, of `map` or of `f`, in tree order.
+fn scan_map<T: Send>(
+    mem: &mut Mem<'_>,
+    tree: crate::storage::btree::Tree,
+    workers: usize,
+    map: impl Fn(&[u8], &[u8]) -> Result<T, Error> + Sync,
+    mut f: impl FnMut(T) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let mut ws = Workspace::default();
+    let mut window = 0;
+    if workers > 1 {
+        for w in [2 * workers, 2] {
+            if mem.budget(&mut ws).try_grow((w * SCAN_BYTES) as u64)? {
+                window = w;
+                break;
+            }
+        }
+    }
+    if window == 0 {
+        return scan(mem, tree, |_, k, v| f(map(k, v)?));
+    }
+    let mut lo: Option<Vec<u8>> = Some(Vec::new());
+    let map = &map;
+    crate::ops::bulk::par::ordered(
+        workers,
+        window,
+        || -> Result<Option<Chunk>, Error> {
+            let Some(from) = lo.take() else {
+                return Ok(None);
+            };
+            let mut chunk = Chunk::default();
+            lo = read_chunk(mem, tree, &from, &mut chunk)?;
+            Ok(Some(chunk))
+        },
+        |c: Chunk| {
+            let out: Vec<Result<T, Error>> = c.entries().map(|(k, v)| map(k, v)).collect();
+            (out, c)
+        },
+        |(out, _)| {
+            for r in out.drain(..) {
+                f(r?)?;
+            }
+            Ok(())
+        },
+    )?;
+    drop(ws);
+    Ok(())
+}
+
+/// What the node scan keeps of a node: its identifier, then, when the
+/// projection decodes nodes, its numeric properties, its vectors and its
+/// labels.
+struct NodeRow {
+    id: u64,
+    props: Vec<f64>,
+    vectors: Vec<VectorValue>,
+    labels: Vec<u64>,
+}
+
+/// A node's value of a vector property.
+enum VectorValue {
+    None,
+    Scalar(f64),
+    List(Vec<f64>),
 }
 
 /// The tokens of `names` of `kind`; `None` for `None`. Names no element
@@ -570,11 +715,19 @@ fn ahead(
     sorted: Sorted,
     workers: usize,
 ) -> Result<Records, Error> {
-    if workers > 1 && mem.budget(ws).try_grow(2 * AHEAD_BATCH as u64)? {
-        return Ok(match sorted.prefetch(mem.tx.engine(), AHEAD_BATCH, false) {
-            Ok(p) => Records::Ahead(p),
-            Err(s) => Records::Direct(*s),
-        });
+    if workers > 1 {
+        // PERF: the two batches come from the sort's workspace when it
+        // grants them, else from the cap: a sort that filled its
+        // workspace was read directly before, so its merge stayed on the
+        // statement's thread (rmp #219 profile: 46 % of that thread on the
+        // wiki-Talk prefix).
+        let charged = mem.budget(ws).try_grow(2 * AHEAD_BATCH as u64)?;
+        return Ok(
+            match sorted.prefetch(mem.tx.engine(), AHEAD_BATCH, !charged) {
+                Ok(p) => Records::Ahead(p),
+                Err(s) => Records::Direct(*s),
+            },
+        );
     }
     Ok(Records::Direct(sorted))
 }
@@ -640,42 +793,74 @@ pub(crate) fn build(
         .collect::<Result<Vec<_>, _>>()?;
     let decode =
         labels.is_some() || !node_keys.is_empty() || !vector_keys.is_empty() || spec.node_labels;
-    scan(mem, g.nodes, |_, k, v| {
+    // PERF: the records are decoded and filtered on the workers (rmp
+    // #219 profile: 25 % of the statement's thread on Portal co-award);
+    // the arrays are written here, in tree order.
+    let row = |k: &[u8], v: &[u8]| -> Result<Option<NodeRow>, Error> {
         let id = element_of(k).ok_or_else(|| corrupt("a malformed node key"))?;
+        let mut r = NodeRow {
+            id,
+            props: Vec::new(),
+            vectors: Vec::new(),
+            labels: Vec::new(),
+        };
         if decode {
             let (ls, ps) = record::decode(v).ok_or_else(|| corrupt("a malformed node record"))?;
             if let Some(want) = &labels
                 && !ls.iter().any(|l| want.contains(l))
             {
-                return Ok(());
+                return Ok(None);
             }
             let prop = |key: &Option<u64>| {
                 key.and_then(|key| ps.iter().find(|(p, _)| *p == key).map(|(_, x)| x))
             };
-            for (arr, key) in node_props.iter_mut().zip(&node_keys) {
-                arr.push(number(prop(key)))?;
-            }
-            for ((row, val, scalar), key) in vectors.iter_mut().zip(&vector_keys) {
-                row.push(val.len())?;
-                match prop(key) {
-                    Some(x @ (Value::Int(_) | Value::Float(_))) => val.push(number(Some(x)))?,
-                    Some(Value::List(xs)) => {
-                        *scalar = false;
-                        for x in xs.iter() {
-                            val.push(number(Some(x)))?;
-                        }
+            r.props = node_keys.iter().map(|key| number(prop(key))).collect();
+            r.vectors = vector_keys
+                .iter()
+                .map(|key| match prop(key) {
+                    Some(x @ (Value::Int(_) | Value::Float(_))) => {
+                        VectorValue::Scalar(number(Some(x)))
                     }
-                    _ => {}
-                }
-            }
+                    Some(Value::List(xs)) => {
+                        VectorValue::List(xs.iter().map(|x| number(Some(x))).collect())
+                    }
+                    _ => VectorValue::None,
+                })
+                .collect();
             if spec.node_labels {
-                label_row.push(label_col.len())?;
-                for l in ls {
-                    label_col.push(l)?;
-                }
+                r.labels = ls;
             }
         }
-        Ok(ids.push(id)?)
+        Ok(Some(r))
+    };
+    let node_workers = if decode { workers } else { 1 };
+    scan_map(mem, g.nodes, node_workers, row, |r| {
+        let Some(r) = r else {
+            return Ok(());
+        };
+        for (arr, x) in node_props.iter_mut().zip(&r.props) {
+            arr.push(*x)?;
+        }
+        for ((row, val, scalar), x) in vectors.iter_mut().zip(&r.vectors) {
+            row.push(val.len())?;
+            match x {
+                VectorValue::Scalar(x) => val.push(*x)?,
+                VectorValue::List(xs) => {
+                    *scalar = false;
+                    for x in xs {
+                        val.push(*x)?;
+                    }
+                }
+                VectorValue::None => {}
+            }
+        }
+        if spec.node_labels {
+            label_row.push(label_col.len())?;
+            for l in r.labels {
+                label_col.push(l)?;
+            }
+        }
+        Ok(ids.push(r.id)?)
     })?;
     if spec.node_labels {
         label_row.push(label_col.len())?;

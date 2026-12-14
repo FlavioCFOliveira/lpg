@@ -117,9 +117,21 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, 
 
 // Number of per-thread counter stripes in each `ModAlloc`. Threads
 // are assigned a stripe round-robin on their first tracked event, so
-// up to this many threads update the cumulative counters without
-// sharing a cache line.
-const STRIPES: usize = 16;
+// up to this many threads update their counters without sharing a
+// cache line. lpg-bench patch 3 (VENDORED.md): 64, from 16, since the
+// live counters moved into the stripes too.
+const STRIPES: usize = 64;
+
+/// lpg-bench patch 3 (VENDORED.md): a stripe publishes its live-byte
+/// change to the shared total once it reaches this many bytes either
+/// way, and at every read ([`ModAlloc::snapshot`], a window's start and
+/// end). Between publications a peak is missed by at most this much per
+/// stripe that holds unpublished bytes; with one allocating thread the
+/// peaks are exact.
+pub const PEAK_BATCH_BYTES: u64 = 64 << 10;
+
+/// The same for live blocks ([`PEAK_BATCH_BYTES`]).
+pub const PEAK_BATCH_BLOCKS: u64 = 64;
 
 // Number of profiling windows that can be open at once on one
 // `ModAlloc`. A `Profiler` that finds every slot taken falls back to
@@ -299,10 +311,29 @@ pub(crate) fn installed_handle() -> Option<&'static ModAlloc> {
 
 // Cumulative counters for the threads assigned to one stripe. Each
 // stripe has its own cache line pair so threads do not contend.
+//
+// lpg-bench patch 3 (VENDORED.md): the live bytes and blocks are kept
+// per stripe as well, as changes not yet published to the shared
+// totals (`Live`), with the highest value each reached since its last
+// publication; a stripe publishes when a change reaches
+// `PEAK_BATCH_BYTES` or `PEAK_BATCH_BLOCKS`, and every stripe publishes
+// at each read. This is the batched per-CPU counter of the Linux kernel
+// (`lib/percpu_counter.c`, `percpu_counter_add_batch`: a CPU folds its
+// local delta into the shared count once it reaches the batch; studied,
+// GPL-2.0, nothing copied) applied to threads: the shared cache line is
+// written once per batch instead of at every allocation, which made a
+// pair cost about 455 ns per thread with 8 threads allocating at once
+// against 3 ns on one (rmp #217 FINDING 1897).
 #[repr(align(128))]
 struct Stripe {
     alloc_count: AtomicU64,
     total_bytes: AtomicU64,
+    // Live bytes and blocks added since the last publication (signed).
+    bytes: AtomicI64,
+    blocks: AtomicI64,
+    // The highest `bytes` and `blocks` since the last publication.
+    max_bytes: AtomicI64,
+    max_blocks: AtomicI64,
 }
 
 impl Stripe {
@@ -312,12 +343,18 @@ impl Stripe {
     const NEW: Stripe = Stripe {
         alloc_count: AtomicU64::new(0),
         total_bytes: AtomicU64::new(0),
+        bytes: AtomicI64::new(0),
+        blocks: AtomicI64::new(0),
+        max_bytes: AtomicI64::new(0),
+        max_blocks: AtomicI64::new(0),
     };
 }
 
-// Live quantities, shared by all threads. Signed so that freeing a
-// block this instance did not count (a `ModAlloc` used directly, not
-// as the global allocator) cannot wrap.
+// Live quantities, shared by all threads: the changes the stripes
+// published (patch 3); the live values are these plus every stripe's
+// unpublished change. Signed so that freeing a block this instance did
+// not count (a `ModAlloc` used directly, not as the global allocator)
+// cannot wrap.
 #[repr(align(128))]
 struct Live {
     current_bytes: AtomicI64,
@@ -480,14 +517,14 @@ impl ModAlloc {
     /// assert_eq!(stats.alloc_count, 0);
     /// ```
     pub fn snapshot(&self) -> AllocStats {
+        self.flush();
         let mut alloc_count: u64 = 0;
         let mut total_bytes: u64 = 0;
         for s in &self.stripes {
             alloc_count = alloc_count.wrapping_add(s.alloc_count.load(Ordering::Relaxed));
             total_bytes = total_bytes.wrapping_add(s.total_bytes.load(Ordering::Relaxed));
         }
-        let current_bytes = clamp_non_negative(self.live.current_bytes.load(Ordering::Relaxed));
-        let live_count = clamp_non_negative(self.live.live_count.load(Ordering::Relaxed));
+        let (current_bytes, live_count) = self.live_now();
         AllocStats {
             alloc_count,
             total_bytes,
@@ -538,8 +575,8 @@ impl ModAlloc {
             s.alloc_count.store(0, Ordering::Relaxed);
             s.total_bytes.store(0, Ordering::Relaxed);
         }
-        let current = clamp_non_negative(self.live.current_bytes.load(Ordering::Relaxed));
-        let live = clamp_non_negative(self.live.live_count.load(Ordering::Relaxed));
+        self.flush();
+        let (current, live) = self.live_now();
         self.peaks.peak_bytes.store(current, Ordering::Relaxed);
         self.peaks.peak_live_count.store(live, Ordering::Relaxed);
     }
@@ -580,62 +617,109 @@ impl ModAlloc {
         }
     }
 
+    // The live bytes and blocks now: the published totals plus every
+    // stripe's unpublished change (patch 3), never below zero.
+    fn live_now(&self) -> (u64, u64) {
+        let mut bytes = self.live.current_bytes.load(Ordering::Relaxed);
+        let mut blocks = self.live.live_count.load(Ordering::Relaxed);
+        for s in &self.stripes {
+            bytes = bytes.wrapping_add(s.bytes.load(Ordering::Relaxed));
+            blocks = blocks.wrapping_add(s.blocks.load(Ordering::Relaxed));
+        }
+        (clamp_non_negative(bytes), clamp_non_negative(blocks))
+    }
+
+    // Adds a live change to stripe `s` and publishes the stripe once the
+    // change reaches a batch (patch 3). The highest values are kept with
+    // a load and a store: only a thread sharing the stripe can race
+    // them, which lowers a peak by less than a batch.
+    #[inline(always)]
+    fn note(&self, s: &Stripe, bytes: i64, blocks: i64) {
+        let b = s.bytes.fetch_add(bytes, Ordering::Relaxed).wrapping_add(bytes);
+        let c = if blocks == 0 {
+            s.blocks.load(Ordering::Relaxed)
+        } else {
+            s.blocks.fetch_add(blocks, Ordering::Relaxed).wrapping_add(blocks)
+        };
+        if b > s.max_bytes.load(Ordering::Relaxed) {
+            s.max_bytes.store(b, Ordering::Relaxed);
+        }
+        if c > s.max_blocks.load(Ordering::Relaxed) {
+            s.max_blocks.store(c, Ordering::Relaxed);
+        }
+        const B: i64 = PEAK_BATCH_BYTES as i64;
+        const C: i64 = PEAK_BATCH_BLOCKS as i64;
+        if !(-B < b && b < B && -C < c && c < C) {
+            self.publish(s);
+        }
+    }
+
+    // Moves stripe `s`'s unpublished change into the shared totals and
+    // raises the peaks to the totals before it plus the highest change
+    // the stripe reached since its last publication.
+    #[cold]
+    #[inline(never)]
+    fn publish(&self, s: &Stripe) {
+        let b = s.bytes.swap(0, Ordering::Relaxed);
+        let c = s.blocks.swap(0, Ordering::Relaxed);
+        let mb = s.max_bytes.swap(0, Ordering::Relaxed).max(b).max(0);
+        let mc = s.max_blocks.swap(0, Ordering::Relaxed).max(c).max(0);
+        let g = self.live.current_bytes.fetch_add(b, Ordering::Relaxed);
+        let l = self.live.live_count.fetch_add(c, Ordering::Relaxed);
+        self.raise_peaks(
+            clamp_non_negative(g.wrapping_add(mb)),
+            clamp_non_negative(l.wrapping_add(mc)),
+        );
+    }
+
+    // Publishes every stripe that holds a change or a high value (patch
+    // 3): after it, with no allocation running, the shared totals are
+    // the live values and the peaks hold every high reached before.
+    fn flush(&self) {
+        for s in &self.stripes {
+            if s.bytes.load(Ordering::Relaxed) != 0
+                || s.blocks.load(Ordering::Relaxed) != 0
+                || s.max_bytes.load(Ordering::Relaxed) != 0
+                || s.max_blocks.load(Ordering::Relaxed) != 0
+            {
+                self.publish(s);
+            }
+        }
+    }
+
     #[inline]
     fn record_alloc(&self, stripe: usize, size: u64) {
         let s = &self.stripes[stripe % STRIPES];
         s.alloc_count.fetch_add(1, Ordering::Relaxed);
         s.total_bytes.fetch_add(size, Ordering::Relaxed);
         // `size` comes from a `Layout`, so it is at most `isize::MAX`.
-        let size = size as i64;
-        let current = self
-            .live
-            .current_bytes
-            .fetch_add(size, Ordering::Relaxed)
-            .wrapping_add(size);
-        let live = self
-            .live
-            .live_count
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_add(1);
-        self.raise_peaks(clamp_non_negative(current), clamp_non_negative(live));
+        self.note(s, size as i64, 1);
     }
 
     #[inline]
-    fn record_dealloc(&self, size: u64) {
-        self.live
-            .current_bytes
-            .fetch_sub(size as i64, Ordering::Relaxed);
-        self.live.live_count.fetch_sub(1, Ordering::Relaxed);
+    fn record_dealloc(&self, stripe: usize, size: u64) {
+        let s = &self.stripes[stripe % STRIPES];
+        self.note(s, (size as i64).wrapping_neg(), -1);
     }
 
     #[inline]
     fn record_realloc(&self, stripe: usize, old_size: u64, new_size: u64) {
         let s = &self.stripes[stripe % STRIPES];
         s.alloc_count.fetch_add(1, Ordering::Relaxed);
-        match new_size.cmp(&old_size) {
-            std::cmp::Ordering::Greater => {
-                let delta = new_size - old_size;
-                s.total_bytes.fetch_add(delta, Ordering::Relaxed);
-                let delta = delta as i64;
-                let current = self
-                    .live
-                    .current_bytes
-                    .fetch_add(delta, Ordering::Relaxed)
-                    .wrapping_add(delta);
-                self.raise_peaks(clamp_non_negative(current), 0);
-            }
-            std::cmp::Ordering::Less => {
-                self.live
-                    .current_bytes
-                    .fetch_sub((old_size - new_size) as i64, Ordering::Relaxed);
-            }
-            std::cmp::Ordering::Equal => {}
+        if new_size > old_size {
+            s.total_bytes
+                .fetch_add(new_size - old_size, Ordering::Relaxed);
+        }
+        if new_size != old_size {
+            self.note(s, (new_size as i64).wrapping_sub(old_size as i64), 0);
         }
     }
 
     // Open a profiling window: claim a free slot and start its peaks
     // at the current values. `None` when every slot is in use.
     pub(crate) fn open_window(&self) -> Option<usize> {
+        // Patch 3: highs reached before go to the windows open now.
+        self.flush();
         let mut mask = self.peaks.windows_active.load(Ordering::Relaxed);
         loop {
             let free = (!mask).trailing_zeros() as usize;
@@ -653,9 +737,7 @@ impl ModAlloc {
                     let w = &self.windows.0[free];
                     w.peak_bytes.store(0, Ordering::Relaxed);
                     w.peak_live_count.store(0, Ordering::Relaxed);
-                    let current =
-                        clamp_non_negative(self.live.current_bytes.load(Ordering::Relaxed));
-                    let live = clamp_non_negative(self.live.live_count.load(Ordering::Relaxed));
+                    let (current, live) = self.live_now();
                     w.peak_bytes.fetch_max(current, Ordering::Relaxed);
                     w.peak_live_count.fetch_max(live, Ordering::Relaxed);
                     return Some(free);
@@ -667,6 +749,8 @@ impl ModAlloc {
 
     // Peaks of an open window: (bytes, live blocks).
     pub(crate) fn window_peaks(&self, slot: usize) -> (u64, u64) {
+        // Patch 3: the unpublished highs first.
+        self.flush();
         match self.windows.0.get(slot) {
             Some(w) => (
                 w.peak_bytes.load(Ordering::Relaxed),
@@ -891,8 +975,8 @@ unsafe impl GlobalAlloc for ModAlloc {
         if !COUNTING.load(Ordering::Relaxed) {
             return;
         }
-        if let Some(_g) = ReentryGuard::enter(ptr::null()) {
-            self.record_dealloc(layout.size() as u64);
+        if let Some(g) = ReentryGuard::enter(ptr::null()) {
+            self.record_dealloc(g.stripe, layout.size() as u64);
         }
     }
 
@@ -1133,7 +1217,7 @@ mod tests {
     fn record_dealloc_decreases_current_only() {
         let a = ModAlloc::new();
         a.record_alloc(0, 1000);
-        a.record_dealloc(400);
+        a.record_dealloc(0, 400);
         let s = a.snapshot();
         assert_eq!(s.alloc_count, 1);
         assert_eq!(s.total_bytes, 1000);
@@ -1159,8 +1243,8 @@ mod tests {
         assert_eq!(s.live_count, 3);
         assert_eq!(s.peak_live_count, 3);
 
-        a.record_dealloc(100);
-        a.record_dealloc(200);
+        a.record_dealloc(0, 100);
+        a.record_dealloc(0, 200);
         let s = a.snapshot();
         assert_eq!(s.live_count, 1);
         assert_eq!(s.peak_live_count, 3, "peak holds high-water mark");
@@ -1207,7 +1291,7 @@ mod tests {
     fn peak_holds_high_water_mark() {
         let a = ModAlloc::new();
         a.record_alloc(0, 1000);
-        a.record_dealloc(1000);
+        a.record_dealloc(0, 1000);
         a.record_alloc(0, 500);
         let s = a.snapshot();
         assert_eq!(s.peak_bytes, 1000);
@@ -1218,7 +1302,7 @@ mod tests {
     fn dealloc_of_uncounted_block_does_not_wrap() {
         // A `ModAlloc` used directly can free blocks it never counted.
         let a = ModAlloc::new();
-        a.record_dealloc(64);
+        a.record_dealloc(0, 64);
         let s = a.snapshot();
         assert_eq!(s.current_bytes, 0);
         assert_eq!(s.live_count, 0);
@@ -1233,7 +1317,7 @@ mod tests {
         let a = ModAlloc::new();
         a.record_alloc(0, 1000);
         a.record_alloc(1, 500);
-        a.record_dealloc(500);
+        a.record_dealloc(0, 500);
         a.reset();
         let s = a.snapshot();
         assert_eq!(s.alloc_count, 0);
@@ -1242,7 +1326,7 @@ mod tests {
         assert_eq!(s.live_count, 1);
         assert_eq!(s.peak_bytes, 1000);
         assert_eq!(s.peak_live_count, 1);
-        a.record_dealloc(1000);
+        a.record_dealloc(0, 1000);
         a.record_alloc(2, 10);
         let s = a.snapshot();
         assert_eq!(s.current_bytes, 10);
@@ -1268,12 +1352,12 @@ mod tests {
     fn windows_track_their_own_peak() {
         let a = ModAlloc::new();
         a.record_alloc(0, 5000);
-        a.record_dealloc(5000);
+        a.record_dealloc(0, 5000);
         a.record_alloc(0, 100);
         let w1 = a.open_window().unwrap();
         a.record_alloc(0, 300);
         let w2 = a.open_window().unwrap();
-        a.record_dealloc(300);
+        a.record_dealloc(0, 300);
         a.record_alloc(0, 50);
         assert_eq!(a.window_peaks(w1), (400, 2));
         assert_eq!(a.window_peaks(w2), (400, 2));
@@ -1298,7 +1382,7 @@ mod tests {
                     for _ in 0..EVENTS {
                         a.record_alloc(t, 16);
                         a.record_realloc(t, 16, 32);
-                        a.record_dealloc(32);
+                        a.record_dealloc(t, 32);
                     }
                 });
             }
@@ -1311,6 +1395,55 @@ mod tests {
         let (peak, peak_live) = a.window_peaks(w);
         assert!((32..=(THREADS as u64) * 32).contains(&peak), "{peak}");
         assert!((1..=THREADS as u64).contains(&peak_live), "{peak_live}");
+        a.close_window(w);
+    }
+
+    // lpg-bench patch 3: one stripe's peaks are exact across many
+    // publications.
+    #[test]
+    fn batched_peaks_are_exact_on_one_stripe() {
+        let a = ModAlloc::new();
+        let w = a.open_window().unwrap();
+        for _ in 0..1000 {
+            a.record_alloc(0, 100);
+        }
+        for _ in 0..1000 {
+            a.record_dealloc(0, 100);
+        }
+        assert_eq!(a.window_peaks(w), (100_000, 1000));
+        let s = a.snapshot();
+        assert_eq!((s.current_bytes, s.live_count), (0, 0));
+        assert_eq!((s.peak_bytes, s.peak_live_count), (100_000, 1000));
+        a.close_window(w);
+    }
+
+    // lpg-bench patch 3: with several stripes a peak is missed by less
+    // than one batch per stripe, and the counts stay exact.
+    #[test]
+    fn batched_peaks_are_within_a_batch_per_stripe() {
+        const THREADS: usize = 8;
+        let a = ModAlloc::new();
+        let w = a.open_window().unwrap();
+        std::thread::scope(|s| {
+            for t in 0..THREADS {
+                let a = &a;
+                s.spawn(move || {
+                    for _ in 0..10_000 {
+                        a.record_alloc(t, 64);
+                    }
+                    for _ in 0..10_000 {
+                        a.record_dealloc(t, 64);
+                    }
+                });
+            }
+        });
+        let s = a.snapshot();
+        assert_eq!(s.alloc_count, (THREADS * 10_000) as u64);
+        assert_eq!((s.current_bytes, s.live_count), (0, 0));
+        let (peak, _) = a.window_peaks(w);
+        let one = 10_000 * 64;
+        assert!(peak >= one, "{peak}");
+        assert!(peak <= THREADS as u64 * one, "{peak}");
         a.close_window(w);
     }
 

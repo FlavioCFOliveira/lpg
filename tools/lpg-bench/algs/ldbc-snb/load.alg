@@ -11,8 +11,8 @@
 # Data: graph.source=snb is SF0.1 at graph.scale=dev (default) and SF1 at
 # --set graph.scale=full (persistent storage; rmp #211). Dataset, data
 # model (KNOWS in both directions) and conversion: sprint 9 rmp #110.
-# Round 1: "BulkLoad" (lpg's default worker count: every available
-# thread), CheckIntegrity, "ScanCold" after EvictOsCache, "ScanWarm".
+# Round 1: "BulkLoad" (lpg's default worker count: the smaller of 8
+# and the available threads), CheckIntegrity, "ScanCold" after EvictOsCache, "ScanWarm".
 # Rounds 2-5: "BulkScaling", the bulk importer on K worker threads
 # (BulkImport(threads=K), rmp #216, #217) on its own fresh database; then
 # the key indexes (TxImport's edge batches match

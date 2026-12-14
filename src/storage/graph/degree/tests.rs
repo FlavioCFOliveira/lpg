@@ -166,7 +166,7 @@ impl crate::ops::bulk::model::Source for Star {
             } else {
                 (format!("n{i}"), Vec::new())
             };
-            f(Ok(NodeIn {
+            f(Ok(&NodeIn {
                 file: file.clone(),
                 pos: Pos::Ordinal(i + 1),
                 id: Some(id),
@@ -185,7 +185,7 @@ impl crate::ops::bulk::model::Source for Star {
         use crate::ops::bulk::model::{EdgeIn, Pos};
         let file: Arc<str> = Arc::from("star");
         for i in 0..STAR_EDGES {
-            f(Ok(EdgeIn {
+            f(Ok(&EdgeIn {
                 file: file.clone(),
                 pos: Pos::Ordinal(i + 1),
                 id: None,

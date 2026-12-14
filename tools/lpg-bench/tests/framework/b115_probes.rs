@@ -417,3 +417,48 @@ fn alloc_count_false_turns_counting_off() {
         "{rendered}"
     );
 }
+
+/// The peak resident set size is per run (rmp #217): a run that touches
+/// 64 MiB and frees it reports that peak, and the next run, which
+/// allocates nothing, does not inherit it. Before, `VmHWM` was the
+/// process's peak, so every later run reported the earlier peak.
+#[test]
+fn peak_rss_is_per_run() {
+    const BIG: usize = 64 << 20;
+    let log = Arc::new(Log::default());
+    let mut reg = support::registry(&log);
+    add(&mut reg, &log, "Touch", |_, _| {
+        let v = vec![1u8; BIG];
+        std::hint::black_box(&v);
+        drop(v);
+        Ok(1)
+    });
+    lpg_bench::probes::procfs::peak_per_interval().expect("VmHWM can be reset on Linux");
+    let mut b =
+        Benchmark::from_text(&format!("{P}Touch\nCount\n"), &[], &reg, support::opts(1)).unwrap();
+    b.execute().unwrap();
+    let touch = stats_of(&b, "Touch")[0].resources.memory.clone().unwrap();
+    let count = stats_of(&b, "Count")[0].resources.memory.clone().unwrap();
+    let big = (BIG >> 10) as u64;
+    assert!(touch.hwm_kib >= big, "{touch:?}");
+    assert!(
+        count.hwm_kib + big / 2 < touch.hwm_kib,
+        "the second run inherited the first one's peak: {count:?} after {touch:?}"
+    );
+}
+
+/// The counting allocator is cheap with many threads allocating at once
+/// (rmp #217): each thread counts into its own stripe. Before, every
+/// allocation and free wrote two shared counters, 455 ns per pair and
+/// thread with 8 threads (FINDING 1897); the bound here is 100 ns at 16
+/// threads, the median of 11 batches.
+#[test]
+fn counting_is_cheap_with_sixteen_threads() {
+    let p = lpg_bench::probes::alloc::pair_ns;
+    let uncounted = p(16, 20_000, 11, false);
+    let counted = p(16, 20_000, 11, true);
+    println!(
+        "16 threads: counted {counted:.1} ns, uncounted {uncounted:.1} ns per pair and thread"
+    );
+    assert!(counted - uncounted < 100.0, "{counted} - {uncounted}");
+}

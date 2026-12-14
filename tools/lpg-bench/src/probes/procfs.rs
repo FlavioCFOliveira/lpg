@@ -33,7 +33,8 @@ fn read_into<'b>(path: &str, buf: &'b mut [u8]) -> Result<&'b str, String> {
 pub struct Memory {
     /// Resident set size.
     pub rss_kib: u64,
-    /// Peak resident set size of the process.
+    /// Peak resident set size: of the interval from a probe interval
+    /// ([`peak_close`]), else of the process.
     pub hwm_kib: u64,
 }
 
@@ -66,6 +67,90 @@ pub fn parse_status(text: &str) -> Result<Memory, String> {
 pub fn memory() -> Result<Memory, String> {
     let mut buf = [0u8; 8192];
     parse_status(read_into("/proc/self/status", &mut buf)?)
+}
+
+/// Peak resident set size per interval (rmp #115, #217): the kernel keeps
+/// one high-water mark per process, `VmHWM`, which writing `5` to
+/// `/proc/self/clear_refs` resets to the current resident set size (Linux
+/// `Documentation/filesystems/proc.rst` § 3.4 "/proc/<pid>/clear_refs",
+/// lines 674-677 at commit `741be8d29b7e`; `fs/proc/task_mmu.c:1785-1790`,
+/// `reset_mm_hiwater_rss`). An interval resets it when it opens, after
+/// raising the peak of every interval already open to the mark so far, so
+/// nested and concurrent intervals each keep the peak of their own span;
+/// at its end an interval's peak is the larger of its raised value and
+/// `VmHWM`. The kernel raises its mark only when it is about to lower the
+/// resident set (`task_mmu.c` `task_mem` comment), so a rise and fall
+/// between an interval's read of `VmHWM` and its reset, a few microseconds,
+/// would be lost.
+static PEAKS: std::sync::Mutex<Vec<Option<u64>>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether `VmHWM` can be reset, or why not: probed once.
+static RESET: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+
+fn reset_hwm() -> Result<(), String> {
+    std::fs::write("/proc/self/clear_refs", b"5")
+        .map_err(|e| format!("write 5 to /proc/self/clear_refs: {e}"))
+}
+
+/// Whether the peak resident set size is measured per interval, or why it
+/// is the process's peak instead.
+///
+/// # Errors
+///
+/// Why `VmHWM` cannot be reset.
+pub fn peak_per_interval() -> Result<(), String> {
+    RESET.get_or_init(reset_hwm).clone()
+}
+
+/// An open interval of [`peak_open`].
+#[derive(Debug)]
+pub struct PeakWindow(Option<usize>);
+
+/// Opens a peak interval: raises the open intervals' peaks to `VmHWM`,
+/// then resets it. Without the reset ([`peak_per_interval`]) the interval
+/// reports the process's `VmHWM`.
+#[must_use]
+pub fn peak_open() -> PeakWindow {
+    if peak_per_interval().is_err() {
+        return PeakWindow(None);
+    }
+    let mut w = PEAKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Ok(m) = memory() else {
+        return PeakWindow(None);
+    };
+    for p in w.iter_mut().flatten() {
+        *p = (*p).max(m.hwm_kib);
+    }
+    if reset_hwm().is_err() {
+        return PeakWindow(None);
+    }
+    let slot = w.iter().position(Option::is_none).unwrap_or_else(|| {
+        w.push(None);
+        w.len() - 1
+    });
+    w[slot] = Some(0);
+    PeakWindow(Some(slot))
+}
+
+/// Closes a peak interval: `VmRSS` now and the interval's peak (`VmHWM`
+/// for an interval opened without the reset).
+///
+/// # Errors
+///
+/// `/proc/self/status` cannot be read or parsed.
+pub fn peak_close(p: PeakWindow) -> Result<Memory, String> {
+    let mut w = PEAKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let m = memory();
+    let raised = p.0.and_then(|slot| w.get_mut(slot).and_then(Option::take));
+    let m = m?;
+    Ok(Memory {
+        rss_kib: m.rss_kib,
+        hwm_kib: raised.map_or(m.hwm_kib, |r| r.max(m.hwm_kib)),
+    })
 }
 
 /// The counters of `/proc/self/io` (Linux `Documentation/filesystems/

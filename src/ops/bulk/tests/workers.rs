@@ -128,3 +128,19 @@ fn a_fast_load_is_the_same_on_every_number_of_workers() {
         assert_eq!(one.trees.len(), other.trees.len());
     }
 }
+
+/// The default worker count is the smaller of `DEFAULT_WORKERS` (8, set
+/// from the rmp #216 measurements) and the available parallelism.
+#[test]
+fn the_default_worker_count_is_capped_at_eight() {
+    let req = ImportRequest::csv(
+        "/public/lpg",
+        "/tmp/lpgram/none",
+        Vec::new(),
+        Vec::new(),
+        "r",
+    );
+    let avail = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+    assert_eq!(super::super::DEFAULT_WORKERS.get(), 8);
+    assert_eq!(req.workers.get(), avail.min(8));
+}

@@ -471,6 +471,63 @@ fn cpu_post_processing_streams_the_perf_script() {
     );
 }
 
+/// Heap post-processing streams the heaptrack recording (rmp #193 defect
+/// (c), #217): the whole decompressed text was read into one string, which
+/// was killed at 4 GiB and 8 GiB on a 139 MB recording (rmp #221 FINDING
+/// 1888). A recording of about 16 MB, almost all allocation events, must
+/// be attributed with a heap peak under a quarter of its size, every event
+/// counted and its site named.
+#[test]
+fn heap_post_processing_streams_the_recording() {
+    use std::io::Write as _;
+    let dir = Scratch::ram("b217-heap-stream");
+    let events = 4_000_000u64;
+    let base = lpg_bench::ext::MARKER_BASE as u64;
+    {
+        let f = std::fs::File::create(dir.path().join("heaptrack.test")).unwrap();
+        let mut w = std::io::BufWriter::new(f);
+        // Strings 1..3, instruction pointers 1..2, traces 1..2 (the site
+        // under the allocator), infos 0..2 (run 1's markers, a 64-byte
+        // allocation).
+        writeln!(w, "s 9 lpg-bench").unwrap();
+        writeln!(w, "s 17 lpg::walk::site_a").unwrap();
+        writeln!(w, "s 6 malloc").unwrap();
+        writeln!(w, "i 55d0c00010 1 3").unwrap();
+        writeln!(w, "i 55d0c00020 1 2").unwrap();
+        writeln!(w, "t 2 0").unwrap();
+        writeln!(w, "t 1 1").unwrap();
+        writeln!(w, "a {:x} 1", base + 2).unwrap();
+        writeln!(w, "a {:x} 1", base + 3).unwrap();
+        writeln!(w, "a 40 2").unwrap();
+        writeln!(w, "+ 0").unwrap();
+        for _ in 0..events {
+            writeln!(w, "+ 2").unwrap();
+        }
+        writeln!(w, "+ 1").unwrap();
+    }
+    let size = std::fs::metadata(dir.path().join("heaptrack.test"))
+        .unwrap()
+        .len();
+    std::fs::write(
+        dir.path().join("results.jsonl"),
+        "{\"type\":\"task_stat\",\"run\":1,\"name\":\"Walk\",\"mono_start_ns\":1,\"mono_end_ns\":2}\n",
+    )
+    .unwrap();
+    let window = mod_alloc::Profiler::start();
+    let out = lpg_bench::attrib::hot::post_process(dir.path(), true).unwrap();
+    let peak = window.stop().peak_bytes;
+    assert!(
+        out.contains(&format!("Walk: {events} allocations, {} B", 64 * events)),
+        "{out}"
+    );
+    assert!(out.contains("lpg::walk::site_a"), "{out}");
+    assert!(
+        peak < size / 4,
+        "heap peak {peak} B for a {size} B recording (limit {} B)",
+        size / 4
+    );
+}
+
 /// A kernel frame perf could not symbolise is named as a kernel frame,
 /// not `[unknown] [unknown]` (long-run step 3: 49.4 % of Portal PageRank's
 /// self samples, kernel time inside `pread`, were printed as unknown).

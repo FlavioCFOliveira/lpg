@@ -1664,6 +1664,14 @@ impl RecordReader {
         (k, v)
     }
 
+    /// The read buffer, emptied, for a reader of another file.
+    pub(crate) fn take_buf(&mut self) -> Vec<u8> {
+        let mut b = std::mem::take(&mut self.buf);
+        b.clear();
+        self.at = 0;
+        b
+    }
+
     /// Moves past the current record.
     pub(crate) fn advance(&mut self) {
         let (_, _, n) = record(&self.buf, self.at);

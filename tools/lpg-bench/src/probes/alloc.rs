@@ -12,9 +12,13 @@
 //! not kept by the crate, so it is reported unavailable; the bytes freed
 //! are exact: bytes allocated minus the change of live bytes.
 //!
-//! The crate is vendored with two patches (`vendor/mod-alloc/VENDORED.md`)
+//! The crate is vendored with three patches (`vendor/mod-alloc/VENDORED.md`)
 //! and built optimised (rmp #122 DECISION): its probe allocation survives
-//! optimisation, and counting can be turned off. The calibration measures
+//! optimisation, counting can be turned off, and live bytes are counted
+//! per thread stripe, published to the shared totals once per
+//! `mod_alloc::PEAK_BATCH_BYTES` (rmp #217): peaks are exact with one
+//! allocating thread and low by less than one batch per thread allocating
+//! at once otherwise. The calibration measures
 //! the counting overhead per allocation with it ([`pair_ns`]), and the
 //! property `alloc.count=false` times a run without counting ([`stop_counting`]):
 //! every allocation figure of such a run is unavailable, with the reason.

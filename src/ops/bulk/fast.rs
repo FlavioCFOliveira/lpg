@@ -48,9 +48,12 @@
 //! in sorted order on one thread; only work whose result does not depend
 //! on its schedule runs on the workers.
 //!
-//! * **Conversion.** CSV records are converted on the workers in batches
-//!   and handed back in file order ([`super::par`]).
-//! * **Sort runs.** Each run's index is sorted in parts on the workers
+//! * **Reading.** One thread cuts a CSV file into chunks of whole records
+//!   (`csv.rs` `Split`, `Chunks`); the workers tokenize and convert them
+//!   and the records reach the load in file order, lent, then dropped on
+//!   the workers ([`super::par`]).
+//! * **Sort runs.** Each run's index is sorted in parts on the workers,
+//!   and a spilled run is written in key ranges on the workers
 //!   ([`Sorter::set_workers`]); every key of these sorts is unique.
 //! * **Merging.** Each sorted stream the load reads is merged ahead of it
 //!   on a thread of its own ([`Records`]), so the merge and the step that
@@ -283,11 +286,16 @@ impl<'a> Fields<'a> {
 /// keys and nothing else is.
 pub(super) fn id_key(space: &str, id: &str) -> Vec<u8> {
     let mut k = Vec::with_capacity(5 + space.len() + id.len());
+    id_key_into(&mut k, space, id);
+    k
+}
+
+/// [`id_key`] appended to `k`.
+fn id_key_into(k: &mut Vec<u8>, space: &str, id: &str) {
     k.push(0);
     k.extend_from_slice(&(space.len() as u32).to_be_bytes());
     k.extend_from_slice(space.as_bytes());
     k.extend_from_slice(id.as_bytes());
-    k
 }
 
 /// The state of one load.
@@ -563,6 +571,9 @@ pub(crate) fn load(
     // Step 2: nodes by (id space, input identifier).
     let mut by_id = l.sorter()?;
     let mut ordinal = 0u64;
+    // PERF: the key and value buffers are reused across records (rmp
+    // #216: an allocation and a free per record on the loading thread).
+    let (mut key, mut v) = (Vec::new(), Vec::new());
     source.nodes(&mut |item| {
         ordinal += 1;
         let n = match item {
@@ -580,10 +591,11 @@ pub(crate) fn load(
             Err((e, true)) => return Err(e),
             Err((e, false)) => return l.invalid(&m, e),
         };
-        let mut key = match &n.id {
-            Some(id) => id_key(&n.space, id),
-            None => vec![1],
-        };
+        key.clear();
+        match &n.id {
+            Some(id) => id_key_into(&mut key, &n.space, id),
+            None => key.push(1),
+        }
         key.extend_from_slice(&ordinal.to_be_bytes());
         if key.len() > MAX_KEY {
             return l.invalid(
@@ -591,7 +603,7 @@ pub(crate) fn load(
                 super::invalid_input("an input identifier longer than 1 000 bytes"),
             );
         }
-        let mut v = Vec::new();
+        v.clear();
         put_meta(&mut v, &m);
         if record::encode(&r.tokens, &r.props, &mut v).is_err() {
             return l.invalid(&m, super::invalid_argument("a record too large to store"));
@@ -667,6 +679,7 @@ pub(crate) fn load(
     // Edges by start, merged with the nodes to resolve starts.
     let mut by_start = l.sorter()?;
     let mut ordinal = 0u64;
+    let (mut key, mut end, mut v) = (Vec::new(), Vec::new(), Vec::new());
     source.edges(&mut |item| {
         ordinal += 1;
         let e = match item {
@@ -689,16 +702,18 @@ pub(crate) fn load(
             Err((err, true)) => return Err(err),
             Err((err, false)) => return l.invalid(&m, err),
         };
-        let mut key = id_key(&e.start.0, &e.start.1);
+        key.clear();
+        id_key_into(&mut key, &e.start.0, &e.start.1);
         key.extend_from_slice(&ordinal.to_be_bytes());
-        let end = id_key(&e.end.0, &e.end.1);
+        end.clear();
+        id_key_into(&mut end, &e.end.0, &e.end.1);
         if key.len() > MAX_KEY || end.len() + 8 > MAX_KEY {
             return l.invalid(
                 &m,
                 super::invalid_input("an input identifier longer than 1 000 bytes"),
             );
         }
-        let mut v = Vec::new();
+        v.clear();
         put_meta(&mut v, &m);
         put_bytes(&mut v, &end);
         v.extend_from_slice(&r.tokens[0].to_be_bytes());

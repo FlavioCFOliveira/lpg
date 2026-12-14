@@ -61,15 +61,17 @@ const OVH_SAMPLES: usize = 101;
 const OVH_MT_PAIRS: u64 = 5_000;
 const OVH_MT_SAMPLES: usize = 11;
 /// The most threads of the contended calibration.
-const OVH_MAX_THREADS: usize = 8;
+const OVH_MAX_THREADS: usize = 16;
 
 /// What the counting allocator adds to an allocation and its free (rmp
 /// #122 DECISION): the median time of a 64-byte allocation and its free
 /// counted, minus the same uncounted (`mod_alloc::set_counting`), on one
-/// thread and with `threads` threads allocating at once. With several
-/// threads the counters' shared cache lines (live bytes and blocks) make
-/// it far larger; that figure is the worst case of a task whose threads
-/// allocate without pause.
+/// thread and with `threads` threads allocating at once, the worst case of
+/// a task whose threads allocate without pause. Each thread counts into
+/// its own stripe and publishes its live bytes once per
+/// `mod_alloc::PEAK_BATCH_BYTES` (rmp #217; `vendor/mod-alloc/VENDORED.md`
+/// patch 3): before, every allocation wrote two shared counters, which cost
+/// 455 ns per pair and thread with 8 threads (rmp #217 FINDING 1897).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AllocOverhead {
     /// Counted pair, one thread, ns.
@@ -131,6 +133,18 @@ impl AllocOverhead {
             counted_mt_ns,
             uncounted_mt_ns,
         }
+    }
+}
+
+/// How the peak resident set size of a run is measured.
+fn peak_rss_text() -> String {
+    match super::procfs::peak_per_interval() {
+        Ok(()) => "peak RSS (VmHWM column): per run, VmHWM reset through /proc/self/clear_refs at \
+                   each run's start"
+            .to_owned(),
+        Err(e) => format!(
+            "peak RSS (VmHWM column): the process's peak since it started, not per run: {e}"
+        ),
     }
 }
 
@@ -268,7 +282,9 @@ impl Calibration {
                  ({:.1} counted − {:.1} uncounted), {:.1} ns per thread with {} threads allocating \
                  at once ({:.1} − {:.1}); allocation-sensitive figures (elapsed time, time per \
                  operation) contain it: allocProbe = allocations × the one-thread figure, × the \
-                 contended figure (an upper bound) for a shared run",
+                 contended figure (an upper bound) for a shared run; heap peaks are exact with \
+                 one allocating thread and low by less than {} KiB per thread allocating at \
+                 once otherwise\n{}",
                 o.per_alloc_ns(),
                 o.counted_ns,
                 o.uncounted_ns,
@@ -276,8 +292,13 @@ impl Calibration {
                 o.threads,
                 o.counted_mt_ns,
                 o.uncounted_mt_ns,
+                mod_alloc::PEAK_BATCH_BYTES >> 10,
+                peak_rss_text(),
             ),
-            Err(e) => format!("counting allocator overhead: none: {e}"),
+            Err(e) => format!(
+                "counting allocator overhead: none: {e}\n{}",
+                peak_rss_text()
+            ),
         }
     }
 

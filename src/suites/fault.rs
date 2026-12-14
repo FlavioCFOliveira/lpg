@@ -1380,7 +1380,7 @@ impl crate::ops::bulk::model::Source for FastSource {
             } else {
                 format!("v{i}")
             };
-            f(Ok(NodeIn {
+            f(Ok(&NodeIn {
                 file: file.clone(),
                 pos: Pos::Ordinal(i as u64 + 1),
                 id: Some(format!("n{i}")),
@@ -1403,7 +1403,7 @@ impl crate::ops::bulk::model::Source for FastSource {
         use crate::ops::bulk::model::{EdgeIn, Pos};
         let file: Arc<str> = Arc::from("fast");
         for i in 0..FAST_EDGES {
-            f(Ok(EdgeIn {
+            f(Ok(&EdgeIn {
                 file: file.clone(),
                 pos: Pos::Ordinal(i as u64 + 1),
                 id: None,

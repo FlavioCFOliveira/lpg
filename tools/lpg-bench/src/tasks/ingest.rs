@@ -6,7 +6,7 @@
 //!
 //! | Task | Measured work | Records |
 //! |---|---|---|
-//! | `BulkImport([threads=N])` | one `ImportMode::FastLoad` request of the whole source on `N` worker threads (lpg's default, every available thread, without it); the count is recorded as the figure `threads` | nodes + edges imported |
+//! | `BulkImport([threads=N])` | one `ImportMode::FastLoad` request of the whole source on `N` worker threads (lpg's default without it: the smaller of 8 and the available threads, `DEFAULT_WORKERS` in lpg's `src/ops/bulk/mod.rs`); the count is recorded as the figure `threads` | nodes + edges imported |
 //! | `TxImport(K[, batch=B][, node_batch=N])` | *K* sessions import disjoint node parts by `ImportMode::Transactional` requests, then create the edges by GQL batches of *B* edges | nodes + edges written |
 //! | `AddNodes` | the nodes of the next `ElementMaker` batch, `INSERT` in transactions of `tx.size` | nodes created |
 //! | `AddEdges` | the edges of the next batch, `MATCH … INSERT` | edges created |

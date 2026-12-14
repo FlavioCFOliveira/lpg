@@ -418,9 +418,9 @@ impl Source for Generated {
             labels: vec![label.to_owned()],
             props,
         };
-        f(Ok(node(1, "h".into(), "Hub", Vec::new())))?;
+        f(Ok(&node(1, "h".into(), "Hub", Vec::new())))?;
         for j in 0..LEAVES {
-            f(Ok(node(2 + j, format!("l{j}"), "Leaf", Vec::new())))?;
+            f(Ok(&node(2 + j, format!("l{j}"), "Leaf", Vec::new())))?;
         }
         for i in 0..self.nodes {
             let label = if i % 2 == 0 { "A" } else { "B" };
@@ -429,7 +429,7 @@ impl Source for Generated {
                 ("loc".to_owned(), Value::Point(Box::new(loc(i)))),
                 ("s".to_owned(), Value::String(format!("{i:048}").into())),
             ];
-            f(Ok(node(2 + LEAVES + i, format!("v{i}"), label, props)))?;
+            f(Ok(&node(2 + LEAVES + i, format!("v{i}"), label, props)))?;
         }
         Ok(())
     }
@@ -446,10 +446,15 @@ impl Source for Generated {
             props: Vec::new(),
         };
         for i in 0..HUB_DEGREE {
-            f(Ok(edge(1 + i, "h".into(), format!("l{}", i % LEAVES), "T")))?;
+            f(Ok(&edge(
+                1 + i,
+                "h".into(),
+                format!("l{}", i % LEAVES),
+                "T",
+            )))?;
         }
         for i in 0..self.nodes.saturating_sub(1) {
-            f(Ok(edge(
+            f(Ok(&edge(
                 1 + HUB_DEGREE + i,
                 format!("v{i}"),
                 format!("v{}", i + 1),
@@ -1094,7 +1099,7 @@ impl Source for QueryRows {
         let file: std::sync::Arc<str> = std::sync::Arc::from("generated");
         let half = self.n / 2;
         for i in 0..self.n {
-            f(Ok(NodeIn {
+            f(Ok(&NodeIn {
                 file: file.clone(),
                 pos: Pos::Ordinal(i + 1),
                 id: None,
@@ -1136,7 +1141,7 @@ impl Source for AlgoGraph {
     fn nodes(&mut self, f: &mut Sink<'_, NodeIn>) -> Result<(), crate::Error> {
         let file: std::sync::Arc<str> = std::sync::Arc::from("generated");
         for i in 0..self.nodes {
-            f(Ok(NodeIn {
+            f(Ok(&NodeIn {
                 file: file.clone(),
                 pos: Pos::Ordinal(i + 1),
                 id: Some(format!("a{i}")),
@@ -1151,7 +1156,7 @@ impl Source for AlgoGraph {
     fn edges(&mut self, f: &mut Sink<'_, EdgeIn>) -> Result<(), crate::Error> {
         let file: std::sync::Arc<str> = std::sync::Arc::from("generated");
         for j in 0..self.edges {
-            f(Ok(EdgeIn {
+            f(Ok(&EdgeIn {
                 file: file.clone(),
                 pos: Pos::Ordinal(j + 1),
                 id: None,

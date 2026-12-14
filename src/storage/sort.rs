@@ -78,8 +78,12 @@
 //! **Workers** (rmp #216, #219). A sort given more than one worker
 //! ([`Sorter::set_workers`]) sorts the index of each run in that many
 //! parts on scoped threads, each part in place, and merges the sorted
-//! parts as it writes the run, or as [`Sorted`] returns an in-memory sort:
-//! no memory beyond the index is used. DuckDB sorts each thread's run
+//! parts as [`Sorted`] returns an in-memory sort, or, for a run it
+//! spills, writes the run in key ranges, each range merged from its slice
+//! of every part and written to its own file on its own thread
+//! ([`Sorter::spill_ranges`]); a merge reads such a run's files one after
+//! the other. No memory beyond the index and the run's write buffer is
+//! used. DuckDB sorts each thread's run
 //! without a lock and merges the runs afterwards (R-DUCKDB @ `7d751a9`
 //! `src/common/sort/sort.cpp:269-352`, `TryFinishSink` and `Combine`);
 //! here the parts are one run's. Keys are unique in every sort that sets
@@ -181,7 +185,13 @@ pub(crate) struct Sorter {
     arena: Vec<u8>,
     index: Vec<usize>,
     out: Vec<u8>,
-    runs: Vec<SpillFile>,
+    /// The write buffers of a run written in key ranges on several
+    /// threads ([`Sorter::spill`]), together never larger than `out`'s
+    /// share.
+    outs: Vec<Vec<u8>>,
+    /// Each run: its files, in key order (one, unless it was written in
+    /// key ranges).
+    runs: Vec<Vec<SpillFile>>,
     /// Longest record seen, header included.
     longest: usize,
     /// Longest key seen.
@@ -269,6 +279,7 @@ impl Sorter {
             arena: Vec::new(),
             index: Vec::new(),
             out: Vec::new(),
+            outs: Vec::new(),
             runs: Vec::new(),
             longest: 0,
             longest_key: 0,
@@ -299,12 +310,22 @@ impl Sorter {
     /// Bytes the sort's buffers hold now: never above
     /// [`Sorter::granted`].
     pub(crate) fn allocated(&self) -> usize {
-        self.arena.capacity() + self.index.capacity() * INDEX_ENTRY + self.out.capacity()
+        self.arena.capacity()
+            + self.index.capacity() * INDEX_ENTRY
+            + self.out.capacity()
+            + self.outs.iter().map(Vec::capacity).sum::<usize>()
     }
 
     /// Runs written so far.
     pub(crate) fn runs(&self) -> usize {
         self.runs.len()
+    }
+
+    /// Files of the runs written so far (tests: runs written in key
+    /// ranges).
+    #[cfg(test)]
+    pub(crate) fn run_files(&self) -> usize {
+        self.runs.iter().map(Vec::len).sum()
     }
 
     /// Adds one record to a sort that owns its budget.
@@ -445,6 +466,7 @@ impl Sorter {
 
     /// The run writer's buffer, of its share of the grant.
     fn out_buffer(&mut self) -> Vec<u8> {
+        self.outs = Vec::new();
         let (out, _, _) = split(self.memory as usize);
         let out = out.max(BLOCK);
         if self.out.capacity() < out {
@@ -484,12 +506,20 @@ impl Sorter {
         }
     }
 
-    /// Writes the arena, sorted, as a new run.
+    /// Writes the arena, sorted, as a new run: in key ranges, one file per
+    /// range written on its own thread, when the index was sorted in
+    /// several parts and the write buffer holds a block per range
+    /// ([`Sorter::spill_ranges`]); else as one file.
     fn spill(&mut self) -> Result<()> {
         if self.index.is_empty() {
             return Ok(());
         }
         self.sort_index();
+        let (out, _, _) = split(self.memory as usize);
+        let ranges = self.parts.len().min(out.max(BLOCK) / BLOCK);
+        if ranges > 1 {
+            return self.spill_ranges(ranges, out.max(BLOCK));
+        }
         let out = self.out_buffer();
         let mut w = SpillWriter::new(self.dir.create()?, out)?;
         let mut parts = PartMerge::new(&self.parts, &self.arena, &self.index);
@@ -500,6 +530,120 @@ impl Sorter {
         let (mut run, out) = w.finish()?;
         run.close();
         self.out = out;
+        self.runs.push(vec![run]);
+        self.arena.clear();
+        self.index.clear();
+        Ok(())
+    }
+
+    /// [`Sorter::spill`] in `ranges` key ranges (rmp #216, #219): the
+    /// splitting keys are chosen by regular sampling of the sorted parts,
+    /// as Parallel Sorting by Regular Sampling does (Shi and Schaeffer,
+    /// "Parallel sorting by regular sampling", J. Parallel Distrib.
+    /// Comput. 14(4), 1992): `ranges - 1` evenly spaced keys of each part,
+    /// sorted, every `ranges`-th of them a splitter. Each range is merged
+    /// from its slice of every part and written to its own file on its own
+    /// thread, with a share of the write buffer (`out` bytes in all), so
+    /// the run is its files in range order. The merge that reads the run
+    /// reads its files one after the other ([`Merge`]): the run is the one
+    /// a single file would hold, record for record, as the keys of a sort
+    /// with workers are unique. GNU libstdc++'s parallel mode splits a
+    /// multiway merge the same way (`parallel/multiway_merge.h`,
+    /// `multiway_merge_sampling_splitting`; studied, nothing copied).
+    fn spill_ranges(&mut self, ranges: usize, out: usize) -> Result<()> {
+        let arena = &self.arena;
+        let key = |at: usize| record(arena, at).0;
+        // The parts, as index ranges.
+        let mut parts = Vec::with_capacity(self.parts.len());
+        let mut start = 0;
+        for &end in &self.parts {
+            parts.push((start, end));
+            start = end;
+        }
+        let index = &self.index;
+        let mut samples: Vec<usize> = Vec::with_capacity(parts.len() * ranges);
+        for &(s, e) in &parts {
+            for j in 1..ranges {
+                if e > s {
+                    samples.push(index[s + (e - s) * j / ranges]);
+                }
+            }
+        }
+        samples.sort_unstable_by(|a, b| key(*a).cmp(key(*b)));
+        let splitters: Vec<&[u8]> = (1..ranges)
+            .map(|k| key(samples[(samples.len() * k / ranges).min(samples.len() - 1)]))
+            .collect();
+        // For each range, its slice of every part: the records whose keys
+        // are at or above the range's splitter and below the next one.
+        let cut =
+            |p: (usize, usize), k: &[u8]| p.0 + index[p.0..p.1].partition_point(|&at| key(at) < k);
+        let mut slices: Vec<Vec<(usize, usize)>> = Vec::with_capacity(ranges);
+        for r in 0..ranges {
+            slices.push(
+                parts
+                    .iter()
+                    .map(|&p| {
+                        let lo = if r == 0 {
+                            p.0
+                        } else {
+                            cut(p, splitters[r - 1])
+                        };
+                        let hi = if r + 1 == ranges {
+                            p.1
+                        } else {
+                            cut(p, splitters[r])
+                        };
+                        (lo, hi.max(lo))
+                    })
+                    .collect(),
+            );
+        }
+        slices.retain(|sl| sl.iter().any(|&(lo, hi)| hi > lo));
+        // The write buffers: the single one is freed first, so that the
+        // sort never holds more than its share.
+        let each = (out / slices.len()).max(BLOCK) / BLOCK * BLOCK;
+        self.out = Vec::new();
+        self.outs.retain(|b| b.capacity() == each);
+        self.outs.truncate(slices.len());
+        while self.outs.len() < slices.len() {
+            self.outs.push(Vec::with_capacity(each));
+        }
+        let mut files = Vec::with_capacity(slices.len());
+        for _ in 0..slices.len() {
+            files.push(self.dir.create()?);
+        }
+        let bufs = std::mem::take(&mut self.outs);
+        let written: Vec<Result<(SpillFile, Vec<u8>)>> = std::thread::scope(|sc| {
+            let handles: Vec<_> = slices
+                .into_iter()
+                .zip(files)
+                .zip(bufs)
+                .map(|((sl, file), buf)| {
+                    sc.spawn(move || -> Result<(SpillFile, Vec<u8>)> {
+                        let mut w = SpillWriter::new(file, buf)?;
+                        let mut m = PartMerge::of(&sl, arena, index);
+                        while let Some(at) = m.next(arena, index) {
+                            let (k, v, _) = record(arena, at);
+                            write_record(&mut w, k, v)?;
+                        }
+                        w.finish()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                .collect()
+        });
+        let mut run = Vec::with_capacity(written.len());
+        for w in written {
+            // On an error the files written so far are dropped, which
+            // removes them.
+            let (mut f, buf) = w?;
+            f.close();
+            run.push(f);
+            self.outs.push(buf);
+        }
         self.runs.push(run);
         self.arena.clear();
         self.index.clear();
@@ -514,7 +658,7 @@ impl Sorter {
         let (mut run, out) = w.finish()?;
         run.close();
         self.out = out;
-        self.runs.push(run);
+        self.runs.push(vec![run]);
         Ok(())
     }
 
@@ -565,6 +709,7 @@ impl Sorter {
         self.arena = Vec::new();
         self.index = Vec::new();
         self.out = Vec::new();
+        self.outs = Vec::new();
         // A refill keeps the part of a record already read and adds at
         // least one whole block.
         let read = (self.longest + BLOCK).max(MIN_READ);
@@ -587,7 +732,7 @@ impl Sorter {
                 .min(fan_in - 1)
                 .max(2)
                 .min(self.runs.len());
-            let inputs: Vec<SpillFile> = self.runs.drain(..group).collect();
+            let inputs: Vec<Vec<SpillFile>> = self.runs.drain(..group).collect();
             let buf = (left - heap) / group - heap;
             let mut m = Merge::open(inputs, buf)?;
             let mut w = SpillWriter::new(self.dir.create()?, Vec::with_capacity(out))?;
@@ -599,7 +744,7 @@ impl Sorter {
             run.close();
             // Removes the merged runs.
             drop(m);
-            self.runs.push(run);
+            self.runs.push(vec![run]);
         }
         let buf = (memory - heap) / self.runs.len() - heap;
         let merge = Merge::open(std::mem::take(&mut self.runs), buf)?;
@@ -625,15 +770,21 @@ struct PartMerge {
 
 impl PartMerge {
     fn new(ends: &[usize], arena: &[u8], index: &[usize]) -> PartMerge {
-        let mut m = PartMerge {
-            pos: Vec::with_capacity(ends.len()),
-            heap: Vec::with_capacity(ends.len()),
-        };
+        let mut ranges = Vec::with_capacity(ends.len());
         let mut start = 0;
         for &end in ends {
-            m.pos.push((start, end));
+            ranges.push((start, end));
             start = end;
         }
+        PartMerge::of(&ranges, arena, index)
+    }
+
+    /// The merge of the sorted index ranges `ranges`.
+    fn of(ranges: &[(usize, usize)], arena: &[u8], index: &[usize]) -> PartMerge {
+        let mut m = PartMerge {
+            pos: ranges.to_vec(),
+            heap: Vec::with_capacity(ranges.len()),
+        };
         for p in 0..m.pos.len() {
             if m.pos[p].0 < m.pos[p].1 {
                 m.heap.push(p);
@@ -724,9 +875,12 @@ impl Ord for Head {
     }
 }
 
-/// A k-way merge of runs. Dropping it removes them.
+/// A k-way merge of runs, each run read file after file. Dropping it
+/// removes them.
 struct Merge {
     readers: Vec<RecordReader>,
+    /// The files of each run after the one its reader reads.
+    rest: Vec<std::collections::VecDeque<SpillFile>>,
     heap: BinaryHeap<Head>,
     /// The run whose record was returned last; it advances on the next call.
     last: Option<usize>,
@@ -734,30 +888,54 @@ struct Merge {
 }
 
 impl Merge {
-    fn open(runs: Vec<SpillFile>, buf: usize) -> Result<Merge> {
+    fn open(runs: Vec<Vec<SpillFile>>, buf: usize) -> Result<Merge> {
         let mut m = Merge {
             readers: Vec::with_capacity(runs.len()),
+            rest: Vec::with_capacity(runs.len()),
             heap: BinaryHeap::with_capacity(runs.len()),
             last: None,
             spare: Vec::new(),
         };
-        for (i, mut run) in runs.into_iter().enumerate() {
-            run.reopen()?;
-            let mut reader = RecordReader::new(run, Vec::with_capacity(buf));
-            if reader.fill()? {
-                let key = reader.current().0.to_vec();
+        for run in runs {
+            let mut files: std::collections::VecDeque<SpillFile> = run.into();
+            let Some(mut first) = files.pop_front() else {
+                continue;
+            };
+            let i = m.readers.len();
+            first.reopen()?;
+            m.readers
+                .push(RecordReader::new(first, Vec::with_capacity(buf)));
+            m.rest.push(files);
+            if m.fill(i)? {
+                let key = m.readers[i].current().0.to_vec();
                 m.heap.push(Head { key, run: i });
             }
-            m.readers.push(reader);
         }
         Ok(m)
     }
 
+    /// [`RecordReader::fill`] of run `i`, which goes on to the run's next
+    /// file at the end of one, removing the one read.
+    fn fill(&mut self, i: usize) -> Result<bool> {
+        loop {
+            if self.readers[i].fill()? {
+                return Ok(true);
+            }
+            let Some(mut next) = self.rest[i].pop_front() else {
+                return Ok(false);
+            };
+            next.reopen()?;
+            let buf = self.readers[i].take_buf();
+            // The reader of the file read is replaced, which removes it.
+            self.readers[i] = RecordReader::new(next, buf);
+        }
+    }
+
     fn next(&mut self) -> Result<Option<(&[u8], &[u8])>> {
         if let Some(run) = self.last.take() {
-            let r = &mut self.readers[run];
-            r.advance();
-            if r.fill()? {
+            self.readers[run].advance();
+            if self.fill(run)? {
+                let r = &self.readers[run];
                 let mut key = self.spare.pop().unwrap_or_default();
                 key.clear();
                 key.extend_from_slice(r.current().0);

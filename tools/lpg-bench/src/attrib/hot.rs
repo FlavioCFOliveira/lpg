@@ -331,20 +331,69 @@ pub fn attribute_heap(
     names: &BTreeMap<u64, String>,
     marker_base: usize,
 ) -> Result<BTreeMap<String, HeapTally>, String> {
+    attribute_heap_read(text.as_bytes(), names, marker_base)
+}
+
+/// A task's allocations, bytes, and per site id (allocations, bytes).
+type SiteTally = (u64, u64, std::collections::HashMap<u32, (u64, u64)>);
+
+/// [`attribute_heap`] over a reader, one line at a time (rmp #193 defect
+/// (c), #217): the memory it holds grows with the recording's strings,
+/// instruction pointers, traces and allocation infos, which heaptrack
+/// writes once each, not with its allocation events, the bulk of a
+/// recording. Function and site names are interned, so each is held once.
+/// Reading the whole decompressed text into memory was killed at 4 GiB and
+/// 8 GiB on a 139 MB recording (rmp #221 FINDING 1888).
+///
+/// # Errors
+///
+/// A malformed line, or a read error.
+pub fn attribute_heap_read(
+    mut r: impl std::io::BufRead,
+    names: &BTreeMap<u64, String>,
+    marker_base: usize,
+) -> Result<BTreeMap<String, HeapTally>, String> {
     let mut strings: Vec<String> = vec![String::new()];
+    // Interned function and site names.
+    let mut name_ids: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+    let mut name_of: Vec<String> = Vec::new();
+    let mut intern = |s: String, name_of: &mut Vec<String>| -> u32 {
+        if let Some(&i) = name_ids.get(&s) {
+            return i;
+        }
+        let i = u32::try_from(name_of.len()).unwrap_or(u32::MAX);
+        name_of.push(s.clone());
+        name_ids.insert(s, i);
+        i
+    };
+    let empty = intern(String::new(), &mut name_of);
+    let only = intern("[allocator only]".to_owned(), &mut name_of);
     // ip index → function name.
-    let mut ips: Vec<String> = vec![String::new()];
+    let mut ips: Vec<u32> = vec![empty];
     // trace index → (ip index, parent).
     let mut traces: Vec<(usize, usize)> = vec![(0, 0)];
     // info index → (size, trace).
     let mut infos: Vec<(u64, usize)> = Vec::new();
     let mut open: BTreeMap<u64, ()> = BTreeMap::new();
-    let mut site_of: BTreeMap<usize, String> = BTreeMap::new();
-    let mut out: BTreeMap<String, HeapTally> = BTreeMap::new();
+    let mut site_of: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+    let mut tallies: BTreeMap<&str, SiteTally> = BTreeMap::new();
     let base = marker_base as u64;
     let max_run = names.keys().max().copied().unwrap_or(0);
-    for (n, line) in text.lines().enumerate() {
-        let bad = || format!("heaptrack line {}: {line:?}", n + 1);
+    let mut line = String::new();
+    let mut n = 0usize;
+    loop {
+        line.clear();
+        let read = r
+            .read_line(&mut line)
+            .map_err(|e| format!("heaptrack line {}: {e}", n + 1))?;
+        if read == 0 {
+            break;
+        }
+        n += 1;
+        // As `str::lines`: without its `\n` or `\r\n`.
+        let line = line.strip_suffix('\n').unwrap_or(&line);
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        let bad = || format!("heaptrack line {n}: {line:?}");
         let mut it = line.splitn(3, ' ');
         let tag = it.next().unwrap_or("");
         match tag {
@@ -353,9 +402,11 @@ pub fn attribute_heap(
                 strings.push(it.next().unwrap_or("").to_owned());
             }
             "i" => {
-                let toks: Vec<&str> = line.split(' ').collect();
+                let mut toks = line.split(' ');
+                let (_, ip, module, function) =
+                    (toks.next(), toks.next(), toks.next(), toks.next());
                 // i ip module [function file line]...
-                let name = match toks.get(3).and_then(|t| hex(t)) {
+                let name = match function.and_then(hex) {
                     // heaptrack stores Rust symbols mangled (v0 or legacy):
                     // demangled, without the hash, so that allocator frames
                     // are recognised and sites are readable.
@@ -364,16 +415,16 @@ pub fn attribute_heap(
                         .map(|s| format!("{:#}", rustc_demangle::demangle(s)))
                         .unwrap_or_default(),
                     None => {
-                        let m = toks
-                            .get(2)
-                            .and_then(|t| hex(t))
+                        let m = module
+                            .and_then(hex)
                             .and_then(|m| strings.get(usize::try_from(m).unwrap_or(0)))
                             .cloned()
                             .unwrap_or_default();
-                        format!("0x{} ({m})", toks.get(1).unwrap_or(&""))
+                        format!("0x{} ({m})", ip.unwrap_or(""))
                     }
                 };
-                ips.push(name);
+                let id = intern(name, &mut name_of);
+                ips.push(id);
             }
             "t" => {
                 let ip = it.next().and_then(hex).ok_or_else(bad)?;
@@ -407,33 +458,32 @@ pub fn attribute_heap(
                 if open.is_empty() {
                     continue;
                 }
-                let site = site_of
-                    .entry(trace)
-                    .or_insert_with(|| {
-                        let mut t = trace;
-                        let mut guard = 0;
-                        while t != 0 && guard < 256 {
-                            let (ip, parent) = traces.get(t).copied().unwrap_or((0, 0));
-                            let f = ips.get(ip).cloned().unwrap_or_default();
-                            if !f.is_empty() && !allocator_frame(&f) {
-                                return f;
-                            }
-                            t = parent;
-                            guard += 1;
+                let site = *site_of.entry(trace).or_insert_with(|| {
+                    let mut t = trace;
+                    let mut guard = 0;
+                    while t != 0 && guard < 256 {
+                        let (ip, parent) = traces.get(t).copied().unwrap_or((0, 0));
+                        let f = ips.get(ip).copied().unwrap_or(empty);
+                        let fname = &name_of[f as usize];
+                        if !fname.is_empty() && !allocator_frame(fname) {
+                            return f;
                         }
-                        "[allocator only]".to_owned()
-                    })
-                    .clone();
-                let mut seen = std::collections::BTreeSet::new();
+                        t = parent;
+                        guard += 1;
+                    }
+                    only
+                });
+                let mut seen: Vec<&str> = Vec::new();
                 for run in open.keys() {
                     let Some(name) = names.get(run) else { continue };
-                    if !seen.insert(name) {
+                    if seen.contains(&name.as_str()) {
                         continue;
                     }
-                    let h = out.entry(name.clone()).or_default();
-                    h.allocations += 1;
-                    h.bytes += size;
-                    let e = h.sites.entry(site.clone()).or_default();
+                    seen.push(name);
+                    let h = tallies.entry(name).or_default();
+                    h.0 += 1;
+                    h.1 += size;
+                    let e = h.2.entry(site).or_default();
                     e.0 += 1;
                     e.1 += size;
                 }
@@ -441,7 +491,22 @@ pub fn attribute_heap(
             _ => {}
         }
     }
-    Ok(out)
+    Ok(tallies
+        .into_iter()
+        .map(|(task, (allocations, bytes, sites))| {
+            (
+                task.to_owned(),
+                HeapTally {
+                    allocations,
+                    bytes,
+                    sites: sites
+                        .into_iter()
+                        .map(|(s, v)| (name_of[s as usize].clone(), v))
+                        .collect(),
+                },
+            )
+        })
+        .collect())
 }
 
 fn top(m: &BTreeMap<String, u64>, n: usize) -> Vec<(String, u64)> {
@@ -475,25 +540,48 @@ pub fn off_cpu_status() -> Result<(), String> {
     Ok(())
 }
 
-fn decompress(path: &Path) -> Result<String, String> {
+/// Attributes the heaptrack recording `path`, read as a stream: from
+/// `zstd -dc` or `gzip -dc` for a compressed one, else from the file
+/// ([`attribute_heap_read`]).
+fn attribute_recording(
+    path: &Path,
+    names: &BTreeMap<u64, String>,
+) -> Result<BTreeMap<String, HeapTally>, String> {
     let name = path.to_string_lossy();
     let (tool, args): (&str, &[&str]) = if name.ends_with(".zst") {
         ("zstd", &["-dc"])
     } else if name.ends_with(".gz") {
         ("gzip", &["-dc"])
     } else {
-        return std::fs::read_to_string(path).map_err(|e| format!("read {name}: {e}"));
+        let f = std::fs::File::open(path).map_err(|e| format!("read {name}: {e}"))?;
+        return attribute_heap_read(
+            std::io::BufReader::with_capacity(1 << 20, f),
+            names,
+            crate::ext::MARKER_BASE,
+        );
     };
     let program = crate::profile::require(tool)?;
-    let out = std::process::Command::new(program)
+    let mut child = std::process::Command::new(program)
         .args(args)
         .arg(path)
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .spawn()
         .map_err(|e| format!("run {tool}: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("{tool} -dc {name} failed: {}", out.status));
+    let out = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("{tool}: no output pipe"))?;
+    let r = attribute_heap_read(
+        std::io::BufReader::with_capacity(1 << 20, out),
+        names,
+        crate::ext::MARKER_BASE,
+    );
+    let status = child.wait().map_err(|e| format!("wait for {tool}: {e}"))?;
+    let tallies = r?;
+    if !status.success() {
+        return Err(format!("{tool} -dc {name} failed: {status}"));
     }
-    String::from_utf8(out.stdout).map_err(|e| format!("{name}: {e}"))
+    Ok(tallies)
 }
 
 /// After a profiled run: reads `dir/results.jsonl` and the profile, writes
@@ -530,8 +618,7 @@ pub fn post_process(dir: &Path, heap: bool) -> Result<String, String> {
                     .is_some_and(|n| n.to_string_lossy().starts_with("heaptrack."))
             })
             .ok_or_else(|| format!("no heaptrack recording in {}", dir.display()))?;
-        let text = decompress(&rec)?;
-        let tallies = attribute_heap(&text, &names, crate::ext::MARKER_BASE)?;
+        let tallies = attribute_recording(&rec, &names)?;
         out.push_str(&format!(
             "\n------------> Allocation sites per task (heaptrack, top {TOP_N} by bytes and by count; marker allocations at task boundaries excluded)\n"
         ));

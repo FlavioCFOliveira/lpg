@@ -16,8 +16,8 @@
 # (default) their BFS-closed prefixes, at --set graph.scale=full the whole
 # graphs (rmp #211). Vertices are (:V {id}),
 # edges [:E {weight}] (rmp #111).
-# Round 1: "BulkLoad" (lpg's default worker count: every available
-# thread), CheckIntegrity, "ScanCold" after EvictOsCache, "ScanWarm".
+# Round 1: "BulkLoad" (lpg's default worker count: the smaller of 8
+# and the available threads), CheckIntegrity, "ScanCold" after EvictOsCache, "ScanWarm".
 # Rounds 2-5: "BulkScaling", the bulk importer on K worker threads
 # (BulkImport(threads=K), rmp #216, #217) on its own fresh database; then
 # the index on V.id (TxImport's edge batches match their endpoints by id),
