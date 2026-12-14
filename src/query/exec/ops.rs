@@ -556,9 +556,8 @@ impl Operator for Scan {
             row[self.slot] = Value::Node(id);
             b.push_owned(row);
         }
-        // A chunk merged with the transaction's own writes can hold more
-        // than a batch; the excess is rare and small, and is returned as
-        // one larger batch rather than lost.
+        // A chunk holds at most `BATCH` elements, own writes included
+        // (rmp #212), so the batch is never over its limit.
         Ok(Some(b))
     }
 

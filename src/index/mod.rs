@@ -1824,10 +1824,11 @@ impl Transaction {
     /// The elements of index `id` of graph `g` whose keys, without the
     /// index's own prefix (its identifier; none for a lookup index), lie
     /// in `[lo, hi)`, `hi` `None` for the end of the index, in key order,
-    /// reading at most `limit` committed index entries: the index entries
-    /// the snapshot sees, with this transaction's record changes applied,
-    /// up to the last one read, and the key (without the index's prefix)
-    /// to resume from, `None` when the range is done (rmp #45). The range
+    /// reading at most `limit` keys, committed and own-write ones together,
+    /// so at most `limit` elements (rmp #212): the index entries the
+    /// snapshot sees, with this transaction's record changes applied, up
+    /// to the last key read, and the key (without the index's prefix) to
+    /// resume from, `None` when the range is done (rmp #45). The range
     /// read is recorded as a read (TS-15).
     ///
     /// The committed entries come from one cursor ([`Transaction::cursor`]),
@@ -1872,39 +1873,68 @@ impl Transaction {
             Ok(d) => d,
             Err(e) => return Err(self.abort_with(e)),
         };
-        let mut head: Option<Vec<u8>> = derived.next()?.map(|(k, _)| k.to_vec());
+        // The next derived key in the range, `None` past its end.
+        let mut next_derived = || -> Result<Option<Vec<u8>>> {
+            Ok(derived
+                .next()?
+                .map(|(k, _)| k.to_vec())
+                .filter(|d| fhi.as_deref().is_none_or(|h| d.as_slice() < h)))
+        };
+        let mut head = next_derived()?;
         let mut out = Vec::new();
         let mut resume = None;
+        // The keys consumed from both sources, merged in key order: a
+        // derived key equal to a committed one is one key (the same
+        // element, changed, so its committed entry is left out). Counting
+        // both bounds the chunk at `limit` elements even when every key is
+        // derived (rmp #212: 2 000 keys inserted earlier in the same
+        // transaction made one 2 000-element chunk).
         let mut n = 0usize;
         let mut c = self.cursor(t, &flo, fhi.as_deref(), ScanMode::Normal)?;
-        while let Some((k, _)) = c.next()? {
-            n += 1;
-            let k = k.to_vec();
-            while let Some(d) = head.take_if(|d| d.as_slice() < k.as_slice()) {
-                out.extend(element_of_key(&d));
-                head = derived.next()?.map(|(k, _)| k.to_vec());
+        let mut committed: Option<Vec<u8>> = None;
+        let mut exhausted = false;
+        while n < limit {
+            if committed.is_none() && !exhausted {
+                committed = c.next()?.map(|(k, _)| k.to_vec());
+                exhausted = committed.is_none();
             }
-            let e = element_of_key(&k);
-            let changed = match e {
-                Some(e) if own.changed => c.writes(elements, &element_key(e))?,
-                _ => false,
+            let k = match (&head, &committed) {
+                (None, None) => break,
+                (Some(d), Some(k)) if d.as_slice() < k.as_slice() => None,
+                (Some(_), None) => None,
+                (_, Some(_)) => committed.take(),
             };
-            if !changed {
-                out.extend(e);
-            }
+            let key = match k {
+                Some(k) => {
+                    let e = element_of_key(&k);
+                    let changed = match e {
+                        Some(e) if own.changed => c.writes(elements, &element_key(e))?,
+                        _ => false,
+                    };
+                    if head.as_deref() == Some(k.as_slice()) {
+                        // Its derived key replaces it.
+                        head = next_derived()?;
+                        out.extend(e);
+                    } else if !changed {
+                        out.extend(e);
+                    }
+                    k
+                }
+                None => {
+                    let d = head.take().expect("a derived key is next");
+                    out.extend(element_of_key(&d));
+                    head = next_derived()?;
+                    d
+                }
+            };
+            n += 1;
             if n >= limit {
-                let mut r = k;
+                let mut r = key;
                 r.push(0);
                 resume = Some(r);
-                break;
             }
         }
         drop(c);
-        let chunk_hi = resume.as_deref().or(fhi.as_deref());
-        while let Some(d) = head.take_if(|d| chunk_hi.is_none_or(|h| d.as_slice() < h)) {
-            out.extend(element_of_key(&d));
-            head = derived.next()?.map(|(k, _)| k.to_vec());
-        }
         let resume = resume.map(|r| r[prefix.len()..].to_vec());
         Ok((out, resume))
     }

@@ -2168,3 +2168,156 @@ mod exists_cost {
         tx.commit().unwrap();
     }
 }
+
+/// rmp #212: a scan over nodes written earlier in the same transaction (an
+/// index read merged with the transaction's own writes) returns batches of
+/// at most `BATCH` rows; the `AssertingOperator` each operator is wrapped
+/// in panics on a larger one.
+mod own_write_batches {
+    use super::support::{rows, rows_in, session};
+    use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
+    use crate::index::{Entity, SchemaKind};
+    use crate::query::exec::{BATCH, Params, explain};
+    use crate::tx::tests::db;
+    use crate::tx::{Isolation, Transaction};
+    use crate::types::Value;
+
+    /// More nodes than a batch holds (the 2 000 of the rmp #212
+    /// reproduction), so a scan over them needs two chunks.
+    const N: i64 = 2_000;
+
+    fn list(n: std::ops::Range<i64>) -> Value {
+        Value::List(n.map(Value::Int).collect::<Vec<_>>().into())
+    }
+
+    fn params(fields: &[(&str, Value)]) -> Params {
+        fields
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect()
+    }
+
+    /// The operator names of the plan of `text` in `tx`.
+    fn plan(tx: &mut Transaction, text: &str, p: &Params) -> Vec<String> {
+        fn walk(d: &crate::query::plan::Description, out: &mut Vec<String>) {
+            out.push(d.name.clone());
+            d.children.iter().for_each(|c| walk(c, out));
+        }
+        let d = explain(text, tx, &session(), p).unwrap();
+        let mut out = Vec::new();
+        walk(&d, &mut out);
+        out
+    }
+
+    /// The sorted `id`s `text` returns in `tx`.
+    fn ids(tx: &mut Transaction, text: &str) -> Vec<i64> {
+        let mut v: Vec<i64> = rows_in(tx, text, &Params::new())
+            .unwrap()
+            .into_iter()
+            .map(|r| match r[0] {
+                Value::Int(i) => i,
+                ref other => panic!("{other:?}"),
+            })
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    fn insert(tx: &mut Transaction, n: std::ops::Range<i64>) {
+        rows_in(
+            tx,
+            "FOR i IN $ids INSERT (:N {id: i})",
+            &params(&[("ids", list(n))]),
+        )
+        .unwrap();
+    }
+
+    /// The reproduction of rmp #212: 2 000 nodes inserted, then matched
+    /// by label in the same transaction; and a plain label scan over them.
+    #[test]
+    fn label_scan_over_own_inserts() {
+        const { assert!(N as usize > BATCH) };
+        let (_d, e) = db();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        insert(&mut tx, 0..N);
+        let q = "FOR r IN $rows MATCH (a:N {id: r.s}), (b:N {id: r.d}) INSERT (a)-[:E]->(b)";
+        let rec = |s: i64, d: i64| {
+            Value::Record(
+                vec![
+                    (crate::sync::Arc::from("s"), Value::Int(s)),
+                    (crate::sync::Arc::from("d"), Value::Int(d)),
+                ]
+                .into(),
+            )
+        };
+        let p = params(&[(
+            "rows",
+            Value::List(vec![rec(0, N - 1), rec(N - 1, 1)].into()),
+        )]);
+        assert!(
+            plan(&mut tx, q, &p).iter().any(|n| n == "NodeByLabelScan"),
+            "a label scan"
+        );
+        rows_in(&mut tx, q, &p).unwrap();
+        assert_eq!(
+            ids(&mut tx, "MATCH (n:N) RETURN n.id"),
+            (0..N).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            rows_in(
+                &mut tx,
+                "MATCH ()-[r:E]->() RETURN count(r)",
+                &Params::new()
+            )
+            .unwrap(),
+            vec![vec![Value::Int(2)]]
+        );
+        tx.commit().unwrap();
+    }
+
+    /// The merge of committed and own-write keys: committed nodes, some
+    /// changed (their derived key equals their committed one), some
+    /// deleted, and new ones, read by a label scan and by a range seek.
+    #[test]
+    fn scans_merge_committed_and_own_keys() {
+        let (_d, e) = db();
+        let l = e.token(TokenKind::Label, "N").unwrap();
+        let k = e.token(TokenKind::PropertyKey, "id").unwrap();
+        let ix = e
+            .create_index(DEFAULT_GRAPH_ID, SchemaKind::Range, Entity::Node, l, &[k])
+            .unwrap();
+        e.wait_index(ix).unwrap();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        insert(&mut tx, 0..N);
+        tx.commit().unwrap();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        insert(&mut tx, N..2 * N);
+        let each = |tx: &mut Transaction, q: &str, keep: fn(&i64) -> bool| {
+            let v: Vec<Value> = (0..N).filter(keep).map(Value::Int).collect();
+            rows_in(tx, q, &params(&[("ids", Value::List(v.into()))])).unwrap();
+        };
+        each(
+            &mut tx,
+            "FOR i IN $ids MATCH (n:N {id: i}) SET n.x = 1",
+            |i| i % 3 == 0,
+        );
+        each(&mut tx, "FOR i IN $ids MATCH (n:N {id: i}) DELETE n", |i| {
+            i % 7 == 1
+        });
+        let want: Vec<i64> = (0..2 * N).filter(|i| *i >= N || i % 7 != 1).collect();
+        let seek = "MATCH (n:N) WHERE n.id >= 0 RETURN n.id";
+        assert!(
+            plan(&mut tx, seek, &Params::new())
+                .iter()
+                .any(|n| n == "NodeIndexSeekByRange"),
+            "a range seek"
+        );
+        assert_eq!(ids(&mut tx, seek), want);
+        assert_eq!(ids(&mut tx, "MATCH (n:N) RETURN n.id"), want);
+        tx.commit().unwrap();
+        assert_eq!(
+            rows(&e, "MATCH (n:N) RETURN count(n)"),
+            vec![vec![Value::Int(want.len() as i64)]]
+        );
+    }
+}
