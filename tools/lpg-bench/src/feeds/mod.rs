@@ -13,7 +13,11 @@
 //! * [`synthetic`]: the seeded Zipf generator of lpg's `src/lab/
 //!   generator.rs`, ported (`graph.source=synthetic`).
 //! * [`subgraph`]: a seeded random-walk subgraph sample of a dataset
-//!   (`graph.source=<dataset>:subgraph(n=…, seed=…)`, rmp #207).
+//!   (`graph.source=<dataset>:subgraph(n=…, seed=…)`, rmp #207), or the
+//!   BFS-closed prefix of a Graphalytics graph
+//!   (`graph.source=graphalytics:<graph>:prefix(n=…)`, rmp #211).
+//! * [`scale`]: `graph.scale=dev|full`, the development subsets or the
+//!   full data for every suite file (rmp #211).
 //! * [`element_maker::ElementMaker`]: batches of nodes and edges for write
 //!   tasks (`batch.size`), `source.forever`, the exhaustion signal
 //!   ([`crate::task::TaskError::NoMoreData`]) and `ResetInputs`.
@@ -27,6 +31,7 @@
 pub mod element_maker;
 pub mod graph_source;
 pub mod query_maker;
+pub mod scale;
 pub mod subgraph;
 pub mod synthetic;
 
@@ -61,8 +66,10 @@ pub struct Sources {
 fn shape(run: &PerfRunData) -> String {
     let cfg = run.config();
     let mut s = String::new();
+    // The source as the scale maps it: a change of `graph.scale` is a new
+    // source.
+    s.push_str(&format!("graph.source={:?}\n", scale::source(&cfg)));
     for k in [
-        "graph.source",
         "batch.size",
         "source.forever",
         "synthetic.nodes",
@@ -77,7 +84,12 @@ fn shape(run: &PerfRunData) -> String {
         s.push('\n');
     }
     // The size of a subgraph sample may come from a by-round property.
-    if let Some(Ok(sp)) = cfg.get_str("graph.source").and_then(subgraph::parse) {
+    if let Some(Ok(sp)) = scale::source(&cfg)
+        .ok()
+        .flatten()
+        .as_deref()
+        .and_then(subgraph::parse)
+    {
         s.push_str(&format!("subgraph n={:?}\n", sp.n_in(&cfg, cfg.round())));
     }
     s
@@ -138,6 +150,16 @@ pub(crate) fn required(run: &PerfRunData, name: &str) -> Result<String, TaskErro
         .get_str(name)
         .map(str::to_owned)
         .ok_or_else(|| TaskError::Fatal(format!("the property {name} is required and not set")))
+}
+
+/// `graph.source` at the run's scale ([`scale`]), or a fatal error when it
+/// is not set or `graph.scale` is invalid.
+pub(crate) fn scaled_source(run: &PerfRunData) -> Result<String, TaskError> {
+    scale::source(&run.config())
+        .map_err(TaskError::Fatal)?
+        .ok_or_else(|| {
+            TaskError::Fatal("the property graph.source is required and not set".to_owned())
+        })
 }
 
 /// A typed property with a default, or a fatal error.

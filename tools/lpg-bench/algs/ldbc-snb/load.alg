@@ -8,9 +8,9 @@
 # Pattern: Lucene conf/indexing-multithreaded.alg (rounds of thread counts)
 # @ 3d903e3, Apache-2.0; the two paths are sprint 9's (rmp #108, #110).
 #
-# Data: graph.source=snb:quick is SF0.1; --set graph.source=snb:monster is
-# SF1 (persistent storage). Dataset, data model (KNOWS in both directions)
-# and conversion: sprint 9 rmp #110.
+# Data: graph.source=snb is SF0.1 at graph.scale=dev (default) and SF1 at
+# --set graph.scale=full (persistent storage; rmp #211). Dataset, data
+# model (KNOWS in both directions) and conversion: sprint 9 rmp #110.
 # Round 1: "BulkLoad", CheckIntegrity, "ScanCold" after EvictOsCache,
 # "ScanWarm". Rounds 2-5: the key indexes (TxImport's edge batches match
 # their endpoints by id; it creates none), then "ParallelLoad" with
@@ -30,7 +30,7 @@
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/ldbc-snb/load.alg
 
-graph.source=snb:quick
+graph.source=snb
 batch.size=1000
 # TxImport's edge batches (rmp #119: batch= or tx.size): 128, the geometric middle
 # of the 64..=256 range the sprint 9 dataset harness draws per seed

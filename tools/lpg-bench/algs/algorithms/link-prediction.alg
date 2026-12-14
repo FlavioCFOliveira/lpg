@@ -2,22 +2,30 @@
 #
 # Purpose: what node similarity costs on a bipartite (Person-Tag) and a social (KNOWS)
 # graph, and what each link-prediction function costs per call.
-# Data: SNB KNOWS subgraph size rounds, snb:quick (Person-HAS_INTEREST->Tag, KNOWS).
+# Data: SNB KNOWS subgraph size rounds, snb (Person-HAS_INTEREST->Tag, KNOWS).
 #
 # Pattern: Lucene conf/*.alg rounds of a setting (lucene/benchmark @ 3d903e3) and
 # luceneutil per-task competitions (@ 0617f58), both Apache-2.0; the study table
 # with each entry's input, parameters, complexity and memory class is rmp #128's
 # DECISION comments.
 #
+# Scale: graph.scale=dev (default) loads the development subsets (snb: SF0.1;
+# portal-base: the 2025 files; graphalytics:<wiki-Talk|kgs|dota-league>: the
+# BFS-closed prefix of feeds::scale::DEV_PREFIX), graph.scale=full the full data
+# (snb: SF1; portal-base: every file; the whole graphs); rmp #211.
+#
 # Rounds: parallel entries run in a "ConcRounds" sequence over concurrency 1, 2, 4,
 # 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds-<tag>"
-# load, at each size, a seeded random-walk subgraph sample of the entry's dataset
-# (graph.source=<dataset>:subgraph(n=sizes.<tag>, ...), column n_<tag>; rmp #207),
-# or, where an entry needs a synthetic shape or property, a seeded synthetic graph
-# (columns n, m; Zipf skew synthetic.skew); both derive from the static seed, so
-# every process loads the same graph. The panel fits the growth exponent over the
-# rounds; a sweep written as named sequences is fitted through its property
-# growth.sizes.<group>. Entries there pass their concurrency explicitly.
+# load, at each size, nested BFS-closed prefixes of a Graphalytics graph
+# (graph.source=graphalytics:<graph>:prefix(n=sizes.<tag>), at most the
+# development prefix, so the same graphs at both scales; rmp #211), a seeded
+# random-walk subgraph sample of SNB KNOWS (graph.source=snb:subgraph(n=sizes.knows,
+# ...); rmp #207), or, where an entry needs a synthetic shape or property, a
+# seeded synthetic graph (columns n, m; Zipf skew synthetic.skew); the samples
+# derive from the static seed, so every process loads the same graph. The panel
+# fits the growth exponent over the rounds; a sweep written as named sequences
+# is fitted through its property growth.sizes.<group>. Entries there pass their
+# concurrency explicitly.
 # "CapRounds" reopen the last dataset under the memory.cap values (column cap).
 # Synthetic properties (vectors, coordinates, prizes, capacities) are written by
 # a "set-*" GqlWrite statement; values are a fixed-constant hash of the node key,
@@ -40,7 +48,7 @@
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/algorithms/link-prediction.alg
 #      (I/O and durability columns are valid on persistent storage only.)
 
-graph.source=snb:quick:subgraph(n=sizes.knows, seed=1, types=KNOWS)
+graph.source=snb:subgraph(n=sizes.knows, seed=1, types=KNOWS)
 memory.cap=1G
 batch.size=1000
 concurrency=conc:1:2:4:8:16
@@ -61,7 +69,7 @@ tasks.sample.SameCommunity=MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a AS a, 
 tasks.sample.TotalNeighbors=MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a AS a, b AS b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 200
 
 # --- Size rounds: ALG-105 (up to O(n^2) pairs) on random-walk subgraphs of SNB KNOWS.
-SetProp(graph.source, snb:quick:subgraph(n=sizes.knows, seed=1, types=KNOWS))
+SetProp(graph.source, snb:subgraph(n=sizes.knows, seed=1, types=KNOWS))
 SetProp(sizes.knows, n_knows:200:400:800:1600)
 { "SizeRounds-knows"
     ResetSystemErase
@@ -75,8 +83,8 @@ SetProp(sizes.knows, n_knows:200:400:800:1600)
     NewRound
 } : 4
 
-# --- LDBC SNB SF0.1: node similarity on Person-HAS_INTEREST->Tag (bipartite) and KNOWS; link prediction on KNOWS pairs.
-SetProp(graph.source, snb:quick)
+# --- LDBC SNB: node similarity on Person-HAS_INTEREST->Tag (bipartite) and KNOWS; link prediction on KNOWS pairs.
+SetProp(graph.source, snb)
 ResetSystemErase
 CreateDatabase
 BulkImport

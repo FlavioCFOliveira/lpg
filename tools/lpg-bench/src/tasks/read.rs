@@ -32,8 +32,11 @@
 //! parameters> | data v<n>`, `n` the run's data version (writes so far):
 //! executions of one query with the same parameters must agree across
 //! threads and rounds while no write ran, and across competitors (TS-30
-//! Correctness). A read during which a write committed is not checked,
-//! and the report counts it. `Query` checks only a complete result, or an
+//! Correctness). A read during which a write committed is not checked;
+//! the end-of-run section "result checks of reads" gives, per task, its
+//! reads, how many were checked and how many were not because a write
+//! overlapped them (rmp #213), and the results file holds the same counts
+//! (`read_checks`). `Query` checks only a complete result, or an
 //! ordered one: the first rows of an unordered result are any subset. An
 //! `expected` row count or checksum (task-file comment, or the task
 //! parameter `expected=`) fails the run on a mismatch, printing both.
@@ -79,11 +82,19 @@ pub fn check_result(
             "result {key}: expected {e}, got {digest}"
         )));
     }
+    let task = key.split(" | ").next().unwrap_or(key);
     if !ctx.run.ext().stable_since(v0) {
         crate::ext::record(ctx, "unchecked", 1.0);
+        ctx.run
+            .ext()
+            .count_read(task, crate::ext::ReadCheck::SkippedWrite);
         return Ok(());
     }
-    ctx.check(&format!("{key} | data v{v0}"), digest)
+    ctx.check(&format!("{key} | data v{v0}"), digest)?;
+    ctx.run
+        .ext()
+        .count_read(task, crate::ext::ReadCheck::Checked);
+    Ok(())
 }
 
 fn next_query(ctx: &TaskCtx<'_>) -> Result<Query, TaskError> {
@@ -255,7 +266,12 @@ impl PerfTask for QueryTask {
                 let key = format!("{} | {} | {}", kind.name(), q.category, identity(&q));
                 check_result(ctx, &key, &d.finish(), v0, q.expected.as_deref())?;
             }
-            None if kind == Kind::Query => crate::ext::record(ctx, "unchecked", 1.0),
+            None if kind == Kind::Query => {
+                crate::ext::record(ctx, "unchecked", 1.0);
+                ctx.run
+                    .ext()
+                    .count_read(kind.name(), crate::ext::ReadCheck::Partial);
+            }
             None => {}
         }
         Ok(records)

@@ -12,7 +12,9 @@
 # test-lcc-directed, test-lcc-undirected, test-pr-directed,
 # test-pr-undirected, test-sssp-directed, test-sssp-undirected,
 # test-wcc-directed, test-wcc-undirected) are the quick tier; wiki-Talk, kgs
-# and dota-league run once on persistent storage. Vertices are (:V {id}),
+# and dota-league run once on persistent storage: at graph.scale=dev
+# (default) their BFS-closed prefixes, at --set graph.scale=full the whole
+# graphs (rmp #211). Vertices are (:V {id}),
 # edges [:E {weight}] (rmp #111).
 # Round 1: "BulkLoad", CheckIntegrity, "ScanCold" after EvictOsCache,
 # "ScanWarm". Rounds 2-5: the index on V.id (TxImport's edge batches match

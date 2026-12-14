@@ -50,11 +50,7 @@ pub(crate) fn fatal(text: impl Into<String>) -> TaskError {
 ///
 /// Fatal when the property is missing or names another dataset.
 pub(crate) fn source_part(run: &PerfRunData, dataset: &str) -> Result<String, TaskError> {
-    let spec = run
-        .config()
-        .get_str("graph.source")
-        .map(str::to_owned)
-        .ok_or_else(|| fatal("the property graph.source is required and not set"))?;
+    let spec = crate::feeds::scaled_source(run)?;
     if crate::feeds::subgraph::is_subgraph(&spec) {
         return Err(fatal(format!(
             "graph.source={spec}: this task reads the whole dataset {dataset} (its reference \

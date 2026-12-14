@@ -12,7 +12,8 @@
 # Pattern: Lucene conf/indexing.alg (load, then measured maintenance) @
 # 3d903e3, Apache-2.0.
 #
-# Data: snb:quick (SF0.1), or --set graph.source=snb:monster (SF1).
+# Data: snb: SF0.1 at graph.scale=dev (default), SF1 at --set graph.scale=full
+# (rmp #211).
 # Sequence: BulkImport; "ReadsNoIndex" (IS1, IS3, IS4, IS5, IS7, 20 official
 # parameter sets each, once); "Indexes": one named build per index;
 # "ReadsIndexed" (the same reads, 20 times each); CheckIntegrity.
@@ -28,7 +29,7 @@
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/ldbc-snb/index.alg
 
-graph.source=snb:quick
+graph.source=snb
 batch.size=1000
 memory.cap=256M
 snb.tasks.file=snb.tasks

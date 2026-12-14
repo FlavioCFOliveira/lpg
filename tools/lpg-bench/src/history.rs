@@ -549,10 +549,19 @@ impl Record {
         })
     }
 
-    /// The chart group: statistic and environment.
+    /// The chart group: statistic, environment and data scale
+    /// (`graph.scale`, rmp #211; "unrecorded" for a record written before
+    /// the scale existed, whose data may differ from both).
     #[must_use]
     pub fn group(&self) -> (String, String) {
-        (self.stat.clone(), self.env_key.clone())
+        let scale = self
+            .properties
+            .get(crate::feeds::scale::PROPERTY)
+            .map_or("unrecorded", String::as_str);
+        (
+            self.stat.clone(),
+            format!("{} graph.scale={scale}", self.env_key),
+        )
     }
 
     fn short_commit(&self) -> String {

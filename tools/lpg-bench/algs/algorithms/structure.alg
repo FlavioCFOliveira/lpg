@@ -3,22 +3,30 @@
 # Purpose: what the graph measures and structure tests cost: triangles on the densest graph
 # (dota-league), all-sources measures on KNOWS, closure and reduction on DAGs of
 # growing size, bipartiteness on Portal BASE.
-# Data: dota-league and SNB KNOWS subgraph size rounds, snb:quick, portal-base:quick, graphalytics:dota-league.
+# Data: dota-league prefix and SNB KNOWS subgraph size rounds, snb, portal-base, graphalytics:dota-league.
 #
 # Pattern: Lucene conf/*.alg rounds of a setting (lucene/benchmark @ 3d903e3) and
 # luceneutil per-task competitions (@ 0617f58), both Apache-2.0; the study table
 # with each entry's input, parameters, complexity and memory class is rmp #128's
 # DECISION comments.
 #
+# Scale: graph.scale=dev (default) loads the development subsets (snb: SF0.1;
+# portal-base: the 2025 files; graphalytics:<wiki-Talk|kgs|dota-league>: the
+# BFS-closed prefix of feeds::scale::DEV_PREFIX), graph.scale=full the full data
+# (snb: SF1; portal-base: every file; the whole graphs); rmp #211.
+#
 # Rounds: parallel entries run in a "ConcRounds" sequence over concurrency 1, 2, 4,
 # 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds-<tag>"
-# load, at each size, a seeded random-walk subgraph sample of the entry's dataset
-# (graph.source=<dataset>:subgraph(n=sizes.<tag>, ...), column n_<tag>; rmp #207),
-# or, where an entry needs a synthetic shape or property, a seeded synthetic graph
-# (columns n, m; Zipf skew synthetic.skew); both derive from the static seed, so
-# every process loads the same graph. The panel fits the growth exponent over the
-# rounds; a sweep written as named sequences is fitted through its property
-# growth.sizes.<group>. Entries there pass their concurrency explicitly.
+# load, at each size, nested BFS-closed prefixes of a Graphalytics graph
+# (graph.source=graphalytics:<graph>:prefix(n=sizes.<tag>), at most the
+# development prefix, so the same graphs at both scales; rmp #211), a seeded
+# random-walk subgraph sample of SNB KNOWS (graph.source=snb:subgraph(n=sizes.knows,
+# ...); rmp #207), or, where an entry needs a synthetic shape or property, a
+# seeded synthetic graph (columns n, m; Zipf skew synthetic.skew); the samples
+# derive from the static seed, so every process loads the same graph. The panel
+# fits the growth exponent over the rounds; a sweep written as named sequences
+# is fitted through its property growth.sizes.<group>. Entries there pass their
+# concurrency explicitly.
 # "CapRounds" reopen the last dataset under the memory.cap values (column cap).
 # Synthetic properties (vectors, coordinates, prizes, capacities) are written by
 # a "set-*" GqlWrite statement; values are a fixed-constant hash of the node key,
@@ -41,7 +49,7 @@
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/algorithms/structure.alg
 #      (I/O and durability columns are valid on persistent storage only.)
 
-graph.source=graphalytics:dota-league:subgraph(n=sizes.dota, seed=1)
+graph.source=graphalytics:dota-league:prefix(n=sizes.dota)
 memory.cap=1G
 batch.size=1000
 concurrency=conc:1:2:4:8:16
@@ -54,8 +62,8 @@ growth.sizes.205-transitive-closure=205-transitive-closure-tagclass@71, 205-tran
 growth.sizes.206-transitive-reduction=206-transitive-reduction-tagclass@71, 206-transitive-reduction-place@1460, 206-transitive-reduction-place-organisation@9415, 206-transitive-reduction-tag-tagclass@16151
 growth.sizes.204-degree-sequence=204-degree-sequence-100@100, 204-degree-sequence-1000@1000
 
-# --- Size rounds: triangle entries (O(m^1.5)) on random-walk subgraphs of dota-league (the densest graph, UNDIRECTED).
-SetProp(graph.source, graphalytics:dota-league:subgraph(n=sizes.dota, seed=1))
+# --- Size rounds: triangle entries (O(m^1.5)) on BFS-closed prefixes of dota-league (the densest graph, UNDIRECTED).
+SetProp(graph.source, graphalytics:dota-league:prefix(n=sizes.dota))
 SetProp(sizes.dota, n_dota:250:500:1000:2000)
 { "SizeRounds-dota"
     ResetSystemErase
@@ -71,7 +79,7 @@ SetProp(sizes.dota, n_dota:250:500:1000:2000)
 } : 4
 
 # --- Size rounds: all-sources measures (O(n·m)) and the dense Laplacian (O(n^2)) on random-walk subgraphs of SNB KNOWS.
-SetProp(graph.source, snb:quick:subgraph(n=sizes.knows, seed=1, types=KNOWS))
+SetProp(graph.source, snb:subgraph(n=sizes.knows, seed=1, types=KNOWS))
 SetProp(sizes.knows, n_knows:200:400:800:1600)
 { "SizeRounds-knows"
     ResetSystemErase
@@ -87,8 +95,8 @@ SetProp(sizes.knows, n_knows:200:400:800:1600)
     NewRound
 } : 4
 
-# --- LDBC SNB SF0.1: all-sources measures on KNOWS; transitive closure and reduction on DAGs of growing size; the degree-sequence test.
-SetProp(graph.source, snb:quick)
+# --- LDBC SNB: all-sources measures on KNOWS; transitive closure and reduction on DAGs of growing size; the degree-sequence test.
+SetProp(graph.source, snb)
 ResetSystemErase
 CreateDatabase
 BulkImport
@@ -119,8 +127,8 @@ OpenSession
 CloseSession
 CloseDatabase
 
-# --- Portal BASE quick: bipartiteness of the Entity-Contract graph.
-SetProp(graph.source, portal-base:quick)
+# --- Portal BASE: bipartiteness of the Entity-Contract graph.
+SetProp(graph.source, portal-base)
 ResetSystemErase
 CreateDatabase
 BulkImport

@@ -491,12 +491,22 @@ fn real_main() -> Result<(), (u8, String)> {
     };
     let header = {
         let run = bench.run_data();
+        // The scale is recorded even when the file leaves it at its
+        // default, so that dev and full runs never share a history chart
+        // (rmp #211).
+        let mut properties = run.config().resolved();
+        properties
+            .entry(lpg_bench::feeds::scale::PROPERTY.to_owned())
+            .or_insert_with(|| {
+                lpg_bench::feeds::scale::of(&run.config())
+                    .map_or_else(|e| e, |s| s.name().to_owned())
+            });
         json!({
             "type": "run",
             "run_id": id,
             "alg_path": args.file.display().to_string(),
             "alg_text": text,
-            "properties": run.config().resolved(),
+            "properties": properties,
             "seed": seeds::format_seed(seed),
             "environment": run.environment().json(),
             "calibration": run.calibration().json(),

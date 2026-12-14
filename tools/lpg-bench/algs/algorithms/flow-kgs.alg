@@ -9,15 +9,23 @@
 # with each entry's input, parameters, complexity and memory class is rmp #128's
 # DECISION comments.
 #
+# Scale: graph.scale=dev (default) loads the development subsets (snb: SF0.1;
+# portal-base: the 2025 files; graphalytics:<wiki-Talk|kgs|dota-league>: the
+# BFS-closed prefix of feeds::scale::DEV_PREFIX), graph.scale=full the full data
+# (snb: SF1; portal-base: every file; the whole graphs); rmp #211.
+#
 # Rounds: parallel entries run in a "ConcRounds" sequence over concurrency 1, 2, 4,
 # 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds-<tag>"
-# load, at each size, a seeded random-walk subgraph sample of the entry's dataset
-# (graph.source=<dataset>:subgraph(n=sizes.<tag>, ...), column n_<tag>; rmp #207),
-# or, where an entry needs a synthetic shape or property, a seeded synthetic graph
-# (columns n, m; Zipf skew synthetic.skew); both derive from the static seed, so
-# every process loads the same graph. The panel fits the growth exponent over the
-# rounds; a sweep written as named sequences is fitted through its property
-# growth.sizes.<group>. Entries there pass their concurrency explicitly.
+# load, at each size, nested BFS-closed prefixes of a Graphalytics graph
+# (graph.source=graphalytics:<graph>:prefix(n=sizes.<tag>), at most the
+# development prefix, so the same graphs at both scales; rmp #211), a seeded
+# random-walk subgraph sample of SNB KNOWS (graph.source=snb:subgraph(n=sizes.knows,
+# ...); rmp #207), or, where an entry needs a synthetic shape or property, a
+# seeded synthetic graph (columns n, m; Zipf skew synthetic.skew); the samples
+# derive from the static seed, so every process loads the same graph. The panel
+# fits the growth exponent over the rounds; a sweep written as named sequences
+# is fitted through its property growth.sizes.<group>. Entries there pass their
+# concurrency explicitly.
 # "CapRounds" reopen the last dataset under the memory.cap values (column cap).
 # Synthetic properties (vectors, coordinates, prizes, capacities) are written by
 # a "set-*" GqlWrite statement; values are a fixed-constant hash of the node key,
@@ -50,7 +58,7 @@ log.step=0
 task.max.depth.log=1
 synthetic.skew=1.0
 
-# --- kgs (UNDIRECTED, weight as capacity): maximum flow 239044 -> 832246 over concurrency.
+# --- kgs (UNDIRECTED, weight as capacity): maximum flow 239044 -> the vertex of greatest id (832246 on the whole graph) over concurrency.
 # Under a time limit (task parameter timeout=10min, rmp #207; the load is not limited): lpg's push-relabel (src/algo/flow.rs:13-29,
 # 335-421) has no gap or global-relabel heuristic and fills a height array over all n nodes every
 # round (flow.rs:397); excess that cannot reach the sink returns to the source only after the heights
@@ -64,10 +72,10 @@ BulkImport
 CreateIndex(range, node, V, id)
 OpenSession
 { "ConcRounds-kgs"
-    { "155-max-flow-kgs" Algorithm(155, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, sourceNodes=gql:MATCH (n:V {id: 239044}) RETURN n, targetNodes=gql:MATCH (n:V {id: 832246}) RETURN n, capacityProperty=weight, timeout=10min) } : 1
+    { "155-max-flow-kgs" Algorithm(155, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, sourceNodes=gql:MATCH (n:V {id: 239044}) RETURN n, targetNodes="gql:MATCH (n:V) RETURN n, n.id AS k ORDER BY k DESC LIMIT 1", capacityProperty=weight, timeout=10min) } : 1
     NewRound
 } : 5
-{ "155-max-flow-kgs-phases" AlgorithmPhases(155, computes=1, concurrency=4, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, sourceNodes=gql:MATCH (n:V {id: 239044}) RETURN n, targetNodes=gql:MATCH (n:V {id: 832246}) RETURN n, capacityProperty=weight, timeout=10min) }
+{ "155-max-flow-kgs-phases" AlgorithmPhases(155, computes=1, concurrency=4, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, sourceNodes=gql:MATCH (n:V {id: 239044}) RETURN n, targetNodes="gql:MATCH (n:V) RETURN n, n.id AS k ORDER BY k DESC LIMIT 1", capacityProperty=weight, timeout=10min) }
 CloseSession
 CloseDatabase
 

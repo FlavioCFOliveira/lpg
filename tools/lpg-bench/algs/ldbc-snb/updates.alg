@@ -13,7 +13,8 @@
 # Pattern: Lucene conf/indexing.alg (measured writes, then a check) @
 # 3d903e3, Apache-2.0.
 #
-# Data: snb:quick (SF0.1), or --set graph.source=snb:monster (SF1).
+# Data: snb: SF0.1 at graph.scale=dev (default), SF1 at --set graph.scale=full
+# (rmp #211).
 # Load: BulkImport, the R-LDBCI indexes (the updates match their endpoints by
 # id). "UpdatesCold" after EvictOsCache: the first 2 000 events of the merged
 # streams; "UpdatesWarm": the next 8 000 (10 000 events hold every type at
@@ -35,7 +36,7 @@
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/ldbc-snb/updates.alg
 
-graph.source=snb:quick
+graph.source=snb
 batch.size=1000
 memory.cap=256M
 snb.tasks.file=snb.tasks

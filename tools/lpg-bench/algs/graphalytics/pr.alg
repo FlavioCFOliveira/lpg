@@ -12,7 +12,9 @@
 # Graph: one per run, graph.source=graphalytics:<graph>, a graph whose
 # .properties lists pr: the small official graphs of the quick tier, then
 # wiki-Talk, kgs and dota-league once on persistent storage (load.alg names
-# them). Parameters come from the graph's .properties in the dataset cache.
+# them): at graph.scale=dev (default) their BFS-closed prefixes, compared
+# with the reference output only where it holds; at --set graph.scale=full
+# the whole graphs (rmp #211). Parameters come from the graph's .properties in the dataset cache.
 # Load: BulkImport. "PRCold" after EvictOsCache (round 1, concurrency 1),
 # then Warm.
 # Rounds 1-5 ("Conc"): concurrency 1, 2, 4, 8, 16: "PR" (one CALL, checked

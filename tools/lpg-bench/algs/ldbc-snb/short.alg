@@ -8,7 +8,8 @@
 # means (tasks/*.tasks, LocalTaskSource) and Lucene conf/*.alg rounds @
 # 0617f58 / 3d903e3, Apache-2.0.
 #
-# Data: snb:quick (SF0.1), or --set graph.source=snb:monster (SF1).
+# Data: snb: SF0.1 at graph.scale=dev (default), SF1 at --set graph.scale=full
+# (rmp #211).
 # Parameters: per type, tasks.per.category operations of the official
 # validation file (static seed), each repeated task.repeat.count times.
 # Load: BulkImport, the R-LDBCI indexes, then SnbValidate(500): the first 500
@@ -33,7 +34,7 @@
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/ldbc-snb/short.alg
 
-graph.source=snb:quick
+graph.source=snb
 batch.size=1000
 memory.cap=256M
 snb.tasks.file=snb.tasks

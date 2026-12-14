@@ -13,7 +13,8 @@
 # conf/standard.alg (search rounds after a load) @ 0617f58 / 3d903e3,
 # Apache-2.0.
 #
-# Tier: portal-base:quick, or --set graph.source=portal-base:full.
+# Data: portal-base: the 2025 files and the entities at graph.scale=dev
+# (default), every file at --set graph.scale=full (rmp #211).
 # Load (cap 256M): BulkImport, the digest check, the oracle figures check,
 # then lookups by NIF and contract id before ("NifScan", "ContractScan")
 # and after ("NifIndexLoad", "ContractIndexLoad") their Range index, and the key
@@ -42,7 +43,7 @@
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/portal-base/queries.alg
 
-graph.source=portal-base:quick
+graph.source=portal-base
 batch.size=1000
 memory.cap=256M
 tasks.file=queries.tasks

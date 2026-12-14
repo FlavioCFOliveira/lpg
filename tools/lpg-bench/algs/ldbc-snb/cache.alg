@@ -9,7 +9,8 @@
 # rmp #110 FINDING 1501 (the 16 MiB cap caused every miss of IC3, IC5, IC6,
 # IC9 and cost 7-15 %, IC7 45 %).
 #
-# Data: snb:quick (SF0.1), or --set graph.source=snb:monster (SF1).
+# Data: snb: SF0.1 at graph.scale=dev (default), SF1 at --set graph.scale=full
+# (rmp #211).
 # Load (cap 256M): BulkImport, the R-LDBCI indexes, SnbValidate(500), close.
 # Rounds 1-3: memory.cap 1 %, 10 % and 100 % of the database files (SetProp
 # after the load: a percentage needs the files). Per round: EvictOsCache,
@@ -31,7 +32,7 @@
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/ldbc-snb/cache.alg
 
-graph.source=snb:quick
+graph.source=snb
 batch.size=1000
 memory.cap=256M
 snb.tasks.file=snb.tasks

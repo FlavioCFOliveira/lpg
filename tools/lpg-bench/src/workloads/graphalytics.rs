@@ -32,6 +32,16 @@
 //!   `concurrency` 1, 2 and 4 on every graph (TEST 1568), so a difference
 //!   between rounds is an unstable result.
 //!
+//! **Prefix samples** (rmp #211). On `graph.source=graphalytics:<graph>:
+//! prefix(n=…)` ([`crate::feeds::subgraph`]) the reference output holds
+//! only for some vertices, and only those are compared: the BFS-prefix
+//! vertices for BFS, the SSSP-prefix vertices for SSSP, the vertices whose
+//! every edge is in the sample for LCC. PR, CDLP and WCC are not compared
+//! with the reference; their digest check (equal results across rounds and
+//! processes, luceneutil `verifySame`) is their only check. The run log
+//! states, per kernel, how many vertices were compared. The check key names
+//! the sample, so samples of different sizes never share one.
+//!
 //! `GraphalyticsKernel(kernel, project)` and `GraphalyticsKernel(kernel,
 //! phases=R)` run rmp #120's `AlgorithmProject` (the projection build
 //! alone) and `AlgorithmPhases` (one projection, *R* computations) with the
@@ -44,7 +54,7 @@
 //! #145 to #147). A graph whose `.properties` does not list the kernel has
 //! no reference output, and the task fails at setup, naming the graph.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -164,6 +174,24 @@ impl Output {
             Output::Floats(m) => m.iter().for_each(|(v, x)| add(*v, x.to_bits())),
         }
         format!("vertices={n} {h:016x}")
+    }
+}
+
+/// `o` on the vertices of `keep` only (a prefix sample's comparison).
+fn restricted(o: &Output, keep: &BTreeSet<u64>) -> Output {
+    match o {
+        Output::Ints(m) => Output::Ints(
+            m.iter()
+                .filter(|(v, _)| keep.contains(v))
+                .map(|(v, x)| (*v, *x))
+                .collect(),
+        ),
+        Output::Floats(m) => Output::Floats(
+            m.iter()
+                .filter(|(v, _)| keep.contains(v))
+                .map(|(v, x)| (*v, *x))
+                .collect(),
+        ),
     }
 }
 
@@ -376,7 +404,7 @@ fn check(kernel: Kernel, expected: &Output, actual: &Output) -> Result<(), Strin
 
 /// The graph name of `graph.source=graphalytics:<graph>`; the directory of
 /// its extracted archive.
-fn graph_dir(datasets: &Path, graph: &str) -> Result<PathBuf, TaskError> {
+pub(crate) fn graph_dir(datasets: &Path, graph: &str) -> Result<PathBuf, TaskError> {
     let found: Vec<PathBuf> = extract_dirs(datasets)
         .into_iter()
         .filter(|d| d.join(format!("{graph}.properties")).is_file())
@@ -390,7 +418,15 @@ fn graph_dir(datasets: &Path, graph: &str) -> Result<PathBuf, TaskError> {
 
 /// What one task keeps across its runs.
 struct Prepared {
-    graph: String,
+    /// The check key's graph: the graph name, or the prefix sample's
+    /// source (`graphalytics:<graph>:prefix(n=…)`).
+    source: String,
+    /// Whether the result is compared with the reference output: always
+    /// for a whole graph; on a prefix sample only for BFS, SSSP and LCC
+    /// (rmp #211).
+    reference: bool,
+    /// On a prefix sample, the vertices the comparison covers.
+    restrict: Option<BTreeSet<u64>>,
     kernel: Kernel,
     /// `CALL … YIELD … RETURN …`.
     gql: String,
@@ -419,7 +455,20 @@ struct GraphalyticsKernel {
 /// vertex map, which only the checked `CALL` needs.
 fn prepare(ctx: &TaskCtx<'_>, kernel: Kernel, full: bool) -> Result<Prepared, TaskError> {
     let run = ctx.run;
-    let graph = source_part(run, "graphalytics")?;
+    let spec = crate::feeds::scaled_source(run)?;
+    let prefix = match crate::feeds::subgraph::parse(&spec) {
+        Some(Ok(sp)) if sp.method == crate::feeds::subgraph::Method::Prefix => Some(sp),
+        _ => None,
+    };
+    let graph = match &prefix {
+        Some(sp) => sp
+            .base
+            .strip_prefix("graphalytics:")
+            .unwrap_or(&sp.base)
+            .trim()
+            .to_owned(),
+        None => source_part(run, "graphalytics")?,
+    };
     let dir = graph_dir(run.datasets_dir(), &graph)?;
     let ptext = std::fs::read_to_string(dir.join(format!("{graph}.properties")))
         .map_err(|e| fatal(format!("{graph}.properties: {e}")))?;
@@ -432,11 +481,56 @@ fn prepare(ctx: &TaskCtx<'_>, kernel: Kernel, full: bool) -> Result<Prepared, Ta
             kernel.name()
         )));
     }
+    // On a prefix sample, the vertices whose reference output holds
+    // (feeds::subgraph module documentation), or none.
+    let (reference, restrict) = match &prefix {
+        None => (true, None),
+        Some(_) => {
+            let sets = crate::feeds::subgraph::prefix_sets(run, &spec)?
+                .ok_or_else(|| fatal(format!("{spec}: the prefix sample was not built")))?;
+            let keep = match kernel {
+                Kernel::Bfs => Some(sets.bfs.clone()),
+                Kernel::Sssp => Some(sets.sssp.clone().ok_or_else(|| {
+                    fatal(format!("{spec}: {graph} lists no SSSP reference order"))
+                })?),
+                Kernel::Lcc => Some(sets.interior.clone()),
+                Kernel::Pr | Kernel::Cdlp | Kernel::Wcc => None,
+            };
+            if full {
+                run.log(&match &keep {
+                    Some(k) => format!(
+                        "Graphalytics {} on {spec}: the reference output is compared on {} of its \
+                         {} vertices (the {}); the result is also checked for equality across runs",
+                        kernel.suffix(),
+                        k.len(),
+                        sets.all.len(),
+                        match kernel {
+                            Kernel::Bfs => "BFS-prefix vertices",
+                            Kernel::Sssp => "SSSP-prefix vertices",
+                            _ => "vertices whose every edge is in the sample",
+                        }
+                    ),
+                    None => format!(
+                        "Graphalytics {} on {spec}: not compared with the reference output, \
+                         which holds for the whole graph only; the result is checked for equality \
+                         across runs only (verifySame)",
+                        kernel.suffix()
+                    ),
+                });
+            }
+            (keep.is_some(), keep)
+        }
+    };
     let rpath = dir.join(format!("{graph}-{}", kernel.suffix()));
-    let expected = if full {
+    let expected = if full && reference {
         let rtext = std::fs::read_to_string(&rpath)
             .map_err(|e| fatal(format!("{}: {e}", rpath.display())))?;
-        parse_output(&rtext, kernel.floats(), &rpath.display().to_string()).map_err(fatal)?
+        let e =
+            parse_output(&rtext, kernel.floats(), &rpath.display().to_string()).map_err(fatal)?;
+        match &restrict {
+            Some(k) => restricted(&e, k),
+            None => e,
+        }
     } else {
         Output::Ints(BTreeMap::new())
     };
@@ -559,7 +653,13 @@ fn prepare(ctx: &TaskCtx<'_>, kernel: Kernel, full: bool) -> Result<Prepared, Ta
         algo_params.push_str(&format!(", {k}={text}"));
     }
     Ok(Prepared {
-        graph: props.name,
+        source: if prefix.is_some() {
+            spec.clone()
+        } else {
+            props.name
+        },
+        reference,
+        restrict,
         kernel,
         gql: format!("CALL {call}($config) YIELD {yields} RETURN {yields}"),
         algo_params,
@@ -687,15 +787,21 @@ impl PerfTask for GraphalyticsKernel {
             return Ok(());
         };
         let p = Arc::clone(self.prepared.as_ref().expect("set in setup"));
-        let what = format!("Graphalytics {} on {}", p.kernel.suffix(), p.graph);
+        let what = format!("Graphalytics {} on {}", p.kernel.suffix(), p.source);
         let out = output(&p, &rows).map_err(|e| fatal(format!("WRONG RESULT: {what}: {e}")))?;
-        check(p.kernel, &p.expected, &out).map_err(|e| {
-            fatal(format!(
-                "WRONG RESULT: {what} differs from the reference: {e}"
-            ))
-        })?;
+        if p.reference {
+            let compared = match &p.restrict {
+                Some(k) => restricted(&out, k),
+                None => out.clone(),
+            };
+            check(p.kernel, &p.expected, &compared).map_err(|e| {
+                fatal(format!(
+                    "WRONG RESULT: {what} differs from the reference: {e}"
+                ))
+            })?;
+        }
         ctx.check(
-            &format!("graphalytics:{}:{}", p.graph, p.kernel.name()),
+            &format!("graphalytics:{}:{}", p.source, p.kernel.name()),
             &out.digest(),
         )
     }

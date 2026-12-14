@@ -118,6 +118,35 @@ pub struct RunExt {
     data_version: AtomicU64,
     /// Writes between [`RunExt::write_guard`] and its drop.
     writes_in_flight: AtomicU64,
+    /// Per read task, how its results were checked (rmp #213).
+    read_checks: Mutex<BTreeMap<String, ReadChecks>>,
+}
+
+/// How the results of one read task were checked (rmp #213, DECISION 159:
+/// a read that was not checked is counted, never hidden).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReadChecks {
+    /// Reads whose result was recorded as a check under their data
+    /// version.
+    pub checked: u64,
+    /// Reads not checked because a write overlapped them
+    /// ([`RunExt::stable_since`] was false): their result may hold part of
+    /// the write.
+    pub skipped_write: u64,
+    /// Reads not checked because they read a part of an unordered result
+    /// (`Query`'s first batch), which is any subset of the rows.
+    pub partial: u64,
+}
+
+/// How a read's result was checked ([`RunExt::count_read`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadCheck {
+    /// Recorded as a check.
+    Checked,
+    /// Not checked: a write overlapped the read.
+    SkippedWrite,
+    /// Not checked: a partial unordered result.
+    Partial,
 }
 
 /// A write in progress (module documentation of [`RunExt::write_guard`]):
@@ -230,6 +259,67 @@ impl RunExt {
         self.data_version.load(Ordering::SeqCst) == v0
             && self.writes_in_flight.load(Ordering::SeqCst) == 0
     }
+
+    /// Counts one read of task `task` as `how` (rmp #213).
+    pub fn count_read(&self, task: &str, how: ReadCheck) {
+        let mut m = lock(&self.read_checks);
+        let c = m.entry(task.to_owned()).or_default();
+        match how {
+            ReadCheck::Checked => c.checked += 1,
+            ReadCheck::SkippedWrite => c.skipped_write += 1,
+            ReadCheck::Partial => c.partial += 1,
+        }
+    }
+
+    /// Per read task, how its reads were checked so far.
+    #[must_use]
+    pub fn read_checks(&self) -> BTreeMap<String, ReadChecks> {
+        lock(&self.read_checks).clone()
+    }
+}
+
+/// The end-of-run section of the read checks (rmp #213): per read task,
+/// its reads, how many were checked and how many were not, and why; and
+/// its JSON for the results file. `None` when no read was counted.
+#[must_use]
+pub fn read_checks_section(run: &PerfRunData) -> Option<(String, serde_json::Value)> {
+    let m = run.ext().read_checks();
+    if m.is_empty() {
+        return None;
+    }
+    let mut text = String::from(
+        "\n------------> result checks of reads (a read is checked only when no write \
+         overlapped it)\n",
+    );
+    let mut tasks = serde_json::Map::new();
+    for (task, c) in &m {
+        let reads = c.checked + c.skipped_write + c.partial;
+        let mut line = format!(
+            "{task}: {reads} reads: {} checked, {} not checked (a write overlapped them)",
+            c.checked, c.skipped_write
+        );
+        if c.partial > 0 {
+            line.push_str(&format!(
+                ", {} not checked (a partial unordered result)",
+                c.partial
+            ));
+        }
+        text.push_str(&line);
+        text.push('\n');
+        tasks.insert(
+            task.clone(),
+            serde_json::json!({
+                "reads": reads,
+                "checked": c.checked,
+                "skipped_write": c.skipped_write,
+                "partial": c.partial,
+            }),
+        );
+    }
+    Some((
+        text,
+        serde_json::json!({ "type": "read_checks", "tasks": tasks }),
+    ))
 }
 
 /// Records `value` under `name` for the running task (module

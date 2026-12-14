@@ -1,22 +1,30 @@
 # algorithms/cliques-colouring.alg - clique and colouring entries ALG-169 to ALG-176 (rmp #128; TS-30 Suites).
 #
 # Purpose: what the clique and colouring entries cost on KNOWS, kgs and over size rounds.
-# Data: SNB KNOWS and kgs subgraph size rounds, snb:quick (KNOWS), graphalytics:kgs.
+# Data: SNB KNOWS subgraph and kgs prefix size rounds, snb (KNOWS), graphalytics:kgs.
 #
 # Pattern: Lucene conf/*.alg rounds of a setting (lucene/benchmark @ 3d903e3) and
 # luceneutil per-task competitions (@ 0617f58), both Apache-2.0; the study table
 # with each entry's input, parameters, complexity and memory class is rmp #128's
 # DECISION comments.
 #
+# Scale: graph.scale=dev (default) loads the development subsets (snb: SF0.1;
+# portal-base: the 2025 files; graphalytics:<wiki-Talk|kgs|dota-league>: the
+# BFS-closed prefix of feeds::scale::DEV_PREFIX), graph.scale=full the full data
+# (snb: SF1; portal-base: every file; the whole graphs); rmp #211.
+#
 # Rounds: parallel entries run in a "ConcRounds" sequence over concurrency 1, 2, 4,
 # 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds-<tag>"
-# load, at each size, a seeded random-walk subgraph sample of the entry's dataset
-# (graph.source=<dataset>:subgraph(n=sizes.<tag>, ...), column n_<tag>; rmp #207),
-# or, where an entry needs a synthetic shape or property, a seeded synthetic graph
-# (columns n, m; Zipf skew synthetic.skew); both derive from the static seed, so
-# every process loads the same graph. The panel fits the growth exponent over the
-# rounds; a sweep written as named sequences is fitted through its property
-# growth.sizes.<group>. Entries there pass their concurrency explicitly.
+# load, at each size, nested BFS-closed prefixes of a Graphalytics graph
+# (graph.source=graphalytics:<graph>:prefix(n=sizes.<tag>), at most the
+# development prefix, so the same graphs at both scales; rmp #211), a seeded
+# random-walk subgraph sample of SNB KNOWS (graph.source=snb:subgraph(n=sizes.knows,
+# ...); rmp #207), or, where an entry needs a synthetic shape or property, a
+# seeded synthetic graph (columns n, m; Zipf skew synthetic.skew); the samples
+# derive from the static seed, so every process loads the same graph. The panel
+# fits the growth exponent over the rounds; a sweep written as named sequences
+# is fitted through its property growth.sizes.<group>. Entries there pass their
+# concurrency explicitly.
 # "CapRounds" reopen the last dataset under the memory.cap values (column cap).
 # Synthetic properties (vectors, coordinates, prizes, capacities) are written by
 # a "set-*" GqlWrite statement; values are a fixed-constant hash of the node key,
@@ -39,7 +47,7 @@
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/algorithms/cliques-colouring.alg
 #      (I/O and durability columns are valid on persistent storage only.)
 
-graph.source=snb:quick:subgraph(n=sizes.knows, seed=1, types=KNOWS)
+graph.source=snb:subgraph(n=sizes.knows, seed=1, types=KNOWS)
 memory.cap=1G
 batch.size=1000
 concurrency=conc:1:2:4:8:16
@@ -50,7 +58,7 @@ task.max.depth.log=1
 synthetic.skew=1.0
 
 # --- Size rounds: clique entries (exponential worst case) on random-walk subgraphs of SNB KNOWS.
-SetProp(graph.source, snb:quick:subgraph(n=sizes.knows, seed=1, types=KNOWS))
+SetProp(graph.source, snb:subgraph(n=sizes.knows, seed=1, types=KNOWS))
 SetProp(sizes.knows, n_knows:200:400:800:1600)
 { "SizeRounds-knows"
     ResetSystemErase
@@ -65,9 +73,9 @@ SetProp(sizes.knows, n_knows:200:400:800:1600)
     NewRound
 } : 4
 
-# --- Size rounds: Jones-Plassmann rounds (ALG-176) on random-walk subgraphs of kgs (UNDIRECTED).
-SetProp(graph.source, graphalytics:kgs:subgraph(n=sizes.kgs, seed=1))
-SetProp(sizes.kgs, n_kgs:25000:50000:100000:200000)
+# --- Size rounds: Jones-Plassmann rounds (ALG-176) on BFS-closed prefixes of kgs (UNDIRECTED).
+SetProp(graph.source, graphalytics:kgs:prefix(n=sizes.kgs))
+SetProp(sizes.kgs, n_kgs:3125:6250:12500:25000)
 { "SizeRounds-kgs"
     ResetSystemErase
     CreateDatabase
@@ -80,8 +88,8 @@ SetProp(sizes.kgs, n_kgs:25000:50000:100000:200000)
     NewRound
 } : 4
 
-# --- LDBC SNB SF0.1 KNOWS (social): cliques.
-SetProp(graph.source, snb:quick)
+# --- LDBC SNB KNOWS (social): cliques.
+SetProp(graph.source, snb)
 ResetSystemErase
 CreateDatabase
 BulkImport

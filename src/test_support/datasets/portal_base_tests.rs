@@ -2,8 +2,11 @@
 //! IMPIC's public procurement graph and gives the answers of an
 //! independent computation.
 //!
-//! One test per tier (group `datasets`): `quick` (contracts of 2012,
-//! `LPG_TEST_DATASETS=1`, database under `temp_dir()`) and `full`
+//! One test per prepared set (group `datasets`): `quick` (contracts of
+//! 2012, `LPG_TEST_DATASETS=1`, database under `temp_dir()`), `dev` (the
+//! 2025 contracts, announcements and modifications, and the entities: the
+//! development subset of rmp #211; files of the `full` tier,
+//! `LPG_TEST_DATASETS=full`, database under `persistent_dir()`) and `full`
 //! (contracts 2012 to 2026, announcements, modifications and entities,
 //! `LPG_TEST_DATASETS=full`, database under `persistent_dir()`). Each:
 //!
@@ -65,6 +68,46 @@ use crate::{Parameters, Session};
 /// its write set must fit the smallest usual memory cap, 4 MiB, with *K*
 /// = 8 sessions at once (rmp #109 FINDING).
 const NODE_BATCH: usize = 1000;
+
+/// The files of the `dev` set (rmp #211, user decision 2026-12-14).
+const DEV_FILES: [&str; 4] = [
+    "anuncios2025.json",
+    "contratos2025.zip",
+    "modcontrats2025.json",
+    "entidades.json",
+];
+
+/// A prepared set of Portal BASE: its catalogue tier, the files it keeps
+/// and its name, which names its benchmark manifest and its report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Set {
+    Quick,
+    Dev,
+    Full,
+}
+
+impl Set {
+    /// The catalogue tier its files come from; it also places the database
+    /// (`temp_dir()` for `quick`, `persistent_dir()` otherwise).
+    fn tier(self) -> Tier {
+        match self {
+            Set::Quick => Tier::Quick,
+            Set::Dev | Set::Full => Tier::Full,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Set::Quick => "quick",
+            Set::Dev => "dev",
+            Set::Full => "full",
+        }
+    }
+
+    fn keeps(self, file: &str) -> bool {
+        self != Set::Dev || DEV_FILES.contains(&file)
+    }
+}
 
 /// The bulk graph, where the figures and the algorithms are checked.
 const GRAPH: &str = "/public/lpg";
@@ -529,12 +572,12 @@ fn top<T>(map: &BTreeMap<String, T>, k: usize, score: impl Fn(&T) -> i128) -> Ve
     v
 }
 
-/// Writes the report of `tier` to `LPG_DATASETS_DIR/reports/` (TS-30
+/// Writes the report of `set` to `LPG_DATASETS_DIR/reports/` (TS-30
 /// Datasets, Runs): counts, data quality, components and the top-k
 /// structure; no timings.
 #[allow(clippy::too_many_arguments)]
 fn write_report(
-    tier: Tier,
+    set: Set,
     p: &Prepared,
     f: &Figures,
     algos: &Algorithms,
@@ -561,7 +604,7 @@ fn write_report(
     };
     let report = serde_json::json!({
         "dataset": "portal-base",
-        "tier": tier.name(),
+        "tier": set.name(),
         "contracts": f.contracts.contracts,
         "contract_price_sum": f.contracts.sum.text(),
         "nodes_per_label": f.labels,
@@ -592,7 +635,7 @@ fn write_report(
     });
     let dir = cache_dir().join("reports");
     std::fs::create_dir_all(&dir).expect("create the report directory");
-    let path = dir.join(format!("portal-base-{}.json", tier.name()));
+    let path = dir.join(format!("portal-base-{}.json", set.name()));
     std::fs::write(
         &path,
         serde_json::to_string_pretty(&report).expect("a JSON report") + "\n",
@@ -608,15 +651,16 @@ impl BaseConverter {
     }
 }
 
-/// The suite on `tier` (module documentation).
-fn portal_base(ctx: &mut TestContext, tier: Tier) {
+/// The suite on `set` (module documentation).
+fn portal_base(ctx: &mut TestContext, set: Set) {
+    let tier = set.tier();
     // The cranky accountant and the extreme caps refuse statements at
     // random, and the spill override (quota 0) spills at every chance:
     // this suite checks answers on a real dataset, and #108's generated
     // datasets cover those environments. The database's storage has no
     // `FaultStorage` (`TestContext::new_dataset_database`), so the handle
     // tracker sees only the handles the crate holds open.
-    // The full tier's algorithm stage needs a cap of at least
+    // The dev and full sets' algorithm stage needs a cap of at least
     // `FULL_CAP_FLOOR`.
     ctx.env()
         .suppress(Suppress::Cranky)
@@ -626,6 +670,12 @@ fn portal_base(ctx: &mut TestContext, tier: Tier) {
         ctx.env().suppress(Suppress::CapBelow(FULL_CAP_FLOOR));
     }
     let mut files: Vec<DatasetFile> = ctx.dataset_files("portal-base", tier);
+    files.retain(|f| set.keeps(&f.entry.name));
+    assert!(
+        set != Set::Dev || files.len() == DEV_FILES.len(),
+        "the dev set's files in the catalogue: {:?}",
+        files.iter().map(|f| &f.entry.name).collect::<Vec<_>>()
+    );
     files.sort_by_key(|f| time_order(&f.entry.name));
     let sources: Vec<Source> = files.iter().map(Source::from).collect();
     let paths: Vec<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
@@ -637,7 +687,7 @@ fn portal_base(ctx: &mut TestContext, tier: Tier) {
         (p, o.join().expect("the oracle does not panic"))
     });
     let p = prepared.unwrap_or_else(|e| panic!("prepare: {e}"));
-    publish_bench_manifest(&cache, "portal-base", tier.name(), &p, None)
+    publish_bench_manifest(&cache, "portal-base", set.name(), &p, None)
         .unwrap_or_else(|e| panic!("the benchmark manifest: {e}"));
     let f = figures.unwrap_or_else(|e| panic!("the oracle: {e}"));
     assert_eq!(
@@ -650,7 +700,7 @@ fn portal_base(ctx: &mut TestContext, tier: Tier) {
     eprintln!(
         "NOTE: portal-base {}: oracle: {:?} nodes per label, {:?} edges per type, {total} contracts \
          with a procedure, price sum {}, {} contracting entities, {} awardees, {} CPV divisions",
-        tier.name(),
+        set.name(),
         f.labels,
         f.types,
         f.contracts.sum.text(),
@@ -677,7 +727,7 @@ fn portal_base(ctx: &mut TestContext, tier: Tier) {
             interference: None,
             retry_seed,
         };
-        let what = format!("portal-base {} (K {k}, batch {batch})", tier.name());
+        let what = format!("portal-base {} (K {k}, batch {batch})", set.name());
         let eq = check_equivalence(&db, &p, &[k], &opts, work.path(), &what).await;
         let s = db.session(OWNER, None, None).await.expect("a session");
         check_figures(&s, &f).await;
@@ -688,7 +738,7 @@ fn portal_base(ctx: &mut TestContext, tier: Tier) {
         eprintln!(
             "NOTE: portal-base {}: parallel K {k} batch {batch}: {} key indexes, node retries {}, \
              edge retries {}",
-            tier.name(),
+            set.name(),
             sum.key_indexes,
             sum.node_retries,
             sum.edge_retries
@@ -697,11 +747,11 @@ fn portal_base(ctx: &mut TestContext, tier: Tier) {
         db.close().await.expect("close");
         (eq.digest, algos, peak)
     });
-    let report = write_report(tier, &p, &f, &algos, digest.digest, figures_digest, k, peak);
+    let report = write_report(set, &p, &f, &algos, digest.digest, figures_digest, k, peak);
     eprintln!(
         "NOTE: portal-base {}: graph digest {} ({} nodes, {} edges), figures digest {}, peak \
          database space {peak} bytes, report {}",
-        tier.name(),
+        set.name(),
         format_seed(digest.digest),
         digest.nodes,
         digest.edges,
@@ -714,7 +764,17 @@ lpg_test! {
     /// rmp #109: the `quick` tier of Portal BASE (contracts of 2012).
     group Datasets;
     fn portal_base_quick_tier_matches_the_oracle(ctx) {
-        portal_base(ctx, Tier::Quick);
+        portal_base(ctx, Set::Quick);
+    }
+}
+
+lpg_test! {
+    /// rmp #211: the `dev` set of Portal BASE (the 2025 contracts,
+    /// announcements and modifications, and the entities), the development
+    /// subset of the benchmark suites, on persistent storage.
+    group Datasets;
+    fn portal_base_dev_set_matches_the_oracle(ctx) {
+        portal_base(ctx, Set::Dev);
     }
 }
 
@@ -723,6 +783,6 @@ lpg_test! {
     /// announcements, modifications, entities), on persistent storage.
     group Datasets;
     fn portal_base_full_tier_matches_the_oracle(ctx) {
-        portal_base(ctx, Tier::Full);
+        portal_base(ctx, Set::Full);
     }
 }

@@ -1759,8 +1759,12 @@ impl PerfTask for SnbOp {
                 d.add(r);
             }
             ctx.check(&format!("snb:{what} | data v{v0}"), &d.finish())?;
+            run.ext()
+                .count_read("SnbOp", crate::ext::ReadCheck::Checked);
         } else {
             crate::ext::record(ctx, "unchecked_reads", 1.0);
+            run.ext()
+                .count_read("SnbOp", crate::ext::ReadCheck::SkippedWrite);
         }
         Ok(1)
     }

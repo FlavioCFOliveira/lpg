@@ -457,7 +457,7 @@ impl ElementMaker {
     ///
     /// As [`ElementMaker::from_config`].
     pub fn with_batch(run: &PerfRunData, batch: usize) -> Result<ElementMaker, TaskError> {
-        let spec = required(run, "graph.source")?;
+        let spec = super::scaled_source(run)?;
         if batch == 0 {
             return Err(TaskError::Fatal("batch.size must be at least 1".to_owned()));
         }

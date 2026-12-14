@@ -6,7 +6,8 @@
 # Pattern: Lucene conf/basicNRT.alg (add at a rate while searching) @
 # 3d903e3 and luceneutil nrtPerf.py @ 0617f58, Apache-2.0.
 #
-# Tier: portal-base:quick, or --set graph.source=portal-base:full.
+# Data: portal-base: the 2025 files and the entities at graph.scale=dev
+# (default), every file at --set graph.scale=full (rmp #211).
 # Load: BulkImport, the digest check, the Range indexes the reads use.
 # "QuietReads": 4 readers (QueryAll) for 30 s, alone.
 # "MixedReads": the same readers for 30 s while, in the background,
@@ -28,7 +29,7 @@
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/portal-base/mixed.alg
 
-graph.source=portal-base:quick
+graph.source=portal-base
 batch.size=100
 tx.size=100
 source.forever=true

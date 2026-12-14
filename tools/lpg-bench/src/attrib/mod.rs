@@ -735,7 +735,7 @@ fn growth_point(
     if !by_round {
         return;
     }
-    let src = cfg.get_str_in("graph.source", r).map(str::to_owned);
+    let src = crate::feeds::scale::source_in(cfg, r).ok().flatten();
     let size = if src.as_deref() == Some("synthetic") {
         let n: Option<f64> = cfg
             .get_str_in("synthetic.nodes", r)
@@ -1468,6 +1468,10 @@ pub fn render_opportunities(
 /// The end-of-run sections: cache diagnosis, attribution and the
 /// opportunity list, printed and kept for the results file.
 pub fn end_of_run(run: &PerfRunData) {
+    if let Some((rtext, rjson)) = crate::ext::read_checks_section(run) {
+        run.log(&rtext);
+        run.push_report(rjson);
+    }
     let (ctext, cjson) = crate::cache::section(run);
     run.log(&ctext);
     run.push_report(cjson);

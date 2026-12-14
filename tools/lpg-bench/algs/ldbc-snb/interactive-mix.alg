@@ -9,7 +9,8 @@
 # 3d903e3 and luceneutil nrtPerf.py @ 0617f58, Apache-2.0; the operations are
 # rmp #110's translations.
 #
-# Data: snb:quick (SF0.1), or --set graph.source=snb:monster (SF1).
+# Data: snb: SF0.1 at graph.scale=dev (default), SF1 at --set graph.scale=full
+# (rmp #211).
 # Load: BulkImport and the R-LDBCI indexes.
 # "QuietMix" (60 s): "ShortReaders", 4 threads looping IS1-IS7, and
 #   "ComplexReaders", 2 threads looping IC1-IC14, alone.
@@ -37,7 +38,7 @@
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/ldbc-snb/interactive-mix.alg
 
-graph.source=snb:quick
+graph.source=snb
 batch.size=1000
 memory.cap=256M
 snb.tasks.file=snb.tasks

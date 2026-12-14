@@ -3,22 +3,30 @@
 # Purpose: what each path entry costs: single-source and pair searches on the weighted
 # undirected kgs, BFS on wiki-Talk, all-pairs and enumeration entries on KNOWS, and
 # the super-linear entries over size rounds.
-# Data: kgs subgraph size rounds, snb:quick (KNOWS, REPLY_OF), graphalytics:wiki-Talk, graphalytics:kgs.
+# Data: kgs prefix size rounds, snb (KNOWS, REPLY_OF), graphalytics:wiki-Talk, graphalytics:kgs.
 #
 # Pattern: Lucene conf/*.alg rounds of a setting (lucene/benchmark @ 3d903e3) and
 # luceneutil per-task competitions (@ 0617f58), both Apache-2.0; the study table
 # with each entry's input, parameters, complexity and memory class is rmp #128's
 # DECISION comments.
 #
+# Scale: graph.scale=dev (default) loads the development subsets (snb: SF0.1;
+# portal-base: the 2025 files; graphalytics:<wiki-Talk|kgs|dota-league>: the
+# BFS-closed prefix of feeds::scale::DEV_PREFIX), graph.scale=full the full data
+# (snb: SF1; portal-base: every file; the whole graphs); rmp #211.
+#
 # Rounds: parallel entries run in a "ConcRounds" sequence over concurrency 1, 2, 4,
 # 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds-<tag>"
-# load, at each size, a seeded random-walk subgraph sample of the entry's dataset
-# (graph.source=<dataset>:subgraph(n=sizes.<tag>, ...), column n_<tag>; rmp #207),
-# or, where an entry needs a synthetic shape or property, a seeded synthetic graph
-# (columns n, m; Zipf skew synthetic.skew); both derive from the static seed, so
-# every process loads the same graph. The panel fits the growth exponent over the
-# rounds; a sweep written as named sequences is fitted through its property
-# growth.sizes.<group>. Entries there pass their concurrency explicitly.
+# load, at each size, nested BFS-closed prefixes of a Graphalytics graph
+# (graph.source=graphalytics:<graph>:prefix(n=sizes.<tag>), at most the
+# development prefix, so the same graphs at both scales; rmp #211), a seeded
+# random-walk subgraph sample of SNB KNOWS (graph.source=snb:subgraph(n=sizes.knows,
+# ...); rmp #207), or, where an entry needs a synthetic shape or property, a
+# seeded synthetic graph (columns n, m; Zipf skew synthetic.skew); the samples
+# derive from the static seed, so every process loads the same graph. The panel
+# fits the growth exponent over the rounds; a sweep written as named sequences
+# is fitted through its property growth.sizes.<group>. Entries there pass their
+# concurrency explicitly.
 # "CapRounds" reopen the last dataset under the memory.cap values (column cap).
 # Synthetic properties (vectors, coordinates, prizes, capacities) are written by
 # a "set-*" GqlWrite statement; values are a fixed-constant hash of the node key,
@@ -41,7 +49,7 @@
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/algorithms/paths.alg
 #      (I/O and durability columns are valid on persistent storage only.)
 
-graph.source=graphalytics:kgs:subgraph(n=sizes.kgs, seed=1, start=239044)
+graph.source=graphalytics:kgs:prefix(n=sizes.kgs)
 memory.cap=1G
 batch.size=1000
 concurrency=conc:1:2:4:8:16
@@ -51,9 +59,9 @@ log.step=0
 task.max.depth.log=1
 synthetic.skew=1.0
 
-# --- Size rounds on random-walk subgraphs of kgs from vertex 239044 (UNDIRECTED, weight): super-linear entries.
+# --- Size rounds on BFS-closed prefixes of kgs (UNDIRECTED, weight): super-linear entries.
 # Target: the sample's node of greatest id.
-SetProp(graph.source, graphalytics:kgs:subgraph(n=sizes.kgs, seed=1, start=239044))
+SetProp(graph.source, graphalytics:kgs:prefix(n=sizes.kgs))
 SetProp(sizes.kgs, n_kgs:150:300:600:1200)
 { "SizeRounds-kgs"
     ResetSystemErase
@@ -75,8 +83,8 @@ SetProp(sizes.kgs, n_kgs:150:300:600:1200)
     NewRound
 } : 4
 
-# --- LDBC SNB SF0.1: all-pairs and path-enumeration entries on KNOWS; ALG-032 on REPLY_OF.
-SetProp(graph.source, snb:quick)
+# --- LDBC SNB: all-pairs and path-enumeration entries on KNOWS; ALG-032 on REPLY_OF.
+SetProp(graph.source, snb)
 ResetSystemErase
 CreateDatabase
 BulkImport
@@ -132,28 +140,28 @@ OpenSession
 { "ConcRounds-kgs"
     { "019-bellman-ford" Algorithm(019, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n) } : 2
     { "023-delta-stepping" Algorithm(023, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n) } : 2
-    { "029-yens-k3" Algorithm(029, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNode=gql:MATCH (n:V {id: 832246}) RETURN n, k=3) } : 2
+    { "029-yens-k3" Algorithm(029, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNode="gql:MATCH (n:V) RETURN n, n.id AS k ORDER BY k DESC LIMIT 1", k=3) } : 2
     NewRound
 } : 5
 # write: synthetic n.lat, n.lon in [0, 1e-7) degrees on every :V; the haversine bound stays below kgs's least weight 0.000135, so A*'s heuristic is admissible
 { "set-coords-astar" GqlWrite(gql=MATCH (n:V) SET n.lat = ((n.id * 7919 + 13) - (n.id * 7919 + 13) / 1000 * 1000) / 10000000000.0e0 SET n.lon = ((n.id * 104729 + 7) - (n.id * 104729 + 7) / 1000 * 1000) / 10000000000.0e0) }
-{ "014-dijkstra-pair" Algorithm(014, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNode=gql:MATCH (n:V {id: 832246}) RETURN n) } : 3
+{ "014-dijkstra-pair" Algorithm(014, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNode="gql:MATCH (n:V) RETURN n, n.id AS k ORDER BY k DESC LIMIT 1") } : 3
 { "014-dijkstra-sssp" Algorithm(014, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, routine=gds.allShortestPaths.dijkstra.stream, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n) } : 3
-{ "015-bidirectional-dijkstra" Algorithm(015, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNode=gql:MATCH (n:V {id: 832246}) RETURN n) } : 3
-{ "018-astar" Algorithm(018, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNode=gql:MATCH (n:V {id: 832246}) RETURN n, latitudeProperty=lat, longitudeProperty=lon) } : 3
+{ "015-bidirectional-dijkstra" Algorithm(015, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNode="gql:MATCH (n:V) RETURN n, n.id AS k ORDER BY k DESC LIMIT 1") } : 3
+{ "018-astar" Algorithm(018, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNode="gql:MATCH (n:V) RETURN n, n.id AS k ORDER BY k DESC LIMIT 1", latitudeProperty=lat, longitudeProperty=lon) } : 3
 { "021-spfa" Algorithm(021, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n) } : 3
-{ "028-all-shortest-paths-pair" Algorithm(028, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNode=gql:MATCH (n:V {id: 832246}) RETURN n) } : 3
+{ "028-all-shortest-paths-pair" Algorithm(028, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNode="gql:MATCH (n:V) RETURN n, n.id AS k ORDER BY k DESC LIMIT 1") } : 3
 { "030-kth-shortest-k3" Algorithm(030, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, k=3) } : 3
 { "014-graphalytics-sssp" GraphalyticsKernel(sssp) } : 3
 { "019-bellman-ford-phases" AlgorithmPhases(019, computes=2, concurrency=4, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n) }
 { "023-delta-stepping-phases" AlgorithmPhases(023, computes=2, concurrency=4, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n) }
-{ "029-yens-k3-phases" AlgorithmPhases(029, computes=2, concurrency=4, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNode=gql:MATCH (n:V {id: 832246}) RETURN n, k=3) }
-{ "014-dijkstra-pair-phases" AlgorithmPhases(014, computes=2, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNode=gql:MATCH (n:V {id: 832246}) RETURN n) }
+{ "029-yens-k3-phases" AlgorithmPhases(029, computes=2, concurrency=4, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNode="gql:MATCH (n:V) RETURN n, n.id AS k ORDER BY k DESC LIMIT 1", k=3) }
+{ "014-dijkstra-pair-phases" AlgorithmPhases(014, computes=2, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNode="gql:MATCH (n:V) RETURN n, n.id AS k ORDER BY k DESC LIMIT 1") }
 { "014-dijkstra-sssp-phases" AlgorithmPhases(014, computes=2, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, routine=gds.allShortestPaths.dijkstra.stream, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n) }
-{ "015-bidirectional-dijkstra-phases" AlgorithmPhases(015, computes=2, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNode=gql:MATCH (n:V {id: 832246}) RETURN n) }
-{ "018-astar-phases" AlgorithmPhases(018, computes=2, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNode=gql:MATCH (n:V {id: 832246}) RETURN n, latitudeProperty=lat, longitudeProperty=lon) }
+{ "015-bidirectional-dijkstra-phases" AlgorithmPhases(015, computes=2, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNode="gql:MATCH (n:V) RETURN n, n.id AS k ORDER BY k DESC LIMIT 1") }
+{ "018-astar-phases" AlgorithmPhases(018, computes=2, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNode="gql:MATCH (n:V) RETURN n, n.id AS k ORDER BY k DESC LIMIT 1", latitudeProperty=lat, longitudeProperty=lon) }
 { "021-spfa-phases" AlgorithmPhases(021, computes=2, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n) }
-{ "028-all-shortest-paths-pair-phases" AlgorithmPhases(028, computes=2, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNode=gql:MATCH (n:V {id: 832246}) RETURN n) }
+{ "028-all-shortest-paths-pair-phases" AlgorithmPhases(028, computes=2, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, targetNode="gql:MATCH (n:V) RETURN n, n.id AS k ORDER BY k DESC LIMIT 1") }
 { "030-kth-shortest-k3-phases" AlgorithmPhases(030, computes=2, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, relationshipWeightProperty=weight, sourceNode=gql:MATCH (n:V {id: 239044}) RETURN n, k=3) }
 
 # --- Memory caps on kgs (n 832 247): B and B* entries.

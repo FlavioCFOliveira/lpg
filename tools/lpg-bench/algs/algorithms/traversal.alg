@@ -2,22 +2,30 @@
 #
 # Purpose: what each traversal entry costs on a large directed graph (wiki-Talk), on the
 # social graph (KNOWS) and on a DAG (REPLY_OF).
-# Data: wiki-Talk subgraph size rounds (ALG-011), snb:quick (KNOWS, REPLY_OF), graphalytics:wiki-Talk.
+# Data: wiki-Talk prefix size rounds (ALG-011), snb (KNOWS, REPLY_OF), graphalytics:wiki-Talk.
 #
 # Pattern: Lucene conf/*.alg rounds of a setting (lucene/benchmark @ 3d903e3) and
 # luceneutil per-task competitions (@ 0617f58), both Apache-2.0; the study table
 # with each entry's input, parameters, complexity and memory class is rmp #128's
 # DECISION comments.
 #
+# Scale: graph.scale=dev (default) loads the development subsets (snb: SF0.1;
+# portal-base: the 2025 files; graphalytics:<wiki-Talk|kgs|dota-league>: the
+# BFS-closed prefix of feeds::scale::DEV_PREFIX), graph.scale=full the full data
+# (snb: SF1; portal-base: every file; the whole graphs); rmp #211.
+#
 # Rounds: parallel entries run in a "ConcRounds" sequence over concurrency 1, 2, 4,
 # 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds-<tag>"
-# load, at each size, a seeded random-walk subgraph sample of the entry's dataset
-# (graph.source=<dataset>:subgraph(n=sizes.<tag>, ...), column n_<tag>; rmp #207),
-# or, where an entry needs a synthetic shape or property, a seeded synthetic graph
-# (columns n, m; Zipf skew synthetic.skew); both derive from the static seed, so
-# every process loads the same graph. The panel fits the growth exponent over the
-# rounds; a sweep written as named sequences is fitted through its property
-# growth.sizes.<group>. Entries there pass their concurrency explicitly.
+# load, at each size, nested BFS-closed prefixes of a Graphalytics graph
+# (graph.source=graphalytics:<graph>:prefix(n=sizes.<tag>), at most the
+# development prefix, so the same graphs at both scales; rmp #211), a seeded
+# random-walk subgraph sample of SNB KNOWS (graph.source=snb:subgraph(n=sizes.knows,
+# ...); rmp #207), or, where an entry needs a synthetic shape or property, a
+# seeded synthetic graph (columns n, m; Zipf skew synthetic.skew); the samples
+# derive from the static seed, so every process loads the same graph. The panel
+# fits the growth exponent over the rounds; a sweep written as named sequences
+# is fitted through its property growth.sizes.<group>. Entries there pass their
+# concurrency explicitly.
 # "CapRounds" reopen the last dataset under the memory.cap values (column cap).
 # Synthetic properties (vectors, coordinates, prizes, capacities) are written by
 # a "set-*" GqlWrite statement; values are a fixed-constant hash of the node key,
@@ -40,7 +48,7 @@
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/algorithms/traversal.alg
 #      (I/O and durability columns are valid on persistent storage only.)
 
-graph.source=graphalytics:wiki-Talk:subgraph(n=sizes.wt, seed=1, start=2)
+graph.source=graphalytics:wiki-Talk:prefix(n=sizes.wt)
 memory.cap=1G
 batch.size=1000
 concurrency=conc:1:2:4:8:16
@@ -50,9 +58,9 @@ log.step=0
 task.max.depth.log=1
 synthetic.skew=1.0
 
-# --- Size rounds: ALG-011 on random-walk subgraphs of wiki-Talk from vertex 2 (worst case O(n^2), petgraph dominators.rs:172).
-SetProp(graph.source, graphalytics:wiki-Talk:subgraph(n=sizes.wt, seed=1, start=2))
-SetProp(sizes.wt, n_wt:10000:20000:40000:80000)
+# --- Size rounds: ALG-011 on BFS-closed prefixes of wiki-Talk (worst case O(n^2), petgraph dominators.rs:172).
+SetProp(graph.source, graphalytics:wiki-Talk:prefix(n=sizes.wt))
+SetProp(sizes.wt, n_wt:1000:5000:20000:80000)
 { "SizeRounds-wt"
     ResetSystemErase
     CreateDatabase
@@ -65,8 +73,8 @@ SetProp(sizes.wt, n_wt:10000:20000:40000:80000)
     NewRound
 } : 4
 
-# --- LDBC SNB SF0.1: ALG-004 on KNOWS (social), ALG-007 on REPLY_OF (a DAG).
-SetProp(graph.source, snb:quick)
+# --- LDBC SNB: ALG-004 on KNOWS (social), ALG-007 on REPLY_OF (a DAG).
+SetProp(graph.source, snb)
 ResetSystemErase
 CreateDatabase
 BulkImport
@@ -107,8 +115,8 @@ OpenSession
 { "003-at-hop" Algorithm(003, concurrency=1, nodeLabels=V, relationshipTypes=E, arg.node=gql:MATCH (n:V {id: 2}) RETURN n, arg.rel_type=gql:RETURN ['E'], arg.distance=2) } : 3
 { "003-by-hop" Algorithm(003, concurrency=1, nodeLabels=V, relationshipTypes=E, routine=neighbors.by_hop, arg.node=gql:MATCH (n:V {id: 2}) RETURN n, arg.rel_type=gql:RETURN ['E'], arg.distance=2) } : 3
 { "008-descendants" Algorithm(008, concurrency=1, nodeLabels=V, relationshipTypes=E, routine=graph_util.descendants, arg.node=gql:MATCH (n:V {id: 2}) RETURN n) } : 3
-{ "008-ancestors" Algorithm(008, concurrency=1, nodeLabels=V, relationshipTypes=E, arg.node=gql:MATCH (n:V {id: 2394384}) RETURN n) } : 3
-{ "009-has-path" Algorithm(009, concurrency=1, nodeLabels=V, relationshipTypes=E, sourceNode=gql:MATCH (n:V {id: 2}) RETURN n, targetNode=gql:MATCH (n:V {id: 2394384}) RETURN n) } : 3
+{ "008-ancestors" Algorithm(008, concurrency=1, nodeLabels=V, relationshipTypes=E, arg.node="gql:MATCH (n:V) RETURN n, n.id AS k ORDER BY k DESC LIMIT 1") } : 3
+{ "009-has-path" Algorithm(009, concurrency=1, nodeLabels=V, relationshipTypes=E, sourceNode=gql:MATCH (n:V {id: 2}) RETURN n, targetNode="gql:MATCH (n:V) RETURN n, n.id AS k ORDER BY k DESC LIMIT 1") } : 3
 { "011-dominators" Algorithm(011, concurrency=1, nodeLabels=V, relationshipTypes=E, sourceNode=gql:MATCH (n:V {id: 2}) RETURN n) } : 3
 { "001-bfs-phases" AlgorithmPhases(001, computes=3, concurrency=4, nodeLabels=V, relationshipTypes=E, sourceNode=gql:MATCH (n:V {id: 2}) RETURN n) }
 { "006-random-walk-phases" AlgorithmPhases(006, computes=3, concurrency=4, nodeLabels=V, relationshipTypes=E, walksPerNode=1, walkLength=10) }
@@ -116,8 +124,8 @@ OpenSession
 { "003-at-hop-phases" AlgorithmPhases(003, computes=3, concurrency=1, nodeLabels=V, relationshipTypes=E, arg.node=gql:MATCH (n:V {id: 2}) RETURN n, arg.rel_type=gql:RETURN ['E'], arg.distance=2) }
 { "003-by-hop-phases" AlgorithmPhases(003, computes=3, concurrency=1, nodeLabels=V, relationshipTypes=E, routine=neighbors.by_hop, arg.node=gql:MATCH (n:V {id: 2}) RETURN n, arg.rel_type=gql:RETURN ['E'], arg.distance=2) }
 { "008-descendants-phases" AlgorithmPhases(008, computes=3, concurrency=1, nodeLabels=V, relationshipTypes=E, routine=graph_util.descendants, arg.node=gql:MATCH (n:V {id: 2}) RETURN n) }
-{ "008-ancestors-phases" AlgorithmPhases(008, computes=3, concurrency=1, nodeLabels=V, relationshipTypes=E, arg.node=gql:MATCH (n:V {id: 2394384}) RETURN n) }
-{ "009-has-path-phases" AlgorithmPhases(009, computes=3, concurrency=1, nodeLabels=V, relationshipTypes=E, sourceNode=gql:MATCH (n:V {id: 2}) RETURN n, targetNode=gql:MATCH (n:V {id: 2394384}) RETURN n) }
+{ "008-ancestors-phases" AlgorithmPhases(008, computes=3, concurrency=1, nodeLabels=V, relationshipTypes=E, arg.node="gql:MATCH (n:V) RETURN n, n.id AS k ORDER BY k DESC LIMIT 1") }
+{ "009-has-path-phases" AlgorithmPhases(009, computes=3, concurrency=1, nodeLabels=V, relationshipTypes=E, sourceNode=gql:MATCH (n:V {id: 2}) RETURN n, targetNode="gql:MATCH (n:V) RETURN n, n.id AS k ORDER BY k DESC LIMIT 1") }
 { "011-dominators-phases" AlgorithmPhases(011, computes=3, concurrency=1, nodeLabels=V, relationshipTypes=E, sourceNode=gql:MATCH (n:V {id: 2}) RETURN n) }
 
 # --- Memory caps on wiki-Talk: B and B* entries under a falling cap (refusals 51N72/51N73 are findings).
@@ -129,7 +137,7 @@ SetProp(memory.cap, cap:64M:256M:1G)
     OpenSession
     { "cap-001-bfs" Algorithm(001, concurrency=4, nodeLabels=V, relationshipTypes=E, sourceNode=gql:MATCH (n:V {id: 2}) RETURN n) } : 2
     { "cap-006-random-walk" Algorithm(006, concurrency=4, nodeLabels=V, relationshipTypes=E, walksPerNode=1, walkLength=10) } : 2
-    { "cap-009-has-path" Algorithm(009, concurrency=1, nodeLabels=V, relationshipTypes=E, sourceNode=gql:MATCH (n:V {id: 2}) RETURN n, targetNode=gql:MATCH (n:V {id: 2394384}) RETURN n) } : 2
+    { "cap-009-has-path" Algorithm(009, concurrency=1, nodeLabels=V, relationshipTypes=E, sourceNode=gql:MATCH (n:V {id: 2}) RETURN n, targetNode="gql:MATCH (n:V) RETURN n, n.id AS k ORDER BY k DESC LIMIT 1") } : 2
     { "cap-011-dominators" Algorithm(011, concurrency=1, nodeLabels=V, relationshipTypes=E, sourceNode=gql:MATCH (n:V {id: 2}) RETURN n) } : 2
     CloseSession
     CloseDatabase

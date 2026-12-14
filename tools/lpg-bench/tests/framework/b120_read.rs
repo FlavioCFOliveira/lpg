@@ -272,13 +272,21 @@ fn graph_primitives_and_both_shortest_path_forms() {
 /// changed data by the old version, and the run failed "changed within
 /// the run" (long-run step 2). 200 one-node transactions per batch make
 /// that window wide.
+///
+/// rmp #213: the assertions hold whatever the scheduling. How many of the
+/// mixed reads a write overlapped depends on the load (under 14 busy loops
+/// almost all), so the test asserts what the run did instead: every read
+/// is either checked or counted as skipped, the reads before the writer
+/// starts and after it stops are always checked, and they are keyed by two
+/// data versions. The end-of-run section prints the counts.
 #[test]
 fn readers_beside_writers_check_only_unchanged_data() {
     let work = Scratch::ram("b120-mixed");
     let text = header(2_000)
         + "batch.size=200\ntx.size=1\nsource.forever=true\nCreateDatabase\nBulkImport\nOpenSession\n\
+           { \"Before\" QueryAll } : 3\n\
            { \"Mixed\"\n  { \"W\" AddNodes } : * : 5/sec &\n  [ \"R\" { QueryAll } : 2s ] : 2\n}\n\
-           CloseSession\n";
+           { \"After\" QueryAll } : 3\nCloseSession\n";
     let mut b = bench(&text, &work, "C: MATCH (n:N) RETURN count(n) AS c\n");
     b.execute().unwrap_or_else(|e| panic!("{e}"));
     let st = b.run_data().points().task_stats();
@@ -286,9 +294,20 @@ fn readers_beside_writers_check_only_unchanged_data() {
         .iter()
         .filter(|s| s.name == "AddNodes" && s.outcome == lpg_bench::stats::Outcome::Ok)
         .count();
-    let reads = st.iter().filter(|s| s.name == "QueryAll").count();
-    assert!(writes >= 3, "writes {writes}");
+    let reads = st.iter().filter(|s| s.name == "QueryAll").count() as u64;
+    assert!(writes >= 1, "writes {writes}");
     assert!(reads >= 10, "reads {reads}");
+    // Every read is checked or counted as skipped; none is lost.
+    let counts = b.run_data().ext().read_checks();
+    let q = counts.get("QueryAll").copied().unwrap_or_default();
+    assert_eq!(
+        q.checked + q.skipped_write + q.partial,
+        reads,
+        "checked + skipped = reads: {q:?}"
+    );
+    assert_eq!(q.partial, 0, "QueryAll reads whole results: {q:?}");
+    // The 3 reads before the writer and the 3 after it ran alone.
+    assert!(q.checked >= 6, "checked {q:?}");
     // The count grew: checks were keyed by more than one data version.
     let versions = b
         .run_data()
@@ -297,4 +316,14 @@ fn readers_beside_writers_check_only_unchanged_data() {
         .filter(|k| k.starts_with("QueryAll"))
         .count();
     assert!(versions >= 2, "check keys {versions}");
+    // The report states both counts.
+    let (text, json) = lpg_bench::ext::read_checks_section(b.run_data()).expect("reads counted");
+    assert!(
+        text.contains(&format!(
+            "QueryAll: {reads} reads: {} checked, {} not checked (a write overlapped them)",
+            q.checked, q.skipped_write
+        )),
+        "{text}"
+    );
+    assert_eq!(json["tasks"]["QueryAll"]["reads"], reads, "{json}");
 }

@@ -8,7 +8,8 @@
 # Pattern: Lucene conf/indexing-multithreaded.alg (rounds of thread counts)
 # @ 3d903e3, Apache-2.0.
 #
-# Tier: portal-base:quick, or --set graph.source=portal-base:full.
+# Data: portal-base: the 2025 files and the entities at graph.scale=dev
+# (default), every file at --set graph.scale=full (rmp #211).
 # Rounds 1-5: K = 1, 2, 4, 8, 16, with the property concurrency (report
 # column k) equal to K, so that the diagnosis panel gives the speedup,
 # efficiency and Karp-Flatt serial fraction of "ParallelLoad" over the
@@ -29,7 +30,7 @@
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/portal-base/load-parallel.alg
 
-graph.source=portal-base:quick
+graph.source=portal-base
 batch.size=1000
 # TxImport's edge batches (rmp #119: batch= or tx.size): 128, the geometric middle
 # of the 64..=256 range the sprint 9 dataset harness draws per seed

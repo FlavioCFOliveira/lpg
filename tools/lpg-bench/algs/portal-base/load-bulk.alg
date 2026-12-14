@@ -7,9 +7,10 @@
 # Pattern: Lucene conf/indexLineFile.alg (load a corpus, rounds of a setting)
 # and luceneutil Indexer.java @ 3d903e3 / 0617f58, Apache-2.0.
 #
-# Tier: graph.source=portal-base:quick (contracts of 2012) or, with
-# --set graph.source=portal-base:full, every year, announcement and
-# modification (persistent storage). Dataset and mapping: sprint 9 rmp #109
+# Data: graph.source=portal-base: at graph.scale=dev (default) the 2025
+# contracts, announcements and modifications and the entities, at --set
+# graph.scale=full every year, announcement and modification (persistent
+# storage; rmp #211). Dataset and mapping: sprint 9 rmp #109
 # (DECISION 99); the manifest and files come from its suite.
 # Rounds 1-3: memory.cap 32M, 128M, 512M (32M is the full tier's floor for
 # algorithms, rmp #109 DECISION 1262). Per round, on a fresh database:
@@ -29,7 +30,7 @@
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/portal-base/load-bulk.alg
 
-graph.source=portal-base:quick
+graph.source=portal-base
 batch.size=1000
 memory.cap=cap:32M:128M:512M
 report.metrics=store.spill_bytes,store.size.database,page_cache.page_faults,page_cache.evictions,page_cache.flushes,log.appended_bytes,index.range.populated

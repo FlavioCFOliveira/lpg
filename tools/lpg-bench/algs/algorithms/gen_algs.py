@@ -45,9 +45,13 @@ def first_dst(label, rel, ret):
 P_MIN = extreme("Person", "MIN", "p")
 P_MAX = extreme("Person", "MAX", "p")
 WT2 = node("V", 2)
-WTFAR = node("V", 2394384)
+# The vertex of greatest id of the loaded graph: 2394384 on the whole of
+# wiki-Talk, a vertex of the prefix at graph.scale=dev (rmp #211).
+WTFAR = extreme("V", "MAX")
 KSRC = node("V", 239044)
-KFAR = node("V", 832246)
+# The vertex of greatest id of the loaded graph: 832246 on the whole of kgs
+# (one edge), a vertex of the prefix at graph.scale=dev (rmp #211).
+KFAR = extreme("V", "MAX")
 S0 = node("N", 0)
 S1 = node("N", 1)
 
@@ -150,6 +154,20 @@ def sub_sweep(tag, base, sizes, body, label, idx_key="id", start=None, types=Non
     return out + indent(inner) + [f"}} : {len(sizes)}"]
 
 
+def prefix_sweep(tag, base, sizes, body, label, idx_key="id"):
+    """Size rounds over nested BFS-closed prefixes of a Graphalytics graph
+    (feeds::subgraph, rmp #211): the size is the by-round property
+    sizes.<tag>, so the growth panel fits the real-data sizes. Every size is
+    at most the graph's development prefix (feeds::scale::DEV_PREFIX), so
+    the sweep is the same graph at both scales."""
+    out = [f"SetProp(graph.source, {base}:prefix(n=sizes.{tag}))",
+           f"SetProp(sizes.{tag}, n_{tag}:{':'.join(map(str, sizes))})",
+           f'{{ "SizeRounds-{tag}"']
+    inner = ["ResetSystemErase", "CreateDatabase", "BulkImport",
+             f"CreateIndex(range, node, {label}, {idx_key})", "OpenSession"] + body + close() + ["NewRound"]
+    return out + indent(inner) + [f"}} : {len(sizes)}"]
+
+
 def growth(group, members):
     """The property that lets the growth panel fit a sweep written as named
     sequences (growth.sizes.<group>, rmp #207)."""
@@ -190,7 +208,7 @@ def caps(values, body, sweeps):
 
 GREATEST_V = extreme("V", "MAX")
 LEAST_PERSON = extreme("Person", "MIN", "p")
-WT_BASE, KGS_BASE, DOTA_BASE, SNB_BASE = "graphalytics:wiki-Talk", "graphalytics:kgs", "graphalytics:dota-league", "snb:quick"
+WT_BASE, KGS_BASE, DOTA_BASE, SNB_BASE = "graphalytics:wiki-Talk", "graphalytics:kgs", "graphalytics:dota-league", "snb"
 KNOWS_SIZES = [200, 400, 800, 1600]
 
 C1 = [("concurrency", "1")]
@@ -233,12 +251,12 @@ SWEEP_NOTE = "seeded synthetic sweep (Zipf α = skew), size rounds"
 
 # ============================================================ traversal.alg
 b = []
-b += ["# --- Size rounds: ALG-011 on random-walk subgraphs of wiki-Talk from vertex 2 (worst case O(n^2), petgraph dominators.rs:172)."]
-b += sub_sweep("wt", WT_BASE, [10000, 20000, 40000, 80000], [
+b += ["# --- Size rounds: ALG-011 on BFS-closed prefixes of wiki-Talk (worst case O(n^2), petgraph dominators.rs:172)."]
+b += prefix_sweep("wt", WT_BASE, [1000, 5000, 20000, 80000], [
     run("011-dominators-sweep", "011", C1 + WT + [("sourceNode", WT2)], 2),
-], "V", start=2)
-b += ["", "# --- LDBC SNB SF0.1: ALG-004 on KNOWS (social), ALG-007 on REPLY_OF (a DAG)."]
-b += load("snb:quick", SNB_IDX)
+], "V")
+b += ["", "# --- LDBC SNB: ALG-004 on KNOWS (social), ALG-007 on REPLY_OF (a DAG)."]
+b += load("snb", SNB_IDX)
 b += conc_loop("ConcRounds-snb", [
     run("007-topological-sort", "007", RO, 3),
     run("007-topological-sort-maxdist", "007", RO + [("computeMaxDistanceFromSource", "true")], 3),
@@ -282,7 +300,7 @@ b += caps(["64M", "256M", "1G"], [
 FILES["traversal"] = dict(
     title="traversal entries ALG-001, 002, 003, 004, 006, 007, 008, 009, 011",
     cap="1G", skew="1.0", body=b,
-    datasets="wiki-Talk subgraph size rounds (ALG-011), snb:quick (KNOWS, REPLY_OF), graphalytics:wiki-Talk",
+    datasets="wiki-Talk prefix size rounds (ALG-011), snb (KNOWS, REPLY_OF), graphalytics:wiki-Talk",
 )
 
 row("001", "Breadth-first search", "traversal", "wiki-Talk V/E, NATURAL, unweighted", "n 2 394 385, m 5 021 410", "sourceNode = vertex 2 (Graphalytics BFS source)", "1, 2, 4, 8, 16", "O(n + m): BFS (Moore 1959); lpg follows GDS's visit order (traversal.rs:7)", "B", CHK)
@@ -294,13 +312,13 @@ row("006", "Random walk", "traversal", "wiki-Talk V/E", "as 001", "walksPerNode 
 row("007", "Topological sort", "traversal", "SNB REPLY_OF (Comment, Post), a DAG", "n 286 744, m 151 043", "default; computeMaxDistanceFromSource true (second sequence)", "1, 2, 4, 8, 16", "O(n + m): Kahn 1962 levels (traversal.rs:32)", "B", CHK)
 row("008", "Ancestors and descendants", "traversal", "wiki-Talk V/E", "as 001", "descendants of vertex 2; ancestors of vertex 2394384", "1", "O(n + m): BFS over in- or out-edges (traversal.rs:37)", "B", CHK1)
 row("009", "Reachability test", "traversal", "wiki-Talk V/E", "as 001", "sourceNode vertex 2, targetNode vertex 2394384", "1", "O(n + m): petgraph `has_path_connecting` (petgraph 0.8.3 docs)", "B", CHK1)
-row("011", "Dominators", "traversal", "wiki-Talk V/E; wiki-Talk random-walk subgraph size rounds from vertex 2", "as 001; subgraphs n 10k-80k nodes", "sourceNode vertex 2", "1", "O(n²): petgraph `simple_fast`, Cooper-Harvey-Kennedy (petgraph dominators.rs:172), plus frontier pairs sorted O(F log F)", "B*", CHK1)
+row("011", "Dominators", "traversal", "wiki-Talk V/E; wiki-Talk prefix size rounds", "as 001; prefixes n 1k-80k nodes", "sourceNode vertex 2", "1", "O(n²): petgraph `simple_fast`, Cooper-Harvey-Kennedy (petgraph dominators.rs:172), plus frontier pairs sorted O(F log F)", "B*", CHK1)
 
 # ============================================================ paths.alg
 b = []
-b += ["# --- Size rounds on random-walk subgraphs of kgs from vertex 239044 (UNDIRECTED, weight): super-linear entries.",
+b += ["# --- Size rounds on BFS-closed prefixes of kgs (UNDIRECTED, weight): super-linear entries.",
       "# Target: the sample's node of greatest id."]
-b += sub_sweep("kgs", KGS_BASE, [150, 300, 600, 1200], [
+b += prefix_sweep("kgs", KGS_BASE, [150, 300, 600, 1200], [
     run("019-bellman-ford-sweep", "019", C4 + KGW + [("sourceNode", KSRC)], 2),
     run("020-negative-cycle-sweep", "020", C1 + KGW + [("sourceNode", KSRC)], 2),
     run("021-spfa-sweep", "021", C1 + KGW + [("sourceNode", KSRC)], 2),
@@ -310,9 +328,9 @@ b += sub_sweep("kgs", KGS_BASE, [150, 300, 600, 1200], [
     run("027-all-pairs-sweep", "027", C4 + KG, 2),
     run("029-yens-sweep", "029", C4 + KGW + [("sourceNode", KSRC), ("targetNode", GREATEST_V), ("k", "3")], 2),
     run("031-all-simple-paths-sweep", "031", C1 + KG + [("arg.start_node", KSRC), ("arg.end_node", GREATEST_V), ("arg.relationship_types", lst(["E"])), ("arg.max_length", "3")], 2),
-], "V", start=239044)
-b += ["", "# --- LDBC SNB SF0.1: all-pairs and path-enumeration entries on KNOWS; ALG-032 on REPLY_OF."]
-b += load("snb:quick", SNB_IDX)
+], "V")
+b += ["", "# --- LDBC SNB: all-pairs and path-enumeration entries on KNOWS; ALG-032 on REPLY_OF."]
+b += load("snb", SNB_IDX)
 b += conc_loop("ConcRounds-snb", [
     run("024-johnson", "024", KNW, 3),
     run("027-all-pairs", "027", KN, 3),
@@ -374,9 +392,9 @@ b += caps(["64M", "256M", "1G"], [
     run("cap-030-kth-shortest-k3", "030", C1 + KGW + [("sourceNode", KSRC), ("k", "3")], 2),
 ], ["cap-014-dijkstra-sssp", "cap-023-delta-stepping"])
 FILES["paths"] = dict(title="shortest and weighted path entries ALG-013 to ALG-032", cap="1G", skew="1.0", body=b,
-                      datasets="kgs subgraph size rounds, snb:quick (KNOWS, REPLY_OF), graphalytics:wiki-Talk, graphalytics:kgs")
+                      datasets="kgs prefix size rounds, snb (KNOWS, REPLY_OF), graphalytics:wiki-Talk, graphalytics:kgs")
 
-SWP = "kgs random-walk subgraph size rounds from vertex 239044, n 150, 300, 600, 1200 nodes (UNDIRECTED, weight)"
+SWP = "kgs prefix size rounds, n 150, 300, 600, 1200 nodes (UNDIRECTED, weight)"
 row("013", "Unweighted shortest paths", "paths", "wiki-Talk V/E", "as 001", "sourceNode vertex 2", "1", "O(n + m) per source (BFS tree, paths.rs:473-541)", "B", CHK1 + "; Graphalytics BFS reference (GraphalyticsKernel(bfs), exact rule)")
 row("014", "Dijkstra (pair and single-source)", "paths", "kgs V/E, UNDIRECTED, weight", "n 832 247, m 17 891 698", "pair 239044 → 832246; SSSP from 239044 (allShortestPaths.dijkstra)", "1", "O((n + m) log n): binary-heap Dijkstra (Dijkstra 1959; kernels.rs heap)", "B", CHK1 + "; Graphalytics SSSP reference (GraphalyticsKernel(sssp), ε 1e-4)")
 row("015", "Bidirectional Dijkstra", "paths", "kgs, UNDIRECTED, weight", "as 014", "239044 → 832246", "1", "O((n + m) log n): petgraph `bidirectional_dijkstra` port (paths.rs origins)", "B", CHK1)
@@ -404,8 +422,8 @@ b += sub_sweep("knows", SNB_BASE, KNOWS_SIZES, [
     run("039-harmonic-sweep", "039", C4 + KN, 2),
     run("059-celf-sweep", "059", C4 + KN + [("seedSetSize", "5"), ("monteCarloSimulations", "20")], 2),
 ], "Person", types=["KNOWS"])
-b += ["", "# --- LDBC SNB SF0.1 KNOWS (social): exact all-sources centralities and CELF."]
-b += load("snb:quick", SNB_IDX)
+b += ["", "# --- LDBC SNB KNOWS (social): exact all-sources centralities and CELF."]
+b += load("snb", SNB_IDX)
 b += conc_loop("ConcRounds-snb", [
     run("035-betweenness", "035", KN, 3),
     run("038-closeness", "038", KN, 3),
@@ -442,7 +460,7 @@ b += caps(["64M", "256M", "1G"], [
     run("cap-041-katz", "041", C1 + WT, 2),
 ], ["cap-042-pagerank", "cap-045-hits"])
 FILES["centrality"] = dict(title="centrality entries ALG-034 to ALG-059", cap="1G", skew="1.0", body=b,
-                           datasets="SNB KNOWS subgraph size rounds, snb:quick (KNOWS), graphalytics:wiki-Talk")
+                           datasets="SNB KNOWS subgraph size rounds, snb (KNOWS), graphalytics:wiki-Talk")
 
 SWC = "SNB KNOWS random-walk subgraph size rounds n 200, 400, 800, all (1 600 caps at the persons with a KNOWS edge)"
 row("034", "Degree centrality", "centrality", "wiki-Talk V/E", "as 001", "—", "1, 2, 4, 8, 16", "O(n + m)", "B", CHK)
@@ -478,8 +496,8 @@ b += sub_sweep("knows", SNB_BASE, KNOWS_SIZES, [
     run("076-spectral-sweep", "076", C1 + KN + [("arg.num_clusters", "8")], 2),
     run("077-balanced-cut-sweep", "077", C1 + KN + [("arg.num_clusters", "8")], 2),
 ], "Person", types=["KNOWS"])
-b += ["", "# --- LDBC SNB SF0.1 KNOWS: spectral clustering (dense N x N, class C)."]
-b += load("snb:quick", SNB_IDX)
+b += ["", "# --- LDBC SNB KNOWS: spectral clustering (dense N x N, class C)."]
+b += load("snb", SNB_IDX)
 for n, e in (("076-spectral", "076"), ("077-balanced-cut", "077")):
     b.append(run(n, e, C1 + KN + [("arg.num_clusters", "8")], 3))
     b.append(phases(n, e, C1 + KN + [("arg.num_clusters", "8")], 2))
@@ -509,7 +527,7 @@ b += caps(["64M", "256M", "1G"], [run("cap-" + n, e, C4 + p, 2) for n, e, p in k
           [run("cap-082-modularity", "082", C4 + KGW + [("communityProperty", "community")], 2)],
           ["cap-061-louvain", "cap-063-label-propagation"])
 FILES["community"] = dict(title="community and clustering entries ALG-061 to ALG-082", cap="1G", skew="1.0", body=b,
-                          datasets="synthetic (fixed n 10 000, and size rounds of ALG-081), SNB KNOWS subgraph size rounds, snb:quick (KNOWS), graphalytics:kgs")
+                          datasets="synthetic (fixed n 10 000, and size rounds of ALG-081), SNB KNOWS subgraph size rounds, snb (KNOWS), graphalytics:kgs")
 
 row("061", "Louvain", "community", "kgs V/E, UNDIRECTED, weight", "as 014", "defaults (maxIterations 10, maxLevels 10)", "1, 2, 4, 8, 16", "O(L · I · m): local moving per level (Blondel et al. 2008, empirically near-linear)", "B*", CHK)
 row("062", "Leiden", "community", "kgs, UNDIRECTED (U), weight", "as 014", "defaults, randomSeed 0 (R)", "1, 2, 4, 8, 16", "O(L · I · m) (Traag, Waltman and van Eck 2019)", "B*", CHK)
@@ -525,8 +543,8 @@ row("082", "Partition quality", "community", "kgs, UNDIRECTED, weight, after Lou
 
 # ============================================================ components.alg
 b = []
-b += ["# --- Size rounds: round-based entries ALG-083 (O(D·m)) and ALG-093 (O(R·(n+m))) on random-walk subgraphs of kgs (UNDIRECTED)."]
-b += sub_sweep("kgs", KGS_BASE, [25000, 50000, 100000, 200000], [
+b += ["# --- Size rounds: round-based entries ALG-083 (O(D·m)) and ALG-093 (O(R·(n+m))) on BFS-closed prefixes of kgs (UNDIRECTED)."]
+b += prefix_sweep("kgs", KGS_BASE, [3125, 6250, 12500, 25000], [
     run("083-wcc-sweep", "083", C4 + KG, 2),
     run("093-kcore-sweep", "093", C4 + KG, 2),
 ], "V")
@@ -553,23 +571,23 @@ b += ["", "# --- Memory caps on kgs: ALG-089 (class C, ~16 B per edge) and the B
 b += caps(["64M", "256M", "1G"], [run("cap-" + n, e, C1 + KG, 2) for n, e in ks] + [run("cap-093-kcore", "093", C4 + KG, 2)],
           ["cap-089-biconnected", "cap-090-articulation-points"])
 FILES["components"] = dict(title="connectivity entries ALG-083 to ALG-093", cap="1G", skew="1.0", body=b,
-                           datasets="kgs subgraph size rounds, graphalytics:wiki-Talk, graphalytics:kgs")
+                           datasets="kgs prefix size rounds, graphalytics:wiki-Talk, graphalytics:kgs")
 
-row("083", "Weakly connected components", "components", "wiki-Talk V/E; kgs; kgs random-walk subgraph size rounds n 25k-200k nodes (UNDIRECTED)", "as 001; as 014", "defaults", "1, 2, 4, 8, 16 (sweep: 4)", "O(D · m): min-label rounds, D ≤ n (components.rs:8)", "B", CHK + "; Graphalytics WCC reference on wiki-Talk and kgs (equivalence rule)")
+row("083", "Weakly connected components", "components", "wiki-Talk V/E; kgs; kgs prefix size rounds n 3125-25000 (UNDIRECTED)", "as 001; as 014", "defaults", "1, 2, 4, 8, 16 (sweep: 4)", "O(D · m): min-label rounds, D ≤ n (components.rs:8)", "B", CHK + "; Graphalytics WCC reference on wiki-Talk and kgs (equivalence rule)")
 row("084", "Connected components", "components", "kgs (U)", "as 014", "—", "1", "O(m · α(n)): union-find (Tarjan 1975; petgraph UnionFind)", "B", CHK1)
 row("085", "Strongly connected components", "components", "wiki-Talk V/E", "as 001", "—", "1", "O(n + m): Tarjan (petgraph tarjan_scc.rs:173)", "B", CHK1)
 row("086", "Condensation", "components", "wiki-Talk V/E", "as 001", "—", "1", "O(n + m) plus the component-edge sort O(m log m) (components.rs:38)", "B*", CHK1)
 row("089", "Biconnected components", "components", "kgs (U)", "as 014 (≈ 16 B per edge reserved)", "—", "1", "O(n + m): Hopcroft and Tarjan 1973 edge stack (components.rs:44)", "C", CHK1)
 row("090", "Articulation points", "components", "kgs (U)", "as 014", "—", "1", "O(n + m) low-link, plus the sorted-CSR derivation O(m log m) (components.rs:50)", "B*", CHK1)
 row("091", "Bridges", "components", "kgs (U)", "as 014", "—", "1", "as 090", "B*", CHK1)
-row("093", "k-core decomposition", "components", "kgs (U); kgs random-walk subgraph size rounds n 25k-200k nodes", "as 014", "—", "1, 2, 4, 8, 16 (sweep: 4)", "O(R · (n + m)), R synchronous peeling rounds ≤ n (components.rs:63); bound derived, not audited", "B", CHK)
+row("093", "k-core decomposition", "components", "kgs (U); kgs prefix size rounds n 3125-25000", "as 014", "—", "1, 2, 4, 8, 16 (sweep: 4)", "O(R · (n + m)), R synchronous peeling rounds ≤ n (components.rs:63); bound derived, not audited", "B", CHK)
 
 # ============================================================ link-prediction.alg
 b = []
 b += ["# --- Size rounds: ALG-105 (up to O(n^2) pairs) on random-walk subgraphs of SNB KNOWS."]
 b += sub_sweep("knows", SNB_BASE, KNOWS_SIZES, [run("105-node-similarity-sweep", "105", C4 + KN, 2)], "Person", types=["KNOWS"])
-b += ["", "# --- LDBC SNB SF0.1: node similarity on Person-HAS_INTEREST->Tag (bipartite) and KNOWS; link prediction on KNOWS pairs."]
-b += load("snb:quick", SNB_IDX)
+b += ["", "# --- LDBC SNB: node similarity on Person-HAS_INTEREST->Tag (bipartite) and KNOWS; link prediction on KNOWS pairs."]
+b += load("snb", SNB_IDX)
 PT = [("nodeLabels", lst(["Person", "Tag"])), ("relationshipTypes", "HAS_INTEREST")]
 ns = [("105-node-similarity-interests", "105", PT),
       ("105-node-similarity-knows", "105", KN),
@@ -597,7 +615,7 @@ lp_props = ["tasks.file=link-prediction.tasks", "tasks.per.category=20", "task.r
 for c in ["AdamicAdar", "CommonNeighbors", "PreferentialAttachment", "ResourceAllocation", "SameCommunity", "TotalNeighbors"]:
     lp_props.append(f"tasks.sample.{c}=MATCH (a:Person)-[:KNOWS]->(b:Person) RETURN a AS a, b AS b, a.id AS ka, b.id AS kb ORDER BY ka, kb LIMIT 200")
 FILES["link-prediction"] = dict(title="node similarity and link prediction entries ALG-105, ALG-112 to ALG-117", cap="1G", skew="1.0", body=b,
-                                datasets="SNB KNOWS subgraph size rounds, snb:quick (Person-HAS_INTEREST->Tag, KNOWS)", props=lp_props)
+                                datasets="SNB KNOWS subgraph size rounds, snb (Person-HAS_INTEREST->Tag, KNOWS)", props=lp_props)
 
 row("105", "Node similarity", "link-prediction", "SNB Person-HAS_INTEREST->Tag (bipartite) and KNOWS; filtered variant (source and target filter Person); SNB KNOWS random-walk subgraph size rounds n 200, 400, 800, all", "Person 1 528 + Tag 16 080 nodes, 35 475 edges; KNOWS as 004", "topK 10, JACCARD (defaults)", "1, 2, 4, 8, 16 (sweep: 4)", "O(Σ_v deg(v)²), up to O(n²) pairs (algorithm-entries.md memory table row 105)", "B", CHK)
 for a, nm in (("112", "Adamic-Adar"), ("113", "Common neighbours"), ("114", "Preferential attachment"), ("115", "Resource allocation"), ("117", "Total neighbours")):
@@ -637,8 +655,8 @@ row("107", "Vector similarity functions", "similarity", "**synthetic** vectors: 
 
 # ============================================================ structure.alg
 b = []
-b += ["# --- Size rounds: triangle entries (O(m^1.5)) on random-walk subgraphs of dota-league (the densest graph, UNDIRECTED)."]
-b += sub_sweep("dota", DOTA_BASE, [250, 500, 1000, 2000], [
+b += ["# --- Size rounds: triangle entries (O(m^1.5)) on BFS-closed prefixes of dota-league (the densest graph, UNDIRECTED)."]
+b += prefix_sweep("dota", DOTA_BASE, [250, 500, 1000, 2000], [
     run("120-triangle-count-sweep", "120", C4 + DO, 2),
     run("121-clustering-coefficient-sweep", "121", C4 + DO, 2),
 ], "V")
@@ -648,8 +666,8 @@ b += sub_sweep("knows", SNB_BASE, KNOWS_SIZES, [
     run("128-girth-sweep", "128", C1 + KN, 2),
     run("143-laplacian-sweep", "143", C1 + KN, 2),
 ], "Person", types=["KNOWS"])
-b += ["", "# --- LDBC SNB SF0.1: all-sources measures on KNOWS; transitive closure and reduction on DAGs of growing size; the degree-sequence test."]
-b += load("snb:quick", SNB_IDX)
+b += ["", "# --- LDBC SNB: all-sources measures on KNOWS; transitive closure and reduction on DAGs of growing size; the degree-sequence test."]
+b += load("snb", SNB_IDX)
 for n, e in (("123-eccentricity", "123"), ("128-girth", "128"), ("143-laplacian", "143")):
     b.append(run(n, e, C1 + KN, 3))
     b.append(phases(n, e, C1 + KN, 2))
@@ -678,8 +696,8 @@ for k in (100, 1000):
     b.append(run(f"204-degree-sequence-{k}", "204", C1 + TC + [("degreeSequence", degseq(k))], 3))
 STRUCT_GROWTH.append(growth("204-degree-sequence", [(f"204-degree-sequence-{k}", k) for k in (100, 1000)]))
 b += close()
-b += ["", "# --- Portal BASE quick: bipartiteness of the Entity-Contract graph."]
-b += load("portal-base:quick", [])
+b += ["", "# --- Portal BASE: bipartiteness of the Entity-Contract graph."]
+b += load("portal-base", [])
 b.append(run("194-bipartiteness", "194", C1 + PBB, 3))
 b.append(phases("194-bipartiteness", "194", C1 + PBB))
 b += close()
@@ -697,10 +715,10 @@ b += caps(["64M", "256M", "1G"], [run("cap-120-triangle-count", "120", C4 + DO, 
                                   run("cap-203-tournament", "203", C1 + [("nodeLabels", "V"), ("relationshipTypes", "E")], 2)],
           ["cap-120-triangle-count", "cap-203-tournament"])
 FILES["structure"] = dict(title="graph measures and structure tests ALG-120 to ALG-206", cap="1G", skew="1.0", body=b,
-                          datasets="dota-league and SNB KNOWS subgraph size rounds, snb:quick, portal-base:quick, graphalytics:dota-league",
+                          datasets="dota-league prefix and SNB KNOWS subgraph size rounds, snb, portal-base, graphalytics:dota-league",
                           props=STRUCT_GROWTH)
 
-row("120", "Triangle count and listing", "structure", "dota-league V/E (U); dota-league random-walk subgraph size rounds n 250-2000 nodes", "n 61 170, m 50 870 313", "—", "1, 2, 4, 8, 16 (sweep: 4)", "O(m^1.5) with the degree-ordered orientation (Chiba and Nishizeki 1985; measures.rs:42)", "B*", CHK)
+row("120", "Triangle count and listing", "structure", "dota-league V/E (U); dota-league prefix size rounds n 250-2000 nodes", "n 61 170, m 50 870 313", "—", "1, 2, 4, 8, 16 (sweep: 4)", "O(m^1.5) with the degree-ordered orientation (Chiba and Nishizeki 1985; measures.rs:42)", "B*", CHK)
 row("121", "Clustering coefficient", "structure", "dota-league (U); GDS and GRAPHALYTICS semantics (UNDIRECTED); dota-league subgraph size rounds", "as 120", "—; semantics GRAPHALYTICS", "1, 2, 4, 8, 16 (sweep: 4)", "O(m^1.5) (measures.rs:6-42)", "B*", CHK + "; Graphalytics LCC reference on dota-league (GraphalyticsKernel(lcc), ε 1e-4)")
 row("123", "Eccentricity and related measures", "structure", "SNB KNOWS; " + SWC, "n 1 528, m 28 146", "unweighted", "1", "O(n · (n + m)): one BFS per node (graphalgs metrics.rs copy, measures.rs:60)", "B", CHK1)
 row("128", "Girth", "structure", "SNB KNOWS; " + SWC, "as 123", "—", "1", "O(n · (n + m)): BFS from each node (measures.rs:68)", "B", CHK1)
@@ -717,8 +735,8 @@ b += ["# --- Size rounds: ALG-154 (O(n·m), trees.rs:78) on random-walk subgraph
 b += sub_sweep("knows", SNB_BASE, KNOWS_SIZES, prep("prize-Person-sweep", "MATCH (n:Person) SET n.prize = ((n.id * 7919 + 3) - (n.id * 7919 + 3) / 100 * 100) + 1.0e0",
                                                    "synthetic node prize n.prize in 1..100 on every :Person of the sample (fixed-constant hash of n.id)") + [
     run("154-prize-steiner-sweep", "154", C1 + KN + [("prizeProperty", "prize")], 2)], "Person", types=["KNOWS"])
-b += ["", "# --- LDBC SNB SF0.1: number of spanning trees on trees and forests whose count fits INTEGER; ALG-154 on KNOWS."]
-b += load("snb:quick", SNB_IDX)
+b += ["", "# --- LDBC SNB: number of spanning trees on trees and forests whose count fits INTEGER; ALG-154 on KNOWS."]
+b += load("snb", SNB_IDX)
 THING = "gql:MATCH (t:TagClass {name: 'Thing'}) RETURN t"
 st = [("151-spanning-trees-tagclass-undirected", TC + [("orientation", "UNDIRECTED")]),
       ("151-spanning-trees-tagclass-rooted", TC + [("rootNode", THING)]),
@@ -732,7 +750,13 @@ b.append(phases("154-prize-steiner", "154", C1 + KN + [("prizeProperty", "prize"
 b += close()
 b += ["", "# --- kgs (undirected, weight): spanning trees and the Steiner tree from vertex 239044."]
 b += load("graphalytics:kgs", V_IDX)
-TG = nodes("V", [100000, 300000, 500000, 700000])
+# The Steiner terminals: the vertex of greatest id up to 100000, 300000,
+# 500000 and 700000; on the whole of kgs those ids themselves (the ids are
+# 0 to 832246), on the prefix of graph.scale=dev vertices of the prefix
+# (rmp #211).
+TG = "gql:RETURN [" + ", ".join(
+    f"VALUE {{MATCH (n:V) WHERE n.id = VALUE {{MATCH (m:V) WHERE m.id <= {i} RETURN max(m.id)}} RETURN n}}"
+    for i in [100000, 300000, 500000, 700000]) + "]"
 b += conc_loop("ConcRounds-kgs", [run("153-steiner", "153", KGW + [("sourceNode", KSRC), ("targetNodes", TG)], 2)])
 b.append(run("147-mst", "147", C1 + KGW + [("sourceNode", KSRC)], 3))
 b.append(phases("147-mst", "147", C1 + KGW + [("sourceNode", KSRC)]))
@@ -744,7 +768,7 @@ b += caps(["64M", "256M", "1G"], [run("cap-147-mst", "147", C1 + KGW + [("source
                                   run("cap-153-steiner", "153", C4 + KGW + [("sourceNode", KSRC), ("targetNodes", TG)], 2)],
           ["cap-147-mst"])
 FILES["trees"] = dict(title="spanning and Steiner tree entries ALG-147 to ALG-154", cap="1G", skew="1.0", body=b,
-                      datasets="SNB KNOWS subgraph size rounds, snb:quick (TagClass, Place, KNOWS), graphalytics:kgs")
+                      datasets="SNB KNOWS subgraph size rounds, snb (TagClass, Place, KNOWS), graphalytics:kgs")
 
 row("147", "Minimum spanning tree", "trees", "kgs V/E (U), weight", "as 014", "sourceNode 239044, objective minimum", "1", "O((n + m) log n): Prim (trees.rs:7)", "B", CHK1)
 row("149", "k-spanning tree", "trees", "kgs (U), weight; write mode only", "as 014", "sourceNode 239044, k 1000, writeProperty kst", "1", "O((n + m) log n) (trees.rs:18)", "B", "write summary row checksum on each repetition (data version advances per write)")
@@ -754,19 +778,19 @@ row("154", "Prize-collecting Steiner tree", "trees", "SNB KNOWS (U) with **synth
 
 # ============================================================ flow.alg
 b = []
-b += ["# --- Size rounds on random-walk subgraphs of kgs from vertex 239044 (UNDIRECTED, weight as capacity and cost):",
+b += ["# --- Size rounds on BFS-closed prefixes of kgs (UNDIRECTED, weight as capacity and cost):",
       "# ALG-155 (O(n^2 m) generic push-relabel) and ALG-157, to the sample's node of greatest id."]
-b += sub_sweep("kgs", KGS_BASE, [2000, 4000, 8000, 16000], [
+b += prefix_sweep("kgs", KGS_BASE, [2000, 4000, 8000, 16000], [
     run("155-max-flow-sweep", "155", C4 + KG + [("sourceNodes", KSRC), ("targetNodes", GREATEST_V), ("capacityProperty", "weight")], 2),
     run("157-min-cost-flow-sweep", "157", C1 + KG + [("sourceNodes", KSRC), ("targetNodes", GREATEST_V), ("capacityProperty", "weight"), ("costProperty", "weight")], 2),
-], "V", start=239044)
-b += ["", "# --- LDBC SNB SF0.1 KNOWS: maximum flow between two persons, capacity creationDate."]
-b += load("snb:quick", SNB_IDX)
+], "V")
+b += ["", "# --- LDBC SNB KNOWS: maximum flow between two persons, capacity creationDate."]
+b += load("snb", SNB_IDX)
 FK = KN + [("sourceNodes", P_MIN), ("targetNodes", P_MAX), ("capacityProperty", "creationDate")]
 b += conc_loop("ConcRounds-snb", [run("155-max-flow", "155", FK, 3)])
 b.append(phases("155-max-flow", "155", C4 + FK))
 b += close()
-b += ["", "# --- kgs (UNDIRECTED, weight as capacity and as cost): minimum-cost flow 239044 -> 832246 (832246 has one edge)."]
+b += ["", "# --- kgs (UNDIRECTED, weight as capacity and as cost): minimum-cost flow 239044 -> the vertex of greatest id (on the whole graph 832246, which has one edge)."]
 b += load("graphalytics:kgs", V_IDX)
 F157 = KG + [("sourceNodes", KSRC), ("targetNodes", KFAR), ("capacityProperty", "weight"), ("costProperty", "weight")]
 b.append(run("157-min-cost-flow", "157", C1 + F157, 3))
@@ -774,10 +798,10 @@ b.append(phases("157-min-cost-flow", "157", C1 + F157, 2))
 b += ["", "# --- Memory caps on kgs: ALG-157's residual network O(E) (class C)."]
 b += caps(["512M", "1G", "4G"], [run("cap-157-min-cost-flow", "157", C1 + F157, 2)], ["cap-157-min-cost-flow"])
 FILES["flow"] = dict(title="flow entries ALG-155 and ALG-157", cap="4G", skew="1.0", body=b,
-                     datasets="kgs subgraph size rounds, snb:quick (KNOWS), graphalytics:kgs (157; 155 in flow-kgs.alg)")
+                     datasets="kgs prefix size rounds, snb (KNOWS), graphalytics:kgs (157; 155 in flow-kgs.alg)")
 
 b = []
-b += ["# --- kgs (UNDIRECTED, weight as capacity): maximum flow 239044 -> 832246 over concurrency.",
+b += ["# --- kgs (UNDIRECTED, weight as capacity): maximum flow 239044 -> the vertex of greatest id (832246 on the whole graph) over concurrency.",
       "# Under a time limit (task parameter timeout=10min, rmp #207; the load is not limited): lpg's push-relabel (src/algo/flow.rs:13-29,",
       "# 335-421) has no gap or global-relabel heuristic and fills a height array over all n nodes every",
       "# round (flow.rs:397); excess that cannot reach the sink returns to the source only after the heights",
@@ -792,21 +816,21 @@ b += close()
 FILES["flow-kgs"] = dict(title="ALG-155 maximum flow on kgs under a time limit", cap="4G", skew="1.0", body=b,
                          datasets="graphalytics:kgs")
 
-row("155", "Maximum flow", "flow (+ flow-kgs)", "SNB KNOWS, capacity creationDate; kgs random-walk subgraph size rounds from 239044, n 2k-16k nodes, weight as capacity; kgs (UNDIRECTED, weight as capacity) in flow-kgs.alg under the time limit timeout=10min", "n 1 528; subgraphs up to 16 000 nodes; kgs as 014", "SNB least → greatest Person id; subgraph 239044 → greatest id of the sample; kgs 239044 → 832246", "1, 2, 4, 8, 16 (sweep: 4)", "O(n² · m): generic push-relabel (Goldberg and Tarjan 1988); lpg has no gap or global relabel (flow.rs:13-29)", "C", CHK)
-row("157", "Minimum-cost flow", "flow", "kgs (UNDIRECTED), weight as capacity and as cost; kgs random-walk subgraph size rounds (as 155)", "as 014", "239044 → 832246 (degree 1: at most one augmenting path); subgraph 239044 → greatest id of the sample", "1", "O(n · m) Bellman-Ford potentials (early exit) + O(F · (m + n) log n), F augmentations (NetworKit SSP port, flow.rs:30)", "C", CHK1)
+row("155", "Maximum flow", "flow (+ flow-kgs)", "SNB KNOWS, capacity creationDate; kgs prefix size rounds, n 2k-16k nodes, weight as capacity; kgs (UNDIRECTED, weight as capacity) in flow-kgs.alg under the time limit timeout=10min", "n 1 528; subgraphs up to 16 000 nodes; kgs as 014", "SNB least → greatest Person id; subgraph 239044 → greatest id of the sample; kgs 239044 → 832246", "1, 2, 4, 8, 16 (sweep: 4)", "O(n² · m): generic push-relabel (Goldberg and Tarjan 1988); lpg has no gap or global relabel (flow.rs:13-29)", "C", CHK)
+row("157", "Minimum-cost flow", "flow", "kgs (UNDIRECTED), weight as capacity and as cost; kgs prefix size rounds (as 155)", "as 014", "239044 → 832246 (degree 1: at most one augmenting path); subgraph 239044 → greatest id of the sample", "1", "O(n · m) Bellman-Ford potentials (early exit) + O(F · (m + n) log n), F augmentations (NetworKit SSP port, flow.rs:30)", "C", CHK1)
 
 # ============================================================ matching.alg
 b = []
 b += ["# --- Size rounds: maximum matching (O(n^3), petgraph matching.rs:337) on random-walk subgraphs of SNB KNOWS."]
 b += sub_sweep("knows", SNB_BASE, KNOWS_SIZES, [run("161-maximum-matching-sweep", "161", C1 + KN, 2)], "Person", types=["KNOWS"])
-b += ["", "# --- LDBC SNB SF0.1 KNOWS: maximum and greedy matching."]
-b += load("snb:quick", SNB_IDX)
+b += ["", "# --- LDBC SNB KNOWS: maximum and greedy matching."]
+b += load("snb", SNB_IDX)
 b.append(run("161-maximum-matching", "161", C1 + KN, 3))
 b.append(run("161-greedy-matching", "161", C1 + KN + [("greedy", "true")], 3))
 b.append(phases("161-maximum-matching", "161", C1 + KN))
 b += close()
-b += ["", "# --- Portal BASE quick: maximum bipartite matching of the Entity-Contract graph."]
-b += load("portal-base:quick", [])
+b += ["", "# --- Portal BASE: maximum bipartite matching of the Entity-Contract graph."]
+b += load("portal-base", [])
 b.append(run("163-bipartite-matching", "163", C1 + PBB, 3))
 b.append(phases("163-bipartite-matching", "163", C1 + PBB))
 b += close()
@@ -817,7 +841,7 @@ b.append(phases("161-greedy-matching-kgs", "161", C1 + KG + [("greedy", "true")]
 b += ["", "# --- Memory caps on kgs: the class-C copy."]
 b += caps(["512M", "1G", "2G"], [run("cap-161-greedy-matching-kgs", "161", C1 + KG + [("greedy", "true")], 2)], ["cap-161-greedy-matching-kgs"])
 FILES["matching"] = dict(title="matching entries ALG-161 and ALG-163", cap="2G", skew="1.0", body=b,
-                         datasets="SNB KNOWS subgraph size rounds, snb:quick (KNOWS), portal-base:quick, graphalytics:kgs")
+                         datasets="SNB KNOWS subgraph size rounds, snb (KNOWS), portal-base, graphalytics:kgs")
 
 row("161", "Maximum and maximal matching", "matching", "SNB KNOWS (U) maximum and greedy; kgs (U) greedy; " + SWC + " (maximum)", "n 1 528; kgs as 014", "greedy false / true", "1", "O(n³) maximum: Gabow (petgraph matching.rs:337); O(n + m) greedy (matching.rs:205)", "C", CHK1)
 row("163", "Bipartite matching", "matching", "Portal BASE quick, Entity + Contract, CONTRACTS + AWARDED_TO + INVITED_TO (U)", "n 97 898, m 196 453", "—", "1", "O(n · m): Kuhn's augmenting paths (MAGE port, matching.rs:15)", "B*", CHK1)
@@ -829,12 +853,12 @@ b += sub_sweep("knows", SNB_BASE, KNOWS_SIZES, [
     run("169-maximal-cliques-sweep", "169", C1 + KN, 2),
     run("171-clique-counting-sweep", "171", C4 + KN, 2),
 ], "Person", types=["KNOWS"])
-b += ["", "# --- Size rounds: Jones-Plassmann rounds (ALG-176) on random-walk subgraphs of kgs (UNDIRECTED)."]
-b += sub_sweep("kgs", KGS_BASE, [25000, 50000, 100000, 200000], [
+b += ["", "# --- Size rounds: Jones-Plassmann rounds (ALG-176) on BFS-closed prefixes of kgs (UNDIRECTED)."]
+b += prefix_sweep("kgs", KGS_BASE, [3125, 6250, 12500, 25000], [
     run("176-k1-colouring-sweep", "176", C4 + KG, 2),
 ], "V")
-b += ["", "# --- LDBC SNB SF0.1 KNOWS (social): cliques."]
-b += load("snb:quick", SNB_IDX)
+b += ["", "# --- LDBC SNB KNOWS (social): cliques."]
+b += load("snb", SNB_IDX)
 b += conc_loop("ConcRounds-snb", [run("171-clique-counting", "171", KN, 3)])
 b.append(run("169-maximal-cliques", "169", C1 + KN, 3))
 b.append(phases("169-maximal-cliques", "169", C1 + KN))
@@ -854,13 +878,13 @@ b += ["", "# --- Memory caps on kgs: B* colourings and DSatur's class-C structur
 b += caps(["64M", "256M", "1G"], [run("cap-173-greedy-colouring", "173", C1 + KG, 2), run("cap-174-dsatur", "174", C1 + KG, 2),
                                   run("cap-176-k1-colouring", "176", C4 + KG, 2)], ["cap-174-dsatur"])
 FILES["cliques-colouring"] = dict(title="clique and colouring entries ALG-169 to ALG-176", cap="1G", skew="1.0", body=b,
-                                  datasets="SNB KNOWS and kgs subgraph size rounds, snb:quick (KNOWS), graphalytics:kgs")
+                                  datasets="SNB KNOWS subgraph and kgs prefix size rounds, snb (KNOWS), graphalytics:kgs")
 
 row("169", "Maximal cliques", "cliques-colouring", "SNB KNOWS (U); " + SWC, "n 1 528, m 28 146", "—", "1", "O(3^{n/3}) worst: Bron-Kerbosch with pivot (petgraph maximal_cliques.rs:82; Tomita et al. 2006)", "B*", CHK1)
 row("171", "Clique counting", "cliques-colouring", "SNB KNOWS (U); " + SWC, "as 169", "—", "1, 2, 4, 8, 16 (sweep: 4)", "exponential in the clique number ω; cliques among higher-index neighbours per node (matching.rs:31, written in lpg); no bound stated (unverified)", "B*", CHK)
 row("173", "Greedy colouring", "cliques-colouring", "kgs (U)", "as 014", "strategy largest_first (default) and, through arg.parameters {strategy: …} (map literal), random_sequential, smallest_last, independent_set, connected_sequential_bfs, connected_sequential_dfs, saturation_largest_first; randomSeed 0 (R)", "1", "O(n log n + m) (NetworkX greedy_color port, matching.rs:41)", "B*", CHK1)
 row("174", "DSatur colouring", "cliques-colouring", "kgs (U)", "as 014", "—", "1", "O((n + m) log n) (petgraph coloring.rs:24)", "C", CHK1)
-row("176", "K-1 colouring", "cliques-colouring", "kgs (U); kgs random-walk subgraph size rounds n 25k-200k nodes", "as 014", "defaults", "1, 2, 4, 8, 16 (sweep: 4)", "O(R · m), R Jones-Plassmann rounds ≤ n (Jones and Plassmann 1993; matching.rs:55)", "B*", CHK)
+row("176", "K-1 colouring", "cliques-colouring", "kgs (U); kgs prefix size rounds n 3125-25000", "as 014", "defaults", "1, 2, 4, 8, 16 (sweep: 4)", "O(R · m), R Jones-Plassmann rounds ≤ n (Jones and Plassmann 1993; matching.rs:55)", "B*", CHK)
 
 # ============================================================ cycles.alg
 b = []
@@ -891,8 +915,8 @@ b += sub_sweep("knows", SNB_BASE, KNOWS_SIZES, [
     run("189-isomorphic-sweep", "189", C1 + KNK, 2),
     run("190-subgraph-isomorphic-sweep", "190", C1 + KNK, 2),
 ], "Person", types=["KNOWS"])
-b += ["", "# --- LDBC SNB SF0.1 Place hierarchy (City -> Country -> Continent): patterns of growing size."]
-b += load("snb:quick", SNB_IDX)
+b += ["", "# --- LDBC SNB Place hierarchy (City -> Country -> Continent): patterns of growing size."]
+b += load("snb", SNB_IDX)
 PL = [("nodeLabels", "Place"), ("relationshipTypes", "IS_PART_OF")]
 b.append(run("189-isomorphic-place", "189", C1 + PL + [("otherNodeLabels", "Place"), ("otherRelationshipTypes", "IS_PART_OF")], 3))
 for pn, pl in (("continent", "Continent"), ("continent-country", lst(["Continent", "Country"])), ("place", "Place")):
@@ -901,7 +925,7 @@ ISO_GROWTH = [growth("190-subgraph-pattern", [("190-subgraph-continent", 6), ("1
 b.append(phases("190-subgraph-continent-country", "190", C1 + PL + [("otherNodeLabels", lst(["Continent", "Country"])), ("otherRelationshipTypes", "IS_PART_OF")]))
 b += close()
 FILES["isomorphism"] = dict(title="isomorphism entries ALG-189 and ALG-190", cap="1G", skew="1.0", body=b,
-                            datasets="SNB KNOWS subgraph size rounds, snb:quick (Place hierarchy)", props=ISO_GROWTH)
+                            datasets="SNB KNOWS subgraph size rounds, snb (Place hierarchy)", props=ISO_GROWTH)
 
 row("189", "Graph isomorphism", "isomorphism", SWC + ": (Person, KNOWS) against itself; SNB Place/IS_PART_OF against itself", "n 200-1 528; n 1 460", "otherNodeLabels, otherRelationshipTypes = the first projection", "1", "VF2: O(n²) best, O(n! · n) worst (Cordella et al. 2004; petgraph is_isomorphic_matching)", "C", CHK1)
 row("190", "Subgraph isomorphism", "isomorphism", "SNB KNOWS subgraph size rounds (equal projections); SNB Place/IS_PART_OF target, patterns Continent (6), Continent+Country (117), Place (1 460), fitted through growth.sizes", "as 189", "otherNodeLabels by pattern, otherRelationshipTypes IS_PART_OF", "1", "as 189", "C", CHK1)
@@ -1118,15 +1142,23 @@ HEAD_COMMON = """#
 # with each entry's input, parameters, complexity and memory class is rmp #128's
 # DECISION comments.
 #
+# Scale: graph.scale=dev (default) loads the development subsets (snb: SF0.1;
+# portal-base: the 2025 files; graphalytics:<wiki-Talk|kgs|dota-league>: the
+# BFS-closed prefix of feeds::scale::DEV_PREFIX), graph.scale=full the full data
+# (snb: SF1; portal-base: every file; the whole graphs); rmp #211.
+#
 # Rounds: parallel entries run in a "ConcRounds" sequence over concurrency 1, 2, 4,
 # 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds-<tag>"
-# load, at each size, a seeded random-walk subgraph sample of the entry's dataset
-# (graph.source=<dataset>:subgraph(n=sizes.<tag>, ...), column n_<tag>; rmp #207),
-# or, where an entry needs a synthetic shape or property, a seeded synthetic graph
-# (columns n, m; Zipf skew synthetic.skew); both derive from the static seed, so
-# every process loads the same graph. The panel fits the growth exponent over the
-# rounds; a sweep written as named sequences is fitted through its property
-# growth.sizes.<group>. Entries there pass their concurrency explicitly.
+# load, at each size, nested BFS-closed prefixes of a Graphalytics graph
+# (graph.source=graphalytics:<graph>:prefix(n=sizes.<tag>), at most the
+# development prefix, so the same graphs at both scales; rmp #211), a seeded
+# random-walk subgraph sample of SNB KNOWS (graph.source=snb:subgraph(n=sizes.knows,
+# ...); rmp #207), or, where an entry needs a synthetic shape or property, a
+# seeded synthetic graph (columns n, m; Zipf skew synthetic.skew); the samples
+# derive from the static seed, so every process loads the same graph. The panel
+# fits the growth exponent over the rounds; a sweep written as named sequences
+# is fitted through its property growth.sizes.<group>. Entries there pass their
+# concurrency explicitly.
 # "CapRounds" reopen the last dataset under the memory.cap values (column cap).
 # Synthetic properties (vectors, coordinates, prizes, capacities) are written by
 # a "set-*" GqlWrite statement; values are a fixed-constant hash of the node key,

@@ -11,11 +11,13 @@
 //! and rows. This module reads that manifest (rmp #118 DECISION). It holds
 //! metadata only and lives in the cache, never in the repository.
 //!
-//! `graph.source=<dataset>[:part]`: `portal-base:quick|full`,
-//! `snb:quick` (SF0.1) or `snb:monster` (SF1), `graphalytics:<graph>`
-//! (`wiki-Talk`, `kgs`, `dota-league` or one of the 14 small graphs); the
-//! part defaults to `quick`. A missing manifest fails with the command
-//! that prepares it.
+//! `graph.source=<dataset>[:part]`: `portal-base:quick|dev|full` (`dev`:
+//! the 2025 files and the entities, rmp #211), `snb:quick` (SF0.1) or
+//! `snb:monster` (SF1), `graphalytics:<graph>` (`wiki-Talk`, `kgs`,
+//! `dota-league` or one of the 14 small graphs); the part defaults to
+//! `quick`. The scale ([`super::scale`]) maps a dataset written without a
+//! part before this reader sees it. A missing manifest fails with the
+//! command that prepares it.
 
 use std::path::{Path, PathBuf};
 
@@ -82,6 +84,7 @@ pub fn split_spec(spec: &str) -> (&str, &str) {
 pub fn prepare_command(dataset: &str, part: &str) -> String {
     let (filter, tier) = match (dataset, part) {
         ("portal-base", "full") => ("portal_base_full_tier", "full"),
+        ("portal-base", "dev") => ("portal_base_dev_set", "full"),
         ("portal-base", _) => ("portal_base_quick_tier", "quick"),
         ("snb", "monster") => ("ldbc_snb_monster_tier", "monster"),
         ("snb", _) => ("ldbc_snb_quick_tier", "quick"),

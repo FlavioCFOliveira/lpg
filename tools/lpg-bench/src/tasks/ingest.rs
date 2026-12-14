@@ -241,11 +241,7 @@ fn value_text(v: &Value) -> String {
 
 /// The CSV files of `graph.source`.
 fn csv_source(run: &PerfRunData) -> Result<CsvSource, TaskError> {
-    let spec = run
-        .config()
-        .get_str("graph.source")
-        .map(str::to_owned)
-        .ok_or_else(|| fatal("the property graph.source is required by the ingestion tasks"))?;
+    let spec = crate::feeds::scaled_source(run)?;
     if spec == "synthetic" {
         let dir = synthetic_csv(run)?;
         return Ok(CsvSource {
@@ -572,12 +568,7 @@ pub fn quote(name: &str) -> String {
 /// The label that every node of each ID space has, when one exists:
 /// the edge statements match an endpoint by it and its key.
 fn space_labels(run: &PerfRunData) -> Result<BTreeMap<String, Option<String>>, TaskError> {
-    let spec = run.config().get_str("graph.source").map(str::to_owned);
-    let Some(spec) = spec else {
-        return Err(fatal(
-            "the property graph.source is required by the ingestion tasks",
-        ));
-    };
+    let spec = crate::feeds::scaled_source(run)?;
     if spec == "synthetic" {
         return Ok(BTreeMap::from([("N".to_owned(), Some("N".to_owned()))]));
     }

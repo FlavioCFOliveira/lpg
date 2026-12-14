@@ -2,22 +2,30 @@
 #
 # Purpose: what the flow entries cost on KNOWS, kgs (157) and over size rounds; ALG-155 on kgs
 # is in flow-kgs.alg, under a time limit.
-# Data: kgs subgraph size rounds, snb:quick (KNOWS), graphalytics:kgs (157; 155 in flow-kgs.alg).
+# Data: kgs prefix size rounds, snb (KNOWS), graphalytics:kgs (157; 155 in flow-kgs.alg).
 #
 # Pattern: Lucene conf/*.alg rounds of a setting (lucene/benchmark @ 3d903e3) and
 # luceneutil per-task competitions (@ 0617f58), both Apache-2.0; the study table
 # with each entry's input, parameters, complexity and memory class is rmp #128's
 # DECISION comments.
 #
+# Scale: graph.scale=dev (default) loads the development subsets (snb: SF0.1;
+# portal-base: the 2025 files; graphalytics:<wiki-Talk|kgs|dota-league>: the
+# BFS-closed prefix of feeds::scale::DEV_PREFIX), graph.scale=full the full data
+# (snb: SF1; portal-base: every file; the whole graphs); rmp #211.
+#
 # Rounds: parallel entries run in a "ConcRounds" sequence over concurrency 1, 2, 4,
 # 8, 16 (column conc); single-thread entries pass concurrency=1. "SizeRounds-<tag>"
-# load, at each size, a seeded random-walk subgraph sample of the entry's dataset
-# (graph.source=<dataset>:subgraph(n=sizes.<tag>, ...), column n_<tag>; rmp #207),
-# or, where an entry needs a synthetic shape or property, a seeded synthetic graph
-# (columns n, m; Zipf skew synthetic.skew); both derive from the static seed, so
-# every process loads the same graph. The panel fits the growth exponent over the
-# rounds; a sweep written as named sequences is fitted through its property
-# growth.sizes.<group>. Entries there pass their concurrency explicitly.
+# load, at each size, nested BFS-closed prefixes of a Graphalytics graph
+# (graph.source=graphalytics:<graph>:prefix(n=sizes.<tag>), at most the
+# development prefix, so the same graphs at both scales; rmp #211), a seeded
+# random-walk subgraph sample of SNB KNOWS (graph.source=snb:subgraph(n=sizes.knows,
+# ...); rmp #207), or, where an entry needs a synthetic shape or property, a
+# seeded synthetic graph (columns n, m; Zipf skew synthetic.skew); the samples
+# derive from the static seed, so every process loads the same graph. The panel
+# fits the growth exponent over the rounds; a sweep written as named sequences
+# is fitted through its property growth.sizes.<group>. Entries there pass their
+# concurrency explicitly.
 # "CapRounds" reopen the last dataset under the memory.cap values (column cap).
 # Synthetic properties (vectors, coordinates, prizes, capacities) are written by
 # a "set-*" GqlWrite statement; values are a fixed-constant hash of the node key,
@@ -40,7 +48,7 @@
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/algorithms/flow.alg
 #      (I/O and durability columns are valid on persistent storage only.)
 
-graph.source=graphalytics:kgs:subgraph(n=sizes.kgs, seed=1, start=239044)
+graph.source=graphalytics:kgs:prefix(n=sizes.kgs)
 memory.cap=4G
 batch.size=1000
 concurrency=conc:1:2:4:8:16
@@ -50,9 +58,9 @@ log.step=0
 task.max.depth.log=1
 synthetic.skew=1.0
 
-# --- Size rounds on random-walk subgraphs of kgs from vertex 239044 (UNDIRECTED, weight as capacity and cost):
+# --- Size rounds on BFS-closed prefixes of kgs (UNDIRECTED, weight as capacity and cost):
 # ALG-155 (O(n^2 m) generic push-relabel) and ALG-157, to the sample's node of greatest id.
-SetProp(graph.source, graphalytics:kgs:subgraph(n=sizes.kgs, seed=1, start=239044))
+SetProp(graph.source, graphalytics:kgs:prefix(n=sizes.kgs))
 SetProp(sizes.kgs, n_kgs:2000:4000:8000:16000)
 { "SizeRounds-kgs"
     ResetSystemErase
@@ -67,8 +75,8 @@ SetProp(sizes.kgs, n_kgs:2000:4000:8000:16000)
     NewRound
 } : 4
 
-# --- LDBC SNB SF0.1 KNOWS: maximum flow between two persons, capacity creationDate.
-SetProp(graph.source, snb:quick)
+# --- LDBC SNB KNOWS: maximum flow between two persons, capacity creationDate.
+SetProp(graph.source, snb)
 ResetSystemErase
 CreateDatabase
 BulkImport
@@ -85,15 +93,15 @@ OpenSession
 CloseSession
 CloseDatabase
 
-# --- kgs (UNDIRECTED, weight as capacity and as cost): minimum-cost flow 239044 -> 832246 (832246 has one edge).
+# --- kgs (UNDIRECTED, weight as capacity and as cost): minimum-cost flow 239044 -> the vertex of greatest id (on the whole graph 832246, which has one edge).
 SetProp(graph.source, graphalytics:kgs)
 ResetSystemErase
 CreateDatabase
 BulkImport
 CreateIndex(range, node, V, id)
 OpenSession
-{ "157-min-cost-flow" Algorithm(157, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, sourceNodes=gql:MATCH (n:V {id: 239044}) RETURN n, targetNodes=gql:MATCH (n:V {id: 832246}) RETURN n, capacityProperty=weight, costProperty=weight) } : 3
-{ "157-min-cost-flow-phases" AlgorithmPhases(157, computes=2, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, sourceNodes=gql:MATCH (n:V {id: 239044}) RETURN n, targetNodes=gql:MATCH (n:V {id: 832246}) RETURN n, capacityProperty=weight, costProperty=weight) }
+{ "157-min-cost-flow" Algorithm(157, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, sourceNodes=gql:MATCH (n:V {id: 239044}) RETURN n, targetNodes="gql:MATCH (n:V) RETURN n, n.id AS k ORDER BY k DESC LIMIT 1", capacityProperty=weight, costProperty=weight) } : 3
+{ "157-min-cost-flow-phases" AlgorithmPhases(157, computes=2, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, sourceNodes=gql:MATCH (n:V {id: 239044}) RETURN n, targetNodes="gql:MATCH (n:V) RETURN n, n.id AS k ORDER BY k DESC LIMIT 1", capacityProperty=weight, costProperty=weight) }
 
 # --- Memory caps on kgs: ALG-157's residual network O(E) (class C).
 CloseSession
@@ -102,7 +110,7 @@ SetProp(memory.cap, cap:512M:1G:4G)
 { "CapRounds"
     OpenDatabase
     OpenSession
-    { "cap-157-min-cost-flow" Algorithm(157, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, sourceNodes=gql:MATCH (n:V {id: 239044}) RETURN n, targetNodes=gql:MATCH (n:V {id: 832246}) RETURN n, capacityProperty=weight, costProperty=weight) } : 2
+    { "cap-157-min-cost-flow" Algorithm(157, concurrency=1, nodeLabels=V, relationshipTypes=E, orientation=UNDIRECTED, sourceNodes=gql:MATCH (n:V {id: 239044}) RETURN n, targetNodes="gql:MATCH (n:V) RETURN n, n.id AS k ORDER BY k DESC LIMIT 1", capacityProperty=weight, costProperty=weight) } : 2
     CloseSession
     CloseDatabase
     NewRound

@@ -9,7 +9,8 @@
 # competitions per task @ 0617f58, Apache-2.0; the projection and checks are
 # the sprint 9 suite's (rmp #109, check_algorithms).
 #
-# Tier: portal-base:quick, or --set graph.source=portal-base:full.
+# Data: portal-base: the 2025 files and the entities at graph.scale=dev
+# (default), every file at --set graph.scale=full (rmp #211).
 # Load: BulkImport, the digest check, the Entity key index, then
 # PortalBaseCoAward: one CO_AWARDED edge per contract and pair of its
 # awardees, and the label Awardee on every awardee (SET, GD02), checked
@@ -40,7 +41,7 @@
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/portal-base/algorithms.alg
 
-graph.source=portal-base:quick
+graph.source=portal-base
 batch.size=1000
 memory.cap=256M
 concurrency=conc:1:2:4:8:16
