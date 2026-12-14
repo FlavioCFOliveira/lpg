@@ -487,63 +487,74 @@ impl Operator for Scan {
         };
         let g = cx.st.graphs[self.graph];
         let mut ids: Vec<u64> = Vec::new();
-        match &self.kind {
-            ScanKind::All => {
-                let lo = self.resume.take().unwrap_or_default();
-                let r = cx.tx.scan_chunk(g.nodes, &lo, None, BATCH, |k, _| {
-                    if let Some(id) = element_of(k) {
-                        ids.push(id);
-                    }
-                    true
-                })?;
-                self.done = r.is_none();
-                self.resume = r;
-            }
-            ScanKind::Index { index, lo, hi } => {
-                let from = self.resume.take().unwrap_or_else(|| lo.clone());
-                let (v, r) = cx.tx.index_scan_chunk(
-                    &g,
-                    *index,
-                    &from,
-                    hi.as_deref(),
-                    BATCH,
-                    &mut self.own,
-                )?;
-                ids = v;
-                self.done = r.is_none();
-                self.resume = r;
-            }
-            ScanKind::Seek { index, seek } => {
-                if let Seek::Point(e) = seek {
-                    if let Value::Point(p) = eval(e, &arg, cx)? {
-                        ids = cx.tx.index_within(&g, *index, &p, 0.0)?;
-                    }
-                    self.done = true;
-                } else {
-                    let range = match &self.range {
-                        Some(r) => Some(r.clone()),
-                        None => self.seek_range(seek, cx, &arg)?,
-                    };
-                    match range {
-                        None => self.done = true,
-                        Some((lo, hi)) => {
-                            let from = self.resume.take().unwrap_or_else(|| lo.clone());
-                            let (v, r) = cx.tx.index_scan_chunk(
-                                &g,
-                                *index,
-                                &from,
-                                hi.as_deref(),
-                                BATCH,
-                                &mut self.own,
-                            )?;
-                            ids = v;
-                            self.done = r.is_none();
-                            self.resume = r;
-                            self.range = Some((lo, hi));
+        // A chunk can hold no id and still not end the scan: its entries
+        // may all belong to elements this transaction deleted (rmp #214).
+        // Read on until a chunk yields ids or the scan is done.
+        loop {
+            match &self.kind {
+                ScanKind::All => {
+                    let lo = self.resume.take().unwrap_or_default();
+                    let r = cx.tx.scan_chunk(g.nodes, &lo, None, BATCH, |k, _| {
+                        if let Some(id) = element_of(k) {
+                            ids.push(id);
+                        }
+                        true
+                    })?;
+                    self.done = r.is_none();
+                    self.resume = r;
+                }
+                ScanKind::Index { index, lo, hi } => {
+                    let from = self.resume.take().unwrap_or_else(|| lo.clone());
+                    let (v, r) = cx.tx.index_scan_chunk(
+                        &g,
+                        *index,
+                        &from,
+                        hi.as_deref(),
+                        BATCH,
+                        &mut self.own,
+                    )?;
+                    ids = v;
+                    self.done = r.is_none();
+                    self.resume = r;
+                }
+                ScanKind::Seek { index, seek } => {
+                    if let Seek::Point(e) = seek {
+                        if let Value::Point(p) = eval(e, &arg, cx)? {
+                            ids = cx.tx.index_within(&g, *index, &p, 0.0)?;
+                        }
+                        self.done = true;
+                    } else {
+                        let range = match &self.range {
+                            Some(r) => Some(r.clone()),
+                            None => self.seek_range(seek, cx, &arg)?,
+                        };
+                        match range {
+                            None => self.done = true,
+                            Some((lo, hi)) => {
+                                let from = self.resume.take().unwrap_or_else(|| lo.clone());
+                                let (v, r) = cx.tx.index_scan_chunk(
+                                    &g,
+                                    *index,
+                                    &from,
+                                    hi.as_deref(),
+                                    BATCH,
+                                    &mut self.own,
+                                )?;
+                                ids = v;
+                                self.done = r.is_none();
+                                self.resume = r;
+                                self.range = Some((lo, hi));
+                            }
                         }
                     }
                 }
             }
+            if !ids.is_empty() || self.done {
+                break;
+            }
+            // An empty chunk returns no row to tick for; check the
+            // statement's status so a long run of them stays interruptible.
+            cx.st.tick()?;
         }
         if ids.is_empty() {
             return Ok(None);
