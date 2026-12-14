@@ -115,24 +115,80 @@ fn counting_storage_is_exact() {
     assert_eq!(*s.resources.space.as_ref().unwrap(), 3 * 4096 + 100);
 }
 
-/// A busy loop reports at least 100 times the CPU of a sleep of the same
-/// elapsed time; the sleep reports voluntary context switches.
+/// The calling thread's CPU time, µs (`CLOCK_THREAD_CPUTIME_ID`).
+fn thread_cpu_us() -> i64 {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    t.tv_sec * 1_000_000 + t.tv_nsec / 1000
+}
+
+/// A busy loop of 50 ms of its own thread CPU reports at least that CPU
+/// and at least 100 times the thread CPU of a 50 ms sleep (rmp #115 AC);
+/// every figure holds at least the task's own thread CPU; the sleep reports
+/// voluntary context switches.
+///
+/// rmp #215: the loop does a fixed amount of CPU work, not a fixed elapsed
+/// time, so that the scheduler cannot shrink it under load (15–50 ms of CPU
+/// in 50 ms measured on oversubscribed cores). The sleep's reported figure
+/// is process-wide and holds the probe residual inside the window (up to
+/// ~250 µs measured beside the full suite) besides the sleep's own CPU
+/// (7–51 µs), so the 100× bound applies to the sleep's thread CPU and the
+/// reported figure is held to 10×.
 #[test]
 fn busy_loop_versus_sleep_cpu() {
-    let (b, _, _) = support::run(&format!("{P}Busy\nSleep\n"), 1);
+    const WORK_US: i64 = 50_000;
+    let log = Arc::new(Log::default());
+    let mut reg = support::registry(&log);
+    let own = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+    let o = Arc::clone(&own);
+    add(&mut reg, &log, "BusyCpu", move |_, _| {
+        let t0 = thread_cpu_us();
+        let mut x = 0u64;
+        while thread_cpu_us() - t0 < WORK_US {
+            x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+        }
+        o[0].store((thread_cpu_us() - t0).unsigned_abs(), Ordering::SeqCst);
+        Ok(1)
+    });
+    let o = Arc::clone(&own);
+    add(&mut reg, &log, "SleepCpu", move |_, _| {
+        let t0 = thread_cpu_us();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        o[1].store((thread_cpu_us() - t0).unsigned_abs(), Ordering::SeqCst);
+        Ok(1)
+    });
+    let mut b = Benchmark::from_text(
+        &format!("{P}BusyCpu\nSleepCpu\n"),
+        &[],
+        &reg,
+        support::opts(1),
+    )
+    .unwrap();
+    b.execute().unwrap();
     let cpu = |name: &str| {
         let s = &stats_of(&b, name)[0];
         let c = s.resources.cpu.as_ref().unwrap();
-        (c.user_us + c.sys_us, c.nvcsw, s.elapsed_ns)
+        ((c.user_us + c.sys_us).unsigned_abs(), c.nvcsw, s.elapsed_ns)
     };
-    let (busy, _, be) = cpu("Busy");
-    let (sleep, vcsw, se) = cpu("Sleep");
-    assert!(be >= 50_000_000 && se >= 50_000_000);
+    let (busy, _, be) = cpu("BusyCpu");
+    let (sleep, vcsw, se) = cpu("SleepCpu");
+    let (busy_own, sleep_own) = (own[0].load(Ordering::SeqCst), own[1].load(Ordering::SeqCst));
+    println!("busy {busy} µs (own {busy_own}), sleep {sleep} µs (own {sleep_own})");
+    assert!(be >= 50_000_000 && se >= 50_000_000, "{be} ns, {se} ns");
+    // Each getrusage reading is truncated to the µs: the difference of two
+    // may be 1 µs below the thread CPU inside it.
     assert!(
-        busy >= 100 * sleep.max(1) || (sleep == 0 && busy > 0),
-        "busy {busy} µs, sleep {sleep} µs"
+        busy_own >= WORK_US.unsigned_abs() && busy + 1 >= busy_own,
+        "busy {busy} µs, own {busy_own} µs"
     );
-    assert!(busy >= 40_000, "busy {busy} µs over {be} ns");
+    assert!(
+        sleep + 1 >= sleep_own,
+        "sleep {sleep} µs, own {sleep_own} µs"
+    );
+    assert!(
+        busy >= 100 * sleep_own.max(1),
+        "busy {busy} µs, sleep own {sleep_own} µs"
+    );
+    assert!(busy >= 10 * sleep, "busy {busy} µs, sleep {sleep} µs");
     assert!(vcsw >= 1, "a sleep switches voluntarily");
 }
 
