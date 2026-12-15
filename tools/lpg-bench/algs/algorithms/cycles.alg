@@ -60,6 +60,10 @@ synthetic.skew=0
 
 # --- Size rounds, uniform (skew 0) and sparse (m = n/2): components with few independent cycles,
 # as ALG-180 enumerates combinations of fundamental cycles (fails above 63 per component, cycles.rs:6).
+# ALG-181 then runs on edges :C written into the same nodes: n/4 disjoint complete digraphs on 4 nodes
+# (ids 4k..4k+3), each with 20 elementary circuits (sum over i = 2..4 of C(4, i)(i - 1)!), so 5n circuits
+# per round: 10 000, 20 000, 40 000, 80 000 (NetworkX simple_cycles: 10 000 at n 2 000). The random edges
+# held no circuit (rmp #225) and change with the run seed, so ALG-181 reads :C only (rmp #232).
 SetProp(graph.source, synthetic)
 SetProp(synthetic.nodes, n:2000:4000:8000:16000)
 SetProp(synthetic.edges, m:1000:2000:4000:8000)
@@ -70,7 +74,13 @@ SetProp(synthetic.edges, m:1000:2000:4000:8000)
     CreateIndex(range, node, N, id)
     OpenSession
     { "180-cycles-sweep" Algorithm(180, concurrency=1, nodeLabels=N) } : 2
-    { "181-elementary-circuits-sweep" Algorithm(181, concurrency=1, nodeLabels=N) } : 2
+    # write: edges :C from each :N to the node 1 further round its block of four ids
+    { "set-circuits-k4-1" GqlWrite(gql=MATCH (a:N) MATCH (b:N {id: a.id - (a.id - a.id / 4 * 4) + ((a.id + 1) - (a.id + 1) / 4 * 4)}) INSERT (a)-[:C]->(b)) }
+    # write: edges :C from each :N to the node 2 further round its block of four ids
+    { "set-circuits-k4-2" GqlWrite(gql=MATCH (a:N) MATCH (b:N {id: a.id - (a.id - a.id / 4 * 4) + ((a.id + 2) - (a.id + 2) / 4 * 4)}) INSERT (a)-[:C]->(b)) }
+    # write: edges :C from each :N to the node 3 further round its block of four ids
+    { "set-circuits-k4-3" GqlWrite(gql=MATCH (a:N) MATCH (b:N {id: a.id - (a.id - a.id / 4 * 4) + ((a.id + 3) - (a.id + 3) / 4 * 4)}) INSERT (a)-[:C]->(b)) }
+    { "181-elementary-circuits-sweep" Algorithm(181, concurrency=1, nodeLabels=N, relationshipTypes=C) } : 2
     CloseSession
     CloseDatabase
     NewRound

@@ -894,12 +894,28 @@ row("174", "DSatur colouring", "cliques-colouring", "kgs (U)", "as 014", "—", 
 row("176", "K-1 colouring", "cliques-colouring", "kgs (U); kgs prefix size rounds n 3125-25000", "as 014", "defaults", "1, 2, 4, 8, 16 (sweep: 4)", "O(R · m), R Jones-Plassmann rounds ≤ n (Jones and Plassmann 1993; matching.rs:55)", "B*", CHK)
 
 # ============================================================ cycles.alg
+def k4_blocks(d):
+    """One GqlWrite of the K4 blocks of ALG-181's input (rmp #232): an edge
+    of type C from each node to the node d places further round its block
+    of four consecutive ids (ids 4k..4k+3); with d = 1, 2, 3 each block is
+    the complete digraph on 4 nodes."""
+    mod4 = lambda x: f"({x} - {x} / 4 * 4)"
+    target = f"a.id - {mod4('a.id')} + {mod4(f'(a.id + {d})')}"
+    return prep(f"circuits-k4-{d}", f"MATCH (a:N) MATCH (b:N {{id: {target}}}) INSERT (a)-[:C]->(b)",
+                f"edges :C from each :N to the node {d} further round its block of four ids")
+
+
 b = []
 b += ["# --- Size rounds, uniform (skew 0) and sparse (m = n/2): components with few independent cycles,",
-      "# as ALG-180 enumerates combinations of fundamental cycles (fails above 63 per component, cycles.rs:6)."]
+      "# as ALG-180 enumerates combinations of fundamental cycles (fails above 63 per component, cycles.rs:6).",
+      "# ALG-181 then runs on edges :C written into the same nodes: n/4 disjoint complete digraphs on 4 nodes",
+      "# (ids 4k..4k+3), each with 20 elementary circuits (sum over i = 2..4 of C(4, i)(i - 1)!), so 5n circuits",
+      "# per round: 10 000, 20 000, 40 000, 80 000 (NetworkX simple_cycles: 10 000 at n 2 000). The random edges",
+      "# held no circuit (rmp #225) and change with the run seed, so ALG-181 reads :C only (rmp #232)."]
 b += sweep([2000, 4000, 8000, 16000], [1000, 2000, 4000, 8000], [
     run("180-cycles-sweep", "180", C1 + SY, 2),
-    run("181-elementary-circuits-sweep", "181", C1 + SY, 2),
+] + k4_blocks(1) + k4_blocks(2) + k4_blocks(3) + [
+    run("181-elementary-circuits-sweep", "181", C1 + SY + [("relationshipTypes", "C")], 2),
 ])
 b += ["", "# --- wiki-Talk (directed): greedy feedback arc set (petgraph DiGraph copy, n*128 + m*96 B reserved)."]
 b += load("graphalytics:wiki-Talk", V_IDX)
@@ -912,7 +928,7 @@ FILES["cycles"] = dict(title="cycle entries ALG-177, ALG-180, ALG-181", cap="2G"
 
 row("177", "Greedy feedback arc set", "cycles", "wiki-Talk V/E", "as 001 (≈ 788 MB reserved)", "—", "1", "O(n + m) (petgraph feedback_arc_set.rs:31; Eades, Lin and Smyth 1993)", "C", CHK1)
 row("180", "Cycle detection", "cycles", "synthetic size rounds, uniform (skew 0), n 2k-16k, m = n/2 (U)", "n 2 000-16 000", "—", "1", "O(2^c · (n + m)) per component, c fundamental cycles ≤ 63 (MAGE cycles.cpp port, cycles.rs:6)", "C", CHK1)
-row("181", "Simple-cycle enumeration", "cycles", "as 180, directed", "as 180", "—", "1", "O((n + m)(C + 1)), C circuits (Johnson 1975; graphalgs elementary_circuits copy, cycles.rs:17; bound not re-proved for the copy)", "B*", CHK1)
+row("181", "Simple-cycle enumeration", "cycles", "the nodes of 180's size rounds with edges :C forming n/4 disjoint complete digraphs on 4 nodes (GqlWrite), directed, :C only", "n 2 000-16 000, m 3n, 5n circuits (10 000-80 000)", "—", "1", "O((n + m)(C + 1)), C circuits (Johnson 1975; graphalgs elementary_circuits copy, cycles.rs:17; bound not re-proved for the copy)", "B*", CHK1)
 
 # ============================================================ isomorphism.alg
 b = []
