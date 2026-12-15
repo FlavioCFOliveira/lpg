@@ -36,11 +36,27 @@
 //!
 //! A pool that is well hit while the disk is read (hit ratio ≥
 //! `cache.hit.low` and `read_bytes > cache.disk.min × rchar`) matches no
-//! rule: the disk reads come from elsewhere (WAL, input files, spill
-//! files), and the verdict says so with its figures. A verdict whose inputs
+//! rule: the disk is read for the pool's few faults (a cold OS cache) or
+//! for other files (WAL, input files, spill files), which `read_bytes`,
+//! process-wide, does not tell apart; the verdict says so with its figures
+//! (report audit, rmp #192: on SNB IS1 after `EvictOsCache` the data-file
+//! reads, 239 B per run, matched `read_bytes`, 247 B per run). A verdict whose inputs
 //! are unavailable is printed unavailable with the reason (Reporting
 //! honesty, rule 3). `read_bytes` and `rchar` are process-wide: they hold
 //! every file the process reads in the interval.
+//!
+//! **Cache use** (rmp #192 report audit): whether the pages the task
+//! used were worth keeping, first rule that holds:
+//!
+//! 1. `evicted unused`: evictions ≥ `cache.min.faults` and unused-eviction
+//!    share ≥ `cache.unused.high`: most pages it loaded left the pool
+//!    before a statement other than the loader hit them, so keeping them
+//!    did not pay (the invalidation signal);
+//! 2. `statement only`: same-statement re-reads ≥ `cache.hit.low` of the
+//!    hits: the pool served the statement that loaded each page, not a
+//!    later one;
+//! 3. `reused`: the other hits were served to statements other than the
+//!    loader, which the cache saved a read.
 //!
 //! **Miss-ratio curve** (`CacheSweep(task)`; PostgreSQL `pg_buffercache`
 //! and `pg_stat_io` count hits and reads per context, R-PG
@@ -75,6 +91,8 @@ pub mod names {
     pub const REREADS_SAME_STATEMENT: &str = "page_cache.rereads_same_statement";
     /// Dirty pages written.
     pub const FLUSHES: &str = "page_cache.flushes";
+    /// Bytes written to spill files (lpg `src/obs/mod.rs`, `names::store`).
+    pub const SPILL_BYTES: &str = "store.spill_bytes";
 }
 
 /// The thresholds of the verdict and the knee (TS-30 Properties).
@@ -90,6 +108,8 @@ pub struct Thresholds {
     pub disk_min: f64,
     /// `cache.min.faults` (1 000).
     pub min_faults: u64,
+    /// `cache.unused.high` (0.5).
+    pub unused_high: f64,
 }
 
 impl Default for Thresholds {
@@ -100,6 +120,7 @@ impl Default for Thresholds {
             knee_pct: 5.0,
             disk_min: 0.01,
             min_faults: 1000,
+            unused_high: 0.5,
         }
     }
 }
@@ -119,6 +140,7 @@ impl Thresholds {
             knee_pct: cfg.get("cache.knee.pct", d.knee_pct).map_err(e)?,
             disk_min: cfg.get("cache.disk.min", d.disk_min).map_err(e)?,
             min_faults: cfg.get("cache.min.faults", d.min_faults).map_err(e)?,
+            unused_high: cfg.get("cache.unused.high", d.unused_high).map_err(e)?,
         })
     }
 }
@@ -194,9 +216,9 @@ impl Verdict {
 /// A verdict with the rule and the figures that produced it, or why none
 /// can be given.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Diagnosis {
+pub struct Diagnosis<V = Verdict> {
     /// The verdict, or the reason it is unavailable.
-    pub verdict: Result<Verdict, String>,
+    pub verdict: Result<V, String>,
     /// The rule that held, as text.
     pub rule: String,
     /// The figures, as text.
@@ -269,7 +291,9 @@ pub fn diagnose(c: &Counts, t: &Thresholds) -> Diagnosis {
             Verdict::None,
             format!(
                 "hit ratio ≥ cache.hit.low {} while read_bytes > cache.disk.min {} × rchar: the \
-                 disk reads are not the pool's faults (WAL, inputs, spill files)",
+                 pool is well hit and the disk is read, for the pool's few faults (a cold OS \
+                 cache) or for other files (WAL, inputs, spill files); lpg's reads by file kind \
+                 are in the task's memory and I/O line",
                 t.hit_low, t.disk_min
             ),
         )
@@ -319,6 +343,138 @@ pub fn counts_of(s: &TaskStats) -> Result<Counts, String> {
 pub fn diagnose_stats(s: &TaskStats, t: &Thresholds) -> Diagnosis {
     match counts_of(s) {
         Ok(c) => diagnose(&c, t),
+        Err(e) => Diagnosis {
+            verdict: Err(e),
+            rule: String::new(),
+            figures: String::new(),
+        },
+    }
+}
+
+/// Whether the pages a task used were worth keeping (module
+/// documentation, Cache use).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    /// Rule 1: evicted before another statement used them.
+    EvictedUnused,
+    /// Rule 2: hits by the loading statement only.
+    StatementOnly,
+    /// Rule 3: hits by other statements.
+    Reused,
+}
+
+impl Use {
+    /// Its name in reports.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Use::EvictedUnused => "evicted unused",
+            Use::StatementOnly => "statement only",
+            Use::Reused => "reused",
+        }
+    }
+
+    /// What it means, in one clause.
+    #[must_use]
+    pub fn meaning(self) -> &'static str {
+        match self {
+            Use::EvictedUnused => {
+                "keeping these pages did not pay: they should bypass the pool or be invalidated \
+                 once read"
+            }
+            Use::StatementOnly => {
+                "the cache served the statement that loaded each page, not later statements"
+            }
+            Use::Reused => "the cache saved later statements reads",
+        }
+    }
+}
+
+/// The cache use of `c` with `rereads` same-statement re-reads under `t`
+/// (module documentation, Cache use), with its rule and figures, or why it
+/// is unavailable. Pure.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn cache_use(c: &Counts, rereads: Option<u64>, t: &Thresholds) -> Diagnosis<Use> {
+    let unused_share = c.evicted_unused.and_then(|u| ratio(u, c.evictions));
+    let reread_share = rereads.and_then(|r| ratio(r, c.hits));
+    let other_hits = rereads.map(|r| c.hits.saturating_sub(r));
+    let figures = format!(
+        "evictions {} unused-eviction share {} hits {} same-statement re-reads {} hits by other \
+         statements {}",
+        c.evictions,
+        f3(unused_share),
+        c.hits,
+        rereads.map_or_else(|| "n/a".to_owned(), |r| r.to_string()),
+        other_hits.map_or_else(|| "n/a".to_owned(), |r| r.to_string()),
+    );
+    let unavailable = |e: &str| Diagnosis {
+        verdict: Err(e.to_owned()),
+        rule: String::new(),
+        figures: figures.clone(),
+    };
+    if c.hits + c.faults == 0 {
+        return unavailable("no buffer-pool request in the task (hits + faults = 0)");
+    }
+    let (v, rule) = if c.evictions >= t.min_faults
+        && unused_share.is_some_and(|u| u >= t.unused_high)
+    {
+        (
+            Use::EvictedUnused,
+            format!(
+                "evictions ≥ cache.min.faults {} and unused-eviction share ≥ cache.unused.high {}",
+                t.min_faults, t.unused_high
+            ),
+        )
+    } else if c.evictions > 0 && c.evicted_unused.is_none() {
+        return unavailable(
+            "lpg emitted page_cache.evictions without page_cache.evicted_unused and \
+             page_cache.evicted_reused",
+        );
+    } else if c.hits == 0 {
+        return unavailable("no hit in the task: nothing was served from the pool");
+    } else if rereads.is_none() {
+        return unavailable("lpg emitted no page_cache.rereads_same_statement");
+    } else if reread_share.is_some_and(|r| r >= t.hit_low) {
+        (
+            Use::StatementOnly,
+            format!(
+                "same-statement re-reads ≥ cache.hit.low {} of the hits",
+                t.hit_low
+            ),
+        )
+    } else {
+        (
+            Use::Reused,
+            format!(
+                "same-statement re-reads < cache.hit.low {} of the hits",
+                t.hit_low
+            ),
+        )
+    };
+    Diagnosis {
+        verdict: Ok(v),
+        rule,
+        figures,
+    }
+}
+
+/// The same-statement re-reads of a task stat. lpg publishes
+/// `page_cache.rereads_same_statement` together with `page_cache.hits` and
+/// `page_cache.page_faults` (lpg `Pool::publish_metrics`,
+/// `src/storage/pool.rs`), and a counter delta of 0 is not recorded
+/// (`MetricsSnapshot::since`): with pool requests recorded, an absent
+/// re-read counter is 0.
+fn rereads_of(s: &TaskStats, c: &Counts) -> Option<u64> {
+    counter(&s.resources.metrics, names::REREADS_SAME_STATEMENT)
+        .or((c.hits + c.faults > 0).then_some(0))
+}
+
+/// [`cache_use`] of a task stat.
+#[must_use]
+pub fn cache_use_stats(s: &TaskStats, t: &Thresholds) -> Diagnosis<Use> {
+    match counts_of(s) {
+        Ok(c) => cache_use(&c, rereads_of(s, &c), t),
         Err(e) => Diagnosis {
             verdict: Err(e),
             rule: String::new(),
@@ -415,8 +571,8 @@ pub fn section(run: &crate::run::PerfRunData) -> (String, serde_json::Value) {
     let _ = writeln!(
         out,
         "thresholds: cache.hit.low {} cache.thrash {} cache.disk.min {} cache.min.faults {} \
-         cache.knee.pct {}",
-        t.hit_low, t.thrash, t.disk_min, t.min_faults, t.knee_pct
+         cache.knee.pct {} cache.unused.high {}",
+        t.hit_low, t.thrash, t.disk_min, t.min_faults, t.knee_pct, t.unused_high
     );
     if run.environment().tmpfs() {
         out.push_str("read_bytes, rchar and the verdicts: tmpfs: not representative\n");
@@ -460,19 +616,23 @@ pub fn section(run: &crate::run::PerfRunData) -> (String, serde_json::Value) {
         });
         let flush = c.as_ref().map(|c| f3(ratio(c.flushes, c.evictions)));
         // Read beside `Counts`, whose fields other code builds literally.
-        let rereads = counter(&s.resources.metrics, names::REREADS_SAME_STATEMENT);
         let reread_share = c
             .as_ref()
-            .and_then(|c| rereads.and_then(|r| ratio(r, c.hits)));
+            .and_then(|c| rereads_of(s, c).and_then(|r| ratio(r, c.hits)));
         let os = c.as_ref().map(|c| f3(os_hit_ratio(c)));
         let verdict = match &d.verdict {
             Ok(v) => format!("{} [rule: {}]", v.name(), d.rule),
             Err(e) => format!("n/a: {e}"),
         };
+        let u = cache_use_stats(s, &t);
+        let use_text = match &u.verdict {
+            Ok(v) => format!("{}: {} [rule: {}]", v.name(), v.meaning(), u.rule),
+            Err(e) => format!("n/a: {e}"),
+        };
         let _ = writeln!(
             out,
-            "  {name}: {verdict}\n    {}; OS-cache hit ratio {}; flushes/eviction {}; unused \
-             evictions {}; same-statement re-reads/hit {}{}",
+            "  {name}: {verdict}\n    cache use: {use_text}\n    {}; OS-cache hit ratio {}; \
+             flushes/eviction {}; unused evictions {}; same-statement re-reads/hit {}{}",
             d.figures,
             os.clone().unwrap_or_else(|| "n/a".into()),
             flush.clone().unwrap_or_else(|| "n/a".into()),
@@ -496,6 +656,9 @@ pub fn section(run: &crate::run::PerfRunData) -> (String, serde_json::Value) {
             "flushes_per_eviction": c.as_ref().and_then(|c| ratio(c.flushes, c.evictions)),
             "unused_eviction_share": c.as_ref().and_then(|c| c.evicted_unused.and_then(|u| ratio(u, c.evictions))),
             "rereads_same_statement_share": reread_share,
+            "cache_use": u.verdict.as_ref().map(|v| v.name()).ok(),
+            "cache_use_unavailable": u.verdict.as_ref().err(),
+            "cache_use_rule": u.rule,
             "shared": s.shared,
         }));
     }
@@ -558,7 +721,7 @@ pub fn section(run: &crate::run::PerfRunData) -> (String, serde_json::Value) {
         "type": "cache",
         "thresholds": {
             "cache.hit.low": t.hit_low, "cache.thrash": t.thrash, "cache.disk.min": t.disk_min,
-            "cache.min.faults": t.min_faults, "cache.knee.pct": t.knee_pct,
+            "cache.min.faults": t.min_faults, "cache.knee.pct": t.knee_pct, "cache.unused.high": t.unused_high,
         },
         "tasks": rows,
         "residency": residency,

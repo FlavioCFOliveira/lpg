@@ -3,7 +3,9 @@
 //! with the rmp #119 cold scan (`b119_db`).
 
 use lpg_bench::Benchmark;
-use lpg_bench::cache::{Counts, Knee, Thresholds, Verdict, diagnose, knee, steps_past_knee};
+use lpg_bench::cache::{
+    Counts, Knee, Thresholds, Use, Verdict, cache_use, diagnose, knee, steps_past_knee,
+};
 use lpg_bench::task::Registry;
 
 use crate::support::{self, Scratch, bin};
@@ -47,7 +49,7 @@ fn each_verdict_names_its_rule_and_figures() {
         (
             c(9000, 10, 0, 1 << 20, 1 << 20),
             Verdict::None,
-            "the disk reads are not the pool's faults",
+            "for the pool's few faults (a cold OS cache) or for other files",
         ),
     ];
     for (counts, want, rule) in cases {
@@ -294,4 +296,42 @@ fn cache_alg_cold_reads_order_faults_by_cap() {
             "{name}: faults at 1 % > 10 % > 100 %: {by_round:?}"
         );
     }
+}
+
+/// Report audit (rmp #192): the cache-use verdict says whether the pages
+/// were worth keeping, names its rule and figures, and is unavailable with
+/// its reason when an input is missing.
+#[test]
+fn cache_use_names_its_rule_and_figures() {
+    let t = Thresholds::default();
+    let with = |hits, faults, evictions, unused: Option<u64>| Counts {
+        evicted_unused: unused,
+        ..c(hits, faults, evictions, 0, 1 << 20)
+    };
+    // 1 500 of 2 000 evictions unused: rule 1, before the re-read rule.
+    let d = cache_use(&with(100, 2000, 2000, Some(1500)), Some(99), &t);
+    assert_eq!(d.verdict, Ok(Use::EvictedUnused));
+    assert!(d.rule.contains("cache.unused.high 0.5"), "{}", d.rule);
+    assert!(
+        d.figures.contains("unused-eviction share 0.750"),
+        "{}",
+        d.figures
+    );
+    // Too few evictions for rule 1: the re-read share decides.
+    let d = cache_use(&with(100, 50, 50, Some(50)), Some(95), &t);
+    assert_eq!(d.verdict, Ok(Use::StatementOnly));
+    assert!(
+        d.figures.contains("hits by other statements 5"),
+        "{}",
+        d.figures
+    );
+    let d = cache_use(&with(100, 50, 50, Some(10)), Some(10), &t);
+    assert_eq!(d.verdict, Ok(Use::Reused));
+    assert!(d.rule.contains("< cache.hit.low 0.9"), "{}", d.rule);
+    // Unavailable, each with its reason.
+    let e = |d: lpg_bench::cache::Diagnosis<Use>| d.verdict.unwrap_err();
+    assert!(e(cache_use(&with(0, 0, 0, Some(0)), Some(0), &t)).contains("hits + faults = 0"));
+    assert!(e(cache_use(&with(10, 5, 5, None), Some(1), &t)).contains("evicted_unused"));
+    assert!(e(cache_use(&with(0, 5, 0, Some(0)), Some(0), &t)).contains("no hit"));
+    assert!(e(cache_use(&with(10, 5, 0, Some(0)), None, &t)).contains("rereads_same_statement"));
 }

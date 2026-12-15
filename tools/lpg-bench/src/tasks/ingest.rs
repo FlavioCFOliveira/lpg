@@ -431,6 +431,9 @@ impl PerfTask for BulkImport {
             .map_err(|e| lpg_err("BulkImport", &e))?;
         ctx.run.ext().bump_data();
         self.loaded = true;
+        ctx.run
+            .ext()
+            .push_size(ctx.run.config().round(), sum.nodes + sum.edges);
         Ok(sum.nodes + sum.edges)
     }
 
@@ -975,6 +978,7 @@ impl PerfTask for TxImport {
         #[allow(clippy::cast_precision_loss)]
         crate::ext::record(ctx, "retries", retries.load(Ordering::Relaxed) as f64);
         self.loaded = true;
+        run.ext().push_size(run.config().round(), total);
         Ok(total)
     }
 

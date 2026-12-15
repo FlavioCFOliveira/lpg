@@ -691,3 +691,224 @@ fn growth_panel_prints_fitted_and_stated() {
         "{line}"
     );
 }
+
+/// Report audit (rmp #193): the phase split of an algorithm call.
+#[test]
+fn phase_split_states_the_shares_and_the_rest() {
+    use lpg_bench::attrib::phase_split;
+    let s = phase_split(1000.0e6, 900.0e6, 50.0e6);
+    assert_eq!(s.projection_share, Some(0.9));
+    let t = s.text(2);
+    assert!(
+        t.contains("projection 90.0 %")
+            && t.contains("compute 5.0 %")
+            && t.contains("5.0 % = 25.000 ms per run"),
+        "{t}"
+    );
+    assert_eq!(phase_split(0.0, 0.0, 0.0).projection_share, None);
+}
+
+/// Report audit (rmp #193, #192): an algorithm record states, from
+/// measured data, its phase shares, its memory and I/O per run (peak RSS,
+/// heap, lpg storage by file kind, process bytes, spill, I/O wait with its
+/// reason) and its cache use; the opportunity list names the peak RSS.
+#[test]
+fn algorithm_record_states_phases_memory_io_and_cache_use() {
+    let work = Scratch::ram("b193-record");
+    let text = support::synthetic(5_000, 15_000)
+        + "CreateDatabase\nBulkImport\n{ \"WCC\" Algorithm(083) } : 2\nCloseDatabase\n";
+    let r = bin("record", &text, work.path(), &[], &[]);
+    assert!(r.ok, "{}\n{}", r.stdout, r.stderr);
+    let out = &r.stdout;
+    let attribution = out
+        .split("Hot spot attribution (rmp #193)")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no attribution section\n{out}"));
+    let rec: String = attribution
+        .lines()
+        .skip_while(|l| *l != "  Algorithm(083):")
+        .take_while(|l| *l == "  Algorithm(083):" || l.starts_with("    "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!rec.is_empty(), "no Algorithm(083) panel\n{out}");
+    for want in [
+        "of elapsed: projection ",
+        "outside both (bind, plan, result rows, API)",
+        "memory and I/O per run: peak RSS ",
+        "MiB (VmHWM of each run, mean)",
+        "heap: ",
+        "lpg storage: ",
+        "process: rchar ",
+        "read_bytes ",
+        "spill ",
+        "I/O wait ",
+        "cache use: ",
+    ] {
+        assert!(rec.contains(want), "{want:?} missing in\n{rec}");
+    }
+    // A verdict, not n/a: an absent re-read delta is 0 when the task made
+    // pool requests (lpg publishes it with the hits).
+    assert!(
+        [
+            "cache use: reused",
+            "cache use: statement only",
+            "cache use: evicted unused"
+        ]
+        .iter()
+        .any(|v| rec.contains(v)),
+        "{rec}"
+    );
+    assert!(
+        out.contains("cache use: ") && out.contains("cache.unused.high 0.5"),
+        "cache section: {out}"
+    );
+    let attr = r
+        .lines
+        .iter()
+        .find(|l| l["type"] == "attribution")
+        .expect("attribution record");
+    let opp = attr["opportunities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["task"] == "Algorithm(083)")
+        .expect("Algorithm(083) in the opportunity list");
+    assert!(
+        opp["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f.as_str().unwrap().starts_with("peak RSS ")),
+        "{opp}"
+    );
+}
+
+/// Report audit (rmp #193): size rounds fit their growth exponent from the
+/// graph each round loaded, also when a later `SetProp` changes
+/// `graph.source` (every family file does; their SizeRounds printed no
+/// growth exponent).
+#[test]
+fn size_rounds_fit_growth_after_a_later_source_change() {
+    let work = Scratch::ram("b193-sizes");
+    let text = "print.props=false\nlog.step=0\ngraph.source=synthetic\nsynthetic.types=2\n\
+                concurrency=conc:1:2\n\
+                synthetic.skew=1.0\nbatch.size=5000\nmemory.cap=64M\n\
+                SetProp(synthetic.nodes, n:500:1000:2000)\nSetProp(synthetic.edges, m:1000:2000:4000)\n\
+                { \"SizeRounds\" ResetSystemErase CreateDatabase BulkImport \
+                { \"W\" Algorithm(083, concurrency=1) } : 2 CloseDatabase NewRound } : 3\n\
+                OpenDatabase\n{ \"Later\" Algorithm(083) NewRound } : 2\nCloseDatabase\n\
+                SetProp(graph.source, graphalytics:example-directed)\n";
+    let r = bin("sizes", text, work.path(), &[], &[]);
+    assert!(r.ok, "{}\n{}", r.stdout, r.stderr);
+    let attr = r
+        .lines
+        .iter()
+        .find(|l| l["type"] == "attribution")
+        .expect("attribution record");
+    let t = task(attr, "Algorithm(083, concurrency=1)");
+    assert_eq!(t["growth"]["time"]["n"], 3, "{t}\n{}", r.stdout);
+    // Rounds without a load ran on the last graph loaded: one size, no fit.
+    let later = task(attr, "Algorithm(083)");
+    assert!(later["growth"]["time"].is_null(), "{later}\n{}", r.stdout);
+    // Its two rounds differ in `concurrency` and in the size properties
+    // by round, but ran on the same graph: one scaling group, S(2) given.
+    let sc = later["scaling"].as_array().unwrap();
+    assert_eq!(sc.len(), 2, "{later}\n{}", r.stdout);
+    assert!(sc[1]["speedup"].as_f64().is_some(), "{later}");
+}
+
+/// Report audit (rmp #193): a task that read its spill files many times
+/// the bytes it wrote gets the re-read fact; one below the floor or the
+/// ratio does not.
+#[test]
+fn spill_rereads_are_an_opportunity_fact() {
+    use lpg_bench::attrib::{SPILL_REREAD_MIN, spill_reread};
+    use lpg_bench::probes::storage::{FileKind, StorageCounts};
+    let (b, _, _) = support::run("print.props=false\nlog.step=0\nCount\n", 1);
+    let mut s = support::stats_of(&b, "Count").remove(0);
+    let spill = FileKind::ALL
+        .iter()
+        .position(|k| *k == FileKind::Spill)
+        .unwrap();
+    let mut st = StorageCounts::default();
+    st.kinds[spill].read_bytes = 1 << 30;
+    st.kinds[spill].reads = 1 << 17;
+    st.kinds[spill].write_bytes = 1 << 20;
+    s.resources.storage = Ok(st);
+    let f = spill_reread(&s).expect("a fact");
+    assert!(
+        f.contains("1024 ×") && f.contains("1073741824 B in 131072 reads per run"),
+        "{f}"
+    );
+    st.kinds[spill].read_bytes = SPILL_REREAD_MIN - 1;
+    s.resources.storage = Ok(st);
+    assert_eq!(spill_reread(&s), None);
+    st.kinds[spill].read_bytes = 1 << 30;
+    st.kinds[spill].write_bytes = 1 << 28;
+    s.resources.storage = Ok(st);
+    assert_eq!(spill_reread(&s), None, "4 × is below 10 ×");
+}
+
+/// Report audit (rmp #193): a scaling point above the CPUs the process
+/// may run on is marked, not presented as scaling.
+#[test]
+fn scaling_above_the_allowed_cpus_is_marked() {
+    use lpg_bench::attrib::above_cpus;
+    assert!(above_cpus(16.0, Some(5)).contains("above the 5 CPUs"));
+    assert_eq!(above_cpus(4.0, Some(5)), "");
+    assert_eq!(above_cpus(16.0, None), "");
+}
+
+/// Report audit (rmp #193): a serial sequence states how much of its
+/// elapsed time its children's measured runs account for; time spent in
+/// the children's unmeasured setup is named as such.
+#[test]
+fn sequences_state_their_measured_children_share() {
+    let (_, text, j) = attribution("print.props=false\nlog.step=0\n{ \"S\" Busy Sleep } : 2\n");
+    let seq: String = text
+        .lines()
+        .skip_while(|l| *l != "  S_2 (sequence):")
+        .take_while(|l| *l == "  S_2 (sequence):" || l.starts_with("    "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let line = seq
+        .lines()
+        .find(|l| {
+            l.trim_start()
+                .starts_with("children: their measured runs are ")
+        })
+        .unwrap_or_else(|| panic!("{seq}"));
+    let pct: f64 = line
+        .split("are ")
+        .nth(1)
+        .and_then(|x| x.split(' ').next())
+        .and_then(|x| x.parse().ok())
+        .unwrap();
+    // Busy and Sleep are measured; only probes lie between them.
+    assert!(pct > 90.0 && pct <= 100.0, "{line}");
+    assert!(task(&j, "S_2")["sequence"].as_bool().unwrap());
+}
+
+/// Report audit (rmp #193): a child run that timed out is measured time
+/// of its sequence, not time outside the children.
+#[test]
+fn timed_out_children_count_as_measured() {
+    let (_, text, _) =
+        attribution("print.props=false\nlog.step=0\ntask.timeout=5ms\n{ \"T\" Sleep } : 2\n");
+    assert!(text.contains("timed out"), "{text}");
+    let line = text
+        .lines()
+        .skip_while(|l| *l != "  T_2 (sequence):")
+        .find(|l| {
+            l.trim_start()
+                .starts_with("children: their measured runs are ")
+        })
+        .unwrap_or_else(|| panic!("{text}"));
+    let pct: f64 = line
+        .split("are ")
+        .nth(1)
+        .and_then(|x| x.split(' ').next())
+        .and_then(|x| x.parse().ok())
+        .unwrap();
+    assert!(pct > 90.0, "{line}");
+}

@@ -327,3 +327,30 @@ fn readers_beside_writers_check_only_unchanged_data() {
     );
     assert_eq!(json["tasks"]["QueryAll"]["reads"], reads, "{json}");
 }
+
+/// Report audit (rmp #193): a query task run without PROFILE states that
+/// its parse/bind/plan versus execute split is unavailable, and the plan
+/// cache hits and misses of its runs.
+#[test]
+fn query_panel_states_its_phase_split_unavailable_and_the_plan_cache() {
+    let work = Scratch::ram("b120-qphase");
+    let text = header(200) + "CreateDatabase\nBulkImport\nOpenSession\n{ \"Q\" QueryAll } : 3\n";
+    let mut b = bench(
+        &text,
+        &work,
+        "A: MATCH (n:N) WHERE n.id < 10 RETURN n.id AS id\n",
+    );
+    b.execute().unwrap();
+    let (t, _, _) = lpg_bench::attrib::section(b.run_data());
+    let panel: String = t
+        .lines()
+        .skip_while(|l| *l != "  QueryAll:")
+        .take_while(|l| *l == "  QueryAll:" || l.starts_with("    "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        panel.contains("phase: query parse, bind and plan against execute: unavailable")
+            && panel.contains("plan cache 2 hits, 1 misses"),
+        "{panel}\n{t}"
+    );
+}

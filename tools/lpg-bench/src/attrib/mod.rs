@@ -32,7 +32,7 @@ use std::fmt::Write as _;
 
 use serde_json::{Value, json};
 
-use crate::cache::{Diagnosis, Thresholds, diagnose_stats};
+use crate::cache::{Diagnosis, Thresholds, Use, cache_use_stats, diagnose_stats};
 use crate::probes::metrics::MetricDelta;
 use crate::run::PerfRunData;
 use crate::stats::{Outcome, TaskStats, Welford};
@@ -479,6 +479,242 @@ pub fn structure(stats: &[RunShape]) -> Vec<(u64, bool)> {
         .collect()
 }
 
+/// The split of a task's elapsed time between the algorithm phases lpg
+/// measured and the rest of the call.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhaseSplit {
+    /// Σ elapsed, Σ projection and Σ compute time of the runs, ns.
+    pub elapsed_ns: f64,
+    /// Σ projection time, ns.
+    pub projection_ns: f64,
+    /// Σ compute time, ns.
+    pub compute_ns: f64,
+    /// Projection / elapsed; `None` for 0 elapsed.
+    pub projection_share: Option<f64>,
+}
+
+/// [`PhaseSplit`] of `elapsed_ns`, `projection_ns` and `compute_ns`, sums
+/// over the same runs. Pure.
+#[must_use]
+pub fn phase_split(elapsed_ns: f64, projection_ns: f64, compute_ns: f64) -> PhaseSplit {
+    PhaseSplit {
+        elapsed_ns,
+        projection_ns,
+        compute_ns,
+        projection_share: (elapsed_ns > 0.0).then(|| projection_ns / elapsed_ns),
+    }
+}
+
+impl PhaseSplit {
+    /// The shares, and the time outside both phases, per run over `runs`
+    /// runs: elapsed − projection − compute, printed as computed (it can
+    /// be below 0 if the phases overlap the probes' interval).
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn text(&self, runs: u64) -> String {
+        if self.elapsed_ns <= 0.0 {
+            return "shares of elapsed: n/a (0 elapsed)".to_owned();
+        }
+        let other = self.elapsed_ns - self.projection_ns - self.compute_ns;
+        format!(
+            "of elapsed: projection {:.1} %, compute {:.1} %, outside both (bind, plan, result \
+             rows, API) {:.1} % = {:.3} ms per run (elapsed − projection − compute)",
+            100.0 * self.projection_ns / self.elapsed_ns,
+            100.0 * self.compute_ns / self.elapsed_ns,
+            100.0 * other / self.elapsed_ns,
+            other / runs.max(1) as f64 / 1e6
+        )
+    }
+}
+
+/// The share of a serial sequence's elapsed time its children's measured
+/// runs account for, and the rest: their unmeasured setup and tear-down
+/// (`gql:` values, inputs) and the probes between them (report audit, rmp
+/// #193: `107-overlap_50` ranked 16.3 s in the opportunity list while its
+/// 50 measured calls took 0.17 ms each). `None` for a task, a parallel
+/// sequence or a sequence with no completed run.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn children_text(p: &Panel) -> Option<String> {
+    let (kids, own) = p.children_ns;
+    if !p.sequence || own == 0 {
+        return None;
+    }
+    let rest = own.saturating_sub(kids);
+    Some(format!(
+        "children: their measured runs are {:.1} % of the sequence's elapsed time; the other \
+         {:.3} s are outside them (the children's unmeasured setup and tear-down, such as `gql:` \
+         values, and the probes between runs)",
+        100.0 * kids as f64 / own as f64,
+        rest as f64 / 1e9
+    ))
+}
+
+/// The CPUs this process may run on (its affinity mask and cgroup quota,
+/// `std::thread::available_parallelism`); `None` when unknown.
+#[must_use]
+pub fn cpus_allowed() -> Option<u64> {
+    std::thread::available_parallelism()
+        .ok()
+        .map(|n| n.get() as u64)
+}
+
+/// The note of a scaling point whose `p` exceeds the CPUs the process may
+/// run on (`taskset`, a cgroup quota): its threads share fewer CPUs than
+/// `p`, so S(p) is not a scaling result (report audit, rmp #193: a run
+/// pinned to one CPU printed "serial fraction 1.12 at p = 16"). Empty
+/// otherwise.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn above_cpus(p: f64, allowed: Option<u64>) -> String {
+    match allowed {
+        Some(n) if p > n as f64 => {
+            format!(" [p above the {n} CPUs this process may run on: not a scaling result]")
+        }
+        _ => String::new(),
+    }
+}
+
+/// Why the I/O wait time of a task is not reported: Linux counts it per
+/// task only with delay accounting (`delayacct_blkio_ticks`, field 42 of
+/// `/proc/<pid>/stat`, `Documentation/filesystems/proc.rst` § 1.2,
+/// Table 1-4), which `kernel.task_delayacct` turns on.
+#[must_use]
+pub fn io_wait_unavailable() -> String {
+    match std::fs::read_to_string("/proc/sys/kernel/task_delayacct") {
+        Ok(v) if v.trim() == "0" => "unavailable: delay accounting is off \
+            (/proc/sys/kernel/task_delayacct = 0; turning it on needs root); the off-CPU share and \
+            the voluntary context switches include I/O waits"
+            .to_owned(),
+        Ok(_) => "not recorded: lpg-bench does not read delayacct_blkio_ticks; the off-CPU share \
+                  and the voluntary context switches include I/O waits"
+            .to_owned(),
+        Err(e) => format!(
+            "unavailable: /proc/sys/kernel/task_delayacct: {e}; the off-CPU share and the \
+             voluntary context switches include I/O waits"
+        ),
+    }
+}
+
+/// The memory and I/O line of a task's panel, per run: peak RSS, heap,
+/// lpg's storage reads and writes by file kind, the process's bytes read
+/// and written, spill bytes, I/O wait. Each figure whose source is
+/// unavailable carries its reason.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn memory_io_text(s: &TaskStats, io_wait: &str) -> String {
+    let runs = s.num_runs.max(1) as f64;
+    let mut parts = Vec::new();
+    parts.push(match &s.resources.memory {
+        Ok(m) => format!(
+            "peak RSS {:.1} MiB (VmHWM of each run, mean)",
+            m.hwm_kib as f64 / runs / 1024.0
+        ),
+        Err(e) => format!("peak RSS n/a ({e})"),
+    });
+    parts.push(match &s.resources.alloc {
+        Ok(a) => format!(
+            "heap: {:.0} B allocated in {:.0} allocations, peak {}",
+            a.bytes as f64 / runs,
+            a.count as f64 / runs,
+            if a.peak_available {
+                format!("{:.0} B", a.peak_bytes as f64 / runs)
+            } else {
+                "n/a (no window)".to_owned()
+            }
+        ),
+        Err(e) => format!("heap n/a ({e})"),
+    });
+    parts.push(match &s.resources.storage {
+        Ok(st) => {
+            let kinds: Vec<String> = crate::probes::storage::FileKind::ALL
+                .iter()
+                .zip(&st.kinds)
+                .filter(|(_, k)| k.reads + k.writes + k.syncs > 0)
+                .map(|(f, k)| {
+                    format!(
+                        "{} read {:.0} B in {:.0} reads, wrote {:.0} B in {:.0} writes, {:.0} syncs",
+                        f.name(),
+                        k.read_bytes as f64 / runs,
+                        k.reads as f64 / runs,
+                        k.write_bytes as f64 / runs,
+                        k.writes as f64 / runs,
+                        k.syncs as f64 / runs
+                    )
+                })
+                .collect();
+            if kinds.is_empty() {
+                "lpg storage: no read or write".to_owned()
+            } else {
+                format!("lpg storage: {}", kinds.join("; "))
+            }
+        }
+        Err(e) => format!("lpg storage n/a ({e})"),
+    });
+    parts.push(match &s.resources.io {
+        Ok(io) => format!(
+            "process: rchar {:.0} B (page cache or disk), read_bytes {:.0} B (disk), write_bytes \
+             {:.0} B",
+            io.rchar as f64 / runs,
+            io.read_bytes as f64 / runs,
+            io.write_bytes as f64 / runs
+        ),
+        Err(e) => format!("process I/O n/a ({e})"),
+    });
+    parts.push(
+        match s.resources.metrics.get(crate::cache::names::SPILL_BYTES) {
+            Some(MetricDelta::Counter(v)) => {
+                format!(
+                    "spill {:.0} B (store.spill_bytes: spill files removed in the run)",
+                    *v as f64 / runs
+                )
+            }
+            Some(_) => "spill n/a (store.spill_bytes is not a counter)".to_owned(),
+            None => "spill n/a (lpg emitted no store.spill_bytes)".to_owned(),
+        },
+    );
+    parts.push(format!("I/O wait {io_wait}"));
+    parts.join("; ")
+}
+
+/// Bytes of spill-file reads from which [`spill_reread`] reports them.
+pub const SPILL_REREAD_MIN: u64 = 64 << 20;
+
+/// The opportunity fact of a task that read its spill files (projection
+/// arrays, sort runs) many times over: spill bytes read ≥
+/// [`SPILL_REREAD_MIN`] and ≥ 10 × the spill bytes it wrote (report audit,
+/// rmp #193: ALG-181 read 503 GB of spill files per run, served by the OS
+/// page cache, while its pool verdict was `cached`). `None` otherwise.
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn spill_reread(s: &TaskStats) -> Option<String> {
+    let st = s.resources.storage.as_ref().ok()?;
+    let i = crate::probes::storage::FileKind::ALL
+        .iter()
+        .position(|k| *k == crate::probes::storage::FileKind::Spill)?;
+    let k = &st.kinds[i];
+    if k.read_bytes < SPILL_REREAD_MIN || k.read_bytes < 10 * k.write_bytes {
+        return None;
+    }
+    let runs = s.num_runs.max(1) as f64;
+    let disk = s.resources.io.as_ref().map_or_else(
+        |e| format!("n/a ({e})"),
+        |io| format!("{} B", io.read_bytes),
+    );
+    Some(format!(
+        "reads its spill files {} the bytes it wrote: {:.0} B in {:.0} reads per run, {:.0} B \
+         written per run (lpg storage, spill kind); process read_bytes (disk) {disk} in all",
+        if k.write_bytes == 0 {
+            "with none of".to_owned()
+        } else {
+            format!("{:.0} ×", k.read_bytes as f64 / k.write_bytes as f64)
+        },
+        k.read_bytes as f64 / runs,
+        k.reads as f64 / runs,
+        k.write_bytes as f64 / runs
+    ))
+}
+
 fn hist_value(m: &BTreeMap<String, MetricDelta>, name: &str) -> Result<Option<u64>, String> {
     match m.get(name) {
         None => Ok(None),
@@ -511,8 +747,17 @@ pub struct Panel {
     pub failed_ns: u64,
     /// The cache diagnosis.
     pub cache: Option<Diagnosis>,
+    /// The cache use (whether its pages were worth keeping).
+    pub cache_use: Option<Diagnosis<Use>>,
     /// Phase lines.
     pub phases: Vec<String>,
+    /// For a serial sequence: Σ elapsed of its children's completed runs
+    /// (one level down, same thread) and Σ of its own elapsed over the
+    /// same runs, ns.
+    pub children_ns: (u64, u64),
+    /// The share of its elapsed time in the algorithm projection build,
+    /// when lpg's phase figures were recorded.
+    pub projection_share: Option<f64>,
     /// Scaling points: p, T(p) Welford.
     pub scaling: Vec<(f64, Welford)>,
     /// The by-round settings shared by the rounds of [`Panel::scaling`]
@@ -561,12 +806,25 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
     let mut phase_err: BTreeMap<String, String> = BTreeMap::new();
     let mut alg_phase: BTreeMap<String, [u64; 4]> = BTreeMap::new();
     let mut recs = run.points().records();
+    // The serial sequence run open at each (thread, depth): its panel, end.
+    // Records come in start order, a parent before its children.
+    let mut open: BTreeMap<(String, usize), (usize, u64)> = BTreeMap::new();
     for (idx, rec) in recs.by_ref().enumerate() {
         let s = &rec.stats;
         // A run recorded after the first pass is in neither.
         let Some(&(threads, sequence)) = shape.get(idx) else {
             break;
         };
+        // A child's measured run counts for the serial sequence it ran in,
+        // failed and timed-out runs included: their time is measured too
+        // (`trees.alg`: two Steiner runs stopped at 600 s were counted as
+        // time outside the children).
+        if let Some(d) = s.depth.checked_sub(1)
+            && let Some(&(pi, end)) = open.get(&(s.thread.clone(), d))
+            && s.mono_end_ns <= end
+        {
+            out[pi].children_ns.0 += s.elapsed_ns;
+        }
         let i = match out.iter().position(|p| p.name == s.name) {
             Some(i) => i,
             None => {
@@ -580,7 +838,10 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
                     failures: Vec::new(),
                     failed_ns: 0,
                     cache: None,
+                    cache_use: None,
                     phases: Vec::new(),
+                    children_ns: (0, 0),
+                    projection_share: None,
                     scaling: Vec::new(),
                     scaling_settings: Vec::new(),
                     growth: Vec::new(),
@@ -601,6 +862,10 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
             continue;
         }
         p.sequence |= sequence;
+        if sequence && threads <= 1 {
+            p.children_ns.1 += s.elapsed_ns;
+            open.insert((s.thread.clone(), s.depth), (i, s.mono_end_ns));
+        }
         p.thread_ns += s.elapsed_ns * threads;
         match &mut p.stats {
             Some(a) => a.add(s),
@@ -656,6 +921,7 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
         let Some(s) = &p.stats else { continue };
         if let Some(t) = &t {
             p.cache = Some(diagnose_stats(s, t));
+            p.cache_use = Some(cache_use_stats(s, t));
         }
         let runs = s.num_runs.max(1);
         #[allow(clippy::cast_precision_loss)]
@@ -674,9 +940,12 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
         if let Some(ns) = f.get("phase.projection_ns") {
             let computes = f.get("phase.computes").copied().unwrap_or(0.0);
             let cns = f.get("phase.compute_ns").copied().unwrap_or(0.0);
+            #[allow(clippy::cast_precision_loss)]
+            let split = phase_split(s.elapsed_ns as f64, *ns, cns);
+            p.projection_share = split.projection_share;
             p.phases.push(format!(
                 "algorithm projection {:.3} ms per run (peak {:.0} B); compute {} per computation \
-                 (peak {:.0} B per run), {computes} computations (lpg::bench::algo Phase)",
+                 (peak {:.0} B per run), {computes} computations (lpg::bench::algo Phase); {}",
                 per_run(*ns) / 1e6,
                 per_run(f.get("phase.projection_peak_bytes").copied().unwrap_or(0.0)),
                 if computes > 0.0 {
@@ -685,23 +954,50 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
                     "n/a (no computation)".to_owned()
                 },
                 per_run(f.get("phase.compute_peak_bytes").copied().unwrap_or(0.0)),
+                split.text(runs),
             ));
         }
-        if let Some(e) = phase_err.get(&p.name) {
+        // A phase task's own figures (above) already split it: the metric
+        // line would only repeat that its deltas keep no sum.
+        let own_split = f.contains_key("phase.projection_ns");
+        if let Some(e) = phase_err.get(&p.name)
+            && !own_split
+        {
             p.phases.push(format!(
                 "algorithm phases from the metrics: unavailable: {e}"
             ));
-        } else if let Some(v) = alg_phase.get(&p.name) {
+        } else if !own_split && let Some(v) = alg_phase.get(&p.name) {
+            #[allow(clippy::cast_precision_loss)]
+            let split = phase_split(s.elapsed_ns as f64, v[0] as f64, v[2] as f64);
+            p.projection_share = split.projection_share;
             #[allow(clippy::cast_precision_loss)]
             p.phases.push(format!(
                 "algorithm projection {:.3} ms per run (peak {:.0} B per run), compute {:.3} ms \
                  per run (peak {:.0} B per run) (metrics algorithm.projection.* and \
-                 algorithm.compute.*)",
+                 algorithm.compute.*); {}",
                 per_run(v[0] as f64) / 1e6,
                 per_run(v[1] as f64),
                 per_run(v[2] as f64) / 1e6,
-                per_run(v[3] as f64)
+                per_run(v[3] as f64),
+                split.text(runs),
             ));
+        }
+        // A query run without PROFILE: its time is not split, but the plan
+        // cache says how many runs parsed, bound and planned (report audit,
+        // rmp #193).
+        if p.phases.is_empty() {
+            let pc = |n: &str| match s.resources.metrics.get(n) {
+                Some(MetricDelta::Counter(v)) => *v,
+                _ => 0,
+            };
+            let (hits, misses) = (pc("query.plan_cache.hits"), pc("query.plan_cache.misses"));
+            if hits + misses > 0 {
+                p.phases.push(format!(
+                    "query parse, bind and plan against execute: unavailable: the task ran without \
+                     PROFILE (a PROFILE run splits it); plan cache {hits} hits, {misses} misses \
+                     (query.plan_cache.*: a miss parses, binds and plans, a hit reuses the plan)"
+                ));
+            }
         }
         // Scaling over the rounds' `concurrency`, between rounds whose
         // other by-round settings are equal (a round of another
@@ -712,12 +1008,10 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
             if *name != p.name {
                 continue;
             }
-            if let Some(c) = cfg
-                .get_str_in("concurrency", *r)
-                .and_then(|v| v.trim().parse::<u64>().ok())
-            {
+            let (c, settings) = comparable(run, &cfg, name, *r);
+            if let Some(c) = c.and_then(|v| v.trim().parse::<u64>().ok()) {
                 groups
-                    .entry(cfg.round_settings_except("concurrency", *r))
+                    .entry(settings)
                     .or_default()
                     .entry(c)
                     .or_default()
@@ -762,6 +1056,37 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
 }
 
 /// Adds the growth point of round `r` (helper of [`panels`]).
+/// The `concurrency` of a run of `name` in round `r` and the other
+/// settings that must be equal for two rounds to be compared: the by-round
+/// properties in effect when the run was recorded (a later `SetProp`
+/// changes the end-of-run ones), with the properties that only shape the
+/// loaded graph (`graph.source`, `synthetic.*`, `sizes.*`) replaced by the
+/// elements of the graph the round ran on, when a load recorded them. Every
+/// family file sweeps sizes and caps by round besides `concurrency`, which
+/// split each concurrency into a group of its own and left S(p) unreported
+/// (report audit, rmp #193).
+fn comparable(
+    run: &PerfRunData,
+    cfg: &crate::config::Config,
+    name: &str,
+    r: usize,
+) -> (Option<String>, Vec<String>) {
+    let (c, mut settings) = run.ext().settings_of(name, r).unwrap_or_else(|| {
+        (
+            cfg.get_str_in("concurrency", r).map(str::to_owned),
+            cfg.round_settings_except("concurrency", r),
+        )
+    });
+    if let Some(n) = run.ext().size_in_round(r) {
+        settings.retain(|s| {
+            let k = s.split('=').next().unwrap_or("");
+            !(k == "graph.source" || k.starts_with("synthetic.") || k.starts_with("sizes."))
+        });
+        settings.push(format!("graph elements={n}"));
+    }
+    (c, settings)
+}
+
 fn growth_point(
     sizes: &mut Vec<(f64, f64, Option<f64>)>,
     run: &PerfRunData,
@@ -782,6 +1107,17 @@ fn growth_point(
     let by_round = ["graph.source", "synthetic.nodes", "synthetic.edges"]
         .iter()
         .any(|k| cfg.is_by_round(k));
+    // The graph the round's tasks ran on, as its load recorded it: the
+    // end-of-run properties can name another source, set by a later
+    // `SetProp` (report audit, rmp #193: every family file's SizeRounds
+    // printed no growth exponent).
+    if by_round && let Some(n) = run.ext().size_in_round(r) {
+        #[allow(clippy::cast_precision_loss)]
+        let pk = peak.map(|(b, c)| *b as f64 / (*c).max(1) as f64);
+        #[allow(clippy::cast_precision_loss)]
+        sizes.push((n as f64, w.mean, pk));
+        return;
+    }
     if !by_round {
         return;
     }
@@ -1094,6 +1430,9 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
          T(p); efficiency = S / p; Karp–Flatt e = (1/S − 1/p) / (1 − 1/p); growth = slope of ln \
          T against ln n (least squares, ± standard error). CPU is process-wide (DECISION 1571).\n",
     );
+    let io_wait = io_wait_unavailable();
+    let t = Thresholds::from_config(&run.config()).ok();
+    let allowed = cpus_allowed();
     let mut tasks = Vec::new();
     let mut opps = Vec::new();
     let total: u64 = panels
@@ -1167,6 +1506,12 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
             for ph in &p.phases {
                 let _ = writeln!(out, "    phase: {ph}");
             }
+            if let Some(t) = children_text(p) {
+                let _ = writeln!(out, "    {t}");
+            }
+            let mem_io = memory_io_text(s, &io_wait);
+            let _ = writeln!(out, "    memory and I/O per run: {mem_io}");
+            j.insert("memory_io".into(), json!(mem_io));
             // Every figure the task recorded itself (the PROFILE counters,
             // lpg's phase figures, unchecked reads), per run: without this
             // line only `profile.time_ns` reached the report (rmp #120
@@ -1207,6 +1552,22 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
                     }
                 );
             }
+            if let Some(u) = &p.cache_use {
+                let _ = writeln!(
+                    out,
+                    "    cache use: {}",
+                    match &u.verdict {
+                        Ok(v) => format!(
+                            "{}: {} [rule: {}; {}]",
+                            v.name(),
+                            v.meaning(),
+                            u.rule,
+                            u.figures
+                        ),
+                        Err(e) => format!("n/a: {e}"),
+                    }
+                );
+            }
             let mut sc = Vec::new();
             if !p.scaling.is_empty() && !p.scaling_settings.is_empty() {
                 let _ = writeln!(
@@ -1223,11 +1584,12 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
                     let e = s_p.and_then(|s| karp_flatt(s, *c));
                     let _ = writeln!(
                         out,
-                        "    scaling p {c}: T {}; S {}; efficiency {}; Karp–Flatt e {}",
+                        "    scaling p {c}: T {}; S {}; efficiency {}; Karp–Flatt e {}{}",
                         welford_text(w),
                         fmt_opt(s_p, 3),
                         fmt_opt(eff, 3),
-                        fmt_opt(e, 3)
+                        fmt_opt(e, 3),
+                        above_cpus(*c, allowed)
                     );
                     sc.push(
                         json!({ "p": c, "t_mean_ns": w.mean, "t_sd_ns": w.sd(), "n": w.n,
@@ -1246,7 +1608,7 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
             );
             let fit_text = |f: Option<Fit>| {
                 f.map_or_else(
-                    || "n/a (fewer than two sizes)".to_owned(),
+                    || "n/a (fewer than two distinct sizes)".to_owned(),
                     |f| format!("{:.3} ± {} ({} sizes)", f.slope, fmt_opt(f.se, 3), f.n),
                 )
             };
@@ -1278,6 +1640,15 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
                         .and_then(|d| d.verdict.as_ref().ok().map(|v| v.name()))
                 ),
             );
+            j.insert(
+                "cache_use".into(),
+                json!(
+                    p.cache_use
+                        .as_ref()
+                        .and_then(|d| d.verdict.as_ref().ok().map(|v| v.name()))
+                ),
+            );
+            j.insert("projection_share".into(), json!(p.projection_share));
             j.insert("scaling".into(), json!(sc));
             j.insert("scaling_settings".into(), json!(p.scaling_settings));
             j.insert(
@@ -1314,8 +1685,9 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
                 && let Some(sp) = speedup(t1.mean, w.mean)
             {
                 lines.push(format!(
-                    "serial fraction {} at p = {c} (speedup {sp:.2})",
-                    fmt_opt(karp_flatt(sp, *c), 2)
+                    "serial fraction {} at p = {c} (speedup {sp:.2}){}",
+                    fmt_opt(karp_flatt(sp, *c), 2),
+                    above_cpus(*c, allowed)
                 ));
             }
             if let Some(f) = fit_t {
@@ -1331,6 +1703,52 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
                 && let Ok(v) = d.verdict
             {
                 lines.push(format!("cache {} ({})", v.name(), d.figures));
+            }
+            if let Some(u) = &p.cache_use
+                && let Ok(v) = u.verdict
+                && v == Use::EvictedUnused
+            {
+                lines.push(format!(
+                    "cache use {}: {} ({})",
+                    v.name(),
+                    v.meaning(),
+                    u.figures
+                ));
+            }
+            if let Some(sh) = p.projection_share
+                && sh >= 0.5
+            {
+                lines.push(format!(
+                    "the algorithm projection build is {:.1} % of the elapsed time",
+                    100.0 * sh
+                ));
+            }
+            #[allow(clippy::cast_precision_loss)]
+            if let Ok(io) = &s.resources.io
+                && let Some(t) = &t
+                && io.read_bytes as f64 > t.disk_min * io.rchar as f64
+            {
+                lines.push(format!(
+                    "reads {} B from disk (read_bytes) of {} B read (rchar)",
+                    io.read_bytes, io.rchar
+                ));
+            }
+            if let Some(f) = spill_reread(s) {
+                lines.push(f);
+            }
+            #[allow(clippy::cast_precision_loss)]
+            if p.children_ns.1 > 0
+                && (p.children_ns.0 as f64) < 0.5 * p.children_ns.1 as f64
+                && let Some(t) = children_text(p)
+            {
+                lines.push(t);
+            }
+            #[allow(clippy::cast_precision_loss)]
+            if let Ok(m) = &s.resources.memory {
+                lines.push(format!(
+                    "peak RSS {:.1} MiB per run (VmHWM)",
+                    m.hwm_kib as f64 / s.num_runs.max(1) as f64 / 1024.0
+                ));
             }
             if !p.failures.is_empty() {
                 lines.push(format!(

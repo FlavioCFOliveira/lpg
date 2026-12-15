@@ -660,6 +660,7 @@ pub(crate) fn run_and_maybe_stats(
         failed: u64::from(!ok),
         label,
     };
+    run.ext().note_settings(&stats.name, round, &run.config());
     run.points()
         .mark_end_with(pending, stats, scheduled, extras);
     tear_down(node, th)?;

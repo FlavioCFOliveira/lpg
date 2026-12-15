@@ -101,6 +101,10 @@ pub struct CapRecord {
     pub db_bytes: u64,
 }
 
+/// The `concurrency` of a run and its other by-round settings, as
+/// `key=value` ([`RunExt::note_settings`]).
+pub type RoundSettings = (Option<String>, Vec<String>);
+
 /// The per-run state.
 #[derive(Default)]
 pub struct RunExt {
@@ -108,6 +112,13 @@ pub struct RunExt {
     sessions_open: AtomicBool,
     pending: Mutex<HashMap<String, Extras>>,
     caps: Mutex<Vec<CapRecord>>,
+    /// Each completed load: its round and the elements (nodes + edges) it
+    /// imported (growth over size rounds, report audit rmp #193).
+    sizes: Mutex<Vec<(usize, u64)>>,
+    /// The by-round settings in effect when each task name first recorded
+    /// a run in each round: `concurrency`, then every other by-round
+    /// property (scaling groups, report audit rmp #193).
+    settings: Mutex<HashMap<(String, usize), RoundSettings>>,
     synthetic_csv: Mutex<Option<PathBuf>>,
     subgraphs: Mutex<crate::feeds::subgraph::Built>,
     /// Whether the latest load of each `graph.source` completed (long-run
@@ -203,6 +214,47 @@ impl RunExt {
     #[must_use]
     pub fn caps(&self) -> Vec<CapRecord> {
         lock(&self.caps).clone()
+    }
+
+    /// Records a completed load of `elements` nodes and edges in `round`.
+    pub fn push_size(&self, round: usize, elements: u64) {
+        lock(&self.sizes).push((round, elements));
+    }
+
+    /// The elements of the last load completed in `round` or, without one,
+    /// in the latest earlier round: the size of the graph the round's tasks
+    /// ran on, whatever properties a later `SetProp` changed (report audit,
+    /// rmp #193). Rounds only grow, so the records are in round order.
+    #[must_use]
+    pub fn size_in_round(&self, round: usize) -> Option<u64> {
+        lock(&self.sizes)
+            .iter()
+            .rev()
+            .find(|(r, _)| *r <= round)
+            .map(|(_, e)| *e)
+    }
+
+    /// Notes the by-round settings in effect now for a run of `name` in
+    /// `round` (the first run of each name and round): the end-of-run
+    /// properties can differ, since `SetProp` changes them later.
+    pub fn note_settings(&self, name: &str, round: usize, cfg: &crate::config::Config) {
+        let mut m = lock(&self.settings);
+        if m.contains_key(&(name.to_owned(), round)) {
+            return;
+        }
+        m.insert(
+            (name.to_owned(), round),
+            (
+                cfg.get_str_in("concurrency", round).map(str::to_owned),
+                cfg.round_settings_except("concurrency", round),
+            ),
+        );
+    }
+
+    /// The settings [`RunExt::note_settings`] noted for `name` in `round`.
+    #[must_use]
+    pub fn settings_of(&self, name: &str, round: usize) -> Option<RoundSettings> {
+        lock(&self.settings).get(&(name.to_owned(), round)).cloned()
     }
 
     /// The directory of the synthetic source's CSV files, once written.

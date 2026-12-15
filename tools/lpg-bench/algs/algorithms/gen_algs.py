@@ -754,9 +754,16 @@ b += load("graphalytics:kgs", V_IDX)
 # 500000 and 700000; on the whole of kgs those ids themselves (the ids are
 # 0 to 832246), on the prefix of graph.scale=dev vertices of the prefix
 # (rmp #211).
-TG = "gql:RETURN [" + ", ".join(
-    f"VALUE {{MATCH (n:V) WHERE n.id = VALUE {{MATCH (m:V) WHERE m.id <= {i} RETURN max(m.id)}} RETURN n}}"
-    for i in [100000, 300000, 500000, 700000]) + "]"
+# The greatest ids are bound once by LET, then each terminal is found by
+# its id: as a filter `n.id = VALUE {...}` the uncorrelated subquery was
+# evaluated once per candidate node, O(n^2) per call, hours on the kgs dev
+# prefix in each run's unmeasured setup (rmp #128 family run, FINDING).
+# The value is the same list, with null for a threshold no vertex is below.
+TG_IDS = [100000, 300000, 500000, 700000]
+TG = ('"gql:LET ' + ", ".join(
+    f"k{j} = VALUE {{MATCH (m:V) WHERE m.id <= {i} RETURN max(m.id)}}" for j, i in enumerate(TG_IDS))
+    + " RETURN [" + ", ".join(f"VALUE {{MATCH (n:V {{id: k{j}}}) RETURN n}}" for j in range(len(TG_IDS)))
+    + ']"')
 b += conc_loop("ConcRounds-kgs", [run("153-steiner", "153", KGW + [("sourceNode", KSRC), ("targetNodes", TG)], 2)])
 b.append(run("147-mst", "147", C1 + KGW + [("sourceNode", KSRC)], 3))
 b.append(phases("147-mst", "147", C1 + KGW + [("sourceNode", KSRC)]))
