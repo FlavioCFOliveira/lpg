@@ -176,6 +176,8 @@ struct Probe {
     warm: Mutex<(u64, u64, u64)>,
     /// The arrays of a third build, on 16 workers.
     parallel: Mutex<Option<Arrays>>,
+    /// Whether the first build took the label path (rmp #228).
+    label_path: Mutex<Option<bool>>,
 }
 
 impl ReadProcedure for Probe {
@@ -196,6 +198,7 @@ impl ReadProcedure for Probe {
                 1,
             ));
         });
+        *self.label_path.lock().unwrap() = Some(projection::LABEL_PATH.with(std::cell::Cell::get));
         *self.heap.lock().unwrap() = info.bytes_max;
         *self.reserved.lock().unwrap() = mem.reserved();
         *self.pool.lock().unwrap() = frames(&mem) - before;
@@ -298,6 +301,7 @@ async fn project(db: &Database, s: &Session, spec: Spec, orientation: Orientatio
         pool: Mutex::new(0),
         warm: Mutex::new((0, 0, 0)),
         parallel: Mutex::new(None),
+        label_path: Mutex::new(None),
     });
     let name = format!("algo_probe_{}", Arc::as_ptr(&p) as usize);
     db.register_procedure(Signature::new(&name, vec![], &[]), p.clone())
@@ -1700,6 +1704,165 @@ fn algorithm_phases_appear_as_metrics_and_in_profile() {
                 .all(|(_, f)| *f == [0; 4]),
             "only the call is credited: {ops:?}"
         );
+        db.close().await.unwrap();
+    });
+}
+
+/// rmp #228: a graph of 1 200 nodes where `S` (60 nodes) and `T` (about 40,
+/// some also `S`) are rare and `B` holds the rest, with 6 000 edges of types
+/// `R` and `X`, half of them at an `S` node, parallel edges and self-loops
+/// included, `weight` on every edge and `k` on every node.
+fn rare_label_graph() -> crate::test_support::generator::OracleGraph {
+    use crate::test_support::generator::{GenEdge, GenNode, OracleGraph};
+    use rand::{RngExt, SeedableRng};
+    let mut r = rand::rngs::ChaCha8Rng::seed_from_u64(228);
+    let n = 1200;
+    let nodes = (0..n)
+        .map(|i| {
+            let mut labels = Vec::new();
+            if i % 20 == 0 {
+                labels.push("S".to_owned());
+            }
+            if i % 40 == 0 || i % 97 == 1 {
+                labels.push("T".to_owned());
+            }
+            if labels.is_empty() {
+                labels.push("B".to_owned());
+            }
+            GenNode {
+                labels,
+                props: vec![
+                    ("uid".to_owned(), Value::Int(i as i64)),
+                    ("k".to_owned(), Value::Int((i % 7) as i64)),
+                ],
+            }
+        })
+        .collect();
+    let edges = (0..6000)
+        .map(|j| {
+            let any = |r: &mut rand::rngs::ChaCha8Rng| r.random_range(0..n);
+            let rare = |r: &mut rand::rngs::ChaCha8Rng| 20 * r.random_range(0..n / 20);
+            let (src, dst) = match j % 4 {
+                0 => (rare(&mut r), rare(&mut r)),
+                1 => (rare(&mut r), any(&mut r)),
+                2 => (any(&mut r), any(&mut r)),
+                _ => {
+                    let v = rare(&mut r);
+                    (v, v)
+                }
+            };
+            GenEdge {
+                src,
+                dst,
+                ty: if r.random_bool(0.5) { "R" } else { "X" }.to_owned(),
+                props: vec![("weight".to_owned(), Value::Float(r.random::<f64>()))],
+            }
+        })
+        .collect();
+    OracleGraph {
+        nodes,
+        edges,
+        directed: true,
+    }
+}
+
+/// rmp #228 AC 1: a projection of rare labels reads its nodes through the
+/// label lookup index (the label path) and its arrays equal the in-memory
+/// oracle's and the 16-worker build's ([`project`] asserts both), with a
+/// type filter, edge and node properties, labels and types kept, one label
+/// or two (a node with both read once); a common label takes the scan.
+/// PageRank and WCC rows on the rare label are the same with the label
+/// path and, after the node lookup index is dropped, with the scan, at
+/// `concurrency` 1 and 16.
+#[test]
+fn a_rare_label_projection_reads_its_nodes_by_label_and_equals_the_scan() {
+    current(async {
+        let (_d, db, s) = new_db(CAP).await;
+        let files = tempfile::tempdir().expect("a directory for the CSV files");
+        crate::test_support::generator::write_oracle(files.path(), &rare_label_graph());
+        crate::test_support::generator::load_oracle(&s, files.path()).await;
+        let strings = |xs: &[&str]| Some(xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>());
+        for (labels, types, label_path) in [
+            (strings(&["S"]), strings(&["R"]), true),
+            (strings(&["S", "T"]), None, true),
+            (strings(&["B"]), strings(&["R", "X"]), false),
+        ] {
+            for orientation in [Orientation::Natural, Orientation::Undirected] {
+                let spec = Spec {
+                    labels: labels.clone(),
+                    types: types.clone(),
+                    edge_props: vec!["weight".into()],
+                    node_props: vec!["k".into()],
+                    edge_types: true,
+                    node_labels: true,
+                    ..Spec::default()
+                };
+                let p = project(&db, &s, spec, orientation).await;
+                assert_eq!(
+                    *p.label_path.lock().unwrap(),
+                    Some(label_path),
+                    "{labels:?} {types:?}"
+                );
+                assert!(p.out.lock().unwrap().as_ref().unwrap().node_count() > 0);
+            }
+        }
+        let calls = |c: i64| {
+            [
+                (
+                    "gds.pageRank.stream",
+                    record(&[
+                        ("nodeLabels", txt("S")),
+                        ("relationshipTypes", txt("R")),
+                        ("relationshipWeightProperty", txt("weight")),
+                        ("concurrency", int(c)),
+                    ]),
+                ),
+                (
+                    "gds.wcc.stream",
+                    record(&[("nodeLabels", txt("S")), ("concurrency", int(c))]),
+                ),
+            ]
+        };
+        let mut by_label = Vec::new();
+        for c in [1, 16] {
+            for (proc, config) in calls(c) {
+                by_label.push(
+                    rows(&s, &format!("CALL {proc}($c)"), param("c", config))
+                        .await
+                        .unwrap(),
+                );
+            }
+        }
+        s.drop_index("/public/lpg", crate::catalog::DEFAULT_LOOKUP_IDS[0])
+            .await
+            .unwrap();
+        let spec = Spec {
+            labels: strings(&["S"]),
+            ..Spec::default()
+        };
+        let p = project(&db, &s, spec, Orientation::Natural).await;
+        assert_eq!(
+            *p.label_path.lock().unwrap(),
+            Some(false),
+            "no lookup index: the scan"
+        );
+        let mut by_scan = Vec::new();
+        for c in [1, 16] {
+            for (proc, config) in calls(c) {
+                by_scan.push(
+                    rows(&s, &format!("CALL {proc}($c)"), param("c", config))
+                        .await
+                        .unwrap(),
+                );
+            }
+        }
+        assert!(by_label.iter().all(|r| !r.is_empty()));
+        assert_eq!(
+            by_label, by_scan,
+            "rows with the label path and with the scan"
+        );
+        assert_eq!(by_label[0], by_label[2], "PageRank at concurrency 1 and 16");
+        assert_eq!(by_label[1], by_label[3], "WCC at concurrency 1 and 16");
         db.close().await.unwrap();
     });
 }

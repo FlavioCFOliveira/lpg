@@ -289,6 +289,9 @@ pub(crate) struct Transaction {
     pub(crate) read_log: Option<Vec<(Tree, Interval)>>,
     /// The buffers of ended cursors, for the next ones (rmp #221).
     pub(crate) cursor_bufs: Vec<cursor::CursorBufs>,
+    /// The ring of the last bulk cursor, which the next one continues
+    /// (rmp #229): a whole-tree read is a cursor per chunk.
+    pub(crate) bulk_ring: Option<crate::storage::pool::Ring>,
 }
 
 impl std::fmt::Debug for Transaction {
@@ -366,6 +369,7 @@ impl Engine {
             operator_bytes: Arc::new(AtomicU64::new(0)),
             read_log: None,
             cursor_bufs: Vec::new(),
+            bulk_ring: None,
         })
     }
 }

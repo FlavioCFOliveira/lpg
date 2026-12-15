@@ -41,7 +41,16 @@
 //!   larger than the pool does not evict other pages. PostgreSQL's
 //!   `BAS_BULKREAD` strategy (R-PG @ `71e406c`
 //!   `src/backend/storage/buffer/freelist.c:444-461, 528, 625-770`;
-//!   `src/backend/storage/buffer/README:213-243`).
+//!   `src/backend/storage/buffer/README:213-243`). A scan takes a ring
+//!   only when its tree is larger than a quarter of the slots
+//!   ([`Pool::ring_for`], rmp #229), as PostgreSQL's `initscan` takes its
+//!   ring only above a quarter of shared buffers (R-PG @ `e4c395d`
+//!   `src/backend/access/heap/heapam.c:401, 430`); a smaller tree is read
+//!   through the pool and stays cached. A read made of many cursors (a
+//!   chunk each) or ranges continues one ring (`LeafScan::bulk_with`). A
+//!   ring frame's reuse counts in
+//!   `page_cache.ring_reuses`, not as an eviction, as `pg_stat_io` counts
+//!   `reuses` apart from `evictions` (`bufmgr.c:2650-2665`).
 //! - **WAL before data.** A dirty frame is written only when its page LSN is
 //!   at most the durable LSN, and only into reserved space (TS-05). Pinned
 //!   frames are never evicted, so the pages a commit pins (TS-16 step 6)
@@ -80,7 +89,8 @@
 //!   counts in `page_cache.rereads_same_statement`; a hit of any other
 //!   statement, or outside a statement, marks the page reused, for good
 //!   until it is evicted. The integrity check's, the undo's and the
-//!   checkpoint's pins count no hit and change nothing. Each eviction
+//!   checkpoint's pins count no hit and change nothing. Each eviction (a
+//!   ring frame's reuse is not one)
 //!   counts in `page_cache.evicted_reused` if the page is marked reused
 //!   and in `page_cache.evicted_unused` otherwise, so the two add up to
 //!   `page_cache.evictions`; the unused count is the pages that no later
@@ -123,6 +133,7 @@ use super::page::{self, PAGE_BYTES, PAGE_SIZE};
 use crate::obs::MetricsSink;
 use crate::obs::names::cache::{
     EVICTED_REUSED, EVICTED_UNUSED, EVICTIONS, FLUSHES, HITS, PAGE_FAULTS, REREADS_SAME_STATEMENT,
+    RING_REUSES,
 };
 
 /// Page-table shards; PostgreSQL uses 128 buffer-mapping partitions
@@ -1465,6 +1476,22 @@ impl Pool {
         self.ring_frames
     }
 
+    /// Whether a bulk read of about `pages` pages goes through a ring:
+    /// only when it is larger than a quarter of the pages the cap could
+    /// hold (the frame table's slots); a smaller one reads through the
+    /// pool, its pages kept for later statements. PostgreSQL's `initscan`
+    /// takes its bulk-read ring only for a relation larger than a quarter
+    /// of shared buffers (R-PG @ `e4c395d`
+    /// `src/backend/access/heap/heapam.c:401, 430`; rmp #229).
+    pub(crate) fn ring_for(&self, pages: u64) -> bool {
+        pages > self.slots() / 4
+    }
+
+    /// The pages the cap could hold: the frame table's slots.
+    pub(crate) fn slots(&self) -> u64 {
+        self.frames.len() as u64
+    }
+
     /// The frame for a bulk read's miss (module documentation, Ring),
     /// pinned once by the caller and unmapped. Until the ring is full, a
     /// frame from [`Pool::take_frame`] joins it. Then its oldest frame is
@@ -1517,7 +1544,7 @@ impl Pool {
             f.unpin();
             return Ok(false);
         }
-        match self.detach(f) {
+        match self.detach_as(f, true) {
             Ok(true) => Ok(true),
             Ok(false) => {
                 f.unpin();
@@ -1735,6 +1762,15 @@ impl Pool {
     /// durable, then removes it from the page table if nobody else pinned or
     /// dirtied it meanwhile. Returns whether the frame is now free.
     fn detach(&self, f: &Frame) -> Result<bool> {
+        self.detach_as(f, false)
+    }
+
+    /// [`Pool::detach`], for a bulk read's reuse of its own ring frame
+    /// when `ring`: counted in `page_cache.ring_reuses`, not as an
+    /// eviction (rmp #229; PostgreSQL counts a strategy ring's reuse as
+    /// `IOOP_REUSE`, apart from `IOOP_EVICT`, R-PG @ `e4c395d`
+    /// `src/backend/storage/buffer/bufmgr.c:2650-2665`).
+    fn detach_as(&self, f: &Frame, ring: bool) -> Result<bool> {
         if f.dirty.load(Ordering::Acquire) && !self.flush(f)? {
             return Ok(false);
         }
@@ -1751,6 +1787,10 @@ impl Pool {
         map.remove(&page_no);
         f.page.store(NO_PAGE, Ordering::Relaxed);
         drop(map);
+        if ring {
+            self.sink.counter(RING_REUSES, 1);
+            return Ok(true);
+        }
         self.sink.counter(EVICTIONS, 1);
         let reused = f.owner.load(Ordering::Relaxed) == REUSED;
         self.sink.counter(

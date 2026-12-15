@@ -33,11 +33,21 @@
 //!   undirected projection (`unionfind.rs`; petgraph's
 //!   `connected_components`, `mod.rs:136`, returns only the count); the
 //!   identifier is the smallest node index of the component.
-//! * **085** calls petgraph's `tarjan_scc` on the projection
-//!   (`scc/tarjan_scc.rs:267`); identifiers as 084.
+//! * **085** is petgraph's `TarjanScc` (Pearce's one-pass variant of
+//!   Tarjan's algorithm, 0.8.3 @ `162903562ce5`
+//!   `src/algo/scc/tarjan_scc.rs:54-133`, MIT, licence text in
+//!   [`super::projection`]) ported to an explicit stack ([`scc_labels`],
+//!   rmp #222): petgraph's `visit` recurses once per depth-first level, so
+//!   a long path overflowed the thread's stack and aborted the process.
+//!   Each frame keeps its node, the number of its edges already read and
+//!   whether it is still a local root; a frame resumes its edges where it
+//!   stopped ([`super::projection::DiskProjection::out_from`]), so the
+//!   edges are read once more per tree edge at most. Petgraph's iterative
+//!   `kosaraju_scc` was not used: it reads every edge in both directions
+//!   and its stack holds an entry per edge. Identifiers as 084.
 //! * **086** follows petgraph's `condensation` with `make_acyclic`
 //!   (`mod.rs:477`, MIT, licence text in [`super::projection`]): the
-//!   components of `tarjan_scc`, one edge between two components however
+//!   components of 085's search, one edge between two components however
 //!   many edges join them, no self-loop. Modified: components numbered in
 //!   the order of their smallest node; the result is the rows, not a
 //!   graph.
@@ -506,18 +516,109 @@ fn connected<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output
 
 /// The strongly connected components of the projection, each labelled
 /// by its smallest node index, and the components themselves.
+///
+/// Ported from petgraph 0.8.3 `TarjanScc::run` and `visit`
+/// (`src/algo/scc/tarjan_scc.rs:54-133`; MIT, licence text in
+/// [`super::projection`]): the same `rindex` values, component numbers
+/// counting down from `usize::MAX` and stack, with the recursion of
+/// `visit` replaced by frames (module documentation, rmp #222).
 fn scc_labels<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Vec<Vec<usize>>, Error> {
+    /// A node whose edges are being read: how many it has read, and
+    /// whether no edge has yet reached a node of a smaller `rindex`.
+    struct Frame {
+        v: usize,
+        read: usize,
+        root: bool,
+    }
     let n = p.node_count();
-    r.mem.grow(6 * n * size_of::<usize>())?;
-    let mut comps: Vec<Vec<usize>> = petgraph::algo::tarjan_scc(p)
-        .into_iter()
-        .map(|c| {
-            let mut c: Vec<usize> = c.into_iter().map(|v| v.index()).collect();
-            trace!("scc", "{c:?}");
-            c.sort_unstable();
-            c
-        })
-        .collect();
+    // At most, in words per node: `rindex` 1, the stack 1, the frames 3
+    // (their capacity kept while the components grow), and the components:
+    // 3 per vector header with a doubling's old and new buffers live (4.5)
+    // and 1 per member.
+    r.mem.grow(12 * n * size_of::<usize>())?;
+    // 0: not visited; 1.. the visit index; from `usize::MAX` down: done,
+    // the number of the node's component.
+    let mut rindex = vec![0usize; n];
+    let mut index = 1usize;
+    let mut component = usize::MAX;
+    let mut stack: Vec<usize> = Vec::new();
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut comps: Vec<Vec<usize>> = Vec::new();
+    for start in 0..n {
+        if rindex[start] != 0 {
+            continue;
+        }
+        rindex[start] = index;
+        index += 1;
+        frames.push(Frame {
+            v: start,
+            read: 0,
+            root: true,
+        });
+        while let Some(f) = frames.last_mut() {
+            let v = f.v;
+            // The next edge to a node not yet visited, if any; the others
+            // lower `rindex[v]` as petgraph's loop does after a return.
+            let mut next = None;
+            for (w, _) in p.out_from(v, f.read) {
+                let w = w.index();
+                f.read += 1;
+                if rindex[w] == 0 {
+                    next = Some(w);
+                    break;
+                }
+                if rindex[w] < rindex[v] {
+                    rindex[v] = rindex[w];
+                    f.root = false;
+                }
+            }
+            if let Some(w) = next {
+                r.mem.st.tick()?;
+                rindex[w] = index;
+                index += 1;
+                frames.push(Frame {
+                    v: w,
+                    read: 0,
+                    root: true,
+                });
+                continue;
+            }
+            let root = f.root;
+            frames.pop();
+            if root {
+                // The component of `v`: the stack's nodes from the last
+                // one whose `rindex` is below `v`'s, then `v`, in
+                // petgraph's order (`f(&stack[start..])` after pushing `v`).
+                let start = stack
+                    .iter()
+                    .rposition(|&w| rindex[v] > rindex[w])
+                    .map_or(0, |x| x + 1);
+                let mut c = Vec::with_capacity(stack.len() - start + 1);
+                c.extend_from_slice(&stack[start..]);
+                c.push(v);
+                stack.truncate(start);
+                for &w in &c {
+                    rindex[w] = component;
+                }
+                index -= c.len();
+                component -= 1;
+                trace!("scc", "{c:?}");
+                c.sort_unstable();
+                comps.push(c);
+            } else {
+                stack.push(v);
+            }
+            // The return to the caller's loop: `v`'s `rindex` lowers the
+            // caller's, as after petgraph's recursive call.
+            if let Some(parent) = frames.last_mut()
+                && rindex[v] < rindex[parent.v]
+            {
+                rindex[parent.v] = rindex[v];
+                parent.root = false;
+            }
+        }
+    }
+    p.check()?;
     comps.sort_unstable_by_key(|c| c[0]);
     Ok(comps)
 }

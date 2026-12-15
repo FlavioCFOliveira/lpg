@@ -309,9 +309,16 @@ fn circuits<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output,
     r.mem.grow(4 * n * size_of::<usize>())?;
     let mut rows = OutRows::new();
     let mut blocked = vec![false; n];
+    // PERF (rmp #225): the predecessors of `s` from its incoming edges,
+    // O(in-degree(s)) per start node, set and cleared in one vector;
+    // graphalgs tests every node's successors for `s` (O(n + m) per start
+    // node, 98.8 % of the samples on the `cycles.alg` synthetic graph).
+    let mut is_pred = vec![false; n];
     let mut steps = 0usize;
     for s in 0..n {
-        let is_pred: Vec<bool> = (0..n).map(|x| succ.of(x).contains(s)).collect();
+        for (x, _) in p.inc(s) {
+            is_pred[x.index()] = true;
+        }
         let mut path: Vec<usize> = Vec::new();
         let mut tasks = vec![Task::Search(s)];
         while let Some(task) = tasks.pop() {
@@ -351,7 +358,11 @@ fn circuits<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output,
                 }
             }
         }
+        for (x, _) in p.inc(s) {
+            is_pred[x.index()] = false;
+        }
     }
+    p.check()?;
     Ok(Output::Rows {
         rows,
         extra: Vec::new(),

@@ -1765,7 +1765,19 @@ fn cut(net: &Net, part: &[usize]) -> f64 {
 /// nothing changes). The summed gains alone do not decide it: rounding
 /// can make them positive for a prefix that leaves the cut unchanged
 /// (rmp #209).
-fn refine_cut(net: &Net, part: &mut [usize], k: usize, min: usize) -> bool {
+///
+/// # Errors
+///
+/// The statement's status check (25N14), run per node whose best move is
+/// computed: a pass on the kgs dev prefix ran 104-226 s past a time limit
+/// between two checks (rmp #223).
+pub(super) fn refine_cut(
+    net: &Net,
+    mem: &Mem<'_>,
+    part: &mut [usize],
+    k: usize,
+    min: usize,
+) -> Result<bool, Error> {
     use std::collections::BinaryHeap;
     let n = net.len();
     let before = cut(net, part);
@@ -1803,12 +1815,14 @@ fn refine_cut(net: &Net, part: &mut [usize], k: usize, min: usize) -> bool {
     }
     let mut version = vec![0u64; n];
     let mut locked = vec![false; n];
-    let mut heap: BinaryHeap<Move> = (0..n)
-        .map(|v| {
-            let (g, c) = best(part, v);
-            Move(g, v, c, 0)
-        })
-        .collect();
+    let mut heap: BinaryHeap<Move> = BinaryHeap::with_capacity(n);
+    for v in 0..n {
+        if v.is_multiple_of(CHECK_NODES) {
+            mem.check_now()?;
+        }
+        let (g, c) = best(part, v);
+        heap.push(Move(g, v, c, 0));
+    }
     let mut moves: Vec<(usize, usize)> = Vec::new();
     let (mut total, mut best_total, mut best_len) = (0.0f64, 0.0f64, 0usize);
     while let Some(Move(g, v, c, ver)) = heap.pop() {
@@ -1830,6 +1844,9 @@ fn refine_cut(net: &Net, part: &mut [usize], k: usize, min: usize) -> bool {
             best_total = total;
             best_len = moves.len();
         }
+        // One check per move: a move recomputes the best move of each
+        // neighbour, over the neighbour's edges.
+        mem.check_now()?;
         for (u, _) in net.adj(v) {
             if !locked[u] {
                 version[u] += 1;
@@ -1842,16 +1859,20 @@ fn refine_cut(net: &Net, part: &mut [usize], k: usize, min: usize) -> bool {
         part[v] = own;
     }
     if best_len == 0 {
-        return false;
+        return Ok(false);
     }
     if cut(net, part) > before {
-        return true;
+        return Ok(true);
     }
     for (v, own) in moves.drain(..).rev() {
         part[v] = own;
     }
-    false
+    Ok(false)
 }
+
+/// Nodes whose best move [`refine_cut`] computes between two status
+/// checks when it fills its heap.
+const CHECK_NODES: usize = 1024;
 
 /// Fiduccia-Mattheyses passes over `part` while one strictly increases
 /// the cut ([`refine_cut`]), the statement's status checked before each;
@@ -1870,7 +1891,7 @@ fn refine_cuts(
 ) -> Result<(), Error> {
     loop {
         mem.check_now()?;
-        if !refine_cut(net, part, k, min) {
+        if !refine_cut(net, mem, part, k, min)? {
             return Ok(());
         }
         if traced {

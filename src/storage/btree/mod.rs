@@ -1066,6 +1066,43 @@ impl<'e> Store<'e> {
         Ok(keys)
     }
 
+    /// Whether a bulk read of `tree` goes through a ring of the pool
+    /// ([`super::pool::Pool::ring_for`], rmp #229): its leaf count,
+    /// estimated as the product of the child counts of the inner pages on
+    /// its leftmost path (one page read per level, the pages a scan's
+    /// descent reads anyway), against a quarter of the pool.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::get`].
+    pub(crate) fn bulk_ring(&self, tree: Tree) -> Result<bool> {
+        let _reg = self.reader()?;
+        let mut pages: u64 = 1;
+        let mut page_no = tree.root;
+        let mut pivots = Pivots::default();
+        loop {
+            let pin = self.pool.fetch_in(page_no, None)?;
+            let g = pin.read()?;
+            if page::tree(&g) != tree.id {
+                return Err(self.corrupt(page_no, "page of another tree"));
+            }
+            if node::is_deleted(&g) || page::page_type(&g) != Some(PageType::Inner) {
+                break;
+            }
+            node::inner_decode(&g, &mut pivots)
+                .ok_or_else(|| self.corrupt(page_no, "malformed inner page"))?;
+            let Some(&first) = pivots.children().first() else {
+                break;
+            };
+            pages = pages.saturating_mul(pivots.children().len() as u64);
+            if self.pool.ring_for(pages) {
+                return Ok(true);
+            }
+            page_no = first;
+        }
+        Ok(self.pool.ring_for(pages))
+    }
+
     /// Looks `key` up in `tree`. On a hit, the value replaces the contents
     /// of `out` and the result is `true`.
     ///

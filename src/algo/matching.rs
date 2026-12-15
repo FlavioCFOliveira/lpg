@@ -613,11 +613,24 @@ pub(crate) fn greedy_colors(s: &Simple, order: &[usize]) -> Vec<usize> {
     colors
 }
 
-/// The node order of NetworkX strategy `name` (module documentation).
-pub(crate) fn strategy_order(s: &Simple, name: &str, seed: u64) -> Option<Vec<usize>> {
+/// The node order of NetworkX strategy `name` (module documentation);
+/// `Ok(None)` for an unknown name. `tick` is the statement's amortised
+/// status check, called per node examined by the quadratic strategies
+/// (`independent_set`, `saturation_largest_first`) in each of their
+/// selections, so a time limit stops them (rmp #223).
+///
+/// # Errors
+///
+/// `tick`'s error (25N14).
+pub(crate) fn strategy_order(
+    s: &Simple,
+    name: &str,
+    seed: u64,
+    tick: &mut dyn FnMut() -> Result<(), Error>,
+) -> Result<Option<Vec<usize>>, Error> {
     let n = s.len();
     let degree = |v: usize| s.of(v).len();
-    Some(match name {
+    Ok(Some(match name {
         "largest_first" => {
             let mut o: Vec<usize> = (0..n).collect();
             o.sort_by_key(|v| (std::cmp::Reverse(degree(*v)), *v));
@@ -672,12 +685,18 @@ pub(crate) fn strategy_order(s: &Simple, name: &str, seed: u64) -> Option<Vec<us
                 let mut left = remaining.clone();
                 let mut set = Vec::new();
                 while !left.is_empty() {
-                    let v = *left
-                        .iter()
-                        .min_by_key(|v| {
-                            (s.of(**v).iter().filter(|w| left.contains(w)).count(), **v)
-                        })
-                        .expect("a node");
+                    // The first node of the smallest key, as `min_by_key`.
+                    let mut best: Option<((usize, usize), usize)> = None;
+                    for &v in &left {
+                        tick()?;
+                        let key = (s.of(v).iter().filter(|w| left.contains(w)).count(), v);
+                        if best.is_none_or(|(b, _)| key < b) {
+                            best = Some((key, v));
+                        }
+                    }
+                    let Some((_, v)) = best else {
+                        break;
+                    };
                     set.push(v);
                     left.remove(&v);
                     for w in s.of(v) {
@@ -749,12 +768,19 @@ pub(crate) fn strategy_order(s: &Simple, name: &str, seed: u64) -> Option<Vec<us
                     if colors[v] != NONE {
                         continue;
                     }
+                    // Per node examined: each reads two adjacency rows of
+                    // the simple graph, so a tick per selection left
+                    // 1 024 × n row reads between two checks (a test
+                    // stopped 96 s late, rmp #223).
+                    tick()?;
                     let key = (distinct[v].len(), degree(v));
                     if best.is_none_or(|b| key > (distinct[b].len(), degree(b))) {
                         best = Some(v);
                     }
                 }
-                let v = best.expect("a node");
+                let Some(v) = best else {
+                    break;
+                };
                 let mut c = 0;
                 while s.of(v).iter().any(|w| colors[w] == c) {
                     c += 1;
@@ -767,8 +793,8 @@ pub(crate) fn strategy_order(s: &Simple, name: &str, seed: u64) -> Option<Vec<us
             }
             out
         }
-        _ => return None,
-    })
+        _ => return Ok(None),
+    }))
 }
 
 fn run_greedy_coloring(r: &mut Run<'_, '_>) -> Result<Output, Error> {
@@ -820,7 +846,8 @@ fn greedy_coloring<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
         r.mem
             .grow(n * size_of::<std::collections::BTreeSet<usize>>() + s.entries() * 64)?;
     }
-    let order = strategy_order(&s, &strategy, r.cfg.seed())
+    let st = &mut *r.mem.st;
+    let order = strategy_order(&s, &strategy, r.cfg.seed(), &mut || st.tick())?
         .ok_or_else(|| invalid(&format!("unknown strategy: {strategy}")))?;
     trace!("order", "{order:?}");
     let colors = greedy_colors(&s, &order);

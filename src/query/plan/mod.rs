@@ -53,6 +53,7 @@ use std::collections::BTreeSet;
 use super::aggregate::AggKind;
 use super::bound::{
     CatalogOp, InsertPattern, PEdge, Part, Pattern, Project, Query, RemoveItem, Selector, SetItem,
+    StatementKind,
 };
 use super::expr::{CmpOp, Expr, Slot};
 use crate::catalog::stats::StatKey;
@@ -218,6 +219,9 @@ pub(crate) struct Plan {
     pub(crate) width: usize,
     /// The names of the slots, for plan descriptions.
     pub(crate) names: Vec<Box<str>>,
+    /// Per subplan: whether a value query may run once per execution and
+    /// its value be reused for every row ([`uncorrelated`], rmp #227).
+    pub(crate) once: Vec<bool>,
 }
 
 /// Selectivity of an equality (TS-20).
@@ -1365,9 +1369,156 @@ pub(crate) fn plan_with_deps(
             subs,
             width: q.slots.len(),
             names: q.slots.iter().map(|s| s.name.clone()).collect(),
+            once: (0..q.subqueries.len())
+                .map(|i| uncorrelated(q, i))
+                .collect(),
         },
         deps,
     ))
+}
+
+/// Whether subquery `i` of `q` has the same value for every row of one
+/// execution, so that a value query runs it once and reuses its value
+/// (rmp #227): the statement only reads, so no row's write can change
+/// what a later evaluation reads; the subquery reads no slot it does not
+/// bind itself, nested subqueries included, so the argument row does not
+/// matter; it calls no function that is not deterministic, writes
+/// nothing and calls no procedure. PostgreSQL makes an `EXPR_SUBLINK`
+/// subplan without parameters from the outer query an initplan, run at
+/// most once per execution and only when its value is first needed (R-PG
+/// @ `e4c395d` `src/backend/optimizer/plan/subselect.c:421-433`,
+/// `src/backend/executor/nodeSubplan.c:1095-1138` `ExecSetParamPlan`);
+/// it also keeps a subquery with volatile functions out of such sharing
+/// (`subselect.c:968`, `contain_volatile_functions`).
+fn uncorrelated(q: &Query, i: usize) -> bool {
+    q.kind == StatementKind::Read && free_slots(q, i, 0).is_some_and(|f| f.is_empty())
+}
+
+/// The slots subquery `i` reads before binding them itself (its argument
+/// row's), those of its nested subqueries included; `None` when it
+/// writes, calls a procedure or a function that is not deterministic, or
+/// nests deeper than the statement has subqueries. A read counts as bound
+/// only when a part before it, or for a pattern its own part, binds the
+/// slot ([`sub_declares`] over that prefix), so a projection that returns
+/// an outer slot unchanged reads it.
+fn free_slots(q: &Query, i: usize, depth: usize) -> Option<Vec<Slot>> {
+    /// The slots and subqueries a part's expressions read; `late` reads
+    /// see the part's own bindings.
+    #[derive(Default)]
+    struct Reads {
+        slots: Vec<(Slot, bool)>,
+        subs: Vec<(usize, bool)>,
+        pure: bool,
+    }
+    impl Reads {
+        fn expr(&mut self, e: &Expr, late: bool) {
+            e.walk(&mut |x| match x {
+                Expr::Slot(s) => self.slots.push((*s, late)),
+                Expr::Exists(j) | Expr::ValueQuery(j, _) => self.subs.push((*j, late)),
+                Expr::Call(f, _) if !super::functions::row(*f).deterministic => {
+                    self.pure = false;
+                }
+                _ => {}
+            });
+        }
+        fn pattern(&mut self, p: &Pattern) {
+            for n in &p.nodes {
+                if n.bound {
+                    self.slots.push((n.slot, true));
+                }
+            }
+            for e in &p.edges {
+                if e.bound {
+                    self.slots.push((e.slot, true));
+                }
+                if let Some(r) = &e.rep {
+                    self.pattern(&r.body);
+                }
+            }
+            for x in p.predicates.iter().chain(&p.post) {
+                self.expr(x, true);
+            }
+            for (_, parts) in &p.paths {
+                for s in parts {
+                    self.slots.push((*s, true));
+                }
+            }
+            for sp in &p.searches {
+                self.pattern(&sp.pattern);
+                match &sp.selector {
+                    Selector::Any(x) | Selector::Shortest(x) | Selector::ShortestGroups(x) => {
+                        self.expr(x, true);
+                    }
+                    Selector::AllShortest | Selector::AnyShortest => {}
+                }
+                self.slots.push((sp.ends.0, true));
+                self.slots.push((sp.ends.1, true));
+            }
+        }
+    }
+    if depth > q.subqueries.len() {
+        return None;
+    }
+    let parts = q.subqueries.get(i)?;
+    let mut free = Vec::new();
+    for (at, part) in parts.iter().enumerate() {
+        let mut r = Reads {
+            pure: true,
+            ..Reads::default()
+        };
+        match part {
+            Part::Match { pattern, .. } => r.pattern(pattern),
+            Part::Filter(x) => r.expr(x, false),
+            Part::Project(pr) => {
+                for (_, x) in &pr.items {
+                    r.expr(x, false);
+                }
+                for a in &pr.aggregates {
+                    r.expr(&a.3, false);
+                }
+                for (_, x) in &pr.post {
+                    r.expr(x, true);
+                }
+                if let Some(h) = &pr.having {
+                    r.expr(h, true);
+                }
+            }
+            Part::Sort(keys) => {
+                for (x, _) in keys {
+                    r.expr(x, false);
+                }
+            }
+            Part::For { source, .. } => r.expr(source, false),
+            Part::Page { offset, limit } => {
+                for x in offset.iter().chain(limit) {
+                    r.expr(x, false);
+                }
+            }
+            Part::Insert { .. }
+            | Part::Set { .. }
+            | Part::Remove { .. }
+            | Part::Delete { .. }
+            | Part::Call { .. } => return None,
+        }
+        if !r.pure {
+            return None;
+        }
+        let bound =
+            |s: Slot, late: bool| sub_declares(if late { &parts[..=at] } else { &parts[..at] }, s);
+        for (s, late) in r.slots {
+            if !bound(s, late) && !free.contains(&s) {
+                free.push(s);
+            }
+        }
+        for (j, late) in r.subs {
+            for s in free_slots(q, j, depth + 1)? {
+                if !bound(s, late) && !free.contains(&s) {
+                    free.push(s);
+                }
+            }
+        }
+    }
+    Some(free)
 }
 
 /// Whether the subtree `n` writes: an `INSERT`, `SET`, `REMOVE` or `DELETE`, or a
@@ -1427,6 +1578,7 @@ pub(crate) fn plan_catalog(ops: &[CatalogOp]) -> Plan {
         subs: Vec::new(),
         width: 0,
         names: Vec::new(),
+        once: Vec::new(),
     }
 }
 

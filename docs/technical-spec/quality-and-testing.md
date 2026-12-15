@@ -287,6 +287,7 @@ related:
         | OS-cache hit ratio | 1 − `read_bytes` / `rchar` over the task's interval. `rchar` counts bytes passed to `read` and `pread` "unaffected by whether or not actual physical disk IO was required"; `read_bytes` counts bytes "fetched from the storage layer" (Linux `Documentation/filesystems/proc.rst` § 3.3) |
         | Evictions per fault; dirty flushes per eviction | `page_cache.evictions` / `page_cache.page_faults`; `page_cache.flushes` / `page_cache.evictions` |
         | Unused-eviction share | `page_cache.evicted_unused` / `page_cache.evictions` (Invalidation signal, below) |
+        | Ring reuses | `page_cache.ring_reuses`: ring slots a bulk read reused, shown apart and read by no verdict, since they are not evictions (rmp #229) |
         | Same-statement re-read share | `page_cache.rereads_same_statement` / `page_cache.hits` |
         | File residency before and after | `fincore` (util-linux, no root) on every database file, with explicit `--output` columns, `--bytes` and `--json`, as its manual advises for stable output (util-linux 2.41.3) |
 

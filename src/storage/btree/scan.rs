@@ -74,7 +74,7 @@ pub(crate) struct LeafScan {
     leaves: u32,
     /// Registrations taken (tests of the re-registration).
     registrations: u64,
-    /// The ring of a bulk read ([`LeafScan::bulk`]).
+    /// The ring of a bulk read ([`LeafScan::bulk_with`]).
     ring: Option<Ring>,
 }
 
@@ -157,9 +157,20 @@ impl LeafScan {
     /// Makes the scan a bulk read: it reads every page through a ring of
     /// the buffer pool (TS-08 Ring, [`crate::storage::pool::Pool::fetch_in`]),
     /// so a scan larger than the pool does not evict the pages others use.
-    pub(crate) fn bulk(mut self) -> LeafScan {
-        self.ring = Some(Ring::default());
+    /// The ring continues `ring`, the ring of an earlier part of the same
+    /// read (rmp #229): a whole-tree read is a cursor per
+    /// chunk of 4 096 entries, about 20 pages, and a parallel scan a
+    /// range of a few chunks, so a ring made per part never filled its 32
+    /// frames and was never reused.
+    pub(crate) fn bulk_with(mut self, ring: Option<Ring>) -> LeafScan {
+        self.ring = Some(ring.unwrap_or_default());
         self
+    }
+
+    /// The scan's ring, for the next part of the same read
+    /// ([`LeafScan::bulk_with`]).
+    pub(crate) fn take_ring(&mut self) -> Option<Ring> {
+        self.ring.take()
     }
 
     /// The next entry that `pick` takes, as `(key, value, stamps)`, or
@@ -370,6 +381,12 @@ impl<'s, 'e> Scan<'s, 'e> {
         pick: &mut impl FnMut(&[u8], Stamps) -> Pick,
     ) -> Result<Option<Entry<'_>>> {
         self.scan.next(self.store, pick)
+    }
+
+    /// The scan's ring, for the next part of the same read
+    /// ([`LeafScan::bulk_with`]).
+    pub(crate) fn take_ring(&mut self) -> Option<Ring> {
+        self.scan.take_ring()
     }
 }
 

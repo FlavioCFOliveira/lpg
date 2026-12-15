@@ -97,8 +97,14 @@ pub mod names {
         pub const HITS: &str = "page_cache.hits";
         /// Counter: page requests that read the page from storage.
         pub const PAGE_FAULTS: &str = "page_cache.page_faults";
-        /// Counter: frames evicted.
+        /// Counter: frames evicted, a bulk read's reuse of its own ring
+        /// frames left out ([`RING_REUSES`]).
         pub const EVICTIONS: &str = "page_cache.evictions";
+        /// Counter: frames of a bulk read's ring reused for its next page
+        /// (TS-08 Ring), counted apart from [`EVICTIONS`] as PostgreSQL's
+        /// `pg_stat_io` counts `reuses` apart from `evictions` (rmp #229).
+        /// lpg name.
+        pub const RING_REUSES: &str = "page_cache.ring_reuses";
         /// Counter: frames evicted whose page served no hit (no request
         /// counted in [`HITS`]) of a statement other than the one that
         /// loaded it: pages read by one statement only, such as by a scan
@@ -274,6 +280,7 @@ mod tests {
             cache::EVICTIONS,
             cache::EVICTED_UNUSED,
             cache::EVICTED_REUSED,
+            cache::RING_REUSES,
             cache::REREADS_SAME_STATEMENT,
             cache::FLUSHES,
             cache::ACCOUNTED_BYTES,

@@ -474,6 +474,9 @@ pub(crate) fn successive_shortest_paths(
         if !updated {
             break;
         }
+        // One check per pass over the arcs (rmp #223): the passes are
+        // O(V·E) together.
+        r.mem.check_now()?;
         trace!("potential", "{i} {pot:?}");
         if i == total {
             return Err(Error::new(
@@ -526,6 +529,10 @@ pub(crate) fn successive_shortest_paths(
         #[cfg(test)]
         let mut path = vec![t];
         while v != s {
+            // The walk's status check (rmp #223): on the kgs 2000-prefix
+            // `via` held a cycle and this walk never reached `s`
+            // (FINDING on #223); the check bounds it by the time limit.
+            r.mem.st.tick()?;
             let a = via[v];
             bottleneck = bottleneck.min(net.res[a]);
             v = net.tail(a);

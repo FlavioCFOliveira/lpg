@@ -44,6 +44,28 @@
 //!   array being written and one per `ids` reader. The in-memory builder
 //!   of commit `57c9f23` is kept, under test only, as the oracle every
 //!   disk array must equal ([`ram`]).
+//! * **Label path** (rmp #228). When the projection names node labels
+//!   whose nodes the statistics count at most 1/(3 × `concurrency`) of
+//!   the graph's nodes (`LABEL_PATH_SHARE`, measured: the label path runs
+//!   on one thread, the whole-tree scans on the workers) and the graph has an ONLINE node label lookup
+//!   index (a new graph has one, TS-18), the node identifiers come from
+//!   that index ([`crate::tx::Transaction::index_scan_chunk`], as the
+//!   query's `NodeByLabelScan`), each node's record is read by key and
+//!   filtered as the scan filters it, and the adjacency is read per kept
+//!   node, by its key prefix or, with `relationshipTypes`, by one prefix
+//!   per direction and type; with edge properties each projected edge's
+//!   record is read by key. The ranges come in key order, so the build
+//!   sees the entries of the whole-tree scans less those it would drop,
+//!   in the same order, and the arrays are the same. The read set holds
+//!   the index range and the keys and prefixes read instead of the whole
+//!   trees, as a query's label scan and expansions record them. The
+//!   choice by share follows PostgreSQL's planner, which takes an index
+//!   scan over a sequential scan when few rows qualify, a random page
+//!   costing 4 sequential ones by default (R-PG @ `e4c395d`
+//!   `src/include/optimizer/cost.h:24-25`,
+//!   `src/backend/optimizer/path/costsize.c:272, 547` `cost_seqscan`,
+//!   `cost_index`). Neo4j GDS loads label-filtered graphs from its label
+//!   index (orientation only, GPL).
 //! * **Workers** (rmp #219). With a `concurrency` above 1, the three tree
 //!   scans run on that many threads as parallel snapshot scans
 //!   ([`par_scan`], [`crate::tx::parscan`]) when the transaction has not
@@ -142,10 +164,12 @@ use petgraph::visit::{
 
 use super::mem::Mem;
 use crate::catalog::TokenKind;
+use crate::catalog::stats::StatKey;
 use crate::error::Error;
+use crate::index::{Entity, SchemaKind};
 use crate::query::exec::Workspace;
 use crate::storage::engine::Core;
-use crate::storage::graph::{Graph, IN, OUT, decode_adj, decode_edge, element_of};
+use crate::storage::graph::{Graph, IN, OUT, decode_adj, decode_edge, element_key, element_of};
 use crate::storage::sort::{Records, Sorted};
 #[cfg(test)]
 use crate::storage::spill::SpillDir;
@@ -160,6 +184,7 @@ use crate::types::record;
 // A scan chunk: one buffer per chunk, not two allocations per entry (rmp
 // #219 profile: the copies were 12 % of the statement's thread on Portal
 // co-award).
+use crate::tx::cursor::ScanMode;
 use crate::tx::parscan::{Chunk, ScanFail};
 
 #[cfg(test)]
@@ -428,6 +453,19 @@ fn read_chunk(
     lo: &[u8],
     chunk: &mut Chunk,
 ) -> Result<Option<Vec<u8>>, Error> {
+    read_range(mem, ScanMode::Bulk, tree, lo, None, chunk)
+}
+
+/// [`read_chunk`] of the keys from `lo` below `hi`, through a cursor of
+/// `mode`.
+fn read_range(
+    mem: &mut Mem<'_>,
+    mode: ScanMode,
+    tree: crate::storage::btree::Tree,
+    lo: &[u8],
+    hi: Option<&[u8]>,
+    chunk: &mut Chunk,
+) -> Result<Option<Vec<u8>>, Error> {
     mem.check_now()?;
     chunk.buf.clear();
     chunk.ends.clear();
@@ -436,13 +474,9 @@ fn read_chunk(
         chunk.ends.reserve_exact(SCAN_CHUNK);
     }
     let mut full = false;
-    let next = mem.tx.scan_chunk_in(
-        crate::tx::cursor::ScanMode::Bulk,
-        tree,
-        lo,
-        None,
-        SCAN_CHUNK,
-        |k, v| {
+    let next = mem
+        .tx
+        .scan_chunk_in(mode, tree, lo, hi, SCAN_CHUNK, |k, v| {
             let need = k.len() + v.len();
             if chunk.buf.capacity() - chunk.buf.len() < need {
                 chunk.buf.reserve_exact(need);
@@ -453,8 +487,7 @@ fn read_chunk(
             chunk.ends.push((kend, chunk.buf.len()));
             full = chunk.buf.len() >= SCAN_BYTES;
             !full
-        },
-    )?;
+        })?;
     if full {
         let (&(kend, _), at) = (chunk.ends.last().expect("an entry"), chunk.ends.len());
         let start = if at > 1 { chunk.ends[at - 2].1 } else { 0 };
@@ -924,8 +957,18 @@ pub(crate) fn build(
         }
         Ok(Some(r))
     };
-    let node_workers = if decode { workers } else { 1 };
-    scan_map(mem, g.nodes, node_workers, row, |r| {
+    // The label path (rmp #228): the node identifiers of the label
+    // lookup index, then each node's record and adjacency by key.
+    let by_label = match &labels {
+        Some(want) => label_index(mem, g, want, workers)?,
+        None => None,
+    };
+    #[cfg(test)]
+    LABEL_PATH.with(|c| c.set(by_label.is_some()));
+    // The nodes the label path keeps, in identifier order: its adjacency
+    // ranges.
+    let mut kept: Vec<u64> = Vec::new();
+    let mut put = |r: Option<NodeRow>| -> Result<(), Error> {
         let Some(r) = r else {
             return Ok(());
         };
@@ -952,7 +995,32 @@ pub(crate) fn build(
             }
         }
         Ok(ids.push(r.id)?)
-    })?;
+    };
+    match (&by_label, &labels) {
+        (Some(index), Some(want)) => {
+            kept = label_ids(mem, g, *index, want)?;
+            let mut at = 0;
+            for i in 0..kept.len() {
+                mem.st.tick()?;
+                let id = kept[i];
+                let key = element_key(id);
+                let Some(v) = mem.tx.get(g.nodes, &key)? else {
+                    continue;
+                };
+                let r = row(&key, &v)?;
+                if r.is_some() {
+                    kept[at] = id;
+                    at += 1;
+                }
+                put(r)?;
+            }
+            kept.truncate(at);
+        }
+        _ => {
+            let node_workers = if decode { workers } else { 1 };
+            scan_map(mem, g.nodes, node_workers, row, &mut put)?;
+        }
+    }
     if spec.node_labels {
         label_row.push(label_col.len())?;
     }
@@ -984,7 +1052,7 @@ pub(crate) fn build(
     let mut seq = 0u64;
     {
         let mut nodes = Resolve::new(&ids);
-        scan_on(mem, g.adj, workers, |mem, k, _| {
+        let mut entry = |mem: &mut Mem<'_>, k: &[u8]| -> Result<(), Error> {
             let a = decode_adj(k).ok_or_else(|| corrupt("a malformed adjacency key"))?;
             if types.as_ref().is_some_and(|t| !t.contains(&a.ty)) {
                 return Ok(());
@@ -1003,8 +1071,40 @@ pub(crate) fn build(
             value[17..].copy_from_slice(&a.ty.to_le_bytes());
             seq += 1;
             by_nbr.push(mem, &key, &value)
-        })?;
+        };
+        if by_label.is_some() {
+            // Each kept node's entries, by direction and type when the
+            // projection names types: ranges in key order, so the
+            // entries come in the order of the whole-tree scan, less the
+            // entries it would drop.
+            let mut chunk = Chunk::default();
+            for &u in &kept {
+                for (lo, hi) in adj_ranges(u, types.as_ref()) {
+                    let mut from = lo;
+                    loop {
+                        let next = read_range(
+                            mem,
+                            ScanMode::Normal,
+                            g.adj,
+                            &from,
+                            hi.as_deref(),
+                            &mut chunk,
+                        )?;
+                        for (k, _) in chunk.entries() {
+                            entry(mem, k)?;
+                        }
+                        match next {
+                            Some(k) => from = k,
+                            None => break,
+                        }
+                    }
+                }
+            }
+        } else {
+            scan_on(mem, g.adj, workers, |mem, k, _| entry(mem, k))?;
+        }
     }
+    drop(kept);
 
     // The dense neighbour, by a merge with `ids`; then sorted by
     // direction and sequence number. A record: key `dir ‖ seq`, value
@@ -1151,8 +1251,31 @@ pub(crate) fn build(
         };
         let nan = vec![f64::NAN; k];
         let mut pending = next_pair(&mut sorted)?;
-        if k > 0 {
-            let mut props = vec![f64::NAN; k];
+        let mut props = vec![f64::NAN; k];
+        let edge_props = |v: &[u8], props: &mut [f64]| -> Result<(), Error> {
+            let e = decode_edge(v).ok_or_else(|| corrupt("a malformed edge record"))?;
+            for (x, key) in props.iter_mut().zip(&edge_keys) {
+                *x = number(
+                    key.and_then(|key| e.props.iter().find(|(p, _)| *p == key).map(|(_, x)| x)),
+                );
+            }
+            Ok(())
+        };
+        if k > 0 && by_label.is_some() {
+            // The label path reads each projected edge's record by key,
+            // in identifier order, as the edge-tree scan meets them.
+            while let Some(p) = pending {
+                mem.st.tick()?;
+                match mem.tx.get(g.edges, &element_key(p.0))? {
+                    Some(v) => {
+                        edge_props(&v, &mut props)?;
+                        emit(mem, p, &props)?;
+                    }
+                    None => emit(mem, p, &nan)?,
+                }
+                pending = next_pair(&mut sorted)?;
+            }
+        } else if k > 0 {
             scan_on(mem, g.edges, workers, |mem, key, v| {
                 let id = element_of(key).ok_or_else(|| corrupt("a malformed edge key"))?;
                 while let Some(p) = pending
@@ -1164,12 +1287,7 @@ pub(crate) fn build(
                 if let Some(p) = pending
                     && p.0 == id
                 {
-                    let e = decode_edge(v).ok_or_else(|| corrupt("a malformed edge record"))?;
-                    for (x, key) in props.iter_mut().zip(&edge_keys) {
-                        *x = number(key.and_then(|key| {
-                            e.props.iter().find(|(p, _)| *p == key).map(|(_, x)| x)
-                        }));
-                    }
+                    edge_props(v, &mut props)?;
                     emit(mem, p, &props)?;
                     pending = next_pair(&mut sorted)?;
                 }
@@ -1255,6 +1373,152 @@ pub(crate) fn build(
     } else {
         Any::Large(parts.into_projection())
     })
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Whether the last build on this thread took the label path (tests).
+    pub(crate) static LABEL_PATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A projection reads its nodes through the label lookup index when the
+/// labels it selects hold at most 1/(this × workers) of the graph's nodes
+/// (rmp #228; module documentation, Label path). The label path reads on
+/// one thread, the scans on the workers: on Portal BASE co-award (the
+/// `Awardee` nodes) the label path took 205-217 ms at every
+/// `concurrency`, the parallel scans 650 / 178 / 140 / 116 ms at 1 / 4 / 8
+/// / 16 workers (rmp #219 and #228 FINDINGs), so the label path pays below
+/// a share of about 1/(3 × workers) of that graph's nodes.
+const LABEL_PATH_SHARE: u64 = 3;
+
+/// The node label lookup index the build reads `want`'s nodes through
+/// (module documentation, Label path): an ONLINE node lookup index of
+/// `g`, when the statistics give `want` at most 1/([`LABEL_PATH_SHARE`] ×
+/// `workers`) of the node count (the sum of the label counts); `None` for
+/// the scans of the whole trees.
+///
+/// # Errors
+///
+/// Storage errors reading the index definitions.
+fn label_index(
+    mem: &mut Mem<'_>,
+    g: &Graph,
+    want: &BTreeSet<u64>,
+    workers: usize,
+) -> Result<Option<u64>, Error> {
+    if want.is_empty() {
+        return Ok(None);
+    }
+    let (selected, total) = {
+        let stats = mem.tx.engine().core().catalog.stats();
+        let mut selected = 0u64;
+        let mut total = 0u64;
+        for (k, c) in stats.counts() {
+            if let StatKey::Nodes { graph, label } = k
+                && *graph == g.id
+            {
+                total = total.saturating_add(*c);
+                if want.contains(label) {
+                    selected = selected.saturating_add(*c);
+                }
+            }
+        }
+        (selected, total)
+    };
+    if selected
+        .saturating_mul(LABEL_PATH_SHARE)
+        .saturating_mul(workers as u64)
+        > total
+    {
+        return Ok(None);
+    }
+    Ok(mem
+        .tx
+        .schema_defs(g.id)?
+        .into_iter()
+        .find(|d| {
+            d.kind == SchemaKind::Lookup
+                && d.entity == Entity::Node
+                && d.state == crate::index::State::Online
+        })
+        .map(|d| d.id))
+}
+
+/// The identifiers of the nodes with a label of `want`, through the node
+/// lookup index `index`, sorted and once each; the vector is charged to
+/// the run as it grows.
+///
+/// # Errors
+///
+/// 51N72 or 51N73 for the vector; storage errors.
+fn label_ids(
+    mem: &mut Mem<'_>,
+    g: &Graph,
+    index: u64,
+    want: &BTreeSet<u64>,
+) -> Result<Vec<u64>, Error> {
+    let mut out: Vec<u64> = Vec::new();
+    let mut own = None;
+    for &label in want {
+        let lo = label.to_be_bytes().to_vec();
+        let hi = label.checked_add(1).map(|l| l.to_be_bytes().to_vec());
+        let mut from = lo;
+        loop {
+            mem.check_now()?;
+            let (ids, next) =
+                mem.tx
+                    .index_scan_chunk(g, index, &from, hi.as_deref(), SCAN_CHUNK, &mut own)?;
+            mem.grow(ids.len() * size_of::<u64>())?;
+            out.extend(ids);
+            match next {
+                Some(k) => from = k,
+                None => break,
+            }
+        }
+    }
+    if want.len() > 1 {
+        out.sort_unstable();
+        out.dedup();
+    }
+    Ok(out)
+}
+
+/// The adjacency key ranges of node `u`, `[lo, hi)`: its whole prefix, or
+/// one per direction and type of `types`, in key order (`adj_key`: node,
+/// direction, type, neighbour, edge).
+fn adj_ranges(u: u64, types: Option<&BTreeSet<u64>>) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    let node = u.to_be_bytes();
+    match types {
+        None => vec![(
+            node.to_vec(),
+            u.checked_add(1).map(|x| x.to_be_bytes().to_vec()),
+        )],
+        Some(ts) => {
+            let mut out = Vec::with_capacity(2 * ts.len());
+            for dir in [OUT, IN] {
+                for &t in ts {
+                    let mut lo = node.to_vec();
+                    lo.push(dir);
+                    lo.extend_from_slice(&t.to_be_bytes());
+                    let hi = match t.checked_add(1) {
+                        Some(t1) => {
+                            let mut h = node.to_vec();
+                            h.push(dir);
+                            h.extend_from_slice(&t1.to_be_bytes());
+                            h
+                        }
+                        None => {
+                            let mut h = node.to_vec();
+                            h.push(dir + 1);
+                            h
+                        }
+                    };
+                    out.push((lo, Some(hi)));
+                }
+            }
+            out
+        }
+    }
 }
 
 /// The arrays of a projection before their index type is chosen.
@@ -1474,6 +1738,22 @@ pub(crate) struct Adj<'a, I> {
 }
 
 impl<I: IndexType> Adj<'_, I> {
+    /// Passes over the first `k` entries without reading them; on a new
+    /// iterator only (nothing buffered yet).
+    fn skip_first(&mut self, k: usize) {
+        debug_assert!(self.side.at == self.side.len);
+        let k = k as u64;
+        let left = self.side.end - self.side.pos;
+        if k <= left {
+            self.side.pos += k;
+            return;
+        }
+        self.side.pos = self.side.end;
+        if let Some((_, pos, end)) = &mut self.second {
+            *pos = (*pos + (k - left)).min(*end);
+        }
+    }
+
     fn next_entry(&mut self) -> Option<(I, usize, f64)> {
         loop {
             if let Some(e) = self.side.next_entry() {
@@ -1746,6 +2026,15 @@ impl<I: IndexType> DiskProjection<I> {
     /// The outgoing edges of `v` in the run's orientation.
     pub(crate) fn out(&self, v: usize) -> Adj<'_, I> {
         self.adj(v, true, false)
+    }
+
+    /// The outgoing edges of `v` after its first `k`, in the order of
+    /// [`DiskProjection::out`]: a depth-first search resumes a node's
+    /// edges with it, reading none of the first `k` (rmp #222).
+    pub(crate) fn out_from(&self, v: usize, k: usize) -> Adj<'_, I> {
+        let mut a = self.out(v);
+        a.skip_first(k);
+        a
     }
 
     /// The incoming edges of `v` in the run's orientation.

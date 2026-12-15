@@ -1507,3 +1507,53 @@ lpg_test! {
         assert_eq!(commits, 80);
     }
 }
+
+/// rmp #229 AC 3: a bulk read takes a ring only for a tree larger than a
+/// quarter of the pool's slots (PostgreSQL `initscan`'s `NBuffers / 4`):
+/// at a 16 MiB cap (2 048 slots), a tree of a few dozen leaves is read
+/// through the pool and one of about 2 000 leaves through a ring; the
+/// trees sit well on each side of the threshold.
+#[test]
+fn a_bulk_read_takes_a_ring_only_above_a_quarter_of_the_pool() {
+    let dir = test_dirs().remove(0);
+    let e = engine(dir.path(), 16 << 20);
+    let s = e.store();
+    let value = vec![7u8; 300];
+    let fill = |tree: Tree, n: u64| {
+        for chunk in (0..n).collect::<Vec<_>>().chunks(1000) {
+            let keys: Vec<[u8; 8]> = chunk.iter().map(|i| i.to_be_bytes()).collect();
+            let writes: Vec<Write<'_>> = keys
+                .iter()
+                .map(|k| Write {
+                    tree,
+                    key: k,
+                    value: Some(&value),
+                    stamp: 0,
+                })
+                .collect();
+            s.apply(&writes).unwrap();
+        }
+    };
+    let small = s.create_tree().unwrap();
+    fill(small, 1_000);
+    let large = s.create_tree().unwrap();
+    fill(large, 50_000);
+    let (small, large) = (
+        s.tree(small.id()).unwrap().unwrap(),
+        s.tree(large.id()).unwrap().unwrap(),
+    );
+    let r = assert_check_ok(&s);
+    let leaves = |t: Tree| tree_stats(&r, t.id()).leaves;
+    let quarter = e.pool().slots() / 4;
+    println!(
+        "leaves: small {}, large {}; a quarter of the pool {quarter}",
+        leaves(small),
+        leaves(large)
+    );
+    assert!(leaves(small) < quarter && leaves(large) > quarter);
+    assert!(
+        !s.bulk_ring(small).unwrap(),
+        "the small tree through the pool"
+    );
+    assert!(s.bulk_ring(large).unwrap(), "the large tree through a ring");
+}

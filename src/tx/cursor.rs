@@ -42,7 +42,8 @@ pub(crate) enum ScanMode {
     Normal,
     /// A whole-tree read (integrity counts, exports, projections): its
     /// pages go through a ring of the buffer pool (TS-08 Ring,
-    /// [`LeafScan::bulk`]).
+    /// [`LeafScan::bulk_with`]) when the tree is larger than a quarter of the
+    /// pool, else through the pool (rmp #229).
     Bulk,
 }
 
@@ -130,14 +131,27 @@ impl Transaction {
         for v in [&mut b.key, &mut b.value, &mut b.ck, &mut b.cv, &mut b.bound] {
             v.clear();
         }
+        // A bulk read takes a ring only for a tree larger than a quarter
+        // of the pool (rmp #229, `Store::bulk_ring`).
+        let ring = match mode {
+            ScanMode::Bulk if committed => match self.engine().store().bulk_ring(tree) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.cursor_bufs.push(b);
+                    return Err(self.abort_with(e));
+                }
+            },
+            _ => false,
+        };
         let scan_bufs = std::mem::take(&mut b.scan);
         Ok(TxCursor {
             tree,
             scan: committed.then(|| {
                 let scan = LeafScan::with_bufs(tree, &lo[..common], lo, scan_bufs);
-                match mode {
-                    ScanMode::Normal => scan,
-                    ScanMode::Bulk => scan.bulk(),
+                if ring {
+                    scan.bulk_with(self.bulk_ring.take())
+                } else {
+                    scan
                 }
             }),
             rule: SnapshotRule::new(self.snapshot, hi.as_deref()),
@@ -334,7 +348,10 @@ impl TxCursor<'_> {
                 return Err(tx.fail(e));
             }
         };
-        if end && let Some(s) = self.scan.take() {
+        if end && let Some(mut s) = self.scan.take() {
+            if let Some(r) = s.take_ring() {
+                self.tx.bulk_ring = Some(r);
+            }
             self.spare = Some(s.into_bufs());
         }
         self.peek = out;
@@ -434,6 +451,9 @@ impl TxCursor<'_> {
         if let Some(mut s) = self.scan.take() {
             s.release(&self.tx.engine.store());
             self.registrations += s.registrations();
+            if let Some(r) = s.take_ring() {
+                self.tx.bulk_ring = Some(r);
+            }
             self.spare = Some(s.into_bufs());
         }
     }

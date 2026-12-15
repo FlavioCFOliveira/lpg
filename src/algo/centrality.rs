@@ -58,7 +58,15 @@
 //!   every candidate reads the same cascades whatever the block or the
 //!   order of the traversal, so the result does not depend on
 //!   `concurrency`. GDS also partitions its simulations by index
-//!   (`ICLazyForwardTask.java`, studied).
+//!   (`ICLazyForwardTask.java`, studied). The generator's 32-byte seed is
+//!   expanded once per run and the generator built from it once per
+//!   cascade, and a coin whose word follows
+//!   the last one read, or lies at most [`COIN_SKIP`] words ahead, is read
+//!   by stepping the generator instead of repositioning it ([`Coins`]):
+//!   `set_word_pos` discards the 4-block buffer, so a coin per
+//!   repositioning cost a 256-byte keystream generation, and building the
+//!   generator per coin a `seed_from_u64` (22 % of CPU on SNB KNOWS, rmp
+//!   #226). The coins are the same words, so the results do not change.
 //! * 035 sampling (`samplingSize` below the node count): block *b* draws
 //!   one factor in `[1, Δ]` per node from its block generator; a node is
 //!   selected when the factor is at most its degree (GDS
@@ -92,6 +100,8 @@ use super::{Arg, ArgDefault, Entry, OutRows, Output, Run, SCORE, WriteKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::types::Value;
+use rand::SeedableRng;
+use rand::rngs::ChaCha8Rng;
 
 /// The write columns of a centrality (`algorithm-entries.md`
 /// CentralityWrite).
@@ -766,9 +776,53 @@ fn run_celf(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => celf(p, r))
 }
 
-/// Whether edge slot `slot` is live in cascade `j` (module
-/// documentation).
-fn live(seed: u64, j: u64, slot: usize, prob: f64) -> bool {
+/// Words a [`Coins`] reader steps over instead of repositioning: half
+/// the generator's buffer (`chacha20` 0.10.2 `src/rng.rs`: 4 blocks of
+/// 16 words), so a skip costs at most the buffer refill a repositioning
+/// would.
+const COIN_SKIP: u128 = 32;
+
+/// The edge coins of one cascade (module documentation): the coin of
+/// edge slot `e` is the word pair at position `2e` of the run's
+/// generator with the cascade's stream, read in increasing slot order
+/// where the slots allow it.
+struct Coins {
+    g: ChaCha8Rng,
+    /// The word position of the generator's next draw.
+    pos: u128,
+}
+
+impl Coins {
+    /// The coins of cascade `j` from `key`, the seed of the run's
+    /// generator `rng(randomSeed, 0)` (`get_seed`): the same keystream as
+    /// that generator with stream `j`.
+    fn new(key: [u8; 32], j: u64) -> Coins {
+        let mut g = ChaCha8Rng::from_seed(key);
+        g.set_stream(j);
+        Coins { g, pos: 0 }
+    }
+
+    /// Whether edge slot `slot` is live: its word pair below `prob`.
+    fn live(&mut self, slot: usize, prob: f64) -> bool {
+        let want = 2 * slot as u128;
+        if want < self.pos || want - self.pos > COIN_SKIP {
+            self.g.set_word_pos(want);
+        } else {
+            while self.pos < want {
+                self.g.next_u64();
+                self.pos += 2;
+            }
+        }
+        self.pos = want + 2;
+        let x = (self.g.next_u64() >> 11) as f64 * (1.0 / (1u64 << 53) as f64);
+        x < prob
+    }
+}
+
+/// Whether edge slot `slot` is live in cascade `j`: one generator per
+/// coin, the definition [`Coins`] must equal (tests).
+#[cfg(test)]
+pub(crate) fn live(seed: u64, j: u64, slot: usize, prob: f64) -> bool {
     let mut g = rng(seed, 0);
     g.set_stream(j);
     g.set_word_pos(2 * slot as u128);
@@ -776,11 +830,20 @@ fn live(seed: u64, j: u64, slot: usize, prob: f64) -> bool {
     x < prob
 }
 
+/// [`Coins::live`] for the tests: the coins of cascade `j` at `slots`, in
+/// that order, from one reader.
+#[cfg(test)]
+pub(crate) fn coins(seed: u64, j: u64, slots: &[usize], prob: f64) -> Vec<bool> {
+    let mut c = Coins::new(rng(seed, 0).get_seed(), j);
+    slots.iter().map(|s| c.live(*s, prob)).collect()
+}
+
 /// The cascades of one estimate: the seed set, the propagation
 /// probability, the generator seed and the number of cascades.
 struct Cascades {
     prob: f64,
-    seed: u64,
+    /// The seed of the run's generator, `rng(randomSeed, 0)`.
+    key: [u8; 32],
     count: u64,
 }
 
@@ -798,13 +861,14 @@ impl Cascades {
                     queue.push(*s);
                 }
             }
+            let mut coins = Coins::new(self.key, j);
             let mut head = 0;
             while head < queue.len() {
                 let u = queue[head];
                 head += 1;
                 for (w, slot) in p.out(u) {
                     let w = w.index();
-                    if !seen[w] && live(self.seed, j, slot, self.prob) {
+                    if !seen[w] && coins.live(slot, self.prob) {
                         seen[w] = true;
                         queue.push(w);
                     }
@@ -826,7 +890,7 @@ fn celf<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Err
         .min(n);
     let cascades = Cascades {
         prob: r.cfg.float("propagationProbability"),
-        seed: r.cfg.seed(),
+        key: rng(r.cfg.seed(), 0).get_seed(),
         count: r.cfg.int("monteCarloSimulations").cast_unsigned(),
     };
     r.sched

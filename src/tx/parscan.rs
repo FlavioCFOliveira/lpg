@@ -76,11 +76,20 @@ use crate::storage::btree::scan::{LeafScan, Scan, SnapshotRule};
 use crate::storage::counters::{self, Counts};
 use crate::storage::engine::Core;
 use crate::storage::error::{Error, Result};
+use crate::storage::pool::Ring;
 
-/// Ranges per worker the key space is cut into, when the tree's inner
-/// pages give that many: more ranges than workers even out ranges of
-/// unequal cost (a hub's adjacency).
-const RANGES_PER_WORKER: usize = 8;
+/// Ranges the key space is cut into, when the tree's inner pages give
+/// that many, whatever the number of workers (rmp #219 fix round). A
+/// range's channel holds one chunk, so the caller reads the range it
+/// delivers at the pace of the one worker reading it, the other workers
+/// holding at most a chunk queued and one filling: ranges must be a few
+/// chunks long for the reads to overlap. With 8 ranges per worker the
+/// Portal co-award adjacency tree gave ranges of about 30 chunks, and the
+/// projection took 491 / 468 / 395 ms at 4 / 8 / 16 workers; with 64 per
+/// worker 235 / 140 / 116 ms, with 256 per worker 178 / 143 / 133 ms
+/// (FINDING on rmp #219): 1 024 ranges is the measured best at 4 and 16
+/// workers and lies between the two equal results at 8.
+const RANGES: usize = 1024;
 
 /// Bytes of the range bounds: the element-identifier prefix of every key
 /// of the trees scanned (module documentation, Ranges).
@@ -201,6 +210,15 @@ impl Transaction {
                 return Err(self.fail(e));
             }
         }
+        // A ring only for a tree larger than a quarter of the pool (rmp
+        // #229, `Store::bulk_ring`).
+        let bulk = match bulk {
+            true => match self.engine.store().bulk_ring(tree) {
+                Ok(b) => b,
+                Err(e) => return Err(self.fail(e)),
+            },
+            false => false,
+        };
         Ok(Some(ParScan {
             core: self.engine.core_arc(),
             tree,
@@ -257,6 +275,7 @@ impl ParScan {
             for _ in 0..workers.min(ranges) {
                 s.spawn(|| {
                     let _st = counters::enter_statement(statement);
+                    let mut ring = None;
                     while !stop.load(Ordering::Relaxed) {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         if i >= ranges {
@@ -270,8 +289,16 @@ impl ParScan {
                             return;
                         };
                         let (lo, hi) = range(i);
-                        let ok =
-                            self.scan_range(lo, hi, chunk_entries, chunk_bytes, &free, &work, &tx);
+                        let ok = self.scan_range(
+                            lo,
+                            hi,
+                            chunk_entries,
+                            chunk_bytes,
+                            &free,
+                            &work,
+                            &tx,
+                            &mut ring,
+                        );
                         if !ok {
                             // The caller stopped, or this range failed.
                             stop.store(true, Ordering::Relaxed);
@@ -317,10 +344,10 @@ impl ParScan {
 
     /// The bounds of the ranges: 8-byte prefixes of the tree's separator
     /// keys (module documentation, Ranges), ascending and unique, at most
-    /// `RANGES_PER_WORKER × workers − 1` of them, evenly spaced among
+    /// `RANGES − 1` of them, evenly spaced among
     /// those the tree gives.
     fn bounds(&self, workers: usize) -> Result<Vec<Vec<u8>>> {
-        let want = RANGES_PER_WORKER * workers;
+        let want = RANGES;
         if workers <= 1 {
             return Ok(Vec::new());
         }
@@ -360,12 +387,15 @@ impl ParScan {
         free: &Mutex<Vec<Chunk>>,
         work: &(impl Fn(&Chunk) -> O + Sync),
         tx: &SyncSender<Msg<O>>,
+        ring: &mut Option<Ring>,
     ) -> bool {
         let store = self.core.store();
         let common = hi.map_or(0, |h| common_prefix(lo, h));
         let mut leaf = LeafScan::new(self.tree, &lo[..common], lo);
         if self.bulk {
-            leaf = leaf.bulk();
+            // One ring per worker across its ranges (rmp #229): a range is
+            // a few chunks, fewer pages than a ring holds.
+            leaf = leaf.bulk_with(ring.take());
         }
         // Withdraws the page-reuse registration when dropped.
         let mut scan = Scan::new(&store, leaf);
@@ -412,6 +442,7 @@ impl ParScan {
                 }
             }
             if done {
+                *ring = scan.take_ring();
                 return tx.send(Msg::End).is_ok();
             }
         }

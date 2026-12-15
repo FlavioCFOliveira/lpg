@@ -250,6 +250,12 @@ pub(crate) struct State {
     pub(crate) spare_args: Vec<Vec<Value>>,
     /// The `EXISTS` and value query subplans, taken out while one runs.
     pub(crate) subs: Vec<Option<Box<dyn Operator>>>,
+    /// Per subplan: whether a value query runs once per execution
+    /// ([`crate::query::plan::Plan::once`], rmp #227).
+    pub(crate) once: Vec<bool>,
+    /// The value of each value query that runs once, after its first
+    /// evaluation.
+    pub(crate) sub_values: Vec<Option<Value>>,
     /// The statement clock.
     pub(crate) now: jiff::Timestamp,
     /// The session: its principal, home and current schema and graph, and
@@ -910,8 +916,17 @@ impl Env for Cx<'_> {
     /// of its one row, as PostgreSQL runs an `EXPR_SUBLINK` subplan (R-PG
     /// @ `71e406c` `src/backend/executor/nodeSubplan.c` `ExecScanSubPlan`):
     /// no row is NULL, a second row fails. Re-run for every evaluation, as
-    /// [`Env::exists`] is (rmp #198).
+    /// [`Env::exists`] is (rmp #198), except a subplan the planner marks
+    /// uncorrelated ([`State::once`]): its first successful evaluation's
+    /// value is kept and returned for every later row of the execution, as
+    /// PostgreSQL runs an initplan once, when its value is first needed
+    /// (rmp #227; R-PG @ `e4c395d` `nodeSubplan.c:1095-1138`). An error is
+    /// not kept: the statement fails with it.
     fn value_query(&mut self, sub: usize, column: Slot, row: &[Value]) -> Result<Value, Error> {
+        let once = self.st.once.get(sub).copied().unwrap_or(false);
+        if once && let Some(Some(v)) = self.st.sub_values.get(sub) {
+            return Ok(v.clone());
+        }
         let mut op = self.st.subs[sub]
             .take()
             .ok_or_else(|| super::expr::internal("a subquery that runs inside itself"))?;
@@ -941,7 +956,11 @@ impl Env for Cx<'_> {
         if let Some(p) = &mut self.st.profile {
             p.evaluated(sub, value.is_some());
         }
-        Ok(value.unwrap_or(Value::Null))
+        let value = value.unwrap_or(Value::Null);
+        if once && let Some(slot) = self.st.sub_values.get_mut(sub) {
+            *slot = Some(value.clone());
+        }
+        Ok(value)
     }
 
     fn now(&self) -> jiff::Timestamp {
@@ -1530,6 +1549,8 @@ fn start_prepared(
         graph_types,
         args: Vec::new(),
         spare_args: Vec::new(),
+        once: p.plan.once.clone(),
+        sub_values: vec![None; p.plan.subs.len()],
         subs,
         now: crate::types::temporal::now(),
         session: session.clone(),

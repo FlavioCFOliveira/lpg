@@ -1791,6 +1791,21 @@ impl<I> Ord for KMin<I> {
 /// because its length depends on the data (at most one entry per edge
 /// entry of each of the first `k` visits of every node); dense arrays
 /// instead of petgraph's map.
+///
+/// PERF (rmp #224): without `goal`, no entry is pushed for a node already
+/// visited `k` times, nor one whose score is at or above the `k`-th
+/// smallest score already pushed for its node (kept per node, `k` floats,
+/// when they fit the memory). Such an entry is never among its node's `k`
+/// first visits, or ties one of them: popped later, it only counts a
+/// visit past `k` (`continue`). So the scores are those of the unpruned
+/// search, which petgraph's order of equal scores cannot change either:
+/// a node's `k`-th score is the `k`-th smallest of the scores pushed for
+/// it, and the scores it pushes are those of its `k` smallest. On the kgs dev prefix (k = 3)
+/// the unpruned heap passed 2^24 entries (a 512 MiB growth refused at a
+/// 1 GiB cap, rmp #128 FINDING 1945). With `goal` the search stops at
+/// `goal`'s `k`-th visit, and which nodes of that score were visited
+/// before depends on the heap's order of equal scores, so nothing is
+/// pruned and the heap stays petgraph's.
 fn k_shortest_costs<I: Ix>(
     p: &DiskProjection<I>,
     r: &mut Run<'_, '_>,
@@ -1805,7 +1820,45 @@ fn k_shortest_costs<I: Ix>(
         .grow(n * (size_of::<usize>() + size_of::<Option<f64>>()))?;
     let mut counter = vec![0usize; n];
     let mut scores: Vec<Option<f64>> = vec![None; n];
+    // Without `goal`: the `k` smallest scores pushed for each node so far,
+    // ascending (`pushed[v * k ..][.. filled[v]]`), when they fit the
+    // memory; an entry at or above a node's `k`-th is not pushed.
+    let bound = goal.is_none()
+        && k.checked_mul(n)
+            .and_then(|x| x.checked_mul(size_of::<f64>()))
+            .and_then(|x| x.checked_add(n * size_of::<usize>()))
+            .is_some_and(|b| r.mem.fits(b));
+    let (mut pushed, mut filled) = if bound {
+        r.mem
+            .grow(k * n * size_of::<f64>() + n * size_of::<usize>())?;
+        (vec![0.0f64; k * n], vec![0usize; n])
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    // Whether an entry of `score` for `t` is pushed, recording it.
+    let mut admit = |t: usize, score: f64| -> bool {
+        if !bound {
+            return true;
+        }
+        let top = &mut pushed[t * k..(t + 1) * k];
+        let f = filled[t];
+        if f == k && score >= top[k - 1] {
+            return false;
+        }
+        // Inserted in order; when full, the largest is dropped.
+        let mut i = f.min(k - 1);
+        while i > 0 && top[i - 1] > score {
+            top[i] = top[i - 1];
+            i -= 1;
+        }
+        top[i] = score;
+        if f < k {
+            filled[t] += 1;
+        }
+        true
+    };
     let mut visit_next = BinaryHeap::new();
+    admit(s, 0.0);
     r.mem.push_heap(&mut visit_next, KMin(0.0, I::new(s)))?;
     while let Some(KMin(node_score, node)) = visit_next.pop() {
         let v = node.index();
@@ -1821,10 +1874,16 @@ fn k_shortest_costs<I: Ix>(
             break;
         }
         for edge in p.edges(node) {
-            r.mem.push_heap(
-                &mut visit_next,
-                KMin(node_score + kernels::cost(p, w, edge.id()), edge.target()),
-            )?;
+            let t = edge.target().index();
+            if goal.is_none() && counter[t] >= k {
+                continue;
+            }
+            let score = node_score + kernels::cost(p, w, edge.id());
+            if !admit(t, score) {
+                continue;
+            }
+            r.mem
+                .push_heap(&mut visit_next, KMin(score, edge.target()))?;
         }
     }
     Ok(scores)

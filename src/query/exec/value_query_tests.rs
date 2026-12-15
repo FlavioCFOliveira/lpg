@@ -155,3 +155,102 @@ fn explain_and_profile_show_the_value_subplan() {
     assert_eq!(subs.len(), 1);
     tx.abort();
 }
+
+/// A `SubPlan` of a profile: its details, calls and rows.
+type Sub = (String, Option<u64>, Option<u64>);
+
+/// The `(details, calls, rows)` of every `SubPlan` of a PROFILE of `text`
+/// with `params`, after its rows, which are returned too.
+fn profiled(e: &Engine, text: &str, params: &Params) -> (Vec<Vec<Value>>, Vec<Sub>) {
+    let mut tx = e.begin(Isolation::Snapshot).unwrap();
+    let mut c = profile(text, &mut tx, &session(), params).unwrap();
+    let got = collect(&mut c, &mut tx).unwrap();
+    let mut s = Vec::new();
+    subplans(&c.profile().unwrap(), &mut s);
+    s.sort();
+    tx.abort();
+    (got, s)
+}
+
+/// rmp #227: an uncorrelated value query (the `trees.alg` reproduction's
+/// shape: a filter comparing each row with a subquery that reads no
+/// outer variable) runs once per execution, PROFILE counting one call,
+/// and returns the same rows; a new execution with other parameters runs
+/// it again with them. A correlated one still runs per row: through a
+/// pattern node, a returned outer variable, or only in a nested
+/// subquery; in a statement that writes, per row too.
+#[test]
+fn an_uncorrelated_value_query_runs_once_per_execution() {
+    let (_d, e) = db();
+    graph(&e);
+    let text = "MATCH (n:M) WHERE n.k = VALUE { MATCH (m:M) WHERE m.k <= $t RETURN max(m.k) } \
+                RETURN n.k AS k";
+    for (t, want) in [(15, 11), (25, 20)] {
+        let mut ps = Params::new();
+        ps.insert("t".into(), int(t));
+        let (got, s) = profiled(&e, text, &ps);
+        assert_eq!(got, vec![vec![int(want)]], "t = {t}");
+        assert_eq!(
+            s,
+            vec![("Value(0)".to_string(), Some(1), Some(1))],
+            "t = {t}: one evaluation for the 3 rows"
+        );
+    }
+    // Correlated through a pattern node: once per row.
+    let (got, s) = profiled(
+        &e,
+        "MATCH (a:L) WHERE VALUE { MATCH (a)-[:R]->(b) RETURN count(b) AS c } = 2 \
+         RETURN a.k AS k",
+        &Params::new(),
+    );
+    assert_eq!(got, vec![vec![int(1)]]);
+    assert_eq!(s, vec![("Value(0)".to_string(), Some(3), Some(3))]);
+    // Correlated through a returned outer variable: once per row.
+    let (got, s) = profiled(
+        &e,
+        "MATCH (a:L) RETURN a.k AS k, VALUE { RETURN a.k AS x } AS v ORDER BY k",
+        &Params::new(),
+    );
+    assert_eq!(
+        got,
+        vec![
+            vec![int(1), int(1)],
+            vec![int(2), int(2)],
+            vec![int(3), int(3)]
+        ]
+    );
+    assert_eq!(s, vec![("Value(0)".to_string(), Some(3), Some(3))]);
+    // Correlated only through its nested subquery: both per row.
+    let (got, s) = profiled(
+        &e,
+        "MATCH (a:L) RETURN a.k AS k, VALUE { MATCH (b:M) WHERE b.k = \
+         VALUE { MATCH (a)-[:R]->(c) RETURN min(c.k) AS x } RETURN b.k AS y } AS v ORDER BY k",
+        &Params::new(),
+    );
+    assert_eq!(
+        got,
+        vec![
+            vec![int(1), int(10)],
+            vec![int(2), int(20)],
+            vec![int(3), Value::Null]
+        ]
+    );
+    assert!(
+        s.iter().all(|(_, calls, _)| *calls >= Some(3)),
+        "every subplan per row: {s:?}"
+    );
+    // A statement that writes: per row.
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let mut c = profile(
+        "MATCH (a:L) SET a.z = VALUE { MATCH (m:M) RETURN count(m) AS c } RETURN a.z AS z",
+        &mut tx,
+        &session(),
+        &Params::new(),
+    )
+    .unwrap();
+    assert_eq!(collect(&mut c, &mut tx).unwrap(), vec![vec![int(3)]; 3]);
+    let mut s = Vec::new();
+    subplans(&c.profile().unwrap(), &mut s);
+    assert_eq!(s, vec![("Value(0)".to_string(), Some(3), Some(3))]);
+    tx.abort();
+}
