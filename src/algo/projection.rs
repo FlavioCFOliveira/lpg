@@ -44,11 +44,16 @@
 //!   array being written and one per `ids` reader. The in-memory builder
 //!   of commit `57c9f23` is kept, under test only, as the oracle every
 //!   disk array must equal ([`ram`]).
-//! * **Workers** (rmp #219). The scans read the caller's transaction on
-//!   the statement's thread: a transaction is used by one thread
-//!   (`TxCursor` holds `&mut Transaction`). With a `concurrency` above 1,
-//!   the node records are decoded and filtered on the workers
-//!   ([`scan_map`]), and each of the four
+//! * **Workers** (rmp #219). With a `concurrency` above 1, the three tree
+//!   scans run on that many threads as parallel snapshot scans
+//!   ([`par_scan`], [`crate::tx::parscan`]) when the transaction has not
+//!   written to the tree: key ranges read at the transaction's snapshot,
+//!   the node records decoded and filtered on the worker that read them,
+//!   the entries delivered to this thread in tree order, the read set the
+//!   serial scan's. A transaction that wrote to a tree reads it through
+//!   its cursor on this thread, which merges its own writes (`TxCursor`
+//!   holds `&mut Transaction`); its node records are still decoded on the
+//!   workers ([`scan_map`]). Each of the four
 //!   sorts sorts its runs in parts on that many threads
 //!   ([`crate::storage::sort::Sorter::set_workers`]; every key ends with a
 //!   unique sequence number, position or side), and each sorted stream is
@@ -152,6 +157,10 @@ use crate::storage::spill::array::{
 use crate::storage::spill::{BLOCK, Budget};
 use crate::types::Value;
 use crate::types::record;
+// A scan chunk: one buffer per chunk, not two allocations per entry (rmp
+// #219 profile: the copies were 12 % of the statement's thread on Portal
+// co-award).
+use crate::tx::parscan::{Chunk, ScanFail};
 
 #[cfg(test)]
 pub(crate) mod ram;
@@ -405,27 +414,6 @@ fn corrupt(what: &str) -> Error {
 /// a worker is charged this much ([`scan_map`]).
 const SCAN_BYTES: usize = 128 << 10;
 
-/// One chunk of a scan: its entries' keys and values back to back, and
-/// where each entry's key and value end. PERF: one buffer per chunk, not
-/// two allocations per entry (rmp #219 profile: the copies were 12 % of
-/// the statement's thread on Portal co-award).
-#[derive(Default)]
-struct Chunk {
-    buf: Vec<u8>,
-    ends: Vec<(usize, usize)>,
-}
-
-impl Chunk {
-    fn entries(&self) -> impl Iterator<Item = (&[u8], &[u8])> {
-        let mut at = 0;
-        self.ends.iter().map(move |&(k, v)| {
-            let e = (&self.buf[at..k], &self.buf[k..v]);
-            at = v;
-            e
-        })
-    }
-}
-
 /// Reads the chunk of `tree` from `lo` into `chunk`: at most
 /// [`SCAN_CHUNK`] entries, ending after the entry that reaches
 /// [`SCAN_BYTES`] bytes. Returns the key to resume from, `None` at the end of the tree:
@@ -499,6 +487,94 @@ fn scan(
     }
 }
 
+/// Every entry of `tree`, in tree order, read on `workers` threads by a
+/// parallel snapshot scan (rmp #219, [`crate::tx::parscan`]): `work` runs
+/// on the worker that read each chunk, and `deliver` gets each chunk and
+/// its `work` result on this thread, the statement's status checked per
+/// chunk. The scan runs on the most workers, from `workers` halving down
+/// to 2, for which an operator workspace grants the chunks in flight
+/// (`2 × workers + 1`, and a leaf scan per worker, [`SCAN_BYTES`] each,
+/// released when the scan ends). Returns `false`, having read nothing,
+/// when `workers` is 1, when the workspace grants 2 workers none, or when the transaction must read the tree through a cursor (it
+/// wrote to it: [`crate::tx::Transaction::par_scan`]).
+///
+/// # Errors
+///
+/// The first error of the scan or of `deliver`, in tree order; a read
+/// error aborts the transaction, as a cursor's does.
+fn par_scan<O: Send>(
+    mem: &mut Mem<'_>,
+    tree: crate::storage::btree::Tree,
+    workers: usize,
+    work: impl Fn(&Chunk) -> O + Sync,
+    mut deliver: impl FnMut(&mut Mem<'_>, &Chunk, O) -> Result<(), Error>,
+) -> Result<bool, Error> {
+    if workers <= 1 {
+        return Ok(false);
+    }
+    let mut ws = Workspace::default();
+    // The most workers, halving down to 2, whose chunks the workspace
+    // grants.
+    let mut granted = 0;
+    let mut w = workers;
+    while w >= 2 {
+        if mem
+            .budget(&mut ws)
+            .try_grow(((3 * w + 1) * SCAN_BYTES) as u64)?
+        {
+            granted = w;
+            break;
+        }
+        w /= 2;
+    }
+    if granted == 0 {
+        return Ok(false);
+    }
+    let workers = granted;
+    let Some(ps) = mem.tx.par_scan(tree, true)? else {
+        return Ok(false);
+    };
+    let r = ps.run(workers, SCAN_CHUNK, SCAN_BYTES, work, |c, o| {
+        mem.check_now()?;
+        deliver(mem, c, o)
+    });
+    drop(ws);
+    match r {
+        Ok(passed) => {
+            mem.tx.entries_read += passed;
+            Ok(true)
+        }
+        Err(ScanFail::Storage(e)) => Err(mem.tx.abort_with(e).into()),
+        Err(ScanFail::Deliver(e)) => Err(e),
+    }
+}
+
+/// [`scan`] on `workers` threads ([`par_scan`]), `f` called on this
+/// thread in tree order; serially when the parallel scan is not allowed.
+fn scan_on(
+    mem: &mut Mem<'_>,
+    tree: crate::storage::btree::Tree,
+    workers: usize,
+    mut f: impl FnMut(&mut Mem<'_>, &[u8], &[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let done = par_scan(
+        mem,
+        tree,
+        workers,
+        |_| (),
+        |mem, c, ()| {
+            for (k, v) in c.entries() {
+                f(mem, k, v)?;
+            }
+            Ok(())
+        },
+    )?;
+    if done {
+        return Ok(());
+    }
+    scan(mem, tree, f)
+}
+
 /// [`scan`] with `map` run on `workers` threads and its results handed
 /// to `f` in tree order (rmp #219), when `workers` is above 1 and an
 /// operator workspace grants the chunks in flight (2 per worker, else 2,
@@ -516,6 +592,22 @@ fn scan_map<T: Send>(
     map: impl Fn(&[u8], &[u8]) -> Result<T, Error> + Sync,
     mut f: impl FnMut(T) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    let map = &map;
+    let done = par_scan(
+        mem,
+        tree,
+        workers,
+        |c| -> Vec<Result<T, Error>> { c.entries().map(|(k, v)| map(k, v)).collect() },
+        |_, _, out| {
+            for r in out {
+                f(r?)?;
+            }
+            Ok(())
+        },
+    )?;
+    if done {
+        return Ok(());
+    }
     let mut ws = Workspace::default();
     let mut window = 0;
     if workers > 1 {
@@ -530,7 +622,6 @@ fn scan_map<T: Send>(
         return scan(mem, tree, |_, k, v| f(map(k, v)?));
     }
     let mut lo: Option<Vec<u8>> = Some(Vec::new());
-    let map = &map;
     crate::ops::bulk::par::ordered(
         workers,
         window,
@@ -893,7 +984,7 @@ pub(crate) fn build(
     let mut seq = 0u64;
     {
         let mut nodes = Resolve::new(&ids);
-        scan(mem, g.adj, |mem, k, _| {
+        scan_on(mem, g.adj, workers, |mem, k, _| {
             let a = decode_adj(k).ok_or_else(|| corrupt("a malformed adjacency key"))?;
             if types.as_ref().is_some_and(|t| !t.contains(&a.ty)) {
                 return Ok(());
@@ -1062,7 +1153,7 @@ pub(crate) fn build(
         let mut pending = next_pair(&mut sorted)?;
         if k > 0 {
             let mut props = vec![f64::NAN; k];
-            scan(mem, g.edges, |mem, key, v| {
+            scan_on(mem, g.edges, workers, |mem, key, v| {
                 let id = element_of(key).ok_or_else(|| corrupt("a malformed edge key"))?;
                 while let Some(p) = pending
                     && p.0 < id

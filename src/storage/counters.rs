@@ -44,6 +44,28 @@ fn bump(f: impl FnOnce(&mut Counts)) {
     });
 }
 
+/// Adds `c` to the current thread's counts: the reads a parallel scan's
+/// workers made for a statement, folded into the statement's thread as
+/// their entries are delivered to it (rmp #219, `crate::tx::parscan`).
+pub(crate) fn add(c: Counts) {
+    bump(|x| {
+        x.entries += c.entries;
+        x.hits += c.hits;
+        x.misses += c.misses;
+    });
+}
+
+impl Counts {
+    /// The counts made since `before`, both of this thread.
+    pub(crate) fn since(self, before: Counts) -> Counts {
+        Counts {
+            entries: self.entries.wrapping_sub(before.entries),
+            hits: self.hits.wrapping_sub(before.hits),
+            misses: self.misses.wrapping_sub(before.misses),
+        }
+    }
+}
+
 /// Counts one B+tree entry returned.
 pub(crate) fn entry() {
     bump(|c| c.entries += 1);

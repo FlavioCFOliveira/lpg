@@ -1017,6 +1017,55 @@ impl<'e> Store<'e> {
         }
     }
 
+    /// Keys that split `tree` into ranges of about equal numbers of
+    /// leaves: the separator keys of its root page and, when the root holds
+    /// fewer than `want`, of the root's inner children; ascending and
+    /// unique. Empty when the root is a leaf. A parallel scan cuts its key
+    /// ranges at them (rmp #219, `crate::tx::parscan`); any keys give a
+    /// correct scan, so a page changed concurrently only changes the
+    /// balance. PostgreSQL's parallel B-tree scan hands its workers pages
+    /// in key order instead (R-PG @ `71e406c`
+    /// `src/backend/access/nbtree/nbtree.c` `_bt_parallel_seize`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::get`].
+    pub(crate) fn split_keys(&self, tree: Tree, want: usize) -> Result<Vec<Vec<u8>>> {
+        let _reg = self.reader()?;
+        // Whether `page_no` is a live inner page of `tree`, its pivots in
+        // `out`.
+        let inner = |page_no: u64, out: &mut Pivots| -> Result<bool> {
+            let pin = self.pool.fetch_in(page_no, None)?;
+            let g = pin.read()?;
+            if page::tree(&g) != tree.id {
+                return Err(self.corrupt(page_no, "page of another tree"));
+            }
+            if node::is_deleted(&g) || page::page_type(&g) != Some(PageType::Inner) {
+                return Ok(false);
+            }
+            node::inner_decode(&g, out)
+                .ok_or_else(|| self.corrupt(page_no, "malformed inner page"))?;
+            Ok(true)
+        };
+        let mut root = Pivots::default();
+        let mut keys = Vec::new();
+        if !inner(tree.root, &mut root)? {
+            return Ok(keys);
+        }
+        keys.extend((0..root.len()).map(|i| root.key(i).to_vec()));
+        if keys.len() < want {
+            let mut child = Pivots::default();
+            for &c in root.children() {
+                if inner(c, &mut child)? {
+                    keys.extend((0..child.len()).map(|i| child.key(i).to_vec()));
+                }
+            }
+            keys.sort_unstable();
+            keys.dedup();
+        }
+        Ok(keys)
+    }
+
     /// Looks `key` up in `tree`. On a hit, the value replaces the contents
     /// of `out` and the result is `true`.
     ///

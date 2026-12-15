@@ -62,6 +62,7 @@ pub(crate) mod cursor;
 pub(crate) mod gc;
 pub(crate) mod lock;
 pub(crate) mod mvcc;
+pub(crate) mod parscan;
 pub(crate) mod writeset;
 
 #[cfg(test)]

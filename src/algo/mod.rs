@@ -118,6 +118,8 @@ mod tests_flow;
 #[cfg(test)]
 mod tests_graphalytics;
 #[cfg(test)]
+mod tests_parscan;
+#[cfg(test)]
 mod tests_paths;
 #[cfg(test)]
 mod tests_structure;
