@@ -615,9 +615,9 @@ pub(crate) fn greedy_colors(s: &Simple, order: &[usize]) -> Vec<usize> {
 
 /// The node order of NetworkX strategy `name` (module documentation);
 /// `Ok(None)` for an unknown name. `tick` is the statement's amortised
-/// status check, called per node examined by the quadratic strategies
-/// (`independent_set`, `saturation_largest_first`) in each of their
-/// selections, so a time limit stops them (rmp #223).
+/// status check, called by `independent_set` and
+/// `saturation_largest_first` per selection and per adjacency entry they
+/// read, so a time limit stops them (rmp #223).
 ///
 /// # Errors
 ///
@@ -677,37 +677,67 @@ pub(crate) fn strategy_order(
             out.into()
         }
         "independent_set" => {
-            let mut remaining: BTreeSet<usize> = (0..n).collect();
+            // NetworkX's `strategy_independent_set` (module documentation;
+            // `greedy_coloring.py:106-143` @ `a4dde6c`): maximal
+            // independent sets of the remaining nodes, each time the node
+            // of fewest neighbours among the nodes still selectable
+            // (`left`), the smaller index first. The counts are kept up
+            // to date as nodes leave `left` and the queue is ordered by
+            // (count, index), so a selection costs O(log n) instead of a
+            // scan of `left` with a row read per node (rmp #231). The
+            // simple graph is symmetric (the entry runs `UNDIRECTED`), so
+            // a node leaving lowers the count of each of its neighbours.
+            let mut rest_deg: Vec<usize> = (0..n).map(degree).collect();
+            let mut in_rest = vec![true; n];
+            let mut remaining: Vec<usize> = (0..n).collect();
+            let mut left = vec![false; n];
+            let mut count = vec![0usize; n];
+            let mut queue: BTreeSet<(usize, usize)> = BTreeSet::new();
             let mut out = Vec::with_capacity(n);
+            let mut set = Vec::new();
             while !remaining.is_empty() {
-                // A maximal independent set of the remaining nodes, each
-                // time the node of fewest remaining neighbours.
-                let mut left = remaining.clone();
-                let mut set = Vec::new();
-                while !left.is_empty() {
-                    // The first node of the smallest key, as `min_by_key`.
-                    let mut best: Option<((usize, usize), usize)> = None;
-                    for &v in &left {
-                        tick()?;
-                        let key = (s.of(v).iter().filter(|w| left.contains(w)).count(), v);
-                        if best.is_none_or(|(b, _)| key < b) {
-                            best = Some((key, v));
-                        }
-                    }
-                    let Some((_, v)) = best else {
-                        break;
-                    };
+                for &v in &remaining {
+                    left[v] = true;
+                    count[v] = rest_deg[v];
+                    queue.insert((count[v], v));
+                }
+                while let Some((_, v)) = queue.pop_first() {
+                    tick()?;
                     set.push(v);
-                    left.remove(&v);
+                    left[v] = false;
+                    // Every neighbour of `v` still in `left` leaves it;
+                    // each lowers its own neighbours' counts (`v`'s
+                    // neighbours, which all leave, included: harmless).
                     for w in s.of(v) {
-                        left.remove(&w);
+                        if !left[w] {
+                            continue;
+                        }
+                        left[w] = false;
+                        queue.remove(&(count[w], w));
+                        for y in s.of(w) {
+                            tick()?;
+                            if left[y] {
+                                queue.remove(&(count[y], y));
+                                count[y] -= 1;
+                                queue.insert((count[y], y));
+                            }
+                        }
                     }
                 }
                 set.sort_unstable();
-                for v in &set {
-                    remaining.remove(v);
+                for &v in &set {
+                    in_rest[v] = false;
                 }
-                out.extend(set);
+                for &v in &set {
+                    for w in s.of(v) {
+                        tick()?;
+                        if in_rest[w] {
+                            rest_deg[w] -= 1;
+                        }
+                    }
+                }
+                remaining.retain(|v| in_rest[*v]);
+                out.append(&mut set);
             }
             out
         }
@@ -756,39 +786,46 @@ pub(crate) fn strategy_order(
             out
         }
         "saturation_largest_first" | "DSATUR" => {
+            // NetworkX's `strategy_saturation_largest_first` (module
+            // documentation; `greedy_coloring.py:204-248` @ `a4dde6c`): the
+            // uncoloured node of the largest (saturation, degree), the
+            // smaller index first. The uncoloured nodes are kept in a
+            // queue ordered by that key, updated when a neighbour's colour
+            // raises a saturation, and the degrees are read once, as
+            // petgraph's DSatur ([`dsatur_coloring`]) keeps its keys: a
+            // selection costs O(log n) instead of a scan of all nodes
+            // reading two rows each (rmp #231).
             const NONE: usize = usize::MAX;
+            let deg: Vec<usize> = (0..n).map(degree).collect();
             let mut colors = vec![NONE; n];
+            // The colours of each uncoloured node's coloured neighbours.
             let mut distinct: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+            let mut queue: BTreeSet<(usize, usize, std::cmp::Reverse<usize>)> =
+                (0..n).map(|v| (0, deg[v], std::cmp::Reverse(v))).collect();
             let mut out = Vec::with_capacity(n);
-            for _ in 0..n {
-                // The uncoloured node of the largest (saturation, degree),
-                // the first one.
-                let mut best: Option<usize> = None;
-                for v in 0..n {
-                    if colors[v] != NONE {
-                        continue;
-                    }
-                    // Per node examined: each reads two adjacency rows of
-                    // the simple graph, so a tick per selection left
-                    // 1 024 × n row reads between two checks (a test
-                    // stopped 96 s late, rmp #223).
-                    tick()?;
-                    let key = (distinct[v].len(), degree(v));
-                    if best.is_none_or(|b| key > (distinct[b].len(), degree(b))) {
-                        best = Some(v);
-                    }
-                }
-                let Some(v) = best else {
-                    break;
-                };
+            while let Some((_, _, std::cmp::Reverse(v))) = queue.pop_last() {
+                tick()?;
+                // The smallest colour no coloured neighbour has.
                 let mut c = 0;
-                while s.of(v).iter().any(|w| colors[w] == c) {
+                for x in &distinct[v] {
+                    if *x != c {
+                        break;
+                    }
                     c += 1;
                 }
                 colors[v] = c;
+                distinct[v] = BTreeSet::new();
                 out.push(v);
                 for w in s.of(v) {
-                    distinct[w].insert(c);
+                    tick()?;
+                    if colors[w] != NONE {
+                        continue;
+                    }
+                    let before = distinct[w].len();
+                    if distinct[w].insert(c) {
+                        queue.remove(&(before, deg[w], std::cmp::Reverse(w)));
+                        queue.insert((before + 1, deg[w], std::cmp::Reverse(w)));
+                    }
                 }
             }
             out

@@ -5,7 +5,9 @@
 //! test, the limit set from a measured run of the same graph, and must
 //! fail with 25N14 within a bound that one step of the old check spacing
 //! exceeds. Also the reservation of ALG-030 against its input (rmp
-//! #224). Graph data lives under `/tmp/lpgram` (CLAUDE.md).
+//! #224), ALG-157 on inputs where rounding made a reduced cost negative
+//! (rmp #230), and the two ALG-173 strategies against their quadratic
+//! form (rmp #231). Graph data lives under `/tmp/lpgram` (CLAUDE.md).
 
 use std::time::{Duration, Instant};
 
@@ -133,10 +135,12 @@ fn uniform(seed: u64, n: usize, m: usize) -> Vec<(usize, usize)> {
         .collect()
 }
 
-/// rmp #223 AC 2, ALG-173: `independent_set` (O(n² · degree) minimum
-/// searches) and `saturation_largest_first` (O(n²) selection) on 40 000
-/// nodes stop with 25N14 at a limit three times the `largest_first` call
-/// on the same graph; before, neither strategy reached a status check.
+/// rmp #223 AC 2, ALG-173: `independent_set` and
+/// `saturation_largest_first` on 40 000 nodes stop with 25N14 at a limit
+/// a quarter of their own unlimited call on the same graph; before rmp
+/// #223, neither strategy reached a status check. Since rmp #231 both are
+/// O((n + m) log n) per pass, so the limit is taken from each strategy's
+/// own call instead of three times the `largest_first` call.
 #[test]
 fn greedy_colouring_strategies_stop_at_the_time_limit() {
     current(async {
@@ -157,12 +161,11 @@ fn greedy_colouring_strategies_stop_at_the_time_limit() {
                 &config,
             )
         };
-        let (text, ps) = call("largest_first");
-        let (r, base) = timed(&s, &text, &ps, None).await;
-        assert_eq!(r.unwrap().len(), 40_000);
-        let limit = 3 * base + Duration::from_millis(100);
         for strategy in ["independent_set", "saturation_largest_first"] {
             let (text, ps) = call(strategy);
+            let (r, base) = timed(&s, &text, &ps, None).await;
+            assert_eq!(r.unwrap().len(), 40_000);
+            let limit = base / 4;
             let (r, took) = timed(&s, &text, &ps, Some(limit)).await;
             stopped(strategy, r, took, limit);
         }
@@ -238,6 +241,326 @@ fn min_cost_flow_potentials_stop_at_the_time_limit() {
         let (r, took) = timed(&s, &text, &ps, Some(limit)).await;
         stopped("min-cost flow", r, took, limit);
         db.close().await.unwrap();
+    });
+}
+
+/// rmp #230, ALG-157: four graphs found by a replica of the old loop
+/// (scratch search, weights of six decimals) where rounding makes a
+/// reduced cost about −1e-17 and the old Dijkstra relaxed a settled node,
+/// so `via` held a cycle and the path walk never reached the source
+/// (before: 25N14 at the limit). The flow and cost must equal NetworkX
+/// 3.7's `max_flow_min_cost` on the same arcs with the weights scaled to
+/// integers (exact), from node 0 to the node of greatest uid, both
+/// directions of each edge with capacity and cost its weight.
+#[test]
+fn min_cost_flow_terminates_where_rounding_made_a_reduced_cost_negative() {
+    type Case = (usize, &'static [(usize, usize, f64)], f64, f64);
+    const CASES: [Case; 4] = [
+        (
+            5,
+            &[
+                (0, 2, 0.012674),
+                (3, 1, 0.010292),
+                (0, 3, 0.043844),
+                (2, 1, 0.059524),
+                (0, 4, 0.001911),
+                (4, 1, 0.076606),
+                (3, 4, 0.024075),
+                (3, 2, 0.092724),
+                (0, 1, 0.063306),
+            ],
+            0.102592,
+            0.012289270014,
+        ),
+        (
+            6,
+            &[
+                (2, 5, 0.088643),
+                (4, 0, 0.066287),
+                (0, 3, 0.063616),
+                (2, 4, 0.001104),
+                (1, 0, 0.032055),
+                (5, 3, 0.090715),
+                (3, 4, 0.045859),
+            ],
+            0.091819,
+            0.015487512671,
+        ),
+        (
+            5,
+            &[
+                (4, 2, 0.094878),
+                (2, 1, 0.049064),
+                (3, 2, 0.085281),
+                (0, 1, 0.011843),
+                (1, 4, 0.072686),
+                (0, 2, 0.069499),
+                (3, 1, 0.021699),
+                (0, 3, 0.019421),
+                (3, 4, 0.015435),
+            ],
+            0.100763,
+            0.013416747146,
+        ),
+        (
+            6,
+            &[
+                (3, 0, 0.051955),
+                (4, 2, 0.027098),
+                (2, 5, 0.021177),
+                (0, 5, 0.034804),
+                (0, 1, 0.042144),
+                (0, 4, 0.027799),
+                (4, 1, 0.027055),
+                (3, 5, 0.068028),
+                (5, 1, 0.060261),
+            ],
+            0.156702,
+            0.014134102129,
+        ),
+    ];
+    current(async {
+        for (i, (n, edges, want_flow, want_cost)) in CASES.iter().enumerate() {
+            let g = graph(
+                *n,
+                edges
+                    .iter()
+                    .map(|(a, b, w)| (*a, *b, vec![("weight", *w)]))
+                    .collect(),
+            );
+            let (_d, db, s) = loaded(&g).await;
+            let nodes = crate::test_support::algo::rows(
+                &s,
+                "MATCH (n:V) RETURN n, n.uid",
+                Parameters::new(),
+            )
+            .await
+            .unwrap();
+            // The stream's rows hold node identifiers (`id_value`).
+            let uid = |v: &Value| {
+                let id = match v {
+                    Value::Int(i) => Value::Node(i.cast_unsigned()),
+                    other => other.clone(),
+                };
+                match nodes.iter().find(|r| r[0] == id).map(|r| &r[1]) {
+                    Some(Value::Int(u)) => *u as usize,
+                    _ => panic!("a node of the graph"),
+                }
+            };
+            let node =
+                |u: usize| nodes.iter().find(|r| r[1] == Value::Int(u as i64)).unwrap()[0].clone();
+            let (text, ps) = call_text(
+                "gds.maxFlow.minCost.stream",
+                &[],
+                &record(&[
+                    ("nodeLabels", txt("V")),
+                    ("relationshipTypes", txt("E")),
+                    ("orientation", txt("UNDIRECTED")),
+                    ("sourceNodes", node(0)),
+                    ("targetNodes", node(n - 1)),
+                    ("capacityProperty", txt("weight")),
+                    ("costProperty", txt("weight")),
+                    ("concurrency", int(1)),
+                ]),
+            );
+            let (r, took) = timed(&s, &text, &ps, Some(Duration::from_secs(20))).await;
+            let rows = r.unwrap_or_else(|e| panic!("case {i}: {e} after {took:?}"));
+            let weight = |a: usize, b: usize| {
+                edges
+                    .iter()
+                    .find(|(x, y, _)| (*x, *y) == (a, b) || (*x, *y) == (b, a))
+                    .map(|e| e.2)
+                    .unwrap()
+            };
+            let (mut flow, mut cost) = (0.0, 0.0);
+            for row in &rows {
+                let (a, b) = (uid(&row[0]), uid(&row[1]));
+                let Value::Float(f) = row[2] else {
+                    panic!("a flow")
+                };
+                cost += f * weight(a, b);
+                if b == n - 1 {
+                    flow += f;
+                }
+                if a == n - 1 {
+                    flow -= f;
+                }
+            }
+            eprintln!(
+                "rmp #230 case {i}: flow {flow} (NetworkX {want_flow}), cost {cost} (NetworkX {want_cost})"
+            );
+            assert!(
+                (flow - want_flow).abs() <= 1e-12,
+                "case {i}: flow {flow} against {want_flow}"
+            );
+            assert!(
+                (cost - want_cost).abs() <= 1e-12,
+                "case {i}: cost {cost} against {want_cost}"
+            );
+            db.close().await.unwrap();
+        }
+    });
+}
+
+/// The node order of NetworkX's `strategy_independent_set` and
+/// `strategy_saturation_largest_first` as lpg computed them before rmp
+/// #231 (quadratic scans, the smaller index on ties), over sorted
+/// adjacency lists: the reference the new orders must equal.
+fn naive_order(adj: &[Vec<usize>], strategy: &str) -> Vec<usize> {
+    use std::collections::BTreeSet;
+    let n = adj.len();
+    let mut out = Vec::with_capacity(n);
+    if strategy == "independent_set" {
+        let mut remaining: BTreeSet<usize> = (0..n).collect();
+        while !remaining.is_empty() {
+            let mut left = remaining.clone();
+            let mut set = Vec::new();
+            while !left.is_empty() {
+                let v = *left
+                    .iter()
+                    .min_by_key(|v| (adj[**v].iter().filter(|w| left.contains(w)).count(), **v))
+                    .unwrap();
+                set.push(v);
+                left.remove(&v);
+                for w in &adj[v] {
+                    left.remove(w);
+                }
+            }
+            set.sort_unstable();
+            for v in &set {
+                remaining.remove(v);
+            }
+            out.extend(set);
+        }
+    } else {
+        let mut colors = vec![usize::MAX; n];
+        let mut distinct: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+        for _ in 0..n {
+            let mut best: Option<usize> = None;
+            for v in 0..n {
+                if colors[v] != usize::MAX {
+                    continue;
+                }
+                let key = (distinct[v].len(), adj[v].len());
+                if best.is_none_or(|b| key > (distinct[b].len(), adj[b].len())) {
+                    best = Some(v);
+                }
+            }
+            let v = best.unwrap();
+            let mut c = 0;
+            while adj[v].iter().any(|w| colors[*w] == c) {
+                c += 1;
+            }
+            colors[v] = c;
+            out.push(v);
+            for w in &adj[v] {
+                distinct[*w].insert(c);
+            }
+        }
+    }
+    out
+}
+
+/// rmp #231, ALG-173: on seeded random graphs (uniform, and with hubs:
+/// half the edges at one of 10 nodes; self-loops and parallel edges
+/// included, which the simple graph drops), `independent_set` and
+/// `saturation_largest_first` give a proper colouring equal, node by
+/// node, to the greedy colouring in the order of their quadratic form
+/// before rmp #231 ([`naive_order`]).
+#[test]
+fn greedy_colouring_strategies_equal_their_quadratic_form() {
+    current(async {
+        for (seed, n, m, hubs) in [
+            (1u64, 300, 1_500, false),
+            (2, 500, 4_000, true),
+            (3, 64, 300, false),
+        ] {
+            let mut pairs = uniform(seed, n, m);
+            if hubs {
+                for (i, p) in pairs.iter_mut().enumerate() {
+                    if i % 2 == 0 {
+                        p.0 %= 10;
+                    }
+                }
+            }
+            let edges = pairs.iter().map(|(a, b)| (*a, *b, Vec::new())).collect();
+            let (_d, db, s) = loaded(&graph(n, edges)).await;
+            let nodes = crate::test_support::algo::rows(
+                &s,
+                "MATCH (n:V) RETURN n, n.uid",
+                Parameters::new(),
+            )
+            .await
+            .unwrap();
+            // The projection indexes nodes by ascending identifier, and
+            // both strategies break ties by index: the reference works on
+            // those indexes (`rank`), not on `uid`.
+            let mut ids: Vec<(u64, usize)> = nodes
+                .iter()
+                .map(|r| match (&r[0], &r[1]) {
+                    (Value::Node(id), Value::Int(u)) => (*id, *u as usize),
+                    _ => panic!("a node and its uid"),
+                })
+                .collect();
+            ids.sort_unstable();
+            let mut rank = vec![0; n];
+            for (i, (_, u)) in ids.iter().enumerate() {
+                rank[*u] = i;
+            }
+            let index = |v: &Value| match v {
+                Value::Node(id) => ids.binary_search_by_key(id, |x| x.0).expect("a node"),
+                other => panic!("not a node: {other:?}"),
+            };
+            let mut adj = vec![std::collections::BTreeSet::new(); n];
+            for (a, b) in &pairs {
+                if a != b {
+                    adj[rank[*a]].insert(rank[*b]);
+                    adj[rank[*b]].insert(rank[*a]);
+                }
+            }
+            let adj: Vec<Vec<usize>> = adj.into_iter().map(|s| s.into_iter().collect()).collect();
+            for strategy in ["independent_set", "saturation_largest_first"] {
+                let order = naive_order(&adj, strategy);
+                let mut want = vec![usize::MAX; n];
+                for v in &order {
+                    let mut c = 0;
+                    while adj[*v].iter().any(|w| want[*w] == c) {
+                        c += 1;
+                    }
+                    want[*v] = c;
+                }
+                let (text, ps) = call_text(
+                    "graph_coloring.color_graph",
+                    &[record(&[("strategy", txt(strategy))])],
+                    &record(&[
+                        ("nodeLabels", txt("V")),
+                        ("relationshipTypes", txt("E")),
+                        ("concurrency", int(1)),
+                    ]),
+                );
+                let (r, _) = timed(&s, &text, &ps, None).await;
+                let mut got = vec![usize::MAX; n];
+                for row in r.unwrap() {
+                    let Value::Int(c) = row[1] else {
+                        panic!("a colour")
+                    };
+                    got[index(&row[0])] = c as usize;
+                }
+                for (v, ns) in adj.iter().enumerate() {
+                    for w in ns {
+                        assert_ne!(
+                            got[v], got[*w],
+                            "seed {seed} {strategy}: {v} and {w} share a colour"
+                        );
+                    }
+                }
+                assert_eq!(
+                    got, want,
+                    "seed {seed} {strategy}: colours differ from the quadratic form"
+                );
+            }
+            db.close().await.unwrap();
+        }
     });
 }
 

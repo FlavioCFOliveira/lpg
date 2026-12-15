@@ -33,7 +33,11 @@
 //!   potentials raised by the distances, and the bottleneck pushed along
 //!   the path to the super sink, until it is unreachable: a maximum flow
 //!   of minimum cost. Modified: one super source and sink instead of node
-//!   supplies; ties in the heap by node index. `alpha`, the scaling factor
+//!   supplies; ties in the heap by node index; a settled node is not
+//!   relaxed again, as NetworkX's `capacity_scaling` does
+//!   (`algorithms/flow/capacityscaling.py:359-360` @ `a4dde6c`,
+//!   BSD-3-Clause), since rounding can make a reduced cost slightly
+//!   negative (rmp #230). `alpha`, the scaling factor
 //!   of GDS's cost-scaling algorithm, has no effect. A negative-cost
 //!   cycle fails with 22N11.
 //!
@@ -507,6 +511,15 @@ pub(crate) fn successive_shortest_paths(
                     continue;
                 }
                 let v = net.head[a];
+                // A settled node is never relaxed again, as NetworkX's
+                // `capacity_scaling` skips the nodes it has a distance for
+                // (`if v in d: continue`; rmp #230): a reduced cost that
+                // rounding makes slightly negative (−6.9e-18 on the kgs
+                // 2000-prefix) re-pointed `via` of a settled node into its
+                // own subtree, and the path walk below never reached `s`.
+                if done[v] {
+                    continue;
+                }
                 let reduced = net.cost[a] + pot[u] - pot[v];
                 let nd = d + reduced;
                 if nd < dist[v] {
@@ -529,9 +542,8 @@ pub(crate) fn successive_shortest_paths(
         #[cfg(test)]
         let mut path = vec![t];
         while v != s {
-            // The walk's status check (rmp #223): on the kgs 2000-prefix
-            // `via` held a cycle and this walk never reached `s`
-            // (FINDING on #223); the check bounds it by the time limit.
+            // The walk's status check (rmp #223). Each `via` points to a
+            // node settled earlier, so the walk reaches `s` (rmp #230).
             r.mem.st.tick()?;
             let a = via[v];
             bottleneck = bottleneck.min(net.res[a]);

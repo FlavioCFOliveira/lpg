@@ -823,7 +823,19 @@ lpg_test! {
     /// KNOWS hops away once, the only friend of a person with one KNOWS
     /// neighbour included: IC9 from `q`, who knows only `x`, returns the
     /// messages of `x` and of `w` (two hops), once each.
+    ///
+    /// The workload (one INSERT of 6 nodes and 10 edges, then IC9) needs
+    /// more than [`MIN_CAP`](crate::test_support::env::MIN_CAP), the cap
+    /// of the minimal workload (one node committed and read back): at
+    /// that cap the INSERT's write set spills to 9 runs and their
+    /// compaction, which cannot spill, is refused with 51N72, as TS-08
+    /// First come specifies (rmp #233). So the extreme caps are left out,
+    /// and the cranky accountant too: the statements must succeed (TS-30
+    /// Asserting and cranky wrappers).
     async fn the_snb_friend_set_holds_each_friend_once_and_a_lone_friend(ctx) {
+        ctx.env()
+            .suppress(Suppress::ExtremeCap)
+            .suppress(Suppress::Cranky);
         let db = ctx.new_database().await;
         let s = db.session(OWNER, None, None).await.expect("a session");
         let clause = |ty: u8| {
