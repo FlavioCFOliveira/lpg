@@ -17,6 +17,14 @@
 //! | Dirty flushes per eviction | `flushes / evictions` |
 //! | Unused-eviction share (invalidation signal) | `evicted_unused / evictions` (rmp #197) |
 //! | Same-statement re-read share | `rereads_same_statement / hits` (rmp #197) |
+//! | Ring reuses | `ring_reuses`: frames a bulk read's ring reused (rmp #229) |
+//!
+//! A bulk read's reuse of its own ring frames (lpg TS-08 Ring) is not an
+//! eviction: lpg counts it in `page_cache.ring_reuses`, apart from
+//! `page_cache.evictions`, as PostgreSQL's `pg_stat_io` counts `reuses`
+//! apart from `evictions` (rmp #229); the report shows it as its own
+//! figure and no verdict reads it, so a scan that only cycles its ring is
+//! neither `thrashing` nor `evicted unused`.
 //!
 //! A page counts as reused only when a statement other than the one that
 //! loaded it hits it (lpg TS-08 Reuse accounting, DECISION 1708 on rmp
@@ -91,6 +99,8 @@ pub mod names {
     pub const REREADS_SAME_STATEMENT: &str = "page_cache.rereads_same_statement";
     /// Dirty pages written.
     pub const FLUSHES: &str = "page_cache.flushes";
+    /// Frames a bulk read's ring reused, not evictions (rmp #229).
+    pub const RING_REUSES: &str = "page_cache.ring_reuses";
     /// Bytes written to spill files (lpg `src/obs/mod.rs`, `names::store`).
     pub const SPILL_BYTES: &str = "store.spill_bytes";
 }
@@ -470,6 +480,14 @@ fn rereads_of(s: &TaskStats, c: &Counts) -> Option<u64> {
         .or((c.hits + c.faults > 0).then_some(0))
 }
 
+/// The ring reuses of a task stat (rmp #229): as [`rereads_of`], an
+/// absent counter is 0 once the task made pool requests. No verdict reads
+/// it: a ring reuse is not an eviction.
+#[must_use]
+pub fn ring_reuses_of(s: &TaskStats, c: &Counts) -> Option<u64> {
+    counter(&s.resources.metrics, names::RING_REUSES).or((c.hits + c.faults > 0).then_some(0))
+}
+
 /// [`cache_use`] of a task stat.
 #[must_use]
 pub fn cache_use_stats(s: &TaskStats, t: &Thresholds) -> Diagnosis<Use> {
@@ -619,6 +637,7 @@ pub fn section(run: &crate::run::PerfRunData) -> (String, serde_json::Value) {
         let reread_share = c
             .as_ref()
             .and_then(|c| rereads_of(s, c).and_then(|r| ratio(r, c.hits)));
+        let ring = c.as_ref().and_then(|c| ring_reuses_of(s, c));
         let os = c.as_ref().map(|c| f3(os_hit_ratio(c)));
         let verdict = match &d.verdict {
             Ok(v) => format!("{} [rule: {}]", v.name(), d.rule),
@@ -632,12 +651,14 @@ pub fn section(run: &crate::run::PerfRunData) -> (String, serde_json::Value) {
         let _ = writeln!(
             out,
             "  {name}: {verdict}\n    cache use: {use_text}\n    {}; OS-cache hit ratio {}; \
-             flushes/eviction {}; unused evictions {}; same-statement re-reads/hit {}{}",
+             flushes/eviction {}; unused evictions {}; same-statement re-reads/hit {}; \
+             ring reuses (not evictions) {}{}",
             d.figures,
             os.clone().unwrap_or_else(|| "n/a".into()),
             flush.clone().unwrap_or_else(|| "n/a".into()),
             unused.clone().unwrap_or_else(|| "n/a".into()),
             f3(reread_share),
+            ring.map_or_else(|| "n/a".into(), |r| r.to_string()),
             if s.shared {
                 " (shared with concurrent tasks)"
             } else {
@@ -656,6 +677,7 @@ pub fn section(run: &crate::run::PerfRunData) -> (String, serde_json::Value) {
             "flushes_per_eviction": c.as_ref().and_then(|c| ratio(c.flushes, c.evictions)),
             "unused_eviction_share": c.as_ref().and_then(|c| c.evicted_unused.and_then(|u| ratio(u, c.evictions))),
             "rereads_same_statement_share": reread_share,
+            "ring_reuses": ring,
             "cache_use": u.verdict.as_ref().map(|v| v.name()).ok(),
             "cache_use_unavailable": u.verdict.as_ref().err(),
             "cache_use_rule": u.rule,

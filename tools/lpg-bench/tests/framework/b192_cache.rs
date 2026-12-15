@@ -335,3 +335,69 @@ fn cache_use_names_its_rule_and_figures() {
     assert!(e(cache_use(&with(0, 5, 0, Some(0)), Some(0), &t)).contains("no hit"));
     assert!(e(cache_use(&with(10, 5, 0, Some(0)), None, &t)).contains("rereads_same_statement"));
 }
+
+/// rmp #229 AC 2: a projection whose trees are larger than a quarter of a
+/// 16 MiB pool cycles a bulk-read ring; the report counts those frames as
+/// ring reuses, apart from evictions, so the task is neither `thrashing`
+/// nor `evicted unused`; at 256 MiB the same trees are read through the
+/// pool and the second call faults far less than the first.
+#[test]
+fn ring_reuses_are_reported_apart_from_evictions() {
+    let work = Scratch::disk("b229-ring");
+    let text = support::synthetic(100_000, 1_000_000)
+        + "CreateDatabase\nBulkImport\nCloseDatabase\n\
+           SetProp(memory.cap, cap:16M:256M)\n\
+           { \"Caps\"\n  OpenDatabase\n  OpenSession\n  \
+           { \"Project\" AlgorithmProject(083, nodeLabels=N, concurrency=1) } : 2\n  \
+           CloseSession\n  CloseDatabase\n  NewRound\n} : 2\n";
+    let mut b = Benchmark::from_text(
+        &text,
+        &[],
+        &Registry::builtin(),
+        support::opts_in(1, work.path()),
+    )
+    .unwrap();
+    b.execute().unwrap();
+    let report = b
+        .run_data()
+        .reports()
+        .into_iter()
+        .find(|r| r["type"] == "cache")
+        .expect("a cache report");
+    let rows = report["tasks"].as_array().unwrap();
+    let row = rows
+        .iter()
+        .find(|r| r["task"] == "Project_2")
+        .unwrap_or_else(|| panic!("{report:#}"));
+    println!("{row:#}");
+    assert!(
+        row["ring_reuses"].as_u64().unwrap() > 1000,
+        "the small pool's scans cycle their rings: {row}"
+    );
+    assert_ne!(row["verdict"], "thrashing", "{row}");
+    assert_ne!(row["cache_use"], "evicted unused", "{row}");
+    // Per round: at 16 MiB both calls fault every page (ring); at 256 MiB
+    // the first call loads the trees into the pool and the second hits
+    // them, so the round faults about half as much.
+    let stats = b.run_data().points().task_stats();
+    let mut faults: Vec<(usize, u64)> = stats
+        .iter()
+        .filter(|s| s.name == "Project_2")
+        .map(|s| {
+            (
+                s.round.expect("one round per run"),
+                s.resources
+                    .metrics
+                    .get(lpg_bench::cache::names::FAULTS)
+                    .map_or(0, |d| d.value()),
+            )
+        })
+        .collect();
+    faults.sort_unstable();
+    println!("faults by round (16 MiB, 256 MiB): {faults:?}");
+    assert_eq!(faults.len(), 2, "{faults:?}");
+    assert!(
+        faults[1].1 * 10 < faults[0].1 * 6,
+        "the second call at 256 MiB hits the pool: {faults:?}"
+    );
+}
