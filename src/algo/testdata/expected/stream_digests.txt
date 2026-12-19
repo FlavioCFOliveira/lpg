@@ -360,7 +360,7 @@
 30d8a13856a713ec 09612b07b5ecb5a5 0 gds.articulationPoints.stream
 30da523fbbbcce52 a54d9b56fb6109b9 2 gds.pathExpand.stream
 30f092ac3d6cb588 09612b07b5ecb5a5 0 gds.isBipartiteUndirected.stream
-31337d30c66d990c 9519de2473cc24dd 14 gds.maxFlow.minCost.stream
+31337d30c66d990c 09fe6f093cbc548a 13 gds.maxFlow.minCost.stream
 3135a7b9828b4a7a b6746cf22723a761 11 gds.dominatorsSimpleFast.stream
 3161df19e738dcc8 f0fc94deadc4048e 1 gds.shortestPath.astar.stream
 31714d68b828d8fd 6cef1d79dbd0723a 11 gds.scc.stream
@@ -1614,7 +1614,7 @@ e6853e29e23993f2 1ea905e8873017ac 14 gds.dominatorsSimpleFast.stream
 e6945b063c249fe7 557230566b77d345 18446744073709551615 katz_centrality.get
 e6bd50670807a444 7d9e3e0e2eeab5fb 2 gds.conductance.stream
 e721b59473dea251 5d33cd50a234a570 30000 gds.randomWalk.stream
-e728a73b2a8e9399 ec8c353ba89c47ef 42 gds.maxFlow.minCost.stream
+e728a73b2a8e9399 50dc70bd28aae193 41 gds.maxFlow.minCost.stream
 e72eebbc89e26cfd cb8b6aa55c57d48e 3 gds.floydWarshall.stream
 e730441171261551 a2f71b5697400ed9 18446744073709551615 gds.triangleCount.stream
 e758280bd93c6b61 5ee9fd3d0497d6bf 1 gds.dfs.stream

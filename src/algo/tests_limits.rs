@@ -402,6 +402,188 @@ fn min_cost_flow_terminates_where_rounding_made_a_reduced_cost_negative() {
     });
 }
 
+/// rmp #234, ALG-157 (capacity scaling): on seeded random digraphs with
+/// integer and with six-decimal capacities and costs, one or two sources
+/// and targets, antiparallel edges, the stream's flow is a maximum flow
+/// of minimum cost: within the capacities (the super arcs' too), conserved
+/// at every other node, no path from the super source to the super sink
+/// in the residual graph, and no negative-cost cycle in it (Bellman-Ford
+/// with a 1e-9 tolerance). The three conditions together prove both
+/// optimalities, whatever the decomposition into rows.
+#[test]
+fn min_cost_flow_is_a_maximum_flow_without_negative_residual_cycles() {
+    use rand::{RngExt, SeedableRng};
+    const EPS: f64 = 1e-9;
+    current(async {
+        let mut positive = 0;
+        for seed in 0..12u64 {
+            let mut g = rand::rngs::ChaCha8Rng::seed_from_u64(seed);
+            let n = 8 + 4 * (seed as usize % 6);
+            let fractional = seed % 2 == 1;
+            let value = |g: &mut rand::rngs::ChaCha8Rng, hi: u32| -> f64 {
+                if fractional {
+                    f64::from(g.random_range(0..hi * 1_000_000)) / 1e6
+                } else {
+                    f64::from(g.random_range(0..hi))
+                }
+            };
+            let mut pairs = std::collections::BTreeSet::new();
+            while pairs.len() < 3 * n {
+                let (a, b) = (g.random_range(0..n), g.random_range(0..n));
+                if a != b {
+                    pairs.insert((a, b));
+                }
+            }
+            let edges: Vec<(usize, usize, f64, f64)> = pairs
+                .into_iter()
+                .map(|(a, b)| (a, b, value(&mut g, 10), value(&mut g, 5)))
+                .collect();
+            let k = 1 + seed as usize % 2;
+            let sources: Vec<usize> = (0..k).collect();
+            let targets: Vec<usize> = (n - k..n).collect();
+            let og = graph(
+                n,
+                edges
+                    .iter()
+                    .map(|(a, b, c, w)| (*a, *b, vec![("capacity", *c), ("cost", *w)]))
+                    .collect(),
+            );
+            let (_d, db, s) = loaded(&og).await;
+            let nodes = crate::test_support::algo::rows(
+                &s,
+                "MATCH (n:V) RETURN n, n.uid",
+                Parameters::new(),
+            )
+            .await
+            .unwrap();
+            let uid = |v: &Value| {
+                let id = match v {
+                    Value::Int(i) => Value::Node(i.cast_unsigned()),
+                    other => other.clone(),
+                };
+                match nodes.iter().find(|r| r[0] == id).map(|r| &r[1]) {
+                    Some(Value::Int(u)) => *u as usize,
+                    _ => panic!("a node of the graph"),
+                }
+            };
+            let node =
+                |u: usize| nodes.iter().find(|r| r[1] == Value::Int(u as i64)).unwrap()[0].clone();
+            let list = |xs: &[usize]| Value::List(xs.iter().map(|x| node(*x)).collect());
+            let (text, ps) = call_text(
+                "gds.maxFlow.minCost.stream",
+                &[],
+                &record(&[
+                    ("nodeLabels", txt("V")),
+                    ("relationshipTypes", txt("E")),
+                    ("sourceNodes", list(&sources)),
+                    ("targetNodes", list(&targets)),
+                    ("capacityProperty", txt("capacity")),
+                    ("costProperty", txt("cost")),
+                    ("concurrency", int(1)),
+                ]),
+            );
+            let (r, _) = timed(&s, &text, &ps, Some(Duration::from_secs(60))).await;
+            let rows = r.unwrap_or_else(|e| panic!("seed {seed}: {e}"));
+            // The flow of each edge (no parallel edges).
+            let mut flow = std::collections::BTreeMap::new();
+            for row in &rows {
+                let Value::Float(f) = row[2] else {
+                    panic!("a flow")
+                };
+                *flow.entry((uid(&row[0]), uid(&row[1]))).or_insert(0.0) += f;
+            }
+            // The residual graph: nodes 0..n, super source n, sink n + 1.
+            let (ss, tt) = (n, n + 1);
+            let mut arcs: Vec<(usize, usize, f64, f64)> = Vec::new();
+            let mut bal = vec![0.0f64; n];
+            let (mut out_cap, mut in_cap) = (vec![0.0f64; n], vec![0.0f64; n]);
+            for (a, b, c, w) in &edges {
+                let f = flow.remove(&(*a, *b)).unwrap_or(0.0);
+                assert!(
+                    f >= -EPS && f <= c + EPS,
+                    "seed {seed}: flow {f} on ({a}, {b}) of capacity {c}"
+                );
+                bal[*a] += f;
+                bal[*b] -= f;
+                out_cap[*a] += c;
+                in_cap[*b] += c;
+                arcs.push((*a, *b, c - f, *w));
+                arcs.push((*b, *a, f, -*w));
+            }
+            assert!(flow.is_empty(), "seed {seed}: rows off the edges {flow:?}");
+            for v in 0..n {
+                if sources.contains(&v) {
+                    assert!(
+                        bal[v] >= -EPS && bal[v] <= out_cap[v] + EPS,
+                        "seed {seed}: source {v}"
+                    );
+                    arcs.push((ss, v, out_cap[v] - bal[v], 0.0));
+                    arcs.push((v, ss, bal[v], 0.0));
+                } else if targets.contains(&v) {
+                    assert!(
+                        bal[v] <= EPS && -bal[v] <= in_cap[v] + EPS,
+                        "seed {seed}: target {v}"
+                    );
+                    arcs.push((v, tt, in_cap[v] + bal[v], 0.0));
+                    arcs.push((tt, v, -bal[v], 0.0));
+                } else {
+                    assert!(
+                        bal[v].abs() <= EPS,
+                        "seed {seed}: {v} not conserved: {}",
+                        bal[v]
+                    );
+                }
+            }
+            let total: f64 = sources.iter().map(|x| bal[*x]).sum();
+            if total > EPS {
+                positive += 1;
+            }
+            // Maximum: the sink is not reachable in the residual graph.
+            let mut seen = vec![false; n + 2];
+            let mut stack = vec![ss];
+            seen[ss] = true;
+            while let Some(u) = stack.pop() {
+                for (x, y, r, _) in &arcs {
+                    if *x == u && *r > EPS && !seen[*y] {
+                        seen[*y] = true;
+                        stack.push(*y);
+                    }
+                }
+            }
+            assert!(
+                !seen[tt],
+                "seed {seed}: an augmenting path remains (flow {total})"
+            );
+            // Minimum cost: no negative-cost cycle among the residual arcs.
+            let mut pot = vec![0.0f64; n + 2];
+            let mut changed = true;
+            for _ in 0..=n + 2 {
+                changed = false;
+                for (x, y, r, w) in &arcs {
+                    if *r > EPS && pot[*x] + w < pot[*y] - EPS {
+                        pot[*y] = pot[*x] + w;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            assert!(
+                !changed,
+                "seed {seed}: a negative-cost residual cycle (flow {total})"
+            );
+            eprintln!(
+                "rmp #234 seed {seed}: n {n}, {} edges, flow {total}, {} rows",
+                edges.len(),
+                rows.len()
+            );
+            db.close().await.unwrap();
+        }
+        assert!(positive >= 8, "only {positive} graphs carried flow");
+    });
+}
+
 /// The node order of NetworkX's `strategy_independent_set` and
 /// `strategy_saturation_largest_first` as lpg computed them before rmp
 /// #231 (quadratic scans, the smaller index on ties), over sorted
@@ -469,6 +651,7 @@ fn naive_order(adj: &[Vec<usize>], strategy: &str) -> Vec<usize> {
 /// before rmp #231 ([`naive_order`]).
 #[test]
 fn greedy_colouring_strategies_equal_their_quadratic_form() {
+    use std::sync::atomic::Ordering::Relaxed;
     current(async {
         for (seed, n, m, hubs) in [
             (1u64, 300, 1_500, false),
@@ -538,26 +721,45 @@ fn greedy_colouring_strategies_equal_their_quadratic_form() {
                         ("concurrency", int(1)),
                     ]),
                 );
-                let (r, _) = timed(&s, &text, &ps, None).await;
-                let mut got = vec![usize::MAX; n];
-                for row in r.unwrap() {
-                    let Value::Int(c) = row[1] else {
-                        panic!("a colour")
-                    };
-                    got[index(&row[0])] = c as usize;
+                // rmp #235: `independent_set` reads its rows in memory,
+                // and again from the simple graph as when the reservation
+                // is refused; both colourings must equal the reference.
+                let mut rounds = vec![false];
+                if strategy == "independent_set" {
+                    rounds.push(true);
                 }
-                for (v, ns) in adj.iter().enumerate() {
-                    for w in ns {
-                        assert_ne!(
-                            got[v], got[*w],
-                            "seed {seed} {strategy}: {v} and {w} share a colour"
+                for disk in rounds {
+                    super::matching::DISK_ROWS.store(disk, Relaxed);
+                    super::matching::ROWS_IN_MEMORY.store(0, Relaxed);
+                    let (r, _) = timed(&s, &text, &ps, None).await;
+                    super::matching::DISK_ROWS.store(false, Relaxed);
+                    if strategy == "independent_set" {
+                        assert_eq!(
+                            super::matching::ROWS_IN_MEMORY.load(Relaxed),
+                            if disk { 1 } else { 2 },
+                            "seed {seed}: rows in memory"
                         );
                     }
+                    let mut got = vec![usize::MAX; n];
+                    for row in r.unwrap() {
+                        let Value::Int(c) = row[1] else {
+                            panic!("a colour")
+                        };
+                        got[index(&row[0])] = c as usize;
+                    }
+                    for (v, ns) in adj.iter().enumerate() {
+                        for w in ns {
+                            assert_ne!(
+                                got[v], got[*w],
+                                "seed {seed} {strategy}: {v} and {w} share a colour"
+                            );
+                        }
+                    }
+                    assert_eq!(
+                        got, want,
+                        "seed {seed} {strategy} (disk rows {disk}): colours differ from the quadratic form"
+                    );
                 }
-                assert_eq!(
-                    got, want,
-                    "seed {seed} {strategy}: colours differ from the quadratic form"
-                );
             }
             db.close().await.unwrap();
         }
