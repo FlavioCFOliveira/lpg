@@ -56,9 +56,19 @@
 //!   `available_space` reports what is left. The budget counts growth only:
 //!   shrinking or removing files returns nothing.
 //! - Every call is logged in order.
+//! - The wrapped handle of a file is closed when its last handle is
+//!   dropped, as Lucene's `MockDirectoryWrapper` closes the delegate's
+//!   handle on close and keeps the unsynced state by name (Lucene @
+//!   `3d903e3`, `store/MockDirectoryWrapper.java:513-529,774-781,
+//!   1003-1015`; rmp #238). A file with no unsynced or failed-sync writes
+//!   is then forgotten; otherwise its state stays and the wrapped file is
+//!   reopened when needed: by a later `open`, or by a crash at the file's
+//!   location (its path, or its backup name once removed or replaced, since
+//!   a crash undoes an unsynced removal). A removed or replaced file is
+//!   forgotten when `sync_dir` makes that durable and no handle is open.
 
-use crate::sync::{Arc, Mutex, MutexGuard};
-use std::collections::{BTreeMap, HashMap};
+use crate::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -226,8 +236,14 @@ fn copy_op(op: &Op, buf: &mut [u8], offset: u64) {
 }
 
 struct FileState {
-    inner: Arc<dyn StorageFile>,
+    /// The wrapped handle; `None` once the last handle of the file is
+    /// dropped (module documentation).
+    inner: Option<Arc<dyn StorageFile>>,
     path: PathBuf,
+    /// Where the file is kept since an unsynced `remove` of it, or an
+    /// unsynced `rename` over it: its backup name. `None` while it is named,
+    /// and once that change is durable.
+    backup: Option<PathBuf>,
     /// Writes a failed `sync_data` dropped from `ops`: still readable,
     /// never applied, lost at a crash (R8).
     ghost: Vec<Op>,
@@ -320,12 +336,21 @@ impl FileState {
         }
     }
 
+    /// The wrapped handle. Every file with an open handle has it, and
+    /// [`FaultStorage::crash`] reopens it for a file it applies writes to.
+    fn wrapped(&self) -> &dyn StorageFile {
+        self.inner
+            .as_deref()
+            .expect("a file with an open handle, or that a crash writes to, has its wrapped handle")
+    }
+
     fn apply(&self, op: &Op) -> io::Result<()> {
+        let inner = self.wrapped();
         match *op {
-            Op::Write(o, ref d) => self.inner.write_at(d, o),
-            Op::SetLen(l) => self.inner.set_len(l),
-            Op::Reserve(o, l) => crate::test_support::reserve(&*self.inner, &self.path, o, l),
-            Op::Hidden(o, ref d) => self.inner.write_at(d, o),
+            Op::Write(o, ref d) => inner.write_at(d, o),
+            Op::SetLen(l) => inner.set_len(l),
+            Op::Reserve(o, l) => crate::test_support::reserve(inner, &self.path, o, l),
+            Op::Hidden(o, ref d) => inner.write_at(d, o),
         }
     }
 }
@@ -335,8 +360,14 @@ struct State {
     generation: u64,
     files: HashMap<u64, FileState>,
     names: HashMap<PathBuf, u64>,
+    /// Open [`FaultFile`] handles of each file key.
+    live: HashMap<u64, usize>,
     next_key: u64,
     pending: Vec<Pending>,
+    /// The backup names of the pending changes, which `list` hides: a set,
+    /// since a scan of `pending` per listed name made `list` quadratic in
+    /// the unsynced removals (rmp #238).
+    backups: HashSet<PathBuf>,
     next_backup: u64,
     log: Vec<Call>,
     /// Set by [`FaultStorage::set_tight_log`].
@@ -430,8 +461,9 @@ impl State {
         self.next_key += 1;
         let state = FileState {
             len: inner.len()?,
-            inner: Arc::from(inner),
+            inner: Some(Arc::from(inner)),
             path: path.to_path_buf(),
+            backup: None,
             ghost: Vec::new(),
             ops: Vec::new(),
             writes: BTreeMap::new(),
@@ -443,6 +475,71 @@ impl State {
         Ok(key)
     }
 
+    /// Counts a new handle of the file `key`.
+    fn opened(&mut self, key: u64) {
+        *self.live.entry(key).or_insert(0) += 1;
+    }
+
+    /// Whether `key` is the file named by its path.
+    fn named(&self, key: u64, file: &FileState) -> bool {
+        self.names.get(&file.path) == Some(&key)
+    }
+
+    /// Releases a handle of the file `key`. At the last one, closes the
+    /// wrapped handle: forgets the file if no crash needs its state (no
+    /// unsynced or failed-sync writes, or no name and no backup left),
+    /// else keeps the state without the handle (module documentation).
+    fn release(&mut self, key: u64) {
+        let Some(n) = self.live.get_mut(&key) else {
+            return;
+        };
+        *n -= 1;
+        if *n > 0 {
+            return;
+        }
+        self.live.remove(&key);
+        let Some(file) = self.files.get(&key) else {
+            return;
+        };
+        let named = self.named(key, file);
+        let clean = file.ops.is_empty() && file.ghost.is_empty();
+        if clean || (!named && file.backup.is_none()) {
+            if named {
+                self.names.remove(&file.path);
+            }
+            self.files.remove(&key);
+        } else if let Some(file) = self.files.get_mut(&key) {
+            file.inner = None;
+        }
+    }
+
+    /// Records that the file `key` lost its name, kept under `backup`
+    /// (`None`: not kept). A file with no open handle and no backup is
+    /// forgotten.
+    fn unnamed(&mut self, key: u64, backup: Option<PathBuf>) {
+        let gone = backup.is_none() && !self.live.contains_key(&key);
+        if gone {
+            self.files.remove(&key);
+        } else if let Some(file) = self.files.get_mut(&key) {
+            file.backup = backup;
+        }
+    }
+
+    /// Records that the backup `b` was deleted (a removal or replacement
+    /// made durable): the file kept there is forgotten unless a handle of
+    /// it is open.
+    fn backup_deleted(&mut self, b: &Path) {
+        let keys: Vec<u64> = self
+            .files
+            .iter()
+            .filter(|(_, f)| f.backup.as_deref() == Some(b))
+            .map(|(&k, _)| k)
+            .collect();
+        for key in keys {
+            self.unnamed(key, None);
+        }
+    }
+
     fn backup_name(&mut self, path: &Path) -> PathBuf {
         self.next_backup += 1;
         let mut name = path.file_name().unwrap_or_default().to_os_string();
@@ -451,15 +548,7 @@ impl State {
     }
 
     fn is_backup(&self, dir: &Path, name: &OsStr) -> bool {
-        self.pending.iter().any(|p| match p {
-            Pending::Renamed {
-                backup: Some(b), ..
-            }
-            | Pending::Removed { backup: b, .. } => {
-                b.parent() == Some(dir) && b.file_name() == Some(name)
-            }
-            _ => false,
-        })
+        self.backups.contains(&dir.join(name))
     }
 
     /// Takes `growth` bytes from the space budget, if one is set.
@@ -547,8 +636,24 @@ impl FaultStorage {
             }
         };
         for key in keys {
-            let file = &st.files[&key];
             let Some(rng) = rng.as_mut() else { break };
+            // A file whose last handle was dropped is reopened where it is
+            // now: under its path, or its backup name once removed.
+            let file = &st.files[&key];
+            if file.inner.is_none() && !file.ops.is_empty() {
+                let at = if st.named(key, file) {
+                    file.path.clone()
+                } else if let Some(b) = &file.backup {
+                    b.clone()
+                } else {
+                    continue;
+                };
+                let inner = self.inner.open(&at)?;
+                if let Some(file) = st.files.get_mut(&key) {
+                    file.inner = Some(Arc::from(inner));
+                }
+            }
+            let file = &st.files[&key];
             for op in &file.ops {
                 match (mode, op) {
                     (Crash::KeepRandom { .. }, _) => {
@@ -563,7 +668,7 @@ impl FaultStorage {
                             let stop = ((start / SECTOR + 1) * SECTOR).min(end);
                             if rng.random_bool(0.5) {
                                 let d = &data[(start - offset) as usize..(stop - offset) as usize];
-                                file.inner.write_at(d, start)?;
+                                file.wrapped().write_at(d, start)?;
                             }
                             start = stop;
                         }
@@ -599,8 +704,10 @@ impl FaultStorage {
                 _ => {}
             }
         }
+        st.backups.clear();
         st.files.clear();
         st.names.clear();
+        st.live.clear();
         st.generation += 1;
         st.dead = false;
         st.crash_after = None;
@@ -757,12 +864,21 @@ impl Storage for FaultStorage {
             let rate = st.open_error_rate;
             st.random_error(rate)?;
             let key = match st.names.get(path) {
-                Some(&key) => key,
+                Some(&key) => {
+                    if st.files[&key].inner.is_none() {
+                        let inner = self.inner.open(path)?;
+                        if let Some(file) = st.files.get_mut(&key) {
+                            file.inner = Some(Arc::from(inner));
+                        }
+                    }
+                    key
+                }
                 None => {
                     let inner = self.inner.open(path)?;
                     st.add_file(inner, path)?
                 }
             };
+            st.opened(key);
             Ok((key, st.generation))
         })?;
         Ok(self.handle(key, generation))
@@ -779,6 +895,7 @@ impl Storage for FaultStorage {
             let inner = self.inner.create(path)?;
             st.pending.push(Pending::Created(path.to_path_buf()));
             let key = st.add_file(inner, path)?;
+            st.opened(key);
             st.passed(Kind::Create);
             Ok((key, st.generation))
         })?;
@@ -792,7 +909,10 @@ impl Storage for FaultStorage {
             st.call(Kind::Remove)?;
             let backup = st.backup_name(path);
             self.inner.rename(path, &backup)?;
-            st.names.remove(path);
+            if let Some(key) = st.names.remove(path) {
+                st.unnamed(key, Some(backup.clone()));
+            }
+            st.backups.insert(backup.clone());
             st.pending.push(Pending::Removed {
                 path: path.to_path_buf(),
                 backup,
@@ -819,7 +939,12 @@ impl Storage for FaultStorage {
                 }
                 return Err(e);
             }
-            st.names.remove(to);
+            if let Some(key) = st.names.remove(to) {
+                st.unnamed(key, backup.clone());
+            }
+            if let Some(b) = &backup {
+                st.backups.insert(b.clone());
+            }
             if let Some(key) = st.names.remove(from) {
                 st.names.insert(to.to_path_buf(), key);
                 if let Some(file) = st.files.get_mut(&key) {
@@ -899,7 +1024,11 @@ impl Storage for FaultStorage {
                     Pending::Renamed {
                         backup: Some(b), ..
                     }
-                    | Pending::Removed { backup: b, .. } => self.inner.remove(&b)?,
+                    | Pending::Removed { backup: b, .. } => {
+                        self.inner.remove(&b)?;
+                        st.backups.remove(&b);
+                        st.backup_deleted(&b);
+                    }
                     _ => {}
                 }
             }
@@ -937,6 +1066,20 @@ struct FaultFile {
     state: Arc<Mutex<State>>,
 }
 
+impl Drop for FaultFile {
+    /// Releases the handle (module documentation). A handle opened before
+    /// a crash has nothing to release: the crash forgot every file.
+    fn drop(&mut self) {
+        uncounted(|| {
+            // Not `lock`: a drop while a panic unwinds must not panic again.
+            let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if st.generation == self.generation {
+                st.release(self.key);
+            }
+        });
+    }
+}
+
 impl FaultFile {
     /// Locks the state and checks that no crash happened since the open.
     fn state(&self) -> io::Result<MutexGuard<'_, State>> {
@@ -959,7 +1102,7 @@ impl FaultFile {
         st.call(Kind::ReadAt)?;
         let file = &st.files[&self.key];
         let path = file.path.clone();
-        let n = file.inner.read_at(buf, offset)?;
+        let n = file.wrapped().read_at(buf, offset)?;
         buf[n..].fill(0);
         file.overlay(buf, offset);
         let len = file.len;
@@ -1055,7 +1198,7 @@ impl StorageFile for FaultFile {
             }
             file.clear();
             if !skip {
-                file.inner.sync_data()?;
+                file.wrapped().sync_data()?;
             }
             st.passed(Kind::SyncData);
             Ok(())
@@ -1178,6 +1321,88 @@ mod tests {
             assert_eq!(durable(&dir.path().join("f")).unwrap(), [1; 1024]);
             let err = file.read_at(&mut buf, 0).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::Other);
+        }
+    }
+
+    /// rmp #238: the wrapped handle of a file closes with its last handle.
+    /// Ten files created, written without a sync, closed and removed, as
+    /// the crate's spill files are, open under a limit of two wrapped
+    /// handles; the removed files' unsynced state stays until `sync_dir`
+    /// makes the removals durable.
+    #[test]
+    fn closed_files_release_their_wrapped_handles() {
+        use crate::test_support::storage::{HandleTrackingStorage, Handles};
+        for dir in test_dirs() {
+            let handles = Arc::new(Handles::new(2));
+            let s = FaultStorage::new(Box::new(HandleTrackingStorage::new(
+                Box::new(FsStorage),
+                handles.clone(),
+            )));
+            for i in 0..10 {
+                let path = dir.path().join(format!("op-{i}"));
+                let file = s.create(&path).unwrap();
+                file.write_at(&[1; 600], 0).unwrap();
+                let again = s.open(&path).unwrap();
+                drop(file);
+                assert_eq!(handles.count(), 1, "file {i}: one wrapped handle");
+                drop(again);
+                assert_eq!(handles.count(), 0, "file {i}: closed");
+                s.remove(&path).unwrap();
+            }
+            assert_eq!(lock(&s.state).files.len(), 10);
+            s.sync_dir(dir.path()).unwrap();
+            assert!(lock(&s.state).files.is_empty());
+            assert_eq!(handles.count(), 0);
+        }
+    }
+
+    /// rmp #238: a closed file keeps its unsynced writes as an open one
+    /// does: reads after a reopen see them, and a crash keeps or tears the
+    /// same seeded subset, also of a file removed without a sync (the crash
+    /// restores it), and drops them with [`Crash::DropAll`].
+    #[test]
+    fn closed_files_keep_their_unsynced_writes_for_a_crash() {
+        /// The durable bytes of `f`, if it exists, after a crash `mode` that
+        /// follows a durable base, unsynced writes and, if `remove`, an
+        /// unsynced removal; the file's handle is closed before the crash
+        /// if `close`.
+        fn after_crash(dir: &Path, mode: Crash, close: bool, remove: bool) -> Option<Vec<u8>> {
+            let sub = tempfile::tempdir_in(dir).unwrap();
+            let s = fault();
+            let file = durable_file(&s, sub.path(), &[1; 4096]);
+            for i in 0..16u8 {
+                file.write_at(&[i + 2; 700], u64::from(i) * 300).unwrap();
+            }
+            let mut held = Some(file);
+            if close {
+                held = None;
+                let mut buf = [0; 5200];
+                s.open(&sub.path().join("f"))
+                    .unwrap()
+                    .read_at(&mut buf, 0)
+                    .unwrap();
+                assert_eq!(buf[15 * 300], 17, "reopened: unsynced write seen");
+                assert!(lock(&s.state).files[&0].inner.is_none());
+            }
+            if remove {
+                s.remove(&sub.path().join("f")).unwrap();
+            }
+            s.crash(mode).unwrap();
+            drop(held);
+            durable(&sub.path().join("f")).ok()
+        }
+        for dir in test_dirs() {
+            let base = after_crash(dir.path(), Crash::DropAll, true, true);
+            assert_eq!(base.as_deref(), Some(&[1; 4096][..]));
+            for seed in 0..8 {
+                for mode in [Crash::KeepRandom { seed }, Crash::Tear { seed }] {
+                    for remove in [false, true] {
+                        let open = after_crash(dir.path(), mode, false, remove);
+                        let closed = after_crash(dir.path(), mode, true, remove);
+                        assert_eq!(closed, open, "{mode:?} remove {remove}");
+                    }
+                }
+            }
         }
     }
 
