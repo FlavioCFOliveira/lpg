@@ -43,6 +43,15 @@ How Claude Code and its subagents work in this repository. `README.md` defines t
 - Graph data of every test, experiment or reproduction goes under `src/test_support`'s `GRAPH_DIR`, one subdirectory per run, deleted when the run ends (also after a failure), and no larger than its assertions need. The next rule is the exception.
 - Durability, `fsync`, disk-full and file-system behaviour, and any test that a RAM-backed file system would weaken in another way, run only on real file systems (`LPG_LAB_EXT4`, `LPG_LAB_XFS`). When in doubt, use a real file system. Results obtained on a RAM-backed file system never describe production durability or I/O performance; a claim about those must say on which persistent storage it was measured.
 
+## Quality frameworks
+
+Two frameworks keep `lpg` at the highest quality. Both follow the architecture, principles and strategies of Apache Lucene, adapted to `lpg`, and both use the same datasets: one proves that `lpg` works correctly, the other measures how fast it is and shows where it can improve. Their design is in `docs/technical-spec/quality-and-testing.md` (TS-30).
+
+- **Test framework** (`src/test_support/`, `src/suites/`, the `.config/` runners; TS-30 "Test framework"). It proves, deterministically, that `lpg` and each of its components behave as specified. It follows Lucene's test framework (`LuceneTestCase` on randomizedtesting): every random choice derives from one seed, so any failure reproduces from `LPG_TEST_SEED`. Write every new test with it.
+- **Benchmark framework** (`tools/lpg-bench/`, under construction in sprint 10; TS-30 "Benchmark framework"; reporting rules in `tools/lpg-bench/CLAUDE.md`). It is a high-precision measurement and profiling tool for the real performance (CPU, RAM, I/O and other resources) of `lpg` and of each of its components, alone and together. It follows Lucene's benchmark module and luceneutil, and reports empirical data as it is.
+- **Shared datasets.** One catalogue, `tests/datasets/catalogue.json`, fetched with `.config/datasets.sh` into `LPG_DATASETS_DIR`, outside the repository. Both frameworks read the same files; no dataset content enters the repository.
+- Prove correctness with the test framework and measure performance with the benchmark framework.
+
 ## Open-source references
 
 - Before designing or implementing a component, find the open-source project or Rust crate that already solves the problem and study its source; copy it where the licence allows. Follow `.claude/open-source-references.md` for the procedure and the reference lists.
