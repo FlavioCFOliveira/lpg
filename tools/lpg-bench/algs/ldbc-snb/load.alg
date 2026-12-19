@@ -32,6 +32,24 @@
 # of SF1 B6372F1C69A40DB0, TEST 1502 and 1563); CheckIntegrity.
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/ldbc-snb/load.alg
+#
+# Calibration (rmp #129, 2026-12-19; docs/evidence/bench-calibration/, TS-30
+# Calibration): this file was not compared A/A on its own (the calibration's
+# 8-hour budget); algs/calibration/ldbc-snb.alg calibrated its kinds of
+# task.
+# Calibrated kinds in this file: CreateIndex.
+# Not calibrated: CheckIntegrity, EvictOsCache, TxImport, Warm.
+# Smallest input with a stable A/A cv (at most 5 % over 20 processes):
+# SF0.1, the smallest official scale (a smaller sample would break the
+# official parameters of the operations, so no smaller input was
+# calibrated): IS2, IC2, IC8, IC11, IC13 cv 0.7 to 4.3 % per operation, the
+# index builds 1.9 to 3.8 %; IS3 3.7 to 10.0 %; IS1, IS4, IS5, IS6 and IS7
+# (runs of 50 to 90 microseconds) 7.9 to 12.9 %, not stable by this rule.
+# The load ended within warmup.sec in the calibration file and has no A/A
+# figure.
+# Smallest repetition count: 13 runs per operation (warm.skip 3 + 10 kept):
+# IC8 needs all 10 kept runs (8.0 to 9.4 % from 3 or 5); for the other
+# operations 3 kept runs change the cv by at most 1.5 points.
 
 graph.source=snb
 batch.size=1000

@@ -23,6 +23,23 @@
 # load digest of BulkImport.
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/engine/recovery.alg
+#
+# Calibration (rmp #129, 2026-12-19; docs/evidence/bench-calibration/, TS-30
+# Calibration): this file was not compared A/A on its own (the calibration's
+# 8-hour budget); algs/calibration/engine.alg calibrated its kinds of task.
+# Calibrated kinds in this file: BulkImport, GraphDigest.
+# Not calibrated: CheckIntegrity, Recover.
+# Smallest input with a stable A/A cv (at most 5 % over 20 processes):
+# synthetic graphs of 20 000 nodes and 80 000 edges (the smaller of the two
+# calibrated sizes, 20 000 and 80 000 nodes) for ScanLabel (cv 1.3 %),
+# AddNodes with tx.size 100 (2.3 %), Checkpoint (1.3 %), GraphDigest
+# (1.2 %), BulkImport (3.4 %) and 2-hop Expand in batches of 100 (3.2 %;
+# 6.3 % at 80 000 nodes). Batches of 100 indexed lookups (LookupByIndex)
+# stay at 5.7 % at both sizes: not stable by this rule.
+# Smallest repetition count: 13 runs per measured task (warm.skip 3 + 10
+# kept): the cv from 10 kept runs is within 0.9 points of the cv from 20 for
+# every calibrated task; 3 kept runs suffice except for Checkpoint (5.5 % at
+# 20 000 nodes).
 
 graph.source=synthetic
 synthetic.nodes=100000

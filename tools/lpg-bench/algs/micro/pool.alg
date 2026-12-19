@@ -8,6 +8,22 @@
 # page_cache.page_faults, page_cache.evictions, page_cache.evicted_unused.
 # The os:cold and os:cached rows (the laboratory's double-caching run) are
 # valid only with LPG_BENCH_WORK_DIR on persistent storage.
+#
+# Calibration (rmp #129, 2026-12-19; docs/evidence/bench-calibration/, TS-30
+# Calibration): this file was not compared A/A on its own (the calibration's
+# 8-hour budget); algs/calibration/micro.alg calibrated its kinds of task.
+# Calibrated kinds in this file: pool.hit, pool.random.
+# Not calibrated: pool.cleaner, pool.evict, pool.floor, pool.miss,
+# pool.threads.
+# Smallest input with a stable A/A cv (at most 5 % over 20 processes): every
+# calibrated benchmark is stable at the smaller of its two calibrated
+# batches, a quarter of its micro file's batch or less: cv 0.8 to 4.9 %
+# (btree.leaf_search at batch 50 000 the highest), and 0.7 to 2.3 % at the
+# larger batch. The pool benchmarks ran over 16 384 pages instead of 131 072
+# and btree.leaf_search on a graph of 10^4 nodes instead of 10^6.
+# Smallest repetition count: 3 measured runs give a cv within 1.1 points of
+# the cv from 20 for every calibrated benchmark; the micro files keep 20 (10
+# for the slow ones) after their own warmup batches.
 warmup.sec=0
 warm.skip=0
 

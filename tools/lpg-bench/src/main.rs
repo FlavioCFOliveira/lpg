@@ -414,7 +414,7 @@ fn history_main(argv: &[String]) -> Result<(), (u8, String)> {
     print!("{}", lpg_bench::history::trend_text(&t, &alg, &known));
     let page = root.join(format!(
         "history-{}-{}.html",
-        alg.trim_end_matches(".alg"),
+        alg.trim_end_matches(".alg").replace('/', "-"),
         args.metric.name()
     ));
     std::fs::write(&page, lpg_bench::history::html(&t, &alg, &known))

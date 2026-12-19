@@ -48,6 +48,29 @@
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/algorithms/quick.alg
 #      (I/O and durability columns are valid on persistent storage only.)
+#
+# Calibration (rmp #129, 2026-12-19; docs/evidence/bench-calibration/, TS-30
+# Calibration): this file was not compared A/A on its own (the calibration's
+# 8-hour budget); algs/calibration/algorithms.alg calibrated one entry of
+# each main family through Algorithm.
+# Calibrated entries in this file: 034, 035, 042, 063, 083, 093, 120.
+# Not calibrated: 001, 002, 003, 004, 006, 007, 008, 009, 011, 013, 014,
+# 015, 018, 019, 020, 021, 023, 024, 025, 026, 027, 028, 029, 030, 031, 032,
+# 038, 039, 040, 041, 043, 044, 045, 059, 061, 062, 064, 065, 076, 077, 078,
+# 080, 081, 082, 084, 085, 086, 089, 090, 091, 105, 106, 107, 112, 113, 114,
+# 115, 116, 117, 121, 123, 128, 143, 147, 149, 151, 153, 154, 155, 157, 161,
+# 163, 169, 171, 173, 174, 176, 177, 178, 180, 181, 187, 188, 189, 190, 194,
+# 203, 204, 205, 206; GraphalyticsKernel, GqlWrite and QueryAll runs where
+# present.
+# Smallest input with a stable A/A cv (at most 5 % over 20 processes): a
+# wiki-Talk prefix of 2 000 vertices and 132 461 edges: sampled betweenness
+# (035), label propagation (063), PageRank (042), WCC (083), k-core (093)
+# and triangle count (120) cv 1.5 to 4.7 %; degree (034) 5.5 % (not stable
+# by this rule). The 500-vertex prefix ended within warmup.sec and has no
+# figure; the size rounds and development data of this suite were not
+# compared A/A.
+# Smallest repetition count: 8 runs (warm.skip 3 + 5 kept): 3 kept runs give
+# a cv within 0.8 points of the cv from 5.
 
 graph.source=graphalytics:example-directed
 memory.cap=256M

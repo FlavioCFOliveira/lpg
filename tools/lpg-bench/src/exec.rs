@@ -494,9 +494,22 @@ fn logic(node: &mut RunNode, th: &mut Thread<'_>) -> Result<Done, TaskError> {
         RunNode::Leaf(l) => {
             // The test-only plant of rmp #121 (`planted.*`): extra CPU
             // time inside the measured interval, and a wrong result check.
+            // A relative cost (rmp #129) spins after the logic for its
+            // share of the logic's own time, still inside the interval.
             let wrong = lpg::bench::planted::apply(&l.name);
+            let share = th.run.planted_share(&l.name);
             crate::task::set_planted_wrong(wrong);
+            let t0 = share.map(|_| mono_ns());
             let r = l.task.do_logic(&mut ctx(th));
+            if let (Some(f), Some(t0)) = (share, t0) {
+                #[allow(
+                    clippy::cast_precision_loss,
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss
+                )]
+                let extra = ((mono_ns() - t0) as f64 * f) as u64;
+                crate::run::spin_ns(extra);
+            }
             crate::task::set_planted_wrong(false);
             let n = r?;
             Ok(Done {
@@ -574,8 +587,11 @@ pub(crate) fn run_and_maybe_stats(
     if node.depth() <= max_depth && !never_log_start(node) {
         run.log(&format!("------------> starting task: {}", node.name()));
     }
-    setup(node, th)?;
+    // A stale label must not reach this run, but a label its `setup` sets
+    // is the run's own (`SnbOp` and `SnbUpdate` choose their operation in
+    // `setup`): clear before `setup`, never after it (rmp #129 FINDING).
     th.label = None;
+    setup(node, th)?;
     let round = run.config().round();
     let pending = run.points().mark_start();
     let live0 = run.live_workers.load(Ordering::Relaxed);

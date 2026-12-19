@@ -47,6 +47,23 @@
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/algorithms/isomorphism.alg
 #      (I/O and durability columns are valid on persistent storage only.)
+#
+# Calibration (rmp #129, 2026-12-19; docs/evidence/bench-calibration/, TS-30
+# Calibration): this file was not compared A/A on its own (the calibration's
+# 8-hour budget); algs/calibration/algorithms.alg calibrated one entry of
+# each main family through Algorithm.
+# Calibrated entries in this file: none.
+# Not calibrated: 189, 190; GraphalyticsKernel, GqlWrite and QueryAll runs
+# where present.
+# Smallest input with a stable A/A cv (at most 5 % over 20 processes): a
+# wiki-Talk prefix of 2 000 vertices and 132 461 edges: sampled betweenness
+# (035), label propagation (063), PageRank (042), WCC (083), k-core (093)
+# and triangle count (120) cv 1.5 to 4.7 %; degree (034) 5.5 % (not stable
+# by this rule). The 500-vertex prefix ended within warmup.sec and has no
+# figure; the size rounds and development data of this suite were not
+# compared A/A.
+# Smallest repetition count: 8 runs (warm.skip 3 + 5 kept): 3 kept runs give
+# a cv within 0.8 points of the cv from 5.
 
 graph.source=snb:subgraph(n=sizes.knows, seed=1, types=KNOWS)
 memory.cap=1G

@@ -450,3 +450,50 @@ fn memory_stays_flat_over_many_task_runs() {
         "every run is recorded"
     );
 }
+
+/// rmp #129 FINDING: a label a task sets in its unmeasured `setup` (as
+/// `SnbOp` and `SnbUpdate` do when they choose their operation) is the
+/// run's label; the executor erased it after `setup`, so the runs of
+/// several operations shared one key and one median. `SetupLabel`
+/// labels each run `L: op <i>` in `setup`, cycling over three operations.
+#[test]
+fn a_label_set_in_setup_labels_the_run() {
+    use lpg_bench::task::{PerfTask, TaskCtx, TaskError};
+    #[derive(Clone, Default)]
+    struct SetupLabel(u64);
+    impl PerfTask for SetupLabel {
+        fn setup(&mut self, ctx: &mut TaskCtx<'_>) -> Result<(), TaskError> {
+            ctx.set_label("L", &format!("op {}", self.0 % 3));
+            self.0 += 1;
+            Ok(())
+        }
+        fn do_logic(&mut self, _: &mut TaskCtx<'_>) -> Result<u64, TaskError> {
+            Ok(1)
+        }
+        fn clone_task(&self) -> Box<dyn PerfTask> {
+            Box::new(self.clone())
+        }
+    }
+    let mut reg = lpg_bench::task::Registry::builtin();
+    reg.register("SetupLabel", |_| {
+        Ok(Box::new(SetupLabel::default()) as Box<dyn PerfTask>)
+    });
+    let text = format!("{P}{{ \"S\" SetupLabel }} : 6\n");
+    let mut b = lpg_bench::Benchmark::from_text(&text, &[], &reg, support::opts(1)).expect("build");
+    b.execute().expect("run");
+    let labels: Vec<String> = stats_of(&b, "SetupLabel")
+        .iter()
+        .map(|s| {
+            s.label.as_ref().map_or_else(
+                || "none".to_owned(),
+                |l| format!("{}: {}", l.category, l.task),
+            )
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "L: op 0", "L: op 1", "L: op 2", "L: op 0", "L: op 1", "L: op 2"
+        ]
+    );
+}

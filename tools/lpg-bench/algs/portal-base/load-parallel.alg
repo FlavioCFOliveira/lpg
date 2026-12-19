@@ -32,6 +32,23 @@
 # #109 report; CheckIntegrity.
 #
 # Run: LPG_BENCH_WORK_DIR=<persistent dir> lpg-bench run algs/portal-base/load-parallel.alg
+#
+# Calibration (rmp #129, 2026-12-19; docs/evidence/bench-calibration/, TS-30
+# Calibration): this file was not compared A/A on its own (the calibration's
+# 8-hour budget); algs/calibration/portal-base.alg calibrated its kinds of
+# task.
+# Calibrated kinds in this file: BulkImport, CreateIndex.
+# Not calibrated: CheckIntegrity, PortalBaseOracle, TxImport.
+# Smallest input with a stable A/A cv (at most 5 % over 20 processes): a
+# random-walk sample of 40 000 nodes and 215 539 edges of the dev set: the
+# nine aggregations of queries.tasks cv 1.3 to 3.0 %, TwoHop 4.4 %, WCC
+# 0.5 %, PageRank 0.7 %; batches of 100 indexed lookups by contract id 7.0 %
+# (not stable by this rule). At 10 000 nodes WCC (1.0 %) and PageRank
+# (0.8 %) are stable; the queries and lookups of that size all ended within
+# warmup.sec (5 s) and have no figure. The dev set itself was not compared
+# A/A (one aggregation takes 1 to 3 s there).
+# Smallest repetition count: 3 kept runs give a cv within 0.5 points of the
+# cv from 10 (task.repeat.count 13, warm.skip 3).
 
 graph.source=portal-base
 batch.size=1000

@@ -345,3 +345,103 @@ fn planted_wrong_result_fails_naming_both_checksums() {
     );
     assert!(c.report.is_none(), "a failed comparison keeps no report");
 }
+
+/// rmp #129: `planted.cost` takes a duration or a percentage of the run's
+/// own logic time; anything else is refused.
+#[test]
+fn planted_cost_parses_a_duration_or_a_percentage() {
+    use lpg_bench::run::{PlantedCost, parse_planted_cost};
+    use std::time::Duration;
+    assert_eq!(
+        parse_planted_cost("5ms").unwrap(),
+        PlantedCost::Absolute(Duration::from_millis(5))
+    );
+    assert_eq!(parse_planted_cost("10%").unwrap(), PlantedCost::Share(0.1));
+    assert_eq!(
+        parse_planted_cost(" 0 % ").unwrap(),
+        PlantedCost::Share(0.0)
+    );
+    for bad in ["-1%", "x%", "inf%", "NaN%", "5 apples"] {
+        assert!(parse_planted_cost(bad).is_err(), "{bad} must be refused");
+    }
+}
+
+/// rmp #129: a relative planted cost adds its share of each run's own
+/// logic time to the planted task only, inside the measured interval.
+/// `Busy` spins 50 ms, so with 20 % each of its runs lasts at least 60 ms
+/// and with 100 % at least 100 ms; `Count`, unplanted, stays instant.
+#[test]
+fn relative_planted_cost_adds_its_share_to_the_planted_task_only() {
+    use crate::support::{run, stats_of};
+    for (pct, floor_ms) in [(20u64, 60u64), (100, 100)] {
+        let text = format!(
+            "print.props=false\nlog.step=0\nplanted.task=Busy\nplanted.cost={pct}%\n\
+             {{ \"B\" Busy }} : 3\n{{ \"C\" Count }} : 3\n"
+        );
+        let (b, _, _) = run(&text, 1);
+        let busy = stats_of(&b, "Busy");
+        assert_eq!(busy.len(), 3);
+        for s in &busy {
+            assert!(
+                s.elapsed_ns >= floor_ms * 1_000_000,
+                "{pct} %: a planted Busy run took {} ns, under {floor_ms} ms",
+                s.elapsed_ns
+            );
+        }
+        for s in stats_of(&b, "Count") {
+            assert!(
+                s.elapsed_ns < 5_000_000,
+                "{pct} %: the unplanted Count took {} ns",
+                s.elapsed_ns
+            );
+        }
+    }
+}
+
+/// rmp #129 FINDING: the harness copy that `compare` builds for each
+/// competitor holds every path its manifest names, so that cargo can
+/// resolve it: the vendored `mod-alloc` of `[patch.crates-io]` (rmp #217)
+/// was missing, and every comparison failed at its build with "patch
+/// location ... does not contain packages matching `mod-alloc`". Checks
+/// the copy with `cargo metadata --offline`, which resolves the manifest,
+/// its patches and its path dependencies without building.
+#[test]
+fn harness_copy_resolves_its_manifest_and_patches() {
+    let from = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let tree = from.join("../..").canonicalize().unwrap();
+    let to = Scratch::results("b121-harness-copy");
+    let copy = to.path().join("lpg-bench");
+    lpg_bench::compare::copy_harness(from, &copy, &tree).expect("copy the harness");
+    assert!(copy.join("vendor/mod-alloc/Cargo.toml").is_file());
+    let out = Command::new(env!("CARGO"))
+        .args([
+            "metadata",
+            "--offline",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(copy.join("Cargo.toml"))
+        .output()
+        .expect("run cargo metadata");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let meta: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let mod_alloc = meta["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "mod-alloc")
+        .expect("mod-alloc resolved");
+    assert!(
+        mod_alloc["manifest_path"]
+            .as_str()
+            .unwrap()
+            .starts_with(copy.to_str().unwrap()),
+        "the patch must resolve to the copy's vendor directory: {}",
+        mod_alloc["manifest_path"]
+    );
+}

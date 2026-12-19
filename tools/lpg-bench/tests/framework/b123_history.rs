@@ -293,3 +293,32 @@ fn streamed_run_record_equals_the_whole_file_one() {
     let appended: Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
     assert_eq!(appended, streamed);
 }
+
+/// Equal file names in different suite folders keep different names, so
+/// their records never share a chart or a check (rmp #129 NOTE 2122).
+#[test]
+fn equal_file_names_in_different_suites_are_apart() {
+    assert_eq!(
+        history::alg_name("algs/engine/cache.alg"),
+        "engine/cache.alg"
+    );
+    assert_eq!(
+        history::alg_name("/x/tools/lpg-bench/algs/ldbc-snb/cache.alg"),
+        "ldbc-snb/cache.alg"
+    );
+    assert_eq!(history::alg_name("./algs/micro/wal.alg"), "micro/wal.alg");
+    assert_eq!(history::alg_name("/tmp/scratch/x157.alg"), "x157.alg");
+    assert_eq!(history::alg_name("t.alg"), "t.alg");
+    let mut a = record("r1", "2026-12-19T00:00:00Z", "c1", "cpu", 10.0, 1.0, 20);
+    let mut b = record("r2", "2026-12-19T01:00:00Z", "c2", "cpu", 20.0, 1.0, 20);
+    a["alg"] = json!(history::alg_name("algs/engine/cache.alg"));
+    b["alg"] = json!(history::alg_name("algs/ldbc-snb/cache.alg"));
+    let recs = load(&[a, b]);
+    let t = history::trend(&recs, "engine/cache.alg", None, Metric::Time);
+    assert_eq!(
+        t.records.len() + t.apart.len(),
+        1,
+        "one record of engine/cache.alg"
+    );
+    assert_eq!(t.records[0].run_id, "r1");
+}

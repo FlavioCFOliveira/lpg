@@ -370,3 +370,43 @@ fn results_file_round_trip() {
         assert_eq!(back.len(), h["count"].as_u64().unwrap());
     }
 }
+
+/// rmp #129, probe overhead: a row whose counting-allocator overhead (its
+/// allocations times the calibrated cost of one, the `allocProbe` column)
+/// exceeds 1 % of its elapsed time carries the note `allocProbe>1%`; a row
+/// that does not allocate does not. `Allocs` makes 200 000 small
+/// allocations back to back (each costs a few ns more when counted, a
+/// share far above 1 % of an allocation's own time); `Busy` spins 50 ms
+/// without allocating.
+#[test]
+fn allocation_heavy_rows_are_flagged_above_one_percent_probe_overhead() {
+    use std::sync::Arc;
+    let log = Arc::new(support::Log::default());
+    let mut reg = support::registry(&log);
+    support::add(&mut reg, &log, "Allocs", |_, _| {
+        let mut keep = 0usize;
+        for i in 0..200_000usize {
+            let b = std::hint::black_box(Box::new(i));
+            keep = keep.wrapping_add(*b);
+        }
+        Ok(u64::from(std::hint::black_box(keep) > 0))
+    });
+    let text = "print.props=false\nlog.step=0\n{ \"A\" Allocs } : 3\n{ \"B\" Busy } : 2\n";
+    let mut b = lpg_bench::Benchmark::from_text(text, &[], &reg, support::opts(5)).expect("build");
+    b.execute().expect("run");
+    let stats = b.run_data().points().task_stats();
+    let rep = report::compute(Kind::SumByName, None, &stats);
+    let out = report::render(&rep, b.run_data());
+    let line = |name: &str| {
+        out.lines()
+            .find(|l| l.starts_with(&format!("{name} ")))
+            .unwrap_or_else(|| panic!("no row {name} in\n{out}"))
+            .to_owned()
+    };
+    assert!(line("Allocs").contains("allocProbe>1%"), "{out}");
+    assert!(!line("Busy").contains("allocProbe>1%"), "{out}");
+    assert!(
+        out.contains("allocProbe>1% = the counting allocator"),
+        "{out}"
+    );
+}

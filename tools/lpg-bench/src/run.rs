@@ -86,27 +86,85 @@ pub struct PerfRunData {
     /// The state of the database, read, algorithm and cache tasks (rmp
     /// #119, #120, #192, #193).
     ext: crate::ext::RunExt,
+    /// The relative planted cost and its task (`planted.cost=N%`).
+    planted_share: Option<(String, f64)>,
+}
+
+/// A planted extra cost (`planted.cost`; rmp #121, #129).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PlantedCost {
+    /// A fixed extra CPU time per run: a duration (`5ms`).
+    Absolute(std::time::Duration),
+    /// An extra CPU time per run equal to this share of the run's own
+    /// measured logic time: a percentage (`5%` is 0.05). The calibration
+    /// of rmp #129 plants 1 %, 5 % and 10 % this way, so that the planted
+    /// change is the stated share of every run whatever the task's mean.
+    Share(f64),
+}
+
+/// Parses `planted.cost`: a duration as `task.timeout` takes it, or a
+/// percentage `N%` with a finite `N` of at least 0.
+///
+/// # Errors
+///
+/// A value that is neither.
+pub fn parse_planted_cost(text: &str) -> Result<PlantedCost, String> {
+    let t = text.trim();
+    if let Some(n) = t.strip_suffix('%') {
+        let x: f64 = n
+            .trim()
+            .parse()
+            .map_err(|e| format!("planted.cost: {text:?} is not a percentage: {e}"))?;
+        if !x.is_finite() || x < 0.0 {
+            return Err(format!(
+                "planted.cost: {text:?}: a percentage must be finite and at least 0"
+            ));
+        }
+        return Ok(PlantedCost::Share(x / 100.0));
+    }
+    crate::tasks::parse_duration(t)
+        .map(PlantedCost::Absolute)
+        .map_err(|e| format!("planted.cost: {e}"))
 }
 
 /// Applies the test-only plant of the competition runner's tests (rmp
 /// #121): `planted.task=<task name>`, `planted.cost=<duration>` (extra CPU
-/// time inside each of its runs) and `planted.wrong=true` (its result
-/// checks get another value), through `lpg::bench::planted`. Without
-/// `planted.task` any earlier plant is removed.
-fn plant(config: &Config) -> Result<(), String> {
+/// time inside each of its runs) or `planted.cost=<N>%` (extra CPU time of
+/// N % of each run's own logic time, rmp #129), and `planted.wrong=true`
+/// (its result checks get another value). The absolute cost and the wrong
+/// result go through `lpg::bench::planted`; the relative cost is returned,
+/// with its task, for the executor (`exec.rs`), since it depends on the
+/// run's measured time. Without `planted.task` any earlier plant is
+/// removed.
+fn plant(config: &Config) -> Result<Option<(String, f64)>, String> {
     let Some(task) = config.get_str("planted.task") else {
         lpg::bench::planted::clear();
-        return Ok(());
+        return Ok(None);
     };
     let cost = match config.get_str("planted.cost") {
-        Some(c) => crate::tasks::parse_duration(c).map_err(|e| format!("planted.cost: {e}"))?,
-        None => std::time::Duration::ZERO,
+        Some(c) => parse_planted_cost(c)?,
+        None => PlantedCost::Absolute(std::time::Duration::ZERO),
     };
     let wrong = config
         .get("planted.wrong", false)
         .map_err(|e| e.to_string())?;
-    lpg::bench::planted::set(task, cost, wrong);
-    Ok(())
+    let (extra, share) = match cost {
+        PlantedCost::Absolute(d) => (d, None),
+        PlantedCost::Share(f) => (std::time::Duration::ZERO, Some((task.to_owned(), f))),
+    };
+    lpg::bench::planted::set(task, extra, wrong);
+    Ok(share)
+}
+
+/// Spins on the CPU (not a sleep) for `ns` nanoseconds of
+/// `CLOCK_MONOTONIC`: the relative planted cost, as
+/// `lpg::bench::planted::apply` spins for the absolute one.
+pub(crate) fn spin_ns(ns: u64) {
+    let end = mono_ns().saturating_add(ns);
+    let mut x = 0u64;
+    while mono_ns() < end {
+        x = std::hint::black_box(x.wrapping_add(1));
+    }
 }
 
 impl PerfRunData {
@@ -136,7 +194,7 @@ impl PerfRunData {
         let threads = config
             .get("probe.threads", false)
             .map_err(|e| e.to_string())?;
-        plant(&config)?;
+        let planted_share = plant(&config)?;
         // `alloc.count=false` (rmp #122 DECISION): the run times without
         // the counting allocator's overhead; every allocation figure is
         // then unavailable. Set before the calibration, which then has no
@@ -174,7 +232,18 @@ impl PerfRunData {
             live_workers: AtomicU64::new(0),
             started_workers: AtomicU64::new(0),
             ext: crate::ext::RunExt::default(),
+            planted_share,
         })
+    }
+
+    /// The relative planted cost of the task named `task` (a share of its
+    /// run's logic time), when `planted.cost=N%` plants it.
+    #[must_use]
+    pub(crate) fn planted_share(&self, task: &str) -> Option<f64> {
+        self.planted_share
+            .as_ref()
+            .filter(|(t, _)| t == task)
+            .map(|(_, f)| *f)
     }
 
     /// The configuration.

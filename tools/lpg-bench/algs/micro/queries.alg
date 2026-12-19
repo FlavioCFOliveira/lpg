@@ -5,6 +5,21 @@
 # Interactive short reads IS1-IS7 on a small SNB-shaped graph. Port of
 # lpg's src/lab/micro.rs: every statement's rows are compared with the
 # reference evaluation.
+#
+# Calibration (rmp #129, 2026-12-19; docs/evidence/bench-calibration/, TS-30
+# Calibration): this file was not compared A/A on its own (the calibration's
+# 8-hour budget); algs/calibration/micro.alg calibrated its kinds of task.
+# Calibrated kinds in this file: none.
+# Not calibrated: query.layout, query.layout_insert, query.snb_short.
+# Smallest input with a stable A/A cv (at most 5 % over 20 processes): every
+# calibrated benchmark is stable at the smaller of its two calibrated
+# batches, a quarter of its micro file's batch or less: cv 0.8 to 4.9 %
+# (btree.leaf_search at batch 50 000 the highest), and 0.7 to 2.3 % at the
+# larger batch. The pool benchmarks ran over 16 384 pages instead of 131 072
+# and btree.leaf_search on a graph of 10^4 nodes instead of 10^6.
+# Smallest repetition count: 3 measured runs give a cv within 1.1 points of
+# the cv from 20 for every calibrated benchmark; the micro files keep 20 (10
+# for the slow ones) after their own warmup batches.
 warmup.sec=0
 warm.skip=0
 

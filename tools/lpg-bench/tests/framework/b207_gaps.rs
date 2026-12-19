@@ -403,3 +403,39 @@ fn every_shipped_gql_parameter_runs() {
         .collect();
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// rmp #129 FINDING: `GraphalyticsKernel` on a prefix sample whose size is
+/// a by-round property prepares each round's sample anew, so that its
+/// result is checked against that round's vertices and its result check
+/// has one key per size. Before the fix the kernel kept the first round's
+/// vertex map and failed in the second round with "no vertex has element".
+/// Reads the prepared quick-tier graph `example-directed` (10 vertices).
+#[test]
+fn graphalytics_kernel_follows_a_by_round_prefix_size() {
+    let work = Scratch::ram("b207-prefix-rounds");
+    let text = "print.props=false\nlog.step=0\n\
+        graph.source=graphalytics:example-directed:prefix(n=gsize)\ngsize=n:4:8\n\
+        batch.size=1000\nmemory.cap=64M\n\
+        { \"Size\"\n ResetSystemErase\n CreateDatabase\n BulkImport\n\
+          { \"BFS\" GraphalyticsKernel(bfs) } : 2\n\
+          { \"WCC\" GraphalyticsKernel(wcc) } : 2\n\
+          CloseDatabase\n NewRound\n} : 2\n";
+    let r = bin("b207-prefix-rounds", text, work.path(), &[], &[]);
+    assert!(r.ok, "{}", r.all());
+    let keys: std::collections::BTreeSet<String> = r
+        .lines
+        .iter()
+        .filter(|l| l["type"] == "check")
+        .filter_map(|l| l["key"].as_str())
+        .filter(|k| k.starts_with("graphalytics:"))
+        .map(str::to_owned)
+        .collect();
+    let want: std::collections::BTreeSet<String> = ["4", "8"]
+        .iter()
+        .flat_map(|n| {
+            ["bfs", "wcc"]
+                .map(|k| format!("graphalytics:graphalytics:example-directed:prefix(n={n}):{k}"))
+        })
+        .collect();
+    assert_eq!(keys, want, "{}", r.all());
+}

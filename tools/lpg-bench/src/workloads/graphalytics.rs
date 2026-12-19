@@ -446,9 +446,31 @@ struct GraphalyticsKernel {
     kernel: Kernel,
     mode: Mode,
     prepared: Option<Arc<Prepared>>,
+    /// The source `prepared` was made for ([`source_key`]): a change by
+    /// round or by `SetProp` makes it again (rmp #129 FINDING).
+    prepared_for: String,
     last: Option<Vec<Vec<Value>>>,
     /// The `AlgorithmProject` or `AlgorithmPhases` task of the other modes.
     inner: Option<Box<dyn PerfTask>>,
+}
+
+/// The source as the current round resolves it: the scaled
+/// `graph.source`, and for a prefix sample the base graph with the size
+/// read in this round, as `graphalytics:kgs:prefix(n=2000)` (a by-round
+/// `n` names a property). Two rounds with different sizes are two
+/// sources: a kernel prepared for one must not check the other's result,
+/// and their result checks must not share a key (rmp #129 FINDING: a
+/// by-round prefix size failed with "no vertex has element 956").
+fn source_key(run: &crate::run::PerfRunData) -> Result<String, TaskError> {
+    let spec = crate::feeds::scaled_source(run)?;
+    match crate::feeds::subgraph::parse(&spec) {
+        Some(Ok(sp)) if sp.method == crate::feeds::subgraph::Method::Prefix => {
+            let cfg = run.config();
+            let n = sp.n_in(&cfg, cfg.round()).map_err(fatal)?;
+            Ok(format!("{}:prefix(n={n})", sp.base.trim()))
+        }
+        _ => Ok(spec),
+    }
 }
 
 /// Reads the graph's inputs; `full` also reads the reference output and the
@@ -654,7 +676,7 @@ fn prepare(ctx: &TaskCtx<'_>, kernel: Kernel, full: bool) -> Result<Prepared, Ta
     }
     Ok(Prepared {
         source: if prefix.is_some() {
-            spec.clone()
+            source_key(run)?
         } else {
             props.name
         },
@@ -738,8 +760,12 @@ impl PerfTask for GraphalyticsKernel {
     }
 
     fn setup(&mut self, ctx: &mut TaskCtx<'_>) -> Result<(), TaskError> {
-        if self.prepared.is_none() {
+        let key = source_key(ctx.run)?;
+        if self.prepared.is_none() || self.prepared_for != key {
             self.prepared = Some(Arc::new(prepare(ctx, self.kernel, self.mode == Mode::Run)?));
+            self.prepared_for = key;
+            // The other modes' task holds the parameters of the old source.
+            self.inner = None;
         }
         let (name, extra) = match self.mode {
             Mode::Run => return Ok(()),
@@ -811,6 +837,7 @@ impl PerfTask for GraphalyticsKernel {
             kernel: self.kernel,
             mode: self.mode,
             prepared: self.prepared.clone(),
+            prepared_for: self.prepared_for.clone(),
             last: None,
             inner: None,
         })
@@ -850,6 +877,7 @@ pub fn register(r: &mut Registry) {
             kernel,
             mode,
             prepared: None,
+            prepared_for: String::new(),
             last: None,
             inner: None,
         }) as Box<dyn PerfTask>)

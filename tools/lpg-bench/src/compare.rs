@@ -259,8 +259,9 @@ struct Build {
 }
 
 /// Copies the harness sources (`Cargo.toml`, `Cargo.lock`, `build.rs`,
-/// `src/`, `algs/`) to `to`, with the `lpg` path dependency pointing at `tree`.
-fn copy_harness(from: &Path, to: &Path, tree: &Path) -> Result<(), String> {
+/// `src/`, `algs/`, `vendor/`) to `to`, with the `lpg` path dependency
+/// pointing at `tree`.
+pub fn copy_harness(from: &Path, to: &Path, tree: &Path) -> Result<(), String> {
     fn copy_dir(a: &Path, b: &Path) -> Result<(), String> {
         std::fs::create_dir_all(b).map_err(|e| format!("create {}: {e}", b.display()))?;
         for e in std::fs::read_dir(a).map_err(|e| format!("list {}: {e}", a.display()))? {
@@ -295,6 +296,10 @@ fn copy_harness(from: &Path, to: &Path, tree: &Path) -> Result<(), String> {
         std::fs::copy(from.join(f), to.join(f)).map_err(|e| format!("copy {f}: {e}"))?;
     }
     copy_dir(&from.join("src"), &to.join("src"))?;
+    // `[patch.crates-io]` names the vendored `mod-alloc` by the relative
+    // path `vendor/mod-alloc` (rmp #217): without it the copy does not
+    // build (rmp #129 FINDING).
+    copy_dir(&from.join("vendor"), &to.join("vendor"))?;
     // `src/tasks/algo.rs` embeds `algs/algorithms/complexity.tsv`
     // (`include_str!`): the suites go with the sources (rmp #121 FINDING).
     copy_dir(&from.join("algs"), &to.join("algs"))

@@ -24,7 +24,9 @@
 //!   one by one (a group with only failures still has its row);
 //! * notes: `shared` (process-wide figures shared with concurrent tasks),
 //!   `batch` (shorter than 100 empty probe intervals: batch as
-//!   `{ X > : N`), `multiplexed` (hardware counters not on the PMU the whole
+//!   `{ X > : N`), `allocProbe>1%` (the counting allocator's overhead,
+//!   the `allocProbe` column, above 1 % of the elapsed time; rmp #129),
+//!   `multiplexed` (hardware counters not on the PMU the whole
 //!   time);
 //! * the noise warnings, the probe overhead and, on `tmpfs`, the "tmpfs:
 //!   not representative" mark of the I/O and durability columns;
@@ -440,7 +442,29 @@ fn columns(
     c
 }
 
-fn notes(s: Option<&TaskStats>, failed: usize) -> String {
+/// Whether the counting allocator's overhead on the runs of `s` (its
+/// allocation count times the calibrated cost per allocation, the
+/// `allocProbe` column) exceeds 1 % of their elapsed time: the probe
+/// overhead rule of rmp #129 (TS-30 Measurement model, Probe overhead).
+/// The `batch` note covers the timer probe; batching does not lower this
+/// share, which grows with the allocations per run, so the row is flagged.
+fn alloc_probe_above_1pct(
+    s: &TaskStats,
+    ovh: &Result<crate::probes::calibrate::AllocOverhead, String>,
+) -> bool {
+    let (Ok(o), Ok(a)) = (ovh, &s.resources.alloc) else {
+        return false;
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let elapsed = s.elapsed_ns as f64;
+    elapsed > 0.0 && o.of(a.count, s.shared) > 0.01 * elapsed
+}
+
+fn notes(
+    s: Option<&TaskStats>,
+    failed: usize,
+    ovh: &Result<crate::probes::calibrate::AllocOverhead, String>,
+) -> String {
     let mut n = Vec::new();
     if let Some(s) = s {
         if s.shared {
@@ -448,6 +472,9 @@ fn notes(s: Option<&TaskStats>, failed: usize) -> String {
         }
         if s.needs_batching {
             n.push("batch".to_owned());
+        }
+        if alloc_probe_above_1pct(s, ovh) {
+            n.push("allocProbe>1%".to_owned());
         }
         if s.resources
             .hw
@@ -506,11 +533,8 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
         .unwrap_or_default();
     let hw = run.probes().hw_status();
     let tmpfs = run.environment().tmpfs();
-    let mut cols = columns(
-        &metrics,
-        hw.is_ok(),
-        run.calibration().alloc_overhead.clone(),
-    );
+    let ovh = run.calibration().alloc_overhead.clone();
+    let mut cols = columns(&metrics, hw.is_ok(), ovh.clone());
     // The cache verdict (rmp #192): its rule and figures are in the cache
     // diagnosis at the end of the run.
     match crate::cache::Thresholds::from_config(&cfg) {
@@ -560,7 +584,7 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
                 None => line.push("-".into()),
             }
         }
-        line.push(notes(row.stats.as_ref(), row.failures.len()));
+        line.push(notes(row.stats.as_ref(), row.failures.len(), &ovh));
         table.push(line);
     }
     let widths: Vec<usize> = (0..header.len())
@@ -660,8 +684,9 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
     }
     out.push_str(
         "notes: shared = process-wide figures shared with concurrent tasks; batch = shorter than \
-         100 empty probe intervals, batch as { X > : N; multiplexed = hardware counters not on \
-         the PMU the whole time; failed N = runs that failed, were refused or timed out\n",
+         100 empty probe intervals, batch as { X > : N; allocProbe>1% = the counting allocator \
+         added more than 1 % to the elapsed time (allocProbe column; alloc.count=false times \
+         without it); multiplexed = hardware counters not on the PMU the whole time; failed N = runs that failed, were refused or timed out\n",
     );
     out.push_str(
         "durability: lpg has no mode that turns fsync off, so no durability setting exists\n",

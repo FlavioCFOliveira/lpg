@@ -34,6 +34,21 @@
 # 9B52DD2F79EE73A6, TEST 1568); CheckIntegrity.
 #
 # Run: LPG_BENCH_WORK_DIR=<dir> lpg-bench run algs/graphalytics/load.alg --set graph.source=graphalytics:<graph>
+#
+# Calibration (rmp #129, 2026-12-19; docs/evidence/bench-calibration/, TS-30
+# Calibration): this file was not compared A/A on its own (the calibration's
+# 8-hour budget); algs/calibration/graphalytics.alg calibrated its kinds of
+# task.
+# Calibrated kinds in this file: BulkImport.
+# Not calibrated: CheckIntegrity, EvictOsCache, TxImport, Warm.
+# Smallest input with a stable A/A cv (at most 5 % over 20 processes): kgs
+# prefixes n=500 (956 vertices, 27 647 edges): LCC, PR, SSSP and WCC cv 0.4
+# to 0.75 % (BFS and CDLP of that size ended within warmup.sec and have no
+# figure); n=1000 (1 929 vertices, 69 342 edges): all six kernels 0.33 to
+# 0.76 %. The development prefixes of the suite files are larger and were
+# not compared A/A.
+# Smallest repetition count: 3 kept runs give a cv of at most 1.4 % for
+# every kernel (13 runs: warm.skip 3 + 10).
 
 graph.source=graphalytics:example-directed
 batch.size=1000

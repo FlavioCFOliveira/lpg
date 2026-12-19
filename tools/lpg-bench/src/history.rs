@@ -24,9 +24,10 @@
 //! type and cargo profile (TS-30), and of one statistic: a `run` record's
 //! figures are mean ± sd over the runs of one process, a `compare`
 //! record's over the per-process medians, and the two are never mixed.
-//! The other records are listed apart. The #192 cache and #193 attribution
-//! figures are not recorded: those parts do not exist yet, and each record
-//! says so.
+//! The other records are listed apart. Each record also holds the run's
+//! #192 cache diagnosis and #193 attribution ([`diagnosis`]), and their
+//! per-task figures as diagnosis metrics ([`Metric::DIAGNOSIS`]) that
+//! `history --metric` trends.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -245,6 +246,27 @@ pub fn run_tasks(p: &ProcessResults) -> Value {
     Value::Object(out)
 }
 
+/// The name a record keeps for the `.alg` at `alg_path`: the path below
+/// the last `algs` directory (`engine/cache.alg`), so that equal file
+/// names in different suite folders never share a chart or a check;
+/// the file name when the path has no `algs` directory (a scratch file).
+#[must_use]
+pub fn alg_name(alg_path: &str) -> String {
+    let parts: Vec<&str> = Path::new(alg_path)
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(n) => n.to_str(),
+            _ => None,
+        })
+        .collect();
+    match parts.iter().rposition(|p| *p == "algs") {
+        Some(i) if i + 1 < parts.len() => parts[i + 1..].join("/"),
+        _ => Path::new(alg_path)
+            .file_name()
+            .map_or_else(|| alg_path.to_owned(), |n| n.to_string_lossy().into_owned()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn base_record(
     kind: &str,
@@ -256,9 +278,7 @@ fn base_record(
     seed: &str,
     environment: &Value,
 ) -> Value {
-    let alg = Path::new(alg_path)
-        .file_name()
-        .map_or_else(|| alg_path.to_owned(), |n| n.to_string_lossy().into_owned());
+    let alg = alg_name(alg_path);
     json!({
         "type": "history",
         "format": FORMAT,
@@ -671,7 +691,7 @@ pub struct Trend<'a> {
     pub metric: Metric,
 }
 
-/// Selects the records of `alg` (a file name): the main group is the
+/// Selects the records of `alg` (an [`alg_name`]): the main group is the
 /// latest completed record's.
 #[must_use]
 pub fn trend<'a>(all: &'a [Record], alg: &str, task: Option<&str>, metric: Metric) -> Trend<'a> {
