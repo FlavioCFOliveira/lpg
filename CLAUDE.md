@@ -72,7 +72,8 @@ How Claude Code and its subagents work in this repository. `README.md` defines t
 ## Git
 
 - Default remote: `xumiga` (`git@wg32:/xumiga/lpg.git`); `main` tracks `xumiga/main`.
-- Mirror remote: `Github` (`git@github.com:FlavioCFOliveira/lpg.git`); push to it only when asked.
+- Mirror remote: `Github` (`git@github.com:FlavioCFOliveira/lpg.git`).
+- Keep both remotes identical: every push goes to `xumiga` and `Github` in the same step. Pushes are fast-forward only; if either remote rejects one, stop and report.
 
 ## Documentation
 
@@ -80,5 +81,5 @@ How Claude Code and its subagents work in this repository. `README.md` defines t
 
 ## Toolchain
 
-- Keep the Rust toolchain and every development, test and profiling tool at their latest releases: run `rustup update` and update the tools at the start of each sprint, before its first build, and record the versions.
+- The Rust toolchain and every development, test and profiling tool are kept at their latest releases by the user. Never run `rustup update` or update tools yourself; when a tool is outdated or missing, ask the user. Record the versions used in any evidence.
 - The MSRV (`rust-version` in `Cargo.toml`) changes only through the technical specification.
