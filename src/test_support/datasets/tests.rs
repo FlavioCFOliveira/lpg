@@ -389,7 +389,15 @@ lpg_test! {
             let one = prepare_with(&dir.join("c1"), &conv, &sources, 1).expect("prepare on 1");
             let eight = prepare_with(&dir.join("c8"), &conv, &sources, 8).expect("prepare on 8");
             assert_eq!(files_of(&one.merged.dir), files_of(&eight.merged.dir));
-            assert_eq!((one.converted, one.merge_reused), (sources.len(), false));
+            // The cache is keyed by content: sources with equal text (two
+            // empty ones, when a small graph leaves a source without lines)
+            // share one converted part, so each distinct key converts once.
+            let distinct = sources
+                .iter()
+                .map(|s| s.key.as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
+            assert_eq!((one.converted, one.merge_reused), (distinct, false));
             let tables = conv.tables();
             let count = |kind: fn(&TableKind) -> bool| -> u64 {
                 tables
