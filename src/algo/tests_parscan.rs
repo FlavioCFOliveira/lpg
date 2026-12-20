@@ -162,9 +162,15 @@ fn parallel_scans_read_what_the_serial_scans_read() {
         graph(&s).await;
         let probe = register(&db);
         for c in [1, 2, 3, 16] {
-            rows(&s, "CALL scan_probe($c)", param("c", Value::Int(c)))
-                .await
-                .unwrap();
+            // In an explicit transaction: the implicit transaction of a read
+            // statement keeps no read set (FR-TX-010, rmp #243).
+            rows(
+                &s,
+                "START TRANSACTION CALL scan_probe($c) COMMIT",
+                param("c", Value::Int(c)),
+            )
+            .await
+            .unwrap();
         }
         let out = std::mem::take(&mut *probe.out.lock().unwrap());
         let (serial, runs) = &out[0];
