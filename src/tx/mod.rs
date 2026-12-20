@@ -244,6 +244,13 @@ pub(crate) struct Transaction {
     pub(crate) dropped_graphs: Vec<u64>,
     /// The read set (serializable transactions).
     pub(crate) reads: ReadSet,
+    /// Whether the transaction records no more reads because it can never
+    /// write: an implicit transaction of a read statement
+    /// ([`Transaction::skip_read_set`], FR-TX-010).
+    reads_off: bool,
+    /// Whether the transaction is the implicit transaction of one request,
+    /// committed when its statement ends (set by the session, FR-GQL-005).
+    pub(crate) auto_commit: bool,
     /// The ONLINE switch of an index build this transaction commits
     /// (TS-18 step 6, [`crate::index`]).
     pub(crate) online: Option<crate::index::Online>,
@@ -351,6 +358,8 @@ impl Engine {
             graphs: Vec::new(),
             dropped_graphs: Vec::new(),
             reads: ReadSet::default(),
+            reads_off: false,
+            auto_commit: false,
             online: None,
             populating: false,
             dropped_definitions: Vec::new(),
@@ -516,12 +525,61 @@ impl Transaction {
         }
     }
 
+    /// Whether reads are recorded in the read set: a serializable
+    /// transaction that has not skipped it ([`Transaction::skip_read_set`]).
+    pub(crate) fn records_reads(&self) -> bool {
+        self.isolation == Isolation::Serializable && !self.reads_off
+    }
+
+    /// Stops recording reads and frees the read set, for a transaction that
+    /// can never write: the implicit transaction of a read statement. It
+    /// commits with an empty write set, which is never validated (TS-15
+    /// "No validation for read-only transactions", FR-TX-010), so its read
+    /// set would only cost memory, allocations and the pool frames its
+    /// reservations evict (rmp #243, #244). Any later write fails and aborts
+    /// the transaction ([`Transaction::use_tree`]), so a read set can never
+    /// be missing from a validated commit. Returns whether the read set is
+    /// off; it is not turned off for a transaction that has written.
+    pub(crate) fn skip_read_set(&mut self) -> bool {
+        if self.isolation != Isolation::Serializable
+            || !self.writes.is_empty()
+            || !self.drops.is_empty()
+            || !self.created.is_empty()
+        {
+            return false;
+        }
+        self.reads_off = true;
+        self.reads = ReadSet::default();
+        true
+    }
+
+    /// The error of a write in a transaction whose read set is off.
+    fn write_without_read_set(&mut self) -> Error {
+        self.fail(Error::InvalidArgument(
+            "a write in a transaction planned as read-only",
+        ))
+    }
+
     /// Records a read of `iv` in `tree` (serializable only, TS-15).
     fn record(&mut self, tree: Tree, iv: Interval) -> Result<()> {
+        self.record_with(tree, || iv)
+    }
+
+    /// [`Transaction::record`] of the interval `make` builds, built only
+    /// when it is logged or recorded.
+    ///
+    /// PERF: a point read of a transaction that records no reads allocates
+    /// no interval (rmp #243).
+    fn record_with(&mut self, tree: Tree, make: impl FnOnce() -> Interval) -> Result<()> {
+        let records = self.records_reads();
+        if self.read_log.is_none() && !records {
+            return Ok(());
+        }
+        let iv = make();
         if let Some(log) = &mut self.read_log {
             log.push((tree, iv.clone()));
         }
-        if self.isolation != Isolation::Serializable {
+        if !records {
             return Ok(());
         }
         let pool = &self.engine.core().pool;
@@ -564,6 +622,9 @@ impl Transaction {
     /// drop writes (TS-15): a drop committed after its snapshot then fails
     /// its validation, as a write to a key it read.
     fn use_tree(&mut self, tree: Tree, write: bool) -> Result<()> {
+        if write && self.reads_off {
+            return Err(self.write_without_read_set());
+        }
         if tree.is_pending() {
             // Created by this transaction, so visible to no other one.
             return if self.created.iter().any(|t| t.id == tree.id()) {
@@ -577,7 +638,7 @@ impl Transaction {
             return Ok(());
         }
         if known.is_none() {
-            self.record(DIRECTORY, Interval::point(&tree.id().to_be_bytes()))?;
+            self.record_with(DIRECTORY, || Interval::point(&tree.id().to_be_bytes()))?;
         }
         if write {
             self.lock(Resource::Tree(tree.id()), Mode::S)?;
@@ -619,6 +680,9 @@ impl Transaction {
     /// [`Error::Aborted`]; [`Error::Unusable`].
     pub(crate) fn create_tree(&mut self, keys: Keys) -> Result<Tree> {
         self.active()?;
+        if self.reads_off {
+            return Err(self.write_without_read_set());
+        }
         let id = self.engine.store().draw_tree_id();
         self.created.push(NewTree { id, keys });
         Ok(Tree::pending(id))
@@ -1011,7 +1075,7 @@ impl Transaction {
     pub(crate) fn get(&mut self, tree: Tree, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.active()?;
         self.use_tree(tree, false)?;
-        self.record(tree, Interval::point(key))?;
+        self.record_with(tree, || Interval::point(key))?;
         if let Some(w) = self.own_write(tree, key)? {
             return Ok(w);
         }
@@ -1191,7 +1255,7 @@ impl Transaction {
     pub(crate) fn delete(&mut self, tree: Tree, key: &[u8]) -> Result<bool> {
         self.active()?;
         self.use_tree(tree, false)?;
-        self.record(tree, Interval::point(key))?;
+        self.record_with(tree, || Interval::point(key))?;
         let own = self.own_write(tree, key)?.map(|w| w.is_some());
         if own.is_none() && self.read_committed(tree, key)?.is_none() {
             return Ok(false);

@@ -1500,6 +1500,13 @@ fn start(
     let statement = counters::statement_or_new();
     let _statement = counters::enter_statement(statement);
     let p = prepare_cached(text, tx, session, params)?;
+    // PERF: the implicit transaction of a read statement can never write,
+    // so it is never validated and its read set is dropped (FR-TX-010,
+    // rmp #243): the statement's reads allocate no interval and reserve no
+    // pool memory, which evicted cached pages (rmp #244).
+    if tx.auto_commit && p.kind == StatementKind::Read && !p.catalog {
+        tx.skip_read_set();
+    }
     start_prepared(p, tx, session, profiling)
 }
 

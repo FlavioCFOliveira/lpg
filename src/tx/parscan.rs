@@ -76,8 +76,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use super::Transaction;
 use super::conflict::Interval;
-use super::{Isolation, Transaction};
 use crate::storage::btree::Tree;
 use crate::storage::btree::node::common_prefix;
 use crate::storage::btree::scan::{LeafScan, SnapshotRule};
@@ -196,7 +196,7 @@ impl Transaction {
             Err(e) => return Err(self.abort_with(e)),
         }
         self.use_tree(tree, false)?;
-        if self.isolation == Isolation::Serializable {
+        if self.records_reads() {
             let pool = &self.engine.core().pool;
             let r = self.reads.add(
                 |b| pool.reserve(b),

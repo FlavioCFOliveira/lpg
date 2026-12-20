@@ -26,8 +26,8 @@
 //!   for idle cursors for the same reason, R-PG @ `71e406c`
 //!   `src/backend/access/nbtree/README:450-455`).
 
+use super::Transaction;
 use super::conflict::Interval;
-use super::{Isolation, Transaction};
 use crate::storage::btree::Tree;
 use crate::storage::btree::node::common_prefix;
 use crate::storage::btree::scan::{LeafScan, ScanBufs, SnapshotRule};
@@ -377,7 +377,7 @@ impl TxCursor<'_> {
                 }
             }
         }
-        if tx.isolation != Isolation::Serializable {
+        if !tx.records_reads() {
             return Ok(());
         }
         let pool = &tx.engine.core().pool;
