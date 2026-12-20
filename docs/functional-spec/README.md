@@ -1,7 +1,7 @@
 ---
 title: Functional specification
 status: draft
-last-reviewed: 2026-12-13
+last-reviewed: 2026-12-20
 related:
   - ../../README.md
 ---
@@ -115,5 +115,9 @@ These sources were checked on 2026-12-10:
 
 - [S62] lpg Sprint 8 storage-core design: [03-storage-core-design.md](../evidence/sprint-8/03-storage-core-design.md) (decisions D1 to D13 and the implementation tasks, which apply the user decisions of 2026-12-10 on old versions, transaction spill, temporary files, the format version and memory validation).
 - [S63] lpg Sprint 8 query-operator spill and disk-based algorithm projection design: [04-query-algo-design.md](../evidence/sprint-8/04-query-algo-design.md) (decisions Q1 to Q7, which apply the user decisions of 2026-12-10 on operator spill and disk-based algorithm projections; section 5.6 classifies the 97 algorithm entries).
+
+These sources were checked on 2026-12-20:
+
+- [S64] Neo4j Graph Data Science Library Manual 2026.11, "Native projection": <https://neo4j.com/docs/graph-data-science/current/management-ops/graph-creation/graph-project/> (configuration of `gds.graph.project`: `readConcurrency`, Integer, default 4, optional, "The number of concurrent threads used for creating the graph").
 
 The ISO/IEC 39075:2024 text is not available to the project. The authority for GQL syntax is opengql/grammar [S4] ([NFR-VER-002](non-functional-requirements.md#verification)). The ISO electronic inserts [S45], consulted on 2026-10-02, are a supplementary source for the GQLSTATUS conditions, the feature identifiers and the implementation-defined items cited in this folder. What still depends on the standard's Syntax Rules, General Rules and Conformance Rules, or on ISO/IEC 39075:2024/Cor 1:2026, is listed in [OQ-005](open-questions.md#oq-005) (user decision 2026-10-02).

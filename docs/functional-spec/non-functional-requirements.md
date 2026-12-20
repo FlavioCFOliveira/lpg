@@ -1,7 +1,7 @@
 ---
 title: Non-functional requirements
 status: draft
-last-reviewed: 2026-10-08
+last-reviewed: 2026-12-20
 related:
   - functional-requirements.md
   - graph-algorithms.md
@@ -23,7 +23,7 @@ Each requirement records a user decision unless it states otherwise. External fa
 - NFR-PERF-005 The crate SHALL handle graphs far larger than memory ([FR-STO-001](functional-requirements.md#storage)) with maximum efficiency. No absolute graph size is set. Efficiency SHALL be judged by measurements on the reference hardware ([NFR-PERF-006](#performance)) with the cache holding between 1% and 10% of the data. The numeric targets are open ([NFR-PERF-001](#performance), [OQ-001](open-questions.md#oq-001)) (user decision 2026-10-02).
   - Acceptance: Given an efficiency measurement, when its report is inspected, then it names the reference hardware and states the cache size and the data size, and the cache holds between 1% and 10% of the data.
 - NFR-PERF-006 The reference hardware SHALL be the machine the user designated on 2026-10-02, until the user designates another: an AMD Ryzen 9 5900HX processor (8 cores, 16 threads, 16 MiB L3 cache), 30.77 GiB of RAM (`MemTotal` 32 263 888 KiB), a Samsung 970 EVO Plus 1 TB NVMe SSD with an ext4 filesystem, and Linux (user decision 2026-10-02). On 2026-10-02 `lscpu`, `/proc/meminfo`, `lsblk` and `df` on that machine reported these values.
-- NFR-PERF-007 The GQL query engine SHALL NOT execute a single query in parallel until the baseline ([NFR-PERF-002](#performance)) contains measured results for the LDBC Social Network Benchmark Business Intelligence workload. After that, parallel execution of a single query MAY be added only as an option that the application enables through the Rust API and that is off by default (user decision 2026-09-24, confirmed 2026-10-02). This requirement applies to the GQL query engine only; graph-algorithm runs, including those invoked with `CALL`, follow [FR-ALG-006](functional-requirements.md#graph-algorithms) (user decision 2026-10-02).
+- NFR-PERF-007 The GQL query engine SHALL NOT execute a single query in parallel until the baseline ([NFR-PERF-002](#performance)) contains measured results for the LDBC Social Network Benchmark Business Intelligence workload. After that, parallel execution of a single query MAY be added only as an option that the application enables through the Rust API and that is off by default (user decision 2026-09-24, confirmed 2026-10-02). This requirement applies to the GQL query engine only; graph-algorithm runs, including those invoked with `CALL`, follow [FR-ALG-006](functional-requirements.md#graph-algorithms) (user decision 2026-10-02) and [FR-ALG-008](functional-requirements.md#graph-algorithms) (user decision 2026-12-20).
   - Acceptance: Given a release published before the baseline contains Business Intelligence results, when any query that invokes no graph algorithm runs, then its execution uses no more than one thread at a time; and given a later release that offers parallel execution, when a query runs without the application enabling the option, then its execution uses no more than one thread at a time.
 
 ## Platform
