@@ -124,6 +124,8 @@ mod tests_parscan;
 #[cfg(test)]
 mod tests_paths;
 #[cfg(test)]
+mod tests_readconc;
+#[cfg(test)]
 mod tests_structure;
 #[cfg(test)]
 mod tests_trace_a;
@@ -961,15 +963,23 @@ pub(crate) fn project(
                 .collect(),
         };
         let orientation = Orientation::of(cfg.str(ORIENTATION));
-        let concurrency = cfg.concurrency();
-        let graph = projection::build(mem, g, &spec, orientation, concurrency)?;
+        // FR-ALG-008: the build's workers are `readConcurrency`'s, not
+        // `concurrency`'s, which bounds the computation only.
+        let read_concurrency = cfg.read_concurrency();
+        let graph = projection::build(mem, g, &spec, orientation, read_concurrency)?;
         let other = if e.second {
             let other = Spec {
                 labels: filter(&cfg, "otherNodeLabels"),
                 types: filter(&cfg, "otherRelationshipTypes"),
                 ..Spec::default()
             };
-            Some(projection::build(mem, g, &other, orientation, concurrency)?)
+            Some(projection::build(
+                mem,
+                g,
+                &other,
+                orientation,
+                read_concurrency,
+            )?)
         } else {
             None
         };

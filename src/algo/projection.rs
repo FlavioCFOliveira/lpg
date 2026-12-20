@@ -45,7 +45,7 @@
 //!   of commit `57c9f23` is kept, under test only, as the oracle every
 //!   disk array must equal ([`ram`]).
 //! * **Label path** (rmp #228). When the projection names node labels
-//!   whose nodes the statistics count at most 1/(3 × `concurrency`) of
+//!   whose nodes the statistics count at most 1/(3 × workers) of
 //!   the graph's nodes (`LABEL_PATH_SHARE`, measured: the label path runs
 //!   on one thread, the whole-tree scans on the workers) and the graph has an ONLINE node label lookup
 //!   index (a new graph has one, TS-18), the node identifiers come from
@@ -66,22 +66,33 @@
 //!   `src/backend/optimizer/path/costsize.c:272, 547` `cost_seqscan`,
 //!   `cost_index`). Neo4j GDS loads label-filtered graphs from its label
 //!   index (orientation only, GPL).
-//! * **Workers** (rmp #219). With a `concurrency` above 1, the three tree
-//!   scans run on that many threads as parallel snapshot scans
+//! * **Workers** (rmp #219, #241; FR-ALG-008). The build's workers are
+//!   `readConcurrency`'s (`concurrency` bounds the computation only), at
+//!   most the threads of the process-wide worker pool
+//!   ([`crate::workers::cap`]), and every parallel part of the build runs
+//!   as tasks of that pool, creating no thread. With more than one
+//!   worker, the three tree
+//!   scans run as parallel snapshot scans of that many tasks at once
 //!   ([`par_scan`], [`crate::tx::parscan`]) when the transaction has not
 //!   written to the tree: key ranges read at the transaction's snapshot,
-//!   the node records decoded and filtered on the worker that read them,
+//!   the node records decoded and filtered by the task that read them,
 //!   the entries delivered to this thread in tree order, the read set the
 //!   serial scan's. A transaction that wrote to a tree reads it through
 //!   its cursor on this thread, which merges its own writes (`TxCursor`
-//!   holds `&mut Transaction`); its node records are still decoded on the
-//!   workers ([`scan_map`]). Each of the four
-//!   sorts sorts its runs in parts on that many threads
+//!   holds `&mut Transaction`); its node records are still decoded by
+//!   the tasks ([`scan_map`], [`ordered`]). Each of the four
+//!   sorts sorts its runs in parts, as many tasks
 //!   ([`crate::storage::sort::Sorter::set_workers`]; every key ends with a
 //!   unique sequence number, position or side), and each sorted stream is
-//!   merged ahead of the step that reads it on a thread of its own, in two
+//!   merged ahead of the step that reads it by a task, in two
 //!   batches its sort's workspace grants ([`crate::storage::sort::Records`]),
-//!   so the merge overlaps the step. The arrays are written in the same
+//!   so the merge overlaps the step. Each part is bounded by the workers
+//!   on its own; parts overlap in time (a scan's tasks read ahead while
+//!   this thread sorts a full run in parts; a merge runs ahead of the step
+//!   that reads it). Where the memory refuses the buffers of that many
+//!   workers, a scan halves its workers down to 2, then reads on this
+//!   thread, and a merge ahead is read directly (FR-ALG-008); a sort's
+//!   parts need no memory beyond its run. The arrays are written in the same
 //!   order as with one thread, so the projection is the same. GAPBS builds
 //!   its CSR with a parallel degree count, a parallel prefix sum and a
 //!   parallel scatter by atomic fetch-and-add (R-GAPBS @ `941462c`
@@ -155,7 +166,7 @@
 //!
 //! [TS-25]: ../../docs/technical-spec/algorithms.md
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::sync::{Arc, OnceLock};
 
@@ -569,13 +580,23 @@ fn par_scan<O: Send>(
         return Ok(false);
     }
     let workers = granted;
+    let Some(pool) = crate::workers::pool() else {
+        return Ok(false);
+    };
     let Some(ps) = mem.tx.par_scan(tree, true)? else {
         return Ok(false);
     };
-    let r = ps.run(workers, SCAN_CHUNK, SCAN_BYTES, work, |c, o| {
+    #[cfg(test)]
+    let before = crate::tx::parscan::runs();
+    let r = ps.run(pool, workers, SCAN_CHUNK, SCAN_BYTES, work, |c, o| {
         mem.check_now()?;
         deliver(mem, c, o)
     });
+    #[cfg(test)]
+    {
+        let ranges = crate::tx::parscan::runs().1 - before.1;
+        probe::used_scan(workers.min(usize::try_from(ranges).unwrap_or(usize::MAX)));
+    }
     drop(ws);
     match r {
         Ok(passed) => {
@@ -656,11 +677,15 @@ fn scan_map<T: Send>(
             }
         }
     }
-    if window == 0 {
+    let pool = crate::workers::pool();
+    let (true, Some(pool)) = (window > 0, pool) else {
         return scan(mem, tree, |_, k, v| f(map(k, v)?));
-    }
+    };
+    #[cfg(test)]
+    probe::used_scan(workers);
     let mut lo: Option<Vec<u8>> = Some(Vec::new());
-    crate::ops::bulk::par::ordered(
+    ordered(
+        pool,
         workers,
         window,
         || -> Result<Option<Chunk>, Error> {
@@ -684,6 +709,107 @@ fn scan_map<T: Send>(
     )?;
     drop(ws);
     Ok(())
+}
+
+/// What a task of [`ordered`] reports.
+enum Done<O> {
+    Ran(u64, std::thread::Result<O>),
+    Dropped,
+}
+
+/// Calls `deliver` with `work(batch)` for every batch `next` returns, in
+/// the order `next` returns them, `work` running as tasks of `pool`, at
+/// most `workers` of them at once and at most `window` batches read and
+/// not yet dropped; each result is dropped by a task after `deliver`
+/// returns, so it is freed where it was allocated (the contract of
+/// [`crate::ops::bulk::par::ordered`], rmp #216, on the worker pool
+/// instead of threads of its own; rmp #241). No task waits for this
+/// thread ([`crate::workers`]): a task runs one batch and ends. An error
+/// of `next` is returned after the batches read before it are delivered;
+/// at the first error of `deliver` the batches in flight are dropped. A
+/// panic of `work` is resumed on this thread.
+///
+/// # Errors
+///
+/// The first error of `next` or `deliver`.
+fn ordered<I, O, E>(
+    pool: &rayon_core::ThreadPool,
+    workers: usize,
+    window: usize,
+    mut next: impl FnMut() -> Result<Option<I>, E>,
+    work: impl Fn(I) -> O + Sync,
+    mut deliver: impl FnMut(&mut O) -> Result<(), E>,
+) -> Result<(), E>
+where
+    I: Send,
+    O: Send,
+{
+    let workers = workers.max(1) as u64;
+    let window = (window.max(1) as u64).max(workers);
+    let (out_tx, results) = std::sync::mpsc::channel::<Done<O>>();
+    let work = &work;
+    let (r, panicked) = pool.in_place_scope(|s| {
+        let (mut sent, mut ran, mut delivered, mut dropped) = (0u64, 0u64, 0u64, 0u64);
+        let mut done = false;
+        let mut failed: Option<E> = None;
+        let mut early: BTreeMap<u64, O> = BTreeMap::new();
+        loop {
+            // Tasks in flight: sent and not ran; batches held: sent and
+            // not dropped.
+            while !done && sent - ran < workers && sent - dropped < window {
+                match next() {
+                    Ok(Some(batch)) => {
+                        let tx = out_tx.clone();
+                        let seq = sent;
+                        s.spawn(move |_| {
+                            let o = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                work(batch)
+                            }));
+                            let _ = tx.send(Done::Ran(seq, o));
+                        });
+                        sent += 1;
+                    }
+                    Ok(None) => done = true,
+                    Err(e) => {
+                        done = true;
+                        failed = Some(e);
+                    }
+                }
+            }
+            if done && delivered == sent {
+                return (failed.map_or(Ok(()), Err), None);
+            }
+            // A task always reports: a batch in flight, or a result being
+            // dropped (`sent - dropped` is above 0 here).
+            let Ok(msg) = results.recv() else {
+                return (failed.map_or(Ok(()), Err), None);
+            };
+            match msg {
+                Done::Dropped => dropped += 1,
+                Done::Ran(_, Err(p)) => return (Ok(()), Some(p)),
+                Done::Ran(seq, Ok(o)) => {
+                    ran += 1;
+                    early.insert(seq, o);
+                }
+            }
+            while let Some(mut o) = early.remove(&delivered) {
+                let r = deliver(&mut o);
+                delivered += 1;
+                let tx = out_tx.clone();
+                s.spawn(move |_| {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(o)));
+                    let _ = tx.send(Done::Dropped);
+                });
+                if let Err(e) = r {
+                    return (Err(e), None);
+                }
+            }
+        }
+    });
+    if let Some(p) = panicked {
+        std::panic::resume_unwind(p);
+    }
+    r
 }
 
 /// What the node scan keeps of a node: its identifier, then, when the
@@ -863,7 +989,11 @@ fn ahead(
         let charged = mem.budget(ws).try_grow(2 * AHEAD_BATCH as u64)?;
         return Ok(
             match sorted.prefetch(mem.tx.engine(), AHEAD_BATCH, !charged) {
-                Ok(p) => Records::Ahead(p),
+                Ok(p) => {
+                    #[cfg(test)]
+                    probe::used(1);
+                    Records::Ahead(p)
+                }
                 Err(s) => Records::Direct(*s),
             },
         );
@@ -884,8 +1014,8 @@ fn le(b: &[u8], at: usize) -> u64 {
 }
 
 /// Builds the projection of graph `g` that `spec` describes on disk
-/// (module documentation) with `concurrency` workers, reserving its
-/// buffers from `mem`.
+/// (module documentation) with at most `read_concurrency` workers
+/// (`readConcurrency`, FR-ALG-008), reserving its buffers from `mem`.
 ///
 /// # Errors
 ///
@@ -897,9 +1027,12 @@ pub(crate) fn build(
     g: &Graph,
     spec: &Spec,
     orientation: Orientation,
-    concurrency: usize,
+    read_concurrency: usize,
 ) -> Result<Any, Error> {
-    let workers = concurrency.max(1);
+    // At most the pool's threads (module documentation, Workers).
+    let workers = crate::workers::cap(read_concurrency);
+    #[cfg(test)]
+    probe::start(mem, read_concurrency);
     let labels = tokens(mem, TokenKind::Label, spec.labels.as_ref());
     let types = tokens(mem, TokenKind::EdgeType, spec.types.as_ref());
     let key_of = |mem: &Mem<'_>, p: &String| mem.tx.engine().token_id(TokenKind::PropertyKey, p);
@@ -1383,11 +1516,99 @@ pub(crate) fn build(
     let core = mem.tx.engine().core_arc();
     let budget = CacheBudget::new(core.accountant.cap() / 16);
     parts.cache(&core, &budget);
+    #[cfg(test)]
+    probe::finish();
     Ok(if small {
         Any::Small(parts.into_projection())
     } else {
         Any::Large(parts.into_projection())
     })
+}
+
+/// The build-worker probe (FR-ALG-008 acceptance; tests): per database
+/// (its location, as the scheduler's probe keys a run), the
+/// `readConcurrency` the last build received, the most worker tasks one
+/// scan ran at once (the parts the memory lowers) and the most worker
+/// tasks one parallel part of its builds ran at once: a parallel scan's tasks
+/// (at most its ranges), the chunk tasks of [`scan_map`], a sort's parts
+/// ([`crate::storage::sort::take_parts`]), and the merge of a sort ahead
+/// of its reader, which counts one. The parts overlap in time (module
+/// documentation, Workers); each is bounded on its own.
+#[cfg(test)]
+pub(crate) mod probe {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, PoisonError};
+
+    use super::Mem;
+
+    /// What the builds of one database used.
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct Build {
+        /// The `readConcurrency` of the last build.
+        pub(crate) requested: usize,
+        /// The most worker tasks of one parallel part.
+        pub(crate) workers: usize,
+        /// The most worker tasks of one scan: the parts whose buffers
+        /// grow with the workers, so that the memory lowers them.
+        pub(crate) scans: usize,
+        /// The builds.
+        pub(crate) builds: usize,
+    }
+
+    static BUILDS: Mutex<BTreeMap<String, Build>> = Mutex::new(BTreeMap::new());
+
+    std::thread_local! {
+        static KEY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// A build of `mem`'s database with `requested` starts on this thread.
+    pub(crate) fn start(mem: &Mem<'_>, requested: usize) {
+        let key = mem.tx.engine().core().location.display().to_string();
+        crate::storage::sort::take_parts();
+        let mut m = BUILDS.lock().unwrap_or_else(PoisonError::into_inner);
+        let b = m.entry(key.clone()).or_default();
+        b.requested = requested;
+        b.builds += 1;
+        KEY.with(|k| *k.borrow_mut() = Some(key));
+    }
+
+    /// A parallel part of this thread's build ran `workers` tasks.
+    pub(crate) fn used(workers: usize) {
+        KEY.with(|k| {
+            if let Some(key) = &*k.borrow() {
+                let mut m = BUILDS.lock().unwrap_or_else(PoisonError::into_inner);
+                let b = m.entry(key.clone()).or_default();
+                b.workers = b.workers.max(workers);
+            }
+        });
+    }
+
+    /// A scan of this thread's build ran `workers` tasks.
+    pub(crate) fn used_scan(workers: usize) {
+        used(workers);
+        KEY.with(|k| {
+            if let Some(key) = &*k.borrow() {
+                let mut m = BUILDS.lock().unwrap_or_else(PoisonError::into_inner);
+                let b = m.entry(key.clone()).or_default();
+                b.scans = b.scans.max(workers);
+            }
+        });
+    }
+
+    /// This thread's build ends: its sorts' parts are recorded.
+    pub(crate) fn finish() {
+        used(crate::storage::sort::take_parts());
+        KEY.with(|k| *k.borrow_mut() = None);
+    }
+
+    /// What the builds of database `key` used since the last call, which
+    /// clears it.
+    pub(crate) fn take(key: &str) -> Option<Build> {
+        BUILDS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key)
+    }
 }
 
 #[cfg(test)]

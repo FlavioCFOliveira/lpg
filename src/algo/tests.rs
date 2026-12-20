@@ -114,8 +114,18 @@ fn worker_count_probe_counts_threads() {
             .count()
     };
     sched::workers(1, None, |_| {}).unwrap();
+    // The pool's threads name themselves after the pool is built: wait
+    // until all of them are listed (rayon-core starts them
+    // asynchronously).
+    let size = crate::workers::pool()
+        .expect("the pool")
+        .current_num_threads();
+    let start = std::time::Instant::now();
+    while threads() < size && start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
     let pool = threads();
-    assert!(pool >= 1);
+    assert_eq!(pool, size, "the pool's threads");
     for k in [1, 4, 16] {
         let key = format!("probe-self-test-{k}");
         let ran = AtomicUsize::new(0);
@@ -130,7 +140,8 @@ fn worker_count_probe_counts_threads() {
     assert_eq!(threads(), pool, "the pool's threads are reused");
 }
 
-/// The parameter record: the common keys, `randomSeed`, the entry's and
+/// The parameter record: the common keys (`readConcurrency` after
+/// `concurrency`, FR-ALG-008), `randomSeed`, the entry's and
 /// `writeProperty`, in that order; the seed key defaults to 0.
 #[test]
 fn parameter_record_of_an_entry() {
@@ -138,11 +149,12 @@ fn parameter_record_of_an_entry() {
     let keys = super::keys(e, AlgoMode::Write);
     let names: Vec<&str> = keys.iter().map(|k| k.name).collect();
     assert_eq!(
-        &names[..4],
+        &names[..5],
         [
             "nodeLabels",
             "relationshipTypes",
             "concurrency",
+            "readConcurrency",
             "orientation"
         ]
     );

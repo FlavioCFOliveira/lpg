@@ -31,6 +31,7 @@ pub mod storage;
 mod sync;
 pub mod tx;
 pub(crate) mod types;
+pub(crate) mod workers;
 
 pub use api::{
     ConstraintKind, Counters, DEFAULT_CLOSE_TIMEOUT, Database, Entity, IndexKind, IntegrityReport,

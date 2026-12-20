@@ -587,37 +587,13 @@ impl Drop for BlockBudget {
 }
 
 /// The process-wide pool the workers of every run are tasks of (module
-/// documentation): one OS thread per hardware thread, created at the
-/// first parallel call and reused by every later call, round and run.
+/// documentation, [`crate::workers`]).
 ///
 /// # Errors
 ///
 /// 50N00 if the pool's threads cannot start.
 fn pool() -> Result<&'static rayon_core::ThreadPool, Error> {
-    static POOL: std::sync::OnceLock<Result<rayon_core::ThreadPool, String>> =
-        std::sync::OnceLock::new();
-    let build = || {
-        let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-        rayon_core::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(|i| format!("lpg-algo-{i}"))
-            .build()
-            .map_err(|e| e.to_string())
-    };
-    let made = POOL.get_or_init(|| {
-        // The pool lives as long as the process; counted on the first
-        // run's thread it would never be returned (the allocation counter
-        // is per thread).
-        #[cfg(test)]
-        {
-            let mut out = None;
-            allocation_counter::opt_out(|| out = Some(build()));
-            out.expect("the build ran")
-        }
-        #[cfg(not(test))]
-        build()
-    });
-    made.as_ref().map_err(|_| {
+    crate::workers::pool().ok_or_else(|| {
         Error::new(
             codes::C50N00,
             "internal error: the algorithm worker pool could not start",

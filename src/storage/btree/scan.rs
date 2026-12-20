@@ -382,12 +382,6 @@ impl<'s, 'e> Scan<'s, 'e> {
     ) -> Result<Option<Entry<'_>>> {
         self.scan.next(self.store, pick)
     }
-
-    /// The scan's ring, for the next part of the same read
-    /// ([`LeafScan::bulk_with`]).
-    pub(crate) fn take_ring(&mut self) -> Option<Ring> {
-        self.scan.take_ring()
-    }
 }
 
 impl Drop for Scan<'_, '_> {

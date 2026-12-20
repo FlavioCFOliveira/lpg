@@ -97,8 +97,12 @@ impl Key {
 pub(crate) const NODE_LABELS: &str = "nodeLabels";
 /// `relationshipTypes`: the edge types of the projection.
 pub(crate) const RELATIONSHIP_TYPES: &str = "relationshipTypes";
-/// `concurrency`: the most worker threads of a parallel entry.
+/// `concurrency`: the most worker threads of a parallel entry's
+/// computation (FR-ALG-006).
 pub(crate) const CONCURRENCY: &str = "concurrency";
+/// `readConcurrency`: the most worker threads of the build of a run's
+/// projection (FR-ALG-008).
+pub(crate) const READ_CONCURRENCY: &str = "readConcurrency";
 /// `orientation`: which arrays of the projection a run reads.
 pub(crate) const ORIENTATION: &str = "orientation";
 /// `randomSeed`: the seed of a randomised entry.
@@ -110,11 +114,14 @@ pub(crate) const WRITE_PROPERTY: &str = "writeProperty";
 pub(crate) const ORIENTATIONS: &[&str] = &["NATURAL", "REVERSE", "UNDIRECTED"];
 
 /// The keys every procedure takes (TS-25 Common keys), before the entry's
-/// own. `concurrency` defaults to 4, as GDS's does.
+/// own. `concurrency` defaults to 4, as GDS's does; `readConcurrency`
+/// defaults to 4, as the `readConcurrency` of GDS's `gds.graph.project`
+/// does (FR-ALG-008).
 pub(crate) const COMMON: &[Key] = &[
     Key::new(NODE_LABELS, Ty::Names, Def::Star),
     Key::new(RELATIONSHIP_TYPES, Ty::Names, Def::Star),
     Key::new(CONCURRENCY, Ty::Int { min: 1 }, Def::Int(4)),
+    Key::new(READ_CONCURRENCY, Ty::Int { min: 1 }, Def::Int(4)),
     Key::new(ORIENTATION, Ty::Choice(ORIENTATIONS), Def::Str("NATURAL")),
 ];
 
@@ -373,6 +380,11 @@ impl Config {
     /// `concurrency`.
     pub(crate) fn concurrency(&self) -> usize {
         usize::try_from(self.int(CONCURRENCY)).unwrap_or(usize::MAX)
+    }
+
+    /// `readConcurrency`.
+    pub(crate) fn read_concurrency(&self) -> usize {
+        usize::try_from(self.int(READ_CONCURRENCY)).unwrap_or(usize::MAX)
     }
 
     /// `randomSeed` as the generator's seed.

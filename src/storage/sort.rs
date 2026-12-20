@@ -81,10 +81,12 @@
 //!
 //! **Workers** (rmp #216, #219). A sort given more than one worker
 //! ([`Sorter::set_workers`]) sorts the index of each run in that many
-//! parts on scoped threads, each part in place, and merges the sorted
+//! parts (at most the worker pool's threads), each part in place as a
+//! task of the process-wide worker pool ([`crate::workers`]; rmp #241:
+//! no thread per sort), and merges the sorted
 //! parts as [`Sorted`] returns an in-memory sort, or, for a run it
 //! spills, writes the run in key ranges, each range merged from its slice
-//! of every part and written to its own file on its own thread
+//! of every part and written to its own file by a task of its own
 //! ([`Sorter::spill_ranges`]); a merge reads such a run's files one after
 //! the other. No memory beyond the index and the run's write buffer is
 //! used. DuckDB sorts each thread's run
@@ -92,15 +94,16 @@
 //! `src/common/sort/sort.cpp:269-352`, `TryFinishSink` and `Combine`);
 //! here the parts are one run's. Keys are unique in every sort that sets
 //! workers, so the output does not depend on the number of parts. A
-//! finished sort can also be merged ahead of its reader on a thread of
-//! its own ([`Sorted::prefetch`]).
+//! finished sort can also be merged ahead of its reader by tasks of the
+//! pool ([`Sorted::prefetch`]). Without the pool (its threads could not
+//! start) a sort runs on the calling thread.
 
 use std::cmp::Ordering;
 use std::ffi::OsStr;
 use std::path::Path;
 // `std` channels, not the `crate::sync` facade: no model checker runs the
-// merge threads of [`Prefetched`].
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+// merge tasks of [`Prefetched`].
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use crate::sync::Arc;
 
@@ -114,6 +117,20 @@ use super::spill::{
     BLOCK, Budget, Fixed, OP_KIND, RECORD_HEAD, RecordReader, SpillDir, SpillFile, SpillWriter,
     grow, put_record, record, record_head,
 };
+
+#[cfg(test)]
+std::thread_local! {
+    /// The most parts a sort on this thread sorted its index in since the
+    /// last [`take_parts`] (tests: the projection build's worker probe).
+    static PARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The most parts a sort on this thread sorted its index in since the
+/// last call, which resets it (tests).
+#[cfg(test)]
+pub(crate) fn take_parts() -> usize {
+    PARTS.with(|p| p.replace(0))
+}
 
 /// The kind of the spill files of a database's index builds and fast loads
 /// (TS-05 Names).
@@ -394,7 +411,7 @@ impl Sorter {
         }
     }
 
-    /// Sorts each run's index in up to `workers` parts on as many threads
+    /// Sorts each run's index in up to `workers` parts, as many pool tasks
     /// (module documentation). Only for sorts whose keys are unique: the
     /// order of equal keys would depend on the parts.
     pub(crate) fn set_workers(&mut self, workers: usize) {
@@ -589,19 +606,27 @@ impl Sorter {
         let arena = &self.arena;
         let index = &mut self.index;
         let n = index.len();
-        let parts = self.workers.min(n / MIN_PART).max(1);
+        let pool = crate::workers::pool();
+        let parts = match pool {
+            Some(_) => crate::workers::cap(self.workers).min(n / MIN_PART).max(1),
+            None => 1,
+        };
         let size = n.div_ceil(parts).max(1);
         let by_key = |a: &usize, b: &usize| key_cmp(record(arena, *a).0, record(arena, *b).0);
-        if parts == 1 {
-            index.sort_unstable_by(by_key);
-        } else {
-            // PERF: the parts sort in place on their own threads; the merge
-            // that reads them needs no buffer (module documentation).
-            std::thread::scope(|s| {
-                for part in index.chunks_mut(size) {
-                    s.spawn(move || part.sort_unstable_by(by_key));
-                }
-            });
+        #[cfg(test)]
+        PARTS.with(|p| p.set(p.get().max(parts)));
+        match pool {
+            Some(pool) if parts > 1 => {
+                // PERF: the parts sort in place as tasks of the worker pool
+                // (rmp #241: no thread per run); the merge that reads them
+                // needs no buffer (module documentation).
+                pool.in_place_scope(|s| {
+                    for part in index.chunks_mut(size) {
+                        s.spawn(move |_| part.sort_unstable_by(by_key));
+                    }
+                });
+            }
+            _ => index.sort_unstable_by(by_key),
         }
         self.parts.clear();
         let mut end = 0;
@@ -612,7 +637,7 @@ impl Sorter {
     }
 
     /// Writes the arena, sorted, as a new run: in key ranges, one file per
-    /// range written on its own thread, when the index was sorted in
+    /// range written by a pool task of its own, when the index was sorted in
     /// several parts and the write buffer holds a block per range
     /// ([`Sorter::spill_ranges`]); else as one file.
     fn spill(&mut self) -> Result<()> {
@@ -719,30 +744,38 @@ impl Sorter {
             files.push(self.dir.create()?);
         }
         let bufs = std::mem::take(&mut self.outs);
-        let written: Vec<Result<(SpillFile, Vec<u8>)>> = std::thread::scope(|sc| {
-            let handles: Vec<_> = slices
-                .into_iter()
-                .zip(files)
-                .zip(bufs)
-                .map(|((sl, file), buf)| {
-                    sc.spawn(move || -> Result<(SpillFile, Vec<u8>)> {
-                        let mut w = SpillWriter::new(file, buf)?;
-                        let mut m = PartMerge::of(&sl, arena, index);
-                        while let Some(at) = m.next(arena, index) {
-                            let (k, v, _) = record(arena, at);
-                            write_record(&mut w, k, v)?;
-                        }
-                        w.finish()
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
-                .collect()
-        });
+        let write = |sl: Vec<(usize, usize)>,
+                     file: SpillFile,
+                     buf: Vec<u8>|
+         -> Result<(SpillFile, Vec<u8>)> {
+            let mut w = SpillWriter::new(file, buf)?;
+            let mut m = PartMerge::of(&sl, arena, index);
+            while let Some(at) = m.next(arena, index) {
+                let (k, v, _) = record(arena, at);
+                write_record(&mut w, k, v)?;
+            }
+            w.finish()
+        };
+        let mut written: Vec<Option<Written>> = (0..slices.len()).map(|_| None).collect();
+        let jobs = slices.into_iter().zip(files).zip(bufs);
+        match crate::workers::pool() {
+            // Ranges exist only with several parts, so only with the pool.
+            Some(pool) => pool.in_place_scope(|sc| {
+                let write = &write;
+                for (slot, ((sl, file), buf)) in written.iter_mut().zip(jobs) {
+                    sc.spawn(move |_| *slot = Some(write(sl, file, buf)));
+                }
+            }),
+            None => {
+                for (slot, ((sl, file), buf)) in written.iter_mut().zip(jobs) {
+                    *slot = Some(write(sl, file, buf));
+                }
+            }
+        }
         let mut run = Vec::with_capacity(written.len());
-        for w in written {
+        // Every task ran before the scope returned: a slot is empty only
+        // if its task panicked, and the scope then resumed the panic.
+        for w in written.into_iter().flatten() {
             // On an error the files written so far are dropped, which
             // removes them.
             let (mut f, buf) = w?;
@@ -1103,6 +1136,10 @@ impl Sorted {
     }
 }
 
+/// A range file of a spilled run and its write buffer, or the error that
+/// stopped its writer ([`Sorter::spill_ranges`]).
+type Written = Result<(SpillFile, Vec<u8>)>;
+
 /// A batch of records of a [`Prefetched`] sort, laid out as a run's
 /// records are ([`put_record`]), and the reservation of the bytes it holds
 /// past the batch size, for a record longer than a batch.
@@ -1111,30 +1148,76 @@ struct Batch {
     extra: Option<Reservation>,
 }
 
-/// A finished sort merged ahead of its reader on a thread of its own
-/// ([`Sorted::prefetch`]; rmp #216): the thread fills batches of whole
-/// records while the reader uses the previous one, as a pipeline stage. Two
-/// batches exist, reserved from the cap when the reader is created; a
+/// A finished sort merged ahead of its reader by tasks of the worker pool
+/// ([`Sorted::prefetch`]; rmp #216, #241): a task fills batches of whole
+/// records while the reader uses the previous one, as a pipeline stage.
+/// Two batches exist, reserved from the cap when the reader is created; a
 /// record longer than a batch grows its batch, the growth reserved first.
-/// The batch size is rounded up to one block.
-/// Dropping the reader stops the thread, which removes the runs.
+/// The batch size is rounded up to one block. A task fills the free
+/// batches and ends when none is free, never waiting for the reader
+/// ([`crate::workers`]); the reader starts the next task when it hands a
+/// batch back. Dropping the reader waits for a running task to end and
+/// then drops the sort, which removes the runs.
 pub(crate) struct Prefetched {
-    rx: Option<Receiver<Result<Batch>>>,
-    back: Option<SyncSender<Batch>>,
+    ahead: Arc<Ahead>,
+    pool: &'static rayon_core::ThreadPool,
+    core: Arc<super::engine::Core>,
+    batch: usize,
+    tx: Sender<Filled>,
+    rx: Receiver<Filled>,
+    /// The merge has ended: after the last batch, or with an error.
+    ended: bool,
     cur: Batch,
     at: usize,
     /// The offset in `cur` of the record returned last.
     last: Option<usize>,
-    thread: Option<std::thread::JoinHandle<()>>,
     _reserved: Option<Reservation>,
+}
+
+/// The merge of a [`Prefetched`] sort, shared with its task.
+struct Ahead {
+    state: std::sync::Mutex<AheadState>,
+    /// Signalled when a task ends.
+    idle: std::sync::Condvar,
+}
+
+struct AheadState {
+    /// The sort; out of the state while a task fills a batch.
+    sorted: Option<Sorted>,
+    /// Batches the reader has handed back.
+    free: Vec<Batch>,
+    /// Whether the record read last is not in a batch yet.
+    carry: bool,
+    /// The merge has ended.
+    done: bool,
+    /// The reader is gone.
+    stop: bool,
+    /// A task is running or queued.
+    running: bool,
+}
+
+/// What a task sends the reader.
+enum Filled {
+    Batch(Batch),
+    Failed(Error),
+    Panicked(Box<dyn std::any::Any + Send>),
+    End,
+}
+
+impl Ahead {
+    fn lock(&self) -> std::sync::MutexGuard<'_, AheadState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 impl Sorted {
     /// Merges the sort ahead of its reader in batches of `batch` bytes
     /// ([`Prefetched`]), reserving the two batches from the cap if
     /// `reserve`, else the caller has charged them. Returns the sort
-    /// unchanged, boxed, when the cap cannot hold the two batches or no thread can
-    /// be started.
+    /// unchanged, boxed, when the cap cannot hold the two batches or the
+    /// worker pool cannot start.
     pub(crate) fn prefetch(
         self,
         engine: &Engine,
@@ -1142,6 +1225,9 @@ impl Sorted {
         reserve: bool,
     ) -> std::result::Result<Prefetched, Box<Sorted>> {
         let batch = batch.max(BLOCK);
+        let Some(pool) = crate::workers::pool() else {
+            return Err(Box::new(self));
+        };
         let reserved = if reserve {
             match engine.core().pool.reserve(2 * batch as u64) {
                 Ok(r) => Some(r),
@@ -1150,115 +1236,153 @@ impl Sorted {
         } else {
             None
         };
-        let (tx, rx) = sync_channel::<Result<Batch>>(1);
-        let (back, back_rx) = sync_channel::<Batch>(2);
-        let core = engine.core_arc();
-        // The sort is handed over once the thread runs, so that it comes
-        // back if no thread can be started.
-        let (give, take) = sync_channel::<Sorted>(1);
-        let started = std::thread::Builder::new()
-            .name("lpg-sort-merge".into())
-            .spawn(move || {
-                let Ok(sorted) = take.recv() else {
-                    return;
-                };
-                merge_ahead(sorted, &core, batch, &tx, &back_rx);
-            });
-        let Ok(thread) = started else {
-            return Err(Box::new(self));
+        let empty = || Batch {
+            buf: Vec::with_capacity(batch),
+            extra: None,
         };
-        if let Err(e) = give.send(self) {
-            // The thread ended before it took the sort: only a panic does.
-            let _ = thread.join();
-            return Err(Box::new(e.0));
-        }
-        Ok(Prefetched {
-            rx: Some(rx),
-            back: Some(back),
+        let ahead = Arc::new(Ahead {
+            state: std::sync::Mutex::new(AheadState {
+                sorted: Some(self),
+                free: vec![empty(), empty()],
+                carry: false,
+                done: false,
+                stop: false,
+                running: true,
+            }),
+            idle: std::sync::Condvar::new(),
+        });
+        let (tx, rx) = channel::<Filled>();
+        let p = Prefetched {
+            ahead,
+            pool,
+            core: engine.core_arc(),
+            batch,
+            tx,
+            rx,
+            ended: false,
             cur: Batch {
                 buf: Vec::new(),
                 extra: None,
             },
             at: 0,
             last: None,
-            thread: Some(thread),
             _reserved: reserved,
-        })
+        };
+        p.start();
+        Ok(p)
     }
 }
 
-/// The loop of a [`Prefetched`] thread: batches of `sorted`'s records to
-/// `tx`, the reader's used batches back from `back`.
-fn merge_ahead(
-    mut sorted: Sorted,
-    core: &Arc<super::engine::Core>,
-    batch: usize,
-    tx: &SyncSender<Result<Batch>>,
-    back: &Receiver<Batch>,
-) {
-    let mut free = vec![
-        Batch {
-            buf: Vec::with_capacity(batch),
-            extra: None,
-        },
-        Batch {
-            buf: Vec::with_capacity(batch),
-            extra: None,
-        },
-    ];
-    // Whether the record read last is not in a batch yet.
-    let mut carry = false;
+impl Prefetched {
+    /// Starts a task that fills the free batches ([`fill_free`]); the
+    /// state's `running` is already set.
+    fn start(&self) {
+        let (ahead, core, tx, batch) = (
+            Arc::clone(&self.ahead),
+            Arc::clone(&self.core),
+            self.tx.clone(),
+            self.batch,
+        );
+        self.pool
+            .spawn(move || fill_free(&ahead, &core, batch, &tx));
+    }
+}
+
+/// The task of a [`Prefetched`] sort: fills the free batches with the
+/// sort's next records and sends them, ending when no batch is free, the
+/// merge has ended or the reader is gone.
+fn fill_free(ahead: &Ahead, core: &Arc<super::engine::Core>, batch: usize, tx: &Sender<Filled>) {
     loop {
-        let mut b = match free.pop() {
-            Some(b) => b,
-            None => match back.recv() {
-                Ok(b) => b,
-                Err(_) => return,
-            },
-        };
-        if b.buf.capacity() > batch {
-            // Back to the batch size; the growth's reservation goes with it.
-            b.buf = Vec::with_capacity(batch);
-            b.extra = None;
-        }
-        b.buf.clear();
-        let mut done = false;
-        if carry {
-            carry = false;
-            if let Ok(Some((k, v))) = sorted.current()
-                && let Err(e) = put(&mut b, k, v, core)
-            {
-                let _ = tx.send(Err(e));
+        let (mut sorted, mut b, carry) = {
+            let mut st = ahead.lock();
+            let next = match (st.stop || st.done, st.free.pop(), st.sorted.take()) {
+                (false, Some(b), Some(sorted)) => Some((sorted, b, st.carry)),
+                (_, b, sorted) => {
+                    st.free.extend(b);
+                    st.sorted = sorted;
+                    None
+                }
+            };
+            let Some(next) = next else {
+                st.running = false;
+                ahead.idle.notify_all();
                 return;
+            };
+            next
+        };
+        // A panic is sent on, so the reader never waits for a batch that
+        // will not come (a panic in a pool task would abort the process).
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fill(&mut sorted, &mut b, carry, batch, core)
+        }));
+        let mut st = ahead.lock();
+        st.sorted = Some(sorted);
+        let sent = match r {
+            Ok(Ok((carry, done))) => {
+                st.carry = carry;
+                st.done = done;
+                let full = if b.buf.is_empty() {
+                    st.free.push(b);
+                    None
+                } else {
+                    Some(b)
+                };
+                drop(st);
+                let mut sent = true;
+                if let Some(b) = full {
+                    sent = tx.send(Filled::Batch(b)).is_ok();
+                }
+                if done && sent {
+                    sent = tx.send(Filled::End).is_ok();
+                }
+                sent
             }
-        }
-        loop {
-            match sorted.next_record() {
-                Err(e) => {
-                    let _ = tx.send(Err(e));
-                    return;
-                }
-                Ok(None) => {
-                    done = true;
-                    break;
-                }
-                Ok(Some((k, v))) => {
-                    if !b.buf.is_empty() && b.buf.len() + HEAD + k.len() + v.len() > batch {
-                        carry = true;
-                        break;
-                    }
-                    if let Err(e) = put(&mut b, k, v, core) {
-                        let _ = tx.send(Err(e));
-                        return;
-                    }
-                }
+            Ok(Err(e)) => {
+                st.done = true;
+                drop(st);
+                tx.send(Filled::Failed(e)).is_ok()
             }
+            Err(p) => {
+                st.done = true;
+                drop(st);
+                tx.send(Filled::Panicked(p)).is_ok()
+            }
+        };
+        if !sent {
+            // The reader is gone.
+            ahead.lock().stop = true;
         }
-        if !b.buf.is_empty() && tx.send(Ok(b)).is_err() {
-            return;
-        }
-        if done {
-            return;
+    }
+}
+
+/// Fills batch `b` with `sorted`'s next records, the record read last
+/// first if `carry`. Returns whether the record read last did not fit
+/// (the next batch carries it) and whether the merge has ended.
+fn fill(
+    sorted: &mut Sorted,
+    b: &mut Batch,
+    carry: bool,
+    batch: usize,
+    core: &Arc<super::engine::Core>,
+) -> Result<(bool, bool)> {
+    if b.buf.capacity() > batch {
+        // Back to the batch size; the growth's reservation goes with it.
+        b.buf = Vec::with_capacity(batch);
+        b.extra = None;
+    }
+    b.buf.clear();
+    if carry && let Ok(Some((k, v))) = sorted.current() {
+        put(b, k, v, core)?;
+    }
+    loop {
+        match sorted.next_record()? {
+            None => return Ok((false, true)),
+            Some((k, v)) => {
+                if !b.buf.is_empty() && b.buf.len() + HEAD + k.len() + v.len() > batch {
+                    return Ok((true, false));
+                }
+                put(b, k, v, core)?;
+            }
         }
     }
 }
@@ -1297,32 +1421,37 @@ impl Prefetched {
                     extra: None,
                 },
             );
-            if used.buf.capacity() > 0
-                && let Some(b) = &self.back
-            {
-                // Never full: the thread holds the other batch.
-                let _ = b.try_send(used);
-            }
             self.last = None;
-            let got = match &self.rx {
-                Some(rx) => rx.recv(),
-                None => return Ok(None),
-            };
-            match got {
-                Ok(Ok(b)) => {
+            if self.ended {
+                return Ok(None);
+            }
+            if used.buf.capacity() > 0 {
+                let mut st = self.ahead.lock();
+                st.free.push(used);
+                let start = !st.running && !st.done && !st.stop;
+                st.running |= start;
+                drop(st);
+                if start {
+                    self.start();
+                }
+            }
+            // A task is running or a message is queued until `End` or an
+            // error: this thread holds a sender, so the channel stays open.
+            match self.rx.recv() {
+                Ok(Filled::Batch(b)) => {
                     self.cur = b;
                     self.at = 0;
                 }
-                Ok(Err(e)) => return Err(e),
-                Err(_) => {
-                    // The thread ended: after the last batch, or in a panic,
-                    // which must not read as the end of the records.
-                    self.rx = None;
-                    if let Some(t) = self.thread.take()
-                        && let Err(p) = t.join()
-                    {
-                        std::panic::resume_unwind(p);
-                    }
+                Ok(Filled::Failed(e)) => {
+                    self.ended = true;
+                    return Err(e);
+                }
+                Ok(Filled::Panicked(p)) => {
+                    self.ended = true;
+                    std::panic::resume_unwind(p);
+                }
+                Ok(Filled::End) | Err(_) => {
+                    self.ended = true;
                     return Ok(None);
                 }
             }
@@ -1346,13 +1475,21 @@ impl Prefetched {
 
 impl Drop for Prefetched {
     fn drop(&mut self) {
-        // Closing both channels ends the thread at its next send or
-        // receive; joining it removes the runs before the drop returns.
-        self.rx = None;
-        self.back = None;
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        // The running task ends at its next batch; the sort is then
+        // dropped here, which removes the runs before the drop returns.
+        let sorted = {
+            let mut st = self.ahead.lock();
+            st.stop = true;
+            while st.running {
+                st = self
+                    .ahead
+                    .idle
+                    .wait(st)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            st.sorted.take()
+        };
+        drop(sorted);
     }
 }
 

@@ -32,14 +32,21 @@
 //!   is its base key followed by 8 bytes (TS-06 Version entries), so a
 //!   base key and its version entries fall in the same range and the
 //!   snapshot rule ([`SnapshotRule`]) sees them together.
-//! * **Order.** Workers take ranges in key order from a counter and send
-//!   each range's chunks through a channel of its own, of one chunk; the
-//!   caller drains the channels in range order, so `deliver` sees the
-//!   entries in key order, as the serial scan returns them. The lowest
-//!   range not yet delivered is always held by a worker that the caller
-//!   drains, so the pipeline cannot stall. At most `2 × workers + 1`
-//!   chunks exist at once (one filling and one queued per worker, one
-//!   delivered), which bounds the memory the caller reserves for them.
+//! * **Order.** The ranges are read by tasks of the process-wide worker
+//!   pool ([`crate::workers`]; rmp #241), at most `workers` at once, each
+//!   task reading one chunk of one range and ending; a range between two
+//!   chunks keeps its leaf scan and its page-reuse registration
+//!   (`Paused`), so its next task resumes where the last one stopped,
+//!   and at most one task reads a range at a time. The caller delivers the
+//!   ranges in order, each range's chunks in order, so `deliver` sees the
+//!   entries in key order, as the serial scan returns them. The caller
+//!   starts the next chunk of the lowest undelivered range whenever a task
+//!   is free, and of a range ahead of it only while that range has no
+//!   chunk queued, so the pipeline cannot stall. At most `2 × workers + 1`
+//!   chunks exist at once (filling, and read but not delivered), which
+//!   bounds the memory the caller reserves for them. No task waits for
+//!   the caller: a task blocked on its consumer would hold a pool thread
+//!   that the caller's own pool work (a sort's parts) may need.
 //! * **Counts.** Each chunk carries the entries its range passed
 //!   (`entries_read`) and the thread counters of its reads
 //!   ([`crate::storage::counters`]), added on the caller's thread when it
@@ -62,17 +69,18 @@
 //! `src/storage/table/row_group_collection.cpp:396-409`) and restores the
 //! order of their results by batch index (MIT). PostgreSQL licence.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-// `std` directly, not `crate::sync`: no model checker runs these scoped
-// threads (as `crate::ops::bulk::par`).
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+// `std` directly, not `crate::sync`: no model checker runs these pool
+// tasks (as `crate::ops::bulk::par`).
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use super::conflict::Interval;
 use super::{Isolation, Transaction};
 use crate::storage::btree::Tree;
 use crate::storage::btree::node::common_prefix;
-use crate::storage::btree::scan::{LeafScan, Scan, SnapshotRule};
+use crate::storage::btree::scan::{LeafScan, SnapshotRule};
 use crate::storage::counters::{self, Counts};
 use crate::storage::engine::Core;
 use crate::storage::error::{Error, Result};
@@ -140,14 +148,6 @@ pub(crate) enum ScanFail<E> {
     Storage(Error),
     /// An error of `deliver`.
     Deliver(E),
-}
-
-/// What a worker sends for its range.
-enum Msg<O> {
-    Chunk(Chunk, O),
-    Failed(Error),
-    /// The range is done.
-    End,
 }
 
 /// A whole-tree scan at a transaction's snapshot that runs on worker
@@ -229,12 +229,13 @@ impl Transaction {
 }
 
 impl ParScan {
-    /// Reads the tree on `workers` threads in chunks of at most
-    /// `chunk_entries` entries, each ending at the entry that reaches
-    /// `chunk_bytes` bytes or at its range's end; runs `work` on each
-    /// chunk on the worker that read it, and calls `deliver` with each
-    /// chunk and its `work` result on this thread, in key order. Returns
-    /// the current entries passed, for the transaction's `entries_read`.
+    /// Reads the tree with at most `workers` tasks of `pool` at once, in
+    /// chunks of at most `chunk_entries` entries, each ending at the entry
+    /// that reaches `chunk_bytes` bytes or at its range's end; runs `work`
+    /// on each chunk in the task that read it, and calls `deliver` with
+    /// each chunk and its `work` result on this thread, in key order
+    /// (module documentation, Order). Returns the current entries passed,
+    /// for the transaction's `entries_read`.
     ///
     /// # Errors
     ///
@@ -243,8 +244,10 @@ impl ParScan {
     /// # Panics
     ///
     /// A panic of `work` is resumed on this thread.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn run<O: Send, E>(
         &self,
+        pool: &rayon_core::ThreadPool,
         workers: usize,
         chunk_entries: usize,
         chunk_bytes: usize,
@@ -256,90 +259,145 @@ impl ParScan {
         let ranges = bounds.len() + 1;
         #[cfg(test)]
         RUNS.with(|r| r.set((r.get().0 + 1, r.get().1 + ranges as u64)));
-        let mut senders = Vec::with_capacity(ranges);
-        let mut receivers: Vec<Receiver<Msg<O>>> = Vec::with_capacity(ranges);
-        for _ in 0..ranges {
-            let (s, r) = sync_channel::<Msg<O>>(1);
-            senders.push(Mutex::new(Some(s)));
-            receivers.push(r);
-        }
-        let next = AtomicUsize::new(0);
         let stop = AtomicBool::new(false);
         let free: Mutex<Vec<Chunk>> = Mutex::new(Vec::new());
+        let rings: Mutex<Vec<Ring>> = Mutex::new(Vec::new());
         let statement = counters::statement();
         let range = |i: usize| -> (&[u8], Option<&[u8]>) {
             let lo = if i == 0 { &[][..] } else { &bounds[i - 1][..] };
             (lo, bounds.get(i).map(Vec::as_slice))
         };
-        std::thread::scope(|s| {
-            for _ in 0..workers.min(ranges) {
-                s.spawn(|| {
+        // Chunks that exist at once: filling (one per task) and read but
+        // not delivered (module documentation, Order).
+        let limit = 2 * workers + 1;
+        let (report, reports) = channel::<Report<O>>();
+        let mut slots: Vec<Slot> = (0..ranges).map(|_| Slot::Fresh).collect();
+        let mut queued: Vec<VecDeque<(Chunk, O)>> = (0..ranges).map(|_| VecDeque::new()).collect();
+        let (work, free, rings, stop, range) = (&work, &free, &rings, &stop, &range);
+        let (out, panicked) = pool.in_place_scope(|s| {
+            let spawn = |i: usize, paused: Option<Box<Paused>>| {
+                let report = report.clone();
+                s.spawn(move |_| {
                     let _st = counters::enter_statement(statement);
-                    let mut ring = None;
-                    while !stop.load(Ordering::Relaxed) {
-                        let i = next.fetch_add(1, Ordering::Relaxed);
-                        if i >= ranges {
-                            return;
-                        }
-                        let Some(tx) = senders[i]
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .take()
-                        else {
-                            return;
-                        };
+                    let outcome = if stop.load(Ordering::Relaxed) {
+                        Outcome::Stopped
+                    } else {
                         let (lo, hi) = range(i);
-                        let ok = self.scan_range(
-                            lo,
-                            hi,
-                            chunk_entries,
-                            chunk_bytes,
-                            &free,
-                            &work,
-                            &tx,
-                            &mut ring,
-                        );
-                        if !ok {
-                            // The caller stopped, or this range failed.
-                            stop.store(true, Ordering::Relaxed);
-                            return;
+                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            self.scan_chunk(
+                                lo,
+                                hi,
+                                paused,
+                                chunk_entries,
+                                chunk_bytes,
+                                free,
+                                rings,
+                                work,
+                            )
+                        })) {
+                            Ok(Ok((chunk, paused))) => Outcome::Read(chunk, paused),
+                            Ok(Err(e)) => Outcome::Failed(e),
+                            Err(p) => Outcome::Panicked(p),
                         }
-                    }
+                    };
+                    let _ = report.send(Report { range: i, outcome });
                 });
-            }
+            };
+            let mut cur = 0usize;
+            let (mut in_flight, mut held) = (0usize, 0usize);
             let mut passed = 0u64;
-            let mut out = Ok(());
-            'ranges: for rx in receivers {
-                loop {
-                    match rx.recv() {
-                        Ok(Msg::Chunk(chunk, o)) => {
-                            counters::add(chunk.counts);
-                            passed += chunk.passed;
-                            let r = deliver(&chunk, o);
-                            free.lock()
-                                .unwrap_or_else(PoisonError::into_inner)
-                                .push(chunk);
-                            if let Err(e) = r {
-                                out = Err(ScanFail::Deliver(e));
-                                break 'ranges;
-                            }
+            let out = 'scan: loop {
+                // Deliver the lowest range's chunks, in order.
+                while cur < ranges {
+                    if let Some((chunk, o)) = queued[cur].pop_front() {
+                        held -= 1;
+                        counters::add(chunk.counts);
+                        passed += chunk.passed;
+                        let r = deliver(&chunk, o);
+                        free.lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .push(chunk);
+                        if let Err(e) = r {
+                            break 'scan Err(ScanFail::Deliver(e));
                         }
-                        Ok(Msg::Failed(e)) => {
-                            out = Err(ScanFail::Storage(e));
-                            break 'ranges;
-                        }
-                        Ok(Msg::End) => break,
-                        // The worker panicked: the scope resumes its
-                        // panic when it joins the workers.
-                        Err(_) => break 'ranges,
+                    } else if matches!(slots[cur], Slot::Done) {
+                        cur += 1;
+                    } else if matches!(slots[cur], Slot::Failed(_)) {
+                        // A range's error comes after the ranges below it,
+                        // in key order, as the serial scan meets it.
+                        let Slot::Failed(e) = std::mem::replace(&mut slots[cur], Slot::Done) else {
+                            unreachable!("matched above");
+                        };
+                        break 'scan Err(ScanFail::Storage(e));
+                    } else {
+                        break;
                     }
                 }
-            }
-            // The receivers are dropped: a worker blocked on a send gets
-            // an error and ends.
+                if cur == ranges {
+                    break Ok(passed);
+                }
+                // Start the next chunk of each range from the lowest, at
+                // most one per range: a range is read in order. The lowest
+                // undelivered range is always started when a task is free,
+                // so it never waits for the ranges ahead of it; a range
+                // ahead waits while it has a chunk queued, as a worker
+                // waited on its channel of one chunk, and the ranges ahead
+                // keep one chunk of `limit` for the lowest.
+                let mut r = cur;
+                while r < ranges
+                    && in_flight < workers
+                    && (r == cur || in_flight + held + 1 < limit)
+                {
+                    let ready = r == cur || queued[r].is_empty();
+                    match std::mem::replace(&mut slots[r], Slot::Running) {
+                        Slot::Fresh if ready => {
+                            spawn(r, None);
+                            in_flight += 1;
+                        }
+                        Slot::Paused(p) if ready => {
+                            spawn(r, Some(p));
+                            in_flight += 1;
+                        }
+                        other => slots[r] = other,
+                    }
+                    r += 1;
+                }
+                // The lowest undelivered range has a task in flight or a
+                // chunk queued, so a report always comes.
+                let Ok(Report { range: i, outcome }) = reports.recv() else {
+                    unreachable!("this thread holds a sender");
+                };
+                in_flight -= 1;
+                match outcome {
+                    Outcome::Read(chunk, paused) => {
+                        if let Some(c) = chunk {
+                            queued[i].push_back(c);
+                            held += 1;
+                        }
+                        slots[i] = paused.map_or(Slot::Done, Slot::Paused);
+                    }
+                    Outcome::Failed(e) => slots[i] = Slot::Failed(e),
+                    Outcome::Panicked(p) => {
+                        stop.store(true, Ordering::Relaxed);
+                        return (Ok(passed), Some(p));
+                    }
+                    Outcome::Stopped => slots[i] = Slot::Done,
+                }
+            };
+            // Tasks still in flight end at their start or after their
+            // chunk; the scope waits for them.
             stop.store(true, Ordering::Relaxed);
-            out.map(|()| passed)
-        })
+            (out, None)
+        });
+        // Paused ranges and undelivered chunks are dropped here, on this
+        // thread: each paused range withdraws its registration.
+        drop(slots);
+        drop(queued);
+        drop(reports);
+        if let Some(p) = panicked {
+            std::panic::resume_unwind(p);
+        }
+        out
     }
 
     /// The bounds of the ranges: 8-byte prefixes of the tree's separator
@@ -374,77 +432,133 @@ impl ParScan {
             .collect())
     }
 
-    /// Scans `[lo, hi)` into chunks sent on `tx`, ending with
-    /// [`Msg::End`]. Returns `false` when the caller has gone or the scan
-    /// failed (the error sent).
-    #[allow(clippy::too_many_arguments)]
-    fn scan_range<O>(
+    /// Reads the next chunk of range `[lo, hi)`: from `paused`, or from
+    /// `lo` when the range starts (its leaf scan takes a ring of `rings`
+    /// for a bulk read). Returns the chunk with its `work` result, `None`
+    /// when it holds nothing to deliver, and the paused range, `None` when
+    /// the range is done (its ring back in `rings`).
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn scan_chunk<O>(
         &self,
         lo: &[u8],
         hi: Option<&[u8]>,
+        paused: Option<Box<Paused>>,
         chunk_entries: usize,
         chunk_bytes: usize,
         free: &Mutex<Vec<Chunk>>,
+        rings: &Mutex<Vec<Ring>>,
         work: &(impl Fn(&Chunk) -> O + Sync),
-        tx: &SyncSender<Msg<O>>,
-        ring: &mut Option<Ring>,
-    ) -> bool {
+    ) -> Result<(Option<(Chunk, O)>, Option<Box<Paused>>)> {
         let store = self.core.store();
-        let common = hi.map_or(0, |h| common_prefix(lo, h));
-        let mut leaf = LeafScan::new(self.tree, &lo[..common], lo);
-        if self.bulk {
-            // One ring per worker across its ranges (rmp #229): a range is
-            // a few chunks, fewer pages than a ring holds.
-            leaf = leaf.bulk_with(ring.take());
+        let mut p = match paused {
+            Some(p) => p,
+            None => {
+                let common = hi.map_or(0, |h| common_prefix(lo, h));
+                let mut leaf = LeafScan::new(self.tree, &lo[..common], lo);
+                if self.bulk {
+                    // One ring per range being read (rmp #229): a range is
+                    // a few chunks, fewer pages than a ring holds, so a
+                    // ring goes from a finished range to the next.
+                    let ring = rings.lock().unwrap_or_else(PoisonError::into_inner).pop();
+                    leaf = leaf.bulk_with(ring);
+                }
+                Box::new(Paused {
+                    core: Arc::clone(&self.core),
+                    leaf,
+                    rule: SnapshotRule::new(self.snapshot, hi),
+                })
+            }
+        };
+        let mut chunk = free
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .unwrap_or_default();
+        chunk.buf.clear();
+        chunk.ends.clear();
+        if chunk.buf.capacity() < chunk_bytes {
+            chunk.buf.reserve_exact(chunk_bytes);
+            chunk.ends.reserve_exact(chunk_entries);
         }
-        // Withdraws the page-reuse registration when dropped.
-        let mut scan = Scan::new(&store, leaf);
-        let mut rule = SnapshotRule::new(self.snapshot, hi);
-        loop {
-            let mut chunk = free
-                .lock()
+        let before = counters::current();
+        let passed = p.rule.passed();
+        let mut done = false;
+        while chunk.ends.len() < chunk_entries && chunk.buf.len() < chunk_bytes {
+            let rule = &mut p.rule;
+            // An error drops `p`, which withdraws its registration.
+            match p.leaf.next(&store, &mut |k, st| rule.pick(k, st))? {
+                Some((k, v, st)) => chunk.push(SnapshotRule::reported(k, st), v),
+                None => {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        chunk.passed = p.rule.passed() - passed;
+        chunk.counts = counters::current().since(before);
+        let out = if !chunk.ends.is_empty() || chunk.passed > 0 || chunk.counts != Counts::default()
+        {
+            let o = work(&chunk);
+            Some((chunk, o))
+        } else {
+            free.lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .pop()
-                .unwrap_or_default();
-            chunk.buf.clear();
-            chunk.ends.clear();
-            if chunk.buf.capacity() < chunk_bytes {
-                chunk.buf.reserve_exact(chunk_bytes);
-                chunk.ends.reserve_exact(chunk_entries);
+                .push(chunk);
+            None
+        };
+        if done {
+            if let Some(r) = p.leaf.take_ring() {
+                rings.lock().unwrap_or_else(PoisonError::into_inner).push(r);
             }
-            let before = counters::current();
-            let passed = rule.passed();
-            let mut done = false;
-            let mut failed = None;
-            while chunk.ends.len() < chunk_entries && chunk.buf.len() < chunk_bytes {
-                match scan.next(&mut |k, st| rule.pick(k, st)) {
-                    Ok(Some((k, v, st))) => chunk.push(SnapshotRule::reported(k, st), v),
-                    Ok(None) => {
-                        done = true;
-                        break;
-                    }
-                    Err(e) => {
-                        failed = Some(e);
-                        break;
-                    }
-                }
-            }
-            if let Some(e) = failed {
-                let _ = tx.send(Msg::Failed(e));
-                return false;
-            }
-            chunk.passed = rule.passed() - passed;
-            chunk.counts = counters::current().since(before);
-            if !chunk.ends.is_empty() || chunk.passed > 0 || chunk.counts != Counts::default() {
-                let o = work(&chunk);
-                if tx.send(Msg::Chunk(chunk, o)).is_err() {
-                    return false;
-                }
-            }
-            if done {
-                *ring = scan.take_ring();
-                return tx.send(Msg::End).is_ok();
-            }
+            return Ok((out, None));
         }
+        Ok((out, Some(p)))
     }
+}
+
+/// A range between two of its chunks: its leaf scan, which keeps its
+/// page-reuse registration, as a worker blocked on its channel kept it
+/// before, and its snapshot rule. Dropping it withdraws the registration,
+/// also on unwinding.
+struct Paused {
+    core: Arc<Core>,
+    leaf: LeafScan,
+    rule: SnapshotRule,
+}
+
+impl Drop for Paused {
+    fn drop(&mut self) {
+        self.leaf.release(&self.core.store());
+    }
+}
+
+/// The state of a range on the delivering thread.
+enum Slot {
+    /// Not started.
+    Fresh,
+    /// A task reads its next chunk.
+    Running,
+    /// Between two chunks.
+    Paused(Box<Paused>),
+    /// Read to its end.
+    Done,
+    /// Its read failed: the scan's error once the ranges below it are
+    /// delivered.
+    Failed(Error),
+}
+
+/// What a task did.
+enum Outcome<O> {
+    /// A chunk (or nothing to deliver) and the paused range (or the end).
+    Read(Option<(Chunk, O)>, Option<Box<Paused>>),
+    Failed(Error),
+    Panicked(Box<dyn std::any::Any + Send>),
+    /// The scan stopped before the task read anything.
+    Stopped,
+}
+
+/// A task's report for range `range`.
+struct Report<O> {
+    range: usize,
+    outcome: Outcome<O>,
 }
