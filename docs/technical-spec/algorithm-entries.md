@@ -266,7 +266,7 @@ Rule: TS-25 Memory ([algorithms.md](algorithms.md#ts-25-graph-algorithms)). Sour
 | 065 | Modularity optimisation | B\* | disk `Net` | `community.rs:1329-1330` |
 | 076 | Spectral clustering | C | reserves 3·N²·8 + N·e·8 B (dense `DMatrix<f64>` n×n) | `clustering.rs:1010-1013` |
 | 077 | Balanced-cut clustering | C | same function as 076 | `clustering.rs:937-939, 1010-1013` |
-| 078 | Approximate maximum k-cut | B\* | disk `Net`; partition and versions O(N) | `community.rs:1738-1739, 1861-1879` |
+| 078 | Approximate maximum k-cut | B\* | disk `Net`; partition and lazy Fiduccia-Mattheyses state O(N) (lock and stale flags, gain key and error bound, target, heap slot and position: `REFINE_NODE_BYTES`, rmp #242), reserved before computing | `community.rs:1810, 2256-2257` at `3bdc291` (rmp #242 changed the code after `383d89a`) |
 | 080 | K-means | B | points n×d `f64` + assignment O(N) | `clustering.rs:213, 325-339` |
 | 081 | HDBSCAN | B | points n×d, core distances and Prim arrays O(N); time O(N²·d) | `clustering.rs:594-602, 705-707` |
 | 082 | Partition quality | B | counts per community ≤ N | `community.rs:1983-2018` |
@@ -297,7 +297,7 @@ Rule: TS-25 Memory ([algorithms.md](algorithms.md#ts-25-graph-algorithms)). Sour
 | 151 | Number of spanning trees | C | `i64` matrix k×k per component: 8·k² B | `trees.rs:600-603` |
 | 153 | Steiner tree | B | `state`, `next` O(N) | `trees.rs:666-667` |
 | 154 | Prize-collecting Steiner tree | C | edge list `&[(usize, usize, f64)]` O(E) and adjacency lists for the Goemans–Williamson growth: ≈ 24·E B + lists | `trees.rs:886, 1047-1048, 1140-1142` |
-| 155 | Maximum flow | C | residual network arcs O(E) mutable (push-relabel), counted first (two per row entry and per distinct source and target) and allocated at that length, reserved by `flow::network` (rmp #174) | `flow.rs:198-262, 318-336` |
+| 155 | Maximum flow | C | residual network arcs O(E) mutable (push-relabel), counted first (two per row entry and per distinct source and target) and allocated at that length, reserved by `flow::network` (rmp #174); heights, excesses, search queue and active list O(N) (rmp #242) | `flow.rs:278-301, 587-594` at `3bdc291` (rmp #242 changed the code after `383d89a`) |
 | 157 | Minimum-cost flow | C | same network O(E), reserved by `flow::network` (rmp #174) | `flow.rs:442-543` |
 | 161 | Maximum and maximal matching | C | petgraph `UnGraph` copy: n·64 + m·48 B reserved | `matching.rs:274-314` |
 | 163 | Bipartite matching | B\* | disk `Simple` + colour/matched/visited O(N) | `matching.rs:343-419` |

@@ -107,7 +107,7 @@ Each failure and its code (rmp task #39, point 5; rule above; D-N4STATUS). ISO l
   - Linux man-pages 6.17, `rename(2)` (2026-02-08): `RENAME_NOREPLACE` "Don't overwrite newpath of the rename. Return an error if newpath already exists"; `EEXIST` if it exists; `EINVAL` "The filesystem does not support one of the flags in flags"; `renameat2()` since Linux 3.15; the flag is supported on ext4 since Linux 3.15, tmpfs since 3.17, XFS since 4.0. `link(2)` (2026-02-11): `EEXIST` "newpath already exists".
   - The `tempfile` crate commits without replacing the same way: `renameat2` with `RENAME_NOREPLACE`, else `link` and `unlink` (3.27.0 `persist_noclobber`, `src/file/imp/unix.rs:111-127`).
   - `create_dir`. `std::fs::create_dir` fails when "`path` already exists" (Rust 1.100.1 `library/std/src/fs.rs:3326`), and `EEXIST` maps to `ErrorKind::AlreadyExists` (`library/std/src/sys/io/error/unix.rs:150`). PostgreSQL creates its temporary-file directory on first use and ignores the error when it exists (R-PG @ `71e406c` `src/backend/storage/file/fd.c:1815-1828`).
-- **Crates**: `rustix` 1.1.5 (feature `fs`): dependency. `fs4` (which wraps `rustix` for `available_space`) and `nix`: not used.
+- **Crates**: `rustix` 1.1.6 (feature `fs`; [TS-31](dependencies.md#ts-31-dependency-set)): dependency. `fs4` (which wraps `rustix` for `available_space`) and `nix`: not used.
 - **Rejected**:
   - An async trait: the engine core is synchronous ([TS-02](architecture.md#ts-02-async-api-and-threading)).
   - Block-level or memory-mapped I/O: mmap needs `unsafe` ([TS-08](storage.md#ts-08-buffer-pool-and-memory-cap)).
