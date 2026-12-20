@@ -522,9 +522,10 @@ impl Reader<'_> {
     /// of a record; building every value (an `Arc` per string) was 25.2 %
     /// of the Portal BASE pass at cap 25 % and 49 % of an index build. The
     /// skip keeps every check of the full decode (DECISION on rmp #243),
-    /// so a malformed record is still reported wherever it was. Tags whose
-    /// checks are more than lengths (temporal values, points) are decoded
-    /// and dropped: the same checks by construction.
+    /// so a malformed record is still reported wherever it was. Temporal
+    /// values get the checks of their decode without being built; points
+    /// and invalid tag and class pairs are decoded and dropped, the same
+    /// checks by construction.
     fn skip(&mut self, h: u8, depth: u32, check: bool) -> Option<()> {
         if depth > self.max_depth {
             return None;
@@ -576,6 +577,49 @@ impl Reader<'_> {
                 let n = self.len(class)?;
                 for _ in 0..n {
                     self.varint()?;
+                }
+            }
+            // The temporal checks of `payload`, without building the value:
+            // a zoned date-time's zone lookup and allocation (in an SNB
+            // `creationDate`) cost more than the rest of a property read.
+            DATE if class == 0 => {
+                self.date()?;
+            }
+            LOCAL_TIME if class == 0 => {
+                self.time()?;
+            }
+            LOCAL_DATE_TIME if class == 0 => {
+                self.date()?;
+                self.time()?;
+            }
+            ZONED_TIME if class == 0 => {
+                self.time()?;
+                Offset::from_seconds(i32::try_from(unzigzag(self.varint()?)).ok()?).ok()?;
+            }
+            ZONED_DATE_TIME if class <= 1 => {
+                let secs = unzigzag(self.varint()?);
+                let nanos = i32::try_from(self.varint()?).ok()?;
+                if !(0..1_000_000_000).contains(&nanos) {
+                    return None;
+                }
+                Timestamp::new(secs, nanos).ok()?;
+                if class == 1 {
+                    let len = usize::try_from(self.varint()?).ok()?;
+                    let name = self.take(len)?;
+                    if check {
+                        std::str::from_utf8(name).ok()?;
+                    }
+                }
+                // `ZonedDateTime::stored` and `with_offset` cannot fail.
+                Offset::from_seconds(i32::try_from(unzigzag(self.varint()?)).ok()?).ok()?;
+            }
+            YEAR_TO_MONTH if class == 0 => {
+                self.varint()?;
+            }
+            DAY_TO_SECOND if class == 0 => {
+                self.varint()?;
+                if u32::try_from(self.varint()?).ok()? >= 1_000_000_000 {
+                    return None;
                 }
             }
             _ => {
