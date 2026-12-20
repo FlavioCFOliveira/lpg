@@ -744,6 +744,7 @@ where
     I: Send,
     O: Send,
 {
+    crate::workers::debug_assert_outside_pool();
     let workers = workers.max(1) as u64;
     let window = (window.max(1) as u64).max(workers);
     let (out_tx, results) = std::sync::mpsc::channel::<Done<O>>();

@@ -1437,6 +1437,7 @@ impl Prefetched {
             }
             // A task is running or a message is queued until `End` or an
             // error: this thread holds a sender, so the channel stays open.
+            crate::workers::debug_assert_outside_pool();
             match self.rx.recv() {
                 Ok(Filled::Batch(b)) => {
                     self.cur = b;

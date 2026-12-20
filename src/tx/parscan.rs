@@ -254,6 +254,7 @@ impl ParScan {
         work: impl Fn(&Chunk) -> O + Sync,
         mut deliver: impl FnMut(&Chunk, O) -> std::result::Result<(), E>,
     ) -> std::result::Result<u64, ScanFail<E>> {
+        crate::workers::debug_assert_outside_pool();
         let workers = workers.max(1);
         let bounds = self.bounds(workers).map_err(ScanFail::Storage)?;
         let ranges = bounds.len() + 1;

@@ -51,6 +51,19 @@ pub(crate) fn pool() -> Option<&'static rayon_core::ThreadPool> {
     .as_ref()
 }
 
+/// Checks, in debug builds, that the calling thread is not a pool
+/// thread. A caller that blocks on a channel for the results of pool
+/// tasks (`ParScan::run`, `projection::ordered`, `Prefetched`) must not
+/// run on the pool: rayon-core queues a task spawned from a pool thread on
+/// that thread's own deque, so a blocked pool thread would hold the task
+/// it waits for (with one thread, at once).
+pub(crate) fn debug_assert_outside_pool() {
+    debug_assert!(
+        rayon_core::current_thread_index().is_none(),
+        "a consumer of pool tasks must not run on a pool thread (src/workers.rs)"
+    );
+}
+
 /// The most tasks of one request that run at once: `requested`, at most
 /// the pool's threads (1 without a pool), at least one. A request above
 /// the pool's size would only queue tasks and hold their buffers.
