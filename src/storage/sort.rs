@@ -28,9 +28,13 @@
 //!   than the arena is written as a run of its own.
 //! - **Merge.** If everything fit in memory, the arena is returned in index
 //!   order and no file is written. Otherwise runs are combined by a k-way
-//!   merge on a binary heap. Each open run needs one read buffer, which
-//!   holds the longest record and one block, and a heap entry, which holds
-//!   a copy of a key of at most the longest key's length. If the budget
+//!   merge on a tree of losers ([`Losers`]), which compares the runs'
+//!   current keys in place in their read buffers. Each open run needs one
+//!   read buffer, which holds the longest record and one block, and is
+//!   charged besides for a merge entry of the longest key's length (the
+//!   key copy of the binary heap the merge used before rmp #241, kept in
+//!   the accounting so that fan-in and buffer sizes did not change). If
+//!   the budget
 //!   cannot hold a buffer for every run, groups of runs are first merged
 //!   into longer runs, as PostgreSQL's polyphase merge does when its tape
 //!   count is limited (R-PG `src/backend/utils/sort/tuplesort.c:11-15,
@@ -92,7 +96,6 @@
 //! its own ([`Sorted::prefetch`]).
 
 use std::cmp::Ordering;
-use std::collections::BinaryHeap;
 use std::ffi::OsStr;
 use std::path::Path;
 // `std` channels, not the `crate::sync` facade: no model checker runs the
@@ -136,7 +139,8 @@ const MIN_STEP: usize = 128 << 10;
 const MIN_READ: usize = BLOCK;
 /// Bytes per index entry.
 const INDEX_ENTRY: usize = std::mem::size_of::<usize>();
-/// Memory one heap entry holds besides its key copy.
+/// Memory charged for one merge entry besides a key of the longest key's
+/// length (module documentation, Merge).
 const HEAP_EXTRA: usize = 64;
 /// Largest write buffer of a run.
 const MAX_OUT: usize = 1 << 20;
@@ -157,6 +161,107 @@ fn split(m: usize) -> (usize, usize, usize) {
     let rest = m - out;
     let index = rest / 4 / INDEX_ENTRY;
     (out, index, rest - index * INDEX_ENTRY)
+}
+
+/// The byte-wise order of two keys, as `a.cmp(b)` (lexicographic, a
+/// prefix first).
+///
+/// PERF (rmp #241): every comparison of the sort's quicksort and merges
+/// called `memcmp` (`__memcmp_avx2_movbe` 8.6 % self of the projection
+/// build at `concurrency` 1, FINDING on #241), for keys of 9 and 16 bytes
+/// (the projection's sorts). Keys whose shorter one holds at most 16
+/// bytes are compared inline, 8 bytes at a time as big-endian words,
+/// whose integer order is the byte order; longer keys still go to
+/// `memcmp`.
+#[inline]
+fn key_cmp(a: &[u8], b: &[u8]) -> Ordering {
+    if a.len().min(b.len()) > 16 {
+        return a.cmp(b);
+    }
+    let (mut a, mut b) = (a, b);
+    while let (Some((x, ra)), Some((y, rb))) =
+        (a.split_first_chunk::<8>(), b.split_first_chunk::<8>())
+    {
+        let (x, y) = (u64::from_be_bytes(*x), u64::from_be_bytes(*y));
+        if x != y {
+            return x.cmp(&y);
+        }
+        (a, b) = (ra, rb);
+    }
+    for (x, y) in a.iter().zip(b) {
+        if x != y {
+            return x.cmp(y);
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// A tree of losers over `n` sources (Knuth, TAOCP vol. 3, 2nd ed.,
+/// section 5.4.1, "tree of losers"): node 0 holds the winner, the
+/// smallest source; node `j` in `1..n` the loser of the match played
+/// there. Source `i` enters the tree at node `(n + i) / 2`, so a tree of
+/// any `n` needs only `n` nodes. Replacing the winner replays the matches
+/// on its path to the root, one comparison per level. The merges compare
+/// the sources' records where they lie, so no key is copied per record,
+/// as the entries of the binary heap the merges used before rmp #241
+/// were.
+///
+/// Ported from Apache DataFusion
+/// (`datafusion/physical-plan/src/sorts/merge.rs` @ `73e0f8c`,
+/// `init_loser_tree`, `update_loser_tree`, `lt_leaf_node_index`;
+/// Apache-2.0, Copyright The Apache Software Foundation), without its
+/// round-robin tie breaker: ties go to the lower source, as the order of
+/// the merges here requires.
+struct Losers {
+    tree: Vec<usize>,
+}
+
+impl Losers {
+    /// The tree of sources `0..n`; `gt(a, b)` is whether source `a`'s
+    /// current record comes after source `b`'s (an exhausted source after
+    /// every other).
+    fn new(n: usize, mut gt: impl FnMut(usize, usize) -> bool) -> Losers {
+        let mut tree = vec![usize::MAX; n];
+        for i in 0..n {
+            let mut winner = i;
+            let mut node = (n + i) / 2;
+            while node != 0 && tree[node] != usize::MAX {
+                let challenger = tree[node];
+                if gt(winner, challenger) {
+                    tree[node] = winner;
+                    winner = challenger;
+                }
+                node /= 2;
+            }
+            tree[node] = winner;
+        }
+        Losers { tree }
+    }
+
+    /// The source whose current record comes first; `None` without
+    /// sources.
+    fn winner(&self) -> Option<usize> {
+        self.tree.first().copied()
+    }
+
+    /// Restores the tree after the winner's current record changed.
+    fn replay(&mut self, mut gt: impl FnMut(usize, usize) -> bool) {
+        let n = self.tree.len();
+        let Some(&first) = self.tree.first() else {
+            return;
+        };
+        let mut winner = first;
+        let mut node = (n + winner) / 2;
+        while node != 0 {
+            let challenger = self.tree[node];
+            if gt(winner, challenger) {
+                self.tree[node] = winner;
+                winner = challenger;
+            }
+            node /= 2;
+        }
+        self.tree[0] = winner;
+    }
 }
 
 /// Writes the record `(key, value)` to `w`.
@@ -486,7 +591,7 @@ impl Sorter {
         let n = index.len();
         let parts = self.workers.min(n / MIN_PART).max(1);
         let size = n.div_ceil(parts).max(1);
-        let by_key = |a: &usize, b: &usize| record(arena, *a).0.cmp(record(arena, *b).0);
+        let by_key = |a: &usize, b: &usize| key_cmp(record(arena, *a).0, record(arena, *b).0);
         if parts == 1 {
             index.sort_unstable_by(by_key);
         } else {
@@ -569,14 +674,15 @@ impl Sorter {
                 }
             }
         }
-        samples.sort_unstable_by(|a, b| key(*a).cmp(key(*b)));
+        samples.sort_unstable_by(|a, b| key_cmp(key(*a), key(*b)));
         let splitters: Vec<&[u8]> = (1..ranges)
             .map(|k| key(samples[(samples.len() * k / ranges).min(samples.len() - 1)]))
             .collect();
         // For each range, its slice of every part: the records whose keys
         // are at or above the range's splitter and below the next one.
-        let cut =
-            |p: (usize, usize), k: &[u8]| p.0 + index[p.0..p.1].partition_point(|&at| key(at) < k);
+        let cut = |p: (usize, usize), k: &[u8]| {
+            p.0 + index[p.0..p.1].partition_point(|&at| key_cmp(key(at), k).is_lt())
+        };
         let mut slices: Vec<Vec<(usize, usize)>> = Vec::with_capacity(ranges);
         for r in 0..ranges {
             slices.push(
@@ -758,14 +864,13 @@ impl Sorter {
     }
 }
 
-/// The merge of the sorted parts of a run's index ([`Sorter::sort_index`]):
-/// a binary min-heap of parts by their current key, then part number. One
-/// part is read in order with no comparison.
+/// The merge of the sorted parts of a run's index ([`Sorter::sort_index`])
+/// on a tree of losers ([`Losers`]) of parts by their current key, then
+/// part number. One part is read in order with no comparison.
 struct PartMerge {
     /// The next position and the end of each part.
     pos: Vec<(usize, usize)>,
-    /// The parts with records left, as a min-heap.
-    heap: Vec<usize>,
+    tree: Losers,
 }
 
 impl PartMerge {
@@ -781,110 +886,69 @@ impl PartMerge {
 
     /// The merge of the sorted index ranges `ranges`.
     fn of(ranges: &[(usize, usize)], arena: &[u8], index: &[usize]) -> PartMerge {
-        let mut m = PartMerge {
-            pos: ranges.to_vec(),
-            heap: Vec::with_capacity(ranges.len()),
-        };
-        for p in 0..m.pos.len() {
-            if m.pos[p].0 < m.pos[p].1 {
-                m.heap.push(p);
-                m.up(m.heap.len() - 1, arena, index);
-            }
-        }
-        m
-    }
-
-    /// Whether part `a`'s current record comes before part `b`'s.
-    fn before(&self, a: usize, b: usize, arena: &[u8], index: &[usize]) -> bool {
-        let ka = record(arena, index[self.pos[a].0]).0;
-        let kb = record(arena, index[self.pos[b].0]).0;
-        (ka, a) < (kb, b)
-    }
-
-    fn up(&mut self, mut i: usize, arena: &[u8], index: &[usize]) {
-        while i > 0 {
-            let p = (i - 1) / 2;
-            if !self.before(self.heap[i], self.heap[p], arena, index) {
-                return;
-            }
-            self.heap.swap(i, p);
-            i = p;
-        }
-    }
-
-    fn down(&mut self, mut i: usize, arena: &[u8], index: &[usize]) {
-        loop {
-            let (l, r) = (2 * i + 1, 2 * i + 2);
-            let mut m = i;
-            if l < self.heap.len() && self.before(self.heap[l], self.heap[m], arena, index) {
-                m = l;
-            }
-            if r < self.heap.len() && self.before(self.heap[r], self.heap[m], arena, index) {
-                m = r;
-            }
-            if m == i {
-                return;
-            }
-            self.heap.swap(i, m);
-            i = m;
-        }
+        let pos = ranges.to_vec();
+        let tree = Losers::new(pos.len(), |a, b| part_gt(&pos, a, b, arena, index));
+        PartMerge { pos, tree }
     }
 
     /// The arena offset of the next record in key order.
     fn next(&mut self, arena: &[u8], index: &[usize]) -> Option<usize> {
-        let p = *self.heap.first()?;
-        let at = index[self.pos[p].0];
-        self.pos[p].0 += 1;
-        if self.pos[p].0 == self.pos[p].1 {
-            let last = self.heap.pop()?;
-            if self.heap.is_empty() {
-                return Some(at);
-            }
-            self.heap[0] = last;
+        let p = self.tree.winner()?;
+        let (at, end) = self.pos[p];
+        if at == end {
+            return None;
         }
-        self.down(0, arena, index);
-        Some(at)
+        self.pos[p].0 += 1;
+        let pos = &self.pos;
+        self.tree.replay(|a, b| part_gt(pos, a, b, arena, index));
+        Some(index[at])
     }
 }
 
-/// A heap entry: a copy of a run's current key, smallest first.
-struct Head {
-    key: Vec<u8>,
-    run: usize,
-}
-
-impl PartialEq for Head {
-    fn eq(&self, o: &Head) -> bool {
-        self.cmp(o) == Ordering::Equal
+/// Whether part `a`'s current record comes after part `b`'s: by key, then
+/// part number; an exhausted part after every other.
+#[inline]
+fn part_gt(pos: &[(usize, usize)], a: usize, b: usize, arena: &[u8], index: &[usize]) -> bool {
+    let ((pa, ea), (pb, eb)) = (pos[a], pos[b]);
+    if pa == ea {
+        return true;
     }
-}
-
-impl Eq for Head {}
-
-impl PartialOrd for Head {
-    fn partial_cmp(&self, o: &Head) -> Option<Ordering> {
-        Some(self.cmp(o))
+    if pb == eb {
+        return false;
     }
+    let ka = record(arena, index[pa]).0;
+    let kb = record(arena, index[pb]).0;
+    key_cmp(ka, kb).then(a.cmp(&b)).is_gt()
 }
 
-impl Ord for Head {
-    /// Reversed, so that `BinaryHeap`, a max-heap, pops the smallest key;
-    /// ties go to the lower run.
-    fn cmp(&self, o: &Head) -> Ordering {
-        o.key.cmp(&self.key).then(o.run.cmp(&self.run))
-    }
-}
-
-/// A k-way merge of runs, each run read file after file. Dropping it
-/// removes them.
+/// A k-way merge of runs, each run read file after file, on a tree of
+/// losers ([`Losers`]) that compares the runs' current keys in their read
+/// buffers. Dropping it removes the runs.
 struct Merge {
     readers: Vec<RecordReader>,
     /// The files of each run after the one its reader reads.
     rest: Vec<std::collections::VecDeque<SpillFile>>,
-    heap: BinaryHeap<Head>,
+    /// Whether each run has no record left.
+    done: Vec<bool>,
+    tree: Losers,
     /// The run whose record was returned last; it advances on the next call.
     last: Option<usize>,
-    spare: Vec<Vec<u8>>,
+}
+
+/// Whether run `a`'s current record comes after run `b`'s: by key, then
+/// run number, as the binary heap the merge used before rmp #241 ordered
+/// them; an exhausted run after every other.
+#[inline]
+fn run_gt(readers: &[RecordReader], done: &[bool], a: usize, b: usize) -> bool {
+    if done[a] {
+        return true;
+    }
+    if done[b] {
+        return false;
+    }
+    key_cmp(readers[a].current().0, readers[b].current().0)
+        .then(a.cmp(&b))
+        .is_gt()
 }
 
 impl Merge {
@@ -892,9 +956,9 @@ impl Merge {
         let mut m = Merge {
             readers: Vec::with_capacity(runs.len()),
             rest: Vec::with_capacity(runs.len()),
-            heap: BinaryHeap::with_capacity(runs.len()),
+            done: Vec::with_capacity(runs.len()),
+            tree: Losers { tree: Vec::new() },
             last: None,
-            spare: Vec::new(),
         };
         for run in runs {
             let mut files: std::collections::VecDeque<SpillFile> = run.into();
@@ -906,11 +970,11 @@ impl Merge {
             m.readers
                 .push(RecordReader::new(first, Vec::with_capacity(buf)));
             m.rest.push(files);
-            if m.fill(i)? {
-                let key = m.readers[i].current().0.to_vec();
-                m.heap.push(Head { key, run: i });
-            }
+            let more = m.fill(i)?;
+            m.done.push(!more);
         }
+        let (readers, done) = (&m.readers, &m.done);
+        m.tree = Losers::new(readers.len(), |a, b| run_gt(readers, done, a, b));
         Ok(m)
     }
 
@@ -934,19 +998,18 @@ impl Merge {
     fn next(&mut self) -> Result<Option<(&[u8], &[u8])>> {
         if let Some(run) = self.last.take() {
             self.readers[run].advance();
-            if self.fill(run)? {
-                let r = &self.readers[run];
-                let mut key = self.spare.pop().unwrap_or_default();
-                key.clear();
-                key.extend_from_slice(r.current().0);
-                self.heap.push(Head { key, run });
+            if !self.fill(run)? {
+                self.done[run] = true;
             }
+            let (readers, done) = (&self.readers, &self.done);
+            self.tree.replay(|a, b| run_gt(readers, done, a, b));
         }
-        let Some(head) = self.heap.pop() else {
+        let Some(run) = self.tree.winner() else {
             return Ok(None);
         };
-        let run = head.run;
-        self.spare.push(head.key);
+        if self.done[run] {
+            return Ok(None);
+        }
         self.last = Some(run);
         Ok(Some(self.readers[run].current()))
     }
