@@ -903,6 +903,29 @@ impl Transaction {
         let mut end = [0u8; 32];
         let hi = prefix_end(prefix, &mut end);
         let mut bad = false;
+        // PERF: a prefix whose entries fit in one leaf is read in place,
+        // without a cursor (rmp #243, `Transaction::scan_prefix_in_leaf`).
+        if from.is_none() {
+            let start = out.len();
+            let done =
+                self.scan_prefix_in_leaf(
+                    g.adj,
+                    prefix,
+                    hi.as_deref(),
+                    limit,
+                    |k| match decode_adj(k) {
+                        Some(a) => out.push(a),
+                        None => bad = true,
+                    },
+                )?;
+            if bad {
+                return Err(corrupt("malformed adjacency key"));
+            }
+            if done {
+                return Ok(None);
+            }
+            out.truncate(start);
+        }
         let resume = self.scan_chunk(
             g.adj,
             from.unwrap_or(prefix),

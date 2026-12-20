@@ -1162,6 +1162,83 @@ impl<'e> Store<'e> {
         }
     }
 
+    /// Calls `f` with the key that snapshot `s` reports ([`Visible`]) for
+    /// each entry of `tree` with a key at or above `lo` and below `hi`,
+    /// every key of that range starting with `prefix`, reading the one leaf
+    /// whose key range holds `lo` in place under its latch: one descent, no
+    /// copy of the leaf, as [`Store::get_stamped`] reads one key.
+    ///
+    /// Returns the current entries below `hi` it passed when that leaf held
+    /// the whole range. Returns `None`, having counted nothing, when the
+    /// range may continue on a later leaf or `f` returned `false`: the
+    /// caller then reads the range with a scan ([`LeafScan`]). Values are
+    /// not read.
+    ///
+    /// PERF: an `Expand` reads one short adjacency prefix per row, most
+    /// of them in one leaf; through a transaction cursor each read copied
+    /// the leaf's entries of the prefix and reserved the cursor's buffers
+    /// (rmp #243: `Expand::chunk` 46.1 % of an SNB read pass, the copy
+    /// 17.1 %). PostgreSQL's B-tree scan likewise reads the matching
+    /// items of the page its descent reached, under one lock, before it
+    /// steps right (R-PG @ `71e406c` `src/backend/access/nbtree/nbtsearch.c`
+    /// `_bt_readpage`).
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::get`].
+    pub(crate) fn scan_leaf_visible(
+        &self,
+        tree: Tree,
+        prefix: &[u8],
+        lo: &[u8],
+        hi: Option<&[u8]>,
+        s: u64,
+        mut f: impl FnMut(&[u8]) -> bool,
+    ) -> Result<Option<u64>> {
+        debug_assert!(lo.starts_with(prefix));
+        if lo.len() > MAX_KEY {
+            return Ok(None);
+        }
+        let _reg = self.reader()?;
+        let mut vis = Visible::new(s);
+        let passed = KEY_BUF.with(|buf| {
+            let mut buf = buf.borrow_mut();
+            self.at_leaf(tree, lo, |p, page_no| {
+                let mut past = false;
+                let mut refused = false;
+                node::leaf_for_each_from(p, lo, &mut buf, |k, _, st| {
+                    // A version entry follows its base key, which was in
+                    // the range if the entry is taken ([`scan::SnapshotRule`]).
+                    if !st.version && (!k.starts_with(prefix) || hi.is_some_and(|h| k >= h)) {
+                        past = true;
+                        return false;
+                    }
+                    if vis.pick(k, st) == Pick::Take && !f(reported(k, st)) {
+                        refused = true;
+                        return false;
+                    }
+                    true
+                })
+                .ok_or_else(|| self.corrupt(page_no, "malformed leaf"))?;
+                if refused {
+                    return Ok(None);
+                }
+                let right = node::right(p);
+                let hk = node::high_key(p);
+                // As [`Copied::take`]: no later leaf can hold a key of the
+                // range.
+                let done = past
+                    || right == NONE
+                    || hk.is_some_and(|hk| !hk.starts_with(prefix) && hk > prefix);
+                Ok(done.then_some(vis.passed))
+            })
+        })?;
+        if let Some(n) = passed {
+            super::counters::entries(n);
+        }
+        Ok(passed)
+    }
+
     /// The stamps of `key` in `tree`, without its value: `None` if `key`
     /// is absent.
     ///

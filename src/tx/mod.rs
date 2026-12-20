@@ -1189,6 +1189,71 @@ impl Transaction {
         Ok(None)
     }
 
+    /// Calls `f(key)` for every key of `tree` that starts with `prefix`
+    /// and is below `hi`, `prefix`'s end, as the snapshot sees them, when
+    /// they are fewer than `limit` and all in one leaf, and the transaction
+    /// wrote nothing to the tree: one descent and an in-place read of that
+    /// leaf ([`crate::storage::btree::Store::scan_leaf_visible`]), without
+    /// a cursor. Records the read of `[prefix, hi)` and returns `true`;
+    /// returns `false`, having called `f` on keys the caller must discard
+    /// and recorded nothing, when the read needs a cursor
+    /// ([`Transaction::scan_chunk`]) instead.
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::get`].
+    pub(crate) fn scan_prefix_in_leaf(
+        &mut self,
+        tree: Tree,
+        prefix: &[u8],
+        hi: Option<&[u8]>,
+        limit: usize,
+        mut f: impl FnMut(&[u8]),
+    ) -> Result<bool> {
+        self.active()?;
+        if tree.is_pending()
+            || self.read_log.is_some()
+            || !self.writes.unwritten(tree.id())
+            || self.hidden(tree.id())
+        {
+            return Ok(false);
+        }
+        self.use_tree(tree, false)?;
+        let mut n = 0usize;
+        let r =
+            self.engine
+                .store()
+                .scan_leaf_visible(tree, prefix, prefix, hi, self.snapshot, |k| {
+                    // A cursor that returns `limit` entries reports a
+                    // resume key, which callers read as "the chunk is
+                    // full" ([`Transaction::scan_chunk`]): such a read
+                    // takes the cursor.
+                    n += 1;
+                    if n >= limit {
+                        return false;
+                    }
+                    f(k);
+                    true
+                });
+        let passed = match r {
+            Ok(Some(p)) => p,
+            Ok(None) => return Ok(false),
+            Err(e) => return Err(self.fail(e)),
+        };
+        self.entries_read += passed;
+        if self.records_reads() {
+            let pool = &self.engine.core().pool;
+            let iv = Interval {
+                lo: prefix.to_vec(),
+                hi: hi.map(<[u8]>::to_vec),
+            };
+            if let Err(e) = self.reads.add(|b| pool.reserve(b), tree.id(), iv) {
+                return Err(self.fail(e));
+            }
+        }
+        Ok(true)
+    }
+
     /// Prepares a write of `key` in `tree`: locks the tree S and the key X,
     /// applies the write-write rule and reserves the write key, the first
     /// time this transaction writes the key. Returns whether the key has a
