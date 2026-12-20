@@ -480,7 +480,7 @@ impl<T: Elem> BlockArray<T> {
         let phys = usize::try_from((file.len() - at).min(BLOCK as u64))
             .map_err(|_| Error::InvalidArgument("a block array read"))?;
         self.reads.fetch_add(1, Ordering::Relaxed);
-        let got = file.handle()?.read_at(&mut buf[..phys], at)?;
+        let got = file.read_at(&mut buf[..phys], at)?;
         if got < phys || phys <= BLOCK_HEAD {
             return Err(damaged("a spill file is shorter than written"));
         }

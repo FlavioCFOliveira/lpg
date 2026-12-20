@@ -1,7 +1,7 @@
 //! [`Database`]: one open database, a cheap clone of one engine (TS-02).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use super::session::{Limits, Session};
@@ -16,8 +16,9 @@ use crate::proc::{
     Body, Function, Host, Parameter, ReadProcedure, Registry, Routine, Signature, WriteProcedure,
 };
 use crate::storage::Storage;
-use crate::storage::engine::Engine;
+use crate::storage::engine::{Engine, Tuning};
 use crate::storage::error::Error as StorageError;
+use crate::storage::spill::temp::TempPlan;
 use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
 use crate::tx::cursor::ScanMode;
@@ -35,6 +36,15 @@ pub struct Options {
     pub authoriser: Arc<dyn Authoriser>,
     /// Receives the database's metrics (ABS-004); `None` discards them.
     pub metrics: Option<Arc<dyn MetricsSink>>,
+    /// The directories of temporary files (spill files, FR-LIM-008), in
+    /// the order they are used: a file continues in the next directory
+    /// when one has no room. `None`, the default, detects them: the
+    /// RAM-backed file systems the process can write, then the database's
+    /// `tmp` subfolder. Used only with the crate's [`crate::storage::FsStorage`]:
+    /// another storage keeps its temporary files in the database's `tmp`
+    /// subfolder. In each directory the files live in a subfolder private
+    /// to the process and the database, removed when the database opens.
+    pub temp_dirs: Option<Vec<PathBuf>>,
 }
 
 impl Options {
@@ -44,7 +54,20 @@ impl Options {
         Options {
             authoriser,
             metrics: None,
+            temp_dirs: None,
         }
+    }
+
+    /// The options with `dirs` as the directories of temporary files, in
+    /// order ([`Options::temp_dirs`]).
+    #[must_use]
+    pub fn with_temp_dirs(mut self, dirs: Vec<PathBuf>) -> Options {
+        self.temp_dirs = Some(dirs);
+        self
+    }
+
+    fn temp(&self) -> TempPlan {
+        TempPlan::with_dirs(self.temp_dirs.clone())
     }
 
     /// The options with `sink` as the metrics sink.
@@ -65,6 +88,7 @@ impl std::fmt::Debug for Options {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Options")
             .field("metrics", &self.metrics.is_some())
+            .field("temp_dirs", &self.temp_dirs)
             .finish_non_exhaustive()
     }
 }
@@ -138,9 +162,20 @@ impl Database {
         options: Options,
     ) -> Result<Database, Error> {
         let (loc, owner_s, sink) = (location.to_path_buf(), owner.to_string(), options.sink());
-        let engine = blocking(move || Engine::create(&loc, storage, memory_cap, &owner_s, sink))
-            .await?
-            .map_err(|e| open_error(&e))?;
+        let temp = options.temp();
+        let engine = blocking(move || {
+            Engine::create_with(
+                &loc,
+                storage,
+                memory_cap,
+                &owner_s,
+                sink,
+                Tuning::default(),
+                &temp,
+            )
+        })
+        .await?
+        .map_err(|e| open_error(&e))?;
         Ok(Database::wrap(engine, options))
     }
 
@@ -157,10 +192,12 @@ impl Database {
         memory_cap: u64,
         options: Options,
     ) -> Result<Database, Error> {
-        let (loc, sink) = (location.to_path_buf(), options.sink());
-        let engine = blocking(move || Engine::open(&loc, storage, memory_cap, sink))
-            .await?
-            .map_err(|e| open_error(&e))?;
+        let (loc, sink, temp) = (location.to_path_buf(), options.sink(), options.temp());
+        let engine = blocking(move || {
+            Engine::open_with(&loc, storage, memory_cap, sink, Tuning::default(), &temp)
+        })
+        .await?
+        .map_err(|e| open_error(&e))?;
         Ok(Database::wrap(engine, options))
     }
 
@@ -181,10 +218,20 @@ impl Database {
         options: Options,
     ) -> Result<Database, Error> {
         let (a, t, sink) = (artefact.to_path_buf(), target.to_path_buf(), options.sink());
-        let engine =
-            blocking(move || crate::ops::restore::restore(&a, &t, storage, memory_cap, sink))
-                .await?
-                .map_err(|e| open_error(&e))?;
+        let temp = options.temp();
+        let engine = blocking(move || {
+            crate::ops::restore::restore_with(
+                &a,
+                &t,
+                storage,
+                memory_cap,
+                sink,
+                Tuning::default(),
+                &temp,
+            )
+        })
+        .await?
+        .map_err(|e| open_error(&e))?;
         Ok(Database::wrap(engine, options))
     }
 

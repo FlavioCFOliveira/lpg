@@ -243,6 +243,26 @@ pub trait Storage: Send + Sync {
     ///
     /// Fails with any I/O error of the implementation.
     fn available_space(&self, dir: &Path) -> io::Result<u64>;
+
+    /// Whether the crate may keep this storage's spill files in the
+    /// fastest temporary locations (TS-05 Locations, FR-LIM-008): the
+    /// RAM-backed file systems the process can write, then the database's
+    /// `tmp` folder, or the directories of [`crate::Options::temp_dirs`]
+    /// in their order. The default, `false`, keeps every spill file in the
+    /// database's `tmp` folder. [`FsStorage`] returns `true`; a storage
+    /// that wraps it (to count, trace or measure its calls) may forward
+    /// the call to keep that behaviour.
+    ///
+    /// A storage that returns `true` must accept absolute paths outside
+    /// the database's location: the crate creates each spill file there,
+    /// mode `0600`, in a folder private to the process and the database
+    /// (mode `0700`), then opens, writes, reads and removes it through
+    /// [`Storage::open`] and [`Storage::remove`] of this storage. The
+    /// folders themselves are made, measured (`statvfs`) and cleared of an
+    /// earlier process's leftovers by the crate directly.
+    fn allows_temp_locations(&self) -> bool {
+        false
+    }
 }
 
 /// File-level operations. Offsets and lengths are in bytes.

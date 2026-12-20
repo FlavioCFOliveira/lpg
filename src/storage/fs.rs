@@ -111,6 +111,10 @@ impl Storage for FsStorage {
         let stat = fstatvfs(File::open(dir)?)?;
         Ok(stat.f_bavail.saturating_mul(stat.f_frsize))
     }
+
+    fn allows_temp_locations(&self) -> bool {
+        true
+    }
 }
 
 /// The fallback of [`FsStorage::rename_noreplace`]: `link(2)`, which
