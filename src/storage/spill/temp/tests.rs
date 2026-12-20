@@ -631,6 +631,7 @@ struct Counted {
     free: std::sync::atomic::AtomicU64,
     size: u64,
     calls: std::sync::atomic::AtomicU64,
+    memory: Option<Space>,
 }
 
 impl Probe for Counted {
@@ -651,6 +652,9 @@ impl Probe for Counted {
             size: self.size,
         })
     }
+    fn memory(&self) -> Option<Space> {
+        self.memory
+    }
 }
 
 /// rmp #251: a RAM-backed tier measures its free space only when the half
@@ -666,6 +670,7 @@ fn a_ram_tier_measures_its_space_once_per_halved_headroom() {
         free: std::sync::atomic::AtomicU64::new(512 * (1 << 20) + reserve(size)),
         size,
         calls: std::sync::atomic::AtomicU64::new(0),
+        memory: None,
     });
     let tiers = Tiers::of(
         vec![(Arc::new(FsStorage), PathBuf::from("/ram"), true)],
@@ -688,4 +693,125 @@ fn a_ram_tier_measures_its_space_once_per_halved_headroom() {
     );
     assert_eq!(probe.calls.load(Relaxed), 2);
     assert!(tiers.room(0, 16 << 10), "16 KiB fit");
+}
+
+lpg_test! {
+    /// rmp #251: `EDQUOT` (a user quota, as on tmpfs mounted `usrquota`)
+    /// counts as a full location: a write that exceeds the quota of the
+    /// first tier continues the file on the next, with the same bytes.
+    fn a_quota_error_continues_on_the_next_tier(ctx) {
+        let g = graph_dir();
+        let (a, b) = (g.path().join("a"), g.path().join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let fa = Arc::new(FaultStorage::new(Box::new(FsStorage)));
+        let tiers = Tiers::of(
+            vec![(fa.clone(), a.clone(), true), (Arc::new(FsStorage), b.clone(), false)],
+            Arc::new(Counted {
+                free: std::sync::atomic::AtomicU64::new(1 << 30),
+                size: 1 << 31,
+                calls: std::sync::atomic::AtomicU64::new(0),
+                memory: None,
+            }),
+        );
+        let mut dir = SpillDir::caller_in(tiers, "q", Arc::new(RecordingSink::default()));
+        let bytes: Vec<u8> = (0..2 * WRITE_BUFFER + 77).map(|_| ctx.rng().random()).collect();
+        fa.fail_nth(Kind::WriteAt, fa.count(Kind::WriteAt) + 2, Fault::Quota);
+        let mut w = SpillWriter::new(dir.create().unwrap(), Vec::with_capacity(WRITE_BUFFER)).unwrap();
+        w.write(&bytes).unwrap();
+        let (file, _) = w.finish().unwrap();
+        assert_eq!(file.paths(), vec![a.join("q-0"), b.join("q-0.1")]);
+        let mut out = Vec::new();
+        file.read_blocks(0, file.blocks(), &mut out).unwrap();
+        assert!(out == bytes);
+        // A quota at create passes over the tier too.
+        fa.fail_nth(Kind::Create, fa.count(Kind::Create) + 1, Fault::Quota);
+        let f = dir.create().unwrap();
+        assert_eq!(f.path(), b.join("q-1"));
+    }
+}
+
+/// rmp #251: the memory cgroup bounds a RAM-backed tier's headroom: with
+/// 1 GiB free on the file system but 40 MiB free under `memory.max` =
+/// 100 MiB (reserve 5 MiB), 64 KiB fit and 40 MiB do not; without a
+/// cgroup bound the file system's headroom governs.
+#[test]
+fn the_memory_cgroup_bounds_a_ram_tier() {
+    let size = 1u64 << 31;
+    let bounded = |memory| {
+        Tiers::of(
+            vec![(
+                Arc::new(FsStorage) as Arc<dyn Storage>,
+                PathBuf::from("/ram"),
+                true,
+            )],
+            Arc::new(Counted {
+                free: std::sync::atomic::AtomicU64::new(1 << 30),
+                size,
+                calls: std::sync::atomic::AtomicU64::new(0),
+                memory,
+            }),
+        )
+    };
+    let cg = Space {
+        free: 40 << 20,
+        size: 100 << 20,
+    };
+    let t = bounded(Some(cg));
+    assert!(
+        !t.room(0, 40 << 20),
+        "40 MiB exceed 40 MiB less the 5 MiB reserve"
+    );
+    assert!(t.room(0, 64 << 10));
+    let t = bounded(None);
+    assert!(
+        t.room(0, 400 << 20),
+        "no cgroup bound: the file system's headroom"
+    );
+    assert_eq!(headroom(cg), 35 << 20);
+}
+
+/// rmp #251: the system's cgroup reading is consistent: no bound, or a
+/// bound whose free part does not exceed its limit. What it finds
+/// depends on where the test runs.
+#[test]
+fn the_system_cgroup_reading_is_consistent() {
+    if let Some(s) = SysProbe.memory() {
+        assert!(s.free <= s.size && s.size > 0, "{s:?}");
+    }
+}
+
+lpg_test! {
+    /// rmp #251: at open, a folder of this database left in a detection
+    /// candidate that this open does not use (here the open uses the
+    /// application's list) is removed too.
+    fn leftovers_in_an_unused_candidate_are_removed_at_open(ctx) {
+        let g = graph_dir();
+        let (ram, listed, db) = (g.path().join("ram"), g.path().join("listed"), g.path().join("db"));
+        std::fs::create_dir_all(&ram).unwrap();
+        std::fs::create_dir_all(&listed).unwrap();
+        let probe = || FakeProbe {
+            ram: vec![ram.clone()],
+            solid: Vec::new(),
+            db_medium: Medium::Solid,
+            size: 1 << 30,
+        };
+        let plan = TempPlan {
+            dirs: Some(vec![listed.clone()]),
+            detect: false,
+            probe: Arc::new(probe()),
+        };
+        let e = engine(&db, &plan);
+        let own = private(&listed);
+        let id = own.file_name().unwrap().to_str().unwrap().rsplit_once('.').unwrap().0.to_owned();
+        e.close().unwrap();
+        let stale = ram.join(format!("{id}.4194301"));
+        std::fs::create_dir(&stale).unwrap();
+        let junk: Vec<u8> = (0..512).map(|_| ctx.rng().random()).collect();
+        std::fs::write(stale.join("sort-3"), junk).unwrap();
+        let e = reopen(&db, &plan);
+        assert!(!stale.exists(), "the folder in the unused candidate is removed");
+        assert!(names(&ram).is_empty());
+        e.close().unwrap();
+    }
 }

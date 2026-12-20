@@ -38,12 +38,18 @@ pub struct Options {
     pub metrics: Option<Arc<dyn MetricsSink>>,
     /// The directories of temporary files (spill files, FR-LIM-008), in
     /// the order they are used: a file continues in the next directory
-    /// when one has no room. `None`, the default, detects them: the
-    /// RAM-backed file systems the process can write, then the database's
-    /// `tmp` subfolder. Used only with the crate's [`crate::storage::FsStorage`]:
-    /// another storage keeps its temporary files in the database's `tmp`
-    /// subfolder. In each directory the files live in a subfolder private
-    /// to the process and the database, removed when the database opens.
+    /// when one has no room (`ENOSPC` or a quota's `EDQUOT`). `None`, the
+    /// default, detects them: the RAM-backed file systems (tmpfs, ramfs)
+    /// the process can write, within their free space and the process's
+    /// memory cgroup, less a reserve; then a temporary directory on a
+    /// solid-state device when the database is on a rotational one; then
+    /// the database's `tmp` subfolder. Used with any storage whose
+    /// [`crate::storage::Storage::allows_temp_locations`] returns `true`:
+    /// the crate's [`crate::storage::FsStorage`], or a wrapper of it that
+    /// forwards that call. Another storage keeps its temporary files in
+    /// the database's `tmp` subfolder. In each directory the files live
+    /// in a subfolder private to the process and the database, removed
+    /// when the database opens.
     pub temp_dirs: Option<Vec<PathBuf>>,
 }
 

@@ -330,7 +330,7 @@ impl Segment {
                         tier: tier as u32,
                     });
                 }
-                Err(e) if e.kind() == io::ErrorKind::StorageFull => tiers.full(tier),
+                Err(e) if temp::is_full(&e) => tiers.full(tier),
                 Err(e) => return Err(e.into()),
             }
         }
@@ -486,7 +486,7 @@ impl SpillFile {
                 match self.handle_of(self.segs.len() - 1) {
                     Ok(f) => match f.write_at(buf, at) {
                         Ok(()) => Ok(true),
-                        Err(e) if e.kind() == io::ErrorKind::StorageFull => {
+                        Err(e) if temp::is_full(&e) => {
                             // Give back what the failed write took: the
                             // segment ends at its last whole write.
                             let _ = f.set_len(at);

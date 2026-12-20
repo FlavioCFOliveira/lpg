@@ -36,7 +36,20 @@
 //!   1 MiB when the size is unknown (systemd @ `d478e6a`
 //!   `src/libsystemd/sd-journal/journal-file.c:71-75, 4508-4513`,
 //!   `journald.conf(5)`; LGPL-2.1, studied, no code copied). A ramfs
-//!   reports no size and no free space, so it never has room.
+//!   reports no size and no free space, so it never has room. A tier
+//!   that reports `ENOSPC` or `EDQUOT` (a user quota, as on tmpfs mounted
+//!   `usrquota`) is full ([`is_full`]).
+//! - **Memory cgroup.** tmpfs pages are charged to the memory cgroup of
+//!   the process that writes them ("A memory area is charged to the
+//!   cgroup which instantiated it"; `memory.stat` `shmem`: "cached
+//!   filesystem data that is swap-backed, such as tmpfs";
+//!   `Documentation/admin-guide/cgroup-v2.rst` @ `87b6975`, Memory
+//!   Interface Files and Memory Ownership), and reaching `memory.max`
+//!   invokes the OOM killer in the cgroup. So the headroom of a RAM-backed
+//!   tier is also bounded by the process's cgroup v2: the tightest of its
+//!   cgroup and ancestors, `memory.max − memory.current`, less a reserve
+//!   derived from `memory.max` as above ([`SysProbe`]). No cgroup v2, or
+//!   `memory.max` = `max` everywhere, sets no bound.
 //! - **Private folders.** In a tier outside the database's location the
 //!   files live in `lpg-<dev>-<ino>.<pid>`, mode `0700`, where `<dev>`
 //!   and `<ino>` identify the database's directory and `<pid>` is the
@@ -46,7 +59,8 @@
 //!   At create and open, the
 //!   folders of the same database left by earlier processes, which
 //!   cannot be using it while this process holds its `LOCK`, are emptied
-//!   and removed, as `tmp/` is ([`super::clear_tmp`]): each is opened
+//!   and removed, as `tmp/` is, in the tiers of this open and in every
+//!   other detection candidate ([`super::clear_tmp`]): each is opened
 //!   with `O_NOFOLLOW | O_DIRECTORY`, and emptied through that handle
 //!   only if it belongs to this process's user. The folder of this open
 //!   is removed when the last spill file and the engine release it.
@@ -114,6 +128,12 @@ pub(crate) trait Probe: Send + Sync {
     ///
     /// Any I/O error of the system calls.
     fn space(&self, dir: &Path) -> io::Result<Space>;
+    /// The memory bound of the process's cgroup v2 that leaves the least
+    /// headroom: `free` = `memory.max − memory.current`, `size` =
+    /// `memory.max`; `None` without a bound. The default has none.
+    fn memory(&self) -> Option<Space> {
+        None
+    }
 }
 
 /// `TMPFS_MAGIC` of `linux/magic.h`.
@@ -153,6 +173,36 @@ impl Probe for SysProbe {
         Ok(Place { medium, dev })
     }
 
+    /// `/proc/self/cgroup` (`0::<path>`), then `memory.max` and
+    /// `memory.current` of `/sys/fs/cgroup/<path>` and of each ancestor
+    /// that has them.
+    fn memory(&self) -> Option<Space> {
+        let text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        let rel = text.lines().find_map(|l| l.strip_prefix("0::"))?;
+        let root = Path::new("/sys/fs/cgroup");
+        let mut dir = root.join(rel.trim().trim_start_matches('/'));
+        let read = |d: &Path, f: &str| -> Option<u64> {
+            std::fs::read_to_string(d.join(f)).ok()?.trim().parse().ok()
+        };
+        let mut best: Option<Space> = None;
+        loop {
+            // `max` does not parse: no limit at this level.
+            if let (Some(max), Some(cur)) = (read(&dir, "memory.max"), read(&dir, "memory.current"))
+            {
+                let s = Space {
+                    free: max.saturating_sub(cur),
+                    size: max,
+                };
+                if best.is_none_or(|b| headroom(s) < headroom(b)) {
+                    best = Some(s);
+                }
+            }
+            if dir.as_path() == root || !dir.pop() || !dir.starts_with(root) {
+                return best;
+            }
+        }
+    }
+
     fn space(&self, dir: &Path) -> io::Result<Space> {
         let s = rustix::fs::statvfs(dir)?;
         Ok(Space {
@@ -189,6 +239,19 @@ fn rotational(dev: u64) -> Medium {
 pub(crate) const MIN_RESERVE: u64 = 1 << 20;
 /// The largest reserve: journald's `KEEP_FREE_UPPER`.
 pub(crate) const MAX_RESERVE: u64 = 4 << 30;
+
+/// The headroom of `s`: its free space less its [`reserve`].
+pub(crate) fn headroom(s: Space) -> u64 {
+    s.free.saturating_sub(reserve(s.size))
+}
+
+/// Whether `e` reports a full location: `ENOSPC` or `EDQUOT` (a quota).
+pub(crate) fn is_full(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
+}
 
 /// The space a RAM-backed tier of `size` bytes keeps free: 5 % of its
 /// size within [[`MIN_RESERVE`], [`MAX_RESERVE`]] (module documentation).
@@ -379,6 +442,21 @@ impl Tiers {
             tiers.extend(found.into_iter().map(|(_, t)| t));
             tiers.push(db_tier());
         }
+        // The folders of this database in the other candidates, left by an
+        // open that detected them (FR-LIM-008: every file left in the
+        // crate's temporary locations is removed at open).
+        if let Some(uid) = euid() {
+            let roots: Vec<&Path> = tiers
+                .iter()
+                .filter(|t| t.own)
+                .filter_map(|t| t.dir.parent())
+                .collect();
+            for c in plan.probe.candidates() {
+                if !roots.contains(&c.as_path()) {
+                    clear_leftovers(&c, &format!("lpg-{id}."), None, uid);
+                }
+            }
+        }
         Ok(Arc::new(Tiers {
             tiers,
             probe: plan.probe.clone(),
@@ -426,10 +504,13 @@ impl Tiers {
                 Err(now) => b = now,
             }
         }
+        // The file system's headroom, bounded by the memory cgroup's,
+        // which tmpfs pages are charged to (module documentation).
         let headroom = self
             .probe
             .space(&t.dir)
-            .map_or(0, |s| s.free.saturating_sub(reserve(s.size)));
+            .map_or(0, headroom)
+            .min(self.probe.memory().map_or(u64::MAX, headroom));
         if headroom < bytes {
             t.budget.store(0, Ordering::Relaxed);
             return false;
@@ -523,17 +604,46 @@ fn private_dir(root: &Path, id: &str) -> io::Result<PathBuf> {
     let own = own.ok_or_else(|| io::Error::from(io::ErrorKind::AlreadyExists))?;
     // The folder just made is this process's user's.
     let uid = rustix::fs::statat(&rootfd, own.as_str(), AtFlags::SYMLINK_NOFOLLOW)?.st_uid;
-    let stale: Vec<CString> = Dir::read_from(&rootfd)?
+    clear_in(&rootfd, &prefix, Some(&own), uid);
+    Ok(root.join(own))
+}
+
+/// The effective user of the process, from `/proc/self/status` (`Uid:`,
+/// second field); `None` if it cannot be read.
+fn euid() -> Option<u32> {
+    let s = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = s.lines().find_map(|l| l.strip_prefix("Uid:"))?;
+    line.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Removes the folders `<prefix>*` of `root` that belong to `uid`, but
+/// `keep` ([`remove_leftover`]); nothing if `root` cannot be opened.
+fn clear_leftovers(root: &Path, prefix: &str, keep: Option<&str>, uid: u32) {
+    if let Ok(fd) = rustix::fs::openat(
+        CWD,
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        clear_in(&fd, prefix, keep, uid);
+    }
+}
+
+/// [`clear_leftovers`] in the open directory `rootfd`.
+fn clear_in(rootfd: &impl rustix::fd::AsFd, prefix: &str, keep: Option<&str>, uid: u32) {
+    let Ok(dir) = Dir::read_from(rootfd) else {
+        return;
+    };
+    let stale: Vec<CString> = dir
         .filter_map(|e| e.ok().map(|e| e.file_name().to_owned()))
         .filter(|n| {
             let b = n.as_bytes();
-            b.starts_with(prefix.as_bytes()) && b != own.as_bytes()
+            b.starts_with(prefix.as_bytes()) && keep.is_none_or(|k| b != k.as_bytes())
         })
         .collect();
     for name in &stale {
-        remove_leftover(&rootfd, name, uid);
+        remove_leftover(rootfd, name, uid);
     }
-    Ok(root.join(own))
 }
 
 /// Empties and removes the folder `name` of `root`, without following a

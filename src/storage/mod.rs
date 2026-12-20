@@ -246,12 +246,15 @@ pub trait Storage: Send + Sync {
 
     /// Whether the crate may keep this storage's spill files in the
     /// fastest temporary locations (TS-05 Locations, FR-LIM-008): the
-    /// RAM-backed file systems the process can write, then the database's
-    /// `tmp` folder, or the directories of [`crate::Options::temp_dirs`]
-    /// in their order. The default, `false`, keeps every spill file in the
-    /// database's `tmp` folder. [`FsStorage`] returns `true`; a storage
-    /// that wraps it (to count, trace or measure its calls) may forward
-    /// the call to keep that behaviour.
+    /// RAM-backed file systems the process can write (bounded by their
+    /// free space and the process's memory cgroup, less a reserve), then
+    /// a temporary directory on a solid-state device when the database is
+    /// on a rotational one, then the database's `tmp` folder; or the
+    /// directories of [`crate::Options::temp_dirs`] in their order. The
+    /// default, `false`, keeps every spill file in the database's `tmp`
+    /// folder. Any storage that returns `true` uses these locations:
+    /// [`FsStorage`] does, and so does a storage that wraps it (to count,
+    /// trace or measure its calls) and forwards the call.
     ///
     /// A storage that returns `true` must accept absolute paths outside
     /// the database's location: the crate creates each spill file there,
