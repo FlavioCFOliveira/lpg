@@ -116,12 +116,9 @@ pub(crate) fn best_slot<I: Ix>(
     v: usize,
 ) -> Option<(usize, f64)> {
     let mut best: Option<(usize, f64)> = None;
-    for (w, slot) in p.out(u) {
-        if w.index() == v {
-            let c = cost(p, weighted, slot);
-            if best.is_none_or(|(_, b)| c < b) {
-                best = Some((slot, c));
-            }
+    for (w, slot, c) in p.out_w(u, weighted) {
+        if w.index() == v && best.is_none_or(|(_, b)| c < b) {
+            best = Some((slot, c));
         }
     }
     best
@@ -278,13 +275,13 @@ pub(crate) fn dijkstra_bytes(n: usize, m: usize) -> usize {
 }
 
 /// Dijkstra's algorithm from `source` over the run's orientation, with
-/// costs `cost(slot)` (module documentation); stops once `stop` is
-/// settled. Edges to a node already settled are skipped, as in the
-/// reference.
+/// costs [`cost`] (`weighted`; module documentation), read with the
+/// adjacency ([`DiskProjection::out_w`]); stops once `stop` is settled.
+/// Edges to a node already settled are skipped, as in the reference.
 pub(crate) fn dijkstra<I: Ix>(
     p: &DiskProjection<I>,
     source: usize,
-    cost: &dyn Fn(usize) -> f64,
+    weighted: bool,
     stop: Option<usize>,
 ) -> Tree {
     let n = p.node_count();
@@ -301,12 +298,12 @@ pub(crate) fn dijkstra<I: Ix>(
         if stop == Some(u) {
             break;
         }
-        for (w, slot) in p.out(u) {
+        for (w, slot, c) in p.out_w(u, weighted) {
             let w = w.index();
             if visited[w] {
                 continue;
             }
-            let next = d + cost(slot);
+            let next = d + c;
             if next < t.dist[w] {
                 trace!("relax", "{w} {next:?} {u} {}", p.edge_id(slot));
                 t.dist[w] = next;

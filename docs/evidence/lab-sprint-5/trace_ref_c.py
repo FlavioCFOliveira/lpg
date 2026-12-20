@@ -1372,25 +1372,62 @@ def network(g, sources, targets, cost=False):
     return dict(n=n, m=m, head=head, res=res, cost=cst, tail=tails, arcs=arcs)
 
 
+def global_relabel_ref(net, h):
+    """155's global relabel (`flow.rs` `global_relabel`; Boost.Graph
+    `push_relabel_max_flow.hpp` @ `080429d` `global_distance_update`,
+    lines 245-298): breadth-first distances to the sink over reverse
+    residual arcs in arc order; the nodes not reached get the node count
+    plus their distance to the source the same way; the rest twice the
+    node count. Source and sink keep their labels."""
+    n = net["n"]
+    head, res, arcs = net["head"], net["res"], net["arcs"]
+    total, s, t = n + 2, n, n + 1
+    NOT = None
+    for v in range(total):
+        if v not in (s, t):
+            h[v] = NOT
+    for root, base in ((t, 0), (s, total)):
+        q = [root]
+        i = 0
+        while i < len(q):
+            u = q[i]
+            i += 1
+            d = (base if u == root else h[u]) + 1
+            for a in arcs[u]:
+                v = head[a]
+                if h[v] is NOT and res[a ^ 1] > 0.0:
+                    h[v] = d
+                    q.append(v)
+    for v in range(total):
+        if h[v] is NOT:
+            h[v] = 2 * total
+
+
 def push_relabel_ref(net):
-    """155: lpg's synchronous push-relabel (`flow.rs:13-29`; Goldberg and
-    Tarjan, J. ACM 35(4) 1988, generic algorithm): heights 0, the super
-    source at n + 2, its arcs saturated; each round, a push phase in
-    which every active node pushes min(remaining excess, residual) along
-    its admissible arcs (h(u) = h(v) + 1) in arc order, from the round's
-    start state, applied in node order; then a relabel phase in which
-    every active node without an admissible arc takes one more than the
-    lowest height of its residual arcs' heads, reading the heights the
-    round started with. The rounds are replayed below operation by
-    operation on the sequential generic algorithm: every push is along an
-    admissible arc and at most min(e(u), r(a)) at its time, every relabel
-    raises a node without admissible arc and keeps the labelling valid."""
+    """155: lpg's synchronous push-relabel (`flow.rs`; Goldberg and Tarjan,
+    J. ACM 35(4) 1988, generic algorithm, with Cherkassky and Goldberg's
+    global relabelling, Algorithmica 19 (1997)): the super source at
+    n + 2, its arcs saturated, then exact labels by a global relabel;
+    each round, a push phase in which every active node, in node order,
+    pushes min(remaining excess, residual) along its admissible arcs
+    (h(u) = h(v) + 1) in arc order, from the round's start state; then a
+    relabel phase in which every node active after the pushes and without
+    an admissible arc takes one more than the lowest height of its
+    residual arcs' heads, reading the heights the phase started with;
+    after a round whose relabel work since the last global relabel
+    (12 + arcs per relabel) exceeds 2 (6 (n + 2) + arcs), a global
+    relabel (Boost's frequency 0.5, alpha 6, beta 12). The rounds are
+    replayed operation by operation on the sequential generic algorithm:
+    every push is along an admissible arc and at most min(e(u), r(a)) at
+    its time, every relabel and global relabel keeps the labelling
+    valid."""
     n = net["n"]
     head, res, tail, arcs = net["head"], net["res"], net["tail"], net["arcs"]
     s = n
-    h = [0] * (n + 2)
-    ex = [0.0] * (n + 2)
-    h[s] = n + 2
+    total = n + 2
+    h = [0] * total
+    ex = [0.0] * total
+    h[s] = total
     for a in arcs[s]:
         d = res[a]
         if d > 0.0:
@@ -1399,12 +1436,16 @@ def push_relabel_ref(net):
             ex[head[a]] += d
             ex[s] -= d
     ev = [f"init: {fmt(ex[:n])}"]
-    r = 0
-    active = lambda v: v < n and ex[v] > 0.0
 
     def valid():
-        return all(h[tail[a]] <= h[head[a]] + 1 for a in range(len(head)) if res[a] > 0.0)
+        return all(h[tail[a]] <= h[head[a]] + 1 for a in range(len(head))
+                   if res[a] > 0.0 and tail[a] != s)
+    global_relabel_ref(net, h)
+    ev.append(f"global: {fmt(h[:n])}")
     assert valid()
+    r = 0
+    work = 0
+    active = lambda v: v < n and ex[v] > 0.0
     while any(active(v) for v in range(n)):
         r += 1
         pushes = []
@@ -1421,7 +1462,6 @@ def push_relabel_ref(net):
                         break
         ev.append(f"push: {r} {fmt([(tail[a], head[a], a, d) for a, d in pushes])}")
         for a, d in pushes:
-            # Sequential replay: admissible, within the excess and residual.
             assert h[tail[a]] == h[head[a]] + 1 and d <= res[a] and d <= ex[tail[a]] + 1e-12
             res[a] -= d
             res[a ^ 1] += d
@@ -1434,18 +1474,22 @@ def push_relabel_ref(net):
                 continue
             if any(res[a] > 0.0 and h[u] == h[head[a]] + 1 for a in arcs[u]):
                 continue
+            work += 12 + len(arcs[u])
             hs = [h[head[a]] for a in arcs[u] if res[a] > 0.0]
             if hs:
                 nh[u] = min(hs) + 1
         for u in range(n):
             if nh[u] != h[u]:
-                # Sequential relabel: no admissible arc at its time, and
-                # the labelling stays valid (heights only grow).
                 assert nh[u] > h[u]
                 assert not any(res[a] > 0.0 and h[u] == h[head[a]] + 1 for a in arcs[u])
                 h[u] = nh[u]
                 assert valid()
         ev.append(f"height: {r} {fmt(h[:n])} {fmt(ex[:n])}")
+        if work > 2 * (6 * total + len(head)):
+            global_relabel_ref(net, h)
+            ev.append(f"global: {fmt(h[:n])}")
+            assert valid()
+            work = 0
     return ev
 
 
@@ -2247,8 +2291,8 @@ def main():
         assert abs(nx.maximum_flow_value(D, "s", "t") - into_sink) < 1e-9, label
         cases[label] = case("fl", "gds.maxFlow.stream", {"sourceNodes": [N(x) for x in srcs], "targetNodes": [N(x) for x in tgts],
                                                           "capacityProperty": "capacity"},
-                            kinds=["init", "push", "height"], want=ev, concurrency=par, rows=rows,
-                            source="push_relabel_ref; Goldberg-Tarjan 1988; flow.rs:13-29")
+                            kinds=["init", "global", "push", "height"], want=ev, concurrency=par, rows=rows,
+                            source="push_relabel_ref; Goldberg-Tarjan 1988; Cherkassky-Goldberg 1997; flow.rs push_relabel")
     for label, srcs, tgts in (("157", [0], [7]), ("157 two sources", [0, 1], [6, 7])):
         # rmp #234 (user decision 2026-12-15): lpg's ALG-157 is capacity
         # scaling, so its augmenting paths and, among optima, its rows are

@@ -1408,3 +1408,84 @@ crate::test_support::lpg_test! {
         db.close().await.unwrap();
     }
 }
+
+/// An in-memory weighted undirected graph for the k-cut passes: rows
+/// sorted by neighbour, no self-loop, as [`super::community::Net`] holds
+/// them.
+struct Rows(Vec<Vec<(usize, f64)>>);
+
+impl super::community::CutRows for Rows {
+    fn nodes(&self) -> usize {
+        self.0.len()
+    }
+
+    fn row(&self, v: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
+        self.0[v].iter().copied()
+    }
+}
+
+crate::test_support::lpg_test! {
+    /// rmp #242: the lazy Fiduccia-Mattheyses pass of ALG-078
+    /// (`refine_cut_on`) moves exactly as the eager pass of `e46627c`
+    /// (`refine_cut_eager`): the same partition and result after every
+    /// pass, on seeded random graphs with tied integer weights, real
+    /// weights, negative, zero and infinite weights, and a size floor.
+    fn lazy_cut_passes_equal_the_eager_passes(ctx) {
+        use rand::RngExt;
+        for _ in 0..ctx.at_least(300) {
+            let n = ctx.next_in(1..48usize);
+            let k = ctx.next_in(1..5usize);
+            let min = if ctx.rarely() { ctx.next_in(0..3usize) } else { 0 };
+            if k * min > n {
+                continue;
+            }
+            let kind = ctx.next_in(0..4u8);
+            let density = ctx.next_in(1..8usize);
+            let mut m: BTreeMap<(usize, usize), f64> = BTreeMap::new();
+            for _ in 0..n * density {
+                let (a, b) = (ctx.next_in(0..n), ctx.next_in(0..n));
+                if a == b {
+                    continue;
+                }
+                let r = ctx.rng();
+                let w = match kind {
+                    0 => f64::from(r.random_range(1..4u8)),
+                    1 => r.random::<f64>(),
+                    2 => r.random::<f64>() * 10.0 - 5.0,
+                    _ => match r.random_range(0..20u8) {
+                        0 => 0.0,
+                        1 => f64::INFINITY,
+                        2 => 1e300,
+                        _ => r.random::<f64>() * 1e-3 + 0.1,
+                    },
+                };
+                *m.entry((a.min(b), a.max(b))).or_default() += w;
+            }
+            let mut rows = vec![Vec::new(); n];
+            for ((a, b), w) in m {
+                rows[a].push((b, w));
+                rows[b].push((a, w));
+            }
+            for r in &mut rows {
+                r.sort_by_key(|e| e.0);
+            }
+            let net = Rows(rows);
+            let mut part: Vec<usize> = (0..n).map(|v| v % k).collect();
+            let r = ctx.rng();
+            for i in 0..n {
+                let j = r.random_range(i..n);
+                part.swap(i, j);
+            }
+            let mut eager = part.clone();
+            for pass in 0..20 {
+                let a = super::community::refine_cut_on(&net, &|| Ok(()), &mut part, k, min)
+                    .expect("no status check");
+                let b = super::community::refine_cut_eager(&net, &mut eager, k, min);
+                assert_eq!((a, &part), (b, &eager), "pass {pass}, n {n}, k {k}, min {min}");
+                if !a {
+                    break;
+                }
+            }
+        }
+    }
+}

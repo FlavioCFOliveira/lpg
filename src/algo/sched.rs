@@ -4,9 +4,16 @@
 //! * **Blocks.** Node indexes `0..n` are cut into blocks of
 //!   `max(1, min(4096, ceil(n / 64)))` indexes ([`block_size`]): the size
 //!   depends on `n` only, never on `concurrency`.
-//! * **Workers.** A parallel entry runs on `min(concurrency, blocks)`
-//!   `std::thread::scope` threads, any other entry on one; the thread of
-//!   the calling statement only waits. Workers take blocks in index order
+//! * **Workers.** A parallel entry runs `min(concurrency, blocks)` worker
+//!   tasks, any other entry one; the thread of the calling statement only
+//!   waits. The tasks run on one process-wide pool of OS threads, one per
+//!   hardware thread, created at the first call and reused by every call,
+//!   round and run, and shared by concurrent runs ([`workers`]; rayon-core
+//!   `ThreadPool::scope`, MIT OR Apache-2.0; rmp #241: spawning
+//!   `std::thread::scope` threads per call created 2 255 threads per
+//!   second in ALG-155 and made PageRank on small graphs 6.7 times slower
+//!   at 16 workers than at 1). `concurrency` bounds the blocks in flight;
+//!   it creates no thread. Workers take blocks in index order
 //!   from one atomic counter, as Kùzu's morsel dispatcher hands out node
 //!   ranges (`src/function/gds/frontier_morsel.cpp`,
 //!   `getNextRangeMorsel`, studied), and each block's result is stored at
@@ -30,9 +37,12 @@
 //!   status check; the first failure stops every worker at its next block
 //!   and becomes the run's error.
 //!
-//! Rejected (TS-25): a work-stealing pool (completion order would decide
-//! the merge order) and one block per worker (results would depend on
-//! `concurrency`); rayon, whose `reduce` and `sum` leave the order open.
+//! Rejected (TS-25): a merge in completion order (results would depend on
+//! the schedule) and one block per worker (results would depend on
+//! `concurrency`); rayon's parallel iterators, whose `reduce` and `sum`
+//! leave the order open. The pool's work stealing only decides which
+//! thread runs a task; blocks are still taken from the counter in index
+//! order and merged in block order.
 //!
 //! [TS-25]: ../../docs/technical-spec/algorithms.md
 
@@ -49,7 +59,7 @@ use crate::query::exec::Check;
 use crate::storage::spill::{Budget, OP_KIND, RowSpool};
 use crate::types::Value;
 // `std` directly, not `crate::sync`: no model checker runs the
-// scheduler, whose threads are `std::thread::scope` threads.
+// scheduler, whose workers are tasks of the rayon-core pool.
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
@@ -576,13 +586,54 @@ impl Drop for BlockBudget {
     }
 }
 
-/// Starts `k` scoped worker threads, each running `body` with its worker
-/// number, and waits for them. Under test, each thread records itself
-/// with the worker-count probe under `key`.
+/// The process-wide pool the workers of every run are tasks of (module
+/// documentation): one OS thread per hardware thread, created at the
+/// first parallel call and reused by every later call, round and run.
 ///
 /// # Errors
 ///
-/// 50N00 if a thread cannot start; the threads already started finish.
+/// 50N00 if the pool's threads cannot start.
+fn pool() -> Result<&'static rayon_core::ThreadPool, Error> {
+    static POOL: std::sync::OnceLock<Result<rayon_core::ThreadPool, String>> =
+        std::sync::OnceLock::new();
+    let build = || {
+        let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        rayon_core::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("lpg-algo-{i}"))
+            .build()
+            .map_err(|e| e.to_string())
+    };
+    let made = POOL.get_or_init(|| {
+        // The pool lives as long as the process; counted on the first
+        // run's thread it would never be returned (the allocation counter
+        // is per thread).
+        #[cfg(test)]
+        {
+            let mut out = None;
+            allocation_counter::opt_out(|| out = Some(build()));
+            out.expect("the build ran")
+        }
+        #[cfg(not(test))]
+        build()
+    });
+    made.as_ref().map_err(|_| {
+        Error::new(
+            codes::C50N00,
+            "internal error: the algorithm worker pool could not start",
+        )
+    })
+}
+
+/// Runs `body` as `k` tasks of the worker pool ([`pool`]), each with its
+/// worker number, and waits for them: at most `k` of the run's blocks are
+/// in flight. Each task runs for the calling statement (TS-08 Reuse
+/// accounting). Under test, each task records itself with the
+/// worker-count probe under `key`.
+///
+/// # Errors
+///
+/// 50N00 if the pool cannot start.
 pub(crate) fn workers(
     k: usize,
     key: Option<&str>,
@@ -596,10 +647,11 @@ pub(crate) fn workers(
     let heap = std::sync::atomic::AtomicU64::new(0);
     #[cfg(not(test))]
     let _ = key;
+    let pool = pool()?;
     // The workers read pages for the calling statement (TS-08 Reuse
     // accounting).
     let statement = crate::storage::counters::statement();
-    std::thread::scope(|s| {
+    pool.scope(|s| {
         for w in 0..k {
             let body = &body;
             #[cfg(test)]
@@ -608,49 +660,24 @@ pub(crate) fn workers(
             let sink = sink.clone();
             #[cfg(test)]
             let heap = &heap;
-            let spawned = {
-                let spawn = || {
-                    std::thread::Builder::new()
-                        .name(format!("lpg-algo-{w}"))
-                        .spawn_scoped(s, move || {
-                            let _statement = crate::storage::counters::enter_statement(statement);
-                            #[cfg(test)]
-                            seen.enter();
-                            #[cfg(test)]
-                            super::trace::adopt(sink);
-                            // The worker's heap peak (rmp #95 acceptance: a run's
-                            // reservation covers its heap growth, every thread).
-                            #[cfg(test)]
-                            {
-                                let info = allocation_counter::measure(|| body(w));
-                                heap.fetch_add(info.bytes_max, Ordering::Relaxed);
-                            }
-                            #[cfg(not(test))]
-                            body(w);
-                        })
-                        .map_err(|_| {
-                            Error::new(
-                                codes::C50N00,
-                                "internal error: an algorithm worker thread could not start",
-                            )
-                        })
-                };
-                // The thread's bookkeeping is allocated here and freed by the
-                // thread itself; counted here it would never be returned
-                // (the allocation counter is per thread).
+            s.spawn(move |_| {
+                let _statement = crate::storage::counters::enter_statement(statement);
                 #[cfg(test)]
                 {
-                    let mut out = None;
-                    allocation_counter::opt_out(|| out = Some(spawn()));
-                    out.expect("the spawn ran")
+                    seen.enter(w);
+                    let before = super::trace::current();
+                    super::trace::adopt(sink);
+                    // The task's heap peak (rmp #95 acceptance: a run's
+                    // reservation covers its heap growth, every worker).
+                    let info = allocation_counter::measure(|| body(w));
+                    heap.fetch_add(info.bytes_max, Ordering::Relaxed);
+                    super::trace::adopt(before);
                 }
                 #[cfg(not(test))]
-                spawn()
-            };
-            spawned?;
+                body(w);
+            });
         }
-        Ok::<(), Error>(())
-    })?;
+    });
     #[cfg(test)]
     if let Some(key) = key {
         probe::record(key, seen.count());
@@ -660,16 +687,17 @@ pub(crate) fn workers(
     Ok(())
 }
 
-/// The worker-count probe (rmp #61, FR-ALG-006): each worker thread
-/// records its thread identifier when it starts; a call's count is the
-/// number of distinct threads that ran, and a key keeps the largest count
-/// of its calls. Keys are chosen by the caller (the database location for
+/// The worker-count probe (rmp #61, FR-ALG-006): each worker task records
+/// its worker number when it starts; a call's count is the number of
+/// distinct workers that ran, at most the blocks in flight at once, and a
+/// key keeps the largest count of its calls. Threads are not counted: the
+/// pool's threads run the tasks of every run, and one thread may run
+/// several tasks of a call one after the other. Keys are chosen by the caller (the database location for
 /// a run), so tests running at the same time do not mix.
 #[cfg(test)]
 pub(crate) mod probe {
     use std::collections::{BTreeMap, HashSet};
     use std::sync::{Mutex, PoisonError};
-    use std::thread::ThreadId;
 
     static COUNTS: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
 
@@ -684,16 +712,16 @@ pub(crate) mod probe {
         WORKER_HEAP.with(|c| c.replace(0))
     }
 
-    /// The threads seen by one call.
+    /// The workers (tasks) one call started.
     #[derive(Default)]
-    pub(crate) struct Scope(Mutex<HashSet<ThreadId>>);
+    pub(crate) struct Scope(Mutex<HashSet<usize>>);
 
     impl Scope {
-        pub(crate) fn enter(&self) {
+        pub(crate) fn enter(&self, worker: usize) {
             self.0
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(std::thread::current().id());
+                .insert(worker);
         }
 
         pub(crate) fn count(&self) -> usize {

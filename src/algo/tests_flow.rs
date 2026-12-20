@@ -1397,3 +1397,179 @@ fn lab_family68_memory() {
         l.f.db.close().await.unwrap();
     });
 }
+
+/// The residual network of edges `(u, v, capacity)` over `n` nodes from
+/// `sources` to `targets`, built as `flow::network` builds it: arc `2e`
+/// along edge `e`, a self-loop of capacity 0, the super arcs at the
+/// capacity out of a source and into a target, arcs grouped by tail in
+/// arc order.
+fn test_network(
+    n: usize,
+    edges: &[(usize, usize, f64)],
+    sources: &[usize],
+    targets: &[usize],
+) -> super::flow::Network {
+    let (s, t) = (n, n + 1);
+    let (mut head, mut res, mut tails) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut out_cap, mut in_cap) = (vec![0.0; n], vec![0.0; n]);
+    for &(u, v, c) in edges {
+        let c = if u == v { 0.0 } else { c };
+        head.extend([v, u]);
+        res.extend([c, 0.0]);
+        tails.extend([u, v]);
+        out_cap[u] += c;
+        in_cap[v] += c;
+    }
+    let m = head.len() / 2;
+    for &x in sources {
+        head.extend([x, s]);
+        res.extend([out_cap[x], 0.0]);
+        tails.extend([s, x]);
+    }
+    for &x in targets {
+        head.extend([t, x]);
+        res.extend([in_cap[x], 0.0]);
+        tails.extend([x, t]);
+    }
+    let nodes = n + 2;
+    let mut row = vec![0usize; nodes + 1];
+    for u in &tails {
+        row[u + 1] += 1;
+    }
+    for v in 0..nodes {
+        row[v + 1] += row[v];
+    }
+    let mut fill = row.clone();
+    let mut arcs = vec![0usize; tails.len()];
+    for (a, u) in tails.iter().enumerate() {
+        arcs[fill[*u]] = a;
+        fill[*u] += 1;
+    }
+    let cost = vec![0.0; head.len()];
+    super::flow::Network {
+        nodes,
+        m,
+        head,
+        res,
+        cost,
+        row,
+        arcs,
+    }
+}
+
+/// The maximum flow value of `net` by Edmonds-Karp (shortest augmenting
+/// paths), on a copy of its residual capacities: the independent oracle.
+fn edmonds_karp(net: &super::flow::Network) -> f64 {
+    let (s, t) = (net.nodes - 2, net.nodes - 1);
+    let mut res = net.res.clone();
+    let mut value = 0.0;
+    loop {
+        let mut via = vec![usize::MAX; net.nodes];
+        let mut queue = std::collections::VecDeque::from([s]);
+        let mut seen = vec![false; net.nodes];
+        seen[s] = true;
+        while let Some(u) = queue.pop_front() {
+            for a in net.of(u) {
+                let v = net.head[*a];
+                if !seen[v] && res[*a] > 0.0 {
+                    seen[v] = true;
+                    via[v] = *a;
+                    queue.push_back(v);
+                }
+            }
+        }
+        if !seen[t] {
+            return value;
+        }
+        let mut b = f64::INFINITY;
+        let mut v = t;
+        while v != s {
+            b = b.min(res[via[v]]);
+            v = net.tail(via[v]);
+        }
+        let mut v = t;
+        while v != s {
+            res[via[v]] -= b;
+            res[via[v] ^ 1] += b;
+            v = net.tail(via[v]);
+        }
+        value += b;
+    }
+}
+
+crate::test_support::lpg_test! {
+    /// rmp #242: ALG-155's push-relabel with global relabels and an active
+    /// list, on seeded random networks (integer, real and zero
+    /// capacities, parallel edges, self-loops, both directions, several
+    /// sources and targets): the residual network is bit-equal at
+    /// `concurrency` 1, 3 and 16; every node other than the super nodes
+    /// ends with no excess; no augmenting path is left; and the value
+    /// equals Edmonds-Karp's, exactly with integer capacities.
+    fn push_relabel_equals_edmonds_karp(ctx) {
+        use rand::RngExt;
+        for _ in 0..ctx.at_least(200) {
+            let n = ctx.next_in(2..60usize);
+            let integer = ctx.next_in(0..2u8) == 0;
+            let mut edges = Vec::new();
+            for _ in 0..ctx.next_in(0..n * 5) {
+                let (u, v) = (ctx.next_in(0..n), ctx.next_in(0..n));
+                let r = ctx.rng();
+                let c = match r.random_range(0..10u8) {
+                    0 => 0.0,
+                    _ if integer => f64::from(r.random_range(1..20u8)),
+                    _ => r.random::<f64>() * 10.0,
+                };
+                edges.push((u, v, c));
+                if ctx.rarely() {
+                    edges.push((v, u, c));
+                }
+            }
+            let sources: Vec<usize> = (0..ctx.next_in(1..4usize)).map(|_| ctx.next_in(0..n)).collect();
+            let targets: Vec<usize> = (0..ctx.next_in(1..4usize))
+                .map(|_| ctx.next_in(0..n))
+                .filter(|t| !sources.contains(t))
+                .collect();
+            let (mut sources, mut targets) = (sources, targets);
+            sources.sort_unstable();
+            sources.dedup();
+            targets.sort_unstable();
+            targets.dedup();
+            let want = edmonds_karp(&test_network(n, &edges, &sources, &targets));
+            let mut first: Option<Vec<u64>> = None;
+            for c in [1, 3, 16] {
+                let mut net = test_network(n, &edges, &sources, &targets);
+                let sched = super::sched::Sched::new(n, c, true, None);
+                super::flow::push_relabel(&mut net, &sched, &|| Ok(())).expect("no check");
+                let bits: Vec<u64> = net.res.iter().map(|x| x.to_bits()).collect();
+                match &first {
+                    None => first = Some(bits),
+                    Some(f) => assert_eq!(f, &bits, "concurrency {c}"),
+                }
+                // Conservation at every real node.
+                for v in 0..n {
+                    let into: f64 = (0..net.head.len())
+                        .filter(|a| a % 2 == 0)
+                        .map(|a| {
+                            let f = net.res[a + 1];
+                            if net.head[a] == v { f } else if net.head[a + 1] == v { -f } else { 0.0 }
+                        })
+                        .sum();
+                    assert!(into.abs() <= 1e-9 * (1.0 + want), "excess {into} at {v}");
+                }
+                let left = edmonds_karp(&net);
+                assert!(left <= 1e-9 * (1.0 + want), "an augmenting path of {left} is left");
+                let got: f64 = net
+                    .arcs
+                    .iter()
+                    .filter(|a| **a % 2 == 0 && net.head[**a] == n + 1)
+                    .map(|a| net.res[a ^ 1])
+                    .sum();
+                if integer {
+                    assert_eq!(got, want, "n {n}");
+                } else {
+                    assert!((got - want).abs() <= 1e-9 * (1.0 + want), "{got} against {want}");
+                }
+            }
+        }
+    }
+}

@@ -33,6 +33,11 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 csv = "1.4.0"
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
 quick-xml = "0.42.0"
+# The algorithm worker pool (TS-25 Parallelism, rmp #241): one process-wide
+# pool of OS threads created once, on which every algorithm call runs its
+# block tasks (`rayon_core::ThreadPool::scope`); the block-ordered merge
+# stays lpg's own. rayon-core, not rayon: no parallel iterator is used.
+rayon-core = "1.13.0"
 
 # `bench` (TS-30 Benchmark framework, Place; rmp #114): exposes, `#[doc(hidden)]`,
 # only what `tools/lpg-bench` needs, as Turso's `core` feature `bench` does

@@ -96,7 +96,12 @@
 //!   a projection together within a sixteenth of the cap (rmp #218;
 //!   [`BlockArray::cache`]), so a block is read and checked once while it
 //!   stays in its slot; workers share the slots, each under its own
-//!   lock.
+//!   lock. An array of at most 16 384 blocks reads its cached blocks
+//!   without a lock, and blocks past the budget go through 16 overflow
+//!   slots of the array ([`BlockArray::cache`]). A derived graph's arrays do the same within
+//!   a budget of their own, a sixteenth of the cap, the share of the
+//!   operator workspace their sort released ([`RunCsr::finish`], rmp
+//!   #240).
 //!   An adjacency iterator ([`Adj`], [`Edges`]) holds an inline buffer of
 //!   [`BUF`] entries, refilled from the `col`, `rev_slot` and weight
 //!   arrays, and allocates nothing.
@@ -785,8 +790,18 @@ impl RunCsr {
         let mut ws = self.ws;
         mem.grow(3 * ARRAY_WRITER_MEMORY)?;
         let mut dir = mem.tx.engine().spill_dir(PROJ_KIND);
-        let mut b = mem.budget(&mut ws);
-        self.csr.finish(&mut dir, &mut b)
+        let mut csr = {
+            let mut b = mem.budget(&mut ws);
+            self.csr.finish(&mut dir, &mut b)?
+        };
+        // PERF: a derived graph keeps the blocks its readers verify, within
+        // a budget of its own of a sixteenth of the cap, the share of the
+        // operator workspace its sort held and has released (rmp #240:
+        // uncached, 169 read its 1.89 MB derived graph 36 745 times over).
+        let core = mem.tx.engine().core_arc();
+        let budget = CacheBudget::new(core.accountant.cap() / 16);
+        csr.cache(&core, &budget);
+        Ok(csr)
     }
 }
 
@@ -1627,6 +1642,64 @@ pub(crate) struct Side<'a, I> {
     w: [f64; BUF],
     at: usize,
     len: usize,
+    /// The entries `at .. len`, in place in the arrays' caches instead of
+    /// in the buffers, when every array read has its blocks in its cache
+    /// (rmp #240: the copies of 32 entries per refill took 25 % of
+    /// PageRank's rounds).
+    run: Option<SideRun<'a>>,
+}
+
+/// Entries of a [`Side`] in place: targets, forward positions of reverse
+/// entries, weights.
+#[derive(Debug, Clone, Copy)]
+struct SideRun<'a> {
+    col: ColRun<'a>,
+    slot: Option<&'a [u64]>,
+    w: Option<&'a [f64]>,
+}
+
+/// Targets in place, of either width ([`Cols`]).
+#[derive(Debug, Clone, Copy)]
+enum ColRun<'a> {
+    Small(&'a [u32]),
+    Large(&'a [u64]),
+}
+
+impl ColRun<'_> {
+    fn len(&self) -> usize {
+        match self {
+            ColRun::Small(x) => x.len(),
+            ColRun::Large(x) => x.len(),
+        }
+    }
+
+    fn truncate(self, n: usize) -> Self {
+        match self {
+            ColRun::Small(x) => ColRun::Small(&x[..n]),
+            ColRun::Large(x) => ColRun::Large(&x[..n]),
+        }
+    }
+
+    fn get(&self, i: usize) -> u64 {
+        match self {
+            ColRun::Small(x) => u64::from(x[i]),
+            ColRun::Large(x) => x[i],
+        }
+    }
+}
+
+impl Cols {
+    /// Targets `start ..` in place ([`BlockArray::cached_run`]).
+    fn cached_run(
+        &self,
+        start: u64,
+        max: usize,
+    ) -> Result<Option<ColRun<'_>>, crate::storage::error::Error> {
+        Ok(match self {
+            Cols::Small(a) => a.cached_run(start, max)?.map(ColRun::Small),
+            Cols::Large(a) => a.cached_run(start, max)?.map(ColRun::Large),
+        })
+    }
 }
 
 impl<'a, I: IndexType> Side<'a, I> {
@@ -1644,6 +1717,7 @@ impl<'a, I: IndexType> Side<'a, I> {
             w: [1.0; BUF],
             at: 0,
             len: 0,
+            run: None,
         }
     }
 
@@ -1655,6 +1729,7 @@ impl<'a, I: IndexType> Side<'a, I> {
         self.base = pos;
         self.at = 0;
         self.len = 0;
+        self.run = None;
     }
 
     fn remaining(&self) -> usize {
@@ -1664,11 +1739,33 @@ impl<'a, I: IndexType> Side<'a, I> {
     /// Reads the next entries into the buffer; `false` at the end or on
     /// an error, which is kept (module documentation).
     fn refill(&mut self) -> bool {
-        let n = ((self.end - self.pos) as usize).min(BUF);
-        if n == 0 {
+        let left = (self.end - self.pos) as usize;
+        if left == 0 {
             return false;
         }
         let p = self.p;
+        let run = match self.cached_run(left) {
+            Ok(run) => run,
+            Err(e) => {
+                p.sticky.fail(e.into());
+                self.pos = self.end;
+                self.len = 0;
+                self.at = 0;
+                self.run = None;
+                return false;
+            }
+        };
+        if let Some(run) = run {
+            let n = run.col.len();
+            self.run = Some(run);
+            self.base = self.pos;
+            self.pos += n as u64;
+            self.len = n;
+            self.at = 0;
+            return true;
+        }
+        self.run = None;
+        let n = left.min(BUF);
         let r = (|| -> Result<(), Error> {
             let cols = if self.rev { &p.rev_col } else { &p.fwd_col };
             cols.read(self.pos, &mut self.col[..n])?;
@@ -1699,6 +1796,46 @@ impl<'a, I: IndexType> Side<'a, I> {
         true
     }
 
+    /// The next `left` entries at most, in place, when every array read
+    /// has them in its cache: up to the end of the first block that ends.
+    fn cached_run(&self, left: usize) -> Result<Option<SideRun<'a>>, crate::storage::error::Error> {
+        let p = self.p;
+        let cols = if self.rev { &p.rev_col } else { &p.fwd_col };
+        let Some(mut col) = cols.cached_run(self.pos, left)? else {
+            return Ok(None);
+        };
+        let mut n = col.len();
+        let slot = if self.rev {
+            let Some(s) = p.rev_slot.cached_run(self.pos, n)? else {
+                return Ok(None);
+            };
+            n = n.min(s.len());
+            Some(s)
+        } else {
+            None
+        };
+        let w = if self.weights {
+            let a = if self.rev {
+                &p.rev_props[0]
+            } else {
+                &p.edge_props[0]
+            };
+            let Some(w) = a.cached_run(self.pos, n)? else {
+                return Ok(None);
+            };
+            n = n.min(w.len());
+            Some(w)
+        } else {
+            None
+        };
+        col = col.truncate(n);
+        Ok(Some(SideRun {
+            col,
+            slot: slot.map(|s| &s[..n]),
+            w: w.map(|w| &w[..n]),
+        }))
+    }
+
     /// The next entry: the other end, the forward position and the weight.
     fn next_entry(&mut self) -> Option<(I, usize, f64)> {
         if self.at == self.len && !self.refill() {
@@ -1706,6 +1843,14 @@ impl<'a, I: IndexType> Side<'a, I> {
         }
         let i = self.at;
         self.at += 1;
+        if let Some(r) = &self.run {
+            let slot = match r.slot {
+                Some(s) => s[i],
+                None => self.base + i as u64,
+            };
+            let w = r.w.map_or(1.0, |w| w[i]);
+            return Some((I::new(r.col.get(i) as usize), slot as usize, w));
+        }
         let slot = if self.rev {
             self.slot[i]
         } else {
@@ -1775,6 +1920,26 @@ impl<I: IndexType> Iterator for Adj<'_, I> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         let n = self.side.remaining() + self.second.map_or(0, |(_, a, b)| (b - a) as usize);
         (n, Some(n))
+    }
+}
+
+/// The edges of a node with their weights ([`DiskProjection::out_w`]):
+/// the other end, the forward position and the weight. The weight of a
+/// reverse entry comes from the reverse-order property array, which holds
+/// the forward array's value of the entry's forward position (module
+/// documentation, Arrays).
+#[derive(Debug, Clone)]
+pub(crate) struct Weighted<'a, I>(Adj<'a, I>);
+
+impl<I: IndexType> Iterator for Weighted<'_, I> {
+    type Item = (I, usize, f64);
+
+    fn next(&mut self) -> Option<(I, usize, f64)> {
+        self.0.next_entry()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
     }
 }
 
@@ -2040,6 +2205,19 @@ impl<I: IndexType> DiskProjection<I> {
     /// The incoming edges of `v` in the run's orientation.
     pub(crate) fn inc(&self, v: usize) -> Adj<'_, I> {
         self.adj(v, false, false)
+    }
+
+    /// The outgoing edges of `v` as [`DiskProjection::out`], each with its
+    /// first edge property read in order with it, or 1.0 when `weighted`
+    /// is false or no edge property is projected: the value of
+    /// [`super::kernels::cost`] without a read per edge (rmp #240).
+    pub(crate) fn out_w(&self, v: usize, weighted: bool) -> Weighted<'_, I> {
+        Weighted(self.adj(v, true, weighted))
+    }
+
+    /// The incoming edges of `v` with their weights ([`DiskProjection::out_w`]).
+    pub(crate) fn inc_w(&self, v: usize, weighted: bool) -> Weighted<'_, I> {
+        Weighted(self.adj(v, false, weighted))
     }
 
     /// The number of outgoing edges of `v` in the run's orientation.

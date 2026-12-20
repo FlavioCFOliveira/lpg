@@ -229,6 +229,9 @@ pub(crate) struct NbrIter<'a> {
     pay: [u64; BUF],
     at: usize,
     len: usize,
+    /// The entries `at .. len` in place in the arrays' caches, when both
+    /// arrays read have the block in their cache (rmp #240).
+    run: Option<(&'a [u64], Option<&'a [u64]>)>,
 }
 
 impl<'a> NbrIter<'a> {
@@ -242,14 +245,59 @@ impl<'a> NbrIter<'a> {
             pay: [0; BUF],
             at: 0,
             len: 0,
+            run: None,
         }
     }
 
+    /// The next `left` entries at most, in place: up to the end of the
+    /// first block that ends.
+    #[allow(clippy::type_complexity, reason = "a pair of slices")]
+    fn cached_run(
+        &self,
+        left: usize,
+    ) -> crate::storage::error::Result<Option<(&'a [u64], Option<&'a [u64]>)>> {
+        let Some(col) = self.d.csr.col.cached_run(self.pos, left)? else {
+            return Ok(None);
+        };
+        if !self.payload {
+            return Ok(Some((col, None)));
+        }
+        let Some(w) = self.d.csr.w.as_ref() else {
+            return Ok(None);
+        };
+        let Some(pay) = w.cached_run(self.pos, col.len())? else {
+            return Ok(None);
+        };
+        let n = col.len().min(pay.len());
+        Ok(Some((&col[..n], Some(&pay[..n]))))
+    }
+
     fn refill(&mut self) -> bool {
-        let n = ((self.end - self.pos) as usize).min(BUF);
-        if n == 0 {
+        let left = (self.end - self.pos) as usize;
+        if left == 0 {
             return false;
         }
+        let run = match self.cached_run(left) {
+            Ok(run) => run,
+            Err(e) => {
+                self.d.sticky.fail(e.into());
+                self.pos = self.end;
+                self.len = 0;
+                self.at = 0;
+                self.run = None;
+                return false;
+            }
+        };
+        if let Some(run) = run {
+            let n = run.0.len();
+            self.run = Some(run);
+            self.pos += n as u64;
+            self.len = n;
+            self.at = 0;
+            return true;
+        }
+        self.run = None;
+        let n = left.min(BUF);
         let mut r = self.d.csr.col.read(self.pos, &mut self.col[..n]);
         if r.is_ok()
             && self.payload
@@ -277,6 +325,9 @@ impl<'a> NbrIter<'a> {
         }
         let i = self.at;
         self.at += 1;
+        if let Some((col, pay)) = self.run {
+            return Some((col[i] as usize, pay.map_or(0, |p| p[i])));
+        }
         Some((self.col[i] as usize, self.pay[i]))
     }
 }

@@ -247,10 +247,14 @@ fn maximise(r: &Run<'_, '_>) -> bool {
         .is_some_and(|o| o.eq_ignore_ascii_case("maximum"))
 }
 
-/// The edges of `v` in GDS's adjacency order: by target, then edge.
-fn sorted_out<I: Ix>(p: &DiskProjection<I>, v: usize) -> Vec<(usize, usize)> {
-    let mut out: Vec<(usize, usize)> = p.out(v).map(|(t, slot)| (t.index(), slot)).collect();
-    out.sort_unstable();
+/// The edges of `v` in GDS's adjacency order, by target, then edge, with
+/// their costs ([`kernels::cost`]).
+fn sorted_out<I: Ix>(p: &DiskProjection<I>, v: usize, weighted: bool) -> Vec<(usize, usize, f64)> {
+    let mut out: Vec<(usize, usize, f64)> = p
+        .out_w(v, weighted)
+        .map(|(t, slot, c)| (t.index(), slot, c))
+        .collect();
+    out.sort_unstable_by_key(|e| (e.0, e.1));
     out
 }
 
@@ -281,11 +285,10 @@ pub(crate) fn prim<I: Ix>(p: &DiskProjection<I>, source: usize, weighted: bool, 
         };
         t.order.push(u);
         trace!("pop", "{u} {} {:?}", t.parent[u], t.cost[u]);
-        for (w, slot) in sorted_out(p, u) {
+        for (w, _, c) in sorted_out(p, u, weighted) {
             if done[w] {
                 continue;
             }
-            let c = kernels::cost(p, weighted, slot);
             let key = if max { -c } else { c };
             if !heap.contains(w) || key < heap.cost(w) {
                 heap.set(w, key);
@@ -685,12 +688,12 @@ pub(crate) fn steiner_tree<I: Ix>(
                 for (o, v) in out.iter_mut().zip(range) {
                     let mut best = prev[v];
                     if in_tree[v] == NONE {
-                        for (u, slot) in p.inc(v) {
+                        for (u, slot, c) in p.inc_w(v, weighted) {
                             let u = u.index();
                             if !prev[u].0.is_finite() {
                                 continue;
                             }
-                            let d = prev[u].0 + kernels::cost(p, weighted, slot);
+                            let d = prev[u].0 + c;
                             let cand = (d, u, slot);
                             if better(cand, best) {
                                 best = cand;
@@ -783,14 +786,16 @@ fn reroute_tree<I: Ix>(
             continue;
         }
         // GDS's adjacency order: by target, then edge.
-        let mut out: Vec<(usize, usize)> = p.out(s).map(|(t, slot)| (t.index(), slot)).collect();
-        out.sort_unstable();
-        for (t, slot) in out {
+        let mut out: Vec<(usize, usize, f64)> = p
+            .out_w(s, weighted)
+            .map(|(t, slot, c)| (t.index(), slot, c))
+            .collect();
+        out.sort_unstable_by_key(|e| (e.0, e.1));
+        for (t, _, w) in out {
             let pa = tree.parent[t];
             if pa == NONE || pa == t {
                 continue;
             }
-            let w = kernels::cost(p, weighted, slot);
             if w < tree.cost[t] && !below(tree, s, t) {
                 trace!("reroute", "{t} {pa} -> {s} {w:?}");
                 tree.parent[t] = s;

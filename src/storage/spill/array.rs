@@ -20,6 +20,11 @@
 //!   block is read and checked once while it stays cached: a direct-mapped
 //!   table of one slot per block, at most [`MAX_SLOTS`], block `b` in slot
 //!   `b mod slots`, each slot under its own lock, shared by every reader.
+//!   An array of at most [`MAX_SLOTS`] blocks has a slot per block, never
+//!   replaced: each block is decoded once into its elements and read
+//!   without a lock (rmp #240). Blocks past the budget are read through
+//!   [`OVERFLOW_SLOTS`] slots of the array, reserved from the cap alone,
+//!   so that a block read in order is read once (rmp #240).
 //!   A block that finds its slot held by another replaces it in place. A
 //!   slot's buffer is reserved from the cap when the slot is first filled,
 //!   within the budget the arrays of one projection share
@@ -45,7 +50,7 @@ use std::marker::PhantomData;
 // `std` directly, not `crate::sync`: no model checker runs the readers of
 // a projection, whose threads are `std::thread::scope` threads.
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use super::super::sort::Sorter;
 use super::{BLOCK, BLOCK_HEAD, Budget, PAYLOAD, SpillDir, SpillFile, SpillWriter, damaged};
@@ -138,6 +143,10 @@ impl CacheBudget {
     }
 }
 
+/// Slots of the overflow cache of an array (module documentation): 64
+/// KiB at most per array, reserved from the cap outside the budget.
+pub(crate) const OVERFLOW_SLOTS: u64 = 16;
+
 /// One slot: the block it holds (`u64::MAX` for none), the bytes of its
 /// payload, its buffer and the reservation that pays for it.
 struct Slot {
@@ -150,7 +159,9 @@ struct Slot {
 /// The cache of verified blocks of an array.
 struct Cache {
     core: crate::sync::Arc<Core>,
-    budget: crate::sync::Arc<CacheBudget>,
+    /// The shared budget the slots' buffers are taken from; `None` for an
+    /// overflow cache, whose buffers only the cap bounds.
+    budget: Option<crate::sync::Arc<CacheBudget>>,
     slots: Box<[Mutex<Option<Slot>>]>,
 }
 
@@ -166,6 +177,32 @@ impl Drop for Cache {
             })
             .filter(|held| *held)
             .count() as u64;
+        // Buffers allocated by other threads (`handed_off`).
+        crate::storage::memory::handed_off(|| drop(std::mem::take(&mut self.slots)));
+        if let Some(b) = &self.budget {
+            b.give(held * BLOCK as u64);
+        }
+    }
+}
+
+/// A decoded block of a [`Full`] cache and the reservation that pays for it.
+type Decoded<T> = (Box<[T]>, Reservation);
+
+/// The cache of an array with a slot per block (module documentation):
+/// each block decoded once into its elements, never replaced, so a read
+/// takes no lock.
+struct Full<T> {
+    core: crate::sync::Arc<Core>,
+    budget: crate::sync::Arc<CacheBudget>,
+    blocks: Box<[OnceLock<Decoded<T>>]>,
+}
+
+impl<T> Drop for Full<T> {
+    fn drop(&mut self) {
+        let held = self.blocks.iter().filter(|b| b.get().is_some()).count() as u64;
+        // Blocks decoded by other threads (module documentation of
+        // `storage::memory::handed_off`).
+        crate::storage::memory::handed_off(|| drop(std::mem::take(&mut self.blocks)));
         self.budget.give(held * BLOCK as u64);
     }
 }
@@ -177,8 +214,12 @@ pub(crate) struct BlockArray<T> {
     len: u64,
     reads: AtomicU64,
     /// The verified blocks of its readers, once [`BlockArray::cache`] is
-    /// called.
+    /// called, for an array of more than [`MAX_SLOTS`] blocks.
     cache: Option<Cache>,
+    /// The same, with a slot per block, for any other array.
+    full: Option<Full<T>>,
+    /// The blocks read past the budget ([`OVERFLOW_SLOTS`]).
+    overflow: Option<Cache>,
     _t: PhantomData<T>,
 }
 
@@ -215,6 +256,11 @@ impl<T: Elem> BlockArray<T> {
         self.file.as_ref().map(SpillFile::path)
     }
 
+    /// The number of blocks.
+    pub(crate) fn blocks(&self) -> u64 {
+        self.len.div_ceil(Self::PER_BLOCK)
+    }
+
     /// Keeps the blocks its readers verify, their buffers reserved from
     /// `core`'s cap within `budget` (module documentation).
     pub(crate) fn cache(
@@ -222,14 +268,36 @@ impl<T: Elem> BlockArray<T> {
         core: crate::sync::Arc<Core>,
         budget: crate::sync::Arc<CacheBudget>,
     ) {
-        let slots = self.len.div_ceil(Self::PER_BLOCK).min(MAX_SLOTS);
-        if slots == 0 {
+        let blocks = self.blocks();
+        if blocks == 0 {
+            return;
+        }
+        // PERF: blocks read past the budget go through a few slots of
+        // their own, so that the refills of an iterator, 32 entries each,
+        // read such a block once instead of 16 to 32 times (rmp #240).
+        let over = blocks.min(OVERFLOW_SLOTS);
+        self.overflow = Some(Cache {
+            core: core.clone(),
+            budget: None,
+            slots: (0..over).map(|_| Mutex::new(None)).collect(),
+        });
+        if blocks <= MAX_SLOTS {
+            // PERF: a slot per block is never replaced: decoded once, read
+            // without a lock (rmp #240: the slot lock was 68.5 % of
+            // maximal cliques' kernel on the SNB KNOWS subgraph).
+            self.full = Some(Full {
+                core,
+                budget,
+                blocks: (0..blocks).map(|_| OnceLock::new()).collect(),
+            });
             return;
         }
         self.cache = Some(Cache {
             core,
-            budget,
-            slots: (0..slots).map(|_| Mutex::new(None)).collect(),
+            budget: Some(budget),
+            slots: (0..blocks.min(MAX_SLOTS))
+                .map(|_| Mutex::new(None))
+                .collect(),
         });
     }
 
@@ -238,37 +306,63 @@ impl<T: Elem> BlockArray<T> {
     /// stack when the array has no cache, or the budget or the cap refuses
     /// a new slot's buffer.
     fn with_block<R>(&self, b: u64, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
-        if let Some(c) = &self.cache {
-            let mut g = c.slots[(b % c.slots.len() as u64) as usize]
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if g.is_none() && c.budget.take(BLOCK as u64) {
-                match c.core.pool.reserve(BLOCK as u64) {
-                    Ok(res) => {
-                        *g = Some(Slot {
-                            block: u64::MAX,
-                            len: 0,
-                            buf: vec![0u8; BLOCK].into_boxed_slice(),
-                            _res: res,
-                        });
-                    }
-                    Err(_) => c.budget.give(BLOCK as u64),
-                }
-            }
-            if let Some(s) = g.as_mut() {
-                if s.block != b {
-                    // PERF: a block is read and checked once while it stays
-                    // in its slot (rmp #218).
-                    s.block = u64::MAX;
-                    s.len = self.block(b, &mut s.buf)?.len();
-                    s.block = b;
-                }
-                return Ok(f(&s.buf[BLOCK_HEAD..BLOCK_HEAD + s.len]));
+        let mut f = Some(f);
+        for c in [&self.cache, &self.overflow].into_iter().flatten() {
+            if let Some(r) = self.in_cache(c, b, &mut f)? {
+                return Ok(r);
             }
         }
         let mut buf = [0u8; BLOCK];
         let p = self.block(b, &mut buf)?;
-        Ok(f(p))
+        Ok(f.take().expect("not called yet")(p))
+    }
+
+    /// Calls `f` with the checked payload of block `b` from its slot of
+    /// `c`, read into the slot unless it holds it; `None`, not calling
+    /// `f`, when the slot has no buffer and the budget or the cap refuses
+    /// one.
+    fn in_cache<R>(
+        &self,
+        c: &Cache,
+        b: u64,
+        f: &mut Option<impl FnOnce(&[u8]) -> R>,
+    ) -> Result<Option<R>> {
+        let mut g = c.slots[(b % c.slots.len() as u64) as usize]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if g.is_none() && c.budget.as_ref().is_none_or(|x| x.take(BLOCK as u64)) {
+            match c.core.pool.reserve(BLOCK as u64) {
+                Ok(res) => {
+                    // A buffer the cache's last owner frees, on another
+                    // thread perhaps (`handed_off`); `res` pays for it.
+                    let buf =
+                        crate::storage::memory::handed_off(|| vec![0u8; BLOCK].into_boxed_slice());
+                    *g = Some(Slot {
+                        block: u64::MAX,
+                        len: 0,
+                        buf,
+                        _res: res,
+                    });
+                }
+                Err(_) => {
+                    if let Some(x) = &c.budget {
+                        x.give(BLOCK as u64);
+                    }
+                }
+            }
+        }
+        let Some(s) = g.as_mut() else {
+            return Ok(None);
+        };
+        if s.block != b {
+            // PERF: a block is read and checked once while it stays in its
+            // slot (rmp #218).
+            s.block = u64::MAX;
+            s.len = self.block(b, &mut s.buf)?.len();
+            s.block = b;
+        }
+        let f = f.take().expect("not called yet");
+        Ok(Some(f(&s.buf[BLOCK_HEAD..BLOCK_HEAD + s.len])))
     }
 
     /// Reads block `b` into `buf`, [`BLOCK`] bytes, and returns its payload
@@ -298,6 +392,65 @@ impl<T: Elem> BlockArray<T> {
         Ok(payload)
     }
 
+    /// The decoded elements of block `b` from the full cache, filled from
+    /// a checked read the first time while the budget and the cap allow;
+    /// `None` without a full cache or when they refuse.
+    fn full_block(&self, b: u64) -> Result<Option<&[T]>> {
+        let Some(f) = &self.full else {
+            return Ok(None);
+        };
+        let slot = &f.blocks[b as usize];
+        if let Some((xs, _)) = slot.get() {
+            return Ok(Some(xs));
+        }
+        if !f.budget.take(BLOCK as u64) {
+            return Ok(None);
+        }
+        let res = match f.core.pool.reserve(BLOCK as u64) {
+            Ok(r) => r,
+            Err(_) => {
+                f.budget.give(BLOCK as u64);
+                return Ok(None);
+            }
+        };
+        let mut buf = [0u8; BLOCK];
+        let xs: Box<[T]> = match self.block(b, &mut buf) {
+            // Freed by the cache's last owner (`handed_off`); `res` pays
+            // for it.
+            Ok(p) => crate::storage::memory::handed_off(|| {
+                p.chunks_exact(T::WIDTH).map(T::take).collect()
+            }),
+            Err(e) => {
+                f.budget.give(BLOCK as u64);
+                return Err(e);
+            }
+        };
+        if let Err(lost) = slot.set((xs, res)) {
+            // Another reader filled it first; ours is dropped.
+            crate::storage::memory::handed_off(|| drop(lost));
+            f.budget.give(BLOCK as u64);
+        }
+        Ok(slot.get().map(|(xs, _)| &xs[..]))
+    }
+
+    /// Elements `i ..` up to `max` of them and the end of `i`'s block, in
+    /// place in the full cache ([`BlockArray::cache`]), read into it if
+    /// the budget allows; `None` when the array has no full cache or the
+    /// budget or the cap refuses.
+    ///
+    /// # Errors
+    ///
+    /// As [`BlockArray::get`].
+    pub(crate) fn cached_run(&self, i: u64, max: usize) -> Result<Option<&[T]>> {
+        if i >= self.len || max == 0 {
+            return Ok(None);
+        }
+        let (b, k) = (i / Self::PER_BLOCK, (i % Self::PER_BLOCK) as usize);
+        Ok(self
+            .full_block(b)?
+            .map(|xs| &xs[k..xs.len().min(k.saturating_add(max))]))
+    }
+
     /// Element `i`: one block read.
     ///
     /// # Errors
@@ -309,8 +462,12 @@ impl<T: Elem> BlockArray<T> {
         if i >= self.len {
             return Err(Error::InvalidArgument("a block array index past its end"));
         }
-        let off = (i % Self::PER_BLOCK) as usize * T::WIDTH;
-        self.with_block(i / Self::PER_BLOCK, |p| T::take(&p[off..]))
+        let (b, k) = (i / Self::PER_BLOCK, (i % Self::PER_BLOCK) as usize);
+        if let Some(xs) = self.full_block(b)? {
+            return Ok(xs[k]);
+        }
+        let off = k * T::WIDTH;
+        self.with_block(b, |p| T::take(&p[off..]))
     }
 
     /// Elements `start .. start + out.len()` into `out`, one read per
@@ -335,11 +492,15 @@ impl<T: Elem> BlockArray<T> {
             let last = ((b + 1) * Self::PER_BLOCK).min(end);
             let n = (last - i) as usize;
             let dst = &mut out[w..w + n];
-            self.with_block(b, |p| {
-                for (k, x) in dst.iter_mut().enumerate() {
-                    *x = T::take(&p[(first + k) * T::WIDTH..]);
-                }
-            })?;
+            if let Some(xs) = self.full_block(b)? {
+                dst.copy_from_slice(&xs[first..first + n]);
+            } else {
+                self.with_block(b, |p| {
+                    for (k, x) in dst.iter_mut().enumerate() {
+                        *x = T::take(&p[(first + k) * T::WIDTH..]);
+                    }
+                })?;
+            }
             w += n;
             i = last;
         }
@@ -468,6 +629,8 @@ impl<T: Elem> ArrayWriter<T> {
             len: self.len,
             reads: AtomicU64::new(0),
             cache: None,
+            full: None,
+            overflow: None,
             _t: PhantomData,
         })
     }
@@ -504,6 +667,20 @@ impl DiskCsr {
     /// The number of entries.
     pub(crate) fn entries(&self) -> u64 {
         self.col.len()
+    }
+
+    /// Keeps the verified blocks of its arrays within `budget`
+    /// ([`BlockArray::cache`]).
+    pub(crate) fn cache(
+        &mut self,
+        core: &crate::sync::Arc<Core>,
+        budget: &crate::sync::Arc<CacheBudget>,
+    ) {
+        self.row.cache(core.clone(), budget.clone());
+        self.col.cache(core.clone(), budget.clone());
+        if let Some(w) = &mut self.w {
+            w.cache(core.clone(), budget.clone());
+        }
     }
 
     /// The entry range of node `v`.
