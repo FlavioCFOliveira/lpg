@@ -154,8 +154,58 @@ pub(crate) const MIN_MEMORY: u64 = 64 << 10;
 const MIN_STEP: usize = 128 << 10;
 /// Smallest read buffer of one run during a merge: one block.
 const MIN_READ: usize = BLOCK;
-/// Bytes per index entry.
-const INDEX_ENTRY: usize = std::mem::size_of::<usize>();
+/// Bytes per index entry ([`Entry`]).
+const INDEX_ENTRY: usize = std::mem::size_of::<Entry>();
+
+/// An index entry of a run: the first 16 bytes of the record's key as two
+/// big-endian words, zero-padded, and the record's offset in the arena.
+///
+/// PERF (rmp #241 round 2): the sort compared keys through their offsets
+/// in the arena, a load from a buffer of up to the sort's whole memory
+/// for every comparison (`Sorter::sort_index` 26.1 % and `part_gt` 9 to
+/// 16 % of the projection build, FINDING 2235). With the key's first 16
+/// bytes in the entry, keys that differ there, every key of the
+/// projection's sorts (9 and 16 bytes), compare without touching the
+/// arena; equal prefixes fall back to the whole keys. This is the
+/// abbreviated key of PostgreSQL's sorts and of Apache Arrow's byte-array
+/// sort, which sorts `(index, 4-byte big-endian prefix, length)` and
+/// compares the values only when the prefixes tie (arrow-rs @ `84c8e82`
+/// `arrow-ord/src/sort.rs:341-412` `sort_bytes`; Apache-2.0, pattern
+/// adapted, no code copied), widened to 16 bytes so that the
+/// projection's keys never tie.
+#[derive(Debug, Clone, Copy)]
+struct Entry {
+    hi: u64,
+    lo: u64,
+    at: usize,
+}
+
+impl Entry {
+    /// The entry of `key` at offset `at`.
+    #[inline]
+    fn new(key: &[u8], at: usize) -> Entry {
+        let mut w = [0u8; 16];
+        let n = key.len().min(16);
+        w[..n].copy_from_slice(&key[..n]);
+        let (a, b) = w.split_at(8);
+        Entry {
+            hi: u64::from_be_bytes(a.try_into().expect("8 bytes")),
+            lo: u64::from_be_bytes(b.try_into().expect("8 bytes")),
+            at,
+        }
+    }
+
+    /// The order of two entries' keys: by the padded prefixes, whose
+    /// order is the keys' wherever they differ (a key that ends inside
+    /// the prefix is padded with zeros, and is a prefix of the other key
+    /// where they differ), else by the whole keys in `arena`.
+    #[inline]
+    fn cmp(&self, other: &Entry, arena: &[u8]) -> Ordering {
+        (self.hi, self.lo)
+            .cmp(&(other.hi, other.lo))
+            .then_with(|| key_cmp(record(arena, self.at).0, record(arena, other.at).0))
+    }
+}
 /// Memory charged for one merge entry besides a key of the longest key's
 /// length (module documentation, Merge).
 const HEAP_EXTRA: usize = 64;
@@ -168,17 +218,26 @@ const MAX_OUT: usize = 1 << 20;
 /// may merge, well within a soft limit of 1 024 descriptors.
 pub(crate) const MAX_FAN_IN: usize = 64;
 
-/// The buffers of a sort holding `m` bytes: the run writer's buffer, an
-/// eighth in whole blocks of at most 1 MiB; the index, a quarter of the
-/// rest, sized for records of 32 bytes on average (smaller records end a
-/// run when the index is full); the arena, what remains. Returns the
-/// writer's bytes, the index entries and the arena's bytes.
-fn split(m: usize) -> (usize, usize, usize) {
+/// The buffers of a sort holding `m` bytes whose records take `rec`
+/// bytes of arena on average: the run writer's buffer, an eighth in whole
+/// blocks of at most 1 MiB; the index, one entry per `INDEX_ENTRY + rec`
+/// bytes of the rest (records smaller than `rec` end a run when the
+/// index is full, larger ones when the arena is); the arena, what
+/// remains. Returns the writer's bytes, the index entries and the arena's
+/// bytes.
+fn split(m: usize, rec: usize) -> (usize, usize, usize) {
     let out = (m / 8).min(MAX_OUT) / BLOCK * BLOCK;
     let rest = m - out;
-    let index = rest / 4 / INDEX_ENTRY;
+    let index = rest / (INDEX_ENTRY + rec.max(1));
     (out, index, rest - index * INDEX_ENTRY)
 }
+
+/// The average arena bytes per record a sort's buffers are first split
+/// for, until a run shows its records' average ([`Sorter::rebalance`]):
+/// between the projection's records (25 to 49 bytes with their headers)
+/// and an index build's (rmp #241 round 2; before the entries held key
+/// prefixes, a quarter of the buffers held 8-byte entries).
+const DEFAULT_RECORD: usize = 40;
 
 /// The byte-wise order of two keys, as `a.cmp(b)` (lexicographic, a
 /// prefix first).
@@ -305,7 +364,7 @@ pub(crate) struct Sorter {
     /// sort that owns one, else [`MIN_MEMORY`] (rmp #184).
     first: u64,
     arena: Vec<u8>,
-    index: Vec<usize>,
+    index: Vec<Entry>,
     out: Vec<u8>,
     /// The write buffers of a run written in key ranges on several
     /// threads ([`Sorter::spill`]), together never larger than `out`'s
@@ -319,8 +378,14 @@ pub(crate) struct Sorter {
     /// Longest key seen.
     longest_key: usize,
     records: u64,
-    /// Threads that sort the index of a run ([`Sorter::set_workers`]).
-    workers: usize,
+    /// The task budget the index parts and range writers of a run take
+    /// their tasks from ([`Sorter::set_workers`], [`Sorter::set_tasks`]).
+    tasks: Option<crate::workers::Tasks>,
+    /// The arena bytes per record the buffers are split for ([`split`]).
+    rec: usize,
+    /// Whether `first` comes from [`Sorter::expect`]: the first sizing
+    /// asks for it, halving on refusal, instead of growing by doubling.
+    hinted: bool,
     /// The ends of the index parts sorted by [`Sorter::sort_index`].
     parts: Vec<usize>,
 }
@@ -406,16 +471,62 @@ impl Sorter {
             longest: 0,
             longest_key: 0,
             records: 0,
-            workers: 1,
+            tasks: None,
+            rec: DEFAULT_RECORD,
+            hinted: false,
             parts: Vec::new(),
         }
     }
 
-    /// Sorts each run's index in up to `workers` parts, as many pool tasks
+    /// Sorts each run's index in up to `workers` parts (at most the
+    /// pool's threads), the calling thread and pool tasks sorting them
     /// (module documentation). Only for sorts whose keys are unique: the
     /// order of equal keys would depend on the parts.
     pub(crate) fn set_workers(&mut self, workers: usize) {
-        self.workers = workers.max(1);
+        self.tasks =
+            (workers > 1).then(|| crate::workers::Tasks::new(crate::workers::cap(workers)));
+    }
+
+    /// Sorts each run's index in up to `tasks.limit()` parts, the tasks
+    /// taken from `tasks`, a budget other stages share (rmp #241 DECISION
+    /// 2231); as [`Sorter::set_workers`] otherwise.
+    pub(crate) fn set_tasks(&mut self, tasks: crate::workers::Tasks) {
+        self.tasks = Some(tasks);
+    }
+
+    /// Declares the input: about `records` records of `bytes` bytes in all
+    /// (headers included). The first sizing then asks the budget for the
+    /// memory that holds them, at most its grant, halving on refusal, and
+    /// the buffers are allocated once (rmp #241 round 2: the arena's
+    /// growth by doubling, each step a `realloc` copy, was 7.2 % of the
+    /// serial projection build, FINDING 2235). A sort that owns its budget
+    /// is sized from it already.
+    pub(crate) fn expect(&mut self, records: u64, bytes: u64) {
+        if self.own.is_some() || records == 0 {
+            return;
+        }
+        let rec = usize::try_from(bytes / records)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        let (Ok(records), Ok(bytes)) = (usize::try_from(records), usize::try_from(bytes)) else {
+            return;
+        };
+        let rest = records
+            .saturating_mul(INDEX_ENTRY)
+            .saturating_add(bytes)
+            .saturating_add(rec);
+        let mut m = rest
+            .saturating_add((rest / 7).min(MAX_OUT))
+            .saturating_add(BLOCK);
+        while m < usize::MAX / 2 && {
+            let (_, index, arena) = split(m, rec);
+            index < records || arena < bytes
+        } {
+            m = m.saturating_add(m / 16 + BLOCK);
+        }
+        self.rec = rec;
+        self.first = (m as u64).max(MIN_MEMORY);
+        self.hinted = true;
     }
 
     /// Bytes of the sort's budget: the reservation of a sort that owns one,
@@ -495,7 +606,7 @@ impl Sorter {
                 return Ok(());
             }
         }
-        self.index.push(self.arena.len());
+        self.index.push(Entry::new(key, self.arena.len()));
         put_record(&mut self.arena, key, value);
         self.note(key, len);
         Ok(())
@@ -534,7 +645,20 @@ impl Sorter {
                 // a run held a third of it in records (rmp #184).
                 // PostgreSQL's `grow_memtuples` ends its doubling with one
                 // last increase for the same reason (`tuplesort.c:948-952`).
-                let first = self.first as usize;
+                let mut first = self.first as usize;
+                if self.hinted {
+                    // The declared input's memory, as much of it as the
+                    // budget grants (`Sorter::expect`).
+                    self.hinted = false;
+                    while first > MIN_MEMORY as usize {
+                        let need = self.charge_for(first);
+                        if need == 0 || b.try_grow(need)? {
+                            self.granted += need;
+                            break;
+                        }
+                        first = (first / 2).max(MIN_MEMORY as usize);
+                    }
+                }
                 let need = self.charge_for(first);
                 if need > 0 {
                     grow(b, need)?;
@@ -543,8 +667,11 @@ impl Sorter {
                 self.resize(first);
                 continue;
             }
+            if let Some(avg) = self.arena.len().checked_div(self.index.len()) {
+                self.rec = avg.max(1);
+            }
             let mut target = 2 * g;
-            while split(target).2 < len {
+            while split(target, self.rec).2 < len {
                 target *= 2;
             }
             let mut step = target - g;
@@ -577,7 +704,7 @@ impl Sorter {
     /// [`Sorter::charge_for`] had the budget grant first.
     fn resize(&mut self, m: usize) {
         self.memory = m as u64;
-        let (_, index, arena) = split(m);
+        let (_, index, arena) = split(m, self.rec);
         if arena > self.arena.capacity() {
             self.arena.reserve_exact(arena - self.arena.len());
         }
@@ -589,7 +716,7 @@ impl Sorter {
     /// The run writer's buffer, of its share of the grant.
     fn out_buffer(&mut self) -> Vec<u8> {
         self.outs = Vec::new();
-        let (out, _, _) = split(self.memory as usize);
+        let (out, _, _) = split(self.memory as usize, self.rec);
         let out = out.max(BLOCK);
         if self.out.capacity() < out {
             // Freed before the larger one is allocated.
@@ -600,33 +727,48 @@ impl Sorter {
     }
 
     /// Sorts the index of the arena by key, in [`Sorter::parts`] parts of
-    /// at least [`MIN_PART`] records, one thread each when there are
-    /// several; [`Sorter::parts`] then holds the end of each part.
+    /// at least [`MIN_PART`] records, the calling thread and as many pool
+    /// tasks as the task budget grants now sorting them
+    /// ([`crate::workers::run_shared`]); [`Sorter::parts`] then holds the
+    /// end of each part.
     fn sort_index(&mut self) {
         let arena = &self.arena;
         let index = &mut self.index;
         let n = index.len();
-        let pool = crate::workers::pool();
-        let parts = match pool {
-            Some(_) => crate::workers::cap(self.workers).min(n / MIN_PART).max(1),
+        let parts = match &self.tasks {
+            Some(t) => t.limit().min(n / MIN_PART).max(1),
             None => 1,
         };
         let size = n.div_ceil(parts).max(1);
-        let by_key = |a: &usize, b: &usize| key_cmp(record(arena, *a).0, record(arena, *b).0);
+        let by_key = |a: &Entry, b: &Entry| a.cmp(b, arena);
         #[cfg(test)]
         PARTS.with(|p| p.set(p.get().max(parts)));
-        match pool {
-            Some(pool) if parts > 1 => {
-                // PERF: the parts sort in place as tasks of the worker pool
-                // (rmp #241: no thread per run); the merge that reads them
-                // needs no buffer (module documentation).
-                pool.in_place_scope(|s| {
-                    for part in index.chunks_mut(size) {
-                        s.spawn(move |_| part.sort_unstable_by(by_key));
+        if parts > 1 {
+            // PERF: the parts sort in place, on this thread and as tasks
+            // of the worker pool (rmp #241: no thread per run); the merge
+            // that reads them needs no buffer (module documentation).
+            let slots: Vec<std::sync::Mutex<Option<&mut [Entry]>>> = index
+                .chunks_mut(size)
+                .map(|c| std::sync::Mutex::new(Some(c)))
+                .collect();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            crate::workers::run_shared(slots.len(), self.tasks.as_ref(), |_| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(slot) = slots.get(i) else {
+                        return;
+                    };
+                    let part = slot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    if let Some(part) = part {
+                        part.sort_unstable_by(by_key);
                     }
-                });
-            }
-            _ => index.sort_unstable_by(by_key),
+                }
+            });
+        } else {
+            index.sort_unstable_by(by_key);
         }
         self.parts.clear();
         let mut end = 0;
@@ -645,7 +787,7 @@ impl Sorter {
             return Ok(());
         }
         self.sort_index();
-        let (out, _, _) = split(self.memory as usize);
+        let (out, _, _) = split(self.memory as usize, self.rec);
         let ranges = self.parts.len().min(out.max(BLOCK) / BLOCK);
         if ranges > 1 {
             return self.spill_ranges(ranges, out.max(BLOCK));
@@ -661,9 +803,32 @@ impl Sorter {
         run.close();
         self.out = out;
         self.runs.push(vec![run]);
+        self.rebalance();
+        Ok(())
+    }
+
+    /// Empties the arena and the index after a run was written, and splits
+    /// the buffers again for the run's average record when it differs from
+    /// the split's by more than a quarter ([`split`]): the buffers of a
+    /// sort that owns its budget are sized once, from its first record.
+    /// The old buffers are freed before the new ones are allocated, within
+    /// the same memory.
+    fn rebalance(&mut self) {
+        let avg = self.arena.len().checked_div(self.index.len());
         self.arena.clear();
         self.index.clear();
-        Ok(())
+        let Some(avg) = avg.map(|a| a.max(1)) else {
+            return;
+        };
+        if 4 * avg >= 3 * self.rec && 3 * avg <= 4 * self.rec {
+            return;
+        }
+        self.rec = avg;
+        let (_, index, arena) = split(self.memory as usize, avg);
+        self.arena = Vec::new();
+        self.index = Vec::new();
+        self.arena.reserve_exact(arena);
+        self.index.reserve_exact(index);
     }
 
     /// [`Sorter::spill`] in `ranges` key ranges (rmp #216, #219): the
@@ -682,7 +847,6 @@ impl Sorter {
     /// `multiway_merge_sampling_splitting`; studied, nothing copied).
     fn spill_ranges(&mut self, ranges: usize, out: usize) -> Result<()> {
         let arena = &self.arena;
-        let key = |at: usize| record(arena, at).0;
         // The parts, as index ranges.
         let mut parts = Vec::with_capacity(self.parts.len());
         let mut start = 0;
@@ -691,7 +855,7 @@ impl Sorter {
             start = end;
         }
         let index = &self.index;
-        let mut samples: Vec<usize> = Vec::with_capacity(parts.len() * ranges);
+        let mut samples: Vec<Entry> = Vec::with_capacity(parts.len() * ranges);
         for &(s, e) in &parts {
             for j in 1..ranges {
                 if e > s {
@@ -699,14 +863,14 @@ impl Sorter {
                 }
             }
         }
-        samples.sort_unstable_by(|a, b| key_cmp(key(*a), key(*b)));
-        let splitters: Vec<&[u8]> = (1..ranges)
-            .map(|k| key(samples[(samples.len() * k / ranges).min(samples.len() - 1)]))
+        samples.sort_unstable_by(|a, b| a.cmp(b, arena));
+        let splitters: Vec<Entry> = (1..ranges)
+            .map(|k| samples[(samples.len() * k / ranges).min(samples.len() - 1)])
             .collect();
         // For each range, its slice of every part: the records whose keys
         // are at or above the range's splitter and below the next one.
-        let cut = |p: (usize, usize), k: &[u8]| {
-            p.0 + index[p.0..p.1].partition_point(|&at| key_cmp(key(at), k).is_lt())
+        let cut = |p: (usize, usize), k: &Entry| {
+            p.0 + index[p.0..p.1].partition_point(|e| e.cmp(k, arena).is_lt())
         };
         let mut slices: Vec<Vec<(usize, usize)>> = Vec::with_capacity(ranges);
         for r in 0..ranges {
@@ -717,12 +881,12 @@ impl Sorter {
                         let lo = if r == 0 {
                             p.0
                         } else {
-                            cut(p, splitters[r - 1])
+                            cut(p, &splitters[r - 1])
                         };
                         let hi = if r + 1 == ranges {
                             p.1
                         } else {
-                            cut(p, splitters[r])
+                            cut(p, &splitters[r])
                         };
                         (lo, hi.max(lo))
                     })
@@ -756,26 +920,44 @@ impl Sorter {
             }
             w.finish()
         };
-        let mut written: Vec<Option<Written>> = (0..slices.len()).map(|_| None).collect();
-        let jobs = slices.into_iter().zip(files).zip(bufs);
-        match crate::workers::pool() {
-            // Ranges exist only with several parts, so only with the pool.
-            Some(pool) => pool.in_place_scope(|sc| {
-                let write = &write;
-                for (slot, ((sl, file), buf)) in written.iter_mut().zip(jobs) {
-                    sc.spawn(move |_| *slot = Some(write(sl, file, buf)));
-                }
-            }),
-            None => {
-                for (slot, ((sl, file), buf)) in written.iter_mut().zip(jobs) {
-                    *slot = Some(write(sl, file, buf));
+        // Each range: its job, then its result. The calling thread and
+        // as many pool tasks as the budget grants now take the ranges in
+        // order ([`crate::workers::run_shared`]).
+        type Job = (Vec<(usize, usize)>, SpillFile, Vec<u8>);
+        let jobs: Vec<std::sync::Mutex<(Option<Job>, Option<Written>)>> = slices
+            .into_iter()
+            .zip(files)
+            .zip(bufs)
+            .map(|((sl, file), buf)| std::sync::Mutex::new((Some((sl, file, buf)), None)))
+            .collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        crate::workers::run_shared(jobs.len(), self.tasks.as_ref(), |_| {
+            loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(slot) = jobs.get(i) else {
+                    return;
+                };
+                let job = slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0
+                    .take();
+                if let Some((sl, file, buf)) = job {
+                    let r = write(sl, file, buf);
+                    slot.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .1 = Some(r);
                 }
             }
-        }
-        let mut run = Vec::with_capacity(written.len());
-        // Every task ran before the scope returned: a slot is empty only
-        // if its task panicked, and the scope then resumed the panic.
-        for w in written.into_iter().flatten() {
+        });
+        let mut run = Vec::with_capacity(jobs.len());
+        // Every worker ended before `run_shared` returned: a result is
+        // missing only if its writer panicked, and the panic was resumed.
+        for w in jobs.into_iter().filter_map(|m| {
+            m.into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .1
+        }) {
             // On an error the files written so far are dropped, which
             // removes them.
             let (mut f, buf) = w?;
@@ -784,8 +966,7 @@ impl Sorter {
             self.outs.push(buf);
         }
         self.runs.push(run);
-        self.arena.clear();
-        self.index.clear();
+        self.rebalance();
         Ok(())
     }
 
@@ -865,7 +1046,12 @@ impl Sorter {
         // Earlier passes keep an output buffer, and their output file
         // counts against the fan-in, so they open fewer runs.
         while self.runs.len() > fan_in {
-            let out = split(memory).0.max(BLOCK).min(memory - 2 * per_run - heap) / BLOCK * BLOCK;
+            let out = split(memory, self.rec)
+                .0
+                .max(BLOCK)
+                .min(memory - 2 * per_run - heap)
+                / BLOCK
+                * BLOCK;
             let left = memory - out;
             let group = ((left - heap) / per_run)
                 .min(fan_in - 1)
@@ -907,7 +1093,7 @@ struct PartMerge {
 }
 
 impl PartMerge {
-    fn new(ends: &[usize], arena: &[u8], index: &[usize]) -> PartMerge {
+    fn new(ends: &[usize], arena: &[u8], index: &[Entry]) -> PartMerge {
         let mut ranges = Vec::with_capacity(ends.len());
         let mut start = 0;
         for &end in ends {
@@ -918,14 +1104,14 @@ impl PartMerge {
     }
 
     /// The merge of the sorted index ranges `ranges`.
-    fn of(ranges: &[(usize, usize)], arena: &[u8], index: &[usize]) -> PartMerge {
+    fn of(ranges: &[(usize, usize)], arena: &[u8], index: &[Entry]) -> PartMerge {
         let pos = ranges.to_vec();
         let tree = Losers::new(pos.len(), |a, b| part_gt(&pos, a, b, arena, index));
         PartMerge { pos, tree }
     }
 
     /// The arena offset of the next record in key order.
-    fn next(&mut self, arena: &[u8], index: &[usize]) -> Option<usize> {
+    fn next(&mut self, arena: &[u8], index: &[Entry]) -> Option<usize> {
         let p = self.tree.winner()?;
         let (at, end) = self.pos[p];
         if at == end {
@@ -934,14 +1120,14 @@ impl PartMerge {
         self.pos[p].0 += 1;
         let pos = &self.pos;
         self.tree.replay(|a, b| part_gt(pos, a, b, arena, index));
-        Some(index[at])
+        Some(index[at].at)
     }
 }
 
 /// Whether part `a`'s current record comes after part `b`'s: by key, then
 /// part number; an exhausted part after every other.
 #[inline]
-fn part_gt(pos: &[(usize, usize)], a: usize, b: usize, arena: &[u8], index: &[usize]) -> bool {
+fn part_gt(pos: &[(usize, usize)], a: usize, b: usize, arena: &[u8], index: &[Entry]) -> bool {
     let ((pa, ea), (pb, eb)) = (pos[a], pos[b]);
     if pa == ea {
         return true;
@@ -949,9 +1135,9 @@ fn part_gt(pos: &[(usize, usize)], a: usize, b: usize, arena: &[u8], index: &[us
     if pb == eb {
         return false;
     }
-    let ka = record(arena, index[pa]).0;
-    let kb = record(arena, index[pb]).0;
-    key_cmp(ka, kb).then(a.cmp(&b)).is_gt()
+    // PERF: the entries' key prefixes decide without a load from the
+    // arena unless they tie ([`Entry`]).
+    index[pa].cmp(&index[pb], arena).then(a.cmp(&b)).is_gt()
 }
 
 /// A k-way merge of runs, each run read file after file, on a tree of
@@ -1063,7 +1249,7 @@ enum Inner {
 pub(crate) struct Sorted {
     inner: Inner,
     arena: Vec<u8>,
-    index: Vec<usize>,
+    index: Vec<Entry>,
     /// The budget of a sort that owned one, released when this is dropped.
     own: Option<Fixed>,
     records: u64,
@@ -1161,6 +1347,8 @@ struct Batch {
 pub(crate) struct Prefetched {
     ahead: Arc<Ahead>,
     pool: &'static rayon_core::ThreadPool,
+    /// The budget a merge task takes a token of; `None`: no budget.
+    tasks: Option<crate::workers::Tasks>,
     core: Arc<super::engine::Core>,
     batch: usize,
     tx: Sender<Filled>,
@@ -1215,14 +1403,17 @@ impl Ahead {
 impl Sorted {
     /// Merges the sort ahead of its reader in batches of `batch` bytes
     /// ([`Prefetched`]), reserving the two batches from the cap if
-    /// `reserve`, else the caller has charged them. Returns the sort
-    /// unchanged, boxed, when the cap cannot hold the two batches or the
-    /// worker pool cannot start.
+    /// `reserve`, else the caller has charged them; each merge task takes
+    /// a token of `tasks` when given (rmp #241 DECISION 2231), and when
+    /// none is free the reader fills its next batch itself. Returns the
+    /// sort unchanged, boxed, when the cap cannot hold the two batches or
+    /// the worker pool cannot start.
     pub(crate) fn prefetch(
         self,
         engine: &Engine,
         batch: usize,
         reserve: bool,
+        tasks: Option<&crate::workers::Tasks>,
     ) -> std::result::Result<Prefetched, Box<Sorted>> {
         let batch = batch.max(BLOCK);
         let Some(pool) = crate::workers::pool() else {
@@ -1247,7 +1438,7 @@ impl Sorted {
                 carry: false,
                 done: false,
                 stop: false,
-                running: true,
+                running: false,
             }),
             idle: std::sync::Condvar::new(),
         });
@@ -1255,6 +1446,7 @@ impl Sorted {
         let p = Prefetched {
             ahead,
             pool,
+            tasks: tasks.cloned(),
             core: engine.core_arc(),
             batch,
             tx,
@@ -1268,15 +1460,27 @@ impl Sorted {
             last: None,
             _reserved: reserved,
         };
-        p.start();
+        if let Some(token) = p.token() {
+            p.ahead.lock().running = true;
+            p.start(token);
+        }
         Ok(p)
     }
 }
 
 impl Prefetched {
-    /// Starts a task that fills the free batches ([`fill_free`]); the
-    /// state's `running` is already set.
-    fn start(&self) {
+    /// A token for a merge task: `Some(None)` without a budget, `None`
+    /// when the budget has none free.
+    fn token(&self) -> Option<Option<crate::workers::Token>> {
+        match &self.tasks {
+            None => Some(None),
+            Some(t) => t.try_take().map(Some),
+        }
+    }
+
+    /// Starts a task that fills the free batches ([`fill_free`]) holding
+    /// `token`; the state's `running` is already set.
+    fn start(&self, token: Option<crate::workers::Token>) {
         let (ahead, core, tx, batch) = (
             Arc::clone(&self.ahead),
             Arc::clone(&self.core),
@@ -1284,14 +1488,20 @@ impl Prefetched {
             self.batch,
         );
         self.pool
-            .spawn(move || fill_free(&ahead, &core, batch, &tx));
+            .spawn(move || fill_free(&ahead, &core, batch, &tx, token));
     }
 }
 
 /// The task of a [`Prefetched`] sort: fills the free batches with the
 /// sort's next records and sends them, ending when no batch is free, the
 /// merge has ended or the reader is gone.
-fn fill_free(ahead: &Ahead, core: &Arc<super::engine::Core>, batch: usize, tx: &Sender<Filled>) {
+fn fill_free(
+    ahead: &Ahead,
+    core: &Arc<super::engine::Core>,
+    batch: usize,
+    tx: &Sender<Filled>,
+    mut token: Option<crate::workers::Token>,
+) {
     loop {
         let (mut sorted, mut b, carry) = {
             let mut st = ahead.lock();
@@ -1304,6 +1514,9 @@ fn fill_free(ahead: &Ahead, core: &Arc<super::engine::Core>, batch: usize, tx: &
                 }
             };
             let Some(next) = next else {
+                // The token goes back first, so a reader that sees the
+                // task ended finds it free.
+                drop(token.take());
                 st.running = false;
                 ahead.idle.notify_all();
                 return;
@@ -1425,20 +1638,64 @@ impl Prefetched {
             if self.ended {
                 return Ok(None);
             }
+            let mut st = self.ahead.lock();
             if used.buf.capacity() > 0 {
-                let mut st = self.ahead.lock();
                 st.free.push(used);
-                let start = !st.running && !st.done && !st.stop;
-                st.running |= start;
-                drop(st);
-                if start {
-                    self.start();
-                }
             }
+            let msg = if st.running {
+                drop(st);
+                None
+            } else if st.done || st.stop {
+                drop(st);
+                // The ended task sent its last messages before it ended.
+                Some(self.rx.try_recv().unwrap_or(Filled::End))
+            } else if let Some(token) = self.token() {
+                st.running = true;
+                drop(st);
+                self.start(token);
+                None
+            } else if let Ok(m) = self.rx.try_recv() {
+                drop(st);
+                Some(m)
+            } else {
+                // PERF: no token is free (the build's other stages hold
+                // them): the reader merges its next batch itself (rmp
+                // #241 DECISION 2231).
+                let (Some(mut sorted), Some(mut b)) = (st.sorted.take(), st.free.pop()) else {
+                    unreachable!("no task holds the sort or a batch");
+                };
+                let carry = st.carry;
+                drop(st);
+                let r = fill(&mut sorted, &mut b, carry, self.batch, &self.core);
+                let mut st = self.ahead.lock();
+                st.sorted = Some(sorted);
+                Some(match r {
+                    Ok((carry, done)) => {
+                        st.carry = carry;
+                        st.done = done;
+                        if b.buf.is_empty() {
+                            st.free.push(b);
+                            Filled::End
+                        } else {
+                            Filled::Batch(b)
+                        }
+                    }
+                    Err(e) => {
+                        st.done = true;
+                        Filled::Failed(e)
+                    }
+                })
+            };
             // A task is running or a message is queued until `End` or an
             // error: this thread holds a sender, so the channel stays open.
-            crate::workers::debug_assert_outside_pool();
-            match self.rx.recv() {
+            let msg = match msg {
+                Some(m) => Ok(m),
+                None => {
+                    crate::workers::debug_assert_outside_pool();
+                    self.rx.recv()
+                }
+            };
+            match msg {
                 Ok(Filled::Batch(b)) => {
                     self.cur = b;
                     self.at = 0;
@@ -1508,7 +1765,7 @@ impl Records {
         if !ahead {
             return Records::Direct(sorted);
         }
-        match sorted.prefetch(engine, batch, true) {
+        match sorted.prefetch(engine, batch, true, None) {
             Ok(p) => Records::Ahead(p),
             Err(s) => Records::Direct(*s),
         }

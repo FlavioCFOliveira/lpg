@@ -377,3 +377,83 @@ fn cached_arrays_read_each_block_once() {
     assert!(c.get(3 * 511).is_err(), "a failed block is not kept");
     assert_eq!(c.get(0).unwrap(), xs[0]);
 }
+
+/// A free share that grants `left` blocks' worth of bytes and then
+/// refuses, reserving from the engine's accountant.
+#[derive(Debug)]
+struct Grants {
+    accountant: Arc<crate::storage::memory::MemoryAccountant>,
+    left: std::sync::Mutex<u64>,
+    given: std::sync::atomic::AtomicU64,
+}
+
+impl FreeMem for Grants {
+    fn take(&self, bytes: u64) -> Option<Reservation> {
+        let mut l = self.left.lock().unwrap();
+        if *l < bytes {
+            return None;
+        }
+        *l -= bytes;
+        self.accountant.try_reserve(bytes)
+    }
+
+    fn give(&self, bytes: u64) {
+        self.given
+            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// rmp #240 round 2 (A8): a resident array holds its elements in memory
+/// and writes no file; one whose memory runs out part-way writes what it
+/// held to its file and goes on there; both equal an array written to its
+/// file, by `get`, `read` and a cursor; the memory taken is reserved
+/// while the array lives and given back when it is dropped.
+#[test]
+fn resident_arrays_equal_arrays_on_disk() {
+    let d = graph_dir();
+    let e = engine(d.path());
+    let mut dir = e.spill_dir("proj");
+    let mut r = rand::rngs::ChaCha8Rng::seed_from_u64(240);
+    let base = e.accountant().used();
+    for (n, blocks) in [(5000u64, 100u64), (5000, 3), (1, 1), (0, 0)] {
+        let xs: Vec<u64> = (0..n).map(|_| r.next_u64()).collect();
+        let g = std::sync::Arc::new(Grants {
+            accountant: e.core().accountant.clone(),
+            left: std::sync::Mutex::new(blocks * RESIDENT_BLOCK),
+            given: std::sync::atomic::AtomicU64::new(0),
+        });
+        let from: std::sync::Arc<dyn FreeMem> = g.clone();
+        let mut m = ArrayWriter::<u64>::resident(&mut dir, "ids", Some(&from)).unwrap();
+        let mut f = ArrayWriter::<u64>::new(&mut dir, "ids").unwrap();
+        for x in &xs {
+            m.push(*x).unwrap();
+            f.push(*x).unwrap();
+        }
+        let (m, f) = (m.finish().unwrap(), f.finish().unwrap());
+        let per = BlockArray::<u64>::PER_BLOCK;
+        let fits = n.div_ceil(per) <= blocks;
+        assert_eq!(m.is_resident(), fits && n > 0, "n {n}, blocks {blocks}");
+        assert_eq!(m.path().is_some(), !fits, "n {n}, blocks {blocks}");
+        assert_eq!(all(&m), all(&f));
+        assert_eq!(all(&m), xs);
+        for i in (0..n).step_by(97) {
+            assert_eq!(m.get(i).unwrap(), xs[i as usize]);
+        }
+        let mut c = m.cursor(0);
+        for x in &xs {
+            assert_eq!(c.next_elem().unwrap(), Some(*x));
+        }
+        if fits && n > 0 {
+            assert_eq!(m.reads(), 0, "no block read from a file");
+            assert!(e.accountant().used() > base);
+        }
+        drop((m, f));
+        assert_eq!(e.accountant().used(), base, "n {n}: released");
+        let taken = blocks * RESIDENT_BLOCK - *g.left.lock().unwrap();
+        assert_eq!(
+            g.given.load(std::sync::atomic::Ordering::Relaxed),
+            taken,
+            "every byte taken given back"
+        );
+    }
+}

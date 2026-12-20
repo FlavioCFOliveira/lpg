@@ -247,6 +247,13 @@ pub(crate) struct Core {
     /// TS-20 Memory), so that any input spills.
     #[cfg(test)]
     pub(crate) spill_quota_override: crate::sync::Mutex<Option<u64>>,
+    /// Tests only: while set, algorithm runs take no memory from the free
+    /// part of the cap (`algo::mem::FreeShare`): their arrays go to their
+    /// files, their sorts spill at Q_op and their caches stop at their
+    /// budgets, as when the cap has nothing free. A set
+    /// `spill_quota_override` has the same effect.
+    #[cfg(test)]
+    pub(crate) free_off: crate::sync::atomic::AtomicBool,
     /// Whether the statements of this engine wrap each operator in an
     /// `AssertingOperator` (tests, rmp #102; `query::exec::asserting`).
     /// On by default, so that every test checks the operator contract;
@@ -836,6 +843,8 @@ impl Engine {
             plans: plans.clone(),
             #[cfg(test)]
             spill_quota_override: crate::sync::Mutex::new(None),
+            #[cfg(test)]
+            free_off: crate::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             asserting_ops: crate::sync::atomic::AtomicBool::new(true),
             backup_or_load: Mutex::new(()),

@@ -42,6 +42,9 @@ use crate::{Database, Options, Parameters, Session, TransactionOptions};
 struct BuildProbe {
     spec: Spec,
     out: Mutex<Vec<Arrays>>,
+    /// Whether the builds write every array to its file (the engine's
+    /// `free_off`).
+    disk: std::sync::atomic::AtomicBool,
 }
 
 impl ReadProcedure for BuildProbe {
@@ -51,7 +54,14 @@ impl ReadProcedure for BuildProbe {
         };
         let g = cx.st.graphs[cx.graph];
         let mut mem = Mem::new(cx.tx, cx.st);
-        let built = projection::build(&mut mem, &g, &self.spec, Orientation::Natural, c as usize)?;
+        let disk = self.disk.load(std::sync::atomic::Ordering::Relaxed);
+        let core = mem.tx.engine().core_arc();
+        core.free_off
+            .store(disk, std::sync::atomic::Ordering::Relaxed);
+        let built = projection::build(&mut mem, &g, &self.spec, Orientation::Natural, c as usize);
+        core.free_off
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let built = built?;
         let Any::Small(p) = built else {
             panic!("a small projection");
         };
@@ -160,6 +170,7 @@ fn register(db: &Database) -> Arc<BuildProbe> {
     let p = Arc::new(BuildProbe {
         spec: spec(),
         out: Mutex::new(Vec::new()),
+        disk: std::sync::atomic::AtomicBool::new(false),
     });
     db.register_procedure(
         Signature::new("build_probe", vec![Parameter::new("c")], &[]),
@@ -251,6 +262,12 @@ crate::test_support::lpg_test! {
                         assert_eq!(b.requested, rc as usize);
                         let cap = crate::workers::cap(rc as usize);
                         assert!(b.workers <= cap, "{proc} rc {rc}: {b:?}, cap {cap}");
+                        // FR-ALG-008, rmp #241 DECISION 2231: at most
+                        // `cap` build tasks at once across all stages.
+                        assert!(b.peak <= cap, "{proc} rc {rc}: {b:?}, cap {cap}");
+                        if rc == 1 {
+                            assert_eq!(b.peak, 0, "{proc} rc 1 starts no task: {b:?}");
+                        }
                         if rc == 1 {
                             assert!(b.workers <= 1, "{proc} rc 1: {b:?}");
                         } else if cap > 1 {
@@ -531,6 +548,88 @@ crate::test_support::lpg_test! {
             if crate::workers::cap(16) > 1 {
                 assert!(workers > 1, "the builds ran in parallel: {workers}");
             }
+            db.close().await.unwrap();
+        });
+    }
+}
+
+/// The bytes reservations guard on `db`'s accountant (tests).
+fn guarded(db: &Database) -> u64 {
+    db.engine_handle().core().accountant.guarded()
+}
+
+crate::test_support::lpg_test! {
+    /// rmp #240 round 2 (A8, FR-ALG-004): with memory free in the cap,
+    /// the build holds its arrays in memory, writing none to a file; the
+    /// arrays and the rows of PageRank are those of a build forced to
+    /// disk, at `readConcurrency` 1 and 4; the memory is reserved while
+    /// the projection lives and released after the statement, also when
+    /// the run fails; under transaction memory limits that leave room for
+    /// only part of the arrays, the arrays that do not fit go to their
+    /// files part-way (and the run may fail with 51N73), the arrays and
+    /// rows always equal.
+    fn arrays_in_memory_equal_arrays_on_disk(ctx) {
+        current(async {
+            let (_d, db, s) = new_db(64 << 20).await;
+            graph(&mut ctx.stream("graph"), &s).await;
+            let probe = register(&db);
+            let k = key(&db);
+            // A first statement settles what the session keeps reserved.
+            rows(&s, "CALL build_probe($c)", param("c", Value::Int(1))).await.unwrap();
+            probe.out.lock().unwrap().clear();
+            let base = guarded(&db);
+            for disk in [false, true] {
+                probe.disk.store(disk, std::sync::atomic::Ordering::Relaxed);
+                for c in [1, 4] {
+                    projection::probe::take(&k);
+                    rows(&s, "CALL build_probe($c)", param("c", Value::Int(c)))
+                        .await
+                        .unwrap();
+                    let b = projection::probe::take(&k).expect("a build");
+                    if disk {
+                        assert_eq!(b.resident, 0, "forced to disk: {b:?}");
+                    } else {
+                        assert!(b.resident > 0 && b.on_disk == 0, "in memory: {b:?}");
+                    }
+                    assert!(guarded(&db) <= base, "released after the statement: {} > {base}", guarded(&db));
+                }
+            }
+            probe.disk.store(false, std::sync::atomic::Ordering::Relaxed);
+            let out = std::mem::take(&mut *probe.out.lock().unwrap());
+            assert_eq!(out.len(), 4);
+            for a in &out[1..] {
+                assert_eq!(*a, out[0], "the same arrays in memory and on disk");
+            }
+            // PageRank in memory and on disk: the default builds hold the
+            // arrays; a limit below them sends some to disk.
+            let cfg = config(&[("concurrency", Value::Int(4))]);
+            let (want, b) = call(&s, &k, "gds.pageRank.stream", cfg.clone()).await;
+            assert!(b.resident > 0, "{b:?}");
+            // What the PageRank statement keeps (its plan) is settled now.
+            let base = guarded(&db);
+            let mut split = false;
+            for limit in [4u64 << 20, 3 << 20, 2 << 20, 3 << 19, 1 << 20] {
+                let mut l = s.limits();
+                l.memory = Some(limit);
+                s.set_limits(l);
+                projection::probe::take(&k);
+                let got = rows(&s, "CALL gds.pageRank.stream($c)", param("c", cfg.clone())).await;
+                let b = projection::probe::take(&k);
+                match got {
+                    Ok(got) => {
+                        let b = b.expect("a build");
+                        assert!(want == got, "limit {limit}: {b:?}");
+                        split |= b.resident > 0 && b.on_disk > 0;
+                        eprintln!("limit {limit}: {b:?}");
+                    }
+                    Err(e) => assert_eq!(e.code(), "51N73", "limit {limit}: {e}"),
+                }
+                assert!(guarded(&db) <= base, "limit {limit}: released: {} > {base}", guarded(&db));
+            }
+            let mut l = s.limits();
+            l.memory = None;
+            s.set_limits(l);
+            eprintln!("a limit split the arrays between memory and disk: {split}");
             db.close().await.unwrap();
         });
     }

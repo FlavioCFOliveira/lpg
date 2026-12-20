@@ -109,7 +109,7 @@ fn worker_count_probe_counts_threads() {
             .filter_map(Result::ok)
             .filter(|t| {
                 std::fs::read_to_string(t.path().join("comm"))
-                    .is_ok_and(|c| c.starts_with("lpg-algo-"))
+                    .is_ok_and(|c| c.starts_with("lpg-worker-"))
             })
             .count()
     };
@@ -361,6 +361,12 @@ async fn project(db: &Database, s: &Session, spec: Spec, orientation: Orientatio
 fn projection_keeps_the_multigraph_and_runs_petgraph() {
     current(async {
         let (_d, db, s) = new_db(CAP).await;
+        // On disk: the test counts the projection's block reads (rmp
+        // #240 round 2: arrays that fit the cap stay in memory).
+        db.engine_handle()
+            .core()
+            .free_off
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         // a→b twice (parallel), a→c, b→c, c→c (self-loop), d isolated;
         // an edge of type T and a node e without label A.
         rows(
@@ -782,7 +788,9 @@ fn worker_counts_follow_concurrency() {
                 .await
                 .unwrap();
             let w = probe::take(&key).unwrap();
-            assert_eq!(w, (k as usize).min(blocks), "concurrency {k}");
+            // At most the pool's threads (rmp #241 round 2, A2).
+            let want = crate::workers::cap(k as usize).min(blocks);
+            assert_eq!(w, want, "concurrency {k}");
         }
         let e = f
             .call("gds.pageRank.stream", record(&[("concurrency", int(0))]))
@@ -1373,6 +1381,12 @@ fn a_read_failure_mid_run_fails_the_statement() {
         .await
         .expect("create");
         let s = db.session(OWNER, None, None).await.expect("session");
+        // On disk: the test fails a read of the projection's files (rmp
+        // #240 round 2: arrays that fit the cap stay in memory).
+        db.engine_handle()
+            .core()
+            .free_off
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         load_lab(&s, 4, 500, 1500).await;
         let iterations = || record(&[("maxIterations", int(20)), ("tolerance", Value::Float(0.0))]);
         let stream = || ("CALL gds.pageRank.stream($c)", param("c", iterations()));
@@ -1449,7 +1463,7 @@ fn worker_reduction_keeps_the_results() {
         // worker fewer frees more than the CALL operator's own charge for
         // the 6 000 rows (TS-20).
         let free = rows(&s, gql, ps(4)).await.unwrap();
-        assert_eq!(probe::take(&key), Some(4));
+        assert_eq!(probe::take(&key), Some(crate::workers::cap(4)));
         let mut reduced = None;
         let mut limit: u64 = 6 << 20;
         while limit > 64 << 10 {
@@ -1463,7 +1477,7 @@ fn worker_reduction_keeps_the_results() {
                 got.as_ref().map(Vec::len).map_err(crate::Error::code)
             );
             if let Ok(got) = got
-                && workers.is_some_and(|w| w < 8)
+                && workers.is_some_and(|w| w < crate::workers::cap(8))
             {
                 assert_eq!(first_difference(&free, &got), None, "limit {limit} B");
                 reduced = Some((limit, workers));

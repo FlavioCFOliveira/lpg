@@ -18,6 +18,11 @@
 use crate::error::Error;
 use crate::query::exec::{Check, Cx, Held, State, Workspace};
 use crate::storage::spill::Budget;
+use crate::storage::spill::array::{FreeMem, Taken};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use super::sched::TxLimit;
 use crate::tx::Transaction;
 
 /// Bytes of the transaction's memory limit that a spill primitive of a run
@@ -36,6 +41,11 @@ pub(crate) struct Mem<'r> {
     pub(crate) tx: &'r mut Transaction,
     pub(crate) st: &'r mut State,
     held: Held,
+    /// Whether the run may take memory from the free part of the cap
+    /// ([`Mem::free_share`]).
+    free: bool,
+    /// Set once memory was taken from the free part of the cap.
+    took: Arc<AtomicBool>,
 }
 
 impl<'r> Mem<'r> {
@@ -45,6 +55,8 @@ impl<'r> Mem<'r> {
             tx,
             st,
             held: Held::default(),
+            free: true,
+            took: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -52,7 +64,13 @@ impl<'r> Mem<'r> {
     /// step of the same run (the bench API's compute step, `crate::bench`).
     #[cfg(feature = "bench")]
     pub(crate) fn with_held(tx: &'r mut Transaction, st: &'r mut State, held: Held) -> Mem<'r> {
-        Mem { tx, st, held }
+        Mem {
+            tx,
+            st,
+            held,
+            free: true,
+            took: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     /// The bytes the run's reservation holds for its arrays now.
@@ -163,7 +181,81 @@ impl<'r> Mem<'r> {
     /// primitives charge the move of a growing buffer themselves (the old
     /// and the new allocation, rmp #95, #133).
     pub(crate) fn budget<'a>(&'a mut self, ws: &'a mut Workspace) -> RunBudget<'a, 'r> {
-        RunBudget { mem: self, ws }
+        RunBudget {
+            mem: self,
+            ws,
+            extra: None,
+        }
+    }
+
+    /// [`Mem::budget`], and past Q_op, memory taken from the free part of
+    /// the cap through `free` and held in `held` (rmp #240 round 2: a
+    /// projection or derived-graph sort spilled at Q_op whatever the
+    /// memory free, FINDING 2247).
+    pub(crate) fn budget_free<'a>(
+        &'a mut self,
+        ws: &'a mut Workspace,
+        free: &'a Arc<dyn FreeMem>,
+        held: &'a mut Option<Taken>,
+    ) -> RunBudget<'a, 'r> {
+        RunBudget {
+            mem: self,
+            ws,
+            extra: Some((free, held)),
+        }
+    }
+
+    /// Whether memory was taken from the free part of the cap since the
+    /// run started ([`Mem::free_share`]).
+    pub(crate) fn took_free(&self) -> bool {
+        self.took.load(Ordering::Relaxed)
+    }
+
+    /// Takes no memory from the free part of the cap from now on, and
+    /// releases the run's reservation: the run on disk exactly as before
+    /// rmp #240 round 2, after an attempt that held memory failed for want
+    /// of it and dropped everything it held ([`super::invoke`]).
+    pub(crate) fn no_free(&mut self) {
+        self.free = false;
+        // The failed attempt's arrays and state are gone.
+        self.held.release();
+    }
+
+    /// The free part of the cap this run may take memory from
+    /// ([`FreeShare`]).
+    pub(crate) fn free_share(&self) -> Arc<FreeShare> {
+        let core = self.tx.engine().core();
+        let a = core.accountant.clone();
+        #[allow(unused_mut)]
+        let mut keep = a.cap() / FREE_KEPT;
+        if !self.free {
+            keep = u64::MAX;
+        }
+        #[cfg(test)]
+        if core.free_off.load(std::sync::atomic::Ordering::Relaxed)
+            || core
+                .spill_quota_override
+                .lock()
+                .unwrap_or_else(crate::sync::PoisonError::into_inner)
+                .is_some()
+        {
+            keep = u64::MAX;
+        }
+        // At most half of what the cap has free now, so that the rest of
+        // the run (its state, its output, a write-back) keeps the other
+        // half; under a transaction memory limit, at most a sixteenth of
+        // it, as an operator workspace (TS-08 Quotas).
+        let most = (a.cap().saturating_sub(a.used()) / 2)
+            .min(self.tx.memory_limit.map_or(u64::MAX, |l| l / FREE_KEPT));
+        Arc::new(FreeShare {
+            accountant: a,
+            keep: AtomicU64::new(keep),
+            state: AtomicU64::new(0),
+            most,
+            taken: AtomicU64::new(0),
+            took: self.took.clone(),
+            tx: TxLimit::of(self.tx),
+        })
     }
 
     /// The statement's status check, for the workers.
@@ -220,6 +312,93 @@ impl<'r> Mem<'r> {
 pub(crate) struct RunBudget<'a, 'r> {
     mem: &'a mut Mem<'r>,
     ws: &'a mut Workspace,
+    /// The free part of the cap and what was taken from it
+    /// ([`Mem::budget_free`]).
+    extra: Option<(&'a Arc<dyn FreeMem>, &'a mut Option<Taken>)>,
+}
+
+/// The share of the cap that memory taken from its free part leaves
+/// unreserved: a sixteenth, an operator quota's (TS-08 Quotas), so that
+/// another operator still gets its quota without evicting, and an
+/// operator does not take the cap's last bytes (rmp #90, DECISION 839).
+pub(crate) const FREE_KEPT: u64 = 16;
+
+/// The free part of the memory cap a run may take memory from (rmp #240
+/// round 2, A5 and A8): a reservation of the accountant without eviction
+/// (`MemoryAccountant::try_reserve`: a compare-and-swap on the reserved
+/// total, so concurrent transactions never pass the cap together),
+/// granted only while it leaves the cap's `keep` bytes unreserved and
+/// within the transaction's memory limit less [`HEADROOM`] ([`TxLimit`],
+/// whose operator counter it adds to). When it refuses, the caller does
+/// what it did before: a sort spills, a block is read from its file, an
+/// array goes to its file.
+#[derive(Debug)]
+pub(crate) struct FreeShare {
+    accountant: crate::sync::Arc<crate::storage::memory::MemoryAccountant>,
+    /// Bytes of the cap left unreserved: a sixteenth of the cap
+    /// ([`FREE_KEPT`]).
+    keep: AtomicU64,
+    /// Bytes the run keeps for its state, left unreserved in the cap and
+    /// within the transaction's memory limit ([`FreeShare::keep_more`]).
+    state: AtomicU64,
+    /// The most taken at once: half of the cap's free part when the share
+    /// was created, and a sixteenth of the transaction's memory limit when
+    /// it has one.
+    most: u64,
+    /// Bytes taken now.
+    taken: AtomicU64,
+    /// The run's flag of memory taken ([`Mem::took_free`]).
+    took: Arc<AtomicBool>,
+    tx: TxLimit,
+}
+
+impl FreeShare {
+    /// Keeps `bytes` more of the cap and of the transaction's memory
+    /// limit unreserved (the state of the run's computation, once its
+    /// node count is known).
+    pub(crate) fn keep_more(&self, bytes: u64) {
+        self.state.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+impl FreeMem for FreeShare {
+    fn take(&self, bytes: u64) -> Option<crate::storage::memory::Reservation> {
+        let a = &self.accountant;
+        // Relaxed: bounds read once per request; the reservation's
+        // compare-and-swap alone keeps the cap.
+        let state = self.state.load(Ordering::Relaxed);
+        let keep = self.keep.load(Ordering::Relaxed).saturating_add(state);
+        if a.cap().saturating_sub(a.used()) < bytes.saturating_add(keep) {
+            return None;
+        }
+        if self
+            .taken
+            .fetch_add(bytes, Ordering::Relaxed)
+            .saturating_add(bytes)
+            > self.most
+        {
+            self.taken.fetch_sub(bytes, Ordering::Relaxed);
+            return None;
+        }
+        if self.tx.add(bytes, HEADROOM.saturating_add(state)).is_err() {
+            self.taken.fetch_sub(bytes, Ordering::Relaxed);
+            return None;
+        }
+        let r = a.try_reserve(bytes);
+        match r {
+            Some(_) => self.took.store(true, Ordering::Relaxed),
+            None => {
+                self.tx.sub(bytes);
+                self.taken.fetch_sub(bytes, Ordering::Relaxed);
+            }
+        }
+        r
+    }
+
+    fn give(&self, bytes: u64) {
+        self.tx.sub(bytes);
+        self.taken.fetch_sub(bytes, Ordering::Relaxed);
+    }
 }
 
 impl Budget for RunBudget<'_, '_> {
@@ -238,7 +417,22 @@ impl Budget for RunBudget<'_, '_> {
             tx: &mut *self.mem.tx,
             st: &mut *self.mem.st,
         };
-        self.ws.try_grow(&mut cx, bytes)
+        if self.ws.try_grow(&mut cx, bytes)? {
+            return Ok(true);
+        }
+        // PERF: past Q_op, memory the cap has free (rmp #240 round 2).
+        let Some((free, held)) = &mut self.extra else {
+            return Ok(false);
+        };
+        let Some(t) = Taken::take(free, bytes) else {
+            return Ok(false);
+        };
+        match held {
+            Some(h) => h.absorb(t),
+            None => **held = Some(t),
+        }
+        cx.st.peak_memory = cx.st.peak_memory.max(cx.tx.memory_held());
+        Ok(true)
     }
 
     fn must_grow(&mut self, bytes: u64) -> Result<(), Error> {

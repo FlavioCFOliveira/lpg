@@ -799,7 +799,7 @@ fn all_97_entries_meet_the_exit_conditions() {
                     }
                     if parallel {
                         assert!(
-                            w == c.min(NODES),
+                            w == crate::workers::cap(c).min(NODES),
                             "ALG-{:03} {}: {w} workers at concurrency {c}",
                             call.alg,
                             call.proc

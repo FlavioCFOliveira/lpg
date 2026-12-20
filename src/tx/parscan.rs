@@ -88,16 +88,27 @@ use crate::storage::pool::Ring;
 
 /// Ranges the key space is cut into, when the tree's inner pages give
 /// that many, whatever the number of workers (rmp #219 fix round). A
-/// range's channel holds one chunk, so the caller reads the range it
-/// delivers at the pace of the one worker reading it, the other workers
-/// holding at most a chunk queued and one filling: ranges must be a few
-/// chunks long for the reads to overlap. With 8 ranges per worker the
-/// Portal co-award adjacency tree gave ranges of about 30 chunks, and the
-/// projection took 491 / 468 / 395 ms at 4 / 8 / 16 workers; with 64 per
-/// worker 235 / 140 / 116 ms, with 256 per worker 178 / 143 / 133 ms
-/// (FINDING on rmp #219): 1 024 ranges is the measured best at 4 and 16
-/// workers and lies between the two equal results at 8.
+/// range is read by at most one task at a time, chunk after chunk, and a
+/// range ahead of the one being delivered gets its next chunk only while
+/// it has none queued (module documentation, Order), so the caller reads
+/// the range it delivers at the pace of the one task reading it, the
+/// other tasks reading ahead in other ranges: ranges must be a few chunks
+/// long for the reads to overlap. Measured before the pool (rmp #219, a
+/// thread per worker with a channel of one chunk per range, the same
+/// pacing): with 8 ranges per worker the Portal co-award adjacency tree
+/// gave ranges of about 30 chunks and the projection took 491 / 468 /
+/// 395 ms at 4 / 8 / 16 workers; with 64 per worker 235 / 140 / 116 ms,
+/// with 256 per worker 178 / 143 / 133 ms (FINDING on rmp #219): 1 024
+/// ranges was the best at 4 and 16 workers. Not measured again on other
+/// hardware (rmp #240 FINDING 2247).
 const RANGES: usize = 1024;
+
+/// How long the caller waits for a task's report before it runs the
+/// statement's status check again: a task may queue behind other work of
+/// the pool, so a stopped statement notices its stop within this period
+/// instead of after a chunk (rmp #241 review, FINDING 2228). A bound on
+/// the latency of a stop, not a tuning of the hardware.
+const POLL: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// Bytes of the range bounds: the element-identifier prefix of every key
 /// of the trees scanned (module documentation, Ranges).
@@ -229,28 +240,35 @@ impl Transaction {
 }
 
 impl ParScan {
-    /// Reads the tree with at most `workers` tasks of `pool` at once, in
-    /// chunks of at most `chunk_entries` entries, each ending at the entry
-    /// that reaches `chunk_bytes` bytes or at its range's end; runs `work`
-    /// on each chunk in the task that read it, and calls `deliver` with
-    /// each chunk and its `work` result on this thread, in key order
-    /// (module documentation, Order). Returns the current entries passed,
-    /// for the transaction's `entries_read`.
+    /// Reads the tree with at most `workers` tasks of `pool` at once, each
+    /// spawned with a token of `tasks` (rmp #241 DECISION 2231: the
+    /// budget the stages of one build share), in chunks of at most
+    /// `chunk_entries` entries, each ending at the entry that reaches
+    /// `chunk_bytes` bytes or at its range's end; runs `work` on each
+    /// chunk in the task that read it, and calls `deliver` with each chunk
+    /// and its `work` result on this thread, in key order (module
+    /// documentation, Order). When the range to deliver next needs a chunk
+    /// and no token is free, this thread reads that chunk itself. While it
+    /// waits for a task, it runs `check` every [`POLL`]. Returns the
+    /// current entries passed, for the transaction's `entries_read`.
     ///
     /// # Errors
     ///
-    /// The first storage error of a read, or of `deliver`, in key order.
+    /// The first storage error of a read, or of `deliver`, in key order;
+    /// the first error of `check`.
     ///
     /// # Panics
     ///
     /// A panic of `work` is resumed on this thread.
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     pub(crate) fn run<O: Send, E>(
         &self,
         pool: &rayon_core::ThreadPool,
+        tasks: &crate::workers::Tasks,
         workers: usize,
         chunk_entries: usize,
         chunk_bytes: usize,
+        mut check: impl FnMut() -> std::result::Result<(), E>,
         work: impl Fn(&Chunk) -> O + Sync,
         mut deliver: impl FnMut(&Chunk, O) -> std::result::Result<(), E>,
     ) -> std::result::Result<u64, ScanFail<E>> {
@@ -276,31 +294,36 @@ impl ParScan {
         let mut queued: Vec<VecDeque<(Chunk, O)>> = (0..ranges).map(|_| VecDeque::new()).collect();
         let (work, free, rings, stop, range) = (&work, &free, &rings, &stop, &range);
         let (out, panicked) = pool.in_place_scope(|s| {
-            let spawn = |i: usize, paused: Option<Box<Paused>>| {
+            let read = move |i: usize, paused: Option<Box<Paused>>| -> Outcome<O> {
+                if stop.load(Ordering::Relaxed) {
+                    return Outcome::Stopped;
+                }
+                let (lo, hi) = range(i);
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.scan_chunk(
+                        lo,
+                        hi,
+                        paused,
+                        chunk_entries,
+                        chunk_bytes,
+                        free,
+                        rings,
+                        work,
+                    )
+                })) {
+                    Ok(Ok((chunk, paused))) => Outcome::Read(chunk, paused),
+                    Ok(Err(e)) => Outcome::Failed(e),
+                    Err(p) => Outcome::Panicked(p),
+                }
+            };
+            let spawn = |i: usize, paused: Option<Box<Paused>>, token: crate::workers::Token| {
                 let report = report.clone();
                 s.spawn(move |_| {
                     let _st = counters::enter_statement(statement);
-                    let outcome = if stop.load(Ordering::Relaxed) {
-                        Outcome::Stopped
-                    } else {
-                        let (lo, hi) = range(i);
-                        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            self.scan_chunk(
-                                lo,
-                                hi,
-                                paused,
-                                chunk_entries,
-                                chunk_bytes,
-                                free,
-                                rings,
-                                work,
-                            )
-                        })) {
-                            Ok(Ok((chunk, paused))) => Outcome::Read(chunk, paused),
-                            Ok(Err(e)) => Outcome::Failed(e),
-                            Err(p) => Outcome::Panicked(p),
-                        }
-                    };
+                    let outcome = read(i, paused);
+                    // The token goes back before the report, so the
+                    // caller that receives it finds the token free.
+                    drop(token);
                     let _ = report.send(Report { range: i, outcome });
                 });
             };
@@ -345,29 +368,66 @@ impl ParScan {
                 // waited on its channel of one chunk, and the ranges ahead
                 // keep one chunk of `limit` for the lowest.
                 let mut r = cur;
+                // Whether the lowest undelivered range needs a chunk that
+                // no task was free to read.
+                let mut starved = false;
                 while r < ranges
                     && in_flight < workers
                     && (r == cur || in_flight + held + 1 < limit)
                 {
                     let ready = r == cur || queued[r].is_empty();
-                    match std::mem::replace(&mut slots[r], Slot::Running) {
-                        Slot::Fresh if ready => {
-                            spawn(r, None);
-                            in_flight += 1;
+                    let startable = ready && matches!(slots[r], Slot::Fresh | Slot::Paused(_));
+                    if startable {
+                        let Some(token) = tasks.try_take() else {
+                            starved = r == cur;
+                            break;
+                        };
+                        match std::mem::replace(&mut slots[r], Slot::Running) {
+                            Slot::Fresh => spawn(r, None, token),
+                            Slot::Paused(p) => spawn(r, Some(p), token),
+                            _ => unreachable!("matched above"),
                         }
-                        Slot::Paused(p) if ready => {
-                            spawn(r, Some(p));
-                            in_flight += 1;
-                        }
-                        other => slots[r] = other,
+                        in_flight += 1;
                     }
                     r += 1;
                 }
-                // The lowest undelivered range has a task in flight or a
-                // chunk queued, so a report always comes.
-                let Ok(Report { range: i, outcome }) = reports.recv() else {
-                    unreachable!("this thread holds a sender");
+                let report = if starved {
+                    // PERF: no token is free (the build's other stages
+                    // hold them): this thread reads the chunk it must
+                    // deliver next, instead of waiting (rmp #241 DECISION
+                    // 2231). Its reads are already this thread's counts.
+                    let paused = match std::mem::replace(&mut slots[cur], Slot::Running) {
+                        Slot::Paused(p) => Some(p),
+                        _ => None,
+                    };
+                    in_flight += 1;
+                    let mut outcome = read(cur, paused);
+                    if let Outcome::Read(Some((chunk, _)), _) = &mut outcome {
+                        chunk.counts = Counts::default();
+                    }
+                    Report {
+                        range: cur,
+                        outcome,
+                    }
+                } else {
+                    // The lowest undelivered range has a task in flight or
+                    // a chunk queued, so a report always comes.
+                    loop {
+                        match reports.recv_timeout(POLL) {
+                            Ok(rep) => break rep,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                if let Err(e) = check() {
+                                    stop.store(true, Ordering::Relaxed);
+                                    break 'scan Err(ScanFail::Deliver(e));
+                                }
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                unreachable!("this thread holds a sender")
+                            }
+                        }
+                    }
                 };
+                let Report { range: i, outcome } = report;
                 in_flight -= 1;
                 match outcome {
                     Outcome::Read(chunk, paused) => {

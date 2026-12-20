@@ -48,7 +48,8 @@
 
 use std::marker::PhantomData;
 // `std` directly, not `crate::sync`: no model checker runs the readers of
-// a projection, whose threads are `std::thread::scope` threads.
+// a projection, which are the statement's thread and tasks of the worker
+// pool (`crate::workers`).
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
@@ -104,19 +105,87 @@ impl Elem for f64 {
 /// documentation): 64 MiB of an array's blocks, a table of about 1 MiB.
 pub(crate) const MAX_SLOTS: u64 = 16384;
 
+/// Memory taken from the free part of the memory cap (rmp #240 round 2):
+/// a reservation of the accountant that does not evict, granted only
+/// while the cap keeps a share free and within the transaction's memory
+/// limit less its headroom ([`crate::algo::mem::FreeShare`]). The
+/// storage layer only holds it ([`Taken`]).
+pub(crate) trait FreeMem: Send + Sync + std::fmt::Debug {
+    /// Reserves `bytes`; `None`, reserving nothing, when refused.
+    fn take(&self, bytes: u64) -> Option<Reservation>;
+    /// Ends the accounting of `bytes` taken earlier, whose reservation is
+    /// being released.
+    fn give(&self, bytes: u64);
+}
+
+/// Bytes taken from a [`FreeMem`]; released, and given back, when
+/// dropped.
+#[derive(Debug)]
+pub(crate) struct Taken {
+    res: Reservation,
+    from: std::sync::Arc<dyn FreeMem>,
+}
+
+impl Taken {
+    /// `bytes` from `from`, or `None`.
+    pub(crate) fn take(from: &std::sync::Arc<dyn FreeMem>, bytes: u64) -> Option<Taken> {
+        Some(Taken {
+            res: from.take(bytes)?,
+            from: from.clone(),
+        })
+    }
+
+    /// Holds `other`'s bytes too (both from the same source).
+    pub(crate) fn absorb(&mut self, mut other: Taken) {
+        let n = other.res.bytes();
+        self.res.absorb(other.res.split(n));
+    }
+}
+
+impl Drop for Taken {
+    fn drop(&mut self) {
+        self.from.give(self.res.bytes());
+    }
+}
+
 /// The bytes the caches of one projection's arrays may hold, shared by
-/// them (module documentation).
+/// them (module documentation), and past them, blocks cached in memory
+/// taken from the free part of the cap ([`FreeMem`]; rmp #240 round 2).
 #[derive(Debug)]
 pub(crate) struct CacheBudget {
     left: AtomicU64,
+    extra: Option<std::sync::Arc<dyn FreeMem>>,
 }
 
 impl CacheBudget {
     /// A budget of `bytes`.
     pub(crate) fn new(bytes: u64) -> crate::sync::Arc<CacheBudget> {
+        CacheBudget::with_extra(bytes, None)
+    }
+
+    /// A budget of `bytes`, and past it what `extra` grants.
+    pub(crate) fn with_extra(
+        bytes: u64,
+        extra: Option<std::sync::Arc<dyn FreeMem>>,
+    ) -> crate::sync::Arc<CacheBudget> {
         crate::sync::Arc::new(CacheBudget {
             left: AtomicU64::new(bytes),
+            extra,
         })
+    }
+
+    /// The reservation of a new slot's buffer: within the budget from the
+    /// cap (the pool evicting first), else from the free part of the cap.
+    fn slot(&self, core: &Core) -> Option<SlotRes> {
+        if self.take(BLOCK as u64) {
+            match core.pool.reserve(BLOCK as u64) {
+                Ok(r) => return Some(SlotRes::Counted(r)),
+                Err(_) => self.give(BLOCK as u64),
+            }
+            return None;
+        }
+        let x = self.extra.as_ref()?;
+        Taken::take(x, BLOCK as u64).map(SlotRes::Free)
     }
 
     /// Takes `n` bytes; `false`, taking nothing, if fewer are left.
@@ -147,13 +216,28 @@ impl CacheBudget {
 /// KiB at most per array, reserved from the cap outside the budget.
 pub(crate) const OVERFLOW_SLOTS: u64 = 16;
 
+/// What pays for a slot's buffer.
+#[derive(Debug)]
+enum SlotRes {
+    /// Within the budget's count (or an overflow slot, outside any).
+    Counted(#[allow(dead_code, reason = "held for its drop")] Reservation),
+    /// Taken from the free part of the cap past the budget.
+    Free(#[allow(dead_code, reason = "held for its drop")] Taken),
+}
+
+impl SlotRes {
+    fn counted(&self) -> bool {
+        matches!(self, SlotRes::Counted(_))
+    }
+}
+
 /// One slot: the block it holds (`u64::MAX` for none), the bytes of its
 /// payload, its buffer and the reservation that pays for it.
 struct Slot {
     block: u64,
     len: usize,
     buf: Box<[u8]>,
-    _res: Reservation,
+    res: SlotRes,
 }
 
 /// The cache of verified blocks of an array.
@@ -173,7 +257,8 @@ impl Drop for Cache {
             .map(|s| {
                 s.get_mut()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .is_some()
+                    .as_ref()
+                    .is_some_and(|s| s.res.counted())
             })
             .filter(|held| *held)
             .count() as u64;
@@ -186,7 +271,7 @@ impl Drop for Cache {
 }
 
 /// A decoded block of a [`Full`] cache and the reservation that pays for it.
-type Decoded<T> = (Box<[T]>, Reservation);
+type Decoded<T> = (Box<[T]>, SlotRes);
 
 /// The cache of an array with a slot per block (module documentation):
 /// each block decoded once into its elements, never replaced, so a read
@@ -199,7 +284,11 @@ struct Full<T> {
 
 impl<T> Drop for Full<T> {
     fn drop(&mut self) {
-        let held = self.blocks.iter().filter(|b| b.get().is_some()).count() as u64;
+        let held = self
+            .blocks
+            .iter()
+            .filter(|b| b.get().is_some_and(|(_, r)| r.counted()))
+            .count() as u64;
         // Blocks decoded by other threads (module documentation of
         // `storage::memory::handed_off`).
         crate::storage::memory::handed_off(|| drop(std::mem::take(&mut self.blocks)));
@@ -220,7 +309,17 @@ pub(crate) struct BlockArray<T> {
     full: Option<Full<T>>,
     /// The blocks read past the budget ([`OVERFLOW_SLOTS`]).
     overflow: Option<Cache>,
+    /// The elements, held in memory instead of a file (rmp #240 round 2,
+    /// A8; [`ArrayWriter::resident`]).
+    resident: Option<Resident<T>>,
     _t: PhantomData<T>,
+}
+
+/// The elements of a resident array, one decoded block each, and the
+/// memory taken for them.
+struct Resident<T> {
+    blocks: Box<[Box<[T]>]>,
+    _mem: Taken,
 }
 
 impl<T> std::fmt::Debug for BlockArray<T> {
@@ -251,6 +350,11 @@ impl<T: Elem> BlockArray<T> {
         self.reads.load(Ordering::Relaxed)
     }
 
+    /// Whether the array is held in memory ([`ArrayWriter::resident`]).
+    pub(crate) fn is_resident(&self) -> bool {
+        self.resident.is_some()
+    }
+
     /// The path of the array's file, if it has one.
     pub(crate) fn path(&self) -> Option<&std::path::Path> {
         self.file.as_ref().map(SpillFile::path)
@@ -269,7 +373,7 @@ impl<T: Elem> BlockArray<T> {
         budget: crate::sync::Arc<CacheBudget>,
     ) {
         let blocks = self.blocks();
-        if blocks == 0 {
+        if blocks == 0 || self.resident.is_some() {
             return;
         }
         // PERF: blocks read past the budget go through a few slots of
@@ -330,25 +434,22 @@ impl<T: Elem> BlockArray<T> {
         let mut g = c.slots[(b % c.slots.len() as u64) as usize]
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if g.is_none() && c.budget.as_ref().is_none_or(|x| x.take(BLOCK as u64)) {
-            match c.core.pool.reserve(BLOCK as u64) {
-                Ok(res) => {
-                    // A buffer the cache's last owner frees, on another
-                    // thread perhaps (`handed_off`); `res` pays for it.
-                    let buf =
-                        crate::storage::memory::handed_off(|| vec![0u8; BLOCK].into_boxed_slice());
-                    *g = Some(Slot {
-                        block: u64::MAX,
-                        len: 0,
-                        buf,
-                        _res: res,
-                    });
-                }
-                Err(_) => {
-                    if let Some(x) = &c.budget {
-                        x.give(BLOCK as u64);
-                    }
-                }
+        if g.is_none() {
+            let res = match &c.budget {
+                Some(budget) => budget.slot(&c.core),
+                None => c.core.pool.reserve(BLOCK as u64).ok().map(SlotRes::Counted),
+            };
+            if let Some(res) = res {
+                // A buffer the cache's last owner frees, on another
+                // thread perhaps (`handed_off`); `res` pays for it.
+                let buf =
+                    crate::storage::memory::handed_off(|| vec![0u8; BLOCK].into_boxed_slice());
+                *g = Some(Slot {
+                    block: u64::MAX,
+                    len: 0,
+                    buf,
+                    res,
+                });
             }
         }
         let Some(s) = g.as_mut() else {
@@ -396,6 +497,9 @@ impl<T: Elem> BlockArray<T> {
     /// a checked read the first time while the budget and the cap allow;
     /// `None` without a full cache or when they refuse.
     fn full_block(&self, b: u64) -> Result<Option<&[T]>> {
+        if let Some(r) = &self.resident {
+            return Ok(r.blocks.get(b as usize).map(|xs| &xs[..]));
+        }
         let Some(f) = &self.full else {
             return Ok(None);
         };
@@ -403,16 +507,10 @@ impl<T: Elem> BlockArray<T> {
         if let Some((xs, _)) = slot.get() {
             return Ok(Some(xs));
         }
-        if !f.budget.take(BLOCK as u64) {
+        let Some(res) = f.budget.slot(&f.core) else {
             return Ok(None);
-        }
-        let res = match f.core.pool.reserve(BLOCK as u64) {
-            Ok(r) => r,
-            Err(_) => {
-                f.budget.give(BLOCK as u64);
-                return Ok(None);
-            }
         };
+        let counted = res.counted();
         let mut buf = [0u8; BLOCK];
         let xs: Box<[T]> = match self.block(b, &mut buf) {
             // Freed by the cache's last owner (`handed_off`); `res` pays
@@ -421,14 +519,18 @@ impl<T: Elem> BlockArray<T> {
                 p.chunks_exact(T::WIDTH).map(T::take).collect()
             }),
             Err(e) => {
-                f.budget.give(BLOCK as u64);
+                if counted {
+                    f.budget.give(BLOCK as u64);
+                }
                 return Err(e);
             }
         };
         if let Err(lost) = slot.set((xs, res)) {
             // Another reader filled it first; ours is dropped.
             crate::storage::memory::handed_off(|| drop(lost));
-            f.budget.give(BLOCK as u64);
+            if counted {
+                f.budget.give(BLOCK as u64);
+            }
         }
         Ok(slot.get().map(|(xs, _)| &xs[..]))
     }
@@ -563,13 +665,29 @@ impl<T: Elem> Cursor<'_, T> {
 /// Bytes an [`ArrayWriter`] holds: its one-block buffer.
 pub(crate) const ARRAY_WRITER_MEMORY: usize = BLOCK;
 
-/// Writes a [`BlockArray`] in order through a buffer of one block.
+/// Writes a [`BlockArray`] in order through a buffer of one block, or,
+/// resident, into memory taken block by block ([`ArrayWriter::resident`]).
 pub(crate) struct ArrayWriter<T> {
     w: Option<SpillWriter>,
     dir_file: Option<SpillFile>,
     len: u64,
+    mem: Option<InMemory<T>>,
     _t: PhantomData<T>,
 }
+
+/// The elements of a resident [`ArrayWriter`]: its full blocks, the block
+/// being filled, and the memory taken for them.
+struct InMemory<T> {
+    blocks: Vec<Box<[T]>>,
+    cur: Vec<T>,
+    taken: Option<Taken>,
+    from: std::sync::Arc<dyn FreeMem>,
+}
+
+/// Bytes taken per block of a resident array: its elements (at most a
+/// block's payload), the pointer to them and the move of the vector of
+/// pointers when it grows (the old and the new allocation).
+const RESIDENT_BLOCK: u64 = BLOCK as u64 + 48;
 
 impl<T: Elem> ArrayWriter<T> {
     /// A writer of a new spill file of `dir` named with `suffix`.
@@ -583,8 +701,67 @@ impl<T: Elem> ArrayWriter<T> {
             w: None,
             dir_file: Some(file),
             len: 0,
+            mem: None,
             _t: PhantomData,
         })
+    }
+
+    /// A writer that holds the elements in memory, taking each block's
+    /// memory from `from` before it fills it (rmp #240 round 2, A8: the
+    /// projection in memory when it fits, FR-ALG-004). When `from`
+    /// refuses a block, the elements written so far go to the spill file
+    /// and the writer goes on as [`ArrayWriter::new`]'s, so the array is
+    /// the same either way; `from` `None` is [`ArrayWriter::new`].
+    ///
+    /// # Errors
+    ///
+    /// As [`ArrayWriter::new`].
+    pub(crate) fn resident(
+        dir: &mut SpillDir,
+        suffix: &str,
+        from: Option<&std::sync::Arc<dyn FreeMem>>,
+    ) -> Result<ArrayWriter<T>> {
+        let mut w = ArrayWriter::new(dir, suffix)?;
+        w.mem = from.map(|f| InMemory {
+            blocks: Vec::new(),
+            cur: Vec::new(),
+            taken: None,
+            from: f.clone(),
+        });
+        Ok(w)
+    }
+
+    /// Takes the memory of one more block; `false` when refused.
+    fn take_block(m: &mut InMemory<T>) -> bool {
+        let Some(t) = Taken::take(&m.from, RESIDENT_BLOCK) else {
+            return false;
+        };
+        match &mut m.taken {
+            Some(h) => h.absorb(t),
+            None => m.taken = Some(t),
+        }
+        m.cur = Vec::with_capacity(BlockArray::<T>::PER_BLOCK as usize);
+        true
+    }
+
+    /// Writes the elements held in memory to the file and goes on there.
+    fn spill_mem(&mut self) -> Result<()> {
+        let Some(m) = self.mem.take() else {
+            return Ok(());
+        };
+        let file = self
+            .dir_file
+            .take()
+            .ok_or(Error::InvalidArgument("an array writer after an error"))?;
+        let mut w = SpillWriter::new(file, Vec::with_capacity(BLOCK))?;
+        let mut b = [0u8; 8];
+        for x in m.blocks.iter().flat_map(|xs| xs.iter()).chain(m.cur.iter()) {
+            x.put(&mut b);
+            w.write(&b[..T::WIDTH])?;
+        }
+        self.w = Some(w);
+        // The memory is released here, `m` dropped.
+        Ok(())
     }
 
     /// Elements written.
@@ -599,6 +776,21 @@ impl<T: Elem> ArrayWriter<T> {
     /// [`Error::Io`] from the storage, ENOSPC included; the file is then
     /// removed.
     pub(crate) fn push(&mut self, x: T) -> Result<()> {
+        if let Some(m) = &mut self.mem {
+            if m.cur.len() == m.cur.capacity() {
+                if !m.cur.is_empty() {
+                    let full = std::mem::take(&mut m.cur).into_boxed_slice();
+                    m.blocks.push(full);
+                }
+                if !Self::take_block(m) {
+                    self.spill_mem()?;
+                    return self.push(x);
+                }
+            }
+            m.cur.push(x);
+            self.len += 1;
+            return Ok(());
+        }
         if self.w.is_none() {
             let file = self
                 .dir_file
@@ -618,10 +810,29 @@ impl<T: Elem> ArrayWriter<T> {
     /// # Errors
     ///
     /// As [`ArrayWriter::push`].
-    pub(crate) fn finish(self) -> Result<BlockArray<T>> {
-        let file = match self.w {
+    pub(crate) fn finish(mut self) -> Result<BlockArray<T>> {
+        let resident = match self.mem.take() {
+            Some(InMemory {
+                mut blocks,
+                cur,
+                taken: Some(taken),
+                ..
+            }) => {
+                if !cur.is_empty() {
+                    blocks.push(cur.into_boxed_slice());
+                }
+                Some(Resident {
+                    blocks: blocks.into_boxed_slice(),
+                    _mem: taken,
+                })
+            }
+            // No element.
+            _ => None,
+        };
+        let file = match self.w.take() {
             Some(w) => Some(w.finish()?.0),
-            // No element: the empty file is removed with `dir_file`.
+            // No element, or held in memory: the empty file is removed
+            // with `dir_file`.
             None => None,
         };
         Ok(BlockArray {
@@ -631,6 +842,7 @@ impl<T: Elem> ArrayWriter<T> {
             cache: None,
             full: None,
             overflow: None,
+            resident,
             _t: PhantomData,
         })
     }

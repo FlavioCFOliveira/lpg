@@ -1079,8 +1079,22 @@ pub(crate) fn invoke(
 ) -> Result<Rows, Error> {
     let g = cx.st.graphs[cx.graph];
     let mut mem = Mem::new(cx.tx, cx.st);
-    let p = project(e, mode, &mut mem, &g, args)?;
-    let (out, computed) = compute(&p, &mut mem)?;
+    let attempt = |mem: &mut Mem<'_>| -> Result<_, Error> {
+        let p = project(e, mode, mem, &g, args)?;
+        let r = compute(&p, mem)?;
+        Ok((p, r))
+    };
+    let (p, (out, computed)) = match attempt(&mut mem) {
+        // A run that held memory of the free part of the cap (its arrays,
+        // caches or sorts; rmp #240 round 2) and then found too little for
+        // the rest of its build or its computation runs again on disk, as
+        // it ran before: memory held in arrays cannot be given back.
+        Err(err) if matches!(err.code(), "51N72" | "51N73") && mem.took_free() => {
+            mem.no_free();
+            attempt(&mut mem)?
+        }
+        r => r?,
+    };
     let Projected {
         cfg,
         graph,

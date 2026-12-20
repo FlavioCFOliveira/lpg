@@ -769,7 +769,7 @@ lpg_test! {
         let mut want = input.clone();
         want.sort();
         for (memory, spilled, past_fan_in) in
-            [(8 << 20, false, false), (1 << 20, true, false), (MIN_MEMORY, true, true)]
+            [(12 << 20, false, false), (1 << 20, true, false), (MIN_MEMORY, true, true)]
         {
             let (out, runs) = sort_all(&dir, &e, &input, memory, 1);
             assert_eq!(runs > 0, spilled, "memory {memory}: {runs} runs");
@@ -809,6 +809,86 @@ lpg_test! {
             let (out, runs) = sort_all(&dir, &e, &input, MIN_MEMORY, workers);
             assert!(runs > MAX_FAN_IN, "workers {workers}: {runs} runs");
             assert!(out == want, "workers {workers}");
+        }
+    }
+}
+
+lpg_test! {
+    /// rmp #241 round 2 (A3): a statement's sort told its input
+    /// ([`Sorter::expect`]) sizes its buffers once, from what its budget
+    /// grants: one growth, no run, the records in order; with a budget
+    /// that grants less, its first sizing halves until the budget grants
+    /// it, and the sort spills with the same output.
+    fn a_declared_input_sizes_the_buffers_once(ctx) {
+        let dir = ctx.temp_dir().to_path_buf();
+        let e = engine(dir.as_path(), crate::test_support::no_flush());
+        let input = records(20_000, ctx.rng().random());
+        let bytes: u64 = input.iter().map(|(k, v)| (HEAD + k.len() + v.len()) as u64).sum();
+        let mut want = input.clone();
+        want.sort();
+        for quota in [64u64 << 20, 1 << 20] {
+            let mut b = Counted { quota, granted: 0 };
+            let mut sorter = e.op_sorter();
+            sorter.expect(input.len() as u64, bytes);
+            let mut growths = 0;
+            let mut last = 0;
+            for (k, v) in &input {
+                sorter.push_in(k, v, &mut b).unwrap();
+                if sorter.granted() != last {
+                    growths += 1;
+                    last = sorter.granted();
+                }
+            }
+            assert!(sorter.granted() <= quota);
+            if quota == 64 << 20 {
+                assert_eq!(growths, 1, "sized once");
+                assert_eq!(sorter.runs(), 0, "no run");
+                assert!(sorter.allocated() as u64 <= sorter.granted());
+            } else {
+                assert!(sorter.runs() > 0, "spilled at the smaller grant");
+            }
+            let got = drain_all(sorter.finish_in(&mut b).unwrap());
+            assert!(got == want, "quota {quota}");
+        }
+    }
+}
+
+lpg_test! {
+    /// rmp #241 round 2 (A1): a sort merged ahead within a task budget
+    /// whose tokens are all held by others merges on its reader instead,
+    /// with the same records; with tokens free its tasks never exceed the
+    /// budget.
+    fn merging_ahead_within_a_full_budget_runs_on_the_reader(ctx) {
+        let dir = ctx.temp_dir().to_path_buf();
+        let e = engine(dir.as_path(), crate::test_support::no_flush());
+        let input = records(20_000, ctx.rng().random());
+        let mut want = input.clone();
+        want.sort();
+        for held in [true, false] {
+            let tasks = crate::workers::Tasks::new(2);
+            let tokens: Vec<_> = if held {
+                (0..2).filter_map(|_| tasks.try_take()).collect()
+            } else {
+                Vec::new()
+            };
+            let tmp = tempfile::tempdir_in(dir.as_path()).unwrap();
+            let mut s =
+                Sorter::new(Arc::new(FsStorage), tmp.path(), "sort", e.pool(), MIN_MEMORY).unwrap();
+            s.set_tasks(tasks.clone());
+            for (k, v) in &input {
+                s.push(k, v).unwrap();
+            }
+            let Ok(mut p) = s.finish().unwrap().prefetch(&e, 4096, true, Some(&tasks)) else {
+                panic!("merged ahead");
+            };
+            let mut got = Vec::new();
+            while let Some((k, v)) = p.next_record().unwrap() {
+                got.push((k.to_vec(), v.to_vec()));
+            }
+            drop(p);
+            assert!(got == want, "tokens held: {held}");
+            assert!(tasks.peak() <= 2, "peak {}", tasks.peak());
+            drop(tokens);
         }
     }
 }
