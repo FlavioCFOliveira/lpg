@@ -3381,3 +3381,87 @@ fn loom_side_tree_replay_and_online_switch() {
         assert_eq!(d.index, want);
     });
 }
+
+/// rmp #243: the build's selective decode gives every kind of index and
+/// constraint the keys and the check outcome of the full decode, and
+/// rejects exactly the records the full decode rejects.
+mod selective {
+    use rand::RngExt;
+
+    use super::super::*;
+    use crate::storage::graph::encode_edge;
+    use crate::test_support::r#gen::values::random_value;
+    use crate::test_support::lpg_test;
+
+    lpg_test! {
+        fn the_selective_decode_gives_the_full_decodes_keys_and_checks(ctx) {
+            let mut rng = ctx.stream("defs");
+            let mut compared = 0;
+            for _ in 0..4_000 {
+                let entity = if rng.random_bool(0.5) { Entity::Node } else { Entity::Edge };
+                let props: Vec<(u64, Value)> = (0..rng.random_range(0..6))
+                    .map(|_| (rng.random_range(0..8), random_value(&mut rng, 0)))
+                    .collect();
+                let labels: Vec<u64> = (0..rng.random_range(0..3))
+                    .map(|_| rng.random_range(1..5))
+                    .collect();
+                let mut v = match entity {
+                    Entity::Node => {
+                        let mut b = Vec::new();
+                        if record::encode(&labels, &props, &mut b).is_err() {
+                            continue;
+                        }
+                        b
+                    }
+                    Entity::Edge => match encode_edge(1, 2, rng.random_range(1..5), &props) {
+                        Ok(b) => b,
+                        Err(_) => continue,
+                    },
+                };
+                if rng.random_bool(0.2) && !v.is_empty() {
+                    let at = rng.random_range(0..v.len());
+                    v[at] = rng.random();
+                }
+                let kind = match rng.random_range(0..7) {
+                    0 => SchemaKind::Lookup,
+                    1 => SchemaKind::Range,
+                    2 => SchemaKind::Point,
+                    3 => SchemaKind::Unique,
+                    4 => SchemaKind::Exists,
+                    5 => SchemaKind::NodeKey,
+                    _ => SchemaKind::Type(TypeSet(rng.random::<u32>() & TYPE_BITS)),
+                };
+                let def = SchemaDef {
+                    id: 9,
+                    graph: 1,
+                    kind,
+                    entity,
+                    token: rng.random_range(1..5),
+                    props: (0..rng.random_range(1..3))
+                        .map(|_| rng.random_range(0..8))
+                        .collect(),
+                    state: State::Online,
+                    tree: 0,
+                    side: 0,
+                    link: 0,
+                };
+                let full = decode_element(entity, &v);
+                let some = decode_element_for(&def, &v);
+                assert_eq!(full.is_some(), some.is_some(), "{v:?}");
+                let (Some(full), Some(some)) = (full, some) else {
+                    continue;
+                };
+                compared += 1;
+                assert_eq!(full.tokens, some.tokens);
+                assert_eq!(index_keys(&def, 7, &full), index_keys(&def, 7, &some));
+                if full.tokens.contains(&def.token) {
+                    assert_eq!(
+                        format!("{:?}", check_constraint(&def, &full)),
+                        format!("{:?}", check_constraint(&def, &some))
+                    );
+                }
+            }
+            assert!(compared > 1_000, "{compared}");
+        }
+    }
+}

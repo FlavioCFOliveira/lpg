@@ -152,13 +152,19 @@ fn consecutive_operators_read_each_record_once_per_row() {
 fn the_cache_is_bounded_and_charged() {
     use super::spill_tests::state;
     use super::{Cx, ElementCache, ElementRecord};
-    // Labels 8 + key 8 + value 24 + 16 + text: 56 bytes plus the text.
+    // Labels 8 + the encoded properties (header, key, length, text).
     let node = |text_len: usize| {
-        ElementRecord::Node((
-            vec![1],
-            vec![(7, Value::String("x".repeat(text_len).into()))],
-        ))
+        let mut v = Vec::new();
+        crate::types::record::encode(
+            &[1],
+            &[(7, Value::String("x".repeat(text_len).into()))],
+            &mut v,
+        )
+        .unwrap();
+        ElementRecord::Node(crate::storage::graph::NodeBytes::new(v).unwrap())
     };
+    // From 256 bytes of text on, the length takes 2 bytes.
+    let over = ElementCache::record_bytes(&node(256)) - 256;
     let slot = std::mem::size_of::<((bool, u64), (ElementRecord, u64))>() + 1;
     let key = std::mem::size_of::<(bool, u64)>();
     // The map's buckets: a power of two at a load of at most 7/8, so at
@@ -177,7 +183,7 @@ fn the_cache_is_bounded_and_charged() {
         st: &mut st,
     };
     let mut c = ElementCache::default();
-    let fits = ElementCache::MAX_RECORD_BYTES - 56;
+    let fits = ElementCache::MAX_RECORD_BYTES - over;
     c.insert(&mut cx, true, 1, node(fits)).unwrap();
     assert!(c.get(true, 1).is_some(), "a record of the bound is kept");
     c.insert(&mut cx, true, 2, node(fits + 1)).unwrap();
@@ -189,7 +195,7 @@ fn the_cache_is_bounded_and_charged() {
     assert_eq!(c.len(), ElementCache::SIZE);
     assert!(c.get(true, 10 + n - 1).is_some(), "the newest is kept");
     assert!(c.get(true, 10).is_none(), "the oldest is dropped");
-    let small = (56 + 8 + ElementCache::ENTRY_BYTES) as u64;
+    let small = (ElementCache::record_bytes(&node(8)) + ElementCache::ENTRY_BYTES) as u64;
     assert!(c.reserved() >= ElementCache::SIZE as u64 * small);
     drop(c);
     // A quota of 16 KiB: the cache keeps what fits and drops the rest.
@@ -201,4 +207,40 @@ fn the_cache_is_bounded_and_charged() {
     assert!(c.reserved() <= 16 << 10, "{}", c.reserved());
     assert!(c.len() >= 10, "{} records kept", c.len());
     assert!(c.get(false, 99).is_some() && c.get(false, 0).is_none());
+}
+
+/// rmp #243: a node record whose property bytes are malformed (a string
+/// that is not UTF-8) fails, as corruption, a read statement whose label
+/// test rejects the node and reads none of its properties, as it did when
+/// a label test decoded the whole record; a statement that writes (no
+/// cache) fails the same way.
+#[test]
+fn a_malformed_property_fails_a_label_test_that_rejects_the_node() {
+    use super::tests::support::rows_in;
+    use crate::catalog::DEFAULT_GRAPH_ID;
+    use crate::storage::graph::element_key;
+    let (_d, e) = db();
+    rows(&e, "INSERT (:S)-[:T]->(:A {p: 'x'})");
+    let Value::Node(id) = rows(&e, "MATCH (n:A) RETURN n")[0][0] else {
+        panic!("a node");
+    };
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+    let mut v = tx.get(g.nodes, &element_key(id)).unwrap().unwrap();
+    assert_eq!(v.last(), Some(&b'x'));
+    *v.last_mut().unwrap() = 0xFF;
+    assert!(crate::types::record::decode(&v).is_none());
+    tx.put(g.nodes, &element_key(id), &v).unwrap();
+    tx.commit().unwrap();
+    for text in [
+        "MATCH (:S)-[:T]->(m:!A) RETURN count(*) AS c",
+        "MATCH (:S)-[:T]->(m:!A) INSERT (:Z) RETURN count(*) AS c",
+    ] {
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let err = rows_in(&mut tx, text, &Params::new()).expect_err(text);
+        assert!(
+            err.to_string().contains("malformed node record"),
+            "{text}: {err}"
+        );
+    }
 }

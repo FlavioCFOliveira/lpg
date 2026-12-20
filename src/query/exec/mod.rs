@@ -288,7 +288,7 @@ pub(crate) struct State {
 /// the statement.
 #[derive(Debug)]
 enum ElementRecord {
-    Node(crate::storage::graph::NodeRecord),
+    Node(crate::storage::graph::NodeBytes),
     Edge(crate::storage::graph::EdgeRecord),
     Missing,
 }
@@ -383,7 +383,9 @@ impl ElementCache {
     /// documentation of [`ElementCache`]).
     pub(crate) const SIZE: usize = 4 * BATCH;
 
-    /// The largest record kept, in the bytes [`value_bytes`] counts.
+    /// The largest record kept, in the bytes [`ElementCache::record_bytes`]
+    /// counts: a node's labels and encoded properties, an edge's decoded
+    /// values.
     pub(crate) const MAX_RECORD_BYTES: usize = 4 << 10;
 
     /// The bytes charged for one entry besides its record: its share of
@@ -396,7 +398,7 @@ impl ElementCache {
     fn record_bytes(rec: &ElementRecord) -> usize {
         let props = |p: &[(u64, Value)]| p.iter().map(|(_, v)| 8 + value_bytes(v)).sum::<usize>();
         match rec {
-            ElementRecord::Node((labels, p)) => 8 * labels.len() + props(p),
+            ElementRecord::Node(n) => 8 * n.labels.len() + n.props_len(),
             ElementRecord::Edge(e) => 24 + props(&e.props),
             ElementRecord::Missing => 0,
         }
@@ -868,19 +870,21 @@ impl Env for Cx<'_> {
         // An element no graph of the statement holds: 22G11 if this
         // transaction deleted it, else its properties read as NULL.
         let v = self.with_record(element, |r| match r {
-            ElementRecord::Node((_, props)) => Some(find(props)),
-            ElementRecord::Edge(e) => Some(find(&e.props)),
+            ElementRecord::Node(n) => Some(n.property(key).ok_or(())),
+            ElementRecord::Edge(e) => Some(Ok(find(&e.props))),
             ElementRecord::Missing => None,
         })?;
         match v {
-            Some(v) => Ok(v),
+            Some(Ok(v)) => Ok(v),
+            // Bytes checked when the record was read: never reached.
+            Some(Err(())) => Err(StorageError::Corruption("malformed node record".into()).into()),
             None => self.referent(element).map(|()| Value::Null),
         }
     }
 
     fn tokens(&mut self, element: &Value) -> Result<Vec<u64>, Error> {
         let t = self.with_record(element, |r| match r {
-            ElementRecord::Node((labels, _)) => Some(labels.clone()),
+            ElementRecord::Node(n) => Some(n.labels.clone()),
             ElementRecord::Edge(e) => Some(vec![e.ty]),
             ElementRecord::Missing => None,
         })?;
@@ -1035,7 +1039,7 @@ impl Cx<'_> {
         for i in 0..self.st.graphs.len() {
             let g = &self.st.graphs[i];
             if node {
-                if let Some(n) = self.tx.node(g, id)? {
+                if let Some(n) = self.tx.node_bytes(g, id)? {
                     rec = ElementRecord::Node(n);
                     break;
                 }
