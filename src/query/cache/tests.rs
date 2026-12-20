@@ -357,3 +357,33 @@ fn the_entries_hold_at_most_a_sixteenth_of_the_cap() {
     run(&e, &long, &Params::new());
     assert_eq!(counts(&sink).1, before.1 + 1, "too large to keep");
 }
+
+/// rmp #244: a reservation that frames alone cannot cover still gets the
+/// memory cached plans give back (`Pool::set_reclaim`), so the pool's
+/// fail-fast check refuses only what neither can cover; such a refusal
+/// drops no cached page.
+#[test]
+fn a_reservation_gets_the_memory_of_cached_plans_before_it_is_refused() {
+    use crate::storage::page::PAGE_BYTES;
+    let (_d, e, _) = db_with_cap(4 << 20);
+    for i in 0..30 {
+        run(&e, &format!("RETURN {i} AS x"), &Params::new());
+    }
+    let plans = e.core().plans.len();
+    assert!(plans > 1, "{plans}");
+    let pool = e.pool();
+    let at_floor = |used: u64| {
+        (e.accountant().cap() - used)
+            + pool.buffer_frames().saturating_sub(pool.floor_frames()) * PAGE_BYTES
+    };
+    // One byte more than the free bytes and the frames give.
+    let r = pool.reserve(at_floor(e.accountant().used()) + 1).unwrap();
+    assert!(e.core().plans.len() < plans);
+    drop(r);
+    // More than the whole cap: refused, every plan dropped as before, no
+    // frame given back.
+    let buffers = pool.buffer_frames();
+    assert!(pool.reserve(e.accountant().cap() + 1).is_err());
+    assert_eq!(e.core().plans.len(), 0);
+    assert_eq!(pool.buffer_frames(), buffers);
+}

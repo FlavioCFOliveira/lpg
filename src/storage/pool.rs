@@ -26,8 +26,10 @@
 //!   frames as the sweep does and frees each unpinned frame at usage 0,
 //!   after writing it if it is dirty with a durable page LSN. It works only
 //!   when the pool cannot grow, so it never drops cached pages while memory
-//!   is free. It wakes when a miss leaves the free list below its target
-//!   or finds it empty, and at least every [`CLEANER_PERIOD`]. A miss takes
+//!   is free. It wakes when a miss leaves the free list at or below half
+//!   its target or finds it empty, and at least every [`CLEANER_PERIOD`]
+//!   (rmp #244: a wake on every miss below the target cost more than the
+//!   round). A miss takes
 //!   a free frame first; the synchronous sweep stays the fallback, and a
 //!   sweep that finds no victim looks at the free list once more, since the
 //!   cleaner may have moved the last unpinned frames there meanwhile. Pattern: PostgreSQL's background writer, which cleans the
@@ -504,7 +506,8 @@ impl Drop for Ticket<'_> {
 /// A frame on the list has a buffer, no page and the pin count [`FREE`],
 /// which no compare-and-swap claims; it changes only under the list's
 /// mutex, so each free frame has exactly one taker. A taker that leaves
-/// the list below its target, or finds it empty, wakes the cleaner. The
+/// the list at or below half its target, or finds it empty, wakes the
+/// cleaner ([`Reserve::low`]). The
 /// wake is a flag under `state`'s mutex with a condition variable, so it
 /// is never lost; `pending` only spares the mutex while a wake is already
 /// on its way.
@@ -518,6 +521,11 @@ pub(crate) struct Reserve {
     pending: AtomicBool,
     state: Mutex<CleanerState>,
     cv: Condvar,
+    /// Tests only: wakes sent to the cleaner (not those a pending wake
+    /// absorbed). A plain `std` counter: the model checkers need not
+    /// explore it.
+    #[cfg(test)]
+    pub(crate) wakes: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Default)]
@@ -535,6 +543,8 @@ impl Reserve {
             pending: AtomicBool::new(false),
             state: Mutex::new(CleanerState::default()),
             cv: Condvar::new(),
+            #[cfg(test)]
+            wakes: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -562,21 +572,46 @@ impl Reserve {
     }
 
     /// Takes a free frame, pinned once by the caller; wakes the cleaner if
-    /// the list is left below its target or was empty.
+    /// the list was empty or is left at or below its low watermark, half
+    /// the last round's target ([`Reserve::low`]).
     fn take(&self, frames: &[Frame]) -> Option<u32> {
         let mut list = self.lock_list();
         let i = list.pop();
         if let Some(i) = i {
             frames[i as usize].pins.store(1, Ordering::Relaxed);
         }
-        // Against the highest target: the last round's may be stale, and
-        // a wake only costs a round that finds nothing to do.
-        let low = list.len() < self.max;
+        let low = self.low(list.len(), i.is_none());
         drop(list);
         if low {
             self.wake();
         }
         i
+    }
+
+    /// Whether a take that leaves `len` frames on the list, or found it
+    /// `empty`, wakes the cleaner: never when the highest target is 0;
+    /// always when the list was empty, since the last round's target may
+    /// be stale (a pool that grew since); else when `len` is at most half
+    /// the last round's target.
+    ///
+    /// PERF (rmp #244): a wake on every take below the target made the
+    /// cleaner refill one or two frames per round, and its futex wake and
+    /// sleep took 20.4 % of the samples of Portal BASE at cap 5 %, the
+    /// taker's `notify_one` 7.5 %. A low watermark below the refill target
+    /// is the hysteresis of Linux's `kswapd`, woken at the low watermark
+    /// and reclaiming up to the high one (`mm/vmscan.c`, studied only).
+    /// PostgreSQL's background writer is woken once per hibernation, by
+    /// the first buffer allocation after it (R-PG @ `71e406c`
+    /// `src/backend/storage/buffer/freelist.c:218-229, 364-370`,
+    /// `bgwprocno`). Half of the target is a ratio of the pool's own size
+    /// (an eighth of its buffers, at most [`RESERVE_FRAMES`]), not a
+    /// machine constant. A taker never waits for the cleaner: one that
+    /// finds the list empty sweeps itself, as before.
+    fn low(&self, len: usize, empty: bool) -> bool {
+        if len >= self.max {
+            return false;
+        }
+        empty || len <= self.target.load(Ordering::Relaxed) / 2
     }
 
     /// Wakes the cleaner for a round.
@@ -586,6 +621,9 @@ impl Reserve {
         if self.pending.swap(true, Ordering::AcqRel) {
             return;
         }
+        #[cfg(test)]
+        self.wakes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.lock_state().wake = true;
         self.cv.notify_one();
     }
@@ -1562,6 +1600,14 @@ impl Pool {
         self.reserve.len()
     }
 
+    /// Wakes sent to the cleaner so far (tests).
+    #[cfg(test)]
+    pub(crate) fn cleaner_wakes(&self) -> u64 {
+        self.reserve
+            .wakes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The cleaner's target for its free list, as its last round set it.
     #[cfg(test)]
     pub(crate) fn reserve_target(&self) -> usize {
@@ -1843,7 +1889,9 @@ impl Pool {
 
     /// Reserves `bytes` for another user of the memory cap (TS-08). When
     /// the accountant refuses, the pool frees frames, clean ones first, then
-    /// dirty ones whose page LSN is durable, down to its floor.
+    /// dirty ones whose page LSN is durable, down to its floor; then the
+    /// reclaim function frees what it can. A request that the free bytes
+    /// and the buffers above the floor cannot cover evicts no frame.
     ///
     /// # Errors
     ///
@@ -1859,10 +1907,30 @@ impl Pool {
             if let Some(r) = self.accountant.try_reserve(bytes) {
                 return Ok(r);
             }
-            if !self.shrink_one(true)? && !self.reclaim.get().is_some_and(|f| f()) {
+            // PERF (rmp #244): a request that the free bytes and every
+            // buffer above the floor cannot cover fails without evicting.
+            // Shrinking first emptied the pool of pages for a reservation
+            // that failed anyway: all 136 unused evictions of the reduced
+            // traversal benchmark. SQLite's page cache refuses a new page
+            // before it recycles one when the cache is nearly full
+            // (R-SQLITE @ `1e167bc` `src/pcache1.c:913-923`, step 3 before
+            // step 4). The reclaim, which drops no page, still runs first,
+            // since what it frees is unknown here.
+            let shrunk = self.could_fit(bytes) && self.shrink_one(true)?;
+            if !shrunk && !self.reclaim.get().is_some_and(|f| f()) {
                 return Err(Error::MemoryLimit { requested: bytes });
             }
         }
+    }
+
+    /// Whether `bytes` could fit in the cap if the pool gave back every
+    /// buffer above its floor: an upper bound of what [`Pool::shrink_one`]
+    /// can free, since pinned frames and a frame credit keep some. Bytes
+    /// other users release meanwhile are seen by the next call.
+    fn could_fit(&self, bytes: u64) -> bool {
+        let above_floor = self.lock_growth().buffers.saturating_sub(self.floor_frames);
+        let free = self.accountant.cap().saturating_sub(self.accountant.used());
+        free.saturating_add(above_floor.saturating_mul(PAGE_BYTES)) >= bytes
     }
 
     /// Sets the function [`Pool::reserve`] calls when no frame can be
