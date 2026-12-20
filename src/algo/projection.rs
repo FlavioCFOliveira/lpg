@@ -86,10 +86,12 @@
 //!   unique sequence number, position or side), and each sorted stream is
 //!   merged ahead of the step that reads it by a task, in two
 //!   batches its sort's workspace grants ([`crate::storage::sort::Records`]),
-//!   so the merge overlaps the step. Each part is bounded by the workers
-//!   on its own; parts overlap in time (a scan's tasks read ahead while
-//!   this thread sorts a full run in parts; a merge runs ahead of the step
-//!   that reads it). Where the memory refuses the buffers of that many
+//!   so the merge overlaps the step. Parts overlap in time (a scan's tasks
+//!   read ahead while this thread sorts a full run in parts; a merge runs
+//!   ahead of the step that reads it), but every spawn of the build takes
+//!   a token of one budget of `cap(readConcurrency)` tasks
+//!   ([`crate::workers::Tasks`]), so the build never runs more tasks at a
+//!   time (FR-ALG-008); a spawn without a token runs on this thread. Where the memory refuses the buffers of that many
 //!   workers, a scan halves its workers down to 2, then reads on this
 //!   thread, and a merge ahead is read directly (FR-ALG-008); a sort's
 //!   parts need no memory beyond its run. The arrays are written in the same
