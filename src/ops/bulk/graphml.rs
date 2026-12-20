@@ -79,7 +79,7 @@ use quick_xml::name::ResolveResult;
 use super::ExportSummary;
 use super::export::{Analysis, ContentsMap, EdgeOut, NodeOut, Rows, Seen};
 use super::files::{Reader, Writer, io_error};
-use super::model::{EdgeIn, Invalid, NodeIn, Pos, Sink, Source, lexical_error};
+use super::model::{EdgeIn, Invalid, NodeIn, Pos, Sink, Source, give, lexical_error};
 use crate::error::Error;
 use crate::storage::Storage;
 use crate::storage::btree::node::put_varint;
@@ -849,7 +849,7 @@ impl Source for Input<'_> {
             if el.edge {
                 Ok(())
             } else {
-                f(node_record(&name, keys, &el))
+                give(f, node_record(&name, keys, &el))
             }
         })
     }
@@ -859,7 +859,7 @@ impl Source for Input<'_> {
         let name = self.name.clone();
         parse_document(r, &mut |keys, el| {
             if el.edge {
-                f(edge_record(&name, keys, &el))
+                give(f, edge_record(&name, keys, &el))
             } else {
                 Ok(())
             }

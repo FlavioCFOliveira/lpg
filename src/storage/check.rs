@@ -199,6 +199,13 @@ struct Checker<'s, 'e> {
     /// Delete-stamped entries found, each with its garbage entry or a
     /// problem reported.
     stamped: u64,
+    /// Page buffers of visits that have ended, one per tree level at most
+    /// (rmp #221).
+    pages: Vec<Vec<u8>>,
+    /// The keys of the leaf being visited, one after the other, and the
+    /// end of each (rmp #221).
+    leaf_keys: Vec<u8>,
+    leaf_ends: Vec<usize>,
 }
 
 /// Per-level state of a tree walk: the last page seen and its right link.
@@ -398,14 +405,39 @@ impl Checker<'_, '_> {
         high: Option<&[u8]>,
         last: &mut LevelLast,
         stats: &mut TreeStats,
-        mut collect: Option<&mut Vec<(Vec<u8>, Vec<u8>)>>,
+        collect: Option<&mut Vec<(Vec<u8>, Vec<u8>)>>,
         from: &str,
     ) -> Result<()> {
         let id = tree.id();
         if !self.claim(p, Owner::Tree(id), from) || !self.load(p)? {
             return Ok(());
         }
-        let page = std::mem::replace(&mut self.buf, vec![0u8; PAGE_SIZE]);
+        // PERF: the loaded page is visited in its own buffer while the
+        // children load into a buffer of an ended visit, not a new zeroed
+        // page per visit (rmp #221 FINDING: 1.05 GB per check). `load`
+        // overwrites a buffer whole.
+        let spare = self.pages.pop().unwrap_or_else(|| vec![0u8; PAGE_SIZE]);
+        let page = std::mem::replace(&mut self.buf, spare);
+        let r = self.visit_page(&page, tree, p, level, low, high, last, stats, collect);
+        self.pages.push(page);
+        r
+    }
+
+    /// [`Checker::visit`] of page `p`, loaded into `page`.
+    #[allow(clippy::too_many_arguments)]
+    fn visit_page(
+        &mut self,
+        page: &[u8],
+        tree: Tree,
+        p: u64,
+        level: u32,
+        low: Option<&[u8]>,
+        high: Option<&[u8]>,
+        last: &mut LevelLast,
+        stats: &mut TreeStats,
+        mut collect: Option<&mut Vec<(Vec<u8>, Vec<u8>)>>,
+    ) -> Result<()> {
+        let id = tree.id();
         let here = format!("tree {id} page {p}");
         // Sibling link of the previous page at this level.
         if let Some((prev, right)) = last[level as usize]
@@ -415,8 +447,8 @@ impl Checker<'_, '_> {
                 "tree {id}: page {prev} links right to {right}, but the next page of level {level} is {p}"
             ));
         }
-        last[level as usize] = Some((p, node::right(&page)));
-        let kind = page::page_type(&page);
+        last[level as usize] = Some((p, node::right(page)));
+        let kind = page::page_type(page);
         let expected = if level == 0 {
             PageType::Leaf
         } else {
@@ -426,28 +458,31 @@ impl Checker<'_, '_> {
             self.problem(format!("{here}: type {kind:?}, expected {expected:?}"));
             return Ok(());
         }
-        if page::tree(&page) != id
-            || u32::from(node::level(&page)) != level
-            || node::is_deleted(&page)
+        if page::tree(page) != id || u32::from(node::level(page)) != level || node::is_deleted(page)
         {
             self.problem(format!(
                 "{here}: tree id {}, level {}, deleted {}; expected tree {id}, level {level}, live",
-                page::tree(&page),
-                node::level(&page),
-                node::is_deleted(&page)
+                page::tree(page),
+                node::level(page),
+                node::is_deleted(page)
             ));
             return Ok(());
         }
-        if node::body_start(&page).is_none() {
+        if node::body_start(page).is_none() {
             self.problem(format!("{here}: malformed high-key length"));
             return Ok(());
         }
-        if node::high_key(&page) != high {
+        if node::high_key(page) != high {
             self.problem(format!("{here}: high key differs from the parent's bound"));
         }
-        // Keys of the page, in stored order.
-        let mut keys: Vec<Vec<u8>> = Vec::new();
         if level == 0 {
+            // Keys of the leaf, in stored order, one after the other.
+            // PERF: in buffers kept by the checker, not a vector per key
+            // (rmp #221 FINDING: 9.6 M allocations per check).
+            let mut keys = std::mem::take(&mut self.leaf_keys);
+            let mut ends = std::mem::take(&mut self.leaf_ends);
+            keys.clear();
+            ends.clear();
             let mut chains = Vec::new();
             let mut collected = Vec::new();
             // Version entries (TS-06, TS-12): each has a delete stamp and
@@ -460,7 +495,7 @@ impl Checker<'_, '_> {
                 .filter(|g| g.id() != id && id != DIRECTORY.id());
             let check_versions = self.freed_below.is_none();
             let base = &mut self.base;
-            match node::leaf_entries(&page, |_, e| {
+            match node::leaf_entries(page, |_, e| {
                 if probe.is_some() && e.stamps.deleted != 0 {
                     deleted.push((e.stamps.deleted, e.key.to_vec()));
                 }
@@ -479,7 +514,8 @@ impl Checker<'_, '_> {
                     b.clear();
                     b.extend_from_slice(e.key);
                 }
-                keys.push(e.key.to_vec());
+                keys.extend_from_slice(e.key);
+                ends.push(keys.len());
                 match e.value {
                     Value::Overflow { len, first } => chains.push((len, first)),
                     Value::Inline(v) => {
@@ -497,7 +533,7 @@ impl Checker<'_, '_> {
                     stats.leaves += 1;
                     stats.entries += v.count() as u64;
                     stats.leaf_bytes += (node::BODY
-                        + node::high_key(&page).map_or(0, <[u8]>::len)
+                        + node::high_key(page).map_or(0, <[u8]>::len)
                         + v.used_bytes()) as u64;
                 }
             }
@@ -517,15 +553,23 @@ impl Checker<'_, '_> {
             if let Some(c) = collect.as_deref_mut() {
                 c.extend(collected);
             }
-            for (len, first) in chains {
-                self.check_overflow(id, len, first, &here)?;
-                stats.overflow += len.div_ceil(node::OVERFLOW_CAP as u64);
-            }
-            self.check_keys(&here, &keys, low, high);
-            return Ok(());
+            let r = (|| -> Result<()> {
+                for (len, first) in chains {
+                    self.check_overflow(id, len, first, &here)?;
+                    stats.overflow += len.div_ceil(node::OVERFLOW_CAP as u64);
+                }
+                let key = |i: usize| &keys[if i == 0 { 0 } else { ends[i - 1] }..ends[i]];
+                self.check_keys(&here, ends.len(), key, low, high);
+                Ok(())
+            })();
+            self.leaf_keys = keys;
+            self.leaf_ends = ends;
+            return r;
         }
-        let mut children = vec![node::leftmost(&page)];
-        if let Err(e) = node::inner_entries(&page, |k, c| {
+        // Keys of the page, in stored order.
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        let mut children = vec![node::leftmost(page)];
+        if let Err(e) = node::inner_entries(page, |k, c| {
             keys.push(k.to_vec());
             children.push(c);
         }) {
@@ -533,7 +577,7 @@ impl Checker<'_, '_> {
             return Ok(());
         }
         stats.inner += 1;
-        self.check_keys(&here, &keys, low, high);
+        self.check_keys(&here, keys.len(), |i| keys[i].as_slice(), low, high);
         for (i, &c) in children.iter().enumerate() {
             let lo = if i == 0 {
                 low
@@ -561,26 +605,28 @@ impl Checker<'_, '_> {
         Ok(())
     }
 
-    /// Keys strictly ascending, within `[low, high)`.
-    fn check_keys(
+    /// Keys strictly ascending, within `[low, high)`: the `n` keys
+    /// `key(0) .. key(n - 1)`.
+    fn check_keys<'k>(
         &mut self,
         here: &str,
-        keys: &[Vec<u8>],
+        n: usize,
+        key: impl Fn(usize) -> &'k [u8],
         low: Option<&[u8]>,
         high: Option<&[u8]>,
     ) {
-        for (i, w) in keys.windows(2).enumerate() {
-            if w[0] >= w[1] {
+        for i in 0..n.saturating_sub(1) {
+            if key(i) >= key(i + 1) {
                 self.problem(format!("{here}: keys {i} and {} out of order", i + 1));
             }
         }
-        if let (Some(lo), Some(first)) = (low, keys.first())
-            && first.as_slice() < lo
+        if let (Some(lo), true) = (low, n > 0)
+            && key(0) < lo
         {
             self.problem(format!("{here}: first key below the parent's separator"));
         }
-        if let (Some(hi), Some(last)) = (high, keys.last())
-            && last.as_slice() >= hi
+        if let (Some(hi), true) = (high, n > 0)
+            && key(n - 1) >= hi
         {
             self.problem(format!("{here}: last key at or above the high key"));
         }
@@ -696,6 +742,9 @@ impl Store<'_> {
             bad_checksum: false,
             buf: vec![0u8; PAGE_SIZE],
             base: None,
+            pages: Vec::new(),
+            leaf_keys: Vec::new(),
+            leaf_ends: Vec::new(),
             garbage: self.trees.garbage(),
             freed_below: None,
             stamped: 0,

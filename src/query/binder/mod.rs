@@ -321,8 +321,10 @@ impl<'a> Binder<'a> {
             };
             return Err(self.locate(unsupported(code), *span));
         }
-        if let Some(Spanned(_, span)) = p.next_statements.first() {
-            return Err(self.locate(unsupported("GQ20"), *span));
+        if !p.next_statements.is_empty() {
+            // A statement block with `NEXT` (GQ20, rmp #203): one query.
+            self.bind_block(p, false)?;
+            return Ok(Body::Query(self.finish()));
         }
         let Spanned(st, span) = &p.statement;
         self.at(*span, |b| b.bind_statement(st))

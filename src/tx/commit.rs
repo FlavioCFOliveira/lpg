@@ -528,6 +528,11 @@ impl Engine {
                     prepare(core, store, tx, ts, Derived::default())?
                 }
             };
+            // Under the latch, before the batch applies and `ts` is
+            // published: the plan cache's catalog version (rmp #220).
+            if prepared.effects.writes_catalog() {
+                core.catalog.note_change(ts);
+            }
             // TS-16 Batch: the derived entries join the batch, so their bytes
             // are reserved now, as a write-set entry's are when it is added,
             // and released when step 6 ends.
@@ -747,6 +752,9 @@ impl Engine {
         );
         prepare_into(core, &store, tx, ts, &mut d)?;
         let effects = Effects::of(core, tx, &d.stats)?;
+        if effects.writes_catalog() {
+            core.catalog.note_change(ts);
+        }
         let mut ranges = d
             .spill
             .as_ref()

@@ -591,3 +591,56 @@ lpg_test! {
         }
     }
 }
+
+/// rmp #216: a sort of unique keys returns the same records in the same
+/// order on 1, 3 and 8 workers, spilled (runs sorted in parts and
+/// written in key ranges, one file each) or in
+/// memory (the parts merged as it is read), read directly or merged ahead
+/// on a thread of its own ([`Records`]), whose `current` returns the
+/// record read last; the merge-ahead reservation is released at the end.
+#[test]
+fn workers_and_merging_ahead_do_not_change_a_sort_of_unique_keys() {
+    let dir = test_dirs().remove(0);
+    let e = engine(dir.path(), Arc::new(FsStorage));
+    let input = records(20_000, 216);
+    let mut want = input.clone();
+    want.sort();
+    let base = e.accountant().used();
+    for memory in [MIN_MEMORY, 512 << 10, 8 << 20] {
+        for workers in [1, 3, 8] {
+            for ahead in [false, true] {
+                let tmp = tempfile::tempdir_in(dir.path()).unwrap();
+                let mut s =
+                    Sorter::new(Arc::new(FsStorage), tmp.path(), "sort", e.pool(), memory).unwrap();
+                s.set_workers(workers);
+                for (k, v) in &input {
+                    s.push(k, v).unwrap();
+                }
+                assert_eq!(s.runs() > 0, memory < 8 << 20);
+                // A spilled run of a sort with workers is written in key
+                // ranges, one file each (rmp #216, #219).
+                assert_eq!(
+                    s.run_files() > s.runs(),
+                    workers > 1 && memory < 8 << 20,
+                    "memory {memory}, workers {workers}: {} files, {} runs",
+                    s.run_files(),
+                    s.runs()
+                );
+                let mut r = Records::new(s.finish().unwrap(), &e, ahead, 4096);
+                assert_eq!(matches!(r, Records::Ahead(_)), ahead);
+                let mut got = Vec::new();
+                while let Some((k, v)) = r.next_record().unwrap() {
+                    got.push((k.to_vec(), v.to_vec()));
+                    let (ck, cv) = r.current().unwrap().expect("the record read last");
+                    assert_eq!(got.last(), Some(&(ck.to_vec(), cv.to_vec())));
+                }
+                assert!(
+                    got == want,
+                    "memory {memory}, workers {workers}, ahead {ahead}"
+                );
+                drop(r);
+                assert_eq!(e.accountant().used(), base);
+            }
+        }
+    }
+}

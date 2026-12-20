@@ -1,0 +1,96 @@
+[package]
+name = "lpg-bench"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+description = "The lpg benchmark framework: .alg task benchmarks with resource probes (TS-30 Benchmark framework)"
+
+# Measurement crates are dependencies of lpg-bench only, never of lpg
+# (TS-30 Benchmark framework, Place). Each is chosen by reference study and
+# recorded as a DECISION on its rmp task (#115, #116).
+[dependencies]
+lpg = { path = "../..", features = ["bench"] }
+# The same versions and features as lpg's own dependency set.
+rand = { version = "0.10.3", features = ["chacha"] }
+serde_json = "1.0.154"
+# Typed reading of the JSON Lines export for the graph digest (rmp #217):
+# `serde` visitors, no derive; already in the dependency set through
+# `serde_json`, at lpg's version and features.
+serde = { version = "1.0.229", default-features = false, features = ["std"] }
+csv = "1.4.0"
+# The reference date values of the SNB micro-workloads (rmp #122), made
+# independently of lpg's parser; the same version and features as lpg's.
+jiff = { version = "0.2.38", default-features = false, features = ["std"] }
+tokio = { version = "1.53.2", default-features = false, features = ["rt", "rt-multi-thread", "time"] }
+# CLOCK_MONOTONIC as raw nanoseconds (elapsed time and task marks),
+# CPU affinity, and the signal that stops a sampler.
+# `fs`: posix_fadvise(POSIX_FADV_DONTNEED) of the option `cold` and
+# statvfs for the space printed by `compare` (rmp #121).
+rustix = { version = "1.1.5", features = ["time", "thread", "process", "fs"] }
+# getrusage(RUSAGE_SELF): rustix 1.1 has no getrusage (rmp #115 DECISION).
+nix = { version = "0.31.4", default-features = false, features = ["resource"] }
+# Process-wide counting global allocator: allocation count, bytes, live
+# bytes and a peak per measurement window (rmp #115 DECISION).
+mod-alloc = { version = "1.1.0", default-features = false, features = ["counters"] }
+# Hardware counters over perf_event_open, one counter per event with
+# `inherit` (rmp #115 DECISION).
+perf-event2 = "0.7.4"
+# Latency distributions at 3 significant digits (rmp #116 DECISION).
+hdrhistogram = { version = "7.6.0", default-features = false }
+# erf for luceneutil's p = 1 - erf(t / sqrt 2): `f64::erf` is unstable
+# (`float_erf`) up to rustc 1.100; libm is rust-lang's pure-Rust port of
+# musl/FreeBSD msun, no dependencies (rmp #121 DECISION).
+libm = "0.2.16"
+# Demangles the Rust symbols of heaptrack recordings (v0 and legacy
+# mangling), so that allocation sites are named and the allocator frames
+# skipped (rmp #193 FINDING): rust-lang's demangler, the one `backtrace`
+# and `addr2line` use; no dependencies.
+rustc-demangle = "0.1.28"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# Standalone: never a member of the lpg workspace. The vendored mod-alloc
+# is a patched dependency, not a member (its lints are not lpg-bench's).
+[workspace]
+exclude = ["vendor/mod-alloc"]
+
+# lpg's `lab` profile (lpg `Cargo.toml`), which `lpg-bench compare` builds
+# each competitor with (TS-30 Statistics, Builds). Profiles of a path
+# dependency are ignored, so this workspace declares it too.
+[profile.lab]
+inherits = "release"
+debug = true
+
+# Framework tests drive lpg through 10^5-element graphs (rmp #119, #120,
+# #192, #193): every dependency (lpg, serde_json, ...) is optimised in the
+# dev and test profiles of this workspace, which cuts those tests' run
+# time (measured in the rmp #119 TEST comment); lpg-bench and its tests
+# stay unoptimised for debugging.
+[profile.dev.package."*"]
+opt-level = 2
+
+# mod-alloc is built optimised in every profile: unoptimised, its
+# allocation hook took about 31 % of the CPU samples of an
+# allocation-heavy task (rmp #124 FINDING 1780) and cost about 147 ns per
+# allocation + free against about 5 ns optimised (rmp #122 DECISION). The
+# vendored copy keeps the probe allocation that finds the installed
+# allocator, which LLVM removed from an optimised build of the published
+# crate (`vendor/mod-alloc/VENDORED.md`).
+[profile.dev.package.mod-alloc]
+opt-level = 3
+
+[profile.release.package.mod-alloc]
+opt-level = 3
+
+[profile.lab.package.mod-alloc]
+opt-level = 3
+
+# mod-alloc 1.1.0 with three patches (`vendor/mod-alloc/VENDORED.md`): the
+# probe allocation survives optimisation, counting can be turned off
+# (`alloc.count=false`, and the calibration of the counting overhead), and
+# live bytes are counted per thread stripe (rmp #217).
+[patch.crates-io]
+mod-alloc = { path = "vendor/mod-alloc" }

@@ -184,7 +184,7 @@ pub(crate) enum Expr {
     Neg(Box<Expr>),
     /// Unary plus: the operand, which must be a number or a duration.
     Pos(Box<Expr>),
-    /// `||` of character strings.
+    /// `||` of character strings or of lists.
     Concat(Box<Expr>, Box<Expr>),
     /// A function of the function table.
     Call(Func, Vec<Expr>),
@@ -198,6 +198,9 @@ pub(crate) enum Expr {
     Record(Vec<(Arc<str>, Expr)>),
     /// `EXISTS` subquery `i` of the statement.
     Exists(usize),
+    /// Value query expression `VALUE { … }` (GQ18): subquery `i` of the
+    /// statement, whose one result column is slot `.1` of its rows.
+    ValueQuery(usize, Slot),
     /// `SESSION_USER` (ID061: the session's principal, a `STRING`).
     SessionUser,
 }
@@ -224,6 +227,14 @@ pub(crate) trait Env {
     ///
     /// The subquery's errors.
     fn exists(&mut self, sub: usize, row: &[Value]) -> Result<bool, Error>;
+    /// The value of value query subquery `sub` for `row`: slot `column`
+    /// of its one row, NULL if it has no row.
+    ///
+    /// # Errors
+    ///
+    /// 22000 if the subquery has more than one row; the subquery's
+    /// errors.
+    fn value_query(&mut self, sub: usize, column: Slot, row: &[Value]) -> Result<Value, Error>;
     /// The statement's clock: the instant every current-time function of
     /// one statement reads.
     fn now(&self) -> jiff::Timestamp;
@@ -231,6 +242,16 @@ pub(crate) trait Env {
     fn principal(&self) -> &str;
     /// The token of `name` of `kind`, if the token table holds it.
     fn token(&self, kind: TokenKind, name: &str) -> Option<u64>;
+    /// The source and target nodes of the edge `edge`; `None` when no
+    /// graph of the statement holds it (rmp #201: `PATH [ … ]`).
+    ///
+    /// # Errors
+    ///
+    /// Storage errors; an environment without a graph has none to read.
+    fn endpoints(&mut self, edge: &Value) -> Result<Option<(u64, u64)>, Error> {
+        let _ = edge;
+        Err(internal("an edge read without a graph"))
+    }
 }
 
 /// An environment without graph, parameters or subqueries: evaluation of
@@ -250,6 +271,9 @@ impl Env for NoEnv {
         Err(internal("a label read without a graph"))
     }
     fn exists(&mut self, _: usize, _: &[Value]) -> Result<bool, Error> {
+        Err(internal("a subquery without a graph"))
+    }
+    fn value_query(&mut self, _: usize, _: Slot, _: &[Value]) -> Result<Value, Error> {
         Err(internal("a subquery without a graph"))
     }
     fn now(&self) -> jiff::Timestamp {
@@ -402,13 +426,20 @@ pub(crate) fn equals(a: &Value, b: &Value) -> Option<bool> {
     }
 }
 
-/// Whether a value holds a NULL anywhere.
-fn holds_null(v: &Value) -> bool {
-    match v {
-        Value::Null => true,
-        Value::List(l) => l.iter().any(holds_null),
-        _ => false,
+/// The order of two lists for `<`, `<=`, `>`, `>=`: element by element,
+/// the first pair that is not equal decides, and a proper prefix is less
+/// (Neo4j's list comparison; openCypher TCK @ `677cbaf`
+/// `Comparison2.feature` [4]: `[1, null] >= [1]` is TRUE, `[1, 2] >= [3,
+/// null]` FALSE, `[1, 2] >= [1, null]` NULL). A deciding pair that is
+/// UNKNOWN or unordered makes the comparison so.
+fn list_order(a: &[Value], b: &[Value]) -> Option<Option<Ordering>> {
+    for (x, y) in a.iter().zip(b) {
+        match order(x, y)? {
+            Some(Ordering::Equal) => {}
+            decided => return Some(decided),
+        }
     }
+    Some(Some(a.len().cmp(&b.len())))
 }
 
 /// The order of `a` and `b` for `<`, `<=`, `>`, `>=`: `None` for UNKNOWN.
@@ -432,7 +463,10 @@ fn order(a: &Value, b: &Value) -> Option<Option<Ordering>> {
             | Group::ZonedTime
             | Group::ZonedDateTime
             | Group::Duration => Some(Some(total_cmp(a, b))),
-            Group::List if !holds_null(a) && !holds_null(b) => Some(Some(total_cmp(a, b))),
+            Group::List => match (a, b) {
+                (Value::List(x), Value::List(y)) => list_order(x, y),
+                _ => None,
+            },
             _ => None,
         },
     }
@@ -556,14 +590,27 @@ pub(crate) fn negate_d2s(d: DayToSecond) -> Result<DayToSecond, Error> {
 }
 
 /// `a || b` of character strings (IW017; IL009: longer than 2³² − 1 bytes
-/// raises 22001).
+/// raises 22001), or of lists (GV50, rmp #202: the left list's elements,
+/// then the right's; more than 2³² − 1 elements, the cardinality bound of
+/// IL013, raises 22G0B).
 ///
 /// # Errors
 ///
-/// As above; 22G03 for operands that are not character strings.
+/// As above; 22G03 for operands that are not both character strings or
+/// both lists.
 pub(crate) fn concat(a: &Value, b: &Value) -> Result<Value, Error> {
     match (a, b) {
         (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+        (Value::List(x), Value::List(y)) => {
+            if x.len() + y.len() > u32::MAX as usize {
+                return Err(Error::new(
+                    codes::C22G0B,
+                    "list data, right truncation: a concatenation of more than 4 294 967 295 elements",
+                ));
+            }
+            Ok(Value::List(x.iter().chain(y.iter()).cloned().collect()))
+        }
+        (Value::Path(x), Value::Path(y)) => functions::path::concat(x, y),
         (Value::String(x), Value::String(y)) => {
             if x.len() + y.len() > u32::MAX as usize {
                 return Err(Error::new(
@@ -605,6 +652,10 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
                     .iter()
                     .find(|(n, _)| **n == *key.name)
                     .map_or(Value::Null, |(_, v)| v.clone()));
+            }
+            // A component of a temporal value (rmp #205).
+            if let Some(c) = functions::component(&el, &key.name) {
+                return c;
             }
             match (&el, key.resolve(env)) {
                 (Value::Null, _) => Value::Null,
@@ -697,6 +748,10 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
             for a in args {
                 vals.push(eval(a, row, env)?);
             }
+            if *f == Func::PathValue {
+                // Its edges' endpoints are read from the graph.
+                return functions::path::value(&vals, env);
+            }
             functions::call(*f, &vals, env.now())?
         }
         Expr::Case(whens, otherwise) => {
@@ -724,6 +779,7 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
             Value::Record(Arc::from(out))
         }
         Expr::Exists(i) => Value::Bool(env.exists(*i, row)?),
+        Expr::ValueQuery(i, column) => env.value_query(*i, *column, row)?,
         Expr::SessionUser => Value::string(env.principal()),
     })
 }
@@ -740,8 +796,12 @@ impl Expr {
     pub(crate) fn walk(&self, f: &mut dyn FnMut(&Expr)) {
         f(self);
         match self {
-            Expr::Lit(_) | Expr::Param(_) | Expr::Slot(_) | Expr::Exists(_) | Expr::SessionUser => {
-            }
+            Expr::Lit(_)
+            | Expr::Param(_)
+            | Expr::Slot(_)
+            | Expr::Exists(_)
+            | Expr::ValueQuery(..)
+            | Expr::SessionUser => {}
             Expr::Prop(x, _)
             | Expr::Labels(x, _)
             | Expr::Not(x)
@@ -783,10 +843,10 @@ impl Expr {
         out
     }
 
-    /// Whether the expression reads an `EXISTS` subquery.
+    /// Whether the expression reads an `EXISTS` or value query subquery.
     pub(crate) fn has_subquery(&self) -> bool {
         let mut found = false;
-        self.walk(&mut |e| found |= matches!(e, Expr::Exists(_)));
+        self.walk(&mut |e| found |= matches!(e, Expr::Exists(_) | Expr::ValueQuery(..)));
         found
     }
 
@@ -798,6 +858,7 @@ impl Expr {
             Expr::Param(_)
             | Expr::Slot(_)
             | Expr::Exists(_)
+            | Expr::ValueQuery(..)
             | Expr::SessionUser
             | Expr::Prop(..)
             | Expr::Labels(..) => constant = false,

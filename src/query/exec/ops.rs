@@ -31,7 +31,7 @@
 //! sorted mode built on the same sorter.
 
 use crate::obs::names::indexes;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 
 use super::profile::{Profiled, Profiler};
 use super::write;
@@ -40,49 +40,89 @@ use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::aggregate::{Accumulator, AggKind};
 use crate::query::expr::{Expr, Slot, condition, eval, is_true};
-use crate::query::plan::{Node, Op, Seek};
+use crate::query::plan::{BOTH, Node, Op, Seek};
 use crate::storage::error::Error as StorageError;
-use crate::storage::graph::{Adj, element_of};
+use crate::storage::graph::{Adj, IN, OUT, element_of};
 use crate::storage::sort::{Sorted, Sorter};
 use crate::types::record::{TooLarge, decode_row, decode_value, encode_row, encode_value};
 use crate::types::{Value, key};
 
 /// Rows produced and not yet returned; a call returns at most [`BATCH`].
+///
+/// PERF: the rows are kept one after the other in one vector, which
+/// becomes the returned batch, instead of one vector per row moved into
+/// the batch: an allocation per batch, not per row (rmp #221 FINDING:
+/// `Expand::next_batch` made 291 MB of allocations per SNB IC10), as
+/// DuckDB refills a chunk's vectors from their cache instead of
+/// allocating them per chunk (R-DUCKDB @ `7d751a9`
+/// `src/common/types/data_chunk.cpp:124-136` `DataChunk::Reset`; MIT,
+/// studied, nothing copied).
 #[derive(Debug, Default)]
 pub(super) struct Queue {
-    rows: VecDeque<Vec<Value>>,
+    data: Vec<Value>,
+    rows: usize,
+    /// The values of the last batch returned whole: the capacity of the
+    /// next one.
+    hint: usize,
 }
 
 impl Queue {
+    /// Room for the next batch when a whole batch was returned.
+    fn ready(&mut self) {
+        if self.data.capacity() == 0 {
+            self.data.reserve(self.hint);
+        }
+    }
+
     pub(super) fn push(&mut self, row: Vec<Value>) {
-        self.rows.push_back(row);
+        self.ready();
+        self.data.extend(row);
+        self.rows += 1;
+    }
+
+    /// Queues a copy of `row`.
+    pub(super) fn push_slice(&mut self, row: &[Value]) {
+        self.ready();
+        self.data.extend_from_slice(row);
+        self.rows += 1;
+    }
+
+    /// Queues a copy of `row` changed by `f`.
+    pub(super) fn push_with(&mut self, row: &[Value], f: impl FnOnce(&mut [Value])) {
+        self.ready();
+        let start = self.data.len();
+        self.data.extend_from_slice(row);
+        f(&mut self.data[start..]);
+        self.rows += 1;
     }
 
     pub(super) fn full(&self) -> bool {
-        self.rows.len() >= BATCH
+        self.rows >= BATCH
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.rows.is_empty()
+        self.rows == 0
     }
 
     /// A batch of up to [`BATCH`] queued rows, `None` if none is queued.
     pub(super) fn take(&mut self, width: usize) -> Option<Batch> {
-        if self.rows.is_empty() {
+        if self.rows == 0 {
             return None;
         }
-        let mut b = Batch::new(width);
-        while let Some(r) = self.rows.pop_front() {
-            b.push_owned(r);
-            if b.is_full() {
-                break;
-            }
-        }
-        Some(b)
+        let n = self.rows.min(BATCH);
+        let data = if n == self.rows {
+            self.hint = self.data.len();
+            std::mem::take(&mut self.data)
+        } else {
+            self.data.drain(..n * width).collect()
+        };
+        self.rows -= n;
+        Some(Batch::from_parts(width, n, data))
     }
 
     pub(super) fn clear(&mut self) {
-        self.rows.clear();
+        self.data.clear();
+        self.rows = 0;
     }
 }
 
@@ -167,12 +207,31 @@ pub(super) fn build(n: &Node, prof: &mut Option<Profiler>, asserting: bool) -> B
             node: 0,
             target: None,
             resume: None,
+            phase: OUT,
+            incoming: false,
             out: Queue::default(),
             done: false,
         }),
+        Op::Repeat(spec) => {
+            let input = child();
+            let fwd = child();
+            let bwd = child();
+            Box::new(super::path::Repeat::new(input, fwd, bwd, (**spec).clone()))
+        }
+        Op::Select {
+            selector,
+            ends,
+            path,
+        } => Box::new(super::path::Select::new(
+            child(),
+            selector.clone(),
+            *ends,
+            *path,
+        )),
         Op::Filter(e) => Box::new(Filter {
             child: child(),
             pred: e.clone(),
+            keep: Vec::new(),
         }),
         Op::Apply { optional, nulls } => {
             let left = child();
@@ -266,6 +325,11 @@ pub(super) fn build(n: &Node, prof: &mut Option<Profiler>, asserting: bool) -> B
         Op::Insert { graph, pattern } => write::insert(child(), *graph, pattern.clone()),
         Op::Set { graph, items } => write::set(child(), *graph, items.clone()),
         Op::Remove { graph, items } => write::remove(child(), *graph, items.clone()),
+        Op::Delete {
+            graph,
+            detach,
+            items,
+        } => write::delete(child(), *graph, *detach, items.clone()),
         Op::Catalog(ops) => write::catalog(ops.clone()),
         Op::ProcedureCall {
             routine,
@@ -325,7 +389,12 @@ impl Operator for Argument {
         }
         self.done = true;
         let mut b = Batch::new(cx.st.width);
-        b.push_owned(cx.st.argument());
+        // PERF: the argument row copied once into the batch, not cloned
+        // first (rmp #221).
+        match cx.st.args.last() {
+            Some(a) => b.push(a),
+            None => b.push_owned(vec![Value::Null; cx.st.width]),
+        }
         Ok(Some(b))
     }
 
@@ -464,63 +533,74 @@ impl Operator for Scan {
         };
         let g = cx.st.graphs[self.graph];
         let mut ids: Vec<u64> = Vec::new();
-        match &self.kind {
-            ScanKind::All => {
-                let lo = self.resume.take().unwrap_or_default();
-                let r = cx.tx.scan_chunk(g.nodes, &lo, None, BATCH, |k, _| {
-                    if let Some(id) = element_of(k) {
-                        ids.push(id);
-                    }
-                    true
-                })?;
-                self.done = r.is_none();
-                self.resume = r;
-            }
-            ScanKind::Index { index, lo, hi } => {
-                let from = self.resume.take().unwrap_or_else(|| lo.clone());
-                let (v, r) = cx.tx.index_scan_chunk(
-                    &g,
-                    *index,
-                    &from,
-                    hi.as_deref(),
-                    BATCH,
-                    &mut self.own,
-                )?;
-                ids = v;
-                self.done = r.is_none();
-                self.resume = r;
-            }
-            ScanKind::Seek { index, seek } => {
-                if let Seek::Point(e) = seek {
-                    if let Value::Point(p) = eval(e, &arg, cx)? {
-                        ids = cx.tx.index_within(&g, *index, &p, 0.0)?;
-                    }
-                    self.done = true;
-                } else {
-                    let range = match &self.range {
-                        Some(r) => Some(r.clone()),
-                        None => self.seek_range(seek, cx, &arg)?,
-                    };
-                    match range {
-                        None => self.done = true,
-                        Some((lo, hi)) => {
-                            let from = self.resume.take().unwrap_or_else(|| lo.clone());
-                            let (v, r) = cx.tx.index_scan_chunk(
-                                &g,
-                                *index,
-                                &from,
-                                hi.as_deref(),
-                                BATCH,
-                                &mut self.own,
-                            )?;
-                            ids = v;
-                            self.done = r.is_none();
-                            self.resume = r;
-                            self.range = Some((lo, hi));
+        // A chunk can hold no id and still not end the scan: its entries
+        // may all belong to elements this transaction deleted (rmp #214).
+        // Read on until a chunk yields ids or the scan is done.
+        loop {
+            match &self.kind {
+                ScanKind::All => {
+                    let lo = self.resume.take().unwrap_or_default();
+                    let r = cx.tx.scan_chunk(g.nodes, &lo, None, BATCH, |k, _| {
+                        if let Some(id) = element_of(k) {
+                            ids.push(id);
+                        }
+                        true
+                    })?;
+                    self.done = r.is_none();
+                    self.resume = r;
+                }
+                ScanKind::Index { index, lo, hi } => {
+                    let from = self.resume.take().unwrap_or_else(|| lo.clone());
+                    let (v, r) = cx.tx.index_scan_chunk(
+                        &g,
+                        *index,
+                        &from,
+                        hi.as_deref(),
+                        BATCH,
+                        &mut self.own,
+                    )?;
+                    ids = v;
+                    self.done = r.is_none();
+                    self.resume = r;
+                }
+                ScanKind::Seek { index, seek } => {
+                    if let Seek::Point(e) = seek {
+                        if let Value::Point(p) = eval(e, &arg, cx)? {
+                            ids = cx.tx.index_within(&g, *index, &p, 0.0)?;
+                        }
+                        self.done = true;
+                    } else {
+                        let range = match &self.range {
+                            Some(r) => Some(r.clone()),
+                            None => self.seek_range(seek, cx, &arg)?,
+                        };
+                        match range {
+                            None => self.done = true,
+                            Some((lo, hi)) => {
+                                let from = self.resume.take().unwrap_or_else(|| lo.clone());
+                                let (v, r) = cx.tx.index_scan_chunk(
+                                    &g,
+                                    *index,
+                                    &from,
+                                    hi.as_deref(),
+                                    BATCH,
+                                    &mut self.own,
+                                )?;
+                                ids = v;
+                                self.done = r.is_none();
+                                self.resume = r;
+                                self.range = Some((lo, hi));
+                            }
                         }
                     }
                 }
             }
+            if !ids.is_empty() || self.done {
+                break;
+            }
+            // An empty chunk returns no row to tick for; check the
+            // statement's status so a long run of them stays interruptible.
+            cx.st.tick()?;
         }
         if ids.is_empty() {
             return Ok(None);
@@ -533,9 +613,8 @@ impl Operator for Scan {
             row[self.slot] = Value::Node(id);
             b.push_owned(row);
         }
-        // A chunk merged with the transaction's own writes can hold more
-        // than a batch; the excess is rare and small, and is returned as
-        // one larger batch rather than lost.
+        // A chunk holds at most `BATCH` elements, own writes included
+        // (rmp #212), so the batch is never over its limit.
         Ok(Some(b))
     }
 
@@ -572,6 +651,11 @@ struct Expand {
     /// alone are read (rmp #144 typed, #154 untyped).
     target: Option<u64>,
     resume: Option<Vec<u8>>,
+    /// The direction being read: `dir`, or for [`BOTH`] (G043) first
+    /// [`OUT`], then [`IN`].
+    phase: u8,
+    /// [`BOTH`]: the current row's incoming entries are still to read.
+    incoming: bool,
     out: Queue,
     done: bool,
 }
@@ -586,21 +670,20 @@ impl Expand {
         let g = cx.st.graphs[self.graph];
         self.adj.clear();
         self.pos = 0;
+        let dir = if self.dir == BOTH {
+            self.phase
+        } else {
+            self.dir
+        };
         self.resume = match (self.ty, self.target) {
-            (Some(ty), Some(nbr)) => cx.tx.expand_into_chunk(
-                &g,
-                self.node,
-                self.dir,
-                ty,
-                nbr,
-                from,
-                BATCH,
-                &mut self.adj,
-            )?,
+            (Some(ty), Some(nbr)) => {
+                cx.tx
+                    .expand_into_chunk(&g, self.node, dir, ty, nbr, from, BATCH, &mut self.adj)?
+            }
             (None, Some(nbr)) => cx.tx.expand_into_any_type_chunk(
                 &g,
                 self.node,
-                self.dir,
+                dir,
                 nbr,
                 from,
                 BATCH,
@@ -608,7 +691,7 @@ impl Expand {
             )?,
             (_, None) => {
                 cx.tx
-                    .expand_chunk(&g, self.node, self.dir, self.ty, from, BATCH, &mut self.adj)?
+                    .expand_chunk(&g, self.node, dir, self.ty, from, BATCH, &mut self.adj)?
             }
         };
         Ok(())
@@ -624,10 +707,22 @@ impl Operator for Expand {
                 self.chunk(cx, Some(&from))?;
                 continue;
             }
+            if self.pos >= self.adj.len() && self.incoming {
+                // Either direction: the incoming entries after the
+                // outgoing ones.
+                self.incoming = false;
+                self.phase = IN;
+                self.chunk(cx, None)?;
+                continue;
+            }
             if self.pos < self.adj.len() {
                 let a = self.adj[self.pos];
                 self.pos += 1;
                 cx.st.tick()?;
+                if self.dir == BOTH && a.dir == IN && a.nbr == a.node {
+                    // A self-loop, already met as an outgoing entry.
+                    continue;
+                }
                 let input = self.input.as_ref().expect("an input row");
                 let row = input.row(self.row - 1);
                 if self.into && row[self.to] != Value::Node(a.nbr) {
@@ -636,10 +731,11 @@ impl Operator for Expand {
                 if self.bound_edge && row[self.edge] != Value::Edge(a.edge) {
                     continue;
                 }
-                let mut r = row.to_vec();
-                r[self.edge] = Value::Edge(a.edge);
-                r[self.to] = Value::Node(a.nbr);
-                self.out.push(r);
+                let (edge, to) = (self.edge, self.to);
+                self.out.push_with(row, |r| {
+                    r[edge] = Value::Edge(a.edge);
+                    r[to] = Value::Node(a.nbr);
+                });
                 continue;
             }
             let need = self.input.as_ref().is_none_or(|b| self.row >= b.len());
@@ -672,6 +768,8 @@ impl Operator for Expand {
             if let (Value::Node(id), Some(target)) = (from, target) {
                 self.node = id;
                 self.target = target;
+                self.phase = OUT;
+                self.incoming = self.dir == BOTH;
                 self.chunk(cx, None)?;
             }
         }
@@ -686,6 +784,8 @@ impl Operator for Expand {
         self.resume = None;
         self.target = None;
         self.pos = 0;
+        self.phase = OUT;
+        self.incoming = false;
         self.out.clear();
         self.done = false;
     }
@@ -695,6 +795,8 @@ impl Operator for Expand {
 struct Filter {
     child: Box<dyn Operator>,
     pred: Expr,
+    /// Whether each row of the current batch is kept.
+    keep: Vec<bool>,
 }
 
 impl Operator for Filter {
@@ -703,15 +805,20 @@ impl Operator for Filter {
             let Some(b) = self.child.next_batch(cx)? else {
                 return Ok(None);
             };
-            let mut out = Batch::new(b.width());
+            let mut b = b;
+            self.keep.clear();
             for row in b.rows() {
                 cx.st.tick()?;
-                if condition(&eval(&self.pred, row, cx)?)? {
-                    out.push(row);
-                }
+                self.keep.push(condition(&eval(&self.pred, row, cx)?)?);
             }
-            if !out.is_empty() {
-                return Ok(Some(out));
+            // PERF: the kept rows stay in the child's batch, moved up in
+            // place, instead of copied into a new one (rmp #221), as
+            // DuckDB's filter selects rows of its input chunk without a
+            // copy (R-DUCKDB @ `7d751a9`
+            // `src/execution/operator/filter/physical_filter.cpp:45-55`).
+            b.keep_rows(&self.keep);
+            if !b.is_empty() {
+                return Ok(Some(b));
             }
         }
     }
@@ -744,7 +851,7 @@ impl Operator for Apply {
                     Ok(Some(b)) => {
                         self.matched = true;
                         for row in b.rows() {
-                            self.out.push(row.to_vec());
+                            self.out.push_slice(row);
                         }
                     }
                     Ok(None) => {
@@ -1359,13 +1466,26 @@ impl Aggregate {
     /// Applies the inputs of a row record (after its key values: the first
     /// aggregate it feeds, then the inputs) to the aggregates without a
     /// distinct set, in their order.
-    fn apply_row(&self, accs: &mut [Accumulator], rest: &[u8]) -> Result<(), Error> {
+    /// `wg` is the workspace of the group's `COLLECT_LIST` elements (rmp
+    /// #202): each element is charged to it before it is added.
+    fn apply_row(
+        &self,
+        accs: &mut [Accumulator],
+        rest: &[u8],
+        wg: &mut Workspace,
+        cx: &mut Cx<'_>,
+    ) -> Result<(), Error> {
         let (from, inputs) = read_len(rest)?;
         let inputs = decode_row(inputs).ok_or_else(corrupt)?;
         let mut it = inputs.iter();
         for ((_, kind, d, _), acc) in self.aggs.iter().zip(accs.iter_mut()).skip(from) {
             if !kind.dedupes(*d) {
-                acc.update(it.next().ok_or_else(corrupt)?)?;
+                let v = it.next().ok_or_else(corrupt)?;
+                let g = acc.list_growth(v);
+                if g > 0 {
+                    wg.must_grow(cx, g)?;
+                }
+                acc.update(v)?;
             }
         }
         if it.next().is_some() {
@@ -1417,6 +1537,10 @@ impl Aggregate {
         let base = cx.st.argument();
         let mut cur: Option<(Vec<u8>, Group)> = None;
         let mut row_buf = Vec::new();
+        // The `COLLECT_LIST` elements of the group being read: one group's
+        // list cannot spill, so its memory is granted past the quota and
+        // released when the group's row is written to C.
+        let mut wg = Workspace::part(1);
         while let Some((key, val)) = sb.next_record()? {
             cx.st.tick()?;
             let (gk, rest) = split_off(key, key.len().checked_sub(12).ok_or_else(corrupt)?)?;
@@ -1426,6 +1550,8 @@ impl Aggregate {
             if cur.as_ref().is_none_or(|(k, _)| k.as_slice() != gk) {
                 if let Some((_, g)) = cur.take() {
                     self.emit_group(g, &base, &mut c, &mut wc, &mut row_buf, cx)?;
+                    self.sample(wb.reserved() + wc.reserved() + wg.reserved());
+                    wg.release();
                 }
                 // The first record of a group is its state or its first row.
                 let (&tag, v) = val.split_first().ok_or_else(corrupt)?;
@@ -1457,7 +1583,7 @@ impl Aggregate {
                             .iter()
                             .map(|(_, kind, d, _)| Accumulator::new(*kind, *d))
                             .collect();
-                        self.apply_row(&mut accs, v)?;
+                        self.apply_row(&mut accs, v, &mut wg, cx)?;
                         Group {
                             kv,
                             accs,
@@ -1477,18 +1603,24 @@ impl Aggregate {
                 }
                 let (n, v) = read_len(v)?;
                 let (_, inputs) = split_off(v, n)?;
-                self.apply_row(&mut g.accs, inputs)?;
+                self.apply_row(&mut g.accs, inputs, &mut wg, cx)?;
             } else {
                 let acc = g.accs.get_mut(class - 1).ok_or_else(corrupt)?;
                 let (v, n) = decode_value(val).ok_or_else(corrupt)?;
                 if n != val.len() {
                     return Err(corrupt());
                 }
+                let g = acc.list_growth(&v);
+                if g > 0 {
+                    wg.must_grow(cx, g)?;
+                }
                 acc.update_deduped(&v)?;
             }
         }
         if let Some((_, g)) = cur.take() {
             self.emit_group(g, &base, &mut c, &mut wc, &mut row_buf, cx)?;
+            self.sample(wb.reserved() + wc.reserved() + wg.reserved());
+            wg.release();
         }
         self.sample(wb.reserved() + wc.reserved());
         drop(sb);

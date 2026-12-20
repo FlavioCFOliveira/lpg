@@ -48,6 +48,37 @@ impl<'r> Mem<'r> {
         }
     }
 
+    /// A run's memory that continues reservation `held` of an earlier
+    /// step of the same run (the bench API's compute step, `crate::bench`).
+    #[cfg(feature = "bench")]
+    pub(crate) fn with_held(tx: &'r mut Transaction, st: &'r mut State, held: Held) -> Mem<'r> {
+        Mem { tx, st, held }
+    }
+
+    /// The bytes the run's reservation holds for its arrays now.
+    #[cfg(feature = "bench")]
+    pub(crate) fn used(&self) -> u64 {
+        self.held.used()
+    }
+
+    /// A reservation of `keep` bytes for a result the run returns while it
+    /// goes on, reserved beside the run's own (the bench API's rows, which
+    /// keep the projection for the next compute step).
+    ///
+    /// # Errors
+    ///
+    /// As [`Mem::grow`].
+    #[cfg(feature = "bench")]
+    pub(crate) fn split(&mut self, keep: usize) -> Result<Held, Error> {
+        let mut out = Held::default();
+        let mut cx = Cx {
+            tx: self.tx,
+            st: self.st,
+        };
+        out.grow(&mut cx, keep as u64)?;
+        Ok(out)
+    }
+
     /// Reserves `bytes` more for the run.
     ///
     /// # Errors

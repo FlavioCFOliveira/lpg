@@ -99,6 +99,14 @@ fn sample(f: Func) -> Vec<Value> {
         Func::ZonedDatetime => vec![Value::string("2020-01-02T03:04:05+01:00")],
         Func::LocalDatetime => vec![Value::string("2020-01-02T03:04:05")],
         Func::Duration => vec![Value::string("P1Y")],
+        Func::PathLength | Func::Elements => vec![Value::Path(vec![1, 2, 3].into())],
+        Func::EdgesDisjoint => vec![Value::Edge(1), Value::Edge(2)],
+        // The list functions of rmp #202.
+        Func::TrimList => vec![
+            Value::List(vec![Value::Int(1), Value::Int(2)].into()),
+            Value::Int(1),
+        ],
+        Func::Cardinality | Func::Size => vec![Value::List(vec![Value::Int(1)].into())],
         _ => vec![Value::string("a b")],
     }
 }

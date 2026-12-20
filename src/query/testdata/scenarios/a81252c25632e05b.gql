@@ -1,0 +1,11 @@
+INSERT (n0:Step {step: 0}),
+       (n1:Step {step: 1}),
+       (n2:Step {step: 2}),
+       (n3:Step {step: 3}),
+       (n4:Step {step: 4}),
+       (n5:Step {step: 5}),
+       (n0)-[:LINK]->(n1),
+       (n1)-[:LINK]->(n2),
+       (n2)-[:LINK]->(n3),
+       (n3)-[:LINK]->(n4),
+       (n4)-[:LINK]->(n5)

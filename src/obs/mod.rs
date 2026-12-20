@@ -8,7 +8,11 @@
 //! The kind and unit of each metric are this crate's and are stated on its
 //! constant.
 
-#[cfg(test)]
+#[cfg(any(test, feature = "bench"))]
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the bench feature uses its counter path only")
+)]
 pub(crate) mod recording;
 
 /// Receives the metrics of one database. Calls may come from any thread.
@@ -93,13 +97,63 @@ pub mod names {
         pub const HITS: &str = "page_cache.hits";
         /// Counter: page requests that read the page from storage.
         pub const PAGE_FAULTS: &str = "page_cache.page_faults";
-        /// Counter: frames evicted.
+        /// Counter: frames evicted, a bulk read's reuse of its own ring
+        /// frames left out ([`RING_REUSES`]).
         pub const EVICTIONS: &str = "page_cache.evictions";
+        /// Counter: frames of a bulk read's ring reused for its next page
+        /// (TS-08 Ring), counted apart from [`EVICTIONS`] as PostgreSQL's
+        /// `pg_stat_io` counts `reuses` apart from `evictions` (rmp #229).
+        /// lpg name.
+        pub const RING_REUSES: &str = "page_cache.ring_reuses";
+        /// Counter: frames evicted whose page served no hit (no request
+        /// counted in [`HITS`]) of a statement other than the one that
+        /// loaded it: pages read by one statement only, such as by a scan
+        /// larger than the pool (TS-08 Reuse accounting). Each eviction
+        /// counts in exactly one of this and [`EVICTED_REUSED`]. lpg name.
+        pub const EVICTED_UNUSED: &str = "page_cache.evicted_unused";
+        /// Counter: frames evicted whose page served a hit of a statement
+        /// other than the one that loaded it, or a hit outside any
+        /// statement. lpg name.
+        pub const EVICTED_REUSED: &str = "page_cache.evicted_reused";
+        /// Counter: hits served by a page to the statement that loaded it,
+        /// before any other statement's hit (TS-08 Reuse accounting).
+        /// Published with [`HITS`]. lpg name.
+        pub const REREADS_SAME_STATEMENT: &str = "page_cache.rereads_same_statement";
         /// Counter: dirty pages written to storage.
         pub const FLUSHES: &str = "page_cache.flushes";
         /// Gauge: bytes reserved from the database's memory accountant, by
         /// the pool and every other user (TS-08).
         pub const ACCOUNTED_BYTES: &str = "page_cache.accounted_bytes";
+    }
+
+    /// The plan cache (TS-20 Plan cache; rmp #220). lpg names.
+    pub mod plan_cache {
+        /// Counter: statements whose compiled plan was reused (TS-20 Plan
+        /// cache).
+        pub const HITS: &str = "query.plan_cache.hits";
+        /// Counter: statements compiled because the plan cache held no
+        /// usable plan for them.
+        pub const MISSES: &str = "query.plan_cache.misses";
+    }
+
+    /// Graph algorithms (TS-24 Metrics, TS-25 Phases; rmp #196). One
+    /// sample of each per algorithm run that completes the phase, in a
+    /// `CALL` or through the bench API. lpg names.
+    pub mod algorithms {
+        /// Histogram: duration of a run's projection phase (configuration
+        /// and projection build), in nanoseconds.
+        pub const PROJECTION_DURATION: &str = "algorithm.projection.duration";
+        /// Histogram: the most bytes the transaction held during a run's
+        /// projection phase above what it held when the phase started, in
+        /// bytes.
+        pub const PROJECTION_PEAK_BYTES: &str = "algorithm.projection.peak_bytes";
+        /// Histogram: duration of a run's compute phase (the entry's
+        /// computation on the built projection), in nanoseconds.
+        pub const COMPUTE_DURATION: &str = "algorithm.compute.duration";
+        /// Histogram: the most bytes the transaction held during a run's
+        /// compute phase above what it held when the phase started, in
+        /// bytes.
+        pub const COMPUTE_PEAK_BYTES: &str = "algorithm.compute.peak_bytes";
     }
 
     /// Query execution (TS-24 Metrics; rmp #51). Emitted by the API when a
@@ -224,6 +278,10 @@ mod tests {
             cache::HITS,
             cache::PAGE_FAULTS,
             cache::EVICTIONS,
+            cache::EVICTED_UNUSED,
+            cache::EVICTED_REUSED,
+            cache::RING_REUSES,
+            cache::REREADS_SAME_STATEMENT,
             cache::FLUSHES,
             cache::ACCOUNTED_BYTES,
             store_size::FULL,
@@ -245,6 +303,10 @@ mod tests {
             indexes::RANGE_POPULATED,
             indexes::POINT_POPULATED,
             indexes::COMPOSITE_POPULATED,
+            algorithms::PROJECTION_DURATION,
+            algorithms::PROJECTION_PEAK_BYTES,
+            algorithms::COMPUTE_DURATION,
+            algorithms::COMPUTE_PEAK_BYTES,
         ];
         let set: std::collections::BTreeSet<_> = all.iter().collect();
         assert_eq!(set.len(), all.len());

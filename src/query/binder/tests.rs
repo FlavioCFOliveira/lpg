@@ -25,27 +25,18 @@ fn each_unsupported_construct_class_fails_with_feature_not_supported() {
         ("MATCH (a) RETURN a OTHERWISE MATCH (b) RETURN b", "GQ02"),
         ("MATCH (a) RETURN a EXCEPT ALL MATCH (b) RETURN b", "GQ05"),
         ("MATCH (a) RETURN a INTERSECT MATCH (b) RETURN b", "GQ06"),
-        ("MATCH (a) LET x = 1 RETURN x", "GQ09"),
         ("FOR x IN $l WITH ORDINALITY i RETURN x", "GQ11"),
-        ("MATCH (a) FILTER a.p = 1 RETURN a", "GQ08"),
         ("MATCH (a) RETURN a LIMIT 0x10", "GL01"),
         ("MATCH (a) RETURN a OFFSET 0o7", "GL02"),
         ("MATCH (a) RETURN a LIMIT 0b1", "GL03"),
         ("MATCH (a) RETURN a.p AS p GROUP BY p", "GQ15"),
-        ("MATCH (a) RETURN a NEXT MATCH (b) RETURN b", "GQ20"),
         ("MATCH (a) YIELD a RETURN a", "GQ19"),
-        ("MATCH p = (a) RETURN a", "G004"),
         ("MATCH DIFFERENT EDGES (a) RETURN a", "G002"),
         ("MATCH REPEATABLE ELEMENTS (a) RETURN a", "G003"),
         ("MATCH TRAIL (a)-[e]->(b) RETURN a", "G011"),
-        ("MATCH ANY SHORTEST (a)-[e]->(b) RETURN a", "G005"),
-        ("MATCH (a)<-[e]-(b) RETURN a", "G043"),
         ("MATCH (a)~[e]~(b) RETURN a", "GH02"),
         ("MATCH (a)->(b) RETURN a", "G044"),
-        ("MATCH (a)-[e]->{1,2}(b) RETURN a", "G036"),
-        ("MATCH ((a)-[e]->(b)){1,2} RETURN a", "G035"),
         ("MATCH ((a)-[e]->(b))? RETURN a", "G037"),
-        ("MATCH ((a)-[e]->(b)) RETURN a", "G038"),
         ("MATCH (a)-[e]->(b) | (a)-[f]->(b) RETURN a", "G032"),
         ("MATCH (a)-[e]->(b) |+| (a)-[f]->(b) RETURN a", "G030"),
         ("MATCH (a)-/T/->(b) RETURN a", "G039"),
@@ -64,8 +55,6 @@ fn each_unsupported_construct_class_fails_with_feature_not_supported() {
         ("RETURN 1 IS TYPED INT", "GA06"),
         ("RETURN TRUE XOR FALSE", "GE07"),
         ("RETURN LET x = 1 IN x END", "GE03"),
-        ("RETURN VALUE { RETURN 1 }", "GQ18"),
-        ("RETURN [1, 2]", "GV50"),
         ("RETURN {a: 1}", "GV45"),
         ("RETURN X'00'", "GV35"),
         ("RETURN 1.5", "GL04"),
@@ -79,11 +68,8 @@ fn each_unsupported_construct_class_fails_with_feature_not_supported() {
         ("RETURN ABS(1)", "GF01"),
         ("RETURN SIN(1)", "GF02"),
         ("RETURN LN(1)", "GF03"),
-        ("RETURN SIZE([1])", "GF13"),
-        ("RETURN CARDINALITY([1])", "GF12"),
         ("RETURN TRIM(LEADING 'a' FROM 'ab')", "GF06"),
         ("RETURN BTRIM('ab', 'a')", "GF05"),
-        ("MATCH (a) RETURN COLLECT_LIST(a)", "GF10"),
         ("MATCH (a) RETURN PERCENTILE_CONT(a.p, 0.5)", "GF11"),
         ("MATCH (a), (b) RETURN a ORDER BY b", "GA07"),
         ("MATCH (a) RETURN a.p AS q ORDER BY a.p + 1", "GQ14"),
@@ -94,9 +80,6 @@ fn each_unsupported_construct_class_fails_with_feature_not_supported() {
             "MATCH (a) WHERE EXISTS { MATCH (a) MATCH (b) } RETURN a",
             "GQ22",
         ),
-        ("MATCH (a) SET a:L", "GD02"),
-        ("MATCH (a) REMOVE a:L", "GD02"),
-        ("MATCH (a) DELETE a", "GD04"),
         ("INSERT (a)~[:T]~(b)", "GH02"),
         ("START TRANSACTION READ ONLY", "GT02"),
         ("SESSION SET TIME ZONE 'UTC'", "GS15"),
@@ -150,7 +133,9 @@ fn each_unsupported_construct_class_fails_with_feature_not_supported() {
         }
     }
     assert!(bad.is_empty(), "{bad:#?}");
-    assert!(seen.len() >= 80, "{}", seen.len());
+    // 71 codes since sprint 10 made 27 more optional features supported
+    // and removed their rows (rmp #194 to #205).
+    assert!(seen.len() >= 71, "{}", seen.len());
 }
 
 /// One statement per approved construct binds.

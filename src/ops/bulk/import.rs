@@ -142,7 +142,7 @@ fn run_with(
                 "a graph-scope dump imports into a graph, not a database",
             ));
         }
-        return database(engine, &d, principal, auth, report);
+        return database(engine, &d, principal, auth, report, req.workers.get());
     }
     let ImportTarget::Graph(path) = &req.target else {
         unreachable!("handled above")
@@ -165,7 +165,9 @@ fn run_with(
                     }
                 }
             }
-            ImportMode::FastLoad => super::fast::load(engine, graph, source, report)?,
+            ImportMode::FastLoad => {
+                super::fast::load(engine, graph, source, report, req.workers.get())?
+            }
         };
         Ok(ImportSummary {
             nodes,
@@ -200,7 +202,14 @@ fn run_with(
                 file,
             ))
         }
-        Format::Csv => go(&mut super::csv::Input::new(&*storage, req)),
+        Format::Csv => {
+            let input = super::csv::Input::new(&*storage, req);
+            go(&mut if req.mode == ImportMode::FastLoad {
+                input.parallel(req.workers.get(), engine)
+            } else {
+                input
+            })
+        }
     }
 }
 
@@ -682,6 +691,7 @@ fn database(
     principal: &str,
     auth: &dyn Fn(&[Request]) -> Result<(), Error>,
     report: &mut Report<'_>,
+    workers: usize,
 ) -> Result<ImportSummary, Error> {
     let core = engine.core();
     let not_empty = || {
@@ -902,7 +912,7 @@ fn database(
     tx.commit()?;
     let mut summary = ImportSummary::default();
     for o in objects.iter().filter(|o| o.kind == Kind::Graph) {
-        let (n, e) = super::fast::load(engine, ids[&o.id], &mut d.graph(o.id), report)?;
+        let (n, e) = super::fast::load(engine, ids[&o.id], &mut d.graph(o.id), report, workers)?;
         summary.nodes += n;
         summary.edges += e;
     }

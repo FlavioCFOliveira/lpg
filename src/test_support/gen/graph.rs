@@ -1,5 +1,5 @@
 //! Seeded property graphs (TS-30 Generators; rmp #103), from the
-//! generators of `src/lab/generator.rs` (own code): endpoints drawn
+//! generators of `src/test_support/generator.rs` (own code): endpoints drawn
 //! uniformly or from a Zipf distribution through a seeded permutation, so
 //! that degree and node position are uncorrelated (`power_law`), and the
 //! properties of `property_graph` (every property kind of IV011, a
@@ -16,7 +16,7 @@ use rand::rngs::ChaCha8Rng;
 
 use super::names;
 use super::values::{PROPERTY_KINDS, mixed_property_value, property_value};
-use crate::lab::generator::{EDGE_TYPES_NAMED, GenEdge, GenNode, LABELS, ZIPF_ALPHA};
+use crate::test_support::generator::{EDGE_TYPES_NAMED, GenEdge, GenNode, LABELS, ZIPF_ALPHA};
 use crate::types::Value;
 
 /// How endpoints are drawn.

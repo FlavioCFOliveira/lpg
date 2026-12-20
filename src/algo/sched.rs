@@ -338,14 +338,19 @@ impl Sched {
                     buf: Vec::new(),
                 }))));
             }
-            self.run(start..end, |b| {
+            let ran = self.run(start..end, |b| {
                 let mut slot = slots[b - start]
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
                 if let Some(Ok(mut rows)) = slot.take() {
                     *slot = Some(f(b, self.range(b), &mut rows).map(|()| rows));
                 }
-            })?;
+            });
+            // The workers reserve without the statement: their peak joins
+            // the statement's as an operator's reservation does (TS-25
+            // Phases).
+            mem.st.peak_memory = mem.st.peak_memory.max(tx.peak_held());
+            ran?;
             for m in slots {
                 let rows = m
                     .into_inner()
@@ -446,6 +451,9 @@ pub(crate) struct TxLimit {
     limit: Option<u64>,
     fixed: u64,
     operators: crate::sync::Arc<crate::sync::atomic::AtomicU64>,
+    /// The highest value of `operators` after an addition through this
+    /// limit or one of its clones.
+    peak: crate::sync::Arc<crate::sync::atomic::AtomicU64>,
 }
 
 impl TxLimit {
@@ -457,7 +465,15 @@ impl TxLimit {
             limit: tx.memory_limit,
             fixed: tx.memory_held().saturating_sub(ops),
             operators,
+            peak: crate::sync::Arc::new(crate::sync::atomic::AtomicU64::new(ops)),
         }
+    }
+
+    /// The most the transaction held through additions of this limit and
+    /// its clones: its own share and the operator counter's peak.
+    pub(crate) fn peak_held(&self) -> u64 {
+        self.fixed
+            .saturating_add(self.peak.load(crate::sync::atomic::Ordering::Relaxed))
     }
 
     /// Counts `bytes` more against the limit if the transaction then holds
@@ -468,7 +484,8 @@ impl TxLimit {
         // compare-and-swap alone keeps concurrent additions within the
         // limit.
         let Some(limit) = self.limit else {
-            self.operators.fetch_add(bytes, Relaxed);
+            let now = self.operators.fetch_add(bytes, Relaxed);
+            self.peak.fetch_max(now.saturating_add(bytes), Relaxed);
             return Ok(());
         };
         let mut now = self.operators.load(Relaxed);
@@ -485,7 +502,10 @@ impl TxLimit {
                 .operators
                 .compare_exchange_weak(now, now + bytes, Relaxed, Relaxed)
             {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    self.peak.fetch_max(now + bytes, Relaxed);
+                    return Ok(());
+                }
                 Err(seen) => now = seen,
             }
         }
@@ -576,6 +596,9 @@ pub(crate) fn workers(
     let heap = std::sync::atomic::AtomicU64::new(0);
     #[cfg(not(test))]
     let _ = key;
+    // The workers read pages for the calling statement (TS-08 Reuse
+    // accounting).
+    let statement = crate::storage::counters::statement();
     std::thread::scope(|s| {
         for w in 0..k {
             let body = &body;
@@ -590,6 +613,7 @@ pub(crate) fn workers(
                     std::thread::Builder::new()
                         .name(format!("lpg-algo-{w}"))
                         .spawn_scoped(s, move || {
+                            let _statement = crate::storage::counters::enter_statement(statement);
                             #[cfg(test)]
                             seen.enter();
                             #[cfg(test)]
@@ -843,6 +867,9 @@ mod limit_tests {
             graphs: Vec::new(),
             graph_types: Vec::new(),
             args: Vec::new(),
+            spare_args: Vec::new(),
+            once: Vec::new(),
+            sub_values: Vec::new(),
             subs: Vec::new(),
             now: crate::types::temporal::now(),
             session: SessionCtx::new(crate::test_support::OWNER),
@@ -853,6 +880,7 @@ mod limit_tests {
             counters: Counters::default(),
             peak_memory: 0,
             profile: None,
+            algo_phases: Default::default(),
             elements: None,
         }
     }

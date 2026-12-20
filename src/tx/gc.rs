@@ -191,6 +191,8 @@ pub(crate) fn pass(core: &Core) -> Result<Pass> {
             drop(st);
             #[cfg(test)]
             settle(core, seq)?;
+            #[cfg(test)]
+            core.mvcc.note_chunk_batch()?;
         } else {
             drop(st);
         }

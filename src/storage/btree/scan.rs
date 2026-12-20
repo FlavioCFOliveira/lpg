@@ -74,8 +74,31 @@ pub(crate) struct LeafScan {
     leaves: u32,
     /// Registrations taken (tests of the re-registration).
     registrations: u64,
-    /// The ring of a bulk read ([`LeafScan::bulk`]).
+    /// The ring of a bulk read ([`LeafScan::bulk_with`]).
     ring: Option<Ring>,
+}
+
+/// The heap buffers of a [`LeafScan`], kept by a transaction for its next
+/// scan, so that a scan allocates nothing once its buffers have grown
+/// (rmp #221).
+#[derive(Default)]
+pub(crate) struct ScanBufs {
+    prefix: Vec<u8>,
+    from: Vec<u8>,
+    copied: Copied,
+    key_buf: Vec<u8>,
+    value: Vec<u8>,
+}
+
+impl ScanBufs {
+    /// The bytes the buffers hold on the heap.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.prefix.capacity()
+            + self.from.capacity()
+            + self.copied.heap_bytes()
+            + self.key_buf.capacity()
+            + self.value.capacity()
+    }
 }
 
 impl LeafScan {
@@ -83,16 +106,34 @@ impl LeafScan {
     /// which starts with `prefix`. It reads nothing until its first
     /// [`LeafScan::next`].
     pub(crate) fn new(tree: Tree, prefix: &[u8], start: &[u8]) -> LeafScan {
+        LeafScan::with_bufs(tree, prefix, start, ScanBufs::default())
+    }
+
+    /// [`LeafScan::new`] in the buffers of an earlier scan
+    /// ([`LeafScan::into_bufs`]).
+    pub(crate) fn with_bufs(tree: Tree, prefix: &[u8], start: &[u8], b: ScanBufs) -> LeafScan {
         debug_assert!(start.starts_with(prefix));
+        let ScanBufs {
+            prefix: mut prefix_buf,
+            mut from,
+            mut copied,
+            key_buf,
+            value,
+        } = b;
+        prefix_buf.clear();
+        prefix_buf.extend_from_slice(prefix);
+        from.clear();
+        from.extend_from_slice(start);
+        copied.clear();
         LeafScan {
             tree,
-            prefix: prefix.to_vec(),
-            from: start.to_vec(),
+            prefix: prefix_buf,
+            from,
             next: Next::Descend,
-            copied: Copied::default(),
+            copied,
             at: 0,
-            key_buf: Vec::new(),
-            value: Vec::new(),
+            key_buf,
+            value,
             reg: None,
             leaves: 0,
             registrations: 0,
@@ -100,12 +141,36 @@ impl LeafScan {
         }
     }
 
+    /// The scan's buffers, for a later scan ([`LeafScan::with_bufs`]).
+    /// The scan must have been released ([`LeafScan::release`]).
+    pub(crate) fn into_bufs(mut self) -> ScanBufs {
+        debug_assert!(self.reg.is_none(), "a scan released first");
+        ScanBufs {
+            prefix: std::mem::take(&mut self.prefix),
+            from: std::mem::take(&mut self.from),
+            copied: std::mem::take(&mut self.copied),
+            key_buf: std::mem::take(&mut self.key_buf),
+            value: std::mem::take(&mut self.value),
+        }
+    }
+
     /// Makes the scan a bulk read: it reads every page through a ring of
     /// the buffer pool (TS-08 Ring, [`crate::storage::pool::Pool::fetch_in`]),
     /// so a scan larger than the pool does not evict the pages others use.
-    pub(crate) fn bulk(mut self) -> LeafScan {
-        self.ring = Some(Ring::default());
+    /// The ring continues `ring`, the ring of an earlier part of the same
+    /// read (rmp #229): a whole-tree read is a cursor per
+    /// chunk of 4 096 entries, about 20 pages, and a parallel scan a
+    /// range of a few chunks, so a ring made per part never filled its 32
+    /// frames and was never reused.
+    pub(crate) fn bulk_with(mut self, ring: Option<Ring>) -> LeafScan {
+        self.ring = Some(ring.unwrap_or_default());
         self
+    }
+
+    /// The scan's ring, for the next part of the same read
+    /// ([`LeafScan::bulk_with`]).
+    pub(crate) fn take_ring(&mut self) -> Option<Ring> {
+        self.ring.take()
     }
 
     /// The next entry that `pick` takes, as `(key, value, stamps)`, or
@@ -316,6 +381,12 @@ impl<'s, 'e> Scan<'s, 'e> {
         pick: &mut impl FnMut(&[u8], Stamps) -> Pick,
     ) -> Result<Option<Entry<'_>>> {
         self.scan.next(self.store, pick)
+    }
+
+    /// The scan's ring, for the next part of the same read
+    /// ([`LeafScan::bulk_with`]).
+    pub(crate) fn take_ring(&mut self) -> Option<Ring> {
+        self.scan.take_ring()
     }
 }
 

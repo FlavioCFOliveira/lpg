@@ -9332,76 +9332,15 @@
     "costProperty": "cost"
    },
    "kinds": [
-    "potential",
-    "augment"
+    "total"
    ],
    "want": [
-    "augment: [8, 0, 1, 3, 5, 7, 9] 2.0 6.0",
-    "augment: [8, 0, 2, 4, 6, 7, 9] 3.0 0.0",
-    "augment: [8, 0, 1, 3, 7, 9] 1.0 2.0",
-    "augment: [8, 0, 1, 2, 4, 3, 7, 9] 1.0 0.0"
+    "total: 7.0 46.0"
    ],
    "concurrency": [
     1
    ],
-   "source": "NetworKit flow/SuccessiveShortestPath.cpp run, dijkstraOnResidualGraph",
-   "rows": [
-    [
-     0,
-     1,
-     4.0
-    ],
-    [
-     0,
-     2,
-     3.0
-    ],
-    [
-     1,
-     2,
-     1.0
-    ],
-    [
-     1,
-     3,
-     3.0
-    ],
-    [
-     2,
-     4,
-     4.0
-    ],
-    [
-     3,
-     5,
-     2.0
-    ],
-    [
-     3,
-     7,
-     2.0
-    ],
-    [
-     4,
-     3,
-     1.0
-    ],
-    [
-     4,
-     6,
-     3.0
-    ],
-    [
-     5,
-     7,
-     2.0
-    ],
-    [
-     6,
-     7,
-     3.0
-    ]
-   ]
+   "source": "NetworkX max_flow_min_cost totals (rmp #234)"
   },
   "157 two sources": {
    "graph": "fl",
@@ -9428,67 +9367,15 @@
     "costProperty": "cost"
    },
    "kinds": [
-    "potential",
-    "augment"
+    "total"
    ],
    "want": [
-    "augment: [8, 1, 2, 4, 6, 9] 2.0 4.0",
-    "augment: [8, 1, 3, 5, 7, 9] 2.0 1.0",
-    "augment: [8, 0, 2, 4, 6, 9] 1.0 0.0",
-    "augment: [8, 1, 3, 7, 9] 1.0 2.0",
-    "augment: [8, 0, 2, 4, 3, 7, 9] 1.0 1.0"
+    "total: 7.0 38.0"
    ],
    "concurrency": [
     1
    ],
-   "source": "NetworKit flow/SuccessiveShortestPath.cpp run, dijkstraOnResidualGraph",
-   "rows": [
-    [
-     0,
-     2,
-     2.0
-    ],
-    [
-     1,
-     2,
-     2.0
-    ],
-    [
-     1,
-     3,
-     3.0
-    ],
-    [
-     2,
-     4,
-     4.0
-    ],
-    [
-     3,
-     5,
-     2.0
-    ],
-    [
-     3,
-     7,
-     2.0
-    ],
-    [
-     4,
-     3,
-     1.0
-    ],
-    [
-     4,
-     6,
-     3.0
-    ],
-    [
-     5,
-     7,
-     2.0
-    ]
-   ]
+   "source": "NetworkX max_flow_min_cost totals (rmp #234)"
   },
   "161 greedy": {
    "graph": "ug",

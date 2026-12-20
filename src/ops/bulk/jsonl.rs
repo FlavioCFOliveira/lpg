@@ -31,7 +31,7 @@ use serde_json::{Map, Value as Json};
 use super::ExportSummary;
 use super::export::{ContentsMap, EdgeOut, NodeOut, Rows, each_edge_tx, each_node};
 use super::files::{Reader, Writer, io_error};
-use super::model::{EdgeIn, Invalid, NodeIn, Pos, Sink, Source, lexical_error};
+use super::model::{EdgeIn, Invalid, NodeIn, Pos, Sink, Source, give, lexical_error};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::storage::Storage;
@@ -419,7 +419,7 @@ impl Source for Input<'_> {
         self.lines(&mut |n, item| match item {
             Err(inv) => f(Err(inv)),
             Ok(m) => match kind(&m) {
-                Some(true) => f(node_of(&name, n, &m)),
+                Some(true) => give(f, node_of(&name, n, &m)),
                 Some(false) => Ok(()),
                 None => f(Err(Invalid::new(
                     &name,
@@ -435,7 +435,7 @@ impl Source for Input<'_> {
     fn edges(&mut self, f: &mut Sink<'_, EdgeIn>) -> Result<(), Error> {
         let name = self.name.clone();
         self.lines(&mut |n, item| match item {
-            Ok(m) if kind(&m) == Some(false) => f(edge_of(&name, n, &m)),
+            Ok(m) if kind(&m) == Some(false) => give(f, edge_of(&name, n, &m)),
             // Reported by the node pass.
             _ => Ok(()),
         })

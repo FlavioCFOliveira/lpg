@@ -390,6 +390,12 @@ impl Registry {
     pub(crate) fn names(&self) -> Vec<String> {
         self.map.keys().cloned().collect()
     }
+
+    /// The number of routines: they are only added, so an unchanged count
+    /// is an unchanged registry (the plan cache, rmp #220).
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
 }
 
 /// What the API layer provides to statements: authorisation of nested
@@ -429,6 +435,14 @@ impl Procs {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(name)
+    }
+
+    /// The number of routines of the registry ([`Registry::len`]).
+    pub(crate) fn len(&self) -> usize {
+        self.registry
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 }
 

@@ -1430,3 +1430,39 @@ fn similarity_options() {
         p.f.db.close().await.unwrap();
     });
 }
+
+/// rmp #226: the per-cascade coin reader gives every coin of the
+/// one-generator-per-coin definition, for slot sequences that run on,
+/// skip a few words (stepped) or many (repositioned), go back and repeat,
+/// over several seeds, cascades and probabilities, so CELF's results do
+/// not change.
+#[test]
+fn celf_coins_equal_one_generator_per_coin() {
+    let mut r = rand::rngs::ChaCha8Rng::seed_from_u64(226);
+    for case in 0..200u64 {
+        let seed = r.random::<u64>();
+        let j = r.random_range(0..1000u64);
+        let prob = [0.01, 0.1, 0.5, 0.9][(case % 4) as usize];
+        let mut slots = Vec::new();
+        let mut at = r.random_range(0..5000usize);
+        for _ in 0..300 {
+            match r.random_range(0..6) {
+                0 | 1 => at += 1,
+                2 => at += r.random_range(2..20),
+                3 => at += r.random_range(20..2000),
+                4 => at = at.saturating_sub(r.random_range(0..50)),
+                _ => {}
+            }
+            slots.push(at);
+        }
+        let want: Vec<bool> = slots
+            .iter()
+            .map(|s| super::centrality::live(seed, j, *s, prob))
+            .collect();
+        assert_eq!(
+            super::centrality::coins(seed, j, &slots, prob),
+            want,
+            "case {case}: seed {seed} cascade {j}"
+        );
+    }
+}

@@ -321,5 +321,7 @@ fn write_converted(
     Ok(header.page_count)
 }
 
+#[cfg(any(test, feature = "bench"))]
+pub(crate) mod format0;
 #[cfg(test)]
 pub(crate) mod tests;

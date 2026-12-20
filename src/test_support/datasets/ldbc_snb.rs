@@ -16,8 +16,11 @@
 //! **One change of data model** (rmp #110 DECISION, data model): KNOWS is
 //! stored in both directions, as R-LDBCI's PostgreSQL implementation stores
 //! it (`postgres/ddl/load.sql:23-24`, `postgres/queries/interactive-update-8.sql`),
-//! because lpg's GQL has no undirected edge pattern (G043) and every query
-//! of the workload reads KNOWS without direction.
+//! chosen when lpg's GQL had no undirected edge pattern (G043, supported
+//! since rmp #199). Every query of the workload reads KNOWS without
+//! direction; the translations read it as `-[:KNOWS]->`, which matches each
+//! friendship once per direction, as Neo4j's undirected pattern matches its
+//! one KNOWS edge once per direction.
 //!
 //! **Archives.** The converter runs one job per CSV file
 //! ([`super::prepare`]), so a `.tar.zst` archive is first extracted once into
@@ -826,10 +829,6 @@ const GQL: &[(&str, &str)] = &[
         include_str!("../../suites/ldbc_snb/interactive-complex-13.gql"),
     ),
     (
-        "interactive-complex-13-endpoints",
-        include_str!("../../suites/ldbc_snb/interactive-complex-13-endpoints.gql"),
-    ),
-    (
         "interactive-complex-14",
         include_str!("../../suites/ldbc_snb/interactive-complex-14.gql"),
     ),
@@ -939,10 +938,8 @@ pub(crate) fn gql(stem: &str) -> &'static str {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Status {
     /// The whole operation is GQL that lpg supports, its final `LIMIT n`
-    /// included (GQ13, rmp #164).
+    /// included (GQ13, rmp #164). Every type since rmp #206.
     Translated,
-    /// Translated through a call of lpg's own routine (IC13, ALG-013).
-    Call,
     /// Not expressible in lpg's supported GQL; the file names the missing
     /// features.
     NotExpressible,
@@ -962,7 +959,6 @@ pub(crate) fn status(ty: OpType) -> Status {
         .unwrap_or_else(|| panic!("{}: no STATUS line", ty.name()));
     match line.trim() {
         "translated" => Status::Translated,
-        "translated-call" => Status::Call,
         "not-expressible" => Status::NotExpressible,
         s => panic!("{}: unknown STATUS {s:?}", ty.name()),
     }
@@ -1068,6 +1064,7 @@ const DAY_MS: i64 = 86_400_000;
 pub(crate) fn params_of(ty: OpType, op: &serde_json::Map<String, J>) -> Result<Parameters, String> {
     // (GQL parameter, JSON keys in order of preference).
     let map: &[(&str, &[&str])] = match ty {
+        OpType::Complex(1) => &[("personId", &["personIdQ1"]), ("firstName", &["firstName"])],
         OpType::Complex(2) => &[("personId", &["personIdQ2"]), ("maxDate", &["maxDate"])],
         OpType::Complex(3) => &[
             ("personId", &["personIdQ3"]),
@@ -1081,19 +1078,30 @@ pub(crate) fn params_of(ty: OpType, op: &serde_json::Map<String, J>) -> Result<P
         OpType::Complex(7) => &[("personId", &["personIdQ7"])],
         OpType::Complex(8) => &[("personId", &["personIdQ8"])],
         OpType::Complex(9) => &[("personId", &["personIdQ9"]), ("maxDate", &["maxDate"])],
+        OpType::Complex(10) => &[("personId", &["personIdQ10"]), ("month", &["month"])],
         OpType::Complex(11) => &[
             ("personId", &["personIdQ11"]),
             ("countryName", &["countryName"]),
             ("workFromYear", &["workFromYear"]),
         ],
+        OpType::Complex(12) => &[
+            ("personId", &["personIdQ12"]),
+            ("tagClassName", &["tagClassName"]),
+        ],
         OpType::Complex(13) => &[
             ("person1Id", &["person1IdQ13StartNode"]),
             ("person2Id", &["person2IdQ13EndNode"]),
         ],
+        OpType::Complex(14) => &[
+            ("person1Id", &["person1IdQ14StartNode"]),
+            ("person2Id", &["person2IdQ14EndNode"]),
+        ],
         OpType::Short(1) => &[("personId", &["personIdSQ1"])],
+        OpType::Short(2) => &[("personId", &["personIdSQ2"])],
         OpType::Short(3) => &[("personId", &["personIdSQ3"])],
         OpType::Short(4) => &[("messageId", &["messageIdContent"])],
         OpType::Short(5) => &[("messageId", &["messageIdCreator"])],
+        OpType::Short(6) => &[("messageId", &["messageForumId"])],
         OpType::Short(7) => &[("messageId", &["messageRepliesId"])],
         OpType::Update(1) => &[
             ("personId", &["personId"]),
@@ -1306,6 +1314,22 @@ pub(crate) enum Kind {
     /// accepts a `minutesLatency` off by one (`leapSecondDelta`,
     /// `LdbcQuery7Result.java` `equals`).
     IntWithin(i64),
+    /// A number equal to 10 decimal places, each rounded up: the driver's
+    /// `ValidationEquality.doubleEquals` (`DecimalFormat("#.##########")`,
+    /// `RoundingMode.CEILING`), IC14's `pathWeight`.
+    Float,
+    /// A list of integers, in order: IC14's `personIdsInPath`
+    /// (`LdbcQuery14Result.personIdPathsEqual`).
+    IntList,
+    /// A list of strings compared as the driver's `ListUtils.listsEqual`
+    /// does: the same length and the same set. A NULL list is empty, as
+    /// R-LDBCI's handlers read it (`CypherDb.java` `InteractiveQuery1`,
+    /// `InteractiveQuery12`).
+    TextSet,
+    /// IC1's organisations: a list of `[name, year, place]` lists against
+    /// the driver's `{organizationName, year, placeName}` objects, compared
+    /// as `ListUtils.listsEqual` does; a NULL list is empty.
+    OrgSet,
 }
 
 /// A result column, the expected result's field it is compared with (the
@@ -1327,6 +1351,11 @@ const fn f(column: &'static str, keys: &'static [&'static str], kind: Kind) -> F
 pub(crate) struct ReadSpec {
     pub(crate) fields: &'static [FieldSpec],
     pub(crate) singleton: bool,
+    /// The rows compare as a set, and only this column in order: IC14,
+    /// whose order of paths of equal weight is unspecified (driver
+    /// `DbValidator.java:117-128`, `LdbcQuery14Result.resultListEqual`).
+    /// `None`: the rows compare in order (`List.equals`).
+    pub(crate) set_ordered_by: Option<&'static str>,
 }
 
 const IS1: &[FieldSpec] = &[
@@ -1448,6 +1477,64 @@ const IC11: &[FieldSpec] = &[
     ),
 ];
 const IC13: &[FieldSpec] = &[f("shortestPathLength", &["shortestPathLength"], Kind::Int)];
+const IC1: &[FieldSpec] = &[
+    f("friendId", &["friendId"], Kind::Int),
+    f("friendLastName", &["friendLastName"], Kind::Text),
+    f("distanceFromPerson", &["distanceFromPerson"], Kind::Int),
+    f("friendBirthday", &["friendBirthday"], Kind::Int),
+    f("friendCreationDate", &["friendCreationDate"], Kind::Int),
+    f("friendGender", &["friendGender"], Kind::Text),
+    f("friendBrowserUsed", &["friendBrowserUsed"], Kind::Text),
+    f("friendLocationIp", &["friendLocationIp"], Kind::Text),
+    f("friendEmails", &["friendEmails"], Kind::TextSet),
+    f("friendLanguages", &["friendLanguages"], Kind::TextSet),
+    f("friendCityName", &["friendCityName"], Kind::Text),
+    f("friendUniversities", &["friendUniversities"], Kind::OrgSet),
+    f("friendCompanies", &["friendCompanies"], Kind::OrgSet),
+];
+const IC10: &[FieldSpec] = &[
+    f("personId", &["personId"], Kind::Int),
+    f("personFirstName", &["personFirstName"], Kind::Text),
+    f("personLastName", &["personLastName"], Kind::Text),
+    f("commonInterestScore", &["commonInterestScore"], Kind::Int),
+    f("personGender", &["personGender"], Kind::Text),
+    f("personCityName", &["personCityName"], Kind::Text),
+];
+const IC12: &[FieldSpec] = &[
+    f("personId", &["personId"], Kind::Int),
+    f("personFirstName", &["personFirstName"], Kind::Text),
+    f("personLastName", &["personLastName"], Kind::Text),
+    f("tagNames", &["tagNames"], Kind::TextSet),
+    f("replyCount", &["replyCount"], Kind::Int),
+];
+const IC14: &[FieldSpec] = &[
+    f("personIdsInPath", &["personIdsInPath"], Kind::IntList),
+    f("pathWeight", &["pathWeight"], Kind::Float),
+];
+const IS2: &[FieldSpec] = &[
+    f("messageId", &["messageId"], Kind::Int),
+    f("messageContent", &["messageContent"], Kind::Text),
+    f("messageCreationDate", &["messageCreationDate"], Kind::Int),
+    f("postId", &["originalPostId"], Kind::Int),
+    f("personId", &["originalPostAuthorId"], Kind::Int),
+    f(
+        "personFirstName",
+        &["originalPostAuthorFirstName"],
+        Kind::Text,
+    ),
+    f(
+        "personLastName",
+        &["originalPostAuthorLastName"],
+        Kind::Text,
+    ),
+];
+const IS6: &[FieldSpec] = &[
+    f("forumId", &["forumId"], Kind::Int),
+    f("forumTitle", &["forumTitle"], Kind::Text),
+    f("moderatorId", &["moderatorId"], Kind::Int),
+    f("moderatorFirstName", &["moderatorFirstName"], Kind::Text),
+    f("moderatorLastName", &["moderatorLastName"], Kind::Text),
+];
 
 /// The result spec of a translated read: GQL columns to the `@JsonProperty`
 /// names of driver v1.2.0's `Ldbc*Result.java`.
@@ -1455,10 +1542,13 @@ const IC13: &[FieldSpec] = &[f("shortestPathLength", &["shortestPathLength"], Ki
 pub(crate) fn read_spec(ty: OpType) -> Option<ReadSpec> {
     let (fields, singleton) = match ty {
         OpType::Short(1) => (IS1, true),
+        OpType::Short(2) => (IS2, false),
         OpType::Short(3) => (IS3, false),
         OpType::Short(4) => (IS4, true),
         OpType::Short(5) => (IS5, true),
+        OpType::Short(6) => (IS6, true),
         OpType::Short(7) => (IS7, false),
+        OpType::Complex(1) => (IC1, false),
         OpType::Complex(2) => (IC2, false),
         OpType::Complex(3) => (IC3, false),
         OpType::Complex(4 | 6) => (IC4_6, false),
@@ -1466,11 +1556,19 @@ pub(crate) fn read_spec(ty: OpType) -> Option<ReadSpec> {
         OpType::Complex(7) => (IC7, false),
         OpType::Complex(8) => (IC8, false),
         OpType::Complex(9) => (IC9, false),
+        OpType::Complex(10) => (IC10, false),
         OpType::Complex(11) => (IC11, false),
+        OpType::Complex(12) => (IC12, false),
         OpType::Complex(13) => (IC13, true),
+        OpType::Complex(14) => (IC14, false),
         _ => return None,
     };
-    Some(ReadSpec { fields, singleton })
+    let set_ordered_by = (ty == OpType::Complex(14)).then_some("pathWeight");
+    Some(ReadSpec {
+        fields,
+        singleton,
+        set_ordered_by,
+    })
 }
 
 /// The integer of an lpg value: an `INT64`, or a `FLOAT64` with an integral
@@ -1496,13 +1594,97 @@ fn same(kind: Kind, v: &Value, j: &J) -> bool {
             _ => false,
         },
         Kind::Bool => matches!((v, j), (Value::Bool(a), J::Bool(b)) if a == b),
+        Kind::Float => {
+            let x = match v {
+                Value::Int(i) => *i as f64,
+                Value::Float(x) => *x,
+                _ => return false,
+            };
+            j.as_f64().is_some_and(|e| ceil10(x) == ceil10(e))
+        }
+        Kind::IntList => match (list_of(v), j.as_array()) {
+            (Some(l), Some(a)) => {
+                l.len() == a.len()
+                    && l.iter()
+                        .zip(a)
+                        .all(|(x, e)| int_of(x).is_some_and(|i| e.as_i64() == Some(i)))
+            }
+            _ => false,
+        },
+        Kind::TextSet => {
+            let got: Option<Vec<&str>> = list_of(v).and_then(|l| {
+                l.iter()
+                    .map(|x| match x {
+                        Value::String(s) => Some(&**s),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            let want: Option<Vec<&str>> =
+                j.as_array().and_then(|a| a.iter().map(J::as_str).collect());
+            match (got, want) {
+                (Some(g), Some(w)) => lists_equal(&g, &w),
+                _ => false,
+            }
+        }
+        Kind::OrgSet => {
+            let got: Option<Vec<(&str, i64, &str)>> = list_of(v).and_then(|l| {
+                l.iter()
+                    .map(|x| match list_of(x)? {
+                        [Value::String(n), y, Value::String(p)] => Some((&**n, int_of(y)?, &**p)),
+                        _ => None,
+                    })
+                    .collect()
+            });
+            let want: Option<Vec<(&str, i64, &str)>> = j.as_array().and_then(|a| {
+                a.iter()
+                    .map(|o| {
+                        Some((
+                            o.get("organizationName")?.as_str()?,
+                            o.get("year")?.as_i64()?,
+                            o.get("placeName")?.as_str()?,
+                        ))
+                    })
+                    .collect()
+            });
+            match (got, want) {
+                (Some(g), Some(w)) => lists_equal(&g, &w),
+                _ => false,
+            }
+        }
     }
+}
+
+/// `x` to 10 decimal places, rounded up, as the driver's
+/// `ValidationEquality.doubleEquals` formats it; the scaling by 10^10 is
+/// exact for IC14's weights, multiples of 0.5.
+fn ceil10(x: f64) -> f64 {
+    (x * 1e10).ceil()
+}
+
+/// The elements of a list value; NULL is the empty list, as R-LDBCI's
+/// handlers read a NULL list (`CypherDb.java`).
+fn list_of(v: &Value) -> Option<&[Value]> {
+    match v {
+        Value::Null => Some(&[]),
+        Value::List(l) => Some(l),
+        _ => None,
+    }
+}
+
+/// The driver's `ListUtils.listsEqual`: the same length and the same set
+/// of elements.
+fn lists_equal<T: Ord>(a: &[T], b: &[T]) -> bool {
+    a.len() == b.len()
+        && a.iter().collect::<std::collections::BTreeSet<_>>()
+            == b.iter().collect::<std::collections::BTreeSet<_>>()
 }
 
 /// Compares the result `columns` and `rows` of a read with its expected
 /// JSON result under `spec`: row by row in order (the driver compares result
-/// lists with `List.equals`), each field under its kind. A singleton
-/// compares the first row.
+/// lists with `List.equals`), each field under its kind; for IC14
+/// ([`ReadSpec::set_ordered_by`]) as a set of rows whose ordering column is
+/// in order. A singleton compares the first row.
 ///
 /// # Errors
 ///
@@ -1555,21 +1737,91 @@ pub(crate) fn compare(
             shown.join("; ")
         ));
     }
-    for (n, (w, g)) in want.iter().zip(got).enumerate() {
-        let obj = w
-            .as_object()
-            .ok_or_else(|| format!("expected row {n} is not an object: {w}"))?;
-        for (fs, &i) in spec.fields.iter().zip(&at) {
-            let ev = field(obj, fs.keys).map_err(|e| format!("expected row {n}: {e}"))?;
-            if !same(fs.kind, &g[i], ev) {
+    let mut objs = Vec::with_capacity(want.len());
+    for (n, w) in want.iter().enumerate() {
+        objs.push(
+            w.as_object()
+                .ok_or_else(|| format!("expected row {n} is not an object: {w}"))?,
+        );
+    }
+    // The first field of row `g` that differs from expected row `obj`: its
+    // index in `spec.fields` and its expected value.
+    let differs =
+        |obj: &serde_json::Map<String, J>, g: &[Value]| -> Result<Option<(usize, J)>, String> {
+            for (k, (fs, &i)) in spec.fields.iter().zip(&at).enumerate() {
+                let ev = field(obj, fs.keys)?;
+                if !same(fs.kind, &g[i], ev) {
+                    return Ok(Some((k, ev.clone())));
+                }
+            }
+            Ok(None)
+        };
+    if let Some(col) = spec.set_ordered_by {
+        // The driver's `resultListEqual`: `ListUtils.listsEqual` over the
+        // rows (the same length and the same set), then the ordering
+        // column row by row.
+        for (n, obj) in objs.iter().enumerate() {
+            let mut found = false;
+            for g in got {
+                if differs(obj, g)
+                    .map_err(|e| format!("expected row {n}: {e}"))?
+                    .is_none()
+                {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
                 return Err(format!(
-                    "row {n}, field {} ({:?}): expected {ev}, actual {:?}\n  expected row: {w}\n  actual row:   {}",
-                    fs.column,
-                    fs.kind,
-                    g[i],
+                    "expected row {n} is not in the result\n  expected row: {}",
+                    want[n]
+                ));
+            }
+        }
+        for (n, g) in got.iter().enumerate() {
+            let mut found = false;
+            for obj in &objs {
+                if differs(obj, g)?.is_none() {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                return Err(format!(
+                    "actual row {n} is not expected\n  actual row: {}",
                     show(g)
                 ));
             }
+        }
+        let (k, fs) = spec
+            .fields
+            .iter()
+            .enumerate()
+            .find(|(_, fs)| fs.column == col)
+            .ok_or_else(|| format!("no field {col}"))?;
+        for (n, (obj, g)) in objs.iter().zip(got).enumerate() {
+            let ev = field(obj, fs.keys).map_err(|e| format!("expected row {n}: {e}"))?;
+            if !same(fs.kind, &g[at[k]], ev) {
+                return Err(format!(
+                    "row {n}, {col} out of order: expected {ev}, actual {:?}\n  actual row: {}",
+                    g[at[k]],
+                    show(g)
+                ));
+            }
+        }
+        return Ok(());
+    }
+    for (n, (obj, g)) in objs.iter().zip(got).enumerate() {
+        if let Some((k, ev)) = differs(obj, g).map_err(|e| format!("expected row {n}: {e}"))? {
+            let (fs, i) = (&spec.fields[k], at[k]);
+            return Err(format!(
+                "row {n}, field {} ({:?}): expected {ev}, actual {:?}\n  expected row: {}\n  actual row:   {}",
+                fs.column,
+                fs.kind,
+                g[i],
+                want[n],
+                show(g)
+            ));
         }
     }
     Ok(())
@@ -1785,50 +2037,11 @@ pub(crate) async fn read(
     Ok((columns, rows))
 }
 
-/// IC13: the endpoints, then ALG-013 between them; no row is -1, as R-LDBCI's
-/// `CypherIC13OperationHandler` reports zero records.
-async fn ic13(
-    on: On<'_>,
-    graph: &str,
-    params: Parameters,
-) -> Result<(Vec<String>, Vec<Vec<Value>>), String> {
-    let (_, ends) = read(on, graph, gql("interactive-complex-13-endpoints"), params).await?;
-    let none = || {
-        (
-            vec!["shortestPathLength".to_owned()],
-            vec![vec![Value::Int(-1)]],
-        )
-    };
-    let Some(row) = ends.first() else {
-        return Ok(none());
-    };
-    let config = Value::Record(
-        vec![
-            (Arc::from("sourceNode"), row[0].clone()),
-            (Arc::from("targetNode"), row[1].clone()),
-            (
-                Arc::from("nodeLabels"),
-                Value::List(vec![Value::String(Arc::from("Person"))].into()),
-            ),
-            (
-                Arc::from("relationshipTypes"),
-                Value::List(vec![Value::String(Arc::from("KNOWS"))].into()),
-            ),
-        ]
-        .into(),
-    );
-    let p = Parameters::from([("config".to_owned(), config)]);
-    let (columns, rows) = read(on, graph, gql("interactive-complex-13"), p).await?;
-    if rows.is_empty() {
-        Ok(none())
-    } else {
-        Ok((columns, rows))
-    }
-}
-
-/// Runs the translated read `ty` with `params` on graph `graph`: IC13 through
-/// [`ic13`], every other type as its file stands (the source's final
-/// `LIMIT n` is in the file since rmp #164).
+/// Runs the translated read `ty` with `params` on graph `graph`, its file as
+/// it stands (the source's final `LIMIT n` is in the file since rmp #164).
+/// IC13 with no row is one row of -1, as R-LDBCI's
+/// `CypherIC13OperationHandler` reports zero records (no path, or no such
+/// person).
 ///
 /// # Errors
 ///
@@ -1849,10 +2062,11 @@ pub(crate) async fn run_read(
         "{} is not a translated read",
         ty.code()
     );
-    if ty == OpType::Complex(13) {
-        return ic13(on, graph, params).await;
+    let (columns, rows) = read(on, graph, gql(&ty.name()), params).await?;
+    if ty == OpType::Complex(13) && rows.is_empty() {
+        return Ok((columns, vec![vec![Value::Int(-1)]]));
     }
-    read(on, graph, gql(&ty.name()), params).await
+    Ok((columns, rows))
 }
 
 /// Runs update `line` in one transaction: its main statement, then each
@@ -2275,6 +2489,11 @@ mod tests {
             ty(r#"{"personIdQ12":1,"tagClassName":"x","limit":20}"#),
             OpType::Complex(12)
         );
+        assert_eq!(
+            ty(r#"{"person1IdQ14StartNode":1,"person2IdQ14EndNode":2}"#),
+            OpType::Complex(14)
+        );
+        assert_eq!(ty(r#"{"messageForumId":1}"#), OpType::Short(6));
     }
 
     #[test]
@@ -2317,6 +2536,57 @@ mod tests {
         let e: J = serde_json::from_str(r#"{"shortestPathLength":3}"#).unwrap();
         assert!(compare(&ic13, &cols, &[vec![Value::Float(3.0)]], &e).is_ok());
         assert!(compare(&ic13, &cols, &[vec![Value::Float(3.5)]], &e).is_err());
+    }
+
+    /// rmp #206: the list, organisation and float kinds, and IC14's rows
+    /// as a set with the weights in order, as the driver compares them.
+    #[test]
+    fn list_and_set_comparison_follows_the_drivers_equality() {
+        let s = |x: &str| Value::String(Arc::from(x));
+        let list = |v: Vec<Value>| Value::List(v.into());
+        let j = |t: &str| serde_json::from_str::<J>(t).unwrap();
+        // TextSet: same length and set; NULL is the empty list.
+        let names = list(vec![s("b"), s("a")]);
+        assert!(same(Kind::TextSet, &names, &j(r#"["a","b"]"#)));
+        assert!(!same(Kind::TextSet, &names, &j(r#"["a","b","b"]"#)));
+        assert!(!same(Kind::TextSet, &names, &j(r#"["a","c"]"#)));
+        assert!(same(Kind::TextSet, &Value::Null, &j("[]")));
+        // OrgSet: [name, year, place] lists against objects.
+        let orgs = list(vec![
+            list(vec![s("U2"), Value::Int(2001), s("P2")]),
+            list(vec![s("U1"), Value::Int(2000), s("P1")]),
+        ]);
+        let want = j(r#"[{"organizationName":"U1","year":2000,"placeName":"P1"},
+                         {"organizationName":"U2","year":2001,"placeName":"P2"}]"#);
+        assert!(same(Kind::OrgSet, &orgs, &want));
+        let other = j(r#"[{"organizationName":"U1","year":2000,"placeName":"P1"},
+                          {"organizationName":"U2","year":2002,"placeName":"P2"}]"#);
+        assert!(!same(Kind::OrgSet, &orgs, &other));
+        assert!(same(Kind::OrgSet, &list(Vec::new()), &j("[]")));
+        // IntList: in order.
+        let path = list(vec![Value::Int(1), Value::Int(2)]);
+        assert!(same(Kind::IntList, &path, &j("[1,2]")));
+        assert!(!same(Kind::IntList, &path, &j("[2,1]")));
+        // Float: 10 decimal places, rounded up.
+        assert!(same(Kind::Float, &Value::Float(18.5), &j("18.5")));
+        assert!(same(Kind::Float, &Value::Int(3), &j("3.0")));
+        assert!(!same(Kind::Float, &Value::Float(18.0), &j("18.5")));
+        // IC14: paths of equal weight in any order; weights in order.
+        let ic14 = read_spec(OpType::Complex(14)).unwrap();
+        let cols = vec!["personIdsInPath".to_owned(), "pathWeight".to_owned()];
+        let row = |a: i64, w: f64| vec![list(vec![Value::Int(1), Value::Int(a)]), Value::Float(w)];
+        let e = j(r#"[{"personIdsInPath":[1,2],"pathWeight":2.0},
+                      {"personIdsInPath":[1,3],"pathWeight":1.0},
+                      {"personIdsInPath":[1,4],"pathWeight":1.0}]"#);
+        let ok = [row(2, 2.0), row(4, 1.0), row(3, 1.0)];
+        assert!(compare(&ic14, &cols, &ok, &e).is_ok());
+        let unsorted = [row(4, 1.0), row(2, 2.0), row(3, 1.0)];
+        assert!(compare(&ic14, &cols, &unsorted, &e).is_err());
+        let wrong = [row(2, 2.0), row(4, 1.0), row(5, 1.0)];
+        assert!(compare(&ic14, &cols, &wrong, &e).is_err());
+        // Every other list result compares in order.
+        let is2 = read_spec(OpType::Short(2)).unwrap();
+        assert!(is2.set_ordered_by.is_none());
     }
 
     #[test]

@@ -834,3 +834,69 @@ fn clustering_from_written_triangle_counts() {
         l.f.db.close().await.unwrap();
     });
 }
+
+/// rmp #222 AC 2: ALG-085 and ALG-086 on one directed cycle of 200 000
+/// nodes (a path of that depth from node 0, closed by one edge back) return
+/// on a blocking thread with a 2 MiB stack: one component of every node
+/// and one condensation row. The recursive search overflowed such a stack
+/// at a depth of a few thousand nodes (about 1 KiB per level) and aborted
+/// the process.
+#[test]
+fn scc_and_condensation_return_on_a_path_deeper_than_the_stack() {
+    use crate::test_support::generator::{GenEdge, GenNode, OracleGraph};
+    const N: usize = 200_000;
+    let g = OracleGraph {
+        nodes: (0..N)
+            .map(|i| GenNode {
+                labels: vec!["V".to_owned()],
+                props: vec![("uid".to_owned(), Value::Int(i as i64))],
+            })
+            .collect(),
+        edges: (0..N)
+            .map(|i| GenEdge {
+                src: i,
+                dst: (i + 1) % N,
+                ty: "E".to_owned(),
+                props: Vec::new(),
+            })
+            .collect(),
+        directed: true,
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .thread_stack_size(2 << 20)
+        .build()
+        .expect("a runtime")
+        .block_on(async {
+            let dir = crate::test_support::graph_dir();
+            let db = crate::Database::create(
+                dir.path(),
+                crate::test_support::no_flush(),
+                CAP,
+                crate::test_support::OWNER,
+                crate::Options::new(std::sync::Arc::new(crate::test_support::algo::AllowAll)),
+            )
+            .await
+            .expect("create");
+            let s = db
+                .session(crate::test_support::OWNER, None, None)
+                .await
+                .expect("session");
+            let files = tempfile::tempdir().expect("a directory for the CSV files");
+            crate::test_support::generator::write_oracle(files.path(), &g);
+            crate::test_support::generator::load_oracle(&s, files.path()).await;
+            let config = record(&[("nodeLabels", txt("V")), ("relationshipTypes", txt("E"))]);
+            let scc = rows(&s, "CALL gds.scc.stream($c)", param("c", config.clone()))
+                .await
+                .unwrap();
+            assert_eq!(scc.len(), N);
+            assert!(scc.iter().all(|r| r[1] == scc[0][1]), "one component");
+            let cond = rows(&s, "CALL gds.condensation.stream($c)", param("c", config)).await;
+            match cond {
+                Ok(r) => assert_eq!(r.len(), 1, "one condensation row"),
+                Err(e) => panic!("ALG-086: {e}"),
+            }
+            drop(s);
+            db.close().await.unwrap();
+        });
+}

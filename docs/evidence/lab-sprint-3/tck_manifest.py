@@ -32,6 +32,21 @@ sys.path.insert(0, ROUND_S)
 import feature_map as fm  # noqa: E402
 import tck_select as ts  # noqa: E402
 
+FEATURES_RS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..",
+                           "src", "query", "features", "mod.rs")
+
+
+def supported():
+    """The engine's supported optional features: the codes of `SUPPORTED` in
+    `src/query/features/mod.rs` (TS-30 selection rule 2 reads the supported set)."""
+    text = open(FEATURES_RS, encoding="utf-8").read()
+    body = re.search(r"pub\(crate\) const SUPPORTED: \[&str; \d+\] = \[(.*?)\];", text, re.S)
+    return set(re.findall(r'"(\w+)"', body.group(1)))
+
+
+# The selection follows the engine's current supported set, not the round-S set of 2026-10-08.
+fm.APPROVED = supported()
+
 
 def instances(path, graph_text):
     """(scenario line, row cells, tags, texts, graphs) per instance of one .feature file.

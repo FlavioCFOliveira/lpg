@@ -2168,3 +2168,302 @@ mod exists_cost {
         tx.commit().unwrap();
     }
 }
+
+/// rmp #212: a scan over nodes written earlier in the same transaction (an
+/// index read merged with the transaction's own writes) returns batches of
+/// at most `BATCH` rows; the `AssertingOperator` each operator is wrapped
+/// in panics on a larger one.
+mod own_write_batches {
+    use super::support::{rows, rows_in, session};
+    use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
+    use crate::index::{Entity, SchemaKind};
+    use crate::query::exec::{BATCH, Params, explain};
+    use crate::tx::tests::db;
+    use crate::tx::{Isolation, Transaction};
+    use crate::types::Value;
+
+    /// More nodes than a batch holds (the 2 000 of the rmp #212
+    /// reproduction), so a scan over them needs two chunks.
+    const N: i64 = 2_000;
+
+    fn list(n: std::ops::Range<i64>) -> Value {
+        Value::List(n.map(Value::Int).collect::<Vec<_>>().into())
+    }
+
+    fn params(fields: &[(&str, Value)]) -> Params {
+        fields
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect()
+    }
+
+    /// The operator names of the plan of `text` in `tx`.
+    fn plan(tx: &mut Transaction, text: &str, p: &Params) -> Vec<String> {
+        fn walk(d: &crate::query::plan::Description, out: &mut Vec<String>) {
+            out.push(d.name.clone());
+            d.children.iter().for_each(|c| walk(c, out));
+        }
+        let d = explain(text, tx, &session(), p).unwrap();
+        let mut out = Vec::new();
+        walk(&d, &mut out);
+        out
+    }
+
+    /// The sorted `id`s `text` returns in `tx`.
+    fn ids(tx: &mut Transaction, text: &str) -> Vec<i64> {
+        let mut v: Vec<i64> = rows_in(tx, text, &Params::new())
+            .unwrap()
+            .into_iter()
+            .map(|r| match r[0] {
+                Value::Int(i) => i,
+                ref other => panic!("{other:?}"),
+            })
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    fn insert(tx: &mut Transaction, n: std::ops::Range<i64>) {
+        rows_in(
+            tx,
+            "FOR i IN $ids INSERT (:N {id: i})",
+            &params(&[("ids", list(n))]),
+        )
+        .unwrap();
+    }
+
+    /// The reproduction of rmp #212: 2 000 nodes inserted, then matched
+    /// by label in the same transaction; and a plain label scan over them.
+    #[test]
+    fn label_scan_over_own_inserts() {
+        const { assert!(N as usize > BATCH) };
+        let (_d, e) = db();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        insert(&mut tx, 0..N);
+        let q = "FOR r IN $rows MATCH (a:N {id: r.s}), (b:N {id: r.d}) INSERT (a)-[:E]->(b)";
+        let rec = |s: i64, d: i64| {
+            Value::Record(
+                vec![
+                    (crate::sync::Arc::from("s"), Value::Int(s)),
+                    (crate::sync::Arc::from("d"), Value::Int(d)),
+                ]
+                .into(),
+            )
+        };
+        let p = params(&[(
+            "rows",
+            Value::List(vec![rec(0, N - 1), rec(N - 1, 1)].into()),
+        )]);
+        assert!(
+            plan(&mut tx, q, &p).iter().any(|n| n == "NodeByLabelScan"),
+            "a label scan"
+        );
+        rows_in(&mut tx, q, &p).unwrap();
+        assert_eq!(
+            ids(&mut tx, "MATCH (n:N) RETURN n.id"),
+            (0..N).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            rows_in(
+                &mut tx,
+                "MATCH ()-[r:E]->() RETURN count(r)",
+                &Params::new()
+            )
+            .unwrap(),
+            vec![vec![Value::Int(2)]]
+        );
+        tx.commit().unwrap();
+    }
+
+    /// The merge of committed and own-write keys: committed nodes, some
+    /// changed (their derived key equals their committed one), some
+    /// deleted, and new ones, read by a label scan and by a range seek.
+    #[test]
+    fn scans_merge_committed_and_own_keys() {
+        let (_d, e) = db();
+        let l = e.token(TokenKind::Label, "N").unwrap();
+        let k = e.token(TokenKind::PropertyKey, "id").unwrap();
+        let ix = e
+            .create_index(DEFAULT_GRAPH_ID, SchemaKind::Range, Entity::Node, l, &[k])
+            .unwrap();
+        e.wait_index(ix).unwrap();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        insert(&mut tx, 0..N);
+        tx.commit().unwrap();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        insert(&mut tx, N..2 * N);
+        let each = |tx: &mut Transaction, q: &str, keep: fn(&i64) -> bool| {
+            let v: Vec<Value> = (0..N).filter(keep).map(Value::Int).collect();
+            rows_in(tx, q, &params(&[("ids", Value::List(v.into()))])).unwrap();
+        };
+        each(
+            &mut tx,
+            "FOR i IN $ids MATCH (n:N {id: i}) SET n.x = 1",
+            |i| i % 3 == 0,
+        );
+        each(&mut tx, "FOR i IN $ids MATCH (n:N {id: i}) DELETE n", |i| {
+            i % 7 == 1
+        });
+        let want: Vec<i64> = (0..2 * N).filter(|i| *i >= N || i % 7 != 1).collect();
+        let seek = "MATCH (n:N) WHERE n.id >= 0 RETURN n.id";
+        assert!(
+            plan(&mut tx, seek, &Params::new())
+                .iter()
+                .any(|n| n == "NodeIndexSeekByRange"),
+            "a range seek"
+        );
+        assert_eq!(ids(&mut tx, seek), want);
+        assert_eq!(ids(&mut tx, "MATCH (n:N) RETURN n.id"), want);
+        tx.commit().unwrap();
+        assert_eq!(
+            rows(&e, "MATCH (n:N) RETURN count(n)"),
+            vec![vec![Value::Int(want.len() as i64)]]
+        );
+    }
+}
+
+/// rmp #214: a chunk whose entries all belong to elements deleted in the
+/// current transaction yields no row but does not end the read. Each
+/// chunked reader of a query is checked over 1 100 committed elements of
+/// which this transaction deleted the first 1 050, more than one
+/// `BATCH`-entry chunk, so the first chunk holds deleted entries only.
+mod deleted_chunks {
+    use super::support::{rows_in, session};
+    use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
+    use crate::index::{Entity, SchemaKind};
+    use crate::query::exec::{BATCH, Params, explain};
+    use crate::tx::tests::db;
+    use crate::tx::{Isolation, Transaction};
+    use crate::types::Value;
+
+    /// The committed elements.
+    const N: i64 = 1_100;
+    /// The elements deleted in the reading transaction: ids `0..CUT`.
+    const CUT: i64 = 1_050;
+
+    fn ids_param(n: std::ops::Range<i64>) -> Params {
+        std::iter::once((
+            "ids".to_owned(),
+            Value::List(n.map(Value::Int).collect::<Vec<_>>().into()),
+        ))
+        .collect()
+    }
+
+    /// The operator names of the plan of `text` in `tx`.
+    fn plan(tx: &mut Transaction, text: &str) -> Vec<String> {
+        fn walk(d: &crate::query::plan::Description, out: &mut Vec<String>) {
+            out.push(d.name.clone());
+            d.children.iter().for_each(|c| walk(c, out));
+        }
+        let d = explain(text, tx, &session(), &Params::new()).unwrap();
+        let mut out = Vec::new();
+        walk(&d, &mut out);
+        out
+    }
+
+    /// The sorted integers of column 0 of `text` in `tx`, NULLs (the nodes
+    /// without an `id`) left out,
+    /// after checking that its plan holds operator `op`.
+    fn ints(tx: &mut Transaction, text: &str, op: &str) -> Vec<i64> {
+        let p = plan(tx, text);
+        assert!(p.iter().any(|n| n == op), "{text}: no {op} in {p:?}");
+        let mut v: Vec<i64> = rows_in(tx, text, &Params::new())
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| match r[0] {
+                Value::Int(i) => Some(i),
+                Value::Null => None,
+                ref other => panic!("{other:?}"),
+            })
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    #[test]
+    fn scans_read_past_chunks_of_deleted_elements() {
+        const { assert!(CUT as usize > BATCH && N > CUT) };
+        let (_d, e) = db();
+        let l = e.token(TokenKind::Label, "N").unwrap();
+        for p in ["id", "g"] {
+            let k = e.token(TokenKind::PropertyKey, p).unwrap();
+            let ix = e
+                .create_index(DEFAULT_GRAPH_ID, SchemaKind::Range, Entity::Node, l, &[k])
+                .unwrap();
+            e.wait_index(ix).unwrap();
+        }
+        // `N` nodes, each the target of one `:E` edge from the hub `:H`,
+        // and `N` parallel `:P` edges from the hub to node `:B`.
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        rows_in(&mut tx, "INSERT (:H), (:B)", &Params::new()).unwrap();
+        rows_in(
+            &mut tx,
+            "FOR i IN $ids MATCH (h:H) INSERT (h)-[:E]->(:N {id: i, g: 0})",
+            &ids_param(0..N),
+        )
+        .unwrap();
+        rows_in(
+            &mut tx,
+            "FOR i IN $ids MATCH (h:H), (b:B) INSERT (h)-[:P {id: i}]->(b)",
+            &ids_param(0..N),
+        )
+        .unwrap();
+        // `N` more `:N` nodes without an `id`, each with its own `g`, so
+        // that `g = 0` looks selective and is planned as an index seek.
+        rows_in(
+            &mut tx,
+            "FOR i IN $ids INSERT (:N {g: i})",
+            &ids_param(1..N + 1),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        rows_in(
+            &mut tx,
+            &format!("MATCH (n:N) WHERE n.id < {CUT} DETACH DELETE n"),
+            &Params::new(),
+        )
+        .unwrap();
+        rows_in(
+            &mut tx,
+            &format!("MATCH (:H)-[r:P]->(:B) WHERE r.id < {CUT} DELETE r"),
+            &Params::new(),
+        )
+        .unwrap();
+        let want: Vec<i64> = (CUT..N).collect();
+        // Every reader is checked before the test fails, so that a failure
+        // names each one that reads too few rows.
+        let mut wrong = Vec::new();
+        for (q, op) in [
+            // The reproduction of rmp #214.
+            ("MATCH (n:N) RETURN n.id", "NodeByLabelScan"),
+            (
+                "MATCH (n:N) WHERE n.id >= 0 RETURN n.id",
+                "NodeIndexSeekByRange",
+            ),
+            ("MATCH (n:N) WHERE n.g = 0 RETURN n.id", "NodeIndexSeek"),
+            ("MATCH (n) RETURN n.id", "AllNodesScan"),
+            ("MATCH (:H)-[:E]->(n) RETURN n.id", "Expand(All)"),
+            (
+                "MATCH (h:H), (b:B) MATCH (h)-[r:P]->(b) RETURN r.id",
+                "Expand(Into)",
+            ),
+            (
+                "MATCH (h:H), (b:B) MATCH (h)-[r]->(b) RETURN r.id",
+                "Expand(Into)",
+            ),
+        ] {
+            let got = ints(&mut tx, q, op);
+            if got != want {
+                wrong.push(format!("{op}: {q} returned {} rows", got.len()));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "expected {} rows each: {wrong:#?}",
+            want.len()
+        );
+        tx.commit().unwrap();
+    }
+}

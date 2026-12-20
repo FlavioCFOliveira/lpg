@@ -591,6 +591,32 @@ pub(crate) struct Built<'e> {
     pub(crate) pages: u64,
 }
 
+/// The pages of a build without the backup-or-load latch, written and
+/// synced: a [`Built`] that a thread can return ([`Built`] may hold a
+/// latch guard, which stays on its thread). Dropping it releases its
+/// pages.
+pub(crate) struct Pages<'e> {
+    lease: Lease<'e>,
+    id: u64,
+    root: u64,
+    entries: u64,
+    pages: u64,
+}
+
+impl<'e> Pages<'e> {
+    /// The build, to be installed ([`Built::install_args`]).
+    pub(crate) fn built(self) -> Built<'e> {
+        Built {
+            lease: self.lease,
+            _load: None,
+            id: self.id,
+            root: self.root,
+            entries: self.entries,
+            pages: self.pages,
+        }
+    }
+}
+
 impl Built<'_> {
     /// What the install commit needs ([`Install`]).
     pub(crate) fn install_args(&self) -> Install {
@@ -727,6 +753,22 @@ impl Engine {
         self.bulk_build_pages_with(source, id, keys, None)
     }
 
+    /// [`Engine::bulk_build_pages_into`] whose result a thread can hand to
+    /// another ([`Pages`]): the trees of a fast initial load with more than
+    /// one worker are built on threads of their own (rmp #216).
+    ///
+    /// # Errors
+    ///
+    /// As [`Engine::bulk_build_pages`].
+    pub(crate) fn bulk_build_into_pages(
+        &self,
+        source: &mut dyn SortedEntries,
+        id: u64,
+        keys: Keys,
+    ) -> Result<Pages<'_>> {
+        self.build_pages_of(source, id, keys)
+    }
+
     fn bulk_build_pages_with<'e>(
         &'e self,
         source: &mut dyn SortedEntries,
@@ -734,15 +776,31 @@ impl Engine {
         keys: Keys,
         load: Option<crate::sync::MutexGuard<'e, ()>>,
     ) -> Result<Built<'e>> {
+        let p = self.build_pages_of(source, id, keys)?;
+        Ok(Built {
+            lease: p.lease,
+            _load: load,
+            id: p.id,
+            root: p.root,
+            entries: p.entries,
+            pages: p.pages,
+        })
+    }
+
+    fn build_pages_of(
+        &self,
+        source: &mut dyn SortedEntries,
+        id: u64,
+        keys: Keys,
+    ) -> Result<Pages<'_>> {
         let core = self.core();
         core.health.check()?;
         let store = core.store();
         let mut lease = Lease::new(self, id);
         let (root, entries, pages) = build_pages(&store, &mut lease, id, keys, source)?;
         core.data.sync()?;
-        Ok(Built {
+        Ok(Pages {
             lease,
-            _load: load,
             id,
             root,
             entries,

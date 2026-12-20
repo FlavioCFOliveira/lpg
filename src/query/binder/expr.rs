@@ -99,6 +99,8 @@ impl Binder<'_> {
         let what = match e {
             Expr::Lit(Value::Bool(_) | Value::Null) => return Ok(()),
             Expr::Lit(v) => crate::query::expr::type_name(v).to_string(),
+            // A list constructor is folded only after binding (rmp #202).
+            Expr::Call(Func::List, _) => "LIST".to_string(),
             Expr::Slot(s) => match self.slots[*s].ty {
                 crate::query::bound::Ty::Node => "a node reference".to_string(),
                 crate::query::bound::Ty::Edge => "an edge reference".to_string(),
@@ -190,6 +192,17 @@ impl Binder<'_> {
             A::BindingTable(_) => return Err(unsupported("GE02")),
             A::Function(f) => self.bind_function(f, ctx)?,
             A::Aggregate(a) => self.bind_aggregate(a, ctx)?,
+            A::Literal(ast::Literal::List { elements, .. }) => {
+                // listValueConstructorByEnumeration (GV50, rmp #202):
+                // `LIST` and `ARRAY` are synonyms; the elements are value
+                // expressions, folded to a literal when all are constant.
+                gate("GV50")?;
+                let mut out = Vec::with_capacity(elements.len());
+                for x in elements {
+                    out.push(*self.sub(x, ctx)?);
+                }
+                Expr::Call(Func::List, out)
+            }
             A::Literal(l) => Expr::Lit(self.literal(l)?),
             A::Parameter(p) => Expr::Param(self.param(p)),
             A::SessionUser => Expr::SessionUser,
@@ -199,6 +212,22 @@ impl Binder<'_> {
             },
             A::Property { source, name } => {
                 let src = self.sub(source, ctx)?;
+                // A group variable (G035) holds a list of elements, not
+                // one element: 22G13 "invalid group variable value"
+                // (gql-compat @ `9de1991`
+                // `condition/22g13/group-variable-used-as-one-value`;
+                // GQ17, element-wise group operations, is not supported).
+                if let Expr::Slot(s) = *src
+                    && self.slots[s].degree == crate::query::bound::Degree::Group
+                {
+                    return Err(Error::new(
+                        codes::C22G13,
+                        format!(
+                            "invalid group variable value: a property of the group variable '{}'",
+                            self.slots[s].name
+                        ),
+                    ));
+                }
                 if let Expr::Slot(s) = *src
                     && self.slots[s].kind == VarKind::Value
                     && self.slots[s].ty != crate::query::bound::Ty::Any
@@ -211,8 +240,15 @@ impl Binder<'_> {
                 Expr::Prop(src, self.tok(TokenKind::PropertyKey, &name.0))
             }
             A::Parenthesized(x) => *self.sub(x, ctx)?,
-            A::Path(_) => return Err(unsupported("GE06")),
-            A::ValueQuery(_) => return Err(unsupported("GQ18")),
+            A::Path(elements) => {
+                gate("GE06")?;
+                let mut args = Vec::with_capacity(elements.len());
+                for x in elements {
+                    args.push(*self.sub(x, ctx)?);
+                }
+                Expr::Call(Func::PathValue, args)
+            }
+            A::ValueQuery(p) => self.at(p.1, |b| b.bind_value_query(&p.0))?,
             A::Case(c) => self.bind_case(c, ctx)?,
             A::Cast { .. } => return Err(unsupported("GA05")),
             A::ElementId(_) => return Err(unsupported("G100")),
@@ -242,7 +278,10 @@ impl Binder<'_> {
                     ast::GeneralSetFunction::Sum => AggKind::Sum,
                     ast::GeneralSetFunction::StddevSamp => AggKind::StddevSamp,
                     ast::GeneralSetFunction::StddevPop => AggKind::StddevPop,
-                    ast::GeneralSetFunction::CollectList => return Err(unsupported("GF10")),
+                    ast::GeneralSetFunction::CollectList => {
+                        gate("GF10")?;
+                        AggKind::CollectList
+                    }
                 };
                 ctx.in_aggregate = true;
                 let x = self.at(expr.1, |b| b.bind_expr(&expr.0, ctx));
@@ -318,6 +357,45 @@ impl Binder<'_> {
         self.reads = true;
         self.subqueries.push(sub);
         Ok(Expr::Exists(self.subqueries.len() - 1))
+    }
+
+    /// `VALUE { … }` (GQ18, rmp #198): a nested query bound as a subquery
+    /// over the same frame, as `EXISTS { … }` is, so it reads the outer
+    /// variables of the row it is evaluated on. Its result must be one
+    /// column, and it must not write: a query specification holds only
+    /// query statements (`GQL.g4` `nestedQuerySpecification`), so both are
+    /// syntax rule violations (42000), as in zu @ `a821319`
+    /// `crates/zu-query/src/binder.rs` `bind_value_query`.
+    fn bind_value_query(&mut self, p: &ast::Procedure) -> Result<Expr, Error> {
+        gate("GQ18")?;
+        let scope = self.scope.clone();
+        let parts = std::mem::take(&mut self.parts);
+        let columns = std::mem::take(&mut self.columns);
+        let writes = std::mem::replace(&mut self.writes, false);
+        let r = self.bind_nested(p);
+        let wrote = self.writes;
+        let result = std::mem::replace(&mut self.columns, columns);
+        let sub = std::mem::replace(&mut self.parts, parts);
+        self.writes = writes;
+        self.scope = scope;
+        r?;
+        if wrote {
+            return Err(rule(
+                "a value query expression may not modify data: its nested query is a query",
+            ));
+        }
+        let column = match result.as_slice() {
+            [(_, s)] => *s,
+            _ => {
+                return Err(rule(&format!(
+                    "a value query expression returns one column, not {}",
+                    result.len()
+                )));
+            }
+        };
+        self.reads = true;
+        self.subqueries.push(sub);
+        Ok(Expr::ValueQuery(self.subqueries.len() - 1, column))
     }
 
     fn bind_case(&mut self, c: &ast::Case, ctx: &mut ExprCtx<'_>) -> Result<Expr, Error> {
@@ -452,11 +530,22 @@ impl Binder<'_> {
                         Func::Abs
                     }
                     ast::UnaryFunction::ByteLength => return Err(unsupported("GV35")),
-                    ast::UnaryFunction::PathLength | ast::UnaryFunction::Elements => {
-                        return Err(unsupported("GF04"));
+                    ast::UnaryFunction::PathLength => {
+                        gate("GF04")?;
+                        Func::PathLength
                     }
-                    ast::UnaryFunction::Cardinality => return Err(unsupported("GF12")),
-                    ast::UnaryFunction::Size => return Err(unsupported("GF13")),
+                    ast::UnaryFunction::Elements => {
+                        gate("GF04")?;
+                        Func::Elements
+                    }
+                    ast::UnaryFunction::Cardinality => {
+                        gate("GF12")?;
+                        Func::Cardinality
+                    }
+                    ast::UnaryFunction::Size => {
+                        gate("GF13")?;
+                        Func::Size
+                    }
                     ast::UnaryFunction::Sin
                     | ast::UnaryFunction::Cos
                     | ast::UnaryFunction::Tan
@@ -487,7 +576,10 @@ impl Binder<'_> {
                         return Err(unsupported("GF01"));
                     }
                     ast::BinaryFunction::Log => return Err(unsupported("GF03")),
-                    ast::BinaryFunction::TrimList => return Err(unsupported("GV50")),
+                    ast::BinaryFunction::TrimList => {
+                        gate("GV50")?;
+                        Func::TrimList
+                    }
                 };
                 Expr::Call(func, vec![*self.sub(left, ctx)?, *self.sub(right, ctx)?])
             }

@@ -105,6 +105,15 @@ pub(crate) enum Error {
     /// A node to delete still has edges: GQLSTATUS G1001, "edges still
     /// exist" (ISO/IEC 39075 conditions insert).
     EdgesStillExist,
+    /// An edge to insert has an endpoint node that this transaction
+    /// deleted: GQLSTATUS G1002, "endpoint node is deleted" (ISO/IEC 39075
+    /// conditions insert).
+    EndpointDeleted,
+    /// An edge to insert has an endpoint node that the working graph does
+    /// not hold but another graph the snapshot sees does (element
+    /// identifiers are engine-wide): GQLSTATUS G1003, "endpoint node not
+    /// in current working graph" (ISO/IEC 39075 conditions insert).
+    EndpointElsewhere,
     /// A write, a commit or a constraint creation met data that violates
     /// a constraint (TS-18, FR-IDX-002, FR-IDX-004).
     ConstraintViolation(Violation),
@@ -255,6 +264,10 @@ impl fmt::Display for Error {
             Error::NotEmpty => f.write_str("the directory or schema still holds an object"),
             Error::GraphTypeInUse => f.write_str("a graph still uses the graph type"),
             Error::EdgesStillExist => f.write_str("the node still has edges"),
+            Error::EndpointDeleted => f.write_str("an endpoint node of the edge is deleted"),
+            Error::EndpointElsewhere => {
+                f.write_str("an endpoint node of the edge is not in the current working graph")
+            }
             Error::ConstraintViolation(rule) => write!(f, "constraint violation: {}", rule.text()),
         }
     }
@@ -310,12 +323,17 @@ impl Error {
                 Missing::Graph | Missing::GraphType | Missing::ParentObject => codes::C22N51,
                 Missing::PopulatingIndex | Missing::OnlineIndex => codes::C22N69,
                 // The executor addresses only elements its own snapshot
-                // read, so a missing element is an internal failure
-                // (spec-alignment item: `interfaces.md` names no code).
+                // read and this transaction did not delete (a deleted
+                // endpoint is `EndpointDeleted`, one of another graph
+                // `EndpointElsewhere`), so a missing element is an internal
+                // failure (spec-alignment item: `interfaces.md` names no
+                // code).
                 Missing::Node | Missing::Edge | Missing::EndpointNode => codes::C50N00,
             },
             Error::NotEmpty | Error::GraphTypeInUse => codes::CG1000,
             Error::EdgesStillExist => codes::CG1001,
+            Error::EndpointDeleted => codes::CG1002,
+            Error::EndpointElsewhere => codes::CG1003,
             Error::ConstraintViolation(rule) => match rule {
                 Violation::DuplicateValues | Violation::ValueInUse => codes::C22N79,
                 Violation::MissingProperty => codes::C22N77,
@@ -452,6 +470,8 @@ mod tests {
             (Error::NotEmpty, "G1000"),
             (Error::GraphTypeInUse, "G1000"),
             (Error::EdgesStillExist, "G1001"),
+            (Error::EndpointDeleted, "G1002"),
+            (Error::EndpointElsewhere, "G1003"),
             (
                 Error::ConstraintViolation(Violation::DuplicateValues),
                 "22N79",
@@ -468,7 +488,7 @@ mod tests {
             // Every message names what failed, without the code.
             assert!(!kind.to_string().is_empty());
         }
-        // Each top-level kind appears: 26 kinds, with the sub-kinds of
+        // Each top-level kind appears: 27 kinds, with the sub-kinds of
         // `NotFound` and `ConstraintViolation` listed separately.
         let mut names: Vec<String> = kinds
             .iter()
@@ -481,7 +501,7 @@ mod tests {
             })
             .collect();
         names.dedup();
-        assert_eq!(names.len(), 26);
+        assert_eq!(names.len(), 28);
         // The two codes of Sprint 2 are unchanged (TS-15).
         assert_eq!(Error::Serialization.gqlstatus().code(), "25N11");
         assert_eq!(Error::Deadlock.gqlstatus().code(), "50N05");

@@ -174,6 +174,10 @@ struct Probe {
     /// A second build in the same transaction, the pages now cached: its
     /// heap peak, reservation and the bytes of the frames it added.
     warm: Mutex<(u64, u64, u64)>,
+    /// The arrays of a third build, on 16 workers.
+    parallel: Mutex<Option<Arrays>>,
+    /// Whether the first build took the label path (rmp #228).
+    label_path: Mutex<Option<bool>>,
 }
 
 impl ReadProcedure for Probe {
@@ -191,8 +195,10 @@ impl ReadProcedure for Probe {
                 &g,
                 &self.spec,
                 self.orientation,
+                1,
             ));
         });
+        *self.label_path.lock().unwrap() = Some(projection::LABEL_PATH.with(std::cell::Cell::get));
         *self.heap.lock().unwrap() = info.bytes_max;
         *self.reserved.lock().unwrap() = mem.reserved();
         *self.pool.lock().unwrap() = frames(&mem) - before;
@@ -264,10 +270,19 @@ impl ReadProcedure for Probe {
                 &g,
                 &self.spec,
                 self.orientation,
+                1,
             ));
         });
         again.expect("built")?;
         *self.warm.lock().unwrap() = (info.bytes_max, mem.reserved(), frames(&mem) - before);
+        drop(mem);
+        // rmp #219: the build on 16 workers writes the same arrays.
+        let mut mem = Mem::new(cx.tx, cx.st);
+        let Any::Small(q) = projection::build(&mut mem, &g, &self.spec, self.orientation, 16)?
+        else {
+            panic!("a small projection");
+        };
+        *self.parallel.lock().unwrap() = Some(Arrays::of(&q));
         Ok(Box::new(std::iter::empty()))
     }
 }
@@ -285,6 +300,8 @@ async fn project(db: &Database, s: &Session, spec: Spec, orientation: Orientatio
         reserved: Mutex::new(0),
         pool: Mutex::new(0),
         warm: Mutex::new((0, 0, 0)),
+        parallel: Mutex::new(None),
+        label_path: Mutex::new(None),
     });
     let name = format!("algo_probe_{}", Arc::as_ptr(&p) as usize);
     db.register_procedure(Signature::new(&name, vec![], &[]), p.clone())
@@ -294,6 +311,15 @@ async fn project(db: &Database, s: &Session, spec: Spec, orientation: Orientatio
     assert_eq!(
         disk, oracle,
         "rmp #93: a disk array differs from the oracle's"
+    );
+    assert_eq!(
+        p.parallel
+            .lock()
+            .unwrap()
+            .take()
+            .expect("built on 16 workers"),
+        disk,
+        "rmp #219: the projection built on 16 workers differs"
     );
     p
 }
@@ -970,9 +996,22 @@ fn write_mode_and_signatures() {
         while let Ok(r) = engine.core().pool.reserve(64 << 10) {
             taken.push(r);
         }
-        // 256 KiB free: the run's 128 KiB chunk fits, 20 × 20 KB of new
-        // records do not, so the write set spills.
-        taken.truncate(taken.len() - 4);
+        // What is left below 64 KiB too, so that the free memory below
+        // does not depend on the pool's fixed charge modulo 64 KiB (rmp #197:
+        // an 8-byte larger frame moved it by 32 KiB and the statement no
+        // longer fitted).
+        let mut rest = Vec::new();
+        while let Ok(r) = engine.core().pool.reserve(1 << 10) {
+            rest.push(r);
+        }
+        // 312 KiB free: the run's 128 KiB chunk fits, 20 × 20 KB of new
+        // records do not, so the write set spills. Measured 2026-12-14: the
+        // statement needs more than 296 KiB (fails at 256 + 40 KiB) and the
+        // commit still fails at 256 + 64 KiB; 312 KiB is inside that window.
+        taken.truncate(taken.len() - 5);
+        for _ in 0..8 {
+            rest.push(engine.core().pool.reserve(1 << 10).unwrap());
+        }
         let t = s.begin(TransactionOptions::default()).await.unwrap();
         let row = drain(
             t.execute("CALL gds.pageRank.write($c)", param("c", w.clone()))
@@ -987,6 +1026,7 @@ fn write_mode_and_signatures() {
         assert_eq!(scored(&s).await, int(0), "the failed commit wrote nothing");
         assert!(acc.peak() <= acc.cap());
         drop(taken);
+        drop(rest);
         let t = s.begin(TransactionOptions::default()).await.unwrap();
         let row = drain(
             t.execute("CALL gds.pageRank.write($c)", param("c", w))
@@ -1012,11 +1052,11 @@ fn write_mode_and_signatures() {
 fn lab_zipf_projection_memory() {
     current(async {
         let files = tempfile::tempdir().unwrap();
-        let g = crate::lab::generator::power_law(11, 20_000, 200_000, true, true);
-        crate::lab::generator::write_oracle(files.path(), &g);
+        let g = crate::test_support::generator::power_law(11, 20_000, 200_000, true, true);
+        crate::test_support::generator::write_oracle(files.path(), &g);
         let cap: u64 = 64 << 20;
         let (_d, db, s) = new_db(cap).await;
-        crate::lab::generator::load_oracle(&s, files.path()).await;
+        crate::test_support::generator::load_oracle(&s, files.path()).await;
         let engine = db.engine_handle();
         let before = engine.accountant().peak();
         let probe = project(&db, &s, Spec::default(), Orientation::Natural).await;
@@ -1091,9 +1131,9 @@ async fn fails(t: &crate::Transaction, gql: &str, params: Parameters) -> Error {
 /// `s`'s database by the fast load.
 async fn load_lab(s: &Session, seed: u64, n: usize, m: usize) {
     let files = tempfile::tempdir().expect("a directory for the CSV files");
-    let g = crate::lab::generator::power_law(seed, n, m, false, true);
-    crate::lab::generator::write_oracle(files.path(), &g);
-    crate::lab::generator::load_oracle(s, files.path()).await;
+    let g = crate::test_support::generator::power_law(seed, n, m, false, true);
+    crate::test_support::generator::write_oracle(files.path(), &g);
+    crate::test_support::generator::load_oracle(s, files.path()).await;
 }
 
 /// A seeded random multigraph in `s` (rmp #93 acceptance): `n` nodes with
@@ -1296,14 +1336,16 @@ fn a_read_failure_mid_run_fails_the_statement() {
             )
         };
         // A successful run, its reads counted; the next run fails at the
-        // read half-way through, inside the iterations (the build reads a
-        // few hundred blocks, the 20 iterations tens of thousands).
+        // read half-way through. The projection keeps the blocks it
+        // verified (rmp #218), so a run of this small graph reads each
+        // block about once: before, the 20 iterations read tens of
+        // thousands.
         let (gql, ps) = stream();
         rows(&s, gql, ps.clone()).await.unwrap();
         let before = fault.count(Kind::ReadAt);
         assert_eq!(rows(&s, gql, ps).await.unwrap().len(), 500);
         let per_run = fault.count(Kind::ReadAt) - before;
-        assert!(per_run > 1000, "{per_run} reads per run");
+        assert!(per_run > 2, "{per_run} reads per run");
         for (gql, ps) in [stream(), write()] {
             fault.fail_nth(
                 Kind::ReadAt,
@@ -1577,4 +1619,250 @@ crate::test_support::lpg_test! {
         drop(s);
         db.close().await.unwrap();
     }
+}
+
+/// rmp #196 AC 2: each phase of a run, projection and compute, gives one
+/// sample of its time and of its peak reservation to the metric
+/// histograms, once per `CALL`; PROFILE credits both phases' figures to
+/// the `ProcedureCall` operator only.
+#[test]
+fn algorithm_phases_appear_as_metrics_and_in_profile() {
+    use crate::obs::names::algorithms::{
+        COMPUTE_DURATION, COMPUTE_PEAK_BYTES, PROJECTION_DURATION, PROJECTION_PEAK_BYTES,
+    };
+    use crate::obs::recording::RecordingSink;
+    current(async {
+        let dir = graph_dir();
+        let sink = Arc::new(RecordingSink::default());
+        let db = Database::create(
+            dir.path(),
+            no_flush(),
+            CAP,
+            OWNER,
+            Options::new(Arc::new(AllowAll)).with_metrics(sink.clone()),
+        )
+        .await
+        .expect("create");
+        let s = db.session(OWNER, None, None).await.expect("session");
+        exec(
+            &s,
+            "INSERT (a:N)-[:R]->(b:N), (b)-[:R]->(c:N), (c)-[:R]->(a), (c)-[:R]->(:N)",
+        )
+        .await;
+        let base = sink.snapshot();
+        for _ in 0..2 {
+            let r = rows(&s, "CALL gds.pageRank.stream($c)", param("c", empty()))
+                .await
+                .unwrap();
+            assert_eq!(r.len(), 4);
+        }
+        let m = sink.snapshot().since(&base);
+        for name in [
+            PROJECTION_DURATION,
+            PROJECTION_PEAK_BYTES,
+            COMPUTE_DURATION,
+            COMPUTE_PEAK_BYTES,
+        ] {
+            assert_eq!(m.samples(name).len(), 2, "{name}: {m}");
+        }
+        assert!(
+            m.samples(PROJECTION_PEAK_BYTES).iter().all(|b| *b > 0),
+            "the projection reserves memory: {m}"
+        );
+        assert!(m.samples(PROJECTION_DURATION).iter().all(|t| *t > 0), "{m}");
+        assert!(m.samples(COMPUTE_DURATION).iter().all(|t| *t > 0), "{m}");
+        // PROFILE.
+        let mut stream = s
+            .profile("CALL gds.pageRank.stream($c)", param("c", empty()))
+            .await
+            .unwrap();
+        while stream.next().await.unwrap().is_some() {}
+        let d = stream.summary().unwrap().profile.clone().unwrap();
+        fn walk(d: &crate::query::plan::Description, out: &mut Vec<(String, [u64; 4])>) {
+            if let Some(p) = &d.profile {
+                out.push((
+                    d.name.clone(),
+                    [
+                        p.algo_projection_ns,
+                        p.algo_projection_peak_memory,
+                        p.algo_compute_ns,
+                        p.algo_compute_peak_memory,
+                    ],
+                ));
+            }
+            d.children.iter().for_each(|c| walk(c, out));
+        }
+        let mut ops = Vec::new();
+        walk(&d, &mut ops);
+        let call: Vec<_> = ops.iter().filter(|(n, _)| n == "ProcedureCall").collect();
+        assert_eq!(call.len(), 1, "{ops:?}");
+        let [pns, ppeak, cns, _] = call[0].1;
+        assert!(pns > 0 && ppeak > 0 && cns > 0, "{ops:?}");
+        assert!(
+            ops.iter()
+                .filter(|(n, _)| n != "ProcedureCall")
+                .all(|(_, f)| *f == [0; 4]),
+            "only the call is credited: {ops:?}"
+        );
+        db.close().await.unwrap();
+    });
+}
+
+/// rmp #228: a graph of 1 200 nodes where `S` (60 nodes) and `T` (about 40,
+/// some also `S`) are rare and `B` holds the rest, with 6 000 edges of types
+/// `R` and `X`, half of them at an `S` node, parallel edges and self-loops
+/// included, `weight` on every edge and `k` on every node.
+fn rare_label_graph() -> crate::test_support::generator::OracleGraph {
+    use crate::test_support::generator::{GenEdge, GenNode, OracleGraph};
+    use rand::{RngExt, SeedableRng};
+    let mut r = rand::rngs::ChaCha8Rng::seed_from_u64(228);
+    let n = 1200;
+    let nodes = (0..n)
+        .map(|i| {
+            let mut labels = Vec::new();
+            if i % 20 == 0 {
+                labels.push("S".to_owned());
+            }
+            if i % 40 == 0 || i % 97 == 1 {
+                labels.push("T".to_owned());
+            }
+            if labels.is_empty() {
+                labels.push("B".to_owned());
+            }
+            GenNode {
+                labels,
+                props: vec![
+                    ("uid".to_owned(), Value::Int(i as i64)),
+                    ("k".to_owned(), Value::Int((i % 7) as i64)),
+                ],
+            }
+        })
+        .collect();
+    let edges = (0..6000)
+        .map(|j| {
+            let any = |r: &mut rand::rngs::ChaCha8Rng| r.random_range(0..n);
+            let rare = |r: &mut rand::rngs::ChaCha8Rng| 20 * r.random_range(0..n / 20);
+            let (src, dst) = match j % 4 {
+                0 => (rare(&mut r), rare(&mut r)),
+                1 => (rare(&mut r), any(&mut r)),
+                2 => (any(&mut r), any(&mut r)),
+                _ => {
+                    let v = rare(&mut r);
+                    (v, v)
+                }
+            };
+            GenEdge {
+                src,
+                dst,
+                ty: if r.random_bool(0.5) { "R" } else { "X" }.to_owned(),
+                props: vec![("weight".to_owned(), Value::Float(r.random::<f64>()))],
+            }
+        })
+        .collect();
+    OracleGraph {
+        nodes,
+        edges,
+        directed: true,
+    }
+}
+
+/// rmp #228 AC 1: a projection of rare labels reads its nodes through the
+/// label lookup index (the label path) and its arrays equal the in-memory
+/// oracle's and the 16-worker build's ([`project`] asserts both), with a
+/// type filter, edge and node properties, labels and types kept, one label
+/// or two (a node with both read once); a common label takes the scan.
+/// PageRank and WCC rows on the rare label are the same with the label
+/// path and, after the node lookup index is dropped, with the scan, at
+/// `concurrency` 1 and 16.
+#[test]
+fn a_rare_label_projection_reads_its_nodes_by_label_and_equals_the_scan() {
+    current(async {
+        let (_d, db, s) = new_db(CAP).await;
+        let files = tempfile::tempdir().expect("a directory for the CSV files");
+        crate::test_support::generator::write_oracle(files.path(), &rare_label_graph());
+        crate::test_support::generator::load_oracle(&s, files.path()).await;
+        let strings = |xs: &[&str]| Some(xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>());
+        for (labels, types, label_path) in [
+            (strings(&["S"]), strings(&["R"]), true),
+            (strings(&["S", "T"]), None, true),
+            (strings(&["B"]), strings(&["R", "X"]), false),
+        ] {
+            for orientation in [Orientation::Natural, Orientation::Undirected] {
+                let spec = Spec {
+                    labels: labels.clone(),
+                    types: types.clone(),
+                    edge_props: vec!["weight".into()],
+                    node_props: vec!["k".into()],
+                    edge_types: true,
+                    node_labels: true,
+                    ..Spec::default()
+                };
+                let p = project(&db, &s, spec, orientation).await;
+                assert_eq!(
+                    *p.label_path.lock().unwrap(),
+                    Some(label_path),
+                    "{labels:?} {types:?}"
+                );
+                assert!(p.out.lock().unwrap().as_ref().unwrap().node_count() > 0);
+            }
+        }
+        let calls = |c: i64| {
+            [
+                (
+                    "gds.pageRank.stream",
+                    record(&[
+                        ("nodeLabels", txt("S")),
+                        ("relationshipTypes", txt("R")),
+                        ("relationshipWeightProperty", txt("weight")),
+                        ("concurrency", int(c)),
+                    ]),
+                ),
+                (
+                    "gds.wcc.stream",
+                    record(&[("nodeLabels", txt("S")), ("concurrency", int(c))]),
+                ),
+            ]
+        };
+        let mut by_label = Vec::new();
+        for c in [1, 16] {
+            for (proc, config) in calls(c) {
+                by_label.push(
+                    rows(&s, &format!("CALL {proc}($c)"), param("c", config))
+                        .await
+                        .unwrap(),
+                );
+            }
+        }
+        s.drop_index("/public/lpg", crate::catalog::DEFAULT_LOOKUP_IDS[0])
+            .await
+            .unwrap();
+        let spec = Spec {
+            labels: strings(&["S"]),
+            ..Spec::default()
+        };
+        let p = project(&db, &s, spec, Orientation::Natural).await;
+        assert_eq!(
+            *p.label_path.lock().unwrap(),
+            Some(false),
+            "no lookup index: the scan"
+        );
+        let mut by_scan = Vec::new();
+        for c in [1, 16] {
+            for (proc, config) in calls(c) {
+                by_scan.push(
+                    rows(&s, &format!("CALL {proc}($c)"), param("c", config))
+                        .await
+                        .unwrap(),
+                );
+            }
+        }
+        assert!(by_label.iter().all(|r| !r.is_empty()));
+        assert_eq!(
+            by_label, by_scan,
+            "rows with the label path and with the scan"
+        );
+        assert_eq!(by_label[0], by_label[2], "PageRank at concurrency 1 and 16");
+        assert_eq!(by_label[1], by_label[3], "WCC at concurrency 1 and 16");
+        db.close().await.unwrap();
+    });
 }

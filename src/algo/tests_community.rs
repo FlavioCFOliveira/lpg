@@ -1271,3 +1271,140 @@ crate::test_support::lpg_test! {
         db.close().await.unwrap();
     }
 }
+
+// ---------------------------------------------------------------------
+// ALG-078 termination (rmp #209)
+// ---------------------------------------------------------------------
+
+/// LDBC Graphalytics `example-directed` (ldbc/ldbc_graphalytics,
+/// Apache-2.0; `example-directed.e` of the cached dataset archive): edges
+/// between vertices 1 to 10 with fractional weights, the graph on which
+/// the Fiduccia-Mattheyses passes of ALG-078 cycled.
+const EXAMPLE_DIRECTED: [(usize, usize, f64); 17] = [
+    (1, 3, 0.5),
+    (1, 5, 0.3),
+    (2, 4, 0.1),
+    (2, 5, 0.3),
+    (2, 10, 0.12),
+    (3, 1, 0.53),
+    (3, 5, 0.62),
+    (3, 8, 0.21),
+    (3, 10, 0.52),
+    (5, 3, 0.69),
+    (5, 4, 0.53),
+    (5, 8, 0.1),
+    (6, 3, 0.23),
+    (6, 4, 0.39),
+    (7, 4, 0.83),
+    (8, 1, 0.39),
+    (9, 4, 0.69),
+];
+
+/// The cut weight of `part` (community of each vertex index) over
+/// [`EXAMPLE_DIRECTED`].
+fn example_cut(part: &[i64]) -> f64 {
+    EXAMPLE_DIRECTED
+        .iter()
+        .filter(|(a, b, _)| part[a - 1] != part[b - 1])
+        .map(|(_, _, w)| w)
+        .sum()
+}
+
+crate::test_support::lpg_test! {
+    /// rmp #209 AC 1: weighted `gds.maxkcut.stream` with `k` 2 on
+    /// Graphalytics `example-directed`, whose fractional weights made a
+    /// pass report a gain of 1.1e-16 for a cut that did not change, ends
+    /// within 1 s at two seeds with a valid cut: one row per vertex,
+    /// communities 0 and 1, and the maximum cut, found by enumerating the
+    /// 512 partitions.
+    async fn max_k_cut_ends_on_fractional_weights(ctx) {
+        let (db, s) = missing_weight_session(ctx).await;
+        let edges: Vec<(usize, usize, Option<f64>)> = EXAMPLE_DIRECTED
+            .iter()
+            .map(|(a, b, w)| (a - 1, b - 1, Some(*w)))
+            .collect();
+        let ids = insert_weighted(&s, "V", "E", &[None; 10], &edges).await;
+        let best = (0..512u32)
+            .map(|m| {
+                let part: Vec<i64> = (0..10).map(|v| i64::from(m >> v & 1)).collect();
+                example_cut(&part)
+            })
+            .fold(0.0f64, f64::max);
+        for seed in [42, 7] {
+            let config = record(&[
+                ("nodeLabels", txt("V")),
+                ("relationshipTypes", txt("E")),
+                ("relationshipWeightProperty", txt("w")),
+                ("k", int(2)),
+                ("concurrency", int(1)),
+                ("randomSeed", int(seed)),
+            ]);
+            let t0 = std::time::Instant::now();
+            let got = rows(&s, "CALL gds.maxkcut.stream($c)", param("c", config))
+                .await
+                .unwrap();
+            let elapsed = t0.elapsed();
+            assert!(elapsed < std::time::Duration::from_secs(1), "seed {seed}: {elapsed:?}");
+            assert_eq!(got.len(), 10, "seed {seed}: {got:?}");
+            let mut part = vec![-1i64; 10];
+            for r in &got {
+                let (Value::Int(node), Value::Int(c)) = (&r[0], &r[1]) else {
+                    panic!("{r:?}")
+                };
+                assert!((0..2).contains(c), "seed {seed}: community {c}");
+                part[ids.iter().position(|id| id == node).unwrap()] = *c;
+            }
+            assert!(part.iter().all(|c| *c >= 0), "seed {seed}: {part:?}");
+            let cut = example_cut(&part);
+            assert!((cut - best).abs() < 1e-9, "seed {seed}: cut {cut}, maximum {best}");
+        }
+        drop(s);
+        db.close().await.unwrap();
+    }
+}
+
+crate::test_support::lpg_test! {
+    /// rmp #209 AC 2: a `gds.maxkcut.stream` call that runs past its
+    /// transaction's time limit (200 ms; 10^8 restarts on
+    /// `example-directed`) is stopped with 25N14 instead of running on.
+    async fn max_k_cut_stops_at_the_time_limit(ctx) {
+        let (db, s) = missing_weight_session(ctx).await;
+        let edges: Vec<(usize, usize, Option<f64>)> = EXAMPLE_DIRECTED
+            .iter()
+            .map(|(a, b, w)| (a - 1, b - 1, Some(*w)))
+            .collect();
+        insert_weighted(&s, "V", "E", &[None; 10], &edges).await;
+        let config = record(&[
+            ("nodeLabels", txt("V")),
+            ("relationshipTypes", txt("E")),
+            ("relationshipWeightProperty", txt("w")),
+            ("iterations", int(100_000_000)),
+            ("concurrency", int(1)),
+        ]);
+        let limit = std::time::Duration::from_millis(200);
+        let tx = s
+            .begin(TransactionOptions {
+                limits: Some(crate::Limits {
+                    time: Some(limit),
+                    ..crate::Limits::default()
+                }),
+                ..TransactionOptions::default()
+            })
+            .await
+            .unwrap();
+        let t0 = std::time::Instant::now();
+        let r = match tx
+            .execute("CALL gds.maxkcut.stream($c)", param("c", config))
+            .await
+        {
+            Ok(st) => drain(st).await,
+            Err(e) => Err(e),
+        };
+        let e = r.expect_err("stopped");
+        assert_eq!(e.code(), "25N14", "{e}");
+        assert!(t0.elapsed() >= limit);
+        drop(tx);
+        drop(s);
+        db.close().await.unwrap();
+    }
+}

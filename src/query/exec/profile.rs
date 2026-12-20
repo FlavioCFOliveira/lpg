@@ -56,6 +56,30 @@ pub struct ProfileStats {
     /// The most memory it reserved from the memory accountant at once
     /// (Neo4j's "Memory (Bytes)").
     pub peak_memory: u64,
+    /// The time of the projection phase of the algorithm runs it made, in
+    /// nanoseconds: nonzero only for a `ProcedureCall` of an algorithm
+    /// routine (TS-25 Phases).
+    pub algo_projection_ns: u64,
+    /// The most bytes the transaction held above its holding at the start
+    /// of one of those projection phases.
+    pub algo_projection_peak_memory: u64,
+    /// The time of the compute phase of the algorithm runs it made, in
+    /// nanoseconds (TS-25 Phases).
+    pub algo_compute_ns: u64,
+    /// The most bytes the transaction held above its holding at the start
+    /// of one of those compute phases.
+    pub algo_compute_peak_memory: u64,
+}
+
+/// The phase figures of the algorithm runs of the operator running now
+/// (TS-25 Phases): set by `crate::algo` when the statement is profiled,
+/// and moved into the operator's [`ProfileStats`] when its call returns.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct AlgoPhases {
+    pub(crate) projection_ns: u64,
+    pub(crate) projection_peak_memory: u64,
+    pub(crate) compute_ns: u64,
+    pub(crate) compute_peak_memory: u64,
 }
 
 /// Counters read before and after a call.
@@ -96,8 +120,8 @@ pub(crate) struct Profiler {
     stack: Vec<Totals>,
     running: usize,
     max_running: usize,
-    /// The evaluations of each `EXISTS` subplan, by index: `calls` and
-    /// `rows` (those that found a row).
+    /// The evaluations of each `EXISTS` or value query subplan, by index:
+    /// `calls` and `rows` (those that found a row).
     subs: Vec<ProfileStats>,
 }
 
@@ -116,8 +140,8 @@ impl Profiler {
         self.max_running
     }
 
-    /// Counts one evaluation of `EXISTS` subplan `sub`, and whether it
-    /// found a row (rmp #182).
+    /// Counts one evaluation of `EXISTS` or value query subplan `sub`, and
+    /// whether it found a row (rmp #182, #198).
     pub(crate) fn evaluated(&mut self, sub: usize, found: bool) {
         if self.subs.len() <= sub {
             self.subs.resize(sub + 1, ProfileStats::default());
@@ -177,10 +201,15 @@ impl Operator for Profiled {
             p.max_running = p.max_running.max(p.running);
             p.stack.push(Totals::default());
         }
+        // The phases of the algorithm runs of this call alone: those of an
+        // enclosing operator's call are put back afterwards, and an input's
+        // call takes its own the same way.
+        let outer = std::mem::take(&mut cx.st.algo_phases);
         let before = now(cx, t0);
         let r = self.inner.next_batch(cx);
         let after = now(cx, t0);
         let held = self.inner.held();
+        let phases = std::mem::replace(&mut cx.st.algo_phases, outer);
         let p = cx
             .st
             .profile
@@ -204,6 +233,12 @@ impl Operator for Profiled {
         s.hits += own.hits;
         s.misses += own.misses;
         s.peak_memory = s.peak_memory.max(held);
+        s.algo_projection_ns += phases.projection_ns;
+        s.algo_projection_peak_memory = s
+            .algo_projection_peak_memory
+            .max(phases.projection_peak_memory);
+        s.algo_compute_ns += phases.compute_ns;
+        s.algo_compute_peak_memory = s.algo_compute_peak_memory.max(phases.compute_peak_memory);
         if let Ok(Some(b)) = &r {
             s.rows += b.len() as u64;
             s.batches += 1;

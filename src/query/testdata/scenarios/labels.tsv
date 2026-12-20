@@ -5,13 +5,17 @@ ACCEPT	0056f7917a0dc3ee.gql
 ACCEPT	005a260441f3a762.gql
 REJECT	00689850c6d3865c.gql	1:19 mismatched input '-[' expecting {<EOF>, 'SESSION'}
 ACCEPT	00e5ffe77458df82.gql
+ACCEPT	00efa81a2dd9d3af.gql
 ACCEPT	012806b6bd3a82f5.gql
 ACCEPT	015594e9abb22d08.gql
+ACCEPT	01728d2f0f2a4fa2.gql
 ACCEPT	0181d29019c588f0.gql
 ACCEPT	018698993f0c335c.gql
+ACCEPT	01973f3b78b3f31d.gql
 ACCEPT	020050f21545975c.gql
 REJECT	0231c298a99eb0f1.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	02584e0990b40fb6.gql
+ACCEPT	0276299666819897.gql
 ACCEPT	02764220de851f9a.gql
 ACCEPT	02919a7ef2295f51.gql
 REJECT	02a4d0650527e238.gql	1:7 no viable alternative at input 'CREATE ('
@@ -19,16 +23,19 @@ ACCEPT	02cc6af215f329ee.gql
 ACCEPT	02da28dd4fdc896f.gql
 REJECT	0306081137be4edb.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
 ACCEPT	03388af2164e7f2e.gql
+REJECT	035c53b2ad351e88.gql	1:17 no viable alternative at input 'MATCH ()-[]-()-[p*'
 ACCEPT	03772931de8378e7.gql
 REJECT	037d2b7114ba141a.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
 REJECT	039e0d1f1668f762.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	03d6e8a8cfe50795.gql	2:34 no viable alternative at input 'OPTIONAL MATCH ()-[r]->() RETURN r.missing, r.missingToo, r.existing'
 ACCEPT	03d94ed62c0421b4.gql
+REJECT	03db9d2cd78353bc.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	03e09a1acf5469f0.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	045e23b4c91c5504.gql	1:15 no viable alternative at input 'datetime('
 REJECT	04760185cb53db79.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
 REJECT	0487ca331e45fe14.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	04a1a81a4b87b718.gql
+ACCEPT	04f555e5c8e1fefd.gql
 ACCEPT	053e99a989a29630.gql
 REJECT	055b7ca7a46a8dc9.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	0566992fc8ca48fc.gql
@@ -37,12 +44,18 @@ ACCEPT	0580e467f7af3294.gql
 ACCEPT	058aa78cf312b3fb.gql
 ACCEPT	0643b82e2e7d186e.gql
 REJECT	0680ba79fb576292.gql	1:15 no viable alternative at input 'datetime('
+ACCEPT	0692f6fc575a83f0.gql
 ACCEPT	071210cb961e1b05.gql
 REJECT	0718d9aafbdb426a.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	075b32abecd4900d.gql
 ACCEPT	075fc204eb33716d.gql
 ACCEPT	076e999f0372fdc8.gql
 REJECT	077ff29a7d7e071e.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
+REJECT	079955b19ff2f8eb.gql	1:7 no viable alternative at input 'CREATE ('
+REJECT	07da69c3562a5519.gql	1:6 no viable alternative at input 'MATCH path'
+ACCEPT	0806632de8c06292.gql
+ACCEPT	0893cede0170a83b.gql
+ACCEPT	08ea51171452ad29.gql
 ACCEPT	090055ae73380711.gql
 ACCEPT	091cd7a2f8633bcb.gql
 REJECT	09406208e588e34a.gql	1:15 no viable alternative at input 'datetime('
@@ -51,9 +64,11 @@ ACCEPT	096cf350abbc6baf.gql
 ACCEPT	09b77d005a6bd47b.gql
 ACCEPT	09c61e1d1bd24406.gql
 REJECT	09ca56ed167046e0.gql	2:20 no viable alternative at input 'MATCH (a:Single), (x:C) OPTIONAL MATCH (a)-[*'
+ACCEPT	0a297e5318790f45.gql
 REJECT	0a85e245c72b70e5.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	0ab286f1f1f76fa3.gql
 REJECT	0adc1bc9dc1c9eb2.gql	3:16 mismatched input '(' expecting {'AND', 'IS', 'OR', 'XOR', '||', '>=', '<=', '<>', '*', '=', '>', '<', '-', '.', '+', ')', '/'}
+ACCEPT	0b0e576d74282419.gql
 REJECT	0b35ebe381935798.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
 REJECT	0b6061654205724d.gql	1:15 no viable alternative at input 'datetime('
 REJECT	0b98238e0f60da30.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
@@ -61,8 +76,11 @@ REJECT	0bb172ed589a8eff.gql	1:19 mismatched input '-[' expecting {<EOF>, 'SESSIO
 ACCEPT	0bb62710ace452fa.gql
 ACCEPT	0bf027e162059100.gql
 ACCEPT	0c95c6a81fd98fc3.gql
+REJECT	0cb0ff5480b357bb.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	0cf0571c1fc53806.gql
+REJECT	0d600ebfda35138c.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
 ACCEPT	0d6395851a00760a.gql
+ACCEPT	0d6d034327582cde.gql
 REJECT	0d8d20b35b306c08.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	0dff85d66c7e60bf.gql
 ACCEPT	0e2f2be150aafb29.gql
@@ -74,17 +92,21 @@ REJECT	0edd1bde44e777f4.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	0ef1bc08d016bdf5.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
 ACCEPT	0f2b7cc419c55085.gql
 REJECT	0f46acc6324a4448.gql	1:7 no viable alternative at input 'CREATE ('
+REJECT	0f7365bc29200756.gql	3:7 no viable alternative at input 'MATCH (n) RETURN n   SKIP -'
 ACCEPT	0fdc37dc4f2a5e86.gql
 REJECT	10193d7dd350219d.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	101aa8fba22ab303.gql
 REJECT	105d9fa4057e0ab2.gql	1:14 no viable alternative at input 'MATCH r = ()-[*'
 ACCEPT	10aa9c8f3859a896.gql
+ACCEPT	10afaaf35e164535.gql
 ACCEPT	10b24f959a718ca3.gql
 ACCEPT	10e3bd4b2af2f529.gql
 REJECT	10ffb9f1a50481d8.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	1151e71a6604f810.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	11a22c4d25088516.gql	1:15 no viable alternative at input 'datetime('
+ACCEPT	11feba2e1274d39b.gql
 ACCEPT	12270a9f47117608.gql
+REJECT	126d9d0346d20fda.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	12aef78a12241636.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	131271f078af8af1.gql
 REJECT	135fdfd88e34b3cd.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
@@ -92,6 +114,7 @@ REJECT	1376ba27f958ae48.gql	1:15 no viable alternative at input 'datetime('
 REJECT	137918d16c04fe96.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
 ACCEPT	1398bf66ac6942d3.gql
 REJECT	13b0c343dff50ce7.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
+ACCEPT	13c8018766ea62ad.gql
 REJECT	13c84121bc7ca04c.gql	2:4 extraneous input '(' expecting {'ACYCLIC', 'BINDING', 'BINDINGS', 'CONNECTING', 'DESTINATION', 'DIFFERENT', 'DIRECTED', 'EDGE', 'EDGES', 'ELEMENT', 'ELEMENTS', 'FIRST', 'GRAPH', 'GROUPS', 'KEEP', 'LABEL', 'LABELED', 'LABELS', 'LAST', 'NFC', 'NFD', 'NFKC', 'NFKD', 'NO', 'NODE', 'NORMALIZED', 'ONLY', 'ORDINALITY', 'PROPERTY', 'READ', 'RELATIONSHIP', 'RELATIONSHIPS', 'REPEATABLE', 'SHORTEST', 'SIMPLE', 'SOURCE', 'TABLE', 'TO', 'TRAIL', 'TRANSACTION', 'TYPE', 'UNDIRECTED', 'VERTEX', 'WALK', 'WITHOUT', 'WRITE', 'ZONE', REGULAR_IDENTIFIER}
 REJECT	1410c567a9ba4e5b.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	145e2227918934f0.gql	1:16 mismatched input '(' expecting {<EOF>, 'SESSION'}
@@ -113,6 +136,7 @@ REJECT	17c71af77aaaae6c.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSI
 REJECT	17e203868190e112.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
 REJECT	184089021de2ad6e.gql	1:15 no viable alternative at input 'datetime.'
 ACCEPT	1855aad093034f61.gql
+REJECT	18680185e9ce43ea.gql	1:0 extraneous input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	1874b831fa14d285.gql	1:9 mismatched input '%' expecting {<EOF>, 'SESSION'}
 REJECT	18ad4fba5dda21c7.gql	1:16 no viable alternative at input 'MATCH ()-[r:FOO $param'
 REJECT	18b6999410244304.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
@@ -121,10 +145,14 @@ ACCEPT	18c3aa33bcb1956a.gql
 REJECT	18cdf0dfff6eb5d0.gql	1:35 no viable alternative at input 'MATCH (a)-[p]-(s)-[]-(b), r = (s)-[*'
 ACCEPT	18e6d0257f58dbd8.gql
 ACCEPT	18fe2e6106175ec7.gql
+ACCEPT	1907fe0218a66be8.gql
+REJECT	190ef88cec9af4d4.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	19143484f1d5dbaa.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	1934df5d92ab1e7f.gql
 ACCEPT	1950dd8869a3c5ba.gql
 ACCEPT	19b4d375b93664b6.gql
+ACCEPT	19cc1075547e9cae.gql
+ACCEPT	1a5029f1897c5f89.gql
 ACCEPT	1a7ac8d6356cb4f8.gql
 REJECT	1a9e812d1726e0fa.gql	1:19 mismatched input '-[' expecting {<EOF>, 'SESSION'}
 REJECT	1aca29f73f50f638.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
@@ -137,21 +165,29 @@ ACCEPT	1c4a144d0ff06a75.gql
 REJECT	1c53830e041618e1.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
 REJECT	1c54ab2e2032c6e5.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	1c6cc6af2b8f2001.gql
+REJECT	1caad912f48ad08f.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
+REJECT	1caea99c0c6d8ee8.gql	1:12 no viable alternative at input '[[','['
 ACCEPT	1cec9f899c920911.gql
 ACCEPT	1d0c331a51cb708f.gql
+ACCEPT	1d181e17f048da60.gql
+ACCEPT	1d4ee2b569f375e6.gql
 ACCEPT	1d54ae520913edd7.gql
 ACCEPT	1d56d2cb70919872.gql
 REJECT	1d584175b0c15583.gql	1:7 no viable alternative at input 'CREATE ('
+REJECT	1d85ed6cc491680c.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	1d8ec2217cdc6d20.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	1da9dd2e69a424c2.gql
 ACCEPT	1da9fd63d803fea6.gql
 ACCEPT	1dbdc44da5624ef7.gql
+REJECT	1dd9d6a22b270340.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	1e571c7b7b48f8a7.gql
 ACCEPT	1e7e84b693e8f5d0.gql
 ACCEPT	1e9e552dd5259fcf.gql
 REJECT	1e9e66ace5934db1.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	1ef7c82ead444a18.gql
 ACCEPT	1effc187c88307fa.gql
+ACCEPT	1f11f51bdfc198ab.gql
+ACCEPT	1f26edef2050337a.gql
 ACCEPT	1f283ebe88cfc828.gql
 REJECT	1f5e80020e46b022.gql	1:0 extraneous input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	1ff835a9adae8bba.gql
@@ -176,13 +212,18 @@ ACCEPT	22833f7d7338e254.gql
 ACCEPT	22ab3b8ac0c63256.gql
 REJECT	22b5d273722591aa.gql	1:10 no viable alternative at input 'MATCH (n:A:'
 ACCEPT	22b6afb4ab50b02a.gql
+ACCEPT	22d592e109164899.gql
+ACCEPT	22ee57404c3a0710.gql
+ACCEPT	23008731954dd8e3.gql
 REJECT	232357d172d13724.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	2337ea12a332044b.gql
 REJECT	2351430db0b8f238.gql	1:9 mismatched input '%' expecting {<EOF>, 'SESSION'}
+REJECT	23e927f5fa50a12c.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	23ef0b36e25bed87.gql
 REJECT	23f790e2de874400.gql	1:15 no viable alternative at input 'datetime('
 REJECT	241031d1ca60f76b.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	241921cad3c83027.gql	1:7 no viable alternative at input 'CREATE ('
+ACCEPT	243a4ca9e70956d9.gql
 REJECT	244fdec008a4d53c.gql	1:11 no viable alternative at input 'time('
 ACCEPT	24588b04356c0ced.gql
 ACCEPT	24fa87bd38bb1439.gql
@@ -197,6 +238,7 @@ ACCEPT	25fa701f0a21c88e.gql
 REJECT	26076e5123566088.gql	2:34 no viable alternative at input 'OPTIONAL MATCH (n) RETURN n.missing, n.missingToo, n.existing'
 ACCEPT	26a4e426bb376747.gql
 ACCEPT	26b1e0a93283070e.gql
+REJECT	26c78788c0ffc734.gql	1:11 no viable alternative at input 'MATCH ()-[p*'
 ACCEPT	26e91b6f382f1e31.gql
 REJECT	2765115099f98035.gql	1:0 extraneous input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	278fd832bf65c00a.gql
@@ -215,14 +257,22 @@ ACCEPT	294e99c0f4061383.gql
 REJECT	2956245f5576ecf9.gql	1:13 mismatched input 'year' expecting {DOUBLE_QUOTED_CHARACTER_SEQUENCE, ACCENT_QUOTED_CHARACTER_SEQUENCE, 'ACYCLIC', 'BINDING', 'BINDINGS', 'CONNECTING', 'DESTINATION', 'DIFFERENT', 'DIRECTED', 'EDGE', 'EDGES', 'ELEMENT', 'ELEMENTS', 'FIRST', 'GRAPH', 'GROUPS', 'KEEP', 'LABEL', 'LABELED', 'LABELS', 'LAST', 'NFC', 'NFD', 'NFKC', 'NFKD', 'NO', 'NODE', 'NORMALIZED', 'ONLY', 'ORDINALITY', 'PROPERTY', 'READ', 'RELATIONSHIP', 'RELATIONSHIPS', 'REPEATABLE', 'SHORTEST', 'SIMPLE', 'SOURCE', 'TABLE', 'TO', 'TRAIL', 'TRANSACTION', 'TYPE', 'UNDIRECTED', 'VERTEX', 'WALK', 'WITHOUT', 'WRITE', 'ZONE', REGULAR_IDENTIFIER, '}'}
 REJECT	29e458591047b8bd.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	29f4d53574efe124.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
+REJECT	2a480dfe3afd4591.gql	1:7 no viable alternative at input 'CREATE ('
+ACCEPT	2a4e8c8821db6d08.gql
+ACCEPT	2a522bb924b17d5f.gql
+REJECT	2a641404bf37946f.gql	1:20 no viable alternative at input 'MATCH (a)-[r]-(p)<-[*'
 ACCEPT	2a7a6c62faaf7c7d.gql
+REJECT	2a7e648aa919c077.gql	1:31 no viable alternative at input 'MATCH p = ({name: 'A'})-[:KNOWS*'
 ACCEPT	2a8f918c20f8a172.gql
 REJECT	2a9166ac67753905.gql	1:11 no viable alternative at input 'time('
+ACCEPT	2a98d12cdc9a46ad.gql
 REJECT	2aba6aacd840a5c8.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	2af5430e7e23ee39.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
 REJECT	2b1e7931cc249e4c.gql	1:19 mismatched input '<-[' expecting {<EOF>, 'SESSION'}
+REJECT	2b29efa6a3a8e89d.gql	1:15 no viable alternative at input 'MATCH p = ()-[p*'
 REJECT	2b3debdd34703c16.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	2b6617dc4cd7c508.gql
+REJECT	2b6b5faf7ee9ed7a.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	2b7fa007b42e691d.gql
 REJECT	2b853a39e8e6b395.gql	1:0 extraneous input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	2bc02c6b52ded4f5.gql
@@ -234,26 +284,33 @@ ACCEPT	2c13c1e93840b5f1.gql
 REJECT	2c4ddba16eb149b3.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	2c8eda46d64620f8.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	2caa8c6df3d81c14.gql	1:15 no viable alternative at input 'datetime('
+ACCEPT	2d28646cb4920c09.gql
 REJECT	2d4358b38711e21b.gql	1:16 mismatched input '(' expecting {<EOF>, 'SESSION'}
 REJECT	2d4b8feea40d3c71.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	2d7a6d3a87634662.gql
 ACCEPT	2d8cd17c372af7cd.gql
+ACCEPT	2dd7e4e213a3882d.gql
 REJECT	2de1c5153d43caf8.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	2de2df8f99b916c3.gql
 REJECT	2deea647a6b4a516.gql	1:13 mismatched input 'year' expecting {DOUBLE_QUOTED_CHARACTER_SEQUENCE, ACCENT_QUOTED_CHARACTER_SEQUENCE, 'ACYCLIC', 'BINDING', 'BINDINGS', 'CONNECTING', 'DESTINATION', 'DIFFERENT', 'DIRECTED', 'EDGE', 'EDGES', 'ELEMENT', 'ELEMENTS', 'FIRST', 'GRAPH', 'GROUPS', 'KEEP', 'LABEL', 'LABELED', 'LABELS', 'LAST', 'NFC', 'NFD', 'NFKC', 'NFKD', 'NO', 'NODE', 'NORMALIZED', 'ONLY', 'ORDINALITY', 'PROPERTY', 'READ', 'RELATIONSHIP', 'RELATIONSHIPS', 'REPEATABLE', 'SHORTEST', 'SIMPLE', 'SOURCE', 'TABLE', 'TO', 'TRAIL', 'TRANSACTION', 'TYPE', 'UNDIRECTED', 'VERTEX', 'WALK', 'WITHOUT', 'WRITE', 'ZONE', REGULAR_IDENTIFIER, '}'}
+REJECT	2e206cc884ef0dba.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	2e2f04fb5ef75f71.gql	1:16 mismatched input '(' expecting {<EOF>, 'SESSION'}
+REJECT	2e566d05065ed08c.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	2e650a310da4e3fe.gql	1:15 no viable alternative at input 'datetime('
 REJECT	2e7ceac41d23851e.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	2e894a69799e0d79.gql
+ACCEPT	2ecd3614df575a06.gql
 REJECT	2f147a54a99fd894.gql	1:15 no viable alternative at input 'datetime('
 REJECT	2f334ce9f493e352.gql	3:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
 ACCEPT	2f53fb4e9ce9c866.gql
 ACCEPT	2f6029a64af3f897.gql
+ACCEPT	2f62634bcd194ec2.gql
 ACCEPT	2f78b44e40b80c05.gql
 ACCEPT	2f7f01859c955c47.gql
 ACCEPT	2fa17938faf9169e.gql
 ACCEPT	2fc71d39a3720d8d.gql
 REJECT	2fe323da49a5327d.gql	1:7 no viable alternative at input 'CREATE ('
+ACCEPT	2fe5a8e7783ffeab.gql
 ACCEPT	3010b36ece094b4f.gql
 ACCEPT	301e4b752eb32969.gql
 REJECT	30275fd9e878e985.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
@@ -263,12 +320,18 @@ REJECT	304d0037f283bb6f.gql	3:9 no viable alternative at input 'OPTIONAL MATCH (
 ACCEPT	319964affb6b4e20.gql
 REJECT	31a9c4ef6b94bba4.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	31e47bcb211a6593.gql
+ACCEPT	3234e58c49efeb6d.gql
 ACCEPT	3291b7574fd9e46f.gql
 ACCEPT	3299a38fcc93ce92.gql
+REJECT	32b1c85ba570c186.gql	2:37 no viable alternative at input 'MATCH (a:X) RETURN size([(a)-->() | 1]) AS length'
+REJECT	32bb64e0d23121f0.gql	1:7 no viable alternative at input 'CREATE ('
+ACCEPT	32ee6040fa660770.gql
 REJECT	33040bd2bc311d46.gql	1:9 token recognition error at: '^'
 ACCEPT	331f09e47d86f1b6.gql
 ACCEPT	332396d4ea61eb11.gql
+REJECT	333c731b6d1aebe3.gql	1:37 no viable alternative at input 'MATCH (a)-[r]-(p)-[]->(b), (t), (t)-[*'
 ACCEPT	3378949186c7bd0e.gql
+REJECT	338320fb74c65195.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	33b80e54d2238e11.gql
 ACCEPT	343d9cfc0f1c4abc.gql
 REJECT	34504db6aeb0bae7.gql	1:17 mismatched input '%' expecting {<EOF>, 'SESSION'}
@@ -279,25 +342,37 @@ REJECT	34d6c3ed74cf8c9b.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL',
 ACCEPT	34d94dc5d0570098.gql
 REJECT	34f6833b8ace6392.gql	1:0 extraneous input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	358eb20a7b08f1f6.gql	1:15 no viable alternative at input 'datetime('
+ACCEPT	35a8ea789a617e9a.gql
 ACCEPT	35ee097f3c3fffbc.gql
+ACCEPT	362acaafe6e3ae9f.gql
 ACCEPT	368b554323dac977.gql
 ACCEPT	36dc0666f44cfb40.gql
 REJECT	36ecaf6e5b992dcb.gql	1:12 no viable alternative at input '{bool'
+ACCEPT	3740186d6ac4e99c.gql
 REJECT	3742b6f5a0de91d4.gql	1:15 no viable alternative at input 'datetime('
 REJECT	374f520db4d40515.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	37501f740d9fa4b2.gql
 REJECT	375858c15fb36b91.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
+ACCEPT	377e6616351f9f81.gql
 ACCEPT	37843c261a4d3dcc.gql
+ACCEPT	37ab0479bc4d0315.gql
 ACCEPT	38598e4caf9869bb.gql
+ACCEPT	38771e771dc14fbd.gql
 ACCEPT	387a9533b66e50fa.gql
 REJECT	387e23c19e55a418.gql	1:11 no viable alternative at input 'time('
+REJECT	3888514f348a3c31.gql	1:31 no viable alternative at input 'MATCH p = ({name: 'A'})-[:KNOWS*'
 ACCEPT	3898dd935a5b2fdf.gql
+ACCEPT	38af0d2f46c251ce.gql
 REJECT	38cdfb1f1114a3c4.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
+ACCEPT	38d9e62568353294.gql
 REJECT	38e2411f302dad7e.gql	1:7 no viable alternative at input 'CREATE ('
+REJECT	38ed30df5f5d468a.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	3950d98f335a165b.gql
 REJECT	395a137f009ab55e.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	39a635119c91e514.gql
 ACCEPT	39b97f34a2aa7669.gql
+ACCEPT	39c3a5bbc1c1e0be.gql
+ACCEPT	39e19fdf2388ab4f.gql
 ACCEPT	3a1516318972145a.gql
 ACCEPT	3a2b9d3be35b13bd.gql
 ACCEPT	3a4253687e9cd139.gql
@@ -327,22 +402,27 @@ REJECT	3e014b6ba5718c89.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL',
 REJECT	3e16c8333cd656eb.gql	1:15 no viable alternative at input 'datetime('
 REJECT	3e2bed8b5d75b372.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	3e31183dee988064.gql
+REJECT	3e3c7b817b5e3acb.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	3e86cd51250d5a08.gql
 REJECT	3eaf1eb7a17d790a.gql	1:13 mismatched input 'year' expecting {DOUBLE_QUOTED_CHARACTER_SEQUENCE, ACCENT_QUOTED_CHARACTER_SEQUENCE, 'ACYCLIC', 'BINDING', 'BINDINGS', 'CONNECTING', 'DESTINATION', 'DIFFERENT', 'DIRECTED', 'EDGE', 'EDGES', 'ELEMENT', 'ELEMENTS', 'FIRST', 'GRAPH', 'GROUPS', 'KEEP', 'LABEL', 'LABELED', 'LABELS', 'LAST', 'NFC', 'NFD', 'NFKC', 'NFKD', 'NO', 'NODE', 'NORMALIZED', 'ONLY', 'ORDINALITY', 'PROPERTY', 'READ', 'RELATIONSHIP', 'RELATIONSHIPS', 'REPEATABLE', 'SHORTEST', 'SIMPLE', 'SOURCE', 'TABLE', 'TO', 'TRAIL', 'TRANSACTION', 'TYPE', 'UNDIRECTED', 'VERTEX', 'WALK', 'WITHOUT', 'WRITE', 'ZONE', REGULAR_IDENTIFIER, '}'}
 ACCEPT	3f6c3afae2a05325.gql
+REJECT	3f7f0f55e78b9532.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	3fa980a371861e6b.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
+ACCEPT	3fd3b141e5b621cf.gql
 REJECT	3fd951f915098e63.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	401d71c50eb2b1f8.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	406c596824b32547.gql	1:34 no viable alternative at input 'MATCH (x), (a)-[q]-(b), r = (s)-[p*'
 REJECT	40782fa09f8e1377.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	409361fb22b31954.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	409eb989686c7120.gql	1:15 no viable alternative at input 'datetime('
+REJECT	410e7ee18a5d1c15.gql	3:13 mismatched input '(' expecting {<EOF>, 'SESSION'}
 ACCEPT	4121dda0e510cbb9.gql
 ACCEPT	416d7a8162bcf721.gql
 ACCEPT	418541e3c17fb800.gql
 ACCEPT	41a28a3337cac3bf.gql
 ACCEPT	41d02f9001cce6ed.gql
 REJECT	41dce7e6ac99909a.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
+REJECT	41f80ea250fcd6c7.gql	1:11 no viable alternative at input 'MATCH ()-[p*'
 ACCEPT	4216a77bae830d70.gql
 REJECT	42313057581c8fef.gql	1:16 mismatched input '(' expecting {<EOF>, 'SESSION'}
 ACCEPT	42380226b8bf437d.gql
@@ -358,7 +438,9 @@ REJECT	439256184501bf0a.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION
 ACCEPT	4399a97078ff7613.gql
 REJECT	43a2137ab2556668.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
 ACCEPT	43ef85b77788f34d.gql
+REJECT	44091253466b9941.gql	1:16 no viable alternative at input 'MATCH p = ()<-[p*'
 REJECT	44105be58a64585a.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
+REJECT	445b4f8c727c490d.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
 ACCEPT	4467e668ea1f8e41.gql
 ACCEPT	446820034529942c.gql
 ACCEPT	44b62ce4ddb30e41.gql
@@ -369,6 +451,7 @@ REJECT	4500589924e267db.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	452df1532dc3ec71.gql
 ACCEPT	4547e0032e5e5eb6.gql
 ACCEPT	455ccd71f96286c0.gql
+ACCEPT	4578bf5e8394ea2a.gql
 ACCEPT	460b96b46e4ad32f.gql
 ACCEPT	463773073911846a.gql
 REJECT	4669fecdecdebc81.gql	1:15 no viable alternative at input 'datetime('
@@ -376,10 +459,13 @@ REJECT	46b60bd318475b60.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION
 REJECT	46c350237bee707b.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
 ACCEPT	46cba3fe8e3f6f4c.gql
 REJECT	46dfe5229498c1b9.gql	1:15 no viable alternative at input 'datetime('
+REJECT	46fdf6e742951250.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
+ACCEPT	4722b5c28c2dd4dd.gql
 REJECT	4732f9339e25e16d.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
 ACCEPT	474ab385bf7cc025.gql
 REJECT	474b68649d27143a.gql	1:14 mismatched input 'h54775808' expecting {<EOF>, 'SESSION'}
 REJECT	476cfbbdf45c5ec4.gql	1:15 no viable alternative at input 'datetime('
+REJECT	4799cc475c566134.gql	2:16 no viable alternative at input 'MATCH (a:X) RETURN size([(a)-['
 ACCEPT	47c9f3463c437c53.gql
 REJECT	47cf4251e3f03b8d.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
 ACCEPT	47dd9ccc6769fac5.gql
@@ -394,10 +480,14 @@ ACCEPT	496047be1582692d.gql
 REJECT	499ab7cff541a7ee.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	49dc0ee30c5bead6.gql
 ACCEPT	49f54f6de347610a.gql
+REJECT	49f590097f619bc8.gql	1:11 no viable alternative at input 'MATCH ()-[p*'
 REJECT	4a47e389e384b7d8.gql	1:0 extraneous input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
+ACCEPT	4a5788475c3cefe9.gql
+ACCEPT	4a683bdc2f573413.gql
 ACCEPT	4a829bfb8b10ea91.gql
 ACCEPT	4aadcb404d928401.gql
 ACCEPT	4abf405987e99e51.gql
+REJECT	4ae39ddb14c94426.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	4af14dab8bf96c6a.gql
 REJECT	4b24e4eef0df8abd.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	4b6a78385fc1ab6e.gql	1:24 mismatched input '-[' expecting {<EOF>, 'SESSION'}
@@ -407,6 +497,7 @@ ACCEPT	4bf1fdf4f3661a18.gql
 ACCEPT	4c1603f7056ace98.gql
 ACCEPT	4c19e7999649c06c.gql
 REJECT	4c88927801068c40.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
+REJECT	4ca28bcde2ead336.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	4cb95a587dc25035.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
 ACCEPT	4ccf43961a27dc63.gql
 REJECT	4cf3ddfa0a057423.gql	1:15 no viable alternative at input 'datetime('
@@ -422,15 +513,23 @@ ACCEPT	4e09d494c24e4481.gql
 REJECT	4e3596fdf5a98931.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
 ACCEPT	4e67d3309986c521.gql
 ACCEPT	4e7215d7322a4351.gql
+REJECT	4e891bf1c4d26cf2.gql	2:11 mismatched input ':' expecting {<EOF>, 'SESSION'}
+ACCEPT	4e8eb8d6d2b4dd69.gql
 ACCEPT	4e92669e822266ea.gql
 REJECT	4ea8ae1b684b608c.gql	1:13 mismatched input 'year' expecting {DOUBLE_QUOTED_CHARACTER_SEQUENCE, ACCENT_QUOTED_CHARACTER_SEQUENCE, 'ACYCLIC', 'BINDING', 'BINDINGS', 'CONNECTING', 'DESTINATION', 'DIFFERENT', 'DIRECTED', 'EDGE', 'EDGES', 'ELEMENT', 'ELEMENTS', 'FIRST', 'GRAPH', 'GROUPS', 'KEEP', 'LABEL', 'LABELED', 'LABELS', 'LAST', 'NFC', 'NFD', 'NFKC', 'NFKD', 'NO', 'NODE', 'NORMALIZED', 'ONLY', 'ORDINALITY', 'PROPERTY', 'READ', 'RELATIONSHIP', 'RELATIONSHIPS', 'REPEATABLE', 'SHORTEST', 'SIMPLE', 'SOURCE', 'TABLE', 'TO', 'TRAIL', 'TRANSACTION', 'TYPE', 'UNDIRECTED', 'VERTEX', 'WALK', 'WITHOUT', 'WRITE', 'ZONE', REGULAR_IDENTIFIER, '}'}
 ACCEPT	4ebb2d507dc41f2d.gql
 REJECT	4ed2d7bfb82ad1a2.gql	1:17 no viable alternative at input 'MATCH ()-[]-()-[r*'
 REJECT	4ee13be690e1c113.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	4f45cf9bf2272e7c.gql	1:7 no viable alternative at input 'CREATE ('
+ACCEPT	4f51767ef28fe2b5.gql
+ACCEPT	4f64ce2e081b88f8.gql
 ACCEPT	4f6f3b7f8e6114f3.gql
+REJECT	4f8fb2a6b9c6a215.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	4fb9a08ecf825caf.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	4fe1340d568f2fb6.gql	1:7 no viable alternative at input 'CREATE ('
+ACCEPT	4ffc68ee34f2db99.gql
+REJECT	5033803622b1bbe6.gql	1:7 no viable alternative at input 'CREATE ('
+REJECT	504d103d09d9c668.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	5063de3a45759803.gql
 ACCEPT	50b35b4025528210.gql
 REJECT	50c108dff1a966d1.gql	1:13 mismatched input 'year' expecting {DOUBLE_QUOTED_CHARACTER_SEQUENCE, ACCENT_QUOTED_CHARACTER_SEQUENCE, 'ACYCLIC', 'BINDING', 'BINDINGS', 'CONNECTING', 'DESTINATION', 'DIFFERENT', 'DIRECTED', 'EDGE', 'EDGES', 'ELEMENT', 'ELEMENTS', 'FIRST', 'GRAPH', 'GROUPS', 'KEEP', 'LABEL', 'LABELED', 'LABELS', 'LAST', 'NFC', 'NFD', 'NFKC', 'NFKD', 'NO', 'NODE', 'NORMALIZED', 'ONLY', 'ORDINALITY', 'PROPERTY', 'READ', 'RELATIONSHIP', 'RELATIONSHIPS', 'REPEATABLE', 'SHORTEST', 'SIMPLE', 'SOURCE', 'TABLE', 'TO', 'TRAIL', 'TRANSACTION', 'TYPE', 'UNDIRECTED', 'VERTEX', 'WALK', 'WITHOUT', 'WRITE', 'ZONE', REGULAR_IDENTIFIER, '}'}
@@ -440,14 +539,17 @@ REJECT	512d2297734b20f9.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	515fe88a75f7b95a.gql
 ACCEPT	518bbfd498c05804.gql
 ACCEPT	518f7323d1d51ab1.gql
+ACCEPT	51e2f77cd16c6d6f.gql
 ACCEPT	51e853997338119c.gql
 ACCEPT	521ebacd3396c56d.gql
 ACCEPT	52254933b728a38e.gql
 REJECT	52764dae7af0b59f.gql	1:7 no viable alternative at input 'CREATE ('
+REJECT	52a9c0b5d7befde5.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	52f8fbc018005016.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
 REJECT	53118391c750c9d0.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	531d18734273414f.gql	1:0 extraneous input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	53642639872f305a.gql
+REJECT	538538185fd98cbe.gql	1:21 no viable alternative at input 'MATCH (a)-[r]-(s)<-[p*'
 ACCEPT	53a6a4b4a78a830d.gql
 ACCEPT	53d036eded9005da.gql
 REJECT	53d83eb8f52aab9e.gql	1:19 mismatched input '-[' expecting {<EOF>, 'SESSION'}
@@ -455,16 +557,19 @@ REJECT	53f04bb06fd46f4a.gql	2:10 mismatched input '(' expecting {<EOF>, 'SESSION
 ACCEPT	53fab9703cc7e40f.gql
 REJECT	541ca4c6f25c01b5.gql	1:14 token recognition error at: '#'
 ACCEPT	542b6bf98c4d157a.gql
+ACCEPT	542fe0cd2f82ee08.gql
 REJECT	54683ea2e4042277.gql	1:9 token recognition error at: '^'
 REJECT	54854b51d8afe146.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	5499b4ef43c6911b.gql
 ACCEPT	54a4a36bf2565575.gql
+REJECT	551bce3d22cf1ff1.gql	1:13 no viable alternative at input '[[[]] AS'
 REJECT	55542e98e4398033.gql	1:19 mismatched input '-[' expecting {<EOF>, 'SESSION'}
 ACCEPT	55780e4295f4a0f1.gql
 ACCEPT	5580175e4266b9b8.gql
 ACCEPT	55878744a75a545e.gql
 REJECT	5646be255fe1f8de.gql	1:13 mismatched input 'date' expecting {DOUBLE_QUOTED_CHARACTER_SEQUENCE, ACCENT_QUOTED_CHARACTER_SEQUENCE, 'ACYCLIC', 'BINDING', 'BINDINGS', 'CONNECTING', 'DESTINATION', 'DIFFERENT', 'DIRECTED', 'EDGE', 'EDGES', 'ELEMENT', 'ELEMENTS', 'FIRST', 'GRAPH', 'GROUPS', 'KEEP', 'LABEL', 'LABELED', 'LABELS', 'LAST', 'NFC', 'NFD', 'NFKC', 'NFKD', 'NO', 'NODE', 'NORMALIZED', 'ONLY', 'ORDINALITY', 'PROPERTY', 'READ', 'RELATIONSHIP', 'RELATIONSHIPS', 'REPEATABLE', 'SHORTEST', 'SIMPLE', 'SOURCE', 'TABLE', 'TO', 'TRAIL', 'TRANSACTION', 'TYPE', 'UNDIRECTED', 'VERTEX', 'WALK', 'WITHOUT', 'WRITE', 'ZONE', REGULAR_IDENTIFIER, '}'}
 REJECT	566b7a6af83fb601.gql	1:18 no viable alternative at input 'MATCH (), r = ()-[*'
+REJECT	56c11a91dc52eec2.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	56fbe9a5e7f41268.gql	1:15 no viable alternative at input 'datetime('
 REJECT	5730d5e0a6948039.gql	1:15 no viable alternative at input 'datetime('
 REJECT	57345311782ddfc6.gql	1:19 mismatched input '-[' expecting {<EOF>, 'SESSION'}
@@ -472,6 +577,9 @@ ACCEPT	57522a57032758fc.gql
 ACCEPT	57740bea33ad6e8f.gql
 REJECT	57bf9ec531ec85d4.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	57f2b41e8731238d.gql
+ACCEPT	580c34b3e660bcbc.gql
+REJECT	580e20beaa7b76ef.gql	2:15 no viable alternative at input 'MATCH (a), (b), (c) RETURN size((a)-['
+ACCEPT	58403da9ff893415.gql
 REJECT	5855886db6387d56.gql	1:15 no viable alternative at input 'datetime('
 REJECT	58689610e6fa5191.gql	4:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
 REJECT	5885a7e6f50c1a14.gql	1:7 no viable alternative at input 'CREATE ('
@@ -484,8 +592,11 @@ ACCEPT	599cf0f70293ab37.gql
 ACCEPT	59a0a5154ac07e58.gql
 ACCEPT	59b8c3df43ab0c9b.gql
 REJECT	59d3e4be48a926bb.gql	1:7 no viable alternative at input 'CREATE ('
+REJECT	59dfe51cbed4dda5.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
 ACCEPT	59e578f5bf4ebba0.gql
+ACCEPT	59fc10201f529794.gql
 REJECT	5a0fd51a539b7385.gql	1:15 no viable alternative at input 'datetime('
+ACCEPT	5a2a6396ec3c4a59.gql
 REJECT	5a6b0482698b6832.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
 ACCEPT	5abdb57d78f1b775.gql
 ACCEPT	5b1a518f8b41e14e.gql
@@ -493,6 +604,7 @@ ACCEPT	5b20a46295d2d881.gql
 ACCEPT	5b65a6c15ee25c4f.gql
 ACCEPT	5b6ebc2c9289870a.gql
 ACCEPT	5b894caef8e934dd.gql
+REJECT	5b9bac77874a425b.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	5bda31eae40cbc47.gql
 ACCEPT	5bf70fea891a6376.gql
 REJECT	5c4da4581f3f3408.gql	1:18 no viable alternative at input 'MATCH (), r = ()-[*'
@@ -502,30 +614,40 @@ REJECT	5cd1ca1eaffce67e.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL',
 REJECT	5ce5f2842288012c.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	5d34c6bc840ef797.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	5d40037a42253eb5.gql	2:10 mismatched input '(' expecting {<EOF>, 'SESSION'}
+ACCEPT	5d635cec76dd6043.gql
+REJECT	5d654220805349b9.gql	1:19 no viable alternative at input 'MATCH topRoute = (:Start'
+ACCEPT	5d752942b620de2c.gql
 ACCEPT	5d9345416ef748ed.gql
 ACCEPT	5ddf684f046d59e8.gql
 REJECT	5de43c88c20cd797.gql	1:19 no viable alternative at input 'CALL test.doNothing'
 REJECT	5deaff8acf0055d5.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
 ACCEPT	5e679a13730c9ec6.gql
 REJECT	5e69baaca2d98c1f.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
+REJECT	5ec04b5ac0901528.gql	2:10 mismatched input ':' expecting {<EOF>, 'SESSION'}
+ACCEPT	5ee514d1a0e3736f.gql
 REJECT	5f03cd015b59f40a.gql	1:11 no viable alternative at input 'time('
 ACCEPT	5f076a942ecb5a69.gql
 REJECT	5f5de5af08f242ef.gql	1:11 no viable alternative at input 'time('
 REJECT	5f7bb506e1e34725.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
+ACCEPT	604c9b144218f9d5.gql
 ACCEPT	60cb15857e7ffb9f.gql
 REJECT	60d5e8c8148579af.gql	1:19 mismatched input '-[' expecting {<EOF>, 'SESSION'}
 REJECT	612177063721472d.gql	1:10 token recognition error at: '^'
 REJECT	6121c3f7ce043112.gql	1:11 no viable alternative at input 'time('
 ACCEPT	61731a03456eb7dd.gql
+ACCEPT	619404c66a71593c.gql
 REJECT	61b0ab8e2ab12af8.gql	1:11 no viable alternative at input 'time('
 ACCEPT	61ba60a755599b99.gql
+ACCEPT	61c5b45116b793bf.gql
 REJECT	61c5ee67afd28751.gql	2:12 mismatched input '(' expecting {<EOF>, 'SESSION'}
 ACCEPT	61e7e11b146a36e4.gql
 REJECT	623c1c83f8df1224.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	62775842785042ff.gql
 ACCEPT	627ef92c40c5f789.gql
 ACCEPT	62c5207e093f3e3a.gql
+ACCEPT	63148eba48d4c317.gql
 ACCEPT	635975616ea07326.gql
+ACCEPT	6398203b45248a40.gql
 ACCEPT	639a87b93bce0b4b.gql
 ACCEPT	63baa1654c227664.gql
 ACCEPT	63c5e02bba32fda5.gql
@@ -534,8 +656,11 @@ ACCEPT	63e1343df1fa2c3c.gql
 REJECT	640bd6e5222f0245.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	6419c4525d8e0d85.gql
 ACCEPT	641b39856d084c72.gql
+REJECT	645be35065b2e733.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	6478ceeee44d0b2d.gql
 REJECT	64be806356a8c73d.gql	1:20 mismatched input 'IN' expecting {<EOF>, 'SESSION'}
+ACCEPT	64cc7cf8d4ac6696.gql
+ACCEPT	651e771915b8020c.gql
 REJECT	6528d755f0a3aa61.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
 ACCEPT	6532b4155bf110e0.gql
 REJECT	655cdc21281c368a.gql	1:15 no viable alternative at input 'datetime('
@@ -548,10 +673,12 @@ ACCEPT	65d554d6709b2658.gql
 ACCEPT	65db32693827b0ca.gql
 ACCEPT	65f22128108df50c.gql
 REJECT	65fdc4237b55ba98.gql	2:31 no viable alternative at input 'MATCH (n) RETURN n.num AS n, count(n) AS count'
+ACCEPT	661406a75c02ec91.gql
 ACCEPT	6621f1f70fc4ac46.gql
 REJECT	6689f70d8170e794.gql	2:24 mismatched input '(' expecting {<EOF>, 'SESSION'}
 REJECT	66a4436d334cb036.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	66ad4f5ce0e39f65.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
+ACCEPT	66b88b150ae29640.gql
 ACCEPT	66d329be93c8f48d.gql
 ACCEPT	66ddab93812c05ad.gql
 REJECT	672aa327fd541117.gql	1:11 no viable alternative at input 'MATCH ()-[r*'
@@ -566,6 +693,7 @@ ACCEPT	695857bdf26799f9.gql
 ACCEPT	6963eab2c57b559f.gql
 ACCEPT	69a4f05a904be0e2.gql
 REJECT	69b0e624ef133c72.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
+ACCEPT	69dc309587320f64.gql
 ACCEPT	6a2f6b8aec66ec01.gql
 ACCEPT	6a3e8a09c2b821dd.gql
 ACCEPT	6a51768f8557dabd.gql
@@ -574,8 +702,10 @@ REJECT	6afa2a70ddbaed25.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	6b1b2896343c06a8.gql
 ACCEPT	6b3a043e9f9b469a.gql
 ACCEPT	6b636c0ed347504d.gql
+ACCEPT	6b742474b8bfdead.gql
 ACCEPT	6bbbf5a5696429bb.gql
 ACCEPT	6bdd75a37a96b692.gql
+ACCEPT	6becb1b2c4440395.gql
 ACCEPT	6cad2af95fe2d20a.gql
 REJECT	6cf8af9d16f3470c.gql	1:18 no viable alternative at input 'MATCH (), r = ()-[*'
 ACCEPT	6d055c40c16dc46b.gql
@@ -587,11 +717,14 @@ ACCEPT	6d643a4e989ab7ee.gql
 ACCEPT	6dc76ae4eccd590c.gql
 REJECT	6deb7cdac5fce48c.gql	1:15 no viable alternative at input 'datetime('
 REJECT	6e268041ca79f91b.gql	1:15 no viable alternative at input 'datetime('
+REJECT	6e319f79060ed959.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	6e4f44ea75263a35.gql
 REJECT	6ec48a7a20101416.gql	1:24 mismatched input '-[' expecting {<EOF>, 'SESSION'}
+REJECT	6ed587eff6cac6cb.gql	1:20 no viable alternative at input 'MATCH (a)-[r]-(p)<-[*'
 ACCEPT	6f2ff4df753c098a.gql
 ACCEPT	6f6115339a95b495.gql
 REJECT	6f626b73139e2b0a.gql	1:0 extraneous input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
+REJECT	6f6a67efc88565fc.gql	1:12 no viable alternative at input 'MATCH (a)-[r*'
 REJECT	6f87b62d4af19e86.gql	2:34 no viable alternative at input 'MATCH (n) RETURN n.missing, n.missingToo, n.existing'
 ACCEPT	6fa2d76f68895c2b.gql
 REJECT	6fc738c8c3c4a8af.gql	1:22 mismatched input 'IN' expecting {<EOF>, 'SESSION'}
@@ -600,6 +733,7 @@ REJECT	6fe5fc95972ea89f.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSI
 REJECT	6feba4cb2aa0e26d.gql	2:11 mismatched input '(' expecting {<EOF>, 'SESSION'}
 ACCEPT	700d817d6a338bcf.gql
 REJECT	701cf4d98b320724.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
+REJECT	7048222cca7127ec.gql	1:33 no viable alternative at input 'MATCH p = (n {name: 'A'})-[:KNOWS*'
 ACCEPT	70b9746869df3b81.gql
 ACCEPT	70c9eed0fbf55449.gql
 REJECT	70f549b8b3c0e79f.gql	1:19 mismatched input '-[' expecting {<EOF>, 'SESSION'}
@@ -607,6 +741,8 @@ REJECT	70fdcb05800477b3.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	711e7f4a4beb0c8e.gql
 ACCEPT	7122091b603a6263.gql
 ACCEPT	71742d68737a34a6.gql
+ACCEPT	71a0c9441b60ae97.gql
+REJECT	71e548b6c2cf00e2.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	71fbb307b08c4d87.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	71fd6163ac98e828.gql
 ACCEPT	7218f87f43c0748a.gql
@@ -616,14 +752,18 @@ ACCEPT	72adfd3b67d9d8da.gql
 ACCEPT	72eeea223ebe4967.gql
 ACCEPT	72f4265e04c21966.gql
 REJECT	732e2e881155f5e5.gql	1:37 no viable alternative at input 'CALL test.my.proc('Stefan', 1) YIELD *'
+ACCEPT	73a4b4e43d50f6ea.gql
 ACCEPT	73e58519b95cc73e.gql
 ACCEPT	73e687b39bab77f9.gql
 REJECT	73fccaf5893f6d32.gql	2:20 no viable alternative at input 'MATCH (a:Single) OPTIONAL MATCH (a)-[*'
 ACCEPT	740a01625eca3a31.gql
 ACCEPT	741a3b354298500e.gql
+ACCEPT	742d0544c3cb0d93.gql
+ACCEPT	74b58c174c3fd7e8.gql
 ACCEPT	74d1ae8ffeee485f.gql
 REJECT	74fd970ad155776c.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	751c3ea37a0ed46f.gql
+REJECT	7528bd761cee1346.gql	1:12 no viable alternative at input 'MATCH ()<-[p*'
 ACCEPT	752c474253bbfcc9.gql
 ACCEPT	75336a8645a0b80a.gql
 ACCEPT	7564670525e332bd.gql
@@ -641,6 +781,7 @@ REJECT	765114e9ddf25443.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	766ed65d0159ca1d.gql
 REJECT	76771676e191c393.gql	1:0 extraneous input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	7696d1108e5f08b2.gql
+REJECT	76bd65aaa2ca2767.gql	3:7 no viable alternative at input 'MATCH (n) RETURN n   SKIP n'
 ACCEPT	76c726ae96e10cd7.gql
 ACCEPT	76efd29a0db7852e.gql
 REJECT	76f41a0cd651ec35.gql	1:16 mismatched input '(' expecting {<EOF>, 'SESSION'}
@@ -657,12 +798,16 @@ ACCEPT	78d307d4c690e278.gql
 REJECT	79375eb608a43bd1.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
 REJECT	793f3d7917f304c9.gql	1:13 mismatched input 'year' expecting {DOUBLE_QUOTED_CHARACTER_SEQUENCE, ACCENT_QUOTED_CHARACTER_SEQUENCE, 'ACYCLIC', 'BINDING', 'BINDINGS', 'CONNECTING', 'DESTINATION', 'DIFFERENT', 'DIRECTED', 'EDGE', 'EDGES', 'ELEMENT', 'ELEMENTS', 'FIRST', 'GRAPH', 'GROUPS', 'KEEP', 'LABEL', 'LABELED', 'LABELS', 'LAST', 'NFC', 'NFD', 'NFKC', 'NFKD', 'NO', 'NODE', 'NORMALIZED', 'ONLY', 'ORDINALITY', 'PROPERTY', 'READ', 'RELATIONSHIP', 'RELATIONSHIPS', 'REPEATABLE', 'SHORTEST', 'SIMPLE', 'SOURCE', 'TABLE', 'TO', 'TRAIL', 'TRANSACTION', 'TYPE', 'UNDIRECTED', 'VERTEX', 'WALK', 'WITHOUT', 'WRITE', 'ZONE', REGULAR_IDENTIFIER, '}'}
 ACCEPT	793fd8f2855500e7.gql
+ACCEPT	7947b374bc3d7d4f.gql
 ACCEPT	797408b7c5c9c7aa.gql
 ACCEPT	799d38b510db5ad5.gql
 ACCEPT	79a4d21f97268673.gql
+REJECT	79b34cd2b9a0ffee.gql	1:11 no viable alternative at input 'MATCH ()-[p*'
 ACCEPT	7a2f852788046faa.gql
+ACCEPT	7a3363e5e3afc8b5.gql
 REJECT	7a66aac2aa0b0b60.gql	1:18 no viable alternative at input 'CALL test.my.proc YIELD'
 ACCEPT	7a6a6c1a84f5291d.gql
+REJECT	7ab2adb3f73c7ed8.gql	3:8 no viable alternative at input 'MATCH (n) RETURN n   LIMIT -'
 ACCEPT	7ac9b77d23b67f44.gql
 ACCEPT	7ad6bb7571be0bcc.gql
 ACCEPT	7adc4514d42ab4a3.gql
@@ -671,6 +816,7 @@ ACCEPT	7b6715e329a608f0.gql
 ACCEPT	7b94aa45c6c17157.gql
 REJECT	7b958a21f1615a77.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
 ACCEPT	7bef5a32bf44f446.gql
+ACCEPT	7c0ccd4c1682d396.gql
 ACCEPT	7c387fccd293071b.gql
 REJECT	7c47b99d84b42bfa.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	7c4bb0365ca742ee.gql
@@ -696,18 +842,23 @@ ACCEPT	7f22c048c3656755.gql
 ACCEPT	7f45d6e336674ef6.gql
 REJECT	7f4bde2bbdd647da.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	7f52370516abf199.gql
+REJECT	8009d2ae574080c4.gql	2:15 no viable alternative at input 'MATCH (a), (b), (c) RETURN size((a)-['
 REJECT	806c40c620255dde.gql	1:19 mismatched input '-[' expecting {<EOF>, 'SESSION'}
 ACCEPT	80cdb3e18b448504.gql
+ACCEPT	811ee9dc4ab36aee.gql
 REJECT	8129524b2e268d93.gql	1:15 no viable alternative at input 'datetime('
 REJECT	8166c4db0353ed07.gql	1:0 extraneous input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	81676d8484a0977e.gql
+ACCEPT	81715707a26148f5.gql
 ACCEPT	818f06aac240abb3.gql
 REJECT	8193177d28fdb237.gql	1:7 no viable alternative at input 'CREATE ('
+REJECT	8199d5237d816683.gql	1:15 no viable alternative at input 'MATCH p = ()-[p*'
 REJECT	8201b36ea8cc6a69.gql	1:15 no viable alternative at input 'datetime('
 REJECT	820857b91dc926e1.gql	1:17 no viable alternative at input 'CALL test.my.proc'
 ACCEPT	823d3fe3bda42782.gql
 ACCEPT	8252c46657b29c30.gql
 REJECT	82ca117bb52c49d7.gql	1:13 mismatched input 'year' expecting {DOUBLE_QUOTED_CHARACTER_SEQUENCE, ACCENT_QUOTED_CHARACTER_SEQUENCE, 'ACYCLIC', 'BINDING', 'BINDINGS', 'CONNECTING', 'DESTINATION', 'DIFFERENT', 'DIRECTED', 'EDGE', 'EDGES', 'ELEMENT', 'ELEMENTS', 'FIRST', 'GRAPH', 'GROUPS', 'KEEP', 'LABEL', 'LABELED', 'LABELS', 'LAST', 'NFC', 'NFD', 'NFKC', 'NFKD', 'NO', 'NODE', 'NORMALIZED', 'ONLY', 'ORDINALITY', 'PROPERTY', 'READ', 'RELATIONSHIP', 'RELATIONSHIPS', 'REPEATABLE', 'SHORTEST', 'SIMPLE', 'SOURCE', 'TABLE', 'TO', 'TRAIL', 'TRANSACTION', 'TYPE', 'UNDIRECTED', 'VERTEX', 'WALK', 'WITHOUT', 'WRITE', 'ZONE', REGULAR_IDENTIFIER, '}'}
+ACCEPT	82e4b62e0a13b2d5.gql
 ACCEPT	82fe04eba3ed288c.gql
 ACCEPT	83292238ccc0aebc.gql
 REJECT	83581c550e614a15.gql	1:7 no viable alternative at input 'CREATE ('
@@ -721,6 +872,7 @@ REJECT	8431ecca81deebe0.gql	3:20 no viable alternative at input 'sum(size(keys('
 ACCEPT	846779d138eed801.gql
 REJECT	8477be0c4fc80471.gql	1:22 mismatched input 'value' expecting {DOUBLE_QUOTED_CHARACTER_SEQUENCE, ACCENT_QUOTED_CHARACTER_SEQUENCE, 'ACYCLIC', 'BINDING', 'BINDINGS', 'CONNECTING', 'DESTINATION', 'DIFFERENT', 'DIRECTED', 'EDGE', 'EDGES', 'ELEMENT', 'ELEMENTS', 'FIRST', 'GRAPH', 'GROUPS', 'KEEP', 'LABEL', 'LABELED', 'LABELS', 'LAST', 'NFC', 'NFD', 'NFKC', 'NFKD', 'NO', 'NODE', 'NORMALIZED', 'ONLY', 'ORDINALITY', 'PROPERTY', 'READ', 'RELATIONSHIP', 'RELATIONSHIPS', 'REPEATABLE', 'SHORTEST', 'SIMPLE', 'SOURCE', 'TABLE', 'TO', 'TRAIL', 'TRANSACTION', 'TYPE', 'UNDIRECTED', 'VERTEX', 'WALK', 'WITHOUT', 'WRITE', 'ZONE', REGULAR_IDENTIFIER}
 ACCEPT	847819f2080edb5e.gql
+REJECT	8492f0505560b88d.gql	1:0 extraneous input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	84cfd447d7902797.gql
 ACCEPT	84db3f80b363b24f.gql
 ACCEPT	84fb913133653ddc.gql
@@ -739,26 +891,34 @@ REJECT	86fb345d890bc706.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL
 REJECT	874af8bb0d35e8e1.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	878ace0782730727.gql
 ACCEPT	87f169b6949d861a.gql
+ACCEPT	87ffd99567c4fea4.gql
+ACCEPT	88084615f2e95008.gql
+ACCEPT	8822b85826140848.gql
 ACCEPT	8832e6c7f0026c4b.gql
 REJECT	8840c200ddf2dd7c.gql	1:19 mismatched input '<-[' expecting {<EOF>, 'SESSION'}
 ACCEPT	884148682c48048c.gql
+ACCEPT	887f2be4cb5e756a.gql
 ACCEPT	8887ee9a1c5112e0.gql
 ACCEPT	889f364e1d6d5475.gql
 ACCEPT	889fc77e2e40593e.gql
 ACCEPT	88e485527b650466.gql
+ACCEPT	88f09d5990d60607.gql
 REJECT	88f7771e95ac2c2f.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
 REJECT	88fa716c582f647e.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	8910a3186547b1a4.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	8921fa7e2068f54a.gql
 REJECT	892c33b12b26e07b.gql	2:4 extraneous input '(' expecting {'ACYCLIC', 'BINDING', 'BINDINGS', 'CONNECTING', 'DESTINATION', 'DIFFERENT', 'DIRECTED', 'EDGE', 'EDGES', 'ELEMENT', 'ELEMENTS', 'FIRST', 'GRAPH', 'GROUPS', 'KEEP', 'LABEL', 'LABELED', 'LABELS', 'LAST', 'NFC', 'NFD', 'NFKC', 'NFKD', 'NO', 'NODE', 'NORMALIZED', 'ONLY', 'ORDINALITY', 'PROPERTY', 'READ', 'RELATIONSHIP', 'RELATIONSHIPS', 'REPEATABLE', 'SHORTEST', 'SIMPLE', 'SOURCE', 'TABLE', 'TO', 'TRAIL', 'TRANSACTION', 'TYPE', 'UNDIRECTED', 'VERTEX', 'WALK', 'WITHOUT', 'WRITE', 'ZONE', REGULAR_IDENTIFIER}
 REJECT	8934f02f21c60407.gql	1:7 no viable alternative at input 'CREATE ('
+REJECT	894551afd2c8fb24.gql	1:12 no viable alternative at input 'MATCH (a)-[r*'
 REJECT	897ae0b9af21718c.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	897fab1226db11ac.gql
 ACCEPT	8990b44fd3688c18.gql
+REJECT	89e3ac2e623386f4.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	89ff51c562372d4c.gql
 ACCEPT	89ffe4601d1e4199.gql
 ACCEPT	8a4525baa3c21afa.gql
 REJECT	8a52d53a27bb654e.gql	1:16 mismatched input 'IN' expecting {<EOF>, 'SESSION'}
+REJECT	8a5ee871ba763a06.gql	1:15 no viable alternative at input 'MATCH p = (a)-[*'
 ACCEPT	8ae6686980589a1d.gql
 REJECT	8aff8dca1fc69dd8.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	8b20f0db0616a2d8.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
@@ -769,9 +929,12 @@ ACCEPT	8c2f9fef203c5136.gql
 ACCEPT	8c41644059e78562.gql
 ACCEPT	8c481d7a42028691.gql
 ACCEPT	8c95b2e5e793beb7.gql
+REJECT	8cba505f3a0cef49.gql	3:13 mismatched input '(' expecting {<EOF>, 'SESSION'}
 REJECT	8ce84e63e09641ec.gql	1:14 no viable alternative at input 'MATCH r = ()-[*'
 REJECT	8d19c706875c2873.gql	1:13 mismatched input 'year' expecting {DOUBLE_QUOTED_CHARACTER_SEQUENCE, ACCENT_QUOTED_CHARACTER_SEQUENCE, 'ACYCLIC', 'BINDING', 'BINDINGS', 'CONNECTING', 'DESTINATION', 'DIFFERENT', 'DIRECTED', 'EDGE', 'EDGES', 'ELEMENT', 'ELEMENTS', 'FIRST', 'GRAPH', 'GROUPS', 'KEEP', 'LABEL', 'LABELED', 'LABELS', 'LAST', 'NFC', 'NFD', 'NFKC', 'NFKD', 'NO', 'NODE', 'NORMALIZED', 'ONLY', 'ORDINALITY', 'PROPERTY', 'READ', 'RELATIONSHIP', 'RELATIONSHIPS', 'REPEATABLE', 'SHORTEST', 'SIMPLE', 'SOURCE', 'TABLE', 'TO', 'TRAIL', 'TRANSACTION', 'TYPE', 'UNDIRECTED', 'VERTEX', 'WALK', 'WITHOUT', 'WRITE', 'ZONE', REGULAR_IDENTIFIER, '}'}
+ACCEPT	8d2878878454e8a6.gql
 REJECT	8d8700e223a89f76.gql	1:12 no viable alternative at input '{false'
+ACCEPT	8d9fa1cfbf315bb1.gql
 REJECT	8db6f62f8ef89bcb.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	8db8fe413240549c.gql
 REJECT	8e1ec1c0fda57689.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
@@ -784,7 +947,9 @@ REJECT	8f199b6e8156c5c0.gql	1:15 no viable alternative at input 'datetime('
 REJECT	8f70b7309684167a.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	8fb16bf1c440b8a2.gql
 ACCEPT	8fcd1c6620f2f619.gql
+ACCEPT	900a50ed4549424f.gql
 ACCEPT	90aefa80c3566054.gql
+ACCEPT	90f8c14a9862c431.gql
 REJECT	910422e465a2feac.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	91320b3c997249dd.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	914ac34c6d662a5b.gql
@@ -794,6 +959,7 @@ REJECT	91d2cb76a8ef766e.gql	1:53 no viable alternative at input 'MATCH r = (a)-[
 ACCEPT	91edbdc014124eda.gql
 ACCEPT	9205c3a7a452ef02.gql
 REJECT	9225ff3aa3401968.gql	1:15 no viable alternative at input 'MATCH r = ()-[p*'
+REJECT	9229d40e11512417.gql	1:11 no viable alternative at input 'MATCH ()-[p*'
 ACCEPT	92389d1ea869911c.gql
 ACCEPT	92656b578d18e449.gql
 ACCEPT	9284526d5cda2f20.gql
@@ -824,9 +990,13 @@ REJECT	962191f9fa579955.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL',
 ACCEPT	9687b64a69003ebc.gql
 REJECT	96d4db859d2233ba.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
 REJECT	96fe74843def000c.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
+REJECT	970aa56457a4ca97.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	970d1f3860607148.gql	1:17 no viable alternative at input 'MATCH (n) WHERE ()'
 ACCEPT	971d753348f8eec6.gql
+REJECT	972c372c5580f84b.gql	1:14 no viable alternative at input 'MATCH p = ()-[*'
 ACCEPT	97312e34486c5a7f.gql
+ACCEPT	974a14aa67ed6c57.gql
+REJECT	97dc7dd5c1b11102.gql	2:38 no viable alternative at input 'MATCH (n:X) RETURN n, size([(n)--() | 1]) > 0 AS b'
 REJECT	98094d98b911317f.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	986e566892c0064b.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	98a474086de68e47.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
@@ -842,19 +1012,24 @@ REJECT	9aa7f3e5c6628c31.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL
 REJECT	9b15572ed0fa09b6.gql	1:11 no viable alternative at input 'time('
 ACCEPT	9b23c6fd33a03d91.gql
 ACCEPT	9b260101bc86129e.gql
+ACCEPT	9b3cf687bf21cf6f.gql
 ACCEPT	9ba35923ef5b65e3.gql
 REJECT	9bafe5542c7f12e8.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
 ACCEPT	9bc0b33d2a532206.gql
 ACCEPT	9be41ac350db4254.gql
+ACCEPT	9c3452bc77465dab.gql
 ACCEPT	9c4184b4b5caf27e.gql
 ACCEPT	9c5b03b3ffb18050.gql
 ACCEPT	9cab67b4aeffac53.gql
 ACCEPT	9d785b0933040c8d.gql
 ACCEPT	9d83bc02cbed688e.gql
+ACCEPT	9d9f1c15729d84d6.gql
+REJECT	9da0e0404f890410.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	9da4578a2a6079a5.gql	2:12 mismatched input '(' expecting {<EOF>, 'SESSION'}
 ACCEPT	9dbab63121978c08.gql
 REJECT	9dc7d579a68a8c8e.gql	1:15 no viable alternative at input 'datetime('
 REJECT	9df96477a3a1aedf.gql	1:7 no viable alternative at input 'CREATE ('
+ACCEPT	9e11eaff6a273a4a.gql
 REJECT	9e2039db1e89e87c.gql	1:15 no viable alternative at input 'datetime('
 REJECT	9e57da9043c9379f.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
 ACCEPT	9ec196e94eb59006.gql
@@ -863,6 +1038,8 @@ ACCEPT	9eeac7269e1142df.gql
 ACCEPT	9ef884c52ac7f6f5.gql
 REJECT	9eff9ee0c2bde85e.gql	1:24 mismatched input '-[' expecting {<EOF>, 'SESSION'}
 ACCEPT	9f57fd903d0089f9.gql
+REJECT	9f7072d2eec26c91.gql	3:5 no viable alternative at input 'MATCH (p:Person) RETURN p.name AS name SKIP 1.5'
+REJECT	9fa250d6ccd2b779.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	9fb6449eac325610.gql
 REJECT	9fe0d4171caffe3b.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	a00ee0976e93af34.gql
@@ -884,14 +1061,18 @@ REJECT	a229652f33ffabc9.gql	1:19 mismatched input '-[' expecting {<EOF>, 'SESSIO
 REJECT	a2754d58cc9e6952.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	a2945f57ba062fc7.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	a2986e744ba1db6a.gql	1:17 no viable alternative at input 'MATCH (n) WHERE ()'
+ACCEPT	a2ab784ff826ae2e.gql
 ACCEPT	a2ba16382a65002e.gql
 ACCEPT	a2f63a1a671d5c33.gql
+REJECT	a3230c93b6dfc23d.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
 REJECT	a3384a6421018f67.gql	1:15 no viable alternative at input 'datetime('
+REJECT	a3468e4e69f50dc9.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	a369a9bbc9e11243.gql	1:18 no viable alternative at input 'MATCH (r)-[]-()-[r*'
 REJECT	a3d566bd5a8b822e.gql	1:17 no viable alternative at input 'MATCH (r)-[]-()-[*'
 REJECT	a433263f60d7307d.gql	1:0 extraneous input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	a49bb0580b059e2a.gql
 ACCEPT	a4a692dc0dd40b4e.gql
+REJECT	a4c24423d0cdda3c.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	a4dacf8e3be6fda1.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	a4e38f06af003fa7.gql
 REJECT	a4eb65c0ac0e2c35.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
@@ -900,17 +1081,22 @@ REJECT	a566f7d7f6d912ae.gql	1:11 no viable alternative at input 'time('
 ACCEPT	a5939aa7485a47d3.gql
 REJECT	a5a824ac75fee762.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	a5af541fa744601b.gql
+ACCEPT	a5f8e27e7195b79b.gql
 REJECT	a5f8ffa3dad4cdff.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	a64a953da41c1a21.gql
 ACCEPT	a668545d063758b4.gql
+ACCEPT	a699b38b6e05b849.gql
 REJECT	a6aa60a6f358498c.gql	1:15 no viable alternative at input 'datetime('
+REJECT	a6b2f9d085c8fab3.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	a6b6de92e727f66b.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	a6f2b823e4eda376.gql
 ACCEPT	a6fe93ee68f27a9c.gql
 ACCEPT	a71326f94df94ae7.gql
 REJECT	a73b35eb11d04e2f.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
+ACCEPT	a73e781f4ed8246a.gql
 REJECT	a7a60ee2b825a893.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	a7ce6bce8b9e4ffb.gql
+ACCEPT	a81252c25632e05b.gql
 REJECT	a831855e69c5661b.gql	1:9 token recognition error at: '^'
 REJECT	a85d31e83134c8da.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
 ACCEPT	a86dff20b30cfe34.gql
@@ -921,6 +1107,7 @@ ACCEPT	a8c3ff815e8edfe0.gql
 ACCEPT	a8cf22c555194508.gql
 REJECT	a8fb6f127086e0c8.gql	1:13 mismatched input 'date' expecting {DOUBLE_QUOTED_CHARACTER_SEQUENCE, ACCENT_QUOTED_CHARACTER_SEQUENCE, 'ACYCLIC', 'BINDING', 'BINDINGS', 'CONNECTING', 'DESTINATION', 'DIFFERENT', 'DIRECTED', 'EDGE', 'EDGES', 'ELEMENT', 'ELEMENTS', 'FIRST', 'GRAPH', 'GROUPS', 'KEEP', 'LABEL', 'LABELED', 'LABELS', 'LAST', 'NFC', 'NFD', 'NFKC', 'NFKD', 'NO', 'NODE', 'NORMALIZED', 'ONLY', 'ORDINALITY', 'PROPERTY', 'READ', 'RELATIONSHIP', 'RELATIONSHIPS', 'REPEATABLE', 'SHORTEST', 'SIMPLE', 'SOURCE', 'TABLE', 'TO', 'TRAIL', 'TRANSACTION', 'TYPE', 'UNDIRECTED', 'VERTEX', 'WALK', 'WITHOUT', 'WRITE', 'ZONE', REGULAR_IDENTIFIER, '}'}
 ACCEPT	a91ec61244864575.gql
+ACCEPT	a9252ff7eea4e8fa.gql
 REJECT	a93563d6c753bc38.gql	1:14 no viable alternative at input 'MATCH r = ()-[*'
 REJECT	a9791d6f71caf978.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
 REJECT	a9aeb55968675659.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
@@ -941,12 +1128,15 @@ REJECT	acc580f7bf94cc82.gql	1:15 no viable alternative at input 'datetime('
 REJECT	acdd31880a6d6819.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
 REJECT	ad33e202b8f9a339.gql	1:14 no viable alternative at input 'MATCH r = ()-[*'
 ACCEPT	ad7e1ff012047f81.gql
+REJECT	ad9693cda5f81b0a.gql	3:8 no viable alternative at input 'MATCH (n) RETURN n   LIMIT 1.7'
+ACCEPT	ada94d801fb0e392.gql
 REJECT	adb68e3b107076d1.gql	1:15 no viable alternative at input 'datetime('
 REJECT	ae1474717bd37db8.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	ae37aff255372dd0.gql
 REJECT	ae4a599ea525c3f3.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	ae4caea8dadfdd0e.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	ae876614a8457729.gql
+ACCEPT	ae90d0b1e44388e8.gql
 REJECT	aeb0e543bba8053c.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	aecf1ae0c1b0589e.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	aed0813d9489ebb1.gql
@@ -956,22 +1146,29 @@ ACCEPT	af33a0af24b7d3ac.gql
 ACCEPT	af37a17c655be3b1.gql
 REJECT	af6300bdc35f3e72.gql	1:19 mismatched input '-[' expecting {<EOF>, 'SESSION'}
 ACCEPT	aff0d221cce17783.gql
+REJECT	b01d03b471e6fab4.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	b061eefee220bb97.gql
 REJECT	b0a2d9fa9e0d0bc2.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	b0e9772155a88baf.gql
 ACCEPT	b12379417a4d772f.gql
+ACCEPT	b141e0c9488c2c70.gql
+ACCEPT	b14cace4f4d341c1.gql
 REJECT	b16439ef61f3e570.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	b1b0ede8a0ed6485.gql	1:25 no viable alternative at input 'MATCH r = ()-[]-(), ()-[r*'
 ACCEPT	b1b1d035232dffa7.gql
 ACCEPT	b1ee79130f618175.gql
+ACCEPT	b1f4dc0903893a0d.gql
 ACCEPT	b1f79510769cdf8b.gql
 REJECT	b2231a98b1ee3fe1.gql	1:7 no viable alternative at input 'CREATE ('
+ACCEPT	b223c8f4fa093ec8.gql
+ACCEPT	b285b4b746a8561f.gql
 REJECT	b294789aecba82b0.gql	1:15 no viable alternative at input 'datetime('
 REJECT	b29521588b45d8f5.gql	1:15 no viable alternative at input 'datetime('
 REJECT	b2a423a86758dc1e.gql	1:9 no viable alternative at input 'MATCH (n $param'
 ACCEPT	b2d5419273194764.gql
 REJECT	b2f3936bab30411c.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	b318302940c01894.gql
+ACCEPT	b31c1913644e13d7.gql
 ACCEPT	b383a834efd60562.gql
 REJECT	b3876cd1cc7f0abf.gql	1:13 mismatched input 'year' expecting {DOUBLE_QUOTED_CHARACTER_SEQUENCE, ACCENT_QUOTED_CHARACTER_SEQUENCE, 'ACYCLIC', 'BINDING', 'BINDINGS', 'CONNECTING', 'DESTINATION', 'DIFFERENT', 'DIRECTED', 'EDGE', 'EDGES', 'ELEMENT', 'ELEMENTS', 'FIRST', 'GRAPH', 'GROUPS', 'KEEP', 'LABEL', 'LABELED', 'LABELS', 'LAST', 'NFC', 'NFD', 'NFKC', 'NFKD', 'NO', 'NODE', 'NORMALIZED', 'ONLY', 'ORDINALITY', 'PROPERTY', 'READ', 'RELATIONSHIP', 'RELATIONSHIPS', 'REPEATABLE', 'SHORTEST', 'SIMPLE', 'SOURCE', 'TABLE', 'TO', 'TRAIL', 'TRANSACTION', 'TYPE', 'UNDIRECTED', 'VERTEX', 'WALK', 'WITHOUT', 'WRITE', 'ZONE', REGULAR_IDENTIFIER, '}'}
 REJECT	b3fa117f255953aa.gql	1:7 no viable alternative at input 'CREATE ('
@@ -979,34 +1176,47 @@ ACCEPT	b4092c5b4bc8122d.gql
 ACCEPT	b40c685b4bcaadf8.gql
 REJECT	b45d57d71ba7fdc7.gql	3:16 mismatched input '(' expecting {'AND', 'IS', 'OR', 'XOR', '||', '>=', '<=', '<>', '*', '=', '>', '<', '-', '.', '+', ')', '/'}
 ACCEPT	b4a27fd5a423b4c2.gql
+ACCEPT	b4fcdaa39163925a.gql
 ACCEPT	b4fd1e27ff3f636d.gql
+ACCEPT	b4fea7b25eeefdaf.gql
 REJECT	b52f102530909f79.gql	1:9 mismatched input '%' expecting {<EOF>, 'SESSION'}
+ACCEPT	b57d3126c9d16dea.gql
 ACCEPT	b5a970ba18bc01ea.gql
 ACCEPT	b5c265034f94d357.gql
 ACCEPT	b5fd805f617c88e9.gql
+REJECT	b6307b586c6a2356.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
 REJECT	b66b246713897049.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	b6875761029af9cc.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	b68a15de663a3fe4.gql	1:19 mismatched input '-[' expecting {<EOF>, 'SESSION'}
+ACCEPT	b6e10ac2bcea4979.gql
 REJECT	b6f720c02abdd3f6.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	b70680d6e4bb012a.gql
 REJECT	b706e2844cdf6a46.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
 ACCEPT	b7891d658c44c12f.gql
+ACCEPT	b79c4815f41c4a43.gql
 ACCEPT	b7ab62a0889119dc.gql
 ACCEPT	b7b567d8463b17a7.gql
 REJECT	b7d3e2adf422e9bf.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	b80dacc7ff070b9a.gql
+REJECT	b829887620844435.gql	2:15 no viable alternative at input 'MATCH (a), (b), (c) RETURN size((a)<-'
 ACCEPT	b8536393666ef86e.gql
 ACCEPT	b8a050b42b026c59.gql
 ACCEPT	b8b740a32d2c2b5b.gql
 REJECT	b8c309c55acd6c4d.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
+ACCEPT	b8d12a553d39c23b.gql
+ACCEPT	b8d4b4afa82ecc80.gql
 REJECT	b8ff8a00ff1d467b.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	b9011cb7ecf899a9.gql
+REJECT	b93c136de01dabc0.gql	2:13 no viable alternative at input 'MATCH (a), (b), (c) RETURN size(()'
 ACCEPT	b945e2a0f93b2815.gql
+REJECT	b96fc49fc6a2a51d.gql	1:12 no viable alternative at input 'MATCH ()<-[p*'
 ACCEPT	b9a6e473de201ea0.gql
 REJECT	b9e00c7e77cefc2c.gql	1:24 mismatched input '-[' expecting {<EOF>, 'SESSION'}
+ACCEPT	b9f88651b724ba51.gql
 REJECT	ba3eb990767247cb.gql	1:19 mismatched input '-[' expecting {<EOF>, 'SESSION'}
 REJECT	ba6256444a20a598.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	ba9a08a7d36b3c46.gql
+ACCEPT	badd3e2f85466e1b.gql
 ACCEPT	bafc701764907495.gql
 REJECT	bb2af7ef49fab45a.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	bb366f1541d0666e.gql
@@ -1021,6 +1231,7 @@ ACCEPT	bc544f7c03f95411.gql
 REJECT	bc76986a2ae60a13.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
 REJECT	bc82204f48379a88.gql	1:19 mismatched input '-[' expecting {<EOF>, 'SESSION'}
 REJECT	bc8ab55614c97b92.gql	1:16 mismatched input '(' expecting {<EOF>, 'SESSION'}
+REJECT	bc92767bf5af3276.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	bd6a2fb85a2d3f18.gql
 REJECT	bdc9cfa61ed9b74a.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	bddf51797f25bf94.gql
@@ -1078,27 +1289,35 @@ REJECT	c6a65c776f46ffb2.gql	1:19 mismatched input '-[' expecting {<EOF>, 'SESSIO
 ACCEPT	c6aaadc1fabb6c62.gql
 REJECT	c6b1738b9ebbfd22.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	c6b96054583e7415.gql
+REJECT	c6c7ffa252fbf793.gql	3:5 no viable alternative at input 'MATCH (p:Person) RETURN p.name AS name SKIP -'
 ACCEPT	c705aaded60386ec.gql
 REJECT	c71ddce7e7df3626.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	c7a1cdb217ef3b9d.gql
 REJECT	c7ba3a0ac51251d7.gql	1:7 no viable alternative at input 'CREATE ('
+REJECT	c7bb647a7d8c9d03.gql	1:37 no viable alternative at input 'MATCH (a)-[r]-()-[]->(b), (t), (t)-[p*'
 ACCEPT	c7db6b93748de280.gql
 REJECT	c7e17b96e06f060b.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	c82f7f0b840a7515.gql
 ACCEPT	c834b0528f50165a.gql
+ACCEPT	c8565c977e14021f.gql
 ACCEPT	c86058e50af61995.gql
 ACCEPT	c89a743c57419075.gql
 ACCEPT	c8ab8394538d6107.gql
 ACCEPT	c8c5e820bd669b12.gql
+ACCEPT	c8cb340632930424.gql
 REJECT	c930d92d038a6a4b.gql	1:17 no viable alternative at input 'count(rand('
 REJECT	c9657d73cdb0f713.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
+ACCEPT	c97a6383f4ae6528.gql
 ACCEPT	c9f5e2f05f6aed83.gql
 ACCEPT	c9f64839a594dae9.gql
 ACCEPT	ca26c4423c2294cd.gql
+REJECT	ca35ccf10ad0cdfd.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	ca7aa85f7b257f96.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
+ACCEPT	ca7ed36a4170f104.gql
 ACCEPT	cac6e07927561dd6.gql
 ACCEPT	cacb702aeb6f7733.gql
 REJECT	caf4083859907cbf.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
+ACCEPT	cb0305bc2599b866.gql
 REJECT	cb1628c14a27bc57.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	cb267017db612e9e.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	cb26b4669af79d62.gql
@@ -1122,8 +1341,11 @@ ACCEPT	ce3edbb303b880dd.gql
 REJECT	ce9537cd49e22e1e.gql	1:11 no viable alternative at input 'time('
 ACCEPT	cecea5ff13dc73f4.gql
 ACCEPT	ced6e728500f4512.gql
+ACCEPT	cee5fd30932c737b.gql
+ACCEPT	cefd78d7fe08d684.gql
 REJECT	cf0f0f664482cd96.gql	1:10 no viable alternative at input 'MATCH (a:A:'
 REJECT	cf356ffec8265c89.gql	3:9 no viable alternative at input 'OPTIONAL MATCH (n) RETURN n.missing IS NULL,        n.exists'
+ACCEPT	cf4e840f7bf2a614.gql
 REJECT	cf79d0ccbe316c41.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	cf99019d8dc0884e.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	cf9a66a04650f4ed.gql
@@ -1131,33 +1353,45 @@ REJECT	cfa9d312c82e7d1d.gql	1:16 mismatched input '(' expecting {<EOF>, 'SESSION
 ACCEPT	cfad14a629a0a1c0.gql
 REJECT	cfcb37372fbe0608.gql	1:0 extraneous input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	cfe773bb301c6995.gql
+REJECT	d058375716c91d70.gql	1:11 no viable alternative at input 'MATCH ()-[p*'
+REJECT	d09aca03cdfeac53.gql	1:11 no viable alternative at input 'MATCH ()-[p*'
 ACCEPT	d0b767a8a0441cdd.gql
+ACCEPT	d0dca2d063b94027.gql
 REJECT	d0f254ef11c6170d.gql	1:14 no viable alternative at input '('abc' STARTS'
 REJECT	d0fb977ba2059b52.gql	1:0 extraneous input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	d12df04d9022ccd7.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
 ACCEPT	d172693c1f42d9b0.gql
 ACCEPT	d18e327258ddd7d2.gql
 REJECT	d1b115faa3d196e9.gql	1:11 no viable alternative at input 'time('
+REJECT	d1cc2cb1217b9e3f.gql	1:24 no viable alternative at input 'MATCH (n) RETURN n SKIP n'
 ACCEPT	d1d71a86e9f8e6a4.gql
+REJECT	d1e1006c4368fc36.gql	2:21 no viable alternative at input 'MATCH (a), (b), (c) RETURN size((a)-->())'
 ACCEPT	d21d6b8787022bb5.gql
 REJECT	d29ba347b712c967.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	d29ea23c31e867ed.gql
 ACCEPT	d2a2e9a659a6d806.gql
+ACCEPT	d2d6002e51da4187.gql
 ACCEPT	d2ecb691095af462.gql
 REJECT	d2ee7f7629d0db1b.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	d303d3bbb591946d.gql
 REJECT	d33d367619162b5f.gql	1:15 no viable alternative at input 'datetime('
+ACCEPT	d363b1905976fb2f.gql
 REJECT	d364d13d56865545.gql	1:18 no viable alternative at input 'MATCH (), r = ()-[*'
+REJECT	d3a3edbf65652ee9.gql	1:25 no viable alternative at input 'MATCH (n) RETURN n LIMIT n'
 REJECT	d3f43956d0414e0b.gql	1:15 no viable alternative at input 'datetime('
+REJECT	d43245000c1a9618.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	d45fe489c3ae0660.gql
+ACCEPT	d495c1681278ccac.gql
 REJECT	d4978cd982a64882.gql	1:19 mismatched input '<-[' expecting {<EOF>, 'SESSION'}
 REJECT	d4b39aa192e73da8.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	d4e4a864d957a4b0.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	d4ede496eafef1da.gql
 REJECT	d50571f12f5c07e7.gql	1:11 no viable alternative at input 'time('
+ACCEPT	d513c24e414e5915.gql
 REJECT	d585cc2154ad6d5c.gql	1:11 no viable alternative at input 'time('
 REJECT	d58ec2d59b8d5ae0.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	d59d71f597f1ba62.gql
+ACCEPT	d5fa4ba85dae3cf5.gql
 ACCEPT	d600f76bc7c8bed7.gql
 REJECT	d6093db150143663.gql	1:15 no viable alternative at input 'datetime('
 REJECT	d60d820437bab23a.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
@@ -1167,10 +1401,13 @@ REJECT	d72306b433b6bfdc.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL
 ACCEPT	d72708002a972871.gql
 ACCEPT	d7765639c8efde9c.gql
 REJECT	d7b309f360c242d4.gql	1:7 no viable alternative at input 'CREATE ('
+REJECT	d7bc5772f13c5aa1.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
 REJECT	d7ec7f3bd9d3a5f9.gql	1:11 no viable alternative at input 'time('
 ACCEPT	d7f4ed4e83fb5f9d.gql
 ACCEPT	d800d777d8c46153.gql
+ACCEPT	d818e711075339aa.gql
 REJECT	d820d0aa97876379.gql	1:7 no viable alternative at input 'CREATE ('
+ACCEPT	d8475a676eb7eb63.gql
 REJECT	d86a243d4d15cd7f.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	d87e26b871acf627.gql
 ACCEPT	d880680a5a69dced.gql
@@ -1193,11 +1430,13 @@ ACCEPT	dab66a58cd4c21b8.gql
 REJECT	db14935303222117.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	db9d9a76e8ba4ac9.gql
 REJECT	dbcff0ed3ee9f833.gql	1:0 extraneous input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
+ACCEPT	dbd6d939432f2ce3.gql
 REJECT	dbf08c0cc34c8f0a.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	dc25ad3255a76e5e.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	dc3853be86208b75.gql
 ACCEPT	dc4fd30a9091c1eb.gql
 ACCEPT	dcaa6e0b3b63e001.gql
+REJECT	dcd6ee90dc4b3953.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	dcda24a634b8d731.gql
 REJECT	dce7002f1774a409.gql	1:11 no viable alternative at input 'MATCH (a1:X:'
 ACCEPT	dd00363fa1dbc4e7.gql
@@ -1217,6 +1456,7 @@ REJECT	ded666d7e8f44058.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL',
 ACCEPT	dee1a18a864cf74a.gql
 ACCEPT	df150859bc026b16.gql
 ACCEPT	df6c1ae3080ea8a8.gql
+ACCEPT	dfa385d506297503.gql
 REJECT	dffab4d3a40b562f.gql	1:0 extraneous input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	e010ee56fc2f29b1.gql
 ACCEPT	e0158caf9b8d88bf.gql
@@ -1230,6 +1470,7 @@ ACCEPT	e16513067b054470.gql
 REJECT	e1667053e678e4f7.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	e172affc81b20a70.gql	1:15 no viable alternative at input 'datetime('
 REJECT	e1924795d675298c.gql	1:7 no viable alternative at input 'CREATE ('
+ACCEPT	e243f013cb489820.gql
 ACCEPT	e2562add954920af.gql
 ACCEPT	e25b426fbf1b7bb4.gql
 ACCEPT	e26accb521477492.gql
@@ -1238,9 +1479,13 @@ ACCEPT	e2c7a2fe0ec44a9f.gql
 ACCEPT	e31774060c43f565.gql
 REJECT	e31e73824b4f061d.gql	2:20 no viable alternative at input 'MATCH (a:Single) OPTIONAL MATCH (a)-[*'
 REJECT	e33cdef2109fbe72.gql	1:16 mismatched input '(' expecting {<EOF>, 'SESSION'}
+REJECT	e3d52fabd22065b9.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	e41fa4042cfd8bbb.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
+ACCEPT	e46c83976493b997.gql
 ACCEPT	e476fd1ce3d797d7.gql
+ACCEPT	e48cce8185881513.gql
 ACCEPT	e48e82ea9d9b7729.gql
+ACCEPT	e49f35998a9edee3.gql
 REJECT	e4fa9666fa021548.gql	1:0 extraneous input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	e521b24f3f07619c.gql	2:29 no viable alternative at input 'MATCH (n) RETURN count(n) / 60 / 60 AS count'
 REJECT	e54b7aa5d1f6b044.gql	1:7 no viable alternative at input 'CREATE ('
@@ -1254,6 +1499,7 @@ REJECT	e66fca466b876d6d.gql	1:14 no viable alternative at input 'MATCH (a)-[:T|:
 ACCEPT	e695a46242e2cfdc.gql
 REJECT	e6c2b1ffde9689ea.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	e6e3a7261291a46c.gql	1:7 no viable alternative at input 'CREATE ('
+REJECT	e73b8bb4e785f04d.gql	3:6 no viable alternative at input 'MATCH (p:Person) RETURN p.name AS name LIMIT 1.5'
 ACCEPT	e7408676b3ccb5d9.gql
 ACCEPT	e79190546e22ce4a.gql
 REJECT	e887937b1fd74562.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
@@ -1265,17 +1511,23 @@ REJECT	e977461447d84a76.gql	2:15 no viable alternative at input 'MATCH (n) MATCH
 ACCEPT	e977da35e97630b5.gql
 ACCEPT	e9cbebe1ed7d2500.gql
 REJECT	e9de24dac22f87f9.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
+ACCEPT	ea155452f9365de8.gql
+ACCEPT	ea155552f9365f9b.gql
 ACCEPT	ea4228923131cbbb.gql
 REJECT	ea538e627d9c2790.gql	1:0 extraneous input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
+REJECT	ea6b3bf4c8cbe5e4.gql	1:8 no viable alternative at input '[,'
 ACCEPT	eabe904a02892edf.gql
 ACCEPT	eac93ef2f6dbca46.gql
 ACCEPT	eb0e21aebd3423df.gql
+ACCEPT	eb1c995b45145223.gql
+REJECT	eb243a14e6aeecdc.gql	1:33 no viable alternative at input 'MATCH p = (a {name: 'A'})-[:KNOWS*'
 ACCEPT	eb35210c2613c2b0.gql
 ACCEPT	eb8e13a2146f2986.gql
 REJECT	ebd88cee0c9abb12.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
 REJECT	ebea4c3f722049bf.gql	1:0 extraneous input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	ec578fee2e756fa1.gql
 REJECT	ec879b55a76afffc.gql	1:7 mismatched input ''' expecting {BOOLEAN_LITERAL, SINGLE_QUOTED_CHARACTER_SEQUENCE, DOUBLE_QUOTED_CHARACTER_SEQUENCE, BYTE_STRING_LITERAL, UNSIGNED_DECIMAL_IN_SCIENTIFIC_NOTATION_WITH_EXACT_NUMBER_SUFFIX, UNSIGNED_DECIMAL_IN_SCIENTIFIC_NOTATION_WITHOUT_SUFFIX, UNSIGNED_DECIMAL_IN_SCIENTIFIC_NOTATION_WITH_APPROXIMATE_NUMBER_SUFFIX, UNSIGNED_DECIMAL_IN_COMMON_NOTATION_WITH_EXACT_NUMBER_SUFFIX, UNSIGNED_DECIMAL_IN_COMMON_NOTATION_WITHOUT_SUFFIX, UNSIGNED_DECIMAL_IN_COMMON_NOTATION_WITH_APPROXIMATE_NUMBER_SUFFIX, UNSIGNED_DECIMAL_INTEGER_WITH_EXACT_NUMBER_SUFFIX, UNSIGNED_DECIMAL_INTEGER_WITH_APPROXIMATE_NUMBER_SUFFIX, UNSIGNED_DECIMAL_INTEGER, UNSIGNED_HEXADECIMAL_INTEGER, UNSIGNED_OCTAL_INTEGER, UNSIGNED_BINARY_INTEGER, 'ABS', 'ACOS', 'ALL', 'ALL_DIFFERENT', 'ARRAY', 'ASIN', 'ATAN', 'AVG', 'BTRIM', 'BYTE_LENGTH', 'CARDINALITY', 'CASE', 'CAST', 'CEIL', 'CEILING', 'CHAR_LENGTH', 'CHARACTER_LENGTH', 'COALESCE', 'COLLECT_LIST', 'COS', 'COSH', 'COT', 'COUNT', 'CURRENT_DATE', 'CURRENT_TIME', 'CURRENT_TIMESTAMP', 'DATE', 'DATETIME', 'DEGREES', 'DISTINCT', 'DURATION', 'DURATION_BETWEEN', 'ELEMENT_ID', 'EXISTS', 'EXP', 'FLOOR', 'LEFT', 'LET', 'LIST', 'LN', 'LOCAL_DATETIME', 'LOCAL_TIME', 'LOCAL_TIMESTAMP', 'LOG', 'LOG10', 'LOWER', 'LTRIM', 'MAX', 'MIN', 'MOD', 'NORMALIZE', 'NOT', 'NULL', 'NULLIF', 'OCTET_LENGTH', 'PATH', 'PATH_LENGTH', 'PERCENTILE_CONT', 'PERCENTILE_DISC', 'POWER', 'PROPERTY_EXISTS', 'RADIANS', 'RECORD', 'RIGHT', 'RTRIM', 'SAME', 'SESSION_USER', 'SIN', 'SINH', 'SIZE', 'SQRT', 'STDDEV_POP', 'STDDEV_SAMP', 'SUM', 'TAN', 'TANH', 'TIME', 'TIMESTAMP', 'TRIM', 'UPPER', 'VALUE', 'ZONED_DATETIME', 'ZONED_TIME', 'ACYCLIC', 'BINDING', 'BINDINGS', 'CONNECTING', 'DESTINATION', 'DIFFERENT', 'DIRECTED', 'EDGE', 'EDGES', 'ELEMENT', 'ELEMENTS', 'FIRST', 'GRAPH', 'GROUPS', 'KEEP', 'LABEL', 'LABELED', 'LABELS', 'LAST', 'NFC', 'NFD', 'NFKC', 'NFKD', 'NO', 'NODE', 'NORMALIZED', 'ONLY', 'ORDINALITY', 'PROPERTY', 'READ', 'RELATIONSHIP', 'RELATIONSHIPS', 'REPEATABLE', 'SHORTEST', 'SIMPLE', 'SOURCE', 'TABLE', 'TO', 'TRAIL', 'TRANSACTION', 'TYPE', 'UNDIRECTED', 'VERTEX', 'WALK', 'WITHOUT', 'WRITE', 'ZONE', REGULAR_IDENTIFIER, GENERAL_PARAMETER_REFERENCE, '*', '{', '[', '(', '-', '+'}
+REJECT	ecaa4dbbc662979d.gql	1:17 no viable alternative at input 'MATCH ()-[]-()-[p*'
 ACCEPT	ece2371ac5896a2e.gql
 ACCEPT	ed0f0a314ad54251.gql
 ACCEPT	ed0fe29743c9df09.gql
@@ -1284,8 +1536,10 @@ REJECT	ed65dace3d05db6e.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL
 REJECT	eda5413395502215.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	edc79453110de36d.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	edd309cd8674e782.gql
+ACCEPT	ee6f5bd23d370c2c.gql
 ACCEPT	ee7607dab03d0d4a.gql
 ACCEPT	eeb38ef716943cda.gql
+ACCEPT	ef340264b07667ef.gql
 REJECT	ef3b3c88c2a42b79.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	ef826e8e59709c5c.gql
 REJECT	ef8cf0b12a176560.gql	1:37 no viable alternative at input 'CALL test.my.proc('Stefan', 1) YIELD *'
@@ -1306,6 +1560,7 @@ REJECT	f172cfef614ac275.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION
 REJECT	f17b466d53c30e72.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	f1d5c63acd751ab5.gql
 ACCEPT	f20e137c7e9746e7.gql
+REJECT	f233980637d2abd7.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	f242031bc142c0e1.gql	1:18 no viable alternative at input 'MATCH ()-[]-(r)-[r*'
 ACCEPT	f25a9e24bb3dbdbb.gql
 REJECT	f25eefc33a25e3ae.gql	1:10 no viable alternative at input 'MATCH ()-[*'
@@ -1317,16 +1572,23 @@ ACCEPT	f324ef78318af790.gql
 REJECT	f340e91329ceac81.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	f345224d59c68ed5.gql
 ACCEPT	f34b3a030690cb4e.gql
+ACCEPT	f3a7d99d8b74d7da.gql
 ACCEPT	f3e547d3cb9cf021.gql
+ACCEPT	f4168220f29a1f10.gql
 ACCEPT	f420f115512a8255.gql
 ACCEPT	f45eaef1596c2aeb.gql
 REJECT	f48aacc989aa62b2.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	f4a0d4f2121aa6b0.gql	1:0 mismatched input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 ACCEPT	f53a492159246c68.gql
+ACCEPT	f547e6cc8b0defc3.gql
+REJECT	f54ae6e5ee443633.gql	2:13 no viable alternative at input 'MATCH (a), (b), (c) RETURN size(()'
 REJECT	f583b1e3d8bd138c.gql	1:0 extraneous input 'WITH' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
+ACCEPT	f5a8469825ff8690.gql
 ACCEPT	f5fe710bf6089be8.gql
 ACCEPT	f6070c467fb61e9f.gql
 ACCEPT	f61d72690513d2bc.gql
+REJECT	f62b392aa620a923.gql	2:11 mismatched input ':' expecting {<EOF>, 'SESSION'}
+REJECT	f649b94c7f1f34bf.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
 ACCEPT	f64a212816d418af.gql
 ACCEPT	f68d4b962438aadf.gql
 REJECT	f6a5727545704682.gql	1:15 no viable alternative at input 'datetime('
@@ -1336,19 +1598,23 @@ REJECT	f70c1ff33ecb5389.gql	1:15 no viable alternative at input 'datetime('
 REJECT	f76e474c674f4c9a.gql	1:7 no viable alternative at input 'CREATE ('
 ACCEPT	f7883177346c7bab.gql
 ACCEPT	f7947c6f7fcd20d0.gql
+ACCEPT	f7ac42bc36090741.gql
 REJECT	f7bfc10e0cd331d2.gql	1:20 mismatched input '(' expecting {<EOF>, 'SESSION'}
 REJECT	f7d2251df1e647fb.gql	1:15 no viable alternative at input 'datetime('
 REJECT	f80e5e710d126883.gql	3:2 no viable alternative at input 'MATCH (n) WHERE exists {   MATCH (n)-->(m)   WITH'
 ACCEPT	f8239999bcb2d274.gql
 REJECT	f865700c59d7c501.gql	3:10 no viable alternative at input '[i IN'
+REJECT	f89f6ab4f18ef1f6.gql	2:13 no viable alternative at input 'MATCH (a), (b), (c) RETURN size(()'
 ACCEPT	f8ad0a794e2ec49f.gql
 REJECT	f8cb8e8d7fd7b317.gql	2:34 no viable alternative at input 'MATCH ()-[r]->() RETURN r.missing, r.missingToo, r.existing'
 ACCEPT	f8cd501e5acd4908.gql
 ACCEPT	f9117f8bfce56003.gql
+REJECT	f92139d0bf85ecff.gql	3:6 no viable alternative at input 'MATCH (p:Person) RETURN p.name AS name LIMIT -'
 ACCEPT	f93f7254df16925b.gql
 REJECT	f95abc07d4122b57.gql	1:19 mismatched input '-[' expecting {<EOF>, 'SESSION'}
 REJECT	f99c2f7af27513fc.gql	1:15 no viable alternative at input 'datetime('
 ACCEPT	f9d5da871a8a055c.gql
+REJECT	f9ed3dc527a875e6.gql	3:13 mismatched input '(' expecting {<EOF>, 'SESSION'}
 REJECT	fa995ba79dbae05a.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	fad6be32b60dd18c.gql	1:11 no viable alternative at input 'time('
 REJECT	fadb322e20b99b34.gql	2:0 mismatched input 'WITH' expecting {<EOF>, 'SESSION'}
@@ -1364,6 +1630,7 @@ REJECT	fbd490dc16c18273.gql	1:15 no viable alternative at input 'datetime('
 REJECT	fc25adb53bdf3984.gql	1:11 no viable alternative at input 'time('
 ACCEPT	fc48d44c3fb20fcb.gql
 ACCEPT	fcc77c76ec31ba8f.gql
+ACCEPT	fce0175310fb31c7.gql
 REJECT	fce072ad4370c3be.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	fd216b85ae3a3d18.gql	1:35 no viable alternative at input 'MATCH (a)-[p]-(s)-[]-(b), r = (s)-[*'
 ACCEPT	fd3b2fb9aea2ca11.gql
@@ -1379,8 +1646,12 @@ REJECT	fe79ad21ae6bac1b.gql	1:17 no viable alternative at input 'MATCH (x), (a)-
 REJECT	fe92c2399df0044f.gql	1:9 mismatched input '%' expecting {<EOF>, 'SESSION'}
 REJECT	fe98cbe06b0a069f.gql	1:13 mismatched input 'year' expecting {DOUBLE_QUOTED_CHARACTER_SEQUENCE, ACCENT_QUOTED_CHARACTER_SEQUENCE, 'ACYCLIC', 'BINDING', 'BINDINGS', 'CONNECTING', 'DESTINATION', 'DIFFERENT', 'DIRECTED', 'EDGE', 'EDGES', 'ELEMENT', 'ELEMENTS', 'FIRST', 'GRAPH', 'GROUPS', 'KEEP', 'LABEL', 'LABELED', 'LABELS', 'LAST', 'NFC', 'NFD', 'NFKC', 'NFKD', 'NO', 'NODE', 'NORMALIZED', 'ONLY', 'ORDINALITY', 'PROPERTY', 'READ', 'RELATIONSHIP', 'RELATIONSHIPS', 'REPEATABLE', 'SHORTEST', 'SIMPLE', 'SOURCE', 'TABLE', 'TO', 'TRAIL', 'TRANSACTION', 'TYPE', 'UNDIRECTED', 'VERTEX', 'WALK', 'WITHOUT', 'WRITE', 'ZONE', REGULAR_IDENTIFIER, '}'}
 REJECT	feb8404591cd99ae.gql	2:19 no viable alternative at input 'MATCH (a) RETURN size(collect('
+REJECT	fec331601c761be7.gql	1:7 no viable alternative at input 'CREATE ('
 REJECT	fed5e65c62534a9c.gql	1:16 mismatched input '(' expecting {<EOF>, 'SESSION'}
 REJECT	fed6c02f9825998a.gql	1:0 mismatched input 'UNWIND' expecting {'AT', 'CALL', 'COMMIT', 'CREATE', 'DELETE', 'DETACH', 'DROP', 'FILTER', 'FINISH', 'FOR', 'INSERT', 'LET', 'LIMIT', 'MATCH', 'NODETACH', 'OFFSET', 'OPTIONAL', 'ORDER', 'REMOVE', 'RETURN', 'ROLLBACK', 'SELECT', 'SESSION', 'SET', 'SKIP', 'START', 'USE', 'VALUE', 'BINDING', 'GRAPH', 'PROPERTY', 'TABLE', '{'}
 REJECT	fee095c3f57ca03a.gql	1:16 mismatched input '(' expecting {<EOF>, 'SESSION'}
+REJECT	ff139b3a7be05edd.gql	1:11 no viable alternative at input 'MATCH ()-[p*'
 ACCEPT	ff1fdc0109c3abd3.gql
 REJECT	ff38d279a8341056.gql	1:12 no viable alternative at input 'MATCH ()<-[p*'
+REJECT	fff13ed71e2b6a68.gql	2:9 mismatched input ':' expecting {<EOF>, 'SESSION'}
+REJECT	fff4c38aade976f6.gql	2:16 no viable alternative at input 'MATCH (a:X) RETURN size([(a)-['

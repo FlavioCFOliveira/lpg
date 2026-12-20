@@ -30,10 +30,12 @@ pub(crate) mod graphml;
 pub(crate) mod import;
 pub(crate) mod jsonl;
 pub(crate) mod model;
+pub(crate) mod par;
 
 #[cfg(test)]
 pub(crate) mod tests;
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
 use crate::api::Parameters;
@@ -181,6 +183,29 @@ pub struct ImportRequest {
     pub array_delimiter: u8,
     /// The type of CSV identifiers; `string` by default.
     pub id_type: IdType,
+    /// The threads a fast initial load works on: CSV records are parsed,
+    /// sort runs sorted and written, sorts merged and trees built in
+    /// parallel (TS-26 Workers). The loaded graph is the same at every
+    /// count. By default 8 or `std::thread::available_parallelism()`,
+    /// whichever is smaller (1 when it is unknown; the 8 was set from
+    /// measurement, TS-26 Workers). A transactional import ignores it.
+    pub workers: NonZeroUsize,
+}
+
+/// The most workers a fast initial load uses by default (rmp #216 TEST,
+/// 2026-12-14, 16 hardware threads, persistent storage): on Portal BASE
+/// 2025 dev, SNB SF0.1 and the wiki-Talk dev prefix, 8 workers loaded
+/// within 2.3 % of 16 (3.521 against 3.495 s, 2.409 against 2.406 s,
+/// 2.460 against 2.405 s) with 3.6 to 5.3 % less CPU: past 8, the loading
+/// thread, which assigns tokens, ordinals and identifiers in order, bounds
+/// the load. More workers than that were not measured.
+pub(crate) const DEFAULT_WORKERS: NonZeroUsize = NonZeroUsize::new(8).expect("8 is not zero");
+
+/// The default worker count of a fast initial load ([`DEFAULT_WORKERS`]).
+fn default_workers() -> NonZeroUsize {
+    std::thread::available_parallelism()
+        .unwrap_or(NonZeroUsize::MIN)
+        .min(DEFAULT_WORKERS)
 }
 
 impl ImportRequest {
@@ -209,6 +234,7 @@ impl ImportRequest {
             delimiter: b',',
             array_delimiter: b';',
             id_type: IdType::default(),
+            workers: default_workers(),
         }
     }
 

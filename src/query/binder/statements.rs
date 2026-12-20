@@ -8,7 +8,7 @@ use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::aggregate::AggKind;
 use crate::query::ast;
-use crate::query::bound::{Part, Project, SetItem, Ty, VarKind};
+use crate::query::bound::{Name, Part, Project, RemoveItem, SetItem, Ty, VarKind};
 use crate::query::expr::{Expr, Slot};
 use crate::query::features::{gate, unsupported};
 use crate::query::span::Spanned;
@@ -116,17 +116,122 @@ impl Binder<'_> {
         if let Some(Spanned(_, span)) = p.binding_variable_defs.first() {
             return Err(self.locate(unsupported("GP17"), *span));
         }
-        if let Some(Spanned(_, span)) = p.next_statements.first() {
-            return Err(self.locate(unsupported("GQ20"), *span));
+        self.bind_block(p, true)
+    }
+
+    /// A statement block (`GQL.g4` `statementBlock: statement
+    /// nextStatement*`; GQ20, rmp #203): the statements continue one
+    /// pipeline over one frame, as linear composition does. After each
+    /// statement, its result columns become the only visible variables of
+    /// the next ([`Binder::next_scope`]). `nested` is a block inside a
+    /// nested procedure, whose first statement may not be a
+    /// catalog-modifying statement.
+    pub(super) fn bind_block(&mut self, p: &ast::Procedure, nested: bool) -> Result<(), Error> {
+        self.bind_block_statement(&p.statement, nested, !nested)?;
+        for Spanned(n, span) in &p.next_statements {
+            self.at(*span, |b| {
+                gate("GQ20")?;
+                b.next_scope(n.yield_clause.as_ref())?;
+                b.bind_block_statement(&n.statement, nested, true)
+            })?;
         }
-        let Spanned(st, span) = &p.statement;
+        Ok(())
+    }
+
+    /// One statement of a block. A lone `CALL`, which the parser reads as
+    /// a catalog-modifying statement (TS-19 Ambiguities), is bound as a
+    /// procedure call whose result is the columns it yields when
+    /// `lone_call` holds (the top-level statement and every statement after
+    /// `NEXT`). Any other catalog-modifying statement fails with 42000,
+    /// inside a nested procedure or in a block with `NEXT`: opengql/tck
+    /// `Create1.feature` [9] expects 42000 for `CREATE SCHEMA /foo NEXT
+    /// CREATE SCHEMA /fee` (DECISION 1707 on rmp #203).
+    fn bind_block_statement(
+        &mut self,
+        Spanned(st, span): &Spanned<ast::Statement>,
+        nested: bool,
+        lone_call: bool,
+    ) -> Result<(), Error> {
         self.at(*span, |b| match st {
             ast::Statement::Query(q) => b.bind_composite(q),
             ast::Statement::Data(d) => b.bind_data(d),
-            ast::Statement::Catalog(_) => Err(rule(
+            ast::Statement::Catalog(list)
+                if lone_call
+                    && list.len() == 1
+                    && matches!(list[0].0, ast::CatalogModifyingStatement::Call(_)) =>
+            {
+                let Spanned(ast::CatalogModifyingStatement::Call(c), span) = &list[0] else {
+                    unreachable!("matched above");
+                };
+                b.at(*span, |b| b.bind_call(c, false))?;
+                if let Some(Part::Call { yields, .. }) = b.parts.last() {
+                    b.columns = yields
+                        .iter()
+                        .map(|(_, s)| (b.slots[*s].name.clone(), *s))
+                        .collect();
+                }
+                Ok(())
+            }
+            ast::Statement::Catalog(_) if nested => Err(rule(
                 "a catalog-modifying statement inside a nested query or data-modifying procedure",
             )),
+            ast::Statement::Catalog(_) => Err(rule(
+                "a catalog-modifying statement in a statement block with NEXT",
+            )),
         })
+    }
+
+    /// The scope after `NEXT [YIELD …]` (GQ20, rmp #203): the previous
+    /// statement's result columns, or with `YIELD` only the named ones,
+    /// each under its alias if it has one. A name that is not a result
+    /// column fails with 42002, a variable yielded twice with 42000. A
+    /// previous statement without a result (`FINISH`, a data-modifying
+    /// statement without `RETURN`) hands on the unit binding table: one
+    /// row with no column, produced by a grouping without keys after its
+    /// last row, so its writes all happen first.
+    fn next_scope(&mut self, yields: Option<&Spanned<ast::Yield>>) -> Result<(), Error> {
+        let incoming = std::mem::take(&mut self.columns);
+        if incoming.is_empty() {
+            self.parts.push(Part::Project(Project {
+                items: Vec::new(),
+                aggregates: Vec::new(),
+                post: Vec::new(),
+                distinct: false,
+                having: Some(Expr::Lit(crate::types::Value::Bool(true))),
+                output: Vec::new(),
+            }));
+        }
+        let scope = match yields {
+            None => incoming,
+            Some(Spanned(items, _)) => {
+                let mut out: Vec<(Box<str>, Slot)> = Vec::new();
+                for Spanned(item, span) in items {
+                    let Some((_, slot)) = incoming.iter().find(|(n, _)| **n == *item.name.0) else {
+                        return Err(self.locate(
+                            Error::new(
+                                codes::C42002,
+                                format!(
+                                    "invalid reference: the previous statement has no result column {}",
+                                    item.name.0
+                                ),
+                            ),
+                            *span,
+                        ));
+                    };
+                    let var = item.alias.as_ref().map_or(&item.name.0, |a| &a.0);
+                    if out.iter().any(|(n, _)| n == var) {
+                        return Err(self.locate(
+                            rule(&format!("the variable '{var}' is yielded twice")),
+                            *span,
+                        ));
+                    }
+                    out.push((var.clone(), *slot));
+                }
+                out
+            }
+        };
+        self.scope = scope;
+        Ok(())
     }
 
     pub(super) fn bind_data(&mut self, d: &ast::LinearDataModifyingStatement) -> Result<(), Error> {
@@ -153,9 +258,16 @@ impl Binder<'_> {
     fn bind_simple_query(&mut self, s: &ast::SimpleQueryStatement) -> Result<(), Error> {
         match s {
             ast::SimpleQueryStatement::Match(m) => self.bind_match(m, false),
-            ast::SimpleQueryStatement::Let(_) => Err(unsupported("GQ09")),
+            ast::SimpleQueryStatement::Let(defs) => self.bind_let(defs),
             ast::SimpleQueryStatement::For(f) => self.bind_for(f),
-            ast::SimpleQueryStatement::Filter(_) => Err(unsupported("GQ08")),
+            ast::SimpleQueryStatement::Filter(c) => {
+                // `FILTER [WHERE] condition` (GQ08, rmp #204): keeps the
+                // rows for which the condition is TRUE.
+                gate("GQ08")?;
+                let c = self.bind_condition(c)?;
+                self.parts.push(Part::Filter(c));
+                Ok(())
+            }
             ast::SimpleQueryStatement::OrderByAndPage(o) => {
                 let mut keys = Vec::new();
                 for Spanned(spec, span) in &o.order_by {
@@ -168,6 +280,63 @@ impl Binder<'_> {
             }
             ast::SimpleQueryStatement::Call(c) => self.bind_call(c, true),
         }
+    }
+
+    /// `LET x = e, …` (GQ09, rmp #204): each definition binds a new value
+    /// variable to its expression, evaluated per row over the variables
+    /// visible before it (the earlier definitions of the same statement
+    /// included), and keeps every visible variable. Each binds to a
+    /// [`Part::Project`] that adds its one slot and keeps the row, so
+    /// later definitions and statements read it. A variable already bound
+    /// fails with 42000, an aggregate with 42000 (`bind_value`). The
+    /// written form `VALUE x = e` is the same; `VALUE x :: type = e`,
+    /// which needs a value type check, is not supported.
+    fn bind_let(&mut self, defs: &[Spanned<ast::LetVariableDef>]) -> Result<(), Error> {
+        gate("GQ09")?;
+        for Spanned(d, span) in defs {
+            self.at(*span, |b| {
+                let (var, value): (&Spanned<ast::Ident>, &Spanned<ast::Expr>) = match d {
+                    ast::LetVariableDef::Assign { variable, value } => (variable, value),
+                    ast::LetVariableDef::Value(v) => {
+                        if v.init.0.value_type.is_some() {
+                            return Err(Error::new(
+                                codes::C42001,
+                                "a value type in a LET definition is not supported",
+                            )
+                            .caused_by(Error::new(
+                                codes::C51N26,
+                                "a typed LET definition is not supported in this version",
+                            )));
+                        }
+                        (&v.name, &v.init.0.init)
+                    }
+                };
+                let e = b.bind_value(value)?;
+                let name = &var.0;
+                if b.lookup(name).is_some() {
+                    return Err(b.locate(
+                        rule(&format!("the variable '{name}' is already bound")),
+                        var.1,
+                    ));
+                }
+                let (kind, ty, graph) = match &e {
+                    Expr::Slot(s) => (b.slots[*s].kind, b.slots[*s].ty, b.slots[*s].graph),
+                    _ => (VarKind::Value, Ty::Any, None),
+                };
+                let slot = b.slot(name, kind, ty, graph);
+                b.scope.push((name.clone(), slot));
+                b.parts.push(Part::Project(Project {
+                    items: vec![(slot, e)],
+                    aggregates: Vec::new(),
+                    post: Vec::new(),
+                    distinct: false,
+                    having: None,
+                    output: vec![slot],
+                }));
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// `FOR alias IN source` (GQ10, rmp #172): the source is a value
@@ -454,18 +623,58 @@ impl Binder<'_> {
                     out.push(self.at(*span, |b| match item {
                         ast::RemoveItem::Property { variable, property } => {
                             let s = b.element(&variable.0)?;
-                            Ok((s, b.prop_key(&property.0)))
+                            Ok(RemoveItem::Prop(s, b.prop_key(&property.0)))
                         }
-                        ast::RemoveItem::Label { .. } => Err(unsupported("GD02")),
+                        ast::RemoveItem::Label { variable, label } => {
+                            let (s, l) = b.label_item(&variable.0, &label.0)?;
+                            Ok(RemoveItem::Label(s, l))
+                        }
                     })?);
                 }
                 self.parts.push(Part::Remove { graph, items: out });
             }
-            ast::DataModifyingStatement::Delete { items, .. } => {
-                let simple = items
-                    .iter()
-                    .all(|Spanned(e, _)| matches!(e, ast::Expr::Variable(_)));
-                return Err(unsupported(if simple { "GD04" } else { "GD03" }));
+            ast::DataModifyingStatement::Delete { detach, items } => {
+                // GD04 covers a delete item that is a simple expression,
+                // GD03 one that is a subquery (ISO features insert;
+                // gql-compat `optional/gd03/delete-item-is-a-subquery`).
+                // A GD03 item is a value query expression (GQ18): its value
+                // is the subquery's one row, evaluated per row like any other
+                // delete item (rmp #198).
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let sub = matches!(item.0, ast::Expr::ValueQuery(_));
+                    gate(if sub { "GD03" } else { "GD04" })?;
+                    let x = self.bind_value(item)?;
+                    // A constant or an arithmetic result is never a node,
+                    // an edge or a path: 22G03 when the statement is
+                    // compiled, as for any row (openCypher TCK @ `677cbaf`
+                    // `Delete5.feature` [9] expects it before any row).
+                    let what = match &x {
+                        Expr::Lit(
+                            crate::types::Value::Null
+                            | crate::types::Value::Node(_)
+                            | crate::types::Value::Edge(_)
+                            | crate::types::Value::Path(_),
+                        ) => None,
+                        Expr::Lit(v) => Some(crate::query::expr::type_name(v)),
+                        Expr::Arith(..) | Expr::Neg(_) | Expr::Pos(_) => Some("a numeric value"),
+                        _ => None,
+                    };
+                    if let Some(what) = what {
+                        let e = crate::query::expr::invalid_type(&format!(
+                            "DELETE needs a node, an edge or a path, not {what}"
+                        ));
+                        return Err(self.locate(e, item.1));
+                    }
+                    out.push(x);
+                }
+                // NODETACH is the default (ISO 13.5; Neo4j: "functionally
+                // the same as using simple DELETE").
+                self.parts.push(Part::Delete {
+                    graph,
+                    detach: detach.unwrap_or(false),
+                    items: out,
+                });
             }
         }
         Ok(())
@@ -505,8 +714,27 @@ impl Binder<'_> {
                 }
                 Ok(SetItem::All(s, props))
             }
-            ast::SetItem::Label { .. } => Err(unsupported("GD02")),
+            ast::SetItem::Label { variable, label } => {
+                let (s, l) = self.label_item(&variable.0, &label.0)?;
+                Ok(SetItem::Label(s, l))
+            }
         }
+    }
+
+    /// The slot and label of a `SET` or `REMOVE` label item (GD02). Only a
+    /// node has a label set: an edge has one edge type, fixed when it is
+    /// inserted (TS-06), so a label item on an edge variable is an access
+    /// rule violation (42000), as openCypher rejects `SET r:L` at compile
+    /// time.
+    fn label_item(&self, variable: &str, label: &str) -> Result<(Slot, Name), Error> {
+        gate("GD02")?;
+        let s = self.element(variable)?;
+        if self.slots[s].kind == VarKind::Edge {
+            return Err(rule(&format!(
+                "'{variable}' is an edge variable: an edge has no label set to change"
+            )));
+        }
+        Ok((s, self.label(label, false)))
     }
 
     // ---------------------------------------------------------------
@@ -864,6 +1092,10 @@ pub(super) fn map_slots(e: Expr, f: &mut dyn FnMut(Slot) -> Expr) -> Expr {
         Expr::Record(fs) => {
             Expr::Record(fs.into_iter().map(|(n, x)| (n, map_slots(x, f))).collect())
         }
-        e @ (Expr::Lit(_) | Expr::Param(_) | Expr::Exists(_) | Expr::SessionUser) => e,
+        e @ (Expr::Lit(_)
+        | Expr::Param(_)
+        | Expr::Exists(_)
+        | Expr::ValueQuery(..)
+        | Expr::SessionUser) => e,
     }
 }

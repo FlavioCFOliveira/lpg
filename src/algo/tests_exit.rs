@@ -1281,3 +1281,432 @@ fn large_degree_calls_stay_within_their_reservations() {
         assert!(failures.is_empty(), "{failures:#?}");
     });
 }
+
+/// The host of the bench API's two steps (rmp #196): an application
+/// procedure that projects the requested call once and computes on it
+/// twice, keeping the rows of both computations.
+#[cfg(feature = "bench")]
+#[derive(Default)]
+struct TwoStep {
+    request: std::sync::Mutex<Option<(&'static str, Parameters)>>,
+    out: std::sync::Mutex<Vec<Vec<Vec<Value>>>>,
+}
+
+#[cfg(feature = "bench")]
+impl TwoStep {
+    fn take(&self) -> (&'static str, Parameters) {
+        self.request.lock().unwrap().take().expect("a request")
+    }
+
+    fn keep(&self, rows: crate::proc::Rows) -> Result<(), crate::error::Error> {
+        let rows = rows.collect::<Result<Vec<_>, _>>()?;
+        self.out.lock().unwrap().push(rows);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "bench")]
+impl crate::proc::ReadProcedure for TwoStep {
+    fn call(
+        &self,
+        cx: &mut crate::proc::ReadContext<'_>,
+        _: &[Value],
+    ) -> Result<crate::proc::Rows, crate::error::Error> {
+        let (proc, params) = self.take();
+        let mut p = crate::bench::algo::project(cx, proc, params)?;
+        assert!(p.phase().is_some());
+        for _ in 0..2 {
+            let (rows, _) = crate::bench::algo::compute(cx, &mut p)?;
+            self.keep(rows)?;
+        }
+        Ok(Box::new(std::iter::empty()))
+    }
+}
+
+#[cfg(feature = "bench")]
+impl crate::proc::WriteProcedure for TwoStep {
+    fn call(
+        &self,
+        cx: &mut crate::proc::WriteContext<'_>,
+        _: &[Value],
+    ) -> Result<crate::proc::Rows, crate::error::Error> {
+        let (proc, params) = self.take();
+        let mut p = crate::bench::algo::project(&mut cx.read, proc, params)?;
+        for _ in 0..2 {
+            let (rows, _) = crate::bench::algo::compute_write(cx, &mut p)?;
+            self.keep(rows)?;
+        }
+        Ok(Box::new(std::iter::empty()))
+    }
+}
+
+/// rmp #196 AC 1: for every algorithm entry of the exit table, stream and
+/// write modes, the bench API's two steps (one projection, then two
+/// compute steps on it) return the rows `CALL` returns on the same
+/// snapshot, write-mode times and the configuration aside, and leave the
+/// same written values. Needs `--features bench`.
+#[cfg(feature = "bench")]
+#[test]
+fn the_two_step_path_returns_the_rows_of_call_for_every_entry() {
+    current(async {
+        let g = Graph::new().await;
+        let host = Arc::new(TwoStep::default());
+        g.db.register_procedure(
+            crate::proc::Signature::new("test.two_step_read", vec![], &[]),
+            host.clone(),
+        )
+        .unwrap();
+        g.db.register_write_procedure(
+            crate::proc::Signature::new("test.two_step_write", vec![], &[]),
+            host.clone(),
+        )
+        .unwrap();
+        let reg = crate::proc::Registry::with_builtins();
+        let mut checked = 0;
+        for call in table(&g).iter().filter(|c| c.config.is_some()) {
+            let tx = g.s.begin(TransactionOptions::default()).await.unwrap();
+            let by_call = g
+                .rows_in(&tx, call, call.config.as_ref(), false)
+                .await
+                .unwrap();
+            tx.rollback().await.unwrap();
+
+            let names = reg
+                .get(call.proc)
+                .expect("registered")
+                .get()
+                .sig
+                .params
+                .clone();
+            let mut ps = Parameters::new();
+            for (p, a) in names.iter().zip(&call.args) {
+                ps.insert(p.name.clone(), a.clone());
+            }
+            ps.insert(
+                "configuration".to_string(),
+                call.config.clone().expect("a configuration"),
+            );
+            *host.request.lock().unwrap() = Some((call.proc, ps));
+            host.out.lock().unwrap().clear();
+            let write = call.proc.ends_with(".write");
+            let tx = g.s.begin(TransactionOptions::default()).await.unwrap();
+            let host_call = if write {
+                "CALL test.two_step_write()"
+            } else {
+                "CALL test.two_step_read()"
+            };
+            drain(tx.execute(host_call, Parameters::new()).await.unwrap())
+                .await
+                .unwrap_or_else(|e| panic!("ALG-{:03} {}: {e}", call.alg, call.proc));
+            let mut after = Vec::new();
+            if write {
+                after = drain(
+                    tx.execute(
+                        "MATCH (n) RETURN n.uid AS u, n.exit AS x ORDER BY u",
+                        Parameters::new(),
+                    )
+                    .await
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            }
+            tx.rollback().await.unwrap();
+            let outs = std::mem::take(&mut *host.out.lock().unwrap());
+            assert_eq!(outs.len(), 2, "{}", call.proc);
+            for (i, mut rows) in outs.into_iter().enumerate() {
+                if write {
+                    let columns = super::ENTRIES
+                        .iter()
+                        .find(|e| e.write == Some(call.proc))
+                        .expect("a write entry")
+                        .write_columns;
+                    for r in &mut rows {
+                        *r = r
+                            .iter()
+                            .zip(columns)
+                            .filter(|(_, c)| !c.ends_with("Millis") && **c != "configuration")
+                            .map(|(v, _)| v.clone())
+                            .collect();
+                    }
+                    rows.extend(after.iter().cloned());
+                }
+                assert_eq!(
+                    first_difference(&by_call, &rows),
+                    None,
+                    "ALG-{:03} {}: compute step {}",
+                    call.alg,
+                    call.proc,
+                    i + 1
+                );
+            }
+            checked += 1;
+        }
+        assert!(checked > 90, "{checked} calls");
+    });
+}
+
+/// The pool's counts: hits, misses, same-statement re-reads.
+#[cfg(feature = "bench")]
+type Counts = (u64, u64, u64);
+
+/// A compute step of the bench API on a context `C`.
+#[cfg(feature = "bench")]
+type ComputeStep<C> =
+    fn(
+        &mut C,
+        &mut crate::bench::algo::Projection,
+    ) -> Result<(crate::proc::Rows, crate::bench::algo::Phase), crate::error::Error>;
+
+/// The host of the bench API's steps for the reuse accounting check (rmp
+/// #197): an application procedure that runs the requested number of
+/// projections of the requested call, each followed by the requested
+/// number of compute steps, and logs, before the first step and after
+/// each step, the calling thread's statement mark and the pool's counts.
+#[cfg(feature = "bench")]
+#[derive(Default)]
+struct Steps {
+    /// The routine, its parameters, the projections, the computes on each.
+    request: std::sync::Mutex<Option<(&'static str, Parameters, usize, usize)>>,
+    log: std::sync::Mutex<Vec<(u64, Counts)>>,
+}
+
+#[cfg(feature = "bench")]
+impl Steps {
+    /// The request's steps, `compute` running each compute step.
+    fn run<'a, C>(
+        &self,
+        cx: &mut C,
+        read: fn(&mut C) -> &mut crate::proc::ReadContext<'a>,
+        compute: ComputeStep<C>,
+    ) -> Result<crate::proc::Rows, crate::error::Error> {
+        let (proc, params, projections, computes) =
+            self.request.lock().unwrap().take().expect("a request");
+        let mark = |cx: &mut C| {
+            let cx = read(cx);
+            (
+                crate::storage::counters::statement(),
+                cx.tx.engine().pool().reuse_counts(),
+            )
+        };
+        let mut log = vec![mark(cx)];
+        for _ in 0..projections {
+            let mut p = crate::bench::algo::project(read(cx), proc, params.clone())?;
+            log.push(mark(cx));
+            for _ in 0..computes {
+                let (rows, _) = compute(cx, &mut p)?;
+                rows.collect::<Result<Vec<_>, _>>()?;
+                log.push(mark(cx));
+            }
+        }
+        *self.log.lock().unwrap() = log;
+        Ok(Box::new(std::iter::empty()))
+    }
+}
+
+#[cfg(feature = "bench")]
+impl crate::proc::ReadProcedure for Steps {
+    fn call(
+        &self,
+        cx: &mut crate::proc::ReadContext<'_>,
+        _: &[Value],
+    ) -> Result<crate::proc::Rows, crate::error::Error> {
+        self.run(cx, |cx| cx, crate::bench::algo::compute)
+    }
+}
+
+#[cfg(feature = "bench")]
+impl crate::proc::WriteProcedure for Steps {
+    fn call(
+        &self,
+        cx: &mut crate::proc::WriteContext<'_>,
+        _: &[Value],
+    ) -> Result<crate::proc::Rows, crate::error::Error> {
+        self.run(cx, |cx| &mut cx.read, crate::bench::algo::compute_write)
+    }
+}
+
+/// rmp #197 (TS-08 Reuse accounting): the bench API's steps run under the
+/// statement of the `CALL` that hosts them (the mark `Cursor::next_batch`
+/// sets, adopted by the scheduler's workers), so their page hits are
+/// accounted as those of the equivalent GQL `CALL`s. Each scenario runs on
+/// a cold pool (the database reopened); the counts are printed
+/// (`--nocapture`) for the task's log. Misses are not compared: one page
+/// read outside the algorithm moves between statements from run to run
+/// (measured 2026-12-14).
+#[cfg(feature = "bench")]
+#[test]
+fn bench_steps_account_page_hits_as_a_call_statement() {
+    /// A host request: routine, parameters, projections, computes on each.
+    type Request = (&'static str, Parameters, usize, usize);
+    current(async {
+        let g = Graph::new().await;
+        g.db.close().await.unwrap();
+        // Four workers: the projection's reads run on the scheduler's
+        // workers, which adopt the caller's statement mark.
+        let config = |write: bool| {
+            let mut pairs = vec![
+                ("relationshipWeightProperty", txt("weight")),
+                ("concurrency", int(4)),
+            ];
+            if write {
+                pairs.push(("writeProperty", txt("rank")));
+            }
+            record(&pairs)
+        };
+        let open = || async {
+            let db = Database::open(
+                g._dir.path(),
+                no_flush(),
+                32 << 20,
+                Options::new(Arc::new(AllowAll)),
+            )
+            .await
+            .expect("open");
+            let s = db.session(OWNER, None, None).await.expect("session");
+            let host = Arc::new(Steps::default());
+            db.register_procedure(
+                crate::proc::Signature::new("test.steps", vec![], &[]),
+                host.clone(),
+            )
+            .unwrap();
+            db.register_write_procedure(
+                crate::proc::Signature::new("test.steps_write", vec![], &[]),
+                host.clone(),
+            )
+            .unwrap();
+            (db, s, host)
+        };
+        let delta = |a: Counts, b: Counts| (b.0 - a.0, b.1 - a.1, b.2 - a.2);
+        // Runs `statements` (text, parameters, the host's request) on a
+        // cold pool: each statement's counts and the host's log.
+        let run = |statements: Vec<(String, Parameters, Option<Request>)>| {
+            let open = &open;
+            async move {
+                let (db, s, host) = open().await;
+                let counts = || db.engine_handle().pool().reuse_counts();
+                let mut out = Vec::new();
+                for (text, ps, request) in statements {
+                    *host.request.lock().unwrap() = request;
+                    let before = counts();
+                    rows(&s, &text, ps).await.expect("the statement");
+                    let log = std::mem::take(&mut *host.log.lock().unwrap());
+                    out.push((delta(before, counts()), log));
+                }
+                db.close().await.unwrap();
+                out
+            }
+        };
+        let routine = |write: bool| {
+            if write {
+                "gds.pageRank.write"
+            } else {
+                "gds.pageRank.stream"
+            }
+        };
+        // One host call: `p` projections of the routine, `c` computes on each.
+        let host = |write: bool, p: usize, c: usize| {
+            let mut ps = Parameters::new();
+            ps.insert("configuration".to_string(), config(write));
+            let text = if write {
+                "CALL test.steps_write()"
+            } else {
+                "CALL test.steps()"
+            };
+            (
+                text.to_string(),
+                Parameters::new(),
+                Some((routine(write), ps, p, c)),
+            )
+        };
+        // `k` `CALL`s of the routine in one statement, joined by `NEXT`. A
+        // write-mode routine is called only as a statement of its own
+        // (42N02 in a query), so once.
+        let calls = |write: bool, k: usize| {
+            let (text, ps) = call_text(routine(write), &[], &config(write));
+            if write {
+                assert_eq!(k, 1);
+                return (text, ps, None);
+            }
+            let mut t = format!("{text} YIELD nodeId AS m1 RETURN count(m1) AS c1");
+            for i in 2..=k {
+                let prev: Vec<String> = (1..i).map(|j| format!("c{j}")).collect();
+                t.push_str(&format!(
+                    " NEXT {text} YIELD nodeId AS m{i} RETURN {}, count(m{i}) AS c{i}",
+                    prev.join(", ")
+                ));
+            }
+            (t, ps, None)
+        };
+        // Every step of a host call runs under one statement, not none.
+        let one_mark = |log: &[(u64, Counts)]| {
+            let id = log[0].0;
+            assert_ne!(id, crate::storage::counters::NO_STATEMENT, "{log:?}");
+            assert!(log.iter().all(|(s, _)| *s == id), "{log:?}");
+            id
+        };
+        // The counts of each step of a host call.
+        let steps = |log: &[(u64, Counts)]| -> Vec<Counts> {
+            log.windows(2).map(|w| delta(w[0].1, w[1].1)).collect()
+        };
+
+        for write in [false, true] {
+            // Several projections in one statement: each projection after
+            // the first re-reads the pages the first loaded, and those hits
+            // are same-statement re-reads, as those of a second `CALL` in
+            // one statement are; the statements' re-reads are equal.
+            // In write mode only the host can run several projections in one
+            // statement.
+            for k in 1..=3 {
+                let by_call = if write && k > 1 {
+                    Vec::new()
+                } else {
+                    run(vec![calls(write, k)]).await
+                };
+                let by_host = run(vec![host(write, k, 1)]).await;
+                eprintln!("write {write}: {k} CALLs {by_call:?}; host {k} projections {by_host:?}");
+                let ((_, _, host_rereads), ref log) = by_host[0];
+                if let Some(((_, _, call_rereads), _)) = by_call.first() {
+                    assert_eq!(*call_rereads, host_rereads, "write {write}, k {k}");
+                }
+                one_mark(log);
+                // Steps: project, compute, project, compute, …
+                for (i, (hits, misses, rereads)) in steps(log).into_iter().enumerate() {
+                    if i >= 2 && i % 2 == 0 {
+                        assert!(
+                            hits > 0 && rereads == hits && misses == 0,
+                            "write {write}, step {i}: {log:?}"
+                        );
+                    }
+                }
+                if k > 1 {
+                    assert!(host_rereads > 0, "write {write}, k {k}");
+                }
+            }
+
+            // Two computes on one projection in one call: the second's hits
+            // are same-statement re-reads.
+            let by_host = run(vec![host(write, 1, 2)]).await;
+            eprintln!("write {write}: host 1 projection, 2 computes {by_host:?}");
+            let log = &by_host[0].1;
+            one_mark(log);
+            let (hits, _, rereads) = steps(log)[2];
+            assert_eq!(hits, rereads, "write {write}: {log:?}");
+
+            // The same call in two statements: the second statement's hits
+            // are reuse, with no same-statement re-read, by `CALL` and by
+            // the host; the host's second projection is served by hits
+            // only, as many as the first's page requests.
+            let by_call = run(vec![calls(write, 1), calls(write, 1)]).await;
+            let by_host = run(vec![host(write, 1, 1), host(write, 1, 1)]).await;
+            eprintln!("write {write}: CALL then CALL {by_call:?}; host then host {by_host:?}");
+            assert_eq!(by_call[1].0.2, 0, "write {write}");
+            assert_eq!(by_host[1].0.2, by_call[1].0.2, "write {write}");
+            assert!(by_call[1].0.0 > 0, "write {write}");
+            let (first, second) = (&by_host[0].1, &by_host[1].1);
+            assert_ne!(one_mark(first), one_mark(second));
+            let (h1, m1, _) = steps(first)[0];
+            assert_eq!(steps(second)[0], (h1 + m1, 0, 0), "write {write}");
+        }
+    });
+}

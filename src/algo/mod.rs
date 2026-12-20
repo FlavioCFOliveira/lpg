@@ -17,6 +17,19 @@
 //!   ([`mem`]), and removes the projection before it returns its rows. A
 //!   read error of the projection fails the run before any row is
 //!   returned or written ([`projection::Sticky`]).
+//! * **Phases** (rmp #196). A run is two steps: [`project`] parses the
+//!   configuration and builds the projections, [`compute`] runs the
+//!   entry's function on them and only reads them. [`invoke`] runs the
+//!   two, then turns the output into rows or writes it; the bench API
+//!   (`crate::bench::algo`, feature `bench`) runs the same two as separate
+//!   calls, and may compute again on one projection. Each step is
+//!   measured ([`measure`]): its wall-clock time and the most bytes the
+//!   transaction held above its holding when the step started (the run's
+//!   reservation, the workspaces of its sorts and spools, its workers'
+//!   block spools). The figures go to the metrics sink
+//!   (`algorithm.projection.*`, `algorithm.compute.*`), to PROFILE's
+//!   `ProcedureCall` operator, and to the write modes' `preProcessingMillis`
+//!   and `computeMillis`.
 //! * **Modes** (FR-ALG-003, FR-ALG-007). Only the stream and write modes
 //!   exist, with no graph-name argument; any other mode name is no
 //!   registered routine and fails with 42N08. Stream is a `ReadOnly`
@@ -105,6 +118,10 @@ mod tests_flow;
 #[cfg(test)]
 mod tests_graphalytics;
 #[cfg(test)]
+mod tests_limits;
+#[cfg(test)]
+mod tests_parscan;
+#[cfg(test)]
 mod tests_paths;
 #[cfg(test)]
 mod tests_structure;
@@ -120,12 +137,13 @@ mod traversal;
 mod trees;
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::auth::Action;
 use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
+use crate::obs::names::algorithms;
 use crate::proc::{Body, Parameter, Procs, ReadContext, Routine, Rows, Signature};
 use crate::query::exec::write::Written;
 use crate::query::exec::{Cx, Held, Workspace};
@@ -796,140 +814,273 @@ fn filter(cfg: &Config, key: &str) -> Option<Vec<String>> {
 
 /// Elapsed milliseconds since `t`.
 fn millis(t: Instant) -> Value {
-    Value::Int(i64::try_from(t.elapsed().as_millis()).unwrap_or(i64::MAX))
+    millis_of(t.elapsed())
 }
 
-/// Runs entry `e` in `mode` with `args` (module documentation).
+/// `d` in whole milliseconds.
+fn millis_of(d: Duration) -> Value {
+    Value::Int(i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// The figures of one phase of a run (module documentation, Phases).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Phase {
+    /// The wall-clock time of the phase.
+    pub elapsed: Duration,
+    /// The most bytes the transaction held above what it held when the
+    /// phase started: the run's own reservation, the workspaces of its
+    /// sorts and spools and the block spools of its workers.
+    pub peak_bytes: u64,
+}
+
+/// The first step of a run (module documentation, Phases): an entry's
+/// mode, parsed parameters and built projections.
+pub(crate) struct Projected {
+    pub(crate) entry: &'static Entry,
+    pub(crate) mode: AlgoMode,
+    pub(crate) cfg: Config,
+    /// The positional arguments ([`Entry::args`]).
+    pub(crate) positional: Vec<Value>,
+    pub(crate) graph: Any,
+    /// The second projection ([`Entry::second`]).
+    pub(crate) other: Option<Any>,
+    /// The figures of the projection phase.
+    pub(crate) phase: Phase,
+}
+
+/// The phase a [`measure`] call measures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PhaseKind {
+    Projection,
+    Compute,
+}
+
+/// Runs phase `kind` of a run as `f` and returns its figures (module
+/// documentation, Phases). The statement's `peak_memory` is set to what
+/// the transaction holds when the phase starts, so every reservation of
+/// the phase raises it from there, and is restored to the larger of its
+/// old value and the phase's peak afterwards, whether `f` fails or not.
+/// A phase that succeeds is sent to the metrics sink, and added to the
+/// statement's PROFILE figures when the statement is profiled.
+///
+/// # Errors
+///
+/// The errors of `f`.
+fn measure<'r, T>(
+    mem: &mut Mem<'r>,
+    kind: PhaseKind,
+    f: impl FnOnce(&mut Mem<'r>) -> Result<T, Error>,
+) -> Result<(T, Phase), Error> {
+    let started = Instant::now();
+    let base = mem.tx.memory_held();
+    let before = std::mem::replace(&mut mem.st.peak_memory, base);
+    let out = f(mem);
+    let elapsed = started.elapsed();
+    let peak = mem.st.peak_memory;
+    mem.st.peak_memory = before.max(peak);
+    let out = out?;
+    let phase = Phase {
+        elapsed,
+        peak_bytes: peak.saturating_sub(base),
+    };
+    let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+    let (time, bytes) = match kind {
+        PhaseKind::Projection => (
+            algorithms::PROJECTION_DURATION,
+            algorithms::PROJECTION_PEAK_BYTES,
+        ),
+        PhaseKind::Compute => (algorithms::COMPUTE_DURATION, algorithms::COMPUTE_PEAK_BYTES),
+    };
+    let sink = &mem.tx.engine().core().sink;
+    sink.histogram(time, ns);
+    sink.histogram(bytes, phase.peak_bytes);
+    if mem.st.profile.is_some() {
+        let p = &mut mem.st.algo_phases;
+        match kind {
+            PhaseKind::Projection => {
+                p.projection_ns += ns;
+                p.projection_peak_memory = p.projection_peak_memory.max(phase.peak_bytes);
+            }
+            PhaseKind::Compute => {
+                p.compute_ns += ns;
+                p.compute_peak_memory = p.compute_peak_memory.max(phase.peak_bytes);
+            }
+        }
+    }
+    Ok((out, phase))
+}
+
+/// The first step of a run of entry `e` in `mode` with `args` (module
+/// documentation, Phases): parses the configuration and builds the
+/// projections of graph `g`, measured as the projection phase.
 ///
 /// # Errors
 ///
 /// 22N11 and 22G03 for the configuration; 51N72 and 51N73 when the memory
-/// refuses; 25N14 once the statement is stopped; the entry's and storage
-/// errors.
+/// refuses; 25N14 once the statement is stopped; storage errors.
+pub(crate) fn project(
+    e: &'static Entry,
+    mode: AlgoMode,
+    mem: &mut Mem<'_>,
+    g: &crate::storage::graph::Graph,
+    args: &[Value],
+) -> Result<Projected, Error> {
+    let ((cfg, graph, other), phase) = measure(mem, PhaseKind::Projection, |mem| {
+        let positional = &args[..e.args.len()];
+        let mut cfg = Config::parse(&args[e.args.len()], &keys(e, mode))?;
+        // ALG-121 with `semantics: 'GRAPHALYTICS'` is defined on directed
+        // graphs too (rmp #147).
+        if e.undirected && !cfg.graphalytics() {
+            cfg.set(ORIENTATION, Value::string("UNDIRECTED"));
+        }
+        let mut node_props: Vec<String> = e
+            .node_props
+            .iter()
+            .filter_map(|k| cfg.str(k).map(str::to_string))
+            .collect();
+        node_props.extend(e.named_node_props.iter().map(|p| (*p).to_string()));
+        let spec = Spec {
+            labels: filter(&cfg, NODE_LABELS),
+            types: filter(&cfg, RELATIONSHIP_TYPES),
+            edge_props: e
+                .edge_props
+                .iter()
+                .filter_map(|k| cfg.str(k).map(str::to_string))
+                .chain(e.edge_args.iter().filter_map(|i| match &positional[*i] {
+                    Value::String(s) => Some(s.to_string()),
+                    _ => None,
+                }))
+                .collect(),
+            node_props,
+            edge_types: e.edge_types,
+            node_labels: e.node_labels,
+            vector_props: e
+                .vector_props
+                .iter()
+                .flat_map(|k| vector_names(&cfg, k))
+                .collect(),
+        };
+        let orientation = Orientation::of(cfg.str(ORIENTATION));
+        let concurrency = cfg.concurrency();
+        let graph = projection::build(mem, g, &spec, orientation, concurrency)?;
+        let other = if e.second {
+            let other = Spec {
+                labels: filter(&cfg, "otherNodeLabels"),
+                types: filter(&cfg, "otherRelationshipTypes"),
+                ..Spec::default()
+            };
+            Some(projection::build(mem, g, &other, orientation, concurrency)?)
+        } else {
+            None
+        };
+        Ok((cfg, graph, other))
+    })?;
+    Ok(Projected {
+        entry: e,
+        mode,
+        cfg,
+        positional: args[..e.args.len()].to_vec(),
+        graph,
+        other,
+        phase,
+    })
+}
+
+/// The second step of a run (module documentation, Phases): runs the
+/// entry of `p` on its projections, measured as the compute phase. The
+/// projections are only read, so the step may run again on the same `p`.
+///
+/// # Errors
+///
+/// 51N72 and 51N73 when the memory refuses; 25N14 once the statement is
+/// stopped; a read error of a projection; the entry's errors.
+pub(crate) fn compute(p: &Projected, mem: &mut Mem<'_>) -> Result<(Output, Phase), Error> {
+    measure(mem, PhaseKind::Compute, |mem| {
+        let (e, graph, other) = (p.entry, &p.graph, p.other.as_ref());
+        let n = with_projection!(graph, g => g.node_count());
+        // Every block's status check also fails with a projection's read
+        // error (module documentation).
+        let stickies: Vec<Arc<projection::Sticky>> = std::iter::once(graph.sticky())
+            .chain(other.map(Any::sticky))
+            .collect();
+        let statement = mem.check();
+        let check: crate::query::exec::Check = crate::sync::Arc::new(move |i| {
+            for s in &stickies {
+                s.check()?;
+            }
+            statement.as_ref().map_or(Ok(()), |c| c(i))
+        });
+        #[allow(unused_mut, reason = "the probe key is set under test only")]
+        let mut sched = Sched::new(n, p.cfg.concurrency(), e.parallel, Some(check));
+        #[cfg(test)]
+        {
+            sched.probe = Some(mem.tx.engine().core().location.display().to_string());
+        }
+        #[cfg(test)]
+        let accounting = mem_check::Window::start(mem);
+        #[allow(unused_mut, reason = "the measured closure assigns it under test")]
+        let mut run = || {
+            (e.run)(&mut Run {
+                mode: p.mode,
+                graph,
+                cfg: &p.cfg,
+                sched: &sched,
+                mem: &mut *mem,
+                args: &p.positional,
+                other,
+            })
+        };
+        #[cfg(not(test))]
+        let out = run();
+        #[cfg(test)]
+        let out = {
+            let mut out = None;
+            let info = allocation_counter::measure(|| out = Some(run()));
+            let m = with_projection!(graph, g => g.edge_count());
+            accounting.finish(mem, e, n, m, info.bytes_max);
+            out.expect("the run ran")
+        };
+        // A read error of a projection fails the run, whatever the entry
+        // returned (module documentation).
+        let out = out.and_then(|o| {
+            graph.sticky().check()?;
+            if let Some(other) = other {
+                other.sticky().check()?;
+            }
+            Ok(o)
+        });
+        #[cfg(test)]
+        let out = oracle_check(e, p.mode, mem, graph, other, &p.cfg, &p.positional, out);
+        out
+    })
+}
+
+/// Runs entry `e` in `mode` with `args` (module documentation): the
+/// projection step, then the compute step, then the rows.
+///
+/// # Errors
+///
+/// As [`project`] and [`compute`]; the write-back's errors.
 pub(crate) fn invoke(
     e: &'static Entry,
     mode: AlgoMode,
     cx: &mut ReadContext<'_>,
     args: &[Value],
 ) -> Result<Rows, Error> {
-    let started = Instant::now();
-    let positional = &args[..e.args.len()];
-    let mut cfg = Config::parse(&args[e.args.len()], &keys(e, mode))?;
-    // ALG-121 with `semantics: 'GRAPHALYTICS'` is defined on directed
-    // graphs too (rmp #147).
-    if e.undirected && !cfg.graphalytics() {
-        cfg.set(ORIENTATION, Value::string("UNDIRECTED"));
-    }
-    let mut node_props: Vec<String> = e
-        .node_props
-        .iter()
-        .filter_map(|k| cfg.str(k).map(str::to_string))
-        .collect();
-    node_props.extend(e.named_node_props.iter().map(|p| (*p).to_string()));
-    let spec = Spec {
-        labels: filter(&cfg, NODE_LABELS),
-        types: filter(&cfg, RELATIONSHIP_TYPES),
-        edge_props: e
-            .edge_props
-            .iter()
-            .filter_map(|k| cfg.str(k).map(str::to_string))
-            .chain(e.edge_args.iter().filter_map(|i| match &positional[*i] {
-                Value::String(s) => Some(s.to_string()),
-                _ => None,
-            }))
-            .collect(),
-        node_props,
-        edge_types: e.edge_types,
-        node_labels: e.node_labels,
-        vector_props: e
-            .vector_props
-            .iter()
-            .flat_map(|k| vector_names(&cfg, k))
-            .collect(),
-    };
     let g = cx.st.graphs[cx.graph];
     let mut mem = Mem::new(cx.tx, cx.st);
-    let orientation = Orientation::of(cfg.str(ORIENTATION));
-    let graph = projection::build(&mut mem, &g, &spec, orientation)?;
-    let other = if e.second {
-        let other = Spec {
-            labels: filter(&cfg, "otherNodeLabels"),
-            types: filter(&cfg, "otherRelationshipTypes"),
-            ..Spec::default()
-        };
-        Some(projection::build(&mut mem, &g, &other, orientation)?)
-    } else {
-        None
-    };
-    let n = with_projection!(&graph, p => p.node_count());
-    // Every block's status check also fails with a projection's read
-    // error (module documentation).
-    let stickies: Vec<Arc<projection::Sticky>> = std::iter::once(graph.sticky())
-        .chain(other.as_ref().map(Any::sticky))
-        .collect();
-    let statement = mem.check();
-    let check: crate::query::exec::Check = crate::sync::Arc::new(move |i| {
-        for s in &stickies {
-            s.check()?;
-        }
-        statement.as_ref().map_or(Ok(()), |c| c(i))
-    });
-    #[allow(unused_mut, reason = "the probe key is set under test only")]
-    let mut sched = Sched::new(n, cfg.concurrency(), e.parallel, Some(check));
-    #[cfg(test)]
-    {
-        sched.probe = Some(mem.tx.engine().core().location.display().to_string());
-    }
-    let pre = millis(started);
-    let computing = Instant::now();
-    #[cfg(test)]
-    let accounting = mem_check::Window::start(&mem);
-    #[allow(unused_mut, reason = "the measured closure assigns it under test")]
-    let mut run = || {
-        (e.run)(&mut Run {
-            mode,
-            graph: &graph,
-            cfg: &cfg,
-            sched: &sched,
-            mem: &mut mem,
-            args: positional,
-            other: other.as_ref(),
-        })
-    };
-    #[cfg(not(test))]
-    let out = run();
-    #[cfg(test)]
-    let out = {
-        let mut out = None;
-        let info = allocation_counter::measure(|| out = Some(run()));
-        let m = with_projection!(&graph, p => p.edge_count());
-        accounting.finish(&mem, e, n, m, info.bytes_max);
-        out.expect("the run ran")
-    };
-    // A read error of a projection fails the run, whatever the entry
-    // returned (module documentation).
-    let out = out.and_then(|o| {
-        graph.sticky().check()?;
-        if let Some(other) = &other {
-            other.sticky().check()?;
-        }
-        Ok(o)
-    });
-    #[cfg(test)]
-    let out = oracle_check(
-        e,
-        mode,
-        &mut mem,
-        &graph,
-        other.as_ref(),
-        &cfg,
-        positional,
-        out,
-    );
-    let out = out?;
-    let compute = millis(computing);
+    let p = project(e, mode, &mut mem, &g, args)?;
+    let (out, computed) = compute(&p, &mut mem)?;
+    let Projected {
+        cfg,
+        graph,
+        other,
+        phase,
+        ..
+    } = p;
+    let times = (millis_of(phase.elapsed), millis_of(computed.elapsed));
     drop(other);
-    let (rows, extra) = match out {
+    match out {
         Output::NodeFloats {
             values,
             ran_iterations,
@@ -938,7 +1089,7 @@ pub(crate) fn invoke(
             let ids = with_projection!(&graph, p => p.ids_vec(&mut mem))?;
             drop(graph);
             let held = mem.finish(ids.len() * (size_of::<u64>() + size_of::<f64>()))?;
-            return node_floats(
+            node_floats(
                 e,
                 mode,
                 cx,
@@ -948,24 +1099,45 @@ pub(crate) fn invoke(
                 ids,
                 values,
                 (ran_iterations, did_converge),
-                (pre, compute),
-            );
+                times,
+            )
         }
-        Output::Rows { rows, extra } => (rows, extra),
-    };
-    drop(graph);
-    mem.keep(0);
+        Output::Rows { rows, extra } => {
+            drop(graph);
+            mem.keep(0);
+            spooled_rows(e, mode, cx, &g, &cfg, rows, &extra, times)
+        }
+    }
+}
+
+/// The rows of an entry whose output is [`Output::Rows`]: the spooled rows
+/// in stream mode; in write mode, the write-back of the rows and its
+/// summary row. `times` are the projection and compute phases' times.
+///
+/// # Errors
+///
+/// The spool's read errors; the write-back's errors.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the parts of one run, handed over once"
+)]
+fn spooled_rows(
+    e: &Entry,
+    mode: AlgoMode,
+    cx: &mut ReadContext<'_>,
+    g: &crate::storage::graph::Graph,
+    cfg: &Config,
+    mut rows: OutRows,
+    extra: &[(&'static str, Value)],
+    (pre, compute): (Value, Value),
+) -> Result<Rows, Error> {
     let pool = cx.tx.engine().core_arc();
     match mode {
-        AlgoMode::Stream => {
-            let mut rows = rows;
-            Ok(Box::new(std::iter::from_fn(move || {
-                rows.next_row(&pool.pool).transpose()
-            })))
-        }
+        AlgoMode::Stream => Ok(Box::new(std::iter::from_fn(move || {
+            rows.next_row(&pool.pool).transpose()
+        }))),
         AlgoMode::Write => {
             let writing = Instant::now();
-            let mut rows = rows;
             let mut failed = None;
             let written = {
                 let mut it = std::iter::from_fn(|| match rows.next_row(&pool.pool) {
@@ -975,7 +1147,7 @@ pub(crate) fn invoke(
                         None
                     }
                 });
-                write_back(|| write_rows(cx, &g, &cfg, e.write_kind, &mut it))?
+                write_back(|| write_rows(cx, g, cfg, e.write_kind, &mut it))?
             };
             if let Some(e) = failed {
                 return Err(e);
@@ -991,7 +1163,7 @@ pub(crate) fn invoke(
                 compute,
                 write: millis(writing),
                 config: cfg.record(),
-                extra: &extra,
+                extra,
             };
             let row = e
                 .write_columns
@@ -999,6 +1171,57 @@ pub(crate) fn invoke(
                 .map(|c| summary.column(c))
                 .collect::<Vec<_>>();
             Ok(Box::new(std::iter::once(Ok(row))))
+        }
+    }
+}
+
+/// The bench API's rows of a computed run (`crate::bench`): those
+/// [`invoke`] returns for the same output, with the projections kept for
+/// the next compute step, and the run's reservation shrunk back to what
+/// the projection step left, `level` bytes.
+///
+/// # Errors
+///
+/// As [`invoke`].
+#[cfg(feature = "bench")]
+pub(crate) fn bench_rows(
+    p: &Projected,
+    cx: &mut ReadContext<'_>,
+    held: Held,
+    level: u64,
+    out: Output,
+    computed: Phase,
+) -> Result<(Rows, Held), Error> {
+    let g = cx.st.graphs[cx.graph];
+    let times = (millis_of(p.phase.elapsed), millis_of(computed.elapsed));
+    let mut mem = Mem::with_held(cx.tx, cx.st, held);
+    match out {
+        Output::NodeFloats {
+            values,
+            ran_iterations,
+            did_converge,
+        } => {
+            let ids = with_projection!(&p.graph, q => q.ids_vec(&mut mem))?;
+            let rows_held = mem.split(ids.len() * (size_of::<u64>() + size_of::<f64>()))?;
+            let kept = mem.keep(usize::try_from(level).unwrap_or(usize::MAX));
+            let rows = node_floats(
+                p.entry,
+                p.mode,
+                cx,
+                rows_held,
+                &g,
+                &p.cfg,
+                ids,
+                values,
+                (ran_iterations, did_converge),
+                times,
+            )?;
+            Ok((rows, kept))
+        }
+        Output::Rows { rows, extra } => {
+            let kept = mem.keep(usize::try_from(level).unwrap_or(usize::MAX));
+            let rows = spooled_rows(p.entry, p.mode, cx, &g, &p.cfg, rows, &extra, times)?;
+            Ok((rows, kept))
         }
     }
 }

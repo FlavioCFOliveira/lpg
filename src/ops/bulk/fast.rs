@@ -40,6 +40,42 @@
 //! the next open after a crash (`src/storage/btree/bulk.rs`, own code).
 //! References studied: PostgreSQL `tuplesort.c` and `nbtsort.c` (already
 //! ported in Sprint 1), `copy.sgml:261-278` (`COPY FREEZE`).
+//!
+//! **Workers** (TS-26 Workers; rmp #216). With more than one worker the
+//! load works in parallel inside each step, and the graph it installs is
+//! the one a single worker installs, with the same identifiers: records
+//! still reach the load in input order and identifiers are still assigned
+//! in sorted order on one thread; only work whose result does not depend
+//! on its schedule runs on the workers.
+//!
+//! * **Reading.** One thread cuts a CSV file into chunks of whole records
+//!   (`csv.rs` `Split`, `Chunks`); the workers tokenize and convert them
+//!   and the records reach the load in file order, lent, then dropped on
+//!   the workers ([`super::par`]).
+//! * **Sort runs.** Each run's index is sorted in parts on the workers,
+//!   and a spilled run is written in key ranges on the workers
+//!   ([`Sorter::set_workers`]); every key of these sorts is unique.
+//! * **Merging.** Each sorted stream the load reads is merged ahead of it
+//!   on a thread of its own ([`Records`]), so the merge and the step that
+//!   consumes it overlap.
+//! * **Trees.** The node and edge trees are built at once, then the
+//!   adjacency and degree trees beside the indexes. Each tree is written
+//!   into pages its build owns, so the builds share nothing but the page
+//!   reservation's short commits, and one commit installs them all, as
+//!   RocksDB ingests SST files built apart in one version edit (R-ROCKSDB
+//!   @ `ba631ad` `include/rocksdb/sst_file_writer.h`, `IngestExternalFile`
+//!   in `include/rocksdb/db.h`; Apache-2.0, studied). The index keys of
+//!   nodes and of edges go to two sorts, one per tree, instead of one.
+//!
+//! The memory stays within the reservations of one worker's load: each
+//! sort keeps its sixteenth of the cap, at most six sorts are open at once
+//! as before, and the conversion batches and the merged-ahead batches are
+//! reserved from the cap; when the cap cannot hold them, that part runs on
+//! one thread. Kùzu's `COPY FROM` also builds its storage from records
+//! read on several threads (R-KUZU @ `89f0263`
+//! `src/processor/operator/persistent/rel_batch_insert.cpp`, one node
+//! group per task); Neo4j's `neo4j-admin import` stages were read as
+//! orientation only (GPL), nothing copied.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -53,13 +89,14 @@ use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::index::build::{Phase, pause};
 use crate::index::{Element, Entity, SchemaDef, State, index_keys, prefix_of};
+use crate::storage::btree::bulk::Pages;
 use crate::storage::btree::bulk::SortedEntries;
 use crate::storage::btree::node::{ADJ_KEY_LEN, put_varint};
 use crate::storage::btree::{Keys, MAX_KEY, Store, Tree};
 use crate::storage::engine::Engine;
 use crate::storage::error::{Error as StorageError, Result as StorageResult, Violation};
 use crate::storage::graph::{Adj, IN, OUT, adj_key};
-use crate::storage::sort::{MIN_MEMORY, Sorted, Sorter};
+use crate::storage::sort::{MIN_MEMORY, Records, Sorted, Sorter};
 use crate::sync::Arc;
 use crate::tx::Isolation;
 use crate::tx::lock::{Mode, Resource};
@@ -72,6 +109,12 @@ use crate::types::record;
 /// a sixty-fourth before made runs of 43 KB at a 4 MiB cap).
 fn sort_memory(engine: &Engine) -> u64 {
     (engine.core().accountant.cap() / 16).clamp(MIN_MEMORY, 16 << 20)
+}
+
+/// The batch of a stream merged ahead ([`Records`]): an eighth of a
+/// sort's memory, between 64 KiB and 1 MiB; two are reserved per stream.
+fn ahead_batch(memory: u64) -> usize {
+    (memory / 8).clamp(64 << 10, 1 << 20) as usize
 }
 
 /// Whether trees `trees` hold no entry that a snapshot at or above
@@ -243,11 +286,16 @@ impl<'a> Fields<'a> {
 /// keys and nothing else is.
 pub(super) fn id_key(space: &str, id: &str) -> Vec<u8> {
     let mut k = Vec::with_capacity(5 + space.len() + id.len());
+    id_key_into(&mut k, space, id);
+    k
+}
+
+/// [`id_key`] appended to `k`.
+fn id_key_into(k: &mut Vec<u8>, space: &str, id: &str) {
     k.push(0);
     k.extend_from_slice(&(space.len() as u32).to_be_bytes());
     k.extend_from_slice(space.as_bytes());
     k.extend_from_slice(id.as_bytes());
-    k
 }
 
 /// The state of one load.
@@ -265,11 +313,25 @@ struct Load<'e, 'r, 's> {
     /// Under abort: the invalid record of the phase with the lowest input
     /// ordinal, reported when the phase ends ([`Load::settle`]).
     first: Option<(u64, Invalid)>,
+    /// Threads the load works on (module documentation).
+    workers: usize,
 }
 
 impl<'e> Load<'e, '_, '_> {
     fn sorter(&self) -> Result<Sorter, Error> {
-        Ok(self.engine.sorter(self.memory)?)
+        let mut s = self.engine.sorter(self.memory)?;
+        s.set_workers(self.workers);
+        Ok(s)
+    }
+
+    /// The records of `sorted`, merged ahead when the load has workers.
+    fn records(&self, sorted: Sorted) -> Records {
+        Records::new(
+            sorted,
+            self.engine,
+            self.workers > 1,
+            ahead_batch(self.memory),
+        )
     }
 
     fn file(&mut self, f: &Arc<str>) -> u32 {
@@ -438,9 +500,9 @@ impl UniqueSorts {
     }
 }
 
-/// Loads `source` into the empty graph `graph` (module documentation),
-/// reporting invalid records to `report`. Returns the nodes and edges
-/// loaded.
+/// Loads `source` into the empty graph `graph` (module documentation) on
+/// `workers` threads, reporting invalid records to `report`. Returns the
+/// nodes and edges loaded.
 ///
 /// # Errors
 ///
@@ -453,6 +515,7 @@ pub(crate) fn load(
     graph: u64,
     source: &mut dyn Source,
     report: &mut Report<'_>,
+    workers: usize,
 ) -> Result<(u64, u64), Error> {
     let core = engine.core();
     // Step 1. Declared first, so that every build below is installed or
@@ -503,10 +566,14 @@ pub(crate) fn load(
         rejected: HashSet::new(),
         memory: sort_memory(engine),
         first: None,
+        workers: workers.max(1),
     };
     // Step 2: nodes by (id space, input identifier).
     let mut by_id = l.sorter()?;
     let mut ordinal = 0u64;
+    // PERF: the key and value buffers are reused across records (rmp
+    // #216: an allocation and a free per record on the loading thread).
+    let (mut key, mut v) = (Vec::new(), Vec::new());
     source.nodes(&mut |item| {
         ordinal += 1;
         let n = match item {
@@ -524,10 +591,11 @@ pub(crate) fn load(
             Err((e, true)) => return Err(e),
             Err((e, false)) => return l.invalid(&m, e),
         };
-        let mut key = match &n.id {
-            Some(id) => id_key(&n.space, id),
-            None => vec![1],
-        };
+        key.clear();
+        match &n.id {
+            Some(id) => id_key_into(&mut key, &n.space, id),
+            None => key.push(1),
+        }
         key.extend_from_slice(&ordinal.to_be_bytes());
         if key.len() > MAX_KEY {
             return l.invalid(
@@ -535,7 +603,7 @@ pub(crate) fn load(
                 super::invalid_input("an input identifier longer than 1 000 bytes"),
             );
         }
-        let mut v = Vec::new();
+        v.clear();
         put_meta(&mut v, &m);
         if record::encode(&r.tokens, &r.props, &mut v).is_err() {
             return l.invalid(&m, super::invalid_argument("a record too large to store"));
@@ -556,7 +624,7 @@ pub(crate) fn load(
         None
     };
     {
-        let mut sorted = by_id.finish()?;
+        let mut sorted = l.records(by_id.finish()?);
         let mut last: Option<Vec<u8>> = None;
         while let Some((k, v)) = sorted.next_record()? {
             let ident = &k[..k.len() - 8];
@@ -611,6 +679,7 @@ pub(crate) fn load(
     // Edges by start, merged with the nodes to resolve starts.
     let mut by_start = l.sorter()?;
     let mut ordinal = 0u64;
+    let (mut key, mut end, mut v) = (Vec::new(), Vec::new(), Vec::new());
     source.edges(&mut |item| {
         ordinal += 1;
         let e = match item {
@@ -633,16 +702,18 @@ pub(crate) fn load(
             Err((err, true)) => return Err(err),
             Err((err, false)) => return l.invalid(&m, err),
         };
-        let mut key = id_key(&e.start.0, &e.start.1);
+        key.clear();
+        id_key_into(&mut key, &e.start.0, &e.start.1);
         key.extend_from_slice(&ordinal.to_be_bytes());
-        let end = id_key(&e.end.0, &e.end.1);
+        end.clear();
+        id_key_into(&mut end, &e.end.0, &e.end.1);
         if key.len() > MAX_KEY || end.len() + 8 > MAX_KEY {
             return l.invalid(
                 &m,
                 super::invalid_input("an input identifier longer than 1 000 bytes"),
             );
         }
-        let mut v = Vec::new();
+        v.clear();
         put_meta(&mut v, &m);
         put_bytes(&mut v, &end);
         v.extend_from_slice(&r.tokens[0].to_be_bytes());
@@ -654,8 +725,8 @@ pub(crate) fn load(
     })?;
     let mut by_end = l.sorter()?;
     {
-        let mut edges = by_start.finish()?;
-        let mut map = starts.finish()?;
+        let mut edges = l.records(by_start.finish()?);
+        let mut map = l.records(starts.finish()?);
         let mut cur: Option<(Vec<u8>, u64)> = None;
         while let Some((k, v)) = edges.next_record()? {
             let ident = k[..k.len() - 8].to_vec();
@@ -687,8 +758,8 @@ pub(crate) fn load(
         None
     };
     {
-        let mut edges = by_end.finish()?;
-        let mut map = ends.finish()?;
+        let mut edges = l.records(by_end.finish()?);
+        let mut map = l.records(ends.finish()?);
         let mut cur: Option<(Vec<u8>, u64)> = None;
         while let Some((k, v)) = edges.next_record()? {
             let ident = k[..k.len() - 8].to_vec();
@@ -732,8 +803,8 @@ pub(crate) fn load(
     l.settle()?;
     // Steps 3 to 5: the node tree, gathering the index keys of every
     // index in one sort keyed by index identifier first (rmp #58 FINDING
-    // 454: one reservation whatever the number of indexes), the labels and
-    // the node statistics.
+    // 454: one reservation whatever the number of indexes; with workers,
+    // one sort per tree), the labels and the node statistics.
     let node_indexes: Vec<SchemaDef> = indexes
         .iter()
         .filter(|d| d.entity == Entity::Node)
@@ -747,105 +818,102 @@ pub(crate) fn load(
     let mut index_keys_sort = l.sorter()?;
     let mut stats = crate::catalog::stats::Delta::default();
     let mut built = Vec::new();
-    let mut loaded = (0u64, 0u64);
     let mut labels = l.sorter()?;
-    {
-        let mut src = Elements {
-            sorted: nodes_by_id.finish()?,
-            rejected: &l.rejected,
-            entity: Entity::Node,
-            indexes: &node_indexes,
-            keys: &mut index_keys_sort,
-            labels: Some(&mut labels),
-            adj: None,
-            counts: BTreeMap::new(),
-            n: 0,
-        };
-        let b = engine.bulk_build_pages_into(&mut src, g.nodes.id(), Keys::Prefix)?;
-        for (&label, &n) in &src.counts {
-            stats.add(StatKey::Nodes { graph, label }, n as i64);
-        }
-        loaded.0 = src.n;
-        drop(src);
-        built.push((b, g.nodes));
-    }
-    // The edge tree, gathering the adjacency and index keys.
-    let mut adj = l.sorter()?;
-    {
-        let mut src = Elements {
-            sorted: edges_by_id.finish()?,
-            rejected: &l.rejected,
-            entity: Entity::Edge,
-            indexes: &edge_indexes,
-            keys: &mut index_keys_sort,
-            labels: None,
-            adj: Some(&mut adj),
-            counts: BTreeMap::new(),
-            n: 0,
-        };
-        let b = engine.bulk_build_pages_into(&mut src, g.edges.id(), Keys::Prefix)?;
-        loaded.1 = src.n;
-        drop(src);
-        built.push((b, g.edges));
-    }
-    // The adjacency tree, with the edge statistics of labelled endpoints
-    // and the degree entries of dense nodes.
-    let mut degrees = l.sorter()?;
-    {
-        let mut src = Adjacency {
-            sorted: adj.finish()?,
-            labels: labels.finish()?,
-            current: None,
-            graph,
-            stats: &mut stats,
-            degree: None,
-            degrees: &mut degrees,
-        };
-        let b = engine.bulk_build_pages_into(&mut src, g.adj.id(), Keys::Fields)?;
-        drop(src);
-        built.push((b, g.adj));
-    }
-    {
-        let mut sorted = degrees.finish()?;
-        let b = engine.bulk_build_pages_into(&mut sorted, g.degree, Keys::Prefix)?;
-        drop(sorted);
-        built.push((b, tx.tree(g.degree)?));
-    }
-    // Step 4: each index in identifier order, from its run of the one
-    // sorted key stream, with its statistics.
-    let mut trees = vec![g.nodes.id(), g.edges.id(), g.adj.id()];
-    let mut stream = KeyStream {
-        sorted: index_keys_sort.finish()?,
-        head: None,
-        done: false,
+    let rejected = &l.rejected;
+    let (node_tree, edge_tree, adj, edge_keys_sort) = if l.workers > 1 {
+        // The node and edge trees at once (module documentation).
+        let mut edge_keys = l.sorter()?;
+        let mut adj = l.sorter()?;
+        let nodes = l.records(nodes_by_id.finish()?);
+        let edges = l.records(edges_by_id.finish()?);
+        let (n, e) = std::thread::scope(|s| {
+            let n = s.spawn(|| {
+                let src = Elements::nodes(
+                    nodes,
+                    rejected,
+                    &node_indexes,
+                    &mut index_keys_sort,
+                    &mut labels,
+                );
+                build_elements(engine, src, g.nodes.id())
+            });
+            let src = Elements::edges(edges, rejected, &edge_indexes, &mut edge_keys, &mut adj);
+            let e = build_elements(engine, src, g.edges.id());
+            (joined(n), e)
+        });
+        (n?, e?, adj, Some(edge_keys))
+    } else {
+        let src = Elements::nodes(
+            l.records(nodes_by_id.finish()?),
+            rejected,
+            &node_indexes,
+            &mut index_keys_sort,
+            &mut labels,
+        );
+        let n = build_elements(engine, src, g.nodes.id())?;
+        // The edge tree, gathering the adjacency and index keys.
+        let mut adj = l.sorter()?;
+        let src = Elements::edges(
+            l.records(edges_by_id.finish()?),
+            rejected,
+            &edge_indexes,
+            &mut index_keys_sort,
+            &mut adj,
+        );
+        let e = build_elements(engine, src, g.edges.id())?;
+        (n, e, adj, None)
     };
-    for d in &indexes {
-        let mut src = Counted {
-            stream: &mut stream,
-            index: d.id,
-            strip: d.kind == crate::index::SchemaKind::Lookup,
-            last: None,
-            entries: 0,
-            distinct: 0,
-            out: Vec::new(),
-        };
-        let b = engine.bulk_build_pages_into(&mut src, d.tree, Keys::Prefix)?;
-        for (distinct, n) in [(false, src.entries), (true, src.distinct)] {
-            stats.add(
-                StatKey::Index {
-                    graph,
-                    index: d.id,
-                    distinct,
-                },
-                n as i64,
-            );
-        }
-        drop(src);
-        let old = tx.tree(d.tree)?;
-        trees.push(d.tree);
-        built.push((b, old));
+    for (&label, &n) in &node_tree.1 {
+        stats.add(StatKey::Nodes { graph, label }, n as i64);
     }
-    drop(stream);
+    let loaded = (node_tree.2, edge_tree.2);
+    built.push((node_tree.0.built(), g.nodes));
+    built.push((edge_tree.0.built(), g.edges));
+    // The adjacency tree, with the edge statistics of labelled endpoints
+    // and the degree entries of dense nodes, then the degree tree; with
+    // workers, beside the indexes (step 4: each index in identifier
+    // order, from its run of the sorted key stream of its entity, with its
+    // statistics).
+    let degree_tree = tx.tree(g.degree)?;
+    let mut trees = vec![g.nodes.id(), g.edges.id(), g.adj.id()];
+    let mut old = Vec::with_capacity(indexes.len());
+    for d in &indexes {
+        old.push(tx.tree(d.tree)?);
+        trees.push(d.tree);
+    }
+    let adjacency = AdjacencyTrees {
+        sorted: l.records(adj.finish()?),
+        labels: l.records(labels.finish()?),
+        degrees: l.sorter()?,
+        graph,
+        adj: g.adj.id(),
+        degree: g.degree,
+    };
+    let streams = KeyStreams {
+        nodes: KeyStream::new(l.records(index_keys_sort.finish()?)),
+        edges: match edge_keys_sort {
+            Some(k) => Some(KeyStream::new(l.records(k.finish()?))),
+            None => None,
+        },
+    };
+    let ((adj_pages, degree_pages), index_pages) = if l.workers > 1 {
+        let mut adj_stats = crate::catalog::stats::Delta::default();
+        let (a, i) = std::thread::scope(|s| {
+            let a = s.spawn(|| adjacency.build(engine, &mut adj_stats));
+            let i = streams.build(engine, graph, &indexes, &mut stats);
+            (joined(a), i)
+        });
+        stats.merge(&adj_stats);
+        (a?, i?)
+    } else {
+        let a = adjacency.build(engine, &mut stats)?;
+        (a, streams.build(engine, graph, &indexes, &mut stats)?)
+    };
+    built.push((adj_pages.built(), g.adj));
+    built.push((degree_pages.built(), degree_tree));
+    for (p, o) in index_pages.into_iter().zip(old) {
+        built.push((p.built(), o));
+    }
     pause(core, Phase::LoadBuilt);
     // Step 6: one commit installs every tree, the counters, the
     // statistics and a new version of the graph's catalog entry.
@@ -857,6 +925,122 @@ pub(crate) fn load(
     tx.loaded_trees = trees;
     tx.commit_installing_all(built)?;
     Ok(loaded)
+}
+
+/// The adjacency tree's sorted keys and the nodes' labels, the sort of the
+/// degree entries, and the trees they fill.
+struct AdjacencyTrees {
+    sorted: Records,
+    labels: Records,
+    degrees: Sorter,
+    graph: u64,
+    adj: u64,
+    degree: u64,
+}
+
+impl AdjacencyTrees {
+    /// The adjacency tree, then the degree tree, adding the edge
+    /// statistics to `stats`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Engine::bulk_build_into_pages`].
+    fn build<'e>(
+        mut self,
+        engine: &'e Engine,
+        stats: &mut crate::catalog::stats::Delta,
+    ) -> Result<(Pages<'e>, Pages<'e>), Error> {
+        let a = {
+            let mut src = Adjacency {
+                sorted: self.sorted,
+                labels: self.labels,
+                current: None,
+                graph: self.graph,
+                stats,
+                degree: None,
+                degrees: &mut self.degrees,
+            };
+            engine.bulk_build_into_pages(&mut src, self.adj, Keys::Fields)?
+        };
+        let mut sorted = self.degrees.finish()?;
+        let d = engine.bulk_build_into_pages(&mut sorted, self.degree, Keys::Prefix)?;
+        Ok((a, d))
+    }
+}
+
+/// The sorted index keys of nodes and, with workers, of edges apart.
+struct KeyStreams {
+    nodes: KeyStream,
+    edges: Option<KeyStream>,
+}
+
+impl KeyStreams {
+    /// The trees of `indexes`, in their order, each from its run of its
+    /// entity's stream, adding their statistics to `stats`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Engine::bulk_build_into_pages`].
+    fn build<'e>(
+        mut self,
+        engine: &'e Engine,
+        graph: u64,
+        indexes: &[SchemaDef],
+        stats: &mut crate::catalog::stats::Delta,
+    ) -> Result<Vec<Pages<'e>>, Error> {
+        let mut out = Vec::with_capacity(indexes.len());
+        for d in indexes {
+            let stream = match (&mut self.edges, d.entity) {
+                (Some(e), Entity::Edge) => e,
+                _ => &mut self.nodes,
+            };
+            let mut src = Counted {
+                stream,
+                index: d.id,
+                strip: d.kind == crate::index::SchemaKind::Lookup,
+                last: None,
+                entries: 0,
+                distinct: 0,
+                out: Vec::new(),
+            };
+            let b = engine.bulk_build_into_pages(&mut src, d.tree, Keys::Prefix)?;
+            for (distinct, n) in [(false, src.entries), (true, src.distinct)] {
+                stats.add(
+                    StatKey::Index {
+                        graph,
+                        index: d.id,
+                        distinct,
+                    },
+                    n as i64,
+                );
+            }
+            out.push(b);
+        }
+        Ok(out)
+    }
+}
+
+/// A tree built from `src` into tree `id`, with its source's node counts
+/// per label and its element count.
+///
+/// # Errors
+///
+/// As [`Engine::bulk_build_into_pages`].
+fn build_elements<'e>(
+    engine: &'e Engine,
+    mut src: Elements<'_>,
+    id: u64,
+) -> Result<(Pages<'e>, BTreeMap<u64, u64>, u64), Error> {
+    let p = engine.bulk_build_into_pages(&mut src, id, Keys::Prefix)?;
+    Ok((p, src.counts, src.n))
+}
+
+/// The result of a scoped thread; its panic is resumed on this thread.
+fn joined<T>(h: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    match h.join() {
+        Ok(v) => v,
+        Err(p) => std::panic::resume_unwind(p),
+    }
 }
 
 /// Resolves an endpoint looked up in the identifier map: the node, or an
@@ -903,7 +1087,7 @@ fn resolved(l: &mut Load<'_, '_, '_>, m: &Meta, found: Option<u64>) -> Result<Op
 /// that failed a per-record check); the identifiers asked come in
 /// ascending order.
 fn lookup(
-    map: &mut Sorted,
+    map: &mut Records,
     cur: &mut Option<(Vec<u8>, u64)>,
     ident: &[u8],
 ) -> Result<Option<u64>, Error> {
@@ -932,7 +1116,7 @@ fn lookup(
 /// their sorts, a node's labels to `labels`, an edge's adjacency keys to
 /// `adj`.
 struct Elements<'a> {
-    sorted: Sorted,
+    sorted: Records,
     rejected: &'a HashSet<u64>,
     entity: Entity,
     indexes: &'a [SchemaDef],
@@ -945,6 +1129,51 @@ struct Elements<'a> {
     counts: BTreeMap<u64, u64>,
     /// Elements written.
     n: u64,
+}
+
+impl<'a> Elements<'a> {
+    /// The node tree's source: labels to `labels`, index keys to `keys`.
+    fn nodes(
+        sorted: Records,
+        rejected: &'a HashSet<u64>,
+        indexes: &'a [SchemaDef],
+        keys: &'a mut Sorter,
+        labels: &'a mut Sorter,
+    ) -> Elements<'a> {
+        Elements {
+            sorted,
+            rejected,
+            entity: Entity::Node,
+            indexes,
+            keys,
+            labels: Some(labels),
+            adj: None,
+            counts: BTreeMap::new(),
+            n: 0,
+        }
+    }
+
+    /// The edge tree's source: adjacency keys to `adj`, index keys to
+    /// `keys`.
+    fn edges(
+        sorted: Records,
+        rejected: &'a HashSet<u64>,
+        indexes: &'a [SchemaDef],
+        keys: &'a mut Sorter,
+        adj: &'a mut Sorter,
+    ) -> Elements<'a> {
+        Elements {
+            sorted,
+            rejected,
+            entity: Entity::Edge,
+            indexes,
+            keys,
+            labels: None,
+            adj: Some(adj),
+            counts: BTreeMap::new(),
+            n: 0,
+        }
+    }
 }
 
 impl SortedEntries for Elements<'_> {
@@ -1027,8 +1256,8 @@ type NodeDegree = (u64, BTreeMap<(u8, u64), u64>, u64);
 /// adjacency reaches the degree threshold gets its degree entries in
 /// `degrees`, in key order.
 struct Adjacency<'a> {
-    sorted: Sorted,
-    labels: Sorted,
+    sorted: Records,
+    labels: Records,
     current: Option<(u64, Vec<u64>)>,
     graph: u64,
     stats: &'a mut crate::catalog::stats::Delta,
@@ -1108,7 +1337,7 @@ impl SortedEntries for Adjacency<'_> {
 /// The sorted keys of every index, each led by its index's identifier:
 /// the runs of consecutive indexes, read one after another.
 struct KeyStream {
-    sorted: Sorted,
+    sorted: Records,
     /// The first key of the next index's run, read past the end of the
     /// previous run.
     head: Option<Vec<u8>>,
@@ -1116,6 +1345,14 @@ struct KeyStream {
 }
 
 impl KeyStream {
+    fn new(sorted: Records) -> KeyStream {
+        KeyStream {
+            sorted,
+            head: None,
+            done: false,
+        }
+    }
+
     /// The next key if it belongs to index `index`.
     fn next_of(&mut self, index: u64) -> StorageResult<Option<Vec<u8>>> {
         if self.head.is_none() && !self.done {

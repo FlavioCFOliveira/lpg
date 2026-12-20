@@ -1,7 +1,8 @@
-//! The data-modifying and catalog-modifying operators (rmp #45, #46):
-//! `INSERT`, `SET`, `REMOVE`, the closed-graph-type check at the end of
-//! each of them (TS-17, FR-GQL-004), and the catalog statements (GC01,
-//! GC04; FR-CAT-001, FR-CAT-004).
+//! The data-modifying and catalog-modifying operators (rmp #45, #46,
+//! #194, #195): `INSERT`, `SET`, `REMOVE` (of properties and labels),
+//! `DELETE`, the closed-graph-type check at the end of each of them (TS-17,
+//! FR-GQL-004), and the catalog statements (GC01, GC04; FR-CAT-001,
+//! FR-CAT-004).
 //!
 //! * A write operator is blocking: it reads all its input, then writes
 //!   row by row in the caller's transaction, then emits its rows (module
@@ -19,6 +20,27 @@
 //!   element type describes fails the statement with G2000, and the
 //!   statement's failure aborts the transaction, so none of its writes
 //!   stays. A graph of an open type runs no check ([`super::State::type_checks`]).
+//! * **Labels** (GD02). `SET n:L` adds a label the node lacks and
+//!   `REMOVE n:L` removes one it has; anything else changes nothing and
+//!   counts nothing (openCypher TCK `Set3.feature`, `Remove2.feature`). The
+//!   change is a new version of the node's record, so the label lookup,
+//!   range and point indexes and the constraints of the labels before and
+//!   after follow it at commit (TS-18 Maintenance), and a uniqueness or
+//!   node key of the new label is checked at once
+//!   ([`crate::storage::graph`] `set_node`).
+//! * **Deletes** (GD04). Each row's delete items are evaluated; NULL is
+//!   ignored, a node, an edge or a path's elements are deleted, any other
+//!   value fails with 22G03. Edges are deleted as their row is applied;
+//!   nodes are kept in a spool and deleted after the last row, so a
+//!   `NODETACH` delete fails with G1001 only for a node with an edge that
+//!   no item of the statement deletes, as `MATCH (a)-[r]-(b) DELETE r, a,
+//!   b` needs (openCypher TCK `Delete4.feature` [1]). `DETACH` deletes the
+//!   node's edges with it. Deleting an element twice, or one already
+//!   deleted, changes nothing.
+//! * **Deleted referents.** A `SET` or `REMOVE` of an element this
+//!   transaction deleted fails with 22G11, as a read of its properties does
+//!   ([`super::Cx::referent`]); an `INSERT` of an edge to such a node fails
+//!   with G1002.
 //! * **Property values** (IV011): a property is set to a property value;
 //!   NULL removes it (Neo4j: setting a property to null removes it); any
 //!   other value fails with 22G03.
@@ -35,9 +57,10 @@ use crate::catalog::{Definition, Kind, ROOT, TokenKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::bound::{
-    CatalogOp, GraphTypeOf, GraphTypeSource, InsertPattern, Name, SetItem, catalog_failure,
+    CatalogOp, GraphTypeOf, GraphTypeSource, InsertPattern, Name, RemoveItem, SetItem,
+    catalog_failure,
 };
-use crate::query::expr::{Slot, eval, invalid_type, type_name};
+use crate::query::expr::{Expr, eval, invalid_type, type_name};
 use crate::query::graph_type::GraphType;
 use crate::storage::graph::Graph;
 use crate::storage::spill::{OP_KIND, RowSpool};
@@ -48,7 +71,8 @@ use crate::types::record::{decode_row, encode_row};
 enum Kind_ {
     Insert(InsertPattern),
     Set(Vec<SetItem>),
-    Remove(Vec<(Slot, Name)>),
+    Remove(Vec<RemoveItem>),
+    Delete { detach: bool, items: Vec<Expr> },
 }
 
 /// The spools a write operator keeps alive at once (input, output and
@@ -67,6 +91,9 @@ struct Write {
     wi: Workspace,
     /// The workspace of the output spool.
     wo: Workspace,
+    /// The workspace of the spool of nodes a `DELETE` deletes after its
+    /// last row.
+    wd: Workspace,
     /// The sum of the peaks of the operator's workspaces: at least the
     /// most bytes it reserved at once (PROFILE).
     peak: u64,
@@ -94,9 +121,18 @@ pub(super) fn set(
 pub(super) fn remove(
     child: Box<dyn Operator>,
     graph: usize,
-    items: Vec<(Slot, Name)>,
+    items: Vec<RemoveItem>,
 ) -> Box<dyn Operator> {
     write(child, graph, Kind_::Remove(items))
+}
+
+pub(super) fn delete(
+    child: Box<dyn Operator>,
+    graph: usize,
+    detach: bool,
+    items: Vec<Expr>,
+) -> Box<dyn Operator> {
+    write(child, graph, Kind_::Delete { detach, items })
 }
 
 fn write(child: Box<dyn Operator>, graph: usize, kind: Kind_) -> Box<dyn Operator> {
@@ -107,6 +143,7 @@ fn write(child: Box<dyn Operator>, graph: usize, kind: Kind_) -> Box<dyn Operato
         out: None,
         wi: Workspace::part(SPOOLS),
         wo: Workspace::part(SPOOLS),
+        wd: Workspace::part(SPOOLS),
         peak: 0,
         buf: Vec::new(),
         done: false,
@@ -184,13 +221,15 @@ fn null_element() -> Error {
 }
 
 /// Writes one row of a write operator of `kind`; records the elements
-/// written.
+/// written, and the nodes a `DELETE` deletes after its last row in
+/// `nodes`.
 fn apply(
     kind: &Kind_,
     cx: &mut Cx<'_>,
     g: &Graph,
     mut row: Vec<Value>,
     written: &mut Written,
+    nodes: &mut Nodes<'_>,
 ) -> Result<Vec<Value>, Error> {
     match kind {
         Kind_::Insert(p) => {
@@ -267,19 +306,179 @@ fn apply(
                         }
                         written.push(cx, &row[*s])?;
                     }
+                    SetItem::Label(s, l) => {
+                        let token = match l.token {
+                            Some(t) => t,
+                            None => cx.tx.token(TokenKind::Label, &l.name)?,
+                        };
+                        if relabel(cx, g, &row[*s], token, true)? {
+                            cx.st.counters.labels_added += 1;
+                        }
+                        written.push(cx, &row[*s])?;
+                    }
                 }
             }
         }
         Kind_::Remove(items) => {
-            for (s, k) in items {
-                if let Some(key) = k.token {
-                    change(cx, g, &row[*s], |props| props.retain(|(x, _)| *x != key))?;
+            for item in items {
+                match item {
+                    RemoveItem::Prop(s, k) => {
+                        match k.token {
+                            Some(key) => {
+                                change(cx, g, &row[*s], |props| {
+                                    props.retain(|(x, _)| *x != key);
+                                })?;
+                            }
+                            // No element has a property of a key the token
+                            // table lacks; a deleted referent still fails.
+                            None => missing(cx, g, &row[*s])?,
+                        }
+                        written.push(cx, &row[*s])?;
+                    }
+                    RemoveItem::Label(s, l) => {
+                        let removed = match l.token {
+                            Some(t) => relabel(cx, g, &row[*s], t, false)?,
+                            None => {
+                                missing(cx, g, &row[*s])?;
+                                false
+                            }
+                        };
+                        if removed {
+                            cx.st.counters.labels_removed += 1;
+                        }
+                        written.push(cx, &row[*s])?;
+                    }
                 }
-                written.push(cx, &row[*s])?;
+            }
+        }
+        Kind_::Delete { items, .. } => {
+            for e in items {
+                match eval(e, &row, cx)? {
+                    Value::Null => {}
+                    Value::Node(id) => nodes.push(cx, id)?,
+                    Value::Edge(id) => delete_edge(cx, g, id)?,
+                    // A path: its start node, then each edge and the node
+                    // after it (TS-21).
+                    Value::Path(p) => {
+                        for (i, &id) in p.iter().enumerate() {
+                            if i % 2 == 1 {
+                                delete_edge(cx, g, id)?;
+                            } else {
+                                nodes.push(cx, id)?;
+                            }
+                        }
+                    }
+                    other => {
+                        return Err(invalid_type(&format!(
+                            "a delete of {}: a delete item must be a node, an edge or a path",
+                            type_name(&other)
+                        )));
+                    }
+                }
             }
         }
     }
     Ok(row)
+}
+
+/// Deletes edge `id` of `g` and counts it if the snapshot saw it.
+fn delete_edge(cx: &mut Cx<'_>, g: &Graph, id: u64) -> Result<(), Error> {
+    if cx.tx.delete_edge(g, id)? {
+        cx.st.counters.edges_deleted += 1;
+    }
+    Ok(())
+}
+
+/// The nodes a `DELETE` deletes after its last row (module
+/// documentation): node identifiers, 8 bytes big-endian each, in a
+/// [`RowSpool`] with its own workspace. Other write operators keep none.
+struct Nodes<'w> {
+    spool: Option<RowSpool>,
+    ws: &'w mut Workspace,
+}
+
+impl Nodes<'_> {
+    fn push(&mut self, cx: &mut Cx<'_>, id: u64) -> Result<(), Error> {
+        let spool = self
+            .spool
+            .get_or_insert_with(|| RowSpool::new(cx.tx.engine().spill_dir(OP_KIND)));
+        spool.push(&id.to_be_bytes(), &mut self.ws.budget(cx))
+    }
+
+    /// Deletes the recorded nodes of `g` in the order they were recorded,
+    /// with their edges if `detach`, and counts what was deleted.
+    ///
+    /// # Errors
+    ///
+    /// G1001 for a node that still has an edge without `detach`; errors of
+    /// [`crate::tx::Transaction::delete_node`]; the spool's read errors.
+    fn delete(&mut self, cx: &mut Cx<'_>, g: &Graph, detach: bool) -> Result<(), Error> {
+        let Some(spool) = &mut self.spool else {
+            return Ok(());
+        };
+        loop {
+            let id = {
+                let mut b = self.ws.budget(cx);
+                match spool.next(&mut b)? {
+                    None => break,
+                    Some(rec) => u64::from_be_bytes(rec.try_into().map_err(|_| corrupt())?),
+                }
+            };
+            cx.st.tick()?;
+            if let Some(edges) = cx.tx.delete_node_counting(g, id, detach)? {
+                cx.st.counters.nodes_deleted += 1;
+                cx.st.counters.edges_deleted += edges;
+            }
+        }
+        self.spool = None;
+        Ok(())
+    }
+}
+
+/// Fails with 22G11 when `el` is a node or edge that `g` does not hold and
+/// this transaction deleted ([`super::Cx::referent`]).
+fn missing(cx: &mut Cx<'_>, g: &Graph, el: &Value) -> Result<(), Error> {
+    let present = match *el {
+        Value::Node(id) => cx.tx.node(g, id)?.is_some(),
+        Value::Edge(id) => cx.tx.edge(g, id)?.is_some(),
+        _ => true,
+    };
+    if present { Ok(()) } else { cx.referent(el) }
+}
+
+/// Adds (`add`) or removes label `label` of the node `el` of `g`, and
+/// tells whether its label set changed: a NULL element, a label the node
+/// already has (to add) or lacks (to remove) changes nothing.
+///
+/// # Errors
+///
+/// 22G11 for a node this transaction deleted; 22G03 for a value that is no
+/// node; errors of [`crate::tx::Transaction::set_node`], among them a
+/// uniqueness or node key violation of the new label (22N79).
+fn relabel(cx: &mut Cx<'_>, g: &Graph, el: &Value, label: u64, add: bool) -> Result<bool, Error> {
+    match *el {
+        Value::Null => Ok(false),
+        Value::Node(id) => {
+            let Some((mut labels, props)) = cx.tx.node(g, id)? else {
+                cx.referent(el)?;
+                return Ok(false);
+            };
+            if labels.contains(&label) == add {
+                return Ok(false);
+            }
+            if add {
+                labels.push(label);
+            } else {
+                labels.retain(|l| *l != label);
+            }
+            cx.tx.set_node(g, id, &labels, &props)?;
+            Ok(true)
+        }
+        ref other => Err(invalid_type(&format!(
+            "a label change of {}: only a node has labels",
+            type_name(other)
+        ))),
+    }
 }
 
 /// Records that one SET assigns property `key` (all properties if `None`)
@@ -314,7 +513,8 @@ fn once(
 
 /// Changes the properties of the node or edge `el` of `g` with `f`, and
 /// tells whether there was an element to change: a NULL element (a `SET`
-/// on an optional match's NULL) is left alone.
+/// on an optional match's NULL) is left alone; a deleted one fails with
+/// 22G11.
 fn change(
     cx: &mut Cx<'_>,
     g: &Graph,
@@ -325,6 +525,7 @@ fn change(
         Value::Null => Ok(false),
         Value::Node(id) => {
             let Some((labels, mut props)) = cx.tx.node(g, id)? else {
+                cx.referent(el)?;
                 return Ok(false);
             };
             #[cfg(test)]
@@ -350,6 +551,7 @@ fn change(
         }
         Value::Edge(id) => {
             let Some(mut e) = cx.tx.edge(g, id)? else {
+                cx.referent(el)?;
                 return Ok(false);
             };
             f(&mut e.props);
@@ -574,6 +776,10 @@ impl Write {
         let out = self
             .out
             .insert(Box::new(RowSpool::new(cx.tx.engine().spill_dir(OP_KIND))));
+        let mut nodes = Nodes {
+            spool: None,
+            ws: &mut self.wd,
+        };
         loop {
             let row = {
                 let mut b = self.wi.budget(cx);
@@ -583,7 +789,7 @@ impl Write {
                 }
             };
             cx.st.tick()?;
-            let r = apply(&self.kind, cx, &g, row, &mut written)?;
+            let r = apply(&self.kind, cx, &g, row, &mut written, &mut nodes)?;
             self.buf.clear();
             encode_row(&r, &mut self.buf).map_err(too_large)?;
             out.push(&self.buf, &mut self.wo.budget(cx))?;
@@ -598,11 +804,16 @@ impl Write {
             }
         }
         drop(input);
+        if let Kind_::Delete { detach, .. } = self.kind {
+            nodes.delete(cx, &g, detach)?;
+        }
+        drop(nodes);
         let r = written.check(cx, &g, self.graph);
         self.peak = self
             .peak
-            .max(self.wi.peak() + self.wo.peak() + written.peak());
+            .max(self.wi.peak() + self.wo.peak() + self.wd.peak() + written.peak());
         self.wi.release();
+        self.wd.release();
         r
     }
 }
@@ -643,6 +854,7 @@ impl Operator for Write {
         self.out = None;
         self.wi.release();
         self.wo.release();
+        self.wd.release();
         self.done = false;
     }
 

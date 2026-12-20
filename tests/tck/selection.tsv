@@ -15,7 +15,7 @@ opengql-tck	statements/catalog-modifying/create/schemas/Create1.feature	Scenario
 opengql-tck	statements/catalog-modifying/create/schemas/Create1.feature	Scenario: [6] Raise error condition creating a schema whose name identifies a graph type		selected	
 opengql-tck	statements/catalog-modifying/create/schemas/Create1.feature	Scenario: [7] Create a schema, if not exists		unsupported	GC02
 opengql-tck	statements/catalog-modifying/create/schemas/Create1.feature	Scenario: [8] Create schema statement fails from read-only transaction		unsupported	GT02
-opengql-tck	statements/catalog-modifying/create/schemas/Create1.feature	Scenario: [9] Create schema statement fails, if combined with other statements		unsupported	GQ20
+opengql-tck	statements/catalog-modifying/create/schemas/Create1.feature	Scenario: [9] Create schema statement fails, if combined with other statements		selected	
 opengql-tck	statements/catalog-modifying/create/graphs/Create2.feature	Scenario: [1] Create an open graph		selected	
 opengql-tck	statements/catalog-modifying/create/graphs/Create2.feature	Scenario: [2] Create an closed graph from graph type reference		selected	
 opengql-tck	statements/catalog-modifying/create/graphs/Create2.feature	Scenario: [3] Create an closed graph from an inline graph type specification		selected	
@@ -27,63 +27,63 @@ opengql-tck	statements/catalog-modifying/create/graphs/Create2.feature	Scenario:
 opengql-tck	expressions/boolean/Boolean1.feature	Scenario: [1] Conjunction of two truth values		selected	
 opengql-tck	expressions/boolean/Boolean1.feature	Scenario: [2] Conjunction of three truth values		selected	
 opengql-tck	expressions/boolean/Boolean1.feature	Scenario: [3] Conjunction of many truth values		selected	
-opengql-tck	expressions/boolean/Boolean1.feature	Scenario: [4] Conjunction is commutative on non-null		unsupported	GQ10,GQ23,GV50
-opengql-tck	expressions/boolean/Boolean1.feature	Scenario: [5] Conjunction is commutative on null		unsupported	GQ08,GQ10,GQ23,GV50
-opengql-tck	expressions/boolean/Boolean1.feature	Scenario: [6] Conjunction is associative on non-null		unsupported	GQ10,GQ23,GV50
-opengql-tck	expressions/boolean/Boolean1.feature	Scenario: [7] Conjunction is associative on null		unsupported	GQ08,GQ10,GQ23,GV50
+opengql-tck	expressions/boolean/Boolean1.feature	Scenario: [4] Conjunction is commutative on non-null		selected	
+opengql-tck	expressions/boolean/Boolean1.feature	Scenario: [5] Conjunction is commutative on null		selected	
+opengql-tck	expressions/boolean/Boolean1.feature	Scenario: [6] Conjunction is associative on non-null		selected	
+opengql-tck	expressions/boolean/Boolean1.feature	Scenario: [7] Conjunction is associative on null		selected	
 opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	123 | true	selected	
 opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	123.4 | false	unsupported	GL04
 opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	123.4 | null	unsupported	GL04
 opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	'foo' | true	selected	
-opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	[] | false	unsupported	GV50
-opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	[true] | false	unsupported	GV50
-opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	[null] | null	unsupported	GV50
+opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	[] | false	selected	
+opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	[true] | false	selected	
+opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	[null] | null	selected	
 opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	{} | true	unsupported	GV45
-opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	{x: []} | true	unsupported	GV45,GV50
+opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	{x: []} | true	unsupported	GV45
 opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	false | 123	selected	
 opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	true | 123.4	unsupported	GL04
 opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	false | 'foo'	selected	
 opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	null | 'foo'	selected	
-opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	true | []	unsupported	GV50
-opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	true | [false]	unsupported	GV50
-opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	null | [null]	unsupported	GV50
+opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	true | []	selected	
+opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	true | [false]	selected	
+opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	null | [null]	selected	
 opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	false | {}	unsupported	GV45
-opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	false | {x: []}	unsupported	GV45,GV50
+opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	false | {x: []}	unsupported	GV45
 opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	123 | 'foo'	selected	
 opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	123.4 | 123.4	unsupported	GL04
-opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	'foo' | {x: []}	unsupported	GV45,GV50
-opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	[true] | [true]	unsupported	GV50
-opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	{x: []} | [123]	unsupported	GV45,GV50
+opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	'foo' | {x: []}	unsupported	GV45
+opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	[true] | [true]	selected	
+opengql-tck	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	{x: []} | [123]	unsupported	GV45
 opengql-tck	expressions/boolean/Boolean2.feature	Scenario: [1] Disjunction of two truth values		selected	
 opengql-tck	expressions/boolean/Boolean2.feature	Scenario: [2] Disjunction of three truth values		selected	
 opengql-tck	expressions/boolean/Boolean2.feature	Scenario: [3] Disjunction of many truth values		selected	
-opengql-tck	expressions/boolean/Boolean2.feature	Scenario: [4] Disjunction is commutative on non-null		unsupported	GQ10,GQ23,GV50
-opengql-tck	expressions/boolean/Boolean2.feature	Scenario: [5] Disjunction is commutative on null		unsupported	GQ08,GQ10,GQ23,GV50
-opengql-tck	expressions/boolean/Boolean2.feature	Scenario: [6] Disjunction is associative on non-null		unsupported	GQ10,GQ23,GV50
-opengql-tck	expressions/boolean/Boolean2.feature	Scenario: [7] Disjunction is associative on null		unsupported	GQ08,GQ10,GQ23,GV50
+opengql-tck	expressions/boolean/Boolean2.feature	Scenario: [4] Disjunction is commutative on non-null		selected	
+opengql-tck	expressions/boolean/Boolean2.feature	Scenario: [5] Disjunction is commutative on null		selected	
+opengql-tck	expressions/boolean/Boolean2.feature	Scenario: [6] Disjunction is associative on non-null		selected	
+opengql-tck	expressions/boolean/Boolean2.feature	Scenario: [7] Disjunction is associative on null		selected	
 opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	123 | true	selected	
 opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	123.4 | false	unsupported	GL04
 opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	123.4 | null	unsupported	GL04
 opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	'foo' | true	selected	
-opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	[] | false	unsupported	GV50
-opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	[true] | false	unsupported	GV50
-opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	[null] | null	unsupported	GV50
+opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	[] | false	selected	
+opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	[true] | false	selected	
+opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	[null] | null	selected	
 opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	{} | true	unsupported	GV45
-opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	{x: []} | true	unsupported	GV45,GV50
+opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	{x: []} | true	unsupported	GV45
 opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	false | 123	selected	
 opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	true | 123.4	unsupported	GL04
 opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	false | 'foo'	selected	
 opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	null | 'foo'	selected	
-opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	true | []	unsupported	GV50
-opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	true | [false]	unsupported	GV50
-opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	null | [null]	unsupported	GV50
+opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	true | []	selected	
+opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	true | [false]	selected	
+opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	null | [null]	selected	
 opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	false | {}	unsupported	GV45
-opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	false | {x: []}	unsupported	GV45,GV50
+opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	false | {x: []}	unsupported	GV45
 opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	123 | 'foo'	selected	
 opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	123.4 | 123.4	unsupported	GL04
-opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	'foo' | {x: []}	unsupported	GV45,GV50
-opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	[true] | [true]	unsupported	GV50
-opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	{x: []} | [123]	unsupported	GV45,GV50
+opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	'foo' | {x: []}	unsupported	GV45
+opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	[true] | [true]	selected	
+opengql-tck	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	{x: []} | [123]	unsupported	GV45
 opengql-tck	expressions/boolean/Boolean4.feature	Scenario: [1] Logical negation of truth values		selected	
 opengql-tck	expressions/boolean/Boolean4.feature	Scenario: [2] Double logical negation of truth values		selected	
 opengql-tck	expressions/boolean/Boolean4.feature	Scenario: [3] NOT and false		selected	
@@ -95,23 +95,23 @@ opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when
 opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	'false'	selected	
 opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	'true'	selected	
 opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	'foo'	selected	
-opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[]	unsupported	GV50
-opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[null]	unsupported	GV50
-opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[true]	unsupported	GV50
-opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[false]	unsupported	GV50
-opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[true, false]	unsupported	GV50
-opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[false, true]	unsupported	GV50
-opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[0]	unsupported	GV50
-opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[1]	unsupported	GV50
-opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[1, 2, 3]	unsupported	GV50
-opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[0.0]	unsupported	GL04,GV50
-opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[1.0]	unsupported	GL04,GV50
-opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[1.0, 2.1]	unsupported	GL04,GV50
-opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	['']	unsupported	GV50
-opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	['', '']	unsupported	GV50
-opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	['true']	unsupported	GV50
-opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	['false']	unsupported	GV50
-opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	['a', 'b']	unsupported	GV50
+opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[]	selected	
+opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[null]	selected	
+opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[true]	selected	
+opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[false]	selected	
+opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[true, false]	selected	
+opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[false, true]	selected	
+opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[0]	selected	
+opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[1]	selected	
+opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[1, 2, 3]	selected	
+opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[0.0]	unsupported	GL04
+opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[1.0]	unsupported	GL04
+opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[1.0, 2.1]	unsupported	GL04
+opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	['']	selected	
+opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	['', '']	selected	
+opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	['true']	selected	
+opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	['false']	selected	
+opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	['a', 'b']	selected	
 opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	{}	unsupported	GV45
 opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	{``: null}	unsupported	GV45
 opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	{a: null}	unsupported	GV45
@@ -136,6 +136,26 @@ opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when
 opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	{a: 'a'}	unsupported	GV45
 opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	{a: 'a', b: 'b'}	unsupported	GV45
 opengql-tck	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	{a: 12, b: true}	unsupported	GV45
+opengql-tck	expressions/boolean/Boolean5.feature	Scenario: [1] Disjunction is distributive over conjunction on non-null		selected	
+opengql-tck	expressions/boolean/Boolean5.feature	Scenario: [2] Disjunction is distributive over conjunction on null		selected	
+opengql-tck	expressions/boolean/Boolean5.feature	Scenario: [3] Conjunction is distributive over disjunction on non-null		selected	
+opengql-tck	expressions/boolean/Boolean5.feature	Scenario: [4] Conjunction is distributive over disjunction on null		selected	
+opengql-tck	expressions/boolean/Boolean5.feature	Scenario: [5] Conjunction is distributive over exclusive disjunction on non-null		unsupported	GE07
+opengql-tck	expressions/boolean/Boolean5.feature	Scenario: [6] Conjunction is not distributive over exclusive disjunction on null		unsupported	GE07
+opengql-tck	expressions/boolean/Boolean5.feature	Scenario: [7] De Morgan's law on non-null: the negation of a disjunction is the conjunction of the negations		selected	
+opengql-tck	expressions/boolean/Boolean5.feature	Scenario: [8] De Morgan's law on non-null: the negation of a conjunction is the disjunction of the negations		selected	
+opengql-tck	expressions/aggregation/Aggregation2.feature	Scenario: [1] `max()` over integers		selected	
+opengql-tck	expressions/aggregation/Aggregation2.feature	Scenario: [2] `min()` over integers		selected	
+opengql-tck	expressions/aggregation/Aggregation2.feature	Scenario: [3] `max()` over floats		unsupported	GL04
+opengql-tck	expressions/aggregation/Aggregation2.feature	Scenario: [4] `min()` over floats		unsupported	GL04
+opengql-tck	expressions/aggregation/Aggregation2.feature	Scenario: [5] `max()` over mixed numeric values		unsupported	GL04
+opengql-tck	expressions/aggregation/Aggregation2.feature	Scenario: [6] `min()` over mixed numeric values		unsupported	GL04
+opengql-tck	expressions/aggregation/Aggregation2.feature	Scenario: [7] `max()` over strings		selected	
+opengql-tck	expressions/aggregation/Aggregation2.feature	Scenario: [8] `min()` over strings		selected	
+opengql-tck	expressions/aggregation/Aggregation2.feature	Scenario: [9] `max()` over list values		selected	
+opengql-tck	expressions/aggregation/Aggregation2.feature	Scenario: [10] `min()` over list values		selected	
+opengql-tck	expressions/aggregation/Aggregation2.feature	Scenario: [11] `max()` over mixed values		unsupported	GL04
+opengql-tck	expressions/aggregation/Aggregation2.feature	Scenario: [12] `min()` over mixed values		unsupported	GL04
 opengql-tck	expressions/aggregation/Aggregation3.feature	Scenario: [1] Sum only non-null values		selected	
 opengql-tck	expressions/aggregation/Aggregation3.feature	Scenario: [2] No overflow during summation		not-gql	
 opencypher	expressions/temporal/Temporal1.feature	Scenario Outline: [1] Should construct week date	{year: 1816, week: 1} | '1816-01-01'	not-gql	
@@ -641,6 +661,52 @@ opencypher	expressions/literals/Literals6.feature	Scenario: [10] Accept valid Un
 opencypher	expressions/literals/Literals6.feature	Scenario: [11] Return a double-quoted string with one character		selected	
 opencypher	expressions/literals/Literals6.feature	Scenario: [12] Return a double-quoted string with uft-8 characters		selected	
 opencypher	expressions/literals/Literals6.feature	Scenario: [13] Failing on incorrect unicode literal		not-gql	
+opencypher	expressions/literals/Literals7.feature	Scenario: [1] Return an empty list		selected	
+opencypher	expressions/literals/Literals7.feature	Scenario: [2] Return a list containing a boolean		selected	
+opencypher	expressions/literals/Literals7.feature	Scenario: [3] Return a list containing a null		selected	
+opencypher	expressions/literals/Literals7.feature	Scenario: [4] Return a list containing a integer		selected	
+opencypher	expressions/literals/Literals7.feature	Scenario: [5] Return a list containing a hexadecimal integer		unsupported	GL01
+opencypher	expressions/literals/Literals7.feature	Scenario: [6] Return a list containing a octal integer		unsupported	GL02
+opencypher	expressions/literals/Literals7.feature	Scenario: [7] Return a list containing a float		selected	
+opencypher	expressions/literals/Literals7.feature	Scenario: [8] Return a list containing a string		selected	
+opencypher	expressions/literals/Literals7.feature	Scenario: [9] Return a list containing an empty lists		selected	
+opencypher	expressions/literals/Literals7.feature	Scenario: [10] Return seven-deep nested empty lists		selected	
+opencypher	expressions/literals/Literals7.feature	Scenario: [11] Return 20-deep nested empty lists		selected	
+opencypher	expressions/literals/Literals7.feature	Scenario: [12] Return 40-deep nested empty lists		selected	
+opencypher	expressions/literals/Literals7.feature	Scenario: [13] Return a list containing an empty map		unsupported	GV45
+opencypher	expressions/literals/Literals7.feature	Scenario: [14] Return a list containing multiple integer		unsupported	GL01,GL02
+opencypher	expressions/literals/Literals7.feature	Scenario: [16] Return a list containing multiple mixed values		selected	
+opencypher	expressions/literals/Literals7.feature	Scenario: [17] Return a list containing real and fake nested lists		selected	
+opencypher	expressions/literals/Literals7.feature	Scenario: [18] Return a complex list containing multiple mixed and nested values		unsupported	GL04,GV45
+opencypher	expressions/literals/Literals7.feature	Scenario: [19] Fail on a list containing only a comma		not-gql	
+opencypher	expressions/literals/Literals7.feature	Scenario: [20] Fail on a nested list with non-matching brackets		not-gql	
+opencypher	expressions/literals/Literals7.feature	Scenario: [21] Fail on a nested list with missing commas		not-gql	
+opencypher	expressions/list/List3.feature	Scenario: [1] Equality between list and literal should return false		selected	
+opencypher	expressions/list/List3.feature	Scenario: [2] Equality of lists of different length should return false despite nulls		selected	
+opencypher	expressions/list/List3.feature	Scenario: [3] Equality between different lists with null should return false		selected	
+opencypher	expressions/list/List3.feature	Scenario: [4] Equality between almost equal lists with null should return null		selected	
+opencypher	expressions/list/List3.feature	Scenario: [5] Equality of nested lists of different length should return false despite nulls		selected	
+opencypher	expressions/list/List3.feature	Scenario: [6] Equality between different nested lists with null should return false		selected	
+opencypher	expressions/list/List3.feature	Scenario: [7] Equality between almost equal nested lists with null should return null		selected	
+opencypher	expressions/list/List4.feature	Scenario: [1] Concatenating lists of same type		selected	
+opencypher	expressions/list/List4.feature	Scenario: [2] Concatenating a list with a scalar of same type		selected	
+opencypher	expressions/list/List6.feature	Scenario: [1] Return list size		selected	
+opencypher	expressions/list/List6.feature	Scenario: [2] Setting and returning the size of a list property		not-gql	
+opencypher	expressions/list/List6.feature	Scenario: [3] Concatenating and returning the size of literal lists		selected	
+opencypher	expressions/list/List6.feature	Scenario: [4] `size()` on null list		not-gql	
+opencypher	expressions/list/List6.feature	Scenario: [5] Fail for `size()` on paths		not-gql	
+opencypher	expressions/list/List6.feature	Scenario Outline: [6] Fail for `size()` on pattern predicates	()--()	not-gql	
+opencypher	expressions/list/List6.feature	Scenario Outline: [6] Fail for `size()` on pattern predicates	()--(a)	not-gql	
+opencypher	expressions/list/List6.feature	Scenario Outline: [6] Fail for `size()` on pattern predicates	(a)-->()	not-gql	
+opencypher	expressions/list/List6.feature	Scenario Outline: [6] Fail for `size()` on pattern predicates	(a)<--(a {})	not-gql	
+opencypher	expressions/list/List6.feature	Scenario Outline: [6] Fail for `size()` on pattern predicates	(a)-[:REL]->(b)	not-gql	
+opencypher	expressions/list/List6.feature	Scenario Outline: [6] Fail for `size()` on pattern predicates	(a)-[:REL]->(b)	not-gql	
+opencypher	expressions/list/List6.feature	Scenario Outline: [6] Fail for `size()` on pattern predicates	(a)-[:REL]->(:C)<-[:REL]-(a {num: 5})	not-gql	
+opencypher	expressions/list/List6.feature	Scenario Outline: [6] Fail for `size()` on pattern predicates	()-[:REL*0..2]->()<-[:REL]-(:A {num: 5})	not-gql	
+opencypher	expressions/list/List6.feature	Scenario: [7] Using size of pattern comprehension to test existence		not-gql	
+opencypher	expressions/list/List6.feature	Scenario: [8] Get node degree via size of pattern comprehension		not-gql	
+opencypher	expressions/list/List6.feature	Scenario: [9] Get node degree via size of pattern comprehension that specifies a relationship type		not-gql	
+opencypher	expressions/list/List6.feature	Scenario: [10] Get node degree via size of pattern comprehension that specifies multiple relationship types		not-gql	
 opencypher	expressions/graph/Graph6.feature	Scenario: [1] Statically access a property of a non-null node		not-gql	
 opencypher	expressions/graph/Graph6.feature	Scenario: [2] Statically access a property of a optional non-null node		not-gql	
 opencypher	expressions/graph/Graph6.feature	Scenario: [3] Statically access a property of a null node		selected	
@@ -663,12 +729,12 @@ opencypher	expressions/comparison/Comparison1.feature	Scenario: [2] Number-typed
 opencypher	expressions/comparison/Comparison1.feature	Scenario: [3] Any-typed string comparison		not-gql	
 opencypher	expressions/comparison/Comparison1.feature	Scenario: [4] Comparing nodes to nodes		not-gql	
 opencypher	expressions/comparison/Comparison1.feature	Scenario: [5] Comparing relationships to relationships		not-gql	
-opencypher	expressions/comparison/Comparison1.feature	Scenario Outline: [6] Comparing lists to lists	[1, 2] | [1] | false	unsupported	GV50
-opencypher	expressions/comparison/Comparison1.feature	Scenario Outline: [6] Comparing lists to lists	[null] | [1] | null	unsupported	GV50
-opencypher	expressions/comparison/Comparison1.feature	Scenario Outline: [6] Comparing lists to lists	['a'] | [1] | false	unsupported	GV50
-opencypher	expressions/comparison/Comparison1.feature	Scenario Outline: [6] Comparing lists to lists	[[1]] | [[1], [null]] | false	unsupported	GV50
-opencypher	expressions/comparison/Comparison1.feature	Scenario Outline: [6] Comparing lists to lists	[[1], [2]] | [[1], [null]] | null	unsupported	GV50
-opencypher	expressions/comparison/Comparison1.feature	Scenario Outline: [6] Comparing lists to lists	[[1], [2, 3]] | [[1], [null]] | false	unsupported	GV50
+opencypher	expressions/comparison/Comparison1.feature	Scenario Outline: [6] Comparing lists to lists	[1, 2] | [1] | false	selected	
+opencypher	expressions/comparison/Comparison1.feature	Scenario Outline: [6] Comparing lists to lists	[null] | [1] | null	selected	
+opencypher	expressions/comparison/Comparison1.feature	Scenario Outline: [6] Comparing lists to lists	['a'] | [1] | false	selected	
+opencypher	expressions/comparison/Comparison1.feature	Scenario Outline: [6] Comparing lists to lists	[[1]] | [[1], [null]] | false	selected	
+opencypher	expressions/comparison/Comparison1.feature	Scenario Outline: [6] Comparing lists to lists	[[1], [2]] | [[1], [null]] | null	selected	
+opencypher	expressions/comparison/Comparison1.feature	Scenario Outline: [6] Comparing lists to lists	[[1], [2, 3]] | [[1], [null]] | false	selected	
 opencypher	expressions/comparison/Comparison1.feature	Scenario Outline: [7] Comparing maps to maps	{} | {} | true	unsupported	GV45
 opencypher	expressions/comparison/Comparison1.feature	Scenario Outline: [7] Comparing maps to maps	{k: true} | {k: true} | true	unsupported	GV45
 opencypher	expressions/comparison/Comparison1.feature	Scenario Outline: [7] Comparing maps to maps	{k: 1} | {k: 1} | true	unsupported	GV45
@@ -707,11 +773,11 @@ opencypher	expressions/comparison/Comparison2.feature	Scenario Outline: [3] Comp
 opencypher	expressions/comparison/Comparison2.feature	Scenario Outline: [3] Comparing across types yields null, except numbers	<= | 1 | 3.14	not-gql	
 opencypher	expressions/comparison/Comparison2.feature	Scenario Outline: [3] Comparing across types yields null, except numbers	>= | 3.14 | 1	not-gql	
 opencypher	expressions/comparison/Comparison2.feature	Scenario Outline: [3] Comparing across types yields null, except numbers	> | 3.14 | 1	not-gql	
-opencypher	expressions/comparison/Comparison2.feature	Scenario Outline: [4] Comparing lists	[1, 0] | [1] | true	unsupported	GV50
-opencypher	expressions/comparison/Comparison2.feature	Scenario Outline: [4] Comparing lists	[1, null] | [1] | true	unsupported	GV50
-opencypher	expressions/comparison/Comparison2.feature	Scenario Outline: [4] Comparing lists	[1, 2] | [1, null] | null	unsupported	GV50
-opencypher	expressions/comparison/Comparison2.feature	Scenario Outline: [4] Comparing lists	[1, 'a'] | [1, null] | null	unsupported	GV50
-opencypher	expressions/comparison/Comparison2.feature	Scenario Outline: [4] Comparing lists	[1, 2] | [3, null] | false	unsupported	GV50
+opencypher	expressions/comparison/Comparison2.feature	Scenario Outline: [4] Comparing lists	[1, 0] | [1] | true	selected	
+opencypher	expressions/comparison/Comparison2.feature	Scenario Outline: [4] Comparing lists	[1, null] | [1] | true	selected	
+opencypher	expressions/comparison/Comparison2.feature	Scenario Outline: [4] Comparing lists	[1, 2] | [1, null] | null	selected	
+opencypher	expressions/comparison/Comparison2.feature	Scenario Outline: [4] Comparing lists	[1, 'a'] | [1, null] | null	selected	
+opencypher	expressions/comparison/Comparison2.feature	Scenario Outline: [4] Comparing lists	[1, 2] | [3, null] | false	selected	
 opencypher	expressions/comparison/Comparison2.feature	Scenario Outline: [5] Comparing NaN	0.0 / 0.0 | 1 | false	unsupported	GL04
 opencypher	expressions/comparison/Comparison2.feature	Scenario Outline: [5] Comparing NaN	0.0 / 0.0 | 1.0 | false	unsupported	GL04
 opencypher	expressions/comparison/Comparison2.feature	Scenario Outline: [5] Comparing NaN	0.0 / 0.0 | 0.0 / 0.0 | false	unsupported	GL04
@@ -731,25 +797,25 @@ opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on co
 opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	123.4 | false	unsupported	GL04
 opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	123.4 | null	unsupported	GL04
 opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	'foo' | true	selected	
-opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	[] | false	unsupported	GV50
-opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	[true] | false	unsupported	GV50
-opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	[null] | null	unsupported	GV50
+opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	[] | false	selected	
+opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	[true] | false	selected	
+opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	[null] | null	selected	
 opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	{} | true	unsupported	GV45
-opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	{x: []} | true	unsupported	GV45,GV50
+opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	{x: []} | true	unsupported	GV45
 opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	false | 123	selected	
 opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	true | 123.4	unsupported	GL04
 opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	false | 'foo'	selected	
 opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	null | 'foo'	selected	
-opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	true | []	unsupported	GV50
-opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	true | [false]	unsupported	GV50
-opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	null | [null]	unsupported	GV50
+opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	true | []	selected	
+opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	true | [false]	selected	
+opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	null | [null]	selected	
 opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	false | {}	unsupported	GV45
-opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	false | {x: []}	unsupported	GV45,GV50
+opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	false | {x: []}	unsupported	GV45
 opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	123 | 'foo'	selected	
 opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	123.4 | 123.4	unsupported	GL04
-opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	'foo' | {x: []}	unsupported	GV45,GV50
-opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	[true] | [true]	unsupported	GV50
-opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	{x: []} | [123]	unsupported	GV45,GV50
+opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	'foo' | {x: []}	unsupported	GV45
+opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	[true] | [true]	selected	
+opencypher	expressions/boolean/Boolean1.feature	Scenario Outline: [8] Fail on conjunction of at least one non-booleans	{x: []} | [123]	unsupported	GV45
 opencypher	expressions/boolean/Boolean2.feature	Scenario: [1] Disjunction of two truth values		selected	
 opencypher	expressions/boolean/Boolean2.feature	Scenario: [2] Disjunction of three truth values		selected	
 opencypher	expressions/boolean/Boolean2.feature	Scenario: [3] Disjunction of many truth values		selected	
@@ -761,25 +827,25 @@ opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on di
 opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	123.4 | false	unsupported	GL04
 opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	123.4 | null	unsupported	GL04
 opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	'foo' | true	selected	
-opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	[] | false	unsupported	GV50
-opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	[true] | false	unsupported	GV50
-opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	[null] | null	unsupported	GV50
+opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	[] | false	selected	
+opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	[true] | false	selected	
+opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	[null] | null	selected	
 opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	{} | true	unsupported	GV45
-opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	{x: []} | true	unsupported	GV45,GV50
+opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	{x: []} | true	unsupported	GV45
 opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	false | 123	selected	
 opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	true | 123.4	unsupported	GL04
 opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	false | 'foo'	selected	
 opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	null | 'foo'	selected	
-opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	true | []	unsupported	GV50
-opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	true | [false]	unsupported	GV50
-opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	null | [null]	unsupported	GV50
+opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	true | []	selected	
+opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	true | [false]	selected	
+opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	null | [null]	selected	
 opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	false | {}	unsupported	GV45
-opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	false | {x: []}	unsupported	GV45,GV50
+opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	false | {x: []}	unsupported	GV45
 opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	123 | 'foo'	selected	
 opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	123.4 | 123.4	unsupported	GL04
-opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	'foo' | {x: []}	unsupported	GV45,GV50
-opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	[true] | [true]	unsupported	GV50
-opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	{x: []} | [123]	unsupported	GV45,GV50
+opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	'foo' | {x: []}	unsupported	GV45
+opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	[true] | [true]	selected	
+opencypher	expressions/boolean/Boolean2.feature	Scenario Outline: [8] Fail on disjunction of at least one non-booleans	{x: []} | [123]	unsupported	GV45
 opencypher	expressions/boolean/Boolean4.feature	Scenario: [1] Logical negation of truth values		selected	
 opencypher	expressions/boolean/Boolean4.feature	Scenario: [2] Double logical negation of truth values		selected	
 opencypher	expressions/boolean/Boolean4.feature	Scenario: [3] NOT and false		not-gql	
@@ -791,23 +857,23 @@ opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when 
 opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	'false'	selected	
 opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	'true'	selected	
 opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	'foo'	selected	
-opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[]	unsupported	GV50
-opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[null]	unsupported	GV50
-opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[true]	unsupported	GV50
-opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[false]	unsupported	GV50
-opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[true, false]	unsupported	GV50
-opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[false, true]	unsupported	GV50
-opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[0]	unsupported	GV50
-opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[1]	unsupported	GV50
-opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[1, 2, 3]	unsupported	GV50
-opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[0.0]	unsupported	GL04,GV50
-opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[1.0]	unsupported	GL04,GV50
-opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[1.0, 2.1]	unsupported	GL04,GV50
-opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	['']	unsupported	GV50
-opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	['', '']	unsupported	GV50
-opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	['true']	unsupported	GV50
-opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	['false']	unsupported	GV50
-opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	['a', 'b']	unsupported	GV50
+opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[]	selected	
+opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[null]	selected	
+opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[true]	selected	
+opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[false]	selected	
+opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[true, false]	selected	
+opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[false, true]	selected	
+opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[0]	selected	
+opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[1]	selected	
+opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[1, 2, 3]	selected	
+opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[0.0]	unsupported	GL04
+opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[1.0]	unsupported	GL04
+opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	[1.0, 2.1]	unsupported	GL04
+opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	['']	selected	
+opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	['', '']	selected	
+opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	['true']	selected	
+opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	['false']	selected	
+opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	['a', 'b']	selected	
 opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	{}	unsupported	GV45
 opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	{``: null}	unsupported	GV45
 opencypher	expressions/boolean/Boolean4.feature	Scenario Outline: [4] Fail when using NOT on a non-boolean literal	{a: null}	unsupported	GV45
@@ -847,6 +913,14 @@ opencypher	clauses/set/Set1.feature	Scenario: [8] Ignore null when setting prope
 opencypher	clauses/set/Set1.feature	Scenario: [9] Failing when using undefined variable in SET		selected	
 opencypher	clauses/set/Set1.feature	Scenario: [10] Failing when setting a list of maps as a property		not-gql	
 opencypher	clauses/set/Set1.feature	Scenario: [11] Set multiple node properties		not-gql	
+opencypher	clauses/set/Set3.feature	Scenario: [1] Add a single label to a node with no label		not-gql	
+opencypher	clauses/set/Set3.feature	Scenario: [2] Adding multiple labels to a node with no label		not-gql	
+opencypher	clauses/set/Set3.feature	Scenario: [3] Add a single label to a node with an existing label		not-gql	
+opencypher	clauses/set/Set3.feature	Scenario: [4] Adding multiple labels to a node with an existing label		not-gql	
+opencypher	clauses/set/Set3.feature	Scenario: [5] Ignore whitespace before colon 1		not-gql	
+opencypher	clauses/set/Set3.feature	Scenario: [6] Ignore whitespace before colon 2		not-gql	
+opencypher	clauses/set/Set3.feature	Scenario: [7] Ignore whitespace before colon 3		not-gql	
+opencypher	clauses/set/Set3.feature	Scenario: [8] Ignore null when setting label		selected	
 opencypher	clauses/set/Set4.feature	Scenario: [1] Set multiple properties with a property map		not-gql	
 opencypher	clauses/set/Set4.feature	Scenario: [2] Non-existent values in a property map are removed with SET		not-gql	
 opencypher	clauses/set/Set4.feature	Scenario: [3] Null values in a property map are removed with SET		not-gql	
@@ -906,6 +980,34 @@ opencypher	clauses/return/Return6.feature	Scenario: [20] Fail if not returned va
 opencypher	clauses/return/Return6.feature	Scenario: [21] Fail if more complex expressions, even if returned, are used inside expression which contains an aggregation expression		selected	
 opencypher	clauses/return/Return7.feature	Scenario: [1] Return all variables		not-gql	
 opencypher	clauses/return/Return7.feature	Scenario: [2] Fail when using RETURN * without variables in scope		selected	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit1.feature	Scenario: [1] Start the result from the second row		not-gql	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit1.feature	Scenario: [2] Start the result from the second row by param		not-gql	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit1.feature	Scenario: [3] SKIP with an expression that does not depend on variables		not-gql	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit1.feature	Scenario: [4] Accept skip zero		selected	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit1.feature	Scenario: [5] SKIP with an expression that depends on variables should fail		not-gql	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit1.feature	Scenario: [6] Negative parameter for SKIP should fail		not-gql	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit1.feature	Scenario: [7] Negative SKIP should fail		not-gql	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit1.feature	Scenario: [8] Floating point parameter for SKIP should fail		not-gql	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit1.feature	Scenario: [9] Floating point SKIP should fail		not-gql	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit1.feature	Scenario: [10] Fail when using non-constants in SKIP		not-gql	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit1.feature	Scenario: [11] Fail when using negative value in SKIP		not-gql	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit2.feature	Scenario: [1] Limit to two hits		not-gql	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit2.feature	Scenario: [2] Limit to two hits with explicit order		not-gql	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit2.feature	Scenario: [3] LIMIT 0 should return an empty result		not-gql	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit2.feature	Scenario: [4] Handle ORDER BY with LIMIT 1		not-gql	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit2.feature	Scenario: [5] ORDER BY with LIMIT 0 should not generate errors		selected	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit2.feature	Scenario: [6] LIMIT with an expression that does not depend on variables		not-gql	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit2.feature	Scenario: [7] Limit to more rows than actual results 1		not-gql	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit2.feature	Scenario: [8] Limit to more rows than actual results 2		not-gql	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit2.feature	Scenario: [9] Fail when using non-constants in LIMIT		not-gql	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit2.feature	Scenario: [10] Negative parameter for LIMIT should fail		not-gql	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit2.feature	Scenario: [11] Negative parameter for LIMIT with ORDER BY should fail		not-gql	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit2.feature	Scenario: [12] Fail when using negative value in LIMIT 1		not-gql	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit2.feature	Scenario: [13] Fail when using negative value in LIMIT 2		not-gql	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit2.feature	Scenario: [14] Floating point parameter for LIMIT should fail		not-gql	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit2.feature	Scenario: [15] Floating point parameter for LIMIT with ORDER BY should fail		not-gql	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit2.feature	Scenario: [16] Fail when using floating point in LIMIT 1		not-gql	
+opencypher	clauses/return-skip-limit/ReturnSkipLimit2.feature	Scenario: [17] Fail when using floating point in LIMIT 2		not-gql	
 opencypher	clauses/return-orderby/ReturnOrderBy2.feature	Scenario: [1] ORDER BY should return results in ascending order		not-gql	
 opencypher	clauses/return-orderby/ReturnOrderBy2.feature	Scenario: [2] ORDER BY DESC should return results in descending order		not-gql	
 opencypher	clauses/return-orderby/ReturnOrderBy2.feature	Scenario: [3] Sort on aggregated function		not-gql	
@@ -932,84 +1034,89 @@ opencypher	clauses/remove/Remove1.feature	Scenario: [4] Remove multiple relation
 opencypher	clauses/remove/Remove1.feature	Scenario: [5] Ignore null when removing property from a node		selected	
 opencypher	clauses/remove/Remove1.feature	Scenario: [6] Ignore null when removing property from a relationship		not-gql	
 opencypher	clauses/remove/Remove1.feature	Scenario: [7] Remove a missing node property		not-gql	
+opencypher	clauses/remove/Remove2.feature	Scenario: [1] Remove a single label from a node with a single label		not-gql	
+opencypher	clauses/remove/Remove2.feature	Scenario: [2] Remove a single label from a node with two labels		not-gql	
+opencypher	clauses/remove/Remove2.feature	Scenario: [3] Remove two labels from a node with three labels		not-gql	
+opencypher	clauses/remove/Remove2.feature	Scenario: [4] Remove a non-existent node label		not-gql	
+opencypher	clauses/remove/Remove2.feature	Scenario: [5] Ignore null when removing a node label		selected	
 opencypher	clauses/match/Match1.feature	Scenario: [1] Match non-existent nodes returns empty		selected	
 opencypher	clauses/match/Match1.feature	Scenario: [2] Matching all nodes		not-gql	
 opencypher	clauses/match/Match1.feature	Scenario: [3] Matching nodes using multiple labels		not-gql	
 opencypher	clauses/match/Match1.feature	Scenario: [4] Simple node inline property predicate		not-gql	
 opencypher	clauses/match/Match1.feature	Scenario: [5] Use multiple MATCH clauses to do a Cartesian product		not-gql	
 opencypher	clauses/match/Match1.feature	Scenario: [6] Fail when using parameter as node predicate in MATCH		not-gql	
-opencypher	clauses/match/Match1.feature	Scenario Outline: [7] Fail when a relationship has the same variable in a preceding MATCH	()-[r]-()	unsupported	G043
+opencypher	clauses/match/Match1.feature	Scenario Outline: [7] Fail when a relationship has the same variable in a preceding MATCH	()-[r]-()	selected	
 opencypher	clauses/match/Match1.feature	Scenario Outline: [7] Fail when a relationship has the same variable in a preceding MATCH	()-[r]->()	selected	
-opencypher	clauses/match/Match1.feature	Scenario Outline: [7] Fail when a relationship has the same variable in a preceding MATCH	()<-[r]-()	unsupported	G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [7] Fail when a relationship has the same variable in a preceding MATCH	(), ()-[r]-()	unsupported	G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [7] Fail when a relationship has the same variable in a preceding MATCH	()-[r]-(), ()	unsupported	G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [7] Fail when a relationship has the same variable in a preceding MATCH	()-[]-(), ()-[r]-()	unsupported	G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [7] Fail when a relationship has the same variable in a preceding MATCH	()-[]-()-[r]-()	unsupported	G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [7] Fail when a relationship has the same variable in a preceding MATCH	()-[]-()-[]-(), ()-[r]-()	unsupported	G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [7] Fail when a relationship has the same variable in a preceding MATCH	()-[]-()-[]-(), ()-[r]-(), ()	unsupported	G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [7] Fail when a relationship has the same variable in a preceding MATCH	()-[]-()-[]-(), (), ()-[r]-()	unsupported	G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [7] Fail when a relationship has the same variable in a preceding MATCH	(x), (a)-[q]-(b), (s), (s)-[r]->(t)<-[]-(b)	unsupported	G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	r = ()-[]-()	unsupported	G004,G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	r = ()-[]->()	unsupported	G004
-opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	r = ()<-[]-()	unsupported	G004,G043
+opencypher	clauses/match/Match1.feature	Scenario Outline: [7] Fail when a relationship has the same variable in a preceding MATCH	()<-[r]-()	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [7] Fail when a relationship has the same variable in a preceding MATCH	(), ()-[r]-()	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [7] Fail when a relationship has the same variable in a preceding MATCH	()-[r]-(), ()	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [7] Fail when a relationship has the same variable in a preceding MATCH	()-[]-(), ()-[r]-()	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [7] Fail when a relationship has the same variable in a preceding MATCH	()-[]-()-[r]-()	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [7] Fail when a relationship has the same variable in a preceding MATCH	()-[]-()-[]-(), ()-[r]-()	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [7] Fail when a relationship has the same variable in a preceding MATCH	()-[]-()-[]-(), ()-[r]-(), ()	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [7] Fail when a relationship has the same variable in a preceding MATCH	()-[]-()-[]-(), (), ()-[r]-()	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [7] Fail when a relationship has the same variable in a preceding MATCH	(x), (a)-[q]-(b), (s), (s)-[r]->(t)<-[]-(b)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	r = ()-[]-()	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	r = ()-[]->()	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	r = ()<-[]-()	selected	
 opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	r = ()-[*]-()	not-gql	
 opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	r = ()-[*]->()	not-gql	
-opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	(), r = ()-[]-()	unsupported	G004,G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	(), r = ()-[]->()	unsupported	G004
-opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	(), r = ()<-[]-()	unsupported	G004,G043
+opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	(), r = ()-[]-()	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	(), r = ()-[]->()	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	(), r = ()<-[]-()	selected	
 opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	(), r = ()-[*]-()	not-gql	
 opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	(), r = ()-[*]->()	not-gql	
-opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	()-[]-(), r = ()-[]-(), ()	unsupported	G004,G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	r = ()-[]-(), ()-[]-(), ()	unsupported	G004,G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	()-[]-()<-[]-(), r = ()-[]-()	unsupported	G004,G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	(x), r = (a)-[q]-(b), (s)-[p]-(t)-[]-(b)	unsupported	G004,G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	(x), (a)-[q]-(b), r = (s)-[p]-(t)-[]-(b)	unsupported	G004,G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	(x), (a)-[q]-(b), r = (s)-[p]->(t)<-[]-(b)	unsupported	G004,G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[r]-(r)	unsupported	G043
+opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	()-[]-(), r = ()-[]-(), ()	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	r = ()-[]-(), ()-[]-(), ()	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	()-[]-()<-[]-(), r = ()-[]-()	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	(x), r = (a)-[q]-(b), (s)-[p]-(t)-[]-(b)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	(x), (a)-[q]-(b), r = (s)-[p]-(t)-[]-(b)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [8] Fail when a path has the same variable in a preceding MATCH	(x), (a)-[q]-(b), r = (s)-[p]->(t)<-[]-(b)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[r]-(r)	selected	
 opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[r]->(r)	selected	
-opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()<-[r]-(r)	unsupported	G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[r]-()-[]-(r)	unsupported	G043
+opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()<-[r]-(r)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[r]-()-[]-(r)	selected	
 opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[r*]-()-[]-(r)	not-gql	
-opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[r]-(), (r)	unsupported	G043
+opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[r]-(), (r)	selected	
 opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[r]->(), (r)	selected	
-opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()<-[r]-(), (r)	unsupported	G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[r]-(), (r)-[]-()	unsupported	G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[r]-(), ()-[]-(r)	unsupported	G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	(s)-[r]-(t), (r)-[]-(t)	unsupported	G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	(s)-[r]-(t), (s)-[]-(r)	unsupported	G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	(), ()-[r]-(), (r)	unsupported	G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[r]-(), (), (r)	unsupported	G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[r]-(), (r), ()	unsupported	G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[]-(), ()-[r]-(), (r)	unsupported	G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[]-()-[r]-(), ()-[]-(r)	unsupported	G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[]-()-[]-(), ()-[r]-(), (r)	unsupported	G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[]-()-[r]-(), (r), ()-[]-()	unsupported	G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[]-()-[r]-(), (), (r)-[]-()	unsupported	G043
+opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()<-[r]-(), (r)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[r]-(), (r)-[]-()	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[r]-(), ()-[]-(r)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	(s)-[r]-(t), (r)-[]-(t)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	(s)-[r]-(t), (s)-[]-(r)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	(), ()-[r]-(), (r)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[r]-(), (), (r)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[r]-(), (r), ()	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[]-(), ()-[r]-(), (r)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[]-()-[r]-(), ()-[]-(r)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[]-()-[]-(), ()-[r]-(), (r)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[]-()-[r]-(), (r), ()-[]-()	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[]-()-[r]-(), (), (r)-[]-()	selected	
 opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[]-()-[r*]-(), (r), ()-[]-()	not-gql	
 opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[*]-()-[r]-(), (), (r)-[]-()	not-gql	
 opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[*]-()-[r]-(), (), (r)-[*]-()	not-gql	
 opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	()-[*]-()-[r]-(), (), ()-[*]-(r)	not-gql	
-opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	(x), (a)-[r]-(b), (s), (s)-[]->(r)<-[]-(b)	unsupported	G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	r = ()-[]-(), (r)	unsupported	G004,G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	r = ()-[]->(), (r)	unsupported	G004
-opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	r = ()<-[]-(), (r)	unsupported	G004,G043
+opencypher	clauses/match/Match1.feature	Scenario Outline: [9] Fail when a relationship has the same variable in the same pattern	(x), (a)-[r]-(b), (s), (s)-[]->(r)<-[]-(b)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	r = ()-[]-(), (r)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	r = ()-[]->(), (r)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	r = ()<-[]-(), (r)	selected	
 opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	r = ()-[*]-(), (r)	not-gql	
 opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	r = ()-[*]->(), (r)	not-gql	
-opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	(), r = ()-[]-(), (r)	unsupported	G004,G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	(), r = ()-[]->(), (r)	unsupported	G004
-opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	(), r = ()<-[]-(), (r)	unsupported	G004,G043
+opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	(), r = ()-[]-(), (r)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	(), r = ()-[]->(), (r)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	(), r = ()<-[]-(), (r)	selected	
 opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	(), r = ()-[*]-(), (r)	not-gql	
 opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	(), r = ()-[*]->(), (r)	not-gql	
-opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	()-[]-(), r = ()-[]-(), (), (r)	unsupported	G004,G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	r = ()-[]-(), ()-[]-(), (), (r)	unsupported	G004,G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	()-[]-()<-[]-(), r = ()-[]-(), (r)	unsupported	G004,G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	(x), r = (a)-[q]-(b), (s)-[p]-(t)-[]-(b), (r)	unsupported	G004,G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	(x), (a)-[q]-(b), r = (s)-[p]-(t)-[]-(b), (r)	unsupported	G004,G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	(x), (a)-[q]-(b), r = (s)-[p]->(t)<-[]-(b), (r)	unsupported	G004,G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	(x), r = (s)-[p]-(t)-[]-(b), (r), (a)-[q]-(b)	unsupported	G004,G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	(x), r = (s)-[p]->(t)<-[]-(b), (r), (a)-[q]-(b)	unsupported	G004,G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	(x), r = (s)-[p]-(t)-[]-(b), (a)-[q]-(r)	unsupported	G004,G043
-opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	(x), r = (s)-[p]->(t)<-[]-(b), (r)-[q]-(b)	unsupported	G004,G043
+opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	()-[]-(), r = ()-[]-(), (), (r)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	r = ()-[]-(), ()-[]-(), (), (r)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	()-[]-()<-[]-(), r = ()-[]-(), (r)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	(x), r = (a)-[q]-(b), (s)-[p]-(t)-[]-(b), (r)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	(x), (a)-[q]-(b), r = (s)-[p]-(t)-[]-(b), (r)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	(x), (a)-[q]-(b), r = (s)-[p]->(t)<-[]-(b), (r)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	(x), r = (s)-[p]-(t)-[]-(b), (r), (a)-[q]-(b)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	(x), r = (s)-[p]->(t)<-[]-(b), (r), (a)-[q]-(b)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	(x), r = (s)-[p]-(t)-[]-(b), (a)-[q]-(r)	selected	
+opencypher	clauses/match/Match1.feature	Scenario Outline: [10] Fail when a path has the same variable in the same pattern	(x), r = (s)-[p]->(t)<-[]-(b), (r)-[q]-(b)	selected	
 opencypher	clauses/match/Match1.feature	Scenario Outline: [11] Fail when matching a node variable bound to a value	true	not-gql	
 opencypher	clauses/match/Match1.feature	Scenario Outline: [11] Fail when matching a node variable bound to a value	123	not-gql	
 opencypher	clauses/match/Match1.feature	Scenario Outline: [11] Fail when matching a node variable bound to a value	123.4	not-gql	
@@ -1026,71 +1133,71 @@ opencypher	clauses/match/Match2.feature	Scenario: [5] Match relationship with in
 opencypher	clauses/match/Match2.feature	Scenario: [6] Match relationships with multiple types		not-gql	
 opencypher	clauses/match/Match2.feature	Scenario: [7] Matching twice with conflicting relationship types on same relationship		not-gql	
 opencypher	clauses/match/Match2.feature	Scenario: [8] Fail when using parameter as relationship predicate in MATCH		not-gql	
-opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(r)	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(r)-[]-()	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(r)-[]->()	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(r)<-[]-()	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(r)-[]-(r)	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	()-[]->(r)	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	()<-[]-(r)	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	()-[]-(r)	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(r)-[]->(r)	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(r)<-[]-(r)	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(r)-[]-()-[]-()	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	()-[]-(r)-[]-()	unsupported	G043
+opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(r)	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(r)-[]-()	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(r)-[]->()	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(r)<-[]-()	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(r)-[]-(r)	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	()-[]->(r)	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	()<-[]-(r)	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	()-[]-(r)	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(r)-[]->(r)	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(r)<-[]-(r)	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(r)-[]-()-[]-()	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	()-[]-(r)-[]-()	selected	
 opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(r)-[]-()-[*]-()	not-gql	
 opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	()-[]-(r)-[*]-()	not-gql	
-opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(r), ()-[]-()	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(r)-[]-(), ()-[]-()	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	()-[]-(r), ()-[]-()	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	()-[]-(), (r)-[]-()	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	()-[]-(), ()-[]-(r)	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(r)-[]-(t), (s)-[]-(t)	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(s)-[]-(r), (s)-[]-(t)	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(s)-[]-(t), (r)-[]-(t)	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(s)-[]-(t), (s)-[]-(r)	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(s), (a)-[q]-(b), (r), (s)-[]-(t)-[]-(b)	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(s), (a)-[q]-(b), (r), (s)-[]->(t)<-[]-(b)	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(s), (a)-[q]-(b), (t), (s)-[]->(r)<-[]-(b)	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	r = ()-[]-()	unsupported	G004,G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	r = ()-[]->()	unsupported	G004,G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	r = ()<-[]-()	unsupported	G004,G043
+opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(r), ()-[]-()	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(r)-[]-(), ()-[]-()	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	()-[]-(r), ()-[]-()	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	()-[]-(), (r)-[]-()	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	()-[]-(), ()-[]-(r)	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(r)-[]-(t), (s)-[]-(t)	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(s)-[]-(r), (s)-[]-(t)	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(s)-[]-(t), (r)-[]-(t)	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(s)-[]-(t), (s)-[]-(r)	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(s), (a)-[q]-(b), (r), (s)-[]-(t)-[]-(b)	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(s), (a)-[q]-(b), (r), (s)-[]->(t)<-[]-(b)	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [9] Fail when a node has the same variable in a preceding MATCH	(s), (a)-[q]-(b), (t), (s)-[]->(r)<-[]-(b)	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	r = ()-[]-()	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	r = ()-[]->()	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	r = ()<-[]-()	selected	
 opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	r = ()-[*]-()	not-gql	
 opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	r = ()-[*]->()	not-gql	
 opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	r = ()<-[*]-()	not-gql	
 opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	r = ()-[p*]-()	not-gql	
 opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	r = ()-[p*]->()	not-gql	
 opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	r = ()<-[p*]-()	not-gql	
-opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	(), r = ()-[]-()	unsupported	G004,G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	()-[]-(), r = ()-[]-()	unsupported	G004,G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	()-[]->(), r = ()<-[]-()	unsupported	G004,G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	()<-[]-(), r = ()-[]->()	unsupported	G004,G043
+opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	(), r = ()-[]-()	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	()-[]-(), r = ()-[]-()	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	()-[]->(), r = ()<-[]-()	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	()<-[]-(), r = ()-[]->()	selected	
 opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	()-[*]->(), r = ()<-[]-()	not-gql	
 opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	()<-[p*]-(), r = ()-[*]->()	not-gql	
-opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	(x), (a)-[q]-(b), (r), (s)-[]->(t)<-[]-(b)	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	(x), (a)-[q]-(b), r = (s)-[p]->(t)<-[]-(b)	unsupported	G004,G043
+opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	(x), (a)-[q]-(b), (r), (s)-[]->(t)<-[]-(b)	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	(x), (a)-[q]-(b), r = (s)-[p]->(t)<-[]-(b)	selected	
 opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	(x), (a)-[q*]-(b), r = (s)-[p]->(t)<-[]-(b)	not-gql	
 opencypher	clauses/match/Match2.feature	Scenario Outline: [10] Fail when a path has the same variable in a preceding MATCH	(x), (a)-[q]-(b), r = (s)-[p*]->(t)<-[]-(b)	not-gql	
-opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	(r)-[r]-()	unsupported	G043
+opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	(r)-[r]-()	selected	
 opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	(r)-[r]->()	selected	
-opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	(r)<-[r]-()	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	(r)-[r]-(r)	unsupported	G043
+opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	(r)<-[r]-()	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	(r)-[r]-(r)	selected	
 opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	(r)-[r]->(r)	selected	
-opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	(r)<-[r]-(r)	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	(r)-[]-()-[r]-()	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	()-[]-(r)-[r]-()	unsupported	G043
+opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	(r)<-[r]-(r)	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	(r)-[]-()-[r]-()	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	()-[]-(r)-[r]-()	selected	
 opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	(r)-[]-()-[r*]-()	not-gql	
 opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	()-[]-(r)-[r*]-()	not-gql	
-opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	(r), ()-[r]-()	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	(r)-[]-(), ()-[r]-()	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	()-[]-(r), ()-[r]-()	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	(r)-[]-(t), (s)-[r]-(t)	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	(s)-[]-(r), (s)-[r]-(t)	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	(r), (a)-[q]-(b), (s), (s)-[r]-(t)-[]-(b)	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	(r), (a)-[q]-(b), (s), (s)-[r]->(t)<-[]-(b)	unsupported	G043
-opencypher	clauses/match/Match2.feature	Scenario Outline: [12] Fail when a path has the same variable in the same pattern	r = ()-[]-(), ()-[r]-()	unsupported	G004,G043
+opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	(r), ()-[r]-()	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	(r)-[]-(), ()-[r]-()	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	()-[]-(r), ()-[r]-()	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	(r)-[]-(t), (s)-[r]-(t)	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	(s)-[]-(r), (s)-[r]-(t)	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	(r), (a)-[q]-(b), (s), (s)-[r]-(t)-[]-(b)	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [11] Fail when a node has the same variable in the same pattern	(r), (a)-[q]-(b), (s), (s)-[r]->(t)<-[]-(b)	selected	
+opencypher	clauses/match/Match2.feature	Scenario Outline: [12] Fail when a path has the same variable in the same pattern	r = ()-[]-(), ()-[r]-()	selected	
 opencypher	clauses/match/Match2.feature	Scenario Outline: [12] Fail when a path has the same variable in the same pattern	r = ()-[]-(), ()-[r*]-()	not-gql	
-opencypher	clauses/match/Match2.feature	Scenario Outline: [12] Fail when a path has the same variable in the same pattern	r = (a)-[p]-(s)-[]-(b), (s)-[]-(t), (t), (t)-[r]-(b)	unsupported	G004,G043
+opencypher	clauses/match/Match2.feature	Scenario Outline: [12] Fail when a path has the same variable in the same pattern	r = (a)-[p]-(s)-[]-(b), (s)-[]-(t), (t), (t)-[r]-(b)	selected	
 opencypher	clauses/match/Match2.feature	Scenario Outline: [12] Fail when a path has the same variable in the same pattern	r = (a)-[p]-(s)-[]-(b), (s)-[]-(t), (t), (t)-[r*]-(b)	not-gql	
 opencypher	clauses/match/Match2.feature	Scenario Outline: [12] Fail when a path has the same variable in the same pattern	r = (a)-[p]-(s)-[*]-(b), (s)-[]-(t), (t), (t)-[r*]-(b)	not-gql	
 opencypher	clauses/match/Match2.feature	Scenario Outline: [12] Fail when a path has the same variable in the same pattern	(a)-[p]-(s)-[]-(b), r = (s)-[]-(t), (t), (t)-[r*]-(b)	not-gql	
@@ -1134,6 +1241,103 @@ opencypher	clauses/match/Match3.feature	Scenario: [27] Matching from null nodes 
 opencypher	clauses/match/Match3.feature	Scenario: [28] Matching from null nodes should return no results owing to matches being filtered out		not-gql	
 opencypher	clauses/match/Match3.feature	Scenario: [29] Fail when re-using a relationship in the same pattern		selected	
 opencypher	clauses/match/Match3.feature	Scenario: [30] Fail when using a list or nodes as a node		not-gql	
+opencypher	clauses/match/Match6.feature	Scenario: [1] Zero-length named path		not-gql	
+opencypher	clauses/match/Match6.feature	Scenario: [2] Return a simple path		not-gql	
+opencypher	clauses/match/Match6.feature	Scenario: [3] Return a three node path		not-gql	
+opencypher	clauses/match/Match6.feature	Scenario: [4] Respecting direction when matching non-existent path		not-gql	
+opencypher	clauses/match/Match6.feature	Scenario: [5] Path query should return results in written order		not-gql	
+opencypher	clauses/match/Match6.feature	Scenario: [6] Handling direction of named paths		not-gql	
+opencypher	clauses/match/Match6.feature	Scenario: [7] Respecting direction when matching existing path		not-gql	
+opencypher	clauses/match/Match6.feature	Scenario: [8] Respecting direction when matching non-existent path with multiple directions		not-gql	
+opencypher	clauses/match/Match6.feature	Scenario: [9] Longer path query should return results in written order		not-gql	
+opencypher	clauses/match/Match6.feature	Scenario: [10] Named path with alternating directed/undirected relationships		not-gql	
+opencypher	clauses/match/Match6.feature	Scenario: [11] Named path with multiple alternating directed/undirected relationships		not-gql	
+opencypher	clauses/match/Match6.feature	Scenario: [12] Matching path with multiple bidirectional relationships		not-gql	
+opencypher	clauses/match/Match6.feature	Scenario: [13] Matching path with both directions should respect other directions		not-gql	
+opencypher	clauses/match/Match6.feature	Scenario: [14] Named path with undirected fixed variable length pattern		not-gql	
+opencypher	clauses/match/Match6.feature	Scenario: [15] Variable-length named path		not-gql	
+opencypher	clauses/match/Match6.feature	Scenario: [16] Return a var length path		not-gql	
+opencypher	clauses/match/Match6.feature	Scenario: [17] Return a named var length path of length zero		not-gql	
+opencypher	clauses/match/Match6.feature	Scenario: [18] Undirected named path		not-gql	
+opencypher	clauses/match/Match6.feature	Scenario: [19] Variable length relationship without lower bound		not-gql	
+opencypher	clauses/match/Match6.feature	Scenario: [20] Variable length relationship without bounds		not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [21] Fail when a node has the same variable in a preceding MATCH	(p)-[]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [21] Fail when a node has the same variable in a preceding MATCH	(p)-[]->()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [21] Fail when a node has the same variable in a preceding MATCH	(p)<-[]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [21] Fail when a node has the same variable in a preceding MATCH	()-[]-(p)	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [21] Fail when a node has the same variable in a preceding MATCH	()-[]->(p)	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [21] Fail when a node has the same variable in a preceding MATCH	()<-[]-(p)	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [21] Fail when a node has the same variable in a preceding MATCH	(p)-[]-(), ()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [21] Fail when a node has the same variable in a preceding MATCH	()-[]-(p), ()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [21] Fail when a node has the same variable in a preceding MATCH	(p)-[]-()-[]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [21] Fail when a node has the same variable in a preceding MATCH	()-[]-(p)-[]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [21] Fail when a node has the same variable in a preceding MATCH	()-[]-()-[]-(p)	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [21] Fail when a node has the same variable in a preceding MATCH	(a)-[r]-(p)-[]->(b), (t), (t)-[*]-(b)	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [21] Fail when a node has the same variable in a preceding MATCH	(a)-[r*]-(s)-[]-(b), (p), (t)-[]-(b)	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [21] Fail when a node has the same variable in a preceding MATCH	(a)-[r]-(p)<-[*]-(b), (t), (t)-[]-(b)	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [22] Fail when a relationship has the same variable in a preceding MATCH	()-[p]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [22] Fail when a relationship has the same variable in a preceding MATCH	()-[p]->()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [22] Fail when a relationship has the same variable in a preceding MATCH	()<-[p]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [22] Fail when a relationship has the same variable in a preceding MATCH	()-[p*]-()	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [22] Fail when a relationship has the same variable in a preceding MATCH	()-[p*]->()	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [22] Fail when a relationship has the same variable in a preceding MATCH	()<-[p*]-()	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [22] Fail when a relationship has the same variable in a preceding MATCH	()-[p]-(), ()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [22] Fail when a relationship has the same variable in a preceding MATCH	()-[p*]-(), ()	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [22] Fail when a relationship has the same variable in a preceding MATCH	()-[p]-()-[]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [22] Fail when a relationship has the same variable in a preceding MATCH	()-[p*]-()-[]-()	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [22] Fail when a relationship has the same variable in a preceding MATCH	()-[]-()-[p]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [22] Fail when a relationship has the same variable in a preceding MATCH	()-[]-()-[p*]-()	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [22] Fail when a relationship has the same variable in a preceding MATCH	(a)-[r]-()-[]->(b), (t), (t)-[p*]-(b)	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [22] Fail when a relationship has the same variable in a preceding MATCH	(a)-[r*]-(s)-[p]-(b), (t), (t)-[]-(b)	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [22] Fail when a relationship has the same variable in a preceding MATCH	(a)-[r]-(s)<-[p]-(b), (t), (t)-[]-(b)	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [23] Fail when a node has the same variable in the same pattern	p = (p)-[]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [23] Fail when a node has the same variable in the same pattern	p = (p)-[]->()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [23] Fail when a node has the same variable in the same pattern	p = (p)<-[]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [23] Fail when a node has the same variable in the same pattern	p = ()-[]-(p)	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [23] Fail when a node has the same variable in the same pattern	p = ()-[]->(p)	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [23] Fail when a node has the same variable in the same pattern	p = ()<-[]-(p)	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [23] Fail when a node has the same variable in the same pattern	(p)-[]-(), p = ()-[]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [23] Fail when a node has the same variable in the same pattern	(p)-[]->(), p = ()-[]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [23] Fail when a node has the same variable in the same pattern	(p)<-[]-(), p = ()-[]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [23] Fail when a node has the same variable in the same pattern	()-[]-(p), p = ()-[]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [23] Fail when a node has the same variable in the same pattern	()-[]->(p), p = ()-[]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [23] Fail when a node has the same variable in the same pattern	()<-[]-(p), p = ()-[]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [23] Fail when a node has the same variable in the same pattern	(p)-[]-(), (), p = ()-[]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [23] Fail when a node has the same variable in the same pattern	()-[p]-(), (), p = ()-[]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [23] Fail when a node has the same variable in the same pattern	()-[]-(p), (), p = ()-[]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [23] Fail when a node has the same variable in the same pattern	(p)-[]-()-[]-(), p = ()-[]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [23] Fail when a node has the same variable in the same pattern	()-[]-(p)-[]-(), p = ()-[]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [23] Fail when a node has the same variable in the same pattern	()-[]-()-[]-(p), p = ()-[]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [23] Fail when a node has the same variable in the same pattern	(a)-[r]-(p)-[]-(b), p = (s)-[]-(t), (t), (t)-[]-(b)	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [23] Fail when a node has the same variable in the same pattern	(a)-[r]-(p)<-[*]-(b), p = (s)-[]-(t), (t), (t)-[]-(b)	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [24] Fail when a relationship has the same variable in the same pattern	p = ()-[p]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [24] Fail when a relationship has the same variable in the same pattern	p = ()-[p]->()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [24] Fail when a relationship has the same variable in the same pattern	p = ()<-[p]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [24] Fail when a relationship has the same variable in the same pattern	p = ()-[p*]-()	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [24] Fail when a relationship has the same variable in the same pattern	p = ()-[p*]->()	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [24] Fail when a relationship has the same variable in the same pattern	p = ()<-[p*]-()	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [24] Fail when a relationship has the same variable in the same pattern	()-[p]-(), p = ()-[]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [24] Fail when a relationship has the same variable in the same pattern	()-[p]->(), p = ()-[]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [24] Fail when a relationship has the same variable in the same pattern	()<-[p]-(), p = ()-[]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [24] Fail when a relationship has the same variable in the same pattern	()-[p*]-(), p = ()-[]-()	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [24] Fail when a relationship has the same variable in the same pattern	()-[p*]->(), p = ()-[]-()	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [24] Fail when a relationship has the same variable in the same pattern	()<-[p*]-(), p = ()-[]-()	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [24] Fail when a relationship has the same variable in the same pattern	()-[p]-(), (), p = ()-[]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [24] Fail when a relationship has the same variable in the same pattern	()-[p*]-(), (), p = ()-[]-()	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [24] Fail when a relationship has the same variable in the same pattern	()-[p]-()-[]-(), p = ()-[]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [24] Fail when a relationship has the same variable in the same pattern	()-[p*]-()-[]-(), p = ()-[]-()	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [24] Fail when a relationship has the same variable in the same pattern	()-[]-()-[p]-(), p = ()-[]-()	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [24] Fail when a relationship has the same variable in the same pattern	()-[]-()-[p*]-(), p = ()-[]-()	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [24] Fail when a relationship has the same variable in the same pattern	(a)-[r]-(s)-[p]-(b), p = (s)-[]-(t), (t), (t)-[]-(b)	selected	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [24] Fail when a relationship has the same variable in the same pattern	(a)-[r]-(s)<-[p*]-(b), p = (s)-[]-(t), (t), (t)-[]-(b)	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [25] Fail when matching a path variable bound to a value	true	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [25] Fail when matching a path variable bound to a value	123	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [25] Fail when matching a path variable bound to a value	123.4	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [25] Fail when matching a path variable bound to a value	'foo'	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [25] Fail when matching a path variable bound to a value	[]	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [25] Fail when matching a path variable bound to a value	[10]	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [25] Fail when matching a path variable bound to a value	{x: 1}	not-gql	
+opencypher	clauses/match/Match6.feature	Scenario Outline: [25] Fail when matching a path variable bound to a value	{x: []}	not-gql	
 opencypher	clauses/match/Match7.feature	Scenario: [1] Simple OPTIONAL MATCH on empty graph		selected	
 opencypher	clauses/match/Match7.feature	Scenario: [2] OPTIONAL MATCH with previously bound nodes		not-gql	
 opencypher	clauses/match/Match7.feature	Scenario: [3] OPTIONAL MATCH and bound nodes		not-gql	
@@ -1180,6 +1384,30 @@ opencypher	clauses/match-where/MatchWhere1.feature	Scenario: [12] Filter path wi
 opencypher	clauses/match-where/MatchWhere1.feature	Scenario: [13] Filter path with false path length predicate on multi variables with one binding		not-gql	
 opencypher	clauses/match-where/MatchWhere1.feature	Scenario: [14] Fail when filtering path with property predicate		not-gql	
 opencypher	clauses/match-where/MatchWhere1.feature	Scenario: [15] Fail on aggregation in WHERE		selected	
+opencypher	clauses/delete/Delete1.feature	Scenario: [1] Delete nodes		not-gql	
+opencypher	clauses/delete/Delete1.feature	Scenario: [2] Detach delete node		not-gql	
+opencypher	clauses/delete/Delete1.feature	Scenario: [3] Detach deleting connected nodes and relationships		not-gql	
+opencypher	clauses/delete/Delete1.feature	Scenario: [4] Delete on null node		selected	
+opencypher	clauses/delete/Delete1.feature	Scenario: [5] Ignore null when deleting node		selected	
+opencypher	clauses/delete/Delete1.feature	Scenario: [6] Detach delete on null node		selected	
+opencypher	clauses/delete/Delete1.feature	Scenario: [7] Failing when deleting connected nodes		not-gql	
+opencypher	clauses/delete/Delete1.feature	Scenario: [8] Failing when deleting a label		unsupported	G111
+opencypher	clauses/delete/Delete2.feature	Scenario: [1] Delete relationships		not-gql	
+opencypher	clauses/delete/Delete2.feature	Scenario: [2] Delete optionally matched relationship		not-gql	
+opencypher	clauses/delete/Delete2.feature	Scenario: [3] Delete relationship with bidirectional matching		not-gql	
+opencypher	clauses/delete/Delete2.feature	Scenario: [4] Ignore null when deleting relationship		selected	
+opencypher	clauses/delete/Delete2.feature	Scenario: [5] Failing when deleting a relationship type		not-gql	
+opencypher	clauses/delete/Delete3.feature	Scenario: [1] Detach deleting paths		not-gql	
+opencypher	clauses/delete/Delete3.feature	Scenario: [2] Delete on null path		selected	
+opencypher	clauses/delete/Delete5.feature	Scenario: [1] Delete node from a list		not-gql	
+opencypher	clauses/delete/Delete5.feature	Scenario: [2] Delete relationship from a list		not-gql	
+opencypher	clauses/delete/Delete5.feature	Scenario: [3] Delete nodes from a map		not-gql	
+opencypher	clauses/delete/Delete5.feature	Scenario: [4] Delete relationships from a map		not-gql	
+opencypher	clauses/delete/Delete5.feature	Scenario: [5] Detach delete nodes from nested map/list		not-gql	
+opencypher	clauses/delete/Delete5.feature	Scenario: [6] Delete relationships from nested map/list		not-gql	
+opencypher	clauses/delete/Delete5.feature	Scenario: [7] Delete paths from nested map/list		not-gql	
+opencypher	clauses/delete/Delete5.feature	Scenario: [8] Failing when using undefined variable in DELETE		selected	
+opencypher	clauses/delete/Delete5.feature	Scenario: [9] Failing when deleting an integer expression		selected	
 opencypher	clauses/call/Call1.feature	Scenario: [1] Standalone call to procedure that takes no arguments and yields no results		selected	
 opencypher	clauses/call/Call1.feature	Scenario: [2] Standalone call to procedure that takes no arguments and yields no results, called with implicit arguments		not-gql	
 opencypher	clauses/call/Call1.feature	Scenario: [3] In-query call to procedure that takes no arguments and yields no results		selected	
@@ -1284,7 +1512,7 @@ gql-compat	12-mandatory-value.yaml	mandatory/value/arithmetic-precedence	mandato
 gql-compat	12-mandatory-value.yaml	mandatory/value/arithmetic-parentheses	mandatory	selected	
 gql-compat	12-mandatory-value.yaml	mandatory/value/arithmetic-negation	mandatory	selected	
 gql-compat	12-mandatory-value.yaml	mandatory/value/string-concatenation	mandatory	selected	
-gql-compat	12-mandatory-value.yaml	mandatory/value/list-concatenation	mandatory	unsupported	GV50
+gql-compat	12-mandatory-value.yaml	mandatory/value/list-concatenation	mandatory	selected	
 gql-compat	12-mandatory-value.yaml	mandatory/value/fold	mandatory	selected	
 gql-compat	12-mandatory-value.yaml	mandatory/value/char-length	mandatory	selected	
 gql-compat	12-mandatory-value.yaml	mandatory/value/trim-default	mandatory	selected	
@@ -1337,8 +1565,8 @@ gql-compat	30-conditions.yaml	condition/2201f/power-with-invalid-arguments	condi
 gql-compat	30-conditions.yaml	condition/22018/invalid-character-value-for-cast	condition	unsupported	GA05
 gql-compat	30-conditions.yaml	condition/22007/invalid-date-format	condition	selected	
 gql-compat	30-conditions.yaml	condition/22g0h/invalid-duration-format	condition	selected	
-gql-compat	30-conditions.yaml	condition/22g0f/zero-paths-requested	condition	unsupported	G005,G019,G035,G036,G060,G061
-gql-compat	30-conditions.yaml	condition/g1001/delete-node-with-edges	condition	unsupported	GD03,GD04
+gql-compat	30-conditions.yaml	condition/22g0f/zero-paths-requested	condition	selected	
+gql-compat	30-conditions.yaml	condition/g1001/delete-node-with-edges	condition	selected	
 gql-compat	30-conditions.yaml	condition/22g0m/multiple-assignments-to-one-property	condition	selected	
 gql-compat	30-conditions.yaml	condition/25g03/write-in-a-read-only-transaction	condition	unsupported	GT02
 gql-compat	30-conditions.yaml	condition/01g11/null-eliminated-in-set-function	condition	selected	
@@ -1353,8 +1581,8 @@ gql-compat	31-conditions-value.yaml	condition/22014/incompatible-temporal-units	
 gql-compat	31-conditions-value.yaml	condition/22011/negative-substring-length	condition	selected	
 gql-compat	31-conditions-value.yaml	condition/22015/duration-past-its-range	condition	selected	
 gql-compat	31-conditions-value.yaml	condition/22027/trim-with-two-characters	condition	unsupported	GF06
-gql-compat	31-conditions-value.yaml	condition/22g0b/list-longer-than-its-type	condition	unsupported	GA05,GV50
-gql-compat	31-conditions-value.yaml	condition/22g0c/list-element-that-does-not-fit	condition	unsupported	GA05,GV50
+gql-compat	31-conditions-value.yaml	condition/22g0b/list-longer-than-its-type	condition	unsupported	GA05
+gql-compat	31-conditions-value.yaml	condition/22g0c/list-element-that-does-not-fit	condition	unsupported	GA05
 gql-compat	31-conditions-value.yaml	condition/22g03/cast-between-unrelated-types	condition	unsupported	GA05
 gql-compat	31-conditions-value.yaml	condition/22g04/comparing-a-number-with-a-string	condition	selected	
 gql-compat	31-conditions-value.yaml	condition/22g12/arithmetic-on-a-string	condition	selected	
@@ -1366,10 +1594,10 @@ gql-compat	31-conditions-value.yaml	condition/22g0y/record-missing-a-field-its-t
 gql-compat	31-conditions-value.yaml	condition/22g0x/record-field-of-the-wrong-type	condition	unsupported	GA05,GV45,GV46
 gql-compat	31-conditions-value.yaml	condition/22g0v/node-cast-to-an-edge-reference	condition	unsupported	GA05
 gql-compat	31-conditions-value.yaml	condition/22g0w/node-cast-to-a-label-it-does-not-have	condition	unsupported	GA05
-gql-compat	31-conditions-value.yaml	condition/22g0z/path-whose-edge-joins-other-nodes	condition	unsupported	GE06
-gql-compat	31-conditions-value.yaml	condition/22g10/path-longer-than-the-implementation-holds	condition	unsupported	GE06
-gql-compat	31-conditions-value.yaml	condition/22g11/property-of-a-node-just-deleted	condition	unsupported	GD03,GD04
-gql-compat	31-conditions-value.yaml	condition/22g13/group-variable-used-as-one-value	condition	unsupported	G035,G036,G060,G061
+gql-compat	31-conditions-value.yaml	condition/22g0z/path-whose-edge-joins-other-nodes	condition	selected	
+gql-compat	31-conditions-value.yaml	condition/22g10/path-longer-than-the-implementation-holds	condition	selected	
+gql-compat	31-conditions-value.yaml	condition/22g11/property-of-a-node-just-deleted	condition	selected	
+gql-compat	31-conditions-value.yaml	condition/22g13/group-variable-used-as-one-value	condition	selected	
 gql-compat	31-conditions-value.yaml	condition/00001/insert-returns-no-result	condition	selected	
 gql-compat	32-conditions-limits.yaml	condition/22g0p/node-past-the-label-maximum	condition	not-gql	
 gql-compat	32-conditions-limits.yaml	condition/22g0n/node-with-no-labels	condition	selected	
@@ -1387,8 +1615,8 @@ gql-compat	33-conditions-catalog.yaml	condition/25g02/data-statement-after-a-cat
 gql-compat	33-conditions-catalog.yaml	condition/25g04/two-graphs-in-one-transaction	condition	selected	
 gql-compat	33-conditions-catalog.yaml	condition/01g03/dropping-a-graph-that-is-not-there	condition	unsupported	GC05
 gql-compat	33-conditions-catalog.yaml	condition/01g04/dropping-a-graph-type-that-is-not-there	condition	unsupported	GC03
-gql-compat	33-conditions-catalog.yaml	condition/g1002/edge-to-a-node-deleted-in-the-same-statement	condition	unsupported	GD03,GD04
-gql-compat	33-conditions-catalog.yaml	condition/g1003/edge-to-a-node-from-another-graph	condition	unsupported	GQ20
+gql-compat	33-conditions-catalog.yaml	condition/g1002/edge-to-a-node-deleted-in-the-same-statement	condition	selected	
+gql-compat	33-conditions-catalog.yaml	condition/g1003/edge-to-a-node-from-another-graph	condition	selected	
 gql-compat	33-conditions-catalog.yaml	condition/08007/commit-whose-outcome-never-came-back	condition	selected	
 gql-compat	33-conditions-catalog.yaml	condition/40003/statement-whose-completion-is-unknown	condition	selected	
 gql-compat	41-lexical.yaml	mandatory/lexical/escaped-reverse-solidus	mandatory	selected	

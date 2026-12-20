@@ -28,8 +28,8 @@
 //!   projects it. Every edge is one entry, so parallel edges are kept, as
 //!   GDS's default projection keeps them. Forward position `i` is the
 //!   edge's index for petgraph's `EdgeIndexable`.
-//! * **Build** (design Q5 §5.2), single-threaded, with no memory
-//!   proportional to the graph: the node scan appends `ids`, the node
+//! * **Build** (design Q5 §5.2), with no memory proportional to the
+//!   graph: the node scan appends `ids`, the node
 //!   properties, labels and vectors; the adjacency tree holds `(node, OUT,
 //!   type, neighbour, edge)` and `(node, IN, …)` entries per edge
 //!   (`src/storage/graph.rs` `adj_key`) in node order, so a merge with
@@ -44,9 +44,59 @@
 //!   array being written and one per `ids` reader. The in-memory builder
 //!   of commit `57c9f23` is kept, under test only, as the oracle every
 //!   disk array must equal ([`ram`]).
+//! * **Label path** (rmp #228). When the projection names node labels
+//!   whose nodes the statistics count at most 1/(3 × `concurrency`) of
+//!   the graph's nodes (`LABEL_PATH_SHARE`, measured: the label path runs
+//!   on one thread, the whole-tree scans on the workers) and the graph has an ONLINE node label lookup
+//!   index (a new graph has one, TS-18), the node identifiers come from
+//!   that index ([`crate::tx::Transaction::index_scan_chunk`], as the
+//!   query's `NodeByLabelScan`), each node's record is read by key and
+//!   filtered as the scan filters it, and the adjacency is read per kept
+//!   node, by its key prefix or, with `relationshipTypes`, by one prefix
+//!   per direction and type; with edge properties each projected edge's
+//!   record is read by key. The ranges come in key order, so the build
+//!   sees the entries of the whole-tree scans less those it would drop,
+//!   in the same order, and the arrays are the same. The read set holds
+//!   the index range and the keys and prefixes read instead of the whole
+//!   trees, as a query's label scan and expansions record them. The
+//!   choice by share follows PostgreSQL's planner, which takes an index
+//!   scan over a sequential scan when few rows qualify, a random page
+//!   costing 4 sequential ones by default (R-PG @ `e4c395d`
+//!   `src/include/optimizer/cost.h:24-25`,
+//!   `src/backend/optimizer/path/costsize.c:272, 547` `cost_seqscan`,
+//!   `cost_index`). Neo4j GDS loads label-filtered graphs from its label
+//!   index (orientation only, GPL).
+//! * **Workers** (rmp #219). With a `concurrency` above 1, the three tree
+//!   scans run on that many threads as parallel snapshot scans
+//!   ([`par_scan`], [`crate::tx::parscan`]) when the transaction has not
+//!   written to the tree: key ranges read at the transaction's snapshot,
+//!   the node records decoded and filtered on the worker that read them,
+//!   the entries delivered to this thread in tree order, the read set the
+//!   serial scan's. A transaction that wrote to a tree reads it through
+//!   its cursor on this thread, which merges its own writes (`TxCursor`
+//!   holds `&mut Transaction`); its node records are still decoded on the
+//!   workers ([`scan_map`]). Each of the four
+//!   sorts sorts its runs in parts on that many threads
+//!   ([`crate::storage::sort::Sorter::set_workers`]; every key ends with a
+//!   unique sequence number, position or side), and each sorted stream is
+//!   merged ahead of the step that reads it on a thread of its own, in two
+//!   batches its sort's workspace grants ([`crate::storage::sort::Records`]),
+//!   so the merge overlaps the step. The arrays are written in the same
+//!   order as with one thread, so the projection is the same. GAPBS builds
+//!   its CSR with a parallel degree count, a parallel prefix sum and a
+//!   parallel scatter by atomic fetch-and-add (R-GAPBS @ `941462c`
+//!   `src/builder.h:80-126, 300-315`; BSD, studied): the scatter's order
+//!   within a row depends on the schedule, which a projection whose
+//!   positions are edge indexes cannot allow, so the sorts are parallel
+//!   instead. Neo4j GDS loads with parallel scan tasks (orientation only,
+//!   GPL).
 //! * **Reading** (design Q5 §5.3). Positioned reads of whole blocks, each
-//!   checked against its CRC-32C, into buffers of the reader; no cache is
-//!   shared, so workers read one projection concurrently without locks.
+//!   checked against its CRC-32C. Every array keeps the blocks its readers
+//!   verified in a direct-mapped table of one slot per block, the arrays of
+//!   a projection together within a sixteenth of the cap (rmp #218;
+//!   [`BlockArray::cache`]), so a block is read and checked once while it
+//!   stays in its slot; workers share the slots, each under its own
+//!   lock.
 //!   An adjacency iterator ([`Adj`], [`Edges`]) holds an inline buffer of
 //!   [`BUF`] entries, refilled from the `col`, `rev_slot` and weight
 //!   arrays, and allocates nothing.
@@ -114,20 +164,28 @@ use petgraph::visit::{
 
 use super::mem::Mem;
 use crate::catalog::TokenKind;
+use crate::catalog::stats::StatKey;
 use crate::error::Error;
+use crate::index::{Entity, SchemaKind};
 use crate::query::exec::Workspace;
-use crate::storage::graph::{Graph, IN, OUT, decode_adj, decode_edge, element_of};
-use crate::storage::sort::Sorted;
-use crate::storage::spill::BLOCK;
+use crate::storage::engine::Core;
+use crate::storage::graph::{Graph, IN, OUT, decode_adj, decode_edge, element_key, element_of};
+use crate::storage::sort::{Records, Sorted};
 #[cfg(test)]
 use crate::storage::spill::SpillDir;
 #[cfg(test)]
 use crate::storage::spill::array::Elem;
 use crate::storage::spill::array::{
-    ARRAY_WRITER_MEMORY, ArrayWriter, BlockArray, CsrBuilder, Cursor, DiskCsr, Equal,
+    ARRAY_WRITER_MEMORY, ArrayWriter, BlockArray, CacheBudget, CsrBuilder, Cursor, DiskCsr, Equal,
 };
+use crate::storage::spill::{BLOCK, Budget};
 use crate::types::Value;
 use crate::types::record;
+// A scan chunk: one buffer per chunk, not two allocations per entry (rmp
+// #219 profile: the copies were 12 % of the statement's thread on Portal
+// co-award).
+use crate::tx::cursor::ScanMode;
+use crate::tx::parscan::{Chunk, ScanFail};
 
 #[cfg(test)]
 pub(crate) mod ram;
@@ -375,6 +433,72 @@ fn corrupt(what: &str) -> Error {
     crate::query::expr::internal(what)
 }
 
+/// Bytes of a scan chunk past which it ends, beside [`SCAN_CHUNK`]
+/// entries: a chunk's buffer is allocated at this size once, and grows
+/// only for an entry that does not fit, by that entry; a chunk handed to
+/// a worker is charged this much ([`scan_map`]).
+const SCAN_BYTES: usize = 128 << 10;
+
+/// Reads the chunk of `tree` from `lo` into `chunk`: at most
+/// [`SCAN_CHUNK`] entries, ending after the entry that reaches
+/// [`SCAN_BYTES`] bytes. Returns the key to resume from, `None` at the end of the tree:
+/// the read of the entries is the one of [`Transaction::scan_chunk_in`]
+/// with the same last entry, whose resume key is the last key followed by
+/// a zero byte.
+///
+/// [`Transaction::scan_chunk_in`]: crate::tx::Transaction::scan_chunk_in
+fn read_chunk(
+    mem: &mut Mem<'_>,
+    tree: crate::storage::btree::Tree,
+    lo: &[u8],
+    chunk: &mut Chunk,
+) -> Result<Option<Vec<u8>>, Error> {
+    read_range(mem, ScanMode::Bulk, tree, lo, None, chunk)
+}
+
+/// [`read_chunk`] of the keys from `lo` below `hi`, through a cursor of
+/// `mode`.
+fn read_range(
+    mem: &mut Mem<'_>,
+    mode: ScanMode,
+    tree: crate::storage::btree::Tree,
+    lo: &[u8],
+    hi: Option<&[u8]>,
+    chunk: &mut Chunk,
+) -> Result<Option<Vec<u8>>, Error> {
+    mem.check_now()?;
+    chunk.buf.clear();
+    chunk.ends.clear();
+    if chunk.buf.capacity() < SCAN_BYTES {
+        chunk.buf.reserve_exact(SCAN_BYTES);
+        chunk.ends.reserve_exact(SCAN_CHUNK);
+    }
+    let mut full = false;
+    let next = mem
+        .tx
+        .scan_chunk_in(mode, tree, lo, hi, SCAN_CHUNK, |k, v| {
+            let need = k.len() + v.len();
+            if chunk.buf.capacity() - chunk.buf.len() < need {
+                chunk.buf.reserve_exact(need);
+            }
+            chunk.buf.extend_from_slice(k);
+            let kend = chunk.buf.len();
+            chunk.buf.extend_from_slice(v);
+            chunk.ends.push((kend, chunk.buf.len()));
+            full = chunk.buf.len() >= SCAN_BYTES;
+            !full
+        })?;
+    if full {
+        let (&(kend, _), at) = (chunk.ends.last().expect("an entry"), chunk.ends.len());
+        let start = if at > 1 { chunk.ends[at - 2].1 } else { 0 };
+        let mut r = Vec::with_capacity(kend - start + 1);
+        r.extend_from_slice(&chunk.buf[start..kend]);
+        r.push(0);
+        return Ok(Some(r));
+    }
+    Ok(next)
+}
+
 /// Every entry of `tree` (`g`'s node, edge or adjacency tree), one chunk
 /// at a time, through `f`; the statement's status is checked per chunk.
 fn scan(
@@ -383,22 +507,10 @@ fn scan(
     mut f: impl FnMut(&mut Mem<'_>, &[u8], &[u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut lo: Vec<u8> = Vec::new();
-    let mut chunk: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(SCAN_CHUNK);
+    let mut chunk = Chunk::default();
     loop {
-        mem.check_now()?;
-        chunk.clear();
-        let next = mem.tx.scan_chunk_in(
-            crate::tx::cursor::ScanMode::Bulk,
-            tree,
-            &lo,
-            None,
-            SCAN_CHUNK,
-            |k, v| {
-                chunk.push((k.to_vec(), v.to_vec()));
-                true
-            },
-        )?;
-        for (k, v) in &chunk {
+        let next = read_chunk(mem, tree, &lo, &mut chunk)?;
+        for (k, v) in chunk.entries() {
             f(mem, k, v)?;
         }
         match next {
@@ -406,6 +518,184 @@ fn scan(
             None => return Ok(()),
         }
     }
+}
+
+/// Every entry of `tree`, in tree order, read on `workers` threads by a
+/// parallel snapshot scan (rmp #219, [`crate::tx::parscan`]): `work` runs
+/// on the worker that read each chunk, and `deliver` gets each chunk and
+/// its `work` result on this thread, the statement's status checked per
+/// chunk. The scan runs on the most workers, from `workers` halving down
+/// to 2, for which an operator workspace grants the chunks in flight
+/// (`2 × workers + 1`, and a leaf scan per worker, [`SCAN_BYTES`] each,
+/// released when the scan ends). Returns `false`, having read nothing,
+/// when `workers` is 1, when the workspace grants 2 workers none, or when the transaction must read the tree through a cursor (it
+/// wrote to it: [`crate::tx::Transaction::par_scan`]).
+///
+/// # Errors
+///
+/// The first error of the scan or of `deliver`, in tree order; a read
+/// error aborts the transaction, as a cursor's does.
+fn par_scan<O: Send>(
+    mem: &mut Mem<'_>,
+    tree: crate::storage::btree::Tree,
+    workers: usize,
+    work: impl Fn(&Chunk) -> O + Sync,
+    mut deliver: impl FnMut(&mut Mem<'_>, &Chunk, O) -> Result<(), Error>,
+) -> Result<bool, Error> {
+    if workers <= 1 {
+        return Ok(false);
+    }
+    let mut ws = Workspace::default();
+    // The most workers, halving down to 2, whose chunks the workspace
+    // grants.
+    let mut granted = 0;
+    let mut w = workers;
+    while w >= 2 {
+        if mem
+            .budget(&mut ws)
+            .try_grow(((3 * w + 1) * SCAN_BYTES) as u64)?
+        {
+            granted = w;
+            break;
+        }
+        w /= 2;
+    }
+    if granted == 0 {
+        return Ok(false);
+    }
+    let workers = granted;
+    let Some(ps) = mem.tx.par_scan(tree, true)? else {
+        return Ok(false);
+    };
+    let r = ps.run(workers, SCAN_CHUNK, SCAN_BYTES, work, |c, o| {
+        mem.check_now()?;
+        deliver(mem, c, o)
+    });
+    drop(ws);
+    match r {
+        Ok(passed) => {
+            mem.tx.entries_read += passed;
+            Ok(true)
+        }
+        Err(ScanFail::Storage(e)) => Err(mem.tx.abort_with(e).into()),
+        Err(ScanFail::Deliver(e)) => Err(e),
+    }
+}
+
+/// [`scan`] on `workers` threads ([`par_scan`]), `f` called on this
+/// thread in tree order; serially when the parallel scan is not allowed.
+fn scan_on(
+    mem: &mut Mem<'_>,
+    tree: crate::storage::btree::Tree,
+    workers: usize,
+    mut f: impl FnMut(&mut Mem<'_>, &[u8], &[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let done = par_scan(
+        mem,
+        tree,
+        workers,
+        |_| (),
+        |mem, c, ()| {
+            for (k, v) in c.entries() {
+                f(mem, k, v)?;
+            }
+            Ok(())
+        },
+    )?;
+    if done {
+        return Ok(());
+    }
+    scan(mem, tree, f)
+}
+
+/// [`scan`] with `map` run on `workers` threads and its results handed
+/// to `f` in tree order (rmp #219), when `workers` is above 1 and an
+/// operator workspace grants the chunks in flight (2 per worker, else 2,
+/// [`SCAN_BYTES`] each, released when the scan ends); else on this thread. The scan itself
+/// reads the caller's transaction on this thread: a transaction is used by
+/// one thread (`&mut Transaction`, `src/tx/cursor.rs` `TxCursor`).
+///
+/// # Errors
+///
+/// The first error of the scan, of `map` or of `f`, in tree order.
+fn scan_map<T: Send>(
+    mem: &mut Mem<'_>,
+    tree: crate::storage::btree::Tree,
+    workers: usize,
+    map: impl Fn(&[u8], &[u8]) -> Result<T, Error> + Sync,
+    mut f: impl FnMut(T) -> Result<(), Error>,
+) -> Result<(), Error> {
+    let map = &map;
+    let done = par_scan(
+        mem,
+        tree,
+        workers,
+        |c| -> Vec<Result<T, Error>> { c.entries().map(|(k, v)| map(k, v)).collect() },
+        |_, _, out| {
+            for r in out {
+                f(r?)?;
+            }
+            Ok(())
+        },
+    )?;
+    if done {
+        return Ok(());
+    }
+    let mut ws = Workspace::default();
+    let mut window = 0;
+    if workers > 1 {
+        for w in [2 * workers, 2] {
+            if mem.budget(&mut ws).try_grow((w * SCAN_BYTES) as u64)? {
+                window = w;
+                break;
+            }
+        }
+    }
+    if window == 0 {
+        return scan(mem, tree, |_, k, v| f(map(k, v)?));
+    }
+    let mut lo: Option<Vec<u8>> = Some(Vec::new());
+    crate::ops::bulk::par::ordered(
+        workers,
+        window,
+        || -> Result<Option<Chunk>, Error> {
+            let Some(from) = lo.take() else {
+                return Ok(None);
+            };
+            let mut chunk = Chunk::default();
+            lo = read_chunk(mem, tree, &from, &mut chunk)?;
+            Ok(Some(chunk))
+        },
+        |c: Chunk| {
+            let out: Vec<Result<T, Error>> = c.entries().map(|(k, v)| map(k, v)).collect();
+            (out, c)
+        },
+        |(out, _)| {
+            for r in out.drain(..) {
+                f(r?)?;
+            }
+            Ok(())
+        },
+    )?;
+    drop(ws);
+    Ok(())
+}
+
+/// What the node scan keeps of a node: its identifier, then, when the
+/// projection decodes nodes, its numeric properties, its vectors and its
+/// labels.
+struct NodeRow {
+    id: u64,
+    props: Vec<f64>,
+    vectors: Vec<VectorValue>,
+    labels: Vec<u64>,
+}
+
+/// A node's value of a vector property.
+enum VectorValue {
+    None,
+    Scalar(f64),
+    List(Vec<f64>),
 }
 
 /// The tokens of `names` of `kind`; `None` for `None`. Names no element
@@ -432,6 +722,14 @@ impl RunSort {
             sorter: mem.tx.engine().op_sorter(),
             ws: Workspace::default(),
         }
+    }
+
+    /// A sort whose runs are sorted in parts on `workers` threads; its keys
+    /// must be unique ([`crate::storage::sort::Sorter::set_workers`]).
+    pub(crate) fn with_workers(mem: &Mem<'_>, workers: usize) -> RunSort {
+        let mut r = RunSort::new(mem);
+        r.sorter.set_workers(workers);
+        r
     }
 
     pub(crate) fn push(
@@ -525,6 +823,39 @@ impl<'a> Resolve<'a> {
     }
 }
 
+/// Bytes of a batch of a stream merged ahead ([`ahead`]).
+const AHEAD_BATCH: usize = 64 << 10;
+
+/// `sorted`, whose buffers workspace `ws` holds, merged ahead on a thread
+/// of its own when `workers` is above 1 and `ws` grants two batches; else
+/// read directly (module documentation, Workers).
+///
+/// # Errors
+///
+/// A failure of the workspace other than a refusal.
+fn ahead(
+    mem: &mut Mem<'_>,
+    ws: &mut Workspace,
+    sorted: Sorted,
+    workers: usize,
+) -> Result<Records, Error> {
+    if workers > 1 {
+        // PERF: the two batches come from the sort's workspace when it
+        // grants them, else from the cap: a sort that filled its
+        // workspace was read directly before, so its merge stayed on the
+        // statement's thread (rmp #219 profile: 46 % of that thread on the
+        // wiki-Talk prefix).
+        let charged = mem.budget(ws).try_grow(2 * AHEAD_BATCH as u64)?;
+        return Ok(
+            match sorted.prefetch(mem.tx.engine(), AHEAD_BATCH, !charged) {
+                Ok(p) => Records::Ahead(p),
+                Err(s) => Records::Direct(*s),
+            },
+        );
+    }
+    Ok(Records::Direct(sorted))
+}
+
 fn be(b: &[u8], at: usize) -> u64 {
     let mut x = [0u8; 8];
     x.copy_from_slice(&b[at..at + 8]);
@@ -538,7 +869,8 @@ fn le(b: &[u8], at: usize) -> u64 {
 }
 
 /// Builds the projection of graph `g` that `spec` describes on disk
-/// (module documentation), reserving its buffers from `mem`.
+/// (module documentation) with `concurrency` workers, reserving its
+/// buffers from `mem`.
 ///
 /// # Errors
 ///
@@ -550,7 +882,9 @@ pub(crate) fn build(
     g: &Graph,
     spec: &Spec,
     orientation: Orientation,
+    concurrency: usize,
 ) -> Result<Any, Error> {
+    let workers = concurrency.max(1);
     let labels = tokens(mem, TokenKind::Label, spec.labels.as_ref());
     let types = tokens(mem, TokenKind::EdgeType, spec.types.as_ref());
     let key_of = |mem: &Mem<'_>, p: &String| mem.tx.engine().token_id(TokenKind::PropertyKey, p);
@@ -583,43 +917,110 @@ pub(crate) fn build(
         .collect::<Result<Vec<_>, _>>()?;
     let decode =
         labels.is_some() || !node_keys.is_empty() || !vector_keys.is_empty() || spec.node_labels;
-    scan(mem, g.nodes, |_, k, v| {
+    // PERF: the records are decoded and filtered on the workers (rmp
+    // #219 profile: 25 % of the statement's thread on Portal co-award);
+    // the arrays are written here, in tree order.
+    let row = |k: &[u8], v: &[u8]| -> Result<Option<NodeRow>, Error> {
         let id = element_of(k).ok_or_else(|| corrupt("a malformed node key"))?;
+        let mut r = NodeRow {
+            id,
+            props: Vec::new(),
+            vectors: Vec::new(),
+            labels: Vec::new(),
+        };
         if decode {
             let (ls, ps) = record::decode(v).ok_or_else(|| corrupt("a malformed node record"))?;
             if let Some(want) = &labels
                 && !ls.iter().any(|l| want.contains(l))
             {
-                return Ok(());
+                return Ok(None);
             }
             let prop = |key: &Option<u64>| {
                 key.and_then(|key| ps.iter().find(|(p, _)| *p == key).map(|(_, x)| x))
             };
-            for (arr, key) in node_props.iter_mut().zip(&node_keys) {
-                arr.push(number(prop(key)))?;
-            }
-            for ((row, val, scalar), key) in vectors.iter_mut().zip(&vector_keys) {
-                row.push(val.len())?;
-                match prop(key) {
-                    Some(x @ (Value::Int(_) | Value::Float(_))) => val.push(number(Some(x)))?,
-                    Some(Value::List(xs)) => {
-                        *scalar = false;
-                        for x in xs.iter() {
-                            val.push(number(Some(x)))?;
-                        }
+            r.props = node_keys.iter().map(|key| number(prop(key))).collect();
+            r.vectors = vector_keys
+                .iter()
+                .map(|key| match prop(key) {
+                    Some(x @ (Value::Int(_) | Value::Float(_))) => {
+                        VectorValue::Scalar(number(Some(x)))
                     }
-                    _ => {}
-                }
-            }
+                    Some(Value::List(xs)) => {
+                        VectorValue::List(xs.iter().map(|x| number(Some(x))).collect())
+                    }
+                    _ => VectorValue::None,
+                })
+                .collect();
             if spec.node_labels {
-                label_row.push(label_col.len())?;
-                for l in ls {
-                    label_col.push(l)?;
-                }
+                r.labels = ls;
             }
         }
-        Ok(ids.push(id)?)
-    })?;
+        Ok(Some(r))
+    };
+    // The label path (rmp #228): the node identifiers of the label
+    // lookup index, then each node's record and adjacency by key.
+    let by_label = match &labels {
+        Some(want) => label_index(mem, g, want, workers)?,
+        None => None,
+    };
+    #[cfg(test)]
+    LABEL_PATH.with(|c| c.set(by_label.is_some()));
+    // The nodes the label path keeps, in identifier order: its adjacency
+    // ranges.
+    let mut kept: Vec<u64> = Vec::new();
+    let mut put = |r: Option<NodeRow>| -> Result<(), Error> {
+        let Some(r) = r else {
+            return Ok(());
+        };
+        for (arr, x) in node_props.iter_mut().zip(&r.props) {
+            arr.push(*x)?;
+        }
+        for ((row, val, scalar), x) in vectors.iter_mut().zip(&r.vectors) {
+            row.push(val.len())?;
+            match x {
+                VectorValue::Scalar(x) => val.push(*x)?,
+                VectorValue::List(xs) => {
+                    *scalar = false;
+                    for x in xs {
+                        val.push(*x)?;
+                    }
+                }
+                VectorValue::None => {}
+            }
+        }
+        if spec.node_labels {
+            label_row.push(label_col.len())?;
+            for l in r.labels {
+                label_col.push(l)?;
+            }
+        }
+        Ok(ids.push(r.id)?)
+    };
+    match (&by_label, &labels) {
+        (Some(index), Some(want)) => {
+            kept = label_ids(mem, g, *index, want)?;
+            let mut at = 0;
+            for i in 0..kept.len() {
+                mem.st.tick()?;
+                let id = kept[i];
+                let key = element_key(id);
+                let Some(v) = mem.tx.get(g.nodes, &key)? else {
+                    continue;
+                };
+                let r = row(&key, &v)?;
+                if r.is_some() {
+                    kept[at] = id;
+                    at += 1;
+                }
+                put(r)?;
+            }
+            kept.truncate(at);
+        }
+        _ => {
+            let node_workers = if decode { workers } else { 1 };
+            scan_map(mem, g.nodes, node_workers, row, &mut put)?;
+        }
+    }
     if spec.node_labels {
         label_row.push(label_col.len())?;
     }
@@ -647,11 +1048,11 @@ pub(crate) fn build(
     // sequence number. A record: key `nbr ‖ seq`, value `dir ‖ u ‖ edge ‖
     // type`.
     mem.grow(2 * BLOCK)?;
-    let mut by_nbr = RunSort::new(mem);
+    let mut by_nbr = RunSort::with_workers(mem, workers);
     let mut seq = 0u64;
     {
         let mut nodes = Resolve::new(&ids);
-        scan(mem, g.adj, |mem, k, _| {
+        let mut entry = |mem: &mut Mem<'_>, k: &[u8]| -> Result<(), Error> {
             let a = decode_adj(k).ok_or_else(|| corrupt("a malformed adjacency key"))?;
             if types.as_ref().is_some_and(|t| !t.contains(&a.ty)) {
                 return Ok(());
@@ -670,14 +1071,47 @@ pub(crate) fn build(
             value[17..].copy_from_slice(&a.ty.to_le_bytes());
             seq += 1;
             by_nbr.push(mem, &key, &value)
-        })?;
+        };
+        if by_label.is_some() {
+            // Each kept node's entries, by direction and type when the
+            // projection names types: ranges in key order, so the
+            // entries come in the order of the whole-tree scan, less the
+            // entries it would drop.
+            let mut chunk = Chunk::default();
+            for &u in &kept {
+                for (lo, hi) in adj_ranges(u, types.as_ref()) {
+                    let mut from = lo;
+                    loop {
+                        let next = read_range(
+                            mem,
+                            ScanMode::Normal,
+                            g.adj,
+                            &from,
+                            hi.as_deref(),
+                            &mut chunk,
+                        )?;
+                        for (k, _) in chunk.entries() {
+                            entry(mem, k)?;
+                        }
+                        match next {
+                            Some(k) => from = k,
+                            None => break,
+                        }
+                    }
+                }
+            }
+        } else {
+            scan_on(mem, g.adj, workers, |mem, k, _| entry(mem, k))?;
+        }
     }
+    drop(kept);
 
     // The dense neighbour, by a merge with `ids`; then sorted by
     // direction and sequence number. A record: key `dir ‖ seq`, value
     // `u ‖ w ‖ edge ‖ type`.
-    let (mut sorted, ws_nbr) = by_nbr.finish(mem)?;
-    let mut by_seq = RunSort::new(mem);
+    let (sorted, mut ws_nbr) = by_nbr.finish(mem)?;
+    let mut sorted = ahead(mem, &mut ws_nbr, sorted, workers)?;
+    let mut by_seq = RunSort::with_workers(mem, workers);
     {
         let mut nbrs = Resolve::new(&ids);
         while let Some((k, v)) = sorted.next_record()? {
@@ -701,7 +1135,8 @@ pub(crate) fn build(
     // The forward rows from OUT entries and the reverse rows from IN
     // entries, in sequence order; each entry's position, by edge, to the
     // next sort: key `edge ‖ side`, value `position`.
-    let (mut sorted, ws_seq) = by_seq.finish(mem)?;
+    let (sorted, mut ws_seq) = by_seq.finish(mem)?;
+    let mut sorted = ahead(mem, &mut ws_seq, sorted, workers)?;
     mem.grow(7 * ARRAY_WRITER_MEMORY)?;
     let mut fwd_row = ArrayWriter::<u64>::new(&mut dir, "fwd-row")?;
     let mut rev_row = ArrayWriter::<u64>::new(&mut dir, "rev-row")?;
@@ -711,7 +1146,7 @@ pub(crate) fn build(
     let mut rev_large = ArrayWriter::<u64>::new(&mut dir, "rev-col")?;
     let mut edge_ids = ArrayWriter::<u64>::new(&mut dir, "edge-ids")?;
     let mut edge_types = ArrayWriter::<u64>::new(&mut dir, "edge-types")?;
-    let mut by_edge = RunSort::new(mem);
+    let mut by_edge = RunSort::with_workers(mem, workers);
     let (mut fwd_len, mut rev_len) = (0u64, 0u64);
     while let Some((k, v)) = sorted.next_record()? {
         mem.st.tick()?;
@@ -775,12 +1210,13 @@ pub(crate) fn build(
     // a merge with the edge tree; then sorted by side and position: key
     // `side ‖ position`, value `forward position ‖ properties` (side 1)
     // or `properties` (side 0).
-    let (mut sorted, ws_edge) = by_edge.finish(mem)?;
+    let (sorted, mut ws_edge) = by_edge.finish(mem)?;
+    let mut sorted = ahead(mem, &mut ws_edge, sorted, workers)?;
     let k = edge_keys.len();
-    let mut by_pos = RunSort::new(mem);
+    let mut by_pos = RunSort::with_workers(mem, workers);
     {
         // The next pair of the sorted stream: (edge, forward, reverse).
-        let next_pair = |sorted: &mut Sorted| -> Result<Option<(u64, u64, u64)>, Error> {
+        let next_pair = |sorted: &mut Records| -> Result<Option<(u64, u64, u64)>, Error> {
             let mut fwd: Option<(u64, u64)> = None;
             loop {
                 let Some((k, v)) = sorted.next_record()? else {
@@ -815,9 +1251,32 @@ pub(crate) fn build(
         };
         let nan = vec![f64::NAN; k];
         let mut pending = next_pair(&mut sorted)?;
-        if k > 0 {
-            let mut props = vec![f64::NAN; k];
-            scan(mem, g.edges, |mem, key, v| {
+        let mut props = vec![f64::NAN; k];
+        let edge_props = |v: &[u8], props: &mut [f64]| -> Result<(), Error> {
+            let e = decode_edge(v).ok_or_else(|| corrupt("a malformed edge record"))?;
+            for (x, key) in props.iter_mut().zip(&edge_keys) {
+                *x = number(
+                    key.and_then(|key| e.props.iter().find(|(p, _)| *p == key).map(|(_, x)| x)),
+                );
+            }
+            Ok(())
+        };
+        if k > 0 && by_label.is_some() {
+            // The label path reads each projected edge's record by key,
+            // in identifier order, as the edge-tree scan meets them.
+            while let Some(p) = pending {
+                mem.st.tick()?;
+                match mem.tx.get(g.edges, &element_key(p.0))? {
+                    Some(v) => {
+                        edge_props(&v, &mut props)?;
+                        emit(mem, p, &props)?;
+                    }
+                    None => emit(mem, p, &nan)?,
+                }
+                pending = next_pair(&mut sorted)?;
+            }
+        } else if k > 0 {
+            scan_on(mem, g.edges, workers, |mem, key, v| {
                 let id = element_of(key).ok_or_else(|| corrupt("a malformed edge key"))?;
                 while let Some(p) = pending
                     && p.0 < id
@@ -828,12 +1287,7 @@ pub(crate) fn build(
                 if let Some(p) = pending
                     && p.0 == id
                 {
-                    let e = decode_edge(v).ok_or_else(|| corrupt("a malformed edge record"))?;
-                    for (x, key) in props.iter_mut().zip(&edge_keys) {
-                        *x = number(key.and_then(|key| {
-                            e.props.iter().find(|(p, _)| *p == key).map(|(_, x)| x)
-                        }));
-                    }
+                    edge_props(v, &mut props)?;
                     emit(mem, p, &props)?;
                     pending = next_pair(&mut sorted)?;
                 }
@@ -850,7 +1304,8 @@ pub(crate) fn build(
     drop(ws_edge);
 
     // `rev_slot` and the property arrays, by position.
-    let (mut sorted, ws_pos) = by_pos.finish(mem)?;
+    let (sorted, mut ws_pos) = by_pos.finish(mem)?;
+    let mut sorted = ahead(mem, &mut ws_pos, sorted, workers)?;
     mem.grow((1 + 2 * k) * ARRAY_WRITER_MEMORY)?;
     let mut rev_slot = ArrayWriter::<u64>::new(&mut dir, "rev-slot")?;
     let mut fwd_props = (0..k)
@@ -889,7 +1344,7 @@ pub(crate) fn build(
             .map(ArrayWriter::finish)
             .collect::<Result<Vec<_>, _>>()
     };
-    let parts = Parts {
+    let mut parts = Parts {
         n,
         m,
         ids,
@@ -908,11 +1363,162 @@ pub(crate) fn build(
         vectors,
         orientation,
     };
+    // The arrays' caches of verified blocks share a sixteenth of the cap,
+    // the share of an operator workspace (rmp #218).
+    let core = mem.tx.engine().core_arc();
+    let budget = CacheBudget::new(core.accountant.cap() / 16);
+    parts.cache(&core, &budget);
     Ok(if small {
         Any::Small(parts.into_projection())
     } else {
         Any::Large(parts.into_projection())
     })
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// Whether the last build on this thread took the label path (tests).
+    pub(crate) static LABEL_PATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A projection reads its nodes through the label lookup index when the
+/// labels it selects hold at most 1/(this × workers) of the graph's nodes
+/// (rmp #228; module documentation, Label path). The label path reads on
+/// one thread, the scans on the workers: on Portal BASE co-award (the
+/// `Awardee` nodes) the label path took 205-217 ms at every
+/// `concurrency`, the parallel scans 650 / 178 / 140 / 116 ms at 1 / 4 / 8
+/// / 16 workers (rmp #219 and #228 FINDINGs), so the label path pays below
+/// a share of about 1/(3 × workers) of that graph's nodes.
+const LABEL_PATH_SHARE: u64 = 3;
+
+/// The node label lookup index the build reads `want`'s nodes through
+/// (module documentation, Label path): an ONLINE node lookup index of
+/// `g`, when the statistics give `want` at most 1/([`LABEL_PATH_SHARE`] ×
+/// `workers`) of the node count (the sum of the label counts); `None` for
+/// the scans of the whole trees.
+///
+/// # Errors
+///
+/// Storage errors reading the index definitions.
+fn label_index(
+    mem: &mut Mem<'_>,
+    g: &Graph,
+    want: &BTreeSet<u64>,
+    workers: usize,
+) -> Result<Option<u64>, Error> {
+    if want.is_empty() {
+        return Ok(None);
+    }
+    let (selected, total) = {
+        let stats = mem.tx.engine().core().catalog.stats();
+        let mut selected = 0u64;
+        let mut total = 0u64;
+        for (k, c) in stats.counts() {
+            if let StatKey::Nodes { graph, label } = k
+                && *graph == g.id
+            {
+                total = total.saturating_add(*c);
+                if want.contains(label) {
+                    selected = selected.saturating_add(*c);
+                }
+            }
+        }
+        (selected, total)
+    };
+    if selected
+        .saturating_mul(LABEL_PATH_SHARE)
+        .saturating_mul(workers as u64)
+        > total
+    {
+        return Ok(None);
+    }
+    Ok(mem
+        .tx
+        .schema_defs(g.id)?
+        .into_iter()
+        .find(|d| {
+            d.kind == SchemaKind::Lookup
+                && d.entity == Entity::Node
+                && d.state == crate::index::State::Online
+        })
+        .map(|d| d.id))
+}
+
+/// The identifiers of the nodes with a label of `want`, through the node
+/// lookup index `index`, sorted and once each; the vector is charged to
+/// the run as it grows.
+///
+/// # Errors
+///
+/// 51N72 or 51N73 for the vector; storage errors.
+fn label_ids(
+    mem: &mut Mem<'_>,
+    g: &Graph,
+    index: u64,
+    want: &BTreeSet<u64>,
+) -> Result<Vec<u64>, Error> {
+    let mut out: Vec<u64> = Vec::new();
+    let mut own = None;
+    for &label in want {
+        let lo = label.to_be_bytes().to_vec();
+        let hi = label.checked_add(1).map(|l| l.to_be_bytes().to_vec());
+        let mut from = lo;
+        loop {
+            mem.check_now()?;
+            let (ids, next) =
+                mem.tx
+                    .index_scan_chunk(g, index, &from, hi.as_deref(), SCAN_CHUNK, &mut own)?;
+            mem.grow(ids.len() * size_of::<u64>())?;
+            out.extend(ids);
+            match next {
+                Some(k) => from = k,
+                None => break,
+            }
+        }
+    }
+    if want.len() > 1 {
+        out.sort_unstable();
+        out.dedup();
+    }
+    Ok(out)
+}
+
+/// The adjacency key ranges of node `u`, `[lo, hi)`: its whole prefix, or
+/// one per direction and type of `types`, in key order (`adj_key`: node,
+/// direction, type, neighbour, edge).
+fn adj_ranges(u: u64, types: Option<&BTreeSet<u64>>) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+    let node = u.to_be_bytes();
+    match types {
+        None => vec![(
+            node.to_vec(),
+            u.checked_add(1).map(|x| x.to_be_bytes().to_vec()),
+        )],
+        Some(ts) => {
+            let mut out = Vec::with_capacity(2 * ts.len());
+            for dir in [OUT, IN] {
+                for &t in ts {
+                    let mut lo = node.to_vec();
+                    lo.push(dir);
+                    lo.extend_from_slice(&t.to_be_bytes());
+                    let hi = match t.checked_add(1) {
+                        Some(t1) => {
+                            let mut h = node.to_vec();
+                            h.push(dir);
+                            h.extend_from_slice(&t1.to_be_bytes());
+                            h
+                        }
+                        None => {
+                            let mut h = node.to_vec();
+                            h.push(dir + 1);
+                            h
+                        }
+                    };
+                    out.push((lo, Some(hi)));
+                }
+            }
+            out
+        }
+    }
 }
 
 /// The arrays of a projection before their index type is chosen.
@@ -936,7 +1542,47 @@ struct Parts {
     orientation: Orientation,
 }
 
+impl Cols {
+    fn cache(&mut self, core: &Arc<Core>, budget: &Arc<CacheBudget>) {
+        match self {
+            Cols::Small(a) => a.cache(core.clone(), budget.clone()),
+            Cols::Large(a) => a.cache(core.clone(), budget.clone()),
+        }
+    }
+}
+
 impl Parts {
+    /// Keeps the verified blocks of every array within `budget` (module
+    /// documentation, Reading).
+    fn cache(&mut self, core: &Arc<Core>, budget: &Arc<CacheBudget>) {
+        for a in [
+            &mut self.ids,
+            &mut self.fwd_row,
+            &mut self.rev_row,
+            &mut self.edge_ids,
+            &mut self.rev_slot,
+            &mut self.edge_types,
+            &mut self.label_row,
+            &mut self.label_col,
+        ] {
+            a.cache(core.clone(), budget.clone());
+        }
+        for a in self
+            .edge_props
+            .iter_mut()
+            .chain(&mut self.rev_props)
+            .chain(&mut self.node_props)
+        {
+            a.cache(core.clone(), budget.clone());
+        }
+        self.fwd_col.cache(core, budget);
+        self.rev_col.cache(core, budget);
+        for v in &mut self.vectors {
+            v.row.cache(core.clone(), budget.clone());
+            v.val.cache(core.clone(), budget.clone());
+        }
+    }
+
     fn into_projection<I>(self) -> DiskProjection<I> {
         DiskProjection {
             n: self.n,
@@ -1092,6 +1738,22 @@ pub(crate) struct Adj<'a, I> {
 }
 
 impl<I: IndexType> Adj<'_, I> {
+    /// Passes over the first `k` entries without reading them; on a new
+    /// iterator only (nothing buffered yet).
+    fn skip_first(&mut self, k: usize) {
+        debug_assert!(self.side.at == self.side.len);
+        let k = k as u64;
+        let left = self.side.end - self.side.pos;
+        if k <= left {
+            self.side.pos += k;
+            return;
+        }
+        self.side.pos = self.side.end;
+        if let Some((_, pos, end)) = &mut self.second {
+            *pos = (*pos + (k - left)).min(*end);
+        }
+    }
+
     fn next_entry(&mut self) -> Option<(I, usize, f64)> {
         loop {
             if let Some(e) = self.side.next_entry() {
@@ -1364,6 +2026,15 @@ impl<I: IndexType> DiskProjection<I> {
     /// The outgoing edges of `v` in the run's orientation.
     pub(crate) fn out(&self, v: usize) -> Adj<'_, I> {
         self.adj(v, true, false)
+    }
+
+    /// The outgoing edges of `v` after its first `k`, in the order of
+    /// [`DiskProjection::out`]: a depth-first search resumes a node's
+    /// edges with it, reading none of the first `k` (rmp #222).
+    pub(crate) fn out_from(&self, v: usize, k: usize) -> Adj<'_, I> {
+        let mut a = self.out(v);
+        a.skip_first(k);
+        a
     }
 
     /// The incoming edges of `v` in the run's orientation.

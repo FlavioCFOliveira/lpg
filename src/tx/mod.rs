@@ -62,6 +62,7 @@ pub(crate) mod cursor;
 pub(crate) mod gc;
 pub(crate) mod lock;
 pub(crate) mod mvcc;
+pub(crate) mod parscan;
 pub(crate) mod writeset;
 
 #[cfg(test)]
@@ -282,6 +283,15 @@ pub(crate) struct Transaction {
     /// Bytes its statements' blocking operators hold (`query::exec::Held`),
     /// counted against [`Transaction::memory_limit`].
     pub(crate) operator_bytes: Arc<AtomicU64>,
+    /// While a statement is compiled for the plan cache, every read
+    /// interval it records, whatever the isolation, in order
+    /// ([`Transaction::replay_reads`]; rmp #220).
+    pub(crate) read_log: Option<Vec<(Tree, Interval)>>,
+    /// The buffers of ended cursors, for the next ones (rmp #221).
+    pub(crate) cursor_bufs: Vec<cursor::CursorBufs>,
+    /// The ring of the last bulk cursor, which the next one continues
+    /// (rmp #229): a whole-tree read is a cursor per chunk.
+    pub(crate) bulk_ring: Option<crate::storage::pool::Ring>,
 }
 
 impl std::fmt::Debug for Transaction {
@@ -357,6 +367,9 @@ impl Engine {
             entries_read: 0,
             memory_limit: None,
             operator_bytes: Arc::new(AtomicU64::new(0)),
+            read_log: None,
+            cursor_bufs: Vec::new(),
+            bulk_ring: None,
         })
     }
 }
@@ -505,6 +518,9 @@ impl Transaction {
 
     /// Records a read of `iv` in `tree` (serializable only, TS-15).
     fn record(&mut self, tree: Tree, iv: Interval) -> Result<()> {
+        if let Some(log) = &mut self.read_log {
+            log.push((tree, iv.clone()));
+        }
         if self.isolation != Isolation::Serializable {
             return Ok(());
         }
@@ -513,6 +529,32 @@ impl Transaction {
             Ok(()) => Ok(()),
             Err(e) => Err(self.fail(e)),
         }
+    }
+
+    /// Makes the reads `log` recorded while a cached statement was compiled
+    /// (`read_log`), as compiling it again would: each tree is used as a
+    /// read, which records its directory entry on first use, and each
+    /// interval of another tree is recorded (rmp #220). The directory
+    /// entries of the log are left to the first use, as compiling does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::get`].
+    pub(crate) fn replay_reads(&mut self, log: &[(Tree, Interval)]) -> Result<()> {
+        self.active()?;
+        for (tree, iv) in log {
+            if tree.id() == DIRECTORY.id() {
+                continue;
+            }
+            self.use_tree(*tree, false)?;
+            self.record(*tree, iv.clone())?;
+        }
+        Ok(())
+    }
+
+    /// Whether this transaction wrote an entry of tree `id`.
+    pub(crate) fn writes_tree(&self, id: u64) -> bool {
+        self.trees.get(&id) == Some(&TreeUse::Write)
     }
 
     /// Checks that `tree` exists at the snapshot. For a write, first locks
@@ -1074,7 +1116,8 @@ impl Transaction {
             }
             n += 1;
             if n >= limit {
-                let mut r = k.to_vec();
+                let mut r = Vec::with_capacity(k.len() + 1);
+                r.extend_from_slice(k);
                 r.push(0);
                 return Ok(Some(r));
             }

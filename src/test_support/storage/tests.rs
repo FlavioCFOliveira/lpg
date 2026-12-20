@@ -476,8 +476,11 @@ fn extras_are_left_untouched_by_create_open_checkpoint_backup_and_migrate() {
         // The crate's own listing shows them; `tmp/` has none.
         let names = FsStorage.list(&location).unwrap();
         assert!(names.iter().any(|n| n == EXTRA_FILE) && names.iter().any(|n| n == EXTRA_DIR));
+        // Through the test's storage stack: a `FaultStorage` in it keeps
+        // each removed, not yet directory-synced spill file as a hidden
+        // `.fault-backup-N` (crash simulation), which a raw listing shows.
         assert!(
-            FsStorage
+            storage
                 .list(&location.join(crate::storage::spill::TMP))
                 .unwrap()
                 .is_empty()

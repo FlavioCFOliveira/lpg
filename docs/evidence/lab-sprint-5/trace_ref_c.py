@@ -1459,69 +1459,6 @@ def flow_rows(g, net):
     return rows
 
 
-def ssp_ref(net):
-    """157: NetworKit `flow/SuccessiveShortestPath.cpp`
-    (`computeNodePotentials`: Bellman-Ford passes; `dijkstraOnResidualGraph`
-    on reduced costs; potentials raised by the distances; the bottleneck
-    pushed), from the super source to the super sink, as lpg ports it
-    (`flow.rs:30-38`): Bellman-Ford over the arcs with capacity, Dijkstra
-    with ties by node index (a lazy heap of (distance, node))."""
-    total = net["n"] + 2
-    head, res, cst, tail, arcs = net["head"], net["res"], net["cost"], net["tail"], net["arcs"]
-    s, t = total - 2, total - 1
-    pot = [0.0] * total
-    ev = []
-    for i in range(total + 1):
-        upd = False
-        for a in range(len(head)):
-            if res[a] <= 0.0:
-                continue
-            u, v = tail[a], head[a]
-            if pot[u] + cst[a] < pot[v]:
-                pot[v] = pot[u] + cst[a]
-                upd = True
-        if not upd:
-            break
-        ev.append(f"potential: {i} {fmt(pot)}")
-        assert i < total
-    while True:
-        dist, via, done = [math.inf] * total, [NONE] * total, [False] * total
-        dist[s] = 0.0
-        pq = [(0.0, s)]
-        while pq:
-            d, u = heapq.heappop(pq)
-            if done[u]:
-                continue
-            done[u] = True
-            for a in arcs[u]:
-                if res[a] <= 0.0:
-                    continue
-                v = head[a]
-                nd = d + (cst[a] + pot[u] - pot[v])
-                if nd < dist[v]:
-                    dist[v], via[v] = nd, a
-                    heapq.heappush(pq, (nd, v))
-        if dist[t] == math.inf:
-            break
-        for v in range(total):
-            if dist[v] < math.inf:
-                pot[v] += dist[v]
-        b, v, path = math.inf, t, [t]
-        while v != s:
-            a = via[v]
-            b = min(b, res[a])
-            v = tail[a]
-            path.append(v)
-        v = t
-        while v != s:
-            a = via[v]
-            res[a] -= b
-            res[a ^ 1] += b
-            v = tail[a]
-        ev.append(f"augment: {fmt(path[::-1])} {rf(b)} {rf(dist[t])}")
-    return ev
-
-
 # ------------------------------------------------------ 161 matching
 
 def ungraph_neighbors(s):
@@ -2313,9 +2250,12 @@ def main():
                             kinds=["init", "push", "height"], want=ev, concurrency=par, rows=rows,
                             source="push_relabel_ref; Goldberg-Tarjan 1988; flow.rs:13-29")
     for label, srcs, tgts in (("157", [0], [7]), ("157 two sources", [0, 1], [6, 7])):
-        net = network(G["fl"], srcs, tgts, cost=True)
-        ev = ssp_ref(net)
-        rows = flow_rows(G["fl"], net)
+        # rmp #234 (user decision 2026-12-15): lpg's ALG-157 is capacity
+        # scaling, so its augmenting paths and, among optima, its rows are
+        # not NetworKit's; the case pins the totals of NetworkX's
+        # `max_flow_min_cost` (lpg's `total` event) instead. Capacities,
+        # conservation, maximality and the absence of a negative residual
+        # cycle are checked by `tests_flow.rs`.
         D = nx.DiGraph()
         for a, b, c, k in FL8:
             if a == b or c <= 0:
@@ -2330,13 +2270,12 @@ def main():
         for x in tgts:
             D.add_edge(x, "t", capacity=1e9, weight=0)
         fd = nx.max_flow_min_cost(D, "s", "t")
-        want_cost = nx.cost_of_flow(D, fd)
-        got_cost = sum(net["res"][2 * e + 1] * net["cost"][2 * e] for e in range(net["m"]) if net["res"][2 * e + 1] > 0.0)
-        assert abs(want_cost - got_cost) < 1e-9, (want_cost, got_cost)
+        want_flow = float(sum(fd["s"].values()))
+        want_cost = float(nx.cost_of_flow(D, fd))
         cases[label] = case("fl", "gds.maxFlow.minCost.stream", {"sourceNodes": [N(x) for x in srcs], "targetNodes": [N(x) for x in tgts],
                                                                   "capacityProperty": "capacity", "costProperty": "cost"},
-                            kinds=["potential", "augment"], want=ev, rows=rows,
-                            source="NetworKit flow/SuccessiveShortestPath.cpp run, dijkstraOnResidualGraph")
+                            kinds=["total"], want=[f"total: {rf(want_flow)} {rf(want_cost)}"],
+                            source="NetworkX max_flow_min_cost totals (rmp #234)")
     # 161.
     ev, mate = greedy_matching_ref(G["ug"])
     cases["161 greedy"] = case("ug", "gds.maximumMatching.stream", {"greedy": True}, kinds=["graph", "mate"], want=ev,

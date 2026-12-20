@@ -30,6 +30,9 @@ pub(super) fn state(check: Option<super::Check>) -> State {
         graphs: Vec::new(),
         graph_types: Vec::new(),
         args: Vec::new(),
+        spare_args: Vec::new(),
+        once: Vec::new(),
+        sub_values: Vec::new(),
         subs: Vec::new(),
         now: crate::types::temporal::now(),
         session: SessionCtx::new(OWNER),
@@ -40,6 +43,7 @@ pub(super) fn state(check: Option<super::Check>) -> State {
         counters: Counters::default(),
         peak_memory: 0,
         profile: None,
+        algo_phases: Default::default(),
         elements: None,
     }
 }

@@ -22,9 +22,9 @@ use super::prepare::{
 };
 use super::{Converter, check_equivalence, prepare};
 use crate::Parameters;
-use crate::lab::generator::{EDGE_TYPES_NAMED, GenEdge, GenNode, property_graph};
 use crate::ops::bulk::IdType;
 use crate::test_support::env::{MAX_INGEST_SESSIONS, RandomEnv, Suppress};
+use crate::test_support::generator::{EDGE_TYPES_NAMED, GenEdge, GenNode, property_graph};
 use crate::test_support::lpg_test;
 use crate::test_support::random::{Datasets, murmur3};
 use crate::types::Value;
@@ -156,7 +156,7 @@ impl Converter for GenConverter {
 }
 
 /// A generated graph: 1 to 5 independent property graphs side by side
-/// (`lab::generator::property_graph`: every property kind, labels and
+/// (`test_support::generator::property_graph`: every property kind, labels and
 /// types holding `:`, `;` and `\`, self-loops and parallel edges), with
 /// `uid` and `eid` renumbered over the whole graph.
 fn generate(rng: &mut ChaCha8Rng) -> (Vec<GenNode>, Vec<GenEdge>) {
@@ -389,7 +389,15 @@ lpg_test! {
             let one = prepare_with(&dir.join("c1"), &conv, &sources, 1).expect("prepare on 1");
             let eight = prepare_with(&dir.join("c8"), &conv, &sources, 8).expect("prepare on 8");
             assert_eq!(files_of(&one.merged.dir), files_of(&eight.merged.dir));
-            assert_eq!((one.converted, one.merge_reused), (sources.len(), false));
+            // The cache is keyed by content: sources with equal text (two
+            // empty ones, when a small graph leaves a source without lines)
+            // share one converted part, so each distinct key converts once.
+            let distinct = sources
+                .iter()
+                .map(|s| s.key.as_str())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len();
+            assert_eq!((one.converted, one.merge_reused), (distinct, false));
             let tables = conv.tables();
             let count = |kind: fn(&TableKind) -> bool| -> u64 {
                 tables

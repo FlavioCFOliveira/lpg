@@ -163,8 +163,27 @@ pub(crate) fn decode_adj(k: &[u8]) -> Option<Adj> {
 
 /// The adjacency prefix of `node`, of its entries in `dir`, of its
 /// entries in `dir` of type `ty` (TS-06 Expansion).
+/// The first key above every key that starts with `p`
+/// (`Interval::prefix(p).hi`), in `buf` when it fits; `None` when no key
+/// is above them.
+fn prefix_end<'b>(p: &[u8], buf: &'b mut [u8; 32]) -> Option<std::borrow::Cow<'b, [u8]>> {
+    let i = p.iter().rposition(|&b| b < 0xFF)?;
+    if i < buf.len() {
+        buf[..=i].copy_from_slice(&p[..=i]);
+        buf[i] += 1;
+        Some(std::borrow::Cow::Borrowed(&buf[..=i]))
+    } else {
+        crate::tx::conflict::Interval::prefix(p)
+            .hi
+            .map(std::borrow::Cow::Owned)
+    }
+}
+
 fn adj_prefix(node: u64, dir: Option<u8>, ty: Option<u64>) -> Vec<u8> {
-    let mut p = node.to_be_bytes().to_vec();
+    // PERF: one allocation, room for the neighbour `expand_into_chunk`
+    // appends (25 bytes), instead of one growth per part (rmp #221).
+    let mut p = Vec::with_capacity(25);
+    p.extend_from_slice(&node.to_be_bytes());
     if let Some(d) = dir {
         p.push(d);
         if let Some(t) = ty {
@@ -466,12 +485,29 @@ impl Transaction {
     /// committed after the snapshot (module documentation); the errors of
     /// [`Transaction::delete`].
     pub(crate) fn delete_node(&mut self, g: &Graph, id: u64, detach: bool) -> Result<bool> {
+        Ok(self.delete_node_counting(g, id, detach)?.is_some())
+    }
+
+    /// As [`Transaction::delete_node`], returning `None` when the snapshot
+    /// did not see the node, else the number of edges the call deleted
+    /// with it (zero without `detach`), for the statement's counters.
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::delete_node`].
+    pub(crate) fn delete_node_counting(
+        &mut self,
+        g: &Graph,
+        id: u64,
+        detach: bool,
+    ) -> Result<Option<u64>> {
         self.check_active()?;
         self.graph_writer(g)?;
         self.existence(g, id, Mode::X)?;
         let Some((labels, _)) = self.node(g, id)? else {
-            return Ok(false);
+            return Ok(None);
         };
+        let mut detached = 0u64;
         self.schema(g, &labels)?;
         // The node's edges, deleted in chunks of `ADJ_CHUNK` (TS-14
         // Cursors): each chunk's cursor starts after the last key of the
@@ -499,7 +535,9 @@ impl Transaction {
                 return Err(Error::EdgesStillExist);
             }
             for &e in &edges {
-                self.delete_edge(g, e)?;
+                if self.delete_edge(g, e)? {
+                    detached += 1;
+                }
             }
             match resume {
                 Some(r) => from = r,
@@ -523,7 +561,48 @@ impl Transaction {
                 return Err(self.abort_with(Error::Serialization));
             }
         }
-        self.delete(g.nodes, &element_key(id))
+        self.delete(g.nodes, &element_key(id))?;
+        Ok(Some(detached))
+    }
+
+    /// Whether this transaction deleted node (`node` true) or edge `id` of
+    /// `g`: its write set holds a delete stamp for the element's key. A
+    /// statement uses it to tell a referent it deleted (GQLSTATUS 22G11,
+    /// G1002) from an element no graph of it holds.
+    ///
+    /// # Errors
+    ///
+    /// Errors of [`crate::tx::writeset::WriteSet::get`].
+    pub(crate) fn deleted_here(&self, g: &Graph, node: bool, id: u64) -> Result<bool> {
+        let tree = if node { g.nodes } else { g.edges };
+        Ok(matches!(
+            self.writes.get(tree.id(), &element_key(id))?,
+            Some(None)
+        ))
+    }
+
+    /// Whether a graph other than `g` that the snapshot sees holds node
+    /// `id`, with this transaction's writes. Element identifiers are
+    /// engine-wide (one allocator, `ids.element`), so such a node belongs
+    /// to that graph only. Called only when an edge insertion has already
+    /// failed, so the insert path pays nothing for it; it takes no lock,
+    /// because the statement fails either way.
+    ///
+    /// # Errors
+    ///
+    /// Errors of [`Transaction::graph_ids`], [`Transaction::graph`] and
+    /// [`Transaction::get_locked`].
+    fn node_elsewhere(&mut self, g: &Graph, id: u64) -> Result<bool> {
+        for other in self.graph_ids()? {
+            if other == g.id {
+                continue;
+            }
+            let h = self.graph(other)?;
+            if self.get_locked(h.nodes, &element_key(id))?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Creates an edge of type `ty` from `src` to `dst` in `g`, with
@@ -531,8 +610,10 @@ impl Transaction {
     ///
     /// # Errors
     ///
-    /// [`Error::NotFound`] for an endpoint the snapshot does not see;
-    /// [`Error::Serialization`] for an endpoint deleted after the snapshot;
+    /// [`Error::EndpointDeleted`] (G1002) for an endpoint this transaction
+    /// deleted; [`Error::EndpointElsewhere`] (G1003) for an endpoint that
+    /// another graph holds; [`Error::NotFound`] for another endpoint the
+    /// snapshot does not see; [`Error::Serialization`] for an endpoint deleted after the snapshot;
     /// [`Error::InvalidArgument`] for an edge type that is not an
     /// edge-type token; as [`Transaction::create_node`].
     pub(crate) fn create_edge(
@@ -555,7 +636,13 @@ impl Transaction {
         // label or property change of an endpoint fails nothing (TS-15).
         for n in [src, dst] {
             if self.get_locked(g.nodes, &element_key(n))?.is_none() {
-                return Err(Error::NotFound(Missing::EndpointNode));
+                return Err(if self.deleted_here(g, true, n)? {
+                    Error::EndpointDeleted
+                } else if self.node_elsewhere(g, n)? {
+                    Error::EndpointElsewhere
+                } else {
+                    Error::NotFound(Missing::EndpointNode)
+                });
             }
         }
         let id = match self.engine().core().ids.element() {
@@ -811,12 +898,15 @@ impl Transaction {
         limit: usize,
         out: &mut Vec<Adj>,
     ) -> Result<Option<Vec<u8>>> {
-        let range = crate::tx::conflict::Interval::prefix(prefix);
+        // PERF: the range's end on the stack, not the two key vectors of an
+        // `Interval` per call (rmp #221).
+        let mut end = [0u8; 32];
+        let hi = prefix_end(prefix, &mut end);
         let mut bad = false;
         let resume = self.scan_chunk(
             g.adj,
-            from.unwrap_or(&range.lo),
-            range.hi.as_deref(),
+            from.unwrap_or(prefix),
+            hi.as_deref(),
             limit,
             |k, _| {
                 match decode_adj(k) {
@@ -1242,6 +1332,36 @@ fn endpoint_ok(deleted: u64, node: Option<Stamps>) -> bool {
     }
 }
 
+/// Whether garbage collection has removed the entry `key` of `tree`,
+/// deleted at `deleted` (0: live), which is absent (rmp #210): it carried
+/// a delete stamp and its garbage-tree entry is gone. A pass removes the
+/// targets of one chunk of garbage entries per internal batch, in
+/// garbage-key order `(deleted_ts, tree, key)`
+/// ([`crate::storage::btree::garbage_key`], [`crate::tx::gc`]), and
+/// releases the commit latch between batches, so the entries one commit
+/// deleted can go in different batches: a `DETACH DELETE`'s edge records
+/// before their adjacency entries. Between two batches, and after a pass
+/// that stopped between them until the next pass, a delete-stamped entry
+/// lacks its removed counterpart; no snapshot sees either. PostgreSQL's
+/// amcheck likewise fingerprints only the heap tuples its MVCC snapshot
+/// sees and skips dead index items, which VACUUM removes apart from their
+/// heap tuples (R-PG @ `71e406c` `contrib/amcheck/verify_nbtree.c:423-436,
+/// 1474`).
+///
+/// # Errors
+///
+/// Storage errors of the garbage-tree lookup.
+fn collected(store: &Store<'_>, deleted: u64, tree: Tree, key: &[u8]) -> Result<bool> {
+    if deleted == 0 {
+        return Ok(false);
+    }
+    let Some(garbage) = store.trees.garbage() else {
+        return Ok(true);
+    };
+    let gk = crate::storage::btree::garbage_key(deleted, tree.id(), key);
+    Ok(store.get_stamps(garbage, &gk)?.is_none())
+}
+
 /// The cross-tree checks of graph `gid` (see [`Engine::check_graphs`]):
 /// [`graph_is_clean`] decides in two sequential scans whether the graph
 /// has no problem; only if it may have one does [`check_graph_exact`]
@@ -1267,6 +1387,8 @@ fn check_graph(store: &Store<'_>, gid: u64, g: &Graph, p: &mut Problems) -> Resu
 /// checked in the adjacency scan with the entry's stamp, which the
 /// equality makes the edge's; the scan meets each node's entries together,
 /// in node order, so it reads each node once. It holds one entry at a time.
+/// While garbage collection is between two batches ([`collected`]), the
+/// sets differ and the exact pass decides.
 fn graph_is_clean(store: &Store<'_>, g: &Graph) -> Result<bool> {
     let mut clean = true;
     let mut want = Fingerprint::default();
@@ -1321,7 +1443,9 @@ fn graph_is_clean(store: &Store<'_>, g: &Graph) -> Result<bool> {
 
 /// The cross-tree checks of graph `gid`, reporting each problem: one scan
 /// of the edge tree and one of the adjacency tree, each with point
-/// lookups in the other trees, so the check holds one entry at a time.
+/// lookups in the other trees, so the check holds one entry at a time. A
+/// delete-stamped entry whose counterpart garbage collection has removed
+/// ([`collected`]) is no problem.
 fn check_graph_exact(store: &Store<'_>, gid: u64, g: &Graph, p: &mut Problems) -> Result<()> {
     let mut err: Option<Error> = None;
     let (mut a_val, mut n_val) = (Vec::new(), Vec::new());
@@ -1340,6 +1464,7 @@ fn check_graph_exact(store: &Store<'_>, gid: u64, g: &Graph, p: &mut Problems) -
                     edge,
                 };
                 match store.get_stamped(g.adj, &adj_key(a), &mut a_val)? {
+                    None if collected(store, st.deleted, g.adj, &adj_key(a))? => {}
                     None => p.push(format!(
                         "graph {gid}: edge {edge} has no adjacency entry {a:?}"
                     )),
@@ -1372,15 +1497,24 @@ fn check_graph_exact(store: &Store<'_>, gid: u64, g: &Graph, p: &mut Problems) -
         return Err(e);
     }
     let mut e_val = Vec::new();
-    store.scan_prefix_stamped(g.adj, b"", |k, _, _| {
+    store.scan_prefix_stamped(g.adj, b"", |k, _, st| {
         let Some(a) = decode_adj(k) else {
             p.push(format!("graph {gid}: malformed adjacency key {k:?}"));
             return true;
         };
         // The stamps of an entry whose edge matches were compared in the
         // edge scan.
-        match store.get_stamped(g.edges, &element_key(a.edge), &mut e_val) {
-            Ok(found) => {
+        let ek = element_key(a.edge);
+        // `None`: the edge was collected before this entry.
+        let found = store
+            .get_stamped(g.edges, &ek, &mut e_val)
+            .and_then(|found| match found {
+                None if collected(store, st.deleted, g.edges, &ek)? => Ok(None),
+                found => Ok(Some(found)),
+            });
+        match found {
+            Ok(None) => true,
+            Ok(Some(found)) => {
                 let ends = found.and_then(|_| edge_ends(&e_val));
                 let matches = ends.is_some_and(|(src, dst, ty)| {
                     let (at, nbr) = if a.dir == OUT { (src, dst) } else { (dst, src) };

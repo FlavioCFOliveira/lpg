@@ -30,7 +30,7 @@ use super::conflict::Interval;
 use super::{Isolation, Transaction};
 use crate::storage::btree::Tree;
 use crate::storage::btree::node::common_prefix;
-use crate::storage::btree::scan::{LeafScan, SnapshotRule};
+use crate::storage::btree::scan::{LeafScan, ScanBufs, SnapshotRule};
 use crate::storage::error::Result;
 use crate::storage::memory::Reservation;
 use crate::sync::atomic::Ordering;
@@ -42,7 +42,8 @@ pub(crate) enum ScanMode {
     Normal,
     /// A whole-tree read (integrity counts, exports, projections): its
     /// pages go through a ring of the buffer pool (TS-08 Ring,
-    /// [`LeafScan::bulk`]).
+    /// [`LeafScan::bulk_with`]) when the tree is larger than a quarter of the
+    /// pool, else through the pool (rmp #229).
     Bulk,
 }
 
@@ -73,6 +74,12 @@ pub(crate) struct TxCursor<'t> {
     bound: Vec<u8>,
     /// Whether the cursor's read interval is recorded.
     recorded: bool,
+    /// The position of its interval in the transaction's read log, once
+    /// logged (`Transaction::read_log`).
+    logged: Option<usize>,
+    /// The buffers of its leaf scan once the scan has ended, given back
+    /// to the transaction with the cursor's own ([`CursorBufs`]).
+    spare: Option<ScanBufs>,
     /// The bytes held, reserved from the pool and counted in the
     /// transaction's operator bytes.
     charge: Option<Reservation>,
@@ -108,28 +115,60 @@ impl Transaction {
             Ok(w) => w.is_some(),
             Err(e) => return Err(self.abort_with(e)),
         };
+        // PERF: the buffers of an ended cursor of this transaction, so a
+        // cursor allocates nothing once they have grown (rmp #221).
+        let mut b = self.cursor_bufs.pop().unwrap_or_default();
+        let fill = |v: &mut Vec<u8>, from: &[u8]| {
+            v.clear();
+            v.extend_from_slice(from);
+        };
+        fill(&mut b.lo, lo);
+        let hi = hi.map(|h| {
+            fill(&mut b.hi, h);
+            std::mem::take(&mut b.hi)
+        });
+        fill(&mut b.own, lo);
+        for v in [&mut b.key, &mut b.value, &mut b.ck, &mut b.cv, &mut b.bound] {
+            v.clear();
+        }
+        // A bulk read takes a ring only for a tree larger than a quarter
+        // of the pool (rmp #229, `Store::bulk_ring`).
+        let ring = match mode {
+            ScanMode::Bulk if committed => match self.engine().store().bulk_ring(tree) {
+                Ok(r) => r,
+                Err(e) => {
+                    self.cursor_bufs.push(b);
+                    return Err(self.abort_with(e));
+                }
+            },
+            _ => false,
+        };
+        let scan_bufs = std::mem::take(&mut b.scan);
         Ok(TxCursor {
             tree,
-            lo: lo.to_vec(),
-            hi: hi.map(<[u8]>::to_vec),
             scan: committed.then(|| {
-                let scan = LeafScan::new(tree, &lo[..common], lo);
-                match mode {
-                    ScanMode::Normal => scan,
-                    ScanMode::Bulk => scan.bulk(),
+                let scan = LeafScan::with_bufs(tree, &lo[..common], lo, scan_bufs);
+                if ring {
+                    scan.bulk_with(self.bulk_ring.take())
+                } else {
+                    scan
                 }
             }),
-            rule: SnapshotRule::new(self.snapshot, hi),
+            rule: SnapshotRule::new(self.snapshot, hi.as_deref()),
+            lo: b.lo,
+            hi,
             peek: false,
-            ck: Vec::new(),
-            cv: Vec::new(),
+            ck: b.ck,
+            cv: b.cv,
             own,
-            own_pos: (tree.id(), lo.to_vec()),
+            own_pos: (tree.id(), b.own),
             own_inclusive: true,
-            key: Vec::new(),
-            value: Vec::new(),
-            bound: Vec::new(),
+            key: b.key,
+            value: b.value,
+            bound: b.bound,
             recorded: false,
+            logged: None,
+            spare: None,
             charge: None,
             held: 0,
             registrations: 0,
@@ -138,6 +177,48 @@ impl Transaction {
         })
     }
 }
+
+/// The heap buffers of a transaction cursor and of its leaf scan, which an
+/// ended cursor gives back to its transaction for the next one (rmp #221).
+#[derive(Default)]
+pub(crate) struct CursorBufs {
+    lo: Vec<u8>,
+    hi: Vec<u8>,
+    own: Vec<u8>,
+    key: Vec<u8>,
+    value: Vec<u8>,
+    ck: Vec<u8>,
+    cv: Vec<u8>,
+    bound: Vec<u8>,
+    scan: ScanBufs,
+}
+
+impl CursorBufs {
+    fn heap_bytes(&self) -> usize {
+        [
+            &self.lo,
+            &self.hi,
+            &self.own,
+            &self.key,
+            &self.value,
+            &self.ck,
+            &self.cv,
+            &self.bound,
+        ]
+        .iter()
+        .map(|v| v.capacity())
+        .sum::<usize>()
+            + self.scan.heap_bytes()
+    }
+}
+
+/// Sets of cursor buffers a transaction keeps, at most: the cursors of one
+/// statement's operators that are open at once.
+const KEPT_BUFS: usize = 8;
+
+/// The largest set of cursor buffers a transaction keeps: a cursor that
+/// read long values or a whole large leaf frees its buffers.
+const KEPT_BYTES: usize = 64 << 10;
 
 impl TxCursor<'_> {
     /// The next entry, as `(key, value)`, or `None` when the range is done.
@@ -183,8 +264,12 @@ impl TxCursor<'_> {
             };
             let own_first = match (self.peek, &own) {
                 (false, None) => {
-                    let hi = self.hi.clone();
-                    self.record(hi.as_deref())?;
+                    // PERF: the bound is lent to `record`, which does not
+                    // read `self.hi`, not cloned per cursor (rmp #221).
+                    let hi = self.hi.take();
+                    let r = self.record(hi.as_deref());
+                    self.hi = hi;
+                    r?;
                     return Ok(false);
                 }
                 (false, Some(_)) => true,
@@ -263,8 +348,11 @@ impl TxCursor<'_> {
                 return Err(tx.fail(e));
             }
         };
-        if end {
-            self.scan = None;
+        if end && let Some(mut s) = self.scan.take() {
+            if let Some(r) = s.take_ring() {
+                self.tx.bulk_ring = Some(r);
+            }
+            self.spare = Some(s.into_bufs());
         }
         self.peek = out;
         self.charge()
@@ -274,6 +362,21 @@ impl TxCursor<'_> {
     /// a new interval, then by raising its upper bound.
     fn record(&mut self, hi: Option<&[u8]>) -> Result<()> {
         let tx = &mut *self.tx;
+        if let Some(log) = &mut tx.read_log {
+            match self.logged {
+                Some(i) => log[i].1.hi = hi.map(<[u8]>::to_vec),
+                None => {
+                    self.logged = Some(log.len());
+                    log.push((
+                        self.tree,
+                        Interval {
+                            lo: self.lo.clone(),
+                            hi: hi.map(<[u8]>::to_vec),
+                        },
+                    ));
+                }
+            }
+        }
         if tx.isolation != Isolation::Serializable {
             return Ok(());
         }
@@ -348,6 +451,10 @@ impl TxCursor<'_> {
         if let Some(mut s) = self.scan.take() {
             s.release(&self.tx.engine.store());
             self.registrations += s.registrations();
+            if let Some(r) = s.take_ring() {
+                self.tx.bulk_ring = Some(r);
+            }
+            self.spare = Some(s.into_bufs());
         }
     }
 
@@ -383,6 +490,23 @@ impl Drop for TxCursor<'_> {
             self.tx
                 .operator_bytes
                 .fetch_sub(self.held, Ordering::Relaxed);
+        }
+        // The buffers go back to the transaction for its next cursor.
+        if self.tx.cursor_bufs.len() < KEPT_BUFS {
+            let b = CursorBufs {
+                lo: std::mem::take(&mut self.lo),
+                hi: self.hi.take().unwrap_or_default(),
+                own: std::mem::take(&mut self.own_pos.1),
+                key: std::mem::take(&mut self.key),
+                value: std::mem::take(&mut self.value),
+                ck: std::mem::take(&mut self.ck),
+                cv: std::mem::take(&mut self.cv),
+                bound: std::mem::take(&mut self.bound),
+                scan: self.spare.take().unwrap_or_default(),
+            };
+            if b.heap_bytes() <= KEPT_BYTES {
+                self.tx.cursor_bufs.push(b);
+            }
         }
     }
 }

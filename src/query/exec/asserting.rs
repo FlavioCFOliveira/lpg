@@ -45,7 +45,7 @@ struct Run {
     /// The hash of the argument row at the first call.
     argument: u64,
     /// The write counters at the first call.
-    writes: [u64; 4],
+    writes: [u64; 8],
     digest: Digest,
     /// Whether the run reached `None` without an error.
     complete: bool,
@@ -75,6 +75,8 @@ fn name(op: &Op) -> &'static str {
         Op::LabelScan { .. } => "LabelScan",
         Op::IndexSeek { .. } => "IndexSeek",
         Op::Expand { .. } => "Expand",
+        Op::Repeat(_) => "Repeat",
+        Op::Select { .. } => "Select",
         Op::Filter(_) => "Filter",
         Op::Apply { .. } => "Apply",
         Op::Project(_) => "Project",
@@ -87,6 +89,7 @@ fn name(op: &Op) -> &'static str {
         Op::Insert { .. } => "Insert",
         Op::Set { .. } => "Set",
         Op::Remove { .. } => "Remove",
+        Op::Delete { .. } => "Delete",
         Op::Catalog(_) => "Catalog",
         Op::ProcedureCall { .. } => "ProcedureCall",
         Op::Produce(_) => "Produce",
@@ -100,16 +103,21 @@ fn pure(n: &Node) -> bool {
         Op::Insert { .. }
             | Op::Set { .. }
             | Op::Remove { .. }
+            | Op::Delete { .. }
             | Op::Catalog(_)
             | Op::ProcedureCall { .. }
     ) && n.children.iter().all(pure)
 }
 
-fn writes(c: &Counters) -> [u64; 4] {
+fn writes(c: &Counters) -> [u64; 8] {
     [
         c.nodes_created,
+        c.nodes_deleted,
         c.edges_created,
+        c.edges_deleted,
         c.properties_set,
+        c.labels_added,
+        c.labels_removed,
         c.catalog_updates,
     ]
 }

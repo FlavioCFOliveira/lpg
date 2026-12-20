@@ -1,15 +1,30 @@
 /*
- * LDBC SNB Interactive v1 interactive-short-2 (IS2: Recent messages of a person) in lpg GQL (rmp #110).
+ * LDBC SNB Interactive v1 interactive-short-2 (IS2: Recent messages of a person) in lpg GQL (rmp #110, #206).
  * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
  * cypher/queries/interactive-short-2.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
  * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
- * STATUS: not-expressible
- * Not expressible in lpg's supported GQL:
- * * the `ORDER BY messageCreationDate DESC, messageId ASC LIMIT 10` inside
- *   the query, before the second MATCH, sorts on property values, which an
- *   ORDER BY statement takes only as variables (complex sort keys, GQ14; LET,
- *   GQ09, or NEXT, GQ20, would name them); `LIMIT` itself is supported (GQ13,
- *   rmp #164);
- * * `-[:REPLY_OF*0..]->`: an unbounded quantified edge, G036 with G061, is not
- *   supported, and the chain of replies has no bound.
+ * STATUS: translated
+ * The source's `WITH message, message.id AS messageId, …  ORDER BY …
+ * LIMIT 10` before its second MATCH is a `RETURN` of the same three columns
+ * with the same sort and limit, then NEXT (GQ20, rmp #203), which hands the
+ * ten rows on; `message` stays a node, so the next MATCH starts from it.
+ * `-[:REPLY_OF*0..]->` is `-[:REPLY_OF]->{0,}` (G036, G061, rmp #199): a
+ * post is its own original post; a comment reaches its post once (one
+ * REPLY_OF edge per comment). The source's unlabelled `message` and
+ * `person` are the only nodes HAS_CREATOR joins (`Message`, `Person`).
+ * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
+ * written `-[:T]->` with its endpoints swapped; `-[:KNOWS]-` is
+ * `-[:KNOWS]->` over the reciprocal KNOWS edges of the converter (one edge
+ * per friendship and direction); `toInteger(x.id)` is `x.id` (ids are INT64,
+ * `--id-type=INTEGER`); sort keys are result columns (GQ14).
  */
+MATCH (message:Message)-[:HAS_CREATOR]->(:Person {id: $personId})
+RETURN message, message.id AS messageId, message.creationDate AS messageCreationDate
+ORDER BY messageCreationDate DESC, messageId ASC
+LIMIT 10
+NEXT
+MATCH (message)-[:REPLY_OF]->{0,}(post:Post), (post)-[:HAS_CREATOR]->(person:Person)
+RETURN messageId, COALESCE(message.imageFile, message.content) AS messageContent,
+       messageCreationDate, post.id AS postId, person.id AS personId,
+       person.firstName AS personFirstName, person.lastName AS personLastName
+ORDER BY messageCreationDate DESC, messageId ASC

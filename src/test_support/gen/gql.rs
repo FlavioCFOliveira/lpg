@@ -142,6 +142,31 @@ pub(crate) enum Effect {
         uid: i64,
         key: String,
     },
+    /// Label `new` is added to every node with `label` and `uid`.
+    SetLabel {
+        label: String,
+        uid: i64,
+        new: String,
+    },
+    /// Label `old` is removed from every node with `label` and `uid`.
+    RemoveLabel {
+        label: String,
+        uid: i64,
+        old: String,
+    },
+    /// Every node with `label` and `uid` is deleted, with its edges if
+    /// `detach`. Without `detach`, a node that has an edge makes the
+    /// statement fail with [`EDGES_STILL_EXIST`] and change nothing: the
+    /// model decides, since the generator does not know the edges
+    /// (`GraphModel::refusal`).
+    DeleteNode {
+        label: String,
+        uid: i64,
+        detach: bool,
+    },
+    /// Every edge of type `ty` from a node with `label` and `uid` is
+    /// deleted; its endpoints stay.
+    DeleteEdges { label: String, uid: i64, ty: String },
     /// Graph `name` of the current schema is created, of any type.
     CreateGraph { name: String },
     /// Graph `name` of the current schema is dropped.
@@ -163,18 +188,22 @@ impl Effect {
             Effect::InsertEdge { .. } => "insert edge",
             Effect::SetProperty { .. } => "set property",
             Effect::RemoveProperty { .. } => "remove property",
+            Effect::SetLabel { .. } => "set label",
+            Effect::RemoveLabel { .. } => "remove label",
+            Effect::DeleteNode { detach: false, .. } => "delete node",
+            Effect::DeleteNode { detach: true, .. } => "detach delete node",
+            Effect::DeleteEdges { .. } => "delete edges",
             Effect::CreateGraph { .. } => "create graph",
             Effect::DropGraph { .. } => "drop graph",
             Effect::Error { code: UNDEFINED } => "error: undefined variable",
             Effect::Error { code: BAD_DATE } => "error: invalid date literal",
-            Effect::Error { code: UNSUPPORTED } => "error: unsupported DELETE",
             Effect::Error { .. } => "error: duplicate column",
         }
     }
 }
 
 /// Every variant [`Effect::variant`] reports.
-pub(crate) const VARIANTS: [&str; 14] = [
+pub(crate) const VARIANTS: [&str; 18] = [
     "read: count nodes",
     "read: count edges",
     "read: property",
@@ -183,11 +212,15 @@ pub(crate) const VARIANTS: [&str; 14] = [
     "insert edge",
     "set property",
     "remove property",
+    "set label",
+    "remove label",
+    "delete node",
+    "detach delete node",
+    "delete edges",
     "create graph",
     "drop graph",
     "error: undefined variable",
     "error: invalid date literal",
-    "error: unsupported DELETE",
     "error: duplicate column",
 ];
 
@@ -197,9 +230,12 @@ pub(crate) const UNDEFINED: &str = "42002";
 /// 22007, a date literal that is not a date (`src/query/binder/expr.rs`,
 /// `temporal_literal`).
 pub(crate) const BAD_DATE: &str = "22007";
-/// 42001, a feature outside the supported set: DELETE (GD03, GD04;
-/// `src/query/binder/statements.rs`, `unsupported`).
-pub(crate) const UNSUPPORTED: &str = "42001";
+/// 22G05, a temporal component the value's type has not
+/// (`src/query/functions.rs`, `component`).
+pub(crate) const NO_COMPONENT: &str = "22G05";
+/// G1001, edges still exist: a `DELETE` without `DETACH` of a node that
+/// has an edge (`src/storage/graph.rs`, `delete_node`).
+pub(crate) const EDGES_STILL_EXIST: &str = "G1001";
 /// 42000, a result with two columns of one name
 /// (`src/query/binder/statements.rs`, `rule`).
 pub(crate) const DUPLICATE_COLUMN: &str = "42000";
@@ -301,38 +337,70 @@ fn match_node(rng: &mut ChaCha8Rng, s: &GqlSchema, p: &mut Params) -> (String, S
 /// removes it, as if each statement ran.
 pub(crate) fn statement(rng: &mut ChaCha8Rng, s: &mut GqlSchema) -> Statement {
     let mut p = Params(Parameters::new());
-    let (text, effect) = match rng.random_range(0..15) {
+    let (text, effect) = match rng.random_range(0..17) {
         0 => {
             let label = pick(rng, &s.labels).clone();
-            (
-                format!("MATCH (n:{}) RETURN count(n) AS c", quote(&label)),
-                Effect::Read(Read::CountNodes { label }),
-            )
+            let l = quote(&label);
+            let count = format!("MATCH (n:{l}) RETURN count(n) AS c");
+            // The count, or the same count through a value query
+            // expression (GQ18, rmp #198), the cardinality of the collected
+            // nodes (GF10, GF12, rmp #202; a node is never NULL), or a
+            // count after `NEXT` (GQ20, rmp #203).
+            let text = match rng.random_range(0..4) {
+                0 => count,
+                1 => format!("RETURN VALUE {{ {count} }} AS c"),
+                2 => format!("MATCH (n:{l}) RETURN CARDINALITY(COLLECT_LIST(n)) AS c"),
+                _ => format!("MATCH (n:{l}) RETURN n NEXT RETURN count(n) AS c"),
+            };
+            (text, Effect::Read(Read::CountNodes { label }))
         }
         1 => {
             let ty = pick(rng, &s.edge_types).clone();
-            (
-                format!("MATCH ()-[e:{}]->() RETURN count(e) AS c", quote(&ty)),
-                Effect::Read(Read::CountEdges { ty }),
-            )
+            let t = quote(&ty);
+            // The count of the edges of a type, directly or through the
+            // path pattern forms that match each edge once (rmp #199–#201):
+            // an edge pointing left (G043), a path variable (G004), a
+            // quantified edge or path of one iteration (G036, G035, G038,
+            // G060), `ALL` (G015), and `ALL SHORTEST` over one iteration
+            // (G017), whose search keeps every edge between two nodes and
+            // finds a self-loop as a closed path of one iteration.
+            let text = match rng.random_range(0..7) {
+                0 => format!("MATCH ()-[e:{t}]->() RETURN count(e) AS c"),
+                1 => format!("MATCH ()<-[e:{t}]-() RETURN count(e) AS c"),
+                2 => format!("MATCH p = ()-[:{t}]->() RETURN count(p) AS c"),
+                3 => format!("MATCH ()-[e:{t}]->{{1}}() RETURN count(e) AS c"),
+                4 => format!("MATCH (()-[:{t}]->()){{1,1}} RETURN count(*) AS c"),
+                5 => format!("MATCH ALL ()-[e:{t}]->() RETURN count(e) AS c"),
+                _ => format!("MATCH ALL SHORTEST ()-[:{t}]->{{1,1}}() RETURN count(*) AS c"),
+            };
+            (text, Effect::Read(Read::CountEdges { ty }))
         }
         2 => {
             let (m, label, uid) = match_node(rng, s, &mut p);
             let key = pick(rng, &s.keys).clone();
-            (
-                format!("{m} RETURN n.{} AS v", quote(&key)),
-                Effect::Read(Read::Property { label, uid, key }),
-            )
+            // Directly, or through a `LET` variable (GQ09, rmp #204).
+            let text = if rng.random_bool(0.5) {
+                format!("{m} RETURN n.{} AS v", quote(&key))
+            } else {
+                format!("{m} LET v = n.{} RETURN v", quote(&key))
+            };
+            (text, Effect::Read(Read::Property { label, uid, key }))
         }
         3 => {
             let label = pick(rng, &s.labels).clone();
-            (
+            // Sorted after `RETURN`, or after `NEXT YIELD` (GQ20, rmp #203).
+            let text = if rng.random_bool(0.5) {
                 format!(
                     "MATCH (n:{}) RETURN n.uid AS uid ORDER BY uid",
                     quote(&label)
-                ),
-                Effect::Read(Read::Uids { label }),
-            )
+                )
+            } else {
+                format!(
+                    "MATCH (n:{}) RETURN n.uid AS u NEXT YIELD u AS uid RETURN uid ORDER BY uid",
+                    quote(&label)
+                )
+            };
+            (text, Effect::Read(Read::Uids { label }))
         }
         4 => {
             let nodes: Vec<NewNode> = (0..rng.random_range(1..=3))
@@ -392,14 +460,62 @@ pub(crate) fn statement(rng: &mut ChaCha8Rng, s: &mut GqlSchema) -> Statement {
                 Effect::RemoveProperty { label, uid, key },
             )
         }
-        8 | 9 => {
-            // lpg's binder refuses every DELETE (feature GD04 or GD03 is
-            // outside the supported set, `src/query/binder/statements.rs`).
-            let (m, _, _) = match_node(rng, s, &mut p);
-            let detach = if rng.random_bool(0.5) { "DETACH " } else { "" };
+        8 => {
+            let (m, label, uid) = match_node(rng, s, &mut p);
+            // NODETACH is the default; both spellings are drawn.
+            let (detach, word) = match rng.random_range(0..3) {
+                0 => (true, "DETACH "),
+                1 => (false, "NODETACH "),
+                _ => (false, ""),
+            };
+            // The matched node, or the same node as the one row of a
+            // correlated value query expression (GD03, rmp #198), once per
+            // matched node: several nodes may share a label and a `uid`, and
+            // an uncorrelated subquery returning two rows fails with 22000.
+            let text = if rng.random_bool(0.5) {
+                format!("{m} {word}DELETE n")
+            } else {
+                format!("{m} {word}DELETE VALUE {{ RETURN n }}")
+            };
+            (text, Effect::DeleteNode { label, uid, detach })
+        }
+        9 => {
+            let label = pick(rng, &s.labels).clone();
+            let ty = pick(rng, &s.edge_types).clone();
+            let uid = s.some_uid(rng);
+            // `WHERE`, or a `FILTER` statement (GQ08, rmp #204).
+            let cond = if rng.random_bool(0.5) {
+                "WHERE"
+            } else {
+                "FILTER"
+            };
             (
-                format!("{m} {detach}DELETE n"),
-                Effect::Error { code: UNSUPPORTED },
+                format!(
+                    "MATCH (n:{})-[e:{}]->() {cond} n.uid = {} DELETE e",
+                    quote(&label),
+                    quote(&ty),
+                    p.add(Value::Int(uid))
+                ),
+                Effect::DeleteEdges { label, uid, ty },
+            )
+        }
+        15 => {
+            let (m, label, uid) = match_node(rng, s, &mut p);
+            let new = pick(rng, &s.labels).clone();
+            // Both spellings of `isOrColon`.
+            let sep = if rng.random_bool(0.5) { ":" } else { " IS " };
+            (
+                format!("{m} SET n{sep}{}", quote(&new)),
+                Effect::SetLabel { label, uid, new },
+            )
+        }
+        16 => {
+            let (m, label, uid) = match_node(rng, s, &mut p);
+            let old = pick(rng, &s.labels).clone();
+            let sep = if rng.random_bool(0.5) { ":" } else { " IS " };
+            (
+                format!("{m} REMOVE n{sep}{}", quote(&old)),
+                Effect::RemoveLabel { label, uid, old },
             )
         }
         10 | 11 if !s.graphs.is_empty() && rng.random_bool(0.5) => {
@@ -424,6 +540,30 @@ pub(crate) fn statement(rng: &mut ChaCha8Rng, s: &mut GqlSchema) -> Statement {
             (
                 format!("MATCH (n:{}) RETURN m AS v", quote(&label)),
                 Effect::Error { code: UNDEFINED },
+            )
+        }
+        13 if rng.random_bool(0.5) => {
+            // A component a date has not (rmp #205), of a date built from
+            // epoch milliseconds or written as a literal.
+            let date = if rng.random_bool(0.5) {
+                format!(
+                    "DATE({{epochMillis: {}}})",
+                    p.add(Value::Int(
+                        rng.random_range(-10_000_000_000_000..10_000_000_000_000)
+                    ))
+                )
+            } else {
+                "DATE '2026-02-28'".to_string()
+            };
+            // Delimited: MINUTE and SECOND are reserved words, and the
+            // parser takes only an identifier after a dot.
+            let part = ["hour", "minute", "second", "epochMillis", "timezone"];
+            (
+                format!(
+                    "RETURN ({date}).`{}` AS v",
+                    part[rng.random_range(0..part.len())]
+                ),
+                Effect::Error { code: NO_COMPONENT },
             )
         }
         13 => {

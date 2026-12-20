@@ -265,7 +265,7 @@ impl Fixture {
         .await
         .expect("create");
         let s = db.session(super::OWNER, None, None).await.expect("session");
-        let ids = crate::lab::generator::load_oracle(&s, &fixture_dir(name)).await;
+        let ids = crate::test_support::generator::load_oracle(&s, &fixture_dir(name)).await;
         let uids = ids
             .iter()
             .enumerate()

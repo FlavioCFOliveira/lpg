@@ -613,11 +613,188 @@ pub(crate) fn greedy_colors(s: &Simple, order: &[usize]) -> Vec<usize> {
     colors
 }
 
-/// The node order of NetworkX strategy `name` (module documentation).
-pub(crate) fn strategy_order(s: &Simple, name: &str, seed: u64) -> Option<Vec<usize>> {
+/// The rows `independent_set` reads in each of its passes: the simple
+/// graph's, or an in-memory copy compacted to the remaining nodes after
+/// each pass ([`Compact`]; rmp #235).
+trait RestRows {
+    /// The neighbours of `v` (among the remaining ones, or all of them).
+    fn row(&self, v: usize) -> impl Iterator<Item = usize> + '_;
+    /// Drops from the rows of `remaining` (ascending) every neighbour no
+    /// longer in the rest; the on-disk rows stay as they are.
+    fn compact(&mut self, in_rest: &[bool], remaining: &[usize]);
+}
+
+impl RestRows for &Simple {
+    fn row(&self, v: usize) -> impl Iterator<Item = usize> + '_ {
+        self.of(v).iter()
+    }
+
+    fn compact(&mut self, _: &[bool], _: &[usize]) {}
+}
+
+/// The simple graph's rows in memory, node `v`'s neighbours at
+/// `adj[beg[v]..end[v]]`, laid out by ascending node; compacting keeps
+/// the remaining nodes' rows in that order, in place (rmp #235).
+pub(crate) struct Compact {
+    beg: Vec<usize>,
+    end: Vec<usize>,
+    adj: Vec<u32>,
+}
+
+impl Compact {
+    /// The bytes of the copy of `s`, `None` past `u32` node indexes.
+    pub(crate) fn bytes(s: &Simple) -> Option<usize> {
+        u32::try_from(s.len()).ok()?;
+        (2 * s.len())
+            .checked_mul(size_of::<usize>())?
+            .checked_add(s.entries().checked_mul(size_of::<u32>())?)
+    }
+
+    /// The copy of `s`, read once; `tick` per node.
+    ///
+    /// # Errors
+    ///
+    /// `tick`'s error.
+    pub(crate) fn build(
+        s: &Simple,
+        tick: &mut dyn FnMut() -> Result<(), Error>,
+    ) -> Result<Compact, Error> {
+        let n = s.len();
+        let mut c = Compact {
+            beg: Vec::with_capacity(n),
+            end: Vec::with_capacity(n),
+            adj: Vec::with_capacity(s.entries()),
+        };
+        for v in 0..n {
+            tick()?;
+            c.beg.push(c.adj.len());
+            // The indexes are below `n`, which fits `u32` ([`Self::bytes`]).
+            c.adj.extend(s.of(v).iter().map(|w| w as u32));
+            c.end.push(c.adj.len());
+        }
+        Ok(c)
+    }
+}
+
+impl RestRows for Compact {
+    fn row(&self, v: usize) -> impl Iterator<Item = usize> + '_ {
+        self.adj[self.beg[v]..self.end[v]]
+            .iter()
+            .map(|w| *w as usize)
+    }
+
+    fn compact(&mut self, in_rest: &[bool], remaining: &[usize]) {
+        // Rows are written at or before where they are read: `remaining`
+        // ascends and the rows are laid out by ascending node.
+        let mut out = 0;
+        for &v in remaining {
+            let start = out;
+            for i in self.beg[v]..self.end[v] {
+                let w = self.adj[i];
+                if in_rest[w as usize] {
+                    self.adj[out] = w;
+                    out += 1;
+                }
+            }
+            self.beg[v] = start;
+            self.end[v] = out;
+        }
+    }
+}
+
+/// NetworkX's `strategy_independent_set` over `rows` (module
+/// documentation; `greedy_coloring.py:106-143` @ `a4dde6c`): maximal
+/// independent sets of the remaining nodes, each time the node of fewest
+/// neighbours among the nodes still selectable (`left`), the smaller index
+/// first. The counts are kept up to date as nodes leave `left` and the
+/// queue is ordered by (count, index), so a selection costs O(log n)
+/// instead of a scan of `left` with a row read per node (rmp #231). The
+/// simple graph is symmetric (the entry runs `UNDIRECTED`), so a node
+/// leaving lowers the count of each of its neighbours. Every test reads
+/// only the remaining nodes (`left` and `in_rest` are false for the
+/// others), so rows compacted to them give the same order (rmp #235).
+fn independent_set_order<R: RestRows>(
+    rows: &mut R,
+    degree: impl Fn(usize) -> usize,
+    n: usize,
+    tick: &mut dyn FnMut() -> Result<(), Error>,
+) -> Result<Vec<usize>, Error> {
+    let mut rest_deg: Vec<usize> = (0..n).map(degree).collect();
+    let mut in_rest = vec![true; n];
+    let mut remaining: Vec<usize> = (0..n).collect();
+    let mut left = vec![false; n];
+    let mut count = vec![0usize; n];
+    let mut queue: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut out = Vec::with_capacity(n);
+    let mut set = Vec::new();
+    while !remaining.is_empty() {
+        for &v in &remaining {
+            left[v] = true;
+            count[v] = rest_deg[v];
+            queue.insert((count[v], v));
+        }
+        while let Some((_, v)) = queue.pop_first() {
+            tick()?;
+            set.push(v);
+            left[v] = false;
+            // Every neighbour of `v` still in `left` leaves it; each
+            // lowers its own neighbours' counts (`v`'s neighbours, which
+            // all leave, included: harmless).
+            for w in rows.row(v) {
+                if !left[w] {
+                    continue;
+                }
+                left[w] = false;
+                queue.remove(&(count[w], w));
+                for y in rows.row(w) {
+                    tick()?;
+                    if left[y] {
+                        queue.remove(&(count[y], y));
+                        count[y] -= 1;
+                        queue.insert((count[y], y));
+                    }
+                }
+            }
+        }
+        set.sort_unstable();
+        for &v in &set {
+            in_rest[v] = false;
+        }
+        for &v in &set {
+            for w in rows.row(v) {
+                tick()?;
+                if in_rest[w] {
+                    rest_deg[w] -= 1;
+                }
+            }
+        }
+        remaining.retain(|v| in_rest[*v]);
+        rows.compact(&in_rest, &remaining);
+        out.append(&mut set);
+    }
+    Ok(out)
+}
+
+/// The node order of NetworkX strategy `name` (module documentation);
+/// `Ok(None)` for an unknown name. `tick` is the statement's amortised
+/// status check, called by `independent_set` and
+/// `saturation_largest_first` per selection and per adjacency entry they
+/// read, so a time limit stops them (rmp #223). `independent_set` reads
+/// the rows of `compact` when given (rmp #235), else those of `s`.
+///
+/// # Errors
+///
+/// `tick`'s error (25N14).
+pub(crate) fn strategy_order(
+    s: &Simple,
+    compact: Option<Compact>,
+    name: &str,
+    seed: u64,
+    tick: &mut dyn FnMut() -> Result<(), Error>,
+) -> Result<Option<Vec<usize>>, Error> {
     let n = s.len();
     let degree = |v: usize| s.of(v).len();
-    Some(match name {
+    Ok(Some(match name {
         "largest_first" => {
             let mut o: Vec<usize> = (0..n).collect();
             o.sort_by_key(|v| (std::cmp::Reverse(degree(*v)), *v));
@@ -663,35 +840,13 @@ pub(crate) fn strategy_order(s: &Simple, name: &str, seed: u64) -> Option<Vec<us
             }
             out.into()
         }
-        "independent_set" => {
-            let mut remaining: BTreeSet<usize> = (0..n).collect();
-            let mut out = Vec::with_capacity(n);
-            while !remaining.is_empty() {
-                // A maximal independent set of the remaining nodes, each
-                // time the node of fewest remaining neighbours.
-                let mut left = remaining.clone();
-                let mut set = Vec::new();
-                while !left.is_empty() {
-                    let v = *left
-                        .iter()
-                        .min_by_key(|v| {
-                            (s.of(**v).iter().filter(|w| left.contains(w)).count(), **v)
-                        })
-                        .expect("a node");
-                    set.push(v);
-                    left.remove(&v);
-                    for w in s.of(v) {
-                        left.remove(&w);
-                    }
-                }
-                set.sort_unstable();
-                for v in &set {
-                    remaining.remove(v);
-                }
-                out.extend(set);
+        "independent_set" => match compact {
+            Some(mut c) => independent_set_order(&mut c, degree, n, tick)?,
+            None => {
+                let mut rows = s;
+                independent_set_order(&mut rows, degree, n, tick)?
             }
-            out
-        }
+        },
         "connected_sequential_bfs" | "connected_sequential" | "connected_sequential_dfs" => {
             let dfs = name == "connected_sequential_dfs";
             let mut seen = vec![false; n];
@@ -737,38 +892,74 @@ pub(crate) fn strategy_order(s: &Simple, name: &str, seed: u64) -> Option<Vec<us
             out
         }
         "saturation_largest_first" | "DSATUR" => {
+            // NetworkX's `strategy_saturation_largest_first` (module
+            // documentation; `greedy_coloring.py:204-248` @ `a4dde6c`): the
+            // uncoloured node of the largest (saturation, degree), the
+            // smaller index first. The uncoloured nodes are kept in a
+            // queue ordered by that key, updated when a neighbour's colour
+            // raises a saturation, and the degrees are read once, as
+            // petgraph's DSatur ([`dsatur_coloring`]) keeps its keys: a
+            // selection costs O(log n) instead of a scan of all nodes
+            // reading two rows each (rmp #231).
             const NONE: usize = usize::MAX;
+            let deg: Vec<usize> = (0..n).map(degree).collect();
             let mut colors = vec![NONE; n];
+            // The colours of each uncoloured node's coloured neighbours.
             let mut distinct: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+            let mut queue: BTreeSet<(usize, usize, std::cmp::Reverse<usize>)> =
+                (0..n).map(|v| (0, deg[v], std::cmp::Reverse(v))).collect();
             let mut out = Vec::with_capacity(n);
-            for _ in 0..n {
-                // The uncoloured node of the largest (saturation, degree),
-                // the first one.
-                let mut best: Option<usize> = None;
-                for v in 0..n {
-                    if colors[v] != NONE {
-                        continue;
-                    }
-                    let key = (distinct[v].len(), degree(v));
-                    if best.is_none_or(|b| key > (distinct[b].len(), degree(b))) {
-                        best = Some(v);
-                    }
-                }
-                let v = best.expect("a node");
+            while let Some((_, _, std::cmp::Reverse(v))) = queue.pop_last() {
+                tick()?;
+                // The smallest colour no coloured neighbour has.
                 let mut c = 0;
-                while s.of(v).iter().any(|w| colors[w] == c) {
+                for x in &distinct[v] {
+                    if *x != c {
+                        break;
+                    }
                     c += 1;
                 }
                 colors[v] = c;
+                distinct[v] = BTreeSet::new();
                 out.push(v);
                 for w in s.of(v) {
-                    distinct[w].insert(c);
+                    tick()?;
+                    if colors[w] != NONE {
+                        continue;
+                    }
+                    let before = distinct[w].len();
+                    if distinct[w].insert(c) {
+                        queue.remove(&(before, deg[w], std::cmp::Reverse(w)));
+                        queue.insert((before + 1, deg[w], std::cmp::Reverse(w)));
+                    }
                 }
             }
             out
         }
-        _ => return None,
-    })
+        _ => return Ok(None),
+    }))
+}
+
+/// Test switch: `independent_set` reads the simple graph's rows as if the
+/// in-memory copy were refused (rmp #235). Process-wide: the statement
+/// runs on its own thread.
+#[cfg(test)]
+pub(crate) static DISK_ROWS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Test probe: how the last `independent_set` call read its rows: 0 not
+/// recorded, 1 from the simple graph, 2 in memory.
+#[cfg(test)]
+pub(crate) static ROWS_IN_MEMORY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(test)]
+fn disk_rows_forced() -> bool {
+    DISK_ROWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(test))]
+fn disk_rows_forced() -> bool {
+    false
 }
 
 fn run_greedy_coloring(r: &mut Run<'_, '_>) -> Result<Output, Error> {
@@ -820,7 +1011,28 @@ fn greedy_coloring<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
         r.mem
             .grow(n * size_of::<std::collections::BTreeSet<usize>>() + s.entries() * 64)?;
     }
-    let order = strategy_order(&s, &strategy, r.cfg.seed())
+    // `independent_set` reads its rows once per pass: from a copy in
+    // memory, compacted after each pass, when the reservation is granted;
+    // from the simple graph otherwise (rmp #235).
+    let mut compact = None;
+    if strategy == "independent_set"
+        && !disk_rows_forced()
+        && let Some(bytes) = Compact::bytes(&s)
+        && r.mem.fits(bytes)
+    {
+        r.mem.grow(bytes)?;
+        let st = &mut *r.mem.st;
+        compact = Some(Compact::build(&s, &mut || st.tick())?);
+    }
+    #[cfg(test)]
+    if strategy == "independent_set" {
+        ROWS_IN_MEMORY.store(
+            1 + u8::from(compact.is_some()),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+    let st = &mut *r.mem.st;
+    let order = strategy_order(&s, compact, &strategy, r.cfg.seed(), &mut || st.tick())?
         .ok_or_else(|| invalid(&format!("unknown strategy: {strategy}")))?;
     trace!("order", "{order:?}");
     let colors = greedy_colors(&s, &order);

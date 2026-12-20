@@ -103,6 +103,13 @@ pub(crate) struct ReadSet {
 }
 
 impl ReadSet {
+    /// The intervals by tree (tests: a plan-cache hit records the reads of
+    /// a compilation, rmp #220).
+    #[cfg(test)]
+    pub(crate) fn all_intervals(&self) -> &BTreeMap<u64, Vec<Interval>> {
+        &self.trees
+    }
+
     /// Records `iv` as a read of `tree`, reserving its bytes with
     /// `reserve` (the buffer pool's, which evicts before it refuses, TS-08):
     /// [`Interval::charge`]; when the tree's list is full, the doubled

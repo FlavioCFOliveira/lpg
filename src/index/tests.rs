@@ -2887,6 +2887,62 @@ mod index {
         assert!(committed >= 1);
         assert_intact(&e);
     }
+
+    /// rmp #221: `index_keys_into` writes the keys `index_keys` returns,
+    /// in order, for every kind, with buffers reused across elements.
+    #[test]
+    fn index_keys_into_equals_index_keys() {
+        let mut rng = ChaCha8Rng::seed_from_u64(221);
+        let (mut buf, mut ends) = (Vec::new(), Vec::new());
+        let value = |rng: &mut ChaCha8Rng| match rng.random_range(0..6) {
+            0 => Value::Null,
+            1 => Value::Int(rng.random_range(-5..5)),
+            2 => Value::Float(f64::from(rng.random_range(-5..5)) / 2.0),
+            3 => Value::String("s".repeat(rng.random_range(0..4)).into()),
+            4 => Value::Bool(rng.random()),
+            _ => Value::Point(Box::new(
+                Point::new(Srid::Cartesian2D, &[f64::from(rng.random_range(0..9)), 1.5]).unwrap(),
+            )),
+        };
+        for kind in [SchemaKind::Lookup, SchemaKind::Range, SchemaKind::Point] {
+            for n in 0..400u64 {
+                let props: Vec<u64> = (0..rng.random_range(1..3))
+                    .map(|_| rng.random_range(1..4))
+                    .collect();
+                let def = SchemaDef {
+                    id: 7 + n,
+                    graph: DEFAULT_GRAPH_ID,
+                    kind,
+                    entity: Entity::Node,
+                    token: rng.random_range(1..4),
+                    props,
+                    state: State::Online,
+                    tree: 0,
+                    side: 0,
+                    link: 0,
+                };
+                let el = Element {
+                    tokens: (0..rng.random_range(0..4))
+                        .map(|_| rng.random_range(1..4))
+                        .collect(),
+                    props: (0..rng.random_range(0..4))
+                        .map(|_| (rng.random_range(1..4), value(&mut rng)))
+                        .collect(),
+                };
+                let want = index_keys(&def, n, &el);
+                index_keys_into(&def, n, &el, &mut buf, &mut ends);
+                let got: Vec<Vec<u8>> = ends
+                    .iter()
+                    .scan(0, |at, &e| {
+                        let k = buf[*at..e].to_vec();
+                        *at = e;
+                        Some(k)
+                    })
+                    .collect();
+                assert_eq!(got, want, "{kind:?} {el:?}");
+            }
+        }
+    }
 }
 
 /// Crash tests of the online build (rmp #33): fault storage.

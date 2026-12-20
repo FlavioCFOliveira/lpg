@@ -14,6 +14,9 @@
 pub(crate) mod algo;
 pub mod api;
 pub mod auth;
+#[cfg(feature = "bench")]
+#[doc(hidden)]
+pub mod bench;
 pub(crate) mod catalog;
 mod error;
 #[cfg(fuzzing)]
@@ -45,8 +48,6 @@ pub use query::plan::Description as PlanDescription;
 pub use tx::Isolation;
 pub use types::{DayToSecond, Point, Srid, Value, ZonedDateTime, ZonedTime};
 
-#[cfg(test)]
-mod lab;
 #[cfg(test)]
 mod suites;
 #[cfg(test)]

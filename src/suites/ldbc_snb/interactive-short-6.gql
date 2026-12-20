@@ -1,10 +1,21 @@
 /*
- * LDBC SNB Interactive v1 interactive-short-6 (IS6: Forum of a message) in lpg GQL (rmp #110).
+ * LDBC SNB Interactive v1 interactive-short-6 (IS6: Forum of a message) in lpg GQL (rmp #110, #206).
  * Source: https://github.com/ldbc/ldbc_snb_interactive_v1_impls @ 11db98c,
  * cypher/queries/interactive-short-6.cypher. Copyright [2020-]2025 Linked Data Benchmark Council,
  * Apache License 2.0 (LICENSE-APACHE); translated to GQL and changed as noted.
- * STATUS: not-expressible
- * Not expressible in lpg's supported GQL: `-[:REPLY_OF*0..]->` from a comment
- * to its post is an unbounded quantified edge (G036 with G061, not supported),
- * and the chain of replies has no bound.
+ * STATUS: translated
+ * `-[:REPLY_OF*0..]->` is the quantified edge `-[:REPLY_OF]->{0,}` (G036,
+ * G061, rmp #199): zero iterations when the message is a post. lpg matches
+ * trails, as Neo4j's variable-length relationships do; a chain of replies
+ * has one REPLY_OF edge per comment, so each message reaches its post once.
+ * `mod` is `moderator`: MOD is a GQL reserved word.
+ * Translation rules (rmp #110 DECISION, query translation): `<-[:T]-` is
+ * written `-[:T]->` with its endpoints swapped; `-[:KNOWS]-` is
+ * `-[:KNOWS]->` over the reciprocal KNOWS edges of the converter (one edge
+ * per friendship and direction); `toInteger(x.id)` is `x.id` (ids are INT64,
+ * `--id-type=INTEGER`); sort keys are result columns (GQ14).
  */
+MATCH (m:Message {id: $messageId})-[:REPLY_OF]->{0,}(p:Post),
+      (f:Forum)-[:CONTAINER_OF]->(p), (f)-[:HAS_MODERATOR]->(moderator:Person)
+RETURN f.id AS forumId, f.title AS forumTitle, moderator.id AS moderatorId,
+       moderator.firstName AS moderatorFirstName, moderator.lastName AS moderatorLastName

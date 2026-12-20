@@ -41,14 +41,19 @@
 //! [TS-18]: ../../../../docs/technical-spec/catalog-and-indexes.md
 
 pub(crate) mod join;
+pub(crate) mod path;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use path::{BOTH, RepeatOp};
+
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use super::aggregate::AggKind;
 use super::bound::{
-    CatalogOp, InsertPattern, PEdge, Part, Pattern, Project, PropKey, Query, SetItem,
+    CatalogOp, InsertPattern, PEdge, Part, Pattern, Project, Query, RemoveItem, Selector, SetItem,
+    StatementKind,
 };
 use super::expr::{CmpOp, Expr, Slot};
 use crate::catalog::stats::StatKey;
@@ -106,6 +111,18 @@ pub(crate) enum Op {
         into: bool,
         bound_edge: bool,
     },
+    /// A quantified step (rmp #199; [`path`]): its first child is its
+    /// input, the second and third the plans of one iteration of its body
+    /// from the entry node and from the exit node.
+    Repeat(Box<RepeatOp>),
+    /// The selection of a selective path pattern (rmp #200): over rows
+    /// sorted by end nodes and path length, the rows of each pair of end
+    /// nodes that `selector` keeps.
+    Select {
+        selector: Selector,
+        ends: (Slot, Slot),
+        path: Slot,
+    },
     /// Keeps the rows for which the predicate is TRUE.
     Filter(Expr),
     /// For each row of the first child, the rows of the second, run with
@@ -158,7 +175,13 @@ pub(crate) enum Op {
     /// `REMOVE`.
     Remove {
         graph: usize,
-        items: Vec<(Slot, PropKey)>,
+        items: Vec<RemoveItem>,
+    },
+    /// `[DETACH | NODETACH] DELETE`.
+    Delete {
+        graph: usize,
+        detach: bool,
+        items: Vec<Expr>,
     },
     /// Catalog-modifying statements.
     Catalog(Vec<CatalogOp>),
@@ -184,18 +207,21 @@ pub(crate) struct Node {
     pub(crate) est: f64,
 }
 
-/// A planned statement: its root, the subplans of its `EXISTS`
-/// subqueries, and the frame width.
+/// A planned statement: its root, the subplans of its `EXISTS` and value
+/// query subqueries, and the frame width.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Plan {
     /// The root.
     pub(crate) root: Node,
-    /// The `EXISTS` subplans, by index.
+    /// The `EXISTS` and value query subplans, by index.
     pub(crate) subs: Vec<Node>,
     /// The number of slots.
     pub(crate) width: usize,
     /// The names of the slots, for plan descriptions.
     pub(crate) names: Vec<Box<str>>,
+    /// Per subplan: whether a value query may run once per execution and
+    /// its value be reused for every row ([`uncorrelated`], rmp #227).
+    pub(crate) once: Vec<bool>,
 }
 
 /// Selectivity of an equality (TS-20).
@@ -224,54 +250,126 @@ pub(crate) struct Estimates {
     graphs: Vec<u64>,
     stats: std::collections::BTreeMap<StatKey, u64>,
     indexes: Vec<Vec<SchemaDef>>,
+    /// Every statistic read, with its value, in order: what a cached plan
+    /// depends on ([`PlanDeps`]).
+    consulted: RefCell<Vec<(Consult, f64)>>,
+}
+
+/// A statistic the planner reads, by graph identifier ([`Consult::value`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Consult {
+    Nodes {
+        graph: u64,
+        label: u64,
+    },
+    AllNodes {
+        graph: u64,
+    },
+    Edges {
+        graph: u64,
+        label: Option<u64>,
+        ty: Option<u64>,
+        dir: u8,
+    },
+    GroupSize {
+        graph: u64,
+        index: u64,
+    },
+}
+
+impl Consult {
+    /// Its value under `stats`: what [`Estimates`] returns for it. A group
+    /// size without a distinct-key count is NaN.
+    pub(crate) fn value(&self, stats: &std::collections::BTreeMap<StatKey, u64>) -> f64 {
+        match *self {
+            Consult::Nodes { graph, label } => {
+                *stats.get(&StatKey::Nodes { graph, label }).unwrap_or(&0) as f64
+            }
+            // The statistics hold no total; an unlabelled node is not
+            // counted, so this is a lower bound for multi-labelled-free
+            // graphs.
+            Consult::AllNodes { graph: id } => stats
+                .iter()
+                .filter(|(k, _)| matches!(k, StatKey::Nodes { graph, .. } if *graph == id))
+                .map(|(_, c)| *c as f64)
+                .sum::<f64>()
+                .max(1.0),
+            Consult::Edges {
+                graph: id,
+                label,
+                ty,
+                dir,
+            } => stats
+                .iter()
+                .filter(|(k, _)| match k {
+                    StatKey::Edges {
+                        graph,
+                        label: l,
+                        ty: t,
+                        dir: d,
+                    } => {
+                        *graph == id
+                            && *d == dir
+                            && label.is_none_or(|x| x == *l)
+                            && ty.is_none_or(|x| x == *t)
+                    }
+                    _ => false,
+                })
+                .map(|(_, c)| *c as f64)
+                .sum(),
+            Consult::GroupSize { graph, index } => {
+                let get = |distinct| {
+                    stats.get(&StatKey::Index {
+                        graph,
+                        index,
+                        distinct,
+                    })
+                };
+                match get(true) {
+                    Some(&distinct) if distinct > 0 => {
+                        *get(false).unwrap_or(&0) as f64 / distinct as f64
+                    }
+                    Some(_) => f64::INFINITY,
+                    None => f64::NAN,
+                }
+            }
+        }
+    }
 }
 
 impl Estimates {
+    /// The value of `c`, recorded as consulted.
+    fn consult(&self, c: Consult) -> f64 {
+        let v = c.value(&self.stats);
+        self.consulted.borrow_mut().push((c, v));
+        v
+    }
+
     fn nodes(&self, g: usize, label: u64) -> f64 {
-        *self
-            .stats
-            .get(&StatKey::Nodes {
-                graph: self.graphs[g],
-                label,
-            })
-            .unwrap_or(&0) as f64
+        self.consult(Consult::Nodes {
+            graph: self.graphs[g],
+            label,
+        })
     }
 
     /// The estimate of every node of graph `g`: the sum of its label
     /// counts (the statistics hold no total; an unlabelled node is not
     /// counted, so this is a lower bound for multi-labelled-free graphs).
     fn all_nodes(&self, g: usize) -> f64 {
-        let id = self.graphs[g];
-        self.stats
-            .iter()
-            .filter(|(k, _)| matches!(k, StatKey::Nodes { graph, .. } if *graph == id))
-            .map(|(_, c)| *c as f64)
-            .sum::<f64>()
-            .max(1.0)
+        self.consult(Consult::AllNodes {
+            graph: self.graphs[g],
+        })
     }
 
     /// Edges of type `ty` (any type for `None`) leaving (`dir` OUT) or
     /// entering (IN) nodes with `label` (any label for `None`).
     fn edges(&self, g: usize, label: Option<u64>, ty: Option<u64>, dir: u8) -> f64 {
-        let id = self.graphs[g];
-        self.stats
-            .iter()
-            .filter(|(k, _)| match k {
-                StatKey::Edges {
-                    graph,
-                    label: l,
-                    ty: t,
-                    dir: d,
-                } => {
-                    *graph == id
-                        && *d == dir
-                        && label.is_none_or(|x| x == *l)
-                        && ty.is_none_or(|x| x == *t)
-                }
-                _ => false,
-            })
-            .map(|(_, c)| *c as f64)
-            .sum()
+        self.consult(Consult::Edges {
+            graph: self.graphs[g],
+            label,
+            ty,
+            dir,
+        })
     }
 
     /// The average number of entries per key of index `index` of graph
@@ -282,15 +380,11 @@ impl Estimates {
     /// Memgraph's `avg_group_size` estimate an indexed equality the same
     /// way (rmp #143 DECISION).
     fn group_size(&self, g: usize, index: u64) -> Option<f64> {
-        let get = |distinct| {
-            self.stats.get(&StatKey::Index {
-                graph: self.graphs[g],
-                index,
-                distinct,
-            })
-        };
-        let distinct = *get(true)?;
-        (distinct > 0).then(|| *get(false).unwrap_or(&0) as f64 / distinct as f64)
+        let v = self.consult(Consult::GroupSize {
+            graph: self.graphs[g],
+            index,
+        });
+        v.is_finite().then_some(v)
     }
 }
 
@@ -299,6 +393,19 @@ struct Planner<'q> {
     q: &'q Query,
     est: Estimates,
     params: &'q [Value],
+    /// The parameters whose values the planner read ([`Planner::known`]).
+    sniffed: RefCell<Vec<usize>>,
+}
+
+/// What a plan depends on besides the bound query and the catalog (rmp
+/// #220): the parameters whose values it read, and the statistics it read
+/// with their values. A cached plan is reused only while those parameter
+/// values are equal and no statistic has diverged
+/// ([`crate::query::cache`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PlanDeps {
+    pub(crate) params: Vec<usize>,
+    pub(crate) stats: Vec<(Consult, f64)>,
 }
 
 /// The labels a pattern requires of `slot`.
@@ -520,7 +627,10 @@ impl Planner<'_> {
     fn known(&self, e: &Expr) -> Option<Value> {
         match e {
             Expr::Lit(v) => Some(v.clone()),
-            Expr::Param(i) => self.params.get(*i).cloned(),
+            Expr::Param(i) => {
+                self.sniffed.borrow_mut().push(*i);
+                self.params.get(*i).cloned()
+            }
             _ => None,
         }
     }
@@ -753,6 +863,9 @@ impl Planner<'_> {
     /// `p(e)`: edges of its type between labelled endpoints over the
     /// product of the endpoint counts.
     fn edge_probability(&self, g: usize, e: &PEdge, pattern: &Pattern, preds: &Preds) -> f64 {
+        if let Some(rep) = &e.rep {
+            return self.rep_probability(g, rep);
+        }
         let ty = match e.ty {
             Some(None) => return 0.0,
             Some(Some(t)) => Some(t),
@@ -773,12 +886,16 @@ impl Planner<'_> {
         };
         let n = |l: Option<u64>| l.map_or_else(|| self.est.all_nodes(g), |l| self.est.nodes(g, l));
         let denom = (n(ls) * n(ld)).max(1.0);
-        count / denom
+        // An edge of either direction joins the pair either way.
+        count / denom * if e.both { 2.0 } else { 1.0 }
     }
 
     /// Plans a `MATCH` over `input`; `bound` holds the slots the input
     /// binds.
     fn pattern(&self, input: Node, g: usize, p: &Pattern, bound: &mut BTreeSet<Slot>) -> Node {
+        // The slots bound before the pattern: what a quantified step's
+        // body may read besides its own.
+        let outer = bound.clone();
         let mut preds = Preds::new(&p.predicates, bound);
         // Filters that read only the input go first.
         let mut cur = input;
@@ -910,6 +1027,7 @@ impl Planner<'_> {
                 } else {
                     (IN, pe.src)
                 };
+                let dir = if pe.both { BOTH } else { dir };
                 let (from_slot, to_slot) = (p.nodes[from].slot, p.nodes[to].slot);
                 if !(step.into || bound.contains(&to_slot)) {
                     cur = filter(cur, std::mem::take(&mut pending));
@@ -917,30 +1035,47 @@ impl Planner<'_> {
                 let est = cur.est
                     * jg.edges[step.edge].2
                     * if step.into { 1.0 } else { jg.nodes[local(to)] };
-                cur = over(
-                    Op::Expand {
-                        graph: g,
-                        from: from_slot,
-                        edge: pe.slot,
-                        to: to_slot,
-                        dir,
-                        ty: pe.ty.flatten(),
-                        into: step.into || bound.contains(&to_slot),
-                        bound_edge: bound.contains(&pe.slot),
-                    },
-                    cur,
-                    est,
-                );
+                let into = step.into || bound.contains(&to_slot);
+                let mut newly = vec![pe.slot, to_slot];
+                if let Some(rep) = &pe.rep {
+                    cur = self.repeat_node(
+                        cur,
+                        g,
+                        rep,
+                        pe.slot,
+                        (from_slot, to_slot),
+                        into,
+                        from == pe.src,
+                        &outer,
+                        est,
+                    );
+                    newly.extend(rep.groups.iter().map(|(_, s)| *s));
+                } else {
+                    cur = over(
+                        Op::Expand {
+                            graph: g,
+                            from: from_slot,
+                            edge: pe.slot,
+                            to: to_slot,
+                            dir,
+                            ty: pe.ty.flatten(),
+                            into,
+                            bound_edge: bound.contains(&pe.slot),
+                        },
+                        cur,
+                        est,
+                    );
+                }
                 if let Some(None) = pe.ty {
                     // An edge type no edge has: nothing matches.
                     cur = over(Op::Filter(Expr::Lit(Value::Bool(false))), cur, 0.0);
                 }
-                for s in [pe.slot, to_slot] {
+                for &s in &newly {
                     if bound.insert(s) {
                         preds.bind(s);
                     }
                 }
-                let ready = preds.take_ready(&preds.readers_of(&[pe.slot, to_slot]));
+                let ready = preds.take_ready(&preds.readers_of(&newly));
                 cur = place(cur, ready, &mut pending);
             }
             cur = filter(cur, pending);
@@ -948,9 +1083,15 @@ impl Planner<'_> {
         for n in &p.nodes {
             bound.insert(n.slot);
         }
+        // Path values (rmp #201), once their parts are bound.
+        cur = Self::path_values(cur, &p.paths, bound, Some(&mut preds));
         // Predicates with subqueries, last.
         let rest = preds.rest();
-        filter(cur, rest)
+        cur = filter(cur, rest);
+        // Selective path patterns (rmp #200), then the conjuncts that
+        // follow their selection.
+        cur = self.searches(cur, g, p, bound);
+        filter(cur, p.post.clone())
     }
 
     /// Plans the parts `parts` over `input`.
@@ -1086,6 +1227,22 @@ impl Planner<'_> {
                         est,
                     )
                 }
+                Part::Delete {
+                    graph,
+                    detach,
+                    items,
+                } => {
+                    let est = cur.est;
+                    over(
+                        Op::Delete {
+                            graph: *graph,
+                            detach: *detach,
+                            items: items.clone(),
+                        },
+                        cur,
+                        est,
+                    )
+                }
                 Part::Call {
                     routine,
                     args,
@@ -1148,12 +1305,29 @@ impl Planner<'_> {
 }
 
 /// Plans the bound query `q` in `tx`; `params` are the statement's
-/// parameter values (read only to choose a point index).
+/// parameter values (read only to choose a point index or an estimate).
+/// The bench API's entry (`crate::bench`).
 ///
 /// # Errors
 ///
 /// Storage errors of the index definitions read.
+#[cfg(feature = "bench")]
 pub(crate) fn plan(q: &Query, tx: &mut Transaction, params: &[Value]) -> Result<Plan, Error> {
+    Ok(plan_with_deps(q, tx, params)?.0)
+}
+
+/// Plans the bound query `q` in `tx`; `params` are the statement's
+/// parameter values (read only to choose a point index or an estimate).
+/// Returns the plan with what it depends on ([`PlanDeps`]).
+///
+/// # Errors
+///
+/// Storage errors of the index definitions read.
+pub(crate) fn plan_with_deps(
+    q: &Query,
+    tx: &mut Transaction,
+    params: &[Value],
+) -> Result<(Plan, PlanDeps), Error> {
     let mut indexes = Vec::new();
     for &g in &q.graphs {
         indexes.push(tx.schema_defs(g)?);
@@ -1165,8 +1339,10 @@ pub(crate) fn plan(q: &Query, tx: &mut Transaction, params: &[Value]) -> Result<
             graphs: q.graphs.clone(),
             stats,
             indexes,
+            consulted: RefCell::new(Vec::new()),
         },
         params,
+        sniffed: RefCell::new(Vec::new()),
     };
     let mut bound = BTreeSet::new();
     let body = p.parts(leaf(Op::Argument, 1.0), &q.parts, &mut bound);
@@ -1180,21 +1356,182 @@ pub(crate) fn plan(q: &Query, tx: &mut Transaction, params: &[Value]) -> Result<
             .collect();
         subs.push(p.parts(leaf(Op::Argument, 1.0), sub, &mut b));
     }
-    Ok(Plan {
-        root,
-        subs,
-        width: q.slots.len(),
-        names: q.slots.iter().map(|s| s.name.clone()).collect(),
-    })
+    let mut sniffed = p.sniffed.take();
+    sniffed.sort_unstable();
+    sniffed.dedup();
+    let deps = PlanDeps {
+        params: sniffed,
+        stats: p.est.consulted.take(),
+    };
+    Ok((
+        Plan {
+            root,
+            subs,
+            width: q.slots.len(),
+            names: q.slots.iter().map(|s| s.name.clone()).collect(),
+            once: (0..q.subqueries.len())
+                .map(|i| uncorrelated(q, i))
+                .collect(),
+        },
+        deps,
+    ))
 }
 
-/// Whether the subtree `n` writes: an `INSERT`, `SET` or `REMOVE`, or a
+/// Whether subquery `i` of `q` has the same value for every row of one
+/// execution, so that a value query runs it once and reuses its value
+/// (rmp #227): the statement only reads, so no row's write can change
+/// what a later evaluation reads; the subquery reads no slot it does not
+/// bind itself, nested subqueries included, so the argument row does not
+/// matter; it calls no function that is not deterministic, writes
+/// nothing and calls no procedure. PostgreSQL makes an `EXPR_SUBLINK`
+/// subplan without parameters from the outer query an initplan, run at
+/// most once per execution and only when its value is first needed (R-PG
+/// @ `e4c395d` `src/backend/optimizer/plan/subselect.c:421-433`,
+/// `src/backend/executor/nodeSubplan.c:1095-1138` `ExecSetParamPlan`);
+/// it also keeps a subquery with volatile functions out of such sharing
+/// (`subselect.c:968`, `contain_volatile_functions`).
+fn uncorrelated(q: &Query, i: usize) -> bool {
+    q.kind == StatementKind::Read && free_slots(q, i, 0).is_some_and(|f| f.is_empty())
+}
+
+/// The slots subquery `i` reads before binding them itself (its argument
+/// row's), those of its nested subqueries included; `None` when it
+/// writes, calls a procedure or a function that is not deterministic, or
+/// nests deeper than the statement has subqueries. A read counts as bound
+/// only when a part before it, or for a pattern its own part, binds the
+/// slot ([`sub_declares`] over that prefix), so a projection that returns
+/// an outer slot unchanged reads it.
+fn free_slots(q: &Query, i: usize, depth: usize) -> Option<Vec<Slot>> {
+    /// The slots and subqueries a part's expressions read; `late` reads
+    /// see the part's own bindings.
+    #[derive(Default)]
+    struct Reads {
+        slots: Vec<(Slot, bool)>,
+        subs: Vec<(usize, bool)>,
+        pure: bool,
+    }
+    impl Reads {
+        fn expr(&mut self, e: &Expr, late: bool) {
+            e.walk(&mut |x| match x {
+                Expr::Slot(s) => self.slots.push((*s, late)),
+                Expr::Exists(j) | Expr::ValueQuery(j, _) => self.subs.push((*j, late)),
+                Expr::Call(f, _) if !super::functions::row(*f).deterministic => {
+                    self.pure = false;
+                }
+                _ => {}
+            });
+        }
+        fn pattern(&mut self, p: &Pattern) {
+            for n in &p.nodes {
+                if n.bound {
+                    self.slots.push((n.slot, true));
+                }
+            }
+            for e in &p.edges {
+                if e.bound {
+                    self.slots.push((e.slot, true));
+                }
+                if let Some(r) = &e.rep {
+                    self.pattern(&r.body);
+                }
+            }
+            for x in p.predicates.iter().chain(&p.post) {
+                self.expr(x, true);
+            }
+            for (_, parts) in &p.paths {
+                for s in parts {
+                    self.slots.push((*s, true));
+                }
+            }
+            for sp in &p.searches {
+                self.pattern(&sp.pattern);
+                match &sp.selector {
+                    Selector::Any(x) | Selector::Shortest(x) | Selector::ShortestGroups(x) => {
+                        self.expr(x, true);
+                    }
+                    Selector::AllShortest | Selector::AnyShortest => {}
+                }
+                self.slots.push((sp.ends.0, true));
+                self.slots.push((sp.ends.1, true));
+            }
+        }
+    }
+    if depth > q.subqueries.len() {
+        return None;
+    }
+    let parts = q.subqueries.get(i)?;
+    let mut free = Vec::new();
+    for (at, part) in parts.iter().enumerate() {
+        let mut r = Reads {
+            pure: true,
+            ..Reads::default()
+        };
+        match part {
+            Part::Match { pattern, .. } => r.pattern(pattern),
+            Part::Filter(x) => r.expr(x, false),
+            Part::Project(pr) => {
+                for (_, x) in &pr.items {
+                    r.expr(x, false);
+                }
+                for a in &pr.aggregates {
+                    r.expr(&a.3, false);
+                }
+                for (_, x) in &pr.post {
+                    r.expr(x, true);
+                }
+                if let Some(h) = &pr.having {
+                    r.expr(h, true);
+                }
+            }
+            Part::Sort(keys) => {
+                for (x, _) in keys {
+                    r.expr(x, false);
+                }
+            }
+            Part::For { source, .. } => r.expr(source, false),
+            Part::Page { offset, limit } => {
+                for x in offset.iter().chain(limit) {
+                    r.expr(x, false);
+                }
+            }
+            Part::Insert { .. }
+            | Part::Set { .. }
+            | Part::Remove { .. }
+            | Part::Delete { .. }
+            | Part::Call { .. } => return None,
+        }
+        if !r.pure {
+            return None;
+        }
+        let bound =
+            |s: Slot, late: bool| sub_declares(if late { &parts[..=at] } else { &parts[..at] }, s);
+        for (s, late) in r.slots {
+            if !bound(s, late) && !free.contains(&s) {
+                free.push(s);
+            }
+        }
+        for (j, late) in r.subs {
+            for s in free_slots(q, j, depth + 1)? {
+                if !bound(s, late) && !free.contains(&s) {
+                    free.push(s);
+                }
+            }
+        }
+    }
+    Some(free)
+}
+
+/// Whether the subtree `n` writes: an `INSERT`, `SET`, `REMOVE` or `DELETE`, or a
 /// call of a read-write procedure. A page over it reads its input to the
 /// end (Neo4j's `ExhaustiveLimit`; Memgraph plans an `Accumulate` before a
 /// result over writes), so `LIMIT` never cuts a write.
 fn writes(n: &Node) -> bool {
     let own = match &n.op {
-        Op::Insert { .. } | Op::Set { .. } | Op::Remove { .. } | Op::Catalog(_) => true,
+        Op::Insert { .. }
+        | Op::Set { .. }
+        | Op::Remove { .. }
+        | Op::Delete { .. }
+        | Op::Catalog(_) => true,
         Op::ProcedureCall { routine, .. } => routine.get().mode() == crate::proc::Mode::ReadWrite,
         _ => false,
     };
@@ -1205,14 +1542,28 @@ fn writes(n: &Node) -> bool {
 /// patterns that is not bound outside).
 fn sub_declares(parts: &[Part], slot: Slot) -> bool {
     parts.iter().any(|p| match p {
-        Part::Match { pattern, .. } => {
-            pattern.nodes.iter().any(|n| n.slot == slot && !n.bound)
-                || pattern.edges.iter().any(|e| e.slot == slot && !e.bound)
-        }
+        Part::Match { pattern, .. } => pattern_declares(pattern, slot),
         Part::Project(pr) => pr.output.contains(&slot) || pr.aggregates.iter().any(|a| a.0 == slot),
         Part::For { alias, .. } => *alias == slot,
         _ => false,
     })
+}
+
+/// Whether a pattern declares `slot`: a node or edge it does not join, a
+/// slot of a quantified step (its walk, its group variables, its body's
+/// elements), a path value, or a slot of a selective path pattern.
+fn pattern_declares(p: &Pattern, slot: Slot) -> bool {
+    p.nodes.iter().any(|n| n.slot == slot && !n.bound)
+        || p.edges.iter().any(|e| {
+            (e.slot == slot && !e.bound)
+                || e.rep.as_ref().is_some_and(|r| {
+                    r.groups.iter().any(|(_, g)| *g == slot) || pattern_declares(&r.body, slot)
+                })
+        })
+        || p.paths.iter().any(|(s, _)| *s == slot)
+        || p.searches
+            .iter()
+            .any(|sp| sp.path == slot || pattern_declares(&sp.pattern, slot))
 }
 
 /// A plan for catalog-modifying statements.
@@ -1227,6 +1578,7 @@ pub(crate) fn plan_catalog(ops: &[CatalogOp]) -> Plan {
         subs: Vec::new(),
         width: 0,
         names: Vec::new(),
+        once: Vec::new(),
     }
 }
 
@@ -1248,13 +1600,13 @@ pub struct Description {
     pub children: Vec<Description>,
 }
 
-/// The name of the description node that holds an `EXISTS` subplan under
-/// the operator that evaluates it (rmp #182).
+/// The name of the description node that holds an `EXISTS` or value query
+/// subplan under the operator that evaluates it (rmp #182, #198).
 pub(crate) const SUBPLAN: &str = "SubPlan";
 
 /// PROFILE's statistics for a plan description: those of each operator,
 /// in the order the operators were built (the root's in pre-order, then
-/// each subplan's), and those of each `EXISTS` subplan's evaluations.
+/// each subplan's), and those of each subplan's evaluations.
 #[derive(Clone, Copy)]
 pub(crate) struct Measured<'a> {
     pub(crate) ops: &'a [super::exec::profile::ProfileStats],
@@ -1271,12 +1623,14 @@ impl Plan {
     ///
     /// Each `EXISTS` subplan is a child of the operator whose expressions
     /// evaluate it, after its inputs: a [`SUBPLAN`] node, details
-    /// `Exists(i)`, whose only child is the subplan's root (rmp #182; as
+    /// `Exists(i)` (`Value(i)` for a value query expression, rmp #198),
+    /// whose only child is the subplan's root (rmp #182; as
     /// PostgreSQL's EXPLAIN lists a `SubPlan` under the node that runs it,
     /// R-PG @ `71e406c` `src/backend/commands/explain.c` `ExplainSubPlans`,
     /// and Neo4j nests an `EXISTS` subquery's plan under its operator). Its
     /// counters are the subplan's evaluations (`calls`) and those that
-    /// found a row (`rows`); the work of each evaluation is in the
+    /// found a row (`rows`; for a value query, those that returned its one
+    /// row); the work of each evaluation is in the
     /// subplan's own operators, and none of it in the evaluating
     /// operator's.
     pub(crate) fn describe_measured(&self, measured: Option<Measured<'_>>) -> Description {
@@ -1308,14 +1662,14 @@ impl Plan {
             .iter()
             .map(|c| self.describe_node(c, at, starts, measured))
             .collect();
-        for i in subs_of(&n.op) {
+        for (i, kind) in subs_of(&n.op) {
             let (Some(sub), Some(&start)) = (self.subs.get(i), starts.get(i)) else {
                 continue;
             };
             let mut sub_at = start;
             d.children.push(Description {
                 name: SUBPLAN.to_owned(),
-                details: format!("Exists({i})"),
+                details: format!("{kind}({i})"),
                 identifiers: Vec::new(),
                 estimated_rows: sub.est,
                 profile: measured.map(|m| m.subs.get(i).copied().unwrap_or_default()),
@@ -1335,6 +1689,10 @@ fn op_exprs(op: &Op, f: &mut dyn FnMut(&Expr)) {
             Seek::Point(e) => f(e),
         },
         Op::Filter(e) | Op::Unwind { source: e, .. } => f(e),
+        Op::Select { selector, .. } => match selector {
+            Selector::Any(e) | Selector::Shortest(e) | Selector::ShortestGroups(e) => f(e),
+            Selector::AllShortest | Selector::AnyShortest => {}
+        },
         Op::Project(items) => items.iter().for_each(|(_, e)| f(e)),
         Op::Aggregate {
             keys,
@@ -1371,14 +1729,17 @@ fn op_exprs(op: &Op, f: &mut dyn FnMut(&Expr)) {
                 match i {
                     SetItem::Prop(_, _, e) => f(e),
                     SetItem::All(_, ps) => ps.iter().for_each(|(_, e)| f(e)),
+                    SetItem::Label(..) => {}
                 }
             }
         }
+        Op::Delete { items, .. } => items.iter().for_each(&mut *f),
         Op::ProcedureCall { args, .. } => args.iter().for_each(&mut *f),
         Op::Argument
         | Op::AllNodesScan { .. }
         | Op::LabelScan { .. }
         | Op::Expand { .. }
+        | Op::Repeat(_)
         | Op::Apply { .. }
         | Op::Distinct(_)
         | Op::Remove { .. }
@@ -1387,15 +1748,19 @@ fn op_exprs(op: &Op, f: &mut dyn FnMut(&Expr)) {
     }
 }
 
-/// The `EXISTS` subplans the expressions of `op` evaluate, by index,
-/// ascending.
-fn subs_of(op: &Op) -> Vec<usize> {
-    let mut out = BTreeSet::new();
+/// The subplans the expressions of `op` evaluate, by index, ascending,
+/// each with its kind: `Exists` or `Value` (a value query expression).
+fn subs_of(op: &Op) -> Vec<(usize, &'static str)> {
+    let mut out = std::collections::BTreeMap::new();
     op_exprs(op, &mut |e| {
-        e.walk(&mut |x| {
-            if let Expr::Exists(i) = x {
-                out.insert(*i);
+        e.walk(&mut |x| match x {
+            Expr::Exists(i) => {
+                out.insert(*i, "Exists");
             }
+            Expr::ValueQuery(i, _) => {
+                out.insert(*i, "Value");
+            }
+            _ => {}
         });
     });
     out.into_iter().collect()
@@ -1420,6 +1785,13 @@ pub(crate) fn op_name(n: &Node) -> &'static str {
         Op::IndexSeek { .. } => "NodeIndexSeek",
         Op::Expand { into: false, .. } => "Expand(All)",
         Op::Expand { into: true, .. } => "Expand(Into)",
+        // Neo4j's names: `ShortestPath` (its operator of `shortestPath`
+        // and `allShortestPaths`) and `Repeat(Trail)` (its operator of a
+        // quantified path pattern under DIFFERENT RELATIONSHIPS; Cypher
+        // Manual, "Operators"). The selection has no Neo4j operator.
+        Op::Repeat(r) if r.shortest.is_some() => "ShortestPath",
+        Op::Repeat(_) => "Repeat(Trail)",
+        Op::Select { .. } => "PathSelection",
         Op::Filter(_) => "Filter",
         Op::Apply {
             optional: false, ..
@@ -1440,11 +1812,21 @@ pub(crate) fn op_name(n: &Node) -> &'static str {
         Op::Set { items, .. } => {
             if items.iter().any(|i| matches!(i, SetItem::All(..))) {
                 "SetProperties"
+            } else if items.iter().all(|i| matches!(i, SetItem::Label(..))) {
+                "SetLabels"
             } else {
                 "SetProperty"
             }
         }
-        Op::Remove { .. } => "RemoveProperty",
+        Op::Remove { items, .. } => {
+            if items.iter().all(|i| matches!(i, RemoveItem::Label(..))) {
+                "RemoveLabels"
+            } else {
+                "RemoveProperty"
+            }
+        }
+        Op::Delete { detach: true, .. } => "DetachDelete",
+        Op::Delete { .. } => "Delete",
         Op::Catalog(_) => "CatalogStatements",
         Op::ProcedureCall { .. } => "ProcedureCall",
         Op::Produce(cols) if cols.is_empty() => "EmptyResult",
@@ -1513,10 +1895,39 @@ fn describe(n: &Node, names: &[Box<str>]) -> Description {
                 slot(from),
                 slot(edge),
                 ty.map_or(String::new(), |t| format!(":type#{t}")),
-                if *dir == OUT { ">" } else { "<" },
+                match *dir {
+                    OUT => ">",
+                    IN => "<",
+                    _ => "",
+                },
                 slot(to)
             ),
             vec![slot(from), slot(edge), slot(to)],
+        ),
+        Op::Repeat(r) => (
+            format!(
+                "({})-[{}*{}..{}]-{}({}){}",
+                slot(&r.from),
+                slot(&r.walk),
+                r.min,
+                r.max.map_or(String::new(), |m| m.to_string()),
+                if r.forward { ">" } else { "<" },
+                slot(&r.to),
+                match r.shortest {
+                    Some(true) => " all shortest",
+                    Some(false) => " any shortest",
+                    None => "",
+                }
+            ),
+            vec![slot(&r.from), slot(&r.walk), slot(&r.to)],
+        ),
+        Op::Select {
+            selector,
+            ends: (a, z),
+            path,
+        } => (
+            format!("{selector:?} per ({}, {})", slot(a), slot(z)),
+            vec![slot(a), slot(z), slot(path)],
         ),
         Op::Filter(e) => (format!("{e:?}"), e.slots().iter().map(slot).collect()),
         Op::Project(items) => (String::new(), items.iter().map(|(s, _)| slot(s)).collect()),

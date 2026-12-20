@@ -1,0 +1,3 @@
+USE gqlcompat_far_a MATCH (far:Person {name: 'Far'}) RETURN far
+NEXT USE gqlcompat_far_b MATCH (near:Person {name: 'Near'})
+INSERT (far)-[:KNOWS]->(near)

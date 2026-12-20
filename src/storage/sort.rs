@@ -74,11 +74,30 @@
 //! Records of equal keys are all kept, in no particular order; the bulk
 //! build rejects them, and a statement's sort keys end with a unique
 //! sequence number.
+//!
+//! **Workers** (rmp #216, #219). A sort given more than one worker
+//! ([`Sorter::set_workers`]) sorts the index of each run in that many
+//! parts on scoped threads, each part in place, and merges the sorted
+//! parts as [`Sorted`] returns an in-memory sort, or, for a run it
+//! spills, writes the run in key ranges, each range merged from its slice
+//! of every part and written to its own file on its own thread
+//! ([`Sorter::spill_ranges`]); a merge reads such a run's files one after
+//! the other. No memory beyond the index and the run's write buffer is
+//! used. DuckDB sorts each thread's run
+//! without a lock and merges the runs afterwards (R-DUCKDB @ `7d751a9`
+//! `src/common/sort/sort.cpp:269-352`, `TryFinishSink` and `Combine`);
+//! here the parts are one run's. Keys are unique in every sort that sets
+//! workers, so the output does not depend on the number of parts. A
+//! finished sort can also be merged ahead of its reader on a thread of
+//! its own ([`Sorted::prefetch`]).
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::ffi::OsStr;
 use std::path::Path;
+// `std` channels, not the `crate::sync` facade: no model checker runs the
+// merge threads of [`Prefetched`].
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 use crate::sync::Arc;
 
@@ -86,6 +105,7 @@ use super::Storage;
 use super::btree::MAX_KEY;
 use super::engine::Engine;
 use super::error::{Error, Result};
+use super::memory::Reservation;
 use super::pool::Pool;
 use super::spill::{
     BLOCK, Budget, Fixed, OP_KIND, RECORD_HEAD, RecordReader, SpillDir, SpillFile, SpillWriter,
@@ -165,13 +185,28 @@ pub(crate) struct Sorter {
     arena: Vec<u8>,
     index: Vec<usize>,
     out: Vec<u8>,
-    runs: Vec<SpillFile>,
+    /// The write buffers of a run written in key ranges on several
+    /// threads ([`Sorter::spill`]), together never larger than `out`'s
+    /// share.
+    outs: Vec<Vec<u8>>,
+    /// Each run: its files, in key order (one, unless it was written in
+    /// key ranges).
+    runs: Vec<Vec<SpillFile>>,
     /// Longest record seen, header included.
     longest: usize,
     /// Longest key seen.
     longest_key: usize,
     records: u64,
+    /// Threads that sort the index of a run ([`Sorter::set_workers`]).
+    workers: usize,
+    /// The ends of the index parts sorted by [`Sorter::sort_index`].
+    parts: Vec<usize>,
 }
+
+/// Fewest records per part of a parallel run sort: below it a part's
+/// thread costs more than it saves. Tests use small parts, so that small
+/// sorts have several.
+const MIN_PART: usize = if cfg!(test) { 64 } else { 4096 };
 
 impl Engine {
     /// Starts a sort of an index build or a fast load of this database,
@@ -244,11 +279,21 @@ impl Sorter {
             arena: Vec::new(),
             index: Vec::new(),
             out: Vec::new(),
+            outs: Vec::new(),
             runs: Vec::new(),
             longest: 0,
             longest_key: 0,
             records: 0,
+            workers: 1,
+            parts: Vec::new(),
         }
+    }
+
+    /// Sorts each run's index in up to `workers` parts on as many threads
+    /// (module documentation). Only for sorts whose keys are unique: the
+    /// order of equal keys would depend on the parts.
+    pub(crate) fn set_workers(&mut self, workers: usize) {
+        self.workers = workers.max(1);
     }
 
     /// Bytes of the sort's budget: the reservation of a sort that owns one,
@@ -265,12 +310,22 @@ impl Sorter {
     /// Bytes the sort's buffers hold now: never above
     /// [`Sorter::granted`].
     pub(crate) fn allocated(&self) -> usize {
-        self.arena.capacity() + self.index.capacity() * INDEX_ENTRY + self.out.capacity()
+        self.arena.capacity()
+            + self.index.capacity() * INDEX_ENTRY
+            + self.out.capacity()
+            + self.outs.iter().map(Vec::capacity).sum::<usize>()
     }
 
     /// Runs written so far.
     pub(crate) fn runs(&self) -> usize {
         self.runs.len()
+    }
+
+    /// Files of the runs written so far (tests: runs written in key
+    /// ranges).
+    #[cfg(test)]
+    pub(crate) fn run_files(&self) -> usize {
+        self.runs.iter().map(Vec::len).sum()
     }
 
     /// Adds one record to a sort that owns its budget.
@@ -411,6 +466,7 @@ impl Sorter {
 
     /// The run writer's buffer, of its share of the grant.
     fn out_buffer(&mut self) -> Vec<u8> {
+        self.outs = Vec::new();
         let (out, _, _) = split(self.memory as usize);
         let out = out.max(BLOCK);
         if self.out.capacity() < out {
@@ -421,28 +477,173 @@ impl Sorter {
         std::mem::take(&mut self.out)
     }
 
-    /// Sorts the index of the arena by key.
+    /// Sorts the index of the arena by key, in [`Sorter::parts`] parts of
+    /// at least [`MIN_PART`] records, one thread each when there are
+    /// several; [`Sorter::parts`] then holds the end of each part.
     fn sort_index(&mut self) {
         let arena = &self.arena;
-        self.index
-            .sort_unstable_by(|&a, &b| record(arena, a).0.cmp(record(arena, b).0));
+        let index = &mut self.index;
+        let n = index.len();
+        let parts = self.workers.min(n / MIN_PART).max(1);
+        let size = n.div_ceil(parts).max(1);
+        let by_key = |a: &usize, b: &usize| record(arena, *a).0.cmp(record(arena, *b).0);
+        if parts == 1 {
+            index.sort_unstable_by(by_key);
+        } else {
+            // PERF: the parts sort in place on their own threads; the merge
+            // that reads them needs no buffer (module documentation).
+            std::thread::scope(|s| {
+                for part in index.chunks_mut(size) {
+                    s.spawn(move || part.sort_unstable_by(by_key));
+                }
+            });
+        }
+        self.parts.clear();
+        let mut end = 0;
+        while end < n {
+            end = (end + size).min(n);
+            self.parts.push(end);
+        }
     }
 
-    /// Writes the arena, sorted, as a new run.
+    /// Writes the arena, sorted, as a new run: in key ranges, one file per
+    /// range written on its own thread, when the index was sorted in
+    /// several parts and the write buffer holds a block per range
+    /// ([`Sorter::spill_ranges`]); else as one file.
     fn spill(&mut self) -> Result<()> {
         if self.index.is_empty() {
             return Ok(());
         }
         self.sort_index();
+        let (out, _, _) = split(self.memory as usize);
+        let ranges = self.parts.len().min(out.max(BLOCK) / BLOCK);
+        if ranges > 1 {
+            return self.spill_ranges(ranges, out.max(BLOCK));
+        }
         let out = self.out_buffer();
         let mut w = SpillWriter::new(self.dir.create()?, out)?;
-        for &at in &self.index {
+        let mut parts = PartMerge::new(&self.parts, &self.arena, &self.index);
+        while let Some(at) = parts.next(&self.arena, &self.index) {
             let (k, v, _) = record(&self.arena, at);
             write_record(&mut w, k, v)?;
         }
         let (mut run, out) = w.finish()?;
         run.close();
         self.out = out;
+        self.runs.push(vec![run]);
+        self.arena.clear();
+        self.index.clear();
+        Ok(())
+    }
+
+    /// [`Sorter::spill`] in `ranges` key ranges (rmp #216, #219): the
+    /// splitting keys are chosen by regular sampling of the sorted parts,
+    /// as Parallel Sorting by Regular Sampling does (Shi and Schaeffer,
+    /// "Parallel sorting by regular sampling", J. Parallel Distrib.
+    /// Comput. 14(4), 1992): `ranges - 1` evenly spaced keys of each part,
+    /// sorted, every `ranges`-th of them a splitter. Each range is merged
+    /// from its slice of every part and written to its own file on its own
+    /// thread, with a share of the write buffer (`out` bytes in all), so
+    /// the run is its files in range order. The merge that reads the run
+    /// reads its files one after the other ([`Merge`]): the run is the one
+    /// a single file would hold, record for record, as the keys of a sort
+    /// with workers are unique. GNU libstdc++'s parallel mode splits a
+    /// multiway merge the same way (`parallel/multiway_merge.h`,
+    /// `multiway_merge_sampling_splitting`; studied, nothing copied).
+    fn spill_ranges(&mut self, ranges: usize, out: usize) -> Result<()> {
+        let arena = &self.arena;
+        let key = |at: usize| record(arena, at).0;
+        // The parts, as index ranges.
+        let mut parts = Vec::with_capacity(self.parts.len());
+        let mut start = 0;
+        for &end in &self.parts {
+            parts.push((start, end));
+            start = end;
+        }
+        let index = &self.index;
+        let mut samples: Vec<usize> = Vec::with_capacity(parts.len() * ranges);
+        for &(s, e) in &parts {
+            for j in 1..ranges {
+                if e > s {
+                    samples.push(index[s + (e - s) * j / ranges]);
+                }
+            }
+        }
+        samples.sort_unstable_by(|a, b| key(*a).cmp(key(*b)));
+        let splitters: Vec<&[u8]> = (1..ranges)
+            .map(|k| key(samples[(samples.len() * k / ranges).min(samples.len() - 1)]))
+            .collect();
+        // For each range, its slice of every part: the records whose keys
+        // are at or above the range's splitter and below the next one.
+        let cut =
+            |p: (usize, usize), k: &[u8]| p.0 + index[p.0..p.1].partition_point(|&at| key(at) < k);
+        let mut slices: Vec<Vec<(usize, usize)>> = Vec::with_capacity(ranges);
+        for r in 0..ranges {
+            slices.push(
+                parts
+                    .iter()
+                    .map(|&p| {
+                        let lo = if r == 0 {
+                            p.0
+                        } else {
+                            cut(p, splitters[r - 1])
+                        };
+                        let hi = if r + 1 == ranges {
+                            p.1
+                        } else {
+                            cut(p, splitters[r])
+                        };
+                        (lo, hi.max(lo))
+                    })
+                    .collect(),
+            );
+        }
+        slices.retain(|sl| sl.iter().any(|&(lo, hi)| hi > lo));
+        // The write buffers: the single one is freed first, so that the
+        // sort never holds more than its share.
+        let each = (out / slices.len()).max(BLOCK) / BLOCK * BLOCK;
+        self.out = Vec::new();
+        self.outs.retain(|b| b.capacity() == each);
+        self.outs.truncate(slices.len());
+        while self.outs.len() < slices.len() {
+            self.outs.push(Vec::with_capacity(each));
+        }
+        let mut files = Vec::with_capacity(slices.len());
+        for _ in 0..slices.len() {
+            files.push(self.dir.create()?);
+        }
+        let bufs = std::mem::take(&mut self.outs);
+        let written: Vec<Result<(SpillFile, Vec<u8>)>> = std::thread::scope(|sc| {
+            let handles: Vec<_> = slices
+                .into_iter()
+                .zip(files)
+                .zip(bufs)
+                .map(|((sl, file), buf)| {
+                    sc.spawn(move || -> Result<(SpillFile, Vec<u8>)> {
+                        let mut w = SpillWriter::new(file, buf)?;
+                        let mut m = PartMerge::of(&sl, arena, index);
+                        while let Some(at) = m.next(arena, index) {
+                            let (k, v, _) = record(arena, at);
+                            write_record(&mut w, k, v)?;
+                        }
+                        w.finish()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|p| std::panic::resume_unwind(p)))
+                .collect()
+        });
+        let mut run = Vec::with_capacity(written.len());
+        for w in written {
+            // On an error the files written so far are dropped, which
+            // removes them.
+            let (mut f, buf) = w?;
+            f.close();
+            run.push(f);
+            self.outs.push(buf);
+        }
         self.runs.push(run);
         self.arena.clear();
         self.index.clear();
@@ -457,7 +658,7 @@ impl Sorter {
         let (mut run, out) = w.finish()?;
         run.close();
         self.out = out;
-        self.runs.push(run);
+        self.runs.push(vec![run]);
         Ok(())
     }
 
@@ -493,8 +694,9 @@ impl Sorter {
     ) -> std::result::Result<Sorted, B::Error> {
         if self.runs.is_empty() {
             self.sort_index();
+            let parts = PartMerge::new(&self.parts, &self.arena, &self.index);
             return Ok(Sorted {
-                inner: Inner::Memory { at: 0 },
+                inner: Inner::Memory { parts, last: None },
                 arena: self.arena,
                 index: self.index,
                 own: None,
@@ -507,6 +709,7 @@ impl Sorter {
         self.arena = Vec::new();
         self.index = Vec::new();
         self.out = Vec::new();
+        self.outs = Vec::new();
         // A refill keeps the part of a record already read and adds at
         // least one whole block.
         let read = (self.longest + BLOCK).max(MIN_READ);
@@ -529,7 +732,7 @@ impl Sorter {
                 .min(fan_in - 1)
                 .max(2)
                 .min(self.runs.len());
-            let inputs: Vec<SpillFile> = self.runs.drain(..group).collect();
+            let inputs: Vec<Vec<SpillFile>> = self.runs.drain(..group).collect();
             let buf = (left - heap) / group - heap;
             let mut m = Merge::open(inputs, buf)?;
             let mut w = SpillWriter::new(self.dir.create()?, Vec::with_capacity(out))?;
@@ -541,7 +744,7 @@ impl Sorter {
             run.close();
             // Removes the merged runs.
             drop(m);
-            self.runs.push(run);
+            self.runs.push(vec![run]);
         }
         let buf = (memory - heap) / self.runs.len() - heap;
         let merge = Merge::open(std::mem::take(&mut self.runs), buf)?;
@@ -552,6 +755,95 @@ impl Sorter {
             own: None,
             records: self.records,
         })
+    }
+}
+
+/// The merge of the sorted parts of a run's index ([`Sorter::sort_index`]):
+/// a binary min-heap of parts by their current key, then part number. One
+/// part is read in order with no comparison.
+struct PartMerge {
+    /// The next position and the end of each part.
+    pos: Vec<(usize, usize)>,
+    /// The parts with records left, as a min-heap.
+    heap: Vec<usize>,
+}
+
+impl PartMerge {
+    fn new(ends: &[usize], arena: &[u8], index: &[usize]) -> PartMerge {
+        let mut ranges = Vec::with_capacity(ends.len());
+        let mut start = 0;
+        for &end in ends {
+            ranges.push((start, end));
+            start = end;
+        }
+        PartMerge::of(&ranges, arena, index)
+    }
+
+    /// The merge of the sorted index ranges `ranges`.
+    fn of(ranges: &[(usize, usize)], arena: &[u8], index: &[usize]) -> PartMerge {
+        let mut m = PartMerge {
+            pos: ranges.to_vec(),
+            heap: Vec::with_capacity(ranges.len()),
+        };
+        for p in 0..m.pos.len() {
+            if m.pos[p].0 < m.pos[p].1 {
+                m.heap.push(p);
+                m.up(m.heap.len() - 1, arena, index);
+            }
+        }
+        m
+    }
+
+    /// Whether part `a`'s current record comes before part `b`'s.
+    fn before(&self, a: usize, b: usize, arena: &[u8], index: &[usize]) -> bool {
+        let ka = record(arena, index[self.pos[a].0]).0;
+        let kb = record(arena, index[self.pos[b].0]).0;
+        (ka, a) < (kb, b)
+    }
+
+    fn up(&mut self, mut i: usize, arena: &[u8], index: &[usize]) {
+        while i > 0 {
+            let p = (i - 1) / 2;
+            if !self.before(self.heap[i], self.heap[p], arena, index) {
+                return;
+            }
+            self.heap.swap(i, p);
+            i = p;
+        }
+    }
+
+    fn down(&mut self, mut i: usize, arena: &[u8], index: &[usize]) {
+        loop {
+            let (l, r) = (2 * i + 1, 2 * i + 2);
+            let mut m = i;
+            if l < self.heap.len() && self.before(self.heap[l], self.heap[m], arena, index) {
+                m = l;
+            }
+            if r < self.heap.len() && self.before(self.heap[r], self.heap[m], arena, index) {
+                m = r;
+            }
+            if m == i {
+                return;
+            }
+            self.heap.swap(i, m);
+            i = m;
+        }
+    }
+
+    /// The arena offset of the next record in key order.
+    fn next(&mut self, arena: &[u8], index: &[usize]) -> Option<usize> {
+        let p = *self.heap.first()?;
+        let at = index[self.pos[p].0];
+        self.pos[p].0 += 1;
+        if self.pos[p].0 == self.pos[p].1 {
+            let last = self.heap.pop()?;
+            if self.heap.is_empty() {
+                return Some(at);
+            }
+            self.heap[0] = last;
+        }
+        self.down(0, arena, index);
+        Some(at)
     }
 }
 
@@ -583,9 +875,12 @@ impl Ord for Head {
     }
 }
 
-/// A k-way merge of runs. Dropping it removes them.
+/// A k-way merge of runs, each run read file after file. Dropping it
+/// removes them.
 struct Merge {
     readers: Vec<RecordReader>,
+    /// The files of each run after the one its reader reads.
+    rest: Vec<std::collections::VecDeque<SpillFile>>,
     heap: BinaryHeap<Head>,
     /// The run whose record was returned last; it advances on the next call.
     last: Option<usize>,
@@ -593,30 +888,54 @@ struct Merge {
 }
 
 impl Merge {
-    fn open(runs: Vec<SpillFile>, buf: usize) -> Result<Merge> {
+    fn open(runs: Vec<Vec<SpillFile>>, buf: usize) -> Result<Merge> {
         let mut m = Merge {
             readers: Vec::with_capacity(runs.len()),
+            rest: Vec::with_capacity(runs.len()),
             heap: BinaryHeap::with_capacity(runs.len()),
             last: None,
             spare: Vec::new(),
         };
-        for (i, mut run) in runs.into_iter().enumerate() {
-            run.reopen()?;
-            let mut reader = RecordReader::new(run, Vec::with_capacity(buf));
-            if reader.fill()? {
-                let key = reader.current().0.to_vec();
+        for run in runs {
+            let mut files: std::collections::VecDeque<SpillFile> = run.into();
+            let Some(mut first) = files.pop_front() else {
+                continue;
+            };
+            let i = m.readers.len();
+            first.reopen()?;
+            m.readers
+                .push(RecordReader::new(first, Vec::with_capacity(buf)));
+            m.rest.push(files);
+            if m.fill(i)? {
+                let key = m.readers[i].current().0.to_vec();
                 m.heap.push(Head { key, run: i });
             }
-            m.readers.push(reader);
         }
         Ok(m)
     }
 
+    /// [`RecordReader::fill`] of run `i`, which goes on to the run's next
+    /// file at the end of one, removing the one read.
+    fn fill(&mut self, i: usize) -> Result<bool> {
+        loop {
+            if self.readers[i].fill()? {
+                return Ok(true);
+            }
+            let Some(mut next) = self.rest[i].pop_front() else {
+                return Ok(false);
+            };
+            next.reopen()?;
+            let buf = self.readers[i].take_buf();
+            // The reader of the file read is replaced, which removes it.
+            self.readers[i] = RecordReader::new(next, buf);
+        }
+    }
+
     fn next(&mut self) -> Result<Option<(&[u8], &[u8])>> {
         if let Some(run) = self.last.take() {
-            let r = &mut self.readers[run];
-            r.advance();
-            if r.fill()? {
+            self.readers[run].advance();
+            if self.fill(run)? {
+                let r = &self.readers[run];
                 let mut key = self.spare.pop().unwrap_or_default();
                 key.clear();
                 key.extend_from_slice(r.current().0);
@@ -634,7 +953,12 @@ impl Merge {
 }
 
 enum Inner {
-    Memory { at: usize },
+    /// The arena, read through the merge of its index's parts; `last` is
+    /// the offset of the record returned last.
+    Memory {
+        parts: PartMerge,
+        last: Option<usize>,
+    },
     Merge(Merge),
 }
 
@@ -663,11 +987,12 @@ impl Sorted {
     /// error for a block that fails its CRC-32C.
     pub(crate) fn next_record(&mut self) -> Result<Option<(&[u8], &[u8])>> {
         match &mut self.inner {
-            Inner::Memory { at } => {
-                let Some(&off) = self.index.get(*at) else {
+            Inner::Memory { parts, last } => {
+                let Some(off) = parts.next(&self.arena, &self.index) else {
+                    *last = None;
                     return Ok(None);
                 };
-                *at += 1;
+                *last = Some(off);
                 let (k, v, _) = record(&self.arena, off);
                 Ok(Some((k, v)))
             }
@@ -685,13 +1010,10 @@ impl Sorted {
     /// None; the signature matches [`Sorted::next_record`].
     pub(crate) fn current(&self) -> Result<Option<(&[u8], &[u8])>> {
         Ok(match &self.inner {
-            Inner::Memory { at } => match at.checked_sub(1).and_then(|i| self.index.get(i)) {
-                Some(&off) => {
-                    let (k, v, _) = record(&self.arena, off);
-                    Some((k, v))
-                }
-                None => None,
-            },
+            Inner::Memory { last, .. } => last.map(|off| {
+                let (k, v, _) = record(&self.arena, off);
+                (k, v)
+            }),
             Inner::Merge(m) => m.last.map(|run| m.readers[run].current()),
         })
     }
@@ -714,6 +1036,304 @@ impl Sorted {
                 .iter()
                 .map(|r| r.file().path().to_path_buf())
                 .collect(),
+        }
+    }
+}
+
+/// A batch of records of a [`Prefetched`] sort, laid out as a run's
+/// records are ([`put_record`]), and the reservation of the bytes it holds
+/// past the batch size, for a record longer than a batch.
+struct Batch {
+    buf: Vec<u8>,
+    extra: Option<Reservation>,
+}
+
+/// A finished sort merged ahead of its reader on a thread of its own
+/// ([`Sorted::prefetch`]; rmp #216): the thread fills batches of whole
+/// records while the reader uses the previous one, as a pipeline stage. Two
+/// batches exist, reserved from the cap when the reader is created; a
+/// record longer than a batch grows its batch, the growth reserved first.
+/// The batch size is rounded up to one block.
+/// Dropping the reader stops the thread, which removes the runs.
+pub(crate) struct Prefetched {
+    rx: Option<Receiver<Result<Batch>>>,
+    back: Option<SyncSender<Batch>>,
+    cur: Batch,
+    at: usize,
+    /// The offset in `cur` of the record returned last.
+    last: Option<usize>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    _reserved: Option<Reservation>,
+}
+
+impl Sorted {
+    /// Merges the sort ahead of its reader in batches of `batch` bytes
+    /// ([`Prefetched`]), reserving the two batches from the cap if
+    /// `reserve`, else the caller has charged them. Returns the sort
+    /// unchanged, boxed, when the cap cannot hold the two batches or no thread can
+    /// be started.
+    pub(crate) fn prefetch(
+        self,
+        engine: &Engine,
+        batch: usize,
+        reserve: bool,
+    ) -> std::result::Result<Prefetched, Box<Sorted>> {
+        let batch = batch.max(BLOCK);
+        let reserved = if reserve {
+            match engine.core().pool.reserve(2 * batch as u64) {
+                Ok(r) => Some(r),
+                Err(_) => return Err(Box::new(self)),
+            }
+        } else {
+            None
+        };
+        let (tx, rx) = sync_channel::<Result<Batch>>(1);
+        let (back, back_rx) = sync_channel::<Batch>(2);
+        let core = engine.core_arc();
+        // The sort is handed over once the thread runs, so that it comes
+        // back if no thread can be started.
+        let (give, take) = sync_channel::<Sorted>(1);
+        let started = std::thread::Builder::new()
+            .name("lpg-sort-merge".into())
+            .spawn(move || {
+                let Ok(sorted) = take.recv() else {
+                    return;
+                };
+                merge_ahead(sorted, &core, batch, &tx, &back_rx);
+            });
+        let Ok(thread) = started else {
+            return Err(Box::new(self));
+        };
+        if let Err(e) = give.send(self) {
+            // The thread ended before it took the sort: only a panic does.
+            let _ = thread.join();
+            return Err(Box::new(e.0));
+        }
+        Ok(Prefetched {
+            rx: Some(rx),
+            back: Some(back),
+            cur: Batch {
+                buf: Vec::new(),
+                extra: None,
+            },
+            at: 0,
+            last: None,
+            thread: Some(thread),
+            _reserved: reserved,
+        })
+    }
+}
+
+/// The loop of a [`Prefetched`] thread: batches of `sorted`'s records to
+/// `tx`, the reader's used batches back from `back`.
+fn merge_ahead(
+    mut sorted: Sorted,
+    core: &Arc<super::engine::Core>,
+    batch: usize,
+    tx: &SyncSender<Result<Batch>>,
+    back: &Receiver<Batch>,
+) {
+    let mut free = vec![
+        Batch {
+            buf: Vec::with_capacity(batch),
+            extra: None,
+        },
+        Batch {
+            buf: Vec::with_capacity(batch),
+            extra: None,
+        },
+    ];
+    // Whether the record read last is not in a batch yet.
+    let mut carry = false;
+    loop {
+        let mut b = match free.pop() {
+            Some(b) => b,
+            None => match back.recv() {
+                Ok(b) => b,
+                Err(_) => return,
+            },
+        };
+        if b.buf.capacity() > batch {
+            // Back to the batch size; the growth's reservation goes with it.
+            b.buf = Vec::with_capacity(batch);
+            b.extra = None;
+        }
+        b.buf.clear();
+        let mut done = false;
+        if carry {
+            carry = false;
+            if let Ok(Some((k, v))) = sorted.current()
+                && let Err(e) = put(&mut b, k, v, core)
+            {
+                let _ = tx.send(Err(e));
+                return;
+            }
+        }
+        loop {
+            match sorted.next_record() {
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    return;
+                }
+                Ok(None) => {
+                    done = true;
+                    break;
+                }
+                Ok(Some((k, v))) => {
+                    if !b.buf.is_empty() && b.buf.len() + HEAD + k.len() + v.len() > batch {
+                        carry = true;
+                        break;
+                    }
+                    if let Err(e) = put(&mut b, k, v, core) {
+                        let _ = tx.send(Err(e));
+                        return;
+                    }
+                }
+            }
+        }
+        if !b.buf.is_empty() && tx.send(Ok(b)).is_err() {
+            return;
+        }
+        if done {
+            return;
+        }
+    }
+}
+
+/// Appends a record to `b`, reserving first what it holds past its
+/// capacity.
+fn put(b: &mut Batch, key: &[u8], value: &[u8], core: &Arc<super::engine::Core>) -> Result<()> {
+    let len = HEAD + key.len() + value.len();
+    let free = b.buf.capacity() - b.buf.len();
+    if free < len {
+        let more = len - free;
+        let r = core.pool.reserve(more as u64)?;
+        match &mut b.extra {
+            Some(h) => h.absorb(r),
+            None => b.extra = Some(r),
+        }
+        b.buf.reserve_exact(len);
+    }
+    put_record(&mut b.buf, key, value);
+    Ok(())
+}
+
+impl Prefetched {
+    /// The next record, or `None` after the last.
+    ///
+    /// # Errors
+    ///
+    /// As [`Sorted::next_record`]; [`Error::MemoryLimit`] when a record
+    /// longer than a batch does not fit the cap.
+    pub(crate) fn next_record(&mut self) -> Result<Option<(&[u8], &[u8])>> {
+        if self.at >= self.cur.buf.len() {
+            let used = std::mem::replace(
+                &mut self.cur,
+                Batch {
+                    buf: Vec::new(),
+                    extra: None,
+                },
+            );
+            if used.buf.capacity() > 0
+                && let Some(b) = &self.back
+            {
+                // Never full: the thread holds the other batch.
+                let _ = b.try_send(used);
+            }
+            self.last = None;
+            let got = match &self.rx {
+                Some(rx) => rx.recv(),
+                None => return Ok(None),
+            };
+            match got {
+                Ok(Ok(b)) => {
+                    self.cur = b;
+                    self.at = 0;
+                }
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    // The thread ended: after the last batch, or in a panic,
+                    // which must not read as the end of the records.
+                    self.rx = None;
+                    if let Some(t) = self.thread.take()
+                        && let Err(p) = t.join()
+                    {
+                        std::panic::resume_unwind(p);
+                    }
+                    return Ok(None);
+                }
+            }
+        }
+        let at = self.at;
+        let (k, v, len) = record(&self.cur.buf, at);
+        self.at += len;
+        self.last = Some(at);
+        Ok(Some((k, v)))
+    }
+
+    /// The record [`Prefetched::next_record`] returned last, again, as
+    /// [`Sorted::current`].
+    pub(crate) fn current(&self) -> Option<(&[u8], &[u8])> {
+        self.last.map(|at| {
+            let (k, v, _) = record(&self.cur.buf, at);
+            (k, v)
+        })
+    }
+}
+
+impl Drop for Prefetched {
+    fn drop(&mut self) {
+        // Closing both channels ends the thread at its next send or
+        // receive; joining it removes the runs before the drop returns.
+        self.rx = None;
+        self.back = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// The records of a finished sort, read directly or merged ahead
+/// ([`Records::new`]).
+pub(crate) enum Records {
+    Direct(Sorted),
+    Ahead(Prefetched),
+}
+
+impl Records {
+    /// `sorted`, merged ahead in batches of `batch` bytes if `ahead` and
+    /// the cap holds them ([`Sorted::prefetch`]), else read directly.
+    pub(crate) fn new(sorted: Sorted, engine: &Engine, ahead: bool, batch: usize) -> Records {
+        if !ahead {
+            return Records::Direct(sorted);
+        }
+        match sorted.prefetch(engine, batch, true) {
+            Ok(p) => Records::Ahead(p),
+            Err(s) => Records::Direct(*s),
+        }
+    }
+
+    /// The next record, or `None` after the last.
+    ///
+    /// # Errors
+    ///
+    /// As [`Sorted::next_record`] and [`Prefetched::next_record`].
+    pub(crate) fn next_record(&mut self) -> Result<Option<(&[u8], &[u8])>> {
+        match self {
+            Records::Direct(s) => s.next_record(),
+            Records::Ahead(p) => p.next_record(),
+        }
+    }
+
+    /// The record returned last, again ([`Sorted::current`]).
+    ///
+    /// # Errors
+    ///
+    /// None; the signature matches [`Records::next_record`].
+    pub(crate) fn current(&self) -> Result<Option<(&[u8], &[u8])>> {
+        match self {
+            Records::Direct(s) => s.current(),
+            Records::Ahead(p) => Ok(p.current()),
         }
     }
 }

@@ -933,7 +933,16 @@ lpg_test! {
         let mut rng = ctx.stream("batch-bounds");
         let (mut worst_c, mut worst_b, mut removals, mut garbage_changes) = (0f64, 0f64, 0, 0);
         let mut grew = 0;
-        for case in 0..48 {
+        // At least 48 cases, then more until a batch removed a page and one
+        // changed the garbage tree: whether a random case empties a whole
+        // leaf depends on the seed, and both paths must be exercised. 480
+        // cases without them is a failure.
+        let mut cases = 0;
+        for case in 0..480 {
+            if case >= 48 && removals > 0 && garbage_changes > 0 {
+                break;
+            }
+            cases += 1;
             let (_d, e) = db();
             pause_gc(&e);
             let trees = e.create_trees(2).unwrap();
@@ -1081,14 +1090,17 @@ lpg_test! {
             worst_b = worst_b.max(m.taken as f64 / b.pages.max(1) as f64);
         }
         println!(
-            "48 cases: largest copies / C = {worst_c:.3}, pages / B = {worst_b:.3}; \
+            "{cases} cases: largest copies / C = {worst_c:.3}, pages / B = {worst_b:.3}; \
              {removals} removals, {garbage_changes} garbage leaf changes, {grew} trees grew"
         );
         assert!(
             removals > 0,
-            "no batch removed a page: the delete paths were not exercised"
+            "no batch of {cases} cases removed a page: the delete paths were not exercised"
         );
-        assert!(garbage_changes > 0, "no batch changed the garbage tree");
+        assert!(
+            garbage_changes > 0,
+            "no batch of {cases} cases changed the garbage tree"
+        );
     }
 }
 

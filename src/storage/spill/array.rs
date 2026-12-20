@@ -15,6 +15,22 @@
 //!   buffers (R-PG @ `71e406c` `src/backend/storage/file/buffile.c:104`).
 //!   Readers on several threads share one array: [`StorageFile::read_at`]
 //!   takes `&self`. Every block read is counted ([`BlockArray::reads`]).
+//! - **Verified blocks** (rmp #218). An array whose cache is on
+//!   ([`BlockArray::cache`]) keeps the blocks it read and checked, so a
+//!   block is read and checked once while it stays cached: a direct-mapped
+//!   table of one slot per block, at most [`MAX_SLOTS`], block `b` in slot
+//!   `b mod slots`, each slot under its own lock, shared by every reader.
+//!   A block that finds its slot held by another replaces it in place. A
+//!   slot's buffer is reserved from the cap when the slot is first filled,
+//!   within the budget the arrays of one projection share
+//!   ([`CacheBudget`]); past the budget, or when the cap refuses, the block
+//!   is read as before, into a buffer of the reader. One slot per reader
+//!   thread was measured first: it serves accesses in order (PageRank's row
+//!   offsets and targets) but not the random accesses of BFS's output rows
+//!   (rmp #218 FINDING). This is RocksDB's block cache, sharded by key and
+//!   held within a capacity (R-ROCKSDB @ `ba631ad`
+//!   `include/rocksdb/cache.h:140-149`; Apache-2.0, studied), with one
+//!   entry per shard and no eviction order.
 //! - **[`CsrBuilder`].** A compressed sparse row array (`row` offsets,
 //!   `col` targets and an optional 64-bit payload, petgraph 0.8.3's `Csr`
 //!   layout) built from `(u, v, tie, payload)` entries in any order by one
@@ -26,11 +42,16 @@
 //!   bits, in `tie` order.
 
 use std::marker::PhantomData;
+// `std` directly, not `crate::sync`: no model checker runs the readers of
+// a projection, whose threads are `std::thread::scope` threads.
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use super::super::sort::Sorter;
 use super::{BLOCK, BLOCK_HEAD, Budget, PAYLOAD, SpillDir, SpillFile, SpillWriter, damaged};
+use crate::storage::engine::Core;
 use crate::storage::error::{Error, Result};
+use crate::storage::memory::Reservation;
 
 /// A fixed-width element of a [`BlockArray`].
 pub(crate) trait Elem: Copy + Default + Send + Sync + 'static {
@@ -74,12 +95,90 @@ impl Elem for f64 {
     }
 }
 
+/// Slots of an array's cache of verified blocks, at most (module
+/// documentation): 64 MiB of an array's blocks, a table of about 1 MiB.
+pub(crate) const MAX_SLOTS: u64 = 16384;
+
+/// The bytes the caches of one projection's arrays may hold, shared by
+/// them (module documentation).
+#[derive(Debug)]
+pub(crate) struct CacheBudget {
+    left: AtomicU64,
+}
+
+impl CacheBudget {
+    /// A budget of `bytes`.
+    pub(crate) fn new(bytes: u64) -> crate::sync::Arc<CacheBudget> {
+        crate::sync::Arc::new(CacheBudget {
+            left: AtomicU64::new(bytes),
+        })
+    }
+
+    /// Takes `n` bytes; `false`, taking nothing, if fewer are left.
+    fn take(&self, n: u64) -> bool {
+        // Relaxed: the counter guards no other memory.
+        let mut l = self.left.load(Ordering::Relaxed);
+        loop {
+            let Some(rest) = l.checked_sub(n) else {
+                return false;
+            };
+            match self
+                .left
+                .compare_exchange_weak(l, rest, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => return true,
+                Err(now) => l = now,
+            }
+        }
+    }
+
+    /// Gives back `n` bytes.
+    fn give(&self, n: u64) {
+        self.left.fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// One slot: the block it holds (`u64::MAX` for none), the bytes of its
+/// payload, its buffer and the reservation that pays for it.
+struct Slot {
+    block: u64,
+    len: usize,
+    buf: Box<[u8]>,
+    _res: Reservation,
+}
+
+/// The cache of verified blocks of an array.
+struct Cache {
+    core: crate::sync::Arc<Core>,
+    budget: crate::sync::Arc<CacheBudget>,
+    slots: Box<[Mutex<Option<Slot>>]>,
+}
+
+impl Drop for Cache {
+    fn drop(&mut self) {
+        let held = self
+            .slots
+            .iter_mut()
+            .map(|s| {
+                s.get_mut()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_some()
+            })
+            .filter(|held| *held)
+            .count() as u64;
+        self.budget.give(held * BLOCK as u64);
+    }
+}
+
 /// A block array (module documentation).
 pub(crate) struct BlockArray<T> {
     /// `None` for an array with no element.
     file: Option<SpillFile>,
     len: u64,
     reads: AtomicU64,
+    /// The verified blocks of its readers, once [`BlockArray::cache`] is
+    /// called.
+    cache: Option<Cache>,
     _t: PhantomData<T>,
 }
 
@@ -116,8 +215,65 @@ impl<T: Elem> BlockArray<T> {
         self.file.as_ref().map(SpillFile::path)
     }
 
-    /// Reads block `b` into `buf` and returns its payload bytes, checked.
-    fn block<'b>(&self, b: u64, buf: &'b mut [u8; BLOCK]) -> Result<&'b [u8]> {
+    /// Keeps the blocks its readers verify, their buffers reserved from
+    /// `core`'s cap within `budget` (module documentation).
+    pub(crate) fn cache(
+        &mut self,
+        core: crate::sync::Arc<Core>,
+        budget: crate::sync::Arc<CacheBudget>,
+    ) {
+        let slots = self.len.div_ceil(Self::PER_BLOCK).min(MAX_SLOTS);
+        if slots == 0 {
+            return;
+        }
+        self.cache = Some(Cache {
+            core,
+            budget,
+            slots: (0..slots).map(|_| Mutex::new(None)).collect(),
+        });
+    }
+
+    /// Calls `f` with the checked payload of block `b`: from its slot when
+    /// the slot holds it, else read into the slot, or into a buffer on the
+    /// stack when the array has no cache, or the budget or the cap refuses
+    /// a new slot's buffer.
+    fn with_block<R>(&self, b: u64, f: impl FnOnce(&[u8]) -> R) -> Result<R> {
+        if let Some(c) = &self.cache {
+            let mut g = c.slots[(b % c.slots.len() as u64) as usize]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if g.is_none() && c.budget.take(BLOCK as u64) {
+                match c.core.pool.reserve(BLOCK as u64) {
+                    Ok(res) => {
+                        *g = Some(Slot {
+                            block: u64::MAX,
+                            len: 0,
+                            buf: vec![0u8; BLOCK].into_boxed_slice(),
+                            _res: res,
+                        });
+                    }
+                    Err(_) => c.budget.give(BLOCK as u64),
+                }
+            }
+            if let Some(s) = g.as_mut() {
+                if s.block != b {
+                    // PERF: a block is read and checked once while it stays
+                    // in its slot (rmp #218).
+                    s.block = u64::MAX;
+                    s.len = self.block(b, &mut s.buf)?.len();
+                    s.block = b;
+                }
+                return Ok(f(&s.buf[BLOCK_HEAD..BLOCK_HEAD + s.len]));
+            }
+        }
+        let mut buf = [0u8; BLOCK];
+        let p = self.block(b, &mut buf)?;
+        Ok(f(p))
+    }
+
+    /// Reads block `b` into `buf`, [`BLOCK`] bytes, and returns its payload
+    /// bytes, checked.
+    fn block<'b>(&self, b: u64, buf: &'b mut [u8]) -> Result<&'b [u8]> {
         let file = self
             .file
             .as_ref()
@@ -153,10 +309,8 @@ impl<T: Elem> BlockArray<T> {
         if i >= self.len {
             return Err(Error::InvalidArgument("a block array index past its end"));
         }
-        let mut buf = [0u8; BLOCK];
-        let p = self.block(i / Self::PER_BLOCK, &mut buf)?;
         let off = (i % Self::PER_BLOCK) as usize * T::WIDTH;
-        Ok(T::take(&p[off..]))
+        self.with_block(i / Self::PER_BLOCK, |p| T::take(&p[off..]))
     }
 
     /// Elements `start .. start + out.len()` into `out`, one read per
@@ -173,18 +327,20 @@ impl<T: Elem> BlockArray<T> {
             .checked_add(out.len() as u64)
             .filter(|e| *e <= self.len)
             .ok_or(Error::InvalidArgument("a block array range past its end"))?;
-        let mut buf = [0u8; BLOCK];
         let mut i = start;
         let mut w = 0;
         while i < end {
             let b = i / Self::PER_BLOCK;
-            let p = self.block(b, &mut buf)?;
             let first = (i % Self::PER_BLOCK) as usize;
             let last = ((b + 1) * Self::PER_BLOCK).min(end);
-            for k in 0..(last - i) as usize {
-                out[w + k] = T::take(&p[(first + k) * T::WIDTH..]);
-            }
-            w += (last - i) as usize;
+            let n = (last - i) as usize;
+            let dst = &mut out[w..w + n];
+            self.with_block(b, |p| {
+                for (k, x) in dst.iter_mut().enumerate() {
+                    *x = T::take(&p[(first + k) * T::WIDTH..]);
+                }
+            })?;
+            w += n;
             i = last;
         }
         Ok(())
@@ -311,6 +467,7 @@ impl<T: Elem> ArrayWriter<T> {
             file,
             len: self.len,
             reads: AtomicU64::new(0),
+            cache: None,
             _t: PhantomData,
         })
     }

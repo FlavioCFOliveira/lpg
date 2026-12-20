@@ -41,7 +41,16 @@
 //!   larger than the pool does not evict other pages. PostgreSQL's
 //!   `BAS_BULKREAD` strategy (R-PG @ `71e406c`
 //!   `src/backend/storage/buffer/freelist.c:444-461, 528, 625-770`;
-//!   `src/backend/storage/buffer/README:213-243`).
+//!   `src/backend/storage/buffer/README:213-243`). A scan takes a ring
+//!   only when its tree is larger than a quarter of the slots
+//!   ([`Pool::ring_for`], rmp #229), as PostgreSQL's `initscan` takes its
+//!   ring only above a quarter of shared buffers (R-PG @ `e4c395d`
+//!   `src/backend/access/heap/heapam.c:401, 430`); a smaller tree is read
+//!   through the pool and stays cached. A read made of many cursors (a
+//!   chunk each) or ranges continues one ring (`LeafScan::bulk_with`). A
+//!   ring frame's reuse counts in
+//!   `page_cache.ring_reuses`, not as an eviction, as `pg_stat_io` counts
+//!   `reuses` apart from `evictions` (`bufmgr.c:2650-2665`).
 //! - **WAL before data.** A dirty frame is written only when its page LSN is
 //!   at most the durable LSN, and only into reserved space (TS-05). Pinned
 //!   frames are never evicted, so the pages a commit pins (TS-16 step 6)
@@ -72,6 +81,38 @@
 //!   `src/backend/storage/buffer/bufmgr.c:2711-2727, 4252`) and fails a
 //!   backend that finds no unpinned buffer (`freelist.c:265-276`).
 //!
+//! - **Reuse accounting** (rmp #197). Each frame records the statement
+//!   that mapped its page (a miss's load or a new page's creation), from
+//!   the thread's statement mark ([`counters::statement`]; 0 outside any
+//!   statement). A hit is a request served from the pool and counted in
+//!   `page_cache.hits`, a ring hit included. A hit of that same statement
+//!   counts in `page_cache.rereads_same_statement`; a hit of any other
+//!   statement, or outside a statement, marks the page reused, for good
+//!   until it is evicted. The integrity check's, the undo's and the
+//!   checkpoint's pins count no hit and change nothing. Each eviction (a
+//!   ring frame's reuse is not one)
+//!   counts in `page_cache.evicted_reused` if the page is marked reused
+//!   and in `page_cache.evicted_unused` otherwise, so the two add up to
+//!   `page_cache.evictions`; the unused count is the pages that no later
+//!   statement read before they were dropped (scan pollution), however
+//!   often their own statement re-read them: a query scan re-reads each
+//!   page many times (a leaf per batch, a node record per row), which the
+//!   first definition, any second hit, counted as reuse (FINDING 1687).
+//!   The boundary is the statement because a reader's own re-reads are
+//!   not a reuse in the references: Linux marks a folio accessed only
+//!   once when one read stream reads it several times (`mm/filemap.c`
+//!   `filemap_read`, `pos_same_folio`, studied only, GPL), and
+//!   PostgreSQL's ring keeps a bulk reader's own pins at usage 1, so
+//!   only another backend's pin makes a ring buffer "touched by someone
+//!   else" (R-PG @ `71e406c` `bufmgr.c:3339-3353`, `freelist.c:660-666`).
+//!   A cursor boundary would be finer than the statement but split one
+//!   statement's per-row point reads into separate readers. The owner is
+//!   separate from the usage count, which the sweep and the cleaner
+//!   lower, so a victim's usage count, always 0, cannot tell; PostgreSQL's
+//!   `pg_stat_io` splits evictions only by origin (`IOOP_EVICT`,
+//!   `IOOP_REUSE`, `bufmgr.c:2648-2665`). Refault distances
+//!   (`mm/workingset.c`) are not tracked.
+//!
 //! Hit and miss counts are kept per shard and sent to the metrics sink by
 //! [`Pool::publish_metrics`], which every checkpoint calls, so a hit makes
 //! no sink call. Evictions and dirty writes are sent as they happen.
@@ -84,12 +125,16 @@ use crate::sync::{
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
+use super::counters;
 use super::datafile::Datafile;
 use super::error::{Error, Health, Result};
 use super::memory::{MemoryAccountant, Reservation};
 use super::page::{self, PAGE_BYTES, PAGE_SIZE};
 use crate::obs::MetricsSink;
-use crate::obs::names::cache::{EVICTIONS, FLUSHES, HITS, PAGE_FAULTS};
+use crate::obs::names::cache::{
+    EVICTED_REUSED, EVICTED_UNUSED, EVICTIONS, FLUSHES, HITS, PAGE_FAULTS, REREADS_SAME_STATEMENT,
+    RING_REUSES,
+};
 
 /// Page-table shards; PostgreSQL uses 128 buffer-mapping partitions
 /// (`NUM_BUFFER_PARTITIONS`, R-PG `src/include/storage/lwlock.h`).
@@ -126,6 +171,10 @@ pub(crate) const CLEANER_PERIOD: std::time::Duration = std::time::Duration::from
 
 /// Page number of a frame that holds no page.
 const NO_PAGE: u64 = u64::MAX;
+
+/// [`Frame::owner`] of a page that served a hit of a statement other than
+/// the one that mapped it. No statement has this identifier.
+const REUSED: u64 = u64::MAX;
 
 /// Pins the pool's own threads take outside admission while a frame
 /// credit is set (module documentation, Admission), one at a time each:
@@ -218,6 +267,13 @@ struct Frame {
     /// Set by a writer under the write latch; cleared by eviction under the
     /// read latch after the page is written.
     dirty: AtomicBool,
+    /// The statement that mapped the page ([`counters::statement`]), or
+    /// [`REUSED`] once a hit of another statement served it (module
+    /// documentation, Reuse accounting). Set when a page is mapped, under
+    /// the shard's write latch while only the mapping thread pins the
+    /// frame; changed to [`REUSED`] by a hit while it pins the frame; read
+    /// by eviction after it sees its own pin as the only one.
+    owner: AtomicU64,
 }
 
 impl Frame {
@@ -228,6 +284,7 @@ impl Frame {
             pins: AtomicU32::new(EMPTY),
             usage: AtomicU32::new(0),
             dirty: AtomicBool::new(false),
+            owner: AtomicU64::new(counters::NO_STATEMENT),
         }
     }
 
@@ -244,6 +301,9 @@ struct Shard {
     map: RwLock<PageMap>,
     hits: AtomicU64,
     misses: AtomicU64,
+    /// Hits by the statement that mapped the page, before any other
+    /// statement's hit (`page_cache.rereads_same_statement`).
+    rereads: AtomicU64,
 }
 
 /// Frames with a page buffer, and the slots without one.
@@ -611,6 +671,9 @@ pub(crate) struct Counts {
     pub(crate) activation_waits: AtomicU64,
 }
 
+/// A function that frees memory of the cap ([`Pool::set_reclaim`]).
+pub(crate) type Reclaim = Box<dyn Fn() -> bool + Send + Sync>;
+
 /// The buffer pool of one database.
 pub(crate) struct Pool {
     frames: Box<[Frame]>,
@@ -630,8 +693,13 @@ pub(crate) struct Pool {
     health: Arc<Health>,
     durable_lsn: Arc<AtomicU64>,
     sink: Arc<dyn MetricsSink>,
-    /// Hits and misses already sent to the sink.
-    published: Mutex<(u64, u64)>,
+    /// Hits, misses and same-statement re-reads already sent to the sink.
+    published: Mutex<(u64, u64, u64)>,
+    /// Frees memory held by a cache that can give it back (the plan
+    /// cache, rmp #220) when the frames cannot: returns whether it freed
+    /// any. Set once, after the engine's state exists
+    /// ([`Pool::set_reclaim`]).
+    reclaim: std::sync::OnceLock<Reclaim>,
     /// Tests only: runs in [`Pool::write_new_page`] after the data-file
     /// write, with the frame's exclusive latch held.
     #[cfg(test)]
@@ -705,7 +773,9 @@ impl Sizing {
     }
 
     /// Bytes charged at creation other than the floor's page buffers: the
-    /// frame table and the page-table estimate.
+    /// frame table and the page-table estimate (the `bench` feature's
+    /// `cap_for`, rmp #122).
+    #[cfg(feature = "bench")]
     pub(crate) fn overhead_bytes(&self) -> u64 {
         self.fixed_bytes - self.floor_frames * PAGE_BYTES
     }
@@ -747,6 +817,7 @@ impl Pool {
                 )),
                 hits: AtomicU64::new(0),
                 misses: AtomicU64::new(0),
+                rereads: AtomicU64::new(0),
             })
             .collect();
         let frames: Box<[Frame]> = (0..slots).map(|_| Frame::empty()).collect();
@@ -772,7 +843,8 @@ impl Pool {
             health,
             durable_lsn,
             sink,
-            published: Mutex::new((0, 0)),
+            published: Mutex::new((0, 0, 0)),
+            reclaim: std::sync::OnceLock::new(),
             #[cfg(test)]
             after_direct_write: Mutex::new(None),
             #[cfg(test)]
@@ -840,6 +912,7 @@ impl Pool {
         let ticket = self.ticket()?;
         let shard = self.shard(page_no);
         if let Some(frame) = self.pin_mapped_as(&read_map(shard), page_no, ring.is_none()) {
+            self.mark_hit(shard, frame);
             shard.hits.fetch_add(1, Ordering::Relaxed);
             super::counters::hit();
             return Ok(PinnedPage {
@@ -961,6 +1034,31 @@ impl Pool {
         Some(frame)
     }
 
+    /// Accounts a hit on the page of pinned frame `frame` of `shard`
+    /// (module documentation, Reuse accounting): a hit of the statement
+    /// that mapped the page counts in the shard's same-statement re-reads;
+    /// any other hit marks the page [`REUSED`]. One read of the thread's
+    /// statement mark and one relaxed load on the frame the hit has just
+    /// pinned; then a relaxed add, or a store on the page's first reuse:
+    /// a hit takes no lock and allocates nothing. Relaxed suffices: the
+    /// owner was set under the shard latch this hit pinned through, and the
+    /// store happens before the hit's unpin (Release), which eviction's pin
+    /// (Acquire) follows before it reads the owner. Only [`REUSED`] is
+    /// stored here, so racing hits cannot undo a reuse.
+    fn mark_hit(&self, shard: &Shard, frame: u32) {
+        let f = &self.frames[frame as usize];
+        let owner = f.owner.load(Ordering::Relaxed);
+        if owner == REUSED {
+            return;
+        }
+        let statement = counters::statement();
+        if statement != counters::NO_STATEMENT && owner == statement {
+            shard.rereads.fetch_add(1, Ordering::Relaxed);
+        } else {
+            f.owner.store(REUSED, Ordering::Relaxed);
+        }
+    }
+
     /// Miss path: takes a frame, from `ring` for a bulk read, maps it to
     /// `page_no`, and reads the page under the frame's write latch, so hits
     /// on the same page wait for the read and then see its result. A page
@@ -988,6 +1086,7 @@ impl Pool {
                 drop(map);
                 drop(buf);
                 f.unpin();
+                self.mark_hit(shard, other);
                 shard.hits.fetch_add(1, Ordering::Relaxed);
                 super::counters::hit();
                 return Ok(PinnedPage {
@@ -999,6 +1098,7 @@ impl Pool {
             map.insert(page_no, frame);
             f.page.store(page_no, Ordering::Relaxed);
             f.usage.store(u32::from(!bulk), Ordering::Relaxed);
+            f.owner.store(counters::statement(), Ordering::Relaxed);
         }
         shard.misses.fetch_add(1, Ordering::Relaxed);
         super::counters::miss();
@@ -1066,6 +1166,7 @@ impl Pool {
                     map.insert(page_no, frame);
                     f.page.store(page_no, Ordering::Relaxed);
                     f.usage.store(1, Ordering::Relaxed);
+                    f.owner.store(counters::statement(), Ordering::Relaxed);
                     PinnedPage {
                         pool: self,
                         frame,
@@ -1375,6 +1476,22 @@ impl Pool {
         self.ring_frames
     }
 
+    /// Whether a bulk read of about `pages` pages goes through a ring:
+    /// only when it is larger than a quarter of the pages the cap could
+    /// hold (the frame table's slots); a smaller one reads through the
+    /// pool, its pages kept for later statements. PostgreSQL's `initscan`
+    /// takes its bulk-read ring only for a relation larger than a quarter
+    /// of shared buffers (R-PG @ `e4c395d`
+    /// `src/backend/access/heap/heapam.c:401, 430`; rmp #229).
+    pub(crate) fn ring_for(&self, pages: u64) -> bool {
+        pages > self.slots() / 4
+    }
+
+    /// The pages the cap could hold: the frame table's slots.
+    pub(crate) fn slots(&self) -> u64 {
+        self.frames.len() as u64
+    }
+
     /// The frame for a bulk read's miss (module documentation, Ring),
     /// pinned once by the caller and unmapped. Until the ring is full, a
     /// frame from [`Pool::take_frame`] joins it. Then its oldest frame is
@@ -1427,7 +1544,7 @@ impl Pool {
             f.unpin();
             return Ok(false);
         }
-        match self.detach(f) {
+        match self.detach_as(f, true) {
             Ok(true) => Ok(true),
             Ok(false) => {
                 f.unpin();
@@ -1645,6 +1762,15 @@ impl Pool {
     /// durable, then removes it from the page table if nobody else pinned or
     /// dirtied it meanwhile. Returns whether the frame is now free.
     fn detach(&self, f: &Frame) -> Result<bool> {
+        self.detach_as(f, false)
+    }
+
+    /// [`Pool::detach`], for a bulk read's reuse of its own ring frame
+    /// when `ring`: counted in `page_cache.ring_reuses`, not as an
+    /// eviction (rmp #229; PostgreSQL counts a strategy ring's reuse as
+    /// `IOOP_REUSE`, apart from `IOOP_EVICT`, R-PG @ `e4c395d`
+    /// `src/backend/storage/buffer/bufmgr.c:2650-2665`).
+    fn detach_as(&self, f: &Frame, ring: bool) -> Result<bool> {
         if f.dirty.load(Ordering::Acquire) && !self.flush(f)? {
             return Ok(false);
         }
@@ -1661,7 +1787,20 @@ impl Pool {
         map.remove(&page_no);
         f.page.store(NO_PAGE, Ordering::Relaxed);
         drop(map);
+        if ring {
+            self.sink.counter(RING_REUSES, 1);
+            return Ok(true);
+        }
         self.sink.counter(EVICTIONS, 1);
+        let reused = f.owner.load(Ordering::Relaxed) == REUSED;
+        self.sink.counter(
+            if reused {
+                EVICTED_REUSED
+            } else {
+                EVICTED_UNUSED
+            },
+            1,
+        );
         Ok(true)
     }
 
@@ -1720,10 +1859,16 @@ impl Pool {
             if let Some(r) = self.accountant.try_reserve(bytes) {
                 return Ok(r);
             }
-            if !self.shrink_one(true)? {
+            if !self.shrink_one(true)? && !self.reclaim.get().is_some_and(|f| f()) {
                 return Err(Error::MemoryLimit { requested: bytes });
             }
         }
+    }
+
+    /// Sets the function [`Pool::reserve`] calls when no frame can be
+    /// freed; it must not reserve, and runs on the reserving thread.
+    pub(crate) fn set_reclaim(&self, f: Reclaim) {
+        let _ = self.reclaim.set(f);
     }
 
     /// Reserves one page for a page copy of a commit's apply step (TS-16
@@ -1815,14 +1960,15 @@ impl Pool {
         Ok(true)
     }
 
-    /// Sends the hits and misses counted since the last call to the metrics
-    /// sink. The accounted bytes are published by the accountant on every
+    /// Sends the hits, misses and same-statement re-reads counted since the
+    /// last call to the metrics sink. The accounted bytes are published by the accountant on every
     /// change ([`MemoryAccountant`]).
     pub(crate) fn publish_metrics(&self) {
-        let (hits, misses) = self.shards.iter().fold((0, 0), |(h, m), s| {
+        let (hits, misses, rereads) = self.shards.iter().fold((0, 0, 0), |(h, m, r), s| {
             (
                 h + s.hits.load(Ordering::Relaxed),
                 m + s.misses.load(Ordering::Relaxed),
+                r + s.rereads.load(Ordering::Relaxed),
             )
         });
         let mut published = self
@@ -1831,7 +1977,9 @@ impl Pool {
             .unwrap_or_else(PoisonError::into_inner);
         self.sink.counter(HITS, hits - published.0);
         self.sink.counter(PAGE_FAULTS, misses - published.1);
-        *published = (hits, misses);
+        self.sink
+            .counter(REREADS_SAME_STATEMENT, rereads - published.2);
+        *published = (hits, misses, rereads);
     }
 
     /// Tests only: the page reads through [`Pool::fetch`] so far, hits and
@@ -1842,6 +1990,20 @@ impl Pool {
             .iter()
             .map(|s| s.hits.load(Ordering::Relaxed) + s.misses.load(Ordering::Relaxed))
             .sum()
+    }
+
+    /// Tests only: the hits, the misses and the same-statement re-reads so
+    /// far (`page_cache.hits`, `page_cache.page_faults` and
+    /// `page_cache.rereads_same_statement` before publication).
+    #[cfg(all(test, feature = "bench"))]
+    pub(crate) fn reuse_counts(&self) -> (u64, u64, u64) {
+        self.shards.iter().fold((0, 0, 0), |(h, m, r), s| {
+            (
+                h + s.hits.load(Ordering::Relaxed),
+                m + s.misses.load(Ordering::Relaxed),
+                r + s.rereads.load(Ordering::Relaxed),
+            )
+        })
     }
 }
 

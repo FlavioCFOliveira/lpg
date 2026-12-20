@@ -8,18 +8,20 @@ use std::path::{Path, PathBuf};
 use super::export::{Stored, each_edge, each_node};
 use super::*;
 use crate::catalog::{DEFAULT_GRAPH_ID, DEFAULT_SCHEMA_ID, TokenKind};
-use crate::lab::generator::{GenEdge, GenNode, property_graph};
 use crate::storage::engine::Engine;
 use crate::test_support::OWNER;
+use crate::test_support::generator::{GenEdge, GenNode, property_graph};
 use crate::tx::Isolation;
 use crate::types::Value;
 use crate::types::lexical::bit_eq;
 
 mod audit;
+mod csv_split;
 mod fast;
 mod formats;
 mod framework;
 mod import_spill;
+mod workers;
 
 /// Every request is allowed.
 pub(crate) fn allow(_: &[crate::auth::Request]) -> Result<(), Error> {

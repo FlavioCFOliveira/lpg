@@ -115,7 +115,21 @@ pub(crate) type Labelled = (Vec<String>, Vec<(String, Value)>);
 
 /// The callback a [`Source`] calls for each record: a record, or an
 /// invalid one the reader found; an `Err` stops the reading.
-pub(crate) type Sink<'a, T> = dyn FnMut(Result<T, Invalid>) -> Result<(), Error> + 'a;
+pub(crate) type Sink<'a, T> = dyn FnMut(Result<&T, Invalid>) -> Result<(), Error> + 'a;
+
+/// Hands `item` to `f`, lent: the caller drops the record after `f`
+/// returns (a parallel read drops it on the thread that made it, rmp
+/// #216).
+///
+/// # Errors
+///
+/// Those of `f`.
+pub(crate) fn give<T>(f: &mut Sink<'_, T>, item: Result<T, Invalid>) -> Result<(), Error> {
+    match item {
+        Ok(t) => f(Ok(&t)),
+        Err(inv) => f(Err(inv)),
+    }
+}
 
 /// The records of an import, nodes first, then edges (TS-26 Records). A
 /// format that allows edges before nodes reads its input twice (GraphML).

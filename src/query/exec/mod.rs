@@ -53,6 +53,9 @@ mod for_tests;
 #[cfg(test)]
 mod limit_tests;
 mod ops;
+mod path;
+#[cfg(test)]
+mod path_tests;
 pub(crate) mod profile;
 #[cfg(test)]
 mod spill_ops_tests;
@@ -61,8 +64,14 @@ mod spill_tests;
 #[cfg(test)]
 mod spill_write_tests;
 #[cfg(test)]
+mod statement_tests;
+#[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod value_query_tests;
 pub(crate) mod write;
+#[cfg(test)]
+mod write_delete_tests;
 
 /// The operators' spill counters, for the RAM-bound test (rmp #96).
 #[cfg(test)]
@@ -72,13 +81,15 @@ use std::collections::BTreeMap;
 
 use super::binder::{SessionCtx, bind};
 use super::bound::{Body, SessionCmd, StatementKind};
+use super::cache::{PlanCache, Scope};
 use super::expr::{Env, Slot};
 use super::graph_type::GraphType;
-use super::plan::{self, Description, Plan};
+use super::plan::{self, Description, Plan, PlanDeps};
 use crate::catalog::{Definition, Kind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::ast::EndTransaction;
+use crate::storage::counters;
 use crate::storage::error::Error as StorageError;
 use crate::storage::graph::Graph;
 use crate::storage::memory::Reservation;
@@ -137,6 +148,30 @@ impl Batch {
         self.rows += 1;
     }
 
+    /// A batch of the `rows` rows of `width` slots in `data`.
+    pub(crate) fn from_parts(width: usize, rows: usize, data: Vec<Value>) -> Batch {
+        debug_assert_eq!(data.len(), rows * width);
+        Batch { width, rows, data }
+    }
+
+    /// Keeps the rows `i` with `keep[i]`, in order, moved up in place;
+    /// `keep` has one flag per row.
+    pub(crate) fn keep_rows(&mut self, keep: &[bool]) {
+        debug_assert_eq!(keep.len(), self.rows);
+        let w = self.width;
+        let mut k = 0;
+        for (i, _) in keep.iter().enumerate().filter(|(_, k)| **k) {
+            if k != i {
+                for j in 0..w {
+                    self.data.swap(k * w + j, i * w + j);
+                }
+            }
+            k += 1;
+        }
+        self.data.truncate(k * w);
+        self.rows = k;
+    }
+
     /// Appends a row, moving its values.
     pub(crate) fn push_owned(&mut self, row: Vec<Value>) {
         debug_assert_eq!(row.len(), self.width);
@@ -189,8 +224,12 @@ pub(crate) type Check = crate::sync::Arc<dyn Fn(usize) -> Result<(), Error> + Se
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Counters {
     pub(crate) nodes_created: u64,
+    pub(crate) nodes_deleted: u64,
     pub(crate) edges_created: u64,
+    pub(crate) edges_deleted: u64,
     pub(crate) properties_set: u64,
+    pub(crate) labels_added: u64,
+    pub(crate) labels_removed: u64,
     pub(crate) catalog_updates: u64,
 }
 
@@ -206,8 +245,17 @@ pub(crate) struct State {
     pub(crate) graph_types: Vec<Option<GraphType>>,
     /// The argument rows of the `Apply` operators and subqueries running.
     pub(crate) args: Vec<Vec<Value>>,
-    /// The `EXISTS` subplans, taken out while one runs.
+    /// Emptied argument rows of `EXISTS` and value queries, for the next
+    /// ones (rmp #221): at most one per subquery level.
+    pub(crate) spare_args: Vec<Vec<Value>>,
+    /// The `EXISTS` and value query subplans, taken out while one runs.
     pub(crate) subs: Vec<Option<Box<dyn Operator>>>,
+    /// Per subplan: whether a value query runs once per execution
+    /// ([`crate::query::plan::Plan::once`], rmp #227).
+    pub(crate) once: Vec<bool>,
+    /// The value of each value query that runs once, after its first
+    /// evaluation.
+    pub(crate) sub_values: Vec<Option<Value>>,
     /// The statement clock.
     pub(crate) now: jiff::Timestamp,
     /// The session: its principal, home and current schema and graph, and
@@ -228,6 +276,9 @@ pub(crate) struct State {
     pub(crate) peak_memory: u64,
     /// PROFILE's statistics, by operator, when profiling.
     pub(crate) profile: Option<profile::Profiler>,
+    /// The algorithm phases of the profiled operator running now
+    /// ([`profile::AlgoPhases`]).
+    pub(crate) algo_phases: profile::AlgoPhases,
     /// The decoded records of the elements read last, for a statement
     /// that cannot write (rmp #168); `None` for any other.
     pub(crate) elements: Option<ElementCache>,
@@ -517,6 +568,12 @@ impl Held {
         self.peak
     }
 
+    /// The bytes recorded as held ([`Held::grow`]).
+    #[cfg(feature = "bench")]
+    pub(crate) fn used(&self) -> u64 {
+        self.used
+    }
+
     /// Keeps `bytes` held and releases the rest of the reservation, so an
     /// algorithm run hands its rows' share over without reserving it twice
     /// (rmp #64).
@@ -775,6 +832,27 @@ impl crate::storage::spill::Budget for WorkspaceBudget<'_, '_, '_> {
     }
 }
 
+impl Cx<'_> {
+    /// Pushes a copy of `row` as the argument row of a subquery, in an
+    /// emptied row of an earlier one when there is one.
+    ///
+    /// PERF: an `EXISTS` or value query runs once per row of its operator;
+    /// its argument row allocated each time (rmp #221).
+    fn push_arg(&mut self, row: &[Value]) {
+        let mut a = self.st.spare_args.pop().unwrap_or_default();
+        a.extend_from_slice(row);
+        self.st.args.push(a);
+    }
+
+    /// Pops the argument row [`Cx::push_arg`] pushed and keeps it, emptied.
+    fn pop_arg(&mut self) {
+        if let Some(mut a) = self.st.args.pop() {
+            a.clear();
+            self.st.spare_args.push(a);
+        }
+    }
+}
+
 impl Env for Cx<'_> {
     fn param(&self, i: usize) -> Value {
         self.st.params.get(i).cloned().unwrap_or(Value::Null)
@@ -787,28 +865,36 @@ impl Env for Cx<'_> {
                 .find(|(k, _)| *k == key)
                 .map_or(Value::Null, |(_, v)| v.clone())
         };
-        // An element no graph of the statement holds (deleted by another
-        // statement of the transaction): its properties read as NULL.
-        self.with_record(element, |r| match r {
-            ElementRecord::Node((_, props)) => find(props),
-            ElementRecord::Edge(e) => find(&e.props),
-            ElementRecord::Missing => Value::Null,
-        })
+        // An element no graph of the statement holds: 22G11 if this
+        // transaction deleted it, else its properties read as NULL.
+        let v = self.with_record(element, |r| match r {
+            ElementRecord::Node((_, props)) => Some(find(props)),
+            ElementRecord::Edge(e) => Some(find(&e.props)),
+            ElementRecord::Missing => None,
+        })?;
+        match v {
+            Some(v) => Ok(v),
+            None => self.referent(element).map(|()| Value::Null),
+        }
     }
 
     fn tokens(&mut self, element: &Value) -> Result<Vec<u64>, Error> {
-        self.with_record(element, |r| match r {
-            ElementRecord::Node((labels, _)) => labels.clone(),
-            ElementRecord::Edge(e) => vec![e.ty],
-            ElementRecord::Missing => Vec::new(),
-        })
+        let t = self.with_record(element, |r| match r {
+            ElementRecord::Node((labels, _)) => Some(labels.clone()),
+            ElementRecord::Edge(e) => Some(vec![e.ty]),
+            ElementRecord::Missing => None,
+        })?;
+        match t {
+            Some(t) => Ok(t),
+            None => self.referent(element).map(|()| Vec::new()),
+        }
     }
 
     fn exists(&mut self, sub: usize, row: &[Value]) -> Result<bool, Error> {
         let mut op = self.st.subs[sub]
             .take()
             .ok_or_else(|| super::expr::internal("a subquery that runs inside itself"))?;
-        self.st.args.push(row.to_vec());
+        self.push_arg(row);
         op.reset();
         let r = loop {
             match op.next_batch(self) {
@@ -818,12 +904,63 @@ impl Env for Cx<'_> {
                 Err(e) => break Err(e),
             }
         };
-        self.st.args.pop();
+        self.pop_arg();
         self.st.subs[sub] = Some(op);
         if let (Some(p), Ok(found)) = (&mut self.st.profile, &r) {
             p.evaluated(sub, *found);
         }
         r
+    }
+
+    /// Runs the subplan with `row` as its argument row and reads `column`
+    /// of its one row, as PostgreSQL runs an `EXPR_SUBLINK` subplan (R-PG
+    /// @ `71e406c` `src/backend/executor/nodeSubplan.c` `ExecScanSubPlan`):
+    /// no row is NULL, a second row fails. Re-run for every evaluation, as
+    /// [`Env::exists`] is (rmp #198), except a subplan the planner marks
+    /// uncorrelated ([`State::once`]): its first successful evaluation's
+    /// value is kept and returned for every later row of the execution, as
+    /// PostgreSQL runs an initplan once, when its value is first needed
+    /// (rmp #227; R-PG @ `e4c395d` `nodeSubplan.c:1095-1138`). An error is
+    /// not kept: the statement fails with it.
+    fn value_query(&mut self, sub: usize, column: Slot, row: &[Value]) -> Result<Value, Error> {
+        let once = self.st.once.get(sub).copied().unwrap_or(false);
+        if once && let Some(Some(v)) = self.st.sub_values.get(sub) {
+            return Ok(v.clone());
+        }
+        let mut op = self.st.subs[sub]
+            .take()
+            .ok_or_else(|| super::expr::internal("a subquery that runs inside itself"))?;
+        self.push_arg(row);
+        op.reset();
+        let mut value: Option<Value> = None;
+        let r = loop {
+            match op.next_batch(self) {
+                Ok(Some(b)) => {
+                    if b.len() > 1 || (value.is_some() && !b.is_empty()) {
+                        break Err(Error::new(
+                            codes::C22000,
+                            "data exception: a value query expression returned more than one row",
+                        ));
+                    }
+                    if let Some(r) = b.rows().next() {
+                        value = Some(r.get(column).cloned().unwrap_or(Value::Null));
+                    }
+                }
+                Ok(None) => break Ok(()),
+                Err(e) => break Err(e),
+            }
+        };
+        self.pop_arg();
+        self.st.subs[sub] = Some(op);
+        r?;
+        if let Some(p) = &mut self.st.profile {
+            p.evaluated(sub, value.is_some());
+        }
+        let value = value.unwrap_or(Value::Null);
+        if once && let Some(slot) = self.st.sub_values.get_mut(sub) {
+            *slot = Some(value.clone());
+        }
+        Ok(value)
     }
 
     fn now(&self) -> jiff::Timestamp {
@@ -837,9 +974,46 @@ impl Env for Cx<'_> {
     fn token(&self, kind: crate::catalog::TokenKind, name: &str) -> Option<u64> {
         self.tx.engine().token_id(kind, name)
     }
+
+    fn endpoints(&mut self, edge: &Value) -> Result<Option<(u64, u64)>, Error> {
+        self.with_record(edge, |r| match r {
+            ElementRecord::Edge(e) => Some((e.src, e.dst)),
+            _ => None,
+        })
+    }
 }
 
 impl Cx<'_> {
+    /// Fails with 22G11, "reference value, referent deleted", when
+    /// `element` is a node or edge that this transaction deleted in a graph
+    /// of the statement: a statement that reads or writes an element after
+    /// a `DELETE` of it (gql-compat `condition/22g11/property-of-a-node-just-deleted`,
+    /// ISO subclauses 13.5 and 20.11). Called only for an element no graph
+    /// of the statement holds.
+    ///
+    /// # Errors
+    ///
+    /// As above; errors of [`Transaction::deleted_here`].
+    pub(crate) fn referent(&mut self, element: &Value) -> Result<(), Error> {
+        let (node, id) = match *element {
+            Value::Node(id) => (true, id),
+            Value::Edge(id) => (false, id),
+            _ => return Ok(()),
+        };
+        for g in &self.st.graphs {
+            if self.tx.deleted_here(g, node, id)? {
+                return Err(Error::new(
+                    codes::C22G11,
+                    format!(
+                        "reference value, referent deleted: the {} was deleted",
+                        if node { "node" } else { "edge" }
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Reads the record of `element` from the first graph of the statement
     /// that holds it and applies `f` to it; through the element cache when
     /// the statement has one. A value that is not an element is
@@ -899,13 +1073,16 @@ pub(crate) struct Control {
 pub(crate) struct Cursor {
     root: Box<dyn Operator>,
     st: State,
-    plan: Plan,
+    plan: std::sync::Arc<Plan>,
     graph_ids: Vec<u64>,
     columns: Vec<(Box<str>, Slot)>,
     kind: StatementKind,
     catalog: bool,
     control: Control,
     done: bool,
+    /// The statement's identifier, the thread's statement mark while it
+    /// runs (TS-08 Reuse accounting).
+    statement: u64,
 }
 
 impl std::fmt::Debug for Cursor {
@@ -1009,6 +1186,7 @@ impl Cursor {
             self.done = true;
             return Err(fail(tx, e));
         }
+        let _statement = counters::enter_statement(self.statement);
         let mut cx = Cx {
             tx,
             st: &mut self.st,
@@ -1058,6 +1236,7 @@ impl Cursor {
         subs.sort_by_key(|(details, _)| {
             details
                 .trim_start_matches("Exists(")
+                .trim_start_matches("Value(")
                 .trim_end_matches(')')
                 .parse::<usize>()
                 .unwrap_or(usize::MAX)
@@ -1075,7 +1254,7 @@ impl Cursor {
 
 /// A statement parsed, bound and planned.
 pub(crate) struct Prepared {
-    plan: Plan,
+    plan: std::sync::Arc<Plan>,
     params: Vec<Value>,
     graph_ids: Vec<u64>,
     columns: Vec<(Box<str>, Slot)>,
@@ -1091,6 +1270,152 @@ fn prepare(
     session: &SessionCtx,
     params: &Params,
 ) -> Result<Prepared, Error> {
+    Ok(compile(text, tx, session, params)?.0)
+}
+
+/// A query statement the plan cache keeps (rmp #220): what [`Prepared`]
+/// holds that does not depend on the parameter values.
+pub(crate) struct Compiled {
+    plan: std::sync::Arc<Plan>,
+    param_names: Vec<Box<str>>,
+    graph_ids: Vec<u64>,
+    columns: Vec<(Box<str>, Slot)>,
+    kind: StatementKind,
+    control: Control,
+}
+
+/// The values of parameters `names` from `params`.
+///
+/// # Errors
+///
+/// 42002 for a parameter not given.
+fn param_values(names: &[Box<str>], params: &Params) -> Result<Vec<Value>, Error> {
+    let mut values = Vec::with_capacity(names.len());
+    for name in names {
+        match params.get(&**name) {
+            Some(v) => values.push(v.clone()),
+            None => {
+                return Err(Error::new(
+                    codes::C42002,
+                    format!("invalid reference: the parameter ${name} is not given"),
+                ));
+            }
+        }
+    }
+    Ok(values)
+}
+
+/// [`prepare`] through the database's plan cache (TS-20 Plan cache; rmp
+/// #220, [`super::cache`]): a usable entry gives the statement without
+/// parsing, binding or planning, its compilation's reads recorded again;
+/// otherwise the statement is compiled, and a query statement is kept.
+fn prepare_cached(
+    text: &str,
+    tx: &mut Transaction,
+    session: &SessionCtx,
+    params: &Params,
+) -> Result<Prepared, Error> {
+    let Some(version) = super::cache::version(tx, session) else {
+        return prepare(text, tx, session, params);
+    };
+    let scope = Scope::of(session);
+    let found = tx.engine().core().plans.get(text, scope);
+    if let Some(e) = found.filter(|e| e.version == version) {
+        let c = &e.compiled;
+        let values = param_values(&c.param_names, params);
+        let fits = match &values {
+            // A missing parameter fails as a compilation would, after
+            // binding: the plan is not needed.
+            Err(_) => true,
+            Ok(v) => e.fits(v, tx.engine().core().catalog.stats().counts()),
+        };
+        if fits {
+            tx.replay_reads(&e.reads)?;
+            let values = values?;
+            PlanCache::<Compiled>::count(tx, true);
+            return Ok(Prepared {
+                plan: c.plan.clone(),
+                params: values,
+                graph_ids: c.graph_ids.clone(),
+                columns: c.columns.clone(),
+                kind: c.kind,
+                catalog: false,
+                control: c.control.clone(),
+            });
+        }
+    }
+    PlanCache::<Compiled>::count(tx, false);
+    tx.read_log = Some(Vec::new());
+    let r = compile(text, tx, session, params);
+    let reads = tx.read_log.take().unwrap_or_default();
+    let (p, deps) = r?;
+    if let Some((deps, param_names)) = deps
+        && super::cache::version(tx, session) == Some(version)
+    {
+        let sniffed = deps
+            .params
+            .iter()
+            .filter_map(|&i| p.params.get(i).map(|v| (i, v.clone())))
+            .collect();
+        let compiled = Compiled {
+            plan: p.plan.clone(),
+            param_names,
+            graph_ids: p.graph_ids.clone(),
+            columns: p.columns.clone(),
+            kind: p.kind,
+            control: p.control.clone(),
+        };
+        tx.engine().core().plans.insert(
+            tx, text, scope, version, reads, sniffed, deps.stats, compiled,
+        );
+    }
+    Ok(p)
+}
+
+/// The transaction start and end of `text` if the plan cache holds it
+/// compiled in any session: what the session reads before it chooses the
+/// statement's transaction, without parsing it again (rmp #220).
+pub(crate) fn cached_activity(
+    engine: &crate::storage::engine::Engine,
+    text: &str,
+) -> Option<(bool, Option<EndTransaction>)> {
+    engine
+        .core()
+        .plans
+        .any(text)
+        .map(|e| (e.compiled.control.start, e.compiled.control.end))
+}
+
+/// The heap bytes a compilation of `text` keeps ([`Prepared`]): what a
+/// plan-cache entry holds besides its key and read intervals (tests: the
+/// cache's memory estimate, rmp #220).
+#[cfg(test)]
+pub(crate) fn compiled_heap(
+    text: &str,
+    tx: &mut Transaction,
+    session: &SessionCtx,
+    params: &Params,
+) -> u64 {
+    let mut keep = None;
+    let info = allocation_counter::measure(|| {
+        keep = Some(prepare(text, tx, session, params).expect("compiles"));
+    });
+    drop(keep);
+    info.bytes_current.max(0) as u64
+}
+
+/// What the plan cache keeps of a compiled query statement besides its
+/// [`Prepared`]: its plan's dependencies and its parameter names.
+type Cacheable = (PlanDeps, Vec<Box<str>>);
+
+/// Parses, binds and plans `text`; for a query statement, also what its
+/// plan depends on and its parameter names, for the plan cache.
+fn compile(
+    text: &str,
+    tx: &mut Transaction,
+    session: &SessionCtx,
+    params: &Params,
+) -> Result<(Prepared, Option<Cacheable>), Error> {
     let ast = super::parser::parse_program(text)?;
     let program = bind(text, &ast, tx, session)?;
     let control = Control {
@@ -1100,47 +1425,45 @@ fn prepare(
         close: program.close,
     };
     match program.body {
-        None => Ok(Prepared {
-            plan: plan::plan_catalog(&[]),
-            params: Vec::new(),
-            graph_ids: Vec::new(),
-            columns: Vec::new(),
-            kind: StatementKind::Read,
-            catalog: false,
-            control,
-        }),
-        Some(Body::Catalog(ops)) => Ok(Prepared {
-            plan: plan::plan_catalog(&ops),
-            params: Vec::new(),
-            graph_ids: Vec::new(),
-            columns: Vec::new(),
-            kind: StatementKind::Write,
-            catalog: true,
-            control,
-        }),
-        Some(Body::Query(q)) => {
-            let mut values = Vec::with_capacity(q.params.len());
-            for name in &q.params {
-                match params.get(&**name) {
-                    Some(v) => values.push(v.clone()),
-                    None => {
-                        return Err(Error::new(
-                            codes::C42002,
-                            format!("invalid reference: the parameter ${name} is not given"),
-                        ));
-                    }
-                }
-            }
-            let plan = plan::plan(&q, tx, &values)?;
-            Ok(Prepared {
-                plan,
-                params: values,
-                graph_ids: q.graphs.clone(),
-                columns: q.columns.clone(),
-                kind: q.kind,
+        None => Ok((
+            Prepared {
+                plan: std::sync::Arc::new(plan::plan_catalog(&[])),
+                params: Vec::new(),
+                graph_ids: Vec::new(),
+                columns: Vec::new(),
+                kind: StatementKind::Read,
                 catalog: false,
                 control,
-            })
+            },
+            None,
+        )),
+        Some(Body::Catalog(ops)) => Ok((
+            Prepared {
+                plan: std::sync::Arc::new(plan::plan_catalog(&ops)),
+                params: Vec::new(),
+                graph_ids: Vec::new(),
+                columns: Vec::new(),
+                kind: StatementKind::Write,
+                catalog: true,
+                control,
+            },
+            None,
+        )),
+        Some(Body::Query(q)) => {
+            let values = param_values(&q.params, params)?;
+            let (plan, deps) = plan::plan_with_deps(&q, tx, &values)?;
+            Ok((
+                Prepared {
+                    plan: std::sync::Arc::new(plan),
+                    params: values,
+                    graph_ids: q.graphs.clone(),
+                    columns: q.columns.clone(),
+                    kind: q.kind,
+                    catalog: false,
+                    control,
+                },
+                Some((deps, q.params.clone())),
+            ))
         }
     }
 }
@@ -1174,7 +1497,9 @@ fn start(
     params: &Params,
     profiling: bool,
 ) -> Result<Cursor, Error> {
-    let p = prepare(text, tx, session, params)?;
+    let statement = counters::statement_or_new();
+    let _statement = counters::enter_statement(statement);
+    let p = prepare_cached(text, tx, session, params)?;
     start_prepared(p, tx, session, profiling)
 }
 
@@ -1194,7 +1519,8 @@ fn asserting_ops(_: &Transaction) -> bool {
     false
 }
 
-/// The cursor of the prepared statement `p`.
+/// The cursor of the prepared statement `p`, with the thread's statement
+/// mark as its identifier, or a new one outside a statement.
 fn start_prepared(
     p: Prepared,
     tx: &mut Transaction,
@@ -1222,6 +1548,9 @@ fn start_prepared(
         graphs,
         graph_types,
         args: Vec::new(),
+        spare_args: Vec::new(),
+        once: p.plan.once.clone(),
+        sub_values: vec![None; p.plan.subs.len()],
         subs,
         now: crate::types::temporal::now(),
         session: session.clone(),
@@ -1232,6 +1561,7 @@ fn start_prepared(
         counters: Counters::default(),
         peak_memory: 0,
         profile: profiler,
+        algo_phases: profile::AlgoPhases::default(),
         elements: (p.kind == StatementKind::Read && !p.catalog).then(ElementCache::default),
     };
     Ok(Cursor {
@@ -1244,6 +1574,7 @@ fn start_prepared(
         catalog: p.catalog,
         control: p.control,
         done: false,
+        statement: counters::statement_or_new(),
     })
 }
 

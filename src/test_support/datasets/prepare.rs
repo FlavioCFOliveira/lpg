@@ -1041,3 +1041,96 @@ impl Prepared {
         Ok(())
     }
 }
+
+/// The directory of the benchmark manifests in the dataset cache
+/// (TS-30 Benchmark framework, Feeds; rmp #118).
+pub(crate) const BENCH_MANIFESTS: &str = "prepared/bench";
+
+/// Writes the manifest that `tools/lpg-bench`'s `GraphSource` reads for the
+/// prepared dataset `p`, as `<cache>/prepared/bench/<dataset>-<part>.json`:
+/// the merged directory relative to `cache`, the ID type, each table's
+/// file, kind, labels or type, header, rows and dropped rows, the node and
+/// edge totals, and an optional parameter file relative to `cache`
+/// (rmp #118 DECISION). `part` is the tier, or the graph name for
+/// Graphalytics. It holds metadata only, no dataset content, and lives in
+/// the cache, never in the repository. The file is written under a
+/// temporary name and renamed, so a reader never sees a partial one; an
+/// existing manifest is replaced, so that it follows the latest merge.
+///
+/// # Errors
+///
+/// A message naming the file that cannot be written.
+pub(crate) fn publish_bench_manifest(
+    cache: &Path,
+    dataset: &str,
+    part: &str,
+    p: &Prepared,
+    params: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let relative = |path: &Path| {
+        path.strip_prefix(cache)
+            .map(|r| r.display().to_string())
+            .map_err(|_| {
+                format!(
+                    "{} is not under the cache {}",
+                    path.display(),
+                    cache.display()
+                )
+            })
+    };
+    let mut nodes = 0u64;
+    let mut edges = 0u64;
+    let tables: Vec<serde_json::Value> = p
+        .tables
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let rows = p.merged.rows.get(i).copied().unwrap_or(0);
+            let (kind, labels, ty) = match &t.kind {
+                TableKind::Nodes { labels } => {
+                    nodes += rows;
+                    ("nodes", labels.clone(), None)
+                }
+                TableKind::Edges { ty } => {
+                    edges += rows;
+                    ("edges", Vec::new(), Some(ty.clone()))
+                }
+            };
+            serde_json::json!({
+                "name": t.name,
+                "file": format!("{}.csv", t.name),
+                "kind": kind,
+                "labels": labels,
+                "type": ty,
+                "header": t.header,
+                "rows": rows,
+                "dropped": p.dropped.get(i).copied().unwrap_or(0),
+            })
+        })
+        .collect();
+    let doc = serde_json::json!({
+        "format": 1,
+        "dataset": dataset,
+        "part": part,
+        "dir": relative(&p.merged.dir)?,
+        "id_type": match p.id_type {
+            IdType::String => "string",
+            IdType::Integer => "integer",
+        },
+        "nodes": nodes,
+        "edges": edges,
+        "tables": tables,
+        "params": params.map(relative).transpose()?,
+    });
+    let dir = cache.join(BENCH_MANIFESTS);
+    std::fs::create_dir_all(&dir).map_err(|e| io("create", &dir, e))?;
+    let path = dir.join(format!("{}-{}.json", safe(dataset), safe(part)));
+    let tmp = temp_sibling(&path);
+    let text = serde_json::to_string_pretty(&doc).map_err(|e| io("encode", &path, e))?;
+    std::fs::write(&tmp, text).map_err(|e| io("write", &tmp, e))?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        io("rename into", &path, e)
+    })?;
+    Ok(path)
+}

@@ -123,7 +123,12 @@
 //!   heuristic for improving network partitions", DAC 1982), on one
 //!   worker: each node moves once, the move of greatest gain first (the
 //!   lowest node on a tie) even when it loses, and the best prefix of the
-//!   moves is kept, while a pass gains. With
+//!   moves is kept, while a pass strictly increases the cut weight as
+//!   [`cut`] recomputes it (rmp #209: with fractional weights, the sum of
+//!   a prefix's floating-point gains can be positive while the cut does
+//!   not change, and the passes then cycle among cuts of equal weight;
+//!   a strictly increasing cut over finitely many partitions ends). The
+//!   statement's status is checked before each pass. With
 //!   `vnsMaxNeighborhoodOrder` above 0, the solution is perturbed by
 //!   moving 1, 2, … nodes at random and searched again, keeping a strict
 //!   improvement. The best cut of all restarts wins, the first on a tie.
@@ -1755,11 +1760,27 @@ fn cut(net: &Net, part: &[usize]) -> f64 {
 
 /// One Fiduccia-Mattheyses pass over a k-cut (module documentation):
 /// every node moves once, the best move first even when it loses, then
-/// the best prefix of the moves is kept; returns its gain (0 when no
-/// prefix gains, and nothing changes).
-fn refine_cut(net: &Net, part: &mut [usize], k: usize, min: usize) -> f64 {
+/// the best prefix of the moves is kept if it strictly increases the cut
+/// weight as [`cut`] recomputes it; returns whether it did (otherwise
+/// nothing changes). The summed gains alone do not decide it: rounding
+/// can make them positive for a prefix that leaves the cut unchanged
+/// (rmp #209).
+///
+/// # Errors
+///
+/// The statement's status check (25N14), run per node whose best move is
+/// computed: a pass on the kgs dev prefix ran 104-226 s past a time limit
+/// between two checks (rmp #223).
+pub(super) fn refine_cut(
+    net: &Net,
+    mem: &Mem<'_>,
+    part: &mut [usize],
+    k: usize,
+    min: usize,
+) -> Result<bool, Error> {
     use std::collections::BinaryHeap;
     let n = net.len();
+    let before = cut(net, part);
     let mut sizes = vec![0usize; k];
     for c in part.iter() {
         sizes[*c] += 1;
@@ -1794,12 +1815,14 @@ fn refine_cut(net: &Net, part: &mut [usize], k: usize, min: usize) -> f64 {
     }
     let mut version = vec![0u64; n];
     let mut locked = vec![false; n];
-    let mut heap: BinaryHeap<Move> = (0..n)
-        .map(|v| {
-            let (g, c) = best(part, v);
-            Move(g, v, c, 0)
-        })
-        .collect();
+    let mut heap: BinaryHeap<Move> = BinaryHeap::with_capacity(n);
+    for v in 0..n {
+        if v.is_multiple_of(CHECK_NODES) {
+            mem.check_now()?;
+        }
+        let (g, c) = best(part, v);
+        heap.push(Move(g, v, c, 0));
+    }
     let mut moves: Vec<(usize, usize)> = Vec::new();
     let (mut total, mut best_total, mut best_len) = (0.0f64, 0.0f64, 0usize);
     while let Some(Move(g, v, c, ver)) = heap.pop() {
@@ -1821,6 +1844,9 @@ fn refine_cut(net: &Net, part: &mut [usize], k: usize, min: usize) -> f64 {
             best_total = total;
             best_len = moves.len();
         }
+        // One check per move: a move recomputes the best move of each
+        // neighbour, over the neighbour's edges.
+        mem.check_now()?;
         for (u, _) in net.adj(v) {
             if !locked[u] {
                 version[u] += 1;
@@ -1832,7 +1858,46 @@ fn refine_cut(net: &Net, part: &mut [usize], k: usize, min: usize) -> f64 {
     for (v, own) in moves.drain(best_len..).rev() {
         part[v] = own;
     }
-    best_total
+    if best_len == 0 {
+        return Ok(false);
+    }
+    if cut(net, part) > before {
+        return Ok(true);
+    }
+    for (v, own) in moves.drain(..).rev() {
+        part[v] = own;
+    }
+    Ok(false)
+}
+
+/// Nodes whose best move [`refine_cut`] computes between two status
+/// checks when it fills its heap.
+const CHECK_NODES: usize = 1024;
+
+/// Fiduccia-Mattheyses passes over `part` while one strictly increases
+/// the cut ([`refine_cut`]), the statement's status checked before each;
+/// each kept pass is traced if `traced` (the test trace).
+///
+/// # Errors
+///
+/// The status check's error (25N14).
+fn refine_cuts(
+    net: &Net,
+    mem: &Mem<'_>,
+    part: &mut [usize],
+    k: usize,
+    min: usize,
+    traced: bool,
+) -> Result<(), Error> {
+    loop {
+        mem.check_now()?;
+        if !refine_cut(net, mem, part, k, min)? {
+            return Ok(());
+        }
+        if traced {
+            trace!("fm", "{part:?}");
+        }
+    }
 }
 
 /// Local search of a k-cut (module documentation).
@@ -1975,9 +2040,7 @@ fn max_k_cut<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output
         trace!("construct", "{part:?}");
         cut_search(&net, sched, &classes, &mut part, k, min)?;
         trace!("search", "{part:?}");
-        while refine_cut(&net, &mut part, k, min) > 0.0 {
-            trace!("fm", "{part:?}");
-        }
+        refine_cuts(&net, r.mem, &mut part, k, min, true)?;
         let mut value = cut(&net, &part);
         trace!("cut", "{value:?}");
         for o in 1..=order {
@@ -1996,7 +2059,7 @@ fn max_k_cut<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output
                 }
             }
             cut_search(&net, sched, &classes, &mut trial, k, min)?;
-            while refine_cut(&net, &mut trial, k, min) > 0.0 {}
+            refine_cuts(&net, r.mem, &mut trial, k, min, false)?;
             let x = cut(&net, &trial);
             if x > value {
                 value = x;

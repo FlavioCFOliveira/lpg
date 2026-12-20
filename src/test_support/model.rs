@@ -31,11 +31,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use super::r#gen::gql::{Effect, NewNode, Read};
+use super::r#gen::gql::{EDGES_STILL_EXIST, Effect, NewNode, Read};
 use crate::catalog::{Kind, ROOT};
 use crate::index::{Entity, SchemaKind};
-use crate::lab::generator::{GenEdge, GenNode};
 use crate::storage::engine::Engine;
+use crate::test_support::generator::{GenEdge, GenNode};
 use crate::tx::Isolation;
 use crate::types::Value;
 use crate::types::lexical::bit_eq;
@@ -338,6 +338,31 @@ impl GraphModel {
                     n.props.remove(key);
                 }
             }
+            Effect::SetLabel { label, uid, new } => {
+                for n in self.graph(path).matching(label, *uid) {
+                    n.labels.insert(new.clone());
+                }
+            }
+            Effect::RemoveLabel { label, uid, old } => {
+                for n in self.graph(path).matching(label, *uid) {
+                    n.labels.remove(old);
+                }
+            }
+            Effect::DeleteNode { label, uid, .. } => {
+                // A refused delete never reaches `apply` (`refusal`), so
+                // the node's edges go with it.
+                let g = self.graph(path);
+                if g.matching(label, *uid).next().is_some() {
+                    g.nodes.remove(uid);
+                    g.edges.retain(|e| e.src != *uid && e.dst != *uid);
+                }
+            }
+            Effect::DeleteEdges { label, uid, ty } => {
+                let g = self.graph(path);
+                if g.matching(label, *uid).next().is_some() {
+                    g.edges.retain(|e| !(e.src == *uid && e.ty == *ty));
+                }
+            }
             Effect::CreateGraph { name } => {
                 self.graphs.insert(graph_path(name), ModelGraph::default());
             }
@@ -346,6 +371,26 @@ impl GraphModel {
                 self.graphs.remove(&p);
                 self.schema.retain(|_, d| d.graph != p);
             }
+        }
+    }
+
+    /// The GQLSTATUS with which a statement of `effect` in graph `path`
+    /// must fail given the model's state, if any: a `DELETE` without
+    /// `DETACH` of a node that has an edge fails with G1001 (ISO 13.5).
+    #[must_use]
+    pub(crate) fn refusal(&self, path: &str, effect: &Effect) -> Option<&'static str> {
+        match effect {
+            Effect::DeleteNode {
+                label,
+                uid,
+                detach: false,
+            } => {
+                let g = self.graphs.get(path)?;
+                let matched = g.nodes.get(uid).is_some_and(|n| n.labels.contains(label));
+                (matched && g.edges.iter().any(|e| e.src == *uid || e.dst == *uid))
+                    .then_some(EDGES_STILL_EXIST)
+            }
+            _ => None,
         }
     }
 
