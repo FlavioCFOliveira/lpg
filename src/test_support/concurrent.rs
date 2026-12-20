@@ -967,7 +967,7 @@ pub(crate) enum ShuttleOutcome {
 /// stacks. The default 60 KiB stack (`shuttle-engine-0.1.3/src/config.rs`,
 /// `stack_size: 0xf000`) overflows in a restore (SIGSEGV, measured).
 #[cfg(all(shuttle, not(loom)))]
-fn shuttle_config() -> shuttle::Config {
+pub(crate) fn shuttle_config() -> shuttle::Config {
     let mut c = shuttle::Config::new();
     c.stack_size = 4 << 20;
     c
