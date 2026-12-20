@@ -22,13 +22,13 @@ related:
 | `bolt::Client` (feature `bolt`) | `connect(connection, auth)`, then auto-commit queries, transactions, `PULL`, bookmarks | FR-BOLT-002, FR-BOLT-019 |
 | `Error` | GQLSTATUS code, message, cause | FR-BOLT-006 |
 
-- `memory_cap` bounds the memory the crate accounts for. Outside it are only buffers whose size does not depend on the data, and the operating-system cache ([TS-08](storage.md#ts-08-buffer-pool-and-memory-cap) Outside the cap).
+- `memory_cap` bounds the memory the crate accounts for. Outside it are only buffers whose size does not depend on the data, the operating-system cache, and spill files on RAM-backed file systems ([TS-08](storage.md#ts-08-buffer-pool-and-memory-cap) Outside the cap).
 - Every operation that performs I/O or waits is `async` ([TS-02](architecture.md#ts-02-async-api-and-threading)).
 - Operations that need a principal live on `Session` or `Transaction`, never on `Database`. Each of them is authorised and records an owner ([TS-23](#ts-23-authentication-and-authorisation)), and the catalog changes join a transaction (FR-CAT-004).
 - The exception is `create`: its required `owner` argument is the principal recorded as the owner of the default schema and default graph ([TS-17](catalog-and-indexes.md#ts-17-catalog-and-statistics); user decision 2026-10-07). `create` makes no authorisation request ([TS-23](#ts-23-authentication-and-authorisation)).
 - GQLSTATUS codes come from the ISO conditions insert ([S45]) where it defines one. Otherwise they are Neo4j's codes [S48], such as 25N11 and 50N05 ([TS-15](transactions-and-recovery.md#ts-15-serializable-isolation-and-write-locks)). Codes that depend on rules outside the inserts are provisional (OQ-005).
 - **Built** (rmp #47 to #51, `src/api/`, `src/auth/`, `src/proc/`):
-  - `Options` carries the authoriser (required) and the metrics sink (optional; none discards the metrics). Values are the public `Value` type; parameters are `Parameters`, a map from name to `Value` (IW006).
+  - `Options` carries the authoriser (required), the metrics sink (optional; none discards the metrics) and `temp_dirs` (optional, set with `with_temp_dirs`; `src/api/database.rs:38-47, 64-67`): the ordered directories of spill files, which replace their detection; `create`, `open` and `restore` pass it to the engine ([TS-05](storage.md#ts-05-files-and-pages) Locations). Values are the public `Value` type; parameters are `Parameters`, a map from name to `Value` (IW006).
   - `Session` is a cheap clone; clones share its busy flag. Requests, `begin`, `commit`, `rollback`, `explain`, `profile` and the management calls take the flag; `cancel`, `list_transactions` and `terminate_transaction` do not, so they work while a request runs.
   - A request without result columns runs to its end inside `execute`. A request with columns runs one batch per pull; its auto-commit transaction commits when the last row is pulled, and is rolled back if the stream is dropped earlier.
   - Dropping a `Transaction` handle leaves the transaction active in its session (FR-GQL-005: text and API act on the same transaction); `SESSION CLOSE`, `ROLLBACK` or dropping the session ends it.
@@ -89,14 +89,17 @@ Each failure and its code (rmp task #39, point 5; rule above; D-N4STATUS). ISO l
 ## TS-03 Storage abstraction
 
 - **Decision**: a synchronous, dyn-compatible trait at file level, implemented by the application or by the crate's default.
-  - Store operations: `open`, `create`, `remove`, `rename`, `rename_noreplace`, `list`, `create_dir`, `sync_dir`, `try_lock`, `available_space`.
+  - Store operations: `open`, `create`, `remove`, `rename`, `rename_noreplace`, `list`, `create_dir`, `sync_dir`, `try_lock`, `available_space`, `allows_temp_locations` (below).
   - File operations: `read_at`, `write_at`, `sync_data`, `set_len`, `len`, `reserve(offset, len)`.
   - The default uses `std::fs` with `std::os::unix::fs::FileExt`, and `rustix` for `available_space` (`fstatvfs`), `reserve` (`fallocate`) and `rename_noreplace` (`renameat_with`). `std` offers none of the three.
   - **`rename_noreplace(from, to)`** (rmp #57 DECISIONs 464 and 476; `src/storage/mod.rs`, `src/storage/fs.rs`): renames atomically, and fails with `AlreadyExists` if `to` exists. Durable as `rename`, after `sync_dir`. Export files are committed with it ([TS-26](operations.md#ts-26-backup-restore-import-and-export) Export files).
     - The default implementation calls `renameat2` with `RENAME_NOREPLACE`. If the file system does not support the flag (`EINVAL`) or the kernel lacks the call (`ENOSYS`), it falls back, as tempfile 3.27.0 `persist` does, to `link`, which fails with `EEXIST` if `to` exists, then `unlink` of `from`; if the unlink fails, it removes `to` again before returning the error, so a failed call leaves no `to` (rmp #57 FINDING 472).
     - The trait's provided method fails with `Unsupported`: an implementation that cannot rename without replacing atomically must not pretend to.
   - **`create_dir(path)`** (design D12, [M-S8D](../evidence/sprint-8/03-storage-core-design.md)): creates one directory. If it exists, the call fails with `AlreadyExists`, which callers accept. Its only use is the database's `tmp/` folder ([TS-05](storage.md#ts-05-files-and-pages) Spill files), which `list` and `remove` then serve. The default calls `std::fs::create_dir`; the fault-injecting storage and the test storages implement it too.
-  - Every file the crate touches passes through the trait: `CONTROL`, `LOCK`, data, WAL, backup, restore, import, export, migration and spill files.
+  - **`allows_temp_locations()`** (rmp #251 DECISION 2289; `src/storage/mod.rs:247-266`): whether the crate may place this storage's spill files in temporary locations outside the database ([TS-05](storage.md#ts-05-files-and-pages) Locations). The provided method returns `false`: every spill file stays in `tmp/`, so an application storage decides alone (FR-LIM-008). `FsStorage` returns `true` (`src/storage/fs.rs:115-117`). A wrapper may forward the call to keep its inner storage's behaviour, as lpg-bench's counting storage does ([TS-30](quality-and-testing.md#ts-30-testing-and-conformance) Benchmark framework). A storage that returns `true` must accept absolute paths outside the location.
+    - The crate creates each such spill file empty, mode `0600`, with `O_CREAT | O_EXCL | O_NOFOLLOW`, and closes it (`create_private`, `src/storage/spill/temp.rs:484-492`); every later open, read, write and removal goes through `Storage::open` and `Storage::remove` (`Tiers::create`, `open`, `remove`, `temp.rs:449-468`).
+    - Done directly, not through the trait: creation of the private folder (`mkdirat`, mode `0700`), the `statvfs` space checks, the removal of earlier processes' leftover folders (`openat`, `fstat`, `unlinkat`; `temp.rs:498-563`), and `remove_dir` of this open's folders when the engine and its last spill file release them (`temp.rs:471-479`). None of them is database I/O.
+  - Every other file the crate touches passes through the trait: `CONTROL`, `LOCK`, data, WAL, backup, restore, import, export, migration and spill files.
 - **Satisfies**: ABS-003, FR-STO-002, NFR-VER-004, FR-REC-006, FR-REC-007, FR-DB-006, FR-OPS-011, FR-LIM-008.
 - **Evidence**:
   - redb `StorageBackend` (`len`, `read`, `set_len`, `sync_data`, `write`, `close`; R-REDB `src/db.rs:74`).
@@ -114,6 +117,8 @@ Each failure and its code (rmp task #39, point 5; rule above; D-N4STATUS). ISO l
   - Reserving space by writing zeros: twice the writes for every extent.
   - Checking that the target is absent, then `rename`: a target created in between is replaced (measured, rmp #57 FINDING 457).
   - `remove_dir`: `tmp/` is never removed; open empties it with `list` and `remove` ([TS-05](storage.md#ts-05-files-and-pages) Leftovers).
+  - Recognising the default storage by downcasting `dyn Storage` (rmp #251 DECISIONs 2281, 2289): it needs a public supertrait change, and a wrapper could not keep the behaviour.
+  - A sealed, crate-only method in place of `allows_temp_locations` (rmp #251 DECISION 2281, replaced by DECISION 2289): a wrapper could not forward it, so lpg-bench's counting storage kept every spill file in `tmp/` and could not measure the locations (rmp #251 FINDING 2287).
 
 ## Transport (ABS-001)
 

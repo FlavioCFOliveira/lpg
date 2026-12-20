@@ -59,7 +59,7 @@ Functional terms are in the [functional glossary](../functional-spec/glossary.md
 - **LSN**: log sequence number, a byte position in the WAL's stream of frames ([TS-09](transactions-and-recovery.md#ts-09-wal-and-group-commit)).
 - **NO-STEAL**: the rule that a change reaches disk only after its commit is durable, and is visible only after its commit is published ([TS-09](transactions-and-recovery.md#ts-09-wal-and-group-commit)).
 - **Redo point**: the LSN from which recovery replays the WAL ([TS-11](transactions-and-recovery.md#ts-11-checkpoint)).
-- **Spill file**: a private, non-durable file in the database's `tmp/` folder that holds data moved out of memory ([TS-05](storage.md#ts-05-files-and-pages)).
+- **Spill file**: a private, non-durable file that holds data moved out of memory, in the database's `tmp/` folder or another temporary location ([TS-05](storage.md#ts-05-files-and-pages) Spill files, Locations).
 - **Stamp**: the `created_ts` and `deleted_ts` commit timestamps carried by an entry of a stamped tree; in a node or edge record, `created_ts` holds the record's `version_ts` ([TS-06](storage.md#ts-06-graph-layout)).
 - **Version entry**: an old version of an entry, kept in the same tree right after the current entry ([TS-06](storage.md#ts-06-graph-layout)).
 - **Workspace**: the memory reservation of a spillable operator, bounded by its quota ([TS-20](query-engine.md#ts-20-binder-planner-and-execution)).

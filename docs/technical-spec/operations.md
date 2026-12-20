@@ -137,7 +137,7 @@ related:
   - **Transactional import** runs as one transaction. It adds all records or none (FR-IMP-004). Its writes spill as any transaction's do, and it then commits as a large commit ([TS-14](transactions-and-recovery.md#ts-14-mvcc), [TS-16](transactions-and-recovery.md#ts-16-commit-protocol) Large path; FR-IMP-002, FR-LIM-007).
   - **Fast initial load** targets an empty graph.
     1. Wait for a running backup to end. Take the X graph lock ([TS-15](transactions-and-recovery.md#ts-15-serializable-isolation-and-write-locks)), so writers of the graph wait; readers keep reading the empty graph. If the graph is not empty, fail. If an index of the graph is POPULATING, fail: its builder would install, after the load, a tree built from the empty graph (`src/ops/bulk/fast.rs:349-359`; rmp #58 DECISION 433).
-    2. External merge sort of the input into spill files in `tmp/` ([TS-05](storage.md#ts-05-files-and-pages) Spill files):
+    2. External merge sort of the input into spill files ([TS-05](storage.md#ts-05-files-and-pages) Spill files):
        - nodes by (id space, input id), which assigns identifiers in order and finds duplicate input ids;
        - edges by start input id, merged with the sorted nodes to resolve starts, then by end input id to resolve ends;
        - the adjacency keys (`adj_key`), and each index's keys (`index_keys`).
