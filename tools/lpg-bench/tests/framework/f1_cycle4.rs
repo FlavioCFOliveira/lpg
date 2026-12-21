@@ -135,3 +135,70 @@ fn the_authoriser_allocates_nothing() {
         "{d:?}"
     );
 }
+
+/// Per parallel block row named `name`: (block elapsed − clones' elapsed,
+/// own `fwk` elapsed, block CPU − clones' CPU, own `fwkCPU`), summed over
+/// the rows, ns; the clones are the rows one level down inside the
+/// block's window on its clone threads.
+fn block_own(b: &Benchmark, name: &str) -> (f64, f64, f64, f64) {
+    let all = b.run_data().points().task_stats();
+    let (mut t, mut ft, mut c, mut fc) = (0.0, 0.0, 0.0, 0.0);
+    for blk in all.iter().filter(|s| s.name == name) {
+        let kids: Vec<_> = all
+            .iter()
+            .filter(|k| {
+                k.depth == blk.depth + 1
+                    && k.thread.starts_with(&format!("{}.", blk.thread))
+                    && k.mono_start_ns >= blk.mono_start_ns
+                    && k.mono_end_ns <= blk.mono_end_ns
+            })
+            .collect();
+        assert!(!kids.is_empty(), "{name}");
+        let fw = |s: &lpg_bench::stats::TaskStats| *s.resources.framework.as_ref().unwrap();
+        #[allow(clippy::cast_precision_loss)]
+        {
+            t += (blk.elapsed_ns - kids.iter().map(|k| k.elapsed_ns).sum::<u64>()) as f64;
+            ft += (fw(blk).elapsed_ns - kids.iter().map(|k| fw(k).elapsed_ns).sum::<u64>()) as f64;
+            c += (cpu_us(blk) - kids.iter().map(|k| cpu_us(k)).sum::<i64>()) as f64 * 1e3;
+            fc += (fw(blk).cpu_ns - kids.iter().map(|k| fw(k).cpu_ns).sum::<u64>()) as f64;
+        }
+    }
+    (t, ft, c, fc)
+}
+
+/// rmp #299: creating and joining a parallel block's threads is framework
+/// work: for one-thread blocks of children that do nothing, the block's
+/// time and CPU outside its clone's window are within 10 % of its own
+/// `fwk` and `fwkCPU` (before: about 60 %, rmp #296 FINDING 2650), and the
+/// spawning section is labelled concurrent; for four-thread blocks, the
+/// block's CPU outside its clones' windows is within 10 % of its own
+/// `fwkCPU`.
+#[test]
+fn parallel_block_threads_are_framework_work() {
+    let mut b = Benchmark::from_text(
+        &format!(
+            "{P}{{ \"S\" [ \"One\" Wait(0s) ] }} : 40\n{{ \"T\" [ \"Four\" Wait(0s) ] : 4 }} : 20\n"
+        ),
+        &[],
+        &Registry::builtin(),
+        support::opts(1),
+    )
+    .unwrap();
+    b.execute().unwrap();
+    let (t, ft, c, fc) = block_own(&b, "One_Par");
+    eprintln!("One_Par time {t} fwk {ft} cpu {c} fwkCPU {fc}");
+    assert!((t - ft).abs() <= 0.1 * t, "time {t} ns, fwk {ft} ns");
+    assert!((c - fc).abs() <= 0.1 * c, "CPU {c} ns, fwkCPU {fc} ns");
+    let one = &stats_of(&b, "One_Par")[0];
+    assert!(
+        one.resources
+            .framework
+            .as_ref()
+            .unwrap()
+            .concurrent_sections
+            >= 1
+    );
+    let (t4, ft4, c4, fc4) = block_own(&b, "Four_4_Par");
+    eprintln!("Four_4_Par time {t4} fwk {ft4} cpu {c4} fwkCPU {fc4}");
+    assert!((c4 - fc4).abs() <= 0.1 * c4, "CPU {c4} ns, fwkCPU {fc4} ns");
+}

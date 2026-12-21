@@ -188,8 +188,9 @@ pub const SHARED_OVERLAP: &str = "concurrent runs' process-wide deltas overlap; 
 
 /// The framework's work in measured sections (rmp #272): the part of each
 /// child run outside its own window (set-up and tear-down, hooks, probes,
-/// statistics and spool), and the release of a sequence's tasks at its
-/// end (rmp #291), timed by the clock and a CPU clock at both ends of
+/// statistics and spool), the release of a sequence's tasks at its
+/// end (rmp #291), and the creation and joining of a parallel block's
+/// threads (rmp #299), timed by the clock and a CPU clock at both ends of
 /// each section: the process's when no measured code can run on another
 /// thread meanwhile, so that the lpg work the section starts on lpg's
 /// threads is in it, else the running thread's ([`SectionClock`]; rmp
@@ -197,7 +198,9 @@ pub const SHARED_OVERLAP: &str = "concurrent runs' process-wide deltas overlap; 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FrameworkWork {
     /// Sections measured (two per child run: before and after its window;
-    /// one per release of a sequence's tasks).
+    /// one per release of a sequence's tasks; per parallel block, one for
+    /// creating its clones, one for joining them, and one per clone for
+    /// its thread's end, rmp #299).
     pub sections: u64,
     /// Child runs they belong to.
     pub runs: u64,
