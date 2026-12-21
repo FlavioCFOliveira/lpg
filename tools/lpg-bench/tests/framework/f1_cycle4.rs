@@ -16,7 +16,7 @@ use crate::support::{self, Scratch, stats_of};
 
 const P: &str = "print.props=false\nlog.step=0\n";
 
-fn cpu_us(s: &lpg_bench::stats::TaskStats) -> i64 {
+pub(crate) fn cpu_us(s: &lpg_bench::stats::TaskStats) -> i64 {
     let c = s.resources.cpu.as_ref().unwrap();
     c.user_us + c.sys_us
 }
@@ -140,7 +140,7 @@ fn the_authoriser_allocates_nothing() {
 /// own `fwk` elapsed, block CPU − clones' CPU, own `fwkCPU`), summed over
 /// the rows, ns; the clones are the rows one level down inside the
 /// block's window on its clone threads.
-fn block_own(b: &Benchmark, name: &str) -> (f64, f64, f64, f64) {
+pub(crate) fn block_own(b: &Benchmark, name: &str) -> (f64, f64, f64, f64) {
     let all = b.run_data().points().task_stats();
     let (mut t, mut ft, mut c, mut fc) = (0.0, 0.0, 0.0, 0.0);
     for blk in all.iter().filter(|s| s.name == name) {
@@ -169,8 +169,12 @@ fn block_own(b: &Benchmark, name: &str) -> (f64, f64, f64, f64) {
 /// rmp #299: creating and joining a parallel block's threads is framework
 /// work: for one-thread blocks of children that do nothing, the block's
 /// time and CPU outside its clone's window are within 10 % of its own
-/// `fwk` and `fwkCPU` (before: about 60 %, rmp #296 FINDING 2650), and the
-/// spawning section is labelled concurrent; for four-thread blocks, the
+/// `fwk` and `fwkCPU` (before: about 60 %, rmp #296 FINDING 2650), and no
+/// section of a one-thread block started where no measured code runs
+/// elsewhere is labelled concurrent (each is a serial section since rmp
+/// #303, which starts the clone's first section on the spawning thread;
+/// under #299 the spawning was a concurrent section); for four-thread
+/// blocks, the
 /// block's CPU outside its clones' windows is within 10 % of its own
 /// `fwkCPU`.
 #[test]
@@ -190,13 +194,13 @@ fn parallel_block_threads_are_framework_work() {
     assert!((t - ft).abs() <= 0.1 * t, "time {t} ns, fwk {ft} ns");
     assert!((c - fc).abs() <= 0.1 * c, "CPU {c} ns, fwkCPU {fc} ns");
     let one = &stats_of(&b, "One_Par")[0];
-    assert!(
+    assert_eq!(
         one.resources
             .framework
             .as_ref()
             .unwrap()
-            .concurrent_sections
-            >= 1
+            .concurrent_sections,
+        0
     );
     let (t4, ft4, c4, fc4) = block_own(&b, "Four_4_Par");
     eprintln!("Four_4_Par time {t4} fwk {ft4} cpu {c4} fwkCPU {fc4}");

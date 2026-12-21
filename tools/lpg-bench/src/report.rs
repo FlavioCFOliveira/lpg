@@ -957,7 +957,12 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
         "columns: alloc[B] and allocs[#] count the measured code only; fwkAlloc[B] = bytes the \
          framework allocated inside the window (rmp #246); while a framework section runs and no \
          measured code can run on another thread, every thread's allocations are the \
-         framework's, those of lpg's background threads included (rmp #291); avgHeapStart[B] = live heap at the \
+         framework's, those of lpg's background threads included (rmp #291); the allocations \
+         std makes when it starts a framework thread, before the thread runs any framework code \
+         (0 to 2 blocks, at most 1 184 B per thread), are the framework's when no measured code \
+         can run at the spawn, else measured code in the enclosing rows (the clones of a \
+         rate-paced parallel block of several threads, and threads started by a parallel or \
+         background task's thread; rmp #302); avgHeapStart[B] = live heap at the \
          run's start, avgPeakUp[B] = the run's heap peak above it (rmp #275; the peak counts \
          every live block of the process; n/a below the allocator's counting resolution, 4 KiB \
          x the stripes that counted in the window, rmp #277); avgRSSStart[KiB] and avgHWMUp[KiB] = the \

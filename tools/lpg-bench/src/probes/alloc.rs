@@ -46,6 +46,16 @@
 //! (parallel and background tasks), only the framework's own threads
 //! count aside, and the rows whose windows held such a section say so.
 //!
+//! **Thread start-up** (rmp #302). std's start-up of a thread allocates
+//! before the thread runs any code of the framework (a process-wide map of
+//! thread stacks, `thread_info::set_current_info`). When the executor
+//! starts a framework thread while no measured code can run elsewhere, it
+//! holds every thread's counting aside from before the spawn until the new
+//! thread counts its own aside; otherwise (the clones of a rate-paced
+//! parallel block of several threads, threads started by a parallel or
+//! background task's thread) those allocations count as the measured
+//! code's.
+//!
 //! The calibration measures
 //! the counting overhead per allocation with it ([`pair_ns`]), and the
 //! property `alloc.count=false` times a run without counting ([`stop_counting`]):

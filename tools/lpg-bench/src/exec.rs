@@ -330,6 +330,12 @@ pub(crate) struct Thread<'a> {
     execs: u64,
     /// The label the running task set ([`TaskCtx::set_label`]).
     label: Option<Label>,
+    /// The start of the window of the run in progress, while its logic
+    /// runs: where a parallel block's first section starts (rmp #303).
+    head: Option<Reading>,
+    /// A parallel block's joining section, open until its window's end
+    /// reading (rmp #303).
+    tail: Option<Segments>,
 }
 
 impl<'a> Thread<'a> {
@@ -361,6 +367,8 @@ impl<'a> Thread<'a> {
             spawned: 0,
             execs: 0,
             label: None,
+            head: None,
+            tail: None,
         }
     }
 }
@@ -577,7 +585,13 @@ fn framework_add(w: &FrameworkWork) {
 /// this thread before they start; a stale count of another thread's
 /// exited worker only makes the section concurrent.
 fn serial(th: &Thread<'_>) -> bool {
-    !th.concurrent && th.run.live_workers.load(Ordering::Relaxed) <= th.ancestor_workers
+    serial_of(th.run, th.concurrent, th.ancestor_workers)
+}
+
+/// [`serial`] for a thread of `run` that is `concurrent` and has
+/// `ancestors` framework threads among its ancestors, itself included.
+fn serial_of(run: &PerfRunData, concurrent: bool, ancestors: u64) -> bool {
+    !concurrent && run.live_workers.load(Ordering::Relaxed) <= ancestors
 }
 
 /// A framework section's CPU clock and process-wide counting (rmp #291):
@@ -597,7 +611,11 @@ struct Section {
 
 impl Section {
     fn open(th: &Thread<'_>) -> Section {
-        let serial = serial(th);
+        Section::open_serial(serial(th))
+    }
+
+    /// [`Section::open`] for a thread whose [`serial`] is `serial`.
+    fn open_serial(serial: bool) -> Section {
         Section {
             clock: SectionClock::of(serial),
             all: serial.then(alloc::framework_all),
@@ -669,18 +687,38 @@ impl Segments {
         }
     }
 
-    fn pause(&mut self) {
-        if let Some((f0, c0)) = self.open.take() {
-            let c1 = self.section.clock.now();
-            let f1 = mono_ns();
-            self.elapsed_ns += f1 - f0;
-            self.cpu_ns += c1.saturating_sub(c0);
+    /// Pauses the section; returns its `CLOCK_MONOTONIC` end, ns.
+    fn pause(&mut self) -> u64 {
+        match self.open.take() {
+            Some((f0, c0)) => {
+                let c1 = self.section.clock.now();
+                let f1 = mono_ns();
+                self.elapsed_ns += f1 - f0;
+                self.cpu_ns += c1.saturating_sub(c0);
+                f1
+            }
+            None => mono_ns(),
         }
     }
 
     /// Ends the section and adds it to this thread's framework work.
     fn finish(mut self) {
         self.pause();
+        self.add();
+    }
+
+    /// Ends the section at `mono` and `cpu` (its clock's reading at a
+    /// window's end, rmp #303) and adds it to this thread's framework
+    /// work.
+    fn finish_at(mut self, mono: u64, cpu: u64) {
+        if let Some((f0, c0)) = self.open.take() {
+            self.elapsed_ns += mono.saturating_sub(f0);
+            self.cpu_ns += cpu.saturating_sub(c0);
+        }
+        self.add();
+    }
+
+    fn add(&self) {
         framework_add(&FrameworkWork {
             sections: 1,
             runs: 0,
@@ -701,16 +739,22 @@ struct Ended {
     /// The clones started, once the spawning has ended.
     expected: Option<u64>,
     released: bool,
+    /// The clones of a gated block that have started (rmp #302).
+    ready: u64,
+    /// When a gated block's clones may run (`CLOCK_MONOTONIC`, ns).
+    go: Option<u64>,
 }
 
 /// The rendezvous of a parallel block's clones with its spawning thread
 /// (rmp #299): the state, the spawning thread's condition (every clone
-/// ended) and the clones' (released).
+/// ended, or every clone of a gated block started), the clones' (released)
+/// and a gated block's clones' (go; rmp #302).
 #[derive(Default)]
 struct Rendezvous {
     state: Mutex<Ended>,
     all_ended: Condvar,
     released: Condvar,
+    gate: Condvar,
 }
 
 impl Rendezvous {
@@ -718,10 +762,41 @@ impl Rendezvous {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Lets every clone exit.
+    /// Lets every clone exit, and a gated block's clones run.
     fn release(&self) {
         self.lock().released = true;
         self.released.notify_all();
+        self.gate.notify_all();
+    }
+
+    /// A clone of a gated block has started: waits until the spawning
+    /// thread lets the clones run; returns when it did (`CLOCK_MONOTONIC`,
+    /// ns), or now when the spawning thread unwound (rmp #302).
+    fn ready(&self) -> u64 {
+        let mut e = self.lock();
+        e.ready += 1;
+        self.all_ended.notify_one();
+        while e.go.is_none() && !e.released {
+            e = self.gate.wait(e).unwrap_or_else(PoisonError::into_inner);
+        }
+        e.go.unwrap_or_else(mono_ns)
+    }
+
+    /// Waits until `started` clones of a gated block have started.
+    fn wait_ready(&self, started: u64) {
+        let mut e = self.lock();
+        while e.ready < started {
+            e = self
+                .all_ended
+                .wait(e)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Lets a gated block's clones run, from `at` (`CLOCK_MONOTONIC`, ns).
+    fn go(&self, at: u64) {
+        self.lock().go = Some(at);
+        self.gate.notify_all();
     }
 
     /// The spawning has ended with `started` clones: the last clone to end
@@ -795,6 +870,72 @@ pub(crate) struct Edge {
     section: Section,
     mono: u64,
     cpu: u64,
+}
+
+/// Ends the section `chain` holds now, where no next section on this
+/// thread starts at its end (rmp #301): before a pacing wait, a
+/// background task's spawn or the joining of background tasks, and at
+/// the end of a clone's or a background task's thread.
+fn close_chain(chain: &mut Option<Edge>) -> Option<(SectionClock, u64)> {
+    let e = chain.take()?;
+    let c1 = e.section.clock.now();
+    let f1 = mono_ns();
+    framework_add(&FrameworkWork {
+        sections: 1,
+        runs: 0,
+        elapsed_ns: f1 - e.mono,
+        cpu_ns: c1.saturating_sub(e.cpu),
+        concurrent_sections: e.section.concurrent(),
+    });
+    Some((e.section.clock, c1))
+}
+
+/// A rate-paced wait of a serial sequence as a framework section (rmp
+/// #301): the section `chain` holds ends at the wait, and the wait's CPU
+/// (entering the sleep, waking up) is a section of the running thread's
+/// clock, so that the work of lpg's threads meanwhile stays lpg's; the
+/// time asleep is no framework time. The next run's entry section opens
+/// at the wait's end, in `chain`. Returns `sleep_until`'s answer.
+///
+/// Where the two clocks differ, a section boundary has two readings, and
+/// the CPU between them (one clock read's return and the other's entry,
+/// about one system call) is in neither section before the wait and in
+/// both after it, since the readings there are taken in the opposite
+/// order: the two boundaries' errors have the same make-up and opposite
+/// signs.
+fn paced_wait(th: &Thread<'_>, at: u64, chain: &mut Option<Edge>) -> bool {
+    let c0 = match close_chain(chain) {
+        Some((SectionClock::Thread, c)) => c,
+        _ => crate::probes::thread_cpu_ns(),
+    };
+    let r = sleep_until(at, &th.stop);
+    let section = Section::open(th);
+    let mono = mono_ns();
+    let cpu = section.clock.now();
+    let c1 = match section.clock {
+        SectionClock::Thread => cpu,
+        SectionClock::Process => crate::probes::thread_cpu_ns(),
+    };
+    framework_add(&FrameworkWork {
+        sections: 1,
+        runs: 0,
+        elapsed_ns: 0,
+        cpu_ns: c1.saturating_sub(c0),
+        concurrent_sections: 0,
+    });
+    if r {
+        *chain = Some(Edge { section, mono, cpu });
+    }
+    r
+}
+
+/// A clock reading at a window's start (rmp #303): `CLOCK_MONOTONIC` and
+/// the section clock, ns.
+#[derive(Clone, Copy)]
+struct Reading {
+    mono: u64,
+    cpu: u64,
+    clock: SectionClock,
 }
 
 /// A section for `th` that starts where `chain` ended when its clock is
@@ -894,6 +1035,10 @@ pub(crate) fn run_and_maybe_stats(
     let r = run_inner(
         node, report, th, scheduled, &mut marks, &mut entry, &mut exit,
     );
+    // A joining section that no window end took (rmp #303).
+    if let Some(j) = th.tail.take() {
+        j.finish();
+    }
     let exit = exit.unwrap_or(entry);
     let c1 = exit.clock.now();
     let f1 = mono_ns();
@@ -935,17 +1080,32 @@ fn run_inner(
         if lpg {
             // rmp #291: lpg's threads count the measured code's again.
             entry.close_counting();
+            th.head = Some(Reading {
+                mono: t0,
+                cpu: cpu0,
+                clock: entry.clock,
+            });
         }
         let r = limited_logic(node, th, limit);
+        th.head = None;
         let t1 = mono_ns();
         let elapsed = t1 - t0;
         if lpg {
             let x = Section::open(th);
+            let cpu1 = x.clock.now();
+            if let Some(j) = th.tail.take() {
+                let c = if j.section.clock == x.clock {
+                    cpu1
+                } else {
+                    j.section.clock.now()
+                };
+                j.finish_at(t1, c);
+            }
             *marks = Some(Marks {
                 t0,
                 cpu0,
                 t1,
-                cpu1: x.clock.now(),
+                cpu1,
                 recorded: false,
                 concurrent: entry.concurrent(),
             });
@@ -1006,7 +1166,14 @@ fn run_inner(
     let s = probes.start_with(entry.clock);
     let t0 = s.t0;
     let cpu0 = s.section_cpu;
+    // rmp #303: a parallel block's first section starts at this reading.
+    th.head = Some(Reading {
+        mono: t0,
+        cpu: cpu0,
+        clock: entry.clock,
+    });
     let r = limited_logic(node, th, limit);
+    th.head = None;
     // The buffer pool publishes its hit and miss counters only at
     // checkpoints; publishing them at both ends of the interval (outside
     // the measured figures) makes them the run's own (rmp #192 FINDING),
@@ -1022,6 +1189,16 @@ fn run_inner(
         },
         space,
     );
+    // rmp #303: a parallel block's joining section ends at the window's
+    // end reading, so that its clones' exit is in it.
+    if let Some(j) = th.tail.take() {
+        let c = if j.section.clock == entry.clock {
+            end.section_cpu
+        } else {
+            j.section.clock.now()
+        };
+        j.finish_at(end.t1, c);
+    }
     let (t1, mut resources) = (end.t1, end.resources);
     resources.framework = Ok(framework_total().since(&fw0));
     // The exit section reads the entry section's clock at the window's end
@@ -1153,8 +1330,91 @@ fn run_seq(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> {
 
 type BgResult = (Result<Done, TaskError>, u64, FrameworkWork);
 
-fn run_serial(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> {
+type BgHandle<'scope> = (
+    std::thread::ScopedJoinHandle<'scope, BgResult>,
+    Arc<AtomicBool>,
+);
+
+/// Signals that a new framework thread counts its allocations aside
+/// (rmp #302).
+struct Started {
+    flag: AtomicBool,
+    spawner: std::thread::Thread,
+}
+
+impl Started {
+    fn set(&self) {
+        self.flag.store(true, Ordering::Release);
+        self.spawner.unpark();
+    }
+
+    fn wait(&self) {
+        while !self.flag.load(Ordering::Acquire) {
+            std::thread::park();
+        }
+    }
+}
+
+/// Starts the background task `child` of a serial sequence on a new
+/// thread of `scope`, named `bpath`.
+///
+/// The spawning is a section of this thread's clock, concurrent with the
+/// task's thread, whose first section starts at its creation (its clock,
+/// rmp #301). std's start-up of a thread allocates before the thread runs
+/// any code of ours (`thread_info::set_current_info`, rmp #302): when no
+/// measured code can run elsewhere ([`serial`]), every thread counts aside
+/// from before the spawn until the new thread does so itself.
+fn spawn_background<'scope, 'a: 'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    child: &RunNode,
+    let_child: bool,
+    th: &mut Thread<'a>,
+    bpath: String,
+) -> BgHandle<'scope> {
     let run = th.run;
+    let mut clone = child.clone_for_thread();
+    let token = Arc::new(AtomicBool::new(false));
+    let ancestors = th.ancestor_workers + 1;
+    let aside = serial(th).then(alloc::framework_all);
+    let mut spawning = Segments::new(Section::concurrent_now());
+    let started = aside.as_ref().map(|_| {
+        Arc::new(Started {
+            flag: AtomicBool::new(false),
+            spawner: std::thread::current(),
+        })
+    });
+    let signal = started.clone();
+    run.live_workers.fetch_add(1, Ordering::Relaxed);
+    run.started_workers.fetch_add(1, Ordering::Relaxed);
+    th.spawned += 1;
+    let t = Arc::clone(&token);
+    let spawn_at = mono_ns();
+    let h = scope.spawn(move || {
+        let _fw = alloc::framework();
+        if let Some(s) = signal {
+            s.set();
+        }
+        let mut bth = Thread::new(run, bpath, t, true, ancestors);
+        let mut chain = Some(Edge {
+            section: Section::open(&bth),
+            mono: spawn_at,
+            cpu: 0,
+        });
+        let r = run_and_maybe_stats(&mut clone, let_child, &mut bth, None, &mut chain);
+        let _ = close_chain(&mut chain);
+        run.live_workers.fetch_sub(1, Ordering::Relaxed);
+        (r, bth.spawned, framework_total())
+    });
+    if let Some(s) = &started {
+        s.wait();
+    }
+    drop(aside);
+    spawning.elsewhere_ns += mono_ns() - spawn_at;
+    spawning.finish();
+    (h, token)
+}
+
+fn run_serial(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> {
     let let_child = !seq.spec.no_child_stats;
     let mut by_time = (seq.log_by_time_ms != 0 && !let_child).then(|| CountsByTime {
         step_ms: seq.log_by_time_ms,
@@ -1172,8 +1432,7 @@ fn run_serial(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> 
     // section on this thread starts.
     let mut chain: Option<Edge> = None;
     std::thread::scope(|scope| {
-        let mut bg: Vec<(std::thread::ScopedJoinHandle<'_, BgResult>, Arc<AtomicBool>)> =
-            Vec::new();
+        let mut bg: Vec<BgHandle<'_>> = Vec::new();
         let mut k = 0u64;
         'outer: loop {
             let more = match seq.spec.repeat {
@@ -1188,34 +1447,23 @@ fn run_serial(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> 
                 if child.background() {
                     // Measured code runs on the new thread from its start:
                     // the chained section (and its process-wide counting)
-                    // ends before it is created.
-                    chain = None;
-                    let mut clone = child.clone_for_thread();
-                    let token = Arc::new(AtomicBool::new(false));
-                    let n = bg.len();
-                    let bpath = format!("{path}.b{k}.{n}");
-                    let ancestors = th.ancestor_workers + 1;
-                    run.live_workers.fetch_add(1, Ordering::Relaxed);
-                    run.started_workers.fetch_add(1, Ordering::Relaxed);
-                    th.spawned += 1;
-                    let t = Arc::clone(&token);
-                    let h = scope.spawn(move || {
-                        let _fw = alloc::framework();
-                        let mut bth = Thread::new(run, bpath, t, true, ancestors);
-                        let r =
-                            run_and_maybe_stats(&mut clone, let_child, &mut bth, None, &mut None);
-                        run.live_workers.fetch_sub(1, Ordering::Relaxed);
-                        (r, bth.spawned, framework_total())
-                    });
-                    bg.push((h, token));
+                    // ends before it is created (rmp #301).
+                    let _ = close_chain(&mut chain);
+                    let h = spawn_background(
+                        scope,
+                        child,
+                        let_child,
+                        th,
+                        format!("{path}.b{k}.{}", bg.len()),
+                    );
+                    bg.push(h);
                     continue;
                 }
                 let scheduled = match seq.spec.rate {
                     Some(rate) => {
-                        // The pacing wait is no framework work: the chain
-                        // ends before it.
-                        chain = None;
-                        if !sleep_until(next_start, &th.stop) {
+                        // rmp #301: the chained section ends at the pacing
+                        // wait, which is a section of its own.
+                        if !paced_wait(th, next_start, &mut chain) {
                             break 'outer;
                         }
                         let s = next_start;
@@ -1256,7 +1504,7 @@ fn run_serial(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> 
         // Background tasks stop at the end of their sequence; waiting for
         // them is no framework work.
         if !bg.is_empty() {
-            chain = None;
+            let _ = close_chain(&mut chain);
         }
         for (_, token) in &bg {
             token.store(true, Ordering::Relaxed);
@@ -1320,13 +1568,46 @@ fn run_serial(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> 
 
 type ParResult = (Result<Done, TaskError>, u64, RunNode, FrameworkWork);
 
+/// How a parallel block starts its clones (rmp #302, #303).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Spawn {
+    /// One clone, no measured code running elsewhere: the clone's first
+    /// section is a serial section that starts on this thread, at the
+    /// block window's start, and holds every thread's allocations aside
+    /// until the clone's window opens.
+    Single,
+    /// Several clones not rate-paced, no measured code running elsewhere:
+    /// the spawning is a serial section of this thread, every thread's
+    /// allocations aside, until every clone has started; then the clones
+    /// run.
+    Gated,
+    /// Otherwise: the spawning is a section of this thread's clock,
+    /// concurrent with the clones started before.
+    Plain,
+}
+
+/// How a clone's first section starts.
+enum CloneStart {
+    /// At the spawning thread's reading.
+    Chained(Edge),
+    /// When the gated block lets it run.
+    Gated,
+    /// At its spawn (`CLOCK_MONOTONIC`, ns).
+    Spawned(u64),
+}
+
 /// Runs a parallel block: one clone of each child per thread and
 /// repetition, started together (or at the block's rate) and joined.
 ///
-/// Creating and joining the threads is framework work (rmp #299): the
-/// spawning is a section of this thread, concurrent with the clones (the
-/// thread's clock); each clone's first section starts at its spawn and
-/// holds its thread's start-up CPU, and its last one ends after its
+/// Creating and joining the threads is framework work (rmp #299, #302,
+/// #303). The first section of the block starts at its window's start
+/// reading and its joining section ends at its window's end reading. How
+/// the clones start depends on [`Spawn`]: when no measured code can run
+/// elsewhere, every thread's allocations are the framework's from before
+/// the first spawn until each clone counts its own aside, since std's
+/// start-up of a thread allocates before the thread runs any code of ours
+/// (`thread_info::set_current_info`); a gated block's clones then wait
+/// until every clone has started. Each clone's last section ends after its
 /// bookkeeping; the clones then wait, holding no CPU, until every clone
 /// has ended, and the joining section (the thread exits, this thread's
 /// wake-up and the joins) starts at the last clone's end, with the
@@ -1354,26 +1635,52 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
     let mut by_time: Option<CountsByTime> = None;
     let mut fatal: Option<TaskError> = None;
     let mut spawned_total = 0u64;
+    let head = th.head.take();
+    let mode = match (serial(th), threads, seq.spec.rate) {
+        (true, 1, _) => Spawn::Single,
+        (true, 2.., None) => Spawn::Gated,
+        _ => Spawn::Plain,
+    };
+    // A section of this thread that starts at the window's start reading
+    // when its clock is the window's.
+    let from_head = |section: Section| match head {
+        Some(h) if h.clock == section.clock => Segments::starting_at(section, h.mono, h.cpu),
+        _ => Segments::new(section),
+    };
     // rmp #299: the clones that have ended their last section.
     let rv = Rendezvous::default();
     let rv = &rv;
-    std::thread::scope(|scope| {
+    let joining = std::thread::scope(|scope| {
         let release = Release(rv);
         let mut handles: Vec<std::thread::ScopedJoinHandle<'_, ParResult>> = Vec::new();
         let mut next_start = mono_ns();
-        // rmp #299: creating the clones is a framework section of this
-        // thread, concurrent with the clones started before (the thread
-        // clock; `fwkConcurrent`), paused during a rate-paced wait.
-        let mut spawning = Segments::new(Section::concurrent_now());
+        let mut single = None;
+        let mut spawning = match mode {
+            Spawn::Single => {
+                let section = Section::open(th);
+                let (mono, cpu) = match head {
+                    Some(h) if h.clock == section.clock => (h.mono, h.cpu),
+                    _ => (mono_ns(), section.clock.now()),
+                };
+                single = Some(Edge { section, mono, cpu });
+                None
+            }
+            Spawn::Gated => Some(from_head(Section::open(th))),
+            Spawn::Plain => Some(from_head(Section::concurrent_now())),
+        };
         for idx in 0..threads {
             let i = usize::try_from(idx % n_children.max(1)).unwrap_or(0);
             let scheduled = match seq.spec.rate {
                 Some(rate) => {
-                    spawning.pause();
+                    // The time asleep is no framework time; the wait's CPU
+                    // is in the spawning section (rmp #301).
+                    let w0 = mono_ns();
                     if !sleep_until(next_start, &stop) {
                         break;
                     }
-                    spawning.resume();
+                    if let Some(s) = &mut spawning {
+                        s.elsewhere_ns += mono_ns() - w0;
+                    }
                     let s = next_start;
                     next_start += rate.step_ns();
                     Some(s)
@@ -1386,30 +1693,65 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
             run.live_workers.fetch_add(1, Ordering::Relaxed);
             run.started_workers.fetch_add(1, Ordering::Relaxed);
             spawned_total += 1;
-            // The clone's first section starts here: the thread's creation
-            // and its wait to be scheduled are in it, and not in this
-            // thread's elapsed time (its CPU is this thread's).
+            // A clone's first section starts at its spawn: the thread's
+            // creation and its wait to be scheduled are in it, and not in
+            // this thread's elapsed time (its CPU is this thread's).
             let spawn_at = mono_ns();
+            let start = match mode {
+                Spawn::Single => single
+                    .take()
+                    .map_or(CloneStart::Spawned(spawn_at), CloneStart::Chained),
+                Spawn::Gated => CloneStart::Gated,
+                Spawn::Plain => CloneStart::Spawned(spawn_at),
+            };
             handles.push(scope.spawn(move || {
-                // rmp #299: the thread's CPU so far (its CPU clock starts
-                // at its creation) is its start-up, framework work.
-                let born_cpu = crate::probes::thread_cpu_ns();
                 let _fw = alloc::framework();
+                let mut chain = None;
+                let mut start_up = 0;
+                let mut gate = None;
+                match start {
+                    CloneStart::Chained(e) => chain = Some(e),
+                    CloneStart::Spawned(at) => {
+                        // With the thread's clock, the section starts at the
+                        // thread's creation; with the process's, now, and
+                        // the thread's CPU so far (its start-up, rmp #299)
+                        // is added at the end.
+                        let section = Section::open_serial(serial_of(run, concurrent, ancestors));
+                        let cpu = match section.clock {
+                            SectionClock::Thread => 0,
+                            SectionClock::Process => {
+                                let c = section.clock.now();
+                                start_up = crate::probes::thread_cpu_ns();
+                                c
+                            }
+                        };
+                        chain = Some(Edge {
+                            section,
+                            mono: at,
+                            cpu,
+                        });
+                    }
+                    CloneStart::Gated => {
+                        // The wait's CPU is the clone's: its section starts
+                        // before the wait, its time when the block goes.
+                        let cpu = crate::probes::thread_cpu_ns();
+                        gate = Some((rv.ready(), cpu));
+                    }
+                }
                 let mut done = CloneDone { rv, at: None };
                 let mut cth = Thread::new(run, cpath, token, concurrent, ancestors);
-                // The clone's first section starts as the thread does: with
-                // the thread's clock, at its creation; with the process's,
-                // now, the start-up CPU added at the end.
-                let section = Section::open(&cth);
-                let (cpu, start_up) = match section.clock {
-                    SectionClock::Thread => (0, 0),
-                    SectionClock::Process => (section.clock.now(), born_cpu),
-                };
-                let mut chain = Some(Edge {
-                    section,
-                    mono: spawn_at,
-                    cpu,
-                });
+                if let Some((go, cpu)) = gate {
+                    let section = Section::open(&cth);
+                    let cpu = match section.clock {
+                        SectionClock::Thread => cpu,
+                        SectionClock::Process => section.clock.now(),
+                    };
+                    chain = Some(Edge {
+                        section,
+                        mono: go,
+                        cpu,
+                    });
+                }
                 let r = run_and_maybe_stats(&mut clone, let_child, &mut cth, scheduled, &mut chain);
                 run.live_workers.fetch_sub(1, Ordering::Relaxed);
                 // Its last section ends after its bookkeeping, where the
@@ -1432,15 +1774,29 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
                 }
                 (r, cth.spawned, clone, framework_total())
             }));
-            spawning.elsewhere_ns += mono_ns() - spawn_at;
+            if mode == Spawn::Plain
+                && let Some(s) = &mut spawning
+            {
+                s.elsewhere_ns += mono_ns() - spawn_at;
+            }
         }
-        spawning.finish();
+        let started = handles.len() as u64;
+        if let Some(mut s) = spawning {
+            if mode == Spawn::Gated {
+                // rmp #302: every clone has started and counts aside; the
+                // measured code may run.
+                rv.wait_ready(started);
+                s.section.close_counting();
+                let go = s.pause();
+                rv.go(go);
+            }
+            s.finish();
+        }
         // Waiting for the clones is no framework work. Once every clone
         // has ended its last section, the clones' thread exits, this
         // thread's wake-up and the joins are: with the process's clock,
         // from the last clone's end (nothing measured runs after it), so
         // that the exits are in it; with the thread's, from now.
-        let started = handles.len() as u64;
         rv.expect(started);
         let last = {
             let mut e = rv.lock();
@@ -1450,7 +1806,7 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
             e.last
         };
         let section = Section::open(th);
-        let joining = match (section.clock, last) {
+        let mut joining = match (section.clock, last) {
             (SectionClock::Process, Some((mono, cpu))) => Segments::starting_at(section, mono, cpu),
             _ => Segments::new(section),
         };
@@ -1486,8 +1842,13 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
                 }
             }
         }
-        joining.finish();
+        // rmp #303: the joining section ends at the block window's end
+        // reading (`run_inner`), after the clones' thread exits; its
+        // process-wide counting ends here.
+        joining.section.close_counting();
+        joining
     });
+    th.tail = Some(joining);
     th.spawned += spawned_total;
     if let Some(e) = fatal {
         return Err(e);
