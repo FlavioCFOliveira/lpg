@@ -252,18 +252,115 @@ pub fn run_tasks(p: &ProcessResults) -> Value {
 /// the file name when the path has no `algs` directory (a scratch file).
 #[must_use]
 pub fn alg_name(alg_path: &str) -> String {
-    let parts: Vec<&str> = Path::new(alg_path)
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(n) => n.to_str(),
-            _ => None,
-        })
-        .collect();
+    let parts = normal_parts(alg_path);
     match parts.iter().rposition(|p| *p == "algs") {
         Some(i) if i + 1 < parts.len() => parts[i + 1..].join("/"),
         _ => Path::new(alg_path)
             .file_name()
             .map_or_else(|| alg_path.to_owned(), |n| n.to_string_lossy().into_owned()),
+    }
+}
+
+/// The named components of `path`, without `/`, `.` and `..`.
+fn normal_parts(path: &str) -> Vec<&str> {
+    Path::new(path)
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(n) => n.to_str(),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The name a history line stands for: its `alg`, except for a record
+/// written before `alg_name` kept the path below `algs/` (rmp #129),
+/// whose `alg` is the bare file name of its `alg_path` (`commit.alg` for
+/// `algs/engine/commit.alg`): that one is named [`alg_name`] of its
+/// `alg_path`, as a new record of the same file is (rmp #281). Every
+/// record this version writes has `alg` equal to that name.
+fn record_name(alg: &str, alg_path: &str) -> String {
+    if !alg.contains('/') && normal_parts(alg_path).last() == Some(&alg) {
+        alg_name(alg_path)
+    } else {
+        alg.to_owned()
+    }
+}
+
+/// The algorithm `lpg-bench history <alg>` names, normalised the way
+/// `run` names its record ([`alg_name`]; rmp #281):
+///
+/// * a path through an `algs` directory, or an absolute path, names
+///   exactly [`alg_name`] of it (`algs/engine/commit.alg` and
+///   `/x/tools/lpg-bench/algs/engine/commit.alg` name
+///   `engine/commit.alg`; `/tmp/s/x.alg` names `x.alg`);
+/// * another relative path is read as a path below `algs/`
+///   (`engine/commit.alg`) or as a scratch file, whose record keeps its
+///   file name: it names the record name equal to it, else the one name
+///   that ends with `/` and it or equals its file name. A bare file name
+///   (`commit.alg`) that matches records of several directories names
+///   none: [`AlgQuery::resolve`] refuses it with the candidates.
+#[derive(Debug, Clone)]
+pub struct AlgQuery {
+    arg: String,
+    key: String,
+    exact: bool,
+}
+
+impl AlgQuery {
+    /// The query of the command-line argument `arg`.
+    #[must_use]
+    pub fn new(arg: &str) -> AlgQuery {
+        let parts = normal_parts(arg);
+        let exact = Path::new(arg).is_absolute() || parts.contains(&"algs");
+        let key = if exact {
+            alg_name(arg)
+        } else {
+            parts.join("/")
+        };
+        AlgQuery {
+            arg: arg.to_owned(),
+            key,
+            exact,
+        }
+    }
+
+    /// Whether a record named `name` may be of the algorithm: every record
+    /// [`AlgQuery::resolve`] can select passes.
+    #[must_use]
+    pub fn may_be(&self, name: &str) -> bool {
+        if self.exact || name == self.key {
+            return name == self.key;
+        }
+        let file = self.key.rsplit('/').next().unwrap_or(&self.key);
+        name.strip_suffix(self.key.as_str())
+            .is_some_and(|head| head.ends_with('/'))
+            || (file != self.key && name == file)
+    }
+
+    /// The record name of the algorithm among `names`, the names of the
+    /// records that [`AlgQuery::may_be`] passed: the query's own name when
+    /// no record matches.
+    ///
+    /// # Errors
+    ///
+    /// A bare or partial path that matches several record names; the
+    /// error lists them.
+    pub fn resolve<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Result<String, String> {
+        let names: BTreeSet<&str> = names.into_iter().filter(|n| self.may_be(n)).collect();
+        if self.exact || (self.key.contains('/') && names.contains(self.key.as_str())) {
+            return Ok(self.key.clone());
+        }
+        match names.len() {
+            0 => Ok(self.key.clone()),
+            1 => Ok(names.first().map(|n| (*n).to_owned()).unwrap_or_default()),
+            _ => Err(format!(
+                "{:?} matches the history records of {} algorithms: {}; name one by its path below algs/ (for example algs/{})",
+                self.arg,
+                names.len(),
+                names.iter().copied().collect::<Vec<_>>().join(", "),
+                names.first().copied().unwrap_or_default()
+            )),
+        }
     }
 }
 
@@ -480,7 +577,9 @@ pub struct Record {
     pub date: String,
     /// The `lpg` commit (`-dirty` when the tree differed).
     pub commit: String,
-    /// The `.alg` file name.
+    /// The `.alg` name ([`alg_name`]): the stored `alg`, or for a record
+    /// written before the path naming, the path below `algs/` of its
+    /// `alg_path`.
     pub alg: String,
     /// The `.alg` text identity.
     pub alg_hash: String,
@@ -536,7 +635,7 @@ impl Record {
             commit: v["commit"]
                 .as_str()
                 .map_or_else(|| v["commit"].to_string(), str::to_owned),
-            alg: s("alg"),
+            alg: record_name(&s("alg"), &s("alg_path")),
             alg_hash: s("alg_hash"),
             properties: v["properties"]
                 .as_object()
@@ -621,6 +720,10 @@ pub struct Head {
     kind: Value,
     /// `alg`.
     alg: Value,
+    /// `alg_path`.
+    alg_path: Value,
+    /// [`record_name`] of `alg` and `alg_path`.
+    name: String,
     /// `outcome`.
     outcome: Value,
     /// `alg_hash`.
@@ -661,7 +764,7 @@ impl Head {
     /// The record's `.alg` name ([`Record::alg`]).
     #[must_use]
     pub fn alg(&self) -> &str {
-        self.alg.as_str().unwrap_or_default()
+        &self.name
     }
 
     /// Whether the record is of a completed run or comparison
@@ -687,6 +790,7 @@ impl<'de> serde::Deserialize<'de> for Head {
                     match k.as_ref() {
                         "type" => h.kind = m.next_value()?,
                         "alg" => h.alg = m.next_value()?,
+                        "alg_path" => h.alg_path = m.next_value()?,
                         "outcome" => h.outcome = m.next_value()?,
                         "alg_hash" => h.alg_hash = m.next_value()?,
                         "stat" => h.stat = m.next_value()?,
@@ -697,6 +801,10 @@ impl<'de> serde::Deserialize<'de> for Head {
                         }
                     }
                 }
+                h.name = record_name(
+                    h.alg.as_str().unwrap_or_default(),
+                    h.alg_path.as_str().unwrap_or_default(),
+                );
                 Ok(h)
             }
         }
@@ -725,26 +833,52 @@ pub fn load_where(root: &Path, mut keep: impl FnMut(&Head) -> bool) -> Result<Ve
     Ok(out)
 }
 
-/// The records `history --check` reads ([`check`]): the latest completed
-/// record (of `alg` when given) and the previous completed one of the
-/// same `.alg` name and text, statistic and environment, in file order;
-/// found from the [`Head`]s of a first pass, then read whole in a second,
-/// so that two records at most are held (rmp #267). [`check`] of them is
-/// [`check`] of the whole history.
+/// The records of the algorithm `history <alg>` names ([`AlgQuery`]),
+/// in file order, with its record name; read in one pass, holding only
+/// the records [`AlgQuery::may_be`] passes (rmp #281).
 ///
 /// # Errors
 ///
-/// As [`load`].
+/// As [`load`], and as [`AlgQuery::resolve`].
+pub fn load_alg(root: &Path, arg: &str) -> Result<(String, Vec<Record>), String> {
+    let q = AlgQuery::new(arg);
+    let mut recs = load_where(root, |h| q.may_be(h.alg()))?;
+    let name = q.resolve(recs.iter().map(|r| r.alg.as_str()))?;
+    recs.retain(|r| r.alg == name);
+    Ok((name, recs))
+}
+
+/// The records `history --check` reads ([`check`]): the latest completed
+/// record (of the algorithm `alg` names, [`AlgQuery`], when given) and the
+/// previous completed one of the same `.alg` name and text, statistic and
+/// environment, in file order; found from the [`Head`]s of a first pass,
+/// then read whole in a second, so that two records at most are held (rmp
+/// #267). [`check`] of them is [`check`] of the whole history.
+///
+/// # Errors
+///
+/// As [`load`], and as [`AlgQuery::resolve`].
 pub fn load_for_check(root: &Path, alg: Option<&str>) -> Result<Vec<Record>, String> {
+    let q = alg.map(AlgQuery::new);
     let mut done: Vec<(usize, Head)> = Vec::new();
+    let mut names = BTreeSet::new();
     let mut i = 0usize;
     scan(root, |h, _| {
-        if h.completed() && alg.is_none_or(|a| h.alg() == a) {
+        if let Some(q) = &q
+            && q.may_be(h.alg())
+        {
+            names.insert(h.alg().to_owned());
+        }
+        if h.completed() && q.as_ref().is_none_or(|q| q.may_be(h.alg())) {
             done.push((i, h.clone()));
         }
         i += 1;
         Ok(())
     })?;
+    if let Some(q) = &q {
+        let name = q.resolve(names.iter().map(String::as_str))?;
+        done.retain(|(_, h)| h.alg() == name);
+    }
     let Some((last, latest)) = done.last() else {
         return Ok(Vec::new());
     };

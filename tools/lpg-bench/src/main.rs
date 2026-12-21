@@ -138,12 +138,8 @@ fn parse_history(args: &[String]) -> Result<HistoryArgs, String> {
                 if h.alg.is_some() {
                     return Err(format!("one algorithm only\n{USAGE}"));
                 }
-                // The records name the algorithm by its file name.
-                h.alg = Some(
-                    Path::new(a)
-                        .file_name()
-                        .map_or_else(|| a.to_owned(), |n| n.to_string_lossy().into_owned()),
-                );
+                // Resolved against the records' names (rmp #281).
+                h.alg = Some(a.to_owned());
             }
         }
     }
@@ -404,21 +400,20 @@ fn history_main(argv: &[String]) -> Result<(), (u8, String)> {
     let root = results_root().map_err(fail)?;
     // Only the records the command reads (rmp #267): `--check` the two it
     // compares, the trend the algorithm's records.
-    let records = if args.check {
-        lpg_bench::history::load_for_check(&root, args.alg.as_deref())
-    } else {
-        let alg = args.alg.as_deref().unwrap_or_default();
-        lpg_bench::history::load_where(&root, |h| h.alg() == alg)
-    }
-    .map_err(fail)?;
     if args.check {
-        print!(
-            "{}",
-            lpg_bench::history::check(&records, args.alg.as_deref())
-        );
+        let records =
+            lpg_bench::history::load_for_check(&root, args.alg.as_deref()).map_err(fail)?;
+        // The records are of the resolved algorithm only (rmp #281).
+        let alg = args
+            .alg
+            .as_ref()
+            .and(records.last().map(|r| r.alg.as_str()));
+        print!("{}", lpg_bench::history::check(&records, alg));
         return Ok(());
     }
-    let alg = args.alg.unwrap_or_default();
+    let (alg, records) =
+        lpg_bench::history::load_alg(&root, args.alg.as_deref().unwrap_or_default())
+            .map_err(fail)?;
     let known = known_changes().map_err(fail)?;
     let t = lpg_bench::history::trend(&records, &alg, args.task.as_deref(), args.metric);
     print!("{}", lpg_bench::history::trend_text(&t, &alg, &known));
