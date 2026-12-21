@@ -102,7 +102,8 @@ pub fn open_at(
     }
     let t = tuning(run)?;
     let opts = options(run);
-    let storage = run.storage();
+    // rmp #268: exports into a digest location reach the digest.
+    let storage = crate::digest::SinkStorage::wrap(run.storage());
     let db = if create {
         run.block_on(lpg::bench::tuning::create(
             location, storage, cap.cap, OWNER, opts, t,

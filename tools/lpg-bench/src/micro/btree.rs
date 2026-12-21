@@ -310,6 +310,21 @@ impl Bench for BtreeBench {
         super::publish_engine(self.engine.as_ref());
     }
 
+    /// rmp #269: the leaf benchmarks read leaf images held in memory
+    /// (their engine stays idle); the cycle's position is the only state a
+    /// batch moves, and `prepare` leaves it at 0. The others write, or
+    /// read through a pool that may evict.
+    fn reusable(&self) -> bool {
+        matches!(
+            self.kind,
+            Kind::LeafSearch | Kind::LeafDecode | Kind::LeafEncode
+        )
+    }
+
+    fn rewind(&mut self) {
+        self.at = 0;
+    }
+
     fn prepare(&mut self, cx: &Cx<'_>) -> Result<String, TaskError> {
         let dir = cx.env.dir.join("db");
         std::fs::create_dir_all(&dir).or_fail("create db directory")?;

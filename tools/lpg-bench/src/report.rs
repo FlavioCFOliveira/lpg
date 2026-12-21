@@ -42,7 +42,7 @@ use crate::probes::alloc::FREES_UNAVAILABLE;
 use crate::probes::metrics::{MetricDelta, MetricKind};
 use crate::probes::{Measure, SHARED_OVERLAP};
 use crate::run::PerfRunData;
-use crate::stats::{Distribution, Latency, Outcome, TaskStats};
+use crate::stats::{Distribution, Latency, Levels, Outcome, TaskStats};
 use crate::task::{PerfTask, Registry, TaskCtx, TaskError, TaskSpec, no_params};
 
 /// The six report kinds.
@@ -112,6 +112,9 @@ pub struct Row {
     pub name: String,
     /// The aggregate of the completed runs; `None` when every run failed.
     pub stats: Option<TaskStats>,
+    /// The level readings of the completed runs (rmp #280); `None` when
+    /// every run failed.
+    pub levels: Option<Levels>,
     /// The round of the group (`None`: several rounds).
     pub round: Option<usize>,
     /// The failed, refused and timed-out runs: run number, round, outcome.
@@ -169,6 +172,7 @@ where
                     rows.push(Row {
                         name: s.name.clone(),
                         stats: None,
+                        levels: None,
                         round: s.round,
                         failures: Vec::new(),
                     });
@@ -180,6 +184,7 @@ where
             rows.push(Row {
                 name: s.name.clone(),
                 stats: None,
+                levels: None,
                 round: s.round,
                 failures: Vec::new(),
             });
@@ -194,6 +199,10 @@ where
                 Some(a) => a.add(s),
                 None => row.stats = Some(s.clone()),
             }
+            match &mut row.levels {
+                Some(l) => l.add(&Levels::of(s)),
+                None => row.levels = Some(Levels::of(s)),
+            }
         } else {
             row.failures.push((s.run_num, s.round, s.outcome.clone()));
         }
@@ -207,8 +216,24 @@ where
     }
 }
 
+/// A row's aggregate and level readings, as a cell reads them; it
+/// dereferences to the aggregate.
+pub struct Agg<'a> {
+    /// The aggregate of the completed runs.
+    pub stats: &'a TaskStats,
+    /// Their level readings (rmp #280).
+    pub levels: &'a Levels,
+}
+
+impl std::ops::Deref for Agg<'_> {
+    type Target = TaskStats;
+    fn deref(&self) -> &TaskStats {
+        self.stats
+    }
+}
+
 /// The text of a column's cell for a row, or why it is unavailable.
-type Cell = Box<dyn Fn(&TaskStats) -> Measure<String>>;
+type Cell = Box<dyn Fn(&Agg<'_>) -> Measure<String>>;
 
 /// The header and the cell of one column for a row.
 struct Col {
@@ -472,12 +497,8 @@ fn columns(
             // rmp #275: the live heap at the start, and the peak above it.
             header: "avgHeapStart[B]".into(),
             io: false,
-            cell: Box::new(|s| {
-                s.resources
-                    .alloc
-                    .clone()
-                    .map(|a| avg(a.start_bytes, s.num_runs).to_string())
-            }),
+            // rmp #280: a level, averaged also over shared runs.
+            cell: Box::new(|s| s.levels.mean(&s.levels.heap_start).map(|v| v.to_string())),
         },
         Col {
             header: "avgPeakUp[B]".into(),
@@ -494,22 +515,12 @@ fn columns(
         Col {
             header: "avgRSS[KiB]".into(),
             io: false,
-            cell: Box::new(|s| {
-                s.resources
-                    .memory
-                    .clone()
-                    .map(|m| avg(m.rss_kib, s.num_runs).to_string())
-            }),
+            cell: Box::new(|s| s.levels.mean(&s.levels.rss).map(|v| v.to_string())),
         },
         Col {
             header: "avgRSSStart[KiB]".into(),
             io: false,
-            cell: Box::new(|s| {
-                s.resources
-                    .memory
-                    .clone()
-                    .map(|m| avg(m.start_rss_kib, s.num_runs).to_string())
-            }),
+            cell: Box::new(|s| s.levels.mean(&s.levels.rss_start).map(|v| v.to_string())),
         },
         Col {
             header: "avgHWMUp[KiB]".into(),
@@ -777,8 +788,8 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
         ];
         line.extend(cfg.round_values(row.round));
         for c in &cols {
-            match &row.stats {
-                Some(s) => match (c.cell)(s) {
+            match (&row.stats, &row.levels) {
+                (Some(stats), Some(levels)) => match (c.cell)(&Agg { stats, levels }) {
                     Ok(v) => line.push(v),
                     Err(e) => {
                         let reasons = unavailable.entry(c.header.clone()).or_default();
@@ -789,7 +800,7 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
                         line.push("n/a".into());
                     }
                 },
-                None => line.push("-".into()),
+                _ => line.push("-".into()),
             }
         }
         line.push(notes(row.stats.as_ref(), row.failures.len(), &ovh));
@@ -909,7 +920,7 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
     }
     out.push_str(
         "notes: shared = process-wide figures shared with concurrent tasks (a row aggregating \
-         several runs that include a shared one shows its process-wide columns n/a, rmp #271); batch = shorter than \
+         several runs that include a shared one shows its process-wide deltas n/a, rmp #271, and keeps its levels avgHeapStart, avgRSS and avgRSSStart, averaged per run, rmp #280); batch = shorter than \
          100 empty probe intervals, batch as { X > : N; allocProbe>1% = the counting allocator \
          added more than 1 % to the elapsed time (allocProbe column; alloc.count=false times \
          without it); multiplexed = hardware counters not on the PMU the whole time; failed N = runs that failed, were refused or timed out\n",
@@ -990,6 +1001,20 @@ pub fn json(r: &Report, run: &PerfRunData) -> serde_json::Value {
                 "name": row.name,
                 "round": row.round,
                 "stats": row.stats.as_ref().map(crate::results::stats_json),
+                // rmp #280: the level readings, summed over the runs, kept
+                // also for an aggregate of shared runs.
+                "levels": row.levels.as_ref().map(|l| {
+                    let f = |m: &Measure<u64>| match m {
+                        Ok(v) => serde_json::json!(v),
+                        Err(e) => serde_json::json!({ "unavailable": e }),
+                    };
+                    serde_json::json!({
+                        "runs": l.runs,
+                        "heap_start_bytes_sum": f(&l.heap_start),
+                        "rss_kib_sum": f(&l.rss),
+                        "start_rss_kib_sum": f(&l.rss_start),
+                    })
+                }),
                 "failures": row.failures.iter().map(|(n, round, o)| serde_json::json!({
                     "run": n, "round": round, "outcome": o.kind(), "message": o.message(),
                 })).collect::<Vec<_>>(),

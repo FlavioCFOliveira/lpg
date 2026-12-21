@@ -347,8 +347,10 @@ fn request_in(
 /// cannot read (fatal: the check cannot be made).
 pub fn graph_digest(run: &PerfRunData) -> Result<GraphDigest, TaskError> {
     let db = database(run)?;
+    // rmp #268: the export is digested as lpg writes it, through the
+    // database's `SinkStorage`; the location is never created.
     let dir = inputs_dir(run)?.join(unique("digest", ""));
-    std::fs::create_dir_all(&dir).map_err(|e| fatal(format!("create {}: {e}", dir.display())))?;
+    let sink = crate::digest::ExportSink::register(&dir, "graph.jsonl");
     let r = run.block_on(async {
         let s = db.session(OWNER, None, None).await?;
         s.export(
@@ -359,12 +361,10 @@ pub fn graph_digest(run: &PerfRunData) -> Result<GraphDigest, TaskError> {
         )
         .await
     });
-    let out = match r {
-        Ok(_) => crate::digest::graph_digest_of_jsonl(&dir.join("graph.jsonl")).map_err(fatal),
+    match r {
+        Ok(_) => sink.finish().map_err(fatal),
         Err(e) => Err(lpg_err("export the graph for its digest", &e)),
-    };
-    let _ = std::fs::remove_dir_all(&dir);
-    out
+    }
 }
 
 /// Records the digest after a load of `source` as a result check.

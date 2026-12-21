@@ -16,21 +16,28 @@
 //!   path. The port reads the graph through the public API instead: a
 //!   JSON Lines export of the graph (`Session::export`, TS-26), whose
 //!   values are JSON values or tagged objects `{"$lpg_type", "$value"}`
-//!   holding the type name and the lexical form. [`annotated`] rebuilds
-//!   lpg's `<type name>:<lexical form>` text from them, as lpg's
+//!   holding the type name and the lexical form. `write_annotated`
+//!   rebuilds lpg's `<type name>:<lexical form>` text from them, as lpg's
 //!   `types::lexical::annotated` writes it (`float_text`, `quote`,
 //!   `write_element`, `TypeName::of` of lists, ported), so the digest is
 //!   the one sprint 9 computes for the same graph. The export is read by
 //!   typed `serde` visitors over borrowed text, in batches of lines on
-//!   every available thread ([`graph_digest_of_jsonl_with`], rmp #217);
-//!   the digest is the one the `serde_json::Value` reading gave.
+//!   every available thread (rmp #217); the digest is the one the
+//!   `serde_json::Value` reading gave.
+//! * [`JsonlDigest`], [`ExportSink`] and [`SinkStorage`] (rmp #268): the
+//!   export is digested as lpg writes it, one parse of each line, with no
+//!   file; [`graph_digest_of_jsonl_with`] feeds a file to the same
+//!   stream.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use lpg::Value;
+use lpg::storage::{Storage, StorageFile};
 use serde::Deserialize;
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 
@@ -567,8 +574,9 @@ impl<'de> Visitor<'de> for PValSeed {
     fn visit_map<A: MapAccess<'de>>(self, mut a: A) -> Result<PVal<'de>, A::Error> {
         // A tagged value is an object of exactly the two keys `$lpg_type`
         // and `$value`, both strings; the last of duplicate keys counts.
-        let mut keys: Vec<Text<'de>> = Vec::with_capacity(2);
-        let (mut ty, mut value) = (None, None);
+        // The distinct keys are exactly those two when both were seen and
+        // no other was (rmp #268: no vector of keys per value).
+        let (mut ty, mut value, mut other) = (None, None, false);
         while let Some(k) = a.next_key::<StrOrNot<'de>>()? {
             // A JSON object key is always a string.
             let k = k.0.unwrap_or_default();
@@ -576,15 +584,13 @@ impl<'de> Visitor<'de> for PValSeed {
                 "$lpg_type" => ty = a.next_value::<StrOrNot<'de>>()?.0,
                 "$value" => value = a.next_value::<StrOrNot<'de>>()?.0,
                 _ => {
+                    other = true;
                     a.next_value::<IgnoredAny>()?;
                 }
             }
-            if !keys.contains(&k) {
-                keys.push(k);
-            }
         }
-        Ok(PVal::One(match (ty, value, keys.len()) {
-            (Some(t), Some(v), 2) => Scalar::Tagged(t, v),
+        Ok(PVal::One(match (ty, value, other) {
+            (Some(t), Some(v), false) => Scalar::Tagged(t, v),
             _ => Scalar::Bad,
         }))
     }
@@ -812,74 +818,140 @@ impl<'de> Deserialize<'de> for Line<'de> {
     }
 }
 
-/// The type name and lexical form of a scalar (`json_scalar` of the
-/// `Value` reading); `None` for [`Scalar::Bad`].
-fn scalar_text(s: &Scalar<'_>) -> Option<(Text<'static>, String)> {
+// ---------------------------------------------------------------------
+// The digest of an export as a stream (rmp #268).
+//
+// The export's bytes are cut into batches of whole lines as they arrive
+// ([`JsonlDigest::feed`]); each batch is parsed once, by the caller's
+// thread when the whole export fits in one batch, else by a pool of
+// workers started at the first full batch. A worker hashes each node into
+// its own builder (content hashes do not depend on identifiers) and turns
+// each edge into the bytes of its hash line without its endpoints. The
+// batches are applied in stream order: node identifiers are mapped, and
+// each edge is hashed once both endpoints are known, or deferred until
+// the end of the stream when one is not yet. The bytes hashed are those
+// of [`DigestBuilder::node`] and [`DigestBuilder::edge`], so the digest is
+// the one the two-pass file reading gave (rmp #217), and the first fault
+// is the same line: a node-pass fault (any line that does not parse, or a
+// node's fault) before any edge fault, each first in stream order.
+// ---------------------------------------------------------------------
+
+/// Bytes of the export per batch of lines handed to a worker.
+const BATCH_BYTES: usize = 1 << 20;
+
+/// Appends the lexical form of a scalar (`json_scalar` of the `Value`
+/// reading) and returns its type name; `None` for [`Scalar::Bad`].
+fn write_scalar<'s>(s: &'s Scalar<'_>, out: &mut String) -> Option<&'s str> {
     Some(match s {
-        Scalar::Bool(b) => (
-            Cow::Borrowed("BOOLEAN"),
-            if *b { "TRUE" } else { "FALSE" }.into(),
-        ),
-        Scalar::Int(i) => (Cow::Borrowed("INTEGER"), i.to_string()),
-        Scalar::Float(x) => (Cow::Borrowed("FLOAT"), float_text(*x)),
-        Scalar::Str(s) => {
-            let mut out = String::with_capacity(s.len() + 2);
-            quote(s, '\'', &mut out);
-            (Cow::Borrowed("STRING"), out)
+        Scalar::Bool(b) => {
+            out.push_str(if *b { "TRUE" } else { "FALSE" });
+            "BOOLEAN"
         }
-        Scalar::Tagged(t, v) => (Cow::Owned(t.to_string()), v.to_string()),
+        Scalar::Int(i) => {
+            let _ = write!(out, "{i}");
+            "INTEGER"
+        }
+        Scalar::Float(x) => {
+            if x.is_nan() || x.is_infinite() {
+                out.push_str(&float_text(*x));
+            } else {
+                let _ = write!(out, "{x:?}");
+            }
+            "FLOAT"
+        }
+        Scalar::Str(s) => {
+            quote(s, '\'', out);
+            "STRING"
+        }
+        Scalar::Tagged(t, v) => {
+            out.push_str(v);
+            t
+        }
         Scalar::Bad => return None,
     })
 }
 
-/// lpg's `annotated` text, `<type name>:<lexical form>`, of a property
-/// value as a JSON Lines export writes it (module documentation).
-fn annotated_of(v: &PVal<'_>) -> Result<String, String> {
+/// The type name of a scalar, as [`write_scalar`] returns it.
+fn scalar_type<'s>(s: &'s Scalar<'_>) -> Option<&'s str> {
+    Some(match s {
+        Scalar::Bool(_) => "BOOLEAN",
+        Scalar::Int(_) => "INTEGER",
+        Scalar::Float(_) => "FLOAT",
+        Scalar::Str(_) => "STRING",
+        Scalar::Tagged(t, _) => t,
+        Scalar::Bad => return None,
+    })
+}
+
+/// Appends lpg's `annotated` text, `<type name>:<lexical form>`, of a
+/// property value as a JSON Lines export writes it (module documentation).
+fn write_annotated(v: &PVal<'_>, out: &mut String) -> Result<(), String> {
     match v {
         PVal::List(items) => {
-            let mut elems = Vec::with_capacity(items.len());
+            let mut first: Option<&str> = None;
+            let mut same = true;
             for i in items {
-                elems.push(
-                    scalar_text(i).ok_or_else(|| format!("an unexpected list element {i:?}"))?,
-                );
-            }
-            let ty = match elems.first() {
-                Some((first, _)) if first != "NULL" && elems.iter().all(|(t, _)| t == first) => {
-                    format!("LIST<{first}>")
+                let t =
+                    scalar_type(i).ok_or_else(|| format!("an unexpected list element {i:?}"))?;
+                match first {
+                    None => first = Some(t),
+                    Some(f) => same &= f == t,
                 }
-                _ => "LIST<ANY>".to_owned(),
-            };
-            let mut out = format!("{ty}:[");
-            for (i, (t, lex)) in elems.iter().enumerate() {
-                if i > 0 {
+            }
+            match first {
+                Some(f) if f != "NULL" && same => {
+                    let _ = write!(out, "LIST<{f}>:[");
+                }
+                _ => out.push_str("LIST<ANY>:["),
+            }
+            for (n, i) in items.iter().enumerate() {
+                if n > 0 {
                     out.push_str(", ");
                 }
-                if self_describing(t) {
-                    out.push_str(lex);
-                } else {
-                    let _ = write!(out, "{t} ");
-                    quote(lex, '\'', &mut out);
+                match i {
+                    // Only a tagged value has a type that is not
+                    // self-describing: its lexical form is quoted.
+                    Scalar::Tagged(t, v) if !self_describing(t) => {
+                        let _ = write!(out, "{t} ");
+                        quote(v, '\'', out);
+                    }
+                    _ => {
+                        write_scalar(i, out);
+                    }
                 }
             }
             out.push(']');
-            Ok(out)
+            Ok(())
         }
         PVal::One(s) => {
-            let (t, lex) =
-                scalar_text(s).ok_or_else(|| format!("an unexpected property value {s:?}"))?;
-            Ok(format!("{t}:{lex}"))
+            let t = scalar_type(s).ok_or_else(|| format!("an unexpected property value {s:?}"))?;
+            out.push_str(t);
+            out.push(':');
+            write_scalar(s, out);
+            Ok(())
         }
     }
 }
 
-/// The annotated properties of a line, sorted by name.
-fn props_of(p: &Props<'_>) -> Result<Vec<(String, String)>, String> {
+/// Appends `put_props` of the annotated properties of a line: their
+/// count, then each name and annotated value with its length, by name
+/// (the map's order is the byte order of the names, `put_props`'s sort).
+fn write_props(p: &Props<'_>, out: &mut Vec<u8>, text: &mut String) -> Result<(), String> {
     match p {
-        Props::Missing => Ok(Vec::new()),
-        Props::Map(m) => m
-            .iter()
-            .map(|(k, v)| Ok((k.to_string(), annotated_of(v)?)))
-            .collect(),
+        Props::Missing => {
+            out.extend_from_slice(&0u64.to_le_bytes());
+            Ok(())
+        }
+        Props::Map(m) => {
+            out.extend_from_slice(&(m.len() as u64).to_le_bytes());
+            for (k, v) in m {
+                put(out, k);
+                text.clear();
+                write_annotated(v, text)?;
+                put(out, text);
+            }
+            Ok(())
+        }
         Props::NotObject => Err("`properties` is not an object".into()),
     }
 }
@@ -889,42 +961,48 @@ fn id_text(v: Option<&Text<'_>>) -> Result<String, String> {
         .ok_or_else(|| "an element id is not a JSON string".into())
 }
 
-/// Bytes of the export per batch of lines handed to a worker.
-const BATCH_BYTES: usize = 1 << 20;
-
-/// Lines of the export, whole lines of about [`BATCH_BYTES`].
-struct Batch {
-    /// Its rank in the file.
-    seq: u64,
-    /// The 0-based number of its first line.
-    first_line: u64,
-    /// The file offset of its first byte.
-    offset: u64,
-    bytes: Vec<u8>,
+/// An edge of a batch, its endpoints not yet resolved.
+struct EdgeOut {
+    /// Its 1-based line number.
+    line: u64,
+    start: Result<String, String>,
+    end: Result<String, String>,
+    /// The bytes of its hash line before the endpoints' hashes
+    /// ([`DigestBuilder::edge`]), or its first fault after the endpoints'.
+    body: Result<Vec<u8>, String>,
 }
 
-/// What a worker makes of a batch in the node pass.
+/// What a batch gives.
 #[derive(Default)]
-struct NodeOut {
-    /// Node identifiers and content hashes, in line order.
-    ids: Vec<(String, u64)>,
-    /// Whether the batch holds a relationship line.
-    has_edges: bool,
+struct BatchOut {
+    /// Node line numbers, identifiers and content hashes, in line order.
+    nodes: Vec<(u64, String, u64)>,
+    edges: Vec<EdgeOut>,
+    /// The batch's first node-pass fault, as the error text.
+    fault: Option<String>,
 }
 
-/// The lines of `bytes` with their 0-based numbers from `first`, as
+/// A worker's builder and reused buffers.
+#[derive(Default)]
+struct Hasher {
+    b: DigestBuilder,
+    line: Vec<u8>,
+    text: String,
+}
+
+/// The lines of `bytes` with their 1-based numbers from `first + 1`, as
 /// `BufRead::lines` splits them (`\n`, then a trailing `\r`), each checked
 /// as UTF-8.
 fn lines_of<'b>(
     bytes: &'b [u8],
     first: u64,
-    file: &'b Path,
+    name: &'b Path,
 ) -> impl Iterator<Item = (u64, Result<&'b str, String>)> + 'b {
     let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
     let empty = bytes.is_empty();
     body.split(|b| *b == b'\n')
         .take(if empty { 0 } else { usize::MAX })
-        .zip(first..)
+        .zip(first + 1..)
         .map(move |(l, n)| {
             let l = l.strip_suffix(b"\r").unwrap_or(l);
             (
@@ -932,242 +1010,435 @@ fn lines_of<'b>(
                 std::str::from_utf8(l).map_err(|_| {
                     format!(
                         "read {}: stream did not contain valid UTF-8",
-                        file.display()
+                        name.display()
                     )
                 }),
             )
         })
 }
 
-/// Parses one non-blank line; checks the object and its element type.
-fn parse_line<'l>(
-    line: &'l str,
-    at: &dyn Fn(String) -> String,
-) -> Result<(bool, Line<'l>), String> {
-    let l: Line<'l> = serde_json::from_str(line).map_err(|e| at(e.to_string()))?;
-    if !l.object {
-        return Err(at("not an object".into()));
+/// Parses and hashes one batch of whole lines whose first line follows
+/// line `first`. Stops at the first node-pass fault.
+fn hash_batch(bytes: &[u8], first: u64, name: &Path, h: &mut Hasher) -> BatchOut {
+    let mut out = BatchOut::default();
+    for (n, line) in lines_of(bytes, first, name) {
+        let at = |e: String| format!("{} line {n}: {e}", name.display());
+        let r = line.and_then(|line| {
+            if line.trim().is_empty() {
+                return Ok(());
+            }
+            let l: Line<'_> = serde_json::from_str(line).map_err(|e| at(e.to_string()))?;
+            if !l.object {
+                return Err(at("not an object".into()));
+            }
+            match l.ty.as_deref() {
+                Some("node") => hash_node(n, l, h, &mut out).map_err(at),
+                Some("relationship") => {
+                    out.edges.push(edge_out(n, &l, h));
+                    Ok(())
+                }
+                t => Err(at(format!("unknown element type {t:?}"))),
+            }
+        });
+        if let Err(e) = r {
+            out.fault = Some(e);
+            break;
+        }
     }
-    let node = match l.ty.as_deref() {
-        Some("node") => true,
-        Some("relationship") => false,
-        t => return Err(at(format!("unknown element type {t:?}"))),
+    out
+}
+
+/// [`DigestBuilder::node`] of a node line, with its checks in the order
+/// of the two-pass reading: labels, properties, identifier.
+fn hash_node(n: u64, mut l: Line<'_>, h: &mut Hasher, out: &mut BatchOut) -> Result<(), String> {
+    let labels = match &mut l.labels {
+        Labels::Missing => &mut [][..],
+        Labels::Array(a) => {
+            if a.iter().any(Option::is_none) {
+                return Err("a label is not a string".into());
+            }
+            a.sort_unstable_by(|x, y| x.as_deref().cmp(&y.as_deref()));
+            &mut a[..]
+        }
+        Labels::NotArray => return Err("`labels` is not an array".into()),
     };
-    Ok((node, l))
-}
-
-/// The node pass over one batch: every line checked, every node hashed
-/// into `b`.
-fn node_batch(batch: &Batch, file: &Path, b: &mut DigestBuilder) -> Result<NodeOut, String> {
-    let mut out = NodeOut::default();
-    for (n, line) in lines_of(&batch.bytes, batch.first_line, file) {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
+    h.line.clear();
+    h.line.push(b'N');
+    h.line
+        .extend_from_slice(&(labels.len() as u64).to_le_bytes());
+    for l in labels.iter() {
+        let l = l.as_deref().unwrap_or_default();
+        put(&mut h.line, l);
+        match h.b.labels.get_mut(l) {
+            Some(c) => *c += 1,
+            None => {
+                h.b.labels.insert(l.to_owned(), 1);
+            }
         }
-        let at = |e: String| format!("{} line {}: {e}", file.display(), n + 1);
-        let (node, l) = parse_line(line, &at)?;
-        if !node {
-            out.has_edges = true;
-            continue;
-        }
-        let labels: Vec<&str> = match &l.labels {
-            Labels::Missing => Vec::new(),
-            Labels::Array(a) => a
-                .iter()
-                .map(|x| {
-                    x.as_deref()
-                        .ok_or_else(|| at("a label is not a string".into()))
-                })
-                .collect::<Result<_, _>>()?,
-            Labels::NotArray => return Err(at("`labels` is not an array".into())),
-        };
-        let props = props_of(&l.props).map_err(at)?;
-        let h = b.node(&labels, &props);
-        out.ids.push((id_text(l.id.as_ref()).map_err(at)?, h));
     }
-    Ok(out)
-}
-
-/// The edge pass over one batch: every edge hashed into `b`.
-fn edge_batch(
-    batch: &Batch,
-    file: &Path,
-    hash_of: &HashMap<String, u64>,
-    b: &mut DigestBuilder,
-) -> Result<(), String> {
-    for (n, line) in lines_of(&batch.bytes, batch.first_line, file) {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let at = |e: String| format!("{} line {}: {e}", file.display(), n + 1);
-        let (node, l) = parse_line(line, &at)?;
-        if node {
-            continue;
-        }
-        let end_id = |k: &str, v: Option<&Text<'_>>| {
-            id_text(v).and_then(|id| {
-                hash_of
-                    .get(&id)
-                    .copied()
-                    .ok_or_else(|| format!("{k} node {id} is not in the export"))
-            })
-        };
-        let (s, e) = (
-            end_id("start", l.start.as_ref()).map_err(at)?,
-            end_id("end", l.end.as_ref()).map_err(at)?,
-        );
-        let ty = l
-            .label
-            .as_deref()
-            .ok_or_else(|| at("an edge without `label`".into()))?;
-        let props = props_of(&l.props).map_err(at)?;
-        b.edge(s, e, ty, &props);
-    }
+    write_props(&l.props, &mut h.line, &mut h.text)?;
+    let id = id_text(l.id.as_ref())?;
+    let hash = murmur3(&h.line);
+    h.b.node_hashes.push(hash);
+    out.nodes.push((n, id, hash));
     Ok(())
 }
 
-/// Reads `file` from `offset` (line `first_line`) into batches of whole
-/// lines, sent to `tx` in order; stops when the receivers are gone.
-fn read_batches(
-    file: &Path,
-    offset: u64,
-    first_line: u64,
-    tx: &std::sync::mpsc::SyncSender<Batch>,
-) -> Result<(), String> {
-    use std::io::{BufRead as _, Seek as _};
-    let err = |e: std::io::Error| format!("read {}: {e}", file.display());
-    let mut f = std::fs::File::open(file).map_err(|e| format!("open {}: {e}", file.display()))?;
-    f.seek(std::io::SeekFrom::Start(offset)).map_err(err)?;
-    let mut r = std::io::BufReader::with_capacity(BATCH_BYTES, f);
-    let (mut seq, mut line, mut at) = (0u64, first_line, offset);
-    loop {
-        let mut bytes = Vec::with_capacity(BATCH_BYTES + 4096);
-        let mut lines = 0u64;
-        while bytes.len() < BATCH_BYTES {
-            if r.read_until(b'\n', &mut bytes).map_err(err)? == 0 {
-                break;
+/// An edge line's endpoints and the bytes of its hash line before them;
+/// its type is counted when those bytes are whole.
+fn edge_out(n: u64, l: &Line<'_>, h: &mut Hasher) -> EdgeOut {
+    let body = (|| {
+        let ty = l
+            .label
+            .as_deref()
+            .ok_or_else(|| "an edge without `label`".to_owned())?;
+        let mut line = Vec::with_capacity(64);
+        line.push(b'E');
+        put(&mut line, ty);
+        write_props(&l.props, &mut line, &mut h.text)?;
+        match h.b.types.get_mut(ty) {
+            Some(c) => *c += 1,
+            None => {
+                h.b.types.insert(ty.to_owned(), 1);
             }
-            lines += 1;
         }
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        let len = bytes.len() as u64;
-        let b = Batch {
-            seq,
-            first_line: line,
-            offset: at,
-            bytes,
-        };
-        if tx.send(b).is_err() {
-            return Ok(());
-        }
-        seq += 1;
-        line += lines;
-        at += len;
+        Ok(line)
+    })();
+    EdgeOut {
+        line: n,
+        start: id_text(l.start.as_ref()),
+        end: id_text(l.end.as_ref()),
+        body,
     }
 }
 
-/// Runs `work` on `workers` threads over the batches of `file` from
-/// `offset`, and `apply` on the main thread over their results in file
-/// order. The first error in file order is returned: a batch after a
-/// failed one is not worked on. Each worker's builder is returned.
-fn over_batches<T: Send>(
-    file: &Path,
-    offset: u64,
-    first_line: u64,
+/// The batches applied in stream order (module section documentation).
+#[derive(Default)]
+struct Applier {
+    /// Node identifier: content hash, and whether a hashed edge used it.
+    hash_of: HashMap<String, (u64, bool)>,
+    /// Edge hashes.
+    edges: DigestBuilder,
+    /// Edges whose endpoint was not yet in the stream, in stream order.
+    deferred: Vec<EdgeOut>,
+    /// The first node-pass fault.
+    fault: Option<String>,
+    /// The first edge fault: its line and text.
+    edge_fault: Option<(u64, String)>,
+}
+
+impl Applier {
+    fn apply(&mut self, out: BatchOut, name: &Path) {
+        if self.fault.is_some() {
+            return;
+        }
+        for (n, id, h) in out.nodes {
+            match self.hash_of.get_mut(&id) {
+                // A later node of the same identifier replaces the
+                // earlier one, as the two-pass reading's map does; an
+                // edge already hashed with the earlier one cannot be.
+                Some(v) if v.1 && v.0 != h => {
+                    self.fault = Some(format!(
+                        "{} line {n}: node {id} appears again after an edge that names it: \
+                         the digest of a stream needs unique node identifiers",
+                        name.display()
+                    ));
+                    return;
+                }
+                Some(v) => v.0 = h,
+                None => {
+                    self.hash_of.insert(id, (h, false));
+                }
+            }
+        }
+        for e in out.edges {
+            if let Some(e) = self.resolve(e, false, name) {
+                self.deferred.push(e);
+            }
+        }
+        if let Some(f) = out.fault {
+            self.fault = Some(f);
+        }
+    }
+
+    /// Hashes `e` when its endpoints are known; returns it when one is
+    /// not and `last` is false; records its fault.
+    fn resolve(&mut self, e: EdgeOut, last: bool, name: &Path) -> Option<EdgeOut> {
+        if self.edge_fault.as_ref().is_some_and(|f| f.0 < e.line) {
+            // A fault on an earlier line is the result.
+            return None;
+        }
+        let mut fault = |k: &str, id: &Result<String, String>| -> Result<Option<u64>, String> {
+            let id = id.as_ref().map_err(Clone::clone)?;
+            match self.hash_of.get_mut(id) {
+                Some(v) => {
+                    v.1 = true;
+                    Ok(Some(v.0))
+                }
+                None if last => Err(format!("{k} node {id} is not in the export")),
+                None => Ok(None),
+            }
+        };
+        let ends = fault("start", &e.start).and_then(|s| match s {
+            Some(s) => fault("end", &e.end).map(|t| t.map(|t| (s, t))),
+            None => Ok(None),
+        });
+        let r = ends.and_then(|ends| match (ends, &e.body) {
+            (None, _) => Ok(None),
+            (Some(_), Err(f)) => Err(f.clone()),
+            (Some(st), Ok(_)) => Ok(Some(st)),
+        });
+        match r {
+            Ok(None) => Some(e),
+            Ok(Some((s, t))) => {
+                if let Ok(mut line) = e.body {
+                    line.extend_from_slice(&s.to_le_bytes());
+                    line.extend_from_slice(&t.to_le_bytes());
+                    self.edges.edge_hashes.push(murmur3(&line));
+                }
+                None
+            }
+            Err(f) => {
+                self.edge_fault =
+                    Some((e.line, format!("{} line {}: {f}", name.display(), e.line)));
+                None
+            }
+        }
+    }
+
+    /// Resolves the deferred edges and returns the edge hashes, or the
+    /// first fault.
+    fn finish(mut self, name: &Path) -> Result<DigestBuilder, String> {
+        if let Some(f) = self.fault {
+            return Err(f);
+        }
+        for e in std::mem::take(&mut self.deferred) {
+            self.resolve(e, true, name);
+        }
+        match self.edge_fault {
+            Some((_, f)) => Err(f),
+            None => Ok(self.edges),
+        }
+    }
+}
+
+/// A batch handed to a worker: its rank in the stream, the number of the
+/// line before it, and its bytes.
+type Job = (u64, u64, Vec<u8>);
+
+/// The workers of a stream digest: batches in, results out, each with its
+/// rank in the stream. A worker is started for each batch handed on until
+/// there are `max` of them, so a stream of two batches uses one or two
+/// threads, not every available one.
+struct Pool {
+    tx: Option<std::sync::mpsc::SyncSender<Job>>,
+    brx: Arc<Mutex<std::sync::mpsc::Receiver<Job>>>,
+    rtx: std::sync::mpsc::Sender<(u64, BatchOut)>,
+    rx: std::sync::mpsc::Receiver<(u64, BatchOut)>,
+    handles: Vec<std::thread::JoinHandle<DigestBuilder>>,
+    max: usize,
+    name: PathBuf,
+    /// Results that arrived before an earlier batch's.
+    pending: BTreeMap<u64, BatchOut>,
+    /// The rank of the next batch to apply.
+    next: u64,
+}
+
+impl Pool {
+    fn new(max: usize, name: &Path) -> Pool {
+        use std::sync::mpsc;
+        // At most this many batches wait for a worker; the stream's writer
+        // waits beyond it.
+        let (tx, brx) = mpsc::sync_channel::<Job>(2 * max);
+        let (rtx, rx) = mpsc::channel::<(u64, BatchOut)>();
+        Pool {
+            tx: Some(tx),
+            brx: Arc::new(Mutex::new(brx)),
+            rtx,
+            rx,
+            handles: Vec::new(),
+            max,
+            name: name.to_path_buf(),
+            pending: BTreeMap::new(),
+            next: 0,
+        }
+    }
+
+    /// Hands a batch on, starting a worker if fewer than `max` run.
+    fn send(&mut self, seq: u64, first: u64, bytes: Vec<u8>) -> Result<(), String> {
+        if self.handles.len() < self.max {
+            let (brx, rtx, name) = (Arc::clone(&self.brx), self.rtx.clone(), self.name.clone());
+            let i = self.handles.len();
+            let h = std::thread::Builder::new()
+                .name(format!("digest-{i}"))
+                .spawn(move || {
+                    let mut h = Hasher::default();
+                    loop {
+                        let next = brx.lock().unwrap_or_else(PoisonError::into_inner).recv();
+                        let Ok((seq, first, bytes)) = next else { break };
+                        let out = hash_batch(&bytes, first, &name, &mut h);
+                        if rtx.send((seq, out)).is_err() {
+                            break;
+                        }
+                    }
+                    h.b
+                })
+                .map_err(|e| format!("start a digest worker: {e}"))?;
+            self.handles.push(h);
+        }
+        match &self.tx {
+            Some(tx) => tx
+                .send((seq, first, bytes))
+                .map_err(|_| "the digest workers stopped".to_owned()),
+            None => Err("the digest workers stopped".to_owned()),
+        }
+    }
+
+    /// Applies, in stream order, every result that can be applied now.
+    fn drain(&mut self, a: &mut Applier, name: &Path, wait: bool) {
+        loop {
+            while let Some(out) = self.pending.remove(&self.next) {
+                a.apply(out, name);
+                self.next += 1;
+            }
+            let r = if wait {
+                self.rx.recv().ok()
+            } else {
+                self.rx.try_recv().ok()
+            };
+            match r {
+                Some((seq, out)) => {
+                    self.pending.insert(seq, out);
+                }
+                None => return,
+            }
+        }
+    }
+
+    /// Waits for every batch and returns the workers' builders.
+    fn finish(mut self, a: &mut Applier, name: &Path) -> Result<Vec<DigestBuilder>, String> {
+        drop(self.tx.take());
+        // The workers hold the only other senders: the results end when
+        // the last worker does.
+        let (rtx, _) = std::sync::mpsc::channel();
+        drop(std::mem::replace(&mut self.rtx, rtx));
+        self.drain(a, name, true);
+        let mut builders = Vec::with_capacity(self.handles.len());
+        for h in std::mem::take(&mut self.handles) {
+            // A worker that panicked loses its hashes: an error, never a
+            // digest of part of the graph.
+            builders.push(
+                h.join()
+                    .map_err(|_| "a digest worker panicked".to_owned())?,
+            );
+        }
+        if !self.pending.is_empty() {
+            return Err("a digest worker stopped before its batch".to_owned());
+        }
+        Ok(builders)
+    }
+}
+
+/// The sprint 9 digest of a JSON Lines export read as a stream (rmp #268;
+/// module section documentation): [`JsonlDigest::feed`] the export's
+/// bytes in order, then [`JsonlDigest::finish`].
+pub struct JsonlDigest {
+    /// The export's name, in fault texts.
+    name: PathBuf,
     workers: usize,
-    work: &(dyn Fn(&Batch, &mut DigestBuilder) -> Result<T, String> + Sync),
-    mut apply: impl FnMut(&Batch, T),
-) -> Result<Vec<DigestBuilder>, String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::mpsc;
-    let workers = workers.max(1);
-    // At most this many batches read ahead of the workers.
-    let (btx, brx) = mpsc::sync_channel::<Batch>(2 * workers);
-    let brx = std::sync::Mutex::new(brx);
-    let (rtx, rrx) = mpsc::channel::<(Batch, Result<T, String>)>();
-    // The rank of the first failed batch; later batches are skipped.
-    let failed = AtomicU64::new(u64::MAX);
-    std::thread::scope(|sc| {
-        let reader = sc.spawn(move || read_batches(file, offset, first_line, &btx));
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            let rtx = rtx.clone();
-            let (brx, failed) = (&brx, &failed);
-            handles.push(sc.spawn(move || {
-                let mut b = DigestBuilder::default();
-                loop {
-                    let next = brx
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .recv();
-                    let Ok(batch) = next else { break };
-                    // Relaxed: only a hint to skip work; results are
-                    // applied in order on the main thread.
-                    if batch.seq > failed.load(Ordering::Relaxed) {
-                        continue;
-                    }
-                    let r = work(&batch, &mut b);
-                    if r.is_err() {
-                        failed.fetch_min(batch.seq, Ordering::Relaxed);
-                    }
-                    if rtx.send((batch, r)).is_err() {
-                        break;
-                    }
+    /// Bytes after the last whole line handed on.
+    pending: Vec<u8>,
+    /// Lines handed on so far.
+    lines: u64,
+    /// Batches handed on so far.
+    seq: u64,
+    pool: Option<Pool>,
+    /// The caller's builder, for batches parsed on its thread.
+    own: Hasher,
+    applier: Applier,
+    /// A fault of the pool itself (a worker that could not start).
+    broken: Option<String>,
+}
+
+impl JsonlDigest {
+    /// A digest of the export named `name` (in fault texts), parsed on up
+    /// to `workers` threads once it outgrows one batch.
+    #[must_use]
+    pub fn new(name: &Path, workers: usize) -> JsonlDigest {
+        JsonlDigest {
+            name: name.to_path_buf(),
+            workers: workers.max(1),
+            pending: Vec::new(),
+            lines: 0,
+            seq: 0,
+            pool: None,
+            own: Hasher::default(),
+            applier: Applier::default(),
+            broken: None,
+        }
+    }
+
+    /// Takes the next bytes of the export.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        self.pending.extend_from_slice(bytes);
+        if self.pending.len() >= BATCH_BYTES
+            && let Some(cut) = self.pending.iter().rposition(|b| *b == b'\n')
+        {
+            let tail = self.pending.split_off(cut + 1);
+            let batch = std::mem::replace(&mut self.pending, tail);
+            self.hand_on(batch, false);
+        }
+    }
+
+    /// Parses `batch` (whole lines; the last batch may end without a
+    /// newline) on this thread or in the pool.
+    fn hand_on(&mut self, batch: Vec<u8>, last: bool) {
+        let first = self.lines;
+        self.lines += batch.iter().filter(|b| **b == b'\n').count() as u64;
+        let seq = self.seq;
+        self.seq += 1;
+        if self.workers > 1 && self.pool.is_none() && !last {
+            self.pool = Some(Pool::new(self.workers, &self.name));
+        }
+        match &mut self.pool {
+            Some(p) => {
+                if let Err(e) = p.send(seq, first, batch)
+                    && self.broken.is_none()
+                {
+                    self.broken = Some(e);
                 }
-                b
-            }));
-        }
-        drop(rtx);
-        // Results in file order: a batch is applied once every earlier
-        // batch was; an error stops the application.
-        let mut pending: BTreeMap<u64, (Batch, Result<T, String>)> = BTreeMap::new();
-        let mut next = 0u64;
-        let mut first_err: Option<String> = None;
-        for (batch, r) in rrx {
-            if first_err.is_some() {
-                continue;
+                p.drain(&mut self.applier, &self.name, false);
             }
-            pending.insert(batch.seq, (batch, r));
-            while let Some((batch, r)) = pending.remove(&next) {
-                match r {
-                    Ok(t) => apply(&batch, t),
-                    Err(e) => {
-                        first_err = Some(e);
-                        failed.fetch_min(next, Ordering::Relaxed);
-                        break;
-                    }
-                }
-                next += 1;
-            }
-            if first_err.is_some() {
-                // Drop the read-ahead so that the reader stops.
-                pending.clear();
-                while brx
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .try_recv()
-                    .is_ok()
-                {}
+            None => {
+                let out = hash_batch(&batch, first, &self.name, &mut self.own);
+                self.applier.apply(out, &self.name);
             }
         }
-        // A worker that panicked loses its hashes: an error, never a
-        // digest of part of the graph.
-        let builders: Result<Vec<DigestBuilder>, String> = handles
-            .into_iter()
-            .map(|h| h.join().map_err(|_| "a digest worker panicked".to_owned()))
-            .collect();
-        let read = reader
-            .join()
-            .unwrap_or_else(|_| Err("the export reader panicked".into()));
-        match (first_err, read) {
-            (Some(e), _) | (None, Err(e)) => Err(e),
-            (None, Ok(())) => builders,
+    }
+
+    /// The digest of every byte fed.
+    ///
+    /// # Errors
+    ///
+    /// The first line in stream order the export never writes (as
+    /// [`graph_digest_of_jsonl_with`]), or a worker that failed.
+    pub fn finish(mut self) -> Result<GraphDigest, String> {
+        if !self.pending.is_empty() {
+            let batch = std::mem::take(&mut self.pending);
+            self.hand_on(batch, true);
         }
-    })
+        let mut all = std::mem::take(&mut self.own.b);
+        if let Some(p) = self.pool.take() {
+            for b in p.finish(&mut self.applier, &self.name)? {
+                all.merge(b);
+            }
+        }
+        if let Some(e) = self.broken {
+            return Err(e);
+        }
+        all.merge(self.applier.finish(&self.name)?);
+        Ok(all.finish())
+    }
 }
 
 /// The sprint 9 digest of the graph exported in JSON Lines to `file`
@@ -1177,57 +1448,313 @@ fn over_batches<T: Send>(
 ///
 /// As [`graph_digest_of_jsonl_with`].
 pub fn graph_digest_of_jsonl(file: &Path) -> Result<GraphDigest, String> {
-    let workers = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    graph_digest_of_jsonl_with(file, workers)
+    graph_digest_of_jsonl_with(file, available_workers())
+}
+
+/// The threads a digest parses on: every available one.
+fn available_workers() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get)
 }
 
 /// The sprint 9 digest of the graph exported in JSON Lines to `file`, on
-/// `workers` threads: nodes in a first pass, edges in a second, so that
-/// each edge finds the content hashes of its endpoints. Each pass reads
-/// the file in batches of whole lines, parsed and hashed in parallel; the
-/// digest sorts the hashes, so it does not depend on the order they are
-/// made in, and node identifiers are mapped in file order. The edge pass
-/// starts at the first batch that holds a relationship line (lines before
-/// it were checked by the node pass). The digest is the one the
-/// `serde_json::Value` reading gave (rmp #217): 442 s on one thread for
-/// the full Portal BASE export, 88 % of its allocations.
+/// up to `workers` threads: the file read once, as a stream
+/// ([`JsonlDigest`]). Each edge finds the content hashes of its endpoints
+/// wherever they are in the file; the digest sorts the hashes, so it does
+/// not depend on the order they are made in. The digest is the one the
+/// `serde_json::Value` reading gave (rmp #217).
 ///
 /// # Errors
 ///
 /// The file cannot be read, or holds a line the export never writes: the
-/// first such line in file order.
+/// first such line in file order (any line that does not parse, or a
+/// node's fault, before an edge's fault).
 pub fn graph_digest_of_jsonl_with(file: &Path, workers: usize) -> Result<GraphDigest, String> {
-    let mut hash_of: HashMap<String, u64> = HashMap::new();
-    let mut edges_from: Option<(u64, u64)> = None;
-    let nodes = over_batches(
-        file,
-        0,
-        0,
-        workers,
-        &|batch, b| node_batch(batch, file, b),
-        |batch, out: NodeOut| {
-            for (id, h) in out.ids {
-                hash_of.insert(id, h);
-            }
-            if out.has_edges && edges_from.is_none() {
-                edges_from = Some((batch.offset, batch.first_line));
-            }
-        },
-    )?;
-    let edges = match edges_from {
-        None => Vec::new(),
-        Some((offset, line)) => over_batches(
-            file,
-            offset,
-            line,
-            workers,
-            &|batch, b| edge_batch(batch, file, &hash_of, b),
-            |_, ()| {},
-        )?,
-    };
-    let mut all = DigestBuilder::default();
-    for b in nodes.into_iter().chain(edges) {
-        all.merge(b);
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(file).map_err(|e| format!("open {}: {e}", file.display()))?;
+    let mut d = JsonlDigest::new(file, workers);
+    let mut buf = vec![0u8; BATCH_BYTES];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => d.feed(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(format!("read {}: {e}", file.display())),
+        }
     }
-    Ok(all.finish())
+    d.finish()
+}
+
+// ---------------------------------------------------------------------
+// The export straight into the digest (rmp #268).
+//
+// lpg writes an export through the database's `Storage` (TS-26 Export
+// files: a temporary file, `sync_data`, `rename_noreplace`, `sync_dir` of
+// the location). [`SinkStorage`] wraps the run's storage: in a location
+// registered by [`ExportSink::register`], the file the export creates is
+// a [`JsonlDigest`] fed by its writes, nothing is written to any file
+// system, and the location itself need not exist. Every other path goes
+// to the wrapped storage unchanged.
+// ---------------------------------------------------------------------
+
+/// One registered location and its stream.
+struct Sink {
+    dir: PathBuf,
+    /// The file name the export is asked to write.
+    name: String,
+    workers: usize,
+    /// The stream, once the export created its file; `None` before.
+    state: Mutex<SinkState>,
+}
+
+#[derive(Default)]
+enum SinkState {
+    #[default]
+    Waiting,
+    Open {
+        digest: Box<JsonlDigest>,
+        /// Bytes fed so far: the next write's offset.
+        len: u64,
+    },
+    Taken,
+}
+
+/// The registered locations (few: one per digest in progress).
+static SINKS: Mutex<Vec<Arc<Sink>>> = Mutex::new(Vec::new());
+/// How many are registered: the storage calls skip the lock when none is.
+static SINKS_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// The sink of the location `dir`, if registered.
+fn sink_of(dir: Option<&Path>) -> Option<Arc<Sink>> {
+    // Acquire: pairs with the release of `register`, so that a location
+    // registered before the export started is seen.
+    if SINKS_ACTIVE.load(Ordering::Acquire) == 0 {
+        return None;
+    }
+    let dir = dir?;
+    SINKS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|s| s.dir == dir)
+        .cloned()
+}
+
+/// A location whose export is digested as it is written (module section
+/// documentation): register it, export into it through a database whose
+/// storage is a [`SinkStorage`], then [`ExportSink::finish`]. Dropping it
+/// unregisters the location.
+pub struct ExportSink {
+    sink: Arc<Sink>,
+}
+
+impl ExportSink {
+    /// Registers `dir` (which need not exist, and must be used by nothing
+    /// else) for an export of one file named `name`, digested on up to
+    /// every available thread.
+    #[must_use]
+    pub fn register(dir: &Path, name: &str) -> ExportSink {
+        let sink = Arc::new(Sink {
+            dir: dir.to_path_buf(),
+            name: name.to_owned(),
+            workers: available_workers(),
+            state: Mutex::new(SinkState::Waiting),
+        });
+        SINKS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::clone(&sink));
+        SINKS_ACTIVE.fetch_add(1, Ordering::Release);
+        ExportSink { sink }
+    }
+
+    /// The digest of the export written into the location.
+    ///
+    /// # Errors
+    ///
+    /// No export wrote into the location (its database's storage is not a
+    /// [`SinkStorage`]), or the digest's errors ([`JsonlDigest::finish`]).
+    pub fn finish(self) -> Result<GraphDigest, String> {
+        let state = std::mem::replace(
+            &mut *self
+                .sink
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            SinkState::Taken,
+        );
+        match state {
+            SinkState::Open { digest, .. } => digest.finish(),
+            SinkState::Waiting | SinkState::Taken => Err(format!(
+                "no export reached the digest of {}: the database's storage is not a SinkStorage",
+                self.sink.dir.display()
+            )),
+        }
+    }
+}
+
+impl Drop for ExportSink {
+    fn drop(&mut self) {
+        let mut sinks = SINKS.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(i) = sinks.iter().position(|s| Arc::ptr_eq(s, &self.sink)) {
+            sinks.swap_remove(i);
+            SINKS_ACTIVE.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+/// A [`lpg::storage::Storage`] that digests exports into the locations of
+/// [`ExportSink`]s and forwards every other call to `inner` (module
+/// section documentation).
+pub struct SinkStorage {
+    inner: Arc<dyn Storage>,
+}
+
+impl SinkStorage {
+    /// `inner` behind the export sinks.
+    #[must_use]
+    pub fn wrap(inner: Arc<dyn Storage>) -> Arc<dyn Storage> {
+        Arc::new(SinkStorage { inner })
+    }
+}
+
+fn unsupported(what: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!("{what} in a digest sink"),
+    )
+}
+
+impl Storage for SinkStorage {
+    fn open(&self, path: &Path) -> std::io::Result<Box<dyn StorageFile>> {
+        if sink_of(path.parent()).is_some() {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        self.inner.open(path)
+    }
+
+    fn create(&self, path: &Path) -> std::io::Result<Box<dyn StorageFile>> {
+        let Some(sink) = sink_of(path.parent()) else {
+            return self.inner.create(path);
+        };
+        let mut st = sink.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !matches!(*st, SinkState::Waiting) {
+            return Err(unsupported("a second file"));
+        }
+        *st = SinkState::Open {
+            digest: Box::new(JsonlDigest::new(&sink.dir.join(&sink.name), sink.workers)),
+            len: 0,
+        };
+        drop(st);
+        Ok(Box::new(SinkFile { sink }))
+    }
+
+    fn remove(&self, path: &Path) -> std::io::Result<()> {
+        if sink_of(path.parent()).is_some() {
+            // An export that failed removes its file: the stream's digest
+            // is then never asked for (the export's error is).
+            return Ok(());
+        }
+        self.inner.remove(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        if sink_of(from.parent()).is_some() {
+            return Ok(());
+        }
+        self.inner.rename(from, to)
+    }
+
+    fn rename_noreplace(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        if sink_of(from.parent()).is_some() {
+            return Ok(());
+        }
+        self.inner.rename_noreplace(from, to)
+    }
+
+    fn list(&self, dir: &Path) -> std::io::Result<Vec<std::ffi::OsString>> {
+        if sink_of(Some(dir)).is_some() {
+            return Ok(Vec::new());
+        }
+        self.inner.list(dir)
+    }
+
+    fn create_dir(&self, path: &Path) -> std::io::Result<()> {
+        self.inner.create_dir(path)
+    }
+
+    fn sync_dir(&self, dir: &Path) -> std::io::Result<()> {
+        if sink_of(Some(dir)).is_some() {
+            return Ok(());
+        }
+        self.inner.sync_dir(dir)
+    }
+
+    fn try_lock(&self, path: &Path) -> std::io::Result<Box<dyn lpg::storage::StorageLock>> {
+        self.inner.try_lock(path)
+    }
+
+    fn available_space(&self, dir: &Path) -> std::io::Result<u64> {
+        self.inner.available_space(dir)
+    }
+
+    fn allows_temp_locations(&self) -> bool {
+        self.inner.allows_temp_locations()
+    }
+}
+
+/// The file an export writes into a sink: its writes feed the stream.
+struct SinkFile {
+    sink: Arc<Sink>,
+}
+
+impl StorageFile for SinkFile {
+    fn read_at(&self, _: &mut [u8], _: u64) -> std::io::Result<usize> {
+        Err(unsupported("a read"))
+    }
+
+    fn write_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()> {
+        let mut st = self
+            .sink
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match &mut *st {
+            SinkState::Open { digest, len } if *len == offset => {
+                digest.feed(buf);
+                *len += buf.len() as u64;
+                Ok(())
+            }
+            SinkState::Open { .. } => Err(unsupported("a write that does not append")),
+            SinkState::Waiting | SinkState::Taken => Err(unsupported("a write after the digest")),
+        }
+    }
+
+    fn sync_data(&self) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn set_len(&self, len: u64) -> std::io::Result<()> {
+        if self.len()? == len {
+            Ok(())
+        } else {
+            Err(unsupported("a length change"))
+        }
+    }
+
+    fn len(&self) -> std::io::Result<u64> {
+        match &*self
+            .sink
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            SinkState::Open { len, .. } => Ok(*len),
+            SinkState::Waiting | SinkState::Taken => Ok(0),
+        }
+    }
+
+    fn reserve(&self, _: u64, _: u64) -> std::io::Result<()> {
+        // Nothing is stored, so nothing can run out of space.
+        Ok(())
+    }
 }

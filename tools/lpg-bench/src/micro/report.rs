@@ -16,7 +16,11 @@
 //!   operation × the calibrated overhead per allocation (rule 4; rmp #122
 //!   DECISION), which the time per operation contains;
 //! * failed runs, which the figures exclude (rule 2), and the `shared` mark
-//!   when other work ran in the process during a run.
+//!   when other work ran in the process during a run: a row of two or more
+//!   runs that include a shared one has no allocation figure, unavailable
+//!   with [`SHARED_OVERLAP`] (rmp #279): each concurrent run's
+//!   process-wide count holds the other runs' allocations too, so their
+//!   mean is no run's figure (the rule of `TaskStats::add`, rmp #271).
 //!
 //! The figures are per operation of the process's runs; the competition
 //! runner compares processes on the time per run, which is proportional
@@ -24,6 +28,7 @@
 
 use std::fmt::Write as _;
 
+use crate::probes::SHARED_OVERLAP;
 use crate::probes::calibrate::AllocOverhead;
 use crate::stats::{Outcome, TaskStats, Welford};
 use crate::task::{PerfTask, Registry, TaskCtx, TaskError, TaskSpec, no_params};
@@ -121,6 +126,13 @@ where
         }
         #[allow(clippy::cast_precision_loss)]
         let n = r.runs.max(1) as f64;
+        // rmp #279: an aggregate with a shared run keeps no process-wide
+        // figure (`TaskStats::add`, rmp #271).
+        let err = if r.shared && r.runs >= 2 {
+            Some(SHARED_OVERLAP.to_owned())
+        } else {
+            err
+        };
         match err {
             Some(e) => {
                 r.allocs_per_op = Err(e.clone());
@@ -219,7 +231,8 @@ pub fn render(rows: &[MicroRow], empty_ns: u64, ovh: &Result<AllocOverhead, Stri
          alloc probe = allocs/op × the counting allocator's overhead per allocation (the contended \
          figure, an upper bound, for a shared row), contained in ns/op; batch = a run shorter than \
          100 empty probe intervals: raise batch:; shared = other work ran in the process during a \
-         run; failed runs are excluded from the figures\n",
+         run (a row of several runs that include a shared one has no allocation figure, rmp #279); \
+         failed runs are excluded from the figures\n",
     );
     match ovh {
         Ok(o) => {
