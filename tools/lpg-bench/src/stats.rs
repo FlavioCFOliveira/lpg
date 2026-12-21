@@ -17,8 +17,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::probes::Resources;
 use crate::probes::metrics::HistDelta;
+use crate::probes::{Measure, Resources};
 
 /// How a task run ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -208,7 +208,9 @@ impl TaskStats {
     /// time add slot by slot. When either side holds a shared run (rmp
     /// #271), the process-wide resources are not summed: they become
     /// unavailable with [`crate::probes::SHARED_OVERLAP`], and only the
-    /// per-thread framework figures and the work directory's space add.
+    /// per-thread framework figures and the work directory's space add;
+    /// the level readings of such an aggregate are summed by [`Levels`]
+    /// (rmp #280).
     pub fn add(&mut self, o: &TaskStats) {
         self.num_runs += o.num_runs;
         self.elapsed_ns += o.elapsed_ns;
@@ -237,6 +239,67 @@ impl TaskStats {
         if self.label != o.label {
             self.label = None;
         }
+    }
+}
+
+/// The level readings of runs (rmp #280): the process's live heap at each
+/// run's start, and its resident set at each run's end and start. A level
+/// is a reading, not a change over the run, so concurrent runs do not
+/// double it: the readings are summed over the runs, to be averaged per
+/// run, also over shared runs, whose process-wide deltas
+/// [`TaskStats::add`] drops. A reading unavailable in any run is
+/// unavailable in the sum, with its reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Levels {
+    /// Live heap bytes at the start, summed over the runs.
+    pub heap_start: Measure<u64>,
+    /// `VmRSS` at the end, KiB, summed over the runs.
+    pub rss: Measure<u64>,
+    /// `VmRSS` at the start, KiB, summed over the runs.
+    pub rss_start: Measure<u64>,
+    /// Runs summed.
+    pub runs: u64,
+}
+
+impl Levels {
+    /// The readings of `s`: one run's, or those an aggregate of runs that
+    /// shared no window summed (an aggregate with a shared run has none:
+    /// its levels are summed from its runs' with [`Levels::add`]).
+    #[must_use]
+    pub fn of(s: &TaskStats) -> Levels {
+        let r = &s.resources;
+        let alloc = r.alloc.as_ref().map_err(Clone::clone);
+        let mem = r.memory.as_ref().map_err(Clone::clone);
+        Levels {
+            heap_start: alloc.map(|a| a.start_bytes),
+            rss: mem.clone().map(|m| m.rss_kib),
+            rss_start: mem.map(|m| m.start_rss_kib),
+            runs: s.num_runs,
+        }
+    }
+
+    /// Adds the readings of `o`.
+    pub fn add(&mut self, o: &Levels) {
+        fn sum(a: &mut Measure<u64>, b: &Measure<u64>) {
+            match (a.as_mut(), b) {
+                (Ok(x), Ok(y)) => *x += y,
+                (Ok(_), Err(e)) => *a = Err(e.clone()),
+                (Err(_), _) => {}
+            }
+        }
+        sum(&mut self.heap_start, &o.heap_start);
+        sum(&mut self.rss, &o.rss);
+        sum(&mut self.rss_start, &o.rss_start);
+        self.runs += o.runs;
+    }
+
+    /// The mean of a summed reading per run.
+    ///
+    /// # Errors
+    ///
+    /// The reading's reason when it is unavailable.
+    pub fn mean(&self, sum: &Measure<u64>) -> Measure<u64> {
+        sum.clone().map(|t| t / self.runs.max(1))
     }
 }
 

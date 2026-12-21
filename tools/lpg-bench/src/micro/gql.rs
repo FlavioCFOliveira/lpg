@@ -156,6 +156,13 @@ impl Bench for GqlBench {
         super::publish_database(self.db.as_ref());
     }
 
+    /// rmp #269: a batch parses the statement text, or reads the database
+    /// through `CALL micro.gql`, whose steps parse, bind and plan in
+    /// memory; nothing a batch does changes the database or the text.
+    fn reusable(&self) -> bool {
+        true
+    }
+
     fn prepare(&mut self, cx: &Cx<'_>) -> Result<String, TaskError> {
         let (db, sess) = open(cx)?;
         let (text, params, rows_digest, nrows) = cx.run.block_on(async {

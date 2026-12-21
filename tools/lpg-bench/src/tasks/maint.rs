@@ -292,7 +292,7 @@ impl PerfTask for Restore {
             .block_on(lpg::bench::tuning::restore(
                 &backup,
                 &target,
-                ctx.run.storage(),
+                crate::digest::SinkStorage::wrap(ctx.run.storage()),
                 cap.cap,
                 options(ctx.run),
                 t,

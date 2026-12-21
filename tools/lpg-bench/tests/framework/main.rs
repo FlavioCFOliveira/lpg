@@ -29,4 +29,5 @@ mod b259_fidelity;
 mod c1_pipeline;
 mod c2_results;
 mod c3_probes;
+mod c4_reports;
 mod c5_history;

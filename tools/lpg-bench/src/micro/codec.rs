@@ -240,6 +240,21 @@ impl Bench for CodecBench {
         super::publish_engine(self.engine.as_ref());
     }
 
+    /// rmp #269: the records, encodings and values are only read, and
+    /// `mvcc.visible` only reads its engine, whose cache holds every page
+    /// (256 MiB for at most `keys × versions` small entries); the cursor
+    /// is the only state a batch moves, and `prepare` leaves it at 0.
+    fn reusable(&self) -> bool {
+        matches!(
+            self.kind,
+            Kind::Encode | Kind::Decode | Kind::Key | Kind::Visible
+        )
+    }
+
+    fn rewind(&mut self) {
+        self.at = 0;
+    }
+
     fn prepare(&mut self, cx: &Cx<'_>) -> Result<String, TaskError> {
         match self.kind {
             Kind::Encode | Kind::Decode | Kind::Key => {

@@ -45,6 +45,15 @@
 //! when the run ends (rmp #122 FINDING: `algs/micro/btree.alg` held 11
 //! databases at once).
 //!
+//! **Shared preparation** (rmp #269). A benchmark whose batches leave its
+//! state unchanged, or whose [`Bench::rewind`] restores it exactly
+//! ([`Bench::reusable`]), parks its state when its sequence ends; the next
+//! task of the same name and state parameters (every parameter but
+//! `batch` and `warmup`) takes it, rewound, instead of preparing again,
+//! and records the same result check. One state at most is parked: it is
+//! dropped when any other task prepares or parks, or when the last task of
+//! its key is dropped.
+//!
 //! **Pool counters.** lpg publishes its buffer pool's hits and faults only
 //! at checkpoints; each benchmark publishes those of the engines it holds
 //! ([`Bench::publish_metrics`]) at both ends of every measured run, outside
@@ -66,7 +75,7 @@ use std::collections::HashMap;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
 use lpg::obs::MetricsSink;
 use lpg::storage::Storage;
@@ -162,6 +171,19 @@ pub trait Bench: Send {
     fn fixed_batch(&self) -> Option<u64> {
         None
     }
+
+    /// Whether its prepared state may serve the next task of the same
+    /// benchmark and state parameters (rmp #269): true only when no batch
+    /// changes that state, or [`Bench::rewind`] restores it exactly, so
+    /// that every measured batch starts from the state a fresh
+    /// [`Bench::prepare`] would give. False by default.
+    fn reusable(&self) -> bool {
+        false
+    }
+
+    /// Returns a reusable state to what [`Bench::prepare`] left (cursors,
+    /// generators), before it serves another task. Nothing by default.
+    fn rewind(&mut self) {}
 
     /// Publishes the buffer-pool counters of the engines or databases the
     /// benchmark holds to the environment's sink
@@ -332,12 +354,83 @@ fn make(name: &str, params: &mut Params) -> Result<Box<dyn Bench>, String> {
     ))
 }
 
+/// A prepared state kept for the next task of its state key (rmp #269).
+struct Parked {
+    // Field order is drop order, as in `MicroTask`.
+    bench: Box<dyn Bench>,
+    env: Env,
+    /// The result check its `prepare` returned.
+    check: String,
+}
+
+/// Where the tasks of one state key (the benchmark's name and its
+/// parameters other than `batch` and `warmup`) park a prepared state.
+/// Every task of the key holds it, so a parked state is dropped, its
+/// directory removed, at the latest when the last of them is.
+#[derive(Default)]
+struct Slot {
+    parked: Mutex<Option<Parked>>,
+}
+
+/// The live slots by state key.
+static SLOTS: Mutex<Vec<(String, Weak<Slot>)>> = Mutex::new(Vec::new());
+/// The slot that holds the one parked state of the process, if any: a
+/// state stays parked only until the next task prepares or parks, so at
+/// most one state more than before is held at a time (rmp #122 FINDING:
+/// states are released when their sequence ends).
+static LAST: Mutex<Option<Weak<Slot>>> = Mutex::new(None);
+
+/// The slot of `key`, shared with every live task of that key.
+fn slot_for(key: &str) -> Arc<Slot> {
+    let mut slots = SLOTS.lock().unwrap_or_else(PoisonError::into_inner);
+    slots.retain(|(_, w)| w.strong_count() > 0);
+    if let Some(s) = slots
+        .iter()
+        .find(|(k, _)| k == key)
+        .and_then(|(_, w)| w.upgrade())
+    {
+        return s;
+    }
+    let s = Arc::new(Slot::default());
+    slots.push((key.to_owned(), Arc::downgrade(&s)));
+    s
+}
+
+/// Drops the parked state, if any (outside every lock: dropping it
+/// closes engines and removes a directory).
+fn drop_parked() {
+    let last = LAST
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+        .and_then(|w| w.upgrade());
+    if let Some(slot) = last {
+        let p = slot
+            .parked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        drop(p);
+    }
+}
+
+/// Parks `p` in `slot`, dropping the state parked before.
+fn park(slot: &Arc<Slot>, p: Parked) {
+    drop_parked();
+    *slot.parked.lock().unwrap_or_else(PoisonError::into_inner) = Some(p);
+    *LAST.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::downgrade(slot));
+}
+
 /// A micro-benchmark task.
 struct MicroTask {
     // Field order is drop order: the benchmark's engines and files go
     // before the environment removes its directory.
     bench: Box<dyn Bench>,
     env: Option<Env>,
+    /// The result check of the prepared state, kept to park it.
+    check: Option<String>,
+    /// The parking place of its state key (rmp #269).
+    slot: Arc<Slot>,
     name: String,
     /// The text between the parentheses, the task's identity.
     params: String,
@@ -362,6 +455,17 @@ impl MicroTask {
         let mut p = Params::parse(rest)?;
         let batch: u64 = p.get("batch", 0)?;
         let warmup: u64 = p.get("warmup", 0)?;
+        // The state key (rmp #269): what `prepare` builds depends on the
+        // name and these parameters only.
+        let state_key = std::iter::once((*name).to_owned())
+            .chain(
+                p.values
+                    .iter()
+                    .filter(|(k, _)| *k != "batch" && *k != "warmup")
+                    .map(|(k, v)| format!("{k}:{v}")),
+            )
+            .collect::<Vec<_>>()
+            .join(" ");
         let bench = make(name, &mut p)?;
         let unread = p.unread();
         if !unread.is_empty() {
@@ -389,6 +493,8 @@ impl MicroTask {
         Ok(MicroTask {
             bench,
             env: None,
+            check: None,
+            slot: slot_for(&state_key),
             name: (*name).to_owned(),
             params: text,
             batch,
@@ -432,13 +538,39 @@ impl MicroTask {
 impl PerfTask for MicroTask {
     fn setup(&mut self, ctx: &mut TaskCtx<'_>) -> Result<(), TaskError> {
         if self.env.is_none() {
-            let env = MicroTask::env(ctx.run, &self.name)?;
+            // rmp #269: the state a task of the same key parked, rewound
+            // to what `prepare` left; else a fresh one.
+            let parked = if self.bench.reusable() {
+                self.slot
+                    .parked
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+            } else {
+                None
+            };
+            let (env, check) = match parked {
+                Some(p) => {
+                    self.bench = p.bench;
+                    self.bench.rewind();
+                    (p.env, p.check)
+                }
+                None => {
+                    drop_parked();
+                    let env = MicroTask::env(ctx.run, &self.name)?;
+                    let check = self.bench.prepare(&Cx {
+                        run: ctx.run,
+                        env: &env,
+                    })?;
+                    (env, check)
+                }
+            };
             let cx = Cx {
                 run: ctx.run,
                 env: &env,
             };
-            let check = self.bench.prepare(&cx)?;
             ctx.check(&format!("micro/{}", self.params), &check)?;
+            self.check = Some(check);
             for _ in 0..self.warmup {
                 self.bench.before(&cx, self.batch)?;
                 let d = self.bench.run(&cx, self.batch)?;
@@ -484,12 +616,22 @@ impl PerfTask for MicroTask {
     fn close(&mut self) {
         // The benchmark's engines and files go first, then the environment
         // removes its directory (the field order of `MicroTask`); a later
-        // run prepares a new state.
+        // run prepares a new state, or takes this one when it is reusable
+        // and parked (rmp #269).
         match self.fresh() {
             Ok(t) => {
-                self.bench = t.bench;
-                self.env = None;
+                let bench = std::mem::replace(&mut self.bench, t.bench);
+                let (env, check) = (self.env.take(), self.check.take());
                 self.last = None;
+                match (env, check) {
+                    (Some(env), Some(check)) if bench.reusable() => {
+                        park(&self.slot, Parked { bench, env, check });
+                    }
+                    (env, _) => {
+                        drop(bench);
+                        drop(env);
+                    }
+                }
             }
             // It built from the same text once, so this does not happen;
             // the state is then released when the run ends.
