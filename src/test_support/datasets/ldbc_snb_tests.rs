@@ -226,7 +226,10 @@ lpg_test! {
     /// injected ([`REFUSE_UPDATES`]); the update is IU8 on a graph of two
     /// persons.
     async fn a_cap_refused_update_runs_again_alone_once(ctx) {
-        ctx.env().suppress(Suppress::Cranky);
+        // Three sessions and a commit of two nodes need more than
+        // `MIN_CAP`, which holds one node: its commit reservation refuses
+        // the first insert (seed 32D185478D0A5D9C:A31F0F201E7C7DA7).
+        ctx.env().suppress(Suppress::Cranky).suppress(Suppress::ExtremeCap);
         let db = ctx.new_database().await;
         let s = db.session(OWNER, None, None).await.expect("a session");
         query(&s, &format!("USE {GRAPH} INSERT (:Person {{id: 1}}), (:Person {{id: 2}})"), Parameters::new()).await;
