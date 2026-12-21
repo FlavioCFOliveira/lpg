@@ -304,7 +304,7 @@ fn base_record(
 ///
 /// A results file without a `run` line, or a malformed line.
 pub fn run_record(lines: &[Value]) -> Result<Value, String> {
-    run_record_of(&ProcessResults::from_lines(lines)?, lines)
+    Ok(run_record_of(&ProcessResults::from_lines(lines)?))
 }
 
 /// [`run_record`] of the results file at `path`, read one line at a time
@@ -316,13 +316,17 @@ pub fn run_record(lines: &[Value]) -> Result<Value, String> {
 ///
 /// As [`run_record`], and an unreadable file.
 pub fn run_record_from_file(path: &std::path::Path) -> Result<Value, String> {
-    let (p, rest) = ProcessResults::from_file(path)?;
-    run_record_of(&p, &rest)
+    let (p, _) = ProcessResults::from_file(path)?;
+    Ok(run_record_of(&p))
 }
 
-/// The run record of `p`; `lines` holds at least the `end` line and the
-/// diagnosis lines of the file.
-fn run_record_of(p: &ProcessResults, lines: &[Value]) -> Result<Value, String> {
+/// The run record of the results `p` of one process: of its `run`
+/// header, its `end` line and its diagnosis. `run` builds it from the
+/// results it collected while writing its results file
+/// ([`crate::results::write_collecting`], rmp #264), without reading the
+/// file again.
+#[must_use]
+pub fn run_record_of(p: &ProcessResults) -> Value {
     let h = &p.header;
     let mut r = base_record(
         "run",
@@ -334,12 +338,12 @@ fn run_record_of(p: &ProcessResults, lines: &[Value]) -> Result<Value, String> {
         h["seed"].as_str().unwrap_or_default(),
         &h["environment"],
     );
-    let end = lines.iter().find(|l| l["type"] == "end");
+    let end = (!p.end.is_null()).then_some(&p.end);
     match end.and_then(|e| e["outcome"].as_str()) {
         Some("completed") => {
             r["outcome"] = json!("completed");
             let mut tasks = run_tasks(p);
-            let diag = diagnosis(lines);
+            let diag = p.diagnosis.clone();
             merge_diagnosis(&mut tasks, &diag);
             r["tasks"] = tasks;
             r["diagnosis"] = diag;
@@ -354,7 +358,7 @@ fn run_record_of(p: &ProcessResults, lines: &[Value]) -> Result<Value, String> {
             r["tasks"] = json!({});
         }
     }
-    Ok(r)
+    r
 }
 
 /// The two records of a completed comparison, one per competitor: per
@@ -606,17 +610,198 @@ impl Record {
 ///
 /// A line that is not JSON or not a history record.
 pub fn load(root: &Path) -> Result<Vec<Record>, String> {
+    load_where(root, |_| true)
+}
+
+/// The fields of a history line that decide whether a command keeps it
+/// ([`load_where`]), read without building the rest of the line.
+#[derive(Debug, Clone, Default)]
+pub struct Head {
+    /// `type`.
+    kind: Value,
+    /// `alg`.
+    alg: Value,
+    /// `outcome`.
+    outcome: Value,
+    /// `alg_hash`.
+    alg_hash: Value,
+    /// `stat`.
+    stat: Value,
+    /// `env_key`.
+    env_key: Value,
+    /// `properties`.
+    properties: Value,
+}
+
+impl Head {
+    /// [`Record::group`] of the record.
+    #[must_use]
+    pub fn group(&self) -> (String, String) {
+        let scale = self
+            .properties
+            .as_object()
+            .and_then(|m| m.get(crate::feeds::scale::PROPERTY))
+            .map(|b| b.as_str().map_or_else(|| b.to_string(), str::to_owned));
+        (
+            self.stat.as_str().unwrap_or_default().to_owned(),
+            format!(
+                "{} graph.scale={}",
+                self.env_key,
+                scale.as_deref().unwrap_or("unrecorded")
+            ),
+        )
+    }
+
+    /// [`Record::alg_hash`] of the record.
+    #[must_use]
+    pub fn alg_hash(&self) -> &str {
+        self.alg_hash.as_str().unwrap_or_default()
+    }
+
+    /// The record's `.alg` name ([`Record::alg`]).
+    #[must_use]
+    pub fn alg(&self) -> &str {
+        self.alg.as_str().unwrap_or_default()
+    }
+
+    /// Whether the record is of a completed run or comparison
+    /// ([`Record::outcome`]).
+    #[must_use]
+    pub fn completed(&self) -> bool {
+        self.outcome == "completed"
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Head {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Head, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Head;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> Result<Head, A::Error> {
+                let mut h = Head::default();
+                // The last of duplicate keys wins, as in `serde_json::Value`.
+                while let Some(k) = m.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match k.as_ref() {
+                        "type" => h.kind = m.next_value()?,
+                        "alg" => h.alg = m.next_value()?,
+                        "outcome" => h.outcome = m.next_value()?,
+                        "alg_hash" => h.alg_hash = m.next_value()?,
+                        "stat" => h.stat = m.next_value()?,
+                        "env_key" => h.env_key = m.next_value()?,
+                        "properties" => h.properties = m.next_value()?,
+                        _ => {
+                            m.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(h)
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// Reads the records of `root/history.jsonl` that `keep` selects by their
+/// [`Head`], one line at a time (rmp #267: reading the whole file, every
+/// line as a `serde_json::Value`, took 712 MB of RSS for a 66.5 MB history
+/// of 409 records, rmp #258 FINDING F9). Every line is still checked as
+/// [`load`] checks it, with the same errors; only a kept line is read
+/// whole. A missing file is an empty history.
+///
+/// # Errors
+///
+/// A line that is not JSON or not a history record.
+pub fn load_where(root: &Path, mut keep: impl FnMut(&Head) -> bool) -> Result<Vec<Record>, String> {
+    let mut out = Vec::new();
+    scan(root, |h, line| {
+        if keep(h) {
+            out.push(Record::from_json(&line()?)?);
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// The records `history --check` reads ([`check`]): the latest completed
+/// record (of `alg` when given) and the previous completed one of the
+/// same `.alg` name and text, statistic and environment, in file order;
+/// found from the [`Head`]s of a first pass, then read whole in a second,
+/// so that two records at most are held (rmp #267). [`check`] of them is
+/// [`check`] of the whole history.
+///
+/// # Errors
+///
+/// As [`load`].
+pub fn load_for_check(root: &Path, alg: Option<&str>) -> Result<Vec<Record>, String> {
+    let mut done: Vec<(usize, Head)> = Vec::new();
+    let mut i = 0usize;
+    scan(root, |h, _| {
+        if h.completed() && alg.is_none_or(|a| h.alg() == a) {
+            done.push((i, h.clone()));
+        }
+        i += 1;
+        Ok(())
+    })?;
+    let Some((last, latest)) = done.last() else {
+        return Ok(Vec::new());
+    };
+    let prev = done[..done.len() - 1].iter().rev().find(|(_, h)| {
+        h.alg() == latest.alg() && h.alg_hash() == latest.alg_hash() && h.group() == latest.group()
+    });
+    let wanted: BTreeSet<usize> = prev.map(|p| p.0).into_iter().chain([*last]).collect();
+    let mut j = 0usize;
+    load_where(root, |_| {
+        j += 1;
+        wanted.contains(&(j - 1))
+    })
+}
+
+/// Calls `f` on each line of `root/history.jsonl` in order, with its
+/// [`Head`] and a reader of the whole line; checks every line as [`load`]
+/// does, with its errors naming the line. A missing file has no line.
+fn scan(
+    root: &Path,
+    mut f: impl FnMut(&Head, &dyn Fn() -> Result<Value, String>) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::io::BufRead as _;
     let path = root.join(FILE);
     if !path.exists() {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    crate::results::read(&path)?
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            Record::from_json(v).map_err(|e| format!("{} line {}: {e}", path.display(), i + 1))
-        })
-        .collect()
+    let file = std::fs::File::open(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut reader = std::io::BufReader::with_capacity(1 << 16, file);
+    let mut l = String::new();
+    let mut i = 0usize;
+    loop {
+        l.clear();
+        if reader
+            .read_line(&mut l)
+            .map_err(|e| format!("read {}: {e}", path.display()))?
+            == 0
+        {
+            return Ok(());
+        }
+        i += 1;
+        let text = l.strip_suffix('\n').unwrap_or(&l);
+        let text = text.strip_suffix('\r').unwrap_or(text);
+        let at = |e: String| format!("{} line {i}: {e}", path.display());
+        let whole = || serde_json::from_str::<Value>(text).map_err(|e| e.to_string());
+        match serde_json::from_str::<Head>(text) {
+            Ok(h) if h.kind == "history" => f(&h, &whole).map_err(at)?,
+            Ok(_) => return Err(at("not a history record".to_owned())),
+            // Not an object: a JSON error, or not a history record, as
+            // `load` reported it.
+            Err(_) => {
+                let v = whole().map_err(at)?;
+                Record::from_json(&v).map_err(at)?;
+                // An object is read by `Head`; a non-object is not a record.
+                return Err(at("not a history record".to_owned()));
+            }
+        }
+    }
 }
 
 /// A known change (`known-changes.tsv`).

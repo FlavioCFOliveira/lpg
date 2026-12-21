@@ -264,32 +264,45 @@ pub struct Sample {
 pub const SHARED_NOT_COMPARED: &str = "a shared run: concurrent runs' process-wide deltas overlap, so its figure holds \
      the other runs' work too; the enclosing run holds them once (not compared, rmp #271)";
 
+/// The reason of an unavailable figure `v`: its `unavailable` text, or
+/// the text its `unavailable_ref` names in the run header's `reasons`
+/// (`crate::results`, Compact task runs); `None` when `v` is not an
+/// unavailable figure.
+fn unavailable(v: &Value, reasons: Option<&Value>) -> Option<String> {
+    if let Some(r) = v.get("unavailable") {
+        return Some(r.as_str().map_or_else(|| r.to_string(), str::to_owned));
+    }
+    v.get("unavailable_ref")
+        .map(|k| crate::results::reason_of(reasons, k))
+}
+
 /// The value at `path` under `v` as a number; an object with an
 /// `unavailable` reason on the way gives that reason.
-fn number(v: &Value, path: &[&str]) -> Measure<f64> {
+fn number(v: &Value, path: &[&str], reasons: Option<&Value>) -> Measure<f64> {
     let mut cur = v;
     for (i, k) in path.iter().enumerate() {
-        if let Some(r) = cur.get("unavailable") {
-            return Err(r.as_str().map_or_else(|| r.to_string(), str::to_owned));
+        if let Some(r) = unavailable(cur, reasons) {
+            return Err(r);
         }
         cur = cur
             .get(*k)
             .ok_or_else(|| format!("{} is not in the results file", path[..=i].join(".")))?;
     }
-    if let Some(r) = cur.get("unavailable") {
-        return Err(r.as_str().map_or_else(|| r.to_string(), str::to_owned));
+    if let Some(r) = unavailable(cur, reasons) {
+        return Err(r);
     }
     cur.as_f64()
         .ok_or_else(|| format!("{} is not a number", path.join(".")))
 }
 
-/// The sum over the storage kinds of `fields`.
-fn storage_sum(resources: &Value, fields: &[&str]) -> Measure<f64> {
+/// The sum over the storage kinds of `fields`; a kind left out (all its
+/// counts zero, `crate::results`, Compact task runs) adds nothing.
+fn storage_sum(resources: &Value, fields: &[&str], reasons: Option<&Value>) -> Measure<f64> {
     let storage = resources
         .get("storage")
         .ok_or("resources.storage is not in the results file")?;
-    if let Some(r) = storage.get("unavailable") {
-        return Err(r.as_str().map_or_else(|| r.to_string(), str::to_owned));
+    if let Some(r) = unavailable(storage, reasons) {
+        return Err(r);
     }
     let kinds = storage
         .get("kinds")
@@ -308,40 +321,61 @@ fn storage_sum(resources: &Value, fields: &[&str]) -> Measure<f64> {
 }
 
 impl Sample {
-    /// Reads a `task_stat` line.
+    /// Reads a `task_stat` line in the full form.
     ///
     /// # Errors
     ///
     /// A missing or malformed required field.
     pub fn from_json(v: &Value) -> Result<Sample, String> {
+        Sample::from_json_in(v, &Value::Null)
+    }
+
+    /// Reads a `task_stat` line of the results file whose `run` line is
+    /// `header`, in the full or the compact form (`crate::results`,
+    /// Compact task runs): the same sample as from
+    /// `crate::results::expand`ed line.
+    ///
+    /// # Errors
+    ///
+    /// A missing or malformed required field.
+    pub fn from_json_in(v: &Value, header: &Value) -> Result<Sample, String> {
+        let reasons = header.get("reasons");
         let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
         let u = |k: &str| {
             v.get(k)
                 .and_then(Value::as_u64)
                 .ok_or_else(|| format!("task_stat without {k}"))
         };
-        let r = v.get("resources").cloned().unwrap_or(Value::Null);
+        let null = Value::Null;
+        let r = v.get("resources").unwrap_or(&null);
         let mut metrics = BTreeMap::new();
         metrics.insert(Metric::Time, Ok(as_f64(u("elapsed_ns")?)));
         metrics.insert(
             Metric::Cpu,
-            number(&r, &["cpu", "user_us"]).and_then(|a| Ok(a + number(&r, &["cpu", "sys_us"])?)),
+            number(r, &["cpu", "user_us"], reasons)
+                .and_then(|a| Ok(a + number(r, &["cpu", "sys_us"], reasons)?)),
         );
-        metrics.insert(Metric::HeapBytes, number(&r, &["alloc", "bytes"]));
-        metrics.insert(Metric::Allocations, number(&r, &["alloc", "count"]));
+        metrics.insert(Metric::HeapBytes, number(r, &["alloc", "bytes"], reasons));
+        metrics.insert(Metric::Allocations, number(r, &["alloc", "count"], reasons));
         // The peak above the run's start (rmp #275): the absolute peak
         // holds whatever the process kept live before the run.
         metrics.insert(
             Metric::HeapPeak,
-            number(&r, &["alloc", "peak_above_start_bytes"]),
+            number(r, &["alloc", "peak_above_start_bytes"], reasons),
         );
-        metrics.insert(Metric::ReadBytes, storage_sum(&r, &["read_bytes"]));
-        metrics.insert(Metric::WriteBytes, storage_sum(&r, &["write_bytes"]));
-        metrics.insert(Metric::StorageOps, storage_sum(&r, &["reads", "writes"]));
+        metrics.insert(Metric::ReadBytes, storage_sum(r, &["read_bytes"], reasons));
+        metrics.insert(
+            Metric::WriteBytes,
+            storage_sum(r, &["write_bytes"], reasons),
+        );
+        metrics.insert(
+            Metric::StorageOps,
+            storage_sum(r, &["reads", "writes"], reasons),
+        );
         metrics.insert(
             Metric::Syncs,
-            storage_sum(&r, &["sync_data"])
-                .and_then(|a| Ok(a + number(&r, &["storage", "sync_dir"])?)),
+            storage_sum(r, &["sync_data"], reasons)
+                .and_then(|a| Ok(a + number(r, &["storage", "sync_dir"], reasons)?)),
         );
         let shared = v.get("shared").and_then(Value::as_bool).unwrap_or(false);
         if shared {
@@ -364,6 +398,71 @@ impl Sample {
             shared,
             metrics,
         })
+    }
+
+    /// The sample of a task run's statistics: the sample
+    /// [`Sample::from_json`] reads from its `task_stat` line
+    /// (`crate::results::stats_json`), without the line (rmp #264; the
+    /// equality is tested).
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn from_stats(st: &crate::stats::TaskStats) -> Sample {
+        let r = &st.resources;
+        let alloc = |f: fn(&crate::probes::alloc::AllocDelta) -> Measure<f64>| {
+            r.alloc.as_ref().map_err(Clone::clone).and_then(f)
+        };
+        let storage = |f: fn(&crate::probes::storage::KindCounts) -> u64| {
+            r.storage
+                .as_ref()
+                .map_err(Clone::clone)
+                .map(|s| s.kinds.iter().map(|k| f(k) as f64).sum::<f64>())
+        };
+        let mut metrics = BTreeMap::new();
+        metrics.insert(Metric::Time, Ok(as_f64(st.elapsed_ns)));
+        metrics.insert(
+            Metric::Cpu,
+            r.cpu
+                .as_ref()
+                .map_err(Clone::clone)
+                .map(|c| c.user_us as f64 + c.sys_us as f64),
+        );
+        metrics.insert(Metric::HeapBytes, alloc(|a| Ok(as_f64(a.bytes))));
+        metrics.insert(Metric::Allocations, alloc(|a| Ok(as_f64(a.count))));
+        metrics.insert(
+            Metric::HeapPeak,
+            alloc(|a| a.peak_above_start_measured().map(as_f64)),
+        );
+        metrics.insert(Metric::ReadBytes, storage(|k| k.read_bytes));
+        metrics.insert(Metric::WriteBytes, storage(|k| k.write_bytes));
+        metrics.insert(Metric::StorageOps, storage(|k| k.reads + k.writes));
+        metrics.insert(
+            Metric::Syncs,
+            storage(|k| k.syncs)
+                .and_then(|a| Ok(a + as_f64(r.storage.as_ref().map_err(Clone::clone)?.sync_dir))),
+        );
+        if st.shared {
+            for (m, x) in &mut metrics {
+                if *m != Metric::Time {
+                    *x = Err(SHARED_NOT_COMPARED.to_owned());
+                }
+            }
+        }
+        Sample {
+            name: st.name.clone(),
+            round: st.round.map(|r| r as u64),
+            label: st
+                .label
+                .as_ref()
+                .map(|l| (l.category.clone(), l.task.clone())),
+            thread: st.thread.clone(),
+            run: st.run_num,
+            start_ns: st.start_ns,
+            elapsed_ns: st.elapsed_ns,
+            outcome: st.outcome.kind().to_owned(),
+            message: st.outcome.message().map(str::to_owned),
+            shared: st.shared,
+            metrics,
+        }
     }
 
     /// Whether the run completed.
@@ -469,12 +568,13 @@ impl ProcessResults {
         Ok((out, rest))
     }
 
-    /// Takes one line of a results file into `self`.
-    fn take_line(&mut self, l: &Value) -> Result<(), String> {
+    /// Takes one line of a results file into `self`; a task run is read
+    /// with the reasons of the `run` line taken before it.
+    pub(crate) fn take_line(&mut self, l: &Value) -> Result<(), String> {
         match l.get("type").and_then(Value::as_str) {
             Some("run") => self.header = l.clone(),
             Some("end") => self.end = l.clone(),
-            Some("task_stat") => self.samples.push(Sample::from_json(l)?),
+            Some("task_stat") => self.samples.push(Sample::from_json_in(l, &self.header)?),
             Some("check") => {
                 let k = l
                     .get("key")

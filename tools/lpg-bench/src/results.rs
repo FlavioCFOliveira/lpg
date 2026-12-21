@@ -9,6 +9,21 @@
 //! The result checks of the run ([`crate::task::TaskCtx::check`]) follow
 //! as `check` lines, which the competition runner compares across
 //! processes (rmp #121).
+//!
+//! **Compact task runs** (rmp #264, from rmp #258 FINDING F8: 2.2-3.0 KB
+//! per task run, mostly constant text). The run header holds `reasons`,
+//! the unavailability reasons that are constant for the whole run
+//! ([`reasons_json`]: the allocator's missing free events, the switched-off
+//! hardware counters and thread creations, the unwalked work directory,
+//! the peak limits), each once under a short key. In a `task_stat` line's
+//! `resources`, a figure unavailable for one of them is
+//! `{"unavailable_ref": "<key>"}` instead of `{"unavailable": "<text>"}`,
+//! and a storage file kind whose counts are all zero is left out of
+//! `storage.kinds`. [`expand`] restores the full form exactly (the round
+//! trip is tested), and every reader of task runs reads them through it
+//! or through [`crate::competition::Sample::from_json_in`]: the figures
+//! and the reasons a reader shows are the same as from the full form. A
+//! file written before rmp #264 has neither, and reads unchanged.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -16,14 +31,308 @@ use std::path::{Path, PathBuf};
 use hdrhistogram::Histogram;
 use serde_json::{Value, json};
 
+use crate::competition::{ProcessResults, Sample};
 use crate::probes::{Measure, Resources};
 use crate::run::PerfRunData;
 use crate::stats::TaskStats;
 
-fn measure<T>(m: &Measure<T>, f: impl FnOnce(&T) -> Value) -> Value {
-    match m {
-        Ok(v) => f(v),
-        Err(e) => json!({ "unavailable": e }),
+/// The JSON text of a task-run line or of its resources, written straight
+/// from the statistics (rmp #264: building each line as a
+/// `serde_json::Value` first, then serialising it, was most of the time
+/// `run` spent writing its results file, rmp #258 FINDING F7). Keys are
+/// written in sorted order, as a `serde_json::Value` object holds them.
+/// With `keys`, the line is in the compact form (module documentation,
+/// Compact task runs).
+struct Line<'a> {
+    b: Vec<u8>,
+    /// Whether the next key of each open object is its first.
+    first: Vec<bool>,
+    keys: Option<&'a std::collections::HashMap<&'a str, &'a str>>,
+}
+
+impl<'a> Line<'a> {
+    fn new(keys: Option<&'a std::collections::HashMap<&'a str, &'a str>>) -> Line<'a> {
+        Line {
+            b: Vec::with_capacity(4096),
+            first: Vec::new(),
+            keys,
+        }
+    }
+
+    fn open(&mut self) {
+        self.b.push(b'{');
+        self.first.push(true);
+    }
+
+    fn close(&mut self) {
+        self.b.push(b'}');
+        self.first.pop();
+    }
+
+    /// Writes `"k":`, after a comma unless it is the object's first key.
+    fn key(&mut self, k: &str) {
+        if let Some(f) = self.first.last_mut() {
+            if !*f {
+                self.b.push(b',');
+            }
+            *f = false;
+        }
+        self.scalar(k);
+        self.b.push(b':');
+    }
+
+    /// A JSON scalar, as `serde_json` writes it (a non-finite float is
+    /// `null`, as in a `serde_json::Value`).
+    fn scalar<T: serde::Serialize + ?Sized>(&mut self, v: &T) {
+        // Writing a scalar into a `Vec` cannot fail.
+        let _ = serde_json::to_writer(&mut self.b, v);
+    }
+
+    fn field<T: serde::Serialize + ?Sized>(&mut self, k: &str, v: &T) {
+        self.key(k);
+        self.scalar(v);
+    }
+
+    /// `{"unavailable": reason}`, or its reference in the compact form.
+    fn reason(&mut self, k: &str, reason: &str) {
+        self.key(k);
+        self.open();
+        match self.keys.and_then(|m| m.get(reason)) {
+            Some(r) => self.field("unavailable_ref", *r),
+            None => self.field("unavailable", reason),
+        }
+        self.close();
+    }
+
+    /// `k` with `f`'s value, or the reason it is unavailable.
+    fn measure<T>(&mut self, k: &str, m: &Measure<T>, f: impl FnOnce(&mut Self, &T)) {
+        match m {
+            Ok(v) => {
+                self.key(k);
+                f(self, v);
+            }
+            Err(e) => self.reason(k, e),
+        }
+    }
+
+    /// `k` with an object whose fields `f` writes.
+    fn object(&mut self, k: &str, f: impl FnOnce(&mut Self)) {
+        self.key(k);
+        self.open();
+        f(self);
+        self.close();
+    }
+
+    fn resources(&mut self, r: &Resources) {
+        use crate::probes::alloc;
+        self.open();
+        self.measure("alloc", &r.alloc, |w, a| {
+            w.open();
+            w.field("bytes", &a.bytes);
+            w.field("count", &a.count);
+            w.field("framework_bytes", &a.framework_bytes);
+            w.field("framework_count", &a.framework_count);
+            w.field("freed_bytes", &a.freed_bytes);
+            w.reason("frees", alloc::FREES_UNAVAILABLE);
+            w.field("live_blocks", &a.live_blocks);
+            match a.peak_above_start_measured() {
+                Ok(v) => w.field("peak_above_start_bytes", &v),
+                Err(e) => w.reason("peak_above_start_bytes", &e),
+            }
+            if a.peak_available {
+                w.field("peak_bytes", &a.peak_bytes);
+            } else {
+                w.reason("peak_bytes", alloc::PEAK_UNAVAILABLE);
+            }
+            w.field("peak_resolution_bytes", &a.peak_resolution_bytes());
+            w.field("peak_threads", &a.peak_threads);
+            w.field("start_bytes", &a.start_bytes);
+            w.close();
+        });
+        self.measure("cpu", &r.cpu, |w, c| {
+            w.open();
+            w.field("majflt", &c.majflt);
+            w.field("minflt", &c.minflt);
+            w.field("nivcsw", &c.nivcsw);
+            w.field("nvcsw", &c.nvcsw);
+            w.field("sys_us", &c.sys_us);
+            w.field("user_us", &c.user_us);
+            w.close();
+        });
+        self.measure("framework", &r.framework, |w, f| {
+            w.open();
+            w.field("elapsed_ns", &f.elapsed_ns);
+            w.field("minflt", &f.cpu.minflt);
+            w.field("nivcsw", &f.cpu.nivcsw);
+            w.field("nvcsw", &f.cpu.nvcsw);
+            w.field("runs", &f.runs);
+            w.field("sections", &f.sections);
+            w.field("sys_us", &f.cpu.sys_us);
+            w.field("user_us", &f.cpu.user_us);
+            w.close();
+        });
+        self.measure("hw", &r.hw, |w, h| {
+            let mut ev: Vec<(&str, &crate::probes::hw::HwValue)> = crate::probes::hw::EVENTS
+                .iter()
+                .zip(h.values.iter())
+                .map(|((n, _), v)| (*n, v))
+                .collect();
+            ev.sort_by_key(|e| e.0);
+            w.open();
+            for (n, v) in ev {
+                w.object(n, |w| {
+                    w.field("count", &v.count);
+                    w.field("enabled_ns", &v.enabled_ns);
+                    w.field("running_ns", &v.running_ns);
+                });
+            }
+            w.close();
+        });
+        self.measure("io", &r.io, |w, i| {
+            w.open();
+            w.field("rchar", &i.rchar);
+            w.field("read_bytes", &i.read_bytes);
+            w.field("syscr", &i.syscr);
+            w.field("syscw", &i.syscw);
+            w.field("wchar", &i.wchar);
+            w.field("write_bytes", &i.write_bytes);
+            w.close();
+        });
+        self.measure("memory", &r.memory, |w, m| {
+            w.open();
+            match crate::probes::procfs::peak_per_interval() {
+                Ok(()) => w.field("hwm_above_start_kib", &m.peak_above_start_kib()),
+                Err(e) => w.reason("hwm_above_start_kib", &hwm_reason(&e)),
+            }
+            w.field("hwm_kib", &m.hwm_kib);
+            w.field("rss_kib", &m.rss_kib);
+            w.field("start_rss_kib", &m.start_rss_kib);
+            w.field("start_threads", &m.start_threads);
+            w.field("threads", &m.threads);
+            w.close();
+        });
+        self.object("metrics", |w| {
+            for (k, v) in &r.metrics {
+                w.object(k, |w| match v {
+                    crate::probes::metrics::MetricDelta::Counter(c) => w.field("counter", c),
+                    crate::probes::metrics::MetricDelta::Gauge(g) => w.field("gauge", g),
+                    crate::probes::metrics::MetricDelta::Histogram(h) => {
+                        w.field("count", &h.count);
+                        w.field("max", &h.max());
+                        w.field("p50", &h.value_at_quantile(0.5));
+                        w.field("p99", &h.value_at_quantile(0.99));
+                        w.field("sum", &h.sum);
+                    }
+                });
+            }
+        });
+        // rmp #271: an aggregate of shared runs sums no process-wide
+        // figure; its metrics and thread ticks are empty for that reason.
+        if r.overlap {
+            self.reason("process_wide", crate::probes::SHARED_OVERLAP);
+        } else {
+            self.field("process_wide", "measured");
+        }
+        self.measure("space_bytes", &r.space, |w, v| w.scalar(v));
+        self.measure("storage", &r.storage, |w, s| {
+            let mut kinds: Vec<(&str, &crate::probes::storage::KindCounts)> =
+                crate::probes::storage::FileKind::ALL
+                    .iter()
+                    .zip(s.kinds.iter())
+                    .map(|(k, c)| (k.name(), c))
+                    // The compact form leaves out a kind whose counts are
+                    // all zero.
+                    .filter(|(_, c)| {
+                        w.keys.is_none()
+                            || c.reads != 0
+                            || c.read_bytes != 0
+                            || c.writes != 0
+                            || c.write_bytes != 0
+                            || c.syncs != 0
+                    })
+                    .collect();
+            kinds.sort_by_key(|k| k.0);
+            w.open();
+            w.object("kinds", |w| {
+                for (n, c) in kinds {
+                    w.object(n, |w| {
+                        w.field("read_bytes", &c.read_bytes);
+                        w.field("reads", &c.reads);
+                        w.field("sync_data", &c.syncs);
+                        w.field("write_bytes", &c.write_bytes);
+                        w.field("writes", &c.writes);
+                    });
+                }
+            });
+            w.field("sync_dir", &s.sync_dir);
+            w.close();
+        });
+        self.key("threads");
+        self.b.push(b'[');
+        for (i, (n, u, s)) in r.threads.iter().enumerate() {
+            if i > 0 {
+                self.b.push(b',');
+            }
+            self.open();
+            self.field("name", n);
+            self.field("stime_ticks", s);
+            self.field("utime_ticks", u);
+            self.close();
+        }
+        self.b.push(b']');
+        self.measure("threads_created", &r.spawns, |w, v| w.scalar(v));
+        self.close();
+    }
+
+    /// A task stat; with `kind`, its `type` field too.
+    fn stats(&mut self, s: &TaskStats, kind: Option<&str>) {
+        self.open();
+        self.field("category", &s.label.as_ref().map(|l| l.category.as_str()));
+        match &s.counts_by_time {
+            Some(c) => self.object("counts_by_time", |w| {
+                w.field("counts", &c.counts);
+                w.field("step_ms", &c.step_ms);
+            }),
+            None => self.field("counts_by_time", &()),
+        }
+        self.field("depth", &s.depth);
+        self.field("elapsed_ns", &s.elapsed_ns);
+        self.object("elapsed_welford", |w| {
+            w.field("cv_pct", &s.elapsed.cv_pct());
+            w.field("m2", &s.elapsed.m2);
+            w.field("mean_ns", &s.elapsed.mean);
+            w.field("n", &s.elapsed.n);
+            w.field("sd_ns", &s.elapsed.sd());
+        });
+        self.field("failed", &s.failed);
+        self.field("line", &s.line);
+        self.field("message", &s.outcome.message());
+        self.field("mono_end_ns", &s.mono_end_ns);
+        self.field("mono_start_ns", &s.mono_start_ns);
+        self.field("name", &s.name);
+        self.field("needs_batching", &s.needs_batching);
+        self.field("outcome", s.outcome.kind());
+        self.field("parallel_tasks", &s.parallel_tasks);
+        self.field("records", &s.records);
+        self.key("resources");
+        self.resources(&s.resources);
+        self.field("round", &s.round);
+        self.field("run", &s.run_num);
+        self.field("runs", &s.num_runs);
+        self.field("shared", &s.shared);
+        self.field("start_ns", &s.start_ns);
+        self.field("task", &s.label.as_ref().map(|l| l.task.as_str()));
+        self.field("thread", &s.thread);
+        self.field("tid", &s.tid);
+        if let Some(k) = kind {
+            self.field("type", k);
+        }
+        self.close();
+    }
+
+    /// The text as a `serde_json::Value`.
+    fn value(&self) -> Value {
+        serde_json::from_slice(&self.b).expect("`Line` writes well-formed JSON")
     }
 }
 
@@ -31,112 +340,17 @@ fn measure<T>(m: &Measure<T>, f: impl FnOnce(&T) -> Value) -> Value {
 /// `{"unavailable": "<reason>"}`.
 #[must_use]
 pub fn resources_json(r: &Resources) -> Value {
-    json!({
-        "cpu": measure(&r.cpu, |c| json!({
-            "user_us": c.user_us, "sys_us": c.sys_us, "minflt": c.minflt, "majflt": c.majflt,
-            "nvcsw": c.nvcsw, "nivcsw": c.nivcsw,
-        })),
-        "alloc": measure(&r.alloc, |a| json!({
-            "count": a.count, "bytes": a.bytes, "freed_bytes": a.freed_bytes,
-            "framework_count": a.framework_count, "framework_bytes": a.framework_bytes,
-            "frees": { "unavailable": crate::probes::alloc::FREES_UNAVAILABLE },
-            "start_bytes": a.start_bytes,
-            "peak_bytes": if a.peak_available { json!(a.peak_bytes) }
-                else { json!({ "unavailable": crate::probes::alloc::PEAK_UNAVAILABLE }) },
-            "peak_above_start_bytes": match a.peak_above_start_measured() {
-                Ok(v) => json!(v),
-                Err(e) => json!({ "unavailable": e }),
-            },
-            "peak_threads": a.peak_threads,
-            "peak_resolution_bytes": a.peak_resolution_bytes(),
-            "live_blocks": a.live_blocks,
-        })),
-        "memory": measure(&r.memory, |m| json!({
-            "rss_kib": m.rss_kib, "hwm_kib": m.hwm_kib, "start_rss_kib": m.start_rss_kib,
-            "threads": m.threads, "start_threads": m.start_threads,
-            "hwm_above_start_kib": match crate::probes::procfs::peak_per_interval() {
-                Ok(()) => json!(m.peak_above_start_kib()),
-                Err(e) => json!({ "unavailable": format!("VmHWM is the process's peak: {e}") }),
-            },
-        })),
-        "io": measure(&r.io, |i| json!({
-            "rchar": i.rchar, "wchar": i.wchar, "syscr": i.syscr, "syscw": i.syscw,
-            "read_bytes": i.read_bytes, "write_bytes": i.write_bytes,
-        })),
-        "storage": measure(&r.storage, |s| {
-            let kinds: serde_json::Map<String, Value> = crate::probes::storage::FileKind::ALL
-                .iter()
-                .zip(s.kinds.iter())
-                .map(|(k, c)| (k.name().to_owned(), json!({
-                    "reads": c.reads, "read_bytes": c.read_bytes, "writes": c.writes,
-                    "write_bytes": c.write_bytes, "sync_data": c.syncs,
-                })))
-                .collect();
-            json!({ "kinds": kinds, "sync_dir": s.sync_dir })
-        }),
-        "space_bytes": measure(&r.space, |v| json!(v)),
-        "metrics": r.metrics.iter().map(|(k, v)| (k.clone(), match v {
-            crate::probes::metrics::MetricDelta::Counter(c) => json!({ "counter": c }),
-            crate::probes::metrics::MetricDelta::Gauge(g) => json!({ "gauge": g }),
-            crate::probes::metrics::MetricDelta::Histogram(h) => json!({
-                "count": h.count, "sum": h.sum, "p50": h.value_at_quantile(0.5),
-                "p99": h.value_at_quantile(0.99), "max": h.max(),
-            }),
-        })).collect::<serde_json::Map<String, Value>>(),
-        "hw": measure(&r.hw, |h| {
-            let m: serde_json::Map<String, Value> = crate::probes::hw::EVENTS
-                .iter()
-                .zip(h.values.iter())
-                .map(|((n, _), v)| ((*n).to_owned(), json!({
-                    "count": v.count, "enabled_ns": v.enabled_ns, "running_ns": v.running_ns,
-                })))
-                .collect();
-            Value::Object(m)
-        }),
-        "threads_created": measure(&r.spawns, |v| json!(v)),
-        "framework": measure(&r.framework, |f| json!({
-            "sections": f.sections, "runs": f.runs, "elapsed_ns": f.elapsed_ns,
-            "user_us": f.cpu.user_us, "sys_us": f.cpu.sys_us, "minflt": f.cpu.minflt,
-            "nvcsw": f.cpu.nvcsw, "nivcsw": f.cpu.nivcsw,
-        })),
-        "threads": r.threads.iter().map(|(n, u, s)| json!({ "name": n, "utime_ticks": u, "stime_ticks": s })).collect::<Vec<_>>(),
-        // rmp #271: an aggregate of shared runs sums no process-wide
-        // figure; its metrics and thread ticks are empty for that reason.
-        "process_wide": if r.overlap { json!({ "unavailable": crate::probes::SHARED_OVERLAP }) }
-            else { json!("measured") },
-    })
+    let mut w = Line::new(None);
+    w.resources(r);
+    w.value()
 }
 
 /// A task stat as JSON.
 #[must_use]
 pub fn stats_json(s: &TaskStats) -> Value {
-    json!({
-        "name": s.name,
-        "depth": s.depth,
-        "line": s.line,
-        "thread": s.thread,
-        "tid": s.tid,
-        "run": s.run_num,
-        "round": s.round,
-        "start_ns": s.start_ns,
-        "mono_start_ns": s.mono_start_ns,
-        "mono_end_ns": s.mono_end_ns,
-        "elapsed_ns": s.elapsed_ns,
-        "parallel_tasks": s.parallel_tasks,
-        "records": s.records,
-        "runs": s.num_runs,
-        "elapsed_welford": { "n": s.elapsed.n, "mean_ns": s.elapsed.mean, "m2": s.elapsed.m2,
-            "sd_ns": s.elapsed.sd(), "cv_pct": s.elapsed.cv_pct() },
-        "counts_by_time": s.counts_by_time.as_ref().map(|c| json!({ "step_ms": c.step_ms, "counts": c.counts })),
-        "resources": resources_json(&s.resources),
-        "shared": s.shared,
-        "needs_batching": s.needs_batching,
-        "outcome": s.outcome.kind(),
-        "message": s.outcome.message(),
-        "failed": s.failed,
-        "category": s.label.as_ref().map(|l| l.category.as_str()),
-        "task": s.label.as_ref().map(|l| l.task.as_str()),
-    })
+    let mut w = Line::new(None);
+    w.stats(s, None);
+    w.value()
 }
 
 /// A latency distribution as JSON: its recorded buckets (as an
@@ -194,55 +408,210 @@ pub fn histogram_from_json(v: &Value) -> Result<Histogram<u64>, String> {
     Ok(h)
 }
 
-/// Writes the results file of `run` into `dir` (created if needed);
-/// `header` is the run line, `end` the end line.
+/// The reason table of a run header (module documentation, Compact task
+/// runs): key to text, for each unavailability reason that is the same
+/// for every task run of `run`.
+#[must_use]
+pub fn reasons_json(run: &PerfRunData) -> Value {
+    use crate::probes::alloc;
+    let mut m = serde_json::Map::new();
+    let mut put = |k: &str, t: &str| {
+        m.insert(k.to_owned(), json!(t));
+    };
+    put("frees", alloc::FREES_UNAVAILABLE);
+    put("peak_windows", alloc::PEAK_UNAVAILABLE);
+    put("peak_resolution", alloc::PEAK_BELOW_RESOLUTION);
+    put("peak_threads", alloc::PEAK_THREADS_UNKNOWN);
+    put("alloc_off", alloc::NOT_COUNTED);
+    put("space", crate::probes::SPACE_NOT_MEASURED);
+    put("shared", crate::probes::SHARED_OVERLAP);
+    if let Err(e) = crate::probes::procfs::peak_per_interval() {
+        put("hwm", &hwm_reason(&e));
+    }
+    if let Err(e) = run.probes().hw_status() {
+        put("hw", &e);
+    }
+    if let Err(e) = run.probes().spawns_status() {
+        put("spawns", &e);
+    }
+    Value::Object(m)
+}
+
+/// Why `hwm_above_start_kib` is unavailable when `VmHWM` cannot be reset.
+fn hwm_reason(e: &str) -> String {
+    format!("VmHWM is the process's peak: {e}")
+}
+
+/// The storage counts of one file kind, in [`resources_json`]'s order.
+const KIND_FIELDS: [&str; 5] = ["reads", "read_bytes", "writes", "write_bytes", "sync_data"];
+
+/// The reverse of a header's `reasons`: text to key.
+fn reason_keys(header: &Value) -> std::collections::HashMap<&str, &str> {
+    header
+        .get("reasons")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, t)| Some((t.as_str()?, k.as_str())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The reason of `{"unavailable_ref": key}` from the run header's
+/// `reasons` (module documentation, Compact task runs); a key the header
+/// does not hold gives a reason saying so.
+#[must_use]
+pub fn reason_of(reasons: Option<&Value>, key: &Value) -> String {
+    match key
+        .as_str()
+        .and_then(|k| reasons?.get(k))
+        .and_then(Value::as_str)
+    {
+        Some(t) => t.to_owned(),
+        None => format!("unavailable: reason {key} is not in the run header's reasons"),
+    }
+}
+
+/// Restores the full form of a `task_stat` line written in the compact
+/// form, with `header`, its run's `run` line (module documentation,
+/// Compact task runs): every `unavailable_ref` becomes the `unavailable`
+/// reason it names, and every storage file kind left out comes back with
+/// zero counts. A line already in the full form is unchanged.
+pub fn expand(v: &mut Value, header: &Value) {
+    fn walk(v: &mut Value, reasons: Option<&Value>) {
+        match v {
+            Value::Object(m) => {
+                if m.len() == 1
+                    && let Some(k) = m.get("unavailable_ref")
+                {
+                    *v = json!({ "unavailable": reason_of(reasons, k) });
+                    return;
+                }
+                for x in m.values_mut() {
+                    walk(x, reasons);
+                }
+            }
+            Value::Array(a) => {
+                for x in a {
+                    walk(x, reasons);
+                }
+            }
+            _ => {}
+        }
+    }
+    let Some(r) = v.get_mut("resources") else {
+        return;
+    };
+    walk(r, header.get("reasons"));
+    if let Some(kinds) = r
+        .get_mut("storage")
+        .and_then(|s| s.get_mut("kinds"))
+        .and_then(Value::as_object_mut)
+    {
+        for k in crate::probes::storage::FileKind::ALL {
+            kinds.entry(k.name()).or_insert_with(|| {
+                Value::Object(
+                    KIND_FIELDS
+                        .iter()
+                        .map(|f| ((*f).to_owned(), json!(0)))
+                        .collect(),
+                )
+            });
+        }
+    }
+}
+
+/// [`write_collecting`] without the collected results.
 ///
 /// # Errors
 ///
-/// The file cannot be written.
+/// As [`write_collecting`].
 pub fn write(
     dir: &Path,
     run: &PerfRunData,
     header: &Value,
     end: &Value,
 ) -> Result<PathBuf, String> {
+    write_collecting(dir, run, header, end).map(|(p, _)| p)
+}
+
+/// Writes the results file of `run` into `dir` (created if needed);
+/// `header` is the run line, `end` the end line. Returns its path and,
+/// built in the same pass from the lines as written, the
+/// [`ProcessResults`] that [`ProcessResults::from_file`] reads back from
+/// it (rmp #264: reading the file again took 13 % of a small suite's wall
+/// time, and 20-33 % of record-heavy night runs, rmp #258 FINDING F7).
+///
+/// # Errors
+///
+/// The file cannot be written, or a task run's line is malformed.
+pub fn write_collecting(
+    dir: &Path,
+    run: &PerfRunData,
+    header: &Value,
+    end: &Value,
+) -> Result<(PathBuf, ProcessResults), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     let path = dir.join("results.jsonl");
     let f = std::fs::File::create(&path).map_err(|e| format!("create {}: {e}", path.display()))?;
     let mut w = std::io::BufWriter::new(f);
-    let mut line = |v: &Value| -> Result<(), String> {
-        serde_json::to_writer(&mut w, v).map_err(|e| format!("write {}: {e}", path.display()))?;
-        w.write_all(b"\n")
-            .map_err(|e| format!("write {}: {e}", path.display()))
+    let err = |e: &dyn std::fmt::Display| format!("write {}: {e}", path.display());
+    let line = |w: &mut std::io::BufWriter<std::fs::File>, v: &Value| -> Result<(), String> {
+        serde_json::to_writer(&mut *w, v).map_err(|e| err(&e))?;
+        w.write_all(b"\n").map_err(|e| err(&e))
     };
-    line(header)?;
+    let mut out = ProcessResults::default();
+    let mut rest = Vec::new();
+    let mut take = |out: &mut ProcessResults, v: &Value| -> Result<(), String> {
+        out.take_line(v)?;
+        // The lines `history::diagnosis` reads.
+        if matches!(
+            v.get("type").and_then(Value::as_str),
+            Some("cache" | "cache_sweep" | "attribution")
+        ) {
+            rest.push(v.clone());
+        }
+        Ok(())
+    };
+    line(&mut w, header)?;
+    take(&mut out, header)?;
+    let keys = reason_keys(header);
     // One run at a time from the spool (rmp #124 FINDING): the records of
     // a long run do not fit in memory.
     let mut archive = run.points().archive_records();
+    let mut l = Line::new(Some(&keys));
     for r in archive.by_ref() {
-        let mut v = stats_json(&r.stats);
-        v["type"] = json!("task_stat");
-        line(&v)?;
+        // The sample from the statistics: `Sample::from_json_in` reads the
+        // line written here to the same sample (tested).
+        out.samples.push(Sample::from_stats(&r.stats));
+        l.b.clear();
+        l.stats(&r.stats, Some("task_stat"));
+        l.b.push(b'\n');
+        w.write_all(&l.b).map_err(|e| err(&e))?;
     }
     archive.finish()?;
     let hist = run.points().latency_archive();
     for (name, l) in &hist {
-        line(&histogram_json(name, "service", &l.service))?;
+        line(&mut w, &histogram_json(name, "service", &l.service))?;
         if !l.response.is_empty() {
-            line(&histogram_json(name, "response", &l.response))?;
+            line(&mut w, &histogram_json(name, "response", &l.response))?;
         }
     }
     for r in run.reports() {
-        line(&r)?;
+        line(&mut w, &r)?;
+        take(&mut out, &r)?;
     }
     for (key, value) in run.checks() {
-        line(&json!({ "type": "check", "key": key, "value": value }))?;
+        let c = json!({ "type": "check", "key": key, "value": value });
+        line(&mut w, &c)?;
+        take(&mut out, &c)?;
     }
-    line(end)?;
-    drop(line);
-    w.flush()
-        .map_err(|e| format!("write {}: {e}", path.display()))?;
-    Ok(path)
+    line(&mut w, end)?;
+    take(&mut out, end)?;
+    w.flush().map_err(|e| err(&e))?;
+    out.diagnosis = crate::history::diagnosis(&rest);
+    Ok((path, out))
 }
 
 /// Reads a results file into its JSON lines.
