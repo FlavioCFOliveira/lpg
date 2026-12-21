@@ -1,4 +1,4 @@
-# mod-alloc 1.1.0, vendored with three patches
+# mod-alloc 1.1.0, vendored with four patches
 
 * **Source:** crates.io `mod-alloc` 1.1.0 (Apache-2.0, Copyright James
   Gober; `LICENSE` kept unchanged), repository
@@ -36,6 +36,21 @@
   at once otherwise. The batching is the Linux kernel's per-CPU counter
   (`lib/percpu_counter.c`, `percpu_counter_add_batch`; studied, GPL-2.0,
   nothing copied).
+* **Patch 4** (`src/lib.rs`: `set_aside`, `aside`, `ThreadState::aside`,
+  `ReentryGuard::aside`, `Stripe::aside_alloc_count` and
+  `aside_total_bytes`, `record_alloc_as`, `record_realloc_as`, and the
+  fields `aside_alloc_count` and `aside_total_bytes` of `AllocStats`;
+  rmp #246): a thread can count its allocation events aside. While it
+  does, its allocations and reallocations add to the aside count and
+  bytes instead of the main ones; live bytes, live blocks and peaks count
+  every block as before, so blocks allocated in one mode and freed in the
+  other never make the live counters drift (unlike patch 2, which stops
+  all counting). lpg-bench counts its framework work (probes, hooks,
+  statistics, spool, task set-up and tear-down) aside, so that a window
+  holds only the allocations of the code it measures, and reports the
+  framework's allocations inside the window as their own figure. Cost:
+  one thread-local read on the path that already reads the thread's
+  stripe.
 * **Why vendored:** lpg-bench forbids `unsafe`, so it cannot define its own
   `GlobalAlloc`; no later release of `mod-alloc` exists (crates.io index,
   2026-12-14). Wired through `[patch.crates-io]` in lpg-bench's

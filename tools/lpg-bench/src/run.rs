@@ -86,6 +86,7 @@ pub struct PerfRunData {
     /// The state of the database, read, algorithm and cache tasks (rmp
     /// #119, #120, #192, #193).
     ext: crate::ext::RunExt,
+    framework_runs: Mutex<crate::probes::FrameworkRuns>,
     /// The relative planted cost and its task (`planted.cost=N%`).
     planted_share: Option<(String, f64)>,
 }
@@ -191,6 +192,20 @@ impl PerfRunData {
         } else {
             Err("perf.counters is off".to_owned())
         };
+        // Thread creations (rmp #248): opened, like the hardware counters,
+        // before any other thread exists, so that every later thread is
+        // followed. Off by default: each thread the process creates then
+        // inherits one event per CPU, which made a thread's creation and
+        // join take 53 µs instead of 32 µs (rmp #248 TEST), a cost charged
+        // to lpg's own figures.
+        let spawns = if config
+            .get("probe.spawns", false)
+            .map_err(|e| e.to_string())?
+        {
+            crate::probes::spawn::Spawns::open()
+        } else {
+            Err("probe.spawns is off".to_owned())
+        };
         let threads = config
             .get("probe.threads", false)
             .map_err(|e| e.to_string())?;
@@ -207,7 +222,7 @@ impl PerfRunData {
             .enable_time()
             .build()
             .map_err(|e| format!("start the tokio runtime: {e}"))?;
-        let probes = Probes::new(hw, opts.work_dir.clone(), threads);
+        let probes = Probes::new(hw, spawns, opts.work_dir.clone(), threads);
         let environment =
             Environment::collect(&crate::env::RealHost, &config, opts.work_dir.as_deref());
         let calibration = Calibration::measure(&probes);
@@ -232,6 +247,7 @@ impl PerfRunData {
             live_workers: AtomicU64::new(0),
             started_workers: AtomicU64::new(0),
             ext: crate::ext::RunExt::default(),
+            framework_runs: Mutex::new(crate::probes::FrameworkRuns::default()),
             planted_share,
         })
     }
@@ -357,6 +373,13 @@ impl PerfRunData {
     #[must_use]
     pub fn metrics_sink(&self) -> Arc<dyn lpg::obs::MetricsSink> {
         self.probes.metrics()
+    }
+
+    /// The framework work of every recorded run (rmp #272).
+    pub fn framework_runs(&self) -> MutexGuard<'_, crate::probes::FrameworkRuns> {
+        self.framework_runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The probes.

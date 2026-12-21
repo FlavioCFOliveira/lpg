@@ -735,8 +735,11 @@ fn algorithm_record_states_phases_memory_io_and_cache_use() {
         "of elapsed: projection ",
         "outside both (bind, plan, result rows, API)",
         "memory and I/O per run: peak RSS ",
-        "MiB (VmHWM of each run, mean)",
+        "MiB above the run's start, from ",
+        "MiB at the start (VmHWM and VmRSS of each run, mean)",
         "heap: ",
+        "above the run's start, from ",
+        "framework allocations inside the window ",
         "lpg storage: ",
         "process: rchar ",
         "read_bytes ",
@@ -911,4 +914,42 @@ fn timed_out_children_count_as_measured() {
         .and_then(|x| x.parse().ok())
         .unwrap();
     assert!(pct > 90.0, "{line}");
+}
+
+/// rmp #247: a run whose phase histograms hold several samples is split by
+/// the samples' sums, also after its deltas are aggregated: the shares
+/// equal the sum ratios.
+#[test]
+fn phase_shares_come_from_histogram_sums_with_several_samples() {
+    use lpg_bench::attrib::{hist_sum, phase_split};
+    use lpg_bench::probes::Resources;
+    use lpg_bench::probes::metrics::{HistDelta, MetricDelta};
+    let run = |proj: &[u64], comp: &[u64]| {
+        let mut r = Resources::default();
+        for (name, v) in [
+            ("algorithm.projection.duration", proj),
+            ("algorithm.compute.duration", comp),
+        ] {
+            let mut h = HistDelta::default();
+            for x in v {
+                h.record(*x);
+            }
+            r.metrics.insert(name.to_owned(), MetricDelta::Histogram(h));
+        }
+        r
+    };
+    let mut agg = run(&[10_000_000, 30_000_000, 20_000_000], &[100_000_000; 4]);
+    agg.add(&run(&[40_000_000], &[150_000_000, 50_000_000]));
+    let (p, pn) = hist_sum(&agg.metrics, "algorithm.projection.duration")
+        .unwrap()
+        .unwrap();
+    let (c, cn) = hist_sum(&agg.metrics, "algorithm.compute.duration")
+        .unwrap()
+        .unwrap();
+    assert_eq!((p, pn, c, cn), (100_000_000, 4, 600_000_000, 6));
+    let elapsed = 1_000_000_000.0;
+    let s = phase_split(elapsed, p as f64, c as f64);
+    assert_eq!(s.projection_share, Some(0.1));
+    let t = s.text(2);
+    assert!(t.contains("projection 10.0 %, compute 60.0 %"), "{t}");
 }

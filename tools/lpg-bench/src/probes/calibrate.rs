@@ -39,8 +39,11 @@ pub struct Calibration {
     /// Median elapsed time of an empty interval with every probe, ns: the
     /// probe cost a task's elapsed time contains.
     pub empty_interval_ns: u64,
-    /// Median cost of a whole start-and-end probe pair, ns (time between
-    /// tasks, outside their elapsed time).
+    /// Median cost of a whole start-and-end probe pair alone, ns. It is
+    /// not the framework time between runs: that holds hooks, statistics,
+    /// spool and the tasks' set-up and tear-down too, and is measured per
+    /// run instead (rmp #272; the report header's "framework between
+    /// runs" line).
     pub probe_pair_ns: u64,
     /// Median residual of an empty interval: user + system CPU, µs.
     pub residual_cpu_us: i64,
@@ -214,7 +217,8 @@ impl Calibration {
             let w0 = mono_ns();
             let s = probes.start();
             let t0 = s.t0;
-            let (t1, r) = probes.end(s);
+            let e = probes.end(s);
+            let (t1, r) = (e.t1, e.resources);
             whole.push(mono_ns() - w0);
             empty.push(t1 - t0);
             if let Ok(c) = &r.cpu {
@@ -310,7 +314,6 @@ impl Calibration {
              timer pair: {} ns; timer resolution: {} ns\n\
              getrusage: {} ns; /proc/self/status: {} ns; /proc/self/io: {} ns\n\
              allocation + free (64 B, counting allocator): {} ns\n\
-             probe pair (start + end, between tasks): {} ns\n\
              empty interval (inside every elapsed time): {} ns; tasks shorter than {} ns are \
              flagged to be batched as {{ X > : N\n\
              residual per interval: CPU {} µs, {} allocations ({} B), rchar {} B, syscr {}\n\
@@ -321,7 +324,6 @@ impl Calibration {
             self.status_ns,
             self.io_ns,
             self.alloc_pair_ns,
-            self.probe_pair_ns,
             self.empty_interval_ns,
             BATCH_FACTOR * self.empty_interval_ns,
             self.residual_cpu_us,

@@ -12,13 +12,26 @@
 //! not kept by the crate, so it is reported unavailable; the bytes freed
 //! are exact: bytes allocated minus the change of live bytes.
 //!
-//! The crate is vendored with three patches (`vendor/mod-alloc/VENDORED.md`)
+//! The crate is vendored with four patches (`vendor/mod-alloc/VENDORED.md`)
 //! and built optimised (rmp #122 DECISION): its probe allocation survives
-//! optimisation, counting can be turned off, and live bytes are counted
+//! optimisation, counting can be turned off, live bytes are counted
 //! per thread stripe, published to the shared totals once per
 //! `mod_alloc::PEAK_BATCH_BYTES` (rmp #217): peaks are exact with one
 //! allocating thread and low by less than one batch per thread allocating
-//! at once otherwise. The calibration measures
+//! at once otherwise; and a thread can count its allocations aside
+//! (rmp #246).
+//!
+//! **Framework allocations** (rmp #246). The executor counts its own work
+//! aside on its threads ([`framework`]): the probes, the hooks, the
+//! statistics and spool, and the tasks' set-up and tear-down; only the
+//! task logic counts in the main counters ([`measured`]). A window's
+//! `count` and `bytes` are therefore the allocations of the measured code
+//! (lpg, the task logic, and every thread they run), and the framework's
+//! allocations inside the window are their own figure (`framework_count`,
+//! `framework_bytes`), never subtracted from anything. Live bytes and
+//! peaks count every block of the process, the framework's included.
+//!
+//! The calibration measures
 //! the counting overhead per allocation with it ([`pair_ns`]), and the
 //! property `alloc.count=false` times a run without counting ([`stop_counting`]):
 //! every allocation figure of such a run is unavailable, with the reason.
@@ -34,6 +47,35 @@ pub const WINDOWS: usize = 8;
 /// lifetime peak, so it is not opened and its peak is unavailable.
 static OPEN_WINDOWS: AtomicUsize = AtomicUsize::new(0);
 
+/// Restores the calling thread's previous counting mode when dropped
+/// ([`framework`], [`measured`]).
+#[must_use = "the mode holds until the scope is dropped"]
+pub struct Scope {
+    prev: bool,
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        mod_alloc::set_aside(self.prev);
+    }
+}
+
+/// Counts the calling thread's allocations as the framework's until the
+/// scope ends (module documentation, Framework allocations).
+pub fn framework() -> Scope {
+    Scope {
+        prev: mod_alloc::set_aside(true),
+    }
+}
+
+/// Counts the calling thread's allocations as the measured code's until
+/// the scope ends: the task logic inside a [`framework`] scope.
+pub fn measured() -> Scope {
+    Scope {
+        prev: mod_alloc::set_aside(false),
+    }
+}
+
 /// The allocator state at the start of an interval.
 pub struct AllocStart {
     snap: AllocStats,
@@ -44,14 +86,23 @@ pub struct AllocStart {
 /// The heap use of an interval.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AllocDelta {
-    /// Allocation events: `alloc`, `alloc_zeroed` and `realloc`.
+    /// Allocation events of the measured code: `alloc`, `alloc_zeroed`
+    /// and `realloc` (module documentation, Framework allocations).
     pub count: u64,
-    /// Bytes allocated (a `realloc` counts its growth).
+    /// Bytes the measured code allocated (a `realloc` counts its growth).
     pub bytes: u64,
-    /// Bytes freed: `bytes` minus the change of live bytes.
+    /// Allocation events of the framework inside the interval.
+    pub framework_count: u64,
+    /// Bytes the framework allocated inside the interval.
+    pub framework_bytes: u64,
+    /// Bytes freed in the interval by any code: `bytes` +
+    /// `framework_bytes` minus the change of live bytes.
     pub freed_bytes: u64,
-    /// Peak live bytes of the process in the interval; 0 when the window
-    /// was unavailable (see `peak_available`).
+    /// Live bytes of the process at the start of the interval (rmp #275).
+    pub start_bytes: u64,
+    /// Peak live bytes of the process in the interval (absolute: it
+    /// includes `start_bytes`); 0 when the window was unavailable (see
+    /// `peak_available`).
     pub peak_bytes: u64,
     /// Whether `peak_bytes` was measured.
     pub peak_available: bool,
@@ -65,10 +116,22 @@ impl AllocDelta {
     pub fn add(&mut self, o: &AllocDelta) {
         self.count += o.count;
         self.bytes += o.bytes;
+        self.framework_count += o.framework_count;
+        self.framework_bytes += o.framework_bytes;
         self.freed_bytes += o.freed_bytes;
+        self.start_bytes += o.start_bytes;
         self.peak_bytes += o.peak_bytes;
         self.peak_available &= o.peak_available;
         self.live_blocks += o.live_blocks;
+    }
+
+    /// The peak above the live bytes at the start (rmp #275): what the
+    /// interval added to the process's heap at its highest, measured as
+    /// the window's peak minus its start level (both read by the
+    /// allocator; summed over aggregated runs like the peak itself).
+    #[must_use]
+    pub fn peak_above_start(&self) -> u64 {
+        self.peak_bytes.saturating_sub(self.start_bytes)
     }
 }
 
@@ -184,16 +247,20 @@ pub fn end(s: AllocStart) -> Result<AllocDelta, String> {
     };
     let now = crate::ALLOCATOR.snapshot();
     let bytes = now.total_bytes.wrapping_sub(s.snap.total_bytes);
+    let framework_bytes = now.aside_total_bytes.wrapping_sub(s.snap.aside_total_bytes);
     #[allow(clippy::cast_possible_wrap)]
     let live_change = now.current_bytes as i64 - s.snap.current_bytes as i64;
     #[allow(clippy::cast_possible_wrap)]
     let live_blocks = now.live_count as i64 - s.snap.live_count as i64;
     #[allow(clippy::cast_sign_loss, clippy::cast_possible_wrap)]
-    let freed_bytes = (bytes as i64 - live_change).max(0) as u64;
+    let freed_bytes = (bytes.wrapping_add(framework_bytes) as i64 - live_change).max(0) as u64;
     Ok(AllocDelta {
         count: now.alloc_count.wrapping_sub(s.snap.alloc_count),
         bytes,
+        framework_count: now.aside_alloc_count.wrapping_sub(s.snap.aside_alloc_count),
+        framework_bytes,
         freed_bytes,
+        start_bytes: s.snap.current_bytes,
         peak_bytes,
         peak_available,
         live_blocks,

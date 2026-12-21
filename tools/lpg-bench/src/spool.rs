@@ -40,11 +40,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::ext::{Extras, Residency, RunExtras};
 use crate::probes::alloc::AllocDelta;
 use crate::probes::hw::{HwDelta, HwValue};
-use crate::probes::metrics::MetricDelta;
+use crate::probes::metrics::{HistDelta, MetricDelta};
 use crate::probes::procfs::{Io, Memory};
 use crate::probes::rusage::Rusage;
 use crate::probes::storage::{KindCounts, StorageCounts};
-use crate::probes::{Measure, Resources};
+use crate::probes::{FrameworkWork, Measure, Resources};
 use crate::stats::{CountsByTime, Label, Outcome, TaskStats, Welford};
 
 /// Bytes buffered before a write to the spool file.
@@ -547,39 +547,45 @@ fn enc_resources(w: &mut W, x: &Resources) {
         metrics,
         hw,
         threads,
+        spawns,
+        framework,
     } = x;
-    w.measure(cpu, |w, c| {
-        let Rusage {
-            user_us,
-            sys_us,
-            minflt,
-            majflt,
-            nvcsw,
-            nivcsw,
-        } = c;
-        for v in [*user_us, *sys_us, *minflt, *majflt, *nvcsw, *nivcsw] {
-            w.i64(v);
-        }
-    });
+    w.measure(cpu, enc_rusage);
     w.measure(alloc, |w, a| {
         let AllocDelta {
             count,
             bytes,
+            framework_count,
+            framework_bytes,
             freed_bytes,
+            start_bytes,
             peak_bytes,
             peak_available,
             live_blocks,
         } = a;
-        for v in [*count, *bytes, *freed_bytes, *peak_bytes] {
+        for v in [
+            *count,
+            *bytes,
+            *framework_count,
+            *framework_bytes,
+            *freed_bytes,
+            *start_bytes,
+            *peak_bytes,
+        ] {
             w.u64(v);
         }
         w.bool(*peak_available);
         w.i64(*live_blocks);
     });
     w.measure(memory, |w, m| {
-        let Memory { rss_kib, hwm_kib } = m;
+        let Memory {
+            rss_kib,
+            hwm_kib,
+            start_rss_kib,
+        } = m;
         w.u64(*rss_kib);
         w.u64(*hwm_kib);
+        w.u64(*start_rss_kib);
     });
     w.measure(io, |w, i| {
         let Io {
@@ -623,15 +629,19 @@ fn enc_resources(w: &mut W, x: &Resources) {
                 w.u8(1);
                 w.u64(*v);
             }
-            MetricDelta::Histogram {
-                count,
-                p50,
-                p99,
-                max,
-            } => {
+            MetricDelta::Histogram(h) => {
+                let HistDelta {
+                    count,
+                    sum,
+                    buckets,
+                } = h;
                 w.u8(2);
-                for v in [*count, *p50, *p99, *max] {
-                    w.u64(v);
+                w.u64(*count);
+                w.u64(*sum);
+                w.usize(buckets.len());
+                for (v, n) in buckets {
+                    w.u64(*v);
+                    w.u64(*n);
                 }
             }
         }
@@ -655,24 +665,56 @@ fn enc_resources(w: &mut W, x: &Resources) {
         w.u64(*u);
         w.u64(*s);
     }
+    w.measure(spawns, |w, v| w.u64(*v));
+    w.measure(framework, |w, f| {
+        let FrameworkWork {
+            sections,
+            runs,
+            elapsed_ns,
+            cpu,
+        } = f;
+        w.u64(*sections);
+        w.u64(*runs);
+        w.u64(*elapsed_ns);
+        enc_rusage(w, cpu);
+    });
+}
+
+fn enc_rusage(w: &mut W, c: &Rusage) {
+    let Rusage {
+        user_us,
+        sys_us,
+        minflt,
+        majflt,
+        nvcsw,
+        nivcsw,
+    } = c;
+    for v in [*user_us, *sys_us, *minflt, *majflt, *nvcsw, *nivcsw] {
+        w.i64(v);
+    }
+}
+
+fn dec_rusage(r: &mut R<'_>) -> Result<Rusage, String> {
+    Ok(Rusage {
+        user_us: r.i64()?,
+        sys_us: r.i64()?,
+        minflt: r.i64()?,
+        majflt: r.i64()?,
+        nvcsw: r.i64()?,
+        nivcsw: r.i64()?,
+    })
 }
 
 fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
-    let cpu = r.measure(|r| {
-        Ok(Rusage {
-            user_us: r.i64()?,
-            sys_us: r.i64()?,
-            minflt: r.i64()?,
-            majflt: r.i64()?,
-            nvcsw: r.i64()?,
-            nivcsw: r.i64()?,
-        })
-    })?;
+    let cpu = r.measure(dec_rusage)?;
     let alloc = r.measure(|r| {
         Ok(AllocDelta {
             count: r.u64()?,
             bytes: r.u64()?,
+            framework_count: r.u64()?,
+            framework_bytes: r.u64()?,
             freed_bytes: r.u64()?,
+            start_bytes: r.u64()?,
             peak_bytes: r.u64()?,
             peak_available: r.bool()?,
             live_blocks: r.i64()?,
@@ -682,6 +724,7 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
         Ok(Memory {
             rss_kib: r.u64()?,
             hwm_kib: r.u64()?,
+            start_rss_kib: r.u64()?,
         })
     })?;
     let io = r.measure(|r| {
@@ -717,12 +760,20 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
         let m = match r.u8()? {
             0 => MetricDelta::Counter(r.u64()?),
             1 => MetricDelta::Gauge(r.u64()?),
-            2 => MetricDelta::Histogram {
-                count: r.u64()?,
-                p50: r.u64()?,
-                p99: r.u64()?,
-                max: r.u64()?,
-            },
+            2 => {
+                let count = r.u64()?;
+                let sum = r.u64()?;
+                let n = r.usize()?;
+                let mut buckets = Vec::with_capacity(n);
+                for _ in 0..n {
+                    buckets.push((r.u64()?, r.u64()?));
+                }
+                MetricDelta::Histogram(HistDelta {
+                    count,
+                    sum,
+                    buckets,
+                })
+            }
             b => return Err(format!("a run record has the metric tag {b}")),
         };
         metrics.insert(k, m);
@@ -742,6 +793,15 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
     for _ in 0..r.usize()? {
         threads.push((r.str()?, r.u64()?, r.u64()?));
     }
+    let spawns = r.measure(R::u64)?;
+    let framework = r.measure(|r| {
+        Ok(FrameworkWork {
+            sections: r.u64()?,
+            runs: r.u64()?,
+            elapsed_ns: r.u64()?,
+            cpu: dec_rusage(r)?,
+        })
+    })?;
     Ok(Resources {
         cpu,
         alloc,
@@ -752,6 +812,8 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
         metrics,
         hw,
         threads,
+        spawns,
+        framework,
     })
 }
 
@@ -838,12 +900,11 @@ mod tests {
         metrics.insert("memory.used".to_owned(), MetricDelta::Gauge(9));
         metrics.insert(
             "transaction.commit_latency".to_owned(),
-            MetricDelta::Histogram {
+            MetricDelta::Histogram(HistDelta {
                 count: 3,
-                p50: 4,
-                p99: 5,
-                max: 6,
-            },
+                sum: u64::MAX,
+                buckets: vec![(4, 1), (1 << 40, 2)],
+            }),
         );
         let mut kinds = [KindCounts::default(); 5];
         kinds[2].read_bytes = 8192;
@@ -886,7 +947,10 @@ mod tests {
                 alloc: Ok(AllocDelta {
                     count: 1,
                     bytes: 2,
+                    framework_count: 7,
+                    framework_bytes: 8,
                     freed_bytes: 3,
+                    start_bytes: 9,
                     peak_bytes: 4,
                     peak_available: true,
                     live_blocks: -2,
@@ -905,6 +969,20 @@ mod tests {
                 metrics,
                 hw: Ok(HwDelta { values }),
                 threads: vec![("lpg-cleaner".to_owned(), 1, 2)],
+                spawns: Ok(12),
+                framework: Ok(FrameworkWork {
+                    sections: 4,
+                    runs: 2,
+                    elapsed_ns: 5,
+                    cpu: Rusage {
+                        user_us: 6,
+                        sys_us: -7,
+                        minflt: 8,
+                        majflt: 9,
+                        nvcsw: 10,
+                        nivcsw: 11,
+                    },
+                }),
             },
             shared: true,
             needs_batching: false,

@@ -52,7 +52,22 @@ impl Rusage {
 ///
 /// The system call's error.
 pub fn read() -> Result<Rusage, String> {
-    let u = getrusage(UsageWho::RUSAGE_SELF).map_err(|e| format!("getrusage: {e}"))?;
+    of(UsageWho::RUSAGE_SELF)
+}
+
+/// Reads `getrusage(RUSAGE_THREAD)`: the calling thread's own CPU, faults
+/// and context switches (`getrusage(2)`, Linux 2.6.26), for the framework
+/// sections of the executor (rmp #272).
+///
+/// # Errors
+///
+/// The system call's error.
+pub fn read_thread() -> Result<Rusage, String> {
+    of(UsageWho::RUSAGE_THREAD)
+}
+
+fn of(who: UsageWho) -> Result<Rusage, String> {
+    let u = getrusage(who).map_err(|e| format!("getrusage: {e}"))?;
     let us = |t: nix::sys::time::TimeVal| t.tv_sec() * 1_000_000 + t.tv_usec();
     Ok(Rusage {
         user_us: us(u.user_time()),

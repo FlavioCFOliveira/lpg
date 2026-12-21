@@ -393,6 +393,8 @@ pub fn read_checks_section(run: &PerfRunData) -> Option<(String, serde_json::Val
 /// Records `value` under `name` for the running task (module
 /// documentation); a name recorded twice in one run adds up.
 pub fn record(ctx: &TaskCtx<'_>, name: &str, value: f64) {
+    // Framework bookkeeping inside the task's logic (rmp #246).
+    let _fw = crate::probes::alloc::framework();
     let mut p = lock(&ctx.run.ext().pending);
     *p.entry(ctx.thread.to_owned())
         .or_default()
@@ -403,6 +405,8 @@ pub fn record(ctx: &TaskCtx<'_>, name: &str, value: f64) {
 
 /// Records the text `value` under `name` for the running task.
 pub fn record_text(ctx: &TaskCtx<'_>, name: &str, value: &str) {
+    // Framework bookkeeping inside the task's logic (rmp #246).
+    let _fw = crate::probes::alloc::framework();
     let mut p = lock(&ctx.run.ext().pending);
     p.entry(ctx.thread.to_owned())
         .or_default()

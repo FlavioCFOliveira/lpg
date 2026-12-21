@@ -36,6 +36,18 @@ pub struct Memory {
     /// Peak resident set size: of the interval from a probe interval
     /// ([`peak_close`]), else of the process.
     pub hwm_kib: u64,
+    /// Resident set size at the start of the interval (rmp #275); equal
+    /// to `rss_kib` for a single reading.
+    pub start_rss_kib: u64,
+}
+
+impl Memory {
+    /// The peak above the resident set size at the start (rmp #275):
+    /// `hwm_kib - start_rss_kib`, both read from `/proc/self/status`.
+    #[must_use]
+    pub fn peak_above_start_kib(&self) -> u64 {
+        self.hwm_kib.saturating_sub(self.start_rss_kib)
+    }
 }
 
 /// Parses `/proc/self/status`.
@@ -53,9 +65,11 @@ pub fn parse_status(text: &str) -> Result<Memory, String> {
         v.parse()
             .map_err(|e| format!("/proc/self/status {name} {v:?}: {e}"))
     };
+    let rss_kib = field("VmRSS:")?;
     Ok(Memory {
-        rss_kib: field("VmRSS:")?,
+        rss_kib,
         hwm_kib: field("VmHWM:")?,
+        start_rss_kib: rss_kib,
     })
 }
 
@@ -82,6 +96,14 @@ pub fn memory() -> Result<Memory, String> {
 /// resident set (`task_mmu.c` `task_mem` comment), so a rise and fall
 /// between an interval's read of `VmHWM` and its reset, a few microseconds,
 /// would be lost.
+///
+/// **Skipped reset** (rmp #265). The kernel prints `VmHWM` as the larger of
+/// its mark and the current resident set (`task_mmu.c` `task_mem`). When
+/// the two readings are equal at an interval's open, the mark is at most
+/// the current resident set, so every later reading is the high-water mark
+/// from that instant on, exactly as after a reset: the interval skips the
+/// write to `clear_refs`, and the open intervals need no raise, since the
+/// mark is not lowered.
 static PEAKS: std::sync::Mutex<Vec<Option<u64>>> = std::sync::Mutex::new(Vec::new());
 
 /// Whether `VmHWM` can be reset, or why not: probed once.
@@ -102,44 +124,48 @@ pub fn peak_per_interval() -> Result<(), String> {
     RESET.get_or_init(reset_hwm).clone()
 }
 
-/// An open interval of [`peak_open`].
+/// An open interval of [`peak_open`]: its slot (when `VmHWM` is per
+/// interval) and the resident set size at its open, KiB.
 #[derive(Debug)]
-pub struct PeakWindow(Option<usize>);
+pub struct PeakWindow(Option<usize>, Option<u64>);
 
 /// Opens a peak interval: raises the open intervals' peaks to `VmHWM`,
-/// then resets it. Without the reset ([`peak_per_interval`]) the interval
-/// reports the process's `VmHWM`.
+/// then resets it, unless `VmHWM` equals `VmRSS` (module documentation of
+/// [`PEAKS`], Skipped reset). Without the reset ([`peak_per_interval`])
+/// the interval reports the process's `VmHWM`.
 #[must_use]
 pub fn peak_open() -> PeakWindow {
     if peak_per_interval().is_err() {
-        return PeakWindow(None);
+        return PeakWindow(None, memory().ok().map(|m| m.rss_kib));
     }
     let mut w = PEAKS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Ok(m) = memory() else {
-        return PeakWindow(None);
+        return PeakWindow(None, None);
     };
-    for p in w.iter_mut().flatten() {
-        *p = (*p).max(m.hwm_kib);
-    }
-    if reset_hwm().is_err() {
-        return PeakWindow(None);
+    if m.hwm_kib > m.rss_kib {
+        for p in w.iter_mut().flatten() {
+            *p = (*p).max(m.hwm_kib);
+        }
+        if reset_hwm().is_err() {
+            return PeakWindow(None, Some(m.rss_kib));
+        }
     }
     let slot = w.iter().position(Option::is_none).unwrap_or_else(|| {
         w.push(None);
         w.len() - 1
     });
     w[slot] = Some(0);
-    PeakWindow(Some(slot))
+    PeakWindow(Some(slot), Some(m.rss_kib))
 }
 
-/// Closes a peak interval: `VmRSS` now and the interval's peak (`VmHWM`
-/// for an interval opened without the reset).
+/// Closes a peak interval: `VmRSS` now, the interval's peak (`VmHWM`
+/// for an interval opened without the reset) and `VmRSS` at its open.
 ///
 /// # Errors
 ///
-/// `/proc/self/status` cannot be read or parsed.
+/// `/proc/self/status` cannot be read or parsed, now or at the open.
 pub fn peak_close(p: PeakWindow) -> Result<Memory, String> {
     let mut w = PEAKS
         .lock()
@@ -147,9 +173,12 @@ pub fn peak_close(p: PeakWindow) -> Result<Memory, String> {
     let m = memory();
     let raised = p.0.and_then(|slot| w.get_mut(slot).and_then(Option::take));
     let m = m?;
+    let start_rss_kib =
+        p.1.ok_or("/proc/self/status could not be read at the interval's start")?;
     Ok(Memory {
         rss_kib: m.rss_kib,
         hwm_kib: raised.map_or(m.hwm_kib, |r| r.max(m.hwm_kib)),
+        start_rss_kib,
     })
 }
 

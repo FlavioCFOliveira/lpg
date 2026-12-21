@@ -515,6 +515,10 @@ fn real_main() -> Result<(), (u8, String)> {
                 Ok(()) => json!("open"),
                 Err(e) => json!({ "unavailable": e }),
             },
+            "thread_creations": match run.probes().spawns_status() {
+                Ok(()) => json!("open"),
+                Err(e) => json!({ "unavailable": e }),
+            },
             "profiled": std::env::var(PROFILED).ok(),
         })
     };
@@ -525,7 +529,8 @@ fn real_main() -> Result<(), (u8, String)> {
     let run = bench.run_data();
     match result {
         Ok(records) => {
-            let end = json!({ "type": "end", "outcome": "completed", "records": records });
+            let end = json!({ "type": "end", "outcome": "completed", "records": records,
+                "framework_between_runs": run.framework_runs().json() });
             let path = lpg_bench::results::write(&dir, run, &header, &end).map_err(fail)?;
             println!("results: {}", path.display());
             append_run_history(&root, &path).map_err(fail)

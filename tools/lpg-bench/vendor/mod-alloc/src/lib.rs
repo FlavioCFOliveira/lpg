@@ -171,6 +171,26 @@ pub fn counting() -> bool {
     COUNTING.load(Ordering::Relaxed)
 }
 
+/// Counts the allocation events of the calling thread aside, or back in
+/// the main counters (lpg-bench patch 4, not in mod-alloc 1.1.0), and
+/// returns the previous setting. While a thread counts aside, its
+/// allocations and reallocations add to `aside_alloc_count` and
+/// `aside_total_bytes` of [`AllocStats`] instead of `alloc_count` and
+/// `total_bytes`; live bytes, live blocks and every peak count them as
+/// usual, so a block allocated aside and freed in the main counting (or
+/// the reverse) never makes the live counters drift. lpg-bench counts its
+/// own framework work aside, so that a measurement window holds only the
+/// allocations of the code it measures, and the framework's are reported
+/// as their own figure.
+pub fn set_aside(on: bool) -> bool {
+    STATE.try_with(|s| s.aside.replace(on)).unwrap_or(false)
+}
+
+/// Whether the calling thread counts aside ([`set_aside`]).
+pub fn aside() -> bool {
+    STATE.try_with(|s| s.aside.get()).unwrap_or(false)
+}
+
 // Next stripe to hand out to a thread on its first tracked event.
 static NEXT_STRIPE: AtomicUsize = AtomicUsize::new(0);
 
@@ -189,6 +209,8 @@ struct ThreadState {
     probing: Cell<bool>,
     // The `ModAlloc` that served the probe allocation, if any.
     probe_hit: Cell<*const ModAlloc>,
+    // lpg-bench patch 4: this thread's allocation events count aside.
+    aside: Cell<bool>,
 }
 
 thread_local! {
@@ -198,6 +220,7 @@ thread_local! {
             stripe: Cell::new(usize::MAX),
             probing: Cell::new(false),
             probe_hit: Cell::new(ptr::null()),
+            aside: Cell::new(false),
         }
     };
 }
@@ -209,6 +232,8 @@ thread_local! {
 // the thread's counter stripe.
 struct ReentryGuard {
     stripe: usize,
+    // lpg-bench patch 4: the thread counts aside ([`set_aside`]).
+    aside: bool,
 }
 
 impl ReentryGuard {
@@ -231,7 +256,10 @@ impl ReentryGuard {
                     stripe = NEXT_STRIPE.fetch_add(1, Ordering::Relaxed) % STRIPES;
                     s.stripe.set(stripe);
                 }
-                Some(ReentryGuard { stripe })
+                Some(ReentryGuard {
+                    stripe,
+                    aside: s.aside.get(),
+                })
             })
             .ok()
             .flatten()
@@ -328,6 +356,9 @@ pub(crate) fn installed_handle() -> Option<&'static ModAlloc> {
 struct Stripe {
     alloc_count: AtomicU64,
     total_bytes: AtomicU64,
+    // lpg-bench patch 4: events of threads counting aside.
+    aside_alloc_count: AtomicU64,
+    aside_total_bytes: AtomicU64,
     // Live bytes and blocks added since the last publication (signed).
     bytes: AtomicI64,
     blocks: AtomicI64,
@@ -343,6 +374,8 @@ impl Stripe {
     const NEW: Stripe = Stripe {
         alloc_count: AtomicU64::new(0),
         total_bytes: AtomicU64::new(0),
+        aside_alloc_count: AtomicU64::new(0),
+        aside_total_bytes: AtomicU64::new(0),
         bytes: AtomicI64::new(0),
         blocks: AtomicI64::new(0),
         max_bytes: AtomicI64::new(0),
@@ -520,9 +553,15 @@ impl ModAlloc {
         self.flush();
         let mut alloc_count: u64 = 0;
         let mut total_bytes: u64 = 0;
+        let mut aside_alloc_count: u64 = 0;
+        let mut aside_total_bytes: u64 = 0;
         for s in &self.stripes {
             alloc_count = alloc_count.wrapping_add(s.alloc_count.load(Ordering::Relaxed));
             total_bytes = total_bytes.wrapping_add(s.total_bytes.load(Ordering::Relaxed));
+            aside_alloc_count =
+                aside_alloc_count.wrapping_add(s.aside_alloc_count.load(Ordering::Relaxed));
+            aside_total_bytes =
+                aside_total_bytes.wrapping_add(s.aside_total_bytes.load(Ordering::Relaxed));
         }
         let (current_bytes, live_count) = self.live_now();
         AllocStats {
@@ -540,6 +579,8 @@ impl ModAlloc {
                 .peak_live_count
                 .load(Ordering::Relaxed)
                 .max(live_count),
+            aside_alloc_count,
+            aside_total_bytes,
         }
     }
 
@@ -574,6 +615,8 @@ impl ModAlloc {
         for s in &self.stripes {
             s.alloc_count.store(0, Ordering::Relaxed);
             s.total_bytes.store(0, Ordering::Relaxed);
+            s.aside_alloc_count.store(0, Ordering::Relaxed);
+            s.aside_total_bytes.store(0, Ordering::Relaxed);
         }
         self.flush();
         let (current, live) = self.live_now();
@@ -687,11 +730,24 @@ impl ModAlloc {
         }
     }
 
+    // Main counting; the allocator calls the `_as` form (patch 4).
+    #[cfg(test)]
     #[inline]
     fn record_alloc(&self, stripe: usize, size: u64) {
+        self.record_alloc_as(stripe, size, false);
+    }
+
+    // lpg-bench patch 4: `aside` adds the event to the aside counters.
+    #[inline]
+    fn record_alloc_as(&self, stripe: usize, size: u64, aside: bool) {
         let s = &self.stripes[stripe % STRIPES];
-        s.alloc_count.fetch_add(1, Ordering::Relaxed);
-        s.total_bytes.fetch_add(size, Ordering::Relaxed);
+        if aside {
+            s.aside_alloc_count.fetch_add(1, Ordering::Relaxed);
+            s.aside_total_bytes.fetch_add(size, Ordering::Relaxed);
+        } else {
+            s.alloc_count.fetch_add(1, Ordering::Relaxed);
+            s.total_bytes.fetch_add(size, Ordering::Relaxed);
+        }
         // `size` comes from a `Layout`, so it is at most `isize::MAX`.
         self.note(s, size as i64, 1);
     }
@@ -702,13 +758,25 @@ impl ModAlloc {
         self.note(s, (size as i64).wrapping_neg(), -1);
     }
 
+    // Main counting; the allocator calls the `_as` form (patch 4).
+    #[cfg(test)]
     #[inline]
     fn record_realloc(&self, stripe: usize, old_size: u64, new_size: u64) {
+        self.record_realloc_as(stripe, old_size, new_size, false);
+    }
+
+    // lpg-bench patch 4: `aside` adds the event to the aside counters.
+    #[inline]
+    fn record_realloc_as(&self, stripe: usize, old_size: u64, new_size: u64, aside: bool) {
         let s = &self.stripes[stripe % STRIPES];
-        s.alloc_count.fetch_add(1, Ordering::Relaxed);
+        let (count, total) = if aside {
+            (&s.aside_alloc_count, &s.aside_total_bytes)
+        } else {
+            (&s.alloc_count, &s.total_bytes)
+        };
+        count.fetch_add(1, Ordering::Relaxed);
         if new_size > old_size {
-            s.total_bytes
-                .fetch_add(new_size - old_size, Ordering::Relaxed);
+            total.fetch_add(new_size - old_size, Ordering::Relaxed);
         }
         if new_size != old_size {
             self.note(s, (new_size as i64).wrapping_sub(old_size as i64), 0);
@@ -936,7 +1004,7 @@ unsafe impl GlobalAlloc for ModAlloc {
         if !ptr.is_null() && COUNTING.load(Ordering::Relaxed) {
             if let Some(g) = ReentryGuard::enter(self) {
                 let size = layout.size() as u64;
-                self.record_alloc(g.stripe, size);
+                self.record_alloc_as(g.stripe, size, g.aside);
                 #[cfg(feature = "backtraces")]
                 if self.records_sites() {
                     backtrace::record_event(size);
@@ -955,7 +1023,7 @@ unsafe impl GlobalAlloc for ModAlloc {
         if !ptr.is_null() && COUNTING.load(Ordering::Relaxed) {
             if let Some(g) = ReentryGuard::enter(self) {
                 let size = layout.size() as u64;
-                self.record_alloc(g.stripe, size);
+                self.record_alloc_as(g.stripe, size, g.aside);
                 #[cfg(feature = "backtraces")]
                 if self.records_sites() {
                     backtrace::record_event(size);
@@ -989,7 +1057,7 @@ unsafe impl GlobalAlloc for ModAlloc {
         let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
         if !new_ptr.is_null() && COUNTING.load(Ordering::Relaxed) {
             if let Some(g) = ReentryGuard::enter(self) {
-                self.record_realloc(g.stripe, layout.size() as u64, new_size as u64);
+                self.record_realloc_as(g.stripe, layout.size() as u64, new_size as u64, g.aside);
                 // Per dhat semantics: realloc records as one event
                 // attributed to `new_size` (including shrinks).
                 #[cfg(feature = "backtraces")]
@@ -1048,6 +1116,11 @@ pub struct AllocStats {
     /// observed, over the same period as `peak_bytes`. Mirrors
     /// `dhat::HeapStats::max_blocks`.
     pub peak_live_count: u64,
+    /// Allocation events of threads counting aside ([`set_aside`];
+    /// lpg-bench patch 4), not in `alloc_count`.
+    pub aside_alloc_count: u64,
+    /// Bytes allocated by threads counting aside, not in `total_bytes`.
+    pub aside_total_bytes: u64,
 }
 
 /// Scoped profiler that captures a delta between start and stop.
@@ -1151,6 +1224,12 @@ impl Profiler {
             peak_bytes: peak_bytes.max(now.current_bytes),
             live_count: now.live_count.saturating_sub(self.baseline.live_count),
             peak_live_count: peak_live_count.max(now.live_count),
+            aside_alloc_count: now
+                .aside_alloc_count
+                .saturating_sub(self.baseline.aside_alloc_count),
+            aside_total_bytes: now
+                .aside_total_bytes
+                .saturating_sub(self.baseline.aside_total_bytes),
         }
     }
 }
@@ -1171,6 +1250,8 @@ pub(crate) fn zero_stats() -> AllocStats {
         current_bytes: 0,
         live_count: 0,
         peak_live_count: 0,
+        aside_alloc_count: 0,
+        aside_total_bytes: 0,
     }
 }
 
@@ -1467,6 +1548,41 @@ mod tests {
         drop(outer);
         let after = ReentryGuard::enter(ptr::null());
         assert!(after.is_some(), "entry must be allowed after outer drops");
+    }
+
+    // lpg-bench patch 4: events counted aside reach the aside counters
+    // only, and live bytes and peaks count every block.
+    #[test]
+    fn aside_events_reach_the_aside_counters_only() {
+        let a = ModAlloc::new();
+        let w = a.open_window().unwrap();
+        a.record_alloc_as(0, 100, false);
+        a.record_alloc_as(0, 1000, true);
+        a.record_realloc_as(0, 1000, 1500, true);
+        a.record_realloc_as(0, 100, 50, false);
+        let s = a.snapshot();
+        assert_eq!((s.alloc_count, s.total_bytes), (2, 100));
+        assert_eq!((s.aside_alloc_count, s.aside_total_bytes), (2, 1500));
+        assert_eq!((s.current_bytes, s.live_count), (1550, 2));
+        assert_eq!(a.window_peaks(w), (1600, 2));
+        a.record_dealloc(0, 1500);
+        a.record_dealloc(0, 50);
+        let s = a.snapshot();
+        assert_eq!((s.current_bytes, s.live_count), (0, 0));
+        a.close_window(w);
+        a.reset();
+        let s = a.snapshot();
+        assert_eq!((s.aside_alloc_count, s.aside_total_bytes), (0, 0));
+    }
+
+    #[test]
+    fn set_aside_is_per_thread_and_returns_the_previous_setting() {
+        assert!(!aside());
+        assert!(!set_aside(true));
+        assert!(aside());
+        std::thread::spawn(|| assert!(!aside())).join().unwrap();
+        assert!(set_aside(false));
+        assert!(!aside());
     }
 
     #[test]

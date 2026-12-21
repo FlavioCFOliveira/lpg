@@ -348,10 +348,34 @@ fn columns(
             cell: Box::new(|_| Err(FREES_UNAVAILABLE.to_owned())),
         },
         Col {
-            header: "avgPeak[B]".into(),
+            // The framework's allocations inside the window (rmp #246):
+            // none for a task run, its children's set-up, tear-down,
+            // hooks, probes and statistics for a sequence.
+            header: "fwkAlloc[B]".into(),
+            io: false,
+            cell: Box::new(|s| {
+                s.resources
+                    .alloc
+                    .clone()
+                    .map(|a| a.framework_bytes.to_string())
+            }),
+        },
+        Col {
+            // rmp #275: the live heap at the start, and the peak above it.
+            header: "avgHeapStart[B]".into(),
+            io: false,
+            cell: Box::new(|s| {
+                s.resources
+                    .alloc
+                    .clone()
+                    .map(|a| avg(a.start_bytes, s.num_runs).to_string())
+            }),
+        },
+        Col {
+            header: "avgPeakUp[B]".into(),
             io: false,
             cell: Box::new(|s| match &s.resources.alloc {
-                Ok(a) if a.peak_available => Ok(avg(a.peak_bytes, s.num_runs).to_string()),
+                Ok(a) if a.peak_available => Ok(avg(a.peak_above_start(), s.num_runs).to_string()),
                 Ok(_) => Err(PEAK_UNAVAILABLE.to_owned()),
                 Err(e) => Err(e.clone()),
             }),
@@ -367,13 +391,48 @@ fn columns(
             }),
         },
         Col {
-            header: "avgHWM[KiB]".into(),
+            header: "avgRSSStart[KiB]".into(),
             io: false,
             cell: Box::new(|s| {
                 s.resources
                     .memory
                     .clone()
-                    .map(|m| avg(m.hwm_kib, s.num_runs).to_string())
+                    .map(|m| avg(m.start_rss_kib, s.num_runs).to_string())
+            }),
+        },
+        Col {
+            header: "avgHWMUp[KiB]".into(),
+            io: false,
+            cell: Box::new(|s| {
+                crate::probes::procfs::peak_per_interval()
+                    .map_err(|e| format!("VmHWM is the process's peak, not the run's: {e}"))?;
+                s.resources
+                    .memory
+                    .clone()
+                    .map(|m| avg(m.peak_above_start_kib(), s.num_runs).to_string())
+            }),
+        },
+        Col {
+            // rmp #272: the framework's own sections inside the window.
+            header: "fwk[ms]".into(),
+            io: false,
+            #[allow(clippy::cast_precision_loss)]
+            cell: Box::new(|s| {
+                s.resources
+                    .framework
+                    .clone()
+                    .map(|f| format!("{:.3}", f.elapsed_ns as f64 / 1e6))
+            }),
+        },
+        Col {
+            header: "fwkCPU[ms]".into(),
+            io: false,
+            #[allow(clippy::cast_precision_loss)]
+            cell: Box::new(|s| {
+                s.resources
+                    .framework
+                    .clone()
+                    .map(|f| format!("{:.3}", (f.cpu.user_us + f.cpu.sys_us) as f64 / 1e3))
             }),
         },
         Col {
@@ -640,6 +699,8 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
     ));
     out.push_str(&c.alloc_overhead_text());
     out.push('\n');
+    out.push_str(&run.framework_runs().text());
+    out.push('\n');
     if r.reported == 0 {
         out.push_str("No Matching Entries Were Found!\n");
         return out;
@@ -687,6 +748,14 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
          100 empty probe intervals, batch as { X > : N; allocProbe>1% = the counting allocator \
          added more than 1 % to the elapsed time (allocProbe column; alloc.count=false times \
          without it); multiplexed = hardware counters not on the PMU the whole time; failed N = runs that failed, were refused or timed out\n",
+    );
+    out.push_str(
+        "columns: alloc[B] and allocs[#] count the measured code only; fwkAlloc[B] = bytes the \
+         framework allocated inside the window (rmp #246); avgHeapStart[B] = live heap at the \
+         run's start, avgPeakUp[B] = the run's heap peak above it (rmp #275; the peak counts \
+         every live block of the process); avgRSSStart[KiB] and avgHWMUp[KiB] = the same for \
+         the resident set (VmRSS, VmHWM); fwk[ms] and fwkCPU[ms] = the framework's sections \
+         inside the window, summed over threads (rmp #272); none is subtracted from another\n",
     );
     out.push_str(
         "durability: lpg has no mode that turns fsync off, so no durability setting exists\n",

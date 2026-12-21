@@ -38,12 +38,22 @@ pub fn resources_json(r: &Resources) -> Value {
         })),
         "alloc": measure(&r.alloc, |a| json!({
             "count": a.count, "bytes": a.bytes, "freed_bytes": a.freed_bytes,
+            "framework_count": a.framework_count, "framework_bytes": a.framework_bytes,
             "frees": { "unavailable": crate::probes::alloc::FREES_UNAVAILABLE },
+            "start_bytes": a.start_bytes,
             "peak_bytes": if a.peak_available { json!(a.peak_bytes) }
+                else { json!({ "unavailable": crate::probes::alloc::PEAK_UNAVAILABLE }) },
+            "peak_above_start_bytes": if a.peak_available { json!(a.peak_above_start()) }
                 else { json!({ "unavailable": crate::probes::alloc::PEAK_UNAVAILABLE }) },
             "live_blocks": a.live_blocks,
         })),
-        "memory": measure(&r.memory, |m| json!({ "rss_kib": m.rss_kib, "hwm_kib": m.hwm_kib })),
+        "memory": measure(&r.memory, |m| json!({
+            "rss_kib": m.rss_kib, "hwm_kib": m.hwm_kib, "start_rss_kib": m.start_rss_kib,
+            "hwm_above_start_kib": match crate::probes::procfs::peak_per_interval() {
+                Ok(()) => json!(m.peak_above_start_kib()),
+                Err(e) => json!({ "unavailable": format!("VmHWM is the process's peak: {e}") }),
+            },
+        })),
         "io": measure(&r.io, |i| json!({
             "rchar": i.rchar, "wchar": i.wchar, "syscr": i.syscr, "syscw": i.syscw,
             "read_bytes": i.read_bytes, "write_bytes": i.write_bytes,
@@ -63,8 +73,10 @@ pub fn resources_json(r: &Resources) -> Value {
         "metrics": r.metrics.iter().map(|(k, v)| (k.clone(), match v {
             crate::probes::metrics::MetricDelta::Counter(c) => json!({ "counter": c }),
             crate::probes::metrics::MetricDelta::Gauge(g) => json!({ "gauge": g }),
-            crate::probes::metrics::MetricDelta::Histogram { count, p50, p99, max } =>
-                json!({ "count": count, "p50": p50, "p99": p99, "max": max }),
+            crate::probes::metrics::MetricDelta::Histogram(h) => json!({
+                "count": h.count, "sum": h.sum, "p50": h.value_at_quantile(0.5),
+                "p99": h.value_at_quantile(0.99), "max": h.max(),
+            }),
         })).collect::<serde_json::Map<String, Value>>(),
         "hw": measure(&r.hw, |h| {
             let m: serde_json::Map<String, Value> = crate::probes::hw::EVENTS
@@ -76,6 +88,12 @@ pub fn resources_json(r: &Resources) -> Value {
                 .collect();
             Value::Object(m)
         }),
+        "threads_created": measure(&r.spawns, |v| json!(v)),
+        "framework": measure(&r.framework, |f| json!({
+            "sections": f.sections, "runs": f.runs, "elapsed_ns": f.elapsed_ns,
+            "user_us": f.cpu.user_us, "sys_us": f.cpu.sys_us, "minflt": f.cpu.minflt,
+            "nvcsw": f.cpu.nvcsw, "nivcsw": f.cpu.nivcsw,
+        })),
         "threads": r.threads.iter().map(|(n, u, s)| json!({ "name": n, "utime_ticks": u, "stime_ticks": s })).collect::<Vec<_>>(),
     })
 }

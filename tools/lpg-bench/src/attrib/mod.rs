@@ -605,23 +605,36 @@ pub fn io_wait_unavailable() -> String {
 pub fn memory_io_text(s: &TaskStats, io_wait: &str) -> String {
     let runs = s.num_runs.max(1) as f64;
     let mut parts = Vec::new();
-    parts.push(match &s.resources.memory {
-        Ok(m) => format!(
-            "peak RSS {:.1} MiB (VmHWM of each run, mean)",
-            m.hwm_kib as f64 / runs / 1024.0
-        ),
-        Err(e) => format!("peak RSS n/a ({e})"),
-    });
+    parts.push(
+        match (
+            &s.resources.memory,
+            crate::probes::procfs::peak_per_interval(),
+        ) {
+            (Ok(m), Ok(())) => format!(
+                "peak RSS {:.1} MiB above the run's start, from {:.1} MiB at the start (VmHWM and \
+             VmRSS of each run, mean)",
+                m.peak_above_start_kib() as f64 / runs / 1024.0,
+                m.start_rss_kib as f64 / runs / 1024.0
+            ),
+            (Ok(_), Err(e)) => format!("peak RSS n/a (VmHWM is the process's peak: {e})"),
+            (Err(e), _) => format!("peak RSS n/a ({e})"),
+        },
+    );
     parts.push(match &s.resources.alloc {
         Ok(a) => format!(
-            "heap: {:.0} B allocated in {:.0} allocations, peak {}",
+            "heap: {:.0} B allocated in {:.0} allocations, peak {} above the run's start, from \
+             {:.0} B live at the start; framework allocations inside the window {:.0} B in \
+             {:.0} allocations (rmp #246, not in the figures before)",
             a.bytes as f64 / runs,
             a.count as f64 / runs,
             if a.peak_available {
-                format!("{:.0} B", a.peak_bytes as f64 / runs)
+                format!("{:.0} B", a.peak_above_start() as f64 / runs)
             } else {
                 "n/a (no window)".to_owned()
-            }
+            },
+            a.start_bytes as f64 / runs,
+            a.framework_bytes as f64 / runs,
+            a.framework_count as f64 / runs,
         ),
         Err(e) => format!("heap n/a ({e})"),
     });
@@ -715,14 +728,37 @@ pub fn spill_reread(s: &TaskStats) -> Option<String> {
     ))
 }
 
-fn hist_value(m: &BTreeMap<String, MetricDelta>, name: &str) -> Result<Option<u64>, String> {
+/// The exact sum and the count of a histogram metric's samples in a run
+/// (rmp #247: the delta keeps the sum, so runs with several samples, such
+/// as the `*Rounds` sequences, are split too).
+///
+/// # Errors
+///
+/// The metric is not a histogram.
+pub fn hist_sum(
+    m: &BTreeMap<String, MetricDelta>,
+    name: &str,
+) -> Result<Option<(u64, u64)>, String> {
     match m.get(name) {
         None => Ok(None),
-        Some(MetricDelta::Histogram { count: 1, p50, .. }) => Ok(Some(*p50)),
-        Some(MetricDelta::Histogram { count, .. }) => Err(format!(
-            "{count} samples of {name} in one run: the metric delta keeps no sum"
-        )),
+        Some(MetricDelta::Histogram(h)) => Ok(Some((h.sum, h.count))),
         Some(_) => Err(format!("{name} is not a histogram")),
+    }
+}
+
+/// Threads the process created per run (rmp #248), or why unavailable.
+#[allow(clippy::cast_precision_loss)]
+fn threads_created_text(s: &TaskStats) -> String {
+    match &s.resources.spawns {
+        Ok(n) => {
+            let per = *n as f64 / s.num_runs.max(1) as f64;
+            if s.shared {
+                format!("{per:.1} (process-wide: shared with concurrent tasks)")
+            } else {
+                format!("{per:.1}")
+            }
+        }
+        Err(e) => format!("n/a ({e})"),
     }
 }
 
@@ -804,7 +840,9 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
     let mut scale_round: BTreeMap<(String, usize), Welford> = BTreeMap::new();
     let mut peak_by_round: BTreeMap<(String, usize), (u64, u64)> = BTreeMap::new();
     let mut phase_err: BTreeMap<String, String> = BTreeMap::new();
-    let mut alg_phase: BTreeMap<String, [u64; 4]> = BTreeMap::new();
+    // Per name: Σ and samples of the projection duration, projection peak,
+    // compute duration and compute peak metrics.
+    let mut alg_phase: BTreeMap<String, [(u64, u64); 4]> = BTreeMap::new();
     let mut recs = run.points().records();
     // The serial sequence run open at each (thread, depth): its panel, end.
     // Records come in start order, a parent before its children.
@@ -894,7 +932,7 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
                 && a.peak_available
             {
                 let e = peak_by_round.entry((s.name.clone(), r)).or_default();
-                e.0 += a.peak_bytes;
+                e.0 += a.peak_above_start();
                 e.1 += 1;
             }
         }
@@ -907,8 +945,12 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
             "algorithm.compute.peak_bytes",
         ];
         for (j, n) in names.iter().enumerate() {
-            match hist_value(m, n) {
-                Ok(Some(v)) => alg_phase.entry(s.name.clone()).or_default()[j] += v,
+            match hist_sum(m, n) {
+                Ok(Some((v, c))) => {
+                    let e = &mut alg_phase.entry(s.name.clone()).or_default()[j];
+                    e.0 = e.0.saturating_add(v);
+                    e.1 += c;
+                }
                 Ok(None) => {}
                 Err(e) => {
                     phase_err.entry(s.name.clone()).or_insert(e);
@@ -958,7 +1000,7 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
             ));
         }
         // A phase task's own figures (above) already split it: the metric
-        // line would only repeat that its deltas keep no sum.
+        // line would only repeat its split.
         let own_split = f.contains_key("phase.projection_ns");
         if let Some(e) = phase_err.get(&p.name)
             && !own_split
@@ -968,17 +1010,27 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
             ));
         } else if !own_split && let Some(v) = alg_phase.get(&p.name) {
             #[allow(clippy::cast_precision_loss)]
-            let split = phase_split(s.elapsed_ns as f64, v[0] as f64, v[2] as f64);
+            let split = phase_split(s.elapsed_ns as f64, v[0].0 as f64, v[2].0 as f64);
             p.projection_share = split.projection_share;
             #[allow(clippy::cast_precision_loss)]
+            let mean = |(sum, n): (u64, u64)| {
+                if n == 0 {
+                    "n/a (no sample)".to_owned()
+                } else {
+                    format!("{:.0} B", sum as f64 / n as f64)
+                }
+            };
+            #[allow(clippy::cast_precision_loss)]
             p.phases.push(format!(
-                "algorithm projection {:.3} ms per run (peak {:.0} B per run), compute {:.3} ms \
-                 per run (peak {:.0} B per run) (metrics algorithm.projection.* and \
-                 algorithm.compute.*); {}",
-                per_run(v[0] as f64) / 1e6,
-                per_run(v[1] as f64),
-                per_run(v[2] as f64) / 1e6,
-                per_run(v[3] as f64),
+                "algorithm projection {:.3} ms per run ({} samples; peak {} per sample), \
+                 compute {:.3} ms per run ({} samples; peak {} per sample) (sums of the \
+                 metrics algorithm.projection.* and algorithm.compute.*); {}",
+                per_run(v[0].0 as f64) / 1e6,
+                v[0].1,
+                mean(v[1]),
+                per_run(v[2].0 as f64) / 1e6,
+                v[2].1,
+                mean(v[3]),
                 split.text(runs),
             ));
         }
@@ -1249,7 +1301,7 @@ fn sweep_points(key: &str, value: &str, stats: &[TaskStats]) -> Result<Vec<Sweep
                     if let Ok(a) = &s.resources.alloc
                         && a.peak_available
                     {
-                        peak += a.peak_bytes;
+                        peak += a.peak_above_start();
                         peaks += 1;
                     }
                 }
@@ -1467,11 +1519,12 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
             }
             let _ = writeln!(
                 out,
-                "    elapsed per run {}; records {}; cores used {}; off-CPU share {} (voluntary \
-                 context switches {}){}",
+                "    elapsed per run {}; records {}; cores used {}; threads created per run {}; \
+                 off-CPU share {} (voluntary context switches {}){}",
                 welford_text(&s.elapsed),
                 s.records,
                 unavailable(cores),
+                threads_created_text(s),
                 unavailable(off),
                 vcsw.map_or_else(|| "n/a".into(), |v| v.to_string()),
                 if s.shared {
@@ -1627,6 +1680,14 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
             j.insert("n".into(), json!(s.elapsed.n));
             j.insert("records".into(), json!(s.records));
             j.insert("cores_used".into(), json!(cores));
+            j.insert(
+                "threads_created_per_run".into(),
+                match &s.resources.spawns {
+                    #[allow(clippy::cast_precision_loss)]
+                    Ok(n) => json!(*n as f64 / s.num_runs.max(1) as f64),
+                    Err(e) => json!({ "unavailable": e }),
+                },
+            );
             j.insert("off_cpu_share".into(), json!(off));
             j.insert("vcsw".into(), json!(vcsw));
             j.insert("per_record".into(), Value::Object(prj));
@@ -1667,9 +1728,13 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
                 && s.records > 0
             {
                 lines.push(format!(
-                    "{:.0} B allocated per record ({:.2} allocations per record; {})",
+                    "{:.0} B allocated per record ({:.2} allocations per record; framework \
+                     allocations inside the window, not counted there: {:.0} B, {:.2} per \
+                     record; {})",
                     a.bytes as f64 / s.records as f64,
                     a.count as f64 / s.records as f64,
+                    a.framework_bytes as f64 / s.records as f64,
+                    a.framework_count as f64 / s.records as f64,
                     match run.calibration().alloc_overhead_of(a.count, s.shared) {
                         Ok(ns) => format!(
                             "the counting allocator adds about {:.0} ns per record",

@@ -61,7 +61,8 @@ pub enum Metric {
     HeapBytes,
     /// Allocation count (reallocations included).
     Allocations,
-    /// Peak live heap bytes.
+    /// Peak live heap bytes above the live bytes at the run's start
+    /// (rmp #275).
     HeapPeak,
     /// `/proc/self/io` `read_bytes`.
     ReadBytes,
@@ -303,7 +304,12 @@ impl Sample {
         );
         metrics.insert(Metric::HeapBytes, number(&r, &["alloc", "bytes"]));
         metrics.insert(Metric::Allocations, number(&r, &["alloc", "count"]));
-        metrics.insert(Metric::HeapPeak, number(&r, &["alloc", "peak_bytes"]));
+        // The peak above the run's start (rmp #275): the absolute peak
+        // holds whatever the process kept live before the run.
+        metrics.insert(
+            Metric::HeapPeak,
+            number(&r, &["alloc", "peak_above_start_bytes"]),
+        );
         metrics.insert(Metric::ReadBytes, number(&r, &["io", "read_bytes"]));
         metrics.insert(Metric::WriteBytes, number(&r, &["io", "write_bytes"]));
         metrics.insert(Metric::StorageOps, storage_sum(&r, &["reads", "writes"]));

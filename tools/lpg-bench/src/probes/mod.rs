@@ -6,13 +6,21 @@
 //! unavailable with that reason (Reporting honesty, rule 3).
 //!
 //! **Order.** Probe reads sit outside the measured interval where the
-//! source allows. At the start: thread CPU (optional), `/proc/self/status`,
-//! lpg metrics, `Storage` counters, hardware counters, `getrusage`,
-//! `/proc/self/io`, the allocator window, then the clock. At the end the
-//! reverse. What remains inside — the two clock reads, the allocator
-//! window, and the parts of the `getrusage` and `/proc/self/io` reads that
-//! fall between their own sampling points — is the residual overhead the
-//! calibration measures on an empty interval ([`calibrate`]).
+//! source allows. At the start: per-thread CPU by name (optional),
+//! `/proc/self/status`, lpg metrics, `Storage` counters, hardware
+//! counters, thread creations, `/proc/self/io`, the calling thread's
+//! `getrusage`, the process's `getrusage`, the allocator window, then the
+//! clock. At the end the reverse. `/proc/self/io` is read outside the two
+//! process `getrusage` readings, so that its reads add no CPU to the
+//! interval (rmp #272; rmp #259 FINDING FD5). What remains inside — the
+//! two clock reads, the allocator window, the parts of the `getrusage`
+//! reads that fall between their own sampling points, and the bytes the
+//! start read of `/proc/self/io` adds to `rchar` after sampling it — is
+//! the residual overhead the calibration measures on an empty interval
+//! ([`calibrate`]).
+//!
+//! **Framework allocations** are counted aside on the executor's threads
+//! ([`alloc::framework`]); the probes themselves run in that mode.
 
 pub mod alloc;
 pub mod calibrate;
@@ -20,6 +28,7 @@ pub mod hw;
 pub mod metrics;
 pub mod procfs;
 pub mod rusage;
+pub mod spawn;
 pub mod storage;
 
 use std::collections::BTreeMap;
@@ -28,9 +37,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use self::alloc::{AllocDelta, AllocStart};
 use self::hw::{HwCounters, HwDelta, HwValue};
-use self::metrics::{MetricDelta, MetricsAggregator, MetricsSnapshot};
+use self::metrics::{MetricDelta, MetricsAggregator, MetricsStart};
 use self::procfs::{Io, Memory, ThreadCpu};
 use self::rusage::Rusage;
+use self::spawn::{SpawnCount, Spawns};
 use self::storage::{StorageCounters, StorageCounts};
 
 /// A figure, or the exact reason its source cannot give it.
@@ -71,7 +81,54 @@ pub struct Resources {
     /// CPU ticks per thread name (user, system); empty unless
     /// `probe.threads` is on.
     pub threads: Vec<(String, u64, u64)>,
+    /// Threads the process created ([`spawn`]; rmp #248).
+    pub spawns: Measure<u64>,
+    /// The framework's own work inside the interval, on the threads that
+    /// ran it: the sections of its child runs outside their own windows
+    /// (rmp #272). Zero sections for a task run.
+    pub framework: Measure<FrameworkWork>,
 }
+
+/// The framework's work in measured sections (rmp #272): the part of each
+/// child run outside its own window (set-up and tear-down, hooks, probes,
+/// statistics and spool), timed by the clock and the running thread's
+/// `getrusage(RUSAGE_THREAD)` at both ends of each section. Never
+/// subtracted from any figure; reported beside them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameworkWork {
+    /// Sections measured (two per child run: before and after its window).
+    pub sections: u64,
+    /// Child runs they belong to.
+    pub runs: u64,
+    /// Elapsed time, ns, summed over the sections (over threads too).
+    pub elapsed_ns: u64,
+    /// The sections' thread CPU, faults and context switches.
+    pub cpu: Rusage,
+}
+
+impl FrameworkWork {
+    /// Adds `o`.
+    pub fn add(&mut self, o: &FrameworkWork) {
+        self.sections += o.sections;
+        self.runs += o.runs;
+        self.elapsed_ns += o.elapsed_ns;
+        self.cpu.add(&o.cpu);
+    }
+
+    /// `self - before`.
+    #[must_use]
+    pub fn since(&self, before: &FrameworkWork) -> FrameworkWork {
+        FrameworkWork {
+            sections: self.sections - before.sections,
+            runs: self.runs - before.runs,
+            elapsed_ns: self.elapsed_ns - before.elapsed_ns,
+            cpu: self.cpu.since(&before.cpu),
+        }
+    }
+}
+
+/// Why a run's space is not measured (rmp #265).
+pub const SPACE_NOT_MEASURED: &str = "the work directory is walked at the end of sequence runs and of tasks at depth 0 or 1 only      (rmp #265: a walk at every run end took 11-15 % of the probe time)";
 
 impl Default for Resources {
     fn default() -> Resources {
@@ -88,6 +145,8 @@ impl Default for Resources {
             metrics: BTreeMap::new(),
             hw: none(),
             threads: Vec::new(),
+            spawns: none(),
+            framework: none(),
         }
     }
 }
@@ -110,6 +169,7 @@ impl Resources {
         add_measure(&mut self.memory, &o.memory, |a, b| {
             a.rss_kib += b.rss_kib;
             a.hwm_kib += b.hwm_kib;
+            a.start_rss_kib += b.start_rss_kib;
         });
         add_measure(&mut self.io, &o.io, Io::add);
         add_measure(&mut self.storage, &o.storage, StorageCounts::add);
@@ -132,6 +192,8 @@ impl Resources {
                 None => self.threads.push((n.clone(), *u, *s)),
             }
         }
+        add_measure(&mut self.spawns, &o.spawns, |a, b| *a += b);
+        add_measure(&mut self.framework, &o.framework, FrameworkWork::add);
     }
 }
 
@@ -149,6 +211,7 @@ pub struct Probes {
     storage: Arc<StorageCounters>,
     metrics: Arc<MetricsAggregator>,
     hw: Mutex<Measure<HwCounters>>,
+    spawns: Measure<Spawns>,
     work_dir: Option<PathBuf>,
     threads: bool,
 }
@@ -156,9 +219,13 @@ pub struct Probes {
 /// The probe readings at the start of an interval.
 pub struct Start {
     threads: Option<Measure<Vec<ThreadCpu>>>,
-    metrics: MetricsSnapshot,
+    metrics: MetricsStart,
     storage: StorageCounts,
     hw: Measure<[HwValue; 5]>,
+    spawns: Option<SpawnCount>,
+    /// The calling thread's `getrusage` before the process's: the end of
+    /// the framework section before the window (rmp #272).
+    pub thread_cpu: Measure<Rusage>,
     cpu: Measure<Rusage>,
     io: Measure<Io>,
     alloc: AllocStart,
@@ -168,14 +235,21 @@ pub struct Start {
 }
 
 impl Probes {
-    /// The probes. `hw` is the result of opening the hardware counters
-    /// (done before any thread is created), or why they are not open.
+    /// The probes. `hw` and `spawns` are the results of opening the
+    /// hardware counters and the thread-creation event (both done before
+    /// any thread is created), or why they are not open.
     #[must_use]
-    pub fn new(hw: Measure<HwCounters>, work_dir: Option<PathBuf>, threads: bool) -> Probes {
+    pub fn new(
+        hw: Measure<HwCounters>,
+        spawns: Measure<Spawns>,
+        work_dir: Option<PathBuf>,
+        threads: bool,
+    ) -> Probes {
         Probes {
             storage: Arc::new(StorageCounters::default()),
             metrics: Arc::new(MetricsAggregator::default()),
             hw: Mutex::new(hw),
+            spawns,
             work_dir,
             threads,
         }
@@ -215,16 +289,24 @@ impl Probes {
         }
     }
 
+    /// Whether thread creations are counted, or why not.
+    pub fn spawns_status(&self) -> Measure<()> {
+        self.spawns.as_ref().map(|_| ()).map_err(Clone::clone)
+    }
+
     /// Opens an interval (module documentation, Order).
     #[must_use]
     pub fn start(&self) -> Start {
+        let _fw = alloc::framework();
         let threads = self.threads.then(procfs::threads);
         let peak = procfs::peak_open();
-        let metrics = self.metrics.snapshot(true);
+        let metrics = self.metrics.start();
         let storage = self.storage.snapshot();
         let hw = self.read_hw();
-        let cpu = rusage::read();
+        let spawns = self.spawns.as_ref().ok().map(Spawns::read);
         let io = procfs::io();
+        let thread_cpu = rusage::read_thread();
+        let cpu = rusage::read();
         let alloc = alloc::start();
         let t0 = mono_ns();
         Start {
@@ -232,6 +314,8 @@ impl Probes {
             metrics,
             storage,
             hw,
+            spawns,
+            thread_cpu,
             cpu,
             io,
             alloc,
@@ -240,33 +324,42 @@ impl Probes {
         }
     }
 
-    /// Closes an interval: the end time (`CLOCK_MONOTONIC`, ns) and the
-    /// resources.
+    /// Closes an interval, with the work directory's space: the end time
+    /// (`CLOCK_MONOTONIC`, ns) and the resources.
     #[must_use]
-    pub fn end(&self, s: Start) -> (u64, Resources) {
-        self.end_with(s, || {})
+    pub fn end(&self, s: Start) -> End {
+        self.end_with(s, || {}, true)
     }
 
     /// [`Probes::end`], running `before_metrics` after every other probe
-    /// is read and before the metrics snapshot: outside the elapsed time,
+    /// is read and before the metrics are: outside the elapsed time,
     /// the CPU, allocation, I/O and storage figures. The executor publishes
-    /// the buffer pool's counters there (rmp #192).
+    /// the buffer pool's counters there (rmp #192). The work directory is
+    /// walked only when `space` ([`SPACE_NOT_MEASURED`]).
     #[must_use]
-    pub fn end_with(&self, s: Start, before_metrics: impl FnOnce()) -> (u64, Resources) {
+    pub fn end_with(&self, s: Start, before_metrics: impl FnOnce(), space: bool) -> End {
         let t1 = mono_ns();
         let alloc = alloc::end(s.alloc);
-        let io = procfs::io();
+        let _fw = alloc::framework();
         let cpu = rusage::read();
+        let thread_cpu = rusage::read_thread();
+        let io = procfs::io();
+        let spawns = match (&self.spawns, s.spawns) {
+            (Ok(sp), Some(b)) => spawn::delta(b, sp.read()),
+            (Err(e), _) => Err(e.clone()),
+            (Ok(_), None) => Err("thread creations were not read at the start".to_owned()),
+        };
         let hw = self.read_hw();
         let storage = self.storage.snapshot();
         before_metrics();
-        let metrics = self.metrics.snapshot(true);
+        let metrics = s.metrics.end();
         let memory = procfs::peak_close(s.peak);
         let threads = match (s.threads, self.threads.then(procfs::threads)) {
             (Some(Ok(b)), Some(Ok(a))) => procfs::thread_delta(&b, &a),
             _ => Vec::new(),
         };
         let space = match &self.work_dir {
+            Some(_) if !space => Err(SPACE_NOT_MEASURED.to_owned()),
             Some(d) => storage::space(d).map_err(|e| format!("size of {}: {e}", d.display())),
             None => Err("no work directory (LPG_BENCH_WORK_DIR) in this run".to_owned()),
         };
@@ -277,10 +370,106 @@ impl Probes {
             io: diff(&s.io, io, |a, b| a.since(b)),
             storage: Ok(storage.since(&s.storage)),
             space,
-            metrics: metrics.since(&s.metrics),
+            metrics,
             hw: diff(&s.hw, hw, |a, b| hw::delta(b, a)),
             threads,
+            spawns,
+            framework: Ok(FrameworkWork::default()),
         };
-        (t1, res)
+        End {
+            t1,
+            resources: res,
+            thread_cpu,
+        }
+    }
+}
+
+/// The readings at the end of an interval.
+pub struct End {
+    /// `CLOCK_MONOTONIC` at the end, ns.
+    pub t1: u64,
+    /// The resources of the interval.
+    pub resources: Resources,
+    /// The calling thread's `getrusage` after the process's: the start of
+    /// the framework section after the window (rmp #272).
+    pub thread_cpu: Measure<Rusage>,
+}
+
+/// The framework work of every recorded run, one value per run (rmp #272):
+/// the time and thread CPU of the run's two sections outside its window.
+/// The gap between two consecutive runs on a thread is the second section
+/// of the first plus the first section of the second, so the median per
+/// run is the median gap a reader computes from the records
+/// (`mono_end_ns` to the next `mono_start_ns`).
+#[derive(Debug, Clone)]
+pub struct FrameworkRuns {
+    elapsed_ns: hdrhistogram::Histogram<u64>,
+    cpu_us: hdrhistogram::Histogram<u64>,
+}
+
+impl Default for FrameworkRuns {
+    fn default() -> FrameworkRuns {
+        let h = || hdrhistogram::Histogram::new(3).expect("3 significant digits are valid");
+        FrameworkRuns {
+            elapsed_ns: h(),
+            cpu_us: h(),
+        }
+    }
+}
+
+impl FrameworkRuns {
+    /// Records one run's sections.
+    pub fn record(&mut self, w: &FrameworkWork) {
+        let _ = self.elapsed_ns.record(w.elapsed_ns);
+        let cpu = w.cpu.user_us + w.cpu.sys_us;
+        let _ = self.cpu_us.record(u64::try_from(cpu).unwrap_or(0));
+    }
+
+    /// Runs recorded.
+    #[must_use]
+    pub fn runs(&self) -> u64 {
+        self.elapsed_ns.len()
+    }
+
+    /// The median per run: elapsed ns and thread CPU µs.
+    #[must_use]
+    pub fn median(&self) -> (u64, u64) {
+        (
+            self.elapsed_ns.value_at_quantile(0.5),
+            self.cpu_us.value_at_quantile(0.5),
+        )
+    }
+
+    /// The line of the report header.
+    #[must_use]
+    pub fn text(&self) -> String {
+        if self.runs() == 0 {
+            return "framework between runs: no run recorded yet".to_owned();
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let us = |ns: u64| ns as f64 / 1e3;
+        format!(
+            "framework between runs (measured, rmp #272): per run, outside its window (set-up, \
+             tear-down, hooks, probes, statistics): median {:.1} µs elapsed (p90 {:.1}, max \
+             {:.1}), median {} µs thread CPU, over {} runs; contained in every enclosing \
+             sequence's figures (columns fwk[ms] and fwkCPU[ms]), never subtracted",
+            us(self.elapsed_ns.value_at_quantile(0.5)),
+            us(self.elapsed_ns.value_at_quantile(0.9)),
+            us(self.elapsed_ns.max()),
+            self.cpu_us.value_at_quantile(0.5),
+            self.runs(),
+        )
+    }
+
+    /// The figures as JSON.
+    #[must_use]
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "runs": self.runs(),
+            "elapsed_ns": { "p50": self.elapsed_ns.value_at_quantile(0.5),
+                "p90": self.elapsed_ns.value_at_quantile(0.9), "max": self.elapsed_ns.max() },
+            "cpu_us": { "p50": self.cpu_us.value_at_quantile(0.5),
+                "p90": self.cpu_us.value_at_quantile(0.9), "max": self.cpu_us.max() },
+        })
     }
 }
