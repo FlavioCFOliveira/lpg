@@ -1452,6 +1452,66 @@ mod index {
         let e = reopen(d.path());
         enforced(&e);
     }
+    /// rmp #243: the identifier counters a database restarts from after a
+    /// clean close do not depend on whether an index build's ONLINE commit
+    /// came before or after a transaction that drew identifiers and
+    /// aborted. The ONLINE switch draws none and records no high-water
+    /// mark, so in both orders the counters restart from the marks of the
+    /// last commit that drew identifiers. Before the fix, the switch
+    /// recorded the counters it found, the aborted draws included, so the
+    /// workload drew different catalog identifiers for one seed.
+    #[test]
+    fn the_counters_after_a_reopen_do_not_depend_on_when_a_build_commits() {
+        let run = |online_first: bool| {
+            let (d, e) = db();
+            let k = tokens(&e);
+            let mut rng = ChaCha8Rng::seed_from_u64(243);
+            seed_graph(&e, &mut rng, &k, DEFAULT_GRAPH_ID, 20);
+            let g = gate(&e, &[Phase::BeforeOnline]);
+            let ix = e
+                .create_index(
+                    DEFAULT_GRAPH_ID,
+                    SchemaKind::Range,
+                    Entity::Node,
+                    k.l,
+                    &[k.p],
+                )
+                .unwrap();
+            g.wait(Phase::BeforeOnline);
+            let committed = e.core().ids.current();
+            let finish = || {
+                g.resume.send(()).unwrap();
+                e.wait_index(ix).unwrap();
+                assert_eq!(e.core().catalog.schema()[&ix].state, State::Online);
+            };
+            if online_first {
+                finish();
+            }
+            // A graph (three catalog identifiers) and a node drawn by a
+            // transaction that aborts.
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            tx.create_graph(DEFAULT_SCHEMA_ID, "aborted", OWNER, None)
+                .unwrap();
+            let gr = graph(&mut tx);
+            tx.create_node(&gr, &[k.l], &[(k.p, Value::Int(1))])
+                .unwrap();
+            tx.abort();
+            let drawn = e.core().ids.current();
+            assert!(drawn.next_catalog_id > committed.next_catalog_id);
+            assert!(drawn.next_element_id > committed.next_element_id);
+            if !online_first {
+                finish();
+            }
+            e.close().unwrap();
+            let e = reopen(d.path());
+            let ids = e.core().ids.current();
+            e.close().unwrap();
+            ids
+        };
+        let (first, last) = (run(true), run(false));
+        assert_eq!(first, last);
+    }
+
     /// Audit F1 (rmp #35): the integrity check reads the catalog tree, not
     /// only the cache. After a clean reopen an ONLINE index's definition is
     /// in the cache and its tree in the directory; a tree no definition
