@@ -14,10 +14,15 @@
 //!   first start + `DISCARD_QPS_WARMUP_SEC`, or after the winddown);
 //! * across processes: min, max, mean and sample standard deviation
 //!   (`stats` `:887`);
-//! * the significance test (`:1510-1533`): pooled standard deviation, *t*,
-//!   *p* = 1 − erf(*t*/√2), significant at *p* ≤ 0.05, and no test
-//!   (*p* = 1) when both standard deviations are 0 or the sample counts
-//!   differ; the percentage difference with its range (`:1558-1572`);
+//! * the significance test (`:1510-1533`): pooled standard deviation and
+//!   *t*, significant at *p* ≤ 0.05, and no test (*p* = 1) when both
+//!   standard deviations are 0 or the sample counts differ; the percentage
+//!   difference with its range (`:1558-1572`). luceneutil's
+//!   *p* = 1 − erf(*t*/√2) is the normal tail; here *p* is the two-sided
+//!   Student *t* tail with *df* = 2*n* − 2, the distribution of that
+//!   statistic ([`student_t_two_sided`]; rmp #273, which amends the rmp
+//!   #121 DECISION: at 3-5 process iterations the normal tail was 2-2.6x
+//!   too small, rmp #259 FINDING FD3);
 //! * result verification (`verifySame` `:210`; `agg` `:859`): equal results
 //!   across competitors, else the comparison fails.
 //!
@@ -38,6 +43,15 @@
 //! * Untested comparisons (luceneutil's *p* = 1) are printed "not tested"
 //!   with their reason; a non-significant one "no significant difference"
 //!   (Reporting honesty, rule 1).
+//! * Probe guards (rmp #276), as `run`'s report applies them: a time
+//!   shorter than 100 empty probe intervals, or a CPU figure below 100 ×
+//!   the probe's residual CPU, of either competitor's processes
+//!   (their calibration), is not tested, with that reason; the header
+//!   prints each competitor's probe residual and measured framework time
+//!   between runs.
+//! * Shared runs (rmp #271): a run that overlapped other tasks has no
+//!   process-wide figure of its own, so every metric but its time is
+//!   unavailable with [`SHARED_NOT_COMPARED`], and not compared.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -64,9 +78,12 @@ pub enum Metric {
     /// Peak live heap bytes above the live bytes at the run's start
     /// (rmp #275).
     HeapPeak,
-    /// `/proc/self/io` `read_bytes`.
+    /// Bytes lpg read through its `Storage` (counting wrapper, every file
+    /// kind; rmp #270).
     ReadBytes,
-    /// `/proc/self/io` `write_bytes`.
+    /// Bytes lpg wrote through its `Storage` (counting wrapper, every file
+    /// kind; rmp #270). `/proc/self/io` `write_bytes` charges whole
+    /// page-cache folios (rmp #259 FINDING FD11), so it is not compared.
     WriteBytes,
     /// Reads and writes of the counting `Storage`.
     StorageOps,
@@ -137,8 +154,11 @@ impl Metric {
             Metric::HeapBytes => "heap_bytes",
             Metric::Allocations => "allocations",
             Metric::HeapPeak => "heap_peak_bytes",
-            Metric::ReadBytes => "read_bytes",
-            Metric::WriteBytes => "write_bytes",
+            // Renamed from `read_bytes` and `write_bytes` (`/proc/self/io`,
+            // another quantity) by rmp #270, so that no history trend
+            // joins the two.
+            Metric::ReadBytes => "storage_read_bytes",
+            Metric::WriteBytes => "storage_write_bytes",
             Metric::StorageOps => "storage_ops",
             Metric::Syncs => "syncs",
         }
@@ -239,6 +259,11 @@ pub struct Sample {
     pub metrics: BTreeMap<Metric, Measure<f64>>,
 }
 
+/// Why a shared run's process-wide metrics are not compared (rmp #271,
+/// rmp #259 FINDING FD1).
+pub const SHARED_NOT_COMPARED: &str = "a shared run: concurrent runs' process-wide deltas overlap, so its figure holds \
+     the other runs' work too; the enclosing run holds them once (not compared, rmp #271)";
+
 /// The value at `path` under `v` as a number; an object with an
 /// `unavailable` reason on the way gives that reason.
 fn number(v: &Value, path: &[&str]) -> Measure<f64> {
@@ -310,14 +335,22 @@ impl Sample {
             Metric::HeapPeak,
             number(&r, &["alloc", "peak_above_start_bytes"]),
         );
-        metrics.insert(Metric::ReadBytes, number(&r, &["io", "read_bytes"]));
-        metrics.insert(Metric::WriteBytes, number(&r, &["io", "write_bytes"]));
+        metrics.insert(Metric::ReadBytes, storage_sum(&r, &["read_bytes"]));
+        metrics.insert(Metric::WriteBytes, storage_sum(&r, &["write_bytes"]));
         metrics.insert(Metric::StorageOps, storage_sum(&r, &["reads", "writes"]));
         metrics.insert(
             Metric::Syncs,
             storage_sum(&r, &["sync_data"])
                 .and_then(|a| Ok(a + number(&r, &["storage", "sync_dir"])?)),
         );
+        let shared = v.get("shared").and_then(Value::as_bool).unwrap_or(false);
+        if shared {
+            for (m, x) in &mut metrics {
+                if *m != Metric::Time {
+                    *x = Err(SHARED_NOT_COMPARED.to_owned());
+                }
+            }
+        }
         Ok(Sample {
             name: s("name").ok_or("task_stat without name")?,
             round: v.get("round").and_then(Value::as_u64),
@@ -328,7 +361,7 @@ impl Sample {
             elapsed_ns: u("elapsed_ns")?,
             outcome: s("outcome").ok_or("task_stat without outcome")?,
             message: s("message"),
-            shared: v.get("shared").and_then(Value::as_bool).unwrap_or(false),
+            shared,
             metrics,
         })
     }
@@ -385,6 +418,9 @@ pub struct ProcessResults {
     /// The cache diagnosis and attribution of the process
     /// ([`crate::history::diagnosis`]).
     pub diagnosis: Value,
+    /// The `end` line (the measured framework time between runs, rmp
+    /// #272).
+    pub end: Value,
 }
 
 impl ProcessResults {
@@ -437,6 +473,7 @@ impl ProcessResults {
     fn take_line(&mut self, l: &Value) -> Result<(), String> {
         match l.get("type").and_then(Value::as_str) {
             Some("run") => self.header = l.clone(),
+            Some("end") => self.end = l.clone(),
             Some("task_stat") => self.samples.push(Sample::from_json(l)?),
             Some("check") => {
                 let k = l
@@ -848,14 +885,18 @@ impl Side {
     }
 }
 
-/// The significance test of two sides (luceneutil `benchUtil.py:1516-1572`).
+/// The significance test of two sides (luceneutil `benchUtil.py:1516-1572`,
+/// with the Student *t* tail; rmp #273).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Comparison {
     /// √((*s*b² + *s*c²) / 2), when tested.
     pub pooled_sd: Option<f64>,
     /// *t*, when tested (infinite when the pooled deviation is 0).
     pub t: Option<f64>,
-    /// *p* = 1 − erf(*t*/√2); 1 when not tested, as luceneutil.
+    /// Degrees of freedom of *t*, 2*n* − 2, when tested.
+    pub df: Option<u64>,
+    /// *p*: the two-sided Student *t* tail of *t* at `df`; 1 when not
+    /// tested, as luceneutil.
     pub p: f64,
     /// `Err(reason)` when no test is possible.
     pub tested: Result<(), String>,
@@ -872,21 +913,77 @@ pub struct Comparison {
 /// The significance level (luceneutil `benchUtil.py:1530`).
 pub const ALPHA: f64 = 0.05;
 
+/// The two-sided tail of Student's *t* distribution with `df` degrees of
+/// freedom, P(|*T*| ≥ |*t*|) (rmp #273): 1 − *A*(*t* | ν) by the closed
+/// forms for an integer ν of Abramowitz and Stegun, *Handbook of
+/// Mathematical Functions* (1964, US government work), 26.7.3 (ν even)
+/// and 26.7.4 (ν odd), with θ = arctan(*t* / √ν):
+///
+/// * ν even: *A* = sin θ (1 + ½ cos²θ + (1·3)/(2·4) cos⁴θ + … +
+///   (1·3···(ν−3))/(2·4···(ν−2)) cos^(ν−2) θ);
+/// * ν = 1: *A* = 2θ/π;
+/// * ν odd > 1: *A* = (2/π)(θ + sin θ cos θ (1 + ⅔ cos²θ + … +
+///   (2·4···(ν−3))/(3·5···(ν−2)) cos^(ν−3) θ)).
+///
+/// These are the regularised incomplete beta function
+/// *I*_*x*(ν/2, ½), *x* = ν / (ν + *t*²), at integer ν, summed exactly;
+/// the test's ν = 2*n* − 2 is always an integer. Derived from the
+/// formulas, no code copied. `df` 0 or a NaN *t* gives 1.
+#[must_use]
+pub fn student_t_two_sided(t: f64, df: u64) -> f64 {
+    if df == 0 || t.is_nan() {
+        return 1.0;
+    }
+    if t.is_infinite() {
+        return 0.0;
+    }
+    let t = t.abs();
+    let nu = as_f64(df);
+    let r = nu + t * t;
+    let cos2 = nu / r;
+    let sin = t / r.sqrt();
+    let a = if df.is_multiple_of(2) {
+        let (mut term, mut sum) = (1.0, 1.0);
+        for k in 1..df / 2 {
+            let k = as_f64(k);
+            term *= (2.0 * k - 1.0) / (2.0 * k) * cos2;
+            sum += term;
+        }
+        sin * sum
+    } else {
+        let theta = (t / nu.sqrt()).atan();
+        if df == 1 {
+            2.0 * theta / std::f64::consts::PI
+        } else {
+            let (mut term, mut sum) = (1.0, 1.0);
+            for k in 1..df.div_ceil(2) - 1 {
+                let k = as_f64(k);
+                term *= (2.0 * k) / (2.0 * k + 1.0) * cos2;
+                sum += term;
+            }
+            2.0 / std::f64::consts::PI * (theta + sin * cos2.sqrt() * sum)
+        }
+    };
+    (1.0 - a).clamp(0.0, 1.0)
+}
+
 /// Compares baseline `b` with candidate `c` (module documentation).
 #[must_use]
 pub fn significance(b: &Moments, c: &Moments) -> Comparison {
     let sb = b.sd.unwrap_or(0.0);
     let sc = c.sd.unwrap_or(0.0);
-    let (p, t, pooled_sd, tested) = if (sb != 0.0 || sc != 0.0) && b.n == c.n {
+    let (p, t, df, pooled_sd, tested) = if (sb != 0.0 || sc != 0.0) && b.n == c.n {
         let s = f64::sqrt((sb * sb + sc * sc) / 2.0);
         let t = if s != 0.0 && b.n != 0 {
             (c.mean - b.mean).abs() / (s * f64::sqrt(2.0 / as_f64(b.n)))
         } else {
             f64::INFINITY
         };
+        let df = 2 * b.n - 2;
         (
-            1.0 - libm::erf(t / std::f64::consts::SQRT_2),
+            student_t_two_sided(t, df),
             Some(t),
+            Some(df),
             Some(s),
             Ok(()),
         )
@@ -898,7 +995,7 @@ pub fn significance(b: &Moments, c: &Moments) -> Comparison {
         } else {
             "both standard deviations are 0".to_owned()
         };
-        (1.0, None, None, Err(reason))
+        (1.0, None, None, None, Err(reason))
     };
     let pct = (b.mean != 0.0).then(|| 100.0 * (c.mean - b.mean) / b.mean);
     let hi_b = b.mean + sb;
@@ -906,6 +1003,7 @@ pub fn significance(b: &Moments, c: &Moments) -> Comparison {
     Comparison {
         pooled_sd,
         t,
+        df,
         p,
         significant: tested.is_ok() && p <= ALPHA,
         tested,
@@ -964,7 +1062,9 @@ impl Comparison {
         json!({
             "pooled_sd": self.pooled_sd,
             "t": self.t.map(|t| if t.is_finite() { json!(t) } else { json!("inf") }),
+            "df": self.df,
             "p": self.p,
+            "p_method": "two-sided Student t, df = 2n - 2 (rmp #273)",
             "tested": self.tested.is_ok(),
             "not_tested_reason": self.tested.as_ref().err(),
             "significant": self.significant,
@@ -1038,6 +1138,110 @@ pub fn verify(sets: &[CheckSet]) -> Result<Verification, String> {
     })
 }
 
+/// What one competitor process's results say about its probes (rmp
+/// #276): its calibration (TS-30 Measurement model, Probe overhead) and
+/// the framework time between runs it measured (rmp #272).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProbeFloor {
+    /// Median elapsed time of an empty probe interval, ns: inside every
+    /// run's time.
+    pub empty_interval_ns: Measure<u64>,
+    /// Median process CPU an empty interval shows, µs.
+    pub residual_cpu_us: Measure<i64>,
+    /// The measured framework work per run outside its window: median
+    /// elapsed ns, median thread CPU µs, runs (rmp #272).
+    pub framework: Measure<(u64, u64, u64)>,
+}
+
+impl ProbeFloor {
+    /// Reads the calibration of a results file's `run` line and the
+    /// framework figures of its `end` line.
+    #[must_use]
+    pub fn of(header: &Value, end: &Value) -> ProbeFloor {
+        let cal = &header["calibration"];
+        let missing = |what: &str| format!("the results file has no calibration {what}");
+        let fw = &end["framework_between_runs"];
+        ProbeFloor {
+            empty_interval_ns: cal["empty_interval_ns"]
+                .as_u64()
+                .ok_or_else(|| missing("empty_interval_ns")),
+            residual_cpu_us: cal["residual"]["cpu_us"]
+                .as_i64()
+                .ok_or_else(|| missing("residual.cpu_us")),
+            framework: match (
+                fw["elapsed_ns"]["p50"].as_u64(),
+                fw["cpu_us"]["p50"].as_u64(),
+                fw["runs"].as_u64(),
+            ) {
+                (Some(e), Some(c), Some(n)) => Ok((e, c, n)),
+                _ => Err("the results file has no framework_between_runs (rmp #272)".to_owned()),
+            },
+        }
+    }
+}
+
+/// Whether a side's value of `metric` may be compared under the probe
+/// guards of its processes (rmp #276), as `run`'s report applies them
+/// (`batch`: a run shorter than [`crate::probes::calibrate::BATCH_FACTOR`]
+/// empty probe intervals; the attribution's CPU floor: CPU below 100 × the
+/// residual CPU of an empty interval). The largest floor over the side's
+/// processes applies. Only time and CPU have a guard.
+///
+/// # Errors
+///
+/// The reason the value is not tested, with its figures.
+pub fn probe_guard(
+    metric: Metric,
+    mean: f64,
+    side: &str,
+    floors: &[ProbeFloor],
+) -> Result<(), String> {
+    let factor = crate::probes::calibrate::BATCH_FACTOR;
+    match metric {
+        Metric::Time => {
+            let mut empty = 0;
+            for f in floors {
+                empty = empty.max(
+                    f.empty_interval_ns
+                        .clone()
+                        .map_err(|e| format!("{side}: the probe guard cannot be checked: {e}"))?,
+                );
+            }
+            let floor = as_f64(factor * empty);
+            if mean < floor {
+                return Err(format!(
+                    "{side}: shorter than 100 empty probe intervals ({:.3} µs < 100 × {empty} ns, \
+                     the calibration's empty interval): the probe is at least 1 % of it; batch \
+                     it as {{ X > : N",
+                    mean / 1e3
+                ));
+            }
+            Ok(())
+        }
+        Metric::Cpu => {
+            let mut residual = 0;
+            for f in floors {
+                residual = residual.max(
+                    f.residual_cpu_us
+                        .clone()
+                        .map_err(|e| format!("{side}: the probe guard cannot be checked: {e}"))?,
+                );
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let floor = (factor as i64 * residual) as f64;
+            if residual > 0 && mean < floor {
+                return Err(format!(
+                    "{side}: CPU below 100 × the probe residual ({mean:.1} µs < 100 × {residual} \
+                     µs of process CPU an empty probe interval shows): process CPU accounting \
+                     (getrusage) cannot resolve it; batch it as {{ X > : N"
+                ));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// One competitor of a report.
 #[derive(Debug, Clone)]
 pub struct Competitor {
@@ -1060,6 +1264,8 @@ pub struct Competitor {
     /// The `lpg` commits its processes report (one, unless a build
     /// changed mid-run).
     pub commits: BTreeSet<String>,
+    /// Each process's probe calibration, in iteration order (rmp #276).
+    pub probes: Vec<ProbeFloor>,
 }
 
 /// One row of a report: a task or a category, one metric.
@@ -1115,9 +1321,11 @@ fn across(
 }
 
 /// The rows of a comparison: every category, then every task, each with
-/// every metric.
+/// every metric; a comparison that fails a probe guard of either
+/// competitor ([`probe_guard`]) is not tested, with the reason.
 #[must_use]
-pub fn rows(baseline: &[ProcessSummary], candidate: &[ProcessSummary]) -> Vec<Row> {
+pub fn rows(baseline_c: &Competitor, candidate_c: &Competitor) -> Vec<Row> {
+    let (baseline, candidate) = (&baseline_c.summaries[..], &candidate_c.summaries[..]);
     let mut cats = BTreeSet::new();
     let mut tasks = BTreeSet::new();
     for s in baseline.iter().chain(candidate) {
@@ -1139,7 +1347,28 @@ pub fn rows(baseline: &[ProcessSummary], candidate: &[ProcessSummary]) -> Vec<Ro
             };
             let (b, c) = (side(b), side(c));
             let comparison = match (&b, &c) {
-                (Ok(b), Ok(c)) => Some(significance(&b.moments, &c.moments)),
+                (Ok(b), Ok(c)) => {
+                    let mut cmp = significance(&b.moments, &c.moments);
+                    let guard =
+                        probe_guard(metric, b.moments.mean, &baseline_c.name, &baseline_c.probes)
+                            .and_then(|()| {
+                                probe_guard(
+                                    metric,
+                                    c.moments.mean,
+                                    &candidate_c.name,
+                                    &candidate_c.probes,
+                                )
+                            });
+                    if let Err(e) = guard {
+                        cmp.tested = Err(e);
+                        cmp.significant = false;
+                        cmp.p = 1.0;
+                        cmp.t = None;
+                        cmp.df = None;
+                        cmp.pooled_sd = None;
+                    }
+                    Some(cmp)
+                }
                 _ => None,
             };
             out.push(Row {
@@ -1202,10 +1431,7 @@ pub struct Report {
 
 impl Report {
     fn rows(&self) -> Vec<Row> {
-        rows(
-            &self.competitors[0].summaries,
-            &self.competitors[1].summaries,
-        )
+        rows(&self.competitors[0], &self.competitors[1])
     }
 
     fn table(&self, rows: &[Row]) -> Vec<[String; 8]> {
@@ -1273,6 +1499,7 @@ impl Report {
                 p.warm_skip,
                 p.slow_skip_pct
             ));
+            l.push(probe_line(c));
             for w in &c.warnings {
                 l.push(format!("NOISE ({}): {w}", c.name));
             }
@@ -1487,6 +1714,7 @@ impl Report {
                 "warmup_ns": c.params.warmup_ns, "warm_skip": c.params.warm_skip,
                 "slow_skip_pct": c.params.slow_skip_pct,
                 "warnings": c.warnings, "tmpfs": c.tmpfs, "commits": c.commits,
+                "probe_overhead": probe_line(c),
                 "drops_and_failures": self.drop_lines().into_iter()
                     .filter(|l| l.starts_with(&format!("{}:", c.name))).collect::<Vec<_>>(),
             })
@@ -1512,6 +1740,51 @@ impl Report {
             "rows": rows,
         })
     }
+}
+
+/// The probe residual line of a competitor (rmp #276): the calibration's
+/// empty interval and residual CPU over its processes, the framework time
+/// between runs it measured (rmp #272), and the guards they set.
+fn probe_line(c: &Competitor) -> String {
+    fn range<T: Copy + Ord + std::fmt::Display>(v: &[Measure<T>]) -> String {
+        let ok: Vec<T> = v.iter().filter_map(|x| x.as_ref().ok().copied()).collect();
+        match (ok.iter().min(), ok.iter().max()) {
+            (Some(a), Some(b)) if ok.len() == v.len() && a == b => format!("{a}"),
+            (Some(a), Some(b)) if ok.len() == v.len() => format!("{a}-{b}"),
+            _ => v
+                .iter()
+                .find_map(|x| x.as_ref().err())
+                .map_or_else(|| "n/a: no process yet".to_owned(), |e| format!("n/a: {e}")),
+        }
+    }
+    let empty: Vec<Measure<u64>> = c
+        .probes
+        .iter()
+        .map(|p| p.empty_interval_ns.clone())
+        .collect();
+    let cpu: Vec<Measure<i64>> = c.probes.iter().map(|p| p.residual_cpu_us.clone()).collect();
+    let fw_e: Vec<Measure<u64>> = c
+        .probes
+        .iter()
+        .map(|p| p.framework.clone().map(|f| f.0))
+        .collect();
+    let fw_c: Vec<Measure<u64>> = c
+        .probes
+        .iter()
+        .map(|p| p.framework.clone().map(|f| f.1))
+        .collect();
+    format!(
+        "{}: probe overhead inside each run (calibration medians, range over {} processes): \
+         empty interval {} ns, residual CPU {} µs; framework between runs (measured, rmp #272): \
+         median {} ns elapsed, {} µs thread CPU per run; not tested: times shorter than 100 \
+         empty intervals and CPU below 100 × the residual (rmp #276)",
+        c.name,
+        c.probes.len(),
+        range(&empty),
+        range(&cpu),
+        range(&fw_e),
+        range(&fw_c),
+    )
 }
 
 /// `k=v, k=v`.

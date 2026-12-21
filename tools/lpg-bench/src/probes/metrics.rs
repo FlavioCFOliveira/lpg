@@ -134,6 +134,13 @@ impl<T> Table<T> {
         Slot::Owned(v)
     }
 
+    fn contains(&self, name: &str) -> bool {
+        self.by_name
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(name)
+    }
+
     fn read(&self, f: impl Fn(&T) -> u64) -> Vec<(&'static str, u64)> {
         self.by_name
             .lock()
@@ -229,6 +236,37 @@ impl lpg::obs::MetricsSink for MetricsAggregator {
             if win.raw[id].len() >= FOLD {
                 win.fold(id);
             }
+        }
+    }
+}
+
+/// The kind of an lpg metric (rmp #274), which sets what a report column
+/// of it shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetricKind {
+    /// A counter: the column shows its increase.
+    Counter,
+    /// A gauge: the column shows its value at the end.
+    Gauge,
+    /// A histogram: the columns show its sample count and percentiles.
+    Histogram,
+}
+
+impl MetricsAggregator {
+    /// The kind of the metric `name` lpg emitted in this process, or
+    /// `None` when it emitted none of that name: no counter update, no
+    /// gauge, and no histogram sample while a measurement interval was
+    /// open (samples outside every interval are not kept, rmp #263).
+    #[must_use]
+    pub fn kind_of(&self, name: &str) -> Option<MetricKind> {
+        if self.counters.contains(name) {
+            Some(MetricKind::Counter)
+        } else if self.gauges.contains(name) {
+            Some(MetricKind::Gauge)
+        } else if self.hists.contains(name) {
+            Some(MetricKind::Histogram)
+        } else {
+            None
         }
     }
 }
@@ -376,8 +414,8 @@ impl MetricDelta {
         }
     }
 
-    /// The value shown in a report column: the counter, the gauge, or the
-    /// sample count.
+    /// The counter, the gauge, or the sample count (the report shows each
+    /// under its own label, rmp #274).
     #[must_use]
     pub fn value(&self) -> u64 {
         match self {

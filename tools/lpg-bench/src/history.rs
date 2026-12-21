@@ -362,7 +362,7 @@ fn run_record_of(p: &ProcessResults, lines: &[Value]) -> Result<Value, String> {
 #[must_use]
 pub fn compare_records(o: &Outcome) -> Vec<Value> {
     let r = &o.report;
-    let rows = competition::rows(&r.competitors[0].summaries, &r.competitors[1].summaries);
+    let rows = competition::rows(&r.competitors[0], &r.competitors[1]);
     let mut out = Vec::new();
     for (i, c) in r.competitors.iter().enumerate() {
         let (props, env) = &o.sides[i];

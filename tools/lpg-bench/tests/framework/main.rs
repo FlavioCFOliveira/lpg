@@ -25,3 +25,4 @@ mod b193_attrib;
 mod b207_gaps;
 mod b217_digest;
 mod b246_framework;
+mod b259_fidelity;

@@ -124,6 +124,18 @@ impl StorageCounts {
         self.kinds.iter().map(|k| k.reads + k.writes).sum()
     }
 
+    /// Bytes `read_at` returned, every kind (rmp #270).
+    #[must_use]
+    pub fn read_bytes(&self) -> u64 {
+        self.kinds.iter().map(|k| k.read_bytes).sum()
+    }
+
+    /// Bytes passed to `write_at`, every kind (rmp #270).
+    #[must_use]
+    pub fn write_bytes(&self) -> u64 {
+        self.kinds.iter().map(|k| k.write_bytes).sum()
+    }
+
     /// `sync_data` of every kind plus `sync_dir`.
     #[must_use]
     pub fn syncs(&self) -> u64 {

@@ -549,6 +549,7 @@ fn enc_resources(w: &mut W, x: &Resources) {
         threads,
         spawns,
         framework,
+        overlap,
     } = x;
     w.measure(cpu, enc_rusage);
     w.measure(alloc, |w, a| {
@@ -562,6 +563,8 @@ fn enc_resources(w: &mut W, x: &Resources) {
             peak_bytes,
             peak_available,
             live_blocks,
+            peak_threads,
+            peak_unresolved_runs,
         } = a;
         for v in [
             *count,
@@ -571,6 +574,8 @@ fn enc_resources(w: &mut W, x: &Resources) {
             *freed_bytes,
             *start_bytes,
             *peak_bytes,
+            *peak_threads,
+            *peak_unresolved_runs,
         ] {
             w.u64(v);
         }
@@ -582,10 +587,14 @@ fn enc_resources(w: &mut W, x: &Resources) {
             rss_kib,
             hwm_kib,
             start_rss_kib,
+            threads,
+            start_threads,
         } = m;
         w.u64(*rss_kib);
         w.u64(*hwm_kib);
         w.u64(*start_rss_kib);
+        w.u64(*threads);
+        w.u64(*start_threads);
     });
     w.measure(io, |w, i| {
         let Io {
@@ -678,6 +687,7 @@ fn enc_resources(w: &mut W, x: &Resources) {
         w.u64(*elapsed_ns);
         enc_rusage(w, cpu);
     });
+    w.bool(*overlap);
 }
 
 fn enc_rusage(w: &mut W, c: &Rusage) {
@@ -716,6 +726,8 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
             freed_bytes: r.u64()?,
             start_bytes: r.u64()?,
             peak_bytes: r.u64()?,
+            peak_threads: r.u64()?,
+            peak_unresolved_runs: r.u64()?,
             peak_available: r.bool()?,
             live_blocks: r.i64()?,
         })
@@ -725,6 +737,8 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
             rss_kib: r.u64()?,
             hwm_kib: r.u64()?,
             start_rss_kib: r.u64()?,
+            threads: r.u64()?,
+            start_threads: r.u64()?,
         })
     })?;
     let io = r.measure(|r| {
@@ -802,6 +816,7 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
             cpu: dec_rusage(r)?,
         })
     })?;
+    let overlap = r.bool()?;
     Ok(Resources {
         cpu,
         alloc,
@@ -814,6 +829,7 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
         threads,
         spawns,
         framework,
+        overlap,
     })
 }
 
@@ -954,6 +970,8 @@ mod tests {
                     peak_bytes: 4,
                     peak_available: true,
                     live_blocks: -2,
+                    peak_threads: 5,
+                    peak_unresolved_runs: 1,
                 }),
                 memory: Err("no /proc".to_owned()),
                 io: Ok(Io {
@@ -983,6 +1001,7 @@ mod tests {
                         nivcsw: 11,
                     },
                 }),
+                overlap: true,
             },
             shared: true,
             needs_batching: false,

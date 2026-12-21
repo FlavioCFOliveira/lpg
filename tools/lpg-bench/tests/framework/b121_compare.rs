@@ -87,8 +87,10 @@ fn in_process_selection() {
 
 /// The significance test on fixed inputs, by hand: b = 10, 12, 14 and
 /// c = 13, 15, 17 (means 12 and 15, sd 2 and 2); pooled sd = 2;
-/// t = 3 / (2 · √(2/3)) = 1.8371173…; p = 1 − erf(t/√2) = 0.0661925…;
-/// pct = +25 %; range (13 − 14)/14 = −7.142857 % to (17 − 10)/10 = +70 %.
+/// t = 3 / (2 · √(2/3)) = 1.8371173…; df = 2 · 3 − 2 = 4; p = the
+/// two-sided Student t tail = 0.1400660 (rmp #273; the normal tail of
+/// luceneutil gave 0.0661926); pct = +25 %; range (13 − 14)/14 =
+/// −7.142857 % to (17 − 10)/10 = +70 %.
 #[test]
 fn significance_by_hand() {
     let b = Moments::of(&[10.0, 12.0, 14.0]).unwrap();
@@ -101,7 +103,8 @@ fn significance_by_hand() {
         "{:?}",
         r.t
     );
-    assert!((r.p - 0.066_192_579_722_193_39).abs() < 1e-9, "{}", r.p);
+    assert_eq!(r.df, Some(4));
+    assert!((r.p - 0.140_065_98).abs() < 1e-7, "{}", r.p);
     assert!(!r.significant, "p > 0.05");
     assert!((r.pct.unwrap() - 25.0).abs() < 1e-12);
     assert!((r.range_low.unwrap() + 100.0 / 14.0).abs() < 1e-12);
@@ -132,6 +135,58 @@ fn significance_by_hand() {
         &Moments::of(&[1.0, 2.0, 3.0]).unwrap(),
     );
     assert!(r.verdict().contains("sample counts differ (2 vs 3)"));
+}
+
+/// rmp #273: the two-sided Student t tail against reference values,
+/// computed independently by numerical integration of the t density
+/// (midpoint rule, 2·10^5 steps, `lgamma`), at even and odd df, to 4
+/// significant digits and better; and the n = 3 case of rmp #259 FINDING
+/// FD3 (t = 2.000: luceneutil's normal tail printed 0.0455, Student
+/// gives 0.1161, not significant).
+#[test]
+fn student_t_tail_matches_reference_values() {
+    use lpg_bench::competition::student_t_two_sided;
+    for (t, df, want) in [
+        (2.0, 4, 0.116_116_52),
+        (2.776_445, 4, 0.050_000_01),
+        (4.302_653, 2, 0.049_999_99),
+        (12.7062, 1, 0.050_000_02),
+        (3.182_446, 3, 0.050_000_01),
+        (2.228_139, 10, 0.049_999_99),
+        (1.0, 10, 0.340_893_13),
+        (3.0, 20, 0.007_075_90),
+        (2.024_394, 38, 0.050_000_02),
+        (2.0, 38, 0.052_685_07),
+        (2.5, 7, 0.040_992_22),
+    ] {
+        let p = student_t_two_sided(t, df);
+        assert!((p - want).abs() < 1e-7, "t {t} df {df}: {p} vs {want}");
+        assert!(
+            (p - want).abs() / want < 1e-4,
+            "t {t} df {df}: {p} vs {want}"
+        );
+        assert_eq!(student_t_two_sided(-t, df), p, "symmetric");
+    }
+    assert_eq!(student_t_two_sided(0.0, 4), 1.0);
+    assert_eq!(student_t_two_sided(f64::INFINITY, 4), 0.0);
+    assert_eq!(student_t_two_sided(1.0, 0), 1.0);
+    // FD3: n = 3 per side, t = 2.000.
+    let b = Moments {
+        n: 3,
+        mean: 10.0,
+        sd: Some(1.0),
+    };
+    let c = Moments {
+        n: 3,
+        mean: 10.0 + 2.0 * (2.0f64 / 3.0).sqrt(),
+        sd: Some(1.0),
+    };
+    let r = significance(&b, &c);
+    assert!((r.t.unwrap() - 2.0).abs() < 1e-12);
+    assert!((r.p - 0.116_116_52).abs() < 1e-7, "{}", r.p);
+    assert!(!r.significant);
+    assert_eq!(r.verdict(), "no significant difference");
+    assert_eq!(r.json()["df"], 4);
 }
 
 #[test]

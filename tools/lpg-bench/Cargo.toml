@@ -39,10 +39,6 @@ mod-alloc = { version = "1.1.0", default-features = false, features = ["counters
 perf-event2 = "0.7.4"
 # Latency distributions at 3 significant digits (rmp #116 DECISION).
 hdrhistogram = { version = "7.6.0", default-features = false }
-# erf for luceneutil's p = 1 - erf(t / sqrt 2): `f64::erf` is unstable
-# (`float_erf`) up to rustc 1.100; libm is rust-lang's pure-Rust port of
-# musl/FreeBSD msun, no dependencies (rmp #121 DECISION).
-libm = "0.2.16"
 # Demangles the Rust symbols of heaptrack recordings (v0 and legacy
 # mangling), so that allocation sites are named and the allocator frames
 # skipped (rmp #193 FINDING): rust-lang's demangler, the one `backtrace`

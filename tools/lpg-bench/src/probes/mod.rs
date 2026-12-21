@@ -87,7 +87,18 @@ pub struct Resources {
     /// ran it: the sections of its child runs outside their own windows
     /// (rmp #272). Zero sections for a task run.
     pub framework: Measure<FrameworkWork>,
+    /// Whether this is an aggregate of concurrent (shared) runs whose
+    /// process-wide figures were not summed ([`Resources::overlap`]; rmp
+    /// #271): the metric deltas and per-thread-name ticks are then empty
+    /// for that reason, not because nothing moved.
+    pub overlap: bool,
 }
+
+/// Why an aggregate of concurrent runs has no process-wide figure (rmp
+/// #271, rmp #259 FINDING FD1): each run's window counts the other runs'
+/// work too, so their sum is no quantity of any run.
+pub const SHARED_OVERLAP: &str = "concurrent runs' process-wide deltas overlap; the enclosing run holds them \
+     once (an aggregate of shared runs sums no process-wide figure, rmp #271)";
 
 /// The framework's work in measured sections (rmp #272): the part of each
 /// child run outside its own window (set-up and tear-down, hooks, probes,
@@ -147,6 +158,7 @@ impl Default for Resources {
             threads: Vec::new(),
             spawns: none(),
             framework: none(),
+            overlap: false,
         }
     }
 }
@@ -193,6 +205,36 @@ impl Resources {
             }
         }
         add_measure(&mut self.spawns, &o.spawns, |a, b| *a += b);
+        add_measure(&mut self.framework, &o.framework, FrameworkWork::add);
+    }
+
+    /// Makes `self` the aggregate of runs that include a shared one (rmp
+    /// #271): every process-wide figure (CPU, heap, resident set, I/O,
+    /// `Storage` counts, hardware counters, thread creations, lpg metric
+    /// deltas, per-thread-name ticks) becomes unavailable with
+    /// [`SHARED_OVERLAP`], so that no overlapping delta is ever summed.
+    /// The framework's per-thread sections and the work directory's space
+    /// are kept; the caller adds them.
+    pub fn overlap(&mut self) {
+        fn e<T>() -> Measure<T> {
+            Err(SHARED_OVERLAP.to_owned())
+        }
+        self.cpu = e();
+        self.alloc = e();
+        self.memory = e();
+        self.io = e();
+        self.storage = e();
+        self.hw = e();
+        self.spawns = e();
+        self.metrics.clear();
+        self.threads.clear();
+        self.overlap = true;
+    }
+
+    /// [`Resources::overlap`] plus `o`'s framework sections and space.
+    pub fn add_overlapping(&mut self, o: &Resources) {
+        self.overlap();
+        add_measure(&mut self.space, &o.space, |a, b| *a += b);
         add_measure(&mut self.framework, &o.framework, FrameworkWork::add);
     }
 }
@@ -363,6 +405,12 @@ impl Probes {
             Some(d) => storage::space(d).map_err(|e| format!("size of {}: {e}", d.display())),
             None => Err("no work directory (LPG_BENCH_WORK_DIR) in this run".to_owned()),
         };
+        // rmp #275: the threads that could allocate in the window, and
+        // so the allocator's counting resolution of its peak.
+        let alloc = alloc.map(|mut a| {
+            a.set_resolution(threads_in_window(&memory, &spawns));
+            a
+        });
         let res = Resources {
             cpu: diff(&s.cpu, cpu, |a, b| a.since(b)),
             alloc,
@@ -375,6 +423,7 @@ impl Probes {
             threads,
             spawns,
             framework: Ok(FrameworkWork::default()),
+            overlap: false,
         };
         End {
             t1,
@@ -382,6 +431,20 @@ impl Probes {
             thread_cpu,
         }
     }
+}
+
+/// The threads that could allocate inside an interval (rmp #275): the
+/// threads alive at its open (`Threads:` of `/proc/self/status`) plus the
+/// threads created inside it ([`spawn`]), which is every thread that ran
+/// in it. Without the creation count, the larger of the two thread counts
+/// read at its open and its end; unknown (`None`) without
+/// `/proc/self/status`.
+fn threads_in_window(memory: &Measure<Memory>, spawns: &Measure<u64>) -> Option<u64> {
+    let m = memory.as_ref().ok()?;
+    Some(match spawns {
+        Ok(n) => m.start_threads + n,
+        Err(_) => m.start_threads.max(m.threads),
+    })
 }
 
 /// The readings at the end of an interval.
@@ -405,6 +468,10 @@ pub struct End {
 pub struct FrameworkRuns {
     elapsed_ns: hdrhistogram::Histogram<u64>,
     cpu_us: hdrhistogram::Histogram<u64>,
+    /// The exact largest values (rmp #274: a histogram's `max` is its
+    /// bucket's highest equivalent value).
+    max_elapsed_ns: u64,
+    max_cpu_us: u64,
 }
 
 impl Default for FrameworkRuns {
@@ -413,6 +480,8 @@ impl Default for FrameworkRuns {
         FrameworkRuns {
             elapsed_ns: h(),
             cpu_us: h(),
+            max_elapsed_ns: 0,
+            max_cpu_us: 0,
         }
     }
 }
@@ -421,8 +490,10 @@ impl FrameworkRuns {
     /// Records one run's sections.
     pub fn record(&mut self, w: &FrameworkWork) {
         let _ = self.elapsed_ns.record(w.elapsed_ns);
-        let cpu = w.cpu.user_us + w.cpu.sys_us;
-        let _ = self.cpu_us.record(u64::try_from(cpu).unwrap_or(0));
+        let cpu = u64::try_from(w.cpu.user_us + w.cpu.sys_us).unwrap_or(0);
+        let _ = self.cpu_us.record(cpu);
+        self.max_elapsed_ns = self.max_elapsed_ns.max(w.elapsed_ns);
+        self.max_cpu_us = self.max_cpu_us.max(cpu);
     }
 
     /// Runs recorded.
@@ -455,7 +526,7 @@ impl FrameworkRuns {
              sequence's figures (columns fwk[ms] and fwkCPU[ms]), never subtracted",
             us(self.elapsed_ns.value_at_quantile(0.5)),
             us(self.elapsed_ns.value_at_quantile(0.9)),
-            us(self.elapsed_ns.max()),
+            us(self.max_elapsed_ns),
             self.cpu_us.value_at_quantile(0.5),
             self.runs(),
         )
@@ -467,9 +538,9 @@ impl FrameworkRuns {
         serde_json::json!({
             "runs": self.runs(),
             "elapsed_ns": { "p50": self.elapsed_ns.value_at_quantile(0.5),
-                "p90": self.elapsed_ns.value_at_quantile(0.9), "max": self.elapsed_ns.max() },
+                "p90": self.elapsed_ns.value_at_quantile(0.9), "max": self.max_elapsed_ns },
             "cpu_us": { "p50": self.cpu_us.value_at_quantile(0.5),
-                "p90": self.cpu_us.value_at_quantile(0.9), "max": self.cpu_us.max() },
+                "p90": self.cpu_us.value_at_quantile(0.9), "max": self.max_cpu_us },
         })
     }
 }

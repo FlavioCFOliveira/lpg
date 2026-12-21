@@ -108,7 +108,21 @@ pub struct AllocDelta {
     pub peak_available: bool,
     /// Change of live blocks (allocations minus frees, `realloc` excluded).
     pub live_blocks: i64,
+    /// Threads that could allocate in the window (rmp #275; the largest
+    /// over aggregated runs), 0 when unknown: with more than one, the peak
+    /// is exact only to [`PEAK_RESOLUTION_BYTES`] per thread.
+    pub peak_threads: u64,
+    /// Runs whose peak above their start is below their counting
+    /// resolution, or whose thread count is unknown (rmp #275).
+    pub peak_unresolved_runs: u64,
 }
+
+/// The allocator's counting resolution per thread (rmp #275):
+/// `mod_alloc::PEAK_BATCH_BYTES` (rmp #217). A thread publishes its live
+/// bytes to the shared total once its unpublished change reaches this
+/// much, so with several threads allocating or freeing at once a window's
+/// peak is off by less than this much per thread.
+pub const PEAK_RESOLUTION_BYTES: u64 = mod_alloc::PEAK_BATCH_BYTES;
 
 impl AllocDelta {
     /// Adds `o`; peaks add up, to be averaged per run as Lucene averages
@@ -123,6 +137,55 @@ impl AllocDelta {
         self.peak_bytes += o.peak_bytes;
         self.peak_available &= o.peak_available;
         self.live_blocks += o.live_blocks;
+        self.peak_threads = self.peak_threads.max(o.peak_threads);
+        self.peak_unresolved_runs += o.peak_unresolved_runs;
+    }
+
+    /// The counting resolution of the peak (rmp #275): 0 with one thread
+    /// (the peak is exact), else [`PEAK_RESOLUTION_BYTES`] per thread.
+    #[must_use]
+    pub fn peak_resolution_bytes(&self) -> u64 {
+        if self.peak_threads <= 1 {
+            0
+        } else {
+            PEAK_RESOLUTION_BYTES.saturating_mul(self.peak_threads)
+        }
+    }
+
+    /// Records the threads that could allocate in this run's window
+    /// (`None`: unknown), and whether its peak above start is at or above
+    /// the counting resolution they give (rmp #275).
+    pub fn set_resolution(&mut self, threads: Option<u64>) {
+        self.peak_threads = threads.unwrap_or(0);
+        let resolved = match threads {
+            None => false,
+            Some(_) => self.peak_above_start() >= self.peak_resolution_bytes(),
+        };
+        self.peak_unresolved_runs = u64::from(self.peak_available && !resolved);
+    }
+
+    /// The peak above the start (summed over aggregated runs), or why it
+    /// is not measured: no window ([`PEAK_UNAVAILABLE`]), or a run's peak
+    /// below the allocator's counting resolution, which is never printed
+    /// as a value (rmp #275: a `0` there is false).
+    ///
+    /// # Errors
+    ///
+    /// [`PEAK_UNAVAILABLE`], [`PEAK_BELOW_RESOLUTION`] or
+    /// [`PEAK_THREADS_UNKNOWN`]: for an aggregate, when any of its runs is
+    /// so.
+    pub fn peak_above_start_measured(&self) -> Result<u64, String> {
+        if !self.peak_available {
+            return Err(PEAK_UNAVAILABLE.to_owned());
+        }
+        if self.peak_unresolved_runs > 0 {
+            return Err(if self.peak_threads == 0 {
+                PEAK_THREADS_UNKNOWN.to_owned()
+            } else {
+                PEAK_BELOW_RESOLUTION.to_owned()
+            });
+        }
+        Ok(self.peak_above_start())
     }
 
     /// The peak above the live bytes at the start (rmp #275): what the
@@ -264,12 +327,28 @@ pub fn end(s: AllocStart) -> Result<AllocDelta, String> {
         peak_bytes,
         peak_available,
         live_blocks,
+        // Set by the probes from the window's threads (`set_resolution`);
+        // until then, unknown.
+        peak_threads: 0,
+        peak_unresolved_runs: u64::from(peak_available),
     })
 }
 
 /// Why the deallocation count is not reported (Reporting honesty, rule 3).
 pub const FREES_UNAVAILABLE: &str = "mod-alloc 1.1.0 counts no deallocation events (its live-block count nets frees against \
      allocations, and its event count includes reallocations)";
+
+/// Why a peak above start below the counting resolution is not reported
+/// (rmp #275, FINDING 2388).
+pub const PEAK_BELOW_RESOLUTION: &str = "below the allocator's counting resolution (64 KiB x N threads, N the threads alive \
+     in the run's window): each thread publishes its live bytes every 64 KiB \
+     (mod_alloc::PEAK_BATCH_BYTES, rmp #217), so a smaller rise is not measured, and it is not \
+     printed as 0";
+
+/// Why a peak above start is not reported when the window's threads are
+/// unknown (rmp #275).
+pub const PEAK_THREADS_UNKNOWN: &str = "the process's threads could not be read (/proc/self/status), so the allocator's \
+     counting resolution (64 KiB x N threads) of the peak is unknown";
 
 /// Why a peak is not reported.
 pub const PEAK_UNAVAILABLE: &str =

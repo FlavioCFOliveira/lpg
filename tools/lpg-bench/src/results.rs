@@ -43,12 +43,17 @@ pub fn resources_json(r: &Resources) -> Value {
             "start_bytes": a.start_bytes,
             "peak_bytes": if a.peak_available { json!(a.peak_bytes) }
                 else { json!({ "unavailable": crate::probes::alloc::PEAK_UNAVAILABLE }) },
-            "peak_above_start_bytes": if a.peak_available { json!(a.peak_above_start()) }
-                else { json!({ "unavailable": crate::probes::alloc::PEAK_UNAVAILABLE }) },
+            "peak_above_start_bytes": match a.peak_above_start_measured() {
+                Ok(v) => json!(v),
+                Err(e) => json!({ "unavailable": e }),
+            },
+            "peak_threads": a.peak_threads,
+            "peak_resolution_bytes": a.peak_resolution_bytes(),
             "live_blocks": a.live_blocks,
         })),
         "memory": measure(&r.memory, |m| json!({
             "rss_kib": m.rss_kib, "hwm_kib": m.hwm_kib, "start_rss_kib": m.start_rss_kib,
+            "threads": m.threads, "start_threads": m.start_threads,
             "hwm_above_start_kib": match crate::probes::procfs::peak_per_interval() {
                 Ok(()) => json!(m.peak_above_start_kib()),
                 Err(e) => json!({ "unavailable": format!("VmHWM is the process's peak: {e}") }),
@@ -95,6 +100,10 @@ pub fn resources_json(r: &Resources) -> Value {
             "nvcsw": f.cpu.nvcsw, "nivcsw": f.cpu.nivcsw,
         })),
         "threads": r.threads.iter().map(|(n, u, s)| json!({ "name": n, "utime_ticks": u, "stime_ticks": s })).collect::<Vec<_>>(),
+        // rmp #271: an aggregate of shared runs sums no process-wide
+        // figure; its metrics and thread ticks are empty for that reason.
+        "process_wide": if r.overlap { json!({ "unavailable": crate::probes::SHARED_OVERLAP }) }
+            else { json!("measured") },
     })
 }
 
@@ -130,9 +139,16 @@ pub fn stats_json(s: &TaskStats) -> Value {
     })
 }
 
-/// A histogram as JSON: its recorded buckets and its percentiles.
+/// A latency distribution as JSON: its recorded buckets (as an
+/// `HdrHistogram` at 3 significant digits holding its samples records
+/// them), its percentiles, and its exact maximum (rmp #262, #274).
 #[must_use]
-pub fn histogram_json(task: &str, kind: &str, h: &Histogram<u64>) -> Value {
+pub fn histogram_json(task: &str, kind: &str, d: &crate::stats::Distribution) -> Value {
+    let mut h = Histogram::<u64>::new(3).expect("3 significant digits are valid");
+    for &(v, n) in &d.buckets().buckets {
+        // Each bucket's lowest equivalent value stands for its samples.
+        let _ = h.record_n(v, n);
+    }
     let buckets: Vec<[u64; 2]> = h
         .iter_recorded()
         .map(|v| [v.value_iterated_to(), v.count_at_value()])
@@ -148,7 +164,8 @@ pub fn histogram_json(task: &str, kind: &str, h: &Histogram<u64>) -> Value {
         "p90": h.value_at_quantile(0.9),
         "p99": h.value_at_quantile(0.99),
         "p999": h.value_at_quantile(0.999),
-        "max": h.max(),
+        "max": d.max(),
+        "max_exact": true,
         "buckets": buckets,
     })
 }
@@ -208,7 +225,7 @@ pub fn write(
         line(&v)?;
     }
     archive.finish()?;
-    let hist = run.points().latency_archive().clone();
+    let hist = run.points().latency_archive();
     for (name, l) in &hist {
         line(&histogram_json(name, "service", &l.service))?;
         if !l.response.is_empty() {

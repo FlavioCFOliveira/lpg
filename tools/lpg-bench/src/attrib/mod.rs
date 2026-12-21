@@ -627,10 +627,9 @@ pub fn memory_io_text(s: &TaskStats, io_wait: &str) -> String {
              {:.0} allocations (rmp #246, not in the figures before)",
             a.bytes as f64 / runs,
             a.count as f64 / runs,
-            if a.peak_available {
-                format!("{:.0} B", a.peak_above_start() as f64 / runs)
-            } else {
-                "n/a (no window)".to_owned()
+            match a.peak_above_start_measured() {
+                Ok(p) => format!("{:.0} B", p as f64 / runs),
+                Err(e) => format!("n/a ({e})"),
             },
             a.start_bytes as f64 / runs,
             a.framework_bytes as f64 / runs,
@@ -839,6 +838,10 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
     let mut by_round: BTreeMap<(String, usize), Welford> = BTreeMap::new();
     let mut scale_round: BTreeMap<(String, usize), Welford> = BTreeMap::new();
     let mut peak_by_round: BTreeMap<(String, usize), (u64, u64)> = BTreeMap::new();
+    // Rounds with a run whose peak is not measured (rmp #275): a mean of
+    // the others would not be the round's mean, so the round has none.
+    let mut peak_unmeasured: std::collections::BTreeSet<(String, usize)> =
+        std::collections::BTreeSet::new();
     let mut phase_err: BTreeMap<String, String> = BTreeMap::new();
     // Per name: Σ and samples of the projection duration, projection peak,
     // compute duration and compute peak metrics.
@@ -928,12 +931,22 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
                     .or_default()
                     .merge(&s.elapsed);
             }
-            if let Ok(a) = &s.resources.alloc
-                && a.peak_available
+            // rmp #275: a peak below the counting resolution is not
+            // measured, so it adds no value to its round's mean.
+            match s
+                .resources
+                .alloc
+                .as_ref()
+                .map(|a| a.peak_above_start_measured())
             {
-                let e = peak_by_round.entry((s.name.clone(), r)).or_default();
-                e.0 += a.peak_above_start();
-                e.1 += 1;
+                Ok(Ok(p)) => {
+                    let e = peak_by_round.entry((s.name.clone(), r)).or_default();
+                    e.0 += p;
+                    e.1 += 1;
+                }
+                _ => {
+                    peak_unmeasured.insert((s.name.clone(), r));
+                }
             }
         }
         // Algorithm phases of a CALL, from lpg's metrics.
@@ -1092,7 +1105,9 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
                 &cfg,
                 *r,
                 w,
-                peak_by_round.get(&(name.clone(), *r)),
+                peak_by_round
+                    .get(&(name.clone(), *r))
+                    .filter(|_| !peak_unmeasured.contains(&(name.clone(), *r))),
             );
         }
         p.scaling = by_p
@@ -1292,17 +1307,23 @@ fn sweep_points(key: &str, value: &str, stats: &[TaskStats]) -> Result<Vec<Sweep
                 let name = *names.iter().next().expect("one");
                 let reps = reps_of(&name[seq.len()..]).max(1);
                 let mut w = Welford::default();
-                let (mut peak, mut peaks) = (0u64, 0u64);
+                let (mut peak, mut peaks, mut unmeasured) = (0u64, 0u64, false);
                 for s in stats
                     .iter()
                     .filter(|s| s.name == name && s.outcome == Outcome::Ok)
                 {
                     w.merge(&s.elapsed);
-                    if let Ok(a) = &s.resources.alloc
-                        && a.peak_available
+                    match s
+                        .resources
+                        .alloc
+                        .as_ref()
+                        .map(|a| a.peak_above_start_measured())
                     {
-                        peak += a.peak_above_start();
-                        peaks += 1;
+                        Ok(Ok(p)) => {
+                            peak += p;
+                            peaks += 1;
+                        }
+                        _ => unmeasured = true,
                     }
                 }
                 if w.n == 0 {
@@ -1311,7 +1332,7 @@ fn sweep_points(key: &str, value: &str, stats: &[TaskStats]) -> Result<Vec<Sweep
                     #[allow(clippy::cast_precision_loss)]
                     Ok((
                         w.mean / reps as f64,
-                        (peaks > 0).then(|| peak as f64 / peaks as f64),
+                        (peaks > 0 && !unmeasured).then(|| peak as f64 / peaks as f64),
                     ))
                 }
             }

@@ -39,6 +39,12 @@ pub struct Memory {
     /// Resident set size at the start of the interval (rmp #275); equal
     /// to `rss_kib` for a single reading.
     pub start_rss_kib: u64,
+    /// Threads of the process (`Threads:`) at the reading, or at the
+    /// interval's end.
+    pub threads: u64,
+    /// Threads at the start of the interval; equal to `threads` for a
+    /// single reading.
+    pub start_threads: u64,
 }
 
 impl Memory {
@@ -54,7 +60,7 @@ impl Memory {
 ///
 /// # Errors
 ///
-/// A missing or malformed `VmRSS` or `VmHWM` line.
+/// A missing or malformed `VmRSS`, `VmHWM` or `Threads` line.
 pub fn parse_status(text: &str) -> Result<Memory, String> {
     let field = |name: &str| -> Result<u64, String> {
         let line = text
@@ -66,10 +72,13 @@ pub fn parse_status(text: &str) -> Result<Memory, String> {
             .map_err(|e| format!("/proc/self/status {name} {v:?}: {e}"))
     };
     let rss_kib = field("VmRSS:")?;
+    let threads = field("Threads:")?;
     Ok(Memory {
         rss_kib,
         hwm_kib: field("VmHWM:")?,
         start_rss_kib: rss_kib,
+        threads,
+        start_threads: threads,
     })
 }
 
@@ -125,9 +134,10 @@ pub fn peak_per_interval() -> Result<(), String> {
 }
 
 /// An open interval of [`peak_open`]: its slot (when `VmHWM` is per
-/// interval) and the resident set size at its open, KiB.
+/// interval), and the resident set size (KiB) and thread count at its
+/// open.
 #[derive(Debug)]
-pub struct PeakWindow(Option<usize>, Option<u64>);
+pub struct PeakWindow(Option<usize>, Option<(u64, u64)>);
 
 /// Opens a peak interval: raises the open intervals' peaks to `VmHWM`,
 /// then resets it, unless `VmHWM` equals `VmRSS` (module documentation of
@@ -136,7 +146,7 @@ pub struct PeakWindow(Option<usize>, Option<u64>);
 #[must_use]
 pub fn peak_open() -> PeakWindow {
     if peak_per_interval().is_err() {
-        return PeakWindow(None, memory().ok().map(|m| m.rss_kib));
+        return PeakWindow(None, memory().ok().map(|m| (m.rss_kib, m.threads)));
     }
     let mut w = PEAKS
         .lock()
@@ -149,7 +159,7 @@ pub fn peak_open() -> PeakWindow {
             *p = (*p).max(m.hwm_kib);
         }
         if reset_hwm().is_err() {
-            return PeakWindow(None, Some(m.rss_kib));
+            return PeakWindow(None, Some((m.rss_kib, m.threads)));
         }
     }
     let slot = w.iter().position(Option::is_none).unwrap_or_else(|| {
@@ -157,7 +167,7 @@ pub fn peak_open() -> PeakWindow {
         w.len() - 1
     });
     w[slot] = Some(0);
-    PeakWindow(Some(slot), Some(m.rss_kib))
+    PeakWindow(Some(slot), Some((m.rss_kib, m.threads)))
 }
 
 /// Closes a peak interval: `VmRSS` now, the interval's peak (`VmHWM`
@@ -173,12 +183,14 @@ pub fn peak_close(p: PeakWindow) -> Result<Memory, String> {
     let m = memory();
     let raised = p.0.and_then(|slot| w.get_mut(slot).and_then(Option::take));
     let m = m?;
-    let start_rss_kib =
+    let (start_rss_kib, start_threads) =
         p.1.ok_or("/proc/self/status could not be read at the interval's start")?;
     Ok(Memory {
         rss_kib: m.rss_kib,
         hwm_kib: raised.map_or(m.hwm_kib, |r| r.max(m.hwm_kib)),
         start_rss_kib,
+        threads: m.threads,
+        start_threads,
     })
 }
 
@@ -194,9 +206,15 @@ pub struct Io {
     pub syscr: u64,
     /// Write system calls.
     pub syscw: u64,
-    /// Bytes fetched from the storage layer.
+    /// The kernel's `read_bytes`: bytes this process caused to be fetched
+    /// from the storage layer (block device reads), not the bytes lpg
+    /// read.
     pub read_bytes: u64,
-    /// Bytes sent to the storage layer.
+    /// The kernel's `write_bytes`: bytes of page-cache folios this process
+    /// dirtied, charged when a folio is dirtied, for the whole folio (rmp
+    /// #259 FINDING FD11: 230.9 MB charged for 18.75 MB that lpg wrote, on
+    /// ext4 with large folios). Not the bytes lpg wrote: those are the
+    /// counting `Storage` bytes (rmp #270).
     pub write_bytes: u64,
 }
 

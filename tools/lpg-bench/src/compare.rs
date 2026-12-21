@@ -651,6 +651,7 @@ pub fn compare(args: &CompareArgs, results_root: &Path) -> Result<Outcome, Strin
             warnings: BTreeSet::new(),
             tmpfs: false,
             commits: BTreeSet::new(),
+            probes: Vec::new(),
         });
         let mut check_sets: Vec<CheckSet> = Vec::new();
         let mut seeds_used: Vec<(String, Vec<String>)> = Vec::new();
@@ -699,6 +700,8 @@ pub fn compare(args: &CompareArgs, results_root: &Path) -> Result<Outcome, Strin
                 comp.warnings.extend(pr.warnings());
                 comp.tmpfs |= pr.tmpfs();
                 comp.commits.insert(pr.commit());
+                comp.probes
+                    .push(crate::competition::ProbeFloor::of(&pr.header, &pr.end));
                 if first_env[k].is_none() {
                     let props = pr.header["properties"]
                         .as_object()

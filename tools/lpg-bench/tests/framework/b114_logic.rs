@@ -128,7 +128,7 @@ fn rate_paced_sequence_never_starts_early() {
     assert!(seq[0].elapsed_ns >= 1_900_000_000);
     // Each child records its response time from its scheduled start.
     let points = b.run_data().points();
-    let l = &points.latency()["Count"];
+    let l = points.latency("Count").unwrap();
     assert_eq!((l.service.len(), l.response.len()), (20, 20));
     assert!(l.response.max() >= l.service.min());
 }

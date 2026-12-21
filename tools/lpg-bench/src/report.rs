@@ -38,12 +38,11 @@
 use std::borrow::Borrow as _;
 use std::collections::BTreeMap;
 
-use hdrhistogram::Histogram;
-
-use crate::probes::Measure;
-use crate::probes::alloc::{FREES_UNAVAILABLE, PEAK_UNAVAILABLE};
+use crate::probes::alloc::FREES_UNAVAILABLE;
+use crate::probes::metrics::{MetricDelta, MetricKind};
+use crate::probes::{Measure, SHARED_OVERLAP};
 use crate::run::PerfRunData;
-use crate::stats::{Latency, Outcome, TaskStats};
+use crate::stats::{Distribution, Latency, Outcome, TaskStats};
 use crate::task::{PerfTask, Registry, TaskCtx, TaskError, TaskSpec, no_params};
 
 /// The six report kinds.
@@ -227,8 +226,117 @@ fn avg(total: u64, runs: u64) -> u64 {
     total / runs.max(1)
 }
 
+/// Why a metric column of a name lpg never emitted is unavailable (rmp
+/// #274; before, the cell printed `0`).
+pub const METRIC_NEVER_EMITTED: &str = "lpg emitted no metric of this name in this process (no counter update, no \
+     gauge, no histogram sample inside a measured interval): the cell is not a 0";
+
+/// A hardware counter's cell (rmp #274): the raw count over the time the
+/// counter was on the PMU, with the share of its enabled time it ran when
+/// the kernel multiplexed it (the count is then partial, and is not
+/// scaled: rmp #115).
+///
+/// # Errors
+///
+/// The counter never ran, or was never enabled, in the interval.
+pub fn hw_cell(v: &crate::probes::hw::HwValue) -> Measure<String> {
+    if v.enabled_ns == 0 {
+        return Err("the counter was not enabled in the interval".to_owned());
+    }
+    if v.running_ns == 0 {
+        return Err(
+            "the kernel multiplexed the counter out of the PMU for the whole interval".to_owned(),
+        );
+    }
+    if v.running_ns >= v.enabled_ns {
+        Ok(v.count.to_string())
+    } else {
+        #[allow(clippy::cast_precision_loss)]
+        let pct = 100.0 * v.running_ns as f64 / v.enabled_ns as f64;
+        Ok(format!("{} ({pct:.1}% on PMU)", v.count))
+    }
+}
+
+/// The metric columns of `name` (rmp #274), by the kind lpg emitted it
+/// as: a counter's increase `[Δ]`; a gauge's value at the end `[end]`; a
+/// histogram's sample count `[samples]` and its p50 and p99 (HdrHistogram
+/// buckets at 3 significant digits; the exact value when there is one
+/// sample); one column unavailable with [`METRIC_NEVER_EMITTED`] for a
+/// name lpg never emitted.
+fn metric_columns(name: &str, kind: Option<MetricKind>) -> Vec<Col> {
+    fn get<'a>(s: &'a TaskStats, name: &str) -> Result<Option<&'a MetricDelta>, String> {
+        if s.resources.overlap {
+            return Err(SHARED_OVERLAP.to_owned());
+        }
+        Ok(s.resources.metrics.get(name))
+    }
+    let n = name.to_owned();
+    match kind {
+        None => vec![Col {
+            header: format!("{name}[n/a]"),
+            io: false,
+            cell: Box::new(|_| Err(METRIC_NEVER_EMITTED.to_owned())),
+        }],
+        Some(MetricKind::Counter) => vec![Col {
+            header: format!("{name}[Δ]"),
+            io: false,
+            cell: Box::new(move |s| match get(s, &n)? {
+                Some(MetricDelta::Counter(c)) => Ok(c.to_string()),
+                // A counter lpg updates is not in a delta when it did not
+                // move in the runs: its increase is 0.
+                None => Ok("0".to_owned()),
+                Some(_) => Err(format!("{n} is not a counter in these runs")),
+            }),
+        }],
+        Some(MetricKind::Gauge) => vec![Col {
+            header: format!("{name}[end]"),
+            io: false,
+            cell: Box::new(move |s| match get(s, &n)? {
+                Some(MetricDelta::Gauge(g)) => Ok(g.to_string()),
+                None => Err("lpg had not set this gauge by the end of these runs".to_owned()),
+                Some(_) => Err(format!("{n} is not a gauge in these runs")),
+            }),
+        }],
+        Some(MetricKind::Histogram) => {
+            let hist = |s: &TaskStats,
+                        n: &str|
+             -> Result<Option<crate::probes::metrics::HistDelta>, String> {
+                match get(s, n)? {
+                    Some(MetricDelta::Histogram(h)) => Ok(Some(h.clone())),
+                    None => Ok(None),
+                    Some(_) => Err(format!("{n} is not a histogram in these runs")),
+                }
+            };
+            let q = move |quantile: f64, n: String| -> Cell {
+                Box::new(move |s| match hist(s, &n)? {
+                    Some(h) if h.count == 1 => Ok(h.sum.to_string()),
+                    Some(h) if h.count > 1 => Ok(h.value_at_quantile(quantile).to_string()),
+                    _ => Err("lpg recorded no sample of this histogram in these runs".to_owned()),
+                })
+            };
+            vec![
+                Col {
+                    header: format!("{name}[samples]"),
+                    io: false,
+                    cell: Box::new(move |s| Ok(hist(s, &n)?.map_or(0, |h| h.count).to_string())),
+                },
+                Col {
+                    header: format!("{name}[p50]"),
+                    io: false,
+                    cell: q(0.5, name.to_owned()),
+                },
+                Col {
+                    header: format!("{name}[p99]"),
+                    io: false,
+                    cell: q(0.99, name.to_owned()),
+                },
+            ]
+        }
+    }
+}
+
 fn columns(
-    metrics: &[String],
+    metrics: &[(String, Option<MetricKind>)],
     hw_on: bool,
     ovh: Result<crate::probes::calibrate::AllocOverhead, String>,
 ) -> Vec<Col> {
@@ -374,9 +482,12 @@ fn columns(
         Col {
             header: "avgPeakUp[B]".into(),
             io: false,
+            // rmp #275: below the allocator's counting resolution the
+            // peak is unavailable, never 0.
             cell: Box::new(|s| match &s.resources.alloc {
-                Ok(a) if a.peak_available => Ok(avg(a.peak_above_start(), s.num_runs).to_string()),
-                Ok(_) => Err(PEAK_UNAVAILABLE.to_owned()),
+                Ok(a) => a
+                    .peak_above_start_measured()
+                    .map(|p| avg(p, s.num_runs).to_string()),
                 Err(e) => Err(e.clone()),
             }),
         },
@@ -435,15 +546,29 @@ fn columns(
                     .map(|f| format!("{:.3}", (f.cpu.user_us + f.cpu.sys_us) as f64 / 1e3))
             }),
         },
+        // rmp #270: the bytes lpg read and wrote through its `Storage`,
+        // counted exactly by the counting wrapper; `/proc/self/io`
+        // `write_bytes` charges whole page-cache folios (rmp #259 FINDING
+        // FD11) and stays in the results file only, under `io`.
         Col {
-            header: "read_bytes[B]".into(),
+            header: "st.read_bytes[B]".into(),
             io: true,
-            cell: Box::new(|s| s.resources.io.clone().map(|i| i.read_bytes.to_string())),
+            cell: Box::new(|s| {
+                s.resources
+                    .storage
+                    .clone()
+                    .map(|c| c.read_bytes().to_string())
+            }),
         },
         Col {
-            header: "write_bytes[B]".into(),
+            header: "st.write_bytes[B]".into(),
             io: true,
-            cell: Box::new(|s| s.resources.io.clone().map(|i| i.write_bytes.to_string())),
+            cell: Box::new(|s| {
+                s.resources
+                    .storage
+                    .clone()
+                    .map(|c| c.write_bytes().to_string())
+            }),
         },
         Col {
             header: "st.ops[#]".into(),
@@ -472,31 +597,24 @@ fn columns(
         },
     ];
     if hw_on {
+        // rmp #274: user space only (`exclude_kernel`, rmp #115), so the
+        // headers carry perf's `:u` modifier.
         for (i, (name, _)) in crate::probes::hw::EVENTS.iter().enumerate() {
             c.push(Col {
-                header: format!("{name}[#]"),
+                header: format!("{name}:u[#]"),
                 io: false,
                 cell: Box::new(move |s| {
                     s.resources
                         .hw
-                        .clone()
-                        .map(|h| h.values[i].count.to_string())
+                        .as_ref()
+                        .map_err(Clone::clone)
+                        .and_then(|h| hw_cell(&h.values[i]))
                 }),
             });
         }
     }
-    for m in metrics {
-        let name = m.clone();
-        c.push(Col {
-            header: format!("{m}[Δ]"),
-            io: false,
-            cell: Box::new(move |s| {
-                Ok(s.resources
-                    .metrics
-                    .get(&name)
-                    .map_or_else(|| "0".to_owned(), |d| d.value().to_string()))
-            }),
-        });
+    for (m, kind) in metrics {
+        c.extend(metric_columns(m, *kind));
     }
     c
 }
@@ -550,20 +668,35 @@ fn notes(
 }
 
 fn latency_line(name: &str, l: &Latency) -> Vec<String> {
-    let q = |h: &Histogram<u64>| {
+    let q = |h: &Distribution| {
         let us = |v: u64| {
             #[allow(clippy::cast_precision_loss)]
             let x = v as f64 / 1e3;
             format!("{x:.1}")
         };
+        let b = h.buckets();
+        // One sample: every percentile is that sample, known exactly
+        // (rmp #274), not its bucket's top.
+        let pq = |q: f64| {
+            if h.len() == 1 {
+                us(h.max())
+            } else {
+                us(b.value_at_quantile(q))
+            }
+        };
         format!(
             "n={} p50={} p90={} p99={} p99.9={} max={}",
             h.len(),
-            us(h.value_at_quantile(0.5)),
-            us(h.value_at_quantile(0.9)),
-            us(h.value_at_quantile(0.99)),
-            us(h.value_at_quantile(0.999)),
-            us(h.max())
+            pq(0.5),
+            pq(0.9),
+            pq(0.99),
+            pq(0.999),
+            // Exact to the nanosecond (rmp #274).
+            {
+                #[allow(clippy::cast_precision_loss)]
+                let x = h.max() as f64 / 1e3;
+                format!("{x:.3}")
+            }
         )
     };
     let mut out = vec![format!("  {name} service time [µs]: {}", q(&l.service))];
@@ -590,6 +723,14 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
                 .collect()
         })
         .unwrap_or_default();
+    let agg = run.probes().metrics();
+    let metrics: Vec<(String, Option<MetricKind>)> = metrics
+        .into_iter()
+        .map(|m| {
+            let k = agg.kind_of(&m);
+            (m, k)
+        })
+        .collect();
     let hw = run.probes().hw_status();
     let tmpfs = run.environment().tmpfs();
     let ovh = run.calibration().alloc_overhead.clone();
@@ -601,6 +742,9 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
             header: "cache".into(),
             io: true,
             cell: Box::new(move |s| {
+                if s.resources.overlap {
+                    return Err(SHARED_OVERLAP.to_owned());
+                }
                 crate::cache::diagnose_stats(s, &t)
                     .verdict
                     .map(|v| v.name().to_owned())
@@ -623,7 +767,8 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
         }
     }));
     header.push("notes".into());
-    let mut unavailable: BTreeMap<String, String> = BTreeMap::new();
+    // Every distinct reason of each column, with the rows it applies to.
+    let mut unavailable: BTreeMap<String, Vec<(String, Vec<String>)>> = BTreeMap::new();
     let mut table: Vec<Vec<String>> = Vec::new();
     for row in &r.rows {
         let mut line = vec![
@@ -636,7 +781,11 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
                 Some(s) => match (c.cell)(s) {
                     Ok(v) => line.push(v),
                     Err(e) => {
-                        unavailable.entry(c.header.clone()).or_insert(e);
+                        let reasons = unavailable.entry(c.header.clone()).or_default();
+                        match reasons.iter_mut().find(|(r, _)| *r == e) {
+                            Some((_, rows)) => rows.push(row.name.clone()),
+                            None => reasons.push((e, vec![row.name.clone()])),
+                        }
                         line.push("n/a".into());
                     }
                 },
@@ -740,11 +889,27 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
     if let Err(e) = &hw {
         out.push_str(&format!("hardware counters: unavailable: {e}\n"));
     }
-    for (col, why) in &unavailable {
-        out.push_str(&format!("n/a in {col}: {why}\n"));
+    for (col, reasons) in &unavailable {
+        if let [(why, _)] = reasons.as_slice() {
+            out.push_str(&format!("n/a in {col}: {why}\n"));
+            continue;
+        }
+        for (why, rows) in reasons {
+            let mut names = rows.clone();
+            names.dedup();
+            out.push_str(&format!("n/a in {col} ({}): {why}\n", names.join(", ")));
+        }
+    }
+    if hw.is_ok() {
+        out.push_str(
+            "hardware counters: user space only (perf_event_attr.exclude_kernel = 1; perf's :u \
+             modifier): kernel cycles and instructions are not counted; a count marked (x% on \
+             PMU) ran that share of its enabled time and is the raw, unscaled count\n",
+        );
     }
     out.push_str(
-        "notes: shared = process-wide figures shared with concurrent tasks; batch = shorter than \
+        "notes: shared = process-wide figures shared with concurrent tasks (a row aggregating \
+         several runs that include a shared one shows its process-wide columns n/a, rmp #271); batch = shorter than \
          100 empty probe intervals, batch as { X > : N; allocProbe>1% = the counting allocator \
          added more than 1 % to the elapsed time (allocProbe column; alloc.count=false times \
          without it); multiplexed = hardware counters not on the PMU the whole time; failed N = runs that failed, were refused or timed out\n",
@@ -753,9 +918,15 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
         "columns: alloc[B] and allocs[#] count the measured code only; fwkAlloc[B] = bytes the \
          framework allocated inside the window (rmp #246); avgHeapStart[B] = live heap at the \
          run's start, avgPeakUp[B] = the run's heap peak above it (rmp #275; the peak counts \
-         every live block of the process); avgRSSStart[KiB] and avgHWMUp[KiB] = the same for \
-         the resident set (VmRSS, VmHWM); fwk[ms] and fwkCPU[ms] = the framework's sections \
-         inside the window, summed over threads (rmp #272); none is subtracted from another\n",
+         every live block of the process; n/a below the allocator's counting resolution, 64 KiB \
+         x the threads alive in the window, rmp #275); avgRSSStart[KiB] and avgHWMUp[KiB] = the \
+         same for the resident set (VmRSS, VmHWM); fwk[ms] and fwkCPU[ms] = the framework's \
+         sections inside the window, summed over threads (rmp #272); st.read_bytes[B] and \
+         st.write_bytes[B] = bytes lpg read and wrote through its Storage, all file kinds \
+         (counting Storage, exact; rmp #270); metric[Δ] = a counter's increase, metric[end] = \
+         a gauge's value at the end of the last run, metric[samples], [p50], [p99] = a \
+         histogram's samples and percentiles (HdrHistogram, 3 significant digits; the exact \
+         value for one sample; rmp #274); none is subtracted from another\n",
     );
     out.push_str(
         "durability: lpg has no mode that turns fsync off, so no durability setting exists\n",
@@ -786,18 +957,20 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
         }
     }
     let points = run.points();
-    let lat = points.latency();
     let mut seen = std::collections::BTreeSet::new();
     let mut lines = Vec::new();
     for row in &r.rows {
         if seen.insert(row.name.clone())
-            && let Some(l) = lat.get(&row.name)
+            && let Some(l) = points.latency(&row.name)
         {
             lines.extend(latency_line(&row.name, l));
         }
     }
     if !lines.is_empty() {
-        out.push_str("latency (HdrHistogram, 3 significant digits):\n");
+        out.push_str(
+            "latency (percentiles: HdrHistogram, 3 significant digits; max: the exact largest \
+             run):\n",
+        );
         for l in lines {
             out.push_str(&l);
             out.push('\n');

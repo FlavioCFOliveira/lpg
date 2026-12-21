@@ -300,10 +300,11 @@ fn proc_parsers() {
         ),
         (1, 2, 3, 4, 5, 6)
     );
-    let m =
-        lpg_bench::probes::procfs::parse_status("Name:\tx\nVmHWM:\t  2048 kB\nVmRSS:\t  1024 kB\n")
-            .unwrap();
-    assert_eq!((m.rss_kib, m.hwm_kib), (1024, 2048));
+    let m = lpg_bench::probes::procfs::parse_status(
+        "Name:\tx\nVmHWM:\t  2048 kB\nVmRSS:\t  1024 kB\nThreads:\t7\n",
+    )
+    .unwrap();
+    assert_eq!((m.rss_kib, m.hwm_kib, m.threads), (1024, 2048, 7));
 }
 
 /// rmp #122 DECISION: the calibration measures the counting allocator's

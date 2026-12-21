@@ -247,7 +247,7 @@ fn latency_percentiles_equal_hdrhistogram() {
         points.mark_end(p, stat("L", 0, 0, v, 1, Outcome::Ok), None);
         reference.record(v).unwrap();
     }
-    let l = &points.latency()["L"];
+    let l = points.latency("L").unwrap();
     for (q, want) in [
         (0.5, 500),
         (0.9, 900),
@@ -273,7 +273,7 @@ fn latency_percentiles_equal_hdrhistogram() {
         );
         reference.record(v).unwrap();
     }
-    let l = &points.latency()["M"];
+    let l = points.latency("M").unwrap();
     for q in [0.5, 0.9, 0.99, 0.999] {
         assert_eq!(
             l.service.value_at_quantile(q),
