@@ -181,6 +181,12 @@ impl<'a> Line<'a> {
             w.field("elapsed_ns", &f.elapsed_ns);
             w.field("runs", &f.runs);
             w.field("sections", &f.sections);
+            // rmp #311, #312: thread exits in no section, calibrated.
+            w.field("thread_exit_cal_ns", &f.thread_exit_cal_ns);
+            w.field("thread_exits", &f.thread_exits);
+            // rmp #308: framework threads' lifetimes and blocked waits.
+            w.field("threads_ns", &f.threads_ns);
+            w.field("waits_ns", &f.waits_ns);
             w.close();
         });
         self.measure("hw", &r.hw, |w, h| {
@@ -202,6 +208,9 @@ impl<'a> Line<'a> {
         });
         self.measure("io", &r.io, |w, i| {
             w.open();
+            // rmp #314: the probes' own reads that rchar and syscr hold.
+            w.field("probe_rchar", &i.probe_rchar);
+            w.field("probe_reads", &i.probe_reads);
             w.field("rchar", &i.rchar);
             w.field("read_bytes", &i.read_bytes);
             w.field("syscr", &i.syscr);

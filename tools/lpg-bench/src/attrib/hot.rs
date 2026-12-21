@@ -545,6 +545,102 @@ pub struct HeapTally {
     pub bytes: u64,
     /// Per site: allocations and bytes.
     pub sites: BTreeMap<String, (u64, u64)>,
+    /// The framework's allocations in the task's windows, totalled apart
+    /// and in no site ([`framework_frame`]; rmp #309): allocations and
+    /// bytes.
+    pub framework: (u64, u64),
+}
+
+/// The framework's modules (rmp #309): the executor, the probes, the hooks
+/// and extras, the statistics, the record spool and the results file. They
+/// run in the framework's counting scope (`probes::alloc::framework`), so
+/// the counting allocator counts their allocations aside, as `fwkAlloc`.
+const FRAMEWORK_MODULES: [&str; 6] = [
+    "lpg_bench::exec",
+    "lpg_bench::probes",
+    "lpg_bench::ext",
+    "lpg_bench::stats",
+    "lpg_bench::spool",
+    "lpg_bench::results",
+];
+
+/// What the frames of a stack, innermost first, say of its allocation
+/// (rmp #309).
+#[derive(Debug, Clone, Copy, Default)]
+struct FrameClass {
+    /// [`framework_frame`] of the innermost frame of lpg or lpg_bench.
+    innermost: Option<bool>,
+    /// Whether any frame is of lpg_bench.
+    bench: bool,
+    /// Whether any frame is the measured logic's entry ([`logic_frame`]).
+    logic: bool,
+}
+
+impl FrameClass {
+    /// Adds a frame outer to those added before.
+    fn add(&mut self, f: &str) {
+        if self.innermost.is_none() {
+            self.innermost = framework_frame(f);
+        }
+        self.bench |= f.contains("lpg_bench::");
+        self.logic |= logic_frame(f);
+    }
+
+    /// Adds the frames of `o`, outer to those added before.
+    fn outer(&mut self, o: &FrameClass) {
+        if self.innermost.is_none() {
+            self.innermost = o.innermost;
+        }
+        self.bench |= o.bench;
+        self.logic |= o.logic;
+    }
+
+    /// Whether the allocation is the framework's: its innermost lpg or
+    /// lpg_bench frame is in a framework module, or the stack runs
+    /// lpg_bench code outside the measured logic (a task's set-up and
+    /// tear-down, the feeds they call, the executor's sections). A stack
+    /// without lpg_bench frames (lpg's own threads, a thread's start-up)
+    /// is measured.
+    fn framework(&self) -> bool {
+        self.innermost == Some(true) || (self.bench && !self.logic)
+    }
+}
+
+/// Whether a demangled function is the entry of a task's measured logic:
+/// the executor's call of `do_logic`, or a `do_logic` (rmp #309).
+#[must_use]
+pub fn logic_frame(f: &str) -> bool {
+    f.starts_with("lpg_bench::exec::logic")
+        || f.starts_with("lpg_bench::exec::limited_logic")
+        || (f.contains(" as lpg_bench::task::PerfTask>::do_logic"))
+}
+
+/// Whether a demangled function is of `lpg_bench`'s framework modules
+/// (`Some(true)`), of another `lpg_bench` module or of `lpg`
+/// (`Some(false)`), or of neither crate (`None`), by its path or, for a
+/// method, its type's or trait's path (rmp #309).
+#[must_use]
+pub fn framework_frame(f: &str) -> Option<bool> {
+    // `<T as Trait>::m` and `<T>::m`: the type's path, then the trait's.
+    let paths: Vec<&str> = match f.strip_prefix('<') {
+        Some(rest) => {
+            let (ty, tr) = rest.split_once(" as ").map_or((rest, ""), |(a, b)| (a, b));
+            vec![ty, tr]
+        }
+        None => vec![f],
+    };
+    for p in paths {
+        if p.starts_with("lpg_bench::") {
+            return Some(FRAMEWORK_MODULES.iter().any(|m| {
+                p.strip_prefix(m)
+                    .is_some_and(|r| r.is_empty() || r.starts_with("::") || r.starts_with('>'))
+            }));
+        }
+        if p.starts_with("lpg::") {
+            return Some(false);
+        }
+    }
+    None
 }
 
 /// Whether a function is part of the allocator path, not a site.
@@ -592,8 +688,14 @@ pub fn attribute_heap(
     attribute_heap_read(text.as_bytes(), names, marker_base)
 }
 
-/// A task's allocations, bytes, and per site id (allocations, bytes).
-type SiteTally = (u64, u64, std::collections::HashMap<u32, (u64, u64)>);
+/// A task's allocations, bytes, per site id (allocations, bytes), and the
+/// framework's (allocations, bytes).
+type SiteTally = (
+    u64,
+    u64,
+    std::collections::HashMap<u32, (u64, u64)>,
+    (u64, u64),
+);
 
 /// [`attribute_heap`] over a reader, one line at a time (rmp #193 defect
 /// (c), #217): the memory it holds grows with the recording's strings,
@@ -628,12 +730,18 @@ pub fn attribute_heap_read(
     let only = intern("[allocator only]".to_owned(), &mut name_of);
     // ip index → function name.
     let mut ips: Vec<u32> = vec![empty];
+    // ip index → its frames' classes (inlined frames included,
+    // [`FrameClass`]).
+    let mut ip_fw: Vec<FrameClass> = vec![FrameClass::default()];
     // trace index → (ip index, parent).
     let mut traces: Vec<(usize, usize)> = vec![(0, 0)];
     // info index → (size, trace).
     let mut infos: Vec<(u64, usize)> = Vec::new();
     let mut open: BTreeMap<u64, ()> = BTreeMap::new();
     let mut site_of: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+    // trace index → whether the allocation is the framework's: its
+    // innermost frame of lpg or lpg_bench is in a framework module.
+    let mut fw_of: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
     let mut tallies: BTreeMap<&str, SiteTally> = BTreeMap::new();
     let base = marker_base as u64;
     let max_run = names.keys().max().copied().unwrap_or(0);
@@ -660,6 +768,17 @@ pub fn attribute_heap_read(
                 strings.push(it.next().unwrap_or("").to_owned());
             }
             "i" => {
+                // Every frame of the instruction pointer, inlined ones
+                // after the function they were inlined into: the last is
+                // the innermost.
+                let mut class = FrameClass::default();
+                let frames: Vec<u64> = line.split(' ').skip(3).step_by(3).filter_map(hex).collect();
+                for &fi in frames.iter().rev() {
+                    if let Some(s) = strings.get(usize::try_from(fi).unwrap_or(0)) {
+                        class.add(&format!("{:#}", rustc_demangle::demangle(s)));
+                    }
+                }
+                ip_fw.push(class);
                 let mut toks = line.split(' ');
                 let (_, ip, module, function) =
                     (toks.next(), toks.next(), toks.next(), toks.next());
@@ -716,6 +835,20 @@ pub fn attribute_heap_read(
                 if open.is_empty() {
                     continue;
                 }
+                let framework = *fw_of.entry(trace).or_insert_with(|| {
+                    let mut stack = FrameClass::default();
+                    let mut t = trace;
+                    let mut guard = 0;
+                    while t != 0 && guard < 4096 {
+                        let (ip, parent) = traces.get(t).copied().unwrap_or((0, 0));
+                        if let Some(c) = ip_fw.get(ip) {
+                            stack.outer(c);
+                        }
+                        t = parent;
+                        guard += 1;
+                    }
+                    stack.framework()
+                });
                 let site = *site_of.entry(trace).or_insert_with(|| {
                     let mut t = trace;
                     let mut guard = 0;
@@ -739,6 +872,11 @@ pub fn attribute_heap_read(
                     }
                     seen.push(name);
                     let h = tallies.entry(name).or_default();
+                    if framework {
+                        h.3.0 += 1;
+                        h.3.1 += size;
+                        continue;
+                    }
                     h.0 += 1;
                     h.1 += size;
                     let e = h.2.entry(site).or_default();
@@ -751,7 +889,7 @@ pub fn attribute_heap_read(
     }
     Ok(tallies
         .into_iter()
-        .map(|(task, (allocations, bytes, sites))| {
+        .map(|(task, (allocations, bytes, sites, framework))| {
             (
                 task.to_owned(),
                 HeapTally {
@@ -761,6 +899,7 @@ pub fn attribute_heap_read(
                         .into_iter()
                         .map(|(s, v)| (name_of[s as usize].clone(), v))
                         .collect(),
+                    framework,
                 },
             )
         })
@@ -878,7 +1017,8 @@ pub fn post_process(dir: &Path, heap: bool) -> Result<String, String> {
             .ok_or_else(|| format!("no heaptrack recording in {}", dir.display()))?;
         let tallies = attribute_recording(&rec, &names)?;
         out.push_str(&format!(
-            "\n------------> Allocation sites per task (heaptrack, top {TOP_N} by bytes and by count; marker allocations at task boundaries excluded)\n"
+            "\n------------> Allocation sites per task (heaptrack, top {TOP_N} by bytes and by count; the markers at the allocation windows' edges are in no window and no counter; allocations whose innermost lpg or lpg_bench frame, inlined frames included, is in the framework's modules ({}), or whose stack runs lpg_bench code outside a task's do_logic (set-up, tear-down, the executor), are the framework's, totalled apart and in no site; lpg's threads' allocations while a framework section runs are counted as the task's here, aside by the counting allocator, rmp #309)\n",
+            FRAMEWORK_MODULES.join(", ")
         ));
         let mut tj = Vec::new();
         for (task, h) in &tallies {
@@ -892,8 +1032,8 @@ pub fn post_process(dir: &Path, heap: bool) -> Result<String, String> {
             );
             let _ = writeln!(
                 out,
-                "  {task}: {} allocations, {} B",
-                h.allocations, h.bytes
+                "  {task}: {} allocations, {} B; framework's, apart: {} allocations, {} B",
+                h.allocations, h.bytes, h.framework.0, h.framework.1
             );
             for (s, b) in &by_bytes {
                 let _ = writeln!(out, "    bytes {b:>14}  {s}");
@@ -911,6 +1051,7 @@ pub fn post_process(dir: &Path, heap: bool) -> Result<String, String> {
             );
             tj.push(
                 json!({ "task": task, "allocations": h.allocations, "bytes": h.bytes,
+                "framework_allocations": h.framework.0, "framework_bytes": h.framework.1,
                 "by_bytes": by_bytes, "by_count": by_count }),
             );
         }

@@ -1,4 +1,4 @@
-# mod-alloc 1.1.0, vendored with six patches
+# mod-alloc 1.1.0, vendored with seven patches
 
 * **Source:** crates.io `mod-alloc` 1.1.0 (Apache-2.0, Copyright James
   Gober; `LICENSE` kept unchanged), repository
@@ -112,6 +112,13 @@
   never in an enclosing window's measured counts. Patch 4 alone counts
   only the calling thread aside (rmp #290 FINDING 2594). Cost: one
   relaxed load per counted event of a thread not counting aside.
+* **Patch 7** (`src/lib.rs`, `system_block`; rmp #309): a block
+  allocated from `System` and freed at once, outside every counter, for
+  the heap-profiling markers of lpg-bench (`probes::alloc::marker`). A
+  marker allocated through the global allocator was counted as a
+  framework allocation and its 118 MiB raised every enclosing window's
+  live heap peak (rmp #306 FINDING 2736). No change to the allocation
+  path.
 * **Why vendored:** lpg-bench forbids `unsafe`, so it cannot define its own
   `GlobalAlloc`; no later release of `mod-alloc` exists (crates.io index,
   2026-12-14). Wired through `[patch.crates-io]` in lpg-bench's

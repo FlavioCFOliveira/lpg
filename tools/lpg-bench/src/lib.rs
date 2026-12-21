@@ -150,7 +150,9 @@ impl Benchmark {
         }
         let root = exec::build(&tree, registry, &config, 0).map_err(BenchError::Build)?;
         let mut run = PerfRunData::new(config, opts).map_err(BenchError::Setup)?;
-        run.calibrate_edges(exec::max_width(&root));
+        let width = exec::max_width(&root);
+        run.calibrate_edges(width);
+        run.calibrate_exits(exec::unsectioned_exits(&root, false), width);
         Ok(Benchmark { run, tree, root })
     }
 

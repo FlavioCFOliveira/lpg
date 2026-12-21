@@ -242,6 +242,12 @@ impl Profiler {
                 if !table.is_file() {
                     return Err(format!("strace wrote no table in {}", dir.display()));
                 }
+                // rmp #314: the table's header states that it is the
+                // whole process's, the framework's own I/O included.
+                let text = std::fs::read_to_string(&table)
+                    .map_err(|e| format!("read {}: {e}", table.display()))?;
+                std::fs::write(&table, format!("{}\n{text}", trace_header()))
+                    .map_err(|e| format!("write {}: {e}", table.display()))?;
                 Ok(vec![table])
             }
             Profiler::Heap => {
@@ -278,6 +284,15 @@ impl Profiler {
             }
         }
     }
+}
+
+/// The header of the `--trace io` table (rmp #314).
+#[must_use]
+pub fn trace_header() -> String {
+    format!(
+        "# strace -f -c of the whole lpg-bench process, lpg and the framework together: {}",
+        crate::report::PROCESS_IO_NOTE
+    )
 }
 
 /// How `perf script` treats inlined functions, stated next to every CPU

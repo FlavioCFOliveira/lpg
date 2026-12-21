@@ -173,6 +173,11 @@ pub struct Counts {
     pub read_bytes: u64,
     /// `rchar`.
     pub rchar: u64,
+    /// The framework probes' read system calls that the process-wide
+    /// `syscr` holds, and their bytes, which `rchar` holds (rmp #314).
+    pub probe_reads: u64,
+    /// See [`Counts::probe_reads`].
+    pub probe_rchar: u64,
 }
 
 /// `a / b`, `None` when `b` is 0.
@@ -248,14 +253,17 @@ pub fn diagnose(c: &Counts, t: &Thresholds) -> Diagnosis {
     let disk_limit = t.disk_min * c.rchar as f64;
     let disk = c.read_bytes as f64 > disk_limit;
     let figures = format!(
-        "hits {} faults {} hit ratio {} evictions/fault {} read_bytes {} rchar {} (limit {:.0})",
+        "hits {} faults {} hit ratio {} evictions/fault {} read_bytes {} rchar {} (limit {:.0}; \
+         process-wide: {} B of it in {} reads are the framework probes' own, rmp #314)",
         c.hits,
         c.faults,
         f3(hit),
         f3(epf),
         c.read_bytes,
         c.rchar,
-        disk_limit
+        disk_limit,
+        c.probe_rchar,
+        c.probe_reads
     );
     let Some(hit) = hit else {
         return Diagnosis {
@@ -345,6 +353,8 @@ pub fn counts_of(s: &TaskStats) -> Result<Counts, String> {
         },
         read_bytes: io.read_bytes,
         rchar: io.rchar,
+        probe_reads: io.probe_reads,
+        probe_rchar: io.probe_rchar,
     })
 }
 

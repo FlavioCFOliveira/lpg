@@ -266,6 +266,15 @@ impl AllocDelta {
 pub const NOT_COUNTED: &str = "alloc.count=false: this run times without the counting allocator, so it counts \
      no allocation";
 
+/// A heap-profiling marker (rmp #309): a block of `size` bytes allocated
+/// from the System allocator and freed at once, outside every counter of
+/// the counting allocator (vendored mod-alloc patch 7), so that no window
+/// counts it, as an allocation, in `fwkAlloc[B]` or in a heap peak, while
+/// heaptrack, which intercepts `malloc`, records it.
+pub fn marker(size: usize) {
+    mod_alloc::system_block(size);
+}
+
 /// Whether allocation events are counted (they are unless
 /// [`stop_counting`] ran).
 #[must_use]

@@ -122,14 +122,12 @@ fn shape(thread: &str, depth: usize, start: u64, end: u64) -> RunShape {
     }
 }
 
-/// rmp #285: a run's thread time counts each framework thread it started
-/// once, for that thread's lifetime (first run start to last run end), at
-/// any depth, and leaves out the time each thread waits for the clones of
-/// its own parallel blocks (coordinator decision: clones only): two
-/// parallel blocks of widths 2 and 4 in a row, one clone running a
-/// parallel block of its own inside a task.
+/// rmp #285: a run's framework threads are the threads it started
+/// directly (two parallel blocks of widths 2 and 4 in a row, one clone
+/// running a parallel block of its own inside a task); its thread time
+/// is no longer derived from the runs' shapes (rmp #308).
 #[test]
-fn structure_sums_the_lifetimes_of_started_threads() {
+fn structure_counts_started_threads() {
     let stats = vec![
         shape("0", 0, 0, 1000),
         // Block 1, width 2.
@@ -148,50 +146,22 @@ fn structure_sums_the_lifetimes_of_started_threads() {
         shape("0.2.3", 1, 452, 600),
     ];
     let s = structure(&stats);
-    // Each thread's span less its waits: 0.2.0 waits 890 - 465 = 425.
-    let b1 = (350 - 20) + (390 - 15);
-    let b2 = (900 - 460 - 425) + (880 - 470) + (700 - 455) + (980 - 500) + (600 - 452);
-    let own = |k: usize| stats[k].mono_end_ns - stats[k].mono_start_ns - s[k].wait_ns;
-    assert_eq!(
-        (s[0].wait_ns, s[0].descendant_ns),
-        (390 + 540, b1 + b2),
-        "root"
-    );
-    assert_eq!(
-        (own(1), s[1].descendant_ns),
-        (0, b1),
-        "block 1: its clones only"
-    );
-    assert_eq!(
-        (own(5), s[5].descendant_ns),
-        (0, b2),
-        "block 2: its clones only"
-    );
-    assert_eq!(
-        (own(6), s[6].descendant_ns),
-        (440 - 425, 880 - 470),
-        "clone 0.2.0"
-    );
-    assert_eq!(
-        (own(7), s[7].descendant_ns),
-        (0, 880 - 470),
-        "the clone's block"
-    );
-    assert_eq!((own(2), s[2].descendant_ns), (300 - 20, 0), "a task");
-    // The thread counts are the direct children, as before.
     assert_eq!((s[1].threads, s[5].threads, s[7].threads), (2, 4, 1));
-    // The root: 70 ns of its own outside its blocks and 2003 ns of its
-    // threads; elapsed × every child thread gave 1000 × 6 = 6000 ns.
-    assert_eq!(own(0) + s[0].descendant_ns, 2073);
+    assert!(s[0].sequence && s[1].sequence && s[5].sequence);
+    assert!(!s[2].sequence, "a task");
 }
 
-/// rmp #285: the root sequence's thread time, behind its off-CPU share,
-/// equals its elapsed time outside its parallel blocks plus the lifetimes
-/// of its clone threads, computed independently from the task runs: two
-/// parallel blocks of different widths in a row; and each block's thread
-/// time is its clones' lifetimes only.
+/// rmp #308: a run's thread time, behind its off-CPU share, is its
+/// elapsed time plus the lifetimes of the framework threads it started
+/// and joined, from creation to join, less their waits for one another,
+/// all measured by the executor: two parallel blocks of different widths
+/// in a row. Checked against the task runs: each clone lives at least
+/// from its first run's start to its last run's end, and inside its
+/// block; and the share is in [0, 1]. Before #308 the clones counted from
+/// their first run to their last, without their start-up and exit,
+/// which the CPU holds (rmp #306 FINDING 2727: share -288.7).
 #[test]
-fn the_root_thread_time_of_two_parallel_blocks_is_the_thread_lifetimes() {
+fn thread_time_counts_each_framework_thread_from_creation_to_join() {
     let (b, _, _) = support::run(
         &format!("{P}[ \"A\" {{ Count }} : 3 ] : 2\n[ \"B\" {{ Count }} : 2 ] : 4\n"),
         1,
@@ -207,37 +177,49 @@ fn the_root_thread_time_of_two_parallel_blocks_is_the_thread_lifetimes() {
         e.1 = e.1.max(s.mono_end_ns);
     }
     assert_eq!(spans.len(), 6, "{spans:?}");
-    // Clones only: the root's own thread waits inside its two parallel
-    // blocks (its depth-1 runs on thread 0), which is not thread time.
-    let blocks: u64 = all
-        .iter()
-        .filter(|s| s.thread == "0" && s.depth == 1)
-        .map(|s| s.elapsed_ns)
-        .sum();
-    assert_eq!(
-        all.iter()
-            .filter(|s| s.thread == "0" && s.depth == 1)
-            .count(),
-        2
-    );
-    let expected = root.elapsed_ns - blocks + spans.values().map(|(a, z)| z - a).sum::<u64>();
     let panels = lpg_bench::attrib::panels(b.run_data()).unwrap();
-    let p = panels.iter().find(|p| p.name == root.name).unwrap();
-    assert_eq!(p.thread_ns, expected);
-    for (name, prefix) in [("A_2_Par", "0.1."), ("B_4_Par", "0.2.")] {
+    let mut block_threads = 0;
+    for (name, prefix, width) in [("A_2_Par", "0.1.", 2), ("B_4_Par", "0.2.", 4)] {
+        let blk = all.iter().find(|s| s.name == name).unwrap();
+        let f = blk.resources.framework.as_ref().unwrap();
         let clones: u64 = spans
             .iter()
             .filter(|(t, _)| t.starts_with(prefix))
             .map(|(_, (a, z))| z - a)
             .sum();
+        assert!(
+            f.threads_ns > clones && f.threads_ns <= width * blk.elapsed_ns,
+            "{name}: lifetimes {} ns against the clones' runs {clones} ns and {width} × {} ns",
+            f.threads_ns,
+            blk.elapsed_ns
+        );
         let p = panels.iter().find(|p| p.name == name).unwrap();
-        assert_eq!(p.thread_ns, clones, "{name}");
+        assert_eq!(
+            p.thread_ns,
+            blk.elapsed_ns + f.threads_ns - f.waits_ns,
+            "{name}"
+        );
+        block_threads += f.threads_ns;
     }
+    let f = root.resources.framework.as_ref().unwrap();
+    assert_eq!(
+        f.threads_ns, block_threads,
+        "the root holds both blocks' threads"
+    );
+    let p = panels.iter().find(|p| p.name == root.name).unwrap();
+    let expected = root.elapsed_ns + f.threads_ns - f.waits_ns;
+    assert_eq!(p.thread_ns, expected);
     let cpu = root.resources.cpu.as_ref().unwrap();
-    let off = lpg_bench::attrib::off_cpu_share(cpu.user_us + cpu.sys_us, p.thread_ns).unwrap();
+    let off = lpg_bench::attrib::off_cpu_checked(cpu.user_us + cpu.sys_us, p.thread_ns);
     #[allow(clippy::cast_precision_loss)]
     let independent = 1.0 - (cpu.user_us + cpu.sys_us) as f64 * 1e3 / expected as f64;
-    assert!((off - independent).abs() < 1e-12, "{off} vs {independent}");
+    match off {
+        Ok(off) => {
+            assert!((0.0..=1.0).contains(&off), "{off}");
+            assert!((off - independent).abs() < 1e-12, "{off} vs {independent}");
+        }
+        Err(e) => assert!(independent < 0.0, "{e}"),
+    }
 }
 
 /// rmp #286: the write tasks run statements built in `setup`, never in

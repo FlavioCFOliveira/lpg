@@ -604,8 +604,19 @@ fn enc_resources(w: &mut W, x: &Resources) {
             syscw,
             read_bytes,
             write_bytes,
+            probe_reads,
+            probe_rchar,
         } = i;
-        for v in [*rchar, *wchar, *syscr, *syscw, *read_bytes, *write_bytes] {
+        for v in [
+            *rchar,
+            *wchar,
+            *syscr,
+            *syscw,
+            *read_bytes,
+            *write_bytes,
+            *probe_reads,
+            *probe_rchar,
+        ] {
             w.u64(v);
         }
     });
@@ -688,6 +699,10 @@ fn enc_resources(w: &mut W, x: &Resources) {
             concurrent_sections,
             clock_edges,
             clock_edge_cal_ns,
+            threads_ns,
+            waits_ns,
+            thread_exits,
+            thread_exit_cal_ns,
         } = f;
         w.u64(*sections);
         w.u64(*runs);
@@ -696,6 +711,10 @@ fn enc_resources(w: &mut W, x: &Resources) {
         w.u64(*concurrent_sections);
         w.u64(*clock_edges);
         w.u64(*clock_edge_cal_ns);
+        w.u64(*threads_ns);
+        w.u64(*waits_ns);
+        w.u64(*thread_exits);
+        w.u64(*thread_exit_cal_ns);
     });
     w.bool(*overlap);
 }
@@ -759,6 +778,8 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
             syscw: r.u64()?,
             read_bytes: r.u64()?,
             write_bytes: r.u64()?,
+            probe_reads: r.u64()?,
+            probe_rchar: r.u64()?,
         })
     })?;
     let storage = r.measure(|r| {
@@ -831,6 +852,10 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
             concurrent_sections: r.u64()?,
             clock_edges: r.u64()?,
             clock_edge_cal_ns: r.u64()?,
+            threads_ns: r.u64()?,
+            waits_ns: r.u64()?,
+            thread_exits: r.u64()?,
+            thread_exit_cal_ns: r.u64()?,
         })
     })?;
     let overlap = r.bool()?;
@@ -1000,6 +1025,8 @@ mod tests {
                     syscw: 4,
                     read_bytes: 5,
                     write_bytes: 6,
+                    probe_reads: 7,
+                    probe_rchar: 8,
                 }),
                 storage: Ok(StorageCounts { kinds, sync_dir: 3 }),
                 space: Ok(u64::MAX),
@@ -1015,6 +1042,10 @@ mod tests {
                     concurrent_sections: 7,
                     clock_edges: 8,
                     clock_edge_cal_ns: 9,
+                    threads_ns: 10,
+                    waits_ns: 11,
+                    thread_exits: 12,
+                    thread_exit_cal_ns: 13,
                 }),
                 overlap: true,
             },

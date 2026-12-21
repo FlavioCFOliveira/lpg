@@ -741,7 +741,7 @@ fn algorithm_record_states_phases_memory_io_and_cache_use() {
         "above the run's start, from ",
         "framework allocations inside the window ",
         "lpg storage: ",
-        "process: rchar ",
+        "process (whole process, the framework's I/O included): rchar ",
         "read_bytes ",
         "spill ",
         "I/O wait ",

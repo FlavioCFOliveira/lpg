@@ -1,0 +1,585 @@
+//! Cycle 6 fixes (rmp #307 to #310, #314, #315): profiled runs kept out of
+//! history comparisons, the off-CPU share's thread time, heap-profiling
+//! markers outside the counting allocator, unique results directories,
+//! the process I/O labels and probe reads, and exact time limits.
+
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+
+use lpg_bench::Benchmark;
+use lpg_bench::stats::Outcome;
+use serde_json::Value;
+
+use crate::support::{self, Log, Scratch, stats_of};
+
+const P: &str = "print.props=false\nlog.step=0\n";
+
+/// `lpg-bench run <alg>` with results in `results`, seed 1 and `envs`;
+/// returns its stdout, after checking that it succeeded.
+fn run_bin(alg: &Path, results: &Path, work: &Path, envs: &[(&str, &str)]) -> String {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_lpg-bench"));
+    cmd.arg("run")
+        .arg(alg)
+        .env("LPG_BENCH_WORK_DIR", work)
+        .env("LPG_BENCH_RESULTS_DIR", results)
+        .env("LPG_BENCH_SEED", "1")
+        .env_remove("LPG_BENCH_PROFILED")
+        .env_remove("LPG_BENCH_RUN_ID");
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("run lpg-bench");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    stdout
+}
+
+/// `lpg-bench history <args>` over the results directory `results`.
+fn history(results: &Path, args: &[&str]) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_lpg-bench"))
+        .arg("history")
+        .args(args)
+        .env("LPG_BENCH_RESULTS_DIR", results)
+        .output()
+        .expect("run lpg-bench history");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "{text}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    text
+}
+
+/// The results file a run printed, as lines.
+fn results_of(stdout: &str) -> Vec<Value> {
+    let p = stdout
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("results: "))
+        .unwrap_or_else(|| panic!("no results line in\n{stdout}"));
+    lpg_bench::results::read(Path::new(p.trim())).unwrap()
+}
+
+/// rmp #307: a run whose figures were taken under heaptrack, perf or
+/// strace (the child of `--profile heap|cpu` or `--trace io`, which runs
+/// with `LPG_BENCH_PROFILED`) is recorded as profiled, listed apart by
+/// `history`, and never compared, by the trend or by `--check`, with an
+/// unprofiled record or with another profiled one. Before, `history`
+/// printed the heap-profiled record's +1006.8 % as a change (rmp #306
+/// FINDING 2732).
+#[test]
+fn profiled_runs_are_marked_and_never_compared() {
+    let results = Scratch::results("h1-prof");
+    let work = Scratch::ram("h1-prof");
+    let alg = results.path().join("prof.alg");
+    std::fs::write(&alg, format!("{P}{{ \"S\" {{ Wait(0s) }} : 2 }} : 2\n")).unwrap();
+    let r = results.path();
+    run_bin(&alg, r, work.path(), &[]);
+    for p in ["Cpu", "Heap", "Io"] {
+        run_bin(&alg, r, work.path(), &[("LPG_BENCH_PROFILED", p)]);
+    }
+    run_bin(&alg, r, work.path(), &[]);
+    let recs: Vec<Value> = std::fs::read_to_string(r.join("history.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let marks: Vec<Value> = recs.iter().map(|v| v["profiled"].clone()).collect();
+    assert_eq!(
+        marks,
+        [
+            Value::Null,
+            "Cpu".into(),
+            "Heap".into(),
+            "Io".into(),
+            Value::Null
+        ],
+        "the history records' marks"
+    );
+    let t = history(r, &["prof.alg"]);
+    let (charted, apart) = t
+        .split_once("profiled runs (not charted, not compared)")
+        .unwrap_or_else(|| panic!("no profiled section in\n{t}"));
+    assert!(charted.contains("history of prof.alg: 2 records"), "{t}");
+    // Only the two unprofiled records are compared: one comparison per
+    // task.
+    let tasks = charted.matches("\n== ").count();
+    assert!(tasks > 0, "{t}");
+    assert_eq!(charted.matches("vs previous").count(), tasks, "{t}");
+    assert!(!charted.contains("profiled:"), "{t}");
+    for tool in ["perf record", "heaptrack", "strace"] {
+        assert!(apart.contains(tool), "{tool} not listed apart in\n{t}");
+    }
+    assert!(!apart.contains("vs previous"), "{t}");
+    // `--check`: the latest unprofiled record against the previous one.
+    let c = history(r, &["--check", "prof.alg"]);
+    let first = recs[0]["run_id"].as_str().unwrap();
+    let last = recs[4]["run_id"].as_str().unwrap();
+    assert!(
+        c.contains(&format!("({last})")) && c.contains(&format!("({first})")),
+        "{c}"
+    );
+    assert!(!c.contains("profiled:"), "{c}");
+    // A profiled run as the newest record is named and not checked.
+    run_bin(&alg, r, work.path(), &[("LPG_BENCH_PROFILED", "Heap")]);
+    let c = history(r, &["--check", "prof.alg"]);
+    assert!(
+        c.starts_with("not checked: ") && c.contains("heaptrack"),
+        "{c}"
+    );
+    assert!(
+        c.contains("latest: ") && c.contains(&format!("({last})")),
+        "{c}"
+    );
+    // The library check of the whole history agrees with the reduced read.
+    let all = lpg_bench::history::load(r).unwrap();
+    let few = lpg_bench::history::load_for_check(r, Some("prof.alg")).unwrap();
+    assert_eq!(
+        lpg_bench::history::check(&all, Some("prof.alg")),
+        lpg_bench::history::check(&few, Some("prof.alg"))
+    );
+}
+
+/// The UTC second stamps of the next `n` seconds.
+fn next_stamps(n: u64) -> Vec<String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    (now..now + n).map(lpg_bench::results::utc_stamp).collect()
+}
+
+/// rmp #310: a run never writes into another run's results directory.
+/// The directories of the same file and seed for the next 60 seconds
+/// exist already (as when another run started in the same second): the
+/// run takes a new one with a suffix and leaves them untouched; and two
+/// runs started at once keep two directories and two complete results
+/// files. Before, the second run of a second wrote into the first one's
+/// directory and replaced its `results.jsonl` (rmp #306 FINDING 2733).
+#[test]
+fn each_run_gets_its_own_results_directory() {
+    let results = Scratch::results("h1-dirs");
+    let work = Scratch::ram("h1-dirs");
+    let alg = results.path().join("dirs.alg");
+    std::fs::write(&alg, format!("{P}{{ \"S\" {{ Wait(0s) }} : 2 }}\n")).unwrap();
+    let seed = lpg_bench::seeds::format_seed(1);
+    let taken: Vec<String> = next_stamps(60)
+        .into_iter()
+        .map(|s| format!("{s}-dirs-{seed}"))
+        .collect();
+    for t in &taken {
+        let d = results.path().join(t);
+        std::fs::create_dir(&d).unwrap();
+        std::fs::write(d.join("results.jsonl"), "other run\n").unwrap();
+    }
+    let out = run_bin(&alg, results.path(), work.path(), &[]);
+    let id = out
+        .lines()
+        .find_map(|l| l.strip_prefix("run id: "))
+        .and_then(|l| l.split(';').next())
+        .unwrap()
+        .to_owned();
+    assert!(
+        taken.iter().any(|t| id == format!("{t}-2")),
+        "{id} is not a suffixed id of a taken one"
+    );
+    for t in &taken {
+        let text = std::fs::read_to_string(results.path().join(t).join("results.jsonl")).unwrap();
+        assert_eq!(text, "other run\n", "{t} was written into");
+    }
+    let lines = results_of(&out);
+    assert_eq!(lines.last().unwrap()["outcome"], "completed");
+    assert_eq!(lines[0]["run_id"], id.as_str());
+    // Two runs at once.
+    let spawn = || {
+        Command::new(env!("CARGO_BIN_EXE_lpg-bench"))
+            .arg("run")
+            .arg(&alg)
+            .env("LPG_BENCH_WORK_DIR", work.path())
+            .env("LPG_BENCH_RESULTS_DIR", results.path())
+            .env("LPG_BENCH_SEED", "1")
+            .env_remove("LPG_BENCH_RUN_ID")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let (a, b) = (spawn(), spawn());
+    let mut dirs = Vec::new();
+    for c in [a, b] {
+        let o = c.wait_with_output().unwrap();
+        assert!(o.status.success());
+        let text = String::from_utf8_lossy(&o.stdout).into_owned();
+        let lines = results_of(&text);
+        assert_eq!(lines.last().unwrap()["outcome"], "completed", "{text}");
+        dirs.push(lines[0]["run_id"].as_str().unwrap().to_owned());
+    }
+    assert_ne!(dirs[0], dirs[1]);
+    let hist = std::fs::read_to_string(results.path().join("history.jsonl")).unwrap();
+    for d in &dirs {
+        assert_eq!(
+            hist.matches(&format!("\"run_id\":\"{d}\"")).count(),
+            1,
+            "{d}"
+        );
+    }
+}
+
+/// rmp #315: a time limit prints exactly: 50 µs as `50 us` (it printed
+/// `0.000 s`, rmp #306 FINDING 2735), 1 500 ns as `1500 ns`, and a whole
+/// number of milliseconds as before (`0.040 s`).
+#[test]
+fn time_limits_print_exactly() {
+    let text =
+        format!("{P}Sleep(timeout=0.00005s)\nSleep(timeout=0.0000015s)\nSleep(timeout=0.04s)\n");
+    let (b, _, _) = support::run(&text, 1);
+    let all = b.run_data().points().task_stats();
+    let msg = |n: &str| match &all.iter().find(|s| s.name == n).unwrap().outcome {
+        Outcome::TimedOut(m) => m.clone(),
+        o => panic!("{n}: {o:?}"),
+    };
+    let m = msg("Sleep(timeout=0.00005s)");
+    assert!(m.contains("reached the limit 50 us;"), "{m}");
+    assert!(
+        m.starts_with("elapsed ") && m.contains(" us reached"),
+        "{m}"
+    );
+    let m = msg("Sleep(timeout=0.0000015s)");
+    assert!(m.contains("reached the limit 1500 ns;"), "{m}");
+    let m = msg("Sleep(timeout=0.04s)");
+    assert!(m.contains("reached the limit 0.040 s;"), "{m}");
+}
+
+/// rmp #314: the process-wide `rchar` and `syscr` of a window hold the
+/// probes' own reads, which the probes count and every window carries:
+/// a serial sequence of 20 runs holds at least its children's probe
+/// reads, no more than its `syscr` and `rchar`; the attribution's process
+/// fact shows them, the report's legend and the `--trace io` table's
+/// header say the figures are the whole process's.
+#[test]
+fn process_io_shows_the_probes_own_reads() {
+    let (b, _, _) = support::run(&format!("{P}{{ \"S\" {{ Count }} : 20 }}\n"), 1);
+    let s = &stats_of(&b, "S")[0];
+    let io = s.resources.io.as_ref().unwrap();
+    assert!(io.probe_reads >= 20, "{io:?}");
+    assert!(
+        io.probe_reads <= io.syscr && io.probe_rchar <= io.rchar,
+        "{io:?}"
+    );
+    assert!(io.probe_rchar > 0, "{io:?}");
+    let leaf = &stats_of(&b, "Count")[0];
+    let lio = leaf.resources.io.as_ref().unwrap();
+    // A leaf window holds its start reading of /proc/self/io only.
+    assert_eq!(lio.probe_reads, 1, "{lio:?}");
+    assert!(
+        lio.probe_rchar > 0 && lio.probe_rchar <= lio.rchar,
+        "{lio:?}"
+    );
+    let (text, _, _) = lpg_bench::attrib::section(b.run_data());
+    assert!(
+        text.contains("process (whole process, the framework's I/O included): rchar")
+            && text.contains("reads are the framework probes' own"),
+        "{text}"
+    );
+    let all = b.run_data().points().task_stats();
+    let r = lpg_bench::report::compute(lpg_bench::report::Kind::SumByName, None, &all);
+    let rep = lpg_bench::report::render(&r, b.run_data());
+    assert!(rep.contains(lpg_bench::report::PROCESS_IO_NOTE), "{rep}");
+    assert!(
+        lpg_bench::profile::trace_header().contains("whole lpg-bench process")
+            && lpg_bench::profile::trace_header().contains(lpg_bench::report::PROCESS_IO_NOTE)
+    );
+    // The results file carries them.
+    let mut v = lpg_bench::results::stats_json(s);
+    let io_json = v["resources"]["io"].take();
+    assert_eq!(io_json["probe_reads"], io.probe_reads);
+    assert_eq!(io_json["probe_rchar"], io.probe_rchar);
+}
+
+/// rmp #309: a heap-profiling marker is outside every counter of the
+/// counting allocator: no allocation, no framework allocation, no peak;
+/// in a run with heap markers (`LPG_BENCH_PROFILED=Heap`, as under
+/// `--profile heap`), a sequence's figures do not hold its children's
+/// 118 MiB markers (rmp #306 FINDING 2736: 123 MB peaks, 494 MB of
+/// `fwkAlloc`). The allocation-site attribution totals the framework's
+/// allocations apart.
+#[test]
+fn heap_markers_are_outside_every_counter() {
+    let size = lpg_bench::ext::MARKER_BASE;
+    let s = lpg_bench::probes::alloc::start();
+    lpg_bench::probes::alloc::marker(size);
+    let d = lpg_bench::probes::alloc::end(s).unwrap();
+    assert_eq!((d.count, d.framework_count), (0, 0), "{d:?}");
+    assert!(d.peak_bytes < 1 << 20, "{d:?}");
+    let results = Scratch::results("h1-heap");
+    let work = Scratch::ram("h1-heap");
+    let alg = results.path().join("heap.alg");
+    std::fs::write(&alg, format!("{P}{{ \"S\" {{ Wait(0s) }} : 3 }}\n")).unwrap();
+    let out = run_bin(
+        &alg,
+        results.path(),
+        work.path(),
+        &[("LPG_BENCH_PROFILED", "Heap")],
+    );
+    let lines = results_of(&out);
+    let seq = lines
+        .iter()
+        .find(|l| l["type"] == "task_stat" && l["name"] == "S")
+        .unwrap_or_else(|| panic!("{out}"));
+    let a = &seq["resources"]["alloc"];
+    let fw = a["framework_bytes"].as_u64().unwrap();
+    assert!(fw < 1 << 20, "framework bytes {fw}: {a}");
+    if let Some(p) = a["peak_bytes"].as_u64() {
+        assert!(p < 1 << 20, "peak {p}: {a}");
+    }
+}
+
+/// rmp #309: the framework frame rule and the separate framework total of
+/// the heap attribution.
+#[test]
+fn heap_sites_total_the_framework_apart() {
+    use lpg_bench::attrib::hot::{attribute_heap, framework_frame};
+    for (f, want) in [
+        ("lpg_bench::stats::Points::mark_end_with", Some(true)),
+        ("<lpg_bench::spool::Spool>::write", Some(true)),
+        ("<std::fs::File as lpg_bench::probes::X>::y", Some(true)),
+        ("lpg_bench::exec::run_inner", Some(true)),
+        ("lpg_bench::tasks::db::AddNodes::do_logic", Some(false)),
+        ("lpg_bench::execx::f", Some(false)),
+        ("lpg::storage::pool::Pool::fetch", Some(false)),
+        ("std::vec::Vec<u8>::push", None),
+    ] {
+        assert_eq!(framework_frame(f), want, "{f}");
+    }
+    let base = 123_456_789u64;
+    // Four allocations in the window of run 0: from lpg under the
+    // measured logic's caller; from the framework's statistics, whose ip
+    // also holds an inlined lpg frame before it (the innermost, last,
+    // frame decides); from the feeds in a set-up (lpg_bench code outside
+    // `do_logic`: the framework's); from the feeds under `do_logic`
+    // (measured).
+    let text = format!(
+        "v 10100 2\ns 9 lpg-bench\ns c __rust_alloc\ns 2f _ZN3lpg7storage4pool4Pool5fetch17h0123456789abcdefE\n\
+         s 4 main\ns 29 lpg_bench::stats::Points::mark_end_with\ns 3 f.rs\n\
+         s 3c lpg_bench::feeds::element_maker::ElementMaker::next_batch_of\n\
+         s 46 <lpg_bench::tasks::db::AddNodes as lpg_bench::task::PerfTask>::do_logic\n\
+         i 1000 1 2\ni 2000 1 3\ni 3000 1 4\ni 4000 1 3 6 1 5 6 2\ni 5000 1 7\ni 6000 1 8\n\
+         t 3 0\nt 2 1\nt 1 2\nt 4 1\nt 5 1\nt 6 1\nt 5 6\n\
+         a {:x} 1\na 40 3\na {:x} 1\na 20 4\na 10 5\na 8 7\n\
+         + 0\n+ 1\n+ 3\n+ 4\n+ 5\n+ 2\n",
+        base,
+        base + 1
+    );
+    let names: std::collections::BTreeMap<u64, String> = [(0, "Task".to_owned())].into();
+    let out = attribute_heap(&text, &names, base as usize).unwrap();
+    let t = &out["Task"];
+    assert_eq!(t.framework, (2, 48), "{t:?}");
+    assert_eq!((t.allocations, t.bytes), (2, 72), "{t:?}");
+    let sites: Vec<&str> = t.sites.keys().map(String::as_str).collect();
+    assert_eq!(
+        sites,
+        [
+            "lpg::storage::pool::Pool::fetch",
+            "lpg_bench::feeds::element_maker::ElementMaker::next_batch_of"
+        ]
+    );
+    assert!(lpg_bench::attrib::hot::logic_frame(
+        "<lpg_bench::tasks::db::AddNodes as lpg_bench::task::PerfTask>::do_logic"
+    ));
+}
+
+/// The off-CPU share of every row, or why it is unavailable.
+fn shares(b: &Benchmark) -> Vec<(String, Result<f64, String>)> {
+    let panels = lpg_bench::attrib::panels(b.run_data()).unwrap();
+    panels
+        .iter()
+        .filter_map(|p| {
+            let s = p.stats.as_ref()?;
+            let c = s.resources.cpu.as_ref().ok()?;
+            Some((
+                p.name.clone(),
+                lpg_bench::attrib::off_cpu_checked(c.user_us + c.sys_us, p.thread_ns),
+            ))
+        })
+        .collect()
+}
+
+/// rmp #308: on no-op parallel blocks of 1, 2 and 4 threads, nested
+/// blocks and a background task, with no database (no thread but the
+/// framework's), no off-CPU share outside [0, 1] is given: the thread
+/// time counts each framework thread from its spawn to its join, as the
+/// CPU does, and a CPU above it (a one-thread no-op block's clone start-up
+/// before its spawn returns, rmp #308 FINDING) is n/a with its reason.
+/// The blocks of several threads have a share. Before, the clones counted
+/// from their first run to their last, and the shares of such blocks were
+/// about -288 (rmp #306 FINDING 2727).
+#[test]
+fn off_cpu_share_of_framework_threads_is_a_share() {
+    let text = format!(
+        "{P}{{ \"R\" [ \"W1\" Count ] : 1\n[ \"W2\" Count ] : 2\n[ \"W4\" Count ] : 4\n\
+         [ \"O\" [ \"I\" Count ] : 2 ] : 2\n{{ \"K\" {{ \"C\" Count }} : * : 20000/sec & Wait(0.001s) }} }} : 20\n"
+    );
+    let (b, _, _) = support::run(&text, 1);
+    let mut shares_of_blocks = 0;
+    for (name, off) in shares(&b) {
+        match off {
+            Ok(off) => {
+                assert!((0.0..=1.0).contains(&off), "{name}: {off}");
+                if ["W2_2_Par", "W4_4_Par", "O_2_Par"].contains(&name.as_str()) {
+                    shares_of_blocks += 1;
+                }
+            }
+            Err(e) => assert!(e.contains("exceeds the thread time"), "{name}: {e}"),
+        }
+    }
+    assert_eq!(
+        shares_of_blocks, 3,
+        "the blocks of several threads have a share"
+    );
+    // The text never prints a share outside [0, 1] nor the old wording.
+    let (t, _, _) = lpg_bench::attrib::section(b.run_data());
+    assert!(!t.contains("above 100 %"), "{t}");
+}
+
+/// Spins until this thread has run `ns` of CPU (its own clock), so that
+/// the work is the same whatever the load.
+fn spin_cpu(ns: u64) {
+    let end = lpg_bench::probes::thread_cpu_ns() + ns;
+    let mut x = 0u64;
+    while lpg_bench::probes::thread_cpu_ns() < end {
+        x = std::hint::black_box(x.wrapping_add(1));
+    }
+}
+
+/// rmp #308: a CPU above the framework threads' time (here eight threads
+/// the framework did not start each run 20 ms of CPU while the task runs
+/// 20 ms of its own: 180 ms of CPU, whatever the load, in a window that
+/// lasts less unless the nine threads share less than one CPU) gives no
+/// share: n/a with the reason, never a negative figure. The rule itself
+/// on fixed figures.
+#[test]
+fn cpu_beyond_the_framework_threads_gives_no_share() {
+    use lpg_bench::attrib::off_cpu_checked;
+    assert_eq!(off_cpu_checked(250, 1_000_000), Ok(0.75));
+    assert_eq!(off_cpu_checked(1_000, 1_000_000), Ok(0.0));
+    assert!(
+        off_cpu_checked(1_001, 1_000_000).is_err_and(|e| e.contains("exceeds the thread time"))
+    );
+    assert!(off_cpu_checked(1, 0).is_err());
+    let log = Arc::new(Log::default());
+    let mut reg = support::registry(&log);
+    support::add(&mut reg, &log, "Foreign", |_, _| {
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| spin_cpu(20_000_000));
+            }
+            spin_cpu(20_000_000);
+        });
+        Ok(1)
+    });
+    let mut b =
+        Benchmark::from_text(&format!("{P}Foreign\n"), &[], &reg, support::opts(1)).unwrap();
+    b.execute().unwrap();
+    let off = shares(&b)
+        .into_iter()
+        .find(|(n, _)| n == "Foreign")
+        .unwrap()
+        .1;
+    let e = off.expect_err("a share above the thread time");
+    assert!(e.contains("exceeds the thread time"), "{e}");
+    let (t, j, _) = lpg_bench::attrib::section(b.run_data());
+    assert!(t.contains("off-CPU share n/a (process CPU"), "{t}");
+    let task = j["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["task"] == "Foreign")
+        .unwrap();
+    assert!(task["off_cpu_share"].is_null() && task["off_cpu_unavailable"].is_string());
+}
+
+/// The framework work of every run named `name`.
+fn fw_of(b: &Benchmark, name: &str) -> Vec<lpg_bench::probes::FrameworkWork> {
+    stats_of(b, name)
+        .iter()
+        .map(|s| *s.resources.framework.as_ref().unwrap())
+        .collect()
+}
+
+/// rmp #311, #312: the exits of framework threads joined in a section of
+/// the joining thread's clock are disclosed per row with their calibrated
+/// cost: one per background task, one per clone of a parallel block
+/// started by a clone; none for a parallel block of the main thread,
+/// whose joining section reads the process's clock from the last clone's
+/// end. The exit cost is calibrated only for a run that has such threads.
+/// The report row shows the note.
+#[test]
+fn exits_out_of_every_section_are_disclosed() {
+    let text = format!(
+        "{P}{{ \"K\" {{ \"C\" Count }} : * : 20000/sec & Wait(0.0005s) }} : 5\n\
+         [ \"O\" [ \"I\" Count ] : 2 ] : 2\n[ \"T\" Count ] : 2\nRepSumByName\n"
+    );
+    let (b, _, _) = support::run(&text, 1);
+    let cal = &b.run_data().calibration().thread_exit_ns;
+    assert!(
+        !cal.is_empty() && cal.iter().all(|(_, ns)| *ns > 0),
+        "{cal:?}"
+    );
+    for f in fw_of(&b, "K") {
+        assert_eq!(f.thread_exits, 1, "{f:?}");
+        assert!(f.thread_exit_cal_ns > 0, "{f:?}");
+    }
+    for f in fw_of(&b, "O_2_Par") {
+        assert_eq!(f.thread_exits, 4, "two inner blocks of two clones: {f:?}");
+    }
+    for f in fw_of(&b, "I_2_Par") {
+        assert_eq!(f.thread_exits, 2, "{f:?}");
+    }
+    for f in fw_of(&b, "T_2_Par") {
+        assert_eq!(f.thread_exits, 0, "{f:?}");
+    }
+    let all = b.run_data().points().task_stats();
+    let r = lpg_bench::report::compute(lpg_bench::report::Kind::SumByName, None, &all);
+    let rep = lpg_bench::report::render(&r, b.run_data());
+    let row = rep
+        .lines()
+        .find(|l| l.starts_with("O_2_Par "))
+        .unwrap_or_else(|| panic!("{rep}"));
+    assert!(row.contains("thread exits ×"), "{row}");
+    assert!(
+        rep.contains("in no section: N thread exits × c µs"),
+        "{rep}"
+    );
+    // No such thread: no exit calibration.
+    let (b, _, _) = support::run(&format!("{P}[ \"T\" Count ] : 2\n"), 1);
+    assert!(b.run_data().calibration().thread_exit_ns.is_empty());
+}
+
+/// rmp #313: a rate-paced parallel block of the main thread starts its
+/// spawning section at the block window's start reading, on the process's
+/// clock, and switches to the spawning thread's clock at its first spawn:
+/// one more disclosed edge than before (2 per clone, the switch, the
+/// joining section's start), and the CPU before the first spawn, 4.6 µs
+/// per block before (rmp #313 TEST), is in a section.
+#[test]
+fn paced_block_spawning_starts_at_the_window() {
+    let (b, _, _) = support::run(
+        &format!("{P}{{ \"S\" [ \"P\" Count ] : 2 : 2000/sec }} : 20\n"),
+        1,
+    );
+    for f in fw_of(&b, "P_2_2000/sec_Par") {
+        // The last clone's edge is missing when the spawning thread
+        // releases the clones (rmp #304 test).
+        assert!((5..=6).contains(&f.clock_edges), "{f:?}");
+    }
+    let edges: u64 = fw_of(&b, "P_2_2000/sec_Par")
+        .iter()
+        .map(|f| f.clock_edges)
+        .sum();
+    assert!(edges > 20 * 5, "the switch edge is counted: {edges}");
+}

@@ -245,6 +245,32 @@ pub struct FrameworkWork {
     /// window at once ([`calibrate::Calibration::clock_edge_ns_at`]). A
     /// calibration shown beside the figures, never subtracted.
     pub clock_edge_cal_ns: u64,
+    /// The lifetimes of the framework threads started and joined inside
+    /// the interval (the clones of parallel blocks and background tasks'
+    /// threads, at any depth), ns: each from the return of its spawn (the
+    /// thread exists; the spawn itself is the spawning thread's time) to
+    /// the return of its join (rmp #308), so that its start-up and exit
+    /// are inside. Thread time, the
+    /// denominator of the off-CPU share, counts them.
+    pub threads_ns: u64,
+    /// The time framework threads spent blocked (off CPU: each wait's
+    /// elapsed time less the CPU its thread ran meanwhile) waiting for
+    /// other framework threads inside the interval, ns (rmp #308): a parallel
+    /// block's spawning thread waiting for its clones to be ready and to
+    /// end, and every join of a clone or of a background task's thread
+    /// (also the spawn handshake of a background task). Thread time
+    /// leaves it out: the waiting thread is not lpg's.
+    pub waits_ns: u64,
+    /// Framework threads joined in a section of the joining thread's
+    /// clock (background tasks' threads, the clones of a parallel block
+    /// started by a clone; rmp #311, #312): each one's exit after its last
+    /// reading is counted in the enclosing windows' CPU and in no
+    /// `fwkCPU`. Counted here with their calibrated cost
+    /// ([`FrameworkWork::thread_exit_cal_ns`]); never subtracted.
+    pub thread_exits: u64,
+    /// The calibrated CPU of those exits, ns
+    /// ([`calibrate::Calibration::thread_exit_ns`] each).
+    pub thread_exit_cal_ns: u64,
 }
 
 impl FrameworkWork {
@@ -257,6 +283,10 @@ impl FrameworkWork {
         self.concurrent_sections += o.concurrent_sections;
         self.clock_edges += o.clock_edges;
         self.clock_edge_cal_ns += o.clock_edge_cal_ns;
+        self.threads_ns += o.threads_ns;
+        self.waits_ns += o.waits_ns;
+        self.thread_exits += o.thread_exits;
+        self.thread_exit_cal_ns += o.thread_exit_cal_ns;
     }
 
     /// `self - before`.
@@ -270,6 +300,10 @@ impl FrameworkWork {
             concurrent_sections: self.concurrent_sections - before.concurrent_sections,
             clock_edges: self.clock_edges - before.clock_edges,
             clock_edge_cal_ns: self.clock_edge_cal_ns - before.clock_edge_cal_ns,
+            threads_ns: self.threads_ns - before.threads_ns,
+            waits_ns: self.waits_ns - before.waits_ns,
+            thread_exits: self.thread_exits - before.thread_exits,
+            thread_exit_cal_ns: self.thread_exit_cal_ns - before.thread_exit_cal_ns,
         }
     }
 }
@@ -412,6 +446,8 @@ pub struct Start {
     io: Measure<Io>,
     alloc: AllocStart,
     peak: procfs::PeakWindow,
+    /// The heap-profiling marker to place at the end (rmp #309).
+    end_marker: Option<usize>,
     /// `CLOCK_MONOTONIC` at the start, ns.
     pub t0: u64,
 }
@@ -487,6 +523,18 @@ impl Probes {
     /// ends of the interval (rmp #291).
     #[must_use]
     pub fn start_with(&self, clock: SectionClock) -> Start {
+        self.start_marked(clock, None)
+    }
+
+    /// [`Probes::start_with`], placing the heap-profiling markers of sizes
+    /// `markers` (start, end; rmp #309) next to the allocation window: the
+    /// start marker after every probe that allocates and before the
+    /// process's CPU reading, the end marker after the CPU reading and
+    /// before every probe that allocates, so that the markers enclose the
+    /// window's allocations and nothing of the framework's on this thread,
+    /// and their own CPU is in no window ([`alloc::marker`]).
+    #[must_use]
+    pub fn start_marked(&self, clock: SectionClock, markers: Option<(usize, usize)>) -> Start {
         let _fw = alloc::framework();
         let threads = self.threads.then(procfs::threads);
         let peak = procfs::peak_open();
@@ -495,6 +543,9 @@ impl Probes {
         let hw = self.read_hw();
         let spawns = self.spawns.as_ref().ok().map(Spawns::read);
         let io = procfs::io();
+        if let Some((m, _)) = markers {
+            alloc::marker(m);
+        }
         let thread_cpu = (clock == SectionClock::Thread).then(thread_cpu_ns);
         let cpu = rusage::read();
         let section_cpu = thread_cpu.unwrap_or_else(|| clock.at_edge(&cpu));
@@ -512,6 +563,7 @@ impl Probes {
             io,
             alloc,
             peak,
+            end_marker: markers.map(|m| m.1),
             t0,
         }
     }
@@ -535,6 +587,9 @@ impl Probes {
         let _fw = alloc::framework();
         let cpu = rusage::read();
         let section_cpu = s.clock.at_edge(&cpu);
+        if let Some(m) = s.end_marker {
+            alloc::marker(m);
+        }
         let io = procfs::io();
         let spawns = match (&self.spawns, s.spawns) {
             (Ok(sp), Some(b)) => spawn::delta(b, sp.read()),

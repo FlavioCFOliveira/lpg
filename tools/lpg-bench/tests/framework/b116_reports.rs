@@ -407,8 +407,51 @@ fn allocation_heavy_rows_are_flagged_above_one_percent_probe_overhead() {
             .unwrap_or_else(|| panic!("no row {name} in\n{out}"))
             .to_owned()
     };
-    assert!(line("Allocs").contains("allocProbe>1%"), "{out}");
-    assert!(!line("Busy").contains("allocProbe>1%"), "{out}");
+    let row = |name: &str| {
+        rep.rows
+            .iter()
+            .find(|r| r.name == name)
+            .and_then(|r| r.stats.clone())
+            .unwrap_or_else(|| panic!("no row {name}"))
+    };
+    // rmp #305: the rule on fixed calibrations, so that no figure that
+    // depends on the load decides the outcome. The counts are exact: 600 000
+    // counted allocations in `Allocs`, a handful in `Busy`. At 1 µs of
+    // calibrated overhead per allocation, `Allocs` is flagged unless its
+    // three runs took 60 s; `Busy` (2 × 50 ms of spinning, at least 100 ms
+    // whatever the load) is not unless it allocated 1 000 times. At 0 ns
+    // nothing is.
+    let a = row("Allocs");
+    let busy = row("Busy");
+    assert!(
+        a.resources.alloc.as_ref().unwrap().count >= 600_000,
+        "{a:?}"
+    );
+    let fixed = |pair_ns: f64| {
+        Ok(lpg_bench::probes::calibrate::AllocOverhead {
+            counted_ns: pair_ns + 10.0,
+            uncounted_ns: 10.0,
+            threads: 1,
+            counted_mt_ns: pair_ns + 10.0,
+            uncounted_mt_ns: 10.0,
+        })
+    };
+    assert!(report::alloc_probe_above_1pct(&a, &fixed(1_000.0)));
+    assert!(!report::alloc_probe_above_1pct(&busy, &fixed(1_000.0)));
+    assert!(!report::alloc_probe_above_1pct(&a, &fixed(0.0)));
+    assert!(!report::alloc_probe_above_1pct(
+        &a,
+        &Err("counting off".to_owned())
+    ));
+    // The rendered rows apply the rule to the run's own calibration.
+    let ovh = &b.run_data().calibration().alloc_overhead;
+    for (name, s) in [("Allocs", &a), ("Busy", &busy)] {
+        assert_eq!(
+            line(name).contains("allocProbe>1%"),
+            report::alloc_probe_above_1pct(s, ovh),
+            "{name}: {ovh:?}\n{out}"
+        );
+    }
     assert!(
         out.contains("allocProbe>1% = the counting allocator"),
         "{out}"

@@ -270,12 +270,41 @@ fn results_root() -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
-fn run_id(file: &Path, seed: u64) -> String {
+/// The run id and the results directory of a run (rmp #310): the child
+/// of a profiled run reuses its parent's (`LPG_BENCH_RUN_ID`), whose
+/// directory exists; any other run creates its directory exclusively, the
+/// id of [`run_id`] or, when another run took it (two runs of one file and
+/// seed started in the same second), that id with the first free suffix
+/// `-2`, `-3`, ..., so that no two runs share a directory.
+fn claim_run_dir(root: &Path, file: &Path, seed: u64) -> Result<(String, PathBuf), String> {
     if let Ok(id) = std::env::var(RUN_ID)
         && !id.is_empty()
     {
-        return id;
+        let dir = root.join(&id);
+        return Ok((id, dir));
     }
+    let base = run_id(file, seed);
+    for n in 1..=10_000u32 {
+        let id = if n == 1 {
+            base.clone()
+        } else {
+            format!("{base}-{n}")
+        };
+        let dir = root.join(&id);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok((id, dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("create {}: {e}", dir.display())),
+        }
+    }
+    Err(format!(
+        "{}: 10 000 results directories named {base}[-n] exist already",
+        root.display()
+    ))
+}
+
+/// `<UTC second>-<file stem>-<seed>`.
+fn run_id(file: &Path, seed: u64) -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -332,7 +361,7 @@ fn profiled(
                 lpg_bench::attrib::hot::post_process(dir, profiler == Profiler::Heap)?
             );
         }
-        Profiler::Io => {}
+        Profiler::Io => println!("{}", lpg_bench::profile::trace_header()),
     }
     Ok(())
 }
@@ -461,8 +490,7 @@ fn real_main() -> Result<(), (u8, String)> {
     })?;
     let seed = seeds::root_seed().map_err(fail)?;
     let root = results_root().map_err(fail)?;
-    let id = run_id(&args.file, seed);
-    let dir = root.join(&id);
+    let (id, dir) = claim_run_dir(&root, &args.file, seed).map_err(fail)?;
     println!("LPG_BENCH_SEED={}", seeds::format_seed(seed));
     println!("run id: {id}; results: {}", dir.display());
     if let Some(p) = args.profile

@@ -435,6 +435,11 @@ pub fn run_record_of(p: &ProcessResults) -> Value {
         h["seed"].as_str().unwrap_or_default(),
         &h["environment"],
     );
+    // rmp #307: the profiler or tracer the run's figures were taken under;
+    // such a record is kept out of trends and comparisons.
+    if let Some(prof) = h["profiled"].as_str() {
+        r["profiled"] = json!(prof);
+    }
     let end = (!p.end.is_null()).then_some(&p.end);
     match end.and_then(|e| e["outcome"].as_str()) {
         Some("completed") => {
@@ -595,6 +600,11 @@ pub struct Record {
     pub tasks: BTreeMap<String, BTreeMap<String, Measure<Moments>>>,
     /// Failed runs per task.
     pub failed: BTreeMap<String, u64>,
+    /// The profiler or tracer a `run` record's figures were taken under
+    /// (`Cpu`: perf, `Heap`: heaptrack, `Io`: strace; rmp #307), whose
+    /// overhead is in every figure: such a record is never compared with
+    /// another.
+    pub profiled: Option<String>,
 }
 
 impl Record {
@@ -669,6 +679,7 @@ impl Record {
             },
             tasks,
             failed,
+            profiled: v["profiled"].as_str().map(str::to_owned),
         })
     }
 
@@ -696,12 +707,34 @@ impl Record {
     }
 
     fn label(&self) -> String {
-        match &self.side {
-            Some(s) => format!("{} ({} {s})", self.short_commit(), self.kind),
-            None => format!("{} ({})", self.short_commit(), self.kind),
+        match (&self.side, &self.profiled) {
+            (Some(s), _) => format!("{} ({} {s})", self.short_commit(), self.kind),
+            (None, Some(p)) => format!(
+                "{} ({}, profiled: {})",
+                self.short_commit(),
+                self.kind,
+                profiler_text(p)
+            ),
+            (None, None) => format!("{} ({})", self.short_commit(), self.kind),
         }
     }
 }
+
+/// The tool a `profiled` value names (rmp #307).
+fn profiler_text(p: &str) -> String {
+    match p {
+        "Cpu" => "perf record, --profile cpu".to_owned(),
+        "Heap" => "heaptrack, --profile heap".to_owned(),
+        "Io" => "strace, --trace io".to_owned(),
+        o => o.to_owned(),
+    }
+}
+
+/// The note printed with the profiled records of a trend or check (rmp
+/// #307).
+pub const PROFILED_NOTE: &str = "figures taken under a profiler or tracer hold its overhead \
+     (heaptrack intercepts every allocation, strace stops every traced system call, perf \
+     samples): never compared with any other record (rmp #307)";
 
 /// Reads `root/history.jsonl`; a missing file is an empty history.
 ///
@@ -734,6 +767,8 @@ pub struct Head {
     env_key: Value,
     /// `properties`.
     properties: Value,
+    /// `profiled` (rmp #307).
+    profiled: Value,
 }
 
 impl Head {
@@ -773,6 +808,13 @@ impl Head {
     pub fn completed(&self) -> bool {
         self.outcome == "completed"
     }
+
+    /// Whether the record's figures were taken under a profiler or
+    /// tracer ([`Record::profiled`], rmp #307).
+    #[must_use]
+    pub fn profiled(&self) -> bool {
+        self.profiled.is_string()
+    }
 }
 
 impl<'de> serde::Deserialize<'de> for Head {
@@ -796,6 +838,7 @@ impl<'de> serde::Deserialize<'de> for Head {
                         "stat" => h.stat = m.next_value()?,
                         "env_key" => h.env_key = m.next_value()?,
                         "properties" => h.properties = m.next_value()?,
+                        "profiled" => h.profiled = m.next_value()?,
                         _ => {
                             m.next_value::<serde::de::IgnoredAny>()?;
                         }
@@ -879,13 +922,22 @@ pub fn load_for_check(root: &Path, alg: Option<&str>) -> Result<Vec<Record>, Str
         let name = q.resolve(names.iter().map(String::as_str))?;
         done.retain(|(_, h)| h.alg() == name);
     }
-    let Some((last, latest)) = done.last() else {
+    // rmp #307: a profiled record is never compared; the newest completed
+    // record, when profiled, is read too, so that [`check`] names it.
+    let newest = done.last().filter(|(_, h)| h.profiled()).map(|(k, _)| *k);
+    done.retain(|(_, h)| !h.profiled());
+    let mut wanted: BTreeSet<usize> = newest.into_iter().collect();
+    if let Some((last, latest)) = done.last() {
+        let prev = done[..done.len() - 1].iter().rev().find(|(_, h)| {
+            h.alg() == latest.alg()
+                && h.alg_hash() == latest.alg_hash()
+                && h.group() == latest.group()
+        });
+        wanted.extend(prev.map(|p| p.0).into_iter().chain([*last]));
+    }
+    if wanted.is_empty() {
         return Ok(Vec::new());
-    };
-    let prev = done[..done.len() - 1].iter().rev().find(|(_, h)| {
-        h.alg() == latest.alg() && h.alg_hash() == latest.alg_hash() && h.group() == latest.group()
-    });
-    let wanted: BTreeSet<usize> = prev.map(|p| p.0).into_iter().chain([*last]).collect();
+    }
     let mut j = 0usize;
     load_where(root, |_| {
         j += 1;
@@ -1004,6 +1056,9 @@ pub struct Trend<'a> {
     pub apart: Vec<&'a Record>,
     /// Failed records of the alg.
     pub failed: Vec<&'a Record>,
+    /// Completed records of the alg whose figures were taken under a
+    /// profiler or tracer (rmp #307): listed, never charted or compared.
+    pub profiled: Vec<&'a Record>,
     /// The task keys charted.
     pub tasks: Vec<String>,
     /// The metric.
@@ -1018,12 +1073,13 @@ pub fn trend<'a>(all: &'a [Record], alg: &str, task: Option<&str>, metric: Metri
     let main = of_alg
         .iter()
         .rev()
-        .find(|r| r.outcome.is_ok())
+        .find(|r| r.outcome.is_ok() && r.profiled.is_none())
         .map(|r| r.group());
     let mut t = Trend {
         records: Vec::new(),
         apart: Vec::new(),
         failed: Vec::new(),
+        profiled: Vec::new(),
         tasks: Vec::new(),
         metric,
     };
@@ -1031,6 +1087,8 @@ pub fn trend<'a>(all: &'a [Record], alg: &str, task: Option<&str>, metric: Metri
     for r in of_alg {
         if r.outcome.is_err() {
             t.failed.push(r);
+        } else if r.profiled.is_some() {
+            t.profiled.push(r);
         } else if Some(r.group()) == main {
             tasks.extend(r.tasks.keys().filter(|k| task_selected(k, task)).cloned());
             t.records.push(r);
@@ -1107,12 +1165,27 @@ fn task_lines(t: &Trend<'_>, task: &str, known: &[KnownChange]) -> Vec<String> {
     out
 }
 
+/// The profiled records of a trend, listed apart (rmp #307).
+fn profiled_lines(s: &mut String, t: &Trend<'_>) {
+    if t.profiled.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        s,
+        "\nprofiled runs (not charted, not compared): {PROFILED_NOTE}"
+    );
+    for r in &t.profiled {
+        let _ = writeln!(s, "  {} {} ({})", r.date, r.label(), r.run_id);
+    }
+}
+
 /// The text trend of `history <alg>`.
 #[must_use]
 pub fn trend_text(t: &Trend<'_>, alg: &str, known: &[KnownChange]) -> String {
     let mut s = String::new();
     let Some(first) = t.records.first() else {
-        let _ = writeln!(s, "no completed history record of {alg}");
+        let _ = writeln!(s, "no completed unprofiled history record of {alg}");
+        profiled_lines(&mut s, t);
         for r in &t.failed {
             let _ = writeln!(
                 s,
@@ -1148,6 +1221,7 @@ pub fn trend_text(t: &Trend<'_>, alg: &str, known: &[KnownChange]) -> String {
             let _ = writeln!(s, "  {} {}  {}; {}", r.date, r.label(), r.stat, env_text(r));
         }
     }
+    profiled_lines(&mut s, t);
     if !t.failed.is_empty() {
         let _ = writeln!(s, "\nfailed runs and comparisons (no figures):");
         for r in &t.failed {
@@ -1404,6 +1478,21 @@ pub fn html(t: &Trend<'_>, alg: &str, known: &[KnownChange]) -> String {
         }
         s.push_str("</ul>\n");
     }
+    if !t.profiled.is_empty() {
+        let _ = writeln!(
+            s,
+            "<h2>Profiled runs (not charted, not compared)</h2><p>{}</p><ul>",
+            esc(PROFILED_NOTE)
+        );
+        for r in &t.profiled {
+            let _ = writeln!(
+                s,
+                "<li>{}</li>",
+                esc(&format!("{} {} ({})", r.date, r.label(), r.run_id))
+            );
+        }
+        s.push_str("</ul>\n");
+    }
     if !t.failed.is_empty() {
         s.push_str("<h2>Failed runs and comparisons (no figures)</h2><ul>\n");
         for r in &t.failed {
@@ -1430,12 +1519,25 @@ pub fn html(t: &Trend<'_>, alg: &str, known: &[KnownChange]) -> String {
 #[must_use]
 pub fn check(all: &[Record], alg: Option<&str>) -> String {
     let mut s = String::new();
-    let done: Vec<&Record> = all
+    let mut done: Vec<&Record> = all
         .iter()
         .filter(|r| r.outcome.is_ok() && alg.is_none_or(|a| r.alg == a))
         .collect();
+    // rmp #307: the newest record, when profiled, is named and not checked.
+    if let Some(p) = done.last().filter(|r| r.profiled.is_some()) {
+        let _ = writeln!(
+            s,
+            "not checked: {} {} {} ({}): {PROFILED_NOTE}",
+            p.date,
+            p.label(),
+            p.alg,
+            p.run_id
+        );
+    }
+    done.retain(|r| r.profiled.is_none());
     let Some(latest) = done.last() else {
-        return "no completed history record to check\n".to_owned();
+        s.push_str("no completed unprofiled history record to check\n");
+        return s;
     };
     let prev = done[..done.len() - 1].iter().rev().find(|r| {
         r.alg == latest.alg && r.alg_hash == latest.alg_hash && r.group() == latest.group()

@@ -256,6 +256,16 @@ fn avg(total: u64, runs: u64) -> u64 {
 pub const METRIC_NEVER_EMITTED: &str = "lpg emitted no metric of this name in this process (no counter update, no \
      gauge, no histogram sample inside a measured interval): the cell is not a 0";
 
+/// What the process-wide I/O figures hold of the framework's own I/O (rmp
+/// #314): the run report's legend and the `--trace io` table state it.
+pub const PROCESS_IO_NOTE: &str = "process I/O (rchar, syscr, wchar, syscw, read_bytes, \
+     write_bytes of /proc/self/io, the cache rule's rchar, and the --trace io system-call table) \
+     is the whole process's: it includes the framework's own reads of /proc (status, io, task \
+     stat) and of the hardware counters, counted by the probes and shown beside rchar as the \
+     probes' reads and bytes, and its writes of the record spool, the results file and \
+     /proc/self/clear_refs, which are not counted apart; nothing is subtracted (rmp #314); \
+     lpg's own storage I/O is st.read_bytes[B] and st.write_bytes[B]";
+
 /// What the CPU figures hold of the framework's metrics sink (rmp #294,
 /// rmp #290 FINDING 2598): lpg calls the sink on its own threads, inside
 /// the measured windows, whenever it updates a metric. The cost cannot be
@@ -649,7 +659,8 @@ fn columns(
 /// overhead rule of rmp #129 (TS-30 Measurement model, Probe overhead).
 /// The `batch` note covers the timer probe; batching does not lower this
 /// share, which grows with the allocations per run, so the row is flagged.
-fn alloc_probe_above_1pct(
+#[must_use]
+pub fn alloc_probe_above_1pct(
     s: &TaskStats,
     ovh: &Result<crate::probes::calibrate::AllocOverhead, String>,
 ) -> bool {
@@ -670,6 +681,17 @@ pub fn clock_edges_note(edges: u64, cal_ns: u64) -> String {
     #[allow(clippy::cast_precision_loss)]
     let us = cal_ns as f64 / edges.max(1) as f64 / 1e3;
     format!("in no section: {edges} clock edges × {us:.2} µs (calibrated)")
+}
+
+/// The note of a row whose window holds framework threads joined in a
+/// section of the joining thread's clock (rmp #311, #312): their count and
+/// their calibrated exit CPU, which is in no section; shown, never
+/// subtracted.
+#[must_use]
+pub fn thread_exits_note(exits: u64, cal_ns: u64) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let us = cal_ns as f64 / exits.max(1) as f64 / 1e3;
+    format!("in no section: {exits} thread exits × {us:.2} µs (calibrated)")
 }
 
 fn notes(
@@ -706,6 +728,11 @@ fn notes(
             && f.clock_edges > 0
         {
             n.push(clock_edges_note(f.clock_edges, f.clock_edge_cal_ns));
+        }
+        if let Ok(f) = &s.resources.framework
+            && f.thread_exits > 0
+        {
+            n.push(thread_exits_note(f.thread_exits, f.thread_exit_cal_ns));
         }
     }
     if failed > 0 {
@@ -973,7 +1000,12 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
          getrusage), c = the mean calibrated CPU between the two reads of one edge, each \
          calibrated with as many threads reading at once as could be in a window then: about \
          N × c of framework CPU in no section, counted in user[ms] and sys[ms] and in no \
-         fwkCPU[ms], shown and never subtracted (rmp #304); \
+         fwkCPU[ms], shown and never subtracted (rmp #304); in no section: N thread exits × c \
+         µs (calibrated) = the window holds N framework threads (background tasks' threads, \
+         clones of parallel blocks started by a clone) joined in a section of the joining \
+         thread's own clock, whose exits after their last reading run on a clock that dies with \
+         them: c = the calibrated CPU of one such exit, counted in user[ms] and sys[ms] and in \
+         no fwkCPU[ms], shown and never subtracted (rmp #311, #312); \
          failed N = runs that failed, were refused or timed out\n",
     );
     out.push_str(
@@ -1008,6 +1040,8 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
          bucket's lowest or highest value, and within the exact smallest and largest sample \
          otherwise; rmp #274, #288, #292); none is subtracted from another\n",
     );
+    out.push_str(PROCESS_IO_NOTE);
+    out.push('\n');
     out.push_str(METRICS_SINK_CPU);
     out.push('\n');
     if r.rows.iter().any(|row| row.name.starts_with("GraphDigest")) {

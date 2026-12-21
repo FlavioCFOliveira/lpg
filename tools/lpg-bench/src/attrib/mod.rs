@@ -51,6 +51,41 @@ pub fn off_cpu_share(cpu_us: i64, thread_ns: u64) -> Option<f64> {
     (thread_ns > 0).then(|| 1.0 - cpu_us as f64 * 1e3 / thread_ns as f64)
 }
 
+/// [`off_cpu_share`] when it is a share (rmp #308): in [0, 1]. A process
+/// CPU above the thread time of the framework's threads (each counted
+/// from its spawn to its join) is CPU of threads the framework did not
+/// start (lpg's own) running in parallel, or of threads still exiting
+/// after their join; no share of the framework threads' time describes
+/// it, so the figure is unavailable with that reason, never clamped.
+/// Pure.
+///
+/// # Errors
+///
+/// No thread time, or a CPU above it.
+#[allow(clippy::cast_precision_loss)]
+pub fn off_cpu_checked(cpu_us: i64, thread_ns: u64) -> Result<f64, String> {
+    let off = off_cpu_share(cpu_us, thread_ns).ok_or("no thread time")?;
+    if off < 0.0 {
+        return Err(format!(
+            "process CPU {cpu_us} µs exceeds the thread time {:.1} µs of the framework's threads \
+             (each from its spawn to its join, less their waits for one another): threads \
+             the framework did not start (lpg's) ran in parallel, or threads ran after their \
+             join while exiting",
+            thread_ns as f64 / 1e3
+        ));
+    }
+    Ok(off)
+}
+
+/// The off-CPU share of a panel's runs with process CPU `cpu_us`
+/// ([`off_cpu_checked`]), or why it is unavailable.
+fn panel_off(p: &Panel, cpu_us: i64) -> Result<f64, String> {
+    if let Some(e) = &p.thread_unknown {
+        return Err(format!("thread time unknown: {e}"));
+    }
+    off_cpu_checked(cpu_us, p.thread_ns)
+}
+
 /// Whether process CPU over an interval can be read as cores used: CPU
 /// above `elapsed × hw_threads` is physically impossible, so it proves
 /// that the interval is shorter than the resolution of process CPU
@@ -433,114 +468,18 @@ pub struct RunStructure {
     /// Whether it is a sequence (a run of greater depth starts inside it
     /// on its thread, or it ran several threads).
     pub sequence: bool,
-    /// The thread time, ns, of the framework threads it started, at any
-    /// depth (rmp #285): for each thread path below its own whose runs all
-    /// lie inside its interval, the span from that thread's first run
-    /// start to its last run end, less the time that thread waited for
-    /// the clones of its own parallel blocks. Its own thread's time is
-    /// its elapsed time less [`RunStructure::wait_ns`], which the caller
-    /// computes.
-    pub descendant_ns: u64,
-    /// The time, ns, its own thread waited inside it for the clones of
-    /// parallel blocks (the elapsed time of each parallel sequence run on
-    /// its thread inside its interval, itself included): framework
-    /// orchestration, not counted as thread time (rmp #285, coordinator
-    /// decision).
-    pub wait_ns: u64,
-}
-
-/// The thread path that started `thread` (`<parent>.<exec>.<i>` or
-/// `<parent>.b<k>.<n>`), if any.
-fn parent_path(thread: &str) -> Option<&str> {
-    let mut it = thread.rsplitn(3, '.');
-    let (_, _, parent) = (it.next()?, it.next()?, it.next()?);
-    Some(parent)
-}
-
-/// The parent path and execution of a clone of a parallel sequence
-/// (`<parent>.<exec>.<i>`, `exec` a number); `None` for a background
-/// task's thread (`<parent>.b<k>.<n>`), whose parent does not wait.
-fn clone_of(thread: &str) -> Option<(&str, &str)> {
-    let mut it = thread.rsplitn(3, '.');
-    let (_, exec, parent) = (it.next()?, it.next()?, it.next()?);
-    exec.bytes()
-        .all(|b| b.is_ascii_digit())
-        .then_some((parent, exec))
 }
 
 /// For each run of `stats` (in start order): its [`RunStructure`]. Each
-/// child thread path is looked up by its parent path, and each thread's
-/// span by its ancestors' paths, so the cost is O(*n* log *n*), not
-/// O(*n*²). Pure.
+/// child thread path is looked up by its parent path, so the cost is
+/// O(*n* log *n*), not O(*n*²). Pure.
 ///
-/// **Parallel blocks** (rmp #285). The run of a parallel sequence is the
-/// innermost run on its thread whose interval holds its clones' runs
-/// (`<thread>.<exec>.<i>`): the parent thread runs nothing else while it
-/// waits for them, so it is the last run on that thread that starts at or
-/// before the clones' first run.
+/// A run's thread time is not derived from the shapes (rmp #308): the
+/// runs of a framework thread do not cover its start-up and exit, which
+/// its CPU holds; the executor measures each thread's lifetime instead
+/// ([`crate::probes::FrameworkWork::threads_ns`]).
 #[must_use]
 pub fn structure(stats: &[RunShape]) -> Vec<RunStructure> {
-    // Each thread path's span: its first run start and last run end.
-    let mut spans: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
-    // Each thread path's runs (start, end), in start order.
-    let mut on: BTreeMap<&str, Vec<(u64, u64)>> = BTreeMap::new();
-    // Each parallel execution (parent, exec): its clones' first start and
-    // last end.
-    let mut execs: BTreeMap<(&str, &str), (u64, u64)> = BTreeMap::new();
-    for o in stats {
-        let e = spans
-            .entry(o.thread.as_str())
-            .or_insert((o.mono_start_ns, o.mono_end_ns));
-        e.0 = e.0.min(o.mono_start_ns);
-        e.1 = e.1.max(o.mono_end_ns);
-        on.entry(o.thread.as_str())
-            .or_default()
-            .push((o.mono_start_ns, o.mono_end_ns));
-        if let Some(k) = clone_of(&o.thread) {
-            let e = execs.entry(k).or_insert((o.mono_start_ns, o.mono_end_ns));
-            e.0 = e.0.min(o.mono_start_ns);
-            e.1 = e.1.max(o.mono_end_ns);
-        }
-    }
-    // Each thread path's parallel blocks (start, end), by start: the
-    // innermost run on the parent containing each execution's clones.
-    let mut blocks: BTreeMap<&str, Vec<(u64, u64)>> = BTreeMap::new();
-    for (&(parent, _), &(a, z)) in &execs {
-        let Some(runs) = on.get(parent) else { continue };
-        let upto = runs.partition_point(|r| r.0 <= a);
-        if let Some(&b) = runs[..upto].iter().rev().find(|r| r.1 >= z) {
-            blocks.entry(parent).or_default().push(b);
-        }
-    }
-    for v in blocks.values_mut() {
-        v.sort_unstable();
-        v.dedup();
-    }
-    let waited = |t: &str, lo: u64, hi: u64| -> u64 {
-        blocks.get(t).map_or(0, |v| {
-            let i = v.partition_point(|b| b.0 < lo);
-            v[i..]
-                .iter()
-                .take_while(|b| b.0 <= hi)
-                .filter(|b| b.1 <= hi)
-                .map(|b| b.1 - b.0)
-                .sum()
-        })
-    };
-    // Ancestor thread path → (start, end, thread time) of every thread
-    // below it, by start; a thread's time is its span less its waits.
-    let mut below: BTreeMap<&str, Vec<(u64, u64, u64)>> = BTreeMap::new();
-    for (&t, &(a, z)) in &spans {
-        let net = (z - a).saturating_sub(waited(t, a, z));
-        let mut p = parent_path(t);
-        while let Some(anc) = p {
-            below.entry(anc).or_default().push((a, z, net));
-            p = parent_path(anc);
-        }
-    }
-    for v in below.values_mut() {
-        v.sort_unstable();
-    }
     // Parent thread path → (start, end, child thread id), by start.
     let mut kids: BTreeMap<&str, Vec<(u64, u64, &str)>> = BTreeMap::new();
     for o in stats {
@@ -567,16 +506,6 @@ pub fn structure(stats: &[RunShape]) -> Vec<RunStructure> {
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            let descendant_ns = below.get(s.thread.as_str()).map_or(0, |v| {
-                let lo = v.partition_point(|k| k.0 < s.mono_start_ns);
-                v[lo..]
-                    .iter()
-                    .take_while(|k| k.0 <= s.mono_end_ns)
-                    .filter(|k| k.1 <= s.mono_end_ns)
-                    .map(|k| k.2)
-                    .sum()
-            });
-            let wait_ns = waited(&s.thread, s.mono_start_ns, s.mono_end_ns);
             let threads = kids.get(s.thread.as_str()).map_or(1, |v| {
                 let lo = v.partition_point(|k| k.0 < s.mono_start_ns);
                 let set: std::collections::BTreeSet<&str> = v[lo..]
@@ -596,8 +525,6 @@ pub fn structure(stats: &[RunShape]) -> Vec<RunStructure> {
             RunStructure {
                 threads,
                 sequence: threads > 1 || child,
-                descendant_ns,
-                wait_ns,
             }
         })
         .collect()
@@ -788,10 +715,16 @@ pub fn memory_io_text(s: &TaskStats, io_wait: &str) -> String {
         Err(e) => format!("lpg storage n/a ({e})"),
     });
     parts.push(match &s.resources.io {
+        // rmp #314: process-wide, the framework's own reads included and
+        // shown, never subtracted.
         Ok(io) => format!(
-            "process: rchar {:.0} B (page cache or disk), read_bytes {:.0} B (disk), write_bytes \
-             {:.0} B",
+            "process (whole process, the framework's I/O included): rchar {:.0} B (page cache or \
+             disk; of it {:.0} B in {:.0} reads are the framework probes' own), syscr {:.0}, \
+             read_bytes {:.0} B (disk), write_bytes {:.0} B",
             io.rchar as f64 / runs,
+            io.probe_rchar as f64 / runs,
+            io.probe_reads as f64 / runs,
+            io.syscr as f64 / runs,
             io.read_bytes as f64 / runs,
             io.write_bytes as f64 / runs
         ),
@@ -895,9 +828,13 @@ pub struct Panel {
     /// The aggregate of its completed runs.
     pub stats: Option<TaskStats>,
     /// Thread time, ns: Σ over its runs of the elapsed time plus the
-    /// lifetimes of the framework threads each run started, each less its
-    /// waits for the clones of parallel blocks ([`structure`], rmp #285).
+    /// lifetimes of the framework threads each run started and joined,
+    /// from its spawn to its join, less the time framework threads waited for
+    /// one another in it (rmp #285, #308).
     pub thread_ns: u64,
+    /// Why the thread time of a run is unknown (its framework work is
+    /// unavailable), if so.
+    pub thread_unknown: Option<String>,
     /// The extras of its runs, summed.
     pub extras: crate::ext::Extras,
     /// Runs whose extras were recorded.
@@ -979,13 +916,7 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
     for (idx, rec) in recs.by_ref().enumerate() {
         let s = &rec.stats;
         // A run recorded after the first pass is in neither.
-        let Some(&RunStructure {
-            threads,
-            sequence,
-            descendant_ns,
-            wait_ns,
-        }) = shape.get(idx)
-        else {
+        let Some(&RunStructure { threads, sequence }) = shape.get(idx) else {
             break;
         };
         // A child's measured run counts for the serial sequence it ran in,
@@ -1006,6 +937,7 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
                     sequence: false,
                     stats: None,
                     thread_ns: 0,
+                    thread_unknown: None,
                     extras: crate::ext::Extras::default(),
                     extras_runs: 0,
                     failures: Vec::new(),
@@ -1039,13 +971,18 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
             p.children_ns.1 += s.elapsed_ns;
             open.insert((s.thread.clone(), s.depth), (i, s.mono_end_ns));
         }
-        // rmp #285: the run's own thread, less its waits for the clones
-        // of parallel blocks (framework orchestration), plus the lifetimes
-        // of the threads it started, less their own waits; not elapsed ×
-        // every thread it ever had, which for several parallel blocks in a
-        // row counted threads that never lived at once (rmp #283 FINDING
-        // N4: 157.7 s against 10.9 s).
-        p.thread_ns += s.elapsed_ns.saturating_sub(wait_ns) + descendant_ns;
+        // rmp #308: the run's own thread for its elapsed time plus the
+        // lifetime of every framework thread started and joined in it
+        // (spawn return to join, so that their start-up and exit, which the
+        // CPU holds, are in it), less the time framework threads waited
+        // for one another (rmp #285: not lpg's); not elapsed × every
+        // thread it ever had (rmp #283 FINDING N4).
+        match &s.resources.framework {
+            Ok(f) => p.thread_ns += (s.elapsed_ns + f.threads_ns).saturating_sub(f.waits_ns),
+            Err(e) => {
+                p.thread_unknown.get_or_insert_with(|| e.clone());
+            }
+        }
         match &mut p.stats {
             Some(a) => a.add(s),
             None => p.stats = Some(s.clone()),
@@ -1563,7 +1500,7 @@ pub fn dominant(p: &Panel) -> String {
     if let Some(e) = cpu.and_then(|c| cpu_unavailable(p, s, c)) {
         return format!("CPU shares unavailable: {e}");
     }
-    let off = cpu.and_then(|c| off_cpu_share(c, p.thread_ns));
+    let off = cpu.map(|c| panel_off(p, c));
     let cores = cpu.and_then(|c| cores_used(c, s.elapsed_ns));
     let Some(off) = off else {
         return format!(
@@ -1576,7 +1513,9 @@ pub fn dominant(p: &Panel) -> String {
                 .unwrap_or_else(|| "0 elapsed".into())
         );
     };
-    if off > 0.5 {
+    if let Ok(off) = off
+        && off > 0.5
+    {
         let vcsw = s.resources.cpu.as_ref().map_or(0, |c| c.nvcsw);
         let (rb, rc) = s
             .resources
@@ -1604,15 +1543,16 @@ pub fn dominant(p: &Panel) -> String {
             .as_ref()
             .ok()
             .and_then(|h| crate::cache::ratio(h.values[3].count * 1000, h.values[1].count));
+        // rmp #308: a share outside [0, 1] is never printed.
+        let share = match &off {
+            Ok(off) => format!(
+                "{:.0} % of the framework threads' time",
+                100.0 * (1.0 - off)
+            ),
+            Err(e) => format!("(off-CPU share n/a: {e})"),
+        };
         format!(
-            "on-CPU {:.0} % of the framework threads' time{} (cores used {}): IPC {ipc_t}, {} \
-             cache misses per 1 000 instructions",
-            100.0 * (1.0 - off),
-            if off < 0.0 {
-                ", above 100 %: lpg's own threads ran in parallel"
-            } else {
-                ""
-            },
+            "on-CPU {share} (cores used {}): IPC {ipc_t}, {} cache misses per 1 000 instructions",
             fmt_opt(cores, 2),
             fmt_opt(miss, 2)
         )
@@ -1637,10 +1577,12 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
     };
     out.push_str(
         "formulas: cores used = CPU / elapsed; off-CPU share = 1 − CPU / thread time, unclamped, \
-         thread time = Σ over runs of the elapsed time plus the lifetime (first run start to \
-         last run end) of each framework thread the run started, each less the time that \
-         thread waited for the clones of its parallel blocks (a parallel sequence counts its \
-         clones only; rmp #285); per record = figure / records; IPC = instructions / cycles; S(p) = T(1) / \
+         thread time = Σ over runs of the elapsed time plus the lifetime (from the return of its \
+         spawn to the return of its join, its start-up and exit included) of each framework \
+         thread the run started and joined, less the time framework threads waited for one \
+         another (a parallel block's spawning thread for its clones, a clone for the others' \
+         end, joins, a paced block's sleeps between spawns; rmp #285, #308); a share outside \
+         [0, 1] is n/a with its reason; per record = figure / records; IPC = instructions / cycles; S(p) = T(1) / \
          T(p); efficiency = S / p; Karp–Flatt e = (1/S − 1/p) / (1 − 1/p); growth = slope of ln \
          T against ln n (least squares, ± standard error). CPU is process-wide (DECISION 1571).\n",
     );
@@ -1669,15 +1611,24 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
             let unresolved = cpu.and_then(|c| cpu_unavailable(p, s, c));
             let cpu = if unresolved.is_some() { None } else { cpu };
             let cores = cpu.and_then(|c| cores_used(c, s.elapsed_ns));
-            let off = cpu.and_then(|c| off_cpu_share(c, p.thread_ns));
+            // rmp #308: a share outside [0, 1] is unavailable, with why.
+            let off_r = cpu.map(|c| panel_off(p, c));
+            let off = off_r.as_ref().and_then(|r| r.as_ref().ok().copied());
             let vcsw = s.resources.cpu.as_ref().ok().map(|c| c.nvcsw);
             let unavailable = |x: Option<f64>| {
                 unresolved
                     .as_ref()
                     .map_or_else(|| fmt_opt(x, 3), |e| format!("n/a ({e})"))
             };
+            let off_text = match &off_r {
+                Some(Err(e)) if unresolved.is_none() => format!("n/a ({e})"),
+                _ => unavailable(off),
+            };
             if let Some(e) = &unresolved {
                 j.insert("cpu_unavailable".into(), json!(e));
+            }
+            if let Some(Err(e)) = &off_r {
+                j.insert("off_cpu_unavailable".into(), json!(e));
             }
             let _ = writeln!(
                 out,
@@ -1687,7 +1638,7 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
                 s.records,
                 unavailable(cores),
                 threads_created_text(s),
-                unavailable(off),
+                off_text,
                 vcsw.map_or_else(|| "n/a".into(), |v| v.to_string()),
                 if s.shared {
                     "; shared with concurrent tasks"

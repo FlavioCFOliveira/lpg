@@ -217,6 +217,34 @@ pub fn aside_all() -> bool {
     ALL_ASIDE.load(Ordering::Relaxed)
 }
 
+/// Allocates a block of `size` bytes from the System allocator and frees
+/// it at once, outside every counter (lpg-bench patch 7, not in mod-alloc
+/// 1.1.0; rmp #309): no allocation event, no live bytes, no peak, in any
+/// counting mode. An allocation profiler that intercepts `malloc`
+/// (heaptrack) still sees it; lpg-bench places such blocks of unique sizes
+/// as markers of its measured windows in heap-profiled runs. The block is
+/// never written, so the kernel maps none of its pages. A size of 0, or
+/// one no `Layout` holds, allocates nothing.
+pub fn system_block(size: usize) {
+    let Ok(layout) = Layout::from_size_align(size, 1) else {
+        return;
+    };
+    if size == 0 {
+        return;
+    }
+    // SAFETY: `layout` has a non-zero size (checked above), as
+    // `GlobalAlloc::alloc` requires.
+    let p = unsafe { System.alloc(layout) };
+    // The pointer escapes, so the allocation and the free are not removed
+    // as unused (patch 1: LLVM removed such a pair).
+    let p = std::hint::black_box(p);
+    if !p.is_null() {
+        // SAFETY: `p` was returned by `System.alloc` with `layout` just
+        // above and is freed once, with the same layout.
+        unsafe { System.dealloc(p, layout) };
+    }
+}
+
 // Next stripe to hand out to a thread on its first tracked event.
 static NEXT_STRIPE: AtomicUsize = AtomicUsize::new(0);
 
@@ -1739,6 +1767,15 @@ mod tests {
             .join()
             .unwrap();
         assert_eq!(seen, Some(false));
+    }
+
+    // lpg-bench patch 7: a block outside every counter; sizes no layout
+    // holds and 0 allocate nothing.
+    #[test]
+    fn system_block_allocates_and_frees() {
+        system_block(123_456_789);
+        system_block(0);
+        system_block(usize::MAX);
     }
 
     #[test]

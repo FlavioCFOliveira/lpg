@@ -13,11 +13,44 @@
 //! `kept_descriptors_read_current_values` checks it against fresh opens).
 //! A descriptor per thread, not per process, so that concurrent probes do
 //! not share one file position.
+//!
+//! **Probe reads** (rmp #314). The kernel's `rchar` and `syscr` count every
+//! read system call of the process, the probes' own: `/proc/self/status`,
+//! `/proc/self/io`, `/proc/self/task/*/stat` and the hardware counters'
+//! `read`. Each such read is counted here as it returns ([`probe_reads`]),
+//! and [`io`] takes the count with the counters, so that an interval's
+//! [`Io::probe_reads`] and [`Io::probe_rchar`] are the probe reads its
+//! `syscr` and `rchar` hold. Shown beside them, never subtracted. A read
+//! in flight on another thread at an interval's edge may fall on either
+//! side of it.
 
 use std::cell::OnceCell;
 use std::fs::File;
 use std::os::unix::fs::FileExt as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The probes' read system calls so far, and the bytes they returned
+/// (module documentation, Probe reads).
+static PROBE_READS: AtomicU64 = AtomicU64::new(0);
+static PROBE_RCHAR: AtomicU64 = AtomicU64::new(0);
+
+/// Counts one read system call of a probe that returned `bytes` (module
+/// documentation, Probe reads). Relaxed: a count, read by the probes'
+/// own thread or after a join.
+pub fn count_probe_read(bytes: u64) {
+    PROBE_READS.fetch_add(1, Ordering::Relaxed);
+    PROBE_RCHAR.fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// The probes' read system calls so far and their bytes.
+#[must_use]
+pub fn probe_reads() -> (u64, u64) {
+    (
+        PROBE_READS.load(Ordering::Relaxed),
+        PROBE_RCHAR.load(Ordering::Relaxed),
+    )
+}
 
 thread_local! {
     /// This thread's `/proc/self/status`, opened at its first reading.
@@ -51,6 +84,7 @@ fn pread_into<'b>(
             let k = f
                 .read_at(&mut buf[n..], n as u64)
                 .map_err(|e| format!("read {path}: {e}"))?;
+            count_probe_read(k as u64);
             n += k;
             // A sequence file returns the whole text it generated, up to
             // the buffer: a short read is its end, which saves the read
@@ -252,6 +286,11 @@ pub struct Io {
     /// ext4 with large folios). Not the bytes lpg wrote: those are the
     /// counting `Storage` bytes (rmp #270).
     pub write_bytes: u64,
+    /// The probes' own read system calls that `syscr` holds (module
+    /// documentation, Probe reads; rmp #314): counted by the framework.
+    pub probe_reads: u64,
+    /// The bytes those reads returned, which `rchar` holds.
+    pub probe_rchar: u64,
 }
 
 impl Io {
@@ -265,6 +304,8 @@ impl Io {
             syscw: self.syscw.wrapping_sub(before.syscw),
             read_bytes: self.read_bytes.wrapping_sub(before.read_bytes),
             write_bytes: self.write_bytes.wrapping_sub(before.write_bytes),
+            probe_reads: self.probe_reads.wrapping_sub(before.probe_reads),
+            probe_rchar: self.probe_rchar.wrapping_sub(before.probe_rchar),
         }
     }
 
@@ -276,6 +317,8 @@ impl Io {
         self.syscw += o.syscw;
         self.read_bytes += o.read_bytes;
         self.write_bytes += o.write_bytes;
+        self.probe_reads += o.probe_reads;
+        self.probe_rchar += o.probe_rchar;
     }
 }
 
@@ -301,6 +344,8 @@ pub fn parse_io(text: &str) -> Result<Io, String> {
         syscw: field("syscw")?,
         read_bytes: field("read_bytes")?,
         write_bytes: field("write_bytes")?,
+        probe_reads: 0,
+        probe_rchar: 0,
     })
 }
 
@@ -311,7 +356,13 @@ pub fn parse_io(text: &str) -> Result<Io, String> {
 /// The file cannot be read or parsed.
 pub fn io() -> Result<Io, String> {
     let mut buf = [0u8; 1024];
-    parse_io(pread_into(&IO, "/proc/self/io", &mut buf)?)
+    // Before the read: the counters it returns hold the probe reads that
+    // returned before it, not itself (module documentation, Probe reads).
+    let (reads, rchar) = probe_reads();
+    let mut io = parse_io(pread_into(&IO, "/proc/self/io", &mut buf)?)?;
+    io.probe_reads = reads;
+    io.probe_rchar = rchar;
+    Ok(io)
 }
 
 /// The CPU of one thread, in clock ticks (`/proc/self/task/<tid>/stat`
@@ -369,13 +420,31 @@ pub fn threads() -> Result<Vec<ThreadCpu>, String> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(dir).map_err(|e| format!("list /proc/self/task: {e}"))? {
         let Ok(e) = e else { continue };
-        let Ok(text) = std::fs::read_to_string(e.path().join("stat")) else {
+        let Ok(text) = read_counted(&e.path().join("stat")) else {
             continue;
         };
         out.push(parse_thread_stat(&text)?);
     }
     out.sort_by_key(|t| t.tid);
     Ok(out)
+}
+
+/// The whole of `path`, each read system call counted as a probe read
+/// (module documentation, Probe reads).
+fn read_counted(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let mut f = File::open(path)?;
+    let mut v = Vec::with_capacity(512);
+    let mut buf = [0u8; 512];
+    loop {
+        let k = f.read(&mut buf)?;
+        count_probe_read(k as u64);
+        if k == 0 {
+            break;
+        }
+        v.extend_from_slice(&buf[..k]);
+    }
+    String::from_utf8(v).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 /// The CPU each thread name used between `before` and `after`, in ticks,

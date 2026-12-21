@@ -136,6 +136,30 @@ fn limit_of(leaf: &Leaf, cfg: &Config) -> Result<Option<Duration>, TaskError> {
     }
 }
 
+/// A time limit, exactly (rmp #315): seconds with 3 decimals when it is
+/// a whole number of milliseconds (`0.040 s`), else whole microseconds
+/// (`50 us`), else nanoseconds; and its unit, for [`elapsed_in`].
+fn limit_text(ns: u128) -> (String, u128) {
+    if ns.is_multiple_of(1_000_000) {
+        (secs(ns), 1_000_000_000)
+    } else if ns.is_multiple_of(1_000) {
+        (format!("{} us", ns / 1_000), 1_000)
+    } else {
+        (format!("{ns} ns"), 1)
+    }
+}
+
+/// `ns` in the unit `unit` of [`limit_text`] (ns per unit): seconds with
+/// 3 decimals, microseconds with 3, nanoseconds whole.
+fn elapsed_in(ns: u128, unit: u128) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    match unit {
+        1_000_000_000 => secs(ns),
+        1_000 => format!("{:.3} us", ns as f64 / 1e3),
+        _ => format!("{ns} ns"),
+    }
+}
+
 fn secs(ns: u128) -> String {
     #[allow(clippy::cast_precision_loss)]
     let s = ns as f64 / 1e9;
@@ -161,10 +185,10 @@ fn timed_out(
                   result is not counted"
             .to_owned(),
     };
+    let (limit_t, unit) = limit_text(limit.as_nanos());
     Some(Outcome::TimedOut(format!(
-        "elapsed {} reached the limit {}; {how}",
-        secs(u128::from(elapsed_ns)),
-        secs(limit.as_nanos())
+        "elapsed {} reached the limit {limit_t}; {how}",
+        elapsed_in(u128::from(elapsed_ns), unit),
     )))
 }
 
@@ -336,6 +360,27 @@ pub(crate) fn max_width(node: &RunNode) -> u64 {
                     .sum();
                 widest + bg
             }
+        }
+    }
+}
+
+/// Whether `node` joins framework threads in a section of the joining
+/// thread's own clock (rmp #311, #312): a background task's thread, or a
+/// parallel block started by a clone or by a background task's thread
+/// (`inside`: the node runs on such a thread). Their exits are disclosed
+/// with the calibrated exit cost.
+pub(crate) fn unsectioned_exits(node: &RunNode, inside: bool) -> bool {
+    match node {
+        RunNode::Leaf(_) => false,
+        RunNode::Seq(s) => {
+            if s.spec.parallel && inside {
+                return true;
+            }
+            if s.children.iter().any(RunNode::background) {
+                return true;
+            }
+            let below = inside || s.spec.parallel;
+            s.children.iter().any(|c| unsectioned_exits(c, below))
         }
     }
 }
@@ -772,9 +817,32 @@ impl Segments {
             elapsed_ns: self.elapsed_ns.saturating_sub(self.elsewhere_ns),
             cpu_ns: self.cpu_ns,
             concurrent_sections: self.section.concurrent(),
-            clock_edges: 0,
-            clock_edge_cal_ns: 0,
+            ..FrameworkWork::default()
         });
+    }
+}
+
+/// The start of a blocking wait of a framework thread for another (rmp
+/// #308): its `CLOCK_MONOTONIC` and its thread clock.
+struct Blocked {
+    mono: u64,
+    cpu: u64,
+}
+
+impl Blocked {
+    fn start() -> Blocked {
+        Blocked {
+            mono: mono_ns(),
+            cpu: crate::probes::thread_cpu_ns(),
+        }
+    }
+
+    /// The time it was off CPU until `now` (`CLOCK_MONOTONIC`, ns): the
+    /// elapsed time less the CPU it ran meanwhile (entering and leaving
+    /// the wait), which is thread time.
+    fn off_cpu_until(&self, now: u64) -> u64 {
+        now.saturating_sub(self.mono)
+            .saturating_sub(crate::probes::thread_cpu_ns().saturating_sub(self.cpu))
     }
 }
 
@@ -802,9 +870,32 @@ struct Ended {
     /// read by the spawning thread at `go` while they wait (rmp #304).
     gated: Vec<i32>,
     at_go: Vec<(i32, u64)>,
+    /// The clones that wait in the rendezvous for the release: when each
+    /// started to wait (`CLOCK_MONOTONIC`, ns), its tid and its thread
+    /// clock then (rmp #308).
+    parked: Vec<(u64, i32, u64)>,
 }
 
 impl Ended {
+    /// Releases the parked clones at `at` (`CLOCK_MONOTONIC`, ns): their
+    /// waits, from each one's last section's end to the release, less the
+    /// CPU each ran meanwhile (its clock read now, from this thread), are
+    /// framework threads blocked waiting for one another (rmp #308).
+    fn release_parked(&mut self, at: u64) {
+        let waits: u64 = self
+            .parked
+            .drain(..)
+            .map(|(p, tid, c)| {
+                let ran = crate::probes::thread_cpu_ns_of(tid).map_or(0, |n| n.saturating_sub(c));
+                at.saturating_sub(p).saturating_sub(ran)
+            })
+            .sum();
+        self.work.add(&FrameworkWork {
+            waits_ns: waits,
+            ..FrameworkWork::default()
+        });
+    }
+
     /// Adds the CPU each registered waiter spent from the end of its last
     /// section until it blocked (rmp #304): its clock read now, from this
     /// thread, while it is blocked. Called before waking them.
@@ -901,6 +992,7 @@ impl Rendezvous {
                 e.last = Some((mono_ns(), crate::probes::process_cpu_ns()));
             }
             e.measure_waits();
+            e.release_parked(mono_ns());
             e.released = true;
             drop(e);
             self.released.notify_all();
@@ -995,11 +1087,16 @@ impl Drop for CloneDone<'_> {
         }
         if releasing {
             e.measure_waits();
+            e.release_parked(f1);
             e.released = true;
             drop(e);
             self.rv.all_ended.notify_one();
             self.rv.released.notify_all();
             return;
+        }
+        if !e.released {
+            let c = c1.unwrap_or_else(crate::probes::thread_cpu_ns);
+            e.parked.push((f1, gettid(), c));
         }
         while !e.released {
             e = self
@@ -1038,8 +1135,7 @@ fn close_chain(chain: &mut Option<Edge>) -> Option<(SectionClock, u64)> {
         elapsed_ns: f1 - e.mono,
         cpu_ns: c1.saturating_sub(e.cpu),
         concurrent_sections: e.section.concurrent(),
-        clock_edges: 0,
-        clock_edge_cal_ns: 0,
+        ..FrameworkWork::default()
     });
     Some((e.section.clock, c1))
 }
@@ -1076,8 +1172,7 @@ fn paced_wait(th: &Thread<'_>, at: u64, chain: &mut Option<Edge>) -> bool {
         elapsed_ns: 0,
         cpu_ns: c1.saturating_sub(c0),
         concurrent_sections: 0,
-        clock_edges: 0,
-        clock_edge_cal_ns: 0,
+        ..FrameworkWork::default()
     });
     if r {
         *chain = Some(Edge { section, mono, cpu });
@@ -1154,6 +1249,7 @@ fn sections(
             concurrent_sections: concurrent,
             clock_edges: m.clock_edges,
             clock_edge_cal_ns: m.clock_edge_cal_ns,
+            ..FrameworkWork::default()
         },
         None => FrameworkWork {
             sections: 1,
@@ -1161,8 +1257,7 @@ fn sections(
             elapsed_ns: f1 - f0,
             cpu_ns: c1.saturating_sub(c0),
             concurrent_sections: concurrent.min(1),
-            clock_edges: 0,
-            clock_edge_cal_ns: 0,
+            ..FrameworkWork::default()
         },
     }
 }
@@ -1329,7 +1424,7 @@ fn run_inner(
     // rmp #291: inside the window every thread but the framework's counts
     // the measured code's allocations again.
     entry.close_counting();
-    let s = probes.start_with(entry.clock);
+    let s = probes.start_marked(entry.clock, hook.markers);
     let t0 = s.t0;
     let cpu0 = s.section_cpu;
     // rmp #303: a parallel block's first section starts at this reading.
@@ -1398,7 +1493,7 @@ fn run_inner(
         clock_edge_cal_ns,
     });
     *exit = Some(x);
-    let extras = crate::ext::after_run(run, &th.path, pending.run_num, hook);
+    let extras = crate::ext::after_run(run, &th.path, hook);
     let label = th.label.take();
     let started1 = run.started_workers.load(Ordering::Relaxed);
     let shared = th.concurrent
@@ -1509,9 +1604,12 @@ fn run_seq(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> {
 
 type BgResult = (Result<Done, TaskError>, u64, FrameworkWork);
 
+/// A background task's thread, its stop token, and its spawn reading
+/// (`CLOCK_MONOTONIC`, ns; rmp #308).
 type BgHandle<'scope> = (
     std::thread::ScopedJoinHandle<'scope, BgResult>,
     Arc<AtomicBool>,
+    u64,
 );
 
 /// Signals that a new framework thread counts its allocations aside
@@ -1550,12 +1648,14 @@ fn spawn_background<'scope, 'a: 'scope>(
     th: &mut Thread<'a>,
     bpath: String,
 ) -> BgHandle<'scope> {
+    // rmp #312: the spawning section starts before the task is cloned
+    // for the thread, so that this thread's CPU of the spawn is in it.
+    let mut spawning = Segments::new(Section::concurrent_now());
     let run = th.run;
     let mut clone = child.clone_for_thread();
     let token = Arc::new(AtomicBool::new(false));
     let ancestors = th.ancestor_workers + 1;
     let aside = serial(th).then(alloc::framework_all);
-    let mut spawning = Segments::new(Section::concurrent_now());
     let started = aside.as_ref().map(|_| {
         Arc::new(Started {
             flag: AtomicBool::new(false),
@@ -1584,13 +1684,21 @@ fn spawn_background<'scope, 'a: 'scope>(
         run.live_workers.fetch_sub(1, Ordering::Relaxed);
         (r, bth.spawned, framework_total())
     });
+    // rmp #308: the thread's lifetime starts once it exists.
+    let born = mono_ns();
     if let Some(s) = &started {
+        // rmp #308: a wait for the new thread.
+        let b = Blocked::start();
         s.wait();
+        framework_add(&FrameworkWork {
+            waits_ns: b.off_cpu_until(mono_ns()),
+            ..FrameworkWork::default()
+        });
     }
     drop(aside);
     spawning.elsewhere_ns += mono_ns() - spawn_at;
     spawning.finish();
-    (h, token)
+    (h, token, born)
 }
 
 fn run_serial(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> {
@@ -1682,14 +1790,52 @@ fn run_serial(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> 
         }
         // Background tasks stop at the end of their sequence; waiting for
         // them is no framework work.
+        // rmp #312: stopping and joining the background tasks is a
+        // section of this thread's clock (the tasks' threads may still
+        // run measured code), its waits excluded from its time.
+        let mut stopping = None;
         if !bg.is_empty() {
-            let _ = close_chain(&mut chain);
+            let edge = close_chain(&mut chain);
+            let s = Segments::new(Section::concurrent_now());
+            // A chain that ended on the process's clock: an edge read
+            // with two clocks (rmp #304).
+            if edge.is_some_and(|(c, _)| c == SectionClock::Process) {
+                framework_add(&FrameworkWork {
+                    clock_edges: 1,
+                    clock_edge_cal_ns: th.run.calibration().clock_edge_ns_at(1),
+                    ..FrameworkWork::default()
+                });
+            }
+            stopping = Some(s);
         }
-        for (_, token) in &bg {
+        // The background threads can exit at once with every live
+        // framework thread that is not this thread's ancestor.
+        let width = (th.run.live_workers.load(Ordering::Relaxed) + 1)
+            .saturating_sub(th.ancestor_workers)
+            .max(1);
+        let exit_cal_ns = th.run.calibration().thread_exit_ns_at(width);
+        for (_, token, _) in &bg {
             token.store(true, Ordering::Relaxed);
         }
-        for (h, _) in bg {
-            match h.join() {
+        for (h, _, born) in bg {
+            // rmp #308: the thread's lifetime, and this thread's wait.
+            let b = Blocked::start();
+            let joined = h.join();
+            let j1 = mono_ns();
+            let off = b.off_cpu_until(j1);
+            if let Some(s) = &mut stopping {
+                s.elsewhere_ns += off;
+            }
+            // rmp #312: the thread's exit after its last reading is in no
+            // section: disclosed with its calibrated cost.
+            framework_add(&FrameworkWork {
+                threads_ns: j1.saturating_sub(born),
+                waits_ns: off,
+                thread_exits: 1,
+                thread_exit_cal_ns: exit_cal_ns,
+                ..FrameworkWork::default()
+            });
+            match joined {
                 Ok((r, spawned, fw)) => {
                     th.spawned += spawned;
                     framework_add(&fw);
@@ -1709,6 +1855,9 @@ fn run_serial(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> 
                     }
                 }
             }
+        }
+        if let Some(s) = stopping {
+            s.finish();
         }
     });
     // The sequence has ended: its tasks release what they hold
@@ -1731,8 +1880,7 @@ fn run_serial(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> 
             elapsed_ns: f1 - f0,
             cpu_ns: c1.saturating_sub(c0),
             concurrent_sections: section.concurrent(),
-            clock_edges: 0,
-            clock_edge_cal_ns: 0,
+            ..FrameworkWork::default()
         });
     }
     drop(chain);
@@ -1841,11 +1989,16 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
         e.waiting.reserve(n + 1);
         e.gated.reserve(n);
         e.at_go.reserve(n);
+        e.parked.reserve(n);
     }
     let rv = &rv;
     let joining = std::thread::scope(|scope| {
         let release = Release(rv);
         let mut handles: Vec<std::thread::ScopedJoinHandle<'_, ParResult>> = Vec::new();
+        // rmp #308: each clone's spawn reading, and this thread's blocked
+        // waits for the clones (and a paced block's sleeps).
+        let mut births: Vec<u64> = Vec::with_capacity(usize::try_from(threads).unwrap_or(0));
+        let mut waits = 0u64;
         let mut next_start = mono_ns();
         let mut single = None;
         let mut spawning = match mode {
@@ -1859,6 +2012,12 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
                 None
             }
             Spawn::Gated => Some(from_head(Section::open(th))),
+            // rmp #313: a rate-paced block of a serial thread: no measured
+            // code runs until its first clone starts, so its spawning
+            // section starts at the window's start reading on the
+            // process's clock and switches to this thread's at the first
+            // spawn; else this thread's clock from the start.
+            Spawn::Plain if serial(th) => Some(from_head(Section::open(th))),
             Spawn::Plain => Some(from_head(Section::concurrent_now())),
         };
         for idx in 0..threads {
@@ -1867,12 +2026,14 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
                 Some(rate) => {
                     // The time asleep is no framework time; the wait's CPU
                     // is in the spawning section (rmp #301).
-                    let w0 = mono_ns();
+                    let b = Blocked::start();
                     if !sleep_until(next_start, &stop) {
                         break;
                     }
+                    let now = mono_ns();
+                    waits += b.off_cpu_until(now);
                     if let Some(s) = &mut spawning {
-                        s.elsewhere_ns += mono_ns() - w0;
+                        s.elsewhere_ns += now - b.mono;
                     }
                     let s = next_start;
                     next_start += rate.step_ns();
@@ -1880,6 +2041,25 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
                 }
                 None => None,
             };
+            // rmp #313: the first clone may run measured code at once:
+            // the process-clock part of a paced block's spawning ends
+            // here, and a section of this thread's clock follows, an edge
+            // read with two clocks (rmp #304).
+            if mode == Spawn::Plain
+                && let Some(mut sp) =
+                    spawning.take_if(|sp| sp.section.clock == SectionClock::Process)
+            {
+                sp.section.close_counting();
+                let at = sp.pause();
+                let cpu = crate::probes::thread_cpu_ns();
+                framework_add(&FrameworkWork {
+                    clock_edges: 1,
+                    clock_edge_cal_ns: edge_cal_ns,
+                    ..FrameworkWork::default()
+                });
+                sp.finish();
+                spawning = Some(Segments::starting_at(Section::concurrent_now(), at, cpu));
+            }
             let mut clone = seq.children[i].clone_for_thread();
             let cpath = format!("{path}.{exec}.{idx}");
             let token = Arc::clone(&stop);
@@ -1929,7 +2109,16 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
                         // block went, read by the spawning thread while it
                         // waited (the CPU before is the spawning section's);
                         // its time when the block goes.
+                        let b = Blocked::start();
                         let (go, cpu) = rv.ready(gettid());
+                        // rmp #308: it waited for the spawning thread until
+                        // the block went, less its CPU until then (read by
+                        // the spawning thread at the go).
+                        let ran = cpu.map_or(0, |c| c.saturating_sub(b.cpu));
+                        framework_add(&FrameworkWork {
+                            waits_ns: go.saturating_sub(b.mono).saturating_sub(ran),
+                            ..FrameworkWork::default()
+                        });
                         gate = Some((go, cpu.unwrap_or_else(crate::probes::thread_cpu_ns)));
                     }
                 }
@@ -1958,10 +2147,14 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
                 done.open = chain.take().map(|e| (e, start_up));
                 (r, cth.spawned, clone, framework_total())
             }));
+            // rmp #308: the clone's lifetime starts once it exists, when
+            // the spawn returns; the spawn before is this thread's time.
+            let born = mono_ns();
+            births.push(born);
             if mode == Spawn::Plain
                 && let Some(s) = &mut spawning
             {
-                s.elsewhere_ns += mono_ns() - spawn_at;
+                s.elsewhere_ns += born - spawn_at;
             }
         }
         let started = handles.len() as u64;
@@ -1974,7 +2167,9 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
             (Some(mut s), Spawn::Gated) => {
                 // rmp #302: every clone has started and counts aside; the
                 // measured code may run.
+                let b = Blocked::start();
                 rv.wait_ready(started);
+                waits += b.off_cpu_until(mono_ns());
                 s.section.close_counting();
                 // The process-clock section ends, then this thread's clock
                 // starts: an edge read with two clocks (rmp #304).
@@ -2008,8 +2203,12 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
                     e.waiting.push((gettid(), c));
                 }
             }
+            let b = (e.clones < started).then(Blocked::start);
             while e.clones < started {
                 e = rv.all_ended.wait(e).unwrap_or_else(PoisonError::into_inner);
+            }
+            if let Some(b) = b {
+                waits += b.off_cpu_until(mono_ns());
             }
             framework_add(&e.work);
             e.last
@@ -2020,8 +2219,14 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
             _ => Segments::new(section),
         };
         drop(release);
-        for h in handles {
-            match h.join() {
+        let mut lives = 0u64;
+        for (h, born) in handles.into_iter().zip(births) {
+            let b = Blocked::start();
+            let joined = h.join();
+            let j1 = mono_ns();
+            waits += b.off_cpu_until(j1);
+            lives += j1.saturating_sub(born);
+            match joined {
                 Ok((r, spawned, clone, fw)) => {
                     spawned_total += spawned;
                     framework_add(&fw);
@@ -2051,6 +2256,26 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
                 }
             }
         }
+        // rmp #308: the clones' lifetimes and this thread's waits; rmp
+        // #311: joined in a section of this thread's clock, the clones'
+        // exits after their last reading are in no section: disclosed with
+        // their calibrated cost.
+        // As many threads as can be in a window at once can exit at once.
+        let exit_width = (run.live_workers.load(Ordering::Relaxed) + started + 1)
+            .saturating_sub(th.ancestor_workers)
+            .max(1);
+        let exits = if joining.section.clock == SectionClock::Thread {
+            started
+        } else {
+            0
+        };
+        framework_add(&FrameworkWork {
+            threads_ns: lives,
+            waits_ns: waits,
+            thread_exits: exits,
+            thread_exit_cal_ns: exits * run.calibration().thread_exit_ns_at(exit_width),
+            ..FrameworkWork::default()
+        });
         // rmp #303: the joining section ends at the block window's end
         // reading (`run_inner`), after the clones' thread exits; its
         // process-wide counting ends here.
