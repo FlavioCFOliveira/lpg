@@ -6,3 +6,14 @@
 [[profile.default.overrides]]
 filter = 'test(/b193_attrib::(cpu_bound_versus_sleeping_and_lock_waiting|planted_serial_section_karp_flatt|planted_quadratic_growth_over_named_sequences)|b114_logic::(rate_paced_sequence_never_starts_early|fixed_time_sequence)|b115_probes::busy_loop_versus_sleep_cpu/)'
 threads-required = "num-cpus"
+
+# `perf record` sessions of one user share its locked-memory budget for
+# perf buffers (`kernel.perf_event_mlock_kb`): two at once fail with
+# "Permission error mapping pages" (rmp #245), so the tests that record a
+# CPU profile run one at a time.
+[test-groups]
+perf-record = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'test(/b193_attrib::profile_cpu_on_wcc|c1_pipeline::profile_cpu_streams_and_matches_the_file_path/)'
+test-group = "perf-record"
