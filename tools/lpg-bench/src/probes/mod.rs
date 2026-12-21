@@ -405,12 +405,6 @@ impl Probes {
             Some(d) => storage::space(d).map_err(|e| format!("size of {}: {e}", d.display())),
             None => Err("no work directory (LPG_BENCH_WORK_DIR) in this run".to_owned()),
         };
-        // rmp #275: the threads that could allocate in the window, and
-        // so the allocator's counting resolution of its peak.
-        let alloc = alloc.map(|mut a| {
-            a.set_resolution(threads_in_window(&memory, &spawns));
-            a
-        });
         let res = Resources {
             cpu: diff(&s.cpu, cpu, |a, b| a.since(b)),
             alloc,
@@ -431,20 +425,6 @@ impl Probes {
             thread_cpu,
         }
     }
-}
-
-/// The threads that could allocate inside an interval (rmp #275): the
-/// threads alive at its open (`Threads:` of `/proc/self/status`) plus the
-/// threads created inside it ([`spawn`]), which is every thread that ran
-/// in it. Without the creation count, the larger of the two thread counts
-/// read at its open and its end; unknown (`None`) without
-/// `/proc/self/status`.
-fn threads_in_window(memory: &Measure<Memory>, spawns: &Measure<u64>) -> Option<u64> {
-    let m = memory.as_ref().ok()?;
-    Some(match spawns {
-        Ok(n) => m.start_threads + n,
-        Err(_) => m.start_threads.max(m.threads),
-    })
 }
 
 /// The readings at the end of an interval.
