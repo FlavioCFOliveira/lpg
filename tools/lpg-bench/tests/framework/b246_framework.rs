@@ -70,15 +70,15 @@ fn a_sequence_counts_its_childrens_allocations_and_no_framework_work() {
 }
 
 /// rmp #272: a sequence's `framework` figure holds two measured sections
-/// per child run (before and after the child's window); a task run holds
-/// none; the per-run figures of the report header count every recorded
+/// per child run (before and after the child's window), and one for the
+/// release of its tasks at its end (rmp #291); a task run holds none; the per-run figures of the report header count every recorded
 /// run, and each run's figure covers the gap to its sibling.
 #[test]
 fn framework_sections_are_measured_per_child() {
     let (b, _, _) = support::run(&format!("{P}{{ \"S\" Count }} : 6\n"), 1);
     let s = &stats_of(&b, "S_6")[0];
     let f = s.resources.framework.as_ref().unwrap();
-    assert_eq!((f.runs, f.sections), (6, 12), "{f:?}");
+    assert_eq!((f.runs, f.sections), (6, 13), "{f:?}");
     assert!(f.elapsed_ns > 0, "{f:?}");
     let kids = stats_of(&b, "Count");
     for k in &kids {

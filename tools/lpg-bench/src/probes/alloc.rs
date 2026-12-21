@@ -12,15 +12,16 @@
 //! not kept by the crate, so it is reported unavailable; the bytes freed
 //! are exact: bytes allocated minus the change of live bytes.
 //!
-//! The crate is vendored with four patches (`vendor/mod-alloc/VENDORED.md`)
+//! The crate is vendored with six patches (`vendor/mod-alloc/VENDORED.md`)
 //! and built optimised (rmp #122 DECISION): its probe allocation survives
 //! optimisation, counting can be turned off, live bytes are counted
 //! per thread stripe, published to the shared totals once per
 //! `mod_alloc::PEAK_BATCH_BYTES` (rmp #217; 4 KiB since rmp #277), a
-//! thread can count its allocations aside (rmp #246), and each window
+//! thread can count its allocations aside (rmp #246), each window
 //! reports the stripes that counted an allocation event inside it
 //! (rmp #277): a window's peak is within one batch per such stripe of
-//! the true peak, and exact with one.
+//! the true peak, and exact with one; and every thread can count aside
+//! at once (rmp #291).
 //!
 //! **Framework allocations** (rmp #246). The executor counts its own work
 //! aside on its threads ([`framework`]): the probes, the hooks, the
@@ -31,6 +32,19 @@
 //! allocations inside the window are their own figure (`framework_count`,
 //! `framework_bytes`), never subtracted from anything. Live bytes and
 //! peaks count every block of the process, the framework's included.
+//!
+//! **Framework work on lpg's threads** (rmp #291). A framework section
+//! can make lpg work on threads the framework does not own: `GraphDigest`
+//! exports the graph again in its tear-down, a micro benchmark's
+//! `prepare` opens engines and loads them, closing a task releases its
+//! database. While such a section runs and no measured code can run on
+//! another thread (the executor's serial sections), every thread counts
+//! aside ([`framework_all`], vendored patch 6) until the section ends,
+//! which it does before any measured window opens. lpg's own background
+//! threads that allocate during such a section are then counted as the
+//! framework's too. When measured code can run on another thread
+//! (parallel and background tasks), only the framework's own threads
+//! count aside, and the rows whose windows held such a section say so.
 //!
 //! The calibration measures
 //! the counting overhead per allocation with it ([`pair_ns`]), and the
@@ -77,11 +91,36 @@ pub fn measured() -> Scope {
     }
 }
 
+/// Restores the process-wide counting mode when dropped
+/// ([`framework_all`]).
+#[must_use = "the mode holds until the scope is dropped"]
+pub struct AllScope {
+    prev: bool,
+}
+
+impl Drop for AllScope {
+    fn drop(&mut self) {
+        mod_alloc::set_aside_all(self.prev);
+    }
+}
+
+/// Counts every thread's allocations as the framework's until the scope
+/// ends (module documentation, Framework work on lpg's threads). Only a
+/// thread that runs while no measured code can run on another thread
+/// opens it, and it closes it before a measured window opens, so the
+/// scopes nest in time and every window counts with it off.
+pub fn framework_all() -> AllScope {
+    AllScope {
+        prev: mod_alloc::set_aside_all(true),
+    }
+}
+
 /// Whether the calling thread counts its allocations as the measured
-/// code's: inside a task's logic, not in a [`framework`] scope.
+/// code's: inside a task's logic, not in a [`framework`] or
+/// [`framework_all`] scope.
 #[must_use]
 pub fn measuring() -> bool {
-    !mod_alloc::aside()
+    !mod_alloc::aside() && !mod_alloc::aside_all()
 }
 
 /// The allocator state at the start of an interval.

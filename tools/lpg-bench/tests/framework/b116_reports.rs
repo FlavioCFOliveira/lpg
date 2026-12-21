@@ -363,10 +363,14 @@ fn results_file_round_trip() {
         checked += 1;
     }
     assert_eq!(checked, 2);
-    // Histograms parse back with their percentiles.
+    // Histograms parse back with their percentiles (at most the exact
+    // maximum, rmp #292).
     for h in lines.iter().filter(|l| l["type"] == "histogram") {
         let back = lpg_bench::results::histogram_from_json(h).unwrap();
-        assert_eq!(back.value_at_quantile(0.99), h["p99"].as_u64().unwrap());
+        assert_eq!(
+            back.value_at_quantile(0.99).min(h["max"].as_u64().unwrap()),
+            h["p99"].as_u64().unwrap()
+        );
         assert_eq!(back.len(), h["count"].as_u64().unwrap());
     }
 }

@@ -28,10 +28,12 @@
 //! probe CPU, rmp #258 FINDING F6), and its delta keeps the sum and the
 //! buckets, so that deltas merge exactly on aggregation and percentiles of
 //! an aggregate are those of the merged samples (rmp #259 FINDING FD9).
-//! Percentiles and the maximum follow `Histogram::value_at_quantile` and
-//! `Histogram::max` exactly: the highest value equivalent to the bucket
-//! that reaches the quantile's count. Bookkeeping in lpg's threads is
-//! counted as the framework's allocations.
+//! Percentiles follow `Histogram::value_at_quantile` exactly (the highest
+//! value equivalent to the bucket that reaches the quantile's count), and
+//! are printed within the exact smallest and largest samples, which each
+//! delta keeps and merges (rmp #292); the printed maximum is the exact
+//! largest sample. Bookkeeping in lpg's threads is counted as the
+//! framework's allocations.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -277,8 +279,9 @@ static LAYOUT: LazyLock<Histogram<u64>> =
     LazyLock::new(|| Histogram::new(3).expect("3 significant digits are valid"));
 
 /// The samples of one histogram over an interval: their count, their exact
-/// sum, and their HdrHistogram buckets (lowest equivalent value, count) in
-/// ascending order.
+/// sum, their exact smallest and largest values (rmp #292), and their
+/// HdrHistogram buckets (lowest equivalent value, count) in ascending
+/// order.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HistDelta {
     /// Samples.
@@ -287,6 +290,10 @@ pub struct HistDelta {
     pub sum: u64,
     /// Non-empty buckets: (lowest equivalent value, samples), ascending.
     pub buckets: Vec<(u64, u64)>,
+    /// The exact smallest sample (rmp #292); 0 when empty.
+    pub lo: u64,
+    /// The exact largest sample (rmp #292); 0 when empty.
+    pub hi: u64,
 }
 
 impl HistDelta {
@@ -294,7 +301,11 @@ impl HistDelta {
     #[must_use]
     pub fn of_values(values: &mut [u64]) -> HistDelta {
         values.sort_unstable();
-        let mut d = HistDelta::default();
+        let mut d = HistDelta {
+            lo: values.first().copied().unwrap_or(0),
+            hi: values.last().copied().unwrap_or(0),
+            ..HistDelta::default()
+        };
         for &v in values.iter() {
             let b = LAYOUT.lowest_equivalent(v);
             d.count += 1;
@@ -309,6 +320,12 @@ impl HistDelta {
 
     /// Records one sample.
     pub fn record(&mut self, value: u64) {
+        if self.count == 0 {
+            (self.lo, self.hi) = (value, value);
+        } else {
+            self.lo = self.lo.min(value);
+            self.hi = self.hi.max(value);
+        }
         self.record_n(LAYOUT.lowest_equivalent(value), 1, value);
     }
 
@@ -321,11 +338,16 @@ impl HistDelta {
         }
     }
 
-    /// Merges `o`: counts, sums and buckets add.
+    /// Merges `o`: counts, sums and buckets add; the exact smallest and
+    /// largest are those of both (rmp #292).
     pub fn merge(&mut self, o: &HistDelta) {
         if self.buckets.is_empty() {
             self.clone_from(o);
             return;
+        }
+        if o.count > 0 {
+            self.lo = self.lo.min(o.lo);
+            self.hi = self.hi.max(o.hi);
         }
         let mut out = Vec::with_capacity(self.buckets.len() + o.buckets.len());
         let (mut a, mut b) = (self.buckets.iter().peekable(), o.buckets.iter().peekable());
@@ -412,6 +434,8 @@ impl HistDelta {
     pub fn exact_value(&self) -> Option<u64> {
         match self.buckets.as_slice() {
             _ if self.count == 1 => Some(self.sum),
+            // rmp #292: every sample equals the exact smallest and largest.
+            _ if self.count > 0 && self.lo == self.hi => Some(self.lo),
             [(lo, n)] if *n == self.count => {
                 let hi = LAYOUT.highest_equivalent(*lo);
                 let all = |v: u64| v.checked_mul(self.count) == Some(self.sum);
@@ -427,20 +451,25 @@ impl HistDelta {
         }
     }
 
-    /// The value at `quantile` as printed (rmp #288): the exact value when
-    /// the delta determines it ([`HistDelta::exact_value`]), else
-    /// [`HistDelta::value_at_quantile`].
+    /// The value at `quantile` as printed (rmp #288, #292): the exact value
+    /// when the delta determines it ([`HistDelta::exact_value`]), else
+    /// [`HistDelta::value_at_quantile`] within the exact smallest and
+    /// largest samples: a bucket's highest equivalent value can exceed
+    /// every sample, and the exact bounds are known, so the value is
+    /// clamped to them, never estimated. 0 when empty.
     #[must_use]
     pub fn quantile(&self, quantile: f64) -> u64 {
+        if self.count == 0 {
+            return 0;
+        }
         self.exact_value()
-            .unwrap_or_else(|| self.value_at_quantile(quantile))
+            .unwrap_or_else(|| self.value_at_quantile(quantile).clamp(self.lo, self.hi))
     }
 
-    /// The largest sample as printed: the exact value when the delta
-    /// determines it ([`HistDelta::exact_value`]), else [`HistDelta::max`].
+    /// The largest sample as printed: exact (rmp #292); 0 when empty.
     #[must_use]
     pub fn largest(&self) -> u64 {
-        self.exact_value().unwrap_or_else(|| self.max())
+        self.hi
     }
 }
 

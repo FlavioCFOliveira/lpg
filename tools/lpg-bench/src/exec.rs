@@ -60,7 +60,7 @@ use rand::rngs::ChaCha8Rng;
 
 use crate::alg::{Node, Repeat, SeqNode, TaskNode};
 use crate::config::Config;
-use crate::probes::{FrameworkWork, alloc, mono_ns, thread_cpu_ns};
+use crate::probes::{FrameworkWork, SectionClock, alloc, mono_ns};
 use crate::run::PerfRunData;
 use crate::stats::{CountsByTime, Label, Outcome, TaskStats, Welford};
 use crate::task::{PerfTask, Registry, TaskCtx, TaskError, TaskSpec};
@@ -569,8 +569,54 @@ fn framework_add(w: &FrameworkWork) {
     });
 }
 
+/// Whether no measured code can run on another thread while `th` runs a
+/// framework section (rmp #291): `th` is not a clone of a parallel
+/// sequence with several threads nor a background task (or a descendant
+/// of one), and every live framework worker is one of its ancestors, which
+/// wait for it. Relaxed: the workers this thread starts are counted by
+/// this thread before they start; a stale count of another thread's
+/// exited worker only makes the section concurrent.
+fn serial(th: &Thread<'_>) -> bool {
+    !th.concurrent && th.run.live_workers.load(Ordering::Relaxed) <= th.ancestor_workers
+}
+
+/// A framework section's CPU clock and process-wide counting (rmp #291):
+/// in a serial section ([`serial`]), every thread counts its allocations
+/// as the framework's and the section reads the process's CPU clock, so
+/// that the lpg work the section starts on lpg's threads is the
+/// framework's; otherwise only the running thread's.
+///
+/// Sections and windows alternate on a thread, and a serial section's
+/// scope is closed before the window it precedes opens
+/// ([`Section::close_counting`]), so the process-wide counting is on only
+/// during serial sections and off in every window.
+struct Section {
+    clock: SectionClock,
+    all: Option<alloc::AllScope>,
+}
+
+impl Section {
+    fn open(th: &Thread<'_>) -> Section {
+        let serial = serial(th);
+        Section {
+            clock: SectionClock::of(serial),
+            all: serial.then(alloc::framework_all),
+        }
+    }
+
+    /// Ends the process-wide counting of a serial section: its window
+    /// starts. The clock stays for the window's start reading.
+    fn close_counting(&mut self) {
+        self.all = None;
+    }
+
+    fn concurrent(&self) -> u64 {
+        u64::from(self.clock == SectionClock::Thread)
+    }
+}
+
 /// The window of a run as the framework sections see it: its clock and
-/// the running thread's CPU clock at both ends (rmp #284).
+/// the section clocks at both ends (rmp #284, #291).
 struct Marks {
     t0: u64,
     cpu0: u64,
@@ -578,25 +624,39 @@ struct Marks {
     cpu1: u64,
     /// Whether the run's record went to the statistics.
     recorded: bool,
+    /// 1 when the section before the window ran while measured code could
+    /// run on another thread (rmp #291).
+    concurrent: u64,
 }
 
 /// The framework sections of one run (rmp #272): from its entry to its
 /// window and from its window to its exit, or the whole run when it has no
 /// window (a task that records no statistics is framework work). `c0` and
-/// `c1` are the thread's CPU clock at entry and exit, ns.
-fn sections(f0: u64, c0: u64, f1: u64, c1: u64, marks: Option<&Marks>) -> FrameworkWork {
+/// `c1` are the entry section's clock at entry and the exit section's
+/// clock at exit, ns; `concurrent` the sections measured with the
+/// thread's clock (rmp #291).
+fn sections(
+    f0: u64,
+    c0: u64,
+    f1: u64,
+    c1: u64,
+    marks: Option<&Marks>,
+    concurrent: u64,
+) -> FrameworkWork {
     match marks {
         Some(m) => FrameworkWork {
             sections: 2,
             runs: 1,
             elapsed_ns: (m.t0 - f0) + (f1 - m.t1),
             cpu_ns: m.cpu0.saturating_sub(c0) + c1.saturating_sub(m.cpu1),
+            concurrent_sections: concurrent,
         },
         None => FrameworkWork {
             sections: 1,
             runs: 1,
             elapsed_ns: f1 - f0,
             cpu_ns: c1.saturating_sub(c0),
+            concurrent_sections: concurrent.min(1),
         },
     }
 }
@@ -606,9 +666,13 @@ fn sections(f0: u64, c0: u64, f1: u64, c1: u64, marks: Option<&Marks>) -> Framew
 /// start of a child of a rate-paced sequence (`CLOCK_MONOTONIC`, ns).
 ///
 /// Everything outside the task logic is framework work: its allocations
-/// are counted aside (rmp #246), and its time and thread CPU are measured
-/// per run (rmp #272) and added to the enclosing run's `framework`
-/// figure.
+/// are counted aside (rmp #246), and its time and CPU are measured per run
+/// (rmp #272) and added to the enclosing run's `framework` figure. In a
+/// serial section every thread counts aside and the section reads the
+/// process's CPU clock, so that the lpg work it starts on lpg's threads is
+/// the framework's ([`Section`], rmp #291); the section after the window
+/// decides again, since a background task started inside the window may
+/// still run.
 pub(crate) fn run_and_maybe_stats(
     node: &mut RunNode,
     report: bool,
@@ -616,13 +680,23 @@ pub(crate) fn run_and_maybe_stats(
     scheduled: Option<u64>,
 ) -> Result<Done, TaskError> {
     let _fw = alloc::framework();
+    let mut entry = Section::open(th);
     let f0 = mono_ns();
-    let c0 = thread_cpu_ns();
+    let c0 = entry.clock.now();
     let mut marks = None;
-    let r = run_inner(node, report, th, scheduled, &mut marks);
-    let c1 = thread_cpu_ns();
+    let mut exit = None;
+    let r = run_inner(
+        node, report, th, scheduled, &mut marks, &mut entry, &mut exit,
+    );
+    let exit = exit.unwrap_or(entry);
+    let c1 = exit.clock.now();
     let f1 = mono_ns();
-    let w = sections(f0, c0, f1, c1, marks.as_ref());
+    let concurrent = match &marks {
+        Some(m) => m.concurrent + exit.concurrent(),
+        None => exit.concurrent(),
+    };
+    let w = sections(f0, c0, f1, c1, marks.as_ref(), concurrent);
+    drop(exit);
     if marks.as_ref().is_some_and(|m| m.recorded) {
         th.run.framework_runs().record(&w);
     }
@@ -636,6 +710,8 @@ fn run_inner(
     th: &mut Thread<'_>,
     scheduled: Option<u64>,
     marks: &mut Option<Marks>,
+    entry: &mut Section,
+    exit: &mut Option<Section>,
 ) -> Result<Done, TaskError> {
     let run = th.run;
     let limit = node_limit(node, run)?;
@@ -644,19 +720,26 @@ fn run_inner(
         // A child of `>` runs measured code without a window of its own;
         // a task that records no statistics is framework work throughout.
         let lpg = !no_stats(node);
-        let cpu0 = if lpg { thread_cpu_ns() } else { 0 };
+        let cpu0 = if lpg { entry.clock.now() } else { 0 };
         let t0 = mono_ns();
+        if lpg {
+            // rmp #291: lpg's threads count the measured code's again.
+            entry.close_counting();
+        }
         let r = limited_logic(node, th, limit);
         let t1 = mono_ns();
         let elapsed = t1 - t0;
         if lpg {
+            let x = Section::open(th);
             *marks = Some(Marks {
                 t0,
                 cpu0,
                 t1,
-                cpu1: thread_cpu_ns(),
+                cpu1: x.clock.now(),
                 recorded: false,
+                concurrent: entry.concurrent(),
             });
+            *exit = Some(x);
         }
         // A run without statistics keeps no label: it must not reach the
         // enclosing sequence's statistics.
@@ -707,9 +790,12 @@ fn run_inner(
     publish_task_metrics(node);
     let probes = run.probes();
     let fw0 = framework_total();
-    let s = probes.start();
+    // rmp #291: inside the window every thread but the framework's counts
+    // the measured code's allocations again.
+    entry.close_counting();
+    let s = probes.start_with(entry.clock);
     let t0 = s.t0;
-    let cpu0 = s.thread_cpu;
+    let cpu0 = s.section_cpu;
     let r = limited_logic(node, th, limit);
     // The buffer pool publishes its hit and miss counters only at
     // checkpoints; publishing them at both ends of the interval (outside
@@ -728,13 +814,24 @@ fn run_inner(
     );
     let (t1, mut resources) = (end.t1, end.resources);
     resources.framework = Ok(framework_total().since(&fw0));
+    // The exit section reads the entry section's clock at the window's end
+    // (in `end_with`); when the two differ (a background task started in
+    // the window still runs, or has ended), it reads its own clock now.
+    let x = Section::open(th);
+    let cpu1 = if x.clock == entry.clock {
+        end.section_cpu
+    } else {
+        x.clock.now()
+    };
     *marks = Some(Marks {
         t0,
         cpu0,
         t1,
-        cpu1: end.thread_cpu,
+        cpu1,
         recorded: false,
+        concurrent: entry.concurrent(),
     });
+    *exit = Some(x);
     let extras = crate::ext::after_run(run, &th.path, pending.run_num, hook);
     let label = th.label.take();
     let started1 = run.started_workers.load(Ordering::Relaxed);
@@ -964,11 +1061,25 @@ fn run_serial(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> 
     });
     // The sequence has ended: its tasks release what they hold
     // ([`PerfTask::close`]); a nested sequence closed its own when it
-    // ended.
-    for child in &mut seq.children {
-        if let RunNode::Leaf(l) = child {
-            l.task.close();
+    // ended. The release is a framework section inside the sequence's
+    // window (rmp #291): a micro benchmark's engines and directory, a
+    // task's database, closed on this thread and on lpg's.
+    if seq.children.iter().any(|c| matches!(c, RunNode::Leaf(_))) {
+        let section = Section::open(th);
+        let (f0, c0) = (mono_ns(), section.clock.now());
+        for child in &mut seq.children {
+            if let RunNode::Leaf(l) = child {
+                l.task.close();
+            }
         }
+        let (c1, f1) = (section.clock.now(), mono_ns());
+        framework_add(&FrameworkWork {
+            sections: 1,
+            runs: 0,
+            elapsed_ns: f1 - f0,
+            cpu_ns: c1.saturating_sub(c0),
+            concurrent_sections: section.concurrent(),
+        });
     }
     if let Some(e) = fatal {
         return Err(e);

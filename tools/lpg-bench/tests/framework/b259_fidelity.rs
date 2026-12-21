@@ -522,10 +522,14 @@ fn compare_guards_figures_made_of_probe_residue() {
         text.contains(
             "baseline: probe overhead inside each run (calibration medians, range over 3 \
              processes): empty interval 50 ns, residual CPU 15 µs; framework between runs \
-             (measured, rmp #272): median 250000 ns elapsed, 237400 ns thread CPU per run"
+             (measured, rmp #272): median 250000 ns elapsed, 237400 ns CPU per run (the \
+             process's CPU in serial sections, rmp #291)"
         ),
         "{text}"
     );
+    // rmp #294: the header states what the CPU figures hold of the
+    // metrics sink.
+    assert!(text.contains(lpg_bench::report::METRICS_SINK_CPU), "{text}");
     assert!(
         !text.contains("IMPROVEMENT (lower cost): CloseSession cpu_us"),
         "{text}"

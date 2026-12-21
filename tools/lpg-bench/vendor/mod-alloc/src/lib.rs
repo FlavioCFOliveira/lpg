@@ -193,6 +193,30 @@ pub fn aside() -> bool {
     STATE.try_with(|s| s.aside.get()).unwrap_or(false)
 }
 
+// lpg-bench patch 6 (VENDORED.md): every thread counts aside.
+static ALL_ASIDE: AtomicBool = AtomicBool::new(false);
+
+/// Counts the allocation events of every thread of the process aside, or
+/// stops doing so (lpg-bench patch 6, not in mod-alloc 1.1.0), and
+/// returns the previous setting. While it is on, a thread counts aside
+/// whatever its own setting ([`set_aside`]). lpg-bench turns it on while
+/// a framework section runs and no measured code can run on another
+/// thread, so that the work the framework starts on threads it does not
+/// own (the measured library's) counts as the framework's too.
+///
+/// Relaxed: a thread the caller hands work to after the switch receives
+/// it through a synchronising queue or channel, which orders the switch
+/// before the work; a thread with no such hand-off has no order with the
+/// switch to keep.
+pub fn set_aside_all(on: bool) -> bool {
+    ALL_ASIDE.swap(on, Ordering::Relaxed)
+}
+
+/// Whether every thread counts aside ([`set_aside_all`]).
+pub fn aside_all() -> bool {
+    ALL_ASIDE.load(Ordering::Relaxed)
+}
+
 // Next stripe to hand out to a thread on its first tracked event.
 static NEXT_STRIPE: AtomicUsize = AtomicUsize::new(0);
 
@@ -260,7 +284,8 @@ impl ReentryGuard {
                 }
                 Some(ReentryGuard {
                     stripe,
-                    aside: s.aside.get(),
+                    // lpg-bench patch 6: or every thread counts aside.
+                    aside: s.aside.get() || ALL_ASIDE.load(Ordering::Relaxed),
                 })
             })
             .ok()
@@ -1695,6 +1720,25 @@ mod tests {
         std::thread::spawn(|| assert!(!aside())).join().unwrap();
         assert!(set_aside(false));
         assert!(!aside());
+    }
+
+    // lpg-bench patch 6: the process-wide setting makes every thread
+    // count aside, whatever its own setting, and returns the previous one.
+    #[test]
+    fn set_aside_all_covers_every_thread() {
+        assert!(!aside_all());
+        assert!(!set_aside_all(true));
+        let seen = std::thread::spawn(|| {
+            ReentryGuard::enter(ptr::null()).map(|g| (aside(), g.aside))
+        })
+        .join()
+        .unwrap();
+        assert_eq!(seen, Some((false, true)), "(own setting, counts aside)");
+        assert!(set_aside_all(false));
+        let seen = std::thread::spawn(|| ReentryGuard::enter(ptr::null()).map(|g| g.aside))
+            .join()
+            .unwrap();
+        assert_eq!(seen, Some(false));
     }
 
     #[test]

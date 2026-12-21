@@ -1,4 +1,4 @@
-# mod-alloc 1.1.0, vendored with five patches
+# mod-alloc 1.1.0, vendored with six patches
 
 * **Source:** crates.io `mod-alloc` 1.1.0 (Apache-2.0, Copyright James
   Gober; `LICENSE` kept unchanged), repository
@@ -100,6 +100,18 @@
     event (a microbenchmark of 1 000 allocations of 4 KiB per thread:
     about +35 ns per pair on one thread, +110 ns with 4 threads, on a
     pair of about 1.6-2.4 µs).
+* **Patch 6** (`src/lib.rs`: `ALL_ASIDE`, `set_aside_all`, `aside_all`,
+  and one relaxed load in `ReentryGuard::enter`, after the thread's own
+  setting; rmp #291): every thread of the process can count aside at
+  once. lpg-bench turns it on while a framework section (a task's
+  set-up or tear-down, the release of a sequence's tasks) runs and no
+  measured code can run on another thread, and off around every
+  measured window, so that the work the framework starts on the
+  measured library's own threads (lpg's export after `GraphDigest`'s
+  window, a micro benchmark's `prepare`) counts as the framework's and
+  never in an enclosing window's measured counts. Patch 4 alone counts
+  only the calling thread aside (rmp #290 FINDING 2594). Cost: one
+  relaxed load per counted event of a thread not counting aside.
 * **Why vendored:** lpg-bench forbids `unsafe`, so it cannot define its own
   `GlobalAlloc`; no later release of `mod-alloc` exists (crates.io index,
   2026-12-14). Wired through `[patch.crates-io]` in lpg-bench's

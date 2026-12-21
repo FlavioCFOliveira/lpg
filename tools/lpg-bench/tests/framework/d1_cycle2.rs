@@ -279,6 +279,11 @@ fn write_tasks_write_their_batches_from_statements_built_in_setup() {
     let (built, in_measured) = lpg_bench::tasks::ingest::statement_builds();
     assert_eq!(built, 60, "transactions' statements built");
     assert_eq!(in_measured, 0, "statements built inside measured code");
+    // rmp #293: and their parameters are moved from the copy made in
+    // `setup`, never cloned (one writer: no retry).
+    let (copied, moved, cloned, cloned_in) = lpg_bench::tasks::ingest::parameter_uses();
+    assert!(copied >= 60, "{copied}");
+    assert_eq!((moved, cloned, cloned_in), (copied, 0, 0));
 }
 
 /// rmp #287: `GraphDigest` measures lpg's export alone, into a sink that
@@ -365,7 +370,8 @@ fn a_discarding_sink_counts_and_keeps_nothing() {
 /// rmp #288: a histogram delta prints the exact value when it determines
 /// it: one sample of 131 072 prints 131072 (its bucket's top is 131 199);
 /// two samples that are both 131 072 too; two different samples of one
-/// bucket print the bucket's value, as `HdrHistogram` does.
+/// bucket print the bucket's value as `HdrHistogram` does, within the
+/// exact smallest and largest sample (rmp #292).
 #[test]
 fn one_sample_metrics_print_the_exact_value() {
     let mut one = HistDelta::default();
@@ -387,7 +393,8 @@ fn one_sample_metrics_print_the_exact_value() {
     mixed.record(131_072);
     mixed.record(131_100);
     assert_eq!(mixed.exact_value(), None);
-    assert_eq!(mixed.quantile(0.5), 131_199);
+    assert_eq!(mixed.value_at_quantile(0.5), 131_199);
+    assert_eq!(mixed.quantile(0.5), 131_100, "rmp #292: the exact largest");
     let mut far = HistDelta::default();
     far.record(10);
     far.record(1_000_000);
@@ -507,7 +514,9 @@ fn compact_report_lines_read_back_as_the_full_reports() {
 
 /// rmp #289: a latency histogram line, computed from the distribution's
 /// buckets, equals the line made by recording them into an
-/// `HdrHistogram`, as the results file did before.
+/// `HdrHistogram`, as the results file did before, with its percentiles
+/// at most the exact maximum (rmp #292; a percentile is never below the
+/// exact minimum, since it is a bucket's highest equivalent value).
 #[test]
 fn histogram_lines_equal_those_of_a_recorded_hdrhistogram() {
     use rand::{RngExt as _, SeedableRng as _};
@@ -528,8 +537,10 @@ fn histogram_lines_equal_those_of_a_recorded_hdrhistogram() {
         let old = serde_json::json!({
             "type": "histogram", "task": "T", "kind": "service", "unit": "ns",
             "significant_digits": 3, "count": h.len(),
-            "p50": h.value_at_quantile(0.5), "p90": h.value_at_quantile(0.9),
-            "p99": h.value_at_quantile(0.99), "p999": h.value_at_quantile(0.999),
+            "p50": h.value_at_quantile(0.5).min(d.max()),
+            "p90": h.value_at_quantile(0.9).min(d.max()),
+            "p99": h.value_at_quantile(0.99).min(d.max()),
+            "p999": h.value_at_quantile(0.999).min(d.max()),
             "max": d.max(), "max_exact": true, "buckets": buckets,
         });
         assert_eq!(

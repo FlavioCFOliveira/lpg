@@ -643,10 +643,14 @@ fn enc_resources(w: &mut W, x: &Resources) {
                     count,
                     sum,
                     buckets,
+                    lo,
+                    hi,
                 } = h;
                 w.u8(2);
                 w.u64(*count);
                 w.u64(*sum);
+                w.u64(*lo);
+                w.u64(*hi);
                 w.usize(buckets.len());
                 for (v, n) in buckets {
                     w.u64(*v);
@@ -681,11 +685,13 @@ fn enc_resources(w: &mut W, x: &Resources) {
             runs,
             elapsed_ns,
             cpu_ns,
+            concurrent_sections,
         } = f;
         w.u64(*sections);
         w.u64(*runs);
         w.u64(*elapsed_ns);
         w.u64(*cpu_ns);
+        w.u64(*concurrent_sections);
     });
     w.bool(*overlap);
 }
@@ -777,6 +783,8 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
             2 => {
                 let count = r.u64()?;
                 let sum = r.u64()?;
+                let lo = r.u64()?;
+                let hi = r.u64()?;
                 let n = r.usize()?;
                 let mut buckets = Vec::with_capacity(n);
                 for _ in 0..n {
@@ -786,6 +794,8 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
                     count,
                     sum,
                     buckets,
+                    lo,
+                    hi,
                 })
             }
             b => return Err(format!("a run record has the metric tag {b}")),
@@ -814,6 +824,7 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
             runs: r.u64()?,
             elapsed_ns: r.u64()?,
             cpu_ns: r.u64()?,
+            concurrent_sections: r.u64()?,
         })
     })?;
     let overlap = r.bool()?;
@@ -920,6 +931,8 @@ mod tests {
                 count: 3,
                 sum: u64::MAX,
                 buckets: vec![(4, 1), (1 << 40, 2)],
+                lo: 4,
+                hi: (1 << 40) + 5,
             }),
         );
         let mut kinds = [KindCounts::default(); 5];
@@ -993,6 +1006,7 @@ mod tests {
                     runs: 2,
                     elapsed_ns: 5,
                     cpu_ns: 6,
+                    concurrent_sections: 7,
                 }),
                 overlap: true,
             },

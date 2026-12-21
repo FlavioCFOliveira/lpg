@@ -1249,7 +1249,7 @@ pub struct ProbeFloor {
     /// Median process CPU an empty interval shows, µs.
     pub residual_cpu_us: Measure<i64>,
     /// The measured framework work per run outside its window: median
-    /// elapsed ns, median thread CPU ns, runs (rmp #272, #284).
+    /// elapsed ns, median CPU ns, runs (rmp #272, #284, #291).
     pub framework: Measure<(u64, u64, u64)>,
 }
 
@@ -1614,6 +1614,8 @@ impl Report {
                 ));
             }
         }
+        // rmp #294: what the CPU figures hold of the metrics sink.
+        l.push(crate::report::METRICS_SINK_CPU.to_owned());
         let v = &self.verification;
         if v.verified == 0 && v.partial.is_empty() {
             l.push(
@@ -1880,8 +1882,9 @@ fn probe_line(c: &Competitor) -> String {
     format!(
         "{}: probe overhead inside each run (calibration medians, range over {} processes): \
          empty interval {} ns, residual CPU {} µs; framework between runs (measured, rmp #272): \
-         median {} ns elapsed, {} ns thread CPU per run; not tested: times shorter than 100 \
-         empty intervals and CPU below 100 × the residual (rmp #276)",
+         median {} ns elapsed, {} ns CPU per run (the process's CPU in serial sections, rmp \
+         #291); not tested: times shorter than 100 empty intervals and CPU below 100 × the \
+         residual (rmp #276)",
         c.name,
         c.probes.len(),
         range(&empty),

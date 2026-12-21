@@ -256,6 +256,17 @@ fn avg(total: u64, runs: u64) -> u64 {
 pub const METRIC_NEVER_EMITTED: &str = "lpg emitted no metric of this name in this process (no counter update, no \
      gauge, no histogram sample inside a measured interval): the cell is not a 0";
 
+/// What the CPU figures hold of the framework's metrics sink (rmp #294,
+/// rmp #290 FINDING 2598): lpg calls the sink on its own threads, inside
+/// the measured windows, whenever it updates a metric. The cost cannot be
+/// measured per run without timing every call, which would change it, so
+/// it is stated and never estimated or subtracted (rmp #290 DECISION
+/// 2602). The run report's legend and `compare`'s header print it.
+pub const METRICS_SINK_CPU: &str = "CPU figures (user[ms], sys[ms], cpu_us) include the framework's metrics sink, \
+     which lpg's threads call inside the measured windows whenever lpg updates a metric (one \
+     lock-free lookup and one relaxed atomic per update, rmp #266): it is not measured per run, \
+     so no figure is given and none is subtracted (rmp #294)";
+
 /// A hardware counter's cell (rmp #274): the raw count over the time the
 /// counter was on the PMU, with the share of its enabled time it ran when
 /// the kernel multiplexed it (the count is then partial, and is not
@@ -673,6 +684,13 @@ fn notes(
         {
             n.push("multiplexed".to_owned());
         }
+        if s.resources
+            .framework
+            .as_ref()
+            .is_ok_and(|f| f.concurrent_sections > 0)
+        {
+            n.push("fwkConcurrent".to_owned());
+        }
     }
     if failed > 0 {
         n.push(format!("failed {failed}"));
@@ -689,12 +707,14 @@ fn latency_line(name: &str, l: &Latency) -> Vec<String> {
         };
         let b = h.buckets();
         // One sample: every percentile is that sample, known exactly
-        // (rmp #274), not its bucket's top.
+        // (rmp #274), not its bucket's top; otherwise the bucket value
+        // within the exact minimum and maximum (rmp #292,
+        // `Distribution::percentile`).
         let pq = |q: f64| {
             if h.len() == 1 {
                 us(h.max())
             } else {
-                us(b.value_at_quantile(q))
+                us(b.value_at_quantile(q).clamp(h.min(), h.max()))
             }
         };
         format!(
@@ -921,21 +941,32 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
         );
     }
     out.push_str(
-        "notes: shared = process-wide figures shared with concurrent tasks (a row aggregating \
+        "notes: shared = process-wide figures shared with concurrent tasks, their set-up and \
+         tear-down included (a row aggregating \
          several runs that include a shared one shows its process-wide deltas n/a, rmp #271, and keeps its levels avgHeapStart, avgRSS and avgRSSStart, averaged per run, rmp #280); batch = shorter than \
          100 empty probe intervals, batch as { X > : N; allocProbe>1% = the counting allocator \
          added more than 1 % to the elapsed time (allocProbe column; alloc.count=false times \
-         without it); multiplexed = hardware counters not on the PMU the whole time; failed N = runs that failed, were refused or timed out\n",
+         without it); multiplexed = hardware counters not on the PMU the whole time; \
+         fwkConcurrent = a framework section inside the window (a task's set-up or tear-down, \
+         the release of a sequence's tasks) ran while measured code could run on another thread \
+         (parallel or background tasks): the lpg work it started on lpg's threads is counted as \
+         measured code in alloc[B], allocs[#], user[ms] and sys[ms], and its fwkCPU[ms] is the \
+         framework thread's CPU only (rmp #291); failed N = runs that failed, were refused or timed out\n",
     );
     out.push_str(
         "columns: alloc[B] and allocs[#] count the measured code only; fwkAlloc[B] = bytes the \
-         framework allocated inside the window (rmp #246); avgHeapStart[B] = live heap at the \
+         framework allocated inside the window (rmp #246); while a framework section runs and no \
+         measured code can run on another thread, every thread's allocations are the \
+         framework's, those of lpg's background threads included (rmp #291); avgHeapStart[B] = live heap at the \
          run's start, avgPeakUp[B] = the run's heap peak above it (rmp #275; the peak counts \
          every live block of the process; n/a below the allocator's counting resolution, 4 KiB \
          x the stripes that counted in the window, rmp #277); avgRSSStart[KiB] and avgHWMUp[KiB] = the \
          same for the resident set (VmRSS, VmHWM); fwk[ms] and fwkCPU[ms] = the framework's \
-         sections inside the window, summed over threads (rmp #272; fwkCPU from \
-         CLOCK_THREAD_CPUTIME_ID, exact, rmp #284); user[ms] + sys[ms] = the process's \
+         sections inside the window, summed over threads (rmp #272; fwkCPU exact, from \
+         CLOCK_PROCESS_CPUTIME_ID for a section during which no measured code can run on another \
+         thread, so it includes the lpg work the section starts on lpg's threads and lpg's \
+         background work meanwhile, rmp #291, else the running thread's CLOCK_THREAD_CPUTIME_ID, \
+         rmp #284); user[ms] + sys[ms] = the process's \
          scheduler runtime (getrusage, exact for the calling thread; another running thread \
          counts up to its last scheduler tick, at most 1 tick each), split between user and sys \
          in proportion to tick samples (the split is sampled, the sum is not; rmp #284); \
@@ -945,13 +976,17 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
          a gauge's value at the end of the last run, metric[samples], [p50], [p99] = a \
          histogram's samples and percentiles (HdrHistogram, 3 significant digits; the exact \
          value for one sample, or for samples of one bucket whose sum is the count times the \
-         bucket's lowest or highest value; rmp #274, #288); none is subtracted from another\n",
+         bucket's lowest or highest value, and within the exact smallest and largest sample \
+         otherwise; rmp #274, #288, #292); none is subtracted from another\n",
     );
+    out.push_str(METRICS_SINK_CPU);
+    out.push('\n');
     if r.rows.iter().any(|row| row.name.starts_with("GraphDigest")) {
         out.push_str(
             "GraphDigest: lpg's JSON Lines export of the graph into a sink that discards its \
              bytes (no file I/O, no digest in the window); the digest is made from a second \
-             export after the window, framework work in the enclosing fwk[ms] (rmp #287)\n",
+             export after the window, framework work in the enclosing fwk[ms], fwkCPU[ms] and \
+             fwkAlloc[B], lpg's threads included (rmp #287, #291)\n",
         );
     }
     out.push_str(
@@ -994,8 +1029,8 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
     }
     if !lines.is_empty() {
         out.push_str(
-            "latency (percentiles: HdrHistogram, 3 significant digits; max: the exact largest \
-             run):\n",
+            "latency (percentiles: HdrHistogram, 3 significant digits, within the exact smallest \
+             and largest run, rmp #292; max: the exact largest run):\n",
         );
         for l in lines {
             out.push_str(&l);

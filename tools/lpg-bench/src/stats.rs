@@ -403,6 +403,20 @@ impl Distribution {
     pub fn value_at_quantile(&self, quantile: f64) -> u64 {
         self.buckets().value_at_quantile(quantile)
     }
+
+    /// The value at `quantile` as printed (rmp #292): one sample's exact
+    /// value, else [`Distribution::value_at_quantile`] within the exact
+    /// minimum and maximum. A bucket's highest equivalent value can exceed
+    /// every sample in it, and a percentile above the largest sample
+    /// printed beside it is false; the exact bounds are known, so the
+    /// value is clamped to them, never estimated. 0 when empty.
+    #[must_use]
+    pub fn percentile(&self, quantile: f64) -> u64 {
+        if self.is_empty() {
+            return 0;
+        }
+        self.value_at_quantile(quantile).clamp(self.min, self.max)
+    }
 }
 
 /// The latency distributions of a named task (DECISION 1571 on rmp #113;

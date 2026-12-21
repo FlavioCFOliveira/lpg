@@ -171,6 +171,9 @@ impl<'a> Line<'a> {
         });
         self.measure("framework", &r.framework, |w, f| {
             w.open();
+            // rmp #291: sections measured with the thread clock while
+            // measured code could run on another thread.
+            w.field("concurrent_sections", &f.concurrent_sections);
             w.field("cpu_ns", &f.cpu_ns);
             w.field("elapsed_ns", &f.elapsed_ns);
             w.field("runs", &f.runs);
@@ -421,7 +424,8 @@ pub fn stats_json(s: &TaskStats) -> Value {
 
 /// A latency distribution as JSON: its recorded buckets (as an
 /// `HdrHistogram` at 3 significant digits holding its samples records
-/// them), its percentiles, and its exact maximum (rmp #262, #274).
+/// them), its percentiles within the exact minimum and maximum (rmp
+/// #292), and its exact maximum (rmp #262, #274).
 #[must_use]
 pub fn histogram_json(task: &str, kind: &str, d: &crate::stats::Distribution) -> Value {
     // The buckets and percentiles an `HdrHistogram` holding the samples
@@ -436,10 +440,11 @@ pub fn histogram_json(task: &str, kind: &str, d: &crate::stats::Distribution) ->
         "unit": "ns",
         "significant_digits": 3,
         "count": h.count,
-        "p50": h.value_at_quantile(0.5),
-        "p90": h.value_at_quantile(0.9),
-        "p99": h.value_at_quantile(0.99),
-        "p999": h.value_at_quantile(0.999),
+        // rmp #292: within the exact minimum and maximum.
+        "p50": d.percentile(0.5),
+        "p90": d.percentile(0.9),
+        "p99": d.percentile(0.99),
+        "p999": d.percentile(0.999),
         "max": d.max(),
         "max_exact": true,
         "buckets": h.recorded(),

@@ -73,6 +73,55 @@ pub fn thread_cpu_ns() -> u64 {
     ns
 }
 
+/// `CLOCK_PROCESS_CPUTIME_ID` in nanoseconds: the CPU time of every
+/// thread of the process, those that have exited included (rmp #291). The
+/// kernel sums every thread's runtime with the pending runtime of the
+/// running ones (`kernel/time/posix-cpu-timers.c` `cpu_clock_sample_group`,
+/// `thread_group_cputime`, Linux v7.0), so an interval reads the exact CPU
+/// time of the process.
+#[must_use]
+pub fn process_cpu_ns() -> u64 {
+    let t = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
+    #[allow(clippy::cast_sign_loss)]
+    let ns = t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64;
+    ns
+}
+
+/// The CPU clock of a framework section (rmp #291).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SectionClock {
+    /// The running thread's ([`thread_cpu_ns`]): a section during which
+    /// measured code can run on another thread.
+    Thread,
+    /// The process's ([`process_cpu_ns`]): a section during which no
+    /// measured code can run on another thread, so that the lpg work it
+    /// starts on lpg's threads is in it (with lpg's background work of
+    /// that time).
+    Process,
+}
+
+impl SectionClock {
+    /// [`SectionClock::Process`] when `serial`, else
+    /// [`SectionClock::Thread`].
+    #[must_use]
+    pub fn of(serial: bool) -> SectionClock {
+        if serial {
+            SectionClock::Process
+        } else {
+            SectionClock::Thread
+        }
+    }
+
+    /// The clock's reading, ns.
+    #[must_use]
+    pub fn now(self) -> u64 {
+        match self {
+            SectionClock::Thread => thread_cpu_ns(),
+            SectionClock::Process => process_cpu_ns(),
+        }
+    }
+}
+
 /// The resources of one task run, or their sum over aggregated runs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Resources {
@@ -118,20 +167,30 @@ pub const SHARED_OVERLAP: &str = "concurrent runs' process-wide deltas overlap; 
 
 /// The framework's work in measured sections (rmp #272): the part of each
 /// child run outside its own window (set-up and tear-down, hooks, probes,
-/// statistics and spool), timed by the clock and the running thread's CPU
-/// clock ([`thread_cpu_ns`], rmp #284) at both ends of each section.
-/// Never subtracted from any figure; reported beside them.
+/// statistics and spool), and the release of a sequence's tasks at its
+/// end (rmp #291), timed by the clock and a CPU clock at both ends of
+/// each section: the process's when no measured code can run on another
+/// thread meanwhile, so that the lpg work the section starts on lpg's
+/// threads is in it, else the running thread's ([`SectionClock`]; rmp
+/// #284, #291). Never subtracted from any figure; reported beside them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FrameworkWork {
-    /// Sections measured (two per child run: before and after its window).
+    /// Sections measured (two per child run: before and after its window;
+    /// one per release of a sequence's tasks).
     pub sections: u64,
     /// Child runs they belong to.
     pub runs: u64,
     /// Elapsed time, ns, summed over the sections (over threads too).
     pub elapsed_ns: u64,
-    /// The sections' CPU time on the threads that ran them, ns
-    /// (`CLOCK_THREAD_CPUTIME_ID`, exact; rmp #284).
+    /// The sections' CPU time, ns, exact: the process's for a serial
+    /// section, the running thread's otherwise ([`SectionClock`]; rmp
+    /// #284, #291).
     pub cpu_ns: u64,
+    /// Sections that ran while measured code could run on another thread
+    /// (parallel or background tasks; rmp #291): their CPU is the running
+    /// thread's, and the lpg work they started on lpg's threads counts in
+    /// the enclosing windows as measured code.
+    pub concurrent_sections: u64,
 }
 
 impl FrameworkWork {
@@ -141,6 +200,7 @@ impl FrameworkWork {
         self.runs += o.runs;
         self.elapsed_ns += o.elapsed_ns;
         self.cpu_ns += o.cpu_ns;
+        self.concurrent_sections += o.concurrent_sections;
     }
 
     /// `self - before`.
@@ -151,12 +211,13 @@ impl FrameworkWork {
             runs: self.runs - before.runs,
             elapsed_ns: self.elapsed_ns - before.elapsed_ns,
             cpu_ns: self.cpu_ns - before.cpu_ns,
+            concurrent_sections: self.concurrent_sections - before.concurrent_sections,
         }
     }
 }
 
 /// Why a run's space is not measured (rmp #265).
-pub const SPACE_NOT_MEASURED: &str = "the work directory is walked at the end of sequence runs and of tasks at depth 0 or 1 only      (rmp #265: a walk at every run end took 11-15 % of the probe time)";
+pub const SPACE_NOT_MEASURED: &str = "the work directory is walked at the end of sequence runs and of tasks at depth 0 or 1 only (rmp #265: a walk at every run end took 11-15 % of the probe time)";
 
 impl Default for Resources {
     fn default() -> Resources {
@@ -282,10 +343,10 @@ pub struct Start {
     storage: StorageCounts,
     hw: Measure<[HwValue; 5]>,
     spawns: Option<SpawnCount>,
-    /// The calling thread's CPU clock, ns, before the process's
-    /// `getrusage`: the end of the framework section before the window
-    /// (rmp #272, #284).
-    pub thread_cpu: u64,
+    /// The section clock, ns, before the process's `getrusage`: the end of
+    /// the framework section before the window (rmp #272, #284, #291).
+    pub section_cpu: u64,
+    clock: SectionClock,
     cpu: Measure<Rusage>,
     io: Measure<Io>,
     alloc: AllocStart,
@@ -354,9 +415,17 @@ impl Probes {
         self.spawns.as_ref().map(|_| ()).map_err(Clone::clone)
     }
 
-    /// Opens an interval (module documentation, Order).
+    /// Opens an interval (module documentation, Order), reading the
+    /// calling thread's CPU clock as the section clock.
     #[must_use]
     pub fn start(&self) -> Start {
+        self.start_with(SectionClock::Thread)
+    }
+
+    /// [`Probes::start`], reading `clock` as the section clock at both
+    /// ends of the interval (rmp #291).
+    #[must_use]
+    pub fn start_with(&self, clock: SectionClock) -> Start {
         let _fw = alloc::framework();
         let threads = self.threads.then(procfs::threads);
         let peak = procfs::peak_open();
@@ -365,7 +434,7 @@ impl Probes {
         let hw = self.read_hw();
         let spawns = self.spawns.as_ref().ok().map(Spawns::read);
         let io = procfs::io();
-        let thread_cpu = thread_cpu_ns();
+        let section_cpu = clock.now();
         let cpu = rusage::read();
         let alloc = alloc::start();
         let t0 = mono_ns();
@@ -375,7 +444,8 @@ impl Probes {
             storage,
             hw,
             spawns,
-            thread_cpu,
+            section_cpu,
+            clock,
             cpu,
             io,
             alloc,
@@ -402,7 +472,7 @@ impl Probes {
         let alloc = alloc::end(s.alloc);
         let _fw = alloc::framework();
         let cpu = rusage::read();
-        let thread_cpu = thread_cpu_ns();
+        let section_cpu = s.clock.now();
         let io = procfs::io();
         let spawns = match (&self.spawns, s.spawns) {
             (Ok(sp), Some(b)) => spawn::delta(b, sp.read()),
@@ -440,7 +510,7 @@ impl Probes {
         End {
             t1,
             resources: res,
-            thread_cpu,
+            section_cpu,
         }
     }
 }
@@ -451,10 +521,10 @@ pub struct End {
     pub t1: u64,
     /// The resources of the interval.
     pub resources: Resources,
-    /// The calling thread's CPU clock, ns, after the process's
-    /// `getrusage`: the start of the framework section after the window
-    /// (rmp #272, #284).
-    pub thread_cpu: u64,
+    /// The section clock of [`Probes::start_with`], ns, after the
+    /// process's `getrusage`: the start of the framework section after the
+    /// window (rmp #272, #284, #291).
+    pub section_cpu: u64,
 }
 
 /// The framework work of every recorded run, one value per run (rmp #272):
@@ -500,13 +570,24 @@ impl FrameworkRuns {
         self.elapsed_ns.len()
     }
 
-    /// The median per run: elapsed ns and thread CPU ns.
+    /// The median per run: elapsed ns and CPU ns.
     #[must_use]
     pub fn median(&self) -> (u64, u64) {
-        (
-            self.elapsed_ns.value_at_quantile(0.5),
-            self.cpu_ns.value_at_quantile(0.5),
-        )
+        (self.elapsed_at(0.5), self.cpu_at(0.5))
+    }
+
+    /// The elapsed time at `q`, ns: the histogram's value, at most the
+    /// exact largest (rmp #292: a bucket's highest equivalent value can
+    /// exceed every sample).
+    fn elapsed_at(&self, q: f64) -> u64 {
+        self.elapsed_ns
+            .value_at_quantile(q)
+            .min(self.max_elapsed_ns)
+    }
+
+    /// The CPU time at `q`, ns, at most the exact largest (rmp #292).
+    fn cpu_at(&self, q: f64) -> u64 {
+        self.cpu_ns.value_at_quantile(q).min(self.max_cpu_ns)
     }
 
     /// The line of the report header.
@@ -520,14 +601,17 @@ impl FrameworkRuns {
         format!(
             "framework between runs (measured, rmp #272): per run, outside its window (set-up, \
              tear-down, hooks, probes, statistics): median {:.1} µs elapsed (p90 {:.1}, max \
-             {:.1}), median {:.1} µs thread CPU (p90 {:.1}, max {:.1}; CLOCK_THREAD_CPUTIME_ID, \
-             rmp #284), over {} runs; contained in every enclosing sequence's figures (columns \
-             fwk[ms] and fwkCPU[ms]), never subtracted",
-            us(self.elapsed_ns.value_at_quantile(0.5)),
-            us(self.elapsed_ns.value_at_quantile(0.9)),
+             {:.1}), median {:.1} µs CPU (p90 {:.1}, max {:.1}; CLOCK_PROCESS_CPUTIME_ID when no \
+             measured code can run on another thread, which includes the lpg work the section \
+             starts on lpg's threads and lpg's background work meanwhile, rmp #291, else the \
+             running thread's CLOCK_THREAD_CPUTIME_ID, rmp #284), over {} runs; contained in \
+             every enclosing sequence's figures (columns fwk[ms] and fwkCPU[ms]), never \
+             subtracted",
+            us(self.elapsed_at(0.5)),
+            us(self.elapsed_at(0.9)),
             us(self.max_elapsed_ns),
-            us(self.cpu_ns.value_at_quantile(0.5)),
-            us(self.cpu_ns.value_at_quantile(0.9)),
+            us(self.cpu_at(0.5)),
+            us(self.cpu_at(0.9)),
             us(self.max_cpu_ns),
             self.runs(),
         )
@@ -538,10 +622,10 @@ impl FrameworkRuns {
     pub fn json(&self) -> serde_json::Value {
         serde_json::json!({
             "runs": self.runs(),
-            "elapsed_ns": { "p50": self.elapsed_ns.value_at_quantile(0.5),
-                "p90": self.elapsed_ns.value_at_quantile(0.9), "max": self.max_elapsed_ns },
-            "cpu_ns": { "p50": self.cpu_ns.value_at_quantile(0.5),
-                "p90": self.cpu_ns.value_at_quantile(0.9), "max": self.max_cpu_ns },
+            "elapsed_ns": { "p50": self.elapsed_at(0.5),
+                "p90": self.elapsed_at(0.9), "max": self.max_elapsed_ns },
+            "cpu_ns": { "p50": self.cpu_at(0.5),
+                "p90": self.cpu_at(0.9), "max": self.max_cpu_ns },
         })
     }
 }

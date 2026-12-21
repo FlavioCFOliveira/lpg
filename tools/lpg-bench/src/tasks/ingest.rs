@@ -792,21 +792,24 @@ pub fn node_statements(nodes: &[NodeRec]) -> Vec<(String, Parameters)> {
         .collect()
 }
 
-/// Runs `stmts` in one serializable transaction of `s`; returns the summed
+/// Runs `stmts` in one serializable transaction of `s`, each statement with
+/// the next of `params` (its parameters, owned); returns the summed
 /// counters.
 fn in_transaction(
     run: &PerfRunData,
     s: &lpg::Session,
     stmts: &[(String, Parameters)],
+    mut params: impl Iterator<Item = Parameters>,
 ) -> Result<lpg::Counters, lpg::Error> {
     // Concurrent readers must not check a result while this runs.
     let _write = run.ext().write_guard();
     run.block_on(async {
         let tx = s.begin(lpg::TransactionOptions::default()).await?;
         let mut c = lpg::Counters::default();
-        for (gql, params) in stmts {
+        for (gql, _) in stmts {
+            let p = params.next().unwrap_or_default();
             let r: Result<(), lpg::Error> = async {
-                let mut st = tx.execute(gql, params.clone()).await?;
+                let mut st = tx.execute(gql, p).await?;
                 while st.next().await?.is_some() {}
                 if let Some(sum) = st.summary() {
                     add_counters(&mut c, &sum.counters);
@@ -978,8 +981,16 @@ impl PerfTask for TxImport {
                                 }
                             };
                             let stmts = edge_statements(&batch.edges, labels);
-                            let (c, r) = retrying(&mut rng, || in_transaction(run, &s, &stmts))
-                                .map_err(|e| lpg_err("TxImport edge batch", &e))?;
+                            // Built here, in the window, by design (`setup`).
+                            let (c, r) = retrying(&mut rng, || {
+                                in_transaction(
+                                    run,
+                                    &s,
+                                    &stmts,
+                                    stmts.iter().map(|(_, p)| p.clone()),
+                                )
+                            })
+                            .map_err(|e| lpg_err("TxImport edge batch", &e))?;
                             retries.fetch_add(r, Ordering::Relaxed);
                             n += c.edges_created;
                         }
@@ -1089,6 +1100,11 @@ struct BatchWrite {
     /// (rmp #286), dropped in `tear_down`: both outside the measured
     /// window.
     prepared: Option<Vec<Vec<(String, Parameters)>>>,
+    /// A second copy of each statement's parameters, made in `setup`
+    /// (rmp #293): the first attempt of each transaction moves it into
+    /// lpg, so no parameter is cloned inside the window; a retry after a
+    /// concurrency abort clones from `prepared` (rare, and counted).
+    first: Option<Vec<Vec<Parameters>>>,
     labels: Option<BTreeMap<String, Option<String>>>,
     tx_size: usize,
 }
@@ -1152,6 +1168,31 @@ fn match_statements(
 /// building thread counted as measured code (inside a task's logic). The
 /// second must stay 0 (rmp #286): [`statement_builds`].
 static BUILDS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Statements' parameters of the write tasks (rmp #293): copied in
+/// `setup`, moved from that copy into lpg, cloned for a retry, and cloned
+/// while the thread counted as measured code: [`parameter_uses`].
+static PARAMS: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+/// How many statements' parameters the write tasks copied in `setup`,
+/// moved from that copy into lpg, cloned (retries after a concurrency
+/// abort only), and cloned inside measured code, since the process
+/// started (rmp #293: a retry's clone is in the window, and only a
+/// retry's).
+#[must_use]
+pub fn parameter_uses() -> (u64, u64, u64, u64) {
+    (
+        PARAMS[0].load(Ordering::Relaxed),
+        PARAMS[1].load(Ordering::Relaxed),
+        PARAMS[2].load(Ordering::Relaxed),
+        PARAMS[3].load(Ordering::Relaxed),
+    )
+}
 
 /// How many transactions' statements the write tasks (`AddNodes`,
 /// `AddEdges`, `UpdateProps`, `SetLabel`, `RemoveLabel`, `Delete`) built
@@ -1266,6 +1307,16 @@ impl PerfTask for BatchWrite {
         for chunk in b.edges.chunks(step) {
             prepared.push(self.statements(&[], chunk, base)?);
         }
+        // rmp #293: the copy the first attempts move into lpg.
+        let copies: usize = prepared.iter().map(Vec::len).sum();
+        // Relaxed: independent event counts, read after the run.
+        PARAMS[0].fetch_add(copies as u64, Ordering::Relaxed);
+        self.first = Some(
+            prepared
+                .iter()
+                .map(|stmts| stmts.iter().map(|(_, p)| p.clone()).collect())
+                .collect(),
+        );
         self.prepared = Some(prepared);
         Ok(())
     }
@@ -1275,14 +1326,36 @@ impl PerfTask for BatchWrite {
             .prepared
             .as_ref()
             .ok_or_else(|| fatal("setup did not run"))?;
+        let first = self
+            .first
+            .take()
+            .ok_or_else(|| fatal("setup did not run"))?;
         let l = lease(ctx.run)?;
         let mut rng = ctx.run.stream(&format!("write/{}", ctx.thread));
         let mut total = lpg::Counters::default();
         let mut retries = 0u64;
         let r: Result<(), TaskError> = (|| {
-            for stmts in prepared {
-                let (c, n) = retrying(&mut rng, || in_transaction(ctx.run, l.session(), stmts))
-                    .map_err(|e| lpg_err("write", &e))?;
+            for (stmts, own) in prepared.iter().zip(first) {
+                let mut own = Some(own);
+                let attempt = || {
+                    let n = stmts.len() as u64;
+                    // Relaxed: independent event counts, read after the run.
+                    match own.take() {
+                        Some(p) => {
+                            PARAMS[1].fetch_add(n, Ordering::Relaxed);
+                            in_transaction(ctx.run, l.session(), stmts, p.into_iter())
+                        }
+                        None => {
+                            PARAMS[2].fetch_add(n, Ordering::Relaxed);
+                            if crate::probes::alloc::measuring() {
+                                PARAMS[3].fetch_add(n, Ordering::Relaxed);
+                            }
+                            let p = stmts.iter().map(|(_, p)| p.clone());
+                            in_transaction(ctx.run, l.session(), stmts, p)
+                        }
+                    }
+                };
+                let (c, n) = retrying(&mut rng, attempt).map_err(|e| lpg_err("write", &e))?;
                 add_counters(&mut total, &c);
                 retries += n;
             }
@@ -1306,6 +1379,7 @@ impl PerfTask for BatchWrite {
     /// Drops the run's statements outside the measured window (rmp #286).
     fn tear_down(&mut self, _ctx: &mut TaskCtx<'_>) -> Result<(), TaskError> {
         self.prepared = None;
+        self.first = None;
         Ok(())
     }
 
@@ -1313,6 +1387,7 @@ impl PerfTask for BatchWrite {
         Box::new(BatchWrite {
             what: self.what.clone(),
             prepared: None,
+            first: None,
             labels: None,
             tx_size: 0,
         })
@@ -1592,6 +1667,7 @@ pub fn register(r: &mut Registry) {
         Box::new(BatchWrite {
             what,
             prepared: None,
+            first: None,
             labels: None,
             tx_size: 0,
         })
