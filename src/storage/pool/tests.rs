@@ -767,15 +767,20 @@ fn a_cleaner_write_error_sets_the_unusable_latch() {
     let pages = write_pages(e.data(), 3 * CAP / PAGE_BYTES);
     let n = CAP / PAGE_BYTES;
     fill(&e, pages.start..pages.start + n);
-    // Every mapped frame becomes dirty with a durable page LSN (0), so the
-    // cleaner can free a frame only by writing it.
-    for p in 0..e.data().page_count() {
-        if let Some((pin, _)) = e.pool().resident(p) {
-            drop(pin.write().unwrap());
-        }
-    }
+    // The fault is armed while every frame is still clean, so no cleaner
+    // write can come before it: a round that the fill woke may still run
+    // while the frames below become dirty, and its first write is the
+    // failing one.
     let sweeps = e.pool().counts.sweeps.load(Ordering::Relaxed);
     fault.fail_write(fault.count(Kind::WriteAt) + 1);
+    // Every mapped frame becomes dirty with a durable page LSN (0), so the
+    // cleaner can free a frame only by writing it. A write that has already
+    // failed makes the latch refuse the rest.
+    for p in 0..e.data().page_count() {
+        if let Some((pin, _)) = e.pool().resident(p) {
+            drop(pin.write());
+        }
+    }
     // Misses take only free frames, which they never write, and dirty
     // their page too; the cleaner, woken by each take, must write a frame
     // to refill the list. This thread is the only taker.
