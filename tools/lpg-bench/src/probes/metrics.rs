@@ -389,6 +389,59 @@ impl HistDelta {
             .last()
             .map_or(0, |&(v, _)| LAYOUT.highest_equivalent(v))
     }
+
+    /// The non-empty buckets as `Histogram::iter_recorded` yields them for
+    /// a histogram holding these samples: `[value_iterated_to, count]`,
+    /// the bucket's highest equivalent value and its samples (rmp #289:
+    /// the results file wrote them by recording every bucket into a new
+    /// `Histogram` first; tested equal).
+    #[must_use]
+    pub fn recorded(&self) -> Vec<[u64; 2]> {
+        self.buckets
+            .iter()
+            .map(|&(v, n)| [LAYOUT.highest_equivalent(v), n])
+            .collect()
+    }
+
+    /// The value of every sample, when the delta determines it exactly
+    /// (rmp #288): the sum of a single sample; for samples that all fall
+    /// in one bucket, the bucket's lowest (highest) equivalent value when
+    /// the sum is the count times it, since no sample of the bucket is
+    /// below (above) it. `None` otherwise, and when empty.
+    #[must_use]
+    pub fn exact_value(&self) -> Option<u64> {
+        match self.buckets.as_slice() {
+            _ if self.count == 1 => Some(self.sum),
+            [(lo, n)] if *n == self.count => {
+                let hi = LAYOUT.highest_equivalent(*lo);
+                let all = |v: u64| v.checked_mul(self.count) == Some(self.sum);
+                if all(*lo) {
+                    Some(*lo)
+                } else if all(hi) {
+                    Some(hi)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The value at `quantile` as printed (rmp #288): the exact value when
+    /// the delta determines it ([`HistDelta::exact_value`]), else
+    /// [`HistDelta::value_at_quantile`].
+    #[must_use]
+    pub fn quantile(&self, quantile: f64) -> u64 {
+        self.exact_value()
+            .unwrap_or_else(|| self.value_at_quantile(quantile))
+    }
+
+    /// The largest sample as printed: the exact value when the delta
+    /// determines it ([`HistDelta::exact_value`]), else [`HistDelta::max`].
+    #[must_use]
+    pub fn largest(&self) -> u64 {
+        self.exact_value().unwrap_or_else(|| self.max())
+    }
 }
 
 /// The change of one metric over an interval.

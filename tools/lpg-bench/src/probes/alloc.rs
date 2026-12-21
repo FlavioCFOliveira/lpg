@@ -77,6 +77,13 @@ pub fn measured() -> Scope {
     }
 }
 
+/// Whether the calling thread counts its allocations as the measured
+/// code's: inside a task's logic, not in a [`framework`] scope.
+#[must_use]
+pub fn measuring() -> bool {
+    !mod_alloc::aside()
+}
+
 /// The allocator state at the start of an interval.
 pub struct AllocStart {
     snap: AllocStats,

@@ -60,8 +60,7 @@ use rand::rngs::ChaCha8Rng;
 
 use crate::alg::{Node, Repeat, SeqNode, TaskNode};
 use crate::config::Config;
-use crate::probes::rusage::{self, Rusage};
-use crate::probes::{FrameworkWork, Measure, alloc, mono_ns};
+use crate::probes::{FrameworkWork, alloc, mono_ns, thread_cpu_ns};
 use crate::run::PerfRunData;
 use crate::stats::{CountsByTime, Label, Outcome, TaskStats, Welford};
 use crate::task::{PerfTask, Registry, TaskCtx, TaskError, TaskSpec};
@@ -550,80 +549,56 @@ fn never_log_start(node: &RunNode) -> bool {
 }
 
 thread_local! {
-    /// The framework work of this thread's finished runs (rmp #272), and
-    /// whether every section's thread CPU was read.
-    static FRAMEWORK: std::cell::Cell<(FrameworkWork, bool)> =
-        std::cell::Cell::new((FrameworkWork::default(), true));
+    /// The framework work of this thread's finished runs (rmp #272).
+    static FRAMEWORK: std::cell::Cell<FrameworkWork> =
+        std::cell::Cell::new(FrameworkWork::default());
 }
 
 /// This thread's framework work so far.
-fn framework_total() -> Measure<FrameworkWork> {
-    let (w, ok) = FRAMEWORK.with(std::cell::Cell::get);
-    if ok {
-        Ok(w)
-    } else {
-        Err("getrusage(RUSAGE_THREAD) failed in a framework section".to_owned())
-    }
+fn framework_total() -> FrameworkWork {
+    FRAMEWORK.with(std::cell::Cell::get)
 }
 
-/// Adds `w` (or a failure) to this thread's framework work: a finished
-/// run's sections, or the total of a joined child thread.
-fn framework_add(w: Measure<FrameworkWork>) {
+/// Adds `w` to this thread's framework work: a finished run's sections,
+/// or the total of a joined child thread.
+fn framework_add(w: &FrameworkWork) {
     FRAMEWORK.with(|c| {
-        let (mut a, ok) = c.get();
-        match w {
-            Ok(w) => {
-                a.add(&w);
-                c.set((a, ok));
-            }
-            Err(_) => c.set((a, false)),
-        }
+        let mut a = c.get();
+        a.add(w);
+        c.set(a);
     });
 }
 
 /// The window of a run as the framework sections see it: its clock and
-/// the running thread's `getrusage` at both ends.
+/// the running thread's CPU clock at both ends (rmp #284).
 struct Marks {
     t0: u64,
-    cpu0: Measure<Rusage>,
+    cpu0: u64,
     t1: u64,
-    cpu1: Measure<Rusage>,
+    cpu1: u64,
     /// Whether the run's record went to the statistics.
     recorded: bool,
 }
 
 /// The framework sections of one run (rmp #272): from its entry to its
 /// window and from its window to its exit, or the whole run when it has no
-/// window (a task that records no statistics is framework work).
-fn sections(
-    f0: u64,
-    c0: &Measure<Rusage>,
-    f1: u64,
-    c1: &Measure<Rusage>,
-    marks: Option<&Marks>,
-) -> Measure<FrameworkWork> {
-    let cpu = |a: &Measure<Rusage>, b: &Measure<Rusage>| match (a, b) {
-        (Ok(a), Ok(b)) => Ok(b.since(a)),
-        (Err(e), _) | (_, Err(e)) => Err(e.clone()),
-    };
-    Ok(match marks {
-        Some(m) => {
-            let mut c = cpu(c0, &m.cpu0)?;
-            c.add(&cpu(&m.cpu1, c1)?);
-            FrameworkWork {
-                sections: 2,
-                runs: 1,
-                elapsed_ns: (m.t0 - f0) + (f1 - m.t1),
-                cpu: c,
-            }
-        }
+/// window (a task that records no statistics is framework work). `c0` and
+/// `c1` are the thread's CPU clock at entry and exit, ns.
+fn sections(f0: u64, c0: u64, f1: u64, c1: u64, marks: Option<&Marks>) -> FrameworkWork {
+    match marks {
+        Some(m) => FrameworkWork {
+            sections: 2,
+            runs: 1,
+            elapsed_ns: (m.t0 - f0) + (f1 - m.t1),
+            cpu_ns: m.cpu0.saturating_sub(c0) + c1.saturating_sub(m.cpu1),
+        },
         None => FrameworkWork {
             sections: 1,
             runs: 1,
             elapsed_ns: f1 - f0,
-            cpu: cpu(c0, c1)?,
+            cpu_ns: c1.saturating_sub(c0),
         },
-    })
+    }
 }
 
 /// `runAndMaybeStats`: runs `node`, recording its statistics when
@@ -642,18 +617,16 @@ pub(crate) fn run_and_maybe_stats(
 ) -> Result<Done, TaskError> {
     let _fw = alloc::framework();
     let f0 = mono_ns();
-    let c0 = rusage::read_thread();
+    let c0 = thread_cpu_ns();
     let mut marks = None;
     let r = run_inner(node, report, th, scheduled, &mut marks);
-    let c1 = rusage::read_thread();
+    let c1 = thread_cpu_ns();
     let f1 = mono_ns();
-    let w = sections(f0, &c0, f1, &c1, marks.as_ref());
-    if let (Ok(w), Some(m)) = (&w, &marks)
-        && m.recorded
-    {
-        th.run.framework_runs().record(w);
+    let w = sections(f0, c0, f1, c1, marks.as_ref());
+    if marks.as_ref().is_some_and(|m| m.recorded) {
+        th.run.framework_runs().record(&w);
     }
-    framework_add(w);
+    framework_add(&w);
     r
 }
 
@@ -671,11 +644,7 @@ fn run_inner(
         // A child of `>` runs measured code without a window of its own;
         // a task that records no statistics is framework work throughout.
         let lpg = !no_stats(node);
-        let cpu0 = if lpg {
-            rusage::read_thread()
-        } else {
-            Err(String::new())
-        };
+        let cpu0 = if lpg { thread_cpu_ns() } else { 0 };
         let t0 = mono_ns();
         let r = limited_logic(node, th, limit);
         let t1 = mono_ns();
@@ -685,7 +654,7 @@ fn run_inner(
                 t0,
                 cpu0,
                 t1,
-                cpu1: rusage::read_thread(),
+                cpu1: thread_cpu_ns(),
                 recorded: false,
             });
         }
@@ -740,7 +709,7 @@ fn run_inner(
     let fw0 = framework_total();
     let s = probes.start();
     let t0 = s.t0;
-    let cpu0 = s.thread_cpu.clone();
+    let cpu0 = s.thread_cpu;
     let r = limited_logic(node, th, limit);
     // The buffer pool publishes its hit and miss counters only at
     // checkpoints; publishing them at both ends of the interval (outside
@@ -758,10 +727,7 @@ fn run_inner(
         space,
     );
     let (t1, mut resources) = (end.t1, end.resources);
-    resources.framework = match (fw0, framework_total()) {
-        (Ok(a), Ok(b)) => Ok(b.since(&a)),
-        (Err(e), _) | (_, Err(e)) => Err(e),
-    };
+    resources.framework = Ok(framework_total().since(&fw0));
     *marks = Some(Marks {
         t0,
         cpu0,
@@ -878,7 +844,7 @@ fn run_seq(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> {
     }
 }
 
-type BgResult = (Result<Done, TaskError>, u64, Measure<FrameworkWork>);
+type BgResult = (Result<Done, TaskError>, u64, FrameworkWork);
 
 fn run_serial(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> {
     let run = th.run;
@@ -977,7 +943,7 @@ fn run_serial(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> 
             match h.join() {
                 Ok((r, spawned, fw)) => {
                     th.spawned += spawned;
-                    framework_add(fw);
+                    framework_add(&fw);
                     match r {
                         Ok(d) => bg_count += d.count,
                         Err(TaskError::NoMoreData) => {}
@@ -1015,12 +981,7 @@ fn run_serial(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> 
     })
 }
 
-type ParResult = (
-    Result<Done, TaskError>,
-    u64,
-    RunNode,
-    Measure<FrameworkWork>,
-);
+type ParResult = (Result<Done, TaskError>, u64, RunNode, FrameworkWork);
 
 fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> {
     let run = th.run;
@@ -1078,7 +1039,7 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
             match h.join() {
                 Ok((r, spawned, clone, fw)) => {
                     spawned_total += spawned;
-                    framework_add(fw);
+                    framework_add(&fw);
                     match r {
                         Ok(d) => {
                             count += d.count;

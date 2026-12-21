@@ -24,6 +24,16 @@
 //! or through [`crate::competition::Sample::from_json_in`]: the figures
 //! and the reasons a reader shows are the same as from the full form. A
 //! file written before rmp #264 has neither, and reads unchanged.
+//!
+//! **Compact report lines** (rmp #289, from rmp #283 FINDING 2560 E3: the
+//! two report lines were 42 % of a small suite's file). A report task's
+//! line is written straight from its rows, in the compact form above, and
+//! a row that aggregates one run, whose figures are that run's
+//! `task_stat` line exactly (`report::compute` clones the run's
+//! statistics), holds `"stats": {"run_ref": <run>}` instead of a copy.
+//! [`expand_report`] restores the full form exactly, as
+//! [`crate::report::json_at`] builds it (tested), and [`read_expanded`]
+//! reads a whole file so.
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -161,14 +171,10 @@ impl<'a> Line<'a> {
         });
         self.measure("framework", &r.framework, |w, f| {
             w.open();
+            w.field("cpu_ns", &f.cpu_ns);
             w.field("elapsed_ns", &f.elapsed_ns);
-            w.field("minflt", &f.cpu.minflt);
-            w.field("nivcsw", &f.cpu.nivcsw);
-            w.field("nvcsw", &f.cpu.nvcsw);
             w.field("runs", &f.runs);
             w.field("sections", &f.sections);
-            w.field("sys_us", &f.cpu.sys_us);
-            w.field("user_us", &f.cpu.user_us);
             w.close();
         });
         self.measure("hw", &r.hw, |w, h| {
@@ -217,10 +223,11 @@ impl<'a> Line<'a> {
                     crate::probes::metrics::MetricDelta::Counter(c) => w.field("counter", c),
                     crate::probes::metrics::MetricDelta::Gauge(g) => w.field("gauge", g),
                     crate::probes::metrics::MetricDelta::Histogram(h) => {
+                        // rmp #288: exact when the delta determines it.
                         w.field("count", &h.count);
-                        w.field("max", &h.max());
-                        w.field("p50", &h.value_at_quantile(0.5));
-                        w.field("p99", &h.value_at_quantile(0.99));
+                        w.field("max", &h.largest());
+                        w.field("p50", &h.quantile(0.5));
+                        w.field("p99", &h.quantile(0.99));
                         w.field("sum", &h.sum);
                     }
                 });
@@ -330,6 +337,65 @@ impl<'a> Line<'a> {
         self.close();
     }
 
+    /// A report task's line (module documentation, Compact report lines):
+    /// the fields of [`crate::report::json_at`], in its key order.
+    fn report(&mut self, r: &crate::report::Report, round: usize) {
+        self.open();
+        self.field("out_of", &r.out_of);
+        self.field("prefix", &r.prefix);
+        self.field("reported", &r.reported);
+        self.field("round", &round);
+        self.key("rows");
+        self.b.push(b'[');
+        for (i, row) in r.rows.iter().enumerate() {
+            if i > 0 {
+                self.b.push(b',');
+            }
+            self.open();
+            self.key("failures");
+            self.b.push(b'[');
+            for (j, (n, round, o)) in row.failures.iter().enumerate() {
+                if j > 0 {
+                    self.b.push(b',');
+                }
+                self.open();
+                self.field("message", &o.message());
+                self.field("outcome", o.kind());
+                self.field("round", round);
+                self.field("run", n);
+                self.close();
+            }
+            self.b.push(b']');
+            match &row.levels {
+                Some(l) => self.object("levels", |w| {
+                    w.measure("heap_start_bytes_sum", &l.heap_start, |w, v| w.scalar(v));
+                    w.measure("rss_kib_sum", &l.rss, |w, v| w.scalar(v));
+                    w.field("runs", &l.runs);
+                    w.measure("start_rss_kib_sum", &l.rss_start, |w, v| w.scalar(v));
+                }),
+                None => self.field("levels", &()),
+            }
+            self.field("name", &row.name);
+            self.field("round", &row.round);
+            match &row.stats {
+                // One run: its `task_stat` line holds the same figures.
+                Some(st) if self.keys.is_some() && st.num_runs == 1 && st.failed == 0 => {
+                    self.object("stats", |w| w.field("run_ref", &st.run_num));
+                }
+                Some(st) => {
+                    self.key("stats");
+                    self.stats(st, None);
+                }
+                None => self.field("stats", &()),
+            }
+            self.close();
+        }
+        self.b.push(b']');
+        self.field("task", r.kind.command());
+        self.field("type", "report");
+        self.close();
+    }
+
     /// The text as a `serde_json::Value`.
     fn value(&self) -> Value {
         serde_json::from_slice(&self.b).expect("`Line` writes well-formed JSON")
@@ -358,29 +424,25 @@ pub fn stats_json(s: &TaskStats) -> Value {
 /// them), its percentiles, and its exact maximum (rmp #262, #274).
 #[must_use]
 pub fn histogram_json(task: &str, kind: &str, d: &crate::stats::Distribution) -> Value {
-    let mut h = Histogram::<u64>::new(3).expect("3 significant digits are valid");
-    for &(v, n) in &d.buckets().buckets {
-        // Each bucket's lowest equivalent value stands for its samples.
-        let _ = h.record_n(v, n);
-    }
-    let buckets: Vec<[u64; 2]> = h
-        .iter_recorded()
-        .map(|v| [v.value_iterated_to(), v.count_at_value()])
-        .collect();
+    // The buckets and percentiles an `HdrHistogram` holding the samples
+    // gives, computed from the buckets directly (rmp #289: recording them
+    // into a new histogram per task was 1.1 % of a small suite's CPU, in
+    // the tail after its last task; tested equal).
+    let h = d.buckets();
     json!({
         "type": "histogram",
         "task": task,
         "kind": kind,
         "unit": "ns",
         "significant_digits": 3,
-        "count": h.len(),
+        "count": h.count,
         "p50": h.value_at_quantile(0.5),
         "p90": h.value_at_quantile(0.9),
         "p99": h.value_at_quantile(0.99),
         "p999": h.value_at_quantile(0.999),
         "max": d.max(),
         "max_exact": true,
-        "buckets": buckets,
+        "buckets": h.recorded(),
     })
 }
 
@@ -479,31 +541,10 @@ pub fn reason_of(reasons: Option<&Value>, key: &Value) -> String {
 /// reason it names, and every storage file kind left out comes back with
 /// zero counts. A line already in the full form is unchanged.
 pub fn expand(v: &mut Value, header: &Value) {
-    fn walk(v: &mut Value, reasons: Option<&Value>) {
-        match v {
-            Value::Object(m) => {
-                if m.len() == 1
-                    && let Some(k) = m.get("unavailable_ref")
-                {
-                    *v = json!({ "unavailable": reason_of(reasons, k) });
-                    return;
-                }
-                for x in m.values_mut() {
-                    walk(x, reasons);
-                }
-            }
-            Value::Array(a) => {
-                for x in a {
-                    walk(x, reasons);
-                }
-            }
-            _ => {}
-        }
-    }
     let Some(r) = v.get_mut("resources") else {
         return;
     };
-    walk(r, header.get("reasons"));
+    walk_refs(r, header.get("reasons"));
     if let Some(kinds) = r
         .get_mut("storage")
         .and_then(|s| s.get_mut("kinds"))
@@ -520,6 +561,100 @@ pub fn expand(v: &mut Value, header: &Value) {
             });
         }
     }
+}
+
+/// Replaces every `{"unavailable_ref": key}` under `v` with the reason it
+/// names.
+fn walk_refs(v: &mut Value, reasons: Option<&Value>) {
+    match v {
+        Value::Object(m) => {
+            if m.len() == 1
+                && let Some(k) = m.get("unavailable_ref")
+            {
+                *v = json!({ "unavailable": reason_of(reasons, k) });
+                return;
+            }
+            for x in m.values_mut() {
+                walk_refs(x, reasons);
+            }
+        }
+        Value::Array(a) => {
+            for x in a {
+                walk_refs(x, reasons);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Restores the full form of a report line written in the compact form
+/// (module documentation, Compact report lines), with `header`, its run's
+/// `run` line, and `runs`, its `task_stat` lines by run number, each in
+/// the full form ([`expand`]). A row that refers to a run `runs` does not
+/// hold gets a `stats` value saying so. A line in the full form, or of
+/// another type, is unchanged.
+pub fn expand_report(v: &mut Value, header: &Value, runs: &std::collections::HashMap<u64, Value>) {
+    if v.get("type").and_then(Value::as_str) != Some("report") {
+        return;
+    }
+    let Some(rows) = v.get_mut("rows").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for row in rows {
+        if let Some(l) = row.get_mut("levels") {
+            walk_refs(l, header.get("reasons"));
+        }
+        let Some(st) = row.get_mut("stats") else {
+            continue;
+        };
+        match st.get("run_ref").and_then(Value::as_u64) {
+            Some(n) => {
+                *st = match runs.get(&n) {
+                    Some(t) => {
+                        let mut t = t.clone();
+                        if let Some(m) = t.as_object_mut() {
+                            m.remove("type");
+                        }
+                        t
+                    }
+                    None => json!({ "unavailable": format!(
+                        "the report row refers to run {n}, which has no task_stat line in this file"
+                    ) }),
+                };
+            }
+            None => expand(st, header),
+        }
+    }
+}
+
+/// Reads a results file into its JSON lines in the full form: every
+/// `task_stat` line through [`expand`] and every report line through
+/// [`expand_report`] (module documentation, Compact task runs and
+/// Compact report lines).
+///
+/// # Errors
+///
+/// As [`read`].
+pub fn read_expanded(path: &Path) -> Result<Vec<Value>, String> {
+    let mut lines = read(path)?;
+    let header = lines
+        .iter()
+        .find(|l| l.get("type").and_then(Value::as_str) == Some("run"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let mut runs = std::collections::HashMap::new();
+    for l in &mut lines {
+        if l.get("type").and_then(Value::as_str) == Some("task_stat") {
+            expand(l, &header);
+            if let Some(n) = l.get("run").and_then(Value::as_u64) {
+                runs.insert(n, l.clone());
+            }
+        }
+    }
+    for l in &mut lines {
+        expand_report(l, &header, &runs);
+    }
+    Ok(lines)
 }
 
 /// [`write_collecting`] without the collected results.
@@ -598,9 +733,22 @@ pub fn write_collecting(
             line(&mut w, &histogram_json(name, "response", &l.response))?;
         }
     }
-    for r in run.reports() {
-        line(&mut w, &r)?;
-        take(&mut out, &r)?;
+    // Taken, not copied, and each report task's line written once from
+    // its rows (rmp #289).
+    for e in run.take_reports() {
+        match e {
+            crate::run::ReportEntry::Json(v) => {
+                line(&mut w, &v)?;
+                take(&mut out, &v)?;
+            }
+            // `ProcessResults` and the diagnosis read no report task line.
+            crate::run::ReportEntry::Rows { report, round } => {
+                l.b.clear();
+                l.report(&report, round);
+                l.b.push(b'\n');
+                w.write_all(&l.b).map_err(|e| err(&e))?;
+            }
+        }
     }
     for (key, value) in run.checks() {
         let c = json!({ "type": "check", "key": key, "value": value });

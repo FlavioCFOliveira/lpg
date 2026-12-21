@@ -2,29 +2,65 @@
 //! (TS-30 Benchmark framework, Measurement model; rmp #115). The parsers
 //! are pure functions of the file text; the readers fill a stack buffer,
 //! so that a probe inside a measured interval allocates nothing.
+//!
+//! **Kept descriptors** (rmp #289). Each thread opens `/proc/self/status`
+//! and `/proc/self/io` once and reads them again with `pread` at offset 0:
+//! opening, reading and closing `status` took 12.5 µs against 7.95 µs for
+//! a `pread` of a kept descriptor, and the probes read it twice per run
+//! (rmp #283 FINDING 2560 E1). Both are sequence files of procfs: a read
+//! at offset 0 generates the whole text afresh, so a kept descriptor reads
+//! the values of now, as a new one does (the unit test
+//! `kept_descriptors_read_current_values` checks it against fresh opens).
+//! A descriptor per thread, not per process, so that concurrent probes do
+//! not share one file position.
 
-use std::io::Read as _;
+use std::cell::OnceCell;
+use std::fs::File;
+use std::os::unix::fs::FileExt as _;
 use std::path::Path;
 
-/// Reads `path` into `buf` and returns the text read.
-fn read_into<'b>(path: &str, buf: &'b mut [u8]) -> Result<&'b str, String> {
-    let mut f = std::fs::File::open(path).map_err(|e| format!("open {path}: {e}"))?;
-    let mut n = 0;
-    loop {
-        if n == buf.len() {
-            return Err(format!(
-                "{path} is larger than the {}-byte probe buffer",
-                buf.len()
-            ));
+thread_local! {
+    /// This thread's `/proc/self/status`, opened at its first reading.
+    static STATUS: OnceCell<Result<File, String>> = const { OnceCell::new() };
+    /// This thread's `/proc/self/io`, opened at its first reading.
+    static IO: OnceCell<Result<File, String>> = const { OnceCell::new() };
+}
+
+/// Reads the whole of `path` into `buf` with `pread` from offset 0, on
+/// this thread's kept descriptor `cell` (module documentation, Kept
+/// descriptors); returns the text read.
+fn pread_into<'b>(
+    cell: &'static std::thread::LocalKey<OnceCell<Result<File, String>>>,
+    path: &str,
+    buf: &'b mut [u8],
+) -> Result<&'b str, String> {
+    let n = cell.with(|c| {
+        let f = c
+            .get_or_init(|| File::open(path).map_err(|e| format!("open {path}: {e}")))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let mut n = 0;
+        loop {
+            if n == buf.len() {
+                return Err(format!(
+                    "{path} is larger than the {}-byte probe buffer",
+                    buf.len()
+                ));
+            }
+            let want = buf.len() - n;
+            let k = f
+                .read_at(&mut buf[n..], n as u64)
+                .map_err(|e| format!("read {path}: {e}"))?;
+            n += k;
+            // A sequence file returns the whole text it generated, up to
+            // the buffer: a short read is its end, which saves the read
+            // that would return 0 (the unit test compares with a read to
+            // the end of a fresh descriptor).
+            if k < want {
+                return Ok(n);
+            }
         }
-        let k = f
-            .read(&mut buf[n..])
-            .map_err(|e| format!("read {path}: {e}"))?;
-        if k == 0 {
-            break;
-        }
-        n += k;
-    }
+    })?;
     std::str::from_utf8(&buf[..n]).map_err(|e| format!("{path}: {e}"))
 }
 
@@ -89,7 +125,7 @@ pub fn parse_status(text: &str) -> Result<Memory, String> {
 /// The file cannot be read or parsed.
 pub fn memory() -> Result<Memory, String> {
     let mut buf = [0u8; 8192];
-    parse_status(read_into("/proc/self/status", &mut buf)?)
+    parse_status(pread_into(&STATUS, "/proc/self/status", &mut buf)?)
 }
 
 /// Peak resident set size per interval (rmp #115, #217): the kernel keeps
@@ -275,7 +311,7 @@ pub fn parse_io(text: &str) -> Result<Io, String> {
 /// The file cannot be read or parsed.
 pub fn io() -> Result<Io, String> {
     let mut buf = [0u8; 1024];
-    parse_io(read_into("/proc/self/io", &mut buf)?)
+    parse_io(pread_into(&IO, "/proc/self/io", &mut buf)?)
 }
 
 /// The CPU of one thread, in clock ticks (`/proc/self/task/<tid>/stat`

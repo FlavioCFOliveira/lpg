@@ -1272,6 +1272,9 @@ impl Pool {
             let h = std::thread::Builder::new()
                 .name(format!("digest-{i}"))
                 .spawn(move || {
+                    // The digest is framework work (rmp #287): its
+                    // allocations are counted aside.
+                    let _fw = crate::probes::alloc::framework();
                     let mut h = Hasher::default();
                     loop {
                         let next = brx.lock().unwrap_or_else(PoisonError::into_inner).recv();
@@ -1493,7 +1496,12 @@ pub fn graph_digest_of_jsonl_with(file: &Path, workers: usize) -> Result<GraphDi
 // registered by [`ExportSink::register`], the file the export creates is
 // a [`JsonlDigest`] fed by its writes, nothing is written to any file
 // system, and the location itself need not exist. Every other path goes
-// to the wrapped storage unchanged.
+// to the wrapped storage unchanged. A location registered by
+// [`ExportSink::register_discarding`] takes the export's bytes and keeps
+// none (rmp #287): the `GraphDigest` task measures lpg's export into it,
+// then digests a second export after its window. The digest's work, on
+// lpg's writing thread and on the digest workers, allocates in the
+// framework's account ([`crate::probes::alloc::framework`]).
 // ---------------------------------------------------------------------
 
 /// One registered location and its stream.
@@ -1502,6 +1510,8 @@ struct Sink {
     /// The file name the export is asked to write.
     name: String,
     workers: usize,
+    /// Whether the export's bytes are discarded instead of digested.
+    discard: bool,
     /// The stream, once the export created its file; `None` before.
     state: Mutex<SinkState>,
 }
@@ -1511,7 +1521,8 @@ enum SinkState {
     #[default]
     Waiting,
     Open {
-        digest: Box<JsonlDigest>,
+        /// The stream; `None` in a discarding location.
+        digest: Option<Box<JsonlDigest>>,
         /// Bytes fed so far: the next write's offset.
         len: u64,
     },
@@ -1553,10 +1564,23 @@ impl ExportSink {
     /// every available thread.
     #[must_use]
     pub fn register(dir: &Path, name: &str) -> ExportSink {
+        ExportSink::register_as(dir, name, false)
+    }
+
+    /// Registers `dir` as [`ExportSink::register`] does, for an export
+    /// whose bytes are counted and discarded ([`ExportSink::discarded`]):
+    /// no digest, no file (rmp #287).
+    #[must_use]
+    pub fn register_discarding(dir: &Path, name: &str) -> ExportSink {
+        ExportSink::register_as(dir, name, true)
+    }
+
+    fn register_as(dir: &Path, name: &str, discard: bool) -> ExportSink {
         let sink = Arc::new(Sink {
             dir: dir.to_path_buf(),
             name: name.to_owned(),
             workers: available_workers(),
+            discard,
             state: Mutex::new(SinkState::Waiting),
         });
         SINKS
@@ -1583,9 +1607,37 @@ impl ExportSink {
             SinkState::Taken,
         );
         match state {
-            SinkState::Open { digest, .. } => digest.finish(),
+            SinkState::Open {
+                digest: Some(d), ..
+            } => d.finish(),
+            SinkState::Open { digest: None, .. } => Err(format!(
+                "the location {} discards its export: it has no digest",
+                self.sink.dir.display()
+            )),
             SinkState::Waiting | SinkState::Taken => Err(format!(
                 "no export reached the digest of {}: the database's storage is not a SinkStorage",
+                self.sink.dir.display()
+            )),
+        }
+    }
+
+    /// The bytes the export wrote into a location of
+    /// [`ExportSink::register_discarding`].
+    ///
+    /// # Errors
+    ///
+    /// No export wrote into the location (its database's storage is not a
+    /// [`SinkStorage`]).
+    pub fn discarded(self) -> Result<u64, String> {
+        match &*self
+            .sink
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            SinkState::Open { len, .. } => Ok(*len),
+            SinkState::Waiting | SinkState::Taken => Err(format!(
+                "no export reached {}: the database's storage is not a SinkStorage",
                 self.sink.dir.display()
             )),
         }
@@ -1636,12 +1688,14 @@ impl Storage for SinkStorage {
         let Some(sink) = sink_of(path.parent()) else {
             return self.inner.create(path);
         };
+        let _fw = crate::probes::alloc::framework();
         let mut st = sink.state.lock().unwrap_or_else(PoisonError::into_inner);
         if !matches!(*st, SinkState::Waiting) {
             return Err(unsupported("a second file"));
         }
         *st = SinkState::Open {
-            digest: Box::new(JsonlDigest::new(&sink.dir.join(&sink.name), sink.workers)),
+            digest: (!sink.discard)
+                .then(|| Box::new(JsonlDigest::new(&sink.dir.join(&sink.name), sink.workers))),
             len: 0,
         };
         drop(st);
@@ -1713,6 +1767,9 @@ impl StorageFile for SinkFile {
     }
 
     fn write_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()> {
+        // Called on lpg's writing thread; the digest's work is the
+        // framework's (rmp #287).
+        let _fw = crate::probes::alloc::framework();
         let mut st = self
             .sink
             .state
@@ -1720,7 +1777,9 @@ impl StorageFile for SinkFile {
             .unwrap_or_else(PoisonError::into_inner);
         match &mut *st {
             SinkState::Open { digest, len } if *len == offset => {
-                digest.feed(buf);
+                if let Some(d) = digest {
+                    d.feed(buf);
+                }
                 *len += buf.len() as u64;
                 Ok(())
             }

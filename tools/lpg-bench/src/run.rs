@@ -60,6 +60,22 @@ impl RunOptions {
     }
 }
 
+/// A report kept for the results file (rmp #289).
+#[derive(Debug, Clone)]
+pub enum ReportEntry {
+    /// A line built as JSON (the cache, attribution and micro reports).
+    Json(serde_json::Value),
+    /// A report task's rows and the round it ran in, written straight
+    /// from the statistics in the compact form
+    /// ([`crate::results`], Compact report lines).
+    Rows {
+        /// The computed report.
+        report: crate::report::Report,
+        /// The round at the report task.
+        round: usize,
+    },
+}
+
 /// The run context.
 pub struct PerfRunData {
     config: RwLock<Config>,
@@ -76,7 +92,7 @@ pub struct PerfRunData {
     probes: Probes,
     calibration: Calibration,
     environment: Environment,
-    reports: Mutex<Vec<serde_json::Value>>,
+    reports: Mutex<Vec<ReportEntry>>,
     checks: Mutex<BTreeMap<String, String>>,
     quiet: bool,
     /// Framework threads running (parallel clones and background tasks).
@@ -400,21 +416,42 @@ impl PerfRunData {
         &self.environment
     }
 
-    /// Keeps a report's rows for the results file.
+    /// Keeps a report line built as JSON for the results file.
     pub fn push_report(&self, report: serde_json::Value) {
         self.reports
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(report);
+            .push(ReportEntry::Json(report));
     }
 
-    /// The reports produced so far.
+    /// Keeps a report task's rows for the results file, which writes them
+    /// straight from the statistics (rmp #289).
+    pub fn push_report_rows(&self, report: crate::report::Report, round: usize) {
+        self.reports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(ReportEntry::Rows { report, round });
+    }
+
+    /// The reports produced so far, as JSON in the full form.
     #[must_use]
     pub fn reports(&self) -> Vec<serde_json::Value> {
         self.reports
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .iter()
+            .map(|e| match e {
+                ReportEntry::Json(v) => v.clone(),
+                ReportEntry::Rows { report, round } => crate::report::json_at(report, *round),
+            })
+            .collect()
+    }
+
+    /// Takes the reports produced so far, for the results file: written
+    /// once, without a copy (rmp #289, #283 FINDING 2560 E2).
+    #[must_use]
+    pub fn take_reports(&self) -> Vec<ReportEntry> {
+        std::mem::take(&mut *self.reports.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Records the result check `key` = `value` ([`crate::task::TaskCtx::check`]).

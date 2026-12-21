@@ -14,7 +14,7 @@
 //! | `GqlWrite(gql=<statement>)`, `GqlWrite(category=C[, file=F])` | one GQL write statement, written inline (everything after `gql=`, which comes last) or category `C` of the task file `F` (default `tasks.file`), auto-commit | elements written: the sum of lpg's summary counters (nodes and edges created and deleted, properties set, labels added and removed) |
 //! | `SetLabel(label=L[, key=id])`, `RemoveLabel(label=L[, key=id])` | `SET n:L`, `REMOVE n:L` (GD02) | labels added or removed |
 //! | `DeleteElements([detach=true][, key=id])` | `[DETACH \| NODETACH] DELETE` of the nodes, or `DELETE` of the edges, of the next batch (GD04) | nodes + edges deleted |
-//! | `GraphDigest` | the sprint 9 graph digest, recorded as a result check | 1 |
+//! | `GraphDigest` | lpg's JSON Lines export of the graph into a sink that discards its bytes (measured); the sprint 9 graph digest of a second export after the window, recorded as a result check (rmp #287) | 1 |
 //!
 //! **Parallel path.** lpg's importer connects an edge only to nodes of
 //! its own request (FR-IMP-005), so edges cannot be split across import
@@ -51,12 +51,16 @@
 //! `id`, the synthetic source's key).
 //!
 //! **Digest.** After `BulkImport` and `TxImport`, and in `GraphDigest`,
-//! the graph is exported in JSON Lines into the inputs directory, its
-//! sprint 9 digest computed ([`crate::digest`]) and recorded as the result
-//! check `graph digest after loading <graph.source>` (or `… at line L
-//! round R` for `GraphDigest`), so that every load of one source, and both
-//! competitors, must give the same graph. The export after a load runs in
-//! the unmeasured `tear_down`.
+//! the graph is exported in JSON Lines into the digest sink, its sprint 9
+//! digest computed as lpg writes it ([`crate::digest`]) and recorded as
+//! the result check `graph digest after loading <graph.source>` (or `… at
+//! line L round R` for `GraphDigest`), so that every load of one source,
+//! and both competitors, must give the same graph. The export after a load
+//! runs in the unmeasured `tear_down`. `GraphDigest` measures lpg's export
+//! alone, into a sink that discards its bytes, and digests a second export
+//! in its unmeasured `tear_down` (rmp #287): the digest's parsing and
+//! hashing ran inside the window before, about 35 % of the row's CPU (rmp
+//! #283 FINDING N5).
 //!
 //! **Inputs.** CSV files the importer reads (the synthetic source written
 //! out, the parts of `TxImport`) and the export of the digest go to
@@ -75,7 +79,7 @@ use rand::rngs::ChaCha8Rng;
 
 use super::{GRAPH, OWNER, concurrency_abort, database, fatal, lease, lpg_err, split_params};
 use crate::digest::GraphDigest;
-use crate::feeds::element_maker::{Batch, EdgeRec, ElementMaker, NodeRec};
+use crate::feeds::element_maker::{EdgeRec, ElementMaker, NodeRec};
 use crate::feeds::graph_source::TableKind;
 use crate::run::PerfRunData;
 use crate::task::{CheckItem, PerfTask, Registry, TaskCtx, TaskError, TaskSpec, no_params};
@@ -346,25 +350,43 @@ fn request_in(
 /// No open database (fatal), the export's error, or an export the digest
 /// cannot read (fatal: the check cannot be made).
 pub fn graph_digest(run: &PerfRunData) -> Result<GraphDigest, TaskError> {
-    let db = database(run)?;
     // rmp #268: the export is digested as lpg writes it, through the
     // database's `SinkStorage`; the location is never created.
     let dir = inputs_dir(run)?.join(unique("digest", ""));
     let sink = crate::digest::ExportSink::register(&dir, "graph.jsonl");
-    let r = run.block_on(async {
+    export_graph(run, &dir)?;
+    sink.finish().map_err(fatal)
+}
+
+/// lpg's JSON Lines export of the run's graph into a location whose bytes
+/// are discarded (rmp #287): no file, no digest. Returns the bytes lpg
+/// wrote.
+///
+/// # Errors
+///
+/// No open database (fatal), or the export's error.
+pub fn export_discarding(run: &PerfRunData) -> Result<u64, TaskError> {
+    let dir = inputs_dir(run)?.join(unique("export", ""));
+    let sink = crate::digest::ExportSink::register_discarding(&dir, "graph.jsonl");
+    export_graph(run, &dir)?;
+    sink.discarded().map_err(fatal)
+}
+
+/// Exports the run's graph in JSON Lines to `graph.jsonl` in `dir`.
+fn export_graph(run: &PerfRunData, dir: &Path) -> Result<(), TaskError> {
+    let db = database(run)?;
+    run.block_on(async {
         let s = db.session(OWNER, None, None).await?;
         s.export(
             lpg::ExportScope::Graph(GRAPH.to_owned()),
             lpg::Format::JsonLines,
-            &dir,
+            dir,
             &["graph.jsonl"],
         )
         .await
-    });
-    match r {
-        Ok(_) => sink.finish().map_err(fatal),
-        Err(e) => Err(lpg_err("export the graph for its digest", &e)),
-    }
+    })
+    .map(|_| ())
+    .map_err(|e| lpg_err("export the graph for its digest", &e))
 }
 
 /// Records the digest after a load of `source` as a result check.
@@ -1063,7 +1085,10 @@ impl Write {
 #[derive(Clone)]
 struct BatchWrite {
     what: Write,
-    batch: Option<Batch>,
+    /// The statements of each transaction of the run, built in `setup`
+    /// (rmp #286), dropped in `tear_down`: both outside the measured
+    /// window.
+    prepared: Option<Vec<Vec<(String, Parameters)>>>,
     labels: Option<BTreeMap<String, Option<String>>>,
     tx_size: usize,
 }
@@ -1123,6 +1148,23 @@ fn match_statements(
         .collect())
 }
 
+/// Transactions' statements the write tasks built: in all, and while the
+/// building thread counted as measured code (inside a task's logic). The
+/// second must stay 0 (rmp #286): [`statement_builds`].
+static BUILDS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// How many transactions' statements the write tasks (`AddNodes`,
+/// `AddEdges`, `UpdateProps`, `SetLabel`, `RemoveLabel`, `Delete`) built
+/// since the process started, and how many of them inside measured code
+/// (rmp #286: always 0, since `setup` builds them).
+#[must_use]
+pub fn statement_builds() -> (u64, u64) {
+    (
+        BUILDS[0].load(Ordering::Relaxed),
+        BUILDS[1].load(Ordering::Relaxed),
+    )
+}
+
 impl BatchWrite {
     /// The statements of one transaction's share of the batch.
     fn statements(
@@ -1131,6 +1173,11 @@ impl BatchWrite {
         edges: &[EdgeRec],
         base: u64,
     ) -> Result<Vec<(String, Parameters)>, TaskError> {
+        // Relaxed: independent event counts, read after the run.
+        BUILDS[0].fetch_add(1, Ordering::Relaxed);
+        if crate::probes::alloc::measuring() {
+            BUILDS[1].fetch_add(1, Ordering::Relaxed);
+        }
         let labels = self
             .labels
             .as_ref()
@@ -1176,6 +1223,11 @@ impl BatchWrite {
 }
 
 impl PerfTask for BatchWrite {
+    /// Draws the run's batch and builds every transaction's statements
+    /// and parameters (rmp #286): framework work, outside the measured
+    /// window, as Lucene's `AddDocTask` makes its document in `setup`
+    /// and times only `IndexWriter.addDocument` (lucene/benchmark
+    /// `byTask/tasks/AddDocTask.java`, Apache-2.0).
     fn setup(&mut self, ctx: &mut TaskCtx<'_>) -> Result<(), TaskError> {
         if self.labels.is_none() {
             self.labels = Some(space_labels(ctx.run)?);
@@ -1196,15 +1248,6 @@ impl PerfTask for BatchWrite {
             },
             None => maker.next_batch()?,
         };
-        self.batch = Some(b);
-        Ok(())
-    }
-
-    fn do_logic(&mut self, ctx: &mut TaskCtx<'_>) -> Result<u64, TaskError> {
-        let b = self
-            .batch
-            .take()
-            .ok_or_else(|| fatal("setup did not run"))?;
         // The values of `UpdateProps`: the static seed, the property and
         // the round (module documentation).
         let base = match &self.what {
@@ -1214,22 +1257,31 @@ impl PerfTask for BatchWrite {
             ),
             _ => 0,
         };
+        let step = self.tx_size.max(1);
+        let mut prepared =
+            Vec::with_capacity(b.nodes.len().div_ceil(step) + b.edges.len().div_ceil(step));
+        for chunk in b.nodes.chunks(step) {
+            prepared.push(self.statements(chunk, &[], base)?);
+        }
+        for chunk in b.edges.chunks(step) {
+            prepared.push(self.statements(&[], chunk, base)?);
+        }
+        self.prepared = Some(prepared);
+        Ok(())
+    }
+
+    fn do_logic(&mut self, ctx: &mut TaskCtx<'_>) -> Result<u64, TaskError> {
+        let prepared = self
+            .prepared
+            .as_ref()
+            .ok_or_else(|| fatal("setup did not run"))?;
         let l = lease(ctx.run)?;
         let mut rng = ctx.run.stream(&format!("write/{}", ctx.thread));
         let mut total = lpg::Counters::default();
         let mut retries = 0u64;
-        let step = self.tx_size.max(1);
         let r: Result<(), TaskError> = (|| {
-            for chunk in b.nodes.chunks(step) {
-                let stmts = self.statements(chunk, &[], base)?;
-                let (c, n) = retrying(&mut rng, || in_transaction(ctx.run, l.session(), &stmts))
-                    .map_err(|e| lpg_err("write", &e))?;
-                add_counters(&mut total, &c);
-                retries += n;
-            }
-            for chunk in b.edges.chunks(step) {
-                let stmts = self.statements(&[], chunk, base)?;
-                let (c, n) = retrying(&mut rng, || in_transaction(ctx.run, l.session(), &stmts))
+            for stmts in prepared {
+                let (c, n) = retrying(&mut rng, || in_transaction(ctx.run, l.session(), stmts))
                     .map_err(|e| lpg_err("write", &e))?;
                 add_counters(&mut total, &c);
                 retries += n;
@@ -1251,10 +1303,16 @@ impl PerfTask for BatchWrite {
         })
     }
 
+    /// Drops the run's statements outside the measured window (rmp #286).
+    fn tear_down(&mut self, _ctx: &mut TaskCtx<'_>) -> Result<(), TaskError> {
+        self.prepared = None;
+        Ok(())
+    }
+
     fn clone_task(&self) -> Box<dyn PerfTask> {
         Box::new(BatchWrite {
             what: self.what.clone(),
-            batch: None,
+            prepared: None,
             labels: None,
             tx_size: 0,
         })
@@ -1446,17 +1504,28 @@ struct DigestTask {
 }
 
 impl PerfTask for DigestTask {
+    /// lpg's export of the graph alone (rmp #287): into a location that
+    /// discards its bytes, so the window holds neither file I/O nor the
+    /// digest's parsing and hashing.
     fn do_logic(&mut self, ctx: &mut TaskCtx<'_>) -> Result<u64, TaskError> {
+        let bytes = export_discarding(ctx.run)?;
+        #[allow(clippy::cast_precision_loss)]
+        crate::ext::record(ctx, "export_bytes", bytes as f64);
+        Ok(1)
+    }
+
+    /// The digest, from a second export after the window: framework work,
+    /// counted in the enclosing sequence's `fwk[ms]` (rmp #272, #287).
+    /// Nothing writes between the two exports on this thread; a
+    /// concurrent writer would change the digest of either export.
+    fn tear_down(&mut self, ctx: &mut TaskCtx<'_>) -> Result<(), TaskError> {
         let d = graph_digest(ctx.run)?;
-        let text = d.text();
-        crate::ext::record_text(ctx, "digest", &text);
         let key = format!(
             "graph digest at line {} round {}",
             self.line,
             ctx.run.config().round()
         );
-        ctx.check(&key, &text)?;
-        Ok(1)
+        ctx.check(&key, &d.text())
     }
 
     fn clone_task(&self) -> Box<dyn PerfTask> {
@@ -1522,7 +1591,7 @@ pub fn register(r: &mut Registry) {
     let write = |what: Write| -> Box<dyn PerfTask> {
         Box::new(BatchWrite {
             what,
-            batch: None,
+            prepared: None,
             labels: None,
             tx_size: 0,
         })

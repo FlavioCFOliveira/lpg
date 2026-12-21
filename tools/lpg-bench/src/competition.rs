@@ -99,7 +99,7 @@ pub enum Metric {
     KneeCap,
     /// Cores used, CPU / elapsed (rmp #193).
     CoresUsed,
-    /// Off-CPU share, 1 − CPU / Σ(elapsed × threads) (rmp #193).
+    /// Off-CPU share, 1 − CPU / thread time (rmp #193, #285).
     OffCpuShare,
     /// Instructions per cycle (rmp #193).
     Ipc,
@@ -1249,7 +1249,7 @@ pub struct ProbeFloor {
     /// Median process CPU an empty interval shows, µs.
     pub residual_cpu_us: Measure<i64>,
     /// The measured framework work per run outside its window: median
-    /// elapsed ns, median thread CPU µs, runs (rmp #272).
+    /// elapsed ns, median thread CPU ns, runs (rmp #272, #284).
     pub framework: Measure<(u64, u64, u64)>,
 }
 
@@ -1270,7 +1270,11 @@ impl ProbeFloor {
                 .ok_or_else(|| missing("residual.cpu_us")),
             framework: match (
                 fw["elapsed_ns"]["p50"].as_u64(),
-                fw["cpu_us"]["p50"].as_u64(),
+                // rmp #284: `cpu_ns`; a file written before it holds
+                // `cpu_us` (getrusage(RUSAGE_THREAD), in µs).
+                fw["cpu_ns"]["p50"]
+                    .as_u64()
+                    .or_else(|| fw["cpu_us"]["p50"].as_u64().map(|us| us * 1000)),
                 fw["runs"].as_u64(),
             ) {
                 (Some(e), Some(c), Some(n)) => Ok((e, c, n)),
@@ -1876,7 +1880,7 @@ fn probe_line(c: &Competitor) -> String {
     format!(
         "{}: probe overhead inside each run (calibration medians, range over {} processes): \
          empty interval {} ns, residual CPU {} µs; framework between runs (measured, rmp #272): \
-         median {} ns elapsed, {} µs thread CPU per run; not tested: times shorter than 100 \
+         median {} ns elapsed, {} ns thread CPU per run; not tested: times shorter than 100 \
          empty intervals and CPU below 100 × the residual (rmp #276)",
         c.name,
         c.probes.len(),

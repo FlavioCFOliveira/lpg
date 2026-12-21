@@ -285,8 +285,9 @@ pub fn hw_cell(v: &crate::probes::hw::HwValue) -> Measure<String> {
 /// The metric columns of `name` (rmp #274), by the kind lpg emitted it
 /// as: a counter's increase `[Δ]`; a gauge's value at the end `[end]`; a
 /// histogram's sample count `[samples]` and its p50 and p99 (HdrHistogram
-/// buckets at 3 significant digits; the exact value when there is one
-/// sample); one column unavailable with [`METRIC_NEVER_EMITTED`] for a
+/// buckets at 3 significant digits; the exact value when the delta
+/// determines it, `HistDelta::exact_value`, rmp #288); one column
+/// unavailable with [`METRIC_NEVER_EMITTED`] for a
 /// name lpg never emitted.
 fn metric_columns(name: &str, kind: Option<MetricKind>) -> Vec<Col> {
     fn get<'a>(s: &'a TaskStats, name: &str) -> Result<Option<&'a MetricDelta>, String> {
@@ -323,19 +324,20 @@ fn metric_columns(name: &str, kind: Option<MetricKind>) -> Vec<Col> {
             }),
         }],
         Some(MetricKind::Histogram) => {
-            let hist = |s: &TaskStats,
-                        n: &str|
-             -> Result<Option<crate::probes::metrics::HistDelta>, String> {
+            fn hist<'a>(
+                s: &'a TaskStats,
+                n: &str,
+            ) -> Result<Option<&'a crate::probes::metrics::HistDelta>, String> {
                 match get(s, n)? {
-                    Some(MetricDelta::Histogram(h)) => Ok(Some(h.clone())),
+                    Some(MetricDelta::Histogram(h)) => Ok(Some(h)),
                     None => Ok(None),
                     Some(_) => Err(format!("{n} is not a histogram in these runs")),
                 }
-            };
+            }
             let q = move |quantile: f64, n: String| -> Cell {
+                // rmp #288: the exact value when the delta determines it.
                 Box::new(move |s| match hist(s, &n)? {
-                    Some(h) if h.count == 1 => Ok(h.sum.to_string()),
-                    Some(h) if h.count > 1 => Ok(h.value_at_quantile(quantile).to_string()),
+                    Some(h) if h.count > 0 => Ok(h.quantile(quantile).to_string()),
                     _ => Err("lpg recorded no sample of this histogram in these runs".to_owned()),
                 })
             };
@@ -554,7 +556,7 @@ fn columns(
                 s.resources
                     .framework
                     .clone()
-                    .map(|f| format!("{:.3}", (f.cpu.user_us + f.cpu.sys_us) as f64 / 1e3))
+                    .map(|f| format!("{:.3}", f.cpu_ns as f64 / 1e6))
             }),
         },
         // rmp #270: the bytes lpg read and wrote through its `Storage`,
@@ -932,13 +934,26 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
          every live block of the process; n/a below the allocator's counting resolution, 4 KiB \
          x the stripes that counted in the window, rmp #277); avgRSSStart[KiB] and avgHWMUp[KiB] = the \
          same for the resident set (VmRSS, VmHWM); fwk[ms] and fwkCPU[ms] = the framework's \
-         sections inside the window, summed over threads (rmp #272); st.read_bytes[B] and \
+         sections inside the window, summed over threads (rmp #272; fwkCPU from \
+         CLOCK_THREAD_CPUTIME_ID, exact, rmp #284); user[ms] + sys[ms] = the process's \
+         scheduler runtime (getrusage, exact for the calling thread; another running thread \
+         counts up to its last scheduler tick, at most 1 tick each), split between user and sys \
+         in proportion to tick samples (the split is sampled, the sum is not; rmp #284); \
+         st.read_bytes[B] and \
          st.write_bytes[B] = bytes lpg read and wrote through its Storage, all file kinds \
          (counting Storage, exact; rmp #270); metric[Δ] = a counter's increase, metric[end] = \
          a gauge's value at the end of the last run, metric[samples], [p50], [p99] = a \
          histogram's samples and percentiles (HdrHistogram, 3 significant digits; the exact \
-         value for one sample; rmp #274); none is subtracted from another\n",
+         value for one sample, or for samples of one bucket whose sum is the count times the \
+         bucket's lowest or highest value; rmp #274, #288); none is subtracted from another\n",
     );
+    if r.rows.iter().any(|row| row.name.starts_with("GraphDigest")) {
+        out.push_str(
+            "GraphDigest: lpg's JSON Lines export of the graph into a sink that discards its \
+             bytes (no file I/O, no digest in the window); the digest is made from a second \
+             export after the window, framework work in the enclosing fwk[ms] (rmp #287)\n",
+        );
+    }
     out.push_str(
         "durability: lpg has no mode that turns fsync off, so no durability setting exists\n",
     );
@@ -990,9 +1005,17 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
     out
 }
 
-/// The report as JSON for the results file.
+/// The report as JSON in the full form, with the run's round now.
 #[must_use]
 pub fn json(r: &Report, run: &PerfRunData) -> serde_json::Value {
+    json_at(r, run.config().round())
+}
+
+/// The report as JSON in the full form, at `round`: the value
+/// `crate::results::read_expanded` reads back from its compact line in the
+/// results file (rmp #289).
+#[must_use]
+pub fn json_at(r: &Report, round: usize) -> serde_json::Value {
     let rows: Vec<serde_json::Value> = r
         .rows
         .iter()
@@ -1025,7 +1048,7 @@ pub fn json(r: &Report, run: &PerfRunData) -> serde_json::Value {
         "type": "report",
         "task": r.kind.command(),
         "prefix": r.prefix,
-        "round": run.config().round(),
+        "round": round,
         "reported": r.reported,
         "out_of": r.out_of,
         "rows": rows,
@@ -1049,7 +1072,7 @@ impl PerfTask for ReportTask {
         recs.finish().map_err(TaskError::Fatal)?;
         let text = render(&r, ctx.run);
         ctx.run.log(&text);
-        ctx.run.push_report(json(&r, ctx.run));
+        ctx.run.push_report_rows(r, ctx.run.config().round());
         Ok(0)
     }
 

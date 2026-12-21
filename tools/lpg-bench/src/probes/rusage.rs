@@ -1,6 +1,24 @@
 //! `getrusage(RUSAGE_SELF)`: the process's user and system CPU, faults and
 //! context switches (TS-30 Benchmark framework, Measurement model;
 //! DECISION 1571 on rmp #113: the CPU of a task is the whole process's).
+//!
+//! **Resolution** (rmp #284). The sum `user + sys` is the scheduler's
+//! runtime of every thread of the process (`sum_exec_runtime`, ns, printed
+//! in µs): `thread_group_cputime` first adds the calling thread's runtime
+//! pending since its last tick or context switch, then
+//! `thread_group_cputime_adjusted` scales the tick-sampled user and system
+//! times to that runtime (`kernel/sched/cputime.c`, Linux v7.0;
+//! `CONFIG_VIRT_CPU_ACCOUNTING_NATIVE` off, as on x86-64). So the sum is
+//! exact for the calling thread, and the same figure
+//! `CLOCK_PROCESS_CPUTIME_ID` gives (`kernel/time/posix-cpu-timers.c`
+//! `cpu_clock_sample_group` calls the same `thread_group_cputime`). Two
+//! limits remain, stated in the report: the **split** between user and
+//! system is apportioned from tick samples (1 ms at `CONFIG_HZ=1000`), not
+//! measured per switch; and another thread of the process that is running
+//! on another CPU at a reading counts up to its last tick or switch, at
+//! most one tick per running thread (the kernel's comment in
+//! `thread_group_cputime`: updating their runtime "can affect syscall
+//! performance").
 
 use nix::sys::resource::{UsageWho, getrusage};
 
@@ -53,17 +71,6 @@ impl Rusage {
 /// The system call's error.
 pub fn read() -> Result<Rusage, String> {
     of(UsageWho::RUSAGE_SELF)
-}
-
-/// Reads `getrusage(RUSAGE_THREAD)`: the calling thread's own CPU, faults
-/// and context switches (`getrusage(2)`, Linux 2.6.26), for the framework
-/// sections of the executor (rmp #272).
-///
-/// # Errors
-///
-/// The system call's error.
-pub fn read_thread() -> Result<Rusage, String> {
-    of(UsageWho::RUSAGE_THREAD)
 }
 
 fn of(who: UsageWho) -> Result<Rusage, String> {

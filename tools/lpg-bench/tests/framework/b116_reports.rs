@@ -298,7 +298,7 @@ fn results_file_round_trip() {
     let header = serde_json::json!({"type": "run", "alg_text": ALG});
     let end = serde_json::json!({"type": "end", "outcome": "completed"});
     let path = lpg_bench::results::write(dir.path(), b.run_data(), &header, &end).unwrap();
-    let lines = lpg_bench::results::read(&path).unwrap();
+    let lines = lpg_bench::results::read_expanded(&path).unwrap();
     assert_eq!(lines.first().unwrap()["type"], "run");
     assert_eq!(lines.last().unwrap()["type"], "end");
     let stats: Vec<&Value> = lines.iter().filter(|l| l["type"] == "task_stat").collect();

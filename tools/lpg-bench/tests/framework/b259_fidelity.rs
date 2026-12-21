@@ -453,7 +453,7 @@ fn competitor(name: &str, cpu_us: f64, elapsed_ns: u64) -> Competitor {
     let header =
         json!({ "calibration": { "empty_interval_ns": 50, "residual": { "cpu_us": 15 } } });
     let end = json!({ "framework_between_runs": { "runs": 100,
-        "elapsed_ns": { "p50": 250_000 }, "cpu_us": { "p50": 237 } } });
+        "elapsed_ns": { "p50": 250_000 }, "cpu_ns": { "p50": 237_400 } } });
     Competitor {
         name: name.into(),
         spec: ".".into(),
@@ -522,7 +522,7 @@ fn compare_guards_figures_made_of_probe_residue() {
         text.contains(
             "baseline: probe overhead inside each run (calibration medians, range over 3 \
              processes): empty interval 50 ns, residual CPU 15 µs; framework between runs \
-             (measured, rmp #272): median 250000 ns elapsed, 237 µs thread CPU per run"
+             (measured, rmp #272): median 250000 ns elapsed, 237400 ns thread CPU per run"
         ),
         "{text}"
     );
