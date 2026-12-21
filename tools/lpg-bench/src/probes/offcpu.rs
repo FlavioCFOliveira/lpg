@@ -1,0 +1,553 @@
+//! The off-CPU time of the threads that ran in a window (rmp #308): the
+//! numerator of the off-CPU share, OFF / (CPU + OFF).
+//!
+//! **Why off-CPU time, not lifetimes.** No lifetime the framework can read
+//! bounds a thread's CPU: a new thread runs its start-up while the thread
+//! that created it is still returning from the spawn, and its exit after
+//! its last instruction and after its joiner has returned (measured: 4.5 µs
+//! and 7.8 µs a thread against a 9.7 µs spawn-to-join lifetime; under
+//! `perf record` the exit also tears down the inherited events after the
+//! kernel's `EXIT` record; rmp #308 FINDING). A thread's off-CPU time over
+//! a span is that span less its CPU clock over it, both readable exactly;
+//! the process's CPU plus every thread's off-CPU time is then the threads'
+//! lifetimes with their start-up and exit inside, and the share is in
+//! [0, 1] by construction.
+//!
+//! **The threads of a window.** Every thread that ran in it, lpg's
+//! included (rmp #308 FINDING: lpg's futures run on the tokio runtime's
+//! worker, 1 292 of 2 109 µs of CPU of a one-thread `AddNodes` block):
+//!
+//! * the window's own thread: its span between two clock reads next to the
+//!   window's edges, less its CPU over it;
+//! * the threads the framework did not start (lpg's, the tokio runtime's):
+//!   listed from `/proc/self/task` at both edges (the directory is kept
+//!   open and rewound), each one's CPU clock read; one whose clock advanced
+//!   ran, and counts the window's elapsed time less its CPU; one that
+//!   started or ended inside the window makes the figure unavailable, with
+//!   its thread id and name, since its span in the window is unknown;
+//! * the threads that report their own life ([`Life`]: the clones of
+//!   parallel blocks, background tasks' threads, the threads a task's own
+//!   code starts): each one adds, at its last instruction, its off-CPU time
+//!   since it became runnable to a process-wide sum, which both edges
+//!   read; its start is `CLOCK_MONOTONIC − its CPU clock − its run-queue
+//!   wait` at its first instruction ([`procfs::run_delay_ns`]), so the
+//!   wait between its creation and its first run is in.
+//!
+//! The framework threads' waits for one another are subtracted by the
+//! caller (rmp #285, [`super::FrameworkWork::waits_ns`]). A window shared
+//! with concurrent runs is not read: other runs' threads and waits are in
+//! it ([`SHARED`]). A thread that is none of the above and both starts and
+//! ends inside one window is seen by no edge; the thread-creation probe
+//! (`probe.spawns`) counts it, and the share is then unavailable (the
+//! attribution's check).
+
+use std::collections::BTreeSet;
+use std::sync::Mutex;
+use std::sync::PoisonError;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::{Measure, mono_ns, procfs, thread_cpu_ns, thread_cpu_ns_of};
+
+/// The name prefix of lpg-bench's own helper threads (calibration, digest
+/// workers): framework threads that run outside every window, never
+/// counted as lpg's. A helper joined just before a window opens can
+/// still be listed in `/proc/self/task` at its start edge and be gone at
+/// its end (measured: the allocation calibration's threads before the
+/// first window), which would read as a thread ending inside the window.
+pub const HELPER_PREFIX: &str = "lpgb-";
+
+/// Spawns a helper thread in `sc`, named with [`HELPER_PREFIX`].
+///
+/// # Panics
+///
+/// When the thread cannot be created, as [`std::thread::Scope::spawn`].
+pub fn spawn_helper<'scope, T, F>(
+    sc: &'scope std::thread::Scope<'scope, '_>,
+    f: F,
+) -> std::thread::ScopedJoinHandle<'scope, T>
+where
+    F: FnOnce() -> T + Send + 'scope,
+    T: Send + 'scope,
+{
+    std::thread::Builder::new()
+        .name(format!("{HELPER_PREFIX}helper"))
+        .spawn_scoped(sc, f)
+        .expect("failed to spawn thread")
+}
+
+/// Why a window shared with concurrent runs has no off-CPU time.
+pub const SHARED: &str = "the window is shared with concurrent runs, whose threads and waits are in \
+     it; the enclosing block's figure holds them";
+
+/// The framework's threads (never listed as lpg's): those registered
+/// ([`register_current`], [`Life::start`]) and those that ended since the
+/// last listing (a joined thread stays in `/proc/self/task` until the
+/// kernel releases it), with the kept `/proc/self/task` directory.
+struct Registry {
+    live: BTreeSet<i32>,
+    retired: BTreeSet<i32>,
+    /// The other listed threads, and whether each is a helper
+    /// ([`HELPER_PREFIX`], its name read once).
+    helpers: std::collections::BTreeMap<i32, bool>,
+    dir: Option<rustix::fs::Dir>,
+}
+
+static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
+    live: BTreeSet::new(),
+    retired: BTreeSet::new(),
+    helpers: std::collections::BTreeMap::new(),
+    dir: None,
+});
+
+/// The off-CPU time reported by threads that have ended ([`Life::end`]),
+/// their number, and those whose start could not be read. Relaxed: each
+/// is added by an ending thread before its join returns, and read by the
+/// joining side after it.
+static ENDED_OFF_NS: AtomicU64 = AtomicU64::new(0);
+static ENDED: AtomicU64 = AtomicU64::new(0);
+static UNREAD: AtomicU64 = AtomicU64::new(0);
+static UNREAD_REASON: Mutex<Option<String>> = Mutex::new(None);
+
+/// The thread-creation probe, when it is open (`probe.spawns`): the
+/// creation times of new threads.
+static FORKS: std::sync::OnceLock<std::sync::Arc<super::spawn::Spawns>> =
+    std::sync::OnceLock::new();
+
+/// Makes the thread-creation probe's creation times the start of each
+/// reporting thread's life ([`Life::start`]).
+pub fn set_forks(s: std::sync::Arc<super::spawn::Spawns>) {
+    let _ = FORKS.set(s);
+}
+
+fn gettid() -> i32 {
+    rustix::thread::gettid().as_raw_nonzero().get()
+}
+
+fn registry() -> std::sync::MutexGuard<'static, Registry> {
+    REGISTRY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Registers the calling thread as the framework's (the executor's main
+/// thread): never counted as lpg's thread.
+pub fn register_current() {
+    registry().live.insert(gettid());
+}
+
+/// The life of a thread that reports its own off-CPU time (module
+/// documentation): started at its first instruction, ended at its last.
+#[derive(Debug)]
+pub struct Life {
+    tid: i32,
+    /// When it became runnable (`CLOCK_MONOTONIC`, ns), or why unknown.
+    birth: Result<u64, String>,
+}
+
+impl Life {
+    /// Registers the calling thread and reads its start: its creation time
+    /// from the thread-creation probe when it is open (`probe.spawns`: the
+    /// kernel's `FORK` record, exact); else `CLOCK_MONOTONIC` less its CPU
+    /// so far less its run-queue wait so far. The thread has not blocked
+    /// before its first instruction (nothing in thread start-up waits),
+    /// so its time since it became runnable is that CPU and that wait,
+    /// when the kernel counts the wait: it does not for a thread placed
+    /// on an idle CPU (`run_delay` was 0 for 1 985 of 2 000 new threads
+    /// on 8 CPUs, against 7.2 µs median from `FORK` to the first run under
+    /// perf; rmp #308 FINDING), so without the probe that wait is not in
+    /// the off-CPU time.
+    #[must_use]
+    pub fn start() -> Life {
+        // Its reads are the framework's allocations (a task's own thread
+        // starts it inside measured code).
+        let _fw = super::alloc::framework();
+        let tid = gettid();
+        registry().live.insert(tid);
+        if let Some(t) = FORKS.get().and_then(|s| s.fork_time(tid)) {
+            return Life { tid, birth: Ok(t) };
+        }
+        let delay = procfs::run_delay_ns();
+        let t = mono_ns();
+        let c = thread_cpu_ns();
+        Life {
+            tid,
+            birth: delay.map(|d| t.saturating_sub(c).saturating_sub(d)),
+        }
+    }
+
+    /// Ends the life now ([`Drop`]): call it, or drop the value, at the
+    /// thread's last instruction.
+    pub fn end(self) {
+        drop(self);
+    }
+}
+
+impl Drop for Life {
+    /// Adds the thread's off-CPU time since its start (its span less its
+    /// CPU clock) to the process-wide sum, and retires it. At the thread's
+    /// last instruction: what follows (its return and exit) is on CPU, in
+    /// the process's CPU.
+    fn drop(&mut self) {
+        let _fw = super::alloc::framework();
+        let c = thread_cpu_ns();
+        let t = mono_ns();
+        match std::mem::replace(&mut self.birth, Ok(0)) {
+            Ok(b) => {
+                ENDED_OFF_NS.fetch_add(t.saturating_sub(b).saturating_sub(c), Ordering::Relaxed);
+            }
+            Err(e) => {
+                UNREAD.fetch_add(1, Ordering::Relaxed);
+                UNREAD_REASON
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_or_insert(e);
+            }
+        }
+        ENDED.fetch_add(1, Ordering::Relaxed);
+        let mut r = registry();
+        r.live.remove(&self.tid);
+        r.retired.insert(self.tid);
+    }
+}
+
+/// The readings of one window edge.
+#[derive(Debug, Clone, Default)]
+pub struct Edge {
+    /// The threads that are not the framework's and their CPU clocks, ns.
+    others: Vec<(i32, u64)>,
+    /// This thread's `CLOCK_MONOTONIC` and CPU clock, ns.
+    own_mono: u64,
+    own_cpu: u64,
+    /// [`ENDED_OFF_NS`], [`ENDED`], [`UNREAD`].
+    ended_off_ns: u64,
+    ended: u64,
+    unread: u64,
+}
+
+/// The off-CPU time of the threads that ran in a window, ns (module
+/// documentation). Summed over aggregated runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OffCpu {
+    /// The window's own thread.
+    pub own_ns: u64,
+    /// The threads the framework did not start that ran in the window.
+    pub others_ns: u64,
+    /// Their number.
+    pub others: u64,
+    /// Those of them that started inside the window (counted from their
+    /// creation, [`delta`]).
+    pub born: u64,
+    /// The threads that reported their life and ended inside the window.
+    pub ended_ns: u64,
+    /// Their number.
+    pub ended: u64,
+}
+
+impl OffCpu {
+    /// Adds `o`.
+    pub fn add(&mut self, o: &OffCpu) {
+        self.own_ns += o.own_ns;
+        self.others_ns += o.others_ns;
+        self.others += o.others;
+        self.born += o.born;
+        self.ended_ns += o.ended_ns;
+        self.ended += o.ended;
+    }
+
+    /// The off-CPU time of every thread, ns, before the framework's waits
+    /// are subtracted.
+    #[must_use]
+    pub fn total_ns(&self) -> u64 {
+        self.own_ns + self.others_ns + self.ended_ns
+    }
+}
+
+/// The threads of this process that are not the framework's, and their
+/// CPU clocks (a thread that ended between the listing and its read is
+/// left out); prunes the retired threads no longer listed.
+fn others() -> Result<Vec<(i32, u64)>, String> {
+    let own = gettid();
+    let mut r = registry();
+    if r.dir.is_none() {
+        let fd = rustix::fs::open(
+            "/proc/self/task",
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|e| format!("open /proc/self/task: {e}"))?;
+        r.dir = Some(rustix::fs::Dir::new(fd).map_err(|e| format!("read /proc/self/task: {e}"))?);
+    }
+    let Registry {
+        live,
+        retired,
+        helpers,
+        dir,
+    } = &mut *r;
+    let Some(dir) = dir.as_mut() else {
+        return Err("/proc/self/task is not open".to_owned());
+    };
+    dir.rewind();
+    let mut listed = Vec::with_capacity(live.len() + retired.len() + 16);
+    while let Some(e) = dir.read() {
+        let e = e.map_err(|e| format!("list /proc/self/task: {e}"))?;
+        if let Some(tid) = e
+            .file_name()
+            .to_str()
+            .ok()
+            .and_then(|n| n.parse::<i32>().ok())
+        {
+            listed.push(tid);
+        }
+    }
+    retired.retain(|t| listed.contains(t));
+    helpers.retain(|t, _| listed.contains(t));
+    let mut out = Vec::with_capacity(listed.len());
+    for tid in listed {
+        if tid == own || live.contains(&tid) || retired.contains(&tid) {
+            continue;
+        }
+        if *helpers
+            .entry(tid)
+            .or_insert_with(|| procfs::thread_name(tid).starts_with(HELPER_PREFIX))
+        {
+            continue;
+        }
+        if let Some(c) = thread_cpu_ns_of(tid) {
+            out.push((tid, c));
+        }
+    }
+    Ok(out)
+}
+
+/// The readings at a window's start: the other threads first, this
+/// thread's clocks last, next to the window.
+///
+/// # Errors
+///
+/// `/proc/self/task` is unreadable.
+pub fn read_start() -> Measure<Edge> {
+    let others = others()?;
+    let ended_off_ns = ENDED_OFF_NS.load(Ordering::Relaxed);
+    let ended = ENDED.load(Ordering::Relaxed);
+    let unread = UNREAD.load(Ordering::Relaxed);
+    let own_mono = mono_ns();
+    let own_cpu = thread_cpu_ns();
+    Ok(Edge {
+        others,
+        own_mono,
+        own_cpu,
+        ended_off_ns,
+        ended,
+        unread,
+    })
+}
+
+/// The readings at a window's end: this thread's clocks first, next to
+/// the window, then the other threads.
+///
+/// # Errors
+///
+/// `/proc/self/task` is unreadable.
+pub fn read_end() -> Measure<Edge> {
+    let own_cpu = thread_cpu_ns();
+    let own_mono = mono_ns();
+    let ended_off_ns = ENDED_OFF_NS.load(Ordering::Relaxed);
+    let ended = ENDED.load(Ordering::Relaxed);
+    let unread = UNREAD.load(Ordering::Relaxed);
+    let others = others()?;
+    Ok(Edge {
+        others,
+        own_mono,
+        own_cpu,
+        ended_off_ns,
+        ended,
+        unread,
+    })
+}
+
+/// The creation time of a thread that is not the framework's, when the
+/// thread-creation probe is open (`probe.spawns`).
+#[must_use]
+pub fn creation(tid: i32) -> Option<u64> {
+    FORKS.get().and_then(|s| s.creation(tid))
+}
+
+/// The off-CPU time of the window `t0`..`t1` (`CLOCK_MONOTONIC`, ns)
+/// between the readings `start` and `end` (module documentation);
+/// `name(tid)` names a thread for a reason and `born(tid)` gives a
+/// thread's creation time when known (the thread-creation probe): a
+/// thread that is not the framework's and started inside the window then
+/// counts from its creation, its CPU all inside. Pure but for `name` and
+/// `born`.
+///
+/// Each thread's off-CPU time is its span less its CPU over it; for the
+/// other threads the span is the window and their CPU is read just
+/// outside it, so a thread on CPU throughout reads a little more CPU than
+/// the window and counts 0, not less.
+///
+/// # Errors
+///
+/// A thread that is not the framework's started or ended inside the
+/// window, or a reporting thread's start was unreadable.
+pub fn delta(
+    start: &Edge,
+    end: &Edge,
+    (t0, t1): (u64, u64),
+    name: impl Fn(i32) -> String,
+    born: impl Fn(i32) -> Option<u64>,
+) -> Measure<OffCpu> {
+    let elapsed_ns = t1.saturating_sub(t0);
+    let unread = end.unread.wrapping_sub(start.unread);
+    if unread > 0 {
+        let why = UNREAD_REASON
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_default();
+        return Err(format!(
+            "the run-queue wait before the first run of {unread} framework threads is unknown \
+             ({why})"
+        ));
+    }
+    let mut out = OffCpu {
+        own_ns: (end.own_mono.saturating_sub(start.own_mono))
+            .saturating_sub(end.own_cpu.saturating_sub(start.own_cpu)),
+        ended_ns: end.ended_off_ns.wrapping_sub(start.ended_off_ns),
+        ended: end.ended.wrapping_sub(start.ended),
+        ..OffCpu::default()
+    };
+    for &(tid, c0) in &start.others {
+        match end.others.iter().find(|(t, _)| *t == tid) {
+            Some(&(_, c1)) => {
+                let ran = c1.saturating_sub(c0);
+                if ran > 0 {
+                    out.others += 1;
+                    out.others_ns += elapsed_ns.saturating_sub(ran);
+                }
+            }
+            None => {
+                return Err(format!(
+                    "thread {tid} (not the framework's) ended inside the window: its time in \
+                     the window is unknown"
+                ));
+            }
+        }
+    }
+    for &(tid, c1) in &end.others {
+        if start.others.iter().any(|(s, _)| *s == tid) {
+            continue;
+        }
+        let Some(b) = born(tid) else {
+            return Err(format!(
+                "thread {tid} ({}, not the framework's) started inside the window: its time in \
+                 the window is unknown without its creation time (probe.spawns)",
+                name(tid)
+            ));
+        };
+        out.others += 1;
+        out.born += 1;
+        out.others_ns += t1.saturating_sub(b.max(t0)).saturating_sub(c1);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn edge(others: &[(i32, u64)], mono: u64, cpu: u64, ended: (u64, u64)) -> Edge {
+        Edge {
+            others: others.to_vec(),
+            own_mono: mono,
+            own_cpu: cpu,
+            ended_off_ns: ended.0,
+            ended: ended.1,
+            unread: 0,
+        }
+    }
+
+    /// The rule on fixed readings: the own thread's span less its CPU; an
+    /// other thread that ran counts the window less its CPU, one that did
+    /// not run counts nothing, one on CPU throughout counts 0; the reported
+    /// lives in between; a thread that starts or ends inside is unknown.
+    #[test]
+    fn off_cpu_rule() {
+        let n = |_| "x".to_owned();
+        let none = |_| None;
+        let a = edge(&[(10, 100), (11, 500), (12, 0)], 1_000, 50, (7, 2));
+        let z = edge(&[(10, 400), (11, 500), (12, 1_200)], 2_100, 350, (907, 5));
+        let d = delta(&a, &z, (5_000, 6_000), n, none).unwrap();
+        assert_eq!(
+            d,
+            OffCpu {
+                own_ns: 1_100 - 300,
+                others_ns: 1_000 - 300,
+                others: 2,
+                born: 0,
+                ended_ns: 900,
+                ended: 3,
+            }
+        );
+        assert_eq!(d.total_ns(), 800 + 700 + 900);
+        let gone = edge(&[(10, 400)], 2_100, 350, (7, 2));
+        assert!(
+            delta(&a, &gone, (5_000, 6_000), n, none)
+                .unwrap_err()
+                .contains("thread 11")
+        );
+        let new = edge(&[(10, 1), (11, 1), (12, 1), (13, 1)], 2_100, 350, (7, 2));
+        assert!(
+            delta(&a, &new, (5_000, 6_000), n, none)
+                .unwrap_err()
+                .contains("thread 13 (x")
+        );
+        // With its creation time, a new thread counts from it: 600 ns in
+        // the window less its 1 ns of CPU (thread 12 ran: 1 000 − 1).
+        let d = delta(&a, &new, (5_000, 6_000), n, |t| (t == 13).then_some(5_400)).unwrap();
+        assert_eq!((d.others, d.born, d.others_ns), (2, 1, 999 + 599));
+        let mut u = z.clone();
+        u.unread = 1;
+        assert!(
+            delta(&a, &u, (5_000, 6_000), n, none)
+                .unwrap_err()
+                .contains("run-queue")
+        );
+    }
+
+    /// A thread that sleeps 20 ms in a window is counted as off CPU for
+    /// about that long; one that did not run is not counted; a reporting
+    /// thread's off-CPU time is read by the window it ends in.
+    #[test]
+    fn live_threads_are_read() {
+        register_current();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s2 = std::sync::Arc::clone(&stop);
+        let idle = std::thread::spawn(move || {
+            while !s2.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let a = read_start().unwrap();
+        let t0 = mono_ns();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let l = Life::start();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                l.end();
+            });
+        });
+        let t1 = mono_ns();
+        let z = read_end().unwrap();
+        let d = delta(&a, &z, (t0, t1), procfs_name, |_| None).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        idle.join().unwrap();
+        assert_eq!(d.ended, 1, "{d:?}");
+        assert!(d.ended_ns >= 20_000_000, "{d:?}");
+        assert!(d.own_ns >= 19_000_000, "{d:?}");
+    }
+
+    fn procfs_name(tid: i32) -> String {
+        procfs::thread_name(tid)
+    }
+}

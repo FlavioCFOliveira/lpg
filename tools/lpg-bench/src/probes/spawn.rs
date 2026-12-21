@@ -26,17 +26,31 @@
 //! figure is unavailable with that number. `clone3` calls that create
 //! threads are what `strace -f -e trace=clone3` counts.
 //!
+//! **Creation times** (rmp #308). The events read `CLOCK_MONOTONIC`
+//! (`use_clockid`), so a `FORK` record's `time` is the new thread's
+//! creation on the clock of the elapsed times. Each one is kept until the
+//! thread asks for it ([`Spawns::fork_time`]: a framework thread's start
+//! of life for its off-CPU time, [`super::offcpu`]) or `FORKS_KEPT` (4 096)
+//! newer ones are kept; not dropped at the thread's `EXIT` record, since a
+//! thread that has ended can still be listed in `/proc/self/task` at a
+//! window's end ([`Spawns::creation`]).
+//!
 //! Record layouts: `include/uapi/linux/perf_event.h` (`PERF_RECORD_LOST` =
 //! 2, `PERF_RECORD_FORK` = 7, the `FORK` body `{ u32 pid, ppid; u32 tid,
 //! ptid; u64 time; }`, the `LOST` body `{ u64 id; u64 lost; }`).
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use perf_event::events::Software;
-use perf_event::{Builder, Sampler};
+use perf_event::{Builder, Clock, Sampler};
 
 const PERF_RECORD_LOST: u32 = 2;
 const PERF_RECORD_FORK: u32 = 7;
+
+/// Creation times kept at most (threads that never ask for theirs): beyond
+/// it the oldest are dropped.
+const FORKS_KEPT: usize = 4096;
 
 /// Bytes of each CPU's ring buffer: room for about 2 000 thread creations
 /// and their exits (32 bytes per record) per CPU between two probe reads;
@@ -61,9 +75,11 @@ pub struct SpawnCount {
     pub full: u64,
 }
 
-/// The open events (one per CPU) and their counts.
+/// The open events (one per CPU), their counts, and the creation times
+/// of the threads that have not asked for theirs (tid → `CLOCK_MONOTONIC`
+/// ns).
 pub struct Spawns {
-    inner: Mutex<(Vec<Sampler>, SpawnCount)>,
+    inner: Mutex<(Vec<Sampler>, SpawnCount, BTreeMap<u32, u64>)>,
 }
 
 /// The first `N` bytes of a record body that may wrap around the ring.
@@ -81,15 +97,27 @@ fn head<const N: usize>(parts: &[&[u8]]) -> Option<[u8; N]> {
     None
 }
 
-/// Adds the meaning of one record to `c` (type, body).
-fn count(c: &mut SpawnCount, ty: u32, body: &[&[u8]]) {
+/// Adds the meaning of one record to `c` and `forks` (type, body).
+fn count(c: &mut SpawnCount, forks: &mut BTreeMap<u32, u64>, ty: u32, body: &[&[u8]]) {
+    let task = |body: &[&[u8]]| {
+        head::<24>(body).map(|b| {
+            let u = |i: usize| u32::from_ne_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+            let mut t = [0u8; 8];
+            t.copy_from_slice(&b[16..24]);
+            (u(0), u(4), u(8), u64::from_ne_bytes(t))
+        })
+    };
     match ty {
         PERF_RECORD_FORK => {
-            if let Some(b) = head::<8>(body) {
-                let pid = u32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
-                let ppid = u32::from_ne_bytes([b[4], b[5], b[6], b[7]]);
-                if pid == ppid {
-                    c.threads += 1;
+            if let Some((pid, ppid, tid, time)) = task(body)
+                && pid == ppid
+            {
+                c.threads += 1;
+                forks.insert(tid, time);
+                if forks.len() > FORKS_KEPT
+                    && let Some((&old, _)) = forks.iter().min_by_key(|(_, t)| **t)
+                {
+                    forks.remove(&old);
                 }
             }
         }
@@ -128,6 +156,7 @@ impl Spawns {
                 .inherit(true)
                 .inherit_thread(true)
                 .task(true)
+                .clockid(Clock::MONOTONIC)
                 .enabled(true)
                 .build()
                 .and_then(|c| c.sampled(BUFFER))
@@ -141,7 +170,7 @@ impl Spawns {
             v.push(s);
         }
         Ok(Spawns {
-            inner: Mutex::new((v, SpawnCount::default())),
+            inner: Mutex::new((v, SpawnCount::default(), BTreeMap::new())),
         })
     }
 
@@ -152,18 +181,46 @@ impl Spawns {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (samplers, c) = &mut *g;
+        Self::drain(&mut g);
+        g.1
+    }
+
+    fn drain(g: &mut (Vec<Sampler>, SpawnCount, BTreeMap<u32, u64>)) {
+        let (samplers, c, forks) = g;
         for s in samplers.iter_mut() {
             let mut bytes = 0;
             while let Some(r) = s.next_record() {
                 bytes += r.len() + 8;
-                count(c, r.ty(), r.data());
+                count(c, forks, r.ty(), r.data());
             }
             if bytes + 2 * RECORD > BUFFER {
                 c.full += 1;
             }
         }
-        *c
+    }
+
+    /// The creation time of the thread `tid` (`CLOCK_MONOTONIC`, ns: its
+    /// `FORK` record), kept for a later read; `None` as
+    /// [`Spawns::fork_time`].
+    pub fn creation(&self, tid: i32) -> Option<u64> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::drain(&mut g);
+        g.2.get(&u32::try_from(tid).ok()?).copied()
+    }
+
+    /// The creation time of the thread `tid` (`CLOCK_MONOTONIC`, ns: its
+    /// `FORK` record), once: the records are drained first. `None` when
+    /// the record is not there (dropped, or the thread is not new).
+    pub fn fork_time(&self, tid: i32) -> Option<u64> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::drain(&mut g);
+        g.2.remove(&u32::try_from(tid).ok()?)
     }
 }
 
@@ -201,6 +258,7 @@ mod tests {
     #[test]
     fn records_are_parsed() {
         let mut c = SpawnCount::default();
+        let mut f = BTreeMap::new();
         let fork = |pid: u32, ppid: u32| {
             let mut v = Vec::new();
             for x in [pid, ppid, pid + 1, ppid + 1] {
@@ -210,13 +268,13 @@ mod tests {
             v
         };
         let t = fork(100, 100);
-        count(&mut c, PERF_RECORD_FORK, &[&t]);
-        count(&mut c, PERF_RECORD_FORK, &[&t[..3], &t[3..]]);
-        count(&mut c, PERF_RECORD_FORK, &[&fork(200, 100)]);
+        count(&mut c, &mut f, PERF_RECORD_FORK, &[&t]);
+        count(&mut c, &mut f, PERF_RECORD_FORK, &[&t[..3], &t[3..]]);
+        count(&mut c, &mut f, PERF_RECORD_FORK, &[&fork(200, 100)]);
         let mut lost = 1u64.to_ne_bytes().to_vec();
         lost.extend_from_slice(&5u64.to_ne_bytes());
-        count(&mut c, PERF_RECORD_LOST, &[&lost[..9], &lost[9..]]);
-        count(&mut c, 4, &[&t]);
+        count(&mut c, &mut f, PERF_RECORD_LOST, &[&lost[..9], &lost[9..]]);
+        count(&mut c, &mut f, 5, &[&t]);
         assert_eq!(
             c,
             SpawnCount {
@@ -225,6 +283,10 @@ mod tests {
                 full: 0,
             }
         );
+        // Each thread's creation time is kept (`time` 7 of thread
+        // `pid + 1`).
+        assert_eq!(f.get(&101), Some(&7));
+        assert_eq!(f.len(), 1, "{f:?}");
         assert!(delta(SpawnCount::default(), c).is_err());
         let full = SpawnCount {
             threads: 2,

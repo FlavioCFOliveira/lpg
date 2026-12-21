@@ -41,6 +41,7 @@ use crate::ext::{Extras, Residency, RunExtras};
 use crate::probes::alloc::AllocDelta;
 use crate::probes::hw::{HwDelta, HwValue};
 use crate::probes::metrics::{HistDelta, MetricDelta};
+use crate::probes::offcpu::OffCpu;
 use crate::probes::procfs::{Io, Memory};
 use crate::probes::rusage::Rusage;
 use crate::probes::storage::{KindCounts, StorageCounts};
@@ -549,6 +550,7 @@ fn enc_resources(w: &mut W, x: &Resources) {
         threads,
         spawns,
         framework,
+        off_cpu,
         overlap,
     } = x;
     w.measure(cpu, enc_rusage);
@@ -699,7 +701,6 @@ fn enc_resources(w: &mut W, x: &Resources) {
             concurrent_sections,
             clock_edges,
             clock_edge_cal_ns,
-            threads_ns,
             waits_ns,
             thread_exits,
             thread_exit_cal_ns,
@@ -711,10 +712,25 @@ fn enc_resources(w: &mut W, x: &Resources) {
         w.u64(*concurrent_sections);
         w.u64(*clock_edges);
         w.u64(*clock_edge_cal_ns);
-        w.u64(*threads_ns);
         w.u64(*waits_ns);
         w.u64(*thread_exits);
         w.u64(*thread_exit_cal_ns);
+    });
+    w.measure(off_cpu, |w, o| {
+        let OffCpu {
+            own_ns,
+            others_ns,
+            others,
+            born,
+            ended_ns,
+            ended,
+        } = o;
+        w.u64(*own_ns);
+        w.u64(*others_ns);
+        w.u64(*others);
+        w.u64(*born);
+        w.u64(*ended_ns);
+        w.u64(*ended);
     });
     w.bool(*overlap);
 }
@@ -852,10 +868,19 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
             concurrent_sections: r.u64()?,
             clock_edges: r.u64()?,
             clock_edge_cal_ns: r.u64()?,
-            threads_ns: r.u64()?,
             waits_ns: r.u64()?,
             thread_exits: r.u64()?,
             thread_exit_cal_ns: r.u64()?,
+        })
+    })?;
+    let off_cpu = r.measure(|r| {
+        Ok(OffCpu {
+            own_ns: r.u64()?,
+            others_ns: r.u64()?,
+            others: r.u64()?,
+            born: r.u64()?,
+            ended_ns: r.u64()?,
+            ended: r.u64()?,
         })
     })?;
     let overlap = r.bool()?;
@@ -871,6 +896,7 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
         threads,
         spawns,
         framework,
+        off_cpu,
         overlap,
     })
 }
@@ -1042,10 +1068,17 @@ mod tests {
                     concurrent_sections: 7,
                     clock_edges: 8,
                     clock_edge_cal_ns: 9,
-                    threads_ns: 10,
                     waits_ns: 11,
                     thread_exits: 12,
                     thread_exit_cal_ns: 13,
+                }),
+                off_cpu: Ok(OffCpu {
+                    own_ns: 14,
+                    others_ns: 15,
+                    others: 16,
+                    born: 19,
+                    ended_ns: 17,
+                    ended: 18,
                 }),
                 overlap: true,
             },

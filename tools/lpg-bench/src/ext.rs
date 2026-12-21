@@ -47,6 +47,14 @@ pub const PROFILED: &str = "LPG_BENCH_PROFILED";
 /// million the markers stay below 32 MiB.
 pub const MARKER_BASE: usize = 23_456_789;
 
+/// The sizes of the markers that enclose a section in which every
+/// thread's allocations count as the framework's
+/// ([`crate::probes::alloc::framework_all`]; rmp #309): the two sizes just
+/// below the run markers'.
+pub const MARKER_ASIDE_START: usize = MARKER_BASE - 2;
+/// See [`MARKER_ASIDE_START`].
+pub const MARKER_ASIDE_END: usize = MARKER_BASE - 1;
+
 /// Figures a task recorded during one run.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Extras {
@@ -431,8 +439,10 @@ pub struct Hook {
     pub(crate) markers: Option<(usize, usize)>,
 }
 
-fn heap_profiled() -> bool {
-    std::env::var(PROFILED).is_ok_and(|v| v == "Heap")
+/// Whether this process runs under the heap profiler (read once).
+pub(crate) fn heap_profiled() -> bool {
+    static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::env::var(PROFILED).is_ok_and(|v| v == "Heap"))
 }
 
 fn residency_on(run: &PerfRunData) -> bool {

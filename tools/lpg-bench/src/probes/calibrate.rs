@@ -220,7 +220,7 @@ fn edge_ns(width: u64) -> u64 {
     let per: Vec<(Vec<u64>, Vec<u64>)> = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..n)
             .map(|_| {
-                sc.spawn(|| {
+                super::offcpu::spawn_helper(sc, || {
                     let mut buf = vec![0u8; EDGE_EVICT_BYTES];
                     let mut pairs = Vec::with_capacity(EDGE_SAMPLES);
                     let mut empty = Vec::with_capacity(EDGE_SAMPLES);
@@ -285,7 +285,7 @@ fn exit_ns(width: u64) -> u64 {
         let ok = std::thread::scope(|sc| {
             let hs: Vec<_> = (0..n)
                 .map(|_| {
-                    sc.spawn(|| {
+                    super::offcpu::spawn_helper(sc, || {
                         while !go.load(Ordering::Acquire) {
                             std::hint::spin_loop();
                         }

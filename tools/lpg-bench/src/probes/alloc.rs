@@ -110,6 +110,10 @@ pub struct AllScope {
 
 impl Drop for AllScope {
     fn drop(&mut self) {
+        // rmp #309: the end of the outermost scope, for the heap profile.
+        if !self.prev && crate::ext::heap_profiled() {
+            marker(crate::ext::MARKER_ASIDE_END);
+        }
         mod_alloc::set_aside_all(self.prev);
     }
 }
@@ -119,10 +123,19 @@ impl Drop for AllScope {
 /// thread that runs while no measured code can run on another thread
 /// opens it, and it closes it before a measured window opens, so the
 /// scopes nest in time and every window counts with it off.
+///
+/// In a heap-profiled run the outermost scope is enclosed by two markers
+/// ([`crate::ext::MARKER_ASIDE_START`], [`crate::ext::MARKER_ASIDE_END`];
+/// rmp #309), so that the allocation-site attribution counts every
+/// thread's allocations between them as the framework's, as the counter
+/// does: heaptrack's stacks of lpg's threads hold no frame that tells
+/// them apart.
 pub fn framework_all() -> AllScope {
-    AllScope {
-        prev: mod_alloc::set_aside_all(true),
+    let prev = mod_alloc::set_aside_all(true);
+    if !prev && crate::ext::heap_profiled() {
+        marker(crate::ext::MARKER_ASIDE_START);
     }
+    AllScope { prev }
 }
 
 /// Whether the calling thread counts its allocations as the measured
@@ -336,7 +349,7 @@ pub fn pair_ns(threads: usize, pairs: u64, samples: usize, counted: bool) -> f64
         let per: Vec<Vec<u64>> = std::thread::scope(|sc| {
             let hs: Vec<_> = (0..threads)
                 .map(|_| {
-                    sc.spawn(|| {
+                    super::offcpu::spawn_helper(sc, || {
                         let mut out = Vec::with_capacity(samples);
                         for _ in 0..samples {
                             start.wait();

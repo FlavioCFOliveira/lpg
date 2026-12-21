@@ -9,7 +9,7 @@
 //! | Figure | Formula |
 //! |---|---|
 //! | Cores used | process CPU (user + system, `getrusage`) / elapsed |
-//! | Off-CPU share | 1 − CPU / thread time; *thread time* the summed lifetimes of the framework threads of each run: the run's elapsed time on its own thread plus, for each framework thread it started (at any depth: the clones of parallel sequences, background tasks), the span from that thread's first run start to its last run end; each thread's time leaves out the time it waited for the clones of its own parallel blocks (framework orchestration), so a parallel sequence counts its clones only (rmp #285); lpg's own threads add CPU, so it can fall below 0, printed as computed |
+//! | Off-CPU share | OFF / (CPU + OFF), CPU the process's; *OFF* the off-CPU time of every thread that ran in each run's window (its time in the window less its CPU): the run's own thread, lpg's threads (the tokio runtime's included) whose CPU advanced, and each framework thread the run started and ended (the clones of parallel blocks, background tasks' threads, at any depth) from when it became runnable to its last instruction; less the time framework threads waited for one another (rmp #285). CPU + OFF is the threads' summed lifetimes, so the share is in [0, 1]. A run shared with concurrent runs, or with a thread that is not the framework's starting or ending inside it, has none (rmp #308, [`crate::probes::offcpu`]) |
 //! | Per record | ns, instructions, cycles, cache misses, branch misses, bytes allocated, allocations, `read_bytes`, `Storage` operations, each / records |
 //! | IPC | instructions / cycles |
 //! | Speedup S(*p*) | T(1) / T(*p*), T the mean elapsed per run in the rounds of `concurrency` = *p* |
@@ -44,46 +44,73 @@ pub fn cores_used(cpu_us: i64, elapsed_ns: u64) -> Option<f64> {
     (elapsed_ns > 0).then(|| cpu_us as f64 * 1e3 / elapsed_ns as f64)
 }
 
-/// Off-CPU share: 1 − CPU / thread time, unclamped. Pure.
+/// Off-CPU share: OFF / (CPU + OFF), `off_ns` the threads' off-CPU time
+/// less the framework's waits (rmp #308), unclamped; `None` when CPU +
+/// OFF is not positive. Pure.
 #[must_use]
 #[allow(clippy::cast_precision_loss)]
-pub fn off_cpu_share(cpu_us: i64, thread_ns: u64) -> Option<f64> {
-    (thread_ns > 0).then(|| 1.0 - cpu_us as f64 * 1e3 / thread_ns as f64)
+pub fn off_cpu_share(cpu_us: i64, off_ns: i64) -> Option<f64> {
+    let total = cpu_us as f64 * 1e3 + off_ns as f64;
+    (total > 0.0).then(|| off_ns as f64 / total)
 }
 
-/// [`off_cpu_share`] when it is a share (rmp #308): in [0, 1]. A process
-/// CPU above the thread time of the framework's threads (each counted
-/// from its spawn to its join) is CPU of threads the framework did not
-/// start (lpg's own) running in parallel, or of threads still exiting
-/// after their join; no share of the framework threads' time describes
-/// it, so the figure is unavailable with that reason, never clamped.
-/// Pure.
+/// [`off_cpu_share`] when it is a share (rmp #308): in [0, 1]. Both
+/// terms are measured and non-negative by construction (a thread's
+/// off-CPU time is its span less its CPU over it, and each framework
+/// wait is a part of the waiting thread's off-CPU time); a negative OFF
+/// would mean readings that contradict one another, and is unavailable
+/// with that reason, never clamped. Pure.
 ///
 /// # Errors
 ///
-/// No thread time, or a CPU above it.
+/// No thread time, a negative CPU or a negative OFF.
 #[allow(clippy::cast_precision_loss)]
-pub fn off_cpu_checked(cpu_us: i64, thread_ns: u64) -> Result<f64, String> {
-    let off = off_cpu_share(cpu_us, thread_ns).ok_or("no thread time")?;
-    if off < 0.0 {
+pub fn off_cpu_checked(cpu_us: i64, off_ns: i64) -> Result<f64, String> {
+    if cpu_us < 0 || off_ns < 0 {
         return Err(format!(
-            "process CPU {cpu_us} µs exceeds the thread time {:.1} µs of the framework's threads \
-             (each from its spawn to its join, less their waits for one another): threads \
-             the framework did not start (lpg's) ran in parallel, or threads ran after their \
-             join while exiting",
-            thread_ns as f64 / 1e3
+            "inconsistent readings: CPU {cpu_us} µs, off-CPU time less the framework's waits \
+             {:.1} µs",
+            off_ns as f64 / 1e3
         ));
     }
-    Ok(off)
+    off_cpu_share(cpu_us, off_ns).ok_or_else(|| "no thread time".to_owned())
+}
+
+/// A run's off-CPU time less its framework waits, ns (rmp #308), or why
+/// it is unknown: its readings are unavailable, or the thread-creation
+/// probe counts more threads created in the window than reported their
+/// life or were counted from their creation (a thread that started and
+/// ended inside it, seen by neither edge). Pure.
+///
+/// # Errors
+///
+/// The reason the figure is unknown.
+#[allow(clippy::cast_possible_wrap)]
+pub fn run_off_ns(r: &crate::probes::Resources) -> Result<i64, String> {
+    let f = r.framework.as_ref().map_err(Clone::clone)?;
+    let o = r.off_cpu.as_ref().map_err(Clone::clone)?;
+    if let Ok(n) = r.spawns
+        && n > o.ended + o.born
+    {
+        return Err(format!(
+            "{} threads started and ended inside the window without reporting their off-CPU \
+             time (thread creations {n}; reported at their end {}; counted from their creation \
+             {})",
+            n - o.ended - o.born,
+            o.ended,
+            o.born
+        ));
+    }
+    Ok(o.total_ns() as i64 - f.waits_ns as i64)
 }
 
 /// The off-CPU share of a panel's runs with process CPU `cpu_us`
 /// ([`off_cpu_checked`]), or why it is unavailable.
 fn panel_off(p: &Panel, cpu_us: i64) -> Result<f64, String> {
-    if let Some(e) = &p.thread_unknown {
-        return Err(format!("thread time unknown: {e}"));
+    if let Some(e) = &p.off_unknown {
+        return Err(format!("off-CPU time unknown: {e}"));
     }
-    off_cpu_checked(cpu_us, p.thread_ns)
+    off_cpu_checked(cpu_us, p.off_ns)
 }
 
 /// Whether process CPU over an interval can be read as cores used: CPU
@@ -474,10 +501,9 @@ pub struct RunStructure {
 /// child thread path is looked up by its parent path, so the cost is
 /// O(*n* log *n*), not O(*n*²). Pure.
 ///
-/// A run's thread time is not derived from the shapes (rmp #308): the
+/// A run's off-CPU time is not derived from the shapes (rmp #308): the
 /// runs of a framework thread do not cover its start-up and exit, which
-/// its CPU holds; the executor measures each thread's lifetime instead
-/// ([`crate::probes::FrameworkWork::threads_ns`]).
+/// its CPU holds; the probes measure it ([`crate::probes::offcpu`]).
 #[must_use]
 pub fn structure(stats: &[RunShape]) -> Vec<RunStructure> {
     // Parent thread path → (start, end, child thread id), by start.
@@ -827,14 +853,13 @@ pub struct Panel {
     pub sequence: bool,
     /// The aggregate of its completed runs.
     pub stats: Option<TaskStats>,
-    /// Thread time, ns: Σ over its runs of the elapsed time plus the
-    /// lifetimes of the framework threads each run started and joined,
-    /// from its spawn to its join, less the time framework threads waited for
-    /// one another in it (rmp #285, #308).
-    pub thread_ns: u64,
-    /// Why the thread time of a run is unknown (its framework work is
-    /// unavailable), if so.
-    pub thread_unknown: Option<String>,
+    /// Off-CPU time, ns: Σ over its runs of the off-CPU time of the
+    /// threads that ran in the run's window, less the time framework
+    /// threads waited for one another in it (rmp #285, #308;
+    /// [`crate::probes::offcpu`]).
+    pub off_ns: i64,
+    /// Why the off-CPU time of a run is unknown, if so.
+    pub off_unknown: Option<String>,
     /// The extras of its runs, summed.
     pub extras: crate::ext::Extras,
     /// Runs whose extras were recorded.
@@ -936,8 +961,8 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
                     name: s.name.clone(),
                     sequence: false,
                     stats: None,
-                    thread_ns: 0,
-                    thread_unknown: None,
+                    off_ns: 0,
+                    off_unknown: None,
                     extras: crate::ext::Extras::default(),
                     extras_runs: 0,
                     failures: Vec::new(),
@@ -971,16 +996,13 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
             p.children_ns.1 += s.elapsed_ns;
             open.insert((s.thread.clone(), s.depth), (i, s.mono_end_ns));
         }
-        // rmp #308: the run's own thread for its elapsed time plus the
-        // lifetime of every framework thread started and joined in it
-        // (spawn return to join, so that their start-up and exit, which the
-        // CPU holds, are in it), less the time framework threads waited
-        // for one another (rmp #285: not lpg's); not elapsed × every
-        // thread it ever had (rmp #283 FINDING N4).
-        match &s.resources.framework {
-            Ok(f) => p.thread_ns += (s.elapsed_ns + f.threads_ns).saturating_sub(f.waits_ns),
+        // rmp #308: the off-CPU time of every thread that ran in the
+        // window, less the time framework threads waited for one another
+        // (rmp #285: not lpg's).
+        match run_off_ns(&s.resources) {
+            Ok(off) => p.off_ns += off,
             Err(e) => {
-                p.thread_unknown.get_or_insert_with(|| e.clone());
+                p.off_unknown.get_or_insert(e);
             }
         }
         match &mut p.stats {
@@ -1531,7 +1553,7 @@ pub fn dominant(p: &Panel) -> String {
             })
             .unwrap_or_else(|| "n/a".into());
         format!(
-            "off-CPU {:.0} % of the framework threads' time: {vcsw} voluntary context switches, \
+            "off-CPU {:.0} % of the threads' time: {vcsw} voluntary context switches, \
              read_bytes {rb} of rchar {rc}, cache {cache}",
             100.0 * off
         )
@@ -1545,10 +1567,7 @@ pub fn dominant(p: &Panel) -> String {
             .and_then(|h| crate::cache::ratio(h.values[3].count * 1000, h.values[1].count));
         // rmp #308: a share outside [0, 1] is never printed.
         let share = match &off {
-            Ok(off) => format!(
-                "{:.0} % of the framework threads' time",
-                100.0 * (1.0 - off)
-            ),
+            Ok(off) => format!("{:.0} % of the threads' time", 100.0 * (1.0 - off)),
             Err(e) => format!("(off-CPU share n/a: {e})"),
         };
         format!(
@@ -1576,13 +1595,15 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
         }
     };
     out.push_str(
-        "formulas: cores used = CPU / elapsed; off-CPU share = 1 − CPU / thread time, unclamped, \
-         thread time = Σ over runs of the elapsed time plus the lifetime (from the return of its \
-         spawn to the return of its join, its start-up and exit included) of each framework \
-         thread the run started and joined, less the time framework threads waited for one \
-         another (a parallel block's spawning thread for its clones, a clone for the others' \
-         end, joins, a paced block's sleeps between spawns; rmp #285, #308); a share outside \
-         [0, 1] is n/a with its reason; per record = figure / records; IPC = instructions / cycles; S(p) = T(1) / \
+        "formulas: cores used = CPU / elapsed; off-CPU share = OFF / (CPU + OFF), OFF = Σ over \
+         runs of the off-CPU time (time less CPU) of every thread that ran in the run's window: \
+         its own thread, lpg's threads whose CPU advanced (the window each), and each framework \
+         thread it started and ended (from when it became runnable to its last instruction), \
+         less the time framework threads waited for one another (a parallel block's spawning \
+         thread for its clones, a clone for the go and for the others' end, joins, a paced \
+         block's sleeps between spawns; rmp #285, #308); CPU + OFF is the threads' summed \
+         lifetimes, so the share is in [0, 1]; n/a for runs shared with concurrent runs and \
+         runs in which a thread that is not the framework's started or ended; per record = figure / records; IPC = instructions / cycles; S(p) = T(1) / \
          T(p); efficiency = S / p; Karp–Flatt e = (1/S − 1/p) / (1 − 1/p); growth = slope of ln \
          T against ln n (least squares, ± standard error). CPU is process-wide (DECISION 1571).\n",
     );

@@ -156,7 +156,8 @@ fn cpu_bound_versus_sleeping_and_lock_waiting() {
 fn pure_formulas() {
     use lpg_bench::attrib::{cores_used, fit_loglog, karp_flatt, off_cpu_share, speedup};
     assert_eq!(cores_used(500_000, 1_000_000_000), Some(0.5));
-    assert_eq!(off_cpu_share(250_000, 1_000_000_000), Some(0.75));
+    // rmp #308: OFF / (CPU + OFF), 250 ms of CPU and 750 ms off CPU.
+    assert_eq!(off_cpu_share(250_000, 750_000_000), Some(0.75));
     assert_eq!(speedup(8.0, 2.0), Some(4.0));
     // e = (1/S - 1/p) / (1 - 1/p): S = 4 on 8 → (0.25 - 0.125) / 0.875.
     assert!((karp_flatt(4.0, 8.0).unwrap() - 0.125 / 0.875).abs() < 1e-12);

@@ -1270,7 +1270,10 @@ impl Pool {
             let (brx, rtx, name) = (Arc::clone(&self.brx), self.rtx.clone(), self.name.clone());
             let i = self.handles.len();
             let h = std::thread::Builder::new()
-                .name(format!("digest-{i}"))
+                .name(format!(
+                    "{}digest-{i}",
+                    crate::probes::offcpu::HELPER_PREFIX
+                ))
                 .spawn(move || {
                     // The digest is framework work (rmp #287): its
                     // allocations are counted aside.

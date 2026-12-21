@@ -319,7 +319,11 @@ fn heap_markers_are_outside_every_counter() {
     let results = Scratch::results("h1-heap");
     let work = Scratch::ram("h1-heap");
     let alg = results.path().join("heap.alg");
-    std::fs::write(&alg, format!("{P}{{ \"S\" {{ Wait(0s) }} : 3 }}\n")).unwrap();
+    std::fs::write(
+        &alg,
+        format!("{P}{{ \"S\" {{ Wait(0s) }} : 3 }}\nRepSumByName\n"),
+    )
+    .unwrap();
     let out = run_bin(
         &alg,
         results.path(),
@@ -337,6 +341,59 @@ fn heap_markers_are_outside_every_counter() {
     if let Some(p) = a["peak_bytes"].as_u64() {
         assert!(p < 1 << 20, "peak {p}: {a}");
     }
+    // rmp #309: the report labels the figures as heaptrack's process's.
+    assert!(
+        out.contains("PROFILED RUN: every figure was measured under heaptrack")
+            && out.contains("not lpg's unprofiled peaks"),
+        "{out}"
+    );
+    let plain = lpg_bench::report::profiled_note(None);
+    assert!(plain.is_none());
+    let cpu = lpg_bench::report::profiled_note(Some("Cpu")).unwrap();
+    assert!(
+        cpu.contains("perf record") && !cpu.contains("heap peaks"),
+        "{cpu}"
+    );
+}
+
+/// rmp #309: an allocation between the markers of a section in which
+/// every thread counts aside (`framework_all`) is the framework's in the
+/// site totals, whatever its stack (an lpg thread's stack holds no frame
+/// of the framework), as the counting allocator counts it; outside such a
+/// section the same stack is the task's. The markers are placed only in a
+/// heap-profiled process. Before, `Scale`, `Seq` and `TxSize_4` totalled
+/// 1.263, 1.155 and 1.127 times the counter's allocations (rmp #309
+/// FINDING 2766), the excess equal to the counter's framework allocations
+/// the stacks did not tell apart.
+#[test]
+fn aside_sections_are_the_framework_s_in_the_site_totals() {
+    use lpg_bench::attrib::hot::attribute_heap;
+    use lpg_bench::ext::{MARKER_ASIDE_END, MARKER_ASIDE_START};
+    let base = 123_456_789usize;
+    assert_eq!(
+        (MARKER_ASIDE_START, MARKER_ASIDE_END),
+        (
+            lpg_bench::ext::MARKER_BASE - 2,
+            lpg_bench::ext::MARKER_BASE - 1
+        )
+    );
+    // Run 0's window; inside it an aside section holds one allocation of
+    // lpg's stack; the same stack allocates again after the section.
+    let text = format!(
+        "v 10100 2\ns 9 lpg-bench\ns 2f _ZN3lpg7storage4pool4Pool5fetch17h0123456789abcdefE\n\
+         i 1000 1 2\nt 1 0\n\
+         a {:x} 1\na {:x} 1\na {:x} 1\na 40 1\na {:x} 1\n\
+         + 0\n+ 1\n+ 3\n+ 2\n+ 3\n+ 4\n",
+        base,
+        base - 2,
+        base - 1,
+        base + 1
+    );
+    let names: std::collections::BTreeMap<u64, String> = [(0, "Task".to_owned())].into();
+    let out = attribute_heap(&text, &names, base).unwrap();
+    let t = &out["Task"];
+    assert_eq!(t.framework, (1, 0x40), "{t:?}");
+    assert_eq!((t.allocations, t.bytes), (1, 0x40), "{t:?}");
 }
 
 /// rmp #309: the framework frame rule and the separate framework total of
@@ -403,7 +460,7 @@ fn shares(b: &Benchmark) -> Vec<(String, Result<f64, String>)> {
             let c = s.resources.cpu.as_ref().ok()?;
             Some((
                 p.name.clone(),
-                lpg_bench::attrib::off_cpu_checked(c.user_us + c.sys_us, p.thread_ns),
+                lpg_bench::attrib::off_cpu_checked(c.user_us + c.sys_us, p.off_ns),
             ))
         })
         .collect()
@@ -411,13 +468,13 @@ fn shares(b: &Benchmark) -> Vec<(String, Result<f64, String>)> {
 
 /// rmp #308: on no-op parallel blocks of 1, 2 and 4 threads, nested
 /// blocks and a background task, with no database (no thread but the
-/// framework's), no off-CPU share outside [0, 1] is given: the thread
-/// time counts each framework thread from its spawn to its join, as the
-/// CPU does, and a CPU above it (a one-thread no-op block's clone start-up
-/// before its spawn returns, rmp #308 FINDING) is n/a with its reason.
-/// The blocks of several threads have a share. Before, the clones counted
-/// from their first run to their last, and the shares of such blocks were
-/// about -288 (rmp #306 FINDING 2727).
+/// framework's and the idle tokio runtime), every row has an off-CPU
+/// share, in [0, 1]: OFF / (CPU + OFF), CPU + OFF holding each thread's
+/// start-up and exit. The runs shared with concurrent runs have none, with
+/// the reason. Before, the clones counted from their spawn to their join,
+/// which their CPU exceeded (a one-thread block's share was n/a), and
+/// earlier from their first run to their last (shares about -288, rmp
+/// #306 FINDING 2727).
 #[test]
 fn off_cpu_share_of_framework_threads_is_a_share() {
     let text = format!(
@@ -425,23 +482,22 @@ fn off_cpu_share_of_framework_threads_is_a_share() {
          [ \"O\" [ \"I\" Count ] : 2 ] : 2\n{{ \"K\" {{ \"C\" Count }} : * : 20000/sec & Wait(0.001s) }} }} : 20\n"
     );
     let (b, _, _) = support::run(&text, 1);
-    let mut shares_of_blocks = 0;
+    let mut blocks = Vec::new();
     for (name, off) in shares(&b) {
         match off {
             Ok(off) => {
                 assert!((0.0..=1.0).contains(&off), "{name}: {off}");
-                if ["W2_2_Par", "W4_4_Par", "O_2_Par"].contains(&name.as_str()) {
-                    shares_of_blocks += 1;
-                }
+                blocks.push(name);
             }
-            Err(e) => assert!(e.contains("exceeds the thread time"), "{name}: {e}"),
+            Err(e) => assert!(e.contains("shared with concurrent runs"), "{name}: {e}"),
         }
     }
-    assert_eq!(
-        shares_of_blocks, 3,
-        "the blocks of several threads have a share"
-    );
-    // The text never prints a share outside [0, 1] nor the old wording.
+    for name in ["W1_Par", "W2_2_Par", "W4_4_Par", "O_2_Par", "K", "R_20"] {
+        assert!(
+            blocks.iter().any(|n| n == name),
+            "{name} has a share: {blocks:?}"
+        );
+    }
     let (t, _, _) = lpg_bench::attrib::section(b.run_data());
     assert!(!t.contains("above 100 %"), "{t}");
 }
@@ -456,51 +512,93 @@ fn spin_cpu(ns: u64) {
     }
 }
 
-/// rmp #308: a CPU above the framework threads' time (here eight threads
-/// the framework did not start each run 20 ms of CPU while the task runs
-/// 20 ms of its own: 180 ms of CPU, whatever the load, in a window that
-/// lasts less unless the nine threads share less than one CPU) gives no
-/// share: n/a with the reason, never a negative figure. The rule itself
-/// on fixed figures.
+/// rmp #308: a thread the framework did not start (as lpg's tokio worker
+/// and background threads) that runs in a window is counted: one that
+/// spins through a task's 20 ms sleep makes the window hold two threads,
+/// so CPU + OFF is twice the elapsed time (within 2 %), whatever the load;
+/// the sleeping thread's 20 ms are off CPU. The rule on fixed figures. A
+/// thread that is not the framework's and starts and ends inside a window
+/// is seen by neither edge: the thread-creation probe (`probe.spawns`)
+/// counts it and the share is n/a with the reason.
 #[test]
-fn cpu_beyond_the_framework_threads_gives_no_share() {
+fn threads_the_framework_did_not_start_are_counted() {
     use lpg_bench::attrib::off_cpu_checked;
-    assert_eq!(off_cpu_checked(250, 1_000_000), Ok(0.75));
-    assert_eq!(off_cpu_checked(1_000, 1_000_000), Ok(0.0));
+    assert_eq!(off_cpu_checked(250, 750_000), Ok(0.75));
+    assert_eq!(off_cpu_checked(1_000, 0), Ok(0.0));
+    assert!(off_cpu_checked(1_000, -1).is_err_and(|e| e.contains("inconsistent")));
+    assert!(off_cpu_checked(0, 0).is_err());
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let s2 = Arc::clone(&stop);
+    let spinner = std::thread::spawn(move || {
+        while !s2.load(std::sync::atomic::Ordering::Relaxed) {
+            spin_cpu(100_000);
+        }
+    });
+    let (b, _, _) = support::run(&format!("{P}{{ \"S\" Wait(0.02s) }}\n"), 1);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    spinner.join().unwrap();
+    let s = &stats_of(&b, "S")[0];
+    let o = s.resources.off_cpu.as_ref().unwrap();
+    assert_eq!(o.others, 1, "the spinning thread ran in the window: {o:?}");
+    assert!(o.own_ns >= 19_000_000, "{o:?}");
+    let cpu = s.resources.cpu.as_ref().unwrap();
+    let off = lpg_bench::attrib::run_off_ns(&s.resources).unwrap();
+    #[allow(clippy::cast_precision_loss)]
+    let lives = (cpu.user_us + cpu.sys_us) as f64 * 1e3 + off as f64;
+    #[allow(clippy::cast_precision_loss)]
+    let two = 2.0 * s.elapsed_ns as f64;
     assert!(
-        off_cpu_checked(1_001, 1_000_000).is_err_and(|e| e.contains("exceeds the thread time"))
+        (lives - two).abs() <= 0.02 * two,
+        "CPU + OFF {lives} ns against {two} ns"
     );
-    assert!(off_cpu_checked(1, 0).is_err());
+    // Threads started and ended inside the task, with the creation probe.
     let log = Arc::new(Log::default());
     let mut reg = support::registry(&log);
     support::add(&mut reg, &log, "Foreign", |_, _| {
         std::thread::scope(|s| {
-            for _ in 0..8 {
-                s.spawn(|| spin_cpu(20_000_000));
+            for _ in 0..2 {
+                s.spawn(|| spin_cpu(2_000_000));
             }
-            spin_cpu(20_000_000);
         });
         Ok(1)
     });
-    let mut b =
-        Benchmark::from_text(&format!("{P}Foreign\n"), &[], &reg, support::opts(1)).unwrap();
+    let mut b = Benchmark::from_text(
+        &format!("{P}probe.spawns=true\nForeign\n"),
+        &[],
+        &reg,
+        support::opts(1),
+    )
+    .unwrap();
     b.execute().unwrap();
-    let off = shares(&b)
-        .into_iter()
-        .find(|(n, _)| n == "Foreign")
-        .unwrap()
-        .1;
-    let e = off.expect_err("a share above the thread time");
-    assert!(e.contains("exceeds the thread time"), "{e}");
-    let (t, j, _) = lpg_bench::attrib::section(b.run_data());
-    assert!(t.contains("off-CPU share n/a (process CPU"), "{t}");
-    let task = j["tasks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|x| x["task"] == "Foreign")
-        .unwrap();
-    assert!(task["off_cpu_share"].is_null() && task["off_cpu_unavailable"].is_string());
+    let f = &stats_of(&b, "Foreign")[0];
+    match &f.resources.spawns {
+        Ok(n) => {
+            assert_eq!(*n, 2);
+            // A thread joined just before the window's end may still be
+            // listed at the end edge: it is then counted from its
+            // creation (the probe's time); else the share is n/a.
+            let o = f.resources.off_cpu.as_ref().unwrap();
+            let Err(e) = lpg_bench::attrib::run_off_ns(&f.resources) else {
+                assert_eq!(o.born, 2, "{o:?}");
+                return;
+            };
+            assert!(
+                e.contains(&format!("{} threads started and ended", 2 - o.born)),
+                "{e}"
+            );
+            let (t, j, _) = lpg_bench::attrib::section(b.run_data());
+            assert!(t.contains("off-CPU share n/a (off-CPU time unknown"), "{t}");
+            let task = j["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["task"] == "Foreign")
+                .unwrap();
+            assert!(task["off_cpu_share"].is_null() && task["off_cpu_unavailable"].is_string());
+        }
+        // Unprivileged perf events refused above paranoid level 2.
+        Err(e) => eprintln!("thread creations unavailable: {e}"),
+    }
 }
 
 /// The framework work of every run named `name`.

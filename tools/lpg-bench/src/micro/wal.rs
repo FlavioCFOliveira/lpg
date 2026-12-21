@@ -488,6 +488,8 @@ impl Bench for WalBench {
                         .enumerate()
                         .map(|(th, (&n, &seed))| {
                             s.spawn(move || {
+                                // rmp #308: the thread reports its off-CPU time when it ends.
+                                let _life = crate::probes::offcpu::Life::start();
                                 let mut rng = ChaCha8Rng::seed_from_u64(seed);
                                 for i in 0..n {
                                     let first = Self::random_first(&mut rng, keys, pages);

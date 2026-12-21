@@ -447,6 +447,48 @@ fn read_counted(path: &Path) -> std::io::Result<String> {
     String::from_utf8(v).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
+/// The calling thread's run-queue wait so far, ns: the second field of
+/// `/proc/thread-self/schedstat` (`run_delay`: time spent runnable and
+/// waiting for a CPU, Linux `Documentation/scheduler/sched-stats.rst`,
+/// "/proc/<pid>/schedstat"; kept with `CONFIG_SCHED_INFO`). At a new
+/// thread's first instruction it is the wait between its creation and its
+/// first run (rmp #308). The read is a probe read (module documentation).
+///
+/// # Errors
+///
+/// The file is unreadable or malformed.
+pub fn run_delay_ns() -> Result<u64, String> {
+    let text = read_counted(Path::new("/proc/thread-self/schedstat"))
+        .map_err(|e| format!("read /proc/thread-self/schedstat: {e}"))?;
+    parse_run_delay(&text)
+}
+
+/// The `run_delay` field of a `schedstat` line (`<runtime> <run_delay>
+/// <timeslices>`, ns). Pure.
+///
+/// # Errors
+///
+/// Fewer than two fields, or a field that is not a number.
+pub fn parse_run_delay(text: &str) -> Result<u64, String> {
+    text.split_whitespace()
+        .nth(1)
+        .ok_or_else(|| format!("schedstat {text:?}: no run_delay field"))?
+        .parse()
+        .map_err(|e| format!("schedstat {text:?}: run_delay: {e}"))
+}
+
+/// The name (`comm`) of the thread `tid` of this process, for a reason
+/// text; `?` when it is gone.
+#[must_use]
+pub fn thread_name(tid: i32) -> String {
+    read_counted(
+        &Path::new("/proc/self/task")
+            .join(tid.to_string())
+            .join("comm"),
+    )
+    .map_or_else(|_| "?".to_owned(), |s| s.trim_end().to_owned())
+}
+
 /// The CPU each thread name used between `before` and `after`, in ticks,
 /// summed over the threads of that name; threads created in between count
 /// from zero.

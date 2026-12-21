@@ -184,8 +184,7 @@ impl<'a> Line<'a> {
             // rmp #311, #312: thread exits in no section, calibrated.
             w.field("thread_exit_cal_ns", &f.thread_exit_cal_ns);
             w.field("thread_exits", &f.thread_exits);
-            // rmp #308: framework threads' lifetimes and blocked waits.
-            w.field("threads_ns", &f.threads_ns);
+            // rmp #308: framework threads' blocked waits for one another.
             w.field("waits_ns", &f.waits_ns);
             w.close();
         });
@@ -247,6 +246,17 @@ impl<'a> Line<'a> {
                     }
                 });
             }
+        });
+        // rmp #308: the off-CPU time of the threads that ran in the window.
+        self.measure("off_cpu", &r.off_cpu, |w, o| {
+            w.open();
+            w.field("born", &o.born);
+            w.field("ended", &o.ended);
+            w.field("ended_ns", &o.ended_ns);
+            w.field("others", &o.others);
+            w.field("others_ns", &o.others_ns);
+            w.field("own_ns", &o.own_ns);
+            w.close();
         });
         // rmp #271: an aggregate of shared runs sums no process-wide
         // figure; its metrics and thread ticks are empty for that reason.

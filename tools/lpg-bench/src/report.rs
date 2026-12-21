@@ -785,6 +785,37 @@ fn latency_line(name: &str, l: &Latency) -> Vec<String> {
     out
 }
 
+/// The label of a profiled run's figures (`--profile`, the child's
+/// `LPG_BENCH_PROFILED`; rmp #307, #309), or `None` for a plain run. Pure.
+///
+/// Under heaptrack the heap peaks are heaptrack's process's: the same
+/// lowering of concurrent writers' peaks was measured with the framework's
+/// markers and without them (rmp #309 TEST), so it is the profiler's
+/// effect on lpg's interleaving, which no framework change can undo.
+#[must_use]
+pub fn profiled_note(profiled: Option<&str>) -> Option<String> {
+    let tool = match profiled? {
+        "Heap" => "heaptrack (--profile heap)",
+        "Cpu" => "perf record (--profile cpu)",
+        "Io" => "strace (--profile io)",
+        other => other,
+    };
+    let heap = if profiled == Some("Heap") {
+        " heaptrack intercepts every allocation and serialises them, which slows the run and \
+         changes how lpg's threads interleave: the heap peaks (avgPeakUp[B], avgHWMUp[KiB]) are \
+         those of the profiled process, not lpg's unprofiled peaks (concurrent writers' peaks \
+         were significantly lower under heaptrack with the framework's markers and without \
+         them alike, rmp #309);"
+    } else {
+        ""
+    };
+    Some(format!(
+        "PROFILED RUN: every figure was measured under {tool}, which changes the process's \
+         timing;{heap} compare it only with runs profiled the same way (history keeps it out \
+         of comparisons, rmp #307)"
+    ))
+}
+
 /// The report as text.
 #[must_use]
 pub fn render(r: &Report, run: &PerfRunData) -> String {
@@ -1008,6 +1039,11 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
          no fwkCPU[ms], shown and never subtracted (rmp #311, #312); \
          failed N = runs that failed, were refused or timed out\n",
     );
+    // rmp #309: a profiled run's figures are the profiled process's.
+    if let Some(note) = profiled_note(std::env::var(crate::ext::PROFILED).ok().as_deref()) {
+        out.push_str(&note);
+        out.push('\n');
+    }
     out.push_str(
         "columns: alloc[B] and allocs[#] count the measured code only; fwkAlloc[B] = bytes the \
          framework allocated inside the window (rmp #246); while a framework section runs and no \

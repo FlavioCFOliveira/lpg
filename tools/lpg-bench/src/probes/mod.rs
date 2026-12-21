@@ -34,6 +34,7 @@ pub mod alloc;
 pub mod calibrate;
 pub mod hw;
 pub mod metrics;
+pub mod offcpu;
 pub mod procfs;
 pub mod rusage;
 pub mod spawn;
@@ -46,6 +47,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use self::alloc::{AllocDelta, AllocStart};
 use self::hw::{HwCounters, HwDelta, HwValue};
 use self::metrics::{MetricDelta, MetricsAggregator, MetricsStart};
+use self::offcpu::OffCpu;
 use self::procfs::{Io, Memory, ThreadCpu};
 use self::rusage::Rusage;
 use self::spawn::{SpawnCount, Spawns};
@@ -189,6 +191,9 @@ pub struct Resources {
     /// ran it: the sections of its child runs outside their own windows
     /// (rmp #272). Zero sections for a task run.
     pub framework: Measure<FrameworkWork>,
+    /// The off-CPU time of the threads that ran in the window (rmp #308,
+    /// [`offcpu`]), before the framework's waits are subtracted.
+    pub off_cpu: Measure<OffCpu>,
     /// Whether this is an aggregate of concurrent (shared) runs whose
     /// process-wide figures were not summed ([`Resources::overlap`]; rmp
     /// #271): the metric deltas and per-thread-name ticks are then empty
@@ -245,21 +250,16 @@ pub struct FrameworkWork {
     /// window at once ([`calibrate::Calibration::clock_edge_ns_at`]). A
     /// calibration shown beside the figures, never subtracted.
     pub clock_edge_cal_ns: u64,
-    /// The lifetimes of the framework threads started and joined inside
-    /// the interval (the clones of parallel blocks and background tasks'
-    /// threads, at any depth), ns: each from the return of its spawn (the
-    /// thread exists; the spawn itself is the spawning thread's time) to
-    /// the return of its join (rmp #308), so that its start-up and exit
-    /// are inside. Thread time, the
-    /// denominator of the off-CPU share, counts them.
-    pub threads_ns: u64,
     /// The time framework threads spent blocked (off CPU: each wait's
-    /// elapsed time less the CPU its thread ran meanwhile) waiting for
-    /// other framework threads inside the interval, ns (rmp #308): a parallel
-    /// block's spawning thread waiting for its clones to be ready and to
-    /// end, and every join of a clone or of a background task's thread
-    /// (also the spawn handshake of a background task). Thread time
-    /// leaves it out: the waiting thread is not lpg's.
+    /// elapsed time less the CPU its thread ran meanwhile, read by the
+    /// waiting thread once it runs again) waiting for other framework
+    /// threads inside the interval, ns (rmp #308): a parallel block's
+    /// spawning thread waiting for its clones to be ready and to end, a
+    /// gated clone waiting for the block to go, a clone waiting in the
+    /// rendezvous to be let exit, every join of a clone or of a background
+    /// task's thread, the spawn handshake of a background task and a paced
+    /// block's sleeps. The off-CPU time leaves it out (rmp #285): the
+    /// waiting thread is not waiting for lpg ([`offcpu`]).
     pub waits_ns: u64,
     /// Framework threads joined in a section of the joining thread's
     /// clock (background tasks' threads, the clones of a parallel block
@@ -283,7 +283,6 @@ impl FrameworkWork {
         self.concurrent_sections += o.concurrent_sections;
         self.clock_edges += o.clock_edges;
         self.clock_edge_cal_ns += o.clock_edge_cal_ns;
-        self.threads_ns += o.threads_ns;
         self.waits_ns += o.waits_ns;
         self.thread_exits += o.thread_exits;
         self.thread_exit_cal_ns += o.thread_exit_cal_ns;
@@ -300,7 +299,6 @@ impl FrameworkWork {
             concurrent_sections: self.concurrent_sections - before.concurrent_sections,
             clock_edges: self.clock_edges - before.clock_edges,
             clock_edge_cal_ns: self.clock_edge_cal_ns - before.clock_edge_cal_ns,
-            threads_ns: self.threads_ns - before.threads_ns,
             waits_ns: self.waits_ns - before.waits_ns,
             thread_exits: self.thread_exits - before.thread_exits,
             thread_exit_cal_ns: self.thread_exit_cal_ns - before.thread_exit_cal_ns,
@@ -328,6 +326,7 @@ impl Default for Resources {
             threads: Vec::new(),
             spawns: none(),
             framework: none(),
+            off_cpu: none(),
             overlap: false,
         }
     }
@@ -376,6 +375,7 @@ impl Resources {
         }
         add_measure(&mut self.spawns, &o.spawns, |a, b| *a += b);
         add_measure(&mut self.framework, &o.framework, FrameworkWork::add);
+        add_measure(&mut self.off_cpu, &o.off_cpu, OffCpu::add);
     }
 
     /// Makes `self` the aggregate of runs that include a shared one (rmp
@@ -396,6 +396,7 @@ impl Resources {
         self.storage = e();
         self.hw = e();
         self.spawns = e();
+        self.off_cpu = e();
         self.metrics.clear();
         self.threads.clear();
         self.overlap = true;
@@ -423,7 +424,7 @@ pub struct Probes {
     storage: Arc<StorageCounters>,
     metrics: Arc<MetricsAggregator>,
     hw: Mutex<Measure<HwCounters>>,
-    spawns: Measure<Spawns>,
+    spawns: Measure<Arc<Spawns>>,
     work_dir: Option<PathBuf>,
     threads: bool,
 }
@@ -435,6 +436,8 @@ pub struct Start {
     storage: StorageCounts,
     hw: Measure<[HwValue; 5]>,
     spawns: Option<SpawnCount>,
+    /// The off-CPU readings at the start (rmp #308), when asked for.
+    off_cpu: Option<Measure<offcpu::Edge>>,
     /// The section clock at the window's start, ns: the end of the
     /// framework section before the window (rmp #272, #284, #291). The
     /// thread's clock is read before the process's `getrusage`; the
@@ -467,7 +470,12 @@ impl Probes {
             storage: Arc::new(StorageCounters::default()),
             metrics: Arc::new(MetricsAggregator::default()),
             hw: Mutex::new(hw),
-            spawns,
+            spawns: spawns.map(|s| {
+                // rmp #308: the framework threads' creation times.
+                let s = Arc::new(s);
+                offcpu::set_forks(Arc::clone(&s));
+                s
+            }),
             work_dir,
             threads,
         }
@@ -523,7 +531,7 @@ impl Probes {
     /// ends of the interval (rmp #291).
     #[must_use]
     pub fn start_with(&self, clock: SectionClock) -> Start {
-        self.start_marked(clock, None)
+        self.start_marked(clock, None, false)
     }
 
     /// [`Probes::start_with`], placing the heap-profiling markers of sizes
@@ -532,20 +540,28 @@ impl Probes {
     /// process's CPU reading, the end marker after the CPU reading and
     /// before every probe that allocates, so that the markers enclose the
     /// window's allocations and nothing of the framework's on this thread,
-    /// and their own CPU is in no window ([`alloc::marker`]).
+    /// and their own CPU is in no window ([`alloc::marker`]). With
+    /// `off_cpu`, the threads' off-CPU readings ([`offcpu`], rmp #308) are
+    /// taken next to the CPU reading, outside the window.
     #[must_use]
-    pub fn start_marked(&self, clock: SectionClock, markers: Option<(usize, usize)>) -> Start {
+    pub fn start_marked(
+        &self,
+        clock: SectionClock,
+        markers: Option<(usize, usize)>,
+        off_cpu: bool,
+    ) -> Start {
         let _fw = alloc::framework();
         let threads = self.threads.then(procfs::threads);
         let peak = procfs::peak_open();
         let metrics = self.metrics.start();
         let storage = self.storage.snapshot();
         let hw = self.read_hw();
-        let spawns = self.spawns.as_ref().ok().map(Spawns::read);
+        let spawns = self.spawns.as_ref().ok().map(|s| s.read());
         let io = procfs::io();
         if let Some((m, _)) = markers {
             alloc::marker(m);
         }
+        let off_cpu = off_cpu.then(offcpu::read_start);
         let thread_cpu = (clock == SectionClock::Thread).then(thread_cpu_ns);
         let cpu = rusage::read();
         let section_cpu = thread_cpu.unwrap_or_else(|| clock.at_edge(&cpu));
@@ -557,6 +573,7 @@ impl Probes {
             storage,
             hw,
             spawns,
+            off_cpu,
             section_cpu,
             clock,
             cpu,
@@ -587,6 +604,13 @@ impl Probes {
         let _fw = alloc::framework();
         let cpu = rusage::read();
         let section_cpu = s.clock.at_edge(&cpu);
+        let off_cpu = match s.off_cpu {
+            None => Err("not read".to_owned()),
+            Some(Err(e)) => Err(e),
+            Some(Ok(a)) => offcpu::read_end().and_then(|z| {
+                offcpu::delta(&a, &z, (s.t0, t1), procfs::thread_name, offcpu::creation)
+            }),
+        };
         if let Some(m) = s.end_marker {
             alloc::marker(m);
         }
@@ -622,6 +646,7 @@ impl Probes {
             threads,
             spawns,
             framework: Ok(FrameworkWork::default()),
+            off_cpu,
             overlap: false,
         };
         End {

@@ -675,7 +675,10 @@ fn hex(t: &str) -> Option<u64> {
 }
 
 /// Parses a heaptrack text recording and attributes each allocation to the
-/// runs whose markers enclose it (module documentation). Pure.
+/// runs whose markers enclose it (module documentation). An allocation
+/// between the markers of a section that counts every thread aside (sizes
+/// `marker_base - 2` and `marker_base - 1`, [`crate::ext::MARKER_ASIDE_START`];
+/// rmp #309) is the framework's, whatever its stack. Pure.
 ///
 /// # Errors
 ///
@@ -745,6 +748,9 @@ pub fn attribute_heap_read(
     let mut tallies: BTreeMap<&str, SiteTally> = BTreeMap::new();
     let base = marker_base as u64;
     let max_run = names.keys().max().copied().unwrap_or(0);
+    // rmp #309: open sections in which every thread's allocations are the
+    // framework's (markers `base - 2` and `base - 1`).
+    let mut aside = 0u32;
     let mut line = String::new();
     let mut n = 0usize;
     loop {
@@ -820,6 +826,14 @@ pub fn attribute_heap_read(
                 let i =
                     usize::try_from(it.next().and_then(hex).ok_or_else(bad)?).unwrap_or(usize::MAX);
                 let (size, trace) = *infos.get(i).ok_or_else(bad)?;
+                if base >= 2 && size == base - 2 {
+                    aside += 1;
+                    continue;
+                }
+                if base >= 2 && size == base - 1 {
+                    aside = aside.saturating_sub(1);
+                    continue;
+                }
                 if size >= base && size < base + 2 * (max_run + 1) {
                     let k = size - base;
                     let run = k / 2;
@@ -835,20 +849,21 @@ pub fn attribute_heap_read(
                 if open.is_empty() {
                     continue;
                 }
-                let framework = *fw_of.entry(trace).or_insert_with(|| {
-                    let mut stack = FrameClass::default();
-                    let mut t = trace;
-                    let mut guard = 0;
-                    while t != 0 && guard < 4096 {
-                        let (ip, parent) = traces.get(t).copied().unwrap_or((0, 0));
-                        if let Some(c) = ip_fw.get(ip) {
-                            stack.outer(c);
+                let framework = aside > 0
+                    || *fw_of.entry(trace).or_insert_with(|| {
+                        let mut stack = FrameClass::default();
+                        let mut t = trace;
+                        let mut guard = 0;
+                        while t != 0 && guard < 4096 {
+                            let (ip, parent) = traces.get(t).copied().unwrap_or((0, 0));
+                            if let Some(c) = ip_fw.get(ip) {
+                                stack.outer(c);
+                            }
+                            t = parent;
+                            guard += 1;
                         }
-                        t = parent;
-                        guard += 1;
-                    }
-                    stack.framework()
-                });
+                        stack.framework()
+                    });
                 let site = *site_of.entry(trace).or_insert_with(|| {
                     let mut t = trace;
                     let mut guard = 0;

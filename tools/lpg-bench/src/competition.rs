@@ -99,7 +99,7 @@ pub enum Metric {
     KneeCap,
     /// Cores used, CPU / elapsed (rmp #193).
     CoresUsed,
-    /// Off-CPU share, 1 − CPU / thread time (rmp #193, #285).
+    /// Off-CPU share, OFF / (CPU + OFF) (rmp #193, #285, #308).
     OffCpuShare,
     /// Instructions per cycle (rmp #193).
     Ipc,

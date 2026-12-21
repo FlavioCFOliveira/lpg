@@ -3,7 +3,6 @@
 //! and the graph digest outside the measured window, exact one-sample
 //! metric values, and the per-run probe and report costs.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use lpg_bench::Benchmark;
@@ -26,37 +25,75 @@ fn spin_ns(ns: u64) {
     }
 }
 
-fn median(mut v: Vec<u64>) -> u64 {
-    v.sort_unstable();
-    v[v.len() / 2]
+/// Whether a CPU `reading` holds at least 90 % of `reference_ns`, the
+/// same interval's CPU read another way. Pure.
+fn reads_its_cpu(reading_ns: u64, reference_ns: u64) -> bool {
+    reading_ns * 10 >= reference_ns * 9
 }
 
-/// rmp #284: a 100 µs busy interval reads at least 90 µs on the thread
-/// CPU clock the probes use, and on the process's `getrusage` (user +
-/// system): the median of 101 intervals, so that a preempted interval
-/// does not decide. `getrusage(RUSAGE_THREAD)`, which the framework
-/// sections read before, gave 0 for 354 of 400 such intervals (rmp #283
-/// FINDING 2552).
+/// rmp #284: a 100 µs busy interval reads at least 90 % of its CPU on the
+/// thread CPU clock the probes use and on the process's `getrusage` (user
+/// and system time), in more than half of 101 intervals (the median), so
+/// that one odd interval does not decide. `getrusage(RUSAGE_THREAD)`, which the
+/// framework sections read before, gave 0 for 354 of 400 such intervals
+/// (rmp #283 FINDING 2552). The reference of each interval is its CPU read
+/// another way, so that host load does not decide (rmp #305 NOTE 2784:
+/// with a 90 µs floor, a loaded host's whole-suite run read a median of
+/// 55 µs of process CPU):
+///
+/// * the thread clock over 100 µs of elapsed time: its elapsed time less
+///   the run-queue wait the kernel counted over it (`run_delay`), which
+///   reads no CPU clock, so it refreshes no runtime that a stale reading
+///   would need;
+/// * `getrusage` over 100 µs of the thread's CPU clock: a fixed amount of
+///   CPU, which preemption and interrupts do not change.
+///
+/// The rule is checked on fixed figures first.
 #[test]
 fn a_100_us_busy_interval_reads_at_least_90_us() {
-    let mut thread = Vec::new();
-    let mut process = Vec::new();
+    assert!(reads_its_cpu(90_000, 100_000));
+    assert!(
+        reads_its_cpu(45_000, 100_000 - 50_000),
+        "preempted half the time"
+    );
+    assert!(!reads_its_cpu(0, 100_000), "a stale reading");
+    assert!(!reads_its_cpu(89_999, 100_000));
+    // (reading, reference), ns.
+    let thread: Vec<(u64, u64)> = (0..101)
+        .map(|_| {
+            let d0 = procfs::run_delay_ns().unwrap();
+            let t0 = mono_ns();
+            let c0 = thread_cpu_ns();
+            spin_ns(100_000);
+            let c1 = thread_cpu_ns();
+            let t1 = mono_ns();
+            let d1 = procfs::run_delay_ns().unwrap();
+            (c1 - c0, (t1 - t0).saturating_sub(d1 - d0))
+        })
+        .collect();
     // Separate loops: a `getrusage(RUSAGE_SELF)` call refreshes the
-    // calling thread's runtime, which would hide a stale thread reading.
-    for _ in 0..101 {
-        let c0 = thread_cpu_ns();
-        spin_ns(100_000);
-        thread.push(thread_cpu_ns() - c0);
+    // calling thread's runtime.
+    let process: Vec<(u64, u64)> = (0..101)
+        .map(|_| {
+            let r0 = rusage::read().unwrap();
+            let c0 = thread_cpu_ns();
+            let mut x = 0u64;
+            while thread_cpu_ns() < c0 + 100_000 {
+                x = std::hint::black_box(x.wrapping_mul(6364136223846793005).wrapping_add(1));
+            }
+            let c1 = thread_cpu_ns();
+            let d = rusage::read().unwrap().since(&r0);
+            (u64::try_from(d.user_us + d.sys_us).unwrap() * 1000, c1 - c0)
+        })
+        .collect();
+    for (name, v) in [("thread CPU clock", thread), ("process getrusage", process)] {
+        let ok = v.iter().filter(|(r, c)| reads_its_cpu(*r, *c)).count();
+        assert!(
+            ok > v.len() / 2,
+            "{name}: {ok} of {} intervals: {v:?}",
+            v.len()
+        );
     }
-    for _ in 0..101 {
-        let r0 = rusage::read().unwrap();
-        spin_ns(100_000);
-        let d = rusage::read().unwrap().since(&r0);
-        process.push(u64::try_from(d.user_us + d.sys_us).unwrap() * 1000);
-    }
-    let (t, p) = (median(thread), median(process));
-    assert!(t >= 90_000, "thread CPU clock: median {t} ns");
-    assert!(p >= 90_000, "process getrusage: median {p} ns");
 }
 
 /// A task whose `setup` (framework work, before its window) spins 100 µs.
@@ -151,75 +188,61 @@ fn structure_counts_started_threads() {
     assert!(!s[2].sequence, "a task");
 }
 
-/// rmp #308: a run's thread time, behind its off-CPU share, is its
-/// elapsed time plus the lifetimes of the framework threads it started
-/// and joined, from creation to join, less their waits for one another,
-/// all measured by the executor: two parallel blocks of different widths
-/// in a row. Checked against the task runs: each clone lives at least
-/// from its first run's start to its last run's end, and inside its
-/// block; and the share is in [0, 1]. Before #308 the clones counted from
-/// their first run to their last, without their start-up and exit,
-/// which the CPU holds (rmp #306 FINDING 2727: share -288.7).
+/// rmp #308: a run's off-CPU time, behind its off-CPU share, is the
+/// off-CPU time of every thread that ran in its window less the
+/// framework threads' waits for one another, measured by the probes: two
+/// parallel blocks of different widths in a row. Each block's window holds
+/// the lives of its clones (2 and 4) and the root's both; the panel sums
+/// each run's figure; the share is OFF / (CPU + OFF) and in [0, 1]. A
+/// block whose two clones each sleep 20 ms has at least 2 × 19 ms of
+/// off-CPU time, while its spawning thread's wait for them is left out.
+/// Before #308 the thread time counted lifetimes from spawn to join, which
+/// left out lpg's threads and the clones' start-up and exit (rmp #308
+/// FINDING: one-thread blocks had CPU above every lifetime).
 #[test]
-fn thread_time_counts_each_framework_thread_from_creation_to_join() {
+fn off_cpu_time_counts_every_framework_thread_from_birth_to_end() {
     let (b, _, _) = support::run(
-        &format!("{P}[ \"A\" {{ Count }} : 3 ] : 2\n[ \"B\" {{ Count }} : 2 ] : 4\n"),
+        &format!(
+            "{P}[ \"A\" {{ Count }} : 3 ] : 2\n[ \"B\" {{ Count }} : 2 ] : 4\n\
+             [ \"S\" Wait(0.02s) ] : 2\n"
+        ),
         1,
     );
     let all = b.run_data().points().task_stats();
     let root = all.iter().find(|s| s.depth == 0).unwrap();
-    let mut spans: HashMap<&str, (u64, u64)> = HashMap::new();
-    for s in all.iter().filter(|s| s.thread.starts_with("0.")) {
-        let e = spans
-            .entry(s.thread.as_str())
-            .or_insert((s.mono_start_ns, s.mono_end_ns));
-        e.0 = e.0.min(s.mono_start_ns);
-        e.1 = e.1.max(s.mono_end_ns);
-    }
-    assert_eq!(spans.len(), 6, "{spans:?}");
     let panels = lpg_bench::attrib::panels(b.run_data()).unwrap();
-    let mut block_threads = 0;
-    for (name, prefix, width) in [("A_2_Par", "0.1.", 2), ("B_4_Par", "0.2.", 4)] {
+    let mut ended = 0;
+    for (name, width) in [("A_2_Par", 2), ("B_4_Par", 4), ("S_2_Par", 2)] {
         let blk = all.iter().find(|s| s.name == name).unwrap();
-        let f = blk.resources.framework.as_ref().unwrap();
-        let clones: u64 = spans
-            .iter()
-            .filter(|(t, _)| t.starts_with(prefix))
-            .map(|(_, (a, z))| z - a)
-            .sum();
-        assert!(
-            f.threads_ns > clones && f.threads_ns <= width * blk.elapsed_ns,
-            "{name}: lifetimes {} ns against the clones' runs {clones} ns and {width} × {} ns",
-            f.threads_ns,
-            blk.elapsed_ns
-        );
+        let o = blk.resources.off_cpu.as_ref().unwrap();
+        assert_eq!(o.ended, width, "{name}: {o:?}");
+        ended += o.ended;
         let p = panels.iter().find(|p| p.name == name).unwrap();
         assert_eq!(
-            p.thread_ns,
-            blk.elapsed_ns + f.threads_ns - f.waits_ns,
+            p.off_ns,
+            lpg_bench::attrib::run_off_ns(&blk.resources).unwrap(),
             "{name}"
         );
-        block_threads += f.threads_ns;
-    }
-    let f = root.resources.framework.as_ref().unwrap();
-    assert_eq!(
-        f.threads_ns, block_threads,
-        "the root holds both blocks' threads"
-    );
-    let p = panels.iter().find(|p| p.name == root.name).unwrap();
-    let expected = root.elapsed_ns + f.threads_ns - f.waits_ns;
-    assert_eq!(p.thread_ns, expected);
-    let cpu = root.resources.cpu.as_ref().unwrap();
-    let off = lpg_bench::attrib::off_cpu_checked(cpu.user_us + cpu.sys_us, p.thread_ns);
-    #[allow(clippy::cast_precision_loss)]
-    let independent = 1.0 - (cpu.user_us + cpu.sys_us) as f64 * 1e3 / expected as f64;
-    match off {
-        Ok(off) => {
-            assert!((0.0..=1.0).contains(&off), "{off}");
-            assert!((off - independent).abs() < 1e-12, "{off} vs {independent}");
+        let cpu = blk.resources.cpu.as_ref().unwrap();
+        let off = lpg_bench::attrib::off_cpu_checked(cpu.user_us + cpu.sys_us, p.off_ns).unwrap();
+        assert!((0.0..=1.0).contains(&off), "{name}: {off}");
+        if name == "S_2_Par" {
+            assert!(p.off_ns >= 2 * 19_000_000, "{name}: {} ns", p.off_ns);
+            let f = blk.resources.framework.as_ref().unwrap();
+            assert!(
+                f.waits_ns >= 19_000_000,
+                "the spawning thread's wait: {f:?}"
+            );
+            assert!(off > 0.9, "{name}: {off}");
         }
-        Err(e) => assert!(independent < 0.0, "{e}"),
     }
+    let o = root.resources.off_cpu.as_ref().unwrap();
+    assert_eq!(o.ended, ended, "the root holds every block's threads");
+    let p = panels.iter().find(|p| p.name == root.name).unwrap();
+    assert_eq!(
+        p.off_ns,
+        lpg_bench::attrib::run_off_ns(&root.resources).unwrap()
+    );
 }
 
 /// rmp #286: the write tasks run statements built in `setup`, never in
