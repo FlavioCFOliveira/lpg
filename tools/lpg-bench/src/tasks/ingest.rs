@@ -358,18 +358,38 @@ pub fn graph_digest(run: &PerfRunData) -> Result<GraphDigest, TaskError> {
     sink.finish().map_err(fatal)
 }
 
-/// lpg's JSON Lines export of the run's graph into a location whose bytes
-/// are discarded (rmp #287): no file, no digest. Returns the bytes lpg
-/// wrote.
-///
-/// # Errors
-///
-/// No open database (fatal), or the export's error.
-pub fn export_discarding(run: &PerfRunData) -> Result<u64, TaskError> {
-    let dir = inputs_dir(run)?.join(unique("export", ""));
-    let sink = crate::digest::ExportSink::register_discarding(&dir, "graph.jsonl");
-    export_graph(run, &dir)?;
-    sink.discarded().map_err(fatal)
+/// A location registered for one JSON Lines export of the run's graph
+/// whose bytes are discarded (rmp #287): no file, no digest. Registering
+/// it is framework work, done before the export's window (rmp #297);
+/// dropping it unregisters the location.
+pub struct DiscardingExport {
+    dir: PathBuf,
+    sink: crate::digest::ExportSink,
+}
+
+impl DiscardingExport {
+    /// Registers a new location for an export of the run's graph.
+    ///
+    /// # Errors
+    ///
+    /// The run's inputs directory cannot be named (fatal).
+    pub fn register(run: &PerfRunData) -> Result<DiscardingExport, TaskError> {
+        let dir = inputs_dir(run)?.join(unique("export", ""));
+        let sink = crate::digest::ExportSink::register_discarding(&dir, "graph.jsonl");
+        Ok(DiscardingExport { dir, sink })
+    }
+
+    /// lpg's export of the run's graph into the location: the bytes lpg
+    /// wrote.
+    ///
+    /// # Errors
+    ///
+    /// No open database (fatal), the export's error, or a second export
+    /// into the location (the sink refuses a second file).
+    pub fn export(&self, run: &PerfRunData) -> Result<u64, TaskError> {
+        export_graph(run, &self.dir)?;
+        self.sink.discarded().map_err(fatal)
+    }
 }
 
 /// Exports the run's graph in JSON Lines to `graph.jsonl` in `dir`.
@@ -1573,17 +1593,32 @@ impl PerfTask for StatementWrite {
     }
 }
 
-#[derive(Clone)]
 struct DigestTask {
     line: usize,
+    /// The location of the next run's export, registered in `setup`
+    /// (rmp #297) and released in `tear_down`.
+    export: Option<DiscardingExport>,
 }
 
 impl PerfTask for DigestTask {
+    /// Registers the discarding location of the export (rmp #297):
+    /// framework work, outside the window.
+    fn setup(&mut self, ctx: &mut TaskCtx<'_>) -> Result<(), TaskError> {
+        self.export = None;
+        self.export = Some(DiscardingExport::register(ctx.run)?);
+        Ok(())
+    }
+
     /// lpg's export of the graph alone (rmp #287): into a location that
     /// discards its bytes, so the window holds neither file I/O nor the
-    /// digest's parsing and hashing.
+    /// digest's parsing and hashing, nor the location's registration
+    /// (rmp #297).
     fn do_logic(&mut self, ctx: &mut TaskCtx<'_>) -> Result<u64, TaskError> {
-        let bytes = export_discarding(ctx.run)?;
+        let bytes = self
+            .export
+            .as_ref()
+            .ok_or_else(|| fatal("GraphDigest: no export location (setup did not run)"))?
+            .export(ctx.run)?;
         #[allow(clippy::cast_precision_loss)]
         crate::ext::record(ctx, "export_bytes", bytes as f64);
         Ok(1)
@@ -1594,6 +1629,8 @@ impl PerfTask for DigestTask {
     /// Nothing writes between the two exports on this thread; a
     /// concurrent writer would change the digest of either export.
     fn tear_down(&mut self, ctx: &mut TaskCtx<'_>) -> Result<(), TaskError> {
+        // The measured export's location is released first.
+        self.export = None;
         let d = graph_digest(ctx.run)?;
         let key = format!(
             "graph digest at line {} round {}",
@@ -1604,7 +1641,10 @@ impl PerfTask for DigestTask {
     }
 
     fn clone_task(&self) -> Box<dyn PerfTask> {
-        Box::new(self.clone())
+        Box::new(DigestTask {
+            line: self.line,
+            export: None,
+        })
     }
 }
 
@@ -1727,6 +1767,9 @@ pub fn register(r: &mut Registry) {
     });
     r.register("GraphDigest", |s: &TaskSpec| {
         no_params(s)?;
-        Ok(Box::new(DigestTask { line: s.line }) as Box<dyn PerfTask>)
+        Ok(Box::new(DigestTask {
+            line: s.line,
+            export: None,
+        }) as Box<dyn PerfTask>)
     });
 }

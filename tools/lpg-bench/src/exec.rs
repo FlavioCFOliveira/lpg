@@ -615,6 +615,37 @@ impl Section {
     }
 }
 
+/// The end of a run's exit section, handed to the next section of a
+/// serial sequence on the same thread (rmp #296): the section (with its
+/// process-wide counting), and its `CLOCK_MONOTONIC` and CPU clock at the
+/// end, ns. The next section starts at those readings instead of reading
+/// again, so that the framework's code between two sections (the
+/// bookkeeping after a run, the sequence's loop) is in a section and no
+/// CPU falls between two readings.
+pub(crate) struct Edge {
+    section: Section,
+    mono: u64,
+    cpu: u64,
+}
+
+/// A section for `th` that starts where `chain` ended when its clock is
+/// the one [`Section::open`] would choose now, else a new one (rmp #296):
+/// the section and its `CLOCK_MONOTONIC` and CPU clock at the start, ns.
+/// The chained section is dropped before a new one opens, so the
+/// process-wide counting scopes still nest in time.
+fn open_chained(th: &Thread<'_>, chain: &mut Option<Edge>) -> (Section, u64, u64) {
+    match chain.take() {
+        Some(e) if e.section.clock == SectionClock::of(serial(th)) => (e.section, e.mono, e.cpu),
+        other => {
+            drop(other);
+            let s = Section::open(th);
+            let f0 = mono_ns();
+            let c0 = s.clock.now();
+            (s, f0, c0)
+        }
+    }
+}
+
 /// The window of a run as the framework sections see it: its clock and
 /// the section clocks at both ends (rmp #284, #291).
 struct Marks {
@@ -633,7 +664,8 @@ struct Marks {
 /// window and from its window to its exit, or the whole run when it has no
 /// window (a task that records no statistics is framework work). `c0` and
 /// `c1` are the entry section's clock at entry and the exit section's
-/// clock at exit, ns; `concurrent` the sections measured with the
+/// clock at exit, ns (at entry, the previous section's end when the two
+/// are chained; rmp #296); `concurrent` the sections measured with the
 /// thread's clock (rmp #291).
 fn sections(
     f0: u64,
@@ -673,16 +705,21 @@ fn sections(
 /// the framework's ([`Section`], rmp #291); the section after the window
 /// decides again, since a background task started inside the window may
 /// still run.
+///
+/// `chain` links the sections of consecutive runs on one thread (rmp
+/// #296): the run's entry section starts at the end `chain` holds, when
+/// its clock is the same ([`open_chained`]), and the run leaves its exit
+/// section's end there, so that its bookkeeping after that end is the
+/// next section's work. A caller with no next section passes `&mut None`.
 pub(crate) fn run_and_maybe_stats(
     node: &mut RunNode,
     report: bool,
     th: &mut Thread<'_>,
     scheduled: Option<u64>,
+    chain: &mut Option<Edge>,
 ) -> Result<Done, TaskError> {
     let _fw = alloc::framework();
-    let mut entry = Section::open(th);
-    let f0 = mono_ns();
-    let c0 = entry.clock.now();
+    let (mut entry, f0, c0) = open_chained(th, chain);
     let mut marks = None;
     let mut exit = None;
     let r = run_inner(
@@ -696,7 +733,11 @@ pub(crate) fn run_and_maybe_stats(
         None => exit.concurrent(),
     };
     let w = sections(f0, c0, f1, c1, marks.as_ref(), concurrent);
-    drop(exit);
+    *chain = Some(Edge {
+        section: exit,
+        mono: f1,
+        cpu: c1,
+    });
     if marks.as_ref().is_some_and(|m| m.recorded) {
         th.run.framework_runs().record(&w);
     }
@@ -958,6 +999,9 @@ fn run_serial(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> 
     let mut fatal: Option<TaskError> = None;
     let mut bg_count = 0u64;
     let path = th.path.clone();
+    // rmp #296: the end of the last run's exit section, where the next
+    // section on this thread starts.
+    let mut chain: Option<Edge> = None;
     std::thread::scope(|scope| {
         let mut bg: Vec<(std::thread::ScopedJoinHandle<'_, BgResult>, Arc<AtomicBool>)> =
             Vec::new();
@@ -973,6 +1017,10 @@ fn run_serial(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> 
             }
             for child in &mut seq.children {
                 if child.background() {
+                    // Measured code runs on the new thread from its start:
+                    // the chained section (and its process-wide counting)
+                    // ends before it is created.
+                    chain = None;
                     let mut clone = child.clone_for_thread();
                     let token = Arc::new(AtomicBool::new(false));
                     let n = bg.len();
@@ -985,7 +1033,8 @@ fn run_serial(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> 
                     let h = scope.spawn(move || {
                         let _fw = alloc::framework();
                         let mut bth = Thread::new(run, bpath, t, true, ancestors);
-                        let r = run_and_maybe_stats(&mut clone, let_child, &mut bth, None);
+                        let r =
+                            run_and_maybe_stats(&mut clone, let_child, &mut bth, None, &mut None);
                         run.live_workers.fetch_sub(1, Ordering::Relaxed);
                         (r, bth.spawned, framework_total())
                     });
@@ -994,6 +1043,9 @@ fn run_serial(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> 
                 }
                 let scheduled = match seq.spec.rate {
                     Some(rate) => {
+                        // The pacing wait is no framework work: the chain
+                        // ends before it.
+                        chain = None;
                         if !sleep_until(next_start, &th.stop) {
                             break 'outer;
                         }
@@ -1004,7 +1056,7 @@ fn run_serial(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> 
                     }
                     None => None,
                 };
-                match run_and_maybe_stats(child, let_child, th, scheduled) {
+                match run_and_maybe_stats(child, let_child, th, scheduled, &mut chain) {
                     Ok(d) => {
                         count += d.count;
                         if let Some(b) = &mut by_time {
@@ -1032,7 +1084,11 @@ fn run_serial(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> 
             }
             k += 1;
         }
-        // Background tasks stop at the end of their sequence.
+        // Background tasks stop at the end of their sequence; waiting for
+        // them is no framework work.
+        if !bg.is_empty() {
+            chain = None;
+        }
         for (_, token) in &bg {
             token.store(true, Ordering::Relaxed);
         }
@@ -1063,10 +1119,10 @@ fn run_serial(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> 
     // ([`PerfTask::close`]); a nested sequence closed its own when it
     // ended. The release is a framework section inside the sequence's
     // window (rmp #291): a micro benchmark's engines and directory, a
-    // task's database, closed on this thread and on lpg's.
+    // task's database, closed on this thread and on lpg's. It starts where
+    // the last run's exit section ended (rmp #296).
     if seq.children.iter().any(|c| matches!(c, RunNode::Leaf(_))) {
-        let section = Section::open(th);
-        let (f0, c0) = (mono_ns(), section.clock.now());
+        let (section, f0, c0) = open_chained(th, &mut chain);
         for child in &mut seq.children {
             if let RunNode::Leaf(l) = child {
                 l.task.close();
@@ -1081,6 +1137,7 @@ fn run_serial(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> 
             concurrent_sections: section.concurrent(),
         });
     }
+    drop(chain);
     if let Some(e) = fatal {
         return Err(e);
     }
@@ -1141,7 +1198,7 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
             handles.push(scope.spawn(move || {
                 let _fw = alloc::framework();
                 let mut cth = Thread::new(run, cpath, token, concurrent, ancestors);
-                let r = run_and_maybe_stats(&mut clone, let_child, &mut cth, scheduled);
+                let r = run_and_maybe_stats(&mut clone, let_child, &mut cth, scheduled, &mut None);
                 run.live_workers.fetch_sub(1, Ordering::Relaxed);
                 (r, cth.spawned, clone, framework_total())
             }));

@@ -53,6 +53,13 @@ impl Rusage {
         }
     }
 
+    /// `user + sys`, ns: the process's CPU time at the reading, in the
+    /// microseconds `getrusage` gives (module documentation, Resolution).
+    #[must_use]
+    pub fn cpu_ns(&self) -> u64 {
+        u64::try_from(self.user_us + self.sys_us).unwrap_or(0) * 1_000
+    }
+
     /// Adds `o`.
     pub fn add(&mut self, o: &Rusage) {
         self.user_us += o.user_us;

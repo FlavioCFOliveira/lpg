@@ -965,8 +965,9 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
          sections inside the window, summed over threads (rmp #272; fwkCPU exact, from \
          CLOCK_PROCESS_CPUTIME_ID for a section during which no measured code can run on another \
          thread, so it includes the lpg work the section starts on lpg's threads and lpg's \
-         background work meanwhile, rmp #291, else the running thread's CLOCK_THREAD_CPUTIME_ID, \
-         rmp #284); user[ms] + sys[ms] = the process's \
+         background work meanwhile, rmp #291, and which at a window's edge is the window's own \
+         getrusage reading of the same runtime, in µs, rmp #296, else the running thread's \
+         CLOCK_THREAD_CPUTIME_ID, rmp #284); user[ms] + sys[ms] = the process's \
          scheduler runtime (getrusage, exact for the calling thread; another running thread \
          counts up to its last scheduler tick, at most 1 tick each), split between user and sys \
          in proportion to tick samples (the split is sampled, the sum is not; rmp #284); \

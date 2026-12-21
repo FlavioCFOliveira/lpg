@@ -8,16 +8,24 @@
 //! **Order.** Probe reads sit outside the measured interval where the
 //! source allows. At the start: per-thread CPU by name (optional),
 //! `/proc/self/status`, lpg metrics, `Storage` counters, hardware
-//! counters, thread creations, `/proc/self/io`, the calling thread's CPU
-//! clock, the process's `getrusage`, the allocator window, then the
-//! clock. At the end the reverse. `/proc/self/io` is read outside the two
-//! process `getrusage` readings, so that its reads add no CPU to the
-//! interval (rmp #272; rmp #259 FINDING FD5). What remains inside — the
-//! two clock reads, the allocator window, the parts of the `getrusage`
-//! reads that fall between their own sampling points, and the bytes the
-//! start read of `/proc/self/io` adds to `rchar` after sampling it — is
-//! the residual overhead the calibration measures on an empty interval
-//! ([`calibrate`]).
+//! counters, thread creations, `/proc/self/io`, the section clock (the
+//! calling thread's CPU clock; [`SectionClock`]), the process's
+//! `getrusage`, the allocator window, then the clock. At the end the
+//! reverse. `/proc/self/io` is read outside the two process `getrusage`
+//! readings, so that its reads add no CPU to the interval (rmp #272; rmp
+//! #259 FINDING FD5). What remains inside — the two clock reads, the
+//! allocator window, the parts of the `getrusage` reads that fall between
+//! their own sampling points, and the bytes the start read of
+//! `/proc/self/io` adds to `rchar` after sampling it — is the residual
+//! overhead the calibration measures on an empty interval ([`calibrate`]).
+//!
+//! **One reading per edge** (rmp #296). When the section clock is the
+//! process's ([`SectionClock::Process`]), the window's own `getrusage`
+//! reading is the section clock's reading at that edge: `user + sys` is
+//! the same `sum_exec_runtime` sum `CLOCK_PROCESS_CPUTIME_ID` reads
+//! ([`rusage`]), so the framework section before the window ends, and the
+//! one after it starts, exactly where the window's CPU does, and no CPU
+//! between two readings falls outside both.
 //!
 //! **Framework allocations** are counted aside on the executor's threads
 //! ([`alloc::framework`]); the probes themselves run in that mode.
@@ -118,6 +126,19 @@ impl SectionClock {
         match self {
             SectionClock::Thread => thread_cpu_ns(),
             SectionClock::Process => process_cpu_ns(),
+        }
+    }
+
+    /// The clock's reading at a window edge whose process `getrusage`
+    /// reading is `ru`, ns (rmp #296): the process's clock is `ru` itself
+    /// (`user + sys`, [`Rusage::cpu_ns`]), so that the edge has one
+    /// sampling point; the thread's clock, or the process's when `ru` is
+    /// unavailable, is read now.
+    #[must_use]
+    pub fn at_edge(self, ru: &Measure<Rusage>) -> u64 {
+        match (self, ru) {
+            (SectionClock::Process, Ok(r)) => r.cpu_ns(),
+            _ => self.now(),
         }
     }
 }
@@ -343,8 +364,11 @@ pub struct Start {
     storage: StorageCounts,
     hw: Measure<[HwValue; 5]>,
     spawns: Option<SpawnCount>,
-    /// The section clock, ns, before the process's `getrusage`: the end of
-    /// the framework section before the window (rmp #272, #284, #291).
+    /// The section clock at the window's start, ns: the end of the
+    /// framework section before the window (rmp #272, #284, #291). The
+    /// thread's clock is read before the process's `getrusage`; the
+    /// process's clock is that `getrusage` reading itself (rmp #296,
+    /// module documentation, One reading per edge).
     pub section_cpu: u64,
     clock: SectionClock,
     cpu: Measure<Rusage>,
@@ -434,8 +458,9 @@ impl Probes {
         let hw = self.read_hw();
         let spawns = self.spawns.as_ref().ok().map(Spawns::read);
         let io = procfs::io();
-        let section_cpu = clock.now();
+        let thread_cpu = (clock == SectionClock::Thread).then(thread_cpu_ns);
         let cpu = rusage::read();
+        let section_cpu = thread_cpu.unwrap_or_else(|| clock.at_edge(&cpu));
         let alloc = alloc::start();
         let t0 = mono_ns();
         Start {
@@ -472,7 +497,7 @@ impl Probes {
         let alloc = alloc::end(s.alloc);
         let _fw = alloc::framework();
         let cpu = rusage::read();
-        let section_cpu = s.clock.now();
+        let section_cpu = s.clock.at_edge(&cpu);
         let io = procfs::io();
         let spawns = match (&self.spawns, s.spawns) {
             (Ok(sp), Some(b)) => spawn::delta(b, sp.read()),
@@ -521,9 +546,11 @@ pub struct End {
     pub t1: u64,
     /// The resources of the interval.
     pub resources: Resources,
-    /// The section clock of [`Probes::start_with`], ns, after the
-    /// process's `getrusage`: the start of the framework section after the
-    /// window (rmp #272, #284, #291).
+    /// The section clock of [`Probes::start_with`] at the window's end,
+    /// ns: the start of the framework section after the window (rmp #272,
+    /// #284, #291). The thread's clock is read after the process's
+    /// `getrusage`; the process's clock is that `getrusage` reading itself
+    /// (rmp #296).
     pub section_cpu: u64,
 }
 
@@ -603,8 +630,10 @@ impl FrameworkRuns {
              tear-down, hooks, probes, statistics): median {:.1} µs elapsed (p90 {:.1}, max \
              {:.1}), median {:.1} µs CPU (p90 {:.1}, max {:.1}; CLOCK_PROCESS_CPUTIME_ID when no \
              measured code can run on another thread, which includes the lpg work the section \
-             starts on lpg's threads and lpg's background work meanwhile, rmp #291, else the \
-             running thread's CLOCK_THREAD_CPUTIME_ID, rmp #284), over {} runs; contained in \
+             starts on lpg's threads and lpg's background work meanwhile, rmp #291, and which \
+             at a window's edge is the window's own getrusage reading of the same runtime, in \
+             µs, rmp #296, else the running thread's CLOCK_THREAD_CPUTIME_ID, rmp #284), over \
+             {} runs; contained in \
              every enclosing sequence's figures (columns fwk[ms] and fwkCPU[ms]), never \
              subtracted",
             us(self.elapsed_at(0.5)),

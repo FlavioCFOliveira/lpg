@@ -1569,7 +1569,8 @@ impl ExportSink {
 
     /// Registers `dir` as [`ExportSink::register`] does, for an export
     /// whose bytes are counted and discarded ([`ExportSink::discarded`]):
-    /// no digest, no file (rmp #287).
+    /// no digest, no file (rmp #287). It starts no digest worker, so it
+    /// asks the system for no thread count (rmp #297).
     #[must_use]
     pub fn register_discarding(dir: &Path, name: &str) -> ExportSink {
         ExportSink::register_as(dir, name, true)
@@ -1579,7 +1580,9 @@ impl ExportSink {
         let sink = Arc::new(Sink {
             dir: dir.to_path_buf(),
             name: name.to_owned(),
-            workers: available_workers(),
+            // rmp #297: `available_parallelism` reads the cgroup files; a
+            // discarding sink never uses the count.
+            workers: if discard { 1 } else { available_workers() },
             discard,
             state: Mutex::new(SinkState::Waiting),
         });
@@ -1628,7 +1631,7 @@ impl ExportSink {
     ///
     /// No export wrote into the location (its database's storage is not a
     /// [`SinkStorage`]).
-    pub fn discarded(self) -> Result<u64, String> {
+    pub fn discarded(&self) -> Result<u64, String> {
         match &*self
             .sink
             .state
