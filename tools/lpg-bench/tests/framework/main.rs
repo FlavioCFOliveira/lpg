@@ -27,4 +27,5 @@ mod b217_digest;
 mod b246_framework;
 mod b259_fidelity;
 mod c2_results;
+mod c3_probes;
 mod c5_history;

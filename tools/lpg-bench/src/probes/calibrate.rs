@@ -10,8 +10,17 @@ use std::hint::black_box;
 
 use super::{Probes, mono_ns, procfs, rusage};
 
-/// Repetitions of each measurement; costs are medians over them.
+/// Repetitions of the cheap measurements (the clock, `getrusage`, an
+/// allocation); costs are medians over them. They stay at 1001: a
+/// `getrusage` costs about 680 or 850-950 ns depending on the machine's
+/// state, which switches every few hundred µs, and 1001 rounds (about
+/// 0.8 ms) span both, where 101 do not (rmp #261 FINDING).
 pub const ROUNDS: usize = 1001;
+
+/// Repetitions of the costly measurements (the `/proc/self` reads and
+/// the empty interval with every probe); 101 since rmp #261 (from 1001,
+/// which took most of the 92.6 ms calibration).
+pub const PROBE_ROUNDS: usize = 101;
 
 /// A task shorter than this many empty intervals is flagged (spec: "a task
 /// shorter than 100 times the probe cost").
@@ -57,12 +66,17 @@ pub struct Calibration {
     pub residual_syscr: u64,
 }
 
-/// Pairs per batch of the overhead calibration on one thread, and batches.
-const OVH_PAIRS: u64 = 1000;
-const OVH_SAMPLES: usize = 101;
-/// Pairs per thread per batch with several threads, and batches.
-const OVH_MT_PAIRS: u64 = 5_000;
-const OVH_MT_SAMPLES: usize = 11;
+/// Pairs per batch of the overhead calibration on one thread, and batches
+/// (rmp #261: 21 batches of 500 pairs, from 101 of 1000).
+const OVH_PAIRS: u64 = 500;
+const OVH_SAMPLES: usize = 21;
+/// Pairs per thread per batch with several threads, and batches (rmp
+/// #261: 5 batches of 800 pairs on threads started once, from 11 batches
+/// of 5 000 on threads started per batch). The pairs are the
+/// calibration's allocations: 2 x 5 x 850 x 16 threads (with the untimed
+/// warm-up pairs of `alloc::pair_ns`) is 136 000, against 1.76 million.
+const OVH_MT_PAIRS: u64 = 800;
+const OVH_MT_SAMPLES: usize = 5;
 /// The most threads of the contended calibration.
 const OVH_MAX_THREADS: usize = 16;
 
@@ -161,9 +175,9 @@ fn median_i(mut v: Vec<i64>) -> i64 {
     v[v.len() / 2]
 }
 
-fn time(mut f: impl FnMut()) -> u64 {
-    let mut v = Vec::with_capacity(ROUNDS);
-    for _ in 0..ROUNDS {
+fn time(rounds: usize, mut f: impl FnMut()) -> u64 {
+    let mut v = Vec::with_capacity(rounds);
+    for _ in 0..rounds {
         let a = mono_ns();
         f();
         let b = mono_ns();
@@ -187,16 +201,16 @@ impl Calibration {
             }
         }
         let timer_pair_ns = median(pair);
-        let rusage_ns = time(|| {
+        let rusage_ns = time(ROUNDS, || {
             black_box(rusage::read().ok());
         });
-        let status_ns = time(|| {
+        let status_ns = time(PROBE_ROUNDS, || {
             black_box(procfs::memory().ok());
         });
-        let io_ns = time(|| {
+        let io_ns = time(PROBE_ROUNDS, || {
             black_box(procfs::io().ok());
         });
-        let alloc_pair_ns = time(|| {
+        let alloc_pair_ns = time(ROUNDS, || {
             black_box(vec![0u8; 64]);
         });
         let alloc_overhead = if super::alloc::counting() {
@@ -204,16 +218,16 @@ impl Calibration {
         } else {
             Err(super::alloc::NOT_COUNTED.to_owned())
         };
-        let mut empty = Vec::with_capacity(ROUNDS);
-        let mut whole = Vec::with_capacity(ROUNDS);
+        let mut empty = Vec::with_capacity(PROBE_ROUNDS);
+        let mut whole = Vec::with_capacity(PROBE_ROUNDS);
         let (mut cpu, mut allocs, mut bytes, mut rchar, mut syscr) = (
-            Vec::with_capacity(ROUNDS),
-            Vec::with_capacity(ROUNDS),
-            Vec::with_capacity(ROUNDS),
-            Vec::with_capacity(ROUNDS),
-            Vec::with_capacity(ROUNDS),
+            Vec::with_capacity(PROBE_ROUNDS),
+            Vec::with_capacity(PROBE_ROUNDS),
+            Vec::with_capacity(PROBE_ROUNDS),
+            Vec::with_capacity(PROBE_ROUNDS),
+            Vec::with_capacity(PROBE_ROUNDS),
         );
-        for _ in 0..ROUNDS {
+        for _ in 0..PROBE_ROUNDS {
             let w0 = mono_ns();
             let s = probes.start();
             let t0 = s.t0;
@@ -286,9 +300,9 @@ impl Calibration {
                  ({:.1} counted − {:.1} uncounted), {:.1} ns per thread with {} threads allocating \
                  at once ({:.1} − {:.1}); allocation-sensitive figures (elapsed time, time per \
                  operation) contain it: allocProbe = allocations × the one-thread figure, × the \
-                 contended figure (an upper bound) for a shared run; heap peaks are exact with \
-                 one allocating thread and low by less than {} KiB per thread allocating at \
-                 once otherwise\n{}",
+                 contended figure (an upper bound) for a shared run; heap peaks are exact when \
+                 one allocator stripe counted events in the window and within {} KiB per such \
+                 stripe otherwise (at most one stripe per thread that allocated or freed)\n{}",
                 o.per_alloc_ns(),
                 o.counted_ns,
                 o.uncounted_ns,
@@ -310,7 +324,8 @@ impl Calibration {
     #[must_use]
     pub fn text(&self) -> String {
         format!(
-            "------------> probe calibration ({ROUNDS} rounds, medians)\n\
+            "------------> probe calibration (medians of {ROUNDS} rounds for the clock, getrusage \
+             and the allocation, of {PROBE_ROUNDS} for the /proc reads and the empty interval)\n\
              timer pair: {} ns; timer resolution: {} ns\n\
              getrusage: {} ns; /proc/self/status: {} ns; /proc/self/io: {} ns\n\
              allocation + free (64 B, counting allocator): {} ns\n\
@@ -340,6 +355,7 @@ impl Calibration {
     pub fn json(&self) -> serde_json::Value {
         serde_json::json!({
             "rounds": ROUNDS,
+            "probe_rounds": PROBE_ROUNDS,
             "timer_pair_ns": self.timer_pair_ns,
             "timer_resolution_ns": self.timer_resolution_ns,
             "getrusage_ns": self.rusage_ns,

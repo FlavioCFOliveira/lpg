@@ -1,4 +1,4 @@
-# mod-alloc 1.1.0, vendored with four patches
+# mod-alloc 1.1.0, vendored with five patches
 
 * **Source:** crates.io `mod-alloc` 1.1.0 (Apache-2.0, Copyright James
   Gober; `LICENSE` kept unchanged), repository
@@ -51,6 +51,55 @@
   framework's allocations inside the window as their own figure. Cost:
   one thread-local read on the path that already reads the thread's
   stripe.
+* **Patch 5** (`src/lib.rs`: `PEAK_BATCH_BYTES` 4 KiB, `NO_EVENT`,
+  `Stripe::windows`, `publish`, `flush`, `window_stripes`,
+  `close_window`, and the field `window_stripes` of `AllocStats`, set by
+  `Profiler::stop`; rmp #277): each window reports K, the stripes that
+  counted an allocation event (an allocation, a free or a reallocation)
+  inside it, and the batch of patch 3 is 4 KiB instead of 64 KiB. A
+  stripe records the windows open when it publishes (`Stripe::windows`,
+  one bit per window slot, cleared when the window closes); every stripe
+  that counted an event since its last publication publishes at the
+  window's close (`flush`, which `NO_EVENT` makes see a stripe whose
+  change came back to 0), so the stripes marked at the close are those
+  that counted an event inside the window. Cost: none on the allocation
+  path (the marks are made on the publication path); the first event
+  after a publication stores the stripe's highest value once more.
+  * **Bound.** Let B be the batch, L the true live bytes (the shared
+    total P plus every stripe's unpublished change u), L* its peak in the
+    window, and M the window's peak. Every publication raises M to P
+    before it plus m, the highest u of the publishing stripe since its
+    previous publication. A stripe that counted no event in the window
+    holds u = 0 throughout (the window's open flushes every stripe), and
+    after each event |u| < B on every stripe. (1) M ≥ L* − (K − 1)·B: the
+    first publication after the moment of L* (one comes at the latest at
+    the close) is by a counting stripe s with P unchanged since that
+    moment and m ≥ its u then, so it misses only the positive u of the
+    other K − 1 counting stripes. (2) M < L* + K·B: a raise by s exceeds
+    L at the time it reached m only by what other stripes published
+    since, which L also gained except for their unpublished u (> −B each,
+    0 for the last to publish) and the drop of s's own u since (< 2B).
+    So |M − L*| < K·B, and M = L* when K ≤ 1. lpg-bench reports a peak
+    above start only when it is at least K·B (`probes::alloc`).
+  * **Exception.** The counters are relaxed atomics updated in several
+    instructions: a publication by another thread (a reader's flush)
+    that falls between a thread's update of its stripe's change and of
+    its highest value can drop that value or store it once after it was
+    published, which moves one raise by less than one batch. Threads
+    that share a stripe (only beyond 64 threads created) race the same
+    way. Packing a stripe's change and highest value into one word
+    updated by compare-and-swap removes the race, but raised the
+    calibrated counting overhead per pair by 30-90 % in a
+    microbenchmark (rmp #277 DECISION), so it was not taken.
+  * **Why 4 KiB.** With 64 KiB, 340 of 364 leaf runs of the reduced
+    commit suite had peaks below the bound (rmp #275 FINDING 2450). A
+    stripe publishes only when its net change reaches a batch, so blocks
+    allocated and freed around a level never publish: the calibrated
+    counting overhead per allocation is unchanged (rmp #277 TEST), and a
+    thread that grows by blocks of 4 KiB or more publishes at every
+    event (a microbenchmark of 1 000 allocations of 4 KiB per thread:
+    about +35 ns per pair on one thread, +110 ns with 4 threads, on a
+    pair of about 1.6-2.4 µs).
 * **Why vendored:** lpg-bench forbids `unsafe`, so it cannot define its own
   `GlobalAlloc`; no later release of `mod-alloc` exists (crates.io index,
   2026-12-14). Wired through `[patch.crates-io]` in lpg-bench's

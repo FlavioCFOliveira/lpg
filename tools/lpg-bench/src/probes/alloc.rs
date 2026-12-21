@@ -16,10 +16,11 @@
 //! and built optimised (rmp #122 DECISION): its probe allocation survives
 //! optimisation, counting can be turned off, live bytes are counted
 //! per thread stripe, published to the shared totals once per
-//! `mod_alloc::PEAK_BATCH_BYTES` (rmp #217): peaks are exact with one
-//! allocating thread and low by less than one batch per thread allocating
-//! at once otherwise; and a thread can count its allocations aside
-//! (rmp #246).
+//! `mod_alloc::PEAK_BATCH_BYTES` (rmp #217; 4 KiB since rmp #277), a
+//! thread can count its allocations aside (rmp #246), and each window
+//! reports the stripes that counted an allocation event inside it
+//! (rmp #277): a window's peak is within one batch per such stripe of
+//! the true peak, and exact with one.
 //!
 //! **Framework allocations** (rmp #246). The executor counts its own work
 //! aside on its threads ([`framework`]): the probes, the hooks, the
@@ -108,20 +109,25 @@ pub struct AllocDelta {
     pub peak_available: bool,
     /// Change of live blocks (allocations minus frees, `realloc` excluded).
     pub live_blocks: i64,
-    /// Threads that could allocate in the window (rmp #275; the largest
-    /// over aggregated runs), 0 when unknown: with more than one, the peak
-    /// is exact only to [`PEAK_RESOLUTION_BYTES`] per thread.
-    pub peak_threads: u64,
+    /// The allocator's counter stripes that counted an allocation event
+    /// inside the window (rmp #277; the largest over aggregated runs): with
+    /// more than one, the peak is exact only to [`PEAK_RESOLUTION_BYTES`]
+    /// per stripe. A thread counts into one stripe (threads share one only
+    /// past 64), so it is at most the threads that allocated or freed in
+    /// the window. Before rmp #277 it was the threads alive in the window
+    /// (rmp #275); 0 also when the window was unavailable.
+    pub peak_stripes: u64,
     /// Runs whose peak above their start is below their counting
     /// resolution, or whose thread count is unknown (rmp #275).
     pub peak_unresolved_runs: u64,
 }
 
-/// The allocator's counting resolution per thread (rmp #275):
-/// `mod_alloc::PEAK_BATCH_BYTES` (rmp #217). A thread publishes its live
+/// The allocator's counting resolution per stripe (rmp #275, #277):
+/// `mod_alloc::PEAK_BATCH_BYTES`, 4 KiB. A stripe publishes its live
 /// bytes to the shared total once its unpublished change reaches this
-/// much, so with several threads allocating or freeing at once a window's
-/// peak is off by less than this much per thread.
+/// much, so a window's peak is off by less than this much per stripe
+/// that counted an event in the window (`vendor/mod-alloc/VENDORED.md`,
+/// patch 5, for the proof), and exact when one stripe did.
 pub const PEAK_RESOLUTION_BYTES: u64 = mod_alloc::PEAK_BATCH_BYTES;
 
 impl AllocDelta {
@@ -137,26 +143,27 @@ impl AllocDelta {
         self.peak_bytes += o.peak_bytes;
         self.peak_available &= o.peak_available;
         self.live_blocks += o.live_blocks;
-        self.peak_threads = self.peak_threads.max(o.peak_threads);
+        self.peak_stripes = self.peak_stripes.max(o.peak_stripes);
         self.peak_unresolved_runs += o.peak_unresolved_runs;
     }
 
-    /// The counting resolution of the peak (rmp #275): 0 with one thread
-    /// (the peak is exact), else [`PEAK_RESOLUTION_BYTES`] per thread.
+    /// The counting resolution of the peak (rmp #275, #277): 0 with at
+    /// most one stripe (the peak is exact), else [`PEAK_RESOLUTION_BYTES`]
+    /// per stripe.
     #[must_use]
     pub fn peak_resolution_bytes(&self) -> u64 {
-        if self.peak_threads <= 1 {
+        if self.peak_stripes <= 1 {
             0
         } else {
-            PEAK_RESOLUTION_BYTES.saturating_mul(self.peak_threads)
+            PEAK_RESOLUTION_BYTES.saturating_mul(self.peak_stripes)
         }
     }
 
-    /// Records the threads that could allocate in this run's window
-    /// (`None`: unknown), and whether its peak above start is at or above
-    /// the counting resolution they give (rmp #275).
+    /// Records the stripes that counted an allocation event in this run's
+    /// window (`None`: unknown), and whether its peak above start is at or
+    /// above the counting resolution they give (rmp #275, #277).
     pub fn set_resolution(&mut self, threads: Option<u64>) {
-        self.peak_threads = threads.unwrap_or(0);
+        self.peak_stripes = threads.unwrap_or(0);
         let resolved = match threads {
             None => false,
             Some(_) => self.peak_above_start() >= self.peak_resolution_bytes(),
@@ -172,15 +179,15 @@ impl AllocDelta {
     /// # Errors
     ///
     /// [`PEAK_UNAVAILABLE`], [`PEAK_BELOW_RESOLUTION`] or
-    /// [`PEAK_THREADS_UNKNOWN`]: for an aggregate, when any of its runs is
+    /// [`PEAK_STRIPES_UNKNOWN`]: for an aggregate, when any of its runs is
     /// so.
     pub fn peak_above_start_measured(&self) -> Result<u64, String> {
         if !self.peak_available {
             return Err(PEAK_UNAVAILABLE.to_owned());
         }
         if self.peak_unresolved_runs > 0 {
-            return Err(if self.peak_threads == 0 {
-                PEAK_THREADS_UNKNOWN.to_owned()
+            return Err(if self.peak_stripes == 0 {
+                PEAK_STRIPES_UNKNOWN.to_owned()
             } else {
                 PEAK_BELOW_RESOLUTION.to_owned()
             });
@@ -221,9 +228,13 @@ pub fn stop_counting() {
 
 /// The time of one 64-byte allocation and its free, ns: the median of
 /// `samples` batches of `pairs` pairs, counted or not. With `threads` > 1,
-/// each batch runs `pairs` pairs on each of `threads` threads started
+/// each batch runs `pairs` pairs on each of `threads` threads released
 /// together (a barrier), each timing its own loop, and the batch's figure
 /// is their mean: the threads allocate at once, as a parallel task's do.
+/// The threads are started once for all the batches (rmp #261: a start
+/// per batch cost 16 thread creations and their allocations per batch),
+/// and each runs 50 untimed pairs after the barrier before it times its
+/// batch.
 /// Counting is switched off only around the uncounted batches, whose
 /// blocks (the pairs', the threads' own) are all freed before it is
 /// switched back, so the live counters do not drift; the caller runs it
@@ -231,6 +242,8 @@ pub fn stop_counting() {
 /// before any task).
 #[must_use]
 pub fn pair_ns(threads: usize, pairs: u64, samples: usize, counted: bool) -> f64 {
+    // Untimed pairs after each barrier with several threads (rmp #261).
+    const WARM_PAIRS: u64 = 50;
     fn batch(pairs: u64) -> u64 {
         let t0 = super::mono_ns();
         for _ in 0..pairs {
@@ -240,35 +253,60 @@ pub fn pair_ns(threads: usize, pairs: u64, samples: usize, counted: bool) -> f64
         }
         super::mono_ns() - t0
     }
+    let samples = samples.max(1);
+    // ns per batch, summed over the threads; allocated before counting
+    // is switched off, and every block allocated while it is off is freed
+    // before it is switched back.
+    let mut sums = vec![0u64; samples];
     let was = mod_alloc::counting();
-    let mut v = Vec::with_capacity(samples);
-    for _ in 0..samples {
-        if !counted {
-            mod_alloc::set_counting(false);
-        }
-        let ns = if threads <= 1 {
-            batch(pairs)
-        } else {
-            let start = std::sync::Barrier::new(threads);
-            let total: u64 = std::thread::scope(|s| {
-                let hs: Vec<_> = (0..threads)
-                    .map(|_| {
-                        s.spawn(|| {
-                            start.wait();
-                            batch(pairs)
-                        })
-                    })
-                    .collect();
-                hs.into_iter().map(|h| h.join().unwrap_or(0)).sum()
-            });
-            total / threads as u64
-        };
-        mod_alloc::set_counting(was);
-        #[allow(clippy::cast_precision_loss)]
-        v.push(ns as f64 / pairs.max(1) as f64);
+    if !counted {
+        mod_alloc::set_counting(false);
     }
-    v.sort_by(f64::total_cmp);
-    v.get(v.len() / 2).copied().unwrap_or(0.0)
+    if threads <= 1 {
+        for s in &mut sums {
+            *s = batch(pairs);
+        }
+    } else {
+        let start = std::sync::Barrier::new(threads);
+        let per: Vec<Vec<u64>> = std::thread::scope(|sc| {
+            let hs: Vec<_> = (0..threads)
+                .map(|_| {
+                    sc.spawn(|| {
+                        let mut out = Vec::with_capacity(samples);
+                        for _ in 0..samples {
+                            start.wait();
+                            // Untimed, so that the batch starts on a thread
+                            // already running after the barrier's wake-up.
+                            for _ in 0..WARM_PAIRS {
+                                std::hint::black_box(Vec::<u8>::with_capacity(
+                                    std::hint::black_box(64),
+                                ));
+                            }
+                            out.push(batch(pairs));
+                        }
+                        out
+                    })
+                })
+                .collect();
+            hs.into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        for p in &per {
+            for (s, ns) in sums.iter_mut().zip(p) {
+                *s += ns;
+            }
+        }
+        drop(per);
+    }
+    mod_alloc::set_counting(was);
+    // The median batch; dividing by the same threads and pairs keeps the
+    // order, so the sums are sorted in place.
+    sums.sort_unstable();
+    #[allow(clippy::cast_precision_loss)]
+    {
+        sums[sums.len() / 2] as f64 / threads.max(1) as f64 / pairs.max(1) as f64
+    }
 }
 
 /// Opens an interval.
@@ -300,13 +338,13 @@ pub fn end(s: AllocStart) -> Result<AllocDelta, String> {
         }
         return Err(NOT_COUNTED.to_owned());
     }
-    let (peak_bytes, peak_available) = match s.window {
+    let (peak_bytes, peak_available, stripes) = match s.window {
         Some(w) => {
-            let p = w.stop().peak_bytes;
+            let st = w.stop();
             OPEN_WINDOWS.fetch_sub(1, Ordering::Relaxed);
-            (p, true)
+            (st.peak_bytes, true, Some(st.window_stripes))
         }
-        None => (0, false),
+        None => (0, false, None),
     };
     let now = crate::ALLOCATOR.snapshot();
     let bytes = now.total_bytes.wrapping_sub(s.snap.total_bytes);
@@ -317,7 +355,7 @@ pub fn end(s: AllocStart) -> Result<AllocDelta, String> {
     let live_blocks = now.live_count as i64 - s.snap.live_count as i64;
     #[allow(clippy::cast_sign_loss, clippy::cast_possible_wrap)]
     let freed_bytes = (bytes.wrapping_add(framework_bytes) as i64 - live_change).max(0) as u64;
-    Ok(AllocDelta {
+    let mut d = AllocDelta {
         count: now.alloc_count.wrapping_sub(s.snap.alloc_count),
         bytes,
         framework_count: now.aside_alloc_count.wrapping_sub(s.snap.aside_alloc_count),
@@ -327,11 +365,13 @@ pub fn end(s: AllocStart) -> Result<AllocDelta, String> {
         peak_bytes,
         peak_available,
         live_blocks,
-        // Set by the probes from the window's threads (`set_resolution`);
-        // until then, unknown.
-        peak_threads: 0,
-        peak_unresolved_runs: u64::from(peak_available),
-    })
+        peak_stripes: 0,
+        peak_unresolved_runs: 0,
+    };
+    // rmp #277: the stripes that counted an event in the window give the
+    // counting resolution of its peak.
+    d.set_resolution(stripes);
+    Ok(d)
 }
 
 /// Why the deallocation count is not reported (Reporting honesty, rule 3).
@@ -340,15 +380,18 @@ pub const FREES_UNAVAILABLE: &str = "mod-alloc 1.1.0 counts no deallocation even
 
 /// Why a peak above start below the counting resolution is not reported
 /// (rmp #275, FINDING 2388).
-pub const PEAK_BELOW_RESOLUTION: &str = "below the allocator's counting resolution (64 KiB x N threads, N the threads alive \
-     in the run's window): each thread publishes its live bytes every 64 KiB \
-     (mod_alloc::PEAK_BATCH_BYTES, rmp #217), so a smaller rise is not measured, and it is not \
-     printed as 0";
+pub const PEAK_BELOW_RESOLUTION: &str = "below the allocator's counting resolution (4 KiB x N, N the allocator stripes \
+     that counted an allocation or free in the run's window, at most the threads that did): \
+     each stripe publishes its live bytes every 4 KiB (mod_alloc::PEAK_BATCH_BYTES, rmp #217, \
+     #277), so the peak is off by less than 4 KiB x N; a smaller rise is not measured, and it \
+     is not printed as 0";
 
-/// Why a peak above start is not reported when the window's threads are
-/// unknown (rmp #275).
-pub const PEAK_THREADS_UNKNOWN: &str = "the process's threads could not be read (/proc/self/status), so the allocator's \
-     counting resolution (64 KiB x N threads) of the peak is unknown";
+/// Why a peak above start is not reported when the window's stripes are
+/// unknown (rmp #275, #277; the allocator always reports them for a
+/// window, so only a caller of [`AllocDelta::set_resolution`] with `None`
+/// meets it).
+pub const PEAK_STRIPES_UNKNOWN: &str = "the allocator stripes that counted an event in the run's window are unknown, so the \
+     allocator's counting resolution (4 KiB x N) of the peak is unknown";
 
 /// Why a peak is not reported.
 pub const PEAK_UNAVAILABLE: &str =

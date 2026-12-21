@@ -339,13 +339,14 @@ fn compact_latency_percentiles_equal_hdrhistogram() {
     }
 }
 
-/// rmp #275: below the allocator's counting resolution (64 KiB per thread
-/// that could allocate) a run's peak above its start is unavailable with
-/// the reason, never 0; at or above it, it is the measured value. One
-/// thread is exact at any size.
+/// rmp #275, #277: below the allocator's counting resolution (4 KiB per
+/// stripe that counted an allocation or free in the window) a run's peak
+/// above its start is unavailable with the reason, never 0; at or above
+/// it, it is the measured value. One counting stripe is exact at any size,
+/// and an idle thread does not count.
 #[test]
 fn peak_above_start_below_the_resolution_is_unavailable() {
-    assert_eq!(PEAK_RESOLUTION_BYTES, 64 << 10, "the reasons say 64 KiB");
+    assert_eq!(PEAK_RESOLUTION_BYTES, 4 << 10, "the reasons say 4 KiB");
     let delta = |peak_above: u64| AllocDelta {
         start_bytes: 1 << 20,
         peak_bytes: (1 << 20) + peak_above,
@@ -354,7 +355,7 @@ fn peak_above_start_below_the_resolution_is_unavailable() {
     };
     let mut a = delta(6_000);
     a.set_resolution(Some(17));
-    assert_eq!(a.peak_resolution_bytes(), 17 * (64 << 10));
+    assert_eq!(a.peak_resolution_bytes(), 17 * (4 << 10));
     assert_eq!(
         a.peak_above_start_measured().err().as_deref(),
         Some(PEAK_BELOW_RESOLUTION)
@@ -377,7 +378,8 @@ fn peak_above_start_below_the_resolution_is_unavailable() {
     assert_eq!(x.peak_unresolved_runs, 1);
     assert!(x.peak_above_start_measured().is_err());
 
-    // Real windows: a second thread is alive, so N ≥ 2.
+    // Real windows: a second thread is alive but idle, so K = 1 and the
+    // small peak is measured exactly.
     const BIG: usize = 8 << 20;
     let log = Arc::new(Log::default());
     let mut reg = support::registry(&log);
@@ -400,23 +402,23 @@ fn peak_above_start_below_the_resolution_is_unavailable() {
     let _ = idle.join();
     let small = &stats_of(&b, "Small")[0];
     let sa = small.resources.alloc.as_ref().unwrap();
-    assert!(sa.peak_threads >= 2, "{sa:?}");
-    assert_eq!(
-        sa.peak_above_start_measured().err().as_deref(),
-        Some(PEAK_BELOW_RESOLUTION),
-        "{sa:?}"
-    );
+    assert_eq!(sa.peak_stripes, 1, "{sa:?}");
+    // The window holds the task's 6 000 B buffer plus the small blocks of
+    // the task call itself, all on one stripe: the peak is exact and at
+    // least the buffer.
+    let sp = sa.peak_above_start_measured().unwrap();
+    assert!((6_000..6_000 + 4096).contains(&sp), "{sa:?}");
     let big = &stats_of(&b, "Big")[0];
     let ba = big.resources.alloc.as_ref().unwrap();
     let p = ba.peak_above_start_measured().unwrap();
     assert!(p >= BIG as u64 && p <= BIG as u64 + 4096, "{ba:?}");
     let text = render(&b, &[small.clone(), big.clone()]);
-    assert_eq!(cell(&text, "Small", "avgPeakUp[B]"), "n/a", "{text}");
-    assert_eq!(cell(&text, "Big", "avgPeakUp[B]"), p.to_string(), "{text}");
-    assert!(
-        text.contains(&format!("n/a in avgPeakUp[B]: {PEAK_BELOW_RESOLUTION}")),
+    assert_eq!(
+        cell(&text, "Small", "avgPeakUp[B]"),
+        sp.to_string(),
         "{text}"
     );
+    assert_eq!(cell(&text, "Big", "avgPeakUp[B]"), p.to_string(), "{text}");
 }
 
 fn competitor(name: &str, cpu_us: f64, elapsed_ns: u64) -> Competitor {

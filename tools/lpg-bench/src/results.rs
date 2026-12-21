@@ -145,7 +145,7 @@ impl<'a> Line<'a> {
                 w.reason("peak_bytes", alloc::PEAK_UNAVAILABLE);
             }
             w.field("peak_resolution_bytes", &a.peak_resolution_bytes());
-            w.field("peak_threads", &a.peak_threads);
+            w.field("peak_stripes", &a.peak_stripes);
             w.field("start_bytes", &a.start_bytes);
             w.close();
         });
@@ -421,7 +421,7 @@ pub fn reasons_json(run: &PerfRunData) -> Value {
     put("frees", alloc::FREES_UNAVAILABLE);
     put("peak_windows", alloc::PEAK_UNAVAILABLE);
     put("peak_resolution", alloc::PEAK_BELOW_RESOLUTION);
-    put("peak_threads", alloc::PEAK_THREADS_UNKNOWN);
+    put("peak_stripes", alloc::PEAK_STRIPES_UNKNOWN);
     put("alloc_off", alloc::NOT_COUNTED);
     put("space", crate::probes::SPACE_NOT_MEASURED);
     put("shared", crate::probes::SHARED_OVERLAP);

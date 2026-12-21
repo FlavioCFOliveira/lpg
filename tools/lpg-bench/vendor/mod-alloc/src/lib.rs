@@ -122,13 +122,15 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, 
 // live counters moved into the stripes too.
 const STRIPES: usize = 64;
 
-/// lpg-bench patch 3 (VENDORED.md): a stripe publishes its live-byte
-/// change to the shared total once it reaches this many bytes either
-/// way, and at every read ([`ModAlloc::snapshot`], a window's start and
-/// end). Between publications a peak is missed by at most this much per
-/// stripe that holds unpublished bytes; with one allocating thread the
-/// peaks are exact.
-pub const PEAK_BATCH_BYTES: u64 = 64 << 10;
+/// lpg-bench patches 3 and 5 (VENDORED.md): a stripe publishes its
+/// live-byte change to the shared total once it reaches this many bytes
+/// either way, and at every read ([`ModAlloc::snapshot`], a window's
+/// start and end). A window's peak is within this much, times the
+/// stripes that counted an allocation event inside the window
+/// ([`AllocStats::window_stripes`]), of the true peak of the live bytes,
+/// and exact when one stripe did (VENDORED.md, patch 5, states the proof
+/// and its one exception).
+pub const PEAK_BATCH_BYTES: u64 = 4 << 10;
 
 /// The same for live blocks ([`PEAK_BATCH_BYTES`]).
 pub const PEAK_BATCH_BLOCKS: u64 = 64;
@@ -363,9 +365,18 @@ struct Stripe {
     bytes: AtomicI64,
     blocks: AtomicI64,
     // The highest `bytes` and `blocks` since the last publication.
+    // Patch 5: `max_bytes` is `NO_EVENT` until the first event after a
+    // publication, so that a flush publishes every stripe that counted an
+    // event since, even one whose change is back to 0.
     max_bytes: AtomicI64,
     max_blocks: AtomicI64,
+    // Patch 5: bit `i` set when the stripe published while profiling
+    // window `i` was open; cleared when the window closes.
+    windows: AtomicU32,
 }
+
+// Patch 5: `Stripe::max_bytes` before the first event after a publication.
+const NO_EVENT: i64 = i64::MIN;
 
 impl Stripe {
     // Only used as the repeat operand that builds the array in the
@@ -378,8 +389,9 @@ impl Stripe {
         aside_total_bytes: AtomicU64::new(0),
         bytes: AtomicI64::new(0),
         blocks: AtomicI64::new(0),
-        max_bytes: AtomicI64::new(0),
+        max_bytes: AtomicI64::new(NO_EVENT),
         max_blocks: AtomicI64::new(0),
+        windows: AtomicU32::new(0),
     };
 }
 
@@ -581,6 +593,7 @@ impl ModAlloc {
                 .max(live_count),
             aside_alloc_count,
             aside_total_bytes,
+            window_stripes: 0,
         }
     }
 
@@ -697,15 +710,16 @@ impl ModAlloc {
         }
     }
 
-    // Moves stripe `s`'s unpublished change into the shared totals and
+    // Moves stripe `s`'s unpublished change into the shared totals,
     // raises the peaks to the totals before it plus the highest change
-    // the stripe reached since its last publication.
+    // the stripe reached since its last publication, and (patch 5) marks
+    // the stripe in every window open now.
     #[cold]
     #[inline(never)]
     fn publish(&self, s: &Stripe) {
         let b = s.bytes.swap(0, Ordering::Relaxed);
         let c = s.blocks.swap(0, Ordering::Relaxed);
-        let mb = s.max_bytes.swap(0, Ordering::Relaxed).max(b).max(0);
+        let mb = s.max_bytes.swap(NO_EVENT, Ordering::Relaxed).max(b).max(0);
         let mc = s.max_blocks.swap(0, Ordering::Relaxed).max(c).max(0);
         let g = self.live.current_bytes.fetch_add(b, Ordering::Relaxed);
         let l = self.live.live_count.fetch_add(c, Ordering::Relaxed);
@@ -713,16 +727,22 @@ impl ModAlloc {
             clamp_non_negative(g.wrapping_add(mb)),
             clamp_non_negative(l.wrapping_add(mc)),
         );
+        let open = self.peaks.windows_active.load(Ordering::Relaxed);
+        if open != 0 && s.windows.load(Ordering::Relaxed) & open != open {
+            s.windows.fetch_or(open, Ordering::Relaxed);
+        }
     }
 
     // Publishes every stripe that holds a change or a high value (patch
-    // 3): after it, with no allocation running, the shared totals are
-    // the live values and the peaks hold every high reached before.
+    // 3), and (patch 5) every stripe that counted an event since its last
+    // publication: after it, with no allocation running, the shared
+    // totals are the live values and the peaks hold every high reached
+    // before.
     fn flush(&self) {
         for s in &self.stripes {
             if s.bytes.load(Ordering::Relaxed) != 0
                 || s.blocks.load(Ordering::Relaxed) != 0
-                || s.max_bytes.load(Ordering::Relaxed) != 0
+                || s.max_bytes.load(Ordering::Relaxed) != NO_EVENT
                 || s.max_blocks.load(Ordering::Relaxed) != 0
             {
                 self.publish(s);
@@ -828,11 +848,35 @@ impl ModAlloc {
         }
     }
 
+    // Patch 5: the stripes that published while window `slot` was open:
+    // read after `window_peaks`, whose flush publishes every stripe that
+    // counted an event since its last publication, these are the stripes
+    // that counted an event inside the window.
+    pub(crate) fn window_stripes(&self, slot: usize) -> u64 {
+        if slot >= WINDOW_SLOTS {
+            return 0;
+        }
+        let bit = 1u32 << slot;
+        self.stripes
+            .iter()
+            .filter(|s| s.windows.load(Ordering::Relaxed) & bit != 0)
+            .count() as u64
+    }
+
     pub(crate) fn close_window(&self, slot: usize) {
         if slot < WINDOW_SLOTS {
+            let bit = 1u32 << slot;
             self.peaks
                 .windows_active
-                .fetch_and(!(1u32 << slot), Ordering::AcqRel);
+                .fetch_and(!bit, Ordering::AcqRel);
+            // Patch 5: the next window in this slot starts unmarked. A
+            // publication racing this clear can leave the bit set, which
+            // only counts one stripe too many in that next window.
+            for s in &self.stripes {
+                if s.windows.load(Ordering::Relaxed) & bit != 0 {
+                    s.windows.fetch_and(!bit, Ordering::Relaxed);
+                }
+            }
         }
     }
 
@@ -1121,6 +1165,11 @@ pub struct AllocStats {
     pub aside_alloc_count: u64,
     /// Bytes allocated by threads counting aside, not in `total_bytes`.
     pub aside_total_bytes: u64,
+    /// From [`Profiler::stop`] with a window: the counter stripes that
+    /// counted an allocation event inside the window, which bound the
+    /// error of its peaks ([`PEAK_BATCH_BYTES`]; lpg-bench patch 5).
+    /// 0 otherwise.
+    pub window_stripes: u64,
 }
 
 /// Scoped profiler that captures a delta between start and stop.
@@ -1207,13 +1256,14 @@ impl Profiler {
             return zero_stats();
         };
         let now = handle.snapshot();
-        let (peak_bytes, peak_live_count) = match self.window.take() {
+        let (peak_bytes, peak_live_count, window_stripes) = match self.window.take() {
             Some(slot) => {
-                let peaks = handle.window_peaks(slot);
+                let (bytes, live) = handle.window_peaks(slot);
+                let stripes = handle.window_stripes(slot);
                 handle.close_window(slot);
-                peaks
+                (bytes, live, stripes)
             }
-            None => (now.peak_bytes, now.peak_live_count),
+            None => (now.peak_bytes, now.peak_live_count, 0),
         };
         AllocStats {
             alloc_count: now.alloc_count.saturating_sub(self.baseline.alloc_count),
@@ -1230,6 +1280,7 @@ impl Profiler {
             aside_total_bytes: now
                 .aside_total_bytes
                 .saturating_sub(self.baseline.aside_total_bytes),
+            window_stripes,
         }
     }
 }
@@ -1252,6 +1303,7 @@ pub(crate) fn zero_stats() -> AllocStats {
         peak_live_count: 0,
         aside_alloc_count: 0,
         aside_total_bytes: 0,
+        window_stripes: 0,
     }
 }
 
@@ -1525,6 +1577,66 @@ mod tests {
         let one = 10_000 * 64;
         assert!(peak >= one, "{peak}");
         assert!(peak <= THREADS as u64 * one, "{peak}");
+        a.close_window(w);
+    }
+
+    // lpg-bench patch 5: a window counts the stripes that counted an
+    // event inside it, including one whose change came back to 0 and one
+    // that only freed; stripes idle in the window are not counted, and
+    // the next window in the slot starts from none.
+    #[test]
+    fn windows_count_the_stripes_that_counted_an_event() {
+        let a = ModAlloc::new();
+        a.record_alloc(5, 1000); // before the window: not counted
+        let w = a.open_window().unwrap();
+        a.record_alloc(0, 100);
+        a.record_dealloc(0, 100); // back to 0
+        a.record_dealloc(1, 1000); // frees only
+        a.record_alloc(2, 10 * PEAK_BATCH_BYTES); // publishes at once
+        let _ = a.window_peaks(w);
+        assert_eq!(a.window_stripes(w), 3);
+        a.close_window(w);
+        let w = a.open_window().unwrap();
+        let _ = a.window_peaks(w);
+        assert_eq!(a.window_stripes(w), 0);
+        a.record_alloc(7, 8);
+        let _ = a.window_peaks(w);
+        assert_eq!(a.window_stripes(w), 1);
+        a.close_window(w);
+    }
+
+    // lpg-bench patch 5: with one stripe counting in the window, the peak
+    // is exact whatever the batch; with two, it is within one batch per
+    // stripe of the true peak (here 150 000 + 1 000 above the start).
+    #[test]
+    fn peaks_are_within_one_batch_per_counting_stripe() {
+        let a = ModAlloc::new();
+        a.record_alloc(3, 1_000_000);
+        let start = a.snapshot().current_bytes;
+        let w = a.open_window().unwrap();
+        a.record_alloc(0, 1000);
+        for _ in 0..50 {
+            a.record_alloc(1, 3000); // 150 000 on stripe 1
+        }
+        for _ in 0..50 {
+            a.record_dealloc(1, 3000);
+        }
+        a.record_dealloc(0, 1000);
+        let (peak, _) = a.window_peaks(w);
+        let k = a.window_stripes(w);
+        assert_eq!(k, 2);
+        let truth = start + 151_000;
+        assert!(peak.abs_diff(truth) < k * PEAK_BATCH_BYTES, "{peak} {truth}");
+        a.close_window(w);
+        let w = a.open_window().unwrap();
+        for _ in 0..50 {
+            a.record_alloc(1, 3000);
+        }
+        for _ in 0..50 {
+            a.record_dealloc(1, 3000);
+        }
+        assert_eq!(a.window_peaks(w).0, start + 150_000);
+        assert_eq!(a.window_stripes(w), 1);
         a.close_window(w);
     }
 

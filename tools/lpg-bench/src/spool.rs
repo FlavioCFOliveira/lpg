@@ -563,7 +563,7 @@ fn enc_resources(w: &mut W, x: &Resources) {
             peak_bytes,
             peak_available,
             live_blocks,
-            peak_threads,
+            peak_stripes,
             peak_unresolved_runs,
         } = a;
         for v in [
@@ -574,7 +574,7 @@ fn enc_resources(w: &mut W, x: &Resources) {
             *freed_bytes,
             *start_bytes,
             *peak_bytes,
-            *peak_threads,
+            *peak_stripes,
             *peak_unresolved_runs,
         ] {
             w.u64(v);
@@ -726,7 +726,7 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
             freed_bytes: r.u64()?,
             start_bytes: r.u64()?,
             peak_bytes: r.u64()?,
-            peak_threads: r.u64()?,
+            peak_stripes: r.u64()?,
             peak_unresolved_runs: r.u64()?,
             peak_available: r.bool()?,
             live_blocks: r.i64()?,
@@ -970,7 +970,7 @@ mod tests {
                     peak_bytes: 4,
                     peak_available: true,
                     live_blocks: -2,
-                    peak_threads: 5,
+                    peak_stripes: 5,
                     peak_unresolved_runs: 1,
                 }),
                 memory: Err("no /proc".to_owned()),
