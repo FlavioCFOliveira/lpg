@@ -23,8 +23,24 @@ fn main() {
         Ok(t) if !t.is_empty() => Path::new(&t).to_path_buf(),
         _ => Path::new(&manifest).join("../.."),
     };
-    for p in ["src", "Cargo.toml", ".git/HEAD", ".git/index"] {
+    for p in ["src", "Cargo.toml"] {
         println!("cargo:rerun-if-changed={}", repo.join(p).display());
+    }
+    // `.git` is a file in a linked worktree, where `.git/HEAD` and
+    // `.git/index` do not exist and would make every build rerun this
+    // script: ask git where they are.
+    for p in ["HEAD", "index"] {
+        let path = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "--path-format=absolute", "--git-path", p])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| repo.join(".git").join(p), std::path::PathBuf::from);
+        println!("cargo:rerun-if-changed={}", path.display());
     }
     println!("cargo:rerun-if-changed=src");
     // `Storage::allows_temp_locations` (rmp #251): the wrapper forwards it

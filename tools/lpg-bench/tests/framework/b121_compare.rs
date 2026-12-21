@@ -268,7 +268,8 @@ fn compare(name: &str, iterations: usize, sets: &[&str]) -> Compared {
         .and_then(|p| std::fs::read_to_string(p).ok())
         .map(|t| serde_json::from_str(&t).unwrap());
     // Every build directory of the comparison is gone.
-    let left: Vec<_> = std::fs::read_dir(lpg_bench::compare::BUILD_ROOT)
+    let root = lpg_bench::compare::target_root(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let left: Vec<_> = std::fs::read_dir(&root)
         .unwrap()
         .filter_map(Result::ok)
         .map(|e| e.file_name().to_string_lossy().into_owned())
