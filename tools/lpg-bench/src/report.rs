@@ -661,6 +661,17 @@ fn alloc_probe_above_1pct(
     elapsed > 0.0 && o.of(a.count, s.shared) > 0.01 * elapsed
 }
 
+/// The note of a row whose window holds window edges read with two
+/// clocks (rmp #304): their count and their calibrated framework CPU,
+/// which is in no section (per edge, the mean of the costs calibrated at
+/// each edge's thread count); shown, never subtracted.
+#[must_use]
+pub fn clock_edges_note(edges: u64, cal_ns: u64) -> String {
+    #[allow(clippy::cast_precision_loss)]
+    let us = cal_ns as f64 / edges.max(1) as f64 / 1e3;
+    format!("in no section: {edges} clock edges × {us:.2} µs (calibrated)")
+}
+
 fn notes(
     s: Option<&TaskStats>,
     failed: usize,
@@ -690,6 +701,11 @@ fn notes(
             .is_ok_and(|f| f.concurrent_sections > 0)
         {
             n.push("fwkConcurrent".to_owned());
+        }
+        if let Ok(f) = &s.resources.framework
+            && f.clock_edges > 0
+        {
+            n.push(clock_edges_note(f.clock_edges, f.clock_edge_cal_ns));
         }
     }
     if failed > 0 {
@@ -951,7 +967,14 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
          the release of a sequence's tasks) ran while measured code could run on another thread \
          (parallel or background tasks): the lpg work it started on lpg's threads is counted as \
          measured code in alloc[B], allocs[#], user[ms] and sys[ms], and its fwkCPU[ms] is the \
-         framework thread's CPU only (rmp #291); failed N = runs that failed, were refused or timed out\n",
+         framework thread's CPU only (rmp #291); in no section: N clock edges × c µs \
+         (calibrated) = the window holds N edges of windows read with two clocks (the thread \
+         clock of a clone of a parallel block of several threads or of a background task, and \
+         getrusage), c = the mean calibrated CPU between the two reads of one edge, each \
+         calibrated with as many threads reading at once as could be in a window then: about \
+         N × c of framework CPU in no section, counted in user[ms] and sys[ms] and in no \
+         fwkCPU[ms], shown and never subtracted (rmp #304); \
+         failed N = runs that failed, were refused or timed out\n",
     );
     out.push_str(
         "columns: alloc[B] and allocs[#] count the measured code only; fwkAlloc[B] = bytes the \

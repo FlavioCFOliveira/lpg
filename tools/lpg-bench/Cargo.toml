@@ -30,7 +30,7 @@ tokio = { version = "1.53.2", default-features = false, features = ["rt", "rt-mu
 # statvfs for the space printed by `compare` (rmp #121).
 rustix = { version = "1.1.5", features = ["time", "thread", "process", "fs"] }
 # getrusage(RUSAGE_SELF): rustix 1.1 has no getrusage (rmp #115 DECISION).
-nix = { version = "0.31.4", default-features = false, features = ["resource"] }
+nix = { version = "0.31.4", default-features = false, features = ["resource", "time"] }
 # Process-wide counting global allocator: allocation count, bytes, live
 # bytes and a peak per measurement window (rmp #115 DECISION).
 mod-alloc = { version = "1.1.0", default-features = false, features = ["counters"] }

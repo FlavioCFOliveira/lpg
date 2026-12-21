@@ -140,12 +140,13 @@ fn concurrent_sections_keep_the_thread_rule_and_label_the_rows() {
     let par = &stats_of(&b, "Par")[0];
     let f = par.resources.framework.as_ref().unwrap();
     // Per clone: its two sections and its thread's end (rmp #299), all
-    // concurrent; the spawning and the joining on the outer thread, both
-    // serial: no clone runs until every clone has started (rmp #302), and
-    // the clones have ended.
+    // concurrent; on the outer thread, the spawning and the joining, both
+    // serial (no clone runs until every clone has started, rmp #302; the
+    // clones have ended), and its section from the clones' start until it
+    // waits, concurrent (rmp #304).
     assert_eq!(
         (f.runs, f.sections, f.concurrent_sections),
-        (2, 8, 6),
+        (2, 9, 7),
         "{f:?}"
     );
     let a = par.resources.alloc.as_ref().unwrap();
@@ -168,7 +169,7 @@ fn concurrent_sections_keep_the_thread_rule_and_label_the_rows() {
     // concurrent, but it holds the clones'.
     let outer = &stats_of(&b, "Outer")[0];
     let fo = outer.resources.framework.as_ref().unwrap();
-    assert_eq!(fo.concurrent_sections, 6, "{fo:?}");
+    assert_eq!(fo.concurrent_sections, 7, "{fo:?}");
 }
 
 fn stat(name: &str, run: u64, elapsed: u64) -> TaskStats {

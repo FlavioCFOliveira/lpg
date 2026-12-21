@@ -686,12 +686,16 @@ fn enc_resources(w: &mut W, x: &Resources) {
             elapsed_ns,
             cpu_ns,
             concurrent_sections,
+            clock_edges,
+            clock_edge_cal_ns,
         } = f;
         w.u64(*sections);
         w.u64(*runs);
         w.u64(*elapsed_ns);
         w.u64(*cpu_ns);
         w.u64(*concurrent_sections);
+        w.u64(*clock_edges);
+        w.u64(*clock_edge_cal_ns);
     });
     w.bool(*overlap);
 }
@@ -825,6 +829,8 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
             elapsed_ns: r.u64()?,
             cpu_ns: r.u64()?,
             concurrent_sections: r.u64()?,
+            clock_edges: r.u64()?,
+            clock_edge_cal_ns: r.u64()?,
         })
     })?;
     let overlap = r.bool()?;
@@ -1007,6 +1013,8 @@ mod tests {
                     elapsed_ns: 5,
                     cpu_ns: 6,
                     concurrent_sections: 7,
+                    clock_edges: 8,
+                    clock_edge_cal_ns: 9,
                 }),
                 overlap: true,
             },

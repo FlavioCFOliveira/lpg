@@ -81,6 +81,22 @@ pub fn thread_cpu_ns() -> u64 {
     ns
 }
 
+/// The CPU clock of the thread `tid` of this process in nanoseconds, read
+/// from any thread (rmp #304): its clock id is
+/// `MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED)` = `(!tid << 3) | 6`, the
+/// Linux ABI value glibc's `pthread_getcpuclockid` returns
+/// (`include/linux/posix-timers_types.h`, `CPUCLOCK_PERTHREAD_MASK` 4,
+/// `CPUCLOCK_SCHED` 2). A blocked thread's reading is its runtime until it
+/// blocked. `None` when the thread has exited or the read fails.
+#[must_use]
+pub fn thread_cpu_ns_of(tid: i32) -> Option<u64> {
+    let id = nix::time::ClockId::from_raw(((!tid) << 3) | 6);
+    let t = nix::time::clock_gettime(id).ok()?;
+    #[allow(clippy::cast_sign_loss)]
+    let ns = t.tv_sec() as u64 * 1_000_000_000 + t.tv_nsec() as u64;
+    Some(ns)
+}
+
 /// `CLOCK_PROCESS_CPUTIME_ID` in nanoseconds: the CPU time of every
 /// thread of the process, those that have exited included (rmp #291). The
 /// kernel sums every thread's runtime with the pending runtime of the
@@ -215,6 +231,20 @@ pub struct FrameworkWork {
     /// thread's, and the lpg work they started on lpg's threads counts in
     /// the enclosing windows as measured code.
     pub concurrent_sections: u64,
+    /// Window edges with two clock reads (rmp #304): a window whose
+    /// section clock is the thread's (a clone of a parallel block of
+    /// several threads, a background task) reads that clock and the
+    /// process's `getrusage` at an edge, and the CPU between the two reads
+    /// is in no section and no window, so it is counted in the enclosing
+    /// windows' CPU and in no `fwkCPU`. Counted here, with their
+    /// calibrated cost ([`FrameworkWork::clock_edge_cal_ns`]); never
+    /// subtracted.
+    pub clock_edges: u64,
+    /// The calibrated CPU of those edges, ns: per edge, the cost
+    /// calibrated at the number of framework threads that could be in a
+    /// window at once ([`calibrate::Calibration::clock_edge_ns_at`]). A
+    /// calibration shown beside the figures, never subtracted.
+    pub clock_edge_cal_ns: u64,
 }
 
 impl FrameworkWork {
@@ -225,6 +255,8 @@ impl FrameworkWork {
         self.elapsed_ns += o.elapsed_ns;
         self.cpu_ns += o.cpu_ns;
         self.concurrent_sections += o.concurrent_sections;
+        self.clock_edges += o.clock_edges;
+        self.clock_edge_cal_ns += o.clock_edge_cal_ns;
     }
 
     /// `self - before`.
@@ -236,6 +268,8 @@ impl FrameworkWork {
             elapsed_ns: self.elapsed_ns - before.elapsed_ns,
             cpu_ns: self.cpu_ns - before.cpu_ns,
             concurrent_sections: self.concurrent_sections - before.concurrent_sections,
+            clock_edges: self.clock_edges - before.clock_edges,
+            clock_edge_cal_ns: self.clock_edge_cal_ns - before.clock_edge_cal_ns,
         }
     }
 }

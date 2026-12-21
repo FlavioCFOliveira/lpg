@@ -171,6 +171,9 @@ impl<'a> Line<'a> {
         });
         self.measure("framework", &r.framework, |w, f| {
             w.open();
+            // rmp #304: window edges read with two clocks.
+            w.field("clock_edge_cal_ns", &f.clock_edge_cal_ns);
+            w.field("clock_edges", &f.clock_edges);
             // rmp #291: sections measured with the thread clock while
             // measured code could run on another thread.
             w.field("concurrent_sections", &f.concurrent_sections);

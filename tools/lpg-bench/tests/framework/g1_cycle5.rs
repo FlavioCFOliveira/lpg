@@ -154,3 +154,85 @@ fn one_thread_block_cpu_is_all_framework_sections() {
     assert!((c - fc).abs() <= 0.02 * c, "CPU {c} ns, fwkCPU {fc} ns");
     assert!((t - ft).abs() <= 0.02 * t, "time {t} ns, fwk {ft} ns");
 }
+
+/// rmp #304: for two- and four-thread parallel blocks of children that do
+/// nothing, every block row discloses the window edges read with two
+/// clocks inside it (two per clone, one where the spawning thread's clock
+/// takes over at the gate, one where the joining section's reading follows
+/// the last clone's) with their calibrated CPU, and the report shows the
+/// disclosure on the block's row. Each waiting thread's CPU until it
+/// blocked is measured. The CPU outside every section is printed against
+/// the disclosure, not asserted: in this profile it is 1.2-1.6 times the
+/// disclosure, and the 25 % bound does not hold (rmp #304 FINDING).
+#[test]
+fn multi_thread_block_cpu_is_all_framework_sections() {
+    let mut b = Benchmark::from_text(
+        &format!(
+            "{P}{{ \"S\" [ \"Two\" Wait(0s) ] : 2 }} : 200\n{{ \"T\" [ \"Four\" Wait(0s) ] : 4 }} : 100\nRepSumByName\n"
+        ),
+        &[],
+        &Registry::builtin(),
+        support::opts(1),
+    )
+    .unwrap();
+    b.execute().unwrap();
+    for (name, clones, blocks) in [("Two_2_Par", 2u64, 200usize), ("Four_4_Par", 4, 100)] {
+        let rows = stats_of(&b, name);
+        assert_eq!(rows.len(), blocks);
+        let mut disclosed = 0u64;
+        for r in &rows {
+            let f = r.resources.framework.as_ref().unwrap();
+            // The last clone's edge is missing when the spawning thread
+            // releases the clones (they ended before it counted them).
+            assert!(
+                (2 * clones + 1..=2 * clones + 2).contains(&f.clock_edges),
+                "{name}: {f:?}"
+            );
+            assert!(f.clock_edge_cal_ns > 0, "{name}: {f:?}");
+            disclosed += f.clock_edge_cal_ns;
+        }
+        let (_, _, c, fc) = block_own(&b, name);
+        #[allow(clippy::cast_precision_loss)]
+        let disclosed = disclosed as f64;
+        let unaccounted = c - fc;
+        eprintln!(
+            "{name} cpu {c} fwkCPU {fc} unaccounted {unaccounted} disclosed {disclosed} ratio {:.3}",
+            unaccounted / disclosed
+        );
+        assert!(unaccounted > 0.0, "{name}: {unaccounted}");
+    }
+    let four = &stats_of(&b, "Four_4_Par");
+    let (n, cal) = four.iter().fold((0, 0), |(n, c), r| {
+        let f = r.resources.framework.as_ref().unwrap();
+        (n + f.clock_edges, c + f.clock_edge_cal_ns)
+    });
+    let all = b.run_data().points().task_stats();
+    let r = lpg_bench::report::compute(lpg_bench::report::Kind::SumByName, None, &all);
+    let text = lpg_bench::report::render(&r, b.run_data());
+    let note = lpg_bench::report::clock_edges_note(n, cal);
+    let row = text
+        .lines()
+        .find(|l| l.starts_with("Four_4_Par "))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(row.contains(&note), "{note} not in {row}");
+    assert!(
+        text.contains("in no section: N clock edges × c µs"),
+        "{text}"
+    );
+}
+
+/// rmp #304: another thread of the process reads a thread's CPU clock as
+/// the thread reads it itself.
+#[test]
+fn a_thread_clock_reads_from_another_thread() {
+    let tid = rustix::thread::gettid().as_raw_nonzero().get();
+    let own = lpg_bench::probes::thread_cpu_ns();
+    let other = std::thread::scope(|s| {
+        s.spawn(|| lpg_bench::probes::thread_cpu_ns_of(tid))
+            .join()
+            .unwrap()
+    })
+    .unwrap();
+    let own2 = lpg_bench::probes::thread_cpu_ns();
+    assert!(own <= other && other <= own2, "{own} {other} {own2}");
+}

@@ -8,7 +8,7 @@
 
 use std::hint::black_box;
 
-use super::{Probes, mono_ns, procfs, rusage};
+use super::{Probes, mono_ns, procfs, rusage, thread_cpu_ns};
 
 /// Repetitions of the cheap measurements (the clock, `getrusage`, an
 /// allocation); costs are medians over them. They stay at 1001: a
@@ -21,6 +21,13 @@ pub const ROUNDS: usize = 1001;
 /// the empty interval with every probe); 101 since rmp #261 (from 1001,
 /// which took most of the 92.6 ms calibration).
 pub const PROBE_ROUNDS: usize = 101;
+
+/// Samples per thread of the two-clock edge calibration (rmp #304): 31
+/// with a pair of reads and 31 without, each after cache-evicting writes.
+const EDGE_SAMPLES: usize = 31;
+/// The thread counts the edge cost is calibrated at (rmp #304), up to the
+/// available parallelism.
+const EDGE_WIDTHS: [u64; 5] = [1, 2, 4, 8, 16];
 
 /// A task shorter than this many empty intervals is flagged (spec: "a task
 /// shorter than 100 times the probe cost").
@@ -64,6 +71,16 @@ pub struct Calibration {
     pub residual_rchar: u64,
     /// Median residual: read system calls.
     pub residual_syscr: u64,
+    /// The CPU between the two clock reads of a window edge whose section
+    /// clock is the thread's, ns, per number of threads doing it at once
+    /// (rmp #304): such a window reads the thread's clock, then
+    /// `getrusage`, at its start, and the reverse at its end, so that its
+    /// two edges together leave one whole read of each in no section and no
+    /// window. For `(w, ns)`, `w` threads sample at once, each pair of
+    /// reads with cold caches, as at a window's edge ([`edge_ns`]); `ns` is
+    /// half a pair. Shown with the edges a row holds
+    /// ([`crate::probes::FrameworkWork::clock_edges`]), never subtracted.
+    pub clock_edge_ns: Vec<(u64, u64)>,
 }
 
 /// Pairs per batch of the overhead calibration on one thread, and batches
@@ -175,6 +192,67 @@ fn median_i(mut v: Vec<i64>) -> i64 {
     v[v.len() / 2]
 }
 
+/// Bytes written between two samples of the edge calibration, so that
+/// each pair of reads runs with cold caches, as at a window's edge after
+/// the window's code (rmp #304).
+const EDGE_EVICT_BYTES: usize = 512 << 10;
+
+/// The CPU of a window edge read with two clocks with `width` threads
+/// reading at once, ns (rmp #304, [`Calibration::clock_edge_ns`]): per
+/// thread and sample, after writing [`EDGE_EVICT_BYTES`], the thread CPU
+/// of a bracket around a thread-clock read and a `getrusage`, minus that
+/// of an empty bracket after the same writes; half the median difference.
+/// The buffers are allocated before the timed brackets, which allocate
+/// nothing.
+fn edge_ns(width: u64) -> u64 {
+    let n = usize::try_from(width).unwrap_or(1).max(1);
+    let barrier = std::sync::Barrier::new(n);
+    let per: Vec<(Vec<u64>, Vec<u64>)> = std::thread::scope(|sc| {
+        let hs: Vec<_> = (0..n)
+            .map(|_| {
+                sc.spawn(|| {
+                    let mut buf = vec![0u8; EDGE_EVICT_BYTES];
+                    let mut pairs = Vec::with_capacity(EDGE_SAMPLES);
+                    let mut empty = Vec::with_capacity(EDGE_SAMPLES);
+                    for i in 0..2 * EDGE_SAMPLES {
+                        barrier.wait();
+                        for (j, b) in buf.iter_mut().enumerate().step_by(64) {
+                            *b = b.wrapping_add(u8::try_from((i + j) & 0xff).unwrap_or(0));
+                        }
+                        black_box(&buf);
+                        let c0 = thread_cpu_ns();
+                        if i % 2 == 0 {
+                            black_box(thread_cpu_ns());
+                            black_box(rusage::read().ok());
+                        }
+                        let c1 = thread_cpu_ns();
+                        if i % 2 == 0 {
+                            pairs.push(c1.saturating_sub(c0));
+                        } else {
+                            empty.push(c1.saturating_sub(c0));
+                        }
+                    }
+                    (pairs, empty)
+                })
+            })
+            .collect();
+        hs.into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    let (pairs, empty): (Vec<u64>, Vec<u64>) =
+        per.into_iter()
+            .fold((Vec::new(), Vec::new()), |(mut a, mut b), (x, y)| {
+                a.extend(x);
+                b.extend(y);
+                (a, b)
+            });
+    if pairs.is_empty() || empty.is_empty() {
+        return 0;
+    }
+    median(pairs).saturating_sub(median(empty)) / 2
+}
+
 fn time(rounds: usize, mut f: impl FnMut()) -> u64 {
     let mut v = Vec::with_capacity(rounds);
     for _ in 0..rounds {
@@ -267,7 +345,52 @@ impl Calibration {
             residual_alloc_bytes: or0(bytes),
             residual_rchar: or0(rchar),
             residual_syscr: or0(syscr),
+            clock_edge_ns: Vec::new(),
         }
+    }
+
+    /// Calibrates the CPU of a window edge read with two clocks
+    /// ([`Calibration::clock_edge_ns`]) at the thread counts a run can use:
+    /// the powers of two up to `max_width` (at most the available
+    /// parallelism and 16); none when `max_width` is 1, since such a run
+    /// has no window with the thread's clock (rmp #304).
+    pub fn calibrate_edges(&mut self, max_width: u64) {
+        let most = std::thread::available_parallelism().map_or(1, |n| n.get() as u64);
+        let top = max_width.min(most).next_power_of_two();
+        self.clock_edge_ns = if max_width <= 1 {
+            Vec::new()
+        } else {
+            EDGE_WIDTHS
+                .iter()
+                .filter(|&&w| w <= top)
+                .map(|&w| (w, edge_ns(w)))
+                .collect()
+        };
+    }
+
+    /// The calibrated CPU per window edge read with two clocks when
+    /// `width` threads can be in a window at once, ns (rmp #304): the
+    /// calibration at the smallest width not below `width`, or at the
+    /// largest width calibrated.
+    #[must_use]
+    pub fn clock_edge_ns_at(&self, width: u64) -> u64 {
+        self.clock_edge_ns
+            .iter()
+            .find(|(w, _)| *w >= width)
+            .or_else(|| self.clock_edge_ns.last())
+            .map_or(0, |(_, ns)| *ns)
+    }
+
+    /// The edge calibration as text: `width: ns` pairs.
+    fn clock_edge_text(&self) -> String {
+        if self.clock_edge_ns.is_empty() {
+            return "not calibrated: the algorithm runs no framework threads at once".to_owned();
+        }
+        self.clock_edge_ns
+            .iter()
+            .map(|(w, ns)| format!("{w} thread{}: {ns} ns", if *w == 1 { "" } else { "s" }))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 
     /// Whether a run of `elapsed_ns` is shorter than [`BATCH_FACTOR`] empty
@@ -332,6 +455,10 @@ impl Calibration {
              empty interval (inside every elapsed time): {} ns; tasks shorter than {} ns are \
              flagged to be batched as {{ X > : N\n\
              residual per interval: CPU {} µs, {} allocations ({} B), rchar {} B, syscr {}\n\
+             window edge with two clock reads (thread-clock windows: clones of parallel blocks of \
+             several threads, background tasks), framework CPU in no section per edge with that \
+             many threads at once: {} (per thread, {EDGE_SAMPLES} cold pairs of reads against \
+             {EDGE_SAMPLES} cold empty brackets)\n\
              {}",
             self.timer_pair_ns,
             self.timer_resolution_ns,
@@ -346,6 +473,7 @@ impl Calibration {
             self.residual_alloc_bytes,
             self.residual_rchar,
             self.residual_syscr,
+            self.clock_edge_text(),
             self.alloc_overhead_text(),
         )
     }
@@ -377,6 +505,11 @@ impl Calibration {
             "probe_pair_ns": self.probe_pair_ns,
             "empty_interval_ns": self.empty_interval_ns,
             "batch_below_ns": BATCH_FACTOR * self.empty_interval_ns,
+            "clock_edge_ns": self
+                .clock_edge_ns
+                .iter()
+                .map(|(w, ns)| (w.to_string(), serde_json::json!(ns)))
+                .collect::<serde_json::Map<_, _>>(),
             "residual": {
                 "cpu_us": self.residual_cpu_us,
                 "allocs": self.residual_allocs,

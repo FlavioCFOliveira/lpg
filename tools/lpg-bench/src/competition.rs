@@ -255,6 +255,10 @@ pub struct Sample {
     pub message: Option<String>,
     /// Whether its process-wide figures are shared with concurrent tasks.
     pub shared: bool,
+    /// Window edges inside it read with two clocks and their calibrated
+    /// CPU, ns (rmp #304, [`crate::probes::FrameworkWork::clock_edges`]);
+    /// 0 when its framework figure is unavailable.
+    pub clock_edges: (u64, u64),
     /// Its metrics; an unavailable one carries the reason.
     pub metrics: BTreeMap<Metric, Measure<f64>>,
 }
@@ -396,6 +400,15 @@ impl Sample {
             outcome: s("outcome").ok_or("task_stat without outcome")?,
             message: s("message"),
             shared,
+            clock_edges: {
+                let f = |k: &str| {
+                    r.get("framework")
+                        .and_then(|f| f.get(k))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                };
+                (f("clock_edges"), f("clock_edge_cal_ns"))
+            },
             metrics,
         })
     }
@@ -461,6 +474,10 @@ impl Sample {
             outcome: st.outcome.kind().to_owned(),
             message: st.outcome.message().map(str::to_owned),
             shared: st.shared,
+            clock_edges: r
+                .framework
+                .as_ref()
+                .map_or((0, 0), |f| (f.clock_edges, f.clock_edge_cal_ns)),
             metrics,
         }
     }
@@ -716,6 +733,9 @@ pub struct TaskValue {
     pub warm_skip_not_applied: bool,
     /// Whether a kept run's figures were shared with concurrent tasks.
     pub shared: bool,
+    /// The window edges read with two clocks, and their calibrated CPU,
+    /// ns, of the kept run with the most (rmp #304).
+    pub clock_edges: (u64, u64),
     /// The median of each metric over the kept runs; unavailable with the
     /// reason, also when no run was kept.
     pub values: BTreeMap<Metric, Measure<f64>>,
@@ -864,6 +884,7 @@ pub fn summarize(samples: &[Sample], p: &InProcess) -> ProcessSummary {
                 dropped: d,
                 warm_skip_not_applied,
                 shared: kept.iter().any(|s| s.shared),
+                clock_edges: kept.iter().map(|s| s.clock_edges).max().unwrap_or((0, 0)),
                 values,
             },
         );
@@ -1251,6 +1272,9 @@ pub struct ProbeFloor {
     /// The measured framework work per run outside its window: median
     /// elapsed ns, median CPU ns, runs (rmp #272, #284, #291).
     pub framework: Measure<(u64, u64, u64)>,
+    /// The calibrated CPU in no section per window edge read with two
+    /// clocks, ns, per number of threads reading at once (rmp #304).
+    pub clock_edge_ns: Measure<Vec<(u64, u64)>>,
 }
 
 impl ProbeFloor {
@@ -1268,6 +1292,18 @@ impl ProbeFloor {
             residual_cpu_us: cal["residual"]["cpu_us"]
                 .as_i64()
                 .ok_or_else(|| missing("residual.cpu_us")),
+            clock_edge_ns: cal["clock_edge_ns"]
+                .as_object()
+                .and_then(|o| {
+                    o.iter()
+                        .map(|(w, ns)| Some((w.parse().ok()?, ns.as_u64()?)))
+                        .collect::<Option<Vec<(u64, u64)>>>()
+                })
+                .map(|mut v| {
+                    v.sort_unstable();
+                    v
+                })
+                .ok_or_else(|| missing("clock_edge_ns (rmp #304)")),
             framework: match (
                 fw["elapsed_ns"]["p50"].as_u64(),
                 // rmp #284: `cpu_ns`; a file written before it holds
@@ -1387,6 +1423,21 @@ pub struct Row {
     pub comparison: Option<Comparison>,
     /// Whether a kept run's figures were shared with concurrent tasks.
     pub shared: bool,
+    /// The window edges read with two clocks, and their calibrated CPU,
+    /// ns, of the task's kept run with the most, baseline and candidate
+    /// (rmp #304); 0 for a category.
+    pub clock_edges: [(u64, u64); 2],
+}
+
+/// The window edges read with two clocks, and their calibrated CPU, of
+/// the kept run of task `key` with the most over `summaries` (rmp #304).
+fn edges_of(summaries: &[ProcessSummary], key: &str) -> (u64, u64) {
+    summaries
+        .iter()
+        .filter_map(|s| s.tasks.get(key))
+        .map(|t| t.clock_edges)
+        .max()
+        .unwrap_or((0, 0))
 }
 
 fn across(
@@ -1486,6 +1537,11 @@ pub fn rows(baseline_c: &Competitor, candidate_c: &Competitor) -> Vec<Row> {
                 candidate: c,
                 comparison,
                 shared,
+                clock_edges: if category {
+                    [(0, 0), (0, 0)]
+                } else {
+                    [edges_of(baseline, &key), edges_of(candidate, &key)]
+                },
             });
         }
     }
@@ -1544,10 +1600,20 @@ impl Report {
             .map(|r| {
                 let mut notes = Vec::new();
                 if r.shared {
-                    notes.push("shared with concurrent tasks");
+                    notes.push("shared with concurrent tasks".to_owned());
                 }
                 if tmpfs && r.metric.io() {
-                    notes.push("tmpfs: not representative");
+                    notes.push("tmpfs: not representative".to_owned());
+                }
+                // rmp #304: framework CPU in no section, in the CPU figure.
+                if r.metric == Metric::Cpu && r.clock_edges.iter().any(|e| e.0 > 0) {
+                    for (c, (n, cal)) in self.competitors.iter().zip(r.clock_edges) {
+                        notes.push(format!(
+                            "{}: {} per run, framework CPU, not subtracted",
+                            c.name,
+                            crate::report::clock_edges_note(n, cal),
+                        ));
+                    }
                 }
                 let (pct, p, verdict) = match &r.comparison {
                     Some(c) => (c.pct_text(), c.p_text(), c.verdict()),
@@ -1809,6 +1875,7 @@ impl Report {
                     "candidate": side(&r.candidate),
                     "comparison": r.comparison.as_ref().map(Comparison::json),
                     "shared": r.shared,
+                    "clock_edges": r.clock_edges,
                     "tmpfs_not_representative": tmpfs && r.metric.io(),
                 })
             })
@@ -1879,18 +1946,46 @@ fn probe_line(c: &Competitor) -> String {
         .iter()
         .map(|p| p.framework.clone().map(|f| f.1))
         .collect();
+    // rmp #304: per thread count, the range over the processes.
+    let edge = match c
+        .probes
+        .iter()
+        .map(|p| p.clock_edge_ns.clone())
+        .collect::<Result<Vec<_>, _>>()
+    {
+        Ok(all) if !all.is_empty() => all[0]
+            .iter()
+            .map(|(w, _)| {
+                let v: Vec<Measure<u64>> = all
+                    .iter()
+                    .map(|p| {
+                        p.iter()
+                            .find(|(x, _)| x == w)
+                            .map(|(_, ns)| *ns)
+                            .ok_or_else(|| format!("not calibrated at {w} threads"))
+                    })
+                    .collect();
+                format!("{w} thread(s) {} ns", range(&v))
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        Ok(_) => "n/a: no process yet".to_owned(),
+        Err(e) => format!("n/a: {e}"),
+    };
     format!(
         "{}: probe overhead inside each run (calibration medians, range over {} processes): \
          empty interval {} ns, residual CPU {} µs; framework between runs (measured, rmp #272): \
          median {} ns elapsed, {} ns CPU per run (the process's CPU in serial sections, rmp \
-         #291); not tested: times shorter than 100 empty intervals and CPU below 100 × the \
-         residual (rmp #276)",
+         #291); framework CPU in no section per window edge read with two clocks (calibrated, \
+         rmp #304): {}; not tested: times shorter than 100 empty intervals and CPU below \
+         100 × the residual (rmp #276)",
         c.name,
         c.probes.len(),
         range(&empty),
         range(&cpu),
         range(&fw_e),
         range(&fw_c),
+        edge,
     )
 }
 
