@@ -680,9 +680,15 @@ impl TestContext {
         if let Some(before) = &self.life.threads {
             let deadline = Instant::now() + THREAD_GRACE;
             loop {
+                // The worker pool lives as long as the process
+                // (`crate::workers`, rmp #241): its threads are
+                // created once, by whichever test runs a parallel call
+                // first, and are not a leak.
                 let new: Vec<String> = threads()
                     .into_iter()
-                    .filter(|(tid, _)| !before.contains_key(tid))
+                    .filter(|(tid, name)| {
+                        !before.contains_key(tid) && !name.starts_with("lpg-worker-")
+                    })
                     .map(|(tid, name)| format!("{name} ({tid})"))
                     .collect();
                 if new.is_empty() {

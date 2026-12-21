@@ -1239,3 +1239,103 @@ lpg_test! {
         }
     }
 }
+
+/// Checks [`record::decode_selected`], [`record::check_labels`] and
+/// [`record::property`] against [`record::decode`] on `b`, with a random
+/// selection of keys below 40.
+fn same_as_decode(b: &[u8], rng: &mut ChaCha8Rng) {
+    let full = record::decode(b);
+    let keys: Vec<u64> = (0..40).filter(|_| rng.random_bool(0.3)).collect();
+    let mut seen = None;
+    let sel = record::decode_selected(b, |l| {
+        seen = Some(l.to_vec());
+        &keys
+    });
+    assert_eq!(sel.is_some(), full.is_some(), "{b:?}");
+    let checked = record::check_labels(b);
+    assert_eq!(checked.is_some(), full.is_some(), "{b:?}");
+    let Some((labels, props)) = full else {
+        return;
+    };
+    let (sl, sp) = sel.unwrap();
+    assert_eq!(sl, labels);
+    assert_eq!(seen.as_ref(), Some(&labels));
+    let expected: Vec<_> = props.iter().filter(|(k, _)| keys.contains(k)).collect();
+    let got: Vec<_> = sp.iter().collect();
+    // Debug text: a NaN float equals itself there.
+    assert_eq!(format!("{got:?}"), format!("{expected:?}"), "{b:?}");
+    let (cl, at) = checked.unwrap();
+    assert_eq!(cl, labels);
+    for k in 0..40 {
+        let want = props
+            .iter()
+            .find(|(p, _)| *p == k)
+            .map_or(Value::Null, |(_, v)| v.clone());
+        let v = record::property(&b[at..], k).expect("checked bytes");
+        assert_eq!(format!("{v:?}"), format!("{want:?}"), "key {k}: {b:?}");
+    }
+}
+
+lpg_test! {
+    /// rmp #243: the selective decodes accept exactly the records
+    /// `record::decode` accepts (so a malformed property is still found
+    /// where it is not built) and give its labels and values: records of
+    /// every type, random records, their mutations (a changed, removed or
+    /// inserted byte, a truncation) and random bytes.
+    fn selective_decodes_accept_and_return_what_decode_does(ctx) {
+        let mut rng = ctx.stream("records");
+        let mut inputs: Vec<Vec<u8>> = Vec::new();
+        let every: Vec<(u64, Value)> = every_type()
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (i as u64 % 40, v))
+            .collect();
+        let mut b = Vec::new();
+        record::encode(&[4, 1], &every, &mut b).unwrap();
+        inputs.push(b);
+        for _ in 0..3_000 {
+            let labels: Vec<u64> = (0..rng.random_range(0..4))
+                .map(|_| rng.random_range(0..50))
+                .collect();
+            let props: Vec<(u64, Value)> = (0..rng.random_range(0..8))
+                .map(|_| (rng.random_range(0..40), random_value(&mut rng, 0)))
+                .collect();
+            let mut b = Vec::new();
+            if record::encode(&labels, &props, &mut b).is_err() {
+                continue;
+            }
+            for _ in 0..4 {
+                let mut m = b.clone();
+                if m.is_empty() {
+                    break;
+                }
+                let at = rng.random_range(0..m.len());
+                match rng.random_range(0..4) {
+                    0 => m[at] = rng.random(),
+                    1 => {
+                        m.remove(at);
+                    }
+                    2 => m.insert(at, rng.random()),
+                    _ => m.truncate(at),
+                }
+                inputs.push(m);
+            }
+            inputs.push(b);
+        }
+        for _ in 0..5_000 {
+            let n = rng.random_range(0..24);
+            inputs.push((0..n).map(|_| rng.random()).collect());
+        }
+        let (mut ok, mut bad) = (0, 0);
+        for b in &inputs {
+            if record::decode(b).is_some() {
+                ok += 1;
+            } else {
+                bad += 1;
+            }
+            same_as_decode(b, &mut rng);
+        }
+        // Both outcomes are exercised.
+        assert!(ok > 3_000 && bad > 3_000, "{ok} accepted, {bad} rejected");
+    }
+}

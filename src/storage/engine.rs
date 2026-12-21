@@ -50,6 +50,7 @@ use super::page::PAGE_SIZE;
 use super::pool::{DEFAULT_FLOOR_PERMILLE, Pool, Sizing};
 use super::recovery;
 use super::spill::clear_tmp;
+use super::spill::temp::{TempPlan, Tiers};
 use super::wal::{
     ClosedGroup, FRAME_SIZE, OpenGroup, PAYLOAD, TEMP_SEGMENT, Wal, group_buffer_frames,
 };
@@ -239,14 +240,24 @@ pub(crate) struct Core {
     pub(crate) sink: Arc<dyn MetricsSink>,
     pub(crate) recovered: RecoveryStats,
     /// Spill files created in this open: the `<n>` of the next one's name
-    /// `<kind>-<n>` in `tmp/` (TS-05 Spill files).
+    /// `<kind>-<n>` (TS-05 Spill files).
     pub(crate) spill_names: AtomicU64,
+    /// The temporary locations of this open, fastest first (TS-05
+    /// Locations; rmp #251).
+    pub(crate) temp: Arc<Tiers>,
     /// The compiled statements of this open (TS-20 Plan cache; rmp #220).
     pub(crate) plans: Arc<crate::query::cache::PlanCache<crate::query::exec::Compiled>>,
     /// Tests only: replaces the quota of every operator workspace (Q_op,
     /// TS-20 Memory), so that any input spills.
     #[cfg(test)]
     pub(crate) spill_quota_override: crate::sync::Mutex<Option<u64>>,
+    /// Tests only: while set, algorithm runs take no memory from the free
+    /// part of the cap (`algo::mem::FreeShare`): their arrays go to their
+    /// files, their sorts spill at Q_op and their caches stop at their
+    /// budgets, as when the cap has nothing free. A set
+    /// `spill_quota_override` has the same effect.
+    #[cfg(test)]
+    pub(crate) free_off: crate::sync::atomic::AtomicBool,
     /// Whether the statements of this engine wrap each operator in an
     /// `AssertingOperator` (tests, rmp #102; `query::exec::asserting`).
     /// On by default, so that every test checks the operator contract;
@@ -511,6 +522,33 @@ impl Engine {
         sink: Arc<dyn MetricsSink>,
         tuning: Tuning,
     ) -> Result<Engine> {
+        Engine::create_with(
+            location,
+            storage,
+            memory_cap,
+            owner,
+            sink,
+            tuning,
+            &TempPlan::default(),
+        )
+    }
+
+    /// [`Engine::create_tuned`] with the temporary locations of `temp`
+    /// (TS-05 Locations).
+    ///
+    /// # Errors
+    ///
+    /// As [`Engine::create`]; [`Error::Io`] when a directory of the
+    /// application's list cannot hold a private folder.
+    pub(crate) fn create_with(
+        location: &Path,
+        storage: Arc<dyn Storage>,
+        memory_cap: u64,
+        owner: &str,
+        sink: Arc<dyn MetricsSink>,
+        tuning: Tuning,
+        temp: &TempPlan,
+    ) -> Result<Engine> {
         Sizing::new(memory_cap, DEFAULT_FLOOR_PERMILLE)?;
         let trees = catalog::bootstrap(owner)?;
         let s = &*storage;
@@ -546,6 +584,7 @@ impl Engine {
         // The spill folder, emptied so that no stale file collides with a
         // spill file name (TS-05 Leftovers); never synced.
         clear_tmp(s, location)?;
+        let tiers = Tiers::build(temp, &storage, location)?;
         let health = Arc::new(Health::default());
         let data = Datafile::create(
             s,
@@ -571,7 +610,7 @@ impl Engine {
         };
         let control = ControlSlots::create(s, location, control, health.clone())?;
         Engine::start(
-            location, storage, memory_cap, sink, health, control, data, lock, tuning, 0,
+            location, storage, memory_cap, sink, health, control, data, lock, tuning, 0, tiers,
         )
     }
 
@@ -626,6 +665,31 @@ impl Engine {
         memory_cap: u64,
         sink: Arc<dyn MetricsSink>,
         tuning: Tuning,
+    ) -> Result<Engine> {
+        Engine::open_with(
+            location,
+            storage,
+            memory_cap,
+            sink,
+            tuning,
+            &TempPlan::default(),
+        )
+    }
+
+    /// [`Engine::open_tuned`] with the temporary locations of `temp`
+    /// (TS-05 Locations).
+    ///
+    /// # Errors
+    ///
+    /// As [`Engine::open`]; [`Error::Io`] when a directory of the
+    /// application's list cannot hold a private folder.
+    pub(crate) fn open_with(
+        location: &Path,
+        storage: Arc<dyn Storage>,
+        memory_cap: u64,
+        sink: Arc<dyn MetricsSink>,
+        tuning: Tuning,
+        temp: &TempPlan,
     ) -> Result<Engine> {
         Sizing::new(memory_cap, DEFAULT_FLOOR_PERMILLE)?;
         let s = &*storage;
@@ -696,6 +760,8 @@ impl Engine {
         // `RemovePgTempFiles`); before `start`, whose index builds may
         // spill.
         clear_tmp(s, location)?;
+        // And those it left in the other temporary locations.
+        let tiers = Tiers::build(temp, &storage, location)?;
         let engine = Engine::start(
             location,
             storage.clone(),
@@ -707,6 +773,7 @@ impl Engine {
             lock,
             tuning,
             min_wal_end,
+            tiers,
         )?;
         if backup_end {
             // Recovery reached `stop` and the open checkpoint recorded a
@@ -735,6 +802,7 @@ impl Engine {
         lock: Box<dyn StorageLock>,
         tuning: Tuning,
         min_wal_end: u64,
+        temp: Arc<Tiers>,
     ) -> Result<Engine> {
         let c = *control.current();
         // Step 4 and pass 1.
@@ -833,9 +901,12 @@ impl Engine {
             sink,
             recovered,
             spill_names: AtomicU64::new(0),
+            temp,
             plans: plans.clone(),
             #[cfg(test)]
             spill_quota_override: crate::sync::Mutex::new(None),
+            #[cfg(test)]
+            free_off: crate::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             asserting_ops: crate::sync::atomic::AtomicBool::new(true),
             backup_or_load: Mutex::new(()),

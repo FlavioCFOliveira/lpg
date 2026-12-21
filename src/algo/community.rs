@@ -1744,18 +1744,160 @@ fn run_max_k_cut(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => max_k_cut(p, r))
 }
 
+/// The rows of a weighted undirected graph as the k-cut passes read them:
+/// [`Net`], or an in-memory adjacency in the tests.
+pub(super) trait CutRows {
+    /// The number of nodes.
+    fn nodes(&self) -> usize;
+    /// The neighbours of `v` with their weights, in row order.
+    fn row(&self, v: usize) -> impl Iterator<Item = (usize, f64)> + '_;
+}
+
+impl CutRows for Net {
+    fn nodes(&self) -> usize {
+        self.len()
+    }
+
+    fn row(&self, v: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
+        self.adj(v)
+    }
+}
+
 /// The weight of the edges of `net` whose ends are in different
 /// communities, each pair once.
-fn cut(net: &Net, part: &[usize]) -> f64 {
+fn cut(net: &impl CutRows, part: &[usize]) -> f64 {
     let mut x = 0.0;
-    for u in 0..net.len() {
-        for (v, w) in net.adj(u) {
+    for u in 0..net.nodes() {
+        for (v, w) in net.row(u) {
             if u < v && part[u] != part[v] {
                 x += w;
             }
         }
     }
     x
+}
+
+/// The best move of `v` in `part` over `k` communities: (gain, target
+/// community), the gain summed over `v`'s row in row order. `to` is a
+/// buffer of `k` elements, cleared here.
+fn best_move_of(net: &impl CutRows, to: &mut [f64], part: &[usize], v: usize) -> (f64, usize) {
+    to.fill(0.0);
+    for (u, w) in net.row(v) {
+        to[part[u]] += w;
+    }
+    best_of(to, part[v])
+}
+
+/// The best move from community `own` given the weight `to` holds to each
+/// community ([`best_move_of`]).
+fn best_of(to: &[f64], own: usize) -> (f64, usize) {
+    let mut b = (f64::NEG_INFINITY, own);
+    for (c, x) in to.iter().enumerate() {
+        if c != own && to[own] - x > b.0 {
+            b = (to[own] - x, c);
+        }
+    }
+    b
+}
+
+/// `a + b` rounded up: at least the exact sum ([`refine_cut`] bounds).
+fn add_up(a: f64, b: f64) -> f64 {
+    (a + b).next_up()
+}
+
+/// Bytes per node that [`refine_cut`] holds: a lock flag, a key, an error
+/// bound, a stale flag, a target and the node's heap slot and position.
+pub(super) const REFINE_NODE_BYTES: usize = 1 + 8 + 8 + 1 + 8 + 8 + 8;
+
+/// A max-heap of nodes with one entry per node, ordered by key, then by
+/// the smaller node first, with increase and decrease of a key in place
+/// ([`refine_cut`]): the order of the eager pass's `BinaryHeap` of moves,
+/// whose stale entries it skipped, with n entries instead of one per
+/// recomputed gain.
+struct NodeHeap {
+    heap: Vec<usize>,
+    /// The position of each node in `heap`; `usize::MAX` when absent.
+    pos: Vec<usize>,
+}
+
+impl NodeHeap {
+    fn new(n: usize) -> NodeHeap {
+        NodeHeap {
+            heap: Vec::with_capacity(n),
+            pos: vec![usize::MAX; n],
+        }
+    }
+
+    /// Whether `a` comes out before `b`.
+    fn before(key: &[f64], a: usize, b: usize) -> bool {
+        match key[a].total_cmp(&key[b]) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => a < b,
+        }
+    }
+
+    fn swap(&mut self, i: usize, j: usize) {
+        self.heap.swap(i, j);
+        self.pos[self.heap[i]] = i;
+        self.pos[self.heap[j]] = j;
+    }
+
+    fn up(&mut self, key: &[f64], mut i: usize) {
+        while i > 0 {
+            let p = (i - 1) / 2;
+            if !Self::before(key, self.heap[i], self.heap[p]) {
+                break;
+            }
+            self.swap(i, p);
+            i = p;
+        }
+    }
+
+    fn down(&mut self, key: &[f64], mut i: usize) {
+        loop {
+            let (l, r) = (2 * i + 1, 2 * i + 2);
+            let mut top = i;
+            if l < self.heap.len() && Self::before(key, self.heap[l], self.heap[top]) {
+                top = l;
+            }
+            if r < self.heap.len() && Self::before(key, self.heap[r], self.heap[top]) {
+                top = r;
+            }
+            if top == i {
+                return;
+            }
+            self.swap(i, top);
+            i = top;
+        }
+    }
+
+    /// Inserts `v`, or moves it after its key changed.
+    fn set(&mut self, key: &[f64], v: usize) {
+        match self.pos[v] {
+            usize::MAX => {
+                self.pos[v] = self.heap.len();
+                self.heap.push(v);
+                self.up(key, self.heap.len() - 1);
+            }
+            i => {
+                self.up(key, i);
+                self.down(key, self.pos[v]);
+            }
+        }
+    }
+
+    fn pop(&mut self, key: &[f64]) -> Option<usize> {
+        let top = *self.heap.first()?;
+        let last = self.heap.len() - 1;
+        self.swap(0, last);
+        self.heap.pop();
+        self.pos[top] = usize::MAX;
+        if !self.heap.is_empty() {
+            self.down(key, 0);
+        }
+        Some(top)
+    }
 }
 
 /// One Fiduccia-Mattheyses pass over a k-cut (module documentation):
@@ -1765,6 +1907,30 @@ fn cut(net: &Net, part: &[usize]) -> f64 {
 /// nothing changes). The summed gains alone do not decide it: rounding
 /// can make them positive for a prefix that leaves the cut unchanged
 /// (rmp #209).
+///
+/// **Lazy gains** (rmp #242). The pass is the one that recomputes the best
+/// move of every unlocked neighbour of a moved node over the neighbour's
+/// row, a gain summed in row order, but it recomputes a gain only when
+/// its node reaches the top of the heap: a node whose neighbour moved is
+/// marked stale and keyed by an upper bound of its gain, its last
+/// computed gain plus twice the absolute weight of each edge to a moved
+/// neighbour (a move changes two of its community sums by that weight)
+/// plus twice a bound of the rounding of two row sums, `2 (deg + 2) ε Σ|w|`
+/// (Higham, *Accuracy and Stability of Numerical Algorithms*, 2nd ed.,
+/// §4.2: a recursive sum of `d` terms errs by at most `γ_{d-1} Σ|w|`),
+/// every addition rounded up; a bound that is not finite is `+∞`. A stale
+/// node popped is recomputed and put back with its gain; a fresh node
+/// popped is the node the eager pass pops, with the same gain and target:
+/// every other node's key is at least its gain and the heap orders by
+/// (key, smaller node first), so no node with a greater gain, or an equal
+/// gain and a smaller index, remains below it; and a gain depends only on
+/// the communities of the node and of its neighbours, unchanged since its
+/// computation. This is the lazy evaluation of CELF (Leskovec et al., KDD
+/// 2007, §4.1) with bounds instead of submodularity. The heap holds one
+/// entry per node ([`NodeHeap`]). Per move, the eager pass read the row of
+/// every unlocked neighbour (degree² entries; 106.6 M spill reads in 120 s
+/// on the kgs dev prefix, rmp #240 FINDING); this one reads the moved
+/// node's row and the rows of the stale nodes that reach the top.
 ///
 /// # Errors
 ///
@@ -1778,28 +1944,140 @@ pub(super) fn refine_cut(
     k: usize,
     min: usize,
 ) -> Result<bool, Error> {
-    use std::collections::BinaryHeap;
-    let n = net.len();
+    refine_cut_on(net, &|| mem.check_now(), part, k, min)
+}
+
+/// [`refine_cut`] over any [`CutRows`], with the status check `check`.
+pub(super) fn refine_cut_on(
+    net: &impl CutRows,
+    check: &dyn Fn() -> Result<(), Error>,
+    part: &mut [usize],
+    k: usize,
+    min: usize,
+) -> Result<bool, Error> {
+    let n = net.nodes();
     let before = cut(net, part);
     let mut sizes = vec![0usize; k];
     for c in part.iter() {
         sizes[*c] += 1;
     }
-    // The best move of `v`: (gain, target community).
-    let best = |part: &[usize], v: usize| -> (f64, usize) {
-        let mut to = vec![0.0f64; k];
-        for (u, w) in net.adj(v) {
+    // PERF: one buffer for every gain of the pass (rmp #241: 22.06 M
+    // allocations in 120 s on the kgs dev prefix).
+    let mut to = vec![0.0f64; k];
+    let mut locked = vec![false; n];
+    // Each node's key: its gain, or an upper bound of it while `stale`;
+    // its target community while fresh.
+    let mut key = vec![f64::NEG_INFINITY; n];
+    let mut target = vec![0usize; n];
+    let mut stale = vec![false; n];
+    // Twice the rounding bound of each node's gains; `+∞` when a weight of
+    // its row is not finite.
+    let mut err = vec![0.0f64; n];
+    let mut heap = NodeHeap::new(n);
+    for v in 0..n {
+        if v.is_multiple_of(CHECK_NODES) {
+            check()?;
+        }
+        // One read of the row: the gain as `best_move_of` sums it, and the
+        // row's degree and absolute weight for the rounding bound.
+        let (mut d, mut abs) = (0usize, 0.0f64);
+        to.fill(0.0);
+        for (u, w) in net.row(v) {
             to[part[u]] += w;
+            d += 1;
+            abs += w.abs();
+        }
+        let e = 4.0 * (d as f64 + 2.0) * f64::EPSILON * abs;
+        err[v] = if e.is_finite() {
+            e.next_up()
+        } else {
+            f64::INFINITY
+        };
+        (key[v], target[v]) = best_of(&to, part[v]);
+        heap.set(&key, v);
+    }
+    let mut moves: Vec<(usize, usize)> = Vec::new();
+    let (mut total, mut best_total, mut best_len) = (0.0f64, 0.0f64, 0usize);
+    while let Some(v) = heap.pop(&key) {
+        if stale[v] {
+            check()?;
+            (key[v], target[v]) = best_move_of(net, &mut to, part, v);
+            stale[v] = false;
+            heap.set(&key, v);
+            continue;
+        }
+        let (g, c) = (key[v], target[v]);
+        if c == part[v] || !g.is_finite() {
+            continue;
         }
         let own = part[v];
-        let mut b = (f64::NEG_INFINITY, own);
-        for (c, x) in to.iter().enumerate() {
-            if c != own && to[own] - x > b.0 {
-                b = (to[own] - x, c);
-            }
+        if sizes[own] <= min {
+            locked[v] = true;
+            continue;
         }
-        b
-    };
+        sizes[own] -= 1;
+        sizes[c] += 1;
+        part[v] = c;
+        locked[v] = true;
+        moves.push((v, own));
+        total += g;
+        if total > best_total {
+            best_total = total;
+            best_len = moves.len();
+        }
+        // One check per move.
+        check()?;
+        for (u, w) in net.row(v) {
+            if locked[u] {
+                continue;
+            }
+            let mut b = if stale[u] {
+                key[u]
+            } else {
+                add_up(key[u], err[u])
+            };
+            b = add_up(b, 2.0 * w.abs());
+            if !b.is_finite() || !key[u].is_finite() {
+                b = f64::INFINITY;
+            }
+            stale[u] = true;
+            key[u] = b;
+            heap.set(&key, u);
+        }
+    }
+    for (v, own) in moves.drain(best_len..).rev() {
+        part[v] = own;
+    }
+    if best_len == 0 {
+        return Ok(false);
+    }
+    if cut(net, part) > before {
+        return Ok(true);
+    }
+    for (v, own) in moves.drain(..).rev() {
+        part[v] = own;
+    }
+    Ok(false)
+}
+
+/// The eager pass of commit `e46627c`, which recomputes every unlocked
+/// neighbour's best move per move: the oracle [`refine_cut_on`] must
+/// equal (tests).
+#[cfg(test)]
+pub(super) fn refine_cut_eager(
+    net: &impl CutRows,
+    part: &mut [usize],
+    k: usize,
+    min: usize,
+) -> bool {
+    use std::collections::BinaryHeap;
+    let n = net.nodes();
+    let before = cut(net, part);
+    let mut sizes = vec![0usize; k];
+    for c in part.iter() {
+        sizes[*c] += 1;
+    }
+    let mut to = vec![0.0f64; k];
     #[derive(PartialEq)]
     struct Move(f64, usize, usize, u64);
     impl Eq for Move {}
@@ -1817,10 +2095,7 @@ pub(super) fn refine_cut(
     let mut locked = vec![false; n];
     let mut heap: BinaryHeap<Move> = BinaryHeap::with_capacity(n);
     for v in 0..n {
-        if v.is_multiple_of(CHECK_NODES) {
-            mem.check_now()?;
-        }
-        let (g, c) = best(part, v);
+        let (g, c) = best_move_of(net, &mut to, part, v);
         heap.push(Move(g, v, c, 0));
     }
     let mut moves: Vec<(usize, usize)> = Vec::new();
@@ -1844,13 +2119,10 @@ pub(super) fn refine_cut(
             best_total = total;
             best_len = moves.len();
         }
-        // One check per move: a move recomputes the best move of each
-        // neighbour, over the neighbour's edges.
-        mem.check_now()?;
-        for (u, _) in net.adj(v) {
+        for (u, _) in net.row(v) {
             if !locked[u] {
                 version[u] += 1;
-                let (g, c) = best(part, u);
+                let (g, c) = best_move_of(net, &mut to, part, u);
                 heap.push(Move(g, u, c, version[u]));
             }
         }
@@ -1859,15 +2131,15 @@ pub(super) fn refine_cut(
         part[v] = own;
     }
     if best_len == 0 {
-        return Ok(false);
+        return false;
     }
     if cut(net, part) > before {
-        return Ok(true);
+        return true;
     }
     for (v, own) in moves.drain(..).rev() {
         part[v] = own;
     }
-    Ok(false)
+    false
 }
 
 /// Nodes whose best move [`refine_cut`] computes between two status
@@ -1921,8 +2193,9 @@ fn cut_search(
                 let lo = class.partition_point(|v| *v < range.start);
                 let hi = class.partition_point(|v| *v < range.end);
                 let mut out = Vec::new();
+                let mut to = vec![0.0f64; k];
                 for &v in &class[lo..hi] {
-                    let mut to = vec![0.0f64; k];
+                    to.fill(0.0);
                     for (u, w) in net.adj(v) {
                         to[snapshot[u]] += w;
                     }
@@ -1981,7 +2254,7 @@ fn max_k_cut<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output
     }
     let seed = r.cfg.seed();
     let net = Net::of(p, r.mem, weighted(r), None)?;
-    r.mem.grow(n * 32)?;
+    r.mem.grow(n * (32 + REFINE_NODE_BYTES))?;
     let classes = net.colours();
     let sched = r.sched;
     // The construction and the perturbations are sequential: one
@@ -1999,8 +2272,9 @@ fn max_k_cut<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output
         }
         trace!("perm", "{perm:?}");
         let mut part = vec![usize::MAX; n];
+        let mut to = vec![0.0f64; k];
         for &v in &perm {
-            let mut to = vec![0.0f64; k];
+            to.fill(0.0);
             for (u, w) in net.adj(v) {
                 if part[u] != usize::MAX {
                     to[part[u]] += w;

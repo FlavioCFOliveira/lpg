@@ -14,7 +14,7 @@ related:
 
 ## Overview
 
-`lpg` is one Rust library crate that the application links into its process ([scope](../functional-spec/scope.md)). It has no server, no sockets and no global state shared between database handles. Each open database is an independent engine instance with its own files, threads and memory cap.
+`lpg` is one Rust library crate that the application links into its process ([scope](../functional-spec/scope.md)). It has no server, no sockets and no global state shared between database handles other than the process-wide worker pool ([TS-25](algorithms.md#ts-25-graph-algorithms) Worker pool), which holds no database state. Each open database is an independent engine instance with its own files, threads and memory cap.
 
 ## Components
 
@@ -48,7 +48,7 @@ A request flows: API or Bolt → parser → binder → planner → authorisation
   - The engine core is synchronous. The public API is `async` and runs on the application's tokio runtime.
   - Statement work runs on tokio's blocking pool: each pull of a result batch moves the statement's cursor into `tokio::task::spawn_blocking`, fills one batch and returns ([TS-20](query-engine.md#ts-20-binder-planner-and-execution)). No thread is held while the caller does not pull.
   - Each database handle owns four `std::thread`s: the WAL writer ([TS-09](transactions-and-recovery.md#ts-09-wal-and-group-commit)), the checkpointer ([TS-11](transactions-and-recovery.md#ts-11-checkpoint)), the garbage collector ([TS-14](transactions-and-recovery.md#ts-14-mvcc)) and the buffer cleaner `lpg-cleaner` ([TS-08](storage.md#ts-08-buffer-pool-and-memory-cap)). It also owns one `lpg-index-build` thread per running index build, started by the index creation call and, at open, for every POPULATING index ([TS-18](catalog-and-indexes.md#ts-18-indexes-and-constraints)). Closing the handle stops them after a final checkpoint; dropping it stops them without one, which recovery treats as a crash (FR-DB-009). Both stop the WAL writer last, after the other threads have ended, so a group that a checkpoint waits for, or that a last internal batch joins, is still written (rmp #88). A build stopped by close or drop resumes at the next open.
-  - Algorithm runs use their own scoped worker threads ([TS-25](algorithms.md#ts-25-graph-algorithms)).
+  - Algorithm runs, projection builds and bulk-import sorts run their parallel work as tasks of one process-wide worker pool ([TS-25](algorithms.md#ts-25-graph-algorithms) Worker pool).
   - Handles: `Database`, `Session`, `Transaction`, `ResultStream` with `async fn next()`. The API shape is in [interfaces.md](interfaces.md#public-api-shape).
   - `Database` is a cheap clone of one shared engine. `close` acts on the engine, and afterwards every clone fails. "Dropped without close" (FR-DB-009) means that the last clone was dropped while the engine was open.
   - A session holds an atomic "busy" flag. A request that arrives while another runs fails with a GQLSTATUS error (FR-SES-004).

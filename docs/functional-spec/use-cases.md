@@ -1,7 +1,7 @@
 ---
 title: Use cases
 status: draft
-last-reviewed: 2026-12-10
+last-reviewed: 2026-12-20
 related:
   - functional-requirements.md
   - non-functional-requirements.md
@@ -202,8 +202,8 @@ Each use case describes one main flow of the crate in terms of its [actors](scop
 - **Trigger**: The application runs an algorithm with `CALL` or through the Rust API ([FR-ALG-002](functional-requirements.md#graph-algorithms)).
 - **Preconditions**: The database is open; a transaction is active.
 - **Main flow**:
-  1. The crate reads the graph, filtered by labels and edge types, from the transaction's snapshot, and builds the algorithm projection on temporary storage ([FR-ALG-004](functional-requirements.md#graph-algorithms)).
-  2. The crate reserves the run's per-node state in memory, lowering the number of worker threads if their state does not fit ([FR-ALG-004](functional-requirements.md#graph-algorithms), [FR-ALG-006](functional-requirements.md#graph-algorithms)).
+  1. The crate reads the graph, filtered by labels and edge types, from the transaction's snapshot, and builds the algorithm projection on temporary storage, on up to `readConcurrency` worker threads ([FR-ALG-004](functional-requirements.md#graph-algorithms), [FR-ALG-008](functional-requirements.md#graph-algorithms)).
+  2. The crate reserves the run's per-node state in memory, lowering the number of worker threads of the computation, bounded by `concurrency`, if their state does not fit ([FR-ALG-004](functional-requirements.md#graph-algorithms), [FR-ALG-006](functional-requirements.md#graph-algorithms)).
   3. The crate streams the results to the caller ([FR-ALG-003](functional-requirements.md#graph-algorithms)).
 - **Alternate flows**:
   - A1. The caller chose write-back, for a procedure that has a write mode: the crate writes the results to properties, or to relationships where the procedure's reference writes relationships, in the caller's transaction ([FR-ALG-003](functional-requirements.md#graph-algorithms)).

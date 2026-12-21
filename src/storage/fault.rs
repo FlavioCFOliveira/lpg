@@ -136,6 +136,8 @@ pub(crate) enum Fault {
     Eio,
     /// `ENOSPC`.
     NoSpace,
+    /// `EDQUOT`: a quota is exceeded (rmp #251).
+    Quota,
 }
 
 impl Fault {
@@ -143,6 +145,7 @@ impl Fault {
         match self {
             Fault::Eio => Errno::IO.into(),
             Fault::NoSpace => Errno::NOSPC.into(),
+            Fault::Quota => Errno::DQUOT.into(),
         }
     }
 }
@@ -1581,11 +1584,12 @@ mod tests {
     fn the_nth_call_of_each_kind_fails_without_effect() {
         for dir in test_dirs() {
             let d = dir.path();
-            for fault_kind in [Fault::Eio, Fault::NoSpace] {
+            for fault_kind in [Fault::Eio, Fault::NoSpace, Fault::Quota] {
                 let s = fault();
                 let want = |e: io::Error| match fault_kind {
                     Fault::Eio => assert_eq!(e.raw_os_error(), Some(Errno::IO.raw_os_error())),
                     Fault::NoSpace => assert_eq!(e.kind(), io::ErrorKind::StorageFull),
+                    Fault::Quota => assert_eq!(e.kind(), io::ErrorKind::QuotaExceeded),
                 };
                 let n = |k: Kind| s.count(k) + 1;
                 s.fail_nth(Kind::Create, n(Kind::Create), fault_kind);

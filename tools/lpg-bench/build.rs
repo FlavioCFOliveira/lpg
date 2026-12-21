@@ -27,6 +27,16 @@ fn main() {
         println!("cargo:rerun-if-changed={}", repo.join(p).display());
     }
     println!("cargo:rerun-if-changed=src");
+    // `Storage::allows_temp_locations` (rmp #251): the wrapper forwards it
+    // when the lpg tree has it, so that the harness still builds against
+    // an earlier revision as a compare baseline. Found in the source, as
+    // autocfg probes a compiler feature by building it.
+    println!("cargo::rustc-check-cfg=cfg(lpg_temp_locations)");
+    if std::fs::read_to_string(repo.join("src/storage/mod.rs"))
+        .is_ok_and(|s| s.contains("fn allows_temp_locations("))
+    {
+        println!("cargo:rustc-cfg=lpg_temp_locations");
+    }
     println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
 
     let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());

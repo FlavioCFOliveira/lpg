@@ -94,13 +94,15 @@ async fn load(s: &Session, g: &Graph, label: &str, ty: &str) -> Loaded {
 }
 
 /// The configuration of a run on `l`: its label and type, `concurrency`
-/// and `semantics: 'GRAPHALYTICS'`, then `extra`, whose keys replace
-/// those.
+/// and `readConcurrency` (both `concurrency`: a run at 1 builds and
+/// computes on one worker, FR-ALG-008) and `semantics: 'GRAPHALYTICS'`,
+/// then `extra`, whose keys replace those.
 fn config(l: &Loaded, concurrency: i64, extra: &[(&str, Value)]) -> Value {
     let mut pairs = vec![
         ("nodeLabels", txt(&l.label)),
         ("relationshipTypes", txt(&l.ty)),
         ("concurrency", Value::Int(concurrency)),
+        ("readConcurrency", Value::Int(concurrency)),
         ("semantics", txt("GRAPHALYTICS")),
     ];
     for (k, v) in extra {

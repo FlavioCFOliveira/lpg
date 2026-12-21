@@ -27,6 +27,8 @@ mod large;
 mod mvcc;
 #[cfg(not(any(loom, shuttle)))]
 mod prelatch;
+#[cfg(not(any(loom, shuttle)))]
+mod readonly;
 #[cfg(all(shuttle, not(loom)))]
 mod shuttle;
 #[cfg(not(any(loom, shuttle)))]

@@ -4,9 +4,19 @@
 //! * **Blocks.** Node indexes `0..n` are cut into blocks of
 //!   `max(1, min(4096, ceil(n / 64)))` indexes ([`block_size`]): the size
 //!   depends on `n` only, never on `concurrency`.
-//! * **Workers.** A parallel entry runs on `min(concurrency, blocks)`
-//!   `std::thread::scope` threads, any other entry on one; the thread of
-//!   the calling statement only waits. Workers take blocks in index order
+//! * **Workers.** A parallel entry runs `min(concurrency, threads,
+//!   blocks)` workers, `threads` being the pool's ([`crate::workers::cap`]),
+//!   any other entry one; the thread of the calling statement is worker 0
+//!   and the others are tasks (rmp #241 round 2: a call wakes no more pool
+//!   threads than it needs, and runs serially on the calling thread when
+//!   the pool cannot start). The tasks run on one process-wide pool of OS threads, one per
+//!   hardware thread, created at the first call and reused by every call,
+//!   round and run, and shared by concurrent runs ([`workers`]; rayon-core
+//!   `ThreadPool::scope`, MIT OR Apache-2.0; rmp #241: spawning
+//!   `std::thread::scope` threads per call created 2 255 threads per
+//!   second in ALG-155 and made PageRank on small graphs 6.7 times slower
+//!   at 16 workers than at 1). `concurrency` bounds the blocks in flight;
+//!   it creates no thread. Workers take blocks in index order
 //!   from one atomic counter, as Kùzu's morsel dispatcher hands out node
 //!   ranges (`src/function/gds/frontier_morsel.cpp`,
 //!   `getNextRangeMorsel`, studied), and each block's result is stored at
@@ -30,9 +40,12 @@
 //!   status check; the first failure stops every worker at its next block
 //!   and becomes the run's error.
 //!
-//! Rejected (TS-25): a work-stealing pool (completion order would decide
-//! the merge order) and one block per worker (results would depend on
-//! `concurrency`); rayon, whose `reduce` and `sum` leave the order open.
+//! Rejected (TS-25): a merge in completion order (results would depend on
+//! the schedule) and one block per worker (results would depend on
+//! `concurrency`); rayon's parallel iterators, whose `reduce` and `sum`
+//! leave the order open. The pool's work stealing only decides which
+//! thread runs a task; blocks are still taken from the counter in index
+//! order and merged in block order.
 //!
 //! [TS-25]: ../../docs/technical-spec/algorithms.md
 
@@ -44,12 +57,11 @@ use rand::rngs::ChaCha8Rng;
 use super::OutRows;
 use super::mem::Mem;
 use crate::error::Error;
-use crate::gqlstatus::codes;
 use crate::query::exec::Check;
 use crate::storage::spill::{Budget, OP_KIND, RowSpool};
 use crate::types::Value;
 // `std` directly, not `crate::sync`: no model checker runs the
-// scheduler, whose threads are `std::thread::scope` threads.
+// scheduler, whose workers are tasks of the rayon-core pool.
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
@@ -119,8 +131,11 @@ impl Sched {
     pub(crate) fn new(n: usize, concurrency: usize, parallel: bool, check: Option<Check>) -> Sched {
         let size = block_size(n);
         let blocks = n.div_ceil(size);
+        // PERF: at most the pool's threads (rmp #241 round 2, FINDING
+        // 2228): per-worker state is reserved and sized for this count,
+        // and a worker above the pool's size would only queue.
         let workers = if parallel {
-            concurrency.min(blocks).max(1)
+            crate::workers::cap(concurrency).min(blocks).max(1)
         } else {
             1
         };
@@ -206,7 +221,7 @@ impl Sched {
     ///
     /// # Errors
     ///
-    /// The status check's error (25N14); 50N00 if a thread cannot start.
+    /// The status check's error (25N14).
     pub(crate) fn map<R: Send>(
         &self,
         f: impl Fn(usize, Range<usize>) -> R + Sync,
@@ -478,7 +493,7 @@ impl TxLimit {
 
     /// Counts `bytes` more against the limit if the transaction then holds
     /// at most the limit less `spare`; else returns the limit.
-    fn add(&self, bytes: u64, spare: u64) -> Result<(), u64> {
+    pub(crate) fn add(&self, bytes: u64, spare: u64) -> Result<(), u64> {
         use crate::sync::atomic::Ordering::Relaxed;
         // Relaxed suffices: the counter orders no other memory, and the
         // compare-and-swap alone keeps concurrent additions within the
@@ -512,7 +527,7 @@ impl TxLimit {
     }
 
     /// Returns `bytes` counted earlier.
-    fn sub(&self, bytes: u64) {
+    pub(crate) fn sub(&self, bytes: u64) {
         self.operators
             .fetch_sub(bytes, crate::sync::atomic::Ordering::Relaxed);
     }
@@ -576,13 +591,20 @@ impl Drop for BlockBudget {
     }
 }
 
-/// Starts `k` scoped worker threads, each running `body` with its worker
-/// number, and waits for them. Under test, each thread records itself
-/// with the worker-count probe under `key`.
+/// Runs `body` as `k` workers, each with its worker number, and waits for
+/// them: worker 0 on the calling thread, the others as tasks of the
+/// process-wide pool ([`crate::workers::run_shared`]; rmp #241 round 2:
+/// a call of one worker touches no pool thread, and one of `k` wakes at
+/// most `k - 1`), so at most `k` of the run's blocks are in flight.
+/// `body` takes its blocks from a shared counter, so the workers that run
+/// do every block: without a pool (its threads could not start) worker 0
+/// alone runs the call, serially. Each task runs for the calling
+/// statement (TS-08 Reuse accounting). Under test, each worker records
+/// itself with the worker-count probe under `key`.
 ///
 /// # Errors
 ///
-/// 50N00 if a thread cannot start; the threads already started finish.
+/// None today; the signature keeps the callers' error path.
 pub(crate) fn workers(
     k: usize,
     key: Option<&str>,
@@ -594,63 +616,30 @@ pub(crate) fn workers(
     let sink = super::trace::current();
     #[cfg(test)]
     let heap = std::sync::atomic::AtomicU64::new(0);
+    #[cfg(test)]
+    let caller = std::thread::current().id();
     #[cfg(not(test))]
     let _ = key;
-    // The workers read pages for the calling statement (TS-08 Reuse
-    // accounting).
-    let statement = crate::storage::counters::statement();
-    std::thread::scope(|s| {
-        for w in 0..k {
-            let body = &body;
-            #[cfg(test)]
-            let seen = &seen;
-            #[cfg(test)]
-            let sink = sink.clone();
-            #[cfg(test)]
-            let heap = &heap;
-            let spawned = {
-                let spawn = || {
-                    std::thread::Builder::new()
-                        .name(format!("lpg-algo-{w}"))
-                        .spawn_scoped(s, move || {
-                            let _statement = crate::storage::counters::enter_statement(statement);
-                            #[cfg(test)]
-                            seen.enter();
-                            #[cfg(test)]
-                            super::trace::adopt(sink);
-                            // The worker's heap peak (rmp #95 acceptance: a run's
-                            // reservation covers its heap growth, every thread).
-                            #[cfg(test)]
-                            {
-                                let info = allocation_counter::measure(|| body(w));
-                                heap.fetch_add(info.bytes_max, Ordering::Relaxed);
-                            }
-                            #[cfg(not(test))]
-                            body(w);
-                        })
-                        .map_err(|_| {
-                            Error::new(
-                                codes::C50N00,
-                                "internal error: an algorithm worker thread could not start",
-                            )
-                        })
-                };
-                // The thread's bookkeeping is allocated here and freed by the
-                // thread itself; counted here it would never be returned
-                // (the allocation counter is per thread).
-                #[cfg(test)]
-                {
-                    let mut out = None;
-                    allocation_counter::opt_out(|| out = Some(spawn()));
-                    out.expect("the spawn ran")
-                }
-                #[cfg(not(test))]
-                spawn()
-            };
-            spawned?;
+    crate::workers::run_shared(k, None, |w| {
+        #[cfg(test)]
+        {
+            seen.enter(w);
+            if std::thread::current().id() == caller {
+                // The calling thread's heap is measured by its caller.
+                body(w);
+            } else {
+                let before = super::trace::current();
+                super::trace::adopt(sink.clone());
+                // The task's heap peak (rmp #95 acceptance: a run's
+                // reservation covers its heap growth, every worker).
+                let info = allocation_counter::measure(|| body(w));
+                heap.fetch_add(info.bytes_max, Ordering::Relaxed);
+                super::trace::adopt(before);
+            }
         }
-        Ok::<(), Error>(())
-    })?;
+        #[cfg(not(test))]
+        body(w);
+    });
     #[cfg(test)]
     if let Some(key) = key {
         probe::record(key, seen.count());
@@ -660,16 +649,17 @@ pub(crate) fn workers(
     Ok(())
 }
 
-/// The worker-count probe (rmp #61, FR-ALG-006): each worker thread
-/// records its thread identifier when it starts; a call's count is the
-/// number of distinct threads that ran, and a key keeps the largest count
-/// of its calls. Keys are chosen by the caller (the database location for
+/// The worker-count probe (rmp #61, FR-ALG-006): each worker task records
+/// its worker number when it starts; a call's count is the number of
+/// distinct workers that ran, at most the blocks in flight at once, and a
+/// key keeps the largest count of its calls. Threads are not counted: the
+/// pool's threads run the tasks of every run, and one thread may run
+/// several tasks of a call one after the other. Keys are chosen by the caller (the database location for
 /// a run), so tests running at the same time do not mix.
 #[cfg(test)]
 pub(crate) mod probe {
     use std::collections::{BTreeMap, HashSet};
     use std::sync::{Mutex, PoisonError};
-    use std::thread::ThreadId;
 
     static COUNTS: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
 
@@ -684,16 +674,16 @@ pub(crate) mod probe {
         WORKER_HEAP.with(|c| c.replace(0))
     }
 
-    /// The threads seen by one call.
+    /// The workers (tasks) one call started.
     #[derive(Default)]
-    pub(crate) struct Scope(Mutex<HashSet<ThreadId>>);
+    pub(crate) struct Scope(Mutex<HashSet<usize>>);
 
     impl Scope {
-        pub(crate) fn enter(&self) {
+        pub(crate) fn enter(&self, worker: usize) {
             self.0
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(std::thread::current().id());
+                .insert(worker);
         }
 
         pub(crate) fn count(&self) -> usize {
@@ -744,6 +734,7 @@ pub(crate) mod probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gqlstatus::codes;
 
     #[test]
     fn block_sizes() {
@@ -753,11 +744,13 @@ mod tests {
         assert_eq!(block_size(65), 2);
         assert_eq!(block_size(64 * 4096), 4096);
         assert_eq!(block_size(usize::MAX / 2), 4096);
+        let cap = crate::workers::cap;
         let s = Sched::new(130, 4, true, None);
-        assert_eq!((s.blocks(), s.workers()), (44, 4));
+        assert_eq!((s.blocks(), s.workers()), (44, cap(4)));
         assert_eq!(s.range(43), 129..130);
         assert_eq!(Sched::new(1, 16, true, None).workers(), 1);
-        assert_eq!(Sched::new(2, 16, true, None).workers(), 2);
+        assert_eq!(Sched::new(2, 16, true, None).workers(), cap(2));
+        assert_eq!(Sched::new(5000, 64, true, None).workers(), cap(64));
         assert_eq!(Sched::new(500, 16, false, None).workers(), 1);
         assert_eq!(Sched::new(0, 4, true, None).blocks(), 0);
     }
@@ -815,7 +808,7 @@ mod tests {
             assert_eq!(other.1, one.1);
         }
         let s = Sched::new(1000, 3, true, None).resized(10);
-        assert_eq!((s.blocks(), s.workers()), (10, 3));
+        assert_eq!((s.blocks(), s.workers()), (10, crate::workers::cap(3)));
         assert_eq!(Sched::new(1000, 3, false, None).resized(10).workers(), 1);
     }
 
@@ -831,6 +824,26 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.code(), "25N14");
         assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    /// Without a pool (its threads could not start) a parallel run runs
+    /// serially on the calling thread with the same results, instead of
+    /// failing (rmp #241 review, FINDING 2228).
+    #[test]
+    fn no_pool_runs_serially() {
+        let want = Sched::new(1000, 4, true, None)
+            .map(|b, r| (b, r.start))
+            .unwrap();
+        crate::workers::NO_POOL.with(|c| c.set(true));
+        let s = Sched::new(1000, 4, true, None);
+        let caller = std::thread::current().id();
+        let got = s.map(|b, r| {
+            assert_eq!(std::thread::current().id(), caller);
+            (b, r.start)
+        });
+        crate::workers::NO_POOL.with(|c| c.set(false));
+        assert_eq!(s.workers(), 1);
+        assert_eq!(got.unwrap(), want);
     }
 
     /// Block generators are reproducible and distinct per block.

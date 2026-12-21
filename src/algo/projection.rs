@@ -45,7 +45,7 @@
 //!   of commit `57c9f23` is kept, under test only, as the oracle every
 //!   disk array must equal ([`ram`]).
 //! * **Label path** (rmp #228). When the projection names node labels
-//!   whose nodes the statistics count at most 1/(3 × `concurrency`) of
+//!   whose nodes the statistics count at most 1/(3 × workers) of
 //!   the graph's nodes (`LABEL_PATH_SHARE`, measured: the label path runs
 //!   on one thread, the whole-tree scans on the workers) and the graph has an ONLINE node label lookup
 //!   index (a new graph has one, TS-18), the node identifiers come from
@@ -66,22 +66,35 @@
 //!   `src/backend/optimizer/path/costsize.c:272, 547` `cost_seqscan`,
 //!   `cost_index`). Neo4j GDS loads label-filtered graphs from its label
 //!   index (orientation only, GPL).
-//! * **Workers** (rmp #219). With a `concurrency` above 1, the three tree
-//!   scans run on that many threads as parallel snapshot scans
+//! * **Workers** (rmp #219, #241; FR-ALG-008). The build's workers are
+//!   `readConcurrency`'s (`concurrency` bounds the computation only), at
+//!   most the threads of the process-wide worker pool
+//!   ([`crate::workers::cap`]), and every parallel part of the build runs
+//!   as tasks of that pool, creating no thread. With more than one
+//!   worker, the three tree
+//!   scans run as parallel snapshot scans of that many tasks at once
 //!   ([`par_scan`], [`crate::tx::parscan`]) when the transaction has not
 //!   written to the tree: key ranges read at the transaction's snapshot,
-//!   the node records decoded and filtered on the worker that read them,
+//!   the node records decoded and filtered by the task that read them,
 //!   the entries delivered to this thread in tree order, the read set the
 //!   serial scan's. A transaction that wrote to a tree reads it through
 //!   its cursor on this thread, which merges its own writes (`TxCursor`
-//!   holds `&mut Transaction`); its node records are still decoded on the
-//!   workers ([`scan_map`]). Each of the four
-//!   sorts sorts its runs in parts on that many threads
+//!   holds `&mut Transaction`); its node records are still decoded by
+//!   the tasks ([`scan_map`], [`ordered`]). Each of the four
+//!   sorts sorts its runs in parts, as many tasks
 //!   ([`crate::storage::sort::Sorter::set_workers`]; every key ends with a
 //!   unique sequence number, position or side), and each sorted stream is
-//!   merged ahead of the step that reads it on a thread of its own, in two
+//!   merged ahead of the step that reads it by a task, in two
 //!   batches its sort's workspace grants ([`crate::storage::sort::Records`]),
-//!   so the merge overlaps the step. The arrays are written in the same
+//!   so the merge overlaps the step. Parts overlap in time (a scan's tasks
+//!   read ahead while this thread sorts a full run in parts; a merge runs
+//!   ahead of the step that reads it), but every spawn of the build takes
+//!   a token of one budget of `cap(readConcurrency)` tasks
+//!   ([`crate::workers::Tasks`]), so the build never runs more tasks at a
+//!   time (FR-ALG-008); a spawn without a token runs on this thread. Where the memory refuses the buffers of that many
+//!   workers, a scan halves its workers down to 2, then reads on this
+//!   thread, and a merge ahead is read directly (FR-ALG-008); a sort's
+//!   parts need no memory beyond its run. The arrays are written in the same
 //!   order as with one thread, so the projection is the same. GAPBS builds
 //!   its CSR with a parallel degree count, a parallel prefix sum and a
 //!   parallel scatter by atomic fetch-and-add (R-GAPBS @ `941462c`
@@ -90,13 +103,32 @@
 //!   positions are edge indexes cannot allow, so the sorts are parallel
 //!   instead. Neo4j GDS loads with parallel scan tasks (orientation only,
 //!   GPL).
+//! * **In memory when it fits** (FR-ALG-004 as amended 2026-12-20; rmp
+//!   #240 round 2). Every array is written through
+//!   [`ArrayWriter::resident`]: its blocks are held in memory, each
+//!   reserved before it is filled from the free part of the cap
+//!   ([`super::mem::FreeShare`]: no eviction, a sixteenth of the cap and
+//!   [`STATE_PER_NODE`] bytes per node left free, within the transaction's
+//!   memory limit less its headroom); an array whose next block is
+//!   refused goes to its file and the build goes on on disk, so the arrays
+//!   are the same either way and the accessors below are one
+//!   implementation. The sorts take memory past Q_op from the same share,
+//!   so a sort whose input fits spills nothing. A run that took such
+//!   memory and then fails for want of memory is built and computed again
+//!   with the share off ([`super::invoke`]).
 //! * **Reading** (design Q5 §5.3). Positioned reads of whole blocks, each
 //!   checked against its CRC-32C. Every array keeps the blocks its readers
 //!   verified in a direct-mapped table of one slot per block, the arrays of
 //!   a projection together within a sixteenth of the cap (rmp #218;
-//!   [`BlockArray::cache`]), so a block is read and checked once while it
+//!   [`BlockArray::cache`]), and past it within the free part of the cap
+//!   (rmp #240 round 2), so a block is read and checked once while it
 //!   stays in its slot; workers share the slots, each under its own
-//!   lock.
+//!   lock. An array of at most 16 384 blocks reads its cached blocks
+//!   without a lock, and blocks past the budget go through 16 overflow
+//!   slots of the array ([`BlockArray::cache`]). A derived graph's arrays do the same within
+//!   a budget of their own, a sixteenth of the cap, the share of the
+//!   operator workspace their sort released ([`RunCsr::finish`], rmp
+//!   #240).
 //!   An adjacency iterator ([`Adj`], [`Edges`]) holds an inline buffer of
 //!   [`BUF`] entries, refilled from the `col`, `rev_slot` and weight
 //!   arrays, and allocates nothing.
@@ -150,7 +182,7 @@
 //!
 //! [TS-25]: ../../docs/technical-spec/algorithms.md
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
 use std::sync::{Arc, OnceLock};
 
@@ -177,6 +209,7 @@ use crate::storage::spill::SpillDir;
 use crate::storage::spill::array::Elem;
 use crate::storage::spill::array::{
     ARRAY_WRITER_MEMORY, ArrayWriter, BlockArray, CacheBudget, CsrBuilder, Cursor, DiskCsr, Equal,
+    FreeMem, Taken,
 };
 use crate::storage::spill::{BLOCK, Budget};
 use crate::types::Value;
@@ -206,6 +239,15 @@ pub(crate) const SCAN_CHUNK: usize = 4096;
 /// would take 12 KiB per level; 32 take under 1 KiB, near the in-memory
 /// iterator's footprint.
 pub(crate) const BUF: usize = 32;
+
+/// Bytes per node a build leaves free for the computation after it, when
+/// it holds its arrays in memory (FR-ALG-004, rmp #240 round 2 A8): four
+/// 8-byte values per node, the state of an iterative entry (PageRank's
+/// two score arrays and degrees, WCC's labels) that reserves its state
+/// once the projection is built. An estimate, not a bound: an entry that
+/// needs more reserves it from the cap, the pool evicting first, as it
+/// did before.
+const STATE_PER_NODE: u64 = 32;
 
 /// The spill-file kind of projection arrays and derived graphs (TS-05).
 pub(crate) const PROJ_KIND: &str = "proj";
@@ -539,6 +581,7 @@ fn par_scan<O: Send>(
     mem: &mut Mem<'_>,
     tree: crate::storage::btree::Tree,
     workers: usize,
+    tasks: &crate::workers::Tasks,
     work: impl Fn(&Chunk) -> O + Sync,
     mut deliver: impl FnMut(&mut Mem<'_>, &Chunk, O) -> Result<(), Error>,
 ) -> Result<bool, Error> {
@@ -564,13 +607,33 @@ fn par_scan<O: Send>(
         return Ok(false);
     }
     let workers = granted;
+    let Some(pool) = crate::workers::pool() else {
+        return Ok(false);
+    };
     let Some(ps) = mem.tx.par_scan(tree, true)? else {
         return Ok(false);
     };
-    let r = ps.run(workers, SCAN_CHUNK, SCAN_BYTES, work, |c, o| {
-        mem.check_now()?;
-        deliver(mem, c, o)
-    });
+    #[cfg(test)]
+    let before = crate::tx::parscan::runs();
+    let (status, iterations) = (mem.check(), mem.st.iterations);
+    let r = ps.run(
+        pool,
+        tasks,
+        workers,
+        SCAN_CHUNK,
+        SCAN_BYTES,
+        || status.as_ref().map_or(Ok(()), |c| c(iterations)),
+        work,
+        |c, o| {
+            mem.check_now()?;
+            deliver(mem, c, o)
+        },
+    );
+    #[cfg(test)]
+    {
+        let ranges = crate::tx::parscan::runs().1 - before.1;
+        probe::used_scan(workers.min(usize::try_from(ranges).unwrap_or(usize::MAX)));
+    }
     drop(ws);
     match r {
         Ok(passed) => {
@@ -588,12 +651,14 @@ fn scan_on(
     mem: &mut Mem<'_>,
     tree: crate::storage::btree::Tree,
     workers: usize,
+    tasks: &crate::workers::Tasks,
     mut f: impl FnMut(&mut Mem<'_>, &[u8], &[u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let done = par_scan(
         mem,
         tree,
         workers,
+        tasks,
         |_| (),
         |mem, c, ()| {
             for (k, v) in c.entries() {
@@ -622,6 +687,7 @@ fn scan_map<T: Send>(
     mem: &mut Mem<'_>,
     tree: crate::storage::btree::Tree,
     workers: usize,
+    tasks: &crate::workers::Tasks,
     map: impl Fn(&[u8], &[u8]) -> Result<T, Error> + Sync,
     mut f: impl FnMut(T) -> Result<(), Error>,
 ) -> Result<(), Error> {
@@ -630,6 +696,7 @@ fn scan_map<T: Send>(
         mem,
         tree,
         workers,
+        tasks,
         |c| -> Vec<Result<T, Error>> { c.entries().map(|(k, v)| map(k, v)).collect() },
         |_, _, out| {
             for r in out {
@@ -651,11 +718,17 @@ fn scan_map<T: Send>(
             }
         }
     }
-    if window == 0 {
+    let pool = crate::workers::pool();
+    let (true, Some(pool)) = (window > 0, pool) else {
         return scan(mem, tree, |_, k, v| f(map(k, v)?));
-    }
+    };
+    #[cfg(test)]
+    probe::used_scan(workers);
     let mut lo: Option<Vec<u8>> = Some(Vec::new());
-    crate::ops::bulk::par::ordered(
+    let (status, iterations) = (mem.check(), mem.st.iterations);
+    ordered(
+        pool,
+        tasks,
         workers,
         window,
         || -> Result<Option<Chunk>, Error> {
@@ -676,10 +749,200 @@ fn scan_map<T: Send>(
             }
             Ok(())
         },
+        || status.as_ref().map_or(Ok(()), |c| c(iterations)),
     )?;
     drop(ws);
     Ok(())
 }
+
+/// What a task of [`ordered`] reports.
+enum Done<O> {
+    Ran(u64, std::thread::Result<O>),
+    /// A task dropped this many results.
+    Dropped(u64),
+}
+
+/// Calls `deliver` with `work(batch)` for every batch `next` returns, in
+/// the order `next` returns them, `work` running as tasks of `pool`, at
+/// most `workers` of them at once, each spawned with a token of `tasks`
+/// (rmp #241 DECISION 2231), and at most `window` batches read and not
+/// yet dropped; each result a task computed is dropped by a task after
+/// `deliver` returns, so it is freed on a pool thread, where it was
+/// allocated (the contract of [`crate::ops::bulk::par::ordered`], rmp
+/// #216, on the worker pool instead of threads of its own; rmp #241).
+/// When no token is free and no task is in flight, this thread runs
+/// `work` itself and drops that result itself. No task waits for this
+/// thread ([`crate::workers`]): a task runs one batch and ends. While it
+/// waits for a task, this thread runs `check` every [`POLL`]. An error of
+/// `next` is returned after the batches read before it are delivered; at
+/// the first error of `deliver` or `check` the batches in flight are
+/// dropped. A panic of `work` is resumed on this thread.
+///
+/// # Errors
+///
+/// The first error of `next`, `deliver` or `check`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn ordered<I, O, E>(
+    pool: &rayon_core::ThreadPool,
+    tasks: &crate::workers::Tasks,
+    workers: usize,
+    window: usize,
+    mut next: impl FnMut() -> Result<Option<I>, E>,
+    work: impl Fn(I) -> O + Sync,
+    mut deliver: impl FnMut(&mut O) -> Result<(), E>,
+    mut check: impl FnMut() -> Result<(), E>,
+) -> Result<(), E>
+where
+    I: Send,
+    O: Send,
+{
+    crate::workers::debug_assert_outside_pool();
+    let workers = workers.max(1) as u64;
+    let window = (window.max(1) as u64).max(workers);
+    let (out_tx, results) = std::sync::mpsc::channel::<Done<O>>();
+    let work = &work;
+    let (r, panicked) = pool.in_place_scope(|s| {
+        let (mut sent, mut ran, mut delivered, mut dropped) = (0u64, 0u64, 0u64, 0u64);
+        // Drop tasks spawned and not yet reported.
+        let mut dropping = 0u64;
+        let mut done = false;
+        let mut failed: Option<E> = None;
+        // Results by sequence number, and whether a task computed them.
+        let mut early: BTreeMap<u64, (O, bool)> = BTreeMap::new();
+        // Delivered results of tasks waiting for a token to be dropped.
+        let mut pending: Vec<O> = Vec::new();
+        let spawn_drop = |pending: &mut Vec<O>, token: crate::workers::Token| {
+            let batch = std::mem::take(pending);
+            let n = batch.len() as u64;
+            let tx = out_tx.clone();
+            s.spawn(move |_| {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(batch)));
+                drop(token);
+                let _ = tx.send(Done::Dropped(n));
+            });
+        };
+        loop {
+            if !pending.is_empty() {
+                // With nothing of this call in flight, only the build's
+                // other stages hold the tokens, and their tasks end
+                // without this thread: waiting for one is safe.
+                let token = if sent == ran && dropping == 0 {
+                    Some(tasks.take())
+                } else {
+                    tasks.try_take()
+                };
+                if let Some(t) = token {
+                    spawn_drop(&mut pending, t);
+                    dropping += 1;
+                }
+            }
+            // Tasks in flight: sent and not ran; batches held: sent and
+            // not dropped.
+            let mut progressed = false;
+            while !done && sent - ran < workers && sent - dropped < window {
+                let token = tasks.try_take();
+                if token.is_none() && sent > ran {
+                    break;
+                }
+                match next() {
+                    Ok(Some(batch)) => {
+                        let seq = sent;
+                        sent += 1;
+                        if let Some(token) = token {
+                            let tx = out_tx.clone();
+                            s.spawn(move |_| {
+                                let o =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        work(batch)
+                                    }));
+                                drop(token);
+                                let _ = tx.send(Done::Ran(seq, o));
+                            });
+                        } else {
+                            // PERF: no token is free: this thread works
+                            // (rmp #241 DECISION 2231).
+                            ran += 1;
+                            early.insert(seq, (work(batch), false));
+                            progressed = true;
+                        }
+                    }
+                    Ok(None) => done = true,
+                    Err(e) => {
+                        done = true;
+                        failed = Some(e);
+                    }
+                }
+            }
+            while let Some((mut o, by_task)) = early.remove(&delivered) {
+                let r = deliver(&mut o);
+                delivered += 1;
+                progressed = true;
+                if by_task {
+                    pending.push(o);
+                } else {
+                    drop(o);
+                    dropped += 1;
+                }
+                if let Err(e) = r {
+                    if !pending.is_empty() {
+                        let t = tasks.take();
+                        spawn_drop(&mut pending, t);
+                    }
+                    return (Err(e), None);
+                }
+            }
+            if done && delivered == sent {
+                if !pending.is_empty() {
+                    let t = tasks.take();
+                    spawn_drop(&mut pending, t);
+                }
+                return (failed.map_or(Ok(()), Err), None);
+            }
+            if progressed {
+                continue;
+            }
+            // A task always reports: a batch in flight or a drop task (a
+            // result held and not dropped is in flight, pending with a
+            // drop task spawned, or delivered by this thread).
+            let msg = loop {
+                match results.recv_timeout(POLL) {
+                    Ok(m) => break m,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        if let Err(e) = check() {
+                            if !pending.is_empty() {
+                                let t = tasks.take();
+                                spawn_drop(&mut pending, t);
+                            }
+                            return (Err(e), None);
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        unreachable!("this thread holds a sender")
+                    }
+                }
+            };
+            match msg {
+                Done::Dropped(n) => {
+                    dropped += n;
+                    dropping -= 1;
+                }
+                Done::Ran(_, Err(p)) => return (Ok(()), Some(p)),
+                Done::Ran(seq, Ok(o)) => {
+                    ran += 1;
+                    early.insert(seq, (o, true));
+                }
+            }
+        }
+    });
+    if let Some(p) = panicked {
+        std::panic::resume_unwind(p);
+    }
+    r
+}
+
+/// How long a build's thread waits for a task before it runs the
+/// statement's status check again ([`crate::tx::parscan`]'s period).
+const POLL: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// What the node scan keeps of a node: its identifier, then, when the
 /// projection decodes nodes, its numeric properties, its vectors and its
@@ -710,26 +973,66 @@ fn tokens(mem: &Mem<'_>, kind: TokenKind, names: Option<&Vec<String>>) -> Option
 
 /// A sort of a run's projection or derived graph with its own operator
 /// workspace (design Q1 of M-S8Q): its runs are `op-<n>` files in
-/// `tmp/`, its memory at most Q_op.
+/// `tmp/`, its memory Q_op, and past Q_op memory taken from the free part
+/// of the cap when the run gives one (rmp #240 round 2,
+/// [`Mem::budget_free`]).
 pub(crate) struct RunSort {
     sorter: crate::storage::sort::Sorter,
+    hold: Hold,
+    free: Option<Arc<dyn FreeMem>>,
+}
+
+/// The memory of a finished [`RunSort`]'s buffers: its workspace and what
+/// it took from the free part of the cap.
+#[derive(Default)]
+pub(crate) struct Hold {
     ws: Workspace,
+    extra: Option<Taken>,
+}
+
+impl Hold {
+    /// The budget of this memory ([`Mem::budget_free`] with `free`).
+    fn budget<'a, 'r>(
+        &'a mut self,
+        mem: &'a mut Mem<'r>,
+        free: Option<&'a Arc<dyn FreeMem>>,
+    ) -> super::mem::RunBudget<'a, 'r> {
+        match free {
+            Some(f) => mem.budget_free(&mut self.ws, f, &mut self.extra),
+            None => mem.budget(&mut self.ws),
+        }
+    }
 }
 
 impl RunSort {
     pub(crate) fn new(mem: &Mem<'_>) -> RunSort {
         RunSort {
             sorter: mem.tx.engine().op_sorter(),
-            ws: Workspace::default(),
+            hold: Hold::default(),
+            free: None,
         }
     }
 
-    /// A sort whose runs are sorted in parts on `workers` threads; its keys
-    /// must be unique ([`crate::storage::sort::Sorter::set_workers`]).
-    pub(crate) fn with_workers(mem: &Mem<'_>, workers: usize) -> RunSort {
+    /// A sort whose runs are sorted in parts with tasks of `tasks`, a
+    /// budget the build's stages share (rmp #241 DECISION 2231), its keys
+    /// unique ([`crate::storage::sort::Sorter::set_tasks`]), and that
+    /// takes memory past Q_op from `free`.
+    pub(crate) fn with_tasks(
+        mem: &Mem<'_>,
+        tasks: &crate::workers::Tasks,
+        free: &Arc<dyn FreeMem>,
+    ) -> RunSort {
         let mut r = RunSort::new(mem);
-        r.sorter.set_workers(workers);
+        if tasks.limit() > 1 {
+            r.sorter.set_tasks(tasks.clone());
+        }
+        r.free = Some(free.clone());
         r
+    }
+
+    /// Declares the input ([`crate::storage::sort::Sorter::expect`]).
+    pub(crate) fn expect(&mut self, records: u64, bytes: u64) {
+        self.sorter.expect(records, bytes);
     }
 
     pub(crate) fn push(
@@ -738,26 +1041,29 @@ impl RunSort {
         key: &[u8],
         value: &[u8],
     ) -> Result<(), Error> {
-        let mut b = mem.budget(&mut self.ws);
+        let mut b = self.hold.budget(mem, self.free.as_ref());
         self.sorter.push_in(key, value, &mut b)
     }
 
-    /// The records in key order, with the workspace that holds their
+    /// The records in key order, with the memory that holds their
     /// buffers.
-    pub(crate) fn finish(self, mem: &mut Mem<'_>) -> Result<(Sorted, Workspace), Error> {
-        let mut ws = self.ws;
+    pub(crate) fn finish(self, mem: &mut Mem<'_>) -> Result<(Sorted, Hold), Error> {
+        let mut hold = self.hold;
         let sorted = {
-            let mut b = mem.budget(&mut ws);
+            let mut b = hold.budget(mem, self.free.as_ref());
             self.sorter.finish_in(&mut b)?
         };
-        Ok((sorted, ws))
+        Ok((sorted, hold))
     }
 }
 
-/// A [`CsrBuilder`] with its own operator workspace ([`RunSort`]).
+/// A [`CsrBuilder`] with its own operator workspace ([`RunSort`]), memory
+/// past Q_op and cached blocks past its budget taken from the free part
+/// of the cap (rmp #240 round 2).
 pub(crate) struct RunCsr {
     csr: CsrBuilder,
-    ws: Workspace,
+    hold: Hold,
+    free: Arc<dyn FreeMem>,
 }
 
 impl RunCsr {
@@ -765,7 +1071,8 @@ impl RunCsr {
     pub(crate) fn new(mem: &Mem<'_>, n: usize, payload: bool, equal: Equal) -> RunCsr {
         RunCsr {
             csr: CsrBuilder::new(mem.tx.engine().op_sorter(), n as u64, payload, equal),
-            ws: Workspace::default(),
+            hold: Hold::default(),
+            free: mem.free_share(),
         }
     }
 
@@ -777,16 +1084,29 @@ impl RunCsr {
         tie: u64,
         w: u64,
     ) -> Result<(), Error> {
-        let mut b = mem.budget(&mut self.ws);
+        let mut b = self.hold.budget(mem, Some(&self.free));
         self.csr.push(u as u64, v as u64, tie, w, &mut b)
     }
 
     pub(crate) fn finish(self, mem: &mut Mem<'_>) -> Result<DiskCsr, Error> {
-        let mut ws = self.ws;
+        let mut hold = self.hold;
         mem.grow(3 * ARRAY_WRITER_MEMORY)?;
         let mut dir = mem.tx.engine().spill_dir(PROJ_KIND);
-        let mut b = mem.budget(&mut ws);
-        self.csr.finish(&mut dir, &mut b)
+        let mut csr = {
+            let mut b = hold.budget(mem, Some(&self.free));
+            self.csr.finish(&mut dir, &mut b)?
+        };
+        // The sort's memory is released before the cache takes any.
+        drop(hold);
+        // PERF: a derived graph keeps the blocks its readers verify, within
+        // a budget of its own of a sixteenth of the cap, the share of the
+        // operator workspace its sort held and has released (rmp #240:
+        // uncached, 169 read its 1.89 MB derived graph 36 745 times over),
+        // and past it in memory the cap has free (rmp #240 round 2).
+        let core = mem.tx.engine().core_arc();
+        let budget = CacheBudget::with_extra(core.accountant.cap() / 16, Some(self.free));
+        csr.cache(&core, &budget);
+        Ok(csr)
     }
 }
 
@@ -835,9 +1155,10 @@ const AHEAD_BATCH: usize = 64 << 10;
 /// A failure of the workspace other than a refusal.
 fn ahead(
     mem: &mut Mem<'_>,
-    ws: &mut Workspace,
+    hold: &mut Hold,
     sorted: Sorted,
     workers: usize,
+    tasks: &crate::workers::Tasks,
 ) -> Result<Records, Error> {
     if workers > 1 {
         // PERF: the two batches come from the sort's workspace when it
@@ -845,10 +1166,14 @@ fn ahead(
         // workspace was read directly before, so its merge stayed on the
         // statement's thread (rmp #219 profile: 46 % of that thread on the
         // wiki-Talk prefix).
-        let charged = mem.budget(ws).try_grow(2 * AHEAD_BATCH as u64)?;
+        let charged = mem.budget(&mut hold.ws).try_grow(2 * AHEAD_BATCH as u64)?;
         return Ok(
-            match sorted.prefetch(mem.tx.engine(), AHEAD_BATCH, !charged) {
-                Ok(p) => Records::Ahead(p),
+            match sorted.prefetch(mem.tx.engine(), AHEAD_BATCH, !charged, Some(tasks)) {
+                Ok(p) => {
+                    #[cfg(test)]
+                    probe::used(1);
+                    Records::Ahead(p)
+                }
                 Err(s) => Records::Direct(*s),
             },
         );
@@ -869,8 +1194,8 @@ fn le(b: &[u8], at: usize) -> u64 {
 }
 
 /// Builds the projection of graph `g` that `spec` describes on disk
-/// (module documentation) with `concurrency` workers, reserving its
-/// buffers from `mem`.
+/// (module documentation) with at most `read_concurrency` workers
+/// (`readConcurrency`, FR-ALG-008), reserving its buffers from `mem`.
 ///
 /// # Errors
 ///
@@ -882,9 +1207,22 @@ pub(crate) fn build(
     g: &Graph,
     spec: &Spec,
     orientation: Orientation,
-    concurrency: usize,
+    read_concurrency: usize,
 ) -> Result<Any, Error> {
-    let workers = concurrency.max(1);
+    // At most the pool's threads (module documentation, Workers).
+    let workers = crate::workers::cap(read_concurrency);
+    // One budget of tasks for every parallel stage of the build
+    // (FR-ALG-008: at most `readConcurrency` threads at a time; rmp #241
+    // DECISION 2231).
+    let tasks = crate::workers::Tasks::new(workers);
+    #[cfg(test)]
+    probe::start(mem, read_concurrency);
+    // The free part of the cap: the arrays held in memory while they fit
+    // (FR-ALG-004, rmp #240 round 2 A8), the sorts past Q_op and the
+    // caches past their budget (A5).
+    let share = mem.free_share();
+    let free: Arc<dyn FreeMem> = share.clone();
+    let resident = Some(free.clone());
     let labels = tokens(mem, TokenKind::Label, spec.labels.as_ref());
     let types = tokens(mem, TokenKind::EdgeType, spec.types.as_ref());
     let key_of = |mem: &Mem<'_>, p: &String| mem.tx.engine().token_id(TokenKind::PropertyKey, p);
@@ -896,21 +1234,21 @@ pub(crate) fn build(
     // Nodes, in identifier order.
     let writers = 1 + node_keys.len() + 2 * vector_keys.len() + 2 * usize::from(spec.node_labels);
     mem.grow(writers * ARRAY_WRITER_MEMORY)?;
-    let mut ids = ArrayWriter::<u64>::new(&mut dir, "ids")?;
+    let mut ids = ArrayWriter::<u64>::resident(&mut dir, "ids", resident.as_ref())?;
     let mut node_props = node_keys
         .iter()
-        .map(|_| ArrayWriter::<f64>::new(&mut dir, "node"))
+        .map(|_| ArrayWriter::<f64>::resident(&mut dir, "node", resident.as_ref()))
         .collect::<Result<Vec<_>, _>>()?;
     let (mut label_row, mut label_col) = (
-        ArrayWriter::<u64>::new(&mut dir, "label-row")?,
-        ArrayWriter::<u64>::new(&mut dir, "label-col")?,
+        ArrayWriter::<u64>::resident(&mut dir, "label-row", resident.as_ref())?,
+        ArrayWriter::<u64>::resident(&mut dir, "label-col", resident.as_ref())?,
     );
     let mut vectors = vector_keys
         .iter()
         .map(|_| {
             Ok::<_, Error>((
-                ArrayWriter::<u64>::new(&mut dir, "vec-row")?,
-                ArrayWriter::<f64>::new(&mut dir, "vec-val")?,
+                ArrayWriter::<u64>::resident(&mut dir, "vec-row", resident.as_ref())?,
+                ArrayWriter::<f64>::resident(&mut dir, "vec-val", resident.as_ref())?,
                 true,
             ))
         })
@@ -1018,7 +1356,7 @@ pub(crate) fn build(
         }
         _ => {
             let node_workers = if decode { workers } else { 1 };
-            scan_map(mem, g.nodes, node_workers, row, &mut put)?;
+            scan_map(mem, g.nodes, node_workers, &tasks, row, &mut put)?;
         }
     }
     if spec.node_labels {
@@ -1042,13 +1380,15 @@ pub(crate) fn build(
     let (label_row, label_col) = (label_row.finish()?, label_col.finish()?);
     let ids = ids.finish()?;
     let n = ids.len() as usize;
+    // What the computation needs per node afterwards stays free (A8).
+    share.keep_more((n as u64).saturating_mul(STATE_PER_NODE));
     let small = u32::try_from(n).is_ok();
 
     // Adjacency entries with their dense node, sorted by neighbour and
     // sequence number. A record: key `nbr ‖ seq`, value `dir ‖ u ‖ edge ‖
     // type`.
     mem.grow(2 * BLOCK)?;
-    let mut by_nbr = RunSort::with_workers(mem, workers);
+    let mut by_nbr = RunSort::with_tasks(mem, &tasks, &free);
     let mut seq = 0u64;
     {
         let mut nodes = Resolve::new(&ids);
@@ -1101,7 +1441,7 @@ pub(crate) fn build(
                 }
             }
         } else {
-            scan_on(mem, g.adj, workers, |mem, k, _| entry(mem, k))?;
+            scan_on(mem, g.adj, workers, &tasks, |mem, k, _| entry(mem, k))?;
         }
     }
     drop(kept);
@@ -1110,8 +1450,11 @@ pub(crate) fn build(
     // direction and sequence number. A record: key `dir ‖ seq`, value
     // `u ‖ w ‖ edge ‖ type`.
     let (sorted, mut ws_nbr) = by_nbr.finish(mem)?;
-    let mut sorted = ahead(mem, &mut ws_nbr, sorted, workers)?;
-    let mut by_seq = RunSort::with_workers(mem, workers);
+    let records = sorted.len();
+    let mut sorted = ahead(mem, &mut ws_nbr, sorted, workers, &tasks)?;
+    let mut by_seq = RunSort::with_tasks(mem, &tasks, &free);
+    // A record: an 8-byte header, a 9-byte key and a 32-byte value.
+    by_seq.expect(records, records.saturating_mul(8 + 9 + 32));
     {
         let mut nbrs = Resolve::new(&ids);
         while let Some((k, v)) = sorted.next_record()? {
@@ -1136,17 +1479,20 @@ pub(crate) fn build(
     // entries, in sequence order; each entry's position, by edge, to the
     // next sort: key `edge ‖ side`, value `position`.
     let (sorted, mut ws_seq) = by_seq.finish(mem)?;
-    let mut sorted = ahead(mem, &mut ws_seq, sorted, workers)?;
+    let records = sorted.len();
+    let mut sorted = ahead(mem, &mut ws_seq, sorted, workers, &tasks)?;
     mem.grow(7 * ARRAY_WRITER_MEMORY)?;
-    let mut fwd_row = ArrayWriter::<u64>::new(&mut dir, "fwd-row")?;
-    let mut rev_row = ArrayWriter::<u64>::new(&mut dir, "rev-row")?;
-    let mut fwd_small = ArrayWriter::<u32>::new(&mut dir, "fwd-col")?;
-    let mut fwd_large = ArrayWriter::<u64>::new(&mut dir, "fwd-col")?;
-    let mut rev_small = ArrayWriter::<u32>::new(&mut dir, "rev-col")?;
-    let mut rev_large = ArrayWriter::<u64>::new(&mut dir, "rev-col")?;
-    let mut edge_ids = ArrayWriter::<u64>::new(&mut dir, "edge-ids")?;
-    let mut edge_types = ArrayWriter::<u64>::new(&mut dir, "edge-types")?;
-    let mut by_edge = RunSort::with_workers(mem, workers);
+    let mut fwd_row = ArrayWriter::<u64>::resident(&mut dir, "fwd-row", resident.as_ref())?;
+    let mut rev_row = ArrayWriter::<u64>::resident(&mut dir, "rev-row", resident.as_ref())?;
+    let mut fwd_small = ArrayWriter::<u32>::resident(&mut dir, "fwd-col", resident.as_ref())?;
+    let mut fwd_large = ArrayWriter::<u64>::resident(&mut dir, "fwd-col", resident.as_ref())?;
+    let mut rev_small = ArrayWriter::<u32>::resident(&mut dir, "rev-col", resident.as_ref())?;
+    let mut rev_large = ArrayWriter::<u64>::resident(&mut dir, "rev-col", resident.as_ref())?;
+    let mut edge_ids = ArrayWriter::<u64>::resident(&mut dir, "edge-ids", resident.as_ref())?;
+    let mut edge_types = ArrayWriter::<u64>::resident(&mut dir, "edge-types", resident.as_ref())?;
+    let mut by_edge = RunSort::with_tasks(mem, &tasks, &free);
+    // A record: an 8-byte header, a 9-byte key and an 8-byte value.
+    by_edge.expect(records, records.saturating_mul(8 + 9 + 8));
     let (mut fwd_len, mut rev_len) = (0u64, 0u64);
     while let Some((k, v)) = sorted.next_record()? {
         mem.st.tick()?;
@@ -1211,9 +1557,21 @@ pub(crate) fn build(
     // `side ‖ position`, value `forward position ‖ properties` (side 1)
     // or `properties` (side 0).
     let (sorted, mut ws_edge) = by_edge.finish(mem)?;
-    let mut sorted = ahead(mem, &mut ws_edge, sorted, workers)?;
+    let pairs = sorted.len() / 2;
+    let mut sorted = ahead(mem, &mut ws_edge, sorted, workers, &tasks)?;
     let k = edge_keys.len();
-    let mut by_pos = RunSort::with_workers(mem, workers);
+    let mut by_pos = RunSort::with_tasks(mem, &tasks, &free);
+    {
+        // Per pair, side 1: a header, a 9-byte key and `8 + 8k` bytes;
+        // with properties, side 0 too: a header, a key and `8k` bytes.
+        let props = 8 * k as u64;
+        let (records, bytes) = if k > 0 {
+            (2 * pairs, pairs.saturating_mul(2 * (8 + 9) + 8 + 2 * props))
+        } else {
+            (pairs, pairs.saturating_mul(8 + 9 + 8))
+        };
+        by_pos.expect(records, bytes);
+    }
     {
         // The next pair of the sorted stream: (edge, forward, reverse).
         let next_pair = |sorted: &mut Records| -> Result<Option<(u64, u64, u64)>, Error> {
@@ -1276,7 +1634,7 @@ pub(crate) fn build(
                 pending = next_pair(&mut sorted)?;
             }
         } else if k > 0 {
-            scan_on(mem, g.edges, workers, |mem, key, v| {
+            scan_on(mem, g.edges, workers, &tasks, |mem, key, v| {
                 let id = element_of(key).ok_or_else(|| corrupt("a malformed edge key"))?;
                 while let Some(p) = pending
                     && p.0 < id
@@ -1305,14 +1663,14 @@ pub(crate) fn build(
 
     // `rev_slot` and the property arrays, by position.
     let (sorted, mut ws_pos) = by_pos.finish(mem)?;
-    let mut sorted = ahead(mem, &mut ws_pos, sorted, workers)?;
+    let mut sorted = ahead(mem, &mut ws_pos, sorted, workers, &tasks)?;
     mem.grow((1 + 2 * k) * ARRAY_WRITER_MEMORY)?;
-    let mut rev_slot = ArrayWriter::<u64>::new(&mut dir, "rev-slot")?;
+    let mut rev_slot = ArrayWriter::<u64>::resident(&mut dir, "rev-slot", resident.as_ref())?;
     let mut fwd_props = (0..k)
-        .map(|_| ArrayWriter::<f64>::new(&mut dir, "edge"))
+        .map(|_| ArrayWriter::<f64>::resident(&mut dir, "edge", resident.as_ref()))
         .collect::<Result<Vec<_>, _>>()?;
     let mut rev_props = (0..k)
-        .map(|_| ArrayWriter::<f64>::new(&mut dir, "edge-rev"))
+        .map(|_| ArrayWriter::<f64>::resident(&mut dir, "edge-rev", resident.as_ref()))
         .collect::<Result<Vec<_>, _>>()?;
     while let Some((key, v)) = sorted.next_record()? {
         mem.st.tick()?;
@@ -1364,15 +1722,123 @@ pub(crate) fn build(
         orientation,
     };
     // The arrays' caches of verified blocks share a sixteenth of the cap,
-    // the share of an operator workspace (rmp #218).
+    // the share of an operator workspace (rmp #218), and past it blocks
+    // the cap has free memory for (rmp #240 round 2: 153 read its 7.1 MB
+    // of arrays 13.7 times over at cap 64 MiB with 40 MB free, FINDING
+    // 2238). Arrays held in memory need no cache.
     let core = mem.tx.engine().core_arc();
-    let budget = CacheBudget::new(core.accountant.cap() / 16);
+    let budget = CacheBudget::with_extra(core.accountant.cap() / 16, Some(free));
     parts.cache(&core, &budget);
+    #[cfg(test)]
+    probe::finish(&tasks, parts.placement());
     Ok(if small {
         Any::Small(parts.into_projection())
     } else {
         Any::Large(parts.into_projection())
     })
+}
+
+/// The build-worker probe (FR-ALG-008 acceptance; tests): per database
+/// (its location, as the scheduler's probe keys a run), the
+/// `readConcurrency` the last build received, the most worker tasks one
+/// scan ran at once (the parts the memory lowers) and the most worker
+/// tasks one parallel part of its builds ran at once: a parallel scan's tasks
+/// (at most its ranges), the chunk tasks of [`scan_map`], a sort's parts
+/// ([`crate::storage::sort::take_parts`]), and the merge of a sort ahead
+/// of its reader, which counts one. The parts overlap in time (module
+/// documentation, Workers); each is bounded on its own.
+#[cfg(test)]
+pub(crate) mod probe {
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, PoisonError};
+
+    use super::Mem;
+
+    /// What the builds of one database used.
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub(crate) struct Build {
+        /// The `readConcurrency` of the last build.
+        pub(crate) requested: usize,
+        /// The most worker tasks of one parallel part.
+        pub(crate) workers: usize,
+        /// The most worker tasks of one scan: the parts whose buffers
+        /// grow with the workers, so that the memory lowers them.
+        pub(crate) scans: usize,
+        /// The builds.
+        pub(crate) builds: usize,
+        /// The most tasks of the last build out at once, across all its
+        /// stages (its task budget's peak; rmp #241 DECISION 2231).
+        pub(crate) peak: usize,
+        /// The last build's non-empty arrays held in memory, and on disk
+        /// (rmp #240 round 2 A8).
+        pub(crate) resident: usize,
+        pub(crate) on_disk: usize,
+    }
+
+    static BUILDS: Mutex<BTreeMap<String, Build>> = Mutex::new(BTreeMap::new());
+
+    std::thread_local! {
+        static KEY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// A build of `mem`'s database with `requested` starts on this thread.
+    pub(crate) fn start(mem: &Mem<'_>, requested: usize) {
+        let key = mem.tx.engine().core().location.display().to_string();
+        crate::storage::sort::take_parts();
+        let mut m = BUILDS.lock().unwrap_or_else(PoisonError::into_inner);
+        let b = m.entry(key.clone()).or_default();
+        b.requested = requested;
+        b.builds += 1;
+        KEY.with(|k| *k.borrow_mut() = Some(key));
+    }
+
+    /// A parallel part of this thread's build ran `workers` tasks.
+    pub(crate) fn used(workers: usize) {
+        KEY.with(|k| {
+            if let Some(key) = &*k.borrow() {
+                let mut m = BUILDS.lock().unwrap_or_else(PoisonError::into_inner);
+                let b = m.entry(key.clone()).or_default();
+                b.workers = b.workers.max(workers);
+            }
+        });
+    }
+
+    /// A scan of this thread's build ran `workers` tasks.
+    pub(crate) fn used_scan(workers: usize) {
+        used(workers);
+        KEY.with(|k| {
+            if let Some(key) = &*k.borrow() {
+                let mut m = BUILDS.lock().unwrap_or_else(PoisonError::into_inner);
+                let b = m.entry(key.clone()).or_default();
+                b.scans = b.scans.max(workers);
+            }
+        });
+    }
+
+    /// This thread's build ends: its sorts' parts, its task budget's
+    /// peak and where its arrays are are recorded.
+    pub(crate) fn finish(tasks: &crate::workers::Tasks, (resident, on_disk): (usize, usize)) {
+        used(crate::storage::sort::take_parts());
+        KEY.with(|k| {
+            if let Some(key) = &*k.borrow() {
+                let mut m = BUILDS.lock().unwrap_or_else(PoisonError::into_inner);
+                let b = m.entry(key.clone()).or_default();
+                b.peak = tasks.peak();
+                b.resident = resident;
+                b.on_disk = on_disk;
+            }
+        });
+        KEY.with(|k| *k.borrow_mut() = None);
+    }
+
+    /// What the builds of database `key` used since the last call, which
+    /// clears it.
+    pub(crate) fn take(key: &str) -> Option<Build> {
+        BUILDS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key)
+    }
 }
 
 #[cfg(test)]
@@ -1552,6 +2018,48 @@ impl Cols {
 }
 
 impl Parts {
+    /// The non-empty arrays held in memory, and on disk (tests).
+    #[cfg(test)]
+    fn placement(&self) -> (usize, usize) {
+        let mut out = (0, 0);
+        let mut count = |empty: bool, resident: bool| {
+            if !empty {
+                if resident {
+                    out.0 += 1;
+                } else {
+                    out.1 += 1;
+                }
+            }
+        };
+        for a in [
+            &self.ids,
+            &self.fwd_row,
+            &self.rev_row,
+            &self.edge_ids,
+            &self.rev_slot,
+            &self.edge_types,
+            &self.label_row,
+            &self.label_col,
+        ] {
+            count(a.is_empty(), a.is_resident());
+        }
+        for a in self
+            .edge_props
+            .iter()
+            .chain(&self.rev_props)
+            .chain(&self.node_props)
+        {
+            count(a.is_empty(), a.is_resident());
+        }
+        for c in [&self.fwd_col, &self.rev_col] {
+            match c {
+                Cols::Small(a) => count(a.is_empty(), a.is_resident()),
+                Cols::Large(a) => count(a.is_empty(), a.is_resident()),
+            }
+        }
+        out
+    }
+
     /// Keeps the verified blocks of every array within `budget` (module
     /// documentation, Reading).
     fn cache(&mut self, core: &Arc<Core>, budget: &Arc<CacheBudget>) {
@@ -1627,6 +2135,64 @@ pub(crate) struct Side<'a, I> {
     w: [f64; BUF],
     at: usize,
     len: usize,
+    /// The entries `at .. len`, in place in the arrays' caches instead of
+    /// in the buffers, when every array read has its blocks in its cache
+    /// (rmp #240: the copies of 32 entries per refill took 25 % of
+    /// PageRank's rounds).
+    run: Option<SideRun<'a>>,
+}
+
+/// Entries of a [`Side`] in place: targets, forward positions of reverse
+/// entries, weights.
+#[derive(Debug, Clone, Copy)]
+struct SideRun<'a> {
+    col: ColRun<'a>,
+    slot: Option<&'a [u64]>,
+    w: Option<&'a [f64]>,
+}
+
+/// Targets in place, of either width ([`Cols`]).
+#[derive(Debug, Clone, Copy)]
+enum ColRun<'a> {
+    Small(&'a [u32]),
+    Large(&'a [u64]),
+}
+
+impl ColRun<'_> {
+    fn len(&self) -> usize {
+        match self {
+            ColRun::Small(x) => x.len(),
+            ColRun::Large(x) => x.len(),
+        }
+    }
+
+    fn truncate(self, n: usize) -> Self {
+        match self {
+            ColRun::Small(x) => ColRun::Small(&x[..n]),
+            ColRun::Large(x) => ColRun::Large(&x[..n]),
+        }
+    }
+
+    fn get(&self, i: usize) -> u64 {
+        match self {
+            ColRun::Small(x) => u64::from(x[i]),
+            ColRun::Large(x) => x[i],
+        }
+    }
+}
+
+impl Cols {
+    /// Targets `start ..` in place ([`BlockArray::cached_run`]).
+    fn cached_run(
+        &self,
+        start: u64,
+        max: usize,
+    ) -> Result<Option<ColRun<'_>>, crate::storage::error::Error> {
+        Ok(match self {
+            Cols::Small(a) => a.cached_run(start, max)?.map(ColRun::Small),
+            Cols::Large(a) => a.cached_run(start, max)?.map(ColRun::Large),
+        })
+    }
 }
 
 impl<'a, I: IndexType> Side<'a, I> {
@@ -1644,6 +2210,7 @@ impl<'a, I: IndexType> Side<'a, I> {
             w: [1.0; BUF],
             at: 0,
             len: 0,
+            run: None,
         }
     }
 
@@ -1655,6 +2222,7 @@ impl<'a, I: IndexType> Side<'a, I> {
         self.base = pos;
         self.at = 0;
         self.len = 0;
+        self.run = None;
     }
 
     fn remaining(&self) -> usize {
@@ -1664,11 +2232,33 @@ impl<'a, I: IndexType> Side<'a, I> {
     /// Reads the next entries into the buffer; `false` at the end or on
     /// an error, which is kept (module documentation).
     fn refill(&mut self) -> bool {
-        let n = ((self.end - self.pos) as usize).min(BUF);
-        if n == 0 {
+        let left = (self.end - self.pos) as usize;
+        if left == 0 {
             return false;
         }
         let p = self.p;
+        let run = match self.cached_run(left) {
+            Ok(run) => run,
+            Err(e) => {
+                p.sticky.fail(e.into());
+                self.pos = self.end;
+                self.len = 0;
+                self.at = 0;
+                self.run = None;
+                return false;
+            }
+        };
+        if let Some(run) = run {
+            let n = run.col.len();
+            self.run = Some(run);
+            self.base = self.pos;
+            self.pos += n as u64;
+            self.len = n;
+            self.at = 0;
+            return true;
+        }
+        self.run = None;
+        let n = left.min(BUF);
         let r = (|| -> Result<(), Error> {
             let cols = if self.rev { &p.rev_col } else { &p.fwd_col };
             cols.read(self.pos, &mut self.col[..n])?;
@@ -1699,6 +2289,46 @@ impl<'a, I: IndexType> Side<'a, I> {
         true
     }
 
+    /// The next `left` entries at most, in place, when every array read
+    /// has them in its cache: up to the end of the first block that ends.
+    fn cached_run(&self, left: usize) -> Result<Option<SideRun<'a>>, crate::storage::error::Error> {
+        let p = self.p;
+        let cols = if self.rev { &p.rev_col } else { &p.fwd_col };
+        let Some(mut col) = cols.cached_run(self.pos, left)? else {
+            return Ok(None);
+        };
+        let mut n = col.len();
+        let slot = if self.rev {
+            let Some(s) = p.rev_slot.cached_run(self.pos, n)? else {
+                return Ok(None);
+            };
+            n = n.min(s.len());
+            Some(s)
+        } else {
+            None
+        };
+        let w = if self.weights {
+            let a = if self.rev {
+                &p.rev_props[0]
+            } else {
+                &p.edge_props[0]
+            };
+            let Some(w) = a.cached_run(self.pos, n)? else {
+                return Ok(None);
+            };
+            n = n.min(w.len());
+            Some(w)
+        } else {
+            None
+        };
+        col = col.truncate(n);
+        Ok(Some(SideRun {
+            col,
+            slot: slot.map(|s| &s[..n]),
+            w: w.map(|w| &w[..n]),
+        }))
+    }
+
     /// The next entry: the other end, the forward position and the weight.
     fn next_entry(&mut self) -> Option<(I, usize, f64)> {
         if self.at == self.len && !self.refill() {
@@ -1706,6 +2336,14 @@ impl<'a, I: IndexType> Side<'a, I> {
         }
         let i = self.at;
         self.at += 1;
+        if let Some(r) = &self.run {
+            let slot = match r.slot {
+                Some(s) => s[i],
+                None => self.base + i as u64,
+            };
+            let w = r.w.map_or(1.0, |w| w[i]);
+            return Some((I::new(r.col.get(i) as usize), slot as usize, w));
+        }
         let slot = if self.rev {
             self.slot[i]
         } else {
@@ -1775,6 +2413,26 @@ impl<I: IndexType> Iterator for Adj<'_, I> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         let n = self.side.remaining() + self.second.map_or(0, |(_, a, b)| (b - a) as usize);
         (n, Some(n))
+    }
+}
+
+/// The edges of a node with their weights ([`DiskProjection::out_w`]):
+/// the other end, the forward position and the weight. The weight of a
+/// reverse entry comes from the reverse-order property array, which holds
+/// the forward array's value of the entry's forward position (module
+/// documentation, Arrays).
+#[derive(Debug, Clone)]
+pub(crate) struct Weighted<'a, I>(Adj<'a, I>);
+
+impl<I: IndexType> Iterator for Weighted<'_, I> {
+    type Item = (I, usize, f64);
+
+    fn next(&mut self) -> Option<(I, usize, f64)> {
+        self.0.next_entry()
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
     }
 }
 
@@ -2040,6 +2698,19 @@ impl<I: IndexType> DiskProjection<I> {
     /// The incoming edges of `v` in the run's orientation.
     pub(crate) fn inc(&self, v: usize) -> Adj<'_, I> {
         self.adj(v, false, false)
+    }
+
+    /// The outgoing edges of `v` as [`DiskProjection::out`], each with its
+    /// first edge property read in order with it, or 1.0 when `weighted`
+    /// is false or no edge property is projected: the value of
+    /// [`super::kernels::cost`] without a read per edge (rmp #240).
+    pub(crate) fn out_w(&self, v: usize, weighted: bool) -> Weighted<'_, I> {
+        Weighted(self.adj(v, true, weighted))
+    }
+
+    /// The incoming edges of `v` with their weights ([`DiskProjection::out_w`]).
+    pub(crate) fn inc_w(&self, v: usize, weighted: bool) -> Weighted<'_, I> {
+        Weighted(self.adj(v, false, weighted))
     }
 
     /// The number of outgoing edges of `v` in the run's orientation.

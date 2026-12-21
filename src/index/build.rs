@@ -61,7 +61,7 @@ use std::collections::BTreeMap;
 
 use super::{
     Entity, Online, SchemaDef, SchemaKind, State, check_constraint, check_index_key,
-    decode_element, element_tree, index_keys, prefix_of, read_side, schema_key, side, stat,
+    decode_element_for, element_tree, index_keys, prefix_of, read_side, schema_key, side, stat,
     tree_of, validate,
 };
 use crate::catalog::CATALOG_TREE;
@@ -457,7 +457,7 @@ fn scan_and_install(
             if st.deleted != 0 {
                 return true;
             }
-            let (Some(id), Some(el)) = (element_of(k), decode_element(def.entity, v)) else {
+            let (Some(id), Some(el)) = (element_of(k), decode_element_for(def, v)) else {
                 err = Some(Error::Corruption("malformed record".into()));
                 return false;
             };
@@ -777,7 +777,7 @@ impl Engine {
             if st.deleted != 0 {
                 return true;
             }
-            let (Some(eid), Some(el)) = (element_of(k), decode_element(entity, v)) else {
+            let (Some(eid), Some(el)) = (element_of(k), decode_element_for(&def, v)) else {
                 err = Some(Error::Corruption("malformed record".into()));
                 return false;
             };

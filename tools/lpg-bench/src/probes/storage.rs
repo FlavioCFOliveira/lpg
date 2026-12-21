@@ -6,7 +6,12 @@
 //!
 //! File kinds follow TS-05: `data-<g>` (`data`), `wal-<g>-<lsn>` and
 //! `wal-temp` (`wal`), `CONTROL` and `CONTROL.tmp` (`control`), files under
-//! `tmp/` (`spill`), anything else (`other`: `LOCK`, `BACKUP_END`).
+//! `tmp/` or in a private spill folder `lpg-<dev>-<ino>.<pid>` of a
+//! temporary location (`spill`; TS-05 Locations, rmp #251), anything else
+//! (`other`: `LOCK`, `BACKUP_END`). The wrapper forwards
+//! `allows_temp_locations` when the lpg tree has it (`build.rs`), so a run
+//! measures the default storage's
+//! placement of spill files, and their I/O passes through it.
 
 use std::ffi::OsString;
 use std::io;
@@ -25,7 +30,7 @@ pub enum FileKind {
     Wal,
     /// `CONTROL`, `CONTROL.tmp`.
     Control,
-    /// Files under `tmp/`.
+    /// Files under `tmp/` or a private spill folder `lpg-*`.
     Spill,
     /// Anything else.
     Other,
@@ -59,7 +64,7 @@ impl FileKind {
         if path
             .parent()
             .and_then(Path::file_name)
-            .is_some_and(|d| d == "tmp")
+            .is_some_and(|d| d == "tmp" || d.to_string_lossy().starts_with("lpg-"))
         {
             return FileKind::Spill;
         }
@@ -256,6 +261,12 @@ impl Storage for CountingStorage {
     fn available_space(&self, dir: &Path) -> io::Result<u64> {
         self.inner.available_space(dir)
     }
+
+    /// Forwarded (rmp #251), where the lpg tree has it (`build.rs`).
+    #[cfg(lpg_temp_locations)]
+    fn allows_temp_locations(&self) -> bool {
+        self.inner.allows_temp_locations()
+    }
 }
 
 struct CountingFile {
@@ -323,4 +334,35 @@ pub fn space(dir: &Path) -> io::Result<u64> {
         }
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// rmp #251: a file in `tmp/` or in a private spill folder `lpg-*` of
+    /// a temporary location is a spill file; the database's own files keep
+    /// their kinds.
+    #[test]
+    fn spill_files_in_tmp_and_in_private_folders_are_spill() {
+        for p in [
+            "/db/tmp/op-3",
+            "/dev/shm/lpg-803-1a2b.4242/op-3",
+            "/tmp/lpg-1-2.3-1/ws-0.1",
+        ] {
+            assert_eq!(FileKind::of(Path::new(p)), FileKind::Spill, "{p}");
+        }
+        assert_eq!(FileKind::of(Path::new("/db/data-1")), FileKind::Data);
+        assert_eq!(FileKind::of(Path::new("/db/wal-1-0")), FileKind::Wal);
+        assert_eq!(FileKind::of(Path::new("/db/LOCK")), FileKind::Other);
+    }
+
+    /// rmp #251: the wrapper forwards `allows_temp_locations`.
+    #[test]
+    #[cfg(lpg_temp_locations)]
+    fn the_wrapper_forwards_allows_temp_locations() {
+        let c = Arc::new(StorageCounters::default());
+        let fs = CountingStorage::new(Arc::new(lpg::storage::FsStorage), c.clone());
+        assert!(fs.allows_temp_locations());
+    }
 }

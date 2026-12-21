@@ -1,7 +1,7 @@
 ---
 title: Graph-algorithm inventory
 status: draft
-last-reviewed: 2026-10-12
+last-reviewed: 2026-12-20
 related:
   - functional-requirements.md
   - open-questions.md
@@ -29,7 +29,7 @@ Each source was read on 2026-09-24. Codes used in the tables:
 
 Every entry below was verified in at least one of these sources. No entry is unverified.
 
-The Parallel column applies [FR-ALG-006](functional-requirements.md#graph-algorithms) (user decision 2026-10-12); its codes name the sources that provide a parallel CPU version. Each entry's evidence is in [algorithm-entries.md](../technical-spec/algorithm-entries.md#parallel-classification).
+The Parallel column applies [FR-ALG-006](functional-requirements.md#graph-algorithms) (user decision 2026-10-12); its codes name the sources that provide a parallel CPU version. Each entry's evidence is in [algorithm-entries.md](../technical-spec/algorithm-entries.md#parallel-classification). The column concerns the algorithm's computation only; the projection build of every procedure uses up to `readConcurrency` worker threads, whatever the column says ([FR-ALG-008](functional-requirements.md#graph-algorithms), user decision 2026-12-20).
 
 ## Inclusion rule
 

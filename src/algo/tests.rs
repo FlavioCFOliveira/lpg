@@ -4,6 +4,7 @@
 //! under `src/algo/testdata/expected` ([`crate::test_support::algo`]).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::config::{Config, SEED};
@@ -97,24 +98,50 @@ fn determinism_harness_detects_order_dependence() {
     );
 }
 
-/// rmp #61: the worker-count probe reports k for a call that starts k
-/// scoped threads, for k = 1, 4 and 16; the barrier keeps all k alive at
-/// once, so they are k distinct threads.
+/// rmp #61, #241: the worker-count probe reports k for a call that starts
+/// k worker tasks, for k = 1, 4 and 16; the tasks run on the pool's
+/// threads, created once: a second call creates no thread.
 #[test]
 fn worker_count_probe_counts_threads() {
+    let threads = || {
+        std::fs::read_dir("/proc/self/task")
+            .expect("procfs")
+            .filter_map(Result::ok)
+            .filter(|t| {
+                std::fs::read_to_string(t.path().join("comm"))
+                    .is_ok_and(|c| c.starts_with("lpg-worker-"))
+            })
+            .count()
+    };
+    sched::workers(1, None, |_| {}).unwrap();
+    // The pool's threads name themselves after the pool is built: wait
+    // until all of them are listed (rayon-core starts them
+    // asynchronously).
+    let size = crate::workers::pool()
+        .expect("the pool")
+        .current_num_threads();
+    let start = std::time::Instant::now();
+    while threads() < size && start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let pool = threads();
+    assert_eq!(pool, size, "the pool's threads");
     for k in [1, 4, 16] {
         let key = format!("probe-self-test-{k}");
-        let barrier = std::sync::Barrier::new(k);
+        let ran = AtomicUsize::new(0);
         sched::workers(k, Some(&key), |_| {
-            barrier.wait();
+            ran.fetch_add(1, Ordering::Relaxed);
         })
         .unwrap();
+        assert_eq!(ran.into_inner(), k);
         assert_eq!(probe::take(&key), Some(k));
         assert_eq!(probe::take(&key), None);
     }
+    assert_eq!(threads(), pool, "the pool's threads are reused");
 }
 
-/// The parameter record: the common keys, `randomSeed`, the entry's and
+/// The parameter record: the common keys (`readConcurrency` after
+/// `concurrency`, FR-ALG-008), `randomSeed`, the entry's and
 /// `writeProperty`, in that order; the seed key defaults to 0.
 #[test]
 fn parameter_record_of_an_entry() {
@@ -122,11 +149,12 @@ fn parameter_record_of_an_entry() {
     let keys = super::keys(e, AlgoMode::Write);
     let names: Vec<&str> = keys.iter().map(|k| k.name).collect();
     assert_eq!(
-        &names[..4],
+        &names[..5],
         [
             "nodeLabels",
             "relationshipTypes",
             "concurrency",
+            "readConcurrency",
             "orientation"
         ]
     );
@@ -333,6 +361,12 @@ async fn project(db: &Database, s: &Session, spec: Spec, orientation: Orientatio
 fn projection_keeps_the_multigraph_and_runs_petgraph() {
     current(async {
         let (_d, db, s) = new_db(CAP).await;
+        // On disk: the test counts the projection's block reads (rmp
+        // #240 round 2: arrays that fit the cap stay in memory).
+        db.engine_handle()
+            .core()
+            .free_off
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         // a→b twice (parallel), a→c, b→c, c→c (self-loop), d isolated;
         // an edge of type T and a node e without label A.
         rows(
@@ -389,6 +423,25 @@ fn projection_keeps_the_multigraph_and_runs_petgraph() {
         }
         // Every read was a positioned block read, counted (design Q7).
         assert!(p.reads() > 0);
+        // rmp #240: the weighted iterators give the entries of `out` and
+        // `inc` with the bits of `edge_prop(0, slot)`, or 1.0 unweighted.
+        for v in 0..4 {
+            let plain: Vec<(u32, usize)> = p.out(v).collect();
+            let weighted: Vec<(u32, usize, f64)> = p.out_w(v, true).collect();
+            assert_eq!(plain.len(), weighted.len());
+            for ((t, s), (tw, sw, w)) in plain.iter().zip(&weighted) {
+                assert_eq!((t, s), (tw, sw));
+                assert_eq!(w.to_bits(), p.edge_prop(0, *s).to_bits());
+            }
+            let plain: Vec<(u32, usize)> = p.inc(v).collect();
+            let weighted: Vec<(u32, usize, f64)> = p.inc_w(v, true).collect();
+            assert_eq!(plain.len(), weighted.len());
+            for ((t, s), (tw, sw, w)) in plain.iter().zip(&weighted) {
+                assert_eq!((t, s), (tw, sw));
+                assert_eq!(w.to_bits(), p.edge_prop(0, *s).to_bits());
+            }
+            assert!(p.out_w(v, false).all(|(_, _, w)| w == 1.0));
+        }
         // Reverse rows are the same edges seen from their targets.
         let mut rev: Vec<(usize, usize)> = (0..4)
             .flat_map(|v| p.inc(v).map(move |(u, _)| (u as usize, v)))
@@ -735,7 +788,9 @@ fn worker_counts_follow_concurrency() {
                 .await
                 .unwrap();
             let w = probe::take(&key).unwrap();
-            assert_eq!(w, (k as usize).min(blocks), "concurrency {k}");
+            // At most the pool's threads (rmp #241 round 2, A2).
+            let want = crate::workers::cap(k as usize).min(blocks);
+            assert_eq!(w, want, "concurrency {k}");
         }
         let e = f
             .call("gds.pageRank.stream", record(&[("concurrency", int(0))]))
@@ -1326,6 +1381,12 @@ fn a_read_failure_mid_run_fails_the_statement() {
         .await
         .expect("create");
         let s = db.session(OWNER, None, None).await.expect("session");
+        // On disk: the test fails a read of the projection's files (rmp
+        // #240 round 2: arrays that fit the cap stay in memory).
+        db.engine_handle()
+            .core()
+            .free_off
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         load_lab(&s, 4, 500, 1500).await;
         let iterations = || record(&[("maxIterations", int(20)), ("tolerance", Value::Float(0.0))]);
         let stream = || ("CALL gds.pageRank.stream($c)", param("c", iterations()));
@@ -1402,7 +1463,7 @@ fn worker_reduction_keeps_the_results() {
         // worker fewer frees more than the CALL operator's own charge for
         // the 6 000 rows (TS-20).
         let free = rows(&s, gql, ps(4)).await.unwrap();
-        assert_eq!(probe::take(&key), Some(4));
+        assert_eq!(probe::take(&key), Some(crate::workers::cap(4)));
         let mut reduced = None;
         let mut limit: u64 = 6 << 20;
         while limit > 64 << 10 {
@@ -1416,7 +1477,7 @@ fn worker_reduction_keeps_the_results() {
                 got.as_ref().map(Vec::len).map_err(crate::Error::code)
             );
             if let Ok(got) = got
-                && workers.is_some_and(|w| w < 8)
+                && workers.is_some_and(|w| w < crate::workers::cap(8))
             {
                 assert_eq!(first_difference(&free, &got), None, "limit {limit} B");
                 reduced = Some((limit, workers));

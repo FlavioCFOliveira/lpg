@@ -86,8 +86,11 @@ fn create_removes_the_files_left_in_tmp() {
     FsStorage.create(&d.join(TMP).join("sort-0")).unwrap();
     let (e, _) = engine(d, no_flush());
     assert!(tmp_names(&FsStorage, d).is_empty());
+    // Runs long enough that the merge's first reads stop before their
+    // third block, whatever the runs' number (rmp #241 round 2: entries
+    // of 24 bytes made the runs shorter).
     let mut sorter = e.sorter(MIN_MEMORY).unwrap();
-    for i in 0..20_000u32 {
+    for i in 0..200_000u32 {
         sorter.push(&i.to_be_bytes(), &[0; 8]).unwrap();
     }
     assert!(sorter.runs() > 0, "precondition: the sort spills");
@@ -246,8 +249,11 @@ fn a_flipped_byte_fails_the_reader_with_a_crc_error_and_the_database_stays_usabl
     let d = dir.path();
     let (e, _) = engine(d, no_flush());
     // A sort.
+    // Runs long enough that the merge's first reads stop before their
+    // third block, whatever the runs' number (rmp #241 round 2: entries
+    // of 24 bytes made the runs shorter).
     let mut sorter = e.sorter(MIN_MEMORY).unwrap();
-    for i in 0..20_000u32 {
+    for i in 0..200_000u32 {
         sorter
             .push(&i.wrapping_mul(2_654_435_761).to_be_bytes(), &[1; 8])
             .unwrap();

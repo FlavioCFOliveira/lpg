@@ -509,6 +509,43 @@ pub(crate) fn decode_element(entity: Entity, v: &[u8]) -> Option<Element> {
     }
 }
 
+/// The property keys of `def` that an element with `tokens` gives keys
+/// or constraint checks for: `def`'s properties if the element has its
+/// token, else none ([`index_keys`], [`check_constraint`]).
+fn wanted<'d>(def: &'d SchemaDef, tokens: &[u64]) -> &'d [u64] {
+    if tokens.contains(&def.token) {
+        &def.props
+    } else {
+        &[]
+    }
+}
+
+/// The element of record `v` with only the properties `def` reads
+/// ([`wanted`]): the same tokens as [`decode_element`], and the same
+/// [`index_keys`] and [`check_constraint`] outcome for `def`; `None`
+/// exactly when [`decode_element`] returns `None`, since the properties not
+/// built are still checked ([`record::decode_selected`]).
+///
+/// PERF (rmp #243): an index build decoded every property of every record
+/// of the element tree, records without the index's label included: 49 %
+/// of an SNB index build's CPU, at least 123 ms per index.
+pub(crate) fn decode_element_for(def: &SchemaDef, v: &[u8]) -> Option<Element> {
+    match def.entity {
+        Entity::Node => {
+            let (tokens, props) = record::decode_selected(v, |t| wanted(def, t))?;
+            Some(Element { tokens, props })
+        }
+        Entity::Edge => {
+            let EdgeRecord { ty, props, .. } =
+                crate::storage::graph::decode_edge_selected(v, |ty| wanted(def, &[ty]))?;
+            Some(Element {
+                tokens: vec![ty],
+                props,
+            })
+        }
+    }
+}
+
 /// The value of property `key`, absent if null.
 fn prop(props: &[(u64, Value)], key: u64) -> Option<&Value> {
     props

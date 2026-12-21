@@ -52,6 +52,7 @@ use crate::storage::engine::{
 };
 use crate::storage::error::{Error, Result};
 use crate::storage::page::PAGE_SIZE;
+use crate::storage::spill::temp::TempPlan;
 use crate::storage::wal::{SEGMENT_SIZE, TEMP_SEGMENT, parse_segment_name, segment_name};
 use crate::storage::{Storage, StorageFile};
 
@@ -134,6 +135,32 @@ pub(crate) fn restore_tuned(
     memory_cap: u64,
     sink: Arc<dyn MetricsSink>,
     tuning: Tuning,
+) -> Result<Engine> {
+    restore_with(
+        artefact,
+        target,
+        storage,
+        memory_cap,
+        sink,
+        tuning,
+        &TempPlan::default(),
+    )
+}
+
+/// [`restore_tuned`] that opens the result with the temporary locations
+/// of `temp` ([`Engine::open_with`]; TS-05 Locations).
+///
+/// # Errors
+///
+/// As [`restore`].
+pub(crate) fn restore_with(
+    artefact: &Path,
+    target: &Path,
+    storage: Arc<dyn Storage>,
+    memory_cap: u64,
+    sink: Arc<dyn MetricsSink>,
+    tuning: Tuning,
+    temp: &TempPlan,
 ) -> Result<Engine> {
     let s = &*storage;
     // Step 1.
@@ -288,7 +315,7 @@ pub(crate) fn restore_tuned(
     ControlSlots::create_single(s, target, &restored, sequence)?;
     // Step 6. The lock is released for open, which takes it again.
     drop(lock);
-    Engine::open_tuned(target, storage, memory_cap, sink, tuning)
+    Engine::open_with(target, storage, memory_cap, sink, tuning, temp)
 }
 
 #[cfg(test)]

@@ -56,8 +56,9 @@
 //!   and a spilled run is written in key ranges on the workers
 //!   ([`Sorter::set_workers`]); every key of these sorts is unique.
 //! * **Merging.** Each sorted stream the load reads is merged ahead of it
-//!   on a thread of its own ([`Records`]), so the merge and the step that
-//!   consumes it overlap.
+//!   by tasks of the process-wide worker pool ([`Records`],
+//!   [`crate::workers`]), so the merge and the step that consumes it
+//!   overlap.
 //! * **Trees.** The node and edge trees are built at once, then the
 //!   adjacency and degree trees beside the indexes. Each tree is written
 //!   into pages its build owns, so the builds share nothing but the page

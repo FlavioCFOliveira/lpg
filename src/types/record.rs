@@ -512,6 +512,137 @@ impl Reader<'_> {
     }
 }
 
+impl Reader<'_> {
+    /// Skips the value whose header byte `h` was just read. With `check`,
+    /// it accepts exactly the bytes [`Reader::payload`] accepts, without
+    /// building the value; without it, the bytes must already have been
+    /// accepted that way, and a string's UTF-8 is not checked again.
+    ///
+    /// PERF (rmp #243): a label test and an index build read a few fields
+    /// of a record; building every value (an `Arc` per string) was 25.2 %
+    /// of the Portal BASE pass at cap 25 % and 49 % of an index build. The
+    /// skip keeps every check of the full decode (DECISION on rmp #243),
+    /// so a malformed record is still reported wherever it was. Temporal
+    /// values get the checks of their decode without being built; points
+    /// and invalid tag and class pairs are decoded and dropped, the same
+    /// checks by construction.
+    fn skip(&mut self, h: u8, depth: u32, check: bool) -> Option<()> {
+        if depth > self.max_depth {
+            return None;
+        }
+        let (tag, class) = (h >> 3, h & 7);
+        match tag {
+            NULL if class == 0 => {}
+            BOOL if class <= 1 => {}
+            INT | NODE | EDGE => {
+                self.uint(class)?;
+            }
+            FLOAT if class == 3 => {
+                self.take(4)?;
+            }
+            FLOAT if class == 4 => {
+                self.take(8)?;
+            }
+            STRING => {
+                let n = self.len(class)?;
+                let s = self.take(n)?;
+                if check {
+                    std::str::from_utf8(s).ok()?;
+                }
+            }
+            BYTES => {
+                let n = self.len(class)?;
+                self.take(n)?;
+            }
+            LIST => {
+                let n = self.len(class)?;
+                for _ in 0..n {
+                    let h = self.byte()?;
+                    self.skip(h, depth + 1, check)?;
+                }
+            }
+            RECORD => {
+                let n = self.len(class)?;
+                for _ in 0..n {
+                    let len = usize::try_from(self.varint()?).ok()?;
+                    let name = self.take(len)?;
+                    if check {
+                        std::str::from_utf8(name).ok()?;
+                    }
+                    let h = self.byte()?;
+                    self.skip(h, depth + 1, check)?;
+                }
+            }
+            PATH => {
+                let n = self.len(class)?;
+                for _ in 0..n {
+                    self.varint()?;
+                }
+            }
+            // The temporal checks of `payload`, without building the value:
+            // a zoned date-time's zone lookup and allocation (in an SNB
+            // `creationDate`) cost more than the rest of a property read.
+            DATE if class == 0 => {
+                self.date()?;
+            }
+            LOCAL_TIME if class == 0 => {
+                self.time()?;
+            }
+            LOCAL_DATE_TIME if class == 0 => {
+                self.date()?;
+                self.time()?;
+            }
+            ZONED_TIME if class == 0 => {
+                self.time()?;
+                Offset::from_seconds(i32::try_from(unzigzag(self.varint()?)).ok()?).ok()?;
+            }
+            ZONED_DATE_TIME if class <= 1 => {
+                let secs = unzigzag(self.varint()?);
+                let nanos = i32::try_from(self.varint()?).ok()?;
+                if !(0..1_000_000_000).contains(&nanos) {
+                    return None;
+                }
+                Timestamp::new(secs, nanos).ok()?;
+                if class == 1 {
+                    let len = usize::try_from(self.varint()?).ok()?;
+                    let name = self.take(len)?;
+                    if check {
+                        std::str::from_utf8(name).ok()?;
+                    }
+                }
+                // `ZonedDateTime::stored` and `with_offset` cannot fail.
+                Offset::from_seconds(i32::try_from(unzigzag(self.varint()?)).ok()?).ok()?;
+            }
+            YEAR_TO_MONTH if class == 0 => {
+                self.varint()?;
+            }
+            DAY_TO_SECOND if class == 0 => {
+                self.varint()?;
+                if u32::try_from(self.varint()?).ok()? >= 1_000_000_000 {
+                    return None;
+                }
+            }
+            _ => {
+                self.payload(h, depth)?;
+            }
+        }
+        Some(())
+    }
+
+    /// Reads the next property's header byte and key, `prev` being the
+    /// previous key: the key delta rules of [`decode`].
+    fn prop_head(&mut self, prev: Option<u64>) -> Option<(u8, u64)> {
+        let h = self.byte()?;
+        let d = self.varint()?;
+        let k = match prev {
+            None => d,
+            Some(p) if d > 0 => p.checked_add(d)?,
+            Some(_) => return None,
+        };
+        Some((h, k))
+    }
+}
+
 /// The label tokens at the start of a record (module documentation).
 fn read_labels(r: &mut Reader<'_>) -> Option<Vec<u64>> {
     let n = usize::try_from(r.varint()?).ok()?;
@@ -559,17 +690,89 @@ pub(crate) fn decode(b: &[u8]) -> Option<Decoded> {
     let mut prev: Option<u64> = None;
     while r.at < b.len() {
         // The header byte, then the key delta, then the payload.
-        let h = r.byte()?;
-        let d = r.varint()?;
-        let k = match prev {
-            None => d,
-            Some(p) if d > 0 => p.checked_add(d)?,
-            Some(_) => return None,
-        };
+        let (h, k) = r.prop_head(prev)?;
         props.push((k, r.payload(h, 0)?));
         prev = Some(k);
     }
     Some((labels, props))
+}
+
+/// Decodes a record as [`decode`] does, but builds only the properties
+/// whose key is in the slice `keys` returns for the record's labels; every
+/// other property is checked without being built ([`Reader::skip`]).
+/// `None` exactly when [`decode`] returns `None`; otherwise the labels are
+/// [`decode`]'s and the properties are [`decode`]'s with a key in that
+/// slice, in key order.
+pub(crate) fn decode_selected<'k>(
+    b: &[u8],
+    keys: impl FnOnce(&[u64]) -> &'k [u64],
+) -> Option<Decoded> {
+    let mut r = Reader {
+        b,
+        at: 0,
+        max_depth: RECORD_DEPTH,
+    };
+    let labels = read_labels(&mut r)?;
+    let keys = keys(&labels);
+    let mut props = Vec::new();
+    let mut prev: Option<u64> = None;
+    while r.at < b.len() {
+        let (h, k) = r.prop_head(prev)?;
+        if keys.contains(&k) {
+            props.push((k, r.payload(h, 0)?));
+        } else {
+            r.skip(h, 0, true)?;
+        }
+        prev = Some(k);
+    }
+    Some((labels, props))
+}
+
+/// Checks a record as [`decode`] does and returns its labels and the
+/// offset of its properties, without building any property: `None`
+/// exactly when [`decode`] returns `None`. [`property`] then reads one
+/// property from the bytes at that offset.
+pub(crate) fn check_labels(b: &[u8]) -> Option<(Vec<u64>, usize)> {
+    let mut r = Reader {
+        b,
+        at: 0,
+        max_depth: RECORD_DEPTH,
+    };
+    let labels = read_labels(&mut r)?;
+    let at = r.at;
+    let mut prev: Option<u64> = None;
+    while r.at < b.len() {
+        let (h, k) = r.prop_head(prev)?;
+        r.skip(h, 0, true)?;
+        prev = Some(k);
+    }
+    Some((labels, at))
+}
+
+/// The value of property `key` in `props`, the property bytes of a record
+/// that [`check_labels`] accepted (from its offset to the end): the value
+/// [`decode`] gives that key, or [`Value::Null`] if the record has none.
+/// `None` only for bytes [`check_labels`] did not accept. Keys ascend, so
+/// the walk stops at the first key above `key`.
+pub(crate) fn property(props: &[u8], key: u64) -> Option<Value> {
+    let mut r = Reader {
+        b: props,
+        at: 0,
+        max_depth: RECORD_DEPTH,
+    };
+    let mut prev: Option<u64> = None;
+    while r.at < props.len() {
+        let (h, k) = r.prop_head(prev)?;
+        if k == key {
+            return r.payload(h, 0);
+        }
+        if k > key {
+            return Some(Value::Null);
+        }
+        r.skip(h, 0, false)?;
+        prev = Some(k);
+    }
+    Some(Value::Null)
 }
 
 /// The deepest nesting of lists and records a stored record may hold.

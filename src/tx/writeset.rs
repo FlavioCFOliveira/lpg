@@ -103,6 +103,17 @@ impl WriteSet {
         self.len() == 0
     }
 
+    /// Whether no write of tree `tree` can be in the map: it was never
+    /// written (every map entry's tree is in `trees`, which only grows), or
+    /// it was voided.
+    ///
+    /// PERF: a read of a tree the transaction has not written builds no map
+    /// key and searches no map (rmp #243: 4.8 % of the allocations of an
+    /// SNB read pass were the write-set probes of reads).
+    pub(crate) fn unwritten(&self, tree: u64) -> bool {
+        !self.trees.contains_key(&tree) || self.voided.contains(&tree)
+    }
+
     /// Whether the write set has frozen a run to a spill file.
     pub(crate) fn spilled(&self) -> bool {
         self.map.spilled()
@@ -140,7 +151,7 @@ impl WriteSet {
     ///
     /// I/O errors of a run; [`Error::Corruption`] for a malformed entry.
     pub(crate) fn get(&self, tree: u64, key: &[u8]) -> Result<Option<Option<Vec<u8>>>> {
-        if self.voided.contains(&tree) {
+        if self.unwritten(tree) {
             return Ok(None);
         }
         let mut v = Vec::new();
@@ -297,7 +308,7 @@ impl WriteSet {
         inclusive: bool,
         hi: Option<&[u8]>,
     ) -> Result<Option<OwnEntry>> {
-        if self.voided.contains(&tree) {
+        if self.unwritten(tree) {
             return Ok(None);
         }
         let mut at = map_key(tree, from);

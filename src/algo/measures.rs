@@ -722,12 +722,11 @@ pub(crate) fn laplacian_of<I: Ix>(p: &DiskProjection<I>, weighted: bool) -> DMat
     let mut kirch = DMatrix::from_element(n, n, 0.0f64);
     let mut diagonal = vec![0.0f64; n];
     for i in 0..n {
-        for (j, slot) in p.out(i) {
+        for (j, _, cost) in p.out_w(i, weighted) {
             let j = j.index();
             if i == j {
                 continue;
             }
-            let cost = kernels::cost(p, weighted, slot);
             trace!("cell", "{i} {j} {cost:?}");
             kirch[(i, j)] -= cost;
             diagonal[i] += cost;

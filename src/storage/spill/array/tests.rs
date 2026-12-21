@@ -195,13 +195,103 @@ fn csr_builder_equals_its_model() {
     assert_eq!(tmp_len(d.path()), 0);
 }
 
+/// rmp #240: a CSR whose cache is on ([`DiskCsr::cache`]) reads each
+/// block of its `row`, `col` and payload arrays once over two full passes
+/// of element reads; uncached, every element read is a block read.
+#[test]
+fn cached_csr_reads_each_block_once() {
+    let d = graph_dir();
+    let e = engine(d.path());
+    let n = 700u64;
+    let mut b = Fixed::reserve(&e.core().pool, 8 << 20).unwrap();
+    let build = |b: &mut Fixed| {
+        let mut csr = CsrBuilder::new(e.op_sorter(), n, true, Equal::Keep);
+        for seq in 0..4000u64 {
+            let u = seq.wrapping_mul(0x9E37_79B9) % n;
+            csr.push(u, (u * 7 + seq) % n, seq, seq, b).unwrap();
+        }
+        let mut dir = e.spill_dir("proj");
+        csr.finish(&mut dir, b).unwrap()
+    };
+    let pass = |c: &DiskCsr| {
+        let mut sum = 0u64;
+        for v in 0..n {
+            let (lo, hi) = c.range(v).unwrap();
+            for i in lo..hi {
+                sum = sum
+                    .wrapping_add(c.col.get(i).unwrap())
+                    .wrapping_add(c.w.as_ref().unwrap().get(i).unwrap());
+            }
+        }
+        sum
+    };
+    let reads = |c: &DiskCsr| c.row.reads() + c.col.reads() + c.w.as_ref().unwrap().reads();
+    let blocks = |c: &DiskCsr| c.row.len().div_ceil(511) + 2 * c.col.len().div_ceil(511);
+    let mut cached = build(&mut b);
+    cached.cache(&e.core_arc(), &CacheBudget::new(1 << 20));
+    let first = pass(&cached);
+    assert_eq!(pass(&cached), first);
+    assert_eq!(
+        reads(&cached),
+        blocks(&cached),
+        "one read per block over two passes"
+    );
+    let plain = build(&mut b);
+    assert_eq!(pass(&plain), first);
+    // Row 510 and 511 lie in two blocks: one range reads both.
+    assert_eq!(
+        reads(&plain),
+        n + 1 + 2 * plain.col.len(),
+        "uncached: one read per access"
+    );
+    drop((cached, plain));
+    assert_eq!(tmp_len(d.path()), 0);
+}
+
+/// rmp #240: with its budget spent, an array read in order by refills of
+/// 32 elements reads each block once, through its overflow slots, which
+/// the cap alone pays for and which are released with the array; before,
+/// such an array read each block 16 times.
+#[test]
+fn blocks_past_the_budget_read_in_order_once_per_block() {
+    let d = graph_dir();
+    let e = engine(d.path());
+    let mut dir = e.spill_dir("proj");
+    let n = 5110u64;
+    let mut w = ArrayWriter::<u64>::new(&mut dir, "col").unwrap();
+    for i in 0..n {
+        w.push(i).unwrap();
+    }
+    let mut a = w.finish().unwrap();
+    let blocks = a.blocks();
+    assert_eq!(blocks, 10);
+    let base = e.accountant().used();
+    a.cache(e.core_arc(), CacheBudget::new(0));
+    let mut buf = [0u64; 32];
+    let mut i = 0;
+    while i < n {
+        let k = (n - i).min(32) as usize;
+        a.read(i, &mut buf[..k]).unwrap();
+        assert!(buf[..k].iter().zip(i..).all(|(x, j)| *x == j));
+        i += k as u64;
+    }
+    assert_eq!(a.reads(), blocks, "one read per block");
+    assert_eq!(e.accountant().used(), base + blocks * BLOCK as u64);
+    drop(a);
+    assert_eq!(
+        e.accountant().used(),
+        base,
+        "the overflow slots are released"
+    );
+}
+
 /// rmp #218: with its cache on, an array read element by element in order
 /// reads each block once, and reads it no more, in any order, on one
 /// thread or on eight at once, while its slot holds it; every element
 /// equals the written one; a block that fails its CRC-32C is not kept, so
 /// it fails again; the slots' buffers are reserved from the cap and
 /// released with the array, their budget given back; past the budget,
-/// blocks are read uncached.
+/// blocks go through the overflow slots.
 #[test]
 fn cached_arrays_read_each_block_once() {
     let d = graph_dir();
@@ -261,10 +351,14 @@ fn cached_arrays_read_each_block_once() {
             assert_eq!(a.get(i).unwrap(), xs[i as usize]);
         }
     }
-    // Blocks 0 and 1 fill the two slots the budget pays for; every access
-    // to another block reads it, as an array without a cache does.
-    assert_eq!(a.reads(), 2 + 2 * (n - 2 * 511), "two blocks kept");
-    // A damaged block fails, and fails again: block 5 is not cached.
+    // Blocks 0 and 1 fill the two slots the budget pays for; the other 8
+    // go through the array's 16 overflow slots (rmp #240), read once each.
+    assert_eq!(a.reads(), blocks, "two blocks kept, eight in the overflow");
+    // A damaged block fails, and fails again: block 5 is not kept in an
+    // overflow slot either.
+    drop(a);
+    let mut a = write(&mut dir);
+    a.cache(e.core_arc(), CacheBudget::new(0));
     let path = a.path().unwrap().to_path_buf();
     let mut bytes = std::fs::read(&path).unwrap();
     bytes[5 * BLOCK + BLOCK_HEAD + 3] ^= 0xFF;
@@ -282,4 +376,84 @@ fn cached_arrays_read_each_block_once() {
     assert!(c.get(3 * 511).is_err());
     assert!(c.get(3 * 511).is_err(), "a failed block is not kept");
     assert_eq!(c.get(0).unwrap(), xs[0]);
+}
+
+/// A free share that grants `left` blocks' worth of bytes and then
+/// refuses, reserving from the engine's accountant.
+#[derive(Debug)]
+struct Grants {
+    accountant: Arc<crate::storage::memory::MemoryAccountant>,
+    left: std::sync::Mutex<u64>,
+    given: std::sync::atomic::AtomicU64,
+}
+
+impl FreeMem for Grants {
+    fn take(&self, bytes: u64) -> Option<Reservation> {
+        let mut l = self.left.lock().unwrap();
+        if *l < bytes {
+            return None;
+        }
+        *l -= bytes;
+        self.accountant.try_reserve(bytes)
+    }
+
+    fn give(&self, bytes: u64) {
+        self.given
+            .fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// rmp #240 round 2 (A8): a resident array holds its elements in memory
+/// and writes no file; one whose memory runs out part-way writes what it
+/// held to its file and goes on there; both equal an array written to its
+/// file, by `get`, `read` and a cursor; the memory taken is reserved
+/// while the array lives and given back when it is dropped.
+#[test]
+fn resident_arrays_equal_arrays_on_disk() {
+    let d = graph_dir();
+    let e = engine(d.path());
+    let mut dir = e.spill_dir("proj");
+    let mut r = rand::rngs::ChaCha8Rng::seed_from_u64(240);
+    let base = e.accountant().used();
+    for (n, blocks) in [(5000u64, 100u64), (5000, 3), (1, 1), (0, 0)] {
+        let xs: Vec<u64> = (0..n).map(|_| r.next_u64()).collect();
+        let g = std::sync::Arc::new(Grants {
+            accountant: e.core().accountant.clone(),
+            left: std::sync::Mutex::new(blocks * RESIDENT_BLOCK),
+            given: std::sync::atomic::AtomicU64::new(0),
+        });
+        let from: std::sync::Arc<dyn FreeMem> = g.clone();
+        let mut m = ArrayWriter::<u64>::resident(&mut dir, "ids", Some(&from)).unwrap();
+        let mut f = ArrayWriter::<u64>::new(&mut dir, "ids").unwrap();
+        for x in &xs {
+            m.push(*x).unwrap();
+            f.push(*x).unwrap();
+        }
+        let (m, f) = (m.finish().unwrap(), f.finish().unwrap());
+        let per = BlockArray::<u64>::PER_BLOCK;
+        let fits = n.div_ceil(per) <= blocks;
+        assert_eq!(m.is_resident(), fits && n > 0, "n {n}, blocks {blocks}");
+        assert_eq!(m.path().is_some(), !fits, "n {n}, blocks {blocks}");
+        assert_eq!(all(&m), all(&f));
+        assert_eq!(all(&m), xs);
+        for i in (0..n).step_by(97) {
+            assert_eq!(m.get(i).unwrap(), xs[i as usize]);
+        }
+        let mut c = m.cursor(0);
+        for x in &xs {
+            assert_eq!(c.next_elem().unwrap(), Some(*x));
+        }
+        if fits && n > 0 {
+            assert_eq!(m.reads(), 0, "no block read from a file");
+            assert!(e.accountant().used() > base);
+        }
+        drop((m, f));
+        assert_eq!(e.accountant().used(), base, "n {n}: released");
+        let taken = blocks * RESIDENT_BLOCK - *g.left.lock().unwrap();
+        assert_eq!(
+            g.given.load(std::sync::atomic::Ordering::Relaxed),
+            taken,
+            "every byte taken given back"
+        );
+    }
 }

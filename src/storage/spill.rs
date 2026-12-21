@@ -9,6 +9,13 @@
 //!   `src/include/common/file_utils.h:63`), creates the directory and
 //!   ignores the error when it exists (`src/backend/storage/file/fd.c:1815-1828`)
 //!   and removes its files at start (`RemovePgTempFiles`, `fd.c:3324`).
+//! - **Locations** ([`temp`]; rmp #251). With the crate's `FsStorage`,
+//!   files are created in the fastest location with room first: the
+//!   RAM-backed file systems the process can write, then `tmp/`; or the
+//!   directories of the application's list, in its order. A file whose location fills while it is written
+//!   continues in a segment on the next one ([`SpillFile`]); only when
+//!   every location is full does the write fail with ENOSPC. A storage
+//!   the application provides keeps every file in `tmp/`.
 //! - **Names.** `<kind>-<n>`, with `n` from one counter per open
 //!   ([`SpillDir`]); a file is created with [`Storage::create`]
 //!   (create-new), so a name collision is an error, never an overwrite.
@@ -80,6 +87,7 @@ use super::error::{Error, Result};
 use super::memory::Reservation;
 use super::pool::Pool;
 use super::{Storage, StorageFile};
+use temp::Tiers;
 
 /// Name of the spill folder in the database location (TS-05).
 pub(crate) const TMP: &str = "tmp";
@@ -161,10 +169,10 @@ pub(crate) fn clear_tmp(storage: &dyn Storage, location: &Path) -> Result<()> {
 
 /// How a [`SpillDir`] names its files.
 enum Names {
-    /// `<kind>-<n>` with `n` from the database's per-open counter, in
-    /// `tmp/`, which open emptied: a collision is a bug. The handle keeps
-    /// the core, so that a statement's operator can own its files (TS-20
-    /// Memory, Ownership).
+    /// `<kind>-<n>` with `n` from the database's per-open counter, in its
+    /// temporary locations, which open emptied: a collision is a bug. The
+    /// handle keeps the core, so that a statement's operator can own its
+    /// files (TS-20 Memory, Ownership).
     Shared { core: Arc<Core>, kind: &'static str },
     /// `<prefix>-<n>` in a directory of the caller (tests and the
     /// laboratory), which no open empties: a file of the same name is a
@@ -174,8 +182,7 @@ enum Names {
 
 /// Where one user creates its spill files, and how they are named.
 pub(crate) struct SpillDir {
-    storage: Arc<dyn Storage>,
-    dir: PathBuf,
+    tiers: Arc<Tiers>,
     names: Names,
     sink: Arc<dyn MetricsSink>,
 }
@@ -189,9 +196,17 @@ impl SpillDir {
         prefix: &str,
         sink: Arc<dyn MetricsSink>,
     ) -> SpillDir {
+        SpillDir::caller_in(Tiers::single(storage, dir.to_path_buf()), prefix, sink)
+    }
+
+    /// Files `<prefix>-<n>` in the caller's tiers `tiers` (tests).
+    pub(crate) fn caller_in(
+        tiers: Arc<Tiers>,
+        prefix: &str,
+        sink: Arc<dyn MetricsSink>,
+    ) -> SpillDir {
         SpillDir {
-            storage,
-            dir: dir.to_path_buf(),
+            tiers,
             names: Names::Own {
                 prefix: prefix.to_owned(),
                 next: 0,
@@ -205,13 +220,15 @@ impl SpillDir {
     /// # Errors
     ///
     /// [`Error::Io`]: `AlreadyExists` for a name collision in `tmp/`,
-    /// ENOSPC, or any other error of the storage.
+    /// `StorageFull` when every tier is full, or any other error of the
+    /// storage.
     pub(crate) fn create(&mut self) -> Result<SpillFile> {
         self.create_suffixed("")
     }
 
     /// Creates the next spill file, its name followed by `-<suffix>` when
-    /// `suffix` is not empty (`proj-<n>-<array>`, TS-05 Names).
+    /// `suffix` is not empty (`proj-<n>-<array>`, TS-05 Names), in the
+    /// first tier with room for a block (TS-05 Locations).
     ///
     /// # Errors
     ///
@@ -237,18 +254,11 @@ impl SpillDir {
         } else {
             format!("{name}-{suffix}")
         };
-        let path = self.dir.join(name);
-        let file = match self.storage.create(&path) {
-            Err(e) if replace && e.kind() == io::ErrorKind::AlreadyExists => {
-                self.storage.remove(&path)?;
-                self.storage.create(&path)?
-            }
-            r => r?,
-        };
+        let first = Segment::create(&self.tiers, replace, &name, 0, BLOCK as u64, 0)?;
         Ok(SpillFile {
-            storage: self.storage.clone(),
-            path,
-            file: Some(file),
+            tiers: self.tiers.clone(),
+            replace,
+            segs: Segs::One(first),
             removed: false,
             len: 0,
             sink: self.sink.clone(),
@@ -258,24 +268,148 @@ impl SpillDir {
 
 impl Engine {
     /// The spill files of kind `kind` (TS-05 Names: `ws`, `sort`, `op`,
-    /// `proj`) in this database's `tmp/`.
+    /// `proj`) in this database's temporary locations (TS-05 Locations).
     pub(crate) fn spill_dir(&self, kind: &'static str) -> SpillDir {
         let core = self.core_arc();
         SpillDir {
-            storage: core.storage.clone(),
-            dir: core.location.join(TMP),
+            tiers: core.temp.clone(),
             sink: core.sink.clone(),
             names: Names::Shared { core, kind },
         }
     }
 }
 
-/// One spill file: its blocks and its removal.
-pub(crate) struct SpillFile {
-    storage: Arc<dyn Storage>,
+/// One segment of a [`SpillFile`]: a file in one tier.
+struct Segment {
     path: PathBuf,
     /// The open handle; `None` while closed and once removed.
     file: Option<Box<dyn StorageFile>>,
+    /// Position of its first byte in the spill file; it ends where the
+    /// next segment starts, or at the file's end.
+    start: u64,
+    /// The tier that holds it.
+    tier: u32,
+}
+
+impl Segment {
+    /// A new segment `name`, empty, starting at position `start`, in the
+    /// first tier from `from` with room for `bytes`; a tier whose create
+    /// reports a full device is passed over. A file of the same name is
+    /// replaced when `replace` is set.
+    ///
+    /// # Errors
+    ///
+    /// `StorageFull` when no tier from `from` has room; any other error
+    /// of the storage.
+    fn create(
+        tiers: &Tiers,
+        replace: bool,
+        name: &str,
+        from: usize,
+        bytes: u64,
+        start: u64,
+    ) -> Result<Segment> {
+        for tier in from..tiers.len() {
+            if !tiers.room(tier, bytes) {
+                continue;
+            }
+            let path = tiers.dir(tier).join(name);
+            let created = match tiers.create(tier, &path) {
+                Err(e) if replace && e.kind() == io::ErrorKind::AlreadyExists => {
+                    tiers.remove(tier, &path)?;
+                    tiers.create(tier, &path)
+                }
+                r => r,
+            };
+            match created {
+                Ok(f) => {
+                    return Ok(Segment {
+                        path,
+                        file: Some(f),
+                        start,
+                        tier: tier as u32,
+                    });
+                }
+                Err(e) if temp::is_full(&e) => tiers.full(tier),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(io::Error::from(io::ErrorKind::StorageFull).into())
+    }
+}
+
+/// The segments of a [`SpillFile`]: one inline, the usual case, so that a
+/// file allocates no more than its path and grows no larger than a
+/// segment; more on the heap once it continued on another tier.
+enum Segs {
+    One(Segment),
+    Many(Box<[Segment]>),
+}
+
+impl Segs {
+    fn as_slice(&self) -> &[Segment] {
+        match self {
+            Segs::One(s) => std::slice::from_ref(s),
+            Segs::Many(v) => v,
+        }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [Segment] {
+        match self {
+            Segs::One(s) => std::slice::from_mut(s),
+            Segs::Many(v) => v,
+        }
+    }
+
+    /// Appends `seg`; a reallocation per continuation, which is rare.
+    fn push(&mut self, seg: Segment) {
+        let mut v = match std::mem::replace(self, Segs::Many(Box::default())) {
+            Segs::One(first) => vec![first],
+            Segs::Many(v) => v.into_vec(),
+        };
+        v.push(seg);
+        *self = Segs::Many(v.into_boxed_slice());
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    fn get(&self, k: usize) -> &Segment {
+        &self.as_slice()[k]
+    }
+
+    fn last(&self) -> &Segment {
+        self.get(self.len() - 1)
+    }
+
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut Segment> {
+        self.as_mut_slice().iter_mut()
+    }
+
+    /// The segment that holds position `at`: the last that starts at or
+    /// before it.
+    fn find(&self, at: u64) -> usize {
+        self.as_slice()
+            .partition_point(|s| s.start <= at)
+            .saturating_sub(1)
+    }
+
+    /// The end of segment `k` in a file of `len` bytes.
+    fn end(&self, k: usize, len: u64) -> u64 {
+        self.as_slice().get(k + 1).map_or(len, |s| s.start)
+    }
+}
+
+/// One spill file: its blocks and its removal. Its bytes are in one
+/// segment, or in more when a tier ran out of room while it was written
+/// and it continued on the next (TS-05 Locations).
+pub(crate) struct SpillFile {
+    tiers: Arc<Tiers>,
+    /// Whether a file of the same name is a leftover to replace.
+    replace: bool,
+    /// Segment `k > 0` is named `<name>.<k>`, `<name>` the first's.
+    segs: Segs,
     /// Whether the file was removed.
     removed: bool,
     /// Bytes on disk.
@@ -284,9 +418,19 @@ pub(crate) struct SpillFile {
 }
 
 impl SpillFile {
-    /// The file's path.
+    /// The path of the file's first segment.
     pub(crate) fn path(&self) -> &Path {
-        &self.path
+        &self.segs.get(0).path
+    }
+
+    /// The paths of its segments, in order (tests).
+    #[cfg(test)]
+    pub(crate) fn paths(&self) -> Vec<PathBuf> {
+        self.segs
+            .as_slice()
+            .iter()
+            .map(|s| s.path.clone())
+            .collect()
     }
 
     /// Bytes on disk.
@@ -305,19 +449,126 @@ impl SpillFile {
         self.len / BLOCK as u64 * PAYLOAD as u64 + rem.saturating_sub(BLOCK_HEAD) as u64
     }
 
-    fn handle(&self) -> Result<&dyn StorageFile> {
-        match &self.file {
+    /// Starts the next segment in the first tier from `from` with room
+    /// for `bytes` ([`Segment::create`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Segment::create`].
+    fn extend(&mut self, from: usize, bytes: u64) -> Result<()> {
+        let name = format!(
+            "{}.{}",
+            self.segs
+                .get(0)
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy(),
+            self.segs.len()
+        );
+        let seg = Segment::create(&self.tiers, self.replace, &name, from, bytes, self.len)?;
+        self.segs.push(seg);
+        Ok(())
+    }
+
+    /// Appends `buf` after the file's end: in its last segment while its
+    /// tier has room and its writes succeed, else in a new segment on the
+    /// next tier with room (TS-05 Locations). On an error the file is
+    /// removed.
+    fn append(&mut self, buf: &[u8]) -> Result<()> {
+        let n = buf.len() as u64;
+        loop {
+            let seg = self.segs.last();
+            let tier = seg.tier as usize;
+            // The segment's own length: the file's bytes past its start.
+            let at = self.len - seg.start;
+            let written = if self.tiers.room(tier, n) {
+                match self.handle_of(self.segs.len() - 1) {
+                    Ok(f) => match f.write_at(buf, at) {
+                        Ok(()) => Ok(true),
+                        Err(e) if temp::is_full(&e) => {
+                            // Give back what the failed write took: the
+                            // segment ends at its last whole write.
+                            let _ = f.set_len(at);
+                            self.tiers.full(tier);
+                            Ok(false)
+                        }
+                        Err(e) => Err(e.into()),
+                    },
+                    Err(e) => Err(e),
+                }
+            } else {
+                Ok(false)
+            };
+            match written {
+                Ok(true) => {
+                    self.len += n;
+                    return Ok(());
+                }
+                Ok(false) => {
+                    if let Err(e) = self.extend(tier + 1, n) {
+                        self.discard();
+                        return Err(e);
+                    }
+                }
+                Err(e) => {
+                    self.discard();
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    fn handle_of(&self, k: usize) -> Result<&dyn StorageFile> {
+        match &self.segs.get(k).file {
             Some(f) => Ok(f.as_ref()),
             None if self.removed => Err(damaged("the spill file was removed after an error")),
             None => Err(Error::InvalidArgument("a closed spill file")),
         }
     }
 
-    /// Drops the file's handle and keeps the file, its path and its
+    /// Reads into `buf` from the file's position `at`, across segments.
+    /// Returns the bytes read, fewer than `buf.len()` only at the end.
+    ///
+    /// # Errors
+    ///
+    /// An `InvalidData` [`Error::Io`] for a file removed after an error;
+    /// [`Error::InvalidArgument`] for a closed file; any I/O error.
+    pub(crate) fn read_at(&self, buf: &mut [u8], at: u64) -> Result<usize> {
+        if self.removed {
+            return Err(damaged("the spill file was removed after an error"));
+        }
+        let mut done = 0;
+        // The segment that holds `at`: the last that starts at or before it.
+        let mut k = self.segs.find(at);
+        while done < buf.len() && k < self.segs.len() {
+            let pos = at + done as u64;
+            let seg = self.segs.get(k);
+            let end = self.segs.end(k, self.len);
+            if pos >= end {
+                k += 1;
+                continue;
+            }
+            let n = ((end - pos).min((buf.len() - done) as u64)) as usize;
+            let got = self
+                .handle_of(k)?
+                .read_at(&mut buf[done..done + n], pos - seg.start)?;
+            done += got;
+            if got < n {
+                break;
+            }
+            k += 1;
+        }
+        Ok(done)
+    }
+
+    /// Drops the file's handles and keeps the file, its paths and its
     /// length, until [`SpillFile::reopen`]. A written file is closed only
     /// after its writer finished, so nothing of it is buffered.
     pub(crate) fn close(&mut self) {
-        self.file = None;
+        for s in self.segs.iter_mut() {
+            s.file = None;
+        }
     }
 
     /// Opens the file again after [`SpillFile::close`]; nothing if it is
@@ -331,8 +582,10 @@ impl SpillFile {
         if self.removed {
             return Err(damaged("the spill file was removed after an error"));
         }
-        if self.file.is_none() {
-            self.file = Some(self.storage.open(&self.path)?);
+        for s in self.segs.iter_mut() {
+            if s.file.is_none() {
+                s.file = Some(self.tiers.open(s.tier as usize, &s.path)?);
+            }
         }
         Ok(())
     }
@@ -359,15 +612,12 @@ impl SpillFile {
         spy::BLOCKS_READ.with(|c| c.set(c.get() + n));
         let start = out.len();
         out.resize(start + phys, 0);
-        let checked = self
-            .handle()
-            .and_then(|f| Ok(f.read_at(&mut out[start..], at)?))
-            .and_then(|got| {
-                if got < phys {
-                    return Err(damaged("a spill file is shorter than written"));
-                }
-                Ok(compact(out, start))
-            });
+        let checked = self.read_at(&mut out[start..], at).and_then(|got| {
+            if got < phys {
+                return Err(damaged("a spill file is shorter than written"));
+            }
+            Ok(compact(out, start))
+        });
         match checked {
             Ok(Some(end)) => {
                 out.truncate(end);
@@ -388,11 +638,13 @@ impl SpillFile {
     fn discard(&mut self) {
         if !self.removed {
             self.removed = true;
-            drop(self.file.take());
-            // Nothing to report from a failed removal: a file left in
-            // `tmp/` holds no database state, and the next open removes
-            // it.
-            let _ = self.storage.remove(&self.path);
+            for s in self.segs.iter_mut() {
+                drop(s.file.take());
+                // Nothing to report from a failed removal: a file left in
+                // a temporary location holds no database state, and the
+                // next open removes it.
+                let _ = self.tiers.remove(s.tier as usize, &s.path);
+            }
             self.sink.counter(SPILL_BYTES, self.len);
         }
     }
@@ -517,16 +769,7 @@ impl SpillWriter {
         if self.buf.is_empty() {
             return Ok(());
         }
-        let at = self.file.len;
-        if let Err(e) = self
-            .file
-            .handle()
-            .and_then(|f| Ok(f.write_at(&self.buf, at)?))
-        {
-            self.file.discard();
-            return Err(e);
-        }
-        self.file.len += self.buf.len() as u64;
+        self.file.append(&self.buf)?;
         self.buf.clear();
         Ok(())
     }
@@ -2401,5 +2644,6 @@ pub(crate) mod spy {
 }
 
 pub(crate) mod array;
+pub(crate) mod temp;
 #[cfg(test)]
 pub(crate) mod tests;

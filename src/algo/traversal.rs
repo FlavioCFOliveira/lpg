@@ -995,13 +995,17 @@ fn random_walk<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outp
         .map(|v| p.out_degree(v))
         .max()
         .unwrap_or(0);
+    // With factors other than 1, the sorted targets of the previous node
+    // of a step too ([`one_walk`]).
+    let biased = w.back != 1.0 || w.out != 1.0;
+    let per_choice = size_of::<(usize, usize, f64)>() + if biased { size_of::<usize>() } else { 0 };
     r.sched.reduce_workers(
         r.mem,
         0,
         w.length
             .saturating_add(1)
             .saturating_mul(4 * size_of::<usize>())
-            .saturating_add(widest.saturating_mul(size_of::<(usize, usize, f64)>())),
+            .saturating_add(widest.saturating_mul(per_choice)),
     )?;
     let seed = r.cfg.seed();
     let starts = &starts;
@@ -1010,6 +1014,13 @@ fn random_walk<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outp
     let sched = r.sched;
     sched.map_spooled(r.mem, &mut rows, |b, range, out| {
         let mut rng = super::sched::rng(seed, b);
+        // PERF: one buffer of choices and of the previous node's targets
+        // per block, not per walk (rmp #240: 15.4 GB allocated for 80 000
+        // walks on a wiki-Talk prefix).
+        let mut bufs = (
+            Vec::with_capacity(widest),
+            Vec::with_capacity(if biased { widest } else { 0 }),
+        );
         let lo = starts.partition_point(|v| *v < range.start);
         let hi = starts.partition_point(|v| *v < range.end);
         let nodes: Box<dyn Iterator<Item = usize>> = if all {
@@ -1024,7 +1035,7 @@ fn random_walk<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outp
                 continue;
             }
             for _ in 0..w.per_node {
-                let (nodes, slots) = one_walk(p, w, s, widest, &mut rng);
+                let (nodes, slots) = one_walk(p, w, s, &mut bufs, &mut rng);
                 let ids: Vec<Value> = nodes.iter().map(|v| id_value(p, *v)).collect();
                 let path = kernels::path_value(p, &nodes, &slots);
                 out.emit(&[Value::List(ids.into()), path])?;
@@ -1038,30 +1049,42 @@ fn random_walk<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outp
     })
 }
 
-/// One walk from `s`: its nodes and the edges taken. `widest`, the largest
-/// out-degree, is the capacity of the choices of a step.
+/// One walk from `s`: its nodes and the edges taken. `bufs` holds the
+/// choices of a step and the sorted targets of the previous node, with a
+/// capacity of the largest out-degree.
+///
+/// With `returnFactor` and `inOutFactor` both 1 every factor is 1.0 and
+/// `x * 1.0 == x`, so the test of the previous node's edges is skipped;
+/// otherwise it is a binary search in that node's sorted targets, read
+/// once per step instead of once per candidate (rmp #240: 93.6 % of 006's
+/// time was the per-candidate scan).
 fn one_walk<I: Ix>(
     p: &DiskProjection<I>,
     w: &Walk,
     s: usize,
-    widest: usize,
+    bufs: &mut (Vec<(usize, usize, f64)>, Vec<usize>),
     rng: &mut rand::rngs::ChaCha8Rng,
 ) -> (Vec<usize>, Vec<usize>) {
+    let biased = w.back != 1.0 || w.out != 1.0;
+    let (choices, near) = bufs;
     let mut nodes = vec![s];
     let mut slots = Vec::new();
-    let mut choices: Vec<(usize, usize, f64)> = Vec::with_capacity(widest);
     while nodes.len() < w.length {
         let v = *nodes.last().expect("a node");
         let prev = (nodes.len() >= 2).then(|| nodes[nodes.len() - 2]);
         choices.clear();
+        if biased && let Some(prev) = prev {
+            near.clear();
+            near.extend(p.out(prev).map(|(u, _)| u.index()));
+            near.sort_unstable();
+        }
         let mut total = 0.0;
-        for (t, slot) in p.out(v) {
+        for (t, slot, mut x) in p.out_w(v, w.weighted) {
             let t = t.index();
-            let mut x = kernels::cost(p, w.weighted, slot);
-            if let Some(prev) = prev {
+            if biased && let Some(prev) = prev {
                 x *= if t == prev {
                     w.back
-                } else if p.out(prev).any(|(u, _)| u.index() == t) {
+                } else if near.binary_search(&t).is_ok() {
                     1.0
                 } else {
                     w.out

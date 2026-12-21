@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-How Claude Code and its subagents work in this repository. `README.md` defines the project (including where the specifications are) and is imported below. Change the project's definition there or in the specifications, never in this file. Settings that depend on one machine (RAM disks, memory caps, lab file systems) are in `CLAUDE.local.md`, which is not versioned.
+How Claude Code and its subagents work in this repository. `README.md` defines the project (including where the specifications are) and is imported below. Change the project's definition there or in the specifications, never in this file. Only the user decides what this file contains: an agent never edits it on its own initiative; when a change seems pertinent, it proposes the text and waits for the user's approval. Settings that depend on one machine (RAM disks, memory caps, lab file systems) are in `CLAUDE.local.md`, which is not versioned.
 
 @README.md
 
@@ -26,7 +26,7 @@ How Claude Code and its subagents work in this repository. `README.md` defines t
 - **Investigation.** When finding the cause of a defect, combine the techniques that locate it (tests, tracing, profiling, metrics, logs) until the cause is clear before changing code.
 - **Correctness first.** Profile or measure the product's performance only when a task's acceptance criteria or the user ask for it. Test-suite duration is not product performance (see Tests). Then follow observe, evaluate, improve, verify: profile with the most effective tool (CPU, allocations, I/O), change the code, and confirm the gain by profiling again. If that tool is not installed, ask the user for it rather than use a weaker one.
 - **Defaults.** For a database default or behaviour, adopt Neo4j's (Memgraph's where Neo4j has none), cited from official documentation or source. Earlier user decisions and project rules take precedence. Ask the user only about product decisions.
-- **Scope.** Finish every task started; never leave one half done. A closely related task (same code area or same sprint) may be added to the current effort when it costs little; report it. Ask the user before starting any other work. Reach every goal with the fewest tasks and iterations.
+- **Scope.** Finish every task started; never leave one half done. A closely related task (same code area or same sprint) may be added to the current effort when it costs little; report it. Ask the user before starting any other work. A problem found outside the current sprint's scope becomes an rmp backlog task that holds all the context its resolution needs (evidence, reproduction, code location, approach, acceptance criteria). Reach every goal with the fewest tasks and iterations.
 
 ## Workflow
 

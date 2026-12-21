@@ -71,6 +71,11 @@ pub(crate) fn entry() {
     bump(|c| c.entries += 1);
 }
 
+/// Counts `n` B+tree entries returned.
+pub(crate) fn entries(n: u64) {
+    bump(|c| c.entries += n);
+}
+
 /// Counts one buffer pool hit.
 pub(crate) fn hit() {
     bump(|c| c.hits += 1);

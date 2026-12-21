@@ -2467,3 +2467,35 @@ mod deleted_chunks {
         tx.commit().unwrap();
     }
 }
+
+/// FR-TX-010, rmp #243: the implicit transaction of a read statement keeps
+/// no read set; the same statement in an explicit transaction, and a
+/// statement that writes in an implicit one, keep theirs, so a read-write
+/// transaction is validated against every read from its first.
+#[test]
+fn only_an_implicit_read_statement_drops_its_read_set() {
+    use crate::query::exec::Params;
+    use crate::tx::Isolation;
+    let (_d, e) = db();
+    rows(&e, "INSERT (:P {name: 'a'})-[:K]->(:P {name: 'b'})");
+    let read = "MATCH (a:P)-[:K]->(b:P) RETURN a.name AS x, b.name AS y";
+    let write = "MATCH (a:P {name: 'a'}) SET a.seen = true";
+    for (auto, text, kept) in [
+        (true, read, false),
+        (false, read, true),
+        (true, write, true),
+    ] {
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        tx.auto_commit = auto;
+        let r = rows_in(&mut tx, text, &Params::new()).unwrap();
+        if text == read {
+            assert_eq!(r, vec![vec![Value::string("a"), Value::string("b")]]);
+        }
+        assert_eq!(
+            !tx.reads.all_intervals().is_empty(),
+            kept,
+            "auto-commit {auto}: {text}"
+        );
+        tx.commit().unwrap();
+    }
+}

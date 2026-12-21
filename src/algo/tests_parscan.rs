@@ -162,9 +162,15 @@ fn parallel_scans_read_what_the_serial_scans_read() {
         graph(&s).await;
         let probe = register(&db);
         for c in [1, 2, 3, 16] {
-            rows(&s, "CALL scan_probe($c)", param("c", Value::Int(c)))
-                .await
-                .unwrap();
+            // In an explicit transaction: the implicit transaction of a read
+            // statement keeps no read set (FR-TX-010, rmp #243).
+            rows(
+                &s,
+                "START TRANSACTION CALL scan_probe($c) COMMIT",
+                param("c", Value::Int(c)),
+            )
+            .await
+            .unwrap();
         }
         let out = std::mem::take(&mut *probe.out.lock().unwrap());
         let (serial, runs) = &out[0];
@@ -325,5 +331,87 @@ fn concurrent_committers_meet_the_same_conflicts() {
         }
         assert_eq!(outcomes[0], [Some("25N11"), None], "concurrency 1");
         assert_eq!(outcomes[1], outcomes[0], "concurrency 16");
+    });
+}
+
+/// A read-only procedure that runs a parallel scan of the adjacency tree
+/// while every pool thread is busy, its status check failing from the
+/// start, and records what it saw.
+struct StopProbe {
+    /// Whether the check failed before the pool's threads were freed, the
+    /// chunks `work` read, and whether the scan returned the check's error.
+    out: Mutex<Option<(bool, usize, bool)>>,
+}
+
+impl ReadProcedure for StopProbe {
+    fn call(&self, cx: &mut ReadContext<'_>, _args: &[Value]) -> Result<Rows, Error> {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let g = cx.st.graphs[cx.graph];
+        let ps = cx.tx.par_scan(g.adj, true)?.expect("a parallel scan");
+        let pool = crate::workers::pool().expect("the pool");
+        // Every pool thread busy until `free` is set, 300 ms from now.
+        let free = Arc::new(AtomicBool::new(false));
+        for _ in 0..pool.current_num_threads() {
+            let free = free.clone();
+            pool.spawn(move || {
+                while !free.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            });
+        }
+        let timer = {
+            let free = free.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                free.store(true, Ordering::Relaxed);
+            })
+        };
+        let early = AtomicBool::new(false);
+        let chunks = AtomicUsize::new(0);
+        let tasks = crate::workers::Tasks::new(4);
+        let r = ps.run(
+            pool,
+            &tasks,
+            4,
+            64,
+            1 << 20,
+            || {
+                early.fetch_or(!free.load(Ordering::Relaxed), Ordering::Relaxed);
+                Err("stopped")
+            },
+            |_| {
+                chunks.fetch_add(1, Ordering::Relaxed);
+            },
+            |_, ()| Ok(()),
+        );
+        timer.join().unwrap();
+        let stopped = matches!(r, Err(parscan::ScanFail::Deliver("stopped")));
+        *self.out.lock().unwrap() = Some((early.into_inner(), chunks.into_inner(), stopped));
+        Ok(Box::new(std::iter::empty()))
+    }
+}
+
+/// rmp #241 review (FINDING 2228): a parallel scan whose tasks queue
+/// behind other work of the pool notices that its statement stopped
+/// while it waits, before any of its chunks is read, and returns the
+/// stop; the queued tasks then end at their start without reading.
+#[test]
+fn a_scan_waiting_for_the_pool_notices_a_stop() {
+    current(async {
+        let (_d, db, s) = new_db().await;
+        graph(&s).await;
+        let p = Arc::new(StopProbe {
+            out: Mutex::new(None),
+        });
+        db.register_procedure(Signature::new("stop_probe", vec![], &[]), p.clone())
+            .unwrap();
+        rows(&s, "CALL stop_probe()", Parameters::new())
+            .await
+            .unwrap();
+        let (early, chunks, stopped) = p.out.lock().unwrap().take().expect("ran");
+        assert!(stopped, "the check's error is returned");
+        assert!(early, "noticed while the pool was busy");
+        assert_eq!(chunks, 0, "no chunk read after the stop");
+        db.close().await.unwrap();
     });
 }

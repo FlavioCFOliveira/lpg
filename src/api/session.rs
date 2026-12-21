@@ -383,7 +383,7 @@ pub(crate) fn open_request(
     };
     let ctx = s.ctx(&st);
     drop(st);
-    let r = open_in(s, &t, text, params, profiling, &ctx);
+    let r = open_in(s, &t, text, params, profiling, &ctx, end == End::Auto);
     match r {
         Ok(cursor) => {
             let close = cursor.control().close;
@@ -411,9 +411,13 @@ fn open_in(
     params: &Parameters,
     profiling: bool,
     ctx: &SessionCtx,
+    auto_commit: bool,
 ) -> Result<Cursor, Error> {
     let mut g = t.slot.lock().unwrap_or_else(PoisonError::into_inner);
     let tx = g.as_mut().ok_or_else(ended)?;
+    // The request's own transaction, committed when its statement ends
+    // (FR-GQL-005): a read statement in it drops its read set (rmp #243).
+    tx.auto_commit = auto_commit;
     if let Err(e) = t.status.check() {
         fail_in(tx);
         return Err(e);

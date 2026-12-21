@@ -491,9 +491,18 @@ impl Engine {
             }
         }
         // Step 3. The identifier counters are read under the latch: they
-        // cover every identifier this transaction drew (TS-07).
+        // cover every identifier this transaction drew (TS-07). An ONLINE
+        // switch draws none, and the build thread sets when it commits: if
+        // it recorded the counters, identifiers that an aborted
+        // transaction drew before it would be persisted or not depending on
+        // the build's timing, and the identifiers drawn after a reopen with
+        // them (rmp #243). It keeps the marks of the earlier commits.
         let st = store.lock();
-        let ids = core.ids.current();
+        let ids = if tx.online.is_some() {
+            Ids::default()
+        } else {
+            core.ids.current()
+        };
         let mut pre = pre;
         let committed = self.commit_latched(st, ids, |store, st, wal, ts| {
             #[cfg(test)]

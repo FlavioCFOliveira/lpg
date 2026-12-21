@@ -4,8 +4,8 @@
 //! Every stream-mode run under test is reduced to a key and a digest:
 //!
 //! * **Key.** FNV-1a over the entry's stream name, its parameter record
-//!   without `concurrency` (every `concurrency` must give the same rows,
-//!   FR-ALG-006), its positional arguments and the fingerprint of the
+//!   without `concurrency` and `readConcurrency` (every value of either
+//!   must give the same rows, FR-ALG-006, FR-ALG-008), its positional arguments and the fingerprint of the
 //!   projection it ran on (node identifiers, forward rows and targets,
 //!   edge identifiers, property bits, orientation).
 //! * **Digest.** FNV-1a over the `Debug` text of the rows, which prints
@@ -80,7 +80,7 @@ pub(crate) fn key(stream: &str, config: &Value, args: &[Value], fingerprint: u64
     h.bytes(stream.as_bytes());
     if let Value::Record(fields) = config {
         for (k, v) in fields.iter() {
-            if &**k != "concurrency" {
+            if &**k != "concurrency" && &**k != "readConcurrency" {
                 h.bytes(format!("{k}={v:?};").as_bytes());
             }
         }

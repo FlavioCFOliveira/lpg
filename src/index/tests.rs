@@ -1452,6 +1452,66 @@ mod index {
         let e = reopen(d.path());
         enforced(&e);
     }
+    /// rmp #243: the identifier counters a database restarts from after a
+    /// clean close do not depend on whether an index build's ONLINE commit
+    /// came before or after a transaction that drew identifiers and
+    /// aborted. The ONLINE switch draws none and records no high-water
+    /// mark, so in both orders the counters restart from the marks of the
+    /// last commit that drew identifiers. Before the fix, the switch
+    /// recorded the counters it found, the aborted draws included, so the
+    /// workload drew different catalog identifiers for one seed.
+    #[test]
+    fn the_counters_after_a_reopen_do_not_depend_on_when_a_build_commits() {
+        let run = |online_first: bool| {
+            let (d, e) = db();
+            let k = tokens(&e);
+            let mut rng = ChaCha8Rng::seed_from_u64(243);
+            seed_graph(&e, &mut rng, &k, DEFAULT_GRAPH_ID, 20);
+            let g = gate(&e, &[Phase::BeforeOnline]);
+            let ix = e
+                .create_index(
+                    DEFAULT_GRAPH_ID,
+                    SchemaKind::Range,
+                    Entity::Node,
+                    k.l,
+                    &[k.p],
+                )
+                .unwrap();
+            g.wait(Phase::BeforeOnline);
+            let committed = e.core().ids.current();
+            let finish = || {
+                g.resume.send(()).unwrap();
+                e.wait_index(ix).unwrap();
+                assert_eq!(e.core().catalog.schema()[&ix].state, State::Online);
+            };
+            if online_first {
+                finish();
+            }
+            // A graph (three catalog identifiers) and a node drawn by a
+            // transaction that aborts.
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            tx.create_graph(DEFAULT_SCHEMA_ID, "aborted", OWNER, None)
+                .unwrap();
+            let gr = graph(&mut tx);
+            tx.create_node(&gr, &[k.l], &[(k.p, Value::Int(1))])
+                .unwrap();
+            tx.abort();
+            let drawn = e.core().ids.current();
+            assert!(drawn.next_catalog_id > committed.next_catalog_id);
+            assert!(drawn.next_element_id > committed.next_element_id);
+            if !online_first {
+                finish();
+            }
+            e.close().unwrap();
+            let e = reopen(d.path());
+            let ids = e.core().ids.current();
+            e.close().unwrap();
+            ids
+        };
+        let (first, last) = (run(true), run(false));
+        assert_eq!(first, last);
+    }
+
     /// Audit F1 (rmp #35): the integrity check reads the catalog tree, not
     /// only the cache. After a clean reopen an ONLINE index's definition is
     /// in the cache and its tree in the directory; a tree no definition
@@ -3380,4 +3440,88 @@ fn loom_side_tree_replay_and_online_switch() {
             .collect();
         assert_eq!(d.index, want);
     });
+}
+
+/// rmp #243: the build's selective decode gives every kind of index and
+/// constraint the keys and the check outcome of the full decode, and
+/// rejects exactly the records the full decode rejects.
+mod selective {
+    use rand::RngExt;
+
+    use super::super::*;
+    use crate::storage::graph::encode_edge;
+    use crate::test_support::r#gen::values::random_value;
+    use crate::test_support::lpg_test;
+
+    lpg_test! {
+        fn the_selective_decode_gives_the_full_decodes_keys_and_checks(ctx) {
+            let mut rng = ctx.stream("defs");
+            let mut compared = 0;
+            for _ in 0..4_000 {
+                let entity = if rng.random_bool(0.5) { Entity::Node } else { Entity::Edge };
+                let props: Vec<(u64, Value)> = (0..rng.random_range(0..6))
+                    .map(|_| (rng.random_range(0..8), random_value(&mut rng, 0)))
+                    .collect();
+                let labels: Vec<u64> = (0..rng.random_range(0..3))
+                    .map(|_| rng.random_range(1..5))
+                    .collect();
+                let mut v = match entity {
+                    Entity::Node => {
+                        let mut b = Vec::new();
+                        if record::encode(&labels, &props, &mut b).is_err() {
+                            continue;
+                        }
+                        b
+                    }
+                    Entity::Edge => match encode_edge(1, 2, rng.random_range(1..5), &props) {
+                        Ok(b) => b,
+                        Err(_) => continue,
+                    },
+                };
+                if rng.random_bool(0.2) && !v.is_empty() {
+                    let at = rng.random_range(0..v.len());
+                    v[at] = rng.random();
+                }
+                let kind = match rng.random_range(0..7) {
+                    0 => SchemaKind::Lookup,
+                    1 => SchemaKind::Range,
+                    2 => SchemaKind::Point,
+                    3 => SchemaKind::Unique,
+                    4 => SchemaKind::Exists,
+                    5 => SchemaKind::NodeKey,
+                    _ => SchemaKind::Type(TypeSet(rng.random::<u32>() & TYPE_BITS)),
+                };
+                let def = SchemaDef {
+                    id: 9,
+                    graph: 1,
+                    kind,
+                    entity,
+                    token: rng.random_range(1..5),
+                    props: (0..rng.random_range(1..3))
+                        .map(|_| rng.random_range(0..8))
+                        .collect(),
+                    state: State::Online,
+                    tree: 0,
+                    side: 0,
+                    link: 0,
+                };
+                let full = decode_element(entity, &v);
+                let some = decode_element_for(&def, &v);
+                assert_eq!(full.is_some(), some.is_some(), "{v:?}");
+                let (Some(full), Some(some)) = (full, some) else {
+                    continue;
+                };
+                compared += 1;
+                assert_eq!(full.tokens, some.tokens);
+                assert_eq!(index_keys(&def, 7, &full), index_keys(&def, 7, &some));
+                if full.tokens.contains(&def.token) {
+                    assert_eq!(
+                        format!("{:?}", check_constraint(&def, &full)),
+                        format!("{:?}", check_constraint(&def, &some))
+                    );
+                }
+            }
+            assert!(compared > 1_000, "{compared}");
+        }
+    }
 }

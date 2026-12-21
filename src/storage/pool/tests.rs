@@ -552,6 +552,16 @@ fn reserve_shrinks_the_pool_down_to_its_floor() {
     while let Ok(r) = e.pool().reserve(256 << 10) {
         held.push(r);
     }
+    // The refused request evicted nothing (rmp #244): what is left above
+    // the floor is smaller than it; requests of one page take the rest.
+    assert!(
+        (e.pool().buffer_frames() - e.pool().floor_frames()) * PAGE_BYTES < 256 << 10,
+        "{} buffers",
+        e.pool().buffer_frames()
+    );
+    while let Ok(r) = e.pool().reserve(PAGE_BYTES) {
+        held.push(r);
+    }
     assert_eq!(e.pool().buffer_frames(), e.pool().floor_frames());
     assert!(e.accountant().used() <= CAP);
     for p in pages.clone().step_by(7) {
@@ -757,15 +767,20 @@ fn a_cleaner_write_error_sets_the_unusable_latch() {
     let pages = write_pages(e.data(), 3 * CAP / PAGE_BYTES);
     let n = CAP / PAGE_BYTES;
     fill(&e, pages.start..pages.start + n);
-    // Every mapped frame becomes dirty with a durable page LSN (0), so the
-    // cleaner can free a frame only by writing it.
-    for p in 0..e.data().page_count() {
-        if let Some((pin, _)) = e.pool().resident(p) {
-            drop(pin.write().unwrap());
-        }
-    }
+    // The fault is armed while every frame is still clean, so no cleaner
+    // write can come before it: a round that the fill woke may still run
+    // while the frames below become dirty, and its first write is the
+    // failing one.
     let sweeps = e.pool().counts.sweeps.load(Ordering::Relaxed);
     fault.fail_write(fault.count(Kind::WriteAt) + 1);
+    // Every mapped frame becomes dirty with a durable page LSN (0), so the
+    // cleaner can free a frame only by writing it. A write that has already
+    // failed makes the latch refuse the rest.
+    for p in 0..e.data().page_count() {
+        if let Some((pin, _)) = e.pool().resident(p) {
+            drop(pin.write());
+        }
+    }
     // Misses take only free frames, which they never write, and dirty
     // their page too; the cleaner, woken by each take, must write a frame
     // to refill the list. This thread is the only taker.
@@ -1490,4 +1505,132 @@ fn repeated_reads_across_statements_under_the_cap_evict_nothing() {
     assert!(m.counter(HITS) > 0, "{m}");
     assert_eq!(m.counter(EVICTIONS), 0, "{m}");
     assert_eq!(m.counter(EVICTED_UNUSED), 0, "{m}");
+}
+
+lpg_test! {
+    /// rmp #244: a reservation that the free bytes and every buffer above
+    /// the floor cannot cover fails with the memory-limit error at once:
+    /// the cached pages, the buffers, the accounted bytes and the eviction
+    /// counters are unchanged. One that they can cover still shrinks the
+    /// pool to its floor and succeeds.
+    fn a_reservation_that_cannot_fit_evicts_nothing(ctx) {
+        const CAP: u64 = 8 << 20;
+        let dir = test_dirs().remove(0);
+        let (e, sink) = reuse_engine(dir.path(), CAP);
+        let pages = write_pages(e.data(), 2 * CAP / PAGE_BYTES);
+        fill(&e, pages.clone());
+        let buffers = e.pool().buffer_frames();
+        assert!(buffers > e.pool().floor_frames() + 100, "{buffers}");
+        let cached: Vec<u64> = pages
+            .clone()
+            .filter(|&p| e.pool().resident(p).is_some())
+            .collect();
+        let used = e.accountant().used();
+        let fits = (e.accountant().cap() - used) + (buffers - e.pool().floor_frames()) * PAGE_BYTES;
+        e.pool().publish_metrics();
+        let base = sink.snapshot();
+        let mut rng = ctx.stream("sizes");
+        for _ in 0..8 {
+            let bytes = fits + rng.random_range(1..=CAP);
+            match e.pool().reserve(bytes) {
+                Err(Error::MemoryLimit { requested }) => assert_eq!(requested, bytes),
+                other => panic!("{bytes} bytes: {other:?}"),
+            }
+        }
+        e.pool().publish_metrics();
+        let m = sink.snapshot().since(&base);
+        assert_eq!(m.counter(EVICTIONS), 0, "{m}");
+        assert_eq!(m.counter(EVICTED_UNUSED), 0, "{m}");
+        assert_eq!(e.pool().buffer_frames(), buffers);
+        assert_eq!(e.accountant().used(), used);
+        assert!(cached.iter().all(|&p| e.pool().resident(p).is_some()));
+        // The largest request that fits at the floor still succeeds.
+        let r = e.pool().reserve(fits).unwrap();
+        assert_eq!(e.pool().buffer_frames(), e.pool().floor_frames());
+        assert!(e.accountant().used() <= CAP);
+        drop(r);
+    }
+}
+
+/// rmp #244: a take wakes the cleaner when it leaves the free list at or
+/// below half the last round's target (empty included), or finds it
+/// empty, and never when
+/// the highest target is 0; a take above the watermark sends no wake.
+#[test]
+fn takes_wake_the_cleaner_at_the_low_watermark_or_when_empty() {
+    const N: usize = 16;
+    let frames: Vec<Frame> = (0..N)
+        .map(|_| {
+            let f = Frame::empty();
+            f.pins.store(1, Ordering::Relaxed);
+            f
+        })
+        .collect();
+    let reserve = Reserve::new(N);
+    for (i, f) in frames.iter().enumerate() {
+        reserve.put(f, i as u32);
+    }
+    let wakes = || reserve.wakes.load(std::sync::atomic::Ordering::Relaxed);
+    // Each wake is consumed as the cleaner's round would, so that the next
+    // one is sent rather than absorbed by a pending wake.
+    let consume = || assert!(reserve.wait(false));
+    // Takes that leave 15 to 9 frames: above half of 16.
+    for _ in 0..N - N / 2 - 1 {
+        assert!(reserve.take(&frames).is_some());
+    }
+    assert_eq!(wakes(), 0);
+    // 8 left: at the watermark.
+    assert!(reserve.take(&frames).is_some());
+    assert_eq!(wakes(), 1);
+    consume();
+    // A stale target of 0 (a round of a smaller pool): only a take that
+    // empties the list, or finds it empty, wakes.
+    reserve.target.store(0, Ordering::Relaxed);
+    for _ in 0..N / 2 - 1 {
+        assert!(reserve.take(&frames).is_some());
+    }
+    assert_eq!(wakes(), 1);
+    assert!(reserve.take(&frames).is_some());
+    assert_eq!(wakes(), 2);
+    consume();
+    assert!(reserve.take(&frames).is_none());
+    assert_eq!(wakes(), 3);
+    consume();
+    // No target at all: no wake, as before.
+    let none = Reserve::new(0);
+    assert!(none.take(&frames).is_none());
+    assert_eq!(none.wakes.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+/// rmp #244: with the cleaner thread running, misses that drain the free
+/// list below its watermark wake it, it refills the list, and every miss
+/// meanwhile is served intact, taking a free frame or sweeping itself
+/// when the list is empty, never waiting for the cleaner. Fewer wakes
+/// than misses are sent.
+#[test]
+fn misses_below_the_watermark_wake_the_cleaner_and_never_wait() {
+    const CAP: u64 = 1 << 20;
+    let dir = test_dirs().remove(0);
+    let e = quiet_engine(dir.path(), crate::test_support::no_flush(), CAP, true);
+    let pages = write_pages(e.data(), 8 * CAP / PAGE_BYTES);
+    let n = CAP / PAGE_BYTES;
+    fill(&e, pages.start..pages.start + n);
+    let target = (e.pool().buffer_frames() / 8) as usize;
+    assert!(target > 8, "{target}");
+    e.pool().wake_cleaner();
+    assert!(eventually(|| e.pool().free_frames() == target));
+    let wakes = e.pool().cleaner_wakes();
+    let misses = pages.end - (pages.start + n);
+    for p in pages.start + n..pages.end {
+        check(&e.pool().fetch(p).unwrap().read().unwrap(), p);
+    }
+    let sent = e.pool().cleaner_wakes() - wakes;
+    assert!(sent > 0, "no wake");
+    assert!(sent < misses, "{sent} wakes for {misses} misses");
+    assert!(
+        eventually(|| e.pool().free_frames() > target / 2),
+        "free list {} of {target}",
+        e.pool().free_frames()
+    );
+    e.check().unwrap();
 }

@@ -125,6 +125,49 @@ pub(crate) struct EdgeRecord {
 /// A node's labels and properties.
 pub(crate) type NodeRecord = (Vec<u64>, Vec<(u64, Value)>);
 
+/// A node record checked as [`record::decode`] checks it, with its labels
+/// decoded and its properties kept encoded: each property is decoded when
+/// it is read ([`NodeBytes::property`]).
+///
+/// PERF (rmp #243): a label test decoded every property of the node,
+/// though a node the filter rejects has no property read, and a row reads
+/// few properties of the others (Portal BASE, cap 25 %: decode 25.2 % of
+/// the pass under label tests). PostgreSQL
+/// deforms a tuple only up to the attribute asked for (R-PG @ `71e406c`
+/// `src/backend/executor/execTuples.c:351-357, 1033` `slot_deform_heap_tuple`,
+/// `tts_nvalid`).
+#[derive(Debug)]
+pub(crate) struct NodeBytes {
+    /// The labels.
+    pub(crate) labels: Vec<u64>,
+    bytes: Vec<u8>,
+    /// Where the properties start in `bytes`.
+    at: usize,
+}
+
+impl NodeBytes {
+    /// The record `v`, or `None` where [`record::decode`] returns `None`.
+    pub(crate) fn new(v: Vec<u8>) -> Option<NodeBytes> {
+        let (labels, at) = record::check_labels(&v)?;
+        Some(NodeBytes {
+            labels,
+            bytes: v,
+            at,
+        })
+    }
+
+    /// The value of property `key`, [`Value::Null`] if absent: the value
+    /// [`record::decode`] gives it.
+    pub(crate) fn property(&self, key: u64) -> Option<Value> {
+        record::property(&self.bytes[self.at..], key)
+    }
+
+    /// The bytes of the encoded properties.
+    pub(crate) fn props_len(&self) -> usize {
+        self.bytes.len() - self.at
+    }
+}
+
 /// The key of an element in the node or edge tree.
 pub(crate) fn element_key(id: u64) -> [u8; 8] {
     id.to_be_bytes()
@@ -221,6 +264,24 @@ fn edge_ends(v: &[u8]) -> Option<(u64, u64, u64)> {
 pub(crate) fn decode_edge(v: &[u8]) -> Option<EdgeRecord> {
     let (src, dst, ty) = edge_ends(v)?;
     let (labels, props) = record::decode(&v[24..])?;
+    labels.is_empty().then_some(EdgeRecord {
+        src,
+        dst,
+        ty,
+        props,
+    })
+}
+
+/// [`decode_edge`] that builds only the properties whose key is in the
+/// slice `keys` returns for the edge type, and checks the others without
+/// building them ([`record::decode_selected`]): `None` exactly when
+/// [`decode_edge`] returns `None`.
+pub(crate) fn decode_edge_selected<'k>(
+    v: &[u8],
+    keys: impl FnOnce(u64) -> &'k [u64],
+) -> Option<EdgeRecord> {
+    let (src, dst, ty) = edge_ends(v)?;
+    let (labels, props) = record::decode_selected(&v[24..], |_| keys(ty))?;
     labels.is_empty().then_some(EdgeRecord {
         src,
         dst,
@@ -382,6 +443,21 @@ impl Transaction {
         match self.get(g.nodes, &element_key(id))? {
             None => Ok(None),
             Some(v) => record::decode(&v)
+                .map(Some)
+                .ok_or_else(|| corrupt("malformed node record")),
+        }
+    }
+
+    /// [`Transaction::node`] with the properties left encoded
+    /// ([`NodeBytes`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::node`].
+    pub(crate) fn node_bytes(&mut self, g: &Graph, id: u64) -> Result<Option<NodeBytes>> {
+        match self.get(g.nodes, &element_key(id))? {
+            None => Ok(None),
+            Some(v) => NodeBytes::new(v)
                 .map(Some)
                 .ok_or_else(|| corrupt("malformed node record")),
         }
@@ -903,6 +979,29 @@ impl Transaction {
         let mut end = [0u8; 32];
         let hi = prefix_end(prefix, &mut end);
         let mut bad = false;
+        // PERF: a prefix whose entries fit in one leaf is read in place,
+        // without a cursor (rmp #243, `Transaction::scan_prefix_in_leaf`).
+        if from.is_none() {
+            let start = out.len();
+            let done =
+                self.scan_prefix_in_leaf(
+                    g.adj,
+                    prefix,
+                    hi.as_deref(),
+                    limit,
+                    |k| match decode_adj(k) {
+                        Some(a) => out.push(a),
+                        None => bad = true,
+                    },
+                )?;
+            if bad {
+                return Err(corrupt("malformed adjacency key"));
+            }
+            if done {
+                return Ok(None);
+            }
+            out.truncate(start);
+        }
         let resume = self.scan_chunk(
             g.adj,
             from.unwrap_or(prefix),

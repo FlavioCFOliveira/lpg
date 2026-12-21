@@ -644,3 +644,251 @@ fn workers_and_merging_ahead_do_not_change_a_sort_of_unique_keys() {
         }
     }
 }
+
+/// A random key of 0 to `max` bytes over a small alphabet, so that equal
+/// keys and shared prefixes are common.
+fn small_key(rng: &mut impl RngExt, max: usize) -> Vec<u8> {
+    let n = rng.random_range(0..=max);
+    (0..n).map(|_| rng.random_range(0..3u8)).collect()
+}
+
+lpg_test! {
+    /// rmp #241: the inline key comparison orders keys of every length,
+    /// the shorter one at most 16 bytes (words, then bytes) or longer
+    /// (`memcmp`), exactly as the slice order does, equal keys and
+    /// prefixes included.
+    fn key_cmp_is_the_byte_order(ctx) {
+        let mut rng = ctx.stream("keys");
+        for _ in 0..200_000 {
+            let a = small_key(&mut rng, 40);
+            let b = if rng.random_range(0..4) == 0 {
+                a.clone()
+            } else {
+                small_key(&mut rng, 40)
+            };
+            assert_eq!(key_cmp(&a, &b), a.cmp(&b), "{a:?} {b:?}");
+        }
+        for (a, b) in [
+            (&[][..], &[0u8][..]),
+            (&[1, 2, 3, 4, 5, 6, 7, 8], &[1, 2, 3, 4, 5, 6, 7, 8, 0]),
+            (&[0xff; 16], &[0xff; 17]),
+            (&[0x80, 0, 0, 0, 0, 0, 0, 0, 1], &[0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2]),
+        ] {
+            assert_eq!(key_cmp(a, b), a.cmp(b));
+            assert_eq!(key_cmp(b, a), b.cmp(a));
+        }
+    }
+}
+
+lpg_test! {
+    /// rmp #241: the tree of losers merges sorted sources with many equal
+    /// keys in the order of the binary heap it replaced: by key, then
+    /// source, each source in its own order, for 0 to 70 sources (more
+    /// than [`MAX_FAN_IN`]), empty sources included.
+    fn the_tree_of_losers_merges_in_key_then_source_order(ctx) {
+        let mut rng = ctx.stream("losers");
+        for n in (0..=70).chain([MAX_FAN_IN, MAX_FAN_IN + 1, 128]) {
+            let sources: Vec<Vec<(u8, u32)>> = (0..n)
+                .map(|s| {
+                    let len = rng.random_range(0..40);
+                    let mut keys: Vec<u8> = (0..len).map(|_| rng.random_range(0..8u8)).collect();
+                    keys.sort_unstable();
+                    keys.into_iter()
+                        .enumerate()
+                        .map(|(i, k)| (k, (s * 1000 + i) as u32))
+                        .collect()
+                })
+                .collect();
+            let mut want: Vec<(u8, usize, u32)> = sources
+                .iter()
+                .enumerate()
+                .flat_map(|(s, src)| src.iter().map(move |&(k, v)| (k, s, v)))
+                .collect();
+            want.sort_unstable();
+            let mut at = vec![0usize; n];
+            let gt = |at: &[usize], a: usize, b: usize| -> bool {
+                match (sources[a].get(at[a]), sources[b].get(at[b])) {
+                    (None, _) => true,
+                    (_, None) => false,
+                    (Some(x), Some(y)) => x.0.cmp(&y.0).then(a.cmp(&b)).is_gt(),
+                }
+            };
+            let mut tree = Losers::new(n, |a, b| gt(&at, a, b));
+            let mut got = Vec::new();
+            while let Some(w) = tree.winner() {
+                let Some(&(k, v)) = sources[w].get(at[w]) else {
+                    break;
+                };
+                got.push((k, w, v));
+                at[w] += 1;
+                tree.replay(|a, b| gt(&at, a, b));
+            }
+            assert_eq!(got, want, "{n} sources");
+        }
+    }
+}
+
+/// A record: key and value.
+type Rec = (Vec<u8>, Vec<u8>);
+
+/// Sorts `input` with `memory` bytes and `workers` workers in a fresh
+/// directory of `dir`; returns the output and the runs written, after
+/// checking that every file was removed once the output was read.
+fn sort_all(
+    dir: &Path,
+    e: &Engine,
+    input: &[Rec],
+    memory: u64,
+    workers: usize,
+) -> (Vec<Rec>, usize) {
+    let tmp = tempfile::tempdir_in(dir).unwrap();
+    let mut s = Sorter::new(Arc::new(FsStorage), tmp.path(), "s", e.pool(), memory).unwrap();
+    s.set_workers(workers);
+    for (k, v) in input {
+        s.push(k, v).unwrap();
+    }
+    let runs = s.runs();
+    let out = drain_all(s.finish().unwrap());
+    assert!(FsStorage.list(tmp.path()).unwrap().is_empty(), "files left");
+    (out, runs)
+}
+
+lpg_test! {
+    /// rmp #241: a sort with many equal keys and keys shorter than,
+    /// as long as and longer than 16 bytes returns its records with keys
+    /// in order, every record once, in memory, spilled in a single merge,
+    /// and spilled in more runs than [`MAX_FAN_IN`] (intermediate passes);
+    /// the same input sorted twice comes back in the same order.
+    fn equal_keys_sort_in_memory_and_spilled_past_the_fan_in(ctx) {
+        let dir = ctx.temp_dir().to_path_buf();
+        let e = engine(dir.as_path(), crate::test_support::no_flush());
+        let mut rng = ctx.stream("input");
+        let input: Vec<Rec> = (0..150_000u32)
+            .map(|i| (small_key(&mut rng, 24), i.to_le_bytes().to_vec()))
+            .collect();
+        let mut want = input.clone();
+        want.sort();
+        for (memory, spilled, past_fan_in) in
+            [(12 << 20, false, false), (1 << 20, true, false), (MIN_MEMORY, true, true)]
+        {
+            let (out, runs) = sort_all(&dir, &e, &input, memory, 1);
+            assert_eq!(runs > 0, spilled, "memory {memory}: {runs} runs");
+            assert_eq!(runs > MAX_FAN_IN, past_fan_in, "memory {memory}: {runs} runs");
+            assert!(out.windows(2).all(|w| w[0].0 <= w[1].0), "memory {memory}: keys out of order");
+            let mut sorted = out.clone();
+            sorted.sort();
+            assert!(sorted == want, "memory {memory}: records lost or added");
+            let (again, _) = sort_all(&dir, &e, &input, memory, 1);
+            assert!(again == out, "memory {memory}: a second sort's order differs");
+        }
+    }
+}
+
+lpg_test! {
+    /// rmp #241: a sort of unique keys, spilled in more runs than
+    /// [`MAX_FAN_IN`], returns the input sorted on 1, 2 and 5 workers (runs
+    /// sorted in parts and written in key ranges, merged by the tree of
+    /// losers in several passes).
+    fn unique_keys_past_the_fan_in_sort_on_every_worker_count(ctx) {
+        let dir = ctx.temp_dir().to_path_buf();
+        let e = engine(dir.as_path(), crate::test_support::no_flush());
+        let mut input = records(60_000, ctx.rng().random::<u64>());
+        let mut rng = ctx.stream("short");
+        // Keys of 9 and 16 bytes, as the projection's sorts have.
+        for i in 0..60_000u64 {
+            let mut k = vec![rng.random_range(0..3u8)];
+            if i % 2 == 0 {
+                k.extend_from_slice(&(i / 7).to_be_bytes()[1..]);
+            }
+            k.extend_from_slice(&i.to_be_bytes());
+            input.push((k, Vec::new()));
+        }
+        let mut want = input.clone();
+        want.sort();
+        for workers in [1, 2, 5] {
+            let (out, runs) = sort_all(&dir, &e, &input, MIN_MEMORY, workers);
+            assert!(runs > MAX_FAN_IN, "workers {workers}: {runs} runs");
+            assert!(out == want, "workers {workers}");
+        }
+    }
+}
+
+lpg_test! {
+    /// rmp #241 round 2 (A3): a statement's sort told its input
+    /// ([`Sorter::expect`]) sizes its buffers once, from what its budget
+    /// grants: one growth, no run, the records in order; with a budget
+    /// that grants less, its first sizing halves until the budget grants
+    /// it, and the sort spills with the same output.
+    fn a_declared_input_sizes_the_buffers_once(ctx) {
+        let dir = ctx.temp_dir().to_path_buf();
+        let e = engine(dir.as_path(), crate::test_support::no_flush());
+        let input = records(20_000, ctx.rng().random());
+        let bytes: u64 = input.iter().map(|(k, v)| (HEAD + k.len() + v.len()) as u64).sum();
+        let mut want = input.clone();
+        want.sort();
+        for quota in [64u64 << 20, 1 << 20] {
+            let mut b = Counted { quota, granted: 0 };
+            let mut sorter = e.op_sorter();
+            sorter.expect(input.len() as u64, bytes);
+            let mut growths = 0;
+            let mut last = 0;
+            for (k, v) in &input {
+                sorter.push_in(k, v, &mut b).unwrap();
+                if sorter.granted() != last {
+                    growths += 1;
+                    last = sorter.granted();
+                }
+            }
+            assert!(sorter.granted() <= quota);
+            if quota == 64 << 20 {
+                assert_eq!(growths, 1, "sized once");
+                assert_eq!(sorter.runs(), 0, "no run");
+                assert!(sorter.allocated() as u64 <= sorter.granted());
+            } else {
+                assert!(sorter.runs() > 0, "spilled at the smaller grant");
+            }
+            let got = drain_all(sorter.finish_in(&mut b).unwrap());
+            assert!(got == want, "quota {quota}");
+        }
+    }
+}
+
+lpg_test! {
+    /// rmp #241 round 2 (A1): a sort merged ahead within a task budget
+    /// whose tokens are all held by others merges on its reader instead,
+    /// with the same records; with tokens free its tasks never exceed the
+    /// budget.
+    fn merging_ahead_within_a_full_budget_runs_on_the_reader(ctx) {
+        let dir = ctx.temp_dir().to_path_buf();
+        let e = engine(dir.as_path(), crate::test_support::no_flush());
+        let input = records(20_000, ctx.rng().random());
+        let mut want = input.clone();
+        want.sort();
+        for held in [true, false] {
+            let tasks = crate::workers::Tasks::new(2);
+            let tokens: Vec<_> = if held {
+                (0..2).filter_map(|_| tasks.try_take()).collect()
+            } else {
+                Vec::new()
+            };
+            let tmp = tempfile::tempdir_in(dir.as_path()).unwrap();
+            let mut s =
+                Sorter::new(Arc::new(FsStorage), tmp.path(), "sort", e.pool(), MIN_MEMORY).unwrap();
+            s.set_tasks(tasks.clone());
+            for (k, v) in &input {
+                s.push(k, v).unwrap();
+            }
+            let Ok(mut p) = s.finish().unwrap().prefetch(&e, 4096, true, Some(&tasks)) else {
+                panic!("merged ahead");
+            };
+            let mut got = Vec::new();
+            while let Some((k, v)) = p.next_record().unwrap() {
+                got.push((k.to_vec(), v.to_vec()));
+            }
+            drop(p);
+            assert!(got == want, "tokens held: {held}");
+            assert!(tasks.peak() <= 2, "peak {}", tasks.peak());
+            drop(tokens);
+        }
+    }
+}

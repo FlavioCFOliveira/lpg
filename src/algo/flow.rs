@@ -27,6 +27,23 @@
 //!   its residual arcs' heads; heights only grow, so concurrent relabels
 //!   keep the labelling valid. The rounds end when no node is active; the
 //!   result is the same at every `concurrency`.
+//!
+//!   Heuristics (rmp #242; Cherkassky and Goldberg, "On implementing the
+//!   push-relabel method for the maximum flow problem", Algorithmica 19,
+//!   1997, where global relabelling decides the running time). Heights
+//!   start as exact distance labels and are recomputed so after every
+//!   round whose relabel work since the last recomputation exceeds Boost's
+//!   threshold ([`global_relabel`], [`global_due`]): the distance to the
+//!   sink in the residual graph, else the node count plus the distance to
+//!   the source, else twice the node count. Exact labels are valid labels
+//!   and at least the current ones, so the rounds above stay correct; a
+//!   node that cannot reach the sink is lifted at once instead of rising
+//!   one level per round (on the kgs dev prefix the earlier rounds did not
+//!   finish in 600 s, rmp #242 FINDING). The gap heuristic is not applied:
+//!   a gap's nodes cannot reach the sink, and the next global relabel
+//!   lifts them. Each phase visits only the active nodes, kept ascending
+//!   (TS-25 blocks of node indexes, each taking its active nodes), so a
+//!   round costs the active nodes' arcs, not a scan of every node.
 //! * **157** is a maximum flow of minimum cost found as NetworkX's
 //!   `max_flow_min_cost` finds it (`algorithms/flow/mincost.py:352-356`
 //!   @ `a4dde6c`, BSD-3-Clause): the maximum flow value F first, then a
@@ -129,6 +146,7 @@ use super::config::{Def, Key, REL_WRITE, Ty, WRITE_PROPERTY};
 use super::kernels::{NONE, id_value, node_index};
 use super::mem::Mem;
 use super::projection::{DiskProjection, Ix, with_projection};
+use super::sched::Sched;
 use super::{Entry, OutRows, Output, Run, WriteKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -383,9 +401,63 @@ fn run_max_flow(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => max_flow(p, r))
 }
 
+/// The work after which [`push_relabel`] relabels globally: Boost's
+/// `global_update_frequency` × work > α·n + m, with α = 6, frequency 0.5
+/// and a relabel's work 12 plus its arcs (`beta`), as in Boost.Graph
+/// `push_relabel_max_flow.hpp` @ `080429d` lines 157, 384-394, 461-464,
+/// 800-802 (Boost Software License 1.0, the licence quoted above).
+fn global_due(work: usize, nodes: usize, arcs: usize) -> bool {
+    work > 2 * (6 * nodes + arcs)
+}
+
+/// Exact distance labels of `net`'s residual graph (module
+/// documentation): a breadth-first search from the sink over reverse
+/// residual arcs, in arc order, as Boost.Graph's
+/// `global_distance_update` (`push_relabel_max_flow.hpp` @ `080429d`
+/// lines 245-298); then, for the nodes it does not reach, one from the
+/// source, their label the node count plus the distance; a node neither
+/// reaches is given twice the node count, a height no active node can
+/// push to. The source and the sink keep their labels.
+fn global_relabel(net: &Network, height: &mut [usize], queue: &mut Vec<usize>) {
+    let total = net.nodes;
+    let (s, t) = (total - 2, total - 1);
+    const NOT: usize = usize::MAX;
+    for (v, h) in height.iter_mut().enumerate() {
+        if v != s && v != t {
+            *h = NOT;
+        }
+    }
+    for (root, base) in [(t, 0usize), (s, total)] {
+        queue.clear();
+        queue.push(root);
+        let mut at = 0;
+        while at < queue.len() {
+            let u = queue[at];
+            at += 1;
+            let d = if u == root { base } else { height[u] } + 1;
+            for a in net.of(u) {
+                let v = net.head[*a];
+                if height[v] == NOT && net.res[*a ^ 1] > 0.0 {
+                    height[v] = d;
+                    queue.push(v);
+                }
+            }
+        }
+    }
+    for h in height.iter_mut() {
+        if *h == NOT {
+            *h = 2 * total;
+        }
+    }
+}
+
 /// ALG-155's push-relabel (module documentation); returns the number of
 /// rounds.
-pub(crate) fn push_relabel(net: &mut Network, r: &mut Run<'_, '_>) -> Result<usize, Error> {
+pub(crate) fn push_relabel(
+    net: &mut Network,
+    sched: &Sched,
+    check: &dyn Fn() -> Result<(), Error>,
+) -> Result<usize, Error> {
     let total = net.nodes;
     let n = total - 2;
     let s = n;
@@ -403,22 +475,25 @@ pub(crate) fn push_relabel(net: &mut Network, r: &mut Run<'_, '_>) -> Result<usi
         }
     }
     trace!("init", "{:?}", &excess[..n]);
-    let mut next_height = vec![0usize; n];
+    let mut queue: Vec<usize> = Vec::with_capacity(total);
+    global_relabel(net, &mut height, &mut queue);
+    trace!("global", "{:?}", &height[..n]);
+    // PERF: the active nodes, ascending, instead of scans of every node
+    // per phase (rmp #242).
+    let mut active: Vec<usize> = (0..n).filter(|v| excess[*v] > 0.0).collect();
+    let mut listed = vec![false; total];
+    let mut work = 0usize;
     let mut rounds = 0;
-    loop {
-        let active = |v: usize, ex: &[f64]| v < n && ex[v] > 0.0;
-        if !(0..n).any(|v| active(v, &excess)) {
-            break;
-        }
+    while !active.is_empty() {
         rounds += 1;
-        // Push phase.
-        let (net_ref, h, ex) = (&*net, &height, &excess);
-        let pushes = r.sched.map(|_, range| {
+        // Push phase: each block of nodes takes its active nodes (TS-25
+        // Parallelism: blocks depend on n only).
+        let (net_ref, h, ex, act) = (&*net, &height, &excess, &active);
+        let pushes = sched.map(|_, range| {
             let mut out: Vec<(usize, f64)> = Vec::new();
-            for u in range {
-                if !active(u, ex) {
-                    continue;
-                }
+            let lo = act.partition_point(|v| *v < range.start);
+            let hi = act.partition_point(|v| *v < range.end);
+            for &u in &act[lo..hi] {
                 let mut left = ex[u];
                 for a in net_ref.of(u) {
                     let a = *a;
@@ -443,20 +518,36 @@ pub(crate) fn push_relabel(net: &mut Network, r: &mut Run<'_, '_>) -> Result<usi
                 .map(|(a, d)| (net.tail(*a), net.head[*a], *a, *d))
                 .collect::<Vec<_>>()
         );
+        for v in &active {
+            listed[*v] = true;
+        }
+        let mut next: Vec<usize> = Vec::new();
         for (a, d) in pushes.into_iter().flatten() {
             net.res[a] -= d;
             net.res[a ^ 1] += d;
             excess[net.tail(a)] -= d;
-            excess[net.head[a]] += d;
+            let v = net.head[a];
+            excess[v] += d;
+            if v < n && !listed[v] {
+                listed[v] = true;
+                next.push(v);
+            }
         }
-        // Relabel phase.
-        let (net_ref, h, ex) = (&*net, &height, &excess);
-        r.sched.fill(&mut next_height, |_, range, out| {
-            for (o, u) in out.iter_mut().zip(range) {
-                *o = h[u];
-                if !active(u, ex) {
-                    continue;
-                }
+        next.extend(active.iter().copied());
+        for v in &next {
+            listed[*v] = false;
+        }
+        next.retain(|v| excess[*v] > 0.0);
+        next.sort_unstable();
+        active = next;
+        // Relabel phase over the nodes active after the pushes.
+        let (net_ref, h, act) = (&*net, &height, &active);
+        let relabels = sched.map(|_, range| {
+            let mut out: Vec<(usize, usize)> = Vec::new();
+            let mut work = 0usize;
+            let lo = act.partition_point(|v| *v < range.start);
+            let hi = act.partition_point(|v| *v < range.end);
+            for &u in &act[lo..hi] {
                 let arcs = net_ref.of(u);
                 if arcs
                     .iter()
@@ -464,19 +555,31 @@ pub(crate) fn push_relabel(net: &mut Network, r: &mut Run<'_, '_>) -> Result<usi
                 {
                     continue;
                 }
+                work += 12 + arcs.len();
                 if let Some(low) = arcs
                     .iter()
                     .filter(|a| net_ref.res[**a] > 0.0)
                     .map(|a| h[net_ref.head[*a]])
                     .min()
                 {
-                    *o = low + 1;
+                    out.push((u, low + 1));
                 }
             }
+            (out, work)
         })?;
-        height[..n].copy_from_slice(&next_height);
+        for (out, w) in relabels {
+            work += w;
+            for (u, x) in out {
+                height[u] = x;
+            }
+        }
         trace!("height", "{rounds} {:?} {:?}", &height[..n], &excess[..n]);
-        r.mem.check_now()?;
+        if global_due(work, total, net.head.len()) {
+            global_relabel(net, &mut height, &mut queue);
+            trace!("global", "{:?}", &height[..n]);
+            work = 0;
+        }
+        check()?;
     }
     Ok(rounds)
 }
@@ -484,11 +587,12 @@ pub(crate) fn push_relabel(net: &mut Network, r: &mut Run<'_, '_>) -> Result<usi
 fn max_flow<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let (sources, targets) = ends(p, r)?;
     let n = p.node_count();
+    // Heights, excesses, the search queue, the active list and its flags.
     r.mem
-        .grow((n + 2) * (2 * size_of::<usize>() + size_of::<f64>()))?;
+        .grow((n + 2) * (3 * size_of::<usize>() + size_of::<f64>() + 1))?;
     let cap = r.cfg.has("capacityProperty").then_some(0);
     let mut net = network(p, r.mem, &sources, &targets, cap, None)?;
-    push_relabel(&mut net, r)?;
+    push_relabel(&mut net, r.sched, &|| r.mem.check_now())?;
     let rows = flow_rows(p, r, &net)?;
     // The flow into the sink is the flow out of the targets.
     let into_sink: f64 = net

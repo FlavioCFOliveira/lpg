@@ -563,8 +563,7 @@ fn dijkstra_pairs<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<O
     targets.retain(|t| seen.insert(*t));
     r.mem
         .grow(kernels::dijkstra_bytes(p.node_count(), p.edge_count()))?;
-    let cost = |slot| kernels::cost(p, w, slot);
-    let tree = kernels::dijkstra(p, s, &cost, None);
+    let tree = kernels::dijkstra(p, s, w, None);
     let mut rows = OutRows::new();
     for t in targets {
         emit_tree_path(p, r, &mut rows, &tree, t)?;
@@ -582,8 +581,7 @@ fn dijkstra_all<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Out
     let s = key_node(p, r, "sourceNode")?;
     r.mem
         .grow(kernels::dijkstra_bytes(p.node_count(), p.edge_count()))?;
-    let cost = |slot| kernels::cost(p, w, slot);
-    let tree = kernels::dijkstra(p, s, &cost, None);
+    let tree = kernels::dijkstra(p, s, w, None);
     let mut rows = OutRows::new();
     for t in 0..p.node_count() {
         emit_tree_path(p, r, &mut rows, &tree, t)?;
@@ -641,9 +639,8 @@ fn bidirectional<I: Ix>(
         bvis[v] = true;
         let (du, dv) = (fwd.dist[u], bwd.dist[v]);
         trace!("pop", "{u} {du:?} {v} {dv:?}");
-        for (x, slot) in p.out(u) {
+        for (x, slot, c) in p.out_w(u, w) {
             let x = x.index();
-            let c = kernels::cost(p, w, slot);
             if !fvis[x] && du + c < fwd.dist[x] {
                 fwd.dist[x] = du + c;
                 fwd.pred[x] = u;
@@ -658,9 +655,8 @@ fn bidirectional<I: Ix>(
                 }
             }
         }
-        for (x, slot) in p.inc(v) {
+        for (x, slot, c) in p.inc_w(v, w) {
             let x = x.index();
-            let c = kernels::cost(p, w, slot);
             if !bvis[x] && dv + c < bwd.dist[x] {
                 bwd.dist[x] = dv + c;
                 bwd.pred[x] = v;
@@ -786,13 +782,13 @@ fn bellman_ford_rounds<I: Ix>(
             for (o, v) in out.iter_mut().zip(range) {
                 let (mut best, mut pred, mut slot, _) = prev[v];
                 let mut moved = false;
-                for (u, s) in p.inc(v) {
+                for (u, s, x) in p.inc_w(v, w) {
                     let u = u.index();
                     let pu = prev[u];
                     if !pu.3 || pu.0.is_infinite() {
                         continue;
                     }
-                    let c = pu.0 + kernels::cost(p, w, s);
+                    let c = pu.0 + x;
                     if c < best {
                         best = c;
                         pred = u;
@@ -1050,8 +1046,7 @@ fn delta<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
             let mut out: Vec<Request> =
                 Vec::with_capacity(frontier[lo..hi].iter().map(|v| p.out_degree(*v)).sum());
             for &v in &frontier[lo..hi] {
-                for (x, slot) in p.out(v) {
-                    let c = kernels::cost(p, w, slot);
+                for (x, slot, c) in p.out_w(v, w) {
                     if (c <= delta) == light {
                         out.push((x.index(), dist[v] + c, v, slot));
                     }
@@ -1178,12 +1173,12 @@ fn reweighted_dijkstra<I: Ix>(p: &DiskProjection<I>, s: usize, h: &[f64], w: boo
             continue;
         }
         visited[u] = true;
-        for (x, slot) in p.out(u) {
+        for (x, _, c) in p.out_w(u, w) {
             let x = x.index();
             if visited[x] {
                 continue;
             }
-            let next = d + (kernels::cost(p, w, slot) + h[u] - h[x]);
+            let next = d + (c + h[u] - h[x]);
             if next < dist[x] {
                 dist[x] = next;
                 heap.push(MinScored(next, x));
@@ -1209,10 +1204,7 @@ fn floyd<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
     // A negative self-loop is a negative cycle, which petgraph's
     // `floyd_warshall` misses: it sets each node's distance to itself to
     // 0 after loading the edges (`floyd_warshall.rs:284-288`; rmp #71).
-    if (0..n).any(|v| {
-        p.out(v)
-            .any(|(x, slot)| x.index() == v && kernels::cost(p, w, slot) < 0.0)
-    }) {
+    if (0..n).any(|v| p.out_w(v, w).any(|(x, _, c)| x.index() == v && c < 0.0)) {
         return Err(negative_cycle());
     }
     // petgraph's matrix and its map of every pair.
@@ -1361,8 +1353,7 @@ fn all_pairs<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output
     sched.map_spooled(r.mem, &mut rows, |_, range, out| {
         for s in range {
             let mut tree = if w {
-                let cost = |slot| kernels::cost(p, w, slot);
-                kernels::dijkstra(p, s, &cost, None)
+                kernels::dijkstra(p, s, w, None)
             } else {
                 bfs_tree(p, s, true)
             };
@@ -1401,8 +1392,7 @@ fn all_shortest_between<I: Ix>(
     let n = p.node_count();
     r.mem
         .grow(2 * kernels::dijkstra_bytes(n, p.edge_count()) + p.edge_count() * 16)?;
-    let cost = |slot| kernels::cost(p, w, slot);
-    let tree = kernels::dijkstra(p, s, &cost, None);
+    let tree = kernels::dijkstra(p, s, w, None);
     let mut rows = OutRows::new();
     if tree.dist[t].is_infinite() {
         return Ok(rows_output(rows));
@@ -1410,12 +1400,11 @@ fn all_shortest_between<I: Ix>(
     // The predecessors of each node on a shortest path: (node, edge).
     let preds = |v: usize| -> Vec<(usize, usize)> {
         let mut best: BTreeMap<usize, (usize, f64)> = BTreeMap::new();
-        for (u, slot) in p.inc(v) {
+        for (u, slot, c) in p.inc_w(v, w) {
             let u = u.index();
             if u == v || tree.dist[u].is_infinite() {
                 continue;
             }
-            let c = cost(slot);
             let e = best.entry(u).or_insert((slot, c));
             if c < e.1 {
                 *e = (slot, c);
@@ -1555,8 +1544,7 @@ fn yens<I: Ix>(
         kernels::dijkstra_bytes(n, m) + n,
         kernels::dijkstra_bytes(n, m) + n,
     )?;
-    let cost = |slot| kernels::cost(p, w, slot);
-    let first = kernels::dijkstra(p, s, &cost, Some(t));
+    let first = kernels::dijkstra(p, s, w, Some(t));
     let Some((nodes, slots)) = first.walk(t) else {
         return Ok(Vec::new());
     };
@@ -1576,7 +1564,7 @@ fn yens<I: Ix>(
         let previous = routes[ki].clone();
         let mut root_costs = vec![0.0];
         for slot in &previous.slots {
-            let c = root_costs[root_costs.len() - 1] + cost(*slot);
+            let c = root_costs[root_costs.len() - 1] + kernels::cost(p, w, *slot);
             root_costs.push(c);
         }
         // The spur positions of this round, by node index for the blocks.
@@ -1674,11 +1662,11 @@ fn filtered_dijkstra<I: Ix>(
     removed_nodes: &[bool],
     removed_edges: &BTreeSet<usize>,
 ) -> Tree {
-    let cost = |slot: usize| {
+    let cost = |slot: usize, c: f64| {
         if removed_edges.contains(&slot) {
             f64::INFINITY
         } else {
-            kernels::cost(p, w, slot)
+            c
         }
     };
     let n = p.node_count();
@@ -1695,12 +1683,12 @@ fn filtered_dijkstra<I: Ix>(
             break;
         }
         visited[u] = true;
-        for (x, slot) in p.out(u) {
+        for (x, slot, c) in p.out_w(u, w) {
             let x = x.index();
             if visited[x] {
                 continue;
             }
-            let next = d + cost(slot);
+            let next = d + cost(slot, c);
             if next < tree.dist[x] {
                 tree.dist[x] = next;
                 tree.pred[x] = u;
@@ -2103,8 +2091,8 @@ fn longest_path<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Out
                 .iter()
                 .map(|&v| {
                     let mut best = (0.0, NONE, NONE);
-                    for (u, slot) in p.inc(v) {
-                        let c = dist[u.index()] + kernels::cost(p, w, slot);
+                    for (u, slot, x) in p.inc_w(v, w) {
+                        let c = dist[u.index()] + x;
                         if best.1 == NONE || c > best.0 {
                             best = (c, u.index(), slot);
                         }
@@ -2131,9 +2119,9 @@ fn longest_path<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Out
     let mut reached = in_dag.clone();
     for v in (0..n).filter(|v| !in_dag[*v]) {
         let mut best = (0.0, NONE, NONE);
-        for (u, slot) in p.inc(v) {
+        for (u, slot, x) in p.inc_w(v, w) {
             if in_dag[u.index()] {
-                let c = t.dist[u.index()] + kernels::cost(p, w, slot);
+                let c = t.dist[u.index()] + x;
                 if best.1 == NONE || c > best.0 {
                     best = (c, u.index(), slot);
                 }
