@@ -761,15 +761,21 @@ pub(crate) fn check_closed(
 impl Write {
     /// Spools the whole input, applies every row appending its output row
     /// to the output spool, and runs the closed-graph-type check (module
-    /// documentation).
-    fn run(&mut self, cx: &mut Cx<'_>) -> Result<(), Error> {
+    /// documentation). `next` is the first batch of the input.
+    #[inline(never)]
+    fn run(&mut self, cx: &mut Cx<'_>, mut next: Option<Batch>) -> Result<(), Error> {
         let mut input = RowSpool::new(cx.tx.engine().spill_dir(OP_KIND));
-        while let Some(b) = self.child.next_batch(cx)? {
+        let mark = cx.mark();
+        while let Some(b) = next {
             for row in b.rows() {
+                cx.forget(mark);
+                cx.scratch(row)?;
                 self.buf.clear();
                 encode_row(row, &mut self.buf).map_err(too_large)?;
                 input.push(&self.buf, &mut self.wi.budget(cx))?;
             }
+            drop(b);
+            next = cx.pull(&mut *self.child)?;
         }
         let g = cx.st.graphs[self.graph];
         let mut written = Written::new(cx, self.graph, SPOOLS);
@@ -789,11 +795,14 @@ impl Write {
                 }
             };
             cx.st.tick()?;
+            cx.forget(mark);
             let r = apply(&self.kind, cx, &g, row, &mut written, &mut nodes)?;
             self.buf.clear();
+            cx.scratch(&r)?;
             encode_row(&r, &mut self.buf).map_err(too_large)?;
             out.push(&self.buf, &mut self.wo.budget(cx))?;
         }
+        cx.forget(mark);
         #[cfg(test)]
         {
             if input.spilled() {
@@ -822,26 +831,29 @@ impl Operator for Write {
     fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
         if !self.done {
             self.done = true;
-            self.run(cx)?;
+            let next = cx.pull(&mut *self.child)?;
+            self.run(cx, next)?;
         }
         let Some(out) = &mut self.out else {
             return Ok(None);
         };
+        let mark = cx.mark();
         let mut batch = Batch::new(cx.st.width);
-        while !batch.is_full() {
-            let row = {
+        while !cx.full(batch.len(), mark) {
+            let (bytes, row) = {
                 let mut b = self.wo.budget(cx);
                 match out.next(&mut b)? {
                     None => break,
-                    Some(rec) => decode_row(rec).ok_or_else(corrupt)?,
+                    Some(rec) => (rec.len(), decode_row(rec).ok_or_else(corrupt)?),
                 }
             };
+            cx.build(bytes as u64)?;
             if row.len() != cx.st.width {
                 return Err(corrupt());
             }
             batch.push_owned(row);
         }
-        if !batch.is_full() {
+        if !cx.full(batch.len(), mark) {
             // The spool is exhausted: its file and its memory go now.
             self.out = None;
             self.wo.release();

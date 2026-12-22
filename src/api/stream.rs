@@ -282,6 +282,7 @@ impl ResultStream {
         profiling: bool,
         via: Option<&Arc<TxShared>>,
     ) -> Result<ResultStream, Error> {
+        let params = crate::types::limits::Given(params);
         let busy = s.acquire()?;
         let span = tracing::info_span!(
             target: "lpg::query",

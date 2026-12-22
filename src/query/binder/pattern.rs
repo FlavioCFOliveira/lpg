@@ -714,6 +714,12 @@ impl Binder<'_> {
                 }
             }
         }
+        // Every edge takes an operator, so a pattern of more edges than a
+        // plan has levels is refused before its pairs are written: their
+        // number is the square of the edges'.
+        if edge_slots.len() > crate::query::plan::MAX_PLAN_DEPTH {
+            return Err(crate::query::plan::too_complex());
+        }
         for (i, &(a, aw, ka)) in edge_slots.iter().enumerate() {
             for &(b, bw, kb) in &edge_slots[i + 1..] {
                 let check = distinct_edges(a, aw, b, bw);

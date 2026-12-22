@@ -373,7 +373,7 @@ lpg_test! {
             for _ in 0..4 {
                 let g = component(&mut rng, k);
                 assert_eq!(g.edges.len(), k);
-                let o = join::order(&g);
+                let o = join::order(&g).expect("a connected component");
                 assert_eq!(o.steps.len(), k);
                 let want = brute_min(&g);
                 assert!(
@@ -387,7 +387,7 @@ lpg_test! {
         }
         assert_eq!(greedy() - start, 0);
         let g = component(&mut rng, 8);
-        let o = join::order(&g);
+        let o = join::order(&g).expect("a connected component");
         assert_eq!(o.steps.len(), 8);
         assert_eq!(greedy() - start, 1);
         // Through the planner: a pattern of 8 expansions.
@@ -552,12 +552,13 @@ fn planning_visits_predicates_linearly_in_the_patterns() {
         plan_of(&e, &text, &params);
         spy::PREDICATE_VISITS.with(std::cell::Cell::get)
     };
-    let (v16, v64, v256) = (visits(16), visits(64), visits(256));
-    assert!(v16 > 0);
-    for (small, big) in [(v16, v64), (v64, v256)] {
+    // Up to a plan of 512 levels (`MAX_PLAN_DEPTH`), two per pattern.
+    let (v12, v48, v192) = (visits(12), visits(48), visits(192));
+    assert!(v12 > 0);
+    for (small, big) in [(v12, v48), (v48, v192)] {
         assert!(
             (big as f64) <= 4.5 * small as f64,
-            "visits {v16} / {v64} / {v256} for 16 / 64 / 256 patterns"
+            "visits {v12} / {v48} / {v192} for 12 / 48 / 192 patterns"
         );
     }
 }
@@ -615,7 +616,12 @@ fn an_into_check_runs_before_the_filters_that_read_a_record() {
         .into_iter()
         .filter(|(_, x)| x.contains("Labels(") || x.contains("Prop("))
         .collect();
-    assert!(readers.len() >= 3, "{d:#?}");
+    // Consecutive filters are one operator, its predicates joined by AND.
+    let predicates: usize = readers
+        .iter()
+        .map(|(_, x)| x.matches("Labels(").count() + x.matches("Prop(").count())
+        .sum();
+    assert!(predicates >= 3, "{d:#?}");
     // Pre-order from the subplan's root: a smaller position is above.
     for (i, x) in &readers {
         assert!(*i < into, "{x} below the Expand(Into): {d:#?}");

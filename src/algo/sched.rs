@@ -880,6 +880,7 @@ mod limit_tests {
             graphs: Vec::new(),
             graph_types: Vec::new(),
             args: Vec::new(),
+            ledger: Default::default(),
             spare_args: Vec::new(),
             once: Vec::new(),
             sub_values: Vec::new(),

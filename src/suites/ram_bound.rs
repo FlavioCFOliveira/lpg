@@ -1,7 +1,10 @@
 //! The RAM-bound test (TS-30 Memory, design D13, rmp #88): the storage
 //! core's memory does not grow with the size of the database. The query
 //! and algorithm workloads (design Q7, rmp #96) are a second test of the
-//! same method, [`queries_and_algorithms_do_not_grow_with_the_data_size`].
+//! same method, [`queries_and_algorithms_do_not_grow_with_the_data_size`];
+//! the rows in flight of wide statements (rmp #386) are a third, small
+//! enough to run with every suite,
+//! [`wide_rows_stay_within_the_memory_limit`].
 //!
 //! Two databases larger than the memory cap, of sizes N and 4N, run the
 //! nine workloads of design D13, in this order:
@@ -1433,4 +1436,40 @@ fn query_child(role: &str) {
         }
         other => panic!("unknown stage {other}"),
     }
+}
+
+/// rmp #386, TS-08: the rows in flight count against the memory limit,
+/// however wide they are and however many operators hold them. A `MATCH` of
+/// n variables is n operators over rows of n slots, so its batches take
+/// n^2 slots per row; nested `EXISTS` run operators inside operators. Each
+/// statement returns, or fails with 51N72 or 51N73, and the peak heap of its
+/// thread stays within the transaction's limit and the allowance of TS-08.
+#[test]
+fn wide_rows_stay_within_the_memory_limit() {
+    use crate::query::exec::bounds_tests::{bounded, chain, isolated, value};
+    isolated(
+        "suites::ram_bound::wide_rows_stay_within_the_memory_limit",
+        || {
+            let (_d, e) = chain(1);
+            for n in [50, 100, 200, 400] {
+                let vars: Vec<String> = (0..n).map(|i| format!("(n{i}:Z)")).collect();
+                // 2^n rows: the first thousands take the memory of any more.
+                let text = format!("MATCH {} RETURN 1 AS x LIMIT 5000", vars.join(", "));
+                let r = bounded(&e, &format!("{n} variables"), &text, &Params::new());
+                assert!(r.is_err() || r == Ok(5_000), "{n} variables: {r:?}");
+            }
+            // Its plan passes the most levels of one: refused before it runs.
+            let vars: Vec<String> = (0..800).map(|i| format!("(n{i}:Z)")).collect();
+            let text = format!("MATCH {} RETURN 1 AS x", vars.join(", "));
+            assert_eq!(value(&e, &text, &Params::new()), Err("42001".to_string()));
+            let mut text = "RETURN 1 AS x".to_string();
+            for i in 0..25 {
+                text = format!(
+                    "MATCH (a{i}:Z){} WHERE EXISTS {{ {text} }} RETURN 1 AS x",
+                    "-[:K]->{0,1}()".repeat(20)
+                );
+            }
+            let _ = bounded(&e, "nested EXISTS", &text, &Params::new());
+        },
+    );
 }

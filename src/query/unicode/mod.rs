@@ -157,6 +157,29 @@ fn compose(chars: Vec<char>) -> Vec<char> {
     out
 }
 
+/// The bytes [`normalize`] allocates for `s` at most, its answer included
+/// (rmp #415).
+///
+/// A normal form may be 11 times as long as the string (Unicode Standard
+/// Annex #15, "Maximum Expansion Factors"), so its characters are counted,
+/// at the cost of decomposing twice; a string of ASCII is only copied.
+pub(crate) fn normalize_bytes(s: &str, form: NormalForm) -> u64 {
+    if s.is_ascii() {
+        return s.len() as u64;
+    }
+    let (mut n, mut utf8, mut one) = (0, 0, Vec::new());
+    for c in s.chars() {
+        one.clear();
+        decompose_char(&mut one, c, compatibility(form));
+        n += one.len();
+        utf8 += one.iter().map(|c| c.len_utf8()).sum::<usize>();
+    }
+    // The decomposed characters, in a vector that starts at the string's
+    // bytes and doubles; the composed ones; the answer, which doubles.
+    let chars = if n > s.len() { 2 * n } else { s.len() };
+    (4 * (chars + n) + 2 * utf8) as u64
+}
+
 /// The string in the normal form asked for.
 ///
 /// A string of ASCII is in every normal form already, and that is the

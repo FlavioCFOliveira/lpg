@@ -864,6 +864,7 @@ impl Session {
     ///
     /// The errors of parsing, binding and planning.
     pub async fn explain(&self, gql: &str, parameters: Parameters) -> Result<Description, Error> {
+        let parameters = crate::types::limits::Given(parameters);
         let busy = self.inner.acquire()?;
         let text = gql.to_string();
         self.request(busy, move |s, status| {
