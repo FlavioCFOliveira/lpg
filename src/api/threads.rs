@@ -936,7 +936,10 @@ mod loom_tests {
         model(|| {
             let status = Arc::new(Status::new(Arc::default()));
             let s = status.clone();
-            let stop = loom::thread::spawn(move || s.stop(Reason::Terminated));
+            // Not joined: `loom`'s `join` fails when the waker's `unpark`
+            // comes while it blocks (0.7.2, `src/rt/notify.rs:122`). A model
+            // ends only once every thread has.
+            loom::thread::spawn(move || assert!(s.stop(Reason::Terminated)));
             let r = wait(async {
                 let mut stopped = pin!(status.stopped());
                 poll_fn(|cx| {
@@ -950,7 +953,6 @@ mod loom_tests {
                 .await
             });
             assert_eq!(r, Reason::Terminated);
-            assert!(stop.join().expect("the stop"));
         });
     }
 
