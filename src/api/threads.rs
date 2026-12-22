@@ -69,7 +69,12 @@ use crate::tx::status::{Reason, Status};
 const STACK: usize = crate::query::plan::REQUEST_STACK;
 
 /// How long a request thread waits for work before it ends.
-const KEEP_ALIVE: Duration = Duration::from_secs(10);
+///
+/// None in a `shuttle` run, whose `wait_timeout` never times out
+/// (`shuttle-std` 0.1.2, `src/sync/condvar.rs:214`): a thread at rest would
+/// count as a deadlock at the end of the schedule. The `loom` models cover
+/// the hand-over to a thread at rest.
+const KEEP_ALIVE: Duration = Duration::from_secs(if cfg!(shuttle) { 0 } else { 10 });
 
 /// A unit of work. It returns how its caller is told of its end.
 type Job = Box<dyn FnOnce() -> Tell + Send>;

@@ -975,11 +975,22 @@ pub(crate) fn shuttle_config() -> shuttle::Config {
 
 /// `shuttle::check_random` with [`shuttle_config`]'s stacks: every
 /// `shuttle` test outside the harness uses it, never `check_random`, whose
-/// default stack overflows in the engine (rmp #423).
+/// default stack overflows in the engine (rmp #423). The schedules derive
+/// from the root seed of the run and the name of the test.
+///
+/// # Panics
+///
+/// If a schedule fails, after the seed is printed.
 #[cfg(all(shuttle, not(loom)))]
 pub(crate) fn check_random(f: impl Fn() + Send + Sync + 'static, iterations: usize) {
+    let config = super::random::Config::from_env().unwrap_or_else(|e| panic!("{e}"));
+    let test = std::thread::current().name().unwrap_or("").to_owned();
+    println!("NOTE: LPG_TEST_SEED={:X}", config.root);
     shuttle::Runner::new(
-        shuttle::scheduler::RandomScheduler::new(iterations),
+        shuttle::scheduler::RandomScheduler::new_from_seed(
+            super::random::test_seed(config.root, &test),
+            iterations,
+        ),
         shuttle_config(),
     )
     .run(f);
