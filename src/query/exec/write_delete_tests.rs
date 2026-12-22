@@ -8,6 +8,7 @@ use super::{Params, collect, explain, run};
 use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
 use crate::index::{Entity, SchemaKind};
 use crate::storage::engine::Engine;
+use crate::test_support::lpg_test;
 use crate::tx::Isolation;
 use crate::tx::tests::{db, pause_gc, reopen};
 use crate::types::Value;
@@ -425,6 +426,270 @@ fn label_set_in_a_closed_graph_type() {
     rows(&e, "USE h MATCH (n:A) SET n:B");
     assert_eq!(one(&e, "USE h MATCH (n:B) RETURN count(n) AS c"), 1);
     integrity(&e);
+}
+
+/// Creates graph `h`: `R` joins two `:A`, `S` two `:A&B`, `T` an `:A` to an
+/// `:A&B`.
+fn labelled_graph(e: &Engine) {
+    rows(
+        e,
+        "CREATE GRAPH h { (a:A {k INT, x INT}), (b:A&B {k INT, x INT}), \
+         (a)-[:R {e INT}]->(a), (b)-[:S {e INT}]->(b), (a)-[:T {e INT}]->(b) }",
+    );
+}
+
+/// How many matches pattern `p` has in graph `h`.
+fn in_h(e: &Engine, p: &str) -> i64 {
+    one(e, &format!("USE h MATCH {p} RETURN count(*) AS c"))
+}
+
+/// rmp #432: a label that `SET` adds or `REMOVE` takes away, and that leaves
+/// an edge at the node without an edge type, fails with G2000 and changes
+/// nothing, for an outgoing edge, an incoming one and a loop.
+#[test]
+fn a_label_change_that_breaks_an_edge_fails_with_g2000() {
+    let (_d, e) = db();
+    labelled_graph(&e);
+    rows(
+        &e,
+        "USE h INSERT (:A {k: 1})-[:R]->(:A {k: 2}), (n:A {k: 3}), (n)-[:R]->(n), \
+         (:A&B {k: 4})-[:S]->(:A&B {k: 5}), (m:A&B {k: 6}), (m)-[:S]->(m)",
+    );
+    for (k, change) in [
+        (1, "SET n:B"),
+        (2, "SET n:B"),
+        (3, "SET n:B"),
+        (4, "REMOVE n:B"),
+        (5, "REMOVE n:B"),
+        (6, "REMOVE n:B"),
+        // With a change of properties, and twice.
+        (1, "SET n.x = 1, n:B"),
+        (2, "SET n:B, n:B, n.x = 1"),
+    ] {
+        let q = format!("USE h MATCH (n {{k: {k}}}) {change}");
+        let err = error(&e, &q);
+        assert_eq!(err.code(), "G2000", "{q}: {err}");
+        assert!(err.message().contains("no edge type"), "{q}: {err}");
+    }
+    // Both ends in one statement.
+    assert_eq!(error(&e, "USE h MATCH (n:A) SET n:B").code(), "G2000");
+    for (p, n) in [
+        ("(n:A)", 6),
+        ("(n:B)", 3),
+        ("(n) WHERE n.x IS NOT NULL", 0),
+        ("()-[:R]->()", 2),
+        ("(:B)-[:S]->(:B)", 2),
+    ] {
+        assert_eq!(in_h(&e, p), n, "{p}");
+    }
+    integrity(&e);
+}
+
+/// rmp #432: a label change succeeds at a node without edges, when an
+/// earlier clause of the statement deleted or replaces the edges that it
+/// would break, and when the node has the label already; a change of
+/// properties succeeds at a node with edges.
+#[test]
+fn a_label_change_that_leaves_valid_edges_succeeds() {
+    let (_d, e) = db();
+    labelled_graph(&e);
+    rows(
+        &e,
+        "USE h INSERT (:A {k: 1})-[:R]->(:A {k: 2}), (:A {k: 3})-[:R]->(:A {k: 4}), (:A {k: 5})",
+    );
+    rows(&e, "USE h MATCH (n {k: 5}) SET n:B");
+    rows(&e, "USE h MATCH (n {k: 5}) REMOVE n:B");
+    rows(&e, "USE h MATCH (n {k: 1}) SET n:A, n.x = 1 REMOVE n:B");
+    rows(&e, "USE h MATCH ({k: 1})-[r:R]->(b) DELETE r SET b:B");
+    assert_eq!(in_h(&e, "(n:B {k: 2})"), 1);
+    rows(
+        &e,
+        "USE h MATCH (a {k: 3})-[r:R]->(b) DELETE r SET b:B INSERT (a)-[:T]->(b)",
+    );
+    assert_eq!(in_h(&e, "(:A {k: 3})-[:T]->(:B {k: 4})"), 1);
+    assert_eq!(in_h(&e, "()-[]->()"), 1);
+    // The new edge is checked in its turn.
+    let err = error(&e, "USE h MATCH (n {k: 3}) SET n:B");
+    assert_eq!(err.code(), "G2000", "{err}");
+    integrity(&e);
+}
+
+/// rmp #432: the check of a node with 10 000 edges stops within
+/// [`super::CHECK_EVERY`] edges, and stays within the transaction's memory
+/// limit whether or not its workspace holds the edges checked. The edges are
+/// written past the check, and the label change gives each its type, so all
+/// of them are read.
+#[test]
+fn the_edges_of_a_relabelled_node_are_checked_in_bounds() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    const N: usize = 5_000;
+    const LIMIT: u64 = 8 << 20;
+    let (_d, e) = db();
+    labelled_graph(&e);
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let id = tx.resolve(&["public", "h"]).unwrap().unwrap().id;
+    let g = tx.graph(id).unwrap();
+    let a = e.token(TokenKind::Label, "A").unwrap();
+    let b = e.token(TokenKind::Label, "B").unwrap();
+    let k = e.token(TokenKind::PropertyKey, "k").unwrap();
+    let s = e.token(TokenKind::EdgeType, "S").unwrap();
+    let hub = tx.create_node(&g, &[a], &[(k, int(0))]).unwrap();
+    for _ in 0..N {
+        let n = tx.create_node(&g, &[a, b], &[(k, int(1))]).unwrap();
+        tx.create_edge(&g, hub, n, s, &[]).unwrap();
+        tx.create_edge(&g, n, hub, s, &[]).unwrap();
+    }
+    tx.commit().unwrap();
+    const Q: &str = "USE h MATCH (n:A {k: 0}) SET n:B";
+    let mut total = 0;
+    for quota in [Some(0), None] {
+        *e.core().spill_quota_override.lock().unwrap() = quota;
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        tx.memory_limit = Some(LIMIT);
+        let mut c = run(Q, &mut tx, &session(), &Params::new()).unwrap();
+        collect(&mut c, &mut tx).unwrap_or_else(|err| panic!("{quota:?}: {err}"));
+        assert!(c.iterations() >= 2 * N, "{quota:?}: {}", c.iterations());
+        assert!(c.peak_memory() <= LIMIT, "{quota:?}: {}", c.peak_memory());
+        total = c.iterations();
+        drop(c);
+        tx.abort();
+    }
+    // Stopped inside the edges, whose 10 000 iterations come last.
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let mut c = run(Q, &mut tx, &session(), &Params::new()).unwrap();
+    let (cancelled, seen) = (total - N, Arc::new(AtomicUsize::new(0)));
+    let last = seen.clone();
+    c.set_check(Arc::new(move |i| {
+        last.store(i, Ordering::SeqCst);
+        if i < cancelled {
+            return Ok(());
+        }
+        Err(crate::error::Error::new(
+            crate::gqlstatus::codes::C25N14,
+            "cancelled",
+        ))
+    }));
+    let err = collect(&mut c, &mut tx).unwrap_err();
+    assert_eq!(err.code(), "25N14", "{err}");
+    let stopped = seen.load(Ordering::SeqCst);
+    assert!(stopped - cancelled <= super::CHECK_EVERY, "{stopped}");
+    drop(c);
+    drop(tx);
+}
+
+/// rmp #432: of a serializable transaction that changes the labels of a node
+/// and one that inserts an edge at it, at the same time, only the first to
+/// commit does, in either order and for both directions of the edge.
+#[test]
+fn a_label_change_and_an_edge_insertion_do_not_both_commit() {
+    let (_d, e) = db();
+    labelled_graph(&e);
+    let mut k = 0;
+    for label_first in [true, false] {
+        for insert in ["(a)-[:R]->(b)", "(b)-[:R]->(a)"] {
+            let (a, b) = (k, k + 1);
+            k += 2;
+            rows(
+                &e,
+                &format!("USE h INSERT (:A {{k: {a}}}), (:A {{k: {b}}})"),
+            );
+            let mut relabel = e.begin(Isolation::Serializable).unwrap();
+            let mut connect = e.begin(Isolation::Serializable).unwrap();
+            let q = format!("USE h MATCH (n {{k: {a}}}) SET n:B");
+            rows_in(&mut relabel, &q, &Params::new()).unwrap();
+            let q = format!("USE h MATCH (a {{k: {a}}}), (b {{k: {b}}}) INSERT {insert}");
+            rows_in(&mut connect, &q, &Params::new()).unwrap();
+            let (first, second) = if label_first {
+                (relabel, connect)
+            } else {
+                (connect, relabel)
+            };
+            let what = format!("{insert}, label change first: {label_first}");
+            first.commit().unwrap_or_else(|err| panic!("{what}: {err}"));
+            let err = crate::error::Error::from(second.commit().expect_err(&what));
+            assert_eq!(err.code(), "25N11", "{what}: {err}");
+            assert_eq!(in_h(&e, "(:B)-[:R]->()"), 0, "{what}");
+            assert_eq!(in_h(&e, "()-[:R]->(:B)"), 0, "{what}");
+        }
+    }
+    integrity(&e);
+}
+
+lpg_test! {
+    /// rmp #432: seeded inserts, label changes, property changes and edge
+    /// deletions in a closed graph each succeed or fail as a model of the
+    /// type says, and at the end every edge has its type.
+    fn a_closed_graph_keeps_its_type_under_seeded_changes(ctx) {
+        let (_d, e) = db();
+        labelled_graph(&e);
+        // Whether each node has the label `B`; the edges, by their `e`.
+        let mut nodes: Vec<bool> = Vec::new();
+        let mut edges: std::collections::BTreeMap<usize, (usize, usize)> =
+            std::collections::BTreeMap::new();
+        let mut relabels = [0usize; 2];
+        for step in 0..ctx.at_least(250) {
+            if nodes.len() < 4 || ctx.next_in(0..8u8) == 0 {
+                let b = ctx.next_in(0..2u8) == 0;
+                let labels = if b { "A&B" } else { "A" };
+                rows(&e, &format!("USE h INSERT (:{labels} {{k: {}}})", nodes.len()));
+                nodes.push(b);
+                continue;
+            }
+            let (i, j) = (ctx.next_in(0..nodes.len()), ctx.next_in(0..nodes.len()));
+            let incident = edges.values().any(|&(s, t)| s == i || t == i);
+            let (text, ok) = match ctx.next_in(0..6u8) {
+                0 | 1 => {
+                    let (l, src, dst) =
+                        *ctx.pick(&[("R", false, false), ("S", true, true), ("T", false, true)]);
+                    let ok = nodes[i] == src && nodes[j] == dst;
+                    if ok {
+                        edges.insert(step, (i, j));
+                    }
+                    let q = format!(
+                        "MATCH (a {{k: {i}}}), (b {{k: {j}}}) INSERT (a)-[:{l} {{e: {step}}}]->(b)"
+                    );
+                    (q, ok)
+                }
+                2 => (format!("MATCH (n {{k: {i}}}) SET n.x = {step}"), true),
+                3 => match edges.keys().next().copied() {
+                    Some(id) => {
+                        edges.remove(&id);
+                        (format!("MATCH ()-[r {{e: {id}}}]->() DELETE r"), true)
+                    }
+                    None => continue,
+                },
+                n => {
+                    let add = n == 4;
+                    let ok = nodes[i] == add || !incident;
+                    if nodes[i] != add {
+                        relabels[usize::from(ok)] += 1;
+                    }
+                    if ok {
+                        nodes[i] = add;
+                    }
+                    let change = if add { "SET" } else { "REMOVE" };
+                    (format!("MATCH (n {{k: {i}}}) {change} n:B"), ok)
+                }
+            };
+            let text = format!("USE h {text}");
+            if ok {
+                rows(&e, &text);
+            } else {
+                assert_eq!(error(&e, &text).code(), "G2000", "step {step}: {text}");
+            }
+        }
+        assert!(relabels.iter().all(|&n| n > 0), "refused and accepted: {relabels:?}");
+        let b = nodes.iter().filter(|b| **b).count() as i64;
+        assert_eq!((in_h(&e, "(n)"), in_h(&e, "(n:B)")), (nodes.len() as i64, b));
+        assert_eq!(in_h(&e, "()-[]->()"), edges.len() as i64);
+        for p in ["(:B)-[:R]->()", "()-[:R]->(:B)", "(:B)-[:T]->()"] {
+            assert_eq!(in_h(&e, p), 0, "{p}");
+        }
+        assert_eq!(in_h(&e, "()-[:S]->()"), in_h(&e, "(:B)-[:S]->(:B)"));
+        assert_eq!(in_h(&e, "()-[:T]->()"), in_h(&e, "()-[:T]->(:B)"));
+        integrity(&e);
+    }
 }
 
 /// rmp #210: a `DETACH DELETE` of a node with 400 edges, and a `DELETE` of

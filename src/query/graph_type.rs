@@ -20,6 +20,8 @@
 //!   types, and its properties are declared as for nodes. A declared
 //!   property may be absent: without GV90 every property type is
 //!   nullable.
+//! * A change of a node's labels can leave its edges without a type, so
+//!   they are checked with it (rmp #432; `src/query/exec/write.rs`).
 //!
 //! The matching follows zu @ `a821319` (<https://github.com/tamnd/zu>,
 //! Apache-2.0, see `LICENSE-APACHE`), `crates/zu-zu1/src/catalog.rs`

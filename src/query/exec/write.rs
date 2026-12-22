@@ -17,7 +17,9 @@
 //! * **Closed graph types.** After a write operator on a graph of a closed
 //!   type has written every row, each element it created or changed is
 //!   checked against the type ([`crate::query::graph_type`]); one that no
-//!   element type describes fails the statement with G2000, and the
+//!   element type describes fails the statement with G2000, as does an edge
+//!   that an endpoint's change of labels leaves without a type (rmp #432):
+//!   the edges at a node whose labels changed are checked with it. The
 //!   statement's failure aborts the transaction, so none of its writes
 //!   stays. A graph of an open type runs no check ([`super::State::type_checks`]).
 //! * **Labels** (GD02). `SET n:L` adds a label the node lacks and
@@ -52,6 +54,7 @@
 //!   graph type of `CREATE GRAPH` becomes a graph type object named
 //!   `$graph type of <graph>` in the same schema, dropped with the graph.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::charge::Charge;
@@ -66,7 +69,7 @@ use crate::query::bound::{
 };
 use crate::query::expr::{Expr, eval, invalid_type, type_name};
 use crate::query::graph_type::{GraphType, edge_violation, node_violation};
-use crate::storage::graph::Graph;
+use crate::storage::graph::{Graph, IN, OUT};
 use crate::storage::spill::{OP_KIND, RowSpool};
 use crate::types::Value;
 use crate::types::record::encode_row;
@@ -361,6 +364,7 @@ fn apply(
                         {
                             c.dirty = true;
                             cx.st.counters.labels_added += 1;
+                            written.relabelled(cx, c.el.1)?;
                         }
                     }
                 }
@@ -390,6 +394,7 @@ fn apply(
                         {
                             c.dirty = true;
                             cx.st.counters.labels_removed += 1;
+                            written.relabelled(cx, c.el.1)?;
                         }
                     }
                 }
@@ -684,6 +689,15 @@ fn once(
     Ok(())
 }
 
+/// The kinds of the records of [`Written`]: a node, an edge, and a node
+/// whose labels changed, whose edges are checked too.
+const NODE: u8 = 0;
+const EDGE: u8 = 1;
+const RELABELLED: u8 = 2;
+
+/// Edges of a relabelled node read at once: a buffer of 3 KiB.
+const INCIDENT: usize = 64;
+
 /// The names of tokens.
 fn names(cx: &Cx<'_>, tokens: &[u64]) -> BTreeSet<String> {
     tokens
@@ -711,10 +725,12 @@ pub(crate) const SEEN_ENTRY: u64 = 48;
 /// write order with repeats, for the closed-graph-type check (module
 /// documentation). On a graph of an open type nothing is kept, since
 /// nothing is checked; on a closed type each node or edge is a 9-byte
-/// record (`0` for a node or `1` for an edge, then the identifier in big
-/// endian) of a [`RowSpool`] charged to its own workspace.
+/// record (its kind, [`NODE`], [`EDGE`] or [`RELABELLED`], then the
+/// identifier in big endian) of a [`RowSpool`] charged to its own workspace.
 pub(crate) struct Written {
     spool: Option<Box<RowSpool>>,
+    /// Whether the type has edge types: without one no node has an edge.
+    edges: bool,
     ws: Workspace,
     count: u64,
 }
@@ -727,8 +743,12 @@ impl Written {
         let spool = cx.st.graph_types[graph]
             .is_some()
             .then(|| Box::new(RowSpool::new(cx.tx.engine().spill_dir(OP_KIND))));
+        let edges = cx.st.graph_types[graph]
+            .as_ref()
+            .is_some_and(|t| !t.edges.is_empty());
         Written {
             spool,
+            edges,
             ws: Workspace::part(parts),
             count: 0,
         }
@@ -743,13 +763,30 @@ impl Written {
     /// the memory refuses its minimum workspace.
     pub(crate) fn push(&mut self, cx: &mut Cx<'_>, el: &Value) -> Result<(), Error> {
         self.count += 1;
+        match *el {
+            Value::Node(id) => self.record(cx, NODE, id),
+            Value::Edge(id) => self.record(cx, EDGE, id),
+            _ => Ok(()),
+        }
+    }
+
+    /// Records that the labels of node `id` changed, so that its edges are
+    /// checked with it. The change of a property needs no such record: an
+    /// edge type depends on the labels of its endpoints only.
+    ///
+    /// # Errors
+    ///
+    /// As [`Written::push`].
+    fn relabelled(&mut self, cx: &mut Cx<'_>, id: u64) -> Result<(), Error> {
+        if self.edges {
+            self.record(cx, RELABELLED, id)?;
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, cx: &mut Cx<'_>, kind: u8, id: u64) -> Result<(), Error> {
         let Some(spool) = &mut self.spool else {
             return Ok(());
-        };
-        let (kind, id) = match *el {
-            Value::Node(id) => (0u8, id),
-            Value::Edge(id) => (1u8, id),
-            _ => return Ok(()),
         };
         let mut rec = [0u8; 9];
         rec[0] = kind;
@@ -793,6 +830,12 @@ impl Written {
 /// refusal, a repeat is checked again, which gives the same outcome: the
 /// check reads the statement's final state and writes nothing.
 ///
+/// The edges at a node whose labels changed are read in chunks and checked
+/// after the node, in both directions. Under serializable isolation these
+/// reads, and those of the endpoints of a new edge, are in the read sets, so
+/// of a label change and an edge insertion at one node that run at the same
+/// time only one commits (TS-15 Validation; TS-17 Closed graph types).
+///
 /// # Errors
 ///
 /// G2000 for the first element in write order that no type describes;
@@ -812,8 +855,7 @@ pub(crate) fn check_closed(
     if spool.spilled() {
         spy::SPILLED_WRITTEN.with(|c| c.set(c.get() + 1));
     }
-    let mut seen = BTreeSet::new();
-    let mut full = false;
+    let mut seen = Seen::default();
     loop {
         let (kind, id) = {
             let mut b = ws.budget(cx);
@@ -827,47 +869,168 @@ pub(crate) fn check_closed(
             }
         };
         cx.st.tick()?;
-        if seen.contains(&(kind, id)) {
+        if !seen.first(cx, ws, (kind, id))? {
             continue;
         }
-        if !full {
-            if ws.try_grow(cx, SEEN_ENTRY)? {
-                seen.insert((kind, id));
-            } else {
-                full = true;
-            }
-        }
         match kind {
-            0 => {
-                let Some((labels, props)) = cx.tx.node(g, id)? else {
-                    continue;
-                };
-                let labels = names(cx, &labels);
-                let props = named_props(cx, props);
-                if gt.node_type(&labels, &props).is_none() {
-                    let props: Vec<&String> = props.iter().map(|(n, _)| n).collect();
-                    return Err(node_violation(&labels, &props));
+            NODE => check_node(cx, g, gt, id)?,
+            EDGE => check_edge(cx, g, gt, id, None)?,
+            RELABELLED => {
+                if seen.first(cx, ws, (NODE, id))? {
+                    check_node(cx, g, gt, id)?;
                 }
-            }
-            1 => {
-                let Some(e) = cx.tx.edge(g, id)? else {
-                    continue;
-                };
-                let label = cx
-                    .tx
-                    .engine()
-                    .token_name(e.ty)
-                    .map(|(_, n)| n)
-                    .unwrap_or_default();
-                let props = named_props(cx, e.props);
-                let src = cx.tx.node(g, e.src)?.map(|(l, _)| l).unwrap_or_default();
-                let dst = cx.tx.node(g, e.dst)?.map(|(l, _)| l).unwrap_or_default();
-                let (src, dst) = (names(cx, &src), names(cx, &dst));
-                if !gt.edge_matches(&label, &props, &src, &dst) {
-                    return Err(edge_violation(&label, &src, &dst));
-                }
+                check_incident(cx, g, gt, id, ws, &mut seen)?;
             }
             _ => return Err(corrupt()),
+        }
+    }
+    Ok(())
+}
+
+/// The elements [`check_closed`] has checked, while its workspace holds
+/// them.
+#[derive(Default)]
+struct Seen {
+    set: BTreeSet<(u8, u64)>,
+    full: bool,
+}
+
+impl Seen {
+    /// Whether `key` is to be checked: `false` once it was given before and
+    /// kept.
+    ///
+    /// # Errors
+    ///
+    /// As [`Workspace::try_grow`].
+    fn first(
+        &mut self,
+        cx: &mut Cx<'_>,
+        ws: &mut Workspace,
+        key: (u8, u64),
+    ) -> Result<bool, Error> {
+        if self.set.contains(&key) {
+            return Ok(false);
+        }
+        if !self.full {
+            if ws.try_grow(cx, SEEN_ENTRY)? {
+                self.set.insert(key);
+            } else {
+                self.full = true;
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Checks node `id` of `g`, if it still exists, against `gt`.
+///
+/// # Errors
+///
+/// G2000 if no node type describes it.
+fn check_node(cx: &mut Cx<'_>, g: &Graph, gt: &GraphType, id: u64) -> Result<(), Error> {
+    let Some((labels, props)) = cx.tx.node(g, id)? else {
+        return Ok(());
+    };
+    let labels = names(cx, &labels);
+    let props = named_props(cx, props);
+    if gt.node_type(&labels, &props).is_none() {
+        let props: Vec<&String> = props.iter().map(|(n, _)| n).collect();
+        return Err(node_violation(&labels, &props));
+    }
+    Ok(())
+}
+
+/// Checks edge `id` of `g`, if it still exists, against `gt`. The labels of
+/// the node `near`, an endpoint of many edges, are not read again.
+///
+/// # Errors
+///
+/// G2000 if no edge type describes it.
+fn check_edge(
+    cx: &mut Cx<'_>,
+    g: &Graph,
+    gt: &GraphType,
+    id: u64,
+    near: Option<(u64, &BTreeSet<String>)>,
+) -> Result<(), Error> {
+    let Some(e) = cx.tx.edge(g, id)? else {
+        return Ok(());
+    };
+    let label = cx
+        .tx
+        .engine()
+        .token_name(e.ty)
+        .map(|(_, n)| n)
+        .unwrap_or_default();
+    cx.walked(e.props.iter().map(|(_, v)| value_bytes(v) as u64).sum())?;
+    let props = named_props(cx, e.props);
+    let src = labels_of(cx, g, e.src, near)?;
+    let dst = labels_of(cx, g, e.dst, near)?;
+    if !gt.edge_matches(&label, &props, &src, &dst) {
+        return Err(edge_violation(&label, &src, &dst));
+    }
+    Ok(())
+}
+
+/// The labels of node `id` of `g`, none if it does not exist; those of
+/// `near` if it is that node.
+fn labels_of<'a>(
+    cx: &mut Cx<'_>,
+    g: &Graph,
+    id: u64,
+    near: Option<(u64, &'a BTreeSet<String>)>,
+) -> Result<Cow<'a, BTreeSet<String>>, Error> {
+    if let Some((n, labels)) = near
+        && n == id
+    {
+        return Ok(Cow::Borrowed(labels));
+    }
+    let Some(n) = cx.tx.node_bytes(g, id)? else {
+        return Ok(Cow::Owned(BTreeSet::new()));
+    };
+    cx.walked(n.props_len() as u64)?;
+    Ok(Cow::Owned(names(cx, &n.labels)))
+}
+
+/// Checks the edges at node `id` of `g`, whose labels the statement changed,
+/// in both directions. An edge type names the label sets of both its
+/// endpoints exactly, so the first edge read normally decides; all are read
+/// only when each has a type, as when a change of labels mends edges stored
+/// before this check existed.
+///
+/// # Errors
+///
+/// G2000 for the first edge that no edge type describes.
+fn check_incident(
+    cx: &mut Cx<'_>,
+    g: &Graph,
+    gt: &GraphType,
+    id: u64,
+    ws: &mut Workspace,
+    seen: &mut Seen,
+) -> Result<(), Error> {
+    let Some(node) = cx.tx.node_bytes(g, id)? else {
+        return Ok(());
+    };
+    let labels = names(cx, &node.labels);
+    drop(node);
+    let mut adj = Vec::with_capacity(INCIDENT);
+    for dir in [OUT, IN] {
+        let mut from = None;
+        loop {
+            adj.clear();
+            from = cx
+                .tx
+                .expand_chunk(g, id, dir, None, from.as_deref(), INCIDENT, &mut adj)?;
+            for a in &adj {
+                cx.st.tick()?;
+                if seen.first(cx, ws, (EDGE, a.edge))? {
+                    check_edge(cx, g, gt, a.edge, Some((id, &labels)))?;
+                }
+            }
+            if from.is_none() {
+                break;
+            }
         }
     }
     Ok(())
