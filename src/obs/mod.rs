@@ -21,6 +21,13 @@ pub(crate) mod recording;
 ///
 /// A call must not panic: a panic in one of the database's background
 /// threads makes the database unusable until it is reopened (TS-02).
+///
+/// A call must not block, and should return within microseconds: hand slow
+/// work to a thread of the application. The database calls the sink as it
+/// works, on whichever thread does the work, so a call that blocks holds up
+/// that thread; it may be the thread that drops a stream or a session. A
+/// change of a gauge that comes while another thread sets that gauge may be
+/// left out, but the gauge's last value is always sent.
 pub trait MetricsSink: Send + Sync {
     /// Adds `delta` to the counter `name`.
     fn counter(&self, name: &'static str, delta: u64);
