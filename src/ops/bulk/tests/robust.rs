@@ -589,7 +589,7 @@ fn the_names_an_import_remembers_are_charged_and_bounded() {
     };
     let valid: String = (0..20_000).map(|i| node(i, &format!("{i:0500}"))).collect();
     let long: String = (0..40)
-        .map(|i| node(i, &format!("{i:0len$}", len = 1 << 20)))
+        .map(|i| node(i, &format!("{}{i}", "0".repeat(1 << 20))))
         .collect();
     for mode in MODES {
         for (text, invalid, what) in [(&valid, 0, "valid"), (&long, 40, "too long")] {
