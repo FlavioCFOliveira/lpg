@@ -743,6 +743,21 @@ pub fn io_wait_unavailable() -> String {
     }
 }
 
+/// The heap clause's disclosure of std's start-up allocations of
+/// framework threads held in its figures (rmp #333, #337): their totals
+/// over the task's runs, as the report's notes give them; empty when there
+/// are none.
+fn start_up_clause(a: &crate::probes::alloc::AllocDelta, runs: u64) -> String {
+    match a.start_up() {
+        Ok((n, b)) if n > 0 => format!(
+            "; {} in its {runs} runs, in the heap figures, not subtracted",
+            crate::report::start_up_text(n, b)
+        ),
+        Ok(_) => String::new(),
+        Err(e) => format!("; {} ({e})", crate::report::START_UP_NA_NOTE),
+    }
+}
+
 /// The memory and I/O line of a task's panel, per run: peak RSS, heap,
 /// lpg's storage reads and writes by file kind, the process's bytes read
 /// and written, spill bytes, I/O wait. Each figure whose source is
@@ -768,20 +783,22 @@ pub fn memory_io_text(s: &TaskStats, io_wait: &str) -> String {
         },
     );
     parts.push(match &s.resources.alloc {
-        Ok(a) => format!(
-            "heap: {} B allocated in {} allocations, peak {} above the run's start, from \
+        Ok(a) => {
+            format!(
+                "heap: {} B allocated in {} allocations, peak {} above the run's start, from \
              {} B live at the start; framework allocations inside the window {} B in \
              {} allocations (rmp #246, not in the figures before)",
-            mean_text(a.bytes as f64 / runs),
-            mean_text(a.count as f64 / runs),
-            match a.peak_above_start_measured() {
-                Ok(p) => format!("{} B", mean_text(p as f64 / runs)),
-                Err(e) => format!("n/a ({e})"),
-            },
-            mean_text(a.start_bytes as f64 / runs),
-            mean_text(a.framework_bytes as f64 / runs),
-            mean_text(a.framework_count as f64 / runs),
-        ),
+                mean_text(a.bytes as f64 / runs),
+                mean_text(a.count as f64 / runs),
+                match a.peak_above_start_measured() {
+                    Ok(p) => format!("{} B", mean_text(p as f64 / runs)),
+                    Err(e) => format!("n/a ({e})"),
+                },
+                mean_text(a.start_bytes as f64 / runs),
+                mean_text(a.framework_bytes as f64 / runs),
+                mean_text(a.framework_count as f64 / runs),
+            ) + &start_up_clause(a, s.num_runs.max(1))
+        }
         Err(e) => format!("heap n/a ({e})"),
     });
     parts.push(match &s.resources.storage {

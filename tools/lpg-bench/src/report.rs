@@ -702,8 +702,20 @@ pub fn thread_exits_note(exits: u64, cal_ns: u64) -> String {
 /// allocs[#]; shown, never subtracted.
 #[must_use]
 pub fn start_up_note(count: u64, bytes: u64) -> String {
-    format!("threadStartUp: {count} allocations, {bytes} B in allocs[#] and alloc[B]")
+    format!("{} in allocs[#] and alloc[B]", start_up_text(count, bytes))
 }
+
+/// The disclosure of std's start-up allocations of framework threads held
+/// in an allocation figure (rmp #333), shared by the report's notes, the
+/// attribution panel's heap line and `compare.txt` (rmp #337).
+#[must_use]
+pub fn start_up_text(count: u64, bytes: u64) -> String {
+    format!("threadStartUp: {count} allocations, {bytes} B")
+}
+
+/// The note of a row whose start-up allocations are not known (rmp #337,
+/// [`crate::probes::alloc::START_UP_UNRESOLVED`]).
+pub const START_UP_NA_NOTE: &str = "threadStartUp n/a";
 
 fn notes(
     s: Option<&TaskStats>,
@@ -745,10 +757,12 @@ fn notes(
         {
             n.push(thread_exits_note(f.thread_exits, f.thread_exit_cal_ns));
         }
-        if let Ok(a) = &s.resources.alloc
-            && a.start_up_count > 0
-        {
-            n.push(start_up_note(a.start_up_count, a.start_up_bytes));
+        if let Ok(a) = &s.resources.alloc {
+            match a.start_up() {
+                Ok((c, b)) if c > 0 => n.push(start_up_note(c, b)),
+                Ok(_) => {}
+                Err(_) => n.push(START_UP_NA_NOTE.to_owned()),
+            }
         }
     }
     if failed > 0 {
@@ -1061,7 +1075,9 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
          (exit_tail_ns in the results, rmp #318); threadStartUp: N allocations, B B = std's \
          allocations starting framework threads while measured code ran elsewhere, read by each \
          such thread at its first instruction (its own count, exact), counted in allocs[#] and \
-         alloc[B] (rmp #333); \
+         alloc[B] (rmp #333); threadStartUp n/a = a window edge fell between such a thread's \
+         spawn and its first instruction, so the row's start-up allocations, which are in \
+         allocs[#] and alloc[B] if the window holds them, are not known (rmp #337); \
          failed N = runs that failed, were refused or timed out\n",
     );
     // rmp #309: a profiled run's figures are the profiled process's.

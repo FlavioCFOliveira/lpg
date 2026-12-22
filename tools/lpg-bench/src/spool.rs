@@ -302,6 +302,9 @@ impl W {
     fn u8(&mut self, v: u8) {
         self.0.push(v);
     }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
     fn u64(&mut self, v: u64) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
@@ -360,6 +363,11 @@ impl R<'_> {
     }
     fn u8(&mut self) -> Result<u8, String> {
         Ok(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Result<u32, String> {
+        let mut a = [0u8; 4];
+        a.copy_from_slice(self.take(4)?);
+        Ok(u32::from_le_bytes(a))
     }
     fn arr8(&mut self) -> Result<[u8; 8], String> {
         let mut a = [0u8; 8];
@@ -599,6 +607,7 @@ fn enc_resources(w: &mut W, x: &Resources) {
             peak_unresolved_runs,
             start_up_count,
             start_up_bytes,
+            start_up_unresolved_runs,
         } = a;
         for v in [
             *count,
@@ -615,6 +624,7 @@ fn enc_resources(w: &mut W, x: &Resources) {
         ] {
             w.u64(v);
         }
+        w.u32(*start_up_unresolved_runs);
         w.bool(*peak_available);
         w.i64(*live_blocks);
     });
@@ -819,6 +829,7 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
             peak_unresolved_runs: r.u64()?,
             start_up_count: r.u64()?,
             start_up_bytes: r.u64()?,
+            start_up_unresolved_runs: r.u32()?,
             peak_available: r.bool()?,
             live_blocks: r.i64()?,
         })
@@ -1095,6 +1106,7 @@ mod tests {
                     peak_unresolved_runs: 1,
                     start_up_count: 10,
                     start_up_bytes: 11,
+                    start_up_unresolved_runs: 12,
                 }),
                 memory: Err("no /proc".to_owned()),
                 io: Ok(Io {

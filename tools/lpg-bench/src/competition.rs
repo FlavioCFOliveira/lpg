@@ -259,6 +259,10 @@ pub struct Sample {
     /// CPU, ns (rmp #304, [`crate::probes::FrameworkWork::clock_edges`]);
     /// 0 when its framework figure is unavailable.
     pub clock_edges: (u64, u64),
+    /// Of its allocation figures, std's start-up allocations of framework
+    /// threads, count and bytes (rmp #333, #337: `alloc.start_up_count`
+    /// and `start_up_bytes`), or why they are not known.
+    pub start_up: Measure<(u64, u64)>,
     /// Its metrics; an unavailable one carries the reason.
     pub metrics: BTreeMap<Metric, Measure<f64>>,
 }
@@ -283,6 +287,21 @@ fn unavailable(v: &Value, reasons: Option<&Value>) -> Option<String> {
 /// The value at `path` under `v` as a number; an object with an
 /// `unavailable` reason on the way gives that reason.
 fn number(v: &Value, path: &[&str], reasons: Option<&Value>) -> Measure<f64> {
+    field(v, path, reasons)?
+        .as_f64()
+        .ok_or_else(|| format!("{} is not a number", path.join(".")))
+}
+
+/// The value at `path` under `v` as an unsigned integer, as [`number`].
+fn whole(v: &Value, path: &[&str], reasons: Option<&Value>) -> Measure<u64> {
+    field(v, path, reasons)?
+        .as_u64()
+        .ok_or_else(|| format!("{} is not an unsigned integer", path.join(".")))
+}
+
+/// The value at `path` under `v`; an object with an `unavailable` reason
+/// on the way gives that reason.
+fn field<'v>(v: &'v Value, path: &[&str], reasons: Option<&Value>) -> Measure<&'v Value> {
     let mut cur = v;
     for (i, k) in path.iter().enumerate() {
         if let Some(r) = unavailable(cur, reasons) {
@@ -295,8 +314,7 @@ fn number(v: &Value, path: &[&str], reasons: Option<&Value>) -> Measure<f64> {
     if let Some(r) = unavailable(cur, reasons) {
         return Err(r);
     }
-    cur.as_f64()
-        .ok_or_else(|| format!("{} is not a number", path.join(".")))
+    Ok(cur)
 }
 
 /// The sum over the storage kinds of `fields`; a kind left out (all its
@@ -409,6 +427,8 @@ impl Sample {
                 };
                 (f("clock_edges"), f("clock_edge_cal_ns"))
             },
+            start_up: whole(r, &["alloc", "start_up_count"], reasons)
+                .and_then(|n| Ok((n, whole(r, &["alloc", "start_up_bytes"], reasons)?))),
             metrics,
         })
     }
@@ -478,6 +498,11 @@ impl Sample {
                 .framework
                 .as_ref()
                 .map_or((0, 0), |f| (f.clock_edges, f.clock_edge_cal_ns)),
+            start_up: r
+                .alloc
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(crate::probes::alloc::AllocDelta::start_up),
             metrics,
         }
     }
@@ -736,6 +761,9 @@ pub struct TaskValue {
     /// The window edges read with two clocks, and their calibrated CPU,
     /// ns, of the kept run with the most (rmp #304).
     pub clock_edges: (u64, u64),
+    /// The start-up allocations (count, bytes) of the kept run with the
+    /// most (rmp #333, #337), or why a kept run's are not known.
+    pub start_up: Measure<(u64, u64)>,
     /// The median of each metric over the kept runs; unavailable with the
     /// reason, also when no run was kept.
     pub values: BTreeMap<Metric, Measure<f64>>,
@@ -885,6 +913,7 @@ pub fn summarize(samples: &[Sample], p: &InProcess) -> ProcessSummary {
                 warm_skip_not_applied,
                 shared: kept.iter().any(|s| s.shared),
                 clock_edges: kept.iter().map(|s| s.clock_edges).max().unwrap_or((0, 0)),
+                start_up: most(kept.iter().map(|s| &s.start_up)),
                 values,
             },
         );
@@ -1427,6 +1456,31 @@ pub struct Row {
     /// ns, of the task's kept run with the most, baseline and candidate
     /// (rmp #304); 0 for a category.
     pub clock_edges: [(u64, u64); 2],
+    /// The start-up allocations (count, bytes) of the task's kept run with
+    /// the most, baseline and candidate (rmp #333, #337), or why a kept
+    /// run's are not known; 0 for a category.
+    pub start_up: [Measure<(u64, u64)>; 2],
+}
+
+/// The largest of `xs` (count, then bytes), or the first reason one is not
+/// known; (0, 0) for none.
+fn most<'a>(xs: impl Iterator<Item = &'a Measure<(u64, u64)>>) -> Measure<(u64, u64)> {
+    let mut m = (0, 0);
+    for x in xs {
+        m = m.max(x.clone()?);
+    }
+    Ok(m)
+}
+
+/// The start-up allocations of the kept run of task `key` with the most
+/// over `summaries` (rmp #333, #337).
+fn start_up_of(summaries: &[ProcessSummary], key: &str) -> Measure<(u64, u64)> {
+    most(
+        summaries
+            .iter()
+            .filter_map(|s| s.tasks.get(key))
+            .map(|t| &t.start_up),
+    )
 }
 
 /// The window edges read with two clocks, and their calibrated CPU, of
@@ -1542,6 +1596,11 @@ pub fn rows(baseline_c: &Competitor, candidate_c: &Competitor) -> Vec<Row> {
                 } else {
                     [edges_of(baseline, &key), edges_of(candidate, &key)]
                 },
+                start_up: if category {
+                    [Ok((0, 0)), Ok((0, 0))]
+                } else {
+                    [start_up_of(baseline, &key), start_up_of(candidate, &key)]
+                },
             });
         }
     }
@@ -1613,6 +1672,25 @@ impl Report {
                             c.name,
                             crate::report::clock_edges_note(n, cal),
                         ));
+                    }
+                }
+                // rmp #337: std's start-up of framework threads, in the
+                // allocation figures (rmp #333).
+                if matches!(r.metric, Metric::Allocations | Metric::HeapBytes) {
+                    let sides = [&r.baseline, &r.candidate];
+                    for ((c, side), su) in self.competitors.iter().zip(sides).zip(&r.start_up) {
+                        match (side, su) {
+                            (Ok(_), Ok((n, b))) if *n > 0 => notes.push(format!(
+                                "{}: {} in the kept run with the most, in the figure, not \
+                                 subtracted",
+                                c.name,
+                                crate::report::start_up_text(*n, *b),
+                            )),
+                            (Ok(_), Err(e)) => {
+                                notes.push(format!("{}: threadStartUp n/a ({e})", c.name));
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 let (pct, p, verdict) = match &r.comparison {
@@ -1876,6 +1954,10 @@ impl Report {
                     "comparison": r.comparison.as_ref().map(Comparison::json),
                     "shared": r.shared,
                     "clock_edges": r.clock_edges,
+                    "start_up": r.start_up.iter().map(|s| match s {
+                        Ok((n, b)) => json!({ "count": n, "bytes": b }),
+                        Err(e) => json!({ "unavailable": e }),
+                    }).collect::<Vec<_>>(),
                     "tmpfs_not_representative": tmpfs && r.metric.io(),
                 })
             })

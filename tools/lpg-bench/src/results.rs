@@ -157,9 +157,18 @@ impl<'a> Line<'a> {
             w.field("peak_resolution_bytes", &a.peak_resolution_bytes());
             w.field("peak_stripes", &a.peak_stripes);
             w.field("start_bytes", &a.start_bytes);
-            // rmp #333.
-            w.field("start_up_bytes", &a.start_up_bytes);
-            w.field("start_up_count", &a.start_up_count);
+            // rmp #333; rmp #337: not given when an edge fell between a
+            // framework thread's spawn and its first instruction.
+            match a.start_up() {
+                Ok((n, b)) => {
+                    w.field("start_up_bytes", &b);
+                    w.field("start_up_count", &n);
+                }
+                Err(e) => {
+                    w.reason("start_up_bytes", &e);
+                    w.reason("start_up_count", &e);
+                }
+            }
             w.close();
         });
         self.measure("cpu", &r.cpu, |w, c| {
@@ -523,6 +532,7 @@ pub fn reasons_json(run: &PerfRunData) -> Value {
     put("peak_resolution", alloc::PEAK_BELOW_RESOLUTION);
     put("peak_stripes", alloc::PEAK_STRIPES_UNKNOWN);
     put("alloc_off", alloc::NOT_COUNTED);
+    put("start_up", alloc::START_UP_UNRESOLVED);
     put("space", crate::probes::SPACE_NOT_MEASURED);
     put("shared", crate::probes::SHARED_OVERLAP);
     if let Err(e) = crate::probes::procfs::peak_per_interval() {

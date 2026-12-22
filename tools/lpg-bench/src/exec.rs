@@ -1695,6 +1695,9 @@ fn spawn_background<'scope, 'a: 'scope>(
     th.spawned += 1;
     let t = Arc::clone(&token);
     let spawn_at = mono_ns();
+    // rmp #337: the windows whose edges fall before its first instruction
+    // give no start-up figure.
+    alloc::announce_start_up();
     let h = scope.spawn(move || {
         // rmp #333: std's start-up allocations, when counted as measured.
         alloc::note_start_up();
@@ -2130,6 +2133,8 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
                 Spawn::Gated => CloneStart::Gated,
                 Spawn::Plain => CloneStart::Spawned(spawn_at),
             };
+            // rmp #337: see `spawn_background`.
+            alloc::announce_start_up();
             handles.push(scope.spawn(move || {
                 // rmp #333: std's start-up allocations, when counted as
                 // measured.
