@@ -92,7 +92,7 @@ pub(crate) mod stats;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::index::{SCHEMA, SchemaDef};
 use crate::storage::btree::node::put_varint;
@@ -157,6 +157,12 @@ pub(crate) const MAX_NAME: usize = crate::storage::btree::MAX_STAMPED_KEY - 9 - 
 /// token kind and the name; token entries are unstamped (TS-17 Tokens),
 /// so the 1 024-byte limit applies. The value is that of format version 1.
 const MAX_TOKEN_NAME: usize = 1014;
+/// Names of one commit of [`Engine::create_tokens`], at most.
+pub(crate) const TOKEN_BATCH: usize = 1024;
+/// Bytes of the names of one commit of [`Engine::create_tokens`], at most:
+/// the commit's pages stay in the pool until it is durable, so a small cap
+/// must hold them.
+const TOKEN_BATCH_BYTES: usize = 64 << 10;
 /// The longest owner principal, in bytes: it lies in the name entry's
 /// value, which `create` writes into one leaf.
 pub(crate) const MAX_OWNER: usize = 1024;
@@ -581,6 +587,36 @@ impl Tokens {
         let id = create()?;
         self.insert(kind, name, id);
         Ok(id)
+    }
+
+    /// Creates the missing names of `names` together, under the latch as
+    /// [`Tokens::get_or_create`] does: `create` gets them, each once and in
+    /// the order given, makes their entries durable and returns their
+    /// identifiers, then the maps take them. It is not called when none is
+    /// missing.
+    ///
+    /// # Errors
+    ///
+    /// Errors of `create`, with the maps unchanged.
+    pub(crate) fn create_missing(
+        &self,
+        names: &[(TokenKind, String)],
+        create: impl FnOnce(&[&(TokenKind, String)]) -> Result<Vec<u64>>,
+    ) -> Result<()> {
+        let _latch = self.latch.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut seen = HashSet::new();
+        let missing: Vec<&(TokenKind, String)> = names
+            .iter()
+            .filter(|n| self.get(n.0, &n.1).is_none() && seen.insert(*n))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let ids = create(&missing)?;
+        for ((kind, name), id) in missing.into_iter().zip(ids) {
+            self.insert(*kind, name, id);
+        }
+        Ok(())
     }
 
     /// Every token, sorted by identifier.
@@ -1272,6 +1308,70 @@ impl Engine {
                 .settle(grant, i64::try_from(token_bytes(name)).unwrap_or(i64::MAX));
         }
         Ok(id)
+    }
+
+    /// Creates the tokens of `names` that do not exist, in the order given,
+    /// at most [`TOKEN_BATCH`] names and [`TOKEN_BATCH_BYTES`] bytes of
+    /// names per inner commit instead of one commit per name (TS-17 Tokens;
+    /// rmp #400). A name too long for a token is left out:
+    /// [`Engine::token`] refuses it.
+    ///
+    /// # Errors
+    ///
+    /// Errors of [`Engine::commit`]; the tokens of the commits before it
+    /// stay.
+    pub(crate) fn create_tokens(&self, names: &[(TokenKind, String)]) -> Result<()> {
+        let core = self.core();
+        let mut rest = names;
+        while !rest.is_empty() {
+            let mut bytes = 0;
+            let n = rest
+                .iter()
+                .take(TOKEN_BATCH)
+                .take_while(|(_, name)| {
+                    bytes += name.len();
+                    bytes <= TOKEN_BATCH_BYTES
+                })
+                .count()
+                .max(1);
+            let (now, later) = rest.split_at(n);
+            rest = later;
+            let mut now = now.to_vec();
+            now.retain(|(_, name)| name.len() <= MAX_TOKEN_NAME);
+            // The tokens' charge, reserved before they are created (TS-08
+            // Caches).
+            let mut grant = None;
+            let mut charge = 0;
+            core.catalog.tokens.create_missing(&now, |missing| {
+                charge = missing.iter().map(|(_, name)| token_bytes(name)).sum();
+                grant = Some(core.pool.reserve(charge)?);
+                let tree = catalog_tree(&self.store())?;
+                let mut ids = Vec::with_capacity(missing.len());
+                let mut entries = Vec::with_capacity(2 * missing.len());
+                for (kind, name) in missing {
+                    let id = core.ids.token()?;
+                    ids.push(id);
+                    entries.extend(token_entries(*kind, name, id));
+                }
+                let batch: Vec<Write<'_>> = entries
+                    .iter()
+                    .map(|(k, v)| Write {
+                        tree,
+                        key: k,
+                        value: Some(v),
+                        stamp: 0,
+                    })
+                    .collect();
+                self.commit(&batch, core.ids.current())?;
+                Ok(ids)
+            })?;
+            if grant.is_some() {
+                core.catalog
+                    .charge
+                    .settle(grant, i64::try_from(charge).unwrap_or(i64::MAX));
+            }
+        }
+        Ok(())
     }
 
     /// The identifier of the token `(kind, name)`, if it exists.

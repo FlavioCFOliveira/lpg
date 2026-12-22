@@ -21,6 +21,7 @@ mod fast;
 mod formats;
 mod framework;
 mod import_spill;
+mod robust;
 mod workers;
 
 /// Every request is allowed.

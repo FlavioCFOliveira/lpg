@@ -35,7 +35,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use super::export::{Analysis, ContentsMap, Rows, Seen, each_edge, each_node};
-use super::files::{Outputs, Reader, Writer, io_error};
+use super::files::{ITEM, Outputs, Reader, RecordMemory, TEXT_COPIES, Writer, io_error};
 use super::model::{
     EdgeIn, Invalid, NodeIn, Pos, Sink, Source, annotated_value, give, lexical_error, typed_value,
 };
@@ -45,6 +45,7 @@ use crate::gqlstatus::codes;
 use crate::storage::Storage;
 use crate::storage::engine::Engine;
 use crate::storage::graph::Graph;
+use crate::storage::pool::Pool;
 use crate::sync::Arc;
 use crate::tx::Transaction;
 use crate::types::lexical::{Contents, NoContents, TypeName, annotated, float_text, lexical_with};
@@ -621,38 +622,37 @@ pub(crate) struct Input<'s> {
     nodes: Vec<InputFile>,
     edges: Vec<InputFile>,
     delimiter: u8,
-    array: char,
+    array: u8,
     ids: super::IdType,
-    /// The threads that convert records, and the engine whose cap holds
-    /// their batches ([`Input::parallel`]); one thread and none by default.
+    /// The threads that convert records.
     workers: usize,
-    engine: Option<Engine>,
+    /// The engine whose cap holds the records in flight.
+    engine: Engine,
 }
 
 impl<'s> Input<'s> {
-    pub(crate) fn new(storage: &'s dyn Storage, req: &ImportRequest) -> Input<'s> {
+    /// The input with its records converted on `workers` threads, the
+    /// batches in flight reserved from `engine`'s cap (rmp #216; [`par`]).
+    /// The records reach the sink in file order, as with one thread.
+    ///
+    /// [`par`]: super::par
+    pub(crate) fn new(
+        storage: &'s dyn Storage,
+        req: &ImportRequest,
+        workers: usize,
+        engine: &Engine,
+    ) -> Input<'s> {
         Input {
             storage,
             location: req.location.clone(),
             nodes: req.nodes.clone(),
             edges: req.edges.clone(),
             delimiter: req.delimiter,
-            array: char::from(req.array_delimiter),
+            array: req.array_delimiter,
             ids: req.id_type,
-            workers: 1,
-            engine: None,
+            workers: workers.max(1),
+            engine: Engine::handle(engine.core_arc()),
         }
-    }
-
-    /// The input with its records converted on `workers` threads, the
-    /// batches in flight reserved from `engine`'s cap (rmp #216; [`par`]).
-    /// The records reach the sink in file order, as with one thread.
-    ///
-    /// [`par`]: super::par
-    pub(crate) fn parallel(mut self, workers: usize, engine: &Engine) -> Input<'s> {
-        self.workers = workers.max(1);
-        self.engine = Some(Engine::handle(engine.core_arc()));
-        self
     }
 }
 
@@ -690,11 +690,7 @@ fn open_csv<R: std::io::Read>(
     r: R,
     delimiter: u8,
 ) -> Result<(::csv::Reader<R>, Vec<Field_>), Error> {
-    let mut rd = ::csv::ReaderBuilder::new()
-        .delimiter(delimiter)
-        .has_headers(false)
-        .flexible(true)
-        .from_reader(r);
+    let mut rd = csv_reader(r, delimiter);
     let mut rec = ::csv::ByteRecord::new();
     let more = rd.read_byte_record(&mut rec).map_err(csv_error)?;
     if !more {
@@ -852,22 +848,73 @@ impl Split {
     }
 }
 
+/// Memory charged per field of the header, which stays while the file is
+/// read: its parsed form, and its place in the reader's record.
+const HEADER_FIELD: u64 = 256;
+
 /// A chunk of a parallel read: whole records, and the line breaks of the
 /// file before them.
-struct Chunk {
+struct Chunk<'p> {
     bytes: Vec<u8>,
     lines_before: u64,
-    _held: Option<crate::storage::memory::Reservation>,
+    /// The memory of the chunk and its records past the allowance.
+    _held: RecordMemory<'p>,
+}
+
+/// The bytes that separate the items of a header's list columns: the array
+/// delimiter of an array or `:LABEL` column, and `,` of an `lpg:` column.
+#[derive(Debug, Clone, Copy, Default)]
+struct Separators {
+    array: Option<u8>,
+    lexical: bool,
+}
+
+impl Separators {
+    fn of(fields: &[Field_], array: u8) -> Separators {
+        let any = |p: fn(&Field) -> bool| fields.iter().any(|f| p(&f.0));
+        Separators {
+            array: any(|f| {
+                matches!(
+                    f,
+                    Field::Label
+                        | Field::Property {
+                            ty: ColType::Neo4j(_, true),
+                            ..
+                        }
+                )
+            })
+            .then_some(array),
+            lexical: any(|f| {
+                matches!(
+                    f,
+                    Field::Property {
+                        ty: ColType::Lpg(_) | ColType::Annotated,
+                        ..
+                    }
+                )
+            }),
+        }
+    }
+
+    /// The items `bytes` may hold.
+    fn count(self, bytes: &[u8]) -> u64 {
+        let n = |b: u8| bytes.iter().filter(|x| **x == b).count() as u64;
+        self.array.map_or(0, n) + if self.lexical { n(b',') } else { 0 }
+    }
 }
 
 /// Cuts the CSV text of `r` into chunks of whole records ([`Split`]):
 /// the header first, then chunks of at most [`BATCH_RECORDS`] records
 /// that end at the first record end at or after [`BATCH_BYTES`] bytes.
 /// A chunk never starts with a byte order mark, which a fresh reader
-/// would strip. A record longer than a chunk makes a chunk of its own, its
-/// excess reserved from `engine`'s cap.
-struct Chunks<R> {
+/// would strip. A record longer than a chunk makes a chunk of its own.
+/// The memory of a long record is charged as its text grows, then when its
+/// chunk is cut, before it is parsed ([`RecordMemory`]; rmp #387).
+struct Chunks<'p, R> {
     r: R,
+    pool: &'p Pool,
+    grow: RecordMemory<'p>,
+    separators: Separators,
     split: Split,
     buf: Vec<u8>,
     /// Bytes of `buf` already scanned, and the record ends among them:
@@ -883,10 +930,13 @@ struct Chunks<R> {
     header: bool,
 }
 
-impl<R: std::io::Read> Chunks<R> {
-    fn new(r: R, delimiter: u8) -> Chunks<R> {
+impl<'p, R: std::io::Read> Chunks<'p, R> {
+    fn new(r: R, delimiter: u8, pool: &'p Pool) -> Chunks<'p, R> {
         Chunks {
             r,
+            pool,
+            grow: RecordMemory::new(Some(pool)),
+            separators: Separators::default(),
             split: Split::new(delimiter),
             buf: Vec::new(),
             scanned: 0,
@@ -905,6 +955,8 @@ impl<R: std::io::Read> Chunks<R> {
             return Ok(false);
         }
         let at = self.buf.len();
+        // The buffer doubles as it grows.
+        self.grow.need(2 * (at + READ_BYTES) as u64)?;
         self.buf.resize(at + READ_BYTES, 0);
         let n = loop {
             match self.r.read(&mut self.buf[at..]) {
@@ -966,24 +1018,28 @@ impl<R: std::io::Read> Chunks<R> {
     }
 
     /// The next chunk; `None` at the end of the input.
-    fn next(&mut self, engine: &Engine) -> Result<Option<Chunk>, Error> {
+    ///
+    /// # Errors
+    ///
+    /// 51N72 when the cap cannot hold a long record; I/O errors.
+    fn next(&mut self) -> Result<Option<Chunk<'p>>, Error> {
         loop {
             self.scan();
             if let Some((at, records, lines)) = self.cut() {
                 let rest = self.buf.split_off(at);
-                let bytes = std::mem::replace(&mut self.buf, rest);
-                let held = if bytes.len() > BATCH_BYTES {
-                    // A record longer than a chunk: its excess is reserved
-                    // on its own, as a sort's merge asks past its quota.
-                    Some(
-                        engine
-                            .core()
-                            .pool
-                            .reserve(2 * (bytes.len() - BATCH_BYTES) as u64)?,
-                    )
-                } else {
-                    None
-                };
+                let mut bytes = std::mem::replace(&mut self.buf, rest);
+                if at > 2 * BATCH_BYTES {
+                    // A long record's buffer has doubled as it grew.
+                    bytes.shrink_to_fit();
+                }
+                // What the window of a parallel read does not hold: the
+                // copies of a record longer than a chunk, and list items.
+                let mut held =
+                    std::mem::replace(&mut self.grow, RecordMemory::new(Some(self.pool)));
+                held.need(
+                    TEXT_COPIES * bytes.len().saturating_sub(BATCH_BYTES) as u64
+                        + ITEM * self.separators.count(&bytes),
+                )?;
                 let chunk = Chunk {
                     bytes,
                     lines_before: self.lines_before,
@@ -1012,7 +1068,7 @@ impl<R: std::io::Read> Chunks<R> {
 /// The records of `chunk` read by a fresh reader, each with its line in
 /// the file, through `f`.
 fn chunk_records(
-    chunk: &Chunk,
+    chunk: &Chunk<'_>,
     delimiter: u8,
     rec: &mut ::csv::ByteRecord,
     mut f: impl FnMut(&::csv::ByteRecord, u64),
@@ -1057,22 +1113,24 @@ fn read_serial<T>(
 /// nor tokenizes; each chunk is read by a fresh CSV reader, whose records
 /// and line numbers are those a reader of the whole file gives
 /// ([`Split`]), and its records are dropped on the workers after `f` has
-/// seen them. The header is checked by `check` before the first record,
+/// seen them. With one worker, or a cap that holds no window of chunks,
+/// the calling thread does all of it, one chunk at a time. The header is
+/// checked by `check` before the first record,
 /// as the serial reader checks it. Each record in flight is charged twice
 /// its raw bytes (the text and the strings copied from it), `per_record`
 /// bytes for the names and labels its conversion copies, and the
 /// overheads above; at most [`window_memory`] is held, reserved when the
-/// read starts.
+/// read starts. `array` is the array delimiter.
 ///
 /// # Errors
 ///
-/// As [`read_file`]; 51N72 when the cap cannot hold one record longer
-/// than a chunk.
+/// As [`read_file`]; 51N72 when the cap cannot hold the header or one
+/// record longer than a chunk.
 #[allow(clippy::too_many_arguments)]
 fn read_parallel<T: Send>(
     r: impl std::io::Read + Send,
     name: &Arc<str>,
-    delimiter: u8,
+    (delimiter, array): (u8, u8),
     workers: usize,
     engine: &Engine,
     check: fn(&[Field_]) -> Result<(), Error>,
@@ -1085,11 +1143,22 @@ fn read_parallel<T: Send>(
         // none of the quote and the line breaks.
         return read_serial(r, name, delimiter, check, &convert, f);
     }
-    let mut chunks = Chunks::new(r, delimiter);
+    let pool = &engine.core().pool;
+    let mut chunks = Chunks::new(r, delimiter, pool);
     // The first chunk holds the header, and more records only when the
     // bytes after the header start with a byte order mark.
-    let head = chunks.next(engine)?;
-    let (mut hd, fields) = open_csv(head.as_ref().map_or(&[][..], |c| &c.bytes[..]), delimiter)?;
+    let head = chunks.next()?;
+    let text = head.as_ref().map_or(&[][..], |c| &c.bytes[..]);
+    // The header stays while the file is read, and a record copies the
+    // names in it.
+    let commas = text.iter().filter(|b| **b == delimiter).count() as u64;
+    let header = TEXT_COPIES * text.len() as u64 + HEADER_FIELD * commas;
+    let mut kept = RecordMemory::new(Some(pool));
+    kept.need(header)?;
+    let (mut hd, fields) = open_csv(text, delimiter)?;
+    let extra = per_record(&fields) + RECORD_OVERHEAD + FIELD_OVERHEAD * fields.len() as u64;
+    kept.need(header + extra)?;
+    chunks.separators = Separators::of(&fields, array);
     let width = fields.len();
     let mut checked = false;
     let mut rec = ::csv::ByteRecord::new();
@@ -1105,23 +1174,23 @@ fn read_parallel<T: Send>(
                 *checked = true;
             }
             let line = lines_before + rec.position().map_or(0, ::csv::Position::line);
-            give(
-                f,
-                record_values(&rec, width, name, line)
-                    .and_then(|values| convert(&fields, line, values)),
-            )?;
+            let values = record_values(&rec, width, name, line);
+            if rec.as_slice().len() > 2 * BATCH_BYTES {
+                // A long record's fields are not held beside its values.
+                rec = ::csv::ByteRecord::new();
+            }
+            give(f, values.and_then(|v| convert(&fields, line, v)))?;
         }
         Ok(())
     };
     serial(&mut hd, 0, &mut checked, f)?;
-    let extra = per_record(&fields) + RECORD_OVERHEAD + FIELD_OVERHEAD * fields.len() as u64;
     let chunk_charge = 2 * BATCH_BYTES as u64 + extra * BATCH_RECORDS as u64;
     // In flight: the window of chunks, one waiting to be taken and one the
     // splitter is cutting.
     let window = (window_memory(engine) / chunk_charge)
         .saturating_sub(2)
         .min(2 * workers as u64) as usize;
-    let held = if window >= 2 {
+    let held = if workers > 1 && window >= 2 {
         engine
             .core()
             .pool
@@ -1131,9 +1200,9 @@ fn read_parallel<T: Send>(
         None
     };
     let Some(_held) = held else {
-        // The cap holds no window of chunks: the chunks are read on this
-        // thread, one at a time.
-        while let Some(c) = chunks.next(engine)? {
+        // One worker, or a cap that holds no window of chunks: the chunks
+        // are read on this thread, one at a time.
+        while let Some(c) = chunks.next()? {
             serial(
                 &mut csv_reader(&c.bytes[..], delimiter),
                 c.lines_before,
@@ -1146,10 +1215,10 @@ fn read_parallel<T: Send>(
     drop(serial);
     let fields = &fields;
     std::thread::scope(|s| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Chunk, Error>>(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Chunk<'_>, Error>>(1);
         let cutter = s.spawn(move || {
             loop {
-                match chunks.next(engine) {
+                match chunks.next() {
                     Ok(Some(c)) => {
                         if tx.send(Ok(c)).is_err() {
                             return;
@@ -1167,7 +1236,7 @@ fn read_parallel<T: Send>(
             workers,
             window,
             || rx.recv().ok().transpose(),
-            |c: Chunk| {
+            |c: Chunk<'_>| {
                 let mut rec = ::csv::ByteRecord::new();
                 let mut items: Vec<Result<T, Option<Invalid>>> = Vec::new();
                 chunk_records(&c, delimiter, &mut rec, |rec, line| {
@@ -1206,11 +1275,16 @@ fn read_parallel<T: Send>(
 /// A CSV reader of `r` with `delimiter`, every record a record (the
 /// header is read as one).
 fn csv_reader<R: std::io::Read>(r: R, delimiter: u8) -> ::csv::Reader<R> {
-    ::csv::ReaderBuilder::new()
+    let mut rd = ::csv::ReaderBuilder::new()
         .delimiter(delimiter)
-        .has_headers(false)
         .flexible(true)
-        .from_reader(r)
+        .from_reader(r);
+    // With headers of its own, the reader gives the first record as any
+    // other. Without them it keeps two copies of that record, each with
+    // the spare capacity of its buffer, until the reader ends (csv 1.4.0
+    // `Reader::read_byte_record`, `set_headers_impl`; rmp #387).
+    rd.set_byte_headers(::csv::ByteRecord::new());
+    rd
 }
 
 /// The callback of [`read_file`]: the header, a record's line, and its
@@ -1425,29 +1499,18 @@ impl Source for Input<'_> {
             let name: Arc<str> = Arc::from(file.name.as_str());
             let r = self.open(&file.name)?;
             let adelim = Opts {
-                array: self.array,
+                array: char::from(self.array),
                 ids: self.ids,
             };
-            if let Some(engine) = self.engine.as_ref().filter(|_| self.workers > 1) {
-                read_parallel(
-                    r,
-                    &name,
-                    self.delimiter,
-                    self.workers,
-                    engine,
-                    |fields| check_header(fields, false),
-                    |fields| copied_names(fields, file),
-                    |fields, line, values| node_record(file, &name, fields, line, &values, adelim),
-                    f,
-                )?;
-                continue;
-            }
-            read_serial(
+            read_parallel(
                 r,
                 &name,
-                self.delimiter,
+                (self.delimiter, self.array),
+                self.workers,
+                &self.engine,
                 |fields| check_header(fields, false),
-                &|fields, line, values| node_record(file, &name, fields, line, &values, adelim),
+                |fields| copied_names(fields, file),
+                |fields, line, values| node_record(file, &name, fields, line, &values, adelim),
                 f,
             )?;
         }
@@ -1460,29 +1523,18 @@ impl Source for Input<'_> {
             let name: Arc<str> = Arc::from(file.name.as_str());
             let r = self.open(&file.name)?;
             let adelim = Opts {
-                array: self.array,
+                array: char::from(self.array),
                 ids: self.ids,
             };
-            if let Some(engine) = self.engine.as_ref().filter(|_| self.workers > 1) {
-                read_parallel(
-                    r,
-                    &name,
-                    self.delimiter,
-                    self.workers,
-                    engine,
-                    |fields| check_header(fields, true),
-                    |fields| copied_names(fields, file),
-                    |fields, line, values| edge_record(file, &name, fields, line, &values, adelim),
-                    f,
-                )?;
-                continue;
-            }
-            read_serial(
+            read_parallel(
                 r,
                 &name,
-                self.delimiter,
+                (self.delimiter, self.array),
+                self.workers,
+                &self.engine,
                 |fields| check_header(fields, true),
-                &|fields, line, values| edge_record(file, &name, fields, line, &values, adelim),
+                |fields| copied_names(fields, file),
+                |fields, line, values| edge_record(file, &name, fields, line, &values, adelim),
                 f,
             )?;
         }
@@ -1573,7 +1625,7 @@ pub(crate) fn read_parallel_for_tests(
     read_parallel(
         data,
         &name,
-        b',',
+        (b',', b';'),
         workers,
         engine,
         |_| Ok(()),

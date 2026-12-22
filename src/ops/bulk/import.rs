@@ -21,11 +21,11 @@
 //! uniqueness against the committed data and within the input), so that
 //! a skipped record never reaches the commit's own checks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::dump::{self, Scope};
 use super::model::{
-    Constraints, DUPLICATE_ID, ENTRY_OVERHEAD, Invalid, Report, SKIPPED_ENDPOINT, Tokens,
+    Ahead, Constraints, DUPLICATE_ID, ENTRY_OVERHEAD, Invalid, Report, SKIPPED_ENDPOINT, Tokens,
     UNKNOWN_ENDPOINT, resolve,
 };
 use super::{
@@ -155,7 +155,9 @@ fn run_with(
     };
     let (graph, path, owner) = graph_at(engine, path)?;
     auth(&data_requests(&path, &owner))?;
+    let pool = &engine.core().pool;
     let mut go = |source: &mut dyn Source| -> Result<ImportSummary, Error> {
+        let source = &mut Ahead::new(engine, source);
         let (nodes, edges) = match req.mode {
             ImportMode::Transactional => {
                 let mut tx = engine.begin(Isolation::Serializable)?;
@@ -203,6 +205,7 @@ fn run_with(
                 &*storage,
                 &req.location,
                 file,
+                pool,
             ))
         }
         Format::GraphMl => {
@@ -211,15 +214,15 @@ fn run_with(
                 &*storage,
                 &req.location,
                 file,
+                pool,
             ))
         }
         Format::Csv => {
-            let input = super::csv::Input::new(&*storage, req);
-            go(&mut if req.mode == ImportMode::FastLoad {
-                input.parallel(req.workers.get(), engine)
-            } else {
-                input
-            })
+            let workers = match req.mode {
+                ImportMode::Transactional => 1,
+                ImportMode::FastLoad => req.workers.get(),
+            };
+            go(&mut super::csv::Input::new(&*storage, req, workers, engine))
         }
     }
 }
@@ -690,7 +693,8 @@ fn default_object(path: &str) -> Option<u64> {
 
 /// Imports a database-scope dump (TS-26 item D, rmp #55 DECISION 402 and
 /// 413): the target catalog must hold only `/public` and an empty
-/// `/public/lpg`; one transaction creates the dump's other objects
+/// `/public/lpg`; the dump's catalog is checked whole before anything is
+/// created ([`dump::Dump::check_catalog`]); one transaction creates the dump's other objects
 /// (directories, schemas, graph types, then graphs, owned by `principal`)
 /// and every index and constraint definition, ONLINE with empty trees;
 /// then each graph is fast-loaded, which builds those indexes and checks
@@ -705,6 +709,7 @@ fn database(
     workers: usize,
 ) -> Result<ImportSummary, Error> {
     let core = engine.core();
+    d.check_catalog()?;
     let not_empty = || {
         Error::new(
             codes::C51N41,
@@ -742,6 +747,17 @@ fn database(
     for o in &objects {
         let p = dump_path(&objects, o.id)
             .ok_or_else(|| super::invalid_input("a native dump object without a parent"))?;
+        // These two are the target's own, whatever the dump says of them.
+        let fits = match default_object(&p) {
+            Some(DEFAULT_SCHEMA_ID) => o.kind == Kind::Schema,
+            Some(_) => o.kind == Kind::Graph,
+            None => true,
+        };
+        if !fits {
+            return Err(super::invalid_input(
+                "a native dump whose /public is not a schema or /public/lpg not a graph",
+            ));
+        }
         paths.insert(o.id, p);
     }
     // TS-26 Authorisation: the create action of each object created, on
@@ -866,6 +882,20 @@ fn database(
                 tx.drop_schema(graph, def.id)?;
             }
         }
+        // The definitions' tokens, created together (rmp #400).
+        let used: HashSet<u64> = d
+            .definitions
+            .iter()
+            .flat_map(|s| s.props.iter().copied().chain([s.token]))
+            .collect();
+        let names: Vec<(TokenKind, String)> = d
+            .catalog
+            .tokens
+            .iter()
+            .filter(|(id, _, _)| used.contains(id))
+            .map(|(_, kind, name)| (*kind, name.clone()))
+            .collect();
+        engine.create_tokens(&names)?;
         let mut def_ids: HashMap<u64, u64> = HashMap::new();
         for s in &d.definitions {
             def_ids.insert(s.id, core.ids.catalog()?);
@@ -928,7 +958,9 @@ fn database(
         if let Some(s) = engine.status() {
             s.resume();
         }
-        let (n, e) = super::fast::load(engine, ids[&o.id], &mut d.graph(o.id), report, workers)?;
+        let mut records = d.graph(o.id);
+        let source = &mut Ahead::new(engine, &mut records);
+        let (n, e) = super::fast::load(engine, ids[&o.id], source, report, workers)?;
         summary.nodes += n;
         summary.edges += e;
     }

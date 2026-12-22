@@ -68,6 +68,11 @@
 //! The file is read twice, nodes first, then edges: GraphML allows an edge
 //! before its nodes, and NetworkX reads every node before any edge
 //! (`readwrite/graphml.py:902-960`).
+//!
+//! **Bounds.** The memory of the element being read and of the key table
+//! is charged to the cap ([`Metered`]; rmp #387), and the data elements
+//! that `<default>`s stand for are bounded by the text read
+//! ([`MAX_EXPANSION`]; rmp #399).
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, Write};
@@ -78,12 +83,15 @@ use quick_xml::name::ResolveResult;
 
 use super::ExportSummary;
 use super::export::{Analysis, ContentsMap, EdgeOut, NodeOut, Rows, Seen};
-use super::files::{Reader, Writer, io_error};
-use super::model::{EdgeIn, Invalid, NodeIn, Pos, Sink, Source, give, lexical_error};
+use super::files::{BUFFER, ITEM, Metered, Reader, SMALL_TEXT, TEXT_COPIES, Writer, io_error};
+use super::model::{
+    EdgeIn, Invalid, NodeIn, Pos, Sink, Source, give, lexical_error, nested_memory,
+};
 use crate::error::Error;
 use crate::storage::Storage;
 use crate::storage::btree::node::put_varint;
 use crate::storage::engine::Engine;
+use crate::storage::pool::Pool;
 use crate::sync::Arc;
 use crate::types::Value;
 use crate::types::lexical::{TypeName, float_text, lexical, parse};
@@ -507,6 +515,26 @@ struct Element {
     data: Vec<(String, Option<String>, String)>,
 }
 
+/// Bytes charged per `<data>` of an element besides its text: its key
+/// identifier, type attribute and text, and the property made from it, in
+/// vectors that double as they grow. A fixed estimate above what
+/// `tests::robust` measures.
+const DATA_MEMORY: u64 = 512;
+
+/// The most a document may expand: the text read plus the `<data>`
+/// elements that defaults stand for, over the text read. GraphML gives a
+/// default to every element without that data, so a small document can ask
+/// for a database thousands of times its size (rmp #399). The two bounds
+/// are expat's defaults against the same attack through entities,
+/// `(direct + indirect) / direct` at most 100 once the sum reaches 8 MiB
+/// (libexpat, MIT, `expat/lib/internal.h`,
+/// `EXPAT_BILLION_LAUGHS_ATTACK_PROTECTION_*_DEFAULT`; the reference
+/// manual, `XML_SetBillionLaughsAttackProtectionMaximumAmplification`).
+const MAX_EXPANSION: u64 = 100;
+
+/// The expanded size from which [`MAX_EXPANSION`] applies.
+const EXPANSION_THRESHOLD: u64 = 8 << 20;
+
 /// What the parser is inside.
 enum Inside {
     Nothing,
@@ -552,18 +580,44 @@ type ElementFn<'a> = dyn FnMut(&HashMap<String, Key>, Element) -> Result<(), Err
 /// An element's labels, edge type and properties.
 type Decoded = (Vec<String>, Option<String>, Vec<(String, Value)>);
 
-fn parse_document(r: impl BufRead, on: &mut ElementFn<'_>) -> Result<(), Error> {
-    let mut reader = quick_xml::NsReader::from_reader(r);
+/// The bytes of the `<data>` elements that the defaults of `keys` stand for
+/// in `el`: `<data key="` identifier `">` text `</data>` for each key with
+/// a default whose data `el` lacks.
+fn defaulted(keys: &HashMap<String, Key>, el: &Element) -> u64 {
+    keys.iter()
+        .filter(|(id, _)| !el.data.iter().any(|(key, _, _)| key == *id))
+        .filter_map(|(id, k)| Some(id.len() + k.default.as_ref()?.len() + 20))
+        .sum::<usize>() as u64
+}
+
+fn parse_document(
+    r: impl BufRead,
+    pool: Option<&Pool>,
+    on: &mut ElementFn<'_>,
+) -> Result<(), Error> {
+    let mut reader = quick_xml::NsReader::from_reader(Metered::new(r, pool));
     reader.config_mut().expand_empty_elements = true;
     let mut buf = Vec::new();
     let mut keys: HashMap<String, Key> = HashMap::new();
     let mut inside = Inside::Nothing;
     let mut ordinal = 0u64;
+    // The bytes of each open start tag, which the reader keeps until the
+    // element ends: its name and its namespaces. The reader refuses more
+    // than 65 535 open elements.
+    let mut open: Vec<u64> = Vec::new();
+    // Memory of the element being read besides its text.
+    let mut parts = 0u64;
+    // Memory and text of the defaults an element may take, and the text
+    // they have stood for.
+    let mut defaults = 0u64;
+    let mut expanded = 0u64;
     loop {
         let (ns, ev) = reader
             .read_resolved_event_into(&mut buf)
             .map_err(xml_error)?;
         let in_graphml = graphml(&ns);
+        // It borrows the reader.
+        drop(ns);
         match ev {
             Event::Eof => {
                 return match inside {
@@ -572,6 +626,17 @@ fn parse_document(r: impl BufRead, on: &mut ElementFn<'_>) -> Result<(), Error> 
                 };
             }
             Event::Start(e) => {
+                let m = reader.get_mut();
+                if e.len() > SMALL_TEXT {
+                    // An attribute's entry in the table below.
+                    let attrs = e.bytes().filter(|b| *b == b'=').count() as u64;
+                    m.mem.need(TEXT_COPIES * m.record + ITEM * attrs)?;
+                }
+                // Three times: the reader's buffer of names doubles, and the
+                // old one lives until the new one is filled.
+                let tag = 3 * e.len() as u64;
+                open.push(tag);
+                m.mem.keep(tag);
                 let local = e.local_name();
                 let local = local.as_ref();
                 let mut attrs: HashMap<(bool, String), String> = HashMap::new();
@@ -646,9 +711,21 @@ fn parse_document(r: impl BufRead, on: &mut ElementFn<'_>) -> Result<(), Error> 
                 append(&mut inside, &s);
             }
             Event::End(e) => {
+                let m = reader.get_mut();
+                m.mem.release(open.pop().unwrap_or(0));
                 let local = e.local_name();
                 inside = match (inside, local.as_ref()) {
                     (Inside::Key(id, k), "key") => {
+                        // The key stays, and each element may copy its name
+                        // and default.
+                        let kept = TEXT_COPIES * m.record + DATA_MEMORY;
+                        m.mem.need(kept)?;
+                        m.mem.keep(kept);
+                        if let Some(d) = &k.default {
+                            defaults += DATA_MEMORY
+                                + TEXT_COPIES * (k.name.len() + d.len()) as u64
+                                + k.lpg.as_deref().map_or(0, |t| nested_memory(t, d));
+                        }
                         keys.insert(id, k);
                         Inside::Nothing
                     }
@@ -657,10 +734,25 @@ fn parse_document(r: impl BufRead, on: &mut ElementFn<'_>) -> Result<(), Error> 
                         Inside::Key(id, k)
                     }
                     (Inside::Element(el), "node" | "edge") => {
+                        m.mem.need(TEXT_COPIES * m.record + parts + defaults)?;
+                        parts = 0;
+                        if defaults > 0 {
+                            expanded += defaulted(&keys, &el);
+                            let all = m.total + expanded;
+                            if all >= EXPANSION_THRESHOLD && all / MAX_EXPANSION > m.total {
+                                return Err(super::invalid_input(
+                                    "GraphML defaults that expand the document more than 100 times",
+                                ));
+                            }
+                        }
                         on(&keys, el)?;
                         Inside::Nothing
                     }
                     (Inside::Data(mut el, key, lpg, text), "data") => {
+                        let ty = lpg
+                            .as_deref()
+                            .or_else(|| keys.get(&key).and_then(|k| k.lpg.as_deref()));
+                        parts += DATA_MEMORY + ty.map_or(0, |t| nested_memory(t, &text));
                         el.data.push((key, lpg, text));
                         Inside::Element(el)
                     }
@@ -670,6 +762,12 @@ fn parse_document(r: impl BufRead, on: &mut ElementFn<'_>) -> Result<(), Error> 
             _ => {}
         }
         buf.clear();
+        if buf.capacity() > 2 * BUFFER {
+            buf = Vec::new();
+        }
+        if matches!(inside, Inside::Nothing) {
+            reader.get_mut().end();
+        }
     }
 }
 
@@ -829,12 +927,19 @@ pub(crate) struct Input<'s> {
     storage: &'s dyn Storage,
     location: PathBuf,
     name: Arc<str>,
+    pool: &'s Pool,
 }
 
 impl<'s> Input<'s> {
-    pub(crate) fn new(storage: &'s dyn Storage, location: &Path, name: &str) -> Input<'s> {
+    pub(crate) fn new(
+        storage: &'s dyn Storage,
+        location: &Path,
+        name: &str,
+        pool: &'s Pool,
+    ) -> Input<'s> {
         Input {
             storage,
+            pool,
             location: location.to_path_buf(),
             name: Arc::from(name),
         }
@@ -845,7 +950,7 @@ impl Source for Input<'_> {
     fn nodes(&mut self, f: &mut Sink<'_, NodeIn>) -> Result<(), Error> {
         let r = Reader::open(self.storage, &self.location, &self.name)?;
         let name = self.name.clone();
-        parse_document(r, &mut |keys, el| {
+        parse_document(r, Some(self.pool), &mut |keys, el| {
             if el.edge {
                 Ok(())
             } else {
@@ -857,7 +962,7 @@ impl Source for Input<'_> {
     fn edges(&mut self, f: &mut Sink<'_, EdgeIn>) -> Result<(), Error> {
         let r = Reader::open(self.storage, &self.location, &self.name)?;
         let name = self.name.clone();
-        parse_document(r, &mut |keys, el| {
+        parse_document(r, Some(self.pool), &mut |keys, el| {
             if el.edge {
                 give(f, edge_record(&name, keys, &el))
             } else {
@@ -873,7 +978,7 @@ impl Source for Input<'_> {
 pub(crate) fn read_all(data: &[u8]) -> u64 {
     let name: Arc<str> = Arc::from("fuzz");
     let mut n = 0u64;
-    let _ = parse_document(data, &mut |keys, el| {
+    let _ = parse_document(data, None, &mut |keys, el| {
         let ok = if el.edge {
             edge_record(&name, keys, &el).is_ok()
         } else {
