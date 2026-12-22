@@ -354,6 +354,114 @@ fn large_rows_of_a_procedure_end_their_batch() {
     }
 }
 
+/// What [`Reserving`] reserves.
+const RESERVED: u64 = 8 << 20;
+
+/// Reserves [`RESERVED`] bytes for the 3 000 rows it makes at once; the row
+/// `fails` is an error.
+struct Reserving {
+    fails: Option<i64>,
+}
+
+impl ReadProcedure for Reserving {
+    fn call(&self, cx: &mut ReadContext<'_>, _: &[Value]) -> Result<Rows, Error> {
+        cx.reserve(RESERVED)?;
+        let rows: Vec<Result<Vec<Value>, Error>> = (0..3_000)
+            .map(|i| {
+                if Some(i) == self.fails {
+                    Err(Error::new(codes::C22N11, "refused by the test"))
+                } else {
+                    Ok(vec![Value::Int(i)])
+                }
+            })
+            .collect();
+        Ok(Box::new(rows.into_iter()))
+    }
+}
+
+/// rmp #415: what a routine reserves stays charged until the rows of its
+/// call end, over all their batches. It was released when the second batch
+/// was asked for, while the routine still held the rows. The end of the
+/// rows, an error, and dropping the cursor, also after a `LIMIT`, release
+/// it, and the calls of several input rows do not add up.
+#[test]
+fn what_a_routine_reserves_is_charged_until_its_rows_end() {
+    let (_d, e) = chain(0);
+    let mut session = session();
+    let procs = Procs::builtins();
+    for (name, fails) in [("test.all", None), ("test.fails", Some(2_500))] {
+        procs
+            .registry
+            .write()
+            .unwrap()
+            .register(Routine {
+                sig: Signature::new(name, vec![], &["i"]),
+                body: Body::Read(Arc::new(Reserving { fails })),
+            })
+            .unwrap();
+    }
+    session.procs = procs;
+    let params = Params::new();
+
+    // Every batch but the last leaves rows in the routine's hands.
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let mut c = run("CALL test.all()", &mut tx, &session, &params).unwrap();
+    let (mut n, mut batches) = (0, 0);
+    while let Some(b) = c.next_batch(&mut tx).unwrap() {
+        n += b.len();
+        batches += 1;
+        let held = tx.memory_held();
+        assert_eq!(held >= RESERVED, n < 3_000, "{held} B after {n} rows");
+    }
+    assert_eq!(n, 3_000);
+    assert!(batches >= 3, "{batches} batches");
+    drop(c);
+
+    // A LIMIT leaves the routine's rows unread: they go with the cursor.
+    let text = "CALL test.all() YIELD i RETURN i LIMIT 1500";
+    let mut c = run(text, &mut tx, &session, &params).unwrap();
+    let mut n = 0;
+    while let Some(b) = c.next_batch(&mut tx).unwrap() {
+        n += b.len();
+        assert!(tx.memory_held() >= RESERVED, "after {n} rows");
+    }
+    assert_eq!(n, 1_500);
+    drop(c);
+    assert!(tx.memory_held() < RESERVED, "after the LIMIT");
+
+    // A cursor dropped after its first batch.
+    let mut c = run("CALL test.all()", &mut tx, &session, &params).unwrap();
+    assert!(c.next_batch(&mut tx).unwrap().is_some());
+    assert!(tx.memory_held() >= RESERVED);
+    drop(c);
+    assert!(tx.memory_held() < RESERVED, "after the drop");
+
+    // One call at a time is charged.
+    let text = "FOR x IN [1, 2, 3, 4] CALL test.all() YIELD i RETURN i";
+    let mut c = run(text, &mut tx, &session, &params).unwrap();
+    let mut n = 0;
+    while let Some(b) = c.next_batch(&mut tx).unwrap() {
+        n += b.len();
+        let held = tx.memory_held();
+        assert!(held < 2 * RESERVED, "{held} B after {n} rows");
+    }
+    assert_eq!(n, 12_000);
+    assert!(c.peak_memory() < 2 * RESERVED, "{} B", c.peak_memory());
+    drop(c);
+
+    // An error releases it before the cursor is dropped.
+    let mut c = run("CALL test.fails()", &mut tx, &session, &params).unwrap();
+    let err = loop {
+        match c.next_batch(&mut tx) {
+            Ok(Some(_)) => assert!(tx.memory_held() >= RESERVED),
+            Ok(None) => panic!("the error was lost"),
+            Err(err) => break err,
+        }
+    };
+    assert_eq!(err.code(), "22N11", "{err}");
+    assert!(tx.memory_held() < RESERVED, "after the error");
+}
+
 /// rmp #382: the operand of `NULLIF` and of a simple `CASE` is bound once.
 /// It was copied at each level: 35 levels made 2^35 expressions.
 #[test]

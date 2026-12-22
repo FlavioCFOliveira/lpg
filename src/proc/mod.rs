@@ -15,8 +15,8 @@
 //!   through nested GQL, the cancellation status and the memory tracker.
 //!   The rows it returns are pulled one batch at a time, a batch of large
 //!   values ending early, and charged to the memory cap while a batch
-//!   shares them; memory the routine allocates
-//!   on its own is not (FR-LIM-006).
+//!   shares them; memory the routine allocates on its own is not, unless it
+//!   reserves it ([`ReadContext::reserve`]; FR-LIM-006).
 //! * **Read-only** is enforced three ways (TS-24): [`ReadContext`] has no
 //!   write method; the binder rejects a read-write routine in a query,
 //!   where only reads are allowed (42N02); and nested GQL run through a
@@ -189,8 +189,15 @@ impl ReadContext<'_> {
     }
 
     /// Charges `bytes` of the routine's own memory to the memory cap until
-    /// the current batch of its rows is returned. Memory a routine does
-    /// not charge is not counted (FR-LIM-006).
+    /// the rows of this call end: once their iterator has returned its last
+    /// row or an error, or is dropped. Memory a routine does not charge is
+    /// not counted (FR-LIM-006).
+    ///
+    /// The charges of one call add up, and none can be given back earlier: a
+    /// routine reserves what it keeps for its rows, not each temporary
+    /// buffer. The iterator cannot reserve, since the context ends with the
+    /// call. The values of the rows it returns are charged apart, and need
+    /// no reservation if the iterator makes them as it goes.
     ///
     /// # Errors
     ///

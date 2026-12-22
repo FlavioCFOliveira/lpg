@@ -576,8 +576,8 @@ struct Hog;
 
 impl ReadProcedure for Hog {
     fn call(&self, cx: &mut ReadContext<'_>, _: &[Value]) -> Result<Rows, Error> {
-        // What a routine charges itself is counted (until its batch is
-        // returned); its own 64 MiB below are not.
+        // What a routine charges itself is counted (until its rows end);
+        // its own 64 MiB below are not.
         cx.reserve(4096)?;
         let mut v = vec![0u8; 64 << 20];
         for i in (0..v.len()).step_by(4096) {
