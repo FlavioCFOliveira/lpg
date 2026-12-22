@@ -136,14 +136,18 @@ pub trait Storage: Send + Sync {
 
     /// Creates a new, empty file for reading and writing.
     ///
+    /// The file may hold any data of the database, so an implementation
+    /// should let only the owner of the process read it: [`FsStorage`]
+    /// creates it with mode `0600` whatever the umask.
+    ///
     /// The new name is durable only after [`Storage::sync_dir`] on its
     /// directory.
     ///
     /// # Errors
     ///
     /// Fails with [`io::ErrorKind::AlreadyExists`] if the file exists, with
-    /// [`io::ErrorKind::StorageFull`] if no space is left, or with any other
-    /// I/O error.
+    /// [`io::ErrorKind::StorageFull`] or [`io::ErrorKind::QuotaExceeded`] if
+    /// no space is left, or with any other I/O error.
     fn create(&self, path: &Path) -> io::Result<Box<dyn StorageFile>>;
 
     /// Removes a file. The removal is durable only after
@@ -212,7 +216,8 @@ pub trait Storage: Send + Sync {
 
     /// Creates the directory `path`. Its only use is the database's `tmp/`
     /// folder of spill files (TS-05), which is never synced, so the new
-    /// name needs no [`Storage::sync_dir`].
+    /// name needs no [`Storage::sync_dir`]. [`FsStorage`] creates it with
+    /// mode `0700`, for the reason given at [`Storage::create`].
     ///
     /// # Errors
     ///
@@ -322,9 +327,28 @@ pub trait StorageFile: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Fails with [`io::ErrorKind::StorageFull`] if no space is left, or with
-    /// any other I/O error.
+    /// Fails with [`io::ErrorKind::StorageFull`] or
+    /// [`io::ErrorKind::QuotaExceeded`] if no space is left: the operation
+    /// that needed the space fails and the database stays usable. The crate
+    /// repeats a call that fails with [`io::ErrorKind::Interrupted`]. Any
+    /// other I/O error makes the database unusable until it is reopened.
     fn reserve(&self, offset: u64, len: u64) -> io::Result<()>;
+}
+
+/// [`StorageFile::reserve`], repeated while a signal interrupts it, as
+/// `fallocate(2)` may be (`EINTR`); the call allocates the same range again,
+/// which the file system skips where it is allocated already.
+///
+/// # Errors
+///
+/// As [`StorageFile::reserve`], but for [`io::ErrorKind::Interrupted`].
+pub(crate) fn reserve(file: &dyn StorageFile, offset: u64, len: u64) -> io::Result<()> {
+    loop {
+        match file.reserve(offset, len) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            r => return r,
+        }
+    }
 }
 
 /// A lock taken by [`Storage::try_lock`]; dropping it releases the lock.

@@ -63,6 +63,7 @@ pub(crate) mod gc;
 pub(crate) mod lock;
 pub(crate) mod mvcc;
 pub(crate) mod parscan;
+pub(crate) mod status;
 pub(crate) mod writeset;
 
 #[cfg(test)]
@@ -207,7 +208,7 @@ enum State {
 /// A transaction (TS-14).
 pub(crate) struct Transaction {
     /// A handle of the database: the transaction owns what it uses, so
-    /// it can move into `spawn_blocking` (TS-02 "Owned transactions").
+    /// it can move to a request thread (TS-02 "Owned transactions").
     engine: Engine,
     id: TxId,
     pub(crate) isolation: Isolation,
@@ -342,7 +343,7 @@ impl Engine {
             (None, snapshot)
         };
         Ok(Transaction {
-            engine: Engine::handle(self.core_arc()),
+            engine: self.share(),
             id: mvcc.next_tx(),
             isolation,
             snapshot,
@@ -408,8 +409,24 @@ impl Transaction {
         self.fail(e)
     }
 
-    /// Fails with [`Error::Aborted`] once the transaction is aborted, and
-    /// with [`Error::Unusable`] on an unusable database.
+    /// Aborts the transaction if it is active, leaving it in place: its
+    /// locks, snapshot, memory and writes are given back at once and every
+    /// later operation fails with [`Error::Aborted`].
+    pub(crate) fn fail_active(&mut self) {
+        if self.state == State::Active {
+            self.end();
+            self.state = State::Aborted;
+        }
+    }
+
+    /// Whether the transaction is active: neither ended nor aborted.
+    pub(crate) fn is_active(&self) -> bool {
+        self.state == State::Active
+    }
+
+    /// Fails with [`Error::Aborted`] once the transaction is aborted, with
+    /// [`Error::Stopped`] once its status is stopped, and with
+    /// [`Error::Unusable`] on an unusable database.
     ///
     /// # Errors
     ///
@@ -422,6 +439,7 @@ impl Transaction {
         if self.state == State::Aborted {
             return Err(Error::Aborted);
         }
+        self.engine.check_stopped()?;
         self.engine.core().health.check()
     }
 
@@ -1024,7 +1042,9 @@ impl Transaction {
         }
         let core = self.engine.core();
 
-        match core.mvcc.locks.lock(self.id, &res, mode) {
+        let status = self.engine.status();
+        let stopped = || status.and_then(|s| s.reason());
+        match core.mvcc.locks.lock_unless(self.id, &res, mode, stopped) {
             // An upgrade changes the mode of an entry already charged.
             Ok(Granted::Already | Granted::Upgraded) => Ok(()),
             Ok(Granted::Now | Granted::AfterWait) => {
@@ -1371,11 +1391,12 @@ impl Transaction {
     /// # Errors
     ///
     /// [`Error::Serialization`] if validation fails (FR-TX-009);
-    /// [`Error::Aborted`]; the errors of
-    /// [`Engine::commit_transaction`]. The transaction is ended in every
+    /// [`Error::Aborted`]; [`Error::Stopped`] if its status was stopped
+    /// first; the errors of [`Engine::commit_transaction`]. The transaction is ended in every
     /// case; its writes are not visible unless it returned `Ok`.
     pub(crate) fn commit(mut self) -> Result<Option<u64>> {
         self.active()?;
+        self.engine.begin_commit()?;
         let engine = Engine::handle(self.engine.core_arc());
         let r = engine.commit_transaction(&mut self);
         // Step 10: the locks are released after publication.
@@ -1399,6 +1420,7 @@ impl Transaction {
         built: crate::storage::btree::bulk::Built<'_>,
     ) -> Result<Option<u64>> {
         self.active()?;
+        self.engine.begin_commit()?;
         let engine = Engine::handle(self.engine.core_arc());
         let r = engine.commit_transaction_installing(&mut self, &[(&built, None)]);
         drop(built);
@@ -1421,6 +1443,7 @@ impl Transaction {
         built: Vec<(crate::storage::btree::bulk::Built<'_>, Tree)>,
     ) -> Result<Option<u64>> {
         self.active()?;
+        self.engine.begin_commit()?;
         let engine = Engine::handle(self.engine.core_arc());
         let pairs: Vec<(&crate::storage::btree::bulk::Built<'_>, Option<Tree>)> =
             built.iter().map(|(b, t)| (b, Some(*t))).collect();

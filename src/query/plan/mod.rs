@@ -58,6 +58,7 @@ use super::bound::{
 use super::expr::{CmpOp, Expr, Slot};
 use crate::catalog::stats::StatKey;
 use crate::error::Error;
+use crate::gqlstatus::codes;
 use crate::index::{Entity, SchemaDef, SchemaKind, State};
 use crate::storage::graph::{IN, OUT};
 use crate::tx::Transaction;
@@ -123,8 +124,11 @@ pub(crate) enum Op {
         ends: (Slot, Slot),
         path: Slot,
     },
-    /// Keeps the rows for which the predicate is TRUE.
-    Filter(Expr),
+    /// Keeps the rows for which every predicate is TRUE; a row is tested
+    /// against them in order, up to the first that is not. Consecutive
+    /// filters are one operator (rmp #382), as PostgreSQL's plan node holds
+    /// a list of quals and DuckDB's `PhysicalFilter` a conjunction.
+    Filter(Vec<Expr>),
     /// For each row of the first child, the rows of the second, run with
     /// that row as its argument. `optional`: a row with no match gives one
     /// row with `nulls` set to NULL.
@@ -205,6 +209,8 @@ pub(crate) struct Node {
     pub(crate) children: Vec<Node>,
     /// Estimated rows it produces.
     pub(crate) est: f64,
+    /// The levels of the tree under and with this node.
+    depth: usize,
 }
 
 /// A planned statement: its root, the subplans of its `EXISTS` and value
@@ -229,20 +235,81 @@ pub(crate) const EQ_SELECTIVITY: f64 = 0.01;
 /// Selectivity of any other predicate (TS-20).
 pub(crate) const OTHER_SELECTIVITY: f64 = 0.1;
 
-fn leaf(op: Op, est: f64) -> Node {
-    Node {
-        op,
-        children: Vec::new(),
-        est,
+/// The most levels of a plan, a subplan counted under the operator that
+/// evaluates it (TS-20 Planner). Building, running, describing and dropping
+/// a plan recurse once per level, so this bounds the stack they take:
+/// `the_deepest_plan_runs_on_a_small_stack` runs a plan of this depth on
+/// the 2 MiB of a tokio blocking thread. A fixed bound rather than a check of
+/// the stack left (PostgreSQL `check_stack_depth`,
+/// `src/backend/utils/misc/stack_depth.c`): a statement is accepted or
+/// refused alike on every thread, and `std` gives no stack limit to check.
+pub(crate) const MAX_PLAN_DEPTH: usize = 512;
+
+/// The refusal of a statement whose plan passes [`MAX_PLAN_DEPTH`]: 42001,
+/// as the parser refuses a text that nests too deeply.
+pub(crate) fn too_complex() -> Error {
+    Error::new(
+        codes::C42001,
+        format!(
+            "invalid syntax: the statement is too complex (its plan has more than \
+             {MAX_PLAN_DEPTH} levels): use fewer clauses, or fewer nodes and edges per pattern"
+        ),
+    )
+}
+
+impl Node {
+    /// The operator `op` over `children`.
+    pub(crate) fn new(op: Op, children: Vec<Node>, est: f64) -> Node {
+        let depth = 1 + children.iter().map(|c| c.depth).max().unwrap_or(0);
+        Node {
+            op,
+            children,
+            est,
+            depth,
+        }
+    }
+
+    /// The plan itself while it keeps to [`MAX_PLAN_DEPTH`]. The planner
+    /// asks after every operator that a clause or a pattern element adds,
+    /// so that no plan that is deeper is ever walked or dropped.
+    ///
+    /// # Errors
+    ///
+    /// [`too_complex`].
+    fn bounded(self) -> Result<Node, Error> {
+        if self.depth > MAX_PLAN_DEPTH {
+            return Err(too_complex());
+        }
+        Ok(self)
     }
 }
 
+fn leaf(op: Op, est: f64) -> Node {
+    Node::new(op, Vec::new(), est)
+}
+
 fn over(op: Op, input: Node, est: f64) -> Node {
-    Node {
-        op,
-        children: vec![input],
-        est,
+    Node::new(op, vec![input], est)
+}
+
+/// A filter of `cur` by `preds`, in order; one operator with the filter
+/// that `cur` already is, `cur` itself without predicates.
+fn filter(mut cur: Node, preds: Vec<Expr>) -> Node {
+    if preds.is_empty() {
+        return cur;
     }
+    let est = preds.iter().fold(cur.est, |est, e| {
+        est * match e {
+            Expr::Cmp(CmpOp::Eq, ..) => EQ_SELECTIVITY,
+            _ => OTHER_SELECTIVITY,
+        }
+    });
+    if let Op::Filter(all) = &mut cur.op {
+        all.extend(preds);
+        cur.est = est;
+        return cur;
+    }
+    over(Op::Filter(preds), cur, est)
 }
 
 /// The statistics and indexes the planner reads, per graph.
@@ -892,23 +959,23 @@ impl Planner<'_> {
 
     /// Plans a `MATCH` over `input`; `bound` holds the slots the input
     /// binds.
-    fn pattern(&self, input: Node, g: usize, p: &Pattern, bound: &mut BTreeSet<Slot>) -> Node {
+    ///
+    /// # Errors
+    ///
+    /// [`too_complex`].
+    fn pattern(
+        &self,
+        input: Node,
+        g: usize,
+        p: &Pattern,
+        bound: &mut BTreeSet<Slot>,
+    ) -> Result<Node, Error> {
         // The slots bound before the pattern: what a quantified step's
         // body may read besides its own.
         let outer = bound.clone();
         let mut preds = Preds::new(&p.predicates, bound);
         // Filters that read only the input go first.
         let mut cur = input;
-        let filter = |cur: Node, ready: Vec<Expr>| -> Node {
-            ready.into_iter().fold(cur, |c, e| {
-                let sel = match e {
-                    Expr::Cmp(CmpOp::Eq, ..) => EQ_SELECTIVITY,
-                    _ => OTHER_SELECTIVITY,
-                };
-                let est = c.est * sel;
-                over(Op::Filter(e), c, est)
-            })
-        };
         let all: Vec<usize> = (0..p.predicates.len()).collect();
         let ready = preds.take_ready(&all);
         cur = filter(cur, ready);
@@ -938,7 +1005,10 @@ impl Planner<'_> {
             ncomp += 1;
         }
         let mut comp_members: Vec<Vec<usize>> = vec![Vec::new(); ncomp];
+        // The position of each node in its component.
+        let mut local_of = vec![0usize; p.nodes.len()];
         for (v, &c) in comp.iter().enumerate() {
+            local_of[v] = comp_members[c].len();
             comp_members[c].push(v);
         }
         let mut comp_edges: Vec<Vec<usize>> = vec![Vec::new(); ncomp];
@@ -948,7 +1018,7 @@ impl Planner<'_> {
         for c in 0..ncomp {
             let members = std::mem::take(&mut comp_members[c]);
             let edges = std::mem::take(&mut comp_edges[c]);
-            let local = |v: usize| members.iter().position(|&m| m == v).expect("member");
+            let local = |v: usize| local_of[v];
             let jg = join::Graph {
                 nodes: members
                     .iter()
@@ -976,7 +1046,8 @@ impl Planner<'_> {
                     })
                     .collect(),
             };
-            let order = join::order(&jg);
+            let order = join::order(&jg)
+                .ok_or_else(|| super::expr::internal("a pattern component without a plan"))?;
             let start = members[order.start];
             let start_slot = p.nodes[start].slot;
             if !bound.contains(&start_slot) {
@@ -988,14 +1059,11 @@ impl Planner<'_> {
                     acc
                 } else {
                     let est = cur.est * acc.est;
-                    Node {
-                        op: Op::Apply {
-                            optional: false,
-                            nulls: Vec::new(),
-                        },
-                        children: vec![cur, acc],
-                        est,
-                    }
+                    let op = Op::Apply {
+                        optional: false,
+                        nulls: Vec::new(),
+                    };
+                    Node::new(op, vec![cur, acc], est).bounded()?
                 };
                 if bound.insert(start_slot) {
                     preds.bind(start_slot);
@@ -1048,7 +1116,7 @@ impl Planner<'_> {
                         from == pe.src,
                         &outer,
                         est,
-                    );
+                    )?;
                     newly.extend(rep.groups.iter().map(|(_, s)| *s));
                 } else {
                     cur = over(
@@ -1068,7 +1136,8 @@ impl Planner<'_> {
                 }
                 if let Some(None) = pe.ty {
                     // An edge type no edge has: nothing matches.
-                    cur = over(Op::Filter(Expr::Lit(Value::Bool(false))), cur, 0.0);
+                    cur = filter(cur, vec![Expr::Lit(Value::Bool(false))]);
+                    cur.est = 0.0;
                 }
                 for &s in &newly {
                     if bound.insert(s) {
@@ -1076,9 +1145,9 @@ impl Planner<'_> {
                     }
                 }
                 let ready = preds.take_ready(&preds.readers_of(&newly));
-                cur = place(cur, ready, &mut pending);
+                cur = place(cur, ready, &mut pending).bounded()?;
             }
-            cur = filter(cur, pending);
+            cur = filter(cur, pending).bounded()?;
         }
         for n in &p.nodes {
             bound.insert(n.slot);
@@ -1090,12 +1159,21 @@ impl Planner<'_> {
         cur = filter(cur, rest);
         // Selective path patterns (rmp #200), then the conjuncts that
         // follow their selection.
-        cur = self.searches(cur, g, p, bound);
-        filter(cur, p.post.clone())
+        cur = self.searches(cur, g, p, bound)?;
+        filter(cur, p.post.clone()).bounded()
     }
 
     /// Plans the parts `parts` over `input`.
-    fn parts(&self, mut cur: Node, parts: &[Part], bound: &mut BTreeSet<Slot>) -> Node {
+    ///
+    /// # Errors
+    ///
+    /// [`too_complex`].
+    fn parts(
+        &self,
+        mut cur: Node,
+        parts: &[Part],
+        bound: &mut BTreeSet<Slot>,
+    ) -> Result<Node, Error> {
         let mut i = 0;
         while i < parts.len() {
             let part = &parts[i];
@@ -1105,29 +1183,29 @@ impl Planner<'_> {
                     optional: false,
                     graph,
                     pattern,
-                } => self.pattern(cur, *graph, pattern, bound),
+                } => self.pattern(cur, *graph, pattern, bound)?,
                 Part::Match {
                     optional: true,
                     graph,
                     pattern,
                 } => {
                     let mut inner = bound.clone();
-                    let right = self.pattern(leaf(Op::Argument, 1.0), *graph, pattern, &mut inner);
+                    let right =
+                        self.pattern(leaf(Op::Argument, 1.0), *graph, pattern, &mut inner)?;
                     let nulls: Vec<Slot> = inner.difference(bound).copied().collect();
                     *bound = inner;
                     let est = cur.est * right.est.max(1.0);
-                    Node {
-                        op: Op::Apply {
-                            optional: true,
-                            nulls,
-                        },
-                        children: vec![cur, right],
-                        est,
-                    }
+                    let op = Op::Apply {
+                        optional: true,
+                        nulls,
+                    };
+                    Node::new(op, vec![cur, right], est)
                 }
                 Part::Filter(e) => {
                     let est = cur.est * OTHER_SELECTIVITY;
-                    over(Op::Filter(e.clone()), cur, est)
+                    let mut n = filter(cur, vec![e.clone()]);
+                    n.est = est;
+                    n
                 }
                 Part::Project(pr) => self.project(cur, pr, bound),
                 Part::Sort(keys) => match parts.get(i) {
@@ -1262,9 +1340,10 @@ impl Planner<'_> {
                         est,
                     )
                 }
-            };
+            }
+            .bounded()?;
         }
-        cur
+        Ok(cur)
     }
 
     /// The rows of a page of `input` rows: fewer by the offset, at most
@@ -1310,7 +1389,8 @@ impl Planner<'_> {
 ///
 /// # Errors
 ///
-/// Storage errors of the index definitions read.
+/// Storage errors of the index definitions read; 42001 for a plan with too
+/// many levels ([`MAX_PLAN_DEPTH`]).
 #[cfg(feature = "bench")]
 pub(crate) fn plan(q: &Query, tx: &mut Transaction, params: &[Value]) -> Result<Plan, Error> {
     Ok(plan_with_deps(q, tx, params)?.0)
@@ -1322,7 +1402,8 @@ pub(crate) fn plan(q: &Query, tx: &mut Transaction, params: &[Value]) -> Result<
 ///
 /// # Errors
 ///
-/// Storage errors of the index definitions read.
+/// Storage errors of the index definitions read; 42001 for a plan with too
+/// many levels ([`MAX_PLAN_DEPTH`]).
 pub(crate) fn plan_with_deps(
     q: &Query,
     tx: &mut Transaction,
@@ -1345,7 +1426,7 @@ pub(crate) fn plan_with_deps(
         sniffed: RefCell::new(Vec::new()),
     };
     let mut bound = BTreeSet::new();
-    let body = p.parts(leaf(Op::Argument, 1.0), &q.parts, &mut bound);
+    let body = p.parts(leaf(Op::Argument, 1.0), &q.parts, &mut bound)?;
     let est = body.est;
     let root = over(Op::Produce(q.columns.clone()), body, est);
     let mut subs = Vec::new();
@@ -1354,7 +1435,10 @@ pub(crate) fn plan_with_deps(
         let mut b: BTreeSet<Slot> = (0..q.slots.len())
             .filter(|s| !sub_declares(sub, *s))
             .collect();
-        subs.push(p.parts(leaf(Op::Argument, 1.0), sub, &mut b));
+        subs.push(p.parts(leaf(Op::Argument, 1.0), sub, &mut b)?);
+    }
+    if !subs.is_empty() {
+        levels(&root, 1, &subs)?;
     }
     let mut sniffed = p.sniffed.take();
     sniffed.sort_unstable();
@@ -1375,6 +1459,25 @@ pub(crate) fn plan_with_deps(
         },
         deps,
     ))
+}
+
+/// Checks that the levels under `n`, itself at level `at`, with each
+/// subplan of `subs` one level under the operator that evaluates it, keep
+/// to [`MAX_PLAN_DEPTH`].
+///
+/// # Errors
+///
+/// [`too_complex`].
+fn levels(n: &Node, at: usize, subs: &[Node]) -> Result<(), Error> {
+    if at > MAX_PLAN_DEPTH {
+        return Err(too_complex());
+    }
+    for (i, _) in subs_of(&n.op) {
+        if let Some(sub) = subs.get(i) {
+            levels(sub, at + 1, subs)?;
+        }
+    }
+    n.children.iter().try_for_each(|c| levels(c, at + 1, subs))
 }
 
 /// Whether subquery `i` of `q` has the same value for every row of one
@@ -1613,7 +1716,17 @@ pub(crate) struct Measured<'a> {
     pub(crate) subs: &'a [super::exec::profile::ProfileStats],
 }
 
+/// The operators of the tree `n`.
+fn count(n: &Node) -> usize {
+    1 + n.children.iter().map(count).sum::<usize>()
+}
+
 impl Plan {
+    /// The operators of the statement, those of its subplans included.
+    pub(crate) fn operators(&self) -> usize {
+        count(&self.root) + self.subs.iter().map(count).sum::<usize>()
+    }
+
     /// The plan description of EXPLAIN.
     pub(crate) fn describe(&self) -> Description {
         self.describe_measured(None)
@@ -1634,9 +1747,6 @@ impl Plan {
     /// subplan's own operators, and none of it in the evaluating
     /// operator's.
     pub(crate) fn describe_measured(&self, measured: Option<Measured<'_>>) -> Description {
-        fn count(n: &Node) -> usize {
-            1 + n.children.iter().map(count).sum::<usize>()
-        }
         let mut starts = Vec::with_capacity(self.subs.len());
         let mut next = count(&self.root);
         for s in &self.subs {
@@ -1657,11 +1767,25 @@ impl Plan {
         let mut d = describe(n, &self.names);
         d.profile = measured.map(|m| m.ops.get(*at).copied().unwrap_or_default());
         *at += 1;
-        d.children = n
-            .children
-            .iter()
-            .map(|c| self.describe_node(c, at, starts, measured))
-            .collect();
+        d.children.reserve_exact(n.children.len());
+        for c in &n.children {
+            d.children.push(self.describe_node(c, at, starts, measured));
+        }
+        self.describe_subs(n, &mut d, starts, measured);
+        d
+    }
+
+    /// Adds the subplans of the expressions of `n` to its description. A
+    /// function of its own keeps the stack of [`Plan::describe_node`], one
+    /// frame per level, small.
+    #[inline(never)]
+    fn describe_subs(
+        &self,
+        n: &Node,
+        d: &mut Description,
+        starts: &[usize],
+        measured: Option<Measured<'_>>,
+    ) {
         for (i, kind) in subs_of(&n.op) {
             let (Some(sub), Some(&start)) = (self.subs.get(i), starts.get(i)) else {
                 continue;
@@ -1676,7 +1800,6 @@ impl Plan {
                 children: vec![self.describe_node(sub, &mut sub_at, starts, measured)],
             });
         }
-        d
     }
 }
 
@@ -1688,7 +1811,8 @@ fn op_exprs(op: &Op, f: &mut dyn FnMut(&Expr)) {
             Seek::Range(lo, hi) => lo.iter().chain(hi).for_each(&mut *f),
             Seek::Point(e) => f(e),
         },
-        Op::Filter(e) | Op::Unwind { source: e, .. } => f(e),
+        Op::Filter(es) => es.iter().for_each(&mut *f),
+        Op::Unwind { source: e, .. } => f(e),
         Op::Select { selector, .. } => match selector {
             Selector::Any(e) | Selector::Shortest(e) | Selector::ShortestGroups(e) => f(e),
             Selector::AllShortest | Selector::AnyShortest => {}
@@ -1929,7 +2053,16 @@ fn describe(n: &Node, names: &[Box<str>]) -> Description {
             format!("{selector:?} per ({}, {})", slot(a), slot(z)),
             vec![slot(a), slot(z), slot(path)],
         ),
-        Op::Filter(e) => (format!("{e:?}"), e.slots().iter().map(slot).collect()),
+        Op::Filter(es) => {
+            let mut read: Vec<Slot> = Vec::new();
+            for s in es.iter().flat_map(Expr::slots) {
+                if !read.contains(&s) {
+                    read.push(s);
+                }
+            }
+            let shown: Vec<String> = es.iter().map(|e| format!("{e:?}")).collect();
+            (shown.join(" AND "), read.iter().map(slot).collect())
+        }
         Op::Project(items) => (String::new(), items.iter().map(|(s, _)| slot(s)).collect()),
         Op::Aggregate { keys, aggs, .. } => (
             format!(

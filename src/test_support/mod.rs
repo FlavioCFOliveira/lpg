@@ -131,6 +131,39 @@ fn snapshot_into(dir: &Path, prefix: &OsString, out: &mut Vec<(OsString, Vec<u8>
     }
 }
 
+/// Copies the files of directory `from`, subdirectories included, into the
+/// existing directory `to`, as they are in the file system: each keeps its
+/// length and bytes, but blocks of zeros become holes, so that a copy of a
+/// database takes the space of its data and not of its reserved pages.
+pub(crate) fn copy_dir(from: &Path, to: &Path) {
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+    let mut buf = vec![0u8; 64 << 10];
+    for entry in std::fs::read_dir(from).expect("list directory") {
+        let entry = entry.expect("directory entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("file type").is_dir() {
+            std::fs::create_dir(&target).expect("create directory");
+            copy_dir(&entry.path(), &target);
+            continue;
+        }
+        let mut src = std::fs::File::open(entry.path()).expect("open file");
+        let mut dst = std::fs::File::create(&target).expect("create file");
+        let mut len = 0;
+        loop {
+            let n = src.read(&mut buf).expect("read file");
+            if n == 0 {
+                break;
+            }
+            if buf[..n].iter().any(|&b| b != 0) {
+                dst.seek(SeekFrom::Start(len)).expect("seek");
+                dst.write_all(&buf[..n]).expect("write file");
+            }
+            len += n as u64;
+        }
+        dst.set_len(len).expect("set the length");
+    }
+}
+
 /// [`FsStorage`] without the device flush: `sync_data` and `sync_dir` do
 /// nothing; every other call, writes included, goes to the file system
 /// unchanged. For tests that never crash the operating system: what they

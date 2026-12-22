@@ -357,7 +357,7 @@ fn open_removes_other_generations_data_and_wal_segment_files() {
         ];
         let kept = [
             // The current generation: the segment after wal-1-0 (each
-            // segment holds 0xffff00 LSNs, TS-09), empty.
+            // segment holds 0xffff00 LSNs, TS-09), created ahead of use.
             "wal-1-0000000000ffff00",
             // Not a file-set name.
             "data-",
@@ -375,7 +375,11 @@ fn open_removes_other_generations_data_and_wal_segment_files() {
             "wal-2",
         ];
         for name in removed.iter().chain(&kept) {
-            FsStorage.create(&d.join(name)).unwrap();
+            let f = FsStorage.create(&d.join(name)).unwrap();
+            if *name == kept[0] {
+                // A segment has its whole length once it has its name.
+                f.set_len(crate::storage::wal::SEGMENT_SIZE).unwrap();
+            }
         }
         open(d).unwrap();
         let mut expected: Vec<&str> =

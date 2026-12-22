@@ -1,4 +1,5 @@
-//! The status of a transaction ([TS-20] Limits and cancellation; rmp #49).
+//! The status of a transaction ([TS-20] Limits and cancellation; rmp #49,
+//! #408).
 //!
 //! One atomic per transaction holds whether it may go on and, once it may
 //! not, why: an API cancel (FR-API-009), a termination (FR-OBS-004) or its
@@ -24,11 +25,30 @@
 //! abort reason per transaction in its cursors
 //! (`src/query/plan/operator.cpp:510-528`, BSL, studied only).
 //!
-//! [TS-20]: ../../../docs/technical-spec/query-engine.md
+//! **Waits.** A stop also ends the two waits that reach no check: a lock
+//! wait ([`LockTable::wake`]) and the wait for the application's authoriser
+//! ([`Status::stopped`]). PostgreSQL's cancel does the same: the signal
+//! handler sets the interrupt flags and then the process latch
+//! (`src/backend/tcop/postgres.c`, `StatementCancelHandler`), which wakes
+//! `ProcSleep`, whose loop checks for interrupts and leaves the lock queue
+//! (`src/backend/storage/lmgr/proc.c`, `LockErrorCleanup`).
+//!
+//! **Where it is checked.** The status belongs to a request of a session,
+//! or to its explicit transaction, and an engine handle made for it carries
+//! it ([`crate::storage::engine::Engine::with_status`]): every kernel
+//! transaction begun through that handle, and every bulk operation that
+//! uses it, fails with [`StorageError::Stopped`] once it is stopped.
+//!
+//! [TS-20]: ../../docs/technical-spec/query-engine.md
 
+use std::future::poll_fn;
+use std::task::{Poll, Waker};
+
+use super::lock::LockTable;
 use crate::error::Error;
-use crate::gqlstatus::codes;
+use crate::storage::error::Error as StorageError;
 use crate::sync::atomic::{AtomicU32, Ordering};
+use crate::sync::{Arc, Mutex, PoisonError};
 
 /// The transaction may go on.
 const ACTIVE: u32 = 0;
@@ -71,32 +91,89 @@ impl Reason {
     /// The error of a statement of a transaction stopped for this reason
     /// (25N14, `interfaces.md`).
     pub(crate) fn error(self) -> Error {
-        Error::new(
-            codes::C25N14,
-            format!(
-                "transaction termination client error: the transaction was {}",
-                self.text()
-            ),
-        )
+        StorageError::Stopped(self).into()
     }
 }
 
-/// The status of one transaction (module documentation).
+/// The status of one transaction, or of one request that has begun none
+/// yet (module documentation).
 #[derive(Debug)]
-pub(crate) struct Status(AtomicU32);
-
-impl Default for Status {
-    fn default() -> Self {
-        Status(AtomicU32::new(ACTIVE))
-    }
+pub(crate) struct Status {
+    state: AtomicU32,
+    /// The lock table whose waits a stop ends. The table holds no file, so
+    /// a status does not keep a closed database's files open.
+    locks: Arc<LockTable>,
+    /// The task that waits in [`Status::stopped`]: at most one, since a
+    /// request runs on one thread.
+    waker: Mutex<Option<Waker>>,
 }
 
 impl Status {
-    /// Stops the transaction for `reason` if it is active. Returns whether
-    /// this call stopped it; a commit under way, or an earlier stop, makes
-    /// it a no-op.
+    /// An active status, whose stop ends the waits of `locks`.
+    pub(crate) fn new(locks: Arc<LockTable>) -> Status {
+        Status {
+            state: AtomicU32::new(ACTIVE),
+            locks,
+            waker: Mutex::new(None),
+        }
+    }
+
+    /// Stops the transaction for `reason` if it is active, and ends its
+    /// waits. Returns whether this call stopped it; a commit under way, or
+    /// an earlier stop, makes it a no-op.
     pub(crate) fn stop(&self, reason: Reason) -> bool {
-        self.0
+        if !self.mark(reason) {
+            return false;
+        }
+        self.locks.wake();
+        self.wake();
+        true
+    }
+
+    /// Stops every active status of `all` for `reason`, waking the waiters
+    /// of the lock table once, after the last: with a wake-up per status,
+    /// n waiting transactions would wake n times each.
+    pub(crate) fn stop_all<'a>(all: impl Iterator<Item = &'a Status>, reason: Reason) {
+        let mut last = None;
+        for s in all {
+            if s.mark(reason) {
+                s.wake();
+                last = Some(s);
+            }
+        }
+        if let Some(s) = last {
+            s.locks.wake();
+        }
+    }
+
+    fn wake(&self) {
+        let w = self
+            .waker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(w) = w {
+            w.wake();
+        }
+    }
+
+    /// Completes with the reason once the transaction is stopped.
+    pub(crate) async fn stopped(&self) -> Reason {
+        poll_fn(|cx| {
+            // Registered before the check: a stop after the check finds the
+            // waker under the mutex.
+            *self.waker.lock().unwrap_or_else(PoisonError::into_inner) = Some(cx.waker().clone());
+            match self.reason() {
+                Some(r) => Poll::Ready(r),
+                None => Poll::Pending,
+            }
+        })
+        .await
+    }
+
+    /// The swap of [`Status::stop`], without its wake-ups.
+    fn mark(&self, reason: Reason) -> bool {
+        self.state
             .compare_exchange(ACTIVE, reason.code(), Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
@@ -108,7 +185,7 @@ impl Status {
     /// The reason the transaction was stopped, if it was.
     pub(crate) fn begin_commit(&self) -> Result<(), Reason> {
         match self
-            .0
+            .state
             .compare_exchange(ACTIVE, COMMITTING, Ordering::AcqRel, Ordering::Acquire)
         {
             Ok(_) => Ok(()),
@@ -119,6 +196,15 @@ impl Status {
                 None => Ok(()),
             },
         }
+    }
+
+    /// Lets stops take effect again after a commit that was not the
+    /// operation's last (a database-scope import commits its catalog, then
+    /// each graph).
+    pub(crate) fn resume(&self) {
+        let _ =
+            self.state
+                .compare_exchange(COMMITTING, ACTIVE, Ordering::AcqRel, Ordering::Acquire);
     }
 
     fn reason_of(v: u32) -> Option<Reason> {
@@ -132,7 +218,7 @@ impl Status {
 
     /// Why the transaction was stopped, if it was.
     pub(crate) fn reason(&self) -> Option<Reason> {
-        Status::reason_of(self.0.load(Ordering::Acquire))
+        Status::reason_of(self.state.load(Ordering::Acquire))
     }
 
     /// The status check of the transaction's statements.
@@ -151,7 +237,6 @@ impl Status {
 #[cfg(all(test, loom))]
 mod loom_tests {
     use super::*;
-    use crate::sync::Arc;
     use crate::sync::atomic::AtomicBool;
 
     /// A cancel racing a commit: the commit side either begins the commit
@@ -160,13 +245,13 @@ mod loom_tests {
     /// without looking (the mutation).
     fn model(ignore_status: bool) {
         loom::model(move || {
-            let status = Arc::new(Status::default());
+            let status = Arc::new(Status::new(Arc::default()));
             let committed = Arc::new(AtomicBool::new(false));
             let s = status.clone();
             let c = committed.clone();
             let commit = loom::thread::spawn(move || {
                 let ok = if ignore_status {
-                    s.0.store(COMMITTING, Ordering::Release);
+                    s.state.store(COMMITTING, Ordering::Release);
                     true
                 } else {
                     s.begin_commit().is_ok()

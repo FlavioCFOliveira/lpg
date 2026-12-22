@@ -1,0 +1,1012 @@
+//! Hostile import files (rmp #385, #387, #398, #399, #400): deeply nested
+//! type names and lists, records larger than the memory cap, a dump whose
+//! checksums hold and whose catalog does not, GraphML defaults that
+//! expand a small document, and many new names. Each ends in a refused
+//! import that leaves no graph data, or in a graph that works.
+
+use rand::RngExt;
+
+use super::super::dump::{Dump, DumpCatalog, DumpWriter, Memory, Scope, verify};
+use super::super::files::{RECORD_FREE, TEXT_COPIES};
+use super::*;
+use crate::catalog::{Kind as ObjectKind, TOKEN_BATCH};
+use crate::index::{Entity, SchemaDef, SchemaKind};
+use crate::query::exec::Params;
+use crate::query::exec::tests::support::{rows, rows_in};
+use crate::storage::fault::{FaultStorage, Kind};
+use crate::test_support::{child, lpg_test};
+use crate::types::record;
+
+const MODES: [ImportMode; 2] = [ImportMode::Transactional, ImportMode::FastLoad];
+
+/// The nested levels of the deep inputs: rmp #385 overflowed a 2 MiB stack
+/// with 200 000.
+const DEEP: usize = 200_000;
+
+/// An input file of `format` in `dir` and the request that imports it into
+/// the default graph. A CSV text is a node file.
+fn write_input(dir: &Path, format: Format, text: &[u8], mode: ImportMode) -> ImportRequest {
+    std::fs::write(dir.join("in"), text).unwrap();
+    let _ = std::fs::remove_file(dir.join("r"));
+    let mut req = match format {
+        Format::Csv => {
+            ImportRequest::csv("/public/lpg", dir, vec![InputFile::new("in")], vec![], "r")
+        }
+        f => ImportRequest::new(f, ImportTarget::Graph("/public/lpg".into()), dir, "in", "r"),
+    };
+    req.mode = mode;
+    req
+}
+
+/// The nodes and edges of the default graph.
+fn size(e: &Engine) -> (u64, u64) {
+    let mut tx = e.begin(Isolation::Snapshot).unwrap();
+    let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+    let mut n = [0u64; 2];
+    for (n, t) in n.iter_mut().zip([g.nodes, g.edges]) {
+        tx.scan_prefix(t, b"", |_, _| {
+            *n += 1;
+            true
+        })
+        .unwrap();
+    }
+    tx.abort();
+    (n[0], n[1])
+}
+
+/// The import of `text` fails with `code` in both modes and leaves the
+/// default graph empty and intact.
+fn refused(e: &Engine, dir: &Path, format: Format, text: &[u8], code: &str, what: &str) {
+    for mode in MODES {
+        let err = import(e, &write_input(dir, format, text, mode)).expect_err(what);
+        assert_eq!(err.code(), code, "{what} {mode:?}: {err}");
+        assert_eq!(size(e), (0, 0), "{what} {mode:?}: graph data left");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// rmp #385: nested type names.
+
+/// The deep inputs of each text format: a type name of [`DEEP`] nested
+/// lists wherever the format takes one.
+fn deep_inputs() -> Vec<(Format, String, &'static str)> {
+    let t = format!("{}INTEGER{}", "LIST<".repeat(DEEP), ">".repeat(DEEP));
+    let xml = |key: &str, data: &str| {
+        format!(
+            "<graphml xmlns=\"http://graphml.graphdrawing.org/xmlns\" \
+             xmlns:l=\"https://crates.io/crates/lpg/graphml\">\
+             <key id=\"k\" attr.name=\"x\"{key}/><graph><node id=\"1\">\
+             <data key=\"k\"{data}>[]</data></node></graph></graphml>"
+        )
+        .replace("lpg:type", "l:type")
+    };
+    let escaped = t.replace('<', "&lt;").replace('>', "&gt;");
+    let attr = format!(" lpg:type=\"{escaped}\"");
+    vec![
+        (Format::Csv, format!(":ID,x:lpg:{t}\n1,[]\n"), "CSV header"),
+        (
+            Format::Csv,
+            format!(":ID,x:lpg:annotated\n1,{t}:[]\n"),
+            "CSV annotated value",
+        ),
+        (
+            Format::Csv,
+            format!(":ID,x:lpg:LIST<ANY>\n1,[{t} '[]']\n"),
+            "CSV typed element",
+        ),
+        (
+            Format::JsonLines,
+            format!(
+                "{{\"type\":\"node\",\"id\":\"1\",\"properties\":\
+                 {{\"x\":{{\"$lpg_type\":\"{t}\",\"$value\":\"[]\"}}}}}}\n"
+            ),
+            "JSON Lines tag",
+        ),
+        (Format::GraphMl, xml(&attr, ""), "GraphML key"),
+        (Format::GraphMl, xml("", &attr), "GraphML data"),
+    ]
+}
+
+/// A graph-scope dump of one node whose property is a list nested
+/// [`DEEP`] times: a dump has no type names, its nesting is in its values.
+fn deep_dump() -> Vec<u8> {
+    let list = |v: Value| Value::List(vec![v].into());
+    let mut one = Vec::new();
+    record::encode_value(&list(Value::Null), &mut one).unwrap();
+    let mut null = Vec::new();
+    record::encode_value(&Value::Null, &mut null).unwrap();
+    let nest = one.strip_suffix(&null[..]).unwrap().to_vec();
+    let mut rec = Vec::new();
+    record::encode(&[], &[(7, list(Value::Null))], &mut rec).unwrap();
+    rec.truncate(rec.len() - null.len());
+    for _ in 1..DEEP {
+        rec.extend_from_slice(&nest);
+    }
+    rec.extend_from_slice(&null);
+    let catalog = DumpCatalog {
+        tokens: vec![(7, TokenKind::PropertyKey, "x".into())],
+        objects: Vec::new(),
+    };
+    let mut b = Vec::new();
+    let mut w = DumpWriter::new(&mut b, Scope::Graph, &catalog).unwrap();
+    w.node(0, 1, &rec).unwrap();
+    w.finish(&[]).unwrap();
+    b
+}
+
+/// rmp #385: type names, and dump values, of 200 000 nested lists fail each
+/// import with a GQLSTATUS error on a 2 MiB stack and leave no graph data;
+/// the fuzz entry points read them too. The cases run in a child process,
+/// since an overflow aborts it.
+#[test]
+fn nested_type_names_fail_every_import_on_a_small_stack() {
+    const NAME: &str = "nested_type_names_fail_every_import_on_a_small_stack";
+    if child::role().is_none() {
+        let out = child::run(&child::test_path(module_path!(), NAME), "deep", &[]);
+        assert!(
+            out.status.success(),
+            "{:?}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+    std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(|| {
+            let (d, e) = crate::tx::tests::db();
+            let dir = files_dir(&d, "x");
+            for (format, text, what) in deep_inputs() {
+                eprintln!("{what}");
+                let code = if what == "CSV typed element" {
+                    "22018"
+                } else {
+                    "22N05"
+                };
+                refused(&e, &dir, format, text.as_bytes(), code, what);
+                let read = match format {
+                    Format::Csv => super::super::csv::read_all,
+                    Format::JsonLines => super::super::jsonl::read_all,
+                    _ => super::super::graphml::read_all,
+                };
+                assert_eq!(read(text.as_bytes()), 0, "{what}");
+            }
+            let dump = deep_dump();
+            refused(&e, &dir, Format::Dump, &dump, "22N05", "native dump");
+            super::super::dump::read_all(&dump).unwrap();
+            assert_intact(&e, "after the refused imports");
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// rmp #387: the memory of a record.
+
+/// Memory of an import outside the memory cap, at most, as TS-26 Memory
+/// states: [`RECORD_FREE`] for the record, and the fixed buffers.
+const ALLOWANCE: u64 = 2 << 20;
+
+const CAP: u64 = 64 << 20;
+
+/// The most heap this thread held during `f`, above what it held before,
+/// and the memory charged to the cap meanwhile.
+fn heap(e: &Engine, f: impl FnOnce()) -> (u64, u64) {
+    let before = e.accountant().used();
+    e.accountant().reset_peak();
+    let held = allocation_counter::measure(f).bytes_max;
+    (held, e.accountant().peak().saturating_sub(before))
+}
+
+/// rmp #387: in each text format a record larger than the cap fails with
+/// 51N72, in both modes, with the thread's heap never above the cap and the
+/// allowance, and leaves no graph data. The 50 MiB array of the audit took
+/// 2 061 MiB.
+#[test]
+fn a_record_beyond_the_cap_fails_with_51n72_within_the_cap() {
+    let (d, e) = crate::tx::tests::db_with_cap(CAP);
+    let dir = files_dir(&d, "x");
+    let zeros = "0,".repeat(25 << 20);
+    let long = "x".repeat(100 << 20);
+    let json =
+        |v: &str| format!("{{\"type\":\"node\",\"id\":\"1\",\"properties\":{{\"x\":{v}}}}}\n");
+    let xml = |ty: &str, v: &str| {
+        format!(
+            "<graphml xmlns:l=\"https://crates.io/crates/lpg/graphml\">\
+             <key id=\"k\" attr.name=\"x\"{ty}/>\
+             <graph><node id=\"1\"><data key=\"k\">{v}</data></node></graph></graphml>"
+        )
+    };
+    let list = format!("[{zeros}0]");
+    let short = format!("{}]", &list[..2 << 20]);
+    let list_type = " l:type=\"LIST&lt;INTEGER>\"";
+    let cases = [
+        (Format::JsonLines, json(&list), "JSON array"),
+        (
+            Format::JsonLines,
+            json(&format!("\"{long}\"")),
+            "JSON string",
+        ),
+        (
+            Format::JsonLines,
+            json(&format!(
+                "{{\"$lpg_type\":\"LIST<INTEGER>\",\"$value\":\"{short}\"}}"
+            )),
+            "JSON tagged list",
+        ),
+        (Format::JsonLines, long.clone(), "text without a line end"),
+        (Format::Csv, format!(":ID,x\n1,{long}\n"), "CSV field"),
+        (
+            Format::Csv,
+            format!(":ID,x:int[]\n1,{}0\n", zeros.replace(',', ";")),
+            "CSV array",
+        ),
+        (
+            Format::Csv,
+            format!(":ID,x\n1,\"{}\n", "a\n".repeat(50 << 20)),
+            "CSV open quote",
+        ),
+        (
+            Format::Csv,
+            format!(":ID{}\n", ",a:int".repeat(1 << 20)),
+            "CSV header",
+        ),
+        (Format::GraphMl, xml("", &long), "GraphML text"),
+        (Format::GraphMl, xml(list_type, &short), "GraphML list"),
+        (
+            Format::GraphMl,
+            format!("<graphml><!--{long}--></graphml>"),
+            "GraphML comment",
+        ),
+        (
+            Format::GraphMl,
+            format!("<graphml>{}", format!("<{}>", &long[..1 << 20]).repeat(100)),
+            "GraphML open elements",
+        ),
+    ];
+    for (format, text, what) in &cases {
+        let (held, _) = heap(&e, || {
+            refused(&e, &dir, *format, text.as_bytes(), "51N72", what);
+        });
+        // `refused` itself holds only the names of its files.
+        assert!(held <= CAP + ALLOWANCE, "{what}: {held} bytes of heap");
+        assert!(e.accountant().peak() <= CAP, "{what}");
+    }
+    assert_intact(&e, "after the refused imports");
+}
+
+/// rmp #387: records that fit the cap import, and the heap they take
+/// beyond the memory charged for them stays within the allowance: the
+/// estimates ([`RECORD_FREE`], `ITEM`, `JSON_ITEM`, `DATA_MEMORY`, ...)
+/// cover what each shape of record really takes.
+#[test]
+fn the_charge_of_a_record_covers_its_memory() {
+    let big = |unit: &str, n: usize| unit.repeat(n);
+    let json =
+        |props: String| format!("{{\"type\":\"node\",\"id\":\"1\",\"properties\":{{{props}}}}}\n");
+    let xml = |ty: &str, body: &str| {
+        format!(
+            "<graphml xmlns:l=\"https://crates.io/crates/lpg/graphml\">\
+             <key id=\"k\" attr.name=\"x\"{ty}/>\
+             <graph><node id=\"1\">{body}</node></graph></graphml>"
+        )
+    };
+    let data = |v: &str| format!("<data key=\"k\">{v}</data>");
+    let fields = |n: usize, f: &dyn Fn(usize) -> String| -> String {
+        (0..n).map(f).collect::<Vec<_>>().join(",")
+    };
+    let cases = [
+        (
+            Format::JsonLines,
+            json(format!("\"x\":[{}0]", big("0,", 100_000))),
+            "ints",
+        ),
+        (
+            Format::JsonLines,
+            json(format!("\"x\":[{}1.5]", big("1.5,", 100_000))),
+            "floats",
+        ),
+        (
+            Format::JsonLines,
+            json(format!("\"x\":[{}\"a\"]", big("\"a\",", 100_000))),
+            "strings",
+        ),
+        (
+            Format::JsonLines,
+            json(format!("\"x\":[{}\"\"]", big("\"\",", 100_000))),
+            "empty strings",
+        ),
+        (
+            Format::JsonLines,
+            json(format!("\"x\":\"{}\"", big("x", 8 << 20))),
+            "text",
+        ),
+        (
+            Format::JsonLines,
+            json(format!("\"x\":\"{}\"", big("\\n", 4 << 20))),
+            "escapes",
+        ),
+        (
+            Format::JsonLines,
+            json(fields(20_000, &|i| format!("\"p{i}\":0"))),
+            "properties",
+        ),
+        (
+            Format::JsonLines,
+            json(format!(
+                "\"x\":{{\"$lpg_type\":\"LIST<INTEGER>\",\"$value\":\"[{}0]\"}}",
+                big("0,", 100_000)
+            )),
+            "tagged ints",
+        ),
+        (
+            Format::JsonLines,
+            json(format!(
+                "\"x\":{{\"$lpg_type\":\"LIST<STRING>\",\"$value\":\"[{}'a']\"}}",
+                big("'a',", 100_000)
+            )),
+            "tagged strings",
+        ),
+        (
+            Format::Csv,
+            format!(":ID,x:int[]\n1,{}0\n", big("0;", 100_000)),
+            "CSV ints",
+        ),
+        (
+            Format::Csv,
+            format!(":ID,x:string[]\n1,{}a\n", big("a;", 100_000)),
+            "CSV strings",
+        ),
+        (
+            Format::Csv,
+            format!(":ID,x\n1,{}\n", big("x", 8 << 20)),
+            "CSV text",
+        ),
+        (
+            Format::Csv,
+            format!(":ID,x\n1,\"{}\"\n", big("\"\"\n", 2 << 20)),
+            "CSV quotes",
+        ),
+        (
+            Format::Csv,
+            format!(":ID,:LABEL\n1,{}a\n", big("a;", 100_000)),
+            "CSV labels",
+        ),
+        (
+            Format::Csv,
+            format!(":ID,x:lpg:LIST<INTEGER>\n1,\"[{}0]\"\n", big("0,", 100_000)),
+            "CSV lpg list",
+        ),
+        (
+            Format::Csv,
+            format!(
+                ":ID,{}\n1{}\n",
+                fields(20_000, &|i| format!("p{i}:int")),
+                big(",1", 20_000)
+            ),
+            "CSV columns",
+        ),
+        (
+            Format::GraphMl,
+            xml("", &data(&big("x", 8 << 20))),
+            "GraphML text",
+        ),
+        (
+            Format::GraphMl,
+            xml("", &data(&big("&amp;", 1 << 20))),
+            "GraphML entities",
+        ),
+        (
+            Format::GraphMl,
+            xml(
+                " l:type=\"LIST&lt;INTEGER>\"",
+                &data(&format!("[{}0]", big("0,", 100_000))),
+            ),
+            "GraphML list",
+        ),
+        (
+            Format::GraphMl,
+            xml("", &big("<data key=\"k\"/>", 100_000)),
+            "GraphML data",
+        ),
+        (
+            Format::GraphMl,
+            {
+                let keys: String = (0..20_000)
+                    .map(|i| {
+                        format!("<key id=\"{i}\" attr.name=\"p{i}\"><default>1</default></key>")
+                    })
+                    .collect();
+                format!("<graphml>{keys}<node/><node/></graphml>")
+            },
+            "GraphML keys",
+        ),
+    ];
+    let mut over = Vec::new();
+    for mode in MODES {
+        for (format, text, what) in &cases {
+            let (d, e) = crate::tx::tests::db_with_cap(256 << 20);
+            let dir = files_dir(&d, "x");
+            let mut req = write_input(&dir, *format, text.as_bytes(), mode);
+            req.workers = std::num::NonZeroUsize::MIN;
+            let mut result = None;
+            let (held, charged) = heap(&e, || result = Some(import(&e, &req)));
+            let s = result
+                .unwrap()
+                .unwrap_or_else(|err| panic!("{what} {mode:?}: {err}"));
+            println!(
+                "RECORD {what} {mode:?}: text {} heap {held} charged {charged}",
+                text.len()
+            );
+            assert!(s.nodes >= 1 && s.invalid == 0, "{what} {mode:?}");
+            if held > charged + ALLOWANCE {
+                over.push(format!("{what} {mode:?}: heap {held}, charged {charged}"));
+            }
+        }
+    }
+    assert!(over.is_empty(), "{over:#?}");
+    const { assert!(TEXT_COPIES >= 2 && RECORD_FREE < ALLOWANCE) };
+}
+
+// ---------------------------------------------------------------------------
+// rmp #399: the expansion of GraphML defaults.
+
+/// A document of `nodes` empty nodes under one default of `len` bytes.
+fn defaults(len: usize, nodes: usize) -> String {
+    let nodes: String = (0..nodes).map(|i| format!("<node id=\"n{i}\"/>")).collect();
+    format!(
+        "<graphml><key id=\"d\" for=\"node\" attr.name=\"x\"><default>{}</default></key>\
+         <graph>{nodes}</graph></graphml>",
+        "x".repeat(len)
+    )
+}
+
+/// rmp #399: a 128 KiB document whose default stands for 60 MB of data is
+/// refused with 22N05 whatever the invalid-record option, before the
+/// database grows with it; one that expands past the threshold but less
+/// than 100 times, and one that expands more but stays small, import whole.
+#[test]
+fn graphml_defaults_expand_a_document_at_most_100_times() {
+    let (d, e) = crate::tx::tests::db();
+    let dir = files_dir(&d, "x");
+    // The audit's file had 10 000 nodes; 500 show the same without filling
+    // the disk of a build that accepts them.
+    let bomb = defaults(120 << 10, 500);
+    refused(
+        &e,
+        &dir,
+        Format::GraphMl,
+        bomb.as_bytes(),
+        "22N05",
+        "defaults",
+    );
+    let mut req = write_input(
+        &dir,
+        Format::GraphMl,
+        bomb.as_bytes(),
+        ImportMode::Transactional,
+    );
+    req.on_invalid = OnInvalid::Skip;
+    assert_eq!(import(&e, &req).unwrap_err().code(), "22N05");
+    // Many small defaults count too: their elements are bytes as well.
+    let keys: String = (0..1_000)
+        .map(|i| format!("<key id=\"{i}\" attr.name=\"p{i}\"><default/></key>"))
+        .collect();
+    let many = format!("<graphml>{keys}{}</graphml>", "<node/>".repeat(5_000));
+    refused(
+        &e,
+        &dir,
+        Format::GraphMl,
+        many.as_bytes(),
+        "22N05",
+        "many defaults",
+    );
+
+    for (len, nodes) in [
+        // 20 MB from 0.4 MB: past 8 MiB, 50 times.
+        (1_000, 20_000),
+        // 7 MB from 50 KB: 140 times, below 8 MiB.
+        (7_000, 1_000),
+    ] {
+        let (d, e) = crate::tx::tests::db_with_cap(64 << 20);
+        let dir = files_dir(&d, "x");
+        let text = defaults(len, nodes);
+        let req = write_input(&dir, Format::GraphMl, text.as_bytes(), ImportMode::FastLoad);
+        let s = import(&e, &req).unwrap();
+        assert_eq!((s.nodes, s.invalid), (nodes as u64, 0));
+        let r = rows(
+            &e,
+            "MATCH (n) RETURN min(n.x) AS a, max(n.x) AS b, count(*) AS c",
+        );
+        let x = Value::string(&"x".repeat(len));
+        assert_eq!(r, [[x.clone(), x, Value::Int(nodes as i64)]]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// rmp #400: the commits of new names.
+
+/// rmp #400: 20 000 new property names take at most one WAL sync per 1 024
+/// names or records, in one record or one per record, in both modes, when
+/// the import then fails; and the names stay, as TS-26 states.
+#[test]
+fn new_names_take_one_commit_per_import_batch() {
+    const NAMES: usize = 20_000;
+    let one = {
+        let props: Vec<String> = (0..NAMES).map(|i| format!("\"p{i}\":1")).collect();
+        format!(
+            "{{\"type\":\"node\",\"id\":\"1\",\"properties\":{{{}}}}}\nnot JSON\n",
+            props.join(",")
+        )
+    };
+    let each: String = (0..NAMES)
+        .map(|i| format!("{{\"type\":\"node\",\"id\":\"{i}\",\"properties\":{{\"p{i}\":{i}}}}}\n"))
+        .chain(["not JSON\n".to_owned()])
+        .collect();
+    for mode in MODES {
+        for (text, what) in [(&one, "one record"), (&each, "one name per record")] {
+            let d = crate::test_support::graph_dir();
+            let fault = std::sync::Arc::new(FaultStorage::new(Box::new(crate::storage::FsStorage)));
+            fault.skip_device_sync();
+            let e = Engine::create_tuned(
+                d.path(),
+                fault.clone(),
+                64 << 20,
+                OWNER,
+                std::sync::Arc::new(crate::obs::recording::RecordingSink::default()),
+                crate::storage::engine::Tuning::default(),
+            )
+            .unwrap();
+            let dir = files_dir(&d, "x");
+            let req = write_input(&dir, Format::JsonLines, text.as_bytes(), mode);
+            let before = fault.count(Kind::SyncData);
+            let err = import(&e, &req).unwrap_err();
+            assert_eq!(err.code(), "22N05");
+            let syncs = fault.count(Kind::SyncData) - before;
+            println!("NAMES {what} {mode:?}: {syncs} syncs");
+            // Beside the names' commits: the report, and the fast load's
+            // own interlocks and checkpoints.
+            let batches = NAMES.div_ceil(TOKEN_BATCH) as u64;
+            assert!(syncs <= batches + 10, "{what} {mode:?}: {syncs} syncs");
+            for i in [0, 1, NAMES - 1] {
+                let id = e.token_id(TokenKind::PropertyKey, &format!("p{i}"));
+                assert!(id.is_some(), "{what} {mode:?}: p{i}");
+            }
+            assert_eq!(size(&e), (0, 0));
+            assert_intact(&e, what);
+        }
+    }
+}
+
+lpg_test! {
+    /// rmp #400: sessions that create overlapping names at once, by batch
+    /// and one at a time, agree on one identifier per name, before and
+    /// after a reopen.
+    fn concurrent_creators_of_the_same_names_agree_on_their_tokens(ctx) {
+        let (d, e) = crate::tx::tests::db();
+        let lists: Vec<Vec<(TokenKind, String)>> = (0..6)
+            .map(|_| {
+                (0..600)
+                    .map(|_| {
+                        let kind = [TokenKind::Label, TokenKind::EdgeType, TokenKind::PropertyKey]
+                            [ctx.rng().random_range(0..3)];
+                        (kind, format!("n{}", ctx.rng().random_range(0..400)))
+                    })
+                    .collect()
+            })
+            .collect();
+        let seen: Vec<Vec<u64>> = std::thread::scope(|s| {
+            let hs: Vec<_> = lists
+                .iter()
+                .enumerate()
+                .map(|(i, list)| {
+                    let e = &e;
+                    s.spawn(move || {
+                        if i % 3 != 0 {
+                            e.create_tokens(list).unwrap();
+                        }
+                        list.iter().map(|(k, n)| e.token(*k, n).unwrap()).collect()
+                    })
+                })
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let check = |e: &Engine| {
+            let mut ids = std::collections::HashMap::new();
+            for (list, seen) in lists.iter().zip(&seen) {
+                for (name, id) in list.iter().zip(seen) {
+                    assert_eq!(*ids.entry(name).or_insert(*id), *id, "{name:?}");
+                    assert_eq!(e.token_id(name.0, &name.1), Some(*id));
+                    assert_eq!(e.token_name(*id).as_ref(), Some(name));
+                }
+            }
+            let distinct: std::collections::HashSet<u64> = ids.values().copied().collect();
+            assert_eq!(distinct.len(), ids.len());
+            assert_eq!(e.core().catalog.tokens.len(), ids.len());
+        };
+        check(&e);
+        assert_intact(&e, "after the creators");
+        drop(e);
+        check(&crate::tx::tests::reopen(d.path()));
+    }
+}
+
+/// rmp #400: a batch keeps the input's order: names get their identifiers
+/// in the order the records name them, invalid records are reported among
+/// valid ones in file order, and a name too long for a token is still that
+/// record's own fault.
+#[test]
+fn a_batch_of_new_names_keeps_the_order_of_its_records() {
+    let long = "n".repeat(1015);
+    let text = format!(
+        "{{\"type\":\"node\",\"id\":\"1\",\"labels\":[\"L2\",\"L1\"],\"properties\":{{\"b\":1,\"a\":1}}}}\n\
+         nonsense\n\
+         {{\"type\":\"node\",\"id\":\"2\",\"properties\":{{\"{long}\":1}}}}\n\
+         {{\"type\":\"node\",\"id\":\"1\",\"properties\":{{\"c\":1}}}}\n\
+         {{\"type\":\"node\",\"id\":\"3\",\"labels\":[\"L1\",\"L3\"]}}\n\
+         {{\"type\":\"relationship\",\"id\":\"4\",\"label\":\"T\",\"start\":{{\"id\":\"1\"}},\"end\":{{\"id\":\"3\"}}}}\n"
+    );
+    for mode in MODES {
+        let (d, e) = crate::tx::tests::db();
+        let dir = files_dir(&d, "x");
+        let mut req = write_input(&dir, Format::JsonLines, text.as_bytes(), mode);
+        req.on_invalid = OnInvalid::Skip;
+        let s = import(&e, &req).unwrap();
+        assert_eq!((s.nodes, s.edges, s.invalid), (2, 1, 3), "{mode:?}");
+        let mut lines: Vec<(u64, String)> = report_lines(&dir, "r")
+            .iter()
+            .map(|l| {
+                (
+                    l["record"].as_u64().unwrap(),
+                    l["gqlstatus"].as_str().unwrap().into(),
+                )
+            })
+            .collect();
+        if mode == ImportMode::FastLoad {
+            // It finds duplicates after the whole pass.
+            lines.sort();
+        }
+        let want = [
+            (2, "22N05".into()),
+            (3, "22N11".into()),
+            (4, "22N05".into()),
+        ];
+        assert_eq!(lines, want, "{mode:?}");
+        let names: Vec<String> = e
+            .core()
+            .catalog
+            .tokens
+            .all()
+            .into_iter()
+            .map(|t| t.2)
+            .collect();
+        assert_eq!(names, ["L2", "L1", "a", "b", "c", "L3", "T"], "{mode:?}");
+        assert_intact(&e, "ordered batch");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// rmp #398: a dump whose checksums hold and whose catalog does not.
+
+/// The database whose dump is mutated: two graph types, a typed and an
+/// open graph and the default graph, with data, an index and constraints.
+fn dump_to_mutate() -> Vec<u8> {
+    let (d, e) = crate::tx::tests::db();
+    for q in [
+        "CREATE GRAPH TYPE /public/gt {(a:A {x INT}), (b:B {s STRING, y FLOAT}), \
+         (a)-[:K {w INT}]->(b)}",
+        "CREATE GRAPH TYPE /public/other {(c:C {z BOOL})}",
+        "CREATE GRAPH /public/tg TYPED /public/gt",
+        "CREATE GRAPH /public/og ANY",
+        "USE /public/tg INSERT (:A {x:1})-[:K {w:3}]->(:B {s:'t'})",
+        "USE /public/og INSERT (:P {id:1})",
+        "INSERT (:P {id:1,s:'a'})-[:R {w:1}]->(:P {id:2,s:'b'})",
+    ] {
+        rows(&e, q);
+    }
+    let token = |k, n: &str| e.token(k, n).unwrap();
+    let (p, r) = (
+        token(TokenKind::Label, "P"),
+        token(TokenKind::EdgeType, "R"),
+    );
+    let id = token(TokenKind::PropertyKey, "id");
+    let s = token(TokenKind::PropertyKey, "s");
+    let w = token(TokenKind::PropertyKey, "w");
+    let og = crate::ops::bulk::import::graph_at(&e, "/public/og")
+        .unwrap()
+        .0;
+    let ix = e
+        .create_index(
+            DEFAULT_GRAPH_ID,
+            SchemaKind::Range,
+            Entity::Node,
+            p,
+            &[s, id],
+        )
+        .unwrap();
+    e.wait_index(ix).unwrap();
+    for (graph, kind, entity, t, prop) in [
+        (DEFAULT_GRAPH_ID, SchemaKind::Unique, Entity::Node, p, id),
+        (DEFAULT_GRAPH_ID, SchemaKind::Exists, Entity::Edge, r, w),
+        (og, SchemaKind::NodeKey, Entity::Node, p, id),
+    ] {
+        e.create_constraint(graph, kind, entity, t, &[prop])
+            .unwrap();
+    }
+    let dir = files_dir(&d, "x");
+    export::stored(&e, Stored::Database, Format::Dump, &dir, &["db"], &allow).unwrap();
+    std::fs::read(dir.join("db")).unwrap()
+}
+
+/// The start and payload length of each block of dump `b`.
+fn blocks_of(b: &[u8]) -> Vec<(usize, usize)> {
+    let mut at = 21;
+    let mut out = Vec::new();
+    while at < b.len() {
+        let n = u32::from_le_bytes(b[at + 1..at + 5].try_into().unwrap()) as usize;
+        out.push((at, n));
+        at += 9 + n;
+    }
+    out
+}
+
+/// Dump `good` with the catalog `c` and the definitions `defs`.
+fn with_catalog(good: &[u8], c: &DumpCatalog, defs: &[SchemaDef]) -> Vec<u8> {
+    let mut b = Vec::new();
+    DumpWriter::new(&mut b, Scope::Database, c)
+        .unwrap()
+        .finish(defs)
+        .unwrap();
+    let (old, new) = (blocks_of(good), blocks_of(&b));
+    let block = |b: &[u8], (at, n): (usize, usize)| b[at..at + 9 + n].to_vec();
+    let mut out = b[..21].to_vec();
+    out.extend(block(&b, new[0]));
+    for (at, n) in &old[1..old.len() - 2] {
+        out.extend(block(good, (*at, *n)));
+    }
+    out.extend(block(&b, new[1]));
+    out.extend(block(good, old[old.len() - 1]));
+    out
+}
+
+/// One of `v`, drawn from `rng`.
+fn pick<T: Clone>(rng: &mut impl rand::Rng, v: &[T]) -> T {
+    v[rng.random_range(0..v.len())].clone()
+}
+
+/// Dump `good` with one or two changes, its checksums right: random bytes
+/// of a graph type, of the catalog block or of the definitions block, or a
+/// reference to another object, token, kind or definition.
+fn mutate(good: &[u8], d: &Dump<'_>, rng: &mut impl rand::Rng) -> Vec<u8> {
+    let mut c = d.catalog.clone();
+    let mut defs = d.definitions.clone();
+    let byte = |b: &mut Vec<u8>, rng: &mut dyn rand::Rng| {
+        let i = rng.random_range(0..b.len());
+        b[i] = match rng.random_range(0..4) {
+            0 => b[i].wrapping_add(1),
+            1 => b[i].wrapping_sub(1),
+            2 => 0,
+            _ => rng.random(),
+        };
+    };
+    let kind = rng.random_range(0..4);
+    if kind == 0 {
+        // Bytes of the catalog or the definitions block.
+        let mut b = good.to_vec();
+        let all = blocks_of(good);
+        let (at, n) = pick(rng, &[all[0], all[all.len() - 2]]);
+        let mut p = b[at + 5..at + 5 + n].to_vec();
+        for _ in 0..rng.random_range(1..3) {
+            byte(&mut p, rng);
+        }
+        b[at + 5..at + 5 + n].copy_from_slice(&p);
+        let crc = crc32c::crc32c(&b[at..at + 5 + n]);
+        b[at + 5 + n..at + 9 + n].copy_from_slice(&crc.to_le_bytes());
+        return b;
+    }
+    let ids: Vec<u64> = c.objects.iter().map(|o| o.id).chain([0, 999]).collect();
+    let tokens: Vec<u64> = c.tokens.iter().map(|t| t.0).chain([0, 999]).collect();
+    let def_ids: Vec<u64> = defs.iter().map(|d| d.id).chain([0, 999]).collect();
+    for _ in 0..rng.random_range(1..3) {
+        let i = rng.random_range(0..c.objects.len());
+        let j = rng.random_range(0..defs.len());
+        match (kind, rng.random_range(0..6)) {
+            // Bytes of an encoded graph type.
+            (1, _) => {
+                let types: Vec<usize> = (0..c.objects.len())
+                    .filter(|&i| !c.objects[i].definition.is_empty())
+                    .collect();
+                byte(&mut c.objects[pick(rng, &types)].definition, rng);
+            }
+            // An object's references.
+            (2, 0) => c.objects[i].id = pick(rng, &ids),
+            (2, 1) => c.objects[i].parent = pick(rng, &ids),
+            (2, 2) => {
+                c.objects[i].kind = pick(
+                    rng,
+                    &[
+                        ObjectKind::Directory,
+                        ObjectKind::Schema,
+                        ObjectKind::GraphType,
+                        ObjectKind::Graph,
+                    ],
+                );
+            }
+            (2, 3) => c.objects[i].name = pick(rng, &["", "lpg", "public", "gt", "new"]).into(),
+            (2, _) => {
+                let graphs: Vec<usize> = (0..c.objects.len())
+                    .filter(|&i| c.objects[i].kind == ObjectKind::Graph)
+                    .collect();
+                if !graphs.is_empty() {
+                    c.objects[pick(rng, &graphs)].graph_type = pick(rng, &ids);
+                }
+            }
+            // A definition's.
+            (_, 0) => defs[j].graph = pick(rng, &ids),
+            (_, 1) => defs[j].token = pick(rng, &tokens),
+            (_, 2) => defs[j].props = vec![pick(rng, &tokens); rng.random_range(0..3)],
+            (_, 3) => defs[j].link = pick(rng, &def_ids),
+            (_, 4) => defs[j].id = pick(rng, &def_ids),
+            _ => defs[j].kind = defs[rng.random_range(0..defs.len())].kind,
+        }
+    }
+    with_catalog(good, &c, &defs)
+}
+
+/// Fails unless every graph of `e` answers reads and writes: a statement
+/// may be refused for its data (a constraint, a type rule), never for the
+/// state of the database.
+fn assert_usable(e: &Engine, what: &str) {
+    let graphs: Vec<String> = {
+        let mut tx = e.begin(Isolation::Snapshot).unwrap();
+        let public = tx.children(DEFAULT_SCHEMA_ID).unwrap();
+        tx.abort();
+        public
+            .iter()
+            .filter(|o| o.kind == ObjectKind::Graph)
+            .map(|o| o.name.to_string())
+            .collect()
+    };
+    for g in graphs {
+        for q in [
+            "MATCH (n) RETURN n",
+            "MATCH (a)-[e]->(b) RETURN a, e, b",
+            "MATCH (n:P) WHERE n.id = 1 RETURN n.s AS s",
+            "INSERT (:A {x:9})",
+            "INSERT (:P {id:77,s:'z'})-[:R {w:2}]->(:P {id:78})",
+        ] {
+            let q = format!("USE /public/`{}` {q}", g.replace('`', "``"));
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            let r = match rows_in(&mut tx, &q, &Params::new()) {
+                Ok(_) => tx.commit().map_err(Error::from),
+                Err(err) => {
+                    tx.abort();
+                    Err(err)
+                }
+            };
+            if let Err(err) = r {
+                assert!(
+                    ["22N77", "22N78", "22N79", "22N80", "G2000"].contains(&err.code()),
+                    "{what}: {q}: {err}"
+                );
+            }
+        }
+    }
+    assert_intact(e, what);
+}
+
+lpg_test! {
+    /// rmp #398: 1 000 dumps with valid checksums and a changed graph type,
+    /// object, definition or catalog byte each end in a refused import that
+    /// leaves the database as it was, or in graphs whose reads and inserts
+    /// work.
+    fn a_mutated_dump_is_refused_or_gives_working_graphs(ctx) {
+        let good = dump_to_mutate();
+        let file = Memory(good.clone());
+        let d = verify(&file, "good", None, &|| Ok(())).unwrap();
+        d.check_catalog().unwrap();
+        let mut rng = ctx.stream("mutations");
+        let (mut refused, mut accepted) = (0, 0);
+        let mut target = None;
+        for i in 0..1_000 {
+            // The first is the dump itself.
+            let b = if i == 0 { good.clone() } else { mutate(&good, &d, &mut rng) };
+            let (dir, e) = target.take().unwrap_or_else(crate::tx::tests::db);
+            let files = files_dir(&dir, "x");
+            std::fs::write(files.join("m"), &b).unwrap();
+            let _ = std::fs::remove_file(files.join("r"));
+            let tokens = e.core().catalog.tokens.len();
+            let req = ImportRequest::new(Format::Dump, ImportTarget::Database, &files, "m", "r");
+            match import(&e, &req) {
+                Ok(_) => {
+                    accepted += 1;
+                    assert_usable(&e, &format!("mutation {i}"));
+                }
+                Err(err) => {
+                    assert_ne!(err.code(), "50N00", "mutation {i}: {err}");
+                    assert_ne!(i, 0, "{err}");
+                    refused += 1;
+                    let objects = e.core().catalog.objects().len();
+                    if objects == 2 && tokens == e.core().catalog.tokens.len() {
+                        // Nothing changed: the next mutation may use it.
+                        target = Some((dir, e));
+                    } else {
+                        // A graph's records failed after the catalog's
+                        // commit (TS-26 Database-scope import).
+                        assert_usable(&e, &format!("mutation {i} ({err})"));
+                    }
+                }
+            }
+        }
+        println!("MUTATIONS refused {refused} accepted {accepted}");
+        assert!(refused > 300 && accepted > 10, "{refused} {accepted}");
+    }
+}
+
+/// rmp #398: each broken reference that the creation of the objects does
+/// not notice, and the bytes of a graph type changed, is refused with 22N05
+/// before anything changes.
+#[test]
+fn a_dump_with_a_broken_catalog_is_refused_and_changes_nothing() {
+    type Change = fn(&mut DumpCatalog, &mut Vec<SchemaDef>);
+    let good = dump_to_mutate();
+    let file = Memory(good.clone());
+    let d = verify(&file, "good", None, &|| Ok(())).unwrap();
+    let cases: [(&str, Change); 9] = [
+        ("graph type bytes", |c, _| {
+            let t = c.objects.iter_mut().find(|o| o.name == "gt").unwrap();
+            *t.definition.last_mut().unwrap() = 0xFF;
+        }),
+        ("graph type rules", |c, _| {
+            // A node type without labels, no edge types.
+            let t = c.objects.iter_mut().find(|o| o.name == "gt").unwrap();
+            t.definition = vec![1, 1, 0, 0, 0];
+        }),
+        ("the type of a graph is a graph", |c, _| {
+            let id = c.objects.iter().find(|o| o.name == "og").unwrap().id;
+            let t = c.objects.iter_mut().find(|o| o.name == "tg").unwrap();
+            t.graph_type = id;
+        }),
+        ("a definition on a graph type", |c, defs| {
+            defs[0].graph = c.objects.iter().find(|o| o.name == "gt").unwrap().id;
+        }),
+        ("a definition on a schema", |_, defs| {
+            defs[0].graph = DEFAULT_SCHEMA_ID;
+        }),
+        ("a definition of another kind of token", |_, defs| {
+            let i = defs
+                .iter()
+                .position(|d| d.kind == SchemaKind::Exists)
+                .unwrap();
+            defs[i].token = defs[i].props[0];
+        }),
+        ("a constraint without its index", |_, defs| {
+            defs.retain(|d| d.kind.is_index() == (d.link == 0));
+            defs.iter_mut().for_each(|d| d.link = 0);
+        }),
+        ("/public is a directory", |c, _| {
+            let t = c.objects.iter_mut().find(|o| o.name == "public").unwrap();
+            t.kind = ObjectKind::Directory;
+        }),
+        ("a token defined twice", |c, _| {
+            let t = c.tokens[0].clone();
+            c.tokens.push(t);
+        }),
+    ];
+    let (dir, e) = crate::tx::tests::db();
+    let files = files_dir(&dir, "x");
+    for (what, change) in cases {
+        let (mut c, mut defs) = (d.catalog.clone(), d.definitions.clone());
+        change(&mut c, &mut defs);
+        std::fs::write(files.join("m"), with_catalog(&good, &c, &defs)).unwrap();
+        let _ = std::fs::remove_file(files.join("r"));
+        let req = ImportRequest::new(Format::Dump, ImportTarget::Database, &files, "m", "r");
+        let err = import(&e, &req).expect_err(what);
+        assert_eq!(err.code(), "22N05", "{what}: {err}");
+        assert_eq!(e.core().catalog.objects().len(), 2, "{what}");
+        assert_eq!(e.core().catalog.tokens.len(), 0, "{what}");
+        assert_eq!(e.core().catalog.schema().len(), 2, "{what}");
+    }
+    assert_usable(&e, "after the refusals");
+}

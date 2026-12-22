@@ -122,8 +122,9 @@ pub(crate) struct Mvcc {
     pub(crate) serializable: Readers,
     /// Committed write-key sets.
     pub(crate) committed: Committed,
-    /// The lock table.
-    pub(crate) locks: LockTable,
+    /// The lock table, shared with the statuses whose stops end its waits
+    /// ([`super::status::Status`]).
+    pub(crate) locks: crate::sync::Arc<LockTable>,
     /// Garbage-collection wake-up.
     gc: Mutex<GcSignal>,
     gc_cv: Condvar,

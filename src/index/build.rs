@@ -67,7 +67,7 @@ use super::{
 use crate::catalog::CATALOG_TREE;
 use crate::storage::btree::bulk::SortedEntries;
 use crate::storage::btree::{Keys, Write};
-use crate::storage::engine::{Core, Engine};
+use crate::storage::engine::{Core, Engine, guard_thread};
 use crate::storage::error::{Error, Result, Violation};
 use crate::storage::graph::element_of;
 use crate::storage::sort::{MIN_MEMORY, Sorted};
@@ -219,7 +219,19 @@ fn spawn(engine: &Engine, index: u64) -> Result<()> {
         .name("lpg-index-build".to_owned())
         .spawn(move || {
             let e = Engine::handle(core);
-            build(&e, index)
+            let health = &e.core().health;
+            let r = guard_thread(health, "lpg-index-build", || build(&e, index))?;
+            if let Err(err) = &r {
+                tracing::error!(
+                    target: "lpg::background",
+                    thread = "lpg-index-build",
+                    index,
+                    error = %err,
+                    unusable = health.is_unusable(),
+                    "an index build failed; the next open builds the index again"
+                );
+            }
+            r
         })?;
     engine.core().builds.threads().push((index, handle));
     Ok(())
@@ -774,6 +786,10 @@ impl Engine {
         };
         let mut err = None;
         store.scan_prefix_stamped(elements, b"", |k, v, st| {
+            if let Err(x) = self.check_stopped() {
+                err = Some(x);
+                return false;
+            }
             if st.deleted != 0 {
                 return true;
             }

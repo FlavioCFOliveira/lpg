@@ -21,22 +21,27 @@
 //! magnitude as floats, which import keeps (TS-26).
 //!
 //! The reader reads its file twice, nodes first, then edges (TS-26
-//! Records); each line is one `serde_json::from_slice` call.
+//! Records); each line is one `serde_json::from_slice` call. The memory of
+//! a long line is charged to the cap before it is parsed ([`json_memory`];
+//! rmp #387).
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value as Json};
 
 use super::ExportSummary;
 use super::export::{ContentsMap, EdgeOut, NodeOut, Rows, each_edge_tx, each_node};
-use super::files::{Reader, Writer, io_error};
-use super::model::{EdgeIn, Invalid, NodeIn, Pos, Sink, Source, give, lexical_error};
+use super::files::{BUFFER, Reader, RecordMemory, SMALL_TEXT, TEXT_COPIES, Writer, io_error};
+use super::model::{
+    EdgeIn, Invalid, NodeIn, Pos, Sink, Source, give, lexical_error, nested_memory,
+};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::storage::Storage;
 use crate::storage::engine::Engine;
 use crate::storage::graph::Graph;
+use crate::storage::pool::Pool;
 use crate::sync::Arc;
 use crate::tx::Transaction;
 use crate::types::Value;
@@ -265,12 +270,19 @@ pub(crate) struct Input<'s> {
     storage: &'s dyn Storage,
     location: PathBuf,
     name: Arc<str>,
+    pool: &'s Pool,
 }
 
 impl<'s> Input<'s> {
-    pub(crate) fn new(storage: &'s dyn Storage, location: &Path, name: &str) -> Input<'s> {
+    pub(crate) fn new(
+        storage: &'s dyn Storage,
+        location: &Path,
+        name: &str,
+        pool: &'s Pool,
+    ) -> Input<'s> {
         Input {
             storage,
+            pool,
             location: location.to_path_buf(),
             name: Arc::from(name),
         }
@@ -279,32 +291,104 @@ impl<'s> Input<'s> {
     /// Calls `f` with each non-empty line's number and object.
     fn lines(&self, f: &mut LineFn<'_>) -> Result<(), Error> {
         let r = Reader::open(self.storage, &self.location, &self.name)?;
-        each_line(r, &self.name, f)
+        each_line(r, &self.name, Some(self.pool), f)
+    }
+}
+
+/// Bytes charged per array item or object of a JSON line: the slots of the
+/// parsed array and of the list value made from it, doubled as they grow.
+/// A fixed estimate above what `tests::robust` measures.
+const JSON_ITEM: u64 = 160;
+
+/// Bytes charged per object field besides [`JSON_ITEM`]: its place in the
+/// parsed map, its key, and the property and token names made from it.
+const JSON_FIELD: u64 = 320;
+
+/// The memory a JSON line takes when it is parsed and converted, from its
+/// text: its copies, and its items and fields outside strings.
+fn json_memory(text: &[u8]) -> u64 {
+    let (mut items, mut fields) = (1u64, 0u64);
+    let (mut string, mut escaped) = (false, false);
+    for &b in text {
+        if string {
+            string = escaped || b != b'"';
+            escaped = !escaped && b == b'\\';
+            continue;
+        }
+        match b {
+            b'"' => string = true,
+            b',' | b'[' | b'{' => items += 1,
+            b':' => fields += 1,
+            _ => {}
+        }
+    }
+    TEXT_COPIES * text.len() as u64 + JSON_ITEM * items + JSON_FIELD * fields
+}
+
+/// The memory of the lists and records that the tagged objects of `j` hold
+/// as text ([`nested_memory`]). serde_json bounds the depth of `j` to 128.
+fn tagged_memory(j: &Json) -> u64 {
+    match j {
+        Json::Array(a) => a.iter().map(tagged_memory).sum(),
+        Json::Object(m) => match (m.get(TYPE), m.get(VALUE)) {
+            (Some(Json::String(t)), Some(Json::String(text))) => nested_memory(t, text),
+            _ => m.values().map(tagged_memory).sum(),
+        },
+        _ => 0,
     }
 }
 
 /// Calls `f` with each non-empty line of `r` and its object, or an
 /// invalid record for a line that is not a JSON object (the reader of
-/// [`Input`] and of the `jsonl_read` fuzz target).
+/// [`Input`] and of the `jsonl_read` fuzz target). A long line's memory is
+/// charged to `pool` as it is read, then before it is parsed.
 pub(crate) fn each_line(
     mut r: impl BufRead,
     name: &Arc<str>,
+    pool: Option<&Pool>,
     f: &mut LineFn<'_>,
 ) -> Result<(), Error> {
+    let mut mem = RecordMemory::new(pool);
     let mut buf = Vec::new();
     let mut n = 0u64;
     loop {
         buf.clear();
-        if r.read_until(b'\n', &mut buf).map_err(io_error)? == 0 {
+        if buf.capacity() > 2 * BUFFER {
+            buf = Vec::new();
+        }
+        mem.end();
+        loop {
+            let got = r
+                .by_ref()
+                .take(BUFFER as u64)
+                .read_until(b'\n', &mut buf)
+                .map_err(io_error)?;
+            if got < BUFFER || buf.last() == Some(&b'\n') {
+                break;
+            }
+            // The buffer doubles as it grows.
+            mem.need(2 * (buf.len() + BUFFER) as u64)?;
+        }
+        if buf.is_empty() {
             return Ok(());
         }
         n += 1;
+        let long = buf.len() > SMALL_TEXT;
+        if buf.capacity() > 2 * BUFFER {
+            buf.shrink_to_fit();
+        }
         let text = buf.strip_suffix(b"\n").unwrap_or(&buf);
         let text = text.strip_suffix(b"\r").unwrap_or(text);
         if text.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let item = match serde_json::from_slice::<Json>(text) {
+        let memory = if long { json_memory(text) } else { 0 };
+        mem.need(memory)?;
+        let parsed = serde_json::from_slice::<Json>(text);
+        if long && let Ok(j) = &parsed {
+            mem.need(memory + tagged_memory(j))?;
+        }
+        let item = match parsed {
             Ok(Json::Object(m)) => Ok(m),
             _ => Err(Invalid::new(
                 name,
@@ -448,7 +532,7 @@ impl Source for Input<'_> {
 pub(crate) fn read_all(data: &[u8]) -> u64 {
     let name: Arc<str> = Arc::from("fuzz");
     let mut n = 0u64;
-    let _ = each_line(data, &name, &mut |line, item| {
+    let _ = each_line(data, &name, None, &mut |line, item| {
         if let Ok(m) = item {
             let ok = match kind(&m) {
                 Some(true) => node_of(&name, line, &m).is_ok(),

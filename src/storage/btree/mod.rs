@@ -1265,6 +1265,13 @@ impl<'e> Store<'e> {
 
     /// Appends the `len` bytes of the overflow chain starting at `first` to
     /// `out`, holding one page latch at a time.
+    ///
+    /// The chain must end with the value's last byte. A chain that comes
+    /// back to one of its pages is found by Brent's method (R. P. Brent, "An
+    /// improved Monte Carlo factorization algorithm", BIT 20, 1980): the
+    /// walk compares each page with one marked at the last power of two of
+    /// its steps, so `out` grows to a few times the bytes of the chain's
+    /// distinct pages at most, whatever length is stored.
     fn read_overflow(&self, tree: Tree, len: u64, first: u64, out: &mut Vec<u8>) -> Result<()> {
         self.read_overflow_in(tree, len, first, out, None)
     }
@@ -1281,9 +1288,17 @@ impl<'e> Store<'e> {
     ) -> Result<()> {
         let start = out.len();
         let mut p = first;
+        let (mut mark, mut steps) = (NONE, 0u64);
         while ((out.len() - start) as u64) < len {
             if p == NONE {
                 return Err(self.corrupt(first, "overflow chain ends early"));
+            }
+            if p == mark {
+                return Err(self.corrupt(p, "overflow chain is a cycle"));
+            }
+            steps += 1;
+            if steps.is_power_of_two() {
+                mark = p;
             }
             let pin = self.pool.fetch_in(p, ring.as_deref_mut())?;
             let g = pin.read()?;
@@ -1295,7 +1310,7 @@ impl<'e> Store<'e> {
             out.extend_from_slice(bytes);
             p = next;
         }
-        if (out.len() - start) as u64 != len {
+        if (out.len() - start) as u64 != len || p != NONE {
             return Err(self.corrupt(first, "overflow chain longer than its value"));
         }
         Ok(())

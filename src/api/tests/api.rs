@@ -603,3 +603,106 @@ fn explain_plans_without_running_and_profile_measures() {
         db.close().await.unwrap();
     });
 }
+
+/// rmp #393: under the process umasks 0 and 0022, every file that create,
+/// open, backup, restore, export and a spill make has mode 0600 and every
+/// folder 0700 (TS-05 Modes): the umask only clears bits, and the default
+/// mode of a created file would leave it readable by every user.
+#[test]
+fn every_file_is_private_to_its_owner_whatever_the_umask() {
+    use crate::test_support::child;
+    use std::os::unix::fs::PermissionsExt;
+    const DIR: &str = "LPG_TEST_MODES_DIR";
+    /// Checks every entry below `dir` and returns their count.
+    fn check(dir: &Path, step: &str) -> usize {
+        let mut n = 0;
+        for f in std::fs::read_dir(dir).unwrap() {
+            let f = f.unwrap();
+            let m = f.metadata().unwrap();
+            let want = if m.is_dir() { 0o700 } else { 0o600 };
+            let mode = m.permissions().mode() & 0o7777;
+            assert_eq!(mode, want, "{step}: {} is {mode:o}", f.path().display());
+            n += 1;
+            if m.is_dir() {
+                n += check(&f.path(), step);
+            }
+        }
+        n
+    }
+    if child::role().is_some() {
+        let root = std::path::PathBuf::from(std::env::var_os(DIR).unwrap());
+        let sub = |name: &str| {
+            let d = root.join(name);
+            std::fs::create_dir(&d).unwrap();
+            d
+        };
+        // The mask is in force: the test's own folder shows it.
+        let mode = std::fs::metadata(sub("probe"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let umask = std::env::var("LPG_TEST_MODES_UMASK").unwrap();
+        assert_eq!(mode, 0o777 & !u32::from_str_radix(&umask, 8).unwrap());
+        let [db, artefact, restored, out, temp] =
+            ["db", "artefact", "restored", "out", "temp"].map(sub);
+        current(async {
+            let auth = TestAuth::new();
+            let options = || Options::new(auth.clone()).with_temp_dirs(vec![temp.clone()]);
+            let e = Database::create(&db, no_flush(), CAP, OWNER, options())
+                .await
+                .unwrap();
+            assert!(check(&db, "create") >= 5);
+            let s = session(&e, OWNER).await;
+            rows(&s, "INSERT (:M {v: 1})").await;
+            drop(s);
+            e.close().await.unwrap();
+            let e = Database::open(&db, Arc::new(crate::storage::FsStorage), CAP, options())
+                .await
+                .unwrap();
+            assert_eq!(check(&temp, "open: temporary directory"), 1);
+            let s = session(&e, OWNER).await;
+            rows(&s, "INSERT (:M {v: 2})").await;
+            check(&db, "open");
+            e.backup(&artefact).await.unwrap();
+            assert!(check(&artefact, "backup") >= 4);
+            let graph = crate::ExportScope::Graph("/public/lpg".into());
+            s.export(graph, crate::Format::JsonLines, &out, &["g.jsonl"])
+                .await
+                .unwrap();
+            assert!(check(&out, "export") >= 1);
+            drop(s);
+            e.close().await.unwrap();
+            let e = Database::restore(
+                &artefact,
+                &restored,
+                Arc::new(crate::storage::FsStorage),
+                CAP,
+                options(),
+            )
+            .await
+            .unwrap();
+            assert!(check(&restored, "restore") >= 5);
+            e.close().await.unwrap();
+            check(&restored, "close");
+        });
+        return;
+    }
+    let test = child::test_path(
+        module_path!(),
+        "every_file_is_private_to_its_owner_whatever_the_umask",
+    );
+    for umask in ["0", "0022"] {
+        let d = graph_dir();
+        let vars = [
+            (DIR, d.path().as_os_str()),
+            ("LPG_TEST_MODES_UMASK", std::ffi::OsStr::new(umask)),
+        ];
+        let out = child::run_with_umask(umask, &test, "modes", &vars);
+        assert!(
+            out.status.success(),
+            "umask {umask}:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

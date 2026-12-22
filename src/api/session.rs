@@ -5,7 +5,6 @@
 use std::time::Duration;
 
 use super::database::{DbInner, TxShared, ended};
-use super::status::Reason;
 use super::stream::{End, ResultStream};
 use super::{Parameters, blocking};
 use crate::auth::{self, Action, Object, Request};
@@ -20,18 +19,30 @@ use crate::query::bound::SessionCmd;
 use crate::query::exec::{self, Cursor};
 use crate::query::plan::Description;
 use crate::query::span::Spanned;
-use crate::storage::error::Error as StorageError;
+use crate::storage::engine::Engine;
 use crate::sync::atomic::{AtomicBool, Ordering};
 use crate::sync::{Arc, Mutex, PoisonError};
 use crate::tx::Isolation;
+use crate::tx::status::{Reason, Status};
 
 pub use crate::index::PropertyType;
 
 /// The resource limits of a transaction (FR-API-007, FR-LIM-002). Each is
 /// optional and none has a default: `Limits::default()` sets none.
+///
+/// **An open transaction holds back space.** While a transaction is open,
+/// the database keeps every version its snapshot may still read, so one
+/// left open and idle makes the data file grow with every update of
+/// others. Without a time limit nothing ends it: set [`Limits::time`], or
+/// watch the metric `transaction.oldest_snapshot_age`
+/// ([`crate::obs::names::transactions::OLDEST_SNAPSHOT_AGE`]) and end it
+/// with [`Session::terminate_transaction`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Limits {
-    /// Time, measured from the start of the transaction.
+    /// Time, measured from the start of the transaction, waits for locks
+    /// and for the authoriser included; at its end the transaction fails
+    /// with 25N14. It also limits an import, a graph or database export and
+    /// an index or constraint creation.
     pub time: Option<Duration>,
     /// Bytes the transaction may hold from the memory accountant: its
     /// operators' reservations, its writes and the old versions they create
@@ -128,6 +139,9 @@ struct SessionState {
     /// The active transaction (FR-GQL-005): one at most, begun by `START
     /// TRANSACTION` or [`Session::begin`].
     active: Option<Arc<TxShared>>,
+    /// The status of the request that runs ([`Busy`]), for
+    /// [`Session::cancel`].
+    running: Option<Arc<Status>>,
 }
 
 /// The shared state of a session.
@@ -153,30 +167,110 @@ impl Drop for SessionInner {
             .active
             .take();
         if let Some(t) = t {
-            t.status.stop(Reason::Terminated);
-            self.db.abort_tx(&t);
+            self.db.abandon(&t);
         }
     }
 }
 
-/// The session's busy flag, held while a request runs (FR-SES-004).
-pub(crate) struct Busy(Arc<SessionInner>);
+/// The session's busy flag, held while a request runs (FR-SES-004), with
+/// the request's status. The thread that does the request's work holds it,
+/// so a session whose caller dropped the request's future stays busy until
+/// the work has stopped (rmp #425).
+pub(crate) struct Busy {
+    pub(crate) session: Arc<SessionInner>,
+    /// The active transaction's status, or a new one, which the request's
+    /// own transaction or operation takes.
+    pub(crate) status: Arc<Status>,
+}
 
 impl Drop for Busy {
     fn drop(&mut self) {
-        self.0.busy.store(false, Ordering::Release);
+        self.session.state().running = None;
+        self.session.busy.store(false, Ordering::Release);
+    }
+}
+
+/// Cancels the request of `status` when dropped before it is disarmed: the
+/// caller has dropped the future that awaits the request (rmp #390).
+pub(crate) struct StopOnDrop<'a> {
+    db: &'a DbInner,
+    status: &'a Arc<Status>,
+    armed: bool,
+}
+
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.db.cancel_abandoned(self.status);
+        }
+    }
+}
+
+/// Awaits `work`, the request of `status`, cancelling it if this future is
+/// dropped first.
+pub(crate) async fn stoppable<T>(
+    db: &DbInner,
+    status: &Arc<Status>,
+    work: impl Future<Output = T>,
+) -> T {
+    let mut guard = StopOnDrop {
+        db,
+        status,
+        armed: true,
+    };
+    let r = work.await;
+    guard.armed = false;
+    r
+}
+
+/// The transaction of a request that the request itself must end: dropped,
+/// it ends the transaction if the request did not (rmp #407). It does
+/// nothing for a request of the session's transaction that keeps it.
+pub(crate) struct Owned {
+    session: Arc<SessionInner>,
+    pub(crate) tx: Arc<TxShared>,
+    pub(crate) end: End,
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if self.end != End::Keep {
+            self.session.db.abandon(&self.tx);
+            self.session.clear(&self.tx);
+        }
     }
 }
 
 impl SessionInner {
-    /// Takes the busy flag.
+    /// Takes the busy flag for a request in the active transaction, or in
+    /// one of its own.
     ///
     /// # Errors
     ///
-    /// 08N09 after the database's `close`; 08000 on a closed session;
-    /// 25N03 while another request of the session runs.
+    /// 08N09 after the database's `close`, and while it waits unless the
+    /// session has an active transaction; 08000 on a closed session; 25N03
+    /// while another request of the session runs.
     pub(crate) fn acquire(self: &Arc<Self>) -> Result<Busy, Error> {
+        if self.active().is_some() {
+            self.db.check_not_closed()?;
+        } else {
+            self.db.check_open()?;
+        }
+        self.take_busy(false)
+    }
+
+    /// Takes the busy flag for an operation, which runs transactions of its
+    /// own: its status is never the active transaction's.
+    ///
+    /// # Errors
+    ///
+    /// As [`SessionInner::acquire`]; 08N09 while `close` waits.
+    pub(crate) fn acquire_operation(self: &Arc<Self>) -> Result<Busy, Error> {
         self.db.check_open()?;
+        self.take_busy(true)
+    }
+
+    fn take_busy(self: &Arc<Self>, operation: bool) -> Result<Busy, Error> {
         if self.closed.load(Ordering::Acquire) {
             return Err(session_closed());
         }
@@ -190,7 +284,19 @@ impl SessionInner {
                 "concurrent access violation: another request of the session is running",
             ));
         }
-        Ok(Busy(self.clone()))
+        let status = {
+            let mut st = self.state();
+            let status = match &st.active {
+                Some(t) if !operation => t.status.clone(),
+                _ => self.db.new_status(),
+            };
+            st.running = Some(status.clone());
+            status
+        };
+        Ok(Busy {
+            session: self.clone(),
+            status,
+        })
     }
 
     fn state(&self) -> crate::sync::MutexGuard<'_, SessionState> {
@@ -227,8 +333,44 @@ impl SessionInner {
         self.closed.store(true, Ordering::Release);
         let t = self.state().active.take();
         if let Some(t) = t {
-            self.db.abort_tx(&t);
+            self.db.abandon(&t);
         }
+    }
+
+    fn limits(&self) -> Limits {
+        *self.limits.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `f` as operation `what` ([`DbInner::begin_operation`]) of the
+    /// request of `status`, with an engine handle that the status stops.
+    fn operation<T>(
+        &self,
+        what: &str,
+        status: &Arc<Status>,
+        f: impl FnOnce(&Engine) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        // Dropped after `engine`: `close` waits for it.
+        let _listed = self
+            .db
+            .begin_operation(&self.principal, &self.limits(), what, status)?;
+        let engine = self.db.engine_handle()?.with_status(status.clone());
+        f(&engine)
+    }
+
+    /// Asks the authoriser one request on the catalog object at `path`,
+    /// until it answers or `status` is stopped.
+    fn ask(
+        &self,
+        action: Action,
+        path: String,
+        owner: String,
+        status: &Arc<Status>,
+    ) -> Result<(), Error> {
+        self.db.authorise_blocking(
+            &self.principal,
+            &[(action, Object::Catalog(path), owner)],
+            Some(status),
+        )
     }
 
     /// Runs `f` on the active transaction, or on a transaction of its own
@@ -236,36 +378,46 @@ impl SessionInner {
     /// FR-CAT-004).
     fn in_transaction<T>(
         &self,
+        status: &Arc<Status>,
         f: impl FnOnce(&mut crate::tx::Transaction) -> Result<T, Error>,
     ) -> Result<T, Error> {
         if let Some(t) = self.active() {
             t.status.check()?;
-            let mut g = t.slot.lock().unwrap_or_else(PoisonError::into_inner);
-            let tx = g.as_mut().ok_or_else(ended)?;
-            return f(tx).inspect_err(|_| fail_in(tx));
+            let mut tx = self.db.checkout(&t)?;
+            return f(&mut tx).inspect_err(|_| tx.fail_active());
         }
-        let limits = *self.limits.lock().unwrap_or_else(PoisonError::into_inner);
         let t = self.db.begin_tx(
             &self.principal,
             Isolation::Serializable,
-            &limits,
+            &self.limits(),
             Parameters::new(),
+            status,
         )?;
-        let r = {
-            let mut g = t.slot.lock().unwrap_or_else(PoisonError::into_inner);
-            let tx = g.as_mut().ok_or_else(ended)?;
-            f(tx)
-        };
+        let r = self.db.checkout(&t).and_then(|mut tx| f(&mut tx));
         match r {
             Ok(v) => {
                 self.db.commit_tx(&t)?;
                 Ok(v)
             }
             Err(e) => {
-                self.db.abort_tx(&t);
+                self.db.abandon(&t);
                 Err(e)
             }
         }
+    }
+}
+
+/// Reads the graph at the absolute path `graph` with `e`: its identifier,
+/// path and owner.
+fn graph_of(e: &Engine, graph: &str) -> Result<(u64, String, String), Error> {
+    let mut tx = e.begin(Isolation::Snapshot)?;
+    let names: Vec<&str> = graph.split('/').filter(|n| !n.is_empty()).collect();
+    match tx.resolve(&names)? {
+        Some(o) if o.kind == Kind::Graph => Ok((o.id, format!("/{}", names.join("/")), o.owner)),
+        _ => Err(Error::new(
+            codes::C22N51,
+            "graph reference not found: the path names no graph",
+        )),
     }
 }
 
@@ -274,20 +426,11 @@ fn session_closed() -> Error {
     Error::new(codes::C08000, "connection exception: the session is closed")
 }
 
-/// Aborts `tx` after a failed statement, leaving it in its slot so later
-/// statements fail with 25N05 (TS-20: a failed statement aborts its
-/// transaction).
-pub(crate) fn fail_in(tx: &mut crate::tx::Transaction) {
-    if tx.check_active().is_ok() {
-        tx.abort_with(StorageError::Aborted);
-    }
-}
-
 /// A statement opened in its transaction, authorised and not yet pulled.
+/// The cursor is dropped first, which releases the statement's memory.
 pub(crate) struct Opened {
-    pub(crate) tx: Arc<TxShared>,
     pub(crate) cursor: Cursor,
-    pub(crate) end: End,
+    pub(crate) owned: Owned,
     pub(crate) close: bool,
 }
 
@@ -303,14 +446,15 @@ fn end_of(e: Option<EndTransaction>) -> End {
 /// Parses, chooses the transaction for, binds, plans and authorises the
 /// request `text` (TS-02, TS-23; FR-GQL-005). `via` is the API
 /// transaction the request is made through, which must be the active one.
-/// Runs on a blocking thread.
+/// Runs on a request thread.
 pub(crate) fn open_request(
-    s: &Arc<SessionInner>,
+    busy: &Busy,
     text: &str,
     params: &Parameters,
     profiling: bool,
     via: Option<&Arc<TxShared>>,
 ) -> Result<Opened, Error> {
+    let (s, status) = (&busy.session, &busy.status);
     // A statement the plan cache holds compiled is not parsed again here
     // (rmp #220).
     let cached =
@@ -323,11 +467,11 @@ pub(crate) fn open_request(
             let ast = match crate::query::parser::parse_program(text) {
                 Ok(a) => a,
                 Err(e) => {
-                    if let Some(t) = s.active() {
-                        let mut g = t.slot.lock().unwrap_or_else(PoisonError::into_inner);
-                        if let Some(tx) = g.as_mut() {
-                            fail_in(tx);
-                        }
+                    // A failed statement aborts its transaction (TS-20).
+                    if let Some(t) = s.active()
+                        && let Ok(mut tx) = s.db.checkout(&t)
+                    {
+                        tx.fail_active();
                     }
                     return Err(e);
                 }
@@ -358,50 +502,47 @@ pub(crate) fn open_request(
             "invalid transaction termination: no transaction is active",
         ));
     }
-    let limits = *s.limits.lock().unwrap_or_else(PoisonError::into_inner);
     let (t, end) = match &st.active {
         Some(a) => (a.clone(), end_of(end)),
-        None if start => {
+        None => {
             let t = s.db.begin_tx(
                 &s.principal,
                 Isolation::Serializable,
-                &limits,
+                &s.limits(),
                 Parameters::new(),
+                status,
             )?;
-            st.active = Some(t.clone());
-            (t, end_of(end))
+            if start {
+                st.active = Some(t.clone());
+                (t, end_of(end))
+            } else {
+                (t, End::Auto)
+            }
         }
-        None => (
-            s.db.begin_tx(
-                &s.principal,
-                Isolation::Serializable,
-                &limits,
-                Parameters::new(),
-            )?,
-            End::Auto,
-        ),
     };
     let ctx = s.ctx(&st);
     drop(st);
-    let r = open_in(s, &t, text, params, profiling, &ctx, end == End::Auto);
-    match r {
-        Ok(cursor) => {
-            let close = cursor.control().close;
-            Ok(Opened {
-                tx: t,
-                cursor,
-                end,
-                close,
-            })
-        }
-        Err(e) => {
-            if end != End::Keep {
-                s.db.abort_tx(&t);
-                s.clear(&t);
-            }
-            Err(e)
-        }
-    }
+    // From here a failure or a panic ends the request's transaction.
+    let owned = Owned {
+        session: s.clone(),
+        tx: t,
+        end,
+    };
+    let cursor = open_in(
+        s,
+        &owned.tx,
+        text,
+        params,
+        profiling,
+        &ctx,
+        end == End::Auto,
+    )?;
+    let close = cursor.control().close;
+    Ok(Opened {
+        cursor,
+        owned,
+        close,
+    })
 }
 
 fn open_in(
@@ -413,15 +554,13 @@ fn open_in(
     ctx: &SessionCtx,
     auto_commit: bool,
 ) -> Result<Cursor, Error> {
-    let mut g = t.slot.lock().unwrap_or_else(PoisonError::into_inner);
-    let tx = g.as_mut().ok_or_else(ended)?;
+    let mut guard = s.db.checkout(t)?;
+    let tx = &mut *guard;
     // The request's own transaction, committed when its statement ends
     // (FR-GQL-005): a read statement in it drops its read set (rmp #243).
     tx.auto_commit = auto_commit;
-    if let Err(e) = t.status.check() {
-        fail_in(tx);
-        return Err(e);
-    }
+    // Given back stopped, the transaction is aborted.
+    t.status.check()?;
     // A statement of a transaction an earlier failure aborted fails with
     // 25N05, even one that reads nothing (TS-20).
     tx.check_active()?;
@@ -434,9 +573,9 @@ fn open_in(
     // TS-23: every pair the plan can perform, asked before any effect.
     let asked = cursor
         .requests(tx)
-        .and_then(|r| s.db.authorise_blocking(&s.principal, &r));
+        .and_then(|r| s.db.authorise_blocking(&s.principal, &r, Some(&t.status)));
     if let Err(e) = asked {
-        fail_in(tx);
+        tx.fail_active();
         return Err(e);
     }
     {
@@ -448,8 +587,8 @@ fn open_in(
             }
         }
     }
-    let shared = t.clone();
-    cursor.set_check(Arc::new(move |_| shared.status.check()));
+    let status = t.status.clone();
+    cursor.set_check(Arc::new(move |_| status.check()));
     Ok(cursor)
 }
 
@@ -493,6 +632,7 @@ impl Session {
                     current_schema: home_schema,
                     current_graph: home_graph,
                     active: None,
+                    running: None,
                 }),
                 busy: AtomicBool::new(false),
                 closed: AtomicBool::new(false),
@@ -528,12 +668,34 @@ impl Session {
             .unwrap_or_else(PoisonError::into_inner) = limits;
     }
 
+    /// Runs `f` on a request thread for the request of `busy`, cancelled if
+    /// the returned future is dropped first.
+    async fn request<T: Send + 'static>(
+        &self,
+        busy: Busy,
+        f: impl FnOnce(&SessionInner, &Arc<Status>) -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        let status = busy.status.clone();
+        let work = blocking(move || {
+            let r = f(&busy.session, &busy.status);
+            drop(busy);
+            r
+        });
+        stoppable(&self.inner.db, &status, work).await?
+    }
+
     /// Runs the GQL request `gql` with `parameters` (FR-API-001): in the
     /// active transaction if there is one, else in a transaction of its
     /// own committed when its last row is pulled (auto-commit). Session
     /// and transaction commands in the text act on the session as the API
     /// calls do (FR-GQL-005). A request without result columns runs to its
     /// end before `execute` returns.
+    ///
+    /// Dropping the future before it completes cancels the request, as
+    /// [`Session::cancel`] does: its transaction, the session's active one
+    /// included, is aborted, unless the commit of an auto-commit request
+    /// has begun, which then goes on to its end. The work stops at its next
+    /// check; until then the session is busy (25N03).
     ///
     /// # Errors
     ///
@@ -662,6 +824,9 @@ impl Session {
     /// | 205 | Transitive closure | no | `gds.transitiveClosure.stream`, `gds.transitiveClosure.write` |
     /// | 206 | Transitive reduction | no | `gds.transitiveReduction.stream`, `gds.transitiveReduction.write` |
     ///
+    /// Dropping the future before it completes cancels the request, as
+    /// [`Session::execute`] describes.
+    ///
     /// # Errors
     ///
     /// 42N08 if `name` is no algorithm routine; 22N11 for a key that is
@@ -679,6 +844,9 @@ impl Session {
     /// (FR-OBS-006); the stream's summary holds the profiled plan once its
     /// last row is pulled.
     ///
+    /// Dropping the future before it completes cancels the request, as
+    /// [`Session::execute`] describes.
+    ///
     /// # Errors
     ///
     /// As [`Session::execute`].
@@ -689,42 +857,51 @@ impl Session {
     /// The plan of `gql` with estimated rows, without running it
     /// (FR-OBS-005).
     ///
+    /// Dropping the future before it completes cancels the request, as
+    /// [`Session::execute`] describes.
+    ///
     /// # Errors
     ///
     /// The errors of parsing, binding and planning.
     pub async fn explain(&self, gql: &str, parameters: Parameters) -> Result<Description, Error> {
+        let parameters = crate::types::limits::Given(parameters);
         let busy = self.inner.acquire()?;
-        let s = self.inner.clone();
         let text = gql.to_string();
-        blocking(move || {
-            let _busy = busy;
+        self.request(busy, move |s, status| {
             let ctx = s.ctx(&s.state());
             match s.active() {
                 Some(t) => {
-                    let mut g = t.slot.lock().unwrap_or_else(PoisonError::into_inner);
-                    let tx = g.as_mut().ok_or_else(ended)?;
-                    exec::explain(&text, tx, &ctx, &parameters)
+                    let mut tx = s.db.checkout(&t)?;
+                    exec::explain(&text, &mut tx, &ctx, &parameters)
                 }
                 None => {
-                    let mut tx = s.db.engine_handle()?.begin(Isolation::Serializable)?;
-                    let r = exec::explain(&text, &mut tx, &ctx, &parameters);
-                    tx.abort();
-                    r
+                    let e = s.db.engine_handle()?.with_status(status.clone());
+                    let mut tx = e.begin(Isolation::Serializable)?;
+                    exec::explain(&text, &mut tx, &ctx, &parameters)
                 }
             }
         })
-        .await?
+        .await
     }
 
     /// Begins the session's transaction (FR-GQL-005, FR-TX-004) with
     /// `options`.
+    ///
+    /// An open transaction holds back space: the database keeps every
+    /// version its snapshot may read until it ends ([`Limits`]). End it
+    /// with [`Transaction::commit`] or [`Transaction::rollback`]; another
+    /// session of the same principal, or one the authoriser allows, ends it
+    /// with [`Session::terminate_transaction`].
+    ///
+    /// The future completes at its first poll; dropped before, it does
+    /// nothing.
     ///
     /// # Errors
     ///
     /// 25G01 if a transaction is active; 25N03, 08000 as
     /// [`Session::execute`].
     pub async fn begin(&self, options: TransactionOptions) -> Result<Transaction, Error> {
-        let _busy = self.inner.acquire()?;
+        let busy = self.inner.acquire()?;
         let mut st = self.inner.state();
         if st.active.is_some() {
             return Err(Error::new(
@@ -738,34 +915,48 @@ impl Session {
             options.isolation,
             &limits,
             options.metadata,
+            &busy.status,
         )?;
         st.active = Some(t.clone());
+        // Dropping `busy` takes the state's lock.
+        drop(st);
         Ok(Transaction {
             session: self.clone(),
             shared: t,
         })
     }
 
-    /// Cancels the session's running statement and its transaction
-    /// (FR-API-008, FR-API-009): the statement fails with 25N14 at its next
-    /// check and the transaction is aborted. Returns whether a transaction
-    /// was stopped; a commit under way is not.
+    /// Cancels the session's running request (FR-API-008, FR-API-009): a
+    /// statement, in the active transaction or auto-commit, from the call of
+    /// [`Session::execute`] until its stream ends; an import, an export or
+    /// an index or constraint creation. The request fails with 25N14 at its
+    /// next check, a wait for a lock or for the authoriser ends at once, and
+    /// its transaction is aborted. With no request running, cancels the
+    /// active transaction. Returns whether anything was stopped; a commit
+    /// under way is not.
     pub fn cancel(&self) -> bool {
-        self.inner
-            .active()
-            .is_some_and(|t| t.status.stop(Reason::Cancelled))
+        let status = {
+            let st = self.inner.state();
+            st.running
+                .clone()
+                .or_else(|| st.active.as_ref().map(|t| t.status.clone()))
+        };
+        status.is_some_and(|s| self.inner.db.stop(&s, Reason::Cancelled))
     }
 
     /// The active transactions the session's principal may see: its own,
-    /// and others' with the authoriser's consent (FR-OBS-003).
+    /// and others' with the authoriser's consent (FR-OBS-003). An import,
+    /// a graph or database export and an index or constraint creation are
+    /// listed too, their current query being the name of the operation.
+    ///
+    /// Dropping the future does nothing else.
     ///
     /// # Errors
     ///
     /// 08N09 after `close`.
     pub async fn list_transactions(&self) -> Result<Vec<TransactionInfo>, Error> {
-        self.inner.db.check_open()?;
-        let s = self.inner.clone();
-        let visible = blocking(move || s.db.visible(&s.principal)).await??;
+        self.inner.db.check_not_closed()?;
+        let visible = self.inner.db.visible(&self.inner.principal).await;
         Ok(visible
             .iter()
             .map(|t| TransactionInfo {
@@ -780,17 +971,22 @@ impl Session {
     }
 
     /// Terminates transaction `id` (FR-OBS-004): its running statement
-    /// fails with 25N14 and it is aborted. A principal may terminate its
+    /// fails with 25N14, as [`Session::cancel`] describes, and it is
+    /// aborted: its locks, its snapshot and the space it held back are
+    /// released. It stays listed as terminated until its session ends it. A principal may terminate its
     /// own transactions; another's needs the authoriser's consent. Returns
     /// whether it was stopped (`false` if it is committing or already
     /// stopped).
+    ///
+    /// Dropping the future while the authoriser is asked terminates
+    /// nothing.
     ///
     /// # Errors
     ///
     /// 22N11 if no active transaction has that identifier; 42NFF if the
     /// authoriser refuses; 08N09 after `close`.
     pub async fn terminate_transaction(&self, id: u64) -> Result<bool, Error> {
-        self.inner.db.check_open()?;
+        self.inner.db.check_not_closed()?;
         let Some(t) = self
             .inner
             .db
@@ -811,40 +1007,7 @@ impl Session {
             );
             auth::ask_all(&*self.inner.db.auth, &self.inner.principal, &[req]).await?;
         }
-        Ok(t.status.stop(Reason::Terminated))
-    }
-
-    /// Reads the graph at the absolute path `graph`: its identifier, path
-    /// and owner.
-    async fn graph_of(&self, graph: &str) -> Result<(u64, String, String), Error> {
-        let s = self.inner.clone();
-        let path = graph.to_string();
-        blocking(move || {
-            let mut tx = s.db.engine_handle()?.begin(Isolation::Snapshot)?;
-            let names: Vec<&str> = path.split('/').filter(|n| !n.is_empty()).collect();
-            let found = tx.resolve(&names)?;
-            tx.abort();
-            match found {
-                Some(o) if o.kind == Kind::Graph => {
-                    Ok((o.id, format!("/{}", names.join("/")), o.owner))
-                }
-                _ => Err(Error::new(
-                    codes::C22N51,
-                    "graph reference not found: the path names no graph",
-                )),
-            }
-        })
-        .await?
-    }
-
-    /// Asks the authoriser one request.
-    async fn ask(&self, action: Action, path: String, owner: String) -> Result<(), Error> {
-        auth::ask_all(
-            &*self.inner.db.auth,
-            &self.inner.principal,
-            &[(action, Object::Catalog(path), owner)],
-        )
-        .await
+        Ok(self.inner.db.stop(&t.status, Reason::Terminated))
     }
 
     /// Creates an index of `kind` on the graph at path `graph`, for
@@ -853,6 +1016,10 @@ impl Session {
     /// Returns its identifier once its definition is committed; it is built
     /// in the background and used once ONLINE (TS-18). It runs in a
     /// transaction of its own (TS-18 Online build).
+    ///
+    /// Dropping the future before it completes cancels the creation, as
+    /// [`Session::cancel`] does, unless its commit has begun: the index
+    /// then exists. The session is busy (25N03) until the work has stopped.
     ///
     /// # Errors
     ///
@@ -879,30 +1046,35 @@ impl Session {
                 "invalid argument: the number of properties does not fit the index kind",
             ));
         }
-        let _busy = self.inner.acquire()?;
-        let (id, path, owner) = self.graph_of(graph).await?;
-        self.ask(Action::CreateIndex, path, owner).await?;
-        let s = self.inner.clone();
-        let (label, props) = (label.to_string(), owned(properties));
-        blocking(move || {
-            let e = s.db.engine_handle()?;
-            let (entity, token) = tokens(&e, entity, &label, kind == IndexKind::Lookup)?;
-            let props = prop_tokens(&e, &props)?;
-            let kind = match kind {
-                IndexKind::Lookup => SchemaKind::Lookup,
-                IndexKind::Point => SchemaKind::Point,
-                _ => SchemaKind::Range,
-            };
-            e.create_index(id, kind, entity, token, &props)
-                .map_err(Error::from)
+        let busy = self.inner.acquire_operation()?;
+        let (graph, label, props) = (graph.to_string(), label.to_string(), owned(properties));
+        self.request(busy, move |s, status| {
+            s.operation("create_index", status, |e| {
+                let (id, path, owner) = graph_of(e, &graph)?;
+                s.ask(Action::CreateIndex, path, owner, status)?;
+                let (entity, token) = tokens(e, entity, &label, kind == IndexKind::Lookup)?;
+                let props = prop_tokens(e, &props)?;
+                let kind = match kind {
+                    IndexKind::Lookup => SchemaKind::Lookup,
+                    IndexKind::Point => SchemaKind::Point,
+                    _ => SchemaKind::Range,
+                };
+                e.create_index(id, kind, entity, token, &props)
+                    .map_err(Error::from)
+            })
         })
-        .await?
+        .await
     }
 
     /// Creates a constraint of `kind` on the graph at path `graph`
     /// (FR-API-004, FR-IDX-002), authorised as `CREATE CONSTRAINT` on the
     /// graph. It validates the existing data and commits in a transaction
     /// of its own (TS-18 Constraints).
+    ///
+    /// Dropping the future before it completes cancels the creation, as
+    /// [`Session::cancel`] does, unless its commit has begun: the
+    /// constraint then exists. The session is busy (25N03) until the work
+    /// has stopped.
     ///
     /// # Errors
     ///
@@ -916,45 +1088,48 @@ impl Session {
         label: &str,
         properties: &[&str],
     ) -> Result<u64, Error> {
-        let _busy = self.inner.acquire()?;
-        let (id, path, owner) = self.graph_of(graph).await?;
-        self.ask(Action::CreateConstraint, path, owner).await?;
-        let s = self.inner.clone();
-        let (label, props) = (label.to_string(), owned(properties));
-        blocking(move || {
-            let e = s.db.engine_handle()?;
-            let (entity, token) = tokens(&e, entity, &label, false)?;
-            let props = prop_tokens(&e, &props)?;
-            let kind = match kind {
-                ConstraintKind::Unique => SchemaKind::Unique,
-                ConstraintKind::Exists => SchemaKind::Exists,
-                ConstraintKind::NodeKey => SchemaKind::NodeKey,
-                ConstraintKind::PropertyType(specs) => {
-                    let set = specs
-                        .iter()
-                        .map(|t| match *t {
-                            TypeSpec::Of(p) => TypeSet::of(p),
-                            TypeSpec::ListOf(p) => TypeSet::list(p),
-                        })
-                        .reduce(TypeSet::or)
-                        .ok_or_else(|| {
-                            Error::new(
-                                codes::C22N11,
-                                "invalid argument: a property type constraint needs a type",
-                            )
-                        })?;
-                    SchemaKind::Type(set)
-                }
-            };
-            e.create_constraint(id, kind, entity, token, &props)
-                .map_err(Error::from)
+        let busy = self.inner.acquire_operation()?;
+        let (graph, label, props) = (graph.to_string(), label.to_string(), owned(properties));
+        self.request(busy, move |s, status| {
+            s.operation("create_constraint", status, |e| {
+                let (id, path, owner) = graph_of(e, &graph)?;
+                s.ask(Action::CreateConstraint, path, owner, status)?;
+                let (entity, token) = tokens(e, entity, &label, false)?;
+                let props = prop_tokens(e, &props)?;
+                let kind = match kind {
+                    ConstraintKind::Unique => SchemaKind::Unique,
+                    ConstraintKind::Exists => SchemaKind::Exists,
+                    ConstraintKind::NodeKey => SchemaKind::NodeKey,
+                    ConstraintKind::PropertyType(specs) => {
+                        let set = specs
+                            .iter()
+                            .map(|t| match *t {
+                                TypeSpec::Of(p) => TypeSet::of(p),
+                                TypeSpec::ListOf(p) => TypeSet::list(p),
+                            })
+                            .reduce(TypeSet::or)
+                            .ok_or_else(|| {
+                                Error::new(
+                                    codes::C22N11,
+                                    "invalid argument: a property type constraint needs a type",
+                                )
+                            })?;
+                        SchemaKind::Type(set)
+                    }
+                };
+                e.create_constraint(id, kind, entity, token, &props)
+                    .map_err(Error::from)
+            })
         })
-        .await?
+        .await
     }
 
     /// Drops index `index` of the graph at path `graph`, authorised as
     /// `DROP INDEX` on the graph, in the active transaction if there is
     /// one (FR-CAT-004).
+    ///
+    /// Dropping the future before it completes cancels the request, as
+    /// [`Session::execute`] describes.
     ///
     /// # Errors
     ///
@@ -967,6 +1142,9 @@ impl Session {
     /// Drops constraint `constraint`, as [`Session::drop_index`], with
     /// `DROP CONSTRAINT`.
     ///
+    /// Dropping the future before it completes cancels the request, as
+    /// [`Session::execute`] describes.
+    ///
     /// # Errors
     ///
     /// 22N64 if the graph has no such constraint; 22N51; 42NFF.
@@ -975,17 +1153,18 @@ impl Session {
     }
 
     async fn drop_schema(&self, graph: &str, id: u64, index: bool) -> Result<(), Error> {
-        let _busy = self.inner.acquire()?;
-        let (g, path, owner) = self.graph_of(graph).await?;
+        let busy = self.inner.acquire()?;
+        let graph = graph.to_string();
         let action = if index {
             Action::DropIndex
         } else {
             Action::DropConstraint
         };
-        self.ask(action, path, owner).await?;
-        let s = self.inner.clone();
-        blocking(move || {
-            s.in_transaction(|tx| {
+        self.request(busy, move |s, status| {
+            let e = s.db.engine_handle()?.with_status(status.clone());
+            let (g, path, owner) = graph_of(&e, &graph)?;
+            s.ask(action, path, owner, status)?;
+            s.in_transaction(status, |tx| {
                 let missing = || {
                     if index {
                         Error::new(codes::C22N69, "index does not exist")
@@ -1004,7 +1183,7 @@ impl Session {
                 }
             })
         })
-        .await?
+        .await
     }
 
     /// Creates the directory at the absolute path `path`, whose parent is
@@ -1012,16 +1191,19 @@ impl Session {
     /// principal and authorised as `CREATE DIRECTORY`, in the active
     /// transaction if there is one (FR-CAT-004).
     ///
+    /// Dropping the future before it completes cancels the request, as
+    /// [`Session::execute`] describes.
+    ///
     /// # Errors
     ///
     /// 42N11 if the name is taken; 22N51 if the parent is missing; 22N11
     /// for a parent of another kind or an invalid name; 42NFF.
     pub async fn create_directory(&self, path: &str) -> Result<u64, Error> {
-        let _busy = self.inner.acquire()?;
-        self.create_directory_unlocked(path).await
+        let busy = self.inner.acquire()?;
+        self.create_directory_busy(busy, path).await
     }
 
-    async fn create_directory_unlocked(&self, path: &str) -> Result<u64, Error> {
+    async fn create_directory_busy(&self, busy: Busy, path: &str) -> Result<u64, Error> {
         let names: Vec<String> = path
             .split('/')
             .filter(|n| !n.is_empty())
@@ -1033,29 +1215,20 @@ impl Session {
                 "invalid argument: a directory path needs a name",
             ));
         };
-        let (s, ps) = (self.inner.clone(), parents.to_vec());
-        let owner = blocking(move || -> Result<String, Error> {
-            if ps.is_empty() {
-                return Ok(s.principal.clone());
-            }
-            let mut tx = s.db.engine_handle()?.begin(Isolation::Snapshot)?;
+        let (ps, name) = (parents.to_vec(), name.clone());
+        let full = format!("/{}", names.join("/"));
+        self.request(busy, move |s, status| {
             let refs: Vec<&str> = ps.iter().map(String::as_str).collect();
-            let found = tx.resolve(&refs)?;
-            tx.abort();
-            Ok(found.map_or_else(|| s.principal.clone(), |o| o.owner))
-        })
-        .await??;
-        self.ask(
-            Action::CreateDirectory,
-            format!("/{}", names.join("/")),
-            owner,
-        )
-        .await?;
-        let (s, ps, name) = (self.inner.clone(), parents.to_vec(), name.clone());
-        blocking(move || {
-            let principal = s.principal.clone();
-            s.in_transaction(|tx| {
-                let refs: Vec<&str> = ps.iter().map(String::as_str).collect();
+            let owner = if refs.is_empty() {
+                None
+            } else {
+                let e = s.db.engine_handle()?.with_status(status.clone());
+                let mut tx = e.begin(Isolation::Snapshot)?;
+                tx.resolve(&refs)?.map(|o| o.owner)
+            };
+            let owner = owner.unwrap_or_else(|| s.principal.clone());
+            s.ask(Action::CreateDirectory, full, owner, status)?;
+            s.in_transaction(status, |tx| {
                 let parent = if refs.is_empty() {
                     ROOT
                 } else {
@@ -1069,22 +1242,22 @@ impl Session {
                         }
                     }
                 };
-                Ok(tx.create_directory(parent, &name, &principal)?)
+                Ok(tx.create_directory(parent, &name, &s.principal)?)
             })
         })
-        .await?
+        .await
     }
 }
 
 /// The rows of a query-result export, pulled from its stream on a blocking
 /// thread ([`Session::export`]).
-struct StreamRows {
+struct StreamRows<'e> {
     stream: ResultStream,
-    engine: crate::storage::engine::Engine,
+    engine: &'e Engine,
     runtime: tokio::runtime::Handle,
 }
 
-impl crate::ops::bulk::export::Rows for StreamRows {
+impl crate::ops::bulk::export::Rows for StreamRows<'_> {
     fn columns(&self) -> Vec<String> {
         self.stream.columns().to_vec()
     }
@@ -1098,15 +1271,10 @@ impl crate::ops::bulk::export::Rows for StreamRows {
         };
         // Between two pulls no batch holds the slot; the transaction is
         // still open, since the stream ends it only after its last batch.
-        let mut g = self
-            .stream
-            .shared()
-            .slot
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(tx) = g.as_mut() {
-            crate::ops::bulk::export::read_contents(&self.engine, tx, &row, contents)?;
-        }
+        let (db, t) = self.stream.shared();
+        let mut tx = db.checkout(t)?;
+        crate::ops::bulk::export::read_contents(self.engine, &mut tx, &row, contents)?;
+        drop(tx);
         Ok(Some(row))
     }
 }
@@ -1120,6 +1288,10 @@ impl Session {
     /// on failure. A graph or database export reads one snapshot and asks
     /// `TRAVERSE` and `READ` on each graph; a query-result export runs the
     /// request as [`Session::execute`] does and asks what it asks.
+    ///
+    /// Dropping the future before it completes cancels the export, as
+    /// [`Session::cancel`] does, and its files are removed; the session is
+    /// busy (25N03) until then.
     ///
     /// # Errors
     ///
@@ -1140,36 +1312,43 @@ impl Session {
         match scope {
             ExportScope::Query { gql, parameters } => {
                 let stream = self.execute(&gql, parameters).await?;
-                let engine = self.inner.db.engine_handle()?;
+                let status = stream.shared().1.status.clone();
+                let db = self.inner.db.clone();
                 let runtime = tokio::runtime::Handle::current();
-                blocking(move || {
+                // The stream pulls on other threads of the pool, which has
+                // no bound ([`super::blocking`]).
+                let work = blocking(move || {
+                    let engine = db
+                        .engine_handle()?
+                        .with_status(stream.shared().1.status.clone());
                     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
                     let mut rows = StreamRows {
                         stream,
-                        engine: crate::storage::engine::Engine::handle(engine.core_arc()),
+                        engine: &engine,
                         runtime,
                     };
                     export::query(&engine, &mut rows, format, &location, &refs)
-                })
-                .await?
+                });
+                stoppable(&self.inner.db, &status, work).await?
             }
             scope => {
-                let _busy = self.inner.acquire()?;
-                let s = self.inner.clone();
-                blocking(move || {
-                    let e = s.db.engine_handle()?;
-                    let stored = match &scope {
-                        ExportScope::Graph(path) => {
-                            export::Stored::Graph(crate::ops::bulk::import::graph_at(&e, path)?.0)
-                        }
-                        _ => export::Stored::Database,
-                    };
-                    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-                    export::stored(&e, stored, format, &location, &refs, &|r| {
-                        s.db.authorise_blocking(&s.principal, r)
+                let busy = self.inner.acquire_operation()?;
+                self.request(busy, move |s, status| {
+                    s.operation("export", status, |e| {
+                        let stored = match &scope {
+                            ExportScope::Graph(path) => {
+                                let (id, ..) = crate::ops::bulk::import::graph_at(e, path)?;
+                                export::Stored::Graph(id)
+                            }
+                            _ => export::Stored::Database,
+                        };
+                        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+                        export::stored(e, stored, format, &location, &refs, &|r| {
+                            s.db.authorise_blocking(&s.principal, r, Some(status))
+                        })
                     })
                 })
-                .await?
+                .await
             }
         }
     }
@@ -1183,8 +1362,16 @@ impl Session {
     /// with [`crate::ops::bulk::OnInvalid::Abort`], the default, the import
     /// stops at the first and adds nothing. Asks `CREATE`, `SET LABEL` and
     /// `SET PROPERTY` on the target graph, and for a database dump the
-    /// create actions of the objects it creates. The transaction memory
-    /// limit is the session's.
+    /// create actions of the objects it creates. The time limit and the
+    /// transaction memory limit are the session's. While it runs it is in
+    /// the transaction list, and [`Session::cancel`] and
+    /// [`Session::terminate_transaction`] stop it.
+    ///
+    /// Stopped, it fails with 25N14 and adds nothing, unless its commit has
+    /// begun. A database-scope import commits the catalog, then each graph:
+    /// the objects and graphs committed before the stop stay. Dropping the
+    /// future before it completes cancels the import; the session is busy
+    /// (25N03) until its work has stopped.
     ///
     /// # Errors
     ///
@@ -1197,16 +1384,16 @@ impl Session {
         &self,
         request: crate::ops::bulk::ImportRequest,
     ) -> Result<crate::ops::bulk::ImportSummary, Error> {
-        let _busy = self.inner.acquire()?;
-        let s = self.inner.clone();
+        let busy = self.inner.acquire_operation()?;
         let memory = self.limits().memory;
-        blocking(move || {
-            let e = s.db.engine_handle()?;
-            crate::ops::bulk::import::run(&e, &request, &s.principal, memory, &|r| {
-                s.db.authorise_blocking(&s.principal, r)
+        self.request(busy, move |s, status| {
+            s.operation("import", status, |e| {
+                crate::ops::bulk::import::run(e, &request, &s.principal, memory, &|r| {
+                    s.db.authorise_blocking(&s.principal, r, Some(status))
+                })
             })
         })
-        .await?
+        .await
     }
 }
 
@@ -1217,7 +1404,7 @@ fn owned(xs: &[&str]) -> Vec<String> {
 /// The entity and the label or edge-type token of an index or constraint,
 /// created if missing; 0 for a lookup index.
 fn tokens(
-    e: &crate::storage::engine::Engine,
+    e: &Engine,
     entity: Entity,
     label: &str,
     lookup: bool,
@@ -1232,7 +1419,7 @@ fn tokens(
     Ok((ent, e.token(kind, label)?))
 }
 
-fn prop_tokens(e: &crate::storage::engine::Engine, props: &[String]) -> Result<Vec<u64>, Error> {
+fn prop_tokens(e: &Engine, props: &[String]) -> Result<Vec<u64>, Error> {
     props
         .iter()
         .map(|p| e.token(TokenKind::PropertyKey, p).map_err(Error::from))
@@ -1262,7 +1449,9 @@ impl Transaction {
         self.shared.id
     }
 
-    /// Runs `gql` in this transaction, as [`Session::execute`].
+    /// Runs `gql` in this transaction, as [`Session::execute`]. Dropping
+    /// the future before it completes cancels the statement and aborts the
+    /// transaction.
     ///
     /// # Errors
     ///
@@ -1282,6 +1471,9 @@ impl Transaction {
     /// Runs the graph algorithm routine `name` in this transaction, as
     /// [`Session::run_algorithm`].
     ///
+    /// Dropping the future before it completes cancels the request, as
+    /// [`Session::execute`] describes.
+    ///
     /// # Errors
     ///
     /// As [`Session::run_algorithm`] and [`Transaction::execute`].
@@ -1297,6 +1489,12 @@ impl Transaction {
     /// Commits the transaction (FR-TX-001). A cancelled, terminated or
     /// timed-out transaction is aborted instead and fails with 25N14.
     ///
+    /// Dropping the future once it was polled does not stop the commit,
+    /// whose outcome the caller then does not learn: the session is busy
+    /// (25N03) until it has ended, and a read afterwards shows whether it
+    /// committed. Dropped before its first poll, it does nothing and the
+    /// transaction stays active in its session.
+    ///
     /// # Errors
     ///
     /// 2D000 if this is no longer the session's active transaction; 25N14;
@@ -1308,14 +1506,23 @@ impl Transaction {
         let (s, t) = (self.session.inner.clone(), self.shared.clone());
         blocking(move || {
             let _busy = busy;
-            let r = s.db.commit_tx(&t);
-            s.clear(&t);
-            r
+            // Also when the commit panics.
+            let owned = Owned {
+                session: s,
+                tx: t,
+                end: End::Commit,
+            };
+            owned.session.db.commit_tx(&owned.tx)
         })
         .await?
     }
 
     /// Rolls the transaction back.
+    ///
+    /// Dropping the future once it was polled does not stop the rollback;
+    /// the session is busy (25N03) until it has ended. Dropped before its
+    /// first poll, it does nothing and the transaction stays active in its
+    /// session.
     ///
     /// # Errors
     ///
@@ -1326,7 +1533,7 @@ impl Transaction {
         let (s, t) = (self.session.inner.clone(), self.shared.clone());
         blocking(move || {
             let _busy = busy;
-            s.db.abort_tx(&t);
+            s.db.abandon(&t);
             s.clear(&t);
         })
         .await
@@ -1336,20 +1543,27 @@ impl Transaction {
     /// [`Session::cancel`].
     #[must_use]
     pub fn cancel(&self) -> bool {
-        self.shared.status.stop(Reason::Cancelled)
+        self.session
+            .inner
+            .db
+            .stop(&self.shared.status, Reason::Cancelled)
     }
 
     /// Creates a directory in this transaction (FR-CAT-005), as
     /// [`Session::create_directory`].
+    ///
+    /// Dropping the future before it completes cancels the request
+    /// and aborts the transaction, as
+    /// [`Session::execute`] describes.
     ///
     /// # Errors
     ///
     /// As [`Session::create_directory`]; 2D000 if this is no longer the
     /// session's active transaction.
     pub async fn create_directory(&self, path: &str) -> Result<u64, Error> {
-        let _busy = self.session.inner.acquire()?;
+        let busy = self.session.inner.acquire()?;
         self.check_active()?;
-        self.session.create_directory_unlocked(path).await
+        self.session.create_directory_busy(busy, path).await
     }
 
     fn check_active(&self) -> Result<(), Error> {

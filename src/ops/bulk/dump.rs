@@ -26,7 +26,7 @@
 //! other schema objects (R-TURSO @ `be5bab8` `cli/app.rs:1847-1874`, MIT,
 //! studied only).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 
 use super::invalid_input;
@@ -34,7 +34,8 @@ use super::model::{EdgeIn, Invalid, NodeIn, Pos, Sink, Source, give};
 use crate::catalog::{Kind, TokenKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
-use crate::index::{SchemaDef, schema_key};
+use crate::index::{SchemaDef, SchemaKind, schema_key};
+use crate::query::graph_type::{GraphType, PropType};
 use crate::storage::StorageFile;
 use crate::storage::btree::node::put_varint;
 use crate::storage::engine::FORMAT_VERSION;
@@ -425,7 +426,8 @@ fn read_block(
 /// header, every block's length and CRC-32C, the block order, the trailer
 /// and its counts, and that nothing follows it. Returns the dump with its
 /// catalog and definitions. Nothing is written before this succeeds, so a
-/// damaged dump adds nothing (rmp #57 acceptance).
+/// damaged dump adds nothing (rmp #57 acceptance). `check` runs before each
+/// block and ends the read when it fails.
 ///
 /// # Errors
 ///
@@ -435,6 +437,7 @@ pub(crate) fn verify<'f>(
     file: &'f dyn StorageFile,
     name: &str,
     pool: Option<&'f crate::storage::pool::Pool>,
+    check: &dyn Fn() -> Result<(), Error>,
 ) -> Result<Dump<'f>, Error> {
     let len = file.len().map_err(super::files::io_error)?;
     if len < HEADER as u64 {
@@ -466,6 +469,7 @@ pub(crate) fn verify<'f>(
     let mut graphs: Vec<u64> = Vec::new();
     let mut definitions = None;
     loop {
+        check()?;
         ordinal += 1;
         let b = read_block(file, len, &mut at, ordinal, pool)?;
         match b.kind {
@@ -575,7 +579,103 @@ fn decode_definitions(b: &[u8]) -> Option<Vec<SchemaDef>> {
     c.done().then_some(out)
 }
 
+/// Whether `b` is a graph type definition as the catalog holds it: it
+/// decodes, is written as [`GraphType::encode`] writes it, and keeps the
+/// rules of a graph type (`crate::query::graph_type`), which the binder
+/// applies to a type written in GQL.
+fn is_graph_type(b: &[u8]) -> bool {
+    let Some(g) = GraphType::decode(b) else {
+        return false;
+    };
+    let props_ok = |ps: &[(String, PropType)]| ps.is_sorted_by(|a, b| a.0 < b.0);
+    let mut labels = HashSet::new();
+    let mut types = HashSet::new();
+    g.encode() == b
+        && g.nodes
+            .iter()
+            .all(|n| !n.labels.is_empty() && labels.insert(&n.labels) && props_ok(&n.props))
+        && g.edges
+            .iter()
+            .all(|e| types.insert(&e.label) && props_ok(&e.props))
+}
+
+/// Whether the definitions `defs` fit the objects `kinds` and the tokens
+/// `names` of their dump: each has an identifier of its own, lies on a
+/// graph of the dump and has the token and properties its kind takes, and
+/// a constraint and the index it owns name each other.
+fn definitions_fit(
+    kinds: &HashMap<u64, Kind>,
+    names: &HashMap<u64, (TokenKind, String)>,
+    defs: &[SchemaDef],
+) -> bool {
+    let by_id: HashMap<u64, &SchemaDef> = defs.iter().map(|d| (d.id, d)).collect();
+    let linked = |d: &SchemaDef| match by_id.get(&d.link) {
+        None => d.link == 0 && !d.kind.owns_index(),
+        Some(o) => {
+            let kinds_ok = if d.kind.is_index() {
+                d.kind == SchemaKind::Range && o.kind.owns_index()
+            } else {
+                d.kind.owns_index() && o.kind == SchemaKind::Range
+            };
+            kinds_ok
+                && o.link == d.id
+                && (d.graph, d.entity, d.token) == (o.graph, o.entity, o.token)
+                && d.props == o.props
+        }
+    };
+    by_id.len() == defs.len()
+        && defs.iter().all(|d| {
+            d.id != 0
+                && linked(d)
+                && kinds.get(&d.graph) == Some(&Kind::Graph)
+                && crate::index::fits(d.kind, d.entity, d.token, &d.props, |id| {
+                    names.get(&id).map(|(k, _)| *k)
+                })
+        })
+}
+
 impl Dump<'_> {
+    /// Checks the catalog and the definitions of a database-scope dump
+    /// before anything is created from them (rmp #398): a CRC-32C says that
+    /// a block is as it was written, not that its content is a catalog.
+    /// The creation of each object checks its name and its parent; what
+    /// that leaves out is checked here, before the first write.
+    ///
+    /// # Errors
+    ///
+    /// 22N05.
+    pub(crate) fn check_catalog(&self) -> Result<(), Error> {
+        let c = &self.catalog;
+        let names: HashSet<(TokenKind, &str)> =
+            c.tokens.iter().map(|(_, k, n)| (*k, n.as_str())).collect();
+        if self.names.len() != c.tokens.len() || names.len() != c.tokens.len() {
+            return Err(damaged("a token defined twice"));
+        }
+        let kinds: HashMap<u64, Kind> = c.objects.iter().map(|o| (o.id, o.kind)).collect();
+        if kinds.len() != c.objects.len() || kinds.contains_key(&crate::catalog::ROOT) {
+            return Err(damaged("an object identifier used twice"));
+        }
+        for o in &c.objects {
+            let fits = match o.kind {
+                Kind::GraphType => o.graph_type == 0 && is_graph_type(&o.definition),
+                Kind::Graph => {
+                    o.definition.is_empty()
+                        && (o.graph_type == 0 || kinds.get(&o.graph_type) == Some(&Kind::GraphType))
+                }
+                Kind::Directory | Kind::Schema => o.graph_type == 0 && o.definition.is_empty(),
+            };
+            if !fits {
+                return Err(damaged("an object whose definition does not fit its kind"));
+            }
+        }
+        if !definitions_fit(&kinds, &self.names, &self.definitions) {
+            return Err(damaged(
+                "an index or constraint that does not fit the catalog",
+            ));
+        }
+        Ok(())
+    }
+
     /// Calls `f` with every node or edge block of `graph`, in order.
     fn blocks(
         &self,
@@ -735,7 +835,7 @@ impl Source for GraphSource<'_, '_> {
 #[cfg(any(test, fuzzing))]
 pub(crate) fn read_all(data: &[u8]) -> Result<u64, Error> {
     let file = Memory(data.to_vec());
-    let d = verify(&file, "fuzz", None)?;
+    let d = verify(&file, "fuzz", None, &|| Ok(()))?;
     let mut graphs: Vec<u64> = d
         .catalog
         .objects

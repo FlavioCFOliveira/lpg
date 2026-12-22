@@ -85,12 +85,13 @@
 
 use std::collections::HashSet;
 
+use super::charge::Charge;
 use super::ops::{Queue, corrupt, too_large};
 use super::{Batch, Cx, Operator, Workspace, WorkspaceBudget, value_bytes};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::bound::Selector;
-use crate::query::expr::{Expr, Slot, eval, internal, invalid_type, type_name};
+use crate::query::expr::{Env, Expr, Slot, eval, internal, invalid_type, type_name};
 use crate::query::plan::RepeatOp;
 use crate::storage::spill::{Budget, OP_KIND, RowSpool, SpillMap};
 use crate::types::Value;
@@ -110,6 +111,13 @@ impl Hop {
     /// Its edges.
     fn edges(&self) -> impl Iterator<Item = u64> + '_ {
         self.seq.iter().step_by(2).copied()
+    }
+
+    /// The bytes it holds besides its place in a vector.
+    fn heap(&self) -> u64 {
+        let values: usize = self.groups.iter().map(value_bytes).sum();
+        (8 * self.seq.capacity() + 24 * (self.groups.capacity() - self.groups.len()) + values)
+            as u64
     }
 
     /// The bytes it holds, for the workspace.
@@ -549,46 +557,67 @@ impl Repeat {
     }
 
     /// The iterations from `node`: one run of the body's plan, `rev`
-    /// from its exit node.
+    /// from its exit node, with their charge.
     fn hops(
         &mut self,
         cx: &mut Cx<'_>,
         base: &[Value],
         node: u64,
         rev: bool,
-    ) -> Result<Vec<Hop>, Error> {
+    ) -> Result<(Vec<Hop>, Option<Charge>), Error> {
+        let mark = cx.mark();
         let spec = &self.spec;
         let mut arg = base.to_vec();
         arg[if rev { spec.exit } else { spec.entry }] = Value::Node(node);
         let body = if rev { &mut self.bwd } else { &mut self.fwd };
-        cx.st.args.push(arg);
+        let at = cx.push_row(arg);
         body.reset();
         let mut out = Vec::new();
         let r = loop {
-            match body.next_batch(cx) {
+            match cx.pull(&mut **body) {
                 Ok(Some(b)) => {
+                    let from = out.len();
+                    if from + b.len() > out.capacity() {
+                        // Both vectors are held while it grows.
+                        let (old, new) = (out.capacity(), (2 * from).max(from + b.len()));
+                        if let Err(e) = cx.build((size_of::<Hop>() * new) as u64) {
+                            break Err(e);
+                        }
+                        out.reserve_exact(new - from);
+                        cx.uncharge((size_of::<Hop>() * old) as u64);
+                    }
                     for row in b.rows() {
                         match hop_of(spec, row, rev) {
                             Ok(h) => out.push(h),
                             Err(e) => {
-                                cx.st.args.pop();
+                                cx.pop_row(at);
                                 return Err(e);
                             }
                         }
+                    }
+                    // A node of high degree gives more iterations than the
+                    // cap may hold: they are charged as they come (rmp
+                    // #427), not when their frame is.
+                    let bytes = out[from..].iter().map(Hop::heap).sum();
+                    if let Err(e) = cx.build(bytes) {
+                        break Err(e);
                     }
                 }
                 Ok(None) => break Ok(()),
                 Err(e) => break Err(e),
             }
         };
-        cx.st.args.pop();
-        r.map(|()| out)
+        cx.pop_row(at);
+        r?;
+        Ok((out, cx.claim(mark)))
     }
 
     /// Queues the row of path `f` from input row `base`.
-    fn emit(&mut self, base: &[Value], f: &Found) {
-        let r = row_of(&self.spec, base, f);
-        self.out.push(r);
+    fn emit(&mut self, cx: &mut Cx<'_>, base: &[Value], f: &Found) -> Result<(), Error> {
+        let slots: usize = f.groups.iter().map(Vec::len).sum();
+        let bytes = (8 * f.walk.len() + size_of::<Value>() * slots) as u64;
+        let spec = &self.spec;
+        self.out.push_built(cx, bytes, || Ok(row_of(spec, base, f)))
     }
 
     /// The path of no iteration at `node`.
@@ -604,6 +633,7 @@ impl Repeat {
     // Enumeration.
 
     /// Starts the enumeration of input row `base` from `source`.
+    #[inline(never)]
     fn start_walks(
         &mut self,
         cx: &mut Cx<'_>,
@@ -613,7 +643,7 @@ impl Repeat {
     ) -> Result<(), Error> {
         if self.spec.min == 0 && target.is_none_or(|t| t == source) {
             let z = self.zero(source);
-            self.emit(&base, &z);
+            self.emit(cx, &base, &z)?;
         }
         let mut w = Walks {
             target,
@@ -628,7 +658,8 @@ impl Repeat {
             base,
         };
         if self.spec.max != Some(0) {
-            let hops = self.hops(cx, &w.base, source, self.reverse())?;
+            // The frame has its own charge.
+            let (hops, _) = self.hops(cx, &w.base, source, self.reverse())?;
             if let Err(e) = self.push_frame(cx, &mut w, hops) {
                 self.end_walks(w);
                 return Err(e);
@@ -731,6 +762,7 @@ impl Repeat {
     }
 
     /// Continues the enumeration until the queue is full or it ends.
+    #[inline(never)]
     fn step_walks(&mut self, cx: &mut Cx<'_>) -> Result<(), Error> {
         let Some(mut w) = self.walks.take() else {
             return Ok(());
@@ -756,7 +788,7 @@ impl Repeat {
 
     fn run_walks(&mut self, cx: &mut Cx<'_>, w: &mut Walks) -> Result<(), Error> {
         let rev = self.reverse();
-        while !self.out.full() {
+        while !self.out.full(cx) {
             let Some(top) = w.stack.last_mut() else {
                 if w.spilled == 0 {
                     return Ok(());
@@ -790,10 +822,10 @@ impl Repeat {
             let depth = w.applied.len() as u64;
             if depth >= self.spec.min && w.target.is_none_or(|t| t == end) {
                 let f = w.found.clone();
-                self.emit(&w.base, &f);
+                self.emit(cx, &w.base, &f)?;
             }
             if self.spec.max.is_none_or(|m| depth < m) {
-                let hops = self.hops(cx, &w.base, end, rev)?;
+                let (hops, _) = self.hops(cx, &w.base, end, rev)?;
                 self.push_frame(cx, w, hops)?;
             } else {
                 self.undo_last(w);
@@ -850,7 +882,8 @@ impl Repeat {
             {
                 self.emit_back(cx, base, side, u, all, out)?;
             }
-            for h in self.hops(cx, base, u, rev)? {
+            let (hops, _charge) = self.hops(cx, base, u, rev)?;
+            for h in hops {
                 cx.st.tick()?;
                 if h.edges().any(|e| exclude.contains(&e)) {
                     continue;
@@ -1007,7 +1040,7 @@ impl Repeat {
         all: bool,
         dst: &mut Sink,
     ) -> Result<(), Error> {
-        let first = self.hops(cx, base, source, self.reverse())?;
+        let (first, _charge) = self.hops(cx, base, source, self.reverse())?;
         let mut best: Option<usize> = None;
         // The rows of the shortest length met so far.
         let mut keep = Sink::new(cx);
@@ -1087,6 +1120,7 @@ impl Repeat {
     /// Finds the shortest paths of input row `base` (module
     /// documentation), to `target` or to every node, into a spool that
     /// [`Repeat::drain_found`] returns a batch at a time.
+    #[inline(never)]
     fn shortest(
         &mut self,
         cx: &mut Cx<'_>,
@@ -1145,15 +1179,16 @@ impl Repeat {
     }
 
     /// Queues the rows a search found until the queue is full or they end.
+    #[inline(never)]
     fn drain_found(&mut self, cx: &mut Cx<'_>) -> Result<(), Error> {
         let Some(mut s) = self.found.take() else {
             return Ok(());
         };
-        while !self.out.full() {
+        while !self.out.full(cx) {
             match s.next(&mut self.ws, cx)? {
                 Some(rec) => {
-                    let row = decode_row(rec).ok_or_else(corrupt)?;
-                    self.out.push(row);
+                    self.out
+                        .push_built(cx, rec.len() as u64, || decode_row(rec).ok_or_else(corrupt))?;
                 }
                 None => {
                     s.close(&mut self.ws);
@@ -1206,7 +1241,7 @@ fn hop_of(spec: &RepeatOp, row: &[Value], rev: bool) -> Result<Hop, Error> {
 
 impl Operator for Repeat {
     fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
-        while !self.out.full() {
+        while !self.out.full(cx) {
             if self.walks.is_some() {
                 self.step_walks(cx)?;
                 continue;
@@ -1220,8 +1255,10 @@ impl Operator for Repeat {
             }
             let need = self.input.as_ref().is_none_or(|b| self.row >= b.len());
             if need {
-                match self.child.next_batch(cx)? {
+                self.out.settle(cx)?;
+                match cx.pull(&mut *self.child)? {
                     Some(b) => {
+                        self.out.inherit(&b);
                         self.input = Some(b);
                         self.row = 0;
                     }
@@ -1254,7 +1291,7 @@ impl Operator for Repeat {
                 None => self.start_walks(cx, base, source, target)?,
             }
         }
-        Ok(self.out.take(cx.st.width))
+        Ok(self.out.take(cx, self.input.as_ref()))
     }
 
     fn reset(&mut self) {
@@ -1349,10 +1386,11 @@ impl Operator for Select {
             }
         };
         loop {
-            let Some(b) = self.child.next_batch(cx)? else {
+            let Some(b) = cx.pull(&mut *self.child)? else {
                 return Ok(None);
             };
             let mut out = Batch::new(b.width());
+            out.inherit(&b);
             for row in b.rows() {
                 let key = (row[self.ends.0].clone(), row[self.ends.1].clone());
                 let len = match &row[self.path] {

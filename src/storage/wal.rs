@@ -90,7 +90,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::error::{Error, Health, Result};
+use super::error::{Error, Health, Result, is_no_space};
 use super::page::PAGE_SIZE;
 use super::{Storage, StorageFile};
 use crate::obs::MetricsSink;
@@ -693,6 +693,8 @@ struct Flow {
     failed: Option<(io::ErrorKind, String)>,
     /// Set by [`Wal::stop`].
     stop: bool,
+    /// Set when the writer ends: a group not durable by then never is.
+    ended: bool,
     /// Incremented by every undone commit (TS-16 step 6).
     undo_epoch: u64,
 }
@@ -793,6 +795,11 @@ impl Progress {
                 break;
             }
             if f.stop {
+                // Under the latch that found no group left: a commit that
+                // joins after this point waits for no one.
+                f.ended = true;
+                drop(f);
+                self.durable_cv.notify_all();
                 return Work::Stop;
             }
             f = self
@@ -905,7 +912,10 @@ impl Progress {
     ///
     /// # Errors
     ///
-    /// The writer's failure, as [`Error::Io`] (the unusable latch is set).
+    /// The writer's failure, as [`Error::Io`] (the unusable latch is set);
+    /// [`Error::WriterStopped`] once the writer has ended without group
+    /// `seq` (the database is closing), so no call waits for a writer that
+    /// no longer runs (rmp #413).
     pub(crate) fn wait_durable(&self, seq: u64) -> Result<()> {
         let mut f = self.flow();
         if f.joined < seq {
@@ -918,6 +928,9 @@ impl Progress {
             }
             if let Some((kind, msg)) = &f.failed {
                 return Err(Error::Io(io::Error::new(*kind, msg.clone())));
+            }
+            if f.ended {
+                return Err(Error::WriterStopped);
             }
             f = self
                 .durable_cv
@@ -955,6 +968,9 @@ impl Progress {
                 return Err(Error::Io(io::Error::new(*kind, msg.clone())));
             }
             health.check()?;
+            if f.ended {
+                return Err(Error::WriterStopped);
+            }
             // The writer flushes whatever has joined; a commit still in its
             // apply step joins or is undone, and both wake this wait.
             f = self
@@ -1225,9 +1241,26 @@ impl Wal {
         self.salt.store(salt, Ordering::Release);
     }
 
-    /// The salt of this open.
+    /// The salt of this open; 0 until [`Wal::set_salt`].
     pub(crate) fn salt(&self) -> u64 {
         self.salt.load(Ordering::Acquire)
+    }
+
+    /// The salt to seal frames with. A group sealed before the open has its
+    /// salt would carry 0, below the salt of every group before it: the next
+    /// open would not take it as part of the log, although pages it covers
+    /// may be in the data file (TS-09 Salt; rmp #378).
+    ///
+    /// # Errors
+    ///
+    /// If no salt is set. The caller sets the unusable latch.
+    fn sealing_salt(&self) -> io::Result<u64> {
+        match self.salt() {
+            0 => Err(io::Error::other(
+                "a WAL frame would be sealed before this open has a salt",
+            )),
+            salt => Ok(salt),
+        }
     }
 
     /// The durable LSN.
@@ -1255,6 +1288,21 @@ impl Wal {
         self.sink.gauge(SIZE, n * SEGMENT_SIZE);
     }
 
+    /// Syncs the database directory, which makes the segment names the
+    /// WAL changed durable. The test-only switch
+    /// [`TestPoints::skip_sync_dir`] skips it (a planted defect).
+    fn sync_location(&self) -> io::Result<()> {
+        #[cfg(test)]
+        if self
+            .points
+            .skip_sync_dir
+            .load(crate::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(());
+        }
+        self.storage.sync_dir(&self.location)
+    }
+
     /// Creates segment `lsn` (TS-09): the zeros are written to
     /// [`TEMP_SEGMENT`] and synced, which is then renamed to the segment's
     /// name and made durable with `sync_dir`. A crash at any point leaves
@@ -1271,21 +1319,6 @@ impl Wal {
     /// latch. Called with the creation latch held, so one segment is
     /// created at a time; the segment map stays free for the writer and the
     /// committers meanwhile.
-    /// Syncs the database directory, which makes the segment names the
-    /// WAL changed durable. The test-only switch
-    /// [`TestPoints::skip_sync_dir`] skips it (a planted defect).
-    fn sync_location(&self) -> io::Result<()> {
-        #[cfg(test)]
-        if self
-            .points
-            .skip_sync_dir
-            .load(crate::sync::atomic::Ordering::SeqCst)
-        {
-            return Ok(());
-        }
-        self.storage.sync_dir(&self.location)
-    }
-
     fn create_segment(&self, lsn: u64) -> Result<Box<dyn StorageFile>> {
         let temp = self.location.join(TEMP_SEGMENT);
         let path = self.path(lsn);
@@ -1302,7 +1335,7 @@ impl Wal {
         let r = r.and_then(|()| file.sync_data());
         if let Err(e) = r {
             drop(file);
-            if e.kind() == io::ErrorKind::StorageFull {
+            if is_no_space(&e) {
                 // Leave no partial file for the next attempt to trip on.
                 if let Err(e) = self
                     .storage
@@ -1445,8 +1478,11 @@ impl Wal {
     /// A failed write or sync, as [`Error::Io`]: the unusable latch is set
     /// and every waiter fails.
     fn persist(&self, mut g: ClosedGroup) -> Result<(Vec<u8>, u64)> {
-        g.seal(self.salt());
-        match self.write_group(&g) {
+        let written = self.sealing_salt().and_then(|salt| {
+            g.seal(salt);
+            self.write_group(&g)
+        });
+        match written {
             Ok(syncs) => {
                 let end = g.end();
                 // The group's metrics are sent before its commits are woken,
@@ -1468,9 +1504,10 @@ impl Wal {
                 // documents as "nothing applied, database usable"
                 // (FR-REC-007): a full device is reported as another kind,
                 // its cause kept in the message.
-                let kind = match e.kind() {
-                    io::ErrorKind::StorageFull => io::ErrorKind::Other,
-                    k => k,
+                let kind = if is_no_space(&e) {
+                    io::ErrorKind::Other
+                } else {
+                    e.kind()
                 };
                 let msg = format!("the WAL group write failed: {e}; the database is unusable");
                 let _ = self.health.fail(Error::Io(e));
@@ -1528,7 +1565,9 @@ impl Wal {
         let from = group.start + first * FRAME_BYTES;
         self.ensure_through(from + n * FRAME_BYTES)?;
         self.health.check()?;
-        let salt = self.salt();
+        let salt = self
+            .sealing_salt()
+            .map_err(|e| self.health.fail(e.into()))?;
         let bytes = n as usize * FRAME_SIZE;
         for (i, f) in group.frames[..bytes]
             .as_chunks_mut::<FRAME_SIZE>()
@@ -1660,7 +1699,7 @@ impl Wal {
     ///
     /// # Errors
     ///
-    /// The writer's failure, as [`Error::Io`] (the unusable latch is set).
+    /// As [`Progress::wait_durable`].
     pub(crate) fn wait_durable(&self, seq: u64) -> Result<()> {
         self.progress.wait_durable(seq)
     }

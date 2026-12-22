@@ -347,11 +347,17 @@ impl Datafile {
 
     /// Makes sure at least `pages` reserved pages beyond those in use exist
     /// at the time of the call, reserving whole extents as needed with one
-    /// `reserve` call (TS-05).
+    /// `reserve` call (TS-05), then syncing the file, so that its new length
+    /// is durable before any page of the extent is used.
+    ///
+    /// Without the sync, a power loss could leave the file at its old
+    /// length with a durable header page count beyond it: a bulk build
+    /// commits the count of its pages, which have no full-page image in the
+    /// WAL that would make redo extend the file (rmp #379).
     ///
     /// # Errors
     ///
-    /// ENOSPC ([`std::io::ErrorKind::StorageFull`]) if the storage is full;
+    /// ENOSPC or EDQUOT ([`Error::is_no_space`]) if no space is left;
     /// nothing changes and the database stays usable (FR-REC-007).
     /// [`std::io::ErrorKind::FileTooLarge`] if the file would exceed
     /// [`MAX_PAGES`]; nothing changes. Any other I/O error sets the unusable
@@ -374,7 +380,7 @@ impl Datafile {
             return Ok(());
         }
         let len = (target - reserved) * PAGE_BYTES;
-        if let Err(e) = self.file.reserve(reserved * PAGE_BYTES, len) {
+        if let Err(e) = super::reserve(&*self.file, reserved * PAGE_BYTES, len) {
             let e = Error::from(e);
             return Err(if e.is_no_space() {
                 e
@@ -382,6 +388,9 @@ impl Datafile {
                 self.health.fail(e)
             });
         }
+        self.file
+            .sync_data()
+            .map_err(|e| self.health.fail(e.into()))?;
         self.reserved.store(target, Ordering::Release);
         self.report();
         Ok(())
@@ -675,9 +684,60 @@ mod tests {
 
         let s = FaultStorage::new(Box::new(FsStorage));
         let (data, _) = create(&s, &dir.path().join("data-2"));
-        s.fail_sync_data(2);
+        s.fail_sync_data(s.count(Kind::SyncData) + 1);
         assert!(matches!(data.sync(), Err(Error::Io(_))));
         assert!(data.health.is_unusable());
+    }
+
+    /// rmp #402: a reservation refused by a quota (`EDQUOT`) changes
+    /// nothing and leaves the database usable, as `ENOSPC` does; one that a
+    /// signal interrupts (`EINTR`) is made again; any other failure, and a
+    /// failed sync of the extension, set the unusable latch.
+    #[test]
+    fn a_quota_or_an_interrupted_reserve_leaves_the_database_usable() {
+        use crate::storage::fault::Fault;
+        let dir = crate::test_support::graph_dir();
+        let s = FaultStorage::new(Box::new(FsStorage));
+        s.skip_device_sync();
+        let next = |k| s.count(k) + 1;
+        let (data, _) = create(&s, &dir.path().join("data-1"));
+        s.fail_nth(Kind::Reserve, next(Kind::Reserve), Fault::Quota);
+        let err = data.ensure(MIN_EXTENT_PAGES).unwrap_err();
+        assert!(err.is_no_space(), "{err}");
+        assert_eq!(data.reserved_pages(), MIN_EXTENT_PAGES);
+        data.health.check().unwrap();
+        s.fail_nth(Kind::Reserve, next(Kind::Reserve), Fault::Interrupted);
+        data.ensure(MIN_EXTENT_PAGES).unwrap();
+        assert_eq!(data.reserved_pages(), 2 * MIN_EXTENT_PAGES);
+        s.fail_nth(Kind::Reserve, next(Kind::Reserve), Fault::Eio);
+        assert!(matches!(
+            data.ensure(2 * MIN_EXTENT_PAGES),
+            Err(Error::Io(_))
+        ));
+        assert!(data.health.is_unusable());
+        let (data, _) = create(&s, &dir.path().join("data-2"));
+        s.fail_nth(Kind::SyncData, next(Kind::SyncData), Fault::Eio);
+        assert!(data.ensure(MIN_EXTENT_PAGES).is_err());
+        assert!(data.health.is_unusable());
+        assert_eq!(data.reserved_pages(), MIN_EXTENT_PAGES);
+    }
+
+    /// rmp #379: an extension is durable once `ensure` returns: a power
+    /// loss right after it keeps the file's new length.
+    #[test]
+    fn an_extension_survives_a_power_loss() {
+        let dir = crate::test_support::graph_dir();
+        let path = dir.path().join("data-1");
+        let s = FaultStorage::new(Box::new(FsStorage));
+        s.skip_device_sync();
+        let (data, _) = create(&s, &path);
+        s.sync_dir(dir.path()).unwrap();
+        data.ensure(MIN_EXTENT_PAGES).unwrap();
+        s.crash(Crash::DropAll).unwrap();
+        assert_eq!(
+            FsStorage.open(&path).unwrap().len().unwrap(),
+            2 * MIN_EXTENT_PAGES * PAGE_BYTES
+        );
     }
 
     /// TS-12 page number binding (#23): a valid image of page A written at

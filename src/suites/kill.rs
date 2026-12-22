@@ -927,3 +927,187 @@ fn kill_dir(fs: &str, base: &Path, iterations: u64, full: bool, run: u64) {
         );
     }
 }
+
+/// The memory cap of [`killed_reapply`]: small, so that the transaction
+/// takes the large path (TS-16).
+const REAPPLY_CAP: u64 = 4 << 20;
+/// The nodes of its transaction.
+const REAPPLY_NODES: usize = 6_000;
+
+fn reapply_storage(dir: &Path) -> Arc<dyn Storage> {
+    if dir.starts_with(crate::test_support::GRAPH_DIR) {
+        crate::test_support::no_flush()
+    } else {
+        Arc::new(FsStorage)
+    }
+}
+
+fn reapply_open(dir: &Path) -> crate::storage::error::Result<Engine> {
+    let sink = Arc::new(RecordingSink::default());
+    Engine::open(dir, reapply_storage(dir), REAPPLY_CAP, sink)
+}
+
+/// The children of [`killed_reapply`]: `commit` creates the database and
+/// commits one transaction of [`REAPPLY_NODES`] nodes with a 600-character
+/// string each; `open` opens the database.
+fn reapply_child(role: &str) {
+    use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
+    use crate::types::Value;
+    let dir = std::env::var_os(DIR_VAR).expect("directory");
+    let dir = Path::new(&dir);
+    let say = |line: &str| {
+        let mut o = std::io::stdout();
+        writeln!(o, "{line}").unwrap();
+        o.flush().unwrap();
+    };
+    if role == "reapply-open" {
+        say("OPENING");
+        let e = reapply_open(dir).unwrap();
+        say("OPENED");
+        std::mem::forget(e);
+    } else {
+        let sink = Arc::new(RecordingSink::default());
+        let e = Engine::create(
+            dir,
+            reapply_storage(dir),
+            REAPPLY_CAP,
+            crate::test_support::OWNER,
+            sink,
+        )
+        .unwrap();
+        let n = e.token(TokenKind::Label, "N").unwrap();
+        let p = e.token(TokenKind::PropertyKey, "P").unwrap();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+        for i in 0..REAPPLY_NODES {
+            let v = Value::string(&format!("{i:0600}"));
+            tx.create_node(&g, &[n], &[(p, v)]).unwrap();
+        }
+        say("COMMITTING");
+        tx.commit().unwrap();
+        say("COMMITTED");
+        std::mem::forget(e);
+    }
+    loop {
+        std::thread::park();
+    }
+}
+
+/// Starts the child `role` on `dir`, waits for its line `first`, sleeps
+/// `delay`, kills it with SIGKILL and returns whether it had printed
+/// `second` by then.
+fn kill_child(role: &str, dir: &Path, first: &str, second: &str, delay: Duration) -> bool {
+    let test = child::test_path(module_path!(), "a_killed_open_that_reapplies_recovers");
+    let mut c = child::spawn(&test, role, &[(DIR_VAR, dir.as_os_str())]);
+    let mut lines = BufReader::new(c.child.stdout.take().unwrap()).lines();
+    // libtest prints `test <name> ... ` before the first line.
+    let mut printed = |want: &str| lines.any(|l| l.is_ok_and(|l| l.ends_with(want)));
+    let started = printed(first);
+    std::thread::sleep(delay);
+    let stderr = c.kill();
+    assert!(started, "the child never printed {first}:\n{stderr}");
+    assert!(!stderr.contains("panicked"), "the child failed:\n{stderr}");
+    printed(second)
+}
+
+/// The nodes of the default graph.
+fn node_count(e: &Engine) -> usize {
+    let mut tx = e.begin(Isolation::Snapshot).unwrap();
+    let g = tx.graph(crate::catalog::DEFAULT_GRAPH_ID).unwrap();
+    let mut n = 0;
+    tx.scan_prefix(g.nodes, b"", |_, _| {
+        n += 1;
+        true
+    })
+    .unwrap();
+    n
+}
+
+/// [`a_killed_open_that_reapplies_recovers`] in one suite directory.
+fn killed_reapply(fs: &str, base: &Path, kills: u32, run: u64) {
+    use crate::test_support::copy_dir;
+    let started = Instant::now();
+    let mut rng = ChaCha8Rng::seed_from_u64(stream_seed(run, &format!("reapply-{fs}")));
+    // The first kill: during the commit, until one leaves a database whose
+    // open applies the commit again. A kill that comes too early halves
+    // the longest delay's distance to it, one too late the shortest's.
+    let pending = tempfile::tempdir_in(base).unwrap();
+    let (mut low, mut high) = (0.0f64, 400.0f64);
+    let mut first_kills = 0;
+    let clean = loop {
+        first_kills += 1;
+        assert!(first_kills <= 60, "{fs}: no kill left a re-apply pending");
+        let d = tempfile::tempdir_in(base).unwrap();
+        let ms = low + (high - low) * rng.random_range(0.2..0.8);
+        let delay = Duration::from_secs_f64(ms / 1e3);
+        kill_child("reapply-commit", d.path(), "COMMITTING", "COMMITTED", delay);
+        let copy = tempfile::tempdir_in(base).unwrap();
+        copy_dir(d.path(), copy.path());
+        let t0 = Instant::now();
+        let e = reapply_open(copy.path()).unwrap_or_else(|e| panic!("{fs}: first open: {e}"));
+        let took = t0.elapsed();
+        let n = node_count(&e);
+        assert!(
+            n == 0 || n == REAPPLY_NODES,
+            "{fs}: {n} nodes: a partial commit"
+        );
+        if e.core()
+            .large_batches
+            .load(crate::sync::atomic::Ordering::Relaxed)
+            > 0
+        {
+            assert_eq!(n, REAPPLY_NODES);
+            copy_dir(d.path(), pending.path());
+            break took;
+        }
+        if n == 0 {
+            low = ms;
+        } else {
+            high = ms;
+        }
+        if high - low < 1.0 {
+            (low, high) = (0.0, 2.0 * high + 100.0);
+        }
+    };
+    // The second kills: during the open that applies it again.
+    let mut inside = 0;
+    for i in 0..kills {
+        let at = 0.04 + 0.96 * f64::from(i) / f64::from((kills - 1).max(1));
+        let d = tempfile::tempdir_in(base).unwrap();
+        copy_dir(pending.path(), d.path());
+        let delay = clean.mul_f64(at);
+        let opened = kill_child("reapply-open", d.path(), "OPENING", "OPENED", delay);
+        inside += u32::from(!opened);
+        let what = format!("{fs}: kill {i} of {kills}, {delay:?} into the open");
+        let e = reapply_open(d.path()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(node_count(&e), REAPPLY_NODES, "{what}");
+        let p = e.check_integrity().unwrap();
+        assert!(p.is_empty(), "{what}: {p:?}");
+    }
+    assert!(inside > 0, "{fs}: every kill came after the open");
+    println!(
+        "SUITE kill-reapply fs={fs} first_kills={first_kills} clean_open_ms={:.0} \
+         second_kills={kills} inside_the_open={inside} failures=0 seconds={:.1}",
+        clean.as_secs_f64() * 1e3,
+        started.elapsed().as_secs_f64()
+    );
+}
+
+lpg_test! {
+    /// rmp #378: a process killed with SIGKILL during a large commit, and
+    /// again at points spread over the open that applies the commit again,
+    /// opens at last with the whole commit and passes the integrity check. A
+    /// full run kills 160 such opens in each lab directory. Before the fix, a
+    /// group of the interrupted re-apply had salt 0 and was no part of the
+    /// log the next open read.
+    fn a_killed_open_that_reapplies_recovers(ctx) {
+        if let Some(role) = child::role() {
+            reapply_child(&role);
+            return;
+        }
+        let (dirs, full) = suite_dirs();
+        let run = ctx.run_seed;
+        let kills = if full { 160 } else { 6 };
+        super::each_dir(&dirs, |fs, base| killed_reapply(fs, base, kills, run));
+    }
+}

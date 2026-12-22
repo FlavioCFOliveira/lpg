@@ -38,7 +38,7 @@
 //!   `journald.conf(5)`; LGPL-2.1, studied, no code copied). A ramfs
 //!   reports no size and no free space, so it never has room. A tier
 //!   that reports `ENOSPC` or `EDQUOT` (a user quota, as on tmpfs mounted
-//!   `usrquota`) is full ([`is_full`]).
+//!   `usrquota`) is full ([`is_no_space`]).
 //! - **Memory cgroup.** tmpfs pages are charged to the memory cgroup of
 //!   the process that writes them ("A memory area is charged to the
 //!   cgroup which instantiated it"; `memory.stat` `shmem`: "cached
@@ -76,6 +76,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::TMP;
 use crate::storage::error::Result;
+#[cfg(doc)]
+use crate::storage::error::is_no_space;
 use crate::storage::{Storage, StorageFile};
 use crate::sync::Arc;
 
@@ -243,14 +245,6 @@ pub(crate) const MAX_RESERVE: u64 = 4 << 30;
 /// The headroom of `s`: its free space less its [`reserve`].
 pub(crate) fn headroom(s: Space) -> u64 {
     s.free.saturating_sub(reserve(s.size))
-}
-
-/// Whether `e` reports a full location: `ENOSPC` or `EDQUOT` (a quota).
-pub(crate) fn is_full(e: &io::Error) -> bool {
-    matches!(
-        e.kind(),
-        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
-    )
 }
 
 /// The space a RAM-backed tier of `size` bytes keeps free: 5 % of its

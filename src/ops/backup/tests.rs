@@ -453,3 +453,104 @@ fn a_backup_requested_during_a_bulk_build_fails_at_once() {
     let c = r.store().check().unwrap();
     assert!(c.is_ok(), "{:?}", c.problems);
 }
+
+/// A closed database at `dir` with one tree of 2 000 keys of 300 bytes;
+/// returns the tree, its entries and a leaf of it, not its first, on disk.
+fn closed_database(dir: &Path) -> (Tree, Model, u64) {
+    let e = Engine::create(dir, no_flush(), CAP, crate::test_support::OWNER, sink()).unwrap();
+    let tree = e.create_trees(1).unwrap()[0];
+    let keys: Vec<Vec<u8>> = (0..2_000u32).map(|i| i.to_be_bytes().to_vec()).collect();
+    let load: Vec<Write<'_>> = keys.iter().map(|k| put(tree, k, &[3; 300])).collect();
+    e.commit(&load, Ids::default()).unwrap();
+    let model = entries(&e, tree);
+    e.close().unwrap();
+    let bytes = std::fs::read(dir.join(data_name(1))).unwrap();
+    let leaves: Vec<u64> = (0u64..)
+        .zip(bytes.as_chunks::<PAGE_SIZE>().0)
+        .filter(|(_, p)| {
+            page::page_type(&p[..]) == Some(page::PageType::Leaf) && page::tree(&p[..]) == tree.id()
+        })
+        .map(|(n, _)| n)
+        .collect();
+    assert!(leaves.len() > 20, "{} leaves", leaves.len());
+    (tree, model, leaves[leaves.len() / 2])
+}
+
+/// Flips one bit in the middle of page `p` of `data-1` in `dir`.
+fn flip_bit(dir: &Path, p: u64) {
+    let f = FsStorage.open(&dir.join(data_name(1))).unwrap();
+    let at = p * PAGE_BYTES + PAGE_BYTES / 2;
+    let mut b = [0u8; 1];
+    f.read_at(&mut b, at).unwrap();
+    f.write_at(&[b[0] ^ 0x10], at).unwrap();
+}
+
+/// rmp #392: a page of the data file damaged on disk, which the open did
+/// not read, fails the backup as corruption that names the page; the
+/// artefact has no `MANIFEST` and restore refuses it. Before the fix the
+/// backup succeeded, its checksums covered the damaged page, and the
+/// restored database held it.
+#[test]
+fn a_backup_of_a_damaged_page_fails_and_leaves_no_artefact() {
+    for dir in test_dirs() {
+        let (src, target, restored) = (
+            tempfile::tempdir_in(dir.path()).unwrap(),
+            tempfile::tempdir_in(dir.path()).unwrap(),
+            tempfile::tempdir_in(dir.path()).unwrap(),
+        );
+        let (_, _, p) = closed_database(src.path());
+        flip_bit(src.path(), p);
+        let e = Engine::open(src.path(), no_flush(), CAP, sink()).unwrap();
+        let err = e.backup(target.path()).expect_err("the backup fails");
+        assert!(
+            matches!(&err, Error::Corruption(m) if m.contains(&format!("page {p} "))),
+            "{err}"
+        );
+        assert!(e.check().is_err(), "FR-REC-005: corruption while open");
+        drop(e);
+        assert!(!target.path().join(MANIFEST).exists());
+        let r = restore(target.path(), restored.path(), no_flush(), CAP, sink());
+        assert!(
+            matches!(r, Err(Error::IncompleteBackup(_))),
+            "{:?}",
+            r.err()
+        );
+        assert!(FsStorage.list(restored.path()).unwrap().is_empty());
+    }
+}
+
+/// rmp #392: a page that fails its checksum in the copy, but was changed
+/// by a commit after the backup's start, is not damage: it may be torn by
+/// its own write. The log holds its full image, the backup succeeds and
+/// the restored database has the commit.
+#[test]
+fn a_page_changed_after_the_start_may_be_copied_torn() {
+    let dir = test_dirs().remove(0);
+    let (src, target, restored) = (
+        tempfile::tempdir_in(dir.path()).unwrap(),
+        tempfile::tempdir_in(dir.path()).unwrap(),
+        tempfile::tempdir_in(dir.path()).unwrap(),
+    );
+    let (tree, mut model, p) = closed_database(src.path());
+    let e = Arc::new(Engine::open(src.path(), no_flush(), CAP, sink()).unwrap());
+    let key = {
+        let pin = e.pool().fetch(p).unwrap();
+        let g = pin.read().unwrap();
+        let mut es = crate::storage::btree::node::Entries::default();
+        crate::storage::btree::node::leaf_decode(&g, 0, &mut es).unwrap();
+        es.key(0).to_vec()
+    };
+    let (weak, path, k) = (Arc::downgrade(&e), src.path().to_path_buf(), key.clone());
+    *e.wal().points.backup_started.lock().unwrap() = Some(Box::new(move || {
+        let e = weak.upgrade().unwrap();
+        e.commit(&[put(tree, &k, &[9; 300])], Ids::default())
+            .unwrap();
+        flip_bit(&path, p);
+    }));
+    e.backup(target.path()).unwrap();
+    *e.wal().points.backup_started.lock().unwrap() = None;
+    model.insert(key, vec![9; 300]);
+    let r = restore(target.path(), restored.path(), no_flush(), CAP, sink()).unwrap();
+    assert!(entries(&r, tree) == model, "the restored state");
+    assert!(r.store().check().unwrap().is_ok());
+}

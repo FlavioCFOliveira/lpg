@@ -492,7 +492,7 @@ fn a_dump_block_beyond_the_cap_fails_with_51n72() {
     w.node(0, 1, &vec![0u8; 16 << 20]).unwrap();
     w.finish(&[]).unwrap();
     let file = dump::Memory(b);
-    let err = dump::verify(&file, "big", Some(&e.core().pool))
+    let err = dump::verify(&file, "big", Some(&e.core().pool), &|| Ok(()))
         .err()
         .unwrap();
     assert_eq!(err.code(), "51N72");
@@ -551,7 +551,7 @@ fn a_dump_block_changed_after_verify_or_outside_the_scope_fails_with_22n05() {
     let cuts = framework_boundaries(&b);
     let (start, end) = (cuts[1], cuts[2]);
     let file = Changing(std::sync::Mutex::new(b.clone()));
-    let d = dump::verify(&file, "x", None).unwrap();
+    let d = dump::verify(&file, "x", None, &|| Ok(())).unwrap();
     // Same length (graph 0, then a varint that never ends), valid CRC.
     let len = end - start - 9;
     let mut payload = vec![0u8];
@@ -565,7 +565,9 @@ fn a_dump_block_changed_after_verify_or_outside_the_scope_fails_with_22n05() {
         dump::DumpWriter::new(&mut b, dump::Scope::Graph, &dump::DumpCatalog::default()).unwrap();
     w.node(5, 1, &[0]).unwrap();
     w.finish(&[]).unwrap();
-    let err = dump::verify(&dump::Memory(b), "x", None).err().unwrap();
+    let err = dump::verify(&dump::Memory(b), "x", None, &|| Ok(()))
+        .err()
+        .unwrap();
     assert_eq!(err.code(), "22N05");
 }
 

@@ -83,7 +83,7 @@ use crate::sync::atomic::Ordering;
 
 use super::btree::MAX_KEY;
 use super::engine::{Core, Engine};
-use super::error::{Error, Result};
+use super::error::{Error, Result, is_no_space};
 use super::memory::Reservation;
 use super::pool::Pool;
 use super::{Storage, StorageFile};
@@ -330,7 +330,7 @@ impl Segment {
                         tier: tier as u32,
                     });
                 }
-                Err(e) if temp::is_full(&e) => tiers.full(tier),
+                Err(e) if is_no_space(&e) => tiers.full(tier),
                 Err(e) => return Err(e.into()),
             }
         }
@@ -486,7 +486,7 @@ impl SpillFile {
                 match self.handle_of(self.segs.len() - 1) {
                     Ok(f) => match f.write_at(buf, at) {
                         Ok(()) => Ok(true),
-                        Err(e) if temp::is_full(&e) => {
+                        Err(e) if is_no_space(&e) => {
                             // Give back what the failed write took: the
                             // segment ends at its last whole write.
                             let _ = f.set_len(at);
@@ -1723,6 +1723,8 @@ pub(crate) fn grow<B: Budget>(b: &mut B, bytes: u64) -> std::result::Result<(), 
 pub(crate) struct Fixed {
     res: Reservation,
     used: u64,
+    /// The status whose stop ends the work ([`Budget::tick`]).
+    status: Option<crate::sync::Arc<crate::tx::status::Status>>,
 }
 
 impl Fixed {
@@ -1735,7 +1737,14 @@ impl Fixed {
         Ok(Fixed {
             res: pool.reserve(bytes)?,
             used: 0,
+            status: None,
         })
+    }
+
+    /// This budget for the work of the request of `engine`'s handle.
+    pub(crate) fn of(mut self, engine: &crate::storage::engine::Engine) -> Fixed {
+        self.status = engine.status().cloned();
+        self
     }
 
     /// Bytes reserved.
@@ -1768,6 +1777,13 @@ impl Budget for Fixed {
         }
         self.used = t;
         Ok(())
+    }
+
+    fn tick(&mut self) -> Result<()> {
+        match self.status.as_ref().and_then(|s| s.reason()) {
+            Some(r) => Err(Error::Stopped(r)),
+            None => Ok(()),
+        }
     }
 }
 

@@ -42,10 +42,13 @@ use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::sync::Arc;
-use crate::types::{DayToSecond, Group, Value, total_cmp};
+use crate::types::{DayToSecond, Group, Value, limits, total_cmp};
 
 /// A slot of the statement's row.
 pub(crate) type Slot = usize;
+
+/// The bytes of a value in a list.
+const SLOT: u64 = size_of::<Value>() as u64;
 
 /// A comparison operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -252,6 +255,47 @@ pub(crate) trait Env {
         let _ = edge;
         Err(internal("an edge read without a graph"))
     }
+    /// Charges `bytes` that the evaluation is about to allocate for a
+    /// value it builds (rmp #415): every operator and function whose result
+    /// has no fixed size asks before it builds it.
+    ///
+    /// # Errors
+    ///
+    /// 51N72 or 51N73 when the statement's memory refuses them. An
+    /// environment without a statement grants them: a folded constant is
+    /// built from the text's literals.
+    fn charge(&mut self, bytes: u64) -> Result<(), Error> {
+        let _ = bytes;
+        Ok(())
+    }
+    /// Gives back `bytes` charged that the value built does not keep.
+    fn uncharge(&mut self, bytes: u64) {
+        let _ = bytes;
+    }
+    /// Fails when a value of `bytes`, shared parts counted at each
+    /// occurrence, is larger than the memory of the statement: such a value
+    /// could be neither encoded nor copied (rmp #411).
+    ///
+    /// # Errors
+    ///
+    /// 51N72 or 51N73.
+    fn check_size(&self, bytes: u64) -> Result<(), Error> {
+        let _ = bytes;
+        Ok(())
+    }
+}
+
+/// `v`, a list or a record just built, if it keeps to the limits of a
+/// value ([`limits`]; rmp #411).
+///
+/// # Errors
+///
+/// 22N11 past the limits; those of [`Env::check_size`].
+pub(crate) fn admit(v: Value, env: &dyn Env) -> Result<Value, Error> {
+    let bytes = limits::measure(&v, limits::MAX_BYTES)
+        .map_err(|r| super::exec::refused(&format!("a {}", type_name(&v)), r))?;
+    env.check_size(bytes)?;
+    Ok(v)
 }
 
 /// An environment without graph, parameters or subqueries: evaluation of
@@ -597,8 +641,8 @@ pub(crate) fn negate_d2s(d: DayToSecond) -> Result<DayToSecond, Error> {
 /// # Errors
 ///
 /// As above; 22G03 for operands that are not both character strings or
-/// both lists.
-pub(crate) fn concat(a: &Value, b: &Value) -> Result<Value, Error> {
+/// both lists; those of `env` for the memory of the result.
+pub(crate) fn concat(a: &Value, b: &Value, env: &mut dyn Env) -> Result<Value, Error> {
     match (a, b) {
         (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
         (Value::List(x), Value::List(y)) => {
@@ -608,9 +652,20 @@ pub(crate) fn concat(a: &Value, b: &Value) -> Result<Value, Error> {
                     "list data, right truncation: a concatenation of more than 4 294 967 295 elements",
                 ));
             }
-            Ok(Value::List(x.iter().chain(y.iter()).cloned().collect()))
+            env.charge(16 + SLOT * (x.len() + y.len()) as u64)?;
+            admit(
+                Value::List(x.iter().chain(y.iter()).cloned().collect()),
+                env,
+            )
         }
-        (Value::Path(x), Value::Path(y)) => functions::path::concat(x, y),
+        (Value::Path(x), Value::Path(y)) => {
+            // The identifiers, and the shared copy the value keeps.
+            let bytes = 16 + 8 * (x.len() + y.len()) as u64;
+            env.charge(2 * bytes)?;
+            let v = functions::path::concat(x, y)?;
+            env.uncharge(bytes);
+            Ok(v)
+        }
         (Value::String(x), Value::String(y)) => {
             if x.len() + y.len() > u32::MAX as usize {
                 return Err(Error::new(
@@ -618,10 +673,15 @@ pub(crate) fn concat(a: &Value, b: &Value) -> Result<Value, Error> {
                     "string data, right truncation: a concatenation longer than 4 294 967 295 bytes",
                 ));
             }
+            // The text, and the shared copy the value keeps.
+            let bytes = 16 + (x.len() + y.len()) as u64;
+            env.charge(2 * bytes)?;
             let mut s = String::with_capacity(x.len() + y.len());
             s.push_str(x);
             s.push_str(y);
-            Ok(Value::string(&s))
+            let v = Value::string(&s);
+            env.uncharge(bytes);
+            Ok(v)
         }
         _ => Err(invalid_type(&format!(
             "|| of {} and {}",
@@ -709,7 +769,13 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
         Expr::IsNull(x, not) => Value::Bool(eval(x, row, env)?.is_null() != *not),
         Expr::IsNormalized(x, not, form) => match eval(x, row, env)? {
             Value::Null => Value::Null,
-            Value::String(s) => Value::Bool(super::unicode::is_normalized(&s, *form) != *not),
+            Value::String(s) => {
+                let bytes = super::unicode::normalize_bytes(&s, *form);
+                env.charge(bytes)?;
+                let is = super::unicode::is_normalized(&s, *form);
+                env.uncharge(bytes);
+                Value::Bool(is != *not)
+            }
             other => {
                 return Err(invalid_type(&format!(
                     "IS NORMALIZED of {}",
@@ -741,7 +807,7 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
         },
         Expr::Concat(a, b) => {
             let (l, r) = (eval(a, row, env)?, eval(b, row, env)?);
-            concat(&l, &r)?
+            concat(&l, &r, env)?
         }
         Expr::Call(f, args) => {
             let mut vals = Vec::with_capacity(args.len());
@@ -750,9 +816,10 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
             }
             if *f == Func::PathValue {
                 // Its edges' endpoints are read from the graph.
+                env.charge(16 + 8 * vals.len() as u64)?;
                 return functions::path::value(&vals, env);
             }
-            functions::call(*f, &vals, env.now())?
+            functions::call_in(*f, &vals, env)?
         }
         Expr::Case(whens, otherwise) => {
             for (c, r) in whens {
@@ -772,11 +839,12 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
             Value::Null
         }
         Expr::Record(fields) => {
+            env.charge(16 + (SLOT + 16) * fields.len() as u64)?;
             let mut out = Vec::with_capacity(fields.len());
             for (n, x) in fields {
                 out.push((n.clone(), eval(x, row, env)?));
             }
-            Value::Record(Arc::from(out))
+            admit(Value::Record(Arc::from(out)), env)?
         }
         Expr::Exists(i) => Value::Bool(env.exists(*i, row)?),
         Expr::ValueQuery(i, column) => env.value_query(*i, *column, row)?,

@@ -278,7 +278,7 @@ pub(crate) fn restore_with(
     let mut written = Vec::new();
     let src = s.open(&artefact.join(&data))?;
     let f = create_or_truncate(s, &target.join(&data))?;
-    f.reserve(0, m.data_len)?;
+    crate::storage::reserve(&*f, 0, m.data_len)?;
     copy_range(&*src, 0, &*f, 0, src.len()?, &mut buf, 0, &|e| e)?;
     written.push(f);
     for &(lsn, len) in &segments {

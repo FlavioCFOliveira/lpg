@@ -80,6 +80,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use super::files::RECORD_FREE;
 use super::model::{
     Charge, Constraints, DUPLICATE_ID, ENTRY_OVERHEAD, Invalid, Pos, Report, SKIPPED_ENDPOINT,
     Source, Tokens, UNKNOWN_ENDPOINT, resolve,
@@ -354,6 +355,9 @@ impl<'e> Load<'e, '_, '_> {
     /// record a transactional import of the same input would stop at
     /// (FR-IMP-004; rmp #58 FINDING 452).
     fn invalid_at(&mut self, ord: u64, inv: Invalid) -> Result<(), Error> {
+        // A stop is checked at each record a sort takes and at each one
+        // rejected here.
+        self.engine.check_stopped()?;
         if !self.report.aborts() {
             return self.report.invalid(inv);
         }
@@ -416,6 +420,7 @@ impl<'e> Load<'e, '_, '_> {
             let mut group: Option<Vec<u8>> = None;
             let mut first: Option<[u8; 8]> = None;
             while let Some((k, _)) = values.next_record()? {
+                self.engine.check_stopped()?;
                 let (prefix, ord) = k.split_at(k.len() - 8);
                 let ord: [u8; 8] = ord.try_into().expect("8 bytes");
                 if group.as_deref() == Some(prefix) {
@@ -610,6 +615,10 @@ pub(crate) fn load(
             return l.invalid(&m, super::invalid_argument("a record too large to store"));
         }
         by_id.push(&key, &v)?;
+        if v.capacity() > RECORD_FREE as usize {
+            // The memory of a long record goes with it (rmp #387).
+            v = Vec::new();
+        }
         Ok(())
     })?;
     // Identifiers in sorted order; duplicates and per-record constraints.
@@ -722,6 +731,10 @@ pub(crate) fn load(
             return l.invalid(&m, super::invalid_argument("a record too large to store"));
         }
         by_start.push(&key, &v)?;
+        if v.capacity() > RECORD_FREE as usize {
+            // The memory of a long record goes with it (rmp #387).
+            v = Vec::new();
+        }
         Ok(())
     })?;
     let mut by_end = l.sorter()?;

@@ -924,6 +924,42 @@ fn loom_two_creators_of_one_token_get_one_identifier() {
     });
 }
 
+/// `loom` model of the token latch with a batch (rmp #400): a thread that
+/// creates two names together and one that creates one of them alone get
+/// the same identifier for it, and each name's entries are made once.
+#[cfg(loom)]
+#[test]
+fn loom_a_batch_and_a_single_creator_of_one_token_get_one_identifier() {
+    use super::{TokenKind, Tokens};
+    use crate::sync::Arc;
+    use crate::sync::atomic::{AtomicU64, Ordering};
+    loom::model(|| {
+        let tokens = Arc::new(Tokens::default());
+        let next = Arc::new(AtomicU64::new(7));
+        let (t, n) = (tokens.clone(), next.clone());
+        let batch = loom::thread::spawn(move || {
+            let names = ["A", "L", "A"].map(|s| (TokenKind::Label, s.to_owned()));
+            t.create_missing(&names, |missing| {
+                Ok(missing
+                    .iter()
+                    .map(|_| n.fetch_add(1, Ordering::SeqCst))
+                    .collect())
+            })
+            .unwrap();
+            t.get(TokenKind::Label, "L")
+        });
+        let alone = tokens
+            .get_or_create(TokenKind::Label, "L", || {
+                Ok(next.fetch_add(1, Ordering::SeqCst))
+            })
+            .unwrap();
+        assert_eq!(batch.join().unwrap(), Some(alone));
+        assert_eq!(tokens.get(TokenKind::Label, "L"), Some(alone));
+        assert_ne!(tokens.get(TokenKind::Label, "A"), Some(alone));
+        assert_eq!(next.load(Ordering::SeqCst), 9);
+    });
+}
+
 /// The memory charges of the resident catalog structures (rmp #88, TS-08
 /// Caches, design D13).
 #[cfg(not(any(loom, shuttle)))]

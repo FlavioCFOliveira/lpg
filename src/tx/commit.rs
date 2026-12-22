@@ -1442,6 +1442,9 @@ pub(crate) fn reapply(core: &crate::storage::engine::Core, l: LargeCommit) -> Re
     })
     .and_then(|()| b.flush(core, &mut st))
     .and_then(|()| {
+        #[cfg(test)]
+        core.large_batches
+            .store(b.batches, crate::sync::atomic::Ordering::Relaxed);
         // Tests only: `u64::MAX` stops a whole re-apply before its `L_DONE`,
         // so the next open applies the commit a second time.
         #[cfg(test)]
