@@ -182,7 +182,13 @@ fn a_panic_in_the_time_thread_is_reported_and_closes_the_database() {
         })
         .await;
         assert_eq!(error(&s, READ).await.code(), "25N14");
-        rows(&s, "ROLLBACK").await;
+        // The request that ends it tells that it was stopped before.
+        let e = error(&s, "ROLLBACK").await;
+        assert_eq!(e.code(), "25N14", "{e}");
+        assert!(e.message().contains("timed out"), "{e}");
+        assert_eq!(other.listed().await, 0);
+        s.set_limits(Limits::default());
+        assert_eq!(int(&s, READ).await, 0);
         other.db.close().await.unwrap();
         // It does not hang; what it returns is the unusable database's.
         let _ = within(ms(5000), "close", f.db.close_with_timeout(ms(0))).await;
@@ -225,7 +231,7 @@ fn a_statement_with_its_commit_never_takes_the_reserved_thread() {
 #[test]
 fn a_commit_with_a_comment_takes_the_reserved_thread() {
     both(|| async {
-        for (end, v) in [("COMMIT /* x */", 1), ("-- x\n ROLLBACK", 0)] {
+        for (end, v) in [("COMMIT /* x */", 1), ("/* x */\n ROLLBACK", 0)] {
             let f = Fixture::new().await;
             let mut idle = sessions(&f, 60).await;
             let s = f.session().await;
@@ -439,6 +445,14 @@ fn a_dropped_session_with_large_writes_does_not_wait() {
     both(|| async {
         let f = Fixture::new().await;
         small_quota(&f.db);
+        // The label's token is created by a commit of its own, which stays
+        // when the transaction that first uses the label is rolled back.
+        let first = f.session().await;
+        rows(&first, "INSERT (:W {v: 0})").await;
+        rows(&first, "MATCH (n:W) DELETE n").await;
+        // The collector frees what earlier commits left at any time: paused,
+        // so that only the session changes the level.
+        crate::tx::tests::pause_gc(&f.db.engine_handle());
         let before = reserved(&f.db.engine_handle());
         let f = &f;
         fastest(ms(10), "the drop of a session", || async move {
@@ -448,9 +462,14 @@ fn a_dropped_session_with_large_writes_does_not_wait() {
             let gql = "MATCH (a:A), (b:A), (c:A), (d:A) INSERT (:W {v: a.id})";
             rows(&s, gql).await;
             assert!(reserved(e) - before > 1 << 20, "the write set is small");
-            let mut st = s.execute(SORTED, Parameters::new()).await.unwrap();
+            // One scan of the new nodes. [`SORTED`] scans `:A` over 1 000
+            // times, and each scan goes through every write of its
+            // transaction to find the elements it adds.
+            let files = temporary_files(&f.path).len();
+            let gql = "MATCH (n:W) RETURN n.v AS v, n ORDER BY v";
+            let mut st = s.execute(gql, Parameters::new()).await.unwrap();
             st.next().await.unwrap().unwrap();
-            assert!(!temporary_files(&f.path).is_empty(), "the sort spills");
+            assert!(temporary_files(&f.path).len() > files, "the sort spills");
             let t0 = Instant::now();
             drop(st);
             drop(s);

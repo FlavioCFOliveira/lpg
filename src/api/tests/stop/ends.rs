@@ -158,15 +158,18 @@ pub(super) fn small_quota(db: &Database) {
 fn work_that_waits_for_a_backup_stops() {
     both(|| async {
         let f = Fixture::new().await;
-        let input = f._dir.path().join("in");
-        nodes_csv(&input, 10);
         let s = f.session().await;
         rows(&s, "CREATE GRAPH /public/g ANY").await;
         rows(&s, "INSERT (:B {v: 1}), (:B {v: 2})").await;
         let target = f._dir.path().join("backup");
         let (gate, backup) = held_backup(&f, &target).await;
+        let mut round = 0;
         for op in [Operation::FastLoad, Operation::Constraint] {
             for how in ["cancelled", "terminated", "timed out", "dropped"] {
+                // Each import has a report of its own, which must not exist.
+                let input = f._dir.path().join(format!("in{round}"));
+                nodes_csv(&input, 10);
+                round += 1;
                 s.set_limits(Limits {
                     time: (how == "timed out").then_some(ms(1000)),
                     ..Limits::default()
@@ -470,14 +473,19 @@ fn the_time_limit_needs_no_runtime() {
     let t = rt.block_on(s.begin(TransactionOptions::default())).unwrap();
     drop(rt.block_on(t.execute(UPDATE, Parameters::new())).unwrap());
     drop(rt);
-    wait_until("the idle transaction ends", || {
-        threads::wait(f.listed()) == 0
-    });
-    timed_out(threads::wait(t.commit()).unwrap_err());
-    // Its lock is free and its write is gone.
+    // It is aborted, and stays listed until its session ends it.
     let other = threads::wait(f.session());
+    wait_until("the limit stops the idle transaction", || {
+        let all = threads::wait(other.list_transactions()).unwrap();
+        assert_eq!(all.len(), 1, "{all:?}");
+        all[0].status == "Terminated with reason: timed out"
+    });
+    // Its lock is free and its write is gone, although nothing was asked of
+    // its session.
     threads::wait(rows(&other, UPDATE));
     assert_eq!(threads::wait(int(&other, READ)), 1);
+    timed_out(threads::wait(t.commit()).unwrap_err());
+    assert_eq!(threads::wait(f.listed()), 0);
     threads::wait(f.db.close()).unwrap();
 }
 
@@ -634,8 +642,15 @@ fn a_database_import_stops_between_its_commits() {
             } else {
                 (gate_at(&db, Phase::LoadLocked), false)
             };
-            let request =
-                ImportRequest::new(Format::Dump, ImportTarget::Database, &dir, "db.dump", "rep");
+            // Each import has a report of its own, which must not exist.
+            let report = format!("rep{during_commit}");
+            let request = ImportRequest::new(
+                Format::Dump,
+                ImportTarget::Database,
+                &dir,
+                "db.dump",
+                &report,
+            );
             let s2 = s.clone();
             let run = tokio::spawn(async move { s2.import(request).await });
             let (gate, before_commit) = gate;
@@ -823,12 +838,20 @@ fn close_awaits_work_the_list_does_not_show() {
         for round in 0..10 {
             let f = Fixture::new().await;
             let mut check = Box::pin(f.db.check_integrity());
-            assert!(!poll_once(check.as_mut()));
+            // Starts it. It may have ended already: it is short, and this
+            // thread may lose its CPU meanwhile.
+            let first =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(check.as_mut().poll(cx))).await;
             tokio::time::sleep(Duration::from_micros(200 * round)).await;
             f.db.close_with_timeout(ms(0)).await.unwrap();
             // Nothing of the check holds the database's files.
             let db = f.reopen().await;
-            match check.await {
+            let checked = match first {
+                // Before the close, so nothing stopped it.
+                std::task::Poll::Ready(r) => Ok(r.unwrap()),
+                std::task::Poll::Pending => check.await,
+            };
+            match checked {
                 Ok(r) => assert!(r.is_ok(), "{:?}", r.problems),
                 Err(e) => assert!(matches!(e.code(), "25N14" | "08N09"), "{e}"),
             }
@@ -1091,6 +1114,9 @@ fn a_panic_inside_the_engine_leaves_nothing_held() {
         let f = Fixture::on(CAP, Arc::new(storage), Some(sink.clone())).await;
         small_quota(&f.db);
         let e = f.db.engine_handle();
+        // The collector frees what earlier commits left at any time: paused,
+        // so that only the statement changes the level.
+        crate::tx::tests::pause_gc(&e);
         let mut updates = 0;
         for place in ["planner", "sort", "worker"] {
             if place == "worker" && crate::workers::cap(2) < 2 {

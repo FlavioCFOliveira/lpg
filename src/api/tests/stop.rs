@@ -579,6 +579,9 @@ fn a_dropped_execute_or_next_releases_its_memory() {
         let f = Fixture::new().await;
         let (_hs, holder) = f.holder().await;
         let e = f.db.engine_handle();
+        // The collector frees what earlier commits left at any time: paused,
+        // so that only the statements change the level.
+        crate::tx::tests::pause_gc(&e);
         let before = ends::reserved(&e);
         let returning = format!("{UPDATE} RETURN n.v AS v");
         for next in [false, true] {

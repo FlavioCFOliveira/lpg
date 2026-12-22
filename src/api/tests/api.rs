@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::api::DEFAULT_CLOSE_TIMEOUT;
 use crate::proc::{ReadContext, ReadProcedure, Rows, Signature};
-use crate::test_support::graph_dir;
+use crate::test_support::{graph_dir, wait_until};
 use crate::{Isolation, Limits, TransactionOptions};
 
 /// FR-API-001, FR-API-002: a request runs through the API; a graph a
@@ -496,6 +496,11 @@ fn a_dropped_stream_returns_its_memory() {
         assert!(acc.used() > before, "the sort holds its rows");
         let id = st.transaction_id();
         drop(st);
+        // A thread of the crate drops the sort (rmp #409); the memory is
+        // back once it has ended.
+        wait_until("the clean-up after the drop ends", || {
+            db.inner.txs.clearing() == 0
+        });
         assert_eq!(acc.used(), before);
         assert!(
             s.list_transactions()
