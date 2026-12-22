@@ -738,11 +738,11 @@ pub(crate) fn workers(
     body: impl Fn(usize) + Sync,
 ) -> Result<(), Error> {
     #[cfg(test)]
-    let seen = probe::Scope::default();
+    let seen = probe::Scope::new(k);
     #[cfg(test)]
     let sink = super::trace::current();
     #[cfg(test)]
-    let heap = std::sync::atomic::AtomicU64::new(0);
+    let heap = std::sync::Mutex::new(probe::Heap::default());
     #[cfg(test)]
     let caller = std::thread::current().id();
     #[cfg(not(test))]
@@ -760,7 +760,9 @@ pub(crate) fn workers(
                 // The task's heap peak (rmp #95 acceptance: a run's
                 // reservation covers its heap growth, every worker).
                 let info = allocation_counter::measure(|| body(w));
-                heap.fetch_add(info.bytes_max, Ordering::Relaxed);
+                heap.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .add(&info);
                 super::trace::adopt(before);
             }
         }
@@ -768,11 +770,13 @@ pub(crate) fn workers(
         body(w);
     });
     #[cfg(test)]
+    heap.into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take_over();
+    #[cfg(test)]
     if let Some(key) = key {
         probe::record(key, seen.count());
     }
-    #[cfg(test)]
-    probe::WORKER_HEAP.with(|c| c.set(c.get().max(heap.into_inner())));
     Ok(())
 }
 
@@ -791,21 +795,73 @@ pub(crate) mod probe {
     static COUNTS: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
 
     thread_local! {
-        /// The largest sum of the worker threads' heap peaks over the
-        /// calls this thread made since [`take_worker_heap`] (rmp #95).
+        /// The largest [`Heap::beyond`] of the calls this thread made since
+        /// [`take_worker_heap`] (rmp #95).
         pub(crate) static WORKER_HEAP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     }
 
-    /// The largest worker heap sum since the last call, which resets it.
+    /// The largest worker heap since the last call, which resets it.
     pub(crate) fn take_worker_heap() -> u64 {
         WORKER_HEAP.with(|c| c.replace(0))
     }
 
-    /// The workers (tasks) one call started.
+    /// The heap of one call's tasks on the pool's threads. The allocation
+    /// counter is per thread, and the caller frees the results of the tasks:
+    /// what a task leaves allocated is moved to the caller's count, as every
+    /// call would otherwise lower it and hide as much real growth (rmp #416).
+    /// The rest of a task's peak is counted here, so no byte counts twice.
     #[derive(Default)]
+    pub(crate) struct Heap {
+        /// The bytes the tasks left allocated, or freed when negative.
+        kept: i64,
+        /// The sum of the tasks' peaks beyond what each left.
+        beyond: u64,
+        /// The largest of them.
+        largest: u64,
+    }
+
+    impl Heap {
+        pub(crate) fn add(&mut self, task: &allocation_counter::AllocationInfo) {
+            let left = u64::try_from(task.bytes_current).unwrap_or(0);
+            let beyond = task.bytes_max.saturating_sub(left);
+            self.kept += task.bytes_current;
+            self.beyond += beyond;
+            self.largest = self.largest.max(beyond);
+        }
+
+        /// Moves the bytes left to the calling thread's count, and records
+        /// the peaks. The bytes left join that count only when the call
+        /// ends, so it can miss the peak of the blocks that the caller
+        /// computed itself, by at most the bytes left. That peak is taken
+        /// as the largest task's.
+        pub(crate) fn take_over(self) {
+            let missed = self.largest.min(u64::try_from(self.kept).unwrap_or(0));
+            WORKER_HEAP.with(|c| c.set(c.get().max(self.beyond + missed)));
+            let size = usize::try_from(self.kept.unsigned_abs()).expect("a heap size");
+            let mut block: Vec<u8> = Vec::new();
+            // `black_box`: the compiler may drop an allocation nobody reads.
+            let mut reserve = || std::hint::black_box(&mut block).reserve_exact(size);
+            if self.kept > 0 {
+                reserve();
+                allocation_counter::opt_out(|| drop(block));
+            } else {
+                allocation_counter::opt_out(reserve);
+                drop(block);
+            }
+        }
+    }
+
+    /// The workers (tasks) one call started.
     pub(crate) struct Scope(Mutex<HashSet<usize>>);
 
     impl Scope {
+        /// For at most `workers` workers. The calling thread makes the set at
+        /// its full size and drops it: the heap counts are per thread, and a
+        /// set that a worker allocated would lower the caller's.
+        pub(crate) fn new(workers: usize) -> Scope {
+            Scope(Mutex::new(HashSet::with_capacity(workers)))
+        }
+
         pub(crate) fn enter(&self, worker: usize) {
             self.0
                 .lock()
@@ -951,6 +1007,39 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.code(), "25N14");
         assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    /// rmp #416: the calling thread's allocation count follows what the
+    /// calls leave allocated, whichever thread allocated it: nothing when the
+    /// results are dropped, however many calls a run makes, and their size
+    /// when they are kept.
+    #[test]
+    fn the_callers_heap_count_follows_the_results_of_many_calls() {
+        const CALLS: usize = 1_000;
+        const BYTES: usize = 64;
+        for k in [1, 4] {
+            let s = Sched::new(8, k, true, None);
+            let call = || s.map(|_, _| vec![0_u8; BYTES]).unwrap();
+            call();
+            let dropped = allocation_counter::measure(|| {
+                for _ in 0..CALLS {
+                    call();
+                }
+            });
+            assert_eq!(dropped.bytes_current, 0, "{k} workers: {dropped:?}");
+            assert!(dropped.bytes_max < 16 << 10, "{k} workers: {dropped:?}");
+            let mut all = Vec::with_capacity(CALLS);
+            let kept = allocation_counter::measure(|| {
+                for _ in 0..CALLS {
+                    all.push(call());
+                }
+            });
+            let blocks: usize = all.iter().map(Vec::len).sum();
+            assert!(
+                kept.bytes_current >= (blocks * BYTES) as i64,
+                "{k} workers, {blocks} blocks: {kept:?}"
+            );
+        }
     }
 
     /// Without a pool (its threads could not start) a parallel run runs

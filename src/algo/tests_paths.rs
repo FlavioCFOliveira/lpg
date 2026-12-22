@@ -1775,6 +1775,25 @@ fn worker_counts_of_the_family() {
         .collect();
         let (a, b) = (ids[0].clone(), ids[1].clone());
         let base = record(&[("nodeLabels", txt("Two")), ("relationshipTypes", txt("T"))]);
+        // ALG-029 has a block per spur position: two on a route of two edges.
+        crate::test_support::algo::rows(
+            &l.f.s,
+            "INSERT (:Three {uid: 200})-[:T {weight: 1}]->(:Three {uid: 201})\
+             -[:T {weight: 1}]->(:Three {uid: 202})",
+            Parameters::new(),
+        )
+        .await
+        .unwrap();
+        let three: Vec<Value> = rows(
+            &l.f.s,
+            "MATCH (n:Three) RETURN n, n.uid AS u ORDER BY u",
+            Parameters::new(),
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r[0].clone())
+        .collect();
         let w = ("relationshipWeightProperty", txt("weight"));
         let cases: Vec<(&str, Vec<Value>, Value, bool)> = vec![
             (
@@ -1927,8 +1946,9 @@ fn worker_counts_of_the_family() {
                 "gds.shortestPath.yens.stream",
                 vec![],
                 record(&[
-                    ("sourceNode", a.clone()),
-                    ("targetNode", b.clone()),
+                    ("nodeLabels", txt("Three")),
+                    ("sourceNode", three[0].clone()),
+                    ("targetNode", three[2].clone()),
                     ("k", int(2)),
                 ]),
                 true,
@@ -1951,8 +1971,10 @@ fn worker_counts_of_the_family() {
         for (proc, args, config, parallel) in &cases {
             let e = super::ENTRIES.iter().find(|e| e.stream == *proc).unwrap();
             assert_eq!(e.parallel, *parallel, "{proc}: classification");
-            let mut config = config.clone();
-            if let Value::Record(r) = &base {
+            // The keys of the case over those of `base`.
+            let own = config;
+            let mut config = base.clone();
+            if let Value::Record(r) = own {
                 for (k, v) in r.iter() {
                     config = with(&config, k, v.clone());
                 }

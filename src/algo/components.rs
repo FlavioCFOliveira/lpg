@@ -94,7 +94,6 @@ use super::kernels::{self, id_value};
 use super::mem::Mem;
 use super::projection::{DiskProjection, Ix, RunCsr, with_projection};
 use super::sched::{Pace, Sched};
-use super::traversal::{HighWater, list_row_bytes};
 use super::{Entry, NODE_WRITE_COLUMNS, OutRows, Output, Run, WriteKind};
 use crate::error::Error;
 use crate::storage::spill::array::Equal;
@@ -545,7 +544,7 @@ fn scc_labels<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Vec<V
     let n = p.node_count();
     // In words per node: `rindex` 1, the stack 1, the frames 3, and the
     // components: 3 per vector header and 1 per member; the rest is the
-    // caller's (`condensation`'s numbers).
+    // caller's (`condensation`'s numbers and rows).
     r.mem.grow(12 * n * size_of::<usize>())?;
     // 0: not visited; 1.. the visit index; from `usize::MAX` down: done,
     // the number of the node's component.
@@ -682,25 +681,20 @@ fn condensation<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Out
     p.check()?;
     let succ = Derived::new(succ.finish(r.mem)?, p.sticky_arc());
     let mut rows = OutRows::new();
-    let mut held = HighWater::default();
+    // A row takes no reservation of its own. Its two lists hold at most `n`
+    // values together, as a component of `c` nodes leaves at most `n - c`
+    // others. A value takes 48 bytes while its list is made (a vector, then
+    // the `Arc`), or 24 with up to 27 of the row's encoding, whose buffer
+    // doubles: 51 bytes per node. `scc_labels` reserved 96 and has kept 32,
+    // and `of` takes 8.
     for (i, c) in comps.iter().enumerate() {
-        let len = succ.of(i).len();
-        held.fit(
-            r.mem,
-            list_row_bytes(c.len()) + list_row_bytes(len) + len * size_of::<usize>(),
-        )?;
-        let mut s: Vec<usize> = Vec::with_capacity(len);
-        s.extend(succ.of(i));
-        trace!("succ", "{i} {s:?}");
+        let mut s: Vec<Value> = Vec::with_capacity(succ.of(i).len());
+        s.extend(succ.of(i).iter().map(|x| Value::Int(x as i64)));
+        trace!("succ", "{i} {:?}", succ.of(i).iter().collect::<Vec<_>>());
         let row = vec![
             Value::Int(i as i64),
             Value::List(c.iter().map(|v| id_value(p, *v)).collect::<Vec<_>>().into()),
-            Value::List(
-                s.iter()
-                    .map(|x| Value::Int(*x as i64))
-                    .collect::<Vec<_>>()
-                    .into(),
-            ),
+            Value::List(s.into()),
         ];
         r.emit(&mut rows, row)?;
     }

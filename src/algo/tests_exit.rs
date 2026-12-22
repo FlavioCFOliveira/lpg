@@ -787,7 +787,25 @@ fn all_97_entries_meet_the_exit_conditions() {
 
             // Determinism and workers: bit-equal at 1 to 16, twice each.
             let conc = call.config.as_ref().map(|_| 1);
+            let trace = super::trace::Recording::start();
             let (first, w1) = g.run(call, conc).await;
+            let events = trace.take();
+            drop(trace);
+            // The blocks of the widest call of the scheduler: the nodes, and
+            // for ALG-029 the spur positions of a round, one search each.
+            let blocks = if call.alg == 29 {
+                let spurs = events.iter().filter_map(|e| {
+                    let (from, to) = e
+                        .strip_prefix("round: ")?
+                        .rsplit_once(' ')?
+                        .1
+                        .split_once("..")?;
+                    Some(to.parse::<usize>().unwrap() - from.parse::<usize>().unwrap())
+                });
+                spurs.max().expect("the rounds of ALG-029")
+            } else {
+                NODES
+            };
             let mut workers = vec![w1];
             for c in 1..=16usize {
                 for rep in 1..=2 {
@@ -800,7 +818,7 @@ fn all_97_entries_meet_the_exit_conditions() {
                     }
                     if parallel {
                         assert!(
-                            w == crate::workers::cap(c).min(NODES),
+                            w == crate::workers::cap(c).min(blocks),
                             "ALG-{:03} {}: {w} workers at concurrency {c}",
                             call.alg,
                             call.proc

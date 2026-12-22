@@ -1757,7 +1757,8 @@ fn distribution<G: Gate>(mut xs: Vec<f64>, pace: &mut Pace<G>) -> Value {
 /// The memory check of every run under test (rmp #95 acceptance): the
 /// bytes the run's reservations added at their peak cover the heap the
 /// run grew by, measured by the allocation counter on the calling thread
-/// plus the sum of the worker threads' peaks, within
+/// (with what the workers left allocated) plus the worker threads' peaks
+/// beyond that (`sched::probe::Heap`), within
 /// [`mem_check::TOLERANCE`]. Reservations are counted by their guards
 /// (`MemoryAccountant::guarded_peak`), not by the accountant's total, in
 /// which the pool's evictions release frame charges as a reservation

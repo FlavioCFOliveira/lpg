@@ -1147,6 +1147,11 @@ fn knn<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
         // empties it. The pairs do not depend on the lists, so applying some
         // before the others are compared changes no result.
         let mut pace = Pace::new(sched);
+        // The trace of the updates: emitted after the joins of the round, as
+        // the waves depend on the number of workers and a trace does not
+        // (`super::trace`).
+        #[cfg(test)]
+        let mut traced: Vec<String> = Vec::new();
         let mut apply = |joins: &mut Vec<Join>| -> Result<(), Error> {
             let pairs: usize = joins
                 .iter()
@@ -1195,7 +1200,10 @@ fn knn<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
                                 let force =
                                     perturbation > 0.0 && perturb.random::<f64>() < perturbation;
                                 if update(&mut lists[to], k, of, s, force) {
-                                    trace!("update", "{to} {of} {s:?}");
+                                    #[cfg(test)]
+                                    if super::trace::on() {
+                                        traced.push(format!("{to} {of} {s:?}"));
+                                    }
                                     updates += 1;
                                 }
                             }
@@ -1220,6 +1228,10 @@ fn knn<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
         })?;
         applied?;
         apply(&mut joins)?;
+        #[cfg(test)]
+        for update in traced {
+            trace!("update", "{update}");
+        }
         trace!(
             "round",
             "{ran} {updates} {:?}",
