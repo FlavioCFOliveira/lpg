@@ -208,7 +208,64 @@ mod flip {
         }
     }
 
-    /// The builtin registry with `Hold` and `Flip` over `shared`.
+    /// Releases the background `Hold` from a parallel block's task copy
+    /// (rmp #343, #344), like [`Flip`], but waits only [`SETTLE`] after the
+    /// release, not until the holder's thread has exited: the holder has
+    /// then ended its run and left the live framework workers, so that the
+    /// block's joining section, after the clone, reads the process's
+    /// clock, while the holder's thread may still be ending.
+    struct Free(Arc<Shared>);
+
+    /// How long [`Free`] lets the holder end its run after the release.
+    const SETTLE: Duration = Duration::from_millis(1);
+
+    impl PerfTask for Free {
+        fn do_logic(&mut self, _: &mut TaskCtx<'_>) -> Result<u64, TaskError> {
+            Ok(1)
+        }
+        fn clone_task(&self) -> Box<dyn PerfTask> {
+            let mut s = self.0.state.lock().unwrap();
+            let t0 = Instant::now();
+            while s.holder.is_none() && t0.elapsed() < LIMIT {
+                s = self.0.cv.wait_timeout(s, LIMIT).unwrap().0;
+            }
+            if s.holder.take().is_some() {
+                s.released = true;
+                self.0.cv.notify_all();
+                s.flipped += 1;
+                drop(s);
+                std::thread::sleep(SETTLE);
+            }
+            Box::new(Free(Arc::clone(&self.0)))
+        }
+    }
+
+    /// A task whose `tear_down`, which runs in the framework section after
+    /// its window, sleeps [`NAP`] (rmp #344): run on the round's thread
+    /// right after `Free` has released `Hold`, that section reads the
+    /// process's clock (no other framework worker alive) and lasts while
+    /// `Hold`'s thread ends, so that any CPU of that thread's end counted
+    /// in its own framework work is counted twice.
+    struct Nap;
+
+    /// How long [`Nap`]'s `tear_down` sleeps.
+    const NAP: Duration = Duration::from_millis(2);
+
+    impl PerfTask for Nap {
+        fn do_logic(&mut self, _: &mut TaskCtx<'_>) -> Result<u64, TaskError> {
+            Ok(1)
+        }
+        fn tear_down(&mut self, _: &mut TaskCtx<'_>) -> Result<(), TaskError> {
+            std::thread::sleep(NAP);
+            Ok(())
+        }
+        fn clone_task(&self) -> Box<dyn PerfTask> {
+            Box::new(Nap)
+        }
+    }
+
+    /// The builtin registry with `Hold`, `Flip`, `Free` and `Nap` over
+    /// `shared`.
     pub(crate) fn registry(shared: &Arc<Shared>) -> Registry {
         let mut r = Registry::builtin();
         let h = Arc::clone(shared);
@@ -219,6 +276,11 @@ mod flip {
         r.register("Flip", move |_| {
             Ok(Box::new(Flip(Arc::clone(&f))) as Box<dyn PerfTask>)
         });
+        let g = Arc::clone(shared);
+        r.register("Free", move |_| {
+            Ok(Box::new(Free(Arc::clone(&g))) as Box<dyn PerfTask>)
+        });
+        r.register("Nap", |_| Ok(Box::new(Nap) as Box<dyn PerfTask>));
         r
     }
 }
@@ -239,10 +301,9 @@ mod flip {
 /// round's remainder was negative (-60 to -138 µs); with the spawning
 /// thread asleep 2 ms before its release, the clone's CPU from its last
 /// reading until it blocked (20-48 µs per block) was in no section, and
-/// 1 edge per block (rmp #342 TEST comments). The block rows themselves
-/// are not checked: their parent is not serial, so their window's start
-/// edge is read with two clocks and its CPU, before the window's
-/// `getrusage`, is in the block's spawning section (rmp #342 FINDING).
+/// 1 edge per block (rmp #342 TEST comments). The block rows, whose
+/// parent is not serial, hold no edge CPU outside their window either
+/// (rmp #343, [`blocks_of_a_non_serial_parent_count_their_edges_once`]).
 #[test]
 fn a_single_clone_block_after_a_background_end_counts_no_cpu_twice() {
     const ROUNDS: usize = 40;
@@ -268,10 +329,68 @@ fn a_single_clone_block_after_a_background_end_counts_no_cpu_twice() {
         "every clone started after the holder exited"
     );
     let _ = non_negative_remainders(&b, "Round", ROUNDS);
+    let _ = non_negative_remainders(&b, "One_Par", ROUNDS);
     let blocks = stats_of(&b, "One_Par");
     assert_eq!(blocks.len(), ROUNDS);
     for r in &blocks {
         let f = r.resources.framework.as_ref().unwrap();
         assert_eq!(f.clock_edges, 3, "One_Par: {f:?}");
     }
+}
+
+/// rmp #343, #344: blocks whose parent is not serial (a background task
+/// alive when they start), on a real graph with the database and its
+/// session open. Each round runs `Hold` in the background (blocked, no
+/// CPU), five blocks of two `Wait(0s)` clones, and a one-clone block whose
+/// task copy releases `Hold` ([`flip`], `Free`), so that this block's
+/// joining section reads the process's clock while its window started on
+/// the thread's.
+///
+/// Every block row holds its window-edge CPU in one row only: its
+/// sections start at or after its window's start reading and end at or
+/// before its end reading, so its CPU less its framework sections and its
+/// clones' own-thread window CPU is never negative
+/// ([`non_negative_remainders`]); each round's row (window edges on the
+/// process's clock, exact) holds no CPU twice, also when the background
+/// thread ends while the round's thread runs a process-clock section
+/// (`Nap`, [`flip`]).
+///
+/// Before rmp #343 a block's first section of the spawning thread's clock
+/// started at the window's start reading of that clock, before the
+/// window's `getrusage` (14-48 µs per block outside the window), and its
+/// joining section ended after the end reading (30-55 µs with the
+/// thread's clock, 119-177 µs with the process's): 4 of 20 `One_Par` rows
+/// negative in each of three runs (down to -40 µs); the `Two_2_Par` rows
+/// stayed positive (about 50 µs of other CPU per block, mostly the clones'
+/// exits after their last reading, hid the edges). Before rmp #344, with
+/// the background thread kept on CPU 20 ms after it left the live
+/// workers (a temporary spin), every round counted about 2.8 ms twice
+/// (rmp #343, #344 TEST comments).
+#[test]
+fn blocks_of_a_non_serial_parent_count_their_edges_once() {
+    const ROUNDS: usize = 20;
+    const BLOCKS: usize = 5;
+    let work = support::Scratch::ram("q1-edges");
+    let shared = std::sync::Arc::new(flip::Shared::default());
+    let text = support::synthetic(2_000, 4_000)
+        + &format!(
+            "CreateDatabase\nBulkImport\nOpenSession\n\
+             {{ \"Rounds\" {{ \"Round\" Hold &\n\
+             {{ \"Blocks\" [ \"Two\" Wait(0s) ] : 2 }} : {BLOCKS}\n\
+             [ \"One\" Free ] : 1\n\
+             Nap }} }} : {ROUNDS}\n\
+             CloseSession\nCloseDatabase\n"
+        );
+    let mut b = Benchmark::from_text(
+        &text,
+        &[],
+        &flip::registry(&shared),
+        support::opts_in(1, work.path()),
+    )
+    .unwrap();
+    b.execute().unwrap();
+    assert_eq!(shared.flipped(), ROUNDS as u64, "every round released Hold");
+    let _ = non_negative_remainders(&b, "Two_2_Par", ROUNDS * BLOCKS);
+    let _ = non_negative_remainders(&b, "One_Par", ROUNDS);
+    let _ = non_negative_remainders(&b, "Round", ROUNDS);
 }

@@ -792,7 +792,8 @@ impl Probes {
         let t1 = mono_ns();
         let alloc = alloc::end(s.alloc);
         let _fw = alloc::framework();
-        let cpu = rusage::read_ending();
+        let (cpu, thread_end) = rusage::read_ending();
+        let process_end = cpu.as_ref().ok().map(Rusage::cpu_ns);
         let section_cpu = s.clock.at_edge(&cpu);
         // rmp #326: next to the section clock; allocates nothing.
         let hw = self.read_hw();
@@ -875,6 +876,8 @@ impl Probes {
             t1,
             resources: res,
             section_cpu,
+            thread_end,
+            process_end,
         }
     }
 }
@@ -891,6 +894,30 @@ pub struct End {
     /// `getrusage`; the process's clock is that `getrusage` reading itself
     /// (rmp #296).
     pub section_cpu: u64,
+    /// The calling thread's clock read before the window's end reading
+    /// and its fold ([`rusage::read_ending`]), ns.
+    thread_end: u64,
+    /// The process's CPU of the window's end reading itself, ns, when it
+    /// was read.
+    process_end: Option<u64>,
+}
+
+impl End {
+    /// Where a framework section of `clock` that runs up to the window's
+    /// end ends, ns (rmp #343): at or before the window's end reading, so
+    /// that none of its CPU falls after the window, in the window edge's
+    /// CPU that the enclosing run discloses as in no section. The
+    /// process's clock is the end reading itself; the thread's, this
+    /// thread's clock read just before it ([`rusage::read_ending`]). A
+    /// process reading that failed is replaced by a reading now.
+    #[must_use]
+    pub fn section_end(&self, clock: SectionClock) -> u64 {
+        match (clock, self.process_end) {
+            (SectionClock::Thread, _) => self.thread_end,
+            (SectionClock::Process, Some(c)) => c,
+            (SectionClock::Process, None) => process_cpu_ns(),
+        }
+    }
 }
 
 /// The framework work of every recorded run, one value per run (rmp #272):

@@ -1542,11 +1542,27 @@ fn run_inner(
     let t0 = s.t0;
     let cpu0 = s.section_cpu;
     // rmp #303: a parallel block's first section starts at this reading.
-    th.head = Some(Reading {
-        mono: t0,
-        cpu: cpu0,
-        clock: entry.clock,
-    });
+    // rmp #343: where the section clock is this thread's, the window's
+    // start reading of that clock precedes the window's `getrusage` and
+    // its fold (`Probes::start_marked`): a block's section starting there
+    // held that edge's CPU (15-36 µs per block with lpg open), outside the
+    // block's CPU window, and the enclosing run also discloses that edge
+    // as CPU in no section. A block's first section of this thread's clock
+    // starts at a reading of it just after the window's start instead.
+    let parallel = matches!(node, RunNode::Seq(q) if q.spec.parallel);
+    th.head = match entry.clock {
+        SectionClock::Process => Some(Reading {
+            mono: t0,
+            cpu: cpu0,
+            clock: entry.clock,
+        }),
+        SectionClock::Thread if parallel => Some(Reading {
+            mono: t0,
+            cpu: crate::probes::thread_cpu_ns(),
+            clock: entry.clock,
+        }),
+        SectionClock::Thread => None,
+    };
     let r = limited_logic(node, th, limit);
     th.head = None;
     // The buffer pool publishes its hit and miss counters only at
@@ -1567,29 +1583,39 @@ fn run_inner(
     // rmp #303: a parallel block's joining section ends at the window's
     // end reading, so that its clones' exit is in it.
     if let Some(j) = th.tail.take() {
-        let c = if j.section.clock == entry.clock {
-            end.section_cpu
-        } else {
-            j.section.clock.now()
-        };
+        let c = end.section_end(j.section.clock);
         j.finish_at(end.t1, c);
     }
-    let (t1, mut resources) = (end.t1, end.resources);
-    resources.framework = Ok(framework_total().since(&fw0));
+    let t1 = end.t1;
+    let row_framework = framework_total().since(&fw0);
     // The exit section reads the entry section's clock at the window's end
-    // (in `end_with`); when the two differ (a background task started in
-    // the window still runs, or has ended), it reads its own clock now.
+    // (in `end_with`). When the two differ (a background task started in
+    // the window still runs, or has ended), it starts where a section of
+    // its clock that ran up to the window's end ends ([`End::section_end`],
+    // rmp #343): the end reading itself for the process's clock, this
+    // thread's clock just before it for the thread's (the fold after that
+    // reading is outside the window; the system-call entry after the fold
+    // is in the window and in this section, sub-µs); the end edge is then
+    // in a section, the exit section, and not disclosed. It started at a
+    // reading of its own clock after `end_with`, so that the end edge and
+    // `end_with`'s work after it (about 120 µs per block with lpg open)
+    // were in no section, or, with a parallel block's joining section of
+    // the same clock, in that section, outside the block's window.
     let x = Section::open(th);
     let cpu1 = if x.clock == entry.clock {
         end.section_cpu
     } else {
-        x.clock.now()
+        end.section_end(x.clock)
     };
     // rmp #304: an edge is one reading only where the section clock is the
-    // process's and is the window's `getrusage` itself (rmp #296).
+    // process's and is the window's `getrusage` itself (rmp #296); where
+    // the exit section's clock is not the entry section's, the end edge is
+    // in the exit section (rmp #343).
     let one = |c: SectionClock| c == SectionClock::Process;
     let clock_edges =
-        u64::from(!one(entry.clock)) + u64::from(!(one(entry.clock) && x.clock == entry.clock));
+        u64::from(!one(entry.clock)) + u64::from(!one(entry.clock) && x.clock == entry.clock);
+    let mut resources = end.resources;
+    resources.framework = Ok(row_framework);
     // The framework threads that can be in a window at once: the live
     // ones that are not this thread's ancestors, and this thread.
     let width = (run.live_workers.load(Ordering::Relaxed) + 1)
@@ -1810,8 +1836,15 @@ fn spawn_background<'scope, 'a: 'scope>(
             Some((SectionClock::Thread, c1)) => c1,
             _ => crate::probes::thread_cpu_ns(),
         };
-        run.live_workers.fetch_sub(1, Ordering::Relaxed);
         let end = life.end_reading();
+        // rmp #344: it leaves the live workers after its last reading,
+        // which ends the tail. Another thread that sees it gone may open a
+        // section of the process's clock at once, which holds this
+        // thread's CPU from then on; when it left before that reading, its
+        // CPU in between was in that section and in this tail (forced with
+        // a 20 ms spin after the decrement: about 2.8 ms per round counted
+        // twice).
+        run.live_workers.fetch_sub(1, Ordering::Relaxed);
         let mut fw = framework_total();
         let tail = clone_tail(Some(base), end);
         fw.add(&FrameworkWork {

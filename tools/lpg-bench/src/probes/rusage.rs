@@ -126,16 +126,23 @@ pub fn read_folded() -> Result<Rusage, String> {
 /// on an empty interval; the other threads' CPU in it runs up to their
 /// clock reads in the fold, at most the fold's duration after now.
 ///
+/// Also returns the calling thread's clock read before the fold, ns: this
+/// thread's CPU after it (the fold's) is taken out of the reading, so a
+/// section of this thread's clock that runs up to the window's end ends
+/// there, holding none of the reading's edge (rmp #343).
+///
 /// # Errors
 ///
-/// The system call's error.
-pub fn read_ending() -> Result<Rusage, String> {
+/// The system call's error, in the first value.
+pub fn read_ending() -> (Result<Rusage, String>, u64) {
     let c0 = super::thread_cpu_ns();
     super::fold_running_threads();
     let c1 = super::thread_cpu_ns();
-    let mut r = of(UsageWho::RUSAGE_SELF)?;
-    r.take_out_us(c1.saturating_sub(c0) / 1_000);
-    Ok(r)
+    let r = of(UsageWho::RUSAGE_SELF).map(|mut r| {
+        r.take_out_us(c1.saturating_sub(c0) / 1_000);
+        r
+    });
+    (r, c0)
 }
 
 fn of(who: UsageWho) -> Result<Rusage, String> {
