@@ -422,7 +422,12 @@ mod graph {
                 }
                 let mut s = e.begin(iso).unwrap();
                 let at_s = m.clone();
+                // An edge that the later commits leave alone, for the
+                // transaction's own delete below: they may delete every
+                // other one (rmp #403: seed 5EED1001DC).
+                let (y, kept) = m.pop_first().unwrap();
                 churn(&e, &mut rng, &nodes, &t, &mut m, 20);
+                m.insert(y, kept);
                 assert!(at_s != m, "precondition: later commits changed the edges");
                 let g = graph(&mut s);
                 let mut nonempty = 0;
@@ -440,9 +445,8 @@ mod graph {
                 let mut own = at_s.clone();
                 let x = s.create_edge(&g, nodes[0], nodes[1], t[0], &[]).unwrap();
                 own.insert(x, (nodes[0], nodes[1], t[0]));
-                // An edge live at the snapshot and still live now: deleting it
+                // `y` is live at the snapshot and still live now: deleting it
                 // meets no later change.
-                let y = *at_s.keys().find(|k| m.contains_key(k)).unwrap();
                 assert!(s.delete_edge(&g, y).unwrap());
                 own.remove(&y);
                 for &n in &nodes[..4] {
