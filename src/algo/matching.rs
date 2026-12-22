@@ -122,6 +122,7 @@
 //! > OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Mutex, PoisonError};
 
 use petgraph::graph::{NodeIndex, UnGraph};
 use petgraph::visit::EdgeRef;
@@ -131,8 +132,9 @@ use super::config::{Def, Key, NODE_WRITE, REL_WRITE, Ty};
 use super::kernels::{self, Simple, id_value};
 use super::mem::Mem;
 use super::projection::{DiskProjection, Ix, with_projection};
-use super::sched::{Sched, rng};
-use super::structure::{Gate, Pace, sort_paced};
+use super::sched::{Gate, Pace, Sched, rng};
+use super::structure::sort_paced;
+use super::traversal::{HighWater, list_row_bytes};
 use super::{
     Arg, ArgDefault, EDGE_PROP_WRITE_COLUMNS, Entry, OutRows, Output, REL_WRITE_COLUMNS, Run,
     WriteKind,
@@ -604,12 +606,13 @@ fn bipartite_matching_size(
         return Ok(0);
     }
     let mut color = vec![NONE; n];
+    let mut queue = VecDeque::with_capacity(n);
     for start in 0..n {
         if color[start] != NONE {
             continue;
         }
         color[start] = 1;
-        let mut queue = VecDeque::from([start]);
+        queue.push_back(start);
         while let Some(v) = queue.pop_front() {
             for w in s.of(v) {
                 pace.step(1)?;
@@ -623,20 +626,25 @@ fn bipartite_matching_size(
             }
         }
     }
+    drop(queue);
     trace!("colour", "{color:?}");
     // Kuhn's augmenting paths from each node of colour 0.
     let mut matched = vec![NONE; n];
     let mut size = 0;
     let mut visited = vec![false; n];
+    // (left node, next neighbour position); `via[i]` the right node through
+    // which the left node after the `i`-th of `stack` was reached. A search
+    // reaches each left node once.
+    let mut stack: Vec<(usize, usize)> = Vec::with_capacity(n);
+    let mut via: Vec<usize> = Vec::with_capacity(n);
     for u in (0..n).filter(|v| color[*v] == 0) {
         // A byte per node is cleared per search.
         pace.step(1 + n / 32)?;
         visited.fill(false);
         visited[u] = true;
-        // (left node, next neighbour position); `via[x]` the right node
-        // through which left node `x` was reached.
-        let mut stack: Vec<(usize, usize)> = vec![(u, 0)];
-        let mut via: Vec<usize> = Vec::new();
+        stack.clear();
+        stack.push((u, 0));
+        via.clear();
         let mut found = None;
         while let Some(&mut (x, ref mut next)) = stack.last_mut() {
             pace.step(1)?;
@@ -677,6 +685,8 @@ fn bipartite_matching_size(
 fn bipartite_matching<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let s = kernels::simple(p, r.mem)?;
     let n = p.node_count();
+    // `color`, `matched`, `via`, two words of `stack` (or the queue before
+    // it) and `visited`.
     r.mem.grow(n * 6 * size_of::<usize>())?;
     let looped = (0..n).any(|v| p.out(v).any(|(w, _)| w.index() == v));
     let size = bipartite_matching_size(&s, looped, &mut Pace::new(r.sched))?;
@@ -692,8 +702,40 @@ fn run_maximal_cliques(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => maximal_cliques(p, r))
 }
 
+/// The largest degree of the simple undirected graph `s`, and the most
+/// entries that the nested candidate lists of a clique search from one node
+/// hold together (rmp #416). A node `u` is in the lists of a search from `v`
+/// only below neighbours of both, one level each: in at most
+/// `min(degree(u), degree(v))` of them.
+///
+/// # Errors
+///
+/// As [`Mem::vec`]; the status check's error; a read error of `s`.
+pub(super) fn nested_lists(s: &Simple, r: &mut Run<'_, '_>) -> Result<(usize, usize), Error> {
+    let mut pace = Pace::new(r.sched);
+    let mut degree = r.mem.vec(s.len(), 0usize)?;
+    for (v, d) in degree.iter_mut().enumerate() {
+        pace.step(1)?;
+        *d = s.of(v).len();
+    }
+    let (mut widest, mut entries) = (0, 0);
+    for (v, d) in degree.iter().enumerate() {
+        let mut sum = 0;
+        for u in s.of(v) {
+            pace.step(1)?;
+            sum += degree[u].min(*d);
+        }
+        widest = widest.max(*d);
+        entries = entries.max(sum);
+    }
+    s.check()?;
+    Ok((widest, entries))
+}
+
 /// petgraph's Bron-Kerbosch with a pivot (module documentation): calls
-/// `found` with each maximal clique, ascending.
+/// `found` with each maximal clique, ascending. `x` has room for the nodes
+/// of `p`, and every list below is allocated at its bound, so that the
+/// levels hold what [`maximal_cliques`] reserves.
 fn bron_kerbosch(
     s: &Simple,
     clique: &mut Vec<usize>,
@@ -721,17 +763,16 @@ fn bron_kerbosch(
         }
     }
     trace!("pivot", "{clique:?} {p:?} {x:?} {u}");
-    let mut todo: Vec<usize> = p
-        .iter()
-        .copied()
-        .filter(|v| *v == u || !s.adjacent(u, *v))
-        .collect();
+    let mut todo: Vec<usize> = Vec::with_capacity(p.len());
+    todo.extend(p.iter().filter(|v| **v == u || !s.adjacent(u, **v)));
     while let Some(v) = todo.pop() {
         pace.step(1 + 2 * p.len() + x.len())?;
         p.retain(|w| *w != v);
         let nv = s.of(v);
-        let next_p: Vec<usize> = p.iter().copied().filter(|w| nv.contains(*w)).collect();
-        let next_x: Vec<usize> = x.iter().copied().filter(|w| nv.contains(*w)).collect();
+        let mut next_p = Vec::with_capacity(p.len().min(nv.len()));
+        next_p.extend(p.iter().filter(|w| nv.contains(**w)));
+        let mut next_x = Vec::with_capacity((p.len() + x.len()).min(nv.len()));
+        next_x.extend(x.iter().filter(|w| nv.contains(**w)));
         clique.push(v);
         bron_kerbosch(s, clique, next_p, next_x, pace, found)?;
         clique.pop();
@@ -744,12 +785,20 @@ fn bron_kerbosch(
 fn maximal_cliques<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let s = kernels::simple(p, r.mem)?;
     let n = p.node_count();
-    // The search state: at most `n` levels of two node lists.
-    r.mem
-        .grow(2 * n * n.min(1024) * size_of::<usize>() + n * size_of::<usize>())?;
+    // The search state, in words: the three lists of the first level, of `n`
+    // nodes each; those of the levels below, each allocated for at most the
+    // nodes of the level above that neighbour the node taken; the clique and
+    // its sorted copy.
+    let (widest, entries) = nested_lists(&s, r)?;
+    let words = entries
+        .saturating_add(n)
+        .saturating_mul(3)
+        .saturating_add(4 * (widest + 1));
+    r.mem.grow(words.saturating_mul(size_of::<usize>()))?;
+    let mut held = HighWater::default();
     let mut rows = OutRows::new();
     let mut count = 0i64;
-    let mut clique = Vec::new();
+    let mut clique = Vec::with_capacity(widest + 1);
     // NetworkX's `find_cliques` yields no clique for the empty graph
     // (`clique.py:250-251`); petgraph's search would return the empty one.
     if n > 0 {
@@ -761,9 +810,10 @@ fn maximal_cliques<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
             &s,
             &mut clique,
             (0..n).collect(),
-            Vec::new(),
+            Vec::with_capacity(n),
             &mut pace,
             &mut |c: &[usize]| {
+                held.fit(r.mem, list_row_bytes(c.len()))?;
                 let ids: Vec<Value> = c.iter().map(|v| id_value(p, *v)).collect();
                 r.emit(rows, vec![Value::Int(*count), Value::List(ids.into())])?;
                 *count += 1;
@@ -782,17 +832,21 @@ fn run_clique_counting(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 }
 
 /// Adds to `counts[k]` each clique of `size + k + 1` nodes extending the
-/// clique of `size` nodes whose common neighbours are `cand`, by nodes
-/// of increasing index. `false` when `pace` stopped.
-fn extend_cliques<G: Gate>(
+/// clique of `size` nodes whose common neighbours are `lists[from..]`, by
+/// nodes of increasing index. The candidates of the levels below lie after
+/// them, in the same list, which is left as it was. `false` when `pace`
+/// stopped.
+pub(super) fn extend_cliques<G: Gate>(
     s: &Simple,
-    cand: &[usize],
+    lists: &mut Vec<usize>,
+    from: usize,
     size: usize,
     counts: &mut Vec<u64>,
     pace: &mut Pace<G>,
 ) -> bool {
-    for (i, c) in cand.iter().enumerate() {
-        if !pace.go(cand.len() - i) {
+    let to = lists.len();
+    for i in from..to {
+        if !pace.go(to - i) {
             return false;
         }
         let k = size + 1;
@@ -802,55 +856,38 @@ fn extend_cliques<G: Gate>(
             }
             counts[k - 2] += 1;
         }
-        let nc = s.of(*c);
-        let next: Vec<usize> = cand[i + 1..]
-            .iter()
-            .copied()
-            .filter(|w| nc.contains(*w))
-            .collect();
-        if !next.is_empty() && !extend_cliques(s, &next, k, counts, pace) {
+        let nc = s.of(lists[i]);
+        for j in i + 1..to {
+            let w = lists[j];
+            if nc.contains(w) {
+                lists.push(w);
+            }
+        }
+        if lists.len() > to && !extend_cliques(s, lists, to, k, counts, pace) {
             return false;
         }
+        lists.truncate(to);
     }
     true
 }
 
-/// The clique counts of each node (module documentation).
-fn clique_counts(s: &Simple, r: &mut Run<'_, '_>) -> Result<Vec<Vec<u64>>, Error> {
-    let n = s.len();
-    let mut out: Vec<Vec<u64>> = r.mem.vec(n, Vec::new())?;
-    let sched = r.sched;
-    sched.fill(&mut out, |_, range, part| {
-        let mut pace = Pace::new(sched);
-        for (o, v) in part.iter_mut().zip(range) {
-            // Cliques of `k − 1` nodes among the neighbours: `k − 1 ≥ 2`.
-            let mut counts = Vec::new();
-            let nv: Vec<usize> = s.of(v).iter().collect();
-            if !extend_cliques(s, &nv, 0, &mut counts, &mut pace) {
-                return;
-            }
-            trace!("cq", "{v} {counts:?}");
-            *o = counts;
-        }
-    })?;
-    Ok(out)
-}
-
 fn clique_counting<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let s = kernels::simple(p, r.mem)?;
-    let counts = clique_counts(&s, r)?;
-    let mut global: Vec<u64> = Vec::new();
-    for c in &counts {
-        if global.len() < c.len() {
-            global.resize(c.len(), 0);
-        }
-        for (g, x) in global.iter_mut().zip(c) {
-            *g += x;
-        }
-    }
-    for (i, g) in global.iter_mut().enumerate() {
-        *g /= (i + 3) as u64;
-    }
+    let (widest, entries) = nested_lists(&s, r)?;
+    // A clique of `c` nodes takes `c (c - 1)` entries of the graph, and its
+    // nodes have the degree `c - 1`: no node has more counts than this.
+    let longest = widest.min(s.entries().isqrt());
+    // Shared: the counts over all nodes. Per worker: the candidate lists, a
+    // node's counts, their sums over the block, and a row.
+    let sched = r.sched;
+    sched.reduce_workers(
+        r.mem,
+        longest * size_of::<u64>(),
+        entries
+            .saturating_mul(size_of::<usize>())
+            .saturating_add(2 * longest * size_of::<u64>())
+            .saturating_add(list_row_bytes(longest)),
+    )?;
     let ints = |c: &[u64]| {
         Value::List(
             c.iter()
@@ -859,9 +896,43 @@ fn clique_counting<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
                 .into(),
         )
     };
+    let add = |to: &mut Vec<u64>, c: &[u64]| {
+        if to.len() < c.len() {
+            to.resize(c.len(), 0);
+        }
+        for (g, x) in to.iter_mut().zip(c) {
+            *g += x;
+        }
+    };
+    let global: Mutex<Vec<u64>> = Mutex::new(Vec::with_capacity(longest));
     let mut rows = OutRows::new();
-    for (v, c) in counts.iter().enumerate() {
-        r.emit(&mut rows, vec![id_value(p, v), ints(c)])?;
+    sched.map_spooled(r.mem, &mut rows, |_, range, out| {
+        let mut pace = Pace::new(sched);
+        let mut lists = Vec::with_capacity(entries);
+        // Cliques of `k − 1` nodes among the neighbours: `k − 1 ≥ 2`.
+        let mut counts = Vec::with_capacity(longest);
+        let mut sums = Vec::with_capacity(longest);
+        for v in range {
+            lists.clear();
+            lists.extend(s.of(v));
+            counts.clear();
+            if !extend_cliques(&s, &mut lists, 0, 0, &mut counts, &mut pace) {
+                return Ok(());
+            }
+            trace!("cq", "{v} {counts:?}");
+            add(&mut sums, &counts);
+            out.emit(&[id_value(p, v), ints(&counts)])?;
+        }
+        add(
+            &mut global.lock().unwrap_or_else(PoisonError::into_inner),
+            &sums,
+        );
+        Ok(())
+    })?;
+    s.check()?;
+    let mut global = global.into_inner().unwrap_or_else(PoisonError::into_inner);
+    for (i, g) in global.iter_mut().enumerate() {
+        *g /= (i + 3) as u64;
     }
     Ok(Output::Rows {
         rows,
@@ -1480,6 +1551,9 @@ fn jones_plassmann(s: &Simple, r: &mut Run<'_, '_>) -> Result<(Vec<usize>, usize
     };
     let mut colors = r.mem.vec(n, NONE)?;
     let mut next = r.mem.vec(n, NONE)?;
+    // Per worker: the flags of the colours around a node.
+    let widest = (0..n).map(|v| s.of(v).len()).max().unwrap_or(0);
+    r.sched.reduce_workers(r.mem, 0, widest + 1)?;
     let mut rounds = 0;
     let mut left = n;
     while left > 0 {
@@ -1487,7 +1561,7 @@ fn jones_plassmann(s: &Simple, r: &mut Run<'_, '_>) -> Result<(Vec<usize>, usize
         let prev = &colors;
         let done = r.sched.fill(&mut next, |_, range, out| {
             let mut done = 0usize;
-            let mut used: Vec<bool> = Vec::new();
+            let mut used: Vec<bool> = Vec::with_capacity(widest + 1);
             for (o, v) in out.iter_mut().zip(range) {
                 *o = prev[v];
                 if prev[v] != NONE {
@@ -1528,11 +1602,14 @@ fn k1_coloring<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outp
     let s = kernels::simple_undirected(p, r.mem)?;
     let n = p.node_count();
     let (colors, _) = jones_plassmann(&s, r)?;
-    let mut size: BTreeMap<usize, usize> = BTreeMap::new();
+    // The nodes of each colour.
+    let mut size = r
+        .mem
+        .vec(colors.iter().max().map_or(0, |c| c + 1), 0usize)?;
     let mut pace = Pace::new(r.sched);
     for c in &colors {
         pace.step(1)?;
-        *size.entry(*c).or_default() += 1;
+        size[*c] += 1;
     }
     let min = match r.cfg.get("minCommunitySize") {
         Value::Int(m) => usize::try_from(*m).unwrap_or(0),
@@ -1540,7 +1617,7 @@ fn k1_coloring<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outp
     };
     let mut rows = OutRows::new();
     for (v, c) in colors.iter().enumerate() {
-        if size[c] >= min {
+        if size[*c] >= min {
             r.emit(&mut rows, vec![id_value(p, v), Value::Int(*c as i64)])?;
         }
     }
@@ -1548,7 +1625,10 @@ fn k1_coloring<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outp
         rows,
         extra: vec![
             ("nodeCount", Value::Int(n as i64)),
-            ("colorCount", Value::Int(size.len() as i64)),
+            (
+                "colorCount",
+                Value::Int(size.iter().filter(|x| **x > 0).count() as i64),
+            ),
             ("ranIterations", Value::Int(i64::from(n > 0))),
             ("didConverge", Value::Bool(true)),
         ],
@@ -1870,10 +1950,24 @@ fn run_set_cover(r: &mut Run<'_, '_>) -> Result<Output, Error> {
             )),
         }
     };
+    let len = |v: &Value| match v {
+        Value::List(l) => l.len(),
+        _ => 0,
+    };
+    let (a, b) = (len(&r.args[0]), len(&r.args[1]));
+    // The two lists, which double as they grow. Per pair, at most: an entry
+    // of the map of sets with its share of a node (74 B), the smallest
+    // allocation of a set of members (104 B), an entry in one and in
+    // `uncovered` (22 B each), and the sets in order and taken, which double
+    // (24 B each).
+    r.mem.grow(
+        a.saturating_add(b)
+            .saturating_mul(24)
+            .saturating_add(a.min(b).saturating_mul(272)),
+    )?;
     let elements = ids(&r.args[0], "element_vertexes")?;
     let sets = ids(&r.args[1], "set_vertexes")?;
     let pairs = elements.len().min(sets.len());
-    r.mem.grow(pairs * 64)?;
     let cover = greedy_cover(&elements[..pairs], &sets[..pairs], &|| r.sched.go_on());
     r.sched.status()?;
     let mut rows = OutRows::new();

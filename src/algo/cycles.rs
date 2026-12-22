@@ -49,9 +49,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::kernels::{self, id_value, node_index};
+use super::mem::Mem;
 use super::projection::{DiskProjection, Ix, with_projection};
-use super::sched::Sched;
-use super::structure::{Pace, sort_paced};
+use super::sched::{Pace, Sched};
+use super::structure::sort_paced;
+use super::traversal::{HighWater, list_row_bytes, path_value_bytes};
 use super::{Arg, ArgDefault, Entry, OutRows, Output, Run};
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -112,14 +114,20 @@ fn run_cycles(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => cycles(p, r))
 }
 
+/// A frame of [`spanning_tree`]: the node, its neighbours (one per edge),
+/// the next one, the neighbours already seen.
+type Frame = (usize, Vec<usize>, usize, BTreeSet<usize>);
+
 /// MAGE's `FindNonSpanningTreeEdges` from `root` over the undirected
-/// projection, with an explicit stack: the parent and depth of each node
-/// of the component, and the edges that are not tree edges, as sorted
-/// pairs.
+/// projection, with an explicit stack, `frames`, empty before and after:
+/// the parent and depth of each node of the component, and the edges that
+/// are not tree edges, as sorted pairs. What a frame points to is reserved
+/// by the caller.
 ///
 /// # Errors
 ///
-/// The status check's error.
+/// The status check's error; as [`Mem::grow`].
+#[allow(clippy::too_many_arguments, reason = "the parts of one search")]
 fn spanning_tree<I: Ix>(
     p: &DiskProjection<I>,
     root: usize,
@@ -127,18 +135,18 @@ fn spanning_tree<I: Ix>(
     parent: &mut [usize],
     depth: &mut [usize],
     non_tree: &mut BTreeSet<(usize, usize)>,
+    frames: &mut Vec<Frame>,
+    mem: &mut Mem<'_>,
     pace: &mut Pace<&Sched>,
 ) -> Result<(), Error> {
+    let targets = |v: usize| {
+        let mut l = Vec::with_capacity(p.out_degree(v));
+        l.extend(p.out(v).map(|(w, _)| w.index()));
+        l
+    };
     parent[root] = root;
     visited[root] = true;
-    // A frame: node, its neighbours (one per edge), the next one, the
-    // neighbours already seen.
-    let mut frames: Vec<(usize, Vec<usize>, usize, BTreeSet<usize>)> = vec![(
-        root,
-        p.out(root).map(|(w, _)| w.index()).collect(),
-        0,
-        BTreeSet::new(),
-    )];
+    mem.push(frames, (root, targets(root), 0, BTreeSet::new()))?;
     while let Some((v, nbrs, at, unique)) = frames.last_mut() {
         // Each entry of `nbrs` was also read once to fill it.
         pace.step(2)?;
@@ -161,17 +169,23 @@ fn spanning_tree<I: Ix>(
         parent[next] = v;
         depth[next] = depth[v] + 1;
         visited[next] = true;
-        let nb: Vec<usize> = p.out(next).map(|(w, _)| w.index()).collect();
-        frames.push((next, nb, 0, BTreeSet::new()));
+        mem.push(frames, (next, targets(next), 0, BTreeSet::new()))?;
     }
     Ok(())
+}
+
+/// The length of the cycle [`fundamental`] returns: the nodes of the tree
+/// path and the first one again.
+fn cycle_len(a: usize, b: usize, depth: &[usize]) -> usize {
+    depth[a].abs_diff(depth[b]) + 2
 }
 
 /// MAGE's `FindFundamentalCycle`: the tree path from the deeper end of a
 /// non-tree edge up to the other, closed.
 fn fundamental(a: usize, b: usize, parent: &[usize], depth: &[usize]) -> Option<Vec<usize>> {
     let (mut a, b) = if depth[a] < depth[b] { (b, a) } else { (a, b) };
-    let mut cycle = vec![a];
+    let mut cycle = Vec::with_capacity(cycle_len(a, b, depth));
+    cycle.push(a);
     while depth[a] > depth[b] {
         a = parent[a];
         cycle.push(a);
@@ -239,10 +253,11 @@ fn cycles<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, E
     // Class C (design Q5 §5.6): the non-tree edge set, then the pair map,
     // hold up to one entry per edge (a B-tree entry with its share of a
     // node: 64 bytes); a search's frames hold each edge at both ends in a
-    // neighbour list (8 bytes) and in a set (up to 24). Reserved before the
-    // search.
-    r.mem
-        .grow(8 * n * size_of::<usize>() + p.edge_count() * 128)?;
+    // neighbour list (8 bytes) and in a set (up to 24). Per node, the three
+    // arrays below (17 bytes) and the smallest allocation of a set (104).
+    // Reserved before the search; the frames themselves as they are pushed.
+    r.mem.grow(128 * n + p.edge_count() * 128)?;
+    let mut frames: Vec<Frame> = Vec::new();
     let mut pace = Pace::new(r.sched);
     // The bytes reserved for the fundamental cycles of one component and
     // for combining them: the largest component's.
@@ -264,12 +279,23 @@ fn cycles<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, E
             &mut parent,
             &mut depth,
             &mut non_tree,
+            &mut frames,
+            r.mem,
             &mut pace,
         )?;
         let mut fundamentals: Vec<Vec<usize>> = Vec::new();
         let mut nodes = 0usize;
         for (a, b) in &non_tree {
             pace.step(1)?;
+            // Each cycle at its length; an entry of the count map and one
+            // of the adjacency per distinct edge of a combination, at most
+            // `n - 1` tree edges and 63 others.
+            let len = cycle_len(*a, *b, &depth);
+            let bytes = (nodes + len) * size_of::<usize>() + (nodes + len).min(n + 63) * 208;
+            if bytes > held {
+                r.mem.grow(bytes - held)?;
+                held = bytes;
+            }
             let Some(c) = fundamental(*a, *b, &parent, &depth) else {
                 continue;
             };
@@ -279,15 +305,7 @@ fn cycles<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, E
                 ));
             }
             pace.step(c.len())?;
-            // Each cycle with the growth of its vector; an entry of the
-            // count map and one of the adjacency per distinct edge of a
-            // combination, at most `n - 1` tree edges and 63 others.
             nodes += c.len();
-            let bytes = 2 * nodes * size_of::<usize>() + nodes.min(n + 63) * 160;
-            if bytes > held {
-                r.mem.grow(bytes - held)?;
-                held = bytes;
-            }
             fundamentals.push(c);
         }
         trace!("fundamental", "{fundamentals:?}");
@@ -366,7 +384,9 @@ fn circuits<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output,
     // node, 98.8 % of the samples on the `cycles.alg` synthetic graph).
     let mut is_pred = vec![false; n];
     let mut pace = Pace::new(r.sched);
-    let mut path: Vec<usize> = Vec::new();
+    let mut path: Vec<usize> = Vec::with_capacity(n);
+    // The row of the longest circuit so far.
+    let mut held = HighWater::default();
     // Up to a task per edge of the nodes on the path.
     let mut tasks: Vec<Task> = Vec::new();
     for s in 0..n {
@@ -386,7 +406,15 @@ fn circuits<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output,
                     r.mem.push(&mut tasks, Task::Unblock(v))?;
                     if is_pred[v] {
                         trace!("circuit", "{path:?}");
-                        let mut closed = path.clone();
+                        // The closed path, its edges and their costs; the
+                        // list of its nodes; the path and the row's encoding.
+                        let len = path.len() + 1;
+                        let bytes = 3 * len * size_of::<usize>()
+                            + list_row_bytes(len)
+                            + path_value_bytes(len);
+                        held.fit(r.mem, bytes)?;
+                        let mut closed = Vec::with_capacity(len);
+                        closed.extend_from_slice(&path);
                         closed.push(s);
                         // The path's edges are looked up in the rows of its
                         // nodes.
@@ -931,11 +959,14 @@ fn vrp<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
     // Class C (design Q5 §5.6): the distance matrix (8 B per pair), the
     // savings list (24 B per unordered pair) and the scratch of its stable
     // sort (up to the list's length), measured by `algo::mem_check`
-    // (rmp #95).
+    // (rmp #95). Per node: the points and their positions (24 B), the
+    // headers of the matrix's rows (24 B) and of the routes, twice (48 B),
+    // a route's number (8 B), and the routes as they grow (up to 56 B).
     r.mem
-        .grow(n.saturating_mul(n).saturating_mul(32) + n * 64)?;
+        .grow(n.saturating_mul(n).saturating_mul(32) + n * 160)?;
     // Index 0 is the depot, then the other nodes in index order.
-    let mut points = vec![depot];
+    let mut points = Vec::with_capacity(n);
+    points.push(depot);
     points.extend((0..n).filter(|v| *v != depot));
     let dm = distances(p, &points, r.sched)?;
     let routes = savings(&dm, vehicles, &|| r.sched.go_on());

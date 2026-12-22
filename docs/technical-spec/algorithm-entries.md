@@ -249,7 +249,7 @@ Rule: TS-25 Memory ([algorithms.md](algorithms.md#ts-25-graph-algorithms)). Sour
 | 031 | All simple paths | B | visited O(N), DFS stack ≤ N, with the edges each of its nodes follows, each growth reserved (rmp #416); output spooled | `paths.rs:1870-1873` |
 | 032 | Longest path in a DAG | B | O(N) arrays | `paths.rs:1939-1940` |
 | 034 | Degree centrality | B | values O(N) (8 B/node) | `centrality.rs:263` |
-| 035 | Betweenness centrality | B\* | per worker `sigma`, `delta`, `dist`, `settled` O(N) and `preds: Vec<Vec<usize>>` O(E) → recompute predecessors over incoming edges (`dist[v] + c == dist[w]`, v settled before w); proof obligation: bit-identical deltas (outer accumulation order unchanged) | `centrality.rs:332-342, 473-480` |
+| 035 | Betweenness centrality | B\* | per worker `sigma`, `delta`, `dist`, `settled` O(N) and `preds: Vec<Vec<usize>>` O(E) → recompute predecessors over incoming edges (`dist[v] + c == dist[w]`, v settled before w); proof obligation: bit-identical deltas (outer accumulation order unchanged); per worker the heap of a weighted search, at most two entries per node (rmp #416) | `centrality.rs:332-342, 473-480` |
 | 038 | Closeness centrality | B | per-source distance array per worker | `centrality.rs:546-583` |
 | 039 | Harmonic centrality | B | same | `centrality.rs:546-565, 585-596` |
 | 040 | Eigenvector centrality | B | O(N) state | `pagerank.rs:456-535` |
@@ -262,22 +262,22 @@ Rule: TS-25 Memory ([algorithms.md](algorithms.md#ts-25-graph-algorithms)). Sour
 | 061 | Louvain | B\* | `Net` O(E) in RAM, uncharged → disk `Net` and disk aggregated levels; partition and totals O(N) | `community.rs:261-298, 352-373, 1034-1070` |
 | 062 | Leiden | B\* | as 061; refinement member lists O(N); per worker one row of `Net`, reserved for both (rmp #417) | `community.rs:1089-1159, 1165-1200` |
 | 063 | Label propagation | B\* | disk `Net`; with `semantics: "GRAPHALYTICS"` no `Net`, two label arrays O(N); per worker the votes of one node, as many as the largest degree, and the numbering of the result O(N), reserved (rmp #159) | `community.rs:1356, 1507` |
-| 064 | SLLPA | B\* | disk `Net`; `memory` n × maxIterations | `community.rs:1570-1584` |
+| 064 | SLLPA | B\* | disk `Net`; `memory` n × maxIterations; per worker the labels one node hears, as many as the largest in-degree, reserved (rmp #416) | `community.rs:1570-1584` |
 | 065 | Modularity optimisation | B\* | disk `Net` | `community.rs:1329-1330` |
-| 076 | Spectral clustering | C | reserves 3·N²·8 + N·e·8 B (dense `DMatrix<f64>` n×n) | `clustering.rs:1010-1013` |
+| 076 | Spectral clustering | C | reserves 3·N²·8 + N·e·8 B (dense `DMatrix<f64>` n×n); the reservation of 080 for the k-means on the eigenvectors (rmp #416) | `clustering.rs:1010-1013` |
 | 077 | Balanced-cut clustering | C | same function as 076 | `clustering.rs:937-939, 1010-1013` |
-| 078 | Approximate maximum k-cut | B\* | disk `Net`; partition and lazy Fiduccia-Mattheyses state O(N) (lock and stale flags, gain key and error bound, target, heap slot and position: `REFINE_NODE_BYTES`, rmp #242), reserved before computing | `community.rs:1810, 2256-2257` at `3bdc291` (rmp #242 changed the code after `383d89a`) |
-| 080 | K-means | B | points n×d `f64` + assignment O(N) | `clustering.rs:213, 325-339` |
-| 081 | HDBSCAN | B | points n×d, core distances and Prim arrays O(N); time O(N²·d) | `clustering.rs:594-602, 705-707` |
+| 078 | Approximate maximum k-cut | B\* | disk `Net`; partition and lazy Fiduccia-Mattheyses state O(N) (lock and stale flags, gain key and error bound, target, heap slot and position: `REFINE_NODE_BYTES`, rmp #242), reserved before computing; the moves of a class or of a refinement O(N), reserved (rmp #416) | `community.rs:1810, 2256-2257` at `3bdc291` (rmp #242 changed the code after `383d89a`) |
+| 080 | K-means | B | points n×d `f64` + assignment O(N); tables of k rows of d sums and a count: four, and one per worker, as the blocks' sums are folded by waves; all reserved (rmp #416) | `clustering.rs:213, 325-339` |
+| 081 | HDBSCAN | B | points n×d, core distances and Prim arrays O(N); time O(N²·d); 288 B per node reserved for the hierarchy, its condensed tree and the clusters (rmp #416) | `clustering.rs:594-602, 705-707` |
 | 082 | Partition quality | B | the community of each node and counts per community ≤ N, reserved (rmp #417) | `community.rs:1983-2018` |
 | 083 | Weakly connected components | B | `labels`, `next` O(N) | `components.rs:370-374` |
 | 084 | Connected components | B | petgraph `UnionFind` O(N) | `components.rs:483-492` |
 | 085 | Strongly connected components | B | petgraph `tarjan_scc`, ported (rmp #222), O(N) + component lists O(N) | `components.rs:511-512, 531` |
-| 086 | Condensation | B\* | component successor lists `Vec<Vec<usize>>` up to O(E) → component edges deduplicated through a sorter | `components.rs:553-567` |
+| 086 | Condensation | B\* | component successor lists `Vec<Vec<usize>>` up to O(E) → component edges deduplicated through a sorter; the longest row reserved (rmp #416) | `components.rs:553-567` |
 | 089 | Biconnected components | C | edge stack O(E) (Hopcroft–Tarjan), 16 B per edge on it, each growth reserved first; a component leaves it for the output spool at once (rmp #417) | `components.rs:597-655, 660` |
 | 090 | Articulation points | B\* | `low_link` arrays O(N); its adjacency copy `adj: Vec<Vec<usize>>` O(E) → derived sorted CSR on disk | `components.rs:704-711` |
 | 091 | Bridges | B\* | as 090 | `components.rs:826-850` |
-| 093 | k-core decomposition | B | `degree`, `core` O(N); 8 B per edge a round removes, reserved at the largest round (rmp #417) | `components.rs:864-871` |
+| 093 | k-core decomposition | B | `degree`, `core` O(N); 8 B per edge a round removes, reserved at the largest round (rmp #417); the nodes of a round O(N) (rmp #416) | `components.rs:864-871` |
 | 105 | Node similarity | B | `admitted` O(N), top-k lists and the pairs of the result O(N·topK), reserved at their number (rmp #416); time up to O(N²) | `similarity.rs:444-578` |
 | 106 | K-nearest neighbours | B | lists, their split and its reverse lists O(N·topK); per worker, what the nodes of one block join and the similarities of at most about 65 536 pairs, applied to the lists before the next pairs are compared (rmp #418) | `similarity.rs`, `knn` |
 | 107 | Vector similarity functions | A | argument lists only | `functions.rs:171-219` |
@@ -291,27 +291,27 @@ Rule: TS-25 Memory ([algorithms.md](algorithms.md#ts-25-graph-algorithms)). Sour
 | 121 | Clustering coefficient | B\* | disk `Simple` + `lcc` O(N); with `semantics: "GRAPHALYTICS"` a second disk `Simple` (both directions); a disk graph of the degree-ordered orientation, ranks and counts O(N), per worker two rows of the orientation (rmp #167) | `measures.rs:330-357, 360-382` |
 | 123 | Eccentricity and related measures | B | per-source distances per worker (4·N f64 reserved) | `measures.rs:436-446` |
 | 128 | Girth | B | `depth`, `tree` O(N) | `measures.rs:484-485, 540` |
-| 143 | Laplacian matrix | C | dense `DMatrix<f64>` n×n: 8·N² B | `measures.rs:558, 580-583` |
+| 143 | Laplacian matrix | C | dense `DMatrix<f64>` n×n: 8·N² B; one row of the result (rmp #416) | `measures.rs:558, 580-583` |
 | 147 | Minimum spanning tree | B | Prim arrays O(N); `sorted_out` from derived sorted CSR | `trees.rs:251-267` |
 | 149 | k-spanning tree | B | MST + child lists (N − 1 entries) | `trees.rs:366-387` |
 | 151 | Number of spanning trees | C | `i64` matrix k×k and a second k×k for the elimination: 24·k² B reserved | `trees.rs:600-603` |
 | 153 | Steiner tree | B | `state`, `next` O(N) | `trees.rs:666-667` |
-| 154 | Prize-collecting Steiner tree | C | edge list `&[(usize, usize, f64)]` O(E) and the second array of its sort: 64·E B reserved; adjacency lists for the Goemans–Williamson growth | `trees.rs:886, 1047-1048, 1140-1142` |
+| 154 | Prize-collecting Steiner tree | C | edge list `&[(usize, usize, f64)]` O(E) and the second array of its sort: 64·E B reserved; adjacency lists for the Goemans–Williamson growth; 256·N B reserved for the growth and the pruning (rmp #416) | `trees.rs:886, 1047-1048, 1140-1142` |
 | 155 | Maximum flow | C | residual network arcs O(E) mutable (push-relabel), counted first (two per row entry and per distinct source and target) and allocated at that length, reserved by `flow::network` (rmp #174); heights, excesses, search queue and active list O(N) (rmp #242); 16 B per push of the largest round (rmp #417) | `flow.rs:278-301, 587-594` at `3bdc291` (rmp #242 changed the code after `383d89a`) |
 | 157 | Minimum-cost flow | C | same network O(E), reserved by `flow::network` (rmp #174) | `flow.rs:442-543` |
 | 161 | Maximum and maximal matching | C | petgraph `UnGraph` copy and the labels, mates and queue of the port: 128·(N + 1) + 48·entries B reserved (rmp #417) | `matching.rs:274-314` |
 | 163 | Bipartite matching | B\* | disk `Simple` + colour/matched/visited O(N) | `matching.rs:343-419` |
-| 169 | Maximal cliques | B\* | disk `Simple`; Bron–Kerbosch sets ≤ max degree per level; output spooled | `matching.rs:436-514` |
-| 171 | Clique counting | B\* | disk `Simple`; counts per node per size O(N·ω) | `matching.rs:545-559` |
+| 169 | Maximal cliques | B\* | disk `Simple`; Bron–Kerbosch sets ≤ max degree per level, reserved at the most that the levels of one search hold together, max_v Σ_{u ∈ N(v)} min(deg u, deg v) entries for each of the three lists of a level; output spooled (rmp #416) | `matching.rs:436-514` |
+| 171 | Clique counting | B\* | disk `Simple`; counts of the node being counted and of its block O(ω), rows spooled; per worker the nested candidate lists, max_v Σ_{u ∈ N(v)} min(deg u, deg v) entries, reserved (rmp #416) | `matching.rs:545-559` |
 | 173 | Greedy colouring | B\* / C | disk `Simple`, colours O(N); strategy `saturation_largest_first`: C (`distinct: Vec<BTreeSet>` up to O(E)) | `matching.rs:601-818` |
 | 174 | DSatur colouring | C | petgraph `dsatur_coloring`, ported (rmp #175): the heap at its number of pushes, n plus the row entries; each node's distinct neighbour colours, at most its degree, Σ ≤ O(E); reserved before they are filled | petgraph 0.8.3 `src/algo/coloring.rs:71-74` |
-| 176 | K-1 colouring | B\* | disk undirected `Simple` + colours O(N) | `matching.rs:870-930` |
+| 176 | K-1 colouring | B\* | disk undirected `Simple` + colours and their sizes O(N); per worker the flags of the colours around a node (rmp #416) | `matching.rs:870-930` |
 | 177 | Greedy feedback arc set | C | edge list and degree buckets of the port: n·128 + m·96 B reserved | `matching.rs:959-980` |
-| 178 | Set cover | A | argument lists (64 B per pair) | `matching.rs:1004-1030` |
-| 180 | Cycle detection | C | non-tree edge set and pair map O(E), reserved at 64 B per edge before the search; at most 63 fundamental cycles, reserved; the cycles of a combination leave for the output at once (rmp #417) | `cycles.rs` `cycles` |
-| 181 | Simple-cycle enumeration | B\* | successor copy `succ` O(E) → derived sorted CSR; `blocked`, `is_pred` O(N) | `cycles.rs:299-320` |
+| 178 | Set cover | A | argument lists: 48 B per pair for the lists and 272 B for the sets, reserved (rmp #416) | `matching.rs:1004-1030` |
+| 180 | Cycle detection | C | non-tree edge set and pair map O(E), reserved at 128 B per edge and 128 B per node before the search, whose frames reserve their growth (rmp #416); at most 63 fundamental cycles, reserved; the cycles of a combination leave for the output at once (rmp #417) | `cycles.rs` `cycles` |
+| 181 | Simple-cycle enumeration | B\* | successor copy `succ` O(E) → derived sorted CSR; `blocked`, `is_pred` O(N); the row of the longest circuit reserved (rmp #416) | `cycles.rs:299-320` |
 | 187 | Travelling salesman | A | k×k distances, k = number of argument points: 8·k² B; `2_approx`'s and `1.5_approx`'s spanning tree 24·k² B; `1.5_approx`'s matching of the q odd points 41·q² B (rmp #417) | `cycles.rs:375-392, 428-429` |
-| 188 | Vehicle routing | C | n×n distances over all projected nodes (8 B per pair), the savings list (24 B per unordered pair) and its sort scratch: 32·N² + 64·N B, measured (rmp #95) | `cycles.rs` `vrp`, `savings` |
+| 188 | Vehicle routing | C | n×n distances over all projected nodes (8 B per pair), the savings list (24 B per unordered pair) and its sort scratch: 32·N² + 160·N B (rmp #95, #416) | `cycles.rs` `vrp`, `savings` |
 | 189 | Graph isomorphism | C | petgraph `DiGraph`/`UnGraph` copies of both graphs O(N + E), and 128 B per node for the search (rmp #417) | `structure.rs:176-226` |
 | 190 | Subgraph isomorphism | C | same | same |
 | 194 | Bipartiteness | B | colours O(N) | `structure.rs:250-281, 284` |

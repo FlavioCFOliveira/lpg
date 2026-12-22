@@ -164,7 +164,7 @@ use mem::Mem;
 #[cfg(test)]
 pub(crate) use paths::haversine_nm;
 use projection::{Any, Orientation, Spec, with_projection};
-use sched::Sched;
+use sched::{Gate, Pace, Sched};
 
 /// The stream columns of a node score (`algorithm-entries.md` Score).
 pub(crate) const SCORE: &[&str] = &["nodeId", "score"];
@@ -615,8 +615,7 @@ impl OutRows {
         mut other: sched::BlockRows,
     ) -> Result<(), Error> {
         while let Some(rec) = other.spool.next(&mut other.budget)? {
-            let rec = rec.to_vec();
-            self.push_record(mem, &rec)?;
+            self.push_record(mem, rec)?;
         }
         Ok(())
     }
@@ -1200,7 +1199,7 @@ fn spooled_rows(
                 edge_props_written: written.2,
                 ran_iterations: None,
                 did_converge: None,
-                values: &[],
+                distribution: Value::Null,
                 pre,
                 compute,
                 write: millis(writing),
@@ -1358,13 +1357,27 @@ fn node_floats(
                         .map(|(id, x)| (*id, Value::Float(*x))),
                 )
             })?;
+            // The values are written, so their array is sorted, and the
+            // sort's second array takes the place of the identifiers in
+            // `held`.
+            drop(ids);
+            let distribution = if e.write_columns.contains(&"centralityDistribution") {
+                let check = cx.st.check.clone();
+                let go_on = || check.as_ref().is_none_or(|c| c(0).is_ok());
+                let go_on: &dyn Fn() -> bool = &go_on;
+                let record = distribution(values, &mut Pace::new(go_on));
+                cx.check()?;
+                record
+            } else {
+                Value::Null
+            };
             let summary = Summary {
                 written,
                 rels_written: 0,
                 edge_props_written: 0,
                 ran_iterations,
                 did_converge,
-                values: &values,
+                distribution,
                 pre,
                 compute,
                 write: millis(writing),
@@ -1667,7 +1680,7 @@ struct Summary<'a> {
     edge_props_written: u64,
     ran_iterations: Option<u64>,
     did_converge: Option<bool>,
-    values: &'a [f64],
+    distribution: Value,
     pre: Value,
     compute: Value,
     write: Value,
@@ -1691,7 +1704,7 @@ impl Summary<'_> {
             "relationshipPropertiesWritten" => int(self.edge_props_written),
             "ranIterations" => self.ran_iterations.map_or(Value::Null, int),
             "didConverge" => self.did_converge.map_or(Value::Null, Value::Bool),
-            "centralityDistribution" => distribution(self.values),
+            "centralityDistribution" => self.distribution.clone(),
             "preProcessingMillis" => self.pre.clone(),
             "computeMillis" => self.compute.clone(),
             "postProcessingMillis" => Value::Int(0),
@@ -1707,15 +1720,20 @@ impl Summary<'_> {
     }
 }
 
-/// `centralityDistribution` of `values` (module documentation).
-fn distribution(values: &[f64]) -> Value {
-    let mut xs: Vec<f64> = values.iter().copied().filter(|x| !x.is_nan()).collect();
+/// `centralityDistribution` of `xs` (module documentation), which it sorts
+/// with [`structure::sort_paced`]: the caller reserves the second array of
+/// that sort, as long as `xs`. When `pace` stops, the record is meaningless
+/// and the caller fails with the check's error.
+fn distribution<G: Gate>(mut xs: Vec<f64>, pace: &mut Pace<G>) -> Value {
+    xs.retain(|x| !x.is_nan());
     let field = |k: &str, v: f64| (Arc::<str>::from(k), Value::Float(v));
     if xs.is_empty() {
         return Value::Record(Vec::new().into());
     }
     let mean = xs.iter().sum::<f64>() / xs.len() as f64;
-    xs.sort_unstable_by(f64::total_cmp);
+    if !structure::sort_paced(&mut xs, pace, f64::total_cmp) {
+        return Value::Null;
+    }
     let at = |p: f64| {
         let rank = (p / 100.0 * xs.len() as f64).ceil() as usize;
         xs[rank.clamp(1, xs.len()) - 1]

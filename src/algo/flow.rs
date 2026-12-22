@@ -146,8 +146,7 @@ use super::config::{Def, Key, REL_WRITE, Ty, WRITE_PROPERTY};
 use super::kernels::{NONE, id_value, node_index};
 use super::mem::Mem;
 use super::projection::{DiskProjection, Ix, with_projection};
-use super::sched::Sched;
-use super::structure::Pace;
+use super::sched::{Pace, Sched};
 use super::{Entry, OutRows, Output, Run, WriteKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -371,13 +370,20 @@ fn network<I: Ix>(
 }
 
 /// The source and target node indexes of a run.
-fn ends<I: Ix>(p: &DiskProjection<I>, r: &Run<'_, '_>) -> Result<(Vec<usize>, Vec<usize>), Error> {
-    let mut sources = Vec::new();
-    for id in r.cfg.nodes("sourceNodes") {
+fn ends<I: Ix>(
+    p: &DiskProjection<I>,
+    r: &mut Run<'_, '_>,
+) -> Result<(Vec<usize>, Vec<usize>), Error> {
+    let (from, to) = (r.cfg.nodes("sourceNodes"), r.cfg.nodes("targetNodes"));
+    // The identifiers and their indexes.
+    r.mem
+        .grow((from.len() + to.len()) * 2 * size_of::<usize>())?;
+    let mut sources = Vec::with_capacity(from.len());
+    for id in from {
         sources.push(node_index(p, &Value::Node(id), "sourceNodes")?);
     }
-    let mut targets = Vec::new();
-    for id in r.cfg.nodes("targetNodes") {
+    let mut targets = Vec::with_capacity(to.len());
+    for id in to {
         targets.push(node_index(p, &Value::Node(id), "targetNodes")?);
     }
     Ok((sources, targets))
@@ -506,7 +512,9 @@ pub(crate) fn push_relabel(
     trace!("global", "{:?}", &height[..n]);
     // PERF: the active nodes, ascending, instead of scans of every node
     // per phase (rmp #242).
-    let mut active: Vec<usize> = (0..n).filter(|v| excess[*v] > 0.0).collect();
+    let mut active: Vec<usize> = Vec::with_capacity(n);
+    active.extend((0..n).filter(|v| excess[*v] > 0.0));
+    let mut next: Vec<usize> = Vec::with_capacity(n);
     let mut listed = vec![false; total];
     let mut work = 0usize;
     let mut rounds = 0;
@@ -548,7 +556,7 @@ pub(crate) fn push_relabel(
         for v in &active {
             listed[*v] = true;
         }
-        let mut next: Vec<usize> = Vec::new();
+        next.clear();
         for (a, d) in pushes.into_iter().flatten() {
             net.res[a] -= d;
             net.res[a ^ 1] += d;
@@ -566,14 +574,14 @@ pub(crate) fn push_relabel(
         }
         next.retain(|v| excess[*v] > 0.0);
         next.sort_unstable();
-        active = next;
+        std::mem::swap(&mut active, &mut next);
         // Relabel phase over the nodes active after the pushes.
         let (net_ref, h, act) = (&*net, &height, &active);
         let relabels = sched.map(|_, range| {
-            let mut out: Vec<(usize, usize)> = Vec::new();
             let mut work = 0usize;
             let lo = act.partition_point(|v| *v < range.start);
             let hi = act.partition_point(|v| *v < range.end);
+            let mut out: Vec<(usize, usize)> = Vec::with_capacity(hi - lo);
             for &u in &act[lo..hi] {
                 let arcs = net_ref.of(u);
                 if arcs
@@ -613,9 +621,10 @@ pub(crate) fn push_relabel(
 fn max_flow<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let (sources, targets) = ends(p, r)?;
     let n = p.node_count();
-    // Heights, excesses, the search queue, the active list and its flags.
+    // Heights, excesses, the search queue, the active list, that of the next
+    // round, the flags, and the new heights of a round.
     r.mem
-        .grow((n + 2) * (3 * size_of::<usize>() + size_of::<f64>() + 1))?;
+        .grow((n + 2) * (6 * size_of::<usize>() + size_of::<f64>() + 1))?;
     let cap = r.cfg.has("capacityProperty").then_some(0);
     let mut net = network(p, r.mem, r.sched, &sources, &targets, cap, None)?;
     let mut held = 0;

@@ -15,7 +15,8 @@ use petgraph::visit::EdgeRef;
 use petgraph::{Directed, EdgeType, Graph, Undirected};
 use rand::{RngExt, SeedableRng};
 
-use super::structure::{PACE, Pace, sort_paced};
+use super::sched::{PACE, Pace};
+use super::structure::sort_paced;
 use super::tests_paths::{call_text, int, txt};
 use crate::test_support::algo::{AllowAll, record, rows};
 use crate::test_support::generator::{GenEdge, GenNode, OracleGraph, load_oracle, write_oracle};

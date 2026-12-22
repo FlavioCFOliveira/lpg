@@ -1035,11 +1035,14 @@ fn loops_of_configured_length_stop_at_the_time_limit() {
 }
 
 /// rmp #416, #418: settings whose memory no cap can hold are refused, or
-/// bounded by the graph; none aborts the process or panics.
+/// bounded by the graph; none aborts the process or panics. The graph is a
+/// ring: no walk ends before `walkLength`, and every node hears a label in
+/// each superstep. What the random joins of KNN hold does not depend on the
+/// edges.
 #[test]
 fn huge_settings_are_refused_or_bounded() {
     current(async {
-        let g = graph(20, (0..19).map(|i| (i, i + 1, Vec::new())).collect());
+        let g = graph(20, (0..20).map(|i| (i, (i + 1) % 20, Vec::new())).collect());
         let (_d, db, s) = loaded(&g).await;
         let limit = Some(Duration::from_secs(20));
         for x in [1_000_000_000_000_000_000, 1 << 62, i64::MAX] {

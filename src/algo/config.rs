@@ -345,13 +345,14 @@ impl Config {
     /// The node element identifiers of a [`Ty::Nodes`] key.
     pub(crate) fn nodes(&self, name: &str) -> Vec<u64> {
         match self.get(name) {
-            Value::List(l) => l
-                .iter()
-                .filter_map(|v| match v {
+            Value::List(l) => {
+                let mut ids = Vec::with_capacity(l.len());
+                ids.extend(l.iter().filter_map(|v| match v {
                     Value::Node(id) => Some(*id),
                     _ => None,
-                })
-                .collect(),
+                }));
+                ids
+            }
             _ => Vec::new(),
         }
     }

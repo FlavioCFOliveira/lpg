@@ -28,7 +28,7 @@
 //! Weights are integers (`i128`): dual variables are kept doubled, so
 //! every quantity stays an integer, as in rustworkx.
 
-use super::structure::Pace;
+use super::sched::Pace;
 
 /// Python's `v[i]`: a negative `i` counts from the end.
 fn at(v: &[usize], i: i128) -> usize {

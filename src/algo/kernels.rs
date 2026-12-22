@@ -59,7 +59,7 @@ use std::collections::BinaryHeap;
 use super::derived::Derived;
 use super::mem::Mem;
 use super::projection::{DiskProjection, Ix};
-use super::sched::Sched;
+use super::sched::{Pace, Sched};
 use super::traversal::HighWater;
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -532,6 +532,7 @@ pub(crate) fn levels<I: Ix>(
     // The targets of the largest level so far, each block's allocated at
     // their number.
     let mut held = HighWater::default();
+    let mut pace = Pace::new(sched);
     while !next.is_empty() {
         mem.grow(ALLOCATION)?;
         let level = next.clone();
@@ -550,6 +551,7 @@ pub(crate) fn levels<I: Ix>(
             out
         })?;
         for w in parts.into_iter().flatten() {
+            pace.step(1)?;
             indeg[w] -= 1;
             if indeg[w] == 0 {
                 next.push(w);

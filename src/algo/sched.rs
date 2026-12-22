@@ -38,7 +38,9 @@
 //!   #132).
 //! * **Cancellation.** Before each block a worker runs the statement's
 //!   status check; the first failure stops every worker at its next block
-//!   and becomes the run's error.
+//!   and becomes the run's error. A loop that may be long, inside a block
+//!   or on the statement's thread, runs the check itself through a
+//!   [`Pace`], every [`PACE`] units of work.
 //!
 //! Rejected (TS-25): a merge in completion order (results would depend on
 //! the schedule) and one block per worker (results would depend on
@@ -67,6 +69,91 @@ use std::sync::{Mutex, PoisonError};
 
 /// The largest block.
 pub(crate) const MAX_BLOCK: usize = 4096;
+
+/// The work between two status checks of a [`Pace`], in units of one node,
+/// edge or array element visited. PERF: a unit costs from about a
+/// nanosecond (an array element) to a block read (an edge of a list that
+/// is not cached), so a check comes at worst after this many reads, and
+/// its two clock reads (TS-20) are spread over all of them.
+pub(crate) const PACE: usize = 8192;
+
+/// A status check that answers whether the statement may go on.
+pub(crate) trait Gate {
+    /// Runs the check.
+    fn go_on(&self) -> bool;
+}
+
+impl Gate for &Sched {
+    fn go_on(&self) -> bool {
+        Sched::go_on(self)
+    }
+}
+
+impl Gate for &dyn Fn() -> bool {
+    fn go_on(&self) -> bool {
+        self()
+    }
+}
+
+/// Runs a status check once per [`PACE`] units of work (rmp #417): for the
+/// loops of a block or of a serial kernel, whose length depends on the
+/// graph or the configuration.
+pub(crate) struct Pace<G> {
+    gate: G,
+    left: usize,
+    stopped: bool,
+}
+
+impl<G: Gate> Pace<G> {
+    pub(crate) fn new(gate: G) -> Pace<G> {
+        Pace {
+            gate,
+            left: PACE,
+            stopped: false,
+        }
+    }
+
+    /// Accounts for `work` units, and runs the check when they are due.
+    /// At `false`, and at every later call, the caller leaves its loops
+    /// with whatever it holds; whoever runs it then fails with the check's
+    /// error ([`Sched::status`], or the end of the call that runs the
+    /// blocks) and uses no result.
+    #[inline]
+    pub(crate) fn go(&mut self, work: usize) -> bool {
+        if work < self.left {
+            self.left -= work;
+            return true;
+        }
+        self.due()
+    }
+
+    #[cold]
+    fn due(&mut self) -> bool {
+        if !self.stopped && self.gate.go_on() {
+            self.left = PACE;
+            return true;
+        }
+        self.stopped = true;
+        self.left = 0;
+        false
+    }
+}
+
+impl Pace<&Sched> {
+    /// As [`Pace::go`], for a serial loop that can fail.
+    ///
+    /// # Errors
+    ///
+    /// The status check's error.
+    #[inline]
+    pub(crate) fn step(&mut self, work: usize) -> Result<(), Error> {
+        if self.go(work) {
+            Ok(())
+        } else {
+            self.gate.status()
+        }
+    }
+}
 
 /// The block size for `n` nodes: `max(1, min(4096, ceil(n / 64)))`.
 #[must_use]

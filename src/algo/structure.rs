@@ -45,9 +45,8 @@
 //!   (`algorithm-entries.md`). 206's kept edge of a pair is its first in
 //!   forward order.
 //!
-//! The file also holds the family's shared means of stopping: [`Pace`],
-//! which runs the status check every [`PACE`] units of work of a loop, and
-//! [`sort_paced`], a sort that does so.
+//! The file also holds [`sort_paced`], the sort of every family that runs
+//! the status check inside ([`Pace`]).
 
 use std::cmp::Ordering;
 
@@ -59,97 +58,12 @@ use super::config::{Def, Key, NODE_WRITE, REL_WRITE, Ty};
 use super::derived::Derived;
 use super::kernels::{self, id_value};
 use super::projection::{DiskProjection, Ix, Orientation, RunCsr, with_projection};
-use super::sched::Sched;
+use super::sched::{Gate, Pace, Sched};
 use super::{EDGE_PROP_WRITE_COLUMNS, Entry, OutRows, Output, REL_WRITE_COLUMNS, Run, WriteKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::storage::spill::array::Equal;
 use crate::types::Value;
-
-/// The work between two status checks of a [`Pace`], in units of one node,
-/// edge or array element visited. PERF: a unit costs from about a
-/// nanosecond (an array element) to a block read (an edge of a list that
-/// is not cached), so a check comes at worst after this many reads, and
-/// its two clock reads (TS-20) are spread over all of them.
-pub(crate) const PACE: usize = 8192;
-
-/// A status check that answers whether the statement may go on.
-pub(crate) trait Gate {
-    /// Runs the check.
-    fn go_on(&self) -> bool;
-}
-
-impl Gate for &Sched {
-    fn go_on(&self) -> bool {
-        Sched::go_on(self)
-    }
-}
-
-impl Gate for &dyn Fn() -> bool {
-    fn go_on(&self) -> bool {
-        self()
-    }
-}
-
-/// Runs a status check once per [`PACE`] units of work (rmp #417): for the
-/// loops of a block or of a serial kernel, whose length depends on the
-/// graph or the configuration.
-pub(crate) struct Pace<G> {
-    gate: G,
-    left: usize,
-    stopped: bool,
-}
-
-impl<G: Gate> Pace<G> {
-    pub(crate) fn new(gate: G) -> Pace<G> {
-        Pace {
-            gate,
-            left: PACE,
-            stopped: false,
-        }
-    }
-
-    /// Accounts for `work` units, and runs the check when they are due.
-    /// At `false`, and at every later call, the caller leaves its loops
-    /// with whatever it holds; whoever runs it then fails with the check's
-    /// error ([`Sched::status`], or the end of the call that runs the
-    /// blocks) and uses no result.
-    #[inline]
-    pub(crate) fn go(&mut self, work: usize) -> bool {
-        if work < self.left {
-            self.left -= work;
-            return true;
-        }
-        self.due()
-    }
-
-    #[cold]
-    fn due(&mut self) -> bool {
-        if !self.stopped && self.gate.go_on() {
-            self.left = PACE;
-            return true;
-        }
-        self.stopped = true;
-        self.left = 0;
-        false
-    }
-}
-
-impl Pace<&Sched> {
-    /// As [`Pace::go`], for a serial loop that can fail.
-    ///
-    /// # Errors
-    ///
-    /// The status check's error.
-    #[inline]
-    pub(crate) fn step(&mut self, work: usize) -> Result<(), Error> {
-        if self.go(work) {
-            Ok(())
-        } else {
-            self.gate.status()
-        }
-    }
-}
 
 /// The longest run [`sort_paced`] sorts between two checks.
 const SORT_RUN: usize = 4096;
@@ -381,7 +295,7 @@ fn vf2_of<Ty: EdgeType>(
         is_isomorphic(&ga, &gb, false, pace)
     };
     // A stopped search answers nothing.
-    pace.gate.status()?;
+    pace.step(0)?;
     Ok(found)
 }
 
@@ -744,12 +658,13 @@ fn two_color<I: Ix>(p: &DiskProjection<I>, sched: &Sched) -> Result<Option<Vec<u
     let mut pace = Pace::new(sched);
     let n = p.node_count();
     let mut colors: Vec<Option<u8>> = vec![None; n];
+    let mut queue = Vec::with_capacity(n);
     for node in 0..n {
         pace.step(1)?;
         if colors[node].is_some() {
             continue;
         }
-        let mut queue = vec![node];
+        queue.push(node);
         trace!("colour", "{node} 1");
         colors[node] = Some(1);
         while let Some(v) = queue.pop() {
@@ -927,10 +842,10 @@ fn closure_reduction<I: Ix>(
     closure: bool,
 ) -> Result<Output, Error> {
     let n = p.node_count();
-    let order: Vec<usize> = kernels::levels(p, r.sched, r.mem)?
-        .into_iter()
-        .flatten()
-        .collect();
+    let levels = kernels::levels(p, r.sched, r.mem)?;
+    r.mem.grow(n * size_of::<usize>())?;
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+    order.extend(levels.into_iter().flatten());
     if order.len() != n {
         return Err(Error::new(
             codes::C22N11,
@@ -939,10 +854,9 @@ fn closure_reduction<I: Ix>(
     }
     trace!("order", "{order:?}");
     let widest = (0..n).map(|v| p.out_degree(v)).max().unwrap_or(0);
-    // `order` and `position`, the rows' ends and `targets`; `succ` and
-    // `slots`.
+    // `position`, the rows' ends and `targets`; `succ` and `slots`.
     r.mem
-        .grow(5 * n * size_of::<usize>() + 3 * widest * size_of::<usize>() + n)?;
+        .grow(4 * n * size_of::<usize>() + 3 * widest * size_of::<usize>() + n)?;
     let mut position = vec![0usize; n];
     for (ix, &v) in order.iter().enumerate() {
         position[v] = ix;
