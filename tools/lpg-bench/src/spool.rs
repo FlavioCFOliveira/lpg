@@ -51,6 +51,13 @@ use crate::stats::{CountsByTime, Label, Outcome, TaskStats, Welford};
 /// Bytes buffered before a write to the spool file.
 const FLUSH_BYTES: usize = 1 << 20;
 
+/// Bytes read from the spool file at once (rmp #335): the records of a
+/// run lie in end order, near their start order, so one read serves the
+/// next records too. Before, each record was one `pread`: 1.4 % of the
+/// process's CPU per pass over the 95 287 records of a no-op suite (rmp
+/// #330 FINDING 2918, flame graph).
+const READ_AHEAD_BYTES: u64 = 256 << 10;
+
 /// One ended run: its statistics and what it left besides them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunRecord {
@@ -183,6 +190,8 @@ impl Spool {
             only: epoch,
             current,
             buf: Vec::new(),
+            buf_at: 0,
+            end: self.written,
             error: self.error.clone(),
         }
     }
@@ -198,7 +207,11 @@ pub struct Records {
     next: usize,
     only: Option<u64>,
     current: u64,
+    /// The bytes of the file from `buf_at` (rmp #335, [`READ_AHEAD_BYTES`]).
     buf: Vec<u8>,
+    buf_at: u64,
+    /// The file's length when the reading started.
+    end: u64,
     error: Option<String>,
 }
 
@@ -216,11 +229,28 @@ impl Records {
     }
 
     fn read(&mut self, offset: u64, len: u32) -> Result<Option<RunRecord>, String> {
-        let file = self.file.as_ref().ok_or("the run spool has no file")?;
-        self.buf.resize(len as usize, 0);
-        file.read_exact_at(&mut self.buf, offset)
-            .map_err(|e| format!("read the run spool at {offset}: {e}"))?;
-        let mut r = R { b: &self.buf, p: 0 };
+        let len64 = u64::from(len);
+        let inside = offset >= self.buf_at && offset + len64 <= self.buf_at + self.buf.len() as u64;
+        if !inside {
+            let file = self.file.as_ref().ok_or("the run spool has no file")?;
+            let n = READ_AHEAD_BYTES
+                .min(self.end.saturating_sub(offset))
+                .max(len64);
+            self.buf
+                .resize(usize::try_from(n).map_err(|e| e.to_string())?, 0);
+            self.buf_at = offset;
+            if let Err(e) = file.read_exact_at(&mut self.buf, offset) {
+                self.buf.clear();
+                return Err(format!("read the run spool at {offset}: {e}"));
+            }
+        }
+        // Inside `buf` by the check or the read above.
+        #[allow(clippy::cast_possible_truncation)]
+        let from = (offset - self.buf_at) as usize;
+        let mut r = R {
+            b: &self.buf[from..from + len as usize],
+            p: 0,
+        };
         let epoch = r.u64()?;
         if self.only.is_some_and(|e| e != epoch) {
             return Ok(None);
@@ -567,6 +597,8 @@ fn enc_resources(w: &mut W, x: &Resources) {
             live_blocks,
             peak_stripes,
             peak_unresolved_runs,
+            start_up_count,
+            start_up_bytes,
         } = a;
         for v in [
             *count,
@@ -578,6 +610,8 @@ fn enc_resources(w: &mut W, x: &Resources) {
             *peak_bytes,
             *peak_stripes,
             *peak_unresolved_runs,
+            *start_up_count,
+            *start_up_bytes,
         ] {
             w.u64(v);
         }
@@ -729,6 +763,7 @@ fn enc_resources(w: &mut W, x: &Resources) {
             span_ns,
             unseen,
             unseen_ns,
+            edge_ns,
         } = o;
         w.u64(*own_ns);
         w.u64(*others_ns);
@@ -739,6 +774,7 @@ fn enc_resources(w: &mut W, x: &Resources) {
         w.u64(*span_ns);
         w.u64(*unseen);
         w.u64(*unseen_ns);
+        w.u64(*edge_ns);
     });
     w.bool(*overlap);
 }
@@ -781,6 +817,8 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
             peak_bytes: r.u64()?,
             peak_stripes: r.u64()?,
             peak_unresolved_runs: r.u64()?,
+            start_up_count: r.u64()?,
+            start_up_bytes: r.u64()?,
             peak_available: r.bool()?,
             live_blocks: r.i64()?,
         })
@@ -893,6 +931,7 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
             span_ns: r.u64()?,
             unseen: r.u64()?,
             unseen_ns: r.u64()?,
+            edge_ns: r.u64()?,
         })
     })?;
     let overlap = r.bool()?;
@@ -1054,6 +1093,8 @@ mod tests {
                     live_blocks: -2,
                     peak_stripes: 5,
                     peak_unresolved_runs: 1,
+                    start_up_count: 10,
+                    start_up_bytes: 11,
                 }),
                 memory: Err("no /proc".to_owned()),
                 io: Ok(Io {
@@ -1095,6 +1136,7 @@ mod tests {
                     span_ns: 21,
                     unseen: 22,
                     unseen_ns: 23,
+                    edge_ns: 24,
                 }),
                 overlap: true,
             },
@@ -1178,5 +1220,43 @@ mod tests {
         let left = std::fs::read_dir(&dir).map(Iterator::count).unwrap_or(0);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(left, 0, "no spool file left in {}", dir.display());
+    }
+
+    /// rmp #335: the read-ahead returns every record exactly, whatever its
+    /// place in the file: records in end order far from start order (a
+    /// root sequence that ends after 2 000 children), records larger than
+    /// the read-ahead, records still in the write buffer, and two passes.
+    #[test]
+    fn read_ahead_returns_every_record_exactly() {
+        let dir = std::env::temp_dir().join(format!("lpg-bench-spool-ra-{}", std::process::id()));
+        let mut s = Spool::in_dir(Some(dir.clone()));
+        let n = 2_001u64;
+        let mut want: Vec<RunRecord> = Vec::new();
+        for i in 0..n {
+            let mut st = stats("X", i);
+            // Every 500th record is larger than the read-ahead.
+            if i % 500 == 7 {
+                st.name = "L".repeat(usize::try_from(READ_AHEAD_BYTES).unwrap() + 3);
+            }
+            want.push(RunRecord {
+                stats: st,
+                extras: (i % 3 == 0).then(extras),
+                current: true,
+            });
+        }
+        // Run 0 (the root) ends last; the others in start order.
+        for i in (1..n).chain(std::iter::once(0)) {
+            let r = &want[usize::try_from(i).unwrap()];
+            s.push(i, 0, &r.stats, r.extras.as_ref());
+        }
+        for _ in 0..2 {
+            let mut all = s.records(None, 0);
+            let got: Vec<RunRecord> = all.by_ref().collect();
+            all.finish().expect("read the spool");
+            assert_eq!(got.len(), want.len());
+            assert!(got == want, "a record read back differs");
+        }
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

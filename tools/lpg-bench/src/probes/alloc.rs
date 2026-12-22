@@ -12,7 +12,7 @@
 //! not kept by the crate, so it is reported unavailable; the bytes freed
 //! are exact: bytes allocated minus the change of live bytes.
 //!
-//! The crate is vendored with six patches (`vendor/mod-alloc/VENDORED.md`)
+//! The crate is vendored with eight patches (`vendor/mod-alloc/VENDORED.md`)
 //! and built optimised (rmp #122 DECISION): its probe allocation survives
 //! optimisation, counting can be turned off, live bytes are counted
 //! per thread stripe, published to the shared totals once per
@@ -56,14 +56,48 @@
 //! background task's thread) those allocations count as the measured
 //! code's.
 //!
+//! **Start-up counted as measured** (rmp #333). In the second case each
+//! framework thread reads, at its first instruction, the allocations it
+//! counted in the main counters so far (vendored patch 8): exactly its
+//! std start-up's, since no code of the framework ran on it before
+//! ([`note_start_up`]). They stay in the measured counts (so that the
+//! counter and the heap profile agree), and each window states how many
+//! of its measured allocations they are ([`AllocDelta::start_up_count`]).
+//! The case also holds for a background task started by a serial sequence
+//! while its earlier background tasks still run (rmp #330 FINDING 2915:
+//! 4 allocations, 2 272 B, in 30 runs of a block with a rate-paced
+//! background task beside foreground leaves, each a `BTreeMap` node of
+//! std's map of thread stacks).
+//!
 //! The calibration measures
 //! the counting overhead per allocation with it ([`pair_ns`]), and the
 //! property `alloc.count=false` times a run without counting ([`stop_counting`]):
 //! every allocation figure of such a run is unavailable, with the reason.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use mod_alloc::{AllocStats, Profiler};
+
+/// The std start-up allocations of framework threads counted as the
+/// measured code's (module documentation, Start-up counted as measured):
+/// events and bytes, added by each such thread at its first instruction
+/// and read at both edges of every window. Relaxed: a window that holds a
+/// thread's start-up holds its first instruction too, before the join
+/// that ends the window's code.
+static START_UP_COUNT: AtomicU64 = AtomicU64::new(0);
+static START_UP_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Adds the allocations the calling thread counted as the measured code's
+/// before its first instruction to the start-up totals (module
+/// documentation, Start-up counted as measured). Call it at the first
+/// instruction of a thread the framework starts; it allocates nothing.
+pub fn note_start_up() {
+    let (n, b) = mod_alloc::thread_counted();
+    if n > 0 {
+        START_UP_COUNT.fetch_add(n, Ordering::Relaxed);
+        START_UP_BYTES.fetch_add(b, Ordering::Relaxed);
+    }
+}
 
 /// The windows mod-alloc 1.1.0 keeps at once (`WINDOW_SLOTS`).
 pub const WINDOWS: usize = 8;
@@ -149,6 +183,7 @@ pub fn measuring() -> bool {
 /// The allocator state at the start of an interval.
 pub struct AllocStart {
     snap: AllocStats,
+    start_up: (u64, u64),
     window: Option<Profiler>,
     counting: bool,
 }
@@ -189,6 +224,12 @@ pub struct AllocDelta {
     /// Runs whose peak above their start is below their counting
     /// resolution, or whose thread count is unknown (rmp #275).
     pub peak_unresolved_runs: u64,
+    /// Of `count` and `bytes`: the allocations std made starting framework
+    /// threads, counted as the measured code's (module documentation,
+    /// Start-up counted as measured; rmp #333).
+    pub start_up_count: u64,
+    /// See [`AllocDelta::start_up_count`].
+    pub start_up_bytes: u64,
 }
 
 /// The allocator's counting resolution per stripe (rmp #275, #277):
@@ -214,6 +255,8 @@ impl AllocDelta {
         self.live_blocks += o.live_blocks;
         self.peak_stripes = self.peak_stripes.max(o.peak_stripes);
         self.peak_unresolved_runs += o.peak_unresolved_runs;
+        self.start_up_count += o.start_up_count;
+        self.start_up_bytes += o.start_up_bytes;
     }
 
     /// The counting resolution of the peak (rmp #275, #277): 0 with at
@@ -396,7 +439,12 @@ pub fn start() -> AllocStart {
         OPEN_WINDOWS.fetch_sub(1, Ordering::Relaxed);
         None
     };
+    let start_up = (
+        START_UP_COUNT.load(Ordering::Relaxed),
+        START_UP_BYTES.load(Ordering::Relaxed),
+    );
     AllocStart {
+        start_up,
         snap: crate::ALLOCATOR.snapshot(),
         window,
         counting: counting(),
@@ -445,6 +493,12 @@ pub fn end(s: AllocStart) -> Result<AllocDelta, String> {
         live_blocks,
         peak_stripes: 0,
         peak_unresolved_runs: 0,
+        start_up_count: START_UP_COUNT
+            .load(Ordering::Relaxed)
+            .wrapping_sub(s.start_up.0),
+        start_up_bytes: START_UP_BYTES
+            .load(Ordering::Relaxed)
+            .wrapping_sub(s.start_up.1),
     };
     // rmp #277: the stripes that counted an event in the window give the
     // counting resolution of its peak.

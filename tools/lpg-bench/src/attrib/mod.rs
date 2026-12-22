@@ -990,8 +990,14 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
     let mut recs = run.points().records();
     let shapes: Vec<RunShape> = recs.by_ref().map(|r| RunShape::of(&r.stats)).collect();
     recs.finish()?;
-    let shape = structure(&shapes);
-    drop(shapes);
+    panels_of(run, &shapes)
+}
+
+/// [`panels`] from the shapes of the runs since the last `ClearStats`, in
+/// start order, read by a pass the caller shares (rmp #335,
+/// [`end_of_run`]).
+fn panels_of(run: &PerfRunData, shapes: &[RunShape]) -> Result<Vec<Panel>, String> {
+    let shape = structure(shapes);
     let t = Thresholds::from_config(&run.config()).ok();
     let mut out: Vec<Panel> = Vec::new();
     let mut by_round: BTreeMap<(String, usize), Welford> = BTreeMap::new();
@@ -1653,8 +1659,16 @@ pub fn dominant(p: &Panel) -> String {
 /// opportunity list (module documentation).
 #[must_use]
 pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
+    section_of(run, panels(run))
+}
+
+/// [`section`] from the panels.
+fn section_of(
+    run: &PerfRunData,
+    panels: Result<Vec<Panel>, String>,
+) -> (String, Value, Vec<Opportunity>) {
     let mut out = String::from("\n------------> Hot spot attribution (rmp #193)\n");
-    let panels = match panels(run) {
+    let panels = match panels {
         Ok(p) => p,
         Err(e) => {
             let _ = writeln!(out, "unavailable: {e}");
@@ -1674,7 +1688,11 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
          thread for its clones, a clone for the go and for the others' end, joins, a paced \
          block's sleeps between spawns; rmp #285, #308); CPU + OFF is the threads' summed \
          lifetimes, so the share is in [0, 1]; n/a for runs shared with concurrent runs and \
-         runs in which a thread that is not the framework's started or ended; a thread that is \
+         runs in which a thread that is not the framework's started or ended; lpg's threads' CPU \
+         clocks are read just outside the window, so a thread that ran only in the gaps between \
+         those reads and the window's clocks (summed: edge_ns in the results) is counted for the \
+         whole window, and what a counted thread ran in them is left out of OFF (rmp #331); a \
+         thread that is \
          not the framework's and both starts and ends inside a window is seen by no edge: with \
          probe.spawns=true its lifetime comes from the kernel's FORK and EXIT records and its \
          off-CPU time is that lifetime less its CPU (the process's CPU less the seen threads'), \
@@ -2230,6 +2248,31 @@ pub fn render_opportunities(
     out
 }
 
+/// The cache diagnosis ([`crate::cache::section`]) and the attribution
+/// ([`section`]) of the end of a run, from one pass over the spool that
+/// feeds the cache sums and the shapes of the attribution's panels, which
+/// the two sections read in separate passes before (rmp #335); the
+/// output is the same as theirs (tested).
+#[must_use]
+pub fn sections(run: &PerfRunData) -> ((String, Value), (String, Value, Vec<Opportunity>)) {
+    let mut cache = crate::cache::Sums::default();
+    let mut shapes: Vec<RunShape> = Vec::new();
+    let mut recs = run.points().archive_records();
+    for rec in recs.by_ref() {
+        // The panels read the runs since the last `ClearStats`
+        // (`Points::records`).
+        if rec.current {
+            shapes.push(RunShape::of(&rec.stats));
+        }
+        cache.take(rec);
+    }
+    let read = recs.finish();
+    let c = crate::cache::section_of(run, cache, read.clone());
+    let panels = read.and_then(|()| panels_of(run, &shapes));
+    drop(shapes);
+    (c, section_of(run, panels))
+}
+
 /// The end-of-run sections: cache diagnosis, attribution and the
 /// opportunity list, printed and kept for the results file.
 pub fn end_of_run(run: &PerfRunData) {
@@ -2237,10 +2280,9 @@ pub fn end_of_run(run: &PerfRunData) {
         run.log(&rtext);
         run.push_report(rjson);
     }
-    let (ctext, cjson) = crate::cache::section(run);
+    let ((ctext, cjson), (atext, ajson, opps)) = sections(run);
     run.log(&ctext);
     run.push_report(cjson);
-    let (atext, ajson, opps) = section(run);
     run.log(&atext);
     run.push_report(ajson);
     let hint = if std::env::var_os(crate::ext::PROFILED).is_some() {

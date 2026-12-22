@@ -157,6 +157,9 @@ impl<'a> Line<'a> {
             w.field("peak_resolution_bytes", &a.peak_resolution_bytes());
             w.field("peak_stripes", &a.peak_stripes);
             w.field("start_bytes", &a.start_bytes);
+            // rmp #333.
+            w.field("start_up_bytes", &a.start_up_bytes);
+            w.field("start_up_count", &a.start_up_count);
             w.close();
         });
         self.measure("cpu", &r.cpu, |w, c| {
@@ -253,6 +256,8 @@ impl<'a> Line<'a> {
         self.measure("off_cpu", &r.off_cpu, |w, o| {
             w.open();
             w.field("born", &o.born);
+            // rmp #331, #334.
+            w.field("edge_ns", &o.edge_ns);
             w.field("ended", &o.ended);
             w.field("ended_ns", &o.ended_ns);
             w.field("others", &o.others);
@@ -723,7 +728,9 @@ pub fn write_collecting(
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     let path = dir.join("results.jsonl");
     let f = std::fs::File::create(&path).map_err(|e| format!("create {}: {e}", path.display()))?;
-    let mut w = std::io::BufWriter::new(f);
+    // rmp #335: 256 KiB per write, not 8 KiB: the task_stat lines of a
+    // run-heavy suite are 1.6 KB each (155 MB for 95 287 runs).
+    let mut w = std::io::BufWriter::with_capacity(256 << 10, f);
     let err = |e: &dyn std::fmt::Display| format!("write {}: {e}", path.display());
     let line = |w: &mut std::io::BufWriter<std::fs::File>, v: &Value| -> Result<(), String> {
         serde_json::to_writer(&mut *w, v).map_err(|e| err(&e))?;

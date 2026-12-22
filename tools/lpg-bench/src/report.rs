@@ -697,6 +697,14 @@ pub fn thread_exits_note(exits: u64, cal_ns: u64) -> String {
     format!("in no section: {exits} thread exits × {us:.2} µs (calibrated)")
 }
 
+/// The note of a row whose measured allocations hold std's start-up of
+/// framework threads (rmp #333): their count and bytes, in alloc[B] and
+/// allocs[#]; shown, never subtracted.
+#[must_use]
+pub fn start_up_note(count: u64, bytes: u64) -> String {
+    format!("threadStartUp: {count} allocations, {bytes} B in allocs[#] and alloc[B]")
+}
+
 fn notes(
     s: Option<&TaskStats>,
     failed: usize,
@@ -736,6 +744,11 @@ fn notes(
             && f.thread_exits > 0
         {
             n.push(thread_exits_note(f.thread_exits, f.thread_exit_cal_ns));
+        }
+        if let Ok(a) = &s.resources.alloc
+            && a.start_up_count > 0
+        {
+            n.push(start_up_note(a.start_up_count, a.start_up_bytes));
         }
     }
     if failed > 0 {
@@ -1045,7 +1058,10 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
          user[ms] and sys[ms] and in no fwkCPU[ms], shown and never subtracted (rmp #311, \
          #312); each such thread's CPU after its last section until its last reading (its \
          wake-up and readings) is measured with its own clock and is in fwkCPU[ms] \
-         (exit_tail_ns in the results, rmp #318); \
+         (exit_tail_ns in the results, rmp #318); threadStartUp: N allocations, B B = std's \
+         allocations starting framework threads while measured code ran elsewhere, read by each \
+         such thread at its first instruction (its own count, exact), counted in allocs[#] and \
+         alloc[B] (rmp #333); \
          failed N = runs that failed, were refused or timed out\n",
     );
     // rmp #309: a profiled run's figures are the profiled process's.
@@ -1061,8 +1077,10 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
          std makes when it starts a framework thread, before the thread runs any framework code \
          (0 to 2 blocks, at most 1 184 B per thread), are the framework's when no measured code \
          can run at the spawn, else measured code in the enclosing rows (the clones of a \
-         rate-paced parallel block of several threads, and threads started by a parallel or \
-         background task's thread; rmp #302); avgHeapStart[B] = live heap at the \
+         rate-paced parallel block of several threads, threads started by a parallel or \
+         background task's thread, rmp #302, and a background task started while the \
+         sequence's earlier background tasks still run, rmp #333), with their count and bytes \
+         in the row's notes (threadStartUp); avgHeapStart[B] = live heap at the \
          run's start, avgPeakUp[B] = the run's heap peak above it (rmp #275; the peak counts \
          every live block of the process; n/a below the allocator's counting resolution, 4 KiB \
          x the stripes that counted in the window, rmp #277); avgRSSStart[KiB] and avgHWMUp[KiB] = the \

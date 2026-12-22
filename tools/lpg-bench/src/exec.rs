@@ -1696,6 +1696,8 @@ fn spawn_background<'scope, 'a: 'scope>(
     let t = Arc::clone(&token);
     let spawn_at = mono_ns();
     let h = scope.spawn(move || {
+        // rmp #333: std's start-up allocations, when counted as measured.
+        alloc::note_start_up();
         let _fw = alloc::framework();
         if let Some(s) = signal {
             s.set();
@@ -2129,6 +2131,9 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
                 Spawn::Plain => CloneStart::Spawned(spawn_at),
             };
             handles.push(scope.spawn(move || {
+                // rmp #333: std's start-up allocations, when counted as
+                // measured.
+                alloc::note_start_up();
                 let _fw = alloc::framework();
                 // rmp #308: the clone reports its off-CPU time since it
                 // became runnable at its last instruction.

@@ -1,4 +1,4 @@
-# mod-alloc 1.1.0, vendored with seven patches
+# mod-alloc 1.1.0, vendored with eight patches
 
 * **Source:** crates.io `mod-alloc` 1.1.0 (Apache-2.0, Copyright James
   Gober; `LICENSE` kept unchanged), repository
@@ -119,6 +119,18 @@
   framework allocation and its 118 MiB raised every enclosing window's
   live heap peak (rmp #306 FINDING 2736). No change to the allocation
   path.
+* **Patch 8** (`src/lib.rs`: `ThreadState::main_count` and `main_bytes`,
+  `note_thread`, `thread_counted`, and one thread-local update after each
+  main-counted `alloc`, `alloc_zeroed` and `realloc`; rmp #333): each
+  thread counts its own main-counted allocation events and bytes. std's
+  start-up of a thread allocates before the thread runs any code of
+  lpg-bench (`thread_info::set_current_info`, a `BTreeMap` node of 568 B
+  when the process-wide map of thread stacks splits); a framework thread
+  reads its count at its first instruction, which is exactly that
+  start-up's allocations when they were counted as the measured code's,
+  and lpg-bench discloses them beside the windows that hold them. Cost:
+  one thread-local update per main-counted event (a `const`
+  thread-local, no allocation, no destructor).
 * **Why vendored:** lpg-bench forbids `unsafe`, so it cannot define its own
   `GlobalAlloc`; no later release of `mod-alloc` exists (crates.io index,
   2026-12-14). Wired through `[patch.crates-io]` in lpg-bench's

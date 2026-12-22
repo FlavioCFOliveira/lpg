@@ -84,13 +84,14 @@ opt-level = 3
 [profile.lab.package.mod-alloc]
 opt-level = 3
 
-# mod-alloc 1.1.0 with seven patches (`vendor/mod-alloc/VENDORED.md`): the
+# mod-alloc 1.1.0 with eight patches (`vendor/mod-alloc/VENDORED.md`): the
 # probe allocation survives optimisation, counting can be turned off
 # (`alloc.count=false`, and the calibration of the counting overhead), live
 # bytes are counted per thread stripe (rmp #217), framework allocations are
 # set aside (rmp #246), and a window reports the stripes that counted in it,
 # with 4 KiB publish batches (rmp #277), every thread can count aside
-# (rmp #291), and a block outside every counter marks heap-profiled
-# windows (rmp #309).
+# (rmp #291), a block outside every counter marks heap-profiled
+# windows (rmp #309), and each thread counts its own main-counted
+# allocations (rmp #333).
 [patch.crates-io]
 mod-alloc = { path = "vendor/mod-alloc" }

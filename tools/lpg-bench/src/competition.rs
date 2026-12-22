@@ -2080,11 +2080,24 @@ impl ProfileReport {
                     t["framework_allocations"].as_u64().unwrap_or(0),
                     t["framework_bytes"].as_u64().unwrap_or(0),
                 );
+                // rmp #332: the allocations outside Rust's global
+                // allocator, as `run --profile heap` prints them (rmp
+                // #328); a profile from before rmp #328 has none.
+                let outside = match (
+                    t["outside_allocations"].as_u64(),
+                    t["outside_bytes"].as_u64(),
+                ) {
+                    (Some(on), Some(ob)) => {
+                        format!("{on} allocations, {ob} B")
+                    }
+                    _ => "n/a (the profile's hotspots.json holds no outside totals)".to_owned(),
+                };
                 let by_bytes = pairs(&t["by_bytes"]);
                 let by_count = pairs(&t["by_count"]);
                 TaskProfile {
                     total: format!(
-                        "{n} allocations, {b} B (framework's, apart: {fn_} allocations, {fb} B)"
+                        "{n} allocations, {b} B (framework's, apart: {fn_} allocations, {fb} B; \
+                         outside Rust's global allocator (libc's own), apart: {outside})"
                     ),
                     lists: vec![
                         (
@@ -2103,7 +2116,10 @@ impl ProfileReport {
                         ),
                     ],
                     json: json!({ "allocations": n, "bytes": b, "framework_allocations": fn_,
-                        "framework_bytes": fb, "by_bytes": by_bytes, "by_count": by_count,
+                        "framework_bytes": fb,
+                        "outside_allocations": t["outside_allocations"].as_u64(),
+                        "outside_bytes": t["outside_bytes"].as_u64(),
+                        "by_bytes": by_bytes, "by_count": by_count,
                         "inline_frames": self.inline_note }),
                 }
             } else {

@@ -33,6 +33,25 @@
 //!   wait` at its first instruction ([`procfs::run_delay_ns`]), so the
 //!   wait between its creation and its first run is in.
 //!
+//! **The edges' gaps** (rmp #331). The other threads' CPU clocks are read
+//! outside the window: at the start before the section clock, `getrusage`
+//! and the allocator window, at the end after them, so a thread's clock
+//! advance between its two reads includes what it ran in those gaps. Each
+//! read records `CLOCK_MONOTONIC` next to it (before it at the start,
+//! after it at the end), and the threads known at the start are read at
+//! the end before the directory is listed again, so that each gap holds
+//! only the probes between the window's clock and the read. The summed
+//! gaps of the threads counted are stated ([`OffCpu::edge_ns`]): what a
+//! counted thread ran in them is at most that. **Limit:** a thread whose
+//! clock advanced only in the gaps is counted for the whole window. The
+//! clock reads cannot tell such a thread from one that ran inside: in
+//! `micro-small.alg` the CPU clock of `lpg-gc` advanced by more than its
+//! gaps in windows where `perf --switch-events` shows it on CPU only
+//! after the window's end, and in `quick.alg` windows by less than its
+//! gaps where perf shows it on CPU inside (rmp #331 FINDING); making the
+//! figure unavailable when the advance fits the gaps, or leaving such a
+//! thread out, each disagreed with perf on one of the two inputs.
+//!
 //! The framework threads' waits for one another are subtracted by the
 //! caller (rmp #285, [`super::FrameworkWork::waits_ns`]). A window shared
 //! with concurrent runs is not read: other runs' threads and waits are in
@@ -244,11 +263,23 @@ impl Drop for Life {
     }
 }
 
+/// One thread's CPU clock read at a window edge (rmp #331).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Clock {
+    tid: i32,
+    /// Its CPU clock, ns.
+    cpu: u64,
+    /// `CLOCK_MONOTONIC` next to the read, ns: before it at a window's
+    /// start, after it at a window's end, so that the gap to the window's
+    /// clock holds the read.
+    mono: u64,
+}
+
 /// The readings of one window edge.
 #[derive(Debug, Clone, Default)]
 pub struct Edge {
-    /// The threads that are not the framework's and their CPU clocks, ns.
-    others: Vec<(i32, u64)>,
+    /// The threads that are not the framework's and their CPU clocks.
+    others: Vec<Clock>,
     /// This thread's `CLOCK_MONOTONIC` and CPU clock, ns.
     own_mono: u64,
     own_cpu: u64,
@@ -289,6 +320,14 @@ pub struct OffCpu {
     pub unseen: u64,
     /// See [`OffCpu::unseen`].
     pub unseen_ns: u64,
+    /// The summed gaps between the window's clocks and the CPU-clock
+    /// reads of the other threads counted (both edges for a thread
+    /// listed at both, the end edge for one counted from its creation),
+    /// ns (rmp #331, #334): the CPU those threads ran outside the window
+    /// but inside their reads, which their off-CPU time leaves out and
+    /// the window's CPU (`getrusage`, read nearer to the window) partly
+    /// holds, is at most this.
+    pub edge_ns: u64,
 }
 
 impl OffCpu {
@@ -303,6 +342,7 @@ impl OffCpu {
         self.span_ns += o.span_ns;
         self.unseen += o.unseen;
         self.unseen_ns += o.unseen_ns;
+        self.edge_ns += o.edge_ns;
     }
 
     /// The off-CPU time of every thread, ns, before the framework's waits
@@ -313,10 +353,9 @@ impl OffCpu {
     }
 }
 
-/// The threads of this process that are not the framework's, and their
-/// CPU clocks (a thread that ended between the listing and its read is
-/// left out); prunes the retired threads no longer listed.
-fn others() -> Result<Vec<(i32, u64)>, String> {
+/// The threads of this process that are not the framework's; prunes the
+/// retired threads no longer listed.
+fn others() -> Result<Vec<i32>, String> {
     let own = gettid();
     let mut r = registry();
     if r.dir.is_none() {
@@ -365,21 +404,34 @@ fn others() -> Result<Vec<(i32, u64)>, String> {
         {
             continue;
         }
-        if let Some(c) = thread_cpu_ns_of(tid) {
-            out.push((tid, c));
-        }
+        out.push(tid);
     }
     Ok(out)
 }
 
-/// The readings at a window's start: the other threads first, this
-/// thread's clocks last, next to the window.
+/// Reads the CPU clock of each thread of `tids` into `out`, with
+/// `CLOCK_MONOTONIC` before the read (`before`, a window's start) or after
+/// it (a window's end); a thread that ended before its read is left out.
+fn read_clocks(tids: impl Iterator<Item = i32>, before: bool, out: &mut Vec<Clock>) {
+    for tid in tids {
+        let m0 = if before { mono_ns() } else { 0 };
+        if let Some(cpu) = thread_cpu_ns_of(tid) {
+            let mono = if before { m0 } else { mono_ns() };
+            out.push(Clock { tid, cpu, mono });
+        }
+    }
+}
+
+/// The readings at a window's start: the other threads listed, then their
+/// CPU clocks, then this thread's clocks, next to the window.
 ///
 /// # Errors
 ///
 /// `/proc/self/task` is unreadable.
 pub fn read_start() -> Measure<Edge> {
-    let others = others()?;
+    let tids = others()?;
+    let mut others = Vec::with_capacity(tids.len());
+    read_clocks(tids.into_iter(), true, &mut others);
     let ended_off_ns = ENDED_OFF_NS.load(Ordering::Relaxed);
     let ended_span_ns = ENDED_SPAN_NS.load(Ordering::Relaxed);
     let ended = ENDED.load(Ordering::Relaxed);
@@ -397,20 +449,32 @@ pub fn read_start() -> Measure<Edge> {
     })
 }
 
-/// The readings at a window's end: this thread's clocks first, next to
-/// the window, then the other threads.
+/// The readings at a window's end, `start` those at its start: this
+/// thread's clocks first, next to the window, then the CPU clocks of the
+/// threads listed at the start, before any listing (rmp #331), then the
+/// threads listed now that were not, and their clocks.
 ///
 /// # Errors
 ///
 /// `/proc/self/task` is unreadable.
-pub fn read_end() -> Measure<Edge> {
+pub fn read_end(start: &Edge) -> Measure<Edge> {
     let own_cpu = thread_cpu_ns();
     let own_mono = mono_ns();
     let ended_off_ns = ENDED_OFF_NS.load(Ordering::Relaxed);
     let ended_span_ns = ENDED_SPAN_NS.load(Ordering::Relaxed);
     let ended = ENDED.load(Ordering::Relaxed);
     let unread = UNREAD.load(Ordering::Relaxed);
-    let others = others()?;
+    let mut clocks = Vec::with_capacity(start.others.len() + 4);
+    read_clocks(start.others.iter().map(|c| c.tid), false, &mut clocks);
+    let listed = others()?;
+    read_clocks(
+        listed
+            .into_iter()
+            .filter(|t| !start.others.iter().any(|c| c.tid == *t)),
+        false,
+        &mut clocks,
+    );
+    let others = clocks;
     Ok(Edge {
         others,
         own_mono,
@@ -474,14 +538,17 @@ pub fn delta(
         span_ns: own_span + end.ended_span_ns.wrapping_sub(start.ended_span_ns),
         ..OffCpu::default()
     };
-    for &(tid, c0) in &start.others {
-        match end.others.iter().find(|(t, _)| *t == tid) {
-            Some(&(_, c1)) => {
-                let ran = c1.saturating_sub(c0);
+    for c0 in &start.others {
+        let tid = c0.tid;
+        match end.others.iter().find(|c| c.tid == tid) {
+            Some(c1) => {
+                let ran = c1.cpu.saturating_sub(c0.cpu);
                 if ran > 0 {
+                    let gaps = t0.saturating_sub(c0.mono) + c1.mono.saturating_sub(t1);
                     out.others += 1;
                     out.others_ns += elapsed_ns.saturating_sub(ran);
                     out.span_ns += elapsed_ns;
+                    out.edge_ns += gaps;
                 }
             }
             None => {
@@ -492,8 +559,9 @@ pub fn delta(
             }
         }
     }
-    for &(tid, c1) in &end.others {
-        if start.others.iter().any(|(s, _)| *s == tid) {
+    for c in &end.others {
+        let (tid, c1) = (c.tid, c.cpu);
+        if start.others.iter().any(|s| s.tid == tid) {
             continue;
         }
         let Some(b) = born(tid) else {
@@ -508,6 +576,7 @@ pub fn delta(
         let span = t1.saturating_sub(b.max(t0));
         out.others_ns += span.saturating_sub(c1);
         out.span_ns += span;
+        out.edge_ns += c.mono.saturating_sub(t1);
     }
     Ok(out)
 }
@@ -516,9 +585,13 @@ pub fn delta(
 mod tests {
     use super::*;
 
-    fn edge(others: &[(i32, u64)], mono: u64, cpu: u64, ended: (u64, u64)) -> Edge {
+    /// An edge whose other threads' clocks are read at `at`.
+    fn edge_at(others: &[(i32, u64)], mono: u64, cpu: u64, ended: (u64, u64), at: u64) -> Edge {
         Edge {
-            others: others.to_vec(),
+            others: others
+                .iter()
+                .map(|&(tid, cpu)| Clock { tid, cpu, mono: at })
+                .collect(),
             own_mono: mono,
             own_cpu: cpu,
             ended_off_ns: ended.0,
@@ -526,6 +599,18 @@ mod tests {
             ended: ended.1,
             unread: 0,
         }
+    }
+
+    /// An edge read at the window's clock (no gap): the start edge of the
+    /// window 5 000..6 000 when `mono` is below 2 000, else its end edge.
+    fn edge(others: &[(i32, u64)], mono: u64, cpu: u64, ended: (u64, u64)) -> Edge {
+        edge_at(
+            others,
+            mono,
+            cpu,
+            ended,
+            if mono < 2_000 { 5_000 } else { 6_000 },
+        )
     }
 
     /// The rule on fixed readings: the own thread's span less its CPU; an
@@ -551,6 +636,7 @@ mod tests {
                 span_ns: 1_100 + 2 * 1_000 + 1_800,
                 unseen: 0,
                 unseen_ns: 0,
+                edge_ns: 0,
             }
         );
         assert_eq!(d.total_ns(), 800 + 700 + 900);
@@ -579,6 +665,38 @@ mod tests {
         );
     }
 
+    /// rmp #331: each counted thread's gaps between its reads and the
+    /// window's clocks are summed (both edges for a thread listed at both,
+    /// the end edge for one counted from its creation); a thread whose
+    /// advance fits in them is still counted (module documentation, The
+    /// edges' gaps, Limit).
+    #[test]
+    fn edge_gaps_are_summed() {
+        let n = |_| "lpg-gc".to_owned();
+        let none = |_| None;
+        // Read 4 µs before t0 and 12 µs after t1: 16 µs of gaps.
+        let a = edge_at(&[(10, 1_000)], 1_000, 0, (0, 0), 1_000_000 - 4_000);
+        let ran_10 = edge_at(&[(10, 11_000)], 2_100, 0, (0, 0), 7_000_000 + 12_000);
+        let d = delta(&a, &ran_10, (1_000_000, 7_000_000), n, none).unwrap();
+        assert_eq!(
+            (d.others, d.others_ns, d.edge_ns),
+            (1, 6_000_000 - 10_000, 16_000)
+        );
+        // A thread born inside: its end gap.
+        let born = edge_at(
+            &[(10, 1_000), (11, 500)],
+            2_100,
+            0,
+            (0, 0),
+            7_000_000 + 3_000,
+        );
+        let d = delta(&a, &born, (1_000_000, 7_000_000), n, |t| {
+            (t == 11).then_some(6_000_000)
+        })
+        .unwrap();
+        assert_eq!((d.others, d.born, d.edge_ns), (1, 1, 3_000));
+    }
+
     /// A thread that sleeps 20 ms in a window is counted as off CPU for
     /// about that long; one that did not run is not counted; a reporting
     /// thread's off-CPU time is read by the window it ends in.
@@ -603,7 +721,7 @@ mod tests {
             });
         });
         let t1 = mono_ns();
-        let z = read_end().unwrap();
+        let z = read_end(&a).unwrap();
         let d = delta(&a, &z, (t0, t1), procfs_name, |_| None).unwrap();
         stop.store(true, Ordering::Relaxed);
         idle.join().unwrap();

@@ -637,7 +637,7 @@ impl Probes {
         let mut off_cpu = match s.off_cpu {
             None => Err("not read".to_owned()),
             Some(Err(e)) => Err(e),
-            Some(Ok(a)) => offcpu::read_end().and_then(|z| {
+            Some(Ok(a)) => offcpu::read_end(&a).and_then(|z| {
                 offcpu::delta(&a, &z, (s.t0, t1), procfs::thread_name, |tid| {
                     let c = offcpu::creation(tid);
                     if c.is_some() {

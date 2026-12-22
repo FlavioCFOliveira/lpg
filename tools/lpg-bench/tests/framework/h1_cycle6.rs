@@ -516,7 +516,8 @@ fn spin_cpu(ns: u64) {
 /// rmp #308: a thread the framework did not start (as lpg's tokio worker
 /// and background threads) that runs in a window is counted: one that
 /// spins through a task's 20 ms sleep makes the window hold two threads,
-/// so CPU + OFF is twice the elapsed time (within 2 %), whatever the load;
+/// so CPU + OFF is the two threads' time over it, to within the edges'
+/// gaps (rmp #334), whatever the load;
 /// the sleeping thread's 20 ms are off CPU. The rule on fixed figures. A
 /// thread that is not the framework's and starts and ends inside a window
 /// is seen by neither edge: the thread-creation probe (`probe.spawns`)
@@ -545,13 +546,28 @@ fn threads_the_framework_did_not_start_are_counted() {
     assert!(o.own_ns >= 19_000_000, "{o:?}");
     let cpu = s.resources.cpu.as_ref().unwrap();
     let off = lpg_bench::attrib::run_off_ns(&s.resources).unwrap();
-    #[allow(clippy::cast_precision_loss)]
-    let lives = (cpu.user_us + cpu.sys_us) as f64 * 1e3 + off as f64;
-    #[allow(clippy::cast_precision_loss)]
-    let two = 2.0 * s.elapsed_ns as f64;
+    // CPU + OFF is the two threads' time: the own thread's span between
+    // its clock reads (the window and the probes around it, longer when
+    // the thread is preempted there) and the window for the spinner
+    // (`span_ns`, at least twice the window), less the CPU the spinner ran
+    // in the gaps between its clock reads and the window's clocks, which
+    // its off-CPU time leaves out and getrusage does not hold: at most
+    // those gaps' wall time (`edge_ns`, rmp #334: 2.9 ms when the window's
+    // thread was preempted after the end clock under 16 concurrent
+    // processes, where the former check, twice the elapsed time within 2 %,
+    // failed 3 of 640 runs; rmp #330 FINDING 2916). The former 2 % of the
+    // two threads' time is kept for the rest (measured: 0 to 43 µs).
+    let lives = (cpu.user_us + cpu.sys_us) * 1_000 + off;
+    #[allow(clippy::cast_possible_wrap)]
+    let (span, edge, slack) = (
+        o.span_ns as i64,
+        o.edge_ns as i64,
+        (s.elapsed_ns / 25) as i64,
+    );
+    assert!(o.span_ns >= 2 * s.elapsed_ns, "{o:?}");
     assert!(
-        (lives - two).abs() <= 0.02 * two,
-        "CPU + OFF {lives} ns against {two} ns"
+        lives <= span + slack && lives >= span - slack - edge,
+        "CPU + OFF {lives} ns against {span} ns: {o:?}"
     );
     // Threads started and ended inside the task, with the creation probe.
     let log = Arc::new(Log::default());
@@ -581,15 +597,29 @@ fn threads_the_framework_did_not_start_are_counted() {
             // creation (the probe's time); the others are timed from the
             // kernel's FORK and EXIT records (rmp #323), so CPU + OFF is
             // the seen threads' time plus the unseen threads' lifetimes,
-            // exactly (CPU in µs).
+            // to within the CPU in µs (1 µs) and, below, the CPU that
+            // threads counted from a clock read ran after the window's
+            // CPU reading and before their read: their off-CPU time
+            // leaves it out and getrusage does not hold it. A thread
+            // runs at most the wall time of that gap, so it is at most
+            // the edges' gaps (`edge_ns`, rmp #334: an exiting scoped
+            // thread missed by 3-38 µs under 16 concurrent processes,
+            // rmp #330 FINDING 2916). A wrong span or lifetime (2 ms a
+            // thread) exceeds that bound.
             let o = f.resources.off_cpu.as_ref().unwrap();
             assert_eq!(o.born + o.unseen, 2, "{o:?}");
+            assert!(o.edge_ns < 1_000_000, "{o:?}");
             let off = lpg_bench::attrib::run_off_ns(&f.resources).unwrap();
             let cpu = f.resources.cpu.as_ref().unwrap();
             let lives = (cpu.user_us + cpu.sys_us) * 1_000 + off;
             #[allow(clippy::cast_possible_wrap)]
             let want = (o.span_ns + o.unseen_ns) as i64;
-            assert!((lives - want).abs() < 1_000, "{lives} vs {want}: {o:?}");
+            #[allow(clippy::cast_possible_wrap)]
+            let edge = o.edge_ns as i64;
+            assert!(
+                lives < want + 1_000 && lives > want - 1_000 - edge,
+                "{lives} vs {want}: {o:?}"
+            );
             // Each unseen thread spun 2 ms: its lifetime holds it.
             assert!(o.unseen_ns >= o.unseen * 2_000_000, "{o:?}");
             let (t, j, _) = lpg_bench::attrib::section(b.run_data());

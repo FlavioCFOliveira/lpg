@@ -265,6 +265,10 @@ struct ThreadState {
     probe_hit: Cell<*const ModAlloc>,
     // lpg-bench patch 4: this thread's allocation events count aside.
     aside: Cell<bool>,
+    // lpg-bench patch 8: this thread's allocation events and bytes
+    // counted in the main counters.
+    main_count: Cell<u64>,
+    main_bytes: Cell<u64>,
 }
 
 thread_local! {
@@ -275,8 +279,33 @@ thread_local! {
             probing: Cell::new(false),
             probe_hit: Cell::new(ptr::null()),
             aside: Cell::new(false),
+            main_count: Cell::new(0),
+            main_bytes: Cell::new(0),
         }
     };
+}
+
+/// The allocation events and bytes the calling thread has counted in the
+/// main counters since it started (lpg-bench patch 8, not in mod-alloc
+/// 1.1.0): a `realloc` counts one event and its growth, as in
+/// [`AllocStats`]; events counted aside are not in it. Read at a thread's
+/// first instruction, it is what the thread's start-up allocated in the
+/// main counters before any code of the caller ran.
+pub fn thread_counted() -> (u64, u64) {
+    STATE
+        .try_with(|s| (s.main_count.get(), s.main_bytes.get()))
+        .unwrap_or((0, 0))
+}
+
+// lpg-bench patch 8: adds a main-counted event of `bytes` to the calling
+// thread's own counts. Never allocates (a `const` thread-local without
+// `Drop`).
+#[inline(always)]
+fn note_thread(bytes: u64) {
+    let _ = STATE.try_with(|s| {
+        s.main_count.set(s.main_count.get().wrapping_add(1));
+        s.main_bytes.set(s.main_bytes.get().wrapping_add(bytes));
+    });
 }
 
 // RAII guard for the reentrancy flag. `enter` returns `None` if the
@@ -1102,6 +1131,9 @@ unsafe impl GlobalAlloc for ModAlloc {
             if let Some(g) = ReentryGuard::enter(self) {
                 let size = layout.size() as u64;
                 self.record_alloc_as(g.stripe, size, g.aside);
+                if !g.aside {
+                    note_thread(size);
+                }
                 #[cfg(feature = "backtraces")]
                 if self.records_sites() {
                     backtrace::record_event(size);
@@ -1121,6 +1153,9 @@ unsafe impl GlobalAlloc for ModAlloc {
             if let Some(g) = ReentryGuard::enter(self) {
                 let size = layout.size() as u64;
                 self.record_alloc_as(g.stripe, size, g.aside);
+                if !g.aside {
+                    note_thread(size);
+                }
                 #[cfg(feature = "backtraces")]
                 if self.records_sites() {
                     backtrace::record_event(size);
@@ -1155,6 +1190,9 @@ unsafe impl GlobalAlloc for ModAlloc {
         if !new_ptr.is_null() && COUNTING.load(Ordering::Relaxed) {
             if let Some(g) = ReentryGuard::enter(self) {
                 self.record_realloc_as(g.stripe, layout.size() as u64, new_size as u64, g.aside);
+                if !g.aside {
+                    note_thread((new_size as u64).saturating_sub(layout.size() as u64));
+                }
                 // Per dhat semantics: realloc records as one event
                 // attributed to `new_size` (including shrinks).
                 #[cfg(feature = "backtraces")]
