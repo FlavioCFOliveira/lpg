@@ -21,7 +21,7 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 use super::database::{DbInner, Kept, TxShared};
-use super::session::{Busy, Opened, Owned, SessionInner, open_request, stoppable};
+use super::session::{Busy, Opened, Owned, SessionInner, fails_by_stop, open_request, stoppable};
 use super::threads::{self, Lane, Reply};
 use crate::error::Error;
 use crate::gqlstatus::{GqlStatus, codes};
@@ -102,8 +102,21 @@ pub struct Summary {
     /// Its completion condition: 00000 for a result with rows, 02000 for a
     /// result without rows, 00001 for a statement with no result columns.
     pub gqlstatus: GqlStatus,
-    /// The profiled plan (PROFILE only).
+    /// The profiled plan (PROFILE only); `None` for the `ROLLBACK` of a
+    /// stopped transaction, which runs no plan.
     pub profile: Option<Description>,
+}
+
+impl Summary {
+    /// That of the `ROLLBACK` of a stopped transaction.
+    fn of_rollback() -> Summary {
+        Summary {
+            counters: Counters::default(),
+            statement_type: StatementType::Read,
+            gqlstatus: codes::C00001,
+            profile: None,
+        }
+    }
 }
 
 /// What a statement has produced so far.
@@ -152,6 +165,8 @@ pub struct ResultStream {
     columns: Vec<String>,
     buffer: VecDeque<Vec<Value>>,
     close: bool,
+    /// [`Opened::only_rolls_back`].
+    only_rolls_back: bool,
     done: bool,
     summary: Option<Summary>,
     progress: Progress,
@@ -347,7 +362,11 @@ impl ResultStream {
             Ok(o)
         });
         let opened = stoppable(&s.db, &status, work).await.and_then(|r| r);
-        let Opened { owned, close } = match opened {
+        let Opened {
+            owned,
+            close,
+            only_rolls_back,
+        } = match opened {
             Ok(o) => o,
             Err(e) => {
                 record_failure(s, &span, &e);
@@ -356,12 +375,14 @@ impl ResultStream {
         };
         span.record("transaction_id", owned.tx.id);
         span.record("tx_metadata", tracing::field::debug(&*owned.tx.metadata));
-        let cursor = owned.cursor.as_ref().expect("a cursor not yet pulled");
-        let columns = cursor.columns().iter().map(|c| (*c).to_string()).collect();
-        let silent = cursor.columns().is_empty();
+        let has_ended = owned.cursor.is_none();
+        let columns: Vec<String> = owned.cursor.as_ref().map_or_else(Vec::new, |c| {
+            c.columns().iter().map(|c| (*c).to_string()).collect()
+        });
+        let silent = columns.is_empty();
         let progress = Progress {
             #[cfg(test)]
-            scan_rows: cursor.scan_rows(),
+            scan_rows: owned.cursor.as_ref().map_or(0, |c| c.scan_rows()),
             ..Progress::default()
         };
         let mut stream = ResultStream {
@@ -372,13 +393,17 @@ impl ResultStream {
             columns,
             buffer: VecDeque::new(),
             close,
+            only_rolls_back,
             done: false,
             summary: None,
             progress,
             span,
             started,
         };
-        if silent {
+        if has_ended {
+            stream.owned.busy = None;
+            stream.succeeded(Summary::of_rollback());
+        } else if silent {
             stream.next().await?;
         }
         Ok(stream)
@@ -467,9 +492,7 @@ impl ResultStream {
                     self.buffer.extend(b.rows().map(<[Value]>::to_vec));
                 }
                 Ok(Step::Done(summary)) => {
-                    self.ended();
-                    self.summary = Some(*summary);
-                    self.record_success();
+                    self.succeeded(*summary);
                     return Ok(None);
                 }
                 Err(e) => {
@@ -490,9 +513,16 @@ impl ResultStream {
     /// its transaction is aborted.
     fn start_pull(&self, mut cursor: Kept, busy: Busy) -> Result<Reply<Pulled>, Error> {
         let (t, end, close) = (self.owned.tx.clone(), self.owned.end, self.close);
+        let only_rolls_back = self.only_rolls_back;
         let mut p = self.progress;
         let started = threads::start(self.lane, move || {
-            let r = step(&busy.session, &t, &mut cursor, end, close, &mut p);
+            let r = match step(&busy.session, &t, &mut cursor, end, close, &mut p) {
+                // It has ended its transaction, as it was asked to.
+                Err(e) if only_rolls_back && fails_by_stop(&t, &e) => {
+                    Ok(Step::Done(Box::new(Summary::of_rollback())))
+                }
+                r => r,
+            };
             // The caller may be gone: a cursor that is of no more use is
             // dropped before the session is free.
             let more = matches!(r, Ok(Step::Rows(_))) && t.status.reason().is_none();
@@ -512,6 +542,13 @@ impl ResultStream {
     fn ended(&mut self) {
         self.done = true;
         self.owned.end = End::Keep;
+    }
+
+    /// The statement has succeeded with `summary`.
+    fn succeeded(&mut self, summary: Summary) {
+        self.ended();
+        self.summary = Some(summary);
+        self.record_success();
     }
 
     /// Ends the stream, whose statement did not end by itself, with `e`;

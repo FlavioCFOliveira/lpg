@@ -22,6 +22,7 @@ use crate::query::ast::{EndTransaction, ProgramActivity};
 use crate::query::binder::SessionCtx;
 use crate::query::bound::SessionCmd;
 use crate::query::exec::{self, Cursor};
+use crate::query::lexer::{comment_features, only_ends_transaction};
 use crate::query::plan::Description;
 use crate::query::span::Spanned;
 use crate::storage::engine::Engine;
@@ -547,9 +548,12 @@ fn session_closed() -> Error {
 
 /// A statement opened in its transaction, authorised and not yet pulled.
 pub(crate) struct Opened {
-    /// With its cursor.
+    /// With its cursor; without one when the request has ended: it is the
+    /// `ROLLBACK` of a stopped transaction.
     pub(crate) owned: Owned,
     pub(crate) close: bool,
+    /// The request is nothing but a `ROLLBACK` ([`only_rolls_back`]).
+    pub(crate) only_rolls_back: bool,
 }
 
 /// What a request does to the session's transaction.
@@ -559,6 +563,21 @@ fn end_of(e: Option<EndTransaction>) -> End {
         Some(EndTransaction::Rollback) => End::Rollback,
         None => End::Keep,
     }
+}
+
+/// Whether the request `text`, which ends its transaction as `end`, is
+/// nothing but a `ROLLBACK` that lpg supports. A stop of its transaction,
+/// before it or while it runs, does not make it fail ([`fails_by_stop`]), as
+/// it does not make [`Transaction::rollback`] fail (rmp #434, FR-GQL-005).
+fn only_rolls_back(text: &str, end: End) -> bool {
+    end == End::Rollback && only_ends_transaction(text) && comment_features(text).is_empty()
+}
+
+/// Whether `e`, the error of a request in `t`, only tells that `t` was
+/// stopped: 25N14, or 25N05 when the stop had aborted `t` already. Another
+/// error, such as that of an unusable database, is the request's own.
+pub(crate) fn fails_by_stop(t: &TxShared, e: &Error) -> bool {
+    t.status.reason().is_some() && matches!(e.code(), "25N14" | "25N05")
 }
 
 /// Parses, chooses the transaction for, binds, plans and authorises the
@@ -650,7 +669,8 @@ pub(crate) fn open_request(
         busy: None,
     };
     let ctx = s.ctx(&s.state());
-    let cursor = open_in(
+    let only_rolls_back = only_rolls_back(text, end);
+    let cursor = match open_in(
         s,
         &owned.tx,
         text,
@@ -658,10 +678,25 @@ pub(crate) fn open_request(
         profiling,
         &ctx,
         end == End::Auto,
-    )?;
+    ) {
+        Ok(c) => c,
+        Err(e) if only_rolls_back && fails_by_stop(&owned.tx, &e) => {
+            owned.let_go();
+            return Ok(Opened {
+                owned,
+                close: false,
+                only_rolls_back,
+            });
+        }
+        Err(e) => return Err(e),
+    };
     let close = cursor.control().close;
     owned.cursor = Some(Kept::new(cursor, &s.db.txs));
-    Ok(Opened { owned, close })
+    Ok(Opened {
+        owned,
+        close,
+        only_rolls_back,
+    })
 }
 
 fn open_in(
@@ -1104,8 +1139,9 @@ impl Session {
     /// an index or constraint creation. The request fails with 25N14 at its
     /// next check, a wait for a lock or for the authoriser ends at once, and
     /// its transaction is aborted. With no request running, cancels the
-    /// active transaction. Returns whether anything was stopped; a commit
-    /// under way is not.
+    /// active transaction. A request that is nothing but `ROLLBACK` succeeds
+    /// all the same, during the cancel or after it. Returns whether anything
+    /// was stopped; a commit under way is not.
     pub fn cancel(&self) -> bool {
         let status = {
             let st = self.inner.state();
