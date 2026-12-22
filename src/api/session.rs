@@ -549,7 +549,7 @@ fn session_closed() -> Error {
 /// A statement opened in its transaction, authorised and not yet pulled.
 pub(crate) struct Opened {
     /// With its cursor; without one when the request has ended: it is the
-    /// `ROLLBACK` of a stopped transaction.
+    /// `ROLLBACK` of an aborted transaction.
     pub(crate) owned: Owned,
     pub(crate) close: bool,
     /// The request is nothing but a `ROLLBACK` ([`only_rolls_back`]).
@@ -566,18 +566,21 @@ fn end_of(e: Option<EndTransaction>) -> End {
 }
 
 /// Whether the request `text`, which ends its transaction as `end`, is
-/// nothing but a `ROLLBACK` that lpg supports. A stop of its transaction,
-/// before it or while it runs, does not make it fail ([`fails_by_stop`]), as
-/// it does not make [`Transaction::rollback`] fail (rmp #434, FR-GQL-005).
+/// nothing but a `ROLLBACK` that lpg supports. That its transaction was
+/// stopped, before it or while it runs, or aborted by an earlier failure does
+/// not make it fail ([`fails_as_aborted`]), as it does not make
+/// [`Transaction::rollback`] fail (rmp #434, FR-GQL-005).
 fn only_rolls_back(text: &str, end: End) -> bool {
     end == End::Rollback && only_ends_transaction(text) && comment_features(text).is_empty()
 }
 
-/// Whether `e`, the error of a request in `t`, only tells that `t` was
-/// stopped: 25N14, or 25N05 when the stop had aborted `t` already. Another
-/// error, such as that of an unusable database, is the request's own.
-pub(crate) fn fails_by_stop(t: &TxShared, e: &Error) -> bool {
-    t.status.reason().is_some() && matches!(e.code(), "25N14" | "25N05")
+/// Whether `e`, the error of a request in its active transaction `t`, only
+/// tells that `t` is aborted, by a stop (25N14) or by an earlier failure
+/// (25N05). A transaction whose commit has begun also gives 25N05 once it has
+/// ended, and may be stored. Another error, such as that of an unusable
+/// database, is the request's own.
+pub(crate) fn fails_as_aborted(t: &TxShared, e: &Error) -> bool {
+    matches!(e.code(), "25N14" | "25N05") && !t.status.commit_begun()
 }
 
 /// Parses, chooses the transaction for, binds, plans and authorises the
@@ -680,7 +683,7 @@ pub(crate) fn open_request(
         end == End::Auto,
     ) {
         Ok(c) => c,
-        Err(e) if only_rolls_back && fails_by_stop(&owned.tx, &e) => {
+        Err(e) if only_rolls_back && fails_as_aborted(&owned.tx, &e) => {
             owned.let_go();
             return Ok(Opened {
                 owned,

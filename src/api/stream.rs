@@ -21,7 +21,9 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 use super::database::{DbInner, Kept, TxShared};
-use super::session::{Busy, Opened, Owned, SessionInner, fails_by_stop, open_request, stoppable};
+use super::session::{
+    Busy, Opened, Owned, SessionInner, fails_as_aborted, open_request, stoppable,
+};
 use super::threads::{self, Lane, Reply};
 use crate::error::Error;
 use crate::gqlstatus::{GqlStatus, codes};
@@ -103,12 +105,12 @@ pub struct Summary {
     /// result without rows, 00001 for a statement with no result columns.
     pub gqlstatus: GqlStatus,
     /// The profiled plan (PROFILE only); `None` for the `ROLLBACK` of a
-    /// stopped transaction, which runs no plan.
+    /// stopped or failed transaction, which runs no plan.
     pub profile: Option<Description>,
 }
 
 impl Summary {
-    /// That of the `ROLLBACK` of a stopped transaction.
+    /// That of the `ROLLBACK` of an aborted transaction.
     fn of_rollback() -> Summary {
         Summary {
             counters: Counters::default(),
@@ -518,7 +520,7 @@ impl ResultStream {
         let started = threads::start(self.lane, move || {
             let r = match step(&busy.session, &t, &mut cursor, end, close, &mut p) {
                 // It has ended its transaction, as it was asked to.
-                Err(e) if only_rolls_back && fails_by_stop(&t, &e) => {
+                Err(e) if only_rolls_back && fails_as_aborted(&t, &e) => {
                     Ok(Step::Done(Box::new(Summary::of_rollback())))
                 }
                 r => r,

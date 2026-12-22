@@ -220,6 +220,12 @@ impl Status {
         }
     }
 
+    /// Whether a commit has begun and no [`Status::resume`] came after it.
+    pub(crate) fn commit_begun(&self) -> bool {
+        let now = self.state.load(Ordering::Acquire);
+        now == COMMITTING || now > PENDING
+    }
+
     /// Lets stops take effect again after a commit that was not the
     /// operation's last: one that came during the commit takes effect now,
     /// and the operation sees it at its next check. The operation itself
