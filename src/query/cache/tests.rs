@@ -418,3 +418,104 @@ fn a_poisoned_cache_starts_empty_again() {
     assert_eq!(counts(&sink).1, misses + 1, "compiled again");
     assert_eq!(plans.len(), 1);
 }
+
+/// A list of the integers below `n`, as parameter `p`.
+fn ints(n: i64) -> Params {
+    param("p", Value::List((0..n).map(Value::Int).collect()))
+}
+
+/// The owners of the list in parameter `p`.
+fn owners(p: &Params) -> usize {
+    let Value::List(l) = &p["p"] else {
+        panic!("a list")
+    };
+    Arc::strong_count(l)
+}
+
+/// The bytes the entries of `e` reserved, by the cache's own count.
+fn kept(e: &Engine) -> u64 {
+    e.core().plans.lru().bytes
+}
+
+/// rmp #415 (FR-LIM-003): a parameter value the planner read is charged
+/// with the entry that keeps it. One past the cache's share is not kept,
+/// and evicts nothing; evicting and replacing an entry release exactly what
+/// it reserved, also when two entries share a value.
+#[test]
+fn the_parameter_values_of_an_entry_are_charged() {
+    let (_d, e, sink) = db();
+    // The planner reads the list for its number of elements.
+    let q = "FOR i IN $p RETURN i LIMIT 1";
+    let other = "FOR i IN $p RETURN i LIMIT 2";
+    let plans = &e.core().plans;
+    let used = || e.core().accountant.used();
+    let clear = || while plans.evict_one() {};
+    // The pages the statements read stay in the pool from here on.
+    run(&e, q, &ints(1));
+    clear();
+    let level = used();
+    assert_eq!(kept(&e), 0);
+
+    let one = ints(1);
+    run(&e, q, &one);
+    let least = kept(&e);
+    assert_eq!((plans.len(), owners(&one)), (1, 2), "a small one is kept");
+    assert_eq!(used(), level + least);
+
+    // Too large for the share: the other entry stays.
+    let large = ints(1_000_000);
+    let before = counts(&sink);
+    assert_eq!(run(&e, other, &large).0.len(), 2);
+    assert_eq!(run(&e, other, &large).0.len(), 2);
+    assert_eq!(counts(&sink), (before.0, before.1 + 2), "compiled twice");
+    assert_eq!(owners(&large), 1, "a large one is not kept");
+    assert_eq!((plans.len(), kept(&e)), (1, least));
+    assert_eq!(used(), level + least);
+
+    // Replaced by a value of 999 elements more, 24 bytes each.
+    let many = ints(1_000);
+    run(&e, q, &many);
+    assert_eq!((owners(&one), owners(&many)), (1, 2));
+    let entry = least + 999 * 24;
+    assert_eq!((plans.len(), kept(&e)), (1, entry));
+    assert_eq!(used(), level + entry);
+
+    // Two entries that share a value are each charged for it, and each
+    // gives back its own.
+    run(&e, other, &many);
+    assert_eq!((plans.len(), owners(&many)), (2, 3));
+    assert_eq!(kept(&e), 2 * entry);
+    assert_eq!(used(), level + 2 * entry);
+    assert!(plans.evict_one());
+    assert_eq!((kept(&e), owners(&many)), (entry, 2));
+    assert_eq!(used(), level + entry);
+    clear();
+    assert_eq!((kept(&e), owners(&many)), (0, 1));
+    assert_eq!(used(), level);
+}
+
+/// rmp #415: a statement whose parameter value the cap has no room for runs,
+/// only uncached.
+#[test]
+fn a_refused_parameter_value_leaves_the_statement_running() {
+    let (_d, e, _sink) = db();
+    let q = "FOR i IN $p RETURN i LIMIT 1";
+    let plans = &e.core().plans;
+    // 1.2 MB, below the cache's share of 2 MiB.
+    let p = ints(50_000);
+    run(&e, q, &p);
+    assert_eq!((plans.len(), owners(&p)), (1, 2), "kept with room");
+    while plans.evict_one() {}
+
+    // All of the memory but 512 KiB.
+    let mut taken = Vec::new();
+    while let Ok(r) = e.core().pool.reserve(64 << 10) {
+        taken.push(r);
+    }
+    taken.truncate(taken.len() - 8);
+    assert_eq!(run(&e, q, &p).0, vec![vec![Value::Int(0)]]);
+    assert_eq!((plans.len(), kept(&e), owners(&p)), (0, 0, 1));
+    drop(taken);
+    run(&e, q, &p);
+    assert_eq!((plans.len(), owners(&p)), (1, 2), "kept with room again");
+}
