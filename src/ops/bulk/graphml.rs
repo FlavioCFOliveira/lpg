@@ -74,7 +74,7 @@
 //! that `<default>`s stand for are bounded by the text read
 //! ([`MAX_EXPANSION`]; rmp #399).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
@@ -85,7 +85,7 @@ use super::ExportSummary;
 use super::export::{Analysis, ContentsMap, EdgeOut, NodeOut, Rows, Seen};
 use super::files::{BUFFER, ITEM, Metered, Reader, SMALL_TEXT, TEXT_COPIES, Writer, io_error};
 use super::model::{
-    EdgeIn, Invalid, NodeIn, Pos, Sink, Source, give, lexical_error, nested_memory,
+    CHECK_EVERY, EdgeIn, Invalid, NodeIn, Pos, Sink, Source, give, lexical_error, nested_memory,
 };
 use crate::error::Error;
 use crate::storage::Storage;
@@ -503,6 +503,43 @@ struct Key {
     default: Option<String>,
 }
 
+/// The keys of the file read so far.
+#[derive(Debug, Default)]
+struct Keys {
+    by_id: HashMap<String, Key>,
+    /// The identifiers of the keys with a default, in order: each element
+    /// asks for these, not for every key.
+    defaults: BTreeSet<String>,
+}
+
+impl Keys {
+    /// Adds key `id`, in place of an earlier one of that identifier.
+    fn insert(&mut self, id: String, k: Key) {
+        if k.default.is_some() {
+            self.defaults.insert(id.clone());
+        } else {
+            self.defaults.remove(&id);
+        }
+        self.by_id.insert(id, k);
+    }
+
+    /// The keys with a default whose data `el` lacks, by identifier.
+    fn defaulted<'k>(&'k self, el: &Element) -> impl Iterator<Item = (&'k str, &'k Key, &'k str)> {
+        let has: HashSet<&str> = if self.defaults.is_empty() {
+            HashSet::new()
+        } else {
+            el.data.iter().map(|(key, _, _)| key.as_str()).collect()
+        };
+        self.defaults
+            .iter()
+            .filter(move |id| !has.contains(id.as_str()))
+            .filter_map(|id| {
+                let k = self.by_id.get(id)?;
+                Some((id.as_str(), k, k.default.as_deref()?))
+            })
+    }
+}
+
 /// An element being read: a node or an edge.
 #[derive(Debug, Default)]
 struct Element {
@@ -517,9 +554,9 @@ struct Element {
 
 /// Bytes charged per `<data>` of an element besides its text: its key
 /// identifier, type attribute and text, and the property made from it, in
-/// vectors that double as they grow. A fixed estimate above what
+/// vectors and sets that double as they grow. A fixed estimate above what
 /// `tests::robust` measures.
-const DATA_MEMORY: u64 = 512;
+const DATA_MEMORY: u64 = 640;
 
 /// The most a document may expand: the text read plus the `<data>`
 /// elements that defaults stand for, over the text read. GraphML gives a
@@ -575,7 +612,10 @@ fn graphml(ns: &ResolveResult<'_>) -> bool {
 /// Reads a GraphML document from `r`, calling `node` and `edge` for each
 /// element in document order, with the key table read so far.
 /// The callback of [`parse_document`]: the key table and an element.
-type ElementFn<'a> = dyn FnMut(&HashMap<String, Key>, Element) -> Result<(), Error> + 'a;
+type ElementFn<'a> = dyn FnMut(&Keys, Element) -> Result<(), Error> + 'a;
+
+/// Fails once the import is stopped.
+type Check<'a> = &'a dyn Fn() -> Result<(), Error>;
 
 /// An element's labels, edge type and properties.
 type Decoded = (Vec<String>, Option<String>, Vec<(String, Value)>);
@@ -583,22 +623,32 @@ type Decoded = (Vec<String>, Option<String>, Vec<(String, Value)>);
 /// The bytes of the `<data>` elements that the defaults of `keys` stand for
 /// in `el`: `<data key="` identifier `">` text `</data>` for each key with
 /// a default whose data `el` lacks.
-fn defaulted(keys: &HashMap<String, Key>, el: &Element) -> u64 {
-    keys.iter()
-        .filter(|(id, _)| !el.data.iter().any(|(key, _, _)| key == *id))
-        .filter_map(|(id, k)| Some(id.len() + k.default.as_ref()?.len() + 20))
+fn defaulted_bytes(keys: &Keys, el: &Element) -> u64 {
+    keys.defaulted(el)
+        .map(|(id, _, text)| id.len() + text.len() + 20)
         .sum::<usize>() as u64
+}
+
+/// Of the properties of one name in `props`, keeps the last.
+fn keep_last(props: &mut Vec<(String, Value)>) {
+    let mut seen = HashSet::with_capacity(props.len());
+    let mut last: Vec<bool> = props.iter().rev().map(|(n, _)| seen.insert(&**n)).collect();
+    drop(seen);
+    if last.contains(&false) {
+        props.retain(|_| last.pop() == Some(true));
+    }
 }
 
 fn parse_document(
     r: impl BufRead,
     pool: Option<&Pool>,
+    check: Check<'_>,
     on: &mut ElementFn<'_>,
 ) -> Result<(), Error> {
     let mut reader = quick_xml::NsReader::from_reader(Metered::new(r, pool));
     reader.config_mut().expand_empty_elements = true;
     let mut buf = Vec::new();
-    let mut keys: HashMap<String, Key> = HashMap::new();
+    let mut keys = Keys::default();
     let mut inside = Inside::Nothing;
     let mut ordinal = 0u64;
     // The bytes of each open start tag, which the reader keeps until the
@@ -737,7 +787,7 @@ fn parse_document(
                         m.mem.need(TEXT_COPIES * m.record + parts + defaults)?;
                         parts = 0;
                         if defaults > 0 {
-                            expanded += defaulted(&keys, &el);
+                            expanded += defaulted_bytes(&keys, &el);
                             let all = m.total + expanded;
                             if all >= EXPANSION_THRESHOLD && all / MAX_EXPANSION > m.total {
                                 return Err(super::invalid_input(
@@ -751,9 +801,15 @@ fn parse_document(
                     (Inside::Data(mut el, key, lpg, text), "data") => {
                         let ty = lpg
                             .as_deref()
-                            .or_else(|| keys.get(&key).and_then(|k| k.lpg.as_deref()));
+                            .or_else(|| keys.by_id.get(&key).and_then(|k| k.lpg.as_deref()));
+                        // Before the next one is read: an element may have
+                        // any number, of a few bytes of text each.
                         parts += DATA_MEMORY + ty.map_or(0, |t| nested_memory(t, &text));
+                        m.mem.need(TEXT_COPIES * m.record + parts)?;
                         el.data.push((key, lpg, text));
+                        if el.data.len() % CHECK_EVERY == 0 {
+                            check()?;
+                        }
                         Inside::Element(el)
                     }
                     (other, _) => other,
@@ -829,39 +885,47 @@ fn parse_labels(text: &str) -> Vec<String> {
 
 /// The type and properties of element `el` under `keys`: the special keys
 /// `labels` (nodes) and `label` (edges), the other keys by name, and each
-/// key's default for an element without that data.
-fn decode(keys: &HashMap<String, Key>, el: &Element) -> Result<Decoded, Error> {
+/// key's default for an element without that data. Of two values of one
+/// property the later stays.
+///
+/// # Errors
+///
+/// The element's reason; the error of `check`, which the caller must ask
+/// again: it is not the element's.
+fn decode(keys: &Keys, el: &Element, check: Check<'_>) -> Result<Decoded, Error> {
     let mut labels = Vec::new();
     let mut ty = None;
     let mut props: Vec<(String, Value)> = Vec::new();
-    let mut seen: Vec<&str> = Vec::new();
-    for (key, lpg, text) in &el.data {
+    for (i, (key, lpg, text)) in el.data.iter().enumerate() {
+        if i % CHECK_EVERY == CHECK_EVERY - 1 {
+            check()?;
+        }
         let k = keys
+            .by_id
             .get(key)
             .ok_or_else(|| super::invalid_input("a data element of no declared key"))?;
-        seen.push(key);
         if key == "labels" && !el.edge {
             labels = parse_labels(text);
         } else if key == "label" && el.edge {
             ty = Some(parse_labels(text).concat());
         } else {
-            let v = data_value(k, lpg.as_deref(), text)?;
-            props.retain(|(n, _)| *n != k.name);
-            props.push((k.name.clone(), v));
+            props.push((k.name.clone(), data_value(k, lpg.as_deref(), text)?));
         }
     }
-    let mut defaults: Vec<(&String, &Key)> = keys
-        .iter()
-        .filter(|(id, k)| k.default.is_some() && !seen.contains(&id.as_str()))
-        .collect();
-    defaults.sort_by_key(|(id, _)| id.as_str());
-    for (id, k) in defaults {
-        let text = k.default.as_deref().unwrap_or_default();
+    keep_last(&mut props);
+    if keys.defaults.is_empty() {
+        return Ok((labels, ty, props));
+    }
+    let mut named: HashSet<String> = props.iter().map(|(n, _)| n.clone()).collect();
+    for (i, (id, k, text)) in keys.defaulted(el).enumerate() {
+        if i % CHECK_EVERY == CHECK_EVERY - 1 {
+            check()?;
+        }
         if id == "labels" && !el.edge {
             labels = parse_labels(text);
         } else if id == "label" && el.edge {
             ty = Some(parse_labels(text).concat());
-        } else if id != "labels" && id != "label" && !props.iter().any(|(n, _)| *n == k.name) {
+        } else if id != "labels" && id != "label" && named.insert(k.name.clone()) {
             props.push((k.name.clone(), data_value(k, None, text)?));
         }
     }
@@ -871,10 +935,11 @@ fn decode(keys: &HashMap<String, Key>, el: &Element) -> Result<Decoded, Error> {
 /// The node record of element `el` of file `name`.
 fn node_record(
     name: &Arc<str>,
-    keys: &HashMap<String, Key>,
+    keys: &Keys,
     el: &Element,
+    check: Check<'_>,
 ) -> Result<NodeIn, Invalid> {
-    let (labels, _, props) = decode(keys, el).map_err(|e| Invalid {
+    let (labels, _, props) = decode(keys, el, check).map_err(|e| Invalid {
         file: name.clone(),
         pos: Pos::Ordinal(el.ordinal),
         id: el.id.clone(),
@@ -893,8 +958,9 @@ fn node_record(
 /// The edge record of element `el` of file `name`.
 fn edge_record(
     name: &Arc<str>,
-    keys: &HashMap<String, Key>,
+    keys: &Keys,
     el: &Element,
+    check: Check<'_>,
 ) -> Result<EdgeIn, Invalid> {
     let invalid = |e: Error| Invalid {
         file: name.clone(),
@@ -902,7 +968,7 @@ fn edge_record(
         id: el.id.clone(),
         error: Box::new(e),
     };
-    let (_, ty, props) = decode(keys, el).map_err(invalid)?;
+    let (_, ty, props) = decode(keys, el, check).map_err(invalid)?;
     let (Some(s), Some(t)) = (&el.source, &el.target) else {
         return Err(invalid(super::invalid_input(
             "an edge without source or target",
@@ -928,6 +994,7 @@ pub(crate) struct Input<'s> {
     location: PathBuf,
     name: Arc<str>,
     pool: &'s Pool,
+    check: Check<'s>,
 }
 
 impl<'s> Input<'s> {
@@ -936,10 +1003,12 @@ impl<'s> Input<'s> {
         location: &Path,
         name: &str,
         pool: &'s Pool,
+        check: &'s dyn Fn() -> Result<(), Error>,
     ) -> Input<'s> {
         Input {
             storage,
             pool,
+            check,
             location: location.to_path_buf(),
             name: Arc::from(name),
         }
@@ -950,24 +1019,28 @@ impl Source for Input<'_> {
     fn nodes(&mut self, f: &mut Sink<'_, NodeIn>) -> Result<(), Error> {
         let r = Reader::open(self.storage, &self.location, &self.name)?;
         let name = self.name.clone();
-        parse_document(r, Some(self.pool), &mut |keys, el| {
+        let check = self.check;
+        parse_document(r, Some(self.pool), check, &mut |keys, el| {
             if el.edge {
-                Ok(())
-            } else {
-                give(f, node_record(&name, keys, &el))
+                return Ok(());
             }
+            let item = node_record(&name, keys, &el, check);
+            check()?;
+            give(f, item)
         })
     }
 
     fn edges(&mut self, f: &mut Sink<'_, EdgeIn>) -> Result<(), Error> {
         let r = Reader::open(self.storage, &self.location, &self.name)?;
         let name = self.name.clone();
-        parse_document(r, Some(self.pool), &mut |keys, el| {
-            if el.edge {
-                give(f, edge_record(&name, keys, &el))
-            } else {
-                Ok(())
+        let check = self.check;
+        parse_document(r, Some(self.pool), check, &mut |keys, el| {
+            if !el.edge {
+                return Ok(());
             }
+            let item = edge_record(&name, keys, &el, check);
+            check()?;
+            give(f, item)
         })
     }
 }
@@ -978,11 +1051,11 @@ impl Source for Input<'_> {
 pub(crate) fn read_all(data: &[u8]) -> u64 {
     let name: Arc<str> = Arc::from("fuzz");
     let mut n = 0u64;
-    let _ = parse_document(data, None, &mut |keys, el| {
+    let _ = parse_document(data, None, &|| Ok(()), &mut |keys, el| {
         let ok = if el.edge {
-            edge_record(&name, keys, &el).is_ok()
+            edge_record(&name, keys, &el, &|| Ok(())).is_ok()
         } else {
-            node_record(&name, keys, &el).is_ok()
+            node_record(&name, keys, &el, &|| Ok(())).is_ok()
         };
         n += u64::from(ok);
         Ok(())

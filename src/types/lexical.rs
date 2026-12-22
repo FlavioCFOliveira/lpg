@@ -743,10 +743,6 @@ impl Parser<'_> {
                 }
                 n.to_owned()
             };
-            if fields.iter().any(|(k, _)| **k == *name) {
-                // A record's fields have distinct names (GV45).
-                return None;
-            }
             self.spaces();
             if !self.eat(":") {
                 return None;
@@ -756,6 +752,13 @@ impl Parser<'_> {
             fields.push((Arc::from(name), v));
             self.spaces();
             if self.eat("}") {
+                // A record's fields have distinct names (GV45). Sorted, not
+                // compared in pairs: a record may have many fields.
+                let mut names: Vec<&str> = fields.iter().map(|(k, _)| &**k).collect();
+                names.sort_unstable();
+                if names.windows(2).any(|w| w[0] == w[1]) {
+                    return None;
+                }
                 return Some(Value::Record(fields.into()));
             }
             if !self.eat(",") {

@@ -156,7 +156,7 @@ pub(crate) const MAX_NAME: usize = crate::storage::btree::MAX_STAMPED_KEY - 9 - 
 /// The longest token name, in bytes: a token key is the kind byte, the
 /// token kind and the name; token entries are unstamped (TS-17 Tokens),
 /// so the 1 024-byte limit applies. The value is that of format version 1.
-const MAX_TOKEN_NAME: usize = 1014;
+pub(crate) const MAX_TOKEN_NAME: usize = 1014;
 /// Names of one commit of [`Engine::create_tokens`], at most.
 pub(crate) const TOKEN_BATCH: usize = 1024;
 /// Bytes of the names of one commit of [`Engine::create_tokens`], at most:
@@ -252,7 +252,7 @@ pub(crate) fn name_key(parent: u64, name: &str) -> Vec<u8> {
 
 /// The length of `name` as [`MAX_NAME`] counts it: its bytes, each 0x00
 /// counted twice, as the escape writes it.
-fn name_len(name: &str) -> usize {
+pub(crate) fn name_len(name: &str) -> usize {
     name.len() + name.bytes().filter(|&b| b == 0).count()
 }
 
@@ -1388,7 +1388,7 @@ impl Engine {
 /// The parent kinds an object of `kind` may lie in (FR-CAT-001): the root
 /// or a directory for directories and schemas, a schema for graphs and
 /// graph types.
-fn parent_allowed(kind: Kind, parent: Option<Kind>) -> bool {
+pub(crate) fn parent_allowed(kind: Kind, parent: Option<Kind>) -> bool {
     match kind {
         Kind::Directory | Kind::Schema => matches!(parent, None | Some(Kind::Directory)),
         Kind::Graph | Kind::GraphType => parent == Some(Kind::Schema),
@@ -1650,32 +1650,79 @@ impl Transaction {
     ) -> Result<u64> {
         self.create_object(schema, name, Kind::Graph, owner, |tx| {
             if let Some(gt) = graph_type {
-                match tx.object(gt)? {
-                    // The graph type stays until this transaction ends
-                    // (module documentation, Graph types in use).
-                    Some(o) if o.kind == Kind::GraphType => {
-                        let t = tx.catalog_tree()?;
-                        tx.lock_key(t, &name_key(o.parent, &o.name), Mode::S)?;
-                    }
-                    _ => return Err(Error::NotFound(Missing::GraphType)),
-                }
+                tx.lock_graph_type(gt)?;
             }
-            let nodes = tx.create_tree(Keys::Prefix)?.id();
-            let edges = tx.create_tree(Keys::Prefix)?.id();
-            let adj = tx.create_tree(Keys::Fields)?.id();
-            let degree = tx.create_tree(Keys::Prefix)?.id();
-            Ok(Definition::Graph(GraphDef {
-                nodes,
-                edges,
-                adj,
-                graph_type: graph_type.unwrap_or(0),
-                degree,
-            }))
+            tx.create_graph_trees(graph_type.unwrap_or(0))
         })
         .and_then(|id| {
             self.create_default_lookups(id)?;
             Ok(id)
         })
+    }
+
+    /// Takes the S lock on graph type `id`, which then stays until this
+    /// transaction ends (module documentation, Graph types in use).
+    fn lock_graph_type(&mut self, id: u64) -> Result<()> {
+        match self.object(id)? {
+            Some(o) if o.kind == Kind::GraphType => {
+                let t = self.catalog_tree()?;
+                self.lock_key(t, &name_key(o.parent, &o.name), Mode::S)
+            }
+            _ => Err(Error::NotFound(Missing::GraphType)),
+        }
+    }
+
+    /// The definition of a graph of graph type `graph_type` (0 for none)
+    /// with new, empty node, edge, adjacency and degree trees.
+    fn create_graph_trees(&mut self, graph_type: u64) -> Result<Definition> {
+        let nodes = self.create_tree(Keys::Prefix)?.id();
+        let edges = self.create_tree(Keys::Prefix)?.id();
+        let adj = self.create_tree(Keys::Fields)?.id();
+        let degree = self.create_tree(Keys::Prefix)?.id();
+        Ok(Definition::Graph(GraphDef {
+            nodes,
+            edges,
+            adj,
+            graph_type,
+            degree,
+        }))
+    }
+
+    /// Gives the empty graph `graph` the graph type `graph_type` and new
+    /// trees; its identifier, name, owner and definitions stay. A graph's
+    /// type otherwise never changes: this is the drop and creation of the
+    /// graph in one step, for a database import, whose target keeps the
+    /// identifier of the default graph that sessions take as their home
+    /// (TS-26 Database-scope import). The old trees are dropped, so that a
+    /// concurrent writer that read the graph without its type fails, as it
+    /// does when the graph is dropped ([`Transaction::drop_tree`]).
+    ///
+    /// The caller has checked that the graph is empty.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotFound`] for a graph or graph type that the snapshot does
+    /// not see; the errors of [`Transaction::put`] and
+    /// [`Transaction::drop_tree`].
+    pub(crate) fn retype_empty_graph(&mut self, graph: u64, graph_type: u64) -> Result<()> {
+        self.check_active()?;
+        let Some(mut o) = self.object(graph)? else {
+            return Err(Error::NotFound(Missing::Graph));
+        };
+        let Definition::Graph(old) = o.definition else {
+            return Err(Error::NotFound(Missing::Graph));
+        };
+        let t = self.catalog_tree()?;
+        let key = name_key(o.parent, &o.name);
+        self.lock_key(t, &key, Mode::X)?;
+        self.lock_graph_type(graph_type)?;
+        for id in [old.nodes, old.edges, old.adj, old.degree] {
+            let tree = self.tree(id)?;
+            self.drop_tree(tree)?;
+        }
+        self.graphs.retain(|g: &Graph| g.id != graph);
+        o.definition = self.create_graph_trees(graph_type)?;
+        self.put(t, &key, &encode_object(&o))
     }
 
     /// Writes the node-label and edge-type lookup index definitions of

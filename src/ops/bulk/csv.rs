@@ -1314,7 +1314,7 @@ fn props(
             && !v.is_empty()
         {
             let value = property_value(ty, v, options, adelim)?;
-            out.retain(|(n, _)| n != name);
+            // `check_header` refuses a name that appears twice.
             out.push((name.clone(), value));
         }
     }
