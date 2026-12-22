@@ -1198,7 +1198,7 @@ fn blocks_of(b: &[u8]) -> Vec<(usize, usize)> {
 }
 
 /// Dump `good` with the catalog `c` and the definitions `defs`.
-fn with_catalog(good: &[u8], c: &DumpCatalog, defs: &[SchemaDef]) -> Vec<u8> {
+pub(super) fn with_catalog(good: &[u8], c: &DumpCatalog, defs: &[SchemaDef]) -> Vec<u8> {
     let mut b = Vec::new();
     DumpWriter::new(&mut b, Scope::Database, c)
         .unwrap()

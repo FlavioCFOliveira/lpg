@@ -718,7 +718,7 @@ related:
       | `query::graph_type` | seeded closed graph types | *new* `query::graph_type::tests::an_insert_into_a_closed_graph_commits_iff_each_element_matches_a_type` |
       | `algo` | `test_support::algo` harness | `algo::tests_graphalytics::*`, `algo::tests_community::*` |
       | `ops::backup`, `ops::restore` | workload `Backup` step, `restore_database` | `suites::fault::backup`, `suites::fault::restore_` |
-      | `ops::bulk` | `format_conformance!`, `gen::import` | `ops::bulk::tests::formats::two_hundred_generated_graphs_round_trip_through_every_format_and_mode` |
+      | `ops::bulk` | `format_conformance!`, `gen::import` | `ops::bulk::tests::formats::two_hundred_generated_graphs_round_trip_through_every_format_and_mode`, `ops::bulk::tests::types::an_import_accepts_exactly_what_insert_accepts` |
       | `ops::migrate` | workload `Reopen` step | `suites::fault::migration` |
       | `api` | workload driver, concurrent harness | `test_support::workload_tests::*` |
       | `auth` | `new_database_with` | *new* `auth::tests::a_statement_runs_iff_every_request_of_its_plan_is_allowed` |

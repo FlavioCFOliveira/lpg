@@ -19,7 +19,9 @@
 //!    Constraints are checked on the way: existence, type and node-key
 //!    existence per record, uniqueness on adjacent sorted owned-index keys,
 //!    as [`crate::index::build::UniqueSorted`] does (a port of PostgreSQL's
-//!    `enforceUnique`). Each violation is an invalid record (FR-IMP-004).
+//!    `enforceUnique`). A closed graph type is checked per record
+//!    ([`super::types`]); the sorted nodes carry their node types to the
+//!    edges. Each violation is an invalid record (FR-IMP-004).
 //! 3. **Trees** bottom-up, filled to 90 %, into pages the builds own
 //!    ([`Engine::bulk_build_pages_into`]): node, edge and adjacency trees,
 //!    and the degree tree, with the entries of every node whose degree
@@ -85,6 +87,7 @@ use super::model::{
     Charge, Constraints, DUPLICATE_ID, ENTRY_OVERHEAD, Invalid, Pos, Report, SKIPPED_ENDPOINT,
     Source, Tokens, UNKNOWN_ENDPOINT, resolve,
 };
+use super::types::{End, TypeCheck};
 use crate::catalog::stats::StatKey;
 use crate::catalog::{CATALOG_TREE, Definition, TokenKind, name_key};
 use crate::error::Error;
@@ -255,6 +258,11 @@ impl<'a> Fields<'a> {
 
     fn bytes(&mut self) -> &'a [u8] {
         let n = self.varint() as usize;
+        self.fixed(n)
+    }
+
+    /// The next `n` bytes.
+    fn fixed(&mut self, n: usize) -> &'a [u8] {
         let s = &self.b[self.at..self.at + n];
         self.at += n;
         s
@@ -307,6 +315,7 @@ struct Load<'e, 'r, 's> {
     files: Vec<Arc<str>>,
     tokens: Tokens,
     constraints: Constraints,
+    types: TypeCheck,
     charge: Charge,
     /// Nodes and edges rejected after their identifiers were assigned (a
     /// uniqueness violation), charged to the cap.
@@ -568,6 +577,7 @@ pub(crate) fn load(
         files: Vec::new(),
         tokens: Tokens::new(engine),
         constraints: Constraints::of(engine, graph),
+        types: TypeCheck::of(&mut tx, engine, graph)?,
         charge: Charge::new(engine),
         rejected: HashSet::new(),
         memory: sort_memory(engine),
@@ -636,6 +646,7 @@ pub(crate) fn load(
     {
         let mut sorted = l.records(by_id.finish()?);
         let mut last: Option<Vec<u8>> = None;
+        let mut end = Vec::new();
         while let Some((k, v)) = sorted.next_record()? {
             let ident = &k[..k.len() - 8];
             let mut f = Fields::new(v);
@@ -660,14 +671,18 @@ pub(crate) fn load(
                 tokens: labels,
                 props,
             };
-            if let Err(e) = l.constraints.check(Entity::Node, &el) {
-                if has_id {
-                    starts.push(ident, &u64::MAX.to_be_bytes())?;
-                    ends.push(ident, &u64::MAX.to_be_bytes())?;
+            let checked = l.constraints.check(Entity::Node, &el);
+            let node_type = match checked.and_then(|()| l.types.node(&el)) {
+                Ok(t) => t,
+                Err(e) => {
+                    if has_id {
+                        starts.push(ident, &u64::MAX.to_be_bytes())?;
+                        ends.push(ident, &u64::MAX.to_be_bytes())?;
+                    }
+                    l.invalid(&m, e)?;
+                    continue;
                 }
-                l.invalid(&m, e)?;
-                continue;
-            }
+            };
             let id = core.ids.element()?;
             if let Some(u) = unique.as_mut() {
                 let keys = l.constraints.unique_keys(Entity::Node, id, &el);
@@ -677,8 +692,10 @@ pub(crate) fn load(
             }
             nodes_by_id.push(&id.to_be_bytes(), rec)?;
             if has_id {
-                starts.push(ident, &id.to_be_bytes())?;
-                ends.push(ident, &id.to_be_bytes())?;
+                end.clear();
+                l.types.put_end(End { id, node_type }, &mut end);
+                starts.push(ident, &end)?;
+                ends.push(ident, &end)?;
             }
         }
     }
@@ -741,21 +758,22 @@ pub(crate) fn load(
     {
         let mut edges = l.records(by_start.finish()?);
         let mut map = l.records(starts.finish()?);
-        let mut cur: Option<(Vec<u8>, u64)> = None;
+        let mut cur: Option<(Vec<u8>, End)> = None;
         while let Some((k, v)) = edges.next_record()? {
             let ident = k[..k.len() - 8].to_vec();
             let start = lookup(&mut map, &mut cur, &ident)?;
             let mut f = Fields::new(v);
             let m = f.meta();
             let start = match resolved(&mut l, &m, start)? {
-                Some(id) => id,
+                Some(end) => end,
                 None => continue,
             };
             let end = f.bytes().to_vec();
             let rest = f.rest();
             let mut key = end;
             key.extend_from_slice(&m.ord.to_be_bytes());
-            let mut nv = start.to_be_bytes().to_vec();
+            let mut nv = Vec::new();
+            l.types.put_end(start, &mut nv);
             put_meta(&mut nv, &m);
             nv.extend_from_slice(rest);
             by_end.push(&key, &nv)?;
@@ -774,15 +792,15 @@ pub(crate) fn load(
     {
         let mut edges = l.records(by_end.finish()?);
         let mut map = l.records(ends.finish()?);
-        let mut cur: Option<(Vec<u8>, u64)> = None;
+        let mut cur: Option<(Vec<u8>, End)> = None;
         while let Some((k, v)) = edges.next_record()? {
             let ident = k[..k.len() - 8].to_vec();
             let end = lookup(&mut map, &mut cur, &ident)?;
             let mut f = Fields::new(v);
-            let start = f.u64();
+            let start = End::read(f.fixed(l.types.end_len()));
             let m = f.meta();
             let end = match resolved(&mut l, &m, end)? {
-                Some(id) => id,
+                Some(end) => end,
                 None => continue,
             };
             let ty = f.u64();
@@ -792,7 +810,8 @@ pub(crate) fn load(
                 tokens: vec![ty],
                 props,
             };
-            if let Err(e) = l.constraints.check(Entity::Edge, &el) {
+            let checked = l.constraints.check(Entity::Edge, &el);
+            if let Err(e) = checked.and_then(|()| l.types.edge(&el, start, end)) {
                 l.invalid(&m, e)?;
                 continue;
             }
@@ -804,7 +823,7 @@ pub(crate) fn load(
                 }
             }
             let mut tv = Vec::with_capacity(24 + rec.len());
-            for x in [start, end, ty] {
+            for x in [start.id, end.id, ty] {
                 tv.extend_from_slice(&x.to_be_bytes());
             }
             tv.extend_from_slice(rec);
@@ -1059,9 +1078,9 @@ fn joined<T>(h: std::thread::ScopedJoinHandle<'_, T>) -> T {
 
 /// Resolves an endpoint looked up in the identifier map: the node, or an
 /// invalid record for an unknown or a skipped one.
-fn resolved(l: &mut Load<'_, '_, '_>, m: &Meta, found: Option<u64>) -> Result<Option<u64>, Error> {
+fn resolved(l: &mut Load<'_, '_, '_>, m: &Meta, found: Option<End>) -> Result<Option<End>, Error> {
     match found {
-        Some(u64::MAX) => {
+        Some(End { id: u64::MAX, .. }) => {
             l.invalid(
                 m,
                 Error::new(
@@ -1071,7 +1090,7 @@ fn resolved(l: &mut Load<'_, '_, '_>, m: &Meta, found: Option<u64>) -> Result<Op
             )?;
             Ok(None)
         }
-        Some(id) if l.rejected.contains(&id) => {
+        Some(end) if l.rejected.contains(&end.id) => {
             l.invalid(
                 m,
                 Error::new(
@@ -1081,7 +1100,7 @@ fn resolved(l: &mut Load<'_, '_, '_>, m: &Meta, found: Option<u64>) -> Result<Op
             )?;
             Ok(None)
         }
-        Some(id) => Ok(Some(id)),
+        Some(end) => Ok(Some(end)),
         None => {
             l.invalid(
                 m,
@@ -1102,9 +1121,9 @@ fn resolved(l: &mut Load<'_, '_, '_>, m: &Meta, found: Option<u64>) -> Result<Op
 /// ascending order.
 fn lookup(
     map: &mut Records,
-    cur: &mut Option<(Vec<u8>, u64)>,
+    cur: &mut Option<(Vec<u8>, End)>,
     ident: &[u8],
-) -> Result<Option<u64>, Error> {
+) -> Result<Option<End>, Error> {
     loop {
         if let Some((k, v)) = cur
             && k.as_slice() >= ident
@@ -1113,13 +1132,10 @@ fn lookup(
         }
         match map.next_record()? {
             Some((k, v)) => {
-                *cur = Some((
-                    k.to_vec(),
-                    u64::from_be_bytes(v.try_into().expect("8 bytes")),
-                ));
+                *cur = Some((k.to_vec(), End::read(v)));
             }
             None => {
-                *cur = Some((vec![0xFF; MAX_KEY + 1], 0));
+                *cur = Some((vec![0xFF; MAX_KEY + 1], End::read(&[0; 8])));
             }
         }
     }

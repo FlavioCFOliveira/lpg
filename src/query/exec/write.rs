@@ -65,7 +65,7 @@ use crate::query::bound::{
     catalog_failure,
 };
 use crate::query::expr::{Expr, eval, invalid_type, type_name};
-use crate::query::graph_type::GraphType;
+use crate::query::graph_type::{GraphType, edge_violation, node_violation};
 use crate::storage::graph::Graph;
 use crate::storage::spill::{OP_KIND, RowSpool};
 use crate::types::Value;
@@ -699,10 +699,6 @@ fn named_props(cx: &Cx<'_>, props: Vec<(u64, Value)>) -> Vec<(String, Value)> {
         .collect()
 }
 
-fn violation(what: String) -> Error {
-    Error::new(codes::CG2000, format!("graph type violation: {what}"))
-}
-
 /// Bytes [`check_closed`] charges per element of its set of elements
 /// already checked: the 16-byte key and its share of the B-tree nodes. A
 /// leaf of `BTreeSet<(u8, u64)>` holds at most 11 keys in 192 bytes and at
@@ -849,10 +845,8 @@ pub(crate) fn check_closed(
                 let labels = names(cx, &labels);
                 let props = named_props(cx, props);
                 if gt.node_type(&labels, &props).is_none() {
-                    return Err(violation(format!(
-                        "no node type describes a node with labels {labels:?} and properties {:?}",
-                        props.iter().map(|(n, _)| n).collect::<Vec<_>>()
-                    )));
+                    let props: Vec<&String> = props.iter().map(|(n, _)| n).collect();
+                    return Err(node_violation(&labels, &props));
                 }
             }
             1 => {
@@ -870,9 +864,7 @@ pub(crate) fn check_closed(
                 let dst = cx.tx.node(g, e.dst)?.map(|(l, _)| l).unwrap_or_default();
                 let (src, dst) = (names(cx, &src), names(cx, &dst));
                 if !gt.edge_matches(&label, &props, &src, &dst) {
-                    return Err(violation(format!(
-                        "no edge type describes an edge of type '{label}' from {src:?} to {dst:?}"
-                    )));
+                    return Err(edge_violation(&label, &src, &dst));
                 }
             }
             _ => return Err(corrupt()),

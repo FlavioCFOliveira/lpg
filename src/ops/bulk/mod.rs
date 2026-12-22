@@ -16,6 +16,8 @@
 //! - **Invalid records** (FR-IMP-004): abort, the default, or skip; each
 //!   one is a line of the report file the application names
 //!   (`model::Report`).
+//! - **Graph types** (`types`): a record that the closed type of the target
+//!   graph refuses is an invalid record, in both modes (TS-17).
 //! - **Files** (`files`): every file goes through the storage trait;
 //!   each output file, the report included, is written as `<name>.tmp`,
 //!   synced, renamed and its location synced; an export fails if a target
@@ -31,6 +33,7 @@ pub(crate) mod import;
 pub(crate) mod jsonl;
 pub(crate) mod model;
 pub(crate) mod par;
+mod types;
 
 #[cfg(test)]
 pub(crate) mod tests;

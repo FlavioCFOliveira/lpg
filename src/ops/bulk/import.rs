@@ -18,9 +18,10 @@
 //! one [`SpillMap`] each ([`ImportMap`]; design Q4 of M-S8Q, rmp #92),
 //! each with a workspace of its own ([`MapWorkspace`]): they spill to
 //! `tmp/` at its quota instead of failing at the cap. Each record is checked before it is written: duplicate
-//! input identifiers, unknown or skipped endpoints, and the graph's
+//! input identifiers, unknown or skipped endpoints, the graph's
 //! constraints (existence, type and node-key existence per record,
-//! uniqueness against the committed data and within the input), so that
+//! uniqueness against the committed data and within the input) and its
+//! closed graph type ([`TypeCheck`]), so that
 //! a skipped record never reaches the commit's own checks.
 
 use std::collections::{HashMap, HashSet};
@@ -50,6 +51,7 @@ use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::tx::{Isolation, Transaction};
 
 use super::model::Source;
+use super::types::{End, TypeCheck};
 
 /// The data actions of an import into the graph at `path` owned by
 /// `owner` (TS-26 Authorisation).
@@ -478,8 +480,9 @@ struct State_<'r, 's> {
     report: &'r mut Report<'s>,
     tokens: Tokens,
     constraints: Constraints,
-    /// `(space, id)` keys ([`super::fast::id_key`]) to element
-    /// identifiers, 8 bytes little-endian.
+    types: TypeCheck,
+    /// `(space, id)` keys ([`super::fast::id_key`]) to nodes
+    /// ([`TypeCheck::put_end`]).
     map: ImportMap,
     /// The `(space, id)` keys of skipped nodes, with empty values.
     skipped: ImportMap,
@@ -546,11 +549,13 @@ pub(crate) fn transactional(
         report,
         tokens: Tokens::new(engine),
         constraints: Constraints::of(engine, graph),
+        types: TypeCheck::of(tx, engine, graph)?,
         map: ImportMap::new(engine),
         skipped: ImportMap::new(engine),
         unique: ImportMap::new(engine),
     };
     let (mut nodes, mut edges) = (0u64, 0u64);
+    let mut end = Vec::new();
     source.nodes(&mut |item| {
         let n = match item {
             Ok(n) => n,
@@ -591,6 +596,10 @@ pub(crate) fn transactional(
         if let Err(e) = st.constraints.check(Entity::Node, &el) {
             return fail(&mut st, tx, e);
         }
+        let node_type = match st.types.node(&el) {
+            Ok(t) => t,
+            Err(e) => return fail(&mut st, tx, e),
+        };
         let keys = st.constraints.unique_keys(Entity::Node, 0, &el);
         if st.unique_taken(&keys)? {
             return fail(
@@ -607,7 +616,9 @@ pub(crate) fn transactional(
         };
         st.take_unique(&keys, tx)?;
         if let Some(k) = &key {
-            st.map.insert(k, &id.to_le_bytes(), tx)?;
+            end.clear();
+            st.types.put_end(End { id, node_type }, &mut end);
+            st.map.insert(k, &end, tx)?;
         }
         nodes += 1;
         Ok(())
@@ -625,16 +636,17 @@ pub(crate) fn transactional(
                 error: Box::new(err),
             })
         };
-        let mut ends = [0u64; 2];
+        let mut ends = [End {
+            id: 0,
+            node_type: 0,
+        }; 2];
         for (i, (space, id)) in [&e.start, &e.end].into_iter().enumerate() {
             let k = super::fast::id_key(space, id);
-            let found = st.map.get(&k)?.map(|v| {
-                // Every value of the identifier map is an 8-byte element
-                // identifier, and a spill file's blocks are checked.
-                u64::from_le_bytes(v.try_into().expect("an 8-byte identifier map value"))
-            });
+            // Every value of the identifier map is an `End`, and a spill
+            // file's blocks are checked.
+            let found = st.map.get(&k)?.map(End::read);
             match found {
-                Some(id) => ends[i] = id,
+                Some(end) => ends[i] = end,
                 None => {
                     let why = if st.skipped.contains(&k)? {
                         SKIPPED_ENDPOINT
@@ -662,6 +674,9 @@ pub(crate) fn transactional(
         if let Err(err) = st.constraints.check(Entity::Edge, &el) {
             return invalid(&mut st, err);
         }
+        if let Err(err) = st.types.edge(&el, ends[0], ends[1]) {
+            return invalid(&mut st, err);
+        }
         let keys = st.constraints.unique_keys(Entity::Edge, 0, &el);
         if st.unique_taken(&keys)? {
             return invalid(
@@ -670,7 +685,7 @@ pub(crate) fn transactional(
                     .into(),
             );
         }
-        match tx.create_edge(&g, ends[0], ends[1], r.tokens[0], &r.props) {
+        match tx.create_edge(&g, ends[0].id, ends[1].id, r.tokens[0], &r.props) {
             Ok(_) => {}
             Err(err @ StorageError::ConstraintViolation(_)) => {
                 return invalid(&mut st, err.into());
