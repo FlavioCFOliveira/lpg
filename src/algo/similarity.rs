@@ -271,12 +271,24 @@ pub(crate) const KNN_FILTERED: Entry = Entry {
 };
 
 /// The nodes a filter key admits, by dense index; `None` for no filter.
-fn filter<I: Ix>(p: &DiskProjection<I>, r: &Run<'_, '_>, key: &str) -> Option<Vec<bool>> {
+///
+/// # Errors
+///
+/// As [`super::mem::Mem::grow`].
+fn filter<I: Ix>(
+    p: &DiskProjection<I>,
+    r: &mut Run<'_, '_>,
+    key: &str,
+) -> Result<Option<Vec<bool>>, Error> {
     if !r.cfg.has(key) {
-        return None;
+        return Ok(None);
     }
-    let n = p.node_count();
-    let mut ok = vec![false; n];
+    let mut ok = r.mem.vec(p.node_count(), false)?;
+    if let Value::List(l) = r.cfg.get(key) {
+        // Their identifiers, a list that doubles as it grows, the old
+        // buffer held during the move.
+        r.mem.grow(l.len() * 3 * size_of::<u64>())?;
+    }
     match r.cfg.get(key) {
         Value::String(label) => {
             if let Some(t) = r.token(TokenKind::Label, label) {
@@ -293,7 +305,7 @@ fn filter<I: Ix>(p: &DiskProjection<I>, r: &Run<'_, '_>, key: &str) -> Option<Ve
             }
         }
     }
-    Some(ok)
+    Ok(Some(ok))
 }
 
 /// The similarity distribution of a write mode's summary.
@@ -395,10 +407,13 @@ fn similarity(m: Metric, a: &[usize], wa: &[f64], b: &[usize], wb: &[f64], weigh
 ///
 /// # Errors
 ///
-/// 25N14 once the statement is stopped.
+/// As [`super::mem::Mem::grow`]; 25N14 once the statement is stopped.
 fn components<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Vec<usize>, Error> {
     let n = p.node_count();
-    let mut parent: Vec<usize> = (0..n).collect();
+    let mut parent = r.mem.vec(n, 0usize)?;
+    for (v, x) in parent.iter_mut().enumerate() {
+        *x = v;
+    }
     fn find(parent: &mut [usize], mut v: usize) -> usize {
         while parent[v] != v {
             parent[v] = parent[parent[v]];
@@ -415,7 +430,11 @@ fn components<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Vec<u
             }
         }
     }
-    Ok((0..n).map(|v| find(&mut parent, v)).collect())
+    // In place: a root stays its own parent.
+    for v in 0..n {
+        parent[v] = find(&mut parent, v);
+    }
+    Ok(parent)
 }
 
 /// A scored pair, ordered best first: by similarity (descending when
@@ -431,7 +450,8 @@ fn better(top: bool, a: (f64, usize), b: (f64, usize)) -> bool {
 
 /// Keeps the `k` best of `list` (module documentation), sorted best first.
 fn keep_best(list: &mut Vec<(f64, usize)>, k: usize, top: bool) {
-    list.sort_by(|a, b| {
+    // No two entries are equal, and the stable sort needs a buffer.
+    list.sort_unstable_by(|a, b| {
         if better(top, *a, *b) {
             std::cmp::Ordering::Less
         } else if better(top, *b, *a) {
@@ -477,12 +497,12 @@ fn node_similarity<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
     let (lo, hi) = (cfg.int("degreeCutoff"), cfg.int("upperDegreeCutoff"));
     let has_filters = cfg.has("sourceNodeFilter") || cfg.has("targetNodeFilter");
     let sources_ok = if has_filters {
-        filter(p, r, "sourceNodeFilter")
+        filter(p, r, "sourceNodeFilter")?
     } else {
         None
     };
     let targets_ok = if has_filters {
-        filter(p, r, "targetNodeFilter")
+        filter(p, r, "targetNodeFilter")?
     } else {
         None
     };
@@ -513,23 +533,25 @@ fn node_similarity<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
         })
         .collect();
     let comp = if cfg.bool("useComponents") {
-        r.mem.grow(n * size_of::<usize>())?;
         Some(components(p, r)?)
     } else {
         None
     };
     let is_source = |v: usize| admitted[v] && sources_ok.as_ref().is_none_or(|f| f[v]);
     let is_target = |v: usize| admitted[v] && targets_ok.as_ref().is_none_or(|f| f[v]);
-    let targets: Vec<usize> = (0..n).filter(|v| is_target(*v)).collect();
-    // Kept until the merge: each source's best `k` (after `keep_best`, its
-    // list is shrunk), and its entry in the block's output. Per worker:
-    // one source's candidates and two vectors read from disk (each at most
-    // the largest degree).
+    let count = (0..n).filter(|v| is_target(*v)).count();
+    r.mem.grow(count * size_of::<usize>())?;
+    let mut targets: Vec<usize> = Vec::with_capacity(count);
+    targets.extend((0..n).filter(|v| is_target(*v)));
+    // Kept until the merge: each source's best `k`, copied at their length,
+    // and its entry in the block's output. Per worker: one source's
+    // candidates and two vectors read from disk (each at most the largest
+    // degree), all allocated at their bounds.
     let max_degree = (0..n).map(|v| vectors.of(v).len()).max().unwrap_or(0);
     r.sched.reduce_workers(
         r.mem,
-        n * (k.min(targets.len()) * 16 + 48),
-        targets.len() * 32 + max_degree * 32,
+        n * (k.min(targets.len()) * size_of::<(f64, usize)>() + 48),
+        targets.len() * size_of::<(f64, usize)>() + max_degree * 32,
     )?;
     let (vectors, targets) = (&vectors, &targets);
     let read = |v: usize, col: &mut Vec<usize>, w: &mut Vec<f64>| {
@@ -543,12 +565,20 @@ fn node_similarity<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
     };
     let sched = r.sched;
     let per_block = sched.map(|_, range| {
-        let mut out: Vec<(usize, Vec<(f64, usize)>)> = Vec::new();
+        let mut out: Vec<(usize, Vec<(f64, usize)>)> = Vec::with_capacity(range.len());
         let mut pace = Pace::new(sched);
-        let (mut a, mut wa, mut b, mut wb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut a, mut b) = (
+            Vec::with_capacity(max_degree),
+            Vec::with_capacity(max_degree),
+        );
+        let (mut wa, mut wb) = (
+            Vec::with_capacity(max_degree),
+            Vec::with_capacity(max_degree),
+        );
+        let mut list = Vec::with_capacity(targets.len());
         for s in range.filter(|s| is_source(*s)) {
             read(s, &mut a, &mut wa);
-            let mut list = Vec::new();
+            list.clear();
             for &t in targets {
                 if t == s || comp.as_ref().is_some_and(|c| c[s] != c[t]) {
                     continue;
@@ -564,21 +594,27 @@ fn node_similarity<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
                 }
             }
             keep_best(&mut list, k, top_k);
-            list.shrink_to_fit();
             trace!("source", "{s} {list:?}");
-            out.push((s, list));
+            out.push((s, list.as_slice().to_vec()));
         }
         out
     })?;
     vectors.check()?;
     let compared = per_block.iter().map(Vec::len).sum::<usize>();
-    let mut pairs: Vec<(f64, usize, usize)> = per_block
-        .into_iter()
-        .flatten()
-        .flat_map(|(s, list)| list.into_iter().map(move |(x, t)| (x, s, t)))
-        .collect();
+    // Up to `topK` pairs per source, allocated at their number, reserved
+    // first (rmp #416).
+    let kept: usize = per_block.iter().flatten().map(|(_, l)| l.len()).sum();
+    r.mem.grow(kept * size_of::<(f64, usize, usize)>())?;
+    let mut pairs: Vec<(f64, usize, usize)> = Vec::with_capacity(kept);
+    pairs.extend(
+        per_block
+            .into_iter()
+            .flatten()
+            .flat_map(|(s, list)| list.into_iter().map(move |(x, t)| (x, s, t))),
+    );
     if nn > 0 {
-        pairs.sort_by(|a, b| {
+        // No two pairs are equal, and the stable sort needs a buffer.
+        pairs.sort_unstable_by(|a, b| {
             let c = if top_n {
                 b.0.total_cmp(&a.0)
             } else {
@@ -602,6 +638,8 @@ fn node_similarity<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
             ],
         )?;
     }
+    // It sorts a copy of `xs`, at most 24 bytes per value as the copy grows:
+    // the reservation of `pairs`, which are gone.
     let dist = distribution(&xs);
     Ok(Output::Rows {
         rows,
@@ -883,8 +921,8 @@ fn knn<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
     let k = usize::try_from(cfg.int("topK"))
         .unwrap_or(usize::MAX)
         .min(n.max(10));
-    let sources_ok = filter(p, r, "sourceNodeFilter");
-    let targets_ok = filter(p, r, "targetNodeFilter");
+    let sources_ok = filter(p, r, "sourceNodeFilter")?;
+    let targets_ok = filter(p, r, "targetNodeFilter")?;
     let is_target = |v: usize| targets_ok.as_ref().is_none_or(|f| f[v]);
     let mut targets: Vec<usize> = Vec::with_capacity(n);
     targets.extend((0..n).filter(|v| is_target(*v)));
@@ -1213,6 +1251,9 @@ fn knn<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
             }
         }
     }
+    // It sorts a copy of `xs`, which doubles as it grows, the old buffer
+    // held during the move.
+    r.mem.grow(xs.len() * 3 * size_of::<f64>())?;
     let dist = distribution(&xs);
     let int = |x: u64| Value::Int(i64::try_from(x).unwrap_or(i64::MAX));
     Ok(Output::Rows {

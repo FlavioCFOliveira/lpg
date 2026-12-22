@@ -225,28 +225,28 @@ Rule: TS-25 Memory ([algorithms.md](algorithms.md#ts-25-graph-algorithms)). Sour
 | 001 | Breadth-first search | B | visited, queue; one result row holding the visit list (O(N) value) | `kernels.rs:342-349` |
 | 002 | Depth-first search | B | visited, stack; one row with the list | `kernels.rs:420-423` |
 | 003 | Neighbourhood at hop | B | `known` O(N), levels | `traversal.rs:422-424, 453` |
-| 004 | Path expansion and reachable subgraph | B\* / C | `path.expand`: replace edge flags `used: vec![false; m]` by the set of edges on the current path (≤ maxHops); `subgraph_nodes`: B; `subgraph_all`: C, one result row whose relationship list can hold all E edges (MAGE's result shape) plus `taken` O(E); the queue, result and pending `Both` edges at their bounds, the relationships counted first, the lists and the row's encoding reserved at their lengths (rmp #173) | `traversal.rs:766, 815, 900-920` |
-| 006 | Random walk | B | walks streamed to the spool; per worker one walk and the choices of one step, as many as the largest degree, reserved (rmp #159) | `traversal.rs:941-1000` |
+| 004 | Path expansion and reachable subgraph | B\* / C | `path.expand`: replace edge flags `used: vec![false; m]` by the set of edges on the current path (≤ maxHops); `subgraph_nodes`: B; `subgraph_all`: C, one result row whose relationship list can hold all E edges (MAGE's result shape) plus `taken` O(E); the trail, the edges its nodes follow and the row of `path.expand` grow with each growth reserved (rmp #416); the queue, result and pending `Both` edges at their bounds, the relationships counted first, the lists and the row's encoding reserved at their lengths (rmp #173) | `traversal.rs:766, 815, 900-920` |
+| 006 | Random walk | B | walks streamed to the spool; per worker one walk with its row, 160 bytes per node for `walkLength` nodes (rmp #416), and the choices of one step, as many as the largest degree (rmp #159), reserved | `traversal.rs:941-1000` |
 | 007 | Topological sort | B | in-degrees O(N) | `kernels.rs:459-465` |
 | 008 | Ancestors and descendants | B | `seen` O(N); one row with an O(N) list | `traversal.rs:1094-1113` |
-| 009 | Reachability test | B | petgraph `has_path_connecting`, visit map O(N) | `traversal.rs:1127-1128` |
-| 011 | Dominators | B\* | petgraph `simple_fast` O(N); dominance-frontier lists `Vec<Vec<usize>>` (Σ\|DF\| can exceed N) → pairs `(v, u)` to a sorter keyed `v ‖ u` and deduplicated (`RunCsr`, `Equal::Dedupe`), read back per node | `traversal.rs:1147-1148, 1160-1188` |
+| 009 | Reachability test | B | breadth-first search, visit map and queue O(N); petgraph's `has_path_connecting` stacks up to E nodes (rmp #416) | `traversal.rs:1127-1128` |
+| 011 | Dominators | B\* | iteration over a breadth-first order, O(N), in place of petgraph's `simple_fast`, whose predecessor sets are O(E) (rmp #416); dominance-frontier lists `Vec<Vec<usize>>` (Σ\|DF\| can exceed N) → pairs `(v, u)` to a sorter keyed `v ‖ u` and deduplicated (`RunCsr`, `Equal::Dedupe`), read back per node | `traversal.rs:1147-1148, 1160-1188` |
 | 013 | Unweighted shortest paths | B | `bfs_tree` O(N) per source, sources sequential, rows spooled | `paths.rs:473-541` |
 | 014 | Dijkstra | B | `Tree` O(N), heap | `kernels.rs:239-245, 276-294`, `paths.rs:547-590` |
-| 015 | Bidirectional Dijkstra | B | two visit arrays, heaps O(N) | `paths.rs:628-632` |
-| 018 | A* | B | petgraph `astar` (score map O(N)); lat/lon read from disk node arrays | `paths.rs:726-740` |
+| 015 | Bidirectional Dijkstra | B | two trees and visit arrays O(N); two heaps, each growth reserved first (rmp #416) | `paths.rs:628-632` |
+| 018 | A* | B | petgraph `astar`, ported (rmp #416): scores and predecessors O(N), the heap with each growth reserved first; lat/lon read from disk node arrays | `paths.rs:726-740` |
 | 019 | Bellman-Ford | B | round arrays O(N) | `paths.rs:769-778` |
 | 020 | Negative-cycle detection | B | petgraph `find_negative_cycle`, ported (rmp #417): two arrays O(N) | `paths.rs`, `petgraph_negative_cycle` |
 | 021 | SPFA | B | petgraph `spfa` O(N) | `paths.rs:990-991` |
-| 023 | Delta-stepping | B | distances, buckets O(N); a phase's relaxation requests, at most one per row entry of the frontier, each block's vector at its count (rmp #173) | `paths.rs:1031-1035` |
+| 023 | Delta-stepping | B | distances O(N); buckets, whose entries are reserved as they grow (rmp #416); a phase's relaxation requests, at most one per row entry of the frontier, each block's vector at its count (rmp #173) | `paths.rs:1031-1035` |
 | 024 | Johnson | B\* | collected every source's distance array before the rewrite (n² f64 reserved, `paths.rs:1131-1146` at `4ca8972`) → each block writes its rows to its own spool, spools concatenated in block order (`Sched::map_spooled`) | `paths.rs:1128-1156` |
 | 025 | Floyd-Warshall | C | petgraph `floyd_warshall`, ported (rmp #417): one matrix of 8·N² bytes, read in order into the rows | `paths.rs`, `floyd` |
-| 026 | Seidel | C | `DMatrix<u64>` k×k (three of them) per component + result map: ≈ 24·k² B, k = largest component | `paths.rs:1261-1267, 1305-1316` |
+| 026 | Seidel | C | `DMatrix<u64>` k×k: four per component and one more per level of the recursion, as deep as the logarithm of its diameter, each reserved before it is allocated: 8·k²·(4 + levels) B per component of k nodes (rmp #416) | `paths.rs:1261-1267, 1305-1316` |
 | 027 | All-pairs shortest distances | B\* | same as 024 (n² f64 reserved before the rewrite, `paths.rs:1346-1362` at `4ca8972`) → `Sched::map_spooled` | `paths.rs:1342-1372` |
-| 028 | All shortest paths between nodes | B | Dijkstra tree O(N); predecessors computed per node from incoming edges | `paths.rs:1384-1469` |
+| 028 | All shortest paths between nodes | B | Dijkstra tree O(N); predecessors computed per node from incoming edges, kept for the nodes of the current path, each growth reserved; a node on the path is passed over, so a cycle of cost 0 does not extend it (rmp #416) | `paths.rs:1384-1469` |
 | 029 | Yen's k shortest paths | B\* | `removed_edges: vec![false; m]` per spur → set of removed edges (at most one per accepted route). The routes accepted, the candidates and the set of routes seen grow with `k`: each route is reserved when it is kept, so a `k` that memory cannot hold fails with 51N72 or 51N73. The spur routes of a round are computed by waves reserved at their bound: 1 MiB, or one route per worker (rmp #416) | `paths.rs`, `yens` |
 | 030 | Length of the k-th shortest path | B | petgraph `k_shortest_path`, ported (rmp #175): counter and scores O(N); the heap, at most one entry per row entry of each of a node's first k visits, grows with each growth reserved first | `paths.rs:1723`; petgraph `src/algo/k_shortest_path.rs` (counter `vec![0; node_count]`) |
-| 031 | All simple paths | B | visited O(N), DFS stack ≤ N; output spooled | `paths.rs:1870-1873` |
+| 031 | All simple paths | B | visited O(N), DFS stack ≤ N, with the edges each of its nodes follows, each growth reserved (rmp #416); output spooled | `paths.rs:1870-1873` |
 | 032 | Longest path in a DAG | B | O(N) arrays | `paths.rs:1939-1940` |
 | 034 | Degree centrality | B | values O(N) (8 B/node) | `centrality.rs:263` |
 | 035 | Betweenness centrality | B\* | per worker `sigma`, `delta`, `dist`, `settled` O(N) and `preds: Vec<Vec<usize>>` O(E) → recompute predecessors over incoming edges (`dist[v] + c == dist[w]`, v settled before w); proof obligation: bit-identical deltas (outer accumulation order unchanged) | `centrality.rs:332-342, 473-480` |
@@ -278,7 +278,7 @@ Rule: TS-25 Memory ([algorithms.md](algorithms.md#ts-25-graph-algorithms)). Sour
 | 090 | Articulation points | B\* | `low_link` arrays O(N); its adjacency copy `adj: Vec<Vec<usize>>` O(E) → derived sorted CSR on disk | `components.rs:704-711` |
 | 091 | Bridges | B\* | as 090 | `components.rs:826-850` |
 | 093 | k-core decomposition | B | `degree`, `core` O(N) | `components.rs:864-871` |
-| 105 | Node similarity | B | `admitted` O(N), top-k lists O(N·topK); time up to O(N²) | `similarity.rs:444-578` |
+| 105 | Node similarity | B | `admitted` O(N), top-k lists and the pairs of the result O(N·topK), reserved at their number (rmp #416); time up to O(N²) | `similarity.rs:444-578` |
 | 106 | K-nearest neighbours | B | lists, their split and its reverse lists O(N·topK); per worker, what the nodes of one block join and the similarities of at most about 65 536 pairs, applied to the lists before the next pairs are compared (rmp #418) | `similarity.rs`, `knn` |
 | 107 | Vector similarity functions | A | argument lists only | `functions.rs:171-219` |
 | 112 | Adamic-Adar | A\* | two neighbour `BTreeSet`s O(degree) → k-way merge of the sorted `(node, dir, type)` adjacency sub-ranges (each sorted by neighbour); degrees by counting | `functions.rs:373-498` |
