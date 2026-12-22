@@ -37,6 +37,7 @@ use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::Offset;
 
 use super::{DayToSecond, Point, Srid, Value, ZonedDateTime, ZonedTime, nanos_of_day};
+use crate::storage::btree::node;
 use crate::sync::Arc;
 
 const NULL: u8 = 0;
@@ -76,8 +77,47 @@ pub(crate) enum TooLarge {
     Range,
 }
 
-fn put_varint(out: &mut Vec<u8>, v: u64) {
-    crate::storage::btree::node::put_varint(out, v);
+/// What the encoder writes to: the bytes ([`Vec`]), or only their number
+/// ([`Length`]).
+trait Out {
+    fn byte(&mut self, b: u8);
+    fn bytes(&mut self, b: &[u8]);
+    fn varint(&mut self, v: u64);
+}
+
+impl Out for Vec<u8> {
+    fn byte(&mut self, b: u8) {
+        self.push(b);
+    }
+
+    fn bytes(&mut self, b: &[u8]) {
+        self.extend_from_slice(b);
+    }
+
+    fn varint(&mut self, v: u64) {
+        node::put_varint(self, v);
+    }
+}
+
+/// The number of bytes an encoding takes, none of which is kept.
+struct Length(u64);
+
+impl Out for Length {
+    fn byte(&mut self, _: u8) {
+        self.0 += 1;
+    }
+
+    fn bytes(&mut self, b: &[u8]) {
+        self.0 += b.len() as u64;
+    }
+
+    fn varint(&mut self, v: u64) {
+        self.0 += node::varint_len(v) as u64;
+    }
+}
+
+fn put_varint(out: &mut impl Out, v: u64) {
+    out.varint(v);
 }
 
 fn zigzag(v: i64) -> u64 {
@@ -104,22 +144,22 @@ fn width(class: u8) -> usize {
     [0, 1, 2, 4, 8][usize::from(class)]
 }
 
-fn put_uint(out: &mut Vec<u8>, v: u64, class: u8) {
-    out.extend_from_slice(&v.to_le_bytes()[..width(class)]);
+fn put_uint(out: &mut impl Out, v: u64, class: u8) {
+    out.bytes(&v.to_le_bytes()[..width(class)]);
 }
 
 /// The class and bytes of a length or count, at most `u32`.
-fn put_len(out: &mut Vec<u8>, header: u8, n: usize) -> Result<(), TooLarge> {
+fn put_len(out: &mut impl Out, header: u8, n: usize) -> Result<(), TooLarge> {
     let n = u32::try_from(n).map_err(|_| TooLarge::Size)?;
     let class = width_class(u64::from(n)).min(3);
-    out.push(header << 3 | class);
+    out.byte(header << 3 | class);
     put_uint(out, u64::from(n), class);
     Ok(())
 }
 
 /// Appends a value as header byte and payload.
-fn put_value(out: &mut Vec<u8>, v: &Value) -> Result<(), TooLarge> {
-    let head = |out: &mut Vec<u8>, tag: u8, class: u8| out.push(tag << 3 | class);
+fn put_value<O: Out>(out: &mut O, v: &Value) -> Result<(), TooLarge> {
+    let head = |out: &mut O, tag: u8, class: u8| out.byte(tag << 3 | class);
     match v {
         Value::Null => head(out, NULL, 0),
         Value::Bool(b) => head(out, BOOL, u8::from(*b)),
@@ -143,19 +183,19 @@ fn put_value(out: &mut Vec<u8>, v: &Value) -> Result<(), TooLarge> {
             let narrow = *f as f32;
             if f64::from(narrow).to_bits() == f.to_bits() {
                 head(out, FLOAT, 3);
-                out.extend_from_slice(&narrow.to_le_bytes());
+                out.bytes(&narrow.to_le_bytes());
             } else {
                 head(out, FLOAT, 4);
-                out.extend_from_slice(&f.to_le_bytes());
+                out.bytes(&f.to_le_bytes());
             }
         }
         Value::String(s) => {
             put_len(out, STRING, s.len())?;
-            out.extend_from_slice(s.as_bytes());
+            out.bytes(s.as_bytes());
         }
         Value::Bytes(b) => {
             put_len(out, BYTES, b.len())?;
-            out.extend_from_slice(b);
+            out.bytes(b);
         }
         Value::List(items) => {
             put_len(out, LIST, items.len())?;
@@ -168,7 +208,7 @@ fn put_value(out: &mut Vec<u8>, v: &Value) -> Result<(), TooLarge> {
             for (name, value) in fields.iter() {
                 u32::try_from(name.len()).map_err(|_| TooLarge::Size)?;
                 put_varint(out, name.len() as u64);
-                out.extend_from_slice(name.as_bytes());
+                out.bytes(name.as_bytes());
                 put_value(out, value)?;
             }
         }
@@ -227,7 +267,7 @@ fn put_value(out: &mut Vec<u8>, v: &Value) -> Result<(), TooLarge> {
             // same on a host without the zone or with other rules (TS-21).
             if let Some(n) = name {
                 put_varint(out, n.len() as u64);
-                out.extend_from_slice(n.as_bytes());
+                out.bytes(n.as_bytes());
             }
             put_varint(out, zigzag(i64::from(z.zoned.offset().seconds())));
         }
@@ -247,17 +287,17 @@ fn put_value(out: &mut Vec<u8>, v: &Value) -> Result<(), TooLarge> {
             head(out, POINT, 0);
             put_varint(out, u64::from(p.srid().code()));
             for c in p.coords() {
-                out.extend_from_slice(&c.to_le_bytes());
+                out.bytes(&c.to_le_bytes());
             }
         }
     }
     Ok(())
 }
 
-fn put_date(out: &mut Vec<u8>, d: Date) {
+fn put_date(out: &mut impl Out, d: Date) {
     put_varint(out, zigzag(i64::from(d.year())));
-    out.push(d.month() as u8);
-    out.push(d.day() as u8);
+    out.byte(d.month() as u8);
+    out.byte(d.day() as u8);
 }
 
 /// Encodes a record with `labels` and properties `props` (key token,
@@ -312,11 +352,34 @@ pub(crate) fn encode(
 
 /// The bytes `v` takes in the record encoding: its header and payload
 /// (TS-21), the measure of the byte limit (FR-LIM-002). A value the
-/// encoding cannot hold is measured by what it wrote before failing.
+/// encoding cannot hold is measured by what it writes before failing.
+///
+/// The encoder counts them without writing them: a value of shared parts may
+/// take far more bytes encoded than in memory (rmp #411).
 pub(crate) fn value_size(v: &Value) -> u64 {
-    let mut out = Vec::new();
-    let _ = put_value(&mut out, v);
-    out.len() as u64
+    let mut n = Length(0);
+    let _ = put_value(&mut n, v);
+    n.0
+}
+
+/// The memory that decoding a value takes on the heap (TS-20 Rows in
+/// flight).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Built {
+    /// The bytes of the value, besides its own slot.
+    pub(crate) bytes: u64,
+    /// The bytes of its lists, records and paths. Each is read into a
+    /// vector, which holds up to twice them, and then copied.
+    pub(crate) copied: u64,
+}
+
+impl Built {
+    /// Adds a shared slice of `n` elements of `size` bytes.
+    fn slice(&mut self, size: usize, n: usize) {
+        let bytes = size as u64 * n as u64;
+        self.bytes += 16 + bytes;
+        self.copied += bytes;
+    }
 }
 
 /// A cursor over encoded bytes; every read is checked.
@@ -659,6 +722,58 @@ impl Reader<'_> {
         Some(items)
     }
 
+    /// Skips the value whose header byte `h` was just read and adds to `s`
+    /// what [`Reader::payload`] would build for it.
+    fn built(&mut self, h: u8, depth: u32, s: &mut Built) -> Option<()> {
+        if depth > self.max_depth {
+            return None;
+        }
+        let (tag, class) = (h >> 3, h & 7);
+        match tag {
+            STRING | BYTES => {
+                let n = self.len(class)?;
+                self.take(n)?;
+                s.bytes += 16 + n as u64;
+            }
+            LIST => {
+                let n = self.len(class)?;
+                s.slice(size_of::<Value>(), n);
+                for _ in 0..n {
+                    let h = self.byte()?;
+                    self.built(h, depth + 1, s)?;
+                }
+            }
+            RECORD => {
+                let n = self.len(class)?;
+                s.slice(size_of::<(Arc<str>, Value)>(), n);
+                for _ in 0..n {
+                    let len = usize::try_from(self.varint()?).ok()?;
+                    self.take(len)?;
+                    s.bytes += 16 + len as u64;
+                    let h = self.byte()?;
+                    self.built(h, depth + 1, s)?;
+                }
+            }
+            PATH => {
+                let n = self.len(class)?;
+                s.slice(size_of::<u64>(), n);
+                for _ in 0..n {
+                    self.varint()?;
+                }
+            }
+            _ => {
+                self.skip(h, depth, false)?;
+                // As `query::exec::value_bytes` counts them.
+                s.bytes += match tag {
+                    POINT => 32,
+                    ZONED_DATE_TIME => 96,
+                    _ => 0,
+                };
+            }
+        }
+        Some(())
+    }
+
     /// Reads the next property's header byte and key, `prev` being the
     /// previous key: the key delta rules of [`decode`].
     fn prop_head(&mut self, prev: Option<u64>) -> Option<(u8, u64)> {
@@ -864,6 +979,21 @@ pub(crate) fn decode_value(b: &[u8]) -> Option<(Value, usize)> {
     Some((v, r.at))
 }
 
+/// What [`decode_value`] builds from the start of `b`, and the bytes it
+/// takes, without building it. `None` only for bytes [`decode_value`]
+/// refuses.
+pub(crate) fn value_built(b: &[u8]) -> Option<(Built, usize)> {
+    let mut r = Reader {
+        b,
+        at: 0,
+        max_depth: ROW_DEPTH,
+    };
+    let mut s = Built::default();
+    let h = r.byte()?;
+    r.built(h, 0, &mut s)?;
+    Some((s, r.at))
+}
+
 /// Appends the row `row` (TS-21 Row codec): its slot count as a varint,
 /// then each slot as [`encode_value`] writes it.
 ///
@@ -879,6 +1009,32 @@ pub(crate) fn encode_row(row: &[Value], out: &mut Vec<u8>) -> Result<(), TooLarg
     Ok(())
 }
 
+/// The slots a decoded row has room for before any is read: a damaged count
+/// allocates no more.
+const ROW_SLOTS: usize = 1024;
+
+/// What [`decode_row`] builds from `b`, without building it. The slots of
+/// the row count only as copied, and only past [`ROW_SLOTS`], where their
+/// vector grows: its owner charges them. `None` only for bytes
+/// [`decode_row`] refuses.
+pub(crate) fn row_built(b: &[u8]) -> Option<Built> {
+    let mut r = Reader {
+        b,
+        at: 0,
+        max_depth: ROW_DEPTH,
+    };
+    let n = usize::try_from(r.varint()?).ok()?;
+    let mut s = Built::default();
+    if n > ROW_SLOTS {
+        s.copied = size_of::<Value>() as u64 * n as u64;
+    }
+    for _ in 0..n {
+        let h = r.byte()?;
+        r.built(h, 0, &mut s)?;
+    }
+    Some(s)
+}
+
 /// Decodes a row [`encode_row`] wrote, which must take all of `b`. `None`
 /// for malformed bytes.
 pub(crate) fn decode_row(b: &[u8]) -> Option<Vec<Value>> {
@@ -888,7 +1044,7 @@ pub(crate) fn decode_row(b: &[u8]) -> Option<Vec<Value>> {
         max_depth: ROW_DEPTH,
     };
     let n = usize::try_from(r.varint()?).ok()?;
-    let mut row = Vec::with_capacity(n.min(1024));
+    let mut row = Vec::with_capacity(n.min(ROW_SLOTS));
     for _ in 0..n {
         row.push(r.value(0)?);
     }

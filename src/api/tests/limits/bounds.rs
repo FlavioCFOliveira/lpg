@@ -608,26 +608,37 @@ fn largest(extra: usize) -> Value {
     Value::List(parts.into())
 }
 
-/// rmp #411, criterion 4: the largest value there is, 1 GiB, is accepted; one
-/// byte more is refused. An operator that would spill it under a smaller cap
-/// fails for memory.
+/// rmp #411, criterion 4: the largest value there is, 1 GiB in 2 MiB of shared
+/// parts, is accepted, and returned within the cap and the allowance of a
+/// statement: its size was measured by encoding it. One byte more is
+/// refused. An operator that would spill it under a smaller cap fails for
+/// memory.
 #[test]
 fn the_largest_value_is_accepted_and_spilled_only_within_the_cap() {
+    const DB_CAP: u64 = 64 << 20;
     from_a_small_stack(
         "the_largest_value_is_accepted_and_spilled_only_within_the_cap",
         || {
             current(async {
                 let d = graph_dir();
-                let (db, _) = database(d.path(), 64 << 20).await;
+                let (db, _) = database(d.path(), DB_CAP).await;
                 without_wrapper(&db);
                 let s = session(&db, OWNER).await;
                 let v = largest(0);
-                // Counted, not returned: a stream encodes each value it returns
-                // to know its size (`record::value_size`).
-                let count = "RETURN CARDINALITY($p) AS x";
-                let got = rows_with(&s, count, param("p", v.clone())).await;
-                assert_eq!(got.unwrap(), [[Value::Int(1024)]]);
-                let e = rows_with(&s, count, param("p", largest(1))).await;
+                let gql = "RETURN $p AS x";
+                // Loads the pages of the code.
+                rows_with(&s, gql, param("p", shared(4))).await.unwrap();
+                let files = memory("RssFile");
+                std::fs::write("/proc/self/clear_refs", "5").unwrap();
+                let got = rows_with(&s, gql, param("p", v.clone())).await.unwrap();
+                let heap = memory("VmHWM").saturating_sub(files);
+                println!("returned with at most {heap} bytes of heap");
+                assert!(heap <= DB_CAP + ALLOWANCE, "{heap} bytes of heap");
+                let [Value::List(back)] = &got[0][..] else {
+                    panic!("no list")
+                };
+                assert!(matches!(&v, Value::List(l) if Arc::ptr_eq(l, back)));
+                let e = rows_with(&s, gql, param("p", largest(1))).await;
                 assert_eq!(e.unwrap_err().code(), "22N11");
                 for tail in SPILLED {
                     let text = format!("FOR i IN [1, 2] LET x = $p {tail}");

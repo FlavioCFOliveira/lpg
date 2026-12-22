@@ -1157,6 +1157,73 @@ lpg_test! {
     }
 }
 
+lpg_test! {
+    /// rmp #411, #415: the size of a value's encoding, computed without it,
+    /// is the length of what the encoder writes, and what a decoded value
+    /// takes, computed from its encoding, is what the value holds: for every
+    /// type, the edge values, 20 000 seeded random values, and values at the
+    /// limits of each width of a number and of a length.
+    fn the_sizes_of_an_encoding_equal_what_is_written_and_built(ctx) {
+        let mut values = every_type();
+        values.extend(codec_edge_values());
+        let mut rng = ctx.stream("values");
+        values.extend((0..20_000).map(|_| random_value(&mut rng, 0)));
+        for bits in 0..64 {
+            for n in [(1u64 << bits) - 1, 1 << bits] {
+                values.extend([
+                    Value::Int(n as i64),
+                    Value::Int((n as i64).wrapping_neg()),
+                    Value::Node(n),
+                    Value::Edge(n),
+                    Value::Path(vec![n, 0, n].into()),
+                    Value::YearToMonth(n as i64),
+                    Value::DayToSecond(DayToSecond { seconds: n as i64, nanos: 999_999_999 }),
+                ]);
+            }
+        }
+        for n in [0, 1, 127, 128, 255, 256, 65_535, 65_536] {
+            let text = "x".repeat(n);
+            values.extend([
+                Value::string(&text),
+                Value::Bytes(text.as_bytes().into()),
+                Value::List(vec![Value::Int(1); n].into()),
+                Value::Path(vec![300; n].into()),
+                Value::Record(vec![(Arc::from(text.as_str()), Value::Null)].into()),
+                Value::Record(vec![(Arc::from("a"), Value::Bool(true)); n].into()),
+            ]);
+        }
+        let slot = size_of::<Value>() as u64;
+        for v in &values {
+            let mut b = Vec::new();
+            record::encode_value(v, &mut b).unwrap();
+            assert_eq!(record::value_size(v), b.len() as u64, "{v:?}");
+            let (built, n) = record::value_built(&b).unwrap();
+            assert_eq!(n, b.len(), "{v:?}");
+            let held = crate::query::exec::value_bytes(v) as u64;
+            assert_eq!(slot + built.bytes, held, "{v:?}");
+            assert!(built.copied <= built.bytes, "{v:?}");
+        }
+        for row in values.chunks(7) {
+            let mut b = Vec::new();
+            record::encode_row(row, &mut b).unwrap();
+            let held = row.iter().map(crate::query::exec::value_bytes).sum::<usize>() as u64;
+            let built = record::row_built(&b).unwrap();
+            assert_eq!(slot * row.len() as u64 + built.bytes, held);
+        }
+        // A value that cannot be encoded: the bytes before the failure.
+        let refused = Value::List(
+            vec![
+                Value::Int(1),
+                Value::DayToSecond(DayToSecond { seconds: 0, nanos: u32::MAX }),
+            ]
+            .into(),
+        );
+        let mut b = Vec::new();
+        assert!(record::encode_value(&refused, &mut b).is_err());
+        assert_eq!(record::value_size(&refused), b.len() as u64);
+    }
+}
+
 /// The sort key of `values` under `desc` (TS-20 Sort): each value's order
 /// encoding, then `seq` in eight big-endian bytes.
 fn sort_key(values: &[Value], desc: &[bool], seq: u64) -> Vec<u8> {

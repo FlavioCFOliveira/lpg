@@ -745,7 +745,10 @@ impl Repeat {
         }
         // A later spill at this depth writes it again before it is read.
         map.remove_mem(&key);
-        let row = decode_row(&val).ok_or_else(corrupt)?;
+        let mark = cx.mark();
+        let row = cx.decode_row(&val)?;
+        // A frame is one long row, which goes to no batch.
+        cx.build((size_of::<Value>() * row.len()) as u64)?;
         let per = 1 + self.spec.groups.len();
         if row.len() % per != 0 {
             return Err(corrupt());
@@ -754,6 +757,8 @@ impl Repeat {
             .chunks(per)
             .map(|c| Hop::take(c, per - 1))
             .collect::<Result<Vec<_>, _>>()?;
+        drop(row);
+        cx.forget(mark);
         self.push_frame(cx, w, hops)
     }
 
@@ -1194,8 +1199,7 @@ impl Repeat {
         while !self.out.full(cx) {
             match s.next(&mut self.ws, cx)? {
                 Some(rec) => {
-                    self.out
-                        .push_built(cx, rec.len() as u64, || decode_row(rec).ok_or_else(corrupt))?;
+                    self.out.push_decoded(cx, rec)?;
                 }
                 None => {
                     s.close(&mut self.ws);
