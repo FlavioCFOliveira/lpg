@@ -4,13 +4,16 @@
 //! recovery, garbage collection, indexes and constraints.
 
 use super::tests::support::{error, rows, rows_in};
+use rand::RngExt;
+
 use super::{Params, collect, explain, run};
 use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
+use crate::error::Error;
 use crate::index::{Entity, SchemaKind};
 use crate::storage::engine::Engine;
 use crate::test_support::lpg_test;
-use crate::tx::Isolation;
 use crate::tx::tests::{db, pause_gc, reopen};
+use crate::tx::{Isolation, Transaction};
 use crate::types::Value;
 
 use super::tests::support::session;
@@ -578,42 +581,249 @@ fn the_edges_of_a_relabelled_node_are_checked_in_bounds() {
     drop(tx);
 }
 
-/// rmp #432: of a serializable transaction that changes the labels of a node
-/// and one that inserts an edge at it, at the same time, only the first to
-/// commit does, in either order and for both directions of the edge.
+/// Fails unless every edge of graph `h` ([`labelled_graph`]) has a type.
+fn assert_typed(e: &Engine, what: &str) {
+    for p in ["(:B)-[:R]->()", "()-[:R]->(:B)", "(:B)-[:T]->()"] {
+        assert_eq!(in_h(e, p), 0, "{what}: {p}");
+    }
+    let (s, t) = ("()-[:S]->()", "()-[:T]->()");
+    assert_eq!(in_h(e, s), in_h(e, "(:B)-[:S]->(:B)"), "{what}: {s}");
+    assert_eq!(in_h(e, t), in_h(e, "()-[:T]->(:B)"), "{what}: {t}");
+    integrity(e);
+}
+
+/// Runs `text` in `tx`; the error of the statement.
+fn in_tx(tx: &mut Transaction, text: &str) -> Result<(), Error> {
+    rows_in(tx, text, &Params::new()).map(drop)
+}
+
+/// Waits until `n` lock requests of `e` wait.
+fn until_waiting(e: &Engine, n: usize) {
+    crate::test_support::wait_until("lock requests wait", || e.core().mvcc.locks.waiting() >= n);
+}
+
+const ISOLATIONS: [Isolation; 2] = [Isolation::Serializable, Isolation::Snapshot];
+
+/// rmp #432: of a transaction that changes the labels of a node and one that
+/// inserts an edge at it, only the first commits, the other fails with
+/// 25N11, and no edge is left without a type: for every pair of isolation
+/// modes, for the source and the target of the edge, whichever goes first,
+/// and whether the second waits for the first or starts its statement, on an
+/// older snapshot, after the first has committed.
 #[test]
 fn a_label_change_and_an_edge_insertion_do_not_both_commit() {
     let (_d, e) = db();
     labelled_graph(&e);
     let mut k = 0;
-    for label_first in [true, false] {
+    for (first_mode, second_mode) in ISOLATIONS
+        .into_iter()
+        .flat_map(|a| ISOLATIONS.map(|b| (a, b)))
+    {
         for insert in ["(a)-[:R]->(b)", "(b)-[:R]->(a)"] {
-            let (a, b) = (k, k + 1);
-            k += 2;
-            rows(
-                &e,
-                &format!("USE h INSERT (:A {{k: {a}}}), (:A {{k: {b}}})"),
-            );
-            let mut relabel = e.begin(Isolation::Serializable).unwrap();
-            let mut connect = e.begin(Isolation::Serializable).unwrap();
-            let q = format!("USE h MATCH (n {{k: {a}}}) SET n:B");
-            rows_in(&mut relabel, &q, &Params::new()).unwrap();
-            let q = format!("USE h MATCH (a {{k: {a}}}), (b {{k: {b}}}) INSERT {insert}");
-            rows_in(&mut connect, &q, &Params::new()).unwrap();
-            let (first, second) = if label_first {
-                (relabel, connect)
-            } else {
-                (connect, relabel)
-            };
-            let what = format!("{insert}, label change first: {label_first}");
-            first.commit().unwrap_or_else(|err| panic!("{what}: {err}"));
-            let err = crate::error::Error::from(second.commit().expect_err(&what));
-            assert_eq!(err.code(), "25N11", "{what}: {err}");
-            assert_eq!(in_h(&e, "(:B)-[:R]->()"), 0, "{what}");
-            assert_eq!(in_h(&e, "()-[:R]->(:B)"), 0, "{what}");
+            for (label_first, waits) in [(true, true), (true, false), (false, true), (false, false)]
+            {
+                let what = format!(
+                    "{first_mode:?} then {second_mode:?}, {insert}, label change first: \
+                     {label_first}, waits: {waits}"
+                );
+                let (a, b) = (k, k + 1);
+                k += 2;
+                rows(
+                    &e,
+                    &format!("USE h INSERT (:A {{k: {a}}}), (:A {{k: {b}}})"),
+                );
+                let relabel = format!("USE h MATCH (n {{k: {a}}}) SET n:B");
+                let connect = format!("USE h MATCH (a {{k: {a}}}), (b {{k: {b}}}) INSERT {insert}");
+                let (q1, q2) = if label_first {
+                    (relabel, connect)
+                } else {
+                    (connect, relabel)
+                };
+                let mut first = e.begin(first_mode).unwrap();
+                let mut second = e.begin(second_mode).unwrap();
+                in_tx(&mut first, &q1).unwrap_or_else(|err| panic!("{what}: {err}"));
+                let r = if waits {
+                    std::thread::scope(|s| {
+                        let t = s.spawn(|| in_tx(&mut second, &q2));
+                        until_waiting(&e, 1);
+                        first.commit().unwrap();
+                        t.join().unwrap()
+                    })
+                } else {
+                    first.commit().unwrap();
+                    in_tx(&mut second, &q2)
+                };
+                let err = r.expect_err(&what);
+                assert_eq!(err.code(), "25N11", "{what}: {err}");
+                drop(second);
+                let (labels, edges) = if label_first { (1, 0) } else { (0, 1) };
+                assert_eq!(in_h(&e, &format!("(:B {{k: {a}}})")), labels, "{what}");
+                assert_eq!(in_h(&e, &format!("({{k: {a}}})-[]-()")), edges, "{what}");
+                assert_typed(&e, &what);
+            }
         }
     }
+}
+
+/// rmp #432: a commit after the snapshot that leaves the edge its type fails
+/// nothing: a change of an endpoint's properties, a label added and removed
+/// again, and an edge inserted and deleted again at the node whose labels
+/// change.
+#[test]
+fn later_commits_that_keep_the_type_fail_nothing() {
+    let (_d, e) = db();
+    labelled_graph(&e);
+    rows(&e, "USE h INSERT (:A {k: 1}), (:A {k: 2}), (:A {k: 3})");
+    let mut tx = e.begin(Isolation::Snapshot).unwrap();
+    rows(&e, "USE h MATCH (n {k: 1}) SET n.x = 1");
+    rows(&e, "USE h MATCH (n {k: 2}) SET n:B");
+    rows(&e, "USE h MATCH (n {k: 2}) REMOVE n:B");
+    in_tx(
+        &mut tx,
+        "USE h MATCH (a {k: 1}), (b {k: 2}) INSERT (a)-[:R]->(b), (b)-[:R]->(a)",
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let mut tx = e.begin(Isolation::Snapshot).unwrap();
+    rows(
+        &e,
+        "USE h MATCH (a {k: 3}), (b {k: 2}) INSERT (a)-[:R]->(b), (b)-[:R]->(a)",
+    );
+    rows(&e, "USE h MATCH ({k: 3})-[r]-() DELETE r");
+    in_tx(&mut tx, "USE h MATCH (n {k: 3}) SET n:B").unwrap();
+    tx.commit().unwrap();
+    assert_eq!(in_h(&e, "(:B {k: 3})"), 1);
+    assert_eq!(in_h(&e, "()-[:R]->()"), 2);
+    assert_typed(&e, "after both");
+}
+
+/// rmp #432: a label change in a graph of an open type, or of a closed type
+/// without edge types, takes no lock that an edge insertion waits for: both
+/// run at once and both commit.
+#[test]
+fn a_label_change_in_an_open_graph_waits_for_no_edge() {
+    let (_d, e) = db();
+    rows(&e, "INSERT (:A {k: 1}), (:A {k: 2})");
+    let mut connect = e.begin(Isolation::Snapshot).unwrap();
+    let mut relabel = e.begin(Isolation::Snapshot).unwrap();
+    let q = "MATCH (a {k: 1}), (b {k: 2}) INSERT (a)-[:R]->(b)";
+    in_tx(&mut connect, q).unwrap();
+    in_tx(&mut relabel, "MATCH (n {k: 1}) SET n:B").unwrap();
+    connect.commit().unwrap();
+    relabel.commit().unwrap();
+    assert_eq!(one(&e, "MATCH (:B)-[:R]->(:A) RETURN count(*) AS c"), 1);
     integrity(&e);
+}
+
+/// rmp #432: two transactions that each inserted an edge at a node, and so
+/// hold its existence lock in S mode, and then each change its labels, do not
+/// wait for each other for ever: the second to ask fails with 50N05, and the
+/// first goes on, to fail with G2000 for its own edge.
+#[test]
+fn two_upgrades_to_a_label_change_end_by_deadlock_detection() {
+    let (_d, e) = db();
+    labelled_graph(&e);
+    rows(&e, "USE h INSERT (:A {k: 1}), (:A {k: 2})");
+    let connect = "USE h MATCH (a {k: 1}), (b {k: 2}) INSERT (a)-[:R]->(b)";
+    let relabel = "USE h MATCH (n {k: 1}) SET n:B";
+    let mut one = e.begin(Isolation::Snapshot).unwrap();
+    let mut two = e.begin(Isolation::Snapshot).unwrap();
+    in_tx(&mut one, connect).unwrap();
+    in_tx(&mut two, connect).unwrap();
+    std::thread::scope(|s| {
+        let t = s.spawn(|| in_tx(&mut one, relabel).unwrap_err());
+        until_waiting(&e, 1);
+        let err = in_tx(&mut two, relabel).unwrap_err();
+        assert_eq!(err.code(), "50N05", "{err}");
+        let err = t.join().unwrap();
+        assert_eq!(err.code(), "G2000", "{err}");
+    });
+    drop((one, two));
+    assert_typed(&e, "after the deadlock");
+}
+
+lpg_test! {
+    /// rmp #432: four writers of both isolation modes insert and delete
+    /// edges and change labels and properties at a few nodes at once, one to
+    /// three statements in each transaction. Each transaction commits or
+    /// fails for its data, a conflict or a deadlock, and at the end every
+    /// edge has its type.
+    fn concurrent_writers_keep_a_closed_graph_in_its_type(ctx) {
+        const NODES: u32 = 5;
+        let (_d, e) = db();
+        labelled_graph(&e);
+        for k in 0..NODES {
+            rows(&e, &format!("USE h INSERT (:A {{k: {k}}})"));
+        }
+        let n = ctx.at_least(150);
+        let streams: Vec<_> = (0..4).map(|w| ctx.stream(&format!("writer {w}"))).collect();
+        let done: Vec<[usize; 3]> = std::thread::scope(|s| {
+            let writers: Vec<_> = streams
+                .into_iter()
+                .map(|mut rng| {
+                    let e = &e;
+                    s.spawn(move || {
+                        // Committed label changes and insertions, conflicts.
+                        let mut done = [0usize; 3];
+                        for _ in 0..n {
+                            let mut tx = e.begin(ISOLATIONS[rng.random_range(0..2)]).unwrap();
+                            let mut ops = [0usize; 2];
+                            let mut r = Ok(());
+                            for _ in 0..rng.random_range(1..=3) {
+                                let (i, j) =
+                                    (rng.random_range(0..NODES), rng.random_range(0..NODES));
+                                let q = match rng.random_range(0..8) {
+                                    0..=2 => {
+                                        ops[1] += 1;
+                                        let l = ["R", "S", "T"][rng.random_range(0..3)];
+                                        format!(
+                                            "MATCH (a {{k: {i}}}), (b {{k: {j}}}) \
+                                             INSERT (a)-[:{l}]->(b)"
+                                        )
+                                    }
+                                    3 => format!("MATCH (n {{k: {i}}}) SET n.x = {j}"),
+                                    4 | 5 => format!("MATCH ({{k: {i}}})-[r]-() DELETE r"),
+                                    c => {
+                                        ops[0] += 1;
+                                        let c = ["SET", "REMOVE"][c - 6];
+                                        format!("MATCH (n {{k: {i}}}) {c} n:B")
+                                    }
+                                };
+                                r = in_tx(&mut tx, &format!("USE h {q}"));
+                                if r.is_err() {
+                                    break;
+                                }
+                            }
+                            let r = match r {
+                                Ok(()) => tx.commit().map(drop).map_err(Error::from),
+                                Err(err) => Err(err),
+                            };
+                            match r {
+                                Ok(()) => {
+                                    done[0] += ops[0];
+                                    done[1] += ops[1];
+                                }
+                                Err(err) => {
+                                    assert!(
+                                        ["G2000", "25N11", "50N05"].contains(&err.code()),
+                                        "{err}"
+                                    );
+                                    done[2] += usize::from(err.code() != "G2000");
+                                }
+                            }
+                        }
+                        done
+                    })
+                })
+                .collect();
+            writers.into_iter().map(|w| w.join().unwrap()).collect()
+        });
+        println!("label changes, insertions, conflicts by writer: {done:?}");
+        for (i, what) in ["label changes", "insertions"].into_iter().enumerate() {
+            assert!(done.iter().any(|d| d[i] > 0), "no {what}: {done:?}");
+        }
+        assert_typed(&e, "at the end");
+    }
 }
 
 lpg_test! {
@@ -683,12 +893,7 @@ lpg_test! {
         let b = nodes.iter().filter(|b| **b).count() as i64;
         assert_eq!((in_h(&e, "(n)"), in_h(&e, "(n:B)")), (nodes.len() as i64, b));
         assert_eq!(in_h(&e, "()-[]->()"), edges.len() as i64);
-        for p in ["(:B)-[:R]->()", "()-[:R]->(:B)", "(:B)-[:T]->()"] {
-            assert_eq!(in_h(&e, p), 0, "{p}");
-        }
-        assert_eq!(in_h(&e, "()-[:S]->()"), in_h(&e, "(:B)-[:S]->(:B)"));
-        assert_eq!(in_h(&e, "()-[:T]->()"), in_h(&e, "()-[:T]->(:B)"));
-        integrity(&e);
+        assert_typed(&e, "at the end");
     }
 }
 
