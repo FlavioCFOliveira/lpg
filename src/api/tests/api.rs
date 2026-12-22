@@ -480,6 +480,10 @@ fn a_dropped_stream_returns_its_memory() {
         let q = "MATCH (n:S) RETURN n.v AS v ORDER BY v DESC";
         // Warm: the pages the query reads are in the pool.
         assert_eq!(rows(&s, q).await.len(), 2000);
+        // The collector frees what the insert left (its chunk's charge, the
+        // committed-write summaries) at any time: paused, so that only the
+        // stream changes the level between the two readings (rmp #424).
+        crate::tx::tests::pause_gc(&engine);
         let before = acc.used();
         let mut st = s
             .execute(

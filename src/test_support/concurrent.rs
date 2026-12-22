@@ -973,6 +973,18 @@ pub(crate) fn shuttle_config() -> shuttle::Config {
     c
 }
 
+/// `shuttle::check_random` with [`shuttle_config`]'s stacks: every
+/// `shuttle` test outside the harness uses it, never `check_random`, whose
+/// default stack overflows in the engine (rmp #423).
+#[cfg(all(shuttle, not(loom)))]
+pub(crate) fn check_random(f: impl Fn() + Send + Sync + 'static, iterations: usize) {
+    shuttle::Runner::new(
+        shuttle::scheduler::RandomScheduler::new(iterations),
+        shuttle_config(),
+    )
+    .run(f);
+}
+
 /// Runs `w` under `iterations` random `shuttle` schedules seeded with the
 /// run seed of `ctx`: `shuttle::check_random_with_seed`'s scheduler
 /// (`RandomScheduler::new_from_seed`) with [`shuttle_config`]'s stacks, on

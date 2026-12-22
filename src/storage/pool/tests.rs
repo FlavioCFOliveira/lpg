@@ -1369,7 +1369,7 @@ fn loom_pin_admission_never_takes_a_credit_owners_frames() {
 #[cfg(all(shuttle, not(loom)))]
 #[test]
 fn shuttle_pin_admission_keeps_a_credit_owners_frames() {
-    ::shuttle::check_random(
+    crate::test_support::concurrent::check_random(
         || {
             let (_dir, e, hog, r, pages) = credit_engine(1, 0);
             let pool = e.pool();
