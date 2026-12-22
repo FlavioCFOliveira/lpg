@@ -123,7 +123,7 @@ use nalgebra::DMatrix;
 use petgraph::visit::EdgeRef;
 
 use super::config::{Def, Key, PATH_WRITE as PATH_WRITE_KEYS, Ty};
-use super::kernels::{self, MinScored, NONE, Tree, id_value, node_index, path_row};
+use super::kernels::{self, MinScored, NONE, SearchHeap, Tree, id_value, node_index, path_row};
 use super::mem::Mem;
 use super::projection::{DiskProjection, Ix, with_projection};
 use super::sched::BlockRows;
@@ -658,8 +658,7 @@ fn dijkstra_pairs<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<O
     }
     let mut seen = r.mem.vec(p.node_count(), false)?;
     targets.retain(|t| !std::mem::replace(&mut seen[*t], true));
-    r.mem
-        .grow(kernels::dijkstra_bytes(p.node_count(), p.edge_count()))?;
+    r.mem.grow(kernels::dijkstra_bytes(p.node_count()))?;
     let tree = kernels::dijkstra(p, s, w, None);
     let mut rows = PathRows::default();
     for t in targets {
@@ -676,8 +675,7 @@ fn dijkstra_all<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Out
     let w = weighted(r);
     non_negative(p, w)?;
     let s = key_node(p, r, "sourceNode")?;
-    r.mem
-        .grow(kernels::dijkstra_bytes(p.node_count(), p.edge_count()))?;
+    r.mem.grow(kernels::dijkstra_bytes(p.node_count()))?;
     let tree = kernels::dijkstra(p, s, w, None);
     let mut rows = PathRows::default();
     for t in 0..p.node_count() {
@@ -725,7 +723,7 @@ fn bidirectional<I: Ix>(
         return Ok(Some((vec![s], Vec::new(), 0.0)));
     }
     let n = p.node_count();
-    mem.grow(2 * kernels::dijkstra_bytes(n, 0))?;
+    mem.grow(2 * kernels::tree_bytes(n))?;
     let (mut fwd, mut bwd) = (Tree::new(n), Tree::new(n));
     let (mut fvis, mut bvis) = (vec![false; n], vec![false; n]);
     fwd.dist[s] = 0.0;
@@ -1023,7 +1021,7 @@ type Cycle = (Vec<usize>, Vec<usize>);
 /// # Errors
 ///
 /// As [`Mem::grow`]; 25N14 once the statement is stopped.
-fn negative_cycles<I: Ix>(
+pub(super) fn negative_cycles<I: Ix>(
     p: &DiskProjection<I>,
     r: &mut Run<'_, '_>,
     w: bool,
@@ -1445,11 +1443,8 @@ fn johnson<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, 
     trace!("potential", "{h:?}");
     // Per worker: one source's search; rows spooled per block (design Q5
     // §5.6, `Sched::map_spooled`), no n² matrix.
-    r.sched.reduce_workers(
-        r.mem,
-        0,
-        kernels::dijkstra_bytes(n, p.edge_count()) + n * size_of::<bool>(),
-    )?;
+    r.sched
+        .reduce_workers(r.mem, 0, kernels::dijkstra_bytes(n) + n * size_of::<bool>())?;
     let mut rows = OutRows::new();
     let sched = r.sched;
     sched.map_spooled(r.mem, &mut rows, |_, range, out| {
@@ -1465,13 +1460,18 @@ fn johnson<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, 
 
 /// Dijkstra from `s` on Johnson's reweighted costs `c(u, x) + h(u) −
 /// h(x)` for the step from `u` to `x`, returning the true distances.
-fn reweighted_dijkstra<I: Ix>(p: &DiskProjection<I>, s: usize, h: &[f64], w: bool) -> Vec<f64> {
+pub(super) fn reweighted_dijkstra<I: Ix>(
+    p: &DiskProjection<I>,
+    s: usize,
+    h: &[f64],
+    w: bool,
+) -> Vec<f64> {
     let n = p.node_count();
     let mut dist = vec![f64::INFINITY; n];
     let mut visited = vec![false; n];
-    let mut heap = BinaryHeap::new();
+    let mut heap = SearchHeap::new(n);
     dist[s] = 0.0;
-    heap.push(MinScored(0.0, s));
+    heap.push(MinScored(0.0, s), |_| true);
     while let Some(MinScored(d, u)) = heap.pop() {
         if visited[u] {
             continue;
@@ -1485,7 +1485,7 @@ fn reweighted_dijkstra<I: Ix>(p: &DiskProjection<I>, s: usize, h: &[f64], w: boo
             let next = d + (c + h[u] - h[x]);
             if next < dist[x] {
                 dist[x] = next;
-                heap.push(MinScored(next, x));
+                heap.push(MinScored(next, x), |e| !visited[e.1] && e.0 == dist[e.1]);
             }
         }
     }
@@ -1707,7 +1707,7 @@ fn all_pairs<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output
     // Per worker: one source's search; rows spooled per block (design Q5
     // §5.6, `Sched::map_spooled`), no n² matrix.
     let search = if w {
-        kernels::dijkstra_bytes(n, p.edge_count())
+        kernels::dijkstra_bytes(n)
     } else {
         bfs_bytes(n)
     };
@@ -1756,7 +1756,7 @@ fn all_shortest_between<I: Ix>(
     let s = key_node(p, r, "sourceNode")?;
     let t = key_node(p, r, "targetNode")?;
     let n = p.node_count();
-    r.mem.grow(kernels::dijkstra_bytes(n, p.edge_count()))?;
+    r.mem.grow(kernels::dijkstra_bytes(n))?;
     let tree = kernels::dijkstra(p, s, w, None);
     let mut rows = PathRows::default();
     if tree.dist[t].is_infinite() {
@@ -1955,17 +1955,16 @@ fn yens<I: Ix>(
     k: usize,
 ) -> Result<Vec<Route>, Error> {
     let n = p.node_count();
-    let m = p.edge_count();
     // The largest route, and how many of them a wave holds.
     let route_bytes = 2 * n * size_of::<usize>() + size_of::<Option<Route>>();
     let wave = (WAVE_BYTES / route_bytes).min(n);
     r.sched.reduce_workers(
         r.mem,
         // The first search, the root costs of a round, and a wave.
-        kernels::dijkstra_bytes(n, m) + 2 * n * size_of::<usize>() + wave * route_bytes,
+        kernels::dijkstra_bytes(n) + 2 * n * size_of::<usize>() + wave * route_bytes,
         // One search and its removed nodes, its walk (two lists that double
         // as they grow) and its route.
-        kernels::dijkstra_bytes(n, m) + n + 4 * n * size_of::<usize>() + route_bytes,
+        kernels::dijkstra_bytes(n) + n + 4 * n * size_of::<usize>() + route_bytes,
     )?;
     let workers = r.sched.worker_count();
     let wave = wave.max(workers);
@@ -2088,7 +2087,7 @@ fn yens<I: Ix>(
 }
 
 /// Dijkstra from `s` to `t` without the removed nodes and edges.
-fn filtered_dijkstra<I: Ix>(
+pub(super) fn filtered_dijkstra<I: Ix>(
     p: &DiskProjection<I>,
     w: bool,
     s: usize,
@@ -2106,9 +2105,9 @@ fn filtered_dijkstra<I: Ix>(
     let n = p.node_count();
     let mut tree = Tree::new(n);
     let mut visited = removed_nodes.to_vec();
-    let mut heap = BinaryHeap::new();
+    let mut heap = SearchHeap::new(n);
     tree.dist[s] = 0.0;
-    heap.push(MinScored(0.0, s));
+    heap.push(MinScored(0.0, s), |_| true);
     while let Some(MinScored(d, u)) = heap.pop() {
         if visited[u] {
             continue;
@@ -2127,7 +2126,9 @@ fn filtered_dijkstra<I: Ix>(
                 tree.dist[x] = next;
                 tree.pred[x] = u;
                 tree.slot[x] = slot;
-                heap.push(MinScored(next, x));
+                heap.push(MinScored(next, x), |e| {
+                    !visited[e.1] && e.0 == tree.dist[e.1]
+                });
             }
         }
     }

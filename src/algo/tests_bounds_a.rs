@@ -8,14 +8,19 @@
 //! Every run under test also checks its heap against its own reservations
 //! ([`super::mem_check`]), so memory a run does not charge fails it.
 
+use std::collections::{BTreeSet, BinaryHeap};
 use std::time::{Duration, Instant};
 
 use rand::RngExt;
 
-use super::AlgoMode;
+use super::config::{Def, Key, Ty};
+use super::kernels::{self, MinScored, Tree};
 use super::mem_check::RECORD;
+use super::paths::{filtered_dijkstra, negative_cycles, reweighted_dijkstra};
+use super::projection::{DiskProjection, Ix, with_projection};
 use super::tests_paths::{call_text, int, txt};
-use crate::proc::{Body, ReadContext, ReadProcedure, Rows, Signature};
+use super::{AlgoMode, Entry, OutRows, Output, Run};
+use crate::proc::{Body, Parameter, ReadContext, ReadProcedure, Rows, Signature};
 use crate::sync::Arc;
 use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::test_support::algo::{AllowAll, drain, record, rows, with};
@@ -42,8 +47,11 @@ fn current<F: std::future::Future<Output = ()>>(f: F) {
         .block_on(f);
 }
 
+/// An edge: source, target and weight.
+type Edge = (usize, usize, f64);
+
 /// A database with nodes `(:V {uid: i, x: xs[i]})` and `edges`, all of type
-/// `E` and of one weight.
+/// `E`.
 struct Lab {
     _dir: tempfile::TempDir,
     db: Database,
@@ -62,6 +70,12 @@ impl Lab {
 
     /// The database, with edges of weight `weight`.
     async fn weighing(xs: &[f64], edges: &[(usize, usize)], weight: f64) -> Lab {
+        let edges: Vec<Edge> = edges.iter().map(|(a, b)| (*a, *b, weight)).collect();
+        Lab::weighted(xs, &edges).await
+    }
+
+    /// The database, with a weight per edge.
+    async fn weighted(xs: &[f64], edges: &[Edge]) -> Lab {
         let g = OracleGraph {
             nodes: xs
                 .iter()
@@ -76,11 +90,11 @@ impl Lab {
                 .collect(),
             edges: edges
                 .iter()
-                .map(|(src, dst)| GenEdge {
+                .map(|(src, dst, weight)| GenEdge {
                     src: *src,
                     dst: *dst,
                     ty: "E".to_owned(),
-                    props: vec![("weight".to_owned(), Value::Float(weight))],
+                    props: vec![("weight".to_owned(), Value::Float(*weight))],
                 })
                 .collect(),
             directed: true,
@@ -247,6 +261,34 @@ impl ReadProcedure for Probe {
         cx.st.check = before;
         r?;
         Ok(Box::new(std::iter::empty()))
+    }
+}
+
+/// The entries of these tests: parallel, with edge weights.
+const WEIGHTED: Entry = Entry {
+    keys: &[Key::new("relationshipWeightProperty", Ty::Str, Def::Absent)],
+    parallel: true,
+    edge_props: &["relationshipWeightProperty"],
+    ..Entry::BASE
+};
+
+/// A procedure that runs an entry of these tests with the configuration
+/// given.
+struct Runs(&'static Entry);
+
+impl ReadProcedure for Runs {
+    fn call(&self, cx: &mut ReadContext<'_>, args: &[Value]) -> Result<Rows, Error> {
+        super::invoke(self.0, AlgoMode::Stream, cx, args)
+    }
+}
+
+impl Lab {
+    /// Registers entry `e` as a procedure of its name.
+    fn register(&self, e: &'static Entry) {
+        let sig = Signature::new(e.stream, vec![Parameter::new("c")], &["x"]);
+        self.db
+            .register_procedure(sig, std::sync::Arc::new(Runs(e)))
+            .expect("a new procedure");
     }
 }
 
@@ -941,6 +983,428 @@ fn the_similarity_functions_reserve_their_copies() {
         }
         lab.db.close().await.unwrap();
     });
+}
+
+/// The edges of a graph over `n` nodes where a Dijkstra search from node 0
+/// decreases the distance of every later node at each node it settles, so
+/// that each edge gives a heap entry, most of them long out of date: `u` to
+/// `v > u` costs `(v - u)^2`, and the shortest path goes through every node.
+fn improving(n: usize) -> Vec<Edge> {
+    (0..n)
+        .flat_map(|u| (u + 1..n).map(move |v| (u, v, ((v - u) * (v - u)) as f64)))
+        .collect()
+}
+
+/// rmp #416: the heap of every Dijkstra search holds O(N) entries on a graph
+/// where a heap that keeps each node's old entries holds one per edge.
+#[test]
+fn the_heap_of_dijkstra_takes_no_memory_per_edge() {
+    const LIMIT: u64 = 16 << 20;
+    current(async {
+        let weight = record(&[("relationshipWeightProperty", txt("weight"))]);
+        // One search, on the statement's thread.
+        const N: usize = 600;
+        let lab = Lab::weighted(&[0.0; N], &improving(N)).await;
+        let from = with(&weight, "sourceNode", lab.node(0));
+        let pair = with(&from, "targetNode", lab.node(N - 1));
+        for (proc, config, count) in [
+            ("gds.shortestPath.dijkstra.stream", &pair, 1),
+            ("gds.allShortestPaths.dijkstra.stream", &from, N),
+            ("gds.allShortestPathsBetweenNodes.stream", &pair, 1),
+            ("gds.shortestPath.yens.stream", &with(&pair, "k", int(1)), 1),
+        ] {
+            let got = lab.bounded(proc, config, LIMIT).await;
+            let got = got.unwrap_or_else(|e| panic!("{proc}: {e}"));
+            assert_eq!(got.len(), count, "{proc}");
+            let far = got.iter().find(|r| length(&r[4]) == N);
+            let far = far.unwrap_or_else(|| panic!("{proc}: the path over all nodes"));
+            assert_eq!(far[3], Value::Float((N - 1) as f64), "{proc}");
+        }
+        lab.db.close().await.unwrap();
+
+        // A search per source, on the workers.
+        const M: usize = 300;
+        let lab = Lab::weighted(&[0.0; M], &improving(M)).await;
+        for proc in ["gds.johnson.stream", "gds.allShortestPaths.stream"] {
+            for workers in [1, 4] {
+                let c = with(&weight, "concurrency", int(workers));
+                let got = lab.bounded(proc, &c, LIMIT).await;
+                let got = got.unwrap_or_else(|e| panic!("{proc}: {e}"));
+                // Every pair in edge direction, and each node with itself.
+                assert_eq!(got.len(), M * (M + 1) / 2, "{proc}");
+            }
+        }
+        lab.db.close().await.unwrap();
+    });
+}
+
+/// rmp #416: a breadth-first level with 180 000 candidates holds them once.
+#[test]
+fn the_candidates_of_a_breadth_first_level_stay_within_the_memory_limit() {
+    const A: usize = 300;
+    const B: usize = 600;
+    current(async {
+        // Node 0 to each node of A, and each of A to each of B.
+        let mut edges: Vec<(usize, usize)> = (1..=A).map(|a| (0, a)).collect();
+        edges.extend((1..=A).flat_map(|a| (1..=B).map(move |b| (a, A + b))));
+        let lab = Lab::new(&[0.0; A + B + 1], &edges).await;
+        let from = record(&[("sourceNode", lab.node(0))]);
+        for workers in [1, 4] {
+            let c = with(&from, "concurrency", int(workers));
+            let got = lab.bounded("gds.bfs.stream", &c, 16 << 20).await;
+            assert_eq!(length(&got.expect("the order")[0][1]), A + B + 1);
+        }
+        lab.db.close().await.unwrap();
+    });
+}
+
+/// rmp #416: 20 000 topological levels of one node each: their headers and
+/// allocations are reserved.
+#[test]
+fn many_topological_levels_stay_within_the_memory_limit() {
+    const N: usize = 20_000;
+    current(async {
+        let lab = Lab::new(&vec![0.0; N], &chain(N)).await;
+        let proc = "gds.dag.topologicalSort.stream";
+        let c = record(&[
+            ("computeMaxDistanceFromSource", Value::Bool(true)),
+            ("concurrency", int(1)),
+        ]);
+        let got = lab.bounded(proc, &c, 16 << 20).await.expect("the order");
+        assert_eq!(got.len(), N);
+        for (i, row) in got.iter().enumerate() {
+            assert_eq!(row[1], Value::Float(i as f64));
+        }
+        lab.db.close().await.unwrap();
+    });
+}
+
+/// The predecessor cycles of [`many_negative_cycles_stay_within_the_memory_limit`].
+const CYCLES: usize = 8_000;
+
+/// Collects the negative cycles of a tree where the predecessor of each node
+/// is the source of its one incoming edge: Bellman-Ford comes to that tree
+/// after as many rounds as there are nodes, which is too slow for a test.
+fn cycles<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+    let n = p.node_count();
+    r.mem
+        .grow(kernels::tree_bytes(n) + n * size_of::<usize>())?;
+    let mut t = Tree::new(n);
+    let mut changing = Vec::with_capacity(n);
+    for v in 0..n {
+        let (u, slot) = p.inc(v).next().expect("an incoming edge");
+        (t.dist[v], t.pred[v], t.slot[v]) = (0.0, u.index(), slot);
+        if v < u.index() {
+            changing.push(v);
+        }
+    }
+    let found = negative_cycles(p, r, true, &t, &changing)?;
+    assert_eq!(found.len(), CYCLES);
+    for ((nodes, slots), v) in found.iter().zip(&changing) {
+        assert_eq!((nodes[0], nodes[2]), (*v, *v), "the smallest node first");
+        assert_eq!((nodes.len(), slots.len()), (3, 2));
+    }
+    Ok(Output::Rows {
+        rows: OutRows::new(),
+        extra: Vec::new(),
+    })
+}
+
+fn run_cycles(r: &mut Run<'_, '_>) -> Result<Output, Error> {
+    with_projection!(r.graph, p => cycles(p, r))
+}
+
+/// rmp #416: 8 000 negative cycles, kept until the rows are written.
+#[test]
+fn many_negative_cycles_stay_within_the_memory_limit() {
+    static ENTRY: Entry = Entry {
+        stream: "t.cycles",
+        run: run_cycles,
+        ..WEIGHTED
+    };
+    current(async {
+        // Pairs of nodes joined both ways.
+        let edges: Vec<(usize, usize)> = (0..CYCLES)
+            .flat_map(|i| [(2 * i, 2 * i + 1), (2 * i + 1, 2 * i)])
+            .collect();
+        let lab = Lab::new(&vec![0.0; 2 * CYCLES], &edges).await;
+        lab.register(&ENTRY);
+        let c = record(&[("relationshipWeightProperty", txt("weight"))]);
+        let got = lab.bounded("t.cycles", &c, 16 << 20).await;
+        assert!(got.expect("the run").is_empty());
+        lab.db.close().await.unwrap();
+    });
+}
+
+/// rmp #416: delta-stepping where 1 000 nodes of the second bucket are
+/// listed again in each of the 200 phases of the first.
+#[test]
+fn the_buckets_of_delta_stepping_stay_within_the_memory_limit() {
+    const PHASES: usize = 200;
+    const LEAVES: usize = 1_000;
+    current(async {
+        // A path of weight 1 per edge from node 0; from its node `i` to
+        // `hub` a cost that makes the distance of `hub` 500 - i, one less at
+        // each phase; and from `hub` to each leaf.
+        let hub = PHASES + 1;
+        let mut edges: Vec<Edge> = (0..PHASES).map(|i| (i, i + 1, 1.0)).collect();
+        edges.extend((0..=PHASES).map(|i| (i, hub, (500 - 2 * i) as f64)));
+        edges.extend((1..=LEAVES).map(|l| (hub, hub + l, 700.0)));
+        let lab = Lab::weighted(&vec![0.0; hub + LEAVES + 1], &edges).await;
+        let c = record(&[
+            ("sourceNode", lab.node(0)),
+            ("relationshipWeightProperty", txt("weight")),
+            ("delta", Value::Float(1_000.0)),
+        ]);
+        let proc = "gds.allShortestPaths.delta.stream";
+        let got = lab.bounded(proc, &c, 16 << 20).await.expect("the paths");
+        assert_eq!(got.len(), hub + LEAVES + 1);
+        // 300 to `hub` over the whole path, and 700 more.
+        let far = got.iter().filter(|r| r[3] == Value::Float(1_000.0));
+        assert_eq!(far.count(), LEAVES);
+        lab.db.close().await.unwrap();
+    });
+}
+
+/// rmp #416: node similarity whose filters list 100 000 nodes.
+#[test]
+fn the_filters_of_node_similarity_stay_within_the_memory_limit() {
+    const LISTED: usize = 100_000;
+    current(async {
+        let lab = Lab::new(&[0.0; 4], &[(0, 3), (1, 3), (2, 3)]).await;
+        let list = |uid: usize| Value::List(vec![lab.node(uid); LISTED].into());
+        let c = record(&[("sourceNodeFilter", list(0)), ("targetNodeFilter", list(1))]);
+        let proc = "gds.nodeSimilarity.filtered.stream";
+        let got = lab.bounded(proc, &c, 24 << 20).await.expect("the pairs");
+        assert_eq!(got.len(), 1, "the pair of nodes 0 and 1");
+        lab.db.close().await.unwrap();
+    });
+}
+
+/// Dijkstra's search as lpg ran it before the heap was bounded (rmp #416):
+/// every entry stays in the heap until it is popped. `visited` marks the
+/// nodes left out, and `cost` gives the cost of an edge from its ends, its
+/// position and its weight.
+fn old_dijkstra<I: Ix>(
+    p: &DiskProjection<I>,
+    source: usize,
+    weighted: bool,
+    stop: Option<usize>,
+    mut visited: Vec<bool>,
+    cost: impl Fn(usize, usize, usize, f64) -> f64,
+) -> Tree {
+    let mut t = Tree::new(p.node_count());
+    let mut heap = BinaryHeap::new();
+    t.dist[source] = 0.0;
+    heap.push(MinScored(0.0, source));
+    while let Some(MinScored(d, u)) = heap.pop() {
+        if visited[u] {
+            continue;
+        }
+        if stop == Some(u) {
+            break;
+        }
+        visited[u] = true;
+        for (x, slot, c) in p.out_w(u, weighted) {
+            let x = x.index();
+            if visited[x] {
+                continue;
+            }
+            let next = d + cost(u, x, slot, c);
+            if next < t.dist[x] {
+                t.dist[x] = next;
+                t.pred[x] = u;
+                t.slot[x] = slot;
+                heap.push(MinScored(next, x));
+            }
+        }
+    }
+    t
+}
+
+/// The breadth-first order as lpg computed it before rmp #416: every
+/// candidate of a level sorted, and each node's first one kept.
+fn old_bfs(
+    targets: &super::derived::Derived,
+    n: usize,
+    source: usize,
+    max_depth: Option<u64>,
+    targets_of: &[usize],
+) -> Vec<usize> {
+    let mut visited = vec![false; n];
+    let mut order = vec![source];
+    visited[source] = true;
+    let (mut start, mut depth) = (0, 0);
+    while max_depth != Some(depth) {
+        let level = &order[start..];
+        if let Some(pos) = level.iter().position(|v| targets_of.contains(v)) {
+            order.truncate(start + pos + 1);
+            break;
+        }
+        let mut cand: Vec<(usize, usize, usize)> = Vec::new();
+        for (pos, v) in level.iter().enumerate() {
+            let ranked = targets.of(*v).iter().enumerate();
+            cand.extend(ranked.map(|(rank, w)| (pos, rank, w)));
+        }
+        cand.sort_unstable();
+        start = order.len();
+        for (_, _, w) in cand {
+            if !visited[w] {
+                visited[w] = true;
+                order.push(w);
+            }
+        }
+        if order.len() == start {
+            break;
+        }
+        depth += 1;
+    }
+    order
+}
+
+/// Kahn's levels, one node at a time.
+fn old_levels<I: Ix>(p: &DiskProjection<I>) -> Vec<Vec<usize>> {
+    let n = p.node_count();
+    let mut indeg: Vec<usize> = (0..n).map(|v| p.inc(v).count()).collect();
+    let mut level: Vec<usize> = (0..n).filter(|v| indeg[*v] == 0).collect();
+    let mut out = Vec::new();
+    while !level.is_empty() {
+        let mut next = Vec::new();
+        for v in &level {
+            for (w, _) in p.out(*v) {
+                indeg[w.index()] -= 1;
+                if indeg[w.index()] == 0 {
+                    next.push(w.index());
+                }
+            }
+        }
+        next.sort_unstable();
+        out.push(std::mem::replace(&mut level, next));
+    }
+    out
+}
+
+/// A tree with its distances as bits.
+fn bits(t: &Tree) -> (Vec<u64>, &[usize], &[usize]) {
+    let dist = t.dist.iter().map(|d| d.to_bits()).collect();
+    (dist, &t.pred, &t.slot)
+}
+
+/// Compares the kernels with their old forms from every node.
+fn compare<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
+    let n = p.node_count();
+    let plain = |_: usize, _: usize, _: usize, c: f64| c;
+    let targets = super::derived::targets(p, r.mem)?;
+    assert_eq!(kernels::levels(p, r.sched, r.mem)?, old_levels(p));
+    // Potentials that leave every cost at least 0: distances, cut off at 5.
+    let h = old_dijkstra(p, 0, true, None, vec![false; n], plain).dist;
+    let h: Vec<f64> = h.iter().map(|d| d.min(5.0)).collect();
+    for s in 0..n {
+        let t = (s * 7 + 3) % n;
+        for (w, stop) in [(true, None), (true, Some(t)), (false, None)] {
+            let old = old_dijkstra(p, s, w, stop, vec![false; n], plain);
+            let new = kernels::dijkstra(p, s, w, stop);
+            assert_eq!(bits(&new), bits(&old), "from {s}, {w}, to {stop:?}");
+        }
+
+        let out: Vec<bool> = (0..n).map(|v| v != s && (v + s) % 5 == 0).collect();
+        let cut: BTreeSet<usize> = (0..p.edge_count()).filter(|e| (e + s) % 4 == 0).collect();
+        let uncut = |_: usize, _: usize, slot: usize, c: f64| {
+            if cut.contains(&slot) {
+                f64::INFINITY
+            } else {
+                c
+            }
+        };
+        let old = old_dijkstra(p, s, true, Some(t), out.clone(), uncut);
+        let new = filtered_dijkstra(p, true, s, t, &out, &cut);
+        assert_eq!(bits(&new), bits(&old), "filtered, from {s} to {t}");
+
+        let shifted = |u: usize, x: usize, _: usize, c: f64| c + h[u] - h[x];
+        let mut old = old_dijkstra(p, s, true, None, vec![false; n], shifted).dist;
+        for (x, d) in old.iter_mut().enumerate() {
+            if d.is_finite() {
+                *d = *d + h[x] - h[s];
+            }
+        }
+        assert_eq!(reweighted_dijkstra(p, s, &h, true), old, "reweighted, {s}");
+
+        // Each call sorts the adjacency again: from three nodes only.
+        if s >= 3 {
+            continue;
+        }
+        for (depth, ends) in [(None, &[][..]), (Some(2), &[]), (None, &[t])] {
+            let new = kernels::bfs(p, r.sched, r.mem, s, depth, ends)?;
+            let old = old_bfs(&targets, n, s, depth, ends);
+            assert_eq!(new, old, "breadth-first, from {s}, {depth:?}, {ends:?}");
+        }
+    }
+    Ok(Output::Rows {
+        rows: OutRows::new(),
+        extra: Vec::new(),
+    })
+}
+
+fn run_compare(r: &mut Run<'_, '_>) -> Result<Output, Error> {
+    with_projection!(r.graph, p => compare(p, r))
+}
+
+/// An entry that runs [`compare`].
+static COMPARE: Entry = Entry {
+    stream: "t.compare",
+    run: run_compare,
+    ..WEIGHTED
+};
+
+lpg_test! {
+    /// rmp #416: Dijkstra with a bounded heap, plain, filtered and
+    /// reweighted, the breadth-first order and the topological levels are
+    /// those of the forms they replace, predecessors and edges included: on
+    /// random graphs with ties, costs of 0, cycles, self-loops and parallel
+    /// edges, and on graphs that fill the heap many times.
+    fn the_kernels_equal_their_old_forms(ctx) {
+        let mut g = ctx.stream("graphs");
+        let cases: Vec<(usize, Vec<Edge>)> = (0..12)
+            .map(|k| {
+                if k % 3 == 0 {
+                    // The nodes of `improving` in random order.
+                    let n = g.random_range(20..=40);
+                    let mut at: Vec<usize> = (0..n).collect();
+                    for i in 1..n {
+                        at.swap(i, g.random_range(0..=i));
+                    }
+                    let edges = improving(n).into_iter();
+                    (n, edges.map(|(a, b, c)| (at[a], at[b], c)).collect())
+                } else {
+                    let n = g.random_range(2..=30);
+                    // Without cycles in half of them.
+                    let dag = k % 3 == 1;
+                    let edges = (0..g.random_range(n..=6 * n)).map(|_| {
+                        let (a, b) = (g.random_range(0..n), g.random_range(0..n));
+                        let c = f64::from(g.random_range(0..=4_u8));
+                        if dag { (a.min(b), a.max(b), c) } else { (a, b, c) }
+                    });
+                    (n, edges.filter(|e| !dag || e.0 != e.1).collect())
+                }
+            })
+            .collect();
+        current(async {
+            for (n, edges) in cases {
+                let lab = Lab::weighted(&vec![0.0; n], &edges).await;
+                lab.register(&COMPARE);
+                for orientation in ["NATURAL", "REVERSE", "UNDIRECTED"] {
+                    let c = record(&[
+                        ("relationshipWeightProperty", txt("weight")),
+                        ("orientation", txt(orientation)),
+                    ]);
+                    let got = lab.call("t.compare", &c, Limits::default()).await;
+                    let got = got.unwrap_or_else(|e| panic!("{orientation}: {edges:?}: {e}"));
+                    assert!(got.is_empty());
+                }
+                lab.db.close().await.unwrap();
+            }
+        });
+    }
 }
 
 /// rmp #417: a run ends with 25N14 within 1 s of `cancel`, of

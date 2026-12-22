@@ -222,17 +222,17 @@ Rule: TS-25 Memory ([algorithms.md](algorithms.md#ts-25-graph-algorithms)). Sour
 
 | ALG | Name | Class | Memory beyond the projection; required change | Evidence |
 |---|---|---|---|---|
-| 001 | Breadth-first search | B | visited, queue; one result row holding the visit list (O(N) value) | `kernels.rs:342-349` |
+| 001 | Breadth-first search | B | visited, queue and each node's first candidate, O(N); the candidates of the largest level, 24 bytes for each target of its nodes, held once and reserved before each level (rmp #416); one result row holding the visit list (O(N) value) | `kernels.rs`, `bfs` |
 | 002 | Depth-first search | B | visited, stack; one row with the list | `kernels.rs:420-423` |
 | 003 | Neighbourhood at hop | B | `known` O(N), levels | `traversal.rs:422-424, 453` |
 | 004 | Path expansion and reachable subgraph | B\* / C | `path.expand`: replace edge flags `used: vec![false; m]` by the set of edges on the current path (≤ maxHops); `subgraph_nodes`: B; `subgraph_all`: C, one result row whose relationship list can hold all E edges (MAGE's result shape) plus `taken` O(E); the trail, the edges its nodes follow and the row of `path.expand` grow with each growth reserved (rmp #416); the queue, result and pending `Both` edges at their bounds, the relationships counted first, the lists and the row's encoding reserved at their lengths (rmp #173) | `traversal.rs:766, 815, 900-920` |
 | 006 | Random walk | B | walks streamed to the spool; per worker one walk with its row, 160 bytes per node for `walkLength` nodes (rmp #416), and the choices of one step, as many as the largest degree (rmp #159), reserved | `traversal.rs:941-1000` |
-| 007 | Topological sort | B | in-degrees O(N) | `kernels.rs:459-465` |
+| 007 | Topological sort | B | in-degrees and levels O(N), with up to 104 bytes for each level's header and allocation; the targets of the largest level, 8 bytes each, reserved before each level (rmp #416) | `kernels.rs`, `levels` |
 | 008 | Ancestors and descendants | B | `seen` O(N); one row with an O(N) list | `traversal.rs:1094-1113` |
 | 009 | Reachability test | B | breadth-first search, visit map and queue O(N); petgraph's `has_path_connecting` stacks up to E nodes (rmp #416) | `traversal.rs:1127-1128` |
 | 011 | Dominators | B\* | iteration over a breadth-first order, O(N), in place of petgraph's `simple_fast`, whose predecessor sets are O(E) (rmp #416); dominance-frontier lists `Vec<Vec<usize>>` (Σ\|DF\| can exceed N) → pairs `(v, u)` to a sorter keyed `v ‖ u` and deduplicated (`RunCsr`, `Equal::Dedupe`), read back per node | `traversal.rs:1147-1148, 1160-1188` |
 | 013 | Unweighted shortest paths | B | `bfs_tree` O(N) per source, sources sequential, rows spooled | `paths.rs:473-541` |
-| 014 | Dijkstra | B | `Tree` O(N), heap | `kernels.rs:239-245, 276-294`, `paths.rs:547-590` |
+| 014 | Dijkstra | B | `Tree` O(N); the heap, at most two entries per node (rmp #416) | `kernels.rs`, `dijkstra`, `SearchHeap`; `paths.rs:547-590` |
 | 015 | Bidirectional Dijkstra | B | two trees and visit arrays O(N); two heaps, each growth reserved first (rmp #416) | `paths.rs:628-632` |
 | 018 | A* | B | petgraph `astar`, ported (rmp #416): scores and predecessors O(N), the heap with each growth reserved first; lat/lon read from disk node arrays | `paths.rs:726-740` |
 | 019 | Bellman-Ford | B | round arrays O(N) | `paths.rs:769-778` |

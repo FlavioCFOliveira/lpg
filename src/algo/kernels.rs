@@ -21,8 +21,8 @@
 //!   `frontier_morsel.cpp`; MIT, studied). lpg expands each level by
 //!   blocks of node indexes ([`super::sched`]): block *b* expands the
 //!   level's nodes whose index falls in it and returns `(position, rank,
-//!   target)` candidates; the merge sorts the candidates and keeps each
-//!   target's first, so the order is GDS's FIFO order at every
+//!   target)` candidates; the merge keeps each target's first and sorts the
+//!   targets by it, so the order is GDS's FIFO order at every
 //!   `concurrency`. Rejected: Kùzu's dense frontier switch (a bitmap pass
 //!   over every node per level), which only changes the cost.
 //! * **Depth-first search** ([`dfs`], one worker): GDS's stack form,
@@ -50,7 +50,8 @@
 //! entries, the visited map and the relaxation loop. Modified: a
 //! predecessor node and edge per node instead of a cloned path per node,
 //! dense arrays instead of a map, `f64` costs ordered by `total_cmp` with
-//! the node index as tie-break.
+//! the node index as tie-break, and a heap of bounded length
+//! ([`SearchHeap`]).
 
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -59,6 +60,7 @@ use super::derived::Derived;
 use super::mem::Mem;
 use super::projection::{DiskProjection, Ix};
 use super::sched::Sched;
+use super::traversal::HighWater;
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::types::Value;
@@ -196,8 +198,8 @@ pub(crate) fn path_row<I: Ix>(
     ]
 }
 
-/// A heap entry of [`dijkstra`]: the smallest score first, then the
-/// smallest node index.
+/// A heap entry of a shortest-path search: the smallest score first, then
+/// the smallest node index.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MinScored(pub(crate) f64, pub(crate) usize);
 
@@ -218,6 +220,54 @@ impl PartialOrd for MinScored {
 impl Ord for MinScored {
     fn cmp(&self, other: &Self) -> Ordering {
         other.0.total_cmp(&self.0).then(other.1.cmp(&self.1))
+    }
+}
+
+/// The heap of a Dijkstra search over `n` nodes, whose memory does not
+/// depend on the edges (rmp #416): it holds at most `2n` entries,
+/// allocated once.
+///
+/// A search pushes a node again each time its distance decreases, up to
+/// once per edge, and only the node's last entry counts. When the heap is
+/// full, [`SearchHeap::push`] drops the entries that no longer count. At
+/// most one per node remains, so at least `n` pushes lie between two of
+/// these passes over `2n` entries, and a push stays O(log n) amortised.
+/// The order of the entries that count is total, so they are popped in the
+/// order of a heap that keeps every entry.
+#[derive(Debug)]
+pub(crate) struct SearchHeap {
+    heap: BinaryHeap<MinScored>,
+    limit: usize,
+}
+
+impl SearchHeap {
+    /// The bytes of a heap over `n` nodes.
+    pub(crate) const fn bytes(n: usize) -> usize {
+        2 * n * size_of::<MinScored>()
+    }
+
+    /// An empty heap over `n` nodes.
+    pub(crate) fn new(n: usize) -> SearchHeap {
+        SearchHeap {
+            heap: BinaryHeap::with_capacity(2 * n),
+            limit: 2 * n,
+        }
+    }
+
+    /// Adds `e`. `counts` tells whether an entry of the heap still counts:
+    /// its node is not settled and its score is the node's distance. The
+    /// distance of `e`'s node is already the score of `e`.
+    pub(crate) fn push(&mut self, e: MinScored, counts: impl Fn(&MinScored) -> bool) {
+        if self.heap.len() == self.limit {
+            self.heap.retain(counts);
+        }
+        debug_assert!(self.heap.len() < self.limit, "one entry per node counts");
+        self.heap.push(e);
+    }
+
+    /// Removes and returns the entry of the smallest score.
+    pub(crate) fn pop(&mut self) -> Option<MinScored> {
+        self.heap.pop()
     }
 }
 
@@ -268,10 +318,15 @@ impl Tree {
     }
 }
 
-/// The bytes [`dijkstra`] holds for `n` nodes and `m` edges: the tree,
-/// the visited flags and a heap of at most `m + 1` entries.
-pub(crate) fn dijkstra_bytes(n: usize, m: usize) -> usize {
-    n * (8 + 8 + 8 + 1) + (m + 1) * size_of::<MinScored>()
+/// The bytes of a [`Tree`] and the visited flags of `n` nodes.
+pub(crate) const fn tree_bytes(n: usize) -> usize {
+    n * (8 + 8 + 8 + 1)
+}
+
+/// The bytes [`dijkstra`] holds for `n` nodes: the tree, the visited flags
+/// and the heap.
+pub(crate) const fn dijkstra_bytes(n: usize) -> usize {
+    tree_bytes(n) + SearchHeap::bytes(n)
 }
 
 /// Dijkstra's algorithm from `source` over the run's orientation, with
@@ -287,9 +342,9 @@ pub(crate) fn dijkstra<I: Ix>(
     let n = p.node_count();
     let mut t = Tree::new(n);
     let mut visited = vec![false; n];
-    let mut heap = BinaryHeap::new();
+    let mut heap = SearchHeap::new(n);
     t.dist[source] = 0.0;
-    heap.push(MinScored(0.0, source));
+    heap.push(MinScored(0.0, source), |_| true);
     while let Some(MinScored(d, u)) = heap.pop() {
         if visited[u] {
             continue;
@@ -309,7 +364,7 @@ pub(crate) fn dijkstra<I: Ix>(
                 t.dist[w] = next;
                 t.pred[w] = u;
                 t.slot[w] = slot;
-                heap.push(MinScored(next, w));
+                heap.push(MinScored(next, w), |e| !visited[e.1] && e.0 == t.dist[e.1]);
             }
         }
         visited[u] = true;
@@ -337,12 +392,13 @@ pub(crate) fn bfs<I: Ix>(
     // GDS's adjacency order: the distinct targets of each node, sorted.
     let t = super::derived::targets(p, mem)?;
     let mut visited = mem.vec(n, false)?;
-    // The level's (node, position) pairs by node, and the candidates.
-    mem.grow(
-        n * size_of::<usize>()
-            + n * size_of::<(usize, usize)>()
-            + p.edge_count() * size_of::<(usize, usize, usize)>(),
-    )?;
+    // Each node's first candidate: position and rank.
+    let mut first = mem.vec(n, (NONE, NONE))?;
+    // The order, and the level's (node, position) pairs by node.
+    mem.grow(n * size_of::<usize>() + n * size_of::<(usize, usize)>())?;
+    // The candidates of the largest level so far, each block's allocated at
+    // the length of its nodes' targets.
+    let mut held = HighWater::default();
     let mut order = Vec::with_capacity(n);
     visited[source] = true;
     order.push(source);
@@ -363,12 +419,15 @@ pub(crate) fn bfs<I: Ix>(
         let mut by_node: Vec<(usize, usize)> =
             level.iter().enumerate().map(|(pos, v)| (*v, pos)).collect();
         by_node.sort_unstable();
+        let entries: usize = level.iter().map(|v| t.of(*v).len()).sum();
+        held.fit(mem, entries * size_of::<(usize, usize, usize)>())?;
         let visited_ref = &visited;
         let parts = sched.map(|_, range| {
             let lo = by_node.partition_point(|(v, _)| *v < range.start);
             let hi = by_node.partition_point(|(v, _)| *v < range.end);
-            let mut out = Vec::new();
-            for (v, pos) in &by_node[lo..hi] {
+            let nodes = &by_node[lo..hi];
+            let mut out = Vec::with_capacity(nodes.iter().map(|(v, _)| t.of(*v).len()).sum());
+            for (v, pos) in nodes {
                 for (rank, w) in t.of(*v).iter().enumerate() {
                     if !visited_ref[w] {
                         out.push((*pos, rank, w));
@@ -378,15 +437,16 @@ pub(crate) fn bfs<I: Ix>(
             }
             out
         })?;
-        let mut cand: Vec<(usize, usize, usize)> = parts.into_iter().flatten().collect();
-        cand.sort_unstable();
         let next = order.len();
-        for (_, _, w) in cand {
+        for (pos, rank, w) in parts.into_iter().flatten() {
             if !visited[w] {
                 visited[w] = true;
                 order.push(w);
             }
+            first[w] = first[w].min((pos, rank));
         }
+        // No two targets share a candidate, so their order is unique.
+        order[next..].sort_unstable_by_key(|w| first[*w]);
         trace!("append", "{:?}", &order[next..]);
         if order.len() == next {
             trace!("stop", "empty");
@@ -440,6 +500,10 @@ pub(crate) fn dfs<I: Ix>(
     Ok(order)
 }
 
+/// What an allocation takes beyond a few bytes asked for: the smallest
+/// block of glibc's `malloc` is 32 bytes.
+const ALLOCATION: usize = 32;
+
 /// Kahn's topological levels over the run's orientation (module
 /// documentation). Nodes on a cycle, or reachable from one, are in no
 /// level.
@@ -459,20 +523,32 @@ pub(crate) fn levels<I: Ix>(
             *d = p.inc(v).count();
         }
     })?;
-    mem.grow(n * size_of::<usize>() + p.edge_count() * size_of::<usize>())?;
-    let mut level: Vec<usize> = (0..n).filter(|v| indeg[*v] == 0).collect();
-    let mut out = Vec::new();
-    while !level.is_empty() {
+    // The next level as it is found, and the levels, each allocated at its
+    // length.
+    mem.grow(2 * n * size_of::<usize>())?;
+    let mut next = Vec::with_capacity(n);
+    next.extend((0..n).filter(|v| indeg[*v] == 0));
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    // The targets of the largest level so far, each block's allocated at
+    // their number.
+    let mut held = HighWater::default();
+    while !next.is_empty() {
+        mem.grow(ALLOCATION)?;
+        let level = next.clone();
+        next.clear();
         trace!("level", "{} {level:?}", out.len());
+        let targets = |nodes: &[usize]| nodes.iter().map(|v| p.out_degree(*v)).sum::<usize>();
+        held.fit(mem, targets(&level) * size_of::<usize>())?;
         let parts = sched.map(|_, range| {
             let lo = level.partition_point(|v| *v < range.start);
             let hi = level.partition_point(|v| *v < range.end);
-            level[lo..hi]
-                .iter()
-                .flat_map(|v| p.out(*v).map(|(w, _)| w.index()))
-                .collect::<Vec<usize>>()
+            let nodes = &level[lo..hi];
+            let mut out = Vec::with_capacity(targets(nodes));
+            for v in nodes {
+                out.extend(p.out(*v).map(|(w, _)| w.index()));
+            }
+            out
         })?;
-        let mut next = Vec::new();
         for w in parts.into_iter().flatten() {
             indeg[w] -= 1;
             if indeg[w] == 0 {
@@ -480,7 +556,7 @@ pub(crate) fn levels<I: Ix>(
             }
         }
         next.sort_unstable();
-        out.push(std::mem::replace(&mut level, next));
+        mem.push(&mut out, level)?;
     }
     Ok(out)
 }
@@ -528,10 +604,12 @@ pub(crate) struct IndexedHeap {
 }
 
 impl IndexedHeap {
-    /// An empty heap over `n` elements.
+    /// An empty heap over `n` elements, allocated for all of them.
     pub(crate) fn new(n: usize) -> IndexedHeap {
+        let mut heap = Vec::with_capacity(n + 1);
+        heap.push(0);
         IndexedHeap {
-            heap: vec![0],
+            heap,
             at: vec![0; n],
             cost: vec![0.0; n],
         }
