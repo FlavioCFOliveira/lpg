@@ -1002,12 +1002,18 @@ impl Rendezvous {
             (thread, s.finish_reading())
         });
         if releasing {
-            // The joining section starts after this thread's section, also
-            // when a clone whose last section has the process's clock set
-            // `e.last` before (rmp #304): this thread's CPU after that
-            // reading would otherwise be in both.
+            // The joining section starts after this thread's section (rmp
+            // #304). Where this thread's section has its own clock, every
+            // clone's has its own too (`concurrent` in `run_parallel`, rmp
+            // #342), so no clone has set `e.last`: a clone's process
+            // reading replaced here would leave that clone's CPU until it
+            // blocked in no section.
             match own {
                 Some((true, _)) => {
+                    debug_assert!(
+                        e.last.is_none(),
+                        "a process-clock clone of a thread-clock block"
+                    );
                     e.last = Some((mono_ns(), crate::probes::process_cpu_ns()));
                     framework_add(&FrameworkWork {
                         clock_edges: 1,
@@ -2095,7 +2101,6 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
     let threads = reps * n_children;
     th.execs += 1;
     let exec = th.execs;
-    let concurrent = th.concurrent || threads > 1;
     let ancestors = th.ancestor_workers + 1;
     let path = th.path.clone();
     let stop = Arc::clone(&th.stop);
@@ -2114,6 +2119,20 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
         (true, 2.., None) => Spawn::Gated,
         _ => Spawn::Plain,
     };
+    // The clones' sections take this thread's clock when several clones
+    // run at once, and also in a block that starts with this thread's
+    // clock (`Spawn::Plain`: this thread was not serial, or a paced block
+    // of several clones), whatever `serial` says when a clone starts (rmp
+    // #342). A framework worker that ended between this choice and a
+    // clone's start made the clone's sections the process's while this
+    // thread's section of its own clock could still run, so that this
+    // thread's CPU in both was counted twice (forced with a 300 µs spin
+    // after the spawn: 115-180 µs per block); and a clone that ended
+    // before this thread's release set the joining section's start, which
+    // the release moved past that clone's CPU until it blocked, in no
+    // section (forced with a 2 ms sleep before the release: 20-48 µs per
+    // block).
+    let concurrent = th.concurrent || threads > 1 || mode == Spawn::Plain;
     // A section of this thread that starts at the window's start reading
     // when its clock is the window's.
     let from_head = |section: Section| match head {

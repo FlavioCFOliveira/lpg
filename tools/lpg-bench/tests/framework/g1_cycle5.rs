@@ -185,7 +185,7 @@ fn multi_thread_block_cpu_is_all_framework_sections() {
             let f = r.resources.framework.as_ref().unwrap();
             assert!(f.clock_edge_cal_ns > 0, "{name}: {f:?}");
         }
-        let _ = crate::q1_cycle13::remainders(&b, name, clones, blocks);
+        let _ = crate::q1_cycle13::remainders(&b, name, 2 * clones + 2, blocks);
     }
     let four = &stats_of(&b, "Four_4_Par");
     let (n, cal) = four.iter().fold((0, 0), |(n, c), r| {
