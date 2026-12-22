@@ -196,6 +196,19 @@ related:
   - serde_json's `arbitrary_precision` feature, to read every JSON integer outside the `i64` range as invalid: Cargo builds a dependency with the union of the features every package enables (D-CARGOFEAT), so it would change serde_json for the application's own uses.
   - ISO G1003, "endpoint node not in current working graph", for an edge with an unknown endpoint: G1003 names a node that exists elsewhere, while no node has that input id.
 
+## Space held by open transactions
+
+The database keeps every version that the snapshot of an open transaction may still read ([TS-14](transactions-and-recovery.md#ts-14-mvcc)). While a transaction stays open, even idle, each update by others adds a version that is not collected, so the data file grows and updates slow down. No time limit is set by default (FR-API-007), so nothing ends such a transaction by itself.
+
+- **Metrics** (FR-OBS-001; rmp #426; `report_snapshots`, `src/tx/gc.rs`). The garbage-collection thread sets both gauges after commits and at least every 30 s.
+  - `transaction.oldest_snapshot_age`: the number of commits made since the oldest snapshot in use was taken; 0 when no open transaction is behind the last commit. PostgreSQL gives the same figure as `age(backend_xmin)` of `pg_stat_activity`, and its manual uses it to find the sessions that hold back clean-up (R-PG @ `71e406c` `doc/src/sgml/maintenance.sgml:721`). Neo4j has no such metric [S15].
+  - `transaction.versions_kept`: the old versions and dropped trees that garbage collection keeps for it. It is counted by a scan of the garbage tree, at most once every 30 s and only while the age is above 0.
+- **Remedy.** When the age keeps growing:
+  1. list the transactions with `Session::list_transactions`, or `CALL show_transactions()`, and find the one with the longest elapsed time;
+  2. end it with `Session::terminate_transaction`, which releases its snapshot at once, or commit or roll it back in its session;
+  3. to prevent it, set `Limits::time` on the session or in `begin`.
+- Garbage collection then frees the space for reuse. The data file does not shrink.
+
 ## TS-28 Format versioning and migration
 
 - **Decision**:

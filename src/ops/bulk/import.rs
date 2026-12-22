@@ -134,9 +134,15 @@ fn run_with(
                 _ => super::files::io_error(e),
             })
     };
+    let check = || engine.check_stopped().map_err(Error::from);
     if req.target == ImportTarget::Database {
         let file = open(&req.nodes[0].name)?;
-        let d = dump::verify(&*file, &req.nodes[0].name, Some(&engine.core().pool))?;
+        let d = dump::verify(
+            &*file,
+            &req.nodes[0].name,
+            Some(&engine.core().pool),
+            &check,
+        )?;
         if d.scope != Scope::Database {
             return Err(invalid_argument(
                 "a graph-scope dump imports into a graph, not a database",
@@ -178,7 +184,12 @@ fn run_with(
     match req.format {
         Format::Dump => {
             let file = open(&req.nodes[0].name)?;
-            let d = dump::verify(&*file, &req.nodes[0].name, Some(&engine.core().pool))?;
+            let d = dump::verify(
+                &*file,
+                &req.nodes[0].name,
+                Some(&engine.core().pool),
+                &check,
+            )?;
             if d.scope != Scope::Graph {
                 return Err(invalid_argument(
                     "a database-scope dump imports into a database, not a graph",
@@ -912,6 +923,11 @@ fn database(
     tx.commit()?;
     let mut summary = ImportSummary::default();
     for o in objects.iter().filter(|o| o.kind == Kind::Graph) {
+        // The commit before this load was not the import's last: a stop
+        // takes effect again.
+        if let Some(s) = engine.status() {
+            s.resume();
+        }
         let (n, e) = super::fast::load(engine, ids[&o.id], &mut d.graph(o.id), report, workers)?;
         summary.nodes += n;
         summary.edges += e;

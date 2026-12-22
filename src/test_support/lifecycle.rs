@@ -683,11 +683,14 @@ impl TestContext {
                 // The worker pool lives as long as the process
                 // (`crate::workers`, rmp #241): its threads are
                 // created once, by whichever test runs a parallel call
-                // first, and are not a leak.
+                // first, and are not a leak. Nor are the request threads
+                // (`crate::api`, rmp #410), which idle for 10 s.
                 let new: Vec<String> = threads()
                     .into_iter()
                     .filter(|(tid, name)| {
-                        !before.contains_key(tid) && !name.starts_with("lpg-worker-")
+                        !before.contains_key(tid)
+                            && !name.starts_with("lpg-worker-")
+                            && !name.starts_with("lpg-request")
                     })
                     .map(|(tid, name)| format!("{name} ({tid})"))
                     .collect();

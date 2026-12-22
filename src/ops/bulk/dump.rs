@@ -425,7 +425,8 @@ fn read_block(
 /// header, every block's length and CRC-32C, the block order, the trailer
 /// and its counts, and that nothing follows it. Returns the dump with its
 /// catalog and definitions. Nothing is written before this succeeds, so a
-/// damaged dump adds nothing (rmp #57 acceptance).
+/// damaged dump adds nothing (rmp #57 acceptance). `check` runs before each
+/// block and ends the read when it fails.
 ///
 /// # Errors
 ///
@@ -435,6 +436,7 @@ pub(crate) fn verify<'f>(
     file: &'f dyn StorageFile,
     name: &str,
     pool: Option<&'f crate::storage::pool::Pool>,
+    check: &dyn Fn() -> Result<(), Error>,
 ) -> Result<Dump<'f>, Error> {
     let len = file.len().map_err(super::files::io_error)?;
     if len < HEADER as u64 {
@@ -466,6 +468,7 @@ pub(crate) fn verify<'f>(
     let mut graphs: Vec<u64> = Vec::new();
     let mut definitions = None;
     loop {
+        check()?;
         ordinal += 1;
         let b = read_block(file, len, &mut at, ordinal, pool)?;
         match b.kind {
@@ -735,7 +738,7 @@ impl Source for GraphSource<'_, '_> {
 #[cfg(any(test, fuzzing))]
 pub(crate) fn read_all(data: &[u8]) -> Result<u64, Error> {
     let file = Memory(data.to_vec());
-    let d = verify(&file, "fuzz", None)?;
+    let d = verify(&file, "fuzz", None, &|| Ok(()))?;
     let mut graphs: Vec<u64> = d
         .catalog
         .objects

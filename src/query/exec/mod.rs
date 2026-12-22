@@ -15,7 +15,7 @@
 //!   adapted: the transaction and the statement state are passed to each
 //!   call ([`Cx`]), so an operator tree owns nothing borrowed.
 //! * **Cursor** ([`Cursor`]): owns the operator tree and the statement
-//!   state and is `Send`, so it can move into `spawn_blocking` with an
+//!   state and is `Send`, so it can move to a request thread with an
 //!   owned transaction (TS-02 "Owned transactions", #39 point 4; the
 //!   transaction becomes owned in rmp #47). [`Cursor::set_check`] installs
 //!   the status check the cursor calls before each batch and that loops
@@ -1100,9 +1100,7 @@ impl std::fmt::Debug for Cursor {
 
 /// Aborts `tx` because the statement failed with `e`, and returns `e`.
 fn fail(tx: &mut Transaction, e: Error) -> Error {
-    if tx.check_active().is_ok() {
-        tx.abort_with(StorageError::Aborted);
-    }
+    tx.fail_active();
     e
 }
 
@@ -1684,7 +1682,7 @@ pub(crate) fn run_nested(
     }
     if let Some(h) = &session.procs.host {
         let reqs = crate::auth::requests(&p.plan, &p.graph_ids, tx, &session.principal)?;
-        h.authorise(&session.principal, &reqs)?;
+        h.authorise(&session.principal, &reqs, tx.engine().status())?;
     }
     let mut c = start_prepared(p, tx, session, false)?;
     if let Some(ch) = &outer.check {

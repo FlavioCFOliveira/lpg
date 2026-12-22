@@ -51,6 +51,29 @@ pub mod names {
         /// Internal commits (tokens, index builds, bulk installs) are not
         /// recorded. lpg name.
         pub const COMMIT_LATENCY: &str = "transaction.commit_latency";
+        /// Gauge: the age of the oldest snapshot a transaction holds, in
+        /// commits: how many commits were made since it was taken; 0 when
+        /// no open transaction is behind. While it grows, every version
+        /// those commits replaced stays in the data file: find the
+        /// transaction with
+        /// [`Session::list_transactions`](crate::api::Session::list_transactions),
+        /// the one with the longest elapsed time, and end it with
+        /// [`Session::terminate_transaction`](crate::api::Session::terminate_transaction),
+        /// or set a time limit
+        /// ([`Limits::time`](crate::api::Limits::time)). Set after commits
+        /// and at least every 30 seconds.
+        ///
+        /// lpg name: Neo4j has no such metric. PostgreSQL shows the same
+        /// value as `age(backend_xmin)` of `pg_stat_activity`, the number
+        /// of transactions since the oldest one a session's snapshot must
+        /// see.
+        pub const OLDEST_SNAPSHOT_AGE: &str = "transaction.oldest_snapshot_age";
+        /// Gauge: the old versions and dropped trees that garbage
+        /// collection keeps for the oldest snapshot; 0 when no open
+        /// transaction is behind. Counted at most every 30 seconds. lpg
+        /// name; PostgreSQL's `n_dead_tup` of `pg_stat_all_tables` counts
+        /// the dead rows not yet removed.
+        pub const VERSIONS_KEPT: &str = "transaction.versions_kept";
     }
 
     /// Transaction log (WAL).

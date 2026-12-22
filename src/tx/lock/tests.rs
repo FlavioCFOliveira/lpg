@@ -409,3 +409,122 @@ fn released_locks_give_their_slots_back() {
     assert_eq!(t.entries.len(), 1);
     assert!(t.entries.capacity() <= KEEP_SLOTS * 2);
 }
+
+/// rmp #408: a stopped waiter leaves the queue with `Stopped`, and the
+/// requests behind it are granted in their order: S requests that waited
+/// only behind its X request at once, an X request after them. An upgrade
+/// that is stopped keeps its S lock.
+#[cfg(not(any(loom, shuttle)))]
+#[test]
+fn a_stopped_waiter_leaves_the_queue_to_the_requests_behind_it() {
+    use crate::sync::atomic::{AtomicBool, Ordering};
+    let lt = LockTable::default();
+    let a = key("a");
+    let stop = AtomicBool::new(false);
+    let stopped = || stop.load(Ordering::SeqCst).then_some(Reason::Cancelled);
+    let order = Mutex::new(Vec::new());
+    lt.lock(1, &a, Mode::S).unwrap();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            assert!(matches!(
+                lt.lock_unless(2, &a, Mode::X, stopped),
+                Err(Error::Stopped(Reason::Cancelled))
+            ));
+        });
+        until_waiting(&lt, 1);
+        for (n, tx, mode) in [(2, 3, Mode::S), (3, 4, Mode::X), (4, 5, Mode::S)] {
+            let (lt, a, order) = (&lt, &a, &order);
+            s.spawn(move || {
+                lt.lock(tx, a, mode).unwrap();
+                order.lock().unwrap().push(tx);
+                lt.release_all(tx);
+            });
+            until_waiting(lt, n);
+        }
+        stop.store(true, Ordering::SeqCst);
+        lt.wake();
+        // 3 is granted beside 1; 4 waits for 1, and 5 behind 4.
+        crate::test_support::wait_until("the request behind it is granted", || {
+            *order.lock().unwrap() == [3]
+        });
+        assert_eq!(lt.waiting(), 2);
+        lt.release_all(1);
+    });
+    assert_eq!(*order.lock().unwrap(), [3, 4, 5]);
+    assert!(lt.is_empty());
+
+    // An upgrade: T1 and T2 hold S, T1 asks for X and is stopped.
+    lt.lock(1, &a, Mode::S).unwrap();
+    lt.lock(2, &a, Mode::S).unwrap();
+    assert!(matches!(
+        lt.lock_unless(1, &a, Mode::X, stopped),
+        Err(Error::Stopped(_))
+    ));
+    assert_eq!(lt.lock(1, &a, Mode::S).unwrap(), Granted::Already);
+    lt.release_all(2);
+    lt.release_all(1);
+    assert!(lt.is_empty());
+}
+
+/// `loom` model of a grant racing a stop (rmp #408), over the real
+/// [`crate::tx::status::Status`]: T1 holds X on a; T2 waits for X on it,
+/// T3 behind T2; T2 is stopped while T1 releases. In every interleaving
+/// T2's call returns, granted or stopped, T3 is granted, and nothing is
+/// left. With `lose` the stop sets the status without waking the waiters
+/// (the mutation).
+#[cfg(loom)]
+fn stop_model(lose: bool) {
+    use crate::sync::Arc;
+    use crate::tx::status::Status;
+    let mut b = loom::model::Builder::new();
+    b.preemption_bound = Some(3);
+    b.check(move || {
+        let lt = Arc::new(LockTable::default());
+        // With `lose`, the status wakes the waiters of another table.
+        let woken = if lose { Arc::default() } else { lt.clone() };
+        let status = Arc::new(Status::new(woken));
+        lt.lock(1, &key("a"), Mode::X).unwrap();
+        let t2 = {
+            let (lt, status) = (lt.clone(), status.clone());
+            loom::thread::spawn(move || {
+                let r = lt.lock_unless(2, &key("a"), Mode::X, || status.reason());
+                assert!(matches!(
+                    r,
+                    Ok(Granted::Now | Granted::AfterWait) | Err(Error::Stopped(_))
+                ));
+                lt.release_all(2);
+            })
+        };
+        let t3 = {
+            let lt = lt.clone();
+            loom::thread::spawn(move || {
+                lt.lock(3, &key("a"), Mode::S).unwrap();
+                lt.release_all(3);
+            })
+        };
+        assert!(status.stop(Reason::Cancelled));
+        if lose {
+            // Only the stop can end T2's wait.
+            t2.join().unwrap();
+            lt.release_all(1);
+        } else {
+            lt.release_all(1);
+            t2.join().unwrap();
+        }
+        t3.join().unwrap();
+        assert!(lt.is_empty());
+    });
+}
+
+#[cfg(loom)]
+#[test]
+fn loom_a_stop_racing_a_grant_loses_no_waiter_and_no_lock() {
+    stop_model(false);
+}
+
+#[cfg(loom)]
+#[test]
+fn loom_the_model_fails_when_a_stop_wakes_no_waiter() {
+    let r = std::panic::catch_unwind(|| stop_model(true));
+    assert!(r.is_err(), "the mutation was not detected");
+}

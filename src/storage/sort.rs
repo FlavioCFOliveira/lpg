@@ -405,7 +405,9 @@ impl Engine {
     ///
     /// As [`Sorter::new`].
     pub(crate) fn sorter(&self, memory: u64) -> Result<Sorter> {
-        Sorter::fixed(self.spill_dir(SORT_KIND), &self.core().pool, memory)
+        let mut s = Sorter::fixed(self.spill_dir(SORT_KIND), &self.core().pool, memory)?;
+        s.own = s.own.map(|b| b.of(self));
+        Ok(s)
     }
 
     /// Starts a sort of a statement's operator (TS-20 Sort): runs `op-<n>`
@@ -566,13 +568,14 @@ impl Sorter {
     /// # Errors
     ///
     /// As [`Sorter::push_in`]; [`Error::InvalidArgument`] for a sort
-    /// without a budget of its own.
+    /// without a budget of its own; [`Error::Stopped`] once the request
+    /// the sort works for is stopped.
     pub(crate) fn push(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         let mut own = self
             .own
             .take()
             .ok_or(Error::InvalidArgument("a sort without a budget of its own"))?;
-        let r = self.push_in(key, value, &mut own);
+        let r = own.tick().and_then(|()| self.push_in(key, value, &mut own));
         self.own = Some(own);
         r
     }

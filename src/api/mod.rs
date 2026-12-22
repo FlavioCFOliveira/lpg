@@ -15,8 +15,8 @@
 //!   [`Summary`].
 //!
 //! **Boundary** (TS-02): the engine is synchronous. Every request, and
-//! every pull of a result batch, moves the work into
-//! `tokio::task::spawn_blocking`, which runs one batch of at most 1 024
+//! every pull of a result batch, moves the work to a thread of the crate's
+//! own pool, which runs one batch of at most 1 024
 //! rows and returns; no thread is held while the caller does not pull. A
 //! transaction owns what it uses (TS-02 "Owned transactions"), so it and
 //! the statement's cursor move into the closure. The caller's `tracing`
@@ -25,11 +25,30 @@
 //! `bindings/rust/src/{rows,connection,transaction}.rs`) and neo4rs's
 //! `RowStream::next` were studied; nothing is copied.
 //!
+//! **Threads** (TS-02; rmp #410). A request that waits for a lock keeps its
+//! thread, and only another request, the holder's commit or rollback, ends
+//! that wait. On a bounded pool shared with the application the waiters can
+//! take every thread, and the holder's request then waits for one behind
+//! them for ever. So the pool is the crate's own and has no bound: a
+//! request at work has a thread, as each PostgreSQL session has a process
+//! (`src/backend/postmaster/launch_backend.c`) and each connection of
+//! sqlx-sqlite (`sqlx-sqlite/src/connection/worker.rs`) and tokio-rusqlite
+//! (`src/lib.rs`) has a thread. tokio's documentation gives the same
+//! warning for `spawn_blocking`: a task that waits for others can exhaust
+//! the pool.
+//!
+//! **Dropped futures** (rmp #390, #425). A request whose future is dropped
+//! is cancelled, as [`Session::cancel`] does, unless its commit has begun.
+//! The calls that only end something, or that work on the whole database
+//! ([`Transaction::commit`], [`Transaction::rollback`],
+//! [`Database::close`], [`Database::backup`] and the others of
+//! [`Database`]), go on to their end once polled. The session of an
+//! abandoned call stays busy (25N03) until its work has stopped.
+//!
 //! [TS-02]: ../../docs/technical-spec/architecture.md
 
 mod database;
 mod session;
-mod status;
 mod stream;
 #[cfg(test)]
 mod tests;
@@ -42,6 +61,9 @@ pub use session::{
 pub use stream::{Counters, ResultStream, StatementType, Summary};
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+use tokio::runtime::{Builder, Handle, Runtime};
 
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -63,12 +85,28 @@ pub(crate) fn closed_error() -> Error {
     )
 }
 
-/// Runs `f` on tokio's blocking pool, with the caller's `tracing`
-/// dispatcher (module documentation).
+/// The threads the crate's synchronous work runs on (module documentation,
+/// "Threads"; rmp #410): the blocking pool of a runtime of the crate's own,
+/// which runs nothing else. A thread ends after 10 seconds without work
+/// (tokio's default `thread_keep_alive`).
+static THREADS: LazyLock<std::io::Result<Runtime>> = LazyLock::new(|| {
+    Builder::new_current_thread()
+        .thread_name("lpg-request")
+        // One thread for each request at work; tokio counts them itself.
+        .max_blocking_threads(usize::MAX)
+        .build()
+});
+
+/// Runs `f` on a thread of [`THREADS`], with the caller's `tracing`
+/// dispatcher and the caller's tokio runtime as the current one, so that a
+/// time limit's timer and the authoriser's futures run there.
+///
+/// Dropping the returned future does not stop `f`: a request that must
+/// stop runs under [`session::StopOnDrop`].
 ///
 /// # Errors
 ///
-/// 50N00 if `f` panicked.
+/// 50N00 if `f` panicked, or if the pool's runtime cannot be made.
 pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, Error> {
@@ -77,11 +115,16 @@ pub(crate) async fn blocking<T: Send + 'static>(
     // every pooled thread adopts the caller's, or none.
     #[cfg(test)]
     let sink = crate::algo::trace::current();
-    tokio::task::spawn_blocking(move || {
+    let runtime = Handle::try_current().ok();
+    let threads = THREADS
+        .as_ref()
+        .map_err(|e| internal(&format!("the request threads: {e}")))?;
+    let task = threads.spawn_blocking(move || {
+        let _runtime = runtime.as_ref().map(Handle::enter);
         #[cfg(test)]
         crate::algo::trace::adopt(sink);
         tracing::dispatcher::with_default(&d, f)
-    })
-    .await
-    .map_err(|_| internal("a statement's thread panicked"))
+    });
+    task.await
+        .map_err(|_| internal("a statement's thread panicked"))
 }

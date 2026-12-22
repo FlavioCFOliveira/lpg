@@ -2,10 +2,11 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use super::session::{Limits, Session};
-use super::status::{Reason, Status};
 use super::{Parameters, blocking, closed_error, internal};
 use crate::auth::{self, Action, Authoriser, Object, Request};
 use crate::catalog::{DEFAULT_GRAPH_ID, DEFAULT_SCHEMA_ID, Kind, TokenKind};
@@ -19,9 +20,11 @@ use crate::storage::Storage;
 use crate::storage::engine::{Engine, Tuning};
 use crate::storage::error::Error as StorageError;
 use crate::storage::spill::temp::TempPlan;
-use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use crate::sync::{Arc, Condvar, Mutex, PoisonError, RwLock};
+use crate::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use crate::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
 use crate::tx::cursor::ScanMode;
+use crate::tx::lock::LockTable;
+use crate::tx::status::{Reason, Status};
 use crate::tx::{Isolation, Transaction};
 use crate::types::{DayToSecond, Value, ZonedDateTime};
 
@@ -155,6 +158,10 @@ impl Database {
     /// has no default (FR-DB-005). No authorisation request is made
     /// (FR-AUTH-001).
     ///
+    /// Dropping the future once it was polled does not stop the creation:
+    /// the database is created, then closed without a checkpoint, as when
+    /// its last handle is dropped.
+    ///
     /// # Errors
     ///
     /// 42N11 if the location holds a database; 22N11 for a cap too small
@@ -187,6 +194,10 @@ impl Database {
 
     /// Opens the database at `location` (FR-DB-004, FR-DB-006, FR-DB-007).
     ///
+    /// Dropping the future once it was polled does not stop the open: the
+    /// database is recovered if it must be, then closed, as when its last
+    /// handle is dropped.
+    ///
     /// # Errors
     ///
     /// 22N51 if the location holds no database; 51N40 if it is open
@@ -210,6 +221,10 @@ impl Database {
     /// Restores the backup at `artefact` into `target`, a location that
     /// holds no database, and opens it (FR-OPS-002, FR-OPS-009). Backup and
     /// restore are API calls only (FR-OPS-010).
+    ///
+    /// Dropping the future once it was polled does not stop the restore:
+    /// the restored database is then closed, as when its last handle is
+    /// dropped.
     ///
     /// # Errors
     ///
@@ -244,6 +259,8 @@ impl Database {
     /// Migrates the closed database at `location` to the current format
     /// (FR-OPS-004). Returns whether it changed anything.
     ///
+    /// Dropping the future once it was polled does not stop the migration.
+    ///
     /// # Errors
     ///
     /// 51N41 if the database was not closed cleanly or no migration path
@@ -260,13 +277,15 @@ impl Database {
     pub(crate) fn wrap(engine: Engine, options: Options) -> Database {
         let core = engine.core_arc();
         let (location, sink) = (core.location.clone(), core.sink.clone());
+        let locks = core.mvcc.locks.clone();
         drop(core);
         Database {
             inner: Arc::new(DbInner {
                 location,
                 sink,
+                locks,
                 engine: RwLock::new(Some(engine)),
-                closed: AtomicBool::new(false),
+                phase: AtomicU32::new(OPEN),
                 auth: options.authoriser,
                 registry: Arc::new(RwLock::new(Registry::with_builtins())),
                 txs: Mutex::new(BTreeMap::new()),
@@ -280,6 +299,8 @@ impl Database {
     /// (FR-SES-001), with the home schema and home graph at the given
     /// paths, or the defaults `/public` and `/public/lpg` (FR-SES-002). Its
     /// time zone is UTC (FR-SES-003).
+    ///
+    /// Dropping the future opens no session.
     ///
     /// # Errors
     ///
@@ -337,7 +358,7 @@ impl Database {
         signature: Signature,
         procedure: Arc<dyn ReadProcedure>,
     ) -> Result<(), Error> {
-        self.register(Routine {
+        self.add_routine(Routine {
             sig: signature,
             body: Body::Read(procedure),
         })
@@ -354,7 +375,7 @@ impl Database {
         signature: Signature,
         procedure: Arc<dyn WriteProcedure>,
     ) -> Result<(), Error> {
-        self.register(Routine {
+        self.add_routine(Routine {
             sig: signature,
             body: Body::Write(procedure),
         })
@@ -374,13 +395,13 @@ impl Database {
         column: &str,
         function: Arc<dyn Function>,
     ) -> Result<(), Error> {
-        self.register(Routine {
+        self.add_routine(Routine {
             sig: Signature::new(name, params, &[column]),
             body: Body::Function(function),
         })
     }
 
-    fn register(&self, r: Routine) -> Result<(), Error> {
+    fn add_routine(&self, r: Routine) -> Result<(), Error> {
         self.inner.check_open()?;
         self.inner
             .registry
@@ -402,6 +423,9 @@ impl Database {
     /// Takes an online, consistent backup into `target`, an empty
     /// directory (FR-OPS-001, FR-OPS-007, FR-OPS-008).
     ///
+    /// Dropping the future once it was polled does not stop the backup,
+    /// which goes on to its end without telling the caller its result.
+    ///
     /// # Errors
     ///
     /// 08N09 after `close`; 22N11 if `target` is not empty; 51N41 while a
@@ -421,6 +445,8 @@ impl Database {
     /// Checks the whole open database (FR-REC-010) and sets the data count
     /// gauges from the elements it counts (TS-24 Metrics).
     ///
+    /// Dropping the future once it was polled does not stop the check.
+    ///
     /// # Errors
     ///
     /// 08N09 after `close` or once the database is unusable; 50N00 for
@@ -434,6 +460,9 @@ impl Database {
     /// Closes the database with the default timeout of 10 seconds
     /// ([`DEFAULT_CLOSE_TIMEOUT`], FR-DB-008).
     ///
+    /// Dropping the future once polled does not stop the close
+    /// ([`Database::close_with_timeout`]).
+    ///
     /// # Errors
     ///
     /// As [`Database::close_with_timeout`].
@@ -445,6 +474,19 @@ impl Database {
     /// active transactions to end, aborts those that remain, then runs the
     /// final checkpoint. Afterwards every clone fails with 08N09.
     ///
+    /// While it waits, a session with an active transaction may go on with
+    /// it and end it, by commit or rollback; a new session, transaction,
+    /// auto-commit statement or operation fails with 08N09. Imports,
+    /// exports, index and constraint creations count as active
+    /// transactions. After the timeout those that remain fail with 25N14;
+    /// a commit already under way is completed. Only a registered
+    /// procedure or an authoriser that blocks its thread and never returns
+    /// can delay the close further.
+    ///
+    /// Dropping the future once polled does not stop the close: it goes on
+    /// to its end, and until then `open` finds the database open elsewhere
+    /// (51N40).
+    ///
     /// # Errors
     ///
     /// 08N09 if the database is already closed or unusable; 50N00 for
@@ -453,9 +495,10 @@ impl Database {
         let db = self.inner.clone();
         {
             let _g = db.txs.lock().unwrap_or_else(PoisonError::into_inner);
-            if db.closed.swap(true, Ordering::AcqRel) {
+            if db.phase.load(Ordering::Acquire) != OPEN {
                 return Err(closed_error());
             }
+            db.phase.store(CLOSING, Ordering::Release);
         }
         blocking(move || db.close(timeout)).await?
     }
@@ -467,6 +510,19 @@ impl Database {
     }
 }
 
+/// The database takes every request.
+const OPEN: u32 = 0;
+/// `close` waits for the active transactions, whose sessions may go on
+/// (FR-DB-008).
+const CLOSING: u32 = 1;
+/// `close` aborts what remains: no request is taken.
+const CLOSED: u32 = 2;
+
+/// How long `close` waits before it stops the remaining transactions
+/// again: one that was committing a part of its work when it was stopped
+/// ([`Status::resume`]) goes on otherwise.
+const STOP_AGAIN: Duration = Duration::from_millis(20);
+
 /// The shared state of a database handle. It holds the engine's shared
 /// state only through the owning handle, so that once `close` has dropped
 /// it and the transactions have ended, the files are closed and `LOCK` is
@@ -474,12 +530,16 @@ impl Database {
 pub(crate) struct DbInner {
     pub(crate) location: std::path::PathBuf,
     pub(crate) sink: Arc<dyn MetricsSink>,
+    /// The engine's lock table, whose waits a stop ends ([`Status`]).
+    locks: Arc<LockTable>,
     /// The owning engine handle, until `close`.
     engine: RwLock<Option<Engine>>,
-    closed: AtomicBool,
+    /// [`OPEN`], [`CLOSING`] or [`CLOSED`]; changed under the lock of
+    /// `txs`, so a transaction registers before a change or is refused.
+    phase: AtomicU32,
     pub(crate) auth: Arc<dyn Authoriser>,
     pub(crate) registry: Arc<RwLock<Registry>>,
-    /// The active transactions, by identifier.
+    /// The active transactions and operations, by identifier.
     txs: Mutex<BTreeMap<u64, Arc<TxShared>>>,
     /// Signalled when a transaction ends.
     txs_changed: Condvar,
@@ -487,9 +547,21 @@ pub(crate) struct DbInner {
 }
 
 impl DbInner {
-    /// Fails with 08N09 after `close`, or once the database is unusable.
+    /// Fails with 08N09 after the call of `close`, or once the database is
+    /// unusable.
     pub(crate) fn check_open(&self) -> Result<(), Error> {
-        if self.closed.load(Ordering::Acquire) {
+        self.check_phase(OPEN)
+    }
+
+    /// As [`DbInner::check_open`], for a request that may still be made
+    /// while `close` waits: one of a session's active transaction, or one
+    /// on the transaction list.
+    pub(crate) fn check_not_closed(&self) -> Result<(), Error> {
+        self.check_phase(CLOSING)
+    }
+
+    fn check_phase(&self, last: u32) -> Result<(), Error> {
+        if self.phase.load(Ordering::Acquire) > last {
             return Err(closed_error());
         }
         self.engine_handle()?.check().map_err(Error::from)
@@ -507,47 +579,37 @@ impl DbInner {
         }
     }
 
-    /// Begins and registers a transaction of `principal` (rmp #47, #49):
-    /// its memory limit is set in the kernel and its time limit starts a
-    /// timer that stops it.
+    /// Begins and registers a transaction of `principal` (rmp #47, #49)
+    /// whose status is `status`: its memory limit is set in the kernel and
+    /// its time limit starts a timer that stops it.
+    ///
+    /// # Errors
+    ///
+    /// 08N09 once `close` was called; 25N14 if `status` is stopped already;
+    /// the errors of the kernel's begin.
     pub(crate) fn begin_tx(
-        &self,
+        self: &Arc<Self>,
         principal: &str,
         isolation: Isolation,
         limits: &Limits,
         metadata: Parameters,
+        status: &Arc<Status>,
     ) -> Result<Arc<TxShared>, Error> {
-        let mut tx = self.engine_handle()?.begin(isolation)?;
-        tx.memory_limit = limits.memory;
-        let shared = Arc::new(TxShared {
-            id: self.next_tx.fetch_add(1, Ordering::Relaxed),
-            principal: principal.to_string(),
-            metadata,
-            started: Instant::now(),
-            start_ts: crate::types::temporal::now(),
-            status: Status::default(),
-            slot: Mutex::new(Some(tx)),
-            current: Mutex::new(None),
-            limits: *limits,
-            timer: Mutex::new(None),
-        });
-        {
-            let mut txs = self.txs.lock().unwrap_or_else(PoisonError::into_inner);
-            if self.closed.load(Ordering::Acquire) {
-                return Err(closed_error());
+        let shared = Arc::new(TxShared::new(self, principal, limits, metadata, status));
+        // Registered before it begins: `close` waits for every handle of
+        // the engine a transaction holds.
+        self.register(&shared)?;
+        let begun = self
+            .engine_handle()
+            .and_then(|e| Ok(e.with_status(status.clone()).begin(isolation)?));
+        let mut tx = match begun {
+            Ok(tx) => tx,
+            Err(e) => {
+                self.unregister(&shared);
+                return Err(e);
             }
-            txs.insert(shared.id, shared.clone());
-        }
-        if let Some(d) = limits.time
-            && let Ok(h) = tokio::runtime::Handle::try_current()
-        {
-            let s = shared.clone();
-            let task = h.spawn(async move {
-                tokio::time::sleep(d).await;
-                s.status.stop(Reason::TimedOut);
-            });
-            *shared.timer.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
-        }
+        };
+        tx.memory_limit = limits.memory;
         self.sink.counter(transactions::STARTED, 1);
         tracing::info!(
             target: "lpg::transaction",
@@ -556,13 +618,82 @@ impl DbInner {
             tx_metadata = ?shared.metadata,
             "start"
         );
+        // Checked in as after a statement, so an abandoned transaction ends
+        // here.
+        drop(InUse {
+            db: self,
+            t: &shared,
+            tx: Some(Box::new(tx)),
+        });
+        if let Err(e) = status.check() {
+            self.abandon(&shared);
+            return Err(e);
+        }
         Ok(shared)
     }
 
-    /// Ends `t`: unregisters it, stops its timer and reports it.
-    /// `committed` is the duration of its storage commit call when it
-    /// committed, `None` when it rolled back.
-    pub(crate) fn end_tx(&self, t: &TxShared, committed: Option<Duration>) {
+    /// Registers an operation of `principal` that runs transactions of its
+    /// own, such as an import: `what` names it in the transaction list,
+    /// which lists it, its time limit and a termination stop it, and
+    /// `close` awaits it (rmp #391, #413). It ends when the returned guard
+    /// is dropped, which must follow every engine handle the operation
+    /// uses.
+    ///
+    /// # Errors
+    ///
+    /// 08N09 once `close` was called.
+    pub(crate) fn begin_operation(
+        self: &Arc<Self>,
+        principal: &str,
+        limits: &Limits,
+        what: &str,
+        status: &Arc<Status>,
+    ) -> Result<Operation<'_>, Error> {
+        let t = TxShared::new(self, principal, limits, Parameters::new(), status);
+        t.slot().kernel = Kernel::Gone;
+        *t.current.lock().unwrap_or_else(PoisonError::into_inner) = Some(what.to_string());
+        let t = Arc::new(t);
+        self.register(&t)?;
+        Ok(Operation { db: self, t })
+    }
+
+    /// Lists `t` and starts the timer of its time limit.
+    ///
+    /// # Errors
+    ///
+    /// 08N09 once `close` was called.
+    fn register(self: &Arc<Self>, t: &Arc<TxShared>) -> Result<(), Error> {
+        {
+            let mut txs = self.txs.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.phase.load(Ordering::Acquire) != OPEN {
+                return Err(closed_error());
+            }
+            txs.insert(t.id, t.clone());
+        }
+        if let Some(d) = t.limits.time
+            && let Ok(h) = tokio::runtime::Handle::try_current()
+        {
+            let (db, s) = (Arc::downgrade(self), t.status.clone());
+            let task = h.spawn(async move {
+                tokio::time::sleep(d).await;
+                // Again while a commit is under way: it may not be the
+                // operation's last ([`Status::resume`]). The end of the
+                // transaction aborts this task.
+                while s.reason().is_none() {
+                    let Some(db) = db.upgrade() else { return };
+                    db.stop(&s, Reason::TimedOut);
+                    drop(db);
+                    tokio::time::sleep(STOP_AGAIN).await;
+                }
+            });
+            *t.timer.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
+        }
+        Ok(())
+    }
+
+    /// Stops the timer of `t` and takes it from the list. Returns whether
+    /// it was listed.
+    fn unregister(&self, t: &TxShared) -> bool {
         if let Some(task) = t
             .timer
             .lock()
@@ -571,13 +702,17 @@ impl DbInner {
         {
             task.abort();
         }
-        let removed = {
-            let mut txs = self.txs.lock().unwrap_or_else(PoisonError::into_inner);
-            let r = txs.remove(&t.id).is_some();
-            self.txs_changed.notify_all();
-            r
-        };
-        if !removed {
+        let mut txs = self.txs.lock().unwrap_or_else(PoisonError::into_inner);
+        let listed = txs.remove(&t.id).is_some();
+        self.txs_changed.notify_all();
+        listed
+    }
+
+    /// Ends `t`: unregisters it, stops its timer and reports it.
+    /// `committed` is the duration of its storage commit call when it
+    /// committed, `None` when it rolled back.
+    fn end_tx(&self, t: &TxShared, committed: Option<Duration>) {
+        if !self.unregister(t) {
             return;
         }
         // `transaction.committed` counts user transactions only, read-only
@@ -608,36 +743,115 @@ impl DbInner {
         );
     }
 
+    /// Takes the kernel transaction of `t` for one statement or one batch;
+    /// the guard gives it back.
+    ///
+    /// # Errors
+    ///
+    /// 25N14 for a stopped transaction that has ended; 25N05 for another
+    /// one that has.
+    pub(crate) fn checkout<'a>(&'a self, t: &'a TxShared) -> Result<InUse<'a>, Error> {
+        match t.take() {
+            Some(tx) => Ok(InUse {
+                db: self,
+                t,
+                tx: Some(tx),
+            }),
+            None => Err(t.ended()),
+        }
+    }
+
     /// Commits `t` (rmp #49 cancel against commit): a stopped transaction
-    /// is aborted instead.
+    /// is aborted instead. `t` has ended when this returns, or panics.
     ///
     /// # Errors
     ///
     /// 25N14 for a stopped transaction; 25N05 for one already ended; the
     /// commit's errors.
     pub(crate) fn commit_tx(&self, t: &TxShared) -> Result<(), Error> {
+        /// Ends the transaction, also when the commit panics.
+        struct Ending<'a>(&'a DbInner, &'a TxShared, Option<Duration>);
+        impl Drop for Ending<'_> {
+            fn drop(&mut self) {
+                self.0.end_tx(self.1, self.2);
+            }
+        }
         if let Err(r) = t.status.begin_commit() {
-            self.abort_tx(t);
+            self.abandon(t);
             return Err(r.error());
         }
-        let tx = t.take();
-        let Some(tx) = tx else {
-            self.end_tx(t, None);
-            return Err(ended());
-        };
+        let mut ending = Ending(self, t, None);
+        let tx = t.take().ok_or_else(ended)?;
         let started = Instant::now();
-        let r = tx.commit();
-        let latency = started.elapsed();
-        self.end_tx(t, r.is_ok().then_some(latency));
-        r.map(drop).map_err(Error::from)
+        tx.commit()?;
+        ending.2 = Some(started.elapsed());
+        Ok(())
     }
 
-    /// Aborts `t` and ends it.
-    pub(crate) fn abort_tx(&self, t: &TxShared) {
-        if let Some(tx) = t.take() {
-            tx.abort();
-        }
+    /// Aborts `t` and ends it, without waiting: when a statement holds its
+    /// kernel transaction, that statement is stopped and its thread does
+    /// both when it gives the transaction back ([`InUse`]). Nothing happens
+    /// to a transaction that has ended or is committing.
+    pub(crate) fn abandon(&self, t: &TxShared) {
+        let tx = {
+            let mut s = t.slot();
+            s.abandoned = true;
+            match std::mem::replace(&mut s.kernel, Kernel::Gone) {
+                Kernel::Idle(tx) => tx,
+                Kernel::Out => {
+                    s.kernel = Kernel::Out;
+                    drop(s);
+                    t.status.stop(Reason::Terminated);
+                    return;
+                }
+                Kernel::Gone => return,
+            }
+        };
+        tx.abort();
         self.end_tx(t, None);
+    }
+
+    /// The listed transaction whose status is `status`.
+    fn of_status(&self, status: &Arc<Status>) -> Option<Arc<TxShared>> {
+        self.txs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .find(|t| Arc::ptr_eq(&t.status, status))
+            .cloned()
+    }
+
+    /// Stops the request or transaction of `status` for `reason`
+    /// (FR-API-009, FR-OBS-004, FR-API-007). A transaction with no
+    /// statement running gives its locks, snapshot and memory back at once;
+    /// it stays listed as terminated until its session ends it. Returns
+    /// whether this call stopped it.
+    pub(crate) fn stop(&self, status: &Arc<Status>, reason: Reason) -> bool {
+        if !status.stop(reason) {
+            return false;
+        }
+        if let Some(t) = self.of_status(status) {
+            // Given back, a stopped transaction is aborted in place. With
+            // a statement running, that statement gives it back.
+            drop(self.checkout(&t));
+        }
+        true
+    }
+
+    /// Cancels the request of `status`, whose caller has gone, and ends its
+    /// transaction (rmp #390). A commit under way goes on.
+    pub(crate) fn cancel_abandoned(&self, status: &Arc<Status>) {
+        status.stop(Reason::Cancelled);
+        if status.reason().is_some()
+            && let Some(t) = self.of_status(status)
+        {
+            self.abandon(&t);
+        }
+    }
+
+    /// A status for a new request.
+    pub(crate) fn new_status(&self) -> Arc<Status> {
+        Arc::new(Status::new(self.locks.clone()))
     }
 
     /// The active transactions.
@@ -650,43 +864,76 @@ impl DbInner {
             .collect()
     }
 
-    /// Asks every request for `principal`, from a blocking thread of the
-    /// runtime (`Handle::block_on`, which may run there).
+    /// Asks every request for `principal`, from a request's thread
+    /// (`Handle::block_on`, which may run there), until the authoriser
+    /// answers or `status` is stopped.
+    ///
+    /// # Errors
+    ///
+    /// 42NFF for a refused request; 25N14 for a stop.
     pub(crate) fn authorise_blocking(
         &self,
         principal: &str,
         requests: &[Request],
+        status: Option<&Arc<Status>>,
     ) -> Result<(), Error> {
         if requests.is_empty() {
             return Ok(());
         }
         let h = tokio::runtime::Handle::try_current()
             .map_err(|_| internal("an authorisation request outside a tokio runtime"))?;
-        h.block_on(auth::ask_all(&*self.auth, principal, requests))
+        h.block_on(async {
+            let mut asked = pin!(auth::ask_all(&*self.auth, principal, requests));
+            let Some(status) = status else {
+                return asked.await;
+            };
+            let mut stopped = pin!(status.stopped());
+            std::future::poll_fn(|cx| match stopped.as_mut().poll(cx) {
+                Poll::Ready(r) => Poll::Ready(Err(r.error())),
+                Poll::Pending => asked.as_mut().poll(cx),
+            })
+            .await
+        })
     }
 
+    /// Waits up to `timeout` for the transactions and operations to end,
+    /// stops those that remain, waits until each has ended, and closes the
+    /// engine: from then on no thread of a request uses it.
     fn close(&self, timeout: Duration) -> Result<(), Error> {
-        let deadline = Instant::now() + timeout;
+        // A timeout too long for the clock waits without a deadline.
+        let deadline = Instant::now().checked_add(timeout);
         let mut txs = self.txs.lock().unwrap_or_else(PoisonError::into_inner);
         while !txs.is_empty() {
-            let now = Instant::now();
-            if now >= deadline {
+            let left = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            if left.is_some_and(|l| l.is_zero()) {
                 break;
             }
             txs = self
                 .txs_changed
-                .wait_timeout(txs, deadline - now)
+                .wait_timeout(txs, left.unwrap_or(DEFAULT_CLOSE_TIMEOUT))
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
-        let left: Vec<Arc<TxShared>> = txs.values().cloned().collect();
-        drop(txs);
-        for t in left {
-            // A running statement stops at its next check; then its
-            // transaction is aborted here.
-            t.status.stop(Reason::Terminated);
-            self.abort_tx(&t);
+        self.phase.store(CLOSED, Ordering::Release);
+        while !txs.is_empty() {
+            let left: Vec<Arc<TxShared>> = txs.values().cloned().collect();
+            drop(txs);
+            // Every status first, so that no waiter for a lock is granted
+            // it only to be stopped next.
+            Status::stop_all(left.iter().map(|t| &*t.status), Reason::Terminated);
+            for t in &left {
+                self.abandon(t);
+            }
+            txs = self.txs.lock().unwrap_or_else(PoisonError::into_inner);
+            if !txs.is_empty() {
+                txs = self
+                    .txs_changed
+                    .wait_timeout(txs, STOP_AGAIN)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
         }
+        drop(txs);
         let engine = self
             .engine
             .write()
@@ -731,40 +978,123 @@ impl DbInner {
         Ok(IntegrityReport { problems })
     }
 
-    /// The `show_transactions` rows and the `list_transactions` entries
-    /// `principal` may see: its own, and those of others the authoriser
-    /// lets it see (FR-OBS-003).
-    pub(crate) fn visible(&self, principal: &str) -> Result<Vec<Arc<TxShared>>, Error> {
-        let mut out = Vec::new();
-        for t in self.transactions() {
-            if t.principal == principal {
-                out.push(t);
-                continue;
-            }
-            let req: Request = (
+    /// Whether `principal` must ask the authoriser to see `t`
+    /// (FR-OBS-003): the request, or `None` for its own.
+    fn show_request(principal: &str, t: &TxShared) -> Option<Request> {
+        (t.principal != principal).then(|| {
+            (
                 Action::ShowTransaction,
                 Object::Transaction(t.id),
                 t.principal.clone(),
-            );
-            if self.authorise_blocking(principal, &[req]).is_ok() {
+            )
+        })
+    }
+
+    /// The transactions `principal` may see: its own, and those of others
+    /// the authoriser lets it see (FR-OBS-003).
+    pub(crate) async fn visible(&self, principal: &str) -> Vec<Arc<TxShared>> {
+        let mut out = Vec::new();
+        for t in self.transactions() {
+            let seen = match DbInner::show_request(principal, &t) {
+                Some(r) => auth::ask_all(&*self.auth, principal, &[r]).await.is_ok(),
+                None => true,
+            };
+            if seen {
                 out.push(t);
             }
         }
-        Ok(out)
+        out
     }
 }
 
 impl Host for DbInner {
-    fn authorise(&self, principal: &str, requests: &[Request]) -> Result<(), Error> {
-        self.authorise_blocking(principal, requests)
+    fn authorise(
+        &self,
+        principal: &str,
+        requests: &[Request],
+        status: Option<&Arc<Status>>,
+    ) -> Result<(), Error> {
+        self.authorise_blocking(principal, requests, status)
     }
 
-    fn transactions(&self, principal: &str) -> Vec<Vec<Value>> {
-        self.visible(principal)
-            .unwrap_or_default()
+    fn transactions(&self, principal: &str, status: Option<&Arc<Status>>) -> Vec<Vec<Value>> {
+        DbInner::transactions(self)
             .iter()
+            .filter(|t| {
+                DbInner::show_request(principal, t)
+                    .is_none_or(|r| self.authorise_blocking(principal, &[r], status).is_ok())
+            })
             .map(|t| t.row())
             .collect()
+    }
+}
+
+/// A registered operation ([`DbInner::begin_operation`]).
+pub(crate) struct Operation<'a> {
+    db: &'a DbInner,
+    t: Arc<TxShared>,
+}
+
+impl Drop for Operation<'_> {
+    fn drop(&mut self) {
+        self.db.unregister(&self.t);
+    }
+}
+
+/// The kernel transaction of `t`, held by the thread that runs a statement
+/// or a batch in it ([`DbInner::checkout`]). Dropping it gives the
+/// transaction back, unless:
+///
+/// * the thread is panicking: the statement may have done half of a
+///   change, so the transaction is aborted and ended (rmp #407);
+/// * the transaction was abandoned meanwhile: it is aborted and ended here,
+///   by the thread that holds it, so nobody waits for the statement
+///   (rmp #409);
+/// * it was stopped meanwhile: it is aborted in place.
+pub(crate) struct InUse<'a> {
+    db: &'a DbInner,
+    t: &'a TxShared,
+    /// `None` only while dropped.
+    tx: Option<Box<Transaction>>,
+}
+
+impl std::ops::Deref for InUse<'_> {
+    type Target = Transaction;
+
+    fn deref(&self) -> &Transaction {
+        self.tx.as_ref().expect("held until the drop")
+    }
+}
+
+impl std::ops::DerefMut for InUse<'_> {
+    fn deref_mut(&mut self) -> &mut Transaction {
+        self.tx.as_mut().expect("held until the drop")
+    }
+}
+
+impl Drop for InUse<'_> {
+    fn drop(&mut self) {
+        let Some(mut tx) = self.tx.take() else {
+            return;
+        };
+        loop {
+            {
+                let mut s = self.t.slot();
+                if s.abandoned || crate::sync::thread::panicking() {
+                    s.kernel = Kernel::Gone;
+                    break;
+                }
+                // A stop that comes after this check finds the transaction
+                // idle and aborts it itself ([`DbInner::stop`]).
+                if self.t.status.reason().is_none() || !tx.is_active() {
+                    s.kernel = Kernel::Idle(tx);
+                    return;
+                }
+            }
+            tx.fail_active();
+        }
+        tx.abort();
+        self.db.end_tx(self.t, None);
     }
 }
 
@@ -776,18 +1106,34 @@ pub(crate) fn ended() -> Error {
     )
 }
 
-/// One active transaction, as the session, the transaction list and close
-/// share it.
+/// Where the kernel transaction of a [`TxShared`] is.
+enum Kernel {
+    /// Here: no statement runs.
+    Idle(Box<Transaction>),
+    /// With the thread that runs a statement in it ([`InUse`]).
+    Out,
+    /// Ended; or never here, for an operation.
+    Gone,
+}
+
+struct Slot {
+    kernel: Kernel,
+    /// The transaction must end when it is given back.
+    abandoned: bool,
+}
+
+/// One active transaction or operation, as the session, the transaction
+/// list and close share it.
 pub(crate) struct TxShared {
     pub(crate) id: u64,
     pub(crate) principal: String,
     pub(crate) metadata: Parameters,
     pub(crate) started: Instant,
     start_ts: jiff::Timestamp,
-    pub(crate) status: Status,
-    /// The kernel transaction; taken when it ends. A batch holds the lock
-    /// while it runs.
-    pub(crate) slot: Mutex<Option<Transaction>>,
+    pub(crate) status: Arc<Status>,
+    /// Held for a few instructions, never while a statement runs, so a
+    /// `Drop` may take it (rmp #409).
+    slot: Mutex<Slot>,
     /// The text of the statement running or last run.
     pub(crate) current: Mutex<Option<String>>,
     pub(crate) limits: Limits,
@@ -795,12 +1141,52 @@ pub(crate) struct TxShared {
 }
 
 impl TxShared {
-    /// Takes the kernel transaction, ending its use.
-    pub(crate) fn take(&self) -> Option<Transaction> {
-        self.slot
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
+    /// A transaction not yet registered, its kernel transaction still with
+    /// the caller.
+    fn new(
+        db: &DbInner,
+        principal: &str,
+        limits: &Limits,
+        metadata: Parameters,
+        status: &Arc<Status>,
+    ) -> TxShared {
+        TxShared {
+            id: db.next_tx.fetch_add(1, Ordering::Relaxed),
+            principal: principal.to_string(),
+            metadata,
+            started: Instant::now(),
+            start_ts: crate::types::temporal::now(),
+            status: status.clone(),
+            slot: Mutex::new(Slot {
+                kernel: Kernel::Out,
+                abandoned: false,
+            }),
+            current: Mutex::new(None),
+            limits: *limits,
+            timer: Mutex::new(None),
+        }
+    }
+
+    fn slot(&self) -> MutexGuard<'_, Slot> {
+        self.slot.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Takes the kernel transaction out, if it is here.
+    fn take(&self) -> Option<Box<Transaction>> {
+        let mut s = self.slot();
+        match std::mem::replace(&mut s.kernel, Kernel::Out) {
+            Kernel::Idle(tx) => Some(tx),
+            other => {
+                s.kernel = other;
+                None
+            }
+        }
+    }
+
+    /// The error of a request on this transaction once it has ended: why
+    /// it was stopped, if it was.
+    pub(crate) fn ended(&self) -> Error {
+        self.status.check().err().unwrap_or_else(ended)
     }
 
     /// The status as the transaction list shows it: `Running`, or

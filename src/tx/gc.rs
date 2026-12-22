@@ -53,9 +53,10 @@
 //! WAL record outside any commit (R-PG `src/backend/access/heap/pruneheap.c:1354-1359`).
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::mvcc;
+use crate::obs::names::transactions::{OLDEST_SNAPSHOT_AGE, VERSIONS_KEPT};
 use crate::storage::btree::{CommitLatch, FREE_BATCH_PAGES, Store, Tree, decode_garbage_key};
 use crate::storage::engine::Core;
 use crate::storage::error::Result;
@@ -376,6 +377,40 @@ fn malformed(core: &Core) -> crate::storage::error::Error {
 pub(crate) static PAUSED_AT_START: std::sync::Mutex<Vec<std::path::PathBuf>> =
     std::sync::Mutex::new(Vec::new());
 
+/// Sets the gauges of what the oldest snapshot holds back (rmp #426). The
+/// versions are counted by a scan of their garbage entries, so only once
+/// every `interval`, `counted` being the last time, and only while a
+/// snapshot is behind; a scan that fails leaves the gauge as it was.
+fn report_snapshots(core: &Core, interval: Duration, counted: &mut Option<Instant>) {
+    let published = core.wal.progress.published_ts();
+    let latest = published.load(crate::sync::atomic::Ordering::SeqCst);
+    let horizon = mvcc::horizon(&core.mvcc.snapshots, published);
+    let age = latest.saturating_sub(horizon);
+    core.sink.gauge(OLDEST_SNAPSHOT_AGE, age);
+    if age == 0 {
+        core.sink.gauge(VERSIONS_KEPT, 0);
+        return;
+    }
+    if counted.is_some_and(|t| t.elapsed() < interval) {
+        return;
+    }
+    let Some(garbage) = core.trees.garbage() else {
+        return;
+    };
+    let lo = horizon.saturating_add(1).to_be_bytes();
+    let mut kept = 0;
+    let scan = core
+        .store()
+        .scan_range_stamped(garbage, &lo, None, |_, _, _| {
+            kept += 1;
+            true
+        });
+    if scan.is_ok() {
+        core.sink.gauge(VERSIONS_KEPT, kept);
+        *counted = Some(Instant::now());
+    }
+}
+
 /// The loop of thread `lpg-gc`: with `first`, after an open that
 /// recovered from a crash, a first pass at once, which drains what the
 /// crash left; then a pass after each notifying commit and every
@@ -399,10 +434,12 @@ pub(crate) fn run_thread(core: &crate::sync::Arc<Core>, interval: Duration, firs
     if first {
         core.mvcc.notify_gc();
     }
+    let mut counted = None;
     while core.mvcc.wait_gc(interval) {
         if core.health.is_unusable() {
             continue;
         }
+        report_snapshots(core, interval, &mut counted);
         // Held until the pass ends: a test that pauses the collector waits
         // for a pass in flight (`Mvcc::gc_paused`).
         #[cfg(test)]

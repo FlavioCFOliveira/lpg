@@ -774,6 +774,10 @@ impl Engine {
         };
         let mut err = None;
         store.scan_prefix_stamped(elements, b"", |k, v, st| {
+            if let Err(x) = self.check_stopped() {
+                err = Some(x);
+                return false;
+            }
             if st.deleted != 0 {
                 return true;
             }
