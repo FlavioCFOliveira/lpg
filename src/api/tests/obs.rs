@@ -17,7 +17,7 @@ use crate::{Entity, IndexKind, TransactionOptions};
 /// Everything recorded: one line per span, span record and event, with
 /// its target, name and every field.
 #[derive(Clone, Default)]
-struct Recorder {
+pub(super) struct Recorder {
     lines: Arc<Mutex<Vec<String>>>,
     next: Arc<AtomicUsize>,
 }
@@ -70,14 +70,14 @@ impl Subscriber for Recorder {
 }
 
 impl Recorder {
-    fn lines(&self) -> Vec<String> {
+    pub(super) fn lines(&self) -> Vec<String> {
         self.lines.lock().unwrap().clone()
     }
 }
 
 /// Runs `f` on a `current_thread` runtime with `r` as the default
 /// subscriber; the API carries it to its blocking threads.
-fn recorded<Fut: Future<Output = ()>>(r: &Recorder, f: Fut) {
+pub(super) fn recorded<Fut: Future<Output = ()>>(r: &Recorder, f: Fut) {
     tracing::subscriber::with_default(r.clone(), || current(f));
 }
 

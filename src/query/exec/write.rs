@@ -913,7 +913,7 @@ fn in_schema<'p>(cx: &mut Cx<'_>, path: &'p [Box<str>]) -> Result<(u64, &'p str)
 }
 
 /// The name of the graph type object of a graph's inline type.
-fn inline_type_name(graph: &str) -> String {
+pub(crate) fn inline_type_name(graph: &str) -> String {
     format!("$graph type of {graph}")
 }
 

@@ -19,6 +19,7 @@ use std::path::Path;
 use super::dump::{DumpCatalog, DumpObject, DumpWriter, Scope as DumpScope};
 use super::files::{Outputs, io_error};
 use super::{ExportSummary, Format};
+use crate::auth::{Action, Request, on_graph};
 use crate::catalog::{Definition, Kind, ROOT, TokenKind};
 use crate::error::Error;
 use crate::index::SchemaDef;
@@ -288,15 +289,33 @@ pub(crate) fn elements(v: &Value, nodes: &mut Vec<u64>, edges: &mut Vec<u64>) {
 /// from transaction `tx`: each is looked up in every graph the snapshot
 /// sees, since element identifiers are unique in the database (TS-07).
 ///
+/// A result can hold an element its statement never read, such as one given
+/// as a parameter (rmp #381). So `auth` is asked `TRAVERSE` and `READ` on
+/// the graph of each element before its contents are kept, once per graph
+/// while `asked` lives.
+///
 /// # Errors
 ///
-/// Storage errors; 50N00 for a malformed record.
+/// 42NFF for a refusal; storage errors; 50N00 for a malformed record.
 pub(crate) fn read_contents(
     engine: &Engine,
     tx: &mut Transaction,
     values: &[Value],
     into: &mut ContentsMap,
+    asked: &mut BTreeSet<u64>,
+    auth: &dyn Fn(&[Request]) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    let mut allow = |tx: &mut Transaction, graph: u64| -> Result<(), Error> {
+        if asked.contains(&graph) {
+            return Ok(());
+        }
+        auth(&[
+            on_graph(tx, Action::Traverse, graph)?,
+            on_graph(tx, Action::Read, graph)?,
+        ])?;
+        asked.insert(graph);
+        Ok(())
+    };
     let (mut nodes, mut edges) = (Vec::new(), Vec::new());
     for v in values {
         elements(v, &mut nodes, &mut edges);
@@ -315,6 +334,7 @@ pub(crate) fn read_contents(
         }
         for g in &graphs {
             if let Some((labels, props)) = tx.node(g, id)? {
+                allow(tx, g.id)?;
                 let labels = labels
                     .into_iter()
                     .map(|t| token_name(engine, t))
@@ -330,6 +350,7 @@ pub(crate) fn read_contents(
         }
         for g in &graphs {
             if let Some(e) = tx.edge(g, id)? {
+                allow(tx, g.id)?;
                 let ty = token_name(engine, e.ty)?;
                 into.edges
                     .insert(id, (ty, e.src, e.dst, named(engine, e.props)?));

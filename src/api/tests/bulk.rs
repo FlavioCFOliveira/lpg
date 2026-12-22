@@ -83,7 +83,7 @@ fn a_query_result_with_a_node_and_an_integer_column() {
     });
 }
 
-trait Mkdir {
+pub(super) trait Mkdir {
     fn tap_mkdir(self) -> Self;
 }
 

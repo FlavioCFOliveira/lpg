@@ -270,7 +270,7 @@ fn list_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error> {
                     Error::new(
                         codes::C22G0C,
                         format!(
-                            "list element error: TRIM of {n} elements from a list of {}",
+                            "list element error: TRIM of a list removes 0 to {} elements",
                             list.len()
                         ),
                     )
@@ -358,13 +358,19 @@ fn temporal_kernel(f: Func, args: &[Value], _: Timestamp) -> Result<Value, Error
         Value::String(s) => {
             if f == Func::Duration {
                 return parse_duration(s).ok_or_else(|| {
-                    Error::new(codes::C22G0H, format!("invalid duration format: '{s}'"))
+                    Error::new(
+                        codes::C22G0H,
+                        "invalid duration format: the text is not a duration",
+                    )
                 });
             }
             temporal::parse(&like(f), s).ok_or_else(|| {
                 Error::new(
                     codes::C22007,
-                    format!("invalid date, time, or datetime format: '{s}'"),
+                    format!(
+                        "invalid date, time, or datetime format: the text is not one of {}",
+                        row(f).name
+                    ),
                 )
             })
         }
@@ -420,16 +426,22 @@ pub(crate) fn parse_duration(s: &str) -> Option<Value> {
     }
 }
 
-fn invalid_field(name: &str, duration: bool) -> Error {
+/// Why a field that a temporal function does not know is refused.
+const UNKNOWN_FIELD: &str = "the record has a field the function does not take";
+
+/// The error of a record field the function does not take: `what` says why.
+/// It never holds the field's name, which can come from a parameter
+/// (FR-OBS-002; rmp #401).
+fn invalid_field(what: &str, duration: bool) -> Error {
     if duration {
         Error::new(
             codes::C22G07,
-            format!("invalid duration function field name: '{name}'"),
+            format!("invalid duration function field name: {what}"),
         )
     } else {
         Error::new(
             codes::C22G05,
-            format!("invalid date, time, or datetime function field name: '{name}'"),
+            format!("invalid date, time, or datetime function field name: {what}"),
         )
     }
 }
@@ -480,7 +492,9 @@ fn zone_field(fields: &[(String, Value)]) -> Result<Option<(TimeZone, bool)>, Er
                     ),
                     false,
                 ))),
-                _ => Err(invalid_value(&format!("the time zone '{s}'"))),
+                _ => Err(invalid_value(
+                    "the field 'timezone' is neither a zone name nor an offset",
+                )),
             }
         }
         Some((_, v)) => Err(invalid_value(&format!(
@@ -508,7 +522,7 @@ fn temporal_record(f: Func, fields: &[(String, Value)]) -> Result<Value, Error> 
             || (time_part && matches!(n.as_str(), "hour" | "minute" | "second" | "nanosecond"))
             || (zoned && n == "timezone");
         if !ok {
-            return Err(invalid_field(n, false));
+            return Err(invalid_field(UNKNOWN_FIELD, false));
         }
     }
     let date = if date_part {
@@ -594,7 +608,7 @@ fn epoch_record(f: Func, fields: &[(String, Value)]) -> Result<Value, Error> {
             || (n == "nanosecond" && has("epochseconds"))
             || (zoned && n == "timezone");
         if !ok {
-            return Err(invalid_field(n, false));
+            return Err(invalid_field(UNKNOWN_FIELD, false));
         }
     }
     let ts = if has("epochmillis") {
@@ -750,7 +764,7 @@ fn duration_record(fields: &[(String, Value)]) -> Result<Value, Error> {
         } else if DS.iter().any(|(d, _)| d == n) {
             has_ds = true;
         } else {
-            return Err(invalid_field(n, true));
+            return Err(invalid_field(UNKNOWN_FIELD, true));
         }
     }
     if has_ym && has_ds {

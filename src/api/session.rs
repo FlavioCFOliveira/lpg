@@ -2,6 +2,7 @@
 //! FR-GQL-005, FR-API-004, FR-API-007 to FR-API-009, FR-CAT-005,
 //! FR-OBS-003 to FR-OBS-006).
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use super::database::{DbInner, TxShared, ended};
@@ -687,11 +688,15 @@ impl Session {
     }
 
     /// The plan of `gql` with estimated rows, without running it
-    /// (FR-OBS-005).
+    /// (FR-OBS-005). It asks the authoriser what running `gql` asks before
+    /// it starts, and a refusal fails it alike: a plan shows names and
+    /// estimates taken from the graph's statistics. What the statements of a
+    /// called procedure ask is not known, since the procedure does not run.
     ///
     /// # Errors
     ///
-    /// The errors of parsing, binding and planning.
+    /// The errors of parsing, binding and planning; 42NFF for an action the
+    /// authoriser refuses.
     pub async fn explain(&self, gql: &str, parameters: Parameters) -> Result<Description, Error> {
         let busy = self.inner.acquire()?;
         let s = self.inner.clone();
@@ -1082,6 +1087,10 @@ struct StreamRows {
     stream: ResultStream,
     engine: crate::storage::engine::Engine,
     runtime: tokio::runtime::Handle,
+    /// The session, whose principal is asked about.
+    session: Arc<SessionInner>,
+    /// The graphs whose elements' contents the principal may read.
+    asked: BTreeSet<u64>,
 }
 
 impl crate::ops::bulk::export::Rows for StreamRows {
@@ -1105,7 +1114,16 @@ impl crate::ops::bulk::export::Rows for StreamRows {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(tx) = g.as_mut() {
-            crate::ops::bulk::export::read_contents(&self.engine, tx, &row, contents)?;
+            let s = &self.session;
+            let auth = |r: &[Request]| s.db.authorise_blocking(&s.principal, r);
+            crate::ops::bulk::export::read_contents(
+                &self.engine,
+                tx,
+                &row,
+                contents,
+                &mut self.asked,
+                &auth,
+            )?;
         }
         Ok(Some(row))
     }
@@ -1119,7 +1137,9 @@ impl Session {
     /// renamed; the export fails if a target exists and removes its files
     /// on failure. A graph or database export reads one snapshot and asks
     /// `TRAVERSE` and `READ` on each graph; a query-result export runs the
-    /// request as [`Session::execute`] does and asks what it asks.
+    /// request as [`Session::execute`] does and asks what it asks, and
+    /// `TRAVERSE` and `READ` on the graph of each node or edge whose
+    /// contents it writes.
     ///
     /// # Errors
     ///
@@ -1142,12 +1162,15 @@ impl Session {
                 let stream = self.execute(&gql, parameters).await?;
                 let engine = self.inner.db.engine_handle()?;
                 let runtime = tokio::runtime::Handle::current();
+                let session = self.inner.clone();
                 blocking(move || {
                     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
                     let mut rows = StreamRows {
                         stream,
                         engine: crate::storage::engine::Engine::handle(engine.core_arc()),
                         runtime,
+                        session,
+                        asked: BTreeSet::new(),
                     };
                     export::query(&engine, &mut rows, format, &location, &refs)
                 })

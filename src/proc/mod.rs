@@ -20,6 +20,12 @@
 //!   write method; the binder rejects a read-write routine in a query,
 //!   where only reads are allowed (42N02); and nested GQL run through a
 //!   read-only context fails with 42N02 if it would modify data.
+//! * **Authorisation** (TS-23; rmp #381, #429). A call asks the execute
+//!   action of the routine's kind on its name ([`RoutineRef::execute`]) and
+//!   the actions the routine declares ([`RoutineRef::requests`]). Every
+//!   built-in routine declares the data it reads, so that its call is
+//!   refused before its code is entered; an application's routine reaches
+//!   data only through nested GQL, which is authorised when it runs.
 //!
 //! The descriptor table (a name, its parameters with defaults, its result
 //! columns, its mode and its implementation, looked up by name) is ported
@@ -246,6 +252,8 @@ pub(crate) enum Body {
     Write(Arc<dyn WriteProcedure>),
     Function(Arc<dyn Function>),
     Builtin(builtin::Builtin),
+    /// A built-in function of the similarity and link-prediction family.
+    Gds(crate::algo::functions::Gds),
     /// A graph algorithm in one of its modes ([`crate::algo`]).
     Algo(&'static crate::algo::Entry, crate::algo::AlgoMode),
 }
@@ -291,6 +299,10 @@ impl Routine {
                 Ok(Box::new(std::iter::once(Ok(vec![v]))))
             }
             Body::Builtin(b) => builtin::run(*b, &mut { read }, args),
+            Body::Gds(g) => {
+                let v = g.call(&mut { read }, args)?;
+                Ok(Box::new(std::iter::once(Ok(vec![v]))))
+            }
             Body::Algo(e, m) => crate::algo::invoke(e, *m, &mut { read }, args),
         }
     }
@@ -307,14 +319,28 @@ impl RoutineRef {
         &self.0
     }
 
-    /// The actions a call can perform, asked before the statement runs
-    /// (TS-23): each with whether it concerns every graph (`true`) or the
-    /// working graph.
+    /// The execute action a call asks on the routine's name (TS-23; rmp
+    /// #429), by Neo4j's rule (Operations Manual, "DBMS EXECUTE
+    /// privileges", read 2026-12-22): every procedure and every function
+    /// but the built-in functions, "which are always executable".
+    pub(crate) fn execute(&self) -> Option<Action> {
+        match self.0.body {
+            Body::Read(_) | Body::Write(_) | Body::Algo(..) => Some(Action::ExecuteProcedure),
+            Body::Function(_) | Body::Gds(_) => Some(Action::ExecuteFunction),
+            Body::Builtin(b) => builtin::execute(b),
+        }
+    }
+
+    /// The actions on data a call can perform, asked before the statement
+    /// runs (TS-23): each with whether it concerns every graph (`true`) or
+    /// the working graph. An application's routine declares none: the
+    /// statements it runs are asked about when they run.
     pub(crate) fn requests(&self) -> Vec<(Action, bool)> {
         match self.0.body {
             Body::Builtin(b) => builtin::requests(b),
             Body::Algo(e, m) => crate::algo::requests(e, m),
-            _ => Vec::new(),
+            Body::Gds(g) => g.requests(),
+            Body::Read(_) | Body::Write(_) | Body::Function(_) => Vec::new(),
         }
     }
 }

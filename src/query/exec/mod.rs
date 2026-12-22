@@ -1137,7 +1137,13 @@ impl Cursor {
         &self,
         tx: &mut Transaction,
     ) -> Result<Vec<crate::auth::Request>, Error> {
-        crate::auth::requests(&self.plan, &self.graph_ids, tx, &self.st.session.principal)
+        crate::auth::requests(
+            &self.plan,
+            &self.graph_ids,
+            &self.st.params,
+            tx,
+            &self.st.session.principal,
+        )
     }
 
     /// Whether the statement is catalog-modifying.
@@ -1620,20 +1626,41 @@ pub(crate) fn profile(
     start(text, tx, session, params, true).map_err(|e| fail(tx, e))
 }
 
-/// The plan of `text` with estimated rows, without executing it
-/// (EXPLAIN, FR-OBS-005). A failure aborts `tx`.
+/// Asks every request of `p` ([`crate::auth::requests`]) through the host
+/// of `session`; asks nothing without one.
 ///
 /// # Errors
 ///
-/// As [`run`], without the operators'.
+/// 42NFF for a refused request; storage errors of the catalog reads.
+fn authorise(p: &Prepared, tx: &mut Transaction, session: &SessionCtx) -> Result<(), Error> {
+    let Some(h) = &session.procs.host else {
+        return Ok(());
+    };
+    let who = &session.principal;
+    let reqs = crate::auth::requests(&p.plan, &p.graph_ids, &p.params, tx, who)?;
+    h.authorise(who, &reqs)
+}
+
+/// The plan of `text` with estimated rows, without executing it
+/// (EXPLAIN, FR-OBS-005). It asks what running `text` asks (rmp #428): the
+/// requests of the same plan, before any part of the plan, whose estimates
+/// come from the graph's statistics, is returned. A failure aborts `tx`.
+///
+/// # Errors
+///
+/// As [`run`], without the operators'; 42NFF for a refused request.
 pub(crate) fn explain(
     text: &str,
     tx: &mut Transaction,
     session: &SessionCtx,
     params: &Params,
 ) -> Result<Description, Error> {
-    match prepare(text, tx, session, params) {
-        Ok(p) => Ok(p.plan.describe()),
+    let p = match prepare(text, tx, session, params) {
+        Ok(p) => p,
+        Err(e) => return Err(fail(tx, e)),
+    };
+    match authorise(&p, tx, session) {
+        Ok(()) => Ok(p.plan.describe()),
         Err(e) => Err(fail(tx, e)),
     }
 }
@@ -1682,10 +1709,7 @@ pub(crate) fn run_nested(
             "writing in read access mode: a read-only procedure ran a statement that modifies data",
         ));
     }
-    if let Some(h) = &session.procs.host {
-        let reqs = crate::auth::requests(&p.plan, &p.graph_ids, tx, &session.principal)?;
-        h.authorise(&session.principal, &reqs)?;
-    }
+    authorise(&p, tx, session)?;
     let mut c = start_prepared(p, tx, session, false)?;
     if let Some(ch) = &outer.check {
         c.set_check(ch.clone());

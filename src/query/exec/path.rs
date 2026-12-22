@@ -1283,9 +1283,9 @@ fn path_count(e: &Expr, cx: &mut Cx<'_>) -> Result<u64, Error> {
     let row = cx.st.argument();
     match eval(e, &row, cx)? {
         Value::Int(n) if n >= 1 => Ok(n.unsigned_abs()),
-        Value::Int(n) => Err(Error::new(
+        Value::Int(_) => Err(Error::new(
             codes::C22G0F,
-            format!("data exception: invalid number of paths or groups: {n}"),
+            "data exception: invalid number of paths or groups: it must be at least 1",
         )),
         other => Err(invalid_type(&format!(
             "a number of paths or groups of {}",

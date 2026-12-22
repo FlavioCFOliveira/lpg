@@ -6,11 +6,13 @@
 
 mod api;
 mod auth;
+mod authz;
 mod bulk;
 mod limits;
 mod obs;
 mod procs;
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::Path;
 
@@ -60,6 +62,9 @@ type Rule = (Option<String>, Action, Option<Object>);
 pub(super) struct TestAuth {
     /// Refused: principal (any if `None`), action, object (any if `None`).
     refused: Mutex<Vec<Rule>>,
+    /// If set, the only requests allowed to principals other than
+    /// [`OWNER`].
+    only: Mutex<Option<BTreeSet<(Action, Object)>>>,
     /// Every request: principal, action, object, owner.
     pub(super) log: Mutex<Vec<(String, Action, Object, String)>>,
     pub(super) authentications: AtomicUsize,
@@ -77,6 +82,26 @@ impl TestAuth {
             .lock()
             .unwrap()
             .push((principal.map(str::to_string), action, object));
+    }
+
+    /// Allows principals other than [`OWNER`] the requests `allowed` alone.
+    pub(super) fn allow_only(&self, allowed: &[(Action, Object)]) {
+        *self.only.lock().unwrap() = Some(allowed.iter().cloned().collect());
+    }
+
+    /// Lifts [`TestAuth::allow_only`].
+    pub(super) fn allow_all(&self) {
+        *self.only.lock().unwrap() = None;
+    }
+
+    /// The distinct pairs `principal` was asked about, and forgets every
+    /// request.
+    pub(super) fn take_pairs(&self, principal: &str) -> BTreeSet<(Action, Object)> {
+        std::mem::take(&mut *self.log.lock().unwrap())
+            .into_iter()
+            .filter(|r| r.0 == principal)
+            .map(|r| (r.1, r.2))
+            .collect()
     }
 
     /// The requests so far.
@@ -110,7 +135,13 @@ impl Authoriser for TestAuth {
             p.as_deref().is_none_or(|p| p == principal)
                 && *a == action
                 && o.as_ref().is_none_or(|o| o == object)
-        });
+        }) || (principal != OWNER
+            && self
+                .only
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|only| !only.contains(&(action, object.clone()))));
         self.log.lock().unwrap().push((
             principal.to_string(),
             action,

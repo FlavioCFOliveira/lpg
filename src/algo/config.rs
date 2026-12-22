@@ -11,7 +11,9 @@
 //! * An unknown key fails with 22N11, as GDS rejects one ("Unexpected
 //!   configuration key", measured on GDS 2026.09.0, rmp #62); a value of
 //!   the wrong type with 22G03; a value outside its domain with 22N11
-//!   (`src/proc/builtin.rs` uses the same codes).
+//!   (`src/proc/builtin.rs` uses the same codes). The message names the
+//!   key an entry declares and the reason, never what the record holds: not
+//!   its values, nor the name of an unknown key (FR-OBS-002; rmp #401).
 //! * A null value counts as an absent key.
 //! * Keys that tune only GDS's own machinery ([`IGNORED`]) are accepted
 //!   and change nothing; they appear in `configuration` only when given.
@@ -217,7 +219,11 @@ impl Config {
                 ignored.push((k.clone(), v.clone()));
                 continue;
             }
-            return Err(invalid(format!("unexpected configuration key: {k}")));
+            let known: Vec<&str> = keys.iter().map(|k| k.name).collect();
+            return Err(invalid(format!(
+                "unexpected configuration key; the keys are {}",
+                known.join(", ")
+            )));
         }
         let mut values = Vec::with_capacity(keys.len());
         let mut present = Vec::new();
