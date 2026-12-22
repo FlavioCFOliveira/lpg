@@ -11,7 +11,9 @@ use super::files::{ITEM, Outputs, io_error};
 use crate::catalog::{MAX_TOKEN_NAME, TokenKind};
 use crate::error::Error;
 use crate::gqlstatus::{GqlStatus, codes};
-use crate::index::{Element, Entity, SchemaDef, SchemaKind, check_constraint, index_keys};
+use crate::index::{
+    Element, Entity, SchemaDef, SchemaKind, check_constraint, exempt_from_unique, index_keys,
+};
 use crate::storage::Storage;
 use crate::storage::engine::Engine;
 use crate::storage::memory::Reservation;
@@ -692,15 +694,16 @@ impl Constraints {
     }
 
     /// The owned-index keys of element `id`, `el`, under each uniqueness
-    /// and node-key constraint of `entity`: two elements violate one when
-    /// their keys share the prefix without the element
-    /// ([`crate::index::prefix_of`]).
+    /// and node-key constraint of `entity` that does not exempt it
+    /// ([`exempt_from_unique`]): two elements violate one when their keys
+    /// share the prefix without the element ([`crate::index::prefix_of`]).
     pub(crate) fn unique_keys(&self, entity: Entity, id: u64, el: &Element) -> Vec<(u64, Vec<u8>)> {
         let mut out = Vec::new();
         for d in &self.defs {
             if d.entity == entity
                 && matches!(d.kind, SchemaKind::Unique | SchemaKind::NodeKey)
                 && let Some(ix) = self.owned.get(&d.id)
+                && !exempt_from_unique(ix, el)
             {
                 for k in index_keys(ix, id, el) {
                     out.push((d.id, k));

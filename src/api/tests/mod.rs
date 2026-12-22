@@ -9,6 +9,7 @@ mod auth;
 mod authz;
 mod bulk;
 mod limits;
+mod nan_unique;
 mod obs;
 mod procs;
 mod stop;

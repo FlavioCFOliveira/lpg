@@ -1176,6 +1176,7 @@ fn push_degree(
             key: key.to_vec(),
             value: value.map(|v| v.to_vec()),
             stamp: 0,
+            exempt: false,
         },
         true,
     )

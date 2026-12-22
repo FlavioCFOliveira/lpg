@@ -76,13 +76,18 @@
 //! one or more of the specified properties are not subject to this rule";
 //! "Nodes or relationships without the constrained property are not
 //! subject to this rule", <https://neo4j.com/docs/cypher-manual/current/schema/constraints/create-constraints/>,
-//! read 2026-10-08). Creation is in [`build`].
+//! read 2026-10-08). NaN is not equal to NaN, so a write never finds two
+//! elements with NaN in a constrained property duplicates
+//! ([`exempt_from_unique`]); creation does, as in Neo4j. Creation is in
+//! [`build`].
 
 pub(crate) mod build;
 pub(crate) mod side;
 
 #[cfg(test)]
 mod check_tests;
+#[cfg(test)]
+mod nan_tests;
 #[cfg(test)]
 mod tests;
 
@@ -568,6 +573,21 @@ fn values(def: &SchemaDef, el: &Element) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Whether a write of `el` is exempt from the uniqueness that `def`, a
+/// uniqueness or node-key constraint or the index it owns, requires: a
+/// constrained property is NaN, which equals no value, itself included
+/// (rmp #450). One such property exempts a composite key; a NaN inside a
+/// list does not exempt. Both are Neo4j 2026.09.0's behaviour, observed.
+/// The index holds the element's entry all the same.
+///
+/// Elements with one key encoding are all exempt or none is, because every
+/// NaN has one encoding that no other value has ([`key::encode`]).
+pub(crate) fn exempt_from_unique(def: &SchemaDef, el: &Element) -> bool {
+    def.props
+        .iter()
+        .any(|&p| matches!(prop(&el.props, p), Some(Value::Float(f)) if f.is_nan()))
+}
+
 /// Checks an index key against the stamped-key limit: index trees are
 /// stamped, so a key leaves 8 bytes for a version entry (TS-05 Key size,
 /// format version 2).
@@ -733,6 +753,9 @@ pub(crate) struct DerivedWrite {
     pub(crate) value: Option<Vec<u8>>,
     /// The commit timestamp it stamps, or 0 for a frozen write.
     pub(crate) stamp: u64,
+    /// Whether it puts an index entry exempt from uniqueness
+    /// ([`exempt_from_unique`]).
+    pub(crate) exempt: bool,
 }
 
 /// The ONLINE switch of an index build (TS-18 step 6), carried by the
@@ -862,6 +885,8 @@ pub(crate) const PLACEHOLDER_TS: u64 = u64::MAX;
 const SPILL_PUT: u8 = 1;
 /// Flag of a spilled derived write: stamped with the commit's timestamp.
 const SPILL_STAMPED: u8 = 2;
+/// Flag of a spilled derived write: [`DerivedWrite::exempt`].
+const SPILL_EXEMPT: u8 = 4;
 
 /// The derived writes of a large commit (TS-16 Large path, L3): a spill
 /// map keyed by tree identifier and key, so that they are bounded in
@@ -1026,6 +1051,9 @@ impl<'p> Derived<'p> {
         if w.stamp != 0 {
             flags |= SPILL_STAMPED;
         }
+        if w.exempt {
+            flags |= SPILL_EXEMPT;
+        }
         let mut v = Vec::with_capacity(1 + w.value.as_ref().map_or(0, Vec::len));
         v.push(flags);
         v.extend_from_slice(w.value.as_deref().unwrap_or_default());
@@ -1103,6 +1131,9 @@ struct Ordered {
     /// The group in progress: its tree and value prefix.
     cur: Option<(u64, Vec<u8>)>,
     added: usize,
+    /// Whether the group's added keys are exempt from uniqueness, which is
+    /// one answer for the whole group ([`exempt_from_unique`]).
+    exempt: bool,
     removed: HashSet<Vec<u8>>,
     /// The distinct-key counts of the created indexes.
     stats: Delta,
@@ -1112,7 +1143,16 @@ struct Ordered {
 }
 
 impl Ordered {
-    fn feed(&mut self, store: &Store<'_>, tree: u64, key: &[u8], put: bool) -> Result<()> {
+    /// Takes the next write in `(tree, key)` order: a put, `exempt` from
+    /// uniqueness or not, or a delete.
+    fn feed(
+        &mut self,
+        store: &Store<'_>,
+        tree: u64,
+        key: &[u8],
+        put: bool,
+        exempt: bool,
+    ) -> Result<()> {
         if !self.trees.contains_key(&tree) {
             return Ok(());
         }
@@ -1123,6 +1163,7 @@ impl Ordered {
         }
         if put {
             self.added += 1;
+            self.exempt = exempt;
         } else {
             self.removed.insert(key.to_vec());
         }
@@ -1135,6 +1176,7 @@ impl Ordered {
         };
         let (tree, unique, created) = self.trees[&id];
         let added = std::mem::take(&mut self.added);
+        let exempt = std::mem::take(&mut self.exempt);
         let removed = std::mem::take(&mut self.removed);
         if added == 0 {
             return Ok(());
@@ -1142,7 +1184,7 @@ impl Ordered {
         if let Some((graph, index)) = created {
             self.stats.add(stat(graph, index, true), 1);
         }
-        if unique {
+        if unique && !exempt {
             if added > 1 {
                 return Err(Error::ConstraintViolation(Violation::ValueInUse));
             }
@@ -1232,6 +1274,7 @@ pub(crate) fn derive(
         trees: HashMap::new(),
         cur: None,
         added: 0,
+        exempt: false,
         removed: HashSet::new(),
         stats: Delta::default(),
         watch: false,
@@ -1300,6 +1343,7 @@ pub(crate) fn derive(
                         for k in &added {
                             check_index_key(k)?;
                         }
+                        let exempt = new.as_ref().is_some_and(|e| exempt_from_unique(def, e));
                         if let Some(side_tree) = side {
                             let ops = removed
                                 .iter()
@@ -1312,6 +1356,7 @@ pub(crate) fn derive(
                                         key: side::record_key(ts, seq).to_vec(),
                                         value: Some(side::record_value(op, k)),
                                         stamp: 0,
+                                        exempt: false,
                                     },
                                     false,
                                 )?;
@@ -1337,6 +1382,7 @@ pub(crate) fn derive(
                                     key: k.clone(),
                                     value: None,
                                     stamp: ts,
+                                    exempt: false,
                                 },
                                 true,
                             )?;
@@ -1348,6 +1394,7 @@ pub(crate) fn derive(
                                     key: k.clone(),
                                     value: Some(Vec::new()),
                                     stamp: ts,
+                                    exempt,
                                 },
                                 true,
                             )?;
@@ -1370,15 +1417,15 @@ pub(crate) fn derive(
                 d.writes
                     .sort_by(|a, b| (a.tree.id(), &a.key).cmp(&(b.tree.id(), &b.key)));
                 for w in &d.writes {
-                    ordered.feed(store, w.tree.id(), &w.key, w.value.is_some())?;
+                    ordered.feed(store, w.tree.id(), &w.key, w.value.is_some(), w.exempt)?;
                 }
             }
             Some(s) => {
                 let mut cur = s.map.cursor(&[], &core.pool)?;
                 while let Some((k, v)) = cur.next()? {
                     let t = u64::from_be_bytes(k[..8].try_into().expect("8-byte tree"));
-                    let put = v.first().is_some_and(|f| f & SPILL_PUT != 0);
-                    ordered.feed(store, t, &k[8..], put)?;
+                    let is = |flag| v.first().is_some_and(|f| f & flag != 0);
+                    ordered.feed(store, t, &k[8..], is(SPILL_PUT), is(SPILL_EXEMPT))?;
                 }
             }
         }
@@ -1440,6 +1487,7 @@ impl<'s> BatchTarget<'s> {
                 key,
                 value: present.then(Vec::new),
                 stamp: 0,
+                exempt: false,
             })
             .collect()
     }
@@ -2278,6 +2326,7 @@ impl Transaction {
     /// ends and then checks again, as PostgreSQL's `_bt_check_unique` waits
     /// for the inserter of a conflicting entry and then rechecks (R-PG @
     /// `1f22453` `src/backend/access/nbtree/nbtinsert.c:411, 584-599`).
+    /// An exempt element ([`exempt_from_unique`]) takes no lock.
     ///
     /// # Errors
     ///
@@ -2308,6 +2357,9 @@ impl Transaction {
             Entity::Edge => g.edges,
         };
         for (c, ix) in pairs {
+            if exempt_from_unique(&c, el) {
+                continue;
+            }
             let Some(value) = values(&c, el) else {
                 continue;
             };
