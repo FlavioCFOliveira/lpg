@@ -1249,3 +1249,154 @@ fn an_idle_reader_shows_in_the_metrics() {
         db.close().await.unwrap();
     });
 }
+
+// rmp #417.
+
+/// A chain of `n` diamonds, nodes `(:D {id})` from 0 to `n` with two paths
+/// of two edges between neighbours: `2^n` shortest paths end to end.
+fn diamonds(n: usize) -> String {
+    let mut gql = String::from("INSERT (n0:D {id: 0})");
+    for i in 0..n {
+        let j = i + 1;
+        gql += &format!(
+            ", (a{i}:M), (b{i}:M), (n{j}:D {{id: {j}}}), (n{i})-[:E]->(a{i}), \
+             (n{i})-[:E]->(b{i}), (a{i})-[:E]->(n{j}), (b{i})-[:E]->(n{j})"
+        );
+    }
+    gql
+}
+
+/// `n` items of a `SET` on the variable `n`, each from the parameter `$x`.
+fn assignments(n: usize) -> String {
+    let items: Vec<String> = (0..n).map(|i| format!("n.p{i} = $x + {i}")).collect();
+    items.join(", ")
+}
+
+/// The files under `dir`, in every folder.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            out.extend(files_under(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Loops whose length the data or the text sets, and that hand no row on
+/// while they run, end within a second of the time limit, of `cancel` and
+/// of `terminate_transaction`; nothing they wrote is seen and their
+/// temporary files are gone.
+#[test]
+fn long_loops_of_a_statement_stop() {
+    current(async {
+        let f = Fixture::new().await;
+        let s = f.session().await;
+        rows(&s, &diamonds(40)).await;
+        let labels: Vec<String> = (0..500).map(|i| format!("L{i}")).collect();
+        let list = vec!["1"; 1_000].join(", ");
+        let statements = [
+            (
+                "ALL SHORTEST",
+                "MATCH p = ALL SHORTEST (a:D {id: 0})-[:E]->+(b:D {id: 40}) \
+                 RETURN count(p) AS n"
+                    .to_owned(),
+            ),
+            (
+                "SET",
+                format!(
+                    "MATCH (n:A) FOR i IN [{list}] FOR j IN [{list}] SET {}",
+                    assignments(500)
+                ),
+            ),
+            (
+                "INSERT",
+                format!(
+                    "FOR i IN [{list}] FOR j IN [{list}] INSERT (:{})",
+                    labels.join("&")
+                ),
+            ),
+        ];
+        let tmp = f.path.join("tmp");
+        let kept = files_under(&tmp);
+        for (what, gql) in &statements {
+            for how in ["timed out", "cancelled", "terminated"] {
+                let limit = ms(3_000);
+                let s = f.session().await;
+                if how == "timed out" {
+                    s.set_limits(Limits {
+                        time: Some(limit),
+                        ..Limits::default()
+                    });
+                }
+                let mut due = Instant::now() + limit;
+                let (gql, runner) = (gql.clone(), s.clone());
+                let run = tokio::spawn(async move {
+                    let ps = Parameters::from([("x".to_owned(), Value::Int(1))]);
+                    let r = rows_with(&runner, &gql, ps).await.map(drop);
+                    (r, Instant::now())
+                });
+                if how != "timed out" {
+                    // Well into the loop, past the parser and the planner.
+                    tokio::time::sleep(limit).await;
+                    let l = f.session().await;
+                    let ids = l.list_transactions().await.unwrap();
+                    assert_eq!(ids.len(), 1, "{what} still runs");
+                    due = Instant::now();
+                    if how == "cancelled" {
+                        assert!(s.cancel());
+                    } else {
+                        assert!(l.terminate_transaction(ids[0].id).await.unwrap());
+                    }
+                }
+                let (r, at) = tokio::time::timeout(WAIT_BOUND, run)
+                    .await
+                    .unwrap_or_else(|_| panic!("{what} {how} never ended"))
+                    .unwrap();
+                let e = r.expect_err(what);
+                assert_eq!(e.code(), "25N14", "{what} {how}: {e}");
+                assert!(e.message().contains(how), "{what}: {}", e.message());
+                let late = at.saturating_duration_since(due);
+                assert!(late <= ms(1_000), "{what} {how}: {late:?} late");
+                assert_eq!(files_under(&tmp), kept, "{what} {how}");
+            }
+        }
+        assert_eq!(int(&s, "MATCH (n:A) RETURN count(n.p0) AS v").await, 0);
+        assert_eq!(int(&s, "MATCH (n:L0) RETURN count(*) AS v").await, 0);
+        f.db.close().await.unwrap();
+    });
+}
+
+/// A `SET` of 5 000 items over 60 rows, and an `INSERT` of a node with
+/// 5 000 labels, complete with the right result.
+#[test]
+fn long_lists_of_items_and_labels_complete() {
+    current(async {
+        const N: usize = 5_000;
+        let f = Fixture::with_cap(256 << 20).await;
+        let s = f.session().await;
+        let ids: Vec<String> = (0..60).map(|i| i.to_string()).collect();
+        rows(
+            &s,
+            &format!("FOR i IN [{}] INSERT (:W {{id: i}})", ids.join(", ")),
+        )
+        .await;
+        let ps = Parameters::from([("x".to_owned(), Value::Int(7))]);
+        rows_with(&s, &format!("MATCH (n:W) SET {}", assignments(N)), ps)
+            .await
+            .unwrap();
+        for i in [0, 1, N / 2, N - 1] {
+            let gql = format!("MATCH (n:W) WHERE n.p{i} = {} RETURN count(*) AS v", 7 + i);
+            assert_eq!(int(&s, &gql).await, 60, "p{i}");
+        }
+        assert_eq!(int(&s, "MATCH (n:W) RETURN sum(n.id) AS v").await, 59 * 30);
+        let labels: Vec<String> = (0..N).map(|i| format!("L{i}")).collect();
+        rows(&s, &format!("INSERT (:{})", labels.join("&"))).await;
+        let last = format!("MATCH (n:L0&L{}) RETURN count(*) AS v", N - 1);
+        assert_eq!(int(&s, &last).await, 1);
+        f.db.close().await.unwrap();
+    });
+}

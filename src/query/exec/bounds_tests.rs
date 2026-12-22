@@ -630,3 +630,20 @@ fn a_dropped_statement_holds_no_charge() {
         assert_eq!(tx.memory_held(), before, "{text}: reservation left");
     }
 }
+
+/// rmp #416: a sum of bytes past `u64` is refused, where a wrapped one was
+/// granted.
+#[test]
+fn a_byte_sum_past_u64_is_refused() {
+    let (_d, e) = db_with_cap(CAP);
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let mut st = super::spill_tests::state(None);
+    let mut cx = super::Cx {
+        tx: &mut tx,
+        st: &mut st,
+    };
+    let mut held = super::Held::default();
+    held.grow(&mut cx, 1 << 20).unwrap();
+    let r = held.grow(&mut cx, u64::MAX - 1_000);
+    assert_eq!(r.unwrap_err().code(), "51N72");
+}
