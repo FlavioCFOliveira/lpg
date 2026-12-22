@@ -837,7 +837,7 @@ fn check_transactions(e: &Engine, iter: u64, txs: &Printed, drops: &[u64]) {
     assert!(p.is_empty(), "iteration {iter} after collection: {p:?}");
     let stats = e.core().catalog.stats().exact();
     assert!(
-        stats == crate::storage::graph::recount(e.core()).unwrap(),
+        stats == crate::storage::graph::recount(e.core(), &e.store()).unwrap(),
         "iteration {iter}: the statistics differ from a recount"
     );
 }

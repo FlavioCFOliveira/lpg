@@ -39,7 +39,7 @@ fn intact(e: &Engine, what: &str) {
 fn exact(e: &Engine, what: &str) {
     assert_eq!(
         e.core().catalog.stats().exact(),
-        crate::storage::graph::recount(e.core()).unwrap(),
+        crate::storage::graph::recount(e.core(), &e.store()).unwrap(),
         "{what}"
     );
 }

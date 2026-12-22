@@ -314,7 +314,9 @@ impl TxCursor<'_> {
         let Some(scan) = self.scan.as_mut() else {
             return Ok(());
         };
-        let store = tx.engine.store();
+        // A stopped request's cursor ends at its next page, also among
+        // entries its snapshot does not see.
+        let store = tx.engine.request_store();
         let rule = &mut self.rule;
         let before = rule.passed();
         let r = scan.next(&store, &mut |k, st| rule.pick(k, st));

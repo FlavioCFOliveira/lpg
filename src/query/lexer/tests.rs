@@ -15,7 +15,7 @@
 //! the shape assertions. Adapted: the input is `GQL.g4`'s lexer rules,
 //! not the ISO BNF, and the output is an enum with a sorted lookup table.
 
-use super::{TokenKind as T, tokenize};
+use super::{TokenKind as T, only_ends_transaction, tokenize};
 use crate::gqlstatus::tests::{check_generated, rustfmt};
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -483,5 +483,35 @@ fn an_unknown_character_is_an_error_at_its_position() {
     assert_eq!((e.at.line, e.at.column, e.at.offset), (2, 3, 8));
     for bad in [";", "^", "#", "\u{FEFF}"] {
         assert!(tokenize(bad).is_err(), "{bad:?}");
+    }
+}
+
+/// A text that is one COMMIT or ROLLBACK is known through its comments and
+/// white space, and no other text is taken for one.
+#[test]
+fn a_text_that_only_ends_a_transaction_is_known() {
+    for text in [
+        "COMMIT",
+        "rollback",
+        " \n\tCommit\u{3000}",
+        "COMMIT /* x */",
+        "/* COMMIT; */ ROLLBACK // done",
+        "-- first\nCOMMIT -- last",
+    ] {
+        assert!(only_ends_transaction(text), "{text:?}");
+    }
+    for text in [
+        "",
+        " /* COMMIT */ ",
+        "START TRANSACTION COMMIT",
+        "MATCH (n) SET n.v = 1 COMMIT",
+        "COMMIT ROLLBACK",
+        "COMMIT SESSION CLOSE",
+        "COMMITTED",
+        "`COMMIT`",
+        "COMMIT ;",
+        "COMMIT \u{1}",
+    ] {
+        assert!(!only_ends_transaction(text), "{text:?}");
     }
 }

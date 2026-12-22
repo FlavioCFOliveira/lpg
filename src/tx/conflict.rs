@@ -314,8 +314,7 @@ impl ReadSet {
             .unwrap_or(0)
     }
 
-    /// Bytes reserved for the read set, for tests.
-    #[cfg(test)]
+    /// Bytes reserved for the read set.
     pub(crate) fn charged(&self) -> u64 {
         self.charge.as_ref().map_or(0, Reservation::bytes)
     }

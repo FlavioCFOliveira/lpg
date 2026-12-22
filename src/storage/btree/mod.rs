@@ -64,6 +64,7 @@ use super::page::{self, PageType};
 use super::pool::{PinnedPage, Pool, Ring};
 use super::wal::record::Encoded;
 use super::wal::{Counters, OpenGroup, Wal};
+use crate::tx::status::Status;
 
 pub(crate) use node::MAX_KEY;
 
@@ -948,6 +949,9 @@ pub(crate) struct Store<'e> {
     pub(crate) data: &'e Datafile,
     pub(crate) trees: &'e Trees,
     pub(crate) health: &'e Health,
+    /// The request whose stop ends the reads
+    /// ([`crate::storage::engine::Engine::request_store`]).
+    pub(crate) status: Option<&'e Status>,
 }
 
 crate::sync::thread_local! {
@@ -956,6 +960,31 @@ crate::sync::thread_local! {
 }
 
 impl<'e> Store<'e> {
+    /// Fails once the request these reads are for is stopped, if they are
+    /// for one.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Stopped`].
+    pub(crate) fn check_stopped(&self) -> Result<()> {
+        match self.status.and_then(Status::reason) {
+            Some(r) => Err(Error::Stopped(r)),
+            None => Ok(()),
+        }
+    }
+
+    /// Pins page `p` for a look-up, a scan or a walk of an overflow chain,
+    /// through `ring` when given ([`Pool::fetch_in`]), unless the request is
+    /// stopped: each of them ends at its next page.
+    ///
+    /// # Errors
+    ///
+    /// As [`Pool::fetch`] and [`Store::check_stopped`].
+    fn page(&self, p: u64, ring: Option<&mut Ring>) -> Result<PinnedPage<'e>> {
+        self.check_stopped()?;
+        self.pool.fetch_in(p, ring)
+    }
+
     /// A format error found in page `p` while open: corruption, which
     /// makes the database unusable (TS-12).
     fn corrupt(&self, p: u64, what: &str) -> Error {
@@ -992,7 +1021,7 @@ impl<'e> Store<'e> {
             if steps > self.data.page_count() + 1 {
                 return Err(self.corrupt(page_no, "descent does not end"));
             }
-            let pin = self.pool.fetch_in(page_no, ring.as_deref_mut())?;
+            let pin = self.page(page_no, ring.as_deref_mut())?;
             let g = pin.read()?;
             if page::tree(&g) != tree.id {
                 return Err(self.corrupt(page_no, "page of another tree"));
@@ -1035,7 +1064,7 @@ impl<'e> Store<'e> {
         // Whether `page_no` is a live inner page of `tree`, its pivots in
         // `out`.
         let inner = |page_no: u64, out: &mut Pivots| -> Result<bool> {
-            let pin = self.pool.fetch_in(page_no, None)?;
+            let pin = self.page(page_no, None)?;
             let g = pin.read()?;
             if page::tree(&g) != tree.id {
                 return Err(self.corrupt(page_no, "page of another tree"));
@@ -1081,7 +1110,7 @@ impl<'e> Store<'e> {
         let mut page_no = tree.root;
         let mut pivots = Pivots::default();
         loop {
-            let pin = self.pool.fetch_in(page_no, None)?;
+            let pin = self.page(page_no, None)?;
             let g = pin.read()?;
             if page::tree(&g) != tree.id {
                 return Err(self.corrupt(page_no, "page of another tree"));
@@ -1300,7 +1329,7 @@ impl<'e> Store<'e> {
             if steps.is_power_of_two() {
                 mark = p;
             }
-            let pin = self.pool.fetch_in(p, ring.as_deref_mut())?;
+            let pin = self.page(p, ring.as_deref_mut())?;
             let g = pin.read()?;
             if page::page_type(&g) != Some(PageType::Overflow) || page::tree(&g) != tree.id {
                 return Err(self.corrupt(p, "not an overflow page of this tree"));

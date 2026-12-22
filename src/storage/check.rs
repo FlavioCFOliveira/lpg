@@ -66,6 +66,10 @@ use super::page::{self, PAGE_SIZE, PageType};
 /// Problems reported before the check stops listing them.
 pub(crate) const MAX_PROBLEMS: usize = 1000;
 
+/// The pages the check goes over in its bitmap, without reading them, before
+/// it asks again whether it is stopped.
+const PAGES_PER_CHECK: u64 = 1 << 16;
+
 /// An order-independent fingerprint of a set of entries, for the cross-tree
 /// checks that compare the entries one tree needs with those another holds
 /// (`graph_is_clean`, `src/storage/graph.rs`; `index_is_clean`,
@@ -206,8 +210,6 @@ struct Checker<'s, 'e> {
     /// end of each (rmp #221).
     leaf_keys: Vec<u8>,
     leaf_ends: Vec<usize>,
-    /// Asked before each page is read; its error ends the check.
-    go_on: &'s dyn Fn() -> Result<()>,
 }
 
 /// Per-level state of a tree walk: the last page seen and its right link.
@@ -244,7 +246,7 @@ impl Checker<'_, '_> {
     /// dirty, else from the data file with its checksum verified. Returns
     /// `false` after reporting a checksum failure.
     fn load(&mut self, p: u64) -> Result<bool> {
-        (self.go_on)()?;
+        self.store.check_stopped()?;
         if let Some((pin, true)) = self.store.pool.resident(p) {
             let g = pin.read()?;
             self.buf.copy_from_slice(&g);
@@ -727,18 +729,10 @@ impl Store<'_> {
     ///
     /// I/O errors; [`Error::Unusable`] if the latch was already set;
     /// [`Error::MemoryLimit`] if the membership bitmap (one bit per page)
-    /// does not fit the cap.
+    /// does not fit the cap; [`Error::Stopped`], at the next page read or
+    /// after [`PAGES_PER_CHECK`] pages of the bitmap, once the request the
+    /// store is for is stopped.
     pub(crate) fn check(&self) -> Result<Report> {
-        self.check_while(&|| Ok(()))
-    }
-
-    /// [`Store::check`], ended by the first error `go_on` returns; it is
-    /// asked before each page.
-    ///
-    /// # Errors
-    ///
-    /// As [`Store::check`]; the error of `go_on`.
-    pub(crate) fn check_while(&self, go_on: &dyn Fn() -> Result<()>) -> Result<Report> {
         self.health.check()?;
         let st = self.lock();
         let page_count = self.data.page_count();
@@ -761,7 +755,6 @@ impl Store<'_> {
             garbage: self.trees.garbage(),
             freed_below: None,
             stamped: 0,
-            go_on,
         };
         if let Some(h) = c.check_header(st.free_cursors(), st.next_tree_id())? {
             c.check_free_list(&h, self.applied())?;
@@ -780,6 +773,9 @@ impl Store<'_> {
                 // has not written yet, with no valid image.
                 for (first, len) in ranges {
                     for p in first..first + len {
+                        if p.is_multiple_of(PAGES_PER_CHECK) {
+                            self.check_stopped()?;
+                        }
                         c.claim(p, Owner::Build(owner), &from);
                     }
                 }
@@ -808,6 +804,9 @@ impl Store<'_> {
             c.check_garbage(g, &listed)?;
         }
         for p in 0..page_count {
+            if p.is_multiple_of(PAGES_PER_CHECK) {
+                self.check_stopped()?;
+            }
             if c.claimed[(p / 64) as usize] & (1 << (p % 64)) == 0 {
                 c.problem(format!("page {p} is in no tree and not free"));
             }

@@ -7,7 +7,9 @@ use crate::storage::btree::{Tree, Write};
 use crate::storage::engine::{Engine, data_name};
 use crate::storage::page::PAGE_BYTES;
 use crate::storage::{FsStorage, Storage};
+use crate::sync::Arc;
 use crate::test_support::test_dirs;
+use crate::tx::status::{Reason, Status};
 
 /// A database with a tree of height 3 and its leaves in key order.
 fn built(dir: &Path) -> (Engine, Tree, Vec<u64>) {
@@ -382,4 +384,38 @@ fn the_check_leaves_the_usage_counts_of_resident_pages_unchanged() {
         .filter(|&(_, u)| u != 0)
         .collect();
     assert!(raised.is_empty(), "usage counted by the check: {raised:?}");
+}
+
+/// rmp #413: a stop that comes during a scan ends it at its next page, and
+/// the page checks at theirs; a store of no request goes on.
+#[test]
+fn a_stop_ends_a_scan_within_one_leaf() {
+    for dir in test_dirs() {
+        let (e, tree, _) = built(dir.path());
+        let status = Arc::new(Status::new(e.core().mvcc.locks.clone()));
+        let h = Engine::handle(e.core_arc()).with_status(status.clone());
+        let mut seen = 0;
+        let r = h.request_store().scan_prefix(tree, b"", |_, _| {
+            seen += 1;
+            if seen == 10_000 {
+                assert!(status.stop(Reason::Terminated));
+            }
+            true
+        });
+        assert!(matches!(r, Err(Error::Stopped(_))), "{r:?}");
+        // More entries than a leaf holds: their values alone fill it.
+        let leaf = PAGE_SIZE / 200;
+        assert!(seen < 10_000 + leaf, "{seen} entries");
+        let r = h.request_store().check();
+        assert!(matches!(r, Err(Error::Stopped(_))));
+        let mut all = 0;
+        h.store()
+            .scan_prefix(tree, b"", |_, _| {
+                all += 1;
+                true
+            })
+            .unwrap();
+        assert_eq!(all, 40_000);
+        assert!(e.store().check().unwrap().is_ok());
+    }
 }

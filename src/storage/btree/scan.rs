@@ -233,7 +233,7 @@ impl LeafScan {
         self.at = 0;
         let next = match right {
             Some(page_no) => {
-                let pin = store.pool.fetch_in(page_no, self.ring.as_mut())?;
+                let pin = store.page(page_no, self.ring.as_mut())?;
                 let g = pin.read()?;
                 if page::page_type(&g) != Some(PageType::Leaf) || page::tree(&g) != self.tree.id {
                     return Err(store.corrupt(

@@ -47,6 +47,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::catalog::stats::{Delta, StatKey};
 use crate::catalog::{Definition, Kind, TokenKind};
+use crate::index::build::{Phase, pause};
 use crate::index::{Derived, DerivedWrite, Element, Entity};
 use crate::storage::btree::node::{ADJ_KEY_LEN, Stamps};
 use crate::storage::btree::{Store, Tree};
@@ -1326,17 +1327,17 @@ pub(crate) fn derive(
 /// ([`crate::catalog::stats::StatKey::is_exact`]): one scan of each live
 /// graph's node tree and of the adjacency prefix of each labelled node,
 /// and one of each ONLINE index. Open never runs it (TS-17); the integrity
-/// check runs it under the commit latch, so it needs no snapshot.
+/// check runs it under the commit latch, so it needs no snapshot. It reads
+/// through `store`, of the same database.
 ///
 /// # Errors
 ///
 /// Storage errors; [`Error::Corruption`] for a malformed record or key or
 /// a graph tree that the directory does not list.
-pub(crate) fn recount(core: &Core) -> Result<BTreeMap<StatKey, u64>> {
+pub(crate) fn recount(core: &Core, store: &Store<'_>) -> Result<BTreeMap<StatKey, u64>> {
     #[cfg(test)]
     core.recounts
         .fetch_add(1, crate::sync::atomic::Ordering::Relaxed);
-    let store = core.store();
     let graphs: Vec<(u64, u64, u64)> = core
         .catalog
         .objects()
@@ -1397,7 +1398,7 @@ pub(crate) fn recount(core: &Core) -> Result<BTreeMap<StatKey, u64>> {
             return Err(e);
         }
     }
-    crate::index::recount(core, &mut counts)?;
+    crate::index::recount(core, store, &mut counts)?;
     Ok(counts)
 }
 
@@ -1690,7 +1691,9 @@ impl Engine {
     /// # Errors
     ///
     /// [`Error::Unusable`]; storage errors, among them
-    /// [`Error::MemoryLimit`] when the pool cannot hold a page.
+    /// [`Error::MemoryLimit`] when the pool cannot hold a page;
+    /// [`Error::Stopped`], at the next page read, once this handle's request
+    /// is stopped.
     pub(crate) fn check_graphs(&self) -> Result<Vec<String>> {
         self.check_graphs_except(&[])
     }
@@ -1705,7 +1708,8 @@ impl Engine {
     pub(crate) fn check_graphs_except(&self, raw: &[u64]) -> Result<Vec<String>> {
         let core = self.core();
         core.health.check()?;
-        let store = self.store();
+        // Every pass reads through it, so a stop ends each of them.
+        let store = self.request_store();
         let _latch = store.lock();
         core.health.check()?;
         let mut p = Problems::default();
@@ -1720,8 +1724,6 @@ impl Engine {
             })
             .collect();
         for (gid, d) in graphs {
-            // `close` may have stopped the check.
-            self.check_stopped()?;
             let tree = |id| store.tree(id);
             let (Some(nodes), Some(edges), Some(adj), Some(degrees)) = (
                 tree(d.nodes)?,
@@ -1739,13 +1741,15 @@ impl Engine {
                 adj,
                 degree: d.degree,
             };
+            pause(core, Phase::CheckingGraph);
             check_graph(&store, gid, &g, &mut p)?;
+            pause(core, Phase::CheckingDegrees);
             degree::check(&store, gid, (nodes, adj, degrees), &mut |m| p.push(m))?;
         }
-        self.check_stopped()?;
-        crate::index::check(core, &mut |m| p.push(m))?;
-        self.check_stopped()?;
-        match recount(core) {
+        pause(core, Phase::CheckingIndexes);
+        crate::index::check(core, &store, &mut |m| p.push(m))?;
+        pause(core, Phase::Recounting);
+        match recount(core, &store) {
             Ok(want) => {
                 let got = core.catalog.stats().exact();
                 let got = &got;
@@ -1784,7 +1788,7 @@ impl Engine {
     ///
     /// As [`Engine::check_integrity`].
     pub(crate) fn check_integrity_except(&self, raw: &[u64]) -> Result<Vec<String>> {
-        let mut problems = self.store().check()?.problems;
+        let mut problems = self.request_store().check()?.problems;
         problems.extend(self.check_graphs_except(raw)?);
         Ok(problems)
     }

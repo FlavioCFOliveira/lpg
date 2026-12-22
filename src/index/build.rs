@@ -84,7 +84,8 @@ pub(crate) const CHUNK: usize = 128;
 /// The largest sort memory of a build: 16 MiB.
 const MAX_SORT_MEMORY: u64 = 16 << 20;
 
-/// A point of a build or a constraint creation where a test can pause it
+/// A point of a build, a constraint creation or another long operation where
+/// a test can pause it
 /// (TS-30; as `pause_gc`, a hook of the crate's own, `cfg(test)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Phase {
@@ -119,6 +120,18 @@ pub(crate) enum Phase {
     ExportSynced,
     /// An export is past that point, before it renames its files.
     ExportRenaming,
+    /// The integrity check holds the commit latch, before it checks a
+    /// graph's edges and adjacency entries.
+    CheckingGraph,
+    /// It is before its pass over a graph's degree entries.
+    CheckingDegrees,
+    /// It is before its pass over the indexes.
+    CheckingIndexes,
+    /// It is before its recount of the statistics.
+    Recounting,
+    /// The opening of a session is registered, before it looks up its home
+    /// schema and graph.
+    OpeningSession,
 }
 
 /// A test hook called at each [`Phase`].

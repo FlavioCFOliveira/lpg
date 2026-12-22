@@ -35,7 +35,7 @@ fn assert_whole(e: &Engine, what: &str) {
     assert!(p.is_empty(), "{what}: {p:?}");
     assert_eq!(
         e.core().catalog.stats().exact(),
-        recount(e.core()).unwrap(),
+        recount(e.core(), &e.store()).unwrap(),
         "{what}: statistics differ from a recount"
     );
 }

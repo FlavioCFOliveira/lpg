@@ -342,6 +342,32 @@ pub(crate) fn tokenize(text: &str) -> Result<Vec<Token>, LexError> {
     }
 }
 
+/// Whether `text` is nothing but `COMMIT` or `ROLLBACK`, whatever comments
+/// and white space surround it. Reads no further than the second token.
+pub(crate) fn only_ends_transaction(text: &str) -> bool {
+    let mut lexer = Lexer {
+        text,
+        bytes: text.as_bytes(),
+        pos: 0,
+        line: 1,
+        column: 1,
+    };
+    let mut ends = false;
+    loop {
+        match lexer.next_match() {
+            Ok(None) => return ends,
+            Ok(Some((len, None))) => lexer.advance(len),
+            Ok(Some((len, Some(TokenKind::Keyword(Keyword::Commit | Keyword::Rollback)))))
+                if !ends =>
+            {
+                ends = true;
+                lexer.advance(len);
+            }
+            _ => return false,
+        }
+    }
+}
+
 /// The comment kinds `text` uses that are optional features: `--`
 /// comments (GB02) and `//` comments (GB03). Lexically valid text only;
 /// a lexical error stops the scan.

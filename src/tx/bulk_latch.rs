@@ -10,6 +10,14 @@
 //!
 //! Load is taken before Install, and Install before the commit latch.
 //!
+//! **Turns.** Backups made one after the other must not keep the others out
+//! for ever. The end of a backup admits the steps that wait at that moment:
+//! each of them takes Install even if the next backup has begun meanwhile,
+//! and that backup waits for them as for the steps in progress. A step that
+//! comes later waits for the later backup. A backup is refused Load while a
+//! load waits for it, as it is while one runs. So whoever waits is
+//! overtaken by no backup but the one it found.
+//!
 //! **Stops.** A backup lasts as long as the copy of the data file, so every
 //! wait here ends when the waiter's request is stopped, as a wait for a lock
 //! does ([`super::lock`]): the waiter checks its status under the mutex
@@ -41,6 +49,15 @@ struct State {
     backup: bool,
     /// The steps that hold Install.
     installs: u32,
+    /// The loads that wait for Load.
+    loads_waiting: u32,
+    /// The steps that wait for the end of the backup that runs.
+    steps_waiting: u32,
+    /// The steps admitted by the end of a backup that have not taken Install
+    /// yet.
+    admitted: u32,
+    /// How many backups have ended.
+    ended: u64,
     /// The trees whose builds the backup releases at its end.
     deferred: Vec<u64>,
 }
@@ -81,30 +98,10 @@ impl BulkLatches {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Waits while `held` holds and `stopped` returns `None`.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Stopped`].
-    fn wait_while<'a>(
-        &'a self,
-        mut s: MutexGuard<'a, State>,
-        held: impl Fn(&State) -> bool,
-        stopped: impl Fn() -> Option<Reason>,
-    ) -> Result<MutexGuard<'a, State>> {
-        while held(&s) {
-            if let Some(r) = stopped() {
-                return Err(Error::Stopped(r));
-            }
-            s = self.cv.wait(s).unwrap_or_else(PoisonError::into_inner);
-        }
-        Ok(s)
-    }
-
-    /// Load, unless it is held.
+    /// Load, unless it is held or a load waits for it.
     pub(crate) fn try_load(&self) -> Option<LoadGuard<'_>> {
         let mut s = self.state();
-        if s.load {
+        if s.load || s.loads_waiting > 0 {
             return None;
         }
         s.load = true;
@@ -117,7 +114,16 @@ impl BulkLatches {
     ///
     /// [`Error::Stopped`] if `stopped` returns a reason first.
     pub(crate) fn load(&self, stopped: impl Fn() -> Option<Reason>) -> Result<LoadGuard<'_>> {
-        let mut s = self.wait_while(self.state(), |s| s.load, stopped)?;
+        let mut s = self.state();
+        s.loads_waiting += 1;
+        while s.load {
+            if let Some(r) = stopped() {
+                s.loads_waiting -= 1;
+                return Err(Error::Stopped(r));
+            }
+            s = self.cv.wait(s).unwrap_or_else(PoisonError::into_inner);
+        }
+        s.loads_waiting -= 1;
         s.load = true;
         Ok(LoadGuard(self))
     }
@@ -132,13 +138,25 @@ impl BulkLatches {
         Some(InstallGuard(self))
     }
 
-    /// Install for one step, waiting while a backup runs.
+    /// Install for one step, waiting for the end of a backup that runs.
     ///
     /// # Errors
     ///
     /// [`Error::Stopped`] if `stopped` returns a reason first.
     pub(crate) fn step(&self, stopped: impl Fn() -> Option<Reason>) -> Result<InstallGuard<'_>> {
-        let mut s = self.wait_while(self.state(), |s| s.backup, stopped)?;
+        let mut s = self.state();
+        if s.backup {
+            let came = s.ended;
+            s.steps_waiting += 1;
+            while s.ended == came {
+                if let Some(r) = stopped() {
+                    s.steps_waiting -= 1;
+                    return Err(Error::Stopped(r));
+                }
+                s = self.cv.wait(s).unwrap_or_else(PoisonError::into_inner);
+            }
+            s.admitted -= 1;
+        }
         s.installs += 1;
         Ok(InstallGuard(self))
     }
@@ -161,23 +179,31 @@ impl BulkLatches {
         self.state().backup = true;
     }
 
-    /// Waits for the steps in progress, after
-    /// [`BulkLatches::begin_backup`].
+    /// Waits for the steps in progress and for those the last backup
+    /// admitted, after [`BulkLatches::begin_backup`].
     ///
     /// # Errors
     ///
     /// [`Error::Stopped`] if `stopped` returns a reason first.
     pub(crate) fn no_step(&self, stopped: impl Fn() -> Option<Reason>) -> Result<()> {
-        self.wait_while(self.state(), |s| s.installs > 0, stopped)
-            .map(drop)
+        let mut s = self.state();
+        while s.installs > 0 || s.admitted > 0 {
+            if let Some(r) = stopped() {
+                return Err(Error::Stopped(r));
+            }
+            s = self.cv.wait(s).unwrap_or_else(PoisonError::into_inner);
+        }
+        Ok(())
     }
 
-    /// Lets steps start again, and returns the trees whose builds the caller
-    /// releases before it gives Load back.
+    /// Lets steps start again, those that wait first, and returns the trees
+    /// whose builds the caller releases before it gives Load back.
     pub(crate) fn end_backup(&self) -> Vec<u64> {
         let deferred = {
             let mut s = self.state();
             s.backup = false;
+            s.ended += 1;
+            s.admitted += std::mem::take(&mut s.steps_waiting);
             std::mem::take(&mut s.deferred)
         };
         self.cv.notify_all();
@@ -197,6 +223,7 @@ impl BulkLatches {
 mod loom_tests {
     use super::*;
     use crate::sync::Arc;
+    use crate::sync::atomic::{AtomicBool, Ordering};
     use crate::tx::lock::LockTable;
     use crate::tx::status::Status;
 
@@ -230,11 +257,91 @@ mod loom_tests {
             assert_eq!(own, deferred.is_empty());
         });
     }
+
+    /// A stop racing the end of the backup the step waits for: the step
+    /// takes Install or ends stopped, and in both cases the next backup finds
+    /// nobody admitted who never comes.
+    #[test]
+    fn loom_a_stop_racing_the_end_of_a_backup_leaves_no_admission() {
+        loom::model(|| {
+            let locks: Arc<LockTable> = Arc::default();
+            let status = Arc::new(Status::new(locks.clone()));
+            locks.bulk.begin_backup();
+            let (l, s) = (locks.clone(), status.clone());
+            let step = loom::thread::spawn(move || {
+                drop(l.bulk.step(|| s.reason()));
+            });
+            let stop = loom::thread::spawn(move || status.stop(Reason::Cancelled));
+            locks.bulk.end_backup();
+            locks.bulk.begin_backup();
+            locks.bulk.no_step(|| None).expect("nobody stops it");
+            locks.bulk.end_backup();
+            step.join().expect("the step's thread");
+            assert!(stop.join().expect("the stop's thread"));
+            let s = locks.bulk.state();
+            assert_eq!((s.installs, s.steps_waiting, s.admitted), (0, 0, 0));
+        });
+    }
+
+    /// Two backups one after the other with a step that waits for the first:
+    /// the step runs before the second copies anything.
+    #[test]
+    fn loom_a_step_waits_for_one_backup_only() {
+        loom::model(|| {
+            let latches: Arc<BulkLatches> = Arc::default();
+            let ran = Arc::new(AtomicBool::new(false));
+            latches.begin_backup();
+            let (l, r) = (latches.clone(), ran.clone());
+            let step = loom::thread::spawn(move || {
+                let _install = l.step(|| None).expect("nobody stops it");
+                r.store(true, Ordering::Release);
+            });
+            latches.end_backup();
+            let waited = latches.state().admitted > 0;
+            latches.begin_backup();
+            latches.no_step(|| None).expect("nobody stops it");
+            if waited {
+                assert!(ran.load(Ordering::Acquire), "it waits for both");
+            }
+            latches.end_backup();
+            step.join().expect("the step's thread");
+        });
+    }
 }
 
 #[cfg(all(test, not(any(loom, shuttle))))]
 mod tests {
     use super::*;
+    use crate::test_support::wait_until;
+
+    /// Backups made back to back let a waiting step and a waiting load have
+    /// their turn.
+    #[test]
+    fn back_to_back_backups_do_not_starve_the_waiters() {
+        let l = BulkLatches::default();
+        std::thread::scope(|s| {
+            let backup = l.try_load().unwrap();
+            l.begin_backup();
+            let step = s.spawn(|| drop(l.step(|| None).unwrap()));
+            wait_until("the step waits", || l.state().steps_waiting == 1);
+            l.end_backup();
+            // The next backup, before the step has woken or after: it waits
+            // for the step, which then does not wait for it.
+            l.begin_backup();
+            l.no_step(|| None).unwrap();
+            step.join().unwrap();
+            assert!(l.try_step().is_none(), "a later step waits");
+
+            let load = s.spawn(|| l.load(|| None).unwrap());
+            wait_until("the load waits", || l.state().loads_waiting == 1);
+            l.end_backup();
+            drop(backup);
+            // It waits, or has it.
+            assert!(l.try_load().is_none(), "a backup overtakes the load");
+            drop(load.join().unwrap());
+            assert!(l.try_load().is_some());
+        });
+    }
 
     #[test]
     fn a_backup_excludes_loads_and_steps_and_takes_their_releases() {

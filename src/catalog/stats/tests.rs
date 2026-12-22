@@ -277,7 +277,7 @@ lpg_test! {
                 assert!(p.is_empty(), "seed {seed} iteration {i}: {p:?}");
                 assert_eq!(
                     e.core().catalog.stats().exact(),
-                    crate::storage::graph::recount(e.core()).unwrap(),
+                    crate::storage::graph::recount(e.core(), &e.store()).unwrap(),
                     "seed {seed} iteration {i}: the statistics differ from a recount"
                 );
                 dense |= !crate::storage::graph::degree::entries(
@@ -310,7 +310,7 @@ lpg_test! {
             assert_eq!(e.core().recounts.load(Ordering::Relaxed), 0);
             assert_eq!(
                 e.core().catalog.stats().exact(),
-                crate::storage::graph::recount(e.core()).unwrap()
+                crate::storage::graph::recount(e.core(), &e.store()).unwrap()
             );
             assert!(e.check_integrity().unwrap().is_empty());
             eprintln!(
