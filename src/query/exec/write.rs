@@ -19,7 +19,8 @@
 //!   checked against the type ([`crate::query::graph_type`]); one that no
 //!   element type describes fails the statement with G2000, as does an edge
 //!   that an endpoint's change of labels leaves without a type (rmp #432):
-//!   the edges at a node whose labels changed are checked with it. The
+//!   the edges at a node whose labels changed are checked with it, against
+//!   concurrent writers too ([`check_closed`]). The
 //!   statement's failure aborts the transaction, so none of its writes
 //!   stays. A graph of an open type runs no check ([`super::State::type_checks`]).
 //! * **Labels** (GD02). `SET n:L` adds a label the node lacks and
@@ -59,7 +60,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::charge::Charge;
 use super::ops::{corrupt, too_large};
-use super::{Batch, Cx, Operator, Workspace, take, value_bytes};
+use super::{Batch, CHECK_EVERY, Cx, Operator, Workspace, take, value_bytes};
 use crate::catalog::{Definition, Kind, ROOT, TokenKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -69,6 +70,7 @@ use crate::query::bound::{
 };
 use crate::query::expr::{Expr, eval, invalid_type, type_name};
 use crate::query::graph_type::{GraphType, edge_violation, node_violation};
+use crate::storage::error::Error as StorageError;
 use crate::storage::graph::{Graph, IN, OUT};
 use crate::storage::spill::{OP_KIND, RowSpool};
 use crate::types::Value;
@@ -364,7 +366,7 @@ fn apply(
                         {
                             c.dirty = true;
                             cx.st.counters.labels_added += 1;
-                            written.relabelled(cx, c.el.1)?;
+                            written.relabelled(cx, g, c.el.1)?;
                         }
                     }
                 }
@@ -394,7 +396,7 @@ fn apply(
                         {
                             c.dirty = true;
                             cx.st.counters.labels_removed += 1;
-                            written.relabelled(cx, c.el.1)?;
+                            written.relabelled(cx, g, c.el.1)?;
                         }
                     }
                 }
@@ -770,15 +772,19 @@ impl Written {
         }
     }
 
-    /// Records that the labels of node `id` changed, so that its edges are
-    /// checked with it. The change of a property needs no such record: an
-    /// edge type depends on the labels of its endpoints only.
+    /// Records that the labels of node `id` of `g` are to change, so that
+    /// its edges are checked with it, and locks out the edge insertions at
+    /// the node ([`crate::tx::Transaction::lock_relabel`]). The change of a
+    /// property needs neither: an edge type depends on the labels of its
+    /// endpoints only.
     ///
     /// # Errors
     ///
-    /// As [`Written::push`].
-    fn relabelled(&mut self, cx: &mut Cx<'_>, id: u64) -> Result<(), Error> {
+    /// As [`Written::push`]; those of the lock: 50N05 for a deadlock, 25N11
+    /// for a node deleted after the snapshot.
+    fn relabelled(&mut self, cx: &mut Cx<'_>, g: &Graph, id: u64) -> Result<(), Error> {
         if self.edges {
+            cx.tx.lock_relabel(g, id)?;
             self.record(cx, RELABELLED, id)?;
         }
         Ok(())
@@ -831,14 +837,19 @@ impl Written {
 /// check reads the statement's final state and writes nothing.
 ///
 /// The edges at a node whose labels changed are read in chunks and checked
-/// after the node, in both directions. Under serializable isolation these
-/// reads, and those of the endpoints of a new edge, are in the read sets, so
-/// of a label change and an edge insertion at one node that run at the same
-/// time only one commits (TS-15 Validation; TS-17 Closed graph types).
+/// after the node, in both directions.
+///
+/// **Concurrent writers.** The snapshot does not show an edge, or a change
+/// of an endpoint's labels, committed after it. Both sides therefore also
+/// check the latest committed state, which the node's existence lock keeps
+/// as it is ([`crate::storage::graph`]): [`check_later_edges`] for a node
+/// whose labels changed, [`check_later_labels`] for a written edge. What
+/// they find fails the transaction with 25N11 whatever its isolation.
 ///
 /// # Errors
 ///
-/// G2000 for the first element in write order that no type describes;
+/// G2000 for the first element in write order that no type describes; 25N11
+/// for one that no type describes because of a later commit;
 /// the spool's read errors.
 pub(crate) fn check_closed(
     cx: &mut Cx<'_>,
@@ -969,7 +980,83 @@ fn check_edge(
     if !gt.edge_matches(&label, &props, &src, &dst) {
         return Err(edge_violation(&label, &src, &dst));
     }
+    if near.is_none() {
+        check_later_labels(cx, g, gt, &label, (e.src, &src), (e.dst, &dst))?;
+    }
     Ok(())
+}
+
+/// Checks a written edge of type `label` against the labels its endpoints,
+/// given with those the snapshot sees, have since then. Its properties are
+/// checked already.
+///
+/// # Errors
+///
+/// 25N11 if a later change of labels leaves the edge without a type.
+fn check_later_labels(
+    cx: &mut Cx<'_>,
+    g: &Graph,
+    gt: &GraphType,
+    label: &String,
+    (src, src_labels): (u64, &BTreeSet<String>),
+    (dst, dst_labels): (u64, &BTreeSet<String>),
+) -> Result<(), Error> {
+    let new_src = cx.tx.labels_since(g, src)?.map(|l| names(cx, &l));
+    let new_dst = cx.tx.labels_since(g, dst)?.map(|l| names(cx, &l));
+    if new_src.is_none() && new_dst.is_none() {
+        return Ok(());
+    }
+    let src = new_src.as_ref().unwrap_or(src_labels);
+    let dst = new_dst.as_ref().unwrap_or(dst_labels);
+    if !gt.edge_matches(label, &[], src, dst) {
+        return Err(StorageError::Serialization.into());
+    }
+    Ok(())
+}
+
+/// Checks the edges at node `id` of `g`, to which the statement gave
+/// `labels`, that were committed after the snapshot. Their own properties
+/// were checked by their writers.
+///
+/// # Errors
+///
+/// 25N11 if the new labels leave one without a type.
+fn check_later_edges(
+    cx: &mut Cx<'_>,
+    g: &Graph,
+    gt: &GraphType,
+    id: u64,
+    labels: &BTreeSet<String>,
+) -> Result<(), Error> {
+    let mut from = None;
+    loop {
+        cx.st.check_now()?;
+        let (found, resume) = cx.tx.edge_since(g, id, from.as_deref(), CHECK_EVERY)?;
+        if let Some(a) = found {
+            let far = match cx.tx.labels_since(g, a.nbr)? {
+                Some(l) if a.nbr != id => Cow::Owned(names(cx, &l)),
+                _ => labels_of(cx, g, a.nbr, Some((id, labels)))?,
+            };
+            let (src, dst) = if a.dir == OUT {
+                (labels, &*far)
+            } else {
+                (&*far, labels)
+            };
+            let label = cx
+                .tx
+                .engine()
+                .token_name(a.ty)
+                .map(|(_, n)| n)
+                .unwrap_or_default();
+            if !gt.edge_matches(&label, &[], src, dst) {
+                return Err(StorageError::Serialization.into());
+            }
+        }
+        match resume {
+            Some(k) => from = Some(k),
+            None => return Ok(()),
+        }
+    }
 }
 
 /// The labels of node `id` of `g`, none if it does not exist; those of
@@ -996,11 +1083,13 @@ fn labels_of<'a>(
 /// in both directions. An edge type names the label sets of both its
 /// endpoints exactly, so the first edge read normally decides; all are read
 /// only when each has a type, as when a change of labels mends edges stored
-/// before this check existed.
+/// before this check existed. The edges committed after the snapshot follow
+/// ([`check_later_edges`]).
 ///
 /// # Errors
 ///
-/// G2000 for the first edge that no edge type describes.
+/// G2000 for the first edge that no edge type describes; 25N11 for one
+/// committed after the snapshot.
 fn check_incident(
     cx: &mut Cx<'_>,
     g: &Graph,
@@ -1033,7 +1122,7 @@ fn check_incident(
             }
         }
     }
-    Ok(())
+    check_later_edges(cx, g, gt, id, &labels)
 }
 
 impl Write {
