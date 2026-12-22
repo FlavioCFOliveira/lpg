@@ -30,7 +30,7 @@ use crate::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crate::sync::{Arc, Mutex, PoisonError};
 use crate::tx::Isolation;
 use crate::tx::status::{Reason, Status};
-use crate::types::limits::{Given, MAX_BYTES, measure};
+use crate::types::limits::{Given, MAX_BYTES, enter};
 
 pub use crate::index::PropertyType;
 
@@ -1089,8 +1089,8 @@ impl Session {
     /// # Errors
     ///
     /// 25G01 if a transaction is active; 22N11 for a value of the metadata
-    /// that nests more than 256 levels deep or is larger than 1 GiB, as for
-    /// a parameter; 25N03, 08000 as [`Session::execute`].
+    /// that nests more than 256 levels deep, is larger than 1 GiB or holds a
+    /// record with two fields of one name, as for a parameter; 25N03, 08000 as [`Session::execute`].
     pub fn begin(
         &self,
         options: TransactionOptions,
@@ -1111,7 +1111,7 @@ impl Session {
         metadata: Given,
     ) -> Result<Transaction, Error> {
         for (name, v) in metadata.iter() {
-            measure(v, MAX_BYTES)
+            enter(v, MAX_BYTES)
                 .map_err(|r| exec::refused(&format!("the transaction metadata {name}"), r))?;
         }
         let busy = self.inner.acquire().await?;

@@ -855,7 +855,12 @@ fn data_value(k: &Key, lpg: Option<&str>, text: &str) -> Result<Value, Error> {
             "NaN" => f64::NAN,
             "Infinity" | "INF" | "inf" => f64::INFINITY,
             "-Infinity" | "-INF" | "-inf" => f64::NEG_INFINITY,
-            t => t.parse().map_err(|_| err(TypeName::Float))?,
+            // A number past the range of the type is no infinity (rmp #453).
+            t => t
+                .parse()
+                .ok()
+                .filter(|x: &f64| !x.is_infinite() || !t.contains(|c: char| c.is_ascii_digit()))
+                .ok_or_else(|| err(TypeName::Float))?,
         }),
         _ => Value::string(text),
     })

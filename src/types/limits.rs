@@ -5,8 +5,9 @@
 //! once per level and visit every occurrence of a shared part, and a list
 //! that holds one list twice, forty times over, has 2^40 parts in 2 KiB. The
 //! two limits bound the stack and the time those walks take. They are
-//! checked where a value enters (a parameter, a row of a procedure) and
-//! where an expression builds a list or a record, so no value inside the
+//! checked where a value enters (a parameter, the metadata of a transaction,
+//! a row of a procedure or the value of a function: [`enter`]) and where an
+//! expression builds a list or a record, so no value inside the
 //! engine passes them: a value that is accepted can be spilled and read
 //! back ([`super::record::ROW_DEPTH`] is above [`MAX_DEPTH`]).
 //!
