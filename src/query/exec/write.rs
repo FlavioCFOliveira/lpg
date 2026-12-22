@@ -54,8 +54,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use super::charge::Charge;
 use super::ops::{corrupt, too_large};
-use super::{Batch, Cx, Operator, Workspace};
+use super::{Batch, Cx, Operator, Workspace, value_bytes};
 use crate::catalog::{Definition, Kind, ROOT, TokenKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -516,6 +517,9 @@ struct Change {
     props: BTreeMap<u64, Value>,
     /// Whether an item changed it.
     dirty: bool,
+    /// The bytes of the record as it was read, and their charge.
+    bytes: u64,
+    _charge: Option<Charge>,
     #[cfg(test)]
     before: BTreeMap<u64, Value>,
 }
@@ -528,8 +532,8 @@ struct Change {
 struct Changes(Vec<Change>);
 
 /// The most records [`Changes`] holds at once: enough for items that
-/// alternate between the variables of a pattern, few enough that the
-/// records stay small beside the statement's batches.
+/// alternate between the variables of a pattern. Each is charged from its
+/// read to its write.
 const CHANGES: usize = 8;
 
 impl Changes {
@@ -540,7 +544,8 @@ impl Changes {
     /// # Errors
     ///
     /// 22G11 for an element this transaction deleted; 22G03 for a value
-    /// that is no element; errors of [`Changes::write`].
+    /// that is no element; 51N72 or 51N73 when the memory refuses the
+    /// record; errors of [`Changes::write`].
     fn of(
         &mut self,
         cx: &mut Cx<'_>,
@@ -568,9 +573,14 @@ impl Changes {
         if self.0.len() == CHANGES {
             self.write(cx, g)?;
         }
+        let bytes = 8 * labels.len() + props.iter().map(|(_, v)| 8 + value_bytes(v)).sum::<usize>();
+        let mark = cx.mark();
+        cx.build(bytes as u64)?;
         let props: BTreeMap<u64, Value> = props.into_iter().collect();
         self.0.push(Change {
             el,
+            bytes: bytes as u64,
+            _charge: cx.claim(mark),
             labels: labels.into_iter().collect(),
             #[cfg(test)]
             before: props.clone(),
@@ -612,6 +622,7 @@ impl Changes {
             for _ in 0..c.props.len() + c.labels.len() {
                 cx.st.tick()?;
             }
+            cx.walked(c.bytes)?;
             // Planted defect of the workload's self-test (rmp #105): a
             // write that changes the node is dropped once.
             #[cfg(test)]
@@ -1184,5 +1195,73 @@ pub(crate) mod spy {
         pub(crate) static SPILLED_OUTPUT: Cell<u64> = const { Cell::new(0) };
         /// Spools of written elements, write operators' and write modes'.
         pub(crate) static SPILLED_WRITTEN: Cell<u64> = const { Cell::new(0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::spill_tests::state;
+    use super::super::tests::support::rows;
+    use super::*;
+    use crate::catalog::DEFAULT_GRAPH_ID;
+    use crate::tx::Isolation;
+    use crate::tx::tests::db;
+
+    /// rmp #415: a record that `SET` or `REMOVE` items change is charged from
+    /// its read to its write.
+    #[test]
+    fn the_records_of_a_row_are_charged_until_they_are_written() {
+        const BYTES: usize = 100_000;
+        let (_d, e) = db();
+        let text = "a".repeat(BYTES);
+        rows(
+            &e,
+            &format!("INSERT (:W {{s: '{text}'}}), (:W {{s: '{text}'}})"),
+        );
+        let nodes = rows(&e, "MATCH (n:W) RETURN n");
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+        let mut st = state(None);
+        let mut cx = Cx {
+            tx: &mut tx,
+            st: &mut st,
+        };
+        let mut changes = Changes::default();
+        for (i, n) in nodes.iter().enumerate() {
+            // The second item on a node charges nothing more.
+            for _ in 0..2 {
+                assert!(changes.of(&mut cx, &g, &n[0]).unwrap().is_some());
+                let charged = cx.st.ledger.charged();
+                let want = (i + 1) * BYTES;
+                assert!(
+                    charged >= want as u64 && charged < (want + BYTES) as u64,
+                    "{charged} B for {} records",
+                    i + 1
+                );
+            }
+        }
+        changes.write(&mut cx, &g).unwrap();
+        assert_eq!(cx.st.ledger.charged(), 0);
+    }
+
+    /// TS-20 Labels: the binder refuses these with 42000, so no statement
+    /// reaches them; a change that did would fail with 22G03.
+    #[test]
+    fn a_change_of_no_element_or_of_an_edge_label_is_refused() {
+        let (_d, e) = db();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+        let mut st = state(None);
+        let mut cx = Cx {
+            tx: &mut tx,
+            st: &mut st,
+        };
+        let mut changes = Changes::default();
+        let code = |r: Result<Option<&mut Change>, Error>| r.err().map(|e| e.code().to_string());
+        let refused = Some("22G03".to_string());
+        assert_eq!(code(changes.of(&mut cx, &g, &Value::Int(1))), refused);
+        assert_eq!(code(changes.of_node(&mut cx, &g, &Value::Int(1))), refused);
+        assert_eq!(code(changes.of_node(&mut cx, &g, &Value::Edge(1))), refused);
+        assert_eq!(code(changes.of(&mut cx, &g, &Value::Null)), None);
     }
 }

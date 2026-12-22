@@ -706,3 +706,37 @@ fn every_file_is_private_to_its_owner_whatever_the_umask() {
         );
     }
 }
+
+/// rmp #411: a parameter nested deeper than any stack is refused, or dropped
+/// with a request that never starts, without ending the process, at both
+/// places that take parameters: `execute` and `explain`.
+#[test]
+fn a_deep_parameter_is_refused_and_dropped() {
+    fn deep() -> Parameters {
+        let mut v = Value::Int(1);
+        for _ in 0..1_000_000 {
+            v = Value::List(vec![v].into());
+        }
+        param("p", v)
+    }
+    crate::query::exec::bounds_tests::isolated(
+        "api::tests::api::a_deep_parameter_is_refused_and_dropped",
+        || {
+            both(|| async {
+                const GQL: &str = "RETURN $p AS x";
+                let d = graph_dir();
+                let db = create(d.path(), &TestAuth::new()).await;
+                let s = session(&db, OWNER).await;
+                let e = rows_with(&s, GQL, deep()).await.unwrap_err();
+                assert_eq!(e.code(), "22N11", "execute: {e}");
+                let e = s.explain(GQL, deep()).await.unwrap_err();
+                assert_eq!(e.code(), "22N11", "explain: {e}");
+                // The session still answers, then its database closes.
+                assert_eq!(rows(&s, "RETURN 1 AS x").await, [[Value::Int(1)]]);
+                db.close().await.unwrap();
+                assert!(s.execute(GQL, deep()).await.is_err());
+                assert!(s.explain(GQL, deep()).await.is_err());
+            });
+        },
+    );
+}

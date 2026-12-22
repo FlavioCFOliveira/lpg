@@ -9,7 +9,7 @@ use crate::gqlstatus::codes;
 use crate::query::aggregate::AggKind;
 use crate::query::ast;
 use crate::query::bound::{Name, Part, VarKind};
-use crate::query::expr::{ArithOp, CmpOp, Expr, LabelTest, Slot, Tok, Truth, invalid_type};
+use crate::query::expr::{ArithOp, CmpOp, Expr, LabelTest, Slot, Tok, Truth, When, invalid_type};
 use crate::query::features::{gate, unsupported};
 use crate::query::functions::Func;
 use crate::query::span::Spanned;
@@ -402,11 +402,8 @@ impl Binder<'_> {
         let null = || Box::new(Expr::Lit(Value::Null));
         Ok(match c {
             ast::Case::NullIf(a, b) => {
-                let (x, y) = (self.sub(a, ctx)?, self.sub(b, ctx)?);
-                Expr::Case(
-                    vec![(Expr::Cmp(CmpOp::Eq, x.clone(), y), Expr::Lit(Value::Null))],
-                    x,
-                )
+                let x = self.sub(a, ctx)?;
+                Expr::NullIf(x, self.sub(b, ctx)?)
             }
             ast::Case::Coalesce(xs) => {
                 let mut out = Vec::new();
@@ -423,22 +420,18 @@ impl Binder<'_> {
                 let op = self.sub(operand, ctx)?;
                 let mut arms = Vec::new();
                 for Spanned(w, span) in whens {
-                    let mut cond: Option<Expr> = None;
+                    let mut tests = Vec::with_capacity(w.operands.len());
                     for Spanned(o, ospan) in &w.operands {
-                        let test = self.at(*ospan, |b| b.when_operand(&op, o, ctx))?;
-                        cond = Some(match cond {
-                            None => test,
-                            Some(c) => Expr::Or(Box::new(c), Box::new(test)),
-                        });
+                        tests.push(self.at(*ospan, |b| b.when_operand(o, ctx))?);
                     }
                     let r = self.at(*span, |b| b.bind_expr(&w.result.0, ctx))?;
-                    arms.push((cond.unwrap_or(Expr::Lit(Value::Bool(false))), r));
+                    arms.push((tests, r));
                 }
                 let e = match else_result {
                     Some(x) => self.sub(x, ctx)?,
                     None => null(),
                 };
-                Expr::Case(arms, e)
+                Expr::Switch(op, arms, e)
             }
             ast::Case::Searched { whens, else_result } => {
                 let mut arms = Vec::new();
@@ -456,15 +449,9 @@ impl Binder<'_> {
         })
     }
 
-    fn when_operand(
-        &mut self,
-        op: &Expr,
-        o: &ast::WhenOperand,
-        ctx: &mut ExprCtx<'_>,
-    ) -> Result<Expr, Error> {
-        let op = Box::new(op.clone());
+    fn when_operand(&mut self, o: &ast::WhenOperand, ctx: &mut ExprCtx<'_>) -> Result<When, Error> {
         Ok(match o {
-            ast::WhenOperand::Value(v) => Expr::Cmp(CmpOp::Eq, op, self.sub(v, ctx)?),
+            ast::WhenOperand::Value(v) => When::Cmp(CmpOp::Eq, *self.sub(v, ctx)?),
             ast::WhenOperand::Comparison { op: c, value } => {
                 let c = match c {
                     ast::BinaryOp::Eq => CmpOp::Eq,
@@ -479,11 +466,11 @@ impl Binder<'_> {
                         ));
                     }
                 };
-                Expr::Cmp(c, op, self.sub(value, ctx)?)
+                When::Cmp(c, *self.sub(value, ctx)?)
             }
-            ast::WhenOperand::Null { not } => Expr::IsNull(op, *not),
+            ast::WhenOperand::Null { not } => When::IsNull(*not),
             ast::WhenOperand::Normalized { not, form } => {
-                Expr::IsNormalized(op, *not, form.unwrap_or(ast::NormalForm::Nfc))
+                When::IsNormalized(*not, form.unwrap_or(ast::NormalForm::Nfc))
             }
             ast::WhenOperand::ValueType { .. } => return Err(unsupported("GA06")),
             ast::WhenOperand::Directed { .. } => return Err(unsupported("G110")),

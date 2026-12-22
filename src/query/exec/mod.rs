@@ -52,6 +52,8 @@ pub(crate) mod charge;
 #[cfg(test)]
 mod element_cache_tests;
 #[cfg(test)]
+mod flight_tests;
+#[cfg(test)]
 mod for_tests;
 #[cfg(test)]
 mod limit_tests;
@@ -484,7 +486,8 @@ impl ElementCache {
 
 impl State {
     /// Counts one iteration of a loop and runs the status check every
-    /// [`CHECK_EVERY`] iterations.
+    /// [`CHECK_EVERY`] iterations. The bytes an iteration walks are counted
+    /// apart ([`Cx::walked`]).
     ///
     /// # Errors
     ///
@@ -866,6 +869,10 @@ impl crate::storage::spill::Budget for WorkspaceBudget<'_, '_, '_> {
     fn tick(&mut self) -> Result<(), Error> {
         self.cx.st.tick()
     }
+
+    fn walked(&mut self, bytes: u64) -> Result<(), Error> {
+        self.cx.walked(bytes)
+    }
 }
 
 impl Cx<'_> {
@@ -1004,11 +1011,18 @@ impl Env for Cx<'_> {
                     if let Some(r) = b.rows().next() {
                         let v = r.get(column).cloned().unwrap_or(Value::Null);
                         // The value outlives the batch that is charged for
-                        // it: the caller holds it from here on.
-                        if b.charges.has_values()
-                            && let Err(e) = self.build(value_bytes(&v) as u64)
-                        {
-                            break Err(e);
+                        // it: the caller holds it from here on, or, kept for
+                        // later rows, the statement.
+                        if b.charges.has_values() {
+                            let bytes = value_bytes(&v) as u64;
+                            let r = if once {
+                                self.keep(bytes)
+                            } else {
+                                self.build(bytes)
+                            };
+                            if let Err(e) = r {
+                                break Err(e);
+                            }
                         }
                         value = Some(v);
                     }
@@ -1041,6 +1055,10 @@ impl Env for Cx<'_> {
     fn uncharge(&mut self, bytes: u64) {
         let b = &mut self.st.ledger.built;
         *b = b.saturating_sub(bytes);
+    }
+
+    fn walk(&mut self, bytes: u64) -> Result<(), Error> {
+        self.walked(bytes)
     }
 
     fn check_size(&self, bytes: u64) -> Result<(), Error> {
@@ -1124,6 +1142,7 @@ impl Cx<'_> {
                 break;
             }
         }
+        self.walked(ElementCache::record_bytes(&rec) as u64)?;
         let out = f(&rec);
         // Taken out of the state while it charges the workspace, which
         // needs the whole context.

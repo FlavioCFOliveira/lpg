@@ -136,6 +136,18 @@ fn each_operator_and_function_returns_null_for_a_null_argument() {
             "COALESCE(NULL, NULL)",
             Expr::Coalesce(vec![Expr::Lit(Value::Null); 2]),
         ),
+        ("NULLIF(NULL, 1)", Expr::NullIf(null(), one())),
+        (
+            "CASE NULL WHEN 1 THEN 1 END",
+            Expr::Switch(
+                null(),
+                vec![(
+                    vec![When::Cmp(CmpOp::Eq, Expr::Lit(Value::Int(1)))],
+                    Expr::Lit(Value::Int(1)),
+                )],
+                null(),
+            ),
+        ),
         (
             "CASE WHEN FALSE THEN 1 END",
             Expr::Case(
@@ -640,4 +652,87 @@ fn constant_folding_replaces_constant_calls_and_keeps_failing_ones() {
     assert!(matches!(div, Expr::Arith(..)));
     let param = Expr::Arith(ArithOp::Add, Box::new(Expr::Param(0)), lit(Value::Int(1))).fold();
     assert!(matches!(param, Expr::Arith(_, ref a, _) if **a == Expr::Param(0)));
+}
+
+/// An environment that counts the reads of its parameters: `$0` is 1, `$1`
+/// is 2, any other is NULL.
+struct Counting(std::cell::Cell<usize>);
+
+impl Env for Counting {
+    fn param(&self, i: usize) -> Value {
+        self.0.set(self.0.get() + 1);
+        match i {
+            0 => Value::Int(1),
+            1 => Value::Int(2),
+            _ => Value::Null,
+        }
+    }
+    fn property(&mut self, _: &Value, _: u64) -> Result<Value, Error> {
+        Err(internal("a property read without a graph"))
+    }
+    fn tokens(&mut self, _: &Value) -> Result<Vec<u64>, Error> {
+        Err(internal("a label read without a graph"))
+    }
+    fn exists(&mut self, _: usize, _: &[Value]) -> Result<bool, Error> {
+        Err(internal("a subquery without a graph"))
+    }
+    fn value_query(&mut self, _: usize, _: Slot, _: &[Value]) -> Result<Value, Error> {
+        Err(internal("a subquery without a graph"))
+    }
+    fn now(&self) -> Timestamp {
+        now()
+    }
+    fn principal(&self) -> &str {
+        ""
+    }
+    fn token(&self, _: TokenKind, _: &str) -> Option<u64> {
+        None
+    }
+}
+
+/// rmp #382: `NULLIF` and a simple `CASE` evaluate their operand once,
+/// whichever result they give, and give what the searched `CASE` that ISO
+/// defines them by gives.
+#[test]
+fn nullif_and_simple_case_evaluate_their_operand_once() {
+    let int = |i| Expr::Lit(Value::Int(i));
+    let param = |i| Box::new(Expr::Param(i));
+    let case = |operand: usize| {
+        Expr::Switch(
+            param(operand),
+            vec![
+                (vec![When::IsNull(false)], int(10)),
+                (
+                    vec![When::Cmp(CmpOp::Eq, int(7)), When::Cmp(CmpOp::Lt, int(2))],
+                    int(20),
+                ),
+            ],
+            Box::new(int(30)),
+        )
+    };
+    for (e, want) in [
+        (Expr::NullIf(param(0), Box::new(int(1))), Value::Null),
+        (Expr::NullIf(param(0), Box::new(int(2))), Value::Int(1)),
+        (Expr::NullIf(param(9), Box::new(int(2))), Value::Null),
+        (case(9), Value::Int(10)),
+        (case(0), Value::Int(20)),
+        (case(1), Value::Int(30)),
+    ] {
+        // Folding keeps the operand and the result.
+        for e in [e.clone(), e.fold()] {
+            let mut env = Counting(std::cell::Cell::new(0));
+            assert_eq!(eval(&e, &[], &mut env).unwrap(), want, "{e:?}");
+            assert_eq!(env.0.get(), 1, "{e:?}");
+        }
+    }
+    assert_eq!(case(0).slots(), Vec::<Slot>::new());
+    let read = Expr::Switch(
+        Box::new(Expr::Slot(1)),
+        vec![(
+            vec![When::Cmp(CmpOp::Eq, Expr::Slot(2))],
+            Expr::NullIf(Box::new(Expr::Slot(3)), Box::new(Expr::Slot(4))),
+        )],
+        Box::new(Expr::Slot(5)),
+    );
+    assert_eq!(read.slots(), [1, 2, 3, 4, 5]);
 }

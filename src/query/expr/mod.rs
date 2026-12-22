@@ -194,6 +194,11 @@ pub(crate) enum Expr {
     /// A searched `CASE`: the result of the first condition that is TRUE,
     /// else the `ELSE` result.
     Case(Vec<(Expr, Expr)>, Box<Expr>),
+    /// `NULLIF(a, b)`: NULL if `a = b` is TRUE, else `a`, evaluated once.
+    NullIf(Box<Expr>, Box<Expr>),
+    /// A simple `CASE`: the operand, evaluated once; per `WHEN` its tests of
+    /// the operand and its result; the `ELSE` result.
+    Switch(Box<Expr>, Vec<(Vec<When>, Expr)>, Box<Expr>),
     /// `COALESCE`.
     Coalesce(Vec<Expr>),
     /// A record constructor, only as the argument of a temporal function
@@ -206,6 +211,27 @@ pub(crate) enum Expr {
     ValueQuery(usize, Slot),
     /// `SESSION_USER` (ID061: the session's principal, a `STRING`).
     SessionUser,
+}
+
+/// A `WHEN` operand of a simple `CASE`: a test of the case operand.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum When {
+    /// A comparison with a value, the case operand on the left.
+    Cmp(CmpOp, Expr),
+    /// `IS [NOT] NULL`.
+    IsNull(bool),
+    /// `IS [NOT] [form] NORMALIZED`.
+    IsNormalized(bool, NormalForm),
+}
+
+impl When {
+    /// The test with `f` applied to the value it compares with.
+    pub(crate) fn map(self, f: impl FnOnce(Expr) -> Expr) -> When {
+        match self {
+            When::Cmp(op, x) => When::Cmp(op, f(x)),
+            w @ (When::IsNull(_) | When::IsNormalized(..)) => w,
+        }
+    }
 }
 
 /// What an expression reads beyond its row.
@@ -271,6 +297,16 @@ pub(crate) trait Env {
     /// Gives back `bytes` charged that the value built does not keep.
     fn uncharge(&mut self, bytes: u64) {
         let _ = bytes;
+    }
+    /// Counts `bytes` that the evaluation is about to walk without building
+    /// a value, for the statement's status check.
+    ///
+    /// # Errors
+    ///
+    /// The status check's: 25N14 once the statement is stopped.
+    fn walk(&mut self, bytes: u64) -> Result<(), Error> {
+        let _ = bytes;
+        Ok(())
     }
     /// Fails when a value of `bytes`, shared parts counted at each
     /// occurrence, is larger than the memory of the statement: such a value
@@ -691,6 +727,83 @@ pub(crate) fn concat(a: &Value, b: &Value, env: &mut dyn Env) -> Result<Value, E
     }
 }
 
+/// The bytes a comparison of `a` and `b` walks at most; 0 for values of a
+/// fixed size.
+fn compared_bytes(a: &Value, b: &Value) -> u64 {
+    match (a, b) {
+        (Value::String(x), Value::String(y)) => x.len().min(y.len()) as u64,
+        (Value::Bytes(x), Value::Bytes(y)) => x.len().min(y.len()) as u64,
+        (Value::Path(x), Value::Path(y)) => 8 * x.len().min(y.len()) as u64,
+        (Value::List(x), Value::List(y)) => x
+            .iter()
+            .zip(y.iter())
+            .map(|(x, y)| SLOT + compared_bytes(x, y))
+            .sum(),
+        (Value::Record(x), Value::Record(y)) => x
+            .iter()
+            .zip(y.iter())
+            .map(|((_, x), (_, y))| SLOT + compared_bytes(x, y))
+            .sum(),
+        _ => 0,
+    }
+}
+
+/// [`compare`], its walk counted.
+fn compare_in(op: CmpOp, a: &Value, b: &Value, env: &mut dyn Env) -> Result<Value, Error> {
+    let bytes = compared_bytes(a, b);
+    if bytes > 0 {
+        env.walk(bytes)?;
+    }
+    Ok(compare(op, a, b))
+}
+
+/// `v IS [NOT] form NORMALIZED`.
+fn normalized(v: &Value, not: bool, form: NormalForm, env: &mut dyn Env) -> Result<Value, Error> {
+    match v {
+        Value::Null => Ok(Value::Null),
+        Value::String(s) => {
+            let bytes = super::unicode::normalize_bytes(s, form);
+            env.charge(bytes)?;
+            let is = super::unicode::is_normalized(s, form);
+            env.uncharge(bytes);
+            Ok(Value::Bool(is != not))
+        }
+        other => Err(invalid_type(&format!(
+            "IS NORMALIZED of {}",
+            type_name(other)
+        ))),
+    }
+}
+
+/// Evaluates a simple `CASE` ([`Expr::Switch`]), its operand once: the
+/// tests run in the order of the text until one is TRUE.
+#[inline(never)]
+fn switch(
+    operand: &Expr,
+    whens: &[(Vec<When>, Expr)],
+    otherwise: &Expr,
+    row: &[Value],
+    env: &mut dyn Env,
+) -> Result<Value, Error> {
+    let v = eval(operand, row, env)?;
+    for (tests, result) in whens {
+        for t in tests {
+            let is = match t {
+                When::Cmp(op, x) => {
+                    let x = eval(x, row, env)?;
+                    compare_in(*op, &v, &x, env)?
+                }
+                When::IsNull(not) => Value::Bool(v.is_null() != *not),
+                When::IsNormalized(not, form) => normalized(&v, *not, *form, env)?,
+            };
+            if is_true(&is) {
+                return eval(result, row, env);
+            }
+        }
+    }
+    eval(otherwise, row, env)
+}
+
 /// Evaluates `e` over `row`.
 ///
 /// # Errors
@@ -767,25 +880,13 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
             Value::Bool(is != *not)
         }
         Expr::IsNull(x, not) => Value::Bool(eval(x, row, env)?.is_null() != *not),
-        Expr::IsNormalized(x, not, form) => match eval(x, row, env)? {
-            Value::Null => Value::Null,
-            Value::String(s) => {
-                let bytes = super::unicode::normalize_bytes(&s, *form);
-                env.charge(bytes)?;
-                let is = super::unicode::is_normalized(&s, *form);
-                env.uncharge(bytes);
-                Value::Bool(is != *not)
-            }
-            other => {
-                return Err(invalid_type(&format!(
-                    "IS NORMALIZED of {}",
-                    type_name(&other)
-                )));
-            }
-        },
+        Expr::IsNormalized(x, not, form) => {
+            let v = eval(x, row, env)?;
+            normalized(&v, *not, *form, env)?
+        }
         Expr::Cmp(op, a, b) => {
             let (l, r) = (eval(a, row, env)?, eval(b, row, env)?);
-            compare(*op, &l, &r)
+            compare_in(*op, &l, &r, env)?
         }
         Expr::Arith(op, a, b) => {
             let (l, r) = (eval(a, row, env)?, eval(b, row, env)?);
@@ -828,6 +929,17 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
                 }
             }
             eval(otherwise, row, env)?
+        }
+        Expr::NullIf(a, b) => {
+            let (l, r) = (eval(a, row, env)?, eval(b, row, env)?);
+            if is_true(&compare_in(CmpOp::Eq, &l, &r, env)?) {
+                Value::Null
+            } else {
+                l
+            }
+        }
+        Expr::Switch(operand, whens, otherwise) => {
+            return switch(operand, whens, otherwise, row, env);
         }
         Expr::Coalesce(xs) => {
             for x in xs {
@@ -882,7 +994,8 @@ impl Expr {
             | Expr::Or(a, b)
             | Expr::Cmp(_, a, b)
             | Expr::Arith(_, a, b)
-            | Expr::Concat(a, b) => {
+            | Expr::Concat(a, b)
+            | Expr::NullIf(a, b) => {
                 a.walk(f);
                 b.walk(f);
             }
@@ -890,6 +1003,18 @@ impl Expr {
             Expr::Case(ws, e) => {
                 for (c, r) in ws {
                     c.walk(f);
+                    r.walk(f);
+                }
+                e.walk(f);
+            }
+            Expr::Switch(x, ws, e) => {
+                x.walk(f);
+                for (tests, r) in ws {
+                    for t in tests {
+                        if let When::Cmp(_, x) = t {
+                            x.walk(f);
+                        }
+                    }
                     r.walk(f);
                 }
                 e.walk(f);
@@ -981,6 +1106,17 @@ impl Expr {
             Expr::Coalesce(xs) => Expr::Coalesce(xs.into_iter().map(Expr::fold).collect()),
             Expr::Case(ws, e) => Expr::Case(
                 ws.into_iter().map(|(c, r)| (c.fold(), r.fold())).collect(),
+                b(e),
+            ),
+            Expr::NullIf(x, y) => Expr::NullIf(b(x), b(y)),
+            Expr::Switch(x, ws, e) => Expr::Switch(
+                b(x),
+                ws.into_iter()
+                    .map(|(tests, r)| {
+                        let tests = tests.into_iter().map(|t| t.map(Expr::fold)).collect();
+                        (tests, r.fold())
+                    })
+                    .collect(),
                 b(e),
             ),
             Expr::Record(fs) => Expr::Record(fs.into_iter().map(|(n, x)| (n, x.fold())).collect()),
