@@ -469,17 +469,11 @@ fn items_of_a_row_are_written_together() {
         rows(
             &e,
             "MATCH (n:S)-[t:T]->() \
-             RETURN n.a AS a, n.c AS c, n.d AS d, t.w AS w, t.v AS v, n IS X AS x"
+             RETURN n.a AS a, n.c AS c, n.d AS d, t.w AS w, t.v AS v"
         ),
-        vec![vec![
-            Value::Null,
-            Value::Null,
-            int(4),
-            Value::Null,
-            int(3),
-            Value::Bool(false)
-        ]]
+        vec![vec![Value::Null, Value::Null, int(4), Value::Null, int(3)]]
     );
+    assert!(rows(&e, "MATCH (n:X) RETURN n.id AS id").is_empty());
     // Twelve nodes, two rounds of items over them.
     let nodes: Vec<String> = (0..12).map(|i| format!("(n{i}:R {{id: {i}}})")).collect();
     let round = |p: &str| -> Vec<String> { (0..12).map(|i| format!("n{i}.{p} = {i}")).collect() };

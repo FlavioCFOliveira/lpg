@@ -31,11 +31,11 @@ fn params(n: i64, bytes: usize) -> Params {
     ])
 }
 
-/// The peak heap of the thread while `text` runs, its rows dropped as they
-/// come.
-fn peak(e: &Engine, text: &str, params: &Params) -> u64 {
+/// The peak heap of the thread while `text` runs in a transaction of
+/// `isolation`, its rows dropped as they come.
+fn peak(e: &Engine, isolation: Isolation, text: &str, params: &Params) -> u64 {
     e.core().asserting_ops.store(false, Ordering::Relaxed);
-    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let mut tx = e.begin(isolation).unwrap();
     let heap = allocation_counter::measure(|| {
         let mut c = run(text, &mut tx, &session(), params).unwrap();
         while c.next_batch(&mut tx).unwrap().is_some() {}
@@ -332,7 +332,7 @@ fn large_rows_of_a_procedure_end_their_batch() {
         for (text, step) in [
             ("CALL test.large() YIELD i, s RETURN i, s", 1),
             (
-                "CALL test.large() YIELD i, s FILTER MOD(i, 4) = 0 RETURN i, s",
+                "CALL test.large() YIELD i, s FILTER i - (i / 4) * 4 = 0 RETURN i, s",
                 4,
             ),
         ] {
@@ -393,7 +393,7 @@ fn what_a_routine_reserves_is_charged_until_its_rows_end() {
     let (_d, e) = chain(0);
     let mut session = session();
     let procs = Procs::builtins();
-    for (name, fails) in [("test.all", None), ("test.fails", Some(2_500))] {
+    for (name, fails) in [("test.held", None), ("test.fails", Some(2_500))] {
         procs
             .registry
             .write()
@@ -409,7 +409,7 @@ fn what_a_routine_reserves_is_charged_until_its_rows_end() {
 
     // Every batch but the last leaves rows in the routine's hands.
     let mut tx = e.begin(Isolation::Serializable).unwrap();
-    let mut c = run("CALL test.all()", &mut tx, &session, &params).unwrap();
+    let mut c = run("CALL test.held()", &mut tx, &session, &params).unwrap();
     let (mut n, mut batches) = (0, 0);
     while let Some(b) = c.next_batch(&mut tx).unwrap() {
         n += b.len();
@@ -422,7 +422,7 @@ fn what_a_routine_reserves_is_charged_until_its_rows_end() {
     drop(c);
 
     // A LIMIT leaves the routine's rows unread: they go with the cursor.
-    let text = "CALL test.all() YIELD i RETURN i LIMIT 1500";
+    let text = "CALL test.held() YIELD i RETURN i LIMIT 1500";
     let mut c = run(text, &mut tx, &session, &params).unwrap();
     let mut n = 0;
     while let Some(b) = c.next_batch(&mut tx).unwrap() {
@@ -434,14 +434,14 @@ fn what_a_routine_reserves_is_charged_until_its_rows_end() {
     assert!(tx.memory_held() < RESERVED, "after the LIMIT");
 
     // A cursor dropped after its first batch.
-    let mut c = run("CALL test.all()", &mut tx, &session, &params).unwrap();
+    let mut c = run("CALL test.held()", &mut tx, &session, &params).unwrap();
     assert!(c.next_batch(&mut tx).unwrap().is_some());
     assert!(tx.memory_held() >= RESERVED);
     drop(c);
     assert!(tx.memory_held() < RESERVED, "after the drop");
 
     // One call at a time is charged.
-    let text = "FOR x IN [1, 2, 3, 4] CALL test.all() YIELD i RETURN i";
+    let text = "FOR x IN [1, 2, 3, 4] CALL test.held() YIELD i RETURN i";
     let mut c = run(text, &mut tx, &session, &params).unwrap();
     let mut n = 0;
     while let Some(b) = c.next_batch(&mut tx).unwrap() {
@@ -611,33 +611,36 @@ fn nested_operands_are_bound_once() {
 fn an_item_on_another_kind_of_variable_is_refused() {
     let (_d, e) = chain(1);
     for text in [
-        "MATCH ()-[t:K]->() REMOVE t:Unknown",
+        "MATCH ()-[t:K]->() REMOVE t:Missing",
         "MATCH ()-[t:K]->() REMOVE t:K",
-        "MATCH ()-[t:K]->() SET t:Unknown",
-        "MATCH (n:Z) LET v = n.i REMOVE v.unknown",
-        "MATCH (n:Z) LET v = n.i SET v.unknown = 1",
+        "MATCH ()-[t:K]->() SET t:Missing",
+        "MATCH (n:Z) LET v = n.i REMOVE v.missing",
+        "MATCH (n:Z) LET v = n.i SET v.missing = 1",
     ] {
         assert_eq!(error(&e, text).code(), "42000", "{text}");
     }
     // On an element, an unknown name changes nothing.
     rows(
         &e,
-        "MATCH (n:Z)-[t:K]->() REMOVE n:Unknown, n.unknown, t.unknown",
+        "MATCH (n:Z)-[t:K]->() REMOVE n:Missing, n.missing, t.missing",
     );
 }
 
 /// rmp #427 (a): the argument rows that stopped subqueries left on the
-/// statement's stack grew its memory with the number of evaluations.
+/// statement's stack grew its memory with the number of evaluations. Each
+/// subquery has more rows than a batch, so its `Apply` is stopped before its
+/// end. Under snapshot isolation, since a serializable transaction records
+/// what each evaluation reads (TS-15), which grows with their number.
 #[test]
 fn stopped_subqueries_hold_no_memory() {
-    let (_d, e) = chain(3);
-    let text = "FOR i IN $p FILTER EXISTS { MATCH (b:Z), (c:Z) \
-                OPTIONAL MATCH (b)-[:K]->(d) RETURN 1 AS y } RETURN i AS x";
-    let few = peak(&e, text, &params(5_000, 0));
-    let many = peak(&e, text, &params(50_000, 0));
-    // One row of the frame, at least eight slots, per evaluation left
-    // behind would be 8 MiB.
-    assert!(many < few + (1 << 20), "{few} B, then {many} B");
+    let (_d, e) = chain(super::BATCH + 100);
+    let text = "FOR i IN $p FILTER EXISTS { MATCH (b:Z), (c:Z) RETURN 1 AS y } RETURN i AS x";
+    let run = |n| peak(&e, Isolation::Snapshot, text, &params(n, 0));
+    let few = run(1_024);
+    let many = run(5 * 1_024);
+    // One row of the frame, at least five slots of 24 bytes and its vector,
+    // per evaluation left behind would be 576 KiB.
+    assert!(many < few + (256 << 10), "{few} B, then {many} B");
 }
 
 /// rmp #415: a row read back from a spill is charged for its decoded values.
@@ -655,13 +658,13 @@ fn lists_of_small_integers_read_back_from_a_spill_are_charged() {
             for (name, text, rows, sorts) in [
                 (
                     "sort",
-                    "FOR i IN [2, 1] LET x = $p RETURN x ORDER BY i",
+                    "FOR i IN [2, 1] LET x = $p RETURN i, x ORDER BY i",
                     2,
                     true,
                 ),
                 (
                     "top",
-                    "FOR i IN [2, 1] LET x = $p RETURN x ORDER BY i LIMIT 5",
+                    "FOR i IN [2, 1] LET x = $p RETURN i, x ORDER BY i LIMIT 5",
                     2,
                     true,
                 ),
@@ -719,7 +722,7 @@ fn a_minimum_that_changes_size_is_charged_once() {
                 ("r".to_string(), list((0..3_000).rev().collect())),
             ]);
             let text = "FOR k IN $r \
-                        LET g = 1, x = CASE WHEN MOD(k, 2) = 0 THEN [k] || $p ELSE [k] END \
+                        LET g = 1, x = CASE WHEN k - (k / 2) * 2 = 0 THEN [k] || $p ELSE [k] END \
                         RETURN g, MIN(x) AS m";
             let sorted = spy::SORTED_MODES.with(std::cell::Cell::get);
             let r = bounded(&e, "alternating minimum", text, &p);
@@ -780,6 +783,12 @@ fn ended_charges_leave_their_memory_to_a_workspace() {
     let refused = ws.must_grow(&mut cx, 600 << 10).unwrap_err();
     assert_eq!(refused.status(), codes::C51N73, "both are in use");
     cx.forget(mark);
+    // An operator that can spill leaves it to the next rows, which cannot.
+    *e.core().spill_quota_override.lock().unwrap() = Some(1 << 20);
+    assert!(!ws.try_grow(&mut cx, 600 << 10).unwrap());
+    cx.build(700 << 10).unwrap();
+    cx.forget(mark);
+    // One that cannot takes it.
     ws.must_grow(&mut cx, 600 << 10).unwrap();
     assert_eq!(cx.tx.memory_held(), held + (600 << 10));
     // The other way: the room of rows that ended.

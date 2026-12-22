@@ -414,15 +414,13 @@ impl Cx<'_> {
     }
 
     /// Gives back what the reservation holds past the charges: those that
-    /// ended since it last grew. Returns whether there was any.
-    pub(super) fn trim(&mut self) -> bool {
+    /// ended since it last grew.
+    pub(super) fn trim(&mut self) {
         let l = &mut self.st.ledger;
         let total = l.total();
-        let extra = l.held.reserved() > total;
-        if extra {
+        if l.held.reserved() > total {
             l.held.shrink_to(total);
         }
-        extra
     }
 
     /// Fails when `bytes` alone pass what the statement may ever hold.
