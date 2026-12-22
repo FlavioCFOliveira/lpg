@@ -231,6 +231,7 @@ use super::derived::Derived;
 use super::mem::Mem;
 use super::projection::{DiskProjection, Ix, Orientation, RunCsr, with_projection};
 use super::sched::{Sched, rng};
+use super::structure::{Gate, PACE, Pace};
 use super::{Entry, OutRows, Output, Run, WriteKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -281,6 +282,7 @@ impl Net {
         for (u, self_u) in selfw.iter_mut().enumerate() {
             mem.st.tick()?;
             for (v, slot) in p.out(u) {
+                mem.st.tick()?;
                 let v = v.index();
                 let mut w = if weighted { p.edge_prop(0, slot) } else { 1.0 };
                 if let Some(x) = nan_weight
@@ -307,7 +309,13 @@ impl Net {
     fn with(adj: Derived, selfw: Vec<f64>, mem: &mut Mem<'_>) -> Result<Net, Error> {
         let n = selfw.len();
         let mut k = mem.vec(n, 0.0f64)?;
+        let mut work = 0;
         for (v, kv) in k.iter_mut().enumerate() {
+            work += 1 + adj.of(v).len();
+            if work >= PACE {
+                work = 0;
+                mem.check_now()?;
+            }
             let mut it = adj.of(v).with_payload();
             let mut sum = 0.0f64;
             while let Some((_, x)) = it.next_pair() {
@@ -363,6 +371,7 @@ impl Net {
             let cu = part[u];
             selfw[cu] += self.selfw[u];
             for (v, w) in self.adj(u) {
+                mem.st.tick()?;
                 let cv = part[v];
                 if cu == cv {
                     selfw[cu] += w;
@@ -377,13 +386,41 @@ impl Net {
         Net::with(adj, selfw, mem)
     }
 
+    /// The entries of the adjacency row of `v`.
+    fn degree(&self, v: usize) -> usize {
+        self.adj.of(v).len()
+    }
+
+    /// The bytes the workers of `sched` hold at most in the row buffers of
+    /// [`best_move`] or [`subnetwork_clustering`] together: 16 bytes per
+    /// entry, three times while a full buffer grows (the old and the
+    /// doubled one). Each worker holds one row, and no two the same.
+    fn row_bytes(&self, sched: &Sched) -> Result<usize, Error> {
+        let mut pace = Pace::new(sched);
+        let mut widest = 0;
+        for v in 0..self.len() {
+            pace.step(1)?;
+            widest = widest.max(self.degree(v));
+        }
+        let rows = widest
+            .saturating_mul(sched.worker_count())
+            .min(self.adj.entries());
+        Ok(rows.saturating_mul(3 * size_of::<(usize, f64)>()))
+    }
+
     /// The greedy colour classes (module documentation), each sorted.
-    fn colours(&self) -> Vec<Vec<usize>> {
+    ///
+    /// # Errors
+    ///
+    /// The status check's error.
+    fn colours(&self, sched: &Sched) -> Result<Vec<Vec<usize>>, Error> {
+        let mut pace = Pace::new(sched);
         let n = self.len();
         let mut colour = vec![usize::MAX; n];
         let mut classes: Vec<Vec<usize>> = Vec::new();
         let mut used: Vec<bool> = Vec::new();
         for v in 0..n {
+            pace.step(1 + self.degree(v) + used.len())?;
             used.clear();
             for (u, _) in self.adj(v) {
                 if colour[u] != usize::MAX {
@@ -400,17 +437,23 @@ impl Net {
             }
             classes[c].push(v);
         }
-        classes
+        Ok(classes)
     }
 
     /// Modularity of `part` (module documentation).
-    pub(crate) fn modularity(&self, part: &[usize], gamma: f64) -> f64 {
+    ///
+    /// # Errors
+    ///
+    /// The status check's error.
+    fn modularity(&self, part: &[usize], gamma: f64, sched: &Sched) -> Result<f64, Error> {
         if self.two_m == 0.0 {
-            return 0.0;
+            return Ok(0.0);
         }
+        let mut pace = Pace::new(sched);
         let mut inside: BTreeMap<usize, f64> = BTreeMap::new();
         let mut tot: BTreeMap<usize, f64> = BTreeMap::new();
         for u in 0..self.len() {
+            pace.step(1 + self.degree(u))?;
             *tot.entry(part[u]).or_default() += self.k[u];
             let mut x = self.selfw[u];
             for (v, w) in self.adj(u) {
@@ -420,21 +463,28 @@ impl Net {
             }
             *inside.entry(part[u]).or_default() += x;
         }
-        tot.iter()
+        Ok(tot
+            .iter()
             .map(|(c, t)| inside[c] / self.two_m - gamma * (t / self.two_m) * (t / self.two_m))
-            .sum()
+            .sum())
     }
 }
 
 /// Renumbers `part` to `0..count` in the order of first appearance;
 /// returns `count`.
-fn renumber(part: &mut [usize]) -> usize {
+///
+/// # Errors
+///
+/// The status check's error.
+fn renumber(part: &mut [usize], sched: &Sched) -> Result<usize, Error> {
     let mut map: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut pace = Pace::new(sched);
     for c in part.iter_mut() {
+        pace.step(1)?;
         let next = map.len();
         *c = *map.entry(*c).or_insert(next);
     }
-    map.len()
+    Ok(map.len())
 }
 
 /// The best community of `v` (module documentation): `None` to stay.
@@ -482,9 +532,9 @@ fn local_move(
     for v in 0..n {
         tot[part[v]] += net.k[v];
     }
-    let classes = net.colours();
+    let classes = net.colours(sched)?;
     trace!("colours", "{classes:?}");
-    let mut q = net.modularity(part, gamma);
+    let mut q = net.modularity(part, gamma, sched)?;
     let mut moved_any = false;
     for round in 1..=max_rounds {
         let mut moved = 0usize;
@@ -515,7 +565,7 @@ fn local_move(
             return Ok((round, moved_any, true));
         }
         moved_any = true;
-        let next = net.modularity(part, gamma);
+        let next = net.modularity(part, gamma, sched)?;
         let gain = next - q;
         q = next;
         if gain < tolerance {
@@ -819,50 +869,68 @@ fn weighted(r: &Run<'_, '_>) -> bool {
 /// The initial partition: singletons, or the nodes grouped by the value
 /// of `seedProperty` (the first node property projected) when given; a
 /// NaN seed keeps its node alone.
-fn initial<I: Ix>(p: &DiskProjection<I>, r: &Run<'_, '_>) -> Vec<usize> {
-    let n = p.node_count();
+///
+/// # Errors
+///
+/// The status check's error.
+fn initial<I: Ix>(p: &DiskProjection<I>, r: &Run<'_, '_>) -> Result<Vec<usize>, Error> {
+    let mut part: Vec<usize> = (0..p.node_count()).collect();
     if !r.cfg.has("seedProperty") {
-        return (0..n).collect();
+        return Ok(part);
     }
     let mut first: BTreeMap<u64, usize> = BTreeMap::new();
-    (0..n)
-        .map(|v| {
-            let s = p.node_prop(0, v);
-            if s.is_nan() {
-                v
-            } else {
-                *first.entry(s.to_bits()).or_insert(v)
-            }
-        })
-        .collect()
+    let mut pace = Pace::new(r.sched);
+    for (v, c) in part.iter_mut().enumerate() {
+        pace.step(1)?;
+        let s = p.node_prop(0, v);
+        if !s.is_nan() {
+            *c = *first.entry(s.to_bits()).or_insert(v);
+        }
+    }
+    Ok(part)
 }
 
 /// The community identifiers of `labels` (module documentation): the
 /// first node's element identifier, or `0, 1, …` with `consecutiveIds`.
-fn ids<I: Ix>(p: &DiskProjection<I>, labels: &[usize], consecutive: bool) -> Vec<i64> {
+///
+/// # Errors
+///
+/// The status check's error.
+fn ids<I: Ix>(
+    p: &DiskProjection<I>,
+    labels: &[usize],
+    consecutive: bool,
+    sched: &Sched,
+) -> Result<Vec<i64>, Error> {
     let mut first: BTreeMap<usize, i64> = BTreeMap::new();
-    labels
-        .iter()
-        .enumerate()
-        .map(|(v, c)| {
-            let next = first.len() as i64;
-            *first.entry(*c).or_insert(if consecutive {
-                next
-            } else {
-                p.id(v).cast_signed()
-            })
-        })
-        .collect()
+    let mut pace = Pace::new(sched);
+    let mut out = Vec::with_capacity(labels.len());
+    for (v, c) in labels.iter().enumerate() {
+        pace.step(1)?;
+        let next = first.len() as i64;
+        out.push(*first.entry(*c).or_insert(if consecutive {
+            next
+        } else {
+            p.id(v).cast_signed()
+        }));
+    }
+    Ok(out)
 }
 
 /// `communityDistribution`: the community sizes' `min`, `max`, `mean`
 /// and nearest-rank percentiles (GDS `HistogramUtils`, keys studied).
-fn size_distribution(labels: &[usize]) -> Value {
+///
+/// # Errors
+///
+/// The status check's error.
+fn size_distribution(labels: &[usize], sched: &Sched) -> Result<Value, Error> {
     let mut counts: BTreeMap<usize, i64> = BTreeMap::new();
+    let mut pace = Pace::new(sched);
     for c in labels {
+        pace.step(1)?;
         *counts.entry(*c).or_default() += 1;
     }
-    distribution(counts.into_values().collect())
+    Ok(distribution(counts.into_values().collect()))
 }
 
 /// `communityDistribution` of the community sizes `xs`, in any order.
@@ -904,13 +972,24 @@ fn min_community_size(r: &Run<'_, '_>) -> usize {
 }
 
 /// The node indexes `minCommunitySize` keeps.
-fn kept(r: &Run<'_, '_>, labels: &[usize]) -> Vec<bool> {
+///
+/// # Errors
+///
+/// The status check's error.
+fn kept(r: &Run<'_, '_>, labels: &[usize]) -> Result<Vec<bool>, Error> {
     let min = min_community_size(r);
     let mut counts: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut pace = Pace::new(r.sched);
     for c in labels {
+        pace.step(1)?;
         *counts.entry(*c).or_default() += 1;
     }
-    labels.iter().map(|c| counts[c] >= min).collect()
+    let mut keep = Vec::with_capacity(labels.len());
+    for c in labels {
+        pace.step(1)?;
+        keep.push(counts[c] >= min);
+    }
+    Ok(keep)
 }
 
 fn count(labels: &[usize]) -> i64 {
@@ -926,8 +1005,8 @@ fn partition_rows<I: Ix>(
     r: &mut Run<'_, '_>,
     labels: &[usize],
 ) -> Result<OutRows, Error> {
-    let ids = ids(p, labels, r.cfg.bool("consecutiveIds"));
-    let keep = kept(r, labels);
+    let ids = ids(p, labels, r.cfg.bool("consecutiveIds"), r.sched)?;
+    let keep = kept(r, labels)?;
     let mut rows = OutRows::new();
     for v in 0..labels.len() {
         if keep[v] {
@@ -961,6 +1040,26 @@ fn level_bytes(n: usize, c: usize) -> usize {
     n * 2 * size_of::<usize>() + c * (4 * size_of::<usize>() + 3 * LEVEL_MAP_ENTRY)
 }
 
+/// Reserves the row buffers of a pass over `net` ([`Net::row_bytes`])
+/// beyond the `held` bytes that earlier levels reserved for theirs.
+///
+/// # Errors
+///
+/// As [`Mem::grow`]; the status check's error.
+fn reserve_rows(
+    mem: &mut Mem<'_>,
+    net: &Net,
+    sched: &Sched,
+    held: &mut usize,
+) -> Result<(), Error> {
+    let bytes = net.row_bytes(sched)?;
+    if bytes > *held {
+        mem.grow(bytes - *held)?;
+        *held = bytes;
+    }
+    Ok(())
+}
+
 /// The rows and summary of a level-based run.
 fn level_output<I: Ix>(
     p: &DiskProjection<I>,
@@ -974,9 +1073,13 @@ fn level_output<I: Ix>(
         .cloned()
         .unwrap_or_else(|| (0..n).collect());
     let consecutive = r.cfg.bool("consecutiveIds");
-    let level_ids: Vec<Vec<i64>> = run.levels.iter().map(|l| ids(p, l, consecutive)).collect();
-    let final_ids = ids(p, &last, consecutive);
-    let keep = kept(r, &last);
+    let level_ids = run
+        .levels
+        .iter()
+        .map(|l| ids(p, l, consecutive, r.sched))
+        .collect::<Result<Vec<Vec<i64>>, Error>>()?;
+    let final_ids = ids(p, &last, consecutive, r.sched)?;
+    let keep = kept(r, &last)?;
     let intermediate = r.cfg.bool("includeIntermediateCommunities");
     let mut rows = OutRows::new();
     for v in 0..n {
@@ -1020,7 +1123,7 @@ fn level_output<I: Ix>(
             ),
             ("ranLevels", Value::Int(run.levels.len() as i64)),
             ("communityCount", Value::Int(count(&last))),
-            ("communityDistribution", size_distribution(&last)),
+            ("communityDistribution", size_distribution(&last, r.sched)?),
             ("didConverge", Value::Bool(run.converged)),
             ("nodeCount", Value::Int(n as i64)),
         ],
@@ -1050,25 +1153,27 @@ fn louvain<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, 
     let max_levels = usize::try_from(r.cfg.int("maxLevels")).unwrap_or(usize::MAX);
     let rounds = usize::try_from(r.cfg.int("maxIterations")).unwrap_or(usize::MAX);
     let tolerance = r.cfg.float("tolerance");
-    let mut part = initial(p, r);
+    let mut part = initial(p, r)?;
     let mut node_of: Vec<usize> = (0..n).collect();
     let mut net = net;
     let mut levels = Vec::new();
     let mut modularities = Vec::new();
     let mut converged = false;
     let mut sched = r.sched.resized(net.len());
+    let mut row_bytes = 0;
     // The output's maps (`kept`, `ids`: at most one B-tree entry per node).
     r.mem.grow(n * 2 * LEVEL_MAP_ENTRY)?;
     while levels.len() < max_levels {
         r.mem.check_now()?;
         r.mem.grow(level_bytes(n, net.len()))?;
+        reserve_rows(r.mem, &net, &sched, &mut row_bytes)?;
         let (_, moved, _) = local_move(&net, &sched, &mut part, 1.0, rounds, tolerance)?;
-        let c = renumber(&mut part);
+        let c = renumber(&mut part, r.sched)?;
         if !moved && !levels.is_empty() {
             converged = true;
             break;
         }
-        let q = net.modularity(&part, 1.0);
+        let q = net.modularity(&part, 1.0, r.sched)?;
         let membership: Vec<usize> = node_of.iter().map(|v| part[*v]).collect();
         let gain = q - modularities.last().copied().unwrap_or(f64::NEG_INFINITY);
         trace!("level", "{} {membership:?}", levels.len());
@@ -1110,25 +1215,27 @@ fn leiden<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, E
     let theta = r.cfg.float("theta");
     let tolerance = r.cfg.float("tolerance");
     let seed = r.cfg.seed();
-    let mut part = initial(p, r);
+    let mut part = initial(p, r)?;
     let mut node_of: Vec<usize> = (0..n).collect();
     let mut levels = Vec::new();
     let mut modularities = Vec::new();
     let mut converged = false;
     let mut sched = r.sched.resized(net.len());
     let rounds = usize::MAX;
+    let mut row_bytes = 0;
     r.mem.grow(n * 2 * LEVEL_MAP_ENTRY)?;
     while levels.len() < max_levels {
         r.mem
             .grow(level_bytes(n, net.len()) + net.len() * size_of::<usize>())?;
+        reserve_rows(r.mem, &net, &sched, &mut row_bytes)?;
         r.mem.check_now()?;
         let (_, moved, _) = local_move(&net, &sched, &mut part, gamma, rounds, 0.0)?;
-        let c = renumber(&mut part);
+        let c = renumber(&mut part, r.sched)?;
         if !moved && !levels.is_empty() {
             converged = true;
             break;
         }
-        let q = net.modularity(&part, gamma);
+        let q = net.modularity(&part, gamma, r.sched)?;
         let gain = q - modularities.last().copied().unwrap_or(f64::NEG_INFINITY);
         levels.push(node_of.iter().map(|v| part[*v]).collect::<Vec<usize>>());
         trace!(
@@ -1144,7 +1251,7 @@ fn leiden<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, E
         }
         let refined = refine(&net, &sched, &part, c, gamma, theta, seed, levels.len() - 1)?;
         let mut refined = refined;
-        let rc = renumber(&mut refined);
+        let rc = renumber(&mut refined, r.sched)?;
         trace!("refine", "{} {refined:?}", levels.len() - 1);
         if rc == net.len() {
             converged = true;
@@ -1194,11 +1301,13 @@ fn refine(
     let by_community = sched.resized(count);
     let members = &members;
     let parts = by_community.map(|_, range| {
+        // One community may hold most of the net.
+        let mut pace = Pace::new(&by_community);
         range
             .map(|c| {
                 let mut g = rng(seed, 0);
                 g.set_stream(((level as u64) << 40) | c as u64);
-                subnetwork_clustering(net, part, &members[c], res, theta, &mut g)
+                subnetwork_clustering(net, part, &members[c], res, theta, &mut g, &mut pace)
             })
             .collect::<Vec<_>>()
     })?;
@@ -1215,31 +1324,26 @@ fn refine(
 
 /// network_partitions' `subnetwork_clustering` on the members of one
 /// community (module documentation): the cluster of each member, as an
-/// index into `members`.
-fn subnetwork_clustering(
+/// index into `members`. The rows of the subnetwork are read as the nodes
+/// are visited, one at a time, not copied first: the entries are the same,
+/// in the same order. `pace` stopping leaves the clusters unfinished.
+fn subnetwork_clustering<G: Gate>(
     net: &Net,
     part: &[usize],
     members: &[usize],
     res: f64,
     randomness: f64,
     rng: &mut rand::rngs::ChaCha8Rng,
+    pace: &mut Pace<G>,
 ) -> Vec<usize> {
     let len = members.len();
     let mut clustering: Vec<usize> = (0..len).collect();
-    if len == 1 {
+    if len == 1 || !pace.go(len) {
         return clustering;
     }
     let local = |v: usize| members.binary_search(&v).ok();
     let c0 = part[members[0]];
-    let adj: Vec<Vec<(usize, f64)>> = members
-        .iter()
-        .map(|v| {
-            net.adj(*v)
-                .filter(|(u, _)| part[*u] == c0)
-                .filter_map(|(u, w)| local(u).map(|i| (i, w)))
-                .collect()
-        })
-        .collect();
+    let mut row: Vec<(usize, f64)> = Vec::new();
     let mut order: Vec<usize> = (0..len).collect();
     for i in 0..len {
         let j = rng.random_range(0..len);
@@ -1254,6 +1358,9 @@ fn subnetwork_clustering(
     let mut neighbouring: Vec<usize> = Vec::new();
     let mut summed: Vec<f64> = Vec::new();
     for &node in &order {
+        if !pace.go(1) {
+            return clustering;
+        }
         let threshold = cluster_weights[node] * (total - cluster_weights[node]) * res;
         if !(singleton[node] && external[node] >= threshold) {
             continue;
@@ -1266,7 +1373,16 @@ fn subnetwork_clustering(
         summed.clear();
         cluster_weights[node] = 0.0;
         external[node] = 0.0;
-        for (u, w) in &adj[node] {
+        if !pace.go(net.degree(members[node])) {
+            return clustering;
+        }
+        row.clear();
+        row.extend(
+            net.adj(members[node])
+                .filter(|(u, _)| part[*u] == c0)
+                .filter_map(|(u, w)| local(u).map(|i| (i, w))),
+        );
+        for (u, w) in &row {
             let c = clustering[*u];
             if nb_weights[c] == 0.0 {
                 neighbouring.push(c);
@@ -1303,7 +1419,7 @@ fn subnetwork_clustering(
             best
         };
         cluster_weights[chosen] += node_weight[node];
-        for (u, w) in &adj[node] {
+        for (u, w) in &row {
             if clustering[*u] == chosen {
                 external[chosen] -= w;
             } else {
@@ -1342,12 +1458,13 @@ fn run_modularity_optimization(r: &mut Run<'_, '_>) -> Result<Output, Error> {
         let n = p.node_count();
         let net = Net::of(p, r.mem, weighted(r), None)?;
         r.mem.grow(n * 16)?;
-        let mut part = initial(p, r);
+        let mut part = initial(p, r)?;
         let rounds = usize::try_from(r.cfg.int("maxIterations")).unwrap_or(usize::MAX);
         let tolerance = r.cfg.float("tolerance");
         let sched = r.sched.resized(n);
+        reserve_rows(r.mem, &net, &sched, &mut 0)?;
         let (ran, _, stopped) = local_move(&net, &sched, &mut part, 1.0, rounds, tolerance)?;
-        let q = net.modularity(&part, 1.0);
+        let q = net.modularity(&part, 1.0, r.sched)?;
         let rows = partition_rows(p, r, &part)?;
         Ok(Output::Rows {
             rows,
@@ -1357,7 +1474,7 @@ fn run_modularity_optimization(r: &mut Run<'_, '_>) -> Result<Output, Error> {
                 ("ranIterations", Value::Int(ran as i64)),
                 ("modularity", Value::Float(q)),
                 ("communityCount", Value::Int(count(&part))),
-                ("communityDistribution", size_distribution(&part)),
+                ("communityDistribution", size_distribution(&part, r.sched)?),
             ],
         })
     })
@@ -1401,15 +1518,17 @@ fn label_propagation<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Resul
     } else {
         let net = Net::of(p, r.mem, false, None)?;
         r.mem.grow(n * 24)?;
-        net.colours()
+        net.colours(r.sched)?
     };
     let seeded = r.cfg.has("seedProperty");
     let node_weight: Option<usize> = r.cfg.has("nodeWeightProperty").then(|| usize::from(seeded));
     // Labels are element identifiers (or seed values) as `u64` bits of
     // an `i64`, compared as `i64`.
+    let mut pace = Pace::new(r.sched);
     let mut label: Vec<i64> = (0..n)
         .map(|v| {
-            if seeded {
+            pace.step(1)?;
+            Ok(if seeded {
                 let s = p.node_prop(0, v);
                 if s.is_nan() {
                     p.id(v).cast_signed()
@@ -1418,9 +1537,9 @@ fn label_propagation<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Resul
                 }
             } else {
                 p.id(v).cast_signed()
-            }
+            })
         })
-        .collect();
+        .collect::<Result<_, Error>>()?;
     let rounds = r.cfg.int("maxIterations").cast_unsigned();
     let sched = r.sched;
     let mut ran = 0u64;
@@ -1518,6 +1637,7 @@ fn label_propagation<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Resul
     let parts: Vec<usize> = label
         .iter()
         .map(|l| {
+            pace.step(1)?;
             let Ok(i) = distinct.binary_search(l) else {
                 unreachable!("every label is among the distinct labels")
             };
@@ -1525,9 +1645,9 @@ fn label_propagation<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Resul
                 number[i] = communities;
                 communities += 1;
             }
-            number[i]
+            Ok(number[i])
         })
-        .collect();
+        .collect::<Result<_, Error>>()?;
     drop((distinct, number));
     let mut sizes = vec![0i64; communities];
     for c in &parts {
@@ -1629,9 +1749,13 @@ fn sllpa<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
     let steps = usize::try_from(r.cfg.int("maxIterations")).unwrap_or(usize::MAX);
     let min_strength = r.cfg.float("minAssociationStrength");
     let seed = r.cfg.seed();
+    // The labels, with as much again for the working copies; per node the
+    // header of its labels, its written slots, its colour and its class.
     r.mem.grow(
         n.saturating_mul(steps)
-            .saturating_mul(2 * size_of::<usize>()),
+            .saturating_mul(2)
+            .saturating_add(n * 6)
+            .saturating_mul(size_of::<usize>()),
     )?;
     // Each node's memory: one label (a node index) per superstep, its
     // own until a superstep writes it.
@@ -1641,7 +1765,7 @@ fn sllpa<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
     let gens: Vec<std::sync::Mutex<rand::rngs::ChaCha8Rng>> = (0..blocks)
         .map(|b| std::sync::Mutex::new(rng(seed, b)))
         .collect();
-    let classes = Net::of(p, r.mem, false, None)?.colours();
+    let classes = Net::of(p, r.mem, false, None)?.colours(sched)?;
     // The slots each node has written.
     let mut written = vec![1usize; n];
     for step in 1..steps {
@@ -1710,7 +1834,9 @@ fn sllpa<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
     }
     let mut rows = OutRows::new();
     let key = Arc::<str>::from("communityIds");
+    let mut pace = Pace::new(sched);
     for (v, slots) in memory.iter().enumerate() {
+        pace.step(steps)?;
         let mut m = slots.clone();
         m.sort_unstable();
         let mut kept: Vec<(usize, usize)> = Vec::new();
@@ -1765,16 +1891,31 @@ impl CutRows for Net {
 
 /// The weight of the edges of `net` whose ends are in different
 /// communities, each pair once.
-fn cut(net: &impl CutRows, part: &[usize]) -> f64 {
+///
+/// # Errors
+///
+/// The error of the status check `check`, run every [`PACE`] entries.
+fn cut(
+    net: &impl CutRows,
+    part: &[usize],
+    check: &dyn Fn() -> Result<(), Error>,
+) -> Result<f64, Error> {
     let mut x = 0.0;
+    let mut work = 0;
     for u in 0..net.nodes() {
+        work += 1;
+        if work >= PACE {
+            work = 0;
+            check()?;
+        }
         for (v, w) in net.row(u) {
+            work += 1;
             if u < v && part[u] != part[v] {
                 x += w;
             }
         }
     }
-    x
+    Ok(x)
 }
 
 /// The best move of `v` in `part` over `k` communities: (gain, target
@@ -1934,9 +2075,10 @@ impl NodeHeap {
 ///
 /// # Errors
 ///
-/// The statement's status check (25N14), run per node whose best move is
-/// computed: a pass on the kgs dev prefix ran 104-226 s past a time limit
-/// between two checks (rmp #223).
+/// The statement's status check (25N14), run first, then every [`PACE`]
+/// entries while the rows are read in node order, and per node whose best
+/// move is computed or that moves: a pass on the kgs dev prefix ran
+/// 104-226 s past a time limit between two checks (rmp #223).
 pub(super) fn refine_cut(
     net: &Net,
     mem: &Mem<'_>,
@@ -1956,7 +2098,8 @@ pub(super) fn refine_cut_on(
     min: usize,
 ) -> Result<bool, Error> {
     let n = net.nodes();
-    let before = cut(net, part);
+    check()?;
+    let before = cut(net, part, check)?;
     let mut sizes = vec![0usize; k];
     for c in part.iter() {
         sizes[*c] += 1;
@@ -1974,8 +2117,10 @@ pub(super) fn refine_cut_on(
     // its row is not finite.
     let mut err = vec![0.0f64; n];
     let mut heap = NodeHeap::new(n);
+    let mut work = 0;
     for v in 0..n {
-        if v.is_multiple_of(CHECK_NODES) {
+        if work >= PACE {
+            work = 0;
             check()?;
         }
         // One read of the row: the gain as `best_move_of` sums it, and the
@@ -1987,6 +2132,7 @@ pub(super) fn refine_cut_on(
             d += 1;
             abs += w.abs();
         }
+        work += 1 + k + d;
         let e = 4.0 * (d as f64 + 2.0) * f64::EPSILON * abs;
         err[v] = if e.is_finite() {
             e.next_up()
@@ -2051,7 +2197,7 @@ pub(super) fn refine_cut_on(
     if best_len == 0 {
         return Ok(false);
     }
-    if cut(net, part) > before {
+    if cut(net, part, check)? > before {
         return Ok(true);
     }
     for (v, own) in moves.drain(..).rev() {
@@ -2072,7 +2218,8 @@ pub(super) fn refine_cut_eager(
 ) -> bool {
     use std::collections::BinaryHeap;
     let n = net.nodes();
-    let before = cut(net, part);
+    let cut = |part: &[usize]| cut(net, part, &|| Ok(())).expect("no check");
+    let before = cut(part);
     let mut sizes = vec![0usize; k];
     for c in part.iter() {
         sizes[*c] += 1;
@@ -2133,7 +2280,7 @@ pub(super) fn refine_cut_eager(
     if best_len == 0 {
         return false;
     }
-    if cut(net, part) > before {
+    if cut(part) > before {
         return true;
     }
     for (v, own) in moves.drain(..).rev() {
@@ -2141,10 +2288,6 @@ pub(super) fn refine_cut_eager(
     }
     false
 }
-
-/// Nodes whose best move [`refine_cut`] computes between two status
-/// checks when it fills its heap.
-const CHECK_NODES: usize = 1024;
 
 /// Fiduccia-Mattheyses passes over `part` while one strictly increases
 /// the cut ([`refine_cut`]), the statement's status checked before each;
@@ -2255,8 +2398,9 @@ fn max_k_cut<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output
     let seed = r.cfg.seed();
     let net = Net::of(p, r.mem, weighted(r), None)?;
     r.mem.grow(n * (32 + REFINE_NODE_BYTES))?;
-    let classes = net.colours();
     let sched = r.sched;
+    let classes = net.colours(sched)?;
+    let mut pace = Pace::new(sched);
     // The construction and the perturbations are sequential: one
     // generator, stream 0 (TS-25 Randomness, one worker).
     let mut g = rng(seed, 0);
@@ -2267,6 +2411,7 @@ fn max_k_cut<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output
         // community holding the least weight of its placed neighbours.
         let mut perm: Vec<usize> = (0..n).collect();
         for i in 0..n {
+            pace.step(1)?;
             let j = g.random_range(i..n);
             perm.swap(i, j);
         }
@@ -2274,6 +2419,7 @@ fn max_k_cut<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output
         let mut part = vec![usize::MAX; n];
         let mut to = vec![0.0f64; k];
         for &v in &perm {
+            pace.step(k + net.degree(v))?;
             to.fill(0.0);
             for (u, w) in net.adj(v) {
                 if part[u] != usize::MAX {
@@ -2295,6 +2441,7 @@ fn max_k_cut<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output
             sizes[*c] += 1;
         }
         for slot in part.iter_mut() {
+            pace.step(k)?;
             let (small, s) = sizes
                 .iter()
                 .enumerate()
@@ -2315,7 +2462,7 @@ fn max_k_cut<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output
         cut_search(&net, sched, &classes, &mut part, k, min)?;
         trace!("search", "{part:?}");
         refine_cuts(&net, r.mem, &mut part, k, min, true)?;
-        let mut value = cut(&net, &part);
+        let mut value = cut(&net, &part, &|| r.mem.check_now())?;
         trace!("cut", "{value:?}");
         for o in 1..=order {
             let mut trial = part.clone();
@@ -2324,6 +2471,7 @@ fn max_k_cut<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output
                 sizes[*c] += 1;
             }
             for _ in 0..o {
+                pace.step(1)?;
                 let v = g.random_range(0..n);
                 let c = g.random_range(0..k);
                 if sizes[trial[v]] > min {
@@ -2334,7 +2482,7 @@ fn max_k_cut<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output
             }
             cut_search(&net, sched, &classes, &mut trial, k, min)?;
             refine_cuts(&net, r.mem, &mut trial, k, min, false)?;
-            let x = cut(&net, &trial);
+            let x = cut(&net, &trial, &|| r.mem.check_now())?;
             if x > value {
                 value = x;
                 part = trial;
@@ -2362,11 +2510,28 @@ fn max_k_cut<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output
 /// integer, `None` for NaN, and for a negative value unless `negative`
 /// (GDS's modularity counts every value, `ModularityCalculator.create`;
 /// its conductance skips a negative one, `Conductance.java:276-280`).
-fn communities<I: Ix>(p: &DiskProjection<I>, negative: bool) -> Vec<Option<i64>> {
-    (0..p.node_count())
-        .map(|v| p.node_prop(0, v))
-        .map(|x| (!x.is_nan() && (negative || x >= 0.0)).then_some(x as i64))
-        .collect()
+///
+/// Reserves them and the maps of [`counts`]: a block's and the merged one
+/// hold at most one entry per node each.
+///
+/// # Errors
+///
+/// As [`Mem::grow`]; the status check's error.
+fn communities<I: Ix>(
+    p: &DiskProjection<I>,
+    r: &mut Run<'_, '_>,
+    negative: bool,
+) -> Result<Vec<Option<i64>>, Error> {
+    let n = p.node_count();
+    r.mem.grow(n * 2 * LEVEL_MAP_ENTRY)?;
+    let mut comm = r.mem.vec(n, None)?;
+    let mut pace = Pace::new(r.sched);
+    for (v, c) in comm.iter_mut().enumerate() {
+        pace.step(1)?;
+        let x = p.node_prop(0, v);
+        *c = (!x.is_nan() && (negative || x >= 0.0)).then_some(x as i64);
+    }
+    Ok(comm)
 }
 
 /// Per community: the weight of its inside edges and of all edges
@@ -2413,7 +2578,7 @@ fn counts<I: Ix>(
 
 fn run_modularity(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => {
-        let comm = communities(p, true);
+        let comm = communities(p, r, true)?;
         let (m, total) = counts(p, r, &comm)?;
         let mut rows = OutRows::new();
         for (c, (inside, all)) in m {
@@ -2426,7 +2591,7 @@ fn run_modularity(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 
 fn run_conductance(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => {
-        let comm = communities(p, false);
+        let comm = communities(p, r, false)?;
         let (m, _) = counts(p, r, &comm)?;
         let mut rows = OutRows::new();
         for (c, (inside, all)) in m {

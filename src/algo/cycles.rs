@@ -50,6 +50,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::kernels::{self, id_value, node_index};
 use super::projection::{DiskProjection, Ix, with_projection};
+use super::sched::Sched;
+use super::structure::{Pace, sort_paced};
 use super::{Arg, ArgDefault, Entry, OutRows, Output, Run};
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -114,6 +116,10 @@ fn run_cycles(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 /// projection, with an explicit stack: the parent and depth of each node
 /// of the component, and the edges that are not tree edges, as sorted
 /// pairs.
+///
+/// # Errors
+///
+/// The status check's error.
 fn spanning_tree<I: Ix>(
     p: &DiskProjection<I>,
     root: usize,
@@ -121,7 +127,8 @@ fn spanning_tree<I: Ix>(
     parent: &mut [usize],
     depth: &mut [usize],
     non_tree: &mut BTreeSet<(usize, usize)>,
-) {
+    pace: &mut Pace<&Sched>,
+) -> Result<(), Error> {
     parent[root] = root;
     visited[root] = true;
     // A frame: node, its neighbours (one per edge), the next one, the
@@ -133,6 +140,8 @@ fn spanning_tree<I: Ix>(
         BTreeSet::new(),
     )];
     while let Some((v, nbrs, at, unique)) = frames.last_mut() {
+        // Each entry of `nbrs` was also read once to fill it.
+        pace.step(2)?;
         let Some(&next) = nbrs.get(*at) else {
             frames.pop();
             continue;
@@ -155,6 +164,7 @@ fn spanning_tree<I: Ix>(
         let nb: Vec<usize> = p.out(next).map(|(w, _)| w.index()).collect();
         frames.push((next, nb, 0, BTreeSet::new()));
     }
+    Ok(())
 }
 
 /// MAGE's `FindFundamentalCycle`: the tree path from the deeper end of a
@@ -177,18 +187,28 @@ fn fundamental(a: usize, b: usize, parent: &[usize], depth: &[usize]) -> Option<
 /// MAGE's `CombineCycles`: the cycle that the symmetric difference of the
 /// fundamental cycles of `mask` forms, if it is one cycle of more than two
 /// nodes.
-fn combine(mask: u64, fundamentals: &[Vec<usize>]) -> Option<Vec<usize>> {
+///
+/// # Errors
+///
+/// The status check's error.
+fn combine(
+    mask: u64,
+    fundamentals: &[Vec<usize>],
+    pace: &mut Pace<&Sched>,
+) -> Result<Option<Vec<usize>>, Error> {
     let mut count: BTreeMap<(usize, usize), u32> = BTreeMap::new();
     for (i, f) in fundamentals.iter().enumerate() {
         if mask & (1 << i) == 0 {
             continue;
         }
         for w in f.windows(2) {
+            pace.step(1)?;
             *count.entry((w[0].min(w[1]), w[0].max(w[1]))).or_insert(0) += 1;
         }
     }
     let mut adj: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for ((a, b), c) in count {
+        pace.step(1)?;
         if c % 2 == 0 {
             continue;
         }
@@ -196,33 +216,43 @@ fn combine(mask: u64, fundamentals: &[Vec<usize>]) -> Option<Vec<usize>> {
         adj.entry(b).or_default().push(a);
     }
     if adj.values().any(|v| v.len() != 2) {
-        return None;
+        return Ok(None);
     }
-    let first = *adj.keys().next()?;
+    let Some(&first) = adj.keys().next() else {
+        return Ok(None);
+    };
     let mut seen = BTreeSet::new();
     let mut cycle = Vec::new();
     let mut cur = first;
     while seen.insert(cur) {
+        pace.step(1)?;
         cycle.push(cur);
         if let Some(next) = adj[&cur].iter().find(|x| !seen.contains(x)) {
             cur = *next;
         }
     }
-    (seen.len() == adj.len() && cycle.len() > 2).then_some(cycle)
+    Ok((seen.len() == adj.len() && cycle.len() > 2).then_some(cycle))
 }
 
 fn cycles<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
-    // Class C (design Q5 §5.6): the non-tree edge set and the pair map
+    // Class C (design Q5 §5.6): the non-tree edge set, then the pair map,
     // hold up to one entry per edge (a B-tree entry with its share of a
-    // node: 64 bytes), reserved before the search.
+    // node: 64 bytes); a search's frames hold each edge at both ends in a
+    // neighbour list (8 bytes) and in a set (up to 24). Reserved before the
+    // search.
     r.mem
-        .grow(4 * n * size_of::<usize>() + p.edge_count() * 64)?;
+        .grow(8 * n * size_of::<usize>() + p.edge_count() * 128)?;
+    let mut pace = Pace::new(r.sched);
+    // The bytes reserved for the fundamental cycles of one component and
+    // for combining them: the largest component's.
+    let mut held = 0usize;
     let mut visited = vec![false; n];
     let mut parent = vec![kernels::NONE; n];
     let mut depth = vec![0usize; n];
     let mut found: Vec<Vec<usize>> = Vec::new();
     for root in 0..n {
+        pace.step(1)?;
         if visited[root] {
             continue;
         }
@@ -234,46 +264,42 @@ fn cycles<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, E
             &mut parent,
             &mut depth,
             &mut non_tree,
-        );
-        let fundamentals: Vec<Vec<usize>> = non_tree
-            .iter()
-            .filter_map(|(a, b)| fundamental(*a, *b, &parent, &depth))
-            .collect();
-        trace!("fundamental", "{fundamentals:?}");
-        if fundamentals.len() > 63 {
-            return Err(invalid(
-                "a component has more than 63 fundamental cycles, too many to combine",
-            ));
-        }
-        for mask in 1..(1u64 << fundamentals.len()) {
-            if mask % 4096 == 0 {
-                r.mem.check_now()?;
+            &mut pace,
+        )?;
+        let mut fundamentals: Vec<Vec<usize>> = Vec::new();
+        let mut nodes = 0usize;
+        for (a, b) in &non_tree {
+            pace.step(1)?;
+            let Some(c) = fundamental(*a, *b, &parent, &depth) else {
+                continue;
+            };
+            if fundamentals.len() == 63 {
+                return Err(invalid(
+                    "a component has more than 63 fundamental cycles, too many to combine",
+                ));
             }
-            if let Some(c) = combine(mask, &fundamentals) {
+            pace.step(c.len())?;
+            // Each cycle with the growth of its vector; an entry of the
+            // count map and one of the adjacency per distinct edge of a
+            // combination, at most `n - 1` tree edges and 63 others.
+            nodes += c.len();
+            let bytes = 2 * nodes * size_of::<usize>() + nodes.min(n + 63) * 160;
+            if bytes > held {
+                r.mem.grow(bytes - held)?;
+                held = bytes;
+            }
+            fundamentals.push(c);
+        }
+        trace!("fundamental", "{fundamentals:?}");
+        for mask in 1..(1u64 << fundamentals.len()) {
+            // Each of the bits of `mask` is tested.
+            pace.step(1 + fundamentals.len() / 8)?;
+            if let Some(c) = combine(mask, &fundamentals, &mut pace)? {
                 trace!("cycle", "{mask} {c:?}");
                 // The cycle's buffer and its vector header (rmp #95).
                 r.mem.grow((c.capacity() + 3) * size_of::<usize>())?;
                 r.mem.push(&mut found, c)?;
             }
-        }
-    }
-    // Parallel edges and self-loops, each pair once.
-    let mut pairs: BTreeMap<(usize, usize), usize> = BTreeMap::new();
-    for v in 0..n {
-        for (w, _) in p.out(v) {
-            let w = w.index();
-            if w >= v {
-                *pairs.entry((v, w)).or_insert(0) += 1;
-            }
-        }
-    }
-    for ((a, b), c) in pairs {
-        // Under UNDIRECTED a pair is seen once per edge from its smaller
-        // end, a self-loop twice.
-        let edges = if a == b { c / 2 } else { c };
-        if edges > 1 || a == b {
-            trace!("cycle", "pair {a} {b}");
-            found.push(vec![a, b]);
         }
     }
     let mut rows = OutRows::new();
@@ -283,6 +309,31 @@ fn cycles<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, E
                 &mut rows,
                 vec![Value::Int(id as i64), Value::Node(p.id(*v))],
             )?;
+        }
+    }
+    // Parallel edges and self-loops, each pair once.
+    let mut id = found.len() as i64;
+    let mut pairs: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    for v in 0..n {
+        for (w, _) in p.out(v) {
+            pace.step(1)?;
+            let w = w.index();
+            if w >= v {
+                *pairs.entry((v, w)).or_insert(0) += 1;
+            }
+        }
+    }
+    for ((a, b), c) in pairs {
+        pace.step(1)?;
+        // Under UNDIRECTED a pair is seen once per edge from its smaller
+        // end, a self-loop twice.
+        let edges = if a == b { c / 2 } else { c };
+        if edges > 1 || a == b {
+            trace!("cycle", "pair {a} {b}");
+            for v in [a, b] {
+                r.emit(&mut rows, vec![Value::Int(id), Value::Node(p.id(v))])?;
+            }
+            id += 1;
         }
     }
     Ok(Output::Rows {
@@ -314,28 +365,32 @@ fn circuits<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output,
     // graphalgs tests every node's successors for `s` (O(n + m) per start
     // node, 98.8 % of the samples on the `cycles.alg` synthetic graph).
     let mut is_pred = vec![false; n];
-    let mut steps = 0usize;
+    let mut pace = Pace::new(r.sched);
+    let mut path: Vec<usize> = Vec::new();
+    // Up to a task per edge of the nodes on the path.
+    let mut tasks: Vec<Task> = Vec::new();
     for s in 0..n {
+        pace.step(1)?;
         for (x, _) in p.inc(s) {
+            pace.step(1)?;
             is_pred[x.index()] = true;
         }
-        let mut path: Vec<usize> = Vec::new();
-        let mut tasks = vec![Task::Search(s)];
+        r.mem.push(&mut tasks, Task::Search(s))?;
         while let Some(task) = tasks.pop() {
             match task {
                 Task::Search(v) => {
                     trace!("search", "{v}");
-                    steps += 1;
-                    if steps.is_multiple_of(4096) {
-                        r.mem.check_now()?;
-                    }
+                    pace.step(1)?;
                     path.push(v);
                     blocked[v] = true;
-                    tasks.push(Task::Unblock(v));
+                    r.mem.push(&mut tasks, Task::Unblock(v))?;
                     if is_pred[v] {
                         trace!("circuit", "{path:?}");
                         let mut closed = path.clone();
                         closed.push(s);
+                        // The path's edges are looked up in the rows of its
+                        // nodes.
+                        pace.step(path.iter().map(|x| 1 + p.out_degree(*x)).sum())?;
                         let (slots, _) = kernels::path_edges(p, false, &closed);
                         let ids: Vec<Value> = path.iter().map(|x| id_value(p, *x)).collect();
                         let row = vec![
@@ -346,8 +401,9 @@ fn circuits<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output,
                         r.emit(&mut rows, row)?;
                     }
                     for w in succ.of(v) {
+                        pace.step(1)?;
                         if w > s && !blocked[w] {
-                            tasks.push(Task::Search(w));
+                            r.mem.push(&mut tasks, Task::Search(w))?;
                         }
                     }
                 }
@@ -383,7 +439,16 @@ pub(crate) fn metres(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
 }
 
 /// The distance matrix of the projected nodes `points`.
-fn distances<I: Ix>(p: &DiskProjection<I>, points: &[usize]) -> Result<Vec<Vec<f64>>, Error> {
+///
+/// # Errors
+///
+/// 22N11 for a point without a position; the status check's error.
+fn distances<I: Ix>(
+    p: &DiskProjection<I>,
+    points: &[usize],
+    sched: &Sched,
+) -> Result<Vec<Vec<f64>>, Error> {
+    let mut pace = Pace::new(sched);
     let lat: Vec<f64> = points.iter().map(|v| p.node_prop(0, *v)).collect();
     let lng: Vec<f64> = points.iter().map(|v| p.node_prop(1, *v)).collect();
     p.check()?;
@@ -394,6 +459,7 @@ fn distances<I: Ix>(p: &DiskProjection<I>, points: &[usize]) -> Result<Vec<Vec<f
     let mut dm = vec![vec![0.0; k]; k];
     for i in 0..k {
         for j in i + 1..k {
+            pace.step(1)?;
             let d = metres(lat[i], lng[i], lat[j], lng[j]);
             dm[i][j] = d;
             dm[j][i] = d;
@@ -436,13 +502,33 @@ fn tsp<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
         }
     };
     let k = points.len();
-    r.mem.grow(k.saturating_mul(k).saturating_mul(16))?;
-    let dm = distances(p, &points)?;
+    let pairs = k.saturating_mul(k);
+    // Class C (design Q5 §5.6): the distance matrix (8 B per ordered pair)
+    // and, for the spanning tree, the list of its edges (24 B per unordered
+    // pair) and the second array of their sort.
+    let tree = if method == "greedy" { 0 } else { 24 };
+    r.mem
+        .grow(pairs.saturating_mul(8 + tree).saturating_add(k * 256))?;
+    let dm = distances(p, &points, r.sched)?;
+    let go_on: &dyn Fn() -> bool = &|| r.sched.go_on();
     let order = match method.as_str() {
-        "2_approx" => two_approx(&dm),
-        "greedy" => greedy(&dm),
-        _ => christofides(&dm),
+        "2_approx" => two_approx(&dm, go_on),
+        "greedy" => greedy(&dm, go_on),
+        _ if k <= 2 => christofides(&dm, go_on),
+        _ => {
+            let (tree_edges, odd) = odd_vertices(&dm, go_on);
+            r.sched.status()?;
+            // The matching runs after the tree's lists are freed: per
+            // unordered pair of odd vertices the edge (32 B), its ends
+            // (16 B), an entry in the list of each end (16 B), a flag, and
+            // the copy of those lists that forming a blossom takes (16 B).
+            let matching = odd.len().saturating_mul(odd.len()).saturating_mul(41);
+            r.mem
+                .grow(matching.saturating_sub(pairs.saturating_mul(tree)))?;
+            tour(&dm, tree_edges, &odd, go_on)
+        }
     };
+    r.sched.status()?;
     let node = |i: usize| Value::Node(p.id(points[i]));
     let sources: Vec<Value> = order[..order.len().saturating_sub(1)]
         .iter()
@@ -464,8 +550,9 @@ fn tsp<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
 }
 
 /// MAGE's `solve_greedy`: from point 0, the nearest unvisited point each
-/// time, then back to 0.
-pub(crate) fn greedy(dm: &[Vec<f64>]) -> Vec<usize> {
+/// time, then back to 0. `go_on` as in [`two_opt`].
+pub(crate) fn greedy(dm: &[Vec<f64>], go_on: &dyn Fn() -> bool) -> Vec<usize> {
+    let mut pace = Pace::new(go_on);
     let k = dm.len();
     if k == 0 {
         return Vec::new();
@@ -474,6 +561,9 @@ pub(crate) fn greedy(dm: &[Vec<f64>]) -> Vec<usize> {
     let mut visited = vec![false; k];
     visited[0] = true;
     while path.len() != k {
+        if !pace.go(k) {
+            return path;
+        }
         let last = path[path.len() - 1];
         let mut best: Option<(usize, f64)> = None;
         for (i, &d) in dm[last].iter().enumerate() {
@@ -491,16 +581,24 @@ pub(crate) fn greedy(dm: &[Vec<f64>]) -> Vec<usize> {
 
 /// A minimum spanning tree of the complete graph `dm` by Kruskal's
 /// algorithm (NetworkX's `minimum_spanning_tree` default), edges in the
-/// order they join the tree.
-fn mst(dm: &[Vec<f64>]) -> Vec<(usize, usize)> {
+/// order they join the tree. `go_on` as in [`two_opt`].
+fn mst(dm: &[Vec<f64>], go_on: &dyn Fn() -> bool) -> Vec<(usize, usize)> {
     let k = dm.len();
-    let mut edges: Vec<(f64, usize, usize)> = Vec::new();
+    let mut pace = Pace::new(go_on);
+    let mut edges: Vec<(f64, usize, usize)> = Vec::with_capacity(k * k.saturating_sub(1) / 2);
     for (i, row) in dm.iter().enumerate() {
+        if !pace.go(k - i) {
+            return Vec::new();
+        }
         for (j, d) in row.iter().enumerate().skip(i + 1) {
             edges.push((*d, i, j));
         }
     }
-    edges.sort_by(|a, b| a.0.total_cmp(&b.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+    if !sort_paced(&mut edges, &mut pace, |a, b| {
+        a.0.total_cmp(&b.0).then((a.1, a.2).cmp(&(b.1, b.2)))
+    }) {
+        return Vec::new();
+    }
     let mut root: Vec<usize> = (0..k).collect();
     fn find(root: &mut [usize], mut x: usize) -> usize {
         while root[x] != x {
@@ -511,6 +609,9 @@ fn mst(dm: &[Vec<f64>]) -> Vec<(usize, usize)> {
     }
     let mut tree = Vec::new();
     for (_, i, j) in edges {
+        if !pace.go(1) {
+            break;
+        }
         let (a, b) = (find(&mut root, i), find(&mut root, j));
         if a != b {
             root[a] = b;
@@ -521,14 +622,14 @@ fn mst(dm: &[Vec<f64>]) -> Vec<(usize, usize)> {
 }
 
 /// MAGE's `solve_2_approx`: the depth-first preorder of a minimum
-/// spanning tree from point 0, closed.
-pub(crate) fn two_approx(dm: &[Vec<f64>]) -> Vec<usize> {
+/// spanning tree from point 0, closed. `go_on` as in [`two_opt`].
+pub(crate) fn two_approx(dm: &[Vec<f64>], go_on: &dyn Fn() -> bool) -> Vec<usize> {
     let k = dm.len();
     if k <= 1 {
         return vec![0; k.min(1) * 2];
     }
     let mut adj = vec![Vec::new(); k];
-    for (i, j) in mst(dm) {
+    for (i, j) in mst(dm, go_on) {
         adj[i].push(j);
         adj[j].push(i);
     }
@@ -554,7 +655,8 @@ pub(crate) fn two_approx(dm: &[Vec<f64>]) -> Vec<usize> {
 /// Christofides' tour (module documentation): a minimum spanning tree, a
 /// minimum-weight perfect matching of its odd-degree vertices, an Euler
 /// circuit of their union from the first tree edge's first end, shortcut.
-pub(crate) fn christofides(dm: &[Vec<f64>]) -> Vec<usize> {
+/// `go_on` as in [`two_opt`].
+pub(crate) fn christofides(dm: &[Vec<f64>], go_on: &dyn Fn() -> bool) -> Vec<usize> {
     let k = dm.len();
     if k <= 2 {
         let mut p: Vec<usize> = (0..k).collect();
@@ -563,7 +665,15 @@ pub(crate) fn christofides(dm: &[Vec<f64>]) -> Vec<usize> {
         }
         return p;
     }
-    let tree = mst(dm);
+    let (tree, odd) = odd_vertices(dm, go_on);
+    tour(dm, tree, &odd, go_on)
+}
+
+/// The first half of [`christofides`]: the spanning tree of at least three
+/// points and its vertices of odd degree.
+fn odd_vertices(dm: &[Vec<f64>], go_on: &dyn Fn() -> bool) -> (Vec<(usize, usize)>, Vec<usize>) {
+    let k = dm.len();
+    let tree = mst(dm, go_on);
     let mut degree = vec![0usize; k];
     for (i, j) in &tree {
         degree[*i] += 1;
@@ -572,9 +682,24 @@ pub(crate) fn christofides(dm: &[Vec<f64>]) -> Vec<usize> {
     let odd: Vec<usize> = (0..k).filter(|v| degree[*v] % 2 == 1).collect();
     trace!("mst", "{tree:?}");
     trace!("odd", "{odd:?}");
-    let mut edges = tree.clone();
-    edges.extend(min_matching(dm, &odd));
-    trace!("matching", "{:?}", &edges[tree.len()..]);
+    (tree, odd)
+}
+
+/// The second half of [`christofides`].
+fn tour(
+    dm: &[Vec<f64>],
+    tree: Vec<(usize, usize)>,
+    odd: &[usize],
+    go_on: &dyn Fn() -> bool,
+) -> Vec<usize> {
+    let k = dm.len();
+    if tree.len() + 1 != k {
+        // The search for the tree was stopped.
+        return Vec::new();
+    }
+    let mut edges = tree;
+    edges.extend(min_matching(dm, odd, go_on));
+    trace!("matching", "{:?}", &edges[k - 1..]);
     // Hierholzer's circuit over the multigraph `edges`.
     let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); k];
     for (e, (i, j)) in edges.iter().enumerate() {
@@ -620,11 +745,20 @@ const MATCHING_SCALE: f64 = (1u64 << 20) as f64;
 /// of [`super::blossom`] on the complete graph with weights `W − d`,
 /// `d` each distance rounded to 2^-20 m and `W` the largest plus 1. A
 /// perfect matching maximises the sum of `W − d` exactly when it
-/// minimises the sum of `d`.
-pub(crate) fn min_matching(dm: &[Vec<f64>], odd: &[usize]) -> Vec<(usize, usize)> {
+/// minimises the sum of `d`. `go_on` as in [`two_opt`].
+pub(crate) fn min_matching(
+    dm: &[Vec<f64>],
+    odd: &[usize],
+    go_on: &dyn Fn() -> bool,
+) -> Vec<(usize, usize)> {
     let q = odd.len();
+    let mut pace = Pace::new(go_on);
     let mut edges: Vec<(usize, usize, i128)> = Vec::with_capacity(q * q.saturating_sub(1) / 2);
     for a in 0..q {
+        // The pairs of `a` are written here and read twice below.
+        if !pace.go(3 * (q - a)) {
+            return Vec::new();
+        }
         for b in a + 1..q {
             let d = (dm[odd[a]][odd[b]] * MATCHING_SCALE).round() as i128;
             edges.push((a, b, d));
@@ -634,7 +768,7 @@ pub(crate) fn min_matching(dm: &[Vec<f64>], odd: &[usize]) -> Vec<(usize, usize)
     for e in &mut edges {
         e.2 = top - e.2;
     }
-    let mate = super::blossom::max_weight_matching(q, &edges, true);
+    let mate = super::blossom::max_weight_matching(q, &edges, true, go_on);
     (0..q)
         .filter_map(|a| mate[a].filter(|b| a < *b).map(|b| (odd[a], odd[b])))
         .collect()
@@ -659,24 +793,32 @@ pub(crate) fn route_length(dm: &[Vec<f64>], route: &[usize]) -> f64 {
 /// 2-opt on one route (customers between two depot visits): the first
 /// improving reversal is applied until none improves.
 ///
-/// `go_on` is asked in the outer loop and ends the work early with an
-/// unfinished result, which the caller then discards
+/// `go_on` is asked by the work done ([`Pace`]) and ends the work early
+/// with an unfinished result, which the caller then discards
 /// ([`super::sched::Sched::go_on`], rmp #417).
 pub(crate) fn two_opt(dm: &[Vec<f64>], route: &mut [usize], go_on: &dyn Fn() -> bool) {
+    // Once per route: a run may have many short ones.
+    if !go_on() {
+        return;
+    }
+    let mut pace = Pace::new(go_on);
     let k = route.len();
     loop {
         let mut improved = false;
         for i in 0..k {
-            if !go_on() {
-                return;
-            }
             for j in i + 1..k {
+                if !pace.go(1) {
+                    return;
+                }
                 let a = if i == 0 { 0 } else { route[i - 1] };
                 let d = if j + 1 == k { 0 } else { route[j + 1] };
                 let (b, c) = (route[i], route[j]);
                 let delta = dm[a][c] + dm[b][d] - dm[a][b] - dm[c][d];
                 if delta < -1e-9 {
                     route[i..=j].reverse();
+                    if !pace.go((j - i) / 8) {
+                        return;
+                    }
                     trace!("move", "{i} {j} {route:?}");
                     improved = true;
                 }
@@ -696,15 +838,23 @@ pub(crate) fn savings(
     go_on: &dyn Fn() -> bool,
 ) -> Vec<Vec<usize>> {
     let k = dm.len();
+    let mut pace = Pace::new(go_on);
     let mut routes: Vec<Option<Vec<usize>>> = (0..k).map(|i| (i > 0).then(|| vec![i])).collect();
     let mut of: Vec<usize> = (0..k).collect();
     let mut s: Vec<(f64, usize, usize)> = Vec::with_capacity(k * k.saturating_sub(1) / 2);
     for i in 1..k {
+        if !pace.go(k - i) {
+            return Vec::new();
+        }
         for j in i + 1..k {
             s.push((dm[0][i] + dm[0][j] - dm[i][j], i, j));
         }
     }
-    s.sort_by(|x, y| y.0.total_cmp(&x.0).then((x.1, x.2).cmp(&(y.1, y.2))));
+    if !sort_paced(&mut s, &mut pace, |x, y| {
+        y.0.total_cmp(&x.0).then((x.1, x.2).cmp(&(y.1, y.2)))
+    }) {
+        return Vec::new();
+    }
     trace!(
         "savings",
         "{:?}",
@@ -713,6 +863,9 @@ pub(crate) fn savings(
     let mut count = k.saturating_sub(1);
     for pass in 0..2 {
         for &(saving, i, j) in &s {
+            if !pace.go(1) {
+                return Vec::new();
+            }
             if pass == 0 && saving <= 0.0 {
                 break;
             }
@@ -742,6 +895,10 @@ pub(crate) fn savings(
                 b.reverse();
             }
             a.extend(b);
+            // The joined route is reversed, copied and relabelled.
+            if !pace.go(a.len()) {
+                return Vec::new();
+            }
             trace!("merge", "{pass} {i} {j} {a:?}");
             for v in &a {
                 of[*v] = ri;
@@ -780,7 +937,7 @@ fn vrp<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
     // Index 0 is the depot, then the other nodes in index order.
     let mut points = vec![depot];
     points.extend((0..n).filter(|v| *v != depot));
-    let dm = distances(p, &points)?;
+    let dm = distances(p, &points, r.sched)?;
     let routes = savings(&dm, vehicles, &|| r.sched.go_on());
     r.sched.status()?;
     let mut rows = OutRows::new();

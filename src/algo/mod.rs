@@ -108,6 +108,8 @@ mod tests;
 #[cfg(test)]
 mod tests_bounds_a;
 #[cfg(test)]
+mod tests_bounds_b;
+#[cfg(test)]
 mod tests_centrality;
 #[cfg(test)]
 mod tests_community;
@@ -593,6 +595,8 @@ impl OutRows {
                 .spool
                 .insert(Box::new(RowSpool::new(mem.tx.engine().spill_dir(OP_KIND)))),
         };
+        // An entry may return a row per node, edge or node pair (rmp #417).
+        mem.st.tick()?;
         let mut b = mem.budget(&mut self.ws);
         spool.push(rec, &mut b)?;
         self.len += 1;

@@ -41,8 +41,12 @@
 //!   product `B` of its diagonal (Hadamard–Fischer inequality); when `B <
 //!   M` the residue is the count. Otherwise a residue above `i64::MAX`
 //!   proves a count above it (a smaller count would equal its residue),
-//!   and a smaller residue is the count unless nalgebra's `f64`
-//!   determinant reaches 2^100. A count above the `INTEGER` range fails
+//!   and a smaller residue is the count unless the `f64` determinant
+//!   reaches 2^100: nalgebra 0.35.0's (`src/linalg/determinant.rs`,
+//!   `src/linalg/lu.rs`: LU with partial pivoting; Apache-2.0, see
+//!   `LICENSE-APACHE`), copied with the same operations in the same order,
+//!   so the same bits, on one vector and with the status check inside (rmp
+//!   #417; [`f64_det`]). A count above the `INTEGER` range fails
 //!   with 22003 (`algorithm-entries.md`).
 //! * **153** (parallel) is GDS's rooted, directed heuristic
 //!   (`steiner/ShortestPathsSteinerAlgorithm.java`,
@@ -85,6 +89,8 @@
 use super::config::{Def, Key, REL_WRITE, Ty, WRITE_PROPERTY};
 use super::kernels::{self, IndexedHeap, NONE, id_value, node_index};
 use super::projection::{DiskProjection, Ix, Orientation, with_projection};
+use super::sched::Sched;
+use super::structure::{Gate, Pace, sort_paced};
 use super::{Entry, OutRows, Output, Run, WriteKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -260,7 +266,17 @@ fn sorted_out<I: Ix>(p: &DiskProjection<I>, v: usize, weighted: bool) -> Vec<(us
 
 /// Prim's algorithm from `source` (module documentation), on an
 /// [`IndexedHeap`] with decrease-key over the edges by target.
-pub(crate) fn prim<I: Ix>(p: &DiskProjection<I>, source: usize, weighted: bool, max: bool) -> Tree {
+///
+/// # Errors
+///
+/// The status check's error.
+fn prim<I: Ix>(
+    p: &DiskProjection<I>,
+    source: usize,
+    weighted: bool,
+    max: bool,
+    pace: &mut Pace<&Sched>,
+) -> Result<Tree, Error> {
     let n = p.node_count();
     let mut t = Tree {
         parent: vec![NONE; n],
@@ -273,6 +289,7 @@ pub(crate) fn prim<I: Ix>(p: &DiskProjection<I>, source: usize, weighted: bool, 
     via[source] = source;
     heap.set(source, 0.0);
     while let Some(u) = heap.pop() {
+        pace.step(1)?;
         done[u] = true;
         t.parent[u] = via[u];
         let key = heap.cost(u);
@@ -286,6 +303,7 @@ pub(crate) fn prim<I: Ix>(p: &DiskProjection<I>, source: usize, weighted: bool, 
         t.order.push(u);
         trace!("pop", "{u} {} {:?}", t.parent[u], t.cost[u]);
         for (w, _, c) in sorted_out(p, u, weighted) {
+            pace.step(1)?;
             if done[w] {
                 continue;
             }
@@ -297,7 +315,7 @@ pub(crate) fn prim<I: Ix>(p: &DiskProjection<I>, source: usize, weighted: bool, 
             }
         }
     }
-    t
+    Ok(t)
 }
 
 /// The rows of `tree`: each node with its parent and edge weight, in
@@ -349,7 +367,8 @@ fn spanning_tree<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Ou
         source,
         r.cfg.has("relationshipWeightProperty"),
         maximise(r),
-    );
+        &mut Pace::new(r.sched),
+    )?;
     let with_root = r.mode == super::AlgoMode::Stream;
     let (rows, total, count) = tree_rows(p, r, &tree, with_root)?;
     Ok(Output::Rows {
@@ -366,7 +385,14 @@ fn run_k_spanning_tree(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 }
 
 /// The nodes of ALG-149's tree and its root (module documentation).
-pub(crate) fn k_tree(mst: &Tree, source: usize, k: usize, max: bool) -> (Vec<bool>, usize) {
+/// `pace` stopping leaves them unfinished.
+fn k_tree<G: Gate>(
+    mst: &Tree,
+    source: usize,
+    k: usize,
+    max: bool,
+    pace: &mut Pace<G>,
+) -> (Vec<bool>, usize) {
     let n = mst.parent.len();
     let mut included = vec![false; n];
     let mut root = source;
@@ -394,6 +420,10 @@ pub(crate) fn k_tree(mst: &Tree, source: usize, k: usize, max: bool) -> (Vec<boo
     // The root is a leaf only once a removal has left it one child.
     let mut root_leaf = false;
     while let Some(v) = heap.pop() {
+        // Once `k` nodes are in, each node looks for the worst leaf.
+        if !pace.go(1 + children[v].len() + if count >= k { n } else { 0 }) {
+            break;
+        }
         let c = heap.cost(v);
         let pa = mst.parent[v];
         if v != source && !included[pa] {
@@ -482,8 +512,11 @@ fn k_spanning_tree<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
     r.mem
         .grow(n * (9 * size_of::<usize>() + 3 * size_of::<f64>()) + p.edge_count() * 32)?;
     let max = maximise(r);
-    let mst = prim(p, source, r.cfg.has("relationshipWeightProperty"), max);
-    let (included, root) = k_tree(&mst, source, k, max);
+    let mut pace = Pace::new(r.sched);
+    let weighted = r.cfg.has("relationshipWeightProperty");
+    let mst = prim(p, source, weighted, max, &mut pace)?;
+    let (included, root) = k_tree(&mst, source, k, max, &mut pace);
+    r.sched.status()?;
     let mut rows = OutRows::new();
     for (v, inside) in included.iter().enumerate() {
         let value = if *inside { root } else { v };
@@ -515,15 +548,22 @@ fn pow_mod(mut b: u64, mut e: u64, m: u64) -> u64 {
 /// The determinant of the integer matrix `a` (`k × k`, row major)
 /// modulo the prime `m`, by Gaussian elimination.
 ///
-/// `go_on` is asked in the outer loop and ends the work early with an
-/// unfinished result, which the caller then discards
+/// `go_on` is asked by the matrix entries read ([`Pace`]) and ends the work
+/// early with an unfinished result, which the caller then discards
 /// ([`super::sched::Sched::go_on`], rmp #417).
 fn det_mod(a: &[i64], k: usize, m: u64, go_on: &dyn Fn() -> bool) -> u64 {
+    let mut pace = Pace::new(go_on);
     let mm = u128::from(m);
-    let mut x: Vec<u64> = a.iter().map(|v| v.rem_euclid(m as i64) as u64).collect();
+    let mut x: Vec<u64> = Vec::with_capacity(a.len());
+    for row in a.chunks(k.max(1)) {
+        if !pace.go(k) {
+            return 0;
+        }
+        x.extend(row.iter().map(|v| v.rem_euclid(m as i64) as u64));
+    }
     let mut det = 1u64;
     for c in 0..k {
-        if !go_on() {
+        if !pace.go(k) {
             return 0;
         }
         let Some(piv) = (c..k).find(|r| x[r * k + c] != 0) else {
@@ -539,6 +579,9 @@ fn det_mod(a: &[i64], k: usize, m: u64, go_on: &dyn Fn() -> bool) -> u64 {
         det = ((u128::from(det) * u128::from(d)) % mm) as u64;
         let inv = pow_mod(d, m - 2, m);
         for row in c + 1..k {
+            if !pace.go(k - c) {
+                return 0;
+            }
             let f = x[row * k + c];
             if f == 0 {
                 continue;
@@ -551,6 +594,72 @@ fn det_mod(a: &[i64], k: usize, m: u64, go_on: &dyn Fn() -> bool) -> u64 {
         }
     }
     det
+}
+
+/// nalgebra's `f64` determinant of the integer matrix `a` (`k × k`, row
+/// major; module documentation). `go_on` as in [`det_mod`].
+pub(crate) fn f64_det(a: &[i64], k: usize, go_on: &dyn Fn() -> bool) -> f64 {
+    let at = |i: usize, j: usize| a[i * k + j] as f64;
+    match k {
+        0 => return 1.0,
+        1 => return at(0, 0),
+        2 => return at(0, 0) * at(1, 1) - at(1, 0) * at(0, 1),
+        3 => {
+            let minor_1 = at(1, 1) * at(2, 2) - at(2, 1) * at(1, 2);
+            let minor_2 = at(1, 0) * at(2, 2) - at(2, 0) * at(1, 2);
+            let minor_3 = at(1, 0) * at(2, 1) - at(2, 0) * at(1, 1);
+            return at(0, 0) * minor_1 - at(0, 1) * minor_2 + at(0, 2) * minor_3;
+        }
+        _ => {}
+    }
+    let mut pace = Pace::new(go_on);
+    // Column major, as nalgebra: column `j` is `x[j * k..(j + 1) * k]`.
+    let mut x: Vec<f64> = Vec::with_capacity(k * k);
+    for j in 0..k {
+        if !pace.go(k) {
+            return 0.0;
+        }
+        x.extend((0..k).map(|i| at(i, j)));
+    }
+    let mut odd = false;
+    for i in 0..k {
+        // The first entry of the largest absolute value on or below the
+        // diagonal.
+        let mut piv = i;
+        for r in i + 1..k {
+            if x[i * k + r].abs() > x[i * k + piv].abs() {
+                piv = r;
+            }
+        }
+        let diag = x[i * k + piv];
+        if diag == 0.0 {
+            continue;
+        }
+        if piv != i {
+            odd = !odd;
+            for j in 0..k {
+                x.swap(j * k + i, j * k + piv);
+            }
+        }
+        let inv = 1.0 / diag;
+        let (left, right) = x.split_at_mut((i + 1) * k);
+        let coeffs = &mut left[i * k + i + 1..];
+        for c in coeffs.iter_mut() {
+            *c *= inv;
+        }
+        for column in right.chunks_exact_mut(k) {
+            if !pace.go(k - i) {
+                return 0.0;
+            }
+            let (pivot, down) = column[i..].split_first_mut().expect("a row below");
+            let f = -*pivot;
+            for (y, c) in down.iter_mut().zip(coeffs.iter()) {
+                *y += f * *c;
+            }
+        }
+    }
+    let product = (0..k).fold(1.0, |d, i| d * x[i * k + i]);
+    product * if odd { -1.0 } else { 1.0 }
 }
 
 /// The count of ALG-151 from the reduced Laplacian `a` (module
@@ -574,8 +683,7 @@ pub(crate) fn exact_det(a: &[i64], k: usize, go_on: &dyn Fn() -> bool) -> Option
     }
     trace!("crt", "{residue} bound {bound} {}", bound < modulus);
     let exact = bound < modulus || {
-        let m = nalgebra::DMatrix::from_fn(k, k, |i, j| a[i * k + j] as f64);
-        let d = m.determinant();
+        let d = f64_det(a, k, go_on);
         trace!("f64", "{d:?}");
         d.abs() < 2f64.powi(100)
     };
@@ -612,11 +720,13 @@ fn count_spanning_trees<I: Ix>(
             .grow(k.saturating_mul(k).saturating_mul(3 * size_of::<i64>()) + n * 8)?;
         let pos = |v: usize| if v < root { v } else { v - 1 };
         let mut a = vec![0i64; k * k];
+        let mut pace = Pace::new(r.sched);
         for v in 0..n {
             if v == root {
                 continue;
             }
             for (w, _) in p.out(v) {
+                pace.step(1)?;
                 let w = w.index();
                 if w == v {
                     continue;
@@ -661,7 +771,7 @@ fn better(a: Dist, b: Dist) -> bool {
 }
 
 /// ALG-153's tree (module documentation) and its number of rounds.
-pub(crate) fn steiner_tree<I: Ix>(
+fn steiner_tree<I: Ix>(
     p: &DiskProjection<I>,
     r: &mut Run<'_, '_>,
     source: usize,
@@ -688,7 +798,10 @@ pub(crate) fn steiner_tree<I: Ix>(
     unreached.dedup();
     unreached.retain(|t| *t != source);
     let mut rounds = 0;
+    let mut pace = Pace::new(r.sched);
     while !unreached.is_empty() {
+        // The scans of the targets below, and the path that joins.
+        pace.step(1 + 2 * unreached.len())?;
         // Rounds until no distance changes.
         for _ in 0..=n {
             rounds += 1;
@@ -743,6 +856,7 @@ pub(crate) fn steiner_tree<I: Ix>(
         let mut v = t;
         let mut path = Vec::new();
         while tree.parent[v] == NONE && path.len() <= n {
+            pace.step(1)?;
             let (_, u, slot) = state[v];
             path.push(v);
             tree.parent[v] = u;
@@ -761,34 +875,40 @@ pub(crate) fn steiner_tree<I: Ix>(
         }
     }
     if reroute {
-        reroute_tree(p, &mut tree, source, &is_target, weighted);
+        reroute_tree(p, &mut tree, source, &is_target, weighted, &mut pace)?;
     }
     Ok((tree, rounds))
 }
 
 /// GDS's simple rerouting, then the cut of branches without a target
 /// (module documentation).
+///
+/// # Errors
+///
+/// The status check's error.
 fn reroute_tree<I: Ix>(
     p: &DiskProjection<I>,
     tree: &mut Tree,
     source: usize,
     is_target: &[bool],
     weighted: bool,
-) {
+    pace: &mut Pace<&Sched>,
+) -> Result<(), Error> {
     let n = p.node_count();
-    let below = |tree: &Tree, s: usize, t: usize| {
+    let below = |tree: &Tree, s: usize, t: usize, pace: &mut Pace<&Sched>| {
         // Whether `s` lies in `t`'s subtree.
         let mut v = s;
         for _ in 0..=n {
+            pace.step(1)?;
             if v == t {
-                return true;
+                return Ok(true);
             }
             if tree.parent[v] == v || tree.parent[v] == NONE {
-                return false;
+                return Ok(false);
             }
             v = tree.parent[v];
         }
-        true
+        Ok::<_, Error>(true)
     };
     let mut changed = false;
     for s in 0..n {
@@ -802,11 +922,12 @@ fn reroute_tree<I: Ix>(
             .collect();
         out.sort_unstable_by_key(|e| (e.0, e.1));
         for (t, _, w) in out {
+            pace.step(1)?;
             let pa = tree.parent[t];
             if pa == NONE || pa == t {
                 continue;
             }
-            if w < tree.cost[t] && !below(tree, s, t) {
+            if w < tree.cost[t] && !below(tree, s, t, pace)? {
                 trace!("reroute", "{t} {pa} -> {s} {w:?}");
                 tree.parent[t] = s;
                 tree.cost[t] = w;
@@ -837,6 +958,7 @@ fn reroute_tree<I: Ix>(
         }
         tree.order.retain(|v| keep[*v]);
     }
+    Ok(())
 }
 
 fn steiner<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
@@ -897,8 +1019,13 @@ impl Cluster {
 }
 
 /// ALG-154's growth phase (module documentation): the nodes of the last
-/// active cluster and the merge edges, as `(u, v, weight)`.
-pub(crate) fn gw_growth(prizes: &[f64], edges: &[(usize, usize, f64)]) -> (Vec<bool>, Vec<usize>) {
+/// active cluster and the merge edges, as `(u, v, weight)`. `pace`
+/// stopping leaves them unfinished.
+fn gw_growth<G: Gate>(
+    prizes: &[f64],
+    edges: &[(usize, usize, f64)],
+    pace: &mut Pace<G>,
+) -> (Vec<bool>, Vec<usize>) {
     let n = prizes.len();
     let mut cl: Vec<Cluster> = prizes
         .iter()
@@ -913,11 +1040,14 @@ pub(crate) fn gw_growth(prizes: &[f64], edges: &[(usize, usize, f64)]) -> (Vec<b
         .collect();
     let mut active = n;
     let mut tree = Vec::new();
+    // The cluster `v` is in, and the steps up to it.
     let top = |cl: &[Cluster], mut v: usize| {
+        let mut steps = 0;
         while cl[v].parent != NONE {
             v = cl[v].parent;
+            steps += 1;
         }
-        v
+        (v, steps)
     };
     let sum = |cl: &[Cluster], mut v: usize, t: f64| {
         let mut s = cl[v].moat_at(t);
@@ -958,7 +1088,10 @@ pub(crate) fn gw_growth(prizes: &[f64], edges: &[(usize, usize, f64)]) -> (Vec<b
     // Negative edges merge first (GDS's `handleNegativeEdge`).
     for (i, (u, v, w)) in edges.iter().enumerate() {
         if *w < 0.0 {
-            let (a, b) = (top(&cl, *u), top(&cl, *v));
+            let ((a, up), (b, vp)) = (top(&cl, *u), top(&cl, *v));
+            if !pace.go(1 + up + vp) {
+                return (vec![false; n], tree);
+            }
             if a != b {
                 let before = usize::from(cl[a].active) + usize::from(cl[b].active);
                 let new = merge(&mut cl, a, b, 0.0);
@@ -971,6 +1104,10 @@ pub(crate) fn gw_growth(prizes: &[f64], edges: &[(usize, usize, f64)]) -> (Vec<b
     }
     let mut now = 0.0f64;
     while active > 1 {
+        // The scan of the clusters.
+        if !pace.go(1 + cl.len()) {
+            return (vec![false; n], tree);
+        }
         let mut cluster_event: Option<(f64, usize)> = None;
         for (c, x) in cl.iter().enumerate() {
             if x.active {
@@ -985,7 +1122,11 @@ pub(crate) fn gw_growth(prizes: &[f64], edges: &[(usize, usize, f64)]) -> (Vec<b
             if *w < 0.0 {
                 continue;
             }
-            let (a, b) = (top(&cl, *u), top(&cl, *v));
+            let ((a, up), (b, vp)) = (top(&cl, *u), top(&cl, *v));
+            // The sums below take the same steps again.
+            if !pace.go(1 + 2 * (up + vp)) {
+                return (vec![false; n], tree);
+            }
             if a == b || !(cl[a].active || cl[b].active) {
                 continue;
             }
@@ -1036,7 +1177,7 @@ pub(crate) fn gw_growth(prizes: &[f64], edges: &[(usize, usize, f64)]) -> (Vec<b
 /// ALG-154's strong pruning (module documentation) over the merge edges
 /// among `members`: each node's parent (itself for the root, [`NONE`]
 /// when pruned) and edge weight.
-pub(crate) fn strong_pruning(
+fn strong_pruning(
     prizes: &[f64],
     edges: &[(usize, usize, f64)],
     members: &[bool],
@@ -1152,11 +1293,15 @@ pub(crate) fn strong_pruning(
 fn prize_steiner<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
     let weighted = r.cfg.has("relationshipWeightProperty");
-    let mut edges: Vec<(usize, usize, f64)> = Vec::new();
+    // The edges and the second array of their sort: 24 bytes each.
     r.mem
         .grow(n * (12 * size_of::<usize>() + 4 * size_of::<f64>()) + p.edge_count() * 64)?;
+    let mut edges: Vec<(usize, usize, f64)> = Vec::with_capacity(p.edge_count());
+    let mut pace = Pace::new(r.sched);
     for u in 0..n {
+        pace.step(1)?;
         for (v, slot) in p.forward(u) {
+            pace.step(1)?;
             let v = v.index();
             if u != v {
                 edges.push((u.max(v), u.min(v), kernels::cost(p, weighted, slot)));
@@ -1164,10 +1309,14 @@ fn prize_steiner<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Ou
         }
     }
     // GDS's edge order: by the larger end, then adjacency order.
-    edges.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    if !sort_paced(&mut edges, &mut pace, |a, b| {
+        a.0.cmp(&b.0).then(a.1.cmp(&b.1))
+    }) {
+        pace.step(0)?;
+    }
     let prizes = &p.node_values(0, r.mem)?;
-    let (members, tree_edges) = gw_growth(prizes, &edges);
-    r.mem.check_now()?;
+    let (members, tree_edges) = gw_growth(prizes, &edges, &mut pace);
+    r.sched.status()?;
     let tree = strong_pruning(prizes, &edges, &members, &tree_edges);
     let (rows, total, count) = tree_rows(p, r, &tree, false)?;
     let sum: f64 = (0..n)
@@ -1187,6 +1336,11 @@ fn prize_steiner<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Ou
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pace no statement stops.
+    fn free() -> Pace<&'static dyn Fn() -> bool> {
+        Pace::new(&|| true)
+    }
 
     /// A tree from `(node, parent, weight)` triples; the root is its own
     /// parent.
@@ -1219,18 +1373,18 @@ mod tests {
                 (5, 4, 1.0),
             ],
         );
-        let (inc, root) = k_tree(&mst, 0, 3, false);
+        let (inc, root) = k_tree(&mst, 0, 3, false, &mut free());
         let set: Vec<usize> = (0..6).filter(|v| inc[*v]).collect();
         assert_eq!((set, root), (vec![2, 4, 5], 2));
         // Without node 5 the root stays: leaf 1 gives way to node 4.
         let mst = tree(5, &[(0, 0, 0.0), (1, 0, 5.0), (2, 0, 5.0), (4, 2, 1.0)]);
-        let (inc, root) = k_tree(&mst, 0, 3, false);
+        let (inc, root) = k_tree(&mst, 0, 3, false, &mut free());
         assert_eq!(
             ((0..5).filter(|v| inc[*v]).collect::<Vec<_>>(), root),
             (vec![0, 2, 4], 0)
         );
         // A component no larger than k is the whole tree.
-        let (inc, _) = k_tree(&mst, 0, 9, false);
+        let (inc, _) = k_tree(&mst, 0, 9, false, &mut free());
         assert_eq!(inc.iter().filter(|x| **x).count(), 4);
     }
 
@@ -1269,7 +1423,8 @@ mod tests {
     /// ALG-154's growth merges a negative edge's ends first.
     #[test]
     fn negative_edges_merge_first() {
-        let (members, tree) = gw_growth(&[1.0, 1.0, 0.0], &[(1, 0, -2.0), (2, 1, 5.0)]);
+        let (members, tree) =
+            gw_growth(&[1.0, 1.0, 0.0], &[(1, 0, -2.0), (2, 1, 5.0)], &mut free());
         assert_eq!(tree[0], 0, "the negative edge first");
         assert!(members[0] && members[1] && !members[2]);
         let t = strong_pruning(
