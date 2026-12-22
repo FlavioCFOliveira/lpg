@@ -648,6 +648,11 @@ impl Held {
         self.peak
     }
 
+    /// The bytes reserved now.
+    pub(crate) fn reserved(&self) -> u64 {
+        self.res.as_ref().map_or(0, Reservation::bytes)
+    }
+
     /// The bytes recorded as held ([`Held::grow`]).
     pub(crate) fn used(&self) -> u64 {
         self.used
@@ -774,18 +779,31 @@ impl Workspace {
     /// intervals and tries again (rmp #156): [`Workspace::must_grow`] has no
     /// spill to fall back on, while [`Workspace::try_grow`] spills instead,
     /// which keeps the read set exact.
+    ///
+    /// Before either, a refusal takes back what the statement's rows in
+    /// flight no longer use ([`Cx::trim`]): a row read back from a spill is
+    /// charged there while it is decoded and here once it is kept, and both
+    /// would count at once.
     fn reserve(
         &mut self,
         cx: &mut Cx<'_>,
         need: u64,
         merge_reads: bool,
     ) -> Result<(), StorageError> {
-        cx.tx.check_memory(need)?;
-        let r = if merge_reads {
-            cx.tx.reserve_merging_reads(need)?
-        } else {
-            cx.tx.engine().core().pool.reserve(need)?
-        };
+        if cx.tx.check_memory(need).is_err() {
+            cx.trim();
+            cx.tx.check_memory(need)?;
+        }
+        let mut r = cx.tx.engine().core().pool.reserve(need);
+        if matches!(r, Err(StorageError::MemoryLimit { .. })) {
+            let trimmed = cx.trim();
+            if merge_reads {
+                r = cx.tx.reserve_merging_reads(need);
+            } else if trimmed {
+                r = cx.tx.engine().core().pool.reserve(need);
+            }
+        }
+        let r = r?;
         let c = self
             .counted
             .get_or_insert_with(|| cx.tx.operator_bytes.clone());
@@ -862,6 +880,19 @@ impl Workspace {
     /// `Top`, rmp #164).
     pub(crate) fn give_back(&mut self, bytes: u64) {
         self.used = self.used.saturating_sub(bytes);
+    }
+
+    /// Gives back what the reservation holds past the bytes granted: for an
+    /// operator that is about to need the memory elsewhere.
+    pub(crate) fn trim(&mut self) {
+        let Some(r) = &mut self.res else {
+            return;
+        };
+        let extra = r.bytes().saturating_sub(self.used);
+        r.shrink(extra);
+        if let Some(c) = &self.counted {
+            c.fetch_sub(extra, crate::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// The workspace as the budget of a spill primitive, with the
