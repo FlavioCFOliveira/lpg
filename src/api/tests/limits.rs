@@ -2,6 +2,8 @@
 //! (FR-API-007, FR-API-008, FR-API-009, FR-LIM-001, FR-LIM-002,
 //! FR-LIM-003, FR-LIM-005, FR-LIM-007, FR-OBS-003, FR-OBS-004).
 
+mod bounds;
+
 use std::time::{Duration, Instant};
 
 use super::api::wait_for;
