@@ -1639,7 +1639,7 @@ fn compile(
 }
 
 /// The closed graph type of graph `id`, `None` for an open graph.
-fn graph_type_of(tx: &mut Transaction, id: u64) -> Result<Option<GraphType>, Error> {
+pub(crate) fn graph_type_of(tx: &mut Transaction, id: u64) -> Result<Option<GraphType>, Error> {
     let Some(o) = tx.object(id)? else {
         return Ok(None);
     };
