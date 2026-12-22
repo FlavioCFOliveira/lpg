@@ -1063,16 +1063,24 @@ struct Call {
     row: usize,
     /// The input row of the running call, and the rows it still returns.
     current: Option<(Vec<Value>, crate::proc::Rows)>,
-    /// What the routine reserves ([`crate::proc::ReadContext::reserve`]).
+    /// What the running call reserved ([`crate::proc::ReadContext::reserve`]),
+    /// released with its rows ([`Call::end`]).
     held: Held,
     /// The most bytes that `held` and the slots and returned values of a
     /// batch took together.
     peak: u64,
 }
 
-impl Operator for Call {
-    fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
+impl Call {
+    /// Ends the running call: drops the rows it still returns, then releases
+    /// what it reserved for them.
+    fn end(&mut self) {
+        self.current = None;
         self.held.release();
+    }
+
+    /// As [`Operator::next_batch`], which ends the call when this fails.
+    fn fill(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
         let mark = cx.mark();
         let mut out = Batch::new(cx.st.width);
         if let Some(b) = &self.input {
@@ -1086,7 +1094,7 @@ impl Operator for Call {
                 while !cx.full(out.len(), mark) {
                     cx.st.tick()?;
                     let Some(r) = rows.next() else {
-                        self.current = None;
+                        self.end();
                         break;
                     };
                     let values = match r.and_then(|r| accepted(r, columns)) {
@@ -1148,13 +1156,22 @@ impl Operator for Call {
             self.current = Some((input, rows));
         }
     }
+}
+
+impl Operator for Call {
+    fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
+        let r = self.fill(cx);
+        if r.is_err() {
+            self.end();
+        }
+        r
+    }
 
     fn reset(&mut self) {
         self.child.reset();
         self.input = None;
         self.row = 0;
-        self.current = None;
-        self.held.release();
+        self.end();
     }
 
     fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>) {
