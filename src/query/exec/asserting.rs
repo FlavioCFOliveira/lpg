@@ -26,7 +26,7 @@
 
 use std::hash::Hasher;
 
-use super::{BATCH, Batch, Counters, Cx, Operator};
+use super::{BATCH, Batch, Counters, Cx, Operator, take};
 use crate::error::Error;
 use crate::query::plan::{Node, Op};
 use crate::types::record::encode_row;
@@ -264,6 +264,10 @@ impl Operator for AssertingOperator {
         self.previous = self.run.take().filter(|r| r.complete);
         self.started = false;
         self.inner.reset();
+    }
+
+    fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>) {
+        out.push(take(&mut self.inner));
     }
 
     fn held(&self) -> u64 {

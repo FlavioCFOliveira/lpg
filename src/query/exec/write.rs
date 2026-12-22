@@ -56,7 +56,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::charge::Charge;
 use super::ops::{corrupt, too_large};
-use super::{Batch, Cx, Operator, Workspace, value_bytes};
+use super::{Batch, Cx, Operator, Workspace, take, value_bytes};
 use crate::catalog::{Definition, Kind, ROOT, TokenKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -998,6 +998,10 @@ impl Operator for Write {
         self.done = false;
     }
 
+    fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>) {
+        out.push(take(&mut self.child));
+    }
+
     fn held(&self) -> u64 {
         self.peak
     }
@@ -1180,6 +1184,8 @@ impl Operator for Catalog {
     fn reset(&mut self) {
         self.done = false;
     }
+
+    fn take_inputs(&mut self, _: &mut Vec<Box<dyn Operator>>) {}
 }
 
 /// Test hooks of the write operators and write modes (rmp #91): spools

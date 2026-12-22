@@ -58,6 +58,21 @@ impl WriteProcedure for Writer {
     }
 }
 
+/// `nest(x)`: calls itself through nested GQL `x` times, then returns 0.
+struct Nest;
+
+impl Function for Nest {
+    fn call(&self, cx: &mut ReadContext<'_>, args: &[Value]) -> Result<Value, Error> {
+        match args[0] {
+            Value::Int(i) if i > 0 => {
+                let p = Params::from([("x".to_string(), Value::Int(i - 1))]);
+                Ok(cx.query("CALL test.nest($x)", &p)?.remove(0).remove(0))
+            }
+            _ => Ok(Value::Int(0)),
+        }
+    }
+}
+
 /// A read-only procedure that tries to write through nested GQL.
 struct Sneaky;
 
@@ -173,6 +188,24 @@ fn registered_procedures_and_functions_are_called_with_call() {
         ] {
             assert_eq!(error(&sess, t).await.code(), code, "{t}");
         }
+        db.close().await.unwrap();
+    });
+}
+
+/// rmp #382: the plans of statements that run inside each other share one
+/// stack, so their levels count together: a routine that calls itself 20
+/// times returns, and one that calls itself without end fails with 42001.
+#[test]
+fn a_routine_that_calls_itself_is_refused_before_the_stack_ends() {
+    both(|| async {
+        let d = graph_dir();
+        let db = create(d.path(), &TestAuth::new()).await;
+        db.register_function("test.nest", vec![Parameter::new("x")], "y", Arc::new(Nest))
+            .unwrap();
+        let sess = session(&db, OWNER).await;
+        assert_eq!(rows(&sess, "CALL test.nest(20)").await, [[Value::Int(0)]]);
+        let e = error(&sess, "CALL test.nest(1000000)").await;
+        assert_eq!(e.code(), "42001", "{e}");
         db.close().await.unwrap();
     });
 }

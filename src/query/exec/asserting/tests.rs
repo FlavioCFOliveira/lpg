@@ -32,6 +32,8 @@ impl Operator for Double {
         self.pos = 0;
         self.resets += 1;
     }
+
+    fn take_inputs(&mut self, _: &mut Vec<Box<dyn Operator>>) {}
 }
 
 fn batch(width: usize, rows: &[i64]) -> Batch {

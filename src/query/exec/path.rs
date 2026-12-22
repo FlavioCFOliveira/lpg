@@ -87,7 +87,7 @@ use std::collections::HashSet;
 
 use super::charge::Charge;
 use super::ops::{Queue, corrupt, too_large};
-use super::{Batch, Cx, Operator, Workspace, WorkspaceBudget, value_bytes};
+use super::{Batch, Cx, Operator, Workspace, WorkspaceBudget, take, value_bytes};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::bound::Selector;
@@ -1315,6 +1315,14 @@ impl Operator for Repeat {
         self.done = false;
     }
 
+    fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>) {
+        out.extend([
+            take(&mut self.child),
+            take(&mut self.fwd),
+            take(&mut self.bwd),
+        ]);
+    }
+
     fn held(&self) -> u64 {
         self.ws.peak()
     }
@@ -1445,5 +1453,9 @@ impl Operator for Select {
         self.lengths = 0;
         self.last = -1;
         self.shortest = -1;
+    }
+
+    fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>) {
+        out.push(take(&mut self.child));
     }
 }

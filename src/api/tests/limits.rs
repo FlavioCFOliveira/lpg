@@ -667,3 +667,39 @@ fn a_quota_or_an_interrupted_reservation_does_not_close_the_database() {
         }
     });
 }
+
+/// rmp #382, #386: long statements run on the request threads, whose stack
+/// holds the deepest plan: a script of 2 000 `INSERT` clauses writes its
+/// nodes, and a pattern of 800 variables returns its first rows or fails for
+/// memory, never for the size of its plan.
+#[test]
+fn long_statements_run_on_the_request_threads() {
+    both(|| async {
+        let d = graph_dir();
+        let db = create(d.path(), &TestAuth::new()).await;
+        let s = session(&db, OWNER).await;
+        let script: Vec<String> = (0..2_000)
+            .map(|i| format!("INSERT (:Y {{i: {i}}})"))
+            .collect();
+        rows(&s, &script.join(" ")).await;
+        let r = rows(&s, "MATCH (y:Y) RETURN COUNT(*) AS c, SUM(y.i) AS t").await;
+        assert_eq!(r, [[Value::Int(2_000), Value::Int(1_999_000)]]);
+        rows(&s, "INSERT (:Z), (:Z)").await;
+        let vars: Vec<String> = (0..800).map(|i| format!("(n{i}:Z)")).collect();
+        let tx = s
+            .begin(TransactionOptions {
+                limits: Some(Limits {
+                    memory: Some(16 << 20),
+                    rows: Some(1_000),
+                    ..Limits::default()
+                }),
+                ..TransactionOptions::default()
+            })
+            .await
+            .unwrap();
+        let e = error(&s, &format!("MATCH {} RETURN 1 AS x", vars.join(", "))).await;
+        assert!(["51N66", "51N72", "51N73"].contains(&e.code()), "{e}");
+        tx.rollback().await.unwrap();
+        db.close().await.unwrap();
+    });
+}

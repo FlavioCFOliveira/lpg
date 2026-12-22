@@ -925,6 +925,7 @@ mod limit_tests {
             once: Vec::new(),
             sub_values: Vec::new(),
             subs: Vec::new(),
+            levels: 0,
             now: crate::types::temporal::now(),
             session: SessionCtx::new(crate::test_support::OWNER),
             check: None,

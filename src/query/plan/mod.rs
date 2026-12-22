@@ -228,6 +228,9 @@ pub(crate) struct Plan {
     /// Per subplan: whether a value query may run once per execution and
     /// its value be reused for every row ([`uncorrelated`], rmp #227).
     pub(crate) once: Vec<bool>,
+    /// Its levels, at most [`MAX_PLAN_DEPTH`], each subplan counted under
+    /// the operator that evaluates it.
+    pub(crate) levels: usize,
 }
 
 /// Selectivity of an equality (TS-20).
@@ -236,23 +239,37 @@ pub(crate) const EQ_SELECTIVITY: f64 = 0.01;
 pub(crate) const OTHER_SELECTIVITY: f64 = 0.1;
 
 /// The most levels of a plan, a subplan counted under the operator that
-/// evaluates it (TS-20 Planner). Building, running, describing and dropping
-/// a plan recurse once per level, so this bounds the stack they take:
-/// `the_deepest_plan_runs_on_a_small_stack` runs a plan of this depth on
-/// the 2 MiB of a tokio blocking thread. A fixed bound rather than a check of
-/// the stack left (PostgreSQL `check_stack_depth`,
-/// `src/backend/utils/misc/stack_depth.c`): a statement is accepted or
-/// refused alike on every thread, and `std` gives no stack limit to check.
-pub(crate) const MAX_PLAN_DEPTH: usize = 512;
+/// evaluates it, and of the plans of nested statements together (TS-20
+/// Planner). Building, running and describing a plan recurse once per
+/// level, so this bounds the stack they take, and [`REQUEST_STACK`] holds
+/// it. A fixed bound rather than a check of the stack left (PostgreSQL
+/// `check_stack_depth`, `src/backend/utils/misc/stack_depth.c` @
+/// `6597017`): a statement is accepted or refused alike in every build.
+pub(crate) const MAX_PLAN_DEPTH: usize = 4096;
 
-/// The refusal of a statement whose plan passes [`MAX_PLAN_DEPTH`]: 42001,
-/// as the parser refuses a text that nests too deeply.
+/// The stack of the threads that run statements (`crate::api`, TS-02). The
+/// kernel commits the pages a thread touches, so a shallow plan takes a few
+/// of them. `query::exec::bounds_tests` measures that a plan of
+/// [`MAX_PLAN_DEPTH`] levels leaves at least a quarter of it free.
+pub(crate) const REQUEST_STACK: usize = 64 << 20;
+
+/// The most pairs of edges the patterns of a statement check for being
+/// distinct: those of one pattern of 256 edges (rmp #386). Each pair is a
+/// predicate of the plan, whose memory is outside the cap (TS-08,
+/// "Allowance of a statement"), and the time to order the edges of a pattern
+/// grows with the cube of their number.
+pub(crate) const MAX_EDGE_PAIRS: usize = 256 * 255 / 2;
+
+/// The refusal of a statement whose plan passes [`MAX_PLAN_DEPTH`] or
+/// [`MAX_EDGE_PAIRS`]: 42001, as the parser refuses a text that nests too
+/// deeply.
 pub(crate) fn too_complex() -> Error {
     Error::new(
         codes::C42001,
         format!(
             "invalid syntax: the statement is too complex (its plan has more than \
-             {MAX_PLAN_DEPTH} levels): use fewer clauses, or fewer nodes and edges per pattern"
+             {MAX_PLAN_DEPTH} levels or compares more than {MAX_EDGE_PAIRS} pairs of edges): \
+             use fewer clauses, or fewer nodes and edges per pattern"
         ),
     )
 }
@@ -271,7 +288,7 @@ impl Node {
 
     /// The plan itself while it keeps to [`MAX_PLAN_DEPTH`]. The planner
     /// asks after every operator that a clause or a pattern element adds,
-    /// so that no plan that is deeper is ever walked or dropped.
+    /// so that no plan that is deeper is ever walked.
     ///
     /// # Errors
     ///
@@ -281,6 +298,18 @@ impl Node {
             return Err(too_complex());
         }
         Ok(self)
+    }
+}
+
+/// Without recursion: a plan is dropped by whoever holds it last, such as
+/// the application's thread that drops the database with its plan cache,
+/// and that thread's stack may be small.
+impl Drop for Node {
+    fn drop(&mut self) {
+        let mut rest = std::mem::take(&mut self.children);
+        while let Some(mut n) = rest.pop() {
+            rest.append(&mut n.children);
+        }
     }
 }
 
@@ -462,6 +491,8 @@ struct Planner<'q> {
     params: &'q [Value],
     /// The parameters whose values the planner read ([`Planner::known`]).
     sniffed: RefCell<Vec<usize>>,
+    /// The engine, for the status of the request ([`Planner::check`]).
+    engine: &'q crate::storage::engine::Engine,
 }
 
 /// What a plan depends on besides the bound query and the catalog (rmp
@@ -505,6 +536,11 @@ pub(crate) mod spy {
         /// Predicates the planner examined: per node pattern, per readiness
         /// check (rmp #171).
         pub(crate) static PREDICATE_VISITS: Cell<u64> = const { Cell::new(0) };
+        /// Status checks of the planner (rmp #386).
+        pub(crate) static CHECKS: Cell<u64> = const { Cell::new(0) };
+        /// The check, counted by [`CHECKS`], before which the planner stops
+        /// its own request.
+        pub(crate) static STOP_AT: Cell<Option<u64>> = const { Cell::new(None) };
     }
 }
 
@@ -1016,6 +1052,7 @@ impl Planner<'_> {
             comp_edges[comp[e.src]].push(i);
         }
         for c in 0..ncomp {
+            self.check()?;
             let members = std::mem::take(&mut comp_members[c]);
             let edges = std::mem::take(&mut comp_edges[c]);
             let local = |v: usize| local_of[v];
@@ -1178,6 +1215,7 @@ impl Planner<'_> {
         while i < parts.len() {
             let part = &parts[i];
             i += 1;
+            self.check()?;
             cur = match part {
                 Part::Match {
                     optional: false,
@@ -1346,6 +1384,26 @@ impl Planner<'_> {
         Ok(cur)
     }
 
+    /// The status check of the planner, at every clause and every pattern
+    /// component (rmp #386): a statement may have thousands of them. One
+    /// component is ordered without a check: [`MAX_EDGE_PAIRS`] bounds it.
+    ///
+    /// # Errors
+    ///
+    /// 25N14 once the request is cancelled, terminated or timed out.
+    fn check(&self) -> Result<(), Error> {
+        #[cfg(test)]
+        {
+            spy::CHECKS.with(|c| c.set(c.get() + 1));
+            if spy::STOP_AT.get() == Some(spy::CHECKS.get())
+                && let Some(s) = self.engine.status()
+            {
+                s.stop(crate::tx::status::Reason::Cancelled);
+            }
+        }
+        Ok(self.engine.check_stopped()?)
+    }
+
     /// The rows of a page of `input` rows: fewer by the offset, at most
     /// the limit, when they are known at plan time.
     fn paged_estimate(&self, input: f64, offset: Option<&Expr>, limit: Option<&Expr>) -> f64 {
@@ -1424,6 +1482,7 @@ pub(crate) fn plan_with_deps(
         },
         params,
         sniffed: RefCell::new(Vec::new()),
+        engine: tx.engine(),
     };
     let mut bound = BTreeSet::new();
     let body = p.parts(leaf(Op::Argument, 1.0), &q.parts, &mut bound)?;
@@ -1437,9 +1496,7 @@ pub(crate) fn plan_with_deps(
             .collect();
         subs.push(p.parts(leaf(Op::Argument, 1.0), sub, &mut b)?);
     }
-    if !subs.is_empty() {
-        levels(&root, 1, &subs)?;
-    }
+    let levels = levels(&root, 1, &subs, &mut vec![None; subs.len()])?;
     let mut sniffed = p.sniffed.take();
     sniffed.sort_unstable();
     sniffed.dedup();
@@ -1456,28 +1513,47 @@ pub(crate) fn plan_with_deps(
             once: (0..q.subqueries.len())
                 .map(|i| uncorrelated(q, i))
                 .collect(),
+            levels,
         },
         deps,
     ))
 }
 
-/// Checks that the levels under `n`, itself at level `at`, with each
-/// subplan of `subs` one level under the operator that evaluates it, keep
-/// to [`MAX_PLAN_DEPTH`].
+/// The levels of the tree `n`, itself at level `at` of the statement's
+/// plan, with each subplan of `subs` one level under the operator that
+/// evaluates it. `heights` keeps the levels of each subplan: both plans of
+/// the body of a quantified step evaluate the same ones, so nested
+/// subqueries would otherwise double the visits at each step.
 ///
 /// # Errors
 ///
-/// [`too_complex`].
-fn levels(n: &Node, at: usize, subs: &[Node]) -> Result<(), Error> {
+/// [`too_complex`] past [`MAX_PLAN_DEPTH`].
+fn levels(
+    n: &Node,
+    at: usize,
+    subs: &[Node],
+    heights: &mut [Option<usize>],
+) -> Result<usize, Error> {
     if at > MAX_PLAN_DEPTH {
         return Err(too_complex());
     }
-    for (i, _) in subs_of(&n.op) {
-        if let Some(sub) = subs.get(i) {
-            levels(sub, at + 1, subs)?;
+    let mut under = 0;
+    if !subs.is_empty() {
+        for (i, _) in subs_of(&n.op) {
+            let Some(sub) = subs.get(i) else { continue };
+            let h = match heights[i] {
+                Some(h) if at + h > MAX_PLAN_DEPTH => return Err(too_complex()),
+                Some(h) => h,
+                None => levels(sub, at + 1, subs, heights)?,
+            };
+            heights[i] = Some(h);
+            under = under.max(h);
         }
     }
-    n.children.iter().try_for_each(|c| levels(c, at + 1, subs))
+    for c in &n.children {
+        under = under.max(levels(c, at + 1, subs, heights)?);
+    }
+    Ok(1 + under)
 }
 
 /// Whether subquery `i` of `q` has the same value for every row of one
@@ -1677,6 +1753,7 @@ pub(crate) fn plan_catalog(ops: &[CatalogOp]) -> Plan {
         0.0,
     );
     Plan {
+        levels: root.depth,
         root,
         subs: Vec::new(),
         width: 0,
@@ -1687,7 +1764,11 @@ pub(crate) fn plan_catalog(ops: &[CatalogOp]) -> Plan {
 
 /// One node of a plan description (TS-20 "EXPLAIN and PROFILE",
 /// "Result").
-#[derive(Debug, Clone, PartialEq)]
+///
+/// A description has as many levels as the plan, up to several thousand for
+/// a statement of as many clauses. Its own `Drop`, `Clone`, `PartialEq` and
+/// `Debug` (the nodes in pre-order, each with its level) use no recursion;
+/// a caller that walks `children` by recursion needs a stack to match.
 pub struct Description {
     /// The operator name (Neo4j's where Neo4j has the operator).
     pub name: String,
@@ -1701,6 +1782,91 @@ pub struct Description {
     pub profile: Option<super::exec::profile::ProfileStats>,
     /// Its inputs.
     pub children: Vec<Description>,
+}
+
+impl Description {
+    /// The nodes in pre-order, each with its level from 0.
+    fn preorder(&self) -> impl Iterator<Item = (usize, &Description)> {
+        let mut rest = vec![(0, self)];
+        std::iter::from_fn(move || {
+            let (level, d) = rest.pop()?;
+            rest.extend(d.children.iter().rev().map(|c| (level + 1, c)));
+            Some((level, d))
+        })
+    }
+}
+
+impl Drop for Description {
+    fn drop(&mut self) {
+        let mut rest = std::mem::take(&mut self.children);
+        while let Some(mut d) = rest.pop() {
+            rest.append(&mut d.children);
+        }
+    }
+}
+
+impl Clone for Description {
+    fn clone(&self) -> Description {
+        let nodes: Vec<&Description> = self.preorder().map(|(_, d)| d).collect();
+        // From the last node to the first: a node's copied children are then
+        // the last copies made, its first child on top.
+        let mut copies: Vec<Description> = Vec::new();
+        for d in nodes.into_iter().rev() {
+            let children = copies
+                .drain(copies.len() - d.children.len()..)
+                .rev()
+                .collect();
+            copies.push(Description {
+                name: d.name.clone(),
+                details: d.details.clone(),
+                identifiers: d.identifiers.clone(),
+                estimated_rows: d.estimated_rows,
+                profile: d.profile,
+                children,
+            });
+        }
+        copies.pop().expect("the copy of the root")
+    }
+}
+
+impl PartialEq for Description {
+    fn eq(&self, other: &Description) -> bool {
+        // Two trees with the same number of children at every node of the
+        // pre-order have the same shape.
+        self.preorder()
+            .zip(other.preorder())
+            .all(|((_, a), (_, b))| {
+                a.name == b.name
+                    && a.details == b.details
+                    && a.identifiers == b.identifiers
+                    && a.estimated_rows == b.estimated_rows
+                    && a.profile == b.profile
+                    && a.children.len() == b.children.len()
+            })
+    }
+}
+
+impl std::fmt::Debug for Description {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        /// One node, without its children.
+        struct Level<'a>(usize, &'a Description);
+        impl std::fmt::Debug for Level<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                let Level(level, d) = self;
+                f.debug_struct("Description")
+                    .field("level", level)
+                    .field("name", &d.name)
+                    .field("details", &d.details)
+                    .field("identifiers", &d.identifiers)
+                    .field("estimated_rows", &d.estimated_rows)
+                    .field("profile", &d.profile)
+                    .finish()
+            }
+        }
+        f.debug_list()
+            .entries(self.preorder().map(|(level, d)| Level(level, d)))
+            .finish()
+    }
 }
 
 /// The name of the description node that holds an `EXISTS` or value query
@@ -1745,23 +1911,27 @@ impl Plan {
     /// found a row (`rows`; for a value query, those that returned its one
     /// row); the work of each evaluation is in the
     /// subplan's own operators, and none of it in the evaluating
-    /// operator's.
+    /// operator's. A subplan that several operators evaluate, as both plans
+    /// of the body of a quantified step do, is shown under the first of them
+    /// only (rmp #382), as PostgreSQL does (`explain.c`, `printed_subplans`):
+    /// its counters are those of all its evaluations.
     pub(crate) fn describe_measured(&self, measured: Option<Measured<'_>>) -> Description {
+        // Of the subplans not yet described: each is described once.
         let mut starts = Vec::with_capacity(self.subs.len());
         let mut next = count(&self.root);
         for s in &self.subs {
-            starts.push(next);
+            starts.push(Some(next));
             next += count(s);
         }
         let mut at = 0;
-        self.describe_node(&self.root, &mut at, &starts, measured)
+        self.describe_node(&self.root, &mut at, &mut starts, measured)
     }
 
     fn describe_node(
         &self,
         n: &Node,
         at: &mut usize,
-        starts: &[usize],
+        starts: &mut [Option<usize>],
         measured: Option<Measured<'_>>,
     ) -> Description {
         let mut d = describe(n, &self.names);
@@ -1783,14 +1953,15 @@ impl Plan {
         &self,
         n: &Node,
         d: &mut Description,
-        starts: &[usize],
+        starts: &mut [Option<usize>],
         measured: Option<Measured<'_>>,
     ) {
         for (i, kind) in subs_of(&n.op) {
-            let (Some(sub), Some(&start)) = (self.subs.get(i), starts.get(i)) else {
+            let (Some(sub), Some(mut sub_at)) =
+                (self.subs.get(i), starts.get_mut(i).and_then(Option::take))
+            else {
                 continue;
             };
-            let mut sub_at = start;
             d.children.push(Description {
                 name: SUBPLAN.to_owned(),
                 details: format!("{kind}({i})"),

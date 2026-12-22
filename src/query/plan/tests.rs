@@ -552,13 +552,12 @@ fn planning_visits_predicates_linearly_in_the_patterns() {
         plan_of(&e, &text, &params);
         spy::PREDICATE_VISITS.with(std::cell::Cell::get)
     };
-    // Up to a plan of 512 levels (`MAX_PLAN_DEPTH`), two per pattern.
-    let (v12, v48, v192) = (visits(12), visits(48), visits(192));
-    assert!(v12 > 0);
-    for (small, big) in [(v12, v48), (v48, v192)] {
+    let (v16, v64, v256) = (visits(16), visits(64), visits(256));
+    assert!(v16 > 0);
+    for (small, big) in [(v16, v64), (v64, v256)] {
         assert!(
             (big as f64) <= 4.5 * small as f64,
-            "visits {v12} / {v48} / {v192} for 12 / 48 / 192 patterns"
+            "visits {v16} / {v64} / {v256} for 16 / 64 / 256 patterns"
         );
     }
 }
@@ -688,5 +687,54 @@ fn a_label_scan_drops_the_label_filters_it_implies() {
             assert!(kept.iter().all(|k| labels[0].contains(k)), "{q}: {d:#?}");
         }
         assert_eq!(&sorted(rows(&e, q)), want, "{q}");
+    }
+}
+
+/// rmp #382: a subquery under both plans of the body of a quantified step is
+/// planned and described once, so 25 of them inside each other take a plan
+/// of a few hundred operators, not 2^25.
+#[test]
+fn subqueries_nested_in_quantified_bodies_are_described_once() {
+    let (_d, e) = db();
+    let mut text = "RETURN 1 AS x".to_string();
+    for i in 0..25 {
+        text =
+            format!("MATCH (a{i})-[k{i}:K WHERE EXISTS {{ {text} }}]->{{0,1}}(b{i}) RETURN 1 AS x");
+    }
+    let d = plan_of(&e, &text, &Params::new());
+    let all = nodes(&d);
+    let mut subplans: Vec<&str> = all
+        .iter()
+        .filter(|n| n.name == SUBPLAN)
+        .map(|n| n.details.as_str())
+        .collect();
+    subplans.sort_unstable();
+    subplans.dedup();
+    assert_eq!(subplans.len(), 25);
+    assert_eq!(all.iter().filter(|n| n.name == SUBPLAN).count(), 25);
+}
+
+/// rmp #386: planning checks the status of its request at every clause and
+/// every component of a pattern, and ends at the check that finds it
+/// stopped.
+#[test]
+fn planning_stops_with_the_request() {
+    let (_d, e) = db();
+    for text in [
+        "LET a = 1 ".to_string() + &"FILTER a = 1 ".repeat(100) + "RETURN a",
+        "MATCH (a)".to_string() + &", ()".repeat(100) + " RETURN a",
+    ] {
+        let status = Arc::new(crate::tx::status::Status::new(e.core().mvcc.locks.clone()));
+        let e = e.share().with_status(status);
+        let mut tx = e.begin(Isolation::Snapshot).unwrap();
+        spy::CHECKS.set(0);
+        explain(&text, &mut tx, &session(), &Params::new()).unwrap();
+        assert!(spy::CHECKS.get() >= 100, "{} checks", spy::CHECKS.get());
+        spy::CHECKS.set(0);
+        spy::STOP_AT.set(Some(50));
+        let r = explain(&text, &mut tx, &session(), &Params::new());
+        spy::STOP_AT.set(None);
+        assert_eq!(r.unwrap_err().code(), "25N14");
+        assert_eq!(spy::CHECKS.get(), 50);
     }
 }
