@@ -849,11 +849,22 @@ struct Cascades {
 
 impl Cascades {
     /// The mean number of nodes the cascades from `set` activate, the set
-    /// included; `seen` is all false on entry and on return.
-    fn spread<I: Ix>(&self, p: &DiskProjection<I>, set: &[usize], seen: &mut [bool]) -> f64 {
+    /// included; `seen` is all false on entry and on return. The status is
+    /// checked before each cascade: when the statement is stopped the mean
+    /// is meaningless and `sched` holds the error ([`Sched::go_on`]).
+    fn spread<I: Ix>(
+        &self,
+        p: &DiskProjection<I>,
+        sched: &Sched,
+        set: &[usize],
+        seen: &mut [bool],
+    ) -> f64 {
         let mut total = 0u64;
         let mut queue = Vec::new();
         for j in 0..self.count {
+            if !sched.go_on() {
+                break;
+            }
             queue.clear();
             for s in set {
                 if !seen[*s] {
@@ -896,10 +907,11 @@ fn celf<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Err
     r.sched
         .reduce_workers(r.mem, n * size_of::<usize>(), n * (1 + size_of::<usize>()))?;
     let mut single = r.mem.vec(n, 0.0f64)?;
-    r.sched.fill(&mut single, |_, range, out| {
+    let sched = r.sched;
+    sched.fill(&mut single, |_, range, out| {
         let mut seen = vec![false; n];
         for (x, v) in out.iter_mut().zip(range) {
-            *x = cascades.spread(p, &[v], &mut seen);
+            *x = cascades.spread(p, sched, &[v], &mut seen);
         }
     })?;
     // CELF: a max-heap of (gain, round of the gain, node), ties to the
@@ -940,7 +952,8 @@ fn celf<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Err
         }
         r.mem.check_now()?;
         set.push(v);
-        let with = cascades.spread(p, &set, &mut seen);
+        let with = cascades.spread(p, sched, &set, &mut seen);
+        sched.status()?;
         set.pop();
         trace!("gain", "{v} {:?}", with - total);
         heap.push(Item(with - total, set.len(), v));

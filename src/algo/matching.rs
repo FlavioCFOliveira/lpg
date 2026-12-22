@@ -1328,7 +1328,8 @@ fn run_set_cover(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let sets = ids(&r.args[1], "set_vertexes")?;
     let pairs = elements.len().min(sets.len());
     r.mem.grow(pairs * 64)?;
-    let cover = greedy_cover(&elements[..pairs], &sets[..pairs]);
+    let cover = greedy_cover(&elements[..pairs], &sets[..pairs], &|| r.sched.go_on());
+    r.sched.status()?;
     let mut rows = OutRows::new();
     for s in cover {
         r.emit(&mut rows, vec![Value::Node(s)])?;
@@ -1341,7 +1342,11 @@ fn run_set_cover(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 
 /// The classic greedy set cover (module documentation): the sets taken,
 /// in order.
-pub(crate) fn greedy_cover(elements: &[u64], sets: &[u64]) -> Vec<u64> {
+///
+/// `go_on` is asked in the outer loop and ends the work early with an
+/// unfinished result, which the caller then discards
+/// ([`super::sched::Sched::go_on`], rmp #417).
+pub(crate) fn greedy_cover(elements: &[u64], sets: &[u64], go_on: &dyn Fn() -> bool) -> Vec<u64> {
     let mut order: Vec<u64> = Vec::new();
     let mut members: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
     for (e, s) in elements.iter().zip(sets) {
@@ -1352,7 +1357,7 @@ pub(crate) fn greedy_cover(elements: &[u64], sets: &[u64]) -> Vec<u64> {
     }
     let mut uncovered: BTreeSet<u64> = elements.iter().copied().collect();
     let mut out = Vec::new();
-    while !uncovered.is_empty() {
+    while !uncovered.is_empty() && go_on() {
         let mut best: Option<(usize, u64)> = None;
         for s in &order {
             let gain = members[s].intersection(&uncovered).count();

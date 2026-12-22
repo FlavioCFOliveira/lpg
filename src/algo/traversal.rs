@@ -450,7 +450,11 @@ fn hop_levels<I: Ix>(
         for v in &set {
             known[*v] = true;
         }
-        r.mem.grow(set.len() * size_of::<usize>())?;
+        // The level itself too: past the last node every level is empty, and
+        // their number is the caller's `distance` (rmp #416). Twice, for
+        // the growth of `levels`.
+        r.mem
+            .grow(set.len() * size_of::<usize>() + 2 * size_of::<Vec<usize>>())?;
         levels.push(set);
     }
     Ok(Some(levels))
@@ -1035,6 +1039,10 @@ fn random_walk<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outp
                 continue;
             }
             for _ in 0..w.per_node {
+                // The number of walks is the caller's, not the block's.
+                if !sched.go_on() {
+                    return Ok(());
+                }
                 let (nodes, slots) = one_walk(p, w, s, &mut bufs, &mut rng);
                 let ids: Vec<Value> = nodes.iter().map(|v| id_value(p, *v)).collect();
                 let path = kernels::path_value(p, &nodes, &slots);

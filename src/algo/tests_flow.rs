@@ -472,7 +472,7 @@ fn spanning_tree_counts_are_exact() {
         let m = nalgebra::DMatrix::from_fn(k, k, |i, j| lap[i * k + j] as f64);
         let f = m.determinant();
         eprintln!("LAB 151 karate: exact {exact}, nalgebra f64 {f}");
-        assert_eq!(super::trees::exact_det(&lap, k), Some(exact));
+        assert_eq!(super::trees::exact_det(&lap, k, &|| true), Some(exact));
         assert_ne!(
             f.round() as i64,
             exact,

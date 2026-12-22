@@ -658,11 +658,18 @@ pub(crate) fn route_length(dm: &[Vec<f64>], route: &[usize]) -> f64 {
 
 /// 2-opt on one route (customers between two depot visits): the first
 /// improving reversal is applied until none improves.
-pub(crate) fn two_opt(dm: &[Vec<f64>], route: &mut [usize]) {
+///
+/// `go_on` is asked in the outer loop and ends the work early with an
+/// unfinished result, which the caller then discards
+/// ([`super::sched::Sched::go_on`], rmp #417).
+pub(crate) fn two_opt(dm: &[Vec<f64>], route: &mut [usize], go_on: &dyn Fn() -> bool) {
     let k = route.len();
     loop {
         let mut improved = false;
         for i in 0..k {
+            if !go_on() {
+                return;
+            }
             for j in i + 1..k {
                 let a = if i == 0 { 0 } else { route[i - 1] };
                 let d = if j + 1 == k { 0 } else { route[j + 1] };
@@ -682,8 +689,12 @@ pub(crate) fn two_opt(dm: &[Vec<f64>], route: &mut [usize]) {
 }
 
 /// Clarke-Wright savings then 2-opt (module documentation): routes of
-/// indexes into `dm`, depot 0 left out.
-pub(crate) fn savings(dm: &[Vec<f64>], vehicles: usize) -> Vec<Vec<usize>> {
+/// indexes into `dm`, depot 0 left out. `go_on` as in [`two_opt`].
+pub(crate) fn savings(
+    dm: &[Vec<f64>],
+    vehicles: usize,
+    go_on: &dyn Fn() -> bool,
+) -> Vec<Vec<usize>> {
     let k = dm.len();
     let mut routes: Vec<Option<Vec<usize>>> = (0..k).map(|i| (i > 0).then(|| vec![i])).collect();
     let mut of: Vec<usize> = (0..k).collect();
@@ -741,7 +752,7 @@ pub(crate) fn savings(dm: &[Vec<f64>], vehicles: usize) -> Vec<Vec<usize>> {
     }
     let mut out: Vec<Vec<usize>> = routes.into_iter().flatten().collect();
     for route in &mut out {
-        two_opt(dm, route);
+        two_opt(dm, route, go_on);
     }
     out
 }
@@ -770,7 +781,8 @@ fn vrp<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
     let mut points = vec![depot];
     points.extend((0..n).filter(|v| *v != depot));
     let dm = distances(p, &points)?;
-    let routes = savings(&dm, vehicles);
+    let routes = savings(&dm, vehicles, &|| r.sched.go_on());
+    r.sched.status()?;
     let mut rows = OutRows::new();
     for route in routes {
         let mut prev = 0;

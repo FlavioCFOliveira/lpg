@@ -471,6 +471,7 @@ fn kmeans_entry<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Out
     let point = |i: usize| &x[i * d..(i + 1) * d];
     let silhouette: Option<Vec<f64>> = r.cfg.bool("computeSilhouette").then(|| {
         (0..n)
+            .take_while(|_| r.sched.go_on())
             .map(|i| {
                 let mut sum = vec![0.0; k];
                 let mut cnt = vec![0usize; k];
@@ -497,6 +498,7 @@ fn kmeans_entry<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Out
             })
             .collect()
     });
+    r.sched.status()?;
     let mut rows = OutRows::new();
     let mut total_d = 0.0;
     for i in 0..n {
@@ -601,9 +603,13 @@ fn hdbscan_entry<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Ou
     // Core distances by blocks (module documentation).
     let mut core = vec![0.0f64; n];
     let xr = &x;
-    r.sched.fill(&mut core, |_, range, out| {
+    let sched = r.sched;
+    sched.fill(&mut core, |_, range, out| {
         let mut row = vec![0.0f64; n];
         for (c, i) in out.iter_mut().zip(range) {
+            if !sched.go_on() {
+                break;
+            }
             for (j, dj) in row.iter_mut().enumerate() {
                 *dj = sq(&xr[i * d..(i + 1) * d], &xr[j * d..(j + 1) * d]).sqrt();
             }
@@ -612,7 +618,8 @@ fn hdbscan_entry<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Ou
         }
     })?;
     trace!("core", "{core:?}");
-    let labels = hdbscan(&x, d, &core, min_size);
+    let labels = hdbscan(&x, d, &core, min_size, &|| sched.go_on());
+    sched.status()?;
     let mut rows = OutRows::new();
     for (id, label) in p.ids().zip(&labels) {
         r.emit(
@@ -694,7 +701,13 @@ impl UnionFind {
 /// The HDBSCAN labels of the points (module documentation): −1 for
 /// noise, clusters numbered from 0 in the order of their condensed-tree
 /// identifiers.
-fn hdbscan(x: &[f64], d: usize, core: &[f64], min_size: usize) -> Vec<i64> {
+fn hdbscan(
+    x: &[f64],
+    d: usize,
+    core: &[f64],
+    min_size: usize,
+    go_on: &dyn Fn() -> bool,
+) -> Vec<i64> {
     let n = core.len();
     if n < 2 {
         return vec![-1; n];
@@ -708,6 +721,9 @@ fn hdbscan(x: &[f64], d: usize, core: &[f64], min_size: usize) -> Vec<i64> {
     let mut left = 0;
     let mut right = 0;
     for _ in 1..n {
+        if !go_on() {
+            return Vec::new();
+        }
         in_tree[left] = true;
         let mut cur = f64::INFINITY;
         for i in 0..n {

@@ -654,7 +654,7 @@ fn two_opt_moves() {
         .map(|x| x.as_str().unwrap())
         .collect();
     let rec = super::trace::Recording::start();
-    super::cycles::two_opt(&dm, &mut route);
+    super::cycles::two_opt(&dm, &mut route, &|| true);
     assert_steps("188 2-opt", &rec.take(), &want);
 }
 

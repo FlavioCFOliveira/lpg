@@ -745,7 +745,11 @@ fn knn<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
         vectors.push((vs, m));
     }
     let props = Props { vectors };
-    let k = usize::try_from(cfg.int("topK")).unwrap_or(usize::MAX);
+    // A list holds at most the other nodes, so a larger `topK` finds nothing
+    // more; the defaults stay as they are on graphs smaller than them.
+    let k = usize::try_from(cfg.int("topK"))
+        .unwrap_or(usize::MAX)
+        .min(n.max(10));
     let sources_ok = filter(p, r, "sourceNodeFilter");
     let targets_ok = filter(p, r, "targetNodeFilter");
     let is_target = |v: usize| targets_ok.as_ref().is_none_or(|f| f[v]);
@@ -757,7 +761,11 @@ fn knn<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
         return Err(invalid("sampleRate must be above 0"));
     }
     let rho = ((rate * k as f64) as usize).max(1);
-    let joins = usize::try_from(cfg.int("randomJoins")).unwrap_or(0);
+    // Random proposals past the number of targets add nothing but repeats
+    // (rmp #418); the default stays as it is on graphs smaller than it.
+    let joins = usize::try_from(cfg.int("randomJoins"))
+        .unwrap_or(usize::MAX)
+        .min(targets.len().max(10));
     let walk = cfg.str("initialSampler") == Some("RANDOMWALK");
     let perturbation = cfg.float("perturbationRate");
     let max_iterations = cfg.int("maxIterations").cast_unsigned();
@@ -765,8 +773,14 @@ fn knn<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
     let sched = r.sched;
     sched.reduce_workers(
         r.mem,
-        n * k * size_of::<Nb>() * 3 + n * 4 * k * size_of::<usize>(),
-        n * 8,
+        n.saturating_mul(k)
+            .saturating_mul(3 * size_of::<Nb>() + 4 * size_of::<usize>()),
+        // The random proposals of a block, twice for the growth of their
+        // vector.
+        super::sched::block_size(n)
+            .saturating_mul(joins)
+            .saturating_mul(2 * size_of::<(usize, usize, f64)>())
+            .saturating_add(n * 8),
     )?;
     // Initial samples.
     let targets_ref = &targets;
@@ -779,6 +793,9 @@ fn knn<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
     sched.fill(&mut lists, |b, range, out| {
         let mut g = gen_of(b);
         for (l, v) in out.iter_mut().zip(range) {
+            if !sched.go_on() {
+                break;
+            }
             let mut picked: Vec<usize> = Vec::new();
             if walk {
                 let mut at = v;
@@ -852,11 +869,18 @@ fn knn<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
             }
         }
         let (olds, news, old_rev, new_rev) = (&olds, &news, &old_rev, &new_rev);
-        let proposals = sched.map(|b, range| {
+        let mut updates = 0u64;
+        // By waves of as many blocks as workers, in block order: the
+        // proposals read the lists as they were split, so applying a
+        // block's before the next wave changes no result.
+        let propose_block = |b: usize, range: std::ops::Range<usize>| {
             let mut g = gen_of(b);
             let mut out: Vec<(usize, usize, f64)> = Vec::new();
             let mut pairs = 0u64;
             for v in range {
+                if !sched.go_on() {
+                    break;
+                }
                 let mut old = olds[v].clone();
                 for u in sample(&mut g, &old_rev[v], rho) {
                     if !old.contains(&u) {
@@ -903,21 +927,24 @@ fn knn<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
                 }
             }
             (out, pairs)
-        })?;
-        let mut updates = 0u64;
-        for (block, pairs) in proposals {
-            considered += pairs;
-            for (a, b, s) in block {
-                if a == b {
-                    continue;
+        };
+        sched.fold(
+            &mut considered,
+            propose_block,
+            |considered, (block, pairs)| {
+                *considered += pairs;
+                for (a, b, s) in block {
+                    if a == b {
+                        continue;
+                    }
+                    let force = perturbation > 0.0 && perturb.random::<f64>() < perturbation;
+                    if update(&mut lists[a], k, b, s, force) {
+                        trace!("update", "{a} {b} {s:?}");
+                        updates += 1;
+                    }
                 }
-                let force = perturbation > 0.0 && perturb.random::<f64>() < perturbation;
-                if update(&mut lists[a], k, b, s, force) {
-                    trace!("update", "{a} {b} {s:?}");
-                    updates += 1;
-                }
-            }
-        }
+            },
+        )?;
         trace!(
             "round",
             "{ran} {updates} {:?}",
