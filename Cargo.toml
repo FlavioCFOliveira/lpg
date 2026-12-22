@@ -3,8 +3,24 @@ name = "lpg"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
+description = "An embeddable, persistent labeled property graph database, queried with GQL (ISO/IEC 39075:2024)"
+repository = "https://github.com/FlavioCFOliveira/lpg"
+readme = "README.md"
 license = "MIT"
-exclude = ["docs/evidence/"]
+keywords = ["graph", "database", "gql", "embedded", "lpg"]
+categories = ["database-implementations"]
+# The published crate holds the library, its tests and the specification.
+# `docs/standards/` holds files under other owners' terms (the ISO/IEC 39075
+# inserts), read only by tests that check generated tables against them.
+exclude = [
+    "/.claude/",
+    "/.config/",
+    "/.github/",
+    "/CLAUDE.md",
+    "/deny.toml",
+    "/docs/evidence/",
+    "/docs/standards/",
+]
 
 [dependencies]
 rustix = { version = "1.1.5", features = ["fs"] }
