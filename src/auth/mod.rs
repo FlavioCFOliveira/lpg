@@ -282,7 +282,9 @@ pub(crate) fn refused(action: Action, object: &Object) -> Error {
 }
 
 /// Asks `auth` every request of `requests` for `principal`, each once, in
-/// order; the first refusal fails with 42NFF.
+/// order; the first refusal fails with 42NFF. Two requests are one only if
+/// their owners are too: in a database that holds a catalog name with a
+/// `/`, which can no longer be created, two objects can have one path.
 ///
 /// # Errors
 ///
@@ -294,7 +296,7 @@ pub(crate) async fn ask_all(
 ) -> Result<(), Error> {
     let mut seen = BTreeSet::new();
     for (action, object, owner) in requests {
-        if !seen.insert((*action, object)) {
+        if !seen.insert((*action, object, owner)) {
             continue;
         }
         if !auth.authorise(principal, *action, object, owner).await {
@@ -448,7 +450,7 @@ fn nodes(plan: &Plan) -> Vec<&Node> {
 }
 
 /// Whether `v` is a node, an edge or a path, or holds one at any depth.
-fn holds_element(v: &Value) -> bool {
+pub(crate) fn holds_element(v: &Value) -> bool {
     let mut stack = vec![v];
     while let Some(v) = stack.pop() {
         match v {
@@ -468,7 +470,8 @@ fn holds_element(v: &Value) -> bool {
 /// holds it (`Cx::with_record`), and an element need not come from a scan:
 /// a parameter, at any depth of its value, and a procedure can give one.
 /// The elements a scan, an expansion or an insert gives are of its own
-/// graph; those of a parameter or a procedure can be of any. The analysis
+/// graph; those of a parameter or a procedure can be of any, but some built-ins
+/// give none ([`crate::proc::RoutineRef::yields_elements`]). The analysis
 /// ignores the order of the operators, so it can only name too many graphs.
 /// It keeps apart the values without an element, so that `FOR r IN $rows
 /// INSERT (:P {v: r.v})` still asks `CREATE` alone.
@@ -537,8 +540,12 @@ impl Origins {
                 bound.extend(new.map(|n| (n.slot, one(graph))));
                 bound.extend(pattern.edges.iter().map(|e| (e.slot, one(graph))));
             }
-            Op::ProcedureCall { yields, .. } => {
-                bound.extend(yields.iter().map(|(_, s)| (*s, self.any())));
+            Op::ProcedureCall {
+                routine, yields, ..
+            } => {
+                if routine.yields_elements() {
+                    bound.extend(yields.iter().map(|(_, s)| (*s, self.any())));
+                }
             }
             Op::Project(items) => bound.extend(items.iter().map(|(s, e)| (*s, self.of(e)))),
             Op::Aggregate {

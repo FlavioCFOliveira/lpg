@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::{Action, Authoriser, BoxFuture, Object};
+use super::{Action, Authoriser, BoxFuture, Object, ask_all};
 use crate::api::{Database, Options, Session};
 use crate::sync::{Arc, Mutex};
 use crate::test_support::env::Suppress;
@@ -195,4 +195,44 @@ lpg_test! {
         drop((owner, p));
         db.close().await.expect("close");
     }
+}
+
+/// An authoriser that allows only what `p` owns, and counts its answers.
+#[derive(Default)]
+struct OwnersOnly(Mutex<usize>);
+
+impl Authoriser for OwnersOnly {
+    fn authorise<'a>(
+        &'a self,
+        principal: &'a str,
+        _: Action,
+        _: &'a Object,
+        owner: &'a str,
+    ) -> BoxFuture<'a, bool> {
+        *self.0.lock().expect("count") += 1;
+        Box::pin(async move { principal == owner })
+    }
+}
+
+/// rmp #380, #394: two objects can have one path in a database that holds a
+/// name with a `/`. Requests that differ only in their owner are both asked,
+/// so that the principal's own object does not answer for a victim's;
+/// identical ones are asked once.
+#[test]
+fn requests_that_differ_in_the_owner_are_both_asked() {
+    let on = |owner: &str| {
+        let object = Object::Catalog("/a/b/g".into());
+        (Action::DropGraph, object, owner.to_owned())
+    };
+    let run = |requests: &[super::Request]| {
+        let auth = OwnersOnly::default();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        let r = runtime.block_on(ask_all(&auth, P, requests));
+        let asked = *auth.0.lock().expect("count");
+        (r.map_err(|e| e.code().to_string()), asked)
+    };
+    assert_eq!(run(&[on(P), on(P)]), (Ok(()), 1));
+    assert_eq!(run(&[on(P), on("victim")]), (Err("42NFF".into()), 2));
 }

@@ -344,6 +344,17 @@ impl RoutineRef {
             Body::Read(_) | Body::Write(_) | Body::Function(_) => Vec::new(),
         }
     }
+
+    /// Whether a value the routine returns can hold a node, an edge or a
+    /// path, whose contents an expression could then read (TS-23, Elements
+    /// that no scan gives). The functions of [`Body::Gds`] return numbers.
+    pub(crate) fn yields_elements(&self) -> bool {
+        match self.0.body {
+            Body::Read(_) | Body::Write(_) | Body::Function(_) | Body::Algo(..) => true,
+            Body::Gds(_) => false,
+            Body::Builtin(b) => builtin::yields_elements(b),
+        }
+    }
 }
 
 impl PartialEq for RoutineRef {

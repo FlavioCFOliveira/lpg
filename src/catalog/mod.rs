@@ -1538,6 +1538,13 @@ impl Transaction {
                 "a catalog name is empty or longer than 989 bytes",
             ));
         }
+        // Objects are addressed, and named to the authoriser, by their
+        // paths: with a `/` in a name, two objects could have one path.
+        if name.contains('/') {
+            return Err(Error::InvalidArgument(
+                "a catalog name holds a `/`, which separates the names of a path",
+            ));
+        }
         if owner.is_empty() || owner.len() > MAX_OWNER {
             return Err(Error::InvalidArgument(
                 "the owner principal is empty or longer than 1 024 bytes",

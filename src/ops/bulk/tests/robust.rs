@@ -1543,6 +1543,21 @@ fn long_names_and_deep_chains_stay_within_the_cap() {
     assert_intact(&e, "a chain");
 }
 
+/// rmp #380, #394: a dump whose catalog has a name with a `/`, by which two
+/// objects can have one path, is refused before anything is asked.
+#[test]
+fn a_dump_with_a_slash_in_a_name_is_refused() {
+    let (d, e) = crate::tx::tests::db();
+    let dir = files_dir(&d, "x");
+    for name in ["a/b", "/", "a/"] {
+        let b = dump_of_objects(vec![directory(1, 0, name.to_owned())]);
+        let (r, asked) = import_database(&e, &dir, &b);
+        assert_eq!(r.unwrap_err().code(), "22N05", "{name}");
+        assert!(asked.is_empty(), "{name}: {asked:?}");
+        assert_eq!(e.core().catalog.objects().len(), 2, "{name}");
+    }
+}
+
 /// rmp #398: a database import gives the default graph the graph type it
 /// has in the dump, inline or named, and drops the default graph and the
 /// default schema that the source had dropped. Sessions still find the
@@ -1552,12 +1567,12 @@ fn long_names_and_deep_chains_stay_within_the_cap() {
 #[test]
 fn a_database_import_keeps_the_state_of_the_default_objects() {
     let object = |p: &str| Object::Catalog(p.to_owned());
-    let dropped = |a, p: &str| (a, object(p), OWNER.to_owned());
-    let created = |a, p: &str| (a, object(p), "importer".to_owned());
+    let owned = |a, p: &str| (a, object(p), OWNER.to_owned());
     let g = "/public/lpg";
-    let drop_graph = dropped(Action::DropGraph, g);
-    let create_graph = created(Action::CreateGraph, g);
-    let drop_schema = dropped(Action::DropSchema, "/public");
+    let drop_graph = owned(Action::DropGraph, g);
+    // With the owner of its parent, `/public`.
+    let create_graph = owned(Action::CreateGraph, g);
+    let drop_schema = owned(Action::DropSchema, "/public");
     let cases: [(&str, &[&str], bool, Vec<Request>); 5] = [
         ("open", &["INSERT (:A {x:1})"], false, vec![]),
         (

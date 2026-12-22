@@ -767,25 +767,34 @@ fn database(
     // its path; the index and constraint actions on each graph with
     // definitions; the data actions on each graph. A default object that
     // the dump lacks is dropped, and a default graph with a graph type is
-    // replaced, as `CREATE OR REPLACE GRAPH` replaces one: the drop is
-    // asked with the owner of what is dropped.
+    // replaced, as `CREATE OR REPLACE GRAPH` replaces one. A default graph
+    // that stays as it is loses its lookup indexes to the dump's
+    // definitions, which asks `DROP INDEX`; those of a graph that is
+    // dropped or replaced go with it, as `DROP GRAPH` takes them.
+    //
+    // The owner of each request is the one a statement would give
+    // (`auth::catalog_requests`): that of an object that exists for what is
+    // done to it, that of the parent for a creation, and `principal` for
+    // what the import creates and for the root.
+    let recorded = |id: u64| {
+        let objects = core.catalog.objects();
+        objects
+            .get(&id)
+            .map(|o| o.owner.clone())
+            .unwrap_or_default()
+    };
+    let schema_owner = recorded(DEFAULT_SCHEMA_ID);
+    let graph_owner = recorded(DEFAULT_GRAPH_ID);
     let mut requests: Vec<Request> = Vec::new();
-    {
-        let cached = core.catalog.objects();
-        let mut drops = |action, path: &str, id| {
-            let owner = cached.get(&id).map(|o| o.owner.clone());
-            requests.push((
-                action,
-                Object::Catalog(path.to_owned()),
-                owner.unwrap_or_default(),
-            ));
-        };
-        if graph.is_none_or(|p| p.object.graph_type != 0) {
-            drops(Action::DropGraph, GRAPH_PATH, DEFAULT_GRAPH_ID);
-        }
-        if schema.is_none() {
-            drops(Action::DropSchema, SCHEMA_PATH, DEFAULT_SCHEMA_ID);
-        }
+    let default_graph = Object::Catalog(GRAPH_PATH.to_owned());
+    requests.push(if graph.is_some_and(|p| p.object.graph_type == 0) {
+        (Action::DropIndex, default_graph, graph_owner.clone())
+    } else {
+        (Action::DropGraph, default_graph, graph_owner.clone())
+    });
+    if schema.is_none() {
+        let default_schema = Object::Catalog(SCHEMA_PATH.to_owned());
+        requests.push((Action::DropSchema, default_schema, schema_owner.clone()));
     }
     let mut definers: HashSet<(u64, bool)> = HashSet::new();
     for s in &d.definitions {
@@ -796,24 +805,27 @@ fn database(
     }
     for p in objects {
         let o = p.object;
-        let mut ask = |action| {
-            requests.push((
-                action,
-                Object::Catalog(p.path.clone()),
-                principal.to_owned(),
-            ));
+        let owner = match default_object(p) {
+            Some(DEFAULT_GRAPH_ID) => &graph_owner,
+            Some(_) => &schema_owner,
+            None => principal,
+        };
+        let mut ask = |action, owner: &str| {
+            requests.push((action, Object::Catalog(p.path.clone()), owner.to_owned()));
         };
         if default_object(p).is_none() || o.graph_type != 0 {
-            ask(create_action(o.kind));
+            let in_default = schema.is_some_and(|s| s.object.id == o.parent);
+            let parent = if in_default { &schema_owner } else { principal };
+            ask(create_action(o.kind), parent);
         }
         if definers.contains(&(o.id, true)) {
-            ask(Action::CreateIndex);
+            ask(Action::CreateIndex, owner);
         }
         if definers.contains(&(o.id, false)) {
-            ask(Action::CreateConstraint);
+            ask(Action::CreateConstraint, owner);
         }
         if o.kind == Kind::Graph {
-            requests.extend(data_requests(&p.path, principal));
+            requests.extend(data_requests(&p.path, owner));
         }
     }
     requests.sort();

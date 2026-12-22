@@ -795,6 +795,10 @@ impl Dump<'_> {
             if o.name.is_empty() || name_len(&o.name) > MAX_NAME {
                 return Err(damaged("an object name empty or too long"));
             }
+            // As `Transaction::create_object` refuses it (TS-17).
+            if o.name.contains('/') {
+                return Err(damaged("an object name that holds a `/`"));
+            }
             let parent = kind(o.parent);
             if (o.parent != ROOT && parent.is_none()) || !parent_allowed(o.kind, parent) {
                 return Err(damaged("an object in a parent that cannot hold it"));

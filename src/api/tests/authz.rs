@@ -9,7 +9,7 @@ use super::obs::{Recorder, recorded};
 use super::*;
 use crate::algo::config::Ty;
 use crate::algo::{AlgoMode, ArgDefault};
-use crate::auth::Request;
+use crate::auth::{Request, holds_element};
 use crate::proc::{
     Body, Function, Procs, ReadContext, ReadProcedure, Rows, Signature, WriteContext,
     WriteProcedure,
@@ -420,6 +420,8 @@ fn every_built_in_routine_declares_what_it_does() {
             name.starts_with("gds.similarity.") || name.starts_with("gds.linkprediction.");
         // `gds.similarity.` is also a prefix of no algorithm's name.
         assert_eq!(function, matches!(r.get().body, Body::Gds(_)), "{name}");
+        let no_elements = function || (FREE.contains(&&*name) && name != "show_transactions");
+        assert_eq!(r.yields_elements(), !no_elements, "{name}");
         let want = if FREE.contains(&name.as_str()) {
             None
         } else if function {
@@ -437,7 +439,204 @@ fn every_built_in_routine_declares_what_it_does() {
                 "{name} {a:?}"
             );
         }
+        if let Body::Algo(e, mode) = r.get().body {
+            let mut want = vec![Action::Traverse, Action::Read];
+            if mode == AlgoMode::Write {
+                if writes_relationships(e) {
+                    want.push(Action::Create);
+                }
+                want.push(Action::SetProperty);
+            }
+            let want: BTreeSet<_> = want.into_iter().map(|a| (a, false)).collect();
+            assert_eq!(
+                declared.into_iter().collect::<BTreeSet<_>>(),
+                want,
+                "{name}"
+            );
+        }
     }
+}
+
+/// Whether the write mode of `e` creates relationships: it then takes their
+/// type as a key.
+fn writes_relationships(e: &crate::algo::Entry) -> bool {
+    e.write_keys
+        .iter()
+        .any(|k| k.name == crate::algo::config::WRITE_RELATIONSHIP_TYPE)
+}
+
+/// Arguments that let a call of `routine` go far: each parameter's default,
+/// or `node`; for an algorithm, a configuration with its required keys,
+/// which are returned too.
+fn arguments(
+    routine: &crate::proc::Routine,
+    node: &Value,
+) -> (Vec<Value>, Vec<(&'static str, Value)>) {
+    let params = &routine.sig.params;
+    let mut good: Vec<Value> = params
+        .iter()
+        .map(|p| p.default.clone().unwrap_or_else(|| node.clone()))
+        .collect();
+    let mut required = Vec::new();
+    if let Body::Algo(e, mode) = routine.body {
+        for k in crate::algo::keys(e, mode) {
+            if matches!(k.def, crate::algo::config::Def::Required) {
+                required.push((k.name, valid(k.ty, node)));
+            }
+        }
+        for (i, a) in e.args.iter().enumerate() {
+            if let ArgDefault::Str(s) = a.default {
+                good[i] = string(s);
+            }
+        }
+        let last = good.len() - 1;
+        good[last] = record(required.clone());
+    }
+    (good, required)
+}
+
+/// `CALL name($a0, …)` with `args` as its parameters.
+fn call_of(name: &str, args: Vec<Value>) -> (String, Parameters) {
+    let holes: Vec<String> = (0..args.len()).map(|i| format!("$a{i}")).collect();
+    let params = args
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (format!("a{i}"), v))
+        .collect();
+    (format!("CALL {name}({})", holes.join(", ")), params)
+}
+
+/// rmp #380: the write mode of every algorithm that creates relationships
+/// asks `CREATE` on the working graph, and is refused without it.
+#[test]
+fn every_relationship_writing_mode_asks_create() {
+    current(async {
+        let d = graph_dir();
+        let auth = TestAuth::new();
+        let (db, owner, p) = fixture(d.path(), &auth).await;
+        let [node, ..] = nodes(&owner).await;
+        let before = state(&owner).await;
+        let procs = Procs::builtins();
+        let names = procs.registry.read().unwrap().names();
+        let mut modes = 0;
+        for name in names {
+            let routine = procs.get(&name).unwrap();
+            let Body::Algo(e, AlgoMode::Write) = routine.get().body else {
+                continue;
+            };
+            if !writes_relationships(e) {
+                continue;
+            }
+            modes += 1;
+            let (gql, params) = call_of(&name, arguments(routine.get(), &node).0);
+            let others = reads(&[
+                on(Action::SetProperty, G),
+                execute(Action::ExecuteProcedure, &name),
+            ]);
+            auth.allow_only(&others);
+            assert_eq!(code(&p, &gql, params.clone()).await, refused(), "{name}");
+            assert_eq!(state(&owner).await, before, "{name}");
+            let mut all = others;
+            all.push(on(Action::Create, G));
+            auth.allow_only(&all);
+            auth.clear();
+            assert_eq!(explain_code(&p, &gql, params).await, None, "{name}");
+            assert_eq!(auth.take_pairs(P), all.into_iter().collect(), "{name}");
+        }
+        assert!(modes > 5, "{modes} modes");
+        db.close().await.unwrap();
+    });
+}
+
+/// rmp #381: over the whole registry, no built-in said to yield no element
+/// yields one. Each of those runs and returns a row; the others are run as
+/// far as their arguments let them.
+#[test]
+fn a_built_in_said_to_yield_no_element_yields_none() {
+    current(async {
+        let d = graph_dir();
+        let (db, owner, _p) = fixture(d.path(), &TestAuth::new()).await;
+        let [node, other, _] = nodes(&owner).await;
+        owner
+            .create_constraint(
+                G,
+                crate::ConstraintKind::Unique,
+                crate::Entity::Node,
+                "K",
+                &["k"],
+            )
+            .await
+            .unwrap();
+        let point = rows(&owner, "CALL point(1.0, 2.0)").await[0][0].clone();
+        let numbers = || list(vec![Value::Float(1.0), Value::Float(2.0)]);
+        let procs = Procs::builtins();
+        let names = procs.registry.read().unwrap().names();
+        let mut with_elements = BTreeSet::new();
+        for name in names {
+            let routine = procs.get(&name).unwrap();
+            let (mut args, _) = arguments(routine.get(), &node);
+            match name.as_str() {
+                "point" => args[..2].clone_from_slice(&[Value::Float(1.0), Value::Float(2.0)]),
+                "point.distance" => args = vec![point.clone(), point.clone()],
+                n if n.starts_with("gds.similarity.") => args = vec![numbers(), numbers()],
+                n if n.starts_with("gds.linkprediction.") => args[1] = other.clone(),
+                _ => {}
+            }
+            let (gql, params) = call_of(&name, args);
+            let tx = owner
+                .begin(TransactionOptions {
+                    metadata: param("given", node.clone()),
+                    ..TransactionOptions::default()
+                })
+                .await
+                .unwrap();
+            let r = collect(&tx, &gql, params).await;
+            let _ = tx.rollback().await;
+            if let Ok(rows) = &r
+                && rows.iter().flatten().any(holds_element)
+            {
+                with_elements.insert(name.clone());
+            }
+            if !routine.yields_elements() {
+                let rows = r.unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert!(!rows.is_empty(), "{name} returned no row");
+                assert!(!with_elements.contains(&name), "{name}: {rows:?}");
+            }
+        }
+        // The check sees elements where there are some.
+        assert!(
+            with_elements.contains("show_transactions"),
+            "{with_elements:?}"
+        );
+        assert!(with_elements.len() > 10, "{with_elements:?}");
+        db.close().await.unwrap();
+    });
+}
+
+/// rmp #381: a field of what `point` yields asks no `READ`; one of what an
+/// application's procedure yields does.
+#[test]
+fn a_field_of_a_built_in_without_elements_asks_no_read() {
+    both(|| async {
+        let d = graph_dir();
+        let auth = TestAuth::new();
+        let (db, _owner, p) = fixture(d.path(), &auth).await;
+        db.register_procedure(
+            Signature::new("app.proc", vec![], &["x"]),
+            Arc::new(Entered::default()),
+        )
+        .unwrap();
+        let insert = on(Action::Create, G);
+        auth.allow_only(std::slice::from_ref(&insert));
+        auth.clear();
+        let gql = "CALL point(1.0, 2.0) YIELD `point` AS v INSERT (:X {v: v.x})";
+        assert_eq!(explain_code(&p, gql, Parameters::new()).await, None);
+        assert_eq!(auth.take_pairs(P), [insert.clone()].into());
+        auth.allow_only(&[insert, execute(Action::ExecuteProcedure, "app.proc")]);
+        let gql = "CALL app.proc() YIELD x AS v INSERT (:X {v: v.x})";
+        assert_eq!(explain_code(&p, gql, Parameters::new()).await, refused());
+        db.close().await.unwrap();
+    });
 }
 
 /// The nodes `(a, b, lone)` of the default graph, as values.
@@ -793,9 +992,156 @@ fn a_refused_import_touches_no_file() {
 
 /// Runs `gql` in `tx` and reads every row.
 async fn drain(tx: &crate::Transaction, gql: &str, params: Parameters) -> Result<(), Error> {
+    collect(tx, gql, params).await.map(drop)
+}
+
+/// Every row of `gql` in `tx`, or its error.
+async fn collect(
+    tx: &crate::Transaction,
+    gql: &str,
+    params: Parameters,
+) -> Result<Vec<Vec<Value>>, Error> {
     let mut st = tx.execute(gql, params).await?;
-    while st.next().await?.is_some() {}
-    Ok(())
+    let mut out = Vec::new();
+    while let Some(r) = st.next().await? {
+        out.push(r);
+    }
+    Ok(out)
+}
+
+/// rmp #380, #394, the review's case: two objects cannot share a path,
+/// since no statement creates a name with a `/`; the victim's graph stays.
+/// The names in a path are the names between its separators.
+#[test]
+fn a_catalog_name_with_a_slash_is_refused() {
+    both(|| async {
+        let d = graph_dir();
+        let auth = TestAuth::new();
+        let (db, owner, p) = fixture(d.path(), &auth).await;
+        owner.create_directory("/a").await.unwrap();
+        rows(&owner, "CREATE SCHEMA /a/b").await;
+        rows(&owner, "CREATE GRAPH /a/b/g ANY").await;
+        let before = state(&owner).await;
+        for gql in [
+            "CREATE SCHEMA /`a/b`",
+            "CREATE GRAPH /public/`a/b` ANY",
+            "CREATE OR REPLACE GRAPH /public/`a/b` ANY",
+            "CREATE GRAPH /public/`a/b` { (:A {p STRING}) }",
+            "CREATE GRAPH TYPE /public/`a/b` { (:A {p STRING}) }",
+        ] {
+            let got = code(&p, gql, Parameters::new()).await;
+            assert_eq!(got.as_deref(), Some("22N11"), "{gql}");
+        }
+        assert_eq!(state(&owner).await, before);
+        auth.refuse(Some(P), Action::DropGraph, Some(at("/a/b/g")));
+        let gql = "DROP GRAPH /`a/b`/g DROP GRAPH /a/b/g";
+        assert!(code(&p, gql, Parameters::new()).await.is_some());
+        assert_eq!(state(&owner).await, before);
+        db.close().await.unwrap();
+    });
+}
+
+/// rmp #381: a query-result export that fails aborts the active
+/// transaction, as a failed statement does: refused on the contents of an
+/// element, or by a file that exists. Its request's write does not stay.
+#[test]
+fn a_failed_query_export_aborts_the_active_transaction() {
+    both(|| async {
+        let d = graph_dir();
+        let auth = TestAuth::new();
+        let (db, owner, p) = fixture(&d.path().join("db").tap_mkdir(), &auth).await;
+        let out = d.path().join("out").tap_mkdir();
+        std::fs::write(out.join("taken.jsonl"), "kept").unwrap();
+        let hidden = rows(&owner, "USE /public/h MATCH (n) RETURN n").await[0][0].clone();
+        auth.refuse(Some(P), Action::Read, Some(at("/public/h")));
+        for (file, want) in [("r.jsonl", "42NFF"), ("taken.jsonl", "22N11")] {
+            let tx = p.begin(TransactionOptions::default()).await.unwrap();
+            let scope = ExportScope::Query {
+                gql: "INSERT (:Exported) RETURN $n AS n".into(),
+                parameters: param("n", hidden.clone()),
+            };
+            let e = p
+                .export(scope, Format::JsonLines, &out, &[file])
+                .await
+                .unwrap_err();
+            assert_eq!(e.code(), want, "{file}");
+            let again = drain(&tx, "RETURN 1 AS x", Parameters::new()).await;
+            assert!(again.is_err(), "{file}: the transaction goes on");
+            assert!(tx.commit().await.is_err(), "{file}: committed");
+            let left = "MATCH (n:Exported) RETURN count(*) AS c";
+            assert_eq!(int(&owner, left).await, 0, "{file}");
+        }
+        assert_eq!(
+            files(&out),
+            [("taken.jsonl".to_string(), b"kept".to_vec())].into()
+        );
+        db.close().await.unwrap();
+    });
+}
+
+/// rmp #405: a database-scope import names, in every request, the recorded
+/// owner of an object that exists, the owner of the parent of one it
+/// creates, and its principal for what lies in what it creates or in the
+/// root. It asks `DROP INDEX` for the lookup indexes of the default graph,
+/// which the dump's definitions replace, and is refused without it.
+#[test]
+fn a_database_import_names_the_owner_of_each_object() {
+    current(async {
+        let d = graph_dir();
+        let auth = TestAuth::new();
+        let (db, owner, _p) = fixture(&d.path().join("db").tap_mkdir(), &auth).await;
+        let out = d.path().join("out").tap_mkdir();
+        owner
+            .export(ExportScope::Database, Format::Dump, &out, &["db.dump"])
+            .await
+            .unwrap();
+        let target = create(&d.path().join("target").tap_mkdir(), &auth).await;
+        let q = session(&target, P).await;
+        let request = || {
+            ImportRequest::new(
+                Format::Dump,
+                ImportTarget::Database,
+                &out,
+                "db.dump",
+                "report",
+            )
+        };
+        let mut want: Vec<(Action, &str, &str)> = vec![
+            (Action::DropIndex, G, OWNER),
+            (Action::CreateGraph, "/public/h", OWNER),
+            (Action::CreateGraphType, "/public/t", OWNER),
+            (Action::CreateSchema, "/s", P),
+        ];
+        for (graph, owner) in [(G, OWNER), ("/public/h", P)] {
+            for a in [
+                Action::Create,
+                Action::SetLabel,
+                Action::SetProperty,
+                Action::CreateIndex,
+            ] {
+                want.push((a, graph, owner));
+            }
+        }
+        let but_drop: Vec<_> = want[1..].iter().map(|w| on(w.0, w.1)).collect();
+        auth.allow_only(&but_drop);
+        assert_eq!(q.import(request()).await.unwrap_err().code(), "42NFF");
+        auth.allow_all();
+        auth.clear();
+        q.import(request()).await.unwrap();
+        let asked: BTreeSet<_> = auth
+            .requests()
+            .into_iter()
+            .map(|r| (r.0, r.1, r.2, r.3))
+            .collect();
+        let want: BTreeSet<_> = want
+            .into_iter()
+            .map(|(a, path, owner)| (P.to_string(), a, at(path), owner.to_string()))
+            .collect();
+        assert_eq!(asked, want);
+        drop(q);
+        target.close().await.unwrap();
+        db.close().await.unwrap();
+    });
 }
 
 /// The text no message or event may hold.
@@ -852,28 +1198,9 @@ fn no_routine_error_or_event_holds_configuration_content() {
             let routine = procs.get(&name).unwrap();
             let routine = routine.get();
             let count = routine.sig.params.len();
-            // The arguments that let the call go furthest, then the
-            // configuration, if the routine has one.
-            let mut good: Vec<Value> = routine
-                .sig
-                .params
-                .iter()
-                .map(|p| p.default.clone().unwrap_or_else(|| node.clone()))
-                .collect();
+            let (good, required) = arguments(routine, &node);
             let mut calls: Vec<Vec<Value>> = Vec::new();
             if let Body::Algo(e, mode) = routine.body {
-                let mut required: Vec<(&str, Value)> = Vec::new();
-                for k in crate::algo::keys(e, mode) {
-                    if matches!(k.def, crate::algo::config::Def::Required) {
-                        required.push((k.name, valid(k.ty, &node)));
-                    }
-                }
-                for (i, a) in e.args.iter().enumerate() {
-                    if let ArgDefault::Str(s) = a.default {
-                        good[i] = string(s);
-                    }
-                }
-                good[count - 1] = record(required.clone());
                 let mut with = |key: &str, v: Value| {
                     let mut fields = required.clone();
                     fields.retain(|(k, _)| *k != key);
@@ -900,14 +1227,8 @@ fn no_routine_error_or_event_holds_configuration_content() {
                     calls.push(args);
                 }
             }
-            let holes: Vec<String> = (0..count).map(|i| format!("$a{i}")).collect();
-            let gql = format!("CALL {name}({})", holes.join(", "));
             for args in calls {
-                let params = args
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, v)| (format!("a{i}"), v))
-                    .collect();
+                let (gql, params) = call_of(&name, args);
                 // Rolled back, so that no write mode grows the graph.
                 let tx = owner.begin(TransactionOptions::default()).await.unwrap();
                 if let Err(e) = drain(&tx, &gql, params).await {

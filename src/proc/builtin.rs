@@ -162,6 +162,20 @@ pub(crate) fn execute(b: Builtin) -> Option<Action> {
     }
 }
 
+/// Whether a built-in can return an element
+/// ([`super::RoutineRef::yields_elements`]). `show_transactions` can: its
+/// `metaData` holds the values an application gave as `tx_metadata`.
+pub(crate) fn yields_elements(b: Builtin) -> bool {
+    match b {
+        Builtin::NodesWithin | Builtin::EdgesWithin | Builtin::ShowTransactions => true,
+        Builtin::ShowIndexes
+        | Builtin::ShowConstraints
+        | Builtin::ShowCatalog
+        | Builtin::Point
+        | Builtin::Distance => false,
+    }
+}
+
 /// The actions a built-in's call performs (TS-23): `SHOW INDEX` and `SHOW
 /// CONSTRAINT` on every graph, `TRAVERSE` and `READ` of the working graph
 /// for the point searches. `show_transactions` and `show_catalog` ask when
