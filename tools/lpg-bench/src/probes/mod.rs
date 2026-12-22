@@ -426,6 +426,20 @@ pub struct FrameworkWork {
     /// CPU after its last section until its last reading, read with its
     /// own clock. Part of [`FrameworkWork::cpu_ns`], shown apart.
     pub exit_tail_ns: u64,
+    /// The CPU of the thread of each task window whose section clock is
+    /// the thread's at both edges (a clone of a parallel block of several
+    /// threads, a background task), ns, measured between the window's two
+    /// section readings (rmp #341): the task's own CPU on its thread and
+    /// its two edges read with two clocks. In no section; never
+    /// subtracted. Counted for tasks only, not sequences, whose thread CPU
+    /// between their edges holds their children's sections and windows.
+    /// It completes a block's CPU thread by thread: in a block row, the
+    /// window's CPU less `cpu_ns` and this is the edges read with two
+    /// clocks on the threads that join and release the clones, the CPU of
+    /// threads that are not the framework's while measured code may run,
+    /// and the CPU no clock read; never less than zero unless some CPU is
+    /// counted twice.
+    pub window_thread_ns: u64,
 }
 
 impl FrameworkWork {
@@ -442,6 +456,7 @@ impl FrameworkWork {
         self.thread_exits += o.thread_exits;
         self.thread_exit_cal_ns += o.thread_exit_cal_ns;
         self.exit_tail_ns += o.exit_tail_ns;
+        self.window_thread_ns += o.window_thread_ns;
     }
 
     /// `self - before`.
@@ -459,6 +474,7 @@ impl FrameworkWork {
             thread_exits: self.thread_exits - before.thread_exits,
             thread_exit_cal_ns: self.thread_exit_cal_ns - before.thread_exit_cal_ns,
             exit_tail_ns: self.exit_tail_ns - before.exit_tail_ns,
+            window_thread_ns: self.window_thread_ns - before.window_thread_ns,
         }
     }
 }

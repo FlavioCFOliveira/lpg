@@ -200,6 +200,9 @@ impl<'a> Line<'a> {
             w.field("thread_exits", &f.thread_exits);
             // rmp #308: framework threads' blocked waits for one another.
             w.field("waits_ns", &f.waits_ns);
+            // rmp #341: task windows' thread CPU between their section
+            // readings, in no section.
+            w.field("window_thread_ns", &f.window_thread_ns);
             w.close();
         });
         self.measure("hw", &r.hw, |w, h| {

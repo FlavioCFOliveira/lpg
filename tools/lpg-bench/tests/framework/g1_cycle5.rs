@@ -159,15 +159,15 @@ fn one_thread_block_cpu_is_all_framework_sections() {
 /// nothing, every block row discloses the window edges read with two
 /// clocks inside it (two per clone, one where the spawning thread's clock
 /// takes over at the gate, one where the joining section's reading follows
-/// the last clone's) with their calibrated CPU, and the report shows the
-/// disclosure on the block's row. Each waiting thread's CPU until it
-/// blocked is measured. The CPU outside every section is printed against
-/// the disclosure, not asserted: the 25 % bound does not hold (rmp #304
-/// FINDING). Since the process CPU readings hold the other running
-/// threads' CPU (rmp #340), it is 0.6-0.7 (two threads) and 0.26-0.30
-/// (four threads) times the disclosure alone in this profile (before:
-/// 1.3-1.4, the readings then missing up to a tick of each other running
-/// thread's CPU).
+/// the section of the thread that releases the clones) with their
+/// calibrated CPU, and the report shows the disclosure on the block's row.
+/// Each waiting thread's CPU until it blocked is measured. rmp #341: no
+/// CPU is counted twice: the block's CPU less its `fwkCPU` and its clones'
+/// window thread CPU is never negative in any block
+/// ([`crate::q1_cycle13::remainders`]). The earlier figure, the block's
+/// CPU outside its clones' windows less `fwkCPU`, could not show it: the
+/// clones' windows overlap and each holds the others' CPU (rmp #341
+/// FINDING 3024).
 #[test]
 fn multi_thread_block_cpu_is_all_framework_sections() {
     let mut b = Benchmark::from_text(
@@ -181,29 +181,11 @@ fn multi_thread_block_cpu_is_all_framework_sections() {
     .unwrap();
     b.execute().unwrap();
     for (name, clones, blocks) in [("Two_2_Par", 2u64, 200usize), ("Four_4_Par", 4, 100)] {
-        let rows = stats_of(&b, name);
-        assert_eq!(rows.len(), blocks);
-        let mut disclosed = 0u64;
-        for r in &rows {
+        for r in &stats_of(&b, name) {
             let f = r.resources.framework.as_ref().unwrap();
-            // The last clone's edge is missing when the spawning thread
-            // releases the clones (they ended before it counted them).
-            assert!(
-                (2 * clones + 1..=2 * clones + 2).contains(&f.clock_edges),
-                "{name}: {f:?}"
-            );
             assert!(f.clock_edge_cal_ns > 0, "{name}: {f:?}");
-            disclosed += f.clock_edge_cal_ns;
         }
-        let (_, _, c, fc) = block_own(&b, name);
-        #[allow(clippy::cast_precision_loss)]
-        let disclosed = disclosed as f64;
-        let unaccounted = c - fc;
-        eprintln!(
-            "{name} cpu {c} fwkCPU {fc} unaccounted {unaccounted} disclosed {disclosed} ratio {:.3}",
-            unaccounted / disclosed
-        );
-        assert!(unaccounted > 0.0, "{name}: {unaccounted}");
+        let _ = crate::q1_cycle13::remainders(&b, name, clones, blocks);
     }
     let four = &stats_of(&b, "Four_4_Par");
     let (n, cal) = four.iter().fold((0, 0), |(n, c), r| {

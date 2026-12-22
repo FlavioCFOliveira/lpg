@@ -966,19 +966,70 @@ impl Rendezvous {
     }
 
     /// The spawning has ended with `started` clones: the last clone to end
-    /// releases the others; if every clone has ended already, now.
-    fn expect(&self, started: u64) {
+    /// releases the others; if every clone has ended already, this thread
+    /// does, now. Returns the state, locked.
+    ///
+    /// This thread's section until it waits (`until_wait`) ends here,
+    /// under the lock and before any reading that starts the joining
+    /// section, so that none of this thread's CPU is in both (rmp #341:
+    /// when every clone had ended before the spawning did, the joining
+    /// section started at a process reading taken here and this section
+    /// ended after it, under the next lock, so that this thread's CPU in
+    /// between, 5-9 µs per block, was in both). When this thread releases
+    /// the clones, the joining section starts at a process reading that
+    /// follows the section's end: where that section's clock is this
+    /// thread's, an edge read with two clocks (rmp #304), disclosed with
+    /// `edge_cal_ns`; where it is the process's, at its last reading.
+    fn expect(
+        &self,
+        started: u64,
+        until_wait: Option<Segments>,
+        edge_cal_ns: u64,
+    ) -> std::sync::MutexGuard<'_, Ended> {
         let mut e = self.lock();
         e.expected = Some(started);
-        if e.clones >= started {
-            if e.last.is_none() {
-                e.last = Some((mono_ns(), crate::probes::process_cpu_ns()));
-            }
+        let releasing = e.clones >= started;
+        if releasing {
+            // rmp #341: the waiters' clocks are read before the readings
+            // that end this thread's section and start the joining
+            // section, so that a waiter still running into its sleep
+            // after them is not counted in its wait and in the joining
+            // section too.
             e.measure_waits();
-            e.released = true;
-            drop(e);
-            self.released.notify_all();
         }
+        let own = until_wait.map(|s| {
+            let thread = s.section.clock == SectionClock::Thread;
+            (thread, s.finish_reading())
+        });
+        if releasing {
+            // The joining section starts after this thread's section, also
+            // when a clone whose last section has the process's clock set
+            // `e.last` before (rmp #304): this thread's CPU after that
+            // reading would otherwise be in both.
+            match own {
+                Some((true, _)) => {
+                    e.last = Some((mono_ns(), crate::probes::process_cpu_ns()));
+                    framework_add(&FrameworkWork {
+                        clock_edges: 1,
+                        clock_edge_cal_ns: edge_cal_ns,
+                        ..FrameworkWork::default()
+                    });
+                }
+                Some((false, c)) => e.last = Some((mono_ns(), c)),
+                None => {
+                    if e.last.is_none() {
+                        e.last = Some((mono_ns(), crate::probes::process_cpu_ns()));
+                    }
+                }
+            }
+            e.released = true;
+            self.released.notify_all();
+        } else if let Some((true, c)) = own {
+            // rmp #304: its CPU until it blocks is read by the thread that
+            // wakes it.
+            e.waiting.push((gettid(), c));
+        }
+        e
     }
 }
 
@@ -1055,6 +1106,11 @@ impl Drop for CloneDone<'_> {
         let mut e = self.rv.lock();
         e.clones += 1;
         let releasing = e.expected.is_some_and(|x| e.clones >= x);
+        if releasing {
+            // rmp #341: before the readings that end this clone's section
+            // and start the joining section (see `Rendezvous::expect`).
+            e.measure_waits();
+        }
         let thread = self
             .open
             .as_ref()
@@ -1088,7 +1144,6 @@ impl Drop for CloneDone<'_> {
             self.tail_base = Some(c);
         }
         if releasing {
-            e.measure_waits();
             e.released = true;
             drop(e);
             self.rv.all_ended.notify_one();
@@ -1243,6 +1298,31 @@ struct Marks {
     /// [`FrameworkWork::clock_edges`]), and their calibrated CPU, ns.
     clock_edges: u64,
     clock_edge_cal_ns: u64,
+    /// The thread's CPU between the section readings of a task window
+    /// read with the thread's clock at both edges, ns
+    /// ([`FrameworkWork::window_thread_ns`], rmp #341).
+    window_thread_ns: u64,
+}
+
+/// [`FrameworkWork::window_thread_ns`] of a run of `node` whose section
+/// clocks at its window's start and end are `entry` and `exit`, read as
+/// `cpu0` and `cpu1`, ns: their difference for a task read with the
+/// thread's clock at both edges, else 0.
+fn window_thread_ns(
+    node: &RunNode,
+    entry: SectionClock,
+    exit: SectionClock,
+    cpu0: u64,
+    cpu1: u64,
+) -> u64 {
+    if matches!(node, RunNode::Leaf(_))
+        && entry == SectionClock::Thread
+        && exit == SectionClock::Thread
+    {
+        cpu1.saturating_sub(cpu0)
+    } else {
+        0
+    }
 }
 
 /// The framework sections of one run (rmp #272): from its entry to its
@@ -1269,6 +1349,7 @@ fn sections(
             concurrent_sections: concurrent,
             clock_edges: m.clock_edges,
             clock_edge_cal_ns: m.clock_edge_cal_ns,
+            window_thread_ns: m.window_thread_ns,
             ..FrameworkWork::default()
         },
         None => FrameworkWork {
@@ -1389,6 +1470,7 @@ fn run_inner(
                 concurrent: entry.concurrent(),
                 clock_edges: 0,
                 clock_edge_cal_ns: 0,
+                window_thread_ns: window_thread_ns(node, entry.clock, x.clock, cpu0, cpu1),
             });
             *exit = Some(x);
         }
@@ -1517,6 +1599,7 @@ fn run_inner(
         concurrent: entry.concurrent(),
         clock_edges,
         clock_edge_cal_ns,
+        window_thread_ns: window_thread_ns(node, entry.clock, x.clock, cpu0, cpu1),
     });
     *exit = Some(x);
     let extras = crate::ext::after_run(run, &th.path, hook);
@@ -2229,7 +2312,7 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
         // gated block's spawning (a serial section) ends when the clones
         // may run, and a section of this thread's clock, which starts just
         // before that end, follows it.
-        let mut until_wait = match (spawning, mode) {
+        let until_wait = match (spawning, mode) {
             (Some(mut s), Spawn::Gated) => {
                 // rmp #302: every clone has started and counts aside; the
                 // measured code may run.
@@ -2257,18 +2340,8 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
         // thread's wake-up and the joins are: with the process's clock,
         // from the last clone's end (nothing measured runs after it), so
         // that the exits are in it; with the thread's, from now.
-        rv.expect(started);
         let last = {
-            let mut e = rv.lock();
-            if let Some(s) = until_wait.take() {
-                // rmp #304: its CPU until it blocks is read by the thread
-                // that wakes it.
-                let thread_clock = s.section.clock == SectionClock::Thread;
-                let c = s.finish_reading();
-                if thread_clock && e.clones < started {
-                    e.waiting.push((gettid(), c));
-                }
-            }
+            let mut e = rv.expect(started, until_wait, edge_cal_ns);
             let b = (e.clones < started).then(Blocked::start);
             while e.clones < started {
                 e = rv.all_ended.wait(e).unwrap_or_else(PoisonError::into_inner);
