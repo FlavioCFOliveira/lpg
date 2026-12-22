@@ -168,7 +168,7 @@ related:
        - edges by start input id, merged with the sorted nodes to resolve starts, then by end input id to resolve ends;
        - the adjacency keys (`adj_key`), and each index's keys (`index_keys`).
 
-       On the sorted runs, check the closed type of the graph (Closed graph types, above) and the constraints already defined on it; uniqueness is checked on adjacent sorted keys (`UniqueSorted`, `src/index/build.rs:554-575`, a port of PostgreSQL's `enforceUnique`). Each violation is an invalid record, handled by the abort-or-skip option (FR-IMP-004). An edge whose endpoint was skipped is invalid as well.
+       On the sorted runs, check the closed type of the graph (Closed graph types, above) and the constraints already defined on it; uniqueness is checked on adjacent sorted keys (the rule of `UniqueSorted`, `src/index/build.rs:554-575`, a port of PostgreSQL's `enforceUnique`), without the records that NaN exempts ([TS-18](catalog-and-indexes.md#ts-18-indexes-and-constraints) NaN). Each violation is an invalid record, handled by the abort-or-skip option (FR-IMP-004). An edge whose endpoint was skipped is invalid as well.
     3. Build the node, edge and adjacency trees bottom-up, filled to 90 %, into pages taken in logged runs and owned by the build's record ([TS-05](storage.md#ts-05-files-and-pages) Build pages), then the degree tree, from the degree entries of every node whose sorted adjacency keys reach T ([TS-17](catalog-and-indexes.md#ts-17-catalog-and-statistics) Degree tree; `flush_degree`, `src/ops/bulk/fast.rs`).
     4. Then build every index already defined on the graph bottom-up from sorted runs. The label or edge-type lookup tree is built only if that index exists.
     5. `sync_data`.
