@@ -46,7 +46,8 @@
 //! * **Size.** At most [`CAPACITY`] entries, the default of Neo4j's
 //!   `server.memory.query_cache.per_db_cache_num_entries` and Memgraph's
 //!   `query_plan_cache_max_size`; the least recently used is evicted. Each
-//!   entry's memory is reserved from the cap, and the entries together
+//!   entry's memory, the parameter values it keeps included, is reserved
+//!   from the cap, and the entries together
 //!   hold at most a [`BUDGET_SHARE`]th of it: older entries are evicted to
 //!   make room, and a plan is not cached when it alone exceeds that share
 //!   or the cap refuses it. A reservation that the buffer pool cannot
@@ -61,6 +62,7 @@ use std::collections::HashMap;
 use crate::catalog::stats::StatKey;
 use crate::obs::names::plan_cache::{HITS, MISSES};
 use crate::query::binder::SessionCtx;
+use crate::query::exec::value_bytes;
 use crate::query::plan::Consult;
 use crate::storage::btree::Tree;
 use crate::storage::memory::Reservation;
@@ -79,7 +81,8 @@ pub(crate) const DIVERGENCE: f64 = 0.75;
 /// operator workspace (Q_op, TS-08 Quotas).
 pub(crate) const BUDGET_SHARE: u64 = 16;
 
-/// Bytes charged per entry besides its text and its read intervals: with
+/// Bytes charged per entry besides its text, its read intervals and its
+/// parameter values: with
 /// [`PLAN_BYTES_PER_TEXT_BYTE`], an estimate of the compiled statement's
 /// heap that covers the measured heap of every LDBC SNB interactive
 /// statement, 4 935 to 29 744 bytes for texts of 128 to 1 246 bytes, at
@@ -276,8 +279,17 @@ impl<T> PlanCache<T> {
             .iter()
             .map(|(_, iv)| 64 + iv.lo.len() + iv.hi.as_ref().map_or(0, Vec::len))
             .sum();
-        let bytes =
-            ENTRY_BYTES + (text.len() as u64) * (1 + PLAN_BYTES_PER_TEXT_BYTE) + reads_bytes as u64;
+        // Each entry is charged the whole of the values it keeps, which the
+        // application or another entry may share: whichever drops a value
+        // last, an entry never holds one that is not reserved, and it
+        // releases what it reserved.
+        let params_bytes: usize = params
+            .iter()
+            .map(|(_, v)| size_of::<usize>() + value_bytes(v))
+            .sum();
+        let bytes = ENTRY_BYTES
+            + (text.len() as u64) * (1 + PLAN_BYTES_PER_TEXT_BYTE)
+            + (reads_bytes + params_bytes) as u64;
         let core = tx.engine().core();
         let budget = core.accountant.cap() / BUDGET_SHARE;
         if bytes > budget {
