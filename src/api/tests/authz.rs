@@ -15,6 +15,7 @@ use crate::proc::{
     WriteProcedure,
 };
 use crate::query::exec::Params;
+use crate::query::functions::{self, Func};
 use crate::test_support::graph_dir;
 use crate::{
     ExportScope, Format, ImportRequest, ImportTarget, InputFile, OnInvalid, TransactionOptions,
@@ -145,7 +146,7 @@ fn writes() -> Vec<(&'static str, Vec<(Action, Object)>)> {
             reads(&[on(Action::Delete, G)]),
         ),
         (
-            "CALL gds.pageRank.write({writeProperty: 'x'})",
+            "CALL gds.pageRank.write($c)",
             reads(&[
                 on(Action::SetProperty, G),
                 (
@@ -197,6 +198,16 @@ fn writes() -> Vec<(&'static str, Vec<(Action, Object)>)> {
     ]
 }
 
+/// The parameters of a statement of [`writes`]: `$c` is the configuration of
+/// a write mode.
+fn given(gql: &str) -> Parameters {
+    if gql.contains("$c") {
+        param("c", record(vec![("writeProperty", string("x"))]))
+    } else {
+        Parameters::new()
+    }
+}
+
 /// rmp #380, #394, #428: every kind of write statement asks exactly its
 /// actions; it fails with 42NFF and changes nothing when all are refused,
 /// and when any one of them is, `explain` included; it runs when they are
@@ -210,26 +221,26 @@ fn every_kind_of_write_asks_its_actions_and_a_refusal_changes_nothing() {
         let before = state(&owner).await;
         for (gql, wants) in writes() {
             auth.allow_only(&[]);
-            assert_eq!(code(&p, gql, Parameters::new()).await, refused(), "{gql}");
+            assert_eq!(code(&p, gql, given(gql)).await, refused(), "{gql}");
             assert_eq!(state(&owner).await, before, "{gql}, all refused");
             for i in 0..wants.len() {
                 let mut allowed = wants.clone();
                 let missing = allowed.remove(i);
                 auth.allow_only(&allowed);
                 let why = format!("{gql} without {missing:?}");
-                assert_eq!(code(&p, gql, Parameters::new()).await, refused(), "{why}");
-                let explained = explain_code(&p, gql, Parameters::new()).await;
+                assert_eq!(code(&p, gql, given(gql)).await, refused(), "{why}");
+                let explained = explain_code(&p, gql, given(gql)).await;
                 assert_eq!(explained, refused(), "explain {why}");
                 assert_eq!(state(&owner).await, before, "{why}");
             }
             auth.allow_only(&wants);
             let wants: BTreeSet<_> = wants.into_iter().collect();
             auth.clear();
-            let explained = explain_code(&p, gql, Parameters::new()).await;
+            let explained = explain_code(&p, gql, given(gql)).await;
             assert_eq!(explained, None, "explain {gql}");
             assert_eq!(auth.take_pairs(P), wants, "explain {gql}");
             let tx = p.begin(TransactionOptions::default()).await.unwrap();
-            drain(&tx, gql, Parameters::new())
+            drain(&tx, gql, given(gql))
                 .await
                 .unwrap_or_else(|e| panic!("{gql}: {e}"));
             assert_eq!(auth.take_pairs(P), wants, "{gql}");
@@ -567,7 +578,7 @@ fn a_built_in_said_to_yield_no_element_yields_none() {
             )
             .await
             .unwrap();
-        let point = rows(&owner, "CALL point(1.0, 2.0)").await[0][0].clone();
+        let point = rows(&owner, "CALL point(1, 2)").await[0][0].clone();
         let numbers = || list(vec![Value::Float(1.0), Value::Float(2.0)]);
         let procs = Procs::builtins();
         let names = procs.registry.read().unwrap().names();
@@ -629,7 +640,7 @@ fn a_field_of_a_built_in_without_elements_asks_no_read() {
         let insert = on(Action::Create, G);
         auth.allow_only(std::slice::from_ref(&insert));
         auth.clear();
-        let gql = "CALL point(1.0, 2.0) YIELD `point` AS v INSERT (:X {v: v.x})";
+        let gql = "CALL point(1, 2) YIELD `point` AS v INSERT (:X {v: v.x})";
         assert_eq!(explain_code(&p, gql, Parameters::new()).await, None);
         assert_eq!(auth.take_pairs(P), [insert.clone()].into());
         auth.allow_only(&[insert, execute(Action::ExecuteProcedure, "app.proc")]);
@@ -696,7 +707,10 @@ fn an_element_in_a_parameter_is_authorised() {
                 "INSERT (x:X {v: $n.secret}) RETURN x.v AS v",
                 vec![create.clone(), read.clone()],
             ),
-            ("RETURN $n.secret AS v", vec![read.clone()]),
+            (
+                "INSERT (:X) RETURN $n.secret AS v",
+                vec![create.clone(), read.clone()],
+            ),
             (
                 "FOR m IN $l INSERT (:X {v: m.secret})",
                 vec![create.clone(), read.clone()],
@@ -719,6 +733,29 @@ fn an_element_in_a_parameter_is_authorised() {
                 .await
                 .unwrap_or_else(|e| panic!("{gql}: {e}"));
             tx.rollback().await.unwrap();
+        }
+        // A statement reads an element only from the graphs it works on. One
+        // that works on none, or on others, asks nothing for the element
+        // because it discloses nothing: NULL, to the owner too.
+        for (gql, allowed) in [
+            ("RETURN $n.secret AS v", vec![]),
+            ("USE /public/lpg RETURN $n.secret AS v", vec![]),
+            (
+                "USE /public/h INSERT (:X) RETURN $n.secret AS v",
+                vec![
+                    on(Action::Create, "/public/h"),
+                    on(Action::Read, "/public/h"),
+                ],
+            ),
+        ] {
+            auth.allow_only(&allowed);
+            auth.clear();
+            for s in [&p, &owner] {
+                let got = rows_with(s, gql, used(gql)).await.unwrap();
+                assert_eq!(got, [[Value::Null]], "{gql}");
+            }
+            let asked = auth.take_pairs(P);
+            assert_eq!(asked, allowed.into_iter().collect(), "{gql}");
         }
         db.close().await.unwrap();
     });
@@ -862,7 +899,7 @@ fn the_catalog_listing_and_explain_respect_refusals() {
         let d = graph_dir();
         let auth = TestAuth::new();
         let (db, owner, p) = fixture(d.path(), &auth).await;
-        rows(&owner, "CREATE GRAPH /public/typed { (:A {p STRING}) }").await;
+        rows(&owner, "CREATE GRAPH /public/closed { (:A {p STRING}) }").await;
         let listing = "CALL show_catalog() YIELD name RETURN name ORDER BY name";
         let all = rows(&owner, listing).await;
         assert!(all.len() >= 7, "{all:?}");
@@ -872,12 +909,12 @@ fn the_catalog_listing_and_explain_respect_refusals() {
         want.retain(|r| r[0] != string("/public/h"));
         assert_eq!(want.len(), all.len() - 1);
         assert_eq!(rows(&p, listing).await, want);
-        auth.refuse(Some(P), Action::Traverse, Some(at("/public/typed")));
-        let of_typed = |r: &Vec<Value>| match &r[0] {
-            Value::String(s) => s.ends_with("typed"),
+        auth.refuse(Some(P), Action::Traverse, Some(at("/public/closed")));
+        let of_closed = |r: &Vec<Value>| match &r[0] {
+            Value::String(s) => s.ends_with("closed"),
             _ => false,
         };
-        want.retain(|r| !of_typed(r));
+        want.retain(|r| !of_closed(r));
         assert_eq!(want.len(), all.len() - 3, "the graph and its inline type");
         assert_eq!(rows(&p, listing).await, want);
         // An allowed graph is listed although its schema is refused.
@@ -1264,35 +1301,54 @@ fn no_function_error_holds_a_parameter_value() {
     both(|| async {
         let d = graph_dir();
         let (db, owner, _p) = fixture(d.path(), &TestAuth::new()).await;
-        let mark = || string(MARK);
+        // The grammar takes a parameter only inside a field of a temporal
+        // function, not as its argument, so the kernel is called for that.
         let field = || record(vec![(MARK, Value::Int(1))]);
-        let zone = record(vec![
-            ("year", Value::Int(2026)),
-            ("month", Value::Int(1)),
-            ("day", Value::Int(1)),
-            ("hour", Value::Int(1)),
-            ("minute", Value::Int(1)),
-            ("timezone", mark()),
-        ]);
+        for (f, v, code) in [
+            (Func::Date, string(MARK), "22007"),
+            (Func::LocalTime, string(MARK), "22007"),
+            (Func::ZonedTime, string(MARK), "22007"),
+            (Func::LocalDatetime, string(MARK), "22007"),
+            (Func::ZonedDatetime, string(MARK), "22007"),
+            (Func::Duration, string(MARK), "22G0H"),
+            (Func::Date, field(), "22G05"),
+            (Func::Duration, field(), "22G07"),
+        ] {
+            let e = functions::call(f, &[v], jiff::Timestamp::UNIX_EPOCH).unwrap_err();
+            assert_eq!(e.code(), code, "{f:?}: {e}");
+            assert!(!format!("{e} {e:?}").contains(MARK), "{f:?}: {e:?}");
+        }
+        let zone = "RETURN ZONED_DATETIME({`year`: 2026, `month`: 1, `day`: 1, `hour`: 1, `minute`: 1, \
+                    `timezone`: $p}) AS x";
+        let number = -77_123;
         for (gql, v, code) in [
-            ("RETURN DATE($p) AS x", mark(), "22007"),
-            ("RETURN LOCAL_TIME($p) AS x", mark(), "22007"),
-            ("RETURN LOCAL_DATETIME($p) AS x", mark(), "22007"),
-            ("RETURN ZONED_DATETIME($p) AS x", mark(), "22007"),
-            ("RETURN DURATION($p) AS x", mark(), "22G0H"),
-            ("RETURN DATE($p) AS x", field(), "22G05"),
-            ("RETURN DURATION($p) AS x", field(), "22G07"),
-            ("RETURN ZONED_DATETIME($p) AS x", zone, "22G06"),
+            (zone, string(MARK), "22G06"),
+            (
+                "RETURN DATE({`year`: $p, `month`: 1, `day`: 1}) AS x",
+                string(MARK),
+                "22G06",
+            ),
+            (
+                "RETURN DATE({`year`: 2026, `month`: $p, `day`: 1}) AS x",
+                Value::Int(number),
+                "22G06",
+            ),
+            ("RETURN DURATION({`days`: $p}) AS x", string(MARK), "22G06"),
+            ("RETURN TRIM([1, 2], $p) AS x", Value::Int(number), "22G0C"),
+            (
+                "MATCH p = SHORTEST $p (a:P)-[:R]->{1,2}(b:P) RETURN PATH_LENGTH(p) AS x",
+                Value::Int(number),
+                "22G0F",
+            ),
         ] {
             let e = rows_with(&owner, gql, param("p", v)).await.unwrap_err();
             assert_eq!(e.code(), code, "{gql}: {e}");
-            assert!(!format!("{e} {e:?}").contains(MARK), "{gql}: {e:?}");
+            let text = format!("{e} {e:?}");
+            assert!(
+                !text.contains(MARK) && !text.contains("77123"),
+                "{gql}: {text}"
+            );
         }
-        let gql = "MATCH p = SHORTEST $p (a:P)-[:R]->{1,2}(b:P) RETURN p";
-        let e = rows_with(&owner, gql, param("p", Value::Int(-77_123)))
-            .await
-            .unwrap_err();
-        assert!(!format!("{e} {e:?}").contains("77123"), "{e:?}");
         db.close().await.unwrap();
     });
 }
@@ -1308,7 +1364,7 @@ fn a_statement_without_graph_access_asks_nothing() {
         auth.clear();
         let got = rows(&p, "FOR x IN [3, 1, 2] RETURN x ORDER BY x LIMIT 1").await;
         assert_eq!(got, [[Value::Int(1)]]);
-        let point = "CALL point(1.0, 2.0)";
+        let point = "CALL point(1, 2)";
         assert_eq!(code(&p, point, Parameters::new()).await, None);
         let asked: Vec<Request> = auth
             .requests()
