@@ -215,7 +215,8 @@ pub(crate) fn value_bytes(v: &Value) -> usize {
         Value::Record(r) => {
             16 + r
                 .iter()
-                .map(|(n, v)| n.len() + 16 + value_bytes(v))
+                // The name is a pointer in the field and a counted copy.
+                .map(|(n, v)| 32 + n.len() + value_bytes(v))
                 .sum::<usize>()
         }
         Value::Path(p) => 16 + 8 * p.len(),
@@ -780,30 +781,29 @@ impl Workspace {
     /// spill to fall back on, while [`Workspace::try_grow`] spills instead,
     /// which keeps the read set exact.
     ///
-    /// Before either, a refusal takes back what the statement's rows in
-    /// flight no longer use ([`Cx::trim`]): a row read back from a spill is
-    /// charged there while it is decoded and here once it is kept, and both
-    /// would count at once.
+    /// Before it, a refusal takes back what the statement's rows in flight no
+    /// longer use ([`Cx::trim`]): a row read back from a spill is charged
+    /// there while it is decoded and here once it is kept, and both would
+    /// count at once. Only [`Workspace::must_grow`] takes it: the next rows
+    /// need it again and cannot spill, so an operator that can must leave it
+    /// to them.
     fn reserve(
         &mut self,
         cx: &mut Cx<'_>,
         need: u64,
         merge_reads: bool,
     ) -> Result<(), StorageError> {
-        if cx.tx.check_memory(need).is_err() {
+        if merge_reads && cx.tx.check_memory(need).is_err() {
             cx.trim();
-            cx.tx.check_memory(need)?;
         }
-        let mut r = cx.tx.engine().core().pool.reserve(need);
-        if matches!(r, Err(StorageError::MemoryLimit { .. })) {
-            let trimmed = cx.trim();
-            if merge_reads {
-                r = cx.tx.reserve_merging_reads(need);
-            } else if trimmed {
-                r = cx.tx.engine().core().pool.reserve(need);
+        cx.tx.check_memory(need)?;
+        let r = match cx.tx.engine().core().pool.reserve(need) {
+            Err(StorageError::MemoryLimit { .. }) if merge_reads => {
+                cx.trim();
+                cx.tx.reserve_merging_reads(need)?
             }
-        }
-        let r = r?;
+            r => r?,
+        };
         let c = self
             .counted
             .get_or_insert_with(|| cx.tx.operator_bytes.clone());

@@ -252,6 +252,9 @@ const COSTLY: [&str; 5] = [
     "quantified steps",
 ];
 
+/// Those that nest the text.
+const NESTED: [&str; 2] = ["nested EXISTS", "nested expression"];
+
 /// rmp #382: a statement of any size returns its rows or a GQLSTATUS
 /// error; the operators recurse once per level of the plan. A thousand
 /// clauses are never too complex: they ran before plans had a limit.
@@ -274,6 +277,12 @@ fn a_plan_of_any_size_runs_or_is_refused() {
                                 ["42001", "51N72", "51N73"].contains(&err.code()),
                                 "{name} x{n}: {err}"
                             );
+                            // The parser limits the nesting of the text
+                            // (`parser::MAX_DEPTH`): 50 repetitions fit.
+                            if NESTED.contains(&name) && n > 50 {
+                                assert!(err.to_string().contains("nests too deeply"), "{err}");
+                                continue;
+                            }
                             let few = if COSTLY.contains(&name) { 64 } else { 1_000 };
                             assert!(
                                 n > few || (n > 64 && err.code() != "42001"),
@@ -444,8 +453,9 @@ fn a_deep_plan_ends_on_a_small_stack() {
                     assert!(copy == d);
                     let shown = format!("{d:?}");
                     assert_eq!(
-                        shown.matches("level: ").count(),
-                        shown.matches("name: ").count()
+                        shown.matches("Description { level: ").count(),
+                        // Quotes inside the details are escaped.
+                        shown.matches(", name: \"").count()
                     );
                     assert!(shown.contains(&format!("level: {}", MAX_PLAN_DEPTH / 2)));
                     drop(copy);
@@ -554,14 +564,15 @@ fn computed_values_stay_within_the_memory_limit() {
                     );
                 }
             }
-            for n in [1_000, 100_000, 1_000_000] {
+            // 24 bytes an element: 36 MB for the last.
+            for n in [1_000, 100_000, 1_000_000, 1_500_000] {
                 let r = bounded(
                     &e,
                     &format!("a list of {n} built per row"),
                     "FOR i IN $p LET l = $p || [i] RETURN CARDINALITY(l) AS x LIMIT 1",
                     &ints(n),
                 );
-                assert_eq!(r.is_ok(), n < 1_000_000, "{n}: {r:?}");
+                assert_eq!(r.is_ok(), n < 1_500_000, "{n}: {r:?}");
             }
             // Large values through the operators that hold, encode or copy rows.
             let big = doubled("'aaaaaaaa'", 17);
@@ -574,7 +585,7 @@ fn computed_values_stay_within_the_memory_limit() {
                 "FOR i IN $p RETURN v17 || 'a' AS x",
                 "FOR i IN $p FILTER CHAR_LENGTH(v17 || 'a') = 0 RETURN 1 AS x",
                 "FOR i IN $p RETURN UPPER(v17) AS x",
-                "FOR i IN $p RETURN [v17 || 'a', i] AS x ORDER BY i DESC",
+                "FOR i IN $p RETURN i, [v17 || 'a', i] AS x ORDER BY i DESC",
                 "FOR i IN $p INSERT (:W {s: v17 || 'a'})",
             ] {
                 let _ = bounded(&e, tail, &format!("{big} {tail}"), &ints(100));
@@ -761,6 +772,49 @@ fn an_apply_stopped_early_leaves_no_argument_row() {
     }
 }
 
+/// rmp #427: as above with a subquery of more rows than a batch holds. An
+/// `Apply` returns before its end only with a full batch, so a shorter one
+/// always ended and popped its row: each evaluation left one here.
+#[test]
+fn an_apply_stopped_with_a_full_batch_leaves_no_argument_row() {
+    let (_d, e) = chain(super::BATCH + 100);
+    let mut tx = e.begin(Isolation::Snapshot).unwrap();
+    const OUTER: i64 = 20;
+    let sub = "MATCH (b:Z) OPTIONAL MATCH (b)-[:K]->(c) RETURN 1 AS y";
+    for (text, optional) in [
+        (format!("FILTER EXISTS {{ {sub} }} RETURN a.i AS x"), false),
+        (
+            format!("FILTER EXISTS {{ {sub} LIMIT 1 }} RETURN a.i AS x"),
+            false,
+        ),
+        // The outer `Apply` pops its row after the inner one was stopped.
+        (
+            format!(
+                "OPTIONAL MATCH (a)-[:K]->(d) WHERE NOT EXISTS {{ {sub} }} \
+                 RETURN a.i AS x, d.i AS z"
+            ),
+            true,
+        ),
+    ] {
+        let text = format!("MATCH (a:Z) WHERE a.i < {OUTER} {text}");
+        let mut c = run(&text, &mut tx, &session(), &Params::new()).unwrap();
+        let mut got = Vec::new();
+        while let Some(b) = c.next_batch(&mut tx).unwrap() {
+            got.extend(b.rows().map(<[Value]>::to_vec));
+        }
+        got.sort_by(|a, b| crate::types::total_cmp(&a[0], &b[0]));
+        let want: Vec<Vec<Value>> = (0..OUTER)
+            .map(|i| {
+                let mut r = vec![Value::Int(i)];
+                r.extend(optional.then_some(Value::Null));
+                r
+            })
+            .collect();
+        assert_eq!(got, want, "{text}");
+        assert_eq!(c.st.args.len(), 0, "{text}: argument rows left");
+    }
+}
+
 /// rmp #427: the iterations found from one node of high degree count
 /// against the memory limit as they are found.
 #[test]
@@ -808,8 +862,10 @@ fn a_dropped_statement_holds_no_charge() {
     ] {
         let mut c = run(&text, &mut tx, &session(), &Params::new()).unwrap();
         let mut most = 0;
-        while c.next_batch(&mut tx).unwrap().is_some() {
+        while let Some(b) = c.next_batch(&mut tx).unwrap() {
+            // While the batch and its values are held.
             most = most.max(c.st.ledger.charged());
+            drop(b);
         }
         assert!(most > 0 || text.contains("COLLECT"), "{text}: no charge");
         // The operators, which hold the last batches, end with the cursor.
