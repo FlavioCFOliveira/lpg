@@ -1,0 +1,280 @@
+//! `ROLLBACK` in the text of a stopped transaction, which succeeds as
+//! `Transaction::rollback` does (rmp #434, FR-GQL-005).
+
+use super::background::{HookSink, hooked, released};
+use super::ends::*;
+use super::*;
+
+use std::pin::pin;
+
+use crate::obs::names::transactions;
+
+/// How a transaction is stopped: the word of its error message.
+const STOPS: [&str; 3] = ["timed out", "cancelled", "terminated"];
+
+/// Counts the rollbacks `sink` is told of from now on.
+fn rollbacks(sink: &HookSink) -> Arc<AtomicU64> {
+    let n = Arc::new(AtomicU64::new(0));
+    let seen = n.clone();
+    sink.set(move |name| {
+        if name == transactions::ROLLBACKS {
+            seen.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    n
+}
+
+/// A transaction of `s` with a write, stopped by `how` with no statement
+/// running.
+async fn stopped(f: &Fixture, s: &Session, how: &str) -> Transaction {
+    s.set_limits(Limits {
+        time: (how == "timed out").then_some(ms(100)),
+        ..Limits::default()
+    });
+    let t = s.begin(TransactionOptions::default()).await.unwrap();
+    s.set_limits(Limits::default());
+    let r = t.execute(UPDATE, Parameters::new()).await;
+    match how {
+        // On a loaded machine the limit may end the update itself.
+        "timed out" => {}
+        "cancelled" => {
+            r.unwrap();
+            assert!(t.cancel());
+        }
+        _ => {
+            r.unwrap();
+            let other = f.session().await;
+            assert!(other.terminate_transaction(t.id()).await.unwrap());
+        }
+    }
+    until("the transaction is stopped", || {
+        let all = f.db.inner.txs.transactions();
+        all.iter()
+            .any(|x| x.id == t.id() && x.status.reason().is_some())
+    })
+    .await;
+    t
+}
+
+/// After each kind of stop, `ROLLBACK`, alone or among comments, through the
+/// session or the handle, succeeds and ends the transaction once: its writes
+/// are gone, its lock is free, a second one fails with 2D000.
+#[test]
+fn a_rollback_of_a_stopped_transaction_succeeds() {
+    both(|| async {
+        let (f, sink) = hooked().await;
+        let (s, other) = (f.session().await, f.session().await);
+        let mut updates = 0;
+        for how in STOPS {
+            for (text, through) in [
+                ("ROLLBACK", false),
+                ("/* a */ rollback\n/* b */", false),
+                ("ROLLBACK", true),
+            ] {
+                let t = stopped(&f, &s, how).await;
+                let n = rollbacks(&sink);
+                let r = if through {
+                    t.execute(text, Parameters::new()).await
+                } else {
+                    s.execute(text, Parameters::new()).await
+                };
+                let mut st = r.unwrap_or_else(|e| panic!("{how}, {text:?}: {e}"));
+                assert!(st.columns().is_empty());
+                assert_eq!(st.next().await.unwrap(), None);
+                let summary = st.summary().expect("the statement has ended");
+                assert_eq!(summary.gqlstatus.code(), "00001");
+                assert_eq!(n.load(Ordering::SeqCst), 1, "{how}, {text:?}");
+                assert_eq!(f.listed().await, 0, "{how}, {text:?}");
+                assert_eq!(error(&s, "ROLLBACK").await.code(), "2D000");
+                assert_eq!(t.rollback().await.unwrap_err().code(), "2D000");
+                assert_eq!(n.load(Ordering::SeqCst), 1, "{how}, {text:?}");
+                within(ms(5000), "the other update", rows(&other, UPDATE)).await;
+                updates += 1;
+                assert_eq!(int(&s, READ).await, updates, "{how}, {text:?}");
+            }
+        }
+        // PROFILE of it, too.
+        stopped(&f, &s, "cancelled").await;
+        s.profile("ROLLBACK", Parameters::new()).await.unwrap();
+        assert_eq!(f.listed().await, 0);
+        f.db.close().await.unwrap();
+        assert_eq!(f.after_reopen(READ).await, updates);
+    });
+}
+
+/// Every other request on a stopped transaction still fails with 25N14 and
+/// the reason: `COMMIT`, which stores nothing, a statement with its
+/// `ROLLBACK`, and a `ROLLBACK` with a comment that lpg does not support.
+/// They end the transaction. `explain` of `ROLLBACK` plans it and does not.
+#[test]
+fn only_a_rollback_of_a_stopped_transaction_succeeds() {
+    both(|| async {
+        let f = Fixture::new().await;
+        let s = f.session().await;
+        let with_statement = format!("{READ} ROLLBACK");
+        for how in STOPS {
+            for text in ["COMMIT", with_statement.as_str(), "ROLLBACK // x"] {
+                stopped(&f, &s, how).await;
+                let e = error(&s, text).await;
+                assert_eq!(e.code(), "25N14", "{how}, {text}: {e}");
+                assert!(e.message().contains(how), "{text}: {e}");
+                assert_eq!(f.listed().await, 0, "{how}, {text}");
+                assert_eq!(error(&s, "ROLLBACK").await.code(), "2D000");
+                assert_eq!(int(&s, READ).await, 0, "{how}, {text}");
+            }
+            stopped(&f, &s, how).await;
+            s.explain("ROLLBACK", Parameters::new()).await.unwrap();
+            assert_eq!(f.listed().await, 1);
+            rows(&s, "ROLLBACK").await;
+            assert_eq!(f.listed().await, 0);
+        }
+        f.db.close().await.unwrap();
+    });
+}
+
+/// `ROLLBACK` of a transaction that a failed statement aborted, which
+/// nothing stopped, fails with 25N05 and ends it.
+#[test]
+fn a_rollback_after_a_failed_statement_is_refused_and_ends_it() {
+    both(|| async {
+        let f = Fixture::new().await;
+        let s = f.session().await;
+        rows(&s, &format!("START TRANSACTION {UPDATE}")).await;
+        assert_eq!(error(&s, "RETURN 1 / 0 AS x").await.code(), "22012");
+        assert_eq!(error(&s, "ROLLBACK").await.code(), "25N05");
+        assert_eq!(f.listed().await, 0);
+        assert_eq!(error(&s, "ROLLBACK").await.code(), "2D000");
+        assert_eq!(int(&s, READ).await, 0);
+        f.db.close().await.unwrap();
+    });
+}
+
+/// With no request thread to be had, `ROLLBACK` runs on the reserved thread,
+/// and succeeds whether its transaction was stopped before it, once it was
+/// made, or between its opening and its end.
+#[test]
+fn a_stop_never_fails_a_rollback_on_the_reserved_thread() {
+    both(|| async {
+        for when in ["before", "once made", "once opened"] {
+            let (f, sink) = hooked().await;
+            let mut idle = sessions(&f, 60).await;
+            let (s, first, second) = (f.session().await, f.session().await, f.session().await);
+            for x in [&s, &first, &second] {
+                rows(x, "START TRANSACTION").await;
+            }
+            let (_hs, holder) = f.holder().await;
+            let waiters = occupy(&f, &mut idle).await;
+            // Each rollback the reserved thread ends holds it.
+            let (g, hold) = gate();
+            sink.set(move |name| {
+                let here = std::thread::current();
+                if name == transactions::ROLLBACKS && here.name() == Some("lpg-request-end") {
+                    hold();
+                }
+            });
+            if when == "before" {
+                assert!(s.cancel());
+            }
+            let mut a = pin!(first.execute("ROLLBACK", Parameters::new()));
+            assert!(!poll_once(a.as_mut()));
+            // The reserved thread has opened it; the next poll has it end.
+            until("the first rollback reaches the thread", || {
+                assert!(!poll_once(a.as_mut()));
+                g.is_reached()
+            })
+            .await;
+            let mut r = pin!(s.execute("ROLLBACK", Parameters::new()));
+            assert!(!poll_once(r.as_mut()));
+            if when == "once made" {
+                assert!(s.cancel());
+            }
+            let mut b = pin!(second.execute("ROLLBACK", Parameters::new()));
+            assert!(!poll_once(b.as_mut()));
+            if when == "once opened" {
+                // `first` ends, `s` and `second` are opened; `second` then
+                // holds the thread, with the end of `s` behind it.
+                g.open();
+                until("the second rollback reaches the thread", || {
+                    assert!(!poll_once(b.as_mut()));
+                    g.is_reached()
+                })
+                .await;
+                assert!(!poll_once(r.as_mut()));
+                assert!(s.cancel());
+            }
+            for _ in 0..3 {
+                g.open();
+            }
+            within(ms(5000), when, r)
+                .await
+                .unwrap_or_else(|e| panic!("stopped {when}: {e}"));
+            a.await.unwrap();
+            b.await.unwrap();
+            sink.clear();
+            assert_eq!(error(&s, "ROLLBACK").await.code(), "2D000");
+            // It ends the waits for its lock.
+            holder.rollback().await.unwrap();
+            released(waiters).await;
+        }
+    });
+}
+
+/// A cancel that races with `ROLLBACK` never makes it fail, and the
+/// transaction is counted as one rollback.
+#[test]
+fn a_cancel_that_races_with_a_rollback_never_fails_it() {
+    both(|| async {
+        let (f, sink) = hooked().await;
+        let s = f.session().await;
+        for i in 0..200_u32 {
+            rows(&s, "START TRANSACTION").await;
+            let n = rollbacks(&sink);
+            let s2 = s.clone();
+            let cancel = std::thread::spawn(move || {
+                for _ in 0..i * 50 {
+                    std::hint::spin_loop();
+                }
+                s2.cancel()
+            });
+            rows(&s, "ROLLBACK").await;
+            cancel.join().unwrap();
+            assert_eq!(n.load(Ordering::SeqCst), 1, "round {i}");
+            assert_eq!(error(&s, "ROLLBACK").await.code(), "2D000");
+        }
+        f.db.close().await.unwrap();
+    });
+}
+
+/// While `close` waits, `ROLLBACK` of a stopped transaction succeeds and
+/// lets it go on. On a closed and on an unusable database it fails with
+/// 08N09, the database's own error.
+#[test]
+fn a_database_that_is_closed_or_unusable_keeps_its_own_error() {
+    both(|| async {
+        let f = Fixture::new().await;
+        let s = f.session().await;
+        stopped(&f, &s, "cancelled").await;
+        let db = f.db.clone();
+        let close = tokio::spawn(async move { db.close_with_timeout(WAIT_BOUND).await });
+        let mut refused = None;
+        while refused.is_none() {
+            refused = f.db.session(OWNER, None, None).await.map(drop).err();
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(refused.unwrap().code(), "08N09");
+        rows(&s, "ROLLBACK").await;
+        within(ms(5000), "close", close).await.unwrap().unwrap();
+        assert_eq!(error(&s, "ROLLBACK").await.code(), "08N09");
+        assert_eq!(f.after_reopen(READ).await, 0);
+
+        let f = Fixture::new().await;
+        let (s, closed) = (f.session().await, f.session().await);
+        stopped(&f, &s, "cancelled").await;
+        stopped(&f, &closed, "terminated").await;
+        f.db.inner.txs.break_down();
+        assert_eq!(error(&s, "ROLLBACK").await.code(), "08N09");
+        let _ = within(ms(5000), "close", f.db.close_with_timeout(ms(0))).await;
+        assert_eq!(error(&closed, "ROLLBACK").await.code(), "08N09");
+        assert_eq!(f.after_reopen(READ).await, 0);
+    });
+}

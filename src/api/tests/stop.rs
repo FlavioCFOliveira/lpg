@@ -1,6 +1,6 @@
 //! How requests end when they are stopped, abandoned or overtaken by
-//! `close`: rmp #388, #390, #391, #407 to #410, #413, #414, #419, #425 and
-//! #426 (FR-API-007 to FR-API-009, FR-DB-008, FR-OBS-003, FR-OBS-004,
+//! `close`: rmp #388, #390, #391, #407 to #410, #413, #414, #419, #425,
+//! #426 and #434 (FR-API-007 to FR-API-009, FR-DB-008, FR-OBS-003, FR-OBS-004,
 //! TS-02, TS-15).
 //!
 //! A bound of 10 or 100 ms holds for the crate, not for a loaded test
@@ -22,6 +22,7 @@ use crate::{
 
 mod background;
 mod ends;
+mod rollback;
 
 const UPDATE: &str = "MATCH (n:A) WHERE n.id = 1 SET n.v = n.v + 1";
 const READ: &str = "MATCH (n:A) WHERE n.id = 1 RETURN n.v AS v";

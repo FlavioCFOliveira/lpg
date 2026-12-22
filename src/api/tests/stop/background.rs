@@ -17,10 +17,10 @@ type Hook = Arc<dyn Fn(&'static str) + Send + Sync>;
 
 /// A sink whose counters call the hook with their name.
 #[derive(Default)]
-struct HookSink(Mutex<Option<Hook>>);
+pub(super) struct HookSink(Mutex<Option<Hook>>);
 
 impl HookSink {
-    fn set(&self, hook: impl Fn(&'static str) + Send + Sync + 'static) {
+    pub(super) fn set(&self, hook: impl Fn(&'static str) + Send + Sync + 'static) {
         *self.0.lock().unwrap() = Some(Arc::new(hook));
     }
 
@@ -38,7 +38,7 @@ impl HookSink {
         });
     }
 
-    fn clear(&self) {
+    pub(super) fn clear(&self) {
         *self.0.lock().unwrap() = None;
     }
 }
@@ -57,7 +57,7 @@ impl MetricsSink for HookSink {
     fn histogram(&self, _: &'static str, _: u64) {}
 }
 
-async fn hooked() -> (Fixture, Arc<HookSink>) {
+pub(super) async fn hooked() -> (Fixture, Arc<HookSink>) {
     let sink = Arc::new(HookSink::default());
     let f = Fixture::on(CAP, no_flush(), Some(sink.clone())).await;
     (f, sink)
@@ -69,7 +69,7 @@ async fn cleared(f: &Fixture) {
 }
 
 /// Ends the waits for the lock and lets threads be created again.
-async fn released(waiters: Vec<Waiter>) {
+pub(super) async fn released(waiters: Vec<Waiter>) {
     any_thread();
     for w in waiters {
         let _ = within(WAIT_BOUND, "a waiter", w).await.unwrap();
@@ -182,10 +182,7 @@ fn a_panic_in_the_time_thread_is_reported_and_closes_the_database() {
         })
         .await;
         assert_eq!(error(&s, READ).await.code(), "25N14");
-        // The request that ends it tells that it was stopped before.
-        let e = error(&s, "ROLLBACK").await;
-        assert_eq!(e.code(), "25N14", "{e}");
-        assert!(e.message().contains("timed out"), "{e}");
+        rows(&s, "ROLLBACK").await;
         assert_eq!(other.listed().await, 0);
         s.set_limits(Limits::default());
         assert_eq!(int(&s, READ).await, 0);

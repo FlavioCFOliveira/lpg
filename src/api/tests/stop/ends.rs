@@ -43,6 +43,11 @@ impl Gate {
         super::super::api::wait_for(&self.reached).await;
     }
 
+    /// Whether a thread has reached it since the last time it was asked.
+    pub(super) fn is_reached(&self) -> bool {
+        self.reached.try_recv().is_ok()
+    }
+
     pub(super) fn open(&self) {
         self.go.send(()).unwrap();
     }
