@@ -619,7 +619,7 @@ pub(crate) enum TemporalLiteralKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StringLiteral {
     /// The value. An escape that names no character is U+FFFD and is
-    /// listed in [`super::Program::invalid_escapes`].
+    /// listed in [`super::Program::invalid`].
     pub(crate) value: Box<str>,
     /// `@` (`NO_ESCAPE`): escapes are not resolved.
     pub(crate) no_escape: bool,

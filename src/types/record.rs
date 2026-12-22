@@ -568,7 +568,7 @@ impl Reader<'_> {
                 for _ in 0..srid.dims() {
                     c.push(f64::from_le_bytes(self.take(8)?.try_into().ok()?));
                 }
-                Value::Point(Box::new(Point::new(srid, &c)?))
+                Value::Point(Box::new(Point::stored(srid, &c)?))
             }
             _ => return None,
         })

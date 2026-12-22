@@ -39,6 +39,25 @@ pub(crate) enum Refused {
     /// A path that does not alternate nodes and edges from a node to a
     /// node: an even number of elements.
     Path,
+    /// A record with two fields of one name ([`enter`] only).
+    Field,
+}
+
+/// Whether a name occurs twice in `names`.
+pub(crate) fn repeats<'a>(names: impl ExactSizeIterator<Item = &'a str> + Clone) -> bool {
+    // Few names are compared in pairs, which allocates nothing.
+    if names.len() <= 8 {
+        let mut rest = names;
+        while let Some(n) = rest.next() {
+            if rest.clone().any(|m| m == n) {
+                return true;
+            }
+        }
+        return false;
+    }
+    let mut all: Vec<&str> = names.collect();
+    all.sort_unstable();
+    all.windows(2).any(|w| w[0] == w[1])
 }
 
 /// The bytes of `v`, every occurrence of a shared part counted, if it
@@ -52,7 +71,28 @@ pub(crate) enum Refused {
 ///
 /// The first limit it passes.
 pub(crate) fn measure(v: &Value, max: u64) -> Result<u64, Refused> {
-    fn walk(v: &Value, depth: usize, bytes: &mut u64, max: u64) -> Result<(), Refused> {
+    walk_all::<false>(v, max)
+}
+
+/// [`measure`] for a value that enters the engine, whose records must also
+/// have distinct field names: a record is a set of fields (ISO/IEC 39075,
+/// GV45), and an expression reads the first of two of one name, so the
+/// other value would be lost without notice (rmp #437; TS-21).
+///
+/// # Errors
+///
+/// As [`measure`]; [`Refused::Field`].
+pub(crate) fn enter(v: &Value, max: u64) -> Result<u64, Refused> {
+    walk_all::<true>(v, max)
+}
+
+fn walk_all<const FIELDS: bool>(v: &Value, max: u64) -> Result<u64, Refused> {
+    fn walk<const FIELDS: bool>(
+        v: &Value,
+        depth: usize,
+        bytes: &mut u64,
+        max: u64,
+    ) -> Result<(), Refused> {
         *bytes += 24
             + match v {
                 Value::String(s) => 16 + s.len() as u64,
@@ -75,16 +115,23 @@ pub(crate) fn measure(v: &Value, max: u64) -> Result<u64, Refused> {
             return Err(Refused::Depth);
         }
         match v {
-            Value::List(l) => l.iter().try_for_each(|x| walk(x, depth + 1, bytes, max)),
-            Value::Record(r) => r.iter().try_for_each(|(n, x)| {
-                *bytes += 16 + n.len() as u64;
-                walk(x, depth + 1, bytes, max)
-            }),
+            Value::List(l) => l
+                .iter()
+                .try_for_each(|x| walk::<FIELDS>(x, depth + 1, bytes, max)),
+            Value::Record(r) => {
+                if FIELDS && repeats(r.iter().map(|(n, _)| &**n)) {
+                    return Err(Refused::Field);
+                }
+                r.iter().try_for_each(|(n, x)| {
+                    *bytes += 16 + n.len() as u64;
+                    walk::<FIELDS>(x, depth + 1, bytes, max)
+                })
+            }
             _ => Ok(()),
         }
     }
     let mut bytes = 0;
-    walk(v, 0, &mut bytes, max)?;
+    walk::<FIELDS>(v, 0, &mut bytes, max)?;
     Ok(bytes)
 }
 

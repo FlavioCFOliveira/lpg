@@ -714,7 +714,9 @@ mod index {
             };
             let point = |rng: &mut ChaCha8Rng, s: Srid| {
                 let c: Vec<f64> = (0..s.dims()).map(|i| coord(rng, s, i)).collect();
-                Point::new(s, &c).unwrap()
+                // A database may hold points past the extents, stored before
+                // rmp #439.
+                Point::stored(s, &c).unwrap()
             };
             let mut tx = e.begin(Isolation::Serializable).unwrap();
             let g = graph(&mut tx);

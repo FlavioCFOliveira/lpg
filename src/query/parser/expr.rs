@@ -305,7 +305,7 @@ impl Parser<'_> {
                     return Ok(Expr::Predicate(p));
                 }
                 let graph = matches!(self.peek(), T::Keyword(K::Graph | K::Property));
-                let (before, escapes) = (self.pos, self.invalid_escapes.len());
+                let (before, invalid) = (self.pos, self.invalid.len());
                 let alternative = self.try_parse(|p| {
                     if graph {
                         p.eat_kw(K::Property);
@@ -329,7 +329,7 @@ impl Parser<'_> {
                         self.pos = after;
                         return Ok(e);
                     }
-                    self.invalid_escapes.truncate(escapes);
+                    self.invalid.truncate(invalid);
                 }
                 self.primary_or_predicate()
             }
@@ -661,6 +661,7 @@ impl Parser<'_> {
         };
         if let Some(kind) = numeric {
             let t = self.bump();
+            self.check_integer(t);
             let text = t.text(self.text);
             let text = match kind {
                 NumericLiteralKind::Integer(r) if r != 10 => &text[2..],

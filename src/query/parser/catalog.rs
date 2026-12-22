@@ -309,7 +309,7 @@ impl Parser<'_> {
     fn name_from(&mut self, i: usize) -> Spanned<Ident> {
         let t = self.token_at(i);
         let name = match t.kind {
-            T::DoubleQuoted | T::AccentQuoted => self.unquote(t),
+            T::DoubleQuoted | T::AccentQuoted => self.unquote_name(t),
             _ => t.text(self.text).to_owned(),
         };
         Spanned(name.into(), t.span)

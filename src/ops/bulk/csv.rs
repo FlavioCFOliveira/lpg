@@ -509,7 +509,9 @@ fn split_array(text: &str, delim: char) -> Vec<String> {
 /// A point of a Neo4j map `{k: v, …}` with the keys `x`, `y`, `z`,
 /// `longitude`, `latitude`, `height`, `srid` and `crs`, the header's
 /// options merged in, the value's winning (Neo4j's `PointValue`, GPL,
-/// studied only: TS-26 point column).
+/// studied only: TS-26 point column). `None` for a value that holds
+/// anything else: a key twice, an unknown key, a part that is not `k: v`, or
+/// Cartesian and geographic names together (rmp #439).
 fn neo4j_point(text: &str, header: &[(String, String)]) -> Option<Point> {
     let body = text.trim().strip_prefix('{')?.strip_suffix('}')?;
     let mut m: BTreeMap<String, String> = header
@@ -521,11 +523,22 @@ fn neo4j_point(text: &str, header: &[(String, String)]) -> Option<Point> {
             )
         })
         .collect();
-    for (k, v) in options(body) {
-        m.insert(
-            k.to_ascii_lowercase(),
-            v.trim_matches(['\'', '"']).to_owned(),
+    let mut given: Vec<String> = Vec::new();
+    for part in body.split(',') {
+        let (k, v) = part.split_once(':')?;
+        let (k, v) = (
+            k.trim().to_ascii_lowercase(),
+            v.trim().trim_matches(['\'', '"']),
         );
+        let known = matches!(
+            k.as_str(),
+            "x" | "y" | "z" | "longitude" | "latitude" | "height" | "srid" | "crs"
+        );
+        if !known || v.is_empty() || given.contains(&k) {
+            return None;
+        }
+        m.insert(k.clone(), v.to_owned());
+        given.push(k);
     }
     let num = |k: &str| -> Option<Option<f64>> {
         match m.get(k) {
@@ -539,8 +552,16 @@ fn neo4j_point(text: &str, header: &[(String, String)]) -> Option<Point> {
         }
     };
     let geo = m.contains_key("longitude") || m.contains_key("latitude");
-    let x = num("x")?.or(num("longitude")?)?;
-    let y = num("y")?.or(num("latitude")?)?;
+    if geo && (m.contains_key("x") || m.contains_key("y"))
+        || m.contains_key("z") && m.contains_key("height")
+    {
+        return None;
+    }
+    let (x, y) = if geo {
+        (num("longitude")??, num("latitude")??)
+    } else {
+        (num("x")??, num("y")??)
+    };
     let z = num("z")?.or(num("height")?);
     let srid = match (m.get("srid"), m.get("crs")) {
         (Some(_), Some(_)) => return None,

@@ -14,7 +14,7 @@ use crate::query::features::{gate, unsupported};
 use crate::query::functions::Func;
 use crate::query::span::Spanned;
 use crate::sync::Arc;
-use crate::types::{Value, ZonedDateTime, ZonedTime, temporal};
+use crate::types::{Value, temporal};
 
 /// Where an expression is bound: whether aggregates may appear, and the
 /// aggregates found so far.
@@ -95,7 +95,7 @@ impl Binder<'_> {
     /// opengql/tck expects (`Boolean1.feature`, `Boolean2.feature`,
     /// `Boolean4.feature`: 42000), not the data exception 22G03 that the
     /// same operands raise at run time.
-    fn boolean(&self, e: &Expr, op: &str) -> Result<(), Error> {
+    pub(super) fn boolean(&self, e: &Expr, op: &str) -> Result<(), Error> {
         let what = match e {
             Expr::Lit(Value::Bool(_) | Value::Null) => return Ok(()),
             Expr::Lit(v) => crate::query::expr::type_name(v).to_string(),
@@ -347,7 +347,9 @@ impl Binder<'_> {
                     }
                     Ok(())
                 }
-                ast::Exists::Nested(p) => self.at(p.1, |b| b.bind_nested(&p.0)),
+                ast::Exists::Nested(p) => {
+                    self.at(p.1, |b| b.bind_query_body(&p.0, "an EXISTS predicate"))
+                }
             }
         })();
         let sub = std::mem::replace(&mut self.parts, parts);
@@ -371,19 +373,11 @@ impl Binder<'_> {
         let scope = self.scope.clone();
         let parts = std::mem::take(&mut self.parts);
         let columns = std::mem::take(&mut self.columns);
-        let writes = std::mem::replace(&mut self.writes, false);
-        let r = self.bind_nested(p);
-        let wrote = self.writes;
+        let r = self.bind_query_body(p, "a value query expression");
         let result = std::mem::replace(&mut self.columns, columns);
         let sub = std::mem::replace(&mut self.parts, parts);
-        self.writes = writes;
         self.scope = scope;
         r?;
-        if wrote {
-            return Err(rule(
-                "a value query expression may not modify data: its nested query is a query",
-            ));
-        }
         let column = match result.as_slice() {
             [(_, s)] => *s,
             _ => {
@@ -650,7 +644,7 @@ impl Binder<'_> {
             L::Duration(value) => {
                 gate("GV41")?;
                 let s = &value.0.value;
-                crate::query::functions::parse_duration(s).ok_or_else(|| {
+                temporal::parse_duration(s).ok_or_else(|| {
                     Error::new(codes::C22G0H, format!("invalid duration format: '{s}'"))
                 })?
             }
@@ -756,45 +750,19 @@ fn numeric(n: &ast::NumericLiteral) -> Result<Value, Error> {
 /// The value of a temporal literal (GV39, GV40); 22007 for a string that
 /// is not one.
 fn temporal_literal(kind: ast::TemporalLiteralKind, s: &str) -> Result<Value, Error> {
-    use jiff::civil::{Date, DateTime, Time};
-    let zt = Value::ZonedTime(ZonedTime {
-        time: Time::midnight(),
-        offset: 0,
-    });
-    let lt = Value::LocalTime(Time::midnight());
-    let zdt = Value::ZonedDateTime(Box::new(ZonedDateTime::with_offset(
-        jiff::Timestamp::UNIX_EPOCH,
-        jiff::tz::Offset::UTC,
-    )));
-    let ldt = Value::LocalDateTime(DateTime::constant(2000, 1, 1, 0, 0, 0, 0));
     let v = match kind {
         ast::TemporalLiteralKind::Date => {
-            gate("GV39")?;
-            temporal::parse(&Value::Date(Date::constant(2000, 1, 1)), s)
+            temporal::parse(&Value::Date(jiff::civil::Date::constant(2000, 1, 1)), s)
         }
-        ast::TemporalLiteralKind::Time => match temporal::parse(&zt, s) {
-            Some(v) => {
-                gate("GV40")?;
-                Some(v)
-            }
-            None => {
-                gate("GV39")?;
-                temporal::parse(&lt, s)
-            }
-        },
+        ast::TemporalLiteralKind::Time => temporal::parse_time(s),
         ast::TemporalLiteralKind::Datetime | ast::TemporalLiteralKind::Timestamp => {
-            match temporal::parse(&zdt, s) {
-                Some(v) => {
-                    gate("GV40")?;
-                    Some(v)
-                }
-                None => {
-                    gate("GV39")?;
-                    temporal::parse(&ldt, s)
-                }
-            }
+            temporal::parse_datetime(s)
         }
     };
+    gate(match v {
+        Some(Value::ZonedTime(_) | Value::ZonedDateTime(_)) => "GV40",
+        _ => "GV39",
+    })?;
     v.ok_or_else(|| {
         Error::new(
             codes::C22007,

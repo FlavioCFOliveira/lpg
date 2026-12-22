@@ -250,6 +250,22 @@ pub(crate) fn name_key(parent: u64, name: &str) -> Vec<u8> {
     k
 }
 
+/// Whether a statement or a new token may use `name`: it is not empty and
+/// holds no U+0000, as in Neo4j (42I11; rmp #445).
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains('\0')
+}
+
+/// Refuses U+0000 in the name of a new catalog object: no statement can
+/// write such a name (rmp #445). `create_object` does not, so that a test
+/// can make the names that an older version accepted.
+fn no_nul(name: &str) -> Result<()> {
+    if name.contains('\0') {
+        return Err(Error::InvalidArgument("a catalog name holds U+0000"));
+    }
+    Ok(())
+}
+
 /// The length of `name` as [`MAX_NAME`] counts it: its bytes, each 0x00
 /// counted twice, as the escape writes it.
 pub(crate) fn name_len(name: &str) -> usize {
@@ -1274,9 +1290,21 @@ impl Engine {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] for a name longer than 1 014 bytes;
-    /// errors of [`Engine::commit`].
+    /// [`Error::InvalidArgument`] for a name longer than 1 014 bytes, or
+    /// for a new one that is not [`valid_name`]; errors of
+    /// [`Engine::commit`].
     pub(crate) fn token(&self, kind: TokenKind, name: &str) -> Result<u64> {
+        if !valid_name(name) {
+            // A database written before rmp #445 may hold such a token.
+            return self.token_id(kind, name).ok_or(Error::InvalidArgument(
+                "a label, edge type or property name that is empty or holds U+0000",
+            ));
+        }
+        self.create_token(kind, name)
+    }
+
+    /// [`Engine::token`] without the check of the name.
+    pub(crate) fn create_token(&self, kind: TokenKind, name: &str) -> Result<u64> {
         if name.len() > MAX_TOKEN_NAME {
             return Err(Error::InvalidArgument(
                 "a token name longer than 1 014 bytes",
@@ -1313,7 +1341,7 @@ impl Engine {
     /// Creates the tokens of `names` that do not exist, in the order given,
     /// at most [`TOKEN_BATCH`] names and [`TOKEN_BATCH_BYTES`] bytes of
     /// names per inner commit instead of one commit per name (TS-17 Tokens;
-    /// rmp #400). A name too long for a token is left out:
+    /// rmp #400). A name that no new token can have is left out:
     /// [`Engine::token`] refuses it.
     ///
     /// # Errors
@@ -1337,7 +1365,7 @@ impl Engine {
             let (now, later) = rest.split_at(n);
             rest = later;
             let mut now = now.to_vec();
-            now.retain(|(_, name)| name.len() <= MAX_TOKEN_NAME);
+            now.retain(|(_, name)| name.len() <= MAX_TOKEN_NAME && valid_name(name));
             // The tokens' charge, reserved before they are created (TS-08
             // Caches).
             let mut grant = None;
@@ -1597,11 +1625,12 @@ impl Transaction {
     ///
     /// [`Error::CatalogObjectExists`]; [`Error::NotFound`] for a missing
     /// parent; [`Error::InvalidArgument`] for a parent of the wrong kind,
-    /// an empty name or one over [`MAX_NAME`] bytes, or an owner as
+    /// an empty name, one with U+0000 or over [`MAX_NAME`] bytes, or an owner as
     /// [`bootstrap`] refuses; [`Error::Serialization`] when a concurrent
     /// transaction committed the name, or dropped the parent, after the
     /// snapshot; the errors of [`Transaction::put`].
     pub(crate) fn create_directory(&mut self, parent: u64, name: &str, owner: &str) -> Result<u64> {
+        no_nul(name)?;
         self.create_object(parent, name, Kind::Directory, owner, |_| {
             Ok(Definition::None)
         })
@@ -1614,6 +1643,7 @@ impl Transaction {
     ///
     /// As [`Transaction::create_directory`].
     pub(crate) fn create_schema(&mut self, parent: u64, name: &str, owner: &str) -> Result<u64> {
+        no_nul(name)?;
         self.create_object(parent, name, Kind::Schema, owner, |_| Ok(Definition::None))
     }
 
@@ -1631,6 +1661,7 @@ impl Transaction {
         owner: &str,
         definition: &[u8],
     ) -> Result<u64> {
+        no_nul(name)?;
         self.create_object(schema, name, Kind::GraphType, owner, |_| {
             Ok(Definition::GraphType(definition.to_vec()))
         })
@@ -1655,6 +1686,7 @@ impl Transaction {
         owner: &str,
         graph_type: Option<u64>,
     ) -> Result<u64> {
+        no_nul(name)?;
         self.create_object(schema, name, Kind::Graph, owner, |tx| {
             if let Some(gt) = graph_type {
                 tx.lock_graph_type(gt)?;

@@ -1594,7 +1594,7 @@ fn free_slots(q: &Query, i: usize, depth: usize) -> Option<Vec<Slot>> {
             e.walk(&mut |x| match x {
                 Expr::Slot(s) => self.slots.push((*s, late)),
                 Expr::Exists(j) | Expr::ValueQuery(j, _) => self.subs.push((*j, late)),
-                Expr::Call(f, _) if !super::functions::row(*f).deterministic => {
+                Expr::Call(f, args) if !super::functions::deterministic(*f, args) => {
                     self.pure = false;
                 }
                 _ => {}

@@ -106,12 +106,19 @@ pub(crate) fn bind(
     for code in super::lexer::comment_features(text) {
         gate(code)?;
     }
-    if let Some(span) = p.invalid_escapes.first() {
-        return Err(Error::new(
-            codes::C42001,
-            "invalid syntax: an escape that names no Unicode scalar value",
-        )
-        .at(Position::of(text, span.start.offset as usize)));
+    if let Some((invalid, span)) = p.invalid.first() {
+        let e = match invalid {
+            ast::Invalid::Escape => Error::new(
+                codes::C42001,
+                "invalid syntax: an escape that names no Unicode scalar value",
+            ),
+            ast::Invalid::Name => statements::rule("a name that is empty or holds U+0000"),
+            ast::Invalid::LeadingZero => Error::new(
+                codes::C42001,
+                "invalid syntax: an integer literal with a leading zero",
+            ),
+        };
+        return Err(e.at(Position::of(text, span.start.offset as usize)));
     }
     let mut b = Binder::new(text, tx, session);
     let mut out = Program {

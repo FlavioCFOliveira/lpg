@@ -48,7 +48,7 @@ mod query;
 mod tests;
 mod types;
 
-use super::ast::{Ident, Program};
+use super::ast::{Ident, Invalid, Program};
 use super::lexer::{Keyword, Token, TokenKind, tokenize};
 use super::span::{Location, Span, Spanned};
 use crate::error::{Error, Position};
@@ -229,7 +229,7 @@ pub(super) struct Parser<'a> {
     /// Set when the nesting limit is reached: every alternative fails
     /// from then on.
     too_deep: Option<usize>,
-    invalid_escapes: Vec<Span>,
+    invalid: Vec<(Invalid, Span)>,
     /// The retried decisions taken.
     decisions: Vec<Decision>,
     /// Decisions to force: token, site, alternative.
@@ -247,7 +247,7 @@ impl<'a> Parser<'a> {
             depth: RecursionCounter::new(MAX_DEPTH),
             stack_base,
             too_deep: None,
-            invalid_escapes: Vec::new(),
+            invalid: Vec::new(),
             decisions: Vec::new(),
             forced: Vec::new(),
         }
@@ -428,13 +428,13 @@ impl<'a> Parser<'a> {
     /// The nesting limit is not backtracked over.
     fn try_parse<T>(&mut self, f: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<Option<T>> {
         let saved = self.pos;
-        let escapes = self.invalid_escapes.len();
+        let invalid = self.invalid.len();
         match f(self) {
             Ok(v) => Ok(Some(v)),
             Err(Fail) if self.too_deep.is_some() => Err(Fail),
             Err(Fail) => {
                 self.pos = saved;
-                self.invalid_escapes.truncate(escapes);
+                self.invalid.truncate(invalid);
                 Ok(None)
             }
         }
@@ -501,7 +501,7 @@ impl<'a> Parser<'a> {
         match self.peek() {
             TokenKind::DoubleQuoted | TokenKind::AccentQuoted => {
                 let t = self.bump();
-                Ok(Spanned(self.unquote(t).into(), t.span))
+                Ok(Spanned(self.unquote_name(t).into(), t.span))
             }
             k if Self::is_regular_identifier(k) => self.regular_identifier(),
             _ => {
@@ -522,11 +522,31 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The name in the delimited identifier `t`. An empty name, or one with
+    /// U+0000, is recorded in `invalid`: `GQL.g4` accepts it, and no name
+    /// may be one (rmp #445).
+    fn unquote_name(&mut self, t: Token) -> String {
+        let name = self.unquote(t);
+        if !crate::catalog::valid_name(&name) {
+            self.invalid.push((Invalid::Name, t.span));
+        }
+        name
+    }
+
+    /// Records the decimal integer `t` in `invalid` if it has a leading
+    /// zero: `GQL.g4` accepts it, and lpg does not (rmp #449).
+    fn check_integer(&mut self, t: Token) {
+        let text = t.text(self.text);
+        if t.kind == TokenKind::Integer && text.len() > 1 && text.starts_with('0') {
+            self.invalid.push((Invalid::LeadingZero, t.span));
+        }
+    }
+
     /// The value of a quoted token: the text inside the quotes, with
     /// doubled quotes made single and, unless the token starts with `@`
     /// (`NO_ESCAPE`), the escapes of `GQL.g4:3393-3421` resolved. An
     /// escape that names no Unicode scalar value becomes U+FFFD and is
-    /// recorded in `invalid_escapes`.
+    /// recorded in `invalid`.
     fn unquote(&mut self, t: Token) -> String {
         let raw = t.text(self.text);
         let (no_escape, raw) = match raw.strip_prefix('@') {
@@ -576,7 +596,7 @@ impl<'a> Parser<'a> {
             }
         }
         if invalid {
-            self.invalid_escapes.push(t.span);
+            self.invalid.push((Invalid::Escape, t.span));
         }
         out
     }

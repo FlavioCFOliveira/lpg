@@ -794,6 +794,33 @@ mod catalog {
         assert_intact(&e);
     }
 
+    /// Creates a schema as before rmp #445, which refused U+0000 in names.
+    fn old_schema(tx: &mut Transaction, name: &str) -> Result<u64> {
+        tx.create_object(ROOT, name, Kind::Schema, OWNER, |_| Ok(Definition::None))
+    }
+
+    /// rmp #445: no catalog object gets a name with U+0000; one that an old
+    /// database holds is still read and dropped, as the next test shows.
+    #[test]
+    fn a_catalog_name_with_a_zero_byte_is_refused() {
+        let (_d, e) = db();
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        for name in ["a\0b", "\0", ""] {
+            for r in [
+                tx.create_directory(ROOT, name, OWNER),
+                tx.create_schema(ROOT, name, OWNER),
+                tx.create_graph_type(DEFAULT_SCHEMA_ID, name, OWNER, b""),
+                tx.create_graph(DEFAULT_SCHEMA_ID, name, OWNER, None),
+            ] {
+                assert!(
+                    matches!(r, Err(Error::InvalidArgument(_))),
+                    "{name:?}: {r:?}"
+                );
+            }
+        }
+        tx.abort();
+    }
+
     /// rmp #75: name keys are prefix-free (escaped names, format version
     /// 2): names that are prefixes of each other, "ab" and "abc", and
     /// names holding 0x00 bytes list, resolve and drop correctly, in one
@@ -806,7 +833,7 @@ mod catalog {
         let mut tx = e.begin(Isolation::Serializable).unwrap();
         let ids: Vec<u64> = names
             .iter()
-            .map(|n| tx.create_schema(ROOT, n, OWNER).unwrap())
+            .map(|n| old_schema(&mut tx, n).unwrap())
             .collect();
         let g = tx.create_graph(ids[1], "abc", OWNER, None).unwrap();
         tx.commit().unwrap();
@@ -855,10 +882,10 @@ mod catalog {
         let (_d, e) = db();
         let mut tx = e.begin(Isolation::Serializable).unwrap();
         let fits = format!("{}{}", "\0".repeat(5), "n".repeat(MAX_NAME - 10));
-        assert!(tx.create_schema(ROOT, &fits, OWNER).is_ok());
+        assert!(old_schema(&mut tx, &fits).is_ok());
         let over = format!("{}{}", "\0".repeat(5), "n".repeat(MAX_NAME - 9));
         assert!(matches!(
-            tx.create_schema(ROOT, &over, OWNER),
+            old_schema(&mut tx, &over),
             Err(Error::InvalidArgument(_))
         ));
         tx.commit().unwrap();
