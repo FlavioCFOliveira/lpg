@@ -10,6 +10,7 @@ mod bulk;
 mod limits;
 mod obs;
 mod procs;
+mod stop;
 
 use std::future::Future;
 use std::path::Path;

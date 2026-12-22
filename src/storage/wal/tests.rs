@@ -801,3 +801,55 @@ fn loom_waits_under_the_commit_latch_never_deadlock_and_keep_group_order() {
         writer.join().unwrap();
     });
 }
+
+/// `loom` model of a commit that races the stop of the writer (rmp #413),
+/// over the real [`Progress`]: the committer joins a group and waits for
+/// it while the writer is stopped. In every interleaving the wait ends:
+/// with success only if the writer made the group durable, else with
+/// [`Error::WriterStopped`].
+#[cfg(loom)]
+#[test]
+fn loom_no_commit_waits_for_a_stopped_writer() {
+    use crate::sync::{Arc, Mutex};
+    loom::model(|| {
+        let progress = Arc::new(Progress::new(
+            Arc::new(AtomicU64::new(0)),
+            Counters::default(),
+        ));
+        // The commit latch over the open group: its number and members.
+        let latch = Arc::new(Mutex::new((1u64, 0u64)));
+        let writer = {
+            let (p, latch) = (Arc::clone(&progress), Arc::clone(&latch));
+            loom::thread::spawn(move || {
+                let mut written = 0;
+                while p.wait_for_group(Duration::ZERO) != Work::Stop {
+                    let mut l = latch.lock().unwrap();
+                    let (seq, commits) = *l;
+                    *l = (seq + 1, 0);
+                    drop(l);
+                    p.group_durable(seq, seq * FRAME_BYTES, Counters::default(), commits);
+                    written = seq;
+                }
+                written
+            })
+        };
+        let committer = {
+            let (p, latch) = (Arc::clone(&progress), Arc::clone(&latch));
+            loom::thread::spawn(move || {
+                let mut l = latch.lock().unwrap();
+                l.1 += 1;
+                let seq = l.0;
+                p.note_join(seq);
+                drop(l);
+                match p.wait_durable(seq) {
+                    Ok(()) => true,
+                    Err(Error::WriterStopped) => false,
+                    Err(e) => panic!("{e}"),
+                }
+            })
+        };
+        progress.stop();
+        let durable = committer.join().unwrap();
+        assert_eq!(writer.join().unwrap() == 1, durable);
+    });
+}

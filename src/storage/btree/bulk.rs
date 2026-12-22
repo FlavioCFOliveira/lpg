@@ -531,6 +531,7 @@ fn build_pages(
         None => None,
     };
     while let Some(e) = next.take() {
+        b.lease.engine.check_stopped()?;
         // One entry of lookahead: the high key this leaf gets if `e` is its
         // last entry is the separator of `e` and the entry after it.
         next = match source.next_entry()? {

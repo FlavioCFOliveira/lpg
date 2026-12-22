@@ -693,6 +693,8 @@ struct Flow {
     failed: Option<(io::ErrorKind, String)>,
     /// Set by [`Wal::stop`].
     stop: bool,
+    /// Set when the writer ends: a group not durable by then never is.
+    ended: bool,
     /// Incremented by every undone commit (TS-16 step 6).
     undo_epoch: u64,
 }
@@ -793,6 +795,11 @@ impl Progress {
                 break;
             }
             if f.stop {
+                // Under the latch that found no group left: a commit that
+                // joins after this point waits for no one.
+                f.ended = true;
+                drop(f);
+                self.durable_cv.notify_all();
                 return Work::Stop;
             }
             f = self
@@ -905,7 +912,10 @@ impl Progress {
     ///
     /// # Errors
     ///
-    /// The writer's failure, as [`Error::Io`] (the unusable latch is set).
+    /// The writer's failure, as [`Error::Io`] (the unusable latch is set);
+    /// [`Error::WriterStopped`] once the writer has ended without group
+    /// `seq` (the database is closing), so no call waits for a writer that
+    /// no longer runs (rmp #413).
     pub(crate) fn wait_durable(&self, seq: u64) -> Result<()> {
         let mut f = self.flow();
         if f.joined < seq {
@@ -918,6 +928,9 @@ impl Progress {
             }
             if let Some((kind, msg)) = &f.failed {
                 return Err(Error::Io(io::Error::new(*kind, msg.clone())));
+            }
+            if f.ended {
+                return Err(Error::WriterStopped);
             }
             f = self
                 .durable_cv
@@ -955,6 +968,9 @@ impl Progress {
                 return Err(Error::Io(io::Error::new(*kind, msg.clone())));
             }
             health.check()?;
+            if f.ended {
+                return Err(Error::WriterStopped);
+            }
             // The writer flushes whatever has joined; a commit still in its
             // apply step joins or is undone, and both wake this wait.
             f = self
@@ -1683,7 +1699,7 @@ impl Wal {
     ///
     /// # Errors
     ///
-    /// The writer's failure, as [`Error::Io`] (the unusable latch is set).
+    /// As [`Progress::wait_durable`].
     pub(crate) fn wait_durable(&self, seq: u64) -> Result<()> {
         self.progress.wait_durable(seq)
     }

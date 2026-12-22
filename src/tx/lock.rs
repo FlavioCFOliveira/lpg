@@ -28,6 +28,17 @@
 //!   start point (R-PG `src/backend/storage/lmgr/deadlock.c:444-530`); it
 //!   runs after `deadlock_timeout` and may pick another victim, which TS-15
 //!   rejects.
+//! - **Stops.** A waiting request also ends when its transaction is
+//!   cancelled, terminated or timed out: the stop sets the status, then
+//!   wakes the waiters under the table's mutex ([`LockTable::wake`]), and a
+//!   waiter checks its status under that mutex before each wait, so no stop
+//!   is lost. The stopped request leaves the queue, which may grant the
+//!   requests behind it, as PostgreSQL's `LockErrorCleanup` removes a
+//!   cancelled waiter with `RemoveFromWaitQueue`, which wakes the waiters
+//!   behind it (R-PG @ `71e406c` `src/backend/storage/lmgr/proc.c:821-860`,
+//!   `lock.c:2077`, `1824`).
+//!   A request granted before it sees the stop keeps its lock, which the
+//!   transaction's abort releases.
 //! - **Waking.** A transaction that ends releases every lock it holds and
 //!   grants, resource by resource, the waiting requests the queue rule now
 //!   allows; the waiters wake on one condition variable.
@@ -39,6 +50,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::storage::error::{Error, Result};
 use crate::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use crate::tx::status::Reason;
 
 /// A transaction identifier.
 pub(crate) type TxId = u64;
@@ -266,6 +278,32 @@ impl Table {
         false
     }
 
+    /// Removes the waiting request of `tx` on `res` from the queue and
+    /// grants the requests this allows; an `upgrade` keeps its S lock.
+    /// Returns whether any was granted.
+    fn leave(&mut self, tx: TxId, res: &Resource, upgrade: bool) -> bool {
+        self.waits_on.remove(&tx);
+        if let Some(e) = self.entries.get_mut(res) {
+            e.waiting.retain(|w| w.tx != tx);
+        }
+        if !upgrade && let Some(owned) = self.owned.get_mut(&tx) {
+            // Its last request: a transaction makes one at a time.
+            owned.pop();
+            if owned.is_empty() {
+                self.owned.remove(&tx);
+            }
+        }
+        let woke = self.grant_waiters(res);
+        if self
+            .entries
+            .get(res)
+            .is_some_and(|e| e.granted.is_empty() && e.waiting.is_empty())
+        {
+            self.entries.remove(res);
+        }
+        woke
+    }
+
     /// Grants, in queue order, every waiting request on `res` that the
     /// queue rule allows. Returns whether any was granted.
     fn grant_waiters(&mut self, res: &Resource) -> bool {
@@ -321,15 +359,34 @@ impl LockTable {
         self.table.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// [`LockTable::lock_unless`] for a transaction nothing stops.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Deadlock`].
+    #[cfg(test)]
+    pub(crate) fn lock(&self, tx: TxId, res: &Resource, mode: Mode) -> Result<Granted> {
+        self.lock_unless(tx, res, mode, || None)
+    }
+
     /// Locks `res` in `mode` for `tx`, waiting while the queue rule
-    /// requires (TS-15).
+    /// requires (TS-15) and `stopped` returns `None`. Whoever makes
+    /// `stopped` return a reason then calls [`LockTable::wake`].
     ///
     /// # Errors
     ///
     /// [`Error::Deadlock`] if waiting would close a cycle of waiting
     /// transactions; the request is then not queued and `tx` keeps the
     /// locks it holds, which the caller releases when it aborts.
-    pub(crate) fn lock(&self, tx: TxId, res: &Resource, mode: Mode) -> Result<Granted> {
+    /// [`Error::Stopped`] if `stopped` returns a reason before the request
+    /// is granted; the request has then left the queue.
+    pub(crate) fn lock_unless(
+        &self,
+        tx: TxId,
+        res: &Resource,
+        mode: Mode,
+        stopped: impl Fn() -> Option<Reason>,
+    ) -> Result<Granted> {
         let mut t = self.table();
         let held = t.entries.get(res).and_then(|e| e.held(tx));
         if held == Some(Mode::X) || held == Some(mode) {
@@ -375,6 +432,14 @@ impl LockTable {
             t.owned.entry(tx).or_default().push(res.clone());
         }
         loop {
+            if let Some(r) = stopped() {
+                let woke = t.leave(tx, res, w.upgrade);
+                drop(t);
+                if woke {
+                    self.cv.notify_all();
+                }
+                return Err(Error::Stopped(r));
+            }
             t = self.cv.wait(t).unwrap_or_else(PoisonError::into_inner);
             if !t.waits_on.contains_key(&tx) {
                 return Ok(if w.upgrade {
@@ -383,6 +448,17 @@ impl LockTable {
                     Granted::AfterWait
                 });
             }
+        }
+    }
+
+    /// Wakes the waiters so that each checks its status again
+    /// ([`LockTable::lock_unless`]). A waiter that has checked its status
+    /// and not yet waited holds the mutex, so this call comes after its
+    /// wait has begun.
+    pub(crate) fn wake(&self) {
+        let any = !self.table().waits_on.is_empty();
+        if any {
+            self.cv.notify_all();
         }
     }
 

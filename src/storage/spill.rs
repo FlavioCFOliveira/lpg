@@ -1723,6 +1723,8 @@ pub(crate) fn grow<B: Budget>(b: &mut B, bytes: u64) -> std::result::Result<(), 
 pub(crate) struct Fixed {
     res: Reservation,
     used: u64,
+    /// The status whose stop ends the work ([`Budget::tick`]).
+    status: Option<crate::sync::Arc<crate::tx::status::Status>>,
 }
 
 impl Fixed {
@@ -1735,7 +1737,14 @@ impl Fixed {
         Ok(Fixed {
             res: pool.reserve(bytes)?,
             used: 0,
+            status: None,
         })
+    }
+
+    /// This budget for the work of the request of `engine`'s handle.
+    pub(crate) fn of(mut self, engine: &crate::storage::engine::Engine) -> Fixed {
+        self.status = engine.status().cloned();
+        self
     }
 
     /// Bytes reserved.
@@ -1768,6 +1777,13 @@ impl Budget for Fixed {
         }
         self.used = t;
         Ok(())
+    }
+
+    fn tick(&mut self) -> Result<()> {
+        match self.status.as_ref().and_then(|s| s.reason()) {
+            Some(r) => Err(Error::Stopped(r)),
+            None => Ok(()),
+        }
     }
 }
 

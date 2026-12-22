@@ -44,6 +44,7 @@ use crate::gqlstatus::codes;
 use crate::query::exec::{Cx, Held, State};
 use crate::sync::{Arc, PoisonError, RwLock};
 use crate::tx::Transaction;
+use crate::tx::status::Status;
 use crate::types::Value;
 
 /// A parameter of a routine: its name and, when an argument may be left
@@ -401,15 +402,22 @@ impl Registry {
 /// What the API layer provides to statements: authorisation of nested
 /// statements and the transaction list of `show_transactions`.
 pub(crate) trait Host: Send + Sync {
-    /// Asks every request for `principal`, blocking the statement's thread.
+    /// Asks every request for `principal`, blocking the statement's thread
+    /// until the authoriser answers or `status` is stopped.
     ///
     /// # Errors
     ///
-    /// 42NFF for a refused request.
-    fn authorise(&self, principal: &str, requests: &[Request]) -> Result<(), Error>;
+    /// 42NFF for a refused request; 25N14 for a stop.
+    fn authorise(
+        &self,
+        principal: &str,
+        requests: &[Request],
+        status: Option<&Arc<Status>>,
+    ) -> Result<(), Error>;
 
-    /// The `show_transactions` rows `principal` may see (FR-OBS-003).
-    fn transactions(&self, principal: &str) -> Vec<Vec<Value>>;
+    /// The `show_transactions` rows `principal` may see (FR-OBS-003); a
+    /// stop of `status` ends the wait for the authoriser.
+    fn transactions(&self, principal: &str, status: Option<&Arc<Status>>) -> Vec<Vec<Value>>;
 }
 
 /// The registry and host of a session, as statements see them.

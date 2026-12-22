@@ -91,6 +91,12 @@ pub(crate) enum Error {
     TreeDropped(u64),
     /// An operation of a transaction that an earlier failure aborted.
     Aborted,
+    /// The transaction, or the operation's request, was cancelled,
+    /// terminated or timed out ([`crate::tx::status`]). GQLSTATUS 25N14.
+    Stopped(crate::tx::status::Reason),
+    /// The log writer has ended because the database is closing, so the
+    /// group waited for is never written (TS-09).
+    WriterStopped,
     /// A catalog object or an element that the operation needs is not
     /// visible to the transaction.
     NotFound(Missing),
@@ -257,6 +263,12 @@ impl fmt::Display for Error {
             }
             Error::TreeDropped(id) => write!(f, "tree {id} was dropped"),
             Error::Aborted => f.write_str("the transaction was aborted by an earlier failure"),
+            Error::Stopped(r) => write!(
+                f,
+                "transaction termination client error: the transaction was {}",
+                r.text()
+            ),
+            Error::WriterStopped => f.write_str("database unavailable: the database is closed"),
             Error::NotFound(what) => write!(f, "{} does not exist", what.text()),
             Error::CatalogObjectExists => {
                 f.write_str("a catalog object of that name already exists in that parent")
@@ -311,7 +323,7 @@ impl Error {
     pub(crate) fn gqlstatus(&self) -> GqlStatus {
         match self {
             Error::Io(_) | Error::TreeDropped(_) => codes::C50N00,
-            Error::Corruption(_) | Error::Unusable => codes::C08N09,
+            Error::Corruption(_) | Error::Unusable | Error::WriterStopped => codes::C08N09,
             Error::DatabaseExists | Error::CatalogObjectExists => codes::C42N11,
             Error::NoDatabase => codes::C22N51,
             Error::Locked
@@ -328,6 +340,7 @@ impl Error {
             Error::Serialization => codes::C25N11,
             Error::Deadlock => codes::C50N05,
             Error::Aborted => codes::C25N05,
+            Error::Stopped(_) => codes::C25N14,
             Error::NotFound(missing) => match missing {
                 Missing::Graph | Missing::GraphType | Missing::ParentObject => codes::C22N51,
                 Missing::PopulatingIndex | Missing::OnlineIndex => codes::C22N69,

@@ -60,6 +60,7 @@ use crate::obs::MetricsSink;
 use crate::tx::commit::{IdCounters, Ids};
 use crate::tx::gc;
 use crate::tx::mvcc::Mvcc;
+use crate::tx::status::Status;
 
 /// The on-disk format version this crate reads and writes (TS-28). Format
 /// version 2 (rmp #75; TS-28 "Format version 2") has no migration from
@@ -449,6 +450,9 @@ pub(crate) struct Engine {
     /// An index build thread works through a handle that does not
     /// ([`Engine::handle`]).
     owner: bool,
+    /// The status of the request this handle works for
+    /// ([`Engine::with_status`]).
+    status: Option<Arc<Status>>,
 }
 
 /// Takes `LOCK` (TS-27). A missing `LOCK` is [`Error::LockMissing`] and is
@@ -1017,6 +1021,7 @@ impl Engine {
             core,
             threads: Vec::with_capacity(4),
             owner: true,
+            status: None,
         };
         let core = engine.core.clone();
         engine.spawn("lpg-wal", move || {
@@ -1063,6 +1068,53 @@ impl Engine {
             core,
             threads: Vec::new(),
             owner: false,
+            status: None,
+        }
+    }
+
+    /// This handle for the work of the request whose status is `status`:
+    /// the transactions begun through it, their lock waits and commits, and
+    /// the bulk operations that use it, end once the status is stopped
+    /// ([`crate::tx::status`]).
+    pub(crate) fn with_status(mut self, status: Arc<Status>) -> Engine {
+        self.status = Some(status);
+        self
+    }
+
+    /// A handle as [`Engine::handle`] with this handle's status.
+    pub(crate) fn share(&self) -> Engine {
+        let mut e = Engine::handle(self.core.clone());
+        e.status.clone_from(&self.status);
+        e
+    }
+
+    /// The status of the request this handle works for, if any.
+    pub(crate) fn status(&self) -> Option<&Arc<Status>> {
+        self.status.as_ref()
+    }
+
+    /// Fails once the status of this handle's request is stopped.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Stopped`].
+    pub(crate) fn check_stopped(&self) -> Result<()> {
+        match self.status.as_ref().and_then(|s| s.reason()) {
+            Some(r) => Err(Error::Stopped(r)),
+            None => Ok(()),
+        }
+    }
+
+    /// Starts a commit of this handle's request: from now on a stop has no
+    /// effect.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Stopped`] if a stop came first.
+    pub(crate) fn begin_commit(&self) -> Result<()> {
+        match &self.status {
+            Some(s) => s.begin_commit().map_err(Error::Stopped),
+            None => Ok(()),
         }
     }
 

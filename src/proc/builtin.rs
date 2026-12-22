@@ -167,7 +167,7 @@ pub(crate) fn requests(b: Builtin) -> Vec<(Action, bool)> {
 pub(crate) fn run(b: Builtin, cx: &mut ReadContext<'_>, args: &[Value]) -> Result<Rows, Error> {
     let rows = match b {
         Builtin::ShowTransactions => match &cx.st.session.procs.host {
-            Some(h) => h.transactions(&cx.st.session.principal),
+            Some(h) => h.transactions(&cx.st.session.principal, cx.tx.engine().status()),
             None => Vec::new(),
         },
         Builtin::ShowIndexes => schema_rows(cx.tx, true)?,
