@@ -8,7 +8,7 @@ use rand::RngExt;
 
 use super::super::dump::{Dump, DumpCatalog, DumpWriter, Memory, Scope, verify};
 use super::super::files::{RECORD_FREE, TEXT_COPIES};
-use super::super::model::{Source, Tokens, resolve};
+use super::super::model::{Pos, Source, Tokens, resolve};
 use super::*;
 use crate::auth::{Action, Object, Request};
 use crate::catalog::{Definition, Kind as ObjectKind, MAX_NAME, TOKEN_BATCH};
@@ -1504,6 +1504,145 @@ fn import_database(
         Ok(())
     });
     (r, asked.into_inner())
+}
+
+/// A database-scope dump of `graphs` graphs whose blocks take turns: in
+/// each of `rounds` rounds every graph gets a block of 2 nodes, then in 2 rounds
+/// one of an edge.
+fn dump_of_graphs(graphs: u64, rounds: u64) -> Vec<u8> {
+    let object = |id, parent, kind, name: &str| dump::DumpObject {
+        kind,
+        ..directory(id, parent, name.into())
+    };
+    let mut objects = vec![object(1, 0, ObjectKind::Schema, "s")];
+    objects.extend((0..graphs).map(|g| object(10 + g, 1, ObjectKind::Graph, &format!("g{g}"))));
+    let catalog = DumpCatalog {
+        tokens: vec![(7, TokenKind::EdgeType, "T".into())],
+        objects,
+    };
+    let mut rec = Vec::new();
+    record::encode(&[], &[], &mut rec).unwrap();
+    let mut b = Vec::new();
+    let mut w = DumpWriter::new(&mut b, Scope::Database, &catalog).unwrap();
+    for round in 0..rounds {
+        for g in 10..10 + graphs {
+            w.node(g, 100 * g + 2 * round, &rec).unwrap();
+            w.node(g, 100 * g + 2 * round + 1, &rec).unwrap();
+        }
+    }
+    for round in 0..2 {
+        for g in 10..10 + graphs {
+            let (id, from) = (100 * g + 50 + round, 100 * g);
+            w.edge(g, id, (from, from + 1, 7), &rec).unwrap();
+        }
+    }
+    w.finish(&[]).unwrap();
+    b
+}
+
+/// The identifiers and places of the nodes, then the edges, of graph `g`.
+fn records_of(d: &Dump<'_>, g: u64) -> Result<Vec<(u64, Pos)>, Error> {
+    let mut out = Vec::new();
+    let mut s = d.graph(g);
+    s.nodes(&mut |n| {
+        let n = n.unwrap();
+        out.push((n.id.as_ref().unwrap().parse().unwrap(), n.pos));
+        Ok(())
+    })?;
+    s.edges(&mut |e| {
+        let e = e.unwrap();
+        out.push((e.id.as_ref().unwrap().parse().unwrap(), e.pos));
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// rmp #391: the graphs of a dump are read at the cost of the file, not of
+/// the file for each graph: every graph of 500, with its blocks spread over
+/// the file, gets its own records with their places, and the check and the
+/// reads together take at most twice the file's bytes.
+#[test]
+fn the_graphs_of_a_dump_are_read_without_the_others() {
+    use crate::storage::Storage as _;
+    const GRAPHS: u64 = 500;
+    let dir = crate::test_support::graph_dir();
+    let b = dump_of_graphs(GRAPHS, 3);
+    std::fs::write(dir.path().join("m"), &b).unwrap();
+    let fault = FaultStorage::new(Box::new(crate::storage::FsStorage));
+    let file = fault.open(&dir.path().join("m")).unwrap();
+    let before = fault.count(Kind::ReadAt);
+    let d = verify(&*file, "m", None, &|| Ok(())).unwrap();
+    let checked = fault.count(Kind::ReadAt) - before;
+    d.check_catalog().unwrap();
+    for g in 0..GRAPHS {
+        let id = 100 * (10 + g);
+        // Block 1 is the catalog.
+        let block = |round: u64| 2 + round * GRAPHS + g;
+        let nodes = (0..6).map(|n| (id + n, Pos::Dump(block(n / 2), 1 + n % 2)));
+        let edges = (0..2).map(|e| (id + 50 + e, Pos::Dump(block(3 + e), 1)));
+        let want: Vec<(u64, Pos)> = nodes.chain(edges).collect();
+        assert_eq!(records_of(&d, 10 + g).unwrap(), want, "graph {g}");
+    }
+    assert_eq!(records_of(&d, 9).unwrap(), [], "a graph without blocks");
+    let calls = fault.count(Kind::ReadAt) - before;
+    let bytes = fault.bytes(Kind::ReadAt, "m");
+    println!("DUMP {} bytes, read {bytes} in {calls} calls", b.len());
+    assert!(bytes <= 2 * b.len() as u64, "{bytes} bytes read");
+    assert!(calls <= 2 * checked, "{calls} calls, {checked} to check it");
+}
+
+/// rmp #391: a stop ends the reading of a dump at the next block, in its
+/// check and while its graphs are read, with 25N14 and never as a record's
+/// fault. The memory of the places of the blocks is charged.
+#[test]
+fn a_stop_ends_the_reading_of_a_dump_at_the_next_block() {
+    const GRAPHS: u64 = 20;
+    // Catalog, 5 rounds of a block per graph, definitions, trailer.
+    const BLOCKS: u64 = 3 + 5 * GRAPHS;
+    let (_d, e) = crate::tx::tests::db();
+    let file = Memory(dump_of_graphs(GRAPHS, 3));
+    let calls = std::cell::Cell::new(0);
+    // Stops at its `last`th call; the graphs read whole before.
+    let read = |last: u64| -> Result<u64, Error> {
+        calls.set(0);
+        let check = || {
+            calls.set(calls.get() + 1);
+            if calls.get() >= last {
+                return Err(Reason::Cancelled.error());
+            }
+            Ok(())
+        };
+        let d = verify(&file, "m", Some(&e.core().pool), &check)?;
+        for g in 0..GRAPHS {
+            assert_eq!(records_of(&d, 10 + g)?.len(), 8);
+        }
+        Ok(GRAPHS)
+    };
+    let used = e.accountant().used();
+    assert_eq!(read(u64::MAX).unwrap(), GRAPHS);
+    let all = calls.get();
+    assert_eq!(all, BLOCKS + 5 * GRAPHS, "a check for each block read");
+    for last in 1..=all {
+        assert_eq!(read(last).unwrap_err().code(), "25N14", "check {last}");
+        assert_eq!(calls.get(), last, "read on after the stop");
+    }
+    assert_eq!(e.accountant().used(), used, "a charge was kept");
+
+    // Two graphs take turns: each of the 40 000 node blocks is a run.
+    let many = Memory(dump_of_graphs(2, 20_000));
+    let before = e.accountant().used();
+    let mut d = None;
+    let (held, charged) = heap(&e, || {
+        d = Some(verify(&many, "m", Some(&e.core().pool), &|| Ok(())).unwrap());
+    });
+    println!("RUNS heap {held} charged {charged}");
+    // The catalog of two graphs takes a few KiB.
+    let kept = e.accountant().used() - before;
+    assert!(kept >= 40_000 * 40, "{kept} bytes charged for the runs");
+    assert!(
+        held <= charged + (64 << 10),
+        "heap {held}, charged {charged}"
+    );
 }
 
 /// rmp #398: names and paths are checked, and the paths charged, before a

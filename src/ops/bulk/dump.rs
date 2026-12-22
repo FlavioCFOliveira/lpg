@@ -429,6 +429,18 @@ pub(crate) struct Block {
     _charge: Option<Reservation>,
 }
 
+/// Node or edge blocks of one graph that follow each other in the file.
+/// An export writes one run of each kind for each graph.
+#[derive(Debug, Clone, Copy)]
+struct Run {
+    kind: u8,
+    graph: u64,
+    /// The offset and the ordinal of the first block.
+    at: u64,
+    ordinal: u64,
+    blocks: u64,
+}
+
 /// A dump being read: its scope, catalog and definitions, read and
 /// checked by [`verify`].
 pub(crate) struct Dump<'f> {
@@ -439,12 +451,18 @@ pub(crate) struct Dump<'f> {
     pub(crate) definitions: Vec<SchemaDef>,
     /// The places of the tokens in the catalog, by the dump's identifiers.
     tokens: HashMap<u64, usize>,
+    /// Where the node and edge blocks are, sorted by kind, graph and offset:
+    /// a graph is read without the blocks of the others (rmp #391).
+    runs: Vec<Run>,
+    /// Fails once the work that reads the dump is stopped; asked before each
+    /// block.
+    check: &'f dyn Fn() -> Result<(), Error>,
     /// The file name, for the report.
     name: Arc<str>,
     /// The pool the payloads are charged to; `None` for the fuzz target.
     pool: Option<&'f Pool>,
-    /// The charge of the catalog, the definitions and the maps built from
-    /// them.
+    /// The charge of the catalog, the definitions, the maps built from
+    /// them, and the runs.
     _charge: Vec<Reservation>,
 }
 
@@ -504,7 +522,8 @@ fn read_block(
 /// and its counts, and that nothing follows it. Returns the dump with its
 /// catalog and definitions. Nothing is written before this succeeds, so a
 /// damaged dump adds nothing (rmp #57 acceptance). `check` runs before each
-/// block and ends the read when it fails.
+/// block, here and when the dump's graphs are read, and ends the read when
+/// it fails.
 ///
 /// # Errors
 ///
@@ -515,7 +534,7 @@ pub(crate) fn verify<'f>(
     file: &'f dyn StorageFile,
     name: &str,
     pool: Option<&'f Pool>,
-    check: &dyn Fn() -> Result<(), Error>,
+    check: &'f dyn Fn() -> Result<(), Error>,
 ) -> Result<Dump<'f>, Error> {
     let len = file.len().map_err(super::files::io_error)?;
     if len < HEADER as u64 {
@@ -553,9 +572,11 @@ pub(crate) fn verify<'f>(
     };
     let mut graphs: HashSet<u64> = HashSet::new();
     let mut definitions = None;
+    let mut runs: Vec<Run> = Vec::new();
     loop {
         check()?;
         ordinal += 1;
+        let start = at;
         let b = read_block(file, len, &mut at, ordinal, pool)?;
         match b.kind {
             CATALOG if stage == 0 => {
@@ -585,6 +606,25 @@ pub(crate) fn verify<'f>(
                     return Err(damaged("a block of a graph outside the dump's scope"));
                 }
                 let n = count_records(&mut c, b.kind).ok_or_else(|| damaged("block records"))?;
+                match runs.last_mut() {
+                    Some(r) if (r.kind, r.graph) == (b.kind, g) => r.blocks += 1,
+                    _ => {
+                        if runs.len() == runs.capacity() {
+                            // The charge of the shorter list stays, for the
+                            // copy into the longer one.
+                            let n = (2 * runs.len()).max(16);
+                            keep((n * size_of::<Run>()) as u64)?;
+                            runs.reserve_exact(n - runs.len());
+                        }
+                        runs.push(Run {
+                            kind: b.kind,
+                            graph: g,
+                            at: start,
+                            ordinal,
+                            blocks: 1,
+                        });
+                    }
+                }
                 if b.kind == NODES {
                     nodes += n;
                 } else {
@@ -618,6 +658,7 @@ pub(crate) fn verify<'f>(
         counts[usize::from(b.kind - 1)] += 1;
         stage = b.kind;
     }
+    runs.sort_unstable_by_key(|r| (r.kind, r.graph, r.at));
     let catalog = catalog.expect("checked by the order");
     let tokens = catalog
         .tokens
@@ -632,6 +673,8 @@ pub(crate) fn verify<'f>(
         catalog,
         definitions: definitions.expect("checked by the order"),
         tokens,
+        runs,
+        check,
         name: Arc::from(name),
         pool,
         _charge: charge,
@@ -858,29 +901,38 @@ impl Dump<'_> {
         })
     }
 
-    /// Calls `f` with every node or edge block of `graph`, in order.
+    /// Calls `f` with every node or edge block of `graph`, in order, and
+    /// reads no other block.
+    ///
+    /// # Errors
+    ///
+    /// That of the dump's check for a stop, asked before each block; 22N05
+    /// for a file that changed since [`verify`]; 51N72; 50N00; those of `f`.
     fn blocks(
         &self,
         kind: u8,
         graph: u64,
         f: &mut dyn FnMut(&Block) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let mut at = HEADER as u64;
-        let mut ordinal = 0;
-        while at < self.len {
-            ordinal += 1;
-            let b = read_block(self.file, self.len, &mut at, ordinal, self.pool)?;
-            if b.kind == TRAILER {
-                break;
-            }
-            if b.kind == kind {
+        let from = self
+            .runs
+            .partition_point(|r| (r.kind, r.graph) < (kind, graph));
+        let runs = self.runs[from..]
+            .iter()
+            .take_while(|r| (r.kind, r.graph) == (kind, graph));
+        for r in runs {
+            let mut at = r.at;
+            for i in 0..r.blocks {
+                (self.check)()?;
+                let b = read_block(self.file, self.len, &mut at, r.ordinal + i, self.pool)?;
                 let mut c = Cursor {
                     b: &b.payload,
                     at: 0,
                 };
-                if c.varint() == Some(graph) {
-                    f(&b)?;
+                if b.kind != kind || c.varint() != Some(graph) {
+                    return Err(damaged("a block changed since it was checked"));
                 }
+                f(&b)?;
             }
         }
         Ok(())
