@@ -966,6 +966,39 @@ fn run_random_walk(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => random_walk(p, r))
 }
 
+/// Runs the status check ([`super::sched::Sched::go_on`]) once per
+/// [`Pace::UNITS`] units of work, for a loop inside a block whose length
+/// depends on the data or on a setting (rmp #417). A check reads the clock,
+/// so one per step would cost more than the step.
+pub(super) struct Pace<'a> {
+    sched: &'a super::sched::Sched,
+    left: usize,
+}
+
+impl<'a> Pace<'a> {
+    /// The units between two checks: an element compared or an edge read,
+    /// a few nanoseconds each when it is in memory.
+    const UNITS: usize = 1 << 18;
+
+    pub(super) fn new(sched: &'a super::sched::Sched) -> Pace<'a> {
+        Pace {
+            sched,
+            left: Pace::UNITS,
+        }
+    }
+
+    /// Counts `units` of work; `false` once the statement is stopped, as
+    /// [`super::sched::Sched::go_on`].
+    pub(super) fn spend(&mut self, units: usize) -> bool {
+        if units < self.left {
+            self.left -= units;
+            return true;
+        }
+        self.left = Pace::UNITS;
+        self.sched.go_on()
+    }
+}
+
 /// The parameters of a walk.
 struct Walk {
     length: usize,
@@ -1027,6 +1060,7 @@ fn random_walk<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outp
         );
         let lo = starts.partition_point(|v| *v < range.start);
         let hi = starts.partition_point(|v| *v < range.end);
+        let mut pace = Pace::new(sched);
         let nodes: Box<dyn Iterator<Item = usize>> = if all {
             Box::new(range)
         } else {
@@ -1043,7 +1077,9 @@ fn random_walk<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outp
                 if !sched.go_on() {
                     return Ok(());
                 }
-                let (nodes, slots) = one_walk(p, w, s, &mut bufs, &mut rng);
+                let Some((nodes, slots)) = one_walk(p, w, s, &mut bufs, &mut rng, &mut pace) else {
+                    return Ok(());
+                };
                 let ids: Vec<Value> = nodes.iter().map(|v| id_value(p, *v)).collect();
                 let path = kernels::path_value(p, &nodes, &slots);
                 out.emit(&[Value::List(ids.into()), path])?;
@@ -1059,7 +1095,8 @@ fn random_walk<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outp
 
 /// One walk from `s`: its nodes and the edges taken. `bufs` holds the
 /// choices of a step and the sorted targets of the previous node, with a
-/// capacity of the largest out-degree.
+/// capacity of the largest out-degree. `None` once the statement is
+/// stopped: the length of a walk is the caller's (rmp #417).
 ///
 /// With `returnFactor` and `inOutFactor` both 1 every factor is 1.0 and
 /// `x * 1.0 == x`, so the test of the previous node's edges is skipped;
@@ -1072,7 +1109,8 @@ fn one_walk<I: Ix>(
     s: usize,
     bufs: &mut (Vec<(usize, usize, f64)>, Vec<usize>),
     rng: &mut rand::rngs::ChaCha8Rng,
-) -> (Vec<usize>, Vec<usize>) {
+    pace: &mut Pace<'_>,
+) -> Option<(Vec<usize>, Vec<usize>)> {
     let biased = w.back != 1.0 || w.out != 1.0;
     let (choices, near) = bufs;
     let mut nodes = vec![s];
@@ -1101,6 +1139,9 @@ fn one_walk<I: Ix>(
             total += x;
             choices.push((t, slot, total));
         }
+        if !pace.spend(1 + choices.len() + near.len()) {
+            return None;
+        }
         if choices.is_empty() || total <= 0.0 {
             trace!("stop", "{v}");
             break;
@@ -1118,7 +1159,7 @@ fn one_walk<I: Ix>(
         nodes.push(choices[at].0);
         slots.push(choices[at].1);
     }
-    (nodes, slots)
+    Some((nodes, slots))
 }
 
 fn run_topological_sort(r: &mut Run<'_, '_>) -> Result<Output, Error> {

@@ -40,11 +40,14 @@
 //!
 //! * Each round splits every node's list into old and sampled new
 //!   neighbours with its block generator, builds the reverse lists in node
-//!   order, then joins by blocks: each block returns its proposals
-//!   `(node, candidate, similarity)` in generation order.
-//! * The proposals are applied to the neighbour lists in block order, then
-//!   generation order (the candidate merge order); a list keeps the `topK`
-//!   best by similarity, ties to the lower index.
+//!   order, then draws by blocks what each node joins ([`Join`]).
+//! * The pairs of the joins are compared in segments of a bounded number,
+//!   one per worker at a time, each a list of similarities in generation
+//!   order. The proposals are applied to the neighbour lists in block
+//!   order, then generation order (the candidate merge order), before the
+//!   next segments are compared, so their memory does not depend on `topK`
+//!   (rmp #418); a list keeps the `topK` best by similarity, ties to the
+//!   lower index.
 //! * `randomJoins` random candidates per node and round, and the initial
 //!   samples (`UNIFORM`, or `RANDOMWALK`: the distinct nodes of a random
 //!   walk from the node, topped up uniformly), are drawn from the block
@@ -53,6 +56,8 @@
 //!   `NeighborList.add`:107-115; `knn-specific-algo-config.adoc:21`),
 //!   drawn from the generator of stream `blocks`, applied in the same
 //!   order.
+//! * Past [`most_draws`] `randomJoins`, each node proposes every target once
+//!   instead of drawing (rmp #418).
 //! * The run stops when a round makes fewer than `deltaThreshold × topK ×
 //!   n` updates, or after `maxIterations` rounds.
 //!
@@ -70,6 +75,7 @@ use super::config::{Def, Key, REL_WRITE, Ty};
 use super::derived::Derived;
 use super::projection::{DiskProjection, Ix, RunCsr, with_projection};
 use super::sched::rng;
+use super::traversal::Pace;
 use super::{Entry, OutRows, Output, Run, WriteKind};
 use crate::catalog::TokenKind;
 use crate::error::Error;
@@ -386,7 +392,11 @@ fn similarity(m: Metric, a: &[usize], wa: &[f64], b: &[usize], wb: &[f64], weigh
 }
 
 /// The components of the undirected projection (union-find), by node.
-fn components<I: Ix>(p: &DiskProjection<I>) -> Vec<usize> {
+///
+/// # Errors
+///
+/// 25N14 once the statement is stopped.
+fn components<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Vec<usize>, Error> {
     let n = p.node_count();
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(parent: &mut [usize], mut v: usize) -> usize {
@@ -397,6 +407,7 @@ fn components<I: Ix>(p: &DiskProjection<I>) -> Vec<usize> {
         v
     }
     for v in 0..n {
+        r.mem.st.tick()?;
         for (w, _) in p.out(v).chain(p.inc(v)) {
             let (a, b) = (find(&mut parent, v), find(&mut parent, w.index()));
             if a != b {
@@ -404,7 +415,7 @@ fn components<I: Ix>(p: &DiskProjection<I>) -> Vec<usize> {
             }
         }
     }
-    (0..n).map(|v| find(&mut parent, v)).collect()
+    Ok((0..n).map(|v| find(&mut parent, v)).collect())
 }
 
 /// A scored pair, ordered best first: by similarity (descending when
@@ -503,7 +514,7 @@ fn node_similarity<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
         .collect();
     let comp = if cfg.bool("useComponents") {
         r.mem.grow(n * size_of::<usize>())?;
-        Some(components(p))
+        Some(components(p, r)?)
     } else {
         None
     };
@@ -530,8 +541,10 @@ fn node_similarity<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
             w.push(f64::from_bits(x));
         }
     };
-    let per_block = r.sched.map(|_, range| {
+    let sched = r.sched;
+    let per_block = sched.map(|_, range| {
         let mut out: Vec<(usize, Vec<(f64, usize)>)> = Vec::new();
+        let mut pace = Pace::new(sched);
         let (mut a, mut wa, mut b, mut wb) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for s in range.filter(|s| is_source(*s)) {
             read(s, &mut a, &mut wa);
@@ -541,6 +554,10 @@ fn node_similarity<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
                     continue;
                 }
                 read(t, &mut b, &mut wb);
+                // A source compares every target (rmp #417).
+                if !pace.spend(1 + a.len() + b.len()) {
+                    return out;
+                }
                 let x = similarity(metric, &a, &wa, &b, &wb, weighted);
                 if x >= cutoff {
                     list.push((x, t));
@@ -575,6 +592,7 @@ fn node_similarity<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
     r.mem.grow(pairs.len() * size_of::<f64>())?;
     let xs: Vec<f64> = pairs.iter().map(|p| p.0).collect();
     for (x, s, t) in pairs {
+        r.mem.st.tick()?;
         r.emit(
             &mut rows,
             vec![
@@ -673,6 +691,10 @@ struct Nb {
     new: bool,
 }
 
+/// The split of a node's list for a round: its old and its sampled new
+/// neighbours, and the list itself.
+type Split = (Vec<usize>, Vec<usize>, Vec<Nb>);
+
 /// Inserts `(id, sim)` into the sorted list `l` of at most `k` entries
 /// (best first, ties to the lower index) unless `id` is in it or it is
 /// no better than the worst of a full list; `force` replaces the worst
@@ -712,6 +734,115 @@ fn sample(g: &mut rand::rngs::ChaCha8Rng, from: &[usize], count: usize) -> Vec<u
     pool
 }
 
+/// The pairs a segment of the kNN join compares: at least
+/// [`SEGMENT_MIN`], so that a segment costs more than starting its worker,
+/// and at most about [`SEGMENT_MAX`], which bounds the memory of its
+/// similarities.
+const SEGMENT_MIN: usize = 1 << 10;
+const SEGMENT_MAX: usize = 1 << 16;
+
+/// What one node joins in a kNN round: its old and its new neighbours, each
+/// with a sample of the nodes that hold it so, and its random candidates.
+/// Its pairs form rows: one per new neighbour, then one for the node itself.
+struct Join {
+    node: usize,
+    old: Vec<usize>,
+    new: Vec<usize>,
+    random: Vec<usize>,
+}
+
+impl Join {
+    fn rows(&self) -> usize {
+        self.new.len() + 1
+    }
+
+    /// The first element of the pairs of row `row`, and the lists of the
+    /// second: the later new and all the old neighbours of a new one, or the
+    /// random candidates of the node (`all` in their place, if given).
+    fn row<'a>(&'a self, row: usize, all: Option<&'a [usize]>) -> (usize, [&'a [usize]; 2]) {
+        match self.new.get(row) {
+            Some(a) => (*a, [&self.new[row + 1..], &self.old]),
+            None => (self.node, [all.unwrap_or(&self.random), &[]]),
+        }
+    }
+
+    /// The pairs of row `row` in generation order; a node is not its own
+    /// neighbour.
+    fn pairs<'a>(
+        &'a self,
+        row: usize,
+        all: Option<&'a [usize]>,
+    ) -> impl Iterator<Item = (usize, usize)> + 'a {
+        let (a, [x, y]) = self.row(row, all);
+        x.iter()
+            .chain(y)
+            .filter(move |b| **b != a)
+            .map(move |b| (a, *b))
+    }
+
+    /// At least the number of pairs of row `row`.
+    fn row_len(&self, row: usize, all: Option<&[usize]>) -> usize {
+        let (_, [x, y]) = self.row(row, all);
+        x.len() + y.len()
+    }
+}
+
+/// Consecutive rows of a list of [`Join`]s, from one (join, row) up to
+/// another, and at least the number of their pairs.
+struct Segment {
+    from: (usize, usize),
+    to: (usize, usize),
+    pairs: usize,
+}
+
+impl Segment {
+    /// The segment that starts at `from` and ends with the row that brings
+    /// it to `size` pairs, or with the last row.
+    fn cut(joins: &[Join], from: (usize, usize), size: usize, all: Option<&[usize]>) -> Segment {
+        let (mut to, mut pairs) = (from, 0);
+        while pairs < size && to.0 < joins.len() {
+            let join = &joins[to.0];
+            pairs += join.row_len(to.1, all);
+            to.1 += 1;
+            if to.1 == join.rows() {
+                to = (to.0 + 1, 0);
+            }
+        }
+        Segment { from, to, pairs }
+    }
+
+    fn rows<'a>(&self, joins: &'a [Join]) -> impl Iterator<Item = (&'a Join, usize)> + 'a {
+        let (from, to) = (self.from, self.to);
+        joins[from.0..]
+            .iter()
+            .zip(from.0..=to.0)
+            .flat_map(move |(join, i)| {
+                let first = if i == from.0 { from.1 } else { 0 };
+                let last = if i == to.0 { to.1 } else { join.rows() };
+                (first..last).map(move |row| (join, row))
+            })
+    }
+}
+
+/// The most random candidates a node of a kNN run over `n` nodes draws per
+/// round; a node asked for more proposes each of the `targets` once.
+///
+/// Draws are with replacement, so `d` of them miss a given target with
+/// probability `(1 − 1/t)^d ≤ e^(−d/t)`, and any target of any node with at
+/// most `n · t · e^(−d/t)`. Past `d = t (ln(n t) + 40)` that is below
+/// `e^-40`, about 4e-18: the draws would reach every target too. A round in
+/// which every node proposes every target leaves the exact neighbours, which
+/// later rounds cannot change. So `randomJoins` up to this number gives the
+/// lists its draws always gave, and a larger one those same exact lists,
+/// without the memory and the time of the draws (rmp #418). Only
+/// `perturbationRate`, which draws once per proposal, may then choose other
+/// neighbours of equal similarity.
+fn most_draws(n: usize, targets: usize) -> usize {
+    let t = targets as f64;
+    // The cast saturates; without targets there is nothing to draw.
+    (t * ((n as f64 * t).max(1.0).ln() + 40.0)).ceil() as usize
+}
+
 fn run_knn(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => knn(p, r))
 }
@@ -748,14 +879,15 @@ fn knn<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
     }
     let props = Props { vectors };
     // A list holds at most the other nodes, so a larger `topK` finds nothing
-    // more; the defaults stay as they are on graphs smaller than them.
+    // more; the default stays as it is on graphs smaller than it.
     let k = usize::try_from(cfg.int("topK"))
         .unwrap_or(usize::MAX)
         .min(n.max(10));
     let sources_ok = filter(p, r, "sourceNodeFilter");
     let targets_ok = filter(p, r, "targetNodeFilter");
     let is_target = |v: usize| targets_ok.as_ref().is_none_or(|f| f[v]);
-    let targets: Vec<usize> = (0..n).filter(|v| is_target(*v)).collect();
+    let mut targets: Vec<usize> = Vec::with_capacity(n);
+    targets.extend((0..n).filter(|v| is_target(*v)));
     let seed = cfg.seed();
     let rate = cfg.float("sampleRate");
     if rate <= 0.0 {
@@ -763,26 +895,56 @@ fn knn<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
         return Err(invalid("sampleRate must be above 0"));
     }
     let rho = ((rate * k as f64) as usize).max(1);
-    // Random proposals past the number of targets add nothing but repeats
-    // (rmp #418); the default stays as it is on graphs smaller than it.
-    let joins = usize::try_from(cfg.int("randomJoins"))
-        .unwrap_or(usize::MAX)
-        .min(targets.len().max(10));
+    let draws = usize::try_from(cfg.int("randomJoins")).unwrap_or(usize::MAX);
+    let (draws, all) = if draws > most_draws(n, targets.len()) {
+        (0, Some(targets.as_slice()))
+    } else {
+        (draws, None)
+    };
     let walk = cfg.str("initialSampler") == Some("RANDOMWALK");
     let perturbation = cfg.float("perturbationRate");
     let max_iterations = cfg.int("maxIterations").cast_unsigned();
     let delta = cfg.float("deltaThreshold");
     let sched = r.sched;
+    // The most neighbours of a node, and the most sampled from a reverse
+    // list.
+    let kept = k.min(targets.len());
+    let sampled = rho.min(n);
+    // The numbers one comparison reads.
+    let width: usize = match n {
+        0 => 0,
+        _ => props.vectors.iter().map(|(vs, _)| vs.of(0).len()).sum(),
+    };
+    let block = super::sched::block_size(n);
+    let id = size_of::<usize>();
+    // The longest lists of a join, and its longest row.
+    let joined = kept + 2 * sampled;
+    let row = joined.max(all.map_or(draws, <[usize]>::len));
     sched.reduce_workers(
         r.mem,
-        n.saturating_mul(k)
-            .saturating_mul(3 * size_of::<Nb>() + 4 * size_of::<usize>()),
-        // The random proposals of a block, twice for the growth of their
-        // vector.
-        super::sched::block_size(n)
-            .saturating_mul(joins)
-            .saturating_mul(2 * size_of::<(usize, usize, f64)>())
-            .saturating_add(n * 8),
+        // Per node: its index among the targets; its list, with room for one
+        // more while a neighbour is inserted; its split; its two reverse
+        // lists and their lengths. The old and the new neighbours of all
+        // nodes, and so their reverse lists, hold at most `kept` indexes per
+        // node.
+        n.saturating_mul(
+            id + size_of::<Vec<Nb>>()
+                + size_of::<Split>()
+                + 2 * size_of::<Vec<usize>>()
+                + size_of::<(usize, usize)>()
+                + size_of::<Nb>()
+                + kept.saturating_mul(size_of::<Nb>() + 2 * id),
+        ),
+        // Per worker: the joins of a block, listed twice while the blocks of
+        // a wave are put together; the similarities of a segment; the pools
+        // of the samples; the sorted values of one comparison.
+        block
+            .saturating_mul(
+                (2 * size_of::<Join>())
+                    .saturating_add(joined.saturating_add(draws).saturating_mul(id)),
+            )
+            .saturating_add((SEGMENT_MAX + row).saturating_mul(size_of::<f64>()))
+            .saturating_add((2 * n + 4 * kept + 2 * width).saturating_mul(id)),
     )?;
     // Initial samples.
     let targets_ref = &targets;
@@ -794,34 +956,51 @@ fn knn<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
     let mut lists: Vec<Vec<Nb>> = vec![Vec::new(); n];
     sched.fill(&mut lists, |b, range, out| {
         let mut g = gen_of(b);
+        let mut pace = Pace::new(sched);
         for (l, v) in out.iter_mut().zip(range) {
             if !sched.go_on() {
-                break;
+                return;
             }
-            let mut picked: Vec<usize> = Vec::new();
+            *l = Vec::with_capacity(kept + 1);
+            let mut picked: Vec<usize> = Vec::with_capacity(kept);
             if walk {
                 let mut at = v;
                 for _ in 0..(4 * k) {
-                    let next: Vec<usize> =
-                        p.out(at).chain(p.inc(at)).map(|(w, _)| w.index()).collect();
-                    if next.is_empty() || picked.len() >= k {
+                    // The edges of a node are not bounded by `n`: counted,
+                    // not listed.
+                    let mut next = p.out(at).chain(p.inc(at));
+                    let degree = next.clone().count();
+                    if degree == 0 || picked.len() >= k {
                         break;
                     }
-                    at = next[g.random_range(0..next.len())];
+                    if !pace.spend(2 * degree + picked.len()) {
+                        return;
+                    }
+                    let Some((w, _)) = next.nth(g.random_range(0..degree)) else {
+                        break;
+                    };
+                    at = w.index();
                     if at != v && is_target(at) && !picked.contains(&at) {
                         picked.push(at);
                     }
                 }
             }
-            let rest: Vec<usize> = targets_ref
-                .iter()
-                .copied()
-                .filter(|t| *t != v && !picked.contains(t))
-                .collect();
+            let mut rest: Vec<usize> = Vec::with_capacity(targets_ref.len());
+            for t in targets_ref {
+                if !pace.spend(1 + picked.len()) {
+                    return;
+                }
+                if *t != v && !picked.contains(t) {
+                    rest.push(*t);
+                }
+            }
             let more = sample(&mut g, &rest, k.saturating_sub(picked.len()));
             picked.extend(more);
             trace!("init", "{v} {picked:?}");
             for t in picked {
+                if !pace.spend(width + 2 * l.len()) {
+                    return;
+                }
                 update(l, k, t, props.similarity(v, t), false);
             }
         }
@@ -834,119 +1013,169 @@ fn knn<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
         r.mem.check_now()?;
         ran += 1;
         // Old and sampled new neighbours, by blocks.
-        let mut olds: Vec<Vec<usize>> = vec![Vec::new(); n];
-        let mut news: Vec<Vec<usize>> = vec![Vec::new(); n];
-        let mut split: Vec<(Vec<usize>, Vec<usize>, Vec<Nb>)> = lists
-            .iter()
-            .map(|l| (Vec::new(), Vec::new(), l.clone()))
+        let mut split: Vec<Split> = lists
+            .iter_mut()
+            .map(|l| (Vec::new(), Vec::new(), std::mem::take(l)))
             .collect();
         sched.fill(&mut split, |b, range, out| {
             let mut g = gen_of(b);
             for (slot, _v) in out.iter_mut().zip(range) {
+                if !sched.go_on() {
+                    return;
+                }
                 let (old, new, l) = slot;
                 let fresh: Vec<usize> = (0..l.len()).filter(|i| l[*i].new).collect();
-                for x in l.iter().filter(|x| !x.new) {
-                    old.push(x.id);
-                }
-                for i in sample(&mut g, &fresh, rho) {
+                old.reserve_exact(l.len() - fresh.len());
+                old.extend(l.iter().filter(|x| !x.new).map(|x| x.id));
+                let taken = sample(&mut g, &fresh, rho);
+                new.reserve_exact(taken.len());
+                for i in taken {
                     new.push(l[i].id);
                     l[i].new = false;
                 }
                 trace!("split", "{_v} old={old:?} new={new:?}");
             }
         })?;
-        for (v, (old, new, l)) in split.into_iter().enumerate() {
-            lists[v] = l;
-            olds[v] = old;
-            news[v] = new;
+        let mut lengths = vec![(0usize, 0usize); n];
+        for (l, (old, new, kept)) in lists.iter_mut().zip(&mut split) {
+            r.mem.st.tick()?;
+            *l = std::mem::take(kept);
+            for u in old {
+                lengths[*u].0 += 1;
+            }
+            for u in new {
+                lengths[*u].1 += 1;
+            }
         }
-        let mut old_rev: Vec<Vec<usize>> = vec![Vec::new(); n];
-        let mut new_rev: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for v in 0..n {
-            for u in &olds[v] {
+        let mut old_rev: Vec<Vec<usize>> =
+            lengths.iter().map(|x| Vec::with_capacity(x.0)).collect();
+        let mut new_rev: Vec<Vec<usize>> =
+            lengths.iter().map(|x| Vec::with_capacity(x.1)).collect();
+        for (v, (old, new, _)) in split.iter().enumerate() {
+            r.mem.st.tick()?;
+            for u in old {
                 old_rev[*u].push(v);
             }
-            for u in &news[v] {
+            for u in new {
                 new_rev[*u].push(v);
             }
         }
-        let (olds, news, old_rev, new_rev) = (&olds, &news, &old_rev, &new_rev);
-        let mut updates = 0u64;
-        // By waves of as many blocks as workers, in block order: the
-        // proposals read the lists as they were split, so applying a
-        // block's before the next wave changes no result.
-        let propose_block = |b: usize, range: std::ops::Range<usize>| {
+        let (split, old_rev, new_rev) = (&split, &old_rev, &new_rev);
+        // The neighbours `from` and a sample of `reverse`, each once.
+        let with_sample = |g: &mut rand::rngs::ChaCha8Rng, from: &[usize], reverse: &[usize]| {
+            let mut out = Vec::with_capacity(from.len() + rho.min(reverse.len()));
+            out.extend_from_slice(from);
+            for u in sample(g, reverse, rho) {
+                if !out.contains(&u) {
+                    out.push(u);
+                }
+            }
+            out
+        };
+        let draw_block = |b: usize, range: std::ops::Range<usize>| {
             let mut g = gen_of(b);
-            let mut out: Vec<(usize, usize, f64)> = Vec::new();
-            let mut pairs = 0u64;
+            let mut out: Vec<Join> = Vec::with_capacity(range.len());
             for v in range {
                 if !sched.go_on() {
                     break;
                 }
-                let mut old = olds[v].clone();
-                for u in sample(&mut g, &old_rev[v], rho) {
-                    if !old.contains(&u) {
-                        old.push(u);
-                    }
-                }
-                let mut new = news[v].clone();
-                for u in sample(&mut g, &new_rev[v], rho) {
-                    if !new.contains(&u) {
-                        new.push(u);
-                    }
-                }
+                let old = with_sample(&mut g, &split[v].0, &old_rev[v]);
+                let new = with_sample(&mut g, &split[v].1, &new_rev[v]);
                 trace!("join", "{v} old={old:?} new={new:?}");
-                let mut propose = |a: usize, b: usize, out: &mut Vec<(usize, usize, f64)>| {
-                    pairs += 1;
-                    let s = props.similarity(a, b);
-                    if is_target(b) {
-                        out.push((a, b, s));
+                let mut random = Vec::with_capacity(draws);
+                for _ in 0..draws {
+                    let u = targets_ref[g.random_range(0..targets_ref.len())];
+                    trace!("random", "{v} {u}");
+                    random.push(u);
+                }
+                out.push(Join {
+                    node: v,
+                    old,
+                    new,
+                    random,
+                });
+            }
+            out
+        };
+        let workers = sched.worker_count();
+        let mut updates = 0u64;
+        // Compares the pairs of `joins` and applies their proposals, then
+        // empties it. The pairs do not depend on the lists, so applying some
+        // before the others are compared changes no result.
+        let mut pace = Pace::new(sched);
+        let mut apply = |joins: &mut Vec<Join>| -> Result<(), Error> {
+            let pairs: usize = joins
+                .iter()
+                .flat_map(|j| (0..j.rows()).map(|row| j.row_len(row, all)))
+                .sum();
+            let size = pairs.div_ceil(workers).clamp(SEGMENT_MIN, SEGMENT_MAX);
+            let mut at = (0, 0);
+            while at.0 < joins.len() {
+                let mut segments: Vec<Segment> = Vec::with_capacity(workers);
+                while segments.len() < workers && at.0 < joins.len() {
+                    let segment = Segment::cut(joins, at, size, all);
+                    at = segment.to;
+                    segments.push(segment);
+                }
+                let wave = sched.resized(segments.len());
+                let compare = |segment: &Segment| {
+                    let mut pace = Pace::new(&wave);
+                    let mut out: Vec<f64> = Vec::with_capacity(segment.pairs);
+                    for (join, row) in segment.rows(joins) {
+                        for (a, b) in join.pairs(row, all) {
+                            if !pace.spend(1 + width) {
+                                return out;
+                            }
+                            out.push(props.similarity(a, b));
+                        }
                     }
-                    if is_target(a) {
-                        out.push((b, a, s));
-                    }
+                    out
                 };
-                for i in 0..new.len() {
-                    for j in (i + 1)..new.len() {
-                        propose(new[i], new[j], &mut out);
-                    }
-                    for o in &old {
-                        if *o != new[i] {
-                            propose(new[i], *o, &mut out);
+                let compared: Vec<Vec<Vec<f64>>> =
+                    wave.map(|_, range| segments[range].iter().map(compare).collect())?;
+                for (segment, sims) in segments.iter().zip(compared.iter().flatten()) {
+                    considered += sims.len() as u64;
+                    let mut sims = sims.iter().copied();
+                    for (join, row) in segment.rows(joins) {
+                        // A random candidate is proposed to the node only.
+                        let both = row < join.new.len();
+                        for ((a, b), s) in join.pairs(row, all).zip(&mut sims) {
+                            for (to, of, ok) in [(a, b, is_target(b)), (b, a, both && is_target(a))]
+                            {
+                                if !ok {
+                                    continue;
+                                }
+                                if !pace.spend(1 + 2 * lists[to].len()) {
+                                    return sched.status();
+                                }
+                                let force =
+                                    perturbation > 0.0 && perturb.random::<f64>() < perturbation;
+                                if update(&mut lists[to], k, of, s, force) {
+                                    trace!("update", "{to} {of} {s:?}");
+                                    updates += 1;
+                                }
+                            }
                         }
                     }
                 }
-                for _ in 0..joins {
-                    if targets_ref.is_empty() {
-                        break;
-                    }
-                    let u = targets_ref[g.random_range(0..targets_ref.len())];
-                    trace!("random", "{v} {u}");
-                    if u != v {
-                        pairs += 1;
-                        out.push((v, u, props.similarity(v, u)));
-                    }
-                }
             }
-            (out, pairs)
+            joins.clear();
+            Ok(())
         };
-        sched.fold(
-            &mut considered,
-            propose_block,
-            |considered, (block, pairs)| {
-                *considered += pairs;
-                for (a, b, s) in block {
-                    if a == b {
-                        continue;
-                    }
-                    let force = perturbation > 0.0 && perturb.random::<f64>() < perturbation;
-                    if update(&mut lists[a], k, b, s, force) {
-                        trace!("update", "{a} {b} {s:?}");
-                        updates += 1;
-                    }
-                }
-            },
-        )?;
+        // By waves of as many blocks as workers, in block order, so that the
+        // joins of one wave are held at once.
+        let mut joins: Vec<Join> = Vec::with_capacity(workers * block);
+        let mut drawn = 0;
+        let mut applied = Ok(());
+        sched.fold(&mut joins, draw_block, |joins, block| {
+            joins.extend(block);
+            drawn += 1;
+            if drawn % workers == 0 && applied.is_ok() {
+                applied = apply(joins);
+            }
+        })?;
+        applied?;
+        apply(&mut joins)?;
         trace!(
             "round",
             "{ran} {updates} {:?}",
@@ -970,6 +1199,7 @@ fn knn<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
         }
         compared += 1;
         for nb in &lists[v] {
+            r.mem.st.tick()?;
             if nb.sim >= cutoff {
                 r.mem.push(&mut xs, nb.sim)?;
                 r.emit(

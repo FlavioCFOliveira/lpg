@@ -106,6 +106,8 @@ mod structure;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_bounds_a;
+#[cfg(test)]
 mod tests_centrality;
 #[cfg(test)]
 mod tests_community;

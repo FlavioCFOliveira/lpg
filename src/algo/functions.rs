@@ -406,6 +406,8 @@ impl Stream {
             if self.done {
                 return Ok(None);
             }
+            // Every loop of the family reads its entries here (rmp #417).
+            cx.st.tick()?;
             self.buf.clear();
             self.at = 0;
             let g = cx.st.graphs[cx.graph];
