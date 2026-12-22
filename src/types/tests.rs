@@ -9,7 +9,9 @@ use rand::RngExt;
 use rand::rngs::ChaCha8Rng;
 
 use super::spatial::{self, Point, Srid, distance};
-use super::{DayToSecond, Value, ZonedDateTime, ZonedTime, key, record, temporal, total_cmp};
+use super::{
+    DayToSecond, Value, ZonedDateTime, ZonedTime, key, lexical, record, temporal, total_cmp,
+};
 use crate::sync::Arc;
 use crate::test_support::r#gen::values::random_value;
 use crate::test_support::lpg_test;
@@ -697,7 +699,8 @@ lpg_test! {
         let r = spatial::box_ranges(&p(&[-10.0, 38.0]), &p(&[-8.0, 42.0])).unwrap();
         let k = spatial::key(&p(&[-9.1393, 38.7223]));
         assert!(r.iter().any(|&(a, b)| a <= k && k <= b));
-        assert_eq!(spatial::cells(&p(&[500.0, -100.0])), vec![(1 << 30) - 1, 0]);
+        let old = Point::stored(Srid::Wgs84_2D, &[500.0, -100.0]).unwrap();
+        assert_eq!(spatial::cells(&old), vec![(1 << 30) - 1, 0]);
     }
 }
 
@@ -893,7 +896,7 @@ fn extreme_value(rng: &mut ChaCha8Rng, depth: u32) -> Value {
             let c: Vec<f64> = (0..srid.dims())
                 .map(|_| floats[pick(rng, floats.len())])
                 .collect();
-            point(srid, &c)
+            Value::Point(Box::new(Point::stored(srid, &c).unwrap()))
         }
         7 if depth < 3 => Value::List(
             (0..rng.random_range(0..3))
@@ -1405,4 +1408,636 @@ lpg_test! {
         // Both outcomes are exercised.
         assert!(ok > 3_000 && bad > 3_000, "{ok} accepted, {bad} rejected");
     }
+}
+
+/// Temporal texts of rmp #436 and the accepted forms of TS-21: the literal,
+/// the text, and the value it states as `<type name>:<lexical form>`, or
+/// `None` for a text that must be refused. A function and a typed text of
+/// an import read the same value, if its type is theirs.
+pub(crate) const STATED: &[(&str, &str, Option<&str>)] = &[
+    // An offset, a zone or a time that a local value cannot hold.
+    ("DATETIME", "2020-01-01T10:00+05:00[Europe/Berlin]", None),
+    ("DATETIME", "2020-01-01T10:00[Mars/Phobos]", None),
+    ("DATETIME", "2020-01-01T10:00+01:00[Mars/Phobos]", None),
+    ("DATETIME", "2020-01-01T10:00[+01:00]", None),
+    ("DATETIME", "2020-01-01T10:00[]", None),
+    ("DATETIME", "2020-01-01T10:00[!Europe/Berlin]", None),
+    (
+        "DATETIME",
+        "2020-01-01T10:00+01:00[Europe/Berlin][u-ca=hebrew]",
+        None,
+    ),
+    ("DATETIME", "2020-01-01T10:00+01:00[u-ca=hebrew]", None),
+    ("DATETIME", "9999-12-31T23:59:59-10:00", None),
+    (
+        "DATETIME",
+        "2020-01-01T10:00+01",
+        Some("ZONED DATETIME:2020-01-01T10:00:00+01:00"),
+    ),
+    (
+        "DATETIME",
+        "2020-01-01T10:00+0100",
+        Some("ZONED DATETIME:2020-01-01T10:00:00+01:00"),
+    ),
+    (
+        "DATETIME",
+        "2020-01-01T10:00+01:00",
+        Some("ZONED DATETIME:2020-01-01T10:00:00+01:00"),
+    ),
+    (
+        "DATETIME",
+        "2020-01-01T10:00-010030",
+        Some("ZONED DATETIME:2020-01-01T10:00:00-01:00:30"),
+    ),
+    (
+        "DATETIME",
+        "2020-01-01T10:00Z",
+        Some("ZONED DATETIME:2020-01-01T10:00:00+00:00"),
+    ),
+    (
+        "DATETIME",
+        "2020-01-01T10:00",
+        Some("LOCAL DATETIME:2020-01-01T10:00:00"),
+    ),
+    (
+        "DATETIME",
+        "2020-01-01 10:00",
+        Some("LOCAL DATETIME:2020-01-01T10:00:00"),
+    ),
+    (
+        "DATETIME",
+        "20200101T100000,5",
+        Some("LOCAL DATETIME:2020-01-01T10:00:00.5"),
+    ),
+    (
+        "DATETIME",
+        "2020-W01-3T10",
+        Some("LOCAL DATETIME:2020-01-01T10:00:00"),
+    ),
+    (
+        "DATETIME",
+        "2020-01-01",
+        Some("LOCAL DATETIME:2020-01-01T00:00:00"),
+    ),
+    (
+        "DATETIME",
+        "-000044-03-15T10:00",
+        Some("LOCAL DATETIME:-000044-03-15T10:00:00"),
+    ),
+    (
+        "DATETIME",
+        "2020-07-01T10:00[Europe/Berlin]",
+        Some("ZONED DATETIME:2020-07-01T10:00:00+02:00[Europe/Berlin]"),
+    ),
+    (
+        "DATETIME",
+        "2020-07-01T10:00+0200[Europe/Berlin]",
+        Some("ZONED DATETIME:2020-07-01T10:00:00+02:00[Europe/Berlin]"),
+    ),
+    // `Z` states the instant (RFC 9557).
+    (
+        "DATETIME",
+        "2020-07-01T10:00Z[Europe/Berlin]",
+        Some("ZONED DATETIME:2020-07-01T12:00:00+02:00[Europe/Berlin]"),
+    ),
+    // The two instants of a repeated local time, the first without an
+    // offset; a skipped one, which no offset can name.
+    (
+        "DATETIME",
+        "2020-10-25T02:30+02:00[Europe/Berlin]",
+        Some("ZONED DATETIME:2020-10-25T02:30:00+02:00[Europe/Berlin]"),
+    ),
+    (
+        "DATETIME",
+        "2020-10-25T02:30+01:00[Europe/Berlin]",
+        Some("ZONED DATETIME:2020-10-25T02:30:00+01:00[Europe/Berlin]"),
+    ),
+    (
+        "DATETIME",
+        "2020-10-25T02:30[Europe/Berlin]",
+        Some("ZONED DATETIME:2020-10-25T02:30:00+02:00[Europe/Berlin]"),
+    ),
+    (
+        "DATETIME",
+        "2020-03-29T02:30[Europe/Berlin]",
+        Some("ZONED DATETIME:2020-03-29T03:30:00+02:00[Europe/Berlin]"),
+    ),
+    ("DATETIME", "2020-03-29T02:30+01:00[Europe/Berlin]", None),
+    // An offset with seconds is written rounded to the minute.
+    (
+        "DATETIME",
+        "1800-01-01T00:00-00:37[Europe/Lisbon]",
+        Some("ZONED DATETIME:1800-01-01T00:00:00-00:37[Europe/Lisbon]"),
+    ),
+    ("DATETIME", "1800-01-01T00:00-00:36[Europe/Lisbon]", None),
+    ("TIME", "12:30+01", Some("ZONED TIME:12:30:00+01:00")),
+    ("TIME", "12:30+0100", Some("ZONED TIME:12:30:00+01:00")),
+    ("TIME", "12:30+01:00", Some("ZONED TIME:12:30:00+01:00")),
+    ("TIME", "12:30-00:00", Some("ZONED TIME:12:30:00+00:00")),
+    ("TIME", "12:30Z", Some("ZONED TIME:12:30:00+00:00")),
+    (
+        "TIME",
+        "12:30+01:00:30",
+        Some("ZONED TIME:12:30:00+01:00:30"),
+    ),
+    ("TIME", "12:30+25:00", Some("ZONED TIME:12:30:00+25:00")),
+    ("TIME", "12:30+26:00", None),
+    ("TIME", "12:30+1", None),
+    ("TIME", "12:30+01:0", None),
+    ("TIME", "12:30+01:00[Europe/Berlin]", None),
+    ("TIME", "12:30[Europe/Berlin]", None),
+    ("TIME", "2020-01-01T12:30", None),
+    ("TIME", "12:30", Some("LOCAL TIME:12:30:00")),
+    ("TIME", "T12:30", Some("LOCAL TIME:12:30:00")),
+    ("TIME", "1230", Some("LOCAL TIME:12:30:00")),
+    ("TIME", "12", Some("LOCAL TIME:12:00:00")),
+    (
+        "TIME",
+        "12:30:05.123456789",
+        Some("LOCAL TIME:12:30:05.123456789"),
+    ),
+    ("TIME", "12:30:05.1234567891", None),
+    ("TIME", "12:30:05.", None),
+    ("TIME", "12:30.5", None),
+    ("TIME", "12:3", None),
+    ("TIME", "TT12:30", None),
+    ("TIME", " 12:30", None),
+    ("TIME", "", None),
+    ("DATE", "2020-01-01T10:00+05:00", None),
+    ("DATE", "2020-01-01T00:00", None),
+    ("DATE", "2020-01-01[Europe/Berlin]", None),
+    ("DATE", "2020-01-01+01:00", None),
+    ("DATE", "2020-W01-03", None),
+    ("DATE", "2020W0103", None),
+    ("DATE", "2020-W01-8", None),
+    ("DATE", "2020-W54", None),
+    ("DATE", "2019-366", None),
+    ("DATE", "2020-0101", None),
+    ("DATE", "2020-02-30", None),
+    ("DATE", "2020-", None),
+    ("DATE", "02020-01-01", None),
+    ("DATE", "-000000-01-01", None),
+    ("DATE", "-2020-01-01", None),
+    ("DATE", "-010000-01-01", None),
+    ("DATE", "2020-Q2-1", None),
+    ("DATE", "2020-01-01", Some("DATE:2020-01-01")),
+    ("DATE", "+002020-01-01", Some("DATE:2020-01-01")),
+    ("DATE", "-009999-01-01", Some("DATE:-009999-01-01")),
+    ("DATE", "2020W013", Some("DATE:2020-01-01")),
+    ("DATE", "2020-366", Some("DATE:2020-12-31")),
+    ("DATE", "202002", Some("DATE:2020-02-01")),
+    // No leap second and no hour 24.
+    ("TIME", "23:59:60", None),
+    ("TIME", "23:59:60+00:00", None),
+    ("TIME", "24:00:00", None),
+    ("DATETIME", "2020-01-01T23:59:60", None),
+    ("DATETIME", "2016-12-31T23:59:60Z", None),
+    ("DATETIME", "2020-01-01T24:00", None),
+    // The sign of a component is the sign of its fraction.
+    (
+        "DURATION",
+        "P1DT2H3M-4.5S",
+        Some("DURATION(DAY TO SECOND):P1DT2H2M55.5S"),
+    ),
+    (
+        "DURATION",
+        "P1DT2H3M-0.5S",
+        Some("DURATION(DAY TO SECOND):P1DT2H2M59.5S"),
+    ),
+    (
+        "DURATION",
+        "-P1DT2H3M-4.5S",
+        Some("DURATION(DAY TO SECOND):-P1DT2H2M55.5S"),
+    ),
+    (
+        "DURATION",
+        "PT-0.5S",
+        Some("DURATION(DAY TO SECOND):-P0DT0H0M0.5S"),
+    ),
+    (
+        "DURATION",
+        "PT-1.5H",
+        Some("DURATION(DAY TO SECOND):-P0DT1H30M0S"),
+    ),
+    (
+        "DURATION",
+        "P1DT-2H3M4S",
+        Some("DURATION(DAY TO SECOND):P0DT22H3M4S"),
+    ),
+    ("DURATION", "P1DT2H3M4.-5S", None),
+    ("DURATION", "P1DT2H3M4.+5S", None),
+    ("DURATION", "P1Y+2M", None),
+    ("DURATION", "PT+1S", None),
+    ("DURATION", "P1Y-12M", Some("DURATION(YEAR TO MONTH):P0Y0M")),
+    ("DURATION", "P1Y", Some("DURATION(YEAR TO MONTH):P1Y0M")),
+    ("DURATION", "P14M", Some("DURATION(YEAR TO MONTH):P1Y2M")),
+    (
+        "DURATION",
+        "P0Y0MT1S",
+        Some("DURATION(DAY TO SECOND):P0DT0H0M1S"),
+    ),
+    ("DURATION", "P1YT0S", Some("DURATION(YEAR TO MONTH):P1Y0M")),
+    (
+        "DURATION",
+        "P1W",
+        Some("DURATION(DAY TO SECOND):P7DT0H0M0S"),
+    ),
+    (
+        "DURATION",
+        "PT36H",
+        Some("DURATION(DAY TO SECOND):P1DT12H0M0S"),
+    ),
+    (
+        "DURATION",
+        "PT1,5M",
+        Some("DURATION(DAY TO SECOND):P0DT0H1M30S"),
+    ),
+    (
+        "DURATION",
+        "+PT1S",
+        Some("DURATION(DAY TO SECOND):P0DT0H0M1S"),
+    ),
+    ("DURATION", "P1Y1D", None),
+    ("DURATION", "PT1.5H1M", None),
+    ("DURATION", "P1.5D", None),
+    ("DURATION", "PT1S1M", None),
+    ("DURATION", "PT1S1S", None),
+    ("DURATION", "P1DT", None),
+    ("DURATION", "P", None),
+    ("DURATION", "PT", None),
+    ("DURATION", "P1S", None),
+    ("DURATION", "PT1D", None),
+    ("DURATION", "PT.5S", None),
+    ("DURATION", "PT1.S", None),
+    ("DURATION", "PT1", None),
+    ("DURATION", "P1D ", None),
+    // Not ISO 8601.
+    ("DURATION", "1 day", None),
+    ("DURATION", "1 day ago", None),
+    ("DURATION", "5 years", None),
+    ("DURATION", "2h30m", None),
+    ("DURATION", "3 weeks", None),
+    ("DURATION", "1 year 2 months", None),
+];
+
+/// The type names a text of the literal `literal` can have.
+pub(crate) fn stated_types(literal: &str) -> &'static [&'static str] {
+    match literal {
+        "DATE" => &["DATE"],
+        "TIME" => &["LOCAL TIME", "ZONED TIME"],
+        "DATETIME" => &["LOCAL DATETIME", "ZONED DATETIME"],
+        _ => &["DURATION(YEAR TO MONTH)", "DURATION(DAY TO SECOND)"],
+    }
+}
+
+/// rmp #436: a typed text, the form of every import, gives the value it
+/// states or nothing.
+#[test]
+fn a_typed_temporal_text_is_the_value_it_states() {
+    use lexical::{NoContents, TypeName};
+    for (literal, text, want) in STATED {
+        for t in stated_types(literal) {
+            let got = lexical::parse(&TypeName::parse(t).unwrap(), text)
+                .map(|v| lexical::annotated(&v, &NoContents));
+            let want = want.filter(|w| w.starts_with(&format!("{t}:")));
+            assert_eq!(got.as_deref(), want, "{t} of {text:?}");
+        }
+    }
+}
+
+/// A second reader of the temporal texts of TS-21, written from its
+/// grammar alone: it matches the shape of a text, its digits replaced by
+/// `0`, with the list of accepted shapes, and tries every place where the
+/// parts of a text may meet.
+mod stated {
+    use super::*;
+
+    fn shape(text: &str) -> String {
+        let zero = |c: char| if c.is_ascii_digit() { '0' } else { c };
+        text.chars().map(zero).collect()
+    }
+
+    /// The numbers of `widths` digits in the digits of `text`.
+    fn numbers(text: &str, widths: &[usize]) -> Vec<i64> {
+        let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+        let mut at = 0;
+        let number = |w: &usize| {
+            at += w;
+            digits[at - w..at].parse().unwrap()
+        };
+        widths.iter().map(number).collect()
+    }
+
+    pub(super) fn date(text: &str) -> Option<Date> {
+        let civil = |n: &[i64], sign: i64| {
+            Date::new(i16::try_from(sign * n[0]).ok()?, n[1] as i8, n[2] as i8).ok()
+        };
+        let first = Date::new(1, 1, 1).unwrap();
+        match shape(text).as_str() {
+            "0000-00-00" | "00000000" => civil(&numbers(text, &[4, 2, 2]), 1),
+            "+000000-00-00" | "+0000000000" => civil(&numbers(text, &[6, 2, 2]), 1),
+            "-000000-00-00" | "-0000000000" if !text.starts_with("-000000") => {
+                civil(&numbers(text, &[6, 2, 2]), -1)
+            }
+            "0000-00" | "000000" => {
+                let n = numbers(text, &[4, 2]);
+                civil(&[n[0], n[1], 1], 1)
+            }
+            "0000" => civil(&[numbers(text, &[4])[0], 1, 1], 1),
+            "0000-000" | "0000000" => {
+                let n = numbers(text, &[4, 3]);
+                let year = first.with().year(n[0] as i16).build().ok()?;
+                let day = year.checked_add(jiff::Span::new().days(n[1] - 1)).ok()?;
+                (n[1] >= 1 && day.year() == year.year()).then_some(day)
+            }
+            s @ ("0000-W00" | "0000W00" | "0000-W00-0" | "0000W000") => {
+                let day = if s.ends_with("W00") {
+                    1
+                } else {
+                    numbers(text, &[4, 2, 1])[2]
+                };
+                let n = numbers(text, &[4, 2]);
+                // The Monday of week 1 is in the week of 4 January.
+                let fourth = Date::new(n[0] as i16, 1, 4).ok()?;
+                let monday = i64::from(fourth.weekday().to_monday_zero_offset());
+                let days = (n[1] - 1) * 7 + day - 1 - monday;
+                let d = fourth.checked_add(jiff::Span::new().days(days)).ok()?;
+                let ok = (1..=7).contains(&day)
+                    && n[1] >= 1
+                    && i64::from(d.iso_week_date().year()) == n[0];
+                ok.then_some(d)
+            }
+            _ => None,
+        }
+    }
+
+    fn time(text: &str) -> Option<Time> {
+        let (clock, nanos) = match text.split_once(['.', ',']) {
+            None => (text, 0),
+            Some((c, f)) => {
+                let digits = (1..=9).contains(&f.len()) && shape(f).bytes().all(|b| b == b'0');
+                if !digits || !matches!(shape(c).as_str(), "00:00:00" | "000000") {
+                    return None;
+                }
+                (
+                    c,
+                    f.parse::<i32>().unwrap() * 10_i32.pow(9 - f.len() as u32),
+                )
+            }
+        };
+        let widths = match shape(clock).as_str() {
+            "00" => 1,
+            "00:00" | "0000" => 2,
+            "00:00:00" | "000000" => 3,
+            _ => return None,
+        };
+        let mut n = numbers(clock, &[2, 2, 2][..widths]);
+        n.resize(3, 0);
+        if n[0] > 23 || n[1] > 59 || n[2] > 59 {
+            return None;
+        }
+        Time::new(n[0] as i8, n[1] as i8, n[2] as i8, nanos).ok()
+    }
+
+    fn offset(text: &str) -> Option<i64> {
+        if matches!(text, "Z" | "z") {
+            return Some(0);
+        }
+        let sign = if text.starts_with('-') { -1 } else { 1 };
+        let widths = match shape(text.get(1..)?).as_str() {
+            "00" => 1,
+            "00:00" | "0000" => 2,
+            "00:00:00" | "000000" => 3,
+            _ => return None,
+        };
+        let mut n = numbers(text, &[2, 2, 2][..widths]);
+        n.resize(3, 0);
+        let ok = text.starts_with(['+', '-']) && n[0] <= 25 && n[1] <= 59 && n[2] <= 59;
+        ok.then_some(sign * (n[0] * 3600 + n[1] * 60 + n[2]))
+    }
+
+    /// Every way to split `text` before one of its characters.
+    fn splits(text: &str) -> impl Iterator<Item = (&str, &str)> {
+        text.char_indices().map(|(i, _)| text.split_at(i))
+    }
+
+    fn zoned_time(text: &str) -> Option<Value> {
+        let text = text.strip_prefix(['T', 't']).unwrap_or(text);
+        if let Some(t) = time(text) {
+            return Some(Value::LocalTime(t));
+        }
+        splits(text).find_map(|(t, o)| {
+            Some(Value::ZonedTime(ZonedTime {
+                time: time(t)?,
+                offset: offset(o)? as i32,
+            }))
+        })
+    }
+
+    fn datetime(text: &str) -> Option<Value> {
+        let zoned = |ts, o: i64| {
+            let o = Offset::from_seconds(o as i32).unwrap();
+            Value::ZonedDateTime(Box::new(ZonedDateTime::with_offset(ts, o)))
+        };
+        // The instant of the local time `dt` at offset `o`, if jiff has it.
+        let instant = |dt: DateTime, o: i64| {
+            let unix = dt.duration_since(DateTime::constant(1970, 1, 1, 0, 0, 0, 0));
+            let nanos = unix.as_nanos() - i128::from(o) * 1_000_000_000;
+            Timestamp::from_nanosecond(nanos).ok()
+        };
+        if let Some((local, name)) = text.strip_suffix(']').and_then(|t| t.split_once('[')) {
+            let tz = TimeZone::get(name).ok()?;
+            let z = match datetime(local)? {
+                Value::LocalDateTime(dt) => dt.to_zoned(tz).ok()?,
+                Value::ZonedDateTime(z) => {
+                    let dt = z.zoned.datetime();
+                    let there = z.zoned.timestamp().to_zoned(tz);
+                    if there.datetime() != dt && !local.ends_with(['Z', 'z']) {
+                        return None;
+                    }
+                    there
+                }
+                _ => return None,
+            };
+            return Some(Value::ZonedDateTime(Box::new(ZonedDateTime::new(z))));
+        }
+        if let Some(d) = date(text) {
+            return Some(Value::LocalDateTime(d.to_datetime(Time::midnight())));
+        }
+        splits(text).find_map(|(d, rest)| {
+            let d = date(d)?;
+            match zoned_time(rest.strip_prefix(['T', 't', ' '])?).filter(|_| {
+                // Only one separator.
+                !rest[1..].starts_with(['T', 't'])
+            })? {
+                Value::LocalTime(t) => Some(Value::LocalDateTime(d.to_datetime(t))),
+                Value::ZonedTime(z) => {
+                    let o = i64::from(z.offset);
+                    Some(zoned(instant(d.to_datetime(z.time), o)?, o))
+                }
+                _ => None,
+            }
+        })
+    }
+
+    fn duration(text: &str) -> Option<Value> {
+        let sign = if text.starts_with('-') { -1 } else { 1 };
+        let body = text.strip_prefix(['+', '-']).unwrap_or(text);
+        let body = body.strip_prefix(['P', 'p'])?.to_ascii_uppercase();
+        let (day, time) = match body.split_once('T') {
+            Some((_, "")) => return None,
+            Some((d, t)) => (d, t),
+            None => (&*body, ""),
+        };
+        let (mut months, mut nanos) = (None, None);
+        for (part, letters) in [(day, "YMWD"), (time, "HMS")] {
+            let mut left = letters;
+            let mut tokens = part
+                .split_inclusive(|c: char| c.is_ascii_alphabetic())
+                .peekable();
+            while let Some(t) = tokens.next() {
+                let (number, letter) = t.split_at_checked(t.len() - 1)?;
+                left = &left[left.find(letter)? + 1..];
+                let fraction = letters == "HMS" && tokens.peek().is_none();
+                let (whole, part) = match number.split_once(['.', ',']) {
+                    None => (number, "0"),
+                    Some((w, f)) if fraction => (w, f),
+                    Some(_) => return None,
+                };
+                let digits = whole.strip_prefix('-').unwrap_or(whole);
+                let all = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+                if !all(digits) || !all(part) || part.len() > 9 {
+                    return None;
+                }
+                let n = format!("{digits}{part:0<9}").parse::<i128>().ok()?;
+                let n = if whole.starts_with('-') { -n } else { n };
+                let (sum, size) = match (letters, letter) {
+                    ("YMWD", "Y") => (&mut months, 12),
+                    ("YMWD", "M") => (&mut months, 1),
+                    (_, "W") => (&mut nanos, 604_800),
+                    (_, "D") => (&mut nanos, 86_400),
+                    (_, "H") => (&mut nanos, 3600),
+                    (_, "M") => (&mut nanos, 60),
+                    _ => (&mut nanos, 1),
+                };
+                *sum = Some(sum.unwrap_or(0) + n.checked_mul(size)?);
+            }
+        }
+        let ym = |m: i128| {
+            i64::try_from(sign * m / 1_000_000_000)
+                .ok()
+                .map(Value::YearToMonth)
+        };
+        match (months, nanos) {
+            (None, None) => None,
+            (Some(m), None) => ym(m),
+            (Some(m), Some(0)) if m != 0 => ym(m),
+            (Some(m), Some(_)) if m != 0 => None,
+            (_, Some(n)) => {
+                let n: i128 = sign * n;
+                let seconds = i64::try_from(n.div_euclid(1_000_000_000)).ok()?;
+                let nanos = n.rem_euclid(1_000_000_000) as u32;
+                Some(Value::DayToSecond(DayToSecond { seconds, nanos }))
+            }
+        }
+    }
+
+    /// The value of type `t` that `text` states.
+    pub(super) fn value(t: &str, text: &str) -> Option<Value> {
+        let v = match t {
+            "DATE" => Value::Date(date(text)?),
+            "LOCAL TIME" | "ZONED TIME" => zoned_time(text)?,
+            "LOCAL DATETIME" | "ZONED DATETIME" => datetime(text)?,
+            _ => duration(text)?,
+        };
+        (lexical::TypeName::of(&v).to_string() == t).then_some(v)
+    }
+}
+
+lpg_test! {
+    /// rmp #436: every temporal value reads back from its text; its text
+    /// with one character changed, added or removed is refused, or read as
+    /// what it states, as a second reader of the same grammar finds it.
+    fn a_changed_temporal_text_is_refused_or_read_as_what_it_states(ctx) {
+        let mut rng = ctx.stream("texts");
+        const CHARS: &[u8] = b"0123456789012345678901234567890123456789+-+-::..,TtZz PpYMWDHS[]/a\0";
+        let types = ["DATE", "LOCAL TIME", "ZONED TIME", "LOCAL DATETIME", "ZONED DATETIME",
+            "DURATION(YEAR TO MONTH)", "DURATION(DAY TO SECOND)"];
+        let same = |a: &Option<Value>, b: &Option<Value>| match (a, b) {
+            (Some(a), Some(b)) => bits_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        let (mut texts, mut read, mut changed) = (0, 0, 0);
+        while texts < 4_000 {
+            let v = random_value(&mut rng, 2);
+            let t = lexical::TypeName::of(&v);
+            let name = t.to_string();
+            if !types.contains(&name.as_str()) {
+                continue;
+            }
+            texts += 1;
+            let text = lexical::lexical(&v);
+            for r in [lexical::parse(&t, &text), stated::value(&name, &text)] {
+                assert!(same(&r, &Some(v.clone())), "{name} {text}: {r:?}");
+            }
+            for _ in 0..12 {
+                let mut b = text.clone().into_bytes();
+                let c = CHARS[rng.random_range(0..CHARS.len())];
+                let i = rng.random_range(0..b.len());
+                match rng.random_range(0..4) {
+                    0 => b.insert(i, c),
+                    1 => { b.remove(i); }
+                    _ => b[i] = c,
+                }
+                let new = String::from_utf8(b).unwrap();
+                for u in types {
+                    let got = lexical::parse(&lexical::TypeName::parse(u).unwrap(), &new);
+                    let want = stated::value(u, &new);
+                    assert!(same(&got, &want), "{u} {new:?} (from {text:?}): {got:?}, stated {want:?}");
+                    read += usize::from(got.is_some());
+                    changed += usize::from(got.is_some_and(|g| !same(&Some(g), &Some(v.clone()))));
+                }
+            }
+        }
+        // Many changed texts state another value, so the check is not empty.
+        assert!(read > 2_000 && changed > 1_000, "{read} read, {changed} of another value");
+    }
+}
+
+/// rmp #439: [`Point::new`] refuses a coordinate that is not finite and a
+/// latitude outside −90 to 90; the text of such a point is refused too; a
+/// stored one decodes as it was.
+#[test]
+fn an_impossible_point_is_not_made_but_decodes() {
+    for (srid, c) in [
+        (Srid::Cartesian2D, vec![f64::NAN, 0.0]),
+        (Srid::Cartesian3D, vec![0.0, 0.0, f64::NEG_INFINITY]),
+        (Srid::Wgs84_2D, vec![f64::INFINITY, 0.0]),
+        (Srid::Wgs84_2D, vec![0.0, 90.0_f64.next_up()]),
+        (Srid::Wgs84_3D, vec![0.0, -95.0, 1.0]),
+    ] {
+        assert_eq!(Point::new(srid, &c), None, "{srid:?} {c:?}");
+        let old = Value::Point(Box::new(Point::stored(srid, &c).unwrap()));
+        let text = lexical::lexical(&old);
+        assert_eq!(
+            lexical::parse(&lexical::TypeName::Point, &text),
+            None,
+            "{text}"
+        );
+        let mut b = Vec::new();
+        record::encode(&[], &[(1, old.clone())], &mut b).unwrap();
+        let (_, back) = record::decode(&b).unwrap();
+        assert!(identical(&back[0].1, &old), "{text}: {back:?}");
+    }
+    // One coordinate too few, or too many.
+    assert_eq!(Point::new(Srid::Wgs84_3D, &[0.0, 0.0]), None);
+    assert_eq!(Point::new(Srid::Wgs84_2D, &[0.0, 0.0, 0.0]), None);
+    let p = Point::new(Srid::Wgs84_3D, &[-190.5, -90.0, 7.0]).unwrap();
+    assert_eq!(p.coords(), [169.5, -90.0, 7.0]);
+    assert_eq!(
+        Point::new(Srid::Cartesian2D, &[-190.5, 91.0])
+            .unwrap()
+            .coords(),
+        [-190.5, 91.0]
+    );
 }

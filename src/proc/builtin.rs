@@ -505,7 +505,7 @@ fn point(args: &[Value]) -> Result<Value, Error> {
     c.extend(z);
     Point::new(srid, &c)
         .map(|p| Value::Point(Box::new(p)))
-        .ok_or_else(|| invalid("coordinates that do not fit the SRID"))
+        .ok_or_else(|| invalid("a coordinate that is not finite, or a latitude outside -90 to 90"))
 }
 
 fn point_arg(v: &Value) -> Result<Option<&Point>, Error> {

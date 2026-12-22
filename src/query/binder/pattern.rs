@@ -1271,6 +1271,13 @@ impl Binder<'_> {
         let mut new_names: Vec<(Box<str>, Slot)> = Vec::new();
         for Spanned(p, pspan) in patterns {
             let mut prev = self.at(p.start.1, |b| {
+                // A path of one node inserts it: a bound variable there
+                // would insert nothing (rmp #447).
+                if let (true, Some(Spanned(name, _))) = (p.steps.is_empty(), &p.start.0.variable)
+                    && (b.lookup(name).is_some() || local.iter().any(|(n, _)| n == name))
+                {
+                    return Err(rule(&format!("the variable '{name}' is already bound")));
+                }
                 b.insert_node(&p.start.0, graph, &mut out, &mut local, &mut new_names)
             })?;
             for (Spanned(e, espan), Spanned(n, nspan)) in &p.steps {
@@ -1297,7 +1304,9 @@ impl Binder<'_> {
         Ok(out)
     }
 
-    fn insert_props(
+    /// The properties of an inserted element, or of `SET v = {…}`; 22G0M
+    /// for a key given twice.
+    pub(super) fn insert_props(
         &mut self,
         props: Option<&Vec<Spanned<ast::PropertyKeyValuePair>>>,
     ) -> Result<Vec<(Name, Expr)>, Error> {
@@ -1357,6 +1366,10 @@ impl Binder<'_> {
                 });
                 local.push((name.clone(), out.nodes.len() - 1));
                 return Ok(out.nodes.len() - 1);
+            }
+            // Not in `local`, so an edge of this INSERT.
+            if new_names.iter().any(|(n, _)| n == name) {
+                return Err(rule(&format!("'{name}' is not a node variable")));
             }
         }
         let labels: Vec<Name> = n

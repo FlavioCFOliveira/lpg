@@ -164,7 +164,7 @@ fn point_value(rng: &mut ChaCha8Rng) -> Value {
         Srid::Wgs84_3D,
     ][rng.random_range(0..4)];
     let c: Vec<f64> = (0..srid.dims())
-        .map(|_| [0.0, -0.0, 1.0, -1.0, 2.5, f64::NAN][rng.random_range(0..6)])
+        .map(|_| [0.0, -0.0, 1.0, -1.0, 2.5, 90.0][rng.random_range(0..6)])
         .collect();
     point(srid, &c)
 }

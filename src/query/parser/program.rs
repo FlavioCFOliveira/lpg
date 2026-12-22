@@ -31,7 +31,7 @@ impl Parser<'_> {
         Ok(Program {
             activity,
             session_close,
-            invalid_escapes: std::mem::take(&mut self.invalid_escapes),
+            invalid: std::mem::take(&mut self.invalid),
         })
     }
 

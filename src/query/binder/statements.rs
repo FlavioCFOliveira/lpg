@@ -119,6 +119,23 @@ impl Binder<'_> {
         self.bind_block(p, true)
     }
 
+    /// The nested query specification of `what`, which holds only query
+    /// statements (ISO/IEC 39075 `<nested query specification>`): the parser
+    /// accepts any procedure there, so one that modifies data, at any depth,
+    /// fails with 42000 here (rmp #440).
+    pub(super) fn bind_query_body(&mut self, p: &ast::Procedure, what: &str) -> Result<(), Error> {
+        let outer = std::mem::replace(&mut self.writes, false);
+        let r = self.bind_nested(p);
+        let wrote = std::mem::replace(&mut self.writes, outer);
+        r?;
+        if wrote {
+            return Err(rule(&format!(
+                "{what} may not modify data: its nested query is a query"
+            )));
+        }
+        Ok(())
+    }
+
     /// A statement block (`GQL.g4` `statementBlock: statement
     /// nextStatement*`; GQ20, rmp #203): the statements continue one
     /// pipeline over one frame, as linear composition does. After each
@@ -284,15 +301,16 @@ impl Binder<'_> {
 
     /// `LET x = e, …` (GQ09, rmp #204): each definition binds a new value
     /// variable to its expression, evaluated per row over the variables
-    /// visible before it (the earlier definitions of the same statement
-    /// included), and keeps every visible variable. Each binds to a
-    /// [`Part::Project`] that adds its one slot and keeps the row, so
-    /// later definitions and statements read it. A variable already bound
+    /// visible before the statement, and keeps every visible variable. A
+    /// definition does not see the others of its statement (rmp #448).
+    /// Each binds to a [`Part::Project`] that adds its one slot and keeps
+    /// the row, so later statements read it. A variable already bound
     /// fails with 42000, an aggregate with 42000 (`bind_value`). The
     /// written form `VALUE x = e` is the same; `VALUE x :: type = e`,
     /// which needs a value type check, is not supported.
     fn bind_let(&mut self, defs: &[Spanned<ast::LetVariableDef>]) -> Result<(), Error> {
         gate("GQ09")?;
+        let mut new: Vec<(Box<str>, Slot)> = Vec::new();
         for Spanned(d, span) in defs {
             self.at(*span, |b| {
                 let (var, value): (&Spanned<ast::Ident>, &Spanned<ast::Expr>) = match d {
@@ -313,7 +331,7 @@ impl Binder<'_> {
                 };
                 let e = b.bind_value(value)?;
                 let name = &var.0;
-                if b.lookup(name).is_some() {
+                if b.lookup(name).is_some() || new.iter().any(|(n, _)| n == name) {
                     return Err(b.locate(
                         rule(&format!("the variable '{name}' is already bound")),
                         var.1,
@@ -324,7 +342,7 @@ impl Binder<'_> {
                     _ => (VarKind::Value, Ty::Any, None),
                 };
                 let slot = b.slot(name, kind, ty, graph);
-                b.scope.push((name.clone(), slot));
+                new.push((name.clone(), slot));
                 b.parts.push(Part::Project(Project {
                     items: vec![(slot, e)],
                     aggregates: Vec::new(),
@@ -336,6 +354,7 @@ impl Binder<'_> {
                 Ok(())
             })?;
         }
+        self.scope.extend(new);
         Ok(())
     }
 
@@ -706,13 +725,7 @@ impl Binder<'_> {
                 properties,
             } => {
                 let s = self.element(&variable.0)?;
-                let mut props = Vec::new();
-                for Spanned(kv, span) in properties {
-                    let key = self.prop_key(&kv.name.0);
-                    let v = self.at(*span, |b| b.bind_value(&kv.value))?;
-                    props.push((key, v));
-                }
-                Ok(SetItem::All(s, props))
+                Ok(SetItem::All(s, self.insert_props(Some(properties))?))
             }
             ast::SetItem::Label { variable, label } => {
                 let (s, l) = self.label_item(&variable.0, &label.0)?;
@@ -846,8 +859,11 @@ impl Binder<'_> {
             None => None,
             Some(h) => {
                 let mut ctx = ExprCtx::aggregating(&mut aggs);
-                let e = self.at(h.1, |b| b.bind_expr(&h.0, &mut ctx))?;
-                Some(e)
+                Some(self.at(h.1, |b| {
+                    let e = b.bind_expr(&h.0, &mut ctx)?;
+                    b.boolean(&e, "HAVING")?;
+                    Ok(e)
+                })?)
             }
         };
         let grouped = !aggs.is_empty() || having.is_some();
@@ -965,7 +981,9 @@ impl Binder<'_> {
                             Ok(())
                         })?;
                     }
-                    self.at(query.1, |b| b.bind_nested(&query.0))?;
+                    self.at(query.1, |b| {
+                        b.bind_query_body(&query.0, "a SELECT statement")
+                    })?;
                 }
             }
             if let Some(w) = &body.where_clause {

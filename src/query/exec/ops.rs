@@ -40,7 +40,7 @@ use super::{BATCH, Batch, Cx, Held, Operator, Workspace, row_bytes, take, value_
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::aggregate::{Accumulator, AggKind};
-use crate::query::expr::{Env, Expr, Slot, admit, condition, eval, is_true};
+use crate::query::expr::{Env, Expr, Slot, admit, condition, eval};
 use crate::query::plan::{BOTH, Node, Op, Seek};
 use crate::storage::error::Error as StorageError;
 use crate::storage::graph::{Adj, IN, OUT, element_of};
@@ -1218,11 +1218,11 @@ impl Operator for Call {
 ///
 /// # Errors
 ///
-/// 22N11 past them; 50N00 for a row of another width.
+/// 22N11 past them or for a record with a repeated field; 50N00 for a row of another width.
 fn accepted(row: Vec<Value>, columns: usize) -> Result<Vec<Value>, Error> {
     let refused = row
         .iter()
-        .find_map(|v| limits::measure(v, limits::MAX_BYTES).err())
+        .find_map(|v| limits::enter(v, limits::MAX_BYTES).err())
         .map(|r| super::refused("a value returned by a procedure", r))
         .or_else(|| {
             (row.len() != columns).then(|| {
@@ -1578,7 +1578,7 @@ impl Aggregate {
         }
         if let Some(h) = &self.having {
             let mark = cx.mark();
-            let keep = is_true(&eval(h, &row, cx)?);
+            let keep = condition(&eval(h, &row, cx)?)?;
             cx.forget(mark);
             if !keep {
                 return Ok(None);

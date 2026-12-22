@@ -771,11 +771,15 @@ fn a_named_id_column_is_stored_typed_by_id_type() {
 
 /// DECISIONs 445 and 448: a `point` or `point[]` property holding a point
 /// with a non-finite coordinate is an `lpg:` column in a CSV export; a
-/// finite one stays a Neo4j `point` column; all round-trip.
+/// finite one stays a Neo4j `point` column. Only a database written before
+/// rmp #439 holds one: the import refuses it, and reads the finite ones.
 #[test]
 fn a_point_column_with_a_non_finite_coordinate_is_an_lpg_column() {
     use crate::types::Srid;
-    let pt = |x: f64| crate::test_support::r#gen::values::point(Srid::Cartesian2D, &[x, 1.0]);
+    let pt = |x: f64| {
+        let p = crate::types::Point::stored(Srid::Cartesian2D, &[x, 1.0]);
+        Value::Point(Box::new(p.unwrap()))
+    };
     let (d, e) = crate::tx::tests::db();
     let dir = files_dir(&d, "x");
     let nodes: Vec<GenNode> = [f64::NAN, 2.0]
@@ -795,7 +799,6 @@ fn a_point_column_with_a_non_finite_coordinate_is_an_lpg_column() {
         })
         .collect();
     load_generated(&e, DEFAULT_GRAPH_ID, &nodes, &[]);
-    let want = content(&e, DEFAULT_GRAPH_ID);
     let names = export_graph(&e, DEFAULT_GRAPH_ID, Format::Csv, &dir, "p");
     let head = std::fs::read_to_string(dir.join(&names[0])).unwrap();
     let head = head.lines().next().unwrap().to_owned();
@@ -804,7 +807,28 @@ fn a_point_column_with_a_non_finite_coordinate_is_an_lpg_column() {
         "{head}"
     );
     assert!(head.contains("ok:point"), "{head}");
+    let mut r = request(Format::Csv, "/public/back", &dir, &names, "r");
     let g = new_graph(&e, "back");
-    import(&e, &request(Format::Csv, "/public/back", &dir, &names, "r")).unwrap();
+    r.on_invalid = OnInvalid::Skip;
+    let s = import(&e, &r).unwrap();
+    assert_eq!((s.nodes, s.invalid), (0, 2));
+    assert!(content(&e, g).nodes.is_empty());
+    let finite: Vec<GenNode> = nodes
+        .into_iter()
+        .map(|mut n| {
+            n.props.retain(|(k, _)| k == "uid" || k == "ok");
+            n
+        })
+        .collect();
+    let g = new_graph(&e, "finite");
+    load_generated(&e, g, &finite, &[]);
+    let want = content(&e, g);
+    let names = export_graph(&e, g, Format::Csv, &dir, "f");
+    let g = new_graph(&e, "again");
+    import(
+        &e,
+        &request(Format::Csv, "/public/again", &dir, &names, "r2"),
+    )
+    .unwrap();
     assert_same(&want, &content(&e, g), "points");
 }

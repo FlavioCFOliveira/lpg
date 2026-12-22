@@ -556,6 +556,7 @@ impl Parser<'_> {
             _ => return self.fail(Expected::Token(T::Integer)),
         };
         let t = self.bump();
+        self.check_integer(t);
         let text = t.text(self.text);
         let digits = if radix == 10 { text } else { &text[2..] };
         Ok(Spanned(

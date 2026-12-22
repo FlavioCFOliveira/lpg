@@ -198,12 +198,15 @@ fn ts21_point() {
         "POINT",
         "{srid: 4979, x: 1.0, y: 2.0, z: 3.0}",
     );
-    row(
-        &point(Srid::Cartesian2D, &[f64::NAN, f64::NEG_INFINITY]),
-        "POINT",
-        "{srid: 7203, x: NaN, y: -Infinity}",
+    // A point stored before rmp #439 is written, and not read back.
+    let old = Point::stored(Srid::Cartesian2D, &[f64::NAN, f64::NEG_INFINITY]).unwrap();
+    assert_eq!(
+        lexical(&Value::Point(Box::new(old))),
+        "{srid: 7203, x: NaN, y: -Infinity}"
     );
     for bad in [
+        "{srid: 7203, x: NaN, y: -Infinity}",
+        "{srid: 4326, x: 0.0, y: 90.5}",
         "{srid: 4326, x: 1.0, y: 2.0, z: 3.0}",
         "{srid: 7203, x: 1.0, x: 2.0, y: 1.0}",
         "{srid: 1, x: 1.0, y: 2.0}",

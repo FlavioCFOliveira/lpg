@@ -77,6 +77,8 @@ mod value_query_tests;
 pub(crate) mod write;
 #[cfg(test)]
 mod write_delete_tests;
+#[cfg(test)]
+mod wrong_data_tests;
 
 /// The operators' spill counters, for the RAM-bound test (rmp #96).
 #[cfg(test)]
@@ -1467,7 +1469,7 @@ pub(crate) struct Compiled {
 /// 22N11, "invalid argument", naming the parameter, never its value.
 fn check_params(params: &Params) -> Result<(), Error> {
     for (name, v) in params {
-        limits::measure(v, limits::MAX_BYTES)
+        limits::enter(v, limits::MAX_BYTES)
             .map_err(|r| refused(&format!("the parameter ${name}"), r))?;
     }
     Ok(())
@@ -1481,6 +1483,7 @@ pub(crate) fn refused(what: &str, r: Refused) -> Error {
         Refused::Path => "holds a path that does not alternate nodes and edges from a node to a \
                           node"
             .to_owned(),
+        Refused::Field => "holds a record with two fields of one name".to_owned(),
     };
     Error::new(codes::C22N11, format!("invalid argument: {what} {why}"))
 }

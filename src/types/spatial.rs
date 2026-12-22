@@ -105,10 +105,40 @@ pub struct Point {
 }
 
 impl Point {
-    /// A point in `srid` with `coords`, one per dimension; `None` if their
-    /// number does not match the system.
+    /// The point at `coords` in `srid`, one coordinate per dimension: x, y
+    /// and z, which are the longitude and the latitude in degrees and the
+    /// height in metres in a geographic system.
+    ///
+    /// A longitude outside −180 to 180 is replaced by the longitude of the
+    /// same meridian inside it: 181 becomes −179. `None` if the number of
+    /// coordinates does not match the system, if one is NaN or infinite, or
+    /// if a latitude is outside −90 to 90. These are Neo4j's rules.
     #[must_use]
     pub fn new(srid: Srid, coords: &[f64]) -> Option<Point> {
+        let mut p = Point::stored(srid, coords)?;
+        if !coords.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        if srid.geographic() {
+            let [lon, lat, _] = &mut p.coords;
+            if lat.abs() > 90.0 {
+                return None;
+            }
+            if lon.abs() > 180.0 {
+                *lon %= 360.0;
+                if lon.abs() > 180.0 {
+                    *lon -= 360.0_f64.copysign(*lon);
+                }
+            }
+        }
+        Some(p)
+    }
+
+    /// The point of a stored record. It may be one that [`Point::new`]
+    /// refuses: until rmp #439 a point with any coordinates was stored, and
+    /// such a record must still be read as it is. `None` only if the number
+    /// of coordinates does not match the system.
+    pub(crate) fn stored(srid: Srid, coords: &[f64]) -> Option<Point> {
         if coords.len() != srid.dims() {
             return None;
         }
@@ -167,7 +197,8 @@ impl Point {
 
     /// Parses a lexical form of [`Point::lexical`]: `srid`, `x`, `y` and,
     /// in 3D, `z`, each once, in any order, the coordinates in the float
-    /// form; spaces around each part are ignored. `None` otherwise.
+    /// form; spaces around each part are ignored. `None` otherwise, and for
+    /// coordinates that [`Point::new`] refuses.
     pub(crate) fn parse(text: &str) -> Option<Point> {
         let body = text.trim().strip_prefix('{')?.strip_suffix('}')?;
         let mut srid = None;
@@ -502,8 +533,8 @@ pub(crate) fn distance_boxes(center: &Point, radius: f64) -> Vec<(Point, Point)>
         let lo: Vec<f64> = c.iter().map(|&x| x - pad(radius, x)).collect();
         let hi: Vec<f64> = c.iter().map(|&x| x + pad(radius, x)).collect();
         return vec![(
-            Point::new(s, &lo).expect("same dimensions"),
-            Point::new(s, &hi).expect("same dimensions"),
+            Point::stored(s, &lo).expect("same dimensions"),
+            Point::stored(s, &hi).expect("same dimensions"),
         )];
     }
     let c = canonical(center);
@@ -559,8 +590,8 @@ pub(crate) fn distance_boxes(center: &Point, radius: f64) -> Vec<(Point, Point)>
                 hi.push(h_hi);
             }
             (
-                Point::new(s, &lo).expect("same dimensions"),
-                Point::new(s, &hi).expect("same dimensions"),
+                Point::stored(s, &lo).expect("same dimensions"),
+                Point::stored(s, &hi).expect("same dimensions"),
             )
         })
         .collect()

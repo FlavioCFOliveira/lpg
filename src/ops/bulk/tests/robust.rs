@@ -1923,3 +1923,263 @@ fn a_dump_with_a_broken_catalog_is_refused_and_changes_nothing() {
     }
     assert_usable(&e, "after the refusals");
 }
+
+/// The formats whose values are typed texts.
+const TEXT_FORMATS: [Format; 3] = [Format::Csv, Format::JsonLines, Format::GraphMl];
+
+/// A file of `format` with one node for each typed text of `values`, its
+/// index as `uid` and the text as `v`.
+fn typed_texts(format: Format, values: &[(String, String)]) -> String {
+    let xml = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('"', "&quot;")
+    };
+    let mut out = String::new();
+    match format {
+        Format::Csv => out.push_str(":ID,uid:int,v:lpg:annotated\n"),
+        Format::GraphMl => out.push_str(
+            "<graphml xmlns=\"http://graphml.graphdrawing.org/xmlns\" \
+             xmlns:l=\"https://crates.io/crates/lpg/graphml\">\
+             <key id=\"uid\" for=\"node\" attr.name=\"uid\" attr.type=\"long\"/>\
+             <key id=\"v\" for=\"node\" attr.name=\"v\" attr.type=\"string\"/><graph>",
+        ),
+        _ => {}
+    }
+    for (i, (t, text)) in values.iter().enumerate() {
+        out.push_str(&match format {
+            Format::Csv => format!("{i},{i},\"{t}:{}\"\n", text.replace('"', "\"\"")),
+            Format::JsonLines => {
+                serde_json::json!({
+                    "type": "node", "id": i.to_string(),
+                    "properties": {"uid": i, "v": {"$lpg_type": t, "$value": text}},
+                })
+                .to_string()
+                    + "\n"
+            }
+            _ => format!(
+                "<node id=\"{i}\"><data key=\"uid\">{i}</data>\
+                 <data key=\"v\" l:type=\"{}\">{}</data></node>",
+                xml(t),
+                xml(text)
+            ),
+        });
+    }
+    if format == Format::GraphMl {
+        out.push_str("</graph></graphml>");
+    }
+    out
+}
+
+/// Imports `values` from each format in both modes, skipping invalid
+/// records, and requires of each the value `want` as its annotated text, or
+/// no node for `None`.
+fn typed_texts_import_as(values: &[(String, String)], want: &[Option<&str>]) {
+    use crate::types::lexical::{NoContents, annotated};
+    for format in TEXT_FORMATS {
+        let text = typed_texts(format, values);
+        for mode in MODES {
+            let (d, e) = crate::tx::tests::db();
+            let dir = files_dir(&d, "x");
+            let mut req = write_input(&dir, format, text.as_bytes(), mode);
+            req.on_invalid = OnInvalid::Skip;
+            let s = import(&e, &req).unwrap();
+            let kept = want.iter().flatten().count() as u64;
+            let mut got = vec![None; want.len()];
+            for (uid, _, props) in content(&e, DEFAULT_GRAPH_ID).nodes {
+                let v = &props.iter().find(|(k, _)| k == "v").unwrap().1;
+                got[uid as usize] = Some(annotated(v, &NoContents));
+            }
+            for ((v, got), want) in values.iter().zip(&got).zip(want) {
+                assert_eq!(got.as_deref(), *want, "{format:?} {mode:?}: {v:?}");
+            }
+            assert_eq!(
+                (s.nodes, s.invalid),
+                (kept, want.len() as u64 - kept),
+                "{format:?}"
+            );
+        }
+    }
+}
+
+/// rmp #436: a typed temporal text of an import is the value a literal of
+/// the same text gives, or an invalid record.
+#[test]
+fn an_imported_temporal_text_is_the_value_it_states() {
+    use crate::types::tests::{STATED, stated_types};
+    let (mut values, mut want) = (Vec::new(), Vec::new());
+    for (literal, text, stated) in STATED {
+        // An empty CSV field is no value at all.
+        for t in stated_types(literal) {
+            values.push(((*t).to_owned(), (*text).to_owned()));
+            want.push(stated.filter(|w| w.starts_with(&format!("{t}:"))));
+        }
+    }
+    typed_texts_import_as(&values, &want);
+}
+
+/// rmp #439: an impossible point is an invalid record in each text format;
+/// a longitude outside its range is wrapped. (A record with a repeated field
+/// needs no such test: no property holds a record.)
+#[test]
+fn an_impossible_point_is_an_invalid_record() {
+    let cases = [
+        ("POINT", "{srid: 7203, x: NaN, y: 0.0}", None),
+        ("POINT", "{srid: 9157, x: 0.0, y: 0.0, z: Infinity}", None),
+        ("POINT", "{srid: 4326, x: 0.0, y: 90.5}", None),
+        ("POINT", "{srid: 4979, x: 0.0, y: -91.0, z: 0.0}", None),
+        (
+            "LIST<POINT>",
+            "[POINT '{srid: 4326, x: 0.0, y: 91.0}']",
+            None,
+        ),
+        (
+            "POINT",
+            "{srid: 4326, x: 180.0, y: 90.0}",
+            Some("POINT:{srid: 4326, x: 180.0, y: 90.0}"),
+        ),
+        (
+            "POINT",
+            "{srid: 4326, x: 181.0, y: -90.0}",
+            Some("POINT:{srid: 4326, x: -179.0, y: -90.0}"),
+        ),
+    ];
+    let values: Vec<_> = cases
+        .iter()
+        .map(|c| (c.0.to_owned(), c.1.to_owned()))
+        .collect();
+    typed_texts_import_as(&values, &cases.map(|c| c.2));
+}
+
+/// rmp #439: a Neo4j point map that states no possible point, or states
+/// one twice or in part, is an invalid record.
+#[test]
+fn a_neo4j_point_map_is_read_whole_or_refused() {
+    for mode in MODES {
+        let (d, e) = crate::tx::tests::db();
+        let dir = files_dir(&d, "x");
+        for (map, want) in [
+            ("{x:1.0,y:2.0}", Some("{srid: 7203, x: 1.0, y: 2.0}")),
+            (
+                "{longitude:-190,latitude:90}",
+                Some("{srid: 4326, x: 170.0, y: 90.0}"),
+            ),
+            (
+                "{x:1,y:2,z:3,crs:'wgs-84-3d'}",
+                Some("{srid: 4979, x: 1.0, y: 2.0, z: 3.0}"),
+            ),
+            ("{x:NaN,y:0}", None),
+            ("{x:inf,y:0}", None),
+            ("{x:1e999,y:0}", None),
+            ("{latitude:91,longitude:0}", None),
+            ("{x:0,y:-90.5,crs:wgs-84}", None),
+            ("{x:1,y:2,x:3}", None),
+            ("{x:1,y:2,X:3}", None),
+            ("{x:1,y:2,longitude:3}", None),
+            ("{x:1,longitude:3,latitude:4}", None),
+            ("{x:1,y:2,z:3,height:4}", None),
+            ("{x:1,y:2,w:3}", None),
+            ("{x:1,y:2,z}", None),
+            ("{x:1,y:2,z:}", None),
+            ("{x:1,y:2,}", None),
+        ] {
+            let text = format!(":ID,p:point\n1,\"{map}\"\n");
+            let r = import(&e, &write_input(&dir, Format::Csv, text.as_bytes(), mode));
+            match want {
+                None => assert_eq!(r.expect_err(map).code(), "22018", "{map}"),
+                Some(want) => {
+                    r.unwrap_or_else(|err| panic!("{map}: {err}"));
+                    let q = crate::query::exec::tests::support::rows;
+                    let r = q(&e, "MATCH (n) RETURN n.p AS p");
+                    assert_eq!(crate::types::lexical::lexical(&r[0][0]), want, "{map}");
+                    q(&e, "MATCH (n) DELETE n");
+                }
+            }
+            assert_eq!(size(&e), (0, 0), "{map}");
+        }
+    }
+}
+
+/// rmp #445: a label, an edge type or a property name that is empty or
+/// holds U+0000 makes its record invalid in each format that can write it.
+#[test]
+fn an_empty_or_nul_name_is_an_invalid_record() {
+    let (d, e) = crate::tx::tests::db();
+    let dir = files_dir(&d, "x");
+    let node = |labels: &str, props: &str| {
+        format!(
+            "{{\"type\":\"node\",\"id\":\"1\",\"labels\":[{labels}],\"properties\":{{{props}}}}}\n"
+        )
+    };
+    for name in ["\"\"", "\"a\\u0000b\""] {
+        let edge = format!(
+            "{}{{\"type\":\"relationship\",\"id\":\"2\",\"label\":{name},\
+             \"start\":{{\"id\":\"1\"}},\"end\":{{\"id\":\"1\"}}}}\n",
+            node("", "")
+        );
+        for text in [node(name, ""), node("", &format!("{name}:1")), edge] {
+            refused(&e, &dir, Format::JsonLines, text.as_bytes(), "22N11", &text);
+        }
+    }
+    for text in [
+        ":ID,:LABEL\n1,A;\n",
+        ":ID,:LABEL\n1,a\0b\n",
+        ":ID,a\0b\n1,x\n",
+    ] {
+        refused(&e, &dir, Format::Csv, text.as_bytes(), "22N11", text);
+    }
+    let xml = "<graphml xmlns=\"http://graphml.graphdrawing.org/xmlns\">\
+        <key id=\"k\" attr.name=\"\"/><graph><node id=\"1\">\
+        <data key=\"k\">x</data></node></graph></graphml>";
+    refused(
+        &e,
+        &dir,
+        Format::GraphMl,
+        xml.as_bytes(),
+        "22N11",
+        "GraphML",
+    );
+    assert_intact(&e, "after the refused imports");
+}
+
+/// rmp #439, #445: a database written before the names and the points were
+/// checked is exported with what it holds; an import into a new database
+/// refuses the export.
+#[test]
+fn old_names_and_points_are_exported() {
+    use crate::catalog::TokenKind;
+    let (d, e) = crate::tx::tests::db();
+    let dir = files_dir(&d, "x");
+    let old = crate::types::Point::stored(crate::types::Srid::Wgs84_2D, &[500.0, 91.0]).unwrap();
+    let old = Value::Point(Box::new(old));
+    let label = e.create_token(TokenKind::Label, "").unwrap();
+    let key = e.create_token(TokenKind::PropertyKey, "a\0b").unwrap();
+    let uid = e.token(TokenKind::PropertyKey, "uid").unwrap();
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+    let mut props = vec![(key, old.clone()), (uid, Value::Int(0))];
+    props.sort_by_key(|p| p.0);
+    tx.create_node(&g, &[label], &props).unwrap();
+    tx.commit().unwrap();
+    let held = content(&e, DEFAULT_GRAPH_ID).nodes;
+    assert_eq!(held[0].1, [""]);
+    assert_eq!(held[0].2[0], ("a\0b".to_owned(), old));
+    for format in [Format::Csv, Format::JsonLines, Format::Dump] {
+        let names = export_graph(&e, DEFAULT_GRAPH_ID, format, &dir, &format!("{format:?}"));
+        let bytes = std::fs::read(dir.join(&names[0])).unwrap();
+        let point = b"{srid: 4326, x: 500.0, y: 91.0}";
+        let written = format == Format::Dump || bytes.windows(point.len()).any(|w| w == point);
+        assert!(written, "{format:?}");
+        let (_d, new) = crate::tx::tests::db();
+        let g = new_graph(&new, "back");
+        let req = request(
+            format,
+            "/public/back",
+            &dir,
+            &names,
+            &format!("{format:?}-r"),
+        );
+        assert!(import(&new, &req).is_err(), "{format:?}");
+        assert!(content(&new, g).nodes.is_empty(), "{format:?}");
+    }
+}

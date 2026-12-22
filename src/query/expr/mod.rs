@@ -12,8 +12,9 @@
 //!
 //! * **Three-valued logic.** A boolean is `Value::Bool` or `Value::Null`
 //!   (UNKNOWN). `AND`, `OR`, `NOT` and `IS [NOT] TRUE | FALSE | UNKNOWN`
-//!   follow the truth tables of ISO/IEC 39075 (and SQL); filters keep only
-//!   TRUE ([`is_true`]).
+//!   follow the truth tables of ISO/IEC 39075 (and SQL); filters and `CASE`
+//!   branches take only TRUE, and refuse a value that is not a truth value
+//!   ([`condition`]).
 //! * **Comparison** (IV002, IV010; user decision 2026-10-07): values of
 //!   different type groups ([`crate::types::Group`]) are not comparable,
 //!   so `=` is FALSE and `<`, `<=`, `>`, `>=` are NULL; integers and floats
@@ -412,13 +413,15 @@ pub(crate) fn type_name(v: &Value) -> &'static str {
     }
 }
 
-/// Whether a filter keeps a row: only TRUE.
+/// Whether a comparison's result is TRUE. A value that a statement supplies
+/// as a condition goes to [`condition`], which refuses one that is not a
+/// truth value (rmp #438).
 pub(crate) fn is_true(v: &Value) -> bool {
     matches!(v, Value::Bool(true))
 }
 
-/// The truth of a search condition's value: TRUE keeps the row, FALSE and
-/// NULL (unknown) drop it.
+/// The truth of a search condition's value: TRUE keeps the row, or takes
+/// the branch of a `CASE`; FALSE and NULL (unknown) do not.
 ///
 /// # Errors
 ///
@@ -924,7 +927,7 @@ pub(crate) fn eval(e: &Expr, row: &[Value], env: &mut dyn Env) -> Result<Value, 
         }
         Expr::Case(whens, otherwise) => {
             for (c, r) in whens {
-                if is_true(&eval(c, row, env)?) {
+                if condition(&eval(c, row, env)?)? {
                     return eval(r, row, env);
                 }
             }
@@ -1055,7 +1058,7 @@ impl Expr {
             | Expr::SessionUser
             | Expr::Prop(..)
             | Expr::Labels(..) => constant = false,
-            Expr::Call(f, _) if !functions::row(*f).deterministic => constant = false,
+            Expr::Call(f, args) if !functions::deterministic(*f, args) => constant = false,
             _ => {}
         });
         constant

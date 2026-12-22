@@ -283,7 +283,7 @@ fn let_and_filter() {
         );
     }
     assert_eq!(
-        rows(&e, "LET a = 1, b = a + 1 RETURN a, b"),
+        rows(&e, "LET a = 1, c = 3 LET b = a + 1 RETURN a, b"),
         vec![vec![int(1), int(2)]]
     );
     assert_eq!(rows(&e, "LET VALUE a = 5 RETURN a"), vec![vec![int(5)]]);
