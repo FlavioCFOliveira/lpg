@@ -2183,3 +2183,270 @@ fn old_names_and_points_are_exported() {
         assert!(content(&new, g).nodes.is_empty(), "{format:?}");
     }
 }
+
+/// Asserts that an import of `text` in both modes fails with `code`, names
+/// the record `record` in its report, and stores nothing.
+fn refused_at(format: Format, text: &str, code: &str, record: u64) {
+    for mode in MODES {
+        let (d, e) = crate::tx::tests::db();
+        let dir = files_dir(&d, "x");
+        let err = import(&e, &write_input(&dir, format, text.as_bytes(), mode)).expect_err(text);
+        assert_eq!(err.code(), code, "{text} {mode:?}: {err}");
+        assert_eq!(size(&e), (0, 0), "{text} {mode:?}");
+        let report = report_lines(&dir, "r");
+        assert_eq!(report.len(), 1, "{text} {mode:?}");
+        assert_eq!(report[0]["file"], "in", "{text} {mode:?}");
+        assert_eq!(report[0]["record"], record, "{text} {mode:?}");
+        assert_eq!(report[0]["gqlstatus"], code, "{text} {mode:?}");
+    }
+}
+
+/// rmp #452: a JSON object with one key twice is an invalid line, whatever
+/// the object, the spelling of the key and the two values. Colons and
+/// braces inside strings are text.
+#[test]
+fn a_repeated_json_key_is_an_invalid_line() {
+    const A: &str = r#"{"type":"node","id":"1","labels":["L"],"properties":{"a":1,"b":[1,2]}}"#;
+    for bad in [
+        r#"{"type":"node","id":"2","properties":{"a":1,"a":2}}"#,
+        r#"{"type":"node","id":"2","properties":{"a":1,"a":1}}"#,
+        r#"{"type":"node","id":"2","properties":{"a":1,"b":3,"\u0061":2}}"#,
+        r#"{"type":"node","id":"2","properties":{"":1,"":2}}"#,
+        r#"{"type":"node","id":"2","id":"3"}"#,
+        r#"{"type":"node","type":"node","id":"2"}"#,
+        r#"{"type":"node","id":"2","labels":["A"],"labels":["B"]}"#,
+        r#"{"type":"node","id":"2","properties":{"a":1},"properties":{"b":2}}"#,
+        r#"{"type":"node","id":"2","properties":{"a":1},"properties":{}}"#,
+        r#"{"type":"node","id":"2","properties":{"a":{"$lpg_type":"DATE","$value":"2020-01-01","$value":"2021-01-01"}}}"#,
+        r#"{"type":"node","id":"2","properties":{"a":[{"$lpg_type":"DATE","$lpg_type":"DATE","$value":"2020-01-01"}]}}"#,
+        r#"{"type":"relationship","id":"2","label":"R","label":"S","start":{"id":"1"},"end":{"id":"1"}}"#,
+        r#"{"type":"relationship","id":"2","label":"R","start":{"id":"9","id":"1"},"end":{"id":"1"}}"#,
+        r#"{"type":"relationship","id":"2","label":"R","start":{"id":"1"},"end":{"id":"1"},"properties":{"w":1,"w":2}}"#,
+        r#"{"type":"node","id":"2","unknown":{"a":1,"a":2}}"#,
+    ] {
+        refused_at(Format::JsonLines, &format!("{A}\n{bad}\n"), "22N05", 2);
+        // A long line, whose memory is charged.
+        let long = bad.replacen("{", &format!("{{\"pad\":\"{}\",", "x{:,".repeat(60_000)), 1);
+        refused_at(Format::JsonLines, &format!("{A}\n{long}\n"), "22N05", 2);
+    }
+    let good = [
+        A,
+        r#"{"type":"node","id":"2","properties":{"a":"{\"a\":1,\"a\":2}","A":":"}}"#,
+        r#" { "type" : "node" , "id" : "3" , "properties" : { "a" : [ ":" , "\\" ] , "b:" : "\\\":" } } "#,
+        r#"{"type":"relationship","id":"4","label":"R","start":{"id":"1"},"end":{"id":"3"},"properties":{"id":1,"a":2}}"#,
+    ];
+    let good = good.join("\n");
+    for mode in MODES {
+        let (d, e) = crate::tx::tests::db();
+        let dir = files_dir(&d, "x");
+        import(
+            &e,
+            &write_input(&dir, Format::JsonLines, good.as_bytes(), mode),
+        )
+        .unwrap();
+        assert_eq!(size(&e), (3, 1), "{mode:?}");
+        let c = rows(
+            &e,
+            "MATCH (n) WHERE n.a = '{\"a\":1,\"a\":2}' RETURN n.A AS x",
+        );
+        assert_eq!(c, [[Value::string(":")]], "{mode:?}");
+    }
+}
+
+/// rmp #453: the forms of a `double` and a `float` column, alone and in an
+/// array, are those that Neo4j 2026.09.0 imports, but for a number past the
+/// range of the type and a hexadecimal one.
+#[test]
+fn a_csv_float_is_the_number_it_states() {
+    let inf = f64::INFINITY;
+    let good = [
+        ("NaN", f64::NAN),
+        ("+NaN", f64::NAN),
+        ("-NaN", f64::NAN),
+        ("Infinity", inf),
+        ("+Infinity", inf),
+        ("-Infinity", -inf),
+        ("1", 1.0),
+        ("1.5", 1.5),
+        ("+1.5", 1.5),
+        ("-1.5", -1.5),
+        ("5.", 5.0),
+        (".5", 0.5),
+        ("1E5", 1e5),
+        ("1e40", 1e40),
+        ("0.1", 0.1),
+        ("-0.0", -0.0),
+        ("1.7976931348623157e308", f64::MAX),
+        ("5e-324", 5e-324),
+        ("1.5f", 1.5),
+        ("1.5F", 1.5),
+        ("1d", 1.0),
+        ("1D", 1.0),
+        (" 1.5 ", 1.5),
+    ];
+    let bad = [
+        "1e999",
+        "-1e999",
+        "1.8e308",
+        "1e999d",
+        "inf",
+        "-inf",
+        "INF",
+        "infinity",
+        "INFINITY",
+        "infinit",
+        "nan",
+        "-nan",
+        "NAN",
+        "nanf",
+        "nand",
+        "infd",
+        "Infinityd",
+        "1_0",
+        "1,5",
+        "x",
+        ".",
+        "e5",
+        "1e",
+        "f",
+        "+",
+        " ",
+        "1.5dd",
+        "0x1p3",
+    ];
+    for t in ["double", "float", "DOUBLE"] {
+        let mut nodes = format!(":ID,uid:int,v:{t},a:{t}[]\n");
+        for (i, (text, _)) in good.iter().enumerate() {
+            nodes += &format!("{i},{i},{text},{text};2;{text}\n");
+        }
+        nodes += &format!("{0},{0},,\n", good.len());
+        for mode in MODES {
+            let (d, e) = crate::tx::tests::db();
+            let dir = files_dir(&d, "x");
+            import(&e, &write_input(&dir, Format::Csv, nodes.as_bytes(), mode)).unwrap();
+            let held = content(&e, DEFAULT_GRAPH_ID).nodes;
+            assert_eq!(held.len(), good.len() + 1);
+            for (uid, _, props) in held {
+                let get = |k: &str| props.iter().find(|p| p.0 == k).map(|p| &p.1);
+                // An empty field is no value.
+                let Some((text, want)) = good.get(uid as usize) else {
+                    assert_eq!((get("v"), get("a")), (None, None));
+                    continue;
+                };
+                let want = Value::Float(*want);
+                let list = Value::List(vec![want.clone(), Value::Float(2.0), want.clone()].into());
+                assert!(bit_eq(get("v").unwrap(), &want), "{t} {text:?}: {props:?}");
+                assert!(bit_eq(get("a").unwrap(), &list), "{t} {text:?}: {props:?}");
+            }
+        }
+        for text in bad {
+            for (ty, v) in [
+                (t.to_owned(), text.to_owned()),
+                (format!("{t}[]"), format!("1;{text}")),
+            ] {
+                let file = format!(":ID,v:{ty}\n1,1\n2,\"{v}\"\n");
+                refused_at(Format::Csv, &file, "22018", 3);
+            }
+        }
+    }
+}
+
+/// rmp #453: in GraphML and JSON Lines too, a number past the range of a
+/// float is no infinity; the words that GraphML writers use for one are.
+#[test]
+fn a_float_past_its_range_is_an_invalid_record() {
+    let xml = |ty: &str, v: &str| {
+        format!(
+            "<graphml xmlns=\"http://graphml.graphdrawing.org/xmlns\">\
+             <key id=\"v\" for=\"node\" attr.name=\"v\" attr.type=\"{ty}\"/><graph>\
+             <node id=\"1\"><data key=\"v\">1</data></node>\
+             <node id=\"2\"><data key=\"v\">{v}</data></node></graph></graphml>"
+        )
+    };
+    for v in ["1e999", "-1e999", "1.8e308"] {
+        for ty in ["double", "float"] {
+            refused_at(Format::GraphMl, &xml(ty, v), "22018", 2);
+        }
+        let node = |i: u8, v: &str| {
+            format!("{{\"type\":\"node\",\"id\":\"{i}\",\"properties\":{{\"v\":{v}}}}}\n")
+        };
+        let text = node(1, "1.0") + &node(2, v);
+        refused_at(Format::JsonLines, &text, "22N05", 2);
+    }
+    for (v, want) in [
+        ("INF", f64::INFINITY),
+        ("inf", f64::INFINITY),
+        ("-INF", f64::NEG_INFINITY),
+        ("-Infinity", f64::NEG_INFINITY),
+        ("NaN", f64::NAN),
+        ("nan", f64::NAN),
+        ("1e40", 1e40),
+    ] {
+        let (d, e) = crate::tx::tests::db();
+        let dir = files_dir(&d, "x");
+        import(
+            &e,
+            &write_input(&dir, Format::GraphMl, xml("double", v).as_bytes(), MODES[0]),
+        )
+        .unwrap();
+        let r = rows(&e, "MATCH (n) RETURN n.v AS v");
+        assert!(
+            r.iter().any(|r| bit_eq(&r[0], &Value::Float(want))),
+            "{v}: {r:?}"
+        );
+    }
+}
+
+/// rmp #453: NaN, both infinities and the extreme finite numbers come back
+/// from each format that lpg writes, alone, in a list and in a mixed
+/// property.
+#[test]
+fn every_float_survives_an_export() {
+    let floats = [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::MAX,
+        f64::MIN,
+        f64::MIN_POSITIVE,
+        5e-324,
+        -0.0,
+        0.0,
+        1e40,
+        0.1,
+    ];
+    let mut nodes: Vec<GenNode> = Vec::new();
+    for (i, x) in floats.into_iter().enumerate() {
+        let x = Value::Float(x);
+        nodes.push(GenNode {
+            labels: vec![],
+            props: vec![
+                ("uid".into(), Value::Int(i as i64)),
+                ("v".into(), x.clone()),
+                ("l".into(), Value::List(vec![x.clone(), x.clone()].into())),
+                ("m".into(), if i % 2 == 0 { x } else { Value::Int(1) }),
+            ],
+        });
+    }
+    let (d, e) = crate::tx::tests::db();
+    load_generated(&e, DEFAULT_GRAPH_ID, &nodes, &[]);
+    let want = content(&e, DEFAULT_GRAPH_ID);
+    let dir = files_dir(&d, "x");
+    for format in [
+        Format::Csv,
+        Format::JsonLines,
+        Format::GraphMl,
+        Format::Dump,
+    ] {
+        let names = export_graph(&e, DEFAULT_GRAPH_ID, format, &dir, &format!("{format:?}"));
+        for mode in MODES {
+            let (_d, new) = crate::tx::tests::db();
+            let g = new_graph(&new, "back");
+            let r = format!("{format:?}-{mode:?}");
+            let mut req = request(format, "/public/back", &dir, &names, &r);
+            req.mode = mode;
+            import(&new, &req).unwrap();
+            assert_same_in(&want, &content(&new, g), &r, false);
+        }
+    }
+}

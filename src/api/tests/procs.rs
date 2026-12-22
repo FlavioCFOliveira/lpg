@@ -817,3 +817,119 @@ fn point_and_distance_follow_their_specification() {
         db.close().await.unwrap();
     });
 }
+
+/// Returns its value: as a row of a procedure, and as a function.
+struct Give(Value);
+
+impl ReadProcedure for Give {
+    fn call(&self, _: &mut ReadContext<'_>, _: &[Value]) -> Result<Rows, Error> {
+        let good = Ok(vec![Value::Int(1)]);
+        Ok(Box::new(vec![good, Ok(vec![self.0.clone()])].into_iter()))
+    }
+}
+
+impl WriteProcedure for Give {
+    fn call(&self, cx: &mut WriteContext<'_>, args: &[Value]) -> Result<Rows, Error> {
+        ReadProcedure::call(self, cx, args)
+    }
+}
+
+impl Function for Give {
+    fn call(&self, _: &mut ReadContext<'_>, _: &[Value]) -> Result<Value, Error> {
+        Ok(self.0.clone())
+    }
+}
+
+/// Runs a nested statement with its value as a parameter.
+struct Pass(Value);
+
+impl ReadProcedure for Pass {
+    fn call(&self, cx: &mut ReadContext<'_>, _: &[Value]) -> Result<Rows, Error> {
+        let p = Params::from([("p".to_string(), self.0.clone())]);
+        let r = cx.query("RETURN $p AS x", &p)?;
+        Ok(Box::new(r.into_iter().map(Ok)))
+    }
+}
+
+/// rmp #454: a record with two fields of one name is refused with 22N11
+/// wherever a value enters through the Rust API: the metadata of a
+/// transaction, which then does not begin; a parameter of a statement, of an
+/// export and of a statement that a procedure runs; and what a procedure or
+/// a function returns, which ends the statement and its writes.
+#[test]
+fn a_record_with_a_repeated_field_never_enters() {
+    both(|| async {
+        let dir = graph_dir();
+        let db = create(dir.path(), &TestAuth::new()).await;
+        let s = session(&db, OWNER).await;
+        let record = |names: &[&str]| {
+            let fields: Vec<(Arc<str>, Value)> = names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| (Arc::from(*n), Value::Int(i as i64)))
+                .collect();
+            Value::Record(fields.into())
+        };
+        let twice = record(&["a", "b", "a"]);
+        let bad = [
+            twice.clone(),
+            Value::List(vec![Value::Null, twice.clone()].into()),
+            Value::Record(vec![("r".into(), twice)].into()),
+        ];
+        // Names that differ in their case are two names.
+        let good = record(&["a", "b", "A"]);
+        let begin = |v: &Value| {
+            s.begin(TransactionOptions {
+                metadata: param("m", v.clone()),
+                ..TransactionOptions::default()
+            })
+        };
+        for (i, v) in bad.iter().chain([&good]).enumerate() {
+            let sig = |kind: &str| Signature::new(&format!("test.{kind}{i}"), vec![], &["x"]);
+            db.register_procedure(sig("read"), Arc::new(Give(v.clone())))
+                .unwrap();
+            db.register_write_procedure(sig("write"), Arc::new(Give(v.clone())))
+                .unwrap();
+            db.register_procedure(sig("pass"), Arc::new(Pass(v.clone())))
+                .unwrap();
+            db.register_function(
+                &format!("test.func{i}"),
+                vec![],
+                "x",
+                Arc::new(Give(v.clone())),
+            )
+            .unwrap();
+        }
+        let export = |v: &Value| {
+            let scope = crate::ExportScope::Query {
+                gql: "RETURN 1 AS x".into(),
+                parameters: param("p", v.clone()),
+            };
+            s.export(scope, crate::Format::JsonLines, dir.path(), &["out"])
+        };
+        let calls = |i: usize| ["read", "write", "pass", "func"].map(|k| format!("test.{k}{i}"));
+        for (i, v) in bad.iter().enumerate() {
+            let err = begin(v).await.expect_err("refused metadata");
+            assert_eq!(err.code(), "22N11", "{v:?}: {err}");
+            assert!(err.to_string().contains("metadata m"), "{err}");
+            assert!(s.list_transactions().await.unwrap().is_empty());
+            assert_eq!(export(v).await.unwrap_err().code(), "22N11");
+            let err = rows_with(&s, "RETURN $p AS x", param("p", v.clone())).await;
+            assert_eq!(err.unwrap_err().code(), "22N11");
+            for name in calls(i) {
+                let text = format!("INSERT (:T) CALL {name}() YIELD x RETURN x");
+                assert_eq!(error(&s, &text).await.code(), "22N11", "{text}");
+            }
+        }
+        assert_eq!(rows(&s, "MATCH (n) RETURN n").await.len(), 0);
+        let t = begin(&good).await.unwrap();
+        assert_eq!(s.list_transactions().await.unwrap()[0].metadata["m"], good);
+        t.rollback().await.unwrap();
+        for name in calls(bad.len()) {
+            let r = rows(&s, &format!("INSERT (:T) CALL {name}() YIELD x RETURN x")).await;
+            assert_eq!(r.last().unwrap()[0], good, "{name}");
+        }
+        drop(s);
+        db.close().await.unwrap();
+    });
+}

@@ -586,18 +586,36 @@ fn neo4j_point(text: &str, header: &[(String, String)]) -> Option<Point> {
     }
 }
 
+/// The number of `text` in a `double` or `float` column (TS-26; rmp #453),
+/// in the forms that Neo4j's import takes, measured on 2026.09.0: a decimal
+/// number with an optional `f` or `d` suffix, `NaN` or `Infinity`, each with
+/// an optional sign, between spaces. `None` for any other text; for a
+/// hexadecimal number, which Neo4j also takes; and for a number past the
+/// range of the type, which Neo4j stores as an infinity.
+fn neo4j_double(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    match unsigned {
+        "NaN" => return Some(f64::NAN),
+        "Infinity" if text.starts_with('-') => return Some(f64::NEG_INFINITY),
+        "Infinity" => return Some(f64::INFINITY),
+        _ => {}
+    }
+    // `f64::from_str` takes more words than these two, in any case.
+    if !unsigned.starts_with(|c: char| c.is_ascii_digit() || c == '.') {
+        return None;
+    }
+    let number = text.strip_suffix(['f', 'F', 'd', 'D']).unwrap_or(text);
+    number.parse().ok().filter(|x: &f64| x.is_finite())
+}
+
 /// The value of `text` in a Neo4j column of type `t`.
 fn neo4j_value(t: &TypeName, text: &str, options: &[(String, String)]) -> Result<Value, Error> {
     let err = || lexical_error(t);
     Ok(match t {
         TypeName::String => Value::string(text),
         TypeName::Integer => Value::Int(text.parse().map_err(|_| err())?),
-        TypeName::Float => Value::Float(match text {
-            "NaN" => f64::NAN,
-            "Infinity" | "+Infinity" => f64::INFINITY,
-            "-Infinity" => f64::NEG_INFINITY,
-            _ => text.parse().map_err(|_| err())?,
-        }),
+        TypeName::Float => Value::Float(neo4j_double(text).ok_or_else(err)?),
         TypeName::Boolean => {
             if text.eq_ignore_ascii_case("true") {
                 Value::Bool(true)

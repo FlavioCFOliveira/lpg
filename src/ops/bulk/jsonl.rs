@@ -15,14 +15,16 @@
 //! instant or POINT are JSON values (an array's elements by the same
 //! rules); every other value, a non-finite float among them, is a tagged
 //! object `{"$lpg_type": <type name>, "$value": <lexical form>}`. Every
-//! JSON object in a value position is read as a tagged object. A JSON
+//! JSON object in a value position is read as a tagged object. A line with
+//! an object that holds one key twice is invalid (22N05; rmp #452): the
+//! reader would keep the last value and lose the other. A JSON
 //! `null` property value is invalid (22004); an integer outside the `i64`
 //! range is invalid (22003); serde_json reads `-0` and integers of larger
 //! magnitude as floats, which import keeps (TS-26).
 //!
 //! The reader reads its file twice, nodes first, then edges (TS-26
 //! Records); each line is one `serde_json::from_slice` call. The memory of
-//! a long line is charged to the cap before it is parsed ([`json_memory`];
+//! a long line is charged to the cap before it is parsed ([`json_counts`];
 //! rmp #387).
 
 use std::io::{BufRead, Read, Write};
@@ -304,9 +306,9 @@ const JSON_ITEM: u64 = 160;
 /// parsed map, its key, and the property and token names made from it.
 const JSON_FIELD: u64 = 320;
 
-/// The memory a JSON line takes when it is parsed and converted, from its
-/// text: its copies, and its items and fields outside strings.
-fn json_memory(text: &[u8]) -> u64 {
+/// The items and the fields of a JSON text: its `,`, `[` and `{`, and its
+/// `:`, outside strings.
+fn json_counts(text: &[u8]) -> (u64, u64) {
     let (mut items, mut fields) = (1u64, 0u64);
     let (mut string, mut escaped) = (false, false);
     for &b in text {
@@ -322,7 +324,18 @@ fn json_memory(text: &[u8]) -> u64 {
             _ => {}
         }
     }
-    TEXT_COPIES * text.len() as u64 + JSON_ITEM * items + JSON_FIELD * fields
+    (items, fields)
+}
+
+/// The fields of every object in `j`. Fewer than the text has
+/// ([`json_counts`]) if an object of the text holds a key twice, as
+/// [`Map`] keeps the last one. serde_json bounds the depth of `j` to 128.
+fn fields_of(j: &Json) -> u64 {
+    match j {
+        Json::Array(a) => a.iter().map(fields_of).sum(),
+        Json::Object(m) => m.len() as u64 + m.values().map(fields_of).sum::<u64>(),
+        _ => 0,
+    }
 }
 
 /// The memory of the lists and records that the tagged objects of `j` hold
@@ -339,9 +352,10 @@ fn tagged_memory(j: &Json) -> u64 {
 }
 
 /// Calls `f` with each non-empty line of `r` and its object, or an
-/// invalid record for a line that is not a JSON object (the reader of
-/// [`Input`] and of the `jsonl_read` fuzz target). A long line's memory is
-/// charged to `pool` as it is read, then before it is parsed.
+/// invalid record for a line that is not a JSON object or holds an object
+/// with a repeated key (the reader of [`Input`] and of the `jsonl_read` fuzz
+/// target). A long line's memory is charged to `pool` as it is read, then
+/// before it is parsed ([`json_counts`]).
 pub(crate) fn each_line(
     mut r: impl BufRead,
     name: &Arc<str>,
@@ -382,21 +396,34 @@ pub(crate) fn each_line(
         if text.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-        let memory = if long { json_memory(text) } else { 0 };
+        let (items, fields) = json_counts(text);
+        // The memory the line takes when it is parsed and converted.
+        let memory = if long {
+            TEXT_COPIES * text.len() as u64 + JSON_ITEM * items + JSON_FIELD * fields
+        } else {
+            0
+        };
         mem.need(memory)?;
         let parsed = serde_json::from_slice::<Json>(text);
         if long && let Ok(j) = &parsed {
             mem.need(memory + tagged_memory(j))?;
         }
-        let item = match parsed {
-            Ok(Json::Object(m)) => Ok(m),
-            _ => Err(Invalid::new(
+        let invalid = |why: &str| {
+            let reason = format!("input failed validation: {why}");
+            Err(Invalid::new(
                 name,
                 Pos::Line(n),
                 None,
                 codes::C22N05,
-                "input failed validation: a line that is not a JSON object",
-            )),
+                &reason,
+            ))
+        };
+        let item = match parsed {
+            Ok(j) if fields_of(&j) != fields => {
+                invalid("a line with a JSON object that holds one key twice")
+            }
+            Ok(Json::Object(m)) => Ok(m),
+            _ => invalid("a line that is not a JSON object"),
         };
         f(n, item)?;
     }
