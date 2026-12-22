@@ -1,12 +1,13 @@
-//! Batch N (rmp #331 to #335): the off-CPU edges' gaps, the libc totals
-//! of `compare --profile heap`, std's start-up allocations counted as
-//! measured, and the end-of-run sections from one pass over the spool.
+//! Batch N (rmp #331 to #335): the off-CPU edges' reads next to the
+//! window's clocks, the libc totals of `compare --profile heap`, std's
+//! start-up allocations counted as measured, and the end-of-run sections
+//! from one pass over the spool.
 
 use std::sync::mpsc::sync_channel;
 
 use lpg_bench::Benchmark;
 use lpg_bench::competition::{ProfileReport, SideProfile};
-use lpg_bench::probes::{mono_ns, offcpu, procfs, thread_cpu_ns};
+use lpg_bench::probes::{mono_ns, offcpu, procfs, thread_cpu_ns, thread_cpu_ns_of};
 use lpg_bench::task::Registry;
 use serde_json::json;
 
@@ -23,14 +24,18 @@ fn spin_cpu(ns: u64) {
     }
 }
 
-/// Waits until the process's main thread is asleep: libtest's, which
+/// Waits until the thread `tid` is asleep, its CPU clock still over
+/// 100 µs. For the process's main thread: libtest's, which
 /// spawned this test's thread and then blocks until the test ends. Under
 /// load it can still be finishing the spawn when the test opens a
 /// window, and its CPU then advances inside it (rmp #339 FINDING:
-/// 9.96 µs in a 5 ms window, `others` 2). Its state is the field after
-/// the last `)` of `/proc/self/task/<pid>/stat` (proc(5)).
-fn wait_for_the_main_thread_to_sleep() {
-    let path = format!("/proc/self/task/{}/stat", std::process::id());
+/// 9.96 µs in a 5 ms window, `others` 2). For a thread that has just
+/// reported its work done, which still runs until it blocks (rmp #331:
+/// 23 of 480 runs under load counted it, rightly, in the window opened
+/// meanwhile). The state is the field after
+/// the last `)` of `/proc/self/task/<tid>/stat` (proc(5)).
+fn wait_until_asleep(tid: i32) {
+    let path = format!("/proc/self/task/{tid}/stat");
     let until = mono_ns() + 10_000_000_000;
     loop {
         let stat = std::fs::read_to_string(&path).unwrap();
@@ -38,33 +43,39 @@ fn wait_for_the_main_thread_to_sleep() {
             .trim_start()
             .chars()
             .next();
-        if state == Some('S') {
+        let cpu = thread_cpu_ns_of(tid);
+        std::thread::sleep(std::time::Duration::from_micros(100));
+        if state == Some('S') && thread_cpu_ns_of(tid) == cpu {
             return;
         }
-        assert!(mono_ns() < until, "the main thread is not asleep: {stat}");
-        std::thread::sleep(std::time::Duration::from_micros(100));
+        assert!(mono_ns() < until, "thread {tid} is not asleep: {stat}");
     }
 }
 
-/// rmp #331: the off-CPU edges read lpg's threads' CPU clocks just
-/// outside the window and state the summed gaps (`edge_ns`). A thread that
-/// runs only after the window's end clock and before the end edge reads
-/// its clock (the late-thread case of rmp #330 FINDING 2910: `lpg-gc`
-/// waking 5.6 µs after the end clock) is counted for the window, and its
-/// whole run lies within the stated gaps, so the figure's bound holds it.
-/// A thread that runs 2 ms inside the window is counted, with gaps smaller
-/// than its run.
+/// rmp #331: the off-CPU edges read lpg's threads' CPU clocks next to the
+/// window's clocks: at the start after the listing and every other probe,
+/// just before `getrusage` (`offcpu::read_start_clocks`), at the end first
+/// thing after the end clock (`offcpu::read_end_clocks`). A thread that
+/// runs only between the start listing and those reads, or only after the
+/// end reads (the late-thread case of rmp #330 FINDING 2910: `lpg-gc`
+/// running just after the end clock) did not run in the window, and is
+/// not counted; the old edges read its clock at the listing and again
+/// after the other probes, so its clock advanced and it was counted for
+/// the whole window. A thread that runs 2 ms inside the window is counted.
 #[test]
-fn a_thread_running_only_after_the_end_clock_is_within_the_stated_gaps() {
+fn a_thread_running_only_outside_the_edge_reads_is_not_counted() {
     offcpu::register_current();
     let (go, rx) = sync_channel::<u64>(0);
-    let (done_tx, done) = sync_channel::<()>(0);
+    let (done_tx, done) = sync_channel::<i32>(0);
     let late = std::thread::Builder::new()
         .name("late".to_owned())
         .spawn(move || {
             while let Ok(ns) = rx.recv() {
                 spin_cpu(ns);
-                if done_tx.send(()).is_err() {
+                if done_tx
+                    .send(rustix::thread::gettid().as_raw_nonzero().get())
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -72,26 +83,34 @@ fn a_thread_running_only_after_the_end_clock_is_within_the_stated_gaps() {
         .unwrap();
     // Listed at both edges: started well before the window.
     go.send(1_000).unwrap();
+    let tid = done.recv().unwrap();
+    wait_until_asleep(tid);
+    wait_until_asleep(i32::try_from(std::process::id()).unwrap());
+    let mut a = offcpu::read_start().unwrap();
+    // 30 µs of CPU after the listing, before the start reads.
+    go.send(30_000).unwrap();
     done.recv().unwrap();
-    wait_for_the_main_thread_to_sleep();
-    let a = offcpu::read_start().unwrap();
+    wait_until_asleep(tid);
+    offcpu::read_start_clocks(&mut a);
     let t0 = mono_ns();
     std::thread::sleep(std::time::Duration::from_millis(5));
     let t1 = mono_ns();
-    // 30 µs of CPU after the end clock, before the end edge's reads.
+    offcpu::read_end_clocks(&mut a);
+    // 30 µs of CPU after the end reads, before the end edge's listing.
     go.send(30_000).unwrap();
     done.recv().unwrap();
     let z = offcpu::read_end(&a).unwrap();
     let d = offcpu::delta(&a, &z, (t0, t1), procfs::thread_name, |_| None).unwrap();
-    assert_eq!(d.others, 1, "{d:?}");
-    // Its 30 µs of CPU all lie in the end gap: the stated gaps hold them.
-    assert!(d.edge_ns >= 30_000, "{d:?}");
-    // 2 ms inside the window: counted.
-    let a = offcpu::read_start().unwrap();
+    assert_eq!((d.others, d.others_ns, d.edge_ns), (0, 0, 0), "{d:?}");
+    wait_until_asleep(tid);
+    // 2 ms inside the window: counted, with gaps far below its run.
+    let mut a = offcpu::read_start().unwrap();
+    offcpu::read_start_clocks(&mut a);
     let t0 = mono_ns();
     go.send(2_000_000).unwrap();
     done.recv().unwrap();
     let t1 = mono_ns();
+    offcpu::read_end_clocks(&mut a);
     let z = offcpu::read_end(&a).unwrap();
     let d = offcpu::delta(&a, &z, (t0, t1), procfs::thread_name, |_| None).unwrap();
     assert_eq!(d.others, 1, "{d:?}");

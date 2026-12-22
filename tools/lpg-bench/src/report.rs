@@ -676,25 +676,37 @@ pub fn alloc_probe_above_1pct(
 }
 
 /// The note of a row whose window holds window edges read with two
-/// clocks (rmp #304): their count and their calibrated framework CPU,
-/// which is in no section (per edge, the mean of the costs calibrated at
-/// each edge's thread count); shown, never subtracted.
+/// clocks (rmp #304): their count and their framework CPU in no section,
+/// measured on the thread that read both clocks (rmp #346,
+/// [`crate::probes::FrameworkWork::clock_edge_ns`]); shown, never
+/// subtracted.
 #[must_use]
-pub fn clock_edges_note(edges: u64, cal_ns: u64) -> String {
+pub fn clock_edges_note(edges: u64, ns: u64) -> String {
     #[allow(clippy::cast_precision_loss)]
-    let us = cal_ns as f64 / edges.max(1) as f64 / 1e3;
-    format!("in no section: {edges} clock edges × {us:.2} µs (calibrated)")
+    let us = ns as f64 / 1e3;
+    format!("in no section: {edges} clock edges, {us:.1} µs (measured)")
 }
 
 /// The note of a row whose window holds framework threads joined in a
-/// section of the joining thread's clock (rmp #311, #312): their count and
-/// their calibrated exit CPU, which is in no section; shown, never
-/// subtracted.
+/// section of the joining thread's clock (rmp #311, #312): their count,
+/// and the upper bound of the CPU of the `bounded` exits that readings of
+/// the process's clock bracket (rmp #346,
+/// [`crate::probes::FrameworkWork::thread_exit_bound_ns`]); the others are
+/// counted, not measured. Shown, never subtracted.
 #[must_use]
-pub fn thread_exits_note(exits: u64, cal_ns: u64) -> String {
+pub fn thread_exits_note(exits: u64, bounded: u64, bound_ns: u64) -> String {
     #[allow(clippy::cast_precision_loss)]
-    let us = cal_ns as f64 / exits.max(1) as f64 / 1e3;
-    format!("in no section: {exits} thread exits × {us:.2} µs (calibrated)")
+    let us = bound_ns as f64 / 1e3;
+    match bounded {
+        0 => format!("{exits} thread exits not measured"),
+        b if b >= exits => {
+            format!("in no section: {exits} thread exits ≤ {us:.1} µs (upper bound)")
+        }
+        b => format!(
+            "in no section: {b} of {exits} thread exits ≤ {us:.1} µs (upper bound), {} not measured",
+            exits - b
+        ),
+    }
 }
 
 /// The note of a row whose measured allocations hold std's start-up of
@@ -750,12 +762,16 @@ fn notes(
         if let Ok(f) = &s.resources.framework
             && f.clock_edges > 0
         {
-            n.push(clock_edges_note(f.clock_edges, f.clock_edge_cal_ns));
+            n.push(clock_edges_note(f.clock_edges, f.clock_edge_ns));
         }
         if let Ok(f) = &s.resources.framework
             && f.thread_exits > 0
         {
-            n.push(thread_exits_note(f.thread_exits, f.thread_exit_cal_ns));
+            n.push(thread_exits_note(
+                f.thread_exits,
+                f.thread_exits_bounded,
+                f.thread_exit_bound_ns,
+            ));
         }
         if let Ok(a) = &s.resources.alloc {
             match a.start_up() {
@@ -1058,19 +1074,28 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
          the release of a sequence's tasks) ran while measured code could run on another thread \
          (parallel or background tasks): the lpg work it started on lpg's threads is counted as \
          measured code in alloc[B], allocs[#], user[ms] and sys[ms], and its fwkCPU[ms] is the \
-         framework thread's CPU only (rmp #291); in no section: N clock edges × c µs \
-         (calibrated) = the window holds N edges of windows read with two clocks (the thread \
-         clock of a clone of a parallel block of several threads or of a background task, and \
-         getrusage), c = the mean calibrated CPU between the two reads of one edge, each \
-         calibrated with as many threads reading at once as could be in a window then: about \
-         N × c of framework CPU in no section, counted in user[ms] and sys[ms] and in no \
-         fwkCPU[ms], shown and never subtracted (rmp #304); in no section: N thread exits × c \
-         µs (calibrated) = the window holds N framework threads (background tasks' threads, \
-         clones of parallel blocks started by a clone) joined in a section of the joining \
-         thread's own clock, whose exits after their last reading run on a clock that dies with \
-         them: c = the calibrated CPU of one such exit after its last reading, counted in \
-         user[ms] and sys[ms] and in no fwkCPU[ms], shown and never subtracted (rmp #311, \
-         #312); each such thread's CPU after its last section until its last reading (its \
+         framework thread's CPU only (rmp #291); in no section: N clock edges, X µs \
+         (measured) = the window holds N edges read with two clocks (a window read with the \
+         thread clock of a clone of a parallel block of several threads or of a background \
+         task, and getrusage; a section of one clock followed by one of the other), whose CPU \
+         is in no section: X = their CPU, each measured on the thread that read both clocks as \
+         its clock's reading after the other clock's reading less its reading before it (so \
+         each holds part of one clock read), counted in user[ms] and sys[ms] and in no \
+         fwkCPU[ms], shown and never subtracted (rmp #304, #346); in no section: N thread \
+         exits ≤ X µs (upper bound) = the window holds N framework threads (background tasks' \
+         threads, clones of parallel blocks started by a clone or by a thread running beside \
+         background tasks) joined in a section of the joining thread's own clock, whose exits \
+         after their last reading run on a clock that ends with them: X = the process's CPU \
+         between readings that bracket the exits (the last clone's end and the block's window \
+         end, less the joining section and the clones' exit tails; a background thread's last \
+         reading and the end of its join, once it has left /proc), so an upper bound that also \
+         holds any other CPU of that interval; in no section: K of N thread exits ≤ X µs \
+         (upper bound), M not measured, or N thread exits not measured = M exits that no such \
+         readings bracket (a background \
+         thread that ended before its join, while other sections and windows ran, possibly of \
+         the process's clock; a block with no window), counted in user[ms] and sys[ms] and in \
+         no fwkCPU[ms]; all shown and never subtracted (rmp #311, #312, #346); each such \
+         thread's CPU after its last section until its last reading (its \
          wake-up and readings) is measured with its own clock and is in fwkCPU[ms] \
          (exit_tail_ns in the results, rmp #318); threadStartUp: N allocations, B B = std's \
          allocations starting framework threads while measured code ran elsewhere, read by each \

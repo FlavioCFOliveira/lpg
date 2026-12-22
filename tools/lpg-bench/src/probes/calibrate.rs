@@ -8,7 +8,7 @@
 
 use std::hint::black_box;
 
-use super::{Probes, mono_ns, procfs, rusage, thread_cpu_ns};
+use super::{Probes, mono_ns, procfs, rusage};
 
 /// Repetitions of the cheap measurements (the clock, `getrusage`, an
 /// allocation); costs are medians over them. They stay at 1001: a
@@ -21,13 +21,6 @@ pub const ROUNDS: usize = 1001;
 /// the empty interval with every probe); 101 since rmp #261 (from 1001,
 /// which took most of the 92.6 ms calibration).
 pub const PROBE_ROUNDS: usize = 101;
-
-/// Samples per thread of the two-clock edge calibration (rmp #304): 31
-/// with a pair of reads and 31 without, each after cache-evicting writes.
-const EDGE_SAMPLES: usize = 31;
-/// The thread counts the edge cost is calibrated at (rmp #304), up to the
-/// available parallelism.
-const EDGE_WIDTHS: [u64; 5] = [1, 2, 4, 8, 16];
 
 /// A task shorter than this many empty intervals is flagged (spec: "a task
 /// shorter than 100 times the probe cost").
@@ -79,26 +72,6 @@ pub struct Calibration {
     /// clock, `getrusage`, the allocator window, the clock) is in every
     /// window's counts, printed beside them and never subtracted.
     pub residual_hw: Result<(u64, u64), String>,
-    /// The CPU between the two clock reads of a window edge whose section
-    /// clock is the thread's, ns, per number of threads doing it at once
-    /// (rmp #304): such a window reads the thread's clock, then
-    /// `getrusage`, at its start, and the reverse at its end, so that its
-    /// two edges together leave one whole read of each in no section and no
-    /// window. For `(w, ns)`, `w` threads sample at once, each pair of
-    /// reads with cold caches, as at a window's edge ([`edge_ns`]); `ns` is
-    /// half a pair. Shown with the edges a row holds
-    /// ([`crate::probes::FrameworkWork::clock_edges`]), never subtracted.
-    pub clock_edge_ns: Vec<(u64, u64)>,
-    /// The CPU of a framework thread's exit after its last reading, ns
-    /// (rmp #311, #312): std's thread exit and the kernel's, which run on
-    /// a thread whose clock dies with it; in no section when the thread's
-    /// joining section reads the joining thread's own clock (background
-    /// tasks, parallel blocks started by a clone). Shown with the exits a
-    /// row holds ([`crate::probes::FrameworkWork::thread_exits`]), never
-    /// subtracted. Per thread count exiting at once, as
-    /// [`Calibration::clock_edge_ns`]; empty when the run has no such
-    /// thread.
-    pub thread_exit_ns: Vec<(u64, u64)>,
 }
 
 /// Pairs per batch of the overhead calibration on one thread, and batches
@@ -210,124 +183,6 @@ fn median_i(mut v: Vec<i64>) -> i64 {
     v[v.len() / 2]
 }
 
-/// Bytes written between two samples of the edge calibration, so that
-/// each pair of reads runs with cold caches, as at a window's edge after
-/// the window's code (rmp #304).
-const EDGE_EVICT_BYTES: usize = 512 << 10;
-
-/// The CPU of a window edge read with two clocks with `width` threads
-/// reading at once, ns (rmp #304, [`Calibration::clock_edge_ns`]): per
-/// thread and sample, after writing [`EDGE_EVICT_BYTES`], the thread CPU
-/// of a bracket around a thread-clock read and a `getrusage`, minus that
-/// of an empty bracket after the same writes; half the median difference.
-/// The buffers are allocated before the timed brackets, which allocate
-/// nothing.
-fn edge_ns(width: u64) -> u64 {
-    let n = usize::try_from(width).unwrap_or(1).max(1);
-    let barrier = std::sync::Barrier::new(n);
-    let per: Vec<(Vec<u64>, Vec<u64>)> = std::thread::scope(|sc| {
-        let hs: Vec<_> = (0..n)
-            .map(|_| {
-                super::offcpu::spawn_helper(sc, || {
-                    let mut buf = vec![0u8; EDGE_EVICT_BYTES];
-                    let mut pairs = Vec::with_capacity(EDGE_SAMPLES);
-                    let mut empty = Vec::with_capacity(EDGE_SAMPLES);
-                    for i in 0..2 * EDGE_SAMPLES {
-                        barrier.wait();
-                        for (j, b) in buf.iter_mut().enumerate().step_by(64) {
-                            *b = b.wrapping_add(u8::try_from((i + j) & 0xff).unwrap_or(0));
-                        }
-                        black_box(&buf);
-                        let c0 = thread_cpu_ns();
-                        if i % 2 == 0 {
-                            black_box(thread_cpu_ns());
-                            black_box(rusage::read().ok());
-                        }
-                        let c1 = thread_cpu_ns();
-                        if i % 2 == 0 {
-                            pairs.push(c1.saturating_sub(c0));
-                        } else {
-                            empty.push(c1.saturating_sub(c0));
-                        }
-                    }
-                    (pairs, empty)
-                })
-            })
-            .collect();
-        hs.into_iter()
-            .map(|h| h.join().unwrap_or_default())
-            .collect()
-    });
-    let (pairs, empty): (Vec<u64>, Vec<u64>) =
-        per.into_iter()
-            .fold((Vec::new(), Vec::new()), |(mut a, mut b), (x, y)| {
-                a.extend(x);
-                b.extend(y);
-                (a, b)
-            });
-    if pairs.is_empty() || empty.is_empty() {
-        return 0;
-    }
-    median(pairs).saturating_sub(median(empty)) / 2
-}
-
-/// The CPU of one framework thread's exit after its last reading with
-/// `width` threads exiting at once, ns (rmp #311, #312;
-/// [`Calibration::thread_exit_ns`]). Per sample: the process's and this
-/// thread's clocks are read; `width` threads start, wait for the go, and
-/// read their own clock as their last reading; this thread lets them go,
-/// joins them and sleeps [`EXIT_SETTLE`], so that every exit has ended,
-/// and reads both clocks again. The exits are the process's CPU over the
-/// sample less this thread's own and less each thread's CPU up to its
-/// last reading (its start-up included), divided by `width`. The median
-/// of [`EXIT_SAMPLES`] samples.
-fn exit_ns(width: u64) -> u64 {
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    let n = usize::try_from(width).unwrap_or(1).max(1);
-    let mut v = Vec::with_capacity(EXIT_SAMPLES);
-    for _ in 0..EXIT_SAMPLES {
-        let go = AtomicBool::new(false);
-        let last = AtomicU64::new(0);
-        let p0 = super::process_cpu_ns();
-        let t0 = thread_cpu_ns();
-        let ok = std::thread::scope(|sc| {
-            let hs: Vec<_> = (0..n)
-                .map(|_| {
-                    super::offcpu::spawn_helper(sc, || {
-                        while !go.load(Ordering::Acquire) {
-                            std::hint::spin_loop();
-                        }
-                        last.fetch_add(thread_cpu_ns(), Ordering::AcqRel);
-                    })
-                })
-                .collect();
-            go.store(true, Ordering::Release);
-            hs.into_iter().all(|h| h.join().is_ok())
-        });
-        if !ok {
-            continue;
-        }
-        std::thread::sleep(EXIT_SETTLE);
-        let ps = super::process_cpu_ns();
-        let ts = thread_cpu_ns();
-        let tails = ps
-            .saturating_sub(p0)
-            .saturating_sub(ts.saturating_sub(t0))
-            .saturating_sub(last.load(Ordering::Acquire));
-        v.push(tails / width.max(1));
-    }
-    if v.is_empty() { 0 } else { median(v) }
-}
-
-/// Samples per width of the exit calibration (rmp #311).
-const EXIT_SAMPLES: usize = 9;
-
-/// How long the exit calibration waits after the joins for the exiting
-/// threads' last CPU (rmp #311): the exit tails measured on `bgk.alg` ended
-/// within 300 µs of the join (rmp #312 TEST); with 50 µs the calibrated
-/// exits were 20-25 % lower, the exits not yet ended (rmp #311 TEST).
-const EXIT_SETTLE: std::time::Duration = std::time::Duration::from_micros(300);
-
 fn time(rounds: usize, mut f: impl FnMut()) -> u64 {
     let mut v = Vec::with_capacity(rounds);
     for _ in 0..rounds {
@@ -383,7 +238,11 @@ impl Calibration {
         );
         for _ in 0..PROBE_ROUNDS {
             let w0 = mono_ns();
-            let s = probes.start();
+            // The process's clock, as the serial windows whose CPU this
+            // residual guards: a window of the thread's clock reads that
+            // clock once more after its start `getrusage` (rmp #346; +0.5 µs
+            // in its own CPU), and its process CPU is shared, never guarded.
+            let s = probes.start_with(super::SectionClock::Process);
             let t0 = s.t0;
             let e = probes.end(s);
             let (t1, r) = (e.t1, e.resources);
@@ -434,70 +293,7 @@ impl Calibration {
                 (i, c, None) if !i.is_empty() => Ok((median(i), median(c))),
                 (_, _, e) => Err(e.unwrap_or_else(|| "no empty interval measured".to_owned())),
             },
-            clock_edge_ns: Vec::new(),
-            thread_exit_ns: Vec::new(),
         }
-    }
-
-    /// Calibrates [`Calibration::thread_exit_ns`] when `needed` (the run
-    /// has background tasks or parallel blocks started by a clone), at the
-    /// powers of two up to `max_width` (at most the available parallelism
-    /// and 16).
-    pub fn calibrate_exits(&mut self, needed: bool, max_width: u64) {
-        let most = std::thread::available_parallelism().map_or(1, |n| n.get() as u64);
-        let top = max_width.min(most).next_power_of_two();
-        self.thread_exit_ns = if needed {
-            EDGE_WIDTHS
-                .iter()
-                .filter(|&&w| w <= top)
-                .map(|&w| (w, exit_ns(w)))
-                .collect()
-        } else {
-            Vec::new()
-        };
-    }
-
-    /// The calibrated CPU of one thread's exit when `width` threads can
-    /// exit at once, ns (rmp #311): as [`Calibration::clock_edge_ns_at`].
-    #[must_use]
-    pub fn thread_exit_ns_at(&self, width: u64) -> u64 {
-        self.thread_exit_ns
-            .iter()
-            .find(|(w, _)| *w >= width)
-            .or_else(|| self.thread_exit_ns.last())
-            .map_or(0, |(_, ns)| *ns)
-    }
-
-    /// Calibrates the CPU of a window edge read with two clocks
-    /// ([`Calibration::clock_edge_ns`]) at the thread counts a run can use:
-    /// the powers of two up to `max_width` (at most the available
-    /// parallelism and 16); none when `max_width` is 1, since such a run
-    /// has no window with the thread's clock (rmp #304).
-    pub fn calibrate_edges(&mut self, max_width: u64) {
-        let most = std::thread::available_parallelism().map_or(1, |n| n.get() as u64);
-        let top = max_width.min(most).next_power_of_two();
-        self.clock_edge_ns = if max_width <= 1 {
-            Vec::new()
-        } else {
-            EDGE_WIDTHS
-                .iter()
-                .filter(|&&w| w <= top)
-                .map(|&w| (w, edge_ns(w)))
-                .collect()
-        };
-    }
-
-    /// The calibrated CPU per window edge read with two clocks when
-    /// `width` threads can be in a window at once, ns (rmp #304): the
-    /// calibration at the smallest width not below `width`, or at the
-    /// largest width calibrated.
-    #[must_use]
-    pub fn clock_edge_ns_at(&self, width: u64) -> u64 {
-        self.clock_edge_ns
-            .iter()
-            .find(|(w, _)| *w >= width)
-            .or_else(|| self.clock_edge_ns.last())
-            .map_or(0, |(_, ns)| *ns)
     }
 
     /// The hardware counters' residual per interval as text (rmp #326).
@@ -507,18 +303,6 @@ impl Calibration {
             Ok((i, c)) => format!("{i} instructions, {c} cycles"),
             Err(e) => format!("n/a ({e})"),
         }
-    }
-
-    /// The edge calibration as text: `width: ns` pairs.
-    fn clock_edge_text(&self) -> String {
-        if self.clock_edge_ns.is_empty() {
-            return "not calibrated: the algorithm runs no framework threads at once".to_owned();
-        }
-        self.clock_edge_ns
-            .iter()
-            .map(|(w, ns)| format!("{w} thread{}: {ns} ns", if *w == 1 { "" } else { "s" }))
-            .collect::<Vec<_>>()
-            .join(", ")
     }
 
     /// Whether a run of `elapsed_ns` is shorter than [`BATCH_FACTOR`] empty
@@ -585,14 +369,6 @@ impl Calibration {
              flagged to be batched as {{ X > : N\n\
              residual per interval: CPU {} µs, {} allocations ({} B), rchar {} B, syscr {}; \
              hardware counters (user space, rmp #326): {}\n\
-             window edge with two clock reads (thread-clock windows: clones of parallel blocks of \
-             several threads, background tasks), framework CPU in no section per edge with that \
-             many threads at once: {} (per thread, {EDGE_SAMPLES} cold pairs of reads against \
-             {EDGE_SAMPLES} cold empty brackets)\n\
-             framework thread exit after its last reading, in no section when the thread is \
-             joined in a section of the joining thread's clock (background tasks, parallel blocks \
-             started by a clone), per thread with that many threads exiting at once: {} (median \
-             of {EXIT_SAMPLES} samples)\n\
              {}",
             self.timer_pair_ns,
             self.timer_resolution_ns,
@@ -608,16 +384,6 @@ impl Calibration {
             self.residual_rchar,
             self.residual_syscr,
             self.hw_residual_text(),
-            self.clock_edge_text(),
-            if self.thread_exit_ns.is_empty() {
-                "not calibrated: the algorithm joins no thread so".to_owned()
-            } else {
-                self.thread_exit_ns
-                    .iter()
-                    .map(|(w, ns)| format!("{w} thread{}: {ns} ns", if *w == 1 { "" } else { "s" }))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            },
             self.alloc_overhead_text(),
         )
     }
@@ -649,16 +415,6 @@ impl Calibration {
             "probe_pair_ns": self.probe_pair_ns,
             "empty_interval_ns": self.empty_interval_ns,
             "batch_below_ns": BATCH_FACTOR * self.empty_interval_ns,
-            "clock_edge_ns": self
-                .clock_edge_ns
-                .iter()
-                .map(|(w, ns)| (w.to_string(), serde_json::json!(ns)))
-                .collect::<serde_json::Map<_, _>>(),
-            "thread_exit_ns": self
-                .thread_exit_ns
-                .iter()
-                .map(|(w, ns)| (w.to_string(), serde_json::json!(ns)))
-                .collect::<serde_json::Map<_, _>>(),
             "residual": {
                 "cpu_us": self.residual_cpu_us,
                 "allocs": self.residual_allocs,

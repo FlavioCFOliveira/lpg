@@ -580,14 +580,32 @@ fn threads_the_framework_did_not_start_are_counted() {
         });
         Ok(1)
     });
-    let mut b = Benchmark::from_text(
-        &format!("{P}probe.spawns=true\nForeign\n"),
-        &[],
-        &reg,
-        support::opts(1),
-    )
-    .unwrap();
-    b.execute().unwrap();
+    // A run whose edge reads were preempted (their summed gaps 1 ms or
+    // more: 1.59 ms seen once in the whole suite, rmp #346) cannot tell a
+    // wrong span from the gaps' allowance below: measured again, whatever
+    // its other figures are.
+    let measure = || {
+        let mut b = Benchmark::from_text(
+            &format!("{P}probe.spawns=true\nForeign\n"),
+            &[],
+            &reg,
+            support::opts(1),
+        )
+        .unwrap();
+        b.execute().unwrap();
+        b
+    };
+    let preempted = |b: &Benchmark| {
+        let o = &stats_of(b, "Foreign")[0].resources.off_cpu;
+        o.as_ref().is_ok_and(|o| o.edge_ns >= 1_000_000)
+    };
+    let mut b = measure();
+    for _ in 0..20 {
+        if !preempted(&b) {
+            break;
+        }
+        b = measure();
+    }
     let f = &stats_of(&b, "Foreign")[0];
     match &f.resources.spawns {
         Ok(n) => {
@@ -645,12 +663,13 @@ fn fw_of(b: &Benchmark, name: &str) -> Vec<lpg_bench::probes::FrameworkWork> {
 }
 
 /// rmp #311, #312: the exits of framework threads joined in a section of
-/// the joining thread's clock are disclosed per row with their calibrated
-/// cost: one per background task, one per clone of a parallel block
-/// started by a clone; none for a parallel block of the main thread,
-/// whose joining section reads the process's clock from the last clone's
-/// end. The exit cost is calibrated only for a run that has such threads.
-/// The report row shows the note.
+/// the joining thread's clock are disclosed per row: one per background
+/// task, one per clone of a parallel block started by a clone; none for a
+/// parallel block of the main thread, whose joining section reads the
+/// process's clock from the last clone's end. Each is bracketed by
+/// readings of the process's clock and has an upper bound (rmp #346):
+/// the background tasks run until stopped, so their last readings fall in
+/// the joining thread's stopping section. The report row shows the note.
 #[test]
 fn exits_out_of_every_section_are_disclosed() {
     let text = format!(
@@ -658,11 +677,6 @@ fn exits_out_of_every_section_are_disclosed() {
          [ \"O\" [ \"I\" Count ] : 2 ] : 2\n[ \"T\" Count ] : 2\nRepSumByName\n"
     );
     let (b, _, _) = support::run(&text, 1);
-    let cal = &b.run_data().calibration().thread_exit_ns;
-    assert!(
-        !cal.is_empty() && cal.iter().all(|(_, ns)| *ns > 0),
-        "{cal:?}"
-    );
     // Each row must exist, so that no check below passes vacuously.
     let rows = |name: &str| {
         let fs = fw_of(&b, name);
@@ -674,13 +688,17 @@ fn exits_out_of_every_section_are_disclosed() {
             f.thread_exits, 5,
             "one per background task, five repetitions: {f:?}"
         );
-        assert!(f.thread_exit_cal_ns > 0, "{f:?}");
+        assert_eq!(f.thread_exits_bounded, 5, "{f:?}");
+        assert!(f.thread_exit_bound_ns > 0, "{f:?}");
     }
     for f in rows("O_2_Par") {
         assert_eq!(f.thread_exits, 4, "two inner blocks of two clones: {f:?}");
+        assert_eq!(f.thread_exits_bounded, 4, "{f:?}");
+        assert!(f.thread_exit_bound_ns > 0, "{f:?}");
     }
     for f in rows("I_2_Par") {
         assert_eq!(f.thread_exits, 2, "{f:?}");
+        assert_eq!(f.thread_exits_bounded, 2, "{f:?}");
     }
     for f in rows("T_2_Par") {
         assert_eq!(f.thread_exits, 0, "{f:?}");
@@ -692,14 +710,11 @@ fn exits_out_of_every_section_are_disclosed() {
         .lines()
         .find(|l| l.starts_with("O_2_Par "))
         .unwrap_or_else(|| panic!("{rep}"));
-    assert!(row.contains("thread exits ×"), "{row}");
+    assert!(row.contains("thread exits ≤"), "{row}");
     assert!(
-        rep.contains("in no section: N thread exits × c µs"),
+        rep.contains("in no section: N thread exits ≤ X µs (upper bound)"),
         "{rep}"
     );
-    // No such thread: no exit calibration.
-    let (b, _, _) = support::run(&format!("{P}[ \"T\" Count ] : 2\n"), 1);
-    assert!(b.run_data().calibration().thread_exit_ns.is_empty());
 }
 
 /// rmp #313: a rate-paced parallel block of the main thread starts its

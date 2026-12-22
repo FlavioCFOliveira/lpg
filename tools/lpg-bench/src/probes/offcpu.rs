@@ -280,6 +280,15 @@ struct Clock {
 pub struct Edge {
     /// The threads that are not the framework's and their CPU clocks.
     others: Vec<Clock>,
+    /// At a window's start, the end readings of the same threads, taken
+    /// next to the window's end clock ([`read_end_clocks`]), and whether
+    /// they were taken; allocated with the start's readings, so that the
+    /// end edge allocates nothing before its reads.
+    at_end: Vec<Clock>,
+    end_read: bool,
+    /// At a window's start, whether [`read_start_clocks`] has read the
+    /// clocks of `others`.
+    start_read: bool,
     /// This thread's `CLOCK_MONOTONIC` and CPU clock, ns.
     own_mono: u64,
     own_cpu: u64,
@@ -412,6 +421,7 @@ fn others() -> Result<Vec<i32>, String> {
 /// Reads the CPU clock of each thread of `tids` into `out`, with
 /// `CLOCK_MONOTONIC` before the read (`before`, a window's start) or after
 /// it (a window's end); a thread that ended before its read is left out.
+/// Allocates nothing when `out` has room.
 fn read_clocks(tids: impl Iterator<Item = i32>, before: bool, out: &mut Vec<Clock>) {
     for tid in tids {
         let m0 = if before { mono_ns() } else { 0 };
@@ -422,16 +432,25 @@ fn read_clocks(tids: impl Iterator<Item = i32>, before: bool, out: &mut Vec<Cloc
     }
 }
 
-/// The readings at a window's start: the other threads listed, then their
-/// CPU clocks, then this thread's clocks, next to the window.
+/// The listing at a window's start: the other threads, then this thread's
+/// clocks. Their CPU clocks are read later, next to the window's start
+/// clock, by [`read_start_clocks`] (rmp #331), which this edge needs
+/// before [`delta`].
 ///
 /// # Errors
 ///
 /// `/proc/self/task` is unreadable.
 pub fn read_start() -> Measure<Edge> {
     let tids = others()?;
-    let mut others = Vec::with_capacity(tids.len());
-    read_clocks(tids.into_iter(), true, &mut others);
+    let others = tids
+        .into_iter()
+        .map(|tid| Clock {
+            tid,
+            cpu: 0,
+            mono: 0,
+        })
+        .collect::<Vec<_>>();
+    let at_end = Vec::with_capacity(others.len());
     let ended_off_ns = ENDED_OFF_NS.load(Ordering::Relaxed);
     let ended_span_ns = ENDED_SPAN_NS.load(Ordering::Relaxed);
     let ended = ENDED.load(Ordering::Relaxed);
@@ -440,6 +459,9 @@ pub fn read_start() -> Measure<Edge> {
     let own_cpu = thread_cpu_ns();
     Ok(Edge {
         others,
+        at_end,
+        end_read: false,
+        start_read: false,
         own_mono,
         own_cpu,
         ended_off_ns,
@@ -449,10 +471,47 @@ pub fn read_start() -> Measure<Edge> {
     })
 }
 
+/// Reads, at a window's start, the CPU clocks of the threads [`read_start`]
+/// listed, each with `CLOCK_MONOTONIC` before it, after those of the
+/// framework's threads ([`read_framework_clocks`]): the last reads before
+/// the process's `getrusage` and the window's start clock, which they
+/// also complete as [`super::fold_running_threads`] does (rmp #340). A
+/// thread that ended since the listing is left out. Allocates nothing.
+///
+/// Reading them here, not at the listing, leaves between each read and
+/// the window's start clock only `getrusage` and the allocator window
+/// (rmp #331 FINDING: 4.8-11.1 µs of gap when read at the listing, before
+/// the heap marker, the hardware counters and the section clock).
+pub fn read_start_clocks(start: &mut Edge) {
+    read_framework_clocks();
+    // A thread that ended since the listing is left out.
+    start.others.retain_mut(|c| {
+        c.mono = mono_ns();
+        let read = thread_cpu_ns_of(c.tid);
+        c.cpu = read.unwrap_or(0);
+        read.is_some()
+    });
+    start.start_read = true;
+}
+
+/// Reads, at a window's end, the CPU clocks of the threads read at its
+/// start, each with `CLOCK_MONOTONIC` after it: called first thing after
+/// the window's end clock (inside the process CPU reading's fold,
+/// [`super::rusage::read_ending_with`]), so that between the clock and
+/// each read lies only the allocator window's close (rmp #331 FINDING:
+/// 12.3-30.0 µs of gap when read after the hardware counters and the heap
+/// marker). [`read_end`] takes them. Allocates nothing.
+pub fn read_end_clocks(start: &mut Edge) {
+    let Edge { others, at_end, .. } = start;
+    at_end.clear();
+    read_clocks(others.iter().map(|c| c.tid), false, at_end);
+    start.end_read = true;
+}
+
 /// Reads the CPU clock of every framework thread listed by the last
 /// listing but the calling one (rmp #340): the registered ones, those that
-/// ended since and the helpers. Called right after [`read_start`], which
-/// read every other thread's clock, it completes
+/// ended since and the helpers. Called by [`read_start_clocks`] before it
+/// reads every other thread's clock, it completes
 /// [`super::fold_running_threads`] without listing the threads again.
 /// Allocates nothing.
 pub fn read_framework_clocks() {
@@ -473,9 +532,10 @@ pub fn read_framework_clocks() {
 }
 
 /// The readings at a window's end, `start` those at its start: this
-/// thread's clocks first, next to the window, then the CPU clocks of the
-/// threads listed at the start, before any listing (rmp #331), then the
-/// threads listed now that were not, and their clocks.
+/// thread's clocks first, then the CPU clocks of the threads listed at the
+/// start as [`read_end_clocks`] read them next to the window's end clock
+/// (read now when it was not called), then the threads listed now that
+/// were not, and their clocks.
 ///
 /// # Errors
 ///
@@ -488,7 +548,11 @@ pub fn read_end(start: &Edge) -> Measure<Edge> {
     let ended = ENDED.load(Ordering::Relaxed);
     let unread = UNREAD.load(Ordering::Relaxed);
     let mut clocks = Vec::with_capacity(start.others.len() + 4);
-    read_clocks(start.others.iter().map(|c| c.tid), false, &mut clocks);
+    if start.end_read {
+        clocks.extend_from_slice(&start.at_end);
+    } else {
+        read_clocks(start.others.iter().map(|c| c.tid), false, &mut clocks);
+    }
     let listed = others()?;
     read_clocks(
         listed
@@ -500,6 +564,9 @@ pub fn read_end(start: &Edge) -> Measure<Edge> {
     let others = clocks;
     Ok(Edge {
         others,
+        at_end: Vec::new(),
+        end_read: false,
+        start_read: false,
         own_mono,
         own_cpu,
         ended_off_ns,
@@ -540,6 +607,9 @@ pub fn delta(
     name: impl Fn(i32) -> String,
     born: impl Fn(i32) -> Option<u64>,
 ) -> Measure<OffCpu> {
+    if !start.start_read {
+        return Err("the start edge's thread clocks were not read (read_start_clocks)".to_owned());
+    }
     let elapsed_ns = t1.saturating_sub(t0);
     let unread = end.unread.wrapping_sub(start.unread);
     if unread > 0 {
@@ -615,6 +685,9 @@ mod tests {
                 .iter()
                 .map(|&(tid, cpu)| Clock { tid, cpu, mono: at })
                 .collect(),
+            at_end: Vec::new(),
+            end_read: false,
+            start_read: true,
             own_mono: mono,
             own_cpu: cpu,
             ended_off_ns: ended.0,
@@ -734,7 +807,8 @@ mod tests {
             }
         });
         std::thread::sleep(std::time::Duration::from_millis(5));
-        let a = read_start().unwrap();
+        let mut a = read_start().unwrap();
+        read_start_clocks(&mut a);
         let t0 = mono_ns();
         std::thread::scope(|s| {
             s.spawn(|| {
@@ -744,6 +818,7 @@ mod tests {
             });
         });
         let t1 = mono_ns();
+        read_end_clocks(&mut a);
         let z = read_end(&a).unwrap();
         let d = delta(&a, &z, (t0, t1), procfs_name, |_| None).unwrap();
         stop.store(true, Ordering::Relaxed);

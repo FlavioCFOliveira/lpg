@@ -113,6 +113,56 @@ pub fn thread_cpu_ns_of(tid: i32) -> Option<u64> {
     Some(ns)
 }
 
+/// Waits until the thread `tid` of this process, joined, is gone from
+/// `/proc/self/task`, at most `limit`; returns whether it is (rmp #346).
+///
+/// `pthread_join` returns when the kernel clears the thread's
+/// `clear_child_tid` word, in `do_exit` → `exit_mm` → `mm_release`, before
+/// the rest of its exit; the thread leaves `/proc` in `release_task` →
+/// `__exit_signal`, which adds its runtime to the process's
+/// (`sum_sched_runtime`) and unhashes it under the same lock (`kernel/
+/// exit.c`, Linux v7.0). Once it is gone, every reading of the process's
+/// clock holds all of its CPU that any reading ever will.
+#[must_use]
+pub fn wait_released(tid: i32, limit: std::time::Duration) -> bool {
+    use std::io::Write;
+    let mut buf = [0u8; 40];
+    let len = {
+        let mut w = &mut buf[..];
+        if write!(w, "/proc/self/task/{tid}").is_err() {
+            return false;
+        }
+        40 - w.len()
+    };
+    let Ok(path) = std::str::from_utf8(&buf[..len]) else {
+        return false;
+    };
+    let gone = || {
+        matches!(
+            rustix::fs::accessat(
+                rustix::fs::CWD,
+                path,
+                rustix::fs::Access::EXISTS,
+                rustix::fs::AtFlags::empty(),
+            ),
+            Err(rustix::io::Errno::NOENT)
+        )
+    };
+    if gone() {
+        return true;
+    }
+    let t0 = std::time::Instant::now();
+    loop {
+        std::thread::yield_now();
+        if gone() {
+            return true;
+        }
+        if t0.elapsed() >= limit {
+            return false;
+        }
+    }
+}
+
 /// The threads [`fold_running_threads`] reads: the kept `/proc/self/task`
 /// directory, the buffer its entries are read into, the thread ids it
 /// listed last and the directory's link count then.
@@ -254,6 +304,46 @@ pub fn fold_running_threads() {
 #[must_use]
 pub fn process_cpu_ns() -> u64 {
     fold_running_threads();
+    process_clock_ns()
+}
+
+/// [`process_cpu_ns`], also returning the calling thread's clock read
+/// after the fold and just before the process's clock, ns (rmp #346):
+/// where a section of this thread's clock ends before this reading and a
+/// section of the process's clock starts at it, the edge's CPU on this
+/// thread is this thread reading less the section's end (the fold
+/// included), and the process clock's read itself is in neither.
+#[must_use]
+pub fn process_cpu_ns_after_thread() -> (u64, u64) {
+    fold_running_threads();
+    let t = thread_cpu_ns();
+    (process_clock_ns(), t)
+}
+
+/// [`process_cpu_ns`], also returning the calling thread's clock read
+/// just after the process's clock, ns (rmp #346): where a section of the
+/// process's clock ends at this reading and a section of this thread's
+/// clock starts after it, the edge's CPU on this thread is that
+/// section's start less this thread reading, and the process clock's
+/// read itself is in neither.
+#[must_use]
+pub fn process_cpu_ns_then_thread() -> (u64, u64) {
+    let p = process_cpu_ns();
+    (p, thread_cpu_ns())
+}
+
+/// `CLOCK_PROCESS_CPUTIME_ID` in nanoseconds without the fold of
+/// [`process_cpu_ns`] (rmp #346): the calling thread's CPU up to now, and
+/// every other thread's up to its last tick, context switch or clock read,
+/// an exited thread's whole. For the two ends of an upper bound of an
+/// exited thread's CPU after a reading on that thread: each thread's term
+/// of the difference is never negative, and the exited thread's is exact.
+#[must_use]
+pub fn process_cpu_ns_unfolded() -> u64 {
+    process_clock_ns()
+}
+
+fn process_clock_ns() -> u64 {
     let t = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
     #[allow(clippy::cast_sign_loss)]
     let ns = t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64;
@@ -291,6 +381,21 @@ impl SectionClock {
         match self {
             SectionClock::Thread => thread_cpu_ns(),
             SectionClock::Process => process_cpu_ns(),
+        }
+    }
+
+    /// The clock's reading and the calling thread's clock read at it, ns
+    /// (rmp #346): for the thread's clock, that reading twice; for the
+    /// process's, [`process_cpu_ns_then_thread`], where a section of this
+    /// thread's clock that follows can start.
+    #[must_use]
+    pub fn now_marked(self) -> (u64, u64) {
+        match self {
+            SectionClock::Thread => {
+                let t = thread_cpu_ns();
+                (t, t)
+            }
+            SectionClock::Process => process_cpu_ns_then_thread(),
         }
     }
 
@@ -379,8 +484,8 @@ pub struct FrameworkWork {
     /// #284, #291). It also holds the exit tails of the framework threads
     /// joined in a section of the joining thread's clock (rmp #318): each
     /// one's CPU after its last section until its last reading, read with
-    /// its own clock; what follows that reading is
-    /// [`FrameworkWork::thread_exit_cal_ns`].
+    /// its own clock; what follows that reading is the thread's exit
+    /// ([`FrameworkWork::thread_exits`]).
     pub cpu_ns: u64,
     /// Sections that ran while measured code could run on another thread
     /// (parallel or background tasks; rmp #291): their CPU is the running
@@ -392,15 +497,18 @@ pub struct FrameworkWork {
     /// several threads, a background task) reads that clock and the
     /// process's `getrusage` at an edge, and the CPU between the two reads
     /// is in no section and no window, so it is counted in the enclosing
-    /// windows' CPU and in no `fwkCPU`. Counted here, with their
-    /// calibrated cost ([`FrameworkWork::clock_edge_cal_ns`]); never
-    /// subtracted.
+    /// windows' CPU and in no `fwkCPU`; likewise where a section of one
+    /// clock follows a section of the other. Counted here, with their
+    /// measured CPU ([`FrameworkWork::clock_edge_ns`]); never subtracted.
     pub clock_edges: u64,
-    /// The calibrated CPU of those edges, ns: per edge, the cost
-    /// calibrated at the number of framework threads that could be in a
-    /// window at once ([`calibrate::Calibration::clock_edge_ns_at`]). A
-    /// calibration shown beside the figures, never subtracted.
-    pub clock_edge_cal_ns: u64,
+    /// The CPU of those edges, ns, measured (rmp #346): per edge, on the
+    /// thread that read both clocks, its clock's reading on the far side
+    /// of the other clock's reading less its reading on the near side, so
+    /// that each edge holds, besides the CPU between the two sections or
+    /// between a section and a window, part of one clock read (the
+    /// process clock's read and, before it, the fold of the other threads'
+    /// clocks, [`fold_running_threads`]). Never subtracted.
+    pub clock_edge_ns: u64,
     /// The time framework threads spent blocked (off CPU: each wait's
     /// elapsed time less the CPU its thread ran meanwhile, read by the
     /// waiting thread once it runs again) waiting for other framework
@@ -415,30 +523,43 @@ pub struct FrameworkWork {
     /// Framework threads joined in a section of the joining thread's
     /// clock (background tasks' threads, the clones of a parallel block
     /// started by a clone; rmp #311, #312): each one's exit after its last
-    /// reading is counted in the enclosing windows' CPU and in no
-    /// `fwkCPU`. Counted here with their calibrated cost
-    /// ([`FrameworkWork::thread_exit_cal_ns`]); never subtracted.
+    /// reading is counted in the enclosing windows' CPU, and its clock
+    /// ends with it. Counted here; never subtracted.
     pub thread_exits: u64,
-    /// The calibrated CPU of those exits, ns
-    /// ([`calibrate::Calibration::thread_exit_ns`] each).
-    pub thread_exit_cal_ns: u64,
+    /// Of those exits, the ones that readings of the process's clock
+    /// bracket with no section of the process's clock in between (rmp
+    /// #346): a parallel block's clones, from the last clone's end
+    /// reading to the block window's end reading; background threads
+    /// whose last reading falls inside the joining thread's section, from
+    /// that reading to the end of the joins. The others (a background
+    /// thread that ended before that section, while other sections and
+    /// windows ran, possibly of the process's clock; a block with no
+    /// window end reading) are counted, not measured.
+    pub thread_exits_bounded: u64,
+    /// An upper bound of the CPU of the bounded exits, ns (rmp #346): the
+    /// process's CPU between the bracketing readings less the framework
+    /// sections and exit tails measured in that interval, so that it also
+    /// holds any other CPU of that interval in no section. Never
+    /// subtracted.
+    pub thread_exit_bound_ns: u64,
     /// The measured exit tails of those threads, ns (rmp #318): each one's
     /// CPU after its last section until its last reading, read with its
     /// own clock. Part of [`FrameworkWork::cpu_ns`], shown apart.
     pub exit_tail_ns: u64,
     /// The CPU of the thread of each task window whose section clock is
     /// the thread's at both edges (a clone of a parallel block of several
-    /// threads, a background task), ns, measured between the window's two
-    /// section readings (rmp #341): the task's own CPU on its thread and
-    /// its two edges read with two clocks. In no section; never
-    /// subtracted. Counted for tasks only, not sequences, whose thread CPU
-    /// between their edges holds their children's sections and windows.
-    /// It completes a block's CPU thread by thread: in a block row, the
-    /// window's CPU less `cpu_ns` and this is the edges read with two
-    /// clocks on the threads that join and release the clones, the CPU of
-    /// threads that are not the framework's while measured code may run,
-    /// and the CPU no clock read; never less than zero unless some CPU is
-    /// counted twice.
+    /// threads, a background task), ns, measured between the thread
+    /// readings just inside the window's edges (rmp #341, #346): the
+    /// task's own CPU on its thread; its two edges are in
+    /// [`FrameworkWork::clock_edge_ns`]. In no section; never subtracted.
+    /// Counted for tasks only, not sequences, whose thread CPU between
+    /// their edges holds their children's sections and windows. It
+    /// completes a block's CPU thread by thread: in a block row, the
+    /// window's CPU less `cpu_ns`, this and `clock_edge_ns` is the CPU of
+    /// the clones' exits and of threads that are not the framework's while
+    /// measured code may run, and the CPU no clock read; never less than
+    /// zero, beyond the part of a clock read each measured edge holds,
+    /// unless some CPU is counted twice.
     pub window_thread_ns: u64,
 }
 
@@ -451,10 +572,11 @@ impl FrameworkWork {
         self.cpu_ns += o.cpu_ns;
         self.concurrent_sections += o.concurrent_sections;
         self.clock_edges += o.clock_edges;
-        self.clock_edge_cal_ns += o.clock_edge_cal_ns;
+        self.clock_edge_ns += o.clock_edge_ns;
         self.waits_ns += o.waits_ns;
         self.thread_exits += o.thread_exits;
-        self.thread_exit_cal_ns += o.thread_exit_cal_ns;
+        self.thread_exits_bounded += o.thread_exits_bounded;
+        self.thread_exit_bound_ns += o.thread_exit_bound_ns;
         self.exit_tail_ns += o.exit_tail_ns;
         self.window_thread_ns += o.window_thread_ns;
     }
@@ -469,10 +591,11 @@ impl FrameworkWork {
             cpu_ns: self.cpu_ns - before.cpu_ns,
             concurrent_sections: self.concurrent_sections - before.concurrent_sections,
             clock_edges: self.clock_edges - before.clock_edges,
-            clock_edge_cal_ns: self.clock_edge_cal_ns - before.clock_edge_cal_ns,
+            clock_edge_ns: self.clock_edge_ns - before.clock_edge_ns,
             waits_ns: self.waits_ns - before.waits_ns,
             thread_exits: self.thread_exits - before.thread_exits,
-            thread_exit_cal_ns: self.thread_exit_cal_ns - before.thread_exit_cal_ns,
+            thread_exits_bounded: self.thread_exits_bounded - before.thread_exits_bounded,
+            thread_exit_bound_ns: self.thread_exit_bound_ns - before.thread_exit_bound_ns,
             exit_tail_ns: self.exit_tail_ns - before.exit_tail_ns,
             window_thread_ns: self.window_thread_ns - before.window_thread_ns,
         }
@@ -617,6 +740,11 @@ pub struct Start {
     /// process's clock is that `getrusage` reading itself (rmp #296,
     /// module documentation, One reading per edge).
     pub section_cpu: u64,
+    /// The thread's clock read right after the process's `getrusage`
+    /// when the section clock is the thread's (rmp #346): the window's
+    /// start edge on this thread is from `section_cpu` to this reading,
+    /// and the window's own CPU on this thread starts here.
+    pub edge_end: Option<u64>,
     clock: SectionClock,
     cpu: Measure<Rusage>,
     io: Measure<Io>,
@@ -736,7 +864,7 @@ impl Probes {
         let storage = self.storage.snapshot();
         let spawns = self.spawns.as_ref().ok().map(|s| s.read());
         let io = procfs::io();
-        let off_cpu = off_cpu.then(offcpu::read_start);
+        let mut off_cpu = off_cpu.then(offcpu::read_start);
         // rmp #309: after every probe that allocates (the off-CPU listing
         // included, rmp #322).
         if let Some((m, _)) = markers {
@@ -745,15 +873,17 @@ impl Probes {
         // rmp #326: next to the section clock; allocates nothing.
         let hw = self.read_hw();
         let thread_cpu = (clock == SectionClock::Thread).then(thread_cpu_ns);
-        // rmp #340: the off-CPU readings have just listed the threads and
-        // read the clocks of those that are not the framework's; only the
-        // framework's are left to read before `getrusage`.
-        let cpu = if matches!(off_cpu, Some(Ok(_))) {
-            offcpu::read_framework_clocks();
+        // rmp #340, #331: the off-CPU readings listed the threads; every
+        // thread's clock is read here, the framework's then lpg's, as the
+        // last reads before `getrusage` and the window's start clock.
+        let cpu = if let Some(Ok(a)) = off_cpu.as_mut() {
+            offcpu::read_start_clocks(a);
             rusage::read_folded()
         } else {
             rusage::read()
         };
+        // rmp #346: the end of the start edge read with two clocks.
+        let edge_end = thread_cpu.map(|_| thread_cpu_ns());
         let section_cpu = thread_cpu.unwrap_or_else(|| clock.at_edge(&cpu));
         let alloc = alloc::start();
         let t0 = mono_ns();
@@ -765,6 +895,7 @@ impl Probes {
             spawns,
             off_cpu,
             section_cpu,
+            edge_end,
             clock,
             cpu,
             io,
@@ -788,11 +919,15 @@ impl Probes {
     /// the buffer pool's counters there (rmp #192). The work directory is
     /// walked only when `space` ([`SPACE_NOT_MEASURED`]).
     #[must_use]
-    pub fn end_with(&self, s: Start, before_metrics: impl FnOnce(), space: bool) -> End {
+    pub fn end_with(&self, mut s: Start, before_metrics: impl FnOnce(), space: bool) -> End {
         let t1 = mono_ns();
         let alloc = alloc::end(s.alloc);
         let _fw = alloc::framework();
-        let (cpu, thread_end) = rusage::read_ending();
+        // rmp #331: lpg's threads' clocks first, next to the end clock.
+        let (cpu, thread_end) = match s.off_cpu.as_mut() {
+            Some(Ok(a)) => rusage::read_ending_with(|| offcpu::read_end_clocks(a)),
+            _ => rusage::read_ending(),
+        };
         let process_end = cpu.as_ref().ok().map(Rusage::cpu_ns);
         let section_cpu = s.clock.at_edge(&cpu);
         // rmp #326: next to the section clock; allocates nothing.
@@ -918,7 +1053,21 @@ impl End {
             (SectionClock::Process, None) => process_cpu_ns(),
         }
     }
+
+    /// The process's CPU of the window's end reading, ns, when it was read
+    /// (rmp #346): `user + sys` of `getrusage`, each truncated to whole
+    /// microseconds, so up to [`RUSAGE_TRUNCATION_NS`] below the CPU at
+    /// its sampling point.
+    #[must_use]
+    pub fn process_end(&self) -> Option<u64> {
+        self.process_end
+    }
 }
+
+/// How far below the process's CPU at its sampling point a `getrusage`
+/// reading's `user + sys` can be, ns (rmp #346): the kernel converts each
+/// of the two to a `timeval`, truncating it to whole microseconds.
+pub const RUSAGE_TRUNCATION_NS: u64 = 2_000;
 
 /// The framework work of every recorded run, one value per run (rmp #272):
 /// the time and thread CPU of the run's two sections outside its window.

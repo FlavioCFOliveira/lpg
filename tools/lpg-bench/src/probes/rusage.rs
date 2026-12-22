@@ -135,7 +135,21 @@ pub fn read_folded() -> Result<Rusage, String> {
 ///
 /// The system call's error, in the first value.
 pub fn read_ending() -> (Result<Rusage, String>, u64) {
+    read_ending_with(|| {})
+}
+
+/// [`read_ending`], running `first` at the start of the fold, before the
+/// other threads' clocks are read: the off-CPU end edge reads lpg's
+/// threads' clocks there, next to the window's end clock
+/// ([`super::offcpu::read_end_clocks`], rmp #331). Its CPU on this thread
+/// is taken out with the fold's.
+///
+/// # Errors
+///
+/// The system call's error, in the first value.
+pub fn read_ending_with(first: impl FnOnce()) -> (Result<Rusage, String>, u64) {
     let c0 = super::thread_cpu_ns();
+    first();
     super::fold_running_threads();
     let c1 = super::thread_cpu_ns();
     let r = of(UsageWho::RUSAGE_SELF).map(|mut r| {

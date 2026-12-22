@@ -183,26 +183,26 @@ fn multi_thread_block_cpu_is_all_framework_sections() {
     for (name, clones, blocks) in [("Two_2_Par", 2u64, 200usize), ("Four_4_Par", 4, 100)] {
         for r in &stats_of(&b, name) {
             let f = r.resources.framework.as_ref().unwrap();
-            assert!(f.clock_edge_cal_ns > 0, "{name}: {f:?}");
+            assert!(f.clock_edge_ns > 0, "{name}: {f:?}");
         }
         let _ = crate::q1_cycle13::remainders(&b, name, 2 * clones + 2, blocks);
     }
     let four = &stats_of(&b, "Four_4_Par");
-    let (n, cal) = four.iter().fold((0, 0), |(n, c), r| {
+    let (n, ns) = four.iter().fold((0, 0), |(n, c), r| {
         let f = r.resources.framework.as_ref().unwrap();
-        (n + f.clock_edges, c + f.clock_edge_cal_ns)
+        (n + f.clock_edges, c + f.clock_edge_ns)
     });
     let all = b.run_data().points().task_stats();
     let r = lpg_bench::report::compute(lpg_bench::report::Kind::SumByName, None, &all);
     let text = lpg_bench::report::render(&r, b.run_data());
-    let note = lpg_bench::report::clock_edges_note(n, cal);
+    let note = lpg_bench::report::clock_edges_note(n, ns);
     let row = text
         .lines()
         .find(|l| l.starts_with("Four_4_Par "))
         .unwrap_or_else(|| panic!("{text}"));
     assert!(row.contains(&note), "{note} not in {row}");
     assert!(
-        text.contains("in no section: N clock edges × c µs"),
+        text.contains("in no section: N clock edges, X µs"),
         "{text}"
     );
 }

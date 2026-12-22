@@ -412,20 +412,6 @@ impl PerfRunData {
         &self.calibration
     }
 
-    /// Calibrates the edges read with two clocks for a run whose framework
-    /// threads are at most `max_width` at once (rmp #304,
-    /// [`Calibration::calibrate_edges`]).
-    pub(crate) fn calibrate_edges(&mut self, max_width: u64) {
-        self.calibration.calibrate_edges(max_width);
-    }
-
-    /// Calibrates the CPU of a framework thread's exit when the run has
-    /// threads joined in a section of the joining thread's clock (rmp
-    /// #311, #312, [`Calibration::calibrate_exits`]).
-    pub(crate) fn calibrate_exits(&mut self, needed: bool, max_width: u64) {
-        self.calibration.calibrate_exits(needed, max_width);
-    }
-
     /// The environment fingerprint and its noise warnings.
     #[must_use]
     pub fn environment(&self) -> &Environment {

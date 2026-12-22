@@ -183,8 +183,9 @@ impl<'a> Line<'a> {
         });
         self.measure("framework", &r.framework, |w, f| {
             w.open();
-            // rmp #304: window edges read with two clocks.
-            w.field("clock_edge_cal_ns", &f.clock_edge_cal_ns);
+            // rmp #304: window edges read with two clocks; rmp #346: their
+            // CPU, measured.
+            w.field("clock_edge_ns", &f.clock_edge_ns);
             w.field("clock_edges", &f.clock_edges);
             // rmp #291: sections measured with the thread clock while
             // measured code could run on another thread.
@@ -195,9 +196,11 @@ impl<'a> Line<'a> {
             w.field("exit_tail_ns", &f.exit_tail_ns);
             w.field("runs", &f.runs);
             w.field("sections", &f.sections);
-            // rmp #311, #312: thread exits in no section, calibrated.
-            w.field("thread_exit_cal_ns", &f.thread_exit_cal_ns);
+            // rmp #311, #312: thread exits on a clock that ends with them;
+            // rmp #346: the upper bound of the bracketed ones' CPU.
+            w.field("thread_exit_bound_ns", &f.thread_exit_bound_ns);
             w.field("thread_exits", &f.thread_exits);
+            w.field("thread_exits_bounded", &f.thread_exits_bounded);
             // rmp #308: framework threads' blocked waits for one another.
             w.field("waits_ns", &f.waits_ns);
             // rmp #341: task windows' thread CPU between their section

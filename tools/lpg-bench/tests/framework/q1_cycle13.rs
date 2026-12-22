@@ -2,6 +2,7 @@
 //! framework sections or in a section and a task window's own thread.
 
 use lpg_bench::Benchmark;
+use lpg_bench::probes::RUSAGE_TRUNCATION_NS;
 use lpg_bench::task::Registry;
 
 use crate::f1_cycle4::cpu_us;
@@ -72,6 +73,92 @@ pub(crate) fn non_negative_remainders(b: &Benchmark, name: &str, rows: usize) ->
     out
 }
 
+/// Asserts that every row `name` (`rows` of them) has its CPU less its
+/// framework sections, its task windows' own-thread CPU
+/// (`window_thread_ns`), its measured window-edge CPU (`clock_edge_ns`)
+/// and its thread exits' upper bound (`thread_exit_bound_ns`) no lower
+/// than the reading error ([`reading_error_ns`]); returns that remainder
+/// per row, ns (rmp #346).
+///
+/// Every term is measured on the CPU it names, and none overlaps another:
+/// a window's edge runs between the thread readings just outside and just
+/// inside the window (`window_thread_ns` starts and ends at the inner
+/// ones), an edge between two sections between the section's end and the
+/// thread reading next to the other clock's read, and the exits' bound is
+/// the process's CPU from the last clone's end reading to the block's end
+/// reading less the sections and tails measured in it. What remains is
+/// the clock reads' own parts at the edges between sections (about 1.6 µs
+/// per block in the debug test profile), the CPU of threads that are not
+/// the framework's, and the CPU no clock read, less any CPU counted twice.
+/// It catches one window edge's CPU counted in a section too (14-48 µs
+/// with lpg open, rmp #343 FINDING 3043).
+///
+/// `background`: a background thread ends inside the row while a block
+/// joins its clones. That block's bound, an upper bound, then also holds
+/// that thread's CPU, which its own sections and tail hold too in this
+/// row, so the bound is left out of the sum (it is not disjoint: with it,
+/// 182 of 320 runs under load read up to 191 µs low with nothing counted
+/// twice, rmp #346).
+pub(crate) fn tight_remainders(
+    b: &Benchmark,
+    name: &str,
+    rows: usize,
+    background: bool,
+) -> Vec<i64> {
+    let stats = stats_of(b, name);
+    assert_eq!(stats.len(), rows, "{name}");
+    let mut out = Vec::with_capacity(rows);
+    let mut low = Vec::new();
+    for r in &stats {
+        let f = r.resources.framework.as_ref().unwrap();
+        let cpu = cpu_us(r) * 1_000;
+        let exits = if background {
+            0
+        } else {
+            f.thread_exit_bound_ns
+        };
+        let held = f.cpu_ns + f.window_thread_ns + f.clock_edge_ns + exits;
+        let rem = cpu - i64::try_from(held).unwrap();
+        if rem < -reading_error_ns(f) {
+            low.push((r.run_num, rem, *f));
+        }
+        out.push(rem);
+    }
+    let mut s = out.clone();
+    s.sort_unstable();
+    eprintln!(
+        "{name}: CPU - fwkCPU - window_thread_ns - clock_edge_ns{} per \
+         row, ns: min {} p50 {} max {} over {}",
+        if background {
+            ""
+        } else {
+            " - thread_exit_bound_ns"
+        },
+        s[0],
+        s[s.len() / 2],
+        s[s.len() - 1],
+        s.len()
+    );
+    assert!(
+        low.is_empty(),
+        "{name}: CPU counted twice in {} of {rows} rows (run, remainder ns, framework): {low:?}",
+        low.len()
+    );
+    out
+}
+
+/// How far below the CPU it holds a row's remainder of
+/// [`tight_remainders`] can read without any CPU counted twice, ns: the
+/// row's CPU is the difference of two `getrusage` readings whose `user`
+/// and `sys` are each truncated to whole microseconds (up to
+/// [`RUSAGE_TRUNCATION_NS`] low at each end, so the difference reads up to
+/// that much low), and each block's exit bound adds that truncation to
+/// its end reading (counted per bounded exit, at least one per block).
+fn reading_error_ns(f: &lpg_bench::probes::FrameworkWork) -> i64 {
+    let t = i64::try_from(RUSAGE_TRUNCATION_NS).unwrap();
+    t + t * i64::try_from(f.thread_exits_bounded).unwrap()
+}
+
 /// rmp #341: on a real graph, with the database and its sessions open
 /// (lpg's threads alive), no CPU of a parallel block of two or four
 /// clones is counted twice ([`remainders`]): for clones that run no lpg
@@ -109,6 +196,7 @@ fn no_cpu_of_a_parallel_block_is_counted_twice() {
         ("ScanFour_4_Par", 4, 20),
     ] {
         let _ = remainders(&b, name, 2 * clones + 2, blocks);
+        let _ = tight_remainders(&b, name, blocks, false);
     }
 }
 
@@ -330,6 +418,7 @@ fn a_single_clone_block_after_a_background_end_counts_no_cpu_twice() {
     );
     let _ = non_negative_remainders(&b, "Round", ROUNDS);
     let _ = non_negative_remainders(&b, "One_Par", ROUNDS);
+    let _ = tight_remainders(&b, "One_Par", ROUNDS, false);
     let blocks = stats_of(&b, "One_Par");
     assert_eq!(blocks.len(), ROUNDS);
     for r in &blocks {
@@ -393,4 +482,7 @@ fn blocks_of_a_non_serial_parent_count_their_edges_once() {
     let _ = non_negative_remainders(&b, "Two_2_Par", ROUNDS * BLOCKS);
     let _ = non_negative_remainders(&b, "One_Par", ROUNDS);
     let _ = non_negative_remainders(&b, "Round", ROUNDS);
+    let _ = tight_remainders(&b, "Two_2_Par", ROUNDS * BLOCKS, false);
+    let _ = tight_remainders(&b, "One_Par", ROUNDS, false);
+    let _ = tight_remainders(&b, "Round", ROUNDS, true);
 }

@@ -255,8 +255,8 @@ pub struct Sample {
     pub message: Option<String>,
     /// Whether its process-wide figures are shared with concurrent tasks.
     pub shared: bool,
-    /// Window edges inside it read with two clocks and their calibrated
-    /// CPU, ns (rmp #304, [`crate::probes::FrameworkWork::clock_edges`]);
+    /// Window edges inside it read with two clocks and their measured
+    /// CPU, ns (rmp #304, #346, [`crate::probes::FrameworkWork::clock_edges`]);
     /// 0 when its framework figure is unavailable.
     pub clock_edges: (u64, u64),
     /// Of its allocation figures, std's start-up allocations of framework
@@ -425,7 +425,7 @@ impl Sample {
                         .and_then(Value::as_u64)
                         .unwrap_or(0)
                 };
-                (f("clock_edges"), f("clock_edge_cal_ns"))
+                (f("clock_edges"), f("clock_edge_ns"))
             },
             start_up: whole(r, &["alloc", "start_up_count"], reasons)
                 .and_then(|n| Ok((n, whole(r, &["alloc", "start_up_bytes"], reasons)?))),
@@ -497,7 +497,7 @@ impl Sample {
             clock_edges: r
                 .framework
                 .as_ref()
-                .map_or((0, 0), |f| (f.clock_edges, f.clock_edge_cal_ns)),
+                .map_or((0, 0), |f| (f.clock_edges, f.clock_edge_ns)),
             start_up: r
                 .alloc
                 .as_ref()
@@ -758,8 +758,8 @@ pub struct TaskValue {
     pub warm_skip_not_applied: bool,
     /// Whether a kept run's figures were shared with concurrent tasks.
     pub shared: bool,
-    /// The window edges read with two clocks, and their calibrated CPU,
-    /// ns, of the kept run with the most (rmp #304).
+    /// The window edges read with two clocks, and their measured CPU, ns,
+    /// of the kept run with the most (rmp #304, #346).
     pub clock_edges: (u64, u64),
     /// The start-up allocations (count, bytes) of the kept run with the
     /// most (rmp #333, #337), or why a kept run's are not known.
@@ -1301,9 +1301,6 @@ pub struct ProbeFloor {
     /// The measured framework work per run outside its window: median
     /// elapsed ns, median CPU ns, runs (rmp #272, #284, #291).
     pub framework: Measure<(u64, u64, u64)>,
-    /// The calibrated CPU in no section per window edge read with two
-    /// clocks, ns, per number of threads reading at once (rmp #304).
-    pub clock_edge_ns: Measure<Vec<(u64, u64)>>,
 }
 
 impl ProbeFloor {
@@ -1321,18 +1318,6 @@ impl ProbeFloor {
             residual_cpu_us: cal["residual"]["cpu_us"]
                 .as_i64()
                 .ok_or_else(|| missing("residual.cpu_us")),
-            clock_edge_ns: cal["clock_edge_ns"]
-                .as_object()
-                .and_then(|o| {
-                    o.iter()
-                        .map(|(w, ns)| Some((w.parse().ok()?, ns.as_u64()?)))
-                        .collect::<Option<Vec<(u64, u64)>>>()
-                })
-                .map(|mut v| {
-                    v.sort_unstable();
-                    v
-                })
-                .ok_or_else(|| missing("clock_edge_ns (rmp #304)")),
             framework: match (
                 fw["elapsed_ns"]["p50"].as_u64(),
                 // rmp #284: `cpu_ns`; a file written before it holds
@@ -1452,9 +1437,9 @@ pub struct Row {
     pub comparison: Option<Comparison>,
     /// Whether a kept run's figures were shared with concurrent tasks.
     pub shared: bool,
-    /// The window edges read with two clocks, and their calibrated CPU,
-    /// ns, of the task's kept run with the most, baseline and candidate
-    /// (rmp #304); 0 for a category.
+    /// The window edges read with two clocks, and their measured CPU, ns,
+    /// of the task's kept run with the most, baseline and candidate (rmp
+    /// #304, #346); 0 for a category.
     pub clock_edges: [(u64, u64); 2],
     /// The start-up allocations (count, bytes) of the task's kept run with
     /// the most, baseline and candidate (rmp #333, #337), or why a kept
@@ -1483,8 +1468,9 @@ fn start_up_of(summaries: &[ProcessSummary], key: &str) -> Measure<(u64, u64)> {
     )
 }
 
-/// The window edges read with two clocks, and their calibrated CPU, of
-/// the kept run of task `key` with the most over `summaries` (rmp #304).
+/// The window edges read with two clocks, and their measured CPU, of
+/// the kept run of task `key` with the most over `summaries` (rmp #304,
+/// #346).
 fn edges_of(summaries: &[ProcessSummary], key: &str) -> (u64, u64) {
     summaries
         .iter()
@@ -1666,11 +1652,11 @@ impl Report {
                 }
                 // rmp #304: framework CPU in no section, in the CPU figure.
                 if r.metric == Metric::Cpu && r.clock_edges.iter().any(|e| e.0 > 0) {
-                    for (c, (n, cal)) in self.competitors.iter().zip(r.clock_edges) {
+                    for (c, (n, ns)) in self.competitors.iter().zip(r.clock_edges) {
                         notes.push(format!(
                             "{}: {} per run, framework CPU, not subtracted",
                             c.name,
-                            crate::report::clock_edges_note(n, cal),
+                            crate::report::clock_edges_note(n, ns),
                         ));
                     }
                 }
@@ -2028,38 +2014,11 @@ fn probe_line(c: &Competitor) -> String {
         .iter()
         .map(|p| p.framework.clone().map(|f| f.1))
         .collect();
-    // rmp #304: per thread count, the range over the processes.
-    let edge = match c
-        .probes
-        .iter()
-        .map(|p| p.clock_edge_ns.clone())
-        .collect::<Result<Vec<_>, _>>()
-    {
-        Ok(all) if !all.is_empty() => all[0]
-            .iter()
-            .map(|(w, _)| {
-                let v: Vec<Measure<u64>> = all
-                    .iter()
-                    .map(|p| {
-                        p.iter()
-                            .find(|(x, _)| x == w)
-                            .map(|(_, ns)| *ns)
-                            .ok_or_else(|| format!("not calibrated at {w} threads"))
-                    })
-                    .collect();
-                format!("{w} thread(s) {} ns", range(&v))
-            })
-            .collect::<Vec<_>>()
-            .join(", "),
-        Ok(_) => "n/a: no process yet".to_owned(),
-        Err(e) => format!("n/a: {e}"),
-    };
     format!(
         "{}: probe overhead inside each run (calibration medians, range over {} processes): \
          empty interval {} ns, residual CPU {} µs; framework between runs (measured, rmp #272): \
          median {} ns elapsed, {} ns CPU per run (the process's CPU in serial sections, rmp \
-         #291); framework CPU in no section per window edge read with two clocks (calibrated, \
-         rmp #304): {}; not tested: times shorter than 100 empty intervals and CPU below \
+         #291); not tested: times shorter than 100 empty intervals and CPU below \
          100 × the residual (rmp #276)",
         c.name,
         c.probes.len(),
@@ -2067,7 +2026,6 @@ fn probe_line(c: &Competitor) -> String {
         range(&cpu),
         range(&fw_e),
         range(&fw_c),
-        edge,
     )
 }
 

@@ -744,10 +744,11 @@ fn enc_resources(w: &mut W, x: &Resources) {
             cpu_ns,
             concurrent_sections,
             clock_edges,
-            clock_edge_cal_ns,
+            clock_edge_ns,
             waits_ns,
             thread_exits,
-            thread_exit_cal_ns,
+            thread_exits_bounded,
+            thread_exit_bound_ns,
             exit_tail_ns,
             window_thread_ns,
         } = f;
@@ -757,10 +758,11 @@ fn enc_resources(w: &mut W, x: &Resources) {
         w.u64(*cpu_ns);
         w.u64(*concurrent_sections);
         w.u64(*clock_edges);
-        w.u64(*clock_edge_cal_ns);
+        w.u64(*clock_edge_ns);
         w.u64(*waits_ns);
         w.u64(*thread_exits);
-        w.u64(*thread_exit_cal_ns);
+        w.u64(*thread_exits_bounded);
+        w.u64(*thread_exit_bound_ns);
         w.u64(*exit_tail_ns);
         w.u64(*window_thread_ns);
     });
@@ -926,10 +928,11 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
             cpu_ns: r.u64()?,
             concurrent_sections: r.u64()?,
             clock_edges: r.u64()?,
-            clock_edge_cal_ns: r.u64()?,
+            clock_edge_ns: r.u64()?,
             waits_ns: r.u64()?,
             thread_exits: r.u64()?,
-            thread_exit_cal_ns: r.u64()?,
+            thread_exits_bounded: r.u64()?,
+            thread_exit_bound_ns: r.u64()?,
             exit_tail_ns: r.u64()?,
             window_thread_ns: r.u64()?,
         })
@@ -1135,10 +1138,11 @@ mod tests {
                     cpu_ns: 6,
                     concurrent_sections: 7,
                     clock_edges: 8,
-                    clock_edge_cal_ns: 9,
+                    clock_edge_ns: 9,
                     waits_ns: 11,
                     thread_exits: 12,
-                    thread_exit_cal_ns: 13,
+                    thread_exits_bounded: 10,
+                    thread_exit_bound_ns: 13,
                     exit_tail_ns: 20,
                     window_thread_ns: 21,
                 }),

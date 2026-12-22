@@ -527,14 +527,6 @@ fn compare_guards_figures_made_of_probe_residue() {
         ),
         "{text}"
     );
-    // rmp #304: a results file without the edge calibration says so.
-    assert!(
-        text.contains(
-            "framework CPU in no section per window edge read with two clocks (calibrated, \
-             rmp #304): n/a: the results file has no calibration clock_edge_ns (rmp #304)"
-        ),
-        "{text}"
-    );
     // rmp #294: the header states what the CPU figures hold of the
     // metrics sink.
     assert!(text.contains(lpg_bench::report::METRICS_SINK_CPU), "{text}");
