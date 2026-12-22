@@ -7,11 +7,14 @@
 //! graph ([`super::kernels::Simple`]): parallel edges once, no
 //! self-loops.
 //!
-//! * **161** calls petgraph 0.8.3's `maximum_matching` (Gabow's
-//!   algorithm, maximum cardinality) or, with `greedy`, `greedy_matching`
-//!   (`matching.rs:373`, `:211`) on a petgraph `UnGraph` of the simple
-//!   graph; a self-loop would let a node match itself. Rows: each matched
-//!   pair, the smaller node first, in node order.
+//! * **161** copies petgraph 0.8.3's `maximum_matching` (Gabow's
+//!   algorithm, maximum cardinality) and, for `greedy`, `greedy_matching`
+//!   (`src/algo/matching.rs:373`, `:211`; MIT, licence text in
+//!   [`super::projection`]), over a petgraph `UnGraph` of the simple
+//!   graph; a self-loop would let a node match itself. Modified (rmp
+//!   #417): the status check runs inside, node indexes instead of the
+//!   graph traits, and loops instead of the recursions along a path.
+//!   Rows: each matched pair, the smaller node first, in node order.
 //! * **163** ports MAGE @ `c72636014a8b`
 //!   `cpp/bipartite_matching_module/algorithm/bipartite_matching.cpp`
 //!   (Apache-2.0, see `LICENSE-APACHE`; Memgraph Ltd., no copyright line
@@ -70,11 +73,12 @@
 //!   colours independent sets by rounds. Measured on the fixtures (rmp
 //!   #68): lpg uses 5, 5, 4 and 7 colours on karate, zipf60, uniform60 and
 //!   zipf300, GDS at `concurrency` 1 uses 6, 6, 5 to 6 and 11.
-//! * **177** calls petgraph's `greedy_feedback_arc_set` (Eades, Lin and
-//!   Smyth; `feedback_arc_set.rs:73`) on a petgraph `DiGraph` of the
-//!   projection's edges in the run's orientation, in forward order; the
-//!   projection does not satisfy the function's `GraphIndex` bound, so it
-//!   is not called on the projection directly.
+//! * **177** copies petgraph 0.8.3's `greedy_feedback_arc_set` (Eades, Lin
+//!   and Smyth; `src/algo/feedback_arc_set.rs:73`; MIT, licence text in
+//!   [`super::projection`]) over the projection's edges in the run's
+//!   orientation, in forward order. Modified (rmp #417): the status check
+//!   runs inside, and the adjacency, the degrees and the linked lists are
+//!   arrays by node instead of maps and a vector per node.
 //! * **178** is the greedy set cover: MAGE's "greedy" solver
 //!   (`python/mage/constraint_programming/solver.py:119-141`) takes the
 //!   sets in a random order until the elements are covered, so its result
@@ -119,7 +123,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use petgraph::graph::{DiGraph, NodeIndex, UnGraph};
+use petgraph::graph::{NodeIndex, UnGraph};
 use petgraph::visit::EdgeRef;
 use rand::RngExt;
 
@@ -127,7 +131,8 @@ use super::config::{Def, Key, NODE_WRITE, REL_WRITE, Ty};
 use super::kernels::{self, Simple, id_value};
 use super::mem::Mem;
 use super::projection::{DiskProjection, Ix, with_projection};
-use super::sched::rng;
+use super::sched::{Sched, rng};
+use super::structure::{Gate, Pace, sort_paced};
 use super::{
     Arg, ArgDefault, EDGE_PROP_WRITE_COLUMNS, Entry, OutRows, Output, REL_WRITE_COLUMNS, Run,
     WriteKind,
@@ -275,25 +280,267 @@ fn invalid(what: &str) -> Error {
 }
 
 /// A petgraph `UnGraph` of the simple graph `s`.
-fn ungraph(s: &Simple) -> UnGraph<(), ()> {
+///
+/// # Errors
+///
+/// The status check's error.
+fn ungraph(s: &Simple, pace: &mut Pace<&Sched>) -> Result<UnGraph<(), ()>, Error> {
     let n = s.len();
     let mut g = UnGraph::with_capacity(n, s.entries() / 2);
     for _ in 0..n {
         g.add_node(());
     }
     for v in 0..n {
+        pace.step(1)?;
         for w in s.of(v) {
+            pace.step(1)?;
             if v < w {
                 g.add_edge(NodeIndex::new(v), NodeIndex::new(w), ());
             }
         }
     }
-    g
+    Ok(g)
 }
 
-/// The colour count of a colouring.
-fn color_count(colors: &[usize]) -> usize {
-    colors.iter().collect::<BTreeSet<_>>().len()
+/// petgraph's `greedy_matching_inner` (module documentation): the mate of
+/// each node, `n` for none, with a last entry for the dummy node `n`.
+/// `pace` stopping leaves it unfinished.
+fn greedy_mates<G: Gate>(g: &UnGraph<(), ()>, pace: &mut Pace<G>) -> Vec<usize> {
+    let n = g.node_count();
+    let mut mate = vec![n; n + 1];
+    let mut visited = vec![false; n];
+    for start in 0..n {
+        // A path of unvisited nodes from `start`, never backtracking, whose
+        // edges are matched and unmatched in turn.
+        let mut last = Some(start);
+        let mut v = start;
+        while !visited[v] {
+            visited[v] = true;
+            let next = g
+                .neighbors(NodeIndex::new(v))
+                .take_while(|_| pace.go(1))
+                .map(NodeIndex::index)
+                .find(|w| !visited[*w]);
+            let Some(w) = next else {
+                break;
+            };
+            if let Some(u) = last.take() {
+                mate[u] = w;
+                mate[w] = u;
+            } else {
+                last = Some(w);
+            }
+            v = w;
+        }
+        if !pace.go(1) {
+            break;
+        }
+    }
+    mate
+}
+
+/// petgraph's `Label` of a node in a search of Gabow's algorithm.
+#[derive(Clone, Copy)]
+enum Label {
+    None,
+    Start,
+    /// An outer node whose path to the start goes through this outer node.
+    Vertex(usize),
+    /// An outer node of a blossom, closed by this edge between two outer
+    /// nodes.
+    Edge([usize; 2]),
+    /// An inner node seen by the current search for a join, by edge index.
+    Flag(usize),
+}
+
+impl Label {
+    fn is_outer(self) -> bool {
+        !matches!(self, Label::None | Label::Flag(_))
+    }
+
+    /// The outer node of [`Label::Vertex`].
+    fn vertex(self) -> usize {
+        match self {
+            Label::Vertex(v) => v,
+            _ => unreachable!("the mate of an inner node on a path has a vertex label"),
+        }
+    }
+}
+
+/// petgraph's `maximum_matching` (module documentation): the mate of each
+/// node, `n` for none, with a last entry for the dummy node `n`; with
+/// `greedy`, `greedy_matching`'s. `pace` stopping leaves it unfinished.
+pub(crate) fn mates<G: Gate>(g: &UnGraph<(), ()>, greedy: bool, pace: &mut Pace<G>) -> Vec<usize> {
+    let n = g.node_count();
+    // A good initial matching.
+    let mut mate = greedy_mates(g, pace);
+    if greedy {
+        return mate;
+    }
+    let mut label = vec![Label::None; n + 1];
+    let mut first_inner = vec![usize::MAX; n + 1];
+    let mut visited = vec![false; n];
+    let mut queue = VecDeque::new();
+    let mut paths = Vec::new();
+    for start in 0..n {
+        if mate[start] != n {
+            continue;
+        }
+        // The labels and the visited flags are reset per search.
+        if !pace.go(1 + n / 4) {
+            return mate;
+        }
+        label[start] = Label::Start;
+        first_inner[start] = n;
+        visited.fill(false);
+        queue.push_back(start);
+        visited[start] = true;
+        'search: while let Some(outer) = queue.pop_front() {
+            for e in g.edges(NodeIndex::new(outer)) {
+                if !pace.go(1) {
+                    return mate;
+                }
+                let other = e.target().index();
+                if outer == other {
+                    continue;
+                }
+                if mate[other] == n && other != start {
+                    // An augmenting path.
+                    mate[other] = outer;
+                    if !augment(outer, other, &mut mate, &label, &mut paths, pace) {
+                        return mate;
+                    }
+                    break 'search;
+                } else if label[other].is_outer() {
+                    // An odd cycle: a blossom.
+                    let on_label = |v: usize| {
+                        if v != n && !visited[v] {
+                            visited[v] = true;
+                            queue.push_back(v);
+                        }
+                    };
+                    if !find_join(
+                        (e.id().index(), outer, other),
+                        &mate,
+                        &mut label,
+                        &mut first_inner,
+                        on_label,
+                        pace,
+                    ) {
+                        return mate;
+                    }
+                } else {
+                    let m = mate[other];
+                    if !label[m].is_outer() {
+                        label[m] = Label::Vertex(outer);
+                        first_inner[m] = other;
+                    }
+                    if m != n && !visited[m] {
+                        visited[m] = true;
+                        queue.push_back(m);
+                    }
+                }
+            }
+        }
+        label.fill(Label::None);
+        queue.clear();
+    }
+    mate
+}
+
+/// petgraph's `find_join`: labels the inner nodes of the blossom that the
+/// edge `(id, source, target)` closes and tells `on_label` each. `false`
+/// when `pace` stopped.
+fn find_join<G: Gate>(
+    (id, source, target): (usize, usize, usize),
+    mate: &[usize],
+    label: &mut [Label],
+    first_inner: &mut [usize],
+    mut on_label: impl FnMut(usize),
+    pace: &mut Pace<G>,
+) -> bool {
+    let dummy = mate.len() - 1;
+    let mut left = first_inner[source];
+    let mut right = first_inner[target];
+    if left == right {
+        // Both paths already meet there.
+        return true;
+    }
+    label[left] = Label::Flag(id);
+    label[right] = Label::Flag(id);
+    // The two paths are walked in turn until one meets the other's flags.
+    let join = loop {
+        if !pace.go(1) {
+            return false;
+        }
+        if right != dummy {
+            std::mem::swap(&mut left, &mut right);
+        }
+        left = first_inner[label[mate[left]].vertex()];
+        if matches!(label[left], Label::Flag(f) if f == id) {
+            break left;
+        }
+        label[left] = Label::Flag(id);
+    };
+    for endpoint in [source, target] {
+        let mut inner = first_inner[endpoint];
+        while inner != join {
+            if !pace.go(1) {
+                return false;
+            }
+            on_label(inner);
+            label[inner] = Label::Edge([source, target]);
+            first_inner[inner] = join;
+            inner = first_inner[label[mate[inner]].vertex()];
+        }
+    }
+    if !pace.go(dummy) {
+        return false;
+    }
+    for v in 0..dummy {
+        if label[v].is_outer() && label[first_inner[v]].is_outer() {
+            first_inner[v] = join;
+        }
+    }
+    true
+}
+
+/// petgraph's `augment_path`: rematches the path from `outer`, whose new
+/// mate is `other`, back to the start of the search. `paths` is scratch.
+/// `false` when `pace` stopped.
+fn augment<G: Gate>(
+    outer: usize,
+    other: usize,
+    mate: &mut [usize],
+    label: &[Label],
+    paths: &mut Vec<(usize, usize)>,
+    pace: &mut Pace<G>,
+) -> bool {
+    paths.clear();
+    paths.push((outer, other));
+    while let Some((outer, other)) = paths.pop() {
+        if !pace.go(1) {
+            return false;
+        }
+        let was = mate[outer];
+        mate[outer] = other;
+        // Otherwise the path is rematched to its end.
+        if mate[was] == outer {
+            match label[outer] {
+                Label::Vertex(v) => {
+                    mate[was] = v;
+                    paths.push((v, was));
+                }
+                // Both ways round the blossom, the first one first.
+                Label::Edge([source, target]) => {
+                    paths.push((target, source));
+                    paths.push((source, target));
+                }
+                _ => unreachable!("an outer node on an augmenting path"),
+            }
+        }
+    }
+    true
 }
 
 fn run_maximum_matching(r: &mut Run<'_, '_>) -> Result<Output, Error> {
@@ -303,8 +550,11 @@ fn run_maximum_matching(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 fn maximum_matching<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let s = kernels::simple(p, r.mem)?;
     let n = p.node_count();
-    r.mem.grow(n * 64 + s.entries() * 48)?;
-    let g = ungraph(&s);
+    // Per node: the graph's 8 bytes, a label (24), three indexes, two
+    // flags, and the growth of the queue and of the paths to rematch.
+    r.mem.grow((n + 1) * 128 + s.entries() * 48)?;
+    let mut pace = Pace::new(r.sched);
+    let g = ungraph(&s, &mut pace)?;
     trace!(
         "graph",
         "{:?}",
@@ -312,24 +562,20 @@ fn maximum_matching<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result
             .map(|e| (e.source().index(), e.target().index()))
             .collect::<Vec<_>>()
     );
-    let m = if r.cfg.bool("greedy") {
-        petgraph::algo::greedy_matching(&g)
-    } else {
-        petgraph::algo::maximum_matching(&g)
-    };
+    let m = mates(&g, r.cfg.bool("greedy"), &mut pace);
+    r.sched.status()?;
     trace!(
         "mate",
         "{:?}",
-        (0..n)
-            .map(|v| m.mate(NodeIndex::new(v)).map(|w| w.index()))
+        m[..n]
+            .iter()
+            .map(|w| Some(*w).filter(|w| *w != n))
             .collect::<Vec<_>>()
     );
     let mut rows = OutRows::new();
-    for v in 0..n {
-        if let Some(w) = m.mate(NodeIndex::new(v))
-            && v < w.index()
-        {
-            r.emit(&mut rows, vec![id_value(p, v), id_value(p, w.index())])?;
+    for (v, &w) in m[..n].iter().enumerate() {
+        if v < w && w < n {
+            r.emit(&mut rows, vec![id_value(p, v), id_value(p, w)])?;
         }
     }
     Ok(Output::Rows {
@@ -343,11 +589,19 @@ fn run_bipartite_matching(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 }
 
 /// MAGE's maximum bipartite matching size (module documentation).
-pub(crate) fn bipartite_matching_size(s: &Simple, looped: bool) -> usize {
+///
+/// # Errors
+///
+/// The status check's error.
+fn bipartite_matching_size(
+    s: &Simple,
+    looped: bool,
+    pace: &mut Pace<&Sched>,
+) -> Result<usize, Error> {
     const NONE: usize = usize::MAX;
     let n = s.len();
     if looped {
-        return 0;
+        return Ok(0);
     }
     let mut color = vec![NONE; n];
     for start in 0..n {
@@ -358,8 +612,9 @@ pub(crate) fn bipartite_matching_size(s: &Simple, looped: bool) -> usize {
         let mut queue = VecDeque::from([start]);
         while let Some(v) = queue.pop_front() {
             for w in s.of(v) {
+                pace.step(1)?;
                 if color[w] == color[v] {
-                    return 0;
+                    return Ok(0);
                 }
                 if color[w] == NONE {
                     color[w] = 1 - color[v];
@@ -374,6 +629,8 @@ pub(crate) fn bipartite_matching_size(s: &Simple, looped: bool) -> usize {
     let mut size = 0;
     let mut visited = vec![false; n];
     for u in (0..n).filter(|v| color[*v] == 0) {
+        // A byte per node is cleared per search.
+        pace.step(1 + n / 32)?;
         visited.fill(false);
         visited[u] = true;
         // (left node, next neighbour position); `via[x]` the right node
@@ -382,6 +639,7 @@ pub(crate) fn bipartite_matching_size(s: &Simple, looped: bool) -> usize {
         let mut via: Vec<usize> = Vec::new();
         let mut found = None;
         while let Some(&mut (x, ref mut next)) = stack.last_mut() {
+            pace.step(1)?;
             let Some(y) = s.of(x).get(*next) else {
                 stack.pop();
                 via.pop();
@@ -413,7 +671,7 @@ pub(crate) fn bipartite_matching_size(s: &Simple, looped: bool) -> usize {
         }
         trace!("search", "{u} {found:?}");
     }
-    size
+    Ok(size)
 }
 
 fn bipartite_matching<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
@@ -421,7 +679,7 @@ fn bipartite_matching<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Resu
     let n = p.node_count();
     r.mem.grow(n * 6 * size_of::<usize>())?;
     let looped = (0..n).any(|v| p.out(v).any(|(w, _)| w.index() == v));
-    let size = bipartite_matching_size(&s, looped);
+    let size = bipartite_matching_size(&s, looped, &mut Pace::new(r.sched))?;
     let mut rows = OutRows::new();
     r.emit(&mut rows, vec![Value::Int(size as i64)])?;
     Ok(Output::Rows {
@@ -441,8 +699,11 @@ fn bron_kerbosch(
     clique: &mut Vec<usize>,
     mut p: Vec<usize>,
     mut x: Vec<usize>,
+    pace: &mut Pace<&Sched>,
     found: &mut dyn FnMut(&[usize]) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    // The scans for the pivot and for the nodes to try.
+    pace.step(1 + 2 * p.len())?;
     if p.is_empty() {
         if x.is_empty() {
             let mut c = clique.clone();
@@ -466,12 +727,13 @@ fn bron_kerbosch(
         .filter(|v| *v == u || !s.adjacent(u, *v))
         .collect();
     while let Some(v) = todo.pop() {
+        pace.step(1 + 2 * p.len() + x.len())?;
         p.retain(|w| *w != v);
         let nv = s.of(v);
         let next_p: Vec<usize> = p.iter().copied().filter(|w| nv.contains(*w)).collect();
         let next_x: Vec<usize> = x.iter().copied().filter(|w| nv.contains(*w)).collect();
         clique.push(v);
-        bron_kerbosch(s, clique, next_p, next_x, found)?;
+        bron_kerbosch(s, clique, next_p, next_x, pace, found)?;
         clique.pop();
         let at = x.partition_point(|w| *w < v);
         x.insert(at, v);
@@ -493,16 +755,15 @@ fn maximal_cliques<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
     if n > 0 {
         let rows = &mut rows;
         let count = &mut count;
+        let mut pace = Pace::new(r.sched);
         let r = &mut *r;
         bron_kerbosch(
             &s,
             &mut clique,
             (0..n).collect(),
             Vec::new(),
+            &mut pace,
             &mut |c: &[usize]| {
-                if *count % 256 == 0 {
-                    r.mem.check_now()?;
-                }
                 let ids: Vec<Value> = c.iter().map(|v| id_value(p, *v)).collect();
                 r.emit(rows, vec![Value::Int(*count), Value::List(ids.into())])?;
                 *count += 1;
@@ -522,9 +783,18 @@ fn run_clique_counting(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 
 /// Adds to `counts[k]` each clique of `size + k + 1` nodes extending the
 /// clique of `size` nodes whose common neighbours are `cand`, by nodes
-/// of increasing index.
-fn extend_cliques(s: &Simple, cand: &[usize], size: usize, counts: &mut Vec<u64>) {
+/// of increasing index. `false` when `pace` stopped.
+fn extend_cliques<G: Gate>(
+    s: &Simple,
+    cand: &[usize],
+    size: usize,
+    counts: &mut Vec<u64>,
+    pace: &mut Pace<G>,
+) -> bool {
     for (i, c) in cand.iter().enumerate() {
+        if !pace.go(cand.len() - i) {
+            return false;
+        }
         let k = size + 1;
         if k >= 2 {
             if counts.len() < k - 1 {
@@ -538,22 +808,27 @@ fn extend_cliques(s: &Simple, cand: &[usize], size: usize, counts: &mut Vec<u64>
             .copied()
             .filter(|w| nc.contains(*w))
             .collect();
-        if !next.is_empty() {
-            extend_cliques(s, &next, k, counts);
+        if !next.is_empty() && !extend_cliques(s, &next, k, counts, pace) {
+            return false;
         }
     }
+    true
 }
 
 /// The clique counts of each node (module documentation).
-pub(crate) fn clique_counts(s: &Simple, r: &mut Run<'_, '_>) -> Result<Vec<Vec<u64>>, Error> {
+fn clique_counts(s: &Simple, r: &mut Run<'_, '_>) -> Result<Vec<Vec<u64>>, Error> {
     let n = s.len();
     let mut out: Vec<Vec<u64>> = r.mem.vec(n, Vec::new())?;
-    r.sched.fill(&mut out, |_, range, part| {
+    let sched = r.sched;
+    sched.fill(&mut out, |_, range, part| {
+        let mut pace = Pace::new(sched);
         for (o, v) in part.iter_mut().zip(range) {
             // Cliques of `k − 1` nodes among the neighbours: `k − 1 ≥ 2`.
             let mut counts = Vec::new();
             let nv: Vec<usize> = s.of(v).iter().collect();
-            extend_cliques(s, &nv, 0, &mut counts);
+            if !extend_cliques(s, &nv, 0, &mut counts, &mut pace) {
+                return;
+            }
             trace!("cq", "{v} {counts:?}");
             *o = counts;
         }
@@ -595,14 +870,24 @@ fn clique_counting<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
 }
 
 /// The greedy colouring of `s` in `order`.
-pub(crate) fn greedy_colors(s: &Simple, order: &[usize]) -> Vec<usize> {
+///
+/// # Errors
+///
+/// The status check's error.
+fn greedy_colors(
+    s: &Simple,
+    order: &[usize],
+    pace: &mut Pace<&Sched>,
+) -> Result<Vec<usize>, Error> {
     const NONE: usize = usize::MAX;
     let mut colors = vec![NONE; s.len()];
     let mut used: Vec<bool> = Vec::new();
     for v in order {
         used.clear();
         used.resize(s.of(*v).len() + 1, false);
+        pace.step(1)?;
         for w in s.of(*v) {
+            pace.step(1)?;
             if colors[w] < used.len() {
                 used[colors[w]] = true;
             }
@@ -610,7 +895,7 @@ pub(crate) fn greedy_colors(s: &Simple, order: &[usize]) -> Vec<usize> {
         colors[*v] = used.iter().position(|u| !u).unwrap_or(used.len());
         trace!("colour", "{v} {}", colors[*v]);
     }
-    colors
+    Ok(colors)
 }
 
 /// The rows `independent_set` reads in each of its passes: the simple
@@ -650,15 +935,12 @@ impl Compact {
             .checked_add(s.entries().checked_mul(size_of::<u32>())?)
     }
 
-    /// The copy of `s`, read once; `tick` per node.
+    /// The copy of `s`, read once.
     ///
     /// # Errors
     ///
-    /// `tick`'s error.
-    pub(crate) fn build(
-        s: &Simple,
-        tick: &mut dyn FnMut() -> Result<(), Error>,
-    ) -> Result<Compact, Error> {
+    /// The status check's error.
+    fn build(s: &Simple, pace: &mut Pace<&Sched>) -> Result<Compact, Error> {
         let n = s.len();
         let mut c = Compact {
             beg: Vec::with_capacity(n),
@@ -666,11 +948,11 @@ impl Compact {
             adj: Vec::with_capacity(s.entries()),
         };
         for v in 0..n {
-            tick()?;
             c.beg.push(c.adj.len());
             // The indexes are below `n`, which fits `u32` ([`Self::bytes`]).
             c.adj.extend(s.of(v).iter().map(|w| w as u32));
             c.end.push(c.adj.len());
+            pace.step(1 + c.end[v] - c.beg[v])?;
         }
         Ok(c)
     }
@@ -717,7 +999,7 @@ fn independent_set_order<R: RestRows>(
     rows: &mut R,
     degree: impl Fn(usize) -> usize,
     n: usize,
-    tick: &mut dyn FnMut() -> Result<(), Error>,
+    pace: &mut Pace<&Sched>,
 ) -> Result<Vec<usize>, Error> {
     let mut rest_deg: Vec<usize> = (0..n).map(degree).collect();
     let mut in_rest = vec![true; n];
@@ -729,25 +1011,27 @@ fn independent_set_order<R: RestRows>(
     let mut set = Vec::new();
     while !remaining.is_empty() {
         for &v in &remaining {
+            pace.step(1)?;
             left[v] = true;
             count[v] = rest_deg[v];
             queue.insert((count[v], v));
         }
         while let Some((_, v)) = queue.pop_first() {
-            tick()?;
+            pace.step(1)?;
             set.push(v);
             left[v] = false;
             // Every neighbour of `v` still in `left` leaves it; each
             // lowers its own neighbours' counts (`v`'s neighbours, which
             // all leave, included: harmless).
             for w in rows.row(v) {
+                pace.step(1)?;
                 if !left[w] {
                     continue;
                 }
                 left[w] = false;
                 queue.remove(&(count[w], w));
                 for y in rows.row(w) {
-                    tick()?;
+                    pace.step(1)?;
                     if left[y] {
                         queue.remove(&(count[y], y));
                         count[y] -= 1;
@@ -762,7 +1046,7 @@ fn independent_set_order<R: RestRows>(
         }
         for &v in &set {
             for w in rows.row(v) {
-                tick()?;
+                pace.step(1)?;
                 if in_rest[w] {
                     rest_deg[w] -= 1;
                 }
@@ -776,34 +1060,36 @@ fn independent_set_order<R: RestRows>(
 }
 
 /// The node order of NetworkX strategy `name` (module documentation);
-/// `Ok(None)` for an unknown name. `tick` is the statement's amortised
-/// status check, called by `independent_set` and
-/// `saturation_largest_first` per selection and per adjacency entry they
-/// read, so a time limit stops them (rmp #223). `independent_set` reads
+/// `Ok(None)` for an unknown name. `pace` runs the statement's status
+/// check, by the nodes and the adjacency entries read (rmp #223, #417). `independent_set` reads
 /// the rows of `compact` when given (rmp #235), else those of `s`.
 ///
 /// # Errors
 ///
-/// `tick`'s error (25N14).
-pub(crate) fn strategy_order(
+/// The status check's error (25N14).
+fn strategy_order(
     s: &Simple,
     compact: Option<Compact>,
     name: &str,
     seed: u64,
-    tick: &mut dyn FnMut() -> Result<(), Error>,
+    pace: &mut Pace<&Sched>,
 ) -> Result<Option<Vec<usize>>, Error> {
     let n = s.len();
     let degree = |v: usize| s.of(v).len();
     Ok(Some(match name {
         "largest_first" => {
+            let deg: Vec<usize> = (0..n).map(degree).collect();
             let mut o: Vec<usize> = (0..n).collect();
-            o.sort_by_key(|v| (std::cmp::Reverse(degree(*v)), *v));
+            if !sort_paced(&mut o, pace, |a, b| deg[*b].cmp(&deg[*a]).then(a.cmp(b))) {
+                pace.step(0)?;
+            }
             o
         }
         "random_sequential" => {
             let mut o: Vec<usize> = (0..n).collect();
             let mut g = rng(seed, 0);
             for i in (1..n).rev() {
+                pace.step(1)?;
                 o.swap(i, g.random_range(0..=i));
             }
             o
@@ -812,11 +1098,13 @@ pub(crate) fn strategy_order(
             let mut deg: Vec<usize> = (0..n).map(degree).collect();
             let mut buckets: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
             for (v, d) in deg.iter().enumerate() {
+                pace.step(1)?;
                 buckets.entry(*d).or_default().insert(v);
             }
             let mut removed = vec![false; n];
             let mut out = VecDeque::new();
             for _ in 0..n {
+                pace.step(1)?;
                 let (&d, set) = buckets.iter_mut().next().expect("a node");
                 let u = set.pop_first().expect("a node");
                 if set.is_empty() {
@@ -825,6 +1113,7 @@ pub(crate) fn strategy_order(
                 out.push_front(u);
                 removed[u] = true;
                 for w in s.of(u) {
+                    pace.step(1)?;
                     if removed[w] {
                         continue;
                     }
@@ -841,10 +1130,10 @@ pub(crate) fn strategy_order(
             out.into()
         }
         "independent_set" => match compact {
-            Some(mut c) => independent_set_order(&mut c, degree, n, tick)?,
+            Some(mut c) => independent_set_order(&mut c, degree, n, pace)?,
             None => {
                 let mut rows = s;
-                independent_set_order(&mut rows, degree, n, tick)?
+                independent_set_order(&mut rows, degree, n, pace)?
             }
         },
         "connected_sequential_bfs" | "connected_sequential" | "connected_sequential_dfs" => {
@@ -852,6 +1141,7 @@ pub(crate) fn strategy_order(
             let mut seen = vec![false; n];
             let mut out = Vec::with_capacity(n);
             for source in 0..n {
+                pace.step(1)?;
                 if seen[source] {
                     continue;
                 }
@@ -862,6 +1152,7 @@ pub(crate) fn strategy_order(
                     // order, a node yielded when first reached.
                     let mut stack: Vec<(usize, usize)> = vec![(source, 0)];
                     while let Some(&mut (v, ref mut next)) = stack.last_mut() {
+                        pace.step(1)?;
                         match s.of(v).get(*next) {
                             Some(w) => {
                                 *next += 1;
@@ -880,6 +1171,7 @@ pub(crate) fn strategy_order(
                     let mut queue = VecDeque::from([source]);
                     while let Some(v) = queue.pop_front() {
                         for w in s.of(v) {
+                            pace.step(1)?;
                             if !seen[w] {
                                 seen[w] = true;
                                 out.push(w);
@@ -910,7 +1202,7 @@ pub(crate) fn strategy_order(
                 (0..n).map(|v| (0, deg[v], std::cmp::Reverse(v))).collect();
             let mut out = Vec::with_capacity(n);
             while let Some((_, _, std::cmp::Reverse(v))) = queue.pop_last() {
-                tick()?;
+                pace.step(1)?;
                 // The smallest colour no coloured neighbour has.
                 let mut c = 0;
                 for x in &distinct[v] {
@@ -923,7 +1215,7 @@ pub(crate) fn strategy_order(
                 distinct[v] = BTreeSet::new();
                 out.push(v);
                 for w in s.of(v) {
-                    tick()?;
+                    pace.step(1)?;
                     if colors[w] != NONE {
                         continue;
                     }
@@ -1015,14 +1307,14 @@ fn greedy_coloring<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
     // memory, compacted after each pass, when the reservation is granted;
     // from the simple graph otherwise (rmp #235).
     let mut compact = None;
+    let mut pace = Pace::new(r.sched);
     if strategy == "independent_set"
         && !disk_rows_forced()
         && let Some(bytes) = Compact::bytes(&s)
         && r.mem.fits(bytes)
     {
         r.mem.grow(bytes)?;
-        let st = &mut *r.mem.st;
-        compact = Some(Compact::build(&s, &mut || st.tick())?);
+        compact = Some(Compact::build(&s, &mut pace)?);
     }
     #[cfg(test)]
     if strategy == "independent_set" {
@@ -1031,9 +1323,8 @@ fn greedy_coloring<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
             std::sync::atomic::Ordering::Relaxed,
         );
     }
-    let st = &mut *r.mem.st;
-    let order = strategy_order(&s, compact, &strategy, r.cfg.seed(), &mut || st.tick())?
-        .ok_or_else(|| {
+    let order =
+        strategy_order(&s, compact, &strategy, r.cfg.seed(), &mut pace)?.ok_or_else(|| {
             invalid(
                 "the parameter strategy must be one of largest_first, random_sequential, \
                  smallest_last, independent_set, connected_sequential_bfs, \
@@ -1041,7 +1332,7 @@ fn greedy_coloring<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
             )
         })?;
     trace!("order", "{order:?}");
-    let colors = greedy_colors(&s, &order);
+    let colors = greedy_colors(&s, &order, &mut pace)?;
     let mut rows = OutRows::new();
     for (v, c) in colors.iter().enumerate() {
         r.emit(&mut rows, vec![Value::Node(p.id(v)), Value::Int(*c as i64)])?;
@@ -1092,10 +1383,11 @@ impl<I> Ord for DsMax<I> {
 ///
 /// # Errors
 ///
-/// As [`Mem::grow`].
+/// As [`Mem::grow`]; the status check's error.
 fn dsatur_coloring<I: Ix>(
     p: &DiskProjection<I>,
     mem: &mut Mem<'_>,
+    pace: &mut Pace<&Sched>,
 ) -> Result<(Vec<usize>, usize), Error> {
     use petgraph::visit::{IntoEdges, IntoNeighbors};
     let n = p.node_count();
@@ -1118,6 +1410,7 @@ fn dsatur_coloring<I: Ix>(
     }
     while let Some(DsMax(_, node)) = queue.pop() {
         let v = node.index();
+        pace.step(1 + adj[v].len())?;
         if seen[v] {
             continue;
         }
@@ -1133,6 +1426,7 @@ fn dsatur_coloring<I: Ix>(
         colour[v] = color;
         max_color = max_color.max(color);
         for nbor in p.neighbors(node) {
+            pace.step(1)?;
             let u = nbor.index();
             let a = &mut adj[u];
             if let Err(i) = a.binary_search(&color) {
@@ -1154,7 +1448,7 @@ fn run_dsatur(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 
 fn dsatur<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
-    let (colored, count) = dsatur_coloring(p, r.mem)?;
+    let (colored, count) = dsatur_coloring(p, r.mem, &mut Pace::new(r.sched))?;
     trace!(
         "dsatur",
         "{:?} {count}",
@@ -1177,10 +1471,7 @@ fn run_k1_coloring(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 
 /// ALG-176's Jones-Plassmann rounds (module documentation): the colours
 /// and the number of rounds.
-pub(crate) fn jones_plassmann(
-    s: &Simple,
-    r: &mut Run<'_, '_>,
-) -> Result<(Vec<usize>, usize), Error> {
+fn jones_plassmann(s: &Simple, r: &mut Run<'_, '_>) -> Result<(Vec<usize>, usize), Error> {
     const NONE: usize = usize::MAX;
     let n = s.len();
     let first = |a: usize, b: usize| {
@@ -1238,7 +1529,9 @@ fn k1_coloring<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outp
     let n = p.node_count();
     let (colors, _) = jones_plassmann(&s, r)?;
     let mut size: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut pace = Pace::new(r.sched);
     for c in &colors {
+        pace.step(1)?;
         *size.entry(*c).or_default() += 1;
     }
     let min = match r.cfg.get("minCommunitySize") {
@@ -1255,7 +1548,7 @@ fn k1_coloring<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outp
         rows,
         extra: vec![
             ("nodeCount", Value::Int(n as i64)),
-            ("colorCount", Value::Int(color_count(&colors) as i64)),
+            ("colorCount", Value::Int(size.len() as i64)),
             ("ranIterations", Value::Int(i64::from(n > 0))),
             ("didConverge", Value::Bool(true)),
         ],
@@ -1270,32 +1563,32 @@ fn feedback_arc_set<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result
     let n = p.node_count();
     let m: usize = (0..n).map(|v| p.out_degree(v)).sum();
     r.mem.grow(n * 128 + m * 96)?;
-    let mut g: DiGraph<(), usize> = DiGraph::with_capacity(n, m);
-    for _ in 0..n {
-        g.add_node(());
-    }
+    let mut pace = Pace::new(r.sched);
+    let mut edges: Vec<(usize, usize)> = Vec::with_capacity(m);
+    let mut slots: Vec<usize> = Vec::with_capacity(m);
     for u in 0..n {
+        pace.step(1)?;
         for (v, slot) in p.out(u) {
-            g.add_edge(NodeIndex::new(u), NodeIndex::new(v.index()), slot);
+            pace.step(1)?;
+            edges.push((u, v.index()));
+            slots.push(slot);
         }
     }
+    trace!("graph", "{edges:?}");
+    let seq = feedback_sequence(n, &edges, &mut pace);
+    r.sched.status()?;
     let mut rows = OutRows::new();
-    trace!(
-        "graph",
-        "{:?}",
-        g.edge_references()
-            .map(|e| (e.source().index(), e.target().index()))
-            .collect::<Vec<_>>()
-    );
-    let arcs: Vec<(usize, usize, usize)> = petgraph::algo::greedy_feedback_arc_set(&g)
-        .map(|e| (e.source().index(), e.target().index(), *e.weight()))
-        .collect();
+    let arcs = edges
+        .iter()
+        .zip(&slots)
+        .filter(|((u, v), _)| seq[*u] >= seq[*v]);
     trace!(
         "arcs",
         "{:?}",
-        arcs.iter().map(|(u, v, _)| (*u, *v)).collect::<Vec<_>>()
+        arcs.clone().map(|(e, _)| *e).collect::<Vec<_>>()
     );
-    for (u, v, slot) in arcs {
+    for (&(u, v), &slot) in arcs {
+        pace.step(1)?;
         r.emit(
             &mut rows,
             vec![
@@ -1309,6 +1602,253 @@ fn feedback_arc_set<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result
         rows,
         extra: Vec::new(),
     })
+}
+
+/// The bucket of a node still in the graph, by its degrees.
+#[derive(Clone, Copy)]
+enum Bucket {
+    Sinks,
+    Sources,
+    /// Out-degree minus in-degree, not negative.
+    Positive(usize),
+    /// In-degree minus out-degree, minus 1.
+    Negative(usize),
+}
+
+/// petgraph's `Buckets` (module documentation): the nodes still in the
+/// graph in doubly linked lists by [`Bucket`], as arrays by node.
+struct Buckets {
+    out_degree: Vec<usize>,
+    in_degree: Vec<usize>,
+    /// Whether the node is in a list, and its neighbours there, [`END`] for
+    /// none.
+    listed: Vec<bool>,
+    prev: Vec<usize>,
+    next: Vec<usize>,
+    /// The first node of each list.
+    sinks: usize,
+    sources: usize,
+    positive: Vec<usize>,
+    negative: Vec<usize>,
+}
+
+/// No node: the end of a list.
+const END: usize = usize::MAX;
+
+impl Buckets {
+    fn bucket(&self, v: usize) -> Bucket {
+        let (o, i) = (self.out_degree[v], self.in_degree[v]);
+        if o == 0 {
+            Bucket::Sinks
+        } else if i == 0 {
+            Bucket::Sources
+        } else if o >= i {
+            Bucket::Positive(o - i)
+        } else {
+            Bucket::Negative(i - o - 1)
+        }
+    }
+
+    fn head(&mut self, b: Bucket) -> &mut usize {
+        let (list, k) = match b {
+            Bucket::Sinks => return &mut self.sinks,
+            Bucket::Sources => return &mut self.sources,
+            Bucket::Positive(k) => (&mut self.positive, k),
+            Bucket::Negative(k) => (&mut self.negative, k),
+        };
+        if list.len() <= k {
+            list.resize(k + 1, END);
+        }
+        &mut list[k]
+    }
+
+    /// Puts `v` first in the list of its bucket.
+    fn push_front(&mut self, v: usize) {
+        let head = self.head(self.bucket(v));
+        let first = std::mem::replace(head, v);
+        if first != END {
+            self.prev[first] = v;
+        }
+        self.prev[v] = END;
+        self.next[v] = first;
+        self.listed[v] = true;
+    }
+
+    /// Takes `v` out of the list of its bucket.
+    fn remove(&mut self, v: usize) {
+        let (prev, next) = (self.prev[v], self.next[v]);
+        if prev == END {
+            *self.head(self.bucket(v)) = next;
+        } else {
+            self.next[prev] = next;
+        }
+        if next != END {
+            self.prev[next] = prev;
+        }
+        self.listed[v] = false;
+    }
+
+    /// Takes the edges of `v`, removed from the graph, off its neighbours.
+    fn update_neighbours<G: Gate>(
+        &mut self,
+        v: usize,
+        (targets, sources): (&[usize], &[usize]),
+        pace: &mut Pace<G>,
+    ) -> bool {
+        for (list, incoming) in [(targets, true), (sources, false)] {
+            for &w in list {
+                if !pace.go(1) {
+                    return false;
+                }
+                // `v` itself and the nodes removed before are in no list.
+                if w == v || !self.listed[w] {
+                    continue;
+                }
+                self.remove(w);
+                if incoming {
+                    self.in_degree[w] -= 1;
+                } else {
+                    self.out_degree[w] -= 1;
+                }
+                self.push_front(w);
+            }
+        }
+        true
+    }
+}
+
+/// The rows of `edges` by one end: the offsets of each node's row and the
+/// other ends, in edge order; `None` when `pace` stopped.
+fn rows_by<G: Gate>(
+    n: usize,
+    edges: &[(usize, usize)],
+    ends: impl Fn(&(usize, usize)) -> (usize, usize),
+    pace: &mut Pace<G>,
+) -> Option<(Vec<usize>, Vec<usize>)> {
+    let mut start = vec![0usize; n + 1];
+    for e in edges {
+        if !pace.go(1) {
+            return None;
+        }
+        start[ends(e).0 + 1] += 1;
+    }
+    for v in 0..n {
+        start[v + 1] += start[v];
+    }
+    let mut at = start.clone();
+    let mut other = vec![0usize; edges.len()];
+    for e in edges {
+        if !pace.go(1) {
+            return None;
+        }
+        let (v, w) = ends(e);
+        other[at[v]] = w;
+        at[v] += 1;
+    }
+    Some((start, other))
+}
+
+/// petgraph's `good_node_sequence` (module documentation): the position of
+/// each node with an edge in Eades, Lin and Smyth's sequence. An edge is in
+/// the feedback arc set when its source's position is not below its
+/// target's. `pace` stopping leaves it unfinished.
+pub(crate) fn feedback_sequence<G: Gate>(
+    n: usize,
+    edges: &[(usize, usize)],
+    pace: &mut Pace<G>,
+) -> Vec<usize> {
+    let mut seq = vec![0usize; n];
+    let Some((out_start, targets)) = rows_by(n, edges, |e| *e, pace) else {
+        return seq;
+    };
+    let Some((in_start, sources)) = rows_by(n, edges, |e| (e.1, e.0), pace) else {
+        return seq;
+    };
+    let row = |v: usize| {
+        (
+            &targets[out_start[v]..out_start[v + 1]],
+            &sources[in_start[v]..in_start[v + 1]],
+        )
+    };
+    let degrees = |start: &[usize]| start.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>();
+    let mut b = Buckets {
+        out_degree: degrees(&out_start),
+        in_degree: degrees(&in_start),
+        listed: vec![false; n],
+        prev: vec![END; n],
+        next: vec![END; n],
+        sinks: END,
+        sources: END,
+        positive: Vec::new(),
+        negative: Vec::new(),
+    };
+    // The nodes enter their lists in the order the edges first name them.
+    for v in edges.iter().flat_map(|e| [e.0, e.1]) {
+        if !pace.go(1) {
+            return seq;
+        }
+        if !b.listed[v] {
+            b.push_front(v);
+        }
+    }
+    let mut first: Vec<usize> = Vec::with_capacity(n);
+    // The second sequence, last node first.
+    let mut second: Vec<usize> = Vec::with_capacity(n);
+    loop {
+        let mut moved = false;
+        while b.sinks != END {
+            let v = b.sinks;
+            b.remove(v);
+            if !b.update_neighbours(v, row(v), pace) {
+                return seq;
+            }
+            second.push(v);
+            moved = true;
+        }
+        while b.sources != END {
+            let v = b.sources;
+            b.remove(v);
+            if !b.update_neighbours(v, row(v), pace) {
+                return seq;
+            }
+            first.push(v);
+            moved = true;
+        }
+        // One node of the largest out-degree minus in-degree, then the
+        // sinks and sources again.
+        while b.positive.last() == Some(&END) {
+            b.positive.pop();
+        }
+        let next = match b.positive.last() {
+            Some(v) => Some(*v),
+            None => {
+                let k = b.negative.iter().position(|v| *v != END);
+                if !pace.go(k.unwrap_or(b.negative.len())) {
+                    return seq;
+                }
+                k.map(|k| b.negative[k])
+            }
+        };
+        if let Some(v) = next {
+            b.remove(v);
+            if !b.update_neighbours(v, row(v), pace) {
+                return seq;
+            }
+            first.push(v);
+            moved = true;
+        }
+        if !moved {
+            break;
+        }
+    }
+    for (i, v) in first
+        .into_iter()
+        .chain(second.into_iter().rev())
+        .enumerate()
+    {
+        seq[v] = i;
+    }
+    seq
 }
 
 fn run_set_cover(r: &mut Run<'_, '_>) -> Result<Output, Error> {
@@ -1349,13 +1889,17 @@ fn run_set_cover(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 /// The classic greedy set cover (module documentation): the sets taken,
 /// in order.
 ///
-/// `go_on` is asked in the outer loop and ends the work early with an
-/// unfinished result, which the caller then discards
+/// `go_on` is asked by the memberships read ([`Pace`]) and ends the work
+/// early with an unfinished result, which the caller then discards
 /// ([`super::sched::Sched::go_on`], rmp #417).
 pub(crate) fn greedy_cover(elements: &[u64], sets: &[u64], go_on: &dyn Fn() -> bool) -> Vec<u64> {
     let mut order: Vec<u64> = Vec::new();
     let mut members: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    let mut pace = Pace::new(go_on);
     for (e, s) in elements.iter().zip(sets) {
+        if !pace.go(1) {
+            return Vec::new();
+        }
         if !members.contains_key(s) {
             order.push(*s);
         }
@@ -1363,9 +1907,12 @@ pub(crate) fn greedy_cover(elements: &[u64], sets: &[u64], go_on: &dyn Fn() -> b
     }
     let mut uncovered: BTreeSet<u64> = elements.iter().copied().collect();
     let mut out = Vec::new();
-    while !uncovered.is_empty() && go_on() {
+    while !uncovered.is_empty() {
         let mut best: Option<(usize, u64)> = None;
         for s in &order {
+            if !pace.go(1 + members[s].len()) {
+                return Vec::new();
+            }
             let gain = members[s].intersection(&uncovered).count();
             if gain > 0 && best.is_none_or(|(g, _)| gain > g) {
                 best = Some((gain, *s));

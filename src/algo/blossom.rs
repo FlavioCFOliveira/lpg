@@ -22,8 +22,13 @@
 //! at most `(n - 1) / 2` blossoms exist at once (rmp #71 pass C, measured
 //! on 3,000 random graphs).
 //!
+//! The status check runs inside ([`Pace`], rmp #417): one search on a
+//! complete graph takes time cubic in its vertices.
+//!
 //! Weights are integers (`i128`): dual variables are kept doubled, so
 //! every quantity stays an integer, as in rustworkx.
+
+use super::structure::Pace;
 
 /// Python's `v[i]`: a negative `i` counts from the end.
 fn at(v: &[usize], i: i128) -> usize {
@@ -55,6 +60,7 @@ struct State<'a> {
     dual_var: Vec<i128>,
     allowed_edge: Vec<bool>,
     queue: Vec<usize>,
+    pace: Pace<&'a dyn Fn() -> bool>,
 }
 
 impl State<'_> {
@@ -134,6 +140,8 @@ impl State<'_> {
         base
     }
 
+    /// Forms the blossom of base `base` closing at edge `k`. When `pace`
+    /// stops, the state is left unusable.
     fn add_blossom(&mut self, base: usize, k: usize) {
         let (mut v, mut w, _) = self.edges[k];
         let bb = self.in_blossoms[base];
@@ -194,6 +202,9 @@ impl State<'_> {
             };
             for list in lists {
                 for k in list {
+                    if !self.pace.go(1) {
+                        return;
+                    }
                     let (mut i, mut j, _) = self.edges[k];
                     if self.in_blossoms[j] == b {
                         std::mem::swap(&mut i, &mut j);
@@ -388,23 +399,40 @@ impl State<'_> {
 /// A maximum-weight matching of the graph of `n` vertices and `edges`
 /// (`(u, v, weight)`, `u ≠ v`), of maximum cardinality first when
 /// `max_cardinality`: each vertex's mate.
+///
+/// `go_on` is asked by the work done ([`Pace`]) and ends the search early
+/// with no matching, which the caller then discards
+/// ([`super::sched::Sched::go_on`], rmp #417).
 pub(crate) fn max_weight_matching(
     n: usize,
     edges: &[(usize, usize, i128)],
     max_cardinality: bool,
+    go_on: &dyn Fn() -> bool,
 ) -> Vec<Option<usize>> {
     let m = edges.len();
+    let none = || vec![None; n];
     if m == 0 {
-        return vec![None; n];
+        return none();
     }
+    let mut pace = Pace::new(go_on);
     let max_weight = edges.iter().map(|e| e.2).max().unwrap_or(0).max(0);
     let mut endpoints = Vec::with_capacity(2 * m);
+    let mut degree = vec![0usize; n];
     for (u, v, _) in edges {
+        if !pace.go(1) {
+            return none();
+        }
         endpoints.push(*u);
         endpoints.push(*v);
+        degree[*u] += 1;
+        degree[*v] += 1;
     }
-    let mut neighbor_endpoints = vec![Vec::new(); n];
+    let mut neighbor_endpoints: Vec<Vec<usize>> =
+        degree.into_iter().map(Vec::with_capacity).collect();
     for (k, (u, v, _)) in edges.iter().enumerate() {
+        if !pace.go(1) {
+            return none();
+        }
         neighbor_endpoints[*u].push(2 * k + 1);
         neighbor_endpoints[*v].push(2 * k);
     }
@@ -431,8 +459,13 @@ pub(crate) fn max_weight_matching(
         dual_var,
         allowed_edge: Vec::new(),
         queue: Vec::with_capacity(n),
+        pace,
     };
     for _ in 0..n {
+        // The arrays set per stage: words by vertex, a byte by edge.
+        if !s.pace.go(1 + 8 * n + m / 32) {
+            return none();
+        }
         s.labels = vec![Some(0); 2 * n];
         s.label_ends = vec![None; 2 * n];
         s.best_edge = vec![None; 2 * n];
@@ -454,6 +487,9 @@ pub(crate) fn max_weight_matching(
                 };
                 debug_assert!(s.labels[s.in_blossoms[v]] == Some(1));
                 for p in s.neighbor_endpoints[v].clone() {
+                    if !s.pace.go(1) {
+                        return none();
+                    }
                     let k = p / 2;
                     let w = s.endpoints[p];
                     let mut kslack = 0;
@@ -497,6 +533,10 @@ pub(crate) fn max_weight_matching(
             }
             if augmented {
                 break;
+            }
+            // The passes over the vertices and blossoms below.
+            if !s.pace.go(1 + 8 * n) {
+                return none();
             }
             // The dual change: type 1 to 4, as in the reference.
             let mut kind = 0;
@@ -816,7 +856,7 @@ mod tests {
         ];
         for (edges, answer) in cases {
             let n = edges.iter().map(|e| e.0.max(e.1)).max().unwrap() + 1;
-            let got = pairs(&max_weight_matching(n, edges, false));
+            let got = pairs(&max_weight_matching(n, edges, false, &|| true));
             assert_eq!(got, answer.to_vec(), "{edges:?}");
         }
         // NetworkX's maximum-cardinality case (gh-8062): with weights
@@ -824,15 +864,18 @@ mod tests {
         // one edge, the maximum-cardinality one two.
         let path = [(1, 2, 1000), (2, 3, 2), (3, 4, 3000)];
         assert_eq!(
-            pairs(&max_weight_matching(5, &path, false)),
+            pairs(&max_weight_matching(5, &path, false, &|| true)),
             vec![(1, 2), (3, 4)]
         );
         let path = [(1, 2, 1), (2, 3, 10), (3, 4, 1)];
-        assert_eq!(pairs(&max_weight_matching(5, &path, false)), vec![(2, 3)]);
         assert_eq!(
-            pairs(&max_weight_matching(5, &path, true)),
+            pairs(&max_weight_matching(5, &path, false, &|| true)),
+            vec![(2, 3)]
+        );
+        assert_eq!(
+            pairs(&max_weight_matching(5, &path, true, &|| true)),
             vec![(1, 2), (3, 4)]
         );
-        assert!(pairs(&max_weight_matching(3, &[], true)).is_empty());
+        assert!(pairs(&max_weight_matching(3, &[], true, &|| true)).is_empty());
     }
 }

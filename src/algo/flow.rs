@@ -147,6 +147,7 @@ use super::kernels::{NONE, id_value, node_index};
 use super::mem::Mem;
 use super::projection::{DiskProjection, Ix, with_projection};
 use super::sched::Sched;
+use super::structure::Pace;
 use super::{Entry, OutRows, Output, Run, WriteKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -274,15 +275,17 @@ fn capacity(x: f64) -> f64 {
 ///
 /// # Errors
 ///
-/// As [`Mem::grow`].
-pub(crate) fn network<I: Ix>(
+/// As [`Mem::grow`]; the status check's error.
+fn network<I: Ix>(
     p: &DiskProjection<I>,
     mem: &mut Mem<'_>,
+    sched: &Sched,
     sources: &[usize],
     targets: &[usize],
     cap: Option<usize>,
     cost: Option<usize>,
 ) -> Result<Network, Error> {
+    let mut pace = Pace::new(sched);
     let n = p.node_count();
     let (s, t) = (n, n + 1);
     let entries: usize = (0..n).map(|v| p.out_degree(v)).sum();
@@ -306,7 +309,9 @@ pub(crate) fn network<I: Ix>(
     let mut in_cap = vec![0.0f64; n];
     let mut tails = Vec::with_capacity(arcs_len);
     for (u, oc) in out_cap.iter_mut().enumerate() {
+        pace.step(1)?;
         for (v, slot) in p.out(u) {
+            pace.step(1)?;
             let v = v.index();
             let c = if u == v {
                 0.0
@@ -341,6 +346,7 @@ pub(crate) fn network<I: Ix>(
     }
     let mut row = vec![0usize; nodes + 1];
     for u in &tails {
+        pace.step(1)?;
         row[u + 1] += 1;
     }
     for v in 0..nodes {
@@ -349,6 +355,7 @@ pub(crate) fn network<I: Ix>(
     let mut fill = row.clone();
     let mut arcs = vec![0usize; tails.len()];
     for (a, u) in tails.iter().enumerate() {
+        pace.step(1)?;
         arcs[fill[*u]] = a;
         fill[*u] += 1;
     }
@@ -384,7 +391,9 @@ fn flow_rows<I: Ix>(
     net: &Network,
 ) -> Result<OutRows, Error> {
     let mut rows = OutRows::new();
+    let mut pace = Pace::new(r.sched);
     for e in 0..net.m {
+        pace.step(1)?;
         let f = net.flow(e);
         if f > 0.0 {
             let (u, v) = (net.head[2 * e + 1], net.head[2 * e]);
@@ -418,7 +427,16 @@ fn global_due(work: usize, nodes: usize, arcs: usize) -> bool {
 /// source, their label the node count plus the distance; a node neither
 /// reaches is given twice the node count, a height no active node can
 /// push to. The source and the sink keep their labels.
-fn global_relabel(net: &Network, height: &mut [usize], queue: &mut Vec<usize>) {
+///
+/// # Errors
+///
+/// The status check's error.
+fn global_relabel(
+    net: &Network,
+    height: &mut [usize],
+    queue: &mut Vec<usize>,
+    pace: &mut Pace<&Sched>,
+) -> Result<(), Error> {
     let total = net.nodes;
     let (s, t) = (total - 2, total - 1);
     const NOT: usize = usize::MAX;
@@ -434,6 +452,7 @@ fn global_relabel(net: &Network, height: &mut [usize], queue: &mut Vec<usize>) {
         while at < queue.len() {
             let u = queue[at];
             at += 1;
+            pace.step(1 + net.of(u).len())?;
             let d = if u == root { base } else { height[u] } + 1;
             for a in net.of(u) {
                 let v = net.head[*a];
@@ -449,14 +468,20 @@ fn global_relabel(net: &Network, height: &mut [usize], queue: &mut Vec<usize>) {
             *h = 2 * total;
         }
     }
+    Ok(())
 }
 
 /// ALG-155's push-relabel (module documentation); returns the number of
-/// rounds.
+/// rounds. `round` runs once per round with the bytes the round's pushes
+/// hold: the caller's reservation and status check.
+///
+/// # Errors
+///
+/// Those of `round` and of `sched`'s status check.
 pub(crate) fn push_relabel(
     net: &mut Network,
     sched: &Sched,
-    check: &dyn Fn() -> Result<(), Error>,
+    round: &mut dyn FnMut(usize) -> Result<(), Error>,
 ) -> Result<usize, Error> {
     let total = net.nodes;
     let n = total - 2;
@@ -476,7 +501,8 @@ pub(crate) fn push_relabel(
     }
     trace!("init", "{:?}", &excess[..n]);
     let mut queue: Vec<usize> = Vec::with_capacity(total);
-    global_relabel(net, &mut height, &mut queue);
+    let mut pace = Pace::new(sched);
+    global_relabel(net, &mut height, &mut queue, &mut pace)?;
     trace!("global", "{:?}", &height[..n]);
     // PERF: the active nodes, ascending, instead of scans of every node
     // per phase (rmp #242).
@@ -518,6 +544,7 @@ pub(crate) fn push_relabel(
                 .map(|(a, d)| (net.tail(*a), net.head[*a], *a, *d))
                 .collect::<Vec<_>>()
         );
+        round(pushes.iter().map(Vec::capacity).sum::<usize>() * size_of::<(usize, f64)>())?;
         for v in &active {
             listed[*v] = true;
         }
@@ -575,11 +602,10 @@ pub(crate) fn push_relabel(
         }
         trace!("height", "{rounds} {:?} {:?}", &height[..n], &excess[..n]);
         if global_due(work, total, net.head.len()) {
-            global_relabel(net, &mut height, &mut queue);
+            global_relabel(net, &mut height, &mut queue, &mut pace)?;
             trace!("global", "{:?}", &height[..n]);
             work = 0;
         }
-        check()?;
     }
     Ok(rounds)
 }
@@ -591,8 +617,15 @@ fn max_flow<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output,
     r.mem
         .grow((n + 2) * (3 * size_of::<usize>() + size_of::<f64>() + 1))?;
     let cap = r.cfg.has("capacityProperty").then_some(0);
-    let mut net = network(p, r.mem, &sources, &targets, cap, None)?;
-    push_relabel(&mut net, r.sched, &|| r.mem.check_now())?;
+    let mut net = network(p, r.mem, r.sched, &sources, &targets, cap, None)?;
+    let mut held = 0;
+    push_relabel(&mut net, r.sched, &mut |bytes| {
+        if bytes > held {
+            r.mem.grow(bytes - held)?;
+            held = bytes;
+        }
+        r.mem.check_now()
+    })?;
     let rows = flow_rows(p, r, &net)?;
     // The flow into the sink is the flow out of the targets.
     let into_sink: f64 = net
@@ -620,9 +653,11 @@ fn run_min_cost_flow(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 fn potentials(net: &Network, r: &mut Run<'_, '_>) -> Result<Vec<f64>, Error> {
     let total = net.nodes;
     let mut pot = vec![0.0f64; total];
+    let mut pace = Pace::new(r.sched);
     for i in 0..=total {
         let mut updated = false;
         for a in 0..net.head.len() {
+            pace.step(1)?;
             if net.res[a] <= 0.0 {
                 continue;
             }
@@ -656,7 +691,8 @@ fn potentials(net: &Network, r: &mut Run<'_, '_>) -> Result<Vec<f64>, Error> {
 /// # Errors
 ///
 /// As [`Mem::grow`]; the status check's error.
-fn max_flow_value(net: &Network, mem: &mut Mem<'_>) -> Result<f64, Error> {
+fn max_flow_value(net: &Network, mem: &mut Mem<'_>, sched: &Sched) -> Result<f64, Error> {
+    let mut pace = Pace::new(sched);
     let total = net.nodes;
     let (s, t) = (total - 2, total - 1);
     mem.grow(net.res.len() * size_of::<f64>() + 4 * total * size_of::<usize>())?;
@@ -678,6 +714,7 @@ fn max_flow_value(net: &Network, mem: &mut Mem<'_>) -> Result<f64, Error> {
         while h < queue.len() {
             let u = queue[h];
             h += 1;
+            pace.step(1 + net.of(u).len())?;
             for a in net.of(u) {
                 let v = net.head[*a];
                 if res[*a] > 0.0 && level[v] == NONE {
@@ -694,7 +731,8 @@ fn max_flow_value(net: &Network, mem: &mut Mem<'_>) -> Result<f64, Error> {
         let mut u = s;
         loop {
             if u == t {
-                mem.st.tick()?;
+                // The passes over the path.
+                pace.step(1 + 3 * path.len())?;
                 let b = path.iter().map(|a| res[*a]).fold(f64::INFINITY, f64::min);
                 for a in &path {
                     res[*a] -= b;
@@ -709,6 +747,7 @@ fn max_flow_value(net: &Network, mem: &mut Mem<'_>) -> Result<f64, Error> {
             }
             let mut advanced = false;
             while next[u] < net.row[u + 1] {
+                pace.step(1)?;
                 let a = net.arcs[next[u]];
                 let v = net.head[a];
                 if res[a] > 0.0 && level[v] == level[u] + 1 {
@@ -721,7 +760,7 @@ fn max_flow_value(net: &Network, mem: &mut Mem<'_>) -> Result<f64, Error> {
             }
             if !advanced {
                 // A dead end: retreat and pass over the arc into it.
-                mem.st.tick()?;
+                pace.step(1)?;
                 match path.pop() {
                     None => break,
                     Some(a) => {
@@ -878,8 +917,9 @@ impl Simplex<'_> {
         }
     }
 
-    /// NetworkX `remove_edge` (`:159-181`).
-    fn remove_edge(&mut self, s: usize, t: usize) {
+    /// NetworkX `remove_edge` (`:159-181`). Returns the nodes on the way
+    /// from `s` to the root.
+    fn remove_edge(&mut self, s: usize, t: usize) -> usize {
         let size_t = self.size[t];
         let prev_t = self.prev[t];
         let last_t = self.last[t];
@@ -891,13 +931,16 @@ impl Simplex<'_> {
         self.next[last_t] = t;
         self.prev[t] = last_t;
         let mut s = s;
+        let mut steps = 0;
         while s != NONE {
+            steps += 1;
             self.size[s] -= size_t;
             if self.last[s] == last_t {
                 self.last[s] = prev_t;
             }
             s = self.parent[s];
         }
+        steps
     }
 
     /// NetworkX `make_root` (`:183-219`).
@@ -938,8 +981,9 @@ impl Simplex<'_> {
         }
     }
 
-    /// NetworkX `add_edge` (`:221-243`).
-    fn add_edge(&mut self, i: usize, p: usize, q: usize) {
+    /// NetworkX `add_edge` (`:221-243`). Returns the nodes on the way from
+    /// `p` to the root.
+    fn add_edge(&mut self, i: usize, p: usize, q: usize) -> usize {
         let last_p = self.last[p];
         let next_last_p = self.next[last_p];
         let size_q = self.size[q];
@@ -951,13 +995,16 @@ impl Simplex<'_> {
         self.prev[next_last_p] = last_q;
         self.next[last_q] = next_last_p;
         let mut p = p;
+        let mut steps = 0;
         while p != NONE {
+            steps += 1;
             self.size[p] += size_q;
             if self.last[p] == last_p {
                 self.last[p] = last_q;
             }
             p = self.parent[p];
         }
+        steps
     }
 
     /// NetworkX `update_potentials` (`:245-255`).
@@ -996,7 +1043,9 @@ fn network_simplex(net: &mut Network, r: &mut Run<'_, '_>, value: f64) -> Result
     let ne = m + total;
     r.mem.grow(
         ne * (size_of::<f64>() + size_of::<State>())
-            + (total + 1) * (7 * size_of::<usize>() + size_of::<f64>() + 1),
+            // The tree's six arrays, and the cycle's nodes and arcs and the
+            // path of `make_root`, each three times while it grows.
+            + (total + 1) * (15 * size_of::<usize>() + size_of::<f64>() + 1),
     )?;
     // LEMON's artificial cost for real costs (`network_simplex.h:1096-1102`),
     // from the largest cost magnitude: more than any path's cost.
@@ -1062,6 +1111,7 @@ fn network_simplex(net: &mut Network, r: &mut Run<'_, '_>, value: f64) -> Result
     let block = ((m as f64).sqrt() as usize).max(10);
     let mut next_arc = 0;
     let mut path = Vec::new();
+    let mut pace = Pace::new(r.sched);
     loop {
         // Find the entering arc.
         let mut best = NO_ARC;
@@ -1085,7 +1135,7 @@ fn network_simplex(net: &mut Network, r: &mut Run<'_, '_>, value: f64) -> Result
             cnt -= 1;
             if cnt == 0 {
                 // The block's status check (rmp #223).
-                r.mem.st.tick()?;
+                pace.step(block)?;
                 if best != NO_ARC {
                     break;
                 }
@@ -1096,7 +1146,6 @@ fn network_simplex(net: &mut Network, r: &mut Run<'_, '_>, value: f64) -> Result
         if best == NO_ARC {
             break;
         }
-        r.mem.st.tick()?;
         let i = best;
         let (p, q) = if x.state[i] == State::Lower {
             (x.src(i), x.dst(i))
@@ -1104,6 +1153,8 @@ fn network_simplex(net: &mut Network, r: &mut Run<'_, '_>, value: f64) -> Result
             (x.dst(i), x.src(i))
         };
         x.find_cycle(i, p, q);
+        // The passes over the cycle below.
+        pace.step(4 * x.wn.len())?;
         // NetworkX `find_leaving_edge` (`:318-325`): the last arc of the
         // cycle of least residual capacity in the cycle's direction.
         let (mut j, mut sj, mut delta) = (NO_ARC, NONE, f64::INFINITY);
@@ -1144,10 +1195,13 @@ fn network_simplex(net: &mut Network, r: &mut Run<'_, '_>, value: f64) -> Result
         let pos_i = x.we.iter().position(|a| *a == i).unwrap_or(0);
         let pos_j = x.we.iter().position(|a| *a == j).unwrap_or(0);
         let (p, q) = if pos_i > pos_j { (q, p) } else { (p, q) };
-        x.remove_edge(ps, pt);
+        let mut work = x.remove_edge(ps, pt);
         x.make_root(q, &mut path);
-        x.add_edge(i, p, q);
+        work += path.len() + x.add_edge(i, p, q);
+        // `q`'s subtree.
+        work += x.size[q];
         x.update_potentials(i, p, q);
+        pace.step(work)?;
     }
     // NetworkX's infeasibility test (`:604-605`), with rounding allowed.
     let rest: f64 = (m..ne).map(|k| x.flow[k].abs()).sum();
@@ -1179,7 +1233,7 @@ fn network_simplex(net: &mut Network, r: &mut Run<'_, '_>, value: f64) -> Result
 /// error.
 pub(crate) fn min_cost_max_flow(net: &mut Network, r: &mut Run<'_, '_>) -> Result<(), Error> {
     let pot = potentials(net, r)?;
-    let value = max_flow_value(net, r.mem)?;
+    let value = max_flow_value(net, r.mem, r.sched)?;
     trace!("value", "{value:?}");
     // The Bellman-Ford pass is kept for its 22N11 test (module
     // documentation); the simplex keeps potentials of its own.
@@ -1200,12 +1254,14 @@ fn min_cost_flow<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Ou
     let has_cap = r.cfg.has("capacityProperty");
     let cap = has_cap.then_some(0);
     let cost = r.cfg.has("costProperty").then_some(usize::from(has_cap));
-    let mut net = network(p, r.mem, &sources, &targets, cap, cost)?;
+    let mut net = network(p, r.mem, r.sched, &sources, &targets, cap, cost)?;
     min_cost_max_flow(&mut net, r)?;
     let rows = flow_rows(p, r, &net)?;
     let mut total_flow = 0.0;
     let mut total_cost = 0.0;
+    let mut pace = Pace::new(r.sched);
     for e in 0..net.m {
+        pace.step(1)?;
         let f = net.flow(e);
         if f > 0.0 {
             total_cost += f * net.cost[2 * e];

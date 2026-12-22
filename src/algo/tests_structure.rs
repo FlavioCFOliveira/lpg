@@ -458,9 +458,12 @@ fn tours_and_routes_meet_their_bounds() {
                 .collect();
             let opt = optimum(&sub);
             let cost = |tour: &[usize]| tour.windows(2).map(|w| sub[w[0]][w[1]]).sum::<f64>();
-            let (c2, c15) = (cost(&two_approx(&sub)), cost(&christofides(&sub)));
+            let (c2, c15) = (
+                cost(&two_approx(&sub, &|| true)),
+                cost(&christofides(&sub, &|| true)),
+            );
             assert!(c2 <= 2.0 * opt * (1.0 + 1e-12) && c15 <= 1.5 * opt * (1.0 + 1e-12));
-            assert!(greedy(&sub).len() == idx.len() + 1);
+            assert!(greedy(&sub, &|| true).len() == idx.len() + 1);
             worst = (worst.0.max(c2 / opt), worst.1.max(c15 / opt));
         }
         eprintln!(
