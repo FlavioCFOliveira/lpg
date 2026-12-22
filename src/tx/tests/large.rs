@@ -542,6 +542,70 @@ lpg_test! {
     }
 }
 
+/// rmp #378: opens killed at the end of their re-apply leave the commit's
+/// stamps in place, so that the next one changes nothing: the garbage left
+/// is that of one apply, one version for each value replaced. Before the
+/// fix the re-apply froze the stamps it had just written, and the next one
+/// put every value again over itself: over an overflow value, its version
+/// entry existed already, and the database could not be opened.
+#[test]
+fn a_reapply_repeated_after_kills_changes_nothing() {
+    const NODES: usize = 48;
+    let long = |c: &str| Value::string(&c.repeat(30_000));
+    let (d, e) = db();
+    pause_gc(&e);
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let g = graph(&mut tx);
+    let ids: Vec<u64> = (0..NODES)
+        .map(|_| tx.create_node(&g, &[], &[(1, long("a"))]).unwrap())
+        .collect();
+    tx.commit().unwrap();
+    *e.core().large_crash.lock().unwrap() = Some(LargeCrash::AfterSync);
+    let r = with_quota(100_000, || {
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        for &id in &ids {
+            tx.set_property(&g, id, 1, long("b")).unwrap();
+        }
+        tx.create_node(&g, &[], &[(1, long("b"))]).unwrap();
+        tx.commit()
+    });
+    assert!(r.is_err());
+    drop(e);
+    let paused = || crate::tx::gc::PAUSED_AT_START.lock().unwrap();
+    paused().push(d.path().to_path_buf());
+    for i in 0..3 {
+        REAPPLY_CRASH.with(|c| c.set(Some(u64::MAX)));
+        let r = Engine::open_tuned(
+            d.path(),
+            no_flush(),
+            CAP,
+            Arc::new(RecordingSink::default()),
+            tuning(),
+        );
+        REAPPLY_CRASH.with(|c| c.set(None));
+        let r = r.map(drop).unwrap_err().to_string();
+        assert!(r.contains("injected"), "open {i}: {r}");
+    }
+    let e = reopen(d.path());
+    paused().retain(|p| p != d.path());
+    assert_eq!(super::gc::garbage_entries(&e).len(), NODES);
+    let mut tx = e.begin(Isolation::Snapshot).unwrap();
+    let g = graph(&mut tx);
+    let mut n = 0;
+    tx.scan_prefix(g.nodes, b"", |_, v| {
+        assert!(v.ends_with(b"bbbb"));
+        n += 1;
+        true
+    })
+    .unwrap();
+    drop(tx);
+    assert_eq!(n, NODES + 1);
+    assert_whole(&e, "after three killed re-applies");
+    crate::tx::gc::pass(e.core()).unwrap();
+    assert!(super::gc::garbage_entries(&e).is_empty());
+    assert_whole(&e, "after the pass");
+}
+
 /// rmp #378: no frame is sealed with salt 0, the salt of an open that has
 /// none yet: neither the group of a small commit nor the groups a large
 /// commit writes as it goes. The commit fails, the database is unusable

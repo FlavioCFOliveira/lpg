@@ -22,7 +22,7 @@ fn check(e: &Engine) {
 
 /// Every entry of the garbage tree (TS-14 Garbage tree), decoded as
 /// `(deleted_ts, tree, key)`.
-fn garbage_entries(e: &Engine) -> Vec<(u64, u64, Vec<u8>)> {
+pub(super) fn garbage_entries(e: &Engine) -> Vec<(u64, u64, Vec<u8>)> {
     let store = e.store();
     let g = store
         .trees
@@ -668,6 +668,63 @@ fn a_failed_pass_leaves_its_work_for_the_next_pass() {
     assert!(e.store().tree_status(gone.id()).unwrap().is_none());
     let problems = e.check_integrity_except(&[t.id()]).unwrap();
     assert!(problems.is_empty(), "{problems:?}");
+}
+
+/// rmp #378: at a small memory cap a pass neither fails for want of frames
+/// nor takes every frame from a reader beside it. The entries of one chunk
+/// lie in 256 leaves, which with their undo copies are the whole cap, so
+/// one batch of the chunk could never succeed: each pass failed and, while
+/// it ran, refused the reads of others.
+#[test]
+fn a_pass_at_a_small_cap_removes_everything_and_leaves_frames_to_readers() {
+    const N: u32 = 2 * crate::tx::gc::CHUNK as u32;
+    let (_d, e) = db_with_cap(4 << 20);
+    pause_gc(&e);
+    let (t, read) = (tree(&e), tree(&e));
+    // Four entries to a leaf.
+    let value = [7u8; 1_900];
+    for t in [t, read] {
+        for first in (0..N).step_by(64) {
+            let mut tx = e.begin(Isolation::Snapshot).unwrap();
+            for i in first..first + 64 {
+                tx.put(t, &i.to_be_bytes(), &value).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+    }
+    for first in (0..N).step_by(64) {
+        let mut tx = e.begin(Isolation::Snapshot).unwrap();
+        for i in first..first + 64 {
+            tx.delete(t, &i.to_be_bytes()).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let scan = || {
+        let mut n = 0;
+        let mut tx = e.begin(Isolation::Snapshot).unwrap();
+        tx.scan_prefix(read, b"", |_, _| {
+            n += 1;
+            true
+        })
+        .map(|_| n)
+    };
+    let p = std::thread::scope(|s| {
+        let reader = s.spawn(|| {
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                assert_eq!(scan().unwrap(), N);
+            }
+        });
+        let p = pass(e.core());
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        reader.join().unwrap();
+        p.unwrap()
+    });
+    assert_eq!(p.removed, N as usize);
+    assert!(raw(&e, t).is_empty());
+    assert!(garbage_entries(&e).is_empty());
+    check(&e);
+    e.close().unwrap();
 }
 
 /// The storage of a crash test in `dir` (TS-30): a fault storage over the
