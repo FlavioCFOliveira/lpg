@@ -629,6 +629,36 @@ impl Reader<'_> {
         Some(())
     }
 
+    /// Skips the value whose header byte `h` was just read and returns the
+    /// items it holds ([`count_items`]).
+    fn count(&mut self, h: u8, depth: u32) -> Option<u64> {
+        if depth > self.max_depth {
+            return None;
+        }
+        let (tag, class) = (h >> 3, h & 7);
+        if !matches!(tag, LIST | RECORD | PATH) {
+            self.skip(h, depth, false)?;
+            return Some(0);
+        }
+        let n = self.len(class)?;
+        // Each item takes a byte at least, so the sum cannot overflow.
+        let mut items = 0;
+        for _ in 0..n {
+            items += 1;
+            if tag == PATH {
+                self.varint()?;
+                continue;
+            }
+            if tag == RECORD {
+                let len = usize::try_from(self.varint()?).ok()?;
+                self.take(len)?;
+            }
+            let h = self.byte()?;
+            items += self.count(h, depth + 1)?;
+        }
+        Some(items)
+    }
+
     /// Reads the next property's header byte and key, `prev` being the
     /// previous key: the key delta rules of [`decode`].
     fn prop_head(&mut self, prev: Option<u64>) -> Option<(u8, u64)> {
@@ -726,6 +756,34 @@ pub(crate) fn decode_selected<'k>(
         prev = Some(k);
     }
     Some((labels, props))
+}
+
+/// The items a decoded record `b` holds: its list items, record fields and
+/// path elements, nested ones included, counted without building a value.
+/// `token` is called with each label token and property key. `None` only
+/// for bytes that [`decode`] refuses too: a caller that must know the
+/// memory of a record before it decodes it asks here (TS-26 Record
+/// memory).
+pub(crate) fn count_items(b: &[u8], mut token: impl FnMut(u64)) -> Option<u64> {
+    let mut r = Reader {
+        b,
+        at: 0,
+        max_depth: RECORD_DEPTH,
+    };
+    let mut label = 0u64;
+    for _ in 0..r.varint()? {
+        label = label.checked_add(r.varint()?)?;
+        token(label);
+    }
+    let mut items = 0;
+    let mut prev: Option<u64> = None;
+    while r.at < b.len() {
+        let (h, k) = r.prop_head(prev)?;
+        token(k);
+        items += r.count(h, 0)?;
+        prev = Some(k);
+    }
+    Some(items)
 }
 
 /// Checks a record as [`decode`] does and returns its labels and the

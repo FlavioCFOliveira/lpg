@@ -34,7 +34,9 @@ use super::{
     Format, ImportMode, ImportRequest, ImportSummary, ImportTarget, check_import, invalid_argument,
 };
 use crate::auth::{Action, Object, Request};
-use crate::catalog::{DEFAULT_GRAPH_ID, DEFAULT_SCHEMA_ID, Kind, TokenKind};
+use crate::catalog::{
+    DEFAULT_GRAPH, DEFAULT_GRAPH_ID, DEFAULT_SCHEMA, DEFAULT_SCHEMA_ID, Kind, TokenKind,
+};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::index::{Entity, SchemaDef, State, schema_key};
@@ -244,6 +246,7 @@ fn run_with(
                 &req.location,
                 file,
                 pool,
+                &check,
             ))
         }
         Format::Csv => {
@@ -681,24 +684,6 @@ pub(crate) fn transactional(
     Ok((nodes, edges))
 }
 
-/// The absolute path of dump object `id` (TS-17 catalog paths).
-fn dump_path(objects: &[dump::DumpObject], id: u64) -> Option<String> {
-    let mut parts = Vec::new();
-    let mut at = id;
-    let mut steps = 0;
-    while at != crate::catalog::ROOT {
-        let o = objects.iter().find(|o| o.id == at)?;
-        parts.push(o.name.as_str());
-        at = o.parent;
-        steps += 1;
-        if steps > objects.len() {
-            return None;
-        }
-    }
-    parts.reverse();
-    Some(format!("/{}", parts.join("/")))
-}
-
 /// The create action of a catalog object of `kind`.
 fn create_action(kind: Kind) -> Action {
     match kind {
@@ -709,13 +694,18 @@ fn create_action(kind: Kind) -> Action {
     }
 }
 
-/// The objects `create` writes, which a database import maps instead of
-/// creating: the default schema `/public` and the default graph
-/// `/public/lpg` (TS-17 Creation).
-fn default_object(path: &str) -> Option<u64> {
-    match path {
-        "/public" => Some(DEFAULT_SCHEMA_ID),
-        "/public/lpg" => Some(DEFAULT_GRAPH_ID),
+/// The path of the default schema.
+const SCHEMA_PATH: &str = "/public";
+/// The path of the default graph.
+const GRAPH_PATH: &str = "/public/lpg";
+
+/// The object of a new database that takes the place of dump object `p`:
+/// the default schema or the default graph (TS-17 Creation), which keep
+/// their identifiers because sessions find their home by them.
+fn default_object(p: &dump::Placed<'_>) -> Option<u64> {
+    match (p.object.kind, p.path.as_str()) {
+        (Kind::Schema, SCHEMA_PATH) => Some(DEFAULT_SCHEMA_ID),
+        (Kind::Graph, GRAPH_PATH) => Some(DEFAULT_GRAPH_ID),
         _ => None,
     }
 }
@@ -723,9 +713,11 @@ fn default_object(path: &str) -> Option<u64> {
 /// Imports a database-scope dump (TS-26 item D, rmp #55 DECISION 402 and
 /// 413): the target catalog must hold only `/public` and an empty
 /// `/public/lpg`; the dump's catalog is checked whole before anything is
-/// created ([`dump::Dump::check_catalog`]); one transaction creates the dump's other objects
-/// (directories, schemas, graph types, then graphs, owned by `principal`)
-/// and every index and constraint definition, ONLINE with empty trees;
+/// created ([`dump::Dump::check_catalog`]); one transaction drops the
+/// default graph and schema that the dump lacks, creates the dump's other
+/// objects (directories, schemas, graph types, then graphs, owned by
+/// `principal`), gives the default graph its graph type, and creates every
+/// index and constraint definition, ONLINE with empty trees;
 /// then each graph is fast-loaded, which builds those indexes and checks
 /// those constraints. A failure after that transaction leaves what it
 /// created, and the graphs loaded before it.
@@ -738,7 +730,8 @@ fn database(
     workers: usize,
 ) -> Result<ImportSummary, Error> {
     let core = engine.core();
-    d.check_catalog()?;
+    let placement = d.check_catalog()?;
+    let objects = &placement.objects;
     let not_empty = || {
         Error::new(
             codes::C51N41,
@@ -764,58 +757,63 @@ fn database(
     {
         return Err(not_empty());
     }
-    let mut objects = d.catalog.objects.clone();
-    let rank = |k: Kind| match k {
-        Kind::Directory => 0,
-        Kind::Schema => 1,
-        Kind::GraphType => 2,
-        Kind::Graph => 3,
-    };
-    objects.sort_by_key(|o| (rank(o.kind), o.id));
-    let mut paths = HashMap::new();
-    for o in &objects {
-        let p = dump_path(&objects, o.id)
-            .ok_or_else(|| super::invalid_input("a native dump object without a parent"))?;
-        // These two are the target's own, whatever the dump says of them.
-        let fits = match default_object(&p) {
-            Some(DEFAULT_SCHEMA_ID) => o.kind == Kind::Schema,
-            Some(_) => o.kind == Kind::Graph,
-            None => true,
-        };
-        if !fits {
-            return Err(super::invalid_input(
-                "a native dump whose /public is not a schema or /public/lpg not a graph",
-            ));
-        }
-        paths.insert(o.id, p);
-    }
+    let schema = objects
+        .iter()
+        .find(|p| p.object.kind == Kind::Schema && p.path == SCHEMA_PATH);
+    let graph = objects
+        .iter()
+        .find(|p| p.object.kind == Kind::Graph && p.path == GRAPH_PATH);
     // TS-26 Authorisation: the create action of each object created, on
     // its path; the index and constraint actions on each graph with
-    // definitions; the data actions on each graph.
+    // definitions; the data actions on each graph. A default object that
+    // the dump lacks is dropped, and a default graph with a graph type is
+    // replaced, as `CREATE OR REPLACE GRAPH` replaces one: the drop is
+    // asked with the owner of what is dropped.
     let mut requests: Vec<Request> = Vec::new();
-    for o in &objects {
-        let p = &paths[&o.id];
-        if default_object(p).is_none() {
+    {
+        let cached = core.catalog.objects();
+        let mut drops = |action, path: &str, id| {
+            let owner = cached.get(&id).map(|o| o.owner.clone());
             requests.push((
-                create_action(o.kind),
-                Object::Catalog(p.clone()),
+                action,
+                Object::Catalog(path.to_owned()),
+                owner.unwrap_or_default(),
+            ));
+        };
+        if graph.is_none_or(|p| p.object.graph_type != 0) {
+            drops(Action::DropGraph, GRAPH_PATH, DEFAULT_GRAPH_ID);
+        }
+        if schema.is_none() {
+            drops(Action::DropSchema, SCHEMA_PATH, DEFAULT_SCHEMA_ID);
+        }
+    }
+    let mut definers: HashSet<(u64, bool)> = HashSet::new();
+    for s in &d.definitions {
+        // An owned index comes with its constraint.
+        if !s.kind.is_index() || s.link == 0 {
+            definers.insert((s.graph, s.kind.is_index()));
+        }
+    }
+    for p in objects {
+        let o = p.object;
+        let mut ask = |action| {
+            requests.push((
+                action,
+                Object::Catalog(p.path.clone()),
                 principal.to_owned(),
             ));
+        };
+        if default_object(p).is_none() || o.graph_type != 0 {
+            ask(create_action(o.kind));
+        }
+        if definers.contains(&(o.id, true)) {
+            ask(Action::CreateIndex);
+        }
+        if definers.contains(&(o.id, false)) {
+            ask(Action::CreateConstraint);
         }
         if o.kind == Kind::Graph {
-            requests.extend(data_requests(p, principal));
-            let defs = d.definitions.iter().filter(|s| s.graph == o.id);
-            for s in defs {
-                let action = if !s.kind.is_index() {
-                    Action::CreateConstraint
-                } else if s.link == 0 {
-                    Action::CreateIndex
-                } else {
-                    // An owned index comes with its constraint.
-                    continue;
-                };
-                requests.push((action, Object::Catalog(p.clone()), principal.to_owned()));
-            }
+            requests.extend(data_requests(&p.path, principal));
         }
     }
     requests.sort();
@@ -825,13 +823,9 @@ fn database(
     let mut tokens = Tokens::new(engine);
     let token = |tokens: &mut Tokens, id: u64, kind: TokenKind| -> Result<u64, Error> {
         let name = d
-            .catalog
-            .tokens
-            .iter()
-            .find(|(t, k, _)| *t == id && *k == kind)
-            .map(|(_, _, n)| n.clone())
+            .token(id, kind)
             .ok_or_else(|| super::invalid_input("a definition names an unknown token"))?;
-        tokens.get(kind, &name)
+        tokens.get(kind, name)
     };
     // One transaction: objects, then definitions.
     let mut tx = engine.begin(Isolation::Serializable)?;
@@ -875,8 +869,26 @@ fn database(
         crate::index::build::pause(core, crate::index::build::Phase::DatabaseChecked);
         let mut ids: HashMap<u64, u64> = HashMap::new();
         ids.insert(crate::catalog::ROOT, crate::catalog::ROOT);
-        for o in &objects {
-            if let Some(existing) = default_object(&paths[&o.id]) {
+        // A default object that the source had dropped is dropped here too.
+        if graph.is_none() {
+            tx.drop_object(DEFAULT_SCHEMA_ID, DEFAULT_GRAPH)?;
+        }
+        if schema.is_none() {
+            tx.drop_object(crate::catalog::ROOT, DEFAULT_SCHEMA)?;
+        }
+        for p in objects {
+            let o = p.object;
+            let graph_type = if o.graph_type == 0 {
+                None
+            } else {
+                Some(*ids.get(&o.graph_type).ok_or_else(|| {
+                    super::invalid_input("a graph whose graph type the dump lacks")
+                })?)
+            };
+            if let Some(existing) = default_object(p) {
+                if let Some(t) = graph_type {
+                    tx.retype_empty_graph(existing, t)?;
+                }
                 ids.insert(o.id, existing);
                 continue;
             }
@@ -889,16 +901,7 @@ fn database(
                 Kind::GraphType => {
                     tx.create_graph_type(parent, &o.name, principal, &o.definition)?
                 }
-                Kind::Graph => {
-                    let gt = if o.graph_type == 0 {
-                        None
-                    } else {
-                        Some(*ids.get(&o.graph_type).ok_or_else(|| {
-                            super::invalid_input("a graph whose graph type the dump lacks")
-                        })?)
-                    };
-                    tx.create_graph(parent, &o.name, principal, gt)?
-                }
+                Kind::Graph => tx.create_graph(parent, &o.name, principal, graph_type)?,
             };
             ids.insert(o.id, new);
         }
@@ -906,8 +909,8 @@ fn database(
         // and those `create_graph` gave each new graph, give way to the
         // dump's definitions, so the restored graphs have exactly the
         // source's indexes (TS-18 Default lookup indexes).
-        for o in objects.iter().filter(|o| o.kind == Kind::Graph) {
-            let graph = ids[&o.id];
+        for p in objects.iter().filter(|p| p.object.kind == Kind::Graph) {
+            let graph = ids[&p.object.id];
             for def in tx.schema_defs(graph)? {
                 tx.drop_schema(graph, def.id)?;
             }
@@ -982,7 +985,10 @@ fn database(
     };
     tx.commit()?;
     let mut summary = ImportSummary::default();
-    for o in objects.iter().filter(|o| o.kind == Kind::Graph) {
+    for o in objects.iter().map(|p| p.object) {
+        if o.kind != Kind::Graph {
+            continue;
+        }
         // The commit before this load was not the import's last: a stop
         // takes effect again.
         if let Some(s) = engine.status() {

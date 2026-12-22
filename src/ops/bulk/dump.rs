@@ -29,9 +29,10 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 
+use super::files::{ITEM, RecordMemory};
 use super::invalid_input;
 use super::model::{EdgeIn, Invalid, NodeIn, Pos, Sink, Source, give};
-use crate::catalog::{Kind, TokenKind};
+use crate::catalog::{Kind, MAX_NAME, ROOT, TokenKind, name_len, parent_allowed};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::index::{SchemaDef, SchemaKind, schema_key};
@@ -39,6 +40,8 @@ use crate::query::graph_type::{GraphType, PropType};
 use crate::storage::StorageFile;
 use crate::storage::btree::node::put_varint;
 use crate::storage::engine::FORMAT_VERSION;
+use crate::storage::memory::Reservation;
+use crate::storage::pool::Pool;
 use crate::sync::Arc;
 
 /// The magic number of a dump.
@@ -56,6 +59,47 @@ const TRAILER: u8 = 0xFF;
 
 /// The payload size at which a node or edge block is closed.
 const BLOCK_TARGET: usize = 64 << 10;
+
+/// Memory of a token of the catalog block besides its name: its entries in
+/// the token list, in the maps by identifier and by name, and in the list
+/// of the names to create.
+const TOKEN_MEMORY: u64 = 256;
+
+/// Memory of a catalog object besides its name and definition: its entry
+/// in the object list, in the maps of [`Dump::check_catalog`] and in those
+/// of the import.
+const OBJECT_MEMORY: u64 = 512;
+
+/// Memory of an index or constraint definition besides its property keys:
+/// its entries in the definition list and in the maps by identifier.
+const DEFINITION_MEMORY: u64 = 256;
+
+/// The least bytes a definition takes in its block: its identifiers, its
+/// length and the fields every definition has ([`SchemaDef::encode`]).
+const DEFINITION_BYTES: usize = 47;
+
+/// Memory of a graph type while it is checked ([`is_graph_type`]), for each
+/// byte of its definition: a property without a name takes 2 bytes there
+/// and an entry of a vector that doubles as it grows here.
+const GRAPH_TYPE_MEMORY: u64 = 96;
+
+/// Memory of an authorisation request besides its path.
+const REQUEST_MEMORY: u64 = 320;
+
+/// Copies of a record's bytes that exist at once besides its block, at
+/// most: its decoded strings, and the record encoded again in a buffer that
+/// doubles as it grows.
+const RECORD_COPIES: u64 = 4;
+
+/// Memory of a label or property of a record besides its name and value:
+/// its entries in the vectors and sets it passes through.
+const TOKEN_USE: u64 = 512;
+
+/// The longest record whose memory stays below
+/// [`super::files::RECORD_FREE`] whatever it holds: each byte can name a
+/// label with a name of 1 014 bytes, or be an item. A longer one is walked
+/// first ([`Dump::record_memory`]).
+const SMALL_RECORD: usize = 512;
 
 /// What a dump covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,15 +177,47 @@ impl DumpCatalog {
         b
     }
 
+    /// The memory a catalog block takes, read without building it: decoded,
+    /// with the maps built from it. `None` if it is malformed.
+    fn memory(b: &[u8]) -> Option<u64> {
+        let mut r = Cursor { b, at: 0 };
+        let mut m = 0;
+        for _ in 0..r.varint()? {
+            r.varint()?;
+            r.byte()?;
+            // The name in the token list and among the names to create.
+            m += TOKEN_MEMORY + 2 * r.bytes()?.len() as u64;
+        }
+        // Graph types are checked one at a time.
+        let mut checked = 0;
+        for _ in 0..r.varint()? {
+            r.varint()?;
+            r.varint()?;
+            r.byte()?;
+            m += OBJECT_MEMORY + r.bytes()?.len() as u64;
+            r.varint()?;
+            let definition = r.bytes()?.len() as u64;
+            m += definition;
+            checked = checked.max(GRAPH_TYPE_MEMORY * definition);
+        }
+        Some(m + checked)
+    }
+
+    /// Decodes a block that [`DumpCatalog::memory`] accepted, so that its
+    /// counts are those of its entries.
     fn decode(b: &[u8]) -> Option<DumpCatalog> {
         let mut r = Cursor { b, at: 0 };
         let mut c = DumpCatalog::default();
-        for _ in 0..r.varint()? {
+        let n = r.varint()?;
+        c.tokens.reserve_exact(usize::try_from(n).ok()?);
+        for _ in 0..n {
             let id = r.varint()?;
             let kind = token_kind_of(r.byte()?)?;
             c.tokens.push((id, kind, r.string()?));
         }
-        for _ in 0..r.varint()? {
+        let n = r.varint()?;
+        c.objects.reserve_exact(usize::try_from(n).ok()?);
+        for _ in 0..n {
             c.objects.push(DumpObject {
                 id: r.varint()?,
                 parent: r.varint()?,
@@ -350,7 +426,7 @@ pub(crate) struct Block {
     /// Its ordinal in the dump, from 1.
     pub(crate) ordinal: u64,
     /// The payload's charge to the memory cap, released with the block.
-    _charge: Option<crate::storage::memory::Reservation>,
+    _charge: Option<Reservation>,
 }
 
 /// A dump being read: its scope, catalog and definitions, read and
@@ -361,14 +437,15 @@ pub(crate) struct Dump<'f> {
     pub(crate) scope: Scope,
     pub(crate) catalog: DumpCatalog,
     pub(crate) definitions: Vec<SchemaDef>,
-    /// The token names, by the dump's identifiers.
-    names: HashMap<u64, (TokenKind, String)>,
+    /// The places of the tokens in the catalog, by the dump's identifiers.
+    tokens: HashMap<u64, usize>,
     /// The file name, for the report.
     name: Arc<str>,
     /// The pool the payloads are charged to; `None` for the fuzz target.
-    pool: Option<&'f crate::storage::pool::Pool>,
-    /// The charge of the catalog and the token names kept.
-    _charge: Option<crate::storage::memory::Reservation>,
+    pool: Option<&'f Pool>,
+    /// The charge of the catalog, the definitions and the maps built from
+    /// them.
+    _charge: Vec<Reservation>,
 }
 
 fn read_exact(file: &dyn StorageFile, buf: &mut [u8], at: u64) -> Result<(), Error> {
@@ -385,7 +462,7 @@ fn read_block(
     len: u64,
     at: &mut u64,
     ordinal: u64,
-    pool: Option<&crate::storage::pool::Pool>,
+    pool: Option<&Pool>,
 ) -> Result<Block, Error> {
     let mut head = [0u8; 5];
     if len.saturating_sub(*at) < 9 {
@@ -432,11 +509,12 @@ fn read_block(
 /// # Errors
 ///
 /// 22N05 for a damaged dump or one of another dump or crate format
-/// version; 50N00 for an I/O failure.
+/// version; 51N72 when the memory cap cannot hold a block, or what the
+/// catalog and the definitions are decoded into; 50N00 for an I/O failure.
 pub(crate) fn verify<'f>(
     file: &'f dyn StorageFile,
     name: &str,
-    pool: Option<&'f crate::storage::pool::Pool>,
+    pool: Option<&'f Pool>,
     check: &dyn Fn() -> Result<(), Error>,
 ) -> Result<Dump<'f>, Error> {
     let len = file.len().map_err(super::files::io_error)?;
@@ -465,8 +543,15 @@ pub(crate) fn verify<'f>(
     let (mut nodes, mut edges) = (0u64, 0u64);
     let mut stage = 0u8; // the highest block kind read so far
     let mut catalog = None;
-    let mut catalog_charge = None;
-    let mut graphs: Vec<u64> = Vec::new();
+    // What stays while the dump is read, charged before it is decoded.
+    let mut charge: Vec<Reservation> = Vec::new();
+    let mut keep = |bytes: u64| -> Result<(), Error> {
+        if let Some(p) = pool {
+            charge.push(p.reserve(bytes)?);
+        }
+        Ok(())
+    };
+    let mut graphs: HashSet<u64> = HashSet::new();
     let mut definitions = None;
     loop {
         check()?;
@@ -474,16 +559,11 @@ pub(crate) fn verify<'f>(
         let b = read_block(file, len, &mut at, ordinal, pool)?;
         match b.kind {
             CATALOG if stage == 0 => {
-                // The catalog and the name map built from it stay while
-                // the dump is read: charged at twice the payload.
-                catalog_charge = match pool {
-                    Some(p) => Some(p.reserve(2 * b.payload.len() as u64)?),
-                    None => None,
-                };
+                keep(DumpCatalog::memory(&b.payload).ok_or_else(|| damaged("catalog"))?)?;
                 let c: DumpCatalog =
                     DumpCatalog::decode(&b.payload).ok_or_else(|| damaged("catalog"))?;
                 graphs = match scope {
-                    Scope::Graph => vec![0],
+                    Scope::Graph => HashSet::from([0]),
                     Scope::Database => c
                         .objects
                         .iter()
@@ -512,6 +592,10 @@ pub(crate) fn verify<'f>(
                 }
             }
             DEFINITIONS if (CATALOG..=EDGES).contains(&stage) => {
+                // A property key takes 8 bytes there, at most 48 here: in
+                // its vector and in the set of the tokens to create.
+                let len = b.payload.len() as u64;
+                keep(DEFINITION_MEMORY * (len / DEFINITION_BYTES as u64) + 6 * len)?;
                 definitions =
                     Some(decode_definitions(&b.payload).ok_or_else(|| damaged("definitions"))?);
             }
@@ -535,10 +619,11 @@ pub(crate) fn verify<'f>(
         stage = b.kind;
     }
     let catalog = catalog.expect("checked by the order");
-    let names = catalog
+    let tokens = catalog
         .tokens
         .iter()
-        .map(|(id, k, n)| (*id, (*k, n.clone())))
+        .enumerate()
+        .map(|(i, t)| (t.0, i))
         .collect();
     Ok(Dump {
         file,
@@ -546,10 +631,10 @@ pub(crate) fn verify<'f>(
         scope,
         catalog,
         definitions: definitions.expect("checked by the order"),
-        names,
+        tokens,
         name: Arc::from(name),
         pool,
-        _charge: catalog_charge,
+        _charge: charge,
     })
 }
 
@@ -599,13 +684,13 @@ fn is_graph_type(b: &[u8]) -> bool {
             .all(|e| types.insert(&e.label) && props_ok(&e.props))
 }
 
-/// Whether the definitions `defs` fit the objects `kinds` and the tokens
-/// `names` of their dump: each has an identifier of its own, lies on a
+/// Whether the definitions `defs` fit the objects `objects` and the tokens
+/// of their dump, whose kinds `token` gives: each has an identifier of its own, lies on a
 /// graph of the dump and has the token and properties its kind takes, and
 /// a constraint and the index it owns name each other.
 fn definitions_fit(
-    kinds: &HashMap<u64, Kind>,
-    names: &HashMap<u64, (TokenKind, String)>,
+    objects: &HashMap<u64, &DumpObject>,
+    token: impl Fn(u64) -> Option<TokenKind>,
     defs: &[SchemaDef],
 ) -> bool {
     let by_id: HashMap<u64, &SchemaDef> = defs.iter().map(|d| (d.id, d)).collect();
@@ -627,40 +712,101 @@ fn definitions_fit(
         && defs.iter().all(|d| {
             d.id != 0
                 && linked(d)
-                && kinds.get(&d.graph) == Some(&Kind::Graph)
-                && crate::index::fits(d.kind, d.entity, d.token, &d.props, |id| {
-                    names.get(&id).map(|(k, _)| *k)
-                })
+                && objects.get(&d.graph).map(|o| o.kind) == Some(Kind::Graph)
+                && crate::index::fits(d.kind, d.entity, d.token, &d.props, &token)
         })
+}
+
+/// An object of a checked catalog.
+pub(crate) struct Placed<'d> {
+    pub(crate) object: &'d DumpObject,
+    /// Its absolute path (TS-17 catalog paths).
+    pub(crate) path: String,
+    /// The objects above it.
+    depth: u64,
+}
+
+/// The objects of a checked catalog ([`Dump::check_catalog`]) with their
+/// paths, each after its parent and, for a graph, its graph type; the
+/// memory of the paths and of their copies in the authorisation requests
+/// stays charged.
+pub(crate) struct Placement<'d> {
+    pub(crate) objects: Vec<Placed<'d>>,
+    _charge: Option<Reservation>,
+}
+
+/// The depth of each object of `objects` and the bytes of its path, from
+/// its parent's; `None` if a chain of parents never reaches the root. The
+/// parents exist.
+fn places(objects: &HashMap<u64, &DumpObject>) -> Option<HashMap<u64, (u64, u64)>> {
+    let mut placed: HashMap<u64, (u64, u64)> = HashMap::with_capacity(objects.len());
+    let mut above = Vec::new();
+    for o in objects.values() {
+        // Up to the root or an object placed before, then down again.
+        let mut at = *o;
+        let (mut depth, mut len) = loop {
+            if let Some(p) = placed.get(&at.id) {
+                break *p;
+            }
+            above.push(at);
+            if above.len() > objects.len() {
+                return None;
+            }
+            if at.parent == ROOT {
+                break (0, 0);
+            }
+            at = objects[&at.parent];
+        };
+        while let Some(o) = above.pop() {
+            depth += 1;
+            len += 1 + o.name.len() as u64;
+            placed.insert(o.id, (depth, len));
+        }
+    }
+    Some(placed)
 }
 
 impl Dump<'_> {
     /// Checks the catalog and the definitions of a database-scope dump
-    /// before anything is created from them (rmp #398): a CRC-32C says that
-    /// a block is as it was written, not that its content is a catalog.
-    /// The creation of each object checks its name and its parent; what
-    /// that leaves out is checked here, before the first write.
+    /// before anything is created from them, or anything asked about them
+    /// (rmp #398): a CRC-32C says that a block is as it was written, not
+    /// that its content is a catalog. Returns its objects with their paths.
+    /// A chain of directories has paths whose length grows with the square
+    /// of its depth, so their memory is charged before they are built.
     ///
     /// # Errors
     ///
-    /// 22N05.
-    pub(crate) fn check_catalog(&self) -> Result<(), Error> {
+    /// 22N05; 51N72 when the memory cap cannot hold the paths.
+    pub(crate) fn check_catalog(&self) -> Result<Placement<'_>, Error> {
         let c = &self.catalog;
         let names: HashSet<(TokenKind, &str)> =
             c.tokens.iter().map(|(_, k, n)| (*k, n.as_str())).collect();
-        if self.names.len() != c.tokens.len() || names.len() != c.tokens.len() {
+        if self.tokens.len() != c.tokens.len() || names.len() != c.tokens.len() {
             return Err(damaged("a token defined twice"));
         }
-        let kinds: HashMap<u64, Kind> = c.objects.iter().map(|o| (o.id, o.kind)).collect();
-        if kinds.len() != c.objects.len() || kinds.contains_key(&crate::catalog::ROOT) {
+        drop(names);
+        let objects: HashMap<u64, &DumpObject> = c.objects.iter().map(|o| (o.id, o)).collect();
+        if objects.len() != c.objects.len() || objects.contains_key(&ROOT) {
             return Err(damaged("an object identifier used twice"));
         }
+        let kind = |id: u64| objects.get(&id).map(|o| o.kind);
+        let mut names: HashSet<(u64, &str)> = HashSet::with_capacity(objects.len());
         for o in &c.objects {
+            if o.name.is_empty() || name_len(&o.name) > MAX_NAME {
+                return Err(damaged("an object name empty or too long"));
+            }
+            let parent = kind(o.parent);
+            if (o.parent != ROOT && parent.is_none()) || !parent_allowed(o.kind, parent) {
+                return Err(damaged("an object in a parent that cannot hold it"));
+            }
+            if !names.insert((o.parent, &o.name)) {
+                return Err(damaged("two objects of one name in one parent"));
+            }
             let fits = match o.kind {
                 Kind::GraphType => o.graph_type == 0 && is_graph_type(&o.definition),
                 Kind::Graph => {
                     o.definition.is_empty()
-                        && (o.graph_type == 0 || kinds.get(&o.graph_type) == Some(&Kind::GraphType))
+                        && (o.graph_type == 0 || kind(o.graph_type) == Some(Kind::GraphType))
                 }
                 Kind::Directory | Kind::Schema => o.graph_type == 0 && o.definition.is_empty(),
             };
@@ -668,12 +814,44 @@ impl Dump<'_> {
                 return Err(damaged("an object whose definition does not fit its kind"));
             }
         }
-        if !definitions_fit(&kinds, &self.names, &self.definitions) {
+        drop(names);
+        let token = |id: u64| self.tokens.get(&id).map(|i| c.tokens[*i].1);
+        if !definitions_fit(&objects, token, &self.definitions) {
             return Err(damaged(
                 "an index or constraint that does not fit the catalog",
             ));
         }
-        Ok(())
+        let places = places(&objects).ok_or_else(|| damaged("a cycle of directories"))?;
+        let memory = objects.values().fold(0u64, |sum, o| {
+            // Its path here and in its requests: for a graph, its drop and
+            // creation, three data actions, and those of its indexes and
+            // constraints; for any other object, its creation.
+            let copies = if o.kind == Kind::Graph { 8 } else { 2 };
+            sum.saturating_add(copies * (REQUEST_MEMORY + places[&o.id].1))
+        });
+        let charge = self.pool.map(|p| p.reserve(memory)).transpose()?;
+        let mut placed: Vec<Placed<'_>> = c
+            .objects
+            .iter()
+            .map(|object| Placed {
+                object,
+                path: String::new(),
+                depth: places[&object.id].0,
+            })
+            .collect();
+        placed.sort_by_key(|p| (p.object.kind as u8, p.depth, p.object.id));
+        let mut at: HashMap<u64, usize> = HashMap::with_capacity(placed.len());
+        for i in 0..placed.len() {
+            let o = placed[i].object;
+            // Its parent, a directory or a schema, comes before it.
+            let above = at.get(&o.parent).map_or("", |p| &*placed[*p].path);
+            placed[i].path = [above, "/", &o.name].concat();
+            at.insert(o.id, i);
+        }
+        Ok(Placement {
+            objects: placed,
+            _charge: charge,
+        })
     }
 
     /// Calls `f` with every node or edge block of `graph`, in order.
@@ -706,20 +884,51 @@ impl Dump<'_> {
 
     /// The name of token `id` of `kind`; `None` if the catalog block has
     /// no such token.
-    fn token(&self, id: u64, kind: TokenKind) -> Option<&str> {
-        match self.names.get(&id) {
-            Some((k, n)) if *k == kind => Some(n),
+    pub(crate) fn token(&self, id: u64, kind: TokenKind) -> Option<&str> {
+        match self.tokens.get(&id).map(|i| &self.catalog.tokens[*i]) {
+            Some((_, k, n)) if *k == kind => Some(n),
             _ => None,
         }
     }
 
+    /// The memory that record `rec` takes besides its bytes in its block,
+    /// at most: an item of a list takes one byte or two there and a value
+    /// here. 0 for a record too short to pass the allowance; `None` for a
+    /// malformed one.
+    fn record_memory(&self, rec: &[u8]) -> Option<u64> {
+        if rec.len() <= SMALL_RECORD {
+            return Some(0);
+        }
+        let mut tokens = 0;
+        let items = crate::types::record::count_items(rec, |t| {
+            let name = self.tokens.get(&t).map(|i| &self.catalog.tokens[*i].2);
+            tokens += TOKEN_USE + name.map_or(0, |n| n.len() as u64);
+        })?;
+        Some(RECORD_COPIES * rec.len() as u64 + ITEM * items + tokens)
+    }
+
     /// Labels (or nothing for an edge) and properties of record `bytes`,
-    /// by name; `None` for a malformed record or an unknown token.
+    /// by name, their memory charged to `mem` before they are decoded;
+    /// `None` for a malformed record or an unknown token.
+    ///
+    /// # Errors
+    ///
+    /// 51N72 when the memory cap cannot hold them.
     fn decode_record(
         &self,
         bytes: &[u8],
         labels_kind: TokenKind,
-    ) -> Option<super::model::Labelled> {
+        mem: &mut RecordMemory<'_>,
+    ) -> Result<Option<super::model::Labelled>, Error> {
+        let Some(need) = self.record_memory(bytes) else {
+            return Ok(None);
+        };
+        mem.need(need)?;
+        Ok(self.labelled(bytes, labels_kind))
+    }
+
+    /// [`Dump::decode_record`], charged.
+    fn labelled(&self, bytes: &[u8], labels_kind: TokenKind) -> Option<super::model::Labelled> {
         let (labels, props) = crate::types::record::decode(bytes)?;
         let labels = labels
             .iter()
@@ -758,6 +967,7 @@ fn malformed(file: &Arc<str>, pos: Pos, id: Option<&str>) -> Invalid {
 impl Source for GraphSource<'_, '_> {
     fn nodes(&mut self, f: &mut Sink<'_, NodeIn>) -> Result<(), Error> {
         let d = self.dump;
+        let mut mem = RecordMemory::new(d.pool);
         d.blocks(NODES, self.graph, &mut |b| {
             let mut c = Cursor {
                 b: &b.payload,
@@ -775,7 +985,7 @@ impl Source for GraphSource<'_, '_> {
                     return Err(damaged("a block changed since it was checked"));
                 };
                 let id = id.to_string();
-                let item = match d.decode_record(rec, TokenKind::Label) {
+                let item = match d.decode_record(rec, TokenKind::Label, &mut mem)? {
                     Some((labels, props)) => Ok(NodeIn {
                         file: d.name.clone(),
                         pos,
@@ -787,6 +997,7 @@ impl Source for GraphSource<'_, '_> {
                     None => Err(malformed(&d.name, pos, Some(&id))),
                 };
                 give(f, item)?;
+                mem.end();
             }
             Ok(())
         })
@@ -794,6 +1005,7 @@ impl Source for GraphSource<'_, '_> {
 
     fn edges(&mut self, f: &mut Sink<'_, EdgeIn>) -> Result<(), Error> {
         let d = self.dump;
+        let mut mem = RecordMemory::new(d.pool);
         d.blocks(EDGES, self.graph, &mut |b| {
             let mut c = Cursor {
                 b: &b.payload,
@@ -810,7 +1022,7 @@ impl Source for GraphSource<'_, '_> {
                 };
                 let id = v[0].to_string();
                 let ty = d.token(v[3], TokenKind::EdgeType).map(str::to_owned);
-                let item = match (ty, d.decode_record(rec, TokenKind::EdgeType)) {
+                let item = match (ty, d.decode_record(rec, TokenKind::EdgeType, &mut mem)?) {
                     (Some(ty), Some((labels, props))) if labels.is_empty() => Ok(EdgeIn {
                         file: d.name.clone(),
                         pos,
@@ -823,6 +1035,7 @@ impl Source for GraphSource<'_, '_> {
                     _ => Err(malformed(&d.name, pos, Some(&id))),
                 };
                 give(f, item)?;
+                mem.end();
             }
             Ok(())
         })
