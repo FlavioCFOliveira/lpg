@@ -304,33 +304,43 @@ impl Store<'_> {
     }
 
     /// An internal batch of garbage collection (TS-14, TS-09 Members) under
-    /// the commit latch `st`: removes the entries `deletes`, then the
-    /// garbage-tree entries `garbage` (TS-14 Garbage tree). It draws no
-    /// commit timestamp; with `wal`, its pages take frame positions in the
-    /// open group, which the caller then joins. Any failure is undone.
+    /// the commit latch `st`: for each item, removes the entry it names, if
+    /// any, then its garbage-tree entry (TS-14 Garbage tree), and
+    /// ends before the next item once the batch has changed `budget` pages.
+    /// It draws no commit timestamp; with `wal`, its pages take frame
+    /// positions in the open group, which the caller then joins. Any
+    /// failure, an item's included, is undone. Returns the items done and
+    /// the pages changed.
     ///
     /// # Errors
     ///
-    /// As [`Store::apply_batch`].
-    pub(crate) fn apply_internal(
+    /// As [`Store::apply_batch`]; the error of an item.
+    pub(crate) fn apply_internal<'k>(
         &self,
         st: &mut WriteState,
         wal: Option<&Wal>,
-        deletes: &[(Tree, &[u8])],
-        garbage: &[&[u8]],
-    ) -> Result<()> {
+        budget: usize,
+        items: impl Iterator<Item = Result<Collected<'k>>>,
+    ) -> Result<(usize, usize)> {
         self.health.check()?;
+        let mut done = (0, 0);
         self.run(st, wal, |a| {
-            for &(tree, key) in deletes {
-                a.delete(tree, key)?;
-            }
-            if let Some(g) = a.garbage {
-                for key in garbage {
-                    a.delete(g, key)?;
+            for item in items {
+                let (target, garbage) = item?;
+                if let Some((tree, key)) = target {
+                    a.delete(tree, key)?;
+                }
+                if let Some(g) = a.garbage {
+                    a.delete(g, garbage)?;
+                }
+                done = (done.0 + 1, a.pw.undo.order.len());
+                if done.1 >= budget {
+                    break;
                 }
             }
             Ok(())
-        })
+        })?;
+        Ok(done)
     }
 
     /// One internal batch of garbage collection that frees pages of
@@ -2005,6 +2015,10 @@ pub(crate) mod measured {
 /// page a split fills, the free-list trunk an allocation reads, the page a
 /// first change copies, and a reader's step (directory or stamp lookup).
 const PINS: u64 = 4;
+
+/// What garbage collection removes for one garbage-tree entry: the entry it
+/// names and the key of the garbage-tree entry itself.
+pub(crate) type Collected<'k> = (Option<(Tree, &'k [u8])>, &'k [u8]);
 
 /// The proven bounds of one write batch ([`Store::batch_bounds`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

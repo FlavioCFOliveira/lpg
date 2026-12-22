@@ -1205,9 +1205,13 @@ impl LogicalBatches {
                 core.data
                     .ensure(store.logical_bound(&writes, creates.len())?)?;
             }
+            // Below `ts`, which a re-apply finds published: the stamps of
+            // this commit's writes are how the next re-apply knows them
+            // applied (`Store::apply_logical`), so none may be frozen
+            // before `L_DONE` (rmp #378).
             let horizon =
                 super::mvcc::horizon(&core.mvcc.snapshots, core.wal.progress.published_ts());
-            st.set_freeze_horizon(horizon);
+            st.set_freeze_horizon(horizon.min(ts - 1));
             let r = store.apply_logical(st, Some(&core.wal), creates, &writes, ts);
             st.set_freeze_horizon(0);
             r
