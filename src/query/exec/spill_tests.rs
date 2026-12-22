@@ -35,6 +35,7 @@ pub(super) fn state(check: Option<super::Check>) -> State {
         once: Vec::new(),
         sub_values: Vec::new(),
         subs: Vec::new(),
+        levels: 0,
         now: crate::types::temporal::now(),
         session: SessionCtx::new(OWNER),
         check,

@@ -28,7 +28,7 @@
 
 use std::time::Instant;
 
-use super::{Batch, Cx, Operator};
+use super::{Batch, Cx, Operator, take};
 use crate::error::Error;
 use crate::query::plan::Measured;
 use crate::storage::counters;
@@ -248,6 +248,10 @@ impl Operator for Profiled {
 
     fn reset(&mut self) {
         self.inner.reset();
+    }
+
+    fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>) {
+        out.push(take(&mut self.inner));
     }
 
     fn held(&self) -> u64 {

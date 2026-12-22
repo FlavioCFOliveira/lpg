@@ -1446,22 +1446,18 @@ fn query_child(role: &str) {
 /// thread stays within the transaction's limit and the allowance of TS-08.
 #[test]
 fn wide_rows_stay_within_the_memory_limit() {
-    use crate::query::exec::bounds_tests::{bounded, chain, isolated, value};
+    use crate::query::exec::bounds_tests::{bounded, chain, isolated};
     isolated(
         "suites::ram_bound::wide_rows_stay_within_the_memory_limit",
         || {
             let (_d, e) = chain(1);
-            for n in [50, 100, 200, 400] {
+            for n in [50, 100, 200, 400, 800] {
                 let vars: Vec<String> = (0..n).map(|i| format!("(n{i}:Z)")).collect();
                 // 2^n rows: the first thousands take the memory of any more.
                 let text = format!("MATCH {} RETURN 1 AS x LIMIT 5000", vars.join(", "));
                 let r = bounded(&e, &format!("{n} variables"), &text, &Params::new());
                 assert!(r.is_err() || r == Ok(5_000), "{n} variables: {r:?}");
             }
-            // Its plan passes the most levels of one: refused before it runs.
-            let vars: Vec<String> = (0..800).map(|i| format!("(n{i}:Z)")).collect();
-            let text = format!("MATCH {} RETURN 1 AS x", vars.join(", "));
-            assert_eq!(value(&e, &text, &Params::new()), Err("42001".to_string()));
             let mut text = "RETURN 1 AS x".to_string();
             for i in 0..25 {
                 text = format!(

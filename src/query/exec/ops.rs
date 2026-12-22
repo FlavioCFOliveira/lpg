@@ -36,7 +36,7 @@ use std::collections::HashMap;
 use super::charge::{Charge, Charges, SCRATCH, shallow_bytes};
 use super::profile::{Profiled, Profiler};
 use super::write;
-use super::{BATCH, Batch, Cx, Held, Operator, Workspace, row_bytes};
+use super::{BATCH, Batch, Cx, Held, Operator, Workspace, row_bytes, take};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::aggregate::{Accumulator, AggKind};
@@ -460,6 +460,8 @@ impl Operator for Argument {
     fn reset(&mut self) {
         self.done = false;
     }
+
+    fn take_inputs(&mut self, _: &mut Vec<Box<dyn Operator>>) {}
 }
 
 /// A key range: from, and up to (exclusive) or the end.
@@ -691,6 +693,8 @@ impl Operator for Scan {
         self.done = false;
         self.counted = false;
     }
+
+    fn take_inputs(&mut self, _: &mut Vec<Box<dyn Operator>>) {}
 }
 
 /// `Expand(All)` and `Expand(Into)`.
@@ -856,6 +860,10 @@ impl Operator for Expand {
         self.out.clear();
         self.done = false;
     }
+
+    fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>) {
+        out.push(take(&mut self.child));
+    }
 }
 
 /// Keeps the rows whose predicates are all TRUE.
@@ -901,6 +909,10 @@ impl Operator for Filter {
 
     fn reset(&mut self) {
         self.child.reset();
+    }
+
+    fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>) {
+        out.push(take(&mut self.child));
     }
 }
 
@@ -996,6 +1008,10 @@ impl Operator for Apply {
         self.out.clear();
         self.done = false;
     }
+
+    fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>) {
+        out.extend([take(&mut self.left), take(&mut self.right)]);
+    }
 }
 
 /// `ProcedureCall` (rmp #50): for each input row, calls the routine once
@@ -1089,6 +1105,10 @@ impl Operator for Call {
         self.held.release();
     }
 
+    fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>) {
+        out.push(take(&mut self.child));
+    }
+
     fn held(&self) -> u64 {
         self.held.peak()
     }
@@ -1154,6 +1174,10 @@ impl Operator for Project {
     fn reset(&mut self) {
         self.child.reset();
         self.input = None;
+    }
+
+    fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>) {
+        out.push(take(&mut self.child));
     }
 }
 
@@ -1857,6 +1881,10 @@ impl Operator for Aggregate {
         self.done = false;
     }
 
+    fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>) {
+        out.push(take(&mut self.child));
+    }
+
     fn held(&self) -> u64 {
         self.peak.max(self.ws.peak())
     }
@@ -2043,6 +2071,10 @@ impl Operator for Distinct {
         self.phase = DistinctPhase::Hash;
     }
 
+    fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>) {
+        out.push(take(&mut self.child));
+    }
+
     fn held(&self) -> u64 {
         self.peak.max(self.ws.peak())
     }
@@ -2125,6 +2157,10 @@ impl Operator for Sort {
         self.sorted = None;
         self.ws.release();
         self.done = false;
+    }
+
+    fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>) {
+        out.push(take(&mut self.child));
     }
 
     fn held(&self) -> u64 {
@@ -2229,6 +2265,10 @@ impl Operator for Limit {
         self.window = None;
         self.done = false;
     }
+
+    fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>) {
+        out.push(take(&mut self.child));
+    }
 }
 
 /// `FOR slot IN source` (rmp #172; TS-20 Unwind): for each input row, one
@@ -2329,6 +2369,10 @@ impl Operator for Unwind {
         self.kept = None;
         self.pos = 0;
         self.done = false;
+    }
+
+    fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>) {
+        out.push(take(&mut self.child));
     }
 }
 
@@ -2572,6 +2616,10 @@ impl Operator for Top {
         self.child.reset();
         self.out = TopOut::Start;
         self.ws.release();
+    }
+
+    fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>) {
+        out.push(take(&mut self.child));
     }
 
     fn held(&self) -> u64 {

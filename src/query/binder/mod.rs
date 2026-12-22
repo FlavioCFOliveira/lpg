@@ -183,6 +183,9 @@ pub(crate) struct Binder<'a> {
     writes: bool,
     /// Binding a query, where only reads are allowed (rmp #50).
     reads_only: bool,
+    /// The pairs of edges the patterns bound so far compare, at most
+    /// [`crate::query::plan::MAX_EDGE_PAIRS`].
+    edge_pairs: usize,
 }
 
 impl<'a> Binder<'a> {
@@ -203,6 +206,7 @@ impl<'a> Binder<'a> {
             reads: false,
             writes: false,
             reads_only: false,
+            edge_pairs: 0,
         }
     }
 

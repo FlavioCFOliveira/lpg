@@ -714,10 +714,13 @@ impl Binder<'_> {
                 }
             }
         }
-        // Every edge takes an operator, so a pattern of more edges than a
-        // plan has levels is refused before its pairs are written: their
-        // number is the square of the edges'.
-        if edge_slots.len() > crate::query::plan::MAX_PLAN_DEPTH {
+        // The pairs grow with the square of the edges: a statement with too
+        // many is refused before they are written.
+        let n = edge_slots.len();
+        self.edge_pairs = self
+            .edge_pairs
+            .saturating_add(n.saturating_mul(n.saturating_sub(1)) / 2);
+        if self.edge_pairs > crate::query::plan::MAX_EDGE_PAIRS {
             return Err(crate::query::plan::too_complex());
         }
         for (i, &(a, aw, ka)) in edge_slots.iter().enumerate() {

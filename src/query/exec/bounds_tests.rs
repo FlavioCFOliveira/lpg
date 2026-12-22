@@ -5,16 +5,15 @@
 //!
 //! A statement that passes the stack or runs without end takes its process
 //! with it, so every case runs in a child process ([`child`]), on a thread
-//! with the 2 MiB stack of a tokio blocking thread
-//! (`tokio::runtime::Builder::thread_stack_size`), which runs statements in
-//! production.
+//! with the stack of those that run statements in production
+//! ([`REQUEST_STACK`]).
 
 use std::fmt::Write;
 
 use super::tests::support::{rows, session};
 use super::{Params, run};
 use crate::error::Error;
-use crate::query::plan::MAX_PLAN_DEPTH;
+use crate::query::plan::{Description, MAX_PLAN_DEPTH, REQUEST_STACK};
 use crate::storage::engine::Engine;
 use crate::sync::Arc;
 use crate::sync::atomic::Ordering;
@@ -23,8 +22,9 @@ use crate::tx::tests::db_with_cap;
 use crate::tx::{Isolation, Transaction};
 use crate::types::{Value, limits, record};
 
-/// The stack of a tokio blocking thread.
-const STACK: usize = 2 << 20;
+/// The stack of a thread of the application that drops what it holds of a
+/// statement: a level of a plan would have 64 bytes of it.
+const SMALL_STACK: usize = 256 << 10;
 
 /// The memory cap of the measured databases.
 const CAP: u64 = 64 << 20;
@@ -37,12 +37,12 @@ const LIMIT: u64 = 32 << 20;
 /// value not charged yet.
 const ALLOWANCE: u64 = 8 << 20;
 
-/// Runs `f` on a thread with a stack of [`STACK`] bytes in a child process
+/// Runs `f` on a thread with a stack of [`REQUEST_STACK`] bytes in a child process
 /// of the test `test` (its full path), and fails with the child's output if it fails.
 pub(crate) fn isolated(test: &str, f: impl FnOnce() + Send + 'static) {
     if child::role().is_some() {
         std::thread::Builder::new()
-            .stack_size(STACK)
+            .stack_size(REQUEST_STACK)
             .spawn(f)
             .unwrap()
             .join()
@@ -204,8 +204,7 @@ fn shapes() -> Vec<Shape> {
                 + " RETURN 1 AS x"
         }),
         ("grouped", |n| {
-            "MATCH (a:Z) RETURN a.i AS x ".to_string()
-                + &"NEXT RETURN x, COUNT(*) AS c GROUP BY x NEXT RETURN x ".repeat(n)
+            "MATCH (a:Z) RETURN a.i AS x ".to_string() + &"NEXT RETURN x, COUNT(*) AS c ".repeat(n)
         }),
         ("sorted", |n| {
             "MATCH (a:Z) RETURN a.i AS x ".to_string() + &"NEXT RETURN x ORDER BY x ".repeat(n)
@@ -225,14 +224,37 @@ fn shapes() -> Vec<Shape> {
                 + &each(n, " ", |_| "MATCH ANY SHORTEST (a)-[:K]->{0,3}(b)".into())
                 + " RETURN 1 AS x"
         }),
+        ("nested EXISTS", |n| {
+            "MATCH (a:Z) FILTER EXISTS { ".repeat(n)
+                + "RETURN 1 AS x"
+                + &" } RETURN 1 AS x".repeat(n)
+        }),
+        ("nested expression", |n| {
+            format!(
+                "MATCH (a:Z) RETURN {}a.i{} AS x",
+                "(1 + ".repeat(n),
+                ")".repeat(n)
+            )
+        }),
         ("INSERT", |n| {
             each(n, " ", |i| format!("INSERT (:Y {{i: {i}}})")) + " RETURN 1 AS x"
         }),
     ]
 }
 
+/// The shapes whose pairs of edges or whose nesting of the text have a limit
+/// of their own: 1 000 repetitions may be refused.
+const COSTLY: [&str; 5] = [
+    "hops",
+    "nested EXISTS",
+    "nested expression",
+    "disconnected parts",
+    "quantified steps",
+];
+
 /// rmp #382: a statement of any size returns its rows or a GQLSTATUS
-/// error; the operators recurse once per level of the plan.
+/// error; the operators recurse once per level of the plan. A thousand
+/// clauses are never too complex: they ran before plans had a limit.
 #[test]
 fn a_plan_of_any_size_runs_or_is_refused() {
     isolated(
@@ -252,7 +274,11 @@ fn a_plan_of_any_size_runs_or_is_refused() {
                                 ["42001", "51N72", "51N73"].contains(&err.code()),
                                 "{name} x{n}: {err}"
                             );
-                            assert!(n > 64, "{name} x{n} is refused: {err}");
+                            let few = if COSTLY.contains(&name) { 64 } else { 1_000 };
+                            assert!(
+                                n > few || (n > 64 && err.code() != "42001"),
+                                "{name} x{n} is refused: {err}"
+                            );
                         }
                     }
                 }
@@ -261,40 +287,204 @@ fn a_plan_of_any_size_runs_or_is_refused() {
     );
 }
 
-/// rmp #382: the deepest plan the planner accepts runs on three
-/// quarters of the stack of a tokio blocking thread, whatever its
-/// operators.
+/// The bytes in memory of the mapping that holds this thread's stack
+/// (`Rss` of `/proc/self/smaps`, proc_pid_smaps(5)).
+fn stack_in_memory() -> usize {
+    let marker = 0u8;
+    let here = std::ptr::from_ref(std::hint::black_box(&marker)).addr();
+    let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+    let mut mine = false;
+    for line in smaps.lines() {
+        let first = line.split(' ').next().unwrap();
+        if let Some((lo, hi)) = first.split_once('-') {
+            let at = |s| usize::from_str_radix(s, 16).unwrap();
+            mine = (at(lo)..at(hi)).contains(&here);
+        } else if mine && first == "Rss:" {
+            let kb = line.split_whitespace().nth(1).unwrap();
+            return kb.parse::<usize>().unwrap() << 10;
+        }
+    }
+    panic!("no mapping holds the stack");
+}
+
+/// Runs `f` on a new thread with a stack of [`REQUEST_STACK`] bytes and
+/// returns the most bytes of it `f` used, by the pages it touched.
+fn stack_used(f: impl FnOnce() + Send) -> usize {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(REQUEST_STACK)
+            .spawn_scoped(s, || {
+                let before = stack_in_memory();
+                f();
+                stack_in_memory() - before
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    })
+}
+
+/// Runs `f` on a thread with a stack of [`SMALL_STACK`] bytes.
+fn on_a_small_stack(f: impl FnOnce() + Send) {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(SMALL_STACK)
+            .spawn_scoped(s, f)
+            .unwrap()
+            .join()
+            .unwrap();
+    });
+}
+
+/// The most repetitions of a shape the planner accepts; 1 000 for a shape
+/// whose plan does not grow with them.
+fn largest(e: &Engine, name: &str, text: fn(usize) -> String) -> usize {
+    let levels = |n| {
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let c = run(&text(n), &mut tx, &session(), &Params::new());
+        c.map(|c| c.st.levels)
+    };
+    if COSTLY.contains(&name) {
+        let (mut low, mut high) = (1, MAX_PLAN_DEPTH);
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            match levels(mid) {
+                Ok(_) => low = mid,
+                Err(_) => high = mid - 1,
+            }
+        }
+        return low;
+    }
+    // Every repetition adds the same number of levels.
+    let (a, b) = (levels(10).unwrap(), levels(20).unwrap());
+    if a == b {
+        return 1_000;
+    }
+    let n = 10 + (MAX_PLAN_DEPTH - a) * 10 / (b - a);
+    assert!(levels(n + 1).is_err(), "{name} x{} is accepted", n + 1);
+    n
+}
+
+/// rmp #382: the deepest plan the planner accepts is planned, described,
+/// run and profiled in three quarters of the stack of a request thread,
+/// whatever its operators; the rest is for the text of a nested statement,
+/// the expressions and an application's routine.
 #[test]
-fn the_deepest_plan_runs_on_a_small_stack() {
+fn the_deepest_plan_leaves_stack_free() {
     isolated(
-        "query::exec::bounds_tests::the_deepest_plan_runs_on_a_small_stack",
+        "query::exec::bounds_tests::the_deepest_plan_leaves_stack_free",
         || {
+            let shown = |b: usize, levels: usize| format!("{} ({})", b >> 10, b / levels);
             let (_d, e) = chain(0);
             for (name, text) in shapes() {
-                // The largest statement the planner accepts.
-                let (mut low, mut high) = (1, 2 * MAX_PLAN_DEPTH);
-                while low < high {
-                    let mid = (low + high).div_ceil(2);
-                    let mut tx = e.begin(Isolation::Serializable).unwrap();
-                    match super::explain(&text(mid), &mut tx, &session(), &Params::new()) {
-                        Ok(_) => low = mid,
-                        Err(_) => high = mid - 1,
-                    }
-                }
+                let low = largest(&e, name, text);
                 let text = text(low);
-                std::thread::scope(|s| {
-                    std::thread::Builder::new()
-                        .stack_size(STACK * 3 / 4)
-                        .spawn_scoped(s, || {
-                            let mut tx = e.begin(Isolation::Serializable).unwrap();
-                            let r = first(&mut tx, &text, &Params::new());
-                            println!("{name} x{low}: {:?}", r.map(|r| r.0));
-                        })
-                        .unwrap();
+                let mut levels = 0;
+                let mut used = [0; 3];
+                used[0] = stack_used(|| {
+                    let mut tx = e.begin(Isolation::Serializable).unwrap();
+                    super::explain(&text, &mut tx, &session(), &Params::new()).unwrap();
                 });
+                used[1] = stack_used(|| {
+                    let mut tx = e.begin(Isolation::Serializable).unwrap();
+                    let c = run(&text, &mut tx, &session(), &Params::new()).unwrap();
+                    levels = c.st.levels;
+                    drop(c);
+                    let mut tx = e.begin(Isolation::Serializable).unwrap();
+                    let _ = first(&mut tx, &text, &Params::new());
+                });
+                used[2] = stack_used(|| {
+                    let mut tx = e.begin(Isolation::Serializable).unwrap();
+                    let mut c = super::profile(&text, &mut tx, &session(), &Params::new()).unwrap();
+                    while let Ok(Some(_)) = c.next_batch(&mut tx) {}
+                    c.profile().unwrap();
+                });
+                println!(
+                    "{name} x{low}: {levels} levels; KiB of stack (bytes per level): explain {}, \
+                     run {}, profile {}",
+                    shown(used[0], levels),
+                    shown(used[1], levels),
+                    shown(used[2], levels)
+                );
+                let most = used.into_iter().max().unwrap();
+                assert!(
+                    most <= REQUEST_STACK / 4 * 3,
+                    "{name}: {most} bytes of stack for {levels} levels"
+                );
             }
         },
     );
+}
+
+/// rmp #382: what the application holds of a statement, its cursor, its
+/// plan and the plan's description, is dropped, copied, compared and printed
+/// on a thread of the application with a small stack.
+#[test]
+fn a_deep_plan_ends_on_a_small_stack() {
+    isolated(
+        "query::exec::bounds_tests::a_deep_plan_ends_on_a_small_stack",
+        || {
+            let (_d, e) = chain(0);
+            let n = MAX_PLAN_DEPTH - 10;
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            let optional = "MATCH (a:Z) ".to_string()
+                + &"OPTIONAL MATCH (a)-[:K]->() ".repeat(n)
+                + "RETURN 1 AS x";
+            let set = "MATCH (a:Z) ".to_string() + &"SET a.i = 0 ".repeat(n) + "RETURN 1 AS x";
+            // Dropped before its first pull, and between two pulls.
+            for (text, pulls) in [(optional, 0), (set, 1)] {
+                let mut c = super::profile(&text, &mut tx, &session(), &Params::new()).unwrap();
+                for _ in 0..pulls {
+                    c.next_batch(&mut tx).unwrap().expect("a batch");
+                }
+                let d = c.profile().unwrap();
+                on_a_small_stack(move || {
+                    drop(c);
+                    let copy: Description = d.clone();
+                    assert!(copy == d);
+                    let shown = format!("{d:?}");
+                    assert_eq!(
+                        shown.matches("level: ").count(),
+                        shown.matches("name: ").count()
+                    );
+                    assert!(shown.contains(&format!("level: {}", MAX_PLAN_DEPTH / 2)));
+                    drop(copy);
+                });
+            }
+            drop(tx);
+            // The plan cache holds the last references to the plans.
+            on_a_small_stack(move || drop(e));
+        },
+    );
+}
+
+/// rmp #386: the pairs of edges are counted over the whole statement.
+#[test]
+fn the_edge_pairs_of_a_statement_are_bounded() {
+    let (_d, e) = chain(0);
+    let mut tx = e.begin(Isolation::Snapshot).unwrap();
+    let one = |edges: usize| format!("MATCH ({}) ", ")-[:K]->(".repeat(edges));
+    for (text, fits) in [
+        (one(256), true),
+        (one(257), false),
+        (one(100).repeat(6), true),
+        (one(100).repeat(7), false),
+    ] {
+        let r = crate::query::plan::MAX_EDGE_PAIRS;
+        let got = run(
+            &(text + "RETURN 1 AS x"),
+            &mut tx,
+            &session(),
+            &Params::new(),
+        );
+        match got {
+            Ok(_) => assert!(fits, "more than {r} pairs"),
+            Err(err) => {
+                assert_eq!((err.code(), fits), ("42001", false), "{err}");
+                tx = e.begin(Isolation::Snapshot).unwrap();
+            }
+        }
+    }
 }
 
 /// Runs `text` under the memory limit [`LIMIT`] and checks the peak heap

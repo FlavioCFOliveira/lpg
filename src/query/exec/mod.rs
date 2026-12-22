@@ -263,7 +263,10 @@ pub(crate) struct State {
     /// ones (rmp #221): at most one per subquery level.
     pub(crate) spare_args: Vec<Vec<Value>>,
     /// The `EXISTS` and value query subplans, taken out while one runs.
-    pub(crate) subs: Vec<Option<Box<dyn Operator>>>,
+    pub(crate) subs: Vec<Option<Tree>>,
+    /// The plan levels on the stack: those of the statement's plan and, in a
+    /// statement that a routine runs, of the statements that called it.
+    pub(crate) levels: usize,
     /// Per subplan: whether a value query runs once per execution
     /// ([`crate::query::plan::Plan::once`], rmp #227).
     pub(crate) once: Vec<bool>,
@@ -544,10 +547,47 @@ pub(crate) trait Operator: Send {
     /// Starts again from the beginning, with the current argument row.
     fn reset(&mut self);
 
+    /// Moves its inputs to `out` ([`take`]); the operator is then only
+    /// dropped ([`Tree`]).
+    fn take_inputs(&mut self, out: &mut Vec<Box<dyn Operator>>);
+
     /// The most bytes the operator has reserved at once (blocking
     /// operators; PROFILE).
     fn held(&self) -> u64 {
         0
+    }
+}
+
+/// What [`take`] leaves in the place of an input.
+struct Taken;
+
+impl Operator for Taken {
+    fn next_batch(&mut self, _: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
+        Ok(None)
+    }
+
+    fn reset(&mut self) {}
+
+    fn take_inputs(&mut self, _: &mut Vec<Box<dyn Operator>>) {}
+}
+
+/// Takes the operator out of `input` ([`Operator::take_inputs`]).
+pub(crate) fn take(input: &mut Box<dyn Operator>) -> Box<dyn Operator> {
+    // `Taken` has no size: its box allocates nothing.
+    std::mem::replace(input, Box::new(Taken))
+}
+
+/// An operator tree, dropped without recursion: a result stream may be
+/// dropped before its end on any thread of the application, whose stack may
+/// be too small for a frame per level.
+pub(crate) struct Tree(pub(crate) Box<dyn Operator>);
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        let mut rest = vec![take(&mut self.0)];
+        while let Some(mut op) = rest.pop() {
+            op.take_inputs(&mut rest);
+        }
     }
 }
 
@@ -954,9 +994,9 @@ impl Env for Cx<'_> {
             .take()
             .ok_or_else(|| super::expr::internal("a subquery that runs inside itself"))?;
         let at = self.push_arg(row);
-        op.reset();
+        op.0.reset();
         let r = loop {
-            match self.pull(&mut *op) {
+            match self.pull(&mut *op.0) {
                 Ok(Some(b)) if !b.is_empty() => break Ok(true),
                 Ok(Some(_)) => {}
                 Ok(None) => break Ok(false),
@@ -990,10 +1030,10 @@ impl Env for Cx<'_> {
             .take()
             .ok_or_else(|| super::expr::internal("a subquery that runs inside itself"))?;
         let at = self.push_arg(row);
-        op.reset();
+        op.0.reset();
         let mut value: Option<Value> = None;
         let r = loop {
-            match self.pull(&mut *op) {
+            match self.pull(&mut *op.0) {
                 Ok(Some(b)) => {
                     if b.len() > 1 || (value.is_some() && !b.is_empty()) {
                         break Err(Error::new(
@@ -1151,7 +1191,7 @@ pub(crate) struct Control {
 
 /// A running statement: owned and `Send` (module documentation).
 pub(crate) struct Cursor {
-    root: Box<dyn Operator>,
+    root: Tree,
     st: State,
     plan: std::sync::Arc<Plan>,
     graph_ids: Vec<u64>,
@@ -1269,7 +1309,7 @@ impl Cursor {
             tx,
             st: &mut self.st,
         };
-        match cx.pull(&mut *self.root) {
+        match cx.pull(&mut *self.root.0) {
             Ok(Some(b)) => {
                 let mut out = Batch::new(self.columns.len());
                 out.inherit(&b);
@@ -1648,18 +1688,19 @@ fn start_prepared(
     }
     let mut profiler = profiling.then(profile::Profiler::default);
     let asserting = asserting_ops(tx);
-    let root = ops::build(&p.plan.root, &mut profiler, asserting);
+    let root = Tree(ops::build(&p.plan.root, &mut profiler, asserting));
     let subs = p
         .plan
         .subs
         .iter()
-        .map(|s| Some(ops::build(s, &mut profiler, asserting)))
+        .map(|s| Some(Tree(ops::build(s, &mut profiler, asserting))))
         .collect();
     let cap = tx.engine().core().accountant.cap();
     let memory = tx.memory_limit.map_or(cap, |l| l.min(cap));
     let st = State {
         ledger: Ledger::sized(memory, p.plan.operators(), p.plan.width),
         width: p.plan.width,
+        levels: p.plan.levels,
         params: p.params,
         graphs,
         graph_types,
@@ -1743,6 +1784,13 @@ pub(crate) fn explain(
     }
 }
 
+/// The levels a nested statement counts besides those of its plan, for the
+/// stack its text, the routine that runs it and the expression that calls
+/// the routine take: with them, a routine that calls itself through GQL is
+/// refused at about 30 statements, as SQL Server refuses more than 32
+/// ("Nested stored procedures", `@@NESTLEVEL`).
+const NESTED_LEVELS: usize = 128;
+
 /// Runs `text`, a statement of a procedure's context, in the transaction
 /// `tx` of the calling statement whose state is `outer`, and returns its
 /// rows (TS-24). With `read_only`, a statement that would modify data
@@ -1752,8 +1800,10 @@ pub(crate) fn explain(
 ///
 /// # Errors
 ///
-/// 42N02; 25G01 and 2D000 for a transaction command, 42000 for a session
-/// command; the statement's errors.
+/// 42001 when the plan, with those of the statements that called it, has
+/// more than [`plan::MAX_PLAN_DEPTH`] levels; 42N02; 25G01 and 2D000 for a
+/// transaction command, 42000 for a session command; the statement's
+/// errors.
 pub(crate) fn run_nested(
     text: &str,
     tx: &mut Transaction,
@@ -1764,6 +1814,17 @@ pub(crate) fn run_nested(
     let session = &outer.session;
     check_params(params)?;
     let p = prepare(text, tx, session, params)?;
+    let levels = outer.levels + NESTED_LEVELS + p.plan.levels;
+    if levels > plan::MAX_PLAN_DEPTH {
+        return Err(Error::new(
+            codes::C42001,
+            format!(
+                "invalid syntax: statements that run inside each other are too complex (their \
+                 plans have more than {} levels together): call fewer routines inside routines",
+                plan::MAX_PLAN_DEPTH
+            ),
+        ));
+    }
     if p.control.start {
         return Err(Error::new(
             codes::C25G01,
@@ -1796,6 +1857,7 @@ pub(crate) fn run_nested(
     if let Some(ch) = &outer.check {
         c.set_check(ch.clone());
     }
+    c.st.levels = levels;
     let mut out = Vec::new();
     while let Some(b) = c.next_batch(tx)? {
         out.extend(b.rows().map(<[Value]>::to_vec));

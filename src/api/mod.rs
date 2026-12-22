@@ -94,6 +94,8 @@ static THREADS: LazyLock<std::io::Result<Runtime>> = LazyLock::new(|| {
         .thread_name("lpg-request")
         // One thread for each request at work; tokio counts them itself.
         .max_blocking_threads(usize::MAX)
+        // The deepest plan runs on it (TS-20 Plan depth, rmp #382).
+        .thread_stack_size(crate::query::plan::REQUEST_STACK)
         .build()
 });
 
