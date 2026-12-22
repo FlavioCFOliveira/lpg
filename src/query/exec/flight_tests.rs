@@ -7,14 +7,17 @@
 use super::bounds_tests::{bounded, chain, isolated};
 use super::tests::support::{error, rows, rows_in, session};
 use super::{Check, Params, run};
+use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
+use crate::index::{Entity, SchemaKind};
 use crate::proc::{Body, Procs, ReadContext, ReadProcedure, Routine, Rows, Signature};
 use crate::storage::engine::Engine;
 use crate::sync::Arc;
 use crate::sync::atomic::{AtomicUsize, Ordering};
 use crate::tx::Isolation;
 use crate::types::Value;
+use crate::types::spatial::{Point, Srid};
 
 /// `$p`, the integers from 0 to `n - 1`, and `$s`, a string of `bytes`.
 fn params(n: i64, bytes: usize) -> Params {
@@ -460,6 +463,123 @@ fn what_a_routine_reserves_is_charged_until_its_rows_end() {
     };
     assert_eq!(err.code(), "22N11", "{err}");
     assert!(tx.memory_held() < RESERVED, "after the error");
+}
+
+/// rmp #415, #417: a point search charges the matches it keeps, with the
+/// point index and without. 60 000 matches, 16 bytes each, are returned
+/// under a limit that holds them and refused with 51N73 under one that does
+/// not; the heap stays within the limit and the allowance of a statement
+/// (TS-08). They were kept as rows, some 90 bytes each, and not charged. A
+/// search that finds nothing checks the status as it reads.
+#[test]
+fn a_point_search_charges_its_matches_and_can_be_stopped() {
+    const MATCHES: i64 = 60_000;
+    const HOLDS: u64 = 4 << 20;
+    const REFUSES: u64 = 512 << 10;
+    const ALLOWANCE: u64 = 8 << 20;
+    let (_d, e) = chain(0);
+    e.core().asserting_ops.store(false, Ordering::Relaxed);
+    let at =
+        |x: f64, y: f64| Value::Point(Box::new(Point::new(Srid::Cartesian2D, &[x, y]).unwrap()));
+    for part in 0..6 {
+        let points: Vec<Value> = (0..MATCHES / 6)
+            .map(|i| at((i % 100) as f64, (i / 100 + 100 * part) as f64))
+            .collect();
+        let p = Params::from([("ps".to_string(), Value::List(points.into()))]);
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        rows_in(&mut tx, "FOR p IN $ps INSERT (:P {loc: p})", &p).unwrap();
+        tx.commit().unwrap();
+    }
+    let around = |x: f64, r: f64| {
+        Params::from([
+            ("c".to_string(), at(x, 0.0)),
+            ("r".to_string(), Value::Float(r)),
+        ])
+    };
+    let text = "CALL point.nodesWithinDistance('P', 'loc', $c, $r)";
+
+    // Nothing within reach: the status is checked while the nodes are read.
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let mut c = run(text, &mut tx, &session(), &around(1e6, 1.0)).unwrap();
+    let calls = AtomicUsize::new(0);
+    let check: Check = Arc::new(move |_| {
+        if calls.fetch_add(1, Ordering::Relaxed) < 5 {
+            Ok(())
+        } else {
+            Err(Error::new(codes::C25N14, "cancelled by the test"))
+        }
+    });
+    c.set_check(check);
+    let err = c
+        .next_batch(&mut tx)
+        .expect_err("the search was not stopped");
+    assert_eq!(err.code(), "25N14", "{err}");
+    drop(c);
+    drop(tx);
+
+    let mut found = Vec::new();
+    for indexed in [false, true] {
+        if indexed {
+            let label = e.token(TokenKind::Label, "P").unwrap();
+            let loc = e.token(TokenKind::PropertyKey, "loc").unwrap();
+            let ix = e
+                .create_index(
+                    DEFAULT_GRAPH_ID,
+                    SchemaKind::Point,
+                    Entity::Node,
+                    label,
+                    &[loc],
+                )
+                .unwrap();
+            e.wait_index(ix).unwrap();
+        }
+        for limit in [HOLDS, REFUSES] {
+            // Records no reads, whose charge is not the matches'.
+            let mut tx = e.begin(Isolation::Snapshot).unwrap();
+            tx.memory_limit = Some(limit);
+            let params = around(0.0, 1e9);
+            // Its room is not the search's.
+            let mut ids = Vec::with_capacity(MATCHES as usize);
+            let mut end = Ok(());
+            let mut charged = 0;
+            let heap = allocation_counter::measure(|| {
+                let mut c = run(text, &mut tx, &session(), &params).unwrap();
+                end = loop {
+                    match c.next_batch(&mut tx) {
+                        Ok(Some(b)) => ids.extend(b.rows().map(|r| match (&r[0], &r[1]) {
+                            (Value::Node(id), Value::Float(d)) => (*id, d.to_bits()),
+                            r => panic!("not a match: {r:?}"),
+                        })),
+                        Ok(None) => break Ok(()),
+                        Err(err) => break Err(err),
+                    }
+                };
+                charged = c.peak_memory();
+            });
+            let what = format!("indexed: {indexed}, limit {limit} B");
+            println!("{what}: {end:?}, peak heap {} B", heap.bytes_max);
+            assert!(
+                heap.bytes_max <= limit + ALLOWANCE,
+                "{what}: peak heap {} B",
+                heap.bytes_max
+            );
+            if limit == HOLDS {
+                assert!(end.is_ok(), "{what}: {end:?}");
+                assert_eq!(ids.len(), MATCHES as usize, "{what}");
+                assert!(
+                    charged >= 16 * MATCHES as u64,
+                    "{what}: {charged} B charged"
+                );
+                ids.sort_unstable();
+                found.push(ids);
+            } else {
+                let err = end.expect_err("the matches were not charged");
+                assert_eq!(err.code(), "51N73", "{what}: {err}");
+                assert!(ids.is_empty(), "{what}");
+            }
+        }
+    }
+    assert!(found[0] == found[1], "the index changes the matches");
 }
 
 /// rmp #382: the operand of `NULLIF` and of a simple `CASE` is bound once.
