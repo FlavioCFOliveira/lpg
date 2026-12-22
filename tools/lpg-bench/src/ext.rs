@@ -203,6 +203,8 @@ impl RunExt {
     /// target of the last `Restore`).
     #[must_use]
     pub fn location(&self) -> Option<PathBuf> {
+        // rmp #328: the framework's bookkeeping, called from a task's logic.
+        let _fw = crate::probes::alloc::framework();
         lock(&self.location).clone()
     }
 
@@ -224,17 +226,23 @@ impl RunExt {
 
     /// Records an open's cap.
     pub fn push_cap(&self, c: CapRecord) {
+        // rmp #328: the framework's bookkeeping, called from a task's logic.
+        let _fw = crate::probes::alloc::framework();
         lock(&self.caps).push(c);
     }
 
     /// Every open's cap, in order.
     #[must_use]
     pub fn caps(&self) -> Vec<CapRecord> {
+        // rmp #328: the framework's bookkeeping, called from a task's logic.
+        let _fw = crate::probes::alloc::framework();
         lock(&self.caps).clone()
     }
 
     /// Records a completed load of `elements` nodes and edges in `round`.
     pub fn push_size(&self, round: usize, elements: u64) {
+        // rmp #328: the framework's bookkeeping, called from a task's logic.
+        let _fw = crate::probes::alloc::framework();
         lock(&self.sizes).push((round, elements));
     }
 
@@ -255,6 +263,8 @@ impl RunExt {
     /// `round` (the first run of each name and round): the end-of-run
     /// properties can differ, since `SetProp` changes them later.
     pub fn note_settings(&self, name: &str, round: usize, cfg: &crate::config::Config) {
+        // rmp #328: the framework's bookkeeping, called from a task's logic.
+        let _fw = crate::probes::alloc::framework();
         let mut m = lock(&self.settings);
         if m.contains_key(&(name.to_owned(), round)) {
             return;
@@ -271,6 +281,8 @@ impl RunExt {
     /// The settings [`RunExt::note_settings`] noted for `name` in `round`.
     #[must_use]
     pub fn settings_of(&self, name: &str, round: usize) -> Option<RoundSettings> {
+        // rmp #328: the framework's bookkeeping, called from a task's logic.
+        let _fw = crate::probes::alloc::framework();
         lock(&self.settings).get(&(name.to_owned(), round)).cloned()
     }
 
@@ -281,6 +293,8 @@ impl RunExt {
 
     /// Records whether the latest load of `source` completed.
     pub fn record_load(&self, source: &str, completed: bool) {
+        // rmp #328: the framework's bookkeeping, called from a task's logic.
+        let _fw = crate::probes::alloc::framework();
         lock(&self.loads).insert(source.to_owned(), completed);
     }
 
@@ -347,6 +361,8 @@ impl RunExt {
 
     /// Counts one read of task `task` as `how` (rmp #213).
     pub fn count_read(&self, task: &str, how: ReadCheck) {
+        // rmp #328: the framework's bookkeeping, called from a task's logic.
+        let _fw = crate::probes::alloc::framework();
         let mut m = lock(&self.read_checks);
         let c = m.entry(task.to_owned()).or_default();
         match how {
@@ -359,6 +375,8 @@ impl RunExt {
     /// Per read task, how its reads were checked so far.
     #[must_use]
     pub fn read_checks(&self) -> BTreeMap<String, ReadChecks> {
+        // rmp #328: the framework's bookkeeping, called from a task's logic.
+        let _fw = crate::probes::alloc::framework();
         lock(&self.read_checks).clone()
     }
 }

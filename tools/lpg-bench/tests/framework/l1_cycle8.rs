@@ -72,15 +72,20 @@ fn the_innermost_owner_frame_decides_a_heap_allocation() {
     }
     // The same rule over a heaptrack recording: run 0's window holds the
     // set-up allocation (0x10), the logic's (0x20), the executor's own
-    // (0x40) and lpg's under an inlined do_logic (0x80).
+    // (0x40) and lpg's under an inlined do_logic (0x80), each made through
+    // Rust's global allocator (rmp #328: a stack without it is totalled
+    // apart).
     let base = 123_456_789u64;
     let text = format!(
         "v 10100 2\ns 9 lpg-bench\ns 1 {NEXT}\ns 1 {SETUP}\ns 1 lpg_bench::exec::setup\n\
          s 1 lpg_bench::exec::run_inner\ns 1 lpg_bench::exec::logic\ns 1 {LOGIC}\ns 1 {RUN}\n\
+         s 1 __rust_alloc\n\
          i 1000 1 2\ni 2000 1 3\ni 3000 1 4\ni 4000 1 5\ni 5000 1 6\ni 6000 1 7\ni 7000 1 8\n\
+         i 8000 1 9\n\
          t 5 0\nt 4 1\nt 3 2\nt 2 3\nt 1 4\n\
          t 4 1\nt 5 6\nt 6 7\nt 1 8\nt 7 7\n\
-         a {:x} 1\na 10 5\na 20 9\na 40 7\na 80 a\na {:x} 1\n\
+         t 8 5\nt 8 9\nt 8 7\nt 8 a\n\
+         a {:x} 1\na 10 b\na 20 c\na 40 d\na 80 e\na {:x} 1\n\
          + 0\n+ 1\n+ 2\n+ 3\n+ 4\n+ 5\n",
         base,
         base + 1

@@ -22,7 +22,15 @@
 //! module and frames, `t` trace nodes, `a` allocation infos, `+` and `-`
 //! events; all numbers hexadecimal, strings and instruction pointers and
 //! traces from 1), decompressed by `zstd` or `gzip`. A site is the
-//! innermost frame outside the allocator.
+//! innermost frame outside the allocator. An `i` record names the
+//! innermost function first, then the functions it is inlined into, the
+//! last being the symbol of the instruction pointer
+//! (`heaptrack_interpret.cpp` `resolveAddress` @ `v1.5.0`, LGPL-2.1, read
+//! only). An allocation whose stack does not pass through Rust's global
+//! allocator (libc's own, such as `opendir`'s and a thread's start-up,
+//! and std's direct `System` allocations) is one the counting allocator
+//! cannot see: it is totalled apart per task, in no site and in no other
+//! total (rmp #328).
 //!
 //! **Off-CPU stacks** need `perf sched` or `perf trace` tracepoints, which
 //! need root unless `kernel.perf_event_paranoid` is -1 and tracefs is
@@ -549,6 +557,12 @@ pub struct HeapTally {
     /// and in no site ([`framework_frame`]; rmp #309): allocations and
     /// bytes.
     pub framework: (u64, u64),
+    /// Allocations in the task's windows whose stack does not pass
+    /// through Rust's global allocator ([`global_allocator_frame`];
+    /// rmp #328): libc's own and std's direct `System` allocations, which
+    /// the counting allocator cannot see. Totalled apart, in no site and
+    /// in neither `allocations` nor `framework`: allocations and bytes.
+    pub outside: (u64, u64),
 }
 
 /// The framework's modules (rmp #309): the executor, the probes, the hooks
@@ -562,6 +576,28 @@ const FRAMEWORK_MODULES: [&str; 6] = [
     "lpg_bench::stats",
     "lpg_bench::spool",
     "lpg_bench::results",
+];
+
+/// The framework's storage wrappers (rmp #328): lpg calls their
+/// `Storage` and `StorageFile` methods from its measured code, and they
+/// forward each call to the storage they wrap. Such a method's frame is
+/// passed over ([`Kind::Forward`]): what the wrapped storage (lpg's
+/// `FsStorage`) allocates below it is lpg's, and the wrapper's own
+/// allocations are made in an inherent method or a framework module,
+/// which the counting allocator counts as the framework's.
+const STORAGE_WRAPPERS: [&str; 4] = [
+    "lpg_bench::probes::storage::CountingStorage",
+    "lpg_bench::probes::storage::CountingFile",
+    "lpg_bench::digest::SinkStorage",
+    "lpg_bench::digest::SinkFile",
+];
+
+/// Functions outside the framework's modules that a task's logic calls and
+/// that allocate in the framework's counting scope (rmp #328): the
+/// construction of the storage wrappers. Their frames are the framework's.
+const FRAMEWORK_FUNCTIONS: [&str; 2] = [
+    "lpg_bench::run::PerfRunData::storage",
+    "lpg_bench::digest::SinkStorage::wrap",
 ];
 
 /// What a frame says of the allocation below it (rmp #309, #322).
@@ -579,6 +615,9 @@ enum Kind {
     /// A frame of neither crate that names lpg_bench (a generic
     /// instantiation over one of its types).
     Bench,
+    /// A storage wrapper's forwarding method ([`STORAGE_WRAPPERS`];
+    /// rmp #328): it decides nothing and is not lpg_bench code.
+    Forward,
 }
 
 /// The [`Kind`] of a demangled function, or `None` for a frame of neither
@@ -586,6 +625,12 @@ enum Kind {
 fn kind(f: &str) -> Option<Kind> {
     if f.contains(" as lpg_bench::task::PerfTask>::do_logic") {
         return Some(Kind::DoLogic);
+    }
+    if forward_frame(f) {
+        return Some(Kind::Forward);
+    }
+    if framework_function(f) {
+        return Some(Kind::Framework);
     }
     if f.starts_with("lpg_bench::exec::logic") || f.starts_with("lpg_bench::exec::limited_logic") {
         return Some(Kind::ExecLogic);
@@ -611,6 +656,12 @@ fn kind(f: &str) -> Option<Kind> {
 /// * No such frame: the framework's when the stack runs lpg_bench code
 ///   (a thread the framework started), else measured (lpg's own threads,
 ///   a thread's start-up).
+/// * A storage wrapper's forwarding method is passed over (rmp #328): lpg
+///   calls it from its measured code, so lpg's storage below it is lpg's,
+///   and the wrapper's own allocations are in a framework frame
+///   ([`STORAGE_WRAPPERS`], [`FRAMEWORK_FUNCTIONS`]). Before, its frame
+///   made lpg's `FsStorage` allocations below it the framework's (rmp #328
+///   FINDING: 348 of `CreateDatabase`'s over 12 runs).
 ///
 /// Before #322 a logic frame anywhere on the stack marked an allocation
 /// measured, and a parent sequence's `exec::logic` sits on the stack of
@@ -642,6 +693,7 @@ impl Walk {
                 self.bench |= bench;
             }
             Kind::Bench => self.bench = true,
+            Kind::Forward => {}
         }
     }
 
@@ -702,6 +754,49 @@ pub fn framework_frame(f: &str) -> Option<bool> {
     None
 }
 
+/// Whether a demangled function is a storage wrapper's implementation of
+/// lpg's `Storage` or `StorageFile` ([`STORAGE_WRAPPERS`]; rmp #328).
+fn forward_frame(f: &str) -> bool {
+    let Some((ty, tr)) = f.strip_prefix('<').and_then(|r| r.split_once(" as ")) else {
+        return false;
+    };
+    STORAGE_WRAPPERS.contains(&ty)
+        && (tr.starts_with("lpg::storage::Storage>::")
+            || tr.starts_with("lpg::storage::StorageFile>::"))
+}
+
+/// Whether a demangled function is one of [`FRAMEWORK_FUNCTIONS`], as a
+/// path (`a::T::f`) or an inherent method (`<a::T>::f`), generic
+/// arguments and closures included (rmp #328).
+fn framework_function(f: &str) -> bool {
+    let plain;
+    let f = match f.strip_prefix('<') {
+        Some(r) if !r.contains(" as ") => {
+            plain = r.replacen(">::", "::", 1);
+            plain.as_str()
+        }
+        _ => f,
+    };
+    FRAMEWORK_FUNCTIONS.iter().any(|p| {
+        f.strip_prefix(p)
+            .is_some_and(|r| r.is_empty() || r.starts_with("::"))
+    })
+}
+
+/// Whether a demangled function is Rust's global allocator path: the
+/// allocator shims (`__rust_alloc`, `__rust_alloc_zeroed`,
+/// `__rust_realloc`, legacy or v0-mangled under `__rustc::`) or the
+/// installed allocator's `GlobalAlloc` methods (`mod_alloc::ModAlloc`).
+/// An allocation without such a frame is not counted by the counting
+/// allocator (rmp #328).
+#[must_use]
+pub fn global_allocator_frame(f: &str) -> bool {
+    let shim = f.strip_prefix("__rustc::").unwrap_or(f);
+    shim.starts_with("__rust_alloc")
+        || shim.starts_with("__rust_realloc")
+        || f.starts_with("<mod_alloc::ModAlloc as core::alloc::global::GlobalAlloc>::")
+}
+
 /// Whether a function is part of the allocator path, not a site.
 fn allocator_frame(f: &str) -> bool {
     const P: [&str; 19] = [
@@ -750,12 +845,14 @@ pub fn attribute_heap(
     attribute_heap_read(text.as_bytes(), names, marker_base)
 }
 
-/// A task's allocations, bytes, per site id (allocations, bytes), and the
-/// framework's (allocations, bytes).
+/// A task's allocations, bytes, per site id (allocations, bytes), the
+/// framework's (allocations, bytes), and those outside Rust's global
+/// allocator (allocations, bytes).
 type SiteTally = (
     u64,
     u64,
     std::collections::HashMap<u32, (u64, u64)>,
+    (u64, u64),
     (u64, u64),
 );
 
@@ -795,6 +892,9 @@ pub fn attribute_heap_read(
     // ip index → its frames' kinds, innermost first, inlined frames
     // included, up to the first that decides ([`Walk`]).
     let mut ip_fw: Vec<Vec<Kind>> = vec![Vec::new()];
+    // ip index → whether one of its frames is Rust's global allocator's
+    // (rmp #328).
+    let mut ip_global: Vec<bool> = vec![false];
     // trace index → (ip index, parent).
     let mut traces: Vec<(usize, usize)> = vec![(0, 0)];
     // info index → (size, trace).
@@ -804,6 +904,9 @@ pub fn attribute_heap_read(
     // trace index → whether the allocation is the framework's: its
     // innermost frame of lpg or lpg_bench is in a framework module.
     let mut fw_of: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
+    // trace index → whether the allocation passed through Rust's global
+    // allocator (rmp #328).
+    let mut global_of: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
     let mut tallies: BTreeMap<&str, SiteTally> = BTreeMap::new();
     let base = marker_base as u64;
     let max_run = names.keys().max().copied().unwrap_or(0);
@@ -833,23 +936,32 @@ pub fn attribute_heap_read(
                 strings.push(it.next().unwrap_or("").to_owned());
             }
             "i" => {
-                // Every frame of the instruction pointer, inlined ones
-                // after the function they were inlined into: the last is
-                // the innermost.
+                // Every frame of the instruction pointer, innermost first:
+                // the function of the address, then each function it is
+                // inlined into (heaptrack `resolveAddress`; rmp #328: read
+                // last-innermost before).
                 let mut kinds = Vec::new();
+                let mut decided = false;
+                let mut global = false;
                 let frames: Vec<u64> = line.split(' ').skip(3).step_by(3).filter_map(hex).collect();
-                for &fi in frames.iter().rev() {
-                    if let Some(k) = strings
+                for &fi in &frames {
+                    let Some(f) = strings
                         .get(usize::try_from(fi).unwrap_or(0))
-                        .and_then(|s| kind(&format!("{:#}", rustc_demangle::demangle(s))))
-                    {
+                        .map(|s| format!("{:#}", rustc_demangle::demangle(s)))
+                    else {
+                        continue;
+                    };
+                    global |= global_allocator_frame(&f);
+                    if decided {
+                        continue;
+                    }
+                    if let Some(k) = kind(&f) {
                         kinds.push(k);
-                        if matches!(k, Kind::DoLogic | Kind::ExecLogic | Kind::Framework) {
-                            break;
-                        }
+                        decided = matches!(k, Kind::DoLogic | Kind::ExecLogic | Kind::Framework);
                     }
                 }
                 ip_fw.push(kinds);
+                ip_global.push(global);
                 let mut toks = line.split(' ');
                 let (_, ip, module, function) =
                     (toks.next(), toks.next(), toks.next(), toks.next());
@@ -914,6 +1026,19 @@ pub fn attribute_heap_read(
                 if open.is_empty() {
                     continue;
                 }
+                let global = *global_of.entry(trace).or_insert_with(|| {
+                    let mut t = trace;
+                    let mut guard = 0;
+                    while t != 0 && guard < 4096 {
+                        let (ip, parent) = traces.get(t).copied().unwrap_or((0, 0));
+                        if ip_global.get(ip).copied().unwrap_or(false) {
+                            return true;
+                        }
+                        t = parent;
+                        guard += 1;
+                    }
+                    false
+                });
                 let framework = aside > 0
                     || *fw_of.entry(trace).or_insert_with(|| {
                         let mut walk = Walk::default();
@@ -952,6 +1077,11 @@ pub fn attribute_heap_read(
                     }
                     seen.push(name);
                     let h = tallies.entry(name).or_default();
+                    if !global {
+                        h.4.0 += 1;
+                        h.4.1 += size;
+                        continue;
+                    }
                     if framework {
                         h.3.0 += 1;
                         h.3.1 += size;
@@ -969,7 +1099,7 @@ pub fn attribute_heap_read(
     }
     Ok(tallies
         .into_iter()
-        .map(|(task, (allocations, bytes, sites, framework))| {
+        .map(|(task, (allocations, bytes, sites, framework, outside))| {
             (
                 task.to_owned(),
                 HeapTally {
@@ -980,6 +1110,7 @@ pub fn attribute_heap_read(
                         .map(|(s, v)| (name_of[s as usize].clone(), v))
                         .collect(),
                     framework,
+                    outside,
                 },
             )
         })
@@ -1097,7 +1228,7 @@ pub fn post_process(dir: &Path, heap: bool) -> Result<String, String> {
             .ok_or_else(|| format!("no heaptrack recording in {}", dir.display()))?;
         let tallies = attribute_recording(&rec, &names)?;
         out.push_str(&format!(
-            "\n------------> Allocation sites per task (heaptrack, top {TOP_N} by bytes and by count; the markers at the allocation windows' edges are in no window and no counter; the innermost frame, inlined frames included, that is a task's do_logic (measured) or of the framework's modules ({}: set-up, tear-down, the executor's sections; the framework's) decides an allocation's owner, and a stack with neither is the framework's when it runs lpg_bench code; the framework's are totalled apart and in no site; lpg's threads' allocations while a framework section runs are counted as the task's here, aside by the counting allocator, rmp #309, #322)\n",
+            "\n------------> Allocation sites per task (heaptrack, top {TOP_N} by bytes and by count; the markers at the allocation windows' edges are in no window and no counter; the innermost frame, inlined frames included, that is a task's do_logic (measured) or of the framework's modules ({}: set-up, tear-down, the executor's sections; the framework's) decides an allocation's owner, and a stack with neither is the framework's when it runs lpg_bench code; the storage wrappers' forwarding methods decide nothing, so what lpg's storage allocates below them is lpg's; the framework's are totalled apart and in no site; lpg's threads' allocations while a framework section runs are counted as the task's here, aside by the counting allocator, rmp #309, #322, #328; allocations whose stack does not pass through Rust's global allocator (libc's own, as opendir's and a thread's start-up, and std's direct System allocations) are invisible to the counting allocator and totalled apart, in no site and no other total, rmp #328)\n",
             FRAMEWORK_MODULES.join(", ")
         ));
         let mut tj = Vec::new();
@@ -1112,8 +1243,8 @@ pub fn post_process(dir: &Path, heap: bool) -> Result<String, String> {
             );
             let _ = writeln!(
                 out,
-                "  {task}: {} allocations, {} B; framework's, apart: {} allocations, {} B",
-                h.allocations, h.bytes, h.framework.0, h.framework.1
+                "  {task}: {} allocations, {} B; framework's, apart: {} allocations, {} B; outside Rust's global allocator (libc's own), apart: {} allocations, {} B",
+                h.allocations, h.bytes, h.framework.0, h.framework.1, h.outside.0, h.outside.1
             );
             for (s, b) in &by_bytes {
                 let _ = writeln!(out, "    bytes {b:>14}  {s}");
@@ -1132,6 +1263,7 @@ pub fn post_process(dir: &Path, heap: bool) -> Result<String, String> {
             tj.push(
                 json!({ "task": task, "allocations": h.allocations, "bytes": h.bytes,
                 "framework_allocations": h.framework.0, "framework_bytes": h.framework.1,
+                "outside_allocations": h.outside.0, "outside_bytes": h.outside.1,
                 "by_bytes": by_bytes, "by_count": by_count }),
             );
         }

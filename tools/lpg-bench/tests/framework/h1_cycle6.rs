@@ -381,8 +381,8 @@ fn aside_sections_are_the_framework_s_in_the_site_totals() {
     // lpg's stack; the same stack allocates again after the section.
     let text = format!(
         "v 10100 2\ns 9 lpg-bench\ns 2f _ZN3lpg7storage4pool4Pool5fetch17h0123456789abcdefE\n\
-         i 1000 1 2\nt 1 0\n\
-         a {:x} 1\na {:x} 1\na {:x} 1\na 40 1\na {:x} 1\n\
+         s c __rust_alloc\ni 1000 1 2\ni 2000 1 3\nt 1 0\nt 2 1\n\
+         a {:x} 1\na {:x} 1\na {:x} 1\na 40 2\na {:x} 1\n\
          + 0\n+ 1\n+ 3\n+ 2\n+ 3\n+ 4\n",
         base,
         base - 2,
@@ -414,20 +414,21 @@ fn heap_sites_total_the_framework_apart() {
         assert_eq!(framework_frame(f), want, "{f}");
     }
     let base = 123_456_789u64;
-    // Four allocations in the window of run 0: from lpg under the
-    // measured logic's caller; from the framework's statistics, whose ip
-    // also holds an inlined lpg frame before it (the innermost, last,
-    // frame decides); from the feeds in a set-up (lpg_bench code outside
-    // `do_logic`: the framework's); from the feeds under `do_logic`
-    // (measured).
+    // Four allocations in the window of run 0, each through Rust's global
+    // allocator (rmp #328): from lpg under the measured logic's caller;
+    // from the framework's statistics, whose ip holds an lpg function
+    // inlined into them (an `i` record names the innermost first, rmp
+    // #328; the statistics' frame decides); from the feeds in a set-up
+    // (lpg_bench code outside `do_logic`: the framework's); from the feeds
+    // under `do_logic` (measured).
     let text = format!(
         "v 10100 2\ns 9 lpg-bench\ns c __rust_alloc\ns 2f _ZN3lpg7storage4pool4Pool5fetch17h0123456789abcdefE\n\
          s 4 main\ns 29 lpg_bench::stats::Points::mark_end_with\ns 3 f.rs\n\
          s 3c lpg_bench::feeds::element_maker::ElementMaker::next_batch_of\n\
          s 46 <lpg_bench::tasks::db::AddNodes as lpg_bench::task::PerfTask>::do_logic\n\
          i 1000 1 2\ni 2000 1 3\ni 3000 1 4\ni 4000 1 3 6 1 5 6 2\ni 5000 1 7\ni 6000 1 8\n\
-         t 3 0\nt 2 1\nt 1 2\nt 4 1\nt 5 1\nt 6 1\nt 5 6\n\
-         a {:x} 1\na 40 3\na {:x} 1\na 20 4\na 10 5\na 8 7\n\
+         t 3 0\nt 2 1\nt 1 2\nt 4 1\nt 5 1\nt 6 1\nt 5 6\nt 1 4\nt 1 5\nt 1 7\n\
+         a {:x} 1\na 40 3\na {:x} 1\na 20 8\na 10 9\na 8 a\n\
          + 0\n+ 1\n+ 3\n+ 4\n+ 5\n+ 2\n",
         base,
         base + 1

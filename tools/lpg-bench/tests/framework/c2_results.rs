@@ -118,7 +118,17 @@ fn one_pass_equals_the_file() {
 
     // The history record and the reports built from it.
     let r1 = history::run_record_of(&one);
-    let r2 = history::run_record_from_file(&path).unwrap();
+    let mut r2 = history::run_record_from_file(&path).unwrap();
+    // rmp #329: each record is dated when it is built (`base_record`, the
+    // clock's second), so the two differ when the clock crosses a second
+    // between them. r2's date is checked to be a date of the same form no
+    // earlier than r1's, then compared from one source, r1's.
+    let (d1, d2) = (r1["date"].as_str().unwrap(), r2["date"].as_str().unwrap());
+    assert!(
+        d1.len() == "2026-12-22T00:00:00Z".len() && d2.len() == d1.len() && d2 >= d1,
+        "{d1} {d2}"
+    );
+    r2["date"] = r1["date"].clone();
     assert_eq!(r1["outcome"], "completed");
     assert_eq!(as_stored(&r1), as_stored(&r2));
     assert_eq!(report_text(&one), report_text(&file));

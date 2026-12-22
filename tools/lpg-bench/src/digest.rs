@@ -1668,9 +1668,11 @@ pub struct SinkStorage {
 }
 
 impl SinkStorage {
-    /// `inner` behind the export sinks.
+    /// `inner` behind the export sinks. A task's logic calls it, so its
+    /// allocation is counted as the framework's (rmp #328).
     #[must_use]
     pub fn wrap(inner: Arc<dyn Storage>) -> Arc<dyn Storage> {
+        let _fw = crate::probes::alloc::framework();
         Arc::new(SinkStorage { inner })
     }
 }

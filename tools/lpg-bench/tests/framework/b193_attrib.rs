@@ -488,11 +488,11 @@ fn heap_post_processing_streams_the_recording() {
         let f = std::fs::File::create(dir.path().join("heaptrack.test")).unwrap();
         let mut w = std::io::BufWriter::new(f);
         // Strings 1..3, instruction pointers 1..2, traces 1..2 (the site
-        // under the allocator), infos 0..2 (run 1's markers, a 64-byte
-        // allocation).
+        // under Rust's global allocator, rmp #328), infos 0..2 (run 1's
+        // markers, a 64-byte allocation).
         writeln!(w, "s 9 lpg-bench").unwrap();
         writeln!(w, "s 17 lpg::walk::site_a").unwrap();
-        writeln!(w, "s 6 malloc").unwrap();
+        writeln!(w, "s c __rust_alloc").unwrap();
         writeln!(w, "i 55d0c00010 1 3").unwrap();
         writeln!(w, "i 55d0c00020 1 2").unwrap();
         writeln!(w, "t 2 0").unwrap();

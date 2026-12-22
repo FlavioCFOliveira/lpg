@@ -375,9 +375,11 @@ impl PerfRunData {
     }
 
     /// The storage a database of the run is created or opened with: lpg's
-    /// `FsStorage` behind the counting wrapper.
+    /// `FsStorage` behind the counting wrapper. A task's logic calls it, so
+    /// its allocations are counted as the framework's (rmp #328).
     #[must_use]
     pub fn storage(&self) -> Arc<dyn lpg::storage::Storage> {
+        let _fw = crate::probes::alloc::framework();
         Arc::new(CountingStorage::new(
             Arc::new(lpg::storage::FsStorage),
             self.probes.storage_counters(),
