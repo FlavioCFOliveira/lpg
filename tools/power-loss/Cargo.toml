@@ -1,0 +1,17 @@
+[package]
+name = "power-loss"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Power-loss verification of lpg on real file systems, in a virtual machine (TS-30 Power loss)"
+
+[dependencies]
+lpg = { path = "../.." }
+tokio = { version = "1.53.2", default-features = false, features = ["rt-multi-thread", "time"] }
+
+[profile.release]
+debug = "line-tables-only"
+
+# Standalone: never a member of the lpg workspace.
+[workspace]
