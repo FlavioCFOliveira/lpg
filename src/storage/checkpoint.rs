@@ -59,7 +59,7 @@ use super::engine::{Core, Tuning};
 use super::error::Result;
 use super::page::PAGE_BYTES;
 use crate::obs::names::checkpointing::{
-    DURATION, EVENTS, FLUSHED_BYTES, PAGES_WRITTEN, SEGMENTS_RECYCLED, SEGMENTS_REMOVED,
+    DURATION, EVENTS, FAILURES, FLUSHED_BYTES, PAGES_WRITTEN, SEGMENTS_RECYCLED, SEGMENTS_REMOVED,
 };
 
 /// Figures of one checkpoint.
@@ -67,6 +67,8 @@ use crate::obs::names::checkpointing::{
 pub(crate) struct Stats {
     /// The redo point recorded.
     pub(crate) redo: u64,
+    /// The data file's page count at the redo point.
+    pub(crate) page_count: u64,
     /// Pages written by step 3.
     pub(crate) pages_written: u64,
     /// Slots whose page LSN step 3 waited for instead of writing them.
@@ -195,25 +197,49 @@ pub(crate) fn run_held(core: &Core) -> Result<Stats> {
     run_with(core, false, true, false)
 }
 
+/// Gives this open its salt before a group is written: a `CONTROL` slot
+/// written now has a sequence number above the salt of every frame on disk
+/// (TS-09 Salt). Its redo point is unchanged and it records no clean
+/// shutdown. Called before the WAL writer starts.
+///
+/// SQLite likewise makes new salts durable in a header before the first
+/// frame that carries them (R-SQLITE @ `7e4e637` `src/wal.c`,
+/// `walRestartHdr` and `sqlite3WalFrames`).
+///
+/// # Errors
+///
+/// A failed write or sync of `CONTROL`, which sets the unusable latch.
+pub(crate) fn claim_salt(core: &Core) -> Result<()> {
+    let mut control = core.control();
+    let c = *control.current();
+    control.write(Control {
+        clean_shutdown: false,
+        ..c
+    })?;
+    core.wal.set_salt(control.sequence());
+    Ok(())
+}
+
+/// What step 1 fixes.
+struct Fixed {
+    /// The redo point R.
+    redo: u64,
+    /// The counters of the last commit below R.
+    counters: super::wal::Counters,
+    /// The page count at R.
+    pages: u64,
+}
+
 /// Step 1, under the commit latch: the statistics batch, the close and
 /// write of the open group, and the redo point and full-page horizon.
-/// Returns R and the counters of the last commit below it.
-fn fix_redo_point(core: &Core, open: bool) -> Result<(u64, super::wal::Counters)> {
+fn fix_redo_point(core: &Core, open: bool) -> Result<Fixed> {
     crate::catalog::stats::reserve(core)?;
     let mut st = core.store().lock();
     core.health.check()?;
     crate::catalog::stats::save(core, &mut st, || {
         if open {
-            // The writer has not started, so this open has no salt yet: a
-            // `CONTROL` slot written now gives one above every frame on
-            // disk, before the batch's frames exist (TS-09 Salt).
-            let mut control = core.control();
-            let c = *control.current();
-            control.write(Control {
-                clean_shutdown: false,
-                ..c
-            })?;
-            core.wal.set_salt(control.sequence());
+            // The writer has not started, so this open may have no salt yet.
+            claim_salt(core)?;
         }
         Ok(())
     })?;
@@ -221,7 +247,11 @@ fn fix_redo_point(core: &Core, open: bool) -> Result<(u64, super::wal::Counters)
     core.wal.write_open_group(&mut log.group)?;
     let redo = log.group.start();
     log.horizon = redo;
-    Ok((redo, log.counters))
+    Ok(Fixed {
+        redo,
+        counters: log.counters,
+        pages: core.data.page_count(),
+    })
 }
 
 fn run_with(core: &Core, clean: bool, hold: bool, open: bool) -> Result<Stats> {
@@ -238,7 +268,11 @@ fn run_with(core: &Core, clean: bool, hold: bool, open: bool) -> Result<Stats> {
     // once R moved, for a group that saw the old R meanwhile.
     core.checkpoints.trigger().volume = false;
     // Steps 1 and 2.
-    let (redo, counters) = fix_redo_point(core, open)?;
+    let Fixed {
+        redo,
+        counters,
+        pages,
+    } = fix_redo_point(core, open)?;
     core.checkpoints.redo.store(redo, Ordering::Relaxed);
     core.checkpoints.trigger().volume = false;
     #[cfg(test)]
@@ -301,6 +335,7 @@ fn run_with(core: &Core, clean: bool, hold: bool, open: bool) -> Result<Stats> {
     *prev_redo = redo;
     let stats = Stats {
         redo,
+        page_count: pages,
         pages_written: written,
         pages_waited: waited,
         recycled: recycled.renamed,
@@ -367,7 +402,18 @@ pub(crate) fn run_thread(core: &Core) {
                 }
             }
         }
-        broken = run(core, false).is_err() && core.health.is_unusable();
+        broken = false;
+        if let Err(e) = run(core, false) {
+            broken = core.health.is_unusable();
+            core.sink.counter(FAILURES, 1);
+            tracing::error!(
+                target: "lpg::background",
+                thread = "lpg-checkpoint",
+                error = %e,
+                unusable = broken,
+                "a checkpoint failed"
+            );
+        }
         last = Instant::now();
     }
 }

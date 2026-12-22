@@ -9,8 +9,8 @@
 //! returned.
 //!
 //! - **Crash-point sweep** (R1). A dry run counts the workload's crash
-//!   points: its `write_at`, `sync_data`, `sync_dir`, `rename`, `create`
-//!   and `remove` calls. Then, for every `k`, the workload runs again and
+//!   points: its `write_at`, `sync_data`, `sync_dir`, `rename`, `create`,
+//!   `remove` and `reserve` calls. Then, for every `k`, the workload runs again and
 //!   the storage stops after its `k`-th call ([`FaultStorage::crash_after`]);
 //!   the crash keeps nothing of the unsynced state, a seeded subset of it,
 //!   or tears it at 512 bytes; the last two modes also keep a seeded prefix
@@ -190,6 +190,16 @@ enum Workload {
     /// reopen the graph is empty or complete, never partial, and passes the
     /// integrity check.
     FastLoad,
+    /// [`Workload::FastLoad`] on a data file with too few reserved pages
+    /// for its first run ([`near_extent`]), so that the load extends the
+    /// file (rmp #379).
+    FastLoadExtent,
+    /// Two online index builds ([`tx_indexes`]) on a data file with too few
+    /// reserved pages for their first run ([`near_extent`]), so that a
+    /// build extends the file and commits a page count past its old end
+    /// (rmp #379). Oracle: after reopen both builds end and the database
+    /// passes the integrity check.
+    IndexExtent,
 }
 
 /// What a run arms before the workload.
@@ -355,6 +365,19 @@ fn setup(w: Workload, r: &Run) -> State {
             fast_setup(&e);
             s.engine = Some(e);
         }
+        Workload::FastLoadExtent => {
+            fast_setup(&e);
+            s.engine = Some(near_extent(r, e));
+        }
+        Workload::IndexExtent => {
+            crate::tx::tests::pause_gc(&e);
+            e.token(crate::catalog::TokenKind::Label, "L").unwrap();
+            e.token(crate::catalog::TokenKind::EdgeType, "T").unwrap();
+            e.token(crate::catalog::TokenKind::PropertyKey, "P")
+                .unwrap();
+            s.rows = Some(create_rows(&e));
+            s.engine = Some(near_extent(r, e));
+        }
         Workload::Transactions => {
             // The workload runs the collector's passes itself, so that its
             // calls are the same in every run; each internal batch of a
@@ -419,6 +442,28 @@ fn setup(w: Workload, r: &Run) -> State {
         }
     }
     s
+}
+
+/// Closes `e`, the database of `r`, cuts the reserved pages its data file
+/// does not use but a few, and opens it again with its collector paused:
+/// the next bulk build has to extend the file.
+fn near_extent(r: &Run, e: Engine) -> Engine {
+    use crate::storage::btree::bulk::MIN_RUN;
+    use crate::storage::page::PAGE_BYTES;
+    e.close().unwrap();
+    let data = FsStorage.open(&r.db.path().join(data_name(1))).unwrap();
+    let mut page = vec![0u8; PAGE_BYTES as usize];
+    data.read_at(&mut page, 0).unwrap();
+    let used = crate::storage::datafile::Header::decode(&page)
+        .unwrap()
+        .page_count;
+    data.set_len((used + MIN_RUN / 2) * PAGE_BYTES).unwrap();
+    drop(data);
+    let e = r.open(r.db.path()).unwrap();
+    crate::tx::tests::pause_gc(&e);
+    let left = e.core().data.unused_pages();
+    assert!(left < MIN_RUN, "precondition: {left} reserved pages left");
+    e
 }
 
 /// Runs the write path of `w` with `arm` set. Checks the failure oracle as
@@ -515,7 +560,28 @@ fn run(w: Workload, r: &Run, s: &mut State, arm: Arm) {
                 Err(err) => assert!(armed, "unexpected failure: {err}"),
             }
         }
-        Workload::FastLoad => {
+        Workload::IndexExtent => {
+            let e = s.engine.as_ref().unwrap();
+            let before = e.core().data.reserved_pages();
+            match tx_indexes(e) {
+                Ok(()) => {
+                    s.indexed = true;
+                    assert!(
+                        e.core().data.reserved_pages() > before,
+                        "precondition: a build extends the data file"
+                    );
+                }
+                Err(err) => {
+                    assert!(armed, "unexpected failure: {err}");
+                    let usable = err.is_no_space() || matches!(err, Error::MemoryLimit { .. });
+                    assert!(
+                        usable || e.check().is_err(),
+                        "{err} left the database usable"
+                    );
+                }
+            }
+        }
+        Workload::FastLoad | Workload::FastLoadExtent => {
             let e = s.engine.as_ref().unwrap();
             match run_fast_load(e, r.target.path()) {
                 Ok(()) => s.loaded = true,
@@ -640,7 +706,18 @@ fn verify(w: Workload, r: &Run, s: &State, arm: Arm, what: &str) {
             sorter.push(b"x", b"1").unwrap();
             drop(sorter.finish().unwrap());
         }
-        Workload::FastLoad => {
+        Workload::IndexExtent => {
+            let e = super::open_held(r.db.path(), || r.open(r.db.path()))
+                .unwrap_or_else(|e| panic!("{what}: reopen: {e}"));
+            let indexes = super::finish_builds(&e, what);
+            assert!(
+                !s.indexed || indexes.len() == 2,
+                "{what}: a returned index creation is lost"
+            );
+            assert!(entries(&e, s.tree) == s.base, "{what}: the workload's tree");
+            assert_intact(&e, what);
+        }
+        Workload::FastLoad | Workload::FastLoadExtent => {
             let e = super::open_held(r.db.path(), || r.open(r.db.path()))
                 .unwrap_or_else(|e| panic!("{what}: reopen: {e}"));
             let loaded = fast_matches_model(&e, what);
@@ -1550,6 +1627,73 @@ fn fast_matches_model(e: &Engine, what: &str) -> bool {
     }
     tx.abort();
     true
+}
+
+lpg_test! {
+    /// rmp #379: a fast load and two index builds that extend the data file,
+    /// under every crash point, every ENOSPC point and a failed sync. A
+    /// power loss after the page count of a build's run was durable, but not
+    /// the extension, left a database that did not open ("header page count
+    /// 8284 outside the file's 8192 pages").
+    fn fast_load_across_an_extent(ctx) {
+        let mut f = NOSPACE.to_vec();
+        f.push((Kind::SyncData, Fault::Eio));
+        sweep(ctx.run_seed, Workload::FastLoadExtent, &f, false);
+    }
+}
+
+lpg_test! {
+    /// As [`fast_load_across_an_extent`], for online index builds.
+    fn index_builds_across_an_extent(ctx) {
+        let mut f = NOSPACE.to_vec();
+        f.push((Kind::SyncData, Fault::Eio));
+        sweep(ctx.run_seed, Workload::IndexExtent, &f, false);
+    }
+}
+
+/// rmp #379: a power loss after each of the first syncs that follow the
+/// extension of the data file, in an index build and in a fast load. The
+/// syncs are found in the log of a dry run, so the case holds whichever
+/// calls the workload makes before.
+#[test]
+fn a_power_loss_after_an_extension_leaves_a_database_that_opens() {
+    let (dirs, _) = suite_dirs();
+    super::each_dir(&dirs, |_, base| {
+        for w in [Workload::IndexExtent, Workload::FastLoadExtent] {
+            // The crash points at each sync after the extension.
+            let r = Run::new(base);
+            let mut s = setup(w, &r);
+            let before = r.fault.calls().len();
+            run(w, &r, &mut s, Arm::Nothing);
+            let mut point = 0;
+            let mut extended = false;
+            let mut syncs = Vec::new();
+            for c in &r.fault.calls()[before..] {
+                let sync = matches!(c, Call::SyncData(_));
+                match c {
+                    Call::Reserve { path, .. } => {
+                        extended |= path.ends_with(data_name(1));
+                        point += 1;
+                    }
+                    Call::WriteAt { .. }
+                    | Call::SyncData(_)
+                    | Call::SyncDir(_)
+                    | Call::Rename(..)
+                    | Call::Create(_)
+                    | Call::Remove(_) => point += 1,
+                    _ => {}
+                }
+                if extended && sync {
+                    syncs.push(point);
+                }
+            }
+            drop(s);
+            assert!(syncs.len() >= 5, "{w:?}: {} syncs", syncs.len());
+            for &k in &syncs[..5] {
+                once(w, base, Arm::CrashAfter(k, Crash::DropAll));
+            }
+        }
+    });
 }
 
 lpg_test! {

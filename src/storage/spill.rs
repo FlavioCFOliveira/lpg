@@ -83,7 +83,7 @@ use crate::sync::atomic::Ordering;
 
 use super::btree::MAX_KEY;
 use super::engine::{Core, Engine};
-use super::error::{Error, Result};
+use super::error::{Error, Result, is_no_space};
 use super::memory::Reservation;
 use super::pool::Pool;
 use super::{Storage, StorageFile};
@@ -330,7 +330,7 @@ impl Segment {
                         tier: tier as u32,
                     });
                 }
-                Err(e) if temp::is_full(&e) => tiers.full(tier),
+                Err(e) if is_no_space(&e) => tiers.full(tier),
                 Err(e) => return Err(e.into()),
             }
         }
@@ -486,7 +486,7 @@ impl SpillFile {
                 match self.handle_of(self.segs.len() - 1) {
                     Ok(f) => match f.write_at(buf, at) {
                         Ok(()) => Ok(true),
-                        Err(e) if temp::is_full(&e) => {
+                        Err(e) if is_no_space(&e) => {
                             // Give back what the failed write took: the
                             // segment ends at its last whole write.
                             let _ = f.set_len(at);

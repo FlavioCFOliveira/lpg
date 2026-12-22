@@ -599,3 +599,71 @@ fn a_terminated_transactions_statement_fails_and_its_writes_vanish() {
         db.close().await.unwrap();
     });
 }
+
+/// rmp #402: a statement that needs a new extent of the data file and is
+/// refused it by a quota (`EDQUOT`) fails with a GQLSTATUS error; reads
+/// go on and a later write succeeds on the same handle. A reservation that
+/// a signal interrupts once (`EINTR`) is made again and nobody sees it.
+/// Before the fix each made the database unusable.
+#[test]
+fn a_quota_or_an_interrupted_reservation_does_not_close_the_database() {
+    use crate::storage::fault::{Call, Fault, FaultStorage, Kind};
+    current(async {
+        for fault in [Fault::Quota, Fault::Interrupted] {
+            let d = graph_dir();
+            let auth = TestAuth::new();
+            let db = create(d.path(), &auth).await;
+            let s = session(&db, OWNER).await;
+            rows(&s, "INSERT (:Q {v: 1})").await;
+            drop(s);
+            db.close().await.unwrap();
+            // Leave the data file without a reserved page to spare: the
+            // first statement that takes a page extends it.
+            let path = d.path().join("data-1");
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap();
+            let mut page = vec![0u8; crate::storage::page::PAGE_SIZE];
+            std::os::unix::fs::FileExt::read_exact_at(&f, &mut page, 0).unwrap();
+            let used = crate::storage::datafile::Header::decode(&page)
+                .unwrap()
+                .page_count;
+            f.set_len((used + 8) * crate::storage::page::PAGE_BYTES)
+                .unwrap();
+            drop(f);
+            let storage = Arc::new(FaultStorage::new(Box::new(crate::storage::FsStorage)));
+            storage.skip_device_sync();
+            let sink = Arc::new(RecordingSink::default());
+            let db = Database::open(d.path(), storage.clone(), CAP, options(&auth, &sink))
+                .await
+                .unwrap();
+            let s = session(&db, OWNER).await;
+            let n = storage.count(Kind::Reserve) + 1;
+            let calls = storage.calls().len();
+            storage.fail_nth(Kind::Reserve, n, fault);
+            let big = param("s", string(&"x".repeat(400_000)));
+            let write = "INSERT (:Q {v: 2, s: $s})";
+            let r = rows_with(&s, write, big.clone()).await;
+            let reserves = storage.calls()[calls..]
+                .iter()
+                .filter(|c| matches!(c, Call::Reserve { path: p, .. } if *p == path))
+                .count();
+            if fault == Fault::Quota {
+                let e = r.unwrap_err();
+                assert_eq!(e.status().code(), "50N00", "{e}");
+                assert_eq!(reserves, 1);
+                assert_eq!(int(&s, "MATCH (n:Q) RETURN count(*) AS c").await, 1);
+                rows_with(&s, write, big).await.unwrap();
+            } else {
+                r.unwrap();
+                assert_eq!(reserves, 2, "the interrupted call and its repetition");
+            }
+            assert_eq!(int(&s, "MATCH (n:Q) RETURN count(*) AS c").await, 2);
+            db.check_integrity().await.unwrap();
+            drop(s);
+            db.close().await.unwrap();
+        }
+    });
+}

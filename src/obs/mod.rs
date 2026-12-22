@@ -18,6 +18,9 @@ pub(crate) mod recording;
 /// Receives the metrics of one database. Calls may come from any thread.
 ///
 /// Values are integers; each name's unit is stated on its constant.
+///
+/// A call must not panic: a panic in one of the database's background
+/// threads makes the database unusable until it is reopened (TS-02).
 pub trait MetricsSink: Send + Sync {
     /// Adds `delta` to the counter `name`.
     fn counter(&self, name: &'static str, delta: u64);
@@ -45,6 +48,10 @@ pub mod names {
         /// Counter: commits that failed and were undone or lost their
         /// group (TS-16). lpg name.
         pub const FAILED_COMMITS: &str = "transaction.failed_commits";
+        /// Counter: garbage-collection passes of the background thread that
+        /// failed (TS-14); each also emits a `tracing` event of target
+        /// `lpg::background`. lpg name.
+        pub const GC_FAILURES: &str = "transaction.gc_failures";
         /// Histogram: latency of one committed user transaction's storage
         /// commit, from its call to its return, in nanoseconds; one sample
         /// per `transaction.committed`, read-only transactions included.
@@ -75,6 +82,10 @@ pub mod names {
     pub mod checkpointing {
         /// Counter: checkpoints completed.
         pub const EVENTS: &str = "check_point.events";
+        /// Counter: checkpoints of the background thread that failed; each
+        /// also emits a `tracing` event of target `lpg::background`. lpg
+        /// name.
+        pub const FAILURES: &str = "check_point.failures";
         /// Histogram: duration of one checkpoint, in nanoseconds.
         pub const DURATION: &str = "check_point.duration";
         /// Counter: bytes written by checkpoints.
@@ -260,6 +271,7 @@ mod tests {
             transactions::COMMITTED,
             transactions::ROLLBACKS,
             transactions::FAILED_COMMITS,
+            transactions::GC_FAILURES,
             transactions::COMMIT_LATENCY,
             transaction_log::APPENDED_BYTES,
             transaction_log::FLUSHES,
@@ -269,6 +281,7 @@ mod tests {
             transaction_log::SEGMENTS_CREATED,
             transaction_log::SIZE,
             checkpointing::EVENTS,
+            checkpointing::FAILURES,
             checkpointing::DURATION,
             checkpointing::FLUSHED_BYTES,
             checkpointing::PAGES_WRITTEN,

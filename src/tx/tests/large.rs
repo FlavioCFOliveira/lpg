@@ -462,6 +462,119 @@ lpg_test! {
     }
 }
 
+lpg_test! {
+    /// rmp #378: a crash at every storage call of an open that applies a
+    /// large commit again. The state before it is the one a crash after the
+    /// commit's sync leaves. Each crash drops every unsynced write (a power
+    /// loss) or keeps all of them (a killed process); the next open holds the
+    /// whole commit and passes the integrity check. Before the fix, the groups of the
+    /// re-apply were sealed before the open had a salt: a crash among them
+    /// left pages whose log records the next open refused.
+    fn every_crash_point_of_an_open_that_reapplies_a_large_commit_recovers(ctx) {
+        let _ = ctx;
+        for root in crate::test_support::test_dirs() {
+            let tmpfs = root.path().starts_with(crate::test_support::GRAPH_DIR);
+            let fault = || {
+                let f = Arc::new(FaultStorage::new(Box::new(crate::storage::FsStorage)));
+                if tmpfs {
+                    f.skip_device_sync();
+                }
+                f
+            };
+            let open = |d: &Path, f: &Arc<FaultStorage>| {
+                Engine::open_tuned(
+                    d,
+                    f.clone(),
+                    CAP,
+                    Arc::new(RecordingSink::default()),
+                    tuning(),
+                )
+            };
+            // The state whose open applies the commit again.
+            let base = tempfile::tempdir_in(root.path()).unwrap();
+            let f = fault();
+            let e = Engine::create_tuned(
+                base.path(),
+                f.clone(),
+                CAP,
+                crate::test_support::OWNER,
+                Arc::new(RecordingSink::default()),
+                tuning(),
+            )
+            .unwrap();
+            pause_gc(&e);
+            let (l, m, old) = crash_base(&e);
+            *e.core().large_crash.lock().unwrap() = Some(LargeCrash::AfterSync);
+            assert!(crash_tx(&e, l, m, &old).is_err());
+            drop(e);
+            f.crash(Crash::DropAll).unwrap();
+            let copy = || {
+                let d = tempfile::tempdir_in(root.path()).unwrap();
+                crate::test_support::copy_dir(base.path(), d.path());
+                d
+            };
+            let points = {
+                let (d, f) = (copy(), fault());
+                let e = open(d.path(), &f).unwrap();
+                assert!(
+                    e.core().large_batches.load(Ordering::Relaxed) > 0,
+                    "precondition: the open applies the commit again"
+                );
+                let n = f.points();
+                assert!(all_or_nothing(&e, l, m, "no crash"));
+                n
+            };
+            for mode in [Crash::DropAll, Crash::KeepAll] {
+                for k in 0..points {
+                    let what = format!("call {k} of {points}, {mode:?}");
+                    let (d, f) = (copy(), fault());
+                    f.crash_after(k);
+                    let r = open(d.path(), &f);
+                    assert!(r.is_err(), "{what}: the open passed its crash point");
+                    drop(r);
+                    f.crash(mode).unwrap();
+                    let e = open(d.path(), &f).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert!(all_or_nothing(&e, l, m, &what), "{what}: the commit is lost");
+                }
+            }
+            println!("{}: {points} crash points, 2 modes", root.path().display());
+        }
+    }
+}
+
+/// rmp #378: no frame is sealed with salt 0, the salt of an open that has
+/// none yet: neither the group of a small commit nor the groups a large
+/// commit writes as it goes. The commit fails, the database is unusable
+/// and the log holds no such frame.
+#[test]
+fn no_frame_is_sealed_without_a_salt() {
+    use crate::storage::wal::{FRAME_BYTES, FRAME_SIZE, decode_frame, tests::durable_segments};
+    for large in [false, true] {
+        let (d, e) = db();
+        pause_gc(&e);
+        let (l, m, old) = crash_base(&e);
+        let t = tree(&e);
+        e.core().wal.set_salt(0);
+        let r = if large {
+            crash_tx(&e, l, m, &old)
+        } else {
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            tx.put(t, b"k", b"v").unwrap();
+            tx.commit()
+        };
+        assert!(r.is_err(), "large {large}: {r:?}");
+        assert!(e.check().is_err(), "large {large}");
+        drop(e);
+        for (first, bytes) in durable_segments(d.path(), 1) {
+            for (i, f) in bytes.as_chunks::<FRAME_SIZE>().0.iter().enumerate() {
+                if let Some(h) = decode_frame(f, first + i as u64 * FRAME_BYTES) {
+                    assert_ne!(h.salt, 0, "large {large}: frame {i} of segment {first}");
+                }
+            }
+        }
+    }
+}
+
 /// rmp #87 AC 5: a transaction whose write set spilled holds the graph X
 /// lock; a writer of the same graph waits until it commits; a reader does
 /// not wait.

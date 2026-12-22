@@ -48,6 +48,31 @@ pub(crate) fn run(test: &str, role: &str, vars: &[(&str, &OsStr)]) -> Output {
     out
 }
 
+/// [`run`] in a child whose file mode creation mask is `umask` (octal),
+/// set by a shell that then becomes the child.
+pub(crate) fn run_with_umask(
+    umask: &str,
+    test: &str,
+    role: &str,
+    vars: &[(&str, &OsStr)],
+) -> Output {
+    let out = Command::new("sh")
+        .args(["-c", "umask \"$1\" && shift && exec \"$@\"", "sh", umask])
+        .arg(std::env::current_exe().expect("path of the test binary"))
+        .args(["--exact", test, "--nocapture", "--test-threads=1"])
+        .env(ROLE_VAR, role)
+        .envs(vars.iter().copied())
+        .output()
+        .expect("start the child test process");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("1 passed") || stdout.contains("1 failed"),
+        "the child ran no test named {test}:\n{stdout}\nstandard error:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
 /// A child started by [`spawn`]: its standard output is piped to the
 /// caller, and a thread drains its standard error into a buffer, so that
 /// a failing check can show the child's last messages.

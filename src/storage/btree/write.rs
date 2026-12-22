@@ -30,7 +30,7 @@ use std::collections::HashSet;
 
 use super::bulk::{Install, build_key, encode_ranges};
 use super::node::{
-    self, Applied, Change, Edit, Found, MAX_INLINE, NONE, OVERFLOW_CAP, Place, Stamps, Value,
+    self, Applied, Chain, Change, Edit, Found, MAX_INLINE, NONE, OVERFLOW_CAP, Place, Stamps, Value,
 };
 use super::{
     BatchLog, Cover, DIRECTORY, Keys, NewTree, PageWriter, Saved, Scratch, Step, Store, Tree, Undo,
@@ -1172,7 +1172,7 @@ impl<'a> Apply<'a> {
         w: &mut Walk,
     ) -> Result<bool> {
         let mut children: Vec<(u64, Option<Vec<u8>>)> = Vec::new();
-        let mut chains: Vec<(u64, u64)> = Vec::new();
+        let mut chains: Vec<Chain> = Vec::new();
         let mut stamped: Vec<(u64, Vec<u8>)> = Vec::new();
         let leaf = {
             let pin = self.pw.fetch(p)?;
@@ -1198,9 +1198,7 @@ impl<'a> Apply<'a> {
                 }
                 Some(PageType::Leaf) => {
                     node::leaf_entries(&g, |_, e| {
-                        if let Value::Overflow { len, first } = e.value {
-                            chains.push((first, len));
-                        }
+                        chains.extend(node::chain_of(e.value));
                         if e.stamps.deleted != 0 {
                             stamped.push((e.stamps.deleted, e.key.to_vec()));
                         }
@@ -1212,18 +1210,15 @@ impl<'a> Apply<'a> {
             }
         };
         if leaf {
-            let pages = 1 + chains
-                .iter()
-                .map(|&(_, len)| len.div_ceil(OVERFLOW_CAP as u64))
-                .sum::<u64>();
+            let pages = 1 + chains.iter().map(|c| c.pages()).sum::<u64>();
             if w.freed > 0 && w.freed + pages + w.reserve > budget {
                 return Ok(false);
             }
             for (deleted, key) in stamped {
                 self.garbage_delete(deleted, tree.id, &key)?;
             }
-            for (first, _) in chains {
-                self.free_overflow(first)?;
+            for c in chains {
+                self.free_overflow(c)?;
             }
             self.free_page(p)?;
             w.freed += pages;
@@ -1269,9 +1264,7 @@ impl<'a> Apply<'a> {
                     let mut chains = Vec::new();
                     let mut stamped = Vec::new();
                     node::leaf_entries(&g, |_, e| {
-                        if let Value::Overflow { first, .. } = e.value {
-                            chains.push(first);
-                        }
+                        chains.extend(node::chain_of(e.value));
                         if e.stamps.deleted != 0 {
                             stamped.push((e.stamps.deleted, e.key.to_vec()));
                         }
@@ -1282,19 +1275,8 @@ impl<'a> Apply<'a> {
                     for (deleted, key) in stamped {
                         self.garbage_delete(deleted, tree.id, &key)?;
                     }
-                    for first in chains {
-                        let mut o = first;
-                        while o != NONE {
-                            let pin = self.pw.fetch(o)?;
-                            let g = pin.read()?;
-                            if page::page_type(&g) != Some(PageType::Overflow) {
-                                return Err(self.corrupt(o, "not an overflow page"));
-                            }
-                            pages.push(o);
-                            o = node::overflow(&g)
-                                .ok_or_else(|| self.corrupt(o, "malformed overflow page"))?
-                                .0;
-                        }
+                    for c in chains {
+                        self.free_overflow(c)?;
                     }
                 }
                 _ => return Err(self.corrupt(p, "not a tree page")),
@@ -1328,10 +1310,21 @@ impl<'a> Apply<'a> {
         Ok(pages[0])
     }
 
-    /// Frees the overflow chain starting at `first`.
-    fn free_overflow(&mut self, first: u64) -> Result<()> {
-        let mut p = first;
-        while p != NONE {
+    /// Frees the overflow chain `c`. It has exactly the pages its value's
+    /// length needs, each once: a chain that ends early, goes on, or comes
+    /// back to a page this batch has freed is corrupt, so a damaged link
+    /// cannot make the walk run on (SQLite's `clearCellOverflow` counts the
+    /// pages from the payload size too, R-SQLITE @ `7e4e637`
+    /// `src/btree.c:7044-7110`).
+    fn free_overflow(&mut self, c: Chain) -> Result<()> {
+        let mut p = c.first;
+        for _ in 0..c.pages() {
+            if p == NONE {
+                return Err(self.corrupt(c.first, "overflow chain ends early"));
+            }
+            if self.pw.undo.freed.contains(&p) {
+                return Err(self.corrupt(p, "overflow page freed twice"));
+            }
             let next = {
                 let pin = self.pw.fetch(p)?;
                 let g = pin.read()?;
@@ -1344,6 +1337,9 @@ impl<'a> Apply<'a> {
             };
             self.free_page(p)?;
             p = next;
+        }
+        if p != NONE {
+            return Err(self.corrupt(c.first, "overflow chain longer than its value"));
         }
         Ok(())
     }
@@ -1517,10 +1513,10 @@ impl<'a> Apply<'a> {
     /// `src/backend/access/heap/heapam.c:4234-4242`, `heap_update`).
     /// Returns `None` if `key` has no entry, else `Some` of the overflow
     /// chain the version entry took over.
-    fn keep_version(&mut self, tree: Tree, key: &[u8], c: u64) -> Result<Option<Option<u64>>> {
+    fn keep_version(&mut self, tree: Tree, key: &[u8], c: u64) -> Result<Option<Option<Chain>>> {
         self.descend(tree, key)?;
         let leaf = self.s.path.last().expect("path holds the leaf").page;
-        let (chain, len, stamps) = {
+        let (chain, stamps) = {
             let pin = self.pw.fetch(leaf)?;
             let g = pin.read()?;
             let Some(found) = node::leaf_get(&g, key, &mut self.s.key) else {
@@ -1531,9 +1527,9 @@ impl<'a> Apply<'a> {
                 Found::Hit(Value::Inline(v), st) => {
                     self.s.old.clear();
                     self.s.old.extend_from_slice(v);
-                    (None, 0, st)
+                    (None, st)
                 }
-                Found::Hit(Value::Overflow { len, first }, st) => (Some(first), len, st),
+                Found::Hit(v @ Value::Overflow { .. }, st) => (node::chain_of(v), st),
             }
         };
         if stamps.version {
@@ -1551,7 +1547,7 @@ impl<'a> Apply<'a> {
         let vkey = super::version_key(key, c);
         let old = std::mem::take(&mut self.s.old);
         let value = match chain {
-            Some(first) => Value::Overflow { len, first },
+            Some(Chain { first, len }) => Value::Overflow { len, first },
             None => Value::Inline(&old),
         };
         let r = self.insert_new(tree, &vkey, value, vst);
@@ -1654,7 +1650,7 @@ impl<'a> Apply<'a> {
     /// Splits the leaf at the end of `self.s.path`, which cannot take
     /// `change` for `key`, and inserts the separator above. Returns the
     /// overflow chain of a replaced or removed value.
-    fn split_apply(&mut self, tree: Tree, key: &[u8], change: Change<'_>) -> Result<Option<u64>> {
+    fn split_apply(&mut self, tree: Tree, key: &[u8], change: Change<'_>) -> Result<Option<Chain>> {
         let path = std::mem::take(&mut self.s.path);
         let r = self.split_apply_on(tree, &path, key, change);
         self.s.path = path;
@@ -1667,7 +1663,7 @@ impl<'a> Apply<'a> {
         path: &[Step],
         key: &[u8],
         change: Change<'_>,
-    ) -> Result<Option<u64>> {
+    ) -> Result<Option<Chain>> {
         // Pin the whole path first (TS-16 step 6), so the latches below are
         // taken on pages already in the pool.
         let pins: Vec<PinnedPage<'a>> = path

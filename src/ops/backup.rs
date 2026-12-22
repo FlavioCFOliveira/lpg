@@ -8,7 +8,8 @@
 //!    copied to the target through the storage trait. Commits go on: a page
 //!    written during the copy may be copied old, new or torn, but it was
 //!    changed after `start` through a logged commit, so its full image is in
-//!    the WAL copied next (TS-26).
+//!    the WAL copied next (TS-26). The checksum of every page copied is
+//!    verified (Page verification, below).
 //! 3. `stop` is the durable LSN, and the data file's length at `stop` is
 //!    recorded. The WAL from `start` to `stop` is copied: one artefact file
 //!    per segment that holds an LSN in `[start, stop]`, named as the
@@ -60,6 +61,29 @@
 //! RocksDB's `Checkpoint` likewise copies the WAL into a flat target
 //! directory (R-ROCKS `utilities/checkpoint/checkpoint_impl.cc:472-484`).
 //!
+//! **Page verification** (rmp #392). A page damaged on disk must not enter
+//! a backup whose own checksums then vouch for it. Every page below the page
+//! count at `start` is verified as it is copied. Pages above it are in use
+//! only since `start`: a commit logged their full image, or a running bulk
+//! build owns them, which a restore releases. The pages of such a build
+//! below the count, listed in its build record, may be unwritten and are
+//! not verified either. A page that fails is either damaged or was read in
+//! the middle of its write, so it is read again, up to [`READS`] times.
+//! A page in use is written after `start` only if it was changed after
+//! `start`, and only once its log records are durable
+//! ([`crate::storage::pool`], WAL before data), and the first of them is
+//! its full image (TS-10): so if a page still fails and the WAL durable
+//! after the read holds an image of it, a restore replaces what was copied
+//! and the page is accepted; otherwise it is damaged and the backup fails
+//! with [`Error::Corruption`] and no `MANIFEST`. The one page written
+//! without an image is a free page that an undone batch had taken (TS-16
+//! step 6), which only the repeated read covers. PostgreSQL's base backup
+//! verifies pages the same way: it reads a failing page again before it
+//! reports it, and skips a page whose LSN is at or above the backup's
+//! start, since WAL replay restores it (R-PG @ `4aa1e5c`
+//! `src/backend/backup/basebackup.c:2005-2115, 2186-2231`). The log decides
+//! here, not the LSN of a page whose checksum has failed.
+//!
 //! **`MANIFEST`** layout, integers little-endian:
 //!
 //! | Size | Field |
@@ -77,14 +101,16 @@
 //! | per file | name length (2), name, length (8), CRC-32C (4) |
 //! | 4 | CRC-32C of every byte before it |
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::{COPY_BUFFER, copy_range};
+use super::{COPY_BUFFER, copy_range, read_whole};
 use crate::storage::engine::{CONTROL, Engine, data_name};
 use crate::storage::error::{Error, Result};
+use crate::storage::page::{self, PAGE_BYTES, PAGE_SIZE};
 use crate::storage::wal::{SEGMENT_SPAN, segment_name};
-use crate::storage::{Storage, checkpoint};
+use crate::storage::{Storage, StorageFile, checkpoint, recovery};
 
 /// Name of the completion marker.
 pub(crate) const MANIFEST: &str = "MANIFEST";
@@ -231,6 +257,91 @@ impl Drop for Hold<'_> {
     }
 }
 
+/// Reads of a page that fails its checksum, the first included.
+const READS: u32 = 10;
+/// The pause before each repeated read, for a write in progress to end.
+const REREAD_PAUSE: Duration = Duration::from_millis(1);
+/// The most pages that fail their checksum before the log is read for
+/// them; bounds the memory of [`PageCheck`].
+const MAX_FAILED: usize = 1024;
+
+/// Verifies the pages a backup copies (module documentation, Page
+/// verification).
+struct PageCheck<'a> {
+    engine: &'a Engine,
+    /// The redo point of the backup's checkpoint.
+    start: u64,
+    /// The page count at `start`.
+    pages: u64,
+    /// `(first page, pages)` of the bulk builds in progress.
+    unwritten: Vec<(u64, u64)>,
+    /// Pages that failed their checksum, not yet looked for in the log.
+    failed: BTreeSet<u64>,
+}
+
+impl PageCheck<'_> {
+    /// Verifies the pages in `buf`, read from `src` from page `first` on;
+    /// a page that fails is read again into its place.
+    ///
+    /// # Errors
+    ///
+    /// As [`PageCheck::settle`]; [`Error::Io`] for a failed read, which sets
+    /// the unusable latch.
+    fn verify(&mut self, src: &dyn StorageFile, first: u64, buf: &mut [u8]) -> Result<()> {
+        let health = &self.engine.core().health;
+        for (i, page) in buf.as_chunks_mut::<PAGE_SIZE>().0.iter_mut().enumerate() {
+            let p = first + i as u64;
+            if p >= self.pages
+                || page::verify(page, p)
+                || self.unwritten.iter().any(|&(f, l)| (f..f + l).contains(&p))
+            {
+                continue;
+            }
+            let mut whole = false;
+            for _ in 1..READS {
+                std::thread::sleep(REREAD_PAUSE);
+                read_whole(src, page, p * PAGE_BYTES).map_err(|e| health.fail(e))?;
+                whole = page::verify(page, p);
+                if whole {
+                    break;
+                }
+            }
+            if !whole {
+                self.failed.insert(p);
+                if self.failed.len() == MAX_FAILED {
+                    self.settle()?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Accepts the failed pages whose full image the log holds.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corruption`] naming a page it does not hold, and errors of
+    /// the log's reads; both set the unusable latch. [`Error::MemoryLimit`]
+    /// if the read buffers do not fit the cap.
+    fn settle(&mut self) -> Result<()> {
+        if self.failed.is_empty() {
+            return Ok(());
+        }
+        let core = self.engine.core();
+        let end = core.wal.durable_lsn();
+        recovery::drop_imaged(core, self.start, end, &mut self.failed).map_err(|e| match e {
+            Error::MemoryLimit { .. } => e,
+            e => core.health.fail(e),
+        })?;
+        match self.failed.first() {
+            None => Ok(()),
+            Some(p) => Err(core.health.fail(Error::Corruption(format!(
+                "page {p} of the data file fails its checksum"
+            )))),
+        }
+    }
+}
+
 impl Engine {
     /// Backs the open database up into `target`, an existing, empty
     /// directory of the database's storage (TS-26; module documentation).
@@ -243,7 +354,9 @@ impl Engine {
     ///
     /// [`Error::InvalidArgument`] if `target` holds any entry, and
     /// [`Error::LoadRunning`] if a fast initial load runs, both without
-    /// waiting and before anything is written; [`Error::Unusable`]; errors of the checkpoint,
+    /// waiting and before anything is written; [`Error::Corruption`] for a
+    /// damaged page of the data file, which sets the unusable latch
+    /// (FR-REC-005); [`Error::Unusable`]; errors of the checkpoint,
     /// which set the unusable latch; [`Error::Io`] for a failed read of the
     /// database, which sets the unusable latch (TS-12), or for a failed
     /// write to the target, which leaves the database usable. Either way the
@@ -265,7 +378,11 @@ impl Engine {
         // A failed read of the database sets the unusable latch (TS-12).
         let read_failed = |e: Error| core.health.fail(e);
         // Step 1.
-        let start = checkpoint::run_held(core)?.redo;
+        let checkpoint::Stats {
+            redo: start,
+            page_count,
+            ..
+        } = checkpoint::run_held(core)?;
         let hold = Hold {
             engine: self,
             at: start,
@@ -295,7 +412,30 @@ impl Engine {
             .map_err(|e| read_failed(e.into()))?;
         let len = src.len().map_err(|e| read_failed(e.into()))?;
         let f = s.create(&target.join(&data))?;
-        let crc = copy_range(&*src, 0, &*f, 0, len, &mut buf, 0, &read_failed)?;
+        let mut check = PageCheck {
+            engine: self,
+            start,
+            pages: page_count,
+            unwritten: self
+                .store()
+                .build_records()?
+                .into_iter()
+                .flat_map(|(_, r)| r)
+                .collect(),
+            failed: BTreeSet::new(),
+        };
+        let mut crc = 0;
+        let mut at = 0;
+        while at < len {
+            let n = (len - at).min(COPY_BUFFER as u64);
+            let chunk = &mut buf[..n as usize];
+            read_whole(&*src, chunk, at).map_err(read_failed)?;
+            check.verify(&*src, at / PAGE_BYTES, chunk)?;
+            f.write_at(chunk, at)?;
+            crc = crc32c::crc32c_append(crc, chunk);
+            at += n;
+        }
+        check.settle()?;
         files.push(FileEntry {
             name: data.clone(),
             len,
@@ -306,7 +446,7 @@ impl Engine {
         crate::storage::wal::TestPoints::run(&core.wal.points.backup_copied);
         // Step 3.
         let stop = core.wal.durable_lsn();
-        let data_len = core.data.reserved_pages() * crate::storage::page::PAGE_BYTES;
+        let data_len = core.data.reserved_pages() * PAGE_BYTES;
         for first in core.wal.segment_lsns() {
             if first > stop || first + SEGMENT_SPAN <= start {
                 continue;

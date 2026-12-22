@@ -8,10 +8,12 @@
 //! - `create`, `rename` and `remove` act on the wrapped storage at once but
 //!   stay undoable until `sync_dir` on their directory. A replaced or
 //!   removed file is kept under a hidden backup name until then.
-//! - [`FaultStorage::crash`] drops all unsynced state, or keeps a seeded
-//!   random subset of it, or tears unsynced writes at 512-byte boundaries.
-//!   Of the unsynced namespace changes it keeps none ([`Crash::DropAll`]) or
-//!   a seeded prefix, in the order they were made (the other modes), and
+//! - [`FaultStorage::crash`] drops all unsynced state, or keeps all of it,
+//!   as when only the process dies, or keeps a seeded random subset of it,
+//!   or tears unsynced writes at 512-byte boundaries.
+//!   Of the unsynced namespace changes it keeps none ([`Crash::DropAll`]),
+//!   all ([`Crash::KeepAll`]) or a seeded prefix, in the order they were
+//!   made (the other modes), and
 //!   undoes the rest: a journaling file system commits metadata changes in
 //!   order, so a crash can keep an unsynced `create` or `rename` but not a
 //!   later one without an earlier one (basis not verified here against the
@@ -25,8 +27,8 @@
 //!   them. PostgreSQL documents this: the data may be "entirely forgotten"
 //!   and a retry "may be reported as successful" (R-PG
 //!   `doc/src/sgml/config.sgml:12258-12264`).
-//! - After the `k`-th crash-point call (`write_at`, `sync_data`,
-//!   `sync_dir`, `rename`, `create`, `remove`), every call fails with `EIO`
+//! - After the `k`-th crash-point call (`write_at`, `reserve`,
+//!   `sync_data`, `sync_dir`, `rename`, `create`, `remove`), every call fails with `EIO`
 //!   until [`FaultStorage::crash`]: the process "stops" right after that
 //!   call (TS-30 R1, [`FaultStorage::crash_after`]). SQLite's crash VFS and
 //!   Turso's simulator crash at a chosen sync the same way (R-SQLITE
@@ -88,6 +90,9 @@ const SECTOR: u64 = 512;
 pub(crate) enum Crash {
     /// Keeps nothing.
     DropAll,
+    /// Keeps every unsynced operation and namespace change: the process was
+    /// killed and the operating system went on (rmp #378).
+    KeepAll,
     /// Keeps each unsynced operation with probability 1/2, in order, and a
     /// seeded prefix of the unsynced namespace changes.
     KeepRandom { seed: u64 },
@@ -125,7 +130,7 @@ impl Kind {
 
     /// Whether a call of this kind is a crash point (TS-30 R1, rmp #20).
     fn is_crash_point(self) -> bool {
-        !matches!(self, Kind::ReadAt | Kind::Reserve)
+        !matches!(self, Kind::ReadAt)
     }
 }
 
@@ -138,6 +143,8 @@ pub(crate) enum Fault {
     NoSpace,
     /// `EDQUOT`: a quota is exceeded (rmp #251).
     Quota,
+    /// `EINTR`: a signal interrupted the call (rmp #402).
+    Interrupted,
 }
 
 impl Fault {
@@ -146,6 +153,7 @@ impl Fault {
             Fault::Eio => Errno::IO.into(),
             Fault::NoSpace => Errno::NOSPC.into(),
             Fault::Quota => Errno::DQUOT.into(),
+            Fault::Interrupted => Errno::INTR.into(),
         }
     }
 }
@@ -633,13 +641,15 @@ impl FaultStorage {
         let mut keys: Vec<u64> = st.files.keys().copied().collect();
         keys.sort_unstable();
         let mut rng = match mode {
-            Crash::DropAll => None,
+            Crash::DropAll | Crash::KeepAll => None,
             Crash::KeepRandom { seed } | Crash::Tear { seed } => {
                 Some(ChaCha8Rng::seed_from_u64(seed))
             }
         };
         for key in keys {
-            let Some(rng) = rng.as_mut() else { break };
+            if matches!(mode, Crash::DropAll) {
+                break;
+            }
             // A file whose last handle was dropped is reopened where it is
             // now: under its path, or its backup name once removed.
             let file = &st.files[&key];
@@ -658,13 +668,14 @@ impl FaultStorage {
             }
             let file = &st.files[&key];
             for op in &file.ops {
-                match (mode, op) {
-                    (Crash::KeepRandom { .. }, _) => {
+                match (mode, op, rng.as_mut()) {
+                    (Crash::KeepAll, _, _) => file.apply(op)?,
+                    (Crash::KeepRandom { .. }, _, Some(rng)) => {
                         if rng.random_bool(0.5) {
                             file.apply(op)?;
                         }
                     }
-                    (Crash::Tear { .. }, Op::Write(offset, data)) => {
+                    (Crash::Tear { .. }, Op::Write(offset, data), Some(rng)) => {
                         let end = offset + data.len() as u64;
                         let mut start = *offset;
                         while start < end {
@@ -680,11 +691,13 @@ impl FaultStorage {
                 }
             }
         }
-        // A seeded prefix of the namespace changes survives; the rest is
-        // undone, newest first.
-        let kept = rng
-            .as_mut()
-            .map_or(0, |rng| rng.random_range(0..=st.pending.len()));
+        // A prefix of the namespace changes survives: none, all or a seeded
+        // one; the rest is undone, newest first.
+        let kept = match rng.as_mut() {
+            Some(rng) => rng.random_range(0..=st.pending.len()),
+            None if matches!(mode, Crash::KeepAll) => st.pending.len(),
+            None => 0,
+        };
         let undone = st.pending.split_off(kept);
         for change in undone.into_iter().rev() {
             match change {
@@ -1327,6 +1340,35 @@ mod tests {
         }
     }
 
+    /// rmp #378: [`Crash::KeepAll`] keeps every unsynced operation and
+    /// namespace change, as a killed process leaves them, and the old
+    /// handles still fail.
+    #[test]
+    fn crash_that_keeps_all_keeps_every_unsynced_change() {
+        for dir in test_dirs() {
+            let d = dir.path();
+            let s = fault();
+            let file = durable_file(&s, d, &[1; 1024]);
+            file.write_at(&[2; 512], 256).unwrap();
+            file.reserve(1024, 1024).unwrap();
+            file.write_at(&[3; 512], 1024).unwrap();
+            s.create(&d.join("new")).unwrap().write_at(b"n", 0).unwrap();
+            s.rename(&d.join("new"), &d.join("named")).unwrap();
+            s.create(&d.join("gone")).unwrap();
+            s.sync_dir(d).unwrap();
+            s.remove(&d.join("gone")).unwrap();
+            s.crash(Crash::KeepAll).unwrap();
+            let got = durable(&d.join("f")).unwrap();
+            assert_eq!(got.len(), 2048);
+            assert_eq!(got[..256], [1; 256]);
+            assert_eq!(got[256..768], [2; 512]);
+            assert_eq!(got[1024..1536], [3; 512]);
+            assert_eq!(durable(&d.join("named")).unwrap(), b"n");
+            assert_eq!(FsStorage.list(d).unwrap(), ["f", "named"]);
+            assert!(file.read_at(&mut [0; 1], 0).is_err());
+        }
+    }
+
     /// rmp #238: the wrapped handle of a file closes with its last handle.
     /// Ten files created, written without a sync, closed and removed, as
     /// the crate's spill files are, open under a limit of two wrapped
@@ -1584,12 +1626,13 @@ mod tests {
     fn the_nth_call_of_each_kind_fails_without_effect() {
         for dir in test_dirs() {
             let d = dir.path();
-            for fault_kind in [Fault::Eio, Fault::NoSpace, Fault::Quota] {
+            for fault_kind in [Fault::Eio, Fault::NoSpace, Fault::Quota, Fault::Interrupted] {
                 let s = fault();
                 let want = |e: io::Error| match fault_kind {
                     Fault::Eio => assert_eq!(e.raw_os_error(), Some(Errno::IO.raw_os_error())),
                     Fault::NoSpace => assert_eq!(e.kind(), io::ErrorKind::StorageFull),
                     Fault::Quota => assert_eq!(e.kind(), io::ErrorKind::QuotaExceeded),
+                    Fault::Interrupted => assert_eq!(e.kind(), io::ErrorKind::Interrupted),
                 };
                 let n = |k: Kind| s.count(k) + 1;
                 s.fail_nth(Kind::Create, n(Kind::Create), fault_kind);

@@ -169,8 +169,8 @@ impl Reader<'_> {
 ///
 /// # Errors
 ///
-/// [`Error::Corruption`] for a missing segment (step 4) or a corrupt WAL
-/// (step 5); [`Error::Io`].
+/// [`Error::Corruption`] for a missing segment or one of a wrong length
+/// (step 4) or a corrupt WAL (step 5); [`Error::Io`].
 pub(crate) fn scan(
     storage: &dyn Storage,
     location: &Path,
@@ -183,7 +183,20 @@ pub(crate) fn scan(
         if let Some((g, lsn)) = wal::parse_segment_name(&name)
             && g == generation
         {
-            segments.insert(lsn, storage.open(&location.join(&name))?);
+            let file = storage.open(&location.join(&name))?;
+            // A segment gets its name only once it is whole and synced
+            // (`Wal::create_segment`), so a crash never leaves another
+            // length: commits after a cut would be lost without a word, as
+            // a cut segment reads like the end of the log (rmp #389).
+            let len = file.len()?;
+            if len != wal::SEGMENT_SIZE {
+                return Err(Error::Corruption(format!(
+                    "WAL segment {} is {len} bytes long instead of {}",
+                    wal::segment_name(generation, lsn),
+                    wal::SEGMENT_SIZE
+                )));
+            }
+            segments.insert(lsn, file);
         }
     }
     let base = Counters {
@@ -479,6 +492,48 @@ pub(crate) fn redo(
     Ok(applied)
 }
 
+/// Removes from `pages` every page of which the WAL from `from` to `to`,
+/// two group ends of the open database's log, holds a full-page image.
+///
+/// # Errors
+///
+/// As [`redo`]; [`Error::Io`] opening a segment.
+pub(crate) fn drop_imaged(
+    core: &super::engine::Core,
+    from: u64,
+    to: u64,
+    pages: &mut std::collections::BTreeSet<u64>,
+) -> Result<()> {
+    let segments = open_segments(core, from, to)?;
+    let _buffers = core.pool.reserve((FRAME_SIZE + MAX_RECORD) as u64)?;
+    let reader = Reader {
+        segments: &segments,
+        end: u64::MAX,
+    };
+    walk(reader, from, to, |ev| {
+        if let Event::Record(Record::Fpi { page, .. }, _) = ev {
+            pages.remove(page);
+        }
+        Ok(())
+    })
+}
+
+/// The segments of the open database that hold an LSN in `from..to`,
+/// opened for reading, by first LSN.
+fn open_segments(
+    core: &super::engine::Core,
+    from: u64,
+    to: u64,
+) -> Result<BTreeMap<u64, Box<dyn StorageFile>>> {
+    let mut segments = BTreeMap::new();
+    for first in core.wal.segment_lsns() {
+        if first + SEGMENT_SPAN > from && first < to {
+            segments.insert(first, core.storage.open(&core.wal.segment_path(first))?);
+        }
+    }
+    Ok(segments)
+}
+
 /// The logical records of the large commit `l` (TS-16 Large path), in log
 /// order, read from the WAL segments of `core`'s generation: each `L_TREE`
 /// as `Logical::Tree`, each `L_DEL` and each `L_PUT` whose parts are
@@ -493,12 +548,7 @@ pub(crate) fn logical_records(
     l: LargeCommit,
     mut f: impl FnMut(Logical<'_>) -> Result<()>,
 ) -> Result<()> {
-    let mut segments = BTreeMap::new();
-    for first in core.wal.segment_lsns() {
-        if first + SEGMENT_SPAN > l.start && first <= l.commit {
-            segments.insert(first, core.storage.open(&core.wal.segment_path(first))?);
-        }
-    }
+    let segments = open_segments(core, l.start, l.commit + FRAME_BYTES)?;
     let _buffers = core.pool.reserve((FRAME_SIZE + MAX_RECORD) as u64)?;
     let reader = Reader {
         segments: &segments,

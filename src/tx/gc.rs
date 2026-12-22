@@ -56,6 +56,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use super::mvcc;
+use crate::obs::names::transactions::GC_FAILURES;
 use crate::storage::btree::{CommitLatch, FREE_BATCH_PAGES, Store, Tree, decode_garbage_key};
 use crate::storage::engine::Core;
 use crate::storage::error::Result;
@@ -415,8 +416,22 @@ pub(crate) fn run_thread(core: &crate::sync::Arc<Core>, interval: Duration, firs
         if *paused {
             continue;
         }
-        let _ = pass(core);
-        // A failed recount leaves its counter: the next wake retries it.
-        let _ = crate::index::refresh_distinct(core, false);
+        // A failed pass is undone and its garbage stays for the next one; a
+        // failed recount leaves its counter: the next wake retries it.
+        for r in [
+            pass(core).map(drop),
+            crate::index::refresh_distinct(core, false).map(drop),
+        ] {
+            if let Err(e) = r {
+                core.sink.counter(GC_FAILURES, 1);
+                tracing::error!(
+                    target: "lpg::background",
+                    thread = "lpg-gc",
+                    error = %e,
+                    unusable = core.health.is_unusable(),
+                    "a garbage-collection pass failed"
+                );
+            }
+        }
     }
 }

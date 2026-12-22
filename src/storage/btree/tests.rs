@@ -1557,3 +1557,147 @@ fn a_bulk_read_takes_a_ring_only_above_a_quarter_of_the_pool() {
     );
     assert!(s.bulk_ring(large).unwrap(), "the large tree through a ring");
 }
+
+/// How [`damage_chain`] damages the overflow chain of a value.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum ChainDamage {
+    /// The first page links to itself.
+    SelfCycle,
+    /// The second page links back to the first.
+    TwoPageCycle,
+    /// The chain is whole.
+    None,
+}
+
+/// The value of [`damaged_chain`]: an overflow chain of five pages.
+const CHAIN_VALUE: usize = 4 * node::OVERFLOW_CAP + 100;
+
+/// A database whose tree holds `big`, a value on an overflow chain damaged
+/// as `how`, whose leaf stores the length `len`.
+fn damaged_chain(dir: &std::path::Path, how: ChainDamage, len: u64) -> (Engine, Tree) {
+    let e = engine(dir, 32 << 20);
+    crate::tx::tests::pause_gc(&e);
+    let s = e.store();
+    let tree = s.create_tree().unwrap();
+    put(&s, tree, b"big", &vec![7u8; CHAIN_VALUE]);
+    let first = {
+        let pin = e.pool().fetch(tree.root()).unwrap();
+        let mut g = pin.write().unwrap();
+        let mut es = node::Entries::default();
+        node::leaf_decode(&g, 0, &mut es).unwrap();
+        let node::Value::Overflow { first, .. } = es.value(0) else {
+            panic!("precondition: the value has an overflow chain");
+        };
+        let mut damaged = node::Entries::default();
+        damaged.push(b"big", node::Value::Overflow { len, first });
+        let at = node::Place {
+            tree: tree.id(),
+            level: 0,
+            high_key: None,
+            right: node::NONE,
+        };
+        let n = damaged.len();
+        let mut enc = node::Encoder::default();
+        assert!(node::write_leaf(&mut g, at, &damaged, 0..n, &mut enc));
+        first
+    };
+    let relink = |p: u64, to: u64| {
+        let pin = e.pool().fetch(p).unwrap();
+        let mut g = pin.write().unwrap();
+        let data = node::overflow(&g).unwrap().1.to_vec();
+        node::write_overflow(&mut g, tree.id(), to, &data);
+    };
+    match how {
+        ChainDamage::SelfCycle => relink(first, first),
+        ChainDamage::TwoPageCycle => {
+            let second = {
+                let pin = e.pool().fetch(first).unwrap();
+                let g = pin.read().unwrap();
+                node::overflow(&g).unwrap().0
+            };
+            relink(second, first);
+        }
+        ChainDamage::None => {}
+    }
+    (e, tree)
+}
+
+/// rmp #397: an overflow chain that comes back to one of its pages, and a
+/// stored length the chain does not have, up to one no memory could hold,
+/// are corruption for every path that walks a chain: a read, the free of a
+/// deleted and of a replaced value, the free of a dropped tree and the
+/// replacement of a tree's pages by a bulk build. Each ends within
+/// 16 MiB of heap; before the fix a cycle made the read grow its buffer,
+/// and the frees go round, without end.
+#[test]
+fn a_damaged_overflow_chain_is_corruption_in_bounded_memory() {
+    const PATHS: [&str; 5] = ["read", "delete", "replace", "drop", "rebuild"];
+    let whole = CHAIN_VALUE as u64;
+    let cases = [
+        (ChainDamage::SelfCycle, whole),
+        (ChainDamage::SelfCycle, 1 << 40),
+        (ChainDamage::TwoPageCycle, whole),
+        (ChainDamage::TwoPageCycle, 1 << 40),
+        (ChainDamage::None, 1 << 40),
+        // Shorter by a page than its chain.
+        (ChainDamage::None, whole - node::OVERFLOW_CAP as u64),
+    ];
+    let all = cases.iter().flat_map(|&c| PATHS.map(|p| (c, p)));
+    // A length wrong within its last page needs the same pages: a free
+    // takes the right ones, and only a read meets the difference.
+    let within = [((ChainDamage::None, whole + 1), "read")];
+    for ((how, len), path) in all.chain(within) {
+        let what = format!("{how:?}, stored length {len}, {path}");
+        let dir = crate::test_support::graph_dir();
+        let (e, tree) = damaged_chain(dir.path(), how, len);
+        let s = e.store();
+        if path == "drop" {
+            let mut tx = e.begin(crate::tx::Isolation::Serializable).unwrap();
+            tx.drop_tree(tree).unwrap();
+            tx.commit().unwrap();
+        }
+        let write = |value| {
+            s.apply(&[Write {
+                tree,
+                key: b"big",
+                value,
+                stamp: 0,
+            }])
+            .map(drop)
+        };
+        let mut r = Ok(());
+        let heap = allocation_counter::measure(|| {
+            r = match path {
+                "read" => s.get(tree, b"big", &mut Vec::new()).map(drop),
+                "delete" => write(None),
+                "replace" => write(Some(b"small")),
+                "drop" => crate::tx::gc::pass(e.core()).map(drop),
+                _ => {
+                    let mut empty = Nothing;
+                    e.bulk_build_pages_as(&mut empty, tree.id())
+                        .and_then(|b| b.install_replacing(tree, || true))
+                        .map(drop)
+                }
+            };
+        });
+        assert!(
+            matches!(&r, Err(Error::Corruption(m)) if m.contains("overflow")),
+            "{what}: {r:?}"
+        );
+        assert!(e.check().is_err(), "{what}: the database is still usable");
+        assert!(
+            heap.bytes_max < 16 << 20,
+            "{what}: {} bytes of heap",
+            heap.bytes_max
+        );
+    }
+}
+
+/// A source without entries.
+struct Nothing;
+
+impl super::bulk::SortedEntries for Nothing {
+    fn next_entry(&mut self) -> Result<Option<(&[u8], &[u8])>> {
+        Ok(None)
+    }
+}

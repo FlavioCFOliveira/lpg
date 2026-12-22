@@ -49,6 +49,22 @@ pub(crate) fn create_or_truncate(
     }
 }
 
+/// Fills `buf` from `from` at `at`.
+///
+/// # Errors
+///
+/// [`Error::Io`] for a failed or short read.
+pub(crate) fn read_whole(from: &dyn StorageFile, buf: &mut [u8], at: u64) -> Result<()> {
+    if from.read_at(buf, at)? < buf.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "source file shorter than expected",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Copies `len` bytes from `from` at `src` to `to` at `dst` through `buf`,
 /// and returns the CRC-32C of the bytes, continuing `crc`. A failed or
 /// short read of `from` is passed through `read_failed`, so that a backup
@@ -71,18 +87,7 @@ pub(crate) fn copy_range(
     let mut done = 0;
     while done < len {
         let n = (len - done).min(buf.len() as u64) as usize;
-        let got = from
-            .read_at(&mut buf[..n], src + done)
-            .map_err(|e| read_failed(e.into()))?;
-        if got < n {
-            return Err(read_failed(
-                io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "source file shorter than expected",
-                )
-                .into(),
-            ));
-        }
+        read_whole(from, &mut buf[..n], src + done).map_err(read_failed)?;
         to.write_at(&buf[..n], dst + done)?;
         crc = crc32c::crc32c_append(crc, &buf[..n]);
         done += n as u64;

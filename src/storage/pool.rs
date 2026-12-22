@@ -1625,7 +1625,14 @@ impl Pool {
                 continue;
             }
             if let Err(e) = self.clean() {
-                let _ = self.health.fail(e);
+                let e = self.health.fail(e);
+                tracing::error!(
+                    target: "lpg::background",
+                    thread = "lpg-cleaner",
+                    error = %e,
+                    unusable = true,
+                    "a round of the buffer cleaner failed"
+                );
             }
         }
     }

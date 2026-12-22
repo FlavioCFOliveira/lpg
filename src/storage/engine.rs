@@ -315,7 +315,8 @@ pub(crate) struct Core {
     /// after a memory refusal (rmp #135).
     #[cfg(test)]
     pub(crate) large_retries: AtomicU64,
-    /// Tests only: internal batches of the last large commit's apply.
+    /// Tests only: internal batches of the last large commit's apply, or of
+    /// its re-apply at open.
     #[cfg(test)]
     pub(crate) large_batches: AtomicU64,
     /// Tests only: the last large commit's reserve: height bound, copy
@@ -465,6 +466,41 @@ fn take_lock(storage: &dyn Storage, path: &Path) -> Result<Box<dyn StorageLock>>
 /// Whether the location holds `CONTROL`, that is a database (TS-05).
 fn has_control(storage: &dyn Storage, location: &Path) -> Result<bool> {
     Ok(storage.list(location)?.iter().any(|n| n == CONTROL))
+}
+
+/// Runs the body `f` of the background thread `name`. A panic of it does
+/// not end the thread unnoticed (TS-02 Background threads): it sets the
+/// unusable latch, so later operations fail instead of running without the
+/// thread, and is reported as a `tracing` event of target
+/// `lpg::background`.
+///
+/// Unwind safety: what the body shares with other threads is used by them
+/// only while the latch is clear.
+///
+/// # Errors
+///
+/// [`Error::Unusable`] if `f` panicked.
+pub(crate) fn guard_thread<T>(
+    health: &super::error::Health,
+    name: &'static str,
+    f: impl FnOnce() -> T,
+) -> Result<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| {
+        let e = health.fail(Error::Unusable);
+        let message = p
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| p.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("no message");
+        tracing::error!(
+            target: "lpg::background",
+            thread = name,
+            panic = message,
+            unusable = true,
+            "a background thread panicked"
+        );
+        e
+    })
 }
 
 impl Engine {
@@ -961,6 +997,9 @@ impl Engine {
         // from its logical records, before the catalog is read (TS-16 Large
         // path, re-apply).
         if let Some(l) = large {
+            // Its groups need this open's salt: a crash before the open
+            // checkpoint must leave them part of the log (rmp #378).
+            checkpoint::claim_salt(&core)?;
             crate::tx::commit::reapply(&core, l)?;
         }
         // Step 7: the catalog and the statistics.
@@ -1032,10 +1071,14 @@ impl Engine {
         self.core.clone()
     }
 
-    fn spawn(&mut self, name: &str, f: impl FnOnce() + Send + 'static) -> Result<()> {
+    fn spawn(&mut self, name: &'static str, f: impl FnOnce() + Send + 'static) -> Result<()> {
+        let core = self.core.clone();
         let handle = crate::sync::thread::Builder::new()
             .name(name.to_owned())
-            .spawn(f)?;
+            .spawn(move || {
+                // The error is latched and reported there.
+                let _ = guard_thread(&core.health, name, f);
+            })?;
         self.threads.push(handle);
         Ok(())
     }

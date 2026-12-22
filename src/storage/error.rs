@@ -288,11 +288,20 @@ impl From<io::Error> for Error {
     }
 }
 
+/// Whether `e` reports that no space is left: `ENOSPC`, or `EDQUOT`, the
+/// same condition for a user, group or project with a quota (FR-REC-007).
+pub(crate) fn is_no_space(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
+}
+
 impl Error {
-    /// Whether this is a reservation ENOSPC, the one I/O failure that leaves
-    /// the database usable (TS-05, TS-12).
+    /// Whether this is a reservation that found no space ([`is_no_space`]),
+    /// the one I/O failure that leaves the database usable (TS-05, TS-12).
     pub(crate) fn is_no_space(&self) -> bool {
-        matches!(self, Error::Io(e) if e.kind() == io::ErrorKind::StorageFull)
+        matches!(self, Error::Io(e) if is_no_space(e))
     }
 
     /// The GQLSTATUS code of the error while the database is open
@@ -514,8 +523,9 @@ mod tests {
     }
 
     #[test]
-    fn only_storage_full_is_no_space() {
+    fn only_a_full_storage_or_quota_is_no_space() {
         assert!(Error::Io(io::ErrorKind::StorageFull.into()).is_no_space());
+        assert!(Error::Io(io::ErrorKind::QuotaExceeded.into()).is_no_space());
         assert!(!Error::Io(io::ErrorKind::Other.into()).is_no_space());
         assert!(!Error::Unusable.is_no_space());
     }

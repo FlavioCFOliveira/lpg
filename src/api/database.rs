@@ -48,8 +48,17 @@ pub struct Options {
     /// the crate's [`crate::storage::FsStorage`], or a wrapper of it that
     /// forwards that call. Another storage keeps its temporary files in
     /// the database's `tmp` subfolder. In each directory the files live
-    /// in a subfolder private to the process and the database, removed
-    /// when the database opens.
+    /// in a subfolder private to the process and the database, named
+    /// `lpg-<dev>-<ino>.<pid>`: the device and inode numbers of the
+    /// database directory, in hexadecimal, and the process identifier.
+    ///
+    /// The subfolder is removed when the database closes or is dropped. A
+    /// process that is killed leaves it, with its files; the next open of
+    /// the same database removes it from the directories that open uses
+    /// or detects. When the database is deleted instead, nothing removes
+    /// it: delete a subfolder of that form whose process `<pid>` no longer
+    /// runs. The files in it hold data of the database and are readable by
+    /// the process's user only.
     pub temp_dirs: Option<Vec<PathBuf>>,
 }
 

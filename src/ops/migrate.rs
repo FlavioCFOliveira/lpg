@@ -279,7 +279,7 @@ fn write_converted(
         )));
     }
     let new = s.create(path)?;
-    new.reserve(0, old_len)?;
+    crate::storage::reserve(&*new, 0, old_len)?;
     let mut buf = vec![0u8; COPY_BUFFER];
     let per = (COPY_BUFFER / PAGE_SIZE) as u64;
     let mut p = 0;
