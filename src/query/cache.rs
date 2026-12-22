@@ -64,7 +64,7 @@ use crate::query::binder::SessionCtx;
 use crate::query::plan::Consult;
 use crate::storage::btree::Tree;
 use crate::storage::memory::Reservation;
-use crate::sync::{Arc, Mutex, PoisonError};
+use crate::sync::{Arc, Mutex, MutexGuard};
 use crate::tx::Transaction;
 use crate::tx::conflict::Interval;
 use crate::types::Value;
@@ -213,10 +213,27 @@ impl<T> std::fmt::Debug for PlanCache<T> {
 }
 
 impl<T> PlanCache<T> {
+    /// The cache, locked. A thread that panicked under the lock may have
+    /// left the map and its counts apart, so the cache starts empty again:
+    /// its statements are compiled again.
+    fn lru(&self) -> MutexGuard<'_, Lru<T>> {
+        self.lru.lock().unwrap_or_else(|poisoned| {
+            let mut g = poisoned.into_inner();
+            g.map.clear();
+            g.len = 0;
+            g.bytes = 0;
+            // The model checkers' mutexes stay poisoned: every later use
+            // then empties the cache, which is as correct.
+            #[cfg(not(any(loom, shuttle)))]
+            self.lru.clear_poison();
+            g
+        })
+    }
+
     /// The entry of `text` in `scope`, marked used; counted as a hit or a
     /// miss only by [`PlanCache::count`].
     pub(crate) fn get(&self, text: &str, scope: Scope) -> Option<Arc<Entry<T>>> {
-        let mut g = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut g = self.lru();
         g.clock += 1;
         let now = g.clock;
         let v = g.map.get_mut(text)?;
@@ -228,7 +245,7 @@ impl<T> PlanCache<T> {
     /// An entry of `text` in any scope (its parse is the same in every
     /// scope).
     pub(crate) fn any(&self, text: &str) -> Option<Arc<Entry<T>>> {
-        let g = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
+        let g = self.lru();
         g.map.get(text)?.first().map(|(_, e, _)| e.clone())
     }
 
@@ -268,7 +285,7 @@ impl<T> PlanCache<T> {
         }
         // Room first: the entries evicted release their reservations.
         {
-            let mut g = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut g = self.lru();
             g.remove(text, scope);
             while g.bytes + bytes > budget && g.len > 0 {
                 g.evict();
@@ -286,7 +303,7 @@ impl<T> PlanCache<T> {
             bytes,
             _charge: charge,
         });
-        let mut g = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut g = self.lru();
         g.clock += 1;
         let now = g.clock;
         // Another thread may have kept the same statement meanwhile.
@@ -306,7 +323,7 @@ impl<T> PlanCache<T> {
     /// `false` when the cache is empty. The buffer pool calls it when no
     /// frame can be freed for a reservation (`Pool::set_reclaim`).
     pub(crate) fn evict_one(&self) -> bool {
-        let mut g = self.lru.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut g = self.lru();
         if g.len == 0 {
             return false;
         }
@@ -317,7 +334,7 @@ impl<T> PlanCache<T> {
     /// Entries held (tests).
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.lru.lock().unwrap_or_else(PoisonError::into_inner).len
+        self.lru().len
     }
 }
 

@@ -105,7 +105,7 @@ use std::path::Path;
 // merge tasks of [`Prefetched`].
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use crate::sync::Arc;
+use crate::sync::{Arc, Weak};
 
 use super::Storage;
 use super::btree::MAX_KEY;
@@ -1352,7 +1352,9 @@ pub(crate) struct Prefetched {
     pool: &'static rayon_core::ThreadPool,
     /// The budget a merge task takes a token of; `None`: no budget.
     tasks: Option<crate::workers::Tasks>,
-    core: Arc<super::engine::Core>,
+    /// Weak: a stream held past `close` must not keep the database's files
+    /// open ([`super::spill::SpillDir`]).
+    core: Weak<super::engine::Core>,
     batch: usize,
     tx: Sender<Filled>,
     rx: Receiver<Filled>,
@@ -1450,7 +1452,7 @@ impl Sorted {
             ahead,
             pool,
             tasks: tasks.cloned(),
-            core: engine.core_arc(),
+            core: Arc::downgrade(&engine.core_arc()),
             batch,
             tx,
             rx,
@@ -1486,7 +1488,7 @@ impl Prefetched {
     fn start(&self, token: Option<crate::workers::Token>) {
         let (ahead, core, tx, batch) = (
             Arc::clone(&self.ahead),
-            Arc::clone(&self.core),
+            Weak::clone(&self.core),
             self.tx.clone(),
             self.batch,
         );
@@ -1500,7 +1502,7 @@ impl Prefetched {
 /// merge has ended or the reader is gone.
 fn fill_free(
     ahead: &Ahead,
-    core: &Arc<super::engine::Core>,
+    core: &Weak<super::engine::Core>,
     batch: usize,
     tx: &Sender<Filled>,
     mut token: Option<crate::workers::Token>,
@@ -1579,7 +1581,7 @@ fn fill(
     b: &mut Batch,
     carry: bool,
     batch: usize,
-    core: &Arc<super::engine::Core>,
+    core: &Weak<super::engine::Core>,
 ) -> Result<(bool, bool)> {
     if b.buf.capacity() > batch {
         // Back to the batch size; the growth's reservation goes with it.
@@ -1605,11 +1607,13 @@ fn fill(
 
 /// Appends a record to `b`, reserving first what it holds past its
 /// capacity.
-fn put(b: &mut Batch, key: &[u8], value: &[u8], core: &Arc<super::engine::Core>) -> Result<()> {
+fn put(b: &mut Batch, key: &[u8], value: &[u8], core: &Weak<super::engine::Core>) -> Result<()> {
     let len = HEAD + key.len() + value.len();
     let free = b.buf.capacity() - b.buf.len();
     if free < len {
         let more = len - free;
+        // Gone once the database has closed.
+        let core = core.upgrade().ok_or(Error::Unusable)?;
         let r = core.pool.reserve(more as u64)?;
         match &mut b.extra {
             Some(h) => h.absorb(r),

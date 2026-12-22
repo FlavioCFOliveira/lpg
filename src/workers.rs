@@ -95,6 +95,11 @@ pub(crate) fn pool() -> Option<&'static rayon_core::ThreadPool> {
     Some(POOL.get_or_init(|| p))
 }
 
+/// Tests: the next task [`run_shared`] spawns panics.
+#[cfg(test)]
+pub(crate) static PANIC_ONE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(test)]
 std::thread_local! {
     /// Tests: the next this many pool starts on this thread fail, as a
@@ -244,6 +249,11 @@ pub(crate) fn run_shared(k: usize, tasks: Option<&Tasks>, body: impl Fn(usize) +
             };
             s.spawn(move |_| {
                 let _statement = crate::storage::counters::enter_statement(statement);
+                #[cfg(test)]
+                assert!(
+                    !PANIC_ONE.swap(false, Ordering::SeqCst),
+                    "a test panic in a worker"
+                );
                 body(w);
                 drop(token);
             });

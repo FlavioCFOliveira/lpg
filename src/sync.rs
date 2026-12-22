@@ -14,7 +14,7 @@
 //!   crate holds `Arc<dyn Storage>` and `Arc<dyn MetricsSink>`; `shuttle`
 //!   re-exports `std`'s `Arc` itself (`shuttle-std` 0.1.2
 //!   `src/sync/mod.rs:25`). `loom`'s `Arc` only adds leak checks, which no
-//!   model here needs.
+//!   model here needs. `Weak` goes with it.
 //! - `PoisonError`, `TryLockError`: both checkers use `std`'s
 //!   (`loom` 0.7.2 `src/sync/mod.rs:20`, `shuttle-std` 0.1.2
 //!   `src/sync/mod.rs:22`).
@@ -55,7 +55,7 @@
 //! > TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 //! > SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-pub(crate) use std::sync::{Arc, PoisonError, TryLockError};
+pub(crate) use std::sync::{Arc, PoisonError, TryLockError, Weak};
 #[cfg(test)]
 pub(crate) use std::sync::{Barrier, mpsc};
 

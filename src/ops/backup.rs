@@ -29,7 +29,7 @@
 //! cover them.
 //!
 //! - A backup and the bulk build of a fast initial load exclude each other
-//!   for their whole run ([`crate::storage::engine::Core::backup_or_load`]):
+//!   for their whole run ([`crate::tx::bulk_latch`]):
 //!   a backup requested while a fast load runs fails with
 //!   [`Error::LoadRunning`] before it writes anything (FR-OPS-001); a fast
 //!   load requested while a backup runs waits until the backup ends
@@ -37,7 +37,7 @@
 //! - An index build or a constraint's owned-index build runs during a
 //!   backup. Only the commits that make its unlogged pages part of the
 //!   database, its install and each step of its release, exclude a backup
-//!   ([`crate::storage::engine::Core::backup_or_install`]): the backup
+//!   ([`crate::tx::bulk_latch`]): the backup
 //!   waits for the steps in progress, and a step waits for the backup. So
 //!   no such commit lies in the copied WAL range. A build whose install
 //!   precedes the backup has its pages written and synced before it, so the
@@ -51,6 +51,14 @@
 //!   `storage/innobase/log/log0recv.cc:1641-1650`, `MLOG_INDEX_LOAD`;
 //!   `sql/lock.cc:754-763`, DDL takes `BACKUP_LOCK` in intention-exclusive
 //!   mode; GPL, studied only).
+//!
+//! - A request whose build is stopped during a backup leaves the build's
+//!   pages to the backup, which releases them once its range has ended.
+//!
+//! **Stops.** A backup checks its status before each chunk it copies and
+//! before it writes the `MANIFEST`, so that `close` ends one that is still
+//! running at its timeout: the artefact then has no `MANIFEST` and is
+//! incomplete.
 //!
 //! This is PostgreSQL's base backup: a checkpoint, a copy of the files
 //! while the server runs, and the WAL from the backup's start to its stop
@@ -111,6 +119,7 @@ use crate::storage::error::{Error, Result};
 use crate::storage::page::{self, PAGE_BYTES, PAGE_SIZE};
 use crate::storage::wal::{SEGMENT_SPAN, segment_name};
 use crate::storage::{Storage, StorageFile, checkpoint, recovery};
+use crate::tx::bulk_latch::LoadGuard;
 
 /// Name of the completion marker.
 pub(crate) const MANIFEST: &str = "MANIFEST";
@@ -342,6 +351,24 @@ impl PageCheck<'_> {
     }
 }
 
+/// The latches of a backup ([`crate::tx::bulk_latch`]). Dropped, it lets the
+/// steps of bulk builds start again and releases the builds left to it,
+/// before it lets a fast load start.
+struct Latches<'a> {
+    engine: &'a Engine,
+    _load: LoadGuard<'a>,
+}
+
+impl Drop for Latches<'_> {
+    fn drop(&mut self) {
+        for owner in self.engine.core().mvcc.locks.bulk.end_backup() {
+            // A failure leaves the record, whose pages the next open
+            // releases.
+            let _ = self.engine.release_build(owner);
+        }
+    }
+}
+
 impl Engine {
     /// Backs the open database up into `target`, an existing, empty
     /// directory of the database's storage (TS-26; module documentation).
@@ -354,7 +381,8 @@ impl Engine {
     ///
     /// [`Error::InvalidArgument`] if `target` holds any entry, and
     /// [`Error::LoadRunning`] if a fast initial load runs, both without
-    /// waiting and before anything is written; [`Error::Corruption`] for a
+    /// waiting and before anything is written; [`Error::Stopped`] once the
+    /// handle's request is stopped; [`Error::Corruption`] for a
     /// damaged page of the data file, which sets the unusable latch
     /// (FR-REC-005); [`Error::Unusable`]; errors of the checkpoint,
     /// which set the unusable latch; [`Error::Io`] for a failed read of the
@@ -369,11 +397,17 @@ impl Engine {
             return Err(Error::InvalidArgument("the backup target is not empty"));
         }
         // FR-OPS-001: fail, do not wait, while a fast load holds the latch.
-        let Some(_load) = core.try_backup_or_load() else {
+        let bulk = &core.mvcc.locks.bulk;
+        let Some(load) = bulk.try_load() else {
             return Err(Error::LoadRunning);
         };
         // No install or release step of a bulk build commits until the end.
-        let _installs = core.backup_installs();
+        bulk.begin_backup();
+        let _latches = Latches {
+            engine: self,
+            _load: load,
+        };
+        bulk.no_step(|| self.status().and_then(|s| s.reason()))?;
         let began = Instant::now();
         // A failed read of the database sets the unusable latch (TS-12).
         let read_failed = |e: Error| core.health.fail(e);
@@ -427,6 +461,7 @@ impl Engine {
         let mut crc = 0;
         let mut at = 0;
         while at < len {
+            self.check_stopped()?;
             let n = (len - at).min(COPY_BUFFER as u64);
             let chunk = &mut buf[..n as usize];
             read_whole(&*src, chunk, at).map_err(read_failed)?;
@@ -457,16 +492,22 @@ impl Engine {
                 .open(&core.wal.segment_path(first))
                 .map_err(|e| read_failed(e.into()))?;
             let f = s.create(&target.join(&name))?;
-            let crc = copy_range(
-                &*seg,
-                from - first,
-                &*f,
-                0,
-                to - from,
-                &mut buf,
-                0,
-                &read_failed,
-            )?;
+            let (mut crc, mut at) = (0, 0);
+            while at < to - from {
+                self.check_stopped()?;
+                let n = (to - from - at).min(COPY_BUFFER as u64);
+                crc = copy_range(
+                    &*seg,
+                    from - first + at,
+                    &*f,
+                    at,
+                    n,
+                    &mut buf,
+                    crc,
+                    &read_failed,
+                )?;
+                at += n;
+            }
             files.push(FileEntry {
                 name,
                 len: to - from,
@@ -479,9 +520,12 @@ impl Engine {
         let held = began.elapsed();
         // Step 5.
         for f in &out {
+            self.check_stopped()?;
             f.sync_data()?;
         }
         s.sync_dir(target)?;
+        // The last point a stop can end the backup at.
+        self.begin_commit()?;
         let manifest = Manifest {
             format_version: control.format_version,
             uuid: control.uuid,

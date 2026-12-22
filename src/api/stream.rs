@@ -10,13 +10,17 @@
 //! stream dropped before its end drops the cursor, which releases the
 //! statement's memory, and rolls back a transaction the request would have
 //! ended; the session's explicit transaction stays active.
+//!
+//! The thread that ran the last batch, or a batch that failed or whose
+//! statement was stopped, drops the cursor before it returns: what a stream
+//! keeps after its end is its rows' names and its summary.
 
 use std::collections::VecDeque;
 use std::time::Instant;
 
 use super::database::{DbInner, TxShared};
 use super::session::{Busy, Owned, SessionInner, open_request, stoppable};
-use super::{Parameters, blocking};
+use super::threads::{self, Lane, Reply};
 use crate::error::Error;
 use crate::gqlstatus::{GqlStatus, codes};
 use crate::obs::names::query_execution;
@@ -26,6 +30,7 @@ use crate::query::plan::Description;
 use crate::storage::counters;
 use crate::sync::Arc;
 use crate::types::Value;
+use crate::types::limits::Given;
 use crate::types::record::value_size;
 
 /// What the end of a request does to its transaction.
@@ -110,6 +115,9 @@ struct Progress {
     /// (NFR-PERF-007), measured by PROFILE; for the conformance runner.
     #[cfg(test)]
     max_running: usize,
+    /// Rows produced by its scans.
+    #[cfg(test)]
+    scan_rows: u64,
 }
 
 /// The outcome of one blocking step.
@@ -117,6 +125,10 @@ enum Step {
     Rows(Batch),
     Done(Box<Summary>),
 }
+
+/// What a pull returns from its thread: the cursor, unless the statement
+/// has ended, its progress and its outcome.
+type Pulled = (Option<Cursor>, Progress, Result<Step, Error>);
 
 /// The rows of a statement (FR-API-010).
 ///
@@ -127,6 +139,9 @@ pub struct ResultStream {
     // Dropped in this order: the cursor's memory, then the transaction the
     // request must end, then the session's busy flag.
     cursor: Option<Cursor>,
+    /// The pull that runs, or whose outcome a dropped `next()` did not
+    /// take.
+    pull: Option<Reply<Pulled>>,
     owned: Owned,
     busy: Option<Busy>,
     session: Arc<SessionInner>,
@@ -177,6 +192,7 @@ fn step(
         #[cfg(test)]
         {
             p.max_running = p.max_running.max(cursor.max_running().unwrap_or(0));
+            p.scan_rows = cursor.scan_rows();
         }
         let after = counters::current();
         p.hits += after.hits - before.hits;
@@ -278,12 +294,23 @@ impl ResultStream {
     pub(crate) async fn start(
         s: &Arc<SessionInner>,
         gql: &str,
-        params: Parameters,
+        params: Given,
         profiling: bool,
         via: Option<&Arc<TxShared>>,
     ) -> Result<ResultStream, Error> {
-        let params = crate::types::limits::Given(params);
-        let busy = s.acquire()?;
+        ResultStream::start_in(s.acquire()?, gql, params, profiling, via).await
+    }
+
+    /// [`ResultStream::start`] for a request that has the session's busy
+    /// flag, of which the caller may keep a clone.
+    pub(crate) async fn start_in(
+        busy: Busy,
+        gql: &str,
+        params: Given,
+        profiling: bool,
+        via: Option<&Arc<TxShared>>,
+    ) -> Result<ResultStream, Error> {
+        let s = &busy.session.clone();
         let span = tracing::info_span!(
             target: "lpg::query",
             "query",
@@ -296,7 +323,13 @@ impl ResultStream {
         let started = Instant::now();
         let (text, via2) = (gql.to_string(), via.cloned());
         let status = busy.status.clone();
-        let work = blocking(move || {
+        // The two texts that end a transaction, as the calls of
+        // [`super::Transaction`] do.
+        let ends = ["COMMIT", "ROLLBACK"]
+            .iter()
+            .any(|k| gql.trim().eq_ignore_ascii_case(k));
+        let lane = if ends { Lane::End } else { Lane::Request };
+        let work = threads::blocking_on(lane, move || {
             // Dropped unused, the statement and its transaction end before
             // the session is free.
             open_request(&busy, &text, &params, profiling, via2.as_ref()).map(|o| (o, busy))
@@ -310,7 +343,7 @@ impl ResultStream {
             }
         };
         span.record("transaction_id", o.owned.tx.id);
-        span.record("tx_metadata", tracing::field::debug(&o.owned.tx.metadata));
+        span.record("tx_metadata", tracing::field::debug(&*o.owned.tx.metadata));
         let columns = o
             .cursor
             .columns()
@@ -318,8 +351,14 @@ impl ResultStream {
             .map(|c| (*c).to_string())
             .collect();
         let silent = o.cursor.columns().is_empty();
+        let progress = Progress {
+            #[cfg(test)]
+            scan_rows: o.cursor.scan_rows(),
+            ..Progress::default()
+        };
         let mut stream = ResultStream {
             cursor: Some(o.cursor),
+            pull: None,
             owned: o.owned,
             busy: Some(busy),
             session: s.clone(),
@@ -328,7 +367,7 @@ impl ResultStream {
             close: o.close,
             done: false,
             summary: None,
-            progress: Progress::default(),
+            progress,
             span,
             started,
         };
@@ -356,14 +395,19 @@ impl ResultStream {
     /// Dropping the future while a batch runs cancels the statement and
     /// aborts its transaction, the session's active one included, as
     /// [`Session::cancel`](super::Session::cancel) does, unless the commit
-    /// of an auto-commit statement has begun; the stream then returns 25N14
-    /// and the session is busy (25N03) until the batch has stopped. A
-    /// future that finds a row already read returns it at its first poll.
+    /// of an auto-commit statement has begun, which then goes on. The
+    /// session is busy (25N03) until the batch has stopped. The next call of
+    /// `next` waits for that and returns how the statement ended: 25N14 for
+    /// one that was cancelled; `None`, with the summary, for one whose
+    /// commit succeeded, so its writes are stored; the statement's or the
+    /// commit's error otherwise. A future that finds a row already read
+    /// returns it at its first poll.
     ///
     /// # Errors
     ///
     /// The statement's errors (its transaction is then aborted); 51N66 for
-    /// a row or byte limit; 25N14 when cancelled, terminated or timed out;
+    /// a row or byte limit, or when no thread can be created; 25N14 when
+    /// cancelled, terminated or timed out;
     /// the commit's errors for an auto-commit statement.
     pub async fn next(&mut self) -> Result<Option<Vec<Value>>, Error> {
         loop {
@@ -373,57 +417,95 @@ impl ResultStream {
             if self.done {
                 return Ok(None);
             }
-            let (Some(cursor), Some(busy)) = (self.cursor.take(), self.busy.take()) else {
-                // A previous `next()` was dropped before it returned: its
-                // batch was lost with its cursor.
-                self.done = true;
-                let t = &self.owned.tx;
-                let e = stop(&self.session, t, self.owned.end, t.ended());
-                record_failure(&self.session, &self.span, &e);
-                return Err(e);
-            };
-            let (t, end, close) = (self.owned.tx.clone(), self.owned.end, self.close);
-            let mut p = self.progress;
-            let status = t.status.clone();
-            let work = blocking(move || {
-                let mut c = cursor;
-                let r = step(&busy.session, &t, &mut c, end, close, &mut p);
-                // The caller may be gone: the cursor is then dropped
-                // before the session is free.
-                (c, p, r, busy)
-            });
-            let (c, p, r, busy) = match stoppable(&self.session.db, &status, work).await {
-                Ok(x) => x,
-                Err(e) => {
-                    // The batch panicked, which ended its transaction.
-                    self.done = true;
-                    let e = stop(&self.session, &self.owned.tx, end, e);
-                    record_failure(&self.session, &self.span, &e);
-                    return Err(e);
+            // `None` when a previous `next()` was dropped before it returned:
+            // that cancelled the statement, unless it was committing.
+            let busy = self.busy.take();
+            if self.pull.is_none()
+                && let (Some(cursor), Some(busy)) = (self.cursor.take(), &busy)
+            {
+                match self.start_pull(cursor, busy.clone()) {
+                    Ok(p) => self.pull = Some(p),
+                    Err(e) => return Err(self.failed(e)),
                 }
+            }
+            let Some(pull) = &mut self.pull else {
+                let e = self.owned.tx.ended();
+                return Err(self.failed(e));
             };
-            self.cursor = Some(c);
-            self.busy = Some(busy);
+            let status = self.owned.tx.status.clone();
+            let pulled = stoppable(&self.session.db, &status, pull.done()).await;
+            self.pull = None;
+            let (cursor, p, r) = match pulled {
+                Ok(x) => x,
+                // The batch panicked, which ended its transaction.
+                Err(e) => return Err(self.failed(e)),
+            };
             self.progress = p;
+            // The statement of an abandoned pull ended its transaction, or
+            // was cancelled with it.
+            let ended = self.owned.end != End::Keep && matches!(r, Ok(Step::Done(_)));
+            if busy.is_none() && r.is_ok() && !ended {
+                drop(cursor);
+                let e = self.owned.tx.ended();
+                return Err(self.failed(e));
+            }
             match r {
                 Ok(Step::Rows(b)) => {
+                    self.cursor = cursor;
+                    self.busy = busy;
                     self.buffer.extend(b.rows().map(<[Value]>::to_vec));
                 }
                 Ok(Step::Done(summary)) => {
                     self.done = true;
                     self.summary = Some(*summary);
                     self.record_success();
-                    self.busy = None;
                     return Ok(None);
                 }
                 Err(e) => {
                     self.done = true;
                     record_failure(&self.session, &self.span, &e);
-                    self.busy = None;
                     return Err(e);
                 }
             }
         }
+    }
+
+    /// Starts the pull of a batch from `cursor`, on a thread that keeps the
+    /// session busy until it ends.
+    ///
+    /// # Errors
+    ///
+    /// 51N66 if no thread is to be had; the statement cannot go on then, so
+    /// its transaction is aborted.
+    fn start_pull(&self, mut cursor: Cursor, busy: Busy) -> Result<Reply<Pulled>, Error> {
+        let (t, end, close) = (self.owned.tx.clone(), self.owned.end, self.close);
+        let mut p = self.progress;
+        let lane = match end {
+            End::Commit | End::Rollback => Lane::End,
+            End::Auto | End::Keep => Lane::Request,
+        };
+        let started = threads::start(lane, move || {
+            let r = step(&busy.session, &t, &mut cursor, end, close, &mut p);
+            // The caller may be gone: a cursor that is of no more use is
+            // dropped before the session is free.
+            let more = matches!(r, Ok(Step::Rows(_))) && t.status.reason().is_none();
+            (more.then_some(cursor), p, r)
+        });
+        started.inspect_err(|_| {
+            if end == End::Keep
+                && let Ok(mut tx) = self.session.db.checkout(&self.owned.tx)
+            {
+                tx.fail_active();
+            }
+        })
+    }
+
+    /// Ends the stream, whose statement did not end by itself, with `e`.
+    fn failed(&mut self, e: Error) -> Error {
+        self.done = true;
+        let e = stop(&self.session, &self.owned.tx, self.owned.end, e);
+        record_failure(&self.session, &self.span, &e);
+        e
     }
 
     /// The statement's transaction and its database: between two pulls no
@@ -458,7 +540,7 @@ impl ResultStream {
     /// Rows produced by the statement's scans so far (FR-API-010 checks).
     #[cfg(test)]
     pub(crate) fn scan_rows(&self) -> u64 {
-        self.cursor.as_ref().map_or(0, Cursor::scan_rows)
+        self.progress.scan_rows
     }
 
     /// The identifier of the statement's transaction.

@@ -2,7 +2,7 @@
 //! NFR-PERF-005; rmp #58).
 //!
 //! 1. **Locks.** The backup-or-load latch is taken first and held for the
-//!    whole load ([`crate::storage::engine::Core::backup_or_load`]): a load
+//!    whole load ([`crate::storage::engine::Engine::backup_or_load`]): a load
 //!    requested during a backup waits for it, and a backup requested during
 //!    the load fails with 51N41. The load's transaction then takes the X
 //!    lock on the graph's catalog name (no index or constraint is created
@@ -526,7 +526,7 @@ pub(crate) fn load(
     let core = engine.core();
     // Step 1. Declared first, so that every build below is installed or
     // dropped while it is held.
-    let _latch = core.backup_or_load();
+    let _latch = engine.backup_or_load()?;
     let mut tx = engine.begin(Isolation::Serializable)?;
     let Some(object) = tx.object(graph)? else {
         return Err(Error::new(

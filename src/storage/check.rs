@@ -206,6 +206,8 @@ struct Checker<'s, 'e> {
     /// end of each (rmp #221).
     leaf_keys: Vec<u8>,
     leaf_ends: Vec<usize>,
+    /// Asked before each page is read; its error ends the check.
+    go_on: &'s dyn Fn() -> Result<()>,
 }
 
 /// Per-level state of a tree walk: the last page seen and its right link.
@@ -242,6 +244,7 @@ impl Checker<'_, '_> {
     /// dirty, else from the data file with its checksum verified. Returns
     /// `false` after reporting a checksum failure.
     fn load(&mut self, p: u64) -> Result<bool> {
+        (self.go_on)()?;
         if let Some((pin, true)) = self.store.pool.resident(p) {
             let g = pin.read()?;
             self.buf.copy_from_slice(&g);
@@ -726,6 +729,16 @@ impl Store<'_> {
     /// [`Error::MemoryLimit`] if the membership bitmap (one bit per page)
     /// does not fit the cap.
     pub(crate) fn check(&self) -> Result<Report> {
+        self.check_while(&|| Ok(()))
+    }
+
+    /// [`Store::check`], ended by the first error `go_on` returns; it is
+    /// asked before each page.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::check`]; the error of `go_on`.
+    pub(crate) fn check_while(&self, go_on: &dyn Fn() -> Result<()>) -> Result<Report> {
         self.health.check()?;
         let st = self.lock();
         let page_count = self.data.page_count();
@@ -748,6 +761,7 @@ impl Store<'_> {
             garbage: self.trees.garbage(),
             freed_below: None,
             stamped: 0,
+            go_on,
         };
         if let Some(h) = c.check_header(st.free_cursors(), st.next_tree_id())? {
             c.check_free_list(&h, self.applied())?;

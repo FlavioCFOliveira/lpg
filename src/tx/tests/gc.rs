@@ -1175,3 +1175,28 @@ fn entries_of_a_tree_being_freed_go_with_its_leaves() {
     check(&e);
     assert_free_list_distinct(&e);
 }
+
+/// The count of the versions the oldest snapshot keeps ends when the
+/// collector is asked to stop: `close` waits for the collector's thread
+/// (rmp #426).
+#[test]
+fn the_count_of_kept_versions_ends_when_the_collector_stops() {
+    let (_d, e) = db();
+    pause_gc(&e);
+    let t = tree(&e);
+    write_range(&e, t, 0..3_000, false);
+    let old = e.begin(Isolation::Snapshot).unwrap();
+    write_range(&e, t, 0..3_000, true);
+    let ends = || {
+        let mut counted = None;
+        crate::tx::gc::report_snapshots(e.core(), Duration::ZERO, &mut counted);
+        counted.is_some()
+    };
+    assert!(
+        ends(),
+        "precondition: a snapshot is behind, and the count ends"
+    );
+    e.core().mvcc.stop_gc();
+    assert!(!ends(), "the count went on to its end");
+    old.abort();
+}

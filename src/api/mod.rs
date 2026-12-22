@@ -35,7 +35,14 @@
 //! sqlx-sqlite (`sqlx-sqlite/src/connection/worker.rs`) and tokio-rusqlite
 //! (`src/lib.rs`) has a thread. tokio's documentation gives the same
 //! warning for `spawn_blocking`: a task that waits for others can exhaust
-//! the pool.
+//! the pool. A request for which the system gives no thread fails (51N66);
+//! a commit, a rollback and `close` then run on threads kept for them
+//! ([`threads`]).
+//!
+//! **Runtimes.** The futures of this module need no runtime of a particular
+//! kind, and no time driver: the crate has a thread of its own for the time
+//! limits. The futures of the application's authoriser run with the
+//! caller's tokio runtime as the current one, if there is one.
 //!
 //! **Dropped futures** (rmp #390, #425). A request whose future is dropped
 //! is cancelled, as [`Session::cancel`] does, unless its commit has begun.
@@ -52,6 +59,7 @@ mod session;
 mod stream;
 #[cfg(test)]
 mod tests;
+mod threads;
 
 pub use database::{DEFAULT_CLOSE_TIMEOUT, Database, IntegrityReport, Options};
 pub use session::{
@@ -59,11 +67,12 @@ pub use session::{
     TransactionOptions, TypeSpec,
 };
 pub use stream::{Counters, ResultStream, StatementType, Summary};
+#[cfg(test)]
+pub(crate) use threads::MOST_THREADS;
+#[cfg(any(test, feature = "bench"))]
+pub(crate) use threads::blocking;
 
 use std::collections::BTreeMap;
-use std::sync::LazyLock;
-
-use tokio::runtime::{Builder, Handle, Runtime};
 
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -83,48 +92,4 @@ pub(crate) fn closed_error() -> Error {
         codes::C08N09,
         "database unavailable: the database is closed",
     )
-}
-
-/// The threads the crate's synchronous work runs on (module documentation,
-/// "Threads"; rmp #410): the blocking pool of a runtime of the crate's own,
-/// which runs nothing else. A thread ends after 10 seconds without work
-/// (tokio's default `thread_keep_alive`).
-static THREADS: LazyLock<std::io::Result<Runtime>> = LazyLock::new(|| {
-    Builder::new_current_thread()
-        .thread_name("lpg-request")
-        // One thread for each request at work; tokio counts them itself.
-        .max_blocking_threads(usize::MAX)
-        .build()
-});
-
-/// Runs `f` on a thread of [`THREADS`], with the caller's `tracing`
-/// dispatcher and the caller's tokio runtime as the current one, so that a
-/// time limit's timer and the authoriser's futures run there.
-///
-/// Dropping the returned future does not stop `f`: a request that must
-/// stop runs under [`session::StopOnDrop`].
-///
-/// # Errors
-///
-/// 50N00 if `f` panicked, or if the pool's runtime cannot be made.
-pub(crate) async fn blocking<T: Send + 'static>(
-    f: impl FnOnce() -> T + Send + 'static,
-) -> Result<T, Error> {
-    let d = tracing::dispatcher::get_default(Clone::clone);
-    // The algorithm trace of the caller's thread (rmp #71, test only):
-    // every pooled thread adopts the caller's, or none.
-    #[cfg(test)]
-    let sink = crate::algo::trace::current();
-    let runtime = Handle::try_current().ok();
-    let threads = THREADS
-        .as_ref()
-        .map_err(|e| internal(&format!("the request threads: {e}")))?;
-    let task = threads.spawn_blocking(move || {
-        let _runtime = runtime.as_ref().map(Handle::enter);
-        #[cfg(test)]
-        crate::algo::trace::adopt(sink);
-        tracing::dispatcher::with_default(&d, f)
-    });
-    task.await
-        .map_err(|_| internal("a statement's thread panicked"))
 }

@@ -79,10 +79,10 @@ use std::path::{Path, PathBuf};
 use crate::obs::MetricsSink;
 use crate::obs::names::store_size::SPILL_BYTES;
 use crate::sync::Arc;
-use crate::sync::atomic::Ordering;
+use crate::sync::atomic::{AtomicU64, Ordering};
 
 use super::btree::MAX_KEY;
-use super::engine::{Core, Engine};
+use super::engine::Engine;
 use super::error::{Error, Result, is_no_space};
 use super::memory::Reservation;
 use super::pool::Pool;
@@ -171,9 +171,13 @@ pub(crate) fn clear_tmp(storage: &dyn Storage, location: &Path) -> Result<()> {
 enum Names {
     /// `<kind>-<n>` with `n` from the database's per-open counter, in its
     /// temporary locations, which open emptied: a collision is a bug. The
-    /// handle keeps the core, so that a statement's operator can own its
-    /// files (TS-20 Memory, Ownership).
-    Shared { core: Arc<Core>, kind: &'static str },
+    /// handle owns what it uses, so that a statement's operator can own its
+    /// files (TS-20 Memory, Ownership), and not the engine's core: a stream
+    /// held past `close` must not keep the database's files and `LOCK`.
+    Shared {
+        next: Arc<AtomicU64>,
+        kind: &'static str,
+    },
     /// `<prefix>-<n>` in a directory of the caller (tests and the
     /// laboratory), which no open empties: a file of the same name is a
     /// leftover of a crashed run and is replaced.
@@ -237,11 +241,8 @@ impl SpillDir {
         let (name, replace) = match &mut self.names {
             // Relaxed: the counter only has to hand out each value once,
             // which every atomic read-modify-write guarantees.
-            Names::Shared { core, kind } => (
-                format!(
-                    "{kind}-{}",
-                    core.spill_names.fetch_add(1, Ordering::Relaxed)
-                ),
+            Names::Shared { next, kind } => (
+                format!("{kind}-{}", next.fetch_add(1, Ordering::Relaxed)),
                 false,
             ),
             Names::Own { prefix, next } => {
@@ -270,11 +271,14 @@ impl Engine {
     /// The spill files of kind `kind` (TS-05 Names: `ws`, `sort`, `op`,
     /// `proj`) in this database's temporary locations (TS-05 Locations).
     pub(crate) fn spill_dir(&self, kind: &'static str) -> SpillDir {
-        let core = self.core_arc();
+        let core = self.core();
         SpillDir {
             tiers: core.temp.clone(),
             sink: core.sink.clone(),
-            names: Names::Shared { core, kind },
+            names: Names::Shared {
+                next: core.spill_names.clone(),
+                kind,
+            },
         }
     }
 }

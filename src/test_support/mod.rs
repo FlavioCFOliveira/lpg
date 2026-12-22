@@ -415,7 +415,7 @@ pub(crate) fn install_generated(
         &mut dyn crate::storage::btree::bulk::SortedEntries,
     )>,
 ) {
-    let _latch = e.core().backup_or_load();
+    let _latch = e.backup_or_load().unwrap();
     let mut built = Vec::new();
     for (tree, keys, src) in targets {
         built.push((e.bulk_build_pages_into(src, tree.id(), keys).unwrap(), tree));

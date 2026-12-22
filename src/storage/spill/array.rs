@@ -58,6 +58,7 @@ use super::{BLOCK, BLOCK_HEAD, Budget, PAYLOAD, SpillDir, SpillFile, SpillWriter
 use crate::storage::engine::Core;
 use crate::storage::error::{Error, Result};
 use crate::storage::memory::Reservation;
+use crate::sync::{Arc, Weak};
 
 /// A fixed-width element of a [`BlockArray`].
 pub(crate) trait Elem: Copy + Default + Send + Sync + 'static {
@@ -176,7 +177,8 @@ impl CacheBudget {
 
     /// The reservation of a new slot's buffer: within the budget from the
     /// cap (the pool evicting first), else from the free part of the cap.
-    fn slot(&self, core: &Core) -> Option<SlotRes> {
+    fn slot(&self, core: &Weak<Core>) -> Option<SlotRes> {
+        let core = core.upgrade()?;
         if self.take(BLOCK as u64) {
             match core.pool.reserve(BLOCK as u64) {
                 Ok(r) => return Some(SlotRes::Counted(r)),
@@ -242,7 +244,9 @@ struct Slot {
 
 /// The cache of verified blocks of an array.
 struct Cache {
-    core: crate::sync::Arc<Core>,
+    /// Weak: rows held past `close` must not keep the database's files
+    /// open; a cache then takes no more memory.
+    core: Weak<Core>,
     /// The shared budget the slots' buffers are taken from; `None` for an
     /// overflow cache, whose buffers only the cap bounds.
     budget: Option<crate::sync::Arc<CacheBudget>>,
@@ -277,8 +281,10 @@ type Decoded<T> = (Box<[T]>, SlotRes);
 /// each block decoded once into its elements, never replaced, so a read
 /// takes no lock.
 struct Full<T> {
-    core: crate::sync::Arc<Core>,
-    budget: crate::sync::Arc<CacheBudget>,
+    /// Weak: rows held past `close` must not keep the database's files
+    /// open; a cache then takes no more memory.
+    core: Weak<Core>,
+    budget: Arc<CacheBudget>,
     blocks: Box<[OnceLock<Decoded<T>>]>,
 }
 
@@ -367,11 +373,7 @@ impl<T: Elem> BlockArray<T> {
 
     /// Keeps the blocks its readers verify, their buffers reserved from
     /// `core`'s cap within `budget` (module documentation).
-    pub(crate) fn cache(
-        &mut self,
-        core: crate::sync::Arc<Core>,
-        budget: crate::sync::Arc<CacheBudget>,
-    ) {
+    pub(crate) fn cache(&mut self, core: Arc<Core>, budget: Arc<CacheBudget>) {
         let blocks = self.blocks();
         if blocks == 0 || self.resident.is_some() {
             return;
@@ -381,7 +383,7 @@ impl<T: Elem> BlockArray<T> {
         // read such a block once instead of 16 to 32 times (rmp #240).
         let over = blocks.min(OVERFLOW_SLOTS);
         self.overflow = Some(Cache {
-            core: core.clone(),
+            core: Arc::downgrade(&core),
             budget: None,
             slots: (0..over).map(|_| Mutex::new(None)).collect(),
         });
@@ -390,14 +392,14 @@ impl<T: Elem> BlockArray<T> {
             // without a lock (rmp #240: the slot lock was 68.5 % of
             // maximal cliques' kernel on the SNB KNOWS subgraph).
             self.full = Some(Full {
-                core,
+                core: Arc::downgrade(&core),
                 budget,
                 blocks: (0..blocks).map(|_| OnceLock::new()).collect(),
             });
             return;
         }
         self.cache = Some(Cache {
-            core,
+            core: Arc::downgrade(&core),
             budget: Some(budget),
             slots: (0..blocks.min(MAX_SLOTS))
                 .map(|_| Mutex::new(None))
@@ -437,7 +439,11 @@ impl<T: Elem> BlockArray<T> {
         if g.is_none() {
             let res = match &c.budget {
                 Some(budget) => budget.slot(&c.core),
-                None => c.core.pool.reserve(BLOCK as u64).ok().map(SlotRes::Counted),
+                None => c
+                    .core
+                    .upgrade()
+                    .and_then(|core| core.pool.reserve(BLOCK as u64).ok())
+                    .map(SlotRes::Counted),
             };
             if let Some(res) = res {
                 // A buffer the cache's last owner frees, on another
@@ -883,11 +889,7 @@ impl DiskCsr {
 
     /// Keeps the verified blocks of its arrays within `budget`
     /// ([`BlockArray::cache`]).
-    pub(crate) fn cache(
-        &mut self,
-        core: &crate::sync::Arc<Core>,
-        budget: &crate::sync::Arc<CacheBudget>,
-    ) {
+    pub(crate) fn cache(&mut self, core: &Arc<Core>, budget: &Arc<CacheBudget>) {
         self.row.cache(core.clone(), budget.clone());
         self.col.cache(core.clone(), budget.clone());
         if let Some(w) = &mut self.w {

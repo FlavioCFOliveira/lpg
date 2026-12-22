@@ -5,9 +5,10 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use super::Parameters;
 use super::database::{DbInner, TxShared, ended};
 use super::stream::{End, ResultStream};
-use super::{Parameters, blocking};
+use super::threads::{self, Lane, blocking, blocking_on};
 use crate::auth::{self, Action, Object, Request};
 use crate::catalog::{Kind, ROOT, TokenKind};
 use crate::error::Error;
@@ -25,6 +26,7 @@ use crate::sync::atomic::{AtomicBool, Ordering};
 use crate::sync::{Arc, Mutex, PoisonError};
 use crate::tx::Isolation;
 use crate::tx::status::{Reason, Status};
+use crate::types::limits::{Given, MAX_BYTES, measure};
 
 pub use crate::index::PropertyType;
 
@@ -174,17 +176,29 @@ impl Drop for SessionInner {
 }
 
 /// The session's busy flag, held while a request runs (FR-SES-004), with
-/// the request's status. The thread that does the request's work holds it,
-/// so a session whose caller dropped the request's future stays busy until
-/// the work has stopped (rmp #425).
-pub(crate) struct Busy {
+/// the request's status. The thread that does the request's work holds a
+/// clone, so a session whose caller dropped the request's future stays busy
+/// until the work has stopped (rmp #425). The last clone frees the session.
+#[derive(Clone)]
+pub(crate) struct Busy(Arc<Held>);
+
+impl std::ops::Deref for Busy {
+    type Target = Held;
+
+    fn deref(&self) -> &Held {
+        &self.0
+    }
+}
+
+/// What [`Busy`] shares.
+pub(crate) struct Held {
     pub(crate) session: Arc<SessionInner>,
     /// The active transaction's status, or a new one, which the request's
     /// own transaction or operation takes.
     pub(crate) status: Arc<Status>,
 }
 
-impl Drop for Busy {
+impl Drop for Held {
     fn drop(&mut self) {
         self.session.state().running = None;
         self.session.busy.store(false, Ordering::Release);
@@ -294,10 +308,10 @@ impl SessionInner {
             st.running = Some(status.clone());
             status
         };
-        Ok(Busy {
+        Ok(Busy(Arc::new(Held {
             session: self.clone(),
             status,
-        })
+        })))
     }
 
     fn state(&self) -> crate::sync::MutexGuard<'_, SessionState> {
@@ -358,6 +372,23 @@ impl SessionInner {
         f(&engine)
     }
 
+    /// Runs `f`, which looks an object up for a request in the active
+    /// transaction, or in one of its own to come, with an engine handle that
+    /// `status` stops; `close` awaits it ([`DbInner::begin_unlisted`]).
+    fn lookup<T>(
+        &self,
+        status: &Arc<Status>,
+        f: impl FnOnce(&Engine) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let within = self.active().is_some();
+        // The active transaction has its own time limit.
+        let time = if within { None } else { self.limits().time };
+        // Dropped after `engine`.
+        let _awaited = self.db.begin_unlisted(time, within, status)?;
+        let engine = self.db.engine_handle()?.with_status(status.clone());
+        f(&engine)
+    }
+
     /// Asks the authoriser one request on the catalog object at `path`,
     /// until it answers or `status` is stopped.
     fn ask(
@@ -391,7 +422,7 @@ impl SessionInner {
             &self.principal,
             Isolation::Serializable,
             &self.limits(),
-            Parameters::new(),
+            Given(Parameters::new()),
             status,
         )?;
         let r = self.db.checkout(&t).and_then(|mut tx| f(&mut tx));
@@ -459,9 +490,9 @@ pub(crate) fn open_request(
     // A statement the plan cache holds compiled is not parsed again here
     // (rmp #220).
     let cached =
-        s.db.engine_handle()
+        s.db.with_engine(|e| crate::query::exec::cached_activity(e, text))
             .ok()
-            .and_then(|e| crate::query::exec::cached_activity(&e, text));
+            .flatten();
     let (start, end) = match cached {
         Some(a) => a,
         None => {
@@ -510,7 +541,7 @@ pub(crate) fn open_request(
                 &s.principal,
                 Isolation::Serializable,
                 &s.limits(),
-                Parameters::new(),
+                Given(Parameters::new()),
                 status,
             )?;
             if start {
@@ -704,8 +735,15 @@ impl Session {
     /// session runs; 08000 on a closed session; 25G01, 2D000 for
     /// transaction commands that do not fit the session's state; 42NFF for
     /// an action the authoriser refuses.
-    pub async fn execute(&self, gql: &str, parameters: Parameters) -> Result<ResultStream, Error> {
-        ResultStream::start(&self.inner, gql, parameters, false, None).await
+    pub fn execute(
+        &self,
+        gql: &str,
+        parameters: Parameters,
+    ) -> impl Future<Output = Result<ResultStream, Error>> + Send {
+        // Here, and not in the future, which may never be polled ([`Given`]);
+        // so in every call that takes values.
+        let parameters = Given(parameters);
+        async move { ResultStream::start(&self.inner, gql, parameters, false, None).await }
     }
 
     /// Runs the graph algorithm routine `name`, such as
@@ -832,13 +870,16 @@ impl Session {
     ///
     /// 42N08 if `name` is no algorithm routine; 22N11 for a key that is
     /// no parameter of it; as [`Session::execute`].
-    pub async fn run_algorithm(
+    pub fn run_algorithm(
         &self,
         name: &str,
         parameters: Parameters,
-    ) -> Result<ResultStream, Error> {
-        let (gql, params) = crate::algo::call(&self.inner.procs, name, parameters)?;
-        self.execute(&gql, params).await
+    ) -> impl Future<Output = Result<ResultStream, Error>> + Send {
+        let parameters = Given(parameters);
+        async move {
+            let (gql, params) = crate::algo::call(&self.inner.procs, name, parameters)?;
+            ResultStream::start(&self.inner, &gql, params, false, None).await
+        }
     }
 
     /// Runs `gql` as [`Session::execute`] with every operator measured
@@ -851,8 +892,13 @@ impl Session {
     /// # Errors
     ///
     /// As [`Session::execute`].
-    pub async fn profile(&self, gql: &str, parameters: Parameters) -> Result<ResultStream, Error> {
-        ResultStream::start(&self.inner, gql, parameters, true, None).await
+    pub fn profile(
+        &self,
+        gql: &str,
+        parameters: Parameters,
+    ) -> impl Future<Output = Result<ResultStream, Error>> + Send {
+        let parameters = Given(parameters);
+        async move { ResultStream::start(&self.inner, gql, parameters, true, None).await }
     }
 
     /// The plan of `gql` with estimated rows, without running it
@@ -868,8 +914,16 @@ impl Session {
     ///
     /// The errors of parsing, binding and planning; 42NFF for an action the
     /// authoriser refuses.
-    pub async fn explain(&self, gql: &str, parameters: Parameters) -> Result<Description, Error> {
-        let parameters = crate::types::limits::Given(parameters);
+    pub fn explain(
+        &self,
+        gql: &str,
+        parameters: Parameters,
+    ) -> impl Future<Output = Result<Description, Error>> + Send {
+        let parameters = Given(parameters);
+        async move { self.explain_given(gql, parameters).await }
+    }
+
+    async fn explain_given(&self, gql: &str, parameters: Given) -> Result<Description, Error> {
         let busy = self.inner.acquire()?;
         let text = gql.to_string();
         self.request(busy, move |s, status| {
@@ -879,11 +933,10 @@ impl Session {
                     let mut tx = s.db.checkout(&t)?;
                     exec::explain(&text, &mut tx, &ctx, &parameters)
                 }
-                None => {
-                    let e = s.db.engine_handle()?.with_status(status.clone());
+                None => s.lookup(status, |e| {
                     let mut tx = e.begin(Isolation::Serializable)?;
                     exec::explain(&text, &mut tx, &ctx, &parameters)
-                }
+                }),
             }
         })
         .await
@@ -903,9 +956,32 @@ impl Session {
     ///
     /// # Errors
     ///
-    /// 25G01 if a transaction is active; 25N03, 08000 as
-    /// [`Session::execute`].
-    pub async fn begin(&self, options: TransactionOptions) -> Result<Transaction, Error> {
+    /// 25G01 if a transaction is active; 22N11 for a value of the metadata
+    /// that nests more than 256 levels deep or is larger than 1 GiB, as for
+    /// a parameter; 25N03, 08000 as [`Session::execute`].
+    pub fn begin(
+        &self,
+        options: TransactionOptions,
+    ) -> impl Future<Output = Result<Transaction, Error>> + Send {
+        let TransactionOptions {
+            isolation,
+            limits,
+            metadata,
+        } = options;
+        let metadata = Given(metadata);
+        async move { self.begin_given(isolation, limits, metadata) }
+    }
+
+    fn begin_given(
+        &self,
+        isolation: Isolation,
+        limits: Option<Limits>,
+        metadata: Given,
+    ) -> Result<Transaction, Error> {
+        for (name, v) in metadata.iter() {
+            measure(v, MAX_BYTES)
+                .map_err(|r| exec::refused(&format!("the transaction metadata {name}"), r))?;
+        }
         let busy = self.inner.acquire()?;
         let mut st = self.inner.state();
         if st.active.is_some() {
@@ -914,12 +990,12 @@ impl Session {
                 "invalid transaction state: active GQL-transaction",
             ));
         }
-        let limits = options.limits.unwrap_or_else(|| self.limits());
+        let limits = limits.unwrap_or_else(|| self.limits());
         let t = self.inner.db.begin_tx(
             &self.inner.principal,
-            options.isolation,
+            isolation,
             &limits,
-            options.metadata,
+            metadata,
             &busy.status,
         )?;
         st.active = Some(t.clone());
@@ -1166,9 +1242,11 @@ impl Session {
             Action::DropConstraint
         };
         self.request(busy, move |s, status| {
-            let e = s.db.engine_handle()?.with_status(status.clone());
-            let (g, path, owner) = graph_of(&e, &graph)?;
-            s.ask(action, path, owner, status)?;
+            let g = s.lookup(status, |e| {
+                let (g, path, owner) = graph_of(e, &graph)?;
+                s.ask(action, path, owner, status)?;
+                Ok(g)
+            })?;
             s.in_transaction(status, |tx| {
                 let missing = || {
                     if index {
@@ -1224,15 +1302,16 @@ impl Session {
         let full = format!("/{}", names.join("/"));
         self.request(busy, move |s, status| {
             let refs: Vec<&str> = ps.iter().map(String::as_str).collect();
-            let owner = if refs.is_empty() {
-                None
-            } else {
-                let e = s.db.engine_handle()?.with_status(status.clone());
-                let mut tx = e.begin(Isolation::Snapshot)?;
-                tx.resolve(&refs)?.map(|o| o.owner)
-            };
-            let owner = owner.unwrap_or_else(|| s.principal.clone());
-            s.ask(Action::CreateDirectory, full, owner, status)?;
+            s.lookup(status, |e| {
+                let owner = if refs.is_empty() {
+                    None
+                } else {
+                    let mut tx = e.begin(Isolation::Snapshot)?;
+                    tx.resolve(&refs)?.map(|o| o.owner)
+                };
+                let owner = owner.unwrap_or_else(|| s.principal.clone());
+                s.ask(Action::CreateDirectory, full, owner, status)
+            })?;
             s.in_transaction(status, |tx| {
                 let parent = if refs.is_empty() {
                     ROOT
@@ -1259,7 +1338,6 @@ impl Session {
 struct StreamRows<'e> {
     stream: ResultStream,
     engine: &'e Engine,
-    runtime: tokio::runtime::Handle,
     /// The session, whose principal is asked about.
     session: Arc<SessionInner>,
     /// The graphs whose elements' contents the principal may read.
@@ -1275,7 +1353,10 @@ impl crate::ops::bulk::export::Rows for StreamRows<'_> {
         &mut self,
         contents: &mut crate::ops::bulk::export::ContentsMap,
     ) -> Result<Option<Vec<crate::types::Value>>, Error> {
-        let Some(row) = self.runtime.block_on(self.stream.next())? else {
+        let Some(row) = threads::wait(self.stream.next())? else {
+            // The commit of the request's own transaction was not the
+            // export's end: a stop takes effect again.
+            self.stream.shared().1.status.resume();
             return Ok(None);
         };
         // Between two pulls no batch holds the slot; the transaction is
@@ -1308,7 +1389,14 @@ impl Session {
     /// `TRAVERSE` and `READ` on each graph; a query-result export runs the
     /// request as [`Session::execute`] does and asks what it asks, and
     /// `TRAVERSE` and `READ` on the graph of each node or edge whose
-    /// contents it writes.
+    /// contents it writes. A query-result export goes on after its request
+    /// has ended and its transaction, if it was the request's own, has
+    /// committed, until its files are renamed: `close` waits for it, the
+    /// time limit, counted from the start of the request, and
+    /// [`Session::cancel`] stop it, and the session is busy.
+    ///
+    /// An export can be stopped until it renames its files: a stop that
+    /// comes later returns `false`, and the export succeeds.
     ///
     /// Dropping the future before it completes cancels the export, as
     /// [`Session::cancel`] does, and its files are removed; the session is
@@ -1320,9 +1408,28 @@ impl Session {
     /// a target that exists or a name the format cannot hold; 22N51 for a
     /// missing graph; 42NFF for a refusal; the request's errors; 50N00
     /// for I/O failures, a full device among them.
-    pub async fn export(
+    pub fn export(
+        &self,
+        mut scope: crate::ops::bulk::ExportScope,
+        format: crate::ops::bulk::Format,
+        location: &std::path::Path,
+        files: &[&str],
+    ) -> impl Future<Output = Result<crate::ops::bulk::ExportSummary, Error>> + Send {
+        let given = Given(match &mut scope {
+            crate::ops::bulk::ExportScope::Query { parameters, .. } => std::mem::take(parameters),
+            _ => Parameters::new(),
+        });
+        async move {
+            self.export_given(scope, given, format, location, files)
+                .await
+        }
+    }
+
+    /// [`Session::export`], the parameters of a query taken out of `scope`.
+    async fn export_given(
         &self,
         scope: crate::ops::bulk::ExportScope,
+        parameters: Given,
         format: crate::ops::bulk::Format,
         location: &std::path::Path,
         files: &[&str],
@@ -1331,27 +1438,40 @@ impl Session {
         check_export(format, &scope, files)?;
         let (location, names) = (location.to_path_buf(), owned(files));
         match scope {
-            ExportScope::Query { gql, parameters } => {
-                let stream = self.execute(&gql, parameters).await?;
-                let status = stream.shared().1.status.clone();
-                let db = self.inner.db.clone();
-                let runtime = tokio::runtime::Handle::current();
-                let session = self.inner.clone();
-                // The stream pulls on other threads of the pool, which has
-                // no bound ([`super::blocking`]).
+            ExportScope::Query { gql, .. } => {
+                // Held until the files are renamed, past the stream's end.
+                let busy = self.inner.acquire()?;
+                let within = self.inner.active().is_some();
+                let status = busy.status.clone();
+                let stream =
+                    ResultStream::start_in(busy.clone(), &gql, parameters, false, None).await?;
+                // The stream pulls on other request threads, which have no
+                // bound ([`super::threads`]).
                 let work = blocking(move || {
-                    let engine = db
-                        .engine_handle()?
-                        .with_status(stream.shared().1.status.clone());
+                    let (db, status) = (&busy.session.db, &busy.status);
+                    // The request's own transaction ends with its last row,
+                    // and its time limit with it.
+                    let t = stream.shared().1;
+                    let time = if within { None } else { t.limits.time };
+                    let left = time.map(|l| l.saturating_sub(t.started.elapsed()));
+                    // Dropped after `rows` and `engine`.
+                    let _awaited = db.begin_unlisted(left, true, status)?;
+                    let engine = db.engine_handle()?.with_status(status.clone());
                     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
                     let mut rows = StreamRows {
                         stream,
                         engine: &engine,
-                        runtime,
-                        session,
+                        session: busy.session.clone(),
                         asked: BTreeSet::new(),
                     };
-                    export::query(&engine, &mut rows, format, &location, &refs)
+                    let r = export::query(&engine, &mut rows, format, &location, &refs);
+                    // The transaction goes on after the renames: a stop that
+                    // came during them takes effect on it.
+                    status.resume();
+                    if within && status.reason().is_some() {
+                        db.give_back(status);
+                    }
+                    r
                 });
                 stoppable(&self.inner.db, &status, work).await?
             }
@@ -1481,15 +1601,16 @@ impl Transaction {
     ///
     /// 25N05 if this is no longer the session's active transaction; as
     /// [`Session::execute`].
-    pub async fn execute(&self, gql: &str, parameters: Parameters) -> Result<ResultStream, Error> {
-        ResultStream::start(
-            &self.session.inner,
-            gql,
-            parameters,
-            false,
-            Some(&self.shared),
-        )
-        .await
+    pub fn execute(
+        &self,
+        gql: &str,
+        parameters: Parameters,
+    ) -> impl Future<Output = Result<ResultStream, Error>> + Send {
+        let parameters = Given(parameters);
+        async move {
+            let (s, via) = (&self.session.inner, Some(&self.shared));
+            ResultStream::start(s, gql, parameters, false, via).await
+        }
     }
 
     /// Runs the graph algorithm routine `name` in this transaction, as
@@ -1501,13 +1622,17 @@ impl Transaction {
     /// # Errors
     ///
     /// As [`Session::run_algorithm`] and [`Transaction::execute`].
-    pub async fn run_algorithm(
+    pub fn run_algorithm(
         &self,
         name: &str,
         parameters: Parameters,
-    ) -> Result<ResultStream, Error> {
-        let (gql, params) = crate::algo::call(&self.session.inner.procs, name, parameters)?;
-        self.execute(&gql, params).await
+    ) -> impl Future<Output = Result<ResultStream, Error>> + Send {
+        let parameters = Given(parameters);
+        async move {
+            let (s, via) = (&self.session.inner, Some(&self.shared));
+            let (gql, params) = crate::algo::call(&s.procs, name, parameters)?;
+            ResultStream::start(s, &gql, params, false, via).await
+        }
     }
 
     /// Commits the transaction (FR-TX-001). A cancelled, terminated or
@@ -1528,7 +1653,7 @@ impl Transaction {
         let busy = self.session.inner.acquire()?;
         self.check_active()?;
         let (s, t) = (self.session.inner.clone(), self.shared.clone());
-        blocking(move || {
+        blocking_on(Lane::End, move || {
             let _busy = busy;
             // Also when the commit panics.
             let owned = Owned {
@@ -1555,7 +1680,7 @@ impl Transaction {
         let busy = self.session.inner.acquire()?;
         self.check_active()?;
         let (s, t) = (self.session.inner.clone(), self.shared.clone());
-        blocking(move || {
+        blocking_on(Lane::End, move || {
             let _busy = busy;
             s.db.abandon(&t);
             s.clear(&t);

@@ -50,6 +50,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::storage::error::{Error, Result};
 use crate::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use crate::tx::bulk_latch::BulkLatches;
 use crate::tx::status::Reason;
 
 /// A transaction identifier.
@@ -351,6 +352,10 @@ pub(crate) struct LockTable {
     table: Mutex<Table>,
     /// Waiters wait here; every release that grants wakes them all.
     cv: Condvar,
+    /// The latches between a backup and bulk builds, here so that a stop,
+    /// which holds the lock table, ends their waits too
+    /// ([`LockTable::wake`]).
+    pub(crate) bulk: BulkLatches,
 }
 
 impl LockTable {
@@ -452,14 +457,15 @@ impl LockTable {
     }
 
     /// Wakes the waiters so that each checks its status again
-    /// ([`LockTable::lock_unless`]). A waiter that has checked its status
-    /// and not yet waited holds the mutex, so this call comes after its
-    /// wait has begun.
+    /// ([`LockTable::lock_unless`], [`BulkLatches`]). A waiter that has
+    /// checked its status and not yet waited holds the mutex, so this call
+    /// comes after its wait has begun.
     pub(crate) fn wake(&self) {
         let any = !self.table().waits_on.is_empty();
         if any {
             self.cv.notify_all();
         }
+        self.bulk.wake();
     }
 
     /// Releases every lock `tx` holds (TS-16 step 10, or its abort) and

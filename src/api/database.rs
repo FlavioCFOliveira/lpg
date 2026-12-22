@@ -7,7 +7,8 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use super::session::{Limits, Session};
-use super::{Parameters, blocking, closed_error, internal};
+use super::threads::{self, Lane, blocking};
+use super::{Parameters, closed_error};
 use crate::auth::{self, Action, Authoriser, Object, Request};
 use crate::catalog::{DEFAULT_GRAPH_ID, DEFAULT_SCHEMA_ID, Kind, TokenKind};
 use crate::error::Error;
@@ -26,6 +27,7 @@ use crate::tx::cursor::ScanMode;
 use crate::tx::lock::LockTable;
 use crate::tx::status::{Reason, Status};
 use crate::tx::{Isolation, Transaction};
+use crate::types::limits::Given;
 use crate::types::{DayToSecond, Value, ZonedDateTime};
 
 /// The default timeout of [`Database::close`]: 10 seconds, Neo4j's
@@ -181,8 +183,9 @@ impl Database {
     /// # Errors
     ///
     /// 42N11 if the location holds a database; 22N11 for a cap too small
-    /// or an empty owner; 51N40 if another handle holds the location; 50N00
-    /// for I/O errors.
+    /// or an empty owner; 51N40 if another handle holds the location; 51N66
+    /// if the threads a database needs cannot be created; 50N00 for I/O
+    /// errors.
     pub async fn create(
         location: &Path,
         storage: Arc<dyn Storage>,
@@ -190,6 +193,7 @@ impl Database {
         owner: &str,
         options: Options,
     ) -> Result<Database, Error> {
+        threads::reserve()?;
         let (loc, owner_s, sink) = (location.to_path_buf(), owner.to_string(), options.sink());
         let temp = options.temp();
         let engine = blocking(move || {
@@ -217,14 +221,15 @@ impl Database {
     /// # Errors
     ///
     /// 22N51 if the location holds no database; 51N40 if it is open
-    /// elsewhere, needs migration, has a newer format or is corrupt; 50N00
-    /// for I/O errors.
+    /// elsewhere, needs migration, has a newer format or is corrupt; 51N66 if
+    /// the threads a database needs cannot be created; 50N00 for I/O errors.
     pub async fn open(
         location: &Path,
         storage: Arc<dyn Storage>,
         memory_cap: u64,
         options: Options,
     ) -> Result<Database, Error> {
+        threads::reserve()?;
         let (loc, sink, temp) = (location.to_path_buf(), options.sink(), options.temp());
         let engine = blocking(move || {
             Engine::open_with(&loc, storage, memory_cap, sink, Tuning::default(), &temp)
@@ -248,8 +253,8 @@ impl Database {
     /// # Errors
     ///
     /// 42N11 if `target` holds a database; 51N41 for an incomplete backup;
-    /// 51N40 for another format or a corrupt artefact; 50N00 for I/O
-    /// errors.
+    /// 51N40 for another format or a corrupt artefact; 51N66 if the threads a
+    /// database needs cannot be created; 50N00 for I/O errors.
     pub async fn restore(
         artefact: &Path,
         target: &Path,
@@ -257,6 +262,7 @@ impl Database {
         memory_cap: u64,
         options: Options,
     ) -> Result<Database, Error> {
+        threads::reserve()?;
         let (a, t, sink) = (artefact.to_path_buf(), target.to_path_buf(), options.sink());
         let temp = options.temp();
         let engine = blocking(move || {
@@ -344,7 +350,10 @@ impl Database {
             home_graph.map(str::to_string),
         );
         let (schema, graph) = blocking(move || -> Result<(u64, u64), Error> {
-            let mut tx = db.engine_handle()?.begin(Isolation::Snapshot)?;
+            let status = db.new_status();
+            let _awaited = db.begin_unlisted(None, false, &status)?;
+            let e = db.engine_handle()?.with_status(status);
+            let mut tx = e.begin(Isolation::Snapshot)?;
             let mut find = |p: Option<String>, kind: Kind, default: u64| match p {
                 None => Ok(default),
                 Some(p) => {
@@ -467,19 +476,24 @@ impl Database {
     ///
     /// Dropping the future once it was polled does not stop the backup,
     /// which goes on to its end without telling the caller its result.
+    /// [`Database::close_with_timeout`] waits for it as for a transaction,
+    /// and stops it after its timeout: the artefact is then incomplete and
+    /// cannot be restored.
     ///
     /// # Errors
     ///
     /// 08N09 after `close`; 22N11 if `target` is not empty; 51N41 while a
-    /// fast initial load runs; 50N00 for I/O errors.
+    /// fast initial load runs; 25N14 if `close` stopped it; 50N00 for I/O
+    /// errors.
     pub async fn backup(&self, target: &Path) -> Result<(), Error> {
         self.inner.check_open()?;
         let (db, t) = (self.inner.clone(), target.to_path_buf());
         blocking(move || {
-            db.engine_handle()?
-                .backup(&t)
-                .map(drop)
-                .map_err(Error::from)
+            let status = db.new_status();
+            // Dropped after the handle: `close` waits for it.
+            let _awaited = db.begin_unlisted(None, false, &status)?;
+            let e = db.engine_handle()?.with_status(status);
+            e.backup(&t).map(drop).map_err(Error::from)
         })
         .await?
     }
@@ -491,15 +505,24 @@ impl Database {
     /// capability ([`Database`]).
     ///
     /// Dropping the future once it was polled does not stop the check.
+    /// [`Database::close_with_timeout`] waits for it as for a transaction,
+    /// and stops it after its timeout: at its next page while it checks the
+    /// pages, then at the end of the graph, or of the pass over the indexes
+    /// or the statistics, that it is at.
     ///
     /// # Errors
     ///
-    /// 08N09 after `close` or once the database is unusable; 50N00 for
-    /// I/O errors.
+    /// 08N09 after `close` or once the database is unusable; 25N14 if
+    /// `close` stopped it; 50N00 for I/O errors.
     pub async fn check_integrity(&self) -> Result<IntegrityReport, Error> {
         self.inner.check_open()?;
         let db = self.inner.clone();
-        blocking(move || db.check_integrity()).await?
+        blocking(move || {
+            let status = db.new_status();
+            let _awaited = db.begin_unlisted(None, false, &status)?;
+            db.check_integrity(&status)
+        })
+        .await?
     }
 
     /// Closes the database with the default timeout of 10 seconds
@@ -528,11 +551,12 @@ impl Database {
     /// While it waits, a session with an active transaction may go on with
     /// it and end it, by commit or rollback; a new session, transaction,
     /// auto-commit statement or operation fails with 08N09. Imports,
-    /// exports, index and constraint creations count as active
-    /// transactions. After the timeout those that remain fail with 25N14;
-    /// a commit already under way is completed. Only a registered
-    /// procedure or an authoriser that blocks its thread and never returns
-    /// can delay the close further.
+    /// exports, index and constraint creations, backups and integrity checks
+    /// count as active transactions. After the timeout those that remain
+    /// fail with 25N14; a commit already under way is completed. What stops
+    /// only at a step's end can delay the close further: an integrity check
+    /// ([`Database::check_integrity`]), and a registered procedure or an
+    /// authoriser that blocks its thread.
     ///
     /// Dropping the future once polled does not stop the close: it goes on
     /// to its end, and until then `open` finds the database open elsewhere
@@ -540,7 +564,8 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// 08N09 if the database is already closed or unusable; 50N00 for
+    /// 08N09 if the database is already closed or unusable; 51N66 if no
+    /// thread is to be had for it, which leaves the database open; 50N00 for
     /// I/O errors of the final checkpoint.
     pub async fn close_with_timeout(&self, timeout: Duration) -> Result<(), Error> {
         let db = self.inner.clone();
@@ -551,7 +576,15 @@ impl Database {
             }
             db.phase.store(CLOSING, Ordering::Release);
         }
-        blocking(move || db.close(timeout)).await?
+        let db2 = db.clone();
+        match threads::start(Lane::Close, move || db2.close(timeout)) {
+            Ok(mut closing) => closing.done().await?,
+            Err(e) => {
+                let _g = db.txs.lock().unwrap_or_else(PoisonError::into_inner);
+                db.phase.store(OPEN, Ordering::Release);
+                Err(e)
+            }
+        }
     }
 
     /// The engine, for the crate's tests.
@@ -569,11 +602,6 @@ const CLOSING: u32 = 1;
 /// `close` aborts what remains: no request is taken.
 const CLOSED: u32 = 2;
 
-/// How long `close` waits before it stops the remaining transactions
-/// again: one that was committing a part of its work when it was stopped
-/// ([`Status::resume`]) goes on otherwise.
-const STOP_AGAIN: Duration = Duration::from_millis(20);
-
 /// The shared state of a database handle. It holds the engine's shared
 /// state only through the owning handle, so that once `close` has dropped
 /// it and the transactions have ended, the files are closed and `LOCK` is
@@ -590,7 +618,9 @@ pub(crate) struct DbInner {
     phase: AtomicU32,
     pub(crate) auth: Arc<dyn Authoriser>,
     pub(crate) registry: Arc<RwLock<Registry>>,
-    /// The active transactions and operations, by identifier.
+    /// The active transactions and operations, by identifier: `close` waits
+    /// for each, so whatever holds a handle of the engine is here while it
+    /// does.
     txs: Mutex<BTreeMap<u64, Arc<TxShared>>>,
     /// Signalled when a transaction ends.
     txs_changed: Condvar,
@@ -615,19 +645,31 @@ impl DbInner {
         if self.phase.load(Ordering::Acquire) > last {
             return Err(closed_error());
         }
-        self.engine_handle()?.check().map_err(Error::from)
+        self.with_engine(|e| e.check())?.map_err(Error::from)
     }
 
-    /// A handle of the engine for one operation.
+    /// Runs `f` with the engine, for a moment: `close` waits for its return.
+    /// It takes no handle, so that a request that is not registered never
+    /// keeps the database's files open.
+    ///
+    /// # Errors
+    ///
+    /// 08N09 after `close`.
+    pub(crate) fn with_engine<T>(&self, f: impl FnOnce(&Engine) -> T) -> Result<T, Error> {
+        match &*self.engine.read().unwrap_or_else(PoisonError::into_inner) {
+            Some(e) => Ok(f(e)),
+            None => Err(closed_error()),
+        }
+    }
+
+    /// A handle of the engine for a registered transaction or operation,
+    /// which drops it before it ends.
     ///
     /// # Errors
     ///
     /// 08N09 after `close`.
     pub(crate) fn engine_handle(&self) -> Result<Engine, Error> {
-        match &*self.engine.read().unwrap_or_else(PoisonError::into_inner) {
-            Some(e) => Ok(Engine::handle(e.core_arc())),
-            None => Err(closed_error()),
-        }
+        self.with_engine(|e| Engine::handle(e.core_arc()))
     }
 
     /// Begins and registers a transaction of `principal` (rmp #47, #49)
@@ -643,13 +685,13 @@ impl DbInner {
         principal: &str,
         isolation: Isolation,
         limits: &Limits,
-        metadata: Parameters,
+        metadata: Given,
         status: &Arc<Status>,
     ) -> Result<Arc<TxShared>, Error> {
         let shared = Arc::new(TxShared::new(self, principal, limits, metadata, status));
         // Registered before it begins: `close` waits for every handle of
         // the engine a transaction holds.
-        self.register(&shared)?;
+        self.register(&shared, OPEN)?;
         let begun = self
             .engine_handle()
             .and_then(|e| Ok(e.with_status(status.clone()).begin(isolation)?));
@@ -666,7 +708,7 @@ impl DbInner {
             target: "lpg::transaction",
             transaction_id = shared.id,
             principal = %shared.principal,
-            tx_metadata = ?shared.metadata,
+            tx_metadata = ?*shared.metadata,
             "start"
         );
         // Checked in as after a statement, so an abandoned transaction ends
@@ -700,58 +742,78 @@ impl DbInner {
         what: &str,
         status: &Arc<Status>,
     ) -> Result<Operation<'_>, Error> {
-        let t = TxShared::new(self, principal, limits, Parameters::new(), status);
-        t.slot().kernel = Kernel::Gone;
+        let t = TxShared::new(self, principal, limits, Given(Parameters::new()), status);
         *t.current.lock().unwrap_or_else(PoisonError::into_inner) = Some(what.to_string());
-        let t = Arc::new(t);
-        self.register(&t)?;
-        Ok(Operation { db: self, t })
+        self.operation(t, OPEN)
     }
 
-    /// Lists `t` and starts the timer of its time limit.
+    /// Registers work with `status` that `close` awaits, and stops after its
+    /// timeout, and that the transaction list does not show: a part of a
+    /// request, or a call of the database's handle. `time` limits it, if
+    /// given. `within`: it belongs to a transaction, which goes on while
+    /// `close` waits. It ends as [`DbInner::begin_operation`] says.
     ///
     /// # Errors
     ///
-    /// 08N09 once `close` was called.
-    fn register(self: &Arc<Self>, t: &Arc<TxShared>) -> Result<(), Error> {
+    /// 08N09 once `close` was called or, with `within`, once it no longer
+    /// waits.
+    pub(crate) fn begin_unlisted(
+        self: &Arc<Self>,
+        time: Option<Duration>,
+        within: bool,
+        status: &Arc<Status>,
+    ) -> Result<Operation<'_>, Error> {
+        let limits = Limits {
+            time,
+            ..Limits::default()
+        };
+        let mut t = TxShared::new(self, "", &limits, Given(Parameters::new()), status);
+        t.listed = false;
+        self.operation(t, if within { CLOSING } else { OPEN })
+    }
+
+    fn operation(self: &Arc<Self>, t: TxShared, last: u32) -> Result<Operation<'_>, Error> {
+        t.slot().kernel = Kernel::Gone;
+        let t = Arc::new(t);
+        self.register(&t, last)?;
+        Ok(Operation { db: self, t })
+    }
+
+    /// Registers `t`, in a phase up to `last`, and its time limit.
+    ///
+    /// # Errors
+    ///
+    /// 08N09 in a later phase; 51N66 if nothing can watch the time limit.
+    fn register(self: &Arc<Self>, t: &Arc<TxShared>, last: u32) -> Result<(), Error> {
         {
             let mut txs = self.txs.lock().unwrap_or_else(PoisonError::into_inner);
-            if self.phase.load(Ordering::Acquire) != OPEN {
+            if self.phase.load(Ordering::Acquire) > last {
                 return Err(closed_error());
             }
             txs.insert(t.id, t.clone());
         }
-        if let Some(d) = t.limits.time
-            && let Ok(h) = tokio::runtime::Handle::try_current()
-        {
-            let (db, s) = (Arc::downgrade(self), t.status.clone());
-            let task = h.spawn(async move {
-                tokio::time::sleep(d).await;
-                // Again while a commit is under way: it may not be the
-                // operation's last ([`Status::resume`]). The end of the
-                // transaction aborts this task.
-                while s.reason().is_none() {
-                    let Some(db) = db.upgrade() else { return };
-                    db.stop(&s, Reason::TimedOut);
-                    drop(db);
-                    tokio::time::sleep(STOP_AGAIN).await;
+        if let Some(d) = t.limits.time {
+            match threads::stop_after(d, Arc::downgrade(self), t.status.clone()) {
+                Ok(d) => *t.deadline.lock().unwrap_or_else(PoisonError::into_inner) = d,
+                Err(e) => {
+                    self.unregister(t);
+                    return Err(e);
                 }
-            });
-            *t.timer.lock().unwrap_or_else(PoisonError::into_inner) = Some(task);
+            }
         }
         Ok(())
     }
 
-    /// Stops the timer of `t` and takes it from the list. Returns whether
-    /// it was listed.
+    /// Forgets the time limit of `t` and takes it from the registry. Returns
+    /// whether it was there.
     fn unregister(&self, t: &TxShared) -> bool {
-        if let Some(task) = t
-            .timer
+        let deadline = t
+            .deadline
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            task.abort();
+            .take();
+        if let Some(d) = deadline {
+            threads::forget(d);
         }
         let mut txs = self.txs.lock().unwrap_or_else(PoisonError::into_inner);
         let listed = txs.remove(&t.id).is_some();
@@ -759,7 +821,7 @@ impl DbInner {
         listed
     }
 
-    /// Ends `t`: unregisters it, stops its timer and reports it.
+    /// Ends `t`: unregisters it and reports it.
     /// `committed` is the duration of its storage commit call when it
     /// committed, `None` when it rolled back.
     fn end_tx(&self, t: &TxShared, committed: Option<Duration>) {
@@ -784,7 +846,7 @@ impl DbInner {
             target: "lpg::transaction",
             transaction_id = t.id,
             principal = %t.principal,
-            tx_metadata = ?t.metadata,
+            tx_metadata = ?*t.metadata,
             "{}",
             if committed.is_some() {
                 "commit"
@@ -868,7 +930,7 @@ impl DbInner {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
-            .find(|t| Arc::ptr_eq(&t.status, status))
+            .find(|t| t.listed && Arc::ptr_eq(&t.status, status))
             .cloned()
     }
 
@@ -881,12 +943,17 @@ impl DbInner {
         if !status.stop(reason) {
             return false;
         }
+        self.give_back(status);
+        true
+    }
+
+    /// Aborts in place the transaction of `status`, which is stopped, if no
+    /// statement of it runs; one that runs does it when it ends.
+    pub(crate) fn give_back(&self, status: &Arc<Status>) {
         if let Some(t) = self.of_status(status) {
-            // Given back, a stopped transaction is aborted in place. With
-            // a statement running, that statement gives it back.
+            // Given back, a stopped transaction is aborted.
             drop(self.checkout(&t));
         }
-        true
     }
 
     /// Cancels the request of `status`, whose caller has gone, and ends its
@@ -905,19 +972,20 @@ impl DbInner {
         Arc::new(Status::new(self.locks.clone()))
     }
 
-    /// The active transactions.
+    /// The active transactions and operations the list shows.
     pub(crate) fn transactions(&self) -> Vec<Arc<TxShared>> {
         self.txs
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
+            .filter(|t| t.listed)
             .cloned()
             .collect()
     }
 
     /// Asks every request for `principal`, from a request's thread
-    /// (`Handle::block_on`, which may run there), until the authoriser
-    /// answers or `status` is stopped.
+    /// ([`threads::wait`]), until the authoriser answers or `status` is
+    /// stopped.
     ///
     /// # Errors
     ///
@@ -931,9 +999,7 @@ impl DbInner {
         if requests.is_empty() {
             return Ok(());
         }
-        let h = tokio::runtime::Handle::try_current()
-            .map_err(|_| internal("an authorisation request outside a tokio runtime"))?;
-        h.block_on(async {
+        threads::wait(async {
             let mut asked = pin!(auth::ask_all(&*self.auth, principal, requests));
             let Some(status) = status else {
                 return asked.await;
@@ -966,7 +1032,7 @@ impl DbInner {
                 .0;
         }
         self.phase.store(CLOSED, Ordering::Release);
-        while !txs.is_empty() {
+        if !txs.is_empty() {
             let left: Vec<Arc<TxShared>> = txs.values().cloned().collect();
             drop(txs);
             // Every status first, so that no waiter for a lock is granted
@@ -976,12 +1042,14 @@ impl DbInner {
                 self.abandon(t);
             }
             txs = self.txs.lock().unwrap_or_else(PoisonError::into_inner);
-            if !txs.is_empty() {
+            // Each one ends now, one whose commit was under way too: a stop
+            // takes effect when it goes on ([`Status::resume`]). None is
+            // added.
+            while !txs.is_empty() {
                 txs = self
                     .txs_changed
-                    .wait_timeout(txs, STOP_AGAIN)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
+                    .wait(txs)
+                    .unwrap_or_else(PoisonError::into_inner);
             }
         }
         drop(txs);
@@ -996,9 +1064,9 @@ impl DbInner {
         }
     }
 
-    fn check_integrity(&self) -> Result<IntegrityReport, Error> {
-        let e = self.engine_handle()?;
-        let mut problems = e.store().check()?.problems;
+    fn check_integrity(&self, status: &Arc<Status>) -> Result<IntegrityReport, Error> {
+        let e = self.engine_handle()?.with_status(status.clone());
+        let mut problems = e.store().check_while(&|| e.check_stopped())?.problems;
         problems.extend(e.check_graphs()?);
         // The data counts (TS-24): every node and edge the snapshot sees,
         // counted by bulk cursors, which hold one leaf (TS-14 Cursors).
@@ -1009,6 +1077,9 @@ impl DbInner {
             for (tree, n) in [(g.nodes, &mut nodes), (g.edges, &mut edges)] {
                 let mut c = tx.cursor(tree, b"", None, ScanMode::Bulk)?;
                 while c.next()?.is_some() {
+                    if n.is_multiple_of(crate::query::exec::CHECK_EVERY as u64) {
+                        e.check_stopped()?;
+                    }
                     *n += 1;
                 }
             }
@@ -1178,7 +1249,7 @@ struct Slot {
 pub(crate) struct TxShared {
     pub(crate) id: u64,
     pub(crate) principal: String,
-    pub(crate) metadata: Parameters,
+    pub(crate) metadata: Given,
     pub(crate) started: Instant,
     start_ts: jiff::Timestamp,
     pub(crate) status: Arc<Status>,
@@ -1188,7 +1259,10 @@ pub(crate) struct TxShared {
     /// The text of the statement running or last run.
     pub(crate) current: Mutex<Option<String>>,
     pub(crate) limits: Limits,
-    timer: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    deadline: Mutex<Option<threads::Deadline>>,
+    /// Whether the transaction list shows it, and a stop of its status gives
+    /// back its kernel transaction.
+    listed: bool,
 }
 
 impl TxShared {
@@ -1198,7 +1272,7 @@ impl TxShared {
         db: &DbInner,
         principal: &str,
         limits: &Limits,
-        metadata: Parameters,
+        metadata: Given,
         status: &Arc<Status>,
     ) -> TxShared {
         TxShared {
@@ -1214,7 +1288,8 @@ impl TxShared {
             }),
             current: Mutex::new(None),
             limits: *limits,
-            timer: Mutex::new(None),
+            deadline: Mutex::new(None),
+            listed: true,
         }
     }
 

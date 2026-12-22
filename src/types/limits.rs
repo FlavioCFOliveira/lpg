@@ -115,9 +115,11 @@ pub(crate) fn discard(v: Value) {
     }
 }
 
-/// The parameters of a request, dropped by [`discard`]: the application
-/// may nest them deeper than the engine accepts, and dropping them must not
-/// overflow the stack of the thread that refuses them.
+/// The parameters of a request, or a transaction's metadata, dropped by
+/// [`discard`]: the application may nest them deeper than the engine
+/// accepts, and dropping them must not overflow the stack of the thread that
+/// refuses them. A public call wraps them before it makes its future, which
+/// may be dropped before its first poll.
 #[derive(Debug)]
 pub(crate) struct Given(pub(crate) std::collections::BTreeMap<String, Value>);
 

@@ -37,10 +37,11 @@ nalgebra = { version = "0.35.0", default-features = false, features = ["std"] }
 # (`tzdb-zoneinfo`, /usr/share/zoneinfo or TZDIR); jiff bundles no zone
 # rules. Zone links are fixed in `src/types/zone_links.rs`.
 jiff = { version = "0.2.38", default-features = false, features = ["std", "tzdb-zoneinfo"] }
-# The public API is async on the application's tokio runtime (TS-02):
-# `spawn_blocking` per result batch (`rt`) and the time limit's timer
-# (`time`). No other feature is used.
-tokio = { version = "1.53.2", default-features = false, features = ["rt", "time"] }
+# The public API is async (TS-02): the synchronous work runs on threads of
+# the crate, which answer through a `oneshot` channel (`sync`) and enter the
+# caller's runtime for the application's futures (`rt`). No other feature is
+# used.
+tokio = { version = "1.53.2", default-features = false, features = ["rt", "sync"] }
 # Events per request and transaction (TS-24). No default features: the
 # `attributes` proc-macro crate is not used.
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
@@ -84,11 +85,6 @@ serde_json = { version = "1.0.154", features = ["float_roundtrip", "raw_value"] 
 # their `cfg`: `RUSTFLAGS="--cfg loom"` or `RUSTFLAGS="--cfg shuttle"`.
 [target.'cfg(loom)'.dev-dependencies]
 loom = "0.7.2"
-# tokio 1.53.2 does not compile under `--cfg loom` without its `sync`
-# feature (`src/runtime/time/entry.rs:62` imports `sync::AtomicWaker`, which
-# `src/sync/mod.rs:489` gates on `sync`). The feature joins the `loom`
-# test builds only; normal builds keep `rt` and `time`.
-tokio = { version = "1.53.2", default-features = false, features = ["rt", "time", "sync"] }
 
 [target.'cfg(shuttle)'.dev-dependencies]
 shuttle = "0.9.5"
