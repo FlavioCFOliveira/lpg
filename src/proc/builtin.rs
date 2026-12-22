@@ -24,12 +24,15 @@
 //!
 //! [TS-24]: ../../../docs/technical-spec/interfaces.md
 
+use std::collections::BTreeSet;
+
 use super::{Body, Parameter, ReadContext, Routine, Rows, Signature};
-use crate::auth::Action;
+use crate::auth::{Action, Object};
 use crate::catalog::{DEFAULT_GRAPH_ID, DEFAULT_SCHEMA_ID, Kind, ROOT, TokenKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::index::{Entity, SchemaDef, SchemaKind, State, decode_element};
+use crate::query::exec::write::inline_type_name;
 use crate::storage::graph::{Graph, element_key, element_of};
 use crate::tx::Transaction;
 use crate::tx::cursor::ScanMode;
@@ -142,11 +145,28 @@ pub(crate) fn all() -> Vec<Routine> {
     ]
 }
 
+/// The execute action a built-in's call asks ([`super::RoutineRef::execute`]).
+/// None for the `show_*` procedures: in Neo4j they are the `SHOW` commands,
+/// not procedures, and the privileges on what they list govern them. None
+/// for `point` and `point.distance`: they are built-in functions there and
+/// read only their arguments.
+pub(crate) fn execute(b: Builtin) -> Option<Action> {
+    match b {
+        Builtin::NodesWithin | Builtin::EdgesWithin => Some(Action::ExecuteProcedure),
+        Builtin::ShowTransactions
+        | Builtin::ShowIndexes
+        | Builtin::ShowConstraints
+        | Builtin::ShowCatalog
+        | Builtin::Point
+        | Builtin::Distance => None,
+    }
+}
+
 /// The actions a built-in's call performs (TS-23): `SHOW INDEX` and `SHOW
 /// CONSTRAINT` on every graph, `TRAVERSE` and `READ` of the working graph
-/// for the point searches. `show_transactions` asks per transaction of
-/// another principal when it runs (FR-OBS-003); `show_catalog` lists
-/// catalog objects, for which TS-23 names no action.
+/// for the point searches. `show_transactions` and `show_catalog` ask when
+/// they run, per transaction of another principal (FR-OBS-003) and per
+/// catalog object ([`catalog_rows`]), and leave out what is refused.
 pub(crate) fn requests(b: Builtin) -> Vec<(Action, bool)> {
     match b {
         Builtin::ShowIndexes => vec![(Action::ShowIndex, true)],
@@ -154,7 +174,9 @@ pub(crate) fn requests(b: Builtin) -> Vec<(Action, bool)> {
         Builtin::NodesWithin | Builtin::EdgesWithin => {
             vec![(Action::Traverse, false), (Action::Read, false)]
         }
-        _ => Vec::new(),
+        Builtin::ShowTransactions | Builtin::ShowCatalog | Builtin::Point | Builtin::Distance => {
+            Vec::new()
+        }
     }
 }
 
@@ -292,14 +314,62 @@ fn constraint_row(tx: &Transaction, d: &SchemaDef, graph: &str) -> Vec<Value> {
     ]
 }
 
-/// The rows of `show_catalog`: every catalog object, by path.
+/// Whether the caller may see the catalog object at `path`, owned by
+/// `owner`, in the listing: the authoriser's answer to `TRAVERSE` on it.
+///
+/// # Errors
+///
+/// Those of the request other than a refusal, such as a stop.
+fn listed(cx: &ReadContext<'_>, path: &str, owner: &str) -> Result<bool, Error> {
+    let Some(h) = &cx.st.session.procs.host else {
+        return Ok(true);
+    };
+    let request = (
+        Action::Traverse,
+        Object::Catalog(path.to_string()),
+        owner.to_string(),
+    );
+    match h.authorise(
+        &cx.st.session.principal,
+        &[request],
+        cx.tx.engine().status(),
+    ) {
+        Ok(()) => Ok(true),
+        Err(e) if e.status() == codes::C42NFF => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// The rows of `show_catalog`: the catalog objects the caller may see
+/// ([`listed`]), by path (rmp #428), as Neo4j filters `SHOW DATABASES` by
+/// the `ACCESS` privilege (Operations Manual, "Listing databases", read
+/// 2026-12-22). Each object is asked about on its own: one in a schema
+/// that is refused is listed if it is allowed, as a statement on it runs.
+/// The type of a graph with an inline type is named after its graph, so it
+/// is left out with it.
 fn catalog_rows(cx: &mut ReadContext<'_>) -> Result<Vec<Vec<Value>>, Error> {
     let (home_schema, home_graph) = (cx.st.session.home_schema, cx.st.session.home_graph);
     let mut out = Vec::new();
     let mut stack = vec![(ROOT, String::new())];
     while let Some((parent, path)) = stack.pop() {
-        for o in cx.tx.children(parent)? {
+        let children = cx.tx.children(parent)?;
+        let mut hidden = BTreeSet::new();
+        for o in &children {
+            if !listed(cx, &format!("{path}/{}", o.name), &o.owner)? {
+                hidden.insert(o.name.clone());
+                if o.kind == Kind::Graph {
+                    hidden.insert(inline_type_name(&o.name));
+                }
+            }
+        }
+        for o in children {
             let p = format!("{path}/{}", o.name);
+            if matches!(o.kind, Kind::Directory | Kind::Schema) {
+                stack.push((o.id, p.clone()));
+            }
+            if hidden.contains(&o.name) {
+                continue;
+            }
             out.push(vec![
                 s(&p),
                 s(match o.kind {
@@ -311,9 +381,6 @@ fn catalog_rows(cx: &mut ReadContext<'_>) -> Result<Vec<Vec<Value>>, Error> {
                 Value::Bool(o.id == DEFAULT_SCHEMA_ID || o.id == DEFAULT_GRAPH_ID),
                 Value::Bool(o.id == home_schema || o.id == home_graph),
             ]);
-            if matches!(o.kind, Kind::Directory | Kind::Schema) {
-                stack.push((o.id, p));
-            }
         }
     }
     out.sort_by(|a, b| match (&a[0], &b[0]) {

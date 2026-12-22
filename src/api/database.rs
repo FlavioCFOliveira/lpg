@@ -140,6 +140,13 @@ impl IntegrityReport {
 /// the last clone, and every session made from it, without `close` stops
 /// the engine without a final checkpoint, which the next open treats as a
 /// crash (FR-DB-009).
+///
+/// **The handle is an administrative capability.** Its methods have no
+/// principal and ask the [`Authoriser`] nothing (FR-AUTH-004): whoever
+/// holds it can back up, restore, migrate, check and close the database,
+/// register routines, list them, and open a session of any principal. Give
+/// it only to code trusted to administer the database, and a [`Session`] to
+/// the rest: every action of a session is authorised.
 #[derive(Clone)]
 pub struct Database {
     pub(crate) inner: Arc<DbInner>,
@@ -231,6 +238,9 @@ impl Database {
     /// holds no database, and opens it (FR-OPS-002, FR-OPS-009). Backup and
     /// restore are API calls only (FR-OPS-010).
     ///
+    /// Asks the authoriser nothing: the handle is an administrative
+    /// capability ([`Database`]).
+    ///
     /// Dropping the future once it was polled does not stop the restore:
     /// the restored database is then closed, as when its last handle is
     /// dropped.
@@ -267,6 +277,9 @@ impl Database {
 
     /// Migrates the closed database at `location` to the current format
     /// (FR-OPS-004). Returns whether it changed anything.
+    ///
+    /// Asks the authoriser nothing: the handle is an administrative
+    /// capability ([`Database`]).
     ///
     /// Dropping the future once it was polled does not stop the migration.
     ///
@@ -308,6 +321,10 @@ impl Database {
     /// (FR-SES-001), with the home schema and home graph at the given
     /// paths, or the defaults `/public` and `/public/lpg` (FR-SES-002). Its
     /// time zone is UTC (FR-SES-003).
+    ///
+    /// Asks the authoriser nothing, for any principal: the handle is an
+    /// administrative capability ([`Database`]). The session's own requests
+    /// are authorised under `principal`.
     ///
     /// Dropping the future opens no session.
     ///
@@ -358,6 +375,13 @@ impl Database {
     /// (FR-API-005). Registrations are not persisted (FR-PROC-003). The
     /// registry lives in memory: registering performs no I/O.
     ///
+    /// Registering asks the authoriser nothing: the handle is an
+    /// administrative capability ([`Database`]). Each call of the procedure
+    /// asks `EXECUTE PROCEDURE` on its name for the caller's principal, and
+    /// what its nested statements do is authorised as the caller's own
+    /// (FR-AUTH-003). Its other effects are not known to the crate: that
+    /// action is what guards them.
+    ///
     /// # Errors
     ///
     /// 22N11 if the name is taken, empty or has a schema part, or if a
@@ -374,7 +398,8 @@ impl Database {
     }
 
     /// Registers the read-write procedure `procedure` under `signature`;
-    /// it runs in the caller's transaction (FR-PROC-002).
+    /// it runs in the caller's transaction (FR-PROC-002). Authorised as
+    /// [`Database::register_procedure`] describes.
     ///
     /// # Errors
     ///
@@ -392,7 +417,9 @@ impl Database {
 
     /// Registers the function `function` named `name` with `params` and
     /// the one result column `column` (FR-API-006): it is called with
-    /// `CALL` and returns one row.
+    /// `CALL` and returns one row. Authorised as
+    /// [`Database::register_procedure`] describes, a call asking `EXECUTE
+    /// FUNCTION`.
     ///
     /// # Errors
     ///
@@ -420,6 +447,9 @@ impl Database {
     }
 
     /// The names of every built-in and registered routine.
+    ///
+    /// Asks the authoriser nothing: the handle is an administrative
+    /// capability ([`Database`]).
     #[must_use]
     pub fn routines(&self) -> Vec<String> {
         self.inner
@@ -431,6 +461,9 @@ impl Database {
 
     /// Takes an online, consistent backup into `target`, an empty
     /// directory (FR-OPS-001, FR-OPS-007, FR-OPS-008).
+    ///
+    /// Asks the authoriser nothing: the handle is an administrative
+    /// capability ([`Database`]).
     ///
     /// Dropping the future once it was polled does not stop the backup,
     /// which goes on to its end without telling the caller its result.
@@ -454,6 +487,9 @@ impl Database {
     /// Checks the whole open database (FR-REC-010) and sets the data count
     /// gauges from the elements it counts (TS-24 Metrics).
     ///
+    /// Asks the authoriser nothing: the handle is an administrative
+    /// capability ([`Database`]).
+    ///
     /// Dropping the future once it was polled does not stop the check.
     ///
     /// # Errors
@@ -469,6 +505,9 @@ impl Database {
     /// Closes the database with the default timeout of 10 seconds
     /// ([`DEFAULT_CLOSE_TIMEOUT`], FR-DB-008).
     ///
+    /// Asks the authoriser nothing: the handle is an administrative
+    /// capability ([`Database`]).
+    ///
     /// Dropping the future once polled does not stop the close
     /// ([`Database::close_with_timeout`]).
     ///
@@ -482,6 +521,9 @@ impl Database {
     /// Closes the database (FR-DB-008): waits up to `timeout` for the
     /// active transactions to end, aborts those that remain, then runs the
     /// final checkpoint. Afterwards every clone fails with 08N09.
+    ///
+    /// Asks the authoriser nothing: the handle is an administrative
+    /// capability ([`Database`]).
     ///
     /// While it waits, a session with an active transaction may go on with
     /// it and end it, by commit or rollback; a new session, transaction,

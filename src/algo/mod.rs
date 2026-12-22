@@ -89,7 +89,7 @@ pub(crate) mod config;
 mod cycles;
 mod derived;
 mod flow;
-mod functions;
+pub(crate) mod functions;
 mod kernels;
 mod matching;
 mod measures;
@@ -728,16 +728,20 @@ pub(crate) fn call(
     let no_such = || Error::new(codes::C42N08, format!("no such procedure: {name}"));
     let routine = procs.get(name).ok_or_else(no_such)?;
     let r = routine.get();
-    if !matches!(r.body, Body::Algo(..)) && !functions::is_function(name) {
+    if !matches!(r.body, Body::Algo(..) | Body::Gds(_)) {
         return Err(no_such());
     }
-    if let Some(k) = parameters
+    if parameters
         .keys()
-        .find(|k| !r.sig.params.iter().any(|p| p.name == **k))
+        .any(|k| !r.sig.params.iter().any(|p| p.name == *k))
     {
+        let names: Vec<&str> = r.sig.params.iter().map(|p| p.name.as_str()).collect();
         return Err(Error::new(
             codes::C22N11,
-            format!("invalid argument: the procedure {name} has no parameter {k}"),
+            format!(
+                "invalid argument: unknown parameter of the procedure {name}, which takes {}",
+                names.join(", ")
+            ),
         ));
     }
     let given = r
@@ -785,7 +789,7 @@ pub(crate) fn requests(e: &Entry, mode: AlgoMode) -> Vec<(Action, bool)> {
 
 /// The keys of `e` in `mode`: the common keys, `randomSeed`, the entry's,
 /// then `writeProperty`.
-fn keys(e: &Entry, mode: AlgoMode) -> Vec<Key> {
+pub(crate) fn keys(e: &Entry, mode: AlgoMode) -> Vec<Key> {
     let mut k = COMMON.to_vec();
     if e.randomised {
         k.push(SEED);

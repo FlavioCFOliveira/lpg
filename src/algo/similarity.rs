@@ -721,7 +721,7 @@ fn knn<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
     let n = p.node_count();
     let names = cfg.props("nodeProperties");
     let mut vectors = Vec::new();
-    for (i, (name, metric)) in names.iter().enumerate() {
+    for (i, (_, metric)) in names.iter().enumerate() {
         let vs = p.vectors(i, r.mem)?;
         let m = match metric.as_deref() {
             None if vs.scalar => KnnMetric::Scalar,
@@ -730,17 +730,19 @@ fn knn<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
             Some("PEARSON") => KnnMetric::Pearson,
             Some("JACCARD") => KnnMetric::Jaccard,
             Some("OVERLAP") => KnnMetric::Overlap,
-            Some(other) => {
-                return Err(invalid(&format!(
-                    "unknown similarity metric {other} for the property {name}"
-                )));
+            Some(_) => {
+                return Err(invalid(
+                    "the configuration key nodeProperties must name a similarity metric: \
+                     COSINE, EUCLIDEAN, PEARSON, JACCARD, OVERLAP",
+                ));
             }
         };
         let len = (0..n).map(|v| vs.of(v).len()).max().unwrap_or(0);
         if (0..n).any(|v| vs.of(v).is_empty() || vs.of(v).len() != len) {
-            return Err(invalid(&format!(
-                "every node needs the property {name}, with values of one length"
-            )));
+            return Err(invalid(
+                "every node needs each property that nodeProperties names, with values of one \
+                 length",
+            ));
         }
         vectors.push((vs, m));
     }

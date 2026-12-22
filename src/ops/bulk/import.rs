@@ -1,12 +1,14 @@
 //! Import (TS-26; FR-IMP-002 to FR-IMP-005, UC-OPS-003; rmp #57).
 //!
-//! [`run`] checks the request, creates the report, resolves and authorises
-//! the target, opens the input as a [`Source`] and imports it by one
+//! [`run`] checks the request, resolves and authorises the target, creates
+//! the report, opens the input as a [`Source`] and imports it by one
 //! transaction ([`transactional`]) or by the fast initial load
 //! ([`super::fast::load`]); a database-scope dump is imported as TS-26
-//! item D fixes ([`database`]). The report is committed whatever the
-//! outcome, so an aborted import's report names the record that stopped it
-//! (FR-IMP-004).
+//! item D fixes ([`database`]). A refused import therefore leaves every
+//! file as it was (rmp #405). Only a database-scope import reads its dump
+//! before it asks: what it creates, and so what it asks, is in the dump.
+//! Once created, the report is committed whatever the outcome, so an
+//! aborted import's report names the record that stopped it (FR-IMP-004).
 //!
 //! **Transactional import** (TS-26): one transaction through
 //! `create_node` and `create_edge` (`src/storage/graph.rs`); it adds all
@@ -96,10 +98,16 @@ pub(crate) fn run(
 ) -> Result<ImportSummary, Error> {
     check_import(req)?;
     let storage = engine.core().storage.clone();
-    let mut report = Report::create(&*storage, &req.report_location, &req.report, req.on_invalid)?;
+    let mut report = ReportSlot {
+        storage: &*storage,
+        req,
+        report: None,
+    };
     let r = run_with(engine, req, principal, memory_limit, auth, &mut report);
-    let invalid = report.count;
-    let committed = report.commit();
+    let (invalid, committed) = match report.report {
+        Some(report) => (report.count, report.commit()),
+        None => (0, Ok(())),
+    };
     // The data commit is the import's commit point: after it the outcome
     // is success whatever happens to the report, which is reported beside
     // the counts (rmp #57 DECISION on FINDING 456). Before it, a failed
@@ -117,13 +125,33 @@ pub(crate) fn run(
     }
 }
 
+/// The report of an import, created once every request is allowed.
+struct ReportSlot<'s> {
+    storage: &'s dyn crate::storage::Storage,
+    req: &'s ImportRequest,
+    report: Option<Report<'s>>,
+}
+
+impl<'s> ReportSlot<'s> {
+    /// Creates the report file.
+    ///
+    /// # Errors
+    ///
+    /// As [`Report::create`].
+    fn create(&mut self) -> Result<&mut Report<'s>, Error> {
+        let r = self.req;
+        let report = Report::create(self.storage, &r.report_location, &r.report, r.on_invalid)?;
+        Ok(self.report.insert(report))
+    }
+}
+
 fn run_with(
     engine: &Engine,
     req: &ImportRequest,
     principal: &str,
     memory_limit: Option<u64>,
     auth: &dyn Fn(&[Request]) -> Result<(), Error>,
-    report: &mut Report<'_>,
+    report: &mut ReportSlot<'_>,
 ) -> Result<ImportSummary, Error> {
     let storage = engine.core().storage.clone();
     let open = |name: &str| -> Result<Box<dyn crate::storage::StorageFile>, Error> {
@@ -155,6 +183,7 @@ fn run_with(
     };
     let (graph, path, owner) = graph_at(engine, path)?;
     auth(&data_requests(&path, &owner))?;
+    let report = report.create()?;
     let pool = &engine.core().pool;
     let mut go = |source: &mut dyn Source| -> Result<ImportSummary, Error> {
         let source = &mut Ahead::new(engine, source);
@@ -705,7 +734,7 @@ fn database(
     d: &dump::Dump<'_>,
     principal: &str,
     auth: &dyn Fn(&[Request]) -> Result<(), Error>,
-    report: &mut Report<'_>,
+    report: &mut ReportSlot<'_>,
     workers: usize,
 ) -> Result<ImportSummary, Error> {
     let core = engine.core();
@@ -792,6 +821,7 @@ fn database(
     requests.sort();
     requests.dedup();
     auth(&requests)?;
+    let report = report.create()?;
     let mut tokens = Tokens::new(engine);
     let token = |tokens: &mut Tokens, id: u64, kind: TokenKind| -> Result<u64, Error> {
         let name = d

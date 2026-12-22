@@ -145,17 +145,45 @@ The transport abstraction is the bound `tokio::io::AsyncRead + AsyncWrite + Unpi
     - data actions: `TRAVERSE`, `READ`, `CREATE`, `DELETE`, `SET LABEL`, `REMOVE LABEL`, `SET PROPERTY`;
     - catalog actions: `CREATE` and `DROP` per kind (directory, schema, graph type, graph);
     - `CREATE INDEX`, `DROP INDEX`, `SHOW INDEX`, `CREATE CONSTRAINT`, `DROP CONSTRAINT`, `SHOW CONSTRAINT`;
-    - `SHOW TRANSACTION`, `TERMINATE TRANSACTION`.
+    - `SHOW TRANSACTION`, `TERMINATE TRANSACTION`;
+    - `EXECUTE PROCEDURE`, `EXECUTE FUNCTION`.
   - The object of a data action is its graph. The owner is the one recorded on the catalog object ([TS-17](catalog-and-indexes.md#ts-17-catalog-and-statistics)).
   - After planning and before execution, the crate asks once per statement for every `(action, object)` pair the plan can perform. API operations ask once per call, except `create`, which runs before any session or principal exists and makes no request ([TS-17](catalog-and-indexes.md#ts-17-catalog-and-statistics) Creation). A refusal fails the request before any effect. Consequence: a statement fails if its plan could perform a refused action, even when the data would not have led it to.
   - Rust API sessions receive their principal from the application and are not authenticated.
-  - **Built** (rmp #48, `src/auth/mod.rs`). `authenticate` and `impersonate` have default implementations that refuse: only Bolt (Sprint 6) calls them. The pairs of a plan: `TRAVERSE` and `READ` on every graph a scan, seek or expansion reads; `CREATE` for an insert; `SET PROPERTY` for `SET` and for `REMOVE` of a property (Neo4j's `SET PROPERTY` privilege covers the `SET` clause; Neo4j Operations Manual "Write privileges", read 2026-10-11); `CREATE` or `DROP` per catalog kind, whose object is the created or dropped object's path and whose owner is the dropped object's, or the parent's for a create, or the requesting principal when the parent is created by the same statement list; `SHOW INDEX` and `SHOW CONSTRAINT` on every graph for `show_indexes` and `show_constraints`; `TRAVERSE` and `READ` on the working graph for the point searches. Each distinct pair is asked once per statement; a refusal (42NFF) fails the statement and aborts its transaction. Nested statements of a procedure are authorised the same way when they run, from the statement's blocking thread (`Handle::block_on`). `SHOW TRANSACTION` and `TERMINATE TRANSACTION` name a transaction object, whose owner is the transaction's principal, and are asked only for another principal's transaction. `show_catalog` asks nothing: no action lists catalog objects. EXPLAIN asks nothing: it performs no action.
-- **Satisfies**: ABS-002, FR-AUTH-001, FR-AUTH-002, BR-AUTH-001, FR-API-004, FR-SES-001, FR-SES-002, FR-BOLT-011, FR-BOLT-012, FR-BOLT-013, FR-OBS-003, FR-OBS-004.
+  - **Built** (rmp #48, #380, #381, #394, #428, #429; `src/auth/mod.rs`). `authenticate` and `impersonate` have default implementations that refuse: only Bolt (Sprint 6) calls them. Each distinct pair is asked once per statement; a refusal (42NFF) fails the statement and aborts its transaction. Nested statements of a procedure are authorised the same way when they run, from the statement's blocking thread (`Handle::block_on`). `requests` collects the pairs with a `match` over the plan operators and over the items of `SET` and `REMOVE` that has no wildcard arm: a new operator does not compile until it states what it asks.
+
+    | The plan can | Asks | On |
+    |---|---|---|
+    | scan, seek or expand a graph | `TRAVERSE`, `READ` | the graph |
+    | read a property, label or endpoint of an element, in any expression | `READ` | each graph the element can be in |
+    | insert | `CREATE` | the graph |
+    | set or remove a property | `SET PROPERTY` | the graph |
+    | set a label; remove a label | `SET LABEL`; `REMOVE LABEL` | the graph |
+    | delete, with or without `DETACH` | `DELETE` | the graph |
+    | create a catalog object | `CREATE` of its kind | its path; the owner is its parent's, or the principal when the same statement list creates the parent |
+    | drop a catalog object | `DROP` of its kind | its path; the owner is its own |
+    | `CREATE OR REPLACE` a graph or graph type that exists | `DROP` and `CREATE` of its kind | its path |
+    | call a procedure of the application, an algorithm or a point search | `EXECUTE PROCEDURE` | the routine's registered name, with an empty owner |
+    | call a function of the application, of `gds.similarity` or of `gds.linkprediction` | `EXECUTE FUNCTION` | the routine's registered name, with an empty owner |
+    | call an algorithm, a point search or a link-prediction function | `TRAVERSE`, `READ`, and the write actions of a write mode | the working graph |
+    | call `show_indexes`; `show_constraints` | `SHOW INDEX`; `SHOW CONSTRAINT` | every graph |
+
+  - **Elements that no scan gives.** A node or an edge can reach an expression from a parameter, at any depth of its value, or from a procedure, and an expression reads it from whichever graph of the statement holds it. `Origins` computes, for each slot of the plan, the graphs its elements can be in: the graph of the scan, expansion or insert that gives them, and every graph of the statement for a parameter that holds an element and for a procedure's columns. The rule needs the parameter values, so that `FOR r IN $rows INSERT (:P {v: r.v})` over records without elements asks `CREATE` alone. A query-result export writes the contents of the elements it returns, so it also asks `TRAVERSE` and `READ` on the graph of each, once per graph, before it writes them ([TS-26](operations.md#ts-26-backup-restore-import-and-export)).
+  - **Routines.** The execute actions follow Neo4j ([S65] of the functional specification). Nothing is asked to execute `point` and `point.distance`, which are built-in functions there, nor the `show_*` procedures, which are its `SHOW` commands. A built-in routine declares the actions on data it performs; a routine of the application declares none, because it reaches data only through nested GQL. Its other effects are outside the crate's knowledge: the execute action is what guards them.
+  - **Catalog listing.** `show_catalog` asks `TRAVERSE` on each object's path and leaves out what is refused; a refusal does not fail it. Each object is asked about on its own, so an allowed graph in a refused schema is listed, as a statement on it runs. The type of a graph with an inline type is left out with its graph, because its name holds the graph's.
+  - **EXPLAIN** asks what running the statement asks before it starts, from the same plan and before any of the plan is returned: a plan holds names and estimates taken from the statistics. What the nested statements of a procedure would ask is not known, since the procedure does not run.
+  - **Transactions.** `SHOW TRANSACTION` and `TERMINATE TRANSACTION` name a transaction object, whose owner is the transaction's principal, and are asked only for another principal's transaction.
+  - **The database handle** is an administrative capability (user decision 2026-12-22, rmp #395). `backup`, `restore`, `migrate`, `check_integrity`, `close`, `register_procedure`, `register_write_procedure`, `register_function`, `routines` and `session` ask nothing: they have no principal, and whoever holds the handle can open a session of any principal.
+  - **Refused and missing objects** give different codes (user decision 2026-12-22, rmp #395): 42NFF for a refusal; 42002, 22N51 or 22N11 for an object that does not exist. Names are resolved before the authoriser is asked, so a principal can learn that a name it may not access exists.
+- **Satisfies**: ABS-002, FR-AUTH-001 to FR-AUTH-005, BR-AUTH-001, FR-API-004, FR-SES-001, FR-SES-002, FR-BOLT-011, FR-BOLT-012, FR-BOLT-013, FR-OBS-003, FR-OBS-004.
 - **Evidence**: Neo4j read, write and database privilege names (D-PRIV, [S46]); `async fn` in traits is not object-safe (D-AFIT).
 - **Crates**: `async-trait` is not used; the boxed futures give the same dyn compatibility without a dependency.
 - **Rejected**:
-  - A check per element during execution (Neo4j's fine-grained model): the object of an action here is a catalog object, so the plan determines every check.
+  - A check per element during execution (Neo4j's fine-grained model): the object of a data action here is a graph, so the plan and the parameter values determine every check.
   - A synchronous trait: an application check may need I/O.
+  - `READ` on every graph of every statement that has an expression: an insert from plain parameters would need `READ`.
+  - One code for a refused and a missing object: the user kept them apart (rmp #395).
+  - `EXPLAIN` that checks before it plans: the pairs come from the plan, and execution asks at the same point.
 
 ## TS-24 Procedures, functions, metrics and events
 

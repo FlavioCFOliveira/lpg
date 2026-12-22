@@ -980,10 +980,10 @@ fn greedy_coloring<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
                             "invalid value type: the parameter strategy must be a string",
                         ));
                     }
-                    (other, _) => {
-                        return Err(invalid(&format!(
-                            "the parameter {other} is not supported: graph_coloring.color_graph is greedy colouring"
-                        )));
+                    _ => {
+                        return Err(invalid(
+                            "the only supported parameter is strategy: graph_coloring.color_graph is greedy colouring",
+                        ));
                     }
                 }
             }
@@ -1033,7 +1033,13 @@ fn greedy_coloring<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
     }
     let st = &mut *r.mem.st;
     let order = strategy_order(&s, compact, &strategy, r.cfg.seed(), &mut || st.tick())?
-        .ok_or_else(|| invalid(&format!("unknown strategy: {strategy}")))?;
+        .ok_or_else(|| {
+            invalid(
+                "the parameter strategy must be one of largest_first, random_sequential, \
+                 smallest_last, independent_set, connected_sequential_bfs, \
+                 connected_sequential_dfs, connected_sequential, saturation_largest_first, DSATUR",
+            )
+        })?;
     trace!("order", "{order:?}");
     let colors = greedy_colors(&s, &order);
     let mut rows = OutRows::new();

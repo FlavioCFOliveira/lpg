@@ -36,26 +36,44 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use crate::auth::Action;
 use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::gqlstatus::codes;
-use crate::proc::{Body, Function, Parameter, ReadContext, Routine, Signature};
+use crate::proc::{Body, Parameter, ReadContext, Routine, Signature};
 use crate::storage::graph::{IN, OUT};
 use crate::types::Value;
 
-/// A function of the family.
-struct Gds(fn(&mut ReadContext<'_>, &[Value]) -> Result<Value, Error>);
+/// What a function of the family computes from its arguments.
+type Run = fn(&mut ReadContext<'_>, &[Value]) -> Result<Value, Error>;
 
-impl Function for Gds {
-    fn call(&self, cx: &mut ReadContext<'_>, args: &[Value]) -> Result<Value, Error> {
-        (self.0)(cx, args)
-    }
+/// A function of the family.
+#[derive(Clone, Copy)]
+pub(crate) struct Gds {
+    run: Run,
+    /// Whether it reads the working graph, or its arguments only.
+    reads: bool,
 }
 
-/// Whether `name` is one of the functions (the Rust API calls them as it
-/// calls an algorithm procedure, TS-25 Rust API).
-pub(crate) fn is_function(name: &str) -> bool {
-    name.starts_with("gds.similarity.") || name.starts_with("gds.linkprediction.")
+impl Gds {
+    /// The function's value for `args`.
+    ///
+    /// # Errors
+    ///
+    /// The function's errors.
+    pub(crate) fn call(&self, cx: &mut ReadContext<'_>, args: &[Value]) -> Result<Value, Error> {
+        (self.run)(cx, args)
+    }
+
+    /// The actions a call performs (TS-23; rmp #381): `TRAVERSE` and
+    /// `READ` of the working graph if the function reads it.
+    pub(crate) fn requests(self) -> Vec<(Action, bool)> {
+        if self.reads {
+            vec![(Action::Traverse, false), (Action::Read, false)]
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 /// The routines of the functions (module documentation).
@@ -68,66 +86,44 @@ pub(crate) fn routines() -> Vec<Routine> {
             Parameter::with_default("config", Value::Record(Vec::new().into())),
         ]
     };
-    let f =
-        |name: &str,
-         params: Vec<Parameter>,
-         column: &str,
-         body: fn(&mut ReadContext<'_>, &[Value]) -> Result<Value, Error>| Routine {
-            sig: Signature::new(name, params, &[column]),
-            body: Body::Function(Arc::new(Gds(body))),
-        };
+    let f = |name: &str, params: Vec<Parameter>, column: &str, reads: bool, run: Run| Routine {
+        sig: Signature::new(name, params, &[column]),
+        body: Body::Gds(Gds { run, reads }),
+    };
+    // The similarity functions read their arguments, the link-prediction
+    // functions the graph.
+    let similarity = |name: &str, column: &str, run: Run| f(name, two(), column, false, run);
+    let link_prediction = |name: &str, run: Run| f(name, nodes(), "score", true, run);
     vec![
-        f("gds.similarity.cosine", two(), "similarity", |_, a| {
+        similarity("gds.similarity.cosine", "similarity", |_, a| {
             vectors(a, cosine)
         }),
-        f("gds.similarity.pearson", two(), "similarity", |_, a| {
+        similarity("gds.similarity.pearson", "similarity", |_, a| {
             vectors(a, pearson)
         }),
-        f(
-            "gds.similarity.euclideanDistance",
-            two(),
-            "distance",
-            |_, a| vectors(a, euclidean_distance),
-        ),
-        f("gds.similarity.euclidean", two(), "similarity", |_, a| {
+        similarity("gds.similarity.euclideanDistance", "distance", |_, a| {
+            vectors(a, euclidean_distance)
+        }),
+        similarity("gds.similarity.euclidean", "similarity", |_, a| {
             vectors(a, |x, y| 1.0 / (1.0 + euclidean_distance(x, y)))
         }),
-        f("gds.similarity.jaccard", two(), "similarity", |_, a| {
-            jaccard(a)
+        similarity("gds.similarity.jaccard", "similarity", |_, a| jaccard(a)),
+        similarity("gds.similarity.overlap", "similarity", |_, a| overlap(a)),
+        link_prediction("gds.linkprediction.adamicAdar", |cx, a| {
+            link(cx, a, Measure::AdamicAdar)
         }),
-        f("gds.similarity.overlap", two(), "similarity", |_, a| {
-            overlap(a)
+        link_prediction("gds.linkprediction.commonNeighbors", |cx, a| {
+            link(cx, a, Measure::Common)
         }),
-        f(
-            "gds.linkprediction.adamicAdar",
-            nodes(),
-            "score",
-            |cx, a| link(cx, a, Measure::AdamicAdar),
-        ),
-        f(
-            "gds.linkprediction.commonNeighbors",
-            nodes(),
-            "score",
-            |cx, a| link(cx, a, Measure::Common),
-        ),
-        f(
-            "gds.linkprediction.preferentialAttachment",
-            nodes(),
-            "score",
-            |cx, a| link(cx, a, Measure::Preferential),
-        ),
-        f(
-            "gds.linkprediction.resourceAllocation",
-            nodes(),
-            "score",
-            |cx, a| link(cx, a, Measure::Resource),
-        ),
-        f(
-            "gds.linkprediction.totalNeighbors",
-            nodes(),
-            "score",
-            |cx, a| link(cx, a, Measure::Total),
-        ),
+        link_prediction("gds.linkprediction.preferentialAttachment", |cx, a| {
+            link(cx, a, Measure::Preferential)
+        }),
+        link_prediction("gds.linkprediction.resourceAllocation", |cx, a| {
+            link(cx, a, Measure::Resource)
+        }),
+        link_prediction("gds.linkprediction.totalNeighbors", |cx, a| {
+            link(cx, a, Measure::Total)
+        }),
         f(
             "gds.linkprediction.sameCommunity",
             vec![
@@ -136,6 +132,7 @@ pub(crate) fn routines() -> Vec<Routine> {
                 Parameter::with_default("communityProperty", Value::string("community")),
             ],
             "score",
+            true,
             same_community,
         ),
     ]
@@ -572,7 +569,11 @@ fn link(cx: &mut ReadContext<'_>, args: &[Value], m: Measure) -> Result<Value, E
                     "the configuration key {k} must be a string"
                 )));
             }
-            _ => return Err(invalid(&format!("unexpected configuration key: {k}"))),
+            _ => {
+                return Err(invalid(
+                    "unexpected configuration key; the keys are relationshipQuery and direction",
+                ));
+            }
         }
     }
     let score = match m {

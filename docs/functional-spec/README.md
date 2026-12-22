@@ -119,5 +119,6 @@ These sources were checked on 2026-12-10:
 These sources were checked on 2026-12-20:
 
 - [S64] Neo4j Graph Data Science Library Manual 2026.11, "Native projection": <https://neo4j.com/docs/graph-data-science/current/management-ops/graph-creation/graph-project/> (configuration of `gds.graph.project`: `readConcurrency`, Integer, default 4, optional, "The number of concurrent threads used for creating the graph").
+- [S65] Neo4j Operations Manual, "DBMS EXECUTE privileges": <https://neo4j.com/docs/operations-manual/current/authentication-authorization/dbms-administration/dbms-execute-privileges/>, read 2026-12-22 (`EXECUTE PROCEDURE` and `EXECUTE USER DEFINED FUNCTION`; the latter "does not apply to built-in functions, which are always executable").
 
 The ISO/IEC 39075:2024 text is not available to the project. The authority for GQL syntax is opengql/grammar [S4] ([NFR-VER-002](non-functional-requirements.md#verification)). The ISO electronic inserts [S45], consulted on 2026-10-02, are a supplementary source for the GQLSTATUS conditions, the feature identifiers and the implementation-defined items cited in this folder. What still depends on the standard's Syntax Rules, General Rules and Conformance Rules, or on ISO/IEC 39075:2024/Cor 1:2026, is listed in [OQ-005](open-questions.md#oq-005) (user decision 2026-10-02).

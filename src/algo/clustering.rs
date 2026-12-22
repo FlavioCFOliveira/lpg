@@ -321,7 +321,8 @@ pub(crate) fn kmeans(
     Ok(best.expect("at least one restart").0)
 }
 
-/// The points of vector property `0`: `n × d`, row-major.
+/// The points of vector property `0`, which the configuration key `key`
+/// names: `n × d`, row-major.
 fn points<I: Ix>(
     p: &DiskProjection<I>,
     mem: &mut Mem<'_>,
@@ -332,7 +333,7 @@ fn points<I: Ix>(
     let d = (0..n).map(|v| vs.of(v).len()).max().unwrap_or(0);
     if d == 0 || (0..n).any(|v| vs.of(v).len() != d || vs.of(v).iter().any(|x| x.is_nan())) {
         return Err(invalid(&format!(
-            "every node needs the property {key}, numbers of one dimension"
+            "every node needs the property that {key} names, numbers of one dimension"
         )));
     }
     Ok((vs.val, d, vs.scalar))
@@ -396,7 +397,7 @@ fn run_kmeans(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 
 fn kmeans_entry<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
-    let (x, d, scalar) = points(p, r.mem, r.cfg.str("nodeProperty").unwrap_or_default())?;
+    let (x, d, scalar) = points(p, r.mem, "nodeProperty")?;
     if scalar {
         // GDS `KmeansBaseConfig.nodePropertyTypeValidation`: a list of
         // numbers per node, not a number.
@@ -593,7 +594,7 @@ fn run_hdbscan(r: &mut Run<'_, '_>) -> Result<Output, Error> {
 
 fn hdbscan_entry<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
-    let (x, d, _) = points(p, r.mem, r.cfg.str("nodeProperty").unwrap_or_default())?;
+    let (x, d, _) = points(p, r.mem, "nodeProperty")?;
     let samples = usize::try_from(r.cfg.int("samples")).unwrap_or(usize::MAX);
     let min_size = usize::try_from(r.cfg.int("minClusterSize")).unwrap_or(usize::MAX);
     if samples > n {

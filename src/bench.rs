@@ -132,13 +132,13 @@ pub mod algo {
         let Body::Algo(e, mode) = r.body else {
             return Err(no_such());
         };
-        if let Some(k) = parameters
+        if parameters
             .keys()
-            .find(|k| !r.sig.params.iter().any(|p| p.name == **k))
+            .any(|k| !r.sig.params.iter().any(|p| p.name == *k))
         {
             return Err(Error::new(
                 codes::C22N11,
-                format!("invalid argument: the procedure {procedure} has no parameter {k}"),
+                format!("invalid argument: unknown parameter of the procedure {procedure}"),
             ));
         }
         let mut args = Vec::with_capacity(r.sig.params.len());
