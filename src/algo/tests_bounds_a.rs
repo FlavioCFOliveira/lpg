@@ -43,19 +43,25 @@ fn current<F: std::future::Future<Output = ()>>(f: F) {
 }
 
 /// A database with nodes `(:V {uid: i, x: xs[i]})` and `edges`, all of type
-/// `E` and weight -1.
+/// `E` and of one weight.
 struct Lab {
     _dir: tempfile::TempDir,
     db: Database,
     s: Session,
     /// The nodes in dense-index order: element identifier, `uid` and `x`.
     nodes: Vec<(u64, usize, f64)>,
-    /// The procedures registered by [`Lab::checks`].
+    /// The procedures registered by [`Lab::probe`].
     probes: AtomicU64,
 }
 
 impl Lab {
+    /// The database, with edges of weight -1.
     async fn new(xs: &[f64], edges: &[(usize, usize)]) -> Lab {
+        Lab::weighing(xs, edges, -1.0).await
+    }
+
+    /// The database, with edges of weight `weight`.
+    async fn weighing(xs: &[f64], edges: &[(usize, usize)], weight: f64) -> Lab {
         let g = OracleGraph {
             nodes: xs
                 .iter()
@@ -74,7 +80,7 @@ impl Lab {
                     src: *src,
                     dst: *dst,
                     ty: "E".to_owned(),
-                    props: vec![("weight".to_owned(), Value::Float(-1.0))],
+                    props: vec![("weight".to_owned(), Value::Float(weight))],
                 })
                 .collect(),
             directed: true,
@@ -121,12 +127,20 @@ impl Lab {
         config: &Value,
         limits: Limits,
     ) -> Result<Vec<Vec<Value>>, Error> {
+        self.execute(call_text(proc, &[], config), limits).await
+    }
+
+    /// The outcome of a statement in a transaction with `limits`.
+    async fn execute(
+        &self,
+        (text, ps): (String, Parameters),
+        limits: Limits,
+    ) -> Result<Vec<Vec<Value>>, Error> {
         let options = TransactionOptions {
             limits: Some(limits),
             ..TransactionOptions::default()
         };
         let tx = self.s.begin(options).await.expect("a transaction");
-        let (text, ps) = call_text(proc, &[], config);
         let r = match tx.execute(&text, ps).await {
             Ok(st) => drain(st).await,
             Err(e) => Err(e),
@@ -144,13 +158,24 @@ impl Lab {
         config: &Value,
         limit: u64,
     ) -> Result<Vec<Vec<Value>>, Error> {
+        self.bounded_args(proc, &[], config, limit).await
+    }
+
+    /// As [`Lab::bounded`], with positional arguments.
+    async fn bounded_args(
+        &self,
+        proc: &str,
+        args: &[Value],
+        config: &Value,
+        limit: u64,
+    ) -> Result<Vec<Vec<Value>>, Error> {
         *RECORD.lock().expect("the record") = Some(Vec::new());
         let limits = Limits {
             memory: Some(limit),
             time: Some(Duration::from_secs(60)),
             ..Limits::default()
         };
-        let r = self.call(proc, config, limits).await;
+        let r = self.execute(call_text(proc, args, config), limits).await;
         let runs = RECORD.lock().expect("the record").take();
         let heap = runs.iter().flatten().map(|f| f.heap).max();
         let heap = heap.expect("the run's figures");
@@ -159,9 +184,9 @@ impl Lab {
         r
     }
 
-    /// The status checks that one run of `proc` with `args` makes.
-    async fn checks(&self, proc: &str, args: Vec<Value>) -> u64 {
-        let seen = Arc::new(AtomicU64::new(0));
+    /// Registers a procedure that runs `proc` with `args` ([`Probe`]) and
+    /// returns the statement that calls it.
+    fn probe(&self, proc: &str, args: Vec<Value>, seen: &Arc<AtomicU64>) -> String {
         let k = self.probes.fetch_add(1, Ordering::Relaxed);
         let name = format!("t.checks_{k}");
         let probe = Probe {
@@ -175,7 +200,14 @@ impl Lab {
                 std::sync::Arc::new(probe),
             )
             .expect("a new procedure");
-        rows(&self.s, &format!("CALL {name}()"), Parameters::new())
+        format!("CALL {name}()")
+    }
+
+    /// The status checks that one run of `proc` with `args` makes.
+    async fn checks(&self, proc: &str, args: Vec<Value>) -> u64 {
+        let seen = Arc::new(AtomicU64::new(0));
+        let text = self.probe(proc, args, &seen);
+        rows(&self.s, &text, Parameters::new())
             .await
             .unwrap_or_else(|e| panic!("{proc}: {e}"));
         let n = seen.load(Ordering::Relaxed);
@@ -587,9 +619,335 @@ fn loops_check_the_status_as_they_go() {
     });
 }
 
-/// rmp #417: Floyd-Warshall over 1 500 nodes, several seconds of one kernel,
-/// ends with 25N14 within 1 s of `cancel`, of `terminate_transaction` and of
-/// a time limit, and the session accepts a new statement.
+/// The length of the list, or the identifiers of the path, in `v`.
+fn length(v: &Value) -> usize {
+    match v {
+        Value::List(l) => l.len(),
+        Value::Path(p) => p.len(),
+        other => panic!("neither a list nor a path: {other:?}"),
+    }
+}
+
+/// The edges of a path over `n` nodes.
+fn chain(n: usize) -> Vec<(usize, usize)> {
+    (1..n).map(|i| (i - 1, i)).collect()
+}
+
+/// rmp #416: a random walk of 50 000 nodes, whose lists, path and encoding
+/// take several times its nodes and edges, stays within what the run
+/// reserves; one of 500 000 nodes is refused.
+#[test]
+fn a_long_random_walk_stays_within_the_memory_limit() {
+    const LENGTH: usize = 50_000;
+    current(async {
+        let lab = Lab::new(&[0.0; 2], &[(0, 1), (1, 0)]).await;
+        let proc = "gds.randomWalk.stream";
+        let config = |length: usize, workers: i64| {
+            record(&[
+                ("walkLength", int(length as i64)),
+                ("walksPerNode", int(2)),
+                ("concurrency", int(workers)),
+            ])
+        };
+        for workers in [1, 4] {
+            let c = config(LENGTH, workers);
+            let got = lab.bounded(proc, &c, 40 << 20).await.expect("the walks");
+            assert_eq!(got.len(), 4, "two walks per node");
+            for row in &got {
+                assert_eq!(length(&row[0]), LENGTH);
+                assert_eq!(length(&row[1]), 2 * LENGTH - 1);
+            }
+            let c = config(10 * LENGTH, workers);
+            let e = lab.bounded(proc, &c, 40 << 20).await.unwrap_err();
+            assert!(["51N72", "51N73"].contains(&e.code()), "{e}");
+        }
+        lab.db.close().await.unwrap();
+    });
+}
+
+/// rmp #416: node similarity where every pair of 400 nodes is a result: the
+/// lists of each source, the pairs of all and their similarities are
+/// reserved.
+#[test]
+fn the_pairs_of_node_similarity_stay_within_the_memory_limit() {
+    const N: usize = 400;
+    current(async {
+        // Every node but the last points to the last.
+        let edges: Vec<(usize, usize)> = (0..N).map(|v| (v, N)).collect();
+        let lab = Lab::new(&[0.0; N + 1], &edges).await;
+        let proc = "gds.nodeSimilarity.stream";
+        let all = N * (N - 1);
+        for workers in [1, 4] {
+            let c = record(&[("topK", int(1_000)), ("concurrency", int(workers))]);
+            let got = lab.bounded(proc, &c, 16 << 20).await.expect("the pairs");
+            assert_eq!(got.len(), all);
+            for (n, want) in [(all - 1, all - 1), (10, 10), (2 * all, all)] {
+                let c = with(&c, "topN", int(n as i64));
+                let top = lab.bounded(proc, &c, 16 << 20).await.expect("the pairs");
+                // All similarities are 1, so the order is by source, then
+                // target: that of the rows without `topN`.
+                assert_eq!(top, got[..want], "topN {n}");
+            }
+        }
+        lab.db.close().await.unwrap();
+    });
+}
+
+/// rmp #416: one path of 20 000 nodes, whose row takes about ten times its
+/// nodes and edges, is reserved by every entry that returns paths.
+#[test]
+fn a_long_path_stays_within_the_memory_limit() {
+    const N: usize = 20_000;
+    const LIMIT: u64 = 24 << 20;
+    current(async {
+        let lab = Lab::new(&vec![0.0; N], &chain(N)).await;
+        let ends = [("sourceNode", lab.node(0)), ("targetNode", lab.node(N - 1))];
+        let pair = record(&ends);
+        let place = with(&pair, "latitudeProperty", txt("x"));
+        let place = with(&place, "longitudeProperty", txt("x"));
+        for (proc, config) in [
+            ("gds.unweightedShortestPaths.stream", &pair),
+            ("gds.shortestPath.dijkstra.stream", &pair),
+            ("gds.bidirectionalDijkstra.stream", &pair),
+            ("gds.shortestPath.astar.stream", &place),
+            ("gds.allShortestPathsBetweenNodes.stream", &pair),
+            ("gds.shortestPath.yens.stream", &with(&pair, "k", int(1))),
+        ] {
+            let got = lab.bounded(proc, config, LIMIT).await;
+            let got = got.unwrap_or_else(|e| panic!("{proc}: {e}"));
+            assert_eq!(got.len(), 1, "{proc}");
+            assert_eq!(got[0][3], Value::Float((N - 1) as f64), "{proc}");
+            assert_eq!(length(&got[0][4]), N, "{proc}");
+            assert_eq!(length(&got[0][6]), 2 * N - 1, "{proc}");
+        }
+        // The paths without costs, whose stacks hold the edges to follow.
+        let any = Value::List(Vec::new().into());
+        let args = [lab.node(0), lab.node(N - 1), any.clone(), int(-1)];
+        let simple = "algo.all_simple_paths";
+        let got = lab.bounded_args(simple, &args, &record(&[]), LIMIT).await;
+        let got = got.expect("the simple path");
+        assert_eq!(got.len(), 1);
+        assert_eq!(length(&got[0][0]), 2 * N - 1);
+        lab.db.close().await.unwrap();
+    });
+}
+
+/// rmp #416: `path.expand` on a dense graph keeps the edges to follow of
+/// every node of its trail, and they are reserved.
+#[test]
+fn the_stack_of_a_path_expansion_stays_within_the_memory_limit() {
+    const PARALLEL: usize = 300;
+    const HOPS: usize = 100;
+    current(async {
+        // A path of 101 nodes; from each, 300 more edges to one leaf.
+        let leaf = HOPS + 1;
+        let mut edges = Vec::new();
+        for v in 0..HOPS {
+            edges.push((v, v + 1));
+            edges.extend(std::iter::repeat_n((v, leaf), PARALLEL));
+        }
+        let lab = Lab::new(&[0.0; HOPS + 2], &edges).await;
+        let c = record(&[
+            ("start", Value::List(vec![lab.node(0)].into())),
+            ("relationships", Value::List(vec![txt("E>")].into())),
+            ("labels", Value::List(Vec::new().into())),
+            ("minHops", int(HOPS as i64)),
+            ("maxHops", int(HOPS as i64)),
+        ]);
+        let got = lab.bounded("gds.pathExpand.stream", &c, 8 << 20).await;
+        let got = got.expect("the trails");
+        // The path itself, and its last step replaced by each edge to the leaf.
+        assert_eq!(got.len(), PARALLEL + 1);
+        lab.db.close().await.unwrap();
+    });
+}
+
+/// rmp #416: the row that lists every node reached, for each traversal that
+/// returns one.
+#[test]
+fn a_long_list_of_nodes_stays_within_the_memory_limit() {
+    const LEAVES: usize = 20_000;
+    const LIMIT: u64 = 24 << 20;
+    current(async {
+        let edges: Vec<(usize, usize)> = (1..=LEAVES).map(|v| (0, v)).collect();
+        let lab = Lab::new(&vec![0.0; LEAVES + 1], &edges).await;
+        let none = record(&[]);
+        let from = record(&[("sourceNode", lab.node(0))]);
+        let hub = [lab.node(0)];
+        let hop = [lab.node(0), Value::List(Vec::new().into()), int(1)];
+        for (proc, args, config, column, want) in [
+            ("gds.bfs.stream", &[][..], &from, 1, LEAVES + 1),
+            ("gds.dfs.stream", &[], &from, 1, LEAVES + 1),
+            ("graph_util.descendants", &hub, &none, 0, LEAVES),
+            ("neighbors.by_hop", &hop, &none, 0, LEAVES),
+        ] {
+            let got = lab.bounded_args(proc, args, config, LIMIT).await;
+            let got = got.unwrap_or_else(|e| panic!("{proc}: {e}"));
+            assert_eq!(length(&got[0][column]), want, "{proc}");
+        }
+        lab.db.close().await.unwrap();
+    });
+}
+
+/// rmp #416: reachability and dominators on a complete graph of 400 nodes
+/// hold O(N), not O(E) as petgraph's functions do.
+#[test]
+fn a_dense_graph_takes_no_memory_per_edge() {
+    const N: usize = 400;
+    current(async {
+        let edges: Vec<(usize, usize)> = (0..N)
+            .flat_map(|a| (0..N).filter(move |b| a != *b).map(move |b| (a, b)))
+            .collect();
+        // One node more, without edges: the search visits all the others.
+        let lab = Lab::new(&[0.0; N + 1], &edges).await;
+        let c = record(&[("sourceNode", lab.node(0)), ("targetNode", lab.node(N))]);
+        let got = lab.bounded("gds.hasPathConnecting.stream", &c, 16 << 20);
+        assert_eq!(got.await.expect("009")[0][2], Value::Bool(false));
+        let c = record(&[("sourceNode", lab.node(0))]);
+        let got = lab.bounded("gds.dominatorsSimpleFast.stream", &c, 16 << 20);
+        let got = got.await.expect("011");
+        assert_eq!(got.len(), N);
+        let root = match lab.node(0) {
+            Value::Node(id) => int(id.cast_signed()),
+            other => panic!("not a node: {other:?}"),
+        };
+        for row in &got {
+            let want = if row[0] == root {
+                Value::Null
+            } else {
+                root.clone()
+            };
+            assert_eq!(row[1], want, "the immediate dominator of {:?}", row[0]);
+        }
+        lab.db.close().await.unwrap();
+    });
+}
+
+lpg_test! {
+    /// rmp #416: the dominators over a breadth-first order are petgraph's,
+    /// on random graphs with cycles, self-loops, parallel edges and nodes
+    /// out of reach.
+    fn dominators_equal_petgraphs(ctx) {
+        use petgraph::graph::{DiGraph, NodeIndex};
+        let mut g = ctx.stream("graphs");
+        let cases: Vec<(usize, Vec<(usize, usize)>)> = (0..12)
+            .map(|_| {
+                let n = g.random_range(2..=40);
+                let m = g.random_range(n / 2..=3 * n);
+                let edges = (0..m).map(|_| (g.random_range(0..n), g.random_range(0..n)));
+                (n, edges.collect())
+            })
+            .collect();
+        current(async {
+            for (n, edges) in cases {
+                let mut d = DiGraph::<(), ()>::new();
+                for _ in 0..n {
+                    d.add_node(());
+                }
+                for (a, b) in &edges {
+                    d.add_edge(NodeIndex::new(*a), NodeIndex::new(*b), ());
+                }
+                let doms = petgraph::algo::dominators::simple_fast(&d, NodeIndex::new(0));
+                let mut want: Vec<(usize, Option<usize>)> = (0..n)
+                    .map(|v| (v, doms.immediate_dominator(NodeIndex::new(v))))
+                    .filter(|(v, dom)| *v == 0 || dom.is_some())
+                    .map(|(v, dom)| (v, dom.map(NodeIndex::index)))
+                    .collect();
+                want.sort_unstable();
+                let lab = Lab::new(&vec![0.0; n], &edges).await;
+                let uid = |v: &Value| match v {
+                    Value::Int(id) => {
+                        let found = lab.nodes.iter().find(|x| x.0 == id.cast_unsigned());
+                        Some(found.expect("a node").1)
+                    }
+                    Value::Null => None,
+                    other => panic!("not an identifier: {other:?}"),
+                };
+                let c = record(&[("sourceNode", lab.node(0))]);
+                let got = lab.call("gds.dominatorsSimpleFast.stream", &c, Limits::default());
+                let mut got: Vec<(usize, Option<usize>)> = got
+                    .await
+                    .expect("the dominators")
+                    .iter()
+                    .map(|r| (uid(&r[0]).expect("a node"), uid(&r[1])))
+                    .collect();
+                got.sort_unstable();
+                assert_eq!(got, want, "{edges:?}");
+                lab.db.close().await.unwrap();
+            }
+        });
+    }
+}
+
+/// rmp #416: a cycle of cost 0 beside a shortest path gives no other path,
+/// and the search ends; it went round the cycle, its stack growing, before.
+#[test]
+fn all_shortest_paths_pass_over_a_cycle_of_cost_zero() {
+    current(async {
+        let edges = [(0, 1), (1, 3), (3, 1), (1, 2)];
+        let lab = Lab::weighing(&[0.0; 4], &edges, 0.0).await;
+        let c = record(&[
+            ("sourceNode", lab.node(0)),
+            ("targetNode", lab.node(2)),
+            ("relationshipWeightProperty", txt("weight")),
+        ]);
+        let proc = "gds.allShortestPathsBetweenNodes.stream";
+        let got = lab.bounded(proc, &c, 8 << 20).await.expect("the path");
+        assert_eq!(got.len(), 1);
+        assert_eq!(length(&got[0][4]), 3, "0, 1, 2");
+        lab.db.close().await.unwrap();
+    });
+}
+
+/// rmp #416: Seidel's recursion on a path of 300 nodes is nine levels deep,
+/// each keeping a matrix.
+#[test]
+fn the_matrices_of_seidel_stay_within_the_memory_limit() {
+    const N: usize = 300;
+    current(async {
+        let lab = Lab::new(&[0.0; N], &chain(N)).await;
+        let none = record(&[]);
+        let got = lab.bounded("gds.seidel.stream", &none, 24 << 20);
+        let got = got.await.expect("the distances");
+        assert_eq!(got.len(), N * N);
+        let far = got.iter().filter(|r| r[2] == Value::Float((N - 1) as f64));
+        assert_eq!(far.count(), 2, "from each end to the other");
+        lab.db.close().await.unwrap();
+    });
+}
+
+/// rmp #416: the similarity functions reserve the copies they make of their
+/// arguments, here 300 000 numbers each. The lists are not parameters of the
+/// statement, which charges those itself.
+#[test]
+fn the_similarity_functions_reserve_their_copies() {
+    current(async {
+        let lab = Lab::new(&[0.0; 1], &[]).await;
+        let numbers = Value::List((0..300_000).map(int).collect::<Vec<_>>().into());
+        for function in ["cosine", "pearson", "euclidean", "jaccard", "overlap"] {
+            let seen = Arc::new(AtomicU64::new(0));
+            let args = vec![numbers.clone(), numbers.clone()];
+            let text = lab.probe(&format!("gds.similarity.{function}"), args, &seen);
+            for (limit, code) in [(4, Some("51N73")), (32, None)] {
+                let limits = Limits {
+                    memory: Some(limit << 20),
+                    ..Limits::default()
+                };
+                let r = lab.execute((text.clone(), Parameters::new()), limits).await;
+                let r = r.map(|rows| rows.len());
+                let got = r.as_ref().err().map(Error::code);
+                assert_eq!(got, code, "{function} under {limit} MiB");
+            }
+        }
+        lab.db.close().await.unwrap();
+    });
+}
+
+/// rmp #417: a run ends with 25N14 within 1 s of `cancel`, of
+/// `terminate_transaction` and of a time limit, and the session accepts a new
+/// statement: Floyd-Warshall over 1 500 nodes, several seconds of one kernel
+/// on the statement's thread, and a random walk of `walksPerNode` without
+/// bound, a loop on the workers that only a stop ends.
 #[test]
 fn a_running_kernel_stops_within_a_second() {
     const N: usize = 1_500;
@@ -598,38 +956,43 @@ fn a_running_kernel_stops_within_a_second() {
         let edges: Vec<(usize, usize)> = (1..N).map(|i| (i - 1, i)).collect();
         let lab = Lab::new(&[0.0; N], &edges).await;
         let other = lab.db.session(OWNER, None, None).await.unwrap();
-        let proc = "gds.floydWarshall.stream";
-        for how in ["cancel", "terminate_transaction", "a time limit"] {
-            let limits = Limits {
-                time: (how == "a time limit").then_some(RUNS_FOR),
-                ..Limits::default()
-            };
-            let (session, other) = (lab.s.clone(), other.clone());
-            let stop = tokio::spawn(async move {
-                tokio::time::sleep(RUNS_FOR).await;
-                let at = Instant::now();
-                match how {
-                    "cancel" => assert!(session.cancel(), "a statement runs"),
-                    "terminate_transaction" => {
-                        let listed = other.list_transactions().await.unwrap();
-                        assert_eq!(listed.len(), 1, "one transaction runs");
-                        assert!(other.terminate_transaction(listed[0].id).await.unwrap());
+        let endless = record(&[("walkLength", int(100)), ("walksPerNode", int(i64::MAX))]);
+        for (proc, config) in [
+            ("gds.floydWarshall.stream", record(&[])),
+            ("gds.randomWalk.stream", endless),
+        ] {
+            for how in ["cancel", "terminate_transaction", "a time limit"] {
+                let limits = Limits {
+                    time: (how == "a time limit").then_some(RUNS_FOR),
+                    ..Limits::default()
+                };
+                let (session, other) = (lab.s.clone(), other.clone());
+                let stop = tokio::spawn(async move {
+                    tokio::time::sleep(RUNS_FOR).await;
+                    let at = Instant::now();
+                    match how {
+                        "cancel" => assert!(session.cancel(), "a statement runs"),
+                        "terminate_transaction" => {
+                            let listed = other.list_transactions().await.unwrap();
+                            assert_eq!(listed.len(), 1, "one transaction runs");
+                            assert!(other.terminate_transaction(listed[0].id).await.unwrap());
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                }
-                at
-            });
-            let r = lab.call(proc, &record(&[]), limits).await;
-            let ended = Instant::now();
-            let at = stop.await.unwrap();
-            let r = r.map(|rows| rows.len());
-            assert_eq!(r.expect_err(how).code(), "25N14", "{how}");
-            let took = ended.saturating_duration_since(at);
-            eprintln!("{how}: ended after {took:?}");
-            assert!(took < STOPPED_WITHIN, "{how}: ended after {took:?}");
-            rows(&lab.s, "RETURN 1 AS x", Parameters::new())
-                .await
-                .unwrap_or_else(|e| panic!("after {how}: {e}"));
+                    at
+                });
+                let r = lab.call(proc, &config, limits).await;
+                let ended = Instant::now();
+                let at = stop.await.unwrap();
+                let r = r.map(|rows| rows.len());
+                assert_eq!(r.expect_err(how).code(), "25N14", "{proc}: {how}");
+                let took = ended.saturating_duration_since(at);
+                eprintln!("{proc}: {how}: ended after {took:?}");
+                assert!(took < STOPPED_WITHIN, "{proc}: {how}: ended after {took:?}");
+                rows(&lab.s, "RETURN 1 AS x", Parameters::new())
+                    .await
+                    .unwrap_or_else(|e| panic!("{proc}: after {how}: {e}"));
+            }
         }
         lab.db.close().await.unwrap();
     });

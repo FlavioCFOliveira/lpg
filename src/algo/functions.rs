@@ -33,7 +33,6 @@
 //! * `sameCommunity`: 1 when both nodes have the property and its values
 //!   are equal by type and value, else 0.
 
-use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::auth::Action;
@@ -95,20 +94,20 @@ pub(crate) fn routines() -> Vec<Routine> {
     let similarity = |name: &str, column: &str, run: Run| f(name, two(), column, false, run);
     let link_prediction = |name: &str, run: Run| f(name, nodes(), "score", true, run);
     vec![
-        similarity("gds.similarity.cosine", "similarity", |_, a| {
-            vectors(a, cosine)
+        similarity("gds.similarity.cosine", "similarity", |cx, a| {
+            vectors(cx, a, cosine)
         }),
-        similarity("gds.similarity.pearson", "similarity", |_, a| {
-            vectors(a, pearson)
+        similarity("gds.similarity.pearson", "similarity", |cx, a| {
+            vectors(cx, a, pearson)
         }),
-        similarity("gds.similarity.euclideanDistance", "distance", |_, a| {
-            vectors(a, euclidean_distance)
+        similarity("gds.similarity.euclideanDistance", "distance", |cx, a| {
+            vectors(cx, a, euclidean_distance)
         }),
-        similarity("gds.similarity.euclidean", "similarity", |_, a| {
-            vectors(a, |x, y| 1.0 / (1.0 + euclidean_distance(x, y)))
+        similarity("gds.similarity.euclidean", "similarity", |cx, a| {
+            vectors(cx, a, |x, y| 1.0 / (1.0 + euclidean_distance(x, y)))
         }),
-        similarity("gds.similarity.jaccard", "similarity", |_, a| jaccard(a)),
-        similarity("gds.similarity.overlap", "similarity", |_, a| overlap(a)),
+        similarity("gds.similarity.jaccard", "similarity", jaccard),
+        similarity("gds.similarity.overlap", "similarity", overlap),
         link_prediction("gds.linkprediction.adamicAdar", |cx, a| {
             link(cx, a, Measure::AdamicAdar)
         }),
@@ -164,16 +163,30 @@ fn element(v: &Value) -> Result<f64, Error> {
     }
 }
 
+/// What `f` gives for each element of a list argument, `None` left out: a
+/// vector allocated once at the list's length, reserved first (rmp #416).
+fn elements<T>(
+    cx: &mut ReadContext<'_>,
+    v: &Value,
+    f: impl Fn(&Value) -> Result<Option<T>, Error>,
+) -> Result<Vec<T>, Error> {
+    let l = list(v)?;
+    cx.reserve((l.len() * size_of::<T>()) as u64)?;
+    let mut out = Vec::with_capacity(l.len());
+    for x in l {
+        out.extend(f(x)?);
+    }
+    Ok(out)
+}
+
 /// `f` of two vectors of equal, non-zero length.
-fn vectors(args: &[Value], f: fn(&[f64], &[f64]) -> f64) -> Result<Value, Error> {
-    let a = list(&args[0])?
-        .iter()
-        .map(element)
-        .collect::<Result<Vec<_>, _>>()?;
-    let b = list(&args[1])?
-        .iter()
-        .map(element)
-        .collect::<Result<Vec<_>, _>>()?;
+fn vectors(
+    cx: &mut ReadContext<'_>,
+    args: &[Value],
+    f: fn(&[f64], &[f64]) -> f64,
+) -> Result<Value, Error> {
+    let a = elements(cx, &args[0], |x| element(x).map(Some))?;
+    let b = elements(cx, &args[1], |x| element(x).map(Some))?;
     if a.len() != b.len() || a.is_empty() {
         return Err(invalid("vectors must be non-empty and of the same size"));
     }
@@ -268,19 +281,14 @@ impl Num {
 }
 
 /// `jaccard` (module documentation).
-fn jaccard(args: &[Value]) -> Result<Value, Error> {
+fn jaccard(cx: &mut ReadContext<'_>, args: &[Value]) -> Result<Value, Error> {
     if args[0].is_null() || args[1].is_null() {
         return Ok(Value::Float(0.0));
     }
-    let sorted = |v: &Value| -> Result<Vec<Num>, Error> {
-        let mut out: Vec<Num> = list(v)?
-            .iter()
-            .map(Num::of)
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .flatten()
-            .collect();
-        out.sort_by(|a, b| a.cmp(*b));
+    let mut sorted = |v: &Value| -> Result<Vec<Num>, Error> {
+        let mut out = elements(cx, v, Num::of)?;
+        // In place; which of two equal numbers comes first changes nothing.
+        out.sort_unstable_by(|a, b| a.cmp(*b));
         Ok(out)
     };
     let (a, b) = (sorted(&args[0])?, sorted(&args[1])?);
@@ -322,16 +330,18 @@ fn key(v: &Value) -> Option<(u8, u64)> {
 }
 
 /// `overlap` (module documentation).
-fn overlap(args: &[Value]) -> Result<Value, Error> {
-    let a: Vec<&Value> = list(&args[0])?.iter().filter(|v| !v.is_null()).collect();
-    let b: Vec<&Value> = list(&args[1])?.iter().filter(|v| !v.is_null()).collect();
-    for v in a.iter().chain(&b) {
-        Num::of(v)?;
-    }
-    let sa: BTreeSet<(u8, u64)> = a.iter().filter_map(|v| key(v)).collect();
-    let sb: BTreeSet<(u8, u64)> = b.iter().filter_map(|v| key(v)).collect();
-    let inter = sa.intersection(&sb).count();
-    let den = a.len().min(b.len());
+fn overlap(cx: &mut ReadContext<'_>, args: &[Value]) -> Result<Value, Error> {
+    // The distinct values of a list, sorted, and its length without nulls.
+    let mut distinct = |v: &Value| -> Result<(Vec<(u8, u64)>, usize), Error> {
+        let mut out = elements(cx, v, |x| Ok(Num::of(x)?.and_then(|_| key(x))))?;
+        let len = out.len();
+        out.sort_unstable();
+        out.dedup();
+        Ok((out, len))
+    };
+    let ((a, a_len), (b, b_len)) = (distinct(&args[0])?, distinct(&args[1])?);
+    let inter = a.iter().filter(|x| b.binary_search(x).is_ok()).count();
+    let den = a_len.min(b_len);
     Ok(Value::Float(if den == 0 {
         0.0
     } else {
