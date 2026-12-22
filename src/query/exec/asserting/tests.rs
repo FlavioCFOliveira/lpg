@@ -44,11 +44,7 @@ fn batch(width: usize, rows: &[i64]) -> Batch {
 
 /// A plan node of the kind `Distinct`, for the operator's name.
 fn node() -> Node {
-    Node {
-        op: Op::Distinct(Vec::new()),
-        children: Vec::new(),
-        est: 0.0,
-    }
+    Node::new(Op::Distinct(Vec::new()), Vec::new(), 0.0)
 }
 
 /// Pulls `op` to the end, `runs` times with a `reset` between, and

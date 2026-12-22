@@ -348,11 +348,9 @@ lpg_test! {
             fn graft(n: &mut Node, keys: &[(Expr, bool)]) -> bool {
                 if matches!(n.op, Op::Apply { .. }) {
                     let right = n.children.remove(1);
-                    n.children.push(Node {
-                        op: Op::Sort(keys.to_vec()),
-                        est: right.est,
-                        children: vec![right],
-                    });
+                    let est = right.est;
+                    n.children
+                        .push(Node::new(Op::Sort(keys.to_vec()), vec![right], est));
                     return true;
                 }
                 n.children.iter_mut().any(|c| graft(c, keys))

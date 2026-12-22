@@ -26,7 +26,8 @@ use jiff::tz::{Offset, TimeZone};
 use jiff::{SignedDuration, Span, Timestamp, Unit};
 
 use super::ast::NormalForm;
-use super::expr::{ArithOp, invalid_type, negate_d2s, type_name};
+use super::exec::charge::shallow_bytes;
+use super::expr::{ArithOp, Env, admit, invalid_type, negate_d2s, type_name};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::types::{DayToSecond, Value, ZonedDateTime, ZonedTime, nanos_of_day, temporal};
@@ -93,53 +94,55 @@ pub(crate) struct FnRow {
     pub(crate) arity: usize,
     /// Whether equal arguments always give equal results.
     pub(crate) deterministic: bool,
+    /// What its result may take.
+    pub(crate) builds: Builds,
     /// The kernel: arguments and the statement clock to the result.
     pub(crate) kernel: fn(Func, &[Value], Timestamp) -> Result<Value, Error>,
 }
 
 macro_rules! rows {
-    ($( $f:expr, $name:literal, $arity:literal, $det:literal, $k:ident; )*) => {
+    ($( $f:expr, $name:literal, $arity:literal, $det:literal, $b:ident, $k:ident; )*) => {
         /// The function table.
         pub(crate) static TABLE: &[FnRow] = &[
-            $( FnRow { func: $f, name: $name, arity: $arity, deterministic: $det, kernel: $k }, )*
+            $( FnRow { func: $f, name: $name, arity: $arity, deterministic: $det, builds: Builds::$b, kernel: $k }, )*
         ];
     };
 }
 
 rows! {
-    Func::CharLength, "CHAR_LENGTH", 1, true, string_kernel;
-    Func::Upper, "UPPER", 1, true, string_kernel;
-    Func::Lower, "LOWER", 1, true, string_kernel;
-    Func::Left, "LEFT", 2, true, cut_kernel;
-    Func::Right, "RIGHT", 2, true, cut_kernel;
-    Func::Trim, "TRIM", 1, true, string_kernel;
-    Func::Normalize(NormalForm::Nfc), "NORMALIZE(NFC)", 1, true, string_kernel;
-    Func::Normalize(NormalForm::Nfd), "NORMALIZE(NFD)", 1, true, string_kernel;
-    Func::Normalize(NormalForm::Nfkc), "NORMALIZE(NFKC)", 1, true, string_kernel;
-    Func::Normalize(NormalForm::Nfkd), "NORMALIZE(NFKD)", 1, true, string_kernel;
-    Func::Abs, "ABS", 1, true, abs_kernel;
-    Func::CurrentDate, "CURRENT_DATE", 0, false, now_kernel;
-    Func::CurrentTime, "CURRENT_TIME", 0, false, now_kernel;
-    Func::CurrentTimestamp, "CURRENT_TIMESTAMP", 0, false, now_kernel;
-    Func::CurrentLocalTime, "LOCAL_TIME", 0, false, now_kernel;
-    Func::CurrentLocalTimestamp, "LOCAL_TIMESTAMP", 0, false, now_kernel;
-    Func::Date, "DATE", 1, true, temporal_kernel;
-    Func::ZonedTime, "ZONED_TIME", 1, true, temporal_kernel;
-    Func::LocalTime, "LOCAL_TIME", 1, true, temporal_kernel;
-    Func::ZonedDatetime, "ZONED_DATETIME", 1, true, temporal_kernel;
-    Func::LocalDatetime, "LOCAL_DATETIME", 1, true, temporal_kernel;
-    Func::Duration, "DURATION", 1, true, temporal_kernel;
-    Func::DurationBetween, "DURATION_BETWEEN", 2, true, between_kernel;
-    Func::DurationBetweenMonths, "DURATION_BETWEEN(YEAR TO MONTH)", 2, true, between_kernel;
-    Func::List, "LIST", 0, true, list_kernel;
-    Func::TrimList, "TRIM", 2, true, list_kernel;
-    Func::Cardinality, "CARDINALITY", 1, true, list_kernel;
-    Func::Size, "SIZE", 1, true, list_kernel;
-    Func::PathLength, "PATH_LENGTH", 1, true, path_kernel;
-    Func::Elements, "ELEMENTS", 1, true, path_kernel;
-    Func::PathValue, "PATH", 0, false, path_kernel;
-    Func::PathJoin, "$PATH_JOIN", 0, true, path_kernel;
-    Func::EdgesDisjoint, "$EDGES_DISJOINT", 2, true, path_kernel;
+    Func::CharLength, "CHAR_LENGTH", 1, true, Fixed, string_kernel;
+    Func::Upper, "UPPER", 1, true, Text, string_kernel;
+    Func::Lower, "LOWER", 1, true, Text, string_kernel;
+    Func::Left, "LEFT", 2, true, Part, cut_kernel;
+    Func::Right, "RIGHT", 2, true, Part, cut_kernel;
+    Func::Trim, "TRIM", 1, true, Text, string_kernel;
+    Func::Normalize(NormalForm::Nfc), "NORMALIZE(NFC)", 1, true, Text, string_kernel;
+    Func::Normalize(NormalForm::Nfd), "NORMALIZE(NFD)", 1, true, Text, string_kernel;
+    Func::Normalize(NormalForm::Nfkc), "NORMALIZE(NFKC)", 1, true, Text, string_kernel;
+    Func::Normalize(NormalForm::Nfkd), "NORMALIZE(NFKD)", 1, true, Text, string_kernel;
+    Func::Abs, "ABS", 1, true, Fixed, abs_kernel;
+    Func::CurrentDate, "CURRENT_DATE", 0, false, Fixed, now_kernel;
+    Func::CurrentTime, "CURRENT_TIME", 0, false, Fixed, now_kernel;
+    Func::CurrentTimestamp, "CURRENT_TIMESTAMP", 0, false, Fixed, now_kernel;
+    Func::CurrentLocalTime, "LOCAL_TIME", 0, false, Fixed, now_kernel;
+    Func::CurrentLocalTimestamp, "LOCAL_TIMESTAMP", 0, false, Fixed, now_kernel;
+    Func::Date, "DATE", 1, true, Fixed, temporal_kernel;
+    Func::ZonedTime, "ZONED_TIME", 1, true, Fixed, temporal_kernel;
+    Func::LocalTime, "LOCAL_TIME", 1, true, Fixed, temporal_kernel;
+    Func::ZonedDatetime, "ZONED_DATETIME", 1, true, Fixed, temporal_kernel;
+    Func::LocalDatetime, "LOCAL_DATETIME", 1, true, Fixed, temporal_kernel;
+    Func::Duration, "DURATION", 1, true, Fixed, temporal_kernel;
+    Func::DurationBetween, "DURATION_BETWEEN", 2, true, Fixed, between_kernel;
+    Func::DurationBetweenMonths, "DURATION_BETWEEN(YEAR TO MONTH)", 2, true, Fixed, between_kernel;
+    Func::List, "LIST", 0, true, Arguments, list_kernel;
+    Func::TrimList, "TRIM", 2, true, Part, list_kernel;
+    Func::Cardinality, "CARDINALITY", 1, true, Fixed, list_kernel;
+    Func::Size, "SIZE", 1, true, Fixed, list_kernel;
+    Func::PathLength, "PATH_LENGTH", 1, true, Fixed, path_kernel;
+    Func::Elements, "ELEMENTS", 1, true, Elements, path_kernel;
+    Func::PathValue, "PATH", 0, false, Arguments, path_kernel;
+    Func::PathJoin, "$PATH_JOIN", 0, true, All, path_kernel;
+    Func::EdgesDisjoint, "$EDGES_DISJOINT", 2, true, All, path_kernel;
 }
 
 pub(crate) mod path;
@@ -164,6 +167,80 @@ pub(crate) fn call(f: Func, args: &[Value], now: Timestamp) -> Result<Value, Err
         return Ok(Value::Null);
     }
     (r.kernel)(f, args, now)
+}
+
+/// What the result of a function may take beyond the 24 bytes of a value
+/// (rmp #415).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Builds {
+    /// Nothing, or a few bytes: a number, a boolean, a temporal value.
+    Fixed,
+    /// A text made of the text of the first argument.
+    Text,
+    /// A part of the list or the text that is the first argument.
+    Part,
+    /// A list of its arguments.
+    Arguments,
+    /// The elements of a path.
+    Elements,
+    /// The elements of all its arguments.
+    All,
+}
+
+/// The bytes `f` allocates over `args` at most, its result included: a
+/// kernel builds its result in a vector and then copies it to the shared
+/// slice the value keeps.
+fn room(f: Func, args: &[Value]) -> u64 {
+    let slots = |n: usize| 16 + size_of::<Value>() as u64 * n as u64;
+    match (row(f).builds, args.first()) {
+        (Builds::Fixed, _) => 0,
+        (Builds::Text, Some(Value::String(s))) => text_room(f, s),
+        (Builds::Text | Builds::Part, first) => 3 * first.map_or(0, shallow_bytes),
+        (Builds::Arguments, _) => 2 * slots(args.len()),
+        (Builds::Elements, Some(Value::Path(p))) => 2 * slots(p.len()),
+        (Builds::Elements, _) => 0,
+        (Builds::All, _) => 3 * args.iter().map(|a| 8 + shallow_bytes(a)).sum::<u64>(),
+    }
+}
+
+/// [`room`] of the functions of one text. Upper and lower case may lengthen
+/// it, so the characters of a text that is not ASCII are counted first.
+fn text_room(f: Func, s: &str) -> u64 {
+    fn cased<I: Iterator<Item = char>>(s: &str, to: fn(char) -> I) -> usize {
+        if s.is_ascii() {
+            return s.len();
+        }
+        s.chars().flat_map(to).map(char::len_utf8).sum()
+    }
+    let built = match f {
+        Func::Upper => cased(s, char::to_uppercase),
+        Func::Lower => cased(s, char::to_lowercase),
+        Func::Normalize(form) => return 2 * super::unicode::normalize_bytes(s, form),
+        _ => s.len(),
+    };
+    // The text doubles as it grows.
+    3 * built as u64
+}
+
+/// [`call`] in `env`: the memory it needs is charged before the kernel
+/// runs, what its result does not keep is given back after, and a list keeps
+/// to the limits of a value.
+///
+/// # Errors
+///
+/// As [`call`]; those of `env` for the memory; 22N11 for a list that nests
+/// too deeply.
+pub(crate) fn call_in(f: Func, args: &[Value], env: &mut dyn Env) -> Result<Value, Error> {
+    let asked = room(f, args);
+    env.charge(asked)?;
+    let v = call(f, args, env.now())?;
+    if asked > 0 {
+        env.uncharge(asked.saturating_sub(shallow_bytes(&v)));
+    }
+    if f == Func::List {
+        return admit(v, env);
+    }
+    Ok(v)
 }
 
 fn string_of(f: Func, v: &Value) -> Result<&str, Error> {
@@ -899,7 +976,12 @@ pub(crate) fn temporal_arith(op: ArithOp, a: &Value, b: &Value) -> Result<Value,
             .ok_or_else(interval_overflow),
         (ArithOp::Mul, V::DayToSecond(d), V::Int(k))
         | (ArithOp::Mul, V::Int(k), V::DayToSecond(d)) => {
-            d2s_of_nanos(d2s_nanos(*d) * i128::from(*k)).map(V::DayToSecond)
+            // Up to 2^63 s in nanoseconds times 2^63 passes `i128`.
+            d2s_nanos(*d)
+                .checked_mul(i128::from(*k))
+                .ok_or_else(interval_overflow)
+                .and_then(d2s_of_nanos)
+                .map(V::DayToSecond)
         }
         (ArithOp::Div, V::YearToMonth(m), V::Int(k)) => {
             if *k == 0 {
@@ -1011,5 +1093,7 @@ fn shift(instant: &Value, duration: &Value, minus: bool) -> Result<Value, Error>
     })
 }
 
+#[cfg(test)]
+mod charge_tests;
 #[cfg(test)]
 mod tests;

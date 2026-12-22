@@ -33,21 +33,24 @@
 use crate::obs::names::indexes;
 use std::collections::HashMap;
 
+use super::charge::{Charge, Charges, SCRATCH, shallow_bytes};
 use super::profile::{Profiled, Profiler};
 use super::write;
 use super::{BATCH, Batch, Cx, Held, Operator, Workspace, row_bytes};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::aggregate::{Accumulator, AggKind};
-use crate::query::expr::{Expr, Slot, condition, eval, is_true};
+use crate::query::expr::{Env, Expr, Slot, admit, condition, eval, is_true};
 use crate::query::plan::{BOTH, Node, Op, Seek};
 use crate::storage::error::Error as StorageError;
 use crate::storage::graph::{Adj, IN, OUT, element_of};
 use crate::storage::sort::{Sorted, Sorter};
+use crate::sync::Arc;
 use crate::types::record::{TooLarge, decode_row, decode_value, encode_row, encode_value};
-use crate::types::{Value, key};
+use crate::types::{Value, key, limits};
 
-/// Rows produced and not yet returned; a call returns at most [`BATCH`].
+/// Rows produced and not yet returned; a call returns at most the rows of
+/// a batch ([`super::charge`]).
 ///
 /// PERF: the rows are kept one after the other in one vector, which
 /// becomes the returned batch, instead of one vector per row moved into
@@ -64,6 +67,9 @@ pub(super) struct Queue {
     /// The values of the last batch returned whole: the capacity of the
     /// next one.
     hint: usize,
+    /// The bytes of the values built for the queued rows.
+    values: u64,
+    charges: Charges,
 }
 
 impl Queue {
@@ -96,33 +102,75 @@ impl Queue {
         self.rows += 1;
     }
 
-    pub(super) fn full(&self) -> bool {
-        self.rows >= BATCH
+    /// Whether the queue holds the rows of a batch.
+    pub(super) fn full(&self, cx: &Cx<'_>) -> bool {
+        self.rows >= cx.batch_rows() || self.values >= cx.batch_values()
     }
 
-    pub(super) fn is_empty(&self) -> bool {
-        self.rows == 0
+    /// Queues `row`, for which `bytes` of values are built, charging them.
+    ///
+    /// # Errors
+    ///
+    /// 51N72 or 51N73 when the memory refuses.
+    pub(super) fn push_built(
+        &mut self,
+        cx: &mut Cx<'_>,
+        bytes: u64,
+        row: impl FnOnce() -> Result<Vec<Value>, Error>,
+    ) -> Result<(), Error> {
+        cx.build(bytes)?;
+        self.values += bytes;
+        self.push(row()?);
+        Ok(())
     }
 
-    /// A batch of up to [`BATCH`] queued rows, `None` if none is queued.
-    pub(super) fn take(&mut self, width: usize) -> Option<Batch> {
+    /// Charges the queued rows, before the operator pulls its input again.
+    ///
+    /// # Errors
+    ///
+    /// 51N72 or 51N73 when the memory refuses.
+    pub(super) fn settle(&mut self, cx: &mut Cx<'_>) -> Result<(), Error> {
+        cx.settle(&mut self.charges, self.data.capacity())
+    }
+
+    /// The rows queued from now on share the values of `from`.
+    pub(super) fn inherit(&mut self, from: &Batch) {
+        self.charges.inherit(&from.charges);
+    }
+
+    /// A batch of the queued rows, at most those of a batch; `None` if none
+    /// is queued. `input`: the batch the operator is still reading, whose
+    /// values the next rows share.
+    pub(super) fn take(&mut self, cx: &Cx<'_>, input: Option<&Batch>) -> Option<Batch> {
         if self.rows == 0 {
             return None;
         }
-        let n = self.rows.min(BATCH);
+        let width = cx.st.width;
+        let n = self.rows.min(cx.batch_rows());
+        let mut charges = Charges::default();
         let data = if n == self.rows {
             self.hint = self.data.len();
+            std::mem::swap(&mut charges, &mut self.charges);
+            if let Some(b) = input {
+                self.inherit(b);
+            }
             std::mem::take(&mut self.data)
         } else {
+            charges.inherit(&self.charges);
             self.data.drain(..n * width).collect()
         };
         self.rows -= n;
-        Some(Batch::from_parts(width, n, data))
+        self.values = 0;
+        let mut b = Batch::from_parts(width, n, data);
+        b.charges = charges;
+        Some(b)
     }
 
     pub(super) fn clear(&mut self) {
-        self.data.clear();
-        self.rows = 0;
+        *self = Queue {
+            hint: self.hint,
+            ..Queue::default()
+        };
     }
 }
 
@@ -132,13 +180,29 @@ impl Queue {
 /// ([`super::asserting`]).
 pub(super) fn build(n: &Node, prof: &mut Option<Profiler>, asserting: bool) -> Box<dyn Operator> {
     let id = prof.as_mut().map(Profiler::register);
-    let mut kids: Vec<Box<dyn Operator>> = n
-        .children
-        .iter()
-        .map(|c| build(c, prof, asserting))
-        .collect();
+    let mut kids: Vec<Box<dyn Operator>> = Vec::with_capacity(n.children.len());
+    for c in &n.children {
+        kids.push(build(c, prof, asserting));
+    }
+    let op = operator(n, kids);
+    let op = if matches!(n.op, Op::Produce(_)) {
+        op
+    } else {
+        checked(op, n, asserting)
+    };
+    match id {
+        Some(i) => Box::new(Profiled::new(op, i)),
+        None => op,
+    }
+}
+
+/// The operator of `n` over its built inputs. A function of its own: the
+/// recursion of [`build`] takes a frame per level of the plan, which this
+/// one, with room for every operator, would make several times larger.
+#[inline(never)]
+fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
     let mut child = || kids.remove(0);
-    let op: Box<dyn Operator> = match &n.op {
+    match &n.op {
         Op::Argument => Box::new(Argument { done: false }),
         Op::AllNodesScan { graph, slot } => Box::new(Scan::new(*graph, *slot, ScanKind::All)),
         Op::LabelScan {
@@ -230,7 +294,7 @@ pub(super) fn build(n: &Node, prof: &mut Option<Profiler>, asserting: bool) -> B
         )),
         Op::Filter(e) => Box::new(Filter {
             child: child(),
-            pred: e.clone(),
+            preds: e.clone(),
             keep: Vec::new(),
         }),
         Op::Apply { optional, nulls } => {
@@ -243,7 +307,8 @@ pub(super) fn build(n: &Node, prof: &mut Option<Profiler>, asserting: bool) -> B
                 nulls: nulls.clone(),
                 input: None,
                 row: 0,
-                active: false,
+                active: None,
+                kept: None,
                 matched: false,
                 out: Queue::default(),
                 done: false,
@@ -252,6 +317,8 @@ pub(super) fn build(n: &Node, prof: &mut Option<Profiler>, asserting: bool) -> B
         Op::Project(items) => Box::new(Project {
             child: child(),
             items: items.clone(),
+            input: None,
+            row: 0,
         }),
         Op::Aggregate {
             keys,
@@ -264,7 +331,7 @@ pub(super) fn build(n: &Node, prof: &mut Option<Profiler>, asserting: bool) -> B
             aggs: aggs.clone(),
             post: post.clone(),
             having: having.clone(),
-            out: Queue::default(),
+            out: None,
             sorted: None,
             ws: Workspace::default(),
             peak: 0,
@@ -307,6 +374,7 @@ pub(super) fn build(n: &Node, prof: &mut Option<Profiler>, asserting: bool) -> B
             input: None,
             row: 0,
             list: None,
+            kept: None,
             pos: 0,
             done: false,
         }),
@@ -349,15 +417,6 @@ pub(super) fn build(n: &Node, prof: &mut Option<Profiler>, asserting: bool) -> B
         }),
         // The child is already wrapped.
         Op::Produce(_) => child(),
-    };
-    let op = if matches!(n.op, Op::Produce(_)) {
-        op
-    } else {
-        checked(op, n, asserting)
-    };
-    match id {
-        Some(i) => Box::new(Profiled::new(op, i)),
-        None => op,
     }
 }
 
@@ -421,7 +480,7 @@ enum ScanKind {
 }
 
 /// A scan or seek: the argument row extended by each node found, read in
-/// chunks of [`BATCH`] entries (FR-API-010).
+/// chunks of a batch's rows, at most [`BATCH`] entries (FR-API-010).
 struct Scan {
     graph: usize,
     slot: Slot,
@@ -431,6 +490,8 @@ struct Scan {
     /// The seek's range, computed at the first chunk.
     range: Option<KeyRange>,
     arg: Option<Vec<Value>>,
+    /// The charge of `arg`.
+    kept: Option<Charge>,
     done: bool,
     /// The `index.<kind>.queried` metric of an index read (TS-24), counted
     /// once per run of the scan.
@@ -450,6 +511,7 @@ impl Scan {
             resume: None,
             range: None,
             arg: None,
+            kept: None,
             done: false,
             metric: None,
             counted: false,
@@ -526,12 +588,14 @@ impl Operator for Scan {
         let arg = match &self.arg {
             Some(a) => a.clone(),
             None => {
+                self.kept = cx.keep_row()?;
                 let a = cx.st.argument();
                 self.arg = Some(a.clone());
                 a
             }
         };
         let g = cx.st.graphs[self.graph];
+        let chunk = cx.batch_rows();
         let mut ids: Vec<u64> = Vec::new();
         // A chunk can hold no id and still not end the scan: its entries
         // may all belong to elements this transaction deleted (rmp #214).
@@ -540,7 +604,7 @@ impl Operator for Scan {
             match &self.kind {
                 ScanKind::All => {
                     let lo = self.resume.take().unwrap_or_default();
-                    let r = cx.tx.scan_chunk(g.nodes, &lo, None, BATCH, |k, _| {
+                    let r = cx.tx.scan_chunk(g.nodes, &lo, None, chunk, |k, _| {
                         if let Some(id) = element_of(k) {
                             ids.push(id);
                         }
@@ -556,7 +620,7 @@ impl Operator for Scan {
                         *index,
                         &from,
                         hi.as_deref(),
-                        BATCH,
+                        chunk,
                         &mut self.own,
                     )?;
                     ids = v;
@@ -583,7 +647,7 @@ impl Operator for Scan {
                                     *index,
                                     &from,
                                     hi.as_deref(),
-                                    BATCH,
+                                    chunk,
                                     &mut self.own,
                                 )?;
                                 ids = v;
@@ -613,7 +677,7 @@ impl Operator for Scan {
             row[self.slot] = Value::Node(id);
             b.push_owned(row);
         }
-        // A chunk holds at most `BATCH` elements, own writes included
+        // A chunk holds at most its limit of elements, own writes included
         // (rmp #212), so the batch is never over its limit.
         Ok(Some(b))
     }
@@ -623,6 +687,7 @@ impl Operator for Scan {
         self.own = None;
         self.range = None;
         self.arg = None;
+        self.kept = None;
         self.done = false;
         self.counted = false;
     }
@@ -700,7 +765,7 @@ impl Expand {
 
 impl Operator for Expand {
     fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
-        while !self.out.full() && !self.done {
+        while !self.out.full(cx) && !self.done {
             if self.pos >= self.adj.len()
                 && let Some(from) = self.resume.take()
             {
@@ -740,8 +805,10 @@ impl Operator for Expand {
             }
             let need = self.input.as_ref().is_none_or(|b| self.row >= b.len());
             if need {
-                match self.child.next_batch(cx)? {
+                self.out.settle(cx)?;
+                match cx.pull(&mut *self.child)? {
                     Some(b) => {
+                        self.out.inherit(&b);
                         self.input = Some(b);
                         self.row = 0;
                     }
@@ -773,7 +840,7 @@ impl Operator for Expand {
                 self.chunk(cx, None)?;
             }
         }
-        Ok(self.out.take(cx.st.width))
+        Ok(self.out.take(cx, self.input.as_ref()))
     }
 
     fn reset(&mut self) {
@@ -791,10 +858,10 @@ impl Operator for Expand {
     }
 }
 
-/// Keeps the rows whose predicate is TRUE.
+/// Keeps the rows whose predicates are all TRUE.
 struct Filter {
     child: Box<dyn Operator>,
-    pred: Expr,
+    preds: Vec<Expr>,
     /// Whether each row of the current batch is kept.
     keep: Vec<bool>,
 }
@@ -802,14 +869,23 @@ struct Filter {
 impl Operator for Filter {
     fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
         loop {
-            let Some(b) = self.child.next_batch(cx)? else {
+            let Some(b) = cx.pull(&mut *self.child)? else {
                 return Ok(None);
             };
             let mut b = b;
             self.keep.clear();
+            let mark = cx.mark();
             for row in b.rows() {
-                cx.st.tick()?;
-                self.keep.push(condition(&eval(&self.pred, row, cx)?)?);
+                let mut keep = true;
+                for p in &self.preds {
+                    cx.st.tick()?;
+                    keep = condition(&eval(p, row, cx)?)?;
+                    cx.forget(mark);
+                    if !keep {
+                        break;
+                    }
+                }
+                self.keep.push(keep);
             }
             // PERF: the kept rows stay in the child's batch, moved up in
             // place, instead of copied into a new one (rmp #221), as
@@ -836,7 +912,10 @@ struct Apply {
     nulls: Vec<Slot>,
     input: Option<Batch>,
     row: usize,
-    active: bool,
+    /// The place of the argument row while the right side runs.
+    active: Option<usize>,
+    /// The charge of the argument row.
+    kept: Option<Charge>,
     matched: bool,
     out: Queue,
     done: bool,
@@ -844,19 +923,22 @@ struct Apply {
 
 impl Operator for Apply {
     fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
-        while !self.out.full() && !self.done {
-            if self.active {
-                let r = self.right.next_batch(cx);
+        while !self.out.full(cx) && !self.done {
+            if let Some(at) = self.active {
+                self.out.settle(cx)?;
+                let r = cx.pull(&mut *self.right);
                 match r {
                     Ok(Some(b)) => {
                         self.matched = true;
+                        self.out.inherit(&b);
                         for row in b.rows() {
                             self.out.push_slice(row);
                         }
                     }
                     Ok(None) => {
-                        let left = cx.st.args.pop().expect("the argument of this Apply");
-                        self.active = false;
+                        let left = cx.pop_row(at).expect("the argument of this Apply");
+                        self.active = None;
+                        self.kept = None;
                         if self.optional && !self.matched {
                             let mut row = left;
                             for s in &self.nulls {
@@ -866,8 +948,8 @@ impl Operator for Apply {
                         }
                     }
                     Err(e) => {
-                        cx.st.args.pop();
-                        self.active = false;
+                        cx.pop_row(at);
+                        self.active = None;
                         return Err(e);
                     }
                 }
@@ -875,8 +957,10 @@ impl Operator for Apply {
             }
             let need = self.input.as_ref().is_none_or(|b| self.row >= b.len());
             if need {
-                match self.left.next_batch(cx)? {
+                self.out.settle(cx)?;
+                match cx.pull(&mut *self.left)? {
                     Some(b) => {
+                        self.out.inherit(&b);
                         self.input = Some(b);
                         self.row = 0;
                     }
@@ -894,12 +978,12 @@ impl Operator for Apply {
                 .to_vec();
             self.row += 1;
             cx.st.tick()?;
-            cx.st.args.push(row);
+            self.kept = cx.keep_row()?;
+            self.active = Some(cx.push_row(row));
             self.right.reset();
-            self.active = true;
             self.matched = false;
         }
-        Ok(self.out.take(cx.st.width))
+        Ok(self.out.take(cx, self.input.as_ref()))
     }
 
     fn reset(&mut self) {
@@ -907,7 +991,8 @@ impl Operator for Apply {
         self.right.reset();
         self.input = None;
         self.row = 0;
-        self.active = false;
+        self.active = None;
+        self.kept = None;
         self.out.clear();
         self.done = false;
     }
@@ -933,17 +1018,21 @@ struct Call {
 impl Operator for Call {
     fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
         self.held.release();
+        let mark = cx.mark();
         let mut out = Batch::new(cx.st.width);
+        if let Some(b) = &self.input {
+            out.inherit(b);
+        }
         let columns = self.routine.get().sig.columns.len();
         loop {
             if let Some((input, rows)) = &mut self.current {
-                while !out.is_full() {
+                while !cx.full(out.len(), mark) {
                     cx.st.tick()?;
                     let Some(r) = rows.next() else {
                         self.current = None;
                         break;
                     };
-                    let values = r?;
+                    let values = accepted(r?)?;
                     if values.len() != columns {
                         return Err(Error::new(
                             crate::gqlstatus::codes::C50N00,
@@ -957,13 +1046,14 @@ impl Operator for Call {
                     self.held.grow(cx, row_bytes(&row))?;
                     out.push_owned(row);
                 }
-                if out.is_full() {
+                if cx.full(out.len(), mark) {
                     return Ok(Some(out));
                 }
             }
             if self.input.as_ref().is_none_or(|b| self.row >= b.len()) {
-                match self.child.next_batch(cx)? {
+                match cx.pull(&mut *self.child)? {
                     Some(b) => {
+                        out.inherit(&b);
                         self.input = Some(b);
                         self.row = 0;
                     }
@@ -977,6 +1067,7 @@ impl Operator for Call {
                 .row(self.row)
                 .to_vec();
             self.row += 1;
+            let before = cx.mark();
             let mut args = Vec::with_capacity(self.args.len());
             for a in &self.args {
                 args.push(eval(a, &input, cx)?);
@@ -985,6 +1076,7 @@ impl Operator for Call {
                 .routine
                 .get()
                 .invoke(cx, &mut self.held, self.graph, &args)?;
+            cx.forget(before);
             self.current = Some((input, rows));
         }
     }
@@ -1002,31 +1094,66 @@ impl Operator for Call {
     }
 }
 
-/// Computes slots per row.
+/// `row`, returned by a routine, if every value keeps to the limits of a
+/// value ([`limits`]): an application's procedure may return any.
+///
+/// # Errors
+///
+/// 22N11 past them.
+fn accepted(row: Vec<Value>) -> Result<Vec<Value>, Error> {
+    let refused = row
+        .iter()
+        .find_map(|v| limits::measure(v, limits::MAX_BYTES).err());
+    if let Some(r) = refused {
+        row.into_iter().for_each(limits::discard);
+        return Err(super::refused("a value returned by a procedure", r));
+    }
+    Ok(row)
+}
+
+/// Computes slots per row. A batch of large values ends early, so the
+/// input batch and the row it is at are kept across calls.
 struct Project {
     child: Box<dyn Operator>,
     items: Vec<(Slot, Expr)>,
+    input: Option<Batch>,
+    row: usize,
 }
 
 impl Operator for Project {
     fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
-        let Some(b) = self.child.next_batch(cx)? else {
-            return Ok(None);
+        let b = match self.input.take() {
+            Some(b) => b,
+            None => {
+                self.row = 0;
+                match cx.pull(&mut *self.child)? {
+                    Some(b) => b,
+                    None => return Ok(None),
+                }
+            }
         };
+        let mark = cx.mark();
         let mut out = Batch::new(b.width());
-        for row in b.rows() {
+        out.inherit(&b);
+        while self.row < b.len() && !cx.full(out.len(), mark) {
             cx.st.tick()?;
+            let row = b.row(self.row);
+            self.row += 1;
             let mut r = row.to_vec();
             for (s, e) in &self.items {
                 r[*s] = eval(e, row, cx)?;
             }
             out.push_owned(r);
         }
+        if self.row < b.len() {
+            self.input = Some(b);
+        }
         Ok(Some(out))
     }
 
     fn reset(&mut self) {
         self.child.reset();
+        self.input = None;
     }
 }
 
@@ -1049,6 +1176,13 @@ fn forced(_: u64) -> bool {
 fn entered_sorted_mode() {
     #[cfg(test)]
     spy::SORTED_MODES.with(|c| c.set(c.get() + 1));
+}
+
+/// Empties the encoding buffer `b`, freeing it when a large value filled
+/// it: its charge ends with the row ([`Cx::scratch`]).
+fn fresh(b: &mut Vec<u8>) {
+    b.clear();
+    b.shrink_to(SCRATCH as usize);
 }
 
 /// The error of a row that the row codec cannot encode.
@@ -1079,14 +1213,16 @@ fn finish_sort(s: Sorter, ws: &mut Workspace, cx: &mut Cx<'_>) -> Result<Sorted,
     s.finish_in(&mut ws.budget(cx))
 }
 
-/// Decodes up to [`BATCH`] rows of `sorted`, whose values are rows of the
+/// Decodes the rows of one batch of `sorted`, whose values are rows of the
 /// row codec, into a batch; `None` when it has no record left.
 fn emit_sorted(sorted: &mut Sorted, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
+    let mark = cx.mark();
     let mut b = Batch::new(cx.st.width);
-    while !b.is_full() {
+    while !cx.full(b.len(), mark) {
         let Some((_, v)) = sorted.next_record()? else {
             break;
         };
+        cx.build(v.len() as u64)?;
         let row = decode_row(v).ok_or_else(corrupt)?;
         if row.len() != cx.st.width {
             return Err(corrupt());
@@ -1196,8 +1332,9 @@ struct Aggregate {
     aggs: Vec<(Slot, AggKind, bool, Expr)>,
     post: Vec<(Slot, Expr)>,
     having: Option<Expr>,
-    /// The output of the hash mode.
-    out: Queue,
+    /// The output of the hash mode: the groups not yet returned, and the
+    /// argument row.
+    out: Option<(std::vec::IntoIter<Group>, Vec<Value>)>,
     /// The output of the sorted mode: sorter C and its workspace.
     sorted: Option<(Sorted, Workspace)>,
     /// The workspace of the hash table.
@@ -1227,11 +1364,20 @@ impl Aggregate {
         } else {
             vec![Value::Null; width]
         };
+        // The row takes its values over from the group, which is freed.
         for ((s, _), v) in self.keys.iter().zip(kv) {
+            cx.build(shallow_bytes(&v))?;
             row[*s] = v;
         }
         for ((s, _, _, _), a) in self.aggs.iter().zip(accs) {
-            row[*s] = a.finish()?;
+            // A collected list is copied out of the group, then into the
+            // shared slice the value keeps.
+            let copied = a.collected_bytes();
+            cx.build(2 * copied)?;
+            let v = a.finish()?;
+            cx.uncharge(2 * copied);
+            cx.build(shallow_bytes(&v))?;
+            row[*s] = if copied > 0 { admit(v, &*cx)? } else { v };
         }
         for (s, e) in &self.post {
             let v = eval(e, &row, cx)?;
@@ -1245,8 +1391,10 @@ impl Aggregate {
         Ok(Some(row))
     }
 
-    /// Reads the whole input and prepares the output.
-    fn run(&mut self, cx: &mut Cx<'_>) -> Result<(), Error> {
+    /// Reads the whole input, `next` its first batch, and prepares the
+    /// output.
+    #[inline(never)]
+    fn run(&mut self, cx: &mut Cx<'_>, mut next: Option<Batch>) -> Result<(), Error> {
         // Groups in order of first appearance, by the order keys of their
         // key values (equal values have equal keys).
         let mut index: HashMap<Vec<u8>, usize> = HashMap::new();
@@ -1254,14 +1402,17 @@ impl Aggregate {
         let mut spill: Option<Pair> = None;
         let mut seq = 0u64;
         let mut buf = Vec::new();
-        while let Some(b) = self.child.next_batch(cx)? {
+        let mark = cx.mark();
+        while let Some(b) = next {
             for row in b.rows() {
+                cx.forget(mark);
                 cx.st.tick()?;
                 seq += 1;
                 let mut kv = Vec::with_capacity(self.keys.len());
                 for (_, e) in &self.keys {
                     kv.push(eval(e, row, cx)?);
                 }
+                cx.scratch(&kv)?;
                 let k = key::encode_all(&kv);
                 // The first aggregate whose input of this row goes to the
                 // sorted mode: 0 unless the switch comes in the middle of
@@ -1303,6 +1454,7 @@ impl Aggregate {
                         let mut split = None;
                         for (i, (_, _, _, e)) in self.aggs.iter().enumerate() {
                             let v = eval(e, row, cx)?;
+                            cx.scratch(std::slice::from_ref(&v))?;
                             let acc = &mut groups[at].accs[i];
                             let g = acc.growth(&v);
                             if g > 0 && !self.ws.try_grow(cx, g)? {
@@ -1325,15 +1477,24 @@ impl Aggregate {
                 let extra = s.wa.reserved() + s.wb.reserved();
                 self.sample(extra);
             }
+            drop(b);
+            next = cx.pull(&mut *self.child)?;
         }
         match spill {
-            Some(s) => self.finish_sorted(cx, s),
-            None => self.finish_hash(cx, groups),
+            Some(s) => {
+                cx.forget(mark);
+                self.finish_sorted(cx, s)
+            }
+            None => {
+                cx.forget(mark);
+                self.finish_hash(cx, groups);
+                Ok(())
+            }
         }
     }
 
-    /// Emits the groups of the hash table.
-    fn finish_hash(&mut self, cx: &mut Cx<'_>, mut groups: Vec<Group>) -> Result<(), Error> {
+    /// Hands the groups of the hash table over to be emitted.
+    fn finish_hash(&mut self, cx: &mut Cx<'_>, mut groups: Vec<Group>) {
         if groups.is_empty() && self.keys.is_empty() {
             groups.push(Group {
                 kv: Vec::new(),
@@ -1345,14 +1506,29 @@ impl Aggregate {
                 first: 0,
             });
         }
-        let base = cx.st.argument();
-        for g in groups {
+        self.out = Some((groups.into_iter(), cx.st.argument()));
+    }
+
+    /// The next batch of the groups of the hash table; each is freed once
+    /// its row is built, the table's charge with the last one.
+    fn emit_hash(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
+        let Some((mut groups, base)) = self.out.take() else {
+            return Ok(None);
+        };
+        let mark = cx.mark();
+        let mut b = Batch::new(cx.st.width);
+        while !cx.full(b.len(), mark) {
+            let Some(g) = groups.next() else {
+                self.ws.release();
+                return Ok((!b.is_empty()).then_some(b));
+            };
             cx.st.tick()?;
             if let Some(row) = self.output(g.kv, &g.accs, &base, cx)? {
-                self.out.push(row);
+                b.push_owned(row);
             }
         }
-        Ok(())
+        self.out = Some((groups, base));
+        Ok(Some(b))
     }
 
     /// Switches to the sorted mode: writes every group as a continuation
@@ -1436,6 +1612,7 @@ impl Aggregate {
         let mut inputs = Vec::new();
         for (i, (_, kind, d, e)) in self.aggs.iter().enumerate().skip(from) {
             let v = eval(e, row, cx)?;
+            cx.scratch(std::slice::from_ref(&v))?;
             if kind.dedupes(*d) {
                 if v.is_null() {
                     continue;
@@ -1643,11 +1820,14 @@ impl Aggregate {
         cx: &mut Cx<'_>,
     ) -> Result<(), Error> {
         let first = g.first;
+        let mark = cx.mark();
         if let Some(row) = self.output(g.kv, &g.accs, base, cx)? {
+            cx.scratch(&row)?;
             buf.clear();
             encode_row(&row, buf).map_err(too_large)?;
             c.push_in(&first.to_be_bytes(), buf, &mut wc.budget(cx))?;
         }
+        cx.forget(mark);
         Ok(())
     }
 }
@@ -1656,7 +1836,8 @@ impl Operator for Aggregate {
     fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
         if !self.done {
             self.done = true;
-            self.run(cx)?;
+            let next = cx.pull(&mut *self.child)?;
+            self.run(cx, next)?;
         }
         if let Some((c, _)) = &mut self.sorted {
             let b = emit_sorted(c, cx)?;
@@ -1665,16 +1846,12 @@ impl Operator for Aggregate {
             }
             return Ok(b);
         }
-        let b = self.out.take(cx.st.width);
-        if self.out.is_empty() {
-            self.ws.release();
-        }
-        Ok(b)
+        self.emit_hash(cx)
     }
 
     fn reset(&mut self) {
         self.child.reset();
-        self.out.clear();
+        self.out = None;
         self.sorted = None;
         self.ws.release();
         self.done = false;
@@ -1783,6 +1960,50 @@ impl Distinct {
     }
 }
 
+impl Distinct {
+    /// The rows of `b` with a key not seen, or, in the sorted mode, none:
+    /// they go to the sorter.
+    #[inline(never)]
+    fn first_of(&mut self, cx: &mut Cx<'_>, b: &Batch) -> Result<Batch, Error> {
+        let mut out = Batch::new(b.width());
+        out.inherit(b);
+        let mut rec = Vec::new();
+        let mark = cx.mark();
+        for row in b.rows() {
+            cx.forget(mark);
+            cx.scratch(row)?;
+            cx.st.tick()?;
+            self.seq += 1;
+            let vals: Vec<Value> = self.slots.iter().map(|s| row[*s].clone()).collect();
+            let mut k = key::encode_all(&vals);
+            if matches!(self.phase, DistinctPhase::Hash) {
+                if forced(self.seq) {
+                    self.switch(cx)?;
+                } else if self.seen.contains(&k) {
+                    continue;
+                } else if self.ws.try_grow(cx, k.len() as u64 + 48)? {
+                    self.seen.insert(k);
+                    out.push(row);
+                    continue;
+                } else {
+                    self.switch(cx)?;
+                }
+            }
+            if let DistinctPhase::Spill(p) = &mut self.phase {
+                k.extend_from_slice(&self.seq.to_be_bytes());
+                rec.clear();
+                encode_row(row, &mut rec).map_err(too_large)?;
+                p.a.push_in(&k, &rec, &mut p.wa.budget(cx))?;
+            }
+        }
+        cx.forget(mark);
+        if let DistinctPhase::Spill(p) = &self.phase {
+            self.peak = self.peak.max(p.wa.reserved() + p.wb.reserved());
+        }
+        Ok(out)
+    }
+}
+
 impl Operator for Distinct {
     fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
         loop {
@@ -1797,7 +2018,7 @@ impl Operator for Distinct {
                 DistinctPhase::Done => return Ok(None),
                 DistinctPhase::Hash | DistinctPhase::Spill(_) => {}
             }
-            let Some(b) = self.child.next_batch(cx)? else {
+            let Some(b) = cx.pull(&mut *self.child)? else {
                 match std::mem::replace(&mut self.phase, DistinctPhase::Done) {
                     DistinctPhase::Spill(p) => {
                         let Pair { a, wa, b, wb } = *p;
@@ -1807,36 +2028,7 @@ impl Operator for Distinct {
                     _ => return Ok(None),
                 }
             };
-            let mut out = Batch::new(b.width());
-            let mut rec = Vec::new();
-            for row in b.rows() {
-                cx.st.tick()?;
-                self.seq += 1;
-                let vals: Vec<Value> = self.slots.iter().map(|s| row[*s].clone()).collect();
-                let mut k = key::encode_all(&vals);
-                if matches!(self.phase, DistinctPhase::Hash) {
-                    if forced(self.seq) {
-                        self.switch(cx)?;
-                    } else if self.seen.contains(&k) {
-                        continue;
-                    } else if self.ws.try_grow(cx, k.len() as u64 + 48)? {
-                        self.seen.insert(k);
-                        out.push(row);
-                        continue;
-                    } else {
-                        self.switch(cx)?;
-                    }
-                }
-                if let DistinctPhase::Spill(p) = &mut self.phase {
-                    k.extend_from_slice(&self.seq.to_be_bytes());
-                    rec.clear();
-                    encode_row(row, &mut rec).map_err(too_large)?;
-                    p.a.push_in(&k, &rec, &mut p.wa.budget(cx))?;
-                }
-            }
-            if let DistinctPhase::Spill(p) = &self.phase {
-                self.peak = self.peak.max(p.wa.reserved() + p.wb.reserved());
-            }
+            let out = self.first_of(cx, &b)?;
             if !out.is_empty() {
                 return Ok(Some(out));
             }
@@ -1875,29 +2067,47 @@ struct Sort {
     done: bool,
 }
 
+impl Sort {
+    /// Sorts the whole input, `next` its first batch.
+    #[inline(never)]
+    fn run(&mut self, cx: &mut Cx<'_>, mut next: Option<Batch>) -> Result<(), Error> {
+        let mut sorter = cx.tx.engine().op_sorter();
+        let mut seq = 0u64;
+        let mut k = Vec::new();
+        let mut v = Vec::new();
+        let mark = cx.mark();
+        while let Some(b) = next {
+            for row in b.rows() {
+                cx.forget(mark);
+                cx.scratch(row)?;
+                cx.st.tick()?;
+                fresh(&mut k);
+                for (e, desc) in &self.keys {
+                    let x = eval(e, row, cx)?;
+                    cx.scratch(std::slice::from_ref(&x))?;
+                    key::encode_order(&x, *desc, &mut k);
+                }
+                k.extend_from_slice(&seq.to_be_bytes());
+                seq += 1;
+                fresh(&mut v);
+                encode_row(row, &mut v).map_err(too_large)?;
+                sorter.push_in(&k, &v, &mut self.ws.budget(cx))?;
+            }
+            drop(b);
+            next = cx.pull(&mut *self.child)?;
+        }
+        cx.forget(mark);
+        self.sorted = Some(finish_sort(sorter, &mut self.ws, cx)?);
+        Ok(())
+    }
+}
+
 impl Operator for Sort {
     fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
         if !self.done {
             self.done = true;
-            let mut sorter = cx.tx.engine().op_sorter();
-            let mut seq = 0u64;
-            let mut k = Vec::new();
-            let mut v = Vec::new();
-            while let Some(b) = self.child.next_batch(cx)? {
-                for row in b.rows() {
-                    cx.st.tick()?;
-                    k.clear();
-                    for (e, desc) in &self.keys {
-                        key::encode_order(&eval(e, row, cx)?, *desc, &mut k);
-                    }
-                    k.extend_from_slice(&seq.to_be_bytes());
-                    seq += 1;
-                    v.clear();
-                    encode_row(row, &mut v).map_err(too_large)?;
-                    sorter.push_in(&k, &v, &mut self.ws.budget(cx))?;
-                }
-            }
-            self.sorted = Some(finish_sort(sorter, &mut self.ws, cx)?);
+            let next = cx.pull(&mut *self.child)?;
+            self.run(cx, next)?;
         }
         let Some(s) = &mut self.sorted else {
             return Ok(None);
@@ -1942,7 +2152,7 @@ fn page_count(e: &Expr, what: &str, cx: &mut Cx<'_>) -> Result<u64, Error> {
 /// Reads `child` to its end, discarding its rows: a page over writes
 /// (`exhaustive`) lets every write happen.
 fn drain(child: &mut dyn Operator, cx: &mut Cx<'_>) -> Result<(), Error> {
-    while child.next_batch(cx)?.is_some() {}
+    while cx.pull(child)?.is_some() {}
     Ok(())
 }
 
@@ -1988,7 +2198,7 @@ impl Operator for Limit {
                 }
                 break None;
             }
-            let Some(b) = self.child.next_batch(cx)? else {
+            let Some(b) = cx.pull(&mut *self.child)? else {
                 break None;
             };
             let n = b.len() as u64;
@@ -2002,6 +2212,7 @@ impl Operator for Limit {
                 break Some(b);
             }
             let mut part = Batch::new(b.width());
+            part.inherit(&b);
             for i in skip..skip + take {
                 part.push(b.row(i as usize));
             }
@@ -2037,15 +2248,24 @@ struct Unwind {
     input: Option<Batch>,
     row: usize,
     /// The current row's list, and the next element to return.
-    list: Option<crate::sync::Arc<[Value]>>,
+    list: Option<Arc<[Value]>>,
+    /// The charge of the list, when the source builds it.
+    kept: Option<Arc<Charge>>,
     pos: usize,
     done: bool,
 }
 
 impl Operator for Unwind {
     fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
+        let mark = cx.mark();
         let mut out = Batch::new(cx.st.width);
-        while !out.is_full() {
+        if let Some(b) = &self.input {
+            out.inherit(b);
+        }
+        if let Some(c) = &self.kept {
+            out.charges.share(c);
+        }
+        while !cx.full(out.len(), mark) {
             if let (Some(b), Some(l)) = (&self.input, &self.list) {
                 if self.pos < l.len() {
                     let mut r = b.row(self.row).to_vec();
@@ -2056,6 +2276,7 @@ impl Operator for Unwind {
                     continue;
                 }
                 self.list = None;
+                self.kept = None;
                 self.row += 1;
             }
             if self.done {
@@ -2063,8 +2284,10 @@ impl Operator for Unwind {
             }
             let have_row = self.input.as_ref().is_some_and(|b| self.row < b.len());
             if !have_row {
-                match self.child.next_batch(cx)? {
+                cx.settle(&mut out.charges, out.data.capacity())?;
+                match cx.pull(&mut *self.child)? {
                     Some(b) => {
+                        out.inherit(&b);
                         self.input = Some(b);
                         self.row = 0;
                     }
@@ -2076,7 +2299,12 @@ impl Operator for Unwind {
                 }
             }
             let Some(b) = &self.input else { break };
-            match eval(&self.source, b.row(self.row), cx)? {
+            let source = eval(&self.source, b.row(self.row), cx)?;
+            self.kept = cx.claim(mark).map(Arc::new);
+            if let Some(c) = &self.kept {
+                out.charges.share(c);
+            }
+            match source {
                 Value::List(l) => {
                     self.list = Some(l);
                     self.pos = 0;
@@ -2098,6 +2326,7 @@ impl Operator for Unwind {
         self.input = None;
         self.row = 0;
         self.list = None;
+        self.kept = None;
         self.pos = 0;
         self.done = false;
     }
@@ -2175,32 +2404,42 @@ struct Top {
 }
 
 impl Top {
-    /// Reads the whole input into the heap, or into the sorter once the
-    /// heap outgrows the workspace; returns what to emit from.
-    fn fill(&mut self, cx: &mut Cx<'_>) -> Result<TopOut, Error> {
+    /// The offset and the limit.
+    fn window(&self, cx: &mut Cx<'_>) -> Result<(u64, u64), Error> {
         let skip = match &self.offset {
             Some(e) => page_count(e, "OFFSET", cx)?,
             None => 0,
         };
-        let limit = page_count(&self.limit, "LIMIT", cx)?;
-        if limit == 0 {
-            if self.exhaustive {
-                drain(&mut *self.child, cx)?;
-            }
-            return Ok(TopOut::End);
-        }
+        Ok((skip, page_count(&self.limit, "LIMIT", cx)?))
+    }
+
+    /// Reads the whole input, `next` its first batch, into the heap, or into
+    /// the sorter once the heap outgrows the workspace; returns what to emit
+    /// from.
+    #[inline(never)]
+    fn fill(
+        &mut self,
+        cx: &mut Cx<'_>,
+        (skip, limit): (u64, u64),
+        mut next: Option<Batch>,
+    ) -> Result<TopOut, Error> {
         let k = skip.saturating_add(limit);
         let mut heap: std::collections::BinaryHeap<TopRow> = std::collections::BinaryHeap::new();
         let mut sorter: Option<Sorter> = None;
         let mut seq = 0u64;
         let mut key = Vec::new();
         let mut v = Vec::new();
-        while let Some(b) = self.child.next_batch(cx)? {
+        let mark = cx.mark();
+        while let Some(b) = next {
             for row in b.rows() {
+                cx.forget(mark);
+                cx.scratch(row)?;
                 cx.st.tick()?;
-                key.clear();
+                fresh(&mut key);
                 for (e, desc) in &self.keys {
-                    key::encode_order(&eval(e, row, cx)?, *desc, &mut key);
+                    let x = eval(e, row, cx)?;
+                    cx.scratch(std::slice::from_ref(&x))?;
+                    key::encode_order(&x, *desc, &mut key);
                 }
                 key.extend_from_slice(&seq.to_be_bytes());
                 seq += 1;
@@ -2246,7 +2485,10 @@ impl Top {
                 s.push_in(&key, &v, &mut self.ws.budget(cx))?;
                 sorter = Some(s);
             }
+            drop(b);
+            next = cx.pull(&mut *self.child)?;
         }
+        cx.forget(mark);
         if let Some(s) = sorter {
             let sorted = finish_sort(s, &mut self.ws, cx)?;
             return Ok(TopOut::Sorted(Box::new(sorted), skip, limit));
@@ -2260,13 +2502,11 @@ impl Top {
         }
         Ok(TopOut::Memory(it))
     }
-}
 
-impl Operator for Top {
-    fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
-        if matches!(self.out, TopOut::Start) {
-            self.out = self.fill(cx)?;
-        }
+    /// The next batch of the window.
+    #[inline(never)]
+    fn emit(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
+        let mark = cx.mark();
         let mut b = Batch::new(cx.st.width);
         match &mut self.out {
             TopOut::Start | TopOut::End => {}
@@ -2274,7 +2514,7 @@ impl Operator for Top {
                 for r in it.by_ref() {
                     b.push_owned(r.row);
                     cx.st.tick()?;
-                    if b.is_full() {
+                    if cx.full(b.len(), mark) {
                         break;
                     }
                 }
@@ -2287,10 +2527,11 @@ impl Operator for Top {
                     *skip -= 1;
                     cx.st.tick()?;
                 }
-                while *left > 0 && !b.is_full() {
+                while *left > 0 && !cx.full(b.len(), mark) {
                     let Some((_, v)) = sorted.next_record()? else {
                         break;
                     };
+                    cx.build(v.len() as u64)?;
                     let row = decode_row(v).ok_or_else(corrupt)?;
                     if row.len() != cx.st.width {
                         return Err(corrupt());
@@ -2307,6 +2548,24 @@ impl Operator for Top {
             return Ok(None);
         }
         Ok(Some(b))
+    }
+}
+
+impl Operator for Top {
+    fn next_batch(&mut self, cx: &mut Cx<'_>) -> Result<Option<Batch>, Error> {
+        if matches!(self.out, TopOut::Start) {
+            let window = self.window(cx)?;
+            self.out = if window.1 > 0 {
+                let next = cx.pull(&mut *self.child)?;
+                self.fill(cx, window, next)?
+            } else {
+                if self.exhaustive {
+                    drain(&mut *self.child, cx)?;
+                }
+                TopOut::End
+            };
+        }
+        self.emit(cx)
     }
 
     fn reset(&mut self) {

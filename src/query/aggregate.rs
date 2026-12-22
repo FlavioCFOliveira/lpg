@@ -167,6 +167,12 @@ impl Accumulator {
         }
     }
 
+    /// The bytes of the vector of `COLLECT_LIST`'s elements, 0 for any other
+    /// function: what [`Accumulator::finish`] copies.
+    pub(crate) fn collected_bytes(&self) -> u64 {
+        (std::mem::size_of::<Value>() * self.items.len()) as u64
+    }
+
     /// Whether `v` replaces the best value of `MIN` or `MAX`.
     fn replaces(&self, v: &Value) -> bool {
         match &self.best {

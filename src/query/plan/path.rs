@@ -29,7 +29,8 @@
 
 use std::collections::BTreeSet;
 
-use super::{Node, OTHER_SELECTIVITY, Op, Planner, Preds, leaf, over, prop_cmp};
+use super::{Node, OTHER_SELECTIVITY, Op, Planner, Preds, filter, leaf, over, prop_cmp};
+use crate::error::Error;
 use crate::query::bound::{Pattern, Repeat, SearchPattern, Selector};
 use crate::query::expr::{CmpOp, Expr, Slot};
 use crate::query::functions::Func;
@@ -111,32 +112,29 @@ impl Planner<'_> {
         forward: bool,
         outer: &BTreeSet<Slot>,
         est: f64,
-    ) -> Node {
+    ) -> Result<Node, Error> {
         let mut fb = outer.clone();
         fb.insert(rep.entry);
-        let fwd = self.pattern(leaf(Op::Argument, 1.0), g, &rep.body, &mut fb);
+        let fwd = self.pattern(leaf(Op::Argument, 1.0), g, &rep.body, &mut fb)?;
         let mut bb = outer.clone();
         bb.insert(rep.exit);
-        let bwd = self.pattern(leaf(Op::Argument, 1.0), g, &rep.body, &mut bb);
-        Node {
-            op: Op::Repeat(Box::new(RepeatOp {
-                graph: g,
-                from: from_slot,
-                to: to_slot,
-                into,
-                forward,
-                walk,
-                min: rep.min,
-                max: rep.max,
-                entry: rep.entry,
-                exit: rep.exit,
-                body_walk: rep.walk.clone(),
-                groups: rep.groups.clone(),
-                shortest: rep.shortest,
-            })),
-            children: vec![cur, fwd, bwd],
-            est,
-        }
+        let bwd = self.pattern(leaf(Op::Argument, 1.0), g, &rep.body, &mut bb)?;
+        let op = Op::Repeat(Box::new(RepeatOp {
+            graph: g,
+            from: from_slot,
+            to: to_slot,
+            into,
+            forward,
+            walk,
+            min: rep.min,
+            max: rep.max,
+            entry: rep.entry,
+            exit: rep.exit,
+            body_walk: rep.walk.clone(),
+            groups: rep.groups.clone(),
+            shortest: rep.shortest,
+        }));
+        Node::new(op, vec![cur, fwd, bwd], est).bounded()
     }
 
     /// The projection of the path values `paths` over `cur`, binding
@@ -213,14 +211,14 @@ impl Planner<'_> {
         g: usize,
         p: &Pattern,
         bound: &mut BTreeSet<Slot>,
-    ) -> Node {
+    ) -> Result<Node, Error> {
         for sp in &p.searches {
             cur = match Self::bfs_shape(sp) {
-                Some(all) => self.search_bfs(cur, g, sp, all, bound),
-                None => self.search_select(cur, g, sp, bound),
+                Some(all) => self.search_bfs(cur, g, sp, all, bound)?,
+                None => self.search_select(cur, g, sp, bound)?,
             };
         }
-        cur
+        Ok(cur)
     }
 
     /// A selective path pattern answered by a search.
@@ -231,7 +229,7 @@ impl Planner<'_> {
         sp: &SearchPattern,
         all: bool,
         bound: &mut BTreeSet<Slot>,
-    ) -> Node {
+    ) -> Result<Node, Error> {
         let mut pat = sp.pattern.clone();
         if let Some(rep) = pat.edges[0].rep.as_mut() {
             rep.shortest = Some(all);
@@ -261,19 +259,20 @@ impl Planner<'_> {
             searches: Vec::new(),
             post: Vec::new(),
         };
-        let mut cur = self.pattern(cur, g, &ends, bound);
+        let mut cur = self.pattern(cur, g, &ends, bound)?;
         let e = &pat.edges[0];
         let rep = e.rep.as_ref().expect("a quantified step");
         let (src, dst) = (pat.nodes[e.src].slot, pat.nodes[e.dst].slot);
         let est = cur.est * self.rep_probability(g, rep).max(f64::MIN_POSITIVE);
-        cur = self.repeat_node(cur, g, rep, e.slot, (src, dst), true, true, &outer, est);
+        cur = self.repeat_node(cur, g, rep, e.slot, (src, dst), true, true, &outer, est)?;
         bound.insert(e.slot);
         bound.extend(rep.groups.iter().map(|(_, s)| *s));
         cur = Self::path_values(cur, &pat.paths, bound, None);
-        later.into_iter().fold(cur, |c, x| {
-            let est = c.est * OTHER_SELECTIVITY;
-            over(Op::Filter(x), c, est)
-        })
+        // Each at the selectivity of any predicate but an equality.
+        let est = later.iter().fold(cur.est, |est, _| est * OTHER_SELECTIVITY);
+        cur = filter(cur, later);
+        cur.est = est;
+        cur.bounded()
     }
 
     /// A selective path pattern matched as a pattern, then selected.
@@ -283,9 +282,9 @@ impl Planner<'_> {
         g: usize,
         sp: &SearchPattern,
         bound: &mut BTreeSet<Slot>,
-    ) -> Node {
+    ) -> Result<Node, Error> {
         let mut inner = bound.clone();
-        let right = self.pattern(leaf(Op::Argument, 1.0), g, &sp.pattern, &mut inner);
+        let right = self.pattern(leaf(Op::Argument, 1.0), g, &sp.pattern, &mut inner)?;
         let (a, z) = sp.ends;
         let keys = vec![
             (Expr::Slot(a), false),
@@ -308,13 +307,10 @@ impl Planner<'_> {
         );
         *bound = inner;
         let est = cur.est * selected.est.max(1.0);
-        Node {
-            op: Op::Apply {
-                optional: false,
-                nulls: Vec::new(),
-            },
-            children: vec![cur, selected],
-            est,
-        }
+        let op = Op::Apply {
+            optional: false,
+            nulls: Vec::new(),
+        };
+        Node::new(op, vec![cur, selected], est).bounded()
     }
 }
