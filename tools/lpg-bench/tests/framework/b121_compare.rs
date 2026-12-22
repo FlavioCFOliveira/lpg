@@ -87,8 +87,10 @@ fn in_process_selection() {
 
 /// The significance test on fixed inputs, by hand: b = 10, 12, 14 and
 /// c = 13, 15, 17 (means 12 and 15, sd 2 and 2); pooled sd = 2;
-/// t = 3 / (2 · √(2/3)) = 1.8371173…; p = 1 − erf(t/√2) = 0.0661925…;
-/// pct = +25 %; range (13 − 14)/14 = −7.142857 % to (17 − 10)/10 = +70 %.
+/// t = 3 / (2 · √(2/3)) = 1.8371173…; df = 2 · 3 − 2 = 4; p = the
+/// two-sided Student t tail = 0.1400660 (rmp #273; the normal tail of
+/// luceneutil gave 0.0661926); pct = +25 %; range (13 − 14)/14 =
+/// −7.142857 % to (17 − 10)/10 = +70 %.
 #[test]
 fn significance_by_hand() {
     let b = Moments::of(&[10.0, 12.0, 14.0]).unwrap();
@@ -101,7 +103,8 @@ fn significance_by_hand() {
         "{:?}",
         r.t
     );
-    assert!((r.p - 0.066_192_579_722_193_39).abs() < 1e-9, "{}", r.p);
+    assert_eq!(r.df, Some(4));
+    assert!((r.p - 0.140_065_98).abs() < 1e-7, "{}", r.p);
     assert!(!r.significant, "p > 0.05");
     assert!((r.pct.unwrap() - 25.0).abs() < 1e-12);
     assert!((r.range_low.unwrap() + 100.0 / 14.0).abs() < 1e-12);
@@ -134,6 +137,58 @@ fn significance_by_hand() {
     assert!(r.verdict().contains("sample counts differ (2 vs 3)"));
 }
 
+/// rmp #273: the two-sided Student t tail against reference values,
+/// computed independently by numerical integration of the t density
+/// (midpoint rule, 2·10^5 steps, `lgamma`), at even and odd df, to 4
+/// significant digits and better; and the n = 3 case of rmp #259 FINDING
+/// FD3 (t = 2.000: luceneutil's normal tail printed 0.0455, Student
+/// gives 0.1161, not significant).
+#[test]
+fn student_t_tail_matches_reference_values() {
+    use lpg_bench::competition::student_t_two_sided;
+    for (t, df, want) in [
+        (2.0, 4, 0.116_116_52),
+        (2.776_445, 4, 0.050_000_01),
+        (4.302_653, 2, 0.049_999_99),
+        (12.7062, 1, 0.050_000_02),
+        (3.182_446, 3, 0.050_000_01),
+        (2.228_139, 10, 0.049_999_99),
+        (1.0, 10, 0.340_893_13),
+        (3.0, 20, 0.007_075_90),
+        (2.024_394, 38, 0.050_000_02),
+        (2.0, 38, 0.052_685_07),
+        (2.5, 7, 0.040_992_22),
+    ] {
+        let p = student_t_two_sided(t, df);
+        assert!((p - want).abs() < 1e-7, "t {t} df {df}: {p} vs {want}");
+        assert!(
+            (p - want).abs() / want < 1e-4,
+            "t {t} df {df}: {p} vs {want}"
+        );
+        assert_eq!(student_t_two_sided(-t, df), p, "symmetric");
+    }
+    assert_eq!(student_t_two_sided(0.0, 4), 1.0);
+    assert_eq!(student_t_two_sided(f64::INFINITY, 4), 0.0);
+    assert_eq!(student_t_two_sided(1.0, 0), 1.0);
+    // FD3: n = 3 per side, t = 2.000.
+    let b = Moments {
+        n: 3,
+        mean: 10.0,
+        sd: Some(1.0),
+    };
+    let c = Moments {
+        n: 3,
+        mean: 10.0 + 2.0 * (2.0f64 / 3.0).sqrt(),
+        sd: Some(1.0),
+    };
+    let r = significance(&b, &c);
+    assert!((r.t.unwrap() - 2.0).abs() < 1e-12);
+    assert!((r.p - 0.116_116_52).abs() < 1e-7, "{}", r.p);
+    assert!(!r.significant);
+    assert_eq!(r.verdict(), "no significant difference");
+    assert_eq!(r.json()["df"], 4);
+}
+
 #[test]
 fn verification_names_the_key_and_both_values() {
     let set = |side: &str, i: usize, v: &str| CheckSet {
@@ -163,9 +218,20 @@ struct Compared {
     ok: bool,
     out: String,
     report: Option<Value>,
+    /// `compare.txt` and `compare.md` of the comparison.
+    txt: Option<String>,
+    md: Option<String>,
+    /// The records of `history.jsonl`.
+    history: Vec<Value>,
+    /// The comparison directory's entries.
+    entries: Vec<String>,
 }
 
 fn compare(name: &str, iterations: usize, sets: &[&str]) -> Compared {
+    compare_with(name, iterations, sets, &[])
+}
+
+fn compare_with(name: &str, iterations: usize, sets: &[&str], extra: &[&str]) -> Compared {
     let work = Scratch::ram(&format!("b121-{name}"));
     let results = Scratch::results(&format!("b121-{name}"));
     let scratch = Scratch::results(&format!("b121-{name}-scratch"));
@@ -181,6 +247,7 @@ fn compare(name: &str, iterations: usize, sets: &[&str]) -> Compared {
     for s in sets {
         cmd.args(["--candidate-set", s]);
     }
+    cmd.args(extra);
     let out = cmd
         .env("LPG_BENCH_WORK_DIR", work.path())
         .env("LPG_BENCH_RESULTS_DIR", results.path())
@@ -206,14 +273,35 @@ fn compare(name: &str, iterations: usize, sets: &[&str]) -> Compared {
             tail.into_iter().rev().collect::<Vec<_>>().join("\n")
         ));
     }
-    let report = text
+    let cdir = text
         .lines()
         .find_map(|l| l.strip_prefix("report: "))
-        .map(|p| Path::new(p.trim()).with_file_name("compare.json"))
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|t| serde_json::from_str(&t).unwrap());
+        .and_then(|p| Path::new(p.trim()).parent().map(Path::to_path_buf));
+    let read = |f: &str| {
+        cdir.as_ref()
+            .and_then(|d| std::fs::read_to_string(d.join(f)).ok())
+    };
+    let report = read("compare.json").map(|t| serde_json::from_str(&t).unwrap());
+    let (txt, md) = (read("compare.txt"), read("compare.md"));
+    let entries = cdir
+        .as_ref()
+        .and_then(|d| std::fs::read_dir(d).ok())
+        .map(|rd| {
+            rd.filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let history = std::fs::read_to_string(results.path().join("history.jsonl"))
+        .map(|t| {
+            t.lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        })
+        .unwrap_or_default();
     // Every build directory of the comparison is gone.
-    let left: Vec<_> = std::fs::read_dir(lpg_bench::compare::BUILD_ROOT)
+    let root = lpg_bench::compare::target_root(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
+    let left: Vec<_> = std::fs::read_dir(&root)
         .unwrap()
         .filter_map(Result::ok)
         .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -229,7 +317,92 @@ fn compare(name: &str, iterations: usize, sets: &[&str]) -> Compared {
         ok: out.status.success(),
         out: text,
         report,
+        txt,
+        md,
+        history,
+        entries,
     }
+}
+
+/// rmp #317: `compare --profile cpu|heap` on an A/A comparison of a small
+/// real lpg database: the figures are those of the measured processes
+/// only (every row's n is the iteration count; `compare.txt` is the last
+/// iteration's report, printed before profiling, followed by the profile
+/// section; `compare.json` differs only by its `profile` member); one
+/// profiled process per competitor, out of the history; a profile section
+/// per named task with both competitors and the inline-frame note.
+fn compare_profiled(profiler: &str) {
+    let c = compare_with(&format!("prof{profiler}"), 2, &[], &["--profile", profiler]);
+    assert!(c.ok, "{}", c.out);
+    let r = c.report.unwrap();
+    // The figures: 2 measured processes per competitor, none profiled.
+    for key in ["CreateDatabase", "BulkImport", "Wait(0.002)"] {
+        let x = row(&r, key, "time_ns");
+        assert_eq!(x["baseline"]["n"], 2, "{key}: {x}");
+        assert_eq!(x["candidate"]["n"], 2, "{key}: {x}");
+    }
+    assert_eq!(r["verification"]["processes"], 4, "{}", r["verification"]);
+    let txt = c.txt.unwrap();
+    let (figures, section) = txt
+        .split_once("\n------------> Profiles per competitor")
+        .unwrap_or_else(|| panic!("{txt}"));
+    // The report printed after the last measured iteration, unchanged.
+    assert!(c.out.contains(figures.trim_end()), "{}", c.out);
+    let md = c.md.unwrap();
+    assert!(md.contains("## Profiles per competitor"), "{md}");
+    let p = &r["profile"];
+    assert_eq!(p["profiler"], profiler);
+    for (i, side) in ["baseline", "candidate"].iter().enumerate() {
+        assert_eq!(p["competitors"][i]["name"], *side, "{p}");
+        assert!(p["competitors"][i]["unavailable"].is_null(), "{p}");
+        assert!(
+            c.entries.contains(&format!("{side}-profile")),
+            "{:?}",
+            c.entries
+        );
+    }
+    let tasks = p["tasks"].as_array().unwrap();
+    assert!(!tasks.is_empty(), "{p}");
+    let note = p["inline_frames"].as_str().unwrap();
+    for t in tasks {
+        for side in ["baseline", "candidate"] {
+            assert_eq!(t[side]["inline_frames"], note, "{t}");
+        }
+        assert!(
+            section.contains(&format!("Task {}:", t["task"].as_str().unwrap())),
+            "{section}"
+        );
+    }
+    let measured = if profiler == "cpu" {
+        "samples"
+    } else {
+        "allocations"
+    };
+    let profiled_both = tasks.iter().any(|t| {
+        ["baseline", "candidate"]
+            .iter()
+            .all(|s| t[s][measured].as_u64().is_some_and(|n| n > 0))
+    });
+    assert!(profiled_both, "no task profiled on both sides: {p}");
+    // Out of the history: the comparison's two records only.
+    assert_eq!(c.history.len(), 2, "{:?}", c.history);
+    assert!(
+        c.history.iter().all(|h| h["profiled"].is_null()),
+        "{:?}",
+        c.history
+    );
+}
+
+#[test]
+#[ignore = "builds lpg in the lab profile (minutes); run with --run-ignored inside the cargo lock"]
+fn compare_profile_cpu_per_competitor() {
+    compare_profiled("cpu");
+}
+
+#[test]
+#[ignore = "builds lpg in the lab profile (minutes); run with --run-ignored inside the cargo lock"]
+fn compare_profile_heap_per_competitor() {
+    compare_profiled("heap");
 }
 
 fn row<'a>(r: &'a Value, key: &str, metric: &str) -> &'a Value {

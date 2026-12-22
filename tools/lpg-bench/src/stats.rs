@@ -17,9 +17,8 @@
 
 use std::collections::BTreeMap;
 
-use hdrhistogram::Histogram;
-
-use crate::probes::Resources;
+use crate::probes::metrics::HistDelta;
+use crate::probes::{Measure, Resources};
 
 /// How a task run ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,7 +205,12 @@ pub struct TaskStats {
 impl TaskStats {
     /// Adds `o` (Lucene `TaskStats.add`): runs, elapsed time, records and
     /// resources add up; the round becomes `None` if it differs; counts by
-    /// time add slot by slot.
+    /// time add slot by slot. When either side holds a shared run (rmp
+    /// #271), the process-wide resources are not summed: they become
+    /// unavailable with [`crate::probes::SHARED_OVERLAP`], and only the
+    /// per-thread framework figures and the work directory's space add;
+    /// the level readings of such an aggregate are summed by [`Levels`]
+    /// (rmp #280).
     pub fn add(&mut self, o: &TaskStats) {
         self.num_runs += o.num_runs;
         self.elapsed_ns += o.elapsed_ns;
@@ -220,7 +224,15 @@ impl TaskStats {
             (None, Some(b)) => self.counts_by_time = Some(b.clone()),
             _ => {}
         }
-        self.resources.add(&o.resources);
+        // rmp #271: concurrent runs' process-wide deltas overlap (each
+        // window counts the other runs' work), so their sum is no
+        // quantity of any run: an aggregate with a shared run keeps
+        // none of them, with the reason (`Resources::overlap`).
+        if self.shared || o.shared {
+            self.resources.add_overlapping(&o.resources);
+        } else {
+            self.resources.add(&o.resources);
+        }
         self.shared |= o.shared;
         self.needs_batching |= o.needs_batching;
         self.failed += o.failed;
@@ -230,24 +242,200 @@ impl TaskStats {
     }
 }
 
-/// The two latency histograms of a named task (DECISION 1571 on rmp #113;
-/// rmp #116 DECISION): service time from the actual start, and, for a
-/// child of a rate-paced sequence, response time from the scheduled start.
-#[derive(Debug, Clone)]
+/// The level readings of runs (rmp #280): the process's live heap at each
+/// run's start, and its resident set at each run's end and start. A level
+/// is a reading, not a change over the run, so concurrent runs do not
+/// double it: the readings are summed over the runs, to be averaged per
+/// run, also over shared runs, whose process-wide deltas
+/// [`TaskStats::add`] drops. A reading unavailable in any run is
+/// unavailable in the sum, with its reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Levels {
+    /// Live heap bytes at the start, summed over the runs.
+    pub heap_start: Measure<u64>,
+    /// `VmRSS` at the end, KiB, summed over the runs.
+    pub rss: Measure<u64>,
+    /// `VmRSS` at the start, KiB, summed over the runs.
+    pub rss_start: Measure<u64>,
+    /// Runs summed.
+    pub runs: u64,
+}
+
+impl Levels {
+    /// The readings of `s`: one run's, or those an aggregate of runs that
+    /// shared no window summed (an aggregate with a shared run has none:
+    /// its levels are summed from its runs' with [`Levels::add`]).
+    #[must_use]
+    pub fn of(s: &TaskStats) -> Levels {
+        let r = &s.resources;
+        let alloc = r.alloc.as_ref().map_err(Clone::clone);
+        let mem = r.memory.as_ref().map_err(Clone::clone);
+        Levels {
+            heap_start: alloc.map(|a| a.start_bytes),
+            rss: mem.clone().map(|m| m.rss_kib),
+            rss_start: mem.map(|m| m.start_rss_kib),
+            runs: s.num_runs,
+        }
+    }
+
+    /// Adds the readings of `o`.
+    pub fn add(&mut self, o: &Levels) {
+        fn sum(a: &mut Measure<u64>, b: &Measure<u64>) {
+            match (a.as_mut(), b) {
+                (Ok(x), Ok(y)) => *x += y,
+                (Ok(_), Err(e)) => *a = Err(e.clone()),
+                (Err(_), _) => {}
+            }
+        }
+        sum(&mut self.heap_start, &o.heap_start);
+        sum(&mut self.rss, &o.rss);
+        sum(&mut self.rss_start, &o.rss_start);
+        self.runs += o.runs;
+    }
+
+    /// The mean of a summed reading per run.
+    ///
+    /// # Errors
+    ///
+    /// The reading's reason when it is unavailable.
+    pub fn mean(&self, sum: &Measure<u64>) -> Measure<u64> {
+        sum.clone().map(|t| t / self.runs.max(1))
+    }
+}
+
+/// Samples a distribution keeps raw before folding them into its buckets
+/// (rmp #262): a name with few runs never builds buckets.
+const LATENCY_FOLD: usize = 256;
+
+/// One latency distribution (rmp #262): the exact count, minimum and
+/// maximum, and the samples, raw until [`LATENCY_FOLD`] of them wait, then
+/// folded into HdrHistogram buckets at 3 significant digits
+/// ([`HistDelta`]). Its percentiles are those of
+/// `hdrhistogram::Histogram::new(3)` holding the same samples
+/// (`HistDelta::value_at_quantile`); its maximum is the exact largest
+/// sample, not the bucket's highest equivalent value (rmp #259 FINDING
+/// FD10).
+#[derive(Debug, Clone, Default)]
+pub struct Distribution {
+    raw: Vec<u64>,
+    folded: HistDelta,
+    min: u64,
+    max: u64,
+}
+
+impl Distribution {
+    /// Records one sample.
+    pub fn record(&mut self, v: u64) {
+        if self.is_empty() {
+            self.min = v;
+            self.max = v;
+        } else {
+            self.min = self.min.min(v);
+            self.max = self.max.max(v);
+        }
+        self.raw.push(v);
+        if self.raw.len() >= LATENCY_FOLD {
+            self.folded.merge(&HistDelta::of_values(&mut self.raw));
+            self.raw.clear();
+        }
+    }
+
+    /// Adds every sample of `o`.
+    pub fn merge(&mut self, o: &Distribution) {
+        if o.is_empty() {
+            return;
+        }
+        if self.is_empty() {
+            self.clone_from(o);
+            return;
+        }
+        self.min = self.min.min(o.min);
+        self.max = self.max.max(o.max);
+        self.folded.merge(&o.folded);
+        for &v in &o.raw {
+            self.raw.push(v);
+        }
+        if self.raw.len() >= LATENCY_FOLD {
+            self.folded.merge(&HistDelta::of_values(&mut self.raw));
+            self.raw.clear();
+        }
+    }
+
+    /// Samples.
+    #[must_use]
+    pub fn len(&self) -> u64 {
+        self.folded.count + self.raw.len() as u64
+    }
+
+    /// Whether it has no sample.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The exact smallest sample; 0 when empty.
+    #[must_use]
+    pub fn min(&self) -> u64 {
+        self.min
+    }
+
+    /// The exact largest sample; 0 when empty.
+    #[must_use]
+    pub fn max(&self) -> u64 {
+        self.max
+    }
+
+    /// Every sample in buckets (the raw ones folded into a copy).
+    #[must_use]
+    pub fn buckets(&self) -> std::borrow::Cow<'_, HistDelta> {
+        if self.raw.is_empty() {
+            std::borrow::Cow::Borrowed(&self.folded)
+        } else {
+            let mut d = self.folded.clone();
+            d.merge(&HistDelta::of_values(&mut self.raw.clone()));
+            std::borrow::Cow::Owned(d)
+        }
+    }
+
+    /// The value at `quantile`, as `Histogram::value_at_quantile` of an
+    /// HdrHistogram at 3 significant digits holding the same samples.
+    #[must_use]
+    pub fn value_at_quantile(&self, quantile: f64) -> u64 {
+        self.buckets().value_at_quantile(quantile)
+    }
+
+    /// The value at `quantile` as printed (rmp #292): one sample's exact
+    /// value, else [`Distribution::value_at_quantile`] within the exact
+    /// minimum and maximum. A bucket's highest equivalent value can exceed
+    /// every sample in it, and a percentile above the largest sample
+    /// printed beside it is false; the exact bounds are known, so the
+    /// value is clamped to them, never estimated. 0 when empty.
+    #[must_use]
+    pub fn percentile(&self, quantile: f64) -> u64 {
+        if self.is_empty() {
+            return 0;
+        }
+        self.value_at_quantile(quantile).clamp(self.min, self.max)
+    }
+}
+
+/// The latency distributions of a named task (DECISION 1571 on rmp #113;
+/// rmp #116 DECISION, #262): service time from the actual start, and, for
+/// a child of a rate-paced sequence, response time from the scheduled
+/// start (empty, and holding no memory, when unpaced).
+#[derive(Debug, Clone, Default)]
 pub struct Latency {
     /// Service time, ns.
-    pub service: Histogram<u64>,
+    pub service: Distribution,
     /// Response time from the scheduled start, ns; empty when unpaced.
-    pub response: Histogram<u64>,
+    pub response: Distribution,
 }
 
 impl Latency {
-    fn new() -> Latency {
-        let h = || Histogram::new(3).expect("3 significant digits are valid");
-        Latency {
-            service: h(),
-            response: h(),
-        }
+    /// Adds every sample of `o`.
+    pub fn merge(&mut self, o: &Latency) {
+        self.service.merge(&o.service);
+        self.response.merge(&o.response);
     }
 }
 
@@ -262,15 +450,18 @@ pub struct Pending {
 
 /// The statistics of a run (Lucene `Points`). Each ended run's record goes
 /// to the spool ([`crate::spool`]): the heap keeps the run numbering, the
-/// latency histograms (one pair per task name) and 16 bytes of index per
-/// run.
+/// latency distributions (per task name, one per `ClearStats` epoch in
+/// which the name ran; rmp #262) and 16 bytes of index per run.
 #[derive(Debug, Default)]
 pub struct Points {
     spool: crate::spool::Spool,
     next_run: u64,
     epoch: u64,
-    latency: BTreeMap<String, Latency>,
-    latency_archive: BTreeMap<String, Latency>,
+    /// Per task name, its distributions by the epoch its runs started in:
+    /// the current epoch's are [`Points::latency`], all of them merged
+    /// [`Points::latency_archive`] (rmp #262: one map, each sample kept
+    /// once).
+    latency: BTreeMap<String, Vec<(u64, Latency)>>,
 }
 
 impl Points {
@@ -318,20 +509,20 @@ impl Points {
         stats.parallel_tasks = self.next_run - 1 - p.run_num;
         if stats.outcome == Outcome::Ok {
             let response = scheduled_ns.map(|s| stats.mono_end_ns.saturating_sub(s).max(1));
-            let maps: &mut [&mut BTreeMap<String, Latency>] = if p.epoch == self.epoch {
-                &mut [&mut self.latency, &mut self.latency_archive]
-            } else {
-                &mut [&mut self.latency_archive]
+            let epochs = match self.latency.get_mut(&stats.name) {
+                Some(e) => e,
+                None => self.latency.entry(stats.name.clone()).or_default(),
             };
-            for m in maps.iter_mut() {
-                let l = match m.get_mut(&stats.name) {
-                    Some(l) => l,
-                    None => m.entry(stats.name.clone()).or_insert_with(Latency::new),
-                };
-                let _ = l.service.record(stats.elapsed_ns.max(1));
-                if let Some(r) = response {
-                    let _ = l.response.record(r);
+            let l = match epochs.iter().position(|(e, _)| *e == p.epoch) {
+                Some(i) => &mut epochs[i].1,
+                None => {
+                    epochs.push((p.epoch, Latency::default()));
+                    &mut epochs.last_mut().expect("just pushed").1
                 }
+            };
+            l.service.record(stats.elapsed_ns.max(1));
+            if let Some(r) = response {
+                l.response.record(r);
             }
         }
         self.spool.push(p.run_num, p.epoch, &stats, extras.as_ref());
@@ -382,21 +573,35 @@ impl Points {
         v
     }
 
-    /// The latency histograms since the last `ClearStats`.
+    /// The latency distributions of `name` since the last `ClearStats`.
     #[must_use]
-    pub fn latency(&self) -> &BTreeMap<String, Latency> {
-        &self.latency
+    pub fn latency(&self, name: &str) -> Option<&Latency> {
+        self.latency
+            .get(name)?
+            .iter()
+            .find(|(e, _)| *e == self.epoch)
+            .map(|(_, l)| l)
     }
 
-    /// Every latency histogram of the process, for the results file.
+    /// Every latency distribution of the process, epochs merged, for the
+    /// results file.
     #[must_use]
-    pub fn latency_archive(&self) -> &BTreeMap<String, Latency> {
-        &self.latency_archive
+    pub fn latency_archive(&self) -> BTreeMap<String, Latency> {
+        self.latency
+            .iter()
+            .map(|(k, v)| {
+                let mut l = Latency::default();
+                for (_, x) in v {
+                    l.merge(x);
+                }
+                (k.clone(), l)
+            })
+            .collect()
     }
 
-    /// `ClearStats`: drops the runs and histograms (the archive stays).
+    /// `ClearStats`: drops the runs and distributions from the current
+    /// figures (the archive keeps them).
     pub fn clear(&mut self) {
-        self.latency.clear();
         self.epoch += 1;
     }
 }

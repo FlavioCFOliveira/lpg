@@ -60,6 +60,22 @@ impl RunOptions {
     }
 }
 
+/// A report kept for the results file (rmp #289).
+#[derive(Debug, Clone)]
+pub enum ReportEntry {
+    /// A line built as JSON (the cache, attribution and micro reports).
+    Json(serde_json::Value),
+    /// A report task's rows and the round it ran in, written straight
+    /// from the statistics in the compact form
+    /// ([`crate::results`], Compact report lines).
+    Rows {
+        /// The computed report.
+        report: crate::report::Report,
+        /// The round at the report task.
+        round: usize,
+    },
+}
+
 /// The run context.
 pub struct PerfRunData {
     config: RwLock<Config>,
@@ -76,7 +92,7 @@ pub struct PerfRunData {
     probes: Probes,
     calibration: Calibration,
     environment: Environment,
-    reports: Mutex<Vec<serde_json::Value>>,
+    reports: Mutex<Vec<ReportEntry>>,
     checks: Mutex<BTreeMap<String, String>>,
     quiet: bool,
     /// Framework threads running (parallel clones and background tasks).
@@ -86,6 +102,7 @@ pub struct PerfRunData {
     /// The state of the database, read, algorithm and cache tasks (rmp
     /// #119, #120, #192, #193).
     ext: crate::ext::RunExt,
+    framework_runs: Mutex<crate::probes::FrameworkRuns>,
     /// The relative planted cost and its task (`planted.cost=N%`).
     planted_share: Option<(String, f64)>,
 }
@@ -191,6 +208,20 @@ impl PerfRunData {
         } else {
             Err("perf.counters is off".to_owned())
         };
+        // Thread creations (rmp #248): opened, like the hardware counters,
+        // before any other thread exists, so that every later thread is
+        // followed. Off by default: each thread the process creates then
+        // inherits one event per CPU, which made a thread's creation and
+        // join take 53 µs instead of 32 µs (rmp #248 TEST), a cost charged
+        // to lpg's own figures.
+        let spawns = if config
+            .get("probe.spawns", false)
+            .map_err(|e| e.to_string())?
+        {
+            crate::probes::spawn::Spawns::open()
+        } else {
+            Err("probe.spawns is off".to_owned())
+        };
         let threads = config
             .get("probe.threads", false)
             .map_err(|e| e.to_string())?;
@@ -207,7 +238,7 @@ impl PerfRunData {
             .enable_time()
             .build()
             .map_err(|e| format!("start the tokio runtime: {e}"))?;
-        let probes = Probes::new(hw, opts.work_dir.clone(), threads);
+        let probes = Probes::new(hw, spawns, opts.work_dir.clone(), threads);
         let environment =
             Environment::collect(&crate::env::RealHost, &config, opts.work_dir.as_deref());
         let calibration = Calibration::measure(&probes);
@@ -232,6 +263,7 @@ impl PerfRunData {
             live_workers: AtomicU64::new(0),
             started_workers: AtomicU64::new(0),
             ext: crate::ext::RunExt::default(),
+            framework_runs: Mutex::new(crate::probes::FrameworkRuns::default()),
             planted_share,
         })
     }
@@ -343,9 +375,11 @@ impl PerfRunData {
     }
 
     /// The storage a database of the run is created or opened with: lpg's
-    /// `FsStorage` behind the counting wrapper.
+    /// `FsStorage` behind the counting wrapper. A task's logic calls it, so
+    /// its allocations are counted as the framework's (rmp #328).
     #[must_use]
     pub fn storage(&self) -> Arc<dyn lpg::storage::Storage> {
+        let _fw = crate::probes::alloc::framework();
         Arc::new(CountingStorage::new(
             Arc::new(lpg::storage::FsStorage),
             self.probes.storage_counters(),
@@ -357,6 +391,13 @@ impl PerfRunData {
     #[must_use]
     pub fn metrics_sink(&self) -> Arc<dyn lpg::obs::MetricsSink> {
         self.probes.metrics()
+    }
+
+    /// The framework work of every recorded run (rmp #272).
+    pub fn framework_runs(&self) -> MutexGuard<'_, crate::probes::FrameworkRuns> {
+        self.framework_runs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The probes.
@@ -377,21 +418,42 @@ impl PerfRunData {
         &self.environment
     }
 
-    /// Keeps a report's rows for the results file.
+    /// Keeps a report line built as JSON for the results file.
     pub fn push_report(&self, report: serde_json::Value) {
         self.reports
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(report);
+            .push(ReportEntry::Json(report));
     }
 
-    /// The reports produced so far.
+    /// Keeps a report task's rows for the results file, which writes them
+    /// straight from the statistics (rmp #289).
+    pub fn push_report_rows(&self, report: crate::report::Report, round: usize) {
+        self.reports
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(ReportEntry::Rows { report, round });
+    }
+
+    /// The reports produced so far, as JSON in the full form.
     #[must_use]
     pub fn reports(&self) -> Vec<serde_json::Value> {
         self.reports
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+            .iter()
+            .map(|e| match e {
+                ReportEntry::Json(v) => v.clone(),
+                ReportEntry::Rows { report, round } => crate::report::json_at(report, *round),
+            })
+            .collect()
+    }
+
+    /// Takes the reports produced so far, for the results file: written
+    /// once, without a copy (rmp #289, #283 FINDING 2560 E2).
+    #[must_use]
+    pub fn take_reports(&self) -> Vec<ReportEntry> {
+        std::mem::take(&mut *self.reports.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Records the result check `key` = `value` ([`crate::task::TaskCtx::check`]).

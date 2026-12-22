@@ -14,7 +14,7 @@
 //! | `GqlWrite(gql=<statement>)`, `GqlWrite(category=C[, file=F])` | one GQL write statement, written inline (everything after `gql=`, which comes last) or category `C` of the task file `F` (default `tasks.file`), auto-commit | elements written: the sum of lpg's summary counters (nodes and edges created and deleted, properties set, labels added and removed) |
 //! | `SetLabel(label=L[, key=id])`, `RemoveLabel(label=L[, key=id])` | `SET n:L`, `REMOVE n:L` (GD02) | labels added or removed |
 //! | `DeleteElements([detach=true][, key=id])` | `[DETACH \| NODETACH] DELETE` of the nodes, or `DELETE` of the edges, of the next batch (GD04) | nodes + edges deleted |
-//! | `GraphDigest` | the sprint 9 graph digest, recorded as a result check | 1 |
+//! | `GraphDigest` | lpg's JSON Lines export of the graph into a sink that discards its bytes (measured); the sprint 9 graph digest of a second export after the window, recorded as a result check (rmp #287) | 1 |
 //!
 //! **Parallel path.** lpg's importer connects an edge only to nodes of
 //! its own request (FR-IMP-005), so edges cannot be split across import
@@ -51,12 +51,16 @@
 //! `id`, the synthetic source's key).
 //!
 //! **Digest.** After `BulkImport` and `TxImport`, and in `GraphDigest`,
-//! the graph is exported in JSON Lines into the inputs directory, its
-//! sprint 9 digest computed ([`crate::digest`]) and recorded as the result
-//! check `graph digest after loading <graph.source>` (or `… at line L
-//! round R` for `GraphDigest`), so that every load of one source, and both
-//! competitors, must give the same graph. The export after a load runs in
-//! the unmeasured `tear_down`.
+//! the graph is exported in JSON Lines into the digest sink, its sprint 9
+//! digest computed as lpg writes it ([`crate::digest`]) and recorded as
+//! the result check `graph digest after loading <graph.source>` (or `… at
+//! line L round R` for `GraphDigest`), so that every load of one source,
+//! and both competitors, must give the same graph. The export after a load
+//! runs in the unmeasured `tear_down`. `GraphDigest` measures lpg's export
+//! alone, into a sink that discards its bytes, and digests a second export
+//! in its unmeasured `tear_down` (rmp #287): the digest's parsing and
+//! hashing ran inside the window before, about 35 % of the row's CPU (rmp
+//! #283 FINDING N5).
 //!
 //! **Inputs.** CSV files the importer reads (the synthetic source written
 //! out, the parts of `TxImport`) and the export of the digest go to
@@ -75,7 +79,7 @@ use rand::rngs::ChaCha8Rng;
 
 use super::{GRAPH, OWNER, concurrency_abort, database, fatal, lease, lpg_err, split_params};
 use crate::digest::GraphDigest;
-use crate::feeds::element_maker::{Batch, EdgeRec, ElementMaker, NodeRec};
+use crate::feeds::element_maker::{EdgeRec, ElementMaker, NodeRec};
 use crate::feeds::graph_source::TableKind;
 use crate::run::PerfRunData;
 use crate::task::{CheckItem, PerfTask, Registry, TaskCtx, TaskError, TaskSpec, no_params};
@@ -346,25 +350,63 @@ fn request_in(
 /// No open database (fatal), the export's error, or an export the digest
 /// cannot read (fatal: the check cannot be made).
 pub fn graph_digest(run: &PerfRunData) -> Result<GraphDigest, TaskError> {
-    let db = database(run)?;
+    // rmp #268: the export is digested as lpg writes it, through the
+    // database's `SinkStorage`; the location is never created.
     let dir = inputs_dir(run)?.join(unique("digest", ""));
-    std::fs::create_dir_all(&dir).map_err(|e| fatal(format!("create {}: {e}", dir.display())))?;
-    let r = run.block_on(async {
+    let sink = crate::digest::ExportSink::register(&dir, "graph.jsonl");
+    export_graph(run, &dir)?;
+    sink.finish().map_err(fatal)
+}
+
+/// A location registered for one JSON Lines export of the run's graph
+/// whose bytes are discarded (rmp #287): no file, no digest. Registering
+/// it is framework work, done before the export's window (rmp #297);
+/// dropping it unregisters the location.
+pub struct DiscardingExport {
+    dir: PathBuf,
+    sink: crate::digest::ExportSink,
+}
+
+impl DiscardingExport {
+    /// Registers a new location for an export of the run's graph.
+    ///
+    /// # Errors
+    ///
+    /// The run's inputs directory cannot be named (fatal).
+    pub fn register(run: &PerfRunData) -> Result<DiscardingExport, TaskError> {
+        let dir = inputs_dir(run)?.join(unique("export", ""));
+        let sink = crate::digest::ExportSink::register_discarding(&dir, "graph.jsonl");
+        Ok(DiscardingExport { dir, sink })
+    }
+
+    /// lpg's export of the run's graph into the location: the bytes lpg
+    /// wrote.
+    ///
+    /// # Errors
+    ///
+    /// No open database (fatal), the export's error, or a second export
+    /// into the location (the sink refuses a second file).
+    pub fn export(&self, run: &PerfRunData) -> Result<u64, TaskError> {
+        export_graph(run, &self.dir)?;
+        self.sink.discarded().map_err(fatal)
+    }
+}
+
+/// Exports the run's graph in JSON Lines to `graph.jsonl` in `dir`.
+fn export_graph(run: &PerfRunData, dir: &Path) -> Result<(), TaskError> {
+    let db = database(run)?;
+    run.block_on(async {
         let s = db.session(OWNER, None, None).await?;
         s.export(
             lpg::ExportScope::Graph(GRAPH.to_owned()),
             lpg::Format::JsonLines,
-            &dir,
+            dir,
             &["graph.jsonl"],
         )
         .await
-    });
-    let out = match r {
-        Ok(_) => crate::digest::graph_digest_of_jsonl(&dir.join("graph.jsonl")).map_err(fatal),
-        Err(e) => Err(lpg_err("export the graph for its digest", &e)),
-    };
-    let _ = std::fs::remove_dir_all(&dir);
-    out
+    })
+    .map(|_| ())
+    .map_err(|e| lpg_err("export the graph for its digest", &e))
 }
 
 /// Records the digest after a load of `source` as a result check.
@@ -542,19 +584,54 @@ pub fn retry_delay(n: u32, rng: &mut ChaCha8Rng) -> std::time::Duration {
     std::time::Duration::from_micros(rng.random_range(base - jitter..=base + jitter))
 }
 
+/// What [`retrying`] did besides the attempt's value: the retries and the
+/// time slept in the back-off before them.
+#[derive(Debug, Clone, Copy, Default)]
+struct Retried {
+    retries: u64,
+    /// The back-off sleeps' measured time, ns (`CLOCK_MONOTONIC` around
+    /// each sleep: the time asked for and the scheduler's lateness).
+    slept_ns: u64,
+}
+
+impl Retried {
+    fn add(&mut self, o: Retried) {
+        self.retries += o.retries;
+        self.slept_ns += o.slept_ns;
+    }
+}
+
+/// Records the retries and their back-off sleep of a run (rmp #325): the
+/// sleep is lpg-bench's retry policy, inside the measured window, shown
+/// beside the elapsed time and never subtracted from it.
+fn record_retries(ctx: &TaskCtx<'_>, r: Retried) {
+    #[allow(clippy::cast_precision_loss)]
+    {
+        crate::ext::record(ctx, "retries", r.retries as f64);
+        crate::ext::record(ctx, RETRY_SLEEP_MS, r.slept_ns as f64 / 1e6);
+    }
+}
+
+/// The task figure of the retries' back-off sleep, ms per run (rmp #325).
+pub const RETRY_SLEEP_MS: &str = "retry_sleep_ms";
+
 /// Runs `attempt` until it succeeds, again after each concurrency abort,
-/// at most [`MAX_RETRIES`] times more; returns its value and the retries.
+/// at most [`MAX_RETRIES`] times more; returns its value, the retries and
+/// the time slept before them (rmp #325).
 fn retrying<T>(
     rng: &mut ChaCha8Rng,
     mut attempt: impl FnMut() -> Result<T, lpg::Error>,
-) -> Result<(T, u64), lpg::Error> {
-    let mut retries = 0;
+) -> Result<(T, Retried), lpg::Error> {
+    let mut r = Retried::default();
     for n in 0..=MAX_RETRIES {
         match attempt() {
-            Ok(v) => return Ok((v, retries)),
+            Ok(v) => return Ok((v, r)),
             Err(e) if concurrency_abort(&e) && n < MAX_RETRIES => {
-                std::thread::sleep(retry_delay(n, rng));
-                retries += 1;
+                let d = retry_delay(n, rng);
+                let t0 = crate::probes::mono_ns();
+                std::thread::sleep(d);
+                r.slept_ns += crate::probes::mono_ns().saturating_sub(t0);
+                r.retries += 1;
             }
             Err(e) => return Err(e),
         }
@@ -770,21 +847,24 @@ pub fn node_statements(nodes: &[NodeRec]) -> Vec<(String, Parameters)> {
         .collect()
 }
 
-/// Runs `stmts` in one serializable transaction of `s`; returns the summed
+/// Runs `stmts` in one serializable transaction of `s`, each statement with
+/// the next of `params` (its parameters, owned); returns the summed
 /// counters.
 fn in_transaction(
     run: &PerfRunData,
     s: &lpg::Session,
     stmts: &[(String, Parameters)],
+    mut params: impl Iterator<Item = Parameters>,
 ) -> Result<lpg::Counters, lpg::Error> {
     // Concurrent readers must not check a result while this runs.
     let _write = run.ext().write_guard();
     run.block_on(async {
         let tx = s.begin(lpg::TransactionOptions::default()).await?;
         let mut c = lpg::Counters::default();
-        for (gql, params) in stmts {
+        for (gql, _) in stmts {
+            let p = params.next().unwrap_or_default();
             let r: Result<(), lpg::Error> = async {
-                let mut st = tx.execute(gql, params.clone()).await?;
+                let mut st = tx.execute(gql, p).await?;
                 while st.next().await?.is_some() {}
                 if let Some(sum) = st.summary() {
                     add_counters(&mut c, &sum.counters);
@@ -879,12 +959,13 @@ impl PerfTask for TxImport {
         let parts = &self.parts;
         let next = AtomicU64::new(0);
         let retries = AtomicU64::new(0);
+        let slept = AtomicU64::new(0);
         let reports = &reports_dir(run)?;
         // Nodes: each session takes the next part until none is left.
         let node_counts: Vec<Result<u64, TaskError>> = std::thread::scope(|sc| {
             let hs: Vec<_> = (0..k)
                 .map(|i| {
-                    let (db, src, next, retries) = (&db, &src, &next, &retries);
+                    let (db, src, next, retries, slept) = (&db, &src, &next, &retries, &slept);
                     let reports: &Path = reports;
                     let mut rng = crate::seeds::stream(self.seed, &format!("nodes/{i}"));
                     sc.spawn(move || -> Result<u64, TaskError> {
@@ -913,7 +994,8 @@ impl PerfTask for TxImport {
                                 run.block_on(s.import(req))
                             })
                             .map_err(|e| lpg_err("TxImport node part", &e))?;
-                            retries.fetch_add(r, Ordering::Relaxed);
+                            retries.fetch_add(r.retries, Ordering::Relaxed);
+                            slept.fetch_add(r.slept_ns, Ordering::Relaxed);
                             n += sum.nodes;
                         }
                         Ok(n)
@@ -938,7 +1020,7 @@ impl PerfTask for TxImport {
         let edge_counts: Vec<Result<u64, TaskError>> = std::thread::scope(|sc| {
             let hs: Vec<_> = (0..k)
                 .map(|i| {
-                    let (db, retries) = (&db, &retries);
+                    let (db, retries, slept) = (&db, &retries, &slept);
                     let mut rng = crate::seeds::stream(self.seed, &format!("edges/{i}"));
                     sc.spawn(move || -> Result<u64, TaskError> {
                         let s = run
@@ -956,9 +1038,18 @@ impl PerfTask for TxImport {
                                 }
                             };
                             let stmts = edge_statements(&batch.edges, labels);
-                            let (c, r) = retrying(&mut rng, || in_transaction(run, &s, &stmts))
-                                .map_err(|e| lpg_err("TxImport edge batch", &e))?;
-                            retries.fetch_add(r, Ordering::Relaxed);
+                            // Built here, in the window, by design (`setup`).
+                            let (c, r) = retrying(&mut rng, || {
+                                in_transaction(
+                                    run,
+                                    &s,
+                                    &stmts,
+                                    stmts.iter().map(|(_, p)| p.clone()),
+                                )
+                            })
+                            .map_err(|e| lpg_err("TxImport edge batch", &e))?;
+                            retries.fetch_add(r.retries, Ordering::Relaxed);
+                            slept.fetch_add(r.slept_ns, Ordering::Relaxed);
                             n += c.edges_created;
                         }
                         Ok(n)
@@ -975,8 +1066,14 @@ impl PerfTask for TxImport {
         for c in edge_counts {
             total += c?;
         }
-        #[allow(clippy::cast_precision_loss)]
-        crate::ext::record(ctx, "retries", retries.load(Ordering::Relaxed) as f64);
+        // Relaxed: the sessions' threads were joined above.
+        record_retries(
+            ctx,
+            Retried {
+                retries: retries.load(Ordering::Relaxed),
+                slept_ns: slept.load(Ordering::Relaxed),
+            },
+        );
         self.loaded = true;
         run.ext().push_size(run.config().round(), total);
         Ok(total)
@@ -1063,7 +1160,15 @@ impl Write {
 #[derive(Clone)]
 struct BatchWrite {
     what: Write,
-    batch: Option<Batch>,
+    /// The statements of each transaction of the run, built in `setup`
+    /// (rmp #286), dropped in `tear_down`: both outside the measured
+    /// window.
+    prepared: Option<Vec<Vec<(String, Parameters)>>>,
+    /// A second copy of each statement's parameters, made in `setup`
+    /// (rmp #293): the first attempt of each transaction moves it into
+    /// lpg, so no parameter is cloned inside the window; a retry after a
+    /// concurrency abort clones from `prepared` (rare, and counted).
+    first: Option<Vec<Vec<Parameters>>>,
     labels: Option<BTreeMap<String, Option<String>>>,
     tx_size: usize,
 }
@@ -1123,6 +1228,48 @@ fn match_statements(
         .collect())
 }
 
+/// Transactions' statements the write tasks built: in all, and while the
+/// building thread counted as measured code (inside a task's logic). The
+/// second must stay 0 (rmp #286): [`statement_builds`].
+static BUILDS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Statements' parameters of the write tasks (rmp #293): copied in
+/// `setup`, moved from that copy into lpg, cloned for a retry, and cloned
+/// while the thread counted as measured code: [`parameter_uses`].
+static PARAMS: [AtomicU64; 4] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+/// How many statements' parameters the write tasks copied in `setup`,
+/// moved from that copy into lpg, cloned (retries after a concurrency
+/// abort only), and cloned inside measured code, since the process
+/// started (rmp #293: a retry's clone is in the window, and only a
+/// retry's).
+#[must_use]
+pub fn parameter_uses() -> (u64, u64, u64, u64) {
+    (
+        PARAMS[0].load(Ordering::Relaxed),
+        PARAMS[1].load(Ordering::Relaxed),
+        PARAMS[2].load(Ordering::Relaxed),
+        PARAMS[3].load(Ordering::Relaxed),
+    )
+}
+
+/// How many transactions' statements the write tasks (`AddNodes`,
+/// `AddEdges`, `UpdateProps`, `SetLabel`, `RemoveLabel`, `Delete`) built
+/// since the process started, and how many of them inside measured code
+/// (rmp #286: always 0, since `setup` builds them).
+#[must_use]
+pub fn statement_builds() -> (u64, u64) {
+    (
+        BUILDS[0].load(Ordering::Relaxed),
+        BUILDS[1].load(Ordering::Relaxed),
+    )
+}
+
 impl BatchWrite {
     /// The statements of one transaction's share of the batch.
     fn statements(
@@ -1131,6 +1278,11 @@ impl BatchWrite {
         edges: &[EdgeRec],
         base: u64,
     ) -> Result<Vec<(String, Parameters)>, TaskError> {
+        // Relaxed: independent event counts, read after the run.
+        BUILDS[0].fetch_add(1, Ordering::Relaxed);
+        if crate::probes::alloc::measuring() {
+            BUILDS[1].fetch_add(1, Ordering::Relaxed);
+        }
         let labels = self
             .labels
             .as_ref()
@@ -1176,6 +1328,11 @@ impl BatchWrite {
 }
 
 impl PerfTask for BatchWrite {
+    /// Draws the run's batch and builds every transaction's statements
+    /// and parameters (rmp #286): framework work, outside the measured
+    /// window, as Lucene's `AddDocTask` makes its document in `setup`
+    /// and times only `IndexWriter.addDocument` (lucene/benchmark
+    /// `byTask/tasks/AddDocTask.java`, Apache-2.0).
     fn setup(&mut self, ctx: &mut TaskCtx<'_>) -> Result<(), TaskError> {
         if self.labels.is_none() {
             self.labels = Some(space_labels(ctx.run)?);
@@ -1196,15 +1353,6 @@ impl PerfTask for BatchWrite {
             },
             None => maker.next_batch()?,
         };
-        self.batch = Some(b);
-        Ok(())
-    }
-
-    fn do_logic(&mut self, ctx: &mut TaskCtx<'_>) -> Result<u64, TaskError> {
-        let b = self
-            .batch
-            .take()
-            .ok_or_else(|| fatal("setup did not run"))?;
         // The values of `UpdateProps`: the static seed, the property and
         // the round (module documentation).
         let base = match &self.what {
@@ -1214,33 +1362,73 @@ impl PerfTask for BatchWrite {
             ),
             _ => 0,
         };
+        let step = self.tx_size.max(1);
+        let mut prepared =
+            Vec::with_capacity(b.nodes.len().div_ceil(step) + b.edges.len().div_ceil(step));
+        for chunk in b.nodes.chunks(step) {
+            prepared.push(self.statements(chunk, &[], base)?);
+        }
+        for chunk in b.edges.chunks(step) {
+            prepared.push(self.statements(&[], chunk, base)?);
+        }
+        // rmp #293: the copy the first attempts move into lpg.
+        let copies: usize = prepared.iter().map(Vec::len).sum();
+        // Relaxed: independent event counts, read after the run.
+        PARAMS[0].fetch_add(copies as u64, Ordering::Relaxed);
+        self.first = Some(
+            prepared
+                .iter()
+                .map(|stmts| stmts.iter().map(|(_, p)| p.clone()).collect())
+                .collect(),
+        );
+        self.prepared = Some(prepared);
+        Ok(())
+    }
+
+    fn do_logic(&mut self, ctx: &mut TaskCtx<'_>) -> Result<u64, TaskError> {
+        let prepared = self
+            .prepared
+            .as_ref()
+            .ok_or_else(|| fatal("setup did not run"))?;
+        let first = self
+            .first
+            .take()
+            .ok_or_else(|| fatal("setup did not run"))?;
         let l = lease(ctx.run)?;
         let mut rng = ctx.run.stream(&format!("write/{}", ctx.thread));
         let mut total = lpg::Counters::default();
-        let mut retries = 0u64;
-        let step = self.tx_size.max(1);
+        let mut retries = Retried::default();
         let r: Result<(), TaskError> = (|| {
-            for chunk in b.nodes.chunks(step) {
-                let stmts = self.statements(chunk, &[], base)?;
-                let (c, n) = retrying(&mut rng, || in_transaction(ctx.run, l.session(), &stmts))
-                    .map_err(|e| lpg_err("write", &e))?;
+            for (stmts, own) in prepared.iter().zip(first) {
+                let mut own = Some(own);
+                let attempt = || {
+                    let n = stmts.len() as u64;
+                    // Relaxed: independent event counts, read after the run.
+                    match own.take() {
+                        Some(p) => {
+                            PARAMS[1].fetch_add(n, Ordering::Relaxed);
+                            in_transaction(ctx.run, l.session(), stmts, p.into_iter())
+                        }
+                        None => {
+                            PARAMS[2].fetch_add(n, Ordering::Relaxed);
+                            if crate::probes::alloc::measuring() {
+                                PARAMS[3].fetch_add(n, Ordering::Relaxed);
+                            }
+                            let p = stmts.iter().map(|(_, p)| p.clone());
+                            in_transaction(ctx.run, l.session(), stmts, p)
+                        }
+                    }
+                };
+                let (c, n) = retrying(&mut rng, attempt).map_err(|e| lpg_err("write", &e))?;
                 add_counters(&mut total, &c);
-                retries += n;
-            }
-            for chunk in b.edges.chunks(step) {
-                let stmts = self.statements(&[], chunk, base)?;
-                let (c, n) = retrying(&mut rng, || in_transaction(ctx.run, l.session(), &stmts))
-                    .map_err(|e| lpg_err("write", &e))?;
-                add_counters(&mut total, &c);
-                retries += n;
+                retries.add(n);
             }
             Ok(())
         })();
         l.release(ctx.run);
         ctx.run.ext().bump_data();
         r?;
-        #[allow(clippy::cast_precision_loss)]
-        crate::ext::record(ctx, "retries", retries as f64);
+        record_retries(ctx, retries);
         Ok(match &self.what {
             Write::AddNodes => total.nodes_created,
             Write::AddEdges => total.edges_created,
@@ -1251,10 +1439,18 @@ impl PerfTask for BatchWrite {
         })
     }
 
+    /// Drops the run's statements outside the measured window (rmp #286).
+    fn tear_down(&mut self, _ctx: &mut TaskCtx<'_>) -> Result<(), TaskError> {
+        self.prepared = None;
+        self.first = None;
+        Ok(())
+    }
+
     fn clone_task(&self) -> Box<dyn PerfTask> {
         Box::new(BatchWrite {
             what: self.what.clone(),
-            batch: None,
+            prepared: None,
+            first: None,
             labels: None,
             tx_size: 0,
         })
@@ -1440,27 +1636,58 @@ impl PerfTask for StatementWrite {
     }
 }
 
-#[derive(Clone)]
 struct DigestTask {
     line: usize,
+    /// The location of the next run's export, registered in `setup`
+    /// (rmp #297) and released in `tear_down`.
+    export: Option<DiscardingExport>,
 }
 
 impl PerfTask for DigestTask {
+    /// Registers the discarding location of the export (rmp #297):
+    /// framework work, outside the window.
+    fn setup(&mut self, ctx: &mut TaskCtx<'_>) -> Result<(), TaskError> {
+        self.export = None;
+        self.export = Some(DiscardingExport::register(ctx.run)?);
+        Ok(())
+    }
+
+    /// lpg's export of the graph alone (rmp #287): into a location that
+    /// discards its bytes, so the window holds neither file I/O nor the
+    /// digest's parsing and hashing, nor the location's registration
+    /// (rmp #297).
     fn do_logic(&mut self, ctx: &mut TaskCtx<'_>) -> Result<u64, TaskError> {
+        let bytes = self
+            .export
+            .as_ref()
+            .ok_or_else(|| fatal("GraphDigest: no export location (setup did not run)"))?
+            .export(ctx.run)?;
+        #[allow(clippy::cast_precision_loss)]
+        crate::ext::record(ctx, "export_bytes", bytes as f64);
+        Ok(1)
+    }
+
+    /// The digest, from a second export after the window: framework work,
+    /// counted in the enclosing sequence's `fwk[ms]` (rmp #272, #287).
+    /// Nothing writes between the two exports on this thread; a
+    /// concurrent writer would change the digest of either export.
+    fn tear_down(&mut self, ctx: &mut TaskCtx<'_>) -> Result<(), TaskError> {
+        // The measured export's location is released first.
+        self.export = None;
         let d = graph_digest(ctx.run)?;
-        let text = d.text();
-        crate::ext::record_text(ctx, "digest", &text);
         let key = format!(
             "graph digest at line {} round {}",
             self.line,
             ctx.run.config().round()
         );
-        ctx.check(&key, &text)?;
-        Ok(1)
+        ctx.check(&key, &d.text())
     }
 
     fn clone_task(&self) -> Box<dyn PerfTask> {
-        Box::new(self.clone())
+        Box::new(DigestTask {
+            line: self.line,
+            export: None,
+        })
     }
 }
 
@@ -1522,7 +1749,8 @@ pub fn register(r: &mut Registry) {
     let write = |what: Write| -> Box<dyn PerfTask> {
         Box::new(BatchWrite {
             what,
-            batch: None,
+            prepared: None,
+            first: None,
             labels: None,
             tx_size: 0,
         })
@@ -1582,6 +1810,9 @@ pub fn register(r: &mut Registry) {
     });
     r.register("GraphDigest", |s: &TaskSpec| {
         no_params(s)?;
-        Ok(Box::new(DigestTask { line: s.line }) as Box<dyn PerfTask>)
+        Ok(Box::new(DigestTask {
+            line: s.line,
+            export: None,
+        }) as Box<dyn PerfTask>)
     });
 }

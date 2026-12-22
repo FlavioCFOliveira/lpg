@@ -21,10 +21,17 @@
 //!   ([`crate::competition::significance`]).
 //!
 //! A chart holds only records with equal CPU model, governors, file-system
-//! type and cargo profile (TS-30), and of one statistic: a `run` record's
+//! type, cargo profile and allowed CPU set (TS-30; the CPU set since rmp
+//! #324, so that a record without it is another environment), and of one
+//! statistic: a `run` record's
 //! figures are mean ± sd over the runs of one process, a `compare`
 //! record's over the per-process medians, and the two are never mixed.
-//! The other records are listed apart. Each record also holds the run's
+//! The other records are listed apart. Each record holds the SHA-256 of
+//! the binary that measured it (rmp #324): two builds of one commit can
+//! differ by their code layout alone (rmp #321 FINDING 2843: +14 % on
+//! lpg's `CreateDatabase` from the link address of one static), so a
+//! comparison of two records of one commit from different binaries, or
+//! with a binary not recorded, is marked, never silently mixed. Each record also holds the run's
 //! #192 cache diagnosis and #193 attribution ([`diagnosis`]), and their
 //! per-task figures as diagnosis metrics ([`Metric::DIAGNOSIS`]) that
 //! `history --metric` trends.
@@ -178,7 +185,8 @@ pub fn alg_hash(text: &str) -> String {
 }
 
 /// The chart key of an environment record: CPU model, governors,
-/// file-system type of the work directory and cargo profile.
+/// file-system type of the work directory, cargo profile and the CPUs the
+/// process may run on (rmp #324).
 #[must_use]
 pub fn env_key(environment: &Value) -> Value {
     json!({
@@ -187,7 +195,103 @@ pub fn env_key(environment: &Value) -> Value {
         "fs_type": environment["work_dir_fs"].get("type").cloned()
             .unwrap_or_else(|| environment["work_dir_fs"].clone()),
         "cargo_profile": environment["cargo_profile"],
+        "cpus_allowed": environment["cpus_allowed"].get("list").cloned()
+            .unwrap_or_else(|| environment["cpus_allowed"].clone()),
     })
+}
+
+/// The directory under the results root that keeps the SHA-256 of each
+/// binary that ran ([`binary_sha256`]).
+pub const BINARY_SUMS_DIR: &str = "binary-sha256";
+
+/// The SHA-256 of the running binary (rmp #324), by `sha256sum`, kept
+/// under `root/`[`BINARY_SUMS_DIR`] by the binary's device, inode, size,
+/// modification and change times, so that a binary is hashed once (a
+/// `lab` binary is about 260 MB: 0.16 s a hash, measured), and a rebuilt
+/// or replaced binary, whose times change, is hashed again.
+///
+/// # Errors
+///
+/// The binary's path or metadata is unreadable, or `sha256sum` fails.
+pub fn binary_sha256(root: &Path) -> Result<String, String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let exe = std::env::current_exe().map_err(|e| format!("the current executable: {e}"))?;
+    let m = std::fs::metadata(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+    let key = format!(
+        "{:x}-{:x}-{}-{}.{:09}-{}.{:09}",
+        m.dev(),
+        m.ino(),
+        m.size(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec()
+    );
+    let dir = root.join(BINARY_SUMS_DIR);
+    let kept = dir.join(&key);
+    if let Ok(t) = std::fs::read_to_string(&kept)
+        && let Some(sum) = t.split_whitespace().next().filter(|x| x.len() == 64)
+    {
+        return Ok(sum.to_owned());
+    }
+    let out = std::process::Command::new("sha256sum")
+        .arg(&exe)
+        .output()
+        .map_err(|e| format!("sha256sum: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "sha256sum {} failed ({})",
+            exe.display(),
+            out.status
+        ));
+    }
+    let sum = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .filter(|x| x.len() == 64)
+        .ok_or("sha256sum printed no sum")?
+        .to_owned();
+    // Kept with a rename, so that a concurrent run reads a whole sum or
+    // none; a failure to keep it only costs the next run a hash.
+    let tmp = dir.join(format!("{key}.{}.tmp", std::process::id()));
+    if std::fs::create_dir_all(&dir).is_ok()
+        && std::fs::write(&tmp, format!("{sum}  {}\n", exe.display())).is_ok()
+    {
+        let _ = std::fs::rename(&tmp, &kept);
+    }
+    Ok(sum)
+}
+
+/// Why a comparison of two records needs a note on their builds (rmp
+/// #324): records of one commit from two different binaries, or with a
+/// binary not recorded; `None` for different commits (the code changed)
+/// or one binary.
+#[must_use]
+pub fn cross_build(prev: &Record, latest: &Record) -> Option<String> {
+    if prev.commit != latest.commit {
+        return None;
+    }
+    let short = |s: &str| s.get(..12).unwrap_or(s).to_owned();
+    match (&prev.binary_sha256, &latest.binary_sha256) {
+        (Some(a), Some(b)) if a == b => None,
+        (Some(a), Some(b)) => Some(format!(
+            "cross-build: commit {} from two binaries (SHA-256 {} and {}): their code layout \
+             differs, so a change may be a layout effect, not a change of lpg",
+            prev.short_commit(),
+            short(a),
+            short(b)
+        )),
+        _ => Some(format!(
+            "build unknown: commit {} with the binary's SHA-256 not recorded in {}: the two \
+             records may come from different builds, whose code layout can differ",
+            prev.short_commit(),
+            match (&prev.binary_sha256, &latest.binary_sha256) {
+                (None, None) => "either record",
+                (None, _) => "the earlier record",
+                _ => "the later record",
+            }
+        )),
+    }
 }
 
 fn moments_json(m: &Measure<Moments>) -> Value {
@@ -252,18 +356,115 @@ pub fn run_tasks(p: &ProcessResults) -> Value {
 /// the file name when the path has no `algs` directory (a scratch file).
 #[must_use]
 pub fn alg_name(alg_path: &str) -> String {
-    let parts: Vec<&str> = Path::new(alg_path)
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(n) => n.to_str(),
-            _ => None,
-        })
-        .collect();
+    let parts = normal_parts(alg_path);
     match parts.iter().rposition(|p| *p == "algs") {
         Some(i) if i + 1 < parts.len() => parts[i + 1..].join("/"),
         _ => Path::new(alg_path)
             .file_name()
             .map_or_else(|| alg_path.to_owned(), |n| n.to_string_lossy().into_owned()),
+    }
+}
+
+/// The named components of `path`, without `/`, `.` and `..`.
+fn normal_parts(path: &str) -> Vec<&str> {
+    Path::new(path)
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(n) => n.to_str(),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The name a history line stands for: its `alg`, except for a record
+/// written before `alg_name` kept the path below `algs/` (rmp #129),
+/// whose `alg` is the bare file name of its `alg_path` (`commit.alg` for
+/// `algs/engine/commit.alg`): that one is named [`alg_name`] of its
+/// `alg_path`, as a new record of the same file is (rmp #281). Every
+/// record this version writes has `alg` equal to that name.
+fn record_name(alg: &str, alg_path: &str) -> String {
+    if !alg.contains('/') && normal_parts(alg_path).last() == Some(&alg) {
+        alg_name(alg_path)
+    } else {
+        alg.to_owned()
+    }
+}
+
+/// The algorithm `lpg-bench history <alg>` names, normalised the way
+/// `run` names its record ([`alg_name`]; rmp #281):
+///
+/// * a path through an `algs` directory, or an absolute path, names
+///   exactly [`alg_name`] of it (`algs/engine/commit.alg` and
+///   `/x/tools/lpg-bench/algs/engine/commit.alg` name
+///   `engine/commit.alg`; `/tmp/s/x.alg` names `x.alg`);
+/// * another relative path is read as a path below `algs/`
+///   (`engine/commit.alg`) or as a scratch file, whose record keeps its
+///   file name: it names the record name equal to it, else the one name
+///   that ends with `/` and it or equals its file name. A bare file name
+///   (`commit.alg`) that matches records of several directories names
+///   none: [`AlgQuery::resolve`] refuses it with the candidates.
+#[derive(Debug, Clone)]
+pub struct AlgQuery {
+    arg: String,
+    key: String,
+    exact: bool,
+}
+
+impl AlgQuery {
+    /// The query of the command-line argument `arg`.
+    #[must_use]
+    pub fn new(arg: &str) -> AlgQuery {
+        let parts = normal_parts(arg);
+        let exact = Path::new(arg).is_absolute() || parts.contains(&"algs");
+        let key = if exact {
+            alg_name(arg)
+        } else {
+            parts.join("/")
+        };
+        AlgQuery {
+            arg: arg.to_owned(),
+            key,
+            exact,
+        }
+    }
+
+    /// Whether a record named `name` may be of the algorithm: every record
+    /// [`AlgQuery::resolve`] can select passes.
+    #[must_use]
+    pub fn may_be(&self, name: &str) -> bool {
+        if self.exact || name == self.key {
+            return name == self.key;
+        }
+        let file = self.key.rsplit('/').next().unwrap_or(&self.key);
+        name.strip_suffix(self.key.as_str())
+            .is_some_and(|head| head.ends_with('/'))
+            || (file != self.key && name == file)
+    }
+
+    /// The record name of the algorithm among `names`, the names of the
+    /// records that [`AlgQuery::may_be`] passed: the query's own name when
+    /// no record matches.
+    ///
+    /// # Errors
+    ///
+    /// A bare or partial path that matches several record names; the
+    /// error lists them.
+    pub fn resolve<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Result<String, String> {
+        let names: BTreeSet<&str> = names.into_iter().filter(|n| self.may_be(n)).collect();
+        if self.exact || (self.key.contains('/') && names.contains(self.key.as_str())) {
+            return Ok(self.key.clone());
+        }
+        match names.len() {
+            0 => Ok(self.key.clone()),
+            1 => Ok(names.first().map(|n| (*n).to_owned()).unwrap_or_default()),
+            _ => Err(format!(
+                "{:?} matches the history records of {} algorithms: {}; name one by its path below algs/ (for example algs/{})",
+                self.arg,
+                names.len(),
+                names.iter().copied().collect::<Vec<_>>().join(", "),
+                names.first().copied().unwrap_or_default()
+            )),
+        }
     }
 }
 
@@ -295,6 +496,7 @@ fn base_record(
         "fingerprint": environment,
         "env_key": env_key(environment),
         "warnings": environment["warnings"],
+        "binary_sha256": Value::Null,
     })
 }
 
@@ -304,7 +506,7 @@ fn base_record(
 ///
 /// A results file without a `run` line, or a malformed line.
 pub fn run_record(lines: &[Value]) -> Result<Value, String> {
-    run_record_of(&ProcessResults::from_lines(lines)?, lines)
+    Ok(run_record_of(&ProcessResults::from_lines(lines)?))
 }
 
 /// [`run_record`] of the results file at `path`, read one line at a time
@@ -316,13 +518,17 @@ pub fn run_record(lines: &[Value]) -> Result<Value, String> {
 ///
 /// As [`run_record`], and an unreadable file.
 pub fn run_record_from_file(path: &std::path::Path) -> Result<Value, String> {
-    let (p, rest) = ProcessResults::from_file(path)?;
-    run_record_of(&p, &rest)
+    let (p, _) = ProcessResults::from_file(path)?;
+    Ok(run_record_of(&p))
 }
 
-/// The run record of `p`; `lines` holds at least the `end` line and the
-/// diagnosis lines of the file.
-fn run_record_of(p: &ProcessResults, lines: &[Value]) -> Result<Value, String> {
+/// The run record of the results `p` of one process: of its `run`
+/// header, its `end` line and its diagnosis. `run` builds it from the
+/// results it collected while writing its results file
+/// ([`crate::results::write_collecting`], rmp #264), without reading the
+/// file again.
+#[must_use]
+pub fn run_record_of(p: &ProcessResults) -> Value {
     let h = &p.header;
     let mut r = base_record(
         "run",
@@ -334,12 +540,17 @@ fn run_record_of(p: &ProcessResults, lines: &[Value]) -> Result<Value, String> {
         h["seed"].as_str().unwrap_or_default(),
         &h["environment"],
     );
-    let end = lines.iter().find(|l| l["type"] == "end");
+    // rmp #307: the profiler or tracer the run's figures were taken under;
+    // such a record is kept out of trends and comparisons.
+    if let Some(prof) = h["profiled"].as_str() {
+        r["profiled"] = json!(prof);
+    }
+    let end = (!p.end.is_null()).then_some(&p.end);
     match end.and_then(|e| e["outcome"].as_str()) {
         Some("completed") => {
             r["outcome"] = json!("completed");
             let mut tasks = run_tasks(p);
-            let diag = diagnosis(lines);
+            let diag = p.diagnosis.clone();
             merge_diagnosis(&mut tasks, &diag);
             r["tasks"] = tasks;
             r["diagnosis"] = diag;
@@ -354,7 +565,7 @@ fn run_record_of(p: &ProcessResults, lines: &[Value]) -> Result<Value, String> {
             r["tasks"] = json!({});
         }
     }
-    Ok(r)
+    r
 }
 
 /// The two records of a completed comparison, one per competitor: per
@@ -362,7 +573,7 @@ fn run_record_of(p: &ProcessResults, lines: &[Value]) -> Result<Value, String> {
 #[must_use]
 pub fn compare_records(o: &Outcome) -> Vec<Value> {
     let r = &o.report;
-    let rows = competition::rows(&r.competitors[0].summaries, &r.competitors[1].summaries);
+    let rows = competition::rows(&r.competitors[0], &r.competitors[1]);
     let mut out = Vec::new();
     for (i, c) in r.competitors.iter().enumerate() {
         let (props, env) = &o.sides[i];
@@ -399,6 +610,8 @@ pub fn compare_records(o: &Outcome) -> Vec<Value> {
         }
         rec["side"] = json!(c.name);
         rec["build"] = c.build.clone();
+        // rmp #324: the binary each side's processes ran.
+        rec["binary_sha256"] = c.build["binary_sha256"].clone();
         rec["outcome"] = json!("completed");
         // The diagnosis of a competitor is that of its last process
         // iteration: one process's figures, not an aggregate.
@@ -476,7 +689,9 @@ pub struct Record {
     pub date: String,
     /// The `lpg` commit (`-dirty` when the tree differed).
     pub commit: String,
-    /// The `.alg` file name.
+    /// The `.alg` name ([`alg_name`]): the stored `alg`, or for a record
+    /// written before the path naming, the path below `algs/` of its
+    /// `alg_path`.
     pub alg: String,
     /// The `.alg` text identity.
     pub alg_hash: String,
@@ -492,6 +707,14 @@ pub struct Record {
     pub tasks: BTreeMap<String, BTreeMap<String, Measure<Moments>>>,
     /// Failed runs per task.
     pub failed: BTreeMap<String, u64>,
+    /// The profiler or tracer a `run` record's figures were taken under
+    /// (`Cpu`: perf, `Heap`: heaptrack, `Io`: strace; rmp #307), whose
+    /// overhead is in every figure: such a record is never compared with
+    /// another.
+    pub profiled: Option<String>,
+    /// The SHA-256 of the binary that measured the record (rmp #324),
+    /// `None` when not recorded.
+    pub binary_sha256: Option<String>,
 }
 
 impl Record {
@@ -532,7 +755,7 @@ impl Record {
             commit: v["commit"]
                 .as_str()
                 .map_or_else(|| v["commit"].to_string(), str::to_owned),
-            alg: s("alg"),
+            alg: record_name(&s("alg"), &s("alg_path")),
             alg_hash: s("alg_hash"),
             properties: v["properties"]
                 .as_object()
@@ -566,6 +789,8 @@ impl Record {
             },
             tasks,
             failed,
+            profiled: v["profiled"].as_str().map(str::to_owned),
+            binary_sha256: v["binary_sha256"].as_str().map(str::to_owned),
         })
     }
 
@@ -593,12 +818,34 @@ impl Record {
     }
 
     fn label(&self) -> String {
-        match &self.side {
-            Some(s) => format!("{} ({} {s})", self.short_commit(), self.kind),
-            None => format!("{} ({})", self.short_commit(), self.kind),
+        match (&self.side, &self.profiled) {
+            (Some(s), _) => format!("{} ({} {s})", self.short_commit(), self.kind),
+            (None, Some(p)) => format!(
+                "{} ({}, profiled: {})",
+                self.short_commit(),
+                self.kind,
+                profiler_text(p)
+            ),
+            (None, None) => format!("{} ({})", self.short_commit(), self.kind),
         }
     }
 }
+
+/// The tool a `profiled` value names (rmp #307).
+fn profiler_text(p: &str) -> String {
+    match p {
+        "Cpu" => "perf record, --profile cpu".to_owned(),
+        "Heap" => "heaptrack, --profile heap".to_owned(),
+        "Io" => "strace, --trace io".to_owned(),
+        o => o.to_owned(),
+    }
+}
+
+/// The note printed with the profiled records of a trend or check (rmp
+/// #307).
+pub const PROFILED_NOTE: &str = "figures taken under a profiler or tracer hold its overhead \
+     (heaptrack intercepts every allocation, strace stops every traced system call, perf \
+     samples): never compared with any other record (rmp #307)";
 
 /// Reads `root/history.jsonl`; a missing file is an empty history.
 ///
@@ -606,17 +853,252 @@ impl Record {
 ///
 /// A line that is not JSON or not a history record.
 pub fn load(root: &Path) -> Result<Vec<Record>, String> {
-    let path = root.join(FILE);
-    if !path.exists() {
+    load_where(root, |_| true)
+}
+
+/// The fields of a history line that decide whether a command keeps it
+/// ([`load_where`]), read without building the rest of the line.
+#[derive(Debug, Clone, Default)]
+pub struct Head {
+    /// `type`.
+    kind: Value,
+    /// `alg`.
+    alg: Value,
+    /// `alg_path`.
+    alg_path: Value,
+    /// [`record_name`] of `alg` and `alg_path`.
+    name: String,
+    /// `outcome`.
+    outcome: Value,
+    /// `alg_hash`.
+    alg_hash: Value,
+    /// `stat`.
+    stat: Value,
+    /// `env_key`.
+    env_key: Value,
+    /// `properties`.
+    properties: Value,
+    /// `profiled` (rmp #307).
+    profiled: Value,
+}
+
+impl Head {
+    /// [`Record::group`] of the record.
+    #[must_use]
+    pub fn group(&self) -> (String, String) {
+        let scale = self
+            .properties
+            .as_object()
+            .and_then(|m| m.get(crate::feeds::scale::PROPERTY))
+            .map(|b| b.as_str().map_or_else(|| b.to_string(), str::to_owned));
+        (
+            self.stat.as_str().unwrap_or_default().to_owned(),
+            format!(
+                "{} graph.scale={}",
+                self.env_key,
+                scale.as_deref().unwrap_or("unrecorded")
+            ),
+        )
+    }
+
+    /// [`Record::alg_hash`] of the record.
+    #[must_use]
+    pub fn alg_hash(&self) -> &str {
+        self.alg_hash.as_str().unwrap_or_default()
+    }
+
+    /// The record's `.alg` name ([`Record::alg`]).
+    #[must_use]
+    pub fn alg(&self) -> &str {
+        &self.name
+    }
+
+    /// Whether the record is of a completed run or comparison
+    /// ([`Record::outcome`]).
+    #[must_use]
+    pub fn completed(&self) -> bool {
+        self.outcome == "completed"
+    }
+
+    /// Whether the record's figures were taken under a profiler or
+    /// tracer ([`Record::profiled`], rmp #307).
+    #[must_use]
+    pub fn profiled(&self) -> bool {
+        self.profiled.is_string()
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Head {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Head, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Head;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> Result<Head, A::Error> {
+                let mut h = Head::default();
+                // The last of duplicate keys wins, as in `serde_json::Value`.
+                while let Some(k) = m.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match k.as_ref() {
+                        "type" => h.kind = m.next_value()?,
+                        "alg" => h.alg = m.next_value()?,
+                        "alg_path" => h.alg_path = m.next_value()?,
+                        "outcome" => h.outcome = m.next_value()?,
+                        "alg_hash" => h.alg_hash = m.next_value()?,
+                        "stat" => h.stat = m.next_value()?,
+                        "env_key" => h.env_key = m.next_value()?,
+                        "properties" => h.properties = m.next_value()?,
+                        "profiled" => h.profiled = m.next_value()?,
+                        _ => {
+                            m.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                h.name = record_name(
+                    h.alg.as_str().unwrap_or_default(),
+                    h.alg_path.as_str().unwrap_or_default(),
+                );
+                Ok(h)
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// Reads the records of `root/history.jsonl` that `keep` selects by their
+/// [`Head`], one line at a time (rmp #267: reading the whole file, every
+/// line as a `serde_json::Value`, took 712 MB of RSS for a 66.5 MB history
+/// of 409 records, rmp #258 FINDING F9). Every line is still checked as
+/// [`load`] checks it, with the same errors; only a kept line is read
+/// whole. A missing file is an empty history.
+///
+/// # Errors
+///
+/// A line that is not JSON or not a history record.
+pub fn load_where(root: &Path, mut keep: impl FnMut(&Head) -> bool) -> Result<Vec<Record>, String> {
+    let mut out = Vec::new();
+    scan(root, |h, line| {
+        if keep(h) {
+            out.push(Record::from_json(&line()?)?);
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// The records of the algorithm `history <alg>` names ([`AlgQuery`]),
+/// in file order, with its record name; read in one pass, holding only
+/// the records [`AlgQuery::may_be`] passes (rmp #281).
+///
+/// # Errors
+///
+/// As [`load`], and as [`AlgQuery::resolve`].
+pub fn load_alg(root: &Path, arg: &str) -> Result<(String, Vec<Record>), String> {
+    let q = AlgQuery::new(arg);
+    let mut recs = load_where(root, |h| q.may_be(h.alg()))?;
+    let name = q.resolve(recs.iter().map(|r| r.alg.as_str()))?;
+    recs.retain(|r| r.alg == name);
+    Ok((name, recs))
+}
+
+/// The records `history --check` reads ([`check`]): the latest completed
+/// record (of the algorithm `alg` names, [`AlgQuery`], when given) and the
+/// previous completed one of the same `.alg` name and text, statistic and
+/// environment, in file order; found from the [`Head`]s of a first pass,
+/// then read whole in a second, so that two records at most are held (rmp
+/// #267). [`check`] of them is [`check`] of the whole history.
+///
+/// # Errors
+///
+/// As [`load`], and as [`AlgQuery::resolve`].
+pub fn load_for_check(root: &Path, alg: Option<&str>) -> Result<Vec<Record>, String> {
+    let q = alg.map(AlgQuery::new);
+    let mut done: Vec<(usize, Head)> = Vec::new();
+    let mut names = BTreeSet::new();
+    let mut i = 0usize;
+    scan(root, |h, _| {
+        if let Some(q) = &q
+            && q.may_be(h.alg())
+        {
+            names.insert(h.alg().to_owned());
+        }
+        if h.completed() && q.as_ref().is_none_or(|q| q.may_be(h.alg())) {
+            done.push((i, h.clone()));
+        }
+        i += 1;
+        Ok(())
+    })?;
+    if let Some(q) = &q {
+        let name = q.resolve(names.iter().map(String::as_str))?;
+        done.retain(|(_, h)| h.alg() == name);
+    }
+    // rmp #307: a profiled record is never compared; the newest completed
+    // record, when profiled, is read too, so that [`check`] names it.
+    let newest = done.last().filter(|(_, h)| h.profiled()).map(|(k, _)| *k);
+    done.retain(|(_, h)| !h.profiled());
+    let mut wanted: BTreeSet<usize> = newest.into_iter().collect();
+    if let Some((last, latest)) = done.last() {
+        let prev = done[..done.len() - 1].iter().rev().find(|(_, h)| {
+            h.alg() == latest.alg()
+                && h.alg_hash() == latest.alg_hash()
+                && h.group() == latest.group()
+        });
+        wanted.extend(prev.map(|p| p.0).into_iter().chain([*last]));
+    }
+    if wanted.is_empty() {
         return Ok(Vec::new());
     }
-    crate::results::read(&path)?
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            Record::from_json(v).map_err(|e| format!("{} line {}: {e}", path.display(), i + 1))
-        })
-        .collect()
+    let mut j = 0usize;
+    load_where(root, |_| {
+        j += 1;
+        wanted.contains(&(j - 1))
+    })
+}
+
+/// Calls `f` on each line of `root/history.jsonl` in order, with its
+/// [`Head`] and a reader of the whole line; checks every line as [`load`]
+/// does, with its errors naming the line. A missing file has no line.
+fn scan(
+    root: &Path,
+    mut f: impl FnMut(&Head, &dyn Fn() -> Result<Value, String>) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::io::BufRead as _;
+    let path = root.join(FILE);
+    if !path.exists() {
+        return Ok(());
+    }
+    let file = std::fs::File::open(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut reader = std::io::BufReader::with_capacity(1 << 16, file);
+    let mut l = String::new();
+    let mut i = 0usize;
+    loop {
+        l.clear();
+        if reader
+            .read_line(&mut l)
+            .map_err(|e| format!("read {}: {e}", path.display()))?
+            == 0
+        {
+            return Ok(());
+        }
+        i += 1;
+        let text = l.strip_suffix('\n').unwrap_or(&l);
+        let text = text.strip_suffix('\r').unwrap_or(text);
+        let at = |e: String| format!("{} line {i}: {e}", path.display());
+        let whole = || serde_json::from_str::<Value>(text).map_err(|e| e.to_string());
+        match serde_json::from_str::<Head>(text) {
+            Ok(h) if h.kind == "history" => f(&h, &whole).map_err(at)?,
+            Ok(_) => return Err(at("not a history record".to_owned())),
+            // Not an object: a JSON error, or not a history record, as
+            // `load` reported it.
+            Err(_) => {
+                let v = whole().map_err(at)?;
+                Record::from_json(&v).map_err(at)?;
+                // An object is read by `Head`; a non-object is not a record.
+                return Err(at("not a history record".to_owned()));
+            }
+        }
+    }
 }
 
 /// A known change (`known-changes.tsv`).
@@ -685,6 +1167,9 @@ pub struct Trend<'a> {
     pub apart: Vec<&'a Record>,
     /// Failed records of the alg.
     pub failed: Vec<&'a Record>,
+    /// Completed records of the alg whose figures were taken under a
+    /// profiler or tracer (rmp #307): listed, never charted or compared.
+    pub profiled: Vec<&'a Record>,
     /// The task keys charted.
     pub tasks: Vec<String>,
     /// The metric.
@@ -699,12 +1184,13 @@ pub fn trend<'a>(all: &'a [Record], alg: &str, task: Option<&str>, metric: Metri
     let main = of_alg
         .iter()
         .rev()
-        .find(|r| r.outcome.is_ok())
+        .find(|r| r.outcome.is_ok() && r.profiled.is_none())
         .map(|r| r.group());
     let mut t = Trend {
         records: Vec::new(),
         apart: Vec::new(),
         failed: Vec::new(),
+        profiled: Vec::new(),
         tasks: Vec::new(),
         metric,
     };
@@ -712,6 +1198,8 @@ pub fn trend<'a>(all: &'a [Record], alg: &str, task: Option<&str>, metric: Metri
     for r in of_alg {
         if r.outcome.is_err() {
             t.failed.push(r);
+        } else if r.profiled.is_some() {
+            t.profiled.push(r);
         } else if Some(r.group()) == main {
             tasks.extend(r.tasks.keys().filter(|k| task_selected(k, task)).cloned());
             t.records.push(r);
@@ -768,6 +1256,9 @@ fn task_lines(t: &Trend<'_>, task: &str, known: &[KnownChange]) -> Vec<String> {
                     if pr.alg_hash != r.alg_hash {
                         l.push_str("  [algorithm text changed]");
                     }
+                    if let Some(n) = cross_build(pr, r) {
+                        let _ = write!(l, "  [{n}]");
+                    }
                 }
                 prev = Some((r, m));
             }
@@ -788,12 +1279,27 @@ fn task_lines(t: &Trend<'_>, task: &str, known: &[KnownChange]) -> Vec<String> {
     out
 }
 
+/// The profiled records of a trend, listed apart (rmp #307).
+fn profiled_lines(s: &mut String, t: &Trend<'_>) {
+    if t.profiled.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        s,
+        "\nprofiled runs (not charted, not compared): {PROFILED_NOTE}"
+    );
+    for r in &t.profiled {
+        let _ = writeln!(s, "  {} {} ({})", r.date, r.label(), r.run_id);
+    }
+}
+
 /// The text trend of `history <alg>`.
 #[must_use]
 pub fn trend_text(t: &Trend<'_>, alg: &str, known: &[KnownChange]) -> String {
     let mut s = String::new();
     let Some(first) = t.records.first() else {
-        let _ = writeln!(s, "no completed history record of {alg}");
+        let _ = writeln!(s, "no completed unprofiled history record of {alg}");
+        profiled_lines(&mut s, t);
         for r in &t.failed {
             let _ = writeln!(
                 s,
@@ -829,6 +1335,7 @@ pub fn trend_text(t: &Trend<'_>, alg: &str, known: &[KnownChange]) -> String {
             let _ = writeln!(s, "  {} {}  {}; {}", r.date, r.label(), r.stat, env_text(r));
         }
     }
+    profiled_lines(&mut s, t);
     if !t.failed.is_empty() {
         let _ = writeln!(s, "\nfailed runs and comparisons (no figures):");
         for r in &t.failed {
@@ -1085,6 +1592,21 @@ pub fn html(t: &Trend<'_>, alg: &str, known: &[KnownChange]) -> String {
         }
         s.push_str("</ul>\n");
     }
+    if !t.profiled.is_empty() {
+        let _ = writeln!(
+            s,
+            "<h2>Profiled runs (not charted, not compared)</h2><p>{}</p><ul>",
+            esc(PROFILED_NOTE)
+        );
+        for r in &t.profiled {
+            let _ = writeln!(
+                s,
+                "<li>{}</li>",
+                esc(&format!("{} {} ({})", r.date, r.label(), r.run_id))
+            );
+        }
+        s.push_str("</ul>\n");
+    }
     if !t.failed.is_empty() {
         s.push_str("<h2>Failed runs and comparisons (no figures)</h2><ul>\n");
         for r in &t.failed {
@@ -1111,12 +1633,25 @@ pub fn html(t: &Trend<'_>, alg: &str, known: &[KnownChange]) -> String {
 #[must_use]
 pub fn check(all: &[Record], alg: Option<&str>) -> String {
     let mut s = String::new();
-    let done: Vec<&Record> = all
+    let mut done: Vec<&Record> = all
         .iter()
         .filter(|r| r.outcome.is_ok() && alg.is_none_or(|a| r.alg == a))
         .collect();
+    // rmp #307: the newest record, when profiled, is named and not checked.
+    if let Some(p) = done.last().filter(|r| r.profiled.is_some()) {
+        let _ = writeln!(
+            s,
+            "not checked: {} {} {} ({}): {PROFILED_NOTE}",
+            p.date,
+            p.label(),
+            p.alg,
+            p.run_id
+        );
+    }
+    done.retain(|r| r.profiled.is_none());
     let Some(latest) = done.last() else {
-        return "no completed history record to check\n".to_owned();
+        s.push_str("no completed unprofiled history record to check\n");
+        return s;
     };
     let prev = done[..done.len() - 1].iter().rev().find(|r| {
         r.alg == latest.alg && r.alg_hash == latest.alg_hash && r.group() == latest.group()
@@ -1165,6 +1700,9 @@ pub fn check(all: &[Record], alg: Option<&str>) -> String {
                 b.map_or("unset", String::as_str)
             );
         }
+    }
+    if let Some(n) = cross_build(prev, latest) {
+        let _ = writeln!(s, "CONDITION: {n} (rmp #324)");
     }
     for (label, r) in [("previous", prev), ("latest", latest)] {
         for w in &r.warnings {

@@ -22,7 +22,15 @@
 //! module and frames, `t` trace nodes, `a` allocation infos, `+` and `-`
 //! events; all numbers hexadecimal, strings and instruction pointers and
 //! traces from 1), decompressed by `zstd` or `gzip`. A site is the
-//! innermost frame outside the allocator.
+//! innermost frame outside the allocator. An `i` record names the
+//! innermost function first, then the functions it is inlined into, the
+//! last being the symbol of the instruction pointer
+//! (`heaptrack_interpret.cpp` `resolveAddress` @ `v1.5.0`, LGPL-2.1, read
+//! only). An allocation whose stack does not pass through Rust's global
+//! allocator (libc's own, such as `opendir`'s and a thread's start-up,
+//! and std's direct `System` allocations) is one the counting allocator
+//! cannot see: it is totalled apart per task, in no site and in no other
+//! total (rmp #328).
 //!
 //! **Off-CPU stacks** need `perf sched` or `perf trace` tracepoints, which
 //! need root unless `kernel.perf_event_paranoid` is -1 and tracefs is
@@ -278,6 +286,264 @@ pub fn attribute_cpu(samples: &Samples, w: &[Window]) -> BTreeMap<String, CpuTal
         .collect()
 }
 
+/// The CPU attribution of one profile: the samples read and the tallies
+/// per task name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CpuAttribution {
+    /// Samples read, inside a task's runs or not.
+    pub samples: u64,
+    /// Per task name.
+    pub tallies: BTreeMap<String, CpuTally>,
+}
+
+/// Samples, self and inclusive counts by function name index.
+type IdTally = (u64, BTreeMap<u32, u64>, BTreeMap<u32, u64>);
+
+/// [`read_perf_script`] and [`attribute_cpu`] in one pass over a stream of
+/// `perf script` lines (rmp #245): each sample is attributed when its last
+/// stack line is read, so the memory held grows with the distinct
+/// function names and the tallies, not with the sample count (a 10-minute
+/// profile's script reached 10.4 GB, #245). The counts are those of
+/// [`attribute_cpu`]: a sample belongs to every window `[start, end]`
+/// holding its time, once per window.
+#[derive(Debug, Clone, Default)]
+pub struct CpuStream {
+    windows: Vec<Window>,
+    /// `max_end[i]`: the largest end among `windows[..=i]`.
+    max_end: Vec<u64>,
+    names: Vec<String>,
+    ids: std::collections::HashMap<String, u32>,
+    /// Per task: samples, self and inclusive counts by name index.
+    by: BTreeMap<String, IdTally>,
+    samples: u64,
+    cur: Option<Sample>,
+    seen: Vec<u32>,
+}
+
+impl CpuStream {
+    /// A stream attributing samples to `w` (any order).
+    #[must_use]
+    pub fn new(w: &[Window]) -> CpuStream {
+        let mut windows = w.to_vec();
+        windows.sort_by_key(|x| x.start);
+        let mut max_end = Vec::with_capacity(windows.len());
+        let mut m = 0;
+        for x in &windows {
+            m = m.max(x.end);
+            max_end.push(m);
+        }
+        CpuStream {
+            windows,
+            max_end,
+            ..CpuStream::default()
+        }
+    }
+
+    fn intern(&mut self, name: String) -> u32 {
+        if let Some(&i) = self.ids.get(&name) {
+            return i;
+        }
+        let i = u32::try_from(self.names.len()).unwrap_or(u32::MAX);
+        self.names.push(name.clone());
+        self.ids.insert(name, i);
+        i
+    }
+
+    /// Attributes the sample read so far, if any.
+    fn close(&mut self) {
+        let Some(s) = self.cur.take() else { return };
+        self.samples += 1;
+        let t = s.time_ns;
+        let k = self.windows.partition_point(|x| x.start <= t);
+        self.seen.clear();
+        for f in &s.frames {
+            if !self.seen.contains(f) {
+                self.seen.push(*f);
+            }
+        }
+        for i in (0..k).rev() {
+            if self.max_end[i] < t {
+                break;
+            }
+            let win = &self.windows[i];
+            if win.end < t {
+                continue;
+            }
+            let e = self.by.entry(win.name.clone()).or_default();
+            e.0 += 1;
+            if let Some(leaf) = s.frames.first() {
+                *e.1.entry(*leaf).or_default() += 1;
+            }
+            for f in &self.seen {
+                *e.2.entry(*f).or_default() += 1;
+            }
+        }
+    }
+
+    /// Reads one line of `perf script -F +pid,+tid,+time` output, without
+    /// or with its line end (the format of [`parse_perf_script`]).
+    pub fn line(&mut self, line: &str) {
+        let line = line.trim_end_matches(['\n', '\r']);
+        if line.trim().is_empty() {
+            self.close();
+            return;
+        }
+        if line.starts_with(char::is_whitespace) {
+            if self.cur.is_some() {
+                let id = self.intern(frame_name(line));
+                if let Some(s) = &mut self.cur {
+                    s.frames.push(id);
+                }
+            }
+            return;
+        }
+        self.close();
+        if let Some(t) = line.split_whitespace().find_map(parse_time) {
+            self.cur = Some(Sample {
+                time_ns: t,
+                frames: Vec::new(),
+            });
+        }
+    }
+
+    /// The attribution, once every line is read.
+    #[must_use]
+    pub fn finish(mut self) -> CpuAttribution {
+        self.close();
+        let names = &self.names;
+        let name = |i: u32| names.get(i as usize).cloned().unwrap_or_default();
+        CpuAttribution {
+            samples: self.samples,
+            tallies: std::mem::take(&mut self.by)
+                .into_iter()
+                .map(|(task, (n, selfs, incl))| {
+                    (
+                        task,
+                        CpuTally {
+                            samples: n,
+                            self_counts: selfs.into_iter().map(|(i, c)| (name(i), c)).collect(),
+                            inclusive: incl.into_iter().map(|(i, c)| (name(i), c)).collect(),
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
+/// The task windows of `dir/results.jsonl`, read one line at a time.
+fn results_windows(dir: &Path) -> Result<Vec<Window>, String> {
+    let mut lines = Vec::new();
+    crate::results::for_each_line(&dir.join("results.jsonl"), |l| {
+        if l.get("type").and_then(Value::as_str) == Some("task_stat") {
+            lines.push(l);
+        }
+        Ok(())
+    })?;
+    Ok(windows(&lines))
+}
+
+/// The attribution of the last [`stream_cpu_profile`], by directory, for
+/// [`post_process`] in the same process: `perf script` runs once per
+/// profile.
+static LAST_CPU: std::sync::Mutex<Option<(PathBuf, CpuAttribution)>> = std::sync::Mutex::new(None);
+
+/// The CPU profile of `dir` in one pass (rmp #245): `perf script` over
+/// `dir/perf.data` ([`crate::profile::perf_script_command`]) is read as a
+/// stream, one line at a time; each line goes to `inferno-collapse-perf`,
+/// which writes `dir/folded.txt`, and to the per-task attribution
+/// ([`CpuStream`]) against the windows of `dir/results.jsonl`. No
+/// `perf.script` file is written. Returns the samples read.
+///
+/// # Errors
+///
+/// A missing results file, a tool that cannot start or fails, or an I/O
+/// error, naming the step.
+pub fn stream_cpu_profile(dir: &Path) -> Result<u64, String> {
+    use std::io::{BufRead as _, Write as _};
+    use std::process::{Command, Stdio};
+    let w = results_windows(dir)?;
+    let folded = dir.join("folded.txt");
+    let out =
+        std::fs::File::create(&folded).map_err(|e| format!("create {}: {e}", folded.display()))?;
+    let mut collapse = Command::new("inferno-collapse-perf")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(out))
+        .spawn()
+        .map_err(|e| format!("run inferno-collapse-perf: {e}"))?;
+    let mut perf = match crate::profile::perf_script_command(&dir.join("perf.data"))
+        .stdout(Stdio::piped())
+        .spawn()
+    {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = collapse.kill();
+            let _ = collapse.wait();
+            return Err(format!("run perf script: {e}"));
+        }
+    };
+    let mut stream = CpuStream::new(&w);
+    let pumped = (|| -> Result<(), String> {
+        let src = perf.stdout.take().ok_or("perf script: no output pipe")?;
+        let sink = collapse
+            .stdin
+            .take()
+            .ok_or("inferno-collapse-perf: no input pipe")?;
+        let mut r = std::io::BufReader::with_capacity(1 << 20, src);
+        let mut wr = std::io::BufWriter::with_capacity(1 << 20, sink);
+        let mut raw = Vec::new();
+        loop {
+            raw.clear();
+            if r.read_until(b'\n', &mut raw)
+                .map_err(|e| format!("read perf script output: {e}"))?
+                == 0
+            {
+                break;
+            }
+            wr.write_all(&raw)
+                .map_err(|e| format!("write to inferno-collapse-perf: {e}"))?;
+            stream.line(&String::from_utf8_lossy(&raw));
+        }
+        wr.flush()
+            .map_err(|e| format!("write to inferno-collapse-perf: {e}"))
+        // Dropping the writer closes the pipe: collapse writes its output.
+    })();
+    if pumped.is_err() {
+        let _ = perf.kill();
+    }
+    let perf_status = perf
+        .wait()
+        .map_err(|e| format!("wait for perf script: {e}"))?;
+    let collapse_status = collapse
+        .wait()
+        .map_err(|e| format!("wait for inferno-collapse-perf: {e}"))?;
+    pumped?;
+    if !perf_status.success() {
+        return Err(format!("perf script failed with {perf_status}"));
+    }
+    if !collapse_status.success() {
+        return Err(format!(
+            "inferno-collapse-perf failed with {collapse_status}"
+        ));
+    }
+    let a = stream.finish();
+    let n = a.samples;
+    if let Ok(mut g) = LAST_CPU.lock() {
+        *g = Some((dir.to_path_buf(), a));
+    }
+    Ok(n)
+}
+
+/// The attribution [`stream_cpu_profile`] left for `dir`, if any.
+fn take_cpu(dir: &Path) -> Option<CpuAttribution> {
+    let mut g = LAST_CPU.lock().ok()?;
+    if g.as_ref().is_some_and(|(d, _)| d == dir) {
+        g.take().map(|(_, a)| a)
+    } else {
+        None
+    }
+}
+
 /// Allocations of one task.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HeapTally {
@@ -287,6 +553,248 @@ pub struct HeapTally {
     pub bytes: u64,
     /// Per site: allocations and bytes.
     pub sites: BTreeMap<String, (u64, u64)>,
+    /// The framework's allocations in the task's windows, totalled apart
+    /// and in no site ([`framework_frame`]; rmp #309): allocations and
+    /// bytes.
+    pub framework: (u64, u64),
+    /// Allocations in the task's windows whose stack does not pass
+    /// through Rust's global allocator ([`global_allocator_frame`];
+    /// rmp #328): libc's own and std's direct `System` allocations, which
+    /// the counting allocator cannot see. Totalled apart, in no site and
+    /// in neither `allocations` nor `framework`: allocations and bytes.
+    pub outside: (u64, u64),
+}
+
+/// The framework's modules (rmp #309): the executor, the probes, the hooks
+/// and extras, the statistics, the record spool and the results file. They
+/// run in the framework's counting scope (`probes::alloc::framework`), so
+/// the counting allocator counts their allocations aside, as `fwkAlloc`.
+const FRAMEWORK_MODULES: [&str; 6] = [
+    "lpg_bench::exec",
+    "lpg_bench::probes",
+    "lpg_bench::ext",
+    "lpg_bench::stats",
+    "lpg_bench::spool",
+    "lpg_bench::results",
+];
+
+/// The framework's storage wrappers (rmp #328): lpg calls their
+/// `Storage` and `StorageFile` methods from its measured code, and they
+/// forward each call to the storage they wrap. Such a method's frame is
+/// passed over ([`Kind::Forward`]): what the wrapped storage (lpg's
+/// `FsStorage`) allocates below it is lpg's, and the wrapper's own
+/// allocations are made in an inherent method or a framework module,
+/// which the counting allocator counts as the framework's.
+const STORAGE_WRAPPERS: [&str; 4] = [
+    "lpg_bench::probes::storage::CountingStorage",
+    "lpg_bench::probes::storage::CountingFile",
+    "lpg_bench::digest::SinkStorage",
+    "lpg_bench::digest::SinkFile",
+];
+
+/// Functions outside the framework's modules that a task's logic calls and
+/// that allocate in the framework's counting scope (rmp #328): the
+/// construction of the storage wrappers. Their frames are the framework's.
+const FRAMEWORK_FUNCTIONS: [&str; 2] = [
+    "lpg_bench::run::PerfRunData::storage",
+    "lpg_bench::digest::SinkStorage::wrap",
+];
+
+/// What a frame says of the allocation below it (rmp #309, #322).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A leaf task's `do_logic`: the measured logic.
+    DoLogic,
+    /// The executor's call of a leaf's `do_logic` (`exec::logic`,
+    /// `exec::limited_logic`); for a sequence, the call of its children.
+    ExecLogic,
+    /// A frame of a framework module ([`framework_frame`]).
+    Framework,
+    /// Another frame of lpg or lpg_bench (`bench`: of lpg_bench).
+    Crate { bench: bool },
+    /// A frame of neither crate that names lpg_bench (a generic
+    /// instantiation over one of its types).
+    Bench,
+    /// A storage wrapper's forwarding method ([`STORAGE_WRAPPERS`];
+    /// rmp #328): it decides nothing and is not lpg_bench code.
+    Forward,
+}
+
+/// The [`Kind`] of a demangled function, or `None` for a frame of neither
+/// crate.
+fn kind(f: &str) -> Option<Kind> {
+    if f.contains(" as lpg_bench::task::PerfTask>::do_logic") {
+        return Some(Kind::DoLogic);
+    }
+    if forward_frame(f) {
+        return Some(Kind::Forward);
+    }
+    if framework_function(f) {
+        return Some(Kind::Framework);
+    }
+    if f.starts_with("lpg_bench::exec::logic") || f.starts_with("lpg_bench::exec::limited_logic") {
+        return Some(Kind::ExecLogic);
+    }
+    match framework_frame(f) {
+        Some(true) => Some(Kind::Framework),
+        Some(false) => Some(Kind::Crate {
+            bench: f.contains("lpg_bench::"),
+        }),
+        None => f.contains("lpg_bench::").then_some(Kind::Bench),
+    }
+}
+
+/// The walk of a stack from its innermost frame outward: the innermost
+/// relevant frame decides whose an allocation is (rmp #322).
+///
+/// * A leaf task's `do_logic`: measured.
+/// * A frame of a framework module (the executor's set-up, tear-down and
+///   sections, the probes, ...): the framework's.
+/// * The executor's `exec::logic`: measured when lpg or lpg_bench code
+///   runs below it (the leaf's `do_logic`, inlined away, or lpg), the
+///   framework's when it allocates itself.
+/// * No such frame: the framework's when the stack runs lpg_bench code
+///   (a thread the framework started), else measured (lpg's own threads,
+///   a thread's start-up).
+/// * A storage wrapper's forwarding method is passed over (rmp #328): lpg
+///   calls it from its measured code, so lpg's storage below it is lpg's,
+///   and the wrapper's own allocations are in a framework frame
+///   ([`STORAGE_WRAPPERS`], [`FRAMEWORK_FUNCTIONS`]). Before, its frame
+///   made lpg's `FsStorage` allocations below it the framework's (rmp #328
+///   FINDING: 348 of `CreateDatabase`'s over 12 runs).
+///
+/// Before #322 a logic frame anywhere on the stack marked an allocation
+/// measured, and a parent sequence's `exec::logic` sits on the stack of
+/// its children's set-up and tear-down, so a clone running a sequence had
+/// its children's set-up counted as the task's on one build and not on
+/// another (rmp #321 FINDING 2839).
+#[derive(Debug, Clone, Copy, Default)]
+struct Walk {
+    /// Whether the allocation is the framework's, once a frame decided.
+    decided: Option<bool>,
+    /// Whether a frame of lpg or lpg_bench was walked.
+    seen: bool,
+    /// Whether a frame naming lpg_bench was walked.
+    bench: bool,
+}
+
+impl Walk {
+    /// Walks one frame, outer to those walked before.
+    fn frame(&mut self, k: Kind) {
+        if self.decided.is_some() {
+            return;
+        }
+        match k {
+            Kind::DoLogic => self.decided = Some(false),
+            Kind::ExecLogic => self.decided = Some(!self.seen),
+            Kind::Framework => self.decided = Some(true),
+            Kind::Crate { bench } => {
+                self.seen = true;
+                self.bench |= bench;
+            }
+            Kind::Bench => self.bench = true,
+            Kind::Forward => {}
+        }
+    }
+
+    /// Whether the allocation is the framework's ([`Walk`]).
+    fn framework(&self) -> bool {
+        self.decided.unwrap_or(self.bench)
+    }
+}
+
+/// Whether a stack, its demangled functions innermost first (inlined
+/// frames included), makes an allocation the framework's ([`Walk`];
+/// rmp #322).
+#[must_use]
+pub fn framework_stack<'a>(frames: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut w = Walk::default();
+    for f in frames {
+        if let Some(k) = kind(f) {
+            w.frame(k);
+        }
+    }
+    w.framework()
+}
+
+/// Whether a demangled function is the entry of a task's measured logic:
+/// the executor's call of `do_logic`, or a `do_logic` (rmp #309).
+#[must_use]
+pub fn logic_frame(f: &str) -> bool {
+    f.starts_with("lpg_bench::exec::logic")
+        || f.starts_with("lpg_bench::exec::limited_logic")
+        || (f.contains(" as lpg_bench::task::PerfTask>::do_logic"))
+}
+
+/// Whether a demangled function is of `lpg_bench`'s framework modules
+/// (`Some(true)`), of another `lpg_bench` module or of `lpg`
+/// (`Some(false)`), or of neither crate (`None`), by its path or, for a
+/// method, its type's or trait's path (rmp #309).
+#[must_use]
+pub fn framework_frame(f: &str) -> Option<bool> {
+    // `<T as Trait>::m` and `<T>::m`: the type's path, then the trait's.
+    let paths: Vec<&str> = match f.strip_prefix('<') {
+        Some(rest) => {
+            let (ty, tr) = rest.split_once(" as ").map_or((rest, ""), |(a, b)| (a, b));
+            vec![ty, tr]
+        }
+        None => vec![f],
+    };
+    for p in paths {
+        if p.starts_with("lpg_bench::") {
+            return Some(FRAMEWORK_MODULES.iter().any(|m| {
+                p.strip_prefix(m)
+                    .is_some_and(|r| r.is_empty() || r.starts_with("::") || r.starts_with('>'))
+            }));
+        }
+        if p.starts_with("lpg::") {
+            return Some(false);
+        }
+    }
+    None
+}
+
+/// Whether a demangled function is a storage wrapper's implementation of
+/// lpg's `Storage` or `StorageFile` ([`STORAGE_WRAPPERS`]; rmp #328).
+fn forward_frame(f: &str) -> bool {
+    let Some((ty, tr)) = f.strip_prefix('<').and_then(|r| r.split_once(" as ")) else {
+        return false;
+    };
+    STORAGE_WRAPPERS.contains(&ty)
+        && (tr.starts_with("lpg::storage::Storage>::")
+            || tr.starts_with("lpg::storage::StorageFile>::"))
+}
+
+/// Whether a demangled function is one of [`FRAMEWORK_FUNCTIONS`], as a
+/// path (`a::T::f`) or an inherent method (`<a::T>::f`), generic
+/// arguments and closures included (rmp #328).
+fn framework_function(f: &str) -> bool {
+    let plain;
+    let f = match f.strip_prefix('<') {
+        Some(r) if !r.contains(" as ") => {
+            plain = r.replacen(">::", "::", 1);
+            plain.as_str()
+        }
+        _ => f,
+    };
+    FRAMEWORK_FUNCTIONS.iter().any(|p| {
+        f.strip_prefix(p)
+            .is_some_and(|r| r.is_empty() || r.starts_with("::"))
+    })
+}
+
+/// Whether a demangled function is Rust's global allocator path: the
+/// allocator shims (`__rust_alloc`, `__rust_alloc_zeroed`,
+/// `__rust_realloc`, legacy or v0-mangled under `__rustc::`) or the
+/// installed allocator's `GlobalAlloc` methods (`mod_alloc::ModAlloc`).
+/// An allocation without such a frame is not counted by the counting
+/// allocator (rmp #328).
+#[must_use]
+pub fn global_allocator_frame(f: &str) -> bool {
+    let shim = f.strip_prefix("__rustc::").unwrap_or(f);
+    shim.starts_with("__rust_alloc")
+        || shim.starts_with("__rust_realloc")
+        || f.starts_with("<mod_alloc::ModAlloc as core::alloc::global::GlobalAlloc>::")
 }
 
 /// Whether a function is part of the allocator path, not a site.
@@ -321,7 +829,10 @@ fn hex(t: &str) -> Option<u64> {
 }
 
 /// Parses a heaptrack text recording and attributes each allocation to the
-/// runs whose markers enclose it (module documentation). Pure.
+/// runs whose markers enclose it (module documentation). An allocation
+/// between the markers of a section that counts every thread aside (sizes
+/// `marker_base - 2` and `marker_base - 1`, [`crate::ext::MARKER_ASIDE_START`];
+/// rmp #309) is the framework's, whatever its stack. Pure.
 ///
 /// # Errors
 ///
@@ -334,8 +845,16 @@ pub fn attribute_heap(
     attribute_heap_read(text.as_bytes(), names, marker_base)
 }
 
-/// A task's allocations, bytes, and per site id (allocations, bytes).
-type SiteTally = (u64, u64, std::collections::HashMap<u32, (u64, u64)>);
+/// A task's allocations, bytes, per site id (allocations, bytes), the
+/// framework's (allocations, bytes), and those outside Rust's global
+/// allocator (allocations, bytes).
+type SiteTally = (
+    u64,
+    u64,
+    std::collections::HashMap<u32, (u64, u64)>,
+    (u64, u64),
+    (u64, u64),
+);
 
 /// [`attribute_heap`] over a reader, one line at a time (rmp #193 defect
 /// (c), #217): the memory it holds grows with the recording's strings,
@@ -370,15 +889,30 @@ pub fn attribute_heap_read(
     let only = intern("[allocator only]".to_owned(), &mut name_of);
     // ip index → function name.
     let mut ips: Vec<u32> = vec![empty];
+    // ip index → its frames' kinds, innermost first, inlined frames
+    // included, up to the first that decides ([`Walk`]).
+    let mut ip_fw: Vec<Vec<Kind>> = vec![Vec::new()];
+    // ip index → whether one of its frames is Rust's global allocator's
+    // (rmp #328).
+    let mut ip_global: Vec<bool> = vec![false];
     // trace index → (ip index, parent).
     let mut traces: Vec<(usize, usize)> = vec![(0, 0)];
     // info index → (size, trace).
     let mut infos: Vec<(u64, usize)> = Vec::new();
     let mut open: BTreeMap<u64, ()> = BTreeMap::new();
     let mut site_of: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+    // trace index → whether the allocation is the framework's: its
+    // innermost frame of lpg or lpg_bench is in a framework module.
+    let mut fw_of: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
+    // trace index → whether the allocation passed through Rust's global
+    // allocator (rmp #328).
+    let mut global_of: std::collections::HashMap<usize, bool> = std::collections::HashMap::new();
     let mut tallies: BTreeMap<&str, SiteTally> = BTreeMap::new();
     let base = marker_base as u64;
     let max_run = names.keys().max().copied().unwrap_or(0);
+    // rmp #309: open sections in which every thread's allocations are the
+    // framework's (markers `base - 2` and `base - 1`).
+    let mut aside = 0u32;
     let mut line = String::new();
     let mut n = 0usize;
     loop {
@@ -402,6 +936,32 @@ pub fn attribute_heap_read(
                 strings.push(it.next().unwrap_or("").to_owned());
             }
             "i" => {
+                // Every frame of the instruction pointer, innermost first:
+                // the function of the address, then each function it is
+                // inlined into (heaptrack `resolveAddress`; rmp #328: read
+                // last-innermost before).
+                let mut kinds = Vec::new();
+                let mut decided = false;
+                let mut global = false;
+                let frames: Vec<u64> = line.split(' ').skip(3).step_by(3).filter_map(hex).collect();
+                for &fi in &frames {
+                    let Some(f) = strings
+                        .get(usize::try_from(fi).unwrap_or(0))
+                        .map(|s| format!("{:#}", rustc_demangle::demangle(s)))
+                    else {
+                        continue;
+                    };
+                    global |= global_allocator_frame(&f);
+                    if decided {
+                        continue;
+                    }
+                    if let Some(k) = kind(&f) {
+                        kinds.push(k);
+                        decided = matches!(k, Kind::DoLogic | Kind::ExecLogic | Kind::Framework);
+                    }
+                }
+                ip_fw.push(kinds);
+                ip_global.push(global);
                 let mut toks = line.split(' ');
                 let (_, ip, module, function) =
                     (toks.next(), toks.next(), toks.next(), toks.next());
@@ -443,6 +1003,14 @@ pub fn attribute_heap_read(
                 let i =
                     usize::try_from(it.next().and_then(hex).ok_or_else(bad)?).unwrap_or(usize::MAX);
                 let (size, trace) = *infos.get(i).ok_or_else(bad)?;
+                if base >= 2 && size == base - 2 {
+                    aside += 1;
+                    continue;
+                }
+                if base >= 2 && size == base - 1 {
+                    aside = aside.saturating_sub(1);
+                    continue;
+                }
                 if size >= base && size < base + 2 * (max_run + 1) {
                     let k = size - base;
                     let run = k / 2;
@@ -458,6 +1026,34 @@ pub fn attribute_heap_read(
                 if open.is_empty() {
                     continue;
                 }
+                let global = *global_of.entry(trace).or_insert_with(|| {
+                    let mut t = trace;
+                    let mut guard = 0;
+                    while t != 0 && guard < 4096 {
+                        let (ip, parent) = traces.get(t).copied().unwrap_or((0, 0));
+                        if ip_global.get(ip).copied().unwrap_or(false) {
+                            return true;
+                        }
+                        t = parent;
+                        guard += 1;
+                    }
+                    false
+                });
+                let framework = aside > 0
+                    || *fw_of.entry(trace).or_insert_with(|| {
+                        let mut walk = Walk::default();
+                        let mut t = trace;
+                        let mut guard = 0;
+                        while t != 0 && guard < 4096 && walk.decided.is_none() {
+                            let (ip, parent) = traces.get(t).copied().unwrap_or((0, 0));
+                            for &k in ip_fw.get(ip).map_or(&[][..], Vec::as_slice) {
+                                walk.frame(k);
+                            }
+                            t = parent;
+                            guard += 1;
+                        }
+                        walk.framework()
+                    });
                 let site = *site_of.entry(trace).or_insert_with(|| {
                     let mut t = trace;
                     let mut guard = 0;
@@ -481,6 +1077,16 @@ pub fn attribute_heap_read(
                     }
                     seen.push(name);
                     let h = tallies.entry(name).or_default();
+                    if !global {
+                        h.4.0 += 1;
+                        h.4.1 += size;
+                        continue;
+                    }
+                    if framework {
+                        h.3.0 += 1;
+                        h.3.1 += size;
+                        continue;
+                    }
                     h.0 += 1;
                     h.1 += size;
                     let e = h.2.entry(site).or_default();
@@ -493,7 +1099,7 @@ pub fn attribute_heap_read(
     }
     Ok(tallies
         .into_iter()
-        .map(|(task, (allocations, bytes, sites))| {
+        .map(|(task, (allocations, bytes, sites, framework, outside))| {
             (
                 task.to_owned(),
                 HeapTally {
@@ -503,6 +1109,8 @@ pub fn attribute_heap_read(
                         .into_iter()
                         .map(|(s, v)| (name_of[s as usize].clone(), v))
                         .collect(),
+                    framework,
+                    outside,
                 },
             )
         })
@@ -620,7 +1228,8 @@ pub fn post_process(dir: &Path, heap: bool) -> Result<String, String> {
             .ok_or_else(|| format!("no heaptrack recording in {}", dir.display()))?;
         let tallies = attribute_recording(&rec, &names)?;
         out.push_str(&format!(
-            "\n------------> Allocation sites per task (heaptrack, top {TOP_N} by bytes and by count; marker allocations at task boundaries excluded)\n"
+            "\n------------> Allocation sites per task (heaptrack, top {TOP_N} by bytes and by count; the markers at the allocation windows' edges are in no window and no counter; the innermost frame, inlined frames included, that is a task's do_logic (measured) or of the framework's modules ({}: set-up, tear-down, the executor's sections; the framework's) decides an allocation's owner, and a stack with neither is the framework's when it runs lpg_bench code; the storage wrappers' forwarding methods decide nothing, so what lpg's storage allocates below them is lpg's; the framework's are totalled apart and in no site; lpg's threads' allocations while a framework section runs are counted as the task's here, aside by the counting allocator, rmp #309, #322, #328; allocations whose stack does not pass through Rust's global allocator (libc's own, as opendir's and a thread's start-up, and std's direct System allocations) are invisible to the counting allocator and totalled apart, in no site and no other total, rmp #328)\n",
+            FRAMEWORK_MODULES.join(", ")
         ));
         let mut tj = Vec::new();
         for (task, h) in &tallies {
@@ -634,8 +1243,8 @@ pub fn post_process(dir: &Path, heap: bool) -> Result<String, String> {
             );
             let _ = writeln!(
                 out,
-                "  {task}: {} allocations, {} B",
-                h.allocations, h.bytes
+                "  {task}: {} allocations, {} B; framework's, apart: {} allocations, {} B; outside Rust's global allocator (libc's own), apart: {} allocations, {} B",
+                h.allocations, h.bytes, h.framework.0, h.framework.1, h.outside.0, h.outside.1
             );
             for (s, b) in &by_bytes {
                 let _ = writeln!(out, "    bytes {b:>14}  {s}");
@@ -653,20 +1262,37 @@ pub fn post_process(dir: &Path, heap: bool) -> Result<String, String> {
             );
             tj.push(
                 json!({ "task": task, "allocations": h.allocations, "bytes": h.bytes,
+                "framework_allocations": h.framework.0, "framework_bytes": h.framework.1,
+                "outside_allocations": h.outside.0, "outside_bytes": h.outside.1,
                 "by_bytes": by_bytes, "by_count": by_count }),
             );
         }
         json!({ "type": "hotspots", "profiler": "heap", "tasks": tj })
     } else {
+        // A `perf.script` file (an earlier profile, or a test) is read as
+        // it is; else the attribution of this process's CPU pass, else a
+        // new pass over `perf.data` (rmp #245).
         let script = dir.join("perf.script");
-        let file =
-            std::fs::File::open(&script).map_err(|e| format!("read {}: {e}", script.display()))?;
-        let samples = read_perf_script(std::io::BufReader::with_capacity(1 << 20, file))
-            .map_err(|e| format!("read {}: {e}", script.display()))?;
-        let tallies = attribute_cpu(&samples, &w);
+        let a = if script.is_file() {
+            let file = std::fs::File::open(&script)
+                .map_err(|e| format!("read {}: {e}", script.display()))?;
+            let samples = read_perf_script(std::io::BufReader::with_capacity(1 << 20, file))
+                .map_err(|e| format!("read {}: {e}", script.display()))?;
+            CpuAttribution {
+                samples: u64::try_from(samples.samples.len()).unwrap_or(u64::MAX),
+                tallies: attribute_cpu(&samples, &w),
+            }
+        } else if let Some(a) = take_cpu(dir) {
+            a
+        } else {
+            stream_cpu_profile(dir)?;
+            take_cpu(dir).ok_or("the CPU pass left no attribution")?
+        };
+        let tallies = a.tallies;
         out.push_str(&format!(
-            "\n------------> Functions per task (perf record --call-graph fp, {} samples, top {TOP_N} by self and inclusive samples; process-wide: a sample of overlapping runs counts in each)\n",
-            samples.samples.len()
+            "\n------------> Functions per task (perf record --call-graph fp, {} samples, top {TOP_N} by self and inclusive samples; process-wide: a sample of overlapping runs counts in each; {})\n",
+            a.samples,
+            crate::profile::INLINE_NOTE
         ));
         let mut tj = Vec::new();
         for (task, t) in &tallies {
@@ -690,7 +1316,8 @@ pub fn post_process(dir: &Path, heap: bool) -> Result<String, String> {
             );
             tj.push(json!({ "task": task, "samples": t.samples, "self": s, "inclusive": i }));
         }
-        json!({ "type": "hotspots", "profiler": "cpu", "samples": samples.samples.len(), "tasks": tj })
+        json!({ "type": "hotspots", "profiler": "cpu", "samples": a.samples,
+            "inline_frames": crate::profile::INLINE_NOTE, "tasks": tj })
     };
     let path = dir.join("hotspots.json");
     std::fs::write(

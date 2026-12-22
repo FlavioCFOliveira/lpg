@@ -18,7 +18,9 @@
 //! * **Heap markers** (`--profile heap` only; rmp #193): an allocation of a
 //!   unique size at the start and the end of every measured run, so that
 //!   the `heaptrack` recording can be cut into task windows
-//!   ([`crate::attrib::hot`]).
+//!   ([`crate::attrib::hot`]). The probes place them next to the
+//!   allocation window, outside the counting allocator's counters
+//!   (`Probes::start_marked`, `probes::alloc::marker`; rmp #309).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -34,9 +36,24 @@ pub const PROFILED: &str = "LPG_BENCH_PROFILED";
 
 /// The size of the first heap marker; the start marker of run `n` has
 /// size `MARKER_BASE + 2n`, its end marker `MARKER_BASE + 2n + 1`. An odd
-/// size near 118 MiB that no lpg structure allocates; the allocation is
-/// never touched, so the kernel maps no page of it.
-pub const MARKER_BASE: usize = 123_456_789;
+/// size near 22.4 MiB that no lpg structure allocates; the allocation is
+/// never written, so the kernel maps no page of it. Below glibc's largest
+/// dynamic mmap threshold (32 MiB on 64-bit, `mallopt(3)`
+/// `M_MMAP_THRESHOLD`), so that after the first marker the markers come
+/// from the heap without an `mmap` and `munmap` pair each: the pair of
+/// the former 118 MiB markers changed the timing of concurrent writers
+/// enough to lower their heap peaks (rmp #309 TEST: `Writers_2_Par` 0.937
+/// of the plain run, p 0.006; 0.962 with these). For runs up to 4.3
+/// million the markers stay below 32 MiB.
+pub const MARKER_BASE: usize = 23_456_789;
+
+/// The sizes of the markers that enclose a section in which every
+/// thread's allocations count as the framework's
+/// ([`crate::probes::alloc::framework_all`]; rmp #309): the two sizes just
+/// below the run markers'.
+pub const MARKER_ASIDE_START: usize = MARKER_BASE - 2;
+/// See [`MARKER_ASIDE_START`].
+pub const MARKER_ASIDE_END: usize = MARKER_BASE - 1;
 
 /// Figures a task recorded during one run.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -186,6 +203,8 @@ impl RunExt {
     /// target of the last `Restore`).
     #[must_use]
     pub fn location(&self) -> Option<PathBuf> {
+        // rmp #328: the framework's bookkeeping, called from a task's logic.
+        let _fw = crate::probes::alloc::framework();
         lock(&self.location).clone()
     }
 
@@ -207,17 +226,23 @@ impl RunExt {
 
     /// Records an open's cap.
     pub fn push_cap(&self, c: CapRecord) {
+        // rmp #328: the framework's bookkeeping, called from a task's logic.
+        let _fw = crate::probes::alloc::framework();
         lock(&self.caps).push(c);
     }
 
     /// Every open's cap, in order.
     #[must_use]
     pub fn caps(&self) -> Vec<CapRecord> {
+        // rmp #328: the framework's bookkeeping, called from a task's logic.
+        let _fw = crate::probes::alloc::framework();
         lock(&self.caps).clone()
     }
 
     /// Records a completed load of `elements` nodes and edges in `round`.
     pub fn push_size(&self, round: usize, elements: u64) {
+        // rmp #328: the framework's bookkeeping, called from a task's logic.
+        let _fw = crate::probes::alloc::framework();
         lock(&self.sizes).push((round, elements));
     }
 
@@ -238,6 +263,8 @@ impl RunExt {
     /// `round` (the first run of each name and round): the end-of-run
     /// properties can differ, since `SetProp` changes them later.
     pub fn note_settings(&self, name: &str, round: usize, cfg: &crate::config::Config) {
+        // rmp #328: the framework's bookkeeping, called from a task's logic.
+        let _fw = crate::probes::alloc::framework();
         let mut m = lock(&self.settings);
         if m.contains_key(&(name.to_owned(), round)) {
             return;
@@ -254,6 +281,8 @@ impl RunExt {
     /// The settings [`RunExt::note_settings`] noted for `name` in `round`.
     #[must_use]
     pub fn settings_of(&self, name: &str, round: usize) -> Option<RoundSettings> {
+        // rmp #328: the framework's bookkeeping, called from a task's logic.
+        let _fw = crate::probes::alloc::framework();
         lock(&self.settings).get(&(name.to_owned(), round)).cloned()
     }
 
@@ -264,6 +293,8 @@ impl RunExt {
 
     /// Records whether the latest load of `source` completed.
     pub fn record_load(&self, source: &str, completed: bool) {
+        // rmp #328: the framework's bookkeeping, called from a task's logic.
+        let _fw = crate::probes::alloc::framework();
         lock(&self.loads).insert(source.to_owned(), completed);
     }
 
@@ -330,6 +361,8 @@ impl RunExt {
 
     /// Counts one read of task `task` as `how` (rmp #213).
     pub fn count_read(&self, task: &str, how: ReadCheck) {
+        // rmp #328: the framework's bookkeeping, called from a task's logic.
+        let _fw = crate::probes::alloc::framework();
         let mut m = lock(&self.read_checks);
         let c = m.entry(task.to_owned()).or_default();
         match how {
@@ -342,6 +375,8 @@ impl RunExt {
     /// Per read task, how its reads were checked so far.
     #[must_use]
     pub fn read_checks(&self) -> BTreeMap<String, ReadChecks> {
+        // rmp #328: the framework's bookkeeping, called from a task's logic.
+        let _fw = crate::probes::alloc::framework();
         lock(&self.read_checks).clone()
     }
 }
@@ -393,6 +428,8 @@ pub fn read_checks_section(run: &PerfRunData) -> Option<(String, serde_json::Val
 /// Records `value` under `name` for the running task (module
 /// documentation); a name recorded twice in one run adds up.
 pub fn record(ctx: &TaskCtx<'_>, name: &str, value: f64) {
+    // Framework bookkeeping inside the task's logic (rmp #246).
+    let _fw = crate::probes::alloc::framework();
     let mut p = lock(&ctx.run.ext().pending);
     *p.entry(ctx.thread.to_owned())
         .or_default()
@@ -403,6 +440,8 @@ pub fn record(ctx: &TaskCtx<'_>, name: &str, value: f64) {
 
 /// Records the text `value` under `name` for the running task.
 pub fn record_text(ctx: &TaskCtx<'_>, name: &str, value: &str) {
+    // Framework bookkeeping inside the task's logic (rmp #246).
+    let _fw = crate::probes::alloc::framework();
     let mut p = lock(&ctx.run.ext().pending);
     p.entry(ctx.thread.to_owned())
         .or_default()
@@ -413,18 +452,15 @@ pub fn record_text(ctx: &TaskCtx<'_>, name: &str, value: &str) {
 /// What `before_run` took.
 pub struct Hook {
     residency: Option<Measure<Vec<Residency>>>,
-    heap: bool,
+    /// The sizes of a heap-profiled run's start and end markers, which
+    /// the probes place next to the allocation window (rmp #309).
+    pub(crate) markers: Option<(usize, usize)>,
 }
 
-fn heap_profiled() -> bool {
-    std::env::var(PROFILED).is_ok_and(|v| v == "Heap")
-}
-
-fn marker(size: usize) {
-    // A marker the recording sees; the vector is never written.
-    let v: Vec<u8> = Vec::with_capacity(size);
-    std::hint::black_box(&v);
-    drop(v);
+/// Whether this process runs under the heap profiler (read once).
+pub(crate) fn heap_profiled() -> bool {
+    static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *P.get_or_init(|| std::env::var(PROFILED).is_ok_and(|v| v == "Heap"))
 }
 
 fn residency_on(run: &PerfRunData) -> bool {
@@ -433,18 +469,21 @@ fn residency_on(run: &PerfRunData) -> bool {
 
 /// Before the measured interval of run `run_num` of a node on `thread`
 /// (`leaf`: a task, not a sequence): drops extras left on the thread,
-/// takes the residency of a leaf when `cache.residency` is on, and places
-/// the start marker of a heap-profiled run.
+/// takes the residency of a leaf when `cache.residency` is on, and gives
+/// the marker sizes of a heap-profiled run, which the probes place (rmp
+/// #309).
 pub(crate) fn before_run(run: &PerfRunData, thread: &str, run_num: u64, leaf: bool) -> Hook {
     publish_pool_metrics(run);
     let ext = run.ext();
     lock(&ext.pending).remove(thread);
     let residency = (leaf && residency_on(run)).then(|| take_residency(run));
-    let heap = heap_profiled();
-    if heap {
-        marker(MARKER_BASE + 2 * usize::try_from(run_num).unwrap_or(0));
+    Hook {
+        residency,
+        markers: heap_profiled().then(|| {
+            let start = MARKER_BASE + 2 * usize::try_from(run_num).unwrap_or(0);
+            (start, start + 1)
+        }),
     }
-    Hook { residency, heap }
 }
 
 /// Publishes the open database's buffer-pool hits and misses to the run's
@@ -460,17 +499,8 @@ pub(crate) fn publish_pool_metrics(run: &PerfRunData) {
     }
 }
 
-/// After the measured interval of run `run_num`: the end marker, the
-/// residency after a leaf; returns the run's extras, if it left any.
-pub(crate) fn after_run(
-    run: &PerfRunData,
-    thread: &str,
-    run_num: u64,
-    hook: Hook,
-) -> Option<RunExtras> {
-    if hook.heap {
-        marker(MARKER_BASE + 2 * usize::try_from(run_num).unwrap_or(0) + 1);
-    }
+/// After a measured interval: the residency after a leaf; returns the run's extras, if it left any.
+pub(crate) fn after_run(run: &PerfRunData, thread: &str, hook: Hook) -> Option<RunExtras> {
     let ext = run.ext();
     let after = hook.residency.as_ref().map(|_| take_residency(run));
     let extras = lock(&ext.pending).remove(thread).unwrap_or_default();

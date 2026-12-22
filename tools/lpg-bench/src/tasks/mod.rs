@@ -28,7 +28,9 @@ pub mod read;
 pub mod values;
 
 use std::collections::BTreeMap;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use lpg::Value;
@@ -58,6 +60,23 @@ pub fn register(r: &mut Registry) {
 /// authorisation policy.
 pub struct AllowAll;
 
+/// The answer of [`AllowAll`]: a future that is ready with `true` at its
+/// first poll. It is zero-sized, so boxing it allocates no heap block
+/// (`Box::new` does not allocate for a zero-sized type, by the `std::boxed`
+/// documentation, Memory layout), whereas `async { true }` keeps a 1-byte
+/// state and cost one block per authorisation inside lpg's measured
+/// windows (rmp #298).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Allowed;
+
+impl Future for Allowed {
+    type Output = bool;
+
+    fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<bool> {
+        Poll::Ready(true)
+    }
+}
+
 impl Authoriser for AllowAll {
     fn authorise<'a>(
         &'a self,
@@ -66,7 +85,7 @@ impl Authoriser for AllowAll {
         _object: &'a Object,
         _owner: &'a str,
     ) -> BoxFuture<'a, bool> {
-        Box::pin(async { true })
+        Box::pin(Allowed)
     }
 }
 

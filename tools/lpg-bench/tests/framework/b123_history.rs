@@ -268,7 +268,9 @@ fn streamed_run_record_equals_the_whole_file_one() {
     let work = Scratch::ram("b123-stream");
     let text = support::synthetic(2_000, 4_000)
         + "CreateDatabase\nBulkImport\n{ \"Scan\" ScanLabel(label=N) } : 3\nCacheSweep(Scan_3)\nCloseDatabase\n";
+    let started = now();
     let r = bin("stream", &text, work.path(), &[], &[]);
+    let ran = now();
     assert!(r.ok, "{}", r.all());
     let mut files = Vec::new();
     for e in std::fs::read_dir(r.results.path()).unwrap() {
@@ -280,7 +282,14 @@ fn streamed_run_record_equals_the_whole_file_one() {
     assert_eq!(files.len(), 1, "{files:?}");
     let whole = history::run_record(&lpg_bench::results::read(&files[0]).unwrap()).unwrap();
     let streamed = history::run_record_from_file(&files[0]).unwrap();
-    assert_eq!(whole, streamed);
+    let built = now();
+    // Each record is dated when it is built (rmp #282: a second boundary
+    // between two builds made equal records differ): the date is checked
+    // against the moments around its build, the rest compared without it.
+    for d in [&whole["date"], &streamed["date"]] {
+        assert!(dated_within(d, &ran, &built), "{d} not in [{ran}, {built}]");
+    }
+    assert_eq!(undated(&whole), undated(&streamed));
     assert_eq!(streamed["outcome"], "completed");
     assert!(
         streamed["diagnosis"]["cache_sweeps"]
@@ -291,7 +300,50 @@ fn streamed_run_record_equals_the_whole_file_one() {
     // The record the binary appended is that record.
     let raw = std::fs::read_to_string(r.results.path().join(history::FILE)).unwrap();
     let appended: Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
-    assert_eq!(appended, streamed);
+    assert!(
+        dated_within(&appended["date"], &started, &ran),
+        "{} not in [{started}, {ran}]",
+        appended["date"]
+    );
+    // rmp #324: the binary adds its SHA-256 when it appends the record.
+    assert!(
+        appended["binary_sha256"]
+            .as_str()
+            .is_some_and(|h| h.len() == 64 && h.bytes().all(|c| c.is_ascii_hexdigit())),
+        "{appended}"
+    );
+    let mut appended = appended;
+    appended["binary_sha256"] = Value::Null;
+    assert_eq!(undated(&appended), undated(&streamed));
+    // The comparison holds across a forced second boundary: the same
+    // record dated one second later is equal without its date.
+    let mut later = streamed.clone();
+    later["date"] = json!("2026-12-21T23:59:59Z");
+    let mut next = streamed;
+    next["date"] = json!("2026-12-22T00:00:00Z");
+    assert_ne!(later, next);
+    assert_eq!(undated(&later), undated(&next));
+}
+
+/// The UTC date stamp of now, as history records hold it.
+fn now() -> String {
+    lpg_bench::results::utc_iso(lpg_bench::results::now_secs())
+}
+
+/// Whether `d` is a record date stamp in `[from, to]` (ISO 8601 UTC
+/// stamps of one format order as text).
+fn dated_within(d: &Value, from: &str, to: &str) -> bool {
+    d.as_str()
+        .is_some_and(|d| d.len() == from.len() && from <= d && d <= to)
+}
+
+/// `v` without its `date`.
+fn undated(v: &Value) -> Value {
+    let mut v = v.clone();
+    if let Some(m) = v.as_object_mut() {
+        m.remove("date");
+    }
+    v
 }
 
 /// Equal file names in different suite folders keep different names, so

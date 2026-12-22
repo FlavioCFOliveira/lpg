@@ -11,8 +11,9 @@
 //!   `0617f58`, `run`, `:912-951`; Apache-2.0).
 //! * Profilers (`--profile cpu|heap`): the process runs again under `perf
 //!   record --call-graph fp -k CLOCK_MONOTONIC` or `heaptrack` (the re-execution is in
-//!   `main.rs`); `perf script` output, folded stacks
-//!   (`inferno-collapse-perf`) and an `inferno-flamegraph` SVG follow. The
+//!   `main.rs`); `perf script` output, streamed once into folded stacks
+//!   (`inferno-collapse-perf`) and the hot spots per task (rmp #245), and
+//!   an `inferno-flamegraph` SVG follow. The
 //!   perf clock is `CLOCK_MONOTONIC`, the clock of the task marks
 //!   (`mono_start_ns`, `mono_end_ns`, `tid` of every task stat in the
 //!   results file), so that each sample can be attributed to the task
@@ -225,9 +226,11 @@ impl Profiler {
         c
     }
 
-    /// After the profiled run: for `cpu`, `perf script` into
-    /// `perf.script`, folded stacks into `folded.txt` and the flame graph
-    /// `flamegraph.svg`. Returns the files written.
+    /// After the profiled run: for `cpu`, folded stacks into `folded.txt`
+    /// and the per-task attribution in one streamed pass of `perf script`
+    /// ([`crate::attrib::hot::stream_cpu_profile`]; no `perf.script` file,
+    /// rmp #245), then the flame graph `flamegraph.svg`. Returns the files
+    /// written.
     ///
     /// # Errors
     ///
@@ -239,6 +242,12 @@ impl Profiler {
                 if !table.is_file() {
                     return Err(format!("strace wrote no table in {}", dir.display()));
                 }
+                // rmp #314: the table's header states that it is the
+                // whole process's, the framework's own I/O included.
+                let text = std::fs::read_to_string(&table)
+                    .map_err(|e| format!("read {}: {e}", table.display()))?;
+                std::fs::write(&table, format!("{}\n{text}", trace_header()))
+                    .map_err(|e| format!("write {}: {e}", table.display()))?;
                 Ok(vec![table])
             }
             Profiler::Heap => {
@@ -258,43 +267,55 @@ impl Profiler {
             }
             Profiler::Cpu => {
                 let data = dir.join("perf.data");
-                let script = dir.join("perf.script");
                 let folded = dir.join("folded.txt");
                 let svg = dir.join("flamegraph.svg");
-                let run_to = |c: &mut Command, out: &Path, what: &str| -> Result<(), String> {
-                    let f = std::fs::File::create(out)
-                        .map_err(|e| format!("create {}: {e}", out.display()))?;
-                    let st = c
-                        .stdout(Stdio::from(f))
-                        .status()
-                        .map_err(|e| format!("run {what}: {e}"))?;
-                    if st.success() {
-                        Ok(())
-                    } else {
-                        Err(format!("{what} failed with {st}"))
-                    }
-                };
-                run_to(
-                    Command::new("perf")
-                        .args(["script", "-F", "+pid,+tid,+time", "-i"])
-                        .arg(&data),
-                    &script,
-                    "perf script",
-                )?;
-                run_to(
-                    Command::new("inferno-collapse-perf").arg(&script),
-                    &folded,
-                    "inferno-collapse-perf",
-                )?;
-                run_to(
-                    Command::new("inferno-flamegraph").arg(&folded),
-                    &svg,
-                    "inferno-flamegraph",
-                )?;
-                Ok(vec![data, script, folded, svg])
+                crate::attrib::hot::stream_cpu_profile(dir)?;
+                let f = std::fs::File::create(&svg)
+                    .map_err(|e| format!("create {}: {e}", svg.display()))?;
+                let st = Command::new("inferno-flamegraph")
+                    .arg(&folded)
+                    .stdout(Stdio::from(f))
+                    .status()
+                    .map_err(|e| format!("run inferno-flamegraph: {e}"))?;
+                if !st.success() {
+                    return Err(format!("inferno-flamegraph failed with {st}"));
+                }
+                Ok(vec![data, folded, svg])
             }
         }
     }
+}
+
+/// The header of the `--trace io` table (rmp #314).
+#[must_use]
+pub fn trace_header() -> String {
+    format!(
+        "# strace -f -c of the whole lpg-bench process, lpg and the framework together: {}",
+        crate::report::PROCESS_IO_NOTE
+    )
+}
+
+/// How `perf script` treats inlined functions, stated next to every CPU
+/// hot spot table and in `hotspots.json` (rmp #245).
+pub const INLINE_NOTE: &str = "inlined functions are charged to the function they were inlined \
+     into (perf script --no-inline: perf 7.0's inline resolution runs GNU addr2line per frame, \
+     about 55x the profiled run, rmp #258 F2)";
+
+/// How the heap profile names an allocation site with respect to inlined
+/// functions (rmp #317): `attrib::hot` names a site by the function of
+/// its instruction pointer in heaptrack's recording, and reads the inlined
+/// frames only to tell the framework's allocations apart.
+pub const HEAP_INLINE_NOTE: &str = "an allocation site is named by the function of its      instruction pointer, which holds the functions inlined into it; the inlined frames heaptrack      resolves are read only to tell the framework's allocations apart (rmp #309)";
+
+/// The `perf script` command of a CPU profile `data`: one header line per
+/// sample with its pid, tid and `CLOCK_MONOTONIC` time, then its stack,
+/// without inline frames ([`INLINE_NOTE`]).
+#[must_use]
+pub fn perf_script_command(data: &Path) -> Command {
+    let mut c = Command::new("perf");
+    c.args(["script", "--no-inline", "-F", "+pid,+tid,+time", "-i"])
+        .arg(data);
+    c
 }
 
 /// Whether the binary was built with frame pointers, which `perf record

@@ -477,6 +477,8 @@ impl Bench for OpsBench {
                         .map(|th| {
                             let stop = &stop;
                             s.spawn(move || {
+                                // rmp #308: the thread reports its off-CPU time when it ends.
+                                let _life = crate::probes::offcpu::Life::start();
                                 let mut rng = ChaCha8Rng::seed_from_u64(seed * 100 + th);
                                 while !stop.load(Ordering::Relaxed) {
                                     Self::one_commit(e, tree, n, &mut rng)?;

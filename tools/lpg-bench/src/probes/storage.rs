@@ -12,6 +12,13 @@
 //! `allows_temp_locations` when the lpg tree has it (`build.rs`), so a run
 //! measures the default storage's
 //! placement of spill files, and their I/O passes through it.
+//!
+//! **Allocations** (rmp #328). lpg calls the wrapper from its measured
+//! code, so the wrapper's own allocations (the box of each wrapped file)
+//! are counted in the framework's counting scope
+//! ([`super::alloc::framework`]), as `fwkAlloc`; what the wrapped storage
+//! allocates stays lpg's. The heap attribution reads the forwarding trait
+//! methods the same way ([`crate::attrib::hot`]).
 
 use std::ffi::OsString;
 use std::io;
@@ -124,6 +131,18 @@ impl StorageCounts {
         self.kinds.iter().map(|k| k.reads + k.writes).sum()
     }
 
+    /// Bytes `read_at` returned, every kind (rmp #270).
+    #[must_use]
+    pub fn read_bytes(&self) -> u64 {
+        self.kinds.iter().map(|k| k.read_bytes).sum()
+    }
+
+    /// Bytes passed to `write_at`, every kind (rmp #270).
+    #[must_use]
+    pub fn write_bytes(&self) -> u64 {
+        self.kinds.iter().map(|k| k.write_bytes).sum()
+    }
+
     /// `sync_data` of every kind plus `sync_dir`.
     #[must_use]
     pub fn syncs(&self) -> u64 {
@@ -208,7 +227,10 @@ impl CountingStorage {
         CountingStorage { inner, counters }
     }
 
+    /// Boxes the file the wrapped storage opened, in the framework's
+    /// counting scope (rmp #328): the box is the wrapper's, not lpg's.
     fn wrap(&self, path: &Path, f: Box<dyn StorageFile>) -> Box<dyn StorageFile> {
+        let _fw = super::alloc::framework();
         Box::new(CountingFile {
             inner: f,
             kind: FileKind::of(path),

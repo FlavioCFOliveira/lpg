@@ -2,7 +2,21 @@
 # (cores used, Karp–Flatt fraction, growth exponent, rate pacing, busy
 # loop): they run alone, so that the suite's own parallel tests do not
 # take their CPUs. A loaded host (another process) can still disturb them;
-# their failure message prints the measured figure.
+# their failure message prints the measured figure. They start first
+# (`priority`): one that comes up while the slowest tests run waits for
+# all of them to end, and the tests after it wait with it.
 [[profile.default.overrides]]
-filter = 'test(/b193_attrib::(cpu_bound_versus_sleeping_and_lock_waiting|planted_serial_section_karp_flatt|planted_quadratic_growth_over_named_sequences)|b114_logic::(rate_paced_sequence_never_starts_early|fixed_time_sequence)|b115_probes::busy_loop_versus_sleep_cpu/)'
+filter = 'test(/b193_attrib::(cpu_bound_versus_sleeping_and_lock_waiting|planted_serial_section_karp_flatt|scaling_holds_the_other_round_settings_equal|planted_quadratic_growth_over_named_sequences)|b114_logic::(rate_paced_sequence_never_starts_early|fixed_time_sequence)|b115_probes::busy_loop_versus_sleep_cpu/)'
 threads-required = "num-cpus"
+priority = 100
+
+# `perf record` sessions of one user share its locked-memory budget for
+# perf buffers (`kernel.perf_event_mlock_kb`): two at once fail with
+# "Permission error mapping pages" (rmp #245), so the tests that record a
+# CPU profile run one at a time.
+[test-groups]
+perf-record = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'test(/b193_attrib::profile_cpu_on_wcc|c1_pipeline::profile_cpu_streams_and_matches_the_file_path/)'
+test-group = "perf-record"

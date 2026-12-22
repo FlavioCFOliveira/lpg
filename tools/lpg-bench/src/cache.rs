@@ -173,6 +173,11 @@ pub struct Counts {
     pub read_bytes: u64,
     /// `rchar`.
     pub rchar: u64,
+    /// The framework probes' read system calls that the process-wide
+    /// `syscr` holds, and their bytes, which `rchar` holds (rmp #314).
+    pub probe_reads: u64,
+    /// See [`Counts::probe_reads`].
+    pub probe_rchar: u64,
 }
 
 /// `a / b`, `None` when `b` is 0.
@@ -248,14 +253,17 @@ pub fn diagnose(c: &Counts, t: &Thresholds) -> Diagnosis {
     let disk_limit = t.disk_min * c.rchar as f64;
     let disk = c.read_bytes as f64 > disk_limit;
     let figures = format!(
-        "hits {} faults {} hit ratio {} evictions/fault {} read_bytes {} rchar {} (limit {:.0})",
+        "hits {} faults {} hit ratio {} evictions/fault {} read_bytes {} rchar {} (limit {:.0}; \
+         process-wide: {} B of it in {} reads are the framework probes' own, rmp #314)",
         c.hits,
         c.faults,
         f3(hit),
         f3(epf),
         c.read_bytes,
         c.rchar,
-        disk_limit
+        disk_limit,
+        c.probe_rchar,
+        c.probe_reads
     );
     let Some(hit) = hit else {
         return Diagnosis {
@@ -345,6 +353,8 @@ pub fn counts_of(s: &TaskStats) -> Result<Counts, String> {
         },
         read_bytes: io.read_bytes,
         rchar: io.rchar,
+        probe_reads: io.probe_reads,
+        probe_rchar: io.probe_rchar,
     })
 }
 
@@ -575,6 +585,57 @@ pub fn human(b: u64) -> String {
 /// of every run that took it; the cost of the residency probes.
 #[must_use]
 pub fn section(run: &crate::run::PerfRunData) -> (String, serde_json::Value) {
+    // The pass is made only when the thresholds read, as before rmp #335.
+    if Thresholds::from_config(&run.config()).is_err() {
+        return section_of(run, Sums::default(), Ok(()));
+    }
+    let mut sums = Sums::default();
+    let mut recs = run.points().archive_records();
+    for rec in recs.by_ref() {
+        sums.take(rec);
+    }
+    let read = recs.finish();
+    section_of(run, sums, read)
+}
+
+/// What the cache diagnosis reads from the run's records, in one pass
+/// over the spool (rmp #124 FINDING), which [`crate::attrib::end_of_run`]
+/// shares with the attribution (rmp #335): the completed runs since the
+/// last `ClearStats` summed by name, and the residency of every run that
+/// took it.
+#[derive(Default)]
+pub struct Sums {
+    by_name: Vec<(String, TaskStats)>,
+    taken: Vec<(u64, String, crate::ext::RunExtras)>,
+}
+
+impl Sums {
+    /// Adds one record of [`crate::stats::Points::archive_records`].
+    pub fn take(&mut self, rec: crate::spool::RunRecord) {
+        let s = rec.stats;
+        if let Some(e) = rec.extras
+            && e.residency_before.is_some()
+            && e.residency_after.is_some()
+        {
+            self.taken.push((s.run_num, s.name.clone(), e));
+        }
+        if !rec.current || s.outcome != crate::stats::Outcome::Ok {
+            return;
+        }
+        match self.by_name.iter_mut().find(|(n, _)| *n == s.name) {
+            Some((_, a)) => a.add(&s),
+            None => self.by_name.push((s.name.clone(), s)),
+        }
+    }
+}
+
+/// [`section`] from the sums of every record and the result of reading
+/// them.
+pub fn section_of(
+    run: &crate::run::PerfRunData,
+    sums: Sums,
+    read: Result<(), String>,
+) -> (String, serde_json::Value) {
     let mut out = String::from("\n------------> Cache diagnosis (rmp #192)\n");
     let t = match Thresholds::from_config(&run.config()) {
         Ok(t) => t,
@@ -595,29 +656,8 @@ pub fn section(run: &crate::run::PerfRunData) -> (String, serde_json::Value) {
     if run.environment().tmpfs() {
         out.push_str("read_bytes, rchar and the verdicts: tmpfs: not representative\n");
     }
-    // One pass over the spool (rmp #124 FINDING): the completed runs since
-    // the last ClearStats summed by name, and the residency of every run
-    // that took it.
-    let mut by_name: Vec<(String, TaskStats)> = Vec::new();
-    let mut taken: Vec<(u64, String, crate::ext::RunExtras)> = Vec::new();
-    let mut recs = run.points().archive_records();
-    for rec in recs.by_ref() {
-        let s = rec.stats;
-        if let Some(e) = rec.extras
-            && e.residency_before.is_some()
-            && e.residency_after.is_some()
-        {
-            taken.push((s.run_num, s.name.clone(), e));
-        }
-        if !rec.current || s.outcome != crate::stats::Outcome::Ok {
-            continue;
-        }
-        match by_name.iter_mut().find(|(n, _)| *n == s.name) {
-            Some((_, a)) => a.add(&s),
-            None => by_name.push((s.name.clone(), s)),
-        }
-    }
-    if let Err(e) = recs.finish() {
+    let Sums { by_name, taken } = sums;
+    if let Err(e) = read {
         let _ = writeln!(out, "unavailable: {e}");
         return (
             out,

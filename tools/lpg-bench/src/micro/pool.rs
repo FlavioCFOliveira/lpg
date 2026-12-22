@@ -449,6 +449,8 @@ impl Bench for PoolBench {
                         .iter()
                         .map(|ps| {
                             s.spawn(move || {
+                                // rmp #308: the thread reports its off-CPU time when it ends.
+                                let _life = crate::probes::offcpu::Life::start();
                                 let mut ok = 0u64;
                                 for &p in ps {
                                     ok += Self::touch(pool, p)?;

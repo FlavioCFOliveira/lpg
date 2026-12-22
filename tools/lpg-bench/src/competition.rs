@@ -14,10 +14,15 @@
 //!   first start + `DISCARD_QPS_WARMUP_SEC`, or after the winddown);
 //! * across processes: min, max, mean and sample standard deviation
 //!   (`stats` `:887`);
-//! * the significance test (`:1510-1533`): pooled standard deviation, *t*,
-//!   *p* = 1 − erf(*t*/√2), significant at *p* ≤ 0.05, and no test
-//!   (*p* = 1) when both standard deviations are 0 or the sample counts
-//!   differ; the percentage difference with its range (`:1558-1572`);
+//! * the significance test (`:1510-1533`): pooled standard deviation and
+//!   *t*, significant at *p* ≤ 0.05, and no test (*p* = 1) when both
+//!   standard deviations are 0 or the sample counts differ; the percentage
+//!   difference with its range (`:1558-1572`). luceneutil's
+//!   *p* = 1 − erf(*t*/√2) is the normal tail; here *p* is the two-sided
+//!   Student *t* tail with *df* = 2*n* − 2, the distribution of that
+//!   statistic ([`student_t_two_sided`]; rmp #273, which amends the rmp
+//!   #121 DECISION: at 3-5 process iterations the normal tail was 2-2.6x
+//!   too small, rmp #259 FINDING FD3);
 //! * result verification (`verifySame` `:210`; `agg` `:859`): equal results
 //!   across competitors, else the comparison fails.
 //!
@@ -38,6 +43,15 @@
 //! * Untested comparisons (luceneutil's *p* = 1) are printed "not tested"
 //!   with their reason; a non-significant one "no significant difference"
 //!   (Reporting honesty, rule 1).
+//! * Probe guards (rmp #276), as `run`'s report applies them: a time
+//!   shorter than 100 empty probe intervals, or a CPU figure below 100 ×
+//!   the probe's residual CPU, of either competitor's processes
+//!   (their calibration), is not tested, with that reason; the header
+//!   prints each competitor's probe residual and measured framework time
+//!   between runs.
+//! * Shared runs (rmp #271): a run that overlapped other tasks has no
+//!   process-wide figure of its own, so every metric but its time is
+//!   unavailable with [`SHARED_NOT_COMPARED`], and not compared.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -61,11 +75,15 @@ pub enum Metric {
     HeapBytes,
     /// Allocation count (reallocations included).
     Allocations,
-    /// Peak live heap bytes.
+    /// Peak live heap bytes above the live bytes at the run's start
+    /// (rmp #275).
     HeapPeak,
-    /// `/proc/self/io` `read_bytes`.
+    /// Bytes lpg read through its `Storage` (counting wrapper, every file
+    /// kind; rmp #270).
     ReadBytes,
-    /// `/proc/self/io` `write_bytes`.
+    /// Bytes lpg wrote through its `Storage` (counting wrapper, every file
+    /// kind; rmp #270). `/proc/self/io` `write_bytes` charges whole
+    /// page-cache folios (rmp #259 FINDING FD11), so it is not compared.
     WriteBytes,
     /// Reads and writes of the counting `Storage`.
     StorageOps,
@@ -81,7 +99,7 @@ pub enum Metric {
     KneeCap,
     /// Cores used, CPU / elapsed (rmp #193).
     CoresUsed,
-    /// Off-CPU share, 1 − CPU / Σ(elapsed × threads) (rmp #193).
+    /// Off-CPU share, OFF / (CPU + OFF) (rmp #193, #285, #308).
     OffCpuShare,
     /// Instructions per cycle (rmp #193).
     Ipc,
@@ -136,8 +154,11 @@ impl Metric {
             Metric::HeapBytes => "heap_bytes",
             Metric::Allocations => "allocations",
             Metric::HeapPeak => "heap_peak_bytes",
-            Metric::ReadBytes => "read_bytes",
-            Metric::WriteBytes => "write_bytes",
+            // Renamed from `read_bytes` and `write_bytes` (`/proc/self/io`,
+            // another quantity) by rmp #270, so that no history trend
+            // joins the two.
+            Metric::ReadBytes => "storage_read_bytes",
+            Metric::WriteBytes => "storage_write_bytes",
             Metric::StorageOps => "storage_ops",
             Metric::Syncs => "syncs",
         }
@@ -234,36 +255,76 @@ pub struct Sample {
     pub message: Option<String>,
     /// Whether its process-wide figures are shared with concurrent tasks.
     pub shared: bool,
+    /// Window edges inside it read with two clocks and their measured
+    /// CPU, ns (rmp #304, #346, [`crate::probes::FrameworkWork::clock_edges`]);
+    /// 0 when its framework figure is unavailable.
+    pub clock_edges: (u64, u64),
+    /// Of its allocation figures, std's start-up allocations of framework
+    /// threads, count and bytes (rmp #333, #337: `alloc.start_up_count`
+    /// and `start_up_bytes`), or why they are not known.
+    pub start_up: Measure<(u64, u64)>,
     /// Its metrics; an unavailable one carries the reason.
     pub metrics: BTreeMap<Metric, Measure<f64>>,
 }
 
+/// Why a shared run's process-wide metrics are not compared (rmp #271,
+/// rmp #259 FINDING FD1).
+pub const SHARED_NOT_COMPARED: &str = "a shared run: concurrent runs' process-wide deltas overlap, so its figure holds \
+     the other runs' work too; the enclosing run holds them once (not compared, rmp #271)";
+
+/// The reason of an unavailable figure `v`: its `unavailable` text, or
+/// the text its `unavailable_ref` names in the run header's `reasons`
+/// (`crate::results`, Compact task runs); `None` when `v` is not an
+/// unavailable figure.
+fn unavailable(v: &Value, reasons: Option<&Value>) -> Option<String> {
+    if let Some(r) = v.get("unavailable") {
+        return Some(r.as_str().map_or_else(|| r.to_string(), str::to_owned));
+    }
+    v.get("unavailable_ref")
+        .map(|k| crate::results::reason_of(reasons, k))
+}
+
 /// The value at `path` under `v` as a number; an object with an
 /// `unavailable` reason on the way gives that reason.
-fn number(v: &Value, path: &[&str]) -> Measure<f64> {
+fn number(v: &Value, path: &[&str], reasons: Option<&Value>) -> Measure<f64> {
+    field(v, path, reasons)?
+        .as_f64()
+        .ok_or_else(|| format!("{} is not a number", path.join(".")))
+}
+
+/// The value at `path` under `v` as an unsigned integer, as [`number`].
+fn whole(v: &Value, path: &[&str], reasons: Option<&Value>) -> Measure<u64> {
+    field(v, path, reasons)?
+        .as_u64()
+        .ok_or_else(|| format!("{} is not an unsigned integer", path.join(".")))
+}
+
+/// The value at `path` under `v`; an object with an `unavailable` reason
+/// on the way gives that reason.
+fn field<'v>(v: &'v Value, path: &[&str], reasons: Option<&Value>) -> Measure<&'v Value> {
     let mut cur = v;
     for (i, k) in path.iter().enumerate() {
-        if let Some(r) = cur.get("unavailable") {
-            return Err(r.as_str().map_or_else(|| r.to_string(), str::to_owned));
+        if let Some(r) = unavailable(cur, reasons) {
+            return Err(r);
         }
         cur = cur
             .get(*k)
             .ok_or_else(|| format!("{} is not in the results file", path[..=i].join(".")))?;
     }
-    if let Some(r) = cur.get("unavailable") {
-        return Err(r.as_str().map_or_else(|| r.to_string(), str::to_owned));
+    if let Some(r) = unavailable(cur, reasons) {
+        return Err(r);
     }
-    cur.as_f64()
-        .ok_or_else(|| format!("{} is not a number", path.join(".")))
+    Ok(cur)
 }
 
-/// The sum over the storage kinds of `fields`.
-fn storage_sum(resources: &Value, fields: &[&str]) -> Measure<f64> {
+/// The sum over the storage kinds of `fields`; a kind left out (all its
+/// counts zero, `crate::results`, Compact task runs) adds nothing.
+fn storage_sum(resources: &Value, fields: &[&str], reasons: Option<&Value>) -> Measure<f64> {
     let storage = resources
         .get("storage")
         .ok_or("resources.storage is not in the results file")?;
-    if let Some(r) = storage.get("unavailable") {
-        return Err(r.as_str().map_or_else(|| r.to_string(), str::to_owned));
+    if let Some(r) = unavailable(storage, reasons) {
+        return Err(r);
     }
     let kinds = storage
         .get("kinds")
@@ -282,36 +343,70 @@ fn storage_sum(resources: &Value, fields: &[&str]) -> Measure<f64> {
 }
 
 impl Sample {
-    /// Reads a `task_stat` line.
+    /// Reads a `task_stat` line in the full form.
     ///
     /// # Errors
     ///
     /// A missing or malformed required field.
     pub fn from_json(v: &Value) -> Result<Sample, String> {
+        Sample::from_json_in(v, &Value::Null)
+    }
+
+    /// Reads a `task_stat` line of the results file whose `run` line is
+    /// `header`, in the full or the compact form (`crate::results`,
+    /// Compact task runs): the same sample as from
+    /// `crate::results::expand`ed line.
+    ///
+    /// # Errors
+    ///
+    /// A missing or malformed required field.
+    pub fn from_json_in(v: &Value, header: &Value) -> Result<Sample, String> {
+        let reasons = header.get("reasons");
         let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
         let u = |k: &str| {
             v.get(k)
                 .and_then(Value::as_u64)
                 .ok_or_else(|| format!("task_stat without {k}"))
         };
-        let r = v.get("resources").cloned().unwrap_or(Value::Null);
+        let null = Value::Null;
+        let r = v.get("resources").unwrap_or(&null);
         let mut metrics = BTreeMap::new();
         metrics.insert(Metric::Time, Ok(as_f64(u("elapsed_ns")?)));
         metrics.insert(
             Metric::Cpu,
-            number(&r, &["cpu", "user_us"]).and_then(|a| Ok(a + number(&r, &["cpu", "sys_us"])?)),
+            number(r, &["cpu", "user_us"], reasons)
+                .and_then(|a| Ok(a + number(r, &["cpu", "sys_us"], reasons)?)),
         );
-        metrics.insert(Metric::HeapBytes, number(&r, &["alloc", "bytes"]));
-        metrics.insert(Metric::Allocations, number(&r, &["alloc", "count"]));
-        metrics.insert(Metric::HeapPeak, number(&r, &["alloc", "peak_bytes"]));
-        metrics.insert(Metric::ReadBytes, number(&r, &["io", "read_bytes"]));
-        metrics.insert(Metric::WriteBytes, number(&r, &["io", "write_bytes"]));
-        metrics.insert(Metric::StorageOps, storage_sum(&r, &["reads", "writes"]));
+        metrics.insert(Metric::HeapBytes, number(r, &["alloc", "bytes"], reasons));
+        metrics.insert(Metric::Allocations, number(r, &["alloc", "count"], reasons));
+        // The peak above the run's start (rmp #275): the absolute peak
+        // holds whatever the process kept live before the run.
+        metrics.insert(
+            Metric::HeapPeak,
+            number(r, &["alloc", "peak_above_start_bytes"], reasons),
+        );
+        metrics.insert(Metric::ReadBytes, storage_sum(r, &["read_bytes"], reasons));
+        metrics.insert(
+            Metric::WriteBytes,
+            storage_sum(r, &["write_bytes"], reasons),
+        );
+        metrics.insert(
+            Metric::StorageOps,
+            storage_sum(r, &["reads", "writes"], reasons),
+        );
         metrics.insert(
             Metric::Syncs,
-            storage_sum(&r, &["sync_data"])
-                .and_then(|a| Ok(a + number(&r, &["storage", "sync_dir"])?)),
+            storage_sum(r, &["sync_data"], reasons)
+                .and_then(|a| Ok(a + number(r, &["storage", "sync_dir"], reasons)?)),
         );
+        let shared = v.get("shared").and_then(Value::as_bool).unwrap_or(false);
+        if shared {
+            for (m, x) in &mut metrics {
+                if *m != Metric::Time {
+                    *x = Err(SHARED_NOT_COMPARED.to_owned());
+                }
+            }
+        }
         Ok(Sample {
             name: s("name").ok_or("task_stat without name")?,
             round: v.get("round").and_then(Value::as_u64),
@@ -322,9 +417,94 @@ impl Sample {
             elapsed_ns: u("elapsed_ns")?,
             outcome: s("outcome").ok_or("task_stat without outcome")?,
             message: s("message"),
-            shared: v.get("shared").and_then(Value::as_bool).unwrap_or(false),
+            shared,
+            clock_edges: {
+                let f = |k: &str| {
+                    r.get("framework")
+                        .and_then(|f| f.get(k))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                };
+                (f("clock_edges"), f("clock_edge_ns"))
+            },
+            start_up: whole(r, &["alloc", "start_up_count"], reasons)
+                .and_then(|n| Ok((n, whole(r, &["alloc", "start_up_bytes"], reasons)?))),
             metrics,
         })
+    }
+
+    /// The sample of a task run's statistics: the sample
+    /// [`Sample::from_json`] reads from its `task_stat` line
+    /// (`crate::results::stats_json`), without the line (rmp #264; the
+    /// equality is tested).
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn from_stats(st: &crate::stats::TaskStats) -> Sample {
+        let r = &st.resources;
+        let alloc = |f: fn(&crate::probes::alloc::AllocDelta) -> Measure<f64>| {
+            r.alloc.as_ref().map_err(Clone::clone).and_then(f)
+        };
+        let storage = |f: fn(&crate::probes::storage::KindCounts) -> u64| {
+            r.storage
+                .as_ref()
+                .map_err(Clone::clone)
+                .map(|s| s.kinds.iter().map(|k| f(k) as f64).sum::<f64>())
+        };
+        let mut metrics = BTreeMap::new();
+        metrics.insert(Metric::Time, Ok(as_f64(st.elapsed_ns)));
+        metrics.insert(
+            Metric::Cpu,
+            r.cpu
+                .as_ref()
+                .map_err(Clone::clone)
+                .map(|c| c.user_us as f64 + c.sys_us as f64),
+        );
+        metrics.insert(Metric::HeapBytes, alloc(|a| Ok(as_f64(a.bytes))));
+        metrics.insert(Metric::Allocations, alloc(|a| Ok(as_f64(a.count))));
+        metrics.insert(
+            Metric::HeapPeak,
+            alloc(|a| a.peak_above_start_measured().map(as_f64)),
+        );
+        metrics.insert(Metric::ReadBytes, storage(|k| k.read_bytes));
+        metrics.insert(Metric::WriteBytes, storage(|k| k.write_bytes));
+        metrics.insert(Metric::StorageOps, storage(|k| k.reads + k.writes));
+        metrics.insert(
+            Metric::Syncs,
+            storage(|k| k.syncs)
+                .and_then(|a| Ok(a + as_f64(r.storage.as_ref().map_err(Clone::clone)?.sync_dir))),
+        );
+        if st.shared {
+            for (m, x) in &mut metrics {
+                if *m != Metric::Time {
+                    *x = Err(SHARED_NOT_COMPARED.to_owned());
+                }
+            }
+        }
+        Sample {
+            name: st.name.clone(),
+            round: st.round.map(|r| r as u64),
+            label: st
+                .label
+                .as_ref()
+                .map(|l| (l.category.clone(), l.task.clone())),
+            thread: st.thread.clone(),
+            run: st.run_num,
+            start_ns: st.start_ns,
+            elapsed_ns: st.elapsed_ns,
+            outcome: st.outcome.kind().to_owned(),
+            message: st.outcome.message().map(str::to_owned),
+            shared: st.shared,
+            clock_edges: r
+                .framework
+                .as_ref()
+                .map_or((0, 0), |f| (f.clock_edges, f.clock_edge_ns)),
+            start_up: r
+                .alloc
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(crate::probes::alloc::AllocDelta::start_up),
+            metrics,
+        }
     }
 
     /// Whether the run completed.
@@ -379,6 +559,9 @@ pub struct ProcessResults {
     /// The cache diagnosis and attribution of the process
     /// ([`crate::history::diagnosis`]).
     pub diagnosis: Value,
+    /// The `end` line (the measured framework time between runs, rmp
+    /// #272).
+    pub end: Value,
 }
 
 impl ProcessResults {
@@ -427,11 +610,13 @@ impl ProcessResults {
         Ok((out, rest))
     }
 
-    /// Takes one line of a results file into `self`.
-    fn take_line(&mut self, l: &Value) -> Result<(), String> {
+    /// Takes one line of a results file into `self`; a task run is read
+    /// with the reasons of the `run` line taken before it.
+    pub(crate) fn take_line(&mut self, l: &Value) -> Result<(), String> {
         match l.get("type").and_then(Value::as_str) {
             Some("run") => self.header = l.clone(),
-            Some("task_stat") => self.samples.push(Sample::from_json(l)?),
+            Some("end") => self.end = l.clone(),
+            Some("task_stat") => self.samples.push(Sample::from_json_in(l, &self.header)?),
             Some("check") => {
                 let k = l
                     .get("key")
@@ -573,6 +758,12 @@ pub struct TaskValue {
     pub warm_skip_not_applied: bool,
     /// Whether a kept run's figures were shared with concurrent tasks.
     pub shared: bool,
+    /// The window edges read with two clocks, and their measured CPU, ns,
+    /// of the kept run with the most (rmp #304, #346).
+    pub clock_edges: (u64, u64),
+    /// The start-up allocations (count, bytes) of the kept run with the
+    /// most (rmp #333, #337), or why a kept run's are not known.
+    pub start_up: Measure<(u64, u64)>,
     /// The median of each metric over the kept runs; unavailable with the
     /// reason, also when no run was kept.
     pub values: BTreeMap<Metric, Measure<f64>>,
@@ -721,6 +912,8 @@ pub fn summarize(samples: &[Sample], p: &InProcess) -> ProcessSummary {
                 dropped: d,
                 warm_skip_not_applied,
                 shared: kept.iter().any(|s| s.shared),
+                clock_edges: kept.iter().map(|s| s.clock_edges).max().unwrap_or((0, 0)),
+                start_up: most(kept.iter().map(|s| &s.start_up)),
                 values,
             },
         );
@@ -842,14 +1035,18 @@ impl Side {
     }
 }
 
-/// The significance test of two sides (luceneutil `benchUtil.py:1516-1572`).
+/// The significance test of two sides (luceneutil `benchUtil.py:1516-1572`,
+/// with the Student *t* tail; rmp #273).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Comparison {
     /// √((*s*b² + *s*c²) / 2), when tested.
     pub pooled_sd: Option<f64>,
     /// *t*, when tested (infinite when the pooled deviation is 0).
     pub t: Option<f64>,
-    /// *p* = 1 − erf(*t*/√2); 1 when not tested, as luceneutil.
+    /// Degrees of freedom of *t*, 2*n* − 2, when tested.
+    pub df: Option<u64>,
+    /// *p*: the two-sided Student *t* tail of *t* at `df`; 1 when not
+    /// tested, as luceneutil.
     pub p: f64,
     /// `Err(reason)` when no test is possible.
     pub tested: Result<(), String>,
@@ -866,21 +1063,77 @@ pub struct Comparison {
 /// The significance level (luceneutil `benchUtil.py:1530`).
 pub const ALPHA: f64 = 0.05;
 
+/// The two-sided tail of Student's *t* distribution with `df` degrees of
+/// freedom, P(|*T*| ≥ |*t*|) (rmp #273): 1 − *A*(*t* | ν) by the closed
+/// forms for an integer ν of Abramowitz and Stegun, *Handbook of
+/// Mathematical Functions* (1964, US government work), 26.7.3 (ν even)
+/// and 26.7.4 (ν odd), with θ = arctan(*t* / √ν):
+///
+/// * ν even: *A* = sin θ (1 + ½ cos²θ + (1·3)/(2·4) cos⁴θ + … +
+///   (1·3···(ν−3))/(2·4···(ν−2)) cos^(ν−2) θ);
+/// * ν = 1: *A* = 2θ/π;
+/// * ν odd > 1: *A* = (2/π)(θ + sin θ cos θ (1 + ⅔ cos²θ + … +
+///   (2·4···(ν−3))/(3·5···(ν−2)) cos^(ν−3) θ)).
+///
+/// These are the regularised incomplete beta function
+/// *I*_*x*(ν/2, ½), *x* = ν / (ν + *t*²), at integer ν, summed exactly;
+/// the test's ν = 2*n* − 2 is always an integer. Derived from the
+/// formulas, no code copied. `df` 0 or a NaN *t* gives 1.
+#[must_use]
+pub fn student_t_two_sided(t: f64, df: u64) -> f64 {
+    if df == 0 || t.is_nan() {
+        return 1.0;
+    }
+    if t.is_infinite() {
+        return 0.0;
+    }
+    let t = t.abs();
+    let nu = as_f64(df);
+    let r = nu + t * t;
+    let cos2 = nu / r;
+    let sin = t / r.sqrt();
+    let a = if df.is_multiple_of(2) {
+        let (mut term, mut sum) = (1.0, 1.0);
+        for k in 1..df / 2 {
+            let k = as_f64(k);
+            term *= (2.0 * k - 1.0) / (2.0 * k) * cos2;
+            sum += term;
+        }
+        sin * sum
+    } else {
+        let theta = (t / nu.sqrt()).atan();
+        if df == 1 {
+            2.0 * theta / std::f64::consts::PI
+        } else {
+            let (mut term, mut sum) = (1.0, 1.0);
+            for k in 1..df.div_ceil(2) - 1 {
+                let k = as_f64(k);
+                term *= (2.0 * k) / (2.0 * k + 1.0) * cos2;
+                sum += term;
+            }
+            2.0 / std::f64::consts::PI * (theta + sin * cos2.sqrt() * sum)
+        }
+    };
+    (1.0 - a).clamp(0.0, 1.0)
+}
+
 /// Compares baseline `b` with candidate `c` (module documentation).
 #[must_use]
 pub fn significance(b: &Moments, c: &Moments) -> Comparison {
     let sb = b.sd.unwrap_or(0.0);
     let sc = c.sd.unwrap_or(0.0);
-    let (p, t, pooled_sd, tested) = if (sb != 0.0 || sc != 0.0) && b.n == c.n {
+    let (p, t, df, pooled_sd, tested) = if (sb != 0.0 || sc != 0.0) && b.n == c.n {
         let s = f64::sqrt((sb * sb + sc * sc) / 2.0);
         let t = if s != 0.0 && b.n != 0 {
             (c.mean - b.mean).abs() / (s * f64::sqrt(2.0 / as_f64(b.n)))
         } else {
             f64::INFINITY
         };
+        let df = 2 * b.n - 2;
         (
-            1.0 - libm::erf(t / std::f64::consts::SQRT_2),
+            student_t_two_sided(t, df),
             Some(t),
+            Some(df),
             Some(s),
             Ok(()),
         )
@@ -892,7 +1145,7 @@ pub fn significance(b: &Moments, c: &Moments) -> Comparison {
         } else {
             "both standard deviations are 0".to_owned()
         };
-        (1.0, None, None, Err(reason))
+        (1.0, None, None, None, Err(reason))
     };
     let pct = (b.mean != 0.0).then(|| 100.0 * (c.mean - b.mean) / b.mean);
     let hi_b = b.mean + sb;
@@ -900,6 +1153,7 @@ pub fn significance(b: &Moments, c: &Moments) -> Comparison {
     Comparison {
         pooled_sd,
         t,
+        df,
         p,
         significant: tested.is_ok() && p <= ALPHA,
         tested,
@@ -958,7 +1212,9 @@ impl Comparison {
         json!({
             "pooled_sd": self.pooled_sd,
             "t": self.t.map(|t| if t.is_finite() { json!(t) } else { json!("inf") }),
+            "df": self.df,
             "p": self.p,
+            "p_method": "two-sided Student t, df = 2n - 2 (rmp #273)",
             "tested": self.tested.is_ok(),
             "not_tested_reason": self.tested.as_ref().err(),
             "significant": self.significant,
@@ -1032,6 +1288,114 @@ pub fn verify(sets: &[CheckSet]) -> Result<Verification, String> {
     })
 }
 
+/// What one competitor process's results say about its probes (rmp
+/// #276): its calibration (TS-30 Measurement model, Probe overhead) and
+/// the framework time between runs it measured (rmp #272).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProbeFloor {
+    /// Median elapsed time of an empty probe interval, ns: inside every
+    /// run's time.
+    pub empty_interval_ns: Measure<u64>,
+    /// Median process CPU an empty interval shows, µs.
+    pub residual_cpu_us: Measure<i64>,
+    /// The measured framework work per run outside its window: median
+    /// elapsed ns, median CPU ns, runs (rmp #272, #284, #291).
+    pub framework: Measure<(u64, u64, u64)>,
+}
+
+impl ProbeFloor {
+    /// Reads the calibration of a results file's `run` line and the
+    /// framework figures of its `end` line.
+    #[must_use]
+    pub fn of(header: &Value, end: &Value) -> ProbeFloor {
+        let cal = &header["calibration"];
+        let missing = |what: &str| format!("the results file has no calibration {what}");
+        let fw = &end["framework_between_runs"];
+        ProbeFloor {
+            empty_interval_ns: cal["empty_interval_ns"]
+                .as_u64()
+                .ok_or_else(|| missing("empty_interval_ns")),
+            residual_cpu_us: cal["residual"]["cpu_us"]
+                .as_i64()
+                .ok_or_else(|| missing("residual.cpu_us")),
+            framework: match (
+                fw["elapsed_ns"]["p50"].as_u64(),
+                // rmp #284: `cpu_ns`; a file written before it holds
+                // `cpu_us` (getrusage(RUSAGE_THREAD), in µs).
+                fw["cpu_ns"]["p50"]
+                    .as_u64()
+                    .or_else(|| fw["cpu_us"]["p50"].as_u64().map(|us| us * 1000)),
+                fw["runs"].as_u64(),
+            ) {
+                (Some(e), Some(c), Some(n)) => Ok((e, c, n)),
+                _ => Err("the results file has no framework_between_runs (rmp #272)".to_owned()),
+            },
+        }
+    }
+}
+
+/// Whether a side's value of `metric` may be compared under the probe
+/// guards of its processes (rmp #276), as `run`'s report applies them
+/// (`batch`: a run shorter than [`crate::probes::calibrate::BATCH_FACTOR`]
+/// empty probe intervals; the attribution's CPU floor: CPU below 100 × the
+/// residual CPU of an empty interval). The largest floor over the side's
+/// processes applies. Only time and CPU have a guard.
+///
+/// # Errors
+///
+/// The reason the value is not tested, with its figures.
+pub fn probe_guard(
+    metric: Metric,
+    mean: f64,
+    side: &str,
+    floors: &[ProbeFloor],
+) -> Result<(), String> {
+    let factor = crate::probes::calibrate::BATCH_FACTOR;
+    match metric {
+        Metric::Time => {
+            let mut empty = 0;
+            for f in floors {
+                empty = empty.max(
+                    f.empty_interval_ns
+                        .clone()
+                        .map_err(|e| format!("{side}: the probe guard cannot be checked: {e}"))?,
+                );
+            }
+            let floor = as_f64(factor * empty);
+            if mean < floor {
+                return Err(format!(
+                    "{side}: shorter than 100 empty probe intervals ({:.3} µs < 100 × {empty} ns, \
+                     the calibration's empty interval): the probe is at least 1 % of it; batch \
+                     it as {{ X > : N",
+                    mean / 1e3
+                ));
+            }
+            Ok(())
+        }
+        Metric::Cpu => {
+            let mut residual = 0;
+            for f in floors {
+                residual = residual.max(
+                    f.residual_cpu_us
+                        .clone()
+                        .map_err(|e| format!("{side}: the probe guard cannot be checked: {e}"))?,
+                );
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let floor = (factor as i64 * residual) as f64;
+            if residual > 0 && mean < floor {
+                return Err(format!(
+                    "{side}: CPU below 100 × the probe residual ({mean:.1} µs < 100 × {residual} \
+                     µs of process CPU an empty probe interval shows): process CPU accounting \
+                     (getrusage) cannot resolve it; batch it as {{ X > : N"
+                ));
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 /// One competitor of a report.
 #[derive(Debug, Clone)]
 pub struct Competitor {
@@ -1054,6 +1418,8 @@ pub struct Competitor {
     /// The `lpg` commits its processes report (one, unless a build
     /// changed mid-run).
     pub commits: BTreeSet<String>,
+    /// Each process's probe calibration, in iteration order (rmp #276).
+    pub probes: Vec<ProbeFloor>,
 }
 
 /// One row of a report: a task or a category, one metric.
@@ -1071,6 +1437,47 @@ pub struct Row {
     pub comparison: Option<Comparison>,
     /// Whether a kept run's figures were shared with concurrent tasks.
     pub shared: bool,
+    /// The window edges read with two clocks, and their measured CPU, ns,
+    /// of the task's kept run with the most, baseline and candidate (rmp
+    /// #304, #346); 0 for a category.
+    pub clock_edges: [(u64, u64); 2],
+    /// The start-up allocations (count, bytes) of the task's kept run with
+    /// the most, baseline and candidate (rmp #333, #337), or why a kept
+    /// run's are not known; 0 for a category.
+    pub start_up: [Measure<(u64, u64)>; 2],
+}
+
+/// The largest of `xs` (count, then bytes), or the first reason one is not
+/// known; (0, 0) for none.
+fn most<'a>(xs: impl Iterator<Item = &'a Measure<(u64, u64)>>) -> Measure<(u64, u64)> {
+    let mut m = (0, 0);
+    for x in xs {
+        m = m.max(x.clone()?);
+    }
+    Ok(m)
+}
+
+/// The start-up allocations of the kept run of task `key` with the most
+/// over `summaries` (rmp #333, #337).
+fn start_up_of(summaries: &[ProcessSummary], key: &str) -> Measure<(u64, u64)> {
+    most(
+        summaries
+            .iter()
+            .filter_map(|s| s.tasks.get(key))
+            .map(|t| &t.start_up),
+    )
+}
+
+/// The window edges read with two clocks, and their measured CPU, of
+/// the kept run of task `key` with the most over `summaries` (rmp #304,
+/// #346).
+fn edges_of(summaries: &[ProcessSummary], key: &str) -> (u64, u64) {
+    summaries
+        .iter()
+        .filter_map(|s| s.tasks.get(key))
+        .map(|t| t.clock_edges)
+        .max()
+        .unwrap_or((0, 0))
 }
 
 fn across(
@@ -1109,9 +1516,11 @@ fn across(
 }
 
 /// The rows of a comparison: every category, then every task, each with
-/// every metric.
+/// every metric; a comparison that fails a probe guard of either
+/// competitor ([`probe_guard`]) is not tested, with the reason.
 #[must_use]
-pub fn rows(baseline: &[ProcessSummary], candidate: &[ProcessSummary]) -> Vec<Row> {
+pub fn rows(baseline_c: &Competitor, candidate_c: &Competitor) -> Vec<Row> {
+    let (baseline, candidate) = (&baseline_c.summaries[..], &candidate_c.summaries[..]);
     let mut cats = BTreeSet::new();
     let mut tasks = BTreeSet::new();
     for s in baseline.iter().chain(candidate) {
@@ -1133,7 +1542,28 @@ pub fn rows(baseline: &[ProcessSummary], candidate: &[ProcessSummary]) -> Vec<Ro
             };
             let (b, c) = (side(b), side(c));
             let comparison = match (&b, &c) {
-                (Ok(b), Ok(c)) => Some(significance(&b.moments, &c.moments)),
+                (Ok(b), Ok(c)) => {
+                    let mut cmp = significance(&b.moments, &c.moments);
+                    let guard =
+                        probe_guard(metric, b.moments.mean, &baseline_c.name, &baseline_c.probes)
+                            .and_then(|()| {
+                                probe_guard(
+                                    metric,
+                                    c.moments.mean,
+                                    &candidate_c.name,
+                                    &candidate_c.probes,
+                                )
+                            });
+                    if let Err(e) = guard {
+                        cmp.tested = Err(e);
+                        cmp.significant = false;
+                        cmp.p = 1.0;
+                        cmp.t = None;
+                        cmp.df = None;
+                        cmp.pooled_sd = None;
+                    }
+                    Some(cmp)
+                }
                 _ => None,
             };
             out.push(Row {
@@ -1147,6 +1577,16 @@ pub fn rows(baseline: &[ProcessSummary], candidate: &[ProcessSummary]) -> Vec<Ro
                 candidate: c,
                 comparison,
                 shared,
+                clock_edges: if category {
+                    [(0, 0), (0, 0)]
+                } else {
+                    [edges_of(baseline, &key), edges_of(candidate, &key)]
+                },
+                start_up: if category {
+                    [Ok((0, 0)), Ok((0, 0))]
+                } else {
+                    [start_up_of(baseline, &key), start_up_of(candidate, &key)]
+                },
             });
         }
     }
@@ -1196,10 +1636,7 @@ pub struct Report {
 
 impl Report {
     fn rows(&self) -> Vec<Row> {
-        rows(
-            &self.competitors[0].summaries,
-            &self.competitors[1].summaries,
-        )
+        rows(&self.competitors[0], &self.competitors[1])
     }
 
     fn table(&self, rows: &[Row]) -> Vec<[String; 8]> {
@@ -1208,10 +1645,39 @@ impl Report {
             .map(|r| {
                 let mut notes = Vec::new();
                 if r.shared {
-                    notes.push("shared with concurrent tasks");
+                    notes.push("shared with concurrent tasks".to_owned());
                 }
                 if tmpfs && r.metric.io() {
-                    notes.push("tmpfs: not representative");
+                    notes.push("tmpfs: not representative".to_owned());
+                }
+                // rmp #304: framework CPU in no section, in the CPU figure.
+                if r.metric == Metric::Cpu && r.clock_edges.iter().any(|e| e.0 > 0) {
+                    for (c, (n, ns)) in self.competitors.iter().zip(r.clock_edges) {
+                        notes.push(format!(
+                            "{}: {} per run, framework CPU, not subtracted",
+                            c.name,
+                            crate::report::clock_edges_note(n, ns),
+                        ));
+                    }
+                }
+                // rmp #337: std's start-up of framework threads, in the
+                // allocation figures (rmp #333).
+                if matches!(r.metric, Metric::Allocations | Metric::HeapBytes) {
+                    let sides = [&r.baseline, &r.candidate];
+                    for ((c, side), su) in self.competitors.iter().zip(sides).zip(&r.start_up) {
+                        match (side, su) {
+                            (Ok(_), Ok((n, b))) if *n > 0 => notes.push(format!(
+                                "{}: {} in the kept run with the most, in the figure, not \
+                                 subtracted",
+                                c.name,
+                                crate::report::start_up_text(*n, *b),
+                            )),
+                            (Ok(_), Err(e)) => {
+                                notes.push(format!("{}: threadStartUp n/a ({e})", c.name));
+                            }
+                            _ => {}
+                        }
+                    }
                 }
                 let (pct, p, verdict) = match &r.comparison {
                     Some(c) => (c.pct_text(), c.p_text(), c.verdict()),
@@ -1267,6 +1733,7 @@ impl Report {
                 p.warm_skip,
                 p.slow_skip_pct
             ));
+            l.push(probe_line(c));
             for w in &c.warnings {
                 l.push(format!("NOISE ({}): {w}", c.name));
             }
@@ -1277,6 +1744,8 @@ impl Report {
                 ));
             }
         }
+        // rmp #294: what the CPU figures hold of the metrics sink.
+        l.push(crate::report::METRICS_SINK_CPU.to_owned());
         let v = &self.verification;
         if v.verified == 0 && v.partial.is_empty() {
             l.push(
@@ -1470,6 +1939,11 @@ impl Report {
                     "candidate": side(&r.candidate),
                     "comparison": r.comparison.as_ref().map(Comparison::json),
                     "shared": r.shared,
+                    "clock_edges": r.clock_edges,
+                    "start_up": r.start_up.iter().map(|s| match s {
+                        Ok((n, b)) => json!({ "count": n, "bytes": b }),
+                        Err(e) => json!({ "unavailable": e }),
+                    }).collect::<Vec<_>>(),
                     "tmpfs_not_representative": tmpfs && r.metric.io(),
                 })
             })
@@ -1481,6 +1955,7 @@ impl Report {
                 "warmup_ns": c.params.warmup_ns, "warm_skip": c.params.warm_skip,
                 "slow_skip_pct": c.params.slow_skip_pct,
                 "warnings": c.warnings, "tmpfs": c.tmpfs, "commits": c.commits,
+                "probe_overhead": probe_line(c),
                 "drops_and_failures": self.drop_lines().into_iter()
                     .filter(|l| l.starts_with(&format!("{}:", c.name))).collect::<Vec<_>>(),
             })
@@ -1508,6 +1983,52 @@ impl Report {
     }
 }
 
+/// The probe residual line of a competitor (rmp #276): the calibration's
+/// empty interval and residual CPU over its processes, the framework time
+/// between runs it measured (rmp #272), and the guards they set.
+fn probe_line(c: &Competitor) -> String {
+    fn range<T: Copy + Ord + std::fmt::Display>(v: &[Measure<T>]) -> String {
+        let ok: Vec<T> = v.iter().filter_map(|x| x.as_ref().ok().copied()).collect();
+        match (ok.iter().min(), ok.iter().max()) {
+            (Some(a), Some(b)) if ok.len() == v.len() && a == b => format!("{a}"),
+            (Some(a), Some(b)) if ok.len() == v.len() => format!("{a}-{b}"),
+            _ => v
+                .iter()
+                .find_map(|x| x.as_ref().err())
+                .map_or_else(|| "n/a: no process yet".to_owned(), |e| format!("n/a: {e}")),
+        }
+    }
+    let empty: Vec<Measure<u64>> = c
+        .probes
+        .iter()
+        .map(|p| p.empty_interval_ns.clone())
+        .collect();
+    let cpu: Vec<Measure<i64>> = c.probes.iter().map(|p| p.residual_cpu_us.clone()).collect();
+    let fw_e: Vec<Measure<u64>> = c
+        .probes
+        .iter()
+        .map(|p| p.framework.clone().map(|f| f.0))
+        .collect();
+    let fw_c: Vec<Measure<u64>> = c
+        .probes
+        .iter()
+        .map(|p| p.framework.clone().map(|f| f.1))
+        .collect();
+    format!(
+        "{}: probe overhead inside each run (calibration medians, range over {} processes): \
+         empty interval {} ns, residual CPU {} µs; framework between runs (measured, rmp #272): \
+         median {} ns elapsed, {} ns CPU per run (the process's CPU in serial sections, rmp \
+         #291); not tested: times shorter than 100 empty intervals and CPU below \
+         100 × the residual (rmp #276)",
+        c.name,
+        c.probes.len(),
+        range(&empty),
+        range(&cpu),
+        range(&fw_e),
+        range(&fw_c),
+    )
+}
+
 /// `k=v, k=v`.
 #[must_use]
 pub fn sets_text(sets: &[(String, String)]) -> String {
@@ -1515,4 +2036,358 @@ pub fn sets_text(sets: &[(String, String)]) -> String {
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Why a comparison's profiles come from extra processes (rmp #317,
+/// DECISION on that task), stated with every profile section.
+pub const PROFILE_NOTE: &str = "one extra profiled process per competitor after the measured \
+     iterations, on one seed for both; kept out of every figure, p-value and verdict above and out \
+     of the history: the profilers slow a run 3.6-11.7x (rmp #307 DECISION 2760), so their runs \
+     are not compared. luceneutil profiles its measured processes (benchUtil.py:1022 @ 0617f58)";
+
+/// One competitor's profile of `compare --profile cpu|heap` (rmp #317).
+#[derive(Debug, Clone)]
+pub struct SideProfile {
+    /// `baseline` or `candidate`.
+    pub name: String,
+    /// The profiled process's results directory.
+    pub dir: String,
+    /// The profiled process's log (the profiler's own messages).
+    pub log: String,
+    /// Its `hotspots.json` ([`crate::attrib::hot::post_process`]), or why
+    /// it is unavailable.
+    pub hotspots: Result<Value, String>,
+    /// lpg-bench's warnings in the profiled process's log (a build
+    /// without frame pointers).
+    pub warnings: Vec<String>,
+}
+
+/// The profiles of both competitors (rmp #317), printed after the
+/// comparison's figures, the top functions (cpu) or allocation sites
+/// (heap) of each named task side by side.
+#[derive(Debug, Clone)]
+pub struct ProfileReport {
+    /// `cpu` or `heap`.
+    pub profiler: String,
+    /// The seed of the profiled processes.
+    pub seed: String,
+    /// How the profile treats inlined functions: the CPU profiles'
+    /// `inline_frames` ([`crate::profile::INLINE_NOTE`]) or
+    /// [`crate::profile::HEAP_INLINE_NOTE`].
+    pub inline_note: String,
+    /// Baseline and candidate.
+    pub sides: [SideProfile; 2],
+}
+
+/// One task of one competitor's profile: its totals line and its ranked
+/// lists, each `(label, entries)` with `(percent or bytes text, name)`.
+struct TaskProfile {
+    total: String,
+    lists: Vec<(&'static str, Vec<(String, String)>)>,
+    json: Value,
+}
+
+impl ProfileReport {
+    fn heap(&self) -> bool {
+        self.profiler == "heap"
+    }
+
+    /// The task profiles of `side`, by task name.
+    fn tasks(&self, side: &SideProfile) -> BTreeMap<String, TaskProfile> {
+        let Ok(h) = &side.hotspots else {
+            return BTreeMap::new();
+        };
+        let pairs = |v: &Value| -> Vec<(String, u64)> {
+            v.as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|p| Some((p.get(0)?.as_str()?.to_owned(), p.get(1)?.as_u64()?)))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut out = BTreeMap::new();
+        for t in h["tasks"].as_array().into_iter().flatten() {
+            let Some(name) = t["task"].as_str() else {
+                continue;
+            };
+            let tp = if self.heap() {
+                let (n, b) = (
+                    t["allocations"].as_u64().unwrap_or(0),
+                    t["bytes"].as_u64().unwrap_or(0),
+                );
+                let (fn_, fb) = (
+                    t["framework_allocations"].as_u64().unwrap_or(0),
+                    t["framework_bytes"].as_u64().unwrap_or(0),
+                );
+                // rmp #332: the allocations outside Rust's global
+                // allocator, as `run --profile heap` prints them (rmp
+                // #328); a profile from before rmp #328 has none.
+                let outside = match (
+                    t["outside_allocations"].as_u64(),
+                    t["outside_bytes"].as_u64(),
+                ) {
+                    (Some(on), Some(ob)) => {
+                        format!("{on} allocations, {ob} B")
+                    }
+                    _ => "n/a (the profile's hotspots.json holds no outside totals)".to_owned(),
+                };
+                let by_bytes = pairs(&t["by_bytes"]);
+                let by_count = pairs(&t["by_count"]);
+                TaskProfile {
+                    total: format!(
+                        "{n} allocations, {b} B (framework's, apart: {fn_} allocations, {fb} B; \
+                         outside Rust's global allocator (libc's own), apart: {outside})"
+                    ),
+                    lists: vec![
+                        (
+                            "bytes",
+                            by_bytes
+                                .iter()
+                                .map(|(s, v)| (format!("{v} B"), s.clone()))
+                                .collect(),
+                        ),
+                        (
+                            "count",
+                            by_count
+                                .iter()
+                                .map(|(s, v)| (format!("{v}"), s.clone()))
+                                .collect(),
+                        ),
+                    ],
+                    json: json!({ "allocations": n, "bytes": b, "framework_allocations": fn_,
+                        "framework_bytes": fb,
+                        "outside_allocations": t["outside_allocations"].as_u64(),
+                        "outside_bytes": t["outside_bytes"].as_u64(),
+                        "by_bytes": by_bytes, "by_count": by_count,
+                        "inline_frames": self.inline_note }),
+                }
+            } else {
+                let samples = t["samples"].as_u64().unwrap_or(0);
+                #[allow(clippy::cast_precision_loss)]
+                let pct = |c: u64| format!("{:.1} %", 100.0 * c as f64 / samples.max(1) as f64);
+                let selfs = pairs(&t["self"]);
+                let incl = pairs(&t["inclusive"]);
+                TaskProfile {
+                    total: format!("{samples} samples"),
+                    lists: vec![
+                        (
+                            "self",
+                            selfs.iter().map(|(f, c)| (pct(*c), f.clone())).collect(),
+                        ),
+                        (
+                            "inclusive",
+                            incl.iter().map(|(f, c)| (pct(*c), f.clone())).collect(),
+                        ),
+                    ],
+                    json: json!({ "samples": samples, "self": selfs, "inclusive": incl,
+                        "inline_frames": self.inline_note }),
+                }
+            };
+            out.insert(name.to_owned(), tp);
+        }
+        out
+    }
+
+    /// Every task name of either side.
+    fn names(per: &[BTreeMap<String, TaskProfile>; 2]) -> BTreeSet<String> {
+        per.iter().flat_map(|m| m.keys().cloned()).collect()
+    }
+
+    /// The text of a side that has no profile of `task`.
+    fn absent(&self, side: &SideProfile) -> String {
+        match &side.hotspots {
+            Err(e) => format!("unavailable: {e}"),
+            Ok(_) if self.heap() => "no allocation in this task's runs".to_owned(),
+            Ok(_) => "no sample in this task's runs".to_owned(),
+        }
+    }
+
+    fn header_lines(&self) -> Vec<String> {
+        let what = if self.heap() {
+            format!(
+                "heaptrack: top {} allocation sites per task by bytes and by count; the \
+                 framework's allocations totalled apart (rmp #309)",
+                crate::attrib::hot::TOP_N
+            )
+        } else {
+            format!(
+                "perf record --call-graph fp: top {} functions per task by self and inclusive \
+                 samples; process-wide: a sample of overlapping runs counts in each",
+                crate::attrib::hot::TOP_N
+            )
+        };
+        let mut l = vec![
+            format!("{PROFILE_NOTE}; seed {}", self.seed),
+            what,
+            format!("inlined functions: {}", self.inline_note),
+        ];
+        for s in &self.sides {
+            l.push(match &s.hotspots {
+                Ok(_) => format!("{}: profiled process {}, log {}", s.name, s.dir, s.log),
+                Err(e) => format!("{}: profile unavailable: {e} (log {})", s.name, s.log),
+            });
+            for w in &s.warnings {
+                l.push(format!("{}: {w}", s.name));
+            }
+        }
+        l
+    }
+
+    /// The text section, appended to `compare.txt`.
+    #[must_use]
+    pub fn text(&self) -> String {
+        let per = [self.tasks(&self.sides[0]), self.tasks(&self.sides[1])];
+        let mut out = format!(
+            "\n------------> Profiles per competitor (compare --profile {})\n",
+            self.profiler
+        );
+        for l in self.header_lines() {
+            let _ = writeln!(out, "  {l}");
+        }
+        for task in Self::names(&per) {
+            let [b, c] = [per[0].get(&task), per[1].get(&task)];
+            let total = |t: Option<&TaskProfile>, s: &SideProfile| {
+                t.map_or_else(|| self.absent(s), |t| t.total.clone())
+            };
+            let _ = writeln!(
+                out,
+                "\n  Task {task}: {} {}; {} {}",
+                self.sides[0].name,
+                total(b, &self.sides[0]),
+                self.sides[1].name,
+                total(c, &self.sides[1])
+            );
+            let labels: Vec<&str> = b
+                .or(c)
+                .map(|t| t.lists.iter().map(|l| l.0).collect())
+                .unwrap_or_default();
+            for (li, label) in labels.iter().enumerate() {
+                let list = |t: Option<&TaskProfile>| -> Vec<String> {
+                    t.and_then(|t| t.lists.get(li))
+                        .map(|l| l.1.iter().map(|(v, n)| format!("{v:>14}  {n}")).collect())
+                        .unwrap_or_default()
+                };
+                let (lb, lc) = (list(b), list(c));
+                let w = lb
+                    .iter()
+                    .map(|s| s.chars().count())
+                    .max()
+                    .unwrap_or(0)
+                    .max(self.sides[0].name.len());
+                let _ = writeln!(
+                    out,
+                    "    {label:<9} {:<3} {:<w$} | {}",
+                    "#", self.sides[0].name, self.sides[1].name
+                );
+                for i in 0..lb.len().max(lc.len()) {
+                    let _ = writeln!(
+                        out,
+                        "    {:<9} {:<3} {:<w$} | {}",
+                        "",
+                        i + 1,
+                        lb.get(i).map_or("", String::as_str),
+                        lc.get(i).map_or("", String::as_str)
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    /// The Markdown section, appended to `compare.md`.
+    #[must_use]
+    pub fn markdown(&self) -> String {
+        let esc = |s: &str| s.replace('|', "\\|");
+        let per = [self.tasks(&self.sides[0]), self.tasks(&self.sides[1])];
+        let mut out = format!(
+            "\n## Profiles per competitor (`--profile {}`)\n\n",
+            self.profiler
+        );
+        for l in self.header_lines() {
+            let _ = writeln!(out, "* {}", esc(&l));
+        }
+        for task in Self::names(&per) {
+            let [b, c] = [per[0].get(&task), per[1].get(&task)];
+            let total = |t: Option<&TaskProfile>, s: &SideProfile| {
+                t.map_or_else(|| self.absent(s), |t| t.total.clone())
+            };
+            let _ = writeln!(
+                out,
+                "\n### Task `{}`\n\n* {}: {}\n* {}: {}",
+                esc(&task),
+                self.sides[0].name,
+                esc(&total(b, &self.sides[0])),
+                self.sides[1].name,
+                esc(&total(c, &self.sides[1]))
+            );
+            let labels: Vec<&str> = b
+                .or(c)
+                .map(|t| t.lists.iter().map(|l| l.0).collect())
+                .unwrap_or_default();
+            for (li, label) in labels.iter().enumerate() {
+                let list = |t: Option<&TaskProfile>| -> Vec<(String, String)> {
+                    t.and_then(|t| t.lists.get(li))
+                        .map(|l| l.1.clone())
+                        .unwrap_or_default()
+                };
+                let (lb, lc) = (list(b), list(c));
+                let _ = writeln!(
+                    out,
+                    "\n| # | {b} {label} | {b} | {c} {label} | {c} |\n|---|---|---|---|---|",
+                    b = self.sides[0].name,
+                    c = self.sides[1].name
+                );
+                for i in 0..lb.len().max(lc.len()) {
+                    let cell = |l: &[(String, String)]| {
+                        l.get(i).map_or_else(
+                            || (String::new(), String::new()),
+                            |(v, n)| (v.clone(), format!("`{}`", n.replace('`', "'"))),
+                        )
+                    };
+                    let ((vb, nb), (vc, nc)) = (cell(&lb), cell(&lc));
+                    let _ = writeln!(
+                        out,
+                        "| {} | {} | {} | {} | {} |",
+                        i + 1,
+                        vb,
+                        esc(&nb),
+                        vc,
+                        esc(&nc)
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    /// The JSON section, the `profile` member of `compare.json`.
+    #[must_use]
+    pub fn json(&self) -> Value {
+        let per = [self.tasks(&self.sides[0]), self.tasks(&self.sides[1])];
+        let side_json = |i: usize, task: &str| match per[i].get(task) {
+            Some(t) => t.json.clone(),
+            None => json!({ "unavailable": self.absent(&self.sides[i]),
+                "inline_frames": self.inline_note }),
+        };
+        let tasks: Vec<Value> = Self::names(&per)
+            .iter()
+            .map(|t| {
+                json!({ "task": t, self.sides[0].name.clone(): side_json(0, t),
+                    self.sides[1].name.clone(): side_json(1, t) })
+            })
+            .collect();
+        json!({
+            "profiler": self.profiler,
+            "seed": self.seed,
+            "note": PROFILE_NOTE,
+            "inline_frames": self.inline_note,
+            "top_n": crate::attrib::hot::TOP_N,
+            "competitors": self.sides.iter().map(|s| json!({
+                "name": s.name, "dir": s.dir, "log": s.log, "warnings": s.warnings,
+                "unavailable": s.hotspots.as_ref().err(),
+            })).collect::<Vec<_>>(),
+            "tasks": tasks,
+        })
+    }
 }

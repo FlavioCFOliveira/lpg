@@ -2,7 +2,8 @@
 //! (TS-30 Benchmark framework, Commands; rmp #114, #117);
 //! `lpg-bench compare --baseline <rev|path> [--candidate <rev|path>]
 //! <file.alg> [--iterations N] [--set k=v]… [--baseline-set k=v]…
-//! [--candidate-set k=v]… [--cold]` (rmp #121);
+//! [--candidate-set k=v]… [--cold] [--profile cpu|heap]` (rmp #121,
+//! #317);
 //! `lpg-bench history <alg> [--task T] [--metric M]` and
 //! `lpg-bench history --check [<alg>]` (rmp #123).
 //!
@@ -33,7 +34,8 @@ use serde_json::json;
 
 const USAGE: &str = "usage:\n  lpg-bench run <file.alg> [--set key=value]... [--profile cpu|heap] [--trace io] [--check]\n  \
      lpg-bench compare --baseline <rev|path> [--candidate <rev|path>] <file.alg> [--iterations N] \
-     [--set key=value]... [--baseline-set key=value]... [--candidate-set key=value]... [--cold]\n  \
+     [--set key=value]... [--baseline-set key=value]... [--candidate-set key=value]... [--cold] \
+     [--profile cpu|heap]\n  \
      lpg-bench history <alg> [--task T] [--metric M]\n  lpg-bench history --check [<alg>]";
 
 /// Set in the child process a profiler runs, so that it does not profile
@@ -86,6 +88,13 @@ fn parse_compare(args: &[String]) -> Result<lpg_bench::compare::CompareArgs, Str
             "--baseline-set" => a.baseline_sets.push(key_value(o, it.next())?),
             "--candidate-set" => a.candidate_sets.push(key_value(o, it.next())?),
             "--cold" => a.cold = true,
+            "--profile" => {
+                let p = it.next().ok_or("--profile needs cpu or heap")?;
+                if a.profile.is_some() {
+                    return Err("one --profile per comparison".to_owned());
+                }
+                a.profile = Some(Profiler::parse(p)?);
+            }
             x if x.starts_with("--") => return Err(format!("unknown option {x:?}\n{USAGE}")),
             f => {
                 if file.is_some() {
@@ -138,12 +147,8 @@ fn parse_history(args: &[String]) -> Result<HistoryArgs, String> {
                 if h.alg.is_some() {
                     return Err(format!("one algorithm only\n{USAGE}"));
                 }
-                // The records name the algorithm by its file name.
-                h.alg = Some(
-                    Path::new(a)
-                        .file_name()
-                        .map_or_else(|| a.to_owned(), |n| n.to_string_lossy().into_owned()),
-                );
+                // Resolved against the records' names (rmp #281).
+                h.alg = Some(a.to_owned());
             }
         }
     }
@@ -274,12 +279,27 @@ fn results_root() -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
-fn run_id(file: &Path, seed: u64) -> String {
+/// The run id and the results directory of a run (rmp #310): the child
+/// of a profiled run reuses its parent's (`LPG_BENCH_RUN_ID`), whose
+/// directory exists; any other run creates its directory exclusively, the
+/// id of [`run_id`] or, when another run took it (two runs of one file and
+/// seed started in the same second), that id with the first free suffix
+/// `-2`, `-3`, ..., so that no two runs share a directory.
+fn claim_run_dir(root: &Path, file: &Path, seed: u64) -> Result<(String, PathBuf), String> {
     if let Ok(id) = std::env::var(RUN_ID)
         && !id.is_empty()
     {
-        return id;
+        let dir = root.join(&id);
+        return Ok((id, dir));
     }
+    let id = lpg_bench::results::claim_dirs(&[root], &run_id(file, seed))
+        .map_err(|e| format!("{}: {e}", root.display()))?;
+    let dir = root.join(&id);
+    Ok((id, dir))
+}
+
+/// `<UTC second>-<file stem>-<seed>`.
+fn run_id(file: &Path, seed: u64) -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -336,19 +356,27 @@ fn profiled(
                 lpg_bench::attrib::hot::post_process(dir, profiler == Profiler::Heap)?
             );
         }
-        Profiler::Io => {}
+        Profiler::Io => println!("{}", lpg_bench::profile::trace_header()),
     }
     Ok(())
 }
 
-/// Appends the history record of the run whose results file is `path`
-/// (rmp #123), unless the run is a competitor process of a comparison.
-fn append_run_history(root: &Path, path: &Path) -> Result<(), String> {
+/// Appends `record`, the history record of a run (rmp #123), unless the
+/// run is a competitor process of a comparison.
+fn append_run_history(
+    root: &Path,
+    record: impl FnOnce() -> Result<serde_json::Value, String>,
+) -> Result<(), String> {
     if std::env::var_os(lpg_bench::compare::COMPETITOR_ENV).is_some() {
         return Ok(());
     }
-    let record = lpg_bench::history::run_record_from_file(path)?;
-    let h = lpg_bench::history::append(root, &[record])?;
+    let mut rec = record()?;
+    // rmp #324: the binary that measured the record.
+    rec["binary_sha256"] = match lpg_bench::history::binary_sha256(root) {
+        Ok(s) => serde_json::json!(s),
+        Err(e) => serde_json::json!({ "unavailable": e }),
+    };
+    let h = lpg_bench::history::append(root, &[rec])?;
     println!("history: {}", h.display());
     Ok(())
 }
@@ -400,15 +428,22 @@ fn history_main(argv: &[String]) -> Result<(), (u8, String)> {
     let args = parse_history(argv).map_err(|e| (2, e))?;
     let fail = |e: String| (1u8, e);
     let root = results_root().map_err(fail)?;
-    let records = lpg_bench::history::load(&root).map_err(fail)?;
+    // Only the records the command reads (rmp #267): `--check` the two it
+    // compares, the trend the algorithm's records.
     if args.check {
-        print!(
-            "{}",
-            lpg_bench::history::check(&records, args.alg.as_deref())
-        );
+        let records =
+            lpg_bench::history::load_for_check(&root, args.alg.as_deref()).map_err(fail)?;
+        // The records are of the resolved algorithm only (rmp #281).
+        let alg = args
+            .alg
+            .as_ref()
+            .and(records.last().map(|r| r.alg.as_str()));
+        print!("{}", lpg_bench::history::check(&records, alg));
         return Ok(());
     }
-    let alg = args.alg.unwrap_or_default();
+    let (alg, records) =
+        lpg_bench::history::load_alg(&root, args.alg.as_deref().unwrap_or_default())
+            .map_err(fail)?;
     let known = known_changes().map_err(fail)?;
     let t = lpg_bench::history::trend(&records, &alg, args.task.as_deref(), args.metric);
     print!("{}", lpg_bench::history::trend_text(&t, &alg, &known));
@@ -456,8 +491,7 @@ fn real_main() -> Result<(), (u8, String)> {
     })?;
     let seed = seeds::root_seed().map_err(fail)?;
     let root = results_root().map_err(fail)?;
-    let id = run_id(&args.file, seed);
-    let dir = root.join(&id);
+    let (id, dir) = claim_run_dir(&root, &args.file, seed).map_err(fail)?;
     println!("LPG_BENCH_SEED={}", seeds::format_seed(seed));
     println!("run id: {id}; results: {}", dir.display());
     if let Some(p) = args.profile
@@ -515,7 +549,14 @@ fn real_main() -> Result<(), (u8, String)> {
                 Ok(()) => json!("open"),
                 Err(e) => json!({ "unavailable": e }),
             },
+            "thread_creations": match run.probes().spawns_status() {
+                Ok(()) => json!("open"),
+                Err(e) => json!({ "unavailable": e }),
+            },
             "profiled": std::env::var(PROFILED).ok(),
+            // The unavailability reasons stated once for every task run
+            // (rmp #264; `lpg_bench::results`, Compact task runs).
+            "reasons": lpg_bench::results::reasons_json(run),
         })
     };
     let result = bench.execute();
@@ -525,10 +566,15 @@ fn real_main() -> Result<(), (u8, String)> {
     let run = bench.run_data();
     match result {
         Ok(records) => {
-            let end = json!({ "type": "end", "outcome": "completed", "records": records });
-            let path = lpg_bench::results::write(&dir, run, &header, &end).map_err(fail)?;
+            let end = json!({ "type": "end", "outcome": "completed", "records": records,
+                "framework_between_runs": run.framework_runs().json() });
+            // The history record from the results collected while the file
+            // was written: the file is not read again (rmp #264).
+            let (path, results) =
+                lpg_bench::results::write_collecting(&dir, run, &header, &end).map_err(fail)?;
             println!("results: {}", path.display());
-            append_run_history(&root, &path).map_err(fail)
+            append_run_history(&root, || Ok(lpg_bench::history::run_record_of(&results)))
+                .map_err(fail)
         }
         Err(e) => {
             // Wrong results void the figures (Reporting honesty, rule 5):
@@ -540,7 +586,8 @@ fn real_main() -> Result<(), (u8, String)> {
             let text = format!("{header}\n{end}\n");
             std::fs::write(&path, text)
                 .map_err(|x| fail(format!("write {}: {x}", path.display())))?;
-            append_run_history(&root, &path).map_err(fail)?;
+            append_run_history(&root, || lpg_bench::history::run_record(&[header, end]))
+                .map_err(fail)?;
             Err(fail(format!("{e} (results: {})", path.display())))
         }
     }

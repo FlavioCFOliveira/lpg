@@ -32,6 +32,11 @@ pub struct HwCounters {
     counters: Vec<Counter>,
 }
 
+/// The bytes one `read` of a counter returns with this module's read
+/// format (`TOTAL_TIME_ENABLED | TOTAL_TIME_RUNNING`, no group): the value
+/// and the two times, three u64 (perf_event_open(2), "Reading results").
+const HW_READ_BYTES: u64 = 3 * 8;
+
 /// One reading of one counter.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct HwValue {
@@ -115,6 +120,10 @@ impl HwCounters {
             let d = c
                 .read_full()
                 .map_err(|e| format!("read {}: {e}", EVENTS[i].0))?;
+            // rmp #314: one `read` of the counter's value, time enabled
+            // and time running (perf_event_open(2), read_format without
+            // PERF_FORMAT_GROUP: three u64).
+            super::procfs::count_probe_read(HW_READ_BYTES);
             let ns = |t: Option<std::time::Duration>| {
                 t.map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
             };

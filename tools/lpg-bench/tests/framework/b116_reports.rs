@@ -247,7 +247,7 @@ fn latency_percentiles_equal_hdrhistogram() {
         points.mark_end(p, stat("L", 0, 0, v, 1, Outcome::Ok), None);
         reference.record(v).unwrap();
     }
-    let l = &points.latency()["L"];
+    let l = points.latency("L").unwrap();
     for (q, want) in [
         (0.5, 500),
         (0.9, 900),
@@ -273,7 +273,7 @@ fn latency_percentiles_equal_hdrhistogram() {
         );
         reference.record(v).unwrap();
     }
-    let l = &points.latency()["M"];
+    let l = points.latency("M").unwrap();
     for q in [0.5, 0.9, 0.99, 0.999] {
         assert_eq!(
             l.service.value_at_quantile(q),
@@ -298,7 +298,7 @@ fn results_file_round_trip() {
     let header = serde_json::json!({"type": "run", "alg_text": ALG});
     let end = serde_json::json!({"type": "end", "outcome": "completed"});
     let path = lpg_bench::results::write(dir.path(), b.run_data(), &header, &end).unwrap();
-    let lines = lpg_bench::results::read(&path).unwrap();
+    let lines = lpg_bench::results::read_expanded(&path).unwrap();
     assert_eq!(lines.first().unwrap()["type"], "run");
     assert_eq!(lines.last().unwrap()["type"], "end");
     let stats: Vec<&Value> = lines.iter().filter(|l| l["type"] == "task_stat").collect();
@@ -363,10 +363,14 @@ fn results_file_round_trip() {
         checked += 1;
     }
     assert_eq!(checked, 2);
-    // Histograms parse back with their percentiles.
+    // Histograms parse back with their percentiles (at most the exact
+    // maximum, rmp #292).
     for h in lines.iter().filter(|l| l["type"] == "histogram") {
         let back = lpg_bench::results::histogram_from_json(h).unwrap();
-        assert_eq!(back.value_at_quantile(0.99), h["p99"].as_u64().unwrap());
+        assert_eq!(
+            back.value_at_quantile(0.99).min(h["max"].as_u64().unwrap()),
+            h["p99"].as_u64().unwrap()
+        );
         assert_eq!(back.len(), h["count"].as_u64().unwrap());
     }
 }
@@ -403,8 +407,51 @@ fn allocation_heavy_rows_are_flagged_above_one_percent_probe_overhead() {
             .unwrap_or_else(|| panic!("no row {name} in\n{out}"))
             .to_owned()
     };
-    assert!(line("Allocs").contains("allocProbe>1%"), "{out}");
-    assert!(!line("Busy").contains("allocProbe>1%"), "{out}");
+    let row = |name: &str| {
+        rep.rows
+            .iter()
+            .find(|r| r.name == name)
+            .and_then(|r| r.stats.clone())
+            .unwrap_or_else(|| panic!("no row {name}"))
+    };
+    // rmp #305: the rule on fixed calibrations, so that no figure that
+    // depends on the load decides the outcome. The counts are exact: 600 000
+    // counted allocations in `Allocs`, a handful in `Busy`. At 1 µs of
+    // calibrated overhead per allocation, `Allocs` is flagged unless its
+    // three runs took 60 s; `Busy` (2 × 50 ms of spinning, at least 100 ms
+    // whatever the load) is not unless it allocated 1 000 times. At 0 ns
+    // nothing is.
+    let a = row("Allocs");
+    let busy = row("Busy");
+    assert!(
+        a.resources.alloc.as_ref().unwrap().count >= 600_000,
+        "{a:?}"
+    );
+    let fixed = |pair_ns: f64| {
+        Ok(lpg_bench::probes::calibrate::AllocOverhead {
+            counted_ns: pair_ns + 10.0,
+            uncounted_ns: 10.0,
+            threads: 1,
+            counted_mt_ns: pair_ns + 10.0,
+            uncounted_mt_ns: 10.0,
+        })
+    };
+    assert!(report::alloc_probe_above_1pct(&a, &fixed(1_000.0)));
+    assert!(!report::alloc_probe_above_1pct(&busy, &fixed(1_000.0)));
+    assert!(!report::alloc_probe_above_1pct(&a, &fixed(0.0)));
+    assert!(!report::alloc_probe_above_1pct(
+        &a,
+        &Err("counting off".to_owned())
+    ));
+    // The rendered rows apply the rule to the run's own calibration.
+    let ovh = &b.run_data().calibration().alloc_overhead;
+    for (name, s) in [("Allocs", &a), ("Busy", &busy)] {
+        assert_eq!(
+            line(name).contains("allocProbe>1%"),
+            report::alloc_probe_above_1pct(s, ovh),
+            "{name}: {ovh:?}\n{out}"
+        );
+    }
     assert!(
         out.contains("allocProbe>1% = the counting allocator"),
         "{out}"

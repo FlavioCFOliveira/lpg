@@ -9,7 +9,7 @@
 //! | Figure | Formula |
 //! |---|---|
 //! | Cores used | process CPU (user + system, `getrusage`) / elapsed |
-//! | Off-CPU share | 1 − CPU / Σ(elapsed × threads); *threads* the framework threads running the task (1 for a task, the clones of a parallel sequence); lpg's own threads add CPU, so it can fall below 0, printed as computed |
+//! | Off-CPU share | OFF / (CPU + OFF), CPU the process's; *OFF* the off-CPU time of every thread that ran in each run's window (its time in the window less its CPU): the run's own thread, lpg's threads (the tokio runtime's included) whose CPU advanced, and each framework thread the run started and ended (the clones of parallel blocks, background tasks' threads, at any depth) from when it became runnable to its last instruction; less the time framework threads waited for one another (rmp #285). CPU + OFF is the threads' summed lifetimes, so the share is in [0, 1]. A run shared with concurrent runs, or with a thread that is not the framework's starting or ending inside it, has none (rmp #308, [`crate::probes::offcpu`]) |
 //! | Per record | ns, instructions, cycles, cache misses, branch misses, bytes allocated, allocations, `read_bytes`, `Storage` operations, each / records |
 //! | IPC | instructions / cycles |
 //! | Speedup S(*p*) | T(1) / T(*p*), T the mean elapsed per run in the rounds of `concurrency` = *p* |
@@ -37,6 +37,29 @@ use crate::probes::metrics::MetricDelta;
 use crate::run::PerfRunData;
 use crate::stats::{Outcome, TaskStats, Welford};
 
+/// A mean per run printed with the precision it needs (rmp #327): an
+/// integral value as an integer, else three significant digits (one
+/// decimal from 100 up), so that a mean of counts below 1 never prints as
+/// 0 beside the bytes it moved (`2048 B in 0 reads` for 0.05 reads). Pure.
+#[must_use]
+pub fn mean_text(v: f64) -> String {
+    if !v.is_finite() {
+        return v.to_string();
+    }
+    if (v - v.round()).abs() < 1e-9 {
+        return format!("{v:.0}");
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let decimals = if v.abs() >= 100.0 {
+        1
+    } else {
+        (2 - v.abs().log10().floor() as i32).clamp(1, 9)
+    };
+    let t = format!("{v:.*}", usize::try_from(decimals).unwrap_or(1));
+    let t = t.trim_end_matches('0');
+    t.strip_suffix('.').unwrap_or(t).to_owned()
+}
+
 /// Cores used: process CPU over elapsed time. Pure.
 #[must_use]
 #[allow(clippy::cast_precision_loss)]
@@ -44,11 +67,120 @@ pub fn cores_used(cpu_us: i64, elapsed_ns: u64) -> Option<f64> {
     (elapsed_ns > 0).then(|| cpu_us as f64 * 1e3 / elapsed_ns as f64)
 }
 
-/// Off-CPU share: 1 − CPU / thread time, unclamped. Pure.
+/// Off-CPU share: OFF / (CPU + OFF), `off_ns` the threads' off-CPU time
+/// less the framework's waits (rmp #308), unclamped; `None` when CPU +
+/// OFF is not positive. Pure.
 #[must_use]
 #[allow(clippy::cast_precision_loss)]
-pub fn off_cpu_share(cpu_us: i64, thread_ns: u64) -> Option<f64> {
-    (thread_ns > 0).then(|| 1.0 - cpu_us as f64 * 1e3 / thread_ns as f64)
+pub fn off_cpu_share(cpu_us: i64, off_ns: i64) -> Option<f64> {
+    let total = cpu_us as f64 * 1e3 + off_ns as f64;
+    (total > 0.0).then(|| off_ns as f64 / total)
+}
+
+/// [`off_cpu_share`] when it is a share (rmp #308): in [0, 1]. Both
+/// terms are measured and non-negative by construction (a thread's
+/// off-CPU time is its span less its CPU over it, and each framework
+/// wait is a part of the waiting thread's off-CPU time); a negative OFF
+/// would mean readings that contradict one another, and is unavailable
+/// with that reason, never clamped. Pure.
+///
+/// # Errors
+///
+/// No thread time, a negative CPU or a negative OFF.
+#[allow(clippy::cast_precision_loss)]
+pub fn off_cpu_checked(cpu_us: i64, off_ns: i64) -> Result<f64, String> {
+    if cpu_us < 0 || off_ns < 0 {
+        return Err(format!(
+            "inconsistent readings: CPU {cpu_us} µs, off-CPU time less the framework's waits \
+             {:.1} µs",
+            off_ns as f64 / 1e3
+        ));
+    }
+    off_cpu_share(cpu_us, off_ns).ok_or_else(|| "no thread time".to_owned())
+}
+
+/// The CPU a run's process CPU can exceed the summed time of the threads
+/// seen by without an unseen thread, ns (rmp #323): `getrusage` truncates
+/// user and system time to µs each, so the difference of two readings
+/// exceeds the CPU by less than 2 µs.
+pub const UNSEEN_SLACK_NS: u64 = 2_000;
+
+/// Per other thread seen ([`crate::probes::offcpu::OffCpu::others`]): its
+/// CPU clock is read just outside the window, whose span it counts, while
+/// `getrusage` is read between the window and those reads (rmp #323).
+pub const UNSEEN_SLACK_PER_THREAD_NS: u64 = 1_000;
+
+/// A run's off-CPU time less its framework waits, ns (rmp #308), or why
+/// it is unknown. Pure.
+///
+/// * Its readings are unavailable.
+/// * The thread-creation probe (`probe.spawns`) counts threads that
+///   started and ended inside the window, seen by neither edge, and the
+///   kernel's task records do not give the lifetime of each (rmp #323).
+///   When they do, such a thread's off-CPU time is its lifetime less its
+///   CPU, which is the process's CPU less that of the threads seen (their
+///   summed time less their off-CPU time): measured, not estimated.
+/// * The process's CPU exceeds the summed time of every thread seen (and
+///   of the unseen ones the records give) by more than the readings'
+///   resolution ([`UNSEEN_SLACK_NS`], [`UNSEEN_SLACK_PER_THREAD_NS`]):
+///   threads seen by no edge ran in the window (rmp #321 FINDING 2840:
+///   0.004 printed where the kernel gave 0.744). Without the
+///   thread-creation probe, a window whose seen threads were off CPU for
+///   longer than the unseen threads ran passes this check, and the unseen
+///   threads' off-CPU time is missing from its share: the report's legend
+///   states this limit.
+///
+/// # Errors
+///
+/// The reason the figure is unknown.
+#[allow(clippy::cast_possible_wrap)]
+pub fn run_off_ns(r: &crate::probes::Resources) -> Result<i64, String> {
+    let f = r.framework.as_ref().map_err(Clone::clone)?;
+    let o = r.off_cpu.as_ref().map_err(Clone::clone)?;
+    let cpu_ns = r.cpu.as_ref().ok().map(|c| (c.user_us + c.sys_us) * 1_000);
+    let mut unseen_off = 0i64;
+    let mut unseen_span = 0u64;
+    if let Ok(n) = r.spawns
+        && n > o.ended + o.born
+    {
+        let missing = n - o.ended - o.born;
+        let Some(cpu) = cpu_ns.filter(|_| o.unseen == missing) else {
+            return Err(format!(
+                "{missing} threads started and ended inside the window without reporting their \
+                 off-CPU time (thread creations {n}; reported at their end {}; counted from their \
+                 creation {}; lifetimes from the kernel's exit records {})",
+                o.ended, o.born, o.unseen
+            ));
+        };
+        let cpu_seen = o.span_ns.saturating_sub(o.total_ns()) as i64;
+        unseen_off = o.unseen_ns as i64 - (cpu - cpu_seen);
+        unseen_span = o.unseen_ns;
+    }
+    if let Some(cpu) = cpu_ns {
+        let bound =
+            o.span_ns + unseen_span + UNSEEN_SLACK_NS + o.others * UNSEEN_SLACK_PER_THREAD_NS;
+        if cpu > bound as i64 {
+            #[allow(clippy::cast_precision_loss)]
+            let us = |ns: u64| ns as f64 / 1e3;
+            return Err(format!(
+                "process CPU {} µs exceeds the summed time of every thread seen in the window, \
+                 {:.1} µs: threads that are not the framework's started and ended inside it, \
+                 seen by no edge (probe.spawns=true times them from the kernel's task records)",
+                cpu / 1_000,
+                us(o.span_ns + unseen_span)
+            ));
+        }
+    }
+    Ok(o.total_ns() as i64 + unseen_off - f.waits_ns as i64)
+}
+
+/// The off-CPU share of a panel's runs with process CPU `cpu_us`
+/// ([`off_cpu_checked`]), or why it is unavailable.
+fn panel_off(p: &Panel, cpu_us: i64) -> Result<f64, String> {
+    if let Some(e) = &p.off_unknown {
+        return Err(format!("off-CPU time unknown: {e}"));
+    }
+    off_cpu_checked(cpu_us, p.off_ns)
 }
 
 /// Whether process CPU over an interval can be read as cores used: CPU
@@ -425,13 +557,25 @@ impl RunShape {
     }
 }
 
-/// For each run of `stats` (in start order): its framework threads, as
-/// [`threads_of`], and whether it is a sequence (a run of greater depth
-/// starts inside it on its thread, or it ran several threads). Each child
-/// thread path is looked up by its parent path, so the cost is
+/// What [`structure`] finds of one run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunStructure {
+    /// Its framework threads, as [`threads_of`].
+    pub threads: u64,
+    /// Whether it is a sequence (a run of greater depth starts inside it
+    /// on its thread, or it ran several threads).
+    pub sequence: bool,
+}
+
+/// For each run of `stats` (in start order): its [`RunStructure`]. Each
+/// child thread path is looked up by its parent path, so the cost is
 /// O(*n* log *n*), not O(*n*²). Pure.
+///
+/// A run's off-CPU time is not derived from the shapes (rmp #308): the
+/// runs of a framework thread do not cover its start-up and exit, which
+/// its CPU holds; the probes measure it ([`crate::probes::offcpu`]).
 #[must_use]
-pub fn structure(stats: &[RunShape]) -> Vec<(u64, bool)> {
+pub fn structure(stats: &[RunShape]) -> Vec<RunStructure> {
     // Parent thread path → (start, end, child thread id), by start.
     let mut kids: BTreeMap<&str, Vec<(u64, u64, &str)>> = BTreeMap::new();
     for o in stats {
@@ -474,7 +618,10 @@ pub fn structure(stats: &[RunShape]) -> Vec<(u64, bool)> {
                     && o.mono_start_ns >= s.mono_start_ns
                     && o.mono_end_ns <= s.mono_end_ns
             });
-            (threads, threads > 1 || child)
+            RunStructure {
+                threads,
+                sequence: threads > 1 || child,
+            }
         })
         .collect()
 }
@@ -596,6 +743,21 @@ pub fn io_wait_unavailable() -> String {
     }
 }
 
+/// The heap clause's disclosure of std's start-up allocations of
+/// framework threads held in its figures (rmp #333, #337): their totals
+/// over the task's runs, as the report's notes give them; empty when there
+/// are none.
+fn start_up_clause(a: &crate::probes::alloc::AllocDelta, runs: u64) -> String {
+    match a.start_up() {
+        Ok((n, b)) if n > 0 => format!(
+            "; {} in its {runs} runs, in the heap figures, not subtracted",
+            crate::report::start_up_text(n, b)
+        ),
+        Ok(_) => String::new(),
+        Err(e) => format!("; {} ({e})", crate::report::START_UP_NA_NOTE),
+    }
+}
+
 /// The memory and I/O line of a task's panel, per run: peak RSS, heap,
 /// lpg's storage reads and writes by file kind, the process's bytes read
 /// and written, spill bytes, I/O wait. Each figure whose source is
@@ -605,24 +767,38 @@ pub fn io_wait_unavailable() -> String {
 pub fn memory_io_text(s: &TaskStats, io_wait: &str) -> String {
     let runs = s.num_runs.max(1) as f64;
     let mut parts = Vec::new();
-    parts.push(match &s.resources.memory {
-        Ok(m) => format!(
-            "peak RSS {:.1} MiB (VmHWM of each run, mean)",
-            m.hwm_kib as f64 / runs / 1024.0
-        ),
-        Err(e) => format!("peak RSS n/a ({e})"),
-    });
+    parts.push(
+        match (
+            &s.resources.memory,
+            crate::probes::procfs::peak_per_interval(),
+        ) {
+            (Ok(m), Ok(())) => format!(
+                "peak RSS {:.1} MiB above the run's start, from {:.1} MiB at the start (VmHWM and \
+             VmRSS of each run, mean)",
+                m.peak_above_start_kib() as f64 / runs / 1024.0,
+                m.start_rss_kib as f64 / runs / 1024.0
+            ),
+            (Ok(_), Err(e)) => format!("peak RSS n/a (VmHWM is the process's peak: {e})"),
+            (Err(e), _) => format!("peak RSS n/a ({e})"),
+        },
+    );
     parts.push(match &s.resources.alloc {
-        Ok(a) => format!(
-            "heap: {:.0} B allocated in {:.0} allocations, peak {}",
-            a.bytes as f64 / runs,
-            a.count as f64 / runs,
-            if a.peak_available {
-                format!("{:.0} B", a.peak_bytes as f64 / runs)
-            } else {
-                "n/a (no window)".to_owned()
-            }
-        ),
+        Ok(a) => {
+            format!(
+                "heap: {} B allocated in {} allocations, peak {} above the run's start, from \
+             {} B live at the start; framework allocations inside the window {} B in \
+             {} allocations (rmp #246, not in the figures before)",
+                mean_text(a.bytes as f64 / runs),
+                mean_text(a.count as f64 / runs),
+                match a.peak_above_start_measured() {
+                    Ok(p) => format!("{} B", mean_text(p as f64 / runs)),
+                    Err(e) => format!("n/a ({e})"),
+                },
+                mean_text(a.start_bytes as f64 / runs),
+                mean_text(a.framework_bytes as f64 / runs),
+                mean_text(a.framework_count as f64 / runs),
+            ) + &start_up_clause(a, s.num_runs.max(1))
+        }
         Err(e) => format!("heap n/a ({e})"),
     });
     parts.push(match &s.resources.storage {
@@ -633,13 +809,13 @@ pub fn memory_io_text(s: &TaskStats, io_wait: &str) -> String {
                 .filter(|(_, k)| k.reads + k.writes + k.syncs > 0)
                 .map(|(f, k)| {
                     format!(
-                        "{} read {:.0} B in {:.0} reads, wrote {:.0} B in {:.0} writes, {:.0} syncs",
+                        "{} read {} B in {} reads, wrote {} B in {} writes, {} syncs",
                         f.name(),
-                        k.read_bytes as f64 / runs,
-                        k.reads as f64 / runs,
-                        k.write_bytes as f64 / runs,
-                        k.writes as f64 / runs,
-                        k.syncs as f64 / runs
+                        mean_text(k.read_bytes as f64 / runs),
+                        mean_text(k.reads as f64 / runs),
+                        mean_text(k.write_bytes as f64 / runs),
+                        mean_text(k.writes as f64 / runs),
+                        mean_text(k.syncs as f64 / runs)
                     )
                 })
                 .collect();
@@ -652,12 +828,19 @@ pub fn memory_io_text(s: &TaskStats, io_wait: &str) -> String {
         Err(e) => format!("lpg storage n/a ({e})"),
     });
     parts.push(match &s.resources.io {
+        // rmp #314: process-wide, the framework's own reads included and
+        // shown, never subtracted.
         Ok(io) => format!(
-            "process: rchar {:.0} B (page cache or disk), read_bytes {:.0} B (disk), write_bytes \
-             {:.0} B",
-            io.rchar as f64 / runs,
-            io.read_bytes as f64 / runs,
-            io.write_bytes as f64 / runs
+            "process (whole process, the framework's I/O included): rchar {} B (page cache or \
+             disk; of it {} B in {} reads are the framework probes' own, and report tasks' \
+             reads of the record spool are in it, not counted apart, rmp #327), syscr {}, \
+             read_bytes {} B (disk), write_bytes {} B",
+            mean_text(io.rchar as f64 / runs),
+            mean_text(io.probe_rchar as f64 / runs),
+            mean_text(io.probe_reads as f64 / runs),
+            mean_text(io.syscr as f64 / runs),
+            mean_text(io.read_bytes as f64 / runs),
+            mean_text(io.write_bytes as f64 / runs)
         ),
         Err(e) => format!("process I/O n/a ({e})"),
     });
@@ -715,14 +898,37 @@ pub fn spill_reread(s: &TaskStats) -> Option<String> {
     ))
 }
 
-fn hist_value(m: &BTreeMap<String, MetricDelta>, name: &str) -> Result<Option<u64>, String> {
+/// The exact sum and the count of a histogram metric's samples in a run
+/// (rmp #247: the delta keeps the sum, so runs with several samples, such
+/// as the `*Rounds` sequences, are split too).
+///
+/// # Errors
+///
+/// The metric is not a histogram.
+pub fn hist_sum(
+    m: &BTreeMap<String, MetricDelta>,
+    name: &str,
+) -> Result<Option<(u64, u64)>, String> {
     match m.get(name) {
         None => Ok(None),
-        Some(MetricDelta::Histogram { count: 1, p50, .. }) => Ok(Some(*p50)),
-        Some(MetricDelta::Histogram { count, .. }) => Err(format!(
-            "{count} samples of {name} in one run: the metric delta keeps no sum"
-        )),
+        Some(MetricDelta::Histogram(h)) => Ok(Some((h.sum, h.count))),
         Some(_) => Err(format!("{name} is not a histogram")),
+    }
+}
+
+/// Threads the process created per run (rmp #248), or why unavailable.
+#[allow(clippy::cast_precision_loss)]
+fn threads_created_text(s: &TaskStats) -> String {
+    match &s.resources.spawns {
+        Ok(n) => {
+            let per = *n as f64 / s.num_runs.max(1) as f64;
+            if s.shared {
+                format!("{per:.1} (process-wide: shared with concurrent tasks)")
+            } else {
+                format!("{per:.1}")
+            }
+        }
+        Err(e) => format!("n/a ({e})"),
     }
 }
 
@@ -735,8 +941,13 @@ pub struct Panel {
     pub sequence: bool,
     /// The aggregate of its completed runs.
     pub stats: Option<TaskStats>,
-    /// Σ elapsed × threads, ns.
-    pub thread_ns: u64,
+    /// Off-CPU time, ns: Σ over its runs of the off-CPU time of the
+    /// threads that ran in the run's window, less the time framework
+    /// threads waited for one another in it (rmp #285, #308;
+    /// [`crate::probes::offcpu`]).
+    pub off_ns: i64,
+    /// Why the off-CPU time of a run is unknown, if so.
+    pub off_unknown: Option<String>,
     /// The extras of its runs, summed.
     pub extras: crate::ext::Extras,
     /// Runs whose extras were recorded.
@@ -796,15 +1007,27 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
     let mut recs = run.points().records();
     let shapes: Vec<RunShape> = recs.by_ref().map(|r| RunShape::of(&r.stats)).collect();
     recs.finish()?;
-    let shape = structure(&shapes);
-    drop(shapes);
+    panels_of(run, &shapes)
+}
+
+/// [`panels`] from the shapes of the runs since the last `ClearStats`, in
+/// start order, read by a pass the caller shares (rmp #335,
+/// [`end_of_run`]).
+fn panels_of(run: &PerfRunData, shapes: &[RunShape]) -> Result<Vec<Panel>, String> {
+    let shape = structure(shapes);
     let t = Thresholds::from_config(&run.config()).ok();
     let mut out: Vec<Panel> = Vec::new();
     let mut by_round: BTreeMap<(String, usize), Welford> = BTreeMap::new();
     let mut scale_round: BTreeMap<(String, usize), Welford> = BTreeMap::new();
     let mut peak_by_round: BTreeMap<(String, usize), (u64, u64)> = BTreeMap::new();
+    // Rounds with a run whose peak is not measured (rmp #275): a mean of
+    // the others would not be the round's mean, so the round has none.
+    let mut peak_unmeasured: std::collections::BTreeSet<(String, usize)> =
+        std::collections::BTreeSet::new();
     let mut phase_err: BTreeMap<String, String> = BTreeMap::new();
-    let mut alg_phase: BTreeMap<String, [u64; 4]> = BTreeMap::new();
+    // Per name: Σ and samples of the projection duration, projection peak,
+    // compute duration and compute peak metrics.
+    let mut alg_phase: BTreeMap<String, [(u64, u64); 4]> = BTreeMap::new();
     let mut recs = run.points().records();
     // The serial sequence run open at each (thread, depth): its panel, end.
     // Records come in start order, a parent before its children.
@@ -812,7 +1035,7 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
     for (idx, rec) in recs.by_ref().enumerate() {
         let s = &rec.stats;
         // A run recorded after the first pass is in neither.
-        let Some(&(threads, sequence)) = shape.get(idx) else {
+        let Some(&RunStructure { threads, sequence }) = shape.get(idx) else {
             break;
         };
         // A child's measured run counts for the serial sequence it ran in,
@@ -832,7 +1055,8 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
                     name: s.name.clone(),
                     sequence: false,
                     stats: None,
-                    thread_ns: 0,
+                    off_ns: 0,
+                    off_unknown: None,
                     extras: crate::ext::Extras::default(),
                     extras_runs: 0,
                     failures: Vec::new(),
@@ -866,7 +1090,15 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
             p.children_ns.1 += s.elapsed_ns;
             open.insert((s.thread.clone(), s.depth), (i, s.mono_end_ns));
         }
-        p.thread_ns += s.elapsed_ns * threads;
+        // rmp #308: the off-CPU time of every thread that ran in the
+        // window, less the time framework threads waited for one another
+        // (rmp #285: not lpg's).
+        match run_off_ns(&s.resources) {
+            Ok(off) => p.off_ns += off,
+            Err(e) => {
+                p.off_unknown.get_or_insert(e);
+            }
+        }
         match &mut p.stats {
             Some(a) => a.add(s),
             None => p.stats = Some(s.clone()),
@@ -890,12 +1122,22 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
                     .or_default()
                     .merge(&s.elapsed);
             }
-            if let Ok(a) = &s.resources.alloc
-                && a.peak_available
+            // rmp #275: a peak below the counting resolution is not
+            // measured, so it adds no value to its round's mean.
+            match s
+                .resources
+                .alloc
+                .as_ref()
+                .map(|a| a.peak_above_start_measured())
             {
-                let e = peak_by_round.entry((s.name.clone(), r)).or_default();
-                e.0 += a.peak_bytes;
-                e.1 += 1;
+                Ok(Ok(p)) => {
+                    let e = peak_by_round.entry((s.name.clone(), r)).or_default();
+                    e.0 += p;
+                    e.1 += 1;
+                }
+                _ => {
+                    peak_unmeasured.insert((s.name.clone(), r));
+                }
             }
         }
         // Algorithm phases of a CALL, from lpg's metrics.
@@ -907,8 +1149,12 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
             "algorithm.compute.peak_bytes",
         ];
         for (j, n) in names.iter().enumerate() {
-            match hist_value(m, n) {
-                Ok(Some(v)) => alg_phase.entry(s.name.clone()).or_default()[j] += v,
+            match hist_sum(m, n) {
+                Ok(Some((v, c))) => {
+                    let e = &mut alg_phase.entry(s.name.clone()).or_default()[j];
+                    e.0 = e.0.saturating_add(v);
+                    e.1 += c;
+                }
                 Ok(None) => {}
                 Err(e) => {
                     phase_err.entry(s.name.clone()).or_insert(e);
@@ -958,7 +1204,7 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
             ));
         }
         // A phase task's own figures (above) already split it: the metric
-        // line would only repeat that its deltas keep no sum.
+        // line would only repeat its split.
         let own_split = f.contains_key("phase.projection_ns");
         if let Some(e) = phase_err.get(&p.name)
             && !own_split
@@ -968,17 +1214,27 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
             ));
         } else if !own_split && let Some(v) = alg_phase.get(&p.name) {
             #[allow(clippy::cast_precision_loss)]
-            let split = phase_split(s.elapsed_ns as f64, v[0] as f64, v[2] as f64);
+            let split = phase_split(s.elapsed_ns as f64, v[0].0 as f64, v[2].0 as f64);
             p.projection_share = split.projection_share;
             #[allow(clippy::cast_precision_loss)]
+            let mean = |(sum, n): (u64, u64)| {
+                if n == 0 {
+                    "n/a (no sample)".to_owned()
+                } else {
+                    format!("{:.0} B", sum as f64 / n as f64)
+                }
+            };
+            #[allow(clippy::cast_precision_loss)]
             p.phases.push(format!(
-                "algorithm projection {:.3} ms per run (peak {:.0} B per run), compute {:.3} ms \
-                 per run (peak {:.0} B per run) (metrics algorithm.projection.* and \
-                 algorithm.compute.*); {}",
-                per_run(v[0] as f64) / 1e6,
-                per_run(v[1] as f64),
-                per_run(v[2] as f64) / 1e6,
-                per_run(v[3] as f64),
+                "algorithm projection {:.3} ms per run ({} samples; peak {} per sample), \
+                 compute {:.3} ms per run ({} samples; peak {} per sample) (sums of the \
+                 metrics algorithm.projection.* and algorithm.compute.*); {}",
+                per_run(v[0].0 as f64) / 1e6,
+                v[0].1,
+                mean(v[1]),
+                per_run(v[2].0 as f64) / 1e6,
+                v[2].1,
+                mean(v[3]),
                 split.text(runs),
             ));
         }
@@ -1040,7 +1296,9 @@ pub fn panels(run: &PerfRunData) -> Result<Vec<Panel>, String> {
                 &cfg,
                 *r,
                 w,
-                peak_by_round.get(&(name.clone(), *r)),
+                peak_by_round
+                    .get(&(name.clone(), *r))
+                    .filter(|_| !peak_unmeasured.contains(&(name.clone(), *r))),
             );
         }
         p.scaling = by_p
@@ -1240,17 +1498,23 @@ fn sweep_points(key: &str, value: &str, stats: &[TaskStats]) -> Result<Vec<Sweep
                 let name = *names.iter().next().expect("one");
                 let reps = reps_of(&name[seq.len()..]).max(1);
                 let mut w = Welford::default();
-                let (mut peak, mut peaks) = (0u64, 0u64);
+                let (mut peak, mut peaks, mut unmeasured) = (0u64, 0u64, false);
                 for s in stats
                     .iter()
                     .filter(|s| s.name == name && s.outcome == Outcome::Ok)
                 {
                     w.merge(&s.elapsed);
-                    if let Ok(a) = &s.resources.alloc
-                        && a.peak_available
+                    match s
+                        .resources
+                        .alloc
+                        .as_ref()
+                        .map(|a| a.peak_above_start_measured())
                     {
-                        peak += a.peak_bytes;
-                        peaks += 1;
+                        Ok(Ok(p)) => {
+                            peak += p;
+                            peaks += 1;
+                        }
+                        _ => unmeasured = true,
                     }
                 }
                 if w.n == 0 {
@@ -1259,7 +1523,7 @@ fn sweep_points(key: &str, value: &str, stats: &[TaskStats]) -> Result<Vec<Sweep
                     #[allow(clippy::cast_precision_loss)]
                     Ok((
                         w.mean / reps as f64,
-                        (peaks > 0).then(|| peak as f64 / peaks as f64),
+                        (peaks > 0 && !unmeasured).then(|| peak as f64 / peaks as f64),
                     ))
                 }
             }
@@ -1352,7 +1616,7 @@ pub fn dominant(p: &Panel) -> String {
     if let Some(e) = cpu.and_then(|c| cpu_unavailable(p, s, c)) {
         return format!("CPU shares unavailable: {e}");
     }
-    let off = cpu.and_then(|c| off_cpu_share(c, p.thread_ns));
+    let off = cpu.map(|c| panel_off(p, c));
     let cores = cpu.and_then(|c| cores_used(c, s.elapsed_ns));
     let Some(off) = off else {
         return format!(
@@ -1365,7 +1629,9 @@ pub fn dominant(p: &Panel) -> String {
                 .unwrap_or_else(|| "0 elapsed".into())
         );
     };
-    if off > 0.5 {
+    if let Ok(off) = off
+        && off > 0.5
+    {
         let vcsw = s.resources.cpu.as_ref().map_or(0, |c| c.nvcsw);
         let (rb, rc) = s
             .resources
@@ -1381,7 +1647,7 @@ pub fn dominant(p: &Panel) -> String {
             })
             .unwrap_or_else(|| "n/a".into());
         format!(
-            "off-CPU {:.0} % of the framework threads' time: {vcsw} voluntary context switches, \
+            "off-CPU {:.0} % of the threads' time: {vcsw} voluntary context switches, \
              read_bytes {rb} of rchar {rc}, cache {cache}",
             100.0 * off
         )
@@ -1393,15 +1659,13 @@ pub fn dominant(p: &Panel) -> String {
             .as_ref()
             .ok()
             .and_then(|h| crate::cache::ratio(h.values[3].count * 1000, h.values[1].count));
+        // rmp #308: a share outside [0, 1] is never printed.
+        let share = match &off {
+            Ok(off) => format!("{:.0} % of the threads' time", 100.0 * (1.0 - off)),
+            Err(e) => format!("(off-CPU share n/a: {e})"),
+        };
         format!(
-            "on-CPU {:.0} % of the framework threads' time{} (cores used {}): IPC {ipc_t}, {} \
-             cache misses per 1 000 instructions",
-            100.0 * (1.0 - off),
-            if off < 0.0 {
-                ", above 100 %: lpg's own threads ran in parallel"
-            } else {
-                ""
-            },
+            "on-CPU {share} (cores used {}): IPC {ipc_t}, {} cache misses per 1 000 instructions",
             fmt_opt(cores, 2),
             fmt_opt(miss, 2)
         )
@@ -1412,8 +1676,16 @@ pub fn dominant(p: &Panel) -> String {
 /// opportunity list (module documentation).
 #[must_use]
 pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
+    section_of(run, panels(run))
+}
+
+/// [`section`] from the panels.
+fn section_of(
+    run: &PerfRunData,
+    panels: Result<Vec<Panel>, String>,
+) -> (String, Value, Vec<Opportunity>) {
     let mut out = String::from("\n------------> Hot spot attribution (rmp #193)\n");
-    let panels = match panels(run) {
+    let panels = match panels {
         Ok(p) => p,
         Err(e) => {
             let _ = writeln!(out, "unavailable: {e}");
@@ -1425,8 +1697,30 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
         }
     };
     out.push_str(
-        "formulas: cores used = CPU / elapsed; off-CPU share = 1 − CPU / Σ(elapsed × threads), \
-         unclamped; per record = figure / records; IPC = instructions / cycles; S(p) = T(1) / \
+        "formulas: cores used = CPU / elapsed; off-CPU share = OFF / (CPU + OFF), OFF = Σ over \
+         runs of the off-CPU time (time less CPU) of every thread that ran in the run's window: \
+         its own thread, lpg's threads whose CPU advanced (the window each), and each framework \
+         thread it started and ended (from when it became runnable to its last instruction), \
+         less the time framework threads waited for one another (a parallel block's spawning \
+         thread for its clones, a clone for the go and for the others' end, joins, a paced \
+         block's sleeps between spawns; rmp #285, #308); CPU + OFF is the threads' summed \
+         lifetimes, so the share is in [0, 1]; n/a for runs shared with concurrent runs and \
+         runs in which a thread that is not the framework's started or ended; lpg's threads' CPU \
+         clocks are read just outside the window, so a thread that ran only in the gaps between \
+         those reads and the window's clocks (summed: edge_ns in the results) is counted for the \
+         whole window, and what a counted thread ran in them is left out of OFF (rmp #331); a \
+         thread that is \
+         not the framework's and both starts and ends inside a window is seen by no edge: with \
+         probe.spawns=true its lifetime comes from the kernel's FORK and EXIT records and its \
+         off-CPU time is that lifetime less its CPU (the process's CPU less the seen threads'), \
+         without it the share is n/a when the process's CPU exceeds the seen threads' summed \
+         time, and when it does not, such threads' off-CPU time is missing and the share reads \
+         low (rmp #323); without probe.spawns a framework thread's wait between its creation \
+         and its first instruction is counted only when the kernel accounts it (run_delay; \
+         measured 0 for 98 % of new threads, about 2 µs per thread missing from OFF, which \
+         shows in blocks whose OFF less the waits is a few µs, such as rate-paced no-op \
+         blocks; rmp #323); \
+         per record = figure / records; IPC = instructions / cycles; S(p) = T(1) / \
          T(p); efficiency = S / p; Karp–Flatt e = (1/S − 1/p) / (1 − 1/p); growth = slope of ln \
          T against ln n (least squares, ± standard error). CPU is process-wide (DECISION 1571).\n",
     );
@@ -1455,24 +1749,52 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
             let unresolved = cpu.and_then(|c| cpu_unavailable(p, s, c));
             let cpu = if unresolved.is_some() { None } else { cpu };
             let cores = cpu.and_then(|c| cores_used(c, s.elapsed_ns));
-            let off = cpu.and_then(|c| off_cpu_share(c, p.thread_ns));
+            // rmp #308: a share outside [0, 1] is unavailable, with why.
+            let off_r = cpu.map(|c| panel_off(p, c));
+            let off = off_r.as_ref().and_then(|r| r.as_ref().ok().copied());
             let vcsw = s.resources.cpu.as_ref().ok().map(|c| c.nvcsw);
             let unavailable = |x: Option<f64>| {
                 unresolved
                     .as_ref()
                     .map_or_else(|| fmt_opt(x, 3), |e| format!("n/a ({e})"))
             };
+            let off_text = match &off_r {
+                Some(Err(e)) if unresolved.is_none() => format!("n/a ({e})"),
+                _ => unavailable(off),
+            };
             if let Some(e) = &unresolved {
                 j.insert("cpu_unavailable".into(), json!(e));
             }
+            if let Some(Err(e)) = &off_r {
+                j.insert("off_cpu_unavailable".into(), json!(e));
+            }
+            // rmp #325: the writers' retry back-off sleep, inside the
+            // window, beside the elapsed time and never subtracted.
+            let slept = p
+                .extras
+                .figures
+                .get(crate::tasks::ingest::RETRY_SLEEP_MS)
+                .map(|ms| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let per = ms / p.extras_runs.max(1) as f64;
+                    let ms_text = mean_text(per);
+                    j.insert("retry_sleep_ms_per_run".into(), json!(per));
+                    format!(
+                        " (of which {ms_text} ms retry back-off sleep: lpg-bench's retry policy, \
+                         after the Neo4j Java driver's, inside the window, not subtracted, rmp \
+                         #325)"
+                    )
+                })
+                .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "    elapsed per run {}; records {}; cores used {}; off-CPU share {} (voluntary \
-                 context switches {}){}",
+                "    elapsed per run {}{slept}; records {}; cores used {}; threads created per \
+                 run {}; off-CPU share {} (voluntary context switches {}){}",
                 welford_text(&s.elapsed),
                 s.records,
                 unavailable(cores),
-                unavailable(off),
+                threads_created_text(s),
+                off_text,
                 vcsw.map_or_else(|| "n/a".into(), |v| v.to_string()),
                 if s.shared {
                     "; shared with concurrent tasks"
@@ -1523,7 +1845,7 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
                     .extras
                     .figures
                     .iter()
-                    .map(|(k, v)| format!("{k} {:.1}", v / runs))
+                    .map(|(k, v)| format!("{k} {}", mean_text(v / runs)))
                     .collect();
                 let _ = writeln!(
                     out,
@@ -1627,6 +1949,14 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
             j.insert("n".into(), json!(s.elapsed.n));
             j.insert("records".into(), json!(s.records));
             j.insert("cores_used".into(), json!(cores));
+            j.insert(
+                "threads_created_per_run".into(),
+                match &s.resources.spawns {
+                    #[allow(clippy::cast_precision_loss)]
+                    Ok(n) => json!(*n as f64 / s.num_runs.max(1) as f64),
+                    Err(e) => json!({ "unavailable": e }),
+                },
+            );
             j.insert("off_cpu_share".into(), json!(off));
             j.insert("vcsw".into(), json!(vcsw));
             j.insert("per_record".into(), Value::Object(prj));
@@ -1667,9 +1997,13 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
                 && s.records > 0
             {
                 lines.push(format!(
-                    "{:.0} B allocated per record ({:.2} allocations per record; {})",
+                    "{:.0} B allocated per record ({:.2} allocations per record; framework \
+                     allocations inside the window, not counted there: {:.0} B, {:.2} per \
+                     record; {})",
                     a.bytes as f64 / s.records as f64,
                     a.count as f64 / s.records as f64,
+                    a.framework_bytes as f64 / s.records as f64,
+                    a.framework_count as f64 / s.records as f64,
                     match run.calibration().alloc_overhead_of(a.count, s.shared) {
                         Ok(ns) => format!(
                             "the counting allocator adds about {:.0} ns per record",
@@ -1931,6 +2265,31 @@ pub fn render_opportunities(
     out
 }
 
+/// The cache diagnosis ([`crate::cache::section`]) and the attribution
+/// ([`section`]) of the end of a run, from one pass over the spool that
+/// feeds the cache sums and the shapes of the attribution's panels, which
+/// the two sections read in separate passes before (rmp #335); the
+/// output is the same as theirs (tested).
+#[must_use]
+pub fn sections(run: &PerfRunData) -> ((String, Value), (String, Value, Vec<Opportunity>)) {
+    let mut cache = crate::cache::Sums::default();
+    let mut shapes: Vec<RunShape> = Vec::new();
+    let mut recs = run.points().archive_records();
+    for rec in recs.by_ref() {
+        // The panels read the runs since the last `ClearStats`
+        // (`Points::records`).
+        if rec.current {
+            shapes.push(RunShape::of(&rec.stats));
+        }
+        cache.take(rec);
+    }
+    let read = recs.finish();
+    let c = crate::cache::section_of(run, cache, read.clone());
+    let panels = read.and_then(|()| panels_of(run, &shapes));
+    drop(shapes);
+    (c, section_of(run, panels))
+}
+
 /// The end-of-run sections: cache diagnosis, attribution and the
 /// opportunity list, printed and kept for the results file.
 pub fn end_of_run(run: &PerfRunData) {
@@ -1938,10 +2297,9 @@ pub fn end_of_run(run: &PerfRunData) {
         run.log(&rtext);
         run.push_report(rjson);
     }
-    let (ctext, cjson) = crate::cache::section(run);
+    let ((ctext, cjson), (atext, ajson, opps)) = sections(run);
     run.log(&ctext);
     run.push_report(cjson);
-    let (atext, ajson, opps) = section(run);
     run.log(&atext);
     run.push_report(ajson);
     let hint = if std::env::var_os(crate::ext::PROFILED).is_some() {

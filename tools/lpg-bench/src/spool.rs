@@ -40,15 +40,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::ext::{Extras, Residency, RunExtras};
 use crate::probes::alloc::AllocDelta;
 use crate::probes::hw::{HwDelta, HwValue};
-use crate::probes::metrics::MetricDelta;
+use crate::probes::metrics::{HistDelta, MetricDelta};
+use crate::probes::offcpu::OffCpu;
 use crate::probes::procfs::{Io, Memory};
 use crate::probes::rusage::Rusage;
 use crate::probes::storage::{KindCounts, StorageCounts};
-use crate::probes::{Measure, Resources};
+use crate::probes::{FrameworkWork, Measure, Resources};
 use crate::stats::{CountsByTime, Label, Outcome, TaskStats, Welford};
 
 /// Bytes buffered before a write to the spool file.
 const FLUSH_BYTES: usize = 1 << 20;
+
+/// Bytes read from the spool file at once (rmp #335): the records of a
+/// run lie in end order, near their start order, so one read serves the
+/// next records too. Before, each record was one `pread`: 1.4 % of the
+/// process's CPU per pass over the 95 287 records of a no-op suite (rmp
+/// #330 FINDING 2918, flame graph).
+const READ_AHEAD_BYTES: u64 = 256 << 10;
 
 /// One ended run: its statistics and what it left besides them.
 #[derive(Debug, Clone, PartialEq)]
@@ -182,6 +190,8 @@ impl Spool {
             only: epoch,
             current,
             buf: Vec::new(),
+            buf_at: 0,
+            end: self.written,
             error: self.error.clone(),
         }
     }
@@ -197,7 +207,11 @@ pub struct Records {
     next: usize,
     only: Option<u64>,
     current: u64,
+    /// The bytes of the file from `buf_at` (rmp #335, [`READ_AHEAD_BYTES`]).
     buf: Vec<u8>,
+    buf_at: u64,
+    /// The file's length when the reading started.
+    end: u64,
     error: Option<String>,
 }
 
@@ -215,11 +229,28 @@ impl Records {
     }
 
     fn read(&mut self, offset: u64, len: u32) -> Result<Option<RunRecord>, String> {
-        let file = self.file.as_ref().ok_or("the run spool has no file")?;
-        self.buf.resize(len as usize, 0);
-        file.read_exact_at(&mut self.buf, offset)
-            .map_err(|e| format!("read the run spool at {offset}: {e}"))?;
-        let mut r = R { b: &self.buf, p: 0 };
+        let len64 = u64::from(len);
+        let inside = offset >= self.buf_at && offset + len64 <= self.buf_at + self.buf.len() as u64;
+        if !inside {
+            let file = self.file.as_ref().ok_or("the run spool has no file")?;
+            let n = READ_AHEAD_BYTES
+                .min(self.end.saturating_sub(offset))
+                .max(len64);
+            self.buf
+                .resize(usize::try_from(n).map_err(|e| e.to_string())?, 0);
+            self.buf_at = offset;
+            if let Err(e) = file.read_exact_at(&mut self.buf, offset) {
+                self.buf.clear();
+                return Err(format!("read the run spool at {offset}: {e}"));
+            }
+        }
+        // Inside `buf` by the check or the read above.
+        #[allow(clippy::cast_possible_truncation)]
+        let from = (offset - self.buf_at) as usize;
+        let mut r = R {
+            b: &self.buf[from..from + len as usize],
+            p: 0,
+        };
         let epoch = r.u64()?;
         if self.only.is_some_and(|e| e != epoch) {
             return Ok(None);
@@ -270,6 +301,9 @@ struct W(Vec<u8>);
 impl W {
     fn u8(&mut self, v: u8) {
         self.0.push(v);
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
     }
     fn u64(&mut self, v: u64) {
         self.0.extend_from_slice(&v.to_le_bytes());
@@ -329,6 +363,11 @@ impl R<'_> {
     }
     fn u8(&mut self) -> Result<u8, String> {
         Ok(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Result<u32, String> {
+        let mut a = [0u8; 4];
+        a.copy_from_slice(self.take(4)?);
+        Ok(u32::from_le_bytes(a))
     }
     fn arr8(&mut self) -> Result<[u8; 8], String> {
         let mut a = [0u8; 8];
@@ -547,39 +586,61 @@ fn enc_resources(w: &mut W, x: &Resources) {
         metrics,
         hw,
         threads,
+        spawns,
+        framework,
+        off_cpu,
+        overlap,
     } = x;
-    w.measure(cpu, |w, c| {
-        let Rusage {
-            user_us,
-            sys_us,
-            minflt,
-            majflt,
-            nvcsw,
-            nivcsw,
-        } = c;
-        for v in [*user_us, *sys_us, *minflt, *majflt, *nvcsw, *nivcsw] {
-            w.i64(v);
-        }
-    });
+    w.measure(cpu, enc_rusage);
     w.measure(alloc, |w, a| {
         let AllocDelta {
             count,
             bytes,
+            framework_count,
+            framework_bytes,
             freed_bytes,
+            start_bytes,
             peak_bytes,
             peak_available,
             live_blocks,
+            peak_stripes,
+            peak_unresolved_runs,
+            start_up_count,
+            start_up_bytes,
+            start_up_unresolved_runs,
         } = a;
-        for v in [*count, *bytes, *freed_bytes, *peak_bytes] {
+        for v in [
+            *count,
+            *bytes,
+            *framework_count,
+            *framework_bytes,
+            *freed_bytes,
+            *start_bytes,
+            *peak_bytes,
+            *peak_stripes,
+            *peak_unresolved_runs,
+            *start_up_count,
+            *start_up_bytes,
+        ] {
             w.u64(v);
         }
+        w.u32(*start_up_unresolved_runs);
         w.bool(*peak_available);
         w.i64(*live_blocks);
     });
     w.measure(memory, |w, m| {
-        let Memory { rss_kib, hwm_kib } = m;
+        let Memory {
+            rss_kib,
+            hwm_kib,
+            start_rss_kib,
+            threads,
+            start_threads,
+        } = m;
         w.u64(*rss_kib);
         w.u64(*hwm_kib);
+        w.u64(*start_rss_kib);
+        w.u64(*threads);
+        w.u64(*start_threads);
     });
     w.measure(io, |w, i| {
         let Io {
@@ -589,8 +650,19 @@ fn enc_resources(w: &mut W, x: &Resources) {
             syscw,
             read_bytes,
             write_bytes,
+            probe_reads,
+            probe_rchar,
         } = i;
-        for v in [*rchar, *wchar, *syscr, *syscw, *read_bytes, *write_bytes] {
+        for v in [
+            *rchar,
+            *wchar,
+            *syscr,
+            *syscw,
+            *read_bytes,
+            *write_bytes,
+            *probe_reads,
+            *probe_rchar,
+        ] {
             w.u64(v);
         }
     });
@@ -623,15 +695,23 @@ fn enc_resources(w: &mut W, x: &Resources) {
                 w.u8(1);
                 w.u64(*v);
             }
-            MetricDelta::Histogram {
-                count,
-                p50,
-                p99,
-                max,
-            } => {
+            MetricDelta::Histogram(h) => {
+                let HistDelta {
+                    count,
+                    sum,
+                    buckets,
+                    lo,
+                    hi,
+                } = h;
                 w.u8(2);
-                for v in [*count, *p50, *p99, *max] {
-                    w.u64(v);
+                w.u64(*count);
+                w.u64(*sum);
+                w.u64(*lo);
+                w.u64(*hi);
+                w.usize(buckets.len());
+                for (v, n) in buckets {
+                    w.u64(*v);
+                    w.u64(*n);
                 }
             }
         }
@@ -655,25 +735,105 @@ fn enc_resources(w: &mut W, x: &Resources) {
         w.u64(*u);
         w.u64(*s);
     }
+    w.measure(spawns, |w, v| w.u64(*v));
+    w.measure(framework, |w, f| {
+        let FrameworkWork {
+            sections,
+            runs,
+            elapsed_ns,
+            cpu_ns,
+            concurrent_sections,
+            clock_edges,
+            clock_edge_ns,
+            waits_ns,
+            thread_exits,
+            thread_exits_bounded,
+            thread_exit_bound_ns,
+            exit_tail_ns,
+            window_thread_ns,
+        } = f;
+        w.u64(*sections);
+        w.u64(*runs);
+        w.u64(*elapsed_ns);
+        w.u64(*cpu_ns);
+        w.u64(*concurrent_sections);
+        w.u64(*clock_edges);
+        w.u64(*clock_edge_ns);
+        w.u64(*waits_ns);
+        w.u64(*thread_exits);
+        w.u64(*thread_exits_bounded);
+        w.u64(*thread_exit_bound_ns);
+        w.u64(*exit_tail_ns);
+        w.u64(*window_thread_ns);
+    });
+    w.measure(off_cpu, |w, o| {
+        let OffCpu {
+            own_ns,
+            others_ns,
+            others,
+            born,
+            ended_ns,
+            ended,
+            span_ns,
+            unseen,
+            unseen_ns,
+            edge_ns,
+        } = o;
+        w.u64(*own_ns);
+        w.u64(*others_ns);
+        w.u64(*others);
+        w.u64(*born);
+        w.u64(*ended_ns);
+        w.u64(*ended);
+        w.u64(*span_ns);
+        w.u64(*unseen);
+        w.u64(*unseen_ns);
+        w.u64(*edge_ns);
+    });
+    w.bool(*overlap);
+}
+
+fn enc_rusage(w: &mut W, c: &Rusage) {
+    let Rusage {
+        user_us,
+        sys_us,
+        minflt,
+        majflt,
+        nvcsw,
+        nivcsw,
+    } = c;
+    for v in [*user_us, *sys_us, *minflt, *majflt, *nvcsw, *nivcsw] {
+        w.i64(v);
+    }
+}
+
+fn dec_rusage(r: &mut R<'_>) -> Result<Rusage, String> {
+    Ok(Rusage {
+        user_us: r.i64()?,
+        sys_us: r.i64()?,
+        minflt: r.i64()?,
+        majflt: r.i64()?,
+        nvcsw: r.i64()?,
+        nivcsw: r.i64()?,
+    })
 }
 
 fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
-    let cpu = r.measure(|r| {
-        Ok(Rusage {
-            user_us: r.i64()?,
-            sys_us: r.i64()?,
-            minflt: r.i64()?,
-            majflt: r.i64()?,
-            nvcsw: r.i64()?,
-            nivcsw: r.i64()?,
-        })
-    })?;
+    let cpu = r.measure(dec_rusage)?;
     let alloc = r.measure(|r| {
         Ok(AllocDelta {
             count: r.u64()?,
             bytes: r.u64()?,
+            framework_count: r.u64()?,
+            framework_bytes: r.u64()?,
             freed_bytes: r.u64()?,
+            start_bytes: r.u64()?,
             peak_bytes: r.u64()?,
+            peak_stripes: r.u64()?,
+            peak_unresolved_runs: r.u64()?,
+            start_up_count: r.u64()?,
+            start_up_bytes: r.u64()?,
+            start_up_unresolved_runs: r.u32()?,
             peak_available: r.bool()?,
             live_blocks: r.i64()?,
         })
@@ -682,6 +842,9 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
         Ok(Memory {
             rss_kib: r.u64()?,
             hwm_kib: r.u64()?,
+            start_rss_kib: r.u64()?,
+            threads: r.u64()?,
+            start_threads: r.u64()?,
         })
     })?;
     let io = r.measure(|r| {
@@ -692,6 +855,8 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
             syscw: r.u64()?,
             read_bytes: r.u64()?,
             write_bytes: r.u64()?,
+            probe_reads: r.u64()?,
+            probe_rchar: r.u64()?,
         })
     })?;
     let storage = r.measure(|r| {
@@ -717,12 +882,24 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
         let m = match r.u8()? {
             0 => MetricDelta::Counter(r.u64()?),
             1 => MetricDelta::Gauge(r.u64()?),
-            2 => MetricDelta::Histogram {
-                count: r.u64()?,
-                p50: r.u64()?,
-                p99: r.u64()?,
-                max: r.u64()?,
-            },
+            2 => {
+                let count = r.u64()?;
+                let sum = r.u64()?;
+                let lo = r.u64()?;
+                let hi = r.u64()?;
+                let n = r.usize()?;
+                let mut buckets = Vec::with_capacity(n);
+                for _ in 0..n {
+                    buckets.push((r.u64()?, r.u64()?));
+                }
+                MetricDelta::Histogram(HistDelta {
+                    count,
+                    sum,
+                    buckets,
+                    lo,
+                    hi,
+                })
+            }
             b => return Err(format!("a run record has the metric tag {b}")),
         };
         metrics.insert(k, m);
@@ -742,6 +919,39 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
     for _ in 0..r.usize()? {
         threads.push((r.str()?, r.u64()?, r.u64()?));
     }
+    let spawns = r.measure(R::u64)?;
+    let framework = r.measure(|r| {
+        Ok(FrameworkWork {
+            sections: r.u64()?,
+            runs: r.u64()?,
+            elapsed_ns: r.u64()?,
+            cpu_ns: r.u64()?,
+            concurrent_sections: r.u64()?,
+            clock_edges: r.u64()?,
+            clock_edge_ns: r.u64()?,
+            waits_ns: r.u64()?,
+            thread_exits: r.u64()?,
+            thread_exits_bounded: r.u64()?,
+            thread_exit_bound_ns: r.u64()?,
+            exit_tail_ns: r.u64()?,
+            window_thread_ns: r.u64()?,
+        })
+    })?;
+    let off_cpu = r.measure(|r| {
+        Ok(OffCpu {
+            own_ns: r.u64()?,
+            others_ns: r.u64()?,
+            others: r.u64()?,
+            born: r.u64()?,
+            ended_ns: r.u64()?,
+            ended: r.u64()?,
+            span_ns: r.u64()?,
+            unseen: r.u64()?,
+            unseen_ns: r.u64()?,
+            edge_ns: r.u64()?,
+        })
+    })?;
+    let overlap = r.bool()?;
     Ok(Resources {
         cpu,
         alloc,
@@ -752,6 +962,10 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
         metrics,
         hw,
         threads,
+        spawns,
+        framework,
+        off_cpu,
+        overlap,
     })
 }
 
@@ -838,12 +1052,13 @@ mod tests {
         metrics.insert("memory.used".to_owned(), MetricDelta::Gauge(9));
         metrics.insert(
             "transaction.commit_latency".to_owned(),
-            MetricDelta::Histogram {
+            MetricDelta::Histogram(HistDelta {
                 count: 3,
-                p50: 4,
-                p99: 5,
-                max: 6,
-            },
+                sum: u64::MAX,
+                buckets: vec![(4, 1), (1 << 40, 2)],
+                lo: 4,
+                hi: (1 << 40) + 5,
+            }),
         );
         let mut kinds = [KindCounts::default(); 5];
         kinds[2].read_bytes = 8192;
@@ -886,10 +1101,18 @@ mod tests {
                 alloc: Ok(AllocDelta {
                     count: 1,
                     bytes: 2,
+                    framework_count: 7,
+                    framework_bytes: 8,
                     freed_bytes: 3,
+                    start_bytes: 9,
                     peak_bytes: 4,
                     peak_available: true,
                     live_blocks: -2,
+                    peak_stripes: 5,
+                    peak_unresolved_runs: 1,
+                    start_up_count: 10,
+                    start_up_bytes: 11,
+                    start_up_unresolved_runs: 12,
                 }),
                 memory: Err("no /proc".to_owned()),
                 io: Ok(Io {
@@ -899,12 +1122,43 @@ mod tests {
                     syscw: 4,
                     read_bytes: 5,
                     write_bytes: 6,
+                    probe_reads: 7,
+                    probe_rchar: 8,
                 }),
                 storage: Ok(StorageCounts { kinds, sync_dir: 3 }),
                 space: Ok(u64::MAX),
                 metrics,
                 hw: Ok(HwDelta { values }),
                 threads: vec![("lpg-cleaner".to_owned(), 1, 2)],
+                spawns: Ok(12),
+                framework: Ok(FrameworkWork {
+                    sections: 4,
+                    runs: 2,
+                    elapsed_ns: 5,
+                    cpu_ns: 6,
+                    concurrent_sections: 7,
+                    clock_edges: 8,
+                    clock_edge_ns: 9,
+                    waits_ns: 11,
+                    thread_exits: 12,
+                    thread_exits_bounded: 10,
+                    thread_exit_bound_ns: 13,
+                    exit_tail_ns: 20,
+                    window_thread_ns: 21,
+                }),
+                off_cpu: Ok(OffCpu {
+                    own_ns: 14,
+                    others_ns: 15,
+                    others: 16,
+                    born: 19,
+                    ended_ns: 17,
+                    ended: 18,
+                    span_ns: 21,
+                    unseen: 22,
+                    unseen_ns: 23,
+                    edge_ns: 24,
+                }),
+                overlap: true,
             },
             shared: true,
             needs_batching: false,
@@ -986,5 +1240,43 @@ mod tests {
         let left = std::fs::read_dir(&dir).map(Iterator::count).unwrap_or(0);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(left, 0, "no spool file left in {}", dir.display());
+    }
+
+    /// rmp #335: the read-ahead returns every record exactly, whatever its
+    /// place in the file: records in end order far from start order (a
+    /// root sequence that ends after 2 000 children), records larger than
+    /// the read-ahead, records still in the write buffer, and two passes.
+    #[test]
+    fn read_ahead_returns_every_record_exactly() {
+        let dir = std::env::temp_dir().join(format!("lpg-bench-spool-ra-{}", std::process::id()));
+        let mut s = Spool::in_dir(Some(dir.clone()));
+        let n = 2_001u64;
+        let mut want: Vec<RunRecord> = Vec::new();
+        for i in 0..n {
+            let mut st = stats("X", i);
+            // Every 500th record is larger than the read-ahead.
+            if i % 500 == 7 {
+                st.name = "L".repeat(usize::try_from(READ_AHEAD_BYTES).unwrap() + 3);
+            }
+            want.push(RunRecord {
+                stats: st,
+                extras: (i % 3 == 0).then(extras),
+                current: true,
+            });
+        }
+        // Run 0 (the root) ends last; the others in start order.
+        for i in (1..n).chain(std::iter::once(0)) {
+            let r = &want[usize::try_from(i).unwrap()];
+            s.push(i, 0, &r.stats, r.extras.as_ref());
+        }
+        for _ in 0..2 {
+            let mut all = s.records(None, 0);
+            let got: Vec<RunRecord> = all.by_ref().collect();
+            all.finish().expect("read the spool");
+            assert_eq!(got.len(), want.len());
+            assert!(got == want, "a record read back differs");
+        }
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

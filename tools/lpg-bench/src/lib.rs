@@ -161,7 +161,7 @@ impl Benchmark {
     /// the run: they are in the statistics.
     pub fn execute(&mut self) -> Result<u64, BenchError> {
         let mut th = exec::Thread::main(&self.run);
-        let r = match exec::run_and_maybe_stats(&mut self.root, true, &mut th, None) {
+        let r = match exec::run_and_maybe_stats(&mut self.root, true, &mut th, None, &mut None) {
             Ok(d) => Ok(d.count),
             // An exhausted source at the top level ends the run normally.
             Err(TaskError::NoMoreData) => Ok(0),

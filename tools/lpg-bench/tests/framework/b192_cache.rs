@@ -19,6 +19,7 @@ fn c(hits: u64, faults: u64, evictions: u64, read_bytes: u64, rchar: u64) -> Cou
         evicted_unused: Some(0),
         read_bytes,
         rchar,
+        ..Counts::default()
     }
 }
 

@@ -2,29 +2,99 @@
 //! (TS-30 Benchmark framework, Measurement model; rmp #115). The parsers
 //! are pure functions of the file text; the readers fill a stack buffer,
 //! so that a probe inside a measured interval allocates nothing.
+//!
+//! **Kept descriptors** (rmp #289). Each thread opens `/proc/self/status`
+//! and `/proc/self/io` once and reads them again with `pread` at offset 0:
+//! opening, reading and closing `status` took 12.5 µs against 7.95 µs for
+//! a `pread` of a kept descriptor, and the probes read it twice per run
+//! (rmp #283 FINDING 2560 E1). Both are sequence files of procfs: a read
+//! at offset 0 generates the whole text afresh, so a kept descriptor reads
+//! the values of now, as a new one does (the unit test
+//! `kept_descriptors_read_current_values` checks it against fresh opens).
+//! A descriptor per thread, not per process, so that concurrent probes do
+//! not share one file position.
+//!
+//! **Probe reads** (rmp #314). The kernel's `rchar` and `syscr` count every
+//! read system call of the process, the probes' own: `/proc/self/status`,
+//! `/proc/self/io`, `/proc/self/task/*/stat` and the hardware counters'
+//! `read`. Each such read is counted here as it returns ([`probe_reads`]),
+//! and [`io`] takes the count with the counters, so that an interval's
+//! [`Io::probe_reads`] and [`Io::probe_rchar`] are the probe reads its
+//! `syscr` and `rchar` hold. Shown beside them, never subtracted. A read
+//! in flight on another thread at an interval's edge may fall on either
+//! side of it.
 
-use std::io::Read as _;
+use std::cell::OnceCell;
+use std::fs::File;
+use std::os::unix::fs::FileExt as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Reads `path` into `buf` and returns the text read.
-fn read_into<'b>(path: &str, buf: &'b mut [u8]) -> Result<&'b str, String> {
-    let mut f = std::fs::File::open(path).map_err(|e| format!("open {path}: {e}"))?;
-    let mut n = 0;
-    loop {
-        if n == buf.len() {
-            return Err(format!(
-                "{path} is larger than the {}-byte probe buffer",
-                buf.len()
-            ));
+/// The probes' read system calls so far, and the bytes they returned
+/// (module documentation, Probe reads).
+static PROBE_READS: AtomicU64 = AtomicU64::new(0);
+static PROBE_RCHAR: AtomicU64 = AtomicU64::new(0);
+
+/// Counts one read system call of a probe that returned `bytes` (module
+/// documentation, Probe reads). Relaxed: a count, read by the probes'
+/// own thread or after a join.
+pub fn count_probe_read(bytes: u64) {
+    PROBE_READS.fetch_add(1, Ordering::Relaxed);
+    PROBE_RCHAR.fetch_add(bytes, Ordering::Relaxed);
+}
+
+/// The probes' read system calls so far and their bytes.
+#[must_use]
+pub fn probe_reads() -> (u64, u64) {
+    (
+        PROBE_READS.load(Ordering::Relaxed),
+        PROBE_RCHAR.load(Ordering::Relaxed),
+    )
+}
+
+thread_local! {
+    /// This thread's `/proc/self/status`, opened at its first reading.
+    static STATUS: OnceCell<Result<File, String>> = const { OnceCell::new() };
+    /// This thread's `/proc/self/io`, opened at its first reading.
+    static IO: OnceCell<Result<File, String>> = const { OnceCell::new() };
+}
+
+/// Reads the whole of `path` into `buf` with `pread` from offset 0, on
+/// this thread's kept descriptor `cell` (module documentation, Kept
+/// descriptors); returns the text read.
+fn pread_into<'b>(
+    cell: &'static std::thread::LocalKey<OnceCell<Result<File, String>>>,
+    path: &str,
+    buf: &'b mut [u8],
+) -> Result<&'b str, String> {
+    let n = cell.with(|c| {
+        let f = c
+            .get_or_init(|| File::open(path).map_err(|e| format!("open {path}: {e}")))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let mut n = 0;
+        loop {
+            if n == buf.len() {
+                return Err(format!(
+                    "{path} is larger than the {}-byte probe buffer",
+                    buf.len()
+                ));
+            }
+            let want = buf.len() - n;
+            let k = f
+                .read_at(&mut buf[n..], n as u64)
+                .map_err(|e| format!("read {path}: {e}"))?;
+            count_probe_read(k as u64);
+            n += k;
+            // A sequence file returns the whole text it generated, up to
+            // the buffer: a short read is its end, which saves the read
+            // that would return 0 (the unit test compares with a read to
+            // the end of a fresh descriptor).
+            if k < want {
+                return Ok(n);
+            }
         }
-        let k = f
-            .read(&mut buf[n..])
-            .map_err(|e| format!("read {path}: {e}"))?;
-        if k == 0 {
-            break;
-        }
-        n += k;
-    }
+    })?;
     std::str::from_utf8(&buf[..n]).map_err(|e| format!("{path}: {e}"))
 }
 
@@ -36,13 +106,31 @@ pub struct Memory {
     /// Peak resident set size: of the interval from a probe interval
     /// ([`peak_close`]), else of the process.
     pub hwm_kib: u64,
+    /// Resident set size at the start of the interval (rmp #275); equal
+    /// to `rss_kib` for a single reading.
+    pub start_rss_kib: u64,
+    /// Threads of the process (`Threads:`) at the reading, or at the
+    /// interval's end.
+    pub threads: u64,
+    /// Threads at the start of the interval; equal to `threads` for a
+    /// single reading.
+    pub start_threads: u64,
+}
+
+impl Memory {
+    /// The peak above the resident set size at the start (rmp #275):
+    /// `hwm_kib - start_rss_kib`, both read from `/proc/self/status`.
+    #[must_use]
+    pub fn peak_above_start_kib(&self) -> u64 {
+        self.hwm_kib.saturating_sub(self.start_rss_kib)
+    }
 }
 
 /// Parses `/proc/self/status`.
 ///
 /// # Errors
 ///
-/// A missing or malformed `VmRSS` or `VmHWM` line.
+/// A missing or malformed `VmRSS`, `VmHWM` or `Threads` line.
 pub fn parse_status(text: &str) -> Result<Memory, String> {
     let field = |name: &str| -> Result<u64, String> {
         let line = text
@@ -53,9 +141,14 @@ pub fn parse_status(text: &str) -> Result<Memory, String> {
         v.parse()
             .map_err(|e| format!("/proc/self/status {name} {v:?}: {e}"))
     };
+    let rss_kib = field("VmRSS:")?;
+    let threads = field("Threads:")?;
     Ok(Memory {
-        rss_kib: field("VmRSS:")?,
+        rss_kib,
         hwm_kib: field("VmHWM:")?,
+        start_rss_kib: rss_kib,
+        threads,
+        start_threads: threads,
     })
 }
 
@@ -66,7 +159,7 @@ pub fn parse_status(text: &str) -> Result<Memory, String> {
 /// The file cannot be read or parsed.
 pub fn memory() -> Result<Memory, String> {
     let mut buf = [0u8; 8192];
-    parse_status(read_into("/proc/self/status", &mut buf)?)
+    parse_status(pread_into(&STATUS, "/proc/self/status", &mut buf)?)
 }
 
 /// Peak resident set size per interval (rmp #115, #217): the kernel keeps
@@ -82,6 +175,14 @@ pub fn memory() -> Result<Memory, String> {
 /// resident set (`task_mmu.c` `task_mem` comment), so a rise and fall
 /// between an interval's read of `VmHWM` and its reset, a few microseconds,
 /// would be lost.
+///
+/// **Skipped reset** (rmp #265). The kernel prints `VmHWM` as the larger of
+/// its mark and the current resident set (`task_mmu.c` `task_mem`). When
+/// the two readings are equal at an interval's open, the mark is at most
+/// the current resident set, so every later reading is the high-water mark
+/// from that instant on, exactly as after a reset: the interval skips the
+/// write to `clear_refs`, and the open intervals need no raise, since the
+/// mark is not lowered.
 static PEAKS: std::sync::Mutex<Vec<Option<u64>>> = std::sync::Mutex::new(Vec::new());
 
 /// Whether `VmHWM` can be reset, or why not: probed once.
@@ -102,44 +203,49 @@ pub fn peak_per_interval() -> Result<(), String> {
     RESET.get_or_init(reset_hwm).clone()
 }
 
-/// An open interval of [`peak_open`].
+/// An open interval of [`peak_open`]: its slot (when `VmHWM` is per
+/// interval), and the resident set size (KiB) and thread count at its
+/// open.
 #[derive(Debug)]
-pub struct PeakWindow(Option<usize>);
+pub struct PeakWindow(Option<usize>, Option<(u64, u64)>);
 
 /// Opens a peak interval: raises the open intervals' peaks to `VmHWM`,
-/// then resets it. Without the reset ([`peak_per_interval`]) the interval
-/// reports the process's `VmHWM`.
+/// then resets it, unless `VmHWM` equals `VmRSS` (module documentation of
+/// [`PEAKS`], Skipped reset). Without the reset ([`peak_per_interval`])
+/// the interval reports the process's `VmHWM`.
 #[must_use]
 pub fn peak_open() -> PeakWindow {
     if peak_per_interval().is_err() {
-        return PeakWindow(None);
+        return PeakWindow(None, memory().ok().map(|m| (m.rss_kib, m.threads)));
     }
     let mut w = PEAKS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let Ok(m) = memory() else {
-        return PeakWindow(None);
+        return PeakWindow(None, None);
     };
-    for p in w.iter_mut().flatten() {
-        *p = (*p).max(m.hwm_kib);
-    }
-    if reset_hwm().is_err() {
-        return PeakWindow(None);
+    if m.hwm_kib > m.rss_kib {
+        for p in w.iter_mut().flatten() {
+            *p = (*p).max(m.hwm_kib);
+        }
+        if reset_hwm().is_err() {
+            return PeakWindow(None, Some((m.rss_kib, m.threads)));
+        }
     }
     let slot = w.iter().position(Option::is_none).unwrap_or_else(|| {
         w.push(None);
         w.len() - 1
     });
     w[slot] = Some(0);
-    PeakWindow(Some(slot))
+    PeakWindow(Some(slot), Some((m.rss_kib, m.threads)))
 }
 
-/// Closes a peak interval: `VmRSS` now and the interval's peak (`VmHWM`
-/// for an interval opened without the reset).
+/// Closes a peak interval: `VmRSS` now, the interval's peak (`VmHWM`
+/// for an interval opened without the reset) and `VmRSS` at its open.
 ///
 /// # Errors
 ///
-/// `/proc/self/status` cannot be read or parsed.
+/// `/proc/self/status` cannot be read or parsed, now or at the open.
 pub fn peak_close(p: PeakWindow) -> Result<Memory, String> {
     let mut w = PEAKS
         .lock()
@@ -147,9 +253,14 @@ pub fn peak_close(p: PeakWindow) -> Result<Memory, String> {
     let m = memory();
     let raised = p.0.and_then(|slot| w.get_mut(slot).and_then(Option::take));
     let m = m?;
+    let (start_rss_kib, start_threads) =
+        p.1.ok_or("/proc/self/status could not be read at the interval's start")?;
     Ok(Memory {
         rss_kib: m.rss_kib,
         hwm_kib: raised.map_or(m.hwm_kib, |r| r.max(m.hwm_kib)),
+        start_rss_kib,
+        threads: m.threads,
+        start_threads,
     })
 }
 
@@ -165,10 +276,21 @@ pub struct Io {
     pub syscr: u64,
     /// Write system calls.
     pub syscw: u64,
-    /// Bytes fetched from the storage layer.
+    /// The kernel's `read_bytes`: bytes this process caused to be fetched
+    /// from the storage layer (block device reads), not the bytes lpg
+    /// read.
     pub read_bytes: u64,
-    /// Bytes sent to the storage layer.
+    /// The kernel's `write_bytes`: bytes of page-cache folios this process
+    /// dirtied, charged when a folio is dirtied, for the whole folio (rmp
+    /// #259 FINDING FD11: 230.9 MB charged for 18.75 MB that lpg wrote, on
+    /// ext4 with large folios). Not the bytes lpg wrote: those are the
+    /// counting `Storage` bytes (rmp #270).
     pub write_bytes: u64,
+    /// The probes' own read system calls that `syscr` holds (module
+    /// documentation, Probe reads; rmp #314): counted by the framework.
+    pub probe_reads: u64,
+    /// The bytes those reads returned, which `rchar` holds.
+    pub probe_rchar: u64,
 }
 
 impl Io {
@@ -182,6 +304,8 @@ impl Io {
             syscw: self.syscw.wrapping_sub(before.syscw),
             read_bytes: self.read_bytes.wrapping_sub(before.read_bytes),
             write_bytes: self.write_bytes.wrapping_sub(before.write_bytes),
+            probe_reads: self.probe_reads.wrapping_sub(before.probe_reads),
+            probe_rchar: self.probe_rchar.wrapping_sub(before.probe_rchar),
         }
     }
 
@@ -193,6 +317,8 @@ impl Io {
         self.syscw += o.syscw;
         self.read_bytes += o.read_bytes;
         self.write_bytes += o.write_bytes;
+        self.probe_reads += o.probe_reads;
+        self.probe_rchar += o.probe_rchar;
     }
 }
 
@@ -218,6 +344,8 @@ pub fn parse_io(text: &str) -> Result<Io, String> {
         syscw: field("syscw")?,
         read_bytes: field("read_bytes")?,
         write_bytes: field("write_bytes")?,
+        probe_reads: 0,
+        probe_rchar: 0,
     })
 }
 
@@ -228,7 +356,13 @@ pub fn parse_io(text: &str) -> Result<Io, String> {
 /// The file cannot be read or parsed.
 pub fn io() -> Result<Io, String> {
     let mut buf = [0u8; 1024];
-    parse_io(read_into("/proc/self/io", &mut buf)?)
+    // Before the read: the counters it returns hold the probe reads that
+    // returned before it, not itself (module documentation, Probe reads).
+    let (reads, rchar) = probe_reads();
+    let mut io = parse_io(pread_into(&IO, "/proc/self/io", &mut buf)?)?;
+    io.probe_reads = reads;
+    io.probe_rchar = rchar;
+    Ok(io)
 }
 
 /// The CPU of one thread, in clock ticks (`/proc/self/task/<tid>/stat`
@@ -286,13 +420,73 @@ pub fn threads() -> Result<Vec<ThreadCpu>, String> {
     let mut out = Vec::new();
     for e in std::fs::read_dir(dir).map_err(|e| format!("list /proc/self/task: {e}"))? {
         let Ok(e) = e else { continue };
-        let Ok(text) = std::fs::read_to_string(e.path().join("stat")) else {
+        let Ok(text) = read_counted(&e.path().join("stat")) else {
             continue;
         };
         out.push(parse_thread_stat(&text)?);
     }
     out.sort_by_key(|t| t.tid);
     Ok(out)
+}
+
+/// The whole of `path`, each read system call counted as a probe read
+/// (module documentation, Probe reads).
+fn read_counted(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let mut f = File::open(path)?;
+    let mut v = Vec::with_capacity(512);
+    let mut buf = [0u8; 512];
+    loop {
+        let k = f.read(&mut buf)?;
+        count_probe_read(k as u64);
+        if k == 0 {
+            break;
+        }
+        v.extend_from_slice(&buf[..k]);
+    }
+    String::from_utf8(v).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// The calling thread's run-queue wait so far, ns: the second field of
+/// `/proc/thread-self/schedstat` (`run_delay`: time spent runnable and
+/// waiting for a CPU, Linux `Documentation/scheduler/sched-stats.rst`,
+/// "/proc/<pid>/schedstat"; kept with `CONFIG_SCHED_INFO`). At a new
+/// thread's first instruction it is the wait between its creation and its
+/// first run (rmp #308). The read is a probe read (module documentation).
+///
+/// # Errors
+///
+/// The file is unreadable or malformed.
+pub fn run_delay_ns() -> Result<u64, String> {
+    let text = read_counted(Path::new("/proc/thread-self/schedstat"))
+        .map_err(|e| format!("read /proc/thread-self/schedstat: {e}"))?;
+    parse_run_delay(&text)
+}
+
+/// The `run_delay` field of a `schedstat` line (`<runtime> <run_delay>
+/// <timeslices>`, ns). Pure.
+///
+/// # Errors
+///
+/// Fewer than two fields, or a field that is not a number.
+pub fn parse_run_delay(text: &str) -> Result<u64, String> {
+    text.split_whitespace()
+        .nth(1)
+        .ok_or_else(|| format!("schedstat {text:?}: no run_delay field"))?
+        .parse()
+        .map_err(|e| format!("schedstat {text:?}: run_delay: {e}"))
+}
+
+/// The name (`comm`) of the thread `tid` of this process, for a reason
+/// text; `?` when it is gone.
+#[must_use]
+pub fn thread_name(tid: i32) -> String {
+    read_counted(
+        &Path::new("/proc/self/task")
+            .join(tid.to_string())
+            .join("comm"),
+    )
+    .map_or_else(|_| "?".to_owned(), |s| s.trim_end().to_owned())
 }
 
 /// The CPU each thread name used between `before` and `after`, in ticks,

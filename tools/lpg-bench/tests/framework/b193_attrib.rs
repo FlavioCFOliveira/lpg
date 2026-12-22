@@ -156,7 +156,8 @@ fn cpu_bound_versus_sleeping_and_lock_waiting() {
 fn pure_formulas() {
     use lpg_bench::attrib::{cores_used, fit_loglog, karp_flatt, off_cpu_share, speedup};
     assert_eq!(cores_used(500_000, 1_000_000_000), Some(0.5));
-    assert_eq!(off_cpu_share(250_000, 1_000_000_000), Some(0.75));
+    // rmp #308: OFF / (CPU + OFF), 250 ms of CPU and 750 ms off CPU.
+    assert_eq!(off_cpu_share(250_000, 750_000_000), Some(0.75));
     assert_eq!(speedup(8.0, 2.0), Some(4.0));
     // e = (1/S - 1/p) / (1 - 1/p): S = 4 on 8 → (0.25 - 0.125) / 0.875.
     assert!((karp_flatt(4.0, 8.0).unwrap() - 0.125 / 0.875).abs() < 1e-12);
@@ -487,11 +488,11 @@ fn heap_post_processing_streams_the_recording() {
         let f = std::fs::File::create(dir.path().join("heaptrack.test")).unwrap();
         let mut w = std::io::BufWriter::new(f);
         // Strings 1..3, instruction pointers 1..2, traces 1..2 (the site
-        // under the allocator), infos 0..2 (run 1's markers, a 64-byte
-        // allocation).
+        // under Rust's global allocator, rmp #328), infos 0..2 (run 1's
+        // markers, a 64-byte allocation).
         writeln!(w, "s 9 lpg-bench").unwrap();
         writeln!(w, "s 17 lpg::walk::site_a").unwrap();
-        writeln!(w, "s 6 malloc").unwrap();
+        writeln!(w, "s c __rust_alloc").unwrap();
         writeln!(w, "i 55d0c00010 1 3").unwrap();
         writeln!(w, "i 55d0c00020 1 2").unwrap();
         writeln!(w, "t 2 0").unwrap();
@@ -735,10 +736,13 @@ fn algorithm_record_states_phases_memory_io_and_cache_use() {
         "of elapsed: projection ",
         "outside both (bind, plan, result rows, API)",
         "memory and I/O per run: peak RSS ",
-        "MiB (VmHWM of each run, mean)",
+        "MiB above the run's start, from ",
+        "MiB at the start (VmHWM and VmRSS of each run, mean)",
         "heap: ",
+        "above the run's start, from ",
+        "framework allocations inside the window ",
         "lpg storage: ",
-        "process: rchar ",
+        "process (whole process, the framework's I/O included): rchar ",
         "read_bytes ",
         "spill ",
         "I/O wait ",
@@ -911,4 +915,42 @@ fn timed_out_children_count_as_measured() {
         .and_then(|x| x.parse().ok())
         .unwrap();
     assert!(pct > 90.0, "{line}");
+}
+
+/// rmp #247: a run whose phase histograms hold several samples is split by
+/// the samples' sums, also after its deltas are aggregated: the shares
+/// equal the sum ratios.
+#[test]
+fn phase_shares_come_from_histogram_sums_with_several_samples() {
+    use lpg_bench::attrib::{hist_sum, phase_split};
+    use lpg_bench::probes::Resources;
+    use lpg_bench::probes::metrics::{HistDelta, MetricDelta};
+    let run = |proj: &[u64], comp: &[u64]| {
+        let mut r = Resources::default();
+        for (name, v) in [
+            ("algorithm.projection.duration", proj),
+            ("algorithm.compute.duration", comp),
+        ] {
+            let mut h = HistDelta::default();
+            for x in v {
+                h.record(*x);
+            }
+            r.metrics.insert(name.to_owned(), MetricDelta::Histogram(h));
+        }
+        r
+    };
+    let mut agg = run(&[10_000_000, 30_000_000, 20_000_000], &[100_000_000; 4]);
+    agg.add(&run(&[40_000_000], &[150_000_000, 50_000_000]));
+    let (p, pn) = hist_sum(&agg.metrics, "algorithm.projection.duration")
+        .unwrap()
+        .unwrap();
+    let (c, cn) = hist_sum(&agg.metrics, "algorithm.compute.duration")
+        .unwrap()
+        .unwrap();
+    assert_eq!((p, pn, c, cn), (100_000_000, 4, 600_000_000, 6));
+    let elapsed = 1_000_000_000.0;
+    let s = phase_split(elapsed, p as f64, c as f64);
+    assert_eq!(s.projection_share, Some(0.1));
+    let t = s.text(2);
+    assert!(t.contains("projection 10.0 %, compute 60.0 %"), "{t}");
 }
