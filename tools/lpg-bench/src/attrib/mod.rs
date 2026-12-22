@@ -37,6 +37,29 @@ use crate::probes::metrics::MetricDelta;
 use crate::run::PerfRunData;
 use crate::stats::{Outcome, TaskStats, Welford};
 
+/// A mean per run printed with the precision it needs (rmp #327): an
+/// integral value as an integer, else three significant digits (one
+/// decimal from 100 up), so that a mean of counts below 1 never prints as
+/// 0 beside the bytes it moved (`2048 B in 0 reads` for 0.05 reads). Pure.
+#[must_use]
+pub fn mean_text(v: f64) -> String {
+    if !v.is_finite() {
+        return v.to_string();
+    }
+    if (v - v.round()).abs() < 1e-9 {
+        return format!("{v:.0}");
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let decimals = if v.abs() >= 100.0 {
+        1
+    } else {
+        (2 - v.abs().log10().floor() as i32).clamp(1, 9)
+    };
+    let t = format!("{v:.*}", usize::try_from(decimals).unwrap_or(1));
+    let t = t.trim_end_matches('0');
+    t.strip_suffix('.').unwrap_or(t).to_owned()
+}
+
 /// Cores used: process CPU over elapsed time. Pure.
 #[must_use]
 #[allow(clippy::cast_precision_loss)]
@@ -76,11 +99,36 @@ pub fn off_cpu_checked(cpu_us: i64, off_ns: i64) -> Result<f64, String> {
     off_cpu_share(cpu_us, off_ns).ok_or_else(|| "no thread time".to_owned())
 }
 
+/// The CPU a run's process CPU can exceed the summed time of the threads
+/// seen by without an unseen thread, ns (rmp #323): `getrusage` truncates
+/// user and system time to µs each, so the difference of two readings
+/// exceeds the CPU by less than 2 µs.
+pub const UNSEEN_SLACK_NS: u64 = 2_000;
+
+/// Per other thread seen ([`crate::probes::offcpu::OffCpu::others`]): its
+/// CPU clock is read just outside the window, whose span it counts, while
+/// `getrusage` is read between the window and those reads (rmp #323).
+pub const UNSEEN_SLACK_PER_THREAD_NS: u64 = 1_000;
+
 /// A run's off-CPU time less its framework waits, ns (rmp #308), or why
-/// it is unknown: its readings are unavailable, or the thread-creation
-/// probe counts more threads created in the window than reported their
-/// life or were counted from their creation (a thread that started and
-/// ended inside it, seen by neither edge). Pure.
+/// it is unknown. Pure.
+///
+/// * Its readings are unavailable.
+/// * The thread-creation probe (`probe.spawns`) counts threads that
+///   started and ended inside the window, seen by neither edge, and the
+///   kernel's task records do not give the lifetime of each (rmp #323).
+///   When they do, such a thread's off-CPU time is its lifetime less its
+///   CPU, which is the process's CPU less that of the threads seen (their
+///   summed time less their off-CPU time): measured, not estimated.
+/// * The process's CPU exceeds the summed time of every thread seen (and
+///   of the unseen ones the records give) by more than the readings'
+///   resolution ([`UNSEEN_SLACK_NS`], [`UNSEEN_SLACK_PER_THREAD_NS`]):
+///   threads seen by no edge ran in the window (rmp #321 FINDING 2840:
+///   0.004 printed where the kernel gave 0.744). Without the
+///   thread-creation probe, a window whose seen threads were off CPU for
+///   longer than the unseen threads ran passes this check, and the unseen
+///   threads' off-CPU time is missing from its share: the report's legend
+///   states this limit.
 ///
 /// # Errors
 ///
@@ -89,19 +137,41 @@ pub fn off_cpu_checked(cpu_us: i64, off_ns: i64) -> Result<f64, String> {
 pub fn run_off_ns(r: &crate::probes::Resources) -> Result<i64, String> {
     let f = r.framework.as_ref().map_err(Clone::clone)?;
     let o = r.off_cpu.as_ref().map_err(Clone::clone)?;
+    let cpu_ns = r.cpu.as_ref().ok().map(|c| (c.user_us + c.sys_us) * 1_000);
+    let mut unseen_off = 0i64;
+    let mut unseen_span = 0u64;
     if let Ok(n) = r.spawns
         && n > o.ended + o.born
     {
-        return Err(format!(
-            "{} threads started and ended inside the window without reporting their off-CPU \
-             time (thread creations {n}; reported at their end {}; counted from their creation \
-             {})",
-            n - o.ended - o.born,
-            o.ended,
-            o.born
-        ));
+        let missing = n - o.ended - o.born;
+        let Some(cpu) = cpu_ns.filter(|_| o.unseen == missing) else {
+            return Err(format!(
+                "{missing} threads started and ended inside the window without reporting their \
+                 off-CPU time (thread creations {n}; reported at their end {}; counted from their \
+                 creation {}; lifetimes from the kernel's exit records {})",
+                o.ended, o.born, o.unseen
+            ));
+        };
+        let cpu_seen = o.span_ns.saturating_sub(o.total_ns()) as i64;
+        unseen_off = o.unseen_ns as i64 - (cpu - cpu_seen);
+        unseen_span = o.unseen_ns;
     }
-    Ok(o.total_ns() as i64 - f.waits_ns as i64)
+    if let Some(cpu) = cpu_ns {
+        let bound =
+            o.span_ns + unseen_span + UNSEEN_SLACK_NS + o.others * UNSEEN_SLACK_PER_THREAD_NS;
+        if cpu > bound as i64 {
+            #[allow(clippy::cast_precision_loss)]
+            let us = |ns: u64| ns as f64 / 1e3;
+            return Err(format!(
+                "process CPU {} µs exceeds the summed time of every thread seen in the window, \
+                 {:.1} µs: threads that are not the framework's started and ended inside it, \
+                 seen by no edge (probe.spawns=true times them from the kernel's task records)",
+                cpu / 1_000,
+                us(o.span_ns + unseen_span)
+            ));
+        }
+    }
+    Ok(o.total_ns() as i64 + unseen_off - f.waits_ns as i64)
 }
 
 /// The off-CPU share of a panel's runs with process CPU `cpu_us`
@@ -699,18 +769,18 @@ pub fn memory_io_text(s: &TaskStats, io_wait: &str) -> String {
     );
     parts.push(match &s.resources.alloc {
         Ok(a) => format!(
-            "heap: {:.0} B allocated in {:.0} allocations, peak {} above the run's start, from \
-             {:.0} B live at the start; framework allocations inside the window {:.0} B in \
-             {:.0} allocations (rmp #246, not in the figures before)",
-            a.bytes as f64 / runs,
-            a.count as f64 / runs,
+            "heap: {} B allocated in {} allocations, peak {} above the run's start, from \
+             {} B live at the start; framework allocations inside the window {} B in \
+             {} allocations (rmp #246, not in the figures before)",
+            mean_text(a.bytes as f64 / runs),
+            mean_text(a.count as f64 / runs),
             match a.peak_above_start_measured() {
-                Ok(p) => format!("{:.0} B", p as f64 / runs),
+                Ok(p) => format!("{} B", mean_text(p as f64 / runs)),
                 Err(e) => format!("n/a ({e})"),
             },
-            a.start_bytes as f64 / runs,
-            a.framework_bytes as f64 / runs,
-            a.framework_count as f64 / runs,
+            mean_text(a.start_bytes as f64 / runs),
+            mean_text(a.framework_bytes as f64 / runs),
+            mean_text(a.framework_count as f64 / runs),
         ),
         Err(e) => format!("heap n/a ({e})"),
     });
@@ -722,13 +792,13 @@ pub fn memory_io_text(s: &TaskStats, io_wait: &str) -> String {
                 .filter(|(_, k)| k.reads + k.writes + k.syncs > 0)
                 .map(|(f, k)| {
                     format!(
-                        "{} read {:.0} B in {:.0} reads, wrote {:.0} B in {:.0} writes, {:.0} syncs",
+                        "{} read {} B in {} reads, wrote {} B in {} writes, {} syncs",
                         f.name(),
-                        k.read_bytes as f64 / runs,
-                        k.reads as f64 / runs,
-                        k.write_bytes as f64 / runs,
-                        k.writes as f64 / runs,
-                        k.syncs as f64 / runs
+                        mean_text(k.read_bytes as f64 / runs),
+                        mean_text(k.reads as f64 / runs),
+                        mean_text(k.write_bytes as f64 / runs),
+                        mean_text(k.writes as f64 / runs),
+                        mean_text(k.syncs as f64 / runs)
                     )
                 })
                 .collect();
@@ -744,15 +814,16 @@ pub fn memory_io_text(s: &TaskStats, io_wait: &str) -> String {
         // rmp #314: process-wide, the framework's own reads included and
         // shown, never subtracted.
         Ok(io) => format!(
-            "process (whole process, the framework's I/O included): rchar {:.0} B (page cache or \
-             disk; of it {:.0} B in {:.0} reads are the framework probes' own), syscr {:.0}, \
-             read_bytes {:.0} B (disk), write_bytes {:.0} B",
-            io.rchar as f64 / runs,
-            io.probe_rchar as f64 / runs,
-            io.probe_reads as f64 / runs,
-            io.syscr as f64 / runs,
-            io.read_bytes as f64 / runs,
-            io.write_bytes as f64 / runs
+            "process (whole process, the framework's I/O included): rchar {} B (page cache or \
+             disk; of it {} B in {} reads are the framework probes' own, and report tasks' \
+             reads of the record spool are in it, not counted apart, rmp #327), syscr {}, \
+             read_bytes {} B (disk), write_bytes {} B",
+            mean_text(io.rchar as f64 / runs),
+            mean_text(io.probe_rchar as f64 / runs),
+            mean_text(io.probe_reads as f64 / runs),
+            mean_text(io.syscr as f64 / runs),
+            mean_text(io.read_bytes as f64 / runs),
+            mean_text(io.write_bytes as f64 / runs)
         ),
         Err(e) => format!("process I/O n/a ({e})"),
     });
@@ -1603,7 +1674,18 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
          thread for its clones, a clone for the go and for the others' end, joins, a paced \
          block's sleeps between spawns; rmp #285, #308); CPU + OFF is the threads' summed \
          lifetimes, so the share is in [0, 1]; n/a for runs shared with concurrent runs and \
-         runs in which a thread that is not the framework's started or ended; per record = figure / records; IPC = instructions / cycles; S(p) = T(1) / \
+         runs in which a thread that is not the framework's started or ended; a thread that is \
+         not the framework's and both starts and ends inside a window is seen by no edge: with \
+         probe.spawns=true its lifetime comes from the kernel's FORK and EXIT records and its \
+         off-CPU time is that lifetime less its CPU (the process's CPU less the seen threads'), \
+         without it the share is n/a when the process's CPU exceeds the seen threads' summed \
+         time, and when it does not, such threads' off-CPU time is missing and the share reads \
+         low (rmp #323); without probe.spawns a framework thread's wait between its creation \
+         and its first instruction is counted only when the kernel accounts it (run_delay; \
+         measured 0 for 98 % of new threads, about 2 µs per thread missing from OFF, which \
+         shows in blocks whose OFF less the waits is a few µs, such as rate-paced no-op \
+         blocks; rmp #323); \
+         per record = figure / records; IPC = instructions / cycles; S(p) = T(1) / \
          T(p); efficiency = S / p; Karp–Flatt e = (1/S − 1/p) / (1 − 1/p); growth = slope of ln \
          T against ln n (least squares, ± standard error). CPU is process-wide (DECISION 1571).\n",
     );
@@ -1651,10 +1733,28 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
             if let Some(Err(e)) = &off_r {
                 j.insert("off_cpu_unavailable".into(), json!(e));
             }
+            // rmp #325: the writers' retry back-off sleep, inside the
+            // window, beside the elapsed time and never subtracted.
+            let slept = p
+                .extras
+                .figures
+                .get(crate::tasks::ingest::RETRY_SLEEP_MS)
+                .map(|ms| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let per = ms / p.extras_runs.max(1) as f64;
+                    let ms_text = mean_text(per);
+                    j.insert("retry_sleep_ms_per_run".into(), json!(per));
+                    format!(
+                        " (of which {ms_text} ms retry back-off sleep: lpg-bench's retry policy, \
+                         after the Neo4j Java driver's, inside the window, not subtracted, rmp \
+                         #325)"
+                    )
+                })
+                .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "    elapsed per run {}; records {}; cores used {}; threads created per run {}; \
-                 off-CPU share {} (voluntary context switches {}){}",
+                "    elapsed per run {}{slept}; records {}; cores used {}; threads created per \
+                 run {}; off-CPU share {} (voluntary context switches {}){}",
                 welford_text(&s.elapsed),
                 s.records,
                 unavailable(cores),
@@ -1710,7 +1810,7 @@ pub fn section(run: &PerfRunData) -> (String, Value, Vec<Opportunity>) {
                     .extras
                     .figures
                     .iter()
-                    .map(|(k, v)| format!("{k} {:.1}", v / runs))
+                    .map(|(k, v)| format!("{k} {}", mean_text(v / runs)))
                     .collect();
                 let _ = writeln!(
                     out,

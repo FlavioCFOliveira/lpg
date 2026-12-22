@@ -37,9 +37,16 @@
 //! caller (rmp #285, [`super::FrameworkWork::waits_ns`]). A window shared
 //! with concurrent runs is not read: other runs' threads and waits are in
 //! it ([`SHARED`]). A thread that is none of the above and both starts and
-//! ends inside one window is seen by no edge; the thread-creation probe
-//! (`probe.spawns`) counts it, and the share is then unavailable (the
-//! attribution's check).
+//! ends inside one window is seen by no edge (rmp #323). With the
+//! thread-creation probe (`probe.spawns`) the kernel's `FORK` and `EXIT`
+//! records give its lifetime ([`OffCpu::unseen_ns`]), and its off-CPU time
+//! is that lifetime less its CPU, the process's CPU less that of the
+//! threads seen; without it, a window whose process CPU exceeds the summed
+//! time of the threads seen ([`OffCpu::span_ns`]) has such a thread, and
+//! its share is unavailable (the attribution's check,
+//! [`crate::attrib::run_off_ns`]). A window where such a thread ran only
+//! briefly can still pass the check: the limit is stated in the report's
+//! legend.
 
 use std::collections::BTreeSet;
 use std::sync::Mutex;
@@ -104,6 +111,8 @@ static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
 /// is added by an ending thread before its join returns, and read by the
 /// joining side after it.
 static ENDED_OFF_NS: AtomicU64 = AtomicU64::new(0);
+/// Their summed lifetimes, ns (rmp #323): span from start to end.
+static ENDED_SPAN_NS: AtomicU64 = AtomicU64::new(0);
 static ENDED: AtomicU64 = AtomicU64::new(0);
 static UNREAD: AtomicU64 = AtomicU64::new(0);
 static UNREAD_REASON: Mutex<Option<String>> = Mutex::new(None);
@@ -207,7 +216,9 @@ impl Life {
         let t = mono_ns();
         match std::mem::replace(&mut self.birth, Ok(0)) {
             Ok(b) => {
-                ENDED_OFF_NS.fetch_add(t.saturating_sub(b).saturating_sub(c), Ordering::Relaxed);
+                let span = t.saturating_sub(b);
+                ENDED_SPAN_NS.fetch_add(span, Ordering::Relaxed);
+                ENDED_OFF_NS.fetch_add(span.saturating_sub(c), Ordering::Relaxed);
             }
             Err(e) => {
                 UNREAD.fetch_add(1, Ordering::Relaxed);
@@ -241,8 +252,9 @@ pub struct Edge {
     /// This thread's `CLOCK_MONOTONIC` and CPU clock, ns.
     own_mono: u64,
     own_cpu: u64,
-    /// [`ENDED_OFF_NS`], [`ENDED`], [`UNREAD`].
+    /// [`ENDED_OFF_NS`], [`ENDED_SPAN_NS`], [`ENDED`], [`UNREAD`].
     ended_off_ns: u64,
+    ended_span_ns: u64,
     ended: u64,
     unread: u64,
 }
@@ -264,6 +276,19 @@ pub struct OffCpu {
     pub ended_ns: u64,
     /// Their number.
     pub ended: u64,
+    /// The summed time in the window of every thread above, ns (rmp
+    /// #323): the own thread's span, the window (or from its creation) for
+    /// each other thread counted, each reporting thread's life. The
+    /// process's CPU over the window cannot exceed it but for threads seen
+    /// by no edge ([`crate::attrib::run_off_ns`]).
+    pub span_ns: u64,
+    /// The threads that are not the framework's and both started and
+    /// ended inside the window, by the kernel's task records (`FORK` and
+    /// `EXIT`, only with the thread-creation probe, `probe.spawns`; rmp
+    /// #323), and their summed lifetimes, ns.
+    pub unseen: u64,
+    /// See [`OffCpu::unseen`].
+    pub unseen_ns: u64,
 }
 
 impl OffCpu {
@@ -275,6 +300,9 @@ impl OffCpu {
         self.born += o.born;
         self.ended_ns += o.ended_ns;
         self.ended += o.ended;
+        self.span_ns += o.span_ns;
+        self.unseen += o.unseen;
+        self.unseen_ns += o.unseen_ns;
     }
 
     /// The off-CPU time of every thread, ns, before the framework's waits
@@ -353,6 +381,7 @@ fn others() -> Result<Vec<(i32, u64)>, String> {
 pub fn read_start() -> Measure<Edge> {
     let others = others()?;
     let ended_off_ns = ENDED_OFF_NS.load(Ordering::Relaxed);
+    let ended_span_ns = ENDED_SPAN_NS.load(Ordering::Relaxed);
     let ended = ENDED.load(Ordering::Relaxed);
     let unread = UNREAD.load(Ordering::Relaxed);
     let own_mono = mono_ns();
@@ -362,6 +391,7 @@ pub fn read_start() -> Measure<Edge> {
         own_mono,
         own_cpu,
         ended_off_ns,
+        ended_span_ns,
         ended,
         unread,
     })
@@ -377,6 +407,7 @@ pub fn read_end() -> Measure<Edge> {
     let own_cpu = thread_cpu_ns();
     let own_mono = mono_ns();
     let ended_off_ns = ENDED_OFF_NS.load(Ordering::Relaxed);
+    let ended_span_ns = ENDED_SPAN_NS.load(Ordering::Relaxed);
     let ended = ENDED.load(Ordering::Relaxed);
     let unread = UNREAD.load(Ordering::Relaxed);
     let others = others()?;
@@ -385,6 +416,7 @@ pub fn read_end() -> Measure<Edge> {
         own_mono,
         own_cpu,
         ended_off_ns,
+        ended_span_ns,
         ended,
         unread,
     })
@@ -434,11 +466,12 @@ pub fn delta(
              ({why})"
         ));
     }
+    let own_span = end.own_mono.saturating_sub(start.own_mono);
     let mut out = OffCpu {
-        own_ns: (end.own_mono.saturating_sub(start.own_mono))
-            .saturating_sub(end.own_cpu.saturating_sub(start.own_cpu)),
+        own_ns: own_span.saturating_sub(end.own_cpu.saturating_sub(start.own_cpu)),
         ended_ns: end.ended_off_ns.wrapping_sub(start.ended_off_ns),
         ended: end.ended.wrapping_sub(start.ended),
+        span_ns: own_span + end.ended_span_ns.wrapping_sub(start.ended_span_ns),
         ..OffCpu::default()
     };
     for &(tid, c0) in &start.others {
@@ -448,6 +481,7 @@ pub fn delta(
                 if ran > 0 {
                     out.others += 1;
                     out.others_ns += elapsed_ns.saturating_sub(ran);
+                    out.span_ns += elapsed_ns;
                 }
             }
             None => {
@@ -471,7 +505,9 @@ pub fn delta(
         };
         out.others += 1;
         out.born += 1;
-        out.others_ns += t1.saturating_sub(b.max(t0)).saturating_sub(c1);
+        let span = t1.saturating_sub(b.max(t0));
+        out.others_ns += span.saturating_sub(c1);
+        out.span_ns += span;
     }
     Ok(out)
 }
@@ -486,6 +522,7 @@ mod tests {
             own_mono: mono,
             own_cpu: cpu,
             ended_off_ns: ended.0,
+            ended_span_ns: ended.0 * 2,
             ended: ended.1,
             unread: 0,
         }
@@ -511,6 +548,9 @@ mod tests {
                 born: 0,
                 ended_ns: 900,
                 ended: 3,
+                span_ns: 1_100 + 2 * 1_000 + 1_800,
+                unseen: 0,
+                unseen_ns: 0,
             }
         );
         assert_eq!(d.total_ns(), 800 + 700 + 900);

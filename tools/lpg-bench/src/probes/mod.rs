@@ -7,11 +7,16 @@
 //!
 //! **Order.** Probe reads sit outside the measured interval where the
 //! source allows. At the start: per-thread CPU by name (optional),
-//! `/proc/self/status`, lpg metrics, `Storage` counters, hardware
-//! counters, thread creations, `/proc/self/io`, the section clock (the
-//! calling thread's CPU clock; [`SectionClock`]), the process's
-//! `getrusage`, the allocator window, then the clock. At the end the
-//! reverse. `/proc/self/io` is read outside the two process `getrusage`
+//! `/proc/self/status`, lpg metrics, `Storage` counters, thread creations,
+//! `/proc/self/io`, the threads' off-CPU readings, the hardware counters,
+//! the section clock (the calling thread's CPU clock; [`SectionClock`]),
+//! the process's `getrusage`, the allocator window, then the clock. At the
+//! end the reverse. The hardware counters are read next to the section
+//! clock (rmp #326), so that their interval holds no `/proc` read and no
+//! off-CPU listing: what remains in it (the other counters' reads, the
+//! clock and `getrusage` reads, the allocator window) is calibrated on
+//! empty intervals ([`calibrate::Calibration::residual_hw`]) and printed
+//! beside the counters, never subtracted. `/proc/self/io` is read outside the two process `getrusage`
 //! readings, so that its reads add no CPU to the interval (rmp #272; rmp
 //! #259 FINDING FD5). What remains inside — the two clock reads, the
 //! allocator window, the parts of the `getrusage` reads that fall between
@@ -513,6 +518,10 @@ impl Probes {
             .map_err(Clone::clone)
     }
 
+    /// Reads the hardware counters; `Err` with an empty reason, which
+    /// allocates nothing, when they are not open: read at a window's edge
+    /// between the heap markers (rmp #326), the reason is filled in after
+    /// them ([`Probes::hw_status`]).
     fn read_hw(&self) -> Measure<[HwValue; 5]> {
         match self
             .hw
@@ -521,7 +530,7 @@ impl Probes {
             .as_mut()
         {
             Ok(c) => c.read(),
-            Err(e) => Err(e.clone()),
+            Err(_) => Err(String::new()),
         }
     }
 
@@ -565,13 +574,16 @@ impl Probes {
         let peak = procfs::peak_open();
         let metrics = self.metrics.start();
         let storage = self.storage.snapshot();
-        let hw = self.read_hw();
         let spawns = self.spawns.as_ref().ok().map(|s| s.read());
         let io = procfs::io();
+        let off_cpu = off_cpu.then(offcpu::read_start);
+        // rmp #309: after every probe that allocates (the off-CPU listing
+        // included, rmp #322).
         if let Some((m, _)) = markers {
             alloc::marker(m);
         }
-        let off_cpu = off_cpu.then(offcpu::read_start);
+        // rmp #326: next to the section clock; allocates nothing.
+        let hw = self.read_hw();
         let thread_cpu = (clock == SectionClock::Thread).then(thread_cpu_ns);
         let cpu = rusage::read();
         let section_cpu = thread_cpu.unwrap_or_else(|| clock.at_edge(&cpu));
@@ -614,23 +626,55 @@ impl Probes {
         let _fw = alloc::framework();
         let cpu = rusage::read();
         let section_cpu = s.clock.at_edge(&cpu);
-        let off_cpu = match s.off_cpu {
-            None => Err("not read".to_owned()),
-            Some(Err(e)) => Err(e),
-            Some(Ok(a)) => offcpu::read_end().and_then(|z| {
-                offcpu::delta(&a, &z, (s.t0, t1), procfs::thread_name, offcpu::creation)
-            }),
-        };
+        // rmp #326: next to the section clock; allocates nothing.
+        let hw = self.read_hw();
+        // rmp #309: before every probe that allocates.
         if let Some(m) = s.end_marker {
             alloc::marker(m);
         }
-        let io = procfs::io();
-        let spawns = match (&self.spawns, s.spawns) {
-            (Ok(sp), Some(b)) => spawn::delta(b, sp.read()),
-            (Err(e), _) => Err(e.clone()),
-            (Ok(_), None) => Err("thread creations were not read at the start".to_owned()),
+        // rmp #323: the threads counted from their creation at this edge.
+        let born = std::cell::RefCell::new(Vec::new());
+        let mut off_cpu = match s.off_cpu {
+            None => Err("not read".to_owned()),
+            Some(Err(e)) => Err(e),
+            Some(Ok(a)) => offcpu::read_end().and_then(|z| {
+                offcpu::delta(&a, &z, (s.t0, t1), procfs::thread_name, |tid| {
+                    let c = offcpu::creation(tid);
+                    if c.is_some() {
+                        born.borrow_mut().push(tid);
+                    }
+                    c
+                })
+            }),
         };
-        let hw = self.read_hw();
+        // The reason the counters are not open, read after the markers.
+        let (hw_start, hw) = match self.hw_status() {
+            Ok(()) => (s.hw, hw),
+            Err(e) => (Err(e.clone()), Err(e)),
+        };
+        let io = procfs::io();
+        let after = self.spawns.as_ref().ok().map(|sp| sp.read());
+        let spawns = match (&self.spawns, s.spawns, after) {
+            (Ok(_), Some(b), Some(a)) => spawn::delta(b, a),
+            (Err(e), _, _) => Err(e.clone()),
+            _ => Err("thread creations were not read at the start".to_owned()),
+        };
+        // rmp #323: the threads that are not the framework's and started
+        // and ended in the window, by the kernel's task records.
+        // A thread this edge counted from its creation and whose `EXIT`
+        // was read too (it ended just before the listing) is not unseen.
+        if let (Ok(o), Ok(_), Some(b), Some(a), Ok(sp)) =
+            (&mut off_cpu, &spawns, s.spawns, after, &self.spawns)
+        {
+            o.unseen = a.lived.wrapping_sub(b.lived);
+            o.unseen_ns = a.lived_ns.wrapping_sub(b.lived_ns);
+            for &tid in born.borrow().iter() {
+                if let Some(n) = sp.lived_ns(tid) {
+                    o.unseen = o.unseen.wrapping_sub(1);
+                    o.unseen_ns = o.unseen_ns.wrapping_sub(n);
+                }
+            }
+        }
         let storage = self.storage.snapshot();
         before_metrics();
         let metrics = s.metrics.end();
@@ -652,7 +696,7 @@ impl Probes {
             storage: Ok(storage.since(&s.storage)),
             space,
             metrics,
-            hw: diff(&s.hw, hw, |a, b| hw::delta(b, a)),
+            hw: diff(&hw_start, hw, |a, b| hw::delta(b, a)),
             threads,
             spawns,
             framework: Ok(FrameworkWork::default()),

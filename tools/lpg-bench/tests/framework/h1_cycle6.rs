@@ -519,7 +519,8 @@ fn spin_cpu(ns: u64) {
 /// the sleeping thread's 20 ms are off CPU. The rule on fixed figures. A
 /// thread that is not the framework's and starts and ends inside a window
 /// is seen by neither edge: the thread-creation probe (`probe.spawns`)
-/// counts it and the share is n/a with the reason.
+/// counts it, and its lifetime from the kernel's task records gives its
+/// off-CPU time (rmp #323; before, the share was n/a).
 #[test]
 fn threads_the_framework_did_not_start_are_counted() {
     use lpg_bench::attrib::off_cpu_checked;
@@ -576,25 +577,28 @@ fn threads_the_framework_did_not_start_are_counted() {
             assert_eq!(*n, 2);
             // A thread joined just before the window's end may still be
             // listed at the end edge: it is then counted from its
-            // creation (the probe's time); else the share is n/a.
+            // creation (the probe's time); the others are timed from the
+            // kernel's FORK and EXIT records (rmp #323), so CPU + OFF is
+            // the seen threads' time plus the unseen threads' lifetimes,
+            // exactly (CPU in µs).
             let o = f.resources.off_cpu.as_ref().unwrap();
-            let Err(e) = lpg_bench::attrib::run_off_ns(&f.resources) else {
-                assert_eq!(o.born, 2, "{o:?}");
-                return;
-            };
-            assert!(
-                e.contains(&format!("{} threads started and ended", 2 - o.born)),
-                "{e}"
-            );
+            assert_eq!(o.born + o.unseen, 2, "{o:?}");
+            let off = lpg_bench::attrib::run_off_ns(&f.resources).unwrap();
+            let cpu = f.resources.cpu.as_ref().unwrap();
+            let lives = (cpu.user_us + cpu.sys_us) * 1_000 + off;
+            #[allow(clippy::cast_possible_wrap)]
+            let want = (o.span_ns + o.unseen_ns) as i64;
+            assert!((lives - want).abs() < 1_000, "{lives} vs {want}: {o:?}");
+            // Each unseen thread spun 2 ms: its lifetime holds it.
+            assert!(o.unseen_ns >= o.unseen * 2_000_000, "{o:?}");
             let (t, j, _) = lpg_bench::attrib::section(b.run_data());
-            assert!(t.contains("off-CPU share n/a (off-CPU time unknown"), "{t}");
             let task = j["tasks"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .find(|x| x["task"] == "Foreign")
                 .unwrap();
-            assert!(task["off_cpu_share"].is_null() && task["off_cpu_unavailable"].is_string());
+            assert!(task["off_cpu_share"].is_number(), "{t}");
         }
         // Unprivileged perf events refused above paranoid level 2.
         Err(e) => eprintln!("thread creations unavailable: {e}"),

@@ -41,12 +41,28 @@ pub trait Host {
     ///
     /// The command cannot run or fails; the error names it.
     fn run(&self, program: &str, args: &[&str]) -> Result<String, String>;
+
+    /// The CPUs the calling thread may run on (`sched_getaffinity(2)`),
+    /// ascending (rmp #324).
+    ///
+    /// # Errors
+    ///
+    /// The system call fails.
+    fn affinity(&self) -> Result<Vec<usize>, String>;
 }
 
 /// The machine the run is on.
 pub struct RealHost;
 
 impl Host for RealHost {
+    fn affinity(&self) -> Result<Vec<usize>, String> {
+        let set = rustix::thread::sched_getaffinity(None)
+            .map_err(|e| format!("sched_getaffinity: {e}"))?;
+        Ok((0..rustix::thread::CpuSet::MAX_CPU)
+            .filter(|&c| set.is_set(c))
+            .collect())
+    }
+
     fn read(&self, path: &str) -> Result<String, String> {
         std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))
     }
@@ -112,6 +128,9 @@ pub struct Fingerprint {
     pub fs: Measure<(String, String)>,
     /// The model of the device under the work directory.
     pub device_model: Measure<String>,
+    /// The CPUs the process may run on (`sched_getaffinity`, rmp #324):
+    /// a run under `taskset` or a CPU set is another environment.
+    pub cpus_allowed: Measure<Vec<usize>>,
     /// The database options of the run: `memory.cap`, `tuning.*` and the
     /// metrics sink.
     pub database_options: BTreeMap<String, String>,
@@ -316,6 +335,7 @@ impl Environment {
             fs,
             device_model,
             database_options,
+            cpus_allowed: h.affinity(),
         };
         let warnings = warnings(&fingerprint);
         Environment {
@@ -362,6 +382,9 @@ impl Environment {
             "work_dir": f.work_dir,
             "work_dir_fs": m(f.fs.clone().map(|(t, s)| json!({ "type": t, "source": s }))),
             "device_model": m(f.device_model.clone().map(Value::from)),
+            "cpus_allowed": m(f.cpus_allowed.clone().map(|c| {
+                json!({ "count": c.len(), "list": cpu_list_text(&c) })
+            })),
             "database_options": f.database_options,
             "tmpfs_not_representative": self.tmpfs(),
             "warnings": self.warnings,
@@ -386,10 +409,32 @@ impl Environment {
     }
 }
 
+/// A CPU list in the kernel's list format (`0-3,8`), ascending CPUs
+/// given. Pure.
+#[must_use]
+pub fn cpu_list_text(cpus: &[usize]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < cpus.len() {
+        let mut j = i;
+        while j + 1 < cpus.len() && cpus[j + 1] == cpus[j] + 1 {
+            j += 1;
+        }
+        parts.push(if j > i {
+            format!("{}-{}", cpus[i], cpus[j])
+        } else {
+            cpus[i].to_string()
+        });
+        i = j + 1;
+    }
+    parts.join(",")
+}
+
 /// The noise warnings of a fingerprint (TS-30: governor not
 /// `performance`, boost on, load average above 0.5, swap in use, work
-/// directory on `tmpfs`). A check whose source is unavailable is itself a
-/// warning, never a silent pass.
+/// directory on `tmpfs`; rmp #324: fewer allowed CPUs than logical
+/// processors). A check whose source is unavailable is itself a warning,
+/// never a silent pass.
 #[must_use]
 pub fn warnings(f: &Fingerprint) -> Vec<String> {
     let mut w = Vec::new();
@@ -422,6 +467,16 @@ pub fn warnings(f: &Fingerprint) -> Vec<String> {
         )),
         Ok(_) => {}
         Err(e) => w.push(format!("work directory file system not checked: {e}")),
+    }
+    match (&f.cpus_allowed, &f.threads) {
+        (Ok(c), Ok(t)) if (c.len() as u64) < *t => w.push(format!(
+            "the process may run on {} of the {t} logical processors (CPU affinity {}): \
+             concurrent threads share fewer CPUs than the machine has",
+            c.len(),
+            cpu_list_text(c)
+        )),
+        (Ok(_), _) => {}
+        (Err(e), _) => w.push(format!("CPU affinity not checked: {e}")),
     }
     w
 }

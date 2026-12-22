@@ -71,6 +71,13 @@ pub struct Calibration {
     pub residual_rchar: u64,
     /// Median residual: read system calls.
     pub residual_syscr: u64,
+    /// Median residual of the hardware counters (user space): instructions
+    /// and cycles, or why they are not counted (rmp #326). The counters
+    /// are read next to the section clock ([`super`], Order); what remains
+    /// between their two readings (the later counters' reads, the section
+    /// clock, `getrusage`, the allocator window, the clock) is in every
+    /// window's counts, printed beside them and never subtracted.
+    pub residual_hw: Result<(u64, u64), String>,
     /// The CPU between the two clock reads of a window edge whose section
     /// clock is the thread's, ns, per number of threads doing it at once
     /// (rmp #304): such a window reads the thread's clock, then
@@ -365,6 +372,7 @@ impl Calibration {
         };
         let mut empty = Vec::with_capacity(PROBE_ROUNDS);
         let mut whole = Vec::with_capacity(PROBE_ROUNDS);
+        let mut hw: (Vec<u64>, Vec<u64>, Option<String>) = (Vec::new(), Vec::new(), None);
         let (mut cpu, mut allocs, mut bytes, mut rchar, mut syscr) = (
             Vec::with_capacity(PROBE_ROUNDS),
             Vec::with_capacity(PROBE_ROUNDS),
@@ -391,6 +399,15 @@ impl Calibration {
                 rchar.push(i.rchar);
                 syscr.push(i.syscr);
             }
+            match &r.hw {
+                Ok(h) => {
+                    hw.0.push(h.values[1].count);
+                    hw.1.push(h.values[0].count);
+                }
+                Err(e) => {
+                    hw.2.get_or_insert_with(|| e.clone());
+                }
+            }
         }
         let or0 = |v: Vec<u64>| if v.is_empty() { 0 } else { median(v) };
         Calibration {
@@ -412,6 +429,10 @@ impl Calibration {
             residual_alloc_bytes: or0(bytes),
             residual_rchar: or0(rchar),
             residual_syscr: or0(syscr),
+            residual_hw: match hw {
+                (i, c, None) if !i.is_empty() => Ok((median(i), median(c))),
+                (_, _, e) => Err(e.unwrap_or_else(|| "no empty interval measured".to_owned())),
+            },
             clock_edge_ns: Vec::new(),
             thread_exit_ns: Vec::new(),
         }
@@ -476,6 +497,15 @@ impl Calibration {
             .find(|(w, _)| *w >= width)
             .or_else(|| self.clock_edge_ns.last())
             .map_or(0, |(_, ns)| *ns)
+    }
+
+    /// The hardware counters' residual per interval as text (rmp #326).
+    #[must_use]
+    pub fn hw_residual_text(&self) -> String {
+        match &self.residual_hw {
+            Ok((i, c)) => format!("{i} instructions, {c} cycles"),
+            Err(e) => format!("n/a ({e})"),
+        }
     }
 
     /// The edge calibration as text: `width: ns` pairs.
@@ -551,7 +581,8 @@ impl Calibration {
              allocation + free (64 B, counting allocator): {} ns\n\
              empty interval (inside every elapsed time): {} ns; tasks shorter than {} ns are \
              flagged to be batched as {{ X > : N\n\
-             residual per interval: CPU {} µs, {} allocations ({} B), rchar {} B, syscr {}\n\
+             residual per interval: CPU {} µs, {} allocations ({} B), rchar {} B, syscr {}; \
+             hardware counters (user space, rmp #326): {}\n\
              window edge with two clock reads (thread-clock windows: clones of parallel blocks of \
              several threads, background tasks), framework CPU in no section per edge with that \
              many threads at once: {} (per thread, {EDGE_SAMPLES} cold pairs of reads against \
@@ -574,6 +605,7 @@ impl Calibration {
             self.residual_alloc_bytes,
             self.residual_rchar,
             self.residual_syscr,
+            self.hw_residual_text(),
             self.clock_edge_text(),
             if self.thread_exit_ns.is_empty() {
                 "not calibrated: the algorithm joins no thread so".to_owned()
@@ -631,6 +663,10 @@ impl Calibration {
                 "alloc_bytes": self.residual_alloc_bytes,
                 "rchar": self.residual_rchar,
                 "syscr": self.residual_syscr,
+                "hw": match &self.residual_hw {
+                    Ok((i, c)) => serde_json::json!({ "instructions": i, "cycles": c }),
+                    Err(e) => serde_json::json!({ "unavailable": e }),
+                },
             },
         })
     }

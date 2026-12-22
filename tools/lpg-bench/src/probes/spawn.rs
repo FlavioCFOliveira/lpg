@@ -35,8 +35,14 @@
 //! thread that has ended can still be listed in `/proc/self/task` at a
 //! window's end ([`Spawns::creation`]).
 //!
+//! **Lifetimes** (rmp #323). A thread whose creation time is still kept
+//! when its `EXIT` record arrives never asked for it, so it is not one of
+//! the framework's reporting threads; its lifetime, `EXIT` time less
+//! `FORK` time, is summed ([`SpawnCount::lived_ns`]): the off-CPU figure
+//! of a window in which such a thread started and ended, seen by no edge.
+//!
 //! Record layouts: `include/uapi/linux/perf_event.h` (`PERF_RECORD_LOST` =
-//! 2, `PERF_RECORD_FORK` = 7, the `FORK` body `{ u32 pid, ppid; u32 tid,
+//! 2, `PERF_RECORD_EXIT` = 4 with the `FORK` body, `PERF_RECORD_FORK` = 7, the `FORK` body `{ u32 pid, ppid; u32 tid,
 //! ptid; u64 time; }`, the `LOST` body `{ u64 id; u64 lost; }`).
 
 use std::collections::BTreeMap;
@@ -46,6 +52,7 @@ use perf_event::events::Software;
 use perf_event::{Builder, Clock, Sampler};
 
 const PERF_RECORD_LOST: u32 = 2;
+const PERF_RECORD_EXIT: u32 = 4;
 const PERF_RECORD_FORK: u32 = 7;
 
 /// Creation times kept at most (threads that never ask for theirs): beyond
@@ -73,13 +80,20 @@ pub struct SpawnCount {
     /// full: records may have been dropped there, and the kernel reports
     /// their number only in a later record.
     pub full: u64,
+    /// Threads that ended (`EXIT` record) with their creation time still
+    /// kept, that is, threads that never asked for it (none of the
+    /// framework's reporting threads, [`Spawns::fork_time`]; rmp #323),
+    /// and their summed lifetimes from `FORK` to `EXIT`, ns.
+    pub lived: u64,
+    /// See [`SpawnCount::lived`].
+    pub lived_ns: u64,
 }
 
 /// The open events (one per CPU), their counts, and the creation times
 /// of the threads that have not asked for theirs (tid → `CLOCK_MONOTONIC`
 /// ns).
 pub struct Spawns {
-    inner: Mutex<(Vec<Sampler>, SpawnCount, BTreeMap<u32, u64>)>,
+    inner: Mutex<Inner>,
 }
 
 /// The first `N` bytes of a record body that may wrap around the ring.
@@ -97,8 +111,55 @@ fn head<const N: usize>(parts: &[&[u8]]) -> Option<[u8; N]> {
     None
 }
 
-/// Adds the meaning of one record to `c` and `forks` (type, body).
-fn count(c: &mut SpawnCount, forks: &mut BTreeMap<u32, u64>, ty: u32, body: &[&[u8]]) {
+/// `EXIT` records held per drain until every CPU's buffer is read (rmp
+/// #323): a thread's `EXIT` can sit in a buffer read before the one that
+/// holds its `FORK`. Preallocated: a drain never allocates; an exit beyond
+/// it is not matched, and the window's lifetimes then miss it, which makes
+/// its off-CPU figure unavailable rather than wrong.
+const EXITS_HELD: usize = 1024;
+
+/// The state a drain updates: the counts, the kept creation times, and the
+/// exits held until the drain ends.
+type Inner = (
+    Vec<Sampler>,
+    SpawnCount,
+    BTreeMap<u32, Kept>,
+    Vec<(u32, u64)>,
+);
+
+/// A kept creation time (`CLOCK_MONOTONIC`, ns) and the lifetime its
+/// thread's `EXIT` added to [`SpawnCount::lived_ns`] (rmp #323; 0 before
+/// it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Kept {
+    born: u64,
+    counted: u64,
+}
+
+/// Adds the lifetimes of the held exits whose creation is kept (rmp #323),
+/// once per thread, and empties them.
+fn settle(c: &mut SpawnCount, forks: &mut BTreeMap<u32, Kept>, exits: &mut Vec<(u32, u64)>) {
+    for (tid, time) in exits.drain(..) {
+        if let Some(k) = forks.get_mut(&tid)
+            && k.counted == 0
+        {
+            let lifetime = time.saturating_sub(k.born).max(1);
+            k.counted = lifetime;
+            c.lived += 1;
+            c.lived_ns += lifetime;
+        }
+    }
+}
+
+/// Adds the meaning of one record to `c` and `forks` (type, body); holds
+/// an `EXIT` in `exits` for [`settle`].
+fn count(
+    c: &mut SpawnCount,
+    forks: &mut BTreeMap<u32, Kept>,
+    exits: &mut Vec<(u32, u64)>,
+    ty: u32,
+    body: &[&[u8]],
+) {
     let task = |body: &[&[u8]]| {
         head::<24>(body).map(|b| {
             let u = |i: usize| u32::from_ne_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
@@ -113,12 +174,30 @@ fn count(c: &mut SpawnCount, forks: &mut BTreeMap<u32, u64>, ty: u32, body: &[&[
                 && pid == ppid
             {
                 c.threads += 1;
-                forks.insert(tid, time);
+                forks.insert(
+                    tid,
+                    Kept {
+                        born: time,
+                        counted: 0,
+                    },
+                );
                 if forks.len() > FORKS_KEPT
-                    && let Some((&old, _)) = forks.iter().min_by_key(|(_, t)| **t)
+                    && let Some((&old, _)) = forks.iter().min_by_key(|(_, k)| k.born)
                 {
                     forks.remove(&old);
                 }
+            }
+        }
+        // rmp #323: the `EXIT` body has the `FORK` layout; its `time` is the
+        // thread's exit. Its `ppid` is the process's parent, not the
+        // creating thread's process as in `FORK` (`kernel/events/core.c`
+        // `perf_event_task_output`), so a thread of this process is the one
+        // whose creation is kept.
+        PERF_RECORD_EXIT => {
+            if let Some((_, _, tid, time)) = task(body)
+                && exits.len() < exits.capacity()
+            {
+                exits.push((tid, time));
             }
         }
         PERF_RECORD_LOST => {
@@ -170,7 +249,12 @@ impl Spawns {
             v.push(s);
         }
         Ok(Spawns {
-            inner: Mutex::new((v, SpawnCount::default(), BTreeMap::new())),
+            inner: Mutex::new((
+                v,
+                SpawnCount::default(),
+                BTreeMap::new(),
+                Vec::with_capacity(EXITS_HELD),
+            )),
         })
     }
 
@@ -185,18 +269,19 @@ impl Spawns {
         g.1
     }
 
-    fn drain(g: &mut (Vec<Sampler>, SpawnCount, BTreeMap<u32, u64>)) {
-        let (samplers, c, forks) = g;
+    fn drain(g: &mut Inner) {
+        let (samplers, c, forks, exits) = g;
         for s in samplers.iter_mut() {
             let mut bytes = 0;
             while let Some(r) = s.next_record() {
                 bytes += r.len() + 8;
-                count(c, forks, r.ty(), r.data());
+                count(c, forks, exits, r.ty(), r.data());
             }
             if bytes + 2 * RECORD > BUFFER {
                 c.full += 1;
             }
         }
+        settle(c, forks, exits);
     }
 
     /// The creation time of the thread `tid` (`CLOCK_MONOTONIC`, ns: its
@@ -208,7 +293,22 @@ impl Spawns {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Self::drain(&mut g);
-        g.2.get(&u32::try_from(tid).ok()?).copied()
+        g.2.get(&u32::try_from(tid).ok()?).map(|k| k.born)
+    }
+
+    /// The lifetime the `EXIT` record of the thread `tid` added to
+    /// [`SpawnCount::lived_ns`] as of the last drain, ns (rmp #323), or
+    /// `None` before it: a window that counted the thread from its creation
+    /// at its end edge (listed there, though it may have ended) takes it
+    /// out of its own unseen lifetimes. Does not drain.
+    pub fn lived_ns(&self, tid: i32) -> Option<u64> {
+        let g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.2.get(&u32::try_from(tid).ok()?)
+            .map(|k| k.counted)
+            .filter(|&n| n > 0)
     }
 
     /// The creation time of the thread `tid` (`CLOCK_MONOTONIC`, ns: its
@@ -220,7 +320,7 @@ impl Spawns {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Self::drain(&mut g);
-        g.2.remove(&u32::try_from(tid).ok()?)
+        g.2.remove(&u32::try_from(tid).ok()?).map(|k| k.born)
     }
 }
 
@@ -259,6 +359,7 @@ mod tests {
     fn records_are_parsed() {
         let mut c = SpawnCount::default();
         let mut f = BTreeMap::new();
+        let mut x = Vec::with_capacity(4);
         let fork = |pid: u32, ppid: u32| {
             let mut v = Vec::new();
             for x in [pid, ppid, pid + 1, ppid + 1] {
@@ -268,24 +369,66 @@ mod tests {
             v
         };
         let t = fork(100, 100);
-        count(&mut c, &mut f, PERF_RECORD_FORK, &[&t]);
-        count(&mut c, &mut f, PERF_RECORD_FORK, &[&t[..3], &t[3..]]);
-        count(&mut c, &mut f, PERF_RECORD_FORK, &[&fork(200, 100)]);
+        count(&mut c, &mut f, &mut x, PERF_RECORD_FORK, &[&t]);
+        count(
+            &mut c,
+            &mut f,
+            &mut x,
+            PERF_RECORD_FORK,
+            &[&t[..3], &t[3..]],
+        );
+        count(&mut c, &mut f, &mut x, PERF_RECORD_FORK, &[&fork(200, 100)]);
         let mut lost = 1u64.to_ne_bytes().to_vec();
         lost.extend_from_slice(&5u64.to_ne_bytes());
-        count(&mut c, &mut f, PERF_RECORD_LOST, &[&lost[..9], &lost[9..]]);
-        count(&mut c, &mut f, 5, &[&t]);
+        count(
+            &mut c,
+            &mut f,
+            &mut x,
+            PERF_RECORD_LOST,
+            &[&lost[..9], &lost[9..]],
+        );
+        count(&mut c, &mut f, &mut x, 5, &[&t]);
         assert_eq!(
             c,
             SpawnCount {
                 threads: 2,
                 lost: 5,
                 full: 0,
+                lived: 0,
+                lived_ns: 0,
             }
         );
+        // rmp #323: an `EXIT` record of a kept thread adds its lifetime
+        // (`time` 7 at creation, 19 at exit), also when it is read before
+        // its `FORK` in one drain; one of an unknown thread does not.
+        let mut exit = fork(100, 7);
+        exit[16..24].copy_from_slice(&19u64.to_ne_bytes());
+        let (mut c2, mut f2, mut x2) = (
+            SpawnCount::default(),
+            BTreeMap::new(),
+            Vec::with_capacity(4),
+        );
+        let mut early = fork(500, 7);
+        early[16..24].copy_from_slice(&30u64.to_ne_bytes());
+        count(&mut c2, &mut f2, &mut x2, PERF_RECORD_EXIT, &[&early]);
+        let mut late_fork = fork(500, 500);
+        late_fork[16..24].copy_from_slice(&10u64.to_ne_bytes());
+        count(&mut c2, &mut f2, &mut x2, PERF_RECORD_FORK, &[&late_fork]);
+        settle(&mut c2, &mut f2, &mut x2);
+        assert_eq!((c2.lived, c2.lived_ns), (1, 20));
+        count(
+            &mut c,
+            &mut f,
+            &mut x,
+            PERF_RECORD_EXIT,
+            &[&exit[..20], &exit[20..]],
+        );
+        count(&mut c, &mut f, &mut x, PERF_RECORD_EXIT, &[&fork(300, 300)]);
+        settle(&mut c, &mut f, &mut x);
+        assert_eq!((c.lived, c.lived_ns), (1, 12));
         // Each thread's creation time is kept (`time` 7 of thread
         // `pid + 1`).
-        assert_eq!(f.get(&101), Some(&7));
+        assert_eq!(f.get(&101).map(|k| k.born), Some(7));
         assert_eq!(f.len(), 1, "{f:?}");
         assert!(delta(SpawnCount::default(), c).is_err());
         let full = SpawnCount {

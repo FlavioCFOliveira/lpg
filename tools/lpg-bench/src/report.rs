@@ -262,8 +262,11 @@ pub const PROCESS_IO_NOTE: &str = "process I/O (rchar, syscr, wchar, syscw, read
      write_bytes of /proc/self/io, the cache rule's rchar, and the --trace io system-call table) \
      is the whole process's: it includes the framework's own reads of /proc (status, io, task \
      stat) and of the hardware counters, counted by the probes and shown beside rchar as the \
-     probes' reads and bytes, and its writes of the record spool, the results file and \
-     /proc/self/clear_refs, which are not counted apart; nothing is subtracted (rmp #314); \
+     probes' reads and bytes, its reads of the record spool (report tasks such as \
+     RepSumByName read the spooled run records inside their own window and inside every \
+     window that encloses them, rmp #327), and its writes of the record spool, the results \
+     file and /proc/self/clear_refs, which are not counted apart; nothing is subtracted (rmp \
+     #314); \
      lpg's own storage I/O is st.read_bytes[B] and st.write_bytes[B]";
 
 /// What the CPU figures hold of the framework's metrics sink (rmp #294,
@@ -743,10 +746,12 @@ fn notes(
 
 fn latency_line(name: &str, l: &Latency) -> Vec<String> {
     let q = |h: &Distribution| {
+        // rmp #327: one precision (ns) for every figure of the line, so
+        // that no printed percentile exceeds the printed maximum.
         let us = |v: u64| {
             #[allow(clippy::cast_precision_loss)]
             let x = v as f64 / 1e3;
-            format!("{x:.1}")
+            format!("{x:.3}")
         };
         let b = h.buckets();
         // One sample: every percentile is that sample, known exactly
@@ -768,11 +773,7 @@ fn latency_line(name: &str, l: &Latency) -> Vec<String> {
             pq(0.99),
             pq(0.999),
             // Exact to the nanosecond (rmp #274).
-            {
-                #[allow(clippy::cast_precision_loss)]
-                let x = h.max() as f64 / 1e3;
-                format!("{x:.3}")
-            }
+            us(h.max())
         )
     };
     let mut out = vec![format!("  {name} service time [µs]: {}", q(&l.service))];
@@ -797,7 +798,7 @@ pub fn profiled_note(profiled: Option<&str>) -> Option<String> {
     let tool = match profiled? {
         "Heap" => "heaptrack (--profile heap)",
         "Cpu" => "perf record (--profile cpu)",
-        "Io" => "strace (--profile io)",
+        "Io" => "strace (--trace io)",
         other => other,
     };
     let heap = if profiled == Some("Heap") {
@@ -945,13 +946,14 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
     }
     let c = run.calibration();
     out.push_str(&format!(
-        "probe overhead inside each run: {} ns elapsed, {} µs CPU, {} allocations ({} B), rchar {} B, syscr {} (calibration medians)\n",
+        "probe overhead inside each run: {} ns elapsed, {} µs CPU, {} allocations ({} B), rchar {} B, syscr {}, hardware counters {} (calibration medians)\n",
         c.empty_interval_ns,
         c.residual_cpu_us,
         c.residual_allocs,
         c.residual_alloc_bytes,
         c.residual_rchar,
-        c.residual_syscr
+        c.residual_syscr,
+        c.hw_residual_text()
     ));
     out.push_str(&c.alloc_overhead_text());
     out.push('\n');
@@ -1008,11 +1010,15 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
         }
     }
     if hw.is_ok() {
-        out.push_str(
+        out.push_str(&format!(
             "hardware counters: user space only (perf_event_attr.exclude_kernel = 1; perf's :u \
              modifier): kernel cycles and instructions are not counted; a count marked (x% on \
-             PMU) ran that share of its enabled time and is the raw, unscaled count\n",
-        );
+             PMU) ran that share of its enabled time and is the raw, unscaled count; each run's \
+             counts hold the probes' own work between the two counter readings, read next to \
+             the window's clock: {} per run (calibration median on empty intervals), shown, \
+             never subtracted (rmp #326)\n",
+            run.calibration().hw_residual_text()
+        ));
     }
     out.push_str(
         "notes: shared = process-wide figures shared with concurrent tasks, their set-up and \

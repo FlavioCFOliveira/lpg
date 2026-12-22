@@ -292,24 +292,10 @@ fn claim_run_dir(root: &Path, file: &Path, seed: u64) -> Result<(String, PathBuf
         let dir = root.join(&id);
         return Ok((id, dir));
     }
-    let base = run_id(file, seed);
-    for n in 1..=10_000u32 {
-        let id = if n == 1 {
-            base.clone()
-        } else {
-            format!("{base}-{n}")
-        };
-        let dir = root.join(&id);
-        match std::fs::create_dir(&dir) {
-            Ok(()) => return Ok((id, dir)),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(format!("create {}: {e}", dir.display())),
-        }
-    }
-    Err(format!(
-        "{}: 10 000 results directories named {base}[-n] exist already",
-        root.display()
-    ))
+    let id = lpg_bench::results::claim_dirs(&[root], &run_id(file, seed))
+        .map_err(|e| format!("{}: {e}", root.display()))?;
+    let dir = root.join(&id);
+    Ok((id, dir))
 }
 
 /// `<UTC second>-<file stem>-<seed>`.
@@ -384,7 +370,13 @@ fn append_run_history(
     if std::env::var_os(lpg_bench::compare::COMPETITOR_ENV).is_some() {
         return Ok(());
     }
-    let h = lpg_bench::history::append(root, &[record()?])?;
+    let mut rec = record()?;
+    // rmp #324: the binary that measured the record.
+    rec["binary_sha256"] = match lpg_bench::history::binary_sha256(root) {
+        Ok(s) => serde_json::json!(s),
+        Err(e) => serde_json::json!({ "unavailable": e }),
+    };
+    let h = lpg_bench::history::append(root, &[rec])?;
     println!("history: {}", h.display());
     Ok(())
 }

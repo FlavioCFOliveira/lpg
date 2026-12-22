@@ -258,6 +258,10 @@ impl<'a> Line<'a> {
             w.field("others", &o.others);
             w.field("others_ns", &o.others_ns);
             w.field("own_ns", &o.own_ns);
+            // rmp #323.
+            w.field("span_ns", &o.span_ns);
+            w.field("unseen", &o.unseen);
+            w.field("unseen_ns", &o.unseen_ns);
             w.close();
         });
         // rmp #271: an aggregate of shared runs sums no process-wide
@@ -846,6 +850,50 @@ pub fn utc_civil(secs: u64) -> (i64, i64, i64, u64, u64, u64) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
     (y, m, d, rem / 3600, (rem % 3600) / 60, rem % 60)
+}
+
+/// Claims a run or comparison id exclusively (rmp #310, #324): the first
+/// of `base`, `base-2`, `base-3`, ... for which a directory of that name
+/// can be created, exclusively, under every root of `roots` (the results,
+/// and for `compare` its work and scratch directories too), so that no two
+/// runs started in the same second share a directory. A root's directory
+/// created for an id that another root refuses is removed again. Returns
+/// the id; the directories exist.
+///
+/// # Errors
+///
+/// A directory cannot be created for a reason other than its existence,
+/// or 10 000 ids are taken.
+pub fn claim_dirs(roots: &[&std::path::Path], base: &str) -> Result<String, String> {
+    'ids: for n in 1..=10_000u32 {
+        let id = if n == 1 {
+            base.to_owned()
+        } else {
+            format!("{base}-{n}")
+        };
+        let mut made: Vec<std::path::PathBuf> = Vec::new();
+        for root in roots {
+            std::fs::create_dir_all(root).map_err(|e| format!("create {}: {e}", root.display()))?;
+            let dir = root.join(&id);
+            match std::fs::create_dir(&dir) {
+                Ok(()) => made.push(dir),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    for d in made {
+                        let _ = std::fs::remove_dir(d);
+                    }
+                    continue 'ids;
+                }
+                Err(e) => {
+                    for d in made {
+                        let _ = std::fs::remove_dir(d);
+                    }
+                    return Err(format!("create {}: {e}", dir.display()));
+                }
+            }
+        }
+        return Ok(id);
+    }
+    Err(format!("10 000 directories named {base}[-n] exist already"))
 }
 
 /// `YYYYMMDDTHHMMSSZ`, the date part of run ids.

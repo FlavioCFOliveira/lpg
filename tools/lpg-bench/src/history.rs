@@ -21,10 +21,17 @@
 //!   ([`crate::competition::significance`]).
 //!
 //! A chart holds only records with equal CPU model, governors, file-system
-//! type and cargo profile (TS-30), and of one statistic: a `run` record's
+//! type, cargo profile and allowed CPU set (TS-30; the CPU set since rmp
+//! #324, so that a record without it is another environment), and of one
+//! statistic: a `run` record's
 //! figures are mean ± sd over the runs of one process, a `compare`
 //! record's over the per-process medians, and the two are never mixed.
-//! The other records are listed apart. Each record also holds the run's
+//! The other records are listed apart. Each record holds the SHA-256 of
+//! the binary that measured it (rmp #324): two builds of one commit can
+//! differ by their code layout alone (rmp #321 FINDING 2843: +14 % on
+//! lpg's `CreateDatabase` from the link address of one static), so a
+//! comparison of two records of one commit from different binaries, or
+//! with a binary not recorded, is marked, never silently mixed. Each record also holds the run's
 //! #192 cache diagnosis and #193 attribution ([`diagnosis`]), and their
 //! per-task figures as diagnosis metrics ([`Metric::DIAGNOSIS`]) that
 //! `history --metric` trends.
@@ -178,7 +185,8 @@ pub fn alg_hash(text: &str) -> String {
 }
 
 /// The chart key of an environment record: CPU model, governors,
-/// file-system type of the work directory and cargo profile.
+/// file-system type of the work directory, cargo profile and the CPUs the
+/// process may run on (rmp #324).
 #[must_use]
 pub fn env_key(environment: &Value) -> Value {
     json!({
@@ -187,7 +195,103 @@ pub fn env_key(environment: &Value) -> Value {
         "fs_type": environment["work_dir_fs"].get("type").cloned()
             .unwrap_or_else(|| environment["work_dir_fs"].clone()),
         "cargo_profile": environment["cargo_profile"],
+        "cpus_allowed": environment["cpus_allowed"].get("list").cloned()
+            .unwrap_or_else(|| environment["cpus_allowed"].clone()),
     })
+}
+
+/// The directory under the results root that keeps the SHA-256 of each
+/// binary that ran ([`binary_sha256`]).
+pub const BINARY_SUMS_DIR: &str = "binary-sha256";
+
+/// The SHA-256 of the running binary (rmp #324), by `sha256sum`, kept
+/// under `root/`[`BINARY_SUMS_DIR`] by the binary's device, inode, size,
+/// modification and change times, so that a binary is hashed once (a
+/// `lab` binary is about 260 MB: 0.16 s a hash, measured), and a rebuilt
+/// or replaced binary, whose times change, is hashed again.
+///
+/// # Errors
+///
+/// The binary's path or metadata is unreadable, or `sha256sum` fails.
+pub fn binary_sha256(root: &Path) -> Result<String, String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let exe = std::env::current_exe().map_err(|e| format!("the current executable: {e}"))?;
+    let m = std::fs::metadata(&exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+    let key = format!(
+        "{:x}-{:x}-{}-{}.{:09}-{}.{:09}",
+        m.dev(),
+        m.ino(),
+        m.size(),
+        m.mtime(),
+        m.mtime_nsec(),
+        m.ctime(),
+        m.ctime_nsec()
+    );
+    let dir = root.join(BINARY_SUMS_DIR);
+    let kept = dir.join(&key);
+    if let Ok(t) = std::fs::read_to_string(&kept)
+        && let Some(sum) = t.split_whitespace().next().filter(|x| x.len() == 64)
+    {
+        return Ok(sum.to_owned());
+    }
+    let out = std::process::Command::new("sha256sum")
+        .arg(&exe)
+        .output()
+        .map_err(|e| format!("sha256sum: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "sha256sum {} failed ({})",
+            exe.display(),
+            out.status
+        ));
+    }
+    let sum = String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .next()
+        .filter(|x| x.len() == 64)
+        .ok_or("sha256sum printed no sum")?
+        .to_owned();
+    // Kept with a rename, so that a concurrent run reads a whole sum or
+    // none; a failure to keep it only costs the next run a hash.
+    let tmp = dir.join(format!("{key}.{}.tmp", std::process::id()));
+    if std::fs::create_dir_all(&dir).is_ok()
+        && std::fs::write(&tmp, format!("{sum}  {}\n", exe.display())).is_ok()
+    {
+        let _ = std::fs::rename(&tmp, &kept);
+    }
+    Ok(sum)
+}
+
+/// Why a comparison of two records needs a note on their builds (rmp
+/// #324): records of one commit from two different binaries, or with a
+/// binary not recorded; `None` for different commits (the code changed)
+/// or one binary.
+#[must_use]
+pub fn cross_build(prev: &Record, latest: &Record) -> Option<String> {
+    if prev.commit != latest.commit {
+        return None;
+    }
+    let short = |s: &str| s.get(..12).unwrap_or(s).to_owned();
+    match (&prev.binary_sha256, &latest.binary_sha256) {
+        (Some(a), Some(b)) if a == b => None,
+        (Some(a), Some(b)) => Some(format!(
+            "cross-build: commit {} from two binaries (SHA-256 {} and {}): their code layout \
+             differs, so a change may be a layout effect, not a change of lpg",
+            prev.short_commit(),
+            short(a),
+            short(b)
+        )),
+        _ => Some(format!(
+            "build unknown: commit {} with the binary's SHA-256 not recorded in {}: the two \
+             records may come from different builds, whose code layout can differ",
+            prev.short_commit(),
+            match (&prev.binary_sha256, &latest.binary_sha256) {
+                (None, None) => "either record",
+                (None, _) => "the earlier record",
+                _ => "the later record",
+            }
+        )),
+    }
 }
 
 fn moments_json(m: &Measure<Moments>) -> Value {
@@ -392,6 +496,7 @@ fn base_record(
         "fingerprint": environment,
         "env_key": env_key(environment),
         "warnings": environment["warnings"],
+        "binary_sha256": Value::Null,
     })
 }
 
@@ -505,6 +610,8 @@ pub fn compare_records(o: &Outcome) -> Vec<Value> {
         }
         rec["side"] = json!(c.name);
         rec["build"] = c.build.clone();
+        // rmp #324: the binary each side's processes ran.
+        rec["binary_sha256"] = c.build["binary_sha256"].clone();
         rec["outcome"] = json!("completed");
         // The diagnosis of a competitor is that of its last process
         // iteration: one process's figures, not an aggregate.
@@ -605,6 +712,9 @@ pub struct Record {
     /// overhead is in every figure: such a record is never compared with
     /// another.
     pub profiled: Option<String>,
+    /// The SHA-256 of the binary that measured the record (rmp #324),
+    /// `None` when not recorded.
+    pub binary_sha256: Option<String>,
 }
 
 impl Record {
@@ -680,6 +790,7 @@ impl Record {
             tasks,
             failed,
             profiled: v["profiled"].as_str().map(str::to_owned),
+            binary_sha256: v["binary_sha256"].as_str().map(str::to_owned),
         })
     }
 
@@ -1145,6 +1256,9 @@ fn task_lines(t: &Trend<'_>, task: &str, known: &[KnownChange]) -> Vec<String> {
                     if pr.alg_hash != r.alg_hash {
                         l.push_str("  [algorithm text changed]");
                     }
+                    if let Some(n) = cross_build(pr, r) {
+                        let _ = write!(l, "  [{n}]");
+                    }
                 }
                 prev = Some((r, m));
             }
@@ -1586,6 +1700,9 @@ pub fn check(all: &[Record], alg: Option<&str>) -> String {
                 b.map_or("unset", String::as_str)
             );
         }
+    }
+    if let Some(n) = cross_build(prev, latest) {
+        let _ = writeln!(s, "CONDITION: {n} (rmp #324)");
     }
     for (label, r) in [("previous", prev), ("latest", latest)] {
         for w in &r.warnings {

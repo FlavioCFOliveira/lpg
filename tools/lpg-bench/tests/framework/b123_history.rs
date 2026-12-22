@@ -305,6 +305,15 @@ fn streamed_run_record_equals_the_whole_file_one() {
         "{} not in [{started}, {ran}]",
         appended["date"]
     );
+    // rmp #324: the binary adds its SHA-256 when it appends the record.
+    assert!(
+        appended["binary_sha256"]
+            .as_str()
+            .is_some_and(|h| h.len() == 64 && h.bytes().all(|c| c.is_ascii_hexdigit())),
+        "{appended}"
+    );
+    let mut appended = appended;
+    appended["binary_sha256"] = Value::Null;
     assert_eq!(undated(&appended), undated(&streamed));
     // The comparison holds across a forced second boundary: the same
     // record dated one second later is equal without its date.

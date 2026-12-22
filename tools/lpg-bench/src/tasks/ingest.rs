@@ -584,19 +584,54 @@ pub fn retry_delay(n: u32, rng: &mut ChaCha8Rng) -> std::time::Duration {
     std::time::Duration::from_micros(rng.random_range(base - jitter..=base + jitter))
 }
 
+/// What [`retrying`] did besides the attempt's value: the retries and the
+/// time slept in the back-off before them.
+#[derive(Debug, Clone, Copy, Default)]
+struct Retried {
+    retries: u64,
+    /// The back-off sleeps' measured time, ns (`CLOCK_MONOTONIC` around
+    /// each sleep: the time asked for and the scheduler's lateness).
+    slept_ns: u64,
+}
+
+impl Retried {
+    fn add(&mut self, o: Retried) {
+        self.retries += o.retries;
+        self.slept_ns += o.slept_ns;
+    }
+}
+
+/// Records the retries and their back-off sleep of a run (rmp #325): the
+/// sleep is lpg-bench's retry policy, inside the measured window, shown
+/// beside the elapsed time and never subtracted from it.
+fn record_retries(ctx: &TaskCtx<'_>, r: Retried) {
+    #[allow(clippy::cast_precision_loss)]
+    {
+        crate::ext::record(ctx, "retries", r.retries as f64);
+        crate::ext::record(ctx, RETRY_SLEEP_MS, r.slept_ns as f64 / 1e6);
+    }
+}
+
+/// The task figure of the retries' back-off sleep, ms per run (rmp #325).
+pub const RETRY_SLEEP_MS: &str = "retry_sleep_ms";
+
 /// Runs `attempt` until it succeeds, again after each concurrency abort,
-/// at most [`MAX_RETRIES`] times more; returns its value and the retries.
+/// at most [`MAX_RETRIES`] times more; returns its value, the retries and
+/// the time slept before them (rmp #325).
 fn retrying<T>(
     rng: &mut ChaCha8Rng,
     mut attempt: impl FnMut() -> Result<T, lpg::Error>,
-) -> Result<(T, u64), lpg::Error> {
-    let mut retries = 0;
+) -> Result<(T, Retried), lpg::Error> {
+    let mut r = Retried::default();
     for n in 0..=MAX_RETRIES {
         match attempt() {
-            Ok(v) => return Ok((v, retries)),
+            Ok(v) => return Ok((v, r)),
             Err(e) if concurrency_abort(&e) && n < MAX_RETRIES => {
-                std::thread::sleep(retry_delay(n, rng));
-                retries += 1;
+                let d = retry_delay(n, rng);
+                let t0 = crate::probes::mono_ns();
+                std::thread::sleep(d);
+                r.slept_ns += crate::probes::mono_ns().saturating_sub(t0);
+                r.retries += 1;
             }
             Err(e) => return Err(e),
         }
@@ -924,12 +959,13 @@ impl PerfTask for TxImport {
         let parts = &self.parts;
         let next = AtomicU64::new(0);
         let retries = AtomicU64::new(0);
+        let slept = AtomicU64::new(0);
         let reports = &reports_dir(run)?;
         // Nodes: each session takes the next part until none is left.
         let node_counts: Vec<Result<u64, TaskError>> = std::thread::scope(|sc| {
             let hs: Vec<_> = (0..k)
                 .map(|i| {
-                    let (db, src, next, retries) = (&db, &src, &next, &retries);
+                    let (db, src, next, retries, slept) = (&db, &src, &next, &retries, &slept);
                     let reports: &Path = reports;
                     let mut rng = crate::seeds::stream(self.seed, &format!("nodes/{i}"));
                     sc.spawn(move || -> Result<u64, TaskError> {
@@ -958,7 +994,8 @@ impl PerfTask for TxImport {
                                 run.block_on(s.import(req))
                             })
                             .map_err(|e| lpg_err("TxImport node part", &e))?;
-                            retries.fetch_add(r, Ordering::Relaxed);
+                            retries.fetch_add(r.retries, Ordering::Relaxed);
+                            slept.fetch_add(r.slept_ns, Ordering::Relaxed);
                             n += sum.nodes;
                         }
                         Ok(n)
@@ -983,7 +1020,7 @@ impl PerfTask for TxImport {
         let edge_counts: Vec<Result<u64, TaskError>> = std::thread::scope(|sc| {
             let hs: Vec<_> = (0..k)
                 .map(|i| {
-                    let (db, retries) = (&db, &retries);
+                    let (db, retries, slept) = (&db, &retries, &slept);
                     let mut rng = crate::seeds::stream(self.seed, &format!("edges/{i}"));
                     sc.spawn(move || -> Result<u64, TaskError> {
                         let s = run
@@ -1011,7 +1048,8 @@ impl PerfTask for TxImport {
                                 )
                             })
                             .map_err(|e| lpg_err("TxImport edge batch", &e))?;
-                            retries.fetch_add(r, Ordering::Relaxed);
+                            retries.fetch_add(r.retries, Ordering::Relaxed);
+                            slept.fetch_add(r.slept_ns, Ordering::Relaxed);
                             n += c.edges_created;
                         }
                         Ok(n)
@@ -1028,8 +1066,14 @@ impl PerfTask for TxImport {
         for c in edge_counts {
             total += c?;
         }
-        #[allow(clippy::cast_precision_loss)]
-        crate::ext::record(ctx, "retries", retries.load(Ordering::Relaxed) as f64);
+        // Relaxed: the sessions' threads were joined above.
+        record_retries(
+            ctx,
+            Retried {
+                retries: retries.load(Ordering::Relaxed),
+                slept_ns: slept.load(Ordering::Relaxed),
+            },
+        );
         self.loaded = true;
         run.ext().push_size(run.config().round(), total);
         Ok(total)
@@ -1353,7 +1397,7 @@ impl PerfTask for BatchWrite {
         let l = lease(ctx.run)?;
         let mut rng = ctx.run.stream(&format!("write/{}", ctx.thread));
         let mut total = lpg::Counters::default();
-        let mut retries = 0u64;
+        let mut retries = Retried::default();
         let r: Result<(), TaskError> = (|| {
             for (stmts, own) in prepared.iter().zip(first) {
                 let mut own = Some(own);
@@ -1377,15 +1421,14 @@ impl PerfTask for BatchWrite {
                 };
                 let (c, n) = retrying(&mut rng, attempt).map_err(|e| lpg_err("write", &e))?;
                 add_counters(&mut total, &c);
-                retries += n;
+                retries.add(n);
             }
             Ok(())
         })();
         l.release(ctx.run);
         ctx.run.ext().bump_data();
         r?;
-        #[allow(clippy::cast_precision_loss)]
-        crate::ext::record(ctx, "retries", retries as f64);
+        record_retries(ctx, retries);
         Ok(match &self.what {
             Write::AddNodes => total.nodes_created,
             Write::AddEdges => total.edges_created,

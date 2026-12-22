@@ -726,6 +726,9 @@ fn enc_resources(w: &mut W, x: &Resources) {
             born,
             ended_ns,
             ended,
+            span_ns,
+            unseen,
+            unseen_ns,
         } = o;
         w.u64(*own_ns);
         w.u64(*others_ns);
@@ -733,6 +736,9 @@ fn enc_resources(w: &mut W, x: &Resources) {
         w.u64(*born);
         w.u64(*ended_ns);
         w.u64(*ended);
+        w.u64(*span_ns);
+        w.u64(*unseen);
+        w.u64(*unseen_ns);
     });
     w.bool(*overlap);
 }
@@ -884,6 +890,9 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
             born: r.u64()?,
             ended_ns: r.u64()?,
             ended: r.u64()?,
+            span_ns: r.u64()?,
+            unseen: r.u64()?,
+            unseen_ns: r.u64()?,
         })
     })?;
     let overlap = r.bool()?;
@@ -1083,6 +1092,9 @@ mod tests {
                     born: 19,
                     ended_ns: 17,
                     ended: 18,
+                    span_ns: 21,
+                    unseen: 22,
+                    unseen_ns: 23,
                 }),
                 overlap: true,
             },

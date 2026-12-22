@@ -413,8 +413,15 @@ fn bulk_import_threads_parameter() {
     assert_eq!(d.len(), 2, "{d:?}");
     assert_eq!(d[0], d[1]);
     assert!(d[0].contains("nodes=20000 edges=40000"), "{}", d[0]);
-    for n in ["threads 1.0", "threads 4.0"] {
-        assert!(r.stdout.contains(n), "{n}\n{}", r.all());
+    // rmp #327: an integral mean per run prints as an integer.
+    for n in ["threads 1", "threads 4"] {
+        assert!(
+            r.stdout.lines().any(
+                |l| l.contains("task figures per run") && l.split(", ").any(|f| f.ends_with(n))
+            ),
+            "{n}\n{}",
+            r.all()
+        );
     }
     for bad in [
         "BulkImport(threads=0)",

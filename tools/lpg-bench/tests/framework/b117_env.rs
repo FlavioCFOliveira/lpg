@@ -16,6 +16,7 @@ struct Stub {
     files: BTreeMap<String, String>,
     dirs: BTreeMap<String, Vec<String>>,
     cmds: BTreeMap<String, String>,
+    cpus: Option<Vec<usize>>,
 }
 
 impl Host for Stub {
@@ -36,6 +37,11 @@ impl Host for Stub {
             .get(program)
             .cloned()
             .ok_or_else(|| format!("run {program} {}: missing", args.join(" ")))
+    }
+    fn affinity(&self) -> Result<Vec<usize>, String> {
+        self.cpus
+            .clone()
+            .ok_or_else(|| "sched_getaffinity: missing".to_owned())
     }
 }
 
@@ -89,6 +95,7 @@ fn quiet() -> Stub {
         r#"{"filesystems": [{"fstype": "ext4", "source": "/dev/nvme0n1p1"}]}"#.into(),
     );
     s.cmds.insert("lsblk".into(), "nvme0n1\n".into());
+    s.cpus = Some(vec![0, 1, 2]);
     s
 }
 

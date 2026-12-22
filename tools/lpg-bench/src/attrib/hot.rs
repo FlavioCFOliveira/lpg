@@ -564,46 +564,105 @@ const FRAMEWORK_MODULES: [&str; 6] = [
     "lpg_bench::results",
 ];
 
-/// What the frames of a stack, innermost first, say of its allocation
-/// (rmp #309).
-#[derive(Debug, Clone, Copy, Default)]
-struct FrameClass {
-    /// [`framework_frame`] of the innermost frame of lpg or lpg_bench.
-    innermost: Option<bool>,
-    /// Whether any frame is of lpg_bench.
-    bench: bool,
-    /// Whether any frame is the measured logic's entry ([`logic_frame`]).
-    logic: bool,
+/// What a frame says of the allocation below it (rmp #309, #322).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A leaf task's `do_logic`: the measured logic.
+    DoLogic,
+    /// The executor's call of a leaf's `do_logic` (`exec::logic`,
+    /// `exec::limited_logic`); for a sequence, the call of its children.
+    ExecLogic,
+    /// A frame of a framework module ([`framework_frame`]).
+    Framework,
+    /// Another frame of lpg or lpg_bench (`bench`: of lpg_bench).
+    Crate { bench: bool },
+    /// A frame of neither crate that names lpg_bench (a generic
+    /// instantiation over one of its types).
+    Bench,
 }
 
-impl FrameClass {
-    /// Adds a frame outer to those added before.
-    fn add(&mut self, f: &str) {
-        if self.innermost.is_none() {
-            self.innermost = framework_frame(f);
+/// The [`Kind`] of a demangled function, or `None` for a frame of neither
+/// crate.
+fn kind(f: &str) -> Option<Kind> {
+    if f.contains(" as lpg_bench::task::PerfTask>::do_logic") {
+        return Some(Kind::DoLogic);
+    }
+    if f.starts_with("lpg_bench::exec::logic") || f.starts_with("lpg_bench::exec::limited_logic") {
+        return Some(Kind::ExecLogic);
+    }
+    match framework_frame(f) {
+        Some(true) => Some(Kind::Framework),
+        Some(false) => Some(Kind::Crate {
+            bench: f.contains("lpg_bench::"),
+        }),
+        None => f.contains("lpg_bench::").then_some(Kind::Bench),
+    }
+}
+
+/// The walk of a stack from its innermost frame outward: the innermost
+/// relevant frame decides whose an allocation is (rmp #322).
+///
+/// * A leaf task's `do_logic`: measured.
+/// * A frame of a framework module (the executor's set-up, tear-down and
+///   sections, the probes, ...): the framework's.
+/// * The executor's `exec::logic`: measured when lpg or lpg_bench code
+///   runs below it (the leaf's `do_logic`, inlined away, or lpg), the
+///   framework's when it allocates itself.
+/// * No such frame: the framework's when the stack runs lpg_bench code
+///   (a thread the framework started), else measured (lpg's own threads,
+///   a thread's start-up).
+///
+/// Before #322 a logic frame anywhere on the stack marked an allocation
+/// measured, and a parent sequence's `exec::logic` sits on the stack of
+/// its children's set-up and tear-down, so a clone running a sequence had
+/// its children's set-up counted as the task's on one build and not on
+/// another (rmp #321 FINDING 2839).
+#[derive(Debug, Clone, Copy, Default)]
+struct Walk {
+    /// Whether the allocation is the framework's, once a frame decided.
+    decided: Option<bool>,
+    /// Whether a frame of lpg or lpg_bench was walked.
+    seen: bool,
+    /// Whether a frame naming lpg_bench was walked.
+    bench: bool,
+}
+
+impl Walk {
+    /// Walks one frame, outer to those walked before.
+    fn frame(&mut self, k: Kind) {
+        if self.decided.is_some() {
+            return;
         }
-        self.bench |= f.contains("lpg_bench::");
-        self.logic |= logic_frame(f);
+        match k {
+            Kind::DoLogic => self.decided = Some(false),
+            Kind::ExecLogic => self.decided = Some(!self.seen),
+            Kind::Framework => self.decided = Some(true),
+            Kind::Crate { bench } => {
+                self.seen = true;
+                self.bench |= bench;
+            }
+            Kind::Bench => self.bench = true,
+        }
     }
 
-    /// Adds the frames of `o`, outer to those added before.
-    fn outer(&mut self, o: &FrameClass) {
-        if self.innermost.is_none() {
-            self.innermost = o.innermost;
-        }
-        self.bench |= o.bench;
-        self.logic |= o.logic;
-    }
-
-    /// Whether the allocation is the framework's: its innermost lpg or
-    /// lpg_bench frame is in a framework module, or the stack runs
-    /// lpg_bench code outside the measured logic (a task's set-up and
-    /// tear-down, the feeds they call, the executor's sections). A stack
-    /// without lpg_bench frames (lpg's own threads, a thread's start-up)
-    /// is measured.
+    /// Whether the allocation is the framework's ([`Walk`]).
     fn framework(&self) -> bool {
-        self.innermost == Some(true) || (self.bench && !self.logic)
+        self.decided.unwrap_or(self.bench)
     }
+}
+
+/// Whether a stack, its demangled functions innermost first (inlined
+/// frames included), makes an allocation the framework's ([`Walk`];
+/// rmp #322).
+#[must_use]
+pub fn framework_stack<'a>(frames: impl IntoIterator<Item = &'a str>) -> bool {
+    let mut w = Walk::default();
+    for f in frames {
+        if let Some(k) = kind(f) {
+            w.frame(k);
+        }
+    }
+    w.framework()
 }
 
 /// Whether a demangled function is the entry of a task's measured logic:
@@ -733,9 +792,9 @@ pub fn attribute_heap_read(
     let only = intern("[allocator only]".to_owned(), &mut name_of);
     // ip index → function name.
     let mut ips: Vec<u32> = vec![empty];
-    // ip index → its frames' classes (inlined frames included,
-    // [`FrameClass`]).
-    let mut ip_fw: Vec<FrameClass> = vec![FrameClass::default()];
+    // ip index → its frames' kinds, innermost first, inlined frames
+    // included, up to the first that decides ([`Walk`]).
+    let mut ip_fw: Vec<Vec<Kind>> = vec![Vec::new()];
     // trace index → (ip index, parent).
     let mut traces: Vec<(usize, usize)> = vec![(0, 0)];
     // info index → (size, trace).
@@ -777,14 +836,20 @@ pub fn attribute_heap_read(
                 // Every frame of the instruction pointer, inlined ones
                 // after the function they were inlined into: the last is
                 // the innermost.
-                let mut class = FrameClass::default();
+                let mut kinds = Vec::new();
                 let frames: Vec<u64> = line.split(' ').skip(3).step_by(3).filter_map(hex).collect();
                 for &fi in frames.iter().rev() {
-                    if let Some(s) = strings.get(usize::try_from(fi).unwrap_or(0)) {
-                        class.add(&format!("{:#}", rustc_demangle::demangle(s)));
+                    if let Some(k) = strings
+                        .get(usize::try_from(fi).unwrap_or(0))
+                        .and_then(|s| kind(&format!("{:#}", rustc_demangle::demangle(s))))
+                    {
+                        kinds.push(k);
+                        if matches!(k, Kind::DoLogic | Kind::ExecLogic | Kind::Framework) {
+                            break;
+                        }
                     }
                 }
-                ip_fw.push(class);
+                ip_fw.push(kinds);
                 let mut toks = line.split(' ');
                 let (_, ip, module, function) =
                     (toks.next(), toks.next(), toks.next(), toks.next());
@@ -851,18 +916,18 @@ pub fn attribute_heap_read(
                 }
                 let framework = aside > 0
                     || *fw_of.entry(trace).or_insert_with(|| {
-                        let mut stack = FrameClass::default();
+                        let mut walk = Walk::default();
                         let mut t = trace;
                         let mut guard = 0;
-                        while t != 0 && guard < 4096 {
+                        while t != 0 && guard < 4096 && walk.decided.is_none() {
                             let (ip, parent) = traces.get(t).copied().unwrap_or((0, 0));
-                            if let Some(c) = ip_fw.get(ip) {
-                                stack.outer(c);
+                            for &k in ip_fw.get(ip).map_or(&[][..], Vec::as_slice) {
+                                walk.frame(k);
                             }
                             t = parent;
                             guard += 1;
                         }
-                        stack.framework()
+                        walk.framework()
                     });
                 let site = *site_of.entry(trace).or_insert_with(|| {
                     let mut t = trace;
@@ -1032,7 +1097,7 @@ pub fn post_process(dir: &Path, heap: bool) -> Result<String, String> {
             .ok_or_else(|| format!("no heaptrack recording in {}", dir.display()))?;
         let tallies = attribute_recording(&rec, &names)?;
         out.push_str(&format!(
-            "\n------------> Allocation sites per task (heaptrack, top {TOP_N} by bytes and by count; the markers at the allocation windows' edges are in no window and no counter; allocations whose innermost lpg or lpg_bench frame, inlined frames included, is in the framework's modules ({}), or whose stack runs lpg_bench code outside a task's do_logic (set-up, tear-down, the executor), are the framework's, totalled apart and in no site; lpg's threads' allocations while a framework section runs are counted as the task's here, aside by the counting allocator, rmp #309)\n",
+            "\n------------> Allocation sites per task (heaptrack, top {TOP_N} by bytes and by count; the markers at the allocation windows' edges are in no window and no counter; the innermost frame, inlined frames included, that is a task's do_logic (measured) or of the framework's modules ({}: set-up, tear-down, the executor's sections; the framework's) decides an allocation's owner, and a stack with neither is the framework's when it runs lpg_bench code; the framework's are totalled apart and in no site; lpg's threads' allocations while a framework section runs are counted as the task's here, aside by the counting allocator, rmp #309, #322)\n",
             FRAMEWORK_MODULES.join(", ")
         ));
         let mut tj = Vec::new();

@@ -1175,13 +1175,25 @@ pub fn compare(args: &CompareArgs, results_root: &Path) -> Result<Outcome, Strin
     let stem = alg
         .file_stem()
         .map_or_else(|| "alg".to_owned(), |s| s.to_string_lossy().into_owned());
-    let id = format!(
+    let base = format!(
         "{}-compare-{stem}-{}",
         crate::results::utc_stamp(crate::results::now_secs()),
         seeds::format_seed(root_seed)
     );
+    let work_base = std::env::var_os("LPG_BENCH_WORK_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .ok_or(
+            "LPG_BENCH_WORK_DIR is not set: it names the directory of the run's database files",
+        )?;
+    let scratch_base = std::env::var_os("LPG_BENCH_SCRATCH_DIR")
+        .filter(|d| !d.is_empty())
+        .map_or_else(|| std::env::temp_dir().join("lpg-bench"), PathBuf::from);
+    // rmp #324: the comparison id is claimed exclusively in the results,
+    // work and scratch roots alike, as `run` claims its own (rmp #310): two
+    // comparisons started in the same second never share a directory.
+    let id = crate::results::claim_dirs(&[results_root, &work_base, &scratch_base], &base)?;
     let dir = results_root.join(&id);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     println!("LPG_BENCH_SEED={}", seeds::format_seed(root_seed));
     println!("comparison id: {id}; results: {}", dir.display());
     println!(
@@ -1204,15 +1216,6 @@ pub fn compare(args: &CompareArgs, results_root: &Path) -> Result<Outcome, Strin
         }
     }
 
-    let work_base = std::env::var_os("LPG_BENCH_WORK_DIR")
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .ok_or(
-            "LPG_BENCH_WORK_DIR is not set: it names the directory of the run's database files",
-        )?;
-    let scratch_base = std::env::var_os("LPG_BENCH_SCRATCH_DIR")
-        .filter(|d| !d.is_empty())
-        .map_or_else(|| std::env::temp_dir().join("lpg-bench"), PathBuf::from);
     let repo = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
         .map_err(|e| format!("the repository of the harness: {e}"))?;
     let work_root = work_base.join(&id);
