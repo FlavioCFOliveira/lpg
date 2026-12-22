@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use rand::{RngExt, SeedableRng};
 
+use super::bounds_tests::{bounded, isolated};
 use super::tests::support::{error, rows, rows_in, session};
 use super::{Params, explain};
 use crate::obs::names::store_size::SPILL_BYTES;
@@ -793,4 +794,131 @@ fn spilled_searches_return_the_in_memory_rows_in_order() {
     );
     let p = e.check_integrity().unwrap();
     assert!(p.is_empty(), "{p:?}");
+}
+
+/// Runs `text` under the measured memory limit ([`bounded`]) with the
+/// smallest operator quota; returns its number of rows, or `None` when the
+/// memory refused, and the spill bytes it wrote.
+fn spilled_within(
+    e: &Engine,
+    sink: &RecordingSink,
+    name: &str,
+    text: &str,
+    params: &Params,
+) -> (Option<usize>, u64) {
+    *e.core().spill_quota_override.lock().unwrap() = Some(crate::storage::sort::MIN_MEMORY);
+    let before = sink.snapshot();
+    let r = bounded(e, name, text, params);
+    *e.core().spill_quota_override.lock().unwrap() = None;
+    let spilled = sink.snapshot().since(&before).counter(SPILL_BYTES);
+    (r.ok(), spilled)
+}
+
+/// rmp #415: the rows of a shortest-path search come back from their spool
+/// with the large values of the input row, which are charged decoded. The
+/// list of 100 000 integers fits; decoding the one of 600 000 would take
+/// more than the limit.
+#[test]
+fn path_rows_with_large_values_come_back_from_a_spill() {
+    isolated(
+        "query::exec::path_tests::path_rows_with_large_values_come_back_from_a_spill",
+        || {
+            let (_d, e, sink) = sunk(64 << 20);
+            rows(
+                &e,
+                "INSERT (:Z {i: 0})-[:K]->(:Z {i: 1})-[:K]->(:Z {i: 2})-[:K]->(:Z {i: 3})",
+            );
+            let list = |n: i64| (0..n).map(|i| Value::Int(i % 100)).collect::<Vec<_>>();
+            for selector in ["ANY", "ALL"] {
+                let text = format!(
+                    "MATCH (a:Z {{i: 0}}) LET x = $p || [a.i] \
+                     MATCH p = {selector} SHORTEST (a)-[:K]->{{1,}}(b) \
+                     RETURN x, PATH_LENGTH(p) AS n"
+                );
+                for n in [100_000, 600_000] {
+                    let p = Params::from([("p".to_string(), Value::List(list(n).into()))]);
+                    let name = format!("{selector} SHORTEST with a list of {n}");
+                    let (r, spilled) = spilled_within(&e, &sink, &name, &text, &p);
+                    if n > 100_000 {
+                        continue;
+                    }
+                    assert_eq!(r, Some(3), "{name}");
+                    // At least a byte an element in each of the three rows.
+                    assert!(spilled > 300_000, "{name}: {spilled} spill bytes");
+                    *e.core().spill_quota_override.lock().unwrap() =
+                        Some(crate::storage::sort::MIN_MEMORY);
+                    let mut tx = e.begin(Isolation::Serializable).unwrap();
+                    let got = rows_in(&mut tx, &text, &p).unwrap();
+                    tx.abort();
+                    let mut want = list(n);
+                    want.push(Value::Int(0));
+                    let want = Value::List(want.into());
+                    for (row, len) in got.iter().zip(1..) {
+                        assert!(row[0] == want, "{name}: the list of row {len}");
+                        assert_eq!(row[1], Value::Int(len), "{name}");
+                    }
+                }
+            }
+        },
+    );
+}
+
+/// rmp #415: a depth-first frame of many iterations is written and read back
+/// within the memory limit, and no iteration is lost. Node 0 has `n` edges
+/// to a sink and one to each of two hubs with `n` edges to it: whichever hub
+/// comes first, the frame of node 0 spills with iterations left.
+#[test]
+fn large_frames_come_back_from_a_spill() {
+    isolated(
+        "query::exec::path_tests::large_frames_come_back_from_a_spill",
+        || {
+            for n in [30_000i64, 100_000] {
+                let (_d, e, sink) = sunk(64 << 20);
+                rows(
+                    &e,
+                    "INSERT (:Z {i: 0})-[:K]->(:Z {i: 1}), (:Z {i: 2}), (:Y)",
+                );
+                let p = Params::from([(
+                    "p".to_string(),
+                    Value::List((0..n).map(Value::Int).collect()),
+                )]);
+                let mut tx = e.begin(Isolation::Serializable).unwrap();
+                rows_in(
+                    &mut tx,
+                    "MATCH (a:Z), (y:Y) FOR i IN $p INSERT (a)-[:K]->(y)",
+                    &p,
+                )
+                .unwrap();
+                tx.commit().unwrap();
+                rows(&e, "MATCH (a:Z {i: 0}), (b:Z {i: 2}) INSERT (a)-[:K]->(b)");
+                let text = "MATCH p = (a:Z {i: 0})-[r:K]->{1,2}(b) \
+                            RETURN COUNT(*) AS c, SUM(PATH_LENGTH(p)) AS l, \
+                            SUM(CARDINALITY(r)) AS g";
+                let name = format!("frames of {n} iterations");
+                let (r, spilled) = spilled_within(&e, &sink, &name, text, &Params::new());
+                if n > 30_000 {
+                    continue;
+                }
+                assert_eq!(r, Some(1), "{name}");
+                assert!(spilled > 0, "{name}: no spill file");
+                let (got, _) = run_mode(
+                    &e,
+                    &sink,
+                    text,
+                    Some(crate::storage::sort::MIN_MEMORY),
+                    None,
+                );
+                // n + 2 trails of one edge and n through each hub.
+                let len = n + 2 + 2 * 2 * n;
+                assert_eq!(
+                    got,
+                    vec![vec![
+                        Value::Int(3 * n + 2),
+                        Value::Int(len),
+                        Value::Int(len)
+                    ]]
+                );
+            }
+        },
+    );
 }

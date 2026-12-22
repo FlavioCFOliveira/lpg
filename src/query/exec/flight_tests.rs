@@ -7,7 +7,7 @@
 use super::bounds_tests::{bounded, chain, isolated};
 use super::ops::spy;
 use super::tests::support::{error, rows, rows_in, session};
-use super::{Check, Params, run};
+use super::{Check, Cx, Params, Workspace, run};
 use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -727,4 +727,64 @@ fn a_minimum_that_changes_size_is_charged_once() {
             assert!(spy::SORTED_MODES.with(std::cell::Cell::get) > sorted);
         },
     );
+}
+
+/// rmp #415: a sorted distinct and a sorted aggregation keep a copy of the
+/// last key they read, which may hold a large value. Keys of 512 KiB fit,
+/// with each row once in the result; those of 6 MiB stay within the limit or
+/// are refused.
+#[test]
+fn large_keys_of_a_sorted_mode_stay_within_the_limit() {
+    isolated(
+        "query::exec::flight_tests::large_keys_of_a_sorted_mode_stay_within_the_limit",
+        || {
+            let (_d, e) = chain(0);
+            *e.core().spill_quota_override.lock().unwrap() = Some(crate::storage::sort::MIN_MEMORY);
+            for bytes in [512 << 10, 6 << 20] {
+                for text in [
+                    "FOR i IN [1, 2, 1, 2] RETURN DISTINCT [$s, i] AS k",
+                    "FOR i IN [1, 2, 1, 2] LET k = [$s, i] \
+                     RETURN k, COUNT(DISTINCT i) AS c, MAX([$s, i]) AS m",
+                    "FOR i IN [1, 2, 1, 2] LET k = [$s, i] \
+                     RETURN k, COLLECT_LIST(DISTINCT [$s, i]) AS l",
+                ] {
+                    let sorted = spy::SORTED_MODES.with(std::cell::Cell::get);
+                    let r = bounded(&e, &format!("{text} of {bytes} B"), text, &params(1, bytes));
+                    if bytes == 512 << 10 {
+                        assert_eq!(r.unwrap(), 2, "{text}");
+                        assert!(spy::SORTED_MODES.with(std::cell::Cell::get) > sorted);
+                    }
+                }
+            }
+        },
+    );
+}
+
+/// rmp #415: what a row took while it was decoded does not count beside the
+/// workspace that keeps it. The statement's reservation outlives its charges,
+/// and a workspace was refused memory that nothing used.
+#[test]
+fn ended_charges_leave_their_memory_to_a_workspace() {
+    let (_d, e) = chain(0);
+    let mut tx = e.begin(Isolation::Snapshot).unwrap();
+    let held = tx.memory_held();
+    tx.memory_limit = Some(held + (1 << 20));
+    let mut st = super::spill_tests::state(None);
+    let mut cx = Cx {
+        tx: &mut tx,
+        st: &mut st,
+    };
+    let mark = cx.mark();
+    cx.build(700 << 10).unwrap();
+    let mut ws = Workspace::default();
+    let refused = ws.must_grow(&mut cx, 600 << 10).unwrap_err();
+    assert_eq!(refused.status(), codes::C51N73, "both are in use");
+    cx.forget(mark);
+    ws.must_grow(&mut cx, 600 << 10).unwrap();
+    assert_eq!(cx.tx.memory_held(), held + (600 << 10));
+    // The other way: the room of rows that ended.
+    ws.give_back(500 << 10);
+    ws.trim();
+    assert_eq!(ws.reserved(), 100 << 10);
+    cx.build(700 << 10).unwrap();
 }

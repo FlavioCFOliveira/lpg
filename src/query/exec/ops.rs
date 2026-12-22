@@ -1389,6 +1389,24 @@ fn emit_sorted(sorted: &mut Sorted, cx: &mut Cx<'_>) -> Result<Option<Batch>, Er
     Ok((!b.is_empty()).then_some(b))
 }
 
+/// Makes `last` a copy of `key`, a key read from a sorter that is compared
+/// with the next one. It may hold a large value, so `copies` times its bytes
+/// are charged first, in place of all that was built since `mark`: the copy
+/// it replaces, freed before.
+fn keep_key(
+    last: &mut Option<Vec<u8>>,
+    key: &[u8],
+    copies: u64,
+    mark: u64,
+    cx: &mut Cx<'_>,
+) -> Result<(), Error> {
+    *last = None;
+    cx.forget(mark);
+    cx.build(copies * key.len() as u64)?;
+    *last = Some(key.to_vec());
+    Ok(())
+}
+
 /// Splits `n` bytes off the front of `b`.
 fn split_off(b: &[u8], n: usize) -> Result<(&[u8], &[u8]), Error> {
     if b.len() < n {
@@ -1428,6 +1446,16 @@ fn key_len(gk: &[u8]) -> Result<[u8; 4], Error> {
     Ok(u32::try_from(gk.len())
         .map_err(|_| too_large(TooLarge::Size))?
         .to_le_bytes())
+}
+
+/// Charges a decoded element of `COLLECT_LIST`, of `bytes`, to the workspace
+/// `wg` of its group's list, in place of its charge as built since `mark`:
+/// the list keeps the value itself, so the two together would refuse a list
+/// that fits.
+fn grow_list(wg: &mut Workspace, bytes: u64, mark: u64, cx: &mut Cx<'_>) -> Result<(), Error> {
+    let built = cx.mark().saturating_sub(mark);
+    cx.uncharge(bytes.min(built));
+    wg.must_grow(cx, bytes)
 }
 
 /// One group of an aggregation: its key values, its accumulators and the
@@ -1506,12 +1534,14 @@ impl Aggregate {
         self.peak = self.peak.max(self.ws.reserved() + extra);
     }
 
-    /// The output row of a group, `None` if `HAVING` rejects it.
+    /// The output row of a group, `None` if `HAVING` rejects it. `built`:
+    /// the group's values are charged as built already.
     fn output(
         &self,
         kv: Vec<Value>,
         accs: &[Accumulator],
         base: &[Value],
+        built: bool,
         cx: &mut Cx<'_>,
     ) -> Result<Option<Vec<Value>>, Error> {
         let width = cx.st.width;
@@ -1522,7 +1552,9 @@ impl Aggregate {
         };
         // The row takes its values over from the group, which is freed.
         for ((s, _), v) in self.keys.iter().zip(kv) {
-            cx.build(shallow_bytes(&v))?;
+            if !built {
+                cx.build(shallow_bytes(&v))?;
+            }
             row[*s] = v;
         }
         for ((s, _, _, _), a) in self.aggs.iter().zip(accs) {
@@ -1532,7 +1564,10 @@ impl Aggregate {
             cx.build(2 * copied)?;
             let v = a.finish()?;
             cx.uncharge(2 * copied);
-            cx.build(shallow_bytes(&v))?;
+            // Any other value is shared with the group.
+            if copied > 0 || !built {
+                cx.build(shallow_bytes(&v))?;
+            }
             row[*s] = if copied > 0 { admit(v, &*cx)? } else { v };
         }
         for (s, e) in &self.post {
@@ -1683,7 +1718,7 @@ impl Aggregate {
             };
             cx.st.tick()?;
             let before = cx.mark();
-            match self.output(g.kv, &g.accs, &base, cx)? {
+            match self.output(g.kv, &g.accs, &base, false, cx)? {
                 Some(row) => b.push_owned(row),
                 // Its values are gone: the batch is full of rows, never of
                 // the bytes of groups it does not hold.
@@ -1827,7 +1862,7 @@ impl Aggregate {
                 let v = it.next().ok_or_else(corrupt)?;
                 let g = acc.list_growth(v);
                 if g > 0 {
-                    wg.must_grow(cx, g)?;
+                    grow_list(wg, g, mark, cx)?;
                 }
                 kept += acc.best_change(v);
                 acc.update(v)?;
@@ -1857,13 +1892,15 @@ impl Aggregate {
         let mut sa = finish_sort(a, &mut wa, cx)?;
         let mut prev: Option<Vec<u8>> = None;
         let mut k = Vec::new();
+        let mark = cx.mark();
         while let Some((key, val)) = sa.next_record()? {
             cx.st.tick()?;
             let (prefix, seq) = split_off(key, key.len().checked_sub(8).ok_or_else(corrupt)?)?;
             if prev.as_deref() == Some(prefix) {
                 continue;
             }
-            prev = Some(prefix.to_vec());
+            // Twice: `k` holds the group's part of it again.
+            keep_key(&mut prev, prefix, 2, mark, cx)?;
             if seq == [0u8; 8] {
                 // A marker: the value was applied before the switch.
                 continue;
@@ -1872,12 +1909,15 @@ impl Aggregate {
             let (gk, rest) = split_off(prefix, klen)?;
             let (i, _) = split_off(rest, 4)?;
             let i = u32::from_be_bytes(i.try_into().map_err(|_| corrupt())?) as usize;
-            k.clear();
+            fresh(&mut k);
+            k.reserve_exact(gk.len() + 12);
             k.extend_from_slice(gk);
             put_be32(&mut k, i + 1)?;
             k.extend_from_slice(seq);
             b.push_in(&k, v, &mut wb.budget(cx))?;
         }
+        drop((prev, k));
+        cx.forget(mark);
         self.sample(wa.reserved() + wb.reserved());
         drop(sa);
         wa.release();
@@ -1892,9 +1932,8 @@ impl Aggregate {
         // list cannot spill, so its memory is granted past the quota and
         // released when the group's row is written to C.
         let mut wg = Workspace::part(1);
-        // The key values and the states of the group being read are charged
-        // as built, until its row is written to C.
-        let mark = cx.mark();
+        // The key, its values and the states of the group being read are
+        // charged as built, until its row is written to C.
         while let Some((key, val)) = sb.next_record()? {
             cx.st.tick()?;
             let (gk, rest) = split_off(key, key.len().checked_sub(12).ok_or_else(corrupt)?)?;
@@ -1915,6 +1954,8 @@ impl Aggregate {
                 }
                 let (n, v) = read_len(v)?;
                 let (kvb, mut v) = split_off(v, n)?;
+                cx.build(gk.len() as u64)?;
+                let gk = gk.to_vec();
                 let kv = cx.decode_row(kvb)?;
                 let g = match tag {
                     STATE => {
@@ -1949,7 +1990,7 @@ impl Aggregate {
                     }
                     _ => return Err(corrupt()),
                 };
-                cur = Some((gk.to_vec(), g));
+                cur = Some((gk, g));
                 continue;
             }
             let (_, g) = cur.as_mut().expect("a group");
@@ -1971,7 +2012,7 @@ impl Aggregate {
                 }
                 let g = acc.list_growth(&v);
                 if g > 0 {
-                    wg.must_grow(cx, g)?;
+                    grow_list(&mut wg, g, before, cx)?;
                 }
                 acc.update_deduped(&v)?;
                 // A collected element is charged to `wg`; no other aggregate
@@ -2007,9 +2048,11 @@ impl Aggregate {
     ) -> Result<(), Error> {
         let first = g.first;
         let mark = cx.mark();
-        if let Some(row) = self.output(g.kv, &g.accs, base, cx)? {
+        // The caller's charge of the group's values lasts until its row is
+        // written.
+        if let Some(row) = self.output(g.kv, &g.accs, base, true, cx)? {
             cx.scratch(&row)?;
-            buf.clear();
+            fresh(buf);
             encode_row(&row, buf).map_err(too_large)?;
             c.push_in(&first.to_be_bytes(), buf, &mut wc.budget(cx))?;
         }
@@ -2127,19 +2170,22 @@ impl Distinct {
     ) -> Result<(), Error> {
         let mut sa = finish_sort(a, &mut wa, cx)?;
         let mut prev: Option<Vec<u8>> = None;
+        let mark = cx.mark();
         while let Some((key, val)) = sa.next_record()? {
             cx.st.tick()?;
             let (k, seq) = split_off(key, key.len().checked_sub(8).ok_or_else(corrupt)?)?;
             if prev.as_deref() == Some(k) {
                 continue;
             }
-            prev = Some(k.to_vec());
+            keep_key(&mut prev, k, 1, mark, cx)?;
             if seq == [0u8; 8] {
                 // A marker: the row was emitted before the switch.
                 continue;
             }
             b.push_in(seq, val, &mut wb.budget(cx))?;
         }
+        drop(prev);
+        cx.forget(mark);
         self.peak = self.peak.max(wa.reserved() + wb.reserved());
         drop(sa);
         wa.release();
