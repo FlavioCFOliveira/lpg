@@ -1,5 +1,5 @@
-//! `ROLLBACK` in the text of a stopped transaction, which succeeds as
-//! `Transaction::rollback` does (rmp #434, FR-GQL-005).
+//! `ROLLBACK` in the text of a stopped or failed transaction, which succeeds
+//! as `Transaction::rollback` does (rmp #434, FR-GQL-005).
 
 use super::background::{HookSink, hooked, released};
 use super::ends::*;
@@ -132,20 +132,80 @@ fn only_a_rollback_of_a_stopped_transaction_succeeds() {
     });
 }
 
-/// `ROLLBACK` of a transaction that a failed statement aborted, which
-/// nothing stopped, fails with 25N05 and ends it.
+/// Statements that fail and abort their transaction, with their codes: at
+/// run time, in the parser and in a procedure that panics.
+const FAILURES: [(&str, &str); 3] = [
+    ("RETURN 1 / 0 AS x", "22012"),
+    ("RETURN", "42001"),
+    ("CALL t.panic()", "50N00"),
+];
+
+/// A transaction of `s` with a write, aborted by the failure of `gql`.
+async fn failed(s: &Session, (gql, code): (&str, &str)) -> Transaction {
+    let t = s.begin(TransactionOptions::default()).await.unwrap();
+    t.execute(UPDATE, Parameters::new()).await.unwrap();
+    assert_eq!(error(s, gql).await.code(), code, "{gql}");
+    t
+}
+
+/// `ROLLBACK` of a transaction that a failed statement aborted succeeds,
+/// as `Transaction::rollback` does, and ends it once; a second one fails with
+/// 2D000. Another request fails with 25N05 and stores nothing.
 #[test]
-fn a_rollback_after_a_failed_statement_is_refused_and_ends_it() {
+fn a_rollback_after_a_failed_statement_succeeds() {
     both(|| async {
-        let f = Fixture::new().await;
+        let (f, sink) = hooked().await;
         let s = f.session().await;
-        rows(&s, &format!("START TRANSACTION {UPDATE}")).await;
-        assert_eq!(error(&s, "RETURN 1 / 0 AS x").await.code(), "22012");
+        let with_statement = format!("{READ} ROLLBACK");
+        for failure in FAILURES {
+            for text in ["ROLLBACK", "/* a */ ROLLBACK"] {
+                let n = rollbacks(&sink);
+                let t = failed(&s, failure).await;
+                rows(&s, text).await;
+                assert_eq!(n.load(Ordering::SeqCst), 1, "{failure:?}");
+                assert_eq!(f.listed().await, 0, "{failure:?}");
+                assert_eq!(error(&s, "ROLLBACK").await.code(), "2D000");
+                // The handle's transaction is not the session's any more,
+                // also when the session has another one, which goes on.
+                for _ in 0..2 {
+                    let r = t.execute("ROLLBACK", Parameters::new()).await;
+                    assert_eq!(r.map(drop).unwrap_err().code(), "25N05");
+                    if s.inner.active().is_none() {
+                        rows(&s, "START TRANSACTION").await;
+                    }
+                }
+                rows(&s, "COMMIT").await;
+                assert_eq!(int(&s, READ).await, 0, "{failure:?}");
+            }
+            let t = failed(&s, failure).await;
+            t.execute("ROLLBACK", Parameters::new()).await.unwrap();
+            for text in ["COMMIT", with_statement.as_str(), "ROLLBACK // x"] {
+                failed(&s, failure).await;
+                let e = error(&s, text).await;
+                assert_eq!(e.code(), "25N05", "{failure:?}, {text}: {e}");
+                assert_eq!(f.listed().await, 0, "{failure:?}, {text}");
+                assert_eq!(error(&s, "ROLLBACK").await.code(), "2D000");
+                assert_eq!(int(&s, READ).await, 0, "{failure:?}, {text}");
+            }
+        }
+        // `explain` plans it and ends nothing.
+        failed(&s, FAILURES[0]).await;
+        s.explain("ROLLBACK", Parameters::new()).await.unwrap();
+        assert_eq!(f.listed().await, 1);
+        rows(&s, "ROLLBACK").await;
+        // A transaction whose commit has begun may be stored: its 25N05 is
+        // no success.
+        failed(&s, FAILURES[0]).await;
+        let status = s.inner.active().unwrap().status.clone();
+        status.begin_commit().unwrap();
         assert_eq!(error(&s, "ROLLBACK").await.code(), "25N05");
-        assert_eq!(f.listed().await, 0);
-        assert_eq!(error(&s, "ROLLBACK").await.code(), "2D000");
-        assert_eq!(int(&s, READ).await, 0);
-        f.db.close().await.unwrap();
+        // An unusable database keeps its own error.
+        failed(&s, FAILURES[0]).await;
+        f.db.inner.txs.break_down();
+        assert_eq!(error(&s, "ROLLBACK").await.code(), "08N09");
+        let _ = within(ms(5000), "close", f.db.close_with_timeout(ms(0))).await;
+        assert_eq!(error(&s, "ROLLBACK").await.code(), "08N09");
+        assert_eq!(f.after_reopen(READ).await, 0);
     });
 }
 
