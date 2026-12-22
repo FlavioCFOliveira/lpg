@@ -13,11 +13,14 @@ use std::time::{Duration, Instant};
 
 use rand::RngExt;
 
+use super::centrality::Brandes;
 use super::config::{Def, Key, Ty};
 use super::kernels::{self, MinScored, Tree};
+use super::matching::{extend_cliques, nested_lists};
 use super::mem_check::RECORD;
 use super::paths::{filtered_dijkstra, negative_cycles, reweighted_dijkstra};
 use super::projection::{DiskProjection, Ix, with_projection};
+use super::sched::Pace;
 use super::tests_paths::{call_text, int, txt};
 use super::{AlgoMode, Entry, OutRows, Output, Run};
 use crate::proc::{Body, Parameter, ReadContext, ReadProcedure, Rows, Signature};
@@ -1038,6 +1041,140 @@ fn the_heap_of_dijkstra_takes_no_memory_per_edge() {
     });
 }
 
+/// rmp #416: the heap of weighted betweenness holds O(N) entries on the same
+/// graph, where a heap that keeps each node's old entries holds one per edge.
+#[test]
+fn the_heap_of_weighted_betweenness_takes_no_memory_per_edge() {
+    const N: usize = 300;
+    current(async {
+        let lab = Lab::weighted(&[0.0; N], &improving(N)).await;
+        let weight = record(&[("relationshipWeightProperty", txt("weight"))]);
+        for workers in [1, 4] {
+            let c = with(&weight, "concurrency", int(workers));
+            let got = lab.bounded("gds.betweenness.stream", &c, 16 << 20).await;
+            // Every shortest path follows the chain: node `i` lies between
+            // the `i` nodes before it and the `N - 1 - i` after it.
+            for r in got.expect("the scores") {
+                let i = lab.nodes.iter().find(|x| Value::Node(x.0) == r[0]);
+                let i = i.expect("a node").1;
+                assert_eq!(r[1], Value::Float((i * (N - 1 - i)) as f64), "node {i}");
+            }
+        }
+        lab.db.close().await.unwrap();
+    });
+}
+
+/// rmp #416: the row of a circuit of 5 000 nodes is reserved.
+#[test]
+fn the_row_of_a_long_circuit_stays_within_the_memory_limit() {
+    const N: usize = 5_000;
+    current(async {
+        let edges: Vec<(usize, usize)> = (0..N).map(|i| (i, (i + 1) % N)).collect();
+        let lab = Lab::new(&[0.0; N], &edges).await;
+        let got = lab
+            .bounded("gds.elementaryCircuits.stream", &record(&[]), 16 << 20)
+            .await
+            .expect("the circuit");
+        assert_eq!(got.len(), 1);
+        let longest = got[0].iter().filter_map(|v| match v {
+            Value::List(l) => Some(l.len()),
+            _ => None,
+        });
+        assert!(longest.max() >= Some(N), "{} columns", got[0].len());
+        lab.db.close().await.unwrap();
+    });
+}
+
+/// The edges of `hubs` nodes joined to each other and to `leaves` nodes.
+fn hubs(hubs: usize, leaves: usize) -> Vec<(usize, usize)> {
+    (0..hubs)
+        .flat_map(|h| (h + 1..hubs + leaves).map(move |v| (h, v)))
+        .collect()
+}
+
+/// rmp #416: clique counting on nodes of a large degree, whose candidate
+/// lists hold all their neighbours at every level.
+#[test]
+fn the_candidates_of_clique_counting_stay_within_the_memory_limit() {
+    const LEAVES: usize = 1_000;
+    current(async {
+        let lab = Lab::new(&[0.0; 4 + LEAVES], &hubs(4, LEAVES)).await;
+        for workers in [1, 4] {
+            let c = record(&[("concurrency", int(workers))]);
+            let got = lab.bounded("gds.cliqueCounting.stream", &c, 16 << 20).await;
+            let got = got.expect("the counts");
+            assert_eq!(got.len(), 4 + LEAVES);
+            for r in got {
+                let i = lab.nodes.iter().find(|x| Value::Node(x.0) == r[0]);
+                // Cliques of 3, 4 and 5 nodes with the node: the other hubs
+                // chosen, with a leaf or without one.
+                let l = LEAVES as i64;
+                let want = if i.expect("a node").1 < 4 {
+                    [3 + 3 * l, 1 + 3 * l, l]
+                } else {
+                    [6, 4, 1]
+                };
+                assert_eq!(r[1], Value::List(want.map(Value::Int).to_vec().into()));
+            }
+        }
+        lab.db.close().await.unwrap();
+    });
+}
+
+/// Runs the clique search from every node with its list allocated at the
+/// bound that `nested_lists` computes: it never grows.
+fn run_nested(r: &mut Run<'_, '_>) -> Result<Output, Error> {
+    with_projection!(r.graph, p => {
+        let s = kernels::simple(p, r.mem)?;
+        let (widest, entries) = nested_lists(&s, r)?;
+        assert_eq!(Some(widest), (0..s.len()).map(|v| s.of(v).len()).max());
+        let mut lists = Vec::with_capacity(entries);
+        let room = lists.capacity();
+        for v in 0..s.len() {
+            lists.clear();
+            lists.extend(s.of(v));
+            let from = lists.clone();
+            let mut counts = Vec::new();
+            assert!(extend_cliques(&s, &mut lists, 0, 0, &mut counts, &mut Pace::new(r.sched)));
+            assert_eq!(lists, from, "the list is left as it was");
+            assert_eq!(lists.capacity(), room, "node {v}: more than {entries} entries");
+        }
+        Ok(Output::Rows { rows: OutRows::new(), extra: Vec::new() })
+    })
+}
+
+/// An entry that runs [`run_nested`].
+static NESTED: Entry = Entry {
+    stream: "t.nested",
+    undirected: true,
+    run: run_nested,
+    ..Entry::BASE
+};
+
+lpg_test! {
+    /// rmp #416: the nested candidate lists of a clique search never hold
+    /// more entries than the bound reserved for them.
+    fn nested_candidate_lists_stay_within_their_bound(ctx) {
+        let mut g = ctx.stream("graphs");
+        let mut cases = vec![(8, hubs(8, 0)), (30, hubs(4, 26))];
+        for _ in 0..8 {
+            let n = g.random_range(3..=14);
+            let share = g.random_range(0.2..=1.0);
+            let pairs = (0..n).flat_map(|a| (a + 1..n).map(move |b| (a, b)));
+            cases.push((n, pairs.filter(|_| g.random::<f64>() < share).collect()));
+        }
+        current(async {
+            for (n, edges) in cases {
+                let lab = Lab::new(&vec![0.0; n], &edges).await;
+                lab.register(&NESTED);
+                let got = lab.call("t.nested", &record(&[]), Limits::default()).await;
+                got.unwrap_or_else(|e| panic!("{edges:?}: {e}"));
+                lab.db.close().await.unwrap();
+            }
+        });
+    }
+}
+
 /// rmp #416: a breadth-first level with 180 000 candidates holds them once.
 #[test]
 fn the_candidates_of_a_breadth_first_level_stay_within_the_memory_limit() {
@@ -1222,6 +1359,55 @@ fn old_dijkstra<I: Ix>(
     t
 }
 
+/// The dependencies of source `s` over the weighted projection, as lpg
+/// computed them before rmp #416: a heap that keeps every entry.
+fn old_brandes<I: Ix>(p: &DiskProjection<I>, s: usize, acc: &mut [f64]) {
+    let n = p.node_count();
+    let (mut sigma, mut delta) = (vec![0.0f64; n], vec![0.0f64; n]);
+    let mut dist = vec![f64::INFINITY; n];
+    let mut settled = vec![false; n];
+    let mut pos = vec![0usize; n];
+    let mut stack = Vec::new();
+    let mut heap = BinaryHeap::new();
+    sigma[s] = 1.0;
+    dist[s] = 0.0;
+    heap.push(MinScored(0.0, s));
+    while let Some(MinScored(d, u)) = heap.pop() {
+        if settled[u] || d > dist[u] {
+            continue;
+        }
+        settled[u] = true;
+        pos[u] = stack.len();
+        stack.push(u);
+        for (w, _, c) in p.out_w(u, true) {
+            let w = w.index();
+            if settled[w] {
+                continue;
+            }
+            let next = d + c;
+            if next < dist[w] {
+                dist[w] = next;
+                sigma[w] = sigma[u];
+                heap.push(MinScored(next, w));
+            } else if next == dist[w] {
+                sigma[w] += sigma[u];
+            }
+        }
+    }
+    for (i, &w) in stack.iter().enumerate().rev() {
+        let coeff = (1.0 + delta[w]) / sigma[w];
+        for (v, _, c) in p.inc_w(w, true) {
+            let v = v.index();
+            if settled[v] && pos[v] < i && dist[v] + c == dist[w] {
+                delta[v] += sigma[v] * coeff;
+            }
+        }
+        if w != s {
+            acc[w] += delta[w];
+        }
+    }
+}
+
 /// The breadth-first order as lpg computed it before rmp #416: every
 /// candidate of a level sorted, and each node's first one kept.
 fn old_bfs(
@@ -1299,6 +1485,16 @@ fn compare<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, 
     // Potentials that leave every cost at least 0: distances, cut off at 5.
     let h = old_dijkstra(p, 0, true, None, vec![false; n], plain).dist;
     let h: Vec<f64> = h.iter().map(|d| d.min(5.0)).collect();
+    // The state of one source is reused for the next, as in a block.
+    let mut brandes = Brandes::new(n, true);
+    let (mut new, mut old) = (vec![0.0; n], vec![0.0; n]);
+    let mut pace = Pace::new(r.sched);
+    for s in 0..n {
+        assert!(brandes.add(p, s, true, 1.0, &mut new, &mut pace));
+        old_brandes(p, s, &mut old);
+        let bits = |xs: &[f64]| xs.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&new), bits(&old), "the dependencies, up to source {s}");
+    }
     for s in 0..n {
         let t = (s * 7 + 3) % n;
         for (w, stop) in [(true, None), (true, Some(t)), (false, None)] {
@@ -1358,7 +1554,7 @@ static COMPARE: Entry = Entry {
 
 lpg_test! {
     /// rmp #416: Dijkstra with a bounded heap, plain, filtered and
-    /// reweighted, the breadth-first order and the topological levels are
+    /// reweighted, Brandes's weighted dependencies, the breadth-first order and the topological levels are
     /// those of the forms they replace, predecessors and edges included: on
     /// random graphs with ties, costs of 0, cycles, self-loops and parallel
     /// edges, and on graphs that fill the heap many times.

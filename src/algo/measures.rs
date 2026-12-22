@@ -97,8 +97,9 @@ use super::derived::Derived;
 use super::kernels::{self, Simple, id_value};
 use super::mem::Mem;
 use super::projection::{DiskProjection, Ix, Orientation, RunCsr, with_projection};
-use super::sched::Sched;
-use super::structure::{Gate, Pace, sort_paced};
+use super::sched::{Gate, Pace, Sched};
+use super::structure::sort_paced;
+use super::traversal::list_row_bytes;
 use super::{Entry, OutRows, Output, Run};
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -215,7 +216,7 @@ pub(crate) const LAPLACIAN: Entry = Entry {
 
 /// The nodes whose projected degree exceeds `maxDegree`, and fails on a
 /// `labelFilter` (not supported: its GDS semantics are unverified).
-fn excluded<I: Ix>(p: &DiskProjection<I>, r: &Run<'_, '_>) -> Result<Vec<bool>, Error> {
+fn excluded<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Vec<bool>, Error> {
     if !r.cfg.names("labelFilter").is_empty() {
         return Err(Error::new(
             codes::C22N11,
@@ -223,7 +224,11 @@ fn excluded<I: Ix>(p: &DiskProjection<I>, r: &Run<'_, '_>) -> Result<Vec<bool>, 
         ));
     }
     let max = usize::try_from(r.cfg.int("maxDegree")).unwrap_or(usize::MAX);
-    Ok((0..p.node_count()).map(|v| p.out_degree(v) > max).collect())
+    let mut ex = r.mem.vec(p.node_count(), false)?;
+    for (v, x) in ex.iter_mut().enumerate() {
+        *x = p.out_degree(v) > max;
+    }
+    Ok(ex)
 }
 
 /// The triangles of each node over `s`, without the excluded nodes; −1
@@ -616,7 +621,7 @@ fn bfs_distances<I: Ix>(
     pace: &mut Pace<&Sched>,
 ) -> Result<Vec<f64>, Error> {
     let mut dist = vec![f64::INFINITY; p.node_count()];
-    let mut queue = VecDeque::new();
+    let mut queue = VecDeque::with_capacity(p.node_count());
     dist[s] = 0.0;
     queue.push_back(s);
     while let Some(v) = queue.pop_front() {
@@ -724,7 +729,7 @@ fn girth_of<I: Ix, G: Gate>(p: &DiskProjection<I>, pace: &mut Pace<G>) -> f64 {
     let mut best = usize::MAX;
     let mut depth = vec![NONE; n];
     let mut tree = vec![NONE; n];
-    let mut queue = VecDeque::new();
+    let mut queue = VecDeque::with_capacity(n);
     for s in 0..n {
         if !pace.go(1 + n / 4) {
             return f64::NAN;
@@ -836,6 +841,8 @@ fn laplacian<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output
     let n = p.node_count();
     r.mem
         .grow(n.saturating_mul(n).saturating_mul(size_of::<f64>()) + n * size_of::<f64>())?;
+    // One row of the result.
+    r.mem.grow(list_row_bytes(n))?;
     let weighted = r.cfg.has("relationshipWeightProperty");
     let mut pace = Pace::new(r.sched);
     let m = laplacian_of(p, weighted, &mut pace)?;

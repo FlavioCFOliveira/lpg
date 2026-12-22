@@ -93,10 +93,10 @@ use petgraph::visit::{EdgeRef, IntoEdgesDirected};
 use rand::{Rng, RngExt};
 
 use super::config::{Def, Key, Ty};
-use super::kernels::MinScored;
+use super::kernels::{MinScored, SearchHeap};
 use super::projection::{DiskProjection, Ix, with_projection};
-use super::sched::{Sched, rng};
-use super::structure::{Gate, Pace, sort_paced};
+use super::sched::{Gate, Pace, Sched, rng};
+use super::structure::sort_paced;
 use super::{Arg, ArgDefault, Entry, OutRows, Output, Run, SCORE, WriteKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -334,7 +334,7 @@ fn sources<I: Ix>(
 
 /// The state of Brandes's accumulation from one source; `touched` lists
 /// the nodes the last source reached, whose state is reset first.
-struct Brandes {
+pub(super) struct Brandes {
     sigma: Vec<f64>,
     delta: Vec<f64>,
     dist: Vec<f64>,
@@ -343,10 +343,12 @@ struct Brandes {
     pos: Vec<usize>,
     stack: Vec<usize>,
     touched: Vec<usize>,
+    /// The heap of a weighted search, empty between two searches.
+    heap: SearchHeap,
 }
 
 impl Brandes {
-    fn new(n: usize) -> Brandes {
+    pub(super) fn new(n: usize, weighted: bool) -> Brandes {
         Brandes {
             sigma: vec![0.0; n],
             delta: vec![0.0; n],
@@ -355,6 +357,7 @@ impl Brandes {
             pos: vec![0; n],
             stack: Vec::with_capacity(n),
             touched: Vec::with_capacity(n),
+            heap: SearchHeap::new(if weighted { n } else { 0 }),
         }
     }
 
@@ -368,7 +371,7 @@ impl Brandes {
     /// Adds the dependencies of source `s` to `acc`, divided by
     /// `divisor` (module documentation). At `false` `pace` stopped and
     /// `acc` holds a part of them.
-    fn add<I: Ix, G: Gate>(
+    pub(super) fn add<I: Ix, G: Gate>(
         &mut self,
         p: &DiskProjection<I>,
         s: usize,
@@ -388,9 +391,8 @@ impl Brandes {
         self.sigma[s] = 1.0;
         self.dist[s] = 0.0;
         if weighted {
-            let mut heap = BinaryHeap::new();
-            heap.push(MinScored(0.0, s));
-            while let Some(MinScored(d, u)) = heap.pop() {
+            self.heap.push(MinScored(0.0, s), |_| true);
+            while let Some(MinScored(d, u)) = self.heap.pop() {
                 if !pace.go(1) {
                     return false;
                 }
@@ -413,7 +415,9 @@ impl Brandes {
                         self.touch(w);
                         self.dist[w] = next;
                         self.sigma[w] = self.sigma[u];
-                        heap.push(MinScored(next, w));
+                        let (settled, dist) = (&self.settled, &self.dist);
+                        self.heap
+                            .push(MinScored(next, w), |e| !settled[e.1] && e.0 == dist[e.1]);
                     } else if next == self.dist[w] {
                         self.sigma[w] += self.sigma[u];
                     }
@@ -516,12 +520,9 @@ fn betweenness<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outp
     };
     // Per worker: a partial array and Brandes's state (`sigma`, `delta`,
     // `dist`, `settled`, `pos`, `stack`, `touched`), and the heap of a
-    // weighted search, of at most an entry per edge; no predecessor lists.
-    let heap = if weighted {
-        (p.edge_count() + 1) * size_of::<MinScored>()
-    } else {
-        0
-    };
+    // weighted search, whose size does not depend on the edges
+    // ([`SearchHeap`], rmp #416); no predecessor lists.
+    let heap = if weighted { SearchHeap::bytes(n) } else { 0 };
     r.sched.reduce_workers(
         r.mem,
         0,
@@ -539,7 +540,7 @@ fn betweenness<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Outp
                 return None;
             }
             let mut part = vec![0.0; n];
-            let mut b = Brandes::new(n);
+            let mut b = Brandes::new(n, weighted);
             let mut pace = Pace::new(sched);
             for s in &src[lo..hi] {
                 if !b.add(p, *s, weighted, divisor, &mut part, &mut pace) {
@@ -611,18 +612,18 @@ fn by_depths<I: Ix>(
     value: impl Fn(&[u64]) -> f64 + Sync,
 ) -> Result<Output, Error> {
     let n = p.node_count();
-    // Per worker: the distances, and the queue and the counts by depth with
-    // their growth.
+    // Per worker: the distances, and the queue and the counts by depth, both
+    // allocated for `n` entries.
     r.sched.reduce_workers(
         r.mem,
         0,
-        n * (size_of::<u32>() + 2 * size_of::<usize>() + 2 * size_of::<u64>()),
+        n * (size_of::<u32>() + size_of::<usize>() + size_of::<u64>()),
     )?;
     let mut values = r.mem.vec(n, 0.0f64)?;
     let sched = r.sched;
     sched.fill(&mut values, |_, range, out| {
         let mut dist = vec![u32::MAX; n];
-        let (mut queue, mut counts) = (Vec::new(), Vec::new());
+        let (mut queue, mut counts) = (Vec::with_capacity(n), Vec::with_capacity(n));
         let mut pace = Pace::new(sched);
         for (x, v) in out.iter_mut().zip(range) {
             if !reverse_depths(p, v, &mut dist, &mut queue, &mut counts, &mut pace) {
@@ -933,7 +934,7 @@ impl Cascades {
         seen: &mut [bool],
     ) -> f64 {
         let mut total = 0u64;
-        let mut queue = Vec::new();
+        let mut queue = Vec::with_capacity(p.node_count());
         for j in 0..self.count {
             if !pace.go(1 + set.len()) {
                 return 0.0;
@@ -986,7 +987,7 @@ fn celf<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Err
     r.sched.reduce_workers(
         r.mem,
         (3 * n + k) * size_of::<usize>(),
-        n * (1 + 2 * size_of::<usize>()),
+        n * (1 + size_of::<usize>()),
     )?;
     let mut single = r.mem.vec(n, 0.0f64)?;
     let sched = r.sched;

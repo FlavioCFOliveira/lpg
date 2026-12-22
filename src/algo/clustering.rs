@@ -102,7 +102,7 @@ use super::community::Net;
 use super::config::{Def, Key, Ty};
 use super::mem::Mem;
 use super::projection::{DiskProjection, Ix, with_projection};
-use super::sched::{Sched, rng};
+use super::sched::{MAX_BLOCK, Pace, Sched, rng};
 use super::{Arg, ArgDefault, Entry, OutRows, Output, Run};
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -143,10 +143,17 @@ fn sq(a: &[f64], b: &[f64]) -> f64 {
 }
 
 /// The initial centroids (module documentation).
-fn init(x: &[f64], d: usize, k: usize, how: &Init, g: &mut ChaCha8Rng) -> Vec<f64> {
+fn init(
+    x: &[f64],
+    d: usize,
+    k: usize,
+    how: &Init,
+    g: &mut ChaCha8Rng,
+    pace: &mut Pace<&Sched>,
+) -> Result<Vec<f64>, Error> {
     let n = x.len() / d;
     let point = |i: usize| &x[i * d..(i + 1) * d];
-    match how {
+    Ok(match how {
         Init::Given(c) => c.clone(),
         Init::Uniform => {
             let mut pool: Vec<usize> = (0..n).collect();
@@ -163,6 +170,7 @@ fn init(x: &[f64], d: usize, k: usize, how: &Init, g: &mut ChaCha8Rng) -> Vec<f6
             out.extend_from_slice(point(g.random_range(0..n)));
             let mut dist: Vec<f64> = (0..n).map(|i| sq(point(i), &out[0..d])).collect();
             for c in 1..k {
+                pace.step(x.len())?;
                 let total: f64 = dist.iter().sum();
                 let pick = if total > 0.0 {
                     let r = g.random::<f64>() * total;
@@ -187,7 +195,24 @@ fn init(x: &[f64], d: usize, k: usize, how: &Init, g: &mut ChaCha8Rng) -> Vec<f6
             }
             out
         }
-    }
+    })
+}
+
+/// The bytes [`kmeans`] holds at most for `n` points of `d` dimensions and
+/// `k` centroids, shared and per worker (rmp #416). Shared: three
+/// assignments and the pool or the distances of the initialisation (`n`
+/// words each), and four tables of `k` rows of `d` sums and a count.
+/// Per worker: a block's table and its new assignments.
+fn kmeans_bytes(n: usize, d: usize, k: usize) -> (usize, usize) {
+    let table = k
+        .saturating_mul(d.saturating_add(1))
+        .saturating_mul(size_of::<f64>());
+    let word = size_of::<usize>();
+    (
+        n.saturating_mul(4 * word)
+            .saturating_add(table.saturating_mul(4)),
+        table.saturating_add(n.min(MAX_BLOCK) * word),
+    )
 }
 
 /// K-means on the `n × d` points `x` (module documentation).
@@ -207,17 +232,29 @@ pub(crate) fn kmeans(
     // The best restart and its score: GDS's average distance to the
     // centroid for `Stop::Changed`, the inertia for `Stop::Shift`.
     let mut best: Option<(Clusters, f64)> = None;
+    let mut pace = Pace::new(sched);
     for _ in 0..restarts.max(1) {
-        let mut c = init(x, d, k, how, g);
+        let mut c = init(x, d, k, how, g, &mut pace)?;
         trace!("init", "{c:?}");
         let mut assign = vec![usize::MAX; n];
+        let mut next = vec![usize::MAX; n];
         for iteration in 1..=max_iterations {
-            let cref = &c;
-            let blocks = sched.fill(&mut assign, |_, range, out| {
+            let (cref, old) = (&c, &assign);
+            // The assignments are written to `next`, and the blocks' sums
+            // are added in block order as they come, so that at most one
+            // table per worker is held (rmp #416).
+            let mut acc = (&mut next, vec![0.0; k * d], vec![0usize; k], 0usize);
+            let block = |_: usize, range: std::ops::Range<usize>| {
+                let mut pace = Pace::new(sched);
+                let start = range.start;
+                let mut near = Vec::with_capacity(range.len());
                 let mut sums = vec![0.0; k * d];
                 let mut counts = vec![0usize; k];
                 let mut changed = 0usize;
-                for (a, i) in out.iter_mut().zip(range) {
+                for i in range {
+                    if !pace.go(k * d) {
+                        break;
+                    }
                     let p = &x[i * d..(i + 1) * d];
                     let mut bestc = 0;
                     let mut bestd = f64::INFINITY;
@@ -228,29 +265,27 @@ pub(crate) fn kmeans(
                             bestc = j;
                         }
                     }
-                    if *a != bestc {
-                        changed += 1;
-                        *a = bestc;
-                    }
+                    changed += usize::from(old[i] != bestc);
+                    near.push(bestc);
                     counts[bestc] += 1;
                     for (s, v) in sums[bestc * d..(bestc + 1) * d].iter_mut().zip(p) {
                         *s += v;
                     }
                 }
-                (sums, counts, changed)
+                (start, near, sums, counts, changed)
+            };
+            sched.fold(&mut acc, block, |acc, (start, near, s, cnt, ch)| {
+                acc.0[start..start + near.len()].copy_from_slice(&near);
+                for (a, b) in acc.1.iter_mut().zip(s) {
+                    *a += b;
+                }
+                for (a, b) in acc.2.iter_mut().zip(cnt) {
+                    *a += b;
+                }
+                acc.3 += ch;
             })?;
-            let mut sums = vec![0.0; k * d];
-            let mut counts = vec![0usize; k];
-            let mut changed = 0;
-            for (s, cnt, ch) in blocks {
-                for (a, b) in sums.iter_mut().zip(s) {
-                    *a += b;
-                }
-                for (a, b) in counts.iter_mut().zip(cnt) {
-                    *a += b;
-                }
-                changed += ch;
-            }
+            let (_, sums, counts, changed) = acc;
+            std::mem::swap(&mut assign, &mut next);
             let mut shift = 0.0f64;
             for j in 0..k {
                 if counts[j] == 0 {
@@ -277,6 +312,7 @@ pub(crate) fn kmeans(
         if let Stop::Shift(_) = stop {
             // cuVS: the points are assigned to the final centroids.
             for i in 0..n {
+                pace.step(k * d)?;
                 let p = &x[i * d..(i + 1) * d];
                 let mut bestc = 0;
                 let mut bestd = f64::INFINITY;
@@ -295,6 +331,7 @@ pub(crate) fn kmeans(
             // distances to the final centroids are measured
             // (`KmeansTask.calculateFinalDistance`).
             for (i, a) in assign.iter().enumerate() {
+                pace.step(d)?;
                 let dd = sq(&x[i * d..(i + 1) * d], &c[a * d..(a + 1) * d]);
                 inertia += dd;
                 total += dd.sqrt();
@@ -405,7 +442,33 @@ fn kmeans_entry<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Out
             "nodeProperty must hold a list of numbers per node, not a number",
         ));
     }
-    r.sched.reduce_workers(r.mem, x.len() * 8 + n * 32, 1024)?;
+    let mut k = usize::try_from(r.cfg.int("k")).unwrap_or(usize::MAX);
+    // The seed centroids, as lists that double while they grow and as one
+    // array; the run; and the values made from it: a value per centroid and
+    // dimension, those of one centroid once more, their lists, and the sizes
+    // of the clusters.
+    if let Value::List(l) = r.cfg.get("seedCentroids") {
+        let numbers: usize = l
+            .iter()
+            .map(|c| match c {
+                Value::List(xs) => xs.len(),
+                _ => 0,
+            })
+            .sum();
+        r.mem.grow(
+            numbers
+                .saturating_mul(32)
+                .saturating_add(l.len().saturating_mul(72)),
+        )?;
+    }
+    let held = k.min(n);
+    let (shared, per_worker) = kmeans_bytes(n, d, held);
+    let value = size_of::<Value>();
+    let values = held
+        .saturating_mul(d.saturating_mul(value).saturating_add(128))
+        .saturating_add(d.saturating_mul(2 * value));
+    r.sched
+        .reduce_workers(r.mem, shared.saturating_add(values), per_worker)?;
     let given: Vec<Vec<f64>> = match r.cfg.get("seedCentroids") {
         Value::List(l) => l
             .iter()
@@ -423,7 +486,6 @@ fn kmeans_entry<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Out
             .collect::<Result<_, _>>()?,
         _ => return Err(invalid("seedCentroids must be a list of lists of numbers")),
     };
-    let mut k = usize::try_from(r.cfg.int("k")).unwrap_or(usize::MAX);
     let how = if !given.is_empty() {
         if given.iter().any(|c| c.len() != d) {
             return Err(invalid(
@@ -471,33 +533,32 @@ fn kmeans_entry<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Out
     };
     let point = |i: usize| &x[i * d..(i + 1) * d];
     let silhouette: Option<Vec<f64>> = r.cfg.bool("computeSilhouette").then(|| {
-        (0..n)
-            .take_while(|_| r.sched.go_on())
-            .map(|i| {
-                let mut sum = vec![0.0; k];
-                let mut cnt = vec![0usize; k];
-                for j in 0..n {
-                    if j != i {
-                        sum[res.assign[j]] += sq(point(i), point(j)).sqrt();
-                        cnt[res.assign[j]] += 1;
-                    }
+        let mut out = Vec::with_capacity(n);
+        out.extend((0..n).take_while(|_| r.sched.go_on()).map(|i| {
+            let mut sum = vec![0.0; k];
+            let mut cnt = vec![0usize; k];
+            for j in 0..n {
+                if j != i {
+                    sum[res.assign[j]] += sq(point(i), point(j)).sqrt();
+                    cnt[res.assign[j]] += 1;
                 }
-                let own = res.assign[i];
-                if cnt[own] == 0 {
-                    return 0.0;
-                }
-                let a = sum[own] / cnt[own] as f64;
-                let b = (0..k)
-                    .filter(|c| *c != own && cnt[*c] > 0)
-                    .map(|c| sum[c] / cnt[c] as f64)
-                    .fold(f64::INFINITY, f64::min);
-                if b.is_infinite() {
-                    0.0
-                } else {
-                    (b - a) / a.max(b)
-                }
-            })
-            .collect()
+            }
+            let own = res.assign[i];
+            if cnt[own] == 0 {
+                return 0.0;
+            }
+            let a = sum[own] / cnt[own] as f64;
+            let b = (0..k)
+                .filter(|c| *c != own && cnt[*c] > 0)
+                .map(|c| sum[c] / cnt[c] as f64)
+                .fold(f64::INFINITY, f64::min);
+            if b.is_infinite() {
+                0.0
+            } else {
+                (b - a) / a.max(b)
+            }
+        }));
+        out
     });
     r.sched.status()?;
     let mut rows = OutRows::new();
@@ -537,7 +598,10 @@ fn kmeans_entry<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Out
     Ok(Output::Rows {
         rows,
         extra: vec![
-            ("communityDistribution", size_distribution(&res.assign)),
+            (
+                "communityDistribution",
+                size_distribution(&res.assign, r.sched)?,
+            ),
             ("centroids", centroids),
             (
                 "averageDistanceToCentroid",
@@ -550,13 +614,15 @@ fn kmeans_entry<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Out
 }
 
 /// `communityDistribution` of an assignment.
-fn size_distribution(assign: &[usize]) -> Value {
+fn size_distribution(assign: &[usize], sched: &Sched) -> Result<Value, Error> {
     let mut counts = std::collections::BTreeMap::<usize, f64>::new();
     for c in assign {
         *counts.entry(*c).or_default() += 1.0;
     }
     let xs: Vec<f64> = counts.into_values().collect();
-    super::distribution(&xs)
+    let record = super::distribution(xs, &mut Pace::new(sched));
+    sched.status()?;
+    Ok(record)
 }
 
 /// ALG-081: `gds.hdbscan.stream`, `gds.hdbscan.write`.
@@ -600,7 +666,14 @@ fn hdbscan_entry<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Ou
     if samples > n {
         return Err(invalid("samples must be at most the number of nodes"));
     }
-    r.sched.reduce_workers(r.mem, x.len() * 8 + n * 80, n * 8)?;
+    // Per node, at most: the core distances and Prim's state (17 B); the
+    // hierarchy, its union-find and its condensed tree of at most 2 n
+    // entries (128 B); its breadth-first order, the identifiers and the
+    // flags of its 2 n nodes, and the nodes below one of them (50 B); and
+    // the clusters' stability and labels, with lists that double as they
+    // grow (89 B). Per worker: the distances from one node.
+    r.sched
+        .reduce_workers(r.mem, n.saturating_mul(288), n * size_of::<f64>())?;
     // Core distances by blocks (module documentation).
     let mut core = vec![0.0f64; n];
     let xr = &x;
@@ -614,7 +687,8 @@ fn hdbscan_entry<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Ou
             for (j, dj) in row.iter_mut().enumerate() {
                 *dj = sq(&xr[i * d..(i + 1) * d], &xr[j * d..(j + 1) * d]).sqrt();
             }
-            row.sort_by(f64::total_cmp);
+            // In place: equal numbers under this order have equal bits.
+            row.sort_unstable_by(f64::total_cmp);
             *c = row[samples - 1];
         }
     })?;
@@ -760,26 +834,30 @@ fn hdbscan(
         uf.union(l, r);
     }
     // Condensation.
+    let size_of = |c: usize, slt: &[Link]| if c < n { 1 } else { slt[c - n].size };
+    // The nodes below `root` breadth first; the list is its own queue. A
+    // binary tree of `s` leaves has `2 s - 1` nodes.
     let children = |root: usize, slt: &[Link]| -> Vec<usize> {
-        let mut q = VecDeque::from([root]);
-        let mut out = Vec::new();
-        while let Some(c) = q.pop_front() {
-            out.push(c);
+        let mut out = Vec::with_capacity(2 * size_of(root, slt) - 1);
+        out.push(root);
+        let mut at = 0;
+        while let Some(&c) = out.get(at) {
+            at += 1;
             if c >= n {
-                q.push_back(slt[c - n].left);
-                q.push_back(slt[c - n].right);
+                out.extend([slt[c - n].left, slt[c - n].right]);
             }
         }
         out
     };
-    let size_of = |c: usize, slt: &[Link]| if c < n { 1 } else { slt[c - n].size };
     let top = (n - 1) * 2;
     let order = children(top, &slt);
     let mut new_ids = vec![0usize; top + 1];
     new_ids[top] = n;
     let mut next_parent = n + 1;
     let mut visited = vec![false; top + 1];
-    let mut tree: Vec<Condensed> = Vec::new();
+    // A point falls out once, and a split adds two clusters: at most `n - 1`
+    // splits.
+    let mut tree: Vec<Condensed> = Vec::with_capacity(2 * n);
     for c in order {
         if visited[c] || c < n {
             continue;
@@ -846,8 +924,13 @@ fn hdbscan(
     let upper = lower + tree.len().saturating_sub(n);
     let birth =
         |c: usize, tree: &[Condensed]| tree.iter().find(|t| t.node == c).map_or(0.0, |t| t.lambda);
+    // Each cluster below reads the whole tree.
+    let mut pace = Pace::new(go_on);
     let mut stability: Vec<f64> = (lower..upper)
         .map(|c| {
+            if !pace.go(2 * tree.len()) {
+                return 0.0;
+            }
             let b = birth(c, &tree);
             tree.iter()
                 .filter(|t| t.parent == c)
@@ -856,20 +939,10 @@ fn hdbscan(
         })
         .collect();
     let mut selected = vec![false; upper - lower];
-    let descendants = |root: usize, tree: &[Condensed]| -> Vec<usize> {
-        let mut q = VecDeque::from([root]);
-        let mut out = Vec::new();
-        while let Some(c) = q.pop_front() {
-            for t in tree {
-                if t.node >= n && t.parent == c {
-                    out.push(t.node);
-                    q.push_back(t.node);
-                }
-            }
-        }
-        out
-    };
     for c in (lower..upper).rev() {
+        if !pace.go(tree.len()) {
+            return Vec::new();
+        }
         let child: f64 = tree
             .iter()
             .filter(|t| t.parent == c && t.node >= n)
@@ -877,8 +950,18 @@ fn hdbscan(
             .sum();
         if stability[c - lower] > child {
             selected[c - lower] = true;
-            for x in descendants(c, &tree) {
-                selected[x - lower] = false;
+            // The clusters below `c`.
+            let mut q = vec![c];
+            while let Some(cur) = q.pop() {
+                if !pace.go(tree.len()) {
+                    return Vec::new();
+                }
+                for t in &tree {
+                    if t.node >= n && t.parent == cur {
+                        selected[t.node - lower] = false;
+                        q.push(t.node);
+                    }
+                }
             }
         } else {
             stability[c - lower] = child;
@@ -891,6 +974,9 @@ fn hdbscan(
     for (label, c) in winners.iter().enumerate() {
         let mut q = VecDeque::from([*c]);
         while let Some(cur) = q.pop_front() {
+            if !pace.go(tree.len()) {
+                return Vec::new();
+            }
             for t in &tree {
                 if t.parent != cur {
                     continue;
@@ -1026,10 +1112,16 @@ fn spectral<I: Ix>(
     // anything is computed.
     r.mem
         .grow(3usize.saturating_mul(n).saturating_mul(n).saturating_mul(8) + n * e * 8)?;
+    // The order of the eigenvalues, and k-means on the eigenvectors.
+    let (shared, per_worker) = kmeans_bytes(n, e, k);
+    r.sched
+        .reduce_workers(r.mem, shared.saturating_add(n * 8), per_worker)?;
     let net = spectral_net(p, r.mem)?;
     let mut m = nalgebra::DMatrix::<f64>::zeros(n, n);
     let deg = &net.k;
+    let mut pace = Pace::new(r.sched);
     for u in 0..n {
+        pace.step(n)?;
         for v in 0..n {
             let a = net.weight(u, v);
             let l = if u == v { deg[u] - a } else { -a };

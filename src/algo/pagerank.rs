@@ -202,8 +202,10 @@ fn page_rank<I: Ix>(
     variant: Variant,
 ) -> Result<Output, Error> {
     let cfg = r.cfg;
-    let mut sources = Vec::new();
-    for id in cfg.nodes("sourceNodes") {
+    let ids = cfg.nodes("sourceNodes");
+    r.mem.grow(ids.len() * 2 * size_of::<usize>())?;
+    let mut sources = Vec::with_capacity(ids.len());
+    for id in ids {
         sources.push(p.dense(id).ok_or_else(|| {
             Error::new(
                 codes::C22N11,

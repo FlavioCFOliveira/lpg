@@ -230,8 +230,7 @@ use super::config::{Def, Key, SEMANTICS, Ty};
 use super::derived::Derived;
 use super::mem::Mem;
 use super::projection::{DiskProjection, Ix, Orientation, RunCsr, with_projection};
-use super::sched::{Sched, rng};
-use super::structure::{Gate, PACE, Pace};
+use super::sched::{Gate, PACE, Pace, Sched, rng};
 use super::{Entry, OutRows, Output, Run, WriteKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -1149,7 +1148,9 @@ fn louvain<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, 
     check_levels_config(r)?;
     let n = p.node_count();
     let net = Net::of(p, r.mem, weighted(r), None)?;
-    r.mem.grow(n * 24)?;
+    // The maps of `initial` and of the output (`kept`, `ids`): at most one
+    // B-tree entry per node in each.
+    r.mem.grow(n * (24 + 2 * LEVEL_MAP_ENTRY))?;
     let max_levels = usize::try_from(r.cfg.int("maxLevels")).unwrap_or(usize::MAX);
     let rounds = usize::try_from(r.cfg.int("maxIterations")).unwrap_or(usize::MAX);
     let tolerance = r.cfg.float("tolerance");
@@ -1161,8 +1162,6 @@ fn louvain<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, 
     let mut converged = false;
     let mut sched = r.sched.resized(net.len());
     let mut row_bytes = 0;
-    // The output's maps (`kept`, `ids`: at most one B-tree entry per node).
-    r.mem.grow(n * 2 * LEVEL_MAP_ENTRY)?;
     while levels.len() < max_levels {
         r.mem.check_now()?;
         r.mem.grow(level_bytes(n, net.len()))?;
@@ -1209,7 +1208,8 @@ fn leiden<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, E
     check_levels_config(r)?;
     let n = p.node_count();
     let mut net = Net::of(p, r.mem, weighted(r), None)?;
-    r.mem.grow(n * 32)?;
+    // As for ALG-061.
+    r.mem.grow(n * (32 + 2 * LEVEL_MAP_ENTRY))?;
     let max_levels = usize::try_from(r.cfg.int("maxLevels")).unwrap_or(usize::MAX);
     let gamma = r.cfg.float("gamma");
     let theta = r.cfg.float("theta");
@@ -1223,10 +1223,10 @@ fn leiden<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, E
     let mut sched = r.sched.resized(net.len());
     let rounds = usize::MAX;
     let mut row_bytes = 0;
-    r.mem.grow(n * 2 * LEVEL_MAP_ENTRY)?;
     while levels.len() < max_levels {
+        // With the refinement's lists of members and per-member arrays.
         r.mem
-            .grow(level_bytes(n, net.len()) + net.len() * size_of::<usize>())?;
+            .grow(level_bytes(n, net.len()) + net.len() * 8 * size_of::<usize>())?;
         reserve_rows(r.mem, &net, &sched, &mut row_bytes)?;
         r.mem.check_now()?;
         let (_, moved, _) = local_move(&net, &sched, &mut part, gamma, rounds, 0.0)?;
@@ -1457,7 +1457,9 @@ fn run_modularity_optimization(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => {
         let n = p.node_count();
         let net = Net::of(p, r.mem, weighted(r), None)?;
-        r.mem.grow(n * 16)?;
+        // The partition twice, and the maps of `initial`, of the local move
+        // and of the output.
+        r.mem.grow(n * 16 + level_bytes(n, n))?;
         let mut part = initial(p, r)?;
         let rounds = usize::try_from(r.cfg.int("maxIterations")).unwrap_or(usize::MAX);
         let tolerance = r.cfg.float("tolerance");
@@ -1750,17 +1752,27 @@ fn sllpa<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
     let min_strength = r.cfg.float("minAssociationStrength");
     let seed = r.cfg.seed();
     // The labels, with as much again for the working copies; per node the
-    // header of its labels, its written slots, its colour and its class.
+    // header of its labels, its written slots, its colour, its class and
+    // what it hears.
     r.mem.grow(
         n.saturating_mul(steps)
             .saturating_mul(2)
-            .saturating_add(n * 6)
+            .saturating_add(n * 10)
             .saturating_mul(size_of::<usize>()),
     )?;
     // Each node's memory: one label (a node index) per superstep, its
     // own until a superstep writes it.
     let mut memory: Vec<Vec<usize>> = (0..n).map(|v| vec![v; steps]).collect();
     let sched = r.sched;
+    // Per worker: the labels one node hears, and the most frequent of them.
+    let mut widest = 0;
+    let mut pace = Pace::new(sched);
+    for v in 0..n {
+        let heard = p.inc(v).count();
+        pace.step(1 + heard)?;
+        widest = widest.max(heard);
+    }
+    sched.reduce_workers(r.mem, 0, widest * 2 * size_of::<usize>())?;
     let blocks = n.div_ceil(super::sched::block_size(n));
     let gens: Vec<std::sync::Mutex<rand::rngs::ChaCha8Rng>> = (0..blocks)
         .map(|b| std::sync::Mutex::new(rng(seed, b)))
@@ -1778,24 +1790,24 @@ fn sllpa<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let lo = class.partition_point(|v| *v < range.start);
                 let hi = class.partition_point(|v| *v < range.end);
+                let mut ls: Vec<usize> = Vec::with_capacity(widest);
+                let mut best: Vec<usize> = Vec::with_capacity(widest);
                 class[lo..hi]
                     .iter()
                     .map(|&v| {
                         // One label per incoming edge, drawn from the
                         // slots the speaker has written.
-                        let mut ls: Vec<usize> = p
-                            .inc(v)
-                            .map(|(u, _)| {
-                                let u = u.index();
-                                mem_ref[u][g.random_range(0..done[u])]
-                            })
-                            .collect();
+                        ls.clear();
+                        ls.extend(p.inc(v).map(|(u, _)| {
+                            let u = u.index();
+                            mem_ref[u][g.random_range(0..done[u])]
+                        }));
                         if ls.is_empty() {
                             return (v, None);
                         }
                         trace!("hear", "{step} {v} {ls:?}");
                         ls.sort_unstable();
-                        let mut best: Vec<usize> = Vec::new();
+                        best.clear();
                         let mut most = 0;
                         let mut i = 0;
                         while i < ls.len() {
@@ -2142,7 +2154,8 @@ pub(super) fn refine_cut_on(
         (key[v], target[v]) = best_of(&to, part[v]);
         heap.set(&key, v);
     }
-    let mut moves: Vec<(usize, usize)> = Vec::new();
+    // A node moves at most once.
+    let mut moves: Vec<(usize, usize)> = Vec::with_capacity(n);
     let (mut total, mut best_total, mut best_len) = (0.0f64, 0.0f64, 0usize);
     while let Some(v) = heap.pop(&key) {
         if stale[v] {
@@ -2335,7 +2348,7 @@ fn cut_search(
             let moves = sched.map(|_, range| {
                 let lo = class.partition_point(|v| *v < range.start);
                 let hi = class.partition_point(|v| *v < range.end);
-                let mut out = Vec::new();
+                let mut out = Vec::with_capacity(hi - lo);
                 let mut to = vec![0.0f64; k];
                 for &v in &class[lo..hi] {
                     to.fill(0.0);
@@ -2397,7 +2410,9 @@ fn max_k_cut<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output
     }
     let seed = r.cfg.seed();
     let net = Net::of(p, r.mem, weighted(r), None)?;
-    r.mem.grow(n * (32 + REFINE_NODE_BYTES))?;
+    // The best and the current partition, the order, the colouring and its
+    // classes, and the moves of a class or of a refinement.
+    r.mem.grow(n * (72 + REFINE_NODE_BYTES))?;
     let sched = r.sched;
     let classes = net.colours(sched)?;
     let mut pace = Pace::new(sched);

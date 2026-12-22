@@ -74,8 +74,7 @@ use rand::RngExt;
 use super::config::{Def, Key, REL_WRITE, Ty};
 use super::derived::Derived;
 use super::projection::{DiskProjection, Ix, RunCsr, with_projection};
-use super::sched::rng;
-use super::traversal::Pace;
+use super::sched::{Pace, Sched, rng};
 use super::{Entry, OutRows, Output, Run, WriteKind};
 use crate::catalog::TokenKind;
 use crate::error::Error;
@@ -308,9 +307,16 @@ fn filter<I: Ix>(
     Ok(Some(ok))
 }
 
-/// The similarity distribution of a write mode's summary.
-fn distribution(xs: &[f64]) -> Value {
-    super::distribution(xs)
+/// The similarity distribution of a write mode's summary; the caller
+/// reserves the second array of its sort, as long as `xs`.
+///
+/// # Errors
+///
+/// The status check's error.
+fn distribution(xs: Vec<f64>, sched: &Sched) -> Result<Value, Error> {
+    let record = super::distribution(xs, &mut Pace::new(sched));
+    sched.status()?;
+    Ok(record)
 }
 
 /// A similarity metric of ALG-105.
@@ -585,7 +591,7 @@ fn node_similarity<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
                 }
                 read(t, &mut b, &mut wb);
                 // A source compares every target (rmp #417).
-                if !pace.spend(1 + a.len() + b.len()) {
+                if !pace.go(1 + a.len() + b.len()) {
                     return out;
                 }
                 let x = similarity(metric, &a, &wa, &b, &wb, weighted);
@@ -638,9 +644,9 @@ fn node_similarity<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
             ],
         )?;
     }
-    // It sorts a copy of `xs`, at most 24 bytes per value as the copy grows:
-    // the reservation of `pairs`, which are gone.
-    let dist = distribution(&xs);
+    // The second array of its sort lies in the reservation of `pairs`, which
+    // are gone.
+    let dist = distribution(xs, r.sched)?;
     Ok(Output::Rows {
         rows,
         extra: vec![
@@ -1011,7 +1017,7 @@ fn knn<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
                     if degree == 0 || picked.len() >= k {
                         break;
                     }
-                    if !pace.spend(2 * degree + picked.len()) {
+                    if !pace.go(2 * degree + picked.len()) {
                         return;
                     }
                     let Some((w, _)) = next.nth(g.random_range(0..degree)) else {
@@ -1025,7 +1031,7 @@ fn knn<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
             }
             let mut rest: Vec<usize> = Vec::with_capacity(targets_ref.len());
             for t in targets_ref {
-                if !pace.spend(1 + picked.len()) {
+                if !pace.go(1 + picked.len()) {
                     return;
                 }
                 if *t != v && !picked.contains(t) {
@@ -1036,7 +1042,7 @@ fn knn<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
             picked.extend(more);
             trace!("init", "{v} {picked:?}");
             for t in picked {
-                if !pace.spend(width + 2 * l.len()) {
+                if !pace.go(width + 2 * l.len()) {
                     return;
                 }
                 update(l, k, t, props.similarity(v, t), false);
@@ -1161,7 +1167,7 @@ fn knn<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
                     let mut out: Vec<f64> = Vec::with_capacity(segment.pairs);
                     for (join, row) in segment.rows(joins) {
                         for (a, b) in join.pairs(row, all) {
-                            if !pace.spend(1 + width) {
+                            if !pace.go(1 + width) {
                                 return out;
                             }
                             out.push(props.similarity(a, b));
@@ -1183,7 +1189,7 @@ fn knn<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
                                 if !ok {
                                     continue;
                                 }
-                                if !pace.spend(1 + 2 * lists[to].len()) {
+                                if !pace.go(1 + 2 * lists[to].len()) {
                                     return sched.status();
                                 }
                                 let force =
@@ -1251,10 +1257,9 @@ fn knn<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Erro
             }
         }
     }
-    // It sorts a copy of `xs`, which doubles as it grows, the old buffer
-    // held during the move.
-    r.mem.grow(xs.len() * 3 * size_of::<f64>())?;
-    let dist = distribution(&xs);
+    // The second array of its sort.
+    r.mem.grow(xs.len() * size_of::<f64>())?;
+    let dist = distribution(xs, r.sched)?;
     let int = |x: u64| Value::Int(i64::try_from(x).unwrap_or(i64::MAX));
     Ok(Output::Rows {
         rows,

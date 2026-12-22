@@ -61,6 +61,7 @@ use super::derived::Derived;
 use super::kernels::{self, NONE, id_value, node_index};
 use super::mem::Mem;
 use super::projection::{DiskProjection, Ix, RunCsr, with_projection};
+use super::sched::{Pace, Sched};
 use super::{Arg, ArgDefault, Entry, NODE_WRITE_COLUMNS, OutRows, Output, Run, WriteKind};
 use crate::catalog::TokenKind;
 use crate::error::Error;
@@ -317,7 +318,7 @@ impl HighWater {
 /// made from aside. Per node: the values, 24 bytes as a vector and 24 in
 /// the value's `Arc`; their encoding, 9 bytes (`types::record::put_value`)
 /// in a buffer that doubles as it grows and stays for the next row.
-fn list_row_bytes(len: usize) -> usize {
+pub(crate) fn list_row_bytes(len: usize) -> usize {
     len.saturating_mul(72).saturating_add(512)
 }
 
@@ -1048,39 +1049,6 @@ fn run_random_walk(r: &mut Run<'_, '_>) -> Result<Output, Error> {
     with_projection!(r.graph, p => random_walk(p, r))
 }
 
-/// Runs the status check ([`super::sched::Sched::go_on`]) once per
-/// [`Pace::UNITS`] units of work, for a loop inside a block whose length
-/// depends on the data or on a setting (rmp #417). A check reads the clock,
-/// so one per step would cost more than the step.
-pub(super) struct Pace<'a> {
-    sched: &'a super::sched::Sched,
-    left: usize,
-}
-
-impl<'a> Pace<'a> {
-    /// The units between two checks: an element compared or an edge read,
-    /// a few nanoseconds each when it is in memory.
-    const UNITS: usize = 1 << 18;
-
-    pub(super) fn new(sched: &'a super::sched::Sched) -> Pace<'a> {
-        Pace {
-            sched,
-            left: Pace::UNITS,
-        }
-    }
-
-    /// Counts `units` of work; `false` once the statement is stopped, as
-    /// [`super::sched::Sched::go_on`].
-    pub(super) fn spend(&mut self, units: usize) -> bool {
-        if units < self.left {
-            self.left -= units;
-            return true;
-        }
-        self.left = Pace::UNITS;
-        self.sched.go_on()
-    }
-}
-
 /// The parameters of a walk.
 struct Walk {
     length: usize,
@@ -1201,7 +1169,7 @@ fn one_walk<I: Ix>(
     s: usize,
     bufs: &mut (Vec<(usize, usize, f64)>, Vec<usize>),
     rng: &mut rand::rngs::ChaCha8Rng,
-    pace: &mut Pace<'_>,
+    pace: &mut Pace<&Sched>,
 ) -> Option<(Vec<usize>, Vec<usize>)> {
     let biased = w.back != 1.0 || w.out != 1.0;
     let (choices, near) = bufs;
@@ -1231,7 +1199,7 @@ fn one_walk<I: Ix>(
             total += x;
             choices.push((t, slot, total));
         }
-        if !pace.spend(1 + choices.len() + near.len()) {
+        if !pace.go(1 + choices.len() + near.len()) {
             return None;
         }
         if choices.is_empty() || total <= 0.0 {

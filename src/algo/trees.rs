@@ -89,8 +89,8 @@
 use super::config::{Def, Key, REL_WRITE, Ty, WRITE_PROPERTY};
 use super::kernels::{self, IndexedHeap, NONE, id_value, node_index};
 use super::projection::{DiskProjection, Ix, Orientation, with_projection};
-use super::sched::Sched;
-use super::structure::{Gate, Pace, sort_paced};
+use super::sched::{Gate, Pace, Sched};
+use super::structure::sort_paced;
 use super::{Entry, OutRows, Output, Run, WriteKind};
 use crate::error::Error;
 use crate::gqlstatus::codes;
@@ -256,12 +256,19 @@ fn maximise(r: &Run<'_, '_>) -> bool {
 /// The edges of `v` in GDS's adjacency order, by target, then edge, with
 /// their costs ([`kernels::cost`]).
 fn sorted_out<I: Ix>(p: &DiskProjection<I>, v: usize, weighted: bool) -> Vec<(usize, usize, f64)> {
-    let mut out: Vec<(usize, usize, f64)> = p
-        .out_w(v, weighted)
-        .map(|(t, slot, c)| (t.index(), slot, c))
-        .collect();
+    let mut out: Vec<(usize, usize, f64)> = Vec::with_capacity(p.out_degree(v));
+    out.extend(
+        p.out_w(v, weighted)
+            .map(|(t, slot, c)| (t.index(), slot, c)),
+    );
     out.sort_unstable_by_key(|e| (e.0, e.1));
     out
+}
+
+/// The bytes of the longest list [`sorted_out`] returns.
+fn widest_row<I: Ix>(p: &DiskProjection<I>) -> usize {
+    let widest = (0..p.node_count()).map(|v| p.out_degree(v)).max();
+    widest.unwrap_or(0) * size_of::<(usize, usize, f64)>()
 }
 
 /// Prim's algorithm from `source` (module documentation), on an
@@ -281,7 +288,7 @@ fn prim<I: Ix>(
     let mut t = Tree {
         parent: vec![NONE; n],
         cost: vec![0.0; n],
-        order: Vec::new(),
+        order: Vec::with_capacity(n),
     };
     let mut via = vec![NONE; n];
     let mut done = vec![false; n];
@@ -361,7 +368,8 @@ fn spanning_tree<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Ou
     let source = node_index(p, r.cfg.get("sourceNode"), "sourceNode")?;
     let n = p.node_count();
     r.mem
-        .grow(n * (4 * size_of::<usize>() + 2 * size_of::<f64>()) + p.edge_count() * 32)?;
+        // Prim's state: the tree, the heap, `via` and `done` (57 B a node).
+        .grow(n * 64 + p.edge_count() * 32 + widest_row(p))?;
     let tree = prim(
         p,
         source,
@@ -510,7 +518,9 @@ fn k_spanning_tree<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<
     let k = usize::try_from(r.cfg.int("k")).unwrap_or(usize::MAX);
     let n = p.node_count();
     r.mem
-        .grow(n * (9 * size_of::<usize>() + 3 * size_of::<f64>()) + p.edge_count() * 32)?;
+        // The tree beside Prim's state, then beside the child lists, their
+        // counts, a second heap and the flags (up to 113 B a node).
+        .grow(n * 128 + p.edge_count() * 32 + widest_row(p))?;
     let max = maximise(r);
     let mut pace = Pace::new(r.sched);
     let weighted = r.cfg.has("relationshipWeightProperty");
@@ -783,8 +793,9 @@ fn steiner_tree<I: Ix>(
     let mut tree = Tree {
         parent: vec![NONE; n],
         cost: vec![0.0; n],
-        order: vec![source],
+        order: Vec::with_capacity(n),
     };
+    tree.order.push(source);
     tree.parent[source] = source;
     let mut state: Vec<Dist> = r.mem.vec(n, (f64::INFINITY, NONE, NONE))?;
     let mut next: Vec<Dist> = r.mem.vec(n, (f64::INFINITY, NONE, NONE))?;
@@ -798,6 +809,7 @@ fn steiner_tree<I: Ix>(
     unreached.dedup();
     unreached.retain(|t| *t != source);
     let mut rounds = 0;
+    let mut path = Vec::with_capacity(n);
     let mut pace = Pace::new(r.sched);
     while !unreached.is_empty() {
         // The scans of the targets below, and the path that joins.
@@ -854,7 +866,6 @@ fn steiner_tree<I: Ix>(
         unreached.retain(|x| *x != t);
         // The path from the tree to `t` joins the tree.
         let mut v = t;
-        let mut path = Vec::new();
         while tree.parent[v] == NONE && path.len() <= n {
             pace.step(1)?;
             let (_, u, slot) = state[v];
@@ -869,12 +880,14 @@ fn steiner_tree<I: Ix>(
             p.reverse();
             p
         });
-        for v in path.into_iter().rev() {
+        for v in path.drain(..).rev() {
             tree.order.push(v);
             state[v] = (0.0, NONE, NONE);
         }
     }
+    drop(path);
     if reroute {
+        r.mem.grow(widest_row(p))?;
         reroute_tree(p, &mut tree, source, &is_target, weighted, &mut pace)?;
     }
     Ok((tree, rounds))
@@ -916,12 +929,7 @@ fn reroute_tree<I: Ix>(
             continue;
         }
         // GDS's adjacency order: by target, then edge.
-        let mut out: Vec<(usize, usize, f64)> = p
-            .out_w(s, weighted)
-            .map(|(t, slot, c)| (t.index(), slot, c))
-            .collect();
-        out.sort_unstable_by_key(|e| (e.0, e.1));
-        for (t, _, w) in out {
+        for (t, _, w) in sorted_out(p, s, weighted) {
             pace.step(1)?;
             let pa = tree.parent[t];
             if pa == NONE || pa == t {
@@ -963,8 +971,11 @@ fn reroute_tree<I: Ix>(
 
 fn steiner<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let source = node_index(p, r.cfg.get("sourceNode"), "sourceNode")?;
-    let mut targets = Vec::new();
-    for id in r.cfg.nodes("targetNodes") {
+    let ids = r.cfg.nodes("targetNodes");
+    // The identifiers, their indexes twice, and the set of those reached.
+    r.mem.grow(ids.len() * 64)?;
+    let mut targets = Vec::with_capacity(ids.len());
+    for id in ids {
         targets.push(node_index(p, &Value::Node(id), "targetNodes")?);
     }
     let weighted = r.cfg.has("relationshipWeightProperty");
@@ -1027,19 +1038,18 @@ fn gw_growth<G: Gate>(
     pace: &mut Pace<G>,
 ) -> (Vec<bool>, Vec<usize>) {
     let n = prizes.len();
-    let mut cl: Vec<Cluster> = prizes
-        .iter()
-        .map(|p| Cluster {
-            parent: NONE,
-            active: true,
-            since: 0.0,
-            moat: 0.0,
-            left: if p.is_nan() { 0.0 } else { *p },
-            children: (NONE, NONE),
-        })
-        .collect();
+    // Each merge adds a cluster and joins two: at most `n - 1` merges.
+    let mut cl: Vec<Cluster> = Vec::with_capacity(2 * n);
+    cl.extend(prizes.iter().map(|p| Cluster {
+        parent: NONE,
+        active: true,
+        since: 0.0,
+        moat: 0.0,
+        left: if p.is_nan() { 0.0 } else { *p },
+        children: (NONE, NONE),
+    }));
     let mut active = n;
-    let mut tree = Vec::new();
+    let mut tree = Vec::with_capacity(n);
     // The cluster `v` is in, and the steps up to it.
     let top = |cl: &[Cluster], mut v: usize| {
         let mut steps = 0;
@@ -1161,7 +1171,8 @@ fn gw_growth<G: Gate>(
     }
     let mut members = vec![false; n];
     if let Some(last) = (0..cl.len()).find(|c| cl[*c].active && cl[*c].parent == NONE) {
-        let mut stack = vec![last];
+        let mut stack = Vec::with_capacity(n + 1);
+        stack.push(last);
         while let Some(c) = stack.pop() {
             if c < n {
                 members[c] = true;
@@ -1188,7 +1199,7 @@ fn strong_pruning(
     let mut out = Tree {
         parent: vec![NONE; n],
         cost: vec![0.0; n],
-        order: Vec::new(),
+        order: Vec::with_capacity(n),
     };
     let count = members.iter().filter(|x| **x).count();
     if count == 0 {
@@ -1215,7 +1226,8 @@ fn strong_pruning(
         a.sort_by_key(|x| x.0);
     }
     let mut dp = vec![0.0f64; n];
-    let mut queue: Vec<usize> = (0..n).filter(|v| degree[*v] == 1).collect();
+    let mut queue: Vec<usize> = Vec::with_capacity(n);
+    queue.extend((0..n).filter(|v| degree[*v] == 1));
     let mut at = 0;
     let mut best: Option<usize> = None;
     let mut parent = vec![NONE; n];
@@ -1259,11 +1271,12 @@ fn strong_pruning(
     // Keep `best`'s subtree: the nodes whose parent chain reaches it.
     let mut keep = vec![None; n];
     keep[best] = Some(true);
+    let mut chain = Vec::with_capacity(n);
     for v in 0..n {
         if parent[v] == NONE || keep[v].is_some() {
             continue;
         }
-        let mut chain = vec![v];
+        chain.push(v);
         let mut x = v;
         let verdict = loop {
             if let Some(k) = keep[x] {
@@ -1275,7 +1288,7 @@ fn strong_pruning(
             x = parent[x];
             chain.push(x);
         };
-        for c in chain {
+        for c in chain.drain(..) {
             keep[c].get_or_insert(verdict);
         }
     }
@@ -1293,9 +1306,11 @@ fn strong_pruning(
 fn prize_steiner<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Error> {
     let n = p.node_count();
     let weighted = r.cfg.has("relationshipWeightProperty");
-    // The edges and the second array of their sort: 24 bytes each.
-    r.mem
-        .grow(n * (12 * size_of::<usize>() + 4 * size_of::<f64>()) + p.edge_count() * 64)?;
+    // The edges and the second array of their sort: 24 bytes each. Per node,
+    // the growth holds 2 clusters, a merge edge, a flag and an entry of the
+    // stack (129 B); the pruning, the adjacency lists of the merge edges,
+    // which double as they grow (up to 152 B), and nine arrays (up to 67 B).
+    r.mem.grow(n * 256 + p.edge_count() * 64)?;
     let mut edges: Vec<(usize, usize, f64)> = Vec::with_capacity(p.edge_count());
     let mut pace = Pace::new(r.sched);
     for u in 0..n {

@@ -93,8 +93,8 @@ use super::derived::Derived;
 use super::kernels::{self, id_value};
 use super::mem::Mem;
 use super::projection::{DiskProjection, Ix, RunCsr, with_projection};
-use super::sched::Sched;
-use super::structure::Pace;
+use super::sched::{Pace, Sched};
+use super::traversal::{HighWater, list_row_bytes};
 use super::{Entry, NODE_WRITE_COLUMNS, OutRows, Output, Run, WriteKind};
 use crate::error::Error;
 use crate::storage::spill::array::Equal;
@@ -543,19 +543,18 @@ fn scc_labels<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Vec<V
         root: bool,
     }
     let n = p.node_count();
-    // At most, in words per node: `rindex` 1, the stack 1, the frames 3
-    // (their capacity kept while the components grow), and the components:
-    // 3 per vector header with a doubling's old and new buffers live (4.5)
-    // and 1 per member.
+    // In words per node: `rindex` 1, the stack 1, the frames 3, and the
+    // components: 3 per vector header and 1 per member; the rest is the
+    // caller's (`condensation`'s numbers).
     r.mem.grow(12 * n * size_of::<usize>())?;
     // 0: not visited; 1.. the visit index; from `usize::MAX` down: done,
     // the number of the node's component.
     let mut rindex = vec![0usize; n];
     let mut index = 1usize;
     let mut component = usize::MAX;
-    let mut stack: Vec<usize> = Vec::new();
-    let mut frames: Vec<Frame> = Vec::new();
-    let mut comps: Vec<Vec<usize>> = Vec::new();
+    let mut stack: Vec<usize> = Vec::with_capacity(n);
+    let mut frames: Vec<Frame> = Vec::with_capacity(n);
+    let mut comps: Vec<Vec<usize>> = Vec::with_capacity(n);
     let mut pace = Pace::new(r.sched);
     for start in 0..n {
         if rindex[start] != 0 {
@@ -683,8 +682,15 @@ fn condensation<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Out
     p.check()?;
     let succ = Derived::new(succ.finish(r.mem)?, p.sticky_arc());
     let mut rows = OutRows::new();
+    let mut held = HighWater::default();
     for (i, c) in comps.iter().enumerate() {
-        let s: Vec<usize> = succ.of(i).iter().collect();
+        let len = succ.of(i).len();
+        held.fit(
+            r.mem,
+            list_row_bytes(c.len()) + list_row_bytes(len) + len * size_of::<usize>(),
+        )?;
+        let mut s: Vec<usize> = Vec::with_capacity(len);
+        s.extend(succ.of(i));
         trace!("succ", "{i} {s:?}");
         let row = vec![
             Value::Int(i as i64),
@@ -998,7 +1004,9 @@ pub(crate) fn core_values<I: Ix>(
         }
     })?;
     let mut core = r.mem.vec(n, NONE)?;
-    r.mem.grow(2 * n * size_of::<usize>())?;
+    // `degree` and `core`; the nodes a round removes, by block and in one
+    // list.
+    r.mem.grow(4 * n * size_of::<usize>())?;
     // The bytes reserved for the edges a round removes.
     let mut lists = 0;
     let mut remaining = n;
@@ -1006,16 +1014,14 @@ pub(crate) fn core_values<I: Ix>(
     let mut rounds = 0;
     while remaining > 0 {
         let (deg, cr) = (&degree, &core);
-        let removed: Vec<usize> = r
-            .sched
-            .map(|_, range| {
-                range
-                    .filter(|v| cr[*v] == NONE && deg[*v] <= k)
-                    .collect::<Vec<usize>>()
-            })?
-            .into_iter()
-            .flatten()
-            .collect();
+        let parts = r.sched.map(|_, range| {
+            let goes = |v: &usize| cr[*v] == NONE && deg[*v] <= k;
+            let mut out = Vec::with_capacity(range.clone().filter(goes).count());
+            out.extend(range.filter(goes));
+            out
+        })?;
+        let mut removed: Vec<usize> = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+        removed.extend(parts.into_iter().flatten());
         if removed.is_empty() {
             k = r
                 .sched

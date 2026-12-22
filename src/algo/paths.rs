@@ -974,7 +974,8 @@ fn bellman_ford_rounds<I: Ix>(
             break;
         }
         if round == n {
-            changing = (0..n).filter(|v| cur[*v].3).collect();
+            changing.reserve_exact(n);
+            changing.extend((0..n).filter(|v| cur[*v].3));
             trace!("stop", "changing {changing:?}");
         }
     }
