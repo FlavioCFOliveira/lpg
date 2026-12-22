@@ -57,7 +57,7 @@
 //! ones, and the index keys end with the element, so two transactions never
 //! write one index key.
 //!
-//! **Reads** ([`Transaction::index_scan_chunk`], [`Transaction::index_within`])
+//! **Reads** ([`Transaction::index_scan_chunk`], [`Transaction::within_chunk`])
 //! use an index only from the snapshot that sees its definition ONLINE
 //! (TS-18), read its entries at the snapshot, record the ranges they read
 //! (TS-15 Read sets), and apply the transaction's own record changes.
@@ -761,6 +761,25 @@ pub(crate) struct OwnKeys {
     _charge: Option<Reservation>,
     /// Whether the transaction changed any element of the index's entity.
     changed: bool,
+}
+
+/// A search of a point index around a point, read in chunks
+/// ([`Transaction::within_scan`]). It holds its position and the keys of
+/// [`OwnKeys`], and no element.
+pub(crate) struct WithinScan {
+    index: u64,
+    /// The elements' tree.
+    tree: Tree,
+    entity: Entity,
+    prop: u64,
+    center: Point,
+    radius: f64,
+    /// The Hilbert ranges to read, inclusive, ascending and disjoint.
+    ranges: Vec<(u64, u64)>,
+    /// The range being read, and the key to go on from in it.
+    next: usize,
+    resume: Option<Vec<u8>>,
+    own: Option<OwnKeys>,
 }
 
 fn stat(graph: u64, index: u64, distinct: bool) -> StatKey {
@@ -2119,16 +2138,118 @@ impl Transaction {
         })
     }
 
-    /// The elements of graph `g` whose property of point index `id` is a
-    /// point at most `radius` from `center` ([`spatial::distance`],
-    /// FR-TYPE-005), ascending: the candidates of the Hilbert ranges
-    /// covering [`spatial::distance_boxes`], each range recorded as a read,
-    /// filtered by the exact distance of the record the snapshot sees.
+    /// A search of point index `id` of graph `g` for the elements whose
+    /// property is a point at most `radius` from `center`
+    /// ([`spatial::distance`], FR-TYPE-005), read by
+    /// [`Transaction::within_chunk`]: the Hilbert ranges covering
+    /// [`spatial::distance_boxes`], merged where they meet, so that no
+    /// element is read twice.
     ///
     /// # Errors
     ///
     /// As [`Transaction::index_scan_chunk`]; [`Error::InvalidArgument`] if `id`
     /// is not a point index.
+    pub(crate) fn within_scan(
+        &mut self,
+        g: &Graph,
+        id: u64,
+        center: &Point,
+        radius: f64,
+    ) -> Result<WithinScan> {
+        let (def, _) = self.online_index(g, id)?;
+        if def.kind != SchemaKind::Point {
+            return Err(Error::InvalidArgument("not a point index"));
+        }
+        let mut all: Vec<(u64, u64)> = spatial::distance_boxes(center, radius)
+            .iter()
+            .flat_map(|(lo, hi)| spatial::box_ranges(lo, hi).unwrap_or_default())
+            .collect();
+        all.sort_unstable();
+        let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(all.len());
+        for (a, b) in all {
+            match ranges.last_mut() {
+                Some(last) if a <= last.1.saturating_add(1) => last.1 = last.1.max(b),
+                _ => ranges.push((a, b)),
+            }
+        }
+        Ok(WithinScan {
+            index: id,
+            tree: match def.entity {
+                Entity::Node => g.nodes,
+                Entity::Edge => g.edges,
+            },
+            entity: def.entity,
+            prop: def.props[0],
+            center: *center,
+            radius,
+            ranges,
+            next: 0,
+            resume: None,
+            own: None,
+        })
+    }
+
+    /// Appends to `out` the next elements of `scan` and their distances, in
+    /// no order, reading at most `limit` index keys, at least one: the
+    /// candidates of a Hilbert range, recorded as a read, filtered by the
+    /// exact distance of the record the snapshot sees. Returns whether the
+    /// search goes on; a chunk may append nothing and still go on.
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::index_scan_chunk`].
+    pub(crate) fn within_chunk(
+        &mut self,
+        g: &Graph,
+        scan: &mut WithinScan,
+        limit: usize,
+        out: &mut Vec<(u64, f64)>,
+    ) -> Result<bool> {
+        let Some(&(a, b)) = scan.ranges.get(scan.next) else {
+            return Ok(false);
+        };
+        let srid = scan.center.srid().code().to_be_bytes();
+        let from = match scan.resume.take() {
+            Some(r) => r,
+            None => [&srid[..], &a.to_be_bytes()].concat(),
+        };
+        let to = match b.checked_add(1) {
+            Some(n) => Some([&srid[..], &n.to_be_bytes()].concat()),
+            None => crate::tx::conflict::Interval::prefix(&srid).hi,
+        };
+        let (ids, resume) = self.index_scan_chunk(
+            g,
+            scan.index,
+            &from,
+            to.as_deref(),
+            limit.max(1),
+            &mut scan.own,
+        )?;
+        if resume.is_none() {
+            scan.next += 1;
+        }
+        scan.resume = resume;
+        for e in ids {
+            let Some(v) = self.get(scan.tree, &element_key(e))? else {
+                continue;
+            };
+            let el = decode_element(scan.entity, &v)
+                .ok_or_else(|| Error::Corruption("malformed record".into()))?;
+            if let Some(Value::Point(p)) = prop(&el.props, scan.prop)
+                && let Some(d) = spatial::distance(&scan.center, p).filter(|d| *d <= scan.radius)
+            {
+                out.push((e, d));
+            }
+        }
+        Ok(scan.next < scan.ranges.len())
+    }
+
+    /// Every element of a search ([`Transaction::within_scan`]), ascending.
+    ///
+    /// # Errors
+    ///
+    /// As [`Transaction::within_scan`].
+    #[cfg(test)]
     pub(crate) fn index_within(
         &mut self,
         g: &Graph,
@@ -2136,46 +2257,13 @@ impl Transaction {
         center: &Point,
         radius: f64,
     ) -> Result<Vec<u64>> {
-        let (def, _) = self.online_index(g, id)?;
-        if def.kind != SchemaKind::Point {
-            return Err(Error::InvalidArgument("not a point index"));
-        }
-        let srid = center.srid().code().to_be_bytes();
-        let mut candidates = BTreeSet::new();
-        // One cursor per Hilbert range; this transaction's record changes
-        // are derived once for all of them (TS-14 Cursors, TS-18 Own
-        // writes).
-        let mut own = None;
-        for (lo, hi) in spatial::distance_boxes(center, radius) {
-            for (a, b) in spatial::box_ranges(&lo, &hi).unwrap_or_default() {
-                let from = [&srid[..], &a.to_be_bytes()].concat();
-                let to = match b.checked_add(1) {
-                    Some(n) => Some([&srid[..], &n.to_be_bytes()].concat()),
-                    None => crate::tx::conflict::Interval::prefix(&srid).hi,
-                };
-                let (ids, _) =
-                    self.index_scan_chunk(g, id, &from, to.as_deref(), usize::MAX, &mut own)?;
-                candidates.extend(ids);
-            }
-        }
-        let tree = match def.entity {
-            Entity::Node => g.nodes,
-            Entity::Edge => g.edges,
-        };
+        let mut scan = self.within_scan(g, id, center, radius)?;
         let mut out = Vec::new();
-        for e in candidates {
-            let Some(v) = self.get(tree, &element_key(e))? else {
-                continue;
-            };
-            let el = decode_element(def.entity, &v)
-                .ok_or_else(|| Error::Corruption("malformed record".into()))?;
-            if let Some(Value::Point(p)) = prop(&el.props, def.props[0])
-                && spatial::distance(center, p).is_some_and(|d| d <= radius)
-            {
-                out.push(e);
-            }
-        }
-        Ok(out)
+        // Small chunks, so that a range takes several.
+        while self.within_chunk(g, &mut scan, 7, &mut out)? {}
+        let mut ids: Vec<u64> = out.into_iter().map(|(e, _)| e).collect();
+        ids.sort_unstable();
+        Ok(ids)
     }
 
     /// The write-time part of uniqueness and node-key constraints (TS-18,

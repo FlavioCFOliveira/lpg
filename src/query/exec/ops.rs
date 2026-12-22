@@ -529,6 +529,8 @@ struct Scan {
     /// This transaction's record changes as index keys, derived at the
     /// first chunk of an index read (TS-18 Own writes).
     own: Option<crate::index::OwnKeys>,
+    /// The search of a point seek, from its first chunk to its last.
+    within: Option<crate::index::WithinScan>,
 }
 
 impl Scan {
@@ -545,6 +547,7 @@ impl Scan {
             metric: None,
             counted: false,
             own: None,
+            within: None,
         }
     }
 
@@ -658,10 +661,20 @@ impl Operator for Scan {
                 }
                 ScanKind::Seek { index, seek } => {
                     if let Seek::Point(e) = seek {
-                        if let Value::Point(p) = eval(e, &arg, cx)? {
-                            ids = cx.tx.index_within(&g, *index, &p, 0.0)?;
-                        }
-                        self.done = true;
+                        let mut scan = match self.within.take() {
+                            Some(s) => s,
+                            None => match eval(e, &arg, cx)? {
+                                Value::Point(p) => cx.tx.within_scan(&g, *index, &p, 0.0)?,
+                                _ => {
+                                    self.done = true;
+                                    break;
+                                }
+                            },
+                        };
+                        let mut found = Vec::new();
+                        self.done = !cx.tx.within_chunk(&g, &mut scan, chunk, &mut found)?;
+                        ids.extend(found.into_iter().map(|(id, _)| id));
+                        self.within = Some(scan);
                     } else {
                         let range = match &self.range {
                             Some(r) => Some(r.clone()),
@@ -714,6 +727,7 @@ impl Operator for Scan {
     fn reset(&mut self) {
         self.resume = None;
         self.own = None;
+        self.within = None;
         self.range = None;
         self.arg = None;
         self.kept = None;

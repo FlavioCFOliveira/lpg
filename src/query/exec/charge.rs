@@ -200,6 +200,26 @@ pub(crate) fn shallow_bytes(v: &Value) -> u64 {
     }) as u64
 }
 
+impl super::State {
+    /// Counts `bytes` that the statement is about to walk, and checks its
+    /// status each time they pass [`CHECK_BYTES`]:
+    /// [`State::tick`](super::State::tick) counts rows, whatever a row
+    /// costs.
+    ///
+    /// # Errors
+    ///
+    /// The status check's error.
+    pub(crate) fn walked(&mut self, bytes: u64) -> Result<(), Error> {
+        let l = &mut self.ledger;
+        l.walked = l.walked.saturating_add(bytes);
+        if l.walked < CHECK_BYTES {
+            return Ok(());
+        }
+        l.walked = 0;
+        self.check_now()
+    }
+}
+
 impl Cx<'_> {
     /// The next batch of `op`, its slots and the values its call built
     /// charged (module documentation).
@@ -326,22 +346,13 @@ impl Cx<'_> {
         self.reserve()
     }
 
-    /// Counts `bytes` that the statement is about to walk, and checks its
-    /// status each time they pass [`CHECK_BYTES`]:
-    /// [`State::tick`](super::State::tick) counts rows, whatever a row
-    /// costs.
+    /// As [`State::walked`](super::State::walked).
     ///
     /// # Errors
     ///
     /// The status check's error.
     pub(super) fn walked(&mut self, bytes: u64) -> Result<(), Error> {
-        let l = &mut self.st.ledger;
-        l.walked = l.walked.saturating_add(bytes);
-        if l.walked < CHECK_BYTES {
-            return Ok(());
-        }
-        l.walked = 0;
-        self.st.check_now()
+        self.st.walked(bytes)
     }
 
     /// Makes the reservation cover the charges, and gives back what it

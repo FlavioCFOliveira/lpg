@@ -514,3 +514,6 @@ impl fmt::Debug for Procs {
             .finish_non_exhaustive()
     }
 }
+
+#[cfg(test)]
+mod tests;
