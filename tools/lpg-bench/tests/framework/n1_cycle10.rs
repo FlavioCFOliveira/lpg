@@ -23,6 +23,29 @@ fn spin_cpu(ns: u64) {
     }
 }
 
+/// Waits until the process's main thread is asleep: libtest's, which
+/// spawned this test's thread and then blocks until the test ends. Under
+/// load it can still be finishing the spawn when the test opens a
+/// window, and its CPU then advances inside it (rmp #339 FINDING:
+/// 9.96 µs in a 5 ms window, `others` 2). Its state is the field after
+/// the last `)` of `/proc/self/task/<pid>/stat` (proc(5)).
+fn wait_for_the_main_thread_to_sleep() {
+    let path = format!("/proc/self/task/{}/stat", std::process::id());
+    let until = mono_ns() + 10_000_000_000;
+    loop {
+        let stat = std::fs::read_to_string(&path).unwrap();
+        let state = stat[stat.rfind(')').unwrap() + 1..]
+            .trim_start()
+            .chars()
+            .next();
+        if state == Some('S') {
+            return;
+        }
+        assert!(mono_ns() < until, "the main thread is not asleep: {stat}");
+        std::thread::sleep(std::time::Duration::from_micros(100));
+    }
+}
+
 /// rmp #331: the off-CPU edges read lpg's threads' CPU clocks just
 /// outside the window and state the summed gaps (`edge_ns`). A thread that
 /// runs only after the window's end clock and before the end edge reads
@@ -50,6 +73,7 @@ fn a_thread_running_only_after_the_end_clock_is_within_the_stated_gaps() {
     // Listed at both edges: started well before the window.
     go.send(1_000).unwrap();
     done.recv().unwrap();
+    wait_for_the_main_thread_to_sleep();
     let a = offcpu::read_start().unwrap();
     let t0 = mono_ns();
     std::thread::sleep(std::time::Duration::from_millis(5));

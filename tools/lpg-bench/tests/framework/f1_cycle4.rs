@@ -85,8 +85,18 @@ fn framework_cpu_holds_the_cpu_between_serial_children() {
 /// rmp #297: the `GraphDigest` window holds lpg's export alone: the
 /// discarding location is registered in `setup`, and no thread count is
 /// asked for, so the window reads no cgroup file. Its reads are lpg's own
-/// and the probe's `/proc/self/io` read (before: 10 more per digest,
-/// `available_parallelism`), and the digest check of the round passes.
+/// and the probes' (before: 10 more per digest, `available_parallelism`),
+/// and the digest check of the round passes.
+///
+/// lpg's reads, `syscr` less the probes' counted reads (rmp #339
+/// FINDING): the first read of the one data-file page that the export is
+/// the first to touch (window 1 only), and glibc's one read of
+/// `/proc/sys/vm/overcommit_memory`, done once per process at the first
+/// heap trim of a thread arena (`check_may_shrink_heap`), which falls in
+/// whichever window an lpg thread first trims. So at most 2 over the two
+/// windows; a registration would add 10 to each. The probes' reads are
+/// not a constant: the end edge names each thread that lpg started in
+/// the window (`/proc/self/task/*/comm`, two reads each).
 #[test]
 fn the_digest_window_holds_no_registration() {
     let work = Scratch::ram("f1-digest");
@@ -106,11 +116,15 @@ fn the_digest_window_holds_no_registration() {
     b.execute().unwrap();
     let rows = stats_of(&b, "GraphDigest");
     assert_eq!(rows.len(), 2);
+    let mut lpg_reads = 0;
     for r in &rows {
         assert_eq!(r.outcome, lpg_bench::stats::Outcome::Ok, "{r:?}");
         let io = r.resources.io.as_ref().unwrap();
-        assert!(io.syscr <= 2, "{io:?}");
+        assert!(io.probe_reads >= 1 && io.syscr >= io.probe_reads, "{io:?}");
+        lpg_reads += io.syscr - io.probe_reads;
     }
+    let io: Vec<_> = rows.iter().map(|r| r.resources.io.as_ref()).collect();
+    assert!(lpg_reads <= 2, "lpg's reads {lpg_reads}: {io:?}");
 }
 
 /// rmp #298: 1 000 authorisations allocate nothing (before: one 1-byte
