@@ -36,7 +36,7 @@ use std::collections::HashMap;
 use super::charge::{Charge, Charges, SCRATCH, shallow_bytes};
 use super::profile::{Profiled, Profiler};
 use super::write;
-use super::{BATCH, Batch, Cx, Held, Operator, Workspace, row_bytes, take};
+use super::{BATCH, Batch, Cx, Held, Operator, Workspace, row_bytes, take, value_bytes};
 use crate::error::Error;
 use crate::gqlstatus::codes;
 use crate::query::aggregate::{Accumulator, AggKind};
@@ -440,6 +440,7 @@ fn operator(n: &Node, mut kids: Vec<Box<dyn Operator>>) -> Box<dyn Operator> {
             row: 0,
             current: None,
             held: Held::default(),
+            peak: 0,
         }),
         // The child is already wrapped.
         Op::Produce(_) => child(),
@@ -1048,8 +1049,10 @@ impl Operator for Apply {
 
 /// `ProcedureCall` (rmp #50): for each input row, calls the routine once
 /// with its arguments and returns the input row extended by each row the
-/// routine returns. The rows of the batch being built are charged to the
-/// memory cap and released when the batch is returned (FR-LIM-006).
+/// routine returns. The values it returns are charged as built for the
+/// batch, before the next row is asked for, so a batch of large ones ends
+/// early and their charge lasts as long as a batch shares them (FR-LIM-006,
+/// rmp #415).
 struct Call {
     child: Box<dyn Operator>,
     routine: crate::proc::RoutineRef,
@@ -1060,7 +1063,11 @@ struct Call {
     row: usize,
     /// The input row of the running call, and the rows it still returns.
     current: Option<(Vec<Value>, crate::proc::Rows)>,
+    /// What the routine reserves ([`crate::proc::ReadContext::reserve`]).
     held: Held,
+    /// The most bytes that `held` and the slots and returned values of a
+    /// batch took together.
+    peak: u64,
 }
 
 impl Operator for Call {
@@ -1072,6 +1079,8 @@ impl Operator for Call {
             out.inherit(b);
         }
         let columns = self.routine.get().sig.columns.len();
+        let slots = (cx.st.width * size_of::<Value>()) as u64;
+        let mut bytes = 0;
         loop {
             if let Some((input, rows)) = &mut self.current {
                 while !cx.full(out.len(), mark) {
@@ -1088,10 +1097,15 @@ impl Operator for Call {
                         }
                     };
                     let mut row = input.clone();
+                    let mut built = 0;
                     for (c, s) in &self.yields {
+                        // The batch's slots are charged apart (`Cx::settle`).
+                        built += (value_bytes(&values[*c]) - size_of::<Value>()) as u64;
                         row[*s] = values[*c].clone();
                     }
-                    self.held.grow(cx, row_bytes(&row))?;
+                    cx.build(built)?;
+                    bytes += built + slots;
+                    self.peak = self.peak.max(self.held.used().saturating_add(bytes));
                     out.push_owned(row);
                 }
                 if cx.full(out.len(), mark) {
@@ -1148,7 +1162,7 @@ impl Operator for Call {
     }
 
     fn held(&self) -> u64 {
-        self.held.peak()
+        self.peak.max(self.held.peak())
     }
 }
 

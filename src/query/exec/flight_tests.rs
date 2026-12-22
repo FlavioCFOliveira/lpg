@@ -280,6 +280,80 @@ fn the_rows_after_a_refused_one_are_dropped_without_recursion() {
     );
 }
 
+/// Returns `rows` rows of an integer and a string of `bytes`, each made when
+/// it is asked for.
+struct Large {
+    rows: i64,
+    bytes: usize,
+}
+
+impl ReadProcedure for Large {
+    fn call(&self, _: &mut ReadContext<'_>, _: &[Value]) -> Result<Rows, Error> {
+        let bytes = self.bytes;
+        Ok(Box::new((0..self.rows).map(move |i| {
+            Ok(vec![Value::Int(i), Value::string(&"a".repeat(bytes))])
+        })))
+    }
+}
+
+/// rmp #415: the large rows a procedure returns fill a batch by their bytes.
+/// 1 024 rows of 256 KiB, 256 MiB in all, were refused with 51N73 under a
+/// limit of 32 MiB that holds them a batch at a time. Their charge lasts as
+/// long as a batch shares them: the rows a filter keeps, 64 MiB, stay within
+/// the limit too.
+#[test]
+fn large_rows_of_a_procedure_end_their_batch() {
+    const LIMIT: u64 = 32 << 20;
+    const ROWS: i64 = 1024;
+    let (_d, e) = chain(0);
+    let mut session = session();
+    let procs = Procs::builtins();
+    procs
+        .registry
+        .write()
+        .unwrap()
+        .register(Routine {
+            sig: Signature::new("test.large", vec![], &["i", "s"]),
+            body: Body::Read(Arc::new(Large {
+                rows: ROWS,
+                bytes: 256 << 10,
+            })),
+        })
+        .unwrap();
+    session.procs = procs;
+    // The test's wrapper refuses an empty batch of any operator, and encodes
+    // every row it checks, which the heap of the second round leaves out.
+    for asserting in [true, false] {
+        e.core().asserting_ops.store(asserting, Ordering::Relaxed);
+        for (text, step) in [
+            ("CALL test.large() YIELD i, s RETURN i, s", 1),
+            (
+                "CALL test.large() YIELD i, s FILTER MOD(i, 4) = 0 RETURN i, s",
+                4,
+            ),
+        ] {
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            tx.memory_limit = Some(LIMIT);
+            let mut got = Vec::new();
+            let heap = allocation_counter::measure(|| {
+                let mut c = run(text, &mut tx, &session, &Params::new()).unwrap();
+                while let Some(b) = c.next_batch(&mut tx).unwrap() {
+                    assert!(!b.is_empty(), "{text}: an empty batch");
+                    got.extend(b.rows().map(|r| r[0].clone()));
+                }
+            });
+            let expected: Vec<Value> = (0..ROWS).step_by(step).map(Value::Int).collect();
+            assert!(got == expected, "{text}: {} rows", got.len());
+            println!("{text}: peak heap {} B", heap.bytes_max);
+            assert!(
+                asserting || heap.bytes_max <= LIMIT + (8 << 20),
+                "{text}: peak heap {} B",
+                heap.bytes_max
+            );
+        }
+    }
+}
+
 /// rmp #382: the operand of `NULLIF` and of a simple `CASE` is bound once.
 /// It was copied at each level: 35 levels made 2^35 expressions.
 #[test]

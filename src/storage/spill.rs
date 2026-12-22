@@ -1708,8 +1708,8 @@ pub(crate) trait Budget {
     }
 
     /// Called with the bytes of a record by a loop over records of any size
-    /// (a merge pass): a status check by bytes, where [`Budget::tick`]
-    /// checks by records.
+    /// (a merge pass, the comparisons of a sort's long keys): a status check
+    /// by bytes, where [`Budget::tick`] checks by records.
     ///
     /// # Errors
     ///
