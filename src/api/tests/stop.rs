@@ -20,6 +20,7 @@ use crate::{
     Limits, ResultStream, Transaction, TransactionOptions,
 };
 
+mod background;
 mod ends;
 
 const UPDATE: &str = "MATCH (n:A) WHERE n.id = 1 SET n.v = n.v + 1";
@@ -569,6 +570,57 @@ fn drops_never_wait_for_a_running_statement() {
     });
 }
 
+/// The memory of a statement that waits for a lock is released within 1 s
+/// after its future was dropped: `execute`, which runs a statement without
+/// columns, and `next`, which pulls the others.
+#[test]
+fn a_dropped_execute_or_next_releases_its_memory() {
+    both(|| async {
+        let f = Fixture::new().await;
+        let (_hs, holder) = f.holder().await;
+        let e = f.db.engine_handle();
+        let before = ends::reserved(&e);
+        let returning = format!("{UPDATE} RETURN n.v AS v");
+        for next in [false, true] {
+            for explicit in [false, true] {
+                let what = format!("next {next}, explicit {explicit}");
+                let s = f.session().await;
+                if explicit {
+                    let gql = "MATCH (n:A) WHERE n.id = 2 SET n.v = 5";
+                    rows(&s, &format!("START TRANSACTION {gql}")).await;
+                }
+                if next {
+                    let mut st = s.execute(&returning, Parameters::new()).await.unwrap();
+                    let mut pull = Box::pin(st.next());
+                    assert!(!poll_once(pull.as_mut()), "{what}");
+                    f.waiting(1).await;
+                    assert!(ends::reserved(&e) > before, "{what}: it holds no memory");
+                    drop(pull);
+                    drop(st);
+                } else {
+                    let mut run = Box::pin(s.execute(UPDATE, Parameters::new()));
+                    let t0 = Instant::now();
+                    while e.core().mvcc.locks.waiting() == 0 {
+                        assert!(t0.elapsed() < WAIT_BOUND, "{what}: it does not wait");
+                        assert!(!poll_once(run.as_mut()), "{what}: it ended by itself");
+                        tokio::time::sleep(ms(1)).await;
+                    }
+                    assert!(ends::reserved(&e) > before, "{what}: it holds no memory");
+                    drop(run);
+                }
+                let released =
+                    ends::until("the memory is released", || ends::reserved(&e) == before);
+                within(ms(1000), &what, released).await;
+                assert_eq!(e.core().mvcc.locks.waiting(), 0, "{what}");
+            }
+        }
+        holder.rollback().await.unwrap();
+        drop(e);
+        f.db.close().await.unwrap();
+        assert_eq!(f.after_reopen("MATCH (n:A) RETURN sum(n.v) AS v").await, 0);
+    });
+}
+
 /// After a dropped `next()` the stream reports the cancel, and the
 /// session's transaction refuses requests until it is rolled back.
 #[test]
@@ -593,8 +645,8 @@ fn a_stream_whose_pull_was_dropped_returns_the_cancel() {
 // rmp #410.
 
 /// With 1, 2 and 4 blocking threads in the application's runtime, and up to
-/// 1 000 sessions waiting for the holder's lock, the holder's rollback,
-/// commit and `close` complete.
+/// 1 000 sessions waiting for the holder's lock, each of the holder's
+/// rollback, its commit and `close` completes.
 #[test]
 fn waiting_sessions_leave_a_thread_for_the_holder() {
     for (blocking, sessions) in [(1, 50), (2, 50), (4, 1000)] {
@@ -610,7 +662,7 @@ fn waiting_sessions_leave_a_thread_for_the_holder() {
             let cap = CAP.max(sessions as u64 * (256 << 10));
             let f = Fixture::with_cap(cap).await;
             for end in ["rollback", "commit", "close"] {
-                let n = if end == "close" { sessions } else { 50 };
+                let n = sessions;
                 let (_hs, holder) = f.holder().await;
                 let mut waiters = Vec::new();
                 for _ in 0..n {
@@ -898,6 +950,55 @@ fn close_after_five_seconds_stops_and_awaits_an_operation() {
             for r in runs {
                 r.await.unwrap();
             }
+        });
+}
+
+/// An import whose input keeps it at work far longer: `close` stops it at
+/// the end of its five seconds, not before, and nothing of it is stored.
+#[test]
+fn close_after_five_seconds_stops_an_import_at_work() {
+    async fn import_at_work(mode: ImportMode) {
+        let storage = ends::TestStorage::default();
+        let reads = storage.reads.clone();
+        let f = Fixture::on(CAP, Arc::new(storage), None).await;
+        let input = f._dir.path().join("in");
+        // Read in 64 KiB steps of 300 ms: over 12 s.
+        nodes_csv(&input, 250_000);
+        let size = std::fs::metadata(input.join("n.csv")).unwrap().len();
+        assert!(size / (64 << 10) > 40, "the input is too small: {size}");
+        let s = f.session().await;
+        rows(&s, "CREATE GRAPH /public/g ANY").await;
+        let run = tokio::spawn(async move {
+            let r = s.import(import_of(&input, "/public/g", mode, "rep")).await;
+            r.map(drop)
+        });
+        ends::until("the import reads", || reads.load(Ordering::SeqCst) > 0).await;
+        let t0 = Instant::now();
+        let db = f.db.clone();
+        let close = tokio::spawn(async move { db.close_with_timeout(ms(5000)).await });
+        tokio::time::sleep(ms(4000)).await;
+        assert!(!run.is_finished(), "{mode:?}: stopped before the timeout");
+        let read = reads.load(Ordering::SeqCst);
+        let r = run.await.unwrap();
+        let took = t0.elapsed();
+        assert_eq!(r.unwrap_err().code(), "25N14", "{mode:?}");
+        assert!(took >= ms(5000), "{mode:?}: stopped after {took:?}");
+        assert!(took <= ms(6000), "{mode:?}: stopped after {took:?}");
+        assert!(reads.load(Ordering::SeqCst) > read, "{mode:?}: it was idle");
+        within(ms(1000), "close", close).await.unwrap().unwrap();
+        let gql = "USE /public/g MATCH (n) RETURN count(*) AS c";
+        assert_eq!(f.after_reopen(gql).await, 0, "{mode:?}");
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let fast = tokio::spawn(import_at_work(ImportMode::FastLoad));
+            let transactional = tokio::spawn(import_at_work(ImportMode::Transactional));
+            fast.await.unwrap();
+            transactional.await.unwrap();
         });
 }
 

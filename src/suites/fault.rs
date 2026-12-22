@@ -159,7 +159,7 @@ fn assert_intact(e: &Engine, what: &str) {
     // TS-17: after any open, the statistics are exact.
     let stats = e.core().catalog.stats().exact();
     assert!(
-        stats == crate::storage::graph::recount(e.core()).unwrap(),
+        stats == crate::storage::graph::recount(e.core(), &e.store()).unwrap(),
         "{what}: the statistics differ from a recount"
     );
 }

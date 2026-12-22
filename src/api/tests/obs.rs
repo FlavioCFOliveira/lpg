@@ -411,7 +411,7 @@ fn only_user_transactions_count_as_committed() {
 
 /// Everything the background threads recorded: the process's global
 /// subscriber, since a scoped one is not seen by the engine's threads.
-fn background() -> &'static Recorder {
+pub(super) fn background() -> &'static Recorder {
     static GLOBAL: std::sync::OnceLock<Recorder> = std::sync::OnceLock::new();
     GLOBAL.get_or_init(|| {
         let r = Recorder::default();
@@ -423,7 +423,7 @@ fn background() -> &'static Recorder {
 impl Recorder {
     /// Whether an event of the target `lpg::background` holds all of
     /// `needles`.
-    fn has_background(&self, needles: &[&str]) -> bool {
+    pub(super) fn has_background(&self, needles: &[&str]) -> bool {
         self.lines().iter().any(|l| {
             l.starts_with("event lpg::background") && needles.iter().all(|n| l.contains(n))
         })

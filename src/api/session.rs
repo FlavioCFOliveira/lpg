@@ -3,10 +3,13 @@
 //! FR-OBS-003 to FR-OBS-006).
 
 use std::collections::BTreeSet;
+use std::pin::pin;
 use std::time::Duration;
 
+use tokio::sync::Notify;
+
 use super::Parameters;
-use super::database::{DbInner, TxShared, ended};
+use super::database::{DbInner, Kept, TxShared, Txs, WeakHost, ended};
 use super::stream::{End, ResultStream};
 use super::threads::{self, Lane, blocking, blocking_on};
 use crate::auth::{self, Action, Object, Request};
@@ -22,7 +25,7 @@ use crate::query::exec::{self, Cursor};
 use crate::query::plan::Description;
 use crate::query::span::Spanned;
 use crate::storage::engine::Engine;
-use crate::sync::atomic::{AtomicBool, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crate::sync::{Arc, Mutex, PoisonError};
 use crate::tx::Isolation;
 use crate::tx::status::{Reason, Status};
@@ -153,8 +156,10 @@ pub(crate) struct SessionInner {
     pub(crate) principal: String,
     home_schema: u64,
     home_graph: u64,
+    /// Held for a few instructions and never while the application's code
+    /// runs, so a `Drop` may take it (rmp #409).
     state: Mutex<SessionState>,
-    busy: AtomicBool,
+    gate: Arc<Gate>,
     closed: AtomicBool,
     limits: Mutex<Limits>,
     procs: Procs,
@@ -170,8 +175,35 @@ impl Drop for SessionInner {
             .active
             .take();
         if let Some(t) = t {
-            self.db.abandon(&t);
+            self.db.txs.abandon(&t);
         }
+    }
+}
+
+/// No request of the session runs.
+const FREE: u32 = 0;
+/// One runs: another fails with 25N03 (FR-SES-004).
+const BUSY: u32 = 1;
+/// A thread of the crate clears up after a stream that was dropped: the next
+/// request waits for it, since its caller has not made two at once.
+const CLEARING: u32 = 2;
+
+/// Whether the session takes a request: [`FREE`], [`BUSY`] or [`CLEARING`].
+#[derive(Default)]
+struct Gate {
+    state: AtomicU32,
+    /// Notified when a clean-up ends.
+    cleared: Notify,
+}
+
+/// A clean-up of a session's last request ([`CLEARING`]). Dropped, it lets
+/// the next one start.
+pub(crate) struct Clearing(Arc<Gate>);
+
+impl Drop for Clearing {
+    fn drop(&mut self) {
+        self.0.state.store(FREE, Ordering::Release);
+        self.0.cleared.notify_waiters();
     }
 }
 
@@ -201,14 +233,35 @@ pub(crate) struct Held {
 impl Drop for Held {
     fn drop(&mut self) {
         self.session.state().running = None;
-        self.session.busy.store(false, Ordering::Release);
+        // Unless a clean-up has taken it over.
+        let _ = self.session.gate.state.compare_exchange(
+            BUSY,
+            FREE,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+impl Busy {
+    /// Leaves the session to a clean-up. `None` while another clone keeps it
+    /// busy: a query-result export goes on after its stream.
+    fn clearing(self) -> Option<Clearing> {
+        if Arc::strong_count(&self.0) > 1 {
+            return None;
+        }
+        let gate = self.session.gate.clone();
+        // From here `Session::cancel` finds no request.
+        self.session.state().running = None;
+        gate.state.store(CLEARING, Ordering::Release);
+        Some(Clearing(gate))
     }
 }
 
 /// Cancels the request of `status` when dropped before it is disarmed: the
 /// caller has dropped the future that awaits the request (rmp #390).
 pub(crate) struct StopOnDrop<'a> {
-    db: &'a DbInner,
+    txs: &'a Arc<Txs>,
     status: &'a Arc<Status>,
     armed: bool,
 }
@@ -216,7 +269,7 @@ pub(crate) struct StopOnDrop<'a> {
 impl Drop for StopOnDrop<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.db.cancel_abandoned(self.status);
+            self.txs.cancel_abandoned(self.status);
         }
     }
 }
@@ -229,7 +282,7 @@ pub(crate) async fn stoppable<T>(
     work: impl Future<Output = T>,
 ) -> T {
     let mut guard = StopOnDrop {
-        db,
+        txs: &db.txs,
         status,
         armed: true,
     };
@@ -238,40 +291,61 @@ pub(crate) async fn stoppable<T>(
     r
 }
 
-/// The transaction of a request that the request itself must end: dropped,
-/// it ends the transaction if the request did not (rmp #407). It does
-/// nothing for a request of the session's transaction that keeps it.
+/// What a request holds between the threads that work for it: its
+/// transaction, which it must itself end or leave to the session, its cursor
+/// and the session's busy flag. Dropped, it ends what is left (rmp #407),
+/// without waiting for it (rmp #409). Nothing is left once the request has
+/// ended.
 pub(crate) struct Owned {
-    session: Arc<SessionInner>,
+    pub(crate) session: Arc<SessionInner>,
     pub(crate) tx: Arc<TxShared>,
+    /// [`End::Keep`] once the transaction has ended, too.
     pub(crate) end: End,
+    pub(crate) cursor: Option<Kept>,
+    pub(crate) busy: Option<Busy>,
+}
+
+impl Owned {
+    /// Drops the cursor and ends the transaction, if the request must, then
+    /// frees the session ([`Txs::clear_up`]).
+    pub(crate) fn let_go(&mut self) {
+        let end = std::mem::replace(&mut self.end, End::Keep);
+        let cursor = self.cursor.take().and_then(Kept::into_inner);
+        let busy = self.busy.take();
+        let txs = &self.session.db.txs;
+        let tx = match end {
+            End::Keep => None,
+            End::Auto => txs.take_to_end(&self.tx),
+            End::Commit | End::Rollback => {
+                self.session.clear(&self.tx);
+                txs.take_to_end(&self.tx)
+            }
+        };
+        if tx.is_none() && cursor.is_none() {
+            return;
+        }
+        let tx = tx.map(|tx| (tx, self.tx.clone()));
+        txs.clear_up(tx, cursor, busy.and_then(Busy::clearing));
+    }
 }
 
 impl Drop for Owned {
     fn drop(&mut self) {
-        if self.end != End::Keep {
-            self.session.db.abandon(&self.tx);
-            self.session.clear(&self.tx);
-        }
+        self.let_go();
     }
 }
 
 impl SessionInner {
     /// Takes the busy flag for a request in the active transaction, or in
-    /// one of its own.
+    /// one of its own, once the clean-up after a dropped stream has ended.
     ///
     /// # Errors
     ///
     /// 08N09 after the database's `close`, and while it waits unless the
     /// session has an active transaction; 08000 on a closed session; 25N03
     /// while another request of the session runs.
-    pub(crate) fn acquire(self: &Arc<Self>) -> Result<Busy, Error> {
-        if self.active().is_some() {
-            self.db.check_not_closed()?;
-        } else {
-            self.db.check_open()?;
-        }
-        self.take_busy(false)
+    pub(crate) async fn acquire(self: &Arc<Self>) -> Result<Busy, Error> {
+        self.take_busy(false).await
     }
 
     /// Takes the busy flag for an operation, which runs transactions of its
@@ -280,24 +354,37 @@ impl SessionInner {
     /// # Errors
     ///
     /// As [`SessionInner::acquire`]; 08N09 while `close` waits.
-    pub(crate) fn acquire_operation(self: &Arc<Self>) -> Result<Busy, Error> {
-        self.db.check_open()?;
-        self.take_busy(true)
+    pub(crate) async fn acquire_operation(self: &Arc<Self>) -> Result<Busy, Error> {
+        self.take_busy(true).await
     }
 
-    fn take_busy(self: &Arc<Self>, operation: bool) -> Result<Busy, Error> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(session_closed());
-        }
-        if self
-            .busy
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(Error::new(
-                codes::C25N03,
-                "concurrent access violation: another request of the session is running",
-            ));
+    async fn take_busy(self: &Arc<Self>, operation: bool) -> Result<Busy, Error> {
+        loop {
+            // Made before the gate is looked at: it completes for every
+            // clean-up that ends from here on (`Notify::notify_waiters`).
+            let cleared = pin!(self.gate.cleared.notified());
+            if !operation && self.active().is_some() {
+                self.db.check_not_closed()?;
+            } else {
+                self.db.check_open()?;
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return Err(session_closed());
+            }
+            match self
+                .gate
+                .state
+                .compare_exchange(FREE, BUSY, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(CLEARING) => cleared.await,
+                Err(_) => {
+                    return Err(Error::new(
+                        codes::C25N03,
+                        "concurrent access violation: another request of the session is running",
+                    ));
+                }
+            }
         }
         let status = {
             let mut st = self.state();
@@ -348,7 +435,7 @@ impl SessionInner {
         self.closed.store(true, Ordering::Release);
         let t = self.state().active.take();
         if let Some(t) = t {
-            self.db.abandon(&t);
+            self.db.txs.abandon(&t);
         }
     }
 
@@ -415,7 +502,7 @@ impl SessionInner {
     ) -> Result<T, Error> {
         if let Some(t) = self.active() {
             t.status.check()?;
-            let mut tx = self.db.checkout(&t)?;
+            let mut tx = self.db.txs.checkout(&t)?;
             return f(&mut tx).inspect_err(|_| tx.fail_active());
         }
         let t = self.db.begin_tx(
@@ -425,14 +512,14 @@ impl SessionInner {
             Given(Parameters::new()),
             status,
         )?;
-        let r = self.db.checkout(&t).and_then(|mut tx| f(&mut tx));
+        let r = self.db.txs.checkout(&t).and_then(|mut tx| f(&mut tx));
         match r {
             Ok(v) => {
-                self.db.commit_tx(&t)?;
+                self.db.txs.commit_tx(&t)?;
                 Ok(v)
             }
             Err(e) => {
-                self.db.abandon(&t);
+                self.db.txs.abandon(&t);
                 Err(e)
             }
         }
@@ -459,9 +546,8 @@ fn session_closed() -> Error {
 }
 
 /// A statement opened in its transaction, authorised and not yet pulled.
-/// The cursor is dropped first, which releases the statement's memory.
 pub(crate) struct Opened {
-    pub(crate) cursor: Cursor,
+    /// With its cursor.
     pub(crate) owned: Owned,
     pub(crate) close: bool,
 }
@@ -501,7 +587,7 @@ pub(crate) fn open_request(
                 Err(e) => {
                     // A failed statement aborts its transaction (TS-20).
                     if let Some(t) = s.active()
-                        && let Ok(mut tx) = s.db.checkout(&t)
+                        && let Ok(mut tx) = s.db.txs.checkout(&t)
                     {
                         tx.fail_active();
                     }
@@ -516,26 +602,29 @@ pub(crate) fn open_request(
             }
         }
     };
-    let mut st = s.state();
+    // The busy flag keeps the session's other requests out, so what is read
+    // here holds without the state's lock, which the application's code,
+    // called when a transaction begins, must not run under.
+    let active = s.active();
     if let Some(v) = via
-        && !st.active.as_ref().is_some_and(|a| Arc::ptr_eq(a, v))
+        && !active.as_ref().is_some_and(|a| Arc::ptr_eq(a, v))
     {
         return Err(ended());
     }
-    if start && st.active.is_some() {
+    if start && active.is_some() {
         return Err(Error::new(
             codes::C25G01,
             "invalid transaction state: active GQL-transaction",
         ));
     }
-    if end.is_some() && st.active.is_none() && !start {
+    if end.is_some() && active.is_none() && !start {
         return Err(Error::new(
             codes::C2D000,
             "invalid transaction termination: no transaction is active",
         ));
     }
-    let (t, end) = match &st.active {
-        Some(a) => (a.clone(), end_of(end)),
+    let (t, end) = match active {
+        Some(a) => (a, end_of(end)),
         None => {
             let t = s.db.begin_tx(
                 &s.principal,
@@ -545,21 +634,22 @@ pub(crate) fn open_request(
                 status,
             )?;
             if start {
-                st.active = Some(t.clone());
+                s.state().active = Some(t.clone());
                 (t, end_of(end))
             } else {
                 (t, End::Auto)
             }
         }
     };
-    let ctx = s.ctx(&st);
-    drop(st);
     // From here a failure or a panic ends the request's transaction.
-    let owned = Owned {
+    let mut owned = Owned {
         session: s.clone(),
         tx: t,
         end,
+        cursor: None,
+        busy: None,
     };
+    let ctx = s.ctx(&s.state());
     let cursor = open_in(
         s,
         &owned.tx,
@@ -570,11 +660,8 @@ pub(crate) fn open_request(
         end == End::Auto,
     )?;
     let close = cursor.control().close;
-    Ok(Opened {
-        cursor,
-        owned,
-        close,
-    })
+    owned.cursor = Some(Kept::new(cursor, &s.db.txs));
+    Ok(Opened { owned, close })
 }
 
 fn open_in(
@@ -586,7 +673,7 @@ fn open_in(
     ctx: &SessionCtx,
     auto_commit: bool,
 ) -> Result<Cursor, Error> {
-    let mut guard = s.db.checkout(t)?;
+    let mut guard = s.db.txs.checkout(t)?;
     let tx = &mut *guard;
     // The request's own transaction, committed when its statement ends
     // (FR-GQL-005): a read statement in it drops its read set (rmp #243).
@@ -630,6 +717,12 @@ fn open_in(
 /// arrives while another runs fails with 25N03 (FR-SES-004). Dropping the
 /// last clone, or `SESSION CLOSE`, rolls back the active transaction
 /// (FR-GQL-005).
+///
+/// The drop does not wait for a large rollback, which a thread of the crate
+/// does. A session keeps its database open, though: the drop of the last one,
+/// after that of the last [`Database`](super::Database) and without
+/// [`Database::close`](super::Database::close), waits for the rollback and
+/// for the database's threads, as described there. Await `close` first.
 #[derive(Clone)]
 pub struct Session {
     pub(crate) inner: Arc<SessionInner>,
@@ -652,7 +745,7 @@ impl Session {
     ) -> Session {
         let procs = Procs {
             registry: db.registry.clone(),
-            host: Some(db.clone() as Arc<dyn crate::proc::Host>),
+            host: Some(Arc::new(WeakHost(Arc::downgrade(&db)))),
         };
         Session {
             inner: Arc::new(SessionInner {
@@ -666,7 +759,7 @@ impl Session {
                     active: None,
                     running: None,
                 }),
-                busy: AtomicBool::new(false),
+                gate: Arc::default(),
                 closed: AtomicBool::new(false),
                 limits: Mutex::new(Limits::default()),
                 procs,
@@ -924,13 +1017,13 @@ impl Session {
     }
 
     async fn explain_given(&self, gql: &str, parameters: Given) -> Result<Description, Error> {
-        let busy = self.inner.acquire()?;
+        let busy = self.inner.acquire().await?;
         let text = gql.to_string();
         self.request(busy, move |s, status| {
             let ctx = s.ctx(&s.state());
             match s.active() {
                 Some(t) => {
-                    let mut tx = s.db.checkout(&t)?;
+                    let mut tx = s.db.txs.checkout(&t)?;
                     exec::explain(&text, &mut tx, &ctx, &parameters)
                 }
                 None => s.lookup(status, |e| {
@@ -951,8 +1044,9 @@ impl Session {
     /// session of the same principal, or one the authoriser allows, ends it
     /// with [`Session::terminate_transaction`].
     ///
-    /// The future completes at its first poll; dropped before, it does
-    /// nothing.
+    /// The future completes at its first poll, unless the clean-up after a
+    /// stream of the session that was dropped still runs, which it waits for.
+    /// Dropped before it completes, it does nothing.
     ///
     /// # Errors
     ///
@@ -969,10 +1063,10 @@ impl Session {
             metadata,
         } = options;
         let metadata = Given(metadata);
-        async move { self.begin_given(isolation, limits, metadata) }
+        async move { self.begin_given(isolation, limits, metadata).await }
     }
 
-    fn begin_given(
+    async fn begin_given(
         &self,
         isolation: Isolation,
         limits: Option<Limits>,
@@ -982,9 +1076,8 @@ impl Session {
             measure(v, MAX_BYTES)
                 .map_err(|r| exec::refused(&format!("the transaction metadata {name}"), r))?;
         }
-        let busy = self.inner.acquire()?;
-        let mut st = self.inner.state();
-        if st.active.is_some() {
+        let busy = self.inner.acquire().await?;
+        if self.inner.active().is_some() {
             return Err(Error::new(
                 codes::C25G01,
                 "invalid transaction state: active GQL-transaction",
@@ -998,9 +1091,7 @@ impl Session {
             metadata,
             &busy.status,
         )?;
-        st.active = Some(t.clone());
-        // Dropping `busy` takes the state's lock.
-        drop(st);
+        self.inner.state().active = Some(t.clone());
         Ok(Transaction {
             session: self.clone(),
             shared: t,
@@ -1022,7 +1113,7 @@ impl Session {
                 .clone()
                 .or_else(|| st.active.as_ref().map(|t| t.status.clone()))
         };
-        status.is_some_and(|s| self.inner.db.stop(&s, Reason::Cancelled))
+        status.is_some_and(|s| self.inner.db.txs.stop(&s, Reason::Cancelled))
     }
 
     /// The active transactions the session's principal may see: its own,
@@ -1071,6 +1162,7 @@ impl Session {
         let Some(t) = self
             .inner
             .db
+            .txs
             .transactions()
             .into_iter()
             .find(|t| t.id == id)
@@ -1088,7 +1180,7 @@ impl Session {
             );
             auth::ask_all(&*self.inner.db.auth, &self.inner.principal, &[req]).await?;
         }
-        Ok(self.inner.db.stop(&t.status, Reason::Terminated))
+        Ok(self.inner.db.txs.stop(&t.status, Reason::Terminated))
     }
 
     /// Creates an index of `kind` on the graph at path `graph`, for
@@ -1127,7 +1219,7 @@ impl Session {
                 "invalid argument: the number of properties does not fit the index kind",
             ));
         }
-        let busy = self.inner.acquire_operation()?;
+        let busy = self.inner.acquire_operation().await?;
         let (graph, label, props) = (graph.to_string(), label.to_string(), owned(properties));
         self.request(busy, move |s, status| {
             s.operation("create_index", status, |e| {
@@ -1169,7 +1261,7 @@ impl Session {
         label: &str,
         properties: &[&str],
     ) -> Result<u64, Error> {
-        let busy = self.inner.acquire_operation()?;
+        let busy = self.inner.acquire_operation().await?;
         let (graph, label, props) = (graph.to_string(), label.to_string(), owned(properties));
         self.request(busy, move |s, status| {
             s.operation("create_constraint", status, |e| {
@@ -1234,7 +1326,7 @@ impl Session {
     }
 
     async fn drop_schema(&self, graph: &str, id: u64, index: bool) -> Result<(), Error> {
-        let busy = self.inner.acquire()?;
+        let busy = self.inner.acquire().await?;
         let graph = graph.to_string();
         let action = if index {
             Action::DropIndex
@@ -1282,7 +1374,7 @@ impl Session {
     /// 42N11 if the name is taken; 22N51 if the parent is missing; 22N11
     /// for a parent of another kind or an invalid name; 42NFF.
     pub async fn create_directory(&self, path: &str) -> Result<u64, Error> {
-        let busy = self.inner.acquire()?;
+        let busy = self.inner.acquire().await?;
         self.create_directory_busy(busy, path).await
     }
 
@@ -1333,6 +1425,37 @@ impl Session {
     }
 }
 
+/// The end of a query-result export: dropped, it does what the session needs
+/// however the export ended, by an error, a panic or for want of a thread.
+/// Made before the export's thread is asked for.
+struct ExportEnd {
+    busy: Busy,
+    /// The request's transaction.
+    t: Arc<TxShared>,
+    /// Whether it is the session's active one.
+    within: bool,
+    succeeded: bool,
+}
+
+impl Drop for ExportEnd {
+    fn drop(&mut self) {
+        let (txs, status) = (&self.busy.session.db.txs, &self.busy.status);
+        if !self.succeeded
+            && let Ok(mut tx) = txs.checkout(&self.t)
+        {
+            // As a failed statement does (TS-23): the active transaction
+            // must not keep the request's writes.
+            tx.fail_active();
+        }
+        // The transaction goes on after the renames: a stop that came during
+        // them takes effect on it.
+        status.resume();
+        if self.within && status.reason().is_some() {
+            txs.give_back(status);
+        }
+    }
+}
+
 /// The rows of a query-result export, pulled from its stream on a blocking
 /// thread ([`Session::export`]).
 struct StreamRows<'e> {
@@ -1362,7 +1485,7 @@ impl crate::ops::bulk::export::Rows for StreamRows<'_> {
         // Between two pulls no batch holds the slot; the transaction is
         // still open, since the stream ends it only after its last batch.
         let (db, t) = self.stream.shared();
-        let mut tx = db.checkout(t)?;
+        let mut tx = db.txs.checkout(t)?;
         let s = &self.session;
         let status = t.status.clone();
         let auth = |r: &[Request]| s.db.authorise_blocking(&s.principal, r, Some(&status));
@@ -1393,11 +1516,11 @@ impl Session {
     /// reason once its request has started, aborts the session's active
     /// transaction, as a failed statement does.
     ///
-    /// A query-result export goes on after its request
-    /// has ended and its transaction, if it was the request's own, has
-    /// committed, until its files are renamed: `close` waits for it, the
-    /// time limit, counted from the start of the request, and
-    /// [`Session::cancel`] stop it, and the session is busy.
+    /// A query-result export goes on after its request has ended and its
+    /// transaction, if it was the request's own, has committed, until its
+    /// files are renamed: `close` waits for it, the time limit, counted from
+    /// the start of the request, and [`Session::cancel`] stop it, and the
+    /// session is busy.
     ///
     /// An export can be stopped until it renames its files: a stop that
     /// comes later returns `false`, and the export succeeds.
@@ -1444,51 +1567,45 @@ impl Session {
         match scope {
             ExportScope::Query { gql, .. } => {
                 // Held until the files are renamed, past the stream's end.
-                let busy = self.inner.acquire()?;
+                let busy = self.inner.acquire().await?;
                 let within = self.inner.active().is_some();
                 let status = busy.status.clone();
                 let stream =
                     ResultStream::start_in(busy.clone(), &gql, parameters, false, None).await?;
+                let end = ExportEnd {
+                    t: stream.shared().1.clone(),
+                    busy,
+                    within,
+                    succeeded: false,
+                };
                 // The stream pulls on other request threads, which have no
                 // bound ([`super::threads`]).
                 let work = blocking(move || {
-                    let (db, status) = (&busy.session.db, &busy.status);
+                    // Whole, so that it is dropped last.
+                    let mut end = end;
+                    let (db, status) = (end.busy.session.db.clone(), end.busy.status.clone());
                     // The request's own transaction ends with its last row,
                     // and its time limit with it.
-                    let t = stream.shared().1;
-                    let time = if within { None } else { t.limits.time };
-                    let left = time.map(|l| l.saturating_sub(t.started.elapsed()));
-                    // Dropped after `rows` and `engine`.
-                    let _awaited = db.begin_unlisted(left, true, status)?;
-                    let engine = db.engine_handle()?.with_status(status.clone());
+                    let time = if within { None } else { end.t.limits.time };
+                    let left = time.map(|l| l.saturating_sub(end.t.started.elapsed()));
+                    // Dropped after `rows` and `engine`, and before `end`.
+                    let _awaited = db.begin_unlisted(left, true, &status)?;
+                    let engine = db.engine_handle()?.with_status(status);
                     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
                     let mut rows = StreamRows {
                         stream,
                         engine: &engine,
-                        session: busy.session.clone(),
+                        session: end.busy.session.clone(),
                         asked: BTreeSet::new(),
                     };
                     let r = export::query(&engine, &mut rows, format, &location, &refs);
-                    if r.is_err() {
-                        // As a failed statement does (TS-23): the active
-                        // transaction must not keep the request's writes.
-                        let (db, t) = rows.stream.shared();
-                        if let Ok(mut tx) = db.checkout(t) {
-                            tx.fail_active();
-                        }
-                    }
-                    // The transaction goes on after the renames: a stop that
-                    // came during them takes effect on it.
-                    status.resume();
-                    if within && status.reason().is_some() {
-                        db.give_back(status);
-                    }
+                    end.succeeded = r.is_ok();
                     r
                 });
                 stoppable(&self.inner.db, &status, work).await?
             }
             scope => {
-                let busy = self.inner.acquire_operation()?;
+                let busy = self.inner.acquire_operation().await?;
                 self.request(busy, move |s, status| {
                     s.operation("export", status, |e| {
                         let stored = match &scope {
@@ -1519,10 +1636,10 @@ impl Session {
     /// stops at the first and adds nothing. Asks `CREATE`, `SET LABEL` and
     /// `SET PROPERTY` on the target graph, and for a database dump the
     /// create actions of the objects it creates, the drop actions of the
-    /// default objects it drops and `DROP INDEX` on a default graph it keeps. The time limit and the
-    /// transaction memory limit are the session's. While it runs it is in
-    /// the transaction list, and [`Session::cancel`] and
-    /// [`Session::terminate_transaction`] stop it.
+    /// default objects it drops and `DROP INDEX` on a default graph it keeps.
+    /// The time limit and the transaction memory limit are the session's.
+    /// While it runs it is in the transaction list, and [`Session::cancel`]
+    /// and [`Session::terminate_transaction`] stop it.
     ///
     /// Stopped, it fails with 25N14 and adds nothing, unless its commit has
     /// begun. A database-scope import commits the catalog, then each graph:
@@ -1541,7 +1658,7 @@ impl Session {
         &self,
         request: crate::ops::bulk::ImportRequest,
     ) -> Result<crate::ops::bulk::ImportSummary, Error> {
-        let busy = self.inner.acquire_operation()?;
+        let busy = self.inner.acquire_operation().await?;
         let memory = self.limits().memory;
         self.request(busy, move |s, status| {
             s.operation("import", status, |e| {
@@ -1663,7 +1780,7 @@ impl Transaction {
     /// 25N05 after a failed statement; the commit's errors (25N11 for a
     /// serialization failure).
     pub async fn commit(self) -> Result<(), Error> {
-        let busy = self.session.inner.acquire()?;
+        let busy = self.session.inner.acquire().await?;
         self.check_active()?;
         let (s, t) = (self.session.inner.clone(), self.shared.clone());
         blocking_on(Lane::End, move || {
@@ -1673,8 +1790,10 @@ impl Transaction {
                 session: s,
                 tx: t,
                 end: End::Commit,
+                cursor: None,
+                busy: None,
             };
-            owned.session.db.commit_tx(&owned.tx)
+            owned.session.db.txs.commit_tx(&owned.tx)
         })
         .await?
     }
@@ -1690,12 +1809,12 @@ impl Transaction {
     ///
     /// 2D000 if this is no longer the session's active transaction.
     pub async fn rollback(self) -> Result<(), Error> {
-        let busy = self.session.inner.acquire()?;
+        let busy = self.session.inner.acquire().await?;
         self.check_active()?;
         let (s, t) = (self.session.inner.clone(), self.shared.clone());
         blocking_on(Lane::End, move || {
             let _busy = busy;
-            s.db.abandon(&t);
+            s.db.txs.abandon(&t);
             s.clear(&t);
         })
         .await
@@ -1708,6 +1827,7 @@ impl Transaction {
         self.session
             .inner
             .db
+            .txs
             .stop(&self.shared.status, Reason::Cancelled)
     }
 
@@ -1723,7 +1843,7 @@ impl Transaction {
     /// As [`Session::create_directory`]; 2D000 if this is no longer the
     /// session's active transaction.
     pub async fn create_directory(&self, path: &str) -> Result<u64, Error> {
-        let busy = self.session.inner.acquire()?;
+        let busy = self.session.inner.acquire().await?;
         self.check_active()?;
         self.session.create_directory_busy(busy, path).await
     }

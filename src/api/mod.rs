@@ -52,6 +52,12 @@
 //! [`Database`]), go on to their end once polled. The session of an
 //! abandoned call stays busy (25N03) until its work has stopped.
 //!
+//! **Drops** (rmp #409). Dropping a handle takes only locks that are held for
+//! a few instructions, none of them while the application's code runs, and
+//! leaves what may take long to a thread of the crate ([`threads`]). The
+//! exception is the last handle of a database that was not closed
+//! ([`Database`]).
+//!
 //! [TS-02]: ../../docs/technical-spec/architecture.md
 
 mod database;
@@ -67,10 +73,10 @@ pub use session::{
     TransactionOptions, TypeSpec,
 };
 pub use stream::{Counters, ResultStream, StatementType, Summary};
-#[cfg(test)]
-pub(crate) use threads::MOST_THREADS;
 #[cfg(any(test, feature = "bench"))]
 pub(crate) use threads::blocking;
+#[cfg(test)]
+pub(crate) use threads::{PANIC_TIME_LIMIT, most_threads};
 
 use std::collections::BTreeMap;
 

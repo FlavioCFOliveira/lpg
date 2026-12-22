@@ -62,7 +62,7 @@ fn endpoint_label_change(ablate: bool) -> (bool, u64) {
         "the hook ran"
     );
     let stats = e.core().catalog.stats().exact();
-    let exact = recount(e.core()).unwrap();
+    let exact = recount(e.core(), &e.store()).unwrap();
     // The edge counted with the endpoint label L2 that the other commit
     // added between the phases.
     let with_l2 = StatKey::Edges {
@@ -133,7 +133,10 @@ fn a_catalog_change_between_the_phases_derives_again() {
     let g = graph(&mut tx);
     assert_eq!(tx.index_scan(&g, id, b"", None).unwrap(), vec![n]);
     tx.commit().unwrap();
-    assert_eq!(e.core().catalog.stats().exact(), recount(e.core()).unwrap());
+    assert_eq!(
+        e.core().catalog.stats().exact(),
+        recount(e.core(), &e.store()).unwrap()
+    );
 }
 
 lpg_test! {
@@ -210,7 +213,7 @@ lpg_test! {
         assert!(p.is_empty(), "seed {seed}: {p:?}");
         assert_eq!(
             e.core().catalog.stats().exact(),
-            recount(e.core()).unwrap(),
+            recount(e.core(), &e.store()).unwrap(),
             "seed {seed}: the statistics differ from a recount"
         );
         println!(
@@ -274,7 +277,10 @@ fn a_commit_whose_inputs_were_read_before_the_latch_misses_nothing_under_it() {
         0,
         "pool misses under the latch ({misses} in the whole commit)"
     );
-    assert_eq!(e.core().catalog.stats().exact(), recount(e.core()).unwrap());
+    assert_eq!(
+        e.core().catalog.stats().exact(),
+        recount(e.core(), &e.store()).unwrap()
+    );
 }
 
 /// rmp #85, found by the `kill -9` suite: an index build's ONLINE commit

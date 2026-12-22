@@ -107,6 +107,11 @@ pub(crate) const WS_KIND: &str = "ws";
 /// `src/backend/utils/misc/postgresql.conf.sample:151`).
 const WS_QUOTA_MAX: u64 = 64 << 20;
 
+/// The most a transaction holds whose end a thread that must not wait does
+/// itself ([`Transaction::ends_quickly`]). Chosen, not measured: some hundred
+/// keys and locks.
+const SMALL_END: u64 = 64 << 10;
+
 #[cfg(test)]
 thread_local! {
     /// Tests only: the write-set quota of the transactions that write on
@@ -418,6 +423,14 @@ impl Transaction {
             self.end();
             self.state = State::Aborted;
         }
+    }
+
+    /// Whether ending the transaction takes little work: it holds no
+    /// temporary file, and at most [`SMALL_END`] bytes of writes, locks and
+    /// reads.
+    pub(crate) fn ends_quickly(&self) -> bool {
+        let held = self.charge.as_ref().map_or(0, Reservation::bytes) + self.reads.charged();
+        !self.writes.spilled() && held <= SMALL_END
     }
 
     /// Whether the transaction is active: neither ended nor aborted.

@@ -28,7 +28,7 @@ mod graph {
     /// The statistics equal an exact recount of the latest committed state.
     fn assert_stats_exact(e: &Engine, what: &str) {
         let got = e.core().catalog.stats().exact();
-        let want = recount(e.core()).unwrap();
+        let want = recount(e.core(), &e.store()).unwrap();
         assert!(got == want, "{what}: statistics {got:?}, recount {want:?}");
     }
 
@@ -1551,7 +1551,7 @@ fn shuttle_graph_writers_and_checkpoints_keep_the_statistics_exact() {
             });
             let exact = |e: &Engine| {
                 let got = e.core().catalog.stats().exact();
-                assert_eq!(got, recount(e.core()).unwrap());
+                assert_eq!(got, recount(e.core(), &e.store()).unwrap());
                 let p = e.check_integrity().unwrap();
                 assert!(p.is_empty(), "{p:?}");
             };

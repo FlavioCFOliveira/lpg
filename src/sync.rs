@@ -90,16 +90,22 @@ pub(crate) mod atomic {
     };
 }
 
-/// Threads: spawning, yielding and the panic state.
+/// Threads: spawning, parking, yielding and the panic state.
 pub(crate) mod thread {
     #[cfg(not(any(loom, shuttle)))]
-    pub(crate) use std::thread::{Builder, JoinHandle, panicking, yield_now};
+    pub(crate) use std::thread::{
+        Builder, JoinHandle, Thread, current, panicking, park, yield_now,
+    };
 
     #[cfg(loom)]
-    pub(crate) use loom::thread::{Builder, JoinHandle, panicking, yield_now};
+    pub(crate) use loom::thread::{
+        Builder, JoinHandle, Thread, current, panicking, park, yield_now,
+    };
 
     #[cfg(all(shuttle, not(loom)))]
-    pub(crate) use shuttle::thread::{Builder, JoinHandle, panicking, yield_now};
+    pub(crate) use shuttle::thread::{
+        Builder, JoinHandle, Thread, current, panicking, park, yield_now,
+    };
 
     /// Waits about `d` without holding anything, in a loop that polls
     /// another thread's progress. Under a model checker it only yields:

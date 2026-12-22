@@ -1556,20 +1556,23 @@ pub(crate) fn count(store: &Store<'_>, tree: Tree) -> Result<(u64, u64)> {
 }
 
 /// The entry counts of every ONLINE index of the catalog cache, recounted
-/// ([`crate::storage::graph::recount`]): the index statistics every commit
-/// keeps exact.
+/// ([`crate::storage::graph::recount`]) through `store`: the index
+/// statistics every commit keeps exact.
 ///
 /// # Errors
 ///
 /// Storage errors; [`Error::Corruption`] for a missing index tree.
-pub(crate) fn recount(core: &Core, counts: &mut BTreeMap<StatKey, u64>) -> Result<()> {
-    let store = core.store();
+pub(crate) fn recount(
+    core: &Core,
+    store: &Store<'_>,
+    counts: &mut BTreeMap<StatKey, u64>,
+) -> Result<()> {
     let defs: Vec<SchemaDef> = core.catalog.schema().values().cloned().collect();
     for def in defs
         .iter()
         .filter(|s| s.kind.is_index() && s.state == State::Online)
     {
-        let (entries, _) = count(&store, tree_of(&store, def.tree)?)?;
+        let (entries, _) = count(store, tree_of(store, def.tree)?)?;
         if entries > 0 {
             counts.insert(stat(def.graph, def.id, false), entries);
         }
@@ -1790,8 +1793,7 @@ fn indexes_are_clean(
     Ok(out)
 }
 
-pub(crate) fn check(core: &Core, push: &mut dyn FnMut(String)) -> Result<()> {
-    let store = core.store();
+pub(crate) fn check(core: &Core, store: &Store<'_>, push: &mut dyn FnMut(String)) -> Result<()> {
     let all: Vec<SchemaDef> = core.catalog.schema().values().cloned().collect();
     let defs: Vec<&SchemaDef> = all
         .iter()
@@ -1829,7 +1831,7 @@ pub(crate) fn check(core: &Core, push: &mut dyn FnMut(String)) -> Result<()> {
             })
             .collect();
         let pairs: Vec<(&SchemaDef, Tree)> = group.iter().map(|&(j, t)| (defs[j], t)).collect();
-        let r = indexes_are_clean(&store, *elements, &pairs)?;
+        let r = indexes_are_clean(store, *elements, &pairs)?;
         for (&(j, _), c) in group.iter().zip(r) {
             clean[j] = Some(c);
         }
@@ -1840,7 +1842,7 @@ pub(crate) fn check(core: &Core, push: &mut dyn FnMut(String)) -> Result<()> {
             Err(m) => push(m.clone()),
             Ok((elements, t)) => {
                 if clean[i] != Some(true) {
-                    check_index_exact(&store, def, *elements, *t, push)?;
+                    check_index_exact(store, def, *elements, *t, push)?;
                 }
             }
         }

@@ -346,6 +346,7 @@ impl Core {
             data: &self.data,
             trees: &self.trees,
             health: &self.health,
+            status: None,
         }
     }
 
@@ -432,20 +433,27 @@ pub(crate) fn guard_thread<T>(
 ) -> Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| {
         let e = health.fail(Error::Unusable);
-        let message = p
-            .downcast_ref::<&str>()
-            .copied()
-            .or_else(|| p.downcast_ref::<String>().map(String::as_str))
-            .unwrap_or("no message");
-        tracing::error!(
-            target: "lpg::background",
-            thread = name,
-            panic = message,
-            unusable = true,
-            "a background thread panicked"
-        );
+        report_panic(name, &*p, true);
         e
     })
+}
+
+/// Reports the panic `p`, caught on the background thread `thread`, as a
+/// `tracing` event of target `lpg::background`. `unusable`: whether it made
+/// the database unusable.
+pub(crate) fn report_panic(thread: &str, p: &(dyn std::any::Any + Send), unusable: bool) {
+    let message = p
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| p.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message");
+    tracing::error!(
+        target: "lpg::background",
+        thread = thread,
+        panic = message,
+        unusable = unusable,
+        "a background thread panicked"
+    );
 }
 
 impl Engine {
@@ -1289,6 +1297,16 @@ impl Engine {
     /// The trees of the database.
     pub(crate) fn store(&self) -> Store<'_> {
         self.core.store()
+    }
+
+    /// [`Engine::store`] for long reads of this handle's request, which fail
+    /// with [`Error::Stopped`] at their next page once it is stopped. Not
+    /// for a commit or a rollback, which read pages after a stop.
+    pub(crate) fn request_store(&self) -> Store<'_> {
+        Store {
+            status: self.status.as_deref(),
+            ..self.core.store()
+        }
     }
 
     /// The `CONTROL` file.

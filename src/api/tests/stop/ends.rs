@@ -10,7 +10,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 
 use crate::ImportTarget;
-use crate::api::{MOST_THREADS, threads};
+use crate::api::{most_threads, threads};
 use crate::index::build::Phase;
 use crate::obs::MetricsSink;
 use crate::storage::engine::Engine;
@@ -20,14 +20,14 @@ use crate::storage::{Storage, StorageFile, StorageLock};
 use crate::types::limits::MAX_DEPTH;
 
 /// A point where the test holds a thread of the crate.
-struct Gate {
+pub(super) struct Gate {
     reached: mpsc::Receiver<()>,
     go: mpsc::Sender<()>,
 }
 
 /// The gate, and what the thread to hold calls: it returns once the gate is
 /// opened or dropped, also by a failed test.
-fn gate() -> (Gate, impl Fn() + Send + Sync + 'static) {
+pub(super) fn gate() -> (Gate, impl Fn() + Send + Sync + 'static) {
     let (at, reached) = mpsc::channel();
     let (go, wait) = mpsc::channel::<()>();
     let (at, wait) = (std::sync::Mutex::new(at), std::sync::Mutex::new(wait));
@@ -39,24 +39,46 @@ fn gate() -> (Gate, impl Fn() + Send + Sync + 'static) {
 }
 
 impl Gate {
-    async fn reached(&self) {
+    pub(super) async fn reached(&self) {
         super::super::api::wait_for(&self.reached).await;
     }
 
-    fn open(&self) {
+    pub(super) fn open(&self) {
         self.go.send(()).unwrap();
     }
 }
 
 /// Holds whatever reaches `phase`.
 fn gate_at(db: &Database, phase: Phase) -> Gate {
+    gate_and_trace(db, phase).0
+}
+
+/// [`gate_at`], and the phases reached from now on.
+fn gate_and_trace(db: &Database, phase: Phase) -> (Gate, Arc<std::sync::Mutex<Vec<Phase>>>) {
     let (g, hold) = gate();
+    let trace = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = trace.clone();
     *db.engine_handle().core().builds.hook.lock().unwrap() = Some(Arc::new(move |p| {
+        seen.lock().unwrap().push(p);
         if p == phase {
             hold();
         }
     }));
-    g
+    (g, trace)
+}
+
+/// Closes `f`'s database with no timeout, and returns once `close` has
+/// stopped every request older than this call: it stops the oldest first,
+/// so a younger one that ended tells.
+async fn close_and_stop(f: &Fixture) -> tokio::task::JoinHandle<Result<(), Error>> {
+    let calls = f.spins.load(Ordering::SeqCst);
+    let probe = spawn(&f.session().await, "CALL t.spin()");
+    f.spinning(calls + 1).await;
+    let db = f.db.clone();
+    let close = tokio::spawn(async move { db.close_with_timeout(ms(0)).await });
+    let (r, _) = within(WAIT_BOUND, "the probe", probe).await.unwrap();
+    assert_eq!(r.unwrap_err().code(), "25N14");
+    close
 }
 
 type Backup = tokio::task::JoinHandle<Result<(), Error>>;
@@ -86,7 +108,7 @@ fn backup_waits(f: &Fixture) -> u64 {
     e.core().load_waits.load(Ordering::SeqCst) + e.core().install_waits.load(Ordering::SeqCst)
 }
 
-async fn until(what: &str, mut done: impl FnMut() -> bool) {
+pub(super) async fn until(what: &str, mut done: impl FnMut() -> bool) {
     let t0 = Instant::now();
     while !done() {
         assert!(t0.elapsed() < WAIT_BOUND, "never: {what}");
@@ -96,12 +118,12 @@ async fn until(what: &str, mut done: impl FnMut() -> bool) {
 
 /// The bytes reserved for work, once the plan cache, which may keep the
 /// statements that ran, is emptied.
-fn reserved(e: &Engine) -> u64 {
+pub(super) fn reserved(e: &Engine) -> u64 {
     while e.core().plans.evict_one() {}
     e.core().accountant.guarded()
 }
 
-fn temporary_files(path: &Path) -> Vec<(OsString, Vec<u8>)> {
+pub(super) fn temporary_files(path: &Path) -> Vec<(OsString, Vec<u8>)> {
     let mut all: Vec<_> = std::fs::read_dir(path.join(TMP))
         .into_iter()
         .flatten()
@@ -113,12 +135,12 @@ fn temporary_files(path: &Path) -> Vec<(OsString, Vec<u8>)> {
 }
 
 /// 100 000 rows, sorted, which do not fit [`MIN_MEMORY`].
-const SORTED: &str = "MATCH (a:A), (b:A), (c:A), (d:A), (e:A) \
+pub(super) const SORTED: &str = "MATCH (a:A), (b:A), (c:A), (d:A), (e:A) \
      RETURN a.id AS a, b.id AS b, c.id AS c, d.id AS d, e.id AS e \
      ORDER BY e, d, c, b, a";
 
 /// Makes the operators of `db` spill past [`MIN_MEMORY`].
-fn small_quota(db: &Database) {
+pub(super) fn small_quota(db: &Database) {
     *db.engine_handle()
         .core()
         .spill_quota_override
@@ -249,45 +271,44 @@ fn close_stops_a_backup_and_what_waits_for_it() {
 
 // No thread to be had (rmp #410).
 
-type Waiter = tokio::task::JoinHandle<(Result<(), Error>, Instant)>;
+pub(super) type Waiter = tokio::task::JoinHandle<(Result<(), Error>, Instant)>;
 
 /// Lets no request thread be created and has the ones that live wait for
 /// the lock of node 1 of `f`, in some of `idle`.
-async fn occupy(f: &Fixture, idle: &mut Vec<Session>) -> Vec<Waiter> {
-    MOST_THREADS.store(0, Ordering::SeqCst);
+pub(super) async fn occupy(f: &Fixture, idle: &mut Vec<Session>) -> Vec<Waiter> {
+    most_threads(Some(0));
+    // A clean-up occupies a thread without waiting for the lock.
+    until("the clean-ups end", || f.db.inner.txs.clearing() == 0).await;
+    let locks = f.db.engine_handle().core().mvcc.locks.clone();
     let mut waiters = Vec::new();
-    let mut refused = 0;
-    // A thread is free a moment after the caller has its result, so one
-    // refusal does not tell that every thread is occupied.
-    while refused < 10 {
+    loop {
         let s = idle.pop().expect("more sessions than threads");
-        let locks = &f.db.engine_handle().core().mvcc.locks.clone();
         let n = locks.waiting();
         let w = spawn(&s, UPDATE);
         until("the update waits or is refused", || {
             w.is_finished() || locks.waiting() > n
         })
         .await;
-        if w.is_finished() {
-            let (r, _) = w.await.unwrap();
-            assert_eq!(r.unwrap_err().code(), "51N66");
-            idle.push(s);
-            refused += 1;
-            tokio::time::sleep(ms(2)).await;
-        } else {
+        if !w.is_finished() {
             waiters.push(w);
-            refused = 0;
+            continue;
         }
+        // Every thread that had a caller's result to give is free since, so
+        // the first refusal tells that all wait.
+        let (r, _) = w.await.unwrap();
+        assert_eq!(r.unwrap_err().code(), "51N66");
+        idle.push(s);
+        break;
     }
     assert!(!waiters.is_empty(), "no thread waits");
     waiters
 }
 
-fn any_thread() {
-    MOST_THREADS.store(usize::MAX, Ordering::SeqCst);
+pub(super) fn any_thread() {
+    most_threads(None);
 }
 
-async fn sessions(f: &Fixture, n: usize) -> Vec<Session> {
+pub(super) async fn sessions(f: &Fixture, n: usize) -> Vec<Session> {
     let mut all = Vec::new();
     for _ in 0..n {
         all.push(f.session().await);
@@ -462,7 +483,7 @@ fn the_time_limit_needs_no_runtime() {
 
 // The end of an export (rmp #391, #413, #425).
 
-fn scope_of(query: bool) -> ExportScope {
+pub(super) fn scope_of(query: bool) -> ExportScope {
     if query {
         ExportScope::Query {
             gql: LONG.into(),
@@ -514,17 +535,7 @@ fn an_export_stops_until_it_renames_its_files() {
                 match how {
                     "cancelled" => assert!(s.cancel(), "{what}"),
                     "timed out" => tokio::time::sleep(ms(1500)).await,
-                    "closed" => {
-                        // Stopped after the export, which is older.
-                        let probe = spawn(&f.session().await, "CALL t.spin()");
-                        f.spinning(1).await;
-                        let db = f.db.clone();
-                        close = Some(tokio::spawn(
-                            async move { db.close_with_timeout(ms(0)).await },
-                        ));
-                        let (r, _) = within(WAIT_BOUND, "the probe", probe).await.unwrap();
-                        assert_eq!(r.unwrap_err().code(), "25N14");
-                    }
+                    "closed" => close = Some(close_and_stop(&f).await),
                     _ => assert!(!s.cancel(), "{what}"),
                 }
                 if let Some(c) = &close {
@@ -764,8 +775,9 @@ fn a_stream_held_past_close_keeps_no_file() {
 }
 
 /// `close` stops the look-ups a request makes before its transaction, here
-/// while the authoriser does not answer; the transaction list does not show
-/// them. It waits for a check of the integrity too.
+/// while the authoriser does not answer, and the opening of a session, which
+/// asks it nothing; the transaction list does not show them. It waits for a
+/// check of the integrity too.
 #[test]
 fn close_awaits_work_the_list_does_not_show() {
     both(|| async {
@@ -792,6 +804,22 @@ fn close_awaits_work_the_list_does_not_show() {
             assert_eq!(r.unwrap_err().code(), "25N14", "{op}");
             assert_eq!(f.after_reopen(READ).await, 0);
         }
+        for home in [None, Some(GRAPH)] {
+            let f = Fixture::new().await;
+            let gate = gate_at(&f.db, Phase::OpeningSession);
+            let db = f.db.clone();
+            let run = tokio::spawn(async move { db.session(OWNER, None, home).await.map(drop) });
+            gate.reached().await;
+            // The probe's own session must not be held.
+            *f.db.engine_handle().core().builds.hook.lock().unwrap() = None;
+            let close = close_and_stop(&f).await;
+            assert!(!close.is_finished(), "close did not wait");
+            gate.open();
+            let r = within(ms(1000), "session", run).await.unwrap();
+            assert_eq!(r.unwrap_err().code(), "25N14", "{home:?}");
+            within(ms(2000), "close", close).await.unwrap().unwrap();
+            assert_eq!(f.after_reopen(READ).await, 0);
+        }
         for round in 0..10 {
             let f = Fixture::new().await;
             let mut check = Box::pin(f.db.check_integrity());
@@ -805,6 +833,48 @@ fn close_awaits_work_the_list_does_not_show() {
                 Err(e) => assert!(matches!(e.code(), "25N14" | "08N09"), "{e}"),
             }
             db.close().await.unwrap();
+        }
+    });
+}
+
+/// `close` stops a check of the integrity in each pass that follows the
+/// page checks: the pass reads no further page, and none after it starts.
+#[test]
+fn close_stops_an_integrity_check_inside_each_pass() {
+    both(|| async {
+        for phase in [
+            Phase::CheckingGraph,
+            Phase::CheckingDegrees,
+            Phase::CheckingIndexes,
+            Phase::Recounting,
+        ] {
+            let f = Fixture::new().await;
+            let s = f.session().await;
+            rows(&s, "MATCH (a:A), (b:A) INSERT (a)-[:T]->(b)").await;
+            let (gate, trace) = gate_and_trace(&f.db, phase);
+            let db = f.db.clone();
+            let check = tokio::spawn(async move { db.check_integrity().await });
+            gate.reached().await;
+            let close = close_and_stop(&f).await;
+            assert!(!close.is_finished(), "{phase:?}: close did not wait");
+            gate.open();
+            let r = within(ms(1000), "the check", check).await.unwrap();
+            assert_eq!(r.map(drop).unwrap_err().code(), "25N14", "{phase:?}");
+            within(ms(2000), "close", close).await.unwrap().unwrap();
+            // Nothing of the database checks later: a later phase would be
+            // the check's.
+            let checks = |p: &&Phase| {
+                matches!(
+                    p,
+                    Phase::CheckingGraph
+                        | Phase::CheckingDegrees
+                        | Phase::CheckingIndexes
+                        | Phase::Recounting
+                )
+            };
+            let last = trace.lock().unwrap().iter().rfind(checks).copied();
+            assert_eq!(last, Some(phase), "the check went on");
+            assert_eq!(f.after_reopen(READ).await, 0);
         }
     });
 }
@@ -886,27 +956,38 @@ fn futures_never_polled_drop_deep_values() {
 
 // Panics inside the engine (rmp #407).
 
-/// A storage whose next write to a spill file panics, once armed.
+/// A storage whose next write to a spill file panics, once armed, and whose
+/// reads of the import file `n.csv` are slow.
 #[derive(Default)]
-struct PanicStorage(Arc<AtomicBool>);
+pub(super) struct TestStorage {
+    armed: Arc<AtomicBool>,
+    /// The slow reads so far.
+    pub(super) reads: Arc<AtomicU64>,
+}
 
-struct PanicFile {
+struct TestFile {
     inner: Box<dyn StorageFile>,
     spill: bool,
     armed: Arc<AtomicBool>,
+    slow: Option<Arc<AtomicU64>>,
 }
 
-impl PanicStorage {
+/// How long one read of `n.csv` takes, of 64 KiB (`BUFFER`,
+/// `src/ops/bulk/files.rs`).
+const SLOW_READ: Duration = Duration::from_millis(300);
+
+impl TestStorage {
     fn file(&self, path: &Path, inner: Box<dyn StorageFile>) -> Box<dyn StorageFile> {
-        Box::new(PanicFile {
+        Box::new(TestFile {
             inner,
             spill: path.parent().is_some_and(|p| p.ends_with(TMP)),
-            armed: self.0.clone(),
+            armed: self.armed.clone(),
+            slow: path.ends_with("n.csv").then(|| self.reads.clone()),
         })
     }
 }
 
-impl Storage for PanicStorage {
+impl Storage for TestStorage {
     fn open(&self, path: &Path) -> io::Result<Box<dyn StorageFile>> {
         Ok(self.file(path, no_flush().open(path)?))
     }
@@ -944,8 +1025,12 @@ impl Storage for PanicStorage {
     }
 }
 
-impl StorageFile for PanicFile {
+impl StorageFile for TestFile {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        if let Some(reads) = &self.slow {
+            std::thread::sleep(SLOW_READ);
+            reads.fetch_add(1, Ordering::SeqCst);
+        }
         self.inner.read_at(buf, offset)
     }
 
@@ -1001,8 +1086,8 @@ impl MetricsSink for PanicSink {
 #[test]
 fn a_panic_inside_the_engine_leaves_nothing_held() {
     both(|| async {
-        let storage = PanicStorage::default();
-        let (spill, sink) = (storage.0.clone(), Arc::new(PanicSink::default()));
+        let storage = TestStorage::default();
+        let (spill, sink) = (storage.armed.clone(), Arc::new(PanicSink::default()));
         let f = Fixture::on(CAP, Arc::new(storage), Some(sink.clone())).await;
         small_quota(&f.db);
         let e = f.db.engine_handle();
