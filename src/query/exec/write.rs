@@ -28,6 +28,9 @@
 //!   after follow it at commit (TS-18 Maintenance), and a uniqueness or
 //!   node key of the new label is checked at once
 //!   ([`crate::storage::graph`] `set_node`).
+//! * **Items of one row.** The items of a `SET` or `REMOVE` change the
+//!   records in memory, and each record is written once, before an item
+//!   that may read the graph and after the last item ([`Changes`]).
 //! * **Deletes** (GD04). Each row's delete items are evaluated; NULL is
 //!   ignored, a node, an edge or a path's elements are deleted, any other
 //!   value fails with 22G03. Edges are deleted as their row is applied;
@@ -49,7 +52,7 @@
 //!   graph type of `CREATE GRAPH` becomes a graph type object named
 //!   `$graph type of <graph>` in the same schema, dropped with the graph.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::ops::{corrupt, too_large};
 use super::{Batch, Cx, Operator, Workspace};
@@ -220,6 +223,35 @@ fn null_element() -> Error {
     )
 }
 
+/// Creates the names an `INSERT` or the label items of a `SET` are missing,
+/// in batches: one commit of its own per name made a pattern of thousands
+/// of labels wait for as many syncs, between two status checks (rmp #417).
+/// Property keys are left to [`key_token`], since a NULL creates none.
+fn create_names(cx: &mut Cx<'_>, kind: &Kind_) -> Result<(), Error> {
+    let missing = |kind: TokenKind, n: &Name| n.token.is_none().then(|| (kind, n.name.to_string()));
+    let names: Vec<(TokenKind, String)> = match kind {
+        Kind_::Insert(p) => p
+            .nodes
+            .iter()
+            .flat_map(|n| &n.labels)
+            .filter_map(|l| missing(TokenKind::Label, l))
+            .collect(),
+        Kind_::Set(items) => items
+            .iter()
+            .filter_map(|i| match i {
+                SetItem::Label(_, l) => missing(TokenKind::Label, l),
+                _ => None,
+            })
+            .collect(),
+        Kind_::Remove(_) | Kind_::Delete { .. } => Vec::new(),
+    };
+    for part in names.chunks(crate::catalog::TOKEN_BATCH) {
+        cx.st.check_now()?;
+        cx.tx.engine().create_tokens(part)?;
+    }
+    Ok(())
+}
+
 /// Writes one row of a write operator of `kind`; records the elements
 /// written, and the nodes a `DELETE` deletes after its last row in
 /// `nodes`.
@@ -244,6 +276,7 @@ fn apply(
                 }
                 let mut labels = Vec::with_capacity(n.labels.len());
                 for l in &n.labels {
+                    cx.st.tick()?;
                     labels.push(match l.token {
                         Some(t) => t,
                         None => cx.tx.token(TokenKind::Label, &l.name)?,
@@ -273,10 +306,17 @@ fn apply(
         Kind_::Set(items) => {
             // The properties this SET has assigned in this row, by
             // element; `None` stands for all of them (`SET n = {…}`).
-            let mut assigned: Vec<(Value, Option<u64>)> = Vec::new();
+            let mut assigned: HashSet<(Element, Option<u64>)> = HashSet::new();
+            let mut changes = Changes::default();
             for item in items {
+                cx.st.tick()?;
+                let (SetItem::Prop(s, ..) | SetItem::All(s, _) | SetItem::Label(s, _)) = item;
                 match item {
-                    SetItem::Prop(s, k, e) => {
+                    SetItem::Prop(_, k, e) => {
+                        // An item reads what the items before it wrote.
+                        if reads_graph(e) {
+                            changes.write(cx, g)?;
+                        }
                         let v = eval(e, &row, cx)?;
                         if !v.is_null() {
                             property_value(&v)?;
@@ -286,70 +326,75 @@ fn apply(
                         // A NULL element is left alone and counts no
                         // property set (openCypher TCK `Set1.feature`
                         // [8]: no side effects).
-                        if change(cx, g, &row[*s], |props| {
-                            props.retain(|(x, _)| *x != key);
-                            if !v.is_null() {
-                                props.push((key, v.clone()));
+                        if let Some(c) = changes.of(cx, g, &row[*s])? {
+                            if v.is_null() {
+                                c.props.remove(&key);
+                            } else {
+                                c.props.insert(key, v);
                             }
-                        })? {
+                            c.dirty = true;
                             cx.st.counters.properties_set += 1;
                         }
-                        written.push(cx, &row[*s])?;
                     }
-                    SetItem::All(s, ps) => {
+                    SetItem::All(_, ps) => {
+                        if ps.iter().any(|(_, e)| reads_graph(e)) {
+                            changes.write(cx, g)?;
+                        }
                         let props = eval_props(cx, ps, &row)?;
                         let n = props.len() as u64;
                         once(&mut assigned, &row[*s], None)?;
                         // As above (`Set4.feature` [5]).
-                        if change(cx, g, &row[*s], move |old| *old = props.clone())? {
+                        if let Some(c) = changes.of(cx, g, &row[*s])? {
+                            c.props = props.into_iter().collect();
+                            c.dirty = true;
                             cx.st.counters.properties_set += n;
                         }
-                        written.push(cx, &row[*s])?;
                     }
-                    SetItem::Label(s, l) => {
+                    SetItem::Label(_, l) => {
                         let token = match l.token {
                             Some(t) => t,
                             None => cx.tx.token(TokenKind::Label, &l.name)?,
                         };
-                        if relabel(cx, g, &row[*s], token, true)? {
+                        if let Some(c) = changes.of_node(cx, g, &row[*s])?
+                            && c.labels.insert(token)
+                        {
+                            c.dirty = true;
                             cx.st.counters.labels_added += 1;
                         }
-                        written.push(cx, &row[*s])?;
                     }
                 }
+                written.push(cx, &row[*s])?;
             }
+            changes.write(cx, g)?;
         }
         Kind_::Remove(items) => {
+            let mut changes = Changes::default();
             for item in items {
+                cx.st.tick()?;
+                let (RemoveItem::Prop(s, _) | RemoveItem::Label(s, _)) = item;
+                // No element has a property or a label the token table
+                // lacks; a deleted referent still fails.
                 match item {
-                    RemoveItem::Prop(s, k) => {
-                        match k.token {
-                            Some(key) => {
-                                change(cx, g, &row[*s], |props| {
-                                    props.retain(|(x, _)| *x != key);
-                                })?;
-                            }
-                            // No element has a property of a key the token
-                            // table lacks; a deleted referent still fails.
-                            None => missing(cx, g, &row[*s])?,
+                    RemoveItem::Prop(_, k) => {
+                        if let Some(c) = changes.of(cx, g, &row[*s])?
+                            && let Some(key) = k.token
+                        {
+                            c.props.remove(&key);
+                            c.dirty = true;
                         }
-                        written.push(cx, &row[*s])?;
                     }
-                    RemoveItem::Label(s, l) => {
-                        let removed = match l.token {
-                            Some(t) => relabel(cx, g, &row[*s], t, false)?,
-                            None => {
-                                missing(cx, g, &row[*s])?;
-                                false
-                            }
-                        };
-                        if removed {
+                    RemoveItem::Label(_, l) => {
+                        if let Some(c) = changes.of_node(cx, g, &row[*s])?
+                            && l.token.is_some_and(|t| c.labels.remove(&t))
+                        {
+                            c.dirty = true;
                             cx.st.counters.labels_removed += 1;
                         }
-                        written.push(cx, &row[*s])?;
                     }
                 }
+                written.push(cx, &row[*s])?;
             }
+            changes.write(cx, g)?;
         }
         Kind_::Delete { items, .. } => {
             for e in items {
@@ -435,49 +480,163 @@ impl Nodes<'_> {
     }
 }
 
-/// Fails with 22G11 when `el` is a node or edge that `g` does not hold and
-/// this transaction deleted ([`super::Cx::referent`]).
-fn missing(cx: &mut Cx<'_>, g: &Graph, el: &Value) -> Result<(), Error> {
-    let present = match *el {
-        Value::Node(id) => cx.tx.node(g, id)?.is_some(),
-        Value::Edge(id) => cx.tx.edge(g, id)?.is_some(),
-        _ => true,
-    };
-    if present { Ok(()) } else { cx.referent(el) }
+/// Whether evaluating `e` may read the graph: a property, the labels, a
+/// subquery, or a function, some of which read their arguments' records.
+fn reads_graph(e: &Expr) -> bool {
+    let mut found = false;
+    e.walk(&mut |e| {
+        found |= matches!(
+            e,
+            Expr::Prop(..)
+                | Expr::Labels(..)
+                | Expr::Exists(_)
+                | Expr::ValueQuery(..)
+                | Expr::Call(..)
+        );
+    });
+    found
 }
 
-/// Adds (`add`) or removes label `label` of the node `el` of `g`, and
-/// tells whether its label set changed: a NULL element, a label the node
-/// already has (to add) or lacks (to remove) changes nothing.
-///
-/// # Errors
-///
-/// 22G11 for a node this transaction deleted; 22G03 for a value that is no
-/// node; errors of [`crate::tx::Transaction::set_node`], among them a
-/// uniqueness or node key violation of the new label (22N79).
-fn relabel(cx: &mut Cx<'_>, g: &Graph, el: &Value, label: u64, add: bool) -> Result<bool, Error> {
+/// A node (`true`) or an edge, by identifier.
+type Element = (bool, u64);
+
+/// `el` as an [`Element`]; `None` for any other value.
+fn element(el: &Value) -> Option<Element> {
     match *el {
-        Value::Null => Ok(false),
-        Value::Node(id) => {
-            let Some((mut labels, props)) = cx.tx.node(g, id)? else {
-                cx.referent(el)?;
-                return Ok(false);
-            };
-            if labels.contains(&label) == add {
-                return Ok(false);
-            }
-            if add {
-                labels.push(label);
-            } else {
-                labels.retain(|l| *l != label);
-            }
-            cx.tx.set_node(g, id, &labels, &props)?;
-            Ok(true)
+        Value::Node(id) => Some((true, id)),
+        Value::Edge(id) => Some((false, id)),
+        _ => None,
+    }
+}
+
+/// The record of an element that a `SET` or a `REMOVE` is changing.
+struct Change {
+    el: Element,
+    labels: BTreeSet<u64>,
+    props: BTreeMap<u64, Value>,
+    /// Whether an item changed it.
+    dirty: bool,
+    #[cfg(test)]
+    before: BTreeMap<u64, Value>,
+}
+
+/// The records a row's `SET` or `REMOVE` items are changing, written once
+/// each and not once per item: a list of `n` items on one element writes
+/// its record once, not `n` records of up to `n` properties (rmp #417). A
+/// constraint is checked on the record the items leave.
+#[derive(Default)]
+struct Changes(Vec<Change>);
+
+/// The most records [`Changes`] holds at once: enough for items that
+/// alternate between the variables of a pattern, few enough that the
+/// records stay small beside the statement's batches.
+const CHANGES: usize = 8;
+
+impl Changes {
+    /// The record of `el`, read when no item has touched it yet. `None`
+    /// when there is no element to change: a NULL (a write on an optional
+    /// match's NULL) is left alone.
+    ///
+    /// # Errors
+    ///
+    /// 22G11 for an element this transaction deleted; 22G03 for a value
+    /// that is no element; errors of [`Changes::write`].
+    fn of(
+        &mut self,
+        cx: &mut Cx<'_>,
+        g: &Graph,
+        value: &Value,
+    ) -> Result<Option<&mut Change>, Error> {
+        if value.is_null() {
+            return Ok(None);
         }
-        ref other => Err(invalid_type(&format!(
-            "a label change of {}: only a node has labels",
-            type_name(other)
-        ))),
+        let Some(el) = element(value) else {
+            return Err(invalid_type(&format!("a write to {}", type_name(value))));
+        };
+        if let Some(i) = self.0.iter().position(|c| c.el == el) {
+            return Ok(self.0.get_mut(i));
+        }
+        let record = if el.0 {
+            cx.tx.node(g, el.1)?
+        } else {
+            cx.tx.edge(g, el.1)?.map(|e| (Vec::new(), e.props))
+        };
+        let Some((labels, props)) = record else {
+            cx.referent(value)?;
+            return Ok(None);
+        };
+        if self.0.len() == CHANGES {
+            self.write(cx, g)?;
+        }
+        let props: BTreeMap<u64, Value> = props.into_iter().collect();
+        self.0.push(Change {
+            el,
+            labels: labels.into_iter().collect(),
+            #[cfg(test)]
+            before: props.clone(),
+            props,
+            dirty: false,
+        });
+        Ok(self.0.last_mut())
+    }
+
+    /// As [`Changes::of`], for a change of labels.
+    ///
+    /// # Errors
+    ///
+    /// As [`Changes::of`]; 22G03 for an edge too: only a node has labels.
+    fn of_node(
+        &mut self,
+        cx: &mut Cx<'_>,
+        g: &Graph,
+        value: &Value,
+    ) -> Result<Option<&mut Change>, Error> {
+        if !matches!(value, Value::Null | Value::Node(_)) {
+            return Err(invalid_type(&format!(
+                "a label change of {}: only a node has labels",
+                type_name(value)
+            )));
+        }
+        self.of(cx, g, value)
+    }
+
+    /// Writes the changed records and forgets them all. The status is
+    /// checked as often as the size of the records asks.
+    ///
+    /// # Errors
+    ///
+    /// Errors of [`crate::tx::Transaction::set_node`] and `set_edge`, among
+    /// them a uniqueness or node key violation (22N79); the status check's.
+    fn write(&mut self, cx: &mut Cx<'_>, g: &Graph) -> Result<(), Error> {
+        for c in self.0.drain(..).filter(|c| c.dirty) {
+            for _ in 0..c.props.len() + c.labels.len() {
+                cx.st.tick()?;
+            }
+            // Planted defect of the workload's self-test (rmp #105): a
+            // write that changes the node is dropped once.
+            #[cfg(test)]
+            if c.el.0
+                && c.props != c.before
+                && cx
+                    .tx
+                    .engine()
+                    .core()
+                    .wal
+                    .points
+                    .drop_property_write
+                    .swap(false, crate::sync::atomic::Ordering::SeqCst)
+            {
+                continue;
+            }
+            let props: Vec<(u64, Value)> = c.props.into_iter().collect();
+            if c.el.0 {
+                let labels: Vec<u64> = c.labels.into_iter().collect();
+                cx.tx.set_node(g, c.el.1, &labels, &props)?;
+            } else {
+                cx.tx.set_edge(g, c.el.1, &props)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -491,75 +650,27 @@ fn relabel(cx: &mut Cx<'_>, g: &Graph, el: &Value, label: u64, add: bool) -> Res
 /// `condition/22g0m/multiple-assignments-to-one-property`, ISO subclause
 /// 13.3). A NULL element is not recorded.
 fn once(
-    assigned: &mut Vec<(Value, Option<u64>)>,
+    assigned: &mut HashSet<(Element, Option<u64>)>,
     el: &Value,
     key: Option<u64>,
 ) -> Result<(), Error> {
-    if el.is_null() {
+    let Some(el) = element(el) else {
         return Ok(());
-    }
-    if assigned
-        .iter()
-        .any(|(e, k)| e == el && (k.is_none() || key.is_none() || *k == key))
-    {
+    };
+    // The key `u64::MAX`, which no token has, marks an element with any
+    // assignment, for a later assignment of all its properties.
+    let clash = match key {
+        Some(_) => assigned.contains(&(el, None)) || !assigned.insert((el, key)),
+        None => assigned.contains(&(el, Some(u64::MAX))) || !assigned.insert((el, None)),
+    };
+    if clash {
         return Err(Error::new(
             codes::C22G0M,
             "multiple assignments to a graph element property",
         ));
     }
-    assigned.push((el.clone(), key));
+    assigned.insert((el, Some(u64::MAX)));
     Ok(())
-}
-
-/// Changes the properties of the node or edge `el` of `g` with `f`, and
-/// tells whether there was an element to change: a NULL element (a `SET`
-/// on an optional match's NULL) is left alone; a deleted one fails with
-/// 22G11.
-fn change(
-    cx: &mut Cx<'_>,
-    g: &Graph,
-    el: &Value,
-    f: impl FnOnce(&mut Vec<(u64, Value)>),
-) -> Result<bool, Error> {
-    match *el {
-        Value::Null => Ok(false),
-        Value::Node(id) => {
-            let Some((labels, mut props)) = cx.tx.node(g, id)? else {
-                cx.referent(el)?;
-                return Ok(false);
-            };
-            #[cfg(test)]
-            let before = props.clone();
-            f(&mut props);
-            // Planted defect of the workload's self-test (rmp #105): a
-            // write that changes the node is dropped once.
-            #[cfg(test)]
-            if props != before
-                && cx
-                    .tx
-                    .engine()
-                    .core()
-                    .wal
-                    .points
-                    .drop_property_write
-                    .swap(false, crate::sync::atomic::Ordering::SeqCst)
-            {
-                return Ok(true);
-            }
-            cx.tx.set_node(g, id, &labels, &props)?;
-            Ok(true)
-        }
-        Value::Edge(id) => {
-            let Some(mut e) = cx.tx.edge(g, id)? else {
-                cx.referent(el)?;
-                return Ok(false);
-            };
-            f(&mut e.props);
-            cx.tx.set_edge(g, id, &e.props)?;
-            Ok(true)
-        }
-        ref other => Err(invalid_type(&format!("a write to {}", type_name(other)))),
-    }
 }
 
 /// The names of tokens.
@@ -708,6 +819,7 @@ pub(crate) fn check_closed(
                 }
             }
         };
+        cx.st.tick()?;
         if seen.contains(&(kind, id)) {
             continue;
         }
@@ -786,6 +898,7 @@ impl Write {
             spool: None,
             ws: &mut self.wd,
         };
+        let mut named = false;
         loop {
             let row = {
                 let mut b = self.wi.budget(cx);
@@ -796,6 +909,10 @@ impl Write {
             };
             cx.st.tick()?;
             cx.forget(mark);
+            if !named {
+                create_names(cx, &self.kind)?;
+                named = true;
+            }
             let r = apply(&self.kind, cx, &g, row, &mut written, &mut nodes)?;
             self.buf.clear();
             cx.scratch(&r)?;

@@ -504,7 +504,7 @@ fn tours_and_routes_meet_their_bounds() {
             let mut total = 0.0;
             for r in &routes {
                 let mut copy = r.clone();
-                super::cycles::two_opt(&dm, &mut copy);
+                super::cycles::two_opt(&dm, &mut copy, &|| true);
                 assert_eq!(&copy, r, "no 2-opt move shortens a route");
                 total += route_length(&dm, r);
             }

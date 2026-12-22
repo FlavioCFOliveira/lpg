@@ -15,7 +15,7 @@ use crate::storage::error::Error;
 /// present after a clean close and reopen.
 #[test]
 fn shuttle_commits_and_checkpoints_under_random_schedules() {
-    ::shuttle::check_random(
+    crate::test_support::concurrent::check_random(
         || {
             let (d, e) = db();
             let t = tree(&e);
@@ -83,7 +83,7 @@ fn shuttle_commits_and_checkpoints_under_random_schedules() {
 fn shuttle_batches_and_checkpoints_under_random_schedules() {
     use crate::storage::btree::Write;
     use crate::tx::commit::Ids;
-    ::shuttle::check_random(
+    crate::test_support::concurrent::check_random(
         || {
             let (d, e) = db();
             let t = tree(&e);
@@ -137,7 +137,7 @@ fn shuttle_batches_and_checkpoints_under_random_schedules() {
 #[test]
 fn shuttle_spilled_writers_escalate_and_readers_never_wait() {
     use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
-    ::shuttle::check_random(
+    crate::test_support::concurrent::check_random(
         || {
             let (_d, e) = db();
             let l = e.token(TokenKind::Label, "L").unwrap();

@@ -1035,6 +1035,9 @@ fn delta<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
         .grow(n * 64 + entries * size_of::<(usize, f64, usize, usize)>())?;
     let mut t = Tree::new(n);
     t.dist[s] = 0.0;
+    // The cast saturates, and past 2^53 consecutive buckets share a value:
+    // the order of the buckets still follows the distances, but one bucket
+    // may hold distances further apart than `delta` (rmp #412).
     let bucket = |d: f64| (d / delta).floor() as u64;
     let mut buckets: BTreeMap<u64, Vec<usize>> = BTreeMap::from([(0, vec![s])]);
     // A relaxation request: target, new distance, predecessor, edge.
@@ -1065,6 +1068,8 @@ fn delta<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
             if frontier.is_empty() {
                 break;
             }
+            // A bucket whose number is saturated may take many phases.
+            r.mem.check_now()?;
             trace!("light", "{i} {frontier:?}");
             settled.extend_from_slice(&frontier);
             let reqs = requests(&frontier, &t.dist, true)?;
@@ -1091,9 +1096,13 @@ fn delta<I: Ix>(p: &DiskProjection<I>, r: &mut Run<'_, '_>) -> Result<Output, Er
                 buckets.entry(bucket(d)).or_default().push(x);
             }
         }
-        // Drop entries of buckets below the next one: none remain, since
-        // every request lands at its own distance's bucket, at least i.
-        buckets.retain(|k, _| *k > i);
+        // Every request lands in the bucket of its own distance, at least
+        // `i`. A heavy edge leaves bucket `i` when buckets are `delta`
+        // wide; where the bucket number is saturated or rounded it may land
+        // in `i` again, and the next round takes `i` once more (Meyer and
+        // Sanders, "Delta-stepping: a parallelizable shortest path
+        // algorithm", 2003, process the smallest non-empty bucket). Each
+        // such round follows a distance that decreased, so the run ends.
     }
     let mut rows = OutRows::new();
     for v in 0..n {
@@ -1849,6 +1858,7 @@ fn k_shortest_costs<I: Ix>(
     admit(s, 0.0);
     r.mem.push_heap(&mut visit_next, KMin(0.0, I::new(s)))?;
     while let Some(KMin(node_score, node)) = visit_next.pop() {
+        r.mem.st.tick()?;
         let v = node.index();
         counter[v] += 1;
         let current = counter[v];

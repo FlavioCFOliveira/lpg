@@ -302,6 +302,7 @@ impl Sink {
         cx: &mut Cx<'_>,
     ) -> Result<(), Error> {
         while let Some(rec) = self.next(ws, cx)? {
+            cx.st.tick()?;
             dst.push(rec, ws, cx)?;
         }
         self.close(ws);
@@ -850,6 +851,7 @@ impl Repeat {
     ) -> Result<(), Error> {
         let mut paths = PathsBack::new(side, v, all, self.spec.groups.len());
         while let Some(f) = paths.next(side)? {
+            cx.st.tick()?;
             let row = row_of(&self.spec, base, &f);
             out.push_row(&row, &mut self.ws, cx)?;
         }
@@ -996,6 +998,7 @@ impl Repeat {
                 while let Some(f) = fs.next(fwd)? {
                     let mut bs = PathsBack::new(bwd, m, all, groups);
                     while let Some(b) = bs.next(bwd)? {
+                        cx.st.tick()?;
                         // `b` runs from the target to `m`: reversed, it
                         // continues `f` from `m` to the target.
                         let mut p = match prefix {

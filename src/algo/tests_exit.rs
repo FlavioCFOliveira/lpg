@@ -91,6 +91,7 @@ const LIMIT: u64 = 4096;
 /// One call of the table: the inventory number, the routine, its
 /// positional arguments and its configuration (none: a function without
 /// a configuration parameter).
+#[derive(Clone)]
 struct Call {
     alg: u16,
     proc: &'static str,
@@ -1149,6 +1150,77 @@ fn every_entry_gives_the_recorded_rows_on_random_graphs() {
                 }
             }
         }
+    });
+}
+
+/// rmp #416, #418: every routine with each of its integer settings, and
+/// each integer argument, at the largest INTEGER, 2^62 and 10^18. A run
+/// ends with rows or with a refusal: never with an internal error, which a
+/// panic becomes, nor past its reservation, which `mem_check` asserts in
+/// every run. The time limit ends the runs that only repeat a round.
+#[test]
+fn every_integer_setting_is_bounded_at_its_extremes() {
+    use super::config::{COMMON, Ty};
+    const REFUSALS: [&str; 6] = ["22N11", "22G03", "22003", "25N14", "51N72", "51N73"];
+    current(async {
+        let g = Graph::new().await;
+        let mut wrong = Vec::new();
+        let mut calls = 0;
+        for call in table(&g) {
+            let entry = super::ENTRIES
+                .iter()
+                .find(|e| e.stream == call.proc || e.write == Some(call.proc));
+            let keys: Vec<&str> = COMMON
+                .iter()
+                .chain(entry.map_or(&[][..], |e| e.keys))
+                .filter(|k| matches!(k.ty, Ty::Int { .. }))
+                .map(|k| k.name)
+                .collect();
+            for x in [i64::MAX, 1 << 62, 1_000_000_000_000_000_000] {
+                let mut cases: Vec<(String, Call)> = Vec::new();
+                if let (Some(c), Some(_)) = (&call.config, entry) {
+                    for k in &keys {
+                        let mut one = call.clone();
+                        one.config = Some(crate::test_support::algo::with(c, k, int(x)));
+                        cases.push(((*k).to_string(), one));
+                    }
+                }
+                for (i, a) in call.args.iter().enumerate() {
+                    if matches!(a, Value::Int(_)) {
+                        let mut one = call.clone();
+                        one.args[i] = int(x);
+                        cases.push((format!("argument {i}"), one));
+                    }
+                }
+                for (what, one) in cases {
+                    calls += 1;
+                    let (text, ps) = text_of(&one, one.config.as_ref());
+                    let tx =
+                        g.s.begin(TransactionOptions {
+                            limits: Some(crate::Limits {
+                                time: Some(std::time::Duration::from_millis(200)),
+                                memory: Some(16 << 20),
+                                ..crate::Limits::default()
+                            }),
+                            ..TransactionOptions::default()
+                        })
+                        .await
+                        .unwrap();
+                    let out = match tx.execute(&text, ps).await {
+                        Ok(stream) => drain(stream).await,
+                        Err(e) => Err(e),
+                    };
+                    let _ = tx.rollback().await;
+                    if let Err(e) = out
+                        && !REFUSALS.contains(&e.code())
+                    {
+                        wrong.push(format!("{} {what} = {x}: {e}", one.proc));
+                    }
+                }
+            }
+        }
+        assert!(calls > 300, "{calls} calls");
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     });
 }
 

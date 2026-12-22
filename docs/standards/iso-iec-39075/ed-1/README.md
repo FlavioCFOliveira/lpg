@@ -1,6 +1,6 @@
 # ISO/IEC 39075:2024 electronic inserts (edition 1)
 
-These six files are the official electronic inserts of ISO/IEC 39075:2024 (GQL), published by ISO at <https://standards.iso.org/iso-iec/39075/ed-1/en/>. They were downloaded on 2026-10-02 (server `Last-Modified`: 2024-03-23) and are stored **unmodified**.
+These six files are the official electronic inserts of ISO/IEC 39075:2024 (GQL), published by ISO at <https://standards.iso.org/iso-iec/39075/ed-1/en/>. `.config/standards.sh` downloads them here and checks them against the SHA-256 below, taken on 2026-10-02 (server `Last-Modified`: 2024-03-23). The repository and the published crate do not carry them (user decision 2026-12-22, rmp #404).
 
 They are a supplementary source for GQLSTATUS conditions, feature identifiers and implementation-defined items. The trusted reference for GQL syntax is `opengql/grammar` (<https://github.com/opengql/grammar>), not these files.
 

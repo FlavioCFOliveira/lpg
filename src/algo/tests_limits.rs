@@ -889,3 +889,186 @@ fn k_shortest_reservation_follows_the_input() {
         assert!(large < 64 * 60_000, "{large} B for 60 000 edges");
     });
 }
+
+/// The node of uid `u`.
+async fn node(s: &Session, u: i64) -> Value {
+    let text = "MATCH (n:V) WHERE n.uid = $u RETURN n";
+    let mut found =
+        crate::test_support::algo::rows(s, text, crate::test_support::algo::param("u", int(u)))
+            .await
+            .unwrap();
+    found.remove(0).remove(0)
+}
+
+/// `(target, total cost)` of every row of `proc` from `source`, by target.
+async fn distances(s: &Session, proc: &str, config: Value) -> Vec<(i64, u64)> {
+    let entry = super::ENTRIES
+        .iter()
+        .find(|e| e.stream == proc)
+        .expect("an entry");
+    let at = |c: &str| {
+        entry
+            .stream_columns
+            .iter()
+            .position(|x| *x == c)
+            .expect("a column")
+    };
+    let (target, cost) = (at("targetNode"), at("totalCost"));
+    let (text, ps) = call_text(proc, &[], &config);
+    let (r, _) = timed(s, &text, &ps, Some(Duration::from_secs(60))).await;
+    let mut out: Vec<(i64, u64)> = r
+        .unwrap_or_else(|e| panic!("{proc} {config:?}: {e}"))
+        .iter()
+        .map(|row| match (&row[target], &row[cost]) {
+            (Value::Int(t), Value::Float(c)) => (*t, c.to_bits()),
+            other => panic!("{proc}: {other:?}"),
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+crate::test_support::lpg_test! {
+    /// rmp #412: delta-stepping reaches the nodes and gives the distances of
+    /// Dijkstra where the bucket numbers saturate or lose precision. First the
+    /// reported cases, then random graphs with weights from 1e-300 to 1e300
+    /// and `delta` from 1e-19 to 1e19, with 1 and 4 workers.
+    fn delta_stepping_equals_dijkstra_at_any_scale(ctx) {
+        use rand::RngExt;
+        const DELTA: &str = "gds.allShortestPaths.delta.stream";
+        const DIJKSTRA: &str = "gds.allShortestPaths.dijkstra.stream";
+        let chain = |weights: &[f64]| -> OracleGraph {
+            let edges = weights
+                .iter()
+                .enumerate()
+                .map(|(i, w)| (i, i + 1, vec![("weight", *w)]))
+                .collect();
+            graph(weights.len() + 1, edges)
+        };
+        let mut rng = ctx.stream("graphs");
+        let mut cases: Vec<(OracleGraph, Vec<Option<f64>>, Option<usize>)> = vec![
+            (chain(&[1e20; 19]), vec![None], Some(20)),
+            (chain(&[5e17, 30.0, 1.0]), vec![None], Some(4)),
+            (chain(&[1.0; 19]), vec![Some(1e-19)], Some(20)),
+        ];
+        for _ in 0..6 {
+            let (n, m) = (60, 240);
+            // Half the graphs mix every magnitude, half stay within a few.
+            let span = if rng.random::<bool>() { 300.0 } else { 3.0 };
+            let centre = rng.random_range(-(300.0 - span)..=300.0 - span);
+            let edges = (0..m)
+                .map(|_| {
+                    let e = centre + rng.random_range(-span..=span);
+                    let w = 10f64.powf(e) * rng.random_range(0.5..1.0);
+                    (
+                        rng.random_range(0..n),
+                        rng.random_range(0..n),
+                        vec![("weight", w)],
+                    )
+                })
+                .collect();
+            let deltas = (0..3)
+                .map(|_| Some(10f64.powf(rng.random_range(-19.0..=19.0))))
+                .collect();
+            cases.push((graph(n, edges), deltas, None));
+        }
+        current(async {
+            for (i, (g, deltas, reached)) in cases.iter().enumerate() {
+                let (_d, db, s) = loaded(g).await;
+                let base = record(&[
+                    ("sourceNode", node(&s, 0).await),
+                    ("relationshipWeightProperty", txt("weight")),
+                ]);
+                let want = distances(&s, DIJKSTRA, base.clone()).await;
+                if let Some(n) = reached {
+                    assert_eq!(want.len(), *n, "case {i}");
+                }
+                for delta in deltas {
+                    for workers in [1, 4] {
+                        let mut c = crate::test_support::algo::with(&base, "concurrency", int(workers));
+                        if let Some(d) = delta {
+                            c = crate::test_support::algo::with(&c, "delta", Value::Float(*d));
+                        }
+                        let got = distances(&s, DELTA, c).await;
+                        assert_eq!(
+                            got, want,
+                            "case {i}, delta {delta:?}, {workers} workers"
+                        );
+                    }
+                }
+                db.close().await.unwrap();
+            }
+        });
+    }
+}
+
+/// rmp #417: loops whose length is a setting stop at the time limit, and
+/// leave no temporary file open.
+#[test]
+fn loops_of_configured_length_stop_at_the_time_limit() {
+    current(async {
+        let edges = uniform(417, 40, 160)
+            .into_iter()
+            .map(|(a, b)| (a, b, vec![("weight", 1.0)]))
+            .collect();
+        let (_d, db, s) = loaded(&graph(40, edges)).await;
+        let limit = Duration::from_millis(500);
+        for (proc, config) in [
+            (
+                "gds.influenceMaximization.celf.stream",
+                record(&[
+                    ("seedSetSize", int(2)),
+                    ("monteCarloSimulations", int(i64::MAX)),
+                ]),
+            ),
+            (
+                "gds.randomWalk.stream",
+                record(&[("walkLength", int(1_000)), ("walksPerNode", int(i64::MAX))]),
+            ),
+        ] {
+            let (text, ps) = call_text(proc, &[], &config);
+            let (r, took) = timed(&s, &text, &ps, Some(limit)).await;
+            stopped(proc, r, took, limit);
+        }
+        db.close().await.unwrap();
+    });
+}
+
+/// rmp #416, #418: settings whose memory no cap can hold are refused, or
+/// bounded by the graph; none aborts the process or panics.
+#[test]
+fn huge_settings_are_refused_or_bounded() {
+    current(async {
+        let g = graph(20, (0..19).map(|i| (i, i + 1, Vec::new())).collect());
+        let (_d, db, s) = loaded(&g).await;
+        let limit = Some(Duration::from_secs(20));
+        for x in [1_000_000_000_000_000_000, 1 << 62, i64::MAX] {
+            for (proc, config) in [
+                ("gds.sllpa.stream", record(&[("maxIterations", int(x))])),
+                ("gds.randomWalk.stream", record(&[("walkLength", int(x))])),
+            ] {
+                let (text, ps) = call_text(proc, &[], &config);
+                let e = timed(&s, &text, &ps, limit).await.0.expect_err(proc);
+                assert!(["51N72", "51N73"].contains(&e.code()), "{proc} at {x}: {e}");
+            }
+        }
+        // KNN: past the number of targets, more random joins change nothing.
+        let knn = |joins: i64| {
+            record(&[
+                ("nodeProperties", txt("uid")),
+                ("topK", int(5)),
+                ("randomSeed", int(1)),
+                ("concurrency", int(1)),
+                ("randomJoins", int(joins)),
+            ])
+        };
+        let mut want = None;
+        for joins in [20, 1_000_000_000, i64::MAX] {
+            let (text, ps) = call_text("gds.knn.stream", &[], &knn(joins));
+            let got = timed(&s, &text, &ps, limit).await.0.expect("knn");
+            assert_eq!(got.len(), 100, "20 nodes with 5 neighbours each");
+            assert_eq!(&got, want.get_or_insert_with(|| got.clone()), "{joins}");
+        }
+        db.close().await.unwrap();
+    });
+}

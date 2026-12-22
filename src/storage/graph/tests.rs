@@ -400,8 +400,26 @@ mod graph {
                 .collect();
             tx.commit().unwrap();
             let mut m = Edges::new();
+            // The precondition of each round below: more than 50 of its
+            // expansions return edges. A round's own churn may delete live
+            // edges, so the workload grows until the round has them
+            // (rmp #403: 46 for seed 4DC165D5EF297C9C after 30 rounds).
+            let nonempty_of = |m: &Edges| {
+                let mut n = 0;
+                for &node in &nodes {
+                    for dir in [OUT, IN] {
+                        for ty in [None, Some(t[0]), Some(t[1]), Some(t[2])] {
+                            n += usize::from(!model_expand(m, node, dir, ty).is_empty());
+                        }
+                    }
+                }
+                n
+            };
             churn(&e, &mut rng, &nodes, &t, &mut m, 30);
             for iso in [Isolation::Snapshot, Isolation::Serializable] {
+                while nonempty_of(&m) <= 50 {
+                    churn(&e, &mut rng, &nodes, &t, &mut m, 1);
+                }
                 let mut s = e.begin(iso).unwrap();
                 let at_s = m.clone();
                 churn(&e, &mut rng, &nodes, &t, &mut m, 20);
@@ -1494,58 +1512,55 @@ fn shuttle_graph_writers_and_checkpoints_keep_the_statistics_exact() {
     use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
     use crate::tx::Isolation;
     use crate::tx::tests::{db, reopen};
-    // 4 MiB stacks, as the harness's: the default 60 KiB stack overflows
-    // (SIGSEGV, measured 2026-12-20 at `c587235`).
-    ::shuttle::Runner::new(
-        ::shuttle::scheduler::RandomScheduler::new(300),
-        crate::test_support::concurrent::shuttle_config(),
-    )
-    .run(|| {
-        let (d, e) = db();
-        let l = e.token(TokenKind::Label, "L").unwrap();
-        let ty = e.token(TokenKind::EdgeType, "T").unwrap();
-        let mut tx = e.begin(Isolation::Serializable).unwrap();
-        let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
-        let hub = tx.create_node(&g, &[], &[]).unwrap();
-        tx.commit().unwrap();
-        ::shuttle::thread::scope(|s| {
-            for _ in 0..2 {
-                let e = &e;
-                s.spawn(move || {
-                    for _ in 0..2 {
-                        let mut tx = e.begin(Isolation::Serializable).unwrap();
-                        let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
-                        let n = tx.create_node(&g, &[l], &[]).unwrap();
-                        tx.create_edge(&g, n, hub, ty, &[]).unwrap();
-                        tx.commit().unwrap();
+    crate::test_support::concurrent::check_random(
+        || {
+            let (d, e) = db();
+            let l = e.token(TokenKind::Label, "L").unwrap();
+            let ty = e.token(TokenKind::EdgeType, "T").unwrap();
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+            let hub = tx.create_node(&g, &[], &[]).unwrap();
+            tx.commit().unwrap();
+            ::shuttle::thread::scope(|s| {
+                for _ in 0..2 {
+                    let e = &e;
+                    s.spawn(move || {
+                        for _ in 0..2 {
+                            let mut tx = e.begin(Isolation::Serializable).unwrap();
+                            let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+                            let n = tx.create_node(&g, &[l], &[]).unwrap();
+                            tx.create_edge(&g, n, hub, ty, &[]).unwrap();
+                            tx.commit().unwrap();
+                        }
+                    });
+                }
+                s.spawn(|| {
+                    // The hub gains a label while edges reach it: the
+                    // committer counts its edges inside the serial section.
+                    let mut tx = e.begin(Isolation::Snapshot).unwrap();
+                    let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
+                    tx.add_label(&g, hub, l).unwrap();
+                    match tx.commit() {
+                        Ok(_) | Err(crate::storage::error::Error::Serialization) => {}
+                        Err(other) => panic!("{other:?}"),
                     }
                 });
-            }
-            s.spawn(|| {
-                // The hub gains a label while edges reach it: the
-                // committer counts its edges inside the serial section.
-                let mut tx = e.begin(Isolation::Snapshot).unwrap();
-                let g = tx.graph(DEFAULT_GRAPH_ID).unwrap();
-                tx.add_label(&g, hub, l).unwrap();
-                match tx.commit() {
-                    Ok(_) | Err(crate::storage::error::Error::Serialization) => {}
-                    Err(other) => panic!("{other:?}"),
-                }
+                s.spawn(|| {
+                    e.checkpoint().unwrap();
+                });
             });
-            s.spawn(|| {
-                e.checkpoint().unwrap();
-            });
-        });
-        let exact = |e: &Engine| {
-            let got = e.core().catalog.stats().exact();
-            assert_eq!(got, recount(e.core()).unwrap());
-            let p = e.check_integrity().unwrap();
-            assert!(p.is_empty(), "{p:?}");
-        };
-        exact(&e);
-        e.close().unwrap();
-        let e = reopen(d.path());
-        exact(&e);
-        e.close().unwrap();
-    });
+            let exact = |e: &Engine| {
+                let got = e.core().catalog.stats().exact();
+                assert_eq!(got, recount(e.core()).unwrap());
+                let p = e.check_integrity().unwrap();
+                assert!(p.is_empty(), "{p:?}");
+            };
+            exact(&e);
+            e.close().unwrap();
+            let e = reopen(d.path());
+            exact(&e);
+            e.close().unwrap();
+        },
+        300,
+    );
 }

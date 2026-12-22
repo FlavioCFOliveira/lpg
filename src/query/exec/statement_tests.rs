@@ -421,3 +421,82 @@ fn epoch_construction_errors() {
         "22G05"
     );
 }
+
+/// rmp #417: the items of a row's `SET` or `REMOVE` are written together,
+/// and give what writing them one after the other gives: an item reads
+/// what the items before it wrote, also through another variable of the
+/// same element, and items may alternate between more elements than are
+/// held at once.
+#[test]
+fn items_of_a_row_are_written_together() {
+    let (_d, e) = db();
+    rows(
+        &e,
+        "INSERT (:S {id: 0, a: 1, b: 2})-[:T {w: 1}]->(:S {id: 1})",
+    );
+    // Every kind of item on one node, which two variables name.
+    let r = rows(
+        &e,
+        "MATCH (n:S), (m:S) WHERE n.id = 0 AND m.id = 0 \
+         SET n.a = 10, m.c = n.a + 1, n:X, n.b = NULL, m.d = 4, m:X \
+         RETURN n.a AS a, n.b AS b, n.c AS c, m.d AS d",
+    );
+    assert_eq!(r, vec![vec![int(10), Value::Null, int(11), int(4)]]);
+    assert_eq!(
+        rows(&e, "MATCH (n:X&S) RETURN n.id AS id, n.c AS c"),
+        vec![vec![int(0), int(11)]]
+    );
+    // One element by two names: still one assignment per property.
+    for set in [
+        "n.a = 1, m.a = 2",
+        "n = {a: 1}, m.b = 2",
+        "n.b = 2, m = {a: 1}",
+    ] {
+        let gql = format!("MATCH (n:S), (m:S) WHERE n.id = 0 AND m.id = 0 SET {set}");
+        assert_eq!(error(&e, &gql).code(), "22G0M", "{set}");
+    }
+    // An edge, and the removal of properties and of a label.
+    rows(&e, "MATCH ()-[t:T]->() SET t.w = 2, t.v = t.w + 1");
+    assert_eq!(
+        rows(&e, "MATCH ()-[t:T]->() RETURN t.w AS w, t.v AS v"),
+        vec![vec![int(2), int(3)]]
+    );
+    rows(
+        &e,
+        "MATCH (n:X)-[t:T]->() REMOVE n.a, n:X, n.c, t.w, n.none, n:None",
+    );
+    assert_eq!(
+        rows(
+            &e,
+            "MATCH (n:S)-[t:T]->() \
+             RETURN n.a AS a, n.c AS c, n.d AS d, t.w AS w, t.v AS v, n IS X AS x"
+        ),
+        vec![vec![
+            Value::Null,
+            Value::Null,
+            int(4),
+            Value::Null,
+            int(3),
+            Value::Bool(false)
+        ]]
+    );
+    // Twelve nodes, two rounds of items over them.
+    let nodes: Vec<String> = (0..12).map(|i| format!("(n{i}:R {{id: {i}}})")).collect();
+    let round = |p: &str| -> Vec<String> { (0..12).map(|i| format!("n{i}.{p} = {i}")).collect() };
+    rows(
+        &e,
+        &format!(
+            "INSERT {} SET {}, {}",
+            nodes.join(", "),
+            round("p").join(", "),
+            round("q").join(", ")
+        ),
+    );
+    assert_eq!(
+        rows(
+            &e,
+            "MATCH (n:R) WHERE n.p = n.id AND n.q = n.id RETURN count(*) AS c"
+        ),
+        vec![vec![int(12)]]
+    );
+}

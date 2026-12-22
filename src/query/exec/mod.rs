@@ -499,6 +499,16 @@ impl State {
         Ok(())
     }
 
+    /// Runs the status check now: before a step that takes long whatever its
+    /// place in the loop.
+    ///
+    /// # Errors
+    ///
+    /// The status check's error.
+    pub(crate) fn check_now(&self) -> Result<(), Error> {
+        self.check.as_ref().map_or(Ok(()), |c| c(self.iterations))
+    }
+
     /// The argument row: the innermost `Apply`'s, or a row of NULLs.
     pub(crate) fn argument(&self) -> Vec<Value> {
         self.args
@@ -566,7 +576,9 @@ impl Held {
     ///
     /// 51N72 when the memory cap refuses the reservation after the merges.
     pub(crate) fn grow(&mut self, cx: &mut Cx<'_>, bytes: u64) -> Result<(), Error> {
-        self.used += bytes;
+        // Saturating: a sum past `u64` is refused below, where a wrapped one
+        // would be granted (rmp #416).
+        self.used = self.used.saturating_add(bytes);
         let have = self.res.as_ref().map_or(0, Reservation::bytes);
         if self.used > have {
             let need = (self.used - have).max(CHUNK);

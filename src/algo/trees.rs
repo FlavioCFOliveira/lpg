@@ -514,11 +514,18 @@ fn pow_mod(mut b: u64, mut e: u64, m: u64) -> u64 {
 
 /// The determinant of the integer matrix `a` (`k × k`, row major)
 /// modulo the prime `m`, by Gaussian elimination.
-fn det_mod(a: &[i64], k: usize, m: u64) -> u64 {
+///
+/// `go_on` is asked in the outer loop and ends the work early with an
+/// unfinished result, which the caller then discards
+/// ([`super::sched::Sched::go_on`], rmp #417).
+fn det_mod(a: &[i64], k: usize, m: u64, go_on: &dyn Fn() -> bool) -> u64 {
     let mm = u128::from(m);
     let mut x: Vec<u64> = a.iter().map(|v| v.rem_euclid(m as i64) as u64).collect();
     let mut det = 1u64;
     for c in 0..k {
+        if !go_on() {
+            return 0;
+        }
         let Some(piv) = (c..k).find(|r| x[r * k + c] != 0) else {
             return 0;
         };
@@ -547,10 +554,11 @@ fn det_mod(a: &[i64], k: usize, m: u64) -> u64 {
 }
 
 /// The count of ALG-151 from the reduced Laplacian `a` (module
-/// documentation): `Ok(None)` when it exceeds `i64::MAX`.
-pub(crate) fn exact_det(a: &[i64], k: usize) -> Option<i64> {
-    let r1 = det_mod(a, k, PRIMES[0]);
-    let r2 = det_mod(a, k, PRIMES[1]);
+/// documentation): `None` when it exceeds `i64::MAX`. `go_on` as in
+/// [`det_mod`].
+pub(crate) fn exact_det(a: &[i64], k: usize, go_on: &dyn Fn() -> bool) -> Option<i64> {
+    let r1 = det_mod(a, k, PRIMES[0], go_on);
+    let r2 = det_mod(a, k, PRIMES[1], go_on);
     trace!("residue", "{r1} {r2}");
     let (p1, p2) = (u128::from(PRIMES[0]), u128::from(PRIMES[1]));
     // x = r1 + p1 · ((r2 − r1) · p1⁻¹ mod p2)
@@ -620,7 +628,9 @@ fn count_spanning_trees<I: Ix>(
             }
         }
         r.mem.check_now()?;
-        exact_det(&a, k).ok_or_else(|| {
+        let det = exact_det(&a, k, &|| r.sched.go_on());
+        r.sched.status()?;
+        det.ok_or_else(|| {
             Error::new(
                 codes::C22003,
                 "numeric value out of range: the number of spanning trees exceeds the INTEGER range",
@@ -1228,26 +1238,32 @@ mod tests {
     /// residues' modulus, and counts above the INTEGER range.
     #[test]
     fn exact_determinants() {
-        assert_eq!(det_mod(&[0, 1, 1, 0], 2, PRIMES[0]), PRIMES[0] - 1);
-        assert_eq!(det_mod(&[0, 0, 0, 1], 2, PRIMES[0]), 0);
+        assert_eq!(
+            det_mod(&[0, 1, 1, 0], 2, PRIMES[0], &|| true),
+            PRIMES[0] - 1
+        );
+        assert_eq!(det_mod(&[0, 0, 0, 1], 2, PRIMES[0], &|| true), 0);
         // det = 2a − 1 = i64::MAX for a = 2^62; the diagonal's product
         // 2^124 exceeds the modulus, so nalgebra's estimate decides.
         let a = 1i64 << 62;
-        assert_eq!(exact_det(&[a, -(a - 1), -(a - 1), a], 2), Some(i64::MAX));
+        assert_eq!(
+            exact_det(&[a, -(a - 1), -(a - 1), a], 2, &|| true),
+            Some(i64::MAX)
+        );
         // K_40: 40^38 spanning trees.
         let n = 39;
         let mut m = vec![-1i64; n * n];
         for i in 0..n {
             m[i * n + i] = 39;
         }
-        assert_eq!(exact_det(&m, n), None);
+        assert_eq!(exact_det(&m, n, &|| true), None);
         // K_17: Cayley's 17^15, above 2^53.
         let n = 16;
         let mut m = vec![-1i64; n * n];
         for i in 0..n {
             m[i * n + i] = 16;
         }
-        assert_eq!(exact_det(&m, n), Some(17i64.pow(15)));
+        assert_eq!(exact_det(&m, n, &|| true), Some(17i64.pow(15)));
     }
 
     /// ALG-154's growth merges a negative edge's ends first.

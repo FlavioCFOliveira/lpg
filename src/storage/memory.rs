@@ -472,7 +472,7 @@ mod tests {
     #[cfg(all(shuttle, not(loom)))]
     #[test]
     fn shuttle_concurrent_charges_never_exceed_the_cap() {
-        shuttle::check_random(
+        crate::test_support::concurrent::check_random(
             || {
                 let a = MemoryAccountant::new(10);
                 let threads: Vec<_> = (0..3u64)

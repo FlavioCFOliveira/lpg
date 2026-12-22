@@ -92,6 +92,9 @@ pub(crate) struct Sched {
     concurrency: usize,
     parallel: bool,
     check: Option<Check>,
+    /// The error of a check inside a block ([`Sched::go_on`]), until
+    /// [`Sched::status`] or the end of the call takes it.
+    stopped: Mutex<Option<Error>>,
     /// The key the worker-count probe records under ([`probe`]).
     #[cfg(test)]
     pub(crate) probe: Option<String>,
@@ -107,6 +110,7 @@ impl Clone for Sched {
             concurrency: self.concurrency,
             parallel: self.parallel,
             check: self.check.clone(),
+            stopped: Mutex::new(None),
             #[cfg(test)]
             probe: self.probe.clone(),
         }
@@ -147,6 +151,7 @@ impl Sched {
             concurrency,
             parallel,
             check,
+            stopped: Mutex::new(None),
             #[cfg(test)]
             probe: None,
         }
@@ -209,6 +214,41 @@ impl Sched {
         mem.grow(shared.saturating_add(k.saturating_mul(per_worker)))?;
         self.workers.store(k, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Whether the statement may go on: the status check for a loop inside
+    /// a block whose length depends on the configuration, not on the block
+    /// (rmp #417). At `false` the caller leaves the block at once with
+    /// whatever it holds; the call that runs the blocks then fails with the
+    /// check's error, and outside such a call [`Sched::status`] does.
+    pub(crate) fn go_on(&self) -> bool {
+        match self.check.as_ref().map_or(Ok(()), |c| c(0)) {
+            Ok(()) => true,
+            Err(e) => {
+                self.stopped
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get_or_insert(e);
+                false
+            }
+        }
+    }
+
+    /// The error a [`Sched::go_on`] kept.
+    ///
+    /// # Errors
+    ///
+    /// That error: 25N14, or the cancellation's.
+    pub(crate) fn status(&self) -> Result<(), Error> {
+        match self
+            .stopped
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 
     /// The node indexes of block `b`.
@@ -422,7 +462,7 @@ impl Sched {
         }
         match failure.into_inner().unwrap_or_else(PoisonError::into_inner) {
             Some(e) => Err(e),
-            None => Ok(()),
+            None => self.status(),
         }
     }
 }

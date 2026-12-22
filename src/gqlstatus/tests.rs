@@ -32,7 +32,7 @@ fn insert() -> String {
     std::fs::read_to_string(
         manifest_dir().join("docs/standards/iso-iec-39075/ed-1/ISO_IEC_39075(en)-conditions.xml"),
     )
-    .expect("the conditions insert")
+    .expect("the conditions insert, which `.config/standards.sh` downloads")
 }
 
 fn severity_for(category: &str) -> &'static str {

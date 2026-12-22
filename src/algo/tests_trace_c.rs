@@ -313,9 +313,15 @@ fn blossom_never_allocates_blossom_n() {
 fn count_spanning_trees_decides_exactly() {
     const P1: i64 = 2_305_843_009_213_693_951;
     const P2: i64 = 4_611_686_018_427_387_847;
-    assert_eq!(super::trees::exact_det(&[P1, -1, -1, P2 + 1], 2), None);
+    assert_eq!(
+        super::trees::exact_det(&[P1, -1, -1, P2 + 1], 2, &|| true),
+        None
+    );
     // det = P1 - 1 itself, with a bound below M: exact.
-    assert_eq!(super::trees::exact_det(&[P1 - 1, 0, 0, 1], 2), Some(P1 - 1));
+    assert_eq!(
+        super::trees::exact_det(&[P1 - 1, 0, 0, 1], 2, &|| true),
+        Some(P1 - 1)
+    );
     current(async {
         let all = reference();
         for name in [
