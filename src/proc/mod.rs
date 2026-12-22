@@ -13,8 +13,9 @@
 //!   once per input row, with a context ([`ReadContext`],
 //!   [`WriteContext`]) that gives the caller's transaction and snapshot
 //!   through nested GQL, the cancellation status and the memory tracker.
-//!   The rows it returns are pulled one batch at a time and charged to
-//!   the memory cap while the batch is held; memory the routine allocates
+//!   The rows it returns are pulled one batch at a time, a batch of large
+//!   values ending early, and charged to the memory cap while a batch
+//!   shares them; memory the routine allocates
 //!   on its own is not (FR-LIM-006).
 //! * **Read-only** is enforced three ways (TS-24): [`ReadContext`] has no
 //!   write method; the binder rejects a read-write routine in a query,

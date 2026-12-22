@@ -25,7 +25,9 @@
 //!   arena or the index is full and cannot grow, the index is sorted (keys
 //!   compared in place, no allocation) and the records are written in that
 //!   order to a spill file ([`super::spill`]), the run. A record larger
-//!   than the arena is written as a run of its own.
+//!   than the arena is written as a run of its own. The sort of an index
+//!   whose records hold a key above 1 024 bytes calls [`Budget::walked`]
+//!   with the bytes its comparisons read (rmp #417).
 //! - **Merge.** If everything fit in memory, the arena is returned in index
 //!   order and no file is written. Otherwise runs are combined by a k-way
 //!   merge on a tree of losers ([`Losers`]), which compares the runs'
@@ -206,6 +208,76 @@ impl Entry {
             .then_with(|| key_cmp(record(arena, self.at).0, record(arena, other.at).0))
     }
 }
+
+/// The longest key of a run that the standard library's sort orders alone
+/// ([`Sorter::sort_index`]): the longest of an index build or a fast load.
+const LONG_KEY: usize = MAX_KEY;
+
+/// The least bytes a comparison counts for in [`Budget::walked`].
+const LEAST_COMPARED: usize = 16;
+
+/// Whether the key of `x` comes after the key of `y`, whose prefixes tie,
+/// once `b` was told of the bytes the comparison may read.
+fn after<B: Budget>(
+    x: Entry,
+    y: Entry,
+    arena: &[u8],
+    b: &mut B,
+) -> std::result::Result<bool, B::Error> {
+    let (x, y) = (record(arena, x.at).0, record(arena, y.at).0);
+    b.walked(x.len().min(y.len()).max(LEAST_COMPARED) as u64)?;
+    Ok(key_cmp(x, y).is_gt())
+}
+
+/// Sorts `v`, entries of equal prefixes, by key: a heapsort (Knuth, TAOCP
+/// vol. 3, 2nd ed., 5.2.3, Algorithm H), which can stop at any comparison
+/// and needs no memory. A comparator given to the standard library's sort
+/// cannot return an error, and that sort may panic on an order that
+/// changes while it runs.
+///
+/// # Errors
+///
+/// The status check's, from [`Budget::walked`]; `v` then holds the same
+/// entries in no particular order.
+fn sort_tied<B: Budget>(
+    v: &mut [Entry],
+    arena: &[u8],
+    b: &mut B,
+) -> std::result::Result<(), B::Error> {
+    for i in (0..v.len() / 2).rev() {
+        sift_down(v, i, arena, b)?;
+    }
+    for end in (1..v.len()).rev() {
+        v.swap(0, end);
+        sift_down(&mut v[..end], 0, arena, b)?;
+    }
+    Ok(())
+}
+
+/// Moves the entry at `at` of the heap `v`, largest key first, down to its
+/// place.
+fn sift_down<B: Budget>(
+    v: &mut [Entry],
+    mut at: usize,
+    arena: &[u8],
+    b: &mut B,
+) -> std::result::Result<(), B::Error> {
+    loop {
+        let mut child = 2 * at + 1;
+        if child >= v.len() {
+            return Ok(());
+        }
+        if child + 1 < v.len() && after(v[child + 1], v[child], arena, b)? {
+            child += 1;
+        }
+        if !after(v[child], v[at], arena, b)? {
+            return Ok(());
+        }
+        v.swap(at, child);
+        at = child;
+    }
+}
+
 /// Memory charged for one merge entry besides a key of the longest key's
 /// length (module documentation, Merge).
 const HEAP_EXTRA: usize = 64;
@@ -587,7 +659,7 @@ impl Sorter {
     /// [`Error::InvalidArgument`] for a key longer than the sort accepts or
     /// a value of 4 GiB or more; [`Error::Io`] if a run cannot be written
     /// (ENOSPC included); the budget's errors, among them its refusal of
-    /// the 64 KiB minimum.
+    /// the 64 KiB minimum, and its status check's.
     pub(crate) fn push_in<B: Budget>(
         &mut self,
         key: &[u8],
@@ -602,7 +674,7 @@ impl Sorter {
         }
         let len = HEAD + key.len() + value.len();
         if !self.fits(len) && !self.grow_for(len, b)? {
-            self.spill()?;
+            self.spill(b)?;
             if !self.fits(len) {
                 self.write_alone(key, value)?;
                 self.note(key, len);
@@ -734,10 +806,37 @@ impl Sorter {
     /// tasks as the task budget grants now sorting them
     /// ([`crate::workers::run_shared`]); [`Sorter::parts`] then holds the
     /// end of each part.
-    fn sort_index(&mut self) {
+    ///
+    /// A run that may hold a key above [`LONG_KEY`] is one part, sorted
+    /// first by the prefixes in the entries, then, where they tie, by the
+    /// whole keys, each comparison counted in [`Budget::walked`] by the
+    /// bytes it may read (rmp #417): a stop does not wait for the rest of
+    /// the sort. PostgreSQL's sort is interruptible alike
+    /// (`ST_CHECK_FOR_INTERRUPTS`, R-PG @ `0fd30e2`
+    /// `src/include/lib/sort_template.h:311-333`, defined by
+    /// `src/backend/utils/sort/tuplesort.c:493`), by comparisons.
+    ///
+    /// PERF: a sort without such a key pays one test per run; its
+    /// comparisons count nothing.
+    ///
+    /// # Errors
+    ///
+    /// The status check's, from [`Budget::walked`].
+    fn sort_index<B: Budget>(&mut self, b: &mut B) -> std::result::Result<(), B::Error> {
         let arena = &self.arena;
         let index = &mut self.index;
         let n = index.len();
+        if self.longest_key > LONG_KEY {
+            index.sort_unstable_by_key(|e| (e.hi, e.lo));
+            for tied in index.chunk_by_mut(|x, y| (x.hi, x.lo) == (y.hi, y.lo)) {
+                sort_tied(tied, arena, b)?;
+            }
+            self.parts.clear();
+            if n > 0 {
+                self.parts.push(n);
+            }
+            return Ok(());
+        }
         let parts = match &self.tasks {
             Some(t) => t.limit().min(n / MIN_PART).max(1),
             None => 1,
@@ -779,17 +878,28 @@ impl Sorter {
             end = (end + size).min(n);
             self.parts.push(end);
         }
+        Ok(())
     }
 
-    /// Writes the arena, sorted, as a new run: in key ranges, one file per
-    /// range written by a pool task of its own, when the index was sorted in
-    /// several parts and the write buffer holds a block per range
-    /// ([`Sorter::spill_ranges`]); else as one file.
-    fn spill(&mut self) -> Result<()> {
+    /// Sorts the arena's index ([`Sorter::sort_index`]) and writes it as a
+    /// new run ([`Sorter::write_run`]).
+    ///
+    /// # Errors
+    ///
+    /// As both.
+    fn spill<B: Budget>(&mut self, b: &mut B) -> std::result::Result<(), B::Error> {
         if self.index.is_empty() {
             return Ok(());
         }
-        self.sort_index();
+        self.sort_index(b)?;
+        Ok(self.write_run()?)
+    }
+
+    /// Writes the arena, whose index is sorted, as a new run: in key ranges,
+    /// one file per range written by a pool task of its own, when the index
+    /// was sorted in several parts and the write buffer holds a block per
+    /// range ([`Sorter::spill_ranges`]); else as one file.
+    fn write_run(&mut self) -> Result<()> {
         let (out, _, _) = split(self.memory as usize, self.rec);
         let ranges = self.parts.len().min(out.max(BLOCK) / BLOCK);
         if ranges > 1 {
@@ -834,7 +944,7 @@ impl Sorter {
         self.index.reserve_exact(index);
     }
 
-    /// [`Sorter::spill`] in `ranges` key ranges (rmp #216, #219): the
+    /// [`Sorter::write_run`] in `ranges` key ranges (rmp #216, #219): the
     /// splitting keys are chosen by regular sampling of the sorted parts,
     /// as Parallel Sorting by Regular Sampling does (Shi and Schaeffer,
     /// "Parallel sorting by regular sampling", J. Parallel Distrib.
@@ -1016,7 +1126,7 @@ impl Sorter {
         b: &mut B,
     ) -> std::result::Result<Sorted, B::Error> {
         if self.runs.is_empty() {
-            self.sort_index();
+            self.sort_index(b)?;
             let parts = PartMerge::new(&self.parts, &self.arena, &self.index);
             return Ok(Sorted {
                 inner: Inner::Memory { parts, last: None },
@@ -1026,7 +1136,7 @@ impl Sorter {
                 records: self.records,
             });
         }
-        self.spill()?;
+        self.spill(b)?;
         // The arena, the index and the writer's buffer are no longer
         // needed: their bytes become read buffers.
         self.arena = Vec::new();
@@ -1349,13 +1459,19 @@ struct Batch {
 /// ([`crate::workers`]); the reader starts the next task when it hands a
 /// batch back. Dropping the reader waits for a running task to end and
 /// then drops the sort, which removes the runs.
+///
+/// A task holds the engine's core only inside [`put`], while it reserves
+/// memory, so none holds it once the reader is dropped. The owner of the
+/// reader, a load or the build of a projection, drops it before it returns,
+/// and the database's `close` waits for that operation or transaction: no
+/// task outlives `close` with the core and its `LOCK` (rmp #413).
 pub(crate) struct Prefetched {
     ahead: Arc<Ahead>,
     pool: &'static rayon_core::ThreadPool,
     /// The budget a merge task takes a token of; `None`: no budget.
     tasks: Option<crate::workers::Tasks>,
-    /// Weak: a stream held past `close` must not keep the database's files
-    /// open ([`super::spill::SpillDir`]).
+    /// Weak: the reader itself does not keep the database's files open
+    /// ([`super::spill::SpillDir`]).
     core: Weak<super::engine::Core>,
     batch: usize,
     tx: Sender<Filled>,

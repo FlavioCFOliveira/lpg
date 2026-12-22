@@ -892,3 +892,161 @@ lpg_test! {
         }
     }
 }
+
+lpg_test! {
+    /// rmp #413: a merge task holds the engine's core only while it reserves
+    /// memory for a record longer than a batch, and dropping the reader waits
+    /// for the task. The database therefore closes and opens again at once
+    /// after a reader is dropped wherever its task is.
+    fn dropping_a_reader_merged_ahead_leaves_no_task_with_the_engine(ctx) {
+        let dir = ctx.temp_dir().to_path_buf();
+        let mut e = engine(&dir, crate::test_support::no_flush());
+        for round in 0..24usize {
+            let mut b = Counted {
+                quota: 64 << 20,
+                granted: 0,
+            };
+            let mut s = e.op_sorter();
+            for i in 0..32u8 {
+                // Every record is longer than a batch.
+                s.push_in(&[i], &[i; 16 << 10], &mut b).unwrap();
+            }
+            let Ok(mut p) = s.finish_in(&mut b).unwrap().prefetch(&e, 4096, true, None) else {
+                panic!("merged ahead");
+            };
+            for i in 0..round % 6 {
+                let (k, _) = p.next_record().unwrap().unwrap();
+                assert_eq!(k, [i as u8]);
+            }
+            drop(p);
+            e.close().unwrap();
+            e = Engine::open(
+                &dir,
+                crate::test_support::no_flush(),
+                CAP,
+                Arc::new(RecordingSink::default()),
+            )
+            .unwrap();
+        }
+    }
+}
+
+/// A budget that grants up to `quota` bytes and counts the bytes it is told
+/// of, whose status check fails once they pass `stop`.
+struct Stopping {
+    quota: u64,
+    granted: u64,
+    walked: u64,
+    stop: u64,
+}
+
+impl Stopping {
+    fn new(quota: u64, stop: u64) -> Stopping {
+        Stopping {
+            quota,
+            granted: 0,
+            walked: 0,
+            stop,
+        }
+    }
+}
+
+impl Budget for Stopping {
+    type Error = Error;
+
+    fn try_grow(&mut self, bytes: u64) -> Result<bool> {
+        if self.granted + bytes > self.quota {
+            return Ok(false);
+        }
+        self.granted += bytes;
+        Ok(true)
+    }
+
+    fn must_grow(&mut self, bytes: u64) -> Result<()> {
+        self.granted += bytes;
+        Ok(())
+    }
+
+    fn walked(&mut self, bytes: u64) -> Result<()> {
+        self.walked += bytes;
+        if self.walked > self.stop {
+            return Err(Error::Stopped(crate::tx::status::Reason::Cancelled));
+        }
+        Ok(())
+    }
+}
+
+lpg_test! {
+    /// rmp #417: the in-memory sort of long keys that tie in their prefixes
+    /// tells its budget of the bytes it compares, and stops at the first
+    /// comparison after the status check fails, whether the input ends or a
+    /// run is spilled. Left alone, it returns the byte order, short keys and
+    /// equal keys among the long ones. Keys of at most 1 024 bytes count
+    /// nothing.
+    fn a_sort_of_long_keys_stops_within_the_bytes_it_compares(ctx) {
+        const KEY: usize = 128 << 10;
+        const MIB: u64 = 1 << 20;
+        let dir = ctx.temp_dir().to_path_buf();
+        let e = engine(dir.as_path(), crate::test_support::no_flush());
+        let mut rng = ctx.stream("keys");
+        let mut input: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        for i in 0..64u8 {
+            // The keys differ in their last bytes only; some are equal.
+            let mut k = vec![b'k'; KEY];
+            k[KEY - 1] = rng.random_range(0..32);
+            input.push((k, vec![i]));
+        }
+
+        // In memory: the comparisons of the whole sort pass 8 MiB.
+        let mut b = Stopping::new(1 << 30, 4 * MIB);
+        let mut sorter = e.op_sorter();
+        for (k, v) in &input {
+            sorter.push_in(k, v, &mut b).unwrap();
+        }
+        assert_eq!((sorter.runs(), b.walked), (0, 0));
+        let r = sorter.finish_in(&mut b).map(drop);
+        assert!(matches!(r, Err(Error::Stopped(_))), "{r:?}");
+        assert!(b.walked <= 4 * MIB + KEY as u64, "{} B", b.walked);
+
+        // The sort of the first run, before it is written.
+        let mut b = Stopping::new(4 * MIB, MIB / 2);
+        let mut sorter = e.op_sorter();
+        let r = input.iter().try_for_each(|(k, v)| sorter.push_in(k, v, &mut b));
+        assert!(matches!(r, Err(Error::Stopped(_))), "{r:?}");
+        assert_eq!(sorter.runs(), 0);
+        assert!(b.walked <= MIB / 2 + KEY as u64, "{} B", b.walked);
+        drop(sorter);
+
+        // Left alone, with keys of every length among them.
+        for _ in 0..500 {
+            let mut k = vec![b'k'; rng.random_range(0..2_000)];
+            if let Some(last) = k.last_mut() {
+                *last = rng.random();
+            }
+            input.push((k, Vec::new()));
+        }
+        let mut b = Stopping::new(1 << 30, u64::MAX);
+        let mut sorter = e.op_sorter();
+        for (k, v) in &input {
+            sorter.push_in(k, v, &mut b).unwrap();
+        }
+        let mut out = drain_all(sorter.finish_in(&mut b).unwrap());
+        assert!(b.walked > 8 * MIB, "{} B", b.walked);
+        assert!(out.is_sorted_by(|x, y| x.0 <= y.0));
+        out.sort();
+        input.sort();
+        assert!(out == input);
+
+        // Short keys count nothing.
+        let mut b = Stopping::new(1 << 30, 0);
+        let mut sorter = e.op_sorter();
+        for i in 0..2_000u32 {
+            let mut k = vec![b'k'; 1_020];
+            k.extend(i.reverse_bits().to_be_bytes());
+            sorter.push_in(&k, b"", &mut b).unwrap();
+        }
+        let out = drain_all(sorter.finish_in(&mut b).unwrap());
+        assert!(out.len() == 2_000 && out.is_sorted());
+        assert_eq!(b.walked, 0);
+    }
+}
