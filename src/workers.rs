@@ -247,7 +247,7 @@ pub(crate) fn run_shared(k: usize, tasks: Option<&Tasks>, body: impl Fn(usize) +
                 },
                 None => None,
             };
-            s.spawn(move |_| {
+            let task = move |_: &rayon_core::Scope<'_>| {
                 let _statement = crate::storage::counters::enter_statement(statement);
                 #[cfg(test)]
                 assert!(
@@ -256,7 +256,15 @@ pub(crate) fn run_shared(k: usize, tasks: Option<&Tasks>, body: impl Fn(usize) +
                 );
                 body(w);
                 drop(token);
-            });
+            };
+            // The allocation counter is per thread. What `spawn` allocates
+            // here, a box and at times a block of the pool's queue, is freed
+            // on a pool thread and would stay on this thread's count for ever
+            // (rmp #416). The task runs, and is counted, on the pool's thread.
+            #[cfg(test)]
+            allocation_counter::opt_out(|| s.spawn(task));
+            #[cfg(not(test))]
+            s.spawn(task);
             ran += 1;
         }
         body(0);

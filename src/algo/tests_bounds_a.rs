@@ -137,6 +137,16 @@ impl Lab {
         Value::Node(found.0)
     }
 
+    /// The uid of the node that a row names by a value or an identifier.
+    fn uid(&self, v: &Value) -> usize {
+        let id = match v {
+            Value::Node(id) => *id,
+            Value::Int(id) => id.cast_unsigned(),
+            other => panic!("not a node: {other:?}"),
+        };
+        self.nodes.iter().find(|n| n.0 == id).expect("a node").1
+    }
+
     /// The outcome of `proc` in a transaction with `limits`.
     async fn call(
         &self,
@@ -1055,8 +1065,7 @@ fn the_heap_of_weighted_betweenness_takes_no_memory_per_edge() {
             // Every shortest path follows the chain: node `i` lies between
             // the `i` nodes before it and the `N - 1 - i` after it.
             for r in got.expect("the scores") {
-                let i = lab.nodes.iter().find(|x| Value::Node(x.0) == r[0]);
-                let i = i.expect("a node").1;
+                let i = lab.uid(&r[0]);
                 assert_eq!(r[1], Value::Float((i * (N - 1 - i)) as f64), "node {i}");
             }
         }
@@ -1105,11 +1114,10 @@ fn the_candidates_of_clique_counting_stay_within_the_memory_limit() {
             let got = got.expect("the counts");
             assert_eq!(got.len(), 4 + LEAVES);
             for r in got {
-                let i = lab.nodes.iter().find(|x| Value::Node(x.0) == r[0]);
                 // Cliques of 3, 4 and 5 nodes with the node: the other hubs
                 // chosen, with a leaf or without one.
                 let l = LEAVES as i64;
-                let want = if i.expect("a node").1 < 4 {
+                let want = if lab.uid(&r[0]) < 4 {
                     [3 + 3 * l, 1 + 3 * l, l]
                 } else {
                     [6, 4, 1]

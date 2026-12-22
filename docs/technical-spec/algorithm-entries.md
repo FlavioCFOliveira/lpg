@@ -273,7 +273,7 @@ Rule: TS-25 Memory ([algorithms.md](algorithms.md#ts-25-graph-algorithms)). Sour
 | 083 | Weakly connected components | B | `labels`, `next` O(N) | `components.rs:370-374` |
 | 084 | Connected components | B | petgraph `UnionFind` O(N) | `components.rs:483-492` |
 | 085 | Strongly connected components | B | petgraph `tarjan_scc`, ported (rmp #222), O(N) + component lists O(N) | `components.rs:511-512, 531` |
-| 086 | Condensation | B\* | component successor lists `Vec<Vec<usize>>` up to O(E) → component edges deduplicated through a sorter; the longest row reserved (rmp #416) | `components.rs:553-567` |
+| 086 | Condensation | B\* | component successor lists `Vec<Vec<usize>>` up to O(E) → component edges deduplicated through a sorter; the longest row lies in the reservation of 085, whose stacks are gone (rmp #416) | `components.rs:553-567` |
 | 089 | Biconnected components | C | edge stack O(E) (Hopcroft–Tarjan), 16 B per edge on it, each growth reserved first; a component leaves it for the output spool at once (rmp #417) | `components.rs:597-655, 660` |
 | 090 | Articulation points | B\* | `low_link` arrays O(N); its adjacency copy `adj: Vec<Vec<usize>>` O(E) → derived sorted CSR on disk | `components.rs:704-711` |
 | 091 | Bridges | B\* | as 090 | `components.rs:826-850` |

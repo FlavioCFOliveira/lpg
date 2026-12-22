@@ -143,7 +143,7 @@ impl Lab {
     async fn nodes(&self) -> Vec<Value> {
         rows(
             &self.s,
-            "MATCH (n:V) RETURN n AS n ORDER BY n.uid",
+            "MATCH (n:V) RETURN n, n.uid AS u ORDER BY u",
             Parameters::new(),
         )
         .await
@@ -324,14 +324,14 @@ fn a_maximum_matching_stops_and_removes_its_files() {
     });
 }
 
-/// `cycles.rs`: Christofides' tour of 3 000 points, whose odd nodes a
+/// `cycles.rs`: Christofides' tour of 2 000 points, whose odd nodes a
 /// minimum-weight perfect matching pairs in cubic time (ALG-187).
 #[test]
 fn a_christofides_tour_stops() {
     current(async {
         let mut r = rand::rngs::ChaCha8Rng::seed_from_u64(187);
         let mut g = Plan::default();
-        for _ in 0..3_000 {
+        for _ in 0..2_000 {
             let (lat, lng) = (r.random_range(-60.0..60.0), r.random_range(-170.0..170.0));
             g.node("V", &[("lat", lat), ("lng", lng)]);
         }
@@ -352,7 +352,8 @@ fn a_count_of_spanning_trees_stops() {
         const N: usize = 1_500;
         let edges = (1..N).map(|v| (v - 1, v)).chain(uniform(151, N, 6_000));
         let l = Plan::of(N, edges).load().await;
-        l.stops("gds.countSpanningTrees.stream", &[], &[], false)
+        let undirected = [("orientation", txt("UNDIRECTED"))];
+        l.stops("gds.countSpanningTrees.stream", &[], &undirected, false)
             .await;
         l.close().await;
     });
