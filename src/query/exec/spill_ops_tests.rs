@@ -703,6 +703,17 @@ lpg_test! {
                             .unwrap_or_else(|| panic!("{kind:?} {distinct}: {s:?}"));
                         assert_eq!(n, s.len());
                         assert_eq!(state(&back), s, "{kind:?} {distinct} after {j}");
+                        // What decoding builds is known before (rmp #415).
+                        let held = if matches!(
+                            kind,
+                            AggKind::Min | AggKind::Max | AggKind::CollectList
+                        ) {
+                            super::value_bytes(&acc.finish().unwrap()) - size_of::<Value>()
+                        } else {
+                            0
+                        };
+                        let built = Accumulator::state_built(&s).unwrap();
+                        assert_eq!(built.bytes, held as u64, "{kind:?} {distinct} after {j}");
                         assert_eq!(result(&back), result(&acc), "{kind:?} {distinct}");
                         // Continue both with the rest; the decoded one sees
                         // only values the original's set accepts.

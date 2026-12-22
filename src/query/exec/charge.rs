@@ -30,6 +30,9 @@
 //!   its batch early ([`Cx::full`]), and so does one whose batch shares the
 //!   large values of batches it has read to their end: a selective operator
 //!   below leaves few rows with the charge of all.
+//! * **Spilled rows.** A row read back from a spill file, or from a spool, is
+//!   charged for what its values take decoded, before they are
+//!   ([`Cx::decode_row`]).
 //! * **Statement values.** The value of an uncorrelated value query is kept
 //!   for the statement, and so is its charge ([`Cx::keep`]).
 //! * **Status.** The bytes built, encoded, compared and read count towards
@@ -42,12 +45,14 @@
 //!
 //! [TS-20]: ../../../../docs/technical-spec/query-engine.md
 
+use super::ops::corrupt;
 use super::{BATCH, Batch, Cx, Held, Operator, row_bytes};
 use crate::error::Error;
 use crate::storage::error::Error as StorageError;
 use crate::sync::Arc;
 use crate::sync::atomic::{AtomicU64, Ordering};
 use crate::types::Value;
+use crate::types::record::{self, Built};
 
 /// The size below which the slots of a batch, its values or an operator's
 /// row are not charged (TS-08, "Outside the cap").
@@ -334,6 +339,37 @@ impl Cx<'_> {
             return Ok(());
         }
         self.reserve()
+    }
+
+    /// Decodes a row that was spilled, its values charged as built by the
+    /// running call, before they are: the encoding of a list of small
+    /// integers takes a tenth of the list's memory. The row's slots belong to
+    /// the batch it goes to.
+    ///
+    /// # Errors
+    ///
+    /// 51N72 or 51N73 when the memory refuses; an I/O error for a record that
+    /// does not decode.
+    pub(super) fn decode_row(&mut self, rec: &[u8]) -> Result<Vec<Value>, Error> {
+        self.decode(record::row_built(rec), || record::decode_row(rec))
+    }
+
+    /// The value `f` decodes, which takes `built`, charged first.
+    ///
+    /// # Errors
+    ///
+    /// As [`Cx::decode_row`].
+    pub(super) fn decode<T>(
+        &mut self,
+        built: Option<Built>,
+        f: impl FnOnce() -> Option<T>,
+    ) -> Result<T, Error> {
+        let Built { bytes, copied } = built.ok_or_else(corrupt)?;
+        self.build(bytes + 2 * copied)?;
+        let v = f().ok_or_else(corrupt)?;
+        // The vectors the slices were read into are gone.
+        self.st.ledger.built = self.st.ledger.built.saturating_sub(2 * copied);
+        Ok(v)
     }
 
     /// Counts `bytes` of a value the statement keeps until it ends.

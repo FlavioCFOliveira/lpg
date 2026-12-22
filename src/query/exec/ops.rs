@@ -46,7 +46,7 @@ use crate::storage::error::Error as StorageError;
 use crate::storage::graph::{Adj, IN, OUT, element_of};
 use crate::storage::sort::{Sorted, Sorter};
 use crate::sync::Arc;
-use crate::types::record::{TooLarge, decode_row, decode_value, encode_row, encode_value};
+use crate::types::record::{TooLarge, decode_value, encode_row, encode_value, value_built};
 use crate::types::{Value, key, limits};
 
 /// Rows produced and not yet returned; a call returns at most the rows of
@@ -122,6 +122,19 @@ impl Queue {
         cx.build(bytes)?;
         self.values += bytes;
         self.push(row()?);
+        Ok(())
+    }
+
+    /// Queues the row of the row codec `rec`, charging its values.
+    ///
+    /// # Errors
+    ///
+    /// As [`Cx::decode_row`].
+    pub(super) fn push_decoded(&mut self, cx: &mut Cx<'_>, rec: &[u8]) -> Result<(), Error> {
+        let mark = cx.mark();
+        let row = cx.decode_row(rec)?;
+        self.values += cx.mark() - mark;
+        self.push(row);
         Ok(())
     }
 
@@ -1366,8 +1379,7 @@ fn emit_sorted(sorted: &mut Sorted, cx: &mut Cx<'_>) -> Result<Option<Batch>, Er
         let Some((_, v)) = sorted.next_record()? else {
             break;
         };
-        cx.build(v.len() as u64)?;
-        let row = decode_row(v).ok_or_else(corrupt)?;
+        let row = cx.decode_row(v)?;
         if row.len() != cx.st.width {
             return Err(corrupt());
         }
@@ -1795,7 +1807,8 @@ impl Aggregate {
     /// aggregate it feeds, then the inputs) to the aggregates without a
     /// distinct set, in their order.
     /// `wg` is the workspace of the group's `COLLECT_LIST` elements (rmp
-    /// #202): each element is charged to it before it is added.
+    /// #202): each element is charged to it before it is added. What the
+    /// other aggregates keep of the row stays charged as built.
     fn apply_row(
         &self,
         accs: &mut [Accumulator],
@@ -1804,7 +1817,10 @@ impl Aggregate {
         cx: &mut Cx<'_>,
     ) -> Result<(), Error> {
         let (from, inputs) = read_len(rest)?;
-        let inputs = decode_row(inputs).ok_or_else(corrupt)?;
+        let mark = cx.mark();
+        let inputs = cx.decode_row(inputs)?;
+        // The change of the `MIN` and `MAX` values, which outlive the row.
+        let mut kept = 0i64;
         let mut it = inputs.iter();
         for ((_, kind, d, _), acc) in self.aggs.iter().zip(accs.iter_mut()).skip(from) {
             if !kind.dedupes(*d) {
@@ -1813,11 +1829,18 @@ impl Aggregate {
                 if g > 0 {
                     wg.must_grow(cx, g)?;
                 }
+                kept += acc.best_change(v);
                 acc.update(v)?;
             }
         }
         if it.next().is_some() {
             return Err(corrupt());
+        }
+        if kept > 0 {
+            cx.forget(mark);
+            cx.build(kept.unsigned_abs())?;
+        } else {
+            cx.forget(mark.saturating_sub(kept.unsigned_abs()));
         }
         Ok(())
     }
@@ -1869,6 +1892,9 @@ impl Aggregate {
         // list cannot spill, so its memory is granted past the quota and
         // released when the group's row is written to C.
         let mut wg = Workspace::part(1);
+        // The key values and the states of the group being read are charged
+        // as built, until its row is written to C.
+        let mark = cx.mark();
         while let Some((key, val)) = sb.next_record()? {
             cx.st.tick()?;
             let (gk, rest) = split_off(key, key.len().checked_sub(12).ok_or_else(corrupt)?)?;
@@ -1880,6 +1906,7 @@ impl Aggregate {
                     self.emit_group(g, &base, &mut c, &mut wc, &mut row_buf, cx)?;
                     self.sample(wb.reserved() + wc.reserved() + wg.reserved());
                     wg.release();
+                    cx.forget(mark);
                 }
                 // The first record of a group is its state or its first row.
                 let (&tag, v) = val.split_first().ok_or_else(corrupt)?;
@@ -1888,7 +1915,7 @@ impl Aggregate {
                 }
                 let (n, v) = read_len(v)?;
                 let (kvb, mut v) = split_off(v, n)?;
-                let kv = decode_row(kvb).ok_or_else(corrupt)?;
+                let kv = cx.decode_row(kvb)?;
                 let g = match tag {
                     STATE => {
                         let (first, rest) = split_off(v, 8)?;
@@ -1896,7 +1923,9 @@ impl Aggregate {
                         v = rest;
                         let mut accs = Vec::with_capacity(self.aggs.len());
                         for _ in &self.aggs {
-                            let (acc, n) = Accumulator::decode_state(v).ok_or_else(corrupt)?;
+                            let (acc, n) = cx.decode(Accumulator::state_built(v), || {
+                                Accumulator::decode_state(v)
+                            })?;
                             accs.push(acc);
                             v = &v[n..];
                         }
@@ -1934,7 +1963,9 @@ impl Aggregate {
                 self.apply_row(&mut g.accs, inputs, &mut wg, cx)?;
             } else {
                 let acc = g.accs.get_mut(class - 1).ok_or_else(corrupt)?;
-                let (v, n) = decode_value(val).ok_or_else(corrupt)?;
+                let before = cx.mark();
+                let built = value_built(val).map(|(s, _)| s);
+                let (v, n) = cx.decode(built, || decode_value(val))?;
                 if n != val.len() {
                     return Err(corrupt());
                 }
@@ -1943,6 +1974,9 @@ impl Aggregate {
                     wg.must_grow(cx, g)?;
                 }
                 acc.update_deduped(&v)?;
+                // A collected element is charged to `wg`; no other aggregate
+                // over distinct values keeps one.
+                cx.forget(before);
             }
         }
         if let Some((_, g)) = cur.take() {
@@ -1950,6 +1984,7 @@ impl Aggregate {
             self.sample(wb.reserved() + wc.reserved() + wg.reserved());
             wg.release();
         }
+        cx.forget(mark);
         self.sample(wb.reserved() + wc.reserved());
         drop(sb);
         wb.release();
@@ -2712,8 +2747,7 @@ impl Top {
                     let Some((_, v)) = sorted.next_record()? else {
                         break;
                     };
-                    cx.build(v.len() as u64)?;
-                    let row = decode_row(v).ok_or_else(corrupt)?;
+                    let row = cx.decode_row(v)?;
                     if row.len() != cx.st.width {
                         return Err(corrupt());
                     }

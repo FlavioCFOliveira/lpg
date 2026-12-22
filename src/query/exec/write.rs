@@ -69,7 +69,7 @@ use crate::query::graph_type::{GraphType, edge_violation, node_violation};
 use crate::storage::graph::Graph;
 use crate::storage::spill::{OP_KIND, RowSpool};
 use crate::types::Value;
-use crate::types::record::{decode_row, encode_row};
+use crate::types::record::encode_row;
 
 /// What a write operator writes.
 enum Kind_ {
@@ -903,15 +903,12 @@ impl Write {
         };
         let mut named = false;
         loop {
-            let row = {
-                let mut b = self.wi.budget(cx);
-                match input.next(&mut b)? {
-                    None => break,
-                    Some(rec) => decode_row(rec).ok_or_else(corrupt)?,
-                }
-            };
-            cx.st.tick()?;
             cx.forget(mark);
+            let Some(rec) = input.next(&mut self.wi.budget(cx))? else {
+                break;
+            };
+            let row = cx.decode_row(rec)?;
+            cx.st.tick()?;
             if !named {
                 create_names(cx, &self.kind)?;
                 named = true;
@@ -960,14 +957,10 @@ impl Operator for Write {
         let mark = cx.mark();
         let mut batch = Batch::new(cx.st.width);
         while !cx.full(batch.len(), mark) {
-            let (bytes, row) = {
-                let mut b = self.wo.budget(cx);
-                match out.next(&mut b)? {
-                    None => break,
-                    Some(rec) => (rec.len(), decode_row(rec).ok_or_else(corrupt)?),
-                }
+            let Some(rec) = out.next(&mut self.wo.budget(cx))? else {
+                break;
             };
-            cx.build(bytes as u64)?;
+            let row = cx.decode_row(rec)?;
             if row.len() != cx.st.width {
                 return Err(corrupt());
             }

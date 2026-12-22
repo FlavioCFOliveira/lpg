@@ -5,6 +5,7 @@
 //! rows.
 
 use super::bounds_tests::{bounded, chain, isolated};
+use super::ops::spy;
 use super::tests::support::{error, rows, rows_in, session};
 use super::{Check, Params, run};
 use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
@@ -637,4 +638,93 @@ fn stopped_subqueries_hold_no_memory() {
     // One row of the frame, at least eight slots, per evaluation left
     // behind would be 8 MiB.
     assert!(many < few + (1 << 20), "{few} B, then {many} B");
+}
+
+/// rmp #415: a row read back from a spill is charged for its decoded values.
+/// A list of small integers takes 24 bytes an element, and three times that
+/// while it is decoded, against 2 encoded, and only the 2 were charged. The
+/// list of 100 000 fits and comes back from every operator that spills rows;
+/// decoding the one of 600 000 would take more than the limit.
+#[test]
+fn lists_of_small_integers_read_back_from_a_spill_are_charged() {
+    isolated(
+        "query::exec::flight_tests::lists_of_small_integers_read_back_from_a_spill_are_charged",
+        || {
+            let (_d, e) = chain(0);
+            *e.core().spill_quota_override.lock().unwrap() = Some(crate::storage::sort::MIN_MEMORY);
+            for (name, text, rows, sorts) in [
+                (
+                    "sort",
+                    "FOR i IN [2, 1] LET x = $p RETURN x ORDER BY i",
+                    2,
+                    true,
+                ),
+                (
+                    "top",
+                    "FOR i IN [2, 1] LET x = $p RETURN x ORDER BY i LIMIT 5",
+                    2,
+                    true,
+                ),
+                (
+                    "distinct",
+                    "FOR i IN [1, 2, 1] LET x = $p || [i] RETURN DISTINCT x",
+                    2,
+                    true,
+                ),
+                (
+                    "aggregation",
+                    "FOR i IN [1, 2, 1] LET x = $p RETURN i, MAX(x) AS m",
+                    2,
+                    true,
+                ),
+                (
+                    "write",
+                    "MATCH (a:Z) FOR i IN [1, 2] LET x = $p SET a.i = i RETURN x",
+                    2,
+                    false,
+                ),
+            ] {
+                for n in [100_000, 600_000] {
+                    let p = Params::from([(
+                        "p".to_string(),
+                        Value::List((0..n).map(|i| Value::Int(i % 100)).collect()),
+                    )]);
+                    let runs = spy::RUNS.with(std::cell::Cell::get);
+                    let r = bounded(&e, &format!("{name} of {n}"), text, &p);
+                    if n == 100_000 {
+                        assert_eq!(r.unwrap(), rows, "{name}");
+                        let wrote = spy::RUNS.with(std::cell::Cell::get) > runs;
+                        assert_eq!(wrote, sorts, "{name}: runs written");
+                    }
+                }
+            }
+        },
+    );
+}
+
+/// rmp #415: a group of a sorted aggregation is charged for the `MIN` it
+/// holds, not for each one it held. Every row replaces the value, by turns
+/// with a list of 2 000 integers and with one of a single integer; the
+/// growths alone add up to 72 MB, over the limit of 32 MiB.
+#[test]
+fn a_minimum_that_changes_size_is_charged_once() {
+    isolated(
+        "query::exec::flight_tests::a_minimum_that_changes_size_is_charged_once",
+        || {
+            let (_d, e) = chain(0);
+            *e.core().spill_quota_override.lock().unwrap() = Some(crate::storage::sort::MIN_MEMORY);
+            let list = |v: Vec<i64>| Value::List(v.into_iter().map(Value::Int).collect());
+            let p = Params::from([
+                ("p".to_string(), list(vec![1; 2_000])),
+                ("r".to_string(), list((0..3_000).rev().collect())),
+            ]);
+            let text = "FOR k IN $r \
+                        LET g = 1, x = CASE WHEN MOD(k, 2) = 0 THEN [k] || $p ELSE [k] END \
+                        RETURN g, MIN(x) AS m";
+            let sorted = spy::SORTED_MODES.with(std::cell::Cell::get);
+            let r = bounded(&e, "alternating minimum", text, &p);
+            assert_eq!(r.unwrap(), 1);
+            assert!(spy::SORTED_MODES.with(std::cell::Cell::get) > sorted);
+        },
+    );
 }

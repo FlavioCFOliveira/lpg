@@ -39,7 +39,7 @@ use std::collections::BTreeSet;
 
 use super::expr::{as_f64, finite, invalid_type, type_name};
 use crate::error::Error;
-use crate::types::record::{TooLarge, decode_value, encode_value};
+use crate::types::record::{Built, TooLarge, decode_value, encode_value, value_built};
 use crate::types::{DayToSecond, Value, key, total_cmp};
 
 /// An aggregate function.
@@ -165,6 +165,18 @@ impl Accumulator {
         } else {
             0
         }
+    }
+
+    /// The bytes by which `v` changes the best value of `MIN` or `MAX`, 0
+    /// for any other function: what the sorted mode of the aggregation
+    /// charges. Negative when a smaller value replaces it, or a group whose
+    /// best value changes size at each row would add up every growth.
+    pub(crate) fn best_change(&self, v: &Value) -> i64 {
+        if !matches!(self.kind, AggKind::Min | AggKind::Max) || v.is_null() || !self.replaces(v) {
+            return 0;
+        }
+        let size = |x: &Value| super::exec::value_bytes(x) as i64;
+        size(v) - self.best.as_ref().map_or(0, size)
     }
 
     /// The bytes of the vector of `COLLECT_LIST`'s elements, 0 for any other
@@ -341,6 +353,32 @@ impl Accumulator {
         [acc.float_sum, acc.mean, acc.m2] = floats;
         acc.best = best;
         Some((acc, at))
+    }
+
+    /// What [`Accumulator::decode_state`] builds from the start of `b`,
+    /// without building it. `None` only for bytes it refuses.
+    pub(crate) fn state_built(b: &[u8]) -> Option<Built> {
+        let kind = *AggKind::ALL.get(usize::from(*b.first()?))?;
+        // The function, the flag and the count, then the total and its tag.
+        let total = match *b.get(10)? {
+            0 => 0,
+            4 => 16,
+            _ => 8,
+        };
+        // The three floats.
+        let mut at = 11 + total + 24;
+        let has_best = *b.get(at)? != 0;
+        at += 1;
+        let mut all = Built::default();
+        for present in [has_best, kind == AggKind::CollectList] {
+            if present {
+                let (s, n) = value_built(b.get(at..)?)?;
+                at += n;
+                all.bytes += s.bytes;
+                all.copied += s.copied;
+            }
+        }
+        Some(all)
     }
 
     /// Applies one non-null input value that the `DISTINCT` set, if any,
