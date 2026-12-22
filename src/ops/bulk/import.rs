@@ -1002,10 +1002,11 @@ fn database(
             continue;
         }
         // The commit before this load was not the import's last: a stop
-        // takes effect again.
+        // takes effect again, one that came during that commit included.
         if let Some(s) = engine.status() {
             s.resume();
         }
+        engine.check_stopped()?;
         let mut records = d.graph(o.id);
         let source = &mut Ahead::new(engine, &mut records);
         let (n, e) = super::fast::load(engine, ids[&o.id], source, report, workers)?;

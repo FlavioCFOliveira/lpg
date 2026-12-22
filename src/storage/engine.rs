@@ -33,7 +33,7 @@
 
 use crate::sync::atomic::AtomicU64;
 use crate::sync::thread::JoinHandle;
-use crate::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use crate::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -57,10 +57,11 @@ use super::wal::{
 use super::{Storage, StorageLock};
 use crate::catalog::{self, Catalog};
 use crate::obs::MetricsSink;
+use crate::tx::bulk_latch::{InstallGuard, LoadGuard};
 use crate::tx::commit::{IdCounters, Ids};
 use crate::tx::gc;
 use crate::tx::mvcc::Mvcc;
-use crate::tx::status::Status;
+use crate::tx::status::{Reason, Status};
 
 /// The on-disk format version this crate reads and writes (TS-28). Format
 /// version 2 (rmp #75; TS-28 "Format version 2") has no migration from
@@ -242,7 +243,9 @@ pub(crate) struct Core {
     pub(crate) recovered: RecoveryStats,
     /// Spill files created in this open: the `<n>` of the next one's name
     /// `<kind>-<n>` (TS-05 Spill files).
-    pub(crate) spill_names: AtomicU64,
+    /// Shared with the operators' [`super::spill::SpillDir`]s, which may
+    /// outlive the open.
+    pub(crate) spill_names: Arc<AtomicU64>,
     /// The temporary locations of this open, fastest first (TS-05
     /// Locations; rmp #251).
     pub(crate) temp: Arc<Tiers>,
@@ -265,26 +268,13 @@ pub(crate) struct Core {
     /// the test framework's environment turns it off rarely.
     #[cfg(test)]
     pub(crate) asserting_ops: crate::sync::atomic::AtomicBool,
-    /// Held by a backup and by the bulk build of a fast initial load for
-    /// their whole run: they exclude each other (TS-26, FR-OPS-001). A
-    /// fast load that finds it held waits ([`Core::backup_or_load`]); a
-    /// backup that finds it held fails ([`Core::try_backup_or_load`]).
-    /// Taken before [`Core::backup_or_install`] and the commit latch.
-    pub(crate) backup_or_load: Mutex<()>,
-    /// Tests only: how often a bulk build found [`Core::backup_or_load`]
-    /// held and waited for it.
+    /// Tests only: how often a fast load found the Load latch held and
+    /// waited for it ([`Engine::backup_or_load`]).
     #[cfg(test)]
     pub(crate) load_waits: AtomicU64,
-    /// Held exclusively by a backup for its whole run, and shared by each
-    /// step of a bulk build that writes pages the WAL does not cover and
-    /// commits their use: its install and each step of its release
-    /// ([`crate::storage::btree::bulk`]). A backup therefore waits only
-    /// for the steps in progress, and such a step waits for a running
-    /// backup. Taken after [`Core::backup_or_load`] and before the commit
-    /// latch.
-    pub(crate) backup_or_install: RwLock<()>,
-    /// Tests only: how often a step of a bulk build found
-    /// [`Core::backup_or_install`] held by a backup and waited for it.
+    /// Tests only: how often a step of a bulk build found the Install latch
+    /// held by a backup, and waited for it or left its work to the backup
+    /// ([`Engine::install_step`], [`Engine::release_step`]).
     #[cfg(test)]
     pub(crate) install_waits: AtomicU64,
     /// Tests only: skip TS-16 step 2, so that the apply meets an overrun.
@@ -359,66 +349,6 @@ impl Core {
         }
     }
 
-    /// The backup-or-load latch ([`Core::backup_or_load`]), for a fast
-    /// initial load: waits while a backup holds it (TS-26 "a load requested
-    /// while a backup runs waits"). Counts a wait in tests. A panic under it
-    /// leaves nothing half done that the latch protects.
-    pub(crate) fn backup_or_load(&self) -> MutexGuard<'_, ()> {
-        match self.backup_or_load.try_lock() {
-            Ok(g) => g,
-            Err(crate::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(crate::sync::TryLockError::WouldBlock) => {
-                #[cfg(test)]
-                self.load_waits
-                    .fetch_add(1, crate::sync::atomic::Ordering::SeqCst);
-                self.backup_or_load
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-            }
-        }
-    }
-
-    /// The backup-or-load latch ([`Core::backup_or_load`]), for a backup:
-    /// `None`, without waiting, while a bulk build holds it (FR-OPS-001 "a
-    /// backup requested during a fast initial load fails").
-    pub(crate) fn try_backup_or_load(&self) -> Option<MutexGuard<'_, ()>> {
-        match self.backup_or_load.try_lock() {
-            Ok(g) => Some(g),
-            Err(crate::sync::TryLockError::Poisoned(p)) => Some(p.into_inner()),
-            Err(crate::sync::TryLockError::WouldBlock) => None,
-        }
-    }
-
-    /// The backup-or-install latch ([`Core::backup_or_install`]), shared,
-    /// for one install or release step of a bulk build: waits while a
-    /// backup holds it. Counts a wait in tests.
-    pub(crate) fn install_step(&self) -> RwLockReadGuard<'_, ()> {
-        match self.backup_or_install.try_read() {
-            Ok(g) => g,
-            Err(crate::sync::TryLockError::Poisoned(p)) => p.into_inner(),
-            Err(crate::sync::TryLockError::WouldBlock) => {
-                #[cfg(test)]
-                self.install_waits
-                    .fetch_add(1, crate::sync::atomic::Ordering::SeqCst);
-                self.backup_or_install
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-            }
-        }
-    }
-
-    /// The backup-or-install latch ([`Core::backup_or_install`]),
-    /// exclusive, for a backup: waits for the install and release steps in
-    /// progress. Linux's `std` read-write lock lets no new reader in while
-    /// a writer waits (`is_read_lockable`,
-    /// `library/std/src/sys/sync/rwlock/futex.rs:47-54`, Rust 1.99.0), so
-    /// the wait is bounded by one step of each running build.
-    pub(crate) fn backup_installs(&self) -> RwLockWriteGuard<'_, ()> {
-        self.backup_or_install
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
     /// The `CONTROL` file, locked.
     pub(crate) fn control(&self) -> MutexGuard<'_, ControlSlots> {
         // A `CONTROL` write either completes or sets the unusable latch.
@@ -439,6 +369,17 @@ impl Core {
         }
         let log = st.log();
         log.group.has_members().then(|| log.group.close(spare))
+    }
+}
+
+impl Drop for Core {
+    /// Files of a stream held past `close` give their names back before
+    /// `LOCK` is released, which another open may then use
+    /// ([`Tiers::retire`]).
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.temp) > 1 {
+            self.temp.retire();
+        }
     }
 }
 
@@ -940,7 +881,7 @@ impl Engine {
             catalog: Catalog::default(),
             sink,
             recovered,
-            spill_names: AtomicU64::new(0),
+            spill_names: Arc::new(AtomicU64::new(0)),
             temp,
             plans: plans.clone(),
             #[cfg(test)]
@@ -949,10 +890,8 @@ impl Engine {
             free_off: crate::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             asserting_ops: crate::sync::atomic::AtomicBool::new(true),
-            backup_or_load: Mutex::new(()),
             #[cfg(test)]
             load_waits: AtomicU64::new(0),
-            backup_or_install: RwLock::new(()),
             #[cfg(test)]
             install_waits: AtomicU64::new(0),
             #[cfg(test)]
@@ -1093,13 +1032,79 @@ impl Engine {
         self.status.as_ref()
     }
 
+    /// Why this handle's request was stopped, if it was: what ends its
+    /// waits.
+    fn stop_reason(&self) -> Option<Reason> {
+        self.status.as_ref().and_then(|s| s.reason())
+    }
+
+    /// The Load latch ([`crate::tx::bulk_latch`]) for a fast initial load:
+    /// waits while a backup holds it (TS-26 "a load requested while a backup
+    /// runs waits"), until the handle's request is stopped. Counts a wait in
+    /// tests.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Stopped`].
+    pub(crate) fn backup_or_load(&self) -> Result<LoadGuard<'_>> {
+        let latches = &self.core.mvcc.locks.bulk;
+        if let Some(g) = latches.try_load() {
+            return Ok(g);
+        }
+        #[cfg(test)]
+        self.core
+            .load_waits
+            .fetch_add(1, crate::sync::atomic::Ordering::SeqCst);
+        latches.load(|| self.stop_reason())
+    }
+
+    /// The Install latch ([`crate::tx::bulk_latch`]) for one install step of
+    /// a bulk build: waits while a backup holds it, until the handle's
+    /// request is stopped. Counts a wait in tests.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Stopped`].
+    pub(crate) fn install_step(&self) -> Result<InstallGuard<'_>> {
+        let latches = &self.core.mvcc.locks.bulk;
+        if let Some(g) = latches.try_step() {
+            return Ok(g);
+        }
+        #[cfg(test)]
+        self.core
+            .install_waits
+            .fetch_add(1, crate::sync::atomic::Ordering::SeqCst);
+        latches.step(|| self.stop_reason())
+    }
+
+    /// The Install latch for one release step of the build of tree `owner`.
+    /// While a backup runs, a request, which may have been stopped, does not
+    /// wait: `None`, and the backup releases the build. A handle of no
+    /// request waits, as an index build's thread, which may use the tree
+    /// identifier again.
+    pub(crate) fn release_step(&self, owner: u64) -> Option<InstallGuard<'_>> {
+        let latches = &self.core.mvcc.locks.bulk;
+        if let Some(g) = latches.try_step() {
+            return Some(g);
+        }
+        #[cfg(test)]
+        self.core
+            .install_waits
+            .fetch_add(1, crate::sync::atomic::Ordering::SeqCst);
+        if self.status.is_some() {
+            latches.step_or_defer(owner)
+        } else {
+            latches.step(|| None).ok()
+        }
+    }
+
     /// Fails once the status of this handle's request is stopped.
     ///
     /// # Errors
     ///
     /// [`Error::Stopped`].
     pub(crate) fn check_stopped(&self) -> Result<()> {
-        match self.status.as_ref().and_then(|s| s.reason()) {
+        match self.stop_reason() {
             Some(r) => Err(Error::Stopped(r)),
             None => Ok(()),
         }

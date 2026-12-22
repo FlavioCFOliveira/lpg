@@ -71,7 +71,7 @@
 //!
 //! - The bulk build of a fast initial load ([`Engine::bulk_build_pages`])
 //!   and a backup exclude each other for their whole run
-//!   ([`crate::storage::engine::Core::backup_or_load`]): a load requested
+//!   ([`crate::storage::engine::Engine::backup_or_load`]): a load requested
 //!   while a backup runs waits until the backup ends (TS-26); a backup
 //!   requested while a load runs fails (FR-OPS-001). The load takes that
 //!   latch before its first run and holds it until it is installed or
@@ -79,9 +79,9 @@
 //! - Every other build (an index or a constraint's owned index,
 //!   [`Engine::bulk_build_pages_as`]) runs during a backup. Its install
 //!   commit and each release step, which writes its images, syncs and
-//!   commits, hold the backup-or-install latch shared
-//!   ([`crate::storage::engine::Core::backup_or_install`]), which a backup
-//!   holds exclusively for its whole run: neither commit falls in a
+//!   commits, hold the Install latch shared
+//!   ([`crate::tx::bulk_latch`]), which a backup holds exclusively for its
+//!   whole run: neither commit falls in a
 //!   backup's WAL range, so a restored database holds either the installed
 //!   tree, its pages copied after their sync, or the build record, which
 //!   its open releases. The runs' commits are logged like any other.
@@ -95,6 +95,7 @@ use crate::storage::engine::Engine;
 use crate::storage::error::{Error, Result};
 use crate::storage::freelist::TRUNK_CAP;
 use crate::storage::page::{self, PAGE_SIZE};
+use crate::tx::bulk_latch::LoadGuard;
 use crate::tx::commit::Ids;
 
 /// Bytes of the usable page area a built page may fill: 90 % (TS-06).
@@ -583,7 +584,7 @@ pub(crate) struct Built<'e> {
     lease: Lease<'e>,
     /// The backup-or-load latch of a fast initial load, held until the
     /// build is installed or dropped; `None` for an online build.
-    _load: Option<crate::sync::MutexGuard<'e, ()>>,
+    _load: Option<LoadGuard<'e>>,
     id: u64,
     root: u64,
     /// Entries in the tree.
@@ -671,7 +672,7 @@ impl Built<'_> {
         let mut gone = false;
         // Not in a backup's WAL range (module documentation); released
         // before the lease's release steps take it again.
-        let installs = core.install_step();
+        let installs = engine.install_step()?;
         let r = engine.commit_latched(store.lock(), Ids::default(), |store, st, wal, _ts| {
             if !still() {
                 gone = true;
@@ -711,7 +712,7 @@ impl Engine {
     /// failed write or sync of the data file, which sets the unusable
     /// latch. On any failure the build's pages are released.
     pub(crate) fn bulk_build_pages(&self, source: &mut dyn SortedEntries) -> Result<Built<'_>> {
-        let load = self.core().backup_or_load();
+        let load = self.backup_or_load()?;
         let id = self.store().draw_tree_id();
         self.bulk_build_pages_with(source, id, Keys::Prefix, Some(load))
     }
@@ -739,7 +740,7 @@ impl Engine {
     /// [`crate::tx::Transaction::commit_installing_all`]), its leaves
     /// storing keys as `keys` (field-delta leaves for an adjacency tree,
     /// TS-06). The caller holds the backup-or-load latch for the whole load
-    /// ([`crate::storage::engine::Core::backup_or_load`]), so the result
+    /// ([`crate::storage::engine::Engine::backup_or_load`]), so the result
     /// holds none.
     ///
     /// # Errors
@@ -775,7 +776,7 @@ impl Engine {
         source: &mut dyn SortedEntries,
         id: u64,
         keys: Keys,
-        load: Option<crate::sync::MutexGuard<'e, ()>>,
+        load: Option<LoadGuard<'e>>,
     ) -> Result<Built<'e>> {
         let p = self.build_pages_of(source, id, keys)?;
         Ok(Built {
@@ -811,7 +812,8 @@ impl Engine {
 
     /// Releases the pages of the build record of tree `owner`, if there is
     /// one, in page-level commits of at most [`RELEASE_PAGES`] freed pages
-    /// each, each step waiting while a backup runs (module documentation).
+    /// each. While a backup runs, a request's handle leaves the rest to it,
+    /// and another waits ([`Engine::release_step`]; module documentation).
     ///
     /// # Errors
     ///
@@ -827,7 +829,9 @@ impl Engine {
         loop {
             // Not in a backup's WAL range (module documentation): the
             // images written below and the commit that frees their pages.
-            let _installs = core.install_step();
+            let Some(_installs) = self.release_step(owner) else {
+                return Ok(());
+            };
             if !store.get(DIRECTORY, &key, &mut v)? {
                 return Ok(());
             }

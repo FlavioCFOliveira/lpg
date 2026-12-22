@@ -73,7 +73,7 @@ use crate::storage::graph::element_of;
 use crate::storage::sort::{MIN_MEMORY, Sorted};
 use crate::sync::atomic::{AtomicBool, Ordering};
 use crate::sync::thread::JoinHandle;
-use crate::sync::{Mutex, MutexGuard, PoisonError};
+use crate::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use crate::tx::Isolation;
 use crate::tx::commit::Ids;
 use crate::tx::lock::{Mode, Resource};
@@ -114,6 +114,11 @@ pub(crate) enum Phase {
     /// A database-scope import has read the empty catalog in its catalog
     /// transaction, before it creates anything (TS-26 item D).
     DatabaseChecked,
+    /// An export has written and synced its files, before its last point a
+    /// stop can end it at.
+    ExportSynced,
+    /// An export is past that point, before it renames its files.
+    ExportRenaming,
 }
 
 /// A test hook called at each [`Phase`].
@@ -132,6 +137,9 @@ pub(crate) struct Builds {
     /// Tests only: the pause hook.
     #[cfg(test)]
     pub(crate) hook: Mutex<Option<Hook>>,
+    /// Tests only: no build thread can be created.
+    #[cfg(test)]
+    pub(crate) no_thread: AtomicBool,
 }
 
 impl std::fmt::Debug for Builds {
@@ -212,12 +220,77 @@ fn sort_memory(core: &Core) -> u64 {
     (core.accountant.cap() / 16).clamp(MIN_MEMORY, MAX_SORT_MEMORY)
 }
 
-/// Starts the build of index `index` on its own thread.
-fn spawn(engine: &Engine, index: u64) -> Result<()> {
+/// Whether the thread of a [`Prepared`] build runs it, once decided.
+#[derive(Default)]
+struct Go {
+    decided: Mutex<Option<bool>>,
+    cv: Condvar,
+}
+
+impl Go {
+    fn decide(&self, go: bool) {
+        *self.decided.lock().unwrap_or_else(PoisonError::into_inner) = Some(go);
+        self.cv.notify_all();
+    }
+
+    fn wait(&self) -> bool {
+        let mut d = self.decided.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            match *d {
+                Some(go) => return go,
+                None => d = self.cv.wait(d).unwrap_or_else(PoisonError::into_inner),
+            }
+        }
+    }
+}
+
+/// The thread of an index build, waiting to start: created before the
+/// commit of the index's definition, so that no index is left without its
+/// build when no thread can be created. Dropped without
+/// [`Prepared::start`], it ends the thread, which has read nothing.
+struct Prepared {
+    index: u64,
+    go: Arc<Go>,
+    handle: Option<JoinHandle<Result<()>>>,
+}
+
+impl Prepared {
+    fn start(mut self, engine: &Engine) {
+        self.go.decide(true);
+        if let Some(h) = self.handle.take() {
+            engine.core().builds.threads().push((self.index, h));
+        }
+    }
+}
+
+impl Drop for Prepared {
+    fn drop(&mut self) {
+        if let Some(h) = self.handle.take() {
+            self.go.decide(false);
+            let _ = h.join();
+        }
+    }
+}
+
+/// Creates the thread of the build of index `index`, which waits.
+///
+/// # Errors
+///
+/// [`Error::Io`] if the thread cannot be created.
+fn prepare(engine: &Engine, index: u64) -> Result<Prepared> {
+    #[cfg(test)]
+    if engine.core().builds.no_thread.load(Ordering::SeqCst) {
+        return Err(Error::Io(std::io::ErrorKind::WouldBlock.into()));
+    }
     let core = engine.core_arc();
+    let go = Arc::new(Go::default());
+    let go2 = go.clone();
     let handle = crate::sync::thread::Builder::new()
         .name("lpg-index-build".to_owned())
         .spawn(move || {
+            if !go2.wait() {
+                return Ok(());
+            }
             let e = Engine::handle(core);
             let health = &e.core().health;
             let r = guard_thread(health, "lpg-index-build", || build(&e, index))?;
@@ -233,8 +306,11 @@ fn spawn(engine: &Engine, index: u64) -> Result<()> {
             }
             r
         })?;
-    engine.core().builds.threads().push((index, handle));
-    Ok(())
+    Ok(Prepared {
+        index,
+        go,
+        handle: Some(handle),
+    })
 }
 
 /// TS-18 step 7: starts the build of every POPULATING index of the catalog
@@ -261,7 +337,7 @@ pub(crate) fn restart_builds(engine: &Engine) -> Result<()> {
         .map(|s| s.id)
         .collect();
     for id in ids {
-        spawn(engine, id)?;
+        prepare(engine, id)?.start(engine);
     }
     Ok(())
 }
@@ -648,7 +724,8 @@ impl Engine {
     ///
     /// [`Error::InvalidArgument`] for a kind, token or properties that do
     /// not fit; [`Error::NotFound`] for a missing graph; errors of
-    /// [`crate::tx::Transaction::commit`]; a thread that cannot be spawned.
+    /// [`crate::tx::Transaction::commit`]; [`Error::Io`] if the build's
+    /// thread cannot be created. No index exists after an error.
     pub(crate) fn create_index(
         &self,
         graph: u64,
@@ -685,8 +762,10 @@ impl Engine {
         tx.put(cat, &schema_key(graph, id), &def.encode())?;
         // Serializable read sets do not check its keys (rmp #161).
         tx.populating = true;
+        // Before the commit: without its thread the index is not created.
+        let build = prepare(self, id)?;
         tx.commit()?;
-        spawn(self, id)?;
+        build.start(self);
         Ok(id)
     }
 

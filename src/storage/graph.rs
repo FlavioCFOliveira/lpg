@@ -1720,6 +1720,8 @@ impl Engine {
             })
             .collect();
         for (gid, d) in graphs {
+            // `close` may have stopped the check.
+            self.check_stopped()?;
             let tree = |id| store.tree(id);
             let (Some(nodes), Some(edges), Some(adj), Some(degrees)) = (
                 tree(d.nodes)?,
@@ -1740,7 +1742,9 @@ impl Engine {
             check_graph(&store, gid, &g, &mut p)?;
             degree::check(&store, gid, (nodes, adj, degrees), &mut |m| p.push(m))?;
         }
+        self.check_stopped()?;
         crate::index::check(core, &mut |m| p.push(m))?;
+        self.check_stopped()?;
         match recount(core) {
             Ok(want) => {
                 let got = core.catalog.stats().exact();

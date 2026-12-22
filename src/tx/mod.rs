@@ -56,6 +56,7 @@
 //!   `src/backend/catalog/storage.c:122, 168`), while lpg creates the tree
 //!   at commit, so an abort leaves nothing.
 
+pub(crate) mod bulk_latch;
 pub(crate) mod commit;
 pub(crate) mod conflict;
 pub(crate) mod cursor;
@@ -1420,9 +1421,15 @@ impl Transaction {
         built: crate::storage::btree::bulk::Built<'_>,
     ) -> Result<Option<u64>> {
         self.active()?;
-        self.engine.begin_commit()?;
         let engine = Engine::handle(self.engine.core_arc());
+        // Before the commit begins, so that a stop ends the wait for a
+        // running backup; not held by the release of the unused pages,
+        // which takes it itself.
+        let request = self.engine.share();
+        let installs = request.install_step()?;
+        self.engine.begin_commit()?;
         let r = engine.commit_transaction_installing(&mut self, &[(&built, None)]);
+        drop(installs);
         drop(built);
         self.end();
         self.state = State::Aborted;
@@ -1443,11 +1450,16 @@ impl Transaction {
         built: Vec<(crate::storage::btree::bulk::Built<'_>, Tree)>,
     ) -> Result<Option<u64>> {
         self.active()?;
-        self.engine.begin_commit()?;
         let engine = Engine::handle(self.engine.core_arc());
+        // As in [`Transaction::commit_installing`]; the load's latch keeps
+        // backups out, so this does not wait.
+        let request = self.engine.share();
+        let installs = request.install_step()?;
+        self.engine.begin_commit()?;
         let pairs: Vec<(&crate::storage::btree::bulk::Built<'_>, Option<Tree>)> =
             built.iter().map(|(b, t)| (b, Some(*t))).collect();
         let r = engine.commit_transaction_installing(&mut self, &pairs);
+        drop(installs);
         drop(pairs);
         drop(built);
         self.end();

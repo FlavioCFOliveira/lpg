@@ -151,6 +151,7 @@ use crate::query::exec::write::Written;
 use crate::query::exec::{Cx, Held, Workspace};
 use crate::storage::spill::{Fixed, OP_KIND, RowSpool};
 use crate::types::Value;
+use crate::types::limits::Given;
 use config::{
     COMMON, Config, Key, NODE_LABELS, NODE_WRITE, ORIENTATION, RELATIONSHIP_TYPES, SEED,
     WRITE_RELATIONSHIP_TYPE,
@@ -723,8 +724,8 @@ pub(crate) fn routines() -> Vec<Routine> {
 pub(crate) fn call(
     procs: &Procs,
     name: &str,
-    mut parameters: crate::Parameters,
-) -> Result<(String, crate::Parameters), Error> {
+    mut parameters: Given,
+) -> Result<(String, Given), Error> {
     let no_such = || Error::new(codes::C42N08, format!("no such procedure: {name}"));
     let routine = procs.get(name).ok_or_else(no_such)?;
     let r = routine.get();
@@ -750,14 +751,15 @@ pub(crate) fn call(
         .iter()
         .rposition(|p| parameters.contains_key(&p.name))
         .map_or(0, |i| i + 1);
-    let mut args = crate::Parameters::new();
+    let mut args = Given(crate::Parameters::new());
     let mut list = Vec::with_capacity(given);
     for (i, p) in r.sig.params[..given].iter().enumerate() {
         let v = parameters
+            .0
             .remove(&p.name)
             .or_else(|| p.default.clone())
             .unwrap_or(Value::Null);
-        args.insert(format!("p{i}"), v);
+        args.0.insert(format!("p{i}"), v);
         list.push(format!("$p{i}"));
     }
     let quoted: Vec<String> = name
@@ -1161,9 +1163,15 @@ fn spooled_rows(
 ) -> Result<Rows, Error> {
     let pool = cx.tx.engine().core_arc();
     match mode {
-        AlgoMode::Stream => Ok(Box::new(std::iter::from_fn(move || {
-            rows.next_row(&pool.pool).transpose()
-        }))),
+        AlgoMode::Stream => {
+            // Weak: a stream held past `close` must not keep the database's
+            // files open.
+            let core = crate::sync::Arc::downgrade(&pool);
+            Ok(Box::new(std::iter::from_fn(move || match core.upgrade() {
+                Some(core) => rows.next_row(&core.pool).transpose(),
+                None => Some(Err(crate::api::closed_error())),
+            })))
+        }
         AlgoMode::Write => {
             let writing = Instant::now();
             let mut failed = None;

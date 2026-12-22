@@ -387,3 +387,34 @@ fn a_reservation_gets_the_memory_of_cached_plans_before_it_is_refused() {
     assert_eq!(e.core().plans.len(), 0);
     assert_eq!(pool.buffer_frames(), buffers);
 }
+
+/// A thread that panicked with the cache locked may have left it half
+/// changed: the next use finds it empty and usable, its memory released.
+#[cfg(not(any(loom, shuttle)))]
+#[test]
+fn a_poisoned_cache_starts_empty_again() {
+    const TEXT: &str = "RETURN 1 AS x";
+    let (_d, e, sink) = db();
+    let (want, _) = run(&e, TEXT, &Params::new());
+    let plans = &e.core().plans;
+    assert_eq!(plans.len(), 1);
+    let kept = e.core().accountant.guarded();
+    let poisoned = std::thread::scope(|s| {
+        s.spawn(|| {
+            let _g = plans.lru.lock().unwrap();
+            panic!("a test panic with the cache locked");
+        })
+        .join()
+    });
+    assert!(poisoned.is_err() && plans.lru.is_poisoned());
+    assert_eq!(plans.len(), 0);
+    assert!(!plans.lru.is_poisoned());
+    assert!(
+        e.core().accountant.guarded() < kept,
+        "its memory is released"
+    );
+    let (_, misses) = counts(&sink);
+    assert_eq!(run(&e, TEXT, &Params::new()).0, want);
+    assert_eq!(counts(&sink).1, misses + 1, "compiled again");
+    assert_eq!(plans.len(), 1);
+}

@@ -377,11 +377,16 @@ fn malformed(core: &Core) -> crate::storage::error::Error {
 pub(crate) static PAUSED_AT_START: std::sync::Mutex<Vec<std::path::PathBuf>> =
     std::sync::Mutex::new(Vec::new());
 
+/// Garbage entries [`report_snapshots`] counts between two looks at the
+/// collector's stop flag.
+const COUNT_CHECK: u64 = 1024;
+
 /// Sets the gauges of what the oldest snapshot holds back (rmp #426). The
 /// versions are counted by a scan of their garbage entries, so only once
 /// every `interval`, `counted` being the last time, and only while a
-/// snapshot is behind; a scan that fails leaves the gauge as it was.
-fn report_snapshots(core: &Core, interval: Duration, counted: &mut Option<Instant>) {
+/// snapshot is behind; a scan that fails, or that the collector's stop
+/// ends, leaves the gauge as it was.
+pub(super) fn report_snapshots(core: &Core, interval: Duration, counted: &mut Option<Instant>) {
     let published = core.wal.progress.published_ts();
     let latest = published.load(crate::sync::atomic::Ordering::SeqCst);
     let horizon = mvcc::horizon(&core.mvcc.snapshots, published);
@@ -398,14 +403,19 @@ fn report_snapshots(core: &Core, interval: Duration, counted: &mut Option<Instan
         return;
     };
     let lo = horizon.saturating_add(1).to_be_bytes();
-    let mut kept = 0;
+    let mut kept = 0u64;
+    let mut stopped = false;
     let scan = core
         .store()
         .scan_range_stamped(garbage, &lo, None, |_, _, _| {
+            // `close` waits for this thread, and the garbage may be long.
+            if kept.is_multiple_of(COUNT_CHECK) {
+                stopped = core.mvcc.gc_stopped();
+            }
             kept += 1;
-            true
+            !stopped
         });
-    if scan.is_ok() {
+    if scan.is_ok() && !stopped {
         core.sink.gauge(VERSIONS_KEPT, kept);
         *counted = Some(Instant::now());
     }

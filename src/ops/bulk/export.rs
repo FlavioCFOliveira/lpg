@@ -412,7 +412,7 @@ pub(crate) fn stored(
             .map(|n| out.create(n))
             .collect::<Result<_, _>>()?;
         let summary = stored_in(engine, &mut tx, scope, format, &mut out, &files)?;
-        out.commit()?;
+        out.commit_after(|| last_stop(engine))?;
         Ok(summary)
     })();
     tx.abort();
@@ -589,7 +589,8 @@ pub(crate) trait Rows {
 ///
 /// # Errors
 ///
-/// The statement's errors; as [`stored`].
+/// The statement's errors; as [`stored`]; 25N14 once `engine`'s request is
+/// stopped before the files are renamed.
 pub(crate) fn query(
     engine: &Engine,
     rows: &mut dyn Rows,
@@ -608,6 +609,19 @@ pub(crate) fn query(
         Format::GraphMl => super::graphml::write_rows(engine, rows, w, &mut summary)?,
         Format::Dump => unreachable!("checked: the dump does not cover query results"),
     }
-    out.commit()?;
+    out.commit_after(|| last_stop(engine))?;
     Ok(summary)
+}
+
+/// The last point a stop can end an export at, before its first rename.
+///
+/// # Errors
+///
+/// 25N14 if the request was stopped.
+fn last_stop(engine: &Engine) -> Result<(), Error> {
+    use crate::index::build::{Phase, pause};
+    pause(engine.core(), Phase::ExportSynced);
+    engine.begin_commit()?;
+    pause(engine.core(), Phase::ExportRenaming);
+    Ok(())
 }

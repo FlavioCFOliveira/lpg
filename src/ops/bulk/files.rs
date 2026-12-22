@@ -371,10 +371,25 @@ impl<'s> Outputs<'s> {
     /// # Errors
     ///
     /// 22N11 if a target was created during the export; 50N00.
-    pub(crate) fn commit(mut self) -> Result<(), Error> {
+    pub(crate) fn commit(self) -> Result<(), Error> {
+        self.commit_after(|| Ok(()))
+    }
+
+    /// [`Outputs::commit`], calling `point` between the syncs, which may
+    /// take long, and the first rename: the last point a stop can end the
+    /// export at.
+    ///
+    /// # Errors
+    ///
+    /// As [`Outputs::commit`]; those of `point`.
+    pub(crate) fn commit_after(
+        mut self,
+        point: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<(), Error> {
         for (_, _, w) in &mut self.files {
             w.finish().map_err(io_error)?;
         }
+        point()?;
         for (name, tmp, _) in &self.files {
             match self
                 .storage

@@ -20,6 +20,8 @@ use crate::{
     Limits, ResultStream, Transaction, TransactionOptions,
 };
 
+mod ends;
+
 const UPDATE: &str = "MATCH (n:A) WHERE n.id = 1 SET n.v = n.v + 1";
 const READ: &str = "MATCH (n:A) WHERE n.id = 1 RETURN n.v AS v";
 const GRAPH: &str = "/public/lpg";
@@ -109,11 +111,24 @@ impl Fixture {
 
     /// With a cache of `cap` bytes.
     async fn with_cap(cap: u64) -> Fixture {
+        Fixture::on(cap, no_flush(), None).await
+    }
+
+    /// With a cache of `cap` bytes, on `storage`, reporting to `sink`.
+    async fn on(
+        cap: u64,
+        storage: Arc<dyn crate::storage::Storage>,
+        sink: Option<Arc<dyn crate::obs::MetricsSink>>,
+    ) -> Fixture {
         let dir = graph_dir();
         let path = dir.path().join("db");
         std::fs::create_dir(&path).unwrap();
         let auth = Arc::new(SlowAuth::default());
-        let db = Database::create(&path, no_flush(), cap, OWNER, Options::new(auth.clone()))
+        let mut options = Options::new(auth.clone());
+        if let Some(sink) = sink {
+            options = options.with_metrics(sink);
+        }
+        let db = Database::create(&path, storage, cap, OWNER, options)
             .await
             .unwrap();
         let spins = Arc::new(AtomicU64::new(0));

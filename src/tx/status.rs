@@ -17,6 +17,11 @@
 //! transaction; never both. The `loom` model below checks it, and fails
 //! when the commit ignores the status (mutation).
 //!
+//! A commit need not be the last of its operation: a database import
+//! commits its catalog, then each graph. A stop that finds a commit under
+//! way is therefore recorded, and takes effect when the operation goes on
+//! ([`Status::resume`]). Nothing reads it after an operation's last commit.
+//!
 //! The atomic is the only shared state the swaps decide: no data is
 //! published through it, so `AcqRel` on the swaps and `Acquire` on the
 //! loads are enough; the single location's modification order gives the
@@ -60,6 +65,9 @@ const CANCELLED: u32 = 2;
 const TERMINATED: u32 = 3;
 /// Stopped by the time limit.
 const TIMED_OUT: u32 = 4;
+/// Added to the reason of a stop that came while a commit was under way
+/// ([`Status::resume`]).
+const PENDING: u32 = 8;
 
 /// Why a transaction was stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,8 +127,9 @@ impl Status {
     }
 
     /// Stops the transaction for `reason` if it is active, and ends its
-    /// waits. Returns whether this call stopped it; a commit under way, or
-    /// an earlier stop, makes it a no-op.
+    /// waits. Returns whether this call stopped it. An earlier stop makes it
+    /// a no-op; a commit under way goes on, and the stop takes effect only
+    /// if the operation goes on after it ([`Status::resume`]).
     pub(crate) fn stop(&self, reason: Reason) -> bool {
         if !self.mark(reason) {
             return false;
@@ -173,12 +182,25 @@ impl Status {
 
     /// The swap of [`Status::stop`], without its wake-ups.
     fn mark(&self, reason: Reason) -> bool {
-        self.state
-            .compare_exchange(ACTIVE, reason.code(), Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        let mut now = ACTIVE;
+        loop {
+            let next = match now {
+                ACTIVE => reason.code(),
+                COMMITTING => PENDING + reason.code(),
+                _ => return false,
+            };
+            match self
+                .state
+                .compare_exchange(now, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return now == ACTIVE,
+                Err(other) => now = other,
+            }
+        }
     }
 
-    /// Starts the commit: from now on stops have no effect.
+    /// Starts the commit: from now on stops have no effect, until
+    /// [`Status::resume`].
     ///
     /// # Errors
     ///
@@ -199,12 +221,25 @@ impl Status {
     }
 
     /// Lets stops take effect again after a commit that was not the
-    /// operation's last (a database-scope import commits its catalog, then
-    /// each graph).
+    /// operation's last: one that came during the commit takes effect now,
+    /// and the operation sees it at its next check. The operation itself
+    /// calls this, so it is in none of the waits a stop ends.
     pub(crate) fn resume(&self) {
-        let _ =
-            self.state
-                .compare_exchange(COMMITTING, ACTIVE, Ordering::AcqRel, Ordering::Acquire);
+        let mut now = COMMITTING;
+        loop {
+            let next = match now {
+                COMMITTING => ACTIVE,
+                n if n > PENDING => n - PENDING,
+                _ => return,
+            };
+            match self
+                .state
+                .compare_exchange(now, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return,
+                Err(other) => now = other,
+            }
+        }
     }
 
     fn reason_of(v: u32) -> Option<Reason> {
@@ -279,5 +314,51 @@ mod loom_tests {
     fn loom_the_model_fails_when_the_commit_ignores_the_status() {
         let r = std::panic::catch_unwind(|| model(true));
         assert!(r.is_err(), "the mutation was not detected");
+    }
+
+    /// A stop racing an intermediate commit and the `resume` after it: the
+    /// operation is stopped when it goes on, whichever comes first. Before
+    /// rmp #413's review the stop was lost when it came during the commit.
+    #[test]
+    fn loom_a_stop_during_an_intermediate_commit_takes_effect_after_it() {
+        loom::model(|| {
+            let status = Arc::new(Status::new(Arc::default()));
+            let s = status.clone();
+            let work = loom::thread::spawn(move || {
+                if s.begin_commit().is_ok() {
+                    s.resume();
+                }
+            });
+            status.stop(Reason::TimedOut);
+            work.join().expect("the operation's thread");
+            assert_eq!(status.reason(), Some(Reason::TimedOut));
+        });
+    }
+}
+
+#[cfg(all(test, not(any(loom, shuttle))))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_during_a_commit_is_kept_until_the_operation_goes_on() {
+        let s = Status::new(Arc::default());
+        assert_eq!(s.begin_commit(), Ok(()));
+        assert!(!s.stop(Reason::Cancelled), "a commit under way goes on");
+        assert!(!s.stop(Reason::TimedOut), "the first reason stays");
+        assert_eq!(s.reason(), None);
+        assert_eq!(s.begin_commit(), Ok(()));
+        s.resume();
+        assert_eq!(s.reason(), Some(Reason::Cancelled));
+        assert_eq!(s.begin_commit(), Err(Reason::Cancelled));
+        s.resume();
+        assert_eq!(s.reason(), Some(Reason::Cancelled));
+
+        // Without a stop, `resume` makes the operation stoppable again.
+        let s = Status::new(Arc::default());
+        assert_eq!(s.begin_commit(), Ok(()));
+        s.resume();
+        assert!(s.stop(Reason::Terminated));
+        assert_eq!(s.reason(), Some(Reason::Terminated));
     }
 }

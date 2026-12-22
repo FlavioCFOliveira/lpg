@@ -331,7 +331,9 @@ impl Engine {
     /// tree of `built` in step 6: a new tree, or, with `Some(old)`, into the
     /// existing tree `old` of the same identifier
     /// ([`Transaction::commit_installing`]; the fast initial load,
-    /// [`crate::ops::bulk`]).
+    /// [`crate::ops::bulk`]). With a tree to install, the caller holds an
+    /// install step ([`Engine::install_step`]): this commit is not in a
+    /// backup's WAL range (`storage::btree::bulk`).
     ///
     /// The commit takes the small path (TS-16) unless the write set spilled
     /// or the batch has more entries than one eighth of the pool's frames;
@@ -476,9 +478,6 @@ impl Engine {
             .collect();
         self.reserve_space(&store, &estimate, tx.created.len() + install.len())?;
         drop(estimate);
-        // A commit that installs a bulk-built tree is not in a backup's WAL
-        // range (`storage::btree::bulk`): it waits while a backup runs.
-        let _installs = (!install.is_empty()).then(|| core.install_step());
         #[cfg(test)]
         {
             let hook = core

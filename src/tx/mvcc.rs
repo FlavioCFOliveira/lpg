@@ -227,6 +227,11 @@ impl Mvcc {
         self.gc_cv.notify_all();
     }
 
+    /// Whether the garbage collector was asked to stop.
+    pub(crate) fn gc_stopped(&self) -> bool {
+        self.gc().stop
+    }
+
     /// Waits until a commit notifies, `interval` passes or a stop; returns
     /// `false` on a stop.
     pub(crate) fn wait_gc(&self, interval: std::time::Duration) -> bool {
