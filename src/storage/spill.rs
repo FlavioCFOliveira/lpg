@@ -1702,6 +1702,18 @@ pub(crate) trait Budget {
     fn tick(&mut self) -> std::result::Result<(), Self::Error> {
         Ok(())
     }
+
+    /// Called with the bytes of a record by a loop over records of any size
+    /// (a merge pass): a status check by bytes, where [`Budget::tick`]
+    /// checks by records.
+    ///
+    /// # Errors
+    ///
+    /// As [`Budget::tick`].
+    fn walked(&mut self, bytes: u64) -> std::result::Result<(), Self::Error> {
+        let _ = bytes;
+        Ok(())
+    }
 }
 
 /// Asks `b` for `bytes`, past its quota if it refuses them.

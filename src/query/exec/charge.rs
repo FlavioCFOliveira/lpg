@@ -27,7 +27,13 @@
 //!   call built and did not give back belongs to the batch it returns, and to
 //!   every batch filled from that one ([`Batch::inherit`](super::Batch::inherit)),
 //!   since they share the values. An operator that builds large values ends
-//!   its batch early ([`Cx::full`]).
+//!   its batch early ([`Cx::full`]), and so does one whose batch shares the
+//!   large values of batches it has read to their end: a selective operator
+//!   below leaves few rows with the charge of all.
+//! * **Statement values.** The value of an uncorrelated value query is kept
+//!   for the statement, and so is its charge ([`Cx::keep`]).
+//! * **Status.** The bytes built, encoded, compared and read count towards
+//!   the status check ([`Cx::walked`]).
 //!
 //! PERF: a charge below [`SMALL`] is not made, so a narrow query of few rows
 //! makes no reservation; the reservation grows by
@@ -50,6 +56,11 @@ pub(crate) const SMALL: u64 = 4096;
 /// The bytes above which the encoding buffer of a row or a key is charged.
 pub(crate) const SCRATCH: u64 = 64 * 1024;
 
+/// The bytes walked or built between two status checks (TS-20 Limits and
+/// cancellation): what the slowest function over text, a normalization,
+/// passes in a small part of the second a stop may take.
+pub(super) const CHECK_BYTES: u64 = 1 << 20;
+
 /// The bytes of released charges the reservation keeps for the next ones.
 const SLACK: u64 = 1 << 20;
 
@@ -68,6 +79,8 @@ pub(crate) struct Ledger {
     rows: usize,
     /// The bytes of values at which a batch ends early.
     values: u64,
+    /// The bytes walked since the last status check they caused.
+    walked: u64,
 }
 
 impl Ledger {
@@ -84,6 +97,7 @@ impl Ledger {
             values: share.clamp(SCRATCH, 4 * SCRATCH),
             live: Arc::default(),
             built: 0,
+            walked: 0,
             held: Held::default(),
         }
     }
@@ -143,18 +157,29 @@ impl PartialEq for Charges {
 }
 
 impl Charges {
-    /// Adds the value charges of `from`.
-    pub(super) fn inherit(&mut self, from: &Charges) {
-        for c in &from.values {
-            self.share(c);
-        }
+    /// Adds the value charges of `from`; returns the bytes of those it did
+    /// not have.
+    pub(super) fn inherit(&mut self, from: &Charges) -> u64 {
+        from.values.iter().map(|c| self.share(c)).sum()
     }
 
-    /// Adds the value charge `c`.
-    pub(super) fn share(&mut self, c: &Arc<Charge>) {
-        if !self.values.iter().any(|x| Arc::ptr_eq(x, c)) {
-            self.values.push(c.clone());
+    /// Adds the value charge `c`; returns its bytes, 0 if it had it.
+    pub(super) fn share(&mut self, c: &Arc<Charge>) -> u64 {
+        if self.values.iter().any(|x| Arc::ptr_eq(x, c)) {
+            return 0;
         }
+        self.values.push(c.clone());
+        c.bytes
+    }
+
+    /// The bytes of the values it shares.
+    pub(super) fn value_bytes(&self) -> u64 {
+        self.values.iter().map(|c| c.bytes).sum()
+    }
+
+    /// Ends its share of every value: for a batch without a row.
+    pub(super) fn clear_values(&mut self) {
+        self.values.clear();
     }
 
     /// Whether the batch shares charged values.
@@ -272,6 +297,7 @@ impl Cx<'_> {
     /// 51N72 or 51N73 when the memory refuses.
     pub(super) fn scratch(&mut self, row: &[Value]) -> Result<(), Error> {
         let bytes = row_bytes(row);
+        self.walked(bytes)?;
         if bytes < SCRATCH {
             return Ok(());
         }
@@ -281,12 +307,41 @@ impl Cx<'_> {
 
     /// Counts `bytes` as built by the running call, reserving them first.
     pub(super) fn build(&mut self, bytes: u64) -> Result<(), Error> {
+        self.walked(bytes)?;
         let l = &mut self.st.ledger;
         l.built = l.built.saturating_add(bytes);
         if l.built < SMALL {
             return Ok(());
         }
         self.reserve()
+    }
+
+    /// Counts `bytes` of a value the statement keeps until it ends.
+    ///
+    /// # Errors
+    ///
+    /// 51N72 or 51N73 when the memory refuses.
+    pub(super) fn keep(&mut self, bytes: u64) -> Result<(), Error> {
+        self.st.ledger.live.fetch_add(bytes, Ordering::Relaxed);
+        self.reserve()
+    }
+
+    /// Counts `bytes` that the statement is about to walk, and checks its
+    /// status each time they pass [`CHECK_BYTES`]:
+    /// [`State::tick`](super::State::tick) counts rows, whatever a row
+    /// costs.
+    ///
+    /// # Errors
+    ///
+    /// The status check's error.
+    pub(super) fn walked(&mut self, bytes: u64) -> Result<(), Error> {
+        let l = &mut self.st.ledger;
+        l.walked = l.walked.saturating_add(bytes);
+        if l.walked < CHECK_BYTES {
+            return Ok(());
+        }
+        l.walked = 0;
+        self.st.check_now()
     }
 
     /// Makes the reservation cover the charges, and gives back what it

@@ -67,7 +67,8 @@ pub(super) struct Queue {
     /// The values of the last batch returned whole: the capacity of the
     /// next one.
     hint: usize,
-    /// The bytes of the values built for the queued rows.
+    /// The bytes of the values built for the queued rows, by the operator or
+    /// by an input it reads once per row ([`Queue::inherit`]).
     values: u64,
     charges: Charges,
 }
@@ -104,7 +105,7 @@ impl Queue {
 
     /// Whether the queue holds the rows of a batch.
     pub(super) fn full(&self, cx: &Cx<'_>) -> bool {
-        self.rows >= cx.batch_rows() || self.values >= cx.batch_values()
+        self.rows >= cx.batch_rows() || (self.rows > 0 && self.values >= cx.batch_values())
     }
 
     /// Queues `row`, for which `bytes` of values are built, charging them.
@@ -133,9 +134,33 @@ impl Queue {
         cx.settle(&mut self.charges, self.data.capacity())
     }
 
-    /// The rows queued from now on share the values of `from`.
+    /// Whether the queued rows share so many bytes of values with the input
+    /// batches read so far that they are returned before the next one is
+    /// pulled. A selective input leaves few rows in a batch that keeps the
+    /// charge of all its values, so that the batches a queue of
+    /// [`Cx::batch_rows`] rows comes from could together be charged for more
+    /// than the statement's memory.
+    ///
+    /// The batch being read does not count: it may pass the bytes on its own,
+    /// and its rows are queued together.
+    pub(super) fn heavy(&self, cx: &Cx<'_>) -> bool {
+        self.rows > 0 && self.charges.value_bytes() >= cx.batch_values()
+    }
+
+    /// The operator reads `input` next: the rows queued from now on share its
+    /// values.
+    pub(super) fn read(&mut self, input: &Batch) {
+        if self.rows == 0 {
+            // The inputs before it gave no row that is still queued.
+            self.charges.clear_values();
+        }
+        self.charges.inherit(&input.charges);
+    }
+
+    /// The rows queued from now on share the values of `from`, which count
+    /// as built for them.
     pub(super) fn inherit(&mut self, from: &Batch) {
-        self.charges.inherit(&from.charges);
+        self.values += self.charges.inherit(&from.charges);
     }
 
     /// A batch of the queued rows, at most those of a batch; `None` if none
@@ -152,15 +177,16 @@ impl Queue {
             self.hint = self.data.len();
             std::mem::swap(&mut charges, &mut self.charges);
             if let Some(b) = input {
-                self.inherit(b);
+                self.charges.inherit(&b.charges);
             }
+            self.values = 0;
             std::mem::take(&mut self.data)
         } else {
+            // The rows left share the same charges, so the bytes still count.
             charges.inherit(&self.charges);
             self.data.drain(..n * width).collect()
         };
         self.rows -= n;
-        self.values = 0;
         let mut b = Batch::from_parts(width, n, data);
         b.charges = charges;
         Some(b)
@@ -805,10 +831,13 @@ impl Operator for Expand {
             }
             let need = self.input.as_ref().is_none_or(|b| self.row >= b.len());
             if need {
+                if self.out.heavy(cx) {
+                    break;
+                }
                 self.out.settle(cx)?;
                 match cx.pull(&mut *self.child)? {
                     Some(b) => {
-                        self.out.inherit(&b);
+                        self.out.read(&b);
                         self.input = Some(b);
                         self.row = 0;
                     }
@@ -957,10 +986,13 @@ impl Operator for Apply {
             }
             let need = self.input.as_ref().is_none_or(|b| self.row >= b.len());
             if need {
+                if self.out.heavy(cx) {
+                    break;
+                }
                 self.out.settle(cx)?;
                 match cx.pull(&mut *self.left)? {
                     Some(b) => {
-                        self.out.inherit(&b);
+                        self.out.read(&b);
                         self.input = Some(b);
                         self.row = 0;
                     }
@@ -1032,13 +1064,13 @@ impl Operator for Call {
                         self.current = None;
                         break;
                     };
-                    let values = accepted(r?)?;
-                    if values.len() != columns {
-                        return Err(Error::new(
-                            crate::gqlstatus::codes::C50N00,
-                            "internal error: a procedure returned a row of the wrong width",
-                        ));
-                    }
+                    let values = match r.and_then(|r| accepted(r, columns)) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            discard_rows(rows);
+                            return Err(e);
+                        }
+                    };
                     let mut row = input.clone();
                     for (c, s) in &self.yields {
                         row[*s] = values[*c].clone();
@@ -1051,6 +1083,12 @@ impl Operator for Call {
                 }
             }
             if self.input.as_ref().is_none_or(|b| self.row >= b.len()) {
+                // As in `Queue::heavy` and `Queue::read`.
+                if out.is_empty() {
+                    out.charges.clear_values();
+                } else if out.charges.value_bytes() >= cx.batch_values() {
+                    return Ok(Some(out));
+                }
                 match cx.pull(&mut *self.child)? {
                     Some(b) => {
                         out.inherit(&b);
@@ -1094,21 +1132,58 @@ impl Operator for Call {
     }
 }
 
-/// `row`, returned by a routine, if every value keeps to the limits of a
-/// value ([`limits`]): an application's procedure may return any.
+/// `row`, returned by a routine of `columns` result columns, if every value
+/// keeps to the limits of a value ([`limits`]): an application's procedure
+/// may return any.
 ///
 /// # Errors
 ///
-/// 22N11 past them.
-fn accepted(row: Vec<Value>) -> Result<Vec<Value>, Error> {
+/// 22N11 past them; 50N00 for a row of another width.
+fn accepted(row: Vec<Value>, columns: usize) -> Result<Vec<Value>, Error> {
     let refused = row
         .iter()
-        .find_map(|v| limits::measure(v, limits::MAX_BYTES).err());
-    if let Some(r) = refused {
-        row.into_iter().for_each(limits::discard);
-        return Err(super::refused("a value returned by a procedure", r));
+        .find_map(|v| limits::measure(v, limits::MAX_BYTES).err())
+        .map(|r| super::refused("a value returned by a procedure", r))
+        .or_else(|| {
+            (row.len() != columns).then(|| {
+                Error::new(
+                    codes::C50N00,
+                    "internal error: a procedure returned a row of the wrong width",
+                )
+            })
+        });
+    match refused {
+        None => Ok(row),
+        Some(e) => {
+            row.into_iter().for_each(limits::discard);
+            Err(e)
+        }
     }
-    Ok(row)
+}
+
+/// How long [`discard_rows`] may take rows from a procedure.
+const DISCARD_TIME: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Drops the rows that a failed call still returns, each value without
+/// recursion ([`limits::discard`]), as the refused row is: they may be as
+/// deep.
+///
+/// Rows are taken only when the procedure bounds their number, as a vector
+/// does, and for at most [`DISCARD_TIME`]: an iterator that makes its rows as
+/// it goes holds none of them, and each may take it long.
+fn discard_rows(rows: &mut crate::proc::Rows) {
+    if rows.size_hint().1.is_none() {
+        return;
+    }
+    let end = std::time::Instant::now() + DISCARD_TIME;
+    for row in rows.by_ref() {
+        if let Ok(row) = row {
+            row.into_iter().for_each(limits::discard);
+        }
+        if std::time::Instant::now() >= end {
+            return;
+        }
+    }
 }
 
 /// Computes slots per row. A batch of large values ends early, so the
@@ -1383,10 +1458,13 @@ impl Aggregate {
             let v = eval(e, &row, cx)?;
             row[*s] = v;
         }
-        if let Some(h) = &self.having
-            && !is_true(&eval(h, &row, cx)?)
-        {
-            return Ok(None);
+        if let Some(h) = &self.having {
+            let mark = cx.mark();
+            let keep = is_true(&eval(h, &row, cx)?);
+            cx.forget(mark);
+            if !keep {
+                return Ok(None);
+            }
         }
         Ok(Some(row))
     }
@@ -1523,8 +1601,12 @@ impl Aggregate {
                 return Ok((!b.is_empty()).then_some(b));
             };
             cx.st.tick()?;
-            if let Some(row) = self.output(g.kv, &g.accs, &base, cx)? {
-                b.push_owned(row);
+            let before = cx.mark();
+            match self.output(g.kv, &g.accs, &base, cx)? {
+                Some(row) => b.push_owned(row),
+                // Its values are gone: the batch is full of rows, never of
+                // the bytes of groups it does not hold.
+                None => cx.forget(before),
             }
         }
         self.out = Some((groups, base));
@@ -2262,10 +2344,12 @@ impl Operator for Unwind {
         if let Some(b) = &self.input {
             out.inherit(b);
         }
-        if let Some(c) = &self.kept {
-            out.charges.share(c);
-        }
-        while !cx.full(out.len(), mark) {
+        // The bytes of the lists the batch shares elements of.
+        let mut lists = match (&self.list, &self.kept) {
+            (Some(l), Some(c)) if self.pos < l.len() => out.charges.share(c),
+            _ => 0,
+        };
+        while out.len() < cx.batch_rows() {
             if let (Some(b), Some(l)) = (&self.input, &self.list) {
                 if self.pos < l.len() {
                     let mut r = b.row(self.row).to_vec();
@@ -2279,11 +2363,17 @@ impl Operator for Unwind {
                 self.kept = None;
                 self.row += 1;
             }
-            if self.done {
+            if self.done || (lists >= cx.batch_values() && !out.is_empty()) {
                 break;
             }
             let have_row = self.input.as_ref().is_some_and(|b| self.row < b.len());
             if !have_row {
+                // As in `Queue::heavy` and `Queue::read`.
+                if out.is_empty() {
+                    out.charges.clear_values();
+                } else if out.charges.value_bytes() >= cx.batch_values() {
+                    break;
+                }
                 cx.settle(&mut out.charges, out.data.capacity())?;
                 match cx.pull(&mut *self.child)? {
                     Some(b) => {
@@ -2300,14 +2390,16 @@ impl Operator for Unwind {
             }
             let Some(b) = &self.input else { break };
             let source = eval(&self.source, b.row(self.row), cx)?;
-            self.kept = cx.claim(mark).map(Arc::new);
-            if let Some(c) = &self.kept {
-                out.charges.share(c);
-            }
+            let built = cx.claim(mark).map(Arc::new);
             match source {
+                // An empty list gives no row, so the batch does not share
+                // what was built to make it.
+                Value::List(l) if l.is_empty() => self.row += 1,
                 Value::List(l) => {
                     self.list = Some(l);
                     self.pos = 0;
+                    self.kept = built;
+                    lists += self.kept.as_ref().map_or(0, |c| out.charges.share(c));
                 }
                 Value::Null => self.row += 1,
                 _ => {

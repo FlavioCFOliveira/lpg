@@ -232,6 +232,9 @@ fn text_room(f: Func, s: &str) -> u64 {
 /// too deeply.
 pub(crate) fn call_in(f: Func, args: &[Value], env: &mut dyn Env) -> Result<Value, Error> {
     let asked = room(f, args);
+    // What it reads, for a function that walks a large argument and builds
+    // nothing of its size.
+    env.walk(args.iter().map(shallow_bytes).sum())?;
     env.charge(asked)?;
     let v = call(f, args, env.now())?;
     if asked > 0 {

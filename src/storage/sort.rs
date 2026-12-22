@@ -1066,7 +1066,9 @@ impl Sorter {
             let mut w = SpillWriter::new(self.dir.create()?, Vec::with_capacity(out))?;
             while let Some((k, v)) = m.next()? {
                 write_record(&mut w, k, v)?;
+                let bytes = (k.len() + v.len()) as u64;
                 b.tick()?;
+                b.walked(bytes)?;
             }
             let (mut run, _) = w.finish()?;
             run.close();

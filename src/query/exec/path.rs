@@ -224,6 +224,10 @@ impl<B: Budget> Budget for Counted<'_, B> {
     fn tick(&mut self) -> Result<(), B::Error> {
         self.inner.tick()
     }
+
+    fn walked(&mut self, bytes: u64) -> Result<(), B::Error> {
+        self.inner.walked(bytes)
+    }
 }
 
 /// `ws` lent to a spill primitive whose grant `granted` counts.
@@ -1258,10 +1262,13 @@ impl Operator for Repeat {
             }
             let need = self.input.as_ref().is_none_or(|b| self.row >= b.len());
             if need {
+                if self.out.heavy(cx) {
+                    break;
+                }
                 self.out.settle(cx)?;
                 match cx.pull(&mut *self.child)? {
                     Some(b) => {
-                        self.out.inherit(&b);
+                        self.out.read(&b);
                         self.input = Some(b);
                         self.row = 0;
                     }

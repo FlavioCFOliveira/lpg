@@ -1,0 +1,338 @@
+//! Tests of the charges of the rows in flight and of the status check
+//! (rmp #386, #415, #417, #427; TS-20 Rows in flight, Limits and
+//! cancellation): what an operator discards is not charged, what a statement
+//! keeps is, and a loop over large values stops as soon as one over many
+//! rows.
+
+use super::bounds_tests::{bounded, chain, isolated};
+use super::tests::support::{error, rows, rows_in, session};
+use super::{Check, Params, run};
+use crate::error::Error;
+use crate::gqlstatus::codes;
+use crate::proc::{Body, Procs, ReadContext, ReadProcedure, Routine, Rows, Signature};
+use crate::storage::engine::Engine;
+use crate::sync::Arc;
+use crate::sync::atomic::{AtomicUsize, Ordering};
+use crate::tx::Isolation;
+use crate::types::Value;
+
+/// `$p`, the integers from 0 to `n - 1`, and `$s`, a string of `bytes`.
+fn params(n: i64, bytes: usize) -> Params {
+    Params::from([
+        (
+            "p".to_string(),
+            Value::List((0..n).map(Value::Int).collect()),
+        ),
+        ("s".to_string(), Value::string(&"a".repeat(bytes))),
+    ])
+}
+
+/// The peak heap of the thread while `text` runs, its rows dropped as they
+/// come.
+fn peak(e: &Engine, text: &str, params: &Params) -> u64 {
+    e.core().asserting_ops.store(false, Ordering::Relaxed);
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let heap = allocation_counter::measure(|| {
+        let mut c = run(text, &mut tx, &session(), params).unwrap();
+        while c.next_batch(&mut tx).unwrap().is_some() {}
+    });
+    println!("{text}: peak heap {} B", heap.bytes_max);
+    heap.bytes_max
+}
+
+/// rmp #415: groups that `HAVING` rejects do not fill a batch. Their bytes
+/// ended the batch before its first row, and the operator above read row 0
+/// of an empty batch (50N00).
+#[test]
+fn the_groups_having_rejects_fill_no_batch() {
+    let (_d, e) = chain(0);
+    // 100 groups of 8 KiB: three times the bytes that end a batch.
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let p = params(100, 8 << 10);
+    rows_in(
+        &mut tx,
+        "MATCH (z:Z) FOR i IN $p INSERT (:B {i: i, s: $s})-[:K]->(z)",
+        &p,
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    // The 50N00 also came without the test wrapper, which refuses an empty
+    // batch first.
+    for asserting in [true, false] {
+        e.core().asserting_ops.store(asserting, Ordering::Relaxed);
+        for (having, groups) in [
+            ("CHAR_LENGTH(MAX(a.s)) = 0", 0),
+            ("MAX(a.i) = 99", 1),
+            ("MAX(a.i) >= 0", 100),
+        ] {
+            for (tail, each) in [
+                ("RETURN 1 AS x", 1),
+                ("MATCH (a)-[:K]->(b) RETURN 1 AS x", 1),
+                ("OPTIONAL MATCH (a)-[:K]->(b) RETURN 1 AS x", 1),
+                ("FOR j IN [1, 2] RETURN j AS x", 2),
+                ("LET y = m || 'a' RETURN 1 AS x", 1),
+            ] {
+                let text = format!(
+                    "SELECT a, MAX(a.s) AS m FROM lpg MATCH (a:B) HAVING {having} NEXT {tail}"
+                );
+                assert_eq!(rows(&e, &text).len(), groups * each, "{text}");
+            }
+        }
+    }
+}
+
+/// rmp #386: rows that share the charge of large values their batch no
+/// longer holds, or never held, do not add up to a refusal.
+#[test]
+fn a_selective_operator_does_not_accumulate_charges() {
+    isolated(
+        "query::exec::flight_tests::a_selective_operator_does_not_accumulate_charges",
+        || {
+            let (_d, e) = chain(1);
+            // Each batch ends with one string of 256 KiB; the row that
+            // stays holds one character.
+            let kept = "MATCH (z:Z {i: 0}) FOR i IN $p \
+                        LET v = CASE WHEN i - (i / 2) * 2 = 1 THEN $s || 'x' ELSE 'y' END \
+                        FILTER CHAR_LENGTH(v) = 1";
+            for (name, text, n) in [
+                ("filter", format!("{kept} RETURN i AS x"), 1_024),
+                (
+                    "FOR over a filter",
+                    format!("{kept} FOR j IN [1] RETURN i AS x"),
+                    1_024,
+                ),
+                (
+                    "expand over a filter",
+                    format!("{kept} MATCH (z)-[:K]->(b) RETURN i AS x"),
+                    1_024,
+                ),
+                (
+                    "apply over a filter",
+                    format!("{kept} OPTIONAL MATCH (z)-[:K]->(b) RETURN i AS x"),
+                    1_024,
+                ),
+                (
+                    "repeat over a filter",
+                    format!("{kept} MATCH (z)-[:K]->{{1,2}}(b) RETURN i AS x"),
+                    1_024,
+                ),
+                (
+                    "FOR over a large list per row",
+                    "FOR i IN $p FOR x IN [$s || 'x'] RETURN CHAR_LENGTH(x) AS x".to_string(),
+                    2_048,
+                ),
+                (
+                    "FOR over lists without elements",
+                    "FOR i IN $p FOR x IN CASE WHEN CHAR_LENGTH($s || 'x') = 0 \
+                     THEN [1] ELSE [] END RETURN x"
+                        .to_string(),
+                    0,
+                ),
+                (
+                    "expand of nodes without edges",
+                    "MATCH (z:Z {i: 1}) FOR i IN $p LET v = $s || 'x' \
+                     MATCH (z)-[:K]->(b) RETURN i AS x"
+                        .to_string(),
+                    0,
+                ),
+            ] {
+                let r = bounded(&e, name, &text, &params(2_048, 256 << 10));
+                assert_eq!(r.expect(name), n, "{name}");
+            }
+        },
+    );
+}
+
+/// rmp #415: the value of an uncorrelated value query lives as long as the
+/// statement, and so does its charge.
+#[test]
+fn a_kept_value_query_result_stays_charged() {
+    const BYTES: usize = 1 << 20;
+    let (_d, e) = chain(0);
+    let mut tx = e.begin(Isolation::Serializable).unwrap();
+    let mut c = run(
+        "FOR i IN $p RETURN CHAR_LENGTH(VALUE { RETURN $s || 'x' AS y }) AS n",
+        &mut tx,
+        &session(),
+        &params(3_000, BYTES),
+    )
+    .unwrap();
+    let mut n = 0;
+    while let Some(b) = c.next_batch(&mut tx).unwrap() {
+        n += b.len();
+        drop(b);
+        let charged = c.st.ledger.charged();
+        assert!(charged > BYTES as u64, "{charged} B after {n} rows");
+        // Once, not once per row.
+        assert!(charged < 2 * BYTES as u64, "{charged} B after {n} rows");
+    }
+    assert_eq!(n, 3_000);
+}
+
+/// rmp #417: a loop of fewer rows than [`super::CHECK_EVERY`] checks the
+/// status by the bytes it walks.
+#[test]
+fn a_loop_over_large_values_checks_the_status() {
+    let (_d, e) = chain(0);
+    e.core().asserting_ops.store(false, Ordering::Relaxed);
+    let mut p = params(20, 2 << 20);
+    p.insert("t".to_string(), Value::string(&"a".repeat(2 << 20)));
+    p.insert(
+        "l".to_string(),
+        Value::List(vec![p["s"].clone(), Value::Int(1)].into()),
+    );
+    p.insert(
+        "m".to_string(),
+        Value::List(vec![p["t"].clone(), Value::Int(2)].into()),
+    );
+    for text in [
+        // Built.
+        "FOR i IN $p FILTER ($s || 'x') = 'x' RETURN i AS x",
+        "FOR i IN $p FILTER UPPER($s) = 'x' RETURN i AS x",
+        // Only walked.
+        "FOR i IN $p FILTER CHAR_LENGTH($s) = i RETURN i AS x",
+        "FOR i IN $p FILTER $s <> $t RETURN i AS x",
+        "FOR i IN $p FILTER $l = $m RETURN i AS x",
+        "FOR i IN $p FILTER NULLIF($s, $t) = 'x' RETURN i AS x",
+        "FOR i IN $p FILTER CASE $s WHEN < $t THEN TRUE ELSE FALSE END RETURN i AS x",
+        // Encoded.
+        "FOR i IN $p RETURN DISTINCT $s AS x",
+        "FOR i IN $p RETURN $s AS x ORDER BY x",
+        "FOR i IN $p RETURN MAX($s) AS x",
+    ] {
+        let mut tx = e.begin(Isolation::Serializable).unwrap();
+        let mut c = run(text, &mut tx, &session(), &p).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let check: Check = Arc::new(move |_| {
+            // The first call is the cursor's, before the first batch.
+            if seen.fetch_add(1, Ordering::Relaxed) < 5 {
+                Ok(())
+            } else {
+                Err(Error::new(codes::C25N14, "cancelled by the test"))
+            }
+        });
+        c.set_check(check);
+        let r = loop {
+            match c.next_batch(&mut tx) {
+                Ok(Some(_)) => {}
+                Ok(None) => break None,
+                Err(err) => break Some(err),
+            }
+        };
+        let err = r.unwrap_or_else(|| {
+            let n = calls.load(Ordering::Relaxed);
+            panic!("{text}: ran to its end after {n} checks")
+        });
+        assert_eq!(err.code(), "25N14", "{text}: {err}");
+    }
+}
+
+/// Returns three rows, the last two with a value nested past any stack.
+struct Deep;
+
+impl ReadProcedure for Deep {
+    fn call(&self, _: &mut ReadContext<'_>, _: &[Value]) -> Result<Rows, Error> {
+        let deep = || {
+            let mut v = Value::Int(1);
+            for _ in 0..1_000_000 {
+                v = Value::List(vec![v].into());
+            }
+            Ok(vec![v])
+        };
+        Ok(Box::new(
+            vec![Ok(vec![Value::Int(1)]), deep(), deep()].into_iter(),
+        ))
+    }
+}
+
+/// rmp #411: after a procedure's row is refused for its depth, the rows it
+/// still holds are dropped without recursion too.
+#[test]
+fn the_rows_after_a_refused_one_are_dropped_without_recursion() {
+    isolated(
+        "query::exec::flight_tests::the_rows_after_a_refused_one_are_dropped_without_recursion",
+        || {
+            let (_d, e) = chain(0);
+            let mut session = session();
+            let procs = Procs::builtins();
+            procs
+                .registry
+                .write()
+                .unwrap()
+                .register(Routine {
+                    sig: Signature::new("test.deep", vec![], &["x"]),
+                    body: Body::Read(Arc::new(Deep)),
+                })
+                .unwrap();
+            session.procs = procs;
+            let mut tx = e.begin(Isolation::Serializable).unwrap();
+            let mut c = run("CALL test.deep()", &mut tx, &session, &Params::new()).unwrap();
+            let err = loop {
+                match c.next_batch(&mut tx) {
+                    Ok(Some(_)) => {}
+                    Ok(None) => panic!("the deep row was accepted"),
+                    Err(err) => break err,
+                }
+            };
+            assert_eq!(err.code(), "22N11", "{err}");
+        },
+    );
+}
+
+/// rmp #382: the operand of `NULLIF` and of a simple `CASE` is bound once.
+/// It was copied at each level: 35 levels made 2^35 expressions.
+#[test]
+fn nested_operands_are_bound_once() {
+    isolated(
+        "query::exec::flight_tests::nested_operands_are_bound_once",
+        || {
+            const N: i64 = 60;
+            let (_d, e) = chain(0);
+            let nullif = (1..=N).fold("a.i".to_string(), |x, i| format!("NULLIF({x}, {i})"));
+            let case = (1..=N).fold("a.i".to_string(), |x, i| {
+                format!("CASE {x} WHEN {i} THEN -1 WHEN IS NULL THEN -2 ELSE 0 END")
+            });
+            for x in [nullif, case] {
+                let text = format!("MATCH (a:Z) RETURN {x} AS x");
+                assert_eq!(rows(&e, &text), [[Value::Int(0)]], "{text}");
+            }
+        },
+    );
+}
+
+/// TS-20 Labels: a `SET` or `REMOVE` item names a node or an edge variable,
+/// and a label item a node variable, also when the name of the label or the
+/// property is new to the database.
+#[test]
+fn an_item_on_another_kind_of_variable_is_refused() {
+    let (_d, e) = chain(1);
+    for text in [
+        "MATCH ()-[t:K]->() REMOVE t:Unknown",
+        "MATCH ()-[t:K]->() REMOVE t:K",
+        "MATCH ()-[t:K]->() SET t:Unknown",
+        "MATCH (n:Z) LET v = n.i REMOVE v.unknown",
+        "MATCH (n:Z) LET v = n.i SET v.unknown = 1",
+    ] {
+        assert_eq!(error(&e, text).code(), "42000", "{text}");
+    }
+    // On an element, an unknown name changes nothing.
+    rows(
+        &e,
+        "MATCH (n:Z)-[t:K]->() REMOVE n:Unknown, n.unknown, t.unknown",
+    );
+}
+
+/// rmp #427 (a): the argument rows that stopped subqueries left on the
+/// statement's stack grew its memory with the number of evaluations.
+#[test]
+fn stopped_subqueries_hold_no_memory() {
+    let (_d, e) = chain(3);
+    let text = "FOR i IN $p FILTER EXISTS { MATCH (b:Z), (c:Z) \
+                OPTIONAL MATCH (b)-[:K]->(d) RETURN 1 AS y } RETURN i AS x";
+    let few = peak(&e, text, &params(5_000, 0));
+    let many = peak(&e, text, &params(50_000, 0));
+    // One row of the frame, at least eight slots, per evaluation left
+    // behind would be 8 MiB.
+    assert!(many < few + (1 << 20), "{few} B, then {many} B");
+}

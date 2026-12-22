@@ -1089,6 +1089,24 @@ pub(super) fn map_slots(e: Expr, f: &mut dyn FnMut(Slot) -> Expr) -> Expr {
                 .collect();
             Expr::Case(ws, b(e, f))
         }
+        Expr::NullIf(x, y) => {
+            let x = b(x, f);
+            Expr::NullIf(x, b(y, f))
+        }
+        Expr::Switch(x, ws, e) => {
+            let x = b(x, f);
+            let ws = ws
+                .into_iter()
+                .map(|(tests, r)| {
+                    let tests = tests
+                        .into_iter()
+                        .map(|t| t.map(|x| map_slots(x, f)))
+                        .collect();
+                    (tests, map_slots(r, f))
+                })
+                .collect();
+            Expr::Switch(x, ws, b(e, f))
+        }
         Expr::Record(fs) => {
             Expr::Record(fs.into_iter().map(|(n, x)| (n, map_slots(x, f))).collect())
         }
