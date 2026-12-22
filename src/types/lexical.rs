@@ -41,8 +41,9 @@ use std::fmt::{self, Write as _};
 use super::{Point, Value, temporal};
 use crate::sync::Arc;
 
-/// The deepest nesting of lists and records the reader accepts: deeper
-/// texts are refused, so a hostile input cannot exhaust the stack.
+/// The deepest nesting of lists and records the reader accepts, in a
+/// lexical form and in a type name: deeper texts are refused, so a hostile
+/// input cannot exhaust the stack.
 pub(crate) const MAX_DEPTH: usize = 64;
 
 /// A type name of TS-21 (IV008 names), as written after `lpg:`, in
@@ -109,8 +110,14 @@ impl TypeName {
     }
 
     /// The type name written `text`, read case-sensitively (TS-21); `None`
-    /// for any other text.
+    /// for any other text, and for one of more than [`MAX_DEPTH`] nested
+    /// lists, whose values the reader refuses too (rmp #385).
     pub(crate) fn parse(text: &str) -> Option<TypeName> {
+        TypeName::parse_at(text, 0)
+    }
+
+    /// [`TypeName::parse`] inside `depth` lists.
+    fn parse_at(text: &str, depth: usize) -> Option<TypeName> {
         Some(match text {
             "NULL" => TypeName::Null,
             "BOOLEAN" => TypeName::Boolean,
@@ -130,10 +137,11 @@ impl TypeName {
             "NODE" => TypeName::Node,
             "RELATIONSHIP" => TypeName::Relationship,
             "PATH" => TypeName::Path,
+            _ if depth >= MAX_DEPTH => return None,
             "LIST<ANY>" => TypeName::List(None),
             _ => {
                 let inner = text.strip_prefix("LIST<")?.strip_suffix('>')?;
-                match TypeName::parse(inner)? {
+                match TypeName::parse_at(inner, depth + 1)? {
                     TypeName::Null => return None,
                     t => TypeName::List(Some(Box::new(t))),
                 }

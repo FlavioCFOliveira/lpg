@@ -2,12 +2,12 @@
 //! of invalid records (TS-26 item C), the checks shared by both import
 //! modes, and the memory charge of an import (TS-26 Memory).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::path::Path;
 
 use super::OnInvalid;
-use super::files::{Outputs, io_error};
+use super::files::{ITEM, Outputs, io_error};
 use crate::catalog::TokenKind;
 use crate::error::Error;
 use crate::gqlstatus::{GqlStatus, codes};
@@ -261,10 +261,11 @@ impl Charge {
 
 /// Token identifiers of names, created at once when missing by an inner
 /// commit of their own (TS-17 Tokens; TS-26 Records: tokens left by an
-/// aborted import stay unused).
+/// aborted import stay unused). [`Ahead`] creates the new names of an
+/// import before the record that needs them comes here.
 pub(crate) struct Tokens {
     engine: Engine,
-    cache: HashMap<(TokenKind, String), u64>,
+    cache: HashMap<TokenKind, HashMap<String, u64>>,
 }
 
 impl Tokens {
@@ -281,12 +282,211 @@ impl Tokens {
     ///
     /// 22N11 for a name too long for a token; commit errors.
     pub(crate) fn get(&mut self, kind: TokenKind, name: &str) -> Result<u64, Error> {
-        if let Some(&id) = self.cache.get(&(kind, name.to_owned())) {
+        let cache = self.cache.entry(kind).or_default();
+        if let Some(&id) = cache.get(name) {
             return Ok(id);
         }
         let id = self.engine.token(kind, name)?;
-        self.cache.insert((kind, name.to_owned()), id);
+        cache.insert(name.to_owned(), id);
         Ok(id)
+    }
+}
+
+/// Records of an import batch ([`Ahead`]), at most.
+const AHEAD_RECORDS: usize = 1024;
+
+/// Estimated bytes of the records of an import batch, at most: a fixed
+/// buffer outside the memory cap, as a read buffer is (TS-26 Memory).
+const AHEAD_BYTES: usize = 256 << 10;
+
+/// Names [`Ahead`] remembers as existing, at most; past them it forgets
+/// them all and asks the catalog again.
+const AHEAD_KNOWN: usize = 64 << 10;
+
+/// The names a record needs as tokens, in the order [`resolve`] asks for
+/// them, and its size.
+trait Named: Clone {
+    /// The kind of [`Named::heads`].
+    const HEAD: TokenKind;
+    /// A node's labels, an edge's type.
+    fn heads(&self) -> &[String];
+    fn props(&self) -> &[(String, Value)];
+    /// Bytes of the record's identifiers.
+    fn ids(&self) -> usize;
+
+    /// The bytes a copy of the record holds, an estimate.
+    fn bytes(&self) -> usize {
+        let heads: usize = self.heads().iter().map(|h| 24 + h.len()).sum();
+        let props: usize = self
+            .props()
+            .iter()
+            .map(|(n, v)| 24 + n.len() + crate::query::exec::value_bytes(v))
+            .sum();
+        256 + self.ids() + heads + props
+    }
+}
+
+impl Named for NodeIn {
+    const HEAD: TokenKind = TokenKind::Label;
+    fn heads(&self) -> &[String] {
+        &self.labels
+    }
+    fn props(&self) -> &[(String, Value)] {
+        &self.props
+    }
+    fn ids(&self) -> usize {
+        self.space.len() + self.id.as_ref().map_or(0, String::len)
+    }
+}
+
+impl Named for EdgeIn {
+    const HEAD: TokenKind = TokenKind::EdgeType;
+    fn heads(&self) -> &[String] {
+        std::slice::from_ref(&self.ty)
+    }
+    fn props(&self) -> &[(String, Value)] {
+        &self.props
+    }
+    fn ids(&self) -> usize {
+        let (s, e) = (&self.start, &self.end);
+        s.0.len() + s.1.len() + e.0.len() + e.1.len() + self.id.as_ref().map_or(0, String::len)
+    }
+}
+
+/// A [`Source`] whose new names (labels, edge types, property keys) are
+/// tokens before its records reach the sink, created by one commit per
+/// import batch instead of one per name (rmp #400).
+///
+/// A record whose names all exist goes straight to the sink. The first one
+/// with a new name opens a batch: it and the records after it are held, at
+/// most [`AHEAD_RECORDS`] and [`AHEAD_BYTES`], then every new name of the
+/// batch is created ([`Engine::create_tokens`]) and the records are given
+/// in the same order. PostgreSQL's `COPY FROM` holds rows the same way, at
+/// most `MAX_BUFFERED_TUPLES` or `MAX_BUFFERED_BYTES`, to insert them
+/// together (`src/backend/commands/copyfrom.c`; studied, nothing copied).
+/// A name stays when the import fails, as before, whether or not its
+/// record was reached.
+pub(crate) struct Ahead<'s> {
+    source: &'s mut dyn Source,
+    engine: Engine,
+    known: HashMap<TokenKind, HashSet<String>>,
+}
+
+impl<'s> Ahead<'s> {
+    pub(crate) fn new(engine: &Engine, source: &'s mut dyn Source) -> Ahead<'s> {
+        Ahead {
+            source,
+            engine: Engine::handle(engine.core_arc()),
+            known: HashMap::new(),
+        }
+    }
+
+    fn read<T: Named>(
+        &mut self,
+        read: impl FnOnce(&mut dyn Source, &mut Sink<'_, T>) -> Result<(), Error>,
+        f: &mut Sink<'_, T>,
+    ) -> Result<(), Error> {
+        let mut batch = Batch {
+            engine: &self.engine,
+            known: &mut self.known,
+            new: Vec::new(),
+            held: Vec::new(),
+            bytes: 0,
+        };
+        let mut stopped = false;
+        let r = read(self.source, &mut |item| {
+            let r = batch.take(item, f);
+            stopped = r.is_err();
+            r
+        });
+        if !stopped {
+            // The records before an error of the source come first, as they
+            // do without a batch.
+            batch.flush(f)?;
+        }
+        r
+    }
+}
+
+impl Source for Ahead<'_> {
+    fn nodes(&mut self, f: &mut Sink<'_, NodeIn>) -> Result<(), Error> {
+        self.read(|s, g| s.nodes(g), f)
+    }
+
+    fn edges(&mut self, f: &mut Sink<'_, EdgeIn>) -> Result<(), Error> {
+        self.read(|s, g| s.edges(g), f)
+    }
+}
+
+/// A batch of [`Ahead`].
+struct Batch<'a, T> {
+    engine: &'a Engine,
+    known: &'a mut HashMap<TokenKind, HashSet<String>>,
+    /// The new names, in the order the records name them.
+    new: Vec<(TokenKind, String)>,
+    held: Vec<Result<T, Invalid>>,
+    bytes: usize,
+}
+
+impl<T: Named> Batch<'_, T> {
+    /// Adds the new names of `t` to the batch; `false` if it has none.
+    fn note(&mut self, t: &T) -> bool {
+        let before = self.new.len();
+        let heads = t.heads().iter().map(|n| (T::HEAD, n));
+        let props = t.props().iter().map(|(n, _)| (TokenKind::PropertyKey, n));
+        for (kind, name) in heads.chain(props) {
+            let known = self.known.entry(kind).or_default();
+            if known.contains(name) {
+                continue;
+            }
+            if known.len() >= AHEAD_KNOWN {
+                known.clear();
+            }
+            known.insert(name.clone());
+            if self.engine.token_id(kind, name).is_none() {
+                self.new.push((kind, name.clone()));
+            }
+        }
+        self.new.len() > before
+    }
+
+    /// Creates the new names, then gives the records held to `f`.
+    fn flush(&mut self, f: &mut Sink<'_, T>) -> Result<(), Error> {
+        self.engine.create_tokens(&std::mem::take(&mut self.new))?;
+        self.bytes = 0;
+        for item in self.held.drain(..) {
+            give(f, item)?;
+        }
+        Ok(())
+    }
+
+    fn take(&mut self, item: Result<&T, Invalid>, f: &mut Sink<'_, T>) -> Result<(), Error> {
+        let (item, bytes) = match item {
+            Ok(t) => {
+                if !self.note(t) && self.held.is_empty() {
+                    return f(Ok(t));
+                }
+                let bytes = t.bytes();
+                if self.bytes + bytes > AHEAD_BYTES {
+                    // Given as it is, never copied: it may be as large as
+                    // the memory cap allows a record to be.
+                    self.flush(f)?;
+                    return f(Ok(t));
+                }
+                (Ok(t.clone()), bytes)
+            }
+            Err(inv) if self.held.is_empty() => return f(Err(inv)),
+            Err(inv) => {
+                let bytes = 256 + inv.id.as_ref().map_or(0, String::len);
+                (Err(inv), bytes)
+            }
+        };
+        self.bytes += bytes;
+        self.held.push(item);
+        if self.held.len() >= AHEAD_RECORDS || self.bytes >= AHEAD_BYTES {
+            self.flush(f)?;
+        }
+        Ok(())
     }
 }
 
@@ -453,6 +653,17 @@ pub(crate) fn lexical_error(t: &crate::types::lexical::TypeName) -> Error {
             codes::C22018,
             "invalid character value for cast: a text that is not a lexical form of its type",
         ),
+    }
+}
+
+/// The memory the items of `text`, a lexical form of the type named `ty`,
+/// take besides the text: none for a type whose values hold no others.
+pub(crate) fn nested_memory(ty: &str, text: &str) -> u64 {
+    let nested = ["LIST<", "RECORD", "NODE", "RELATIONSHIP", "PATH"];
+    if nested.iter().any(|n| ty.starts_with(n)) {
+        ITEM * (1 + text.bytes().filter(|b| *b == b',').count() as u64)
+    } else {
+        0
     }
 }
 

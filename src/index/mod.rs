@@ -91,7 +91,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 pub(crate) use build::{Builds, restart_builds};
 
 use crate::catalog::stats::{Delta, StatKey};
-use crate::catalog::{CATALOG_TREE, Kind, name_key};
+use crate::catalog::{CATALOG_TREE, Kind, TokenKind, name_key};
 use crate::storage::btree::{MAX_STAMPED_KEY, Store, Tree};
 use crate::storage::check::Fingerprint;
 use crate::storage::engine::{Core, Engine};
@@ -2368,8 +2368,25 @@ fn validate(
     token: u64,
     props: &[u64],
 ) -> Result<()> {
-    use crate::catalog::TokenKind;
     let tokens = &engine.core().catalog.tokens;
+    if fits(kind, entity, token, props, |id| tokens.kind(id)) {
+        Ok(())
+    } else {
+        Err(Error::InvalidArgument(
+            "an index or constraint of this kind cannot have these tokens or properties",
+        ))
+    }
+}
+
+/// Whether an index or constraint of `kind` on `entity` can have `token`
+/// and `props`, whose kinds `kind_of` gives.
+pub(crate) fn fits(
+    kind: SchemaKind,
+    entity: Entity,
+    token: u64,
+    props: &[u64],
+    kind_of: impl Fn(u64) -> Option<TokenKind>,
+) -> bool {
     let n = props.len();
     let shape = match kind {
         SchemaKind::Lookup => n == 0 && token == 0,
@@ -2379,19 +2396,13 @@ fn validate(
     };
     let distinct = props.iter().collect::<HashSet<_>>().len() == n;
     let token_ok = kind == SchemaKind::Lookup
-        || tokens.kind(token)
+        || kind_of(token)
             == Some(match entity {
                 Entity::Node => TokenKind::Label,
                 Entity::Edge => TokenKind::EdgeType,
             });
     let props_ok = props
         .iter()
-        .all(|&p| tokens.kind(p) == Some(TokenKind::PropertyKey));
-    if shape && distinct && token_ok && props_ok {
-        Ok(())
-    } else {
-        Err(Error::InvalidArgument(
-            "an index or constraint of this kind cannot have these tokens or properties",
-        ))
-    }
+        .all(|&p| kind_of(p) == Some(TokenKind::PropertyKey));
+    shape && distinct && token_ok && props_ok
 }

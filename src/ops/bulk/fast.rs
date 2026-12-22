@@ -80,6 +80,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use super::files::RECORD_FREE;
 use super::model::{
     Charge, Constraints, DUPLICATE_ID, ENTRY_OVERHEAD, Invalid, Pos, Report, SKIPPED_ENDPOINT,
     Source, Tokens, UNKNOWN_ENDPOINT, resolve,
@@ -610,6 +611,10 @@ pub(crate) fn load(
             return l.invalid(&m, super::invalid_argument("a record too large to store"));
         }
         by_id.push(&key, &v)?;
+        if v.capacity() > RECORD_FREE as usize {
+            // The memory of a long record goes with it (rmp #387).
+            v = Vec::new();
+        }
         Ok(())
     })?;
     // Identifiers in sorted order; duplicates and per-record constraints.
@@ -722,6 +727,10 @@ pub(crate) fn load(
             return l.invalid(&m, super::invalid_argument("a record too large to store"));
         }
         by_start.push(&key, &v)?;
+        if v.capacity() > RECORD_FREE as usize {
+            // The memory of a long record goes with it (rmp #387).
+            v = Vec::new();
+        }
         Ok(())
     })?;
     let mut by_end = l.sorter()?;
