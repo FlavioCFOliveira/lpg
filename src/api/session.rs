@@ -1308,7 +1308,9 @@ impl Session {
     /// `TRAVERSE` and `READ` on each graph; a query-result export runs the
     /// request as [`Session::execute`] does and asks what it asks, and
     /// `TRAVERSE` and `READ` on the graph of each node or edge whose
-    /// contents it writes.
+    /// contents it writes. A query-result export that fails, for whatever
+    /// reason once its request has started, aborts the session's active
+    /// transaction, as a failed statement does.
     ///
     /// Dropping the future before it completes cancels the export, as
     /// [`Session::cancel`] does, and its files are removed; the session is
@@ -1351,7 +1353,16 @@ impl Session {
                         session,
                         asked: BTreeSet::new(),
                     };
-                    export::query(&engine, &mut rows, format, &location, &refs)
+                    let r = export::query(&engine, &mut rows, format, &location, &refs);
+                    if r.is_err() {
+                        // As a failed statement does (TS-23): the active
+                        // transaction must not keep the request's writes.
+                        let (db, t) = rows.stream.shared();
+                        if let Ok(mut tx) = db.checkout(t) {
+                            tx.fail_active();
+                        }
+                    }
+                    r
                 });
                 stoppable(&self.inner.db, &status, work).await?
             }
@@ -1386,7 +1397,8 @@ impl Session {
     /// with [`crate::ops::bulk::OnInvalid::Abort`], the default, the import
     /// stops at the first and adds nothing. Asks `CREATE`, `SET LABEL` and
     /// `SET PROPERTY` on the target graph, and for a database dump the
-    /// create actions of the objects it creates. The time limit and the
+    /// create actions of the objects it creates, the drop actions of the
+    /// default objects it drops and `DROP INDEX` on a default graph it keeps. The time limit and the
     /// transaction memory limit are the session's. While it runs it is in
     /// the transaction list, and [`Session::cancel`] and
     /// [`Session::terminate_transaction`] stop it.

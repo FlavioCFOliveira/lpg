@@ -619,8 +619,8 @@ mod catalog {
         assert!(!tokens.contains(&t));
     }
 
-    /// Names: an empty name or one longer than [`MAX_NAME`] bytes is
-    /// refused, the longest one is accepted, and directories nest as deep
+    /// Names: an empty name, one longer than [`MAX_NAME`] bytes or one with
+    /// a `/` (TS-17; rmp #380, #394) is refused, the longest one is accepted, and directories nest as deep
     /// as needed (BR-GQL-002 IL020: bounded by the key size only).
     #[test]
     fn names_are_bounded_by_the_key_size_and_directories_nest_deeply() {
@@ -628,9 +628,13 @@ mod catalog {
         let mut tx = e.begin(Isolation::Serializable).unwrap();
         let long = "n".repeat(MAX_NAME);
         assert!(tx.create_schema(ROOT, &long, OWNER).is_ok());
-        for bad in ["", &"n".repeat(MAX_NAME + 1)] {
+        for bad in ["", &"n".repeat(MAX_NAME + 1), "a/b", "/"] {
             assert!(matches!(
                 tx.create_schema(ROOT, bad, OWNER),
+                Err(Error::InvalidArgument(_))
+            ));
+            assert!(matches!(
+                tx.create_directory(ROOT, bad, OWNER),
                 Err(Error::InvalidArgument(_))
             ));
         }
