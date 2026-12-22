@@ -28,7 +28,18 @@
 //! * option `cold`: the OS cache of the competitor's database files is
 //!   dropped before each of its processes (`benchUtil.py:1226`
 //!   `runSimpleSearchBench`, which drops it with `sudo`; here
-//!   `posix_fadvise(POSIX_FADV_DONTNEED)`, no root).
+//!   `posix_fadvise(POSIX_FADV_DONTNEED)`, no root);
+//! * option `--profile cpu|heap` (rmp #317): a CPU or heap profile per
+//!   competitor, its top functions or allocation sites per named task side
+//!   by side in the reports (luceneutil prints a merged CPU and heap
+//!   profile per competitor, `searchBench.py:189-193`). luceneutil
+//!   profiles every measured process (`benchUtil.py:1022`); here one extra
+//!   process per competitor runs under the profiler after the measured
+//!   iterations ([`profile_competitor`]), through the competitor's own
+//!   `run --profile` (`profile.rs`, `attrib::hot`), and is kept out of the
+//!   statistics and the history: the profilers slow a run 3.6-11.7x (rmp
+//!   #307 DECISION 2760), which would be compared as the competitors'
+//!   figures.
 //!
 //! Without `--candidate`, both competitors use the baseline's single
 //! build and differ by their properties (`--baseline-set`,
@@ -59,7 +70,8 @@ use std::process::{Command, Stdio};
 use serde_json::{Value, json};
 
 use crate::competition::{
-    CheckSet, Competitor, InProcess, ProcessResults, Report, Verification, summarize, verify,
+    CheckSet, Competitor, InProcess, ProcessResults, ProfileReport, Report, SideProfile,
+    Verification, summarize, verify,
 };
 use crate::config::Config;
 use crate::seeds;
@@ -488,6 +500,9 @@ pub struct CompareArgs {
     pub candidate_sets: Vec<(String, String)>,
     /// `--cold`.
     pub cold: bool,
+    /// `--profile cpu|heap` (rmp #317): one extra profiled process per
+    /// competitor after the measured iterations ([`profile_competitor`]).
+    pub profile: Option<crate::profile::Profiler>,
 }
 
 /// The properties a competitor's processes receive: `--set`, then its own
@@ -990,6 +1005,110 @@ fn run_process(
     ProcessResults::from_lines(&lines)
 }
 
+/// The extra profiled process of one competitor (rmp #317): the
+/// competitor's binary runs `run <alg> --profile cpu|heap` with its
+/// properties, in its work directory, on `seed`, as a competitor process
+/// (no history record of its own). Its results are not summarized; its
+/// result checks are verified against the measured processes' (`checks`),
+/// and a mismatch voids the profile, not the comparison. Returns the
+/// profile, or why it is unavailable.
+#[allow(clippy::too_many_arguments)]
+fn profile_competitor(
+    profiler: crate::profile::Profiler,
+    binary: &Path,
+    alg: &Path,
+    sets: &[(String, String)],
+    work: &Path,
+    results_root: &Path,
+    seed: u64,
+    side: &str,
+    checks: &[CheckSet],
+) -> SideProfile {
+    let run_id = format!("{side}-profile");
+    let dir = results_root.join(&run_id);
+    let log_path = results_root.join(format!("{run_id}.log"));
+    let outcome = (|| -> Result<Value, String> {
+        let log = std::fs::File::create(&log_path)
+            .map_err(|e| format!("create {}: {e}", log_path.display()))?;
+        let log2 = log.try_clone().map_err(|e| e.to_string())?;
+        let mut cmd = Command::new(binary);
+        cmd.arg("run").arg(alg);
+        for (k, v) in sets {
+            cmd.arg("--set").arg(format!("{k}={v}"));
+        }
+        cmd.arg("--profile").arg(match profiler {
+            crate::profile::Profiler::Heap => "heap",
+            _ => "cpu",
+        });
+        let status = cmd
+            .env("LPG_BENCH_WORK_DIR", work)
+            .env("LPG_BENCH_RESULTS_DIR", results_root)
+            .env("LPG_BENCH_RUN_ID", &run_id)
+            .env("LPG_BENCH_SEED", seeds::format_seed(seed))
+            .env(COMPETITOR_ENV, side)
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(log2))
+            .status()
+            .map_err(|e| format!("start {}: {e}", binary.display()))?;
+        if !status.success() {
+            return Err(format!(
+                "the profiled process failed: {}",
+                process_error(&dir, &log_path, status)
+            ));
+        }
+        let lines = crate::results::read(&dir.join("results.jsonl"))?;
+        let pr = ProcessResults::from_lines(&lines)?;
+        let mut all = checks.to_vec();
+        all.push(CheckSet {
+            side: format!("{side} (profiled process)"),
+            iteration: 0,
+            checks: pr.checks,
+        });
+        verify(&all).map_err(|e| format!("{e}; the profile is void"))?;
+        let path = dir.join("hotspots.json");
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+    })();
+    let warnings = std::fs::read_to_string(&log_path)
+        .map(|t| harness_warnings(&t))
+        .unwrap_or_default();
+    SideProfile {
+        name: side.to_owned(),
+        dir: dir.display().to_string(),
+        log: log_path.display().to_string(),
+        hotspots: outcome,
+        warnings,
+    }
+}
+
+/// lpg-bench's own warnings in a profiled process's log (a build without
+/// frame pointers, `main.rs` `profiled`), one line each. The profiler's
+/// messages stay in the log, which the profile section names.
+#[must_use]
+pub fn harness_warnings(log: &str) -> Vec<String> {
+    log.lines()
+        .filter(|l| l.starts_with("WARNING: lpg-bench"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Writes `compare.txt`, `compare.md` and `compare.json` into `dir`.
+fn write_reports(dir: &Path, text: &str, md: &str, json: &Value) -> Result<(), String> {
+    for (f, body) in [
+        ("compare.txt", text.to_owned()),
+        ("compare.md", md.to_owned()),
+        (
+            "compare.json",
+            serde_json::to_string_pretty(json).unwrap_or_default(),
+        ),
+    ] {
+        let p = dir.join(f);
+        std::fs::write(&p, body).map_err(|e| format!("write {}: {e}", p.display()))?;
+    }
+    Ok(())
+}
+
 /// The outcome of a completed comparison, for the history (#123).
 pub struct Outcome {
     /// The last report.
@@ -1015,6 +1134,13 @@ pub struct Outcome {
 /// A usage error, a build that fails, a process that fails, or a result
 /// mismatch (which names the task and both values).
 pub fn compare(args: &CompareArgs, results_root: &Path) -> Result<Outcome, String> {
+    // rmp #317: a missing profiler is named before anything runs; no
+    // weaker tool replaces it.
+    if let Some(p) = args.profile {
+        for t in p.tools() {
+            crate::profile::require(t)?;
+        }
+    }
     let alg =
         std::fs::canonicalize(&args.file).map_err(|e| format!("{}: {e}", args.file.display()))?;
     let alg_text =
@@ -1199,6 +1325,9 @@ pub fn compare(args: &CompareArgs, results_root: &Path) -> Result<Outcome, Strin
         let mut first_env: [Option<(std::collections::BTreeMap<String, String>, Value)>; 2] =
             [None, None];
         let mut report = None;
+        // The last iteration's report files, which a profile section
+        // extends (rmp #317).
+        let mut last_files: Option<(String, String, Value)> = None;
         let mut diagnosis: [Value; 2] = [Value::Null, Value::Null];
         for i in 1..=iterations {
             let seed = iteration_seed(root_seed, i);
@@ -1282,24 +1411,77 @@ pub fn compare(args: &CompareArgs, results_root: &Path) -> Result<Outcome, Strin
                 o.insert("order".to_owned(), json!(order));
                 o.insert("iterations_requested".to_owned(), json!(requested));
             }
-            for (f, body) in [
-                ("compare.txt", text.clone()),
-                (
-                    "compare.md",
-                    format!("{}\n\n{order}\n", r.markdown().trim_end()),
-                ),
-                (
-                    "compare.json",
-                    serde_json::to_string_pretty(&json).unwrap_or_default(),
-                ),
-            ] {
-                let p = dir.join(f);
-                std::fs::write(&p, body).map_err(|e| format!("write {}: {e}", p.display()))?;
-            }
+            let md = format!("{}\n\n{order}\n", r.markdown().trim_end());
+            write_reports(&dir, &text, &md, &json)?;
             println!("{text}");
             report = Some(r);
+            last_files = Some((text, md, json));
         }
         let report = report.ok_or("no iteration ran")?;
+        if let (Some(profiler), Some((text, md, mut json))) = (args.profile, last_files) {
+            // rmp #317: one profiled process per competitor, the same seed
+            // for both, after every measured process.
+            let seed = seeds::stream_seed(root_seed, "compare/profile");
+            let name = match profiler {
+                crate::profile::Profiler::Heap => "heap",
+                _ => "cpu",
+            };
+            println!(
+                "profiling each competitor (--profile {name}): seed {}",
+                seeds::format_seed(seed)
+            );
+            let sides: [SideProfile; 2] = std::array::from_fn(|k| {
+                if args.cold
+                    && let Ok((f, by)) = evict_os_cache(&work[k])
+                {
+                    println!(
+                        "  cold: OS cache dropped for {f} files, {by} bytes of {}",
+                        names[k]
+                    );
+                }
+                profile_competitor(
+                    profiler,
+                    builds[k].0,
+                    &alg,
+                    &sets[k],
+                    &work[k],
+                    &dir,
+                    seed,
+                    names[k],
+                    &check_sets,
+                )
+            });
+            let inline_note = if profiler == crate::profile::Profiler::Heap {
+                crate::profile::HEAP_INLINE_NOTE.to_owned()
+            } else {
+                // The note of the binaries that profiled, else this one's.
+                sides
+                    .iter()
+                    .find_map(|s| {
+                        s.hotspots.as_ref().ok()?["inline_frames"]
+                            .as_str()
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| crate::profile::INLINE_NOTE.to_owned())
+            };
+            let p = ProfileReport {
+                profiler: name.to_owned(),
+                seed: seeds::format_seed(seed),
+                inline_note,
+                sides,
+            };
+            let section = p.text();
+            if let Some(o) = json.as_object_mut() {
+                o.insert("profile".to_owned(), p.json());
+            }
+            write_reports(
+                &dir,
+                &format!("{text}{section}"),
+                &format!("{md}{}", p.markdown()),
+                &json,
+            )?;
+            println!("{section}");
+        }
         let take =
             |o: Option<(std::collections::BTreeMap<String, String>, Value)>| o.unwrap_or_default();
         let [e0, e1] = first_env;

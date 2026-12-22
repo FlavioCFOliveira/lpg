@@ -229,7 +229,11 @@ pub struct FrameworkWork {
     pub elapsed_ns: u64,
     /// The sections' CPU time, ns, exact: the process's for a serial
     /// section, the running thread's otherwise ([`SectionClock`]; rmp
-    /// #284, #291).
+    /// #284, #291). It also holds the exit tails of the framework threads
+    /// joined in a section of the joining thread's clock (rmp #318): each
+    /// one's CPU after its last section until its last reading, read with
+    /// its own clock; what follows that reading is
+    /// [`FrameworkWork::thread_exit_cal_ns`].
     pub cpu_ns: u64,
     /// Sections that ran while measured code could run on another thread
     /// (parallel or background tasks; rmp #291): their CPU is the running
@@ -271,6 +275,10 @@ pub struct FrameworkWork {
     /// The calibrated CPU of those exits, ns
     /// ([`calibrate::Calibration::thread_exit_ns`] each).
     pub thread_exit_cal_ns: u64,
+    /// The measured exit tails of those threads, ns (rmp #318): each one's
+    /// CPU after its last section until its last reading, read with its
+    /// own clock. Part of [`FrameworkWork::cpu_ns`], shown apart.
+    pub exit_tail_ns: u64,
 }
 
 impl FrameworkWork {
@@ -286,6 +294,7 @@ impl FrameworkWork {
         self.waits_ns += o.waits_ns;
         self.thread_exits += o.thread_exits;
         self.thread_exit_cal_ns += o.thread_exit_cal_ns;
+        self.exit_tail_ns += o.exit_tail_ns;
     }
 
     /// `self - before`.
@@ -302,6 +311,7 @@ impl FrameworkWork {
             waits_ns: self.waits_ns - before.waits_ns,
             thread_exits: self.thread_exits - before.thread_exits,
             thread_exit_cal_ns: self.thread_exit_cal_ns - before.thread_exit_cal_ns,
+            exit_tail_ns: self.exit_tail_ns - before.exit_tail_ns,
         }
     }
 }

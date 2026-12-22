@@ -628,17 +628,26 @@ fn exits_out_of_every_section_are_disclosed() {
         !cal.is_empty() && cal.iter().all(|(_, ns)| *ns > 0),
         "{cal:?}"
     );
-    for f in fw_of(&b, "K") {
-        assert_eq!(f.thread_exits, 1, "{f:?}");
+    // Each row must exist, so that no check below passes vacuously.
+    let rows = |name: &str| {
+        let fs = fw_of(&b, name);
+        assert!(!fs.is_empty(), "no run of {name}");
+        fs
+    };
+    for f in rows("K_5") {
+        assert_eq!(
+            f.thread_exits, 5,
+            "one per background task, five repetitions: {f:?}"
+        );
         assert!(f.thread_exit_cal_ns > 0, "{f:?}");
     }
-    for f in fw_of(&b, "O_2_Par") {
+    for f in rows("O_2_Par") {
         assert_eq!(f.thread_exits, 4, "two inner blocks of two clones: {f:?}");
     }
-    for f in fw_of(&b, "I_2_Par") {
+    for f in rows("I_2_Par") {
         assert_eq!(f.thread_exits, 2, "{f:?}");
     }
-    for f in fw_of(&b, "T_2_Par") {
+    for f in rows("T_2_Par") {
         assert_eq!(f.thread_exits, 0, "{f:?}");
     }
     let all = b.run_data().points().task_stats();

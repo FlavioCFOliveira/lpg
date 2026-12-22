@@ -140,6 +140,8 @@ pub struct Life {
     tid: i32,
     /// When it became runnable (`CLOCK_MONOTONIC`, ns), or why unknown.
     birth: Result<u64, String>,
+    /// Whether it has ended ([`Life::end_reading`]).
+    ended: bool,
 }
 
 impl Life {
@@ -162,7 +164,11 @@ impl Life {
         let tid = gettid();
         registry().live.insert(tid);
         if let Some(t) = FORKS.get().and_then(|s| s.fork_time(tid)) {
-            return Life { tid, birth: Ok(t) };
+            return Life {
+                tid,
+                birth: Ok(t),
+                ended: false,
+            };
         }
         let delay = procfs::run_delay_ns();
         let t = mono_ns();
@@ -170,6 +176,7 @@ impl Life {
         Life {
             tid,
             birth: delay.map(|d| t.saturating_sub(c).saturating_sub(d)),
+            ended: false,
         }
     }
 
@@ -178,14 +185,23 @@ impl Life {
     pub fn end(self) {
         drop(self);
     }
-}
 
-impl Drop for Life {
+    /// [`Life::end`], returning the thread's CPU clock read at its end,
+    /// ns: the last reading of a framework thread's clock, where its
+    /// measured exit tail ends (rmp #318).
+    #[must_use]
+    pub fn end_reading(mut self) -> u64 {
+        self.finish()
+    }
+
     /// Adds the thread's off-CPU time since its start (its span less its
-    /// CPU clock) to the process-wide sum, and retires it. At the thread's
-    /// last instruction: what follows (its return and exit) is on CPU, in
-    /// the process's CPU.
-    fn drop(&mut self) {
+    /// CPU clock) to the process-wide sum, and retires it, once; returns
+    /// the CPU clock read.
+    fn finish(&mut self) -> u64 {
+        if self.ended {
+            return 0;
+        }
+        self.ended = true;
         let _fw = super::alloc::framework();
         let c = thread_cpu_ns();
         let t = mono_ns();
@@ -205,6 +221,15 @@ impl Drop for Life {
         let mut r = registry();
         r.live.remove(&self.tid);
         r.retired.insert(self.tid);
+        c
+    }
+}
+
+impl Drop for Life {
+    /// [`Life::finish`] at the thread's last instruction: what follows
+    /// (its return and exit) is on CPU, in the process's CPU.
+    fn drop(&mut self) {
+        let _ = self.finish();
     }
 }
 

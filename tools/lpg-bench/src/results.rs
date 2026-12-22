@@ -179,6 +179,8 @@ impl<'a> Line<'a> {
             w.field("concurrent_sections", &f.concurrent_sections);
             w.field("cpu_ns", &f.cpu_ns);
             w.field("elapsed_ns", &f.elapsed_ns);
+            // rmp #318: measured exit tails, part of `cpu_ns`.
+            w.field("exit_tail_ns", &f.exit_tail_ns);
             w.field("runs", &f.runs);
             w.field("sections", &f.sections);
             // rmp #311, #312: thread exits in no section, calibrated.

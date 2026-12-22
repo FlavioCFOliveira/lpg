@@ -1997,3 +1997,341 @@ pub fn sets_text(sets: &[(String, String)]) -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
+
+/// Why a comparison's profiles come from extra processes (rmp #317,
+/// DECISION on that task), stated with every profile section.
+pub const PROFILE_NOTE: &str = "one extra profiled process per competitor after the measured \
+     iterations, on one seed for both; kept out of every figure, p-value and verdict above and out \
+     of the history: the profilers slow a run 3.6-11.7x (rmp #307 DECISION 2760), so their runs \
+     are not compared. luceneutil profiles its measured processes (benchUtil.py:1022 @ 0617f58)";
+
+/// One competitor's profile of `compare --profile cpu|heap` (rmp #317).
+#[derive(Debug, Clone)]
+pub struct SideProfile {
+    /// `baseline` or `candidate`.
+    pub name: String,
+    /// The profiled process's results directory.
+    pub dir: String,
+    /// The profiled process's log (the profiler's own messages).
+    pub log: String,
+    /// Its `hotspots.json` ([`crate::attrib::hot::post_process`]), or why
+    /// it is unavailable.
+    pub hotspots: Result<Value, String>,
+    /// lpg-bench's warnings in the profiled process's log (a build
+    /// without frame pointers).
+    pub warnings: Vec<String>,
+}
+
+/// The profiles of both competitors (rmp #317), printed after the
+/// comparison's figures, the top functions (cpu) or allocation sites
+/// (heap) of each named task side by side.
+#[derive(Debug, Clone)]
+pub struct ProfileReport {
+    /// `cpu` or `heap`.
+    pub profiler: String,
+    /// The seed of the profiled processes.
+    pub seed: String,
+    /// How the profile treats inlined functions: the CPU profiles'
+    /// `inline_frames` ([`crate::profile::INLINE_NOTE`]) or
+    /// [`crate::profile::HEAP_INLINE_NOTE`].
+    pub inline_note: String,
+    /// Baseline and candidate.
+    pub sides: [SideProfile; 2],
+}
+
+/// One task of one competitor's profile: its totals line and its ranked
+/// lists, each `(label, entries)` with `(percent or bytes text, name)`.
+struct TaskProfile {
+    total: String,
+    lists: Vec<(&'static str, Vec<(String, String)>)>,
+    json: Value,
+}
+
+impl ProfileReport {
+    fn heap(&self) -> bool {
+        self.profiler == "heap"
+    }
+
+    /// The task profiles of `side`, by task name.
+    fn tasks(&self, side: &SideProfile) -> BTreeMap<String, TaskProfile> {
+        let Ok(h) = &side.hotspots else {
+            return BTreeMap::new();
+        };
+        let pairs = |v: &Value| -> Vec<(String, u64)> {
+            v.as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|p| Some((p.get(0)?.as_str()?.to_owned(), p.get(1)?.as_u64()?)))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut out = BTreeMap::new();
+        for t in h["tasks"].as_array().into_iter().flatten() {
+            let Some(name) = t["task"].as_str() else {
+                continue;
+            };
+            let tp = if self.heap() {
+                let (n, b) = (
+                    t["allocations"].as_u64().unwrap_or(0),
+                    t["bytes"].as_u64().unwrap_or(0),
+                );
+                let (fn_, fb) = (
+                    t["framework_allocations"].as_u64().unwrap_or(0),
+                    t["framework_bytes"].as_u64().unwrap_or(0),
+                );
+                let by_bytes = pairs(&t["by_bytes"]);
+                let by_count = pairs(&t["by_count"]);
+                TaskProfile {
+                    total: format!(
+                        "{n} allocations, {b} B (framework's, apart: {fn_} allocations, {fb} B)"
+                    ),
+                    lists: vec![
+                        (
+                            "bytes",
+                            by_bytes
+                                .iter()
+                                .map(|(s, v)| (format!("{v} B"), s.clone()))
+                                .collect(),
+                        ),
+                        (
+                            "count",
+                            by_count
+                                .iter()
+                                .map(|(s, v)| (format!("{v}"), s.clone()))
+                                .collect(),
+                        ),
+                    ],
+                    json: json!({ "allocations": n, "bytes": b, "framework_allocations": fn_,
+                        "framework_bytes": fb, "by_bytes": by_bytes, "by_count": by_count,
+                        "inline_frames": self.inline_note }),
+                }
+            } else {
+                let samples = t["samples"].as_u64().unwrap_or(0);
+                #[allow(clippy::cast_precision_loss)]
+                let pct = |c: u64| format!("{:.1} %", 100.0 * c as f64 / samples.max(1) as f64);
+                let selfs = pairs(&t["self"]);
+                let incl = pairs(&t["inclusive"]);
+                TaskProfile {
+                    total: format!("{samples} samples"),
+                    lists: vec![
+                        (
+                            "self",
+                            selfs.iter().map(|(f, c)| (pct(*c), f.clone())).collect(),
+                        ),
+                        (
+                            "inclusive",
+                            incl.iter().map(|(f, c)| (pct(*c), f.clone())).collect(),
+                        ),
+                    ],
+                    json: json!({ "samples": samples, "self": selfs, "inclusive": incl,
+                        "inline_frames": self.inline_note }),
+                }
+            };
+            out.insert(name.to_owned(), tp);
+        }
+        out
+    }
+
+    /// Every task name of either side.
+    fn names(per: &[BTreeMap<String, TaskProfile>; 2]) -> BTreeSet<String> {
+        per.iter().flat_map(|m| m.keys().cloned()).collect()
+    }
+
+    /// The text of a side that has no profile of `task`.
+    fn absent(&self, side: &SideProfile) -> String {
+        match &side.hotspots {
+            Err(e) => format!("unavailable: {e}"),
+            Ok(_) if self.heap() => "no allocation in this task's runs".to_owned(),
+            Ok(_) => "no sample in this task's runs".to_owned(),
+        }
+    }
+
+    fn header_lines(&self) -> Vec<String> {
+        let what = if self.heap() {
+            format!(
+                "heaptrack: top {} allocation sites per task by bytes and by count; the \
+                 framework's allocations totalled apart (rmp #309)",
+                crate::attrib::hot::TOP_N
+            )
+        } else {
+            format!(
+                "perf record --call-graph fp: top {} functions per task by self and inclusive \
+                 samples; process-wide: a sample of overlapping runs counts in each",
+                crate::attrib::hot::TOP_N
+            )
+        };
+        let mut l = vec![
+            format!("{PROFILE_NOTE}; seed {}", self.seed),
+            what,
+            format!("inlined functions: {}", self.inline_note),
+        ];
+        for s in &self.sides {
+            l.push(match &s.hotspots {
+                Ok(_) => format!("{}: profiled process {}, log {}", s.name, s.dir, s.log),
+                Err(e) => format!("{}: profile unavailable: {e} (log {})", s.name, s.log),
+            });
+            for w in &s.warnings {
+                l.push(format!("{}: {w}", s.name));
+            }
+        }
+        l
+    }
+
+    /// The text section, appended to `compare.txt`.
+    #[must_use]
+    pub fn text(&self) -> String {
+        let per = [self.tasks(&self.sides[0]), self.tasks(&self.sides[1])];
+        let mut out = format!(
+            "\n------------> Profiles per competitor (compare --profile {})\n",
+            self.profiler
+        );
+        for l in self.header_lines() {
+            let _ = writeln!(out, "  {l}");
+        }
+        for task in Self::names(&per) {
+            let [b, c] = [per[0].get(&task), per[1].get(&task)];
+            let total = |t: Option<&TaskProfile>, s: &SideProfile| {
+                t.map_or_else(|| self.absent(s), |t| t.total.clone())
+            };
+            let _ = writeln!(
+                out,
+                "\n  Task {task}: {} {}; {} {}",
+                self.sides[0].name,
+                total(b, &self.sides[0]),
+                self.sides[1].name,
+                total(c, &self.sides[1])
+            );
+            let labels: Vec<&str> = b
+                .or(c)
+                .map(|t| t.lists.iter().map(|l| l.0).collect())
+                .unwrap_or_default();
+            for (li, label) in labels.iter().enumerate() {
+                let list = |t: Option<&TaskProfile>| -> Vec<String> {
+                    t.and_then(|t| t.lists.get(li))
+                        .map(|l| l.1.iter().map(|(v, n)| format!("{v:>14}  {n}")).collect())
+                        .unwrap_or_default()
+                };
+                let (lb, lc) = (list(b), list(c));
+                let w = lb
+                    .iter()
+                    .map(|s| s.chars().count())
+                    .max()
+                    .unwrap_or(0)
+                    .max(self.sides[0].name.len());
+                let _ = writeln!(
+                    out,
+                    "    {label:<9} {:<3} {:<w$} | {}",
+                    "#", self.sides[0].name, self.sides[1].name
+                );
+                for i in 0..lb.len().max(lc.len()) {
+                    let _ = writeln!(
+                        out,
+                        "    {:<9} {:<3} {:<w$} | {}",
+                        "",
+                        i + 1,
+                        lb.get(i).map_or("", String::as_str),
+                        lc.get(i).map_or("", String::as_str)
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    /// The Markdown section, appended to `compare.md`.
+    #[must_use]
+    pub fn markdown(&self) -> String {
+        let esc = |s: &str| s.replace('|', "\\|");
+        let per = [self.tasks(&self.sides[0]), self.tasks(&self.sides[1])];
+        let mut out = format!(
+            "\n## Profiles per competitor (`--profile {}`)\n\n",
+            self.profiler
+        );
+        for l in self.header_lines() {
+            let _ = writeln!(out, "* {}", esc(&l));
+        }
+        for task in Self::names(&per) {
+            let [b, c] = [per[0].get(&task), per[1].get(&task)];
+            let total = |t: Option<&TaskProfile>, s: &SideProfile| {
+                t.map_or_else(|| self.absent(s), |t| t.total.clone())
+            };
+            let _ = writeln!(
+                out,
+                "\n### Task `{}`\n\n* {}: {}\n* {}: {}",
+                esc(&task),
+                self.sides[0].name,
+                esc(&total(b, &self.sides[0])),
+                self.sides[1].name,
+                esc(&total(c, &self.sides[1]))
+            );
+            let labels: Vec<&str> = b
+                .or(c)
+                .map(|t| t.lists.iter().map(|l| l.0).collect())
+                .unwrap_or_default();
+            for (li, label) in labels.iter().enumerate() {
+                let list = |t: Option<&TaskProfile>| -> Vec<(String, String)> {
+                    t.and_then(|t| t.lists.get(li))
+                        .map(|l| l.1.clone())
+                        .unwrap_or_default()
+                };
+                let (lb, lc) = (list(b), list(c));
+                let _ = writeln!(
+                    out,
+                    "\n| # | {b} {label} | {b} | {c} {label} | {c} |\n|---|---|---|---|---|",
+                    b = self.sides[0].name,
+                    c = self.sides[1].name
+                );
+                for i in 0..lb.len().max(lc.len()) {
+                    let cell = |l: &[(String, String)]| {
+                        l.get(i).map_or_else(
+                            || (String::new(), String::new()),
+                            |(v, n)| (v.clone(), format!("`{}`", n.replace('`', "'"))),
+                        )
+                    };
+                    let ((vb, nb), (vc, nc)) = (cell(&lb), cell(&lc));
+                    let _ = writeln!(
+                        out,
+                        "| {} | {} | {} | {} | {} |",
+                        i + 1,
+                        vb,
+                        esc(&nb),
+                        vc,
+                        esc(&nc)
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    /// The JSON section, the `profile` member of `compare.json`.
+    #[must_use]
+    pub fn json(&self) -> Value {
+        let per = [self.tasks(&self.sides[0]), self.tasks(&self.sides[1])];
+        let side_json = |i: usize, task: &str| match per[i].get(task) {
+            Some(t) => t.json.clone(),
+            None => json!({ "unavailable": self.absent(&self.sides[i]),
+                "inline_frames": self.inline_note }),
+        };
+        let tasks: Vec<Value> = Self::names(&per)
+            .iter()
+            .map(|t| {
+                json!({ "task": t, self.sides[0].name.clone(): side_json(0, t),
+                    self.sides[1].name.clone(): side_json(1, t) })
+            })
+            .collect();
+        json!({
+            "profiler": self.profiler,
+            "seed": self.seed,
+            "note": PROFILE_NOTE,
+            "inline_frames": self.inline_note,
+            "top_n": crate::attrib::hot::TOP_N,
+            "competitors": self.sides.iter().map(|s| json!({
+                "name": s.name, "dir": s.dir, "log": s.log, "warnings": s.warnings,
+                "unavailable": s.hotspots.as_ref().err(),
+            })).collect::<Vec<_>>(),
+            "tasks": tasks,
+        })
+    }
+}

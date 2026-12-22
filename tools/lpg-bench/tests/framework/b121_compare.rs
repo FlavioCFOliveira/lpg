@@ -218,9 +218,20 @@ struct Compared {
     ok: bool,
     out: String,
     report: Option<Value>,
+    /// `compare.txt` and `compare.md` of the comparison.
+    txt: Option<String>,
+    md: Option<String>,
+    /// The records of `history.jsonl`.
+    history: Vec<Value>,
+    /// The comparison directory's entries.
+    entries: Vec<String>,
 }
 
 fn compare(name: &str, iterations: usize, sets: &[&str]) -> Compared {
+    compare_with(name, iterations, sets, &[])
+}
+
+fn compare_with(name: &str, iterations: usize, sets: &[&str], extra: &[&str]) -> Compared {
     let work = Scratch::ram(&format!("b121-{name}"));
     let results = Scratch::results(&format!("b121-{name}"));
     let scratch = Scratch::results(&format!("b121-{name}-scratch"));
@@ -236,6 +247,7 @@ fn compare(name: &str, iterations: usize, sets: &[&str]) -> Compared {
     for s in sets {
         cmd.args(["--candidate-set", s]);
     }
+    cmd.args(extra);
     let out = cmd
         .env("LPG_BENCH_WORK_DIR", work.path())
         .env("LPG_BENCH_RESULTS_DIR", results.path())
@@ -261,12 +273,32 @@ fn compare(name: &str, iterations: usize, sets: &[&str]) -> Compared {
             tail.into_iter().rev().collect::<Vec<_>>().join("\n")
         ));
     }
-    let report = text
+    let cdir = text
         .lines()
         .find_map(|l| l.strip_prefix("report: "))
-        .map(|p| Path::new(p.trim()).with_file_name("compare.json"))
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .map(|t| serde_json::from_str(&t).unwrap());
+        .and_then(|p| Path::new(p.trim()).parent().map(Path::to_path_buf));
+    let read = |f: &str| {
+        cdir.as_ref()
+            .and_then(|d| std::fs::read_to_string(d.join(f)).ok())
+    };
+    let report = read("compare.json").map(|t| serde_json::from_str(&t).unwrap());
+    let (txt, md) = (read("compare.txt"), read("compare.md"));
+    let entries = cdir
+        .as_ref()
+        .and_then(|d| std::fs::read_dir(d).ok())
+        .map(|rd| {
+            rd.filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let history = std::fs::read_to_string(results.path().join("history.jsonl"))
+        .map(|t| {
+            t.lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect()
+        })
+        .unwrap_or_default();
     // Every build directory of the comparison is gone.
     let root = lpg_bench::compare::target_root(Path::new(env!("CARGO_MANIFEST_DIR"))).unwrap();
     let left: Vec<_> = std::fs::read_dir(&root)
@@ -285,7 +317,92 @@ fn compare(name: &str, iterations: usize, sets: &[&str]) -> Compared {
         ok: out.status.success(),
         out: text,
         report,
+        txt,
+        md,
+        history,
+        entries,
     }
+}
+
+/// rmp #317: `compare --profile cpu|heap` on an A/A comparison of a small
+/// real lpg database: the figures are those of the measured processes
+/// only (every row's n is the iteration count; `compare.txt` is the last
+/// iteration's report, printed before profiling, followed by the profile
+/// section; `compare.json` differs only by its `profile` member); one
+/// profiled process per competitor, out of the history; a profile section
+/// per named task with both competitors and the inline-frame note.
+fn compare_profiled(profiler: &str) {
+    let c = compare_with(&format!("prof{profiler}"), 2, &[], &["--profile", profiler]);
+    assert!(c.ok, "{}", c.out);
+    let r = c.report.unwrap();
+    // The figures: 2 measured processes per competitor, none profiled.
+    for key in ["CreateDatabase", "BulkImport", "Wait(0.002)"] {
+        let x = row(&r, key, "time_ns");
+        assert_eq!(x["baseline"]["n"], 2, "{key}: {x}");
+        assert_eq!(x["candidate"]["n"], 2, "{key}: {x}");
+    }
+    assert_eq!(r["verification"]["processes"], 4, "{}", r["verification"]);
+    let txt = c.txt.unwrap();
+    let (figures, section) = txt
+        .split_once("\n------------> Profiles per competitor")
+        .unwrap_or_else(|| panic!("{txt}"));
+    // The report printed after the last measured iteration, unchanged.
+    assert!(c.out.contains(figures.trim_end()), "{}", c.out);
+    let md = c.md.unwrap();
+    assert!(md.contains("## Profiles per competitor"), "{md}");
+    let p = &r["profile"];
+    assert_eq!(p["profiler"], profiler);
+    for (i, side) in ["baseline", "candidate"].iter().enumerate() {
+        assert_eq!(p["competitors"][i]["name"], *side, "{p}");
+        assert!(p["competitors"][i]["unavailable"].is_null(), "{p}");
+        assert!(
+            c.entries.contains(&format!("{side}-profile")),
+            "{:?}",
+            c.entries
+        );
+    }
+    let tasks = p["tasks"].as_array().unwrap();
+    assert!(!tasks.is_empty(), "{p}");
+    let note = p["inline_frames"].as_str().unwrap();
+    for t in tasks {
+        for side in ["baseline", "candidate"] {
+            assert_eq!(t[side]["inline_frames"], note, "{t}");
+        }
+        assert!(
+            section.contains(&format!("Task {}:", t["task"].as_str().unwrap())),
+            "{section}"
+        );
+    }
+    let measured = if profiler == "cpu" {
+        "samples"
+    } else {
+        "allocations"
+    };
+    let profiled_both = tasks.iter().any(|t| {
+        ["baseline", "candidate"]
+            .iter()
+            .all(|s| t[s][measured].as_u64().is_some_and(|n| n > 0))
+    });
+    assert!(profiled_both, "no task profiled on both sides: {p}");
+    // Out of the history: the comparison's two records only.
+    assert_eq!(c.history.len(), 2, "{:?}", c.history);
+    assert!(
+        c.history.iter().all(|h| h["profiled"].is_null()),
+        "{:?}",
+        c.history
+    );
+}
+
+#[test]
+#[ignore = "builds lpg in the lab profile (minutes); run with --run-ignored inside the cargo lock"]
+fn compare_profile_cpu_per_competitor() {
+    compare_profiled("cpu");
+}
+
+#[test]
+#[ignore = "builds lpg in the lab profile (minutes); run with --run-ignored inside the cargo lock"]
+fn compare_profile_heap_per_competitor() {
+    compare_profiled("heap");
 }
 
 fn row<'a>(r: &'a Value, key: &str, metric: &str) -> &'a Value {

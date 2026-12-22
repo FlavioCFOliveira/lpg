@@ -301,6 +301,12 @@ pub const INLINE_NOTE: &str = "inlined functions are charged to the function the
      into (perf script --no-inline: perf 7.0's inline resolution runs GNU addr2line per frame, \
      about 55x the profiled run, rmp #258 F2)";
 
+/// How the heap profile names an allocation site with respect to inlined
+/// functions (rmp #317): `attrib::hot` names a site by the function of
+/// its instruction pointer in heaptrack's recording, and reads the inlined
+/// frames only to tell the framework's allocations apart.
+pub const HEAP_INLINE_NOTE: &str = "an allocation site is named by the function of its      instruction pointer, which holds the functions inlined into it; the inlined frames heaptrack      resolves are read only to tell the framework's allocations apart (rmp #309)";
+
 /// The `perf script` command of a CPU profile `data`: one header line per
 /// sample with its pid, tid and `CLOCK_MONOTONIC` time, then its stack,
 /// without inline frames ([`INLINE_NOTE`]).

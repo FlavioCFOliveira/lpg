@@ -868,6 +868,9 @@ struct Ended {
     /// before they blocked: their tid and their clock at that end (rmp
     /// #304). Whoever releases them reads their clocks first.
     waiting: Vec<(i32, u64)>,
+    /// The clocks [`Ended::measure_waits`] read for those threads while
+    /// they were blocked (rmp #318): where each one's exit tail starts.
+    blocked_at: Vec<(i32, u64)>,
     /// A gated block's clones waiting for `go` (tids), and their clocks
     /// read by the spawning thread at `go` while they wait (rmp #304).
     gated: Vec<i32>,
@@ -885,6 +888,7 @@ impl Ended {
                     cpu_ns: now.saturating_sub(c),
                     ..FrameworkWork::default()
                 });
+                self.blocked_at.push((tid, now));
             }
         }
     }
@@ -1001,8 +1005,22 @@ impl Drop for Release<'_> {
 /// is in it, or right after that reading when it releases the others.
 /// Its work goes to the rendezvous, which the spawning thread adds to its
 /// own.
+///
+/// It also sets where the clone's exit tail starts (rmp #318): the clone's
+/// CPU after its last section, until its last reading, is the framework's
+/// (the wake-up, the readings of its off-CPU life, its framework total).
+/// A process-clock joining section holds it; a joining section of the
+/// spawning thread's clock does not, and the spawning thread then adds it
+/// ([`clone_tail`]).
 struct CloneDone<'a> {
     rv: &'a Rendezvous,
+    /// The thread clock where the exit tail starts (rmp #318): just after
+    /// the readings that end the last section, or, for a clone that waited
+    /// to be let exit, the clock its releaser read while it was blocked
+    /// (its CPU until it blocked is in the rendezvous's work).
+    tail_base: Option<u64>,
+    /// The exit tail's CPU, ns, set at the end of its life ([`clone_tail`]).
+    tail: &'a std::cell::Cell<u64>,
     open: Option<(Edge, u64)>,
     /// The clone's life, ended at its last instruction (rmp #308).
     life: Option<crate::probes::offcpu::Life>,
@@ -1061,9 +1079,13 @@ impl Drop for CloneDone<'_> {
                     ..FrameworkWork::default()
                 });
             }
+            // rmp #318: the CPU between the section's end and here is the
+            // disclosed edge's; the tail starts after it.
+            self.tail_base = Some(crate::probes::thread_cpu_ns());
         } else if let Some(c) = c1 {
             self.end_section(&mut e, f1, c);
             e.waiting.push((gettid(), c));
+            self.tail_base = Some(c);
         }
         if releasing {
             e.measure_waits();
@@ -1082,6 +1104,14 @@ impl Drop for CloneDone<'_> {
                     .wait(e)
                     .unwrap_or_else(PoisonError::into_inner);
             }
+            // rmp #318: its CPU until it blocked is in the rendezvous's
+            // work, read by its releaser; the tail starts at that reading.
+            if park.is_some() {
+                let tid = gettid();
+                if let Some(&(_, at)) = e.blocked_at.iter().find(|(t, _)| *t == tid) {
+                    self.tail_base = Some(at);
+                }
+            }
             drop(e);
             if let Some((p, c)) = park {
                 let ran = crate::probes::thread_cpu_ns().saturating_sub(c);
@@ -1092,7 +1122,8 @@ impl Drop for CloneDone<'_> {
             }
         }
         if let Some(l) = self.life.take() {
-            l.end();
+            // rmp #318: its last reading ends the tail.
+            self.tail.set(clone_tail(self.tail_base, l.end_reading()));
         }
     }
 }
@@ -1678,10 +1709,23 @@ fn spawn_background<'scope, 'a: 'scope>(
             cpu: 0,
         });
         let r = run_and_maybe_stats(&mut clone, let_child, &mut bth, None, &mut chain);
-        let _ = close_chain(&mut chain);
+        // rmp #318: its exit tail (the readings below and its framework
+        // total) starts at its last section's end: it is joined in a
+        // section of the joining thread's clock, which does not hold it.
+        let base = match close_chain(&mut chain) {
+            Some((SectionClock::Thread, c1)) => c1,
+            _ => crate::probes::thread_cpu_ns(),
+        };
         run.live_workers.fetch_sub(1, Ordering::Relaxed);
-        life.end();
-        (r, bth.spawned, framework_total())
+        let end = life.end_reading();
+        let mut fw = framework_total();
+        let tail = clone_tail(Some(base), end);
+        fw.add(&FrameworkWork {
+            cpu_ns: tail,
+            exit_tail_ns: tail,
+            ..FrameworkWork::default()
+        });
+        (r, bth.spawned, fw)
     });
     if let Some(s) = &started {
         // rmp #308: a wait for the new thread.
@@ -1890,7 +1934,20 @@ fn run_serial(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError> 
     })
 }
 
-type ParResult = (Result<Done, TaskError>, u64, RunNode, FrameworkWork);
+/// A clone's result, its framework threads started, its task, its
+/// framework work and its exit tail's CPU, ns ([`clone_tail`]).
+type ParResult = (Result<Done, TaskError>, u64, RunNode, FrameworkWork, u64);
+
+/// The CPU of a framework thread's exit tail, ns (rmp #318): `end`, its
+/// thread clock's last reading (the one that ends its off-CPU life,
+/// [`crate::probes::offcpu::Life::end_reading`]: no extra reading), less
+/// `base`, where the tail starts. What follows that reading (the life's
+/// retirement, the return, std's and the kernel's thread exit) is the
+/// calibrated exit ([`crate::probes::calibrate::Calibration::thread_exit_ns`]),
+/// whose calibrating threads also end on a reading of their own clock.
+fn clone_tail(base: Option<u64>, end: u64) -> u64 {
+    base.map_or(0, |b| end.saturating_sub(b))
+}
 
 /// How a parallel block starts its clones (rmp #302, #303).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1982,6 +2039,7 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
         let n = usize::try_from(threads).unwrap_or(0);
         let mut e = rv.lock();
         e.waiting.reserve(n + 1);
+        e.blocked_at.reserve(n + 1);
         e.gated.reserve(n);
         e.at_go.reserve(n);
     }
@@ -2116,8 +2174,11 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
                         gate = Some((go, cpu.unwrap_or_else(crate::probes::thread_cpu_ns)));
                     }
                 }
+                let tail = std::cell::Cell::new(0);
                 let mut done = CloneDone {
                     rv,
+                    tail_base: None,
+                    tail: &tail,
                     open: None,
                     life: Some(life),
                     edge_cal_ns,
@@ -2143,7 +2204,7 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
                 // The rendezvous, where it may wait to be let exit (rmp
                 // #308: that wait is in its framework work).
                 drop(done);
-                (r, cth.spawned, clone, framework_total())
+                (r, cth.spawned, clone, framework_total(), tail.get())
             }));
             let born = mono_ns();
             if mode == Spawn::Plain
@@ -2214,13 +2275,15 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
             _ => Segments::new(section),
         };
         drop(release);
+        let mut tails = 0u64;
         for h in handles {
             let b = Blocked::start();
             let joined = h.join();
             waits += b.off_cpu_until(mono_ns());
             match joined {
-                Ok((r, spawned, clone, fw)) => {
+                Ok((r, spawned, clone, fw, tail)) => {
                     spawned_total += spawned;
+                    tails += tail;
                     framework_add(&fw);
                     match r {
                         Ok(d) => {
@@ -2261,7 +2324,13 @@ fn run_parallel(seq: &mut RunSeq, th: &mut Thread<'_>) -> Result<Done, TaskError
         } else {
             0
         };
+        // rmp #318: the clones' CPU after their last section until their
+        // last reading is in a process-clock joining section; in one of
+        // this thread's clock it is in none, so it is added, measured.
+        let tail_cpu = if exits > 0 { tails } else { 0 };
         framework_add(&FrameworkWork {
+            cpu_ns: tail_cpu,
+            exit_tail_ns: tail_cpu,
             waits_ns: waits,
             thread_exits: exits,
             thread_exit_cal_ns: exits * run.calibration().thread_exit_ns_at(exit_width),

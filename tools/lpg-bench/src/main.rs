@@ -2,7 +2,8 @@
 //! (TS-30 Benchmark framework, Commands; rmp #114, #117);
 //! `lpg-bench compare --baseline <rev|path> [--candidate <rev|path>]
 //! <file.alg> [--iterations N] [--set k=v]… [--baseline-set k=v]…
-//! [--candidate-set k=v]… [--cold]` (rmp #121);
+//! [--candidate-set k=v]… [--cold] [--profile cpu|heap]` (rmp #121,
+//! #317);
 //! `lpg-bench history <alg> [--task T] [--metric M]` and
 //! `lpg-bench history --check [<alg>]` (rmp #123).
 //!
@@ -33,7 +34,8 @@ use serde_json::json;
 
 const USAGE: &str = "usage:\n  lpg-bench run <file.alg> [--set key=value]... [--profile cpu|heap] [--trace io] [--check]\n  \
      lpg-bench compare --baseline <rev|path> [--candidate <rev|path>] <file.alg> [--iterations N] \
-     [--set key=value]... [--baseline-set key=value]... [--candidate-set key=value]... [--cold]\n  \
+     [--set key=value]... [--baseline-set key=value]... [--candidate-set key=value]... [--cold] \
+     [--profile cpu|heap]\n  \
      lpg-bench history <alg> [--task T] [--metric M]\n  lpg-bench history --check [<alg>]";
 
 /// Set in the child process a profiler runs, so that it does not profile
@@ -86,6 +88,13 @@ fn parse_compare(args: &[String]) -> Result<lpg_bench::compare::CompareArgs, Str
             "--baseline-set" => a.baseline_sets.push(key_value(o, it.next())?),
             "--candidate-set" => a.candidate_sets.push(key_value(o, it.next())?),
             "--cold" => a.cold = true,
+            "--profile" => {
+                let p = it.next().ok_or("--profile needs cpu or heap")?;
+                if a.profile.is_some() {
+                    return Err("one --profile per comparison".to_owned());
+                }
+                a.profile = Some(Profiler::parse(p)?);
+            }
             x if x.starts_with("--") => return Err(format!("unknown option {x:?}\n{USAGE}")),
             f => {
                 if file.is_some() {

@@ -1035,8 +1035,11 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
          µs (calibrated) = the window holds N framework threads (background tasks' threads, \
          clones of parallel blocks started by a clone) joined in a section of the joining \
          thread's own clock, whose exits after their last reading run on a clock that dies with \
-         them: c = the calibrated CPU of one such exit, counted in user[ms] and sys[ms] and in \
-         no fwkCPU[ms], shown and never subtracted (rmp #311, #312); \
+         them: c = the calibrated CPU of one such exit after its last reading, counted in \
+         user[ms] and sys[ms] and in no fwkCPU[ms], shown and never subtracted (rmp #311, \
+         #312); each such thread's CPU after its last section until its last reading (its \
+         wake-up and readings) is measured with its own clock and is in fwkCPU[ms] \
+         (exit_tail_ns in the results, rmp #318); \
          failed N = runs that failed, were refused or timed out\n",
     );
     // rmp #309: a profiled run's figures are the profiled process's.

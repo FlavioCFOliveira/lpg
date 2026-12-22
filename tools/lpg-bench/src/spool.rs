@@ -704,6 +704,7 @@ fn enc_resources(w: &mut W, x: &Resources) {
             waits_ns,
             thread_exits,
             thread_exit_cal_ns,
+            exit_tail_ns,
         } = f;
         w.u64(*sections);
         w.u64(*runs);
@@ -715,6 +716,7 @@ fn enc_resources(w: &mut W, x: &Resources) {
         w.u64(*waits_ns);
         w.u64(*thread_exits);
         w.u64(*thread_exit_cal_ns);
+        w.u64(*exit_tail_ns);
     });
     w.measure(off_cpu, |w, o| {
         let OffCpu {
@@ -871,6 +873,7 @@ fn dec_resources(r: &mut R<'_>) -> Result<Resources, String> {
             waits_ns: r.u64()?,
             thread_exits: r.u64()?,
             thread_exit_cal_ns: r.u64()?,
+            exit_tail_ns: r.u64()?,
         })
     })?;
     let off_cpu = r.measure(|r| {
@@ -1071,6 +1074,7 @@ mod tests {
                     waits_ns: 11,
                     thread_exits: 12,
                     thread_exit_cal_ns: 13,
+                    exit_tail_ns: 20,
                 }),
                 off_cpu: Ok(OffCpu {
                     own_ns: 14,
