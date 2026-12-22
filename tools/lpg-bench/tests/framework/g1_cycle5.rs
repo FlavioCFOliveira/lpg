@@ -162,8 +162,12 @@ fn one_thread_block_cpu_is_all_framework_sections() {
 /// the last clone's) with their calibrated CPU, and the report shows the
 /// disclosure on the block's row. Each waiting thread's CPU until it
 /// blocked is measured. The CPU outside every section is printed against
-/// the disclosure, not asserted: in this profile it is 1.2-1.6 times the
-/// disclosure, and the 25 % bound does not hold (rmp #304 FINDING).
+/// the disclosure, not asserted: the 25 % bound does not hold (rmp #304
+/// FINDING). Since the process CPU readings hold the other running
+/// threads' CPU (rmp #340), it is 0.6-0.7 (two threads) and 0.26-0.30
+/// (four threads) times the disclosure alone in this profile (before:
+/// 1.3-1.4, the readings then missing up to a tick of each other running
+/// thread's CPU).
 #[test]
 fn multi_thread_block_cpu_is_all_framework_sections() {
     let mut b = Benchmark::from_text(

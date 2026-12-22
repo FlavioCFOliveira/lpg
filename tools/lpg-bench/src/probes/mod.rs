@@ -24,6 +24,15 @@
 //! `/proc/self/io` adds to `rchar` after sampling it — is the residual
 //! overhead the calibration measures on an empty interval ([`calibrate`]).
 //!
+//! **Exact process CPU at an edge** (rmp #340). Each process CPU reading
+//! (`getrusage`, [`process_cpu_ns`]) follows a read of every other live
+//! thread's CPU clock ([`fold_running_threads`]), without which a thread
+//! running on another CPU counts only up to its last scheduler tick. At a
+//! window's start the reads come before `getrusage`, outside the window;
+//! at its end the window's reading is taken at the calling thread's clock
+//! read before them ([`rusage::read_ending`]), so that their CPU on this
+//! thread is not the window's either.
+//!
 //! **One reading per edge** (rmp #296). When the section clock is the
 //! process's ([`SectionClock::Process`]), the window's own `getrusage`
 //! reading is the section clock's reading at that edge: `user + sys` is
@@ -104,14 +113,147 @@ pub fn thread_cpu_ns_of(tid: i32) -> Option<u64> {
     Some(ns)
 }
 
+/// The threads [`fold_running_threads`] reads: the kept `/proc/self/task`
+/// directory, the buffer its entries are read into, the thread ids it
+/// listed last and the directory's link count then.
+struct Tasks {
+    fd: rustix::fd::OwnedFd,
+    buf: Vec<u8>,
+    tids: Vec<i32>,
+    nlink: u64,
+}
+
+static TASKS: Mutex<Option<Tasks>> = Mutex::new(None);
+
+/// Bytes of one `getdents64` read of `/proc/self/task`: a thread's entry
+/// takes 24 to 32 bytes, so one read lists up to 128 threads; more take
+/// more reads.
+const TASK_DIR_BUF: usize = 4096;
+
+/// The thread ids kept without growing the list.
+const TASKS_KEPT: usize = 256;
+
+impl Tasks {
+    fn open() -> rustix::io::Result<Tasks> {
+        let fd = rustix::fs::open(
+            "/proc/self/task",
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )?;
+        let mut t = Tasks {
+            fd,
+            buf: Vec::with_capacity(TASK_DIR_BUF),
+            tids: Vec::with_capacity(TASKS_KEPT),
+            nlink: 0,
+        };
+        t.list()?;
+        Ok(t)
+    }
+
+    /// Lists the threads, with the directory's link count before the
+    /// listing: 2 plus the number of threads (`fs/proc/base.c`
+    /// `proc_task_getattr` adds `get_nr_threads`), so that a thread that
+    /// starts during the listing changes the count the next call reads.
+    fn list(&mut self) -> rustix::io::Result<()> {
+        self.nlink = rustix::fs::fstat(&self.fd)?.st_nlink;
+        self.tids.clear();
+        rustix::fs::seek(&self.fd, rustix::fs::SeekFrom::Start(0))?;
+        let mut dir = rustix::fs::RawDir::new(&self.fd, self.buf.spare_capacity_mut());
+        while let Some(e) = dir.next() {
+            let e = e?;
+            let name = e.file_name().to_bytes();
+            let mut tid: i32 = 0;
+            let mut digits = !name.is_empty();
+            for &b in name {
+                if b.is_ascii_digit() {
+                    tid = tid.saturating_mul(10).saturating_add(i32::from(b - b'0'));
+                } else {
+                    digits = false;
+                    break;
+                }
+            }
+            if digits {
+                self.tids.push(tid);
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads the CPU clock of every listed thread but `own`; `false` when
+    /// a read failed (the thread has ended).
+    fn read(&self, own: i32) -> bool {
+        let mut all = true;
+        for &tid in &self.tids {
+            if tid != own && thread_cpu_ns_of(tid).is_none() {
+                all = false;
+            }
+        }
+        all
+    }
+}
+
+/// Makes every process CPU reading that follows hold the CPU of the
+/// process's other running threads up to now (rmp #340): reads the CPU
+/// clock of every other live thread.
+///
+/// `getrusage(RUSAGE_SELF)` and `CLOCK_PROCESS_CPUTIME_ID` add only the
+/// calling thread's runtime pending since its last tick or context
+/// switch; another thread running on another CPU counts up to its own
+/// last tick or switch, up to 1 ms behind at `CONFIG_HZ=1000` (Linux
+/// `kernel/sched/cputime.c` `thread_group_cputime`: "we skip account those
+/// pending times"; rmp #339 FINDING 3005). Reading a thread's CPU clock
+/// samples it with `task_sched_runtime`, which adds a running thread's
+/// pending runtime to its total (`kernel/time/posix-cpu-timers.c`
+/// `cpu_clock_sample`, `kernel/sched/core.c` `task_sched_runtime`), so a
+/// process reading right after this one misses only what the other
+/// threads ran between their read and it.
+///
+/// The threads are those `/proc/self/task` listed last, listed again when
+/// the directory's link count (2 plus the number of threads) has changed
+/// since, or when a read fails (a thread has ended, so another may have
+/// started in its place). A thread that starts after the listing and
+/// before the reading is not read: in its place, a thread that started
+/// while another ended since the last listing and whose ended
+/// predecessor's read still succeeded (it has not been released) is read
+/// from the next call on.
+///
+/// The directory is opened, and the buffers allocated, at the first call
+/// ([`Probes::new`] makes it outside every window); later calls allocate
+/// nothing unless the process has more than 256 threads. A failure to open
+/// or list the directory leaves the readings as the kernel gives them.
+pub fn fold_running_threads() {
+    let own = rustix::thread::gettid().as_raw_nonzero().get();
+    let mut g = TASKS.lock().unwrap_or_else(PoisonError::into_inner);
+    if g.is_none() {
+        let Ok(t) = Tasks::open() else { return };
+        *g = Some(t);
+    }
+    let Some(t) = g.as_mut() else { return };
+    let changed = rustix::fs::fstat(&t.fd).map_or(true, |st| st.st_nlink != t.nlink);
+    if changed && t.list().is_err() {
+        return;
+    }
+    if !t.read(own) && t.list().is_ok() {
+        let _ = t.read(own);
+    }
+}
+
 /// `CLOCK_PROCESS_CPUTIME_ID` in nanoseconds: the CPU time of every
-/// thread of the process, those that have exited included (rmp #291). The
-/// kernel sums every thread's runtime with the pending runtime of the
-/// running ones (`kernel/time/posix-cpu-timers.c` `cpu_clock_sample_group`,
-/// `thread_group_cputime`, Linux v7.0), so an interval reads the exact CPU
-/// time of the process.
+/// thread of the process, those that have exited included (rmp #291),
+/// read after [`fold_running_threads`] (rmp #340). The kernel adds the
+/// calling thread's pending runtime and every other thread's runtime as of
+/// its last tick, context switch or clock read
+/// (`kernel/time/posix-cpu-timers.c` `cpu_clock_sample_group`,
+/// `kernel/sched/cputime.c` `thread_group_cputime`, Linux v7.0); the fold
+/// makes that last read just before this one for every thread listed, so
+/// an interval misses only what other threads ran between their read and
+/// this one, and the CPU of a thread started after the listing until its
+/// first tick or switch.
 #[must_use]
 pub fn process_cpu_ns() -> u64 {
+    fold_running_threads();
     let t = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
     #[allow(clippy::cast_sign_loss)]
     let ns = t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64;
@@ -481,6 +623,8 @@ impl Probes {
         work_dir: Option<PathBuf>,
         threads: bool,
     ) -> Probes {
+        // rmp #340: opens the kept `/proc/self/task` outside every window.
+        fold_running_threads();
         Probes {
             storage: Arc::new(StorageCounters::default()),
             metrics: Arc::new(MetricsAggregator::default()),
@@ -585,7 +729,15 @@ impl Probes {
         // rmp #326: next to the section clock; allocates nothing.
         let hw = self.read_hw();
         let thread_cpu = (clock == SectionClock::Thread).then(thread_cpu_ns);
-        let cpu = rusage::read();
+        // rmp #340: the off-CPU readings have just listed the threads and
+        // read the clocks of those that are not the framework's; only the
+        // framework's are left to read before `getrusage`.
+        let cpu = if matches!(off_cpu, Some(Ok(_))) {
+            offcpu::read_framework_clocks();
+            rusage::read_folded()
+        } else {
+            rusage::read()
+        };
         let section_cpu = thread_cpu.unwrap_or_else(|| clock.at_edge(&cpu));
         let alloc = alloc::start();
         let t0 = mono_ns();
@@ -624,7 +776,7 @@ impl Probes {
         let t1 = mono_ns();
         let alloc = alloc::end(s.alloc);
         let _fw = alloc::framework();
-        let cpu = rusage::read();
+        let cpu = rusage::read_ending();
         let section_cpu = s.clock.at_edge(&cpu);
         // rmp #326: next to the section clock; allocates nothing.
         let hw = self.read_hw();

@@ -449,6 +449,29 @@ pub fn read_start() -> Measure<Edge> {
     })
 }
 
+/// Reads the CPU clock of every framework thread listed by the last
+/// listing but the calling one (rmp #340): the registered ones, those that
+/// ended since and the helpers. Called right after [`read_start`], which
+/// read every other thread's clock, it completes
+/// [`super::fold_running_threads`] without listing the threads again.
+/// Allocates nothing.
+pub fn read_framework_clocks() {
+    let own = gettid();
+    let r = registry();
+    let helpers = r.helpers.iter().filter(|&(_, &h)| h).map(|(&t, _)| t);
+    for tid in r
+        .live
+        .iter()
+        .chain(r.retired.iter())
+        .copied()
+        .chain(helpers)
+    {
+        if tid != own {
+            let _ = thread_cpu_ns_of(tid);
+        }
+    }
+}
+
 /// The readings at a window's end, `start` those at its start: this
 /// thread's clocks first, next to the window, then the CPU clocks of the
 /// threads listed at the start, before any listing (rmp #331), then the

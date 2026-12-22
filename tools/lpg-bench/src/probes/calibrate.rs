@@ -40,7 +40,8 @@ pub struct Calibration {
     pub timer_pair_ns: u64,
     /// Smallest non-zero difference between consecutive clock reads, ns.
     pub timer_resolution_ns: u64,
-    /// Median cost of one `getrusage`, ns.
+    /// Median cost of one `getrusage` reading, ns, with the read of the
+    /// other threads' CPU clocks before it (rmp #340).
     pub rusage_ns: u64,
     /// Median cost of one `/proc/self/status` read and parse, ns.
     pub status_ns: u64,
@@ -577,7 +578,8 @@ impl Calibration {
             "------------> probe calibration (medians of {ROUNDS} rounds for the clock, getrusage \
              and the allocation, of {PROBE_ROUNDS} for the /proc reads and the empty interval)\n\
              timer pair: {} ns; timer resolution: {} ns\n\
-             getrusage: {} ns; /proc/self/status: {} ns; /proc/self/io: {} ns\n\
+             getrusage (with the other threads' clock reads before it, rmp #340): {} ns; \
+             /proc/self/status: {} ns; /proc/self/io: {} ns\n\
              allocation + free (64 B, counting allocator): {} ns\n\
              empty interval (inside every elapsed time): {} ns; tasks shorter than {} ns are \
              flagged to be batched as {{ X > : N\n\

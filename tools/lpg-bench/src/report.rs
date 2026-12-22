@@ -1107,8 +1107,9 @@ pub fn render(r: &Report, run: &PerfRunData) -> String {
          background work meanwhile, rmp #291, and which at a window's edge is the window's own \
          getrusage reading of the same runtime, in µs, rmp #296, else the running thread's \
          CLOCK_THREAD_CPUTIME_ID, rmp #284); user[ms] + sys[ms] = the process's \
-         scheduler runtime (getrusage, exact for the calling thread; another running thread \
-         counts up to its last scheduler tick, at most 1 tick each), split between user and sys \
+         scheduler runtime (getrusage, read right after the CPU clock of every other live \
+         thread, which adds a running thread's runtime since its last scheduler tick: exact but \
+         for what the other threads run between those reads, rmp #340), split between user and sys \
          in proportion to tick samples (the split is sampled, the sum is not; rmp #284); \
          st.read_bytes[B] and \
          st.write_bytes[B] = bytes lpg read and wrote through its Storage, all file kinds \
