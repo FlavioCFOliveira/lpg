@@ -13,6 +13,14 @@
 //! | 56 | 8 | page count: pages `0..page_count` are in use or free-listed |
 //! | 64 | 8 | tail trunk of the free list (0: none) |
 //! | 72 | 8 | free page count: listed pages not yet taken, trunks excluded |
+//! | 80 | 16 | database UUID, as in `CONTROL`; never changes |
+//!
+//! The UUID names the database the file belongs to, so that open refuses
+//! the data file of another one ([`Datafile::check_database`]; rmp #489), as
+//! PostgreSQL's WAL segments repeat the system identifier of `pg_control`
+//! (R-PG @ `9d8a5ab` `src/include/access/xlog_internal.h:65`) and Lucene's
+//! index files the identifier of their segment (R-LUCENE @ `3d903e3`
+//! `codecs/CodecUtil.java:364`).
 //!
 //! Without the page count, the pages that are reserved but unused could
 //! not be told from used ones after a reopen. SQLite keeps the same field
@@ -40,6 +48,9 @@ use crate::obs::MetricsSink;
 use crate::obs::names::store_size::{DATABASE, RESERVED_UNUSED};
 
 const MAGIC: [u8; 8] = *b"LPGDATA\0";
+
+/// Where page 0 holds the database UUID.
+const UUID: std::ops::Range<usize> = 80..96;
 
 /// Minimum extent: 64 MiB of pages (TS-05).
 pub(crate) const MIN_EXTENT_PAGES: u64 = (64 << 20) / PAGE_BYTES;
@@ -81,6 +92,8 @@ pub(crate) struct Header {
     pub(crate) next_tree_id: u64,
     /// Pages in use or on the free list.
     pub(crate) page_count: u64,
+    /// Database UUID; must equal `CONTROL`'s (TS-05).
+    pub(crate) uuid: [u8; 16],
 }
 
 impl Header {
@@ -94,6 +107,7 @@ impl Header {
         buf[56..64].copy_from_slice(&self.page_count.to_le_bytes());
         buf[64..72].copy_from_slice(&self.free_list_tail.to_le_bytes());
         buf[72..80].copy_from_slice(&self.free_pages.to_le_bytes());
+        buf[UUID].copy_from_slice(&self.uuid);
         page::seal(buf, 0);
     }
 
@@ -127,6 +141,7 @@ impl Header {
             page_count: u64_at(56),
             free_list_tail: u64_at(64),
             free_pages: u64_at(72),
+            uuid: buf[UUID].try_into().expect("16 bytes"),
         })
     }
 }
@@ -145,9 +160,9 @@ pub(crate) struct Datafile {
 }
 
 impl Datafile {
-    /// Creates `path` with its first extent reserved, page 0, page 1 and
-    /// the trees `trees` written, and syncs it. Page 1 is the root leaf of
-    /// the tree directory (TS-05); without it, the first read of page 1
+    /// Creates `path` for the database `uuid` with its first extent
+    /// reserved, page 0, page 1 and the trees `trees` written, and syncs it.
+    /// Page 1 is the root leaf of the tree directory (TS-05); without it, the first read of page 1
     /// would fail its checksum. Tree `i + 1` of `trees` is rooted at page
     /// `i + 2`, a single leaf holding its entries, sorted, unstamped
     /// (frozen, TS-06), written directly and not through the WAL: the
@@ -162,6 +177,7 @@ impl Datafile {
         storage: &dyn Storage,
         path: &Path,
         format_version: u32,
+        uuid: [u8; 16],
         health: Arc<Health>,
         sink: Arc<dyn MetricsSink>,
         trees: &[Bootstrap<'_>],
@@ -188,6 +204,7 @@ impl Datafile {
             free_pages: 0,
             next_tree_id: 1 + n,
             page_count: 2 + n,
+            uuid,
         }
         .encode(&mut buf);
         data.write_page(0, &buf)?;
@@ -279,6 +296,32 @@ impl Datafile {
             health,
             sink,
         })
+    }
+
+    /// Checks that the file belongs to the database `uuid`: page 0 holds
+    /// the magic and that UUID. Called before recovery, when page 0 may be
+    /// torn, so its checksum is left to [`Datafile::load_header`]. Both
+    /// fields lie in the first 512-byte sector and no write changes them,
+    /// so a page torn between sectors still holds them.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Corruption`] for the file of another database, or for one
+    /// whose first sector is damaged; [`Error::Io`].
+    pub(crate) fn check_database(&self, uuid: &[u8; 16]) -> Result<()> {
+        let mut buf = vec![0u8; PAGE_SIZE];
+        self.read_page_unverified(0, &mut buf)?;
+        if buf[24..32] != MAGIC {
+            return Err(Error::Corruption(
+                "page 0 of the data file is not a header page".into(),
+            ));
+        }
+        if buf[UUID] != *uuid {
+            return Err(Error::Corruption(
+                "the data file belongs to another database than CONTROL".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Reads the header page and takes its page count as the pages in use.
@@ -543,7 +586,8 @@ mod tests {
 
     fn create(storage: &dyn Storage, path: &Path) -> (Datafile, Arc<RecordingSink>) {
         let sink = Arc::new(RecordingSink::default());
-        let data = Datafile::create(storage, path, 1, Arc::default(), sink.clone(), &[]).unwrap();
+        let data =
+            Datafile::create(storage, path, 1, [7; 16], Arc::default(), sink.clone(), &[]).unwrap();
         (data, sink)
     }
 
@@ -581,7 +625,8 @@ mod tests {
                 free_list_tail: 0,
                 free_pages: 0,
                 next_tree_id: 1,
-                page_count: 2
+                page_count: 2,
+                uuid: [7; 16],
             }
         );
         assert_eq!(data.unused_pages(), MIN_EXTENT_PAGES - 2);
@@ -849,6 +894,7 @@ mod tests {
             free_pages: 0,
             next_tree_id: 1,
             page_count: MIN_EXTENT_PAGES + 1,
+            uuid: [7; 16],
         }
         .encode(&mut buf);
         data.write_page(0, &buf).unwrap();

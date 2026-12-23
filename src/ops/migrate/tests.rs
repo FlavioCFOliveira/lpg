@@ -338,12 +338,13 @@ fn audit_the_leftovers_of_an_interrupted_migration_are_removed_before_the_space_
     assert!(entries(&e, tree) == m);
 }
 
-/// rmp #451: a database of format version 2, whose records hold durations
-/// in the two forms of that version, opens after its migration with the
-/// same durations, answers and order, found by the same index and unique
-/// constraint; what is written next has all four components.
+/// rmp #451, rmp #489: a database of format version 3 whose records hold
+/// durations in the two forms of format version 2, as one migrated from
+/// that version does, opens after its migration with the same durations,
+/// answers and order, found by the same index and unique constraint; what
+/// is written next has all four components.
 #[test]
-fn a_format_2_database_keeps_its_durations() {
+fn a_format_3_database_keeps_the_durations_of_format_2() {
     use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
     use crate::index::{Entity, SchemaKind};
     use crate::query::exec::tests::support::{error, rows};
@@ -411,7 +412,7 @@ fn a_format_2_database_keeps_its_durations() {
     };
     let before = ask(&e);
     assert!(before[3..].iter().all(|r| r.len() == 1), "{before:?}");
-    // The records written are those of version 2.
+    // The records written have the forms of version 2.
     let stored = |e: &Engine, form: &[u8]| {
         let mut tx = e.begin(crate::tx::Isolation::Snapshot).unwrap();
         let nodes = tx.graph(DEFAULT_GRAPH_ID).unwrap().nodes;
@@ -431,21 +432,21 @@ fn a_format_2_database_keeps_its_durations() {
     assert_eq!(stored(&e, &old), 1, "a record of version 2");
     e.close().unwrap();
 
-    super::format0::downgrade_to_2(d.path(), &FsStorage).unwrap();
+    super::format0::downgrade_to_3(d.path(), &FsStorage).unwrap();
     let r = Engine::open(d.path(), no_flush(), CAP, sink());
-    let e = r.err().expect("version 2 is not opened");
+    let e = r.err().expect("version 3 is not opened");
     assert!(
         matches!(
             e,
             Error::MigrationRequired {
-                found: 2,
-                required: 3
+                found: 3,
+                required: 4
             }
         ),
         "{e:?}"
     );
     let done = migrate(d.path(), &FsStorage).unwrap().unwrap();
-    assert_eq!((done.from, done.generation), (2, 2));
+    assert_eq!((done.from, done.generation), (3, 2));
     assert!(migrate(d.path(), &FsStorage).unwrap().is_none());
 
     let e = Engine::open(d.path(), no_flush(), CAP, sink()).unwrap();
@@ -469,4 +470,203 @@ fn a_format_2_database_keeps_its_durations() {
     let r = e.store().check().unwrap();
     assert!(r.is_ok(), "{:?}", r.problems);
     e.close().unwrap();
+}
+
+/// What the fixture `format3.bin` holds, written through `e`: an index and
+/// a unique constraint, durations in the two forms of format version 2 (as
+/// a database migrated from it holds them) and in the form of version 3,
+/// nodes and edges of the default graph and of a second one, a value on
+/// overflow pages, and changed and deleted elements.
+fn fill_format_3(e: &Engine) {
+    use crate::catalog::{DEFAULT_GRAPH_ID, TokenKind};
+    use crate::index::{Entity, SchemaKind};
+    use crate::query::exec::tests::support::rows;
+
+    let label = |name| e.token(TokenKind::Label, name).unwrap();
+    let key = e.token(TokenKind::PropertyKey, "d").unwrap();
+    let ix = e
+        .create_index(
+            DEFAULT_GRAPH_ID,
+            SchemaKind::Range,
+            Entity::Node,
+            label("T"),
+            &[key],
+        )
+        .unwrap();
+    e.wait_index(ix).unwrap();
+    e.create_constraint(
+        DEFAULT_GRAPH_ID,
+        SchemaKind::Unique,
+        Entity::Node,
+        label("U"),
+        &[key],
+    )
+    .unwrap();
+    crate::types::record::with_format_2(|| {
+        for (k, t) in ["PT24H", "P1M", "PT0.5S", "P-1M"].iter().enumerate() {
+            rows(e, &format!("INSERT (:T {{k: {k}, d: DURATION '{t}'}})"));
+        }
+        rows(e, "INSERT (:U {d: DURATION 'P1M'})");
+    });
+    rows(e, "INSERT (:T {k: 4, d: DURATION 'P1M2DT3S'})");
+    let long = "lpg ".repeat(3_000);
+    rows(
+        e,
+        &format!(
+            "INSERT (a:P {{name: 'a', text: '{long}'}})-[:K {{w: 1.5E0}}]->(b:P {{name: 'b'}}), \
+             (b)-[:K {{w: 2.5E0}}]->(c:P {{name: 'c', gone: TRUE}})"
+        ),
+    );
+    rows(
+        e,
+        "MATCH (n:P {name: 'b'}) SET n.name = 'B', n.born = DATE '2026-12-23'",
+    );
+    rows(e, "MATCH (n:P {name: 'c'}) DETACH DELETE n");
+    rows(e, "CREATE GRAPH other ANY");
+    rows(e, "USE other INSERT (:S {k: 1})-[:R]->(:S {k: 2})");
+}
+
+/// The answers a database of [`fill_format_3`] gives.
+fn ask_format_3(e: &Engine) -> Vec<Vec<Vec<crate::types::Value>>> {
+    use crate::query::exec::tests::support::rows;
+    [
+        "MATCH (n:T) RETURN n.k AS k, n.d AS d ORDER BY d, k",
+        "MATCH (n:T) WHERE n.d = DURATION 'PT24H' RETURN n.k AS k",
+        "MATCH (n:T) WHERE n.d = DURATION 'P1M2DT3S' RETURN n.k AS k",
+        "MATCH (n:U) RETURN n.d AS d",
+        "MATCH (a:P) RETURN a.name AS n, a.text AS t, a.born AS born ORDER BY n",
+        "MATCH (a:P)-[r:K]->(b:P) RETURN a.name AS x, r.w AS w, b.name AS y",
+        "MATCH (n) RETURN COUNT(*) AS c",
+        "USE other MATCH (a:S)-[:R]->(b:S) RETURN a.k AS x, b.k AS y",
+    ]
+    .iter()
+    .map(|q| rows(e, q))
+    .collect()
+}
+
+/// `CONTROL` and `data-1` of a database that [`fill_format_3`] wrote and
+/// closed cleanly with this crate at commit `fbc587a`, the last one of
+/// format version 3: each 512-byte sector that is not all zero, as the
+/// file (0 `CONTROL`, 1 `data-1`), the sector's number (4 bytes) and its
+/// bytes. Its WAL is left out: a cleanly closed database needs none
+/// (TS-13 step 4), and migration reads only the lengths of the segments.
+const FORMAT_3: &[u8] = include_bytes!("format3.bin");
+
+/// Writes the database of [`FORMAT_3`] to `dir`.
+fn write_format_3(dir: &Path) {
+    let files = [
+        (CONTROL.to_owned(), 8_192),
+        (data_name(1), 64 << 20),
+        (LOCK.to_owned(), 0),
+    ]
+    .map(|(name, len)| {
+        let f = FsStorage.create(&dir.join(name)).unwrap();
+        f.set_len(len).unwrap();
+        f
+    });
+    let (sectors, rest) = FORMAT_3.as_chunks::<517>();
+    assert!(rest.is_empty());
+    for s in sectors {
+        let n = u32::from_le_bytes(s[1..5].try_into().unwrap());
+        files[usize::from(s[0])]
+            .write_at(&s[5..], u64::from(n) * 512)
+            .unwrap();
+    }
+}
+
+/// rmp #489, FR-OPS-011: a database that the last crate of format version 3
+/// wrote is refused by open with nothing changed; migrated, its data file
+/// names its database, and it answers as the same database written in the
+/// current format.
+#[test]
+fn a_database_written_in_format_3_migrates_to_the_current_format() {
+    let dir = test_dirs().remove(0);
+    let d = dir.path();
+    write_format_3(d);
+    let before = read_control(d);
+    assert_eq!((before.format_version, before.generation), (3, 1));
+    let files = snapshot(d);
+    let r = Engine::open(d, no_flush(), CAP, sink());
+    assert!(
+        matches!(r, Err(Error::MigrationRequired { found: 3, .. })),
+        "{:?}",
+        r.err()
+    );
+    assert!(snapshot(d) == files, "the refused open changed a file");
+    let done = migrate(d, &FsStorage).unwrap().unwrap();
+    assert_eq!((done.from, done.generation), (3, 2));
+    let after = read_control(d);
+    assert_eq!(
+        after,
+        Control {
+            format_version: FORMAT_VERSION,
+            generation: 2,
+            ..before
+        }
+    );
+    let mut page0 = vec![0; PAGE_SIZE];
+    let f = FsStorage.open(&d.join(data_name(2))).unwrap();
+    f.read_at(&mut page0, 0).unwrap();
+    assert_eq!(Header::decode(&page0).unwrap().uuid, before.uuid);
+
+    let (_fresh_dir, fresh) = crate::tx::tests::db();
+    fill_format_3(&fresh);
+    let want = ask_format_3(&fresh);
+    assert!(want.iter().all(|r| !r.is_empty()), "{want:?}");
+    for _ in 0..2 {
+        let e = Engine::open(d, no_flush(), CAP, sink()).unwrap();
+        assert!(ask_format_3(&e) == want);
+        let r = e.store().check().unwrap();
+        assert!(r.is_ok(), "{:?}", r.problems);
+        e.close().unwrap();
+    }
+}
+
+/// rmp #489, TS-28 Crash safety: a crash at any point of the migration from
+/// format version 3 leaves the old database, which migrates again, or the
+/// new one.
+#[test]
+fn a_crash_at_any_point_of_the_migration_from_format_3_loses_nothing() {
+    use crate::storage::fault::Crash;
+    let (_fresh_dir, fresh) = crate::tx::tests::db();
+    fill_format_3(&fresh);
+    let want = ask_format_3(&fresh);
+    let modes = [
+        Crash::DropAll,
+        Crash::KeepAll,
+        Crash::KeepRandom { seed: 489 },
+        Crash::Tear { seed: 489 },
+    ];
+    for mode in modes {
+        let (mut old, mut new) = (0, 0);
+        for k in 0.. {
+            let dir = test_dirs().remove(0);
+            let d = dir.path();
+            write_format_3(d);
+            let fault = FaultStorage::new(Box::new(FsStorage));
+            fault.crash_after(k);
+            let done = migrate(d, &fault).is_ok();
+            fault.crash(mode).unwrap();
+            let e = match Engine::open(d, no_flush(), CAP, sink()) {
+                Err(Error::MigrationRequired { found: 3, .. }) => {
+                    assert!(!done, "{mode:?} {k}: the migration had returned");
+                    old += 1;
+                    migrate(d, &FsStorage).unwrap().expect("migrated");
+                    Engine::open(d, no_flush(), CAP, sink()).unwrap()
+                }
+                r => {
+                    new += 1;
+                    r.unwrap_or_else(|e| panic!("{mode:?} {k}: {e}"))
+                }
+            };
+            assert!(ask_format_3(&e) == want, "{mode:?} {k}");
+            let r = e.store().check().unwrap();
+            assert!(r.is_ok(), "{mode:?} {k}: {:?}", r.problems);
+            e.close().unwrap();
+            if done {
+                break;
+            }
+        }
+        assert!(old > 3 && new > 0, "{mode:?}: {old} old, {new} new");
+    }
 }

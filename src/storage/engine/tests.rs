@@ -69,7 +69,10 @@ fn create_then_open_round_trip() {
             ["CONTROL", "LOCK", "data-1", "tmp", "wal-1-0000000000000000"]
         );
         let c = *e.control().lock().unwrap().current();
-        assert_eq!((c.format_version, c.page_size, c.generation), (3, 8192, 1));
+        assert_eq!(
+            (c.format_version, c.page_size, c.generation),
+            (FORMAT_VERSION, 8192, 1)
+        );
         assert_eq!(c.uuid[6] >> 4, 4, "version 4 UUID");
         assert_eq!(e.data().reserved_pages(), MIN_EXTENT_PAGES);
         let m = s.snapshot();
@@ -248,7 +251,7 @@ fn page_zero_version_differing_from_control_is_corruption() {
         patch_header(d, |h| h.format_version = FORMAT_VERSION + 1);
         let err = open(d).err().unwrap();
         assert!(matches!(err, Error::Corruption(_)), "{err}");
-        assert!(err.to_string().contains("format version 4"), "{err}");
+        assert!(err.to_string().contains("format version 5"), "{err}");
     }
 }
 
@@ -283,8 +286,8 @@ fn newer_format_fails_and_changes_nothing() {
             matches!(
                 err,
                 Error::NewerFormat {
-                    found: 4,
-                    supported: 3
+                    found: 5,
+                    supported: 4
                 }
             ),
             "{err}"
@@ -293,33 +296,37 @@ fn newer_format_fails_and_changes_nothing() {
     }
 }
 
-/// rmp #75: a format-version-1 database (both `CONTROL` slots and page 0
-/// say version 1) is refused by open with the distinct "migration
+/// rmp #75, rmp #489: a database of format version 1 or 2 (both `CONTROL`
+/// slots and page 0 say so) is refused by open with the distinct "migration
 /// required" error, and by migration with [`Error::MigrationPath`] naming
-/// no crate version, since no migration from version 1 exists (TS-28);
+/// no crate version, since no released one migrates it (TS-28);
 /// every file keeps every byte, no file is removed (`data-9`, which a
 /// successful open removes) and none is created (`tmp/`, which a
 /// successful open creates).
 #[test]
-fn a_format_1_database_is_refused_and_left_byte_for_byte_unchanged() {
-    for dir in test_dirs() {
+fn a_format_1_or_2_database_is_refused_and_left_byte_for_byte_unchanged() {
+    for (dir, old) in test_dirs()
+        .into_iter()
+        .map(|d| (d, 1))
+        .chain(test_dirs().into_iter().map(|d| (d, 2)))
+    {
         let d = dir.path();
         drop(create(d));
         FsStorage.create(&d.join("data-9")).unwrap();
         std::fs::remove_dir(d.join(crate::storage::spill::TMP)).unwrap();
         for slot in [0, 1] {
-            patch_slot(&d.join(CONTROL), slot, |c| c.format_version = 1);
+            patch_slot(&d.join(CONTROL), slot, |c| c.format_version = old);
         }
-        patch_header(d, |h| h.format_version = 1);
+        patch_header(d, |h| h.format_version = old);
         let before = snapshot(d);
         let err = open(d).err().unwrap();
         assert!(
             matches!(
                 err,
                 Error::MigrationRequired {
-                    found: 1,
-                    required: 3
-                }
+                    found,
+                    required: 4
+                } if found == old
             ),
             "{err}"
         );
@@ -330,9 +337,9 @@ fn a_format_1_database_is_refused_and_left_byte_for_byte_unchanged() {
             matches!(
                 err,
                 Error::MigrationPath {
-                    found: 1,
+                    found,
                     crate_version: None
-                }
+                } if found == old
             ),
             "{err:?}"
         );
@@ -347,7 +354,9 @@ fn a_format_1_database_is_refused_and_left_byte_for_byte_unchanged() {
 fn open_removes_other_generations_data_and_wal_segment_files() {
     for dir in test_dirs() {
         let d = dir.path();
-        drop(create(d));
+        let e = create(d);
+        let uuid = e.control().lock().unwrap().current().uuid;
+        drop(e);
         let removed = [
             "data-2",
             "data-10",
@@ -379,6 +388,9 @@ fn open_removes_other_generations_data_and_wal_segment_files() {
             if *name == kept[0] {
                 // A segment has its whole length once it has its name.
                 f.set_len(crate::storage::wal::SEGMENT_SIZE).unwrap();
+                let trailer = crate::storage::wal::encode_trailer(&uuid);
+                f.write_at(&trailer, crate::storage::wal::SEGMENT_SPAN)
+                    .unwrap();
             }
         }
         open(d).unwrap();

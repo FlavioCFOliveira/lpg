@@ -3,9 +3,9 @@
 //! migration micro-benchmark (feature `bench`, rmp #122).
 //!
 //! Format 0 is the current format less the page number binding of task
-//! #23 (TS-12), the smallest page-format difference. It stands for the
-//! format before the current one; the real format 1 has no migration (rmp
-//! #75). Its page checksum is the CRC-32C of bytes 4 to 8 191 alone.
+//! #23 (TS-12), the smallest page-format difference, and less the database
+//! UUID in page 0 (rmp #489). It stands for the format before the current
+//! one; the real format 1 has no migration (rmp #75). Its page checksum is the CRC-32C of bytes 4 to 8 191 alone.
 
 use std::io;
 use std::path::Path;
@@ -59,20 +59,21 @@ pub(crate) fn downgrade(dir: &Path, s: &dyn Storage) -> Result<()> {
 }
 
 /// Rewrites the cleanly closed current-format database at `dir` as one of
-/// format 2: the version fields alone, since the pages of both formats are
-/// the same. The caller had its durations written in the forms of format 2
-/// ([`crate::types::record::with_format_2`]).
+/// format 3: the version fields and page 0 without the database UUID, since
+/// the other pages of both formats are the same. The trailers of its WAL
+/// segments stay: format 3 did not read those bytes.
 ///
 /// # Errors
 ///
 /// As [`downgrade`].
 #[cfg(test)]
-pub(crate) fn downgrade_to_2(dir: &Path, s: &dyn Storage) -> Result<()> {
-    rewrite(dir, s, 2, page::seal)
+pub(crate) fn downgrade_to_3(dir: &Path, s: &dyn Storage) -> Result<()> {
+    rewrite(dir, s, 3, page::seal)
 }
 
-/// Sets format version `to` in page 0 and in both `CONTROL` slots, and
-/// seals every page with `seal`.
+/// Sets format version `to` in page 0 and in both `CONTROL` slots, clears
+/// the database UUID of page 0, which no format before 4 holds, and seals
+/// every page with `seal`.
 fn rewrite(dir: &Path, s: &dyn Storage, to: u32, seal: fn(&mut [u8], u64)) -> Result<()> {
     let control = s.open(&dir.join(CONTROL))?;
     let mut both = vec![0u8; 2 * SLOT_SIZE];
@@ -95,6 +96,7 @@ fn rewrite(dir: &Path, s: &dyn Storage, to: u32, seal: fn(&mut [u8], u64)) -> Re
         }
         if p == 0 {
             buf[32..36].copy_from_slice(&to.to_le_bytes());
+            buf[80..96].fill(0);
         }
         seal(&mut buf, p);
         data.write_at(&buf, p * PAGE_BYTES)?;

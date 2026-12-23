@@ -33,8 +33,22 @@
 //! (`src/backend/access/transam/xloginsert.c:474-477`).
 //!
 //! **Segments.** Files `wal-<g>-<lsn>` of [`SEGMENT_SIZE`] bytes, each
-//! holding [`SEGMENT_FRAMES`] frames; the bytes after the last frame are not
-//! part of the stream. A segment exists before any group writes into it or
+//! holding [`SEGMENT_FRAMES`] frames, then the [`TRAILER`] bytes that name
+//! the database, which are not part of the stream:
+//!
+//! | Offset | Size | Field |
+//! |---|---|---|
+//! | [`SEGMENT_SPAN`] | 4 | CRC-32C of the 24 bytes after it |
+//! | + 4 | 8 | magic `LPGWALS\0` |
+//! | + 12 | 16 | database UUID, as in `CONTROL` |
+//! | + 28 | 228 | zero |
+//!
+//! The trailer is written once, when the segment is created, and stays when
+//! the segment is recycled. Without it, recovery would replay the log of
+//! another database whose positions and salts, which are small counters,
+//! fit (rmp #489). PostgreSQL writes the system identifier into the header
+//! of each segment and checks it as it reads (R-PG @ `9d8a5ab`
+//! `src/backend/access/transam/xlogreader.c:1384-1391`). A segment exists before any group writes into it or
 //! ends in it, and it is made durable (`sync_data`, then `sync_dir`) before
 //! it is used (TS-09 creation order).
 //!
@@ -118,6 +132,50 @@ pub(crate) const SEGMENT_SIZE: u64 = 16 << 20;
 pub(crate) const SEGMENT_FRAMES: u64 = SEGMENT_SIZE / FRAME_BYTES;
 /// LSNs one segment holds.
 pub(crate) const SEGMENT_SPAN: u64 = SEGMENT_FRAMES * FRAME_BYTES;
+/// Bytes of the fields of a segment's trailer, at offset [`SEGMENT_SPAN`].
+pub(crate) const TRAILER: usize = 28;
+const _: () = assert!(SEGMENT_SPAN + TRAILER as u64 <= SEGMENT_SIZE);
+
+const TRAILER_MAGIC: [u8; 8] = *b"LPGWALS\0";
+
+/// The trailer of a segment of the database `uuid`.
+pub(crate) fn encode_trailer(uuid: &[u8; 16]) -> [u8; TRAILER] {
+    let mut t = [0u8; TRAILER];
+    t[4..12].copy_from_slice(&TRAILER_MAGIC);
+    t[12..28].copy_from_slice(uuid);
+    let crc = crc32c::crc32c(&t[4..]);
+    t[0..4].copy_from_slice(&crc.to_le_bytes());
+    t
+}
+
+/// The database UUID a segment's trailer holds, or `None` if it is damaged.
+fn decode_trailer(t: &[u8; TRAILER]) -> Option<[u8; 16]> {
+    let crc = u32::from_le_bytes(t[0..4].try_into().expect("4-byte field"));
+    (crc == crc32c::crc32c(&t[4..]) && t[4..12] == TRAILER_MAGIC)
+        .then(|| t[12..28].try_into().expect("16-byte field"))
+}
+
+/// Checks that the segment `file`, named `name`, belongs to the database
+/// `uuid`.
+///
+/// # Errors
+///
+/// [`Error::Corruption`] for a segment of another database or with a
+/// damaged trailer; [`Error::Io`].
+pub(crate) fn check_database(file: &dyn StorageFile, name: &str, uuid: &[u8; 16]) -> Result<()> {
+    let mut t = [0u8; TRAILER];
+    // A short read leaves zeros, which fail the checksum.
+    file.read_at(&mut t, SEGMENT_SPAN)?;
+    match decode_trailer(&t) {
+        Some(u) if u == *uuid => Ok(()),
+        Some(_) => Err(Error::Corruption(format!(
+            "WAL segment {name} belongs to another database than CONTROL"
+        ))),
+        None => Err(Error::Corruption(format!(
+            "the trailer of WAL segment {name} fails its checksum"
+        ))),
+    }
+}
 
 /// Frame kind of a frame that is not the last of its group.
 pub(crate) const KIND_RECORDS: u8 = 1;
@@ -1031,6 +1089,8 @@ pub(crate) struct Wal {
     location: PathBuf,
     storage: Arc<dyn Storage>,
     generation: u64,
+    /// Database UUID, for the trailer of each new segment.
+    uuid: [u8; 16],
     /// Salt of this open (TS-09); set before the writer starts.
     salt: AtomicU64,
     segments: Mutex<SegmentMap>,
@@ -1161,6 +1221,7 @@ impl Wal {
         location: &Path,
         storage: Arc<dyn Storage>,
         generation: u64,
+        uuid: [u8; 16],
         segments: BTreeMap<u64, Box<dyn StorageFile>>,
         durable_lsn: Arc<AtomicU64>,
         counters: Counters,
@@ -1175,6 +1236,7 @@ impl Wal {
             location: location.to_path_buf(),
             storage,
             generation,
+            uuid,
             salt: AtomicU64::new(0),
             segments: Mutex::new(segments),
             create: Mutex::new(()),
@@ -1310,8 +1372,8 @@ impl Wal {
         self.storage.sync_dir(&self.location)
     }
 
-    /// Creates segment `lsn` (TS-09): the zeros are written to
-    /// [`TEMP_SEGMENT`] and synced, which is then renamed to the segment's
+    /// Creates segment `lsn` (TS-09): the zeros and the trailer are written
+    /// to [`TEMP_SEGMENT`] and synced, which is then renamed to the segment's
     /// name and made durable with `sync_dir`. A crash at any point leaves
     /// either no file with the segment's name or a complete, synced one, so
     /// open never finds a partial segment under a segment name; open
@@ -1339,7 +1401,9 @@ impl Wal {
             r = file.write_at(&ZEROS.0, at);
             at += ZERO_CHUNK as u64;
         }
-        let r = r.and_then(|()| file.sync_data());
+        let r = r
+            .and_then(|()| file.write_at(&encode_trailer(&self.uuid), SEGMENT_SPAN))
+            .and_then(|()| file.sync_data());
         if let Err(e) = r {
             drop(file);
             if is_no_space(&e) {
