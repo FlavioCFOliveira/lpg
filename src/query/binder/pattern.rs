@@ -42,8 +42,9 @@
 //!   quantified step (whose own edges the executor keeps distinct).
 //! * Element predicates become conjuncts: label tests, property
 //!   specifications (`=`), element `WHERE` clauses (a reference to another
-//!   element of the pattern is G041; inside a quantified primary, also in
-//!   a property specification), and the graph pattern's `WHERE`.
+//!   element of the pattern, also from a subquery, is G041; inside a
+//!   quantified primary, also in a property specification, and one that
+//!   reads an element of a selective path pattern matched later), and the graph pattern's `WHERE`.
 
 use std::collections::BTreeMap;
 
@@ -655,16 +656,34 @@ impl Binder<'_> {
             self.scope.push((name.clone(), *slot));
         }
         // Element predicates.
-        self.finish_build(&mut main, start_slot)?;
+        // The patterns are matched in this order, so a property
+        // specification cannot read an element of a later one.
+        let mut later: Vec<Vec<Slot>> = vec![Vec::new()];
+        for s in searches.iter().rev() {
+            let mut slots = s.0.slots();
+            slots.push(s.3);
+            slots.extend(later[later.len() - 1].iter().copied());
+            later.push(slots);
+        }
+        let mut own = main.slots();
+        let mut unbound = later.pop().unwrap_or_default();
+        unbound.retain(|s| !own.contains(s));
+        self.finish_build(&mut main, start_slot, &unbound)?;
         for s in &mut searches {
-            self.finish_build(&mut s.0, start_slot)?;
+            own.extend(s.0.slots());
+            let mut unbound = later.pop().unwrap_or_default();
+            unbound.retain(|s| !own.contains(s));
+            self.finish_build(&mut s.0, start_slot, &unbound)?;
         }
         // The graph pattern's `WHERE`: a conjunct that reads an element
         // inside a selective path pattern, other than its end nodes, or
         // its path, is evaluated after the selection; any other is a
         // predicate of the last pattern among those that bind its slots,
         // which the selection of a selective one commutes with: it is
-        // constant over each partition of its paths by end nodes.
+        // constant over each partition of its paths by end nodes. The
+        // slots a subquery reads are not listed (`Expr::slots`), so beside
+        // a selective pattern a conjunct with one waits until every slot
+        // is bound (rmp #472).
         let main_slots = main.slots();
         let internal: Vec<Vec<Slot>> = searches
             .iter()
@@ -690,7 +709,9 @@ impl Binder<'_> {
             let e = self.at(w.1, |b| b.bind_condition(w))?;
             for c in e.conjuncts() {
                 let slots = c.slots();
-                if slots.iter().any(|s| internal.iter().any(|i| i.contains(s))) {
+                if (!searches.is_empty() && c.has_subquery())
+                    || slots.iter().any(|s| internal.iter().any(|i| i.contains(s)))
+                {
                     post.push(c);
                     continue;
                 }
@@ -1100,10 +1121,16 @@ impl Binder<'_> {
     }
 
     /// Binds the element predicates of `b` and of its quantified steps'
-    /// bodies, and attaches each body to its step.
-    fn finish_build(&mut self, b: &mut Build<'_>, start_slot: Slot) -> Result<(), Error> {
+    /// bodies, and attaches each body to its step. `unbound` holds the slots
+    /// of the path patterns matched after `b`.
+    fn finish_build(
+        &mut self,
+        b: &mut Build<'_>,
+        start_slot: Slot,
+        unbound: &[Slot],
+    ) -> Result<(), Error> {
         let pending = std::mem::take(&mut b.pending);
-        let preds = self.element_predicates(pending, &mut b.edges, start_slot, false)?;
+        let preds = self.element_predicates(pending, &mut b.edges, start_slot, Some(unbound))?;
         b.predicates.extend(preds);
         for (idx, mut body) in std::mem::take(&mut b.bodies) {
             // The body's names shadow the group variables of the same
@@ -1111,7 +1138,7 @@ impl Binder<'_> {
             let depth = self.scope.len();
             self.scope.extend(body.names.iter().cloned());
             let pending = std::mem::take(&mut body.build.pending);
-            let r = self.element_predicates(pending, &mut body.build.edges, start_slot, true);
+            let r = self.element_predicates(pending, &mut body.build.edges, start_slot, None);
             self.scope.truncate(depth);
             body.build.predicates.extend(r?);
             // The edges of one iteration are distinct (ID086).
@@ -1140,18 +1167,19 @@ impl Binder<'_> {
     /// Binds element predicates: label tests (an edge's single edge type
     /// goes to its edge), property specifications (`=`) and element
     /// `WHERE` clauses. A predicate that reads another element of the
-    /// graph pattern is G041: for a `WHERE` clause, and inside a
-    /// quantified path primary (`body`) also for a property specification,
-    /// whose iteration cannot read the elements around it.
+    /// graph pattern, itself or in a subquery, is G041: for a `WHERE`
+    /// clause; for a property specification that reads one of `unbound`,
+    /// the elements matched later; and inside a quantified path primary
+    /// (`unbound` is `None`) for any property specification, whose
+    /// iteration cannot read the elements around it.
     fn element_predicates(
         &mut self,
         pending: Vec<(Slot, VarKind, &ast::ElementPatternFiller)>,
         edges: &mut [PEdge],
         start_slot: Slot,
-        body: bool,
+        unbound: Option<&[Slot]>,
     ) -> Result<Vec<Expr>, Error> {
         let mut predicates = Vec::new();
-        let foreign = |e: &Expr, own: Slot| e.slots().iter().any(|s| *s != own && *s >= start_slot);
         for (slot, kind, f) in pending {
             let edge = kind == VarKind::Edge;
             if let Some(Spanned(l, span)) = &f.label {
@@ -1170,8 +1198,12 @@ impl Binder<'_> {
                 Some(Spanned(ast::ElementPatternPredicate::Property(pairs), _)) => {
                     for Spanned(kv, span) in pairs {
                         let key = self.tok(crate::catalog::TokenKind::PropertyKey, &kv.name.0);
-                        let v = self.at(*span, |b| b.bind_value(&kv.value))?;
-                        if body && foreign(&v, slot) {
+                        let (v, foreign) =
+                            self.at(*span, |b| b.element_value(slot, start_slot, &kv.value))?;
+                        if foreign
+                            .iter()
+                            .any(|s| unbound.is_none_or(|u| u.contains(s)))
+                        {
                             return Err(self.locate(unsupported("G041"), *span));
                         }
                         predicates.push(Expr::Cmp(
@@ -1182,8 +1214,8 @@ impl Binder<'_> {
                     }
                 }
                 Some(Spanned(ast::ElementPatternPredicate::Where(w), span)) => {
-                    let e = self.at(*span, |b| b.bind_value(w))?;
-                    if foreign(&e, slot) {
+                    let (e, foreign) = self.at(*span, |b| b.element_value(slot, start_slot, w))?;
+                    if !foreign.is_empty() {
                         return Err(self.locate(unsupported("G041"), *span));
                     }
                     predicates.extend(e.conjuncts());
